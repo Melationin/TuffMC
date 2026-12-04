@@ -87,8 +87,7 @@ inline bool isCollisionFullBlock(const BlockState &state) {
 }
 
 inline bool isBlockSolid(const BlockState &state) {
-  return !state.isAir() && !state.block().isLiquid() &&
-         (state.block().metadata().conductor || !collisionShape(state).empty());
+  return feature_detail::isBlockSolidState(state);
 }
 
 inline bool isSolidRenderApprox(const BlockState &state) {
@@ -781,6 +780,203 @@ bool placeChorusPlant(WorldGenRegion &region, RandomSource &rng, Pos origin) {
 }
 
 // ============================================================================
+// 8b. CoralFeature + CoralTree + CoralClaw + CoralMushroom
+// ============================================================================
+
+const Block *pickRandomBlockFromTag(const WorldGenRegion &region, BlockTag tag,
+                                    RandomSource &rng) {
+  const auto members =
+      region.tagBundle().blocks.members(static_cast<std::uint16_t>(tag));
+  if (members.empty())
+    return nullptr;
+  const std::string_view chosen =
+      members[static_cast<std::size_t>(rng.nextInt(static_cast<int>(members.size())))];
+  return findBlockByName(chosen);
+}
+
+bool placeCoralBlock(WorldGenRegion &region, RandomSource &rng, Pos pos,
+                     const BlockState &state) {
+  const Pos above = posAbove(pos);
+  const BlockState targetState = getBlock(region, pos);
+  if ((targetState.is(Blocks::WATER) ||
+       region.hasTag(targetState, BlockTag::Corals)) &&
+      getBlock(region, above).is(Blocks::WATER)) {
+    setBlock(region, pos, state, 3);
+    if (rng.nextFloat() < 0.25f) {
+      if (const Block *coral =
+              pickRandomBlockFromTag(region, BlockTag::Corals, rng)) {
+        setBlock(region, above, coral->defaultState(), 2);
+      }
+    } else if (rng.nextFloat() < 0.05f) {
+      setBlock(region, above,
+               Blocks::SEA_PICKLE.defaultState().with(
+                   "pickles", std::to_string(rng.nextInt(4) + 1)),
+               2);
+    }
+
+    for (Direction d : kHorizDirections) {
+      if (rng.nextFloat() < 0.2f) {
+        const Pos rel = pos.relative(d);
+        if (getBlock(region, rel).is(Blocks::WATER)) {
+          if (const Block *wallCoral =
+                  pickRandomBlockFromTag(region, BlockTag::WallCorals, rng)) {
+            BlockState coralFanState = wallCoral->defaultState();
+            if (coralFanState.hasProperty("facing"))
+              coralFanState = coralFanState.with("facing", dirNameLower(d));
+            setBlock(region, rel, coralFanState, 2);
+          }
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+bool placeCoralTree(WorldGenRegion &region, RandomSource &rng, Pos origin) {
+  const Block *coral =
+      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
+  if (!coral)
+    return false;
+  const BlockState state = coral->defaultState();
+  Pos mutPos = origin;
+  const int trunkHeight = rng.nextInt(3) + 1;
+  for (int i = 0; i < trunkHeight; ++i) {
+    if (!placeCoralBlock(region, rng, mutPos, state))
+      return true;
+    mutPos = posAbove(mutPos);
+  }
+
+  const Pos trunkTopPos = mutPos;
+  const int nBranches = rng.nextInt(3) + 2;
+  std::vector<Direction> directions(kHorizDirections.begin(),
+                                    kHorizDirections.end());
+  javaShuffle(directions, rng);
+  for (int bi = 0; bi < nBranches; ++bi) {
+    const Direction branchDir = directions[static_cast<std::size_t>(bi)];
+    mutPos = trunkTopPos.relative(branchDir);
+    const int branchHeight = rng.nextInt(5) + 2;
+    int segmentLength = 0;
+    for (int j = 0;
+         j < branchHeight && placeCoralBlock(region, rng, mutPos, state);
+         ++j) {
+      ++segmentLength;
+      mutPos = posAbove(mutPos);
+      if (j == 0 || (segmentLength >= 2 && rng.nextFloat() < 0.25f)) {
+        mutPos = mutPos.relative(branchDir);
+        segmentLength = 0;
+      }
+    }
+  }
+  return true;
+}
+
+bool placeCoralClaw(WorldGenRegion &region, RandomSource &rng, Pos origin) {
+  const Block *coral =
+      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
+  if (!coral)
+    return false;
+  const BlockState state = coral->defaultState();
+  if (!placeCoralBlock(region, rng, origin, state))
+    return false;
+
+  const Direction clawDir =
+      kHorizDirections[static_cast<std::size_t>(rng.nextInt(4))];
+  const int nBranches = rng.nextInt(2) + 2;
+  auto clockWise = [](Direction d) noexcept {
+    switch (d) {
+    case Direction::North:
+      return Direction::East;
+    case Direction::East:
+      return Direction::South;
+    case Direction::South:
+      return Direction::West;
+    case Direction::West:
+      return Direction::North;
+    default:
+      return d;
+    }
+  };
+  auto counterClockWise = [](Direction d) noexcept {
+    switch (d) {
+    case Direction::North:
+      return Direction::West;
+    case Direction::West:
+      return Direction::South;
+    case Direction::South:
+      return Direction::East;
+    case Direction::East:
+      return Direction::North;
+    default:
+      return d;
+    }
+  };
+  std::vector<Direction> possibleDirs{clawDir, clockWise(clawDir),
+                                      counterClockWise(clawDir)};
+  javaShuffle(possibleDirs, rng);
+
+  for (int bi = 0; bi < nBranches; ++bi) {
+    const Direction branchDir = possibleDirs[static_cast<std::size_t>(bi)];
+    Pos mutPos = origin.relative(branchDir);
+    const int sidewayLength = rng.nextInt(2) + 1;
+    int inwayLength = 0;
+    Direction segmentDir = clawDir;
+    if (branchDir == clawDir) {
+      segmentDir = clawDir;
+      inwayLength = rng.nextInt(3) + 2;
+    } else {
+      mutPos = posAbove(mutPos);
+      segmentDir = (rng.nextInt(2) == 0) ? branchDir : Direction::Up;
+      inwayLength = rng.nextInt(3) + 3;
+    }
+
+    for (int i = 0;
+         i < sidewayLength && placeCoralBlock(region, rng, mutPos, state);
+         ++i) {
+      mutPos = mutPos.relative(segmentDir);
+    }
+
+    mutPos = posAbove(mutPos.relative(opposite(segmentDir)));
+    for (int i = 0; i < inwayLength; ++i) {
+      mutPos = mutPos.relative(clawDir);
+      if (!placeCoralBlock(region, rng, mutPos, state))
+        break;
+      if (rng.nextFloat() < 0.25f)
+        mutPos = posAbove(mutPos);
+    }
+  }
+  return true;
+}
+
+bool placeCoralMushroom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
+  const Block *coral =
+      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
+  if (!coral)
+    return false;
+  const BlockState state = coral->defaultState();
+  const int height = rng.nextInt(3) + 3;
+  const int width = rng.nextInt(3) + 3;
+  const int length = rng.nextInt(3) + 3;
+  const int sinkValue = rng.nextInt(3) + 1;
+  for (int x = 0; x <= width; ++x) {
+    for (int y = 0; y <= height; ++y) {
+      for (int z = 0; z <= length; ++z) {
+        const Pos mutPos{x + origin.x, y + origin.y - sinkValue, z + origin.z};
+        if (((x != 0 && x != width) || (y != 0 && y != height)) &&
+            ((z != 0 && z != length) || (y != 0 && y != height)) &&
+            ((x != 0 && x != width) || (z != 0 && z != length)) &&
+            (x == 0 || x == width || y == 0 || y == height || z == 0 ||
+             z == length) &&
+            !(rng.nextFloat() < 0.1f)) {
+          (void)placeCoralBlock(region, rng, mutPos, state);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// ============================================================================
 // 9. DeltaFeature
 // ============================================================================
 
@@ -1345,13 +1541,59 @@ bool placeLargeDripstone(const ConfiguredFeature &cf, WorldGenRegion &region,
   return true;
 }
 
+bool placePointedDripstone(const ConfiguredFeature &cf, WorldGenRegion &region,
+                           RandomSource &rng, Pos origin) {
+  const auto &cfg = cf.pointedDripstone;
+  const bool canPlaceAbove =
+      dripstone_utils::isDripstoneBase(region, getBlock(region, posAbove(origin)));
+  const bool canPlaceBelow =
+      dripstone_utils::isDripstoneBase(region, getBlock(region, posBelow(origin)));
+  std::optional<Direction> tipDir;
+  if (canPlaceAbove && canPlaceBelow) {
+    tipDir = rng.nextBoolean() ? Direction::Down : Direction::Up;
+  } else if (canPlaceAbove) {
+    tipDir = Direction::Down;
+  } else if (canPlaceBelow) {
+    tipDir = Direction::Up;
+  }
+  if (!tipDir)
+    return false;
+
+  const Pos rootPos = origin.relative(opposite(*tipDir));
+  dripstone_utils::placeDripstoneBlockIfPossible(region, rootPos);
+  for (Direction d : kHorizDirections) {
+    if (rng.nextFloat() > cfg.chanceOfDirectionalSpread)
+      continue;
+    const Pos pos1 = rootPos.relative(d);
+    dripstone_utils::placeDripstoneBlockIfPossible(region, pos1);
+    if (rng.nextFloat() > cfg.chanceOfSpreadRadius2)
+      continue;
+    const Pos pos2 =
+        pos1.relative(kAllDirections[static_cast<std::size_t>(rng.nextInt(6))]);
+    dripstone_utils::placeDripstoneBlockIfPossible(region, pos2);
+    if (rng.nextFloat() > cfg.chanceOfSpreadRadius3)
+      continue;
+    const Pos pos3 =
+        pos2.relative(kAllDirections[static_cast<std::size_t>(rng.nextInt(6))]);
+    dripstone_utils::placeDripstoneBlockIfPossible(region, pos3);
+  }
+
+  const int height =
+      (rng.nextFloat() < cfg.chanceOfTallerDripstone &&
+       dripstone_utils::isEmptyOrWaterState(
+           getBlock(region, origin.relative(*tipDir))))
+          ? 2
+          : 1;
+  dripstone_utils::growPointedDripstone(region, origin, *tipDir, height, false);
+  return true;
+}
+
 // ============================================================================
 // 12. EndGatewayFeature & 13. EndPlatformFeature & 14. VoidStartPlatformFeature
 // ============================================================================
 
 bool placeEndGateway(const ConfiguredFeature &cf, WorldGenRegion &region,
                      Pos origin) {
-  (void)cf.endGateway;
   forEachBetweenClosed(origin.x - 1, origin.y - 2, origin.z - 1, origin.x + 1,
                        origin.y + 2, origin.z + 1, [&](Pos pos) {
                          const bool sameX = pos.x == origin.x;
@@ -1361,8 +1603,26 @@ bool placeEndGateway(const ConfiguredFeature &cf, WorldGenRegion &region,
                          if (sameX && sameY && sameZ) {
                            setBlock(region, pos,
                                     Blocks::END_GATEWAY.defaultState(), 2);
-                           // TODO(G-3 Feature): `ProtoChunk`/`World` 尚未存储
-                           // `TheEndGatewayBlockEntity` 的 `ExitPortal` / `ExactTeleport`。
+                           if (cf.endGateway.exit.has_value()) {
+                             nbt::Tag tag = nbt::Tag::makeCompound();
+                             putCompoundField(
+                                 tag, "id",
+                                 makeStringTag("minecraft:end_gateway"));
+                             putCompoundField(tag, "x", makeIntTag(pos.x));
+                             putCompoundField(tag, "y", makeIntTag(pos.y));
+                             putCompoundField(tag, "z", makeIntTag(pos.z));
+                             putCompoundField(tag, "Age", makeLongTag(0));
+                             putCompoundField(
+                                 tag, "exit_portal",
+                                 nbt::Tag::makeIntArray({cf.endGateway.exit->x,
+                                                         cf.endGateway.exit->y,
+                                                         cf.endGateway.exit->z}));
+                             if (cf.endGateway.exact) {
+                               putCompoundField(tag, "ExactTeleport",
+                                                nbt::Tag::makeByte(1));
+                             }
+                             (void)region.addPendingBlockEntity(std::move(tag));
+                           }
                          } else if (sameY) {
                            setBlock(region, pos, Blocks::AIR.defaultState(), 2);
                          } else if (end && sameX && sameZ) {
@@ -2754,11 +3014,11 @@ void updateCursor(ChargeCursor &cursor, WorldGenRegion &region, Pos originPos,
 
   if (spreadVeins) {
     bool spreadOk = false;
+    static const std::vector<multiface_detail::SpreadType> kAllSpread{
+        multiface_detail::SpreadType::SamePosition,
+        multiface_detail::SpreadType::SamePlane,
+        multiface_detail::SpreadType::WrapAround};
     if (isSculk() || isVein()) {
-      static const std::vector<multiface_detail::SpreadType> kAllSpread{
-          multiface_detail::SpreadType::SamePosition,
-          multiface_detail::SpreadType::SamePlane,
-          multiface_detail::SpreadType::WrapAround};
       spreadOk =
           multiface_detail::spreadAll(currentState, region, Blocks::SCULK_VEIN,
                                       true, true, cursor.pos, kAllSpread, true) > 0;
@@ -2774,6 +3034,10 @@ void updateCursor(ChargeCursor &cursor, WorldGenRegion &region, Pos originPos,
             getFluid(region, cursor.pos).is(Fluids::water())) {
           spreadOk = sculkVeinRegrow(region, cursor.pos, cursor.facings);
         }
+      } else {
+        spreadOk =
+            multiface_detail::spreadAll(currentState, region, Blocks::SCULK_VEIN,
+                                        true, true, cursor.pos, kAllSpread, true) > 0;
       }
     }
     if (spreadOk && !isSculk()) {
@@ -2781,6 +3045,7 @@ void updateCursor(ChargeCursor &cursor, WorldGenRegion &region, Pos originPos,
     }
   }
 
+  const bool wasSculkBehaviour = isSculk() || isVein();
   if (isSculk()) {
     cursor.charge = sculkBlockAttemptUseCharge(cursor, region, originPos, rng);
   } else if (isVein()) {
@@ -2820,7 +3085,7 @@ void updateCursor(ChargeCursor &cursor, WorldGenRegion &region, Pos originPos,
     }
   }
   cursor.decayDelay =
-      (isSculk() || isVein()) ? 1 : std::max(cursor.decayDelay - 1, 0);
+      wasSculkBehaviour ? 1 : std::max(cursor.decayDelay - 1, 0);
   cursor.updateDelay = 1;
 }
 
@@ -3238,6 +3503,12 @@ bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,
     return placeBonusChest(region, rng, origin);
   case ConfiguredFeature::Kind::ChorusPlant:
     return placeChorusPlant(region, rng, origin);
+  case ConfiguredFeature::Kind::CoralClaw:
+    return placeCoralClaw(region, rng, origin);
+  case ConfiguredFeature::Kind::CoralMushroom:
+    return placeCoralMushroom(region, rng, origin);
+  case ConfiguredFeature::Kind::CoralTree:
+    return placeCoralTree(region, rng, origin);
   case ConfiguredFeature::Kind::DeltaFeature:
     return placeDeltaFeature(cf, region, rng, origin);
   case ConfiguredFeature::Kind::DesertWell:
@@ -3262,6 +3533,8 @@ bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,
     return placeMonsterRoom(region, rng, origin);
   case ConfiguredFeature::Kind::MultifaceGrowth:
     return placeMultifaceGrowth(cf, region, rng, origin);
+  case ConfiguredFeature::Kind::PointedDripstone:
+    return placePointedDripstone(cf, region, rng, origin);
   case ConfiguredFeature::Kind::RootSystem:
     return placeRootSystem(cf, region, generator, worldSeed, rng, origin);
   case ConfiguredFeature::Kind::SculkPatch:

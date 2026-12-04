@@ -524,6 +524,16 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
                                const BoundingBox &chunkBounds, int offset) {
   if (!piece.extraData.empty() && piece.extraData[0] >= 0)
     return true;
+  if (piece.cachedHeightPosition >= 0) {
+    const int heightPos = piece.cachedHeightPosition;
+    if (piece.extraData.empty())
+      piece.extraData.push_back(heightPos);
+    else
+      piece.extraData[0] = heightPos;
+    const int dy = heightPos - piece.boundingBox.minY + offset;
+    piece.boundingBox = piece.boundingBox.moved(0, dy, 0);
+    return true;
+  }
   int total = 0;
   int count = 0;
   for (int z = piece.boundingBox.minZ; z <= piece.boundingBox.maxZ; ++z) {
@@ -546,6 +556,7 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
     piece.extraData.push_back(heightPos);
   else
     piece.extraData[0] = heightPos;
+  piece.cachedHeightPosition = heightPos;
   const int dy = heightPos - piece.boundingBox.minY + offset;
   piece.boundingBox = piece.boundingBox.moved(0, dy, 0);
   return true;

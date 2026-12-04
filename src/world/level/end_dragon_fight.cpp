@@ -2,6 +2,7 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -494,6 +495,8 @@ void EndDragonFight::tick(World &world) {
   }
 
   if (!bossBarPlayerIds_.empty()) {
+    // TODO: 对应 EnderDragonFight.java:184 addTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
+    // `World` / `WorldObservers` / `WorldChunkManager` 尚无龙战票据回调钩子（超出当前文件修改边界）。
     if (!isArenaLoaded(world))
       return;
 
@@ -533,6 +536,9 @@ void EndDragonFight::tick(World &world) {
         ticksSinceCrystalsScanned_ = 0;
       }
     }
+  } else {
+    // TODO: 对应 EnderDragonFight.java:222 removeTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
+    // 需在 `WorldObservers` / `WorldChunkManager` 接入 `TicketType::Dragon` 回调后移除。
   }
 }
 
@@ -613,15 +619,26 @@ void EndDragonFight::spawnNewGatewayAt(World &world, Pos pos) {
         const bool isOuterY = std::abs(dy) == 2;
         if (isCenter) {
           world.setBlock(p, Blocks::END_GATEWAY.defaultState(), 2);
+          auto gw = world.getBlockEntity<EndGatewayBlockEntity>(p);
+          if (!gw) {
+            gw = std::make_shared<EndGatewayBlockEntity>(
+                p, Blocks::END_GATEWAY.defaultState());
+            world.setBlockEntity(gw);
+          }
+          gw->age = 0;
+          gw->teleportCooldown = 0;
+          gw->exitPortal.reset();
+          gw->exactTeleport = false;
+          world.notifyBlockEntityUpdate(p);
         } else if (dy == 0) {
-          if (isOuterX && isOuterZ)
-            world.setBlock(p, Blocks::AIR.defaultState(), 2);
-          else
-            world.setBlock(p, Blocks::AIR.defaultState(), 2);
+          world.setBlock(p, Blocks::AIR.defaultState(), 2);
         } else if (isOuterY && !isOuterX && !isOuterZ) {
           world.setBlock(p, Blocks::BEDROCK.defaultState(), 2);
-        } else if (std::abs(dy) == 1 && (dx == 0 || dz == 0)) {
+        } else if ((dx == 0 || dz == 0) && !isOuterY) {
           world.setBlock(p, Blocks::BEDROCK.defaultState(), 2);
+        } else {
+          // 对应 EndGatewayFeature.java:40-41：清掉四角与顶部外圈方块为空气。
+          world.setBlock(p, Blocks::AIR.defaultState(), 2);
         }
       }
     }

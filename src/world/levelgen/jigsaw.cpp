@@ -1,11 +1,14 @@
 #include "tuff/world/levelgen/jigsaw.hpp"
 
 #include "picojson.h"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/noise_chunk.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/structure_pieces_common.hpp"
 #include "tuff/world/levelgen/structures/dungeon_structures.hpp"
 #include "tuff/world/levelgen/structures/mansion_endcity_structures.hpp"
 #include "tuff/world/levelgen/structures/monument_structure.hpp"
@@ -80,10 +83,6 @@ BlockState rotateSingleState(BlockState state, Rotation rot) {
   return blockTransformRotate(state, rot);
 }
 
-BlockState mirrorSingleState(BlockState state, Mirror mirror) {
-  return blockTransformMirror(state, mirror);
-}
-
 BlockState transformBlockState(BlockState state, Mirror mirror, Rotation rot) {
   return blockTransformApply(state, mirror, rot);
 }
@@ -145,7 +144,8 @@ RulePredicate parseRulePredicate(const picojson::value &v,
   } else if (type == "minecraft:block_match") {
     pred.kind = RulePredicate::Kind::BlockMatch;
     pred.blockOrTag = normId(asStr(req(obj, "block", ctx), ctx));
-  } else if (type == "minecraft:block_state_match") {
+  } else if (type == "minecraft:blockstate_match" ||
+             type == "minecraft:block_state_match") {
     pred.kind = RulePredicate::Kind::BlockStateMatch;
     pred.matchState = parseBlockStateJson(req(obj, "block_state", ctx), ctx);
   } else if (type == "minecraft:tag_match") {
@@ -155,7 +155,8 @@ RulePredicate parseRulePredicate(const picojson::value &v,
     pred.kind = RulePredicate::Kind::RandomBlockMatch;
     pred.blockOrTag = normId(asStr(req(obj, "block", ctx), ctx));
     pred.probability = static_cast<float>(asNum(req(obj, "probability", ctx), ctx));
-  } else if (type == "minecraft:random_block_state_match") {
+  } else if (type == "minecraft:random_blockstate_match" ||
+             type == "minecraft:random_block_state_match") {
     pred.kind = RulePredicate::Kind::RandomBlockStateMatch;
     pred.matchState = parseBlockStateJson(req(obj, "block_state", ctx), ctx);
     pred.probability = static_cast<float>(asNum(req(obj, "probability", ctx), ctx));
@@ -164,6 +165,105 @@ RulePredicate parseRulePredicate(const picojson::value &v,
   }
   pred.prepare();
   return pred;
+}
+
+PosRulePredicate parsePosRulePredicate(const picojson::value &v,
+                                       std::string_view ctx) {
+  const auto &obj = asObj(v, ctx);
+  PosRulePredicate pred;
+  const std::string type =
+      normId(asStr(req(obj, "predicate_type", ctx), ctx));
+  auto readOptFloat = [&](const char *key, float defVal) {
+    auto it = obj.find(key);
+    return (it != obj.end() && it->second.is<double>())
+               ? static_cast<float>(it->second.get<double>())
+               : defVal;
+  };
+  auto readOptInt = [&](const char *key, int defVal) {
+    auto it = obj.find(key);
+    return (it != obj.end() && it->second.is<double>())
+               ? static_cast<int>(it->second.get<double>())
+               : defVal;
+  };
+  if (type == "minecraft:linear_pos") {
+    pred.kind = PosRulePredicate::Kind::LinearPos;
+    pred.minChance = readOptFloat("min_chance", 0.0f);
+    pred.maxChance = readOptFloat("max_chance", 0.0f);
+    pred.minDist = readOptInt("min_dist", 0);
+    pred.maxDist = readOptInt("max_dist", 0);
+  } else if (type == "minecraft:axis_aligned_linear_pos") {
+    pred.kind = PosRulePredicate::Kind::AxisAlignedLinearPos;
+    pred.minChance = readOptFloat("min_chance", 0.0f);
+    pred.maxChance = readOptFloat("max_chance", 0.0f);
+    pred.minDist = readOptInt("min_dist", 0);
+    pred.maxDist = readOptInt("max_dist", 0);
+    if (auto it = obj.find("axis"); it != obj.end() && it->second.is<std::string>()) {
+      const std::string &ax = it->second.get<std::string>();
+      if (ax == "x" || ax == "X")
+        pred.axis = 0;
+      else if (ax == "z" || ax == "Z")
+        pred.axis = 2;
+      else
+        pred.axis = 1;
+    }
+  } else {
+    pred.kind = PosRulePredicate::Kind::AlwaysTrue;
+  }
+  return pred;
+}
+
+nbt::Tag jsonToNbtTag(const picojson::value &v) {
+  if (v.is<bool>())
+    return nbt::Tag::makeByte(v.get<bool>() ? 1 : 0);
+  if (v.is<double>()) {
+    const double d = v.get<double>();
+    const double tr = std::trunc(d);
+    if (d == tr && d >= static_cast<double>(std::numeric_limits<std::int32_t>::min()) &&
+        d <= static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
+    }
+    return nbt::Tag::makeDouble(d);
+  }
+  if (v.is<std::string>())
+    return nbt::Tag::makeString(v.get<std::string>());
+  if (v.is<picojson::array>()) {
+    const auto &arr = v.get<picojson::array>();
+    if (arr.empty())
+      return nbt::Tag::makeList(0);
+    std::vector<nbt::Tag> items;
+    items.reserve(arr.size());
+    for (const auto &e : arr)
+      items.push_back(jsonToNbtTag(e));
+    const std::uint8_t elemType = items.front().type();
+    return nbt::Tag::makeList(elemType, std::move(items));
+  }
+  if (v.is<picojson::object>()) {
+    nbt::Tag c = nbt::Tag::makeCompound();
+    for (const auto &[k, val] : v.get<picojson::object>())
+      c.put(k, jsonToNbtTag(val));
+    return c;
+  }
+  return nbt::Tag::makeCompound();
+}
+
+BlockEntityModifier parseBlockEntityModifier(const picojson::value &v,
+                                             std::string_view ctx) {
+  const auto &obj = asObj(v, ctx);
+  BlockEntityModifier mod;
+  const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
+  if (type == "minecraft:clear") {
+    mod.kind = BlockEntityModifier::Kind::Clear;
+  } else if (type == "minecraft:append_loot") {
+    mod.kind = BlockEntityModifier::Kind::AppendLoot;
+    mod.lootTable = normId(asStr(req(obj, "loot_table", ctx), ctx));
+  } else if (type == "minecraft:append_static") {
+    mod.kind = BlockEntityModifier::Kind::AppendStatic;
+    if (auto it = obj.find("data"); it != obj.end())
+      mod.staticData = jsonToNbtTag(it->second);
+  } else {
+    mod.kind = BlockEntityModifier::Kind::Passthrough;
+  }
+  return mod;
 }
 
 StructureProcessor parseSingleProcessor(const picojson::value &v,
@@ -182,8 +282,14 @@ StructureProcessor parseSingleProcessor(const picojson::value &v,
           parseRulePredicate(req(ro, "input_predicate", ctx), ctx);
       rule.locationPredicate =
           parseRulePredicate(req(ro, "location_predicate", ctx), ctx);
+      if (auto it = ro.find("position_predicate"); it != ro.end()) {
+        rule.positionPredicate = parsePosRulePredicate(it->second, ctx);
+      }
       rule.outputState =
           parseBlockStateJson(req(ro, "output_state", ctx), ctx);
+      if (auto it = ro.find("block_entity_modifier"); it != ro.end()) {
+        rule.blockEntityModifier = parseBlockEntityModifier(it->second, ctx);
+      }
       proc.rules.push_back(std::move(rule));
     }
   } else if (type == "minecraft:block_rot") {
@@ -203,6 +309,8 @@ StructureProcessor parseSingleProcessor(const picojson::value &v,
   } else if (type == "minecraft:capped") {
     proc.kind = StructureProcessor::Kind::Capped;
     const IntProvider lim = parseIntProviderJson(req(obj, "limit", ctx), ctx);
+    proc.capLimitProvider = lim;
+    proc.hasCapLimitProvider = true;
     proc.capLimit = lim.maxInclusive;
     proc.delegate.push_back(
         parseSingleProcessor(req(obj, "delegate", ctx), ctx));
@@ -210,6 +318,10 @@ StructureProcessor parseSingleProcessor(const picojson::value &v,
     proc.kind = StructureProcessor::Kind::BlackstoneReplace;
   } else if (type == "minecraft:lava_submerged_block") {
     proc.kind = StructureProcessor::Kind::LavaSubmerged;
+  } else if (type == "minecraft:block_age") {
+    proc.kind = StructureProcessor::Kind::BlockAge;
+    if (auto it = obj.find("mossiness"); it != obj.end())
+      proc.mossiness = static_cast<float>(asNum(it->second, ctx));
   } else {
     proc.kind = StructureProcessor::Kind::Nop;
   }
@@ -238,7 +350,17 @@ StructurePoolElement parsePoolElement(const picojson::value &v,
       } else if (it->second.is<picojson::object>()) {
         const auto pl = parseProcessorListJson(it->second, ctx);
         el.inlineProcessors = pl.processors;
+      } else if (it->second.is<picojson::array>()) {
+        for (const auto &p : it->second.get<picojson::array>())
+          el.inlineProcessors.push_back(parseSingleProcessor(p, ctx));
       }
+    }
+    if (auto it = obj.find("override_liquid_settings");
+        it != obj.end() && it->second.is<std::string>()) {
+      if (it->second.get<std::string>() == "ignore_waterlogging")
+        el.overrideLiquidSettings = LiquidSettings::IgnoreWaterlogging;
+      else if (it->second.get<std::string>() == "apply_waterlogging")
+        el.overrideLiquidSettings = LiquidSettings::ApplyWaterlogging;
     }
   } else if (type == "minecraft:list_pool_element") {
     el.kind = StructurePoolElement::Kind::List;
@@ -430,17 +552,31 @@ BoundingBox elementBoundingBox(const StructurePoolElement &el,
                                const StructureTemplateCache &templates,
                                Pos pos, Rotation rot,
                                const StructureTemplate *cachedTmpl = nullptr) {
-  if (cachedTmpl != nullptr) {
-    return cachedTmpl->boundingBox(pos, rot, Pos{0, 0, 0}, Mirror::None);
-  }
   if (el.kind == StructurePoolElement::Kind::Single ||
       el.kind == StructurePoolElement::Kind::LegacySingle) {
+    if (cachedTmpl != nullptr) {
+      return cachedTmpl->boundingBox(pos, rot, Pos{0, 0, 0}, Mirror::None);
+    }
     if (const auto *tmpl = templates.getOrLoad(el.location)) {
       return tmpl->boundingBox(pos, rot, Pos{0, 0, 0}, Mirror::None);
     }
   } else if (el.kind == StructurePoolElement::Kind::List &&
              !el.children.empty()) {
-    return elementBoundingBox(el.children.front(), templates, pos, rot);
+    bool hasBox = false;
+    BoundingBox combined{};
+    for (const auto &child : el.children) {
+      if (child.kind == StructurePoolElement::Kind::Empty)
+        continue;
+      const BoundingBox cb = elementBoundingBox(child, templates, pos, rot);
+      if (!hasBox) {
+        combined = cb;
+        hasBox = true;
+      } else {
+        combined.encapsulate(cb);
+      }
+    }
+    if (hasBox)
+      return combined;
   }
   return BoundingBox{pos.x, pos.y, pos.z, pos.x, pos.y, pos.z};
 }
@@ -559,6 +695,220 @@ struct FreeRegion {
   void carve(const BoundingBox &box) { carvedHoles.push_back(box); }
 };
 
+bool isShapeFullBlockState(const BlockState &state) {
+  if (state.isAir() || state.block().isLiquid())
+    return false;
+  const VoxelShape shape = outlineShape(state);
+  if (shape.empty())
+    return false;
+  for (const auto &b : shape) {
+    if (b.x0 <= 0.0 && b.y0 <= 0.0 && b.z0 <= 0.0 && b.x1 >= 16.0 &&
+        b.y1 >= 16.0 && b.z1 >= 16.0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+BlockState copySharedProperties(const BlockState &src, BlockState dst) {
+  static constexpr std::array<std::string_view, 10> kProps{
+      "facing", "half", "shape", "type", "waterlogged",
+      "up",     "north", "east", "south", "west"};
+  for (std::string_view key : kProps) {
+    if (src.hasProperty(key) && dst.hasProperty(key)) {
+      dst = dst.with(key, src.getView(key));
+    }
+  }
+  return dst;
+}
+
+BlockState randomFacingStairs(RandomSource &rng, const Block &stairBlock) {
+  static constexpr std::array<std::string_view, 4> kFaces{"north", "east",
+                                                          "south", "west"};
+  static constexpr std::array<std::string_view, 2> kHalves{"top", "bottom"};
+  const std::string_view face = kFaces[static_cast<std::size_t>(rng.nextInt(4))];
+  const std::string_view half = kHalves[static_cast<std::size_t>(rng.nextInt(2))];
+  return stairBlock.defaultState().with("facing", face).with("half", half);
+}
+
+const Block *findBlackstoneReplacement(const Block &blk) noexcept {
+  struct Mapping {
+    const Block *from;
+    const Block *to;
+  };
+  static const std::array<Mapping, 23> kMap{{
+      {&Blocks::COBBLESTONE, &Blocks::BLACKSTONE},
+      {&Blocks::MOSSY_COBBLESTONE, &Blocks::BLACKSTONE},
+      {&Blocks::STONE, &Blocks::POLISHED_BLACKSTONE},
+      {&Blocks::STONE_BRICKS, &Blocks::POLISHED_BLACKSTONE_BRICKS},
+      {&Blocks::MOSSY_STONE_BRICKS, &Blocks::POLISHED_BLACKSTONE_BRICKS},
+      {&Blocks::COBBLESTONE_STAIRS, &Blocks::BLACKSTONE_STAIRS},
+      {&Blocks::MOSSY_COBBLESTONE_STAIRS, &Blocks::BLACKSTONE_STAIRS},
+      {&Blocks::STONE_STAIRS, &Blocks::POLISHED_BLACKSTONE_STAIRS},
+      {&Blocks::STONE_BRICK_STAIRS, &Blocks::POLISHED_BLACKSTONE_BRICK_STAIRS},
+      {&Blocks::MOSSY_STONE_BRICK_STAIRS,
+       &Blocks::POLISHED_BLACKSTONE_BRICK_STAIRS},
+      {&Blocks::COBBLESTONE_SLAB, &Blocks::BLACKSTONE_SLAB},
+      {&Blocks::MOSSY_COBBLESTONE_SLAB, &Blocks::BLACKSTONE_SLAB},
+      {&Blocks::SMOOTH_STONE_SLAB, &Blocks::POLISHED_BLACKSTONE_SLAB},
+      {&Blocks::STONE_SLAB, &Blocks::POLISHED_BLACKSTONE_SLAB},
+      {&Blocks::STONE_BRICK_SLAB, &Blocks::POLISHED_BLACKSTONE_BRICK_SLAB},
+      {&Blocks::MOSSY_STONE_BRICK_SLAB,
+       &Blocks::POLISHED_BLACKSTONE_BRICK_SLAB},
+      {&Blocks::STONE_BRICK_WALL, &Blocks::POLISHED_BLACKSTONE_BRICK_WALL},
+      {&Blocks::MOSSY_STONE_BRICK_WALL,
+       &Blocks::POLISHED_BLACKSTONE_BRICK_WALL},
+      {&Blocks::COBBLESTONE_WALL, &Blocks::BLACKSTONE_WALL},
+      {&Blocks::MOSSY_COBBLESTONE_WALL, &Blocks::BLACKSTONE_WALL},
+      {&Blocks::CHISELED_STONE_BRICKS, &Blocks::CHISELED_POLISHED_BLACKSTONE},
+      {&Blocks::CRACKED_STONE_BRICKS,
+       &Blocks::CRACKED_POLISHED_BLACKSTONE_BRICKS},
+      {&Blocks::IRON_BARS, &Blocks::IRON_CHAIN},
+  }};
+  for (const auto &m : kMap) {
+    if (m.from == &blk)
+      return m.to;
+  }
+  return nullptr;
+}
+
+bool processSingleBlockWithProcessor(const StructureProcessor &proc,
+                                     WorldGenRegion &region,
+                                     const StructureBlockInfo &orig,
+                                     StructureBlockInfo &info, Pos refPos,
+                                     RandomSource &rng,
+                                     bool useRngForBlockRot) {
+  switch (proc.kind) {
+  case StructureProcessor::Kind::Rule: {
+    LegacyRandomSource posRng(
+        positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
+    const BlockState existing =
+        region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+    for (const auto &rule : proc.rules) {
+      const bool inOk =
+          rule.inputPredicate.test(info.state, posRng, &region.tagBundle());
+      const bool locOk =
+          rule.locationPredicate.test(existing, posRng, &region.tagBundle());
+      const bool posOk =
+          rule.positionPredicate.test(orig.pos, info.pos, refPos, posRng);
+      if (inOk && locOk && posOk) {
+        info.state = rule.outputState;
+        rule.blockEntityModifier.apply(posRng, info.nbt);
+        break;
+      }
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::BlockRot: {
+    if (!proc.rotTag.empty() &&
+        !region.hasBlockTag(orig.state, proc.rotTag).value_or(false)) {
+      return true;
+    }
+    if (proc.integrity < 1.0f) {
+      if (useRngForBlockRot) {
+        if (rng.nextFloat() > proc.integrity)
+          return false;
+      } else {
+        LegacyRandomSource posRng(
+            positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
+        if (posRng.nextFloat() > proc.integrity)
+          return false;
+      }
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::ProtectedBlocks: {
+    if (!proc.protectedTag.empty()) {
+      const BlockState existing =
+          region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+      if (region.hasBlockTag(existing, proc.protectedTag).value_or(false))
+        return false;
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::BlackstoneReplace: {
+    if (const Block *repl = findBlackstoneReplacement(info.state.block())) {
+      const BlockState &oldState = info.state;
+      BlockState newState = repl->defaultState();
+      if (oldState.hasProperty("facing") && newState.hasProperty("facing"))
+        newState = newState.with("facing", oldState.getView("facing"));
+      if (oldState.hasProperty("half") && newState.hasProperty("half"))
+        newState = newState.with("half", oldState.getView("half"));
+      if (oldState.hasProperty("type") && newState.hasProperty("type"))
+        newState = newState.with("type", oldState.getView("type"));
+      info.state = std::move(newState);
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::LavaSubmerged: {
+    const BlockState existing =
+        region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+    if (existing.is(Blocks::LAVA) && !isShapeFullBlockState(info.state)) {
+      info.state = Blocks::LAVA.defaultState();
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::BlockAge: {
+    LegacyRandomSource posRng(
+        positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
+    RandomSource &r = useRngForBlockRot ? rng : static_cast<RandomSource &>(posRng);
+    const BlockState &state = info.state;
+    const auto pickRandomBlock = [&](const BlockState &nonMossy0,
+                                     const BlockState &nonMossy1,
+                                     const BlockState &mossy0,
+                                     const BlockState &mossy1) -> BlockState {
+      const int idx = r.nextInt(2);
+      if (r.nextFloat() < proc.mossiness)
+        return idx == 0 ? mossy0 : mossy1;
+      return idx == 0 ? nonMossy0 : nonMossy1;
+    };
+    if (state.is(Blocks::STONE_BRICKS) || state.is(Blocks::STONE) ||
+        state.is(Blocks::CHISELED_STONE_BRICKS)) {
+      if (r.nextFloat() < 0.5f) {
+        // Sample nonMossy or mossy arrays lazily/uniformly matching BlockAgeProcessor.java:66-72
+        const bool isMossy = r.nextFloat() < proc.mossiness;
+        const int idx = r.nextInt(2);
+        if (isMossy) {
+          info.state = (idx == 0) ? Blocks::MOSSY_STONE_BRICKS.defaultState()
+                                  : randomFacingStairs(r, Blocks::MOSSY_STONE_BRICK_STAIRS);
+        } else {
+          info.state = (idx == 0) ? Blocks::CRACKED_STONE_BRICKS.defaultState()
+                                  : randomFacingStairs(r, Blocks::STONE_BRICK_STAIRS);
+        }
+      }
+    } else if (region.hasTag(state, BlockTag::Stairs)) {
+      if (r.nextFloat() < 0.5f) {
+        info.state = pickRandomBlock(
+            Blocks::STONE_SLAB.defaultState(),
+            Blocks::STONE_BRICK_SLAB.defaultState(),
+            copySharedProperties(state,
+                                 Blocks::MOSSY_STONE_BRICK_STAIRS.defaultState()),
+            Blocks::MOSSY_STONE_BRICK_SLAB.defaultState());
+      }
+    } else if (region.hasTag(state, BlockTag::Slabs)) {
+      if (r.nextFloat() < proc.mossiness) {
+        info.state = copySharedProperties(
+            state, Blocks::MOSSY_STONE_BRICK_SLAB.defaultState());
+      }
+    } else if (region.hasTag(state, BlockTag::Walls)) {
+      if (r.nextFloat() < proc.mossiness) {
+        info.state = copySharedProperties(
+            state, Blocks::MOSSY_STONE_BRICK_WALL.defaultState());
+      }
+    } else if (state.is(Blocks::OBSIDIAN)) {
+      if (r.nextFloat() < 0.15f) {
+        info.state = Blocks::CRYING_OBSIDIAN.defaultState();
+      }
+    }
+    return true;
+  }
+  case StructureProcessor::Kind::Capped:
+  case StructureProcessor::Kind::Nop:
+    return true;
+  }
+  return true;
+}
+
 void applyProcessorRulePass(const StructureProcessor &proc,
                             WorldGenRegion &region, Pos piecePos, Pos refPos,
                             std::vector<StructureBlockInfo> &processed,
@@ -566,101 +916,26 @@ void applyProcessorRulePass(const StructureProcessor &proc,
                             std::vector<bool> &removed,
                             RandomSource &rng,
                             bool useRngForBlockRot = false) {
-  switch (proc.kind) {
-  case StructureProcessor::Kind::Rule: {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i])
-        continue;
-      auto &info = processed[i];
-      LegacyRandomSource posRng(positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
-      const BlockState existing =
-          region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
-      for (const auto &rule : proc.rules) {
-        const bool inOk =
-            rule.inputPredicate.test(info.state, posRng, &region.tagBundle());
-        const bool locOk =
-            rule.locationPredicate.test(existing, posRng, &region.tagBundle());
-        if (inOk && locOk) {
-          info.state = rule.outputState;
-          break;
-        }
-      }
-    }
-    break;
-  }
-  case StructureProcessor::Kind::BlockRot: {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i])
-        continue;
-      auto &info = processed[i];
-      if (!proc.rotTag.empty() &&
-          !region.hasBlockTag(info.state, proc.rotTag).value_or(false))
-        continue;
-      if (proc.integrity < 1.0f) {
-        if (useRngForBlockRot) {
-          if (rng.nextFloat() > proc.integrity)
-            removed[i] = true;
-        } else {
-          LegacyRandomSource posRng(
-              positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
-          if (posRng.nextFloat() >= proc.integrity)
-            removed[i] = true;
-        }
-      }
-    }
-    break;
-  }
-  case StructureProcessor::Kind::ProtectedBlocks: {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i] || proc.protectedTag.empty())
-        continue;
-      const BlockState existing =
-          region.getBlockState(processed[i].pos.x, processed[i].pos.y,
-                               processed[i].pos.z);
-      if (region.hasBlockTag(existing, proc.protectedTag).value_or(false)) {
-        removed[i] = true;
-      }
-    }
-    break;
-  }
-  case StructureProcessor::Kind::BlackstoneReplace: {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i])
-        continue;
-      const std::string_view name = processed[i].state.nameView();
-      if (name == "minecraft:cobblestone")
-        processed[i].state = BlockState("minecraft:blackstone",
-                                        processed[i].state.properties());
-      else if (name == "minecraft:mossy_cobblestone")
-        processed[i].state = BlockState("minecraft:blackstone",
-                                        processed[i].state.properties());
-      else if (name == "minecraft:stone_bricks")
-        processed[i].state = BlockState("minecraft:polished_blackstone_bricks",
-                                        processed[i].state.properties());
-      else if (name == "minecraft:cracked_stone_bricks")
-        processed[i].state = BlockState(
-            "minecraft:cracked_polished_blackstone_bricks",
-            processed[i].state.properties());
-      else if (name == "minecraft:cobblestone_stairs")
-        processed[i].state = BlockState("minecraft:blackstone_stairs",
-                                        processed[i].state.properties());
-      else if (name == "minecraft:cobblestone_slab")
-        processed[i].state = BlockState("minecraft:blackstone_slab",
-                                        processed[i].state.properties());
-      else if (name == "minecraft:cobblestone_wall")
-        processed[i].state = BlockState("minecraft:blackstone_wall",
-                                        processed[i].state.properties());
-    }
-    break;
-  }
-  case StructureProcessor::Kind::Capped: {
-    if (proc.delegate.empty() || proc.capLimit <= 0 || processed.empty())
-      break;
+  if (proc.kind == StructureProcessor::Kind::Nop)
+    return;
+
+  if (proc.kind == StructureProcessor::Kind::Capped) {
+    if (proc.delegate.empty() || processed.empty())
+      return;
     const int n = static_cast<int>(processed.size());
+    AnyRandomSource capRng =
+        LegacyRandomSource(region.seed())
+            .forkPositional()
+            .at(piecePos.x, piecePos.y, piecePos.z);
+    const int sampledLimit =
+        proc.hasCapLimitProvider ? proc.capLimitProvider.sample(capRng)
+                                 : proc.capLimit;
+    const int maxReplace = std::min(sampledLimit, n);
+    if (maxReplace < 1)
+      return;
     std::vector<int> indices(static_cast<std::size_t>(n));
     std::iota(indices.begin(), indices.end(), 0);
-    javaShuffle(indices, rng);
-    const int maxReplace = std::min(proc.capLimit, n);
+    javaShuffle(indices, capRng);
     int replaced = 0;
     const auto &del = proc.delegate.front();
     for (int idx : indices) {
@@ -669,46 +944,30 @@ void applyProcessorRulePass(const StructureProcessor &proc,
       const auto ui = static_cast<std::size_t>(idx);
       if (removed[ui])
         continue;
-      if (del.kind == StructureProcessor::Kind::Rule) {
-        auto &info = processed[ui];
-        LegacyRandomSource posRng(positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
-        const BlockState existing =
-            region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
-        for (const auto &rule : del.rules) {
-          if (rule.inputPredicate.test(info.state, posRng,
-                                       &region.tagBundle()) &&
-              rule.locationPredicate.test(existing, posRng,
-                                          &region.tagBundle())) {
-            if (!(info.state == rule.outputState)) {
-              info.state = rule.outputState;
-              ++replaced;
-            }
-            break;
-          }
-        }
+      const BlockState beforeState = processed[ui].state;
+      const std::optional<nbt::Tag> beforeNbt = processed[ui].nbt;
+      if (!processSingleBlockWithProcessor(del, region, originals[ui],
+                                           processed[ui], refPos, rng,
+                                           useRngForBlockRot)) {
+        removed[ui] = true;
+        ++replaced;
+      } else if (!(processed[ui].state == beforeState) ||
+                 processed[ui].nbt != beforeNbt) {
+        ++replaced;
       }
     }
-    break;
+    return;
   }
-  case StructureProcessor::Kind::LavaSubmerged: {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i])
-        continue;
-      const BlockState existing =
-          region.getBlockState(processed[i].pos.x, processed[i].pos.y,
-                               processed[i].pos.z);
-      if (existing.is(Blocks::LAVA) && !processed[i].state.isAir()) {
-        processed[i].state = existing;
-      }
+
+  for (std::size_t i = 0; i < processed.size(); ++i) {
+    if (removed[i])
+      continue;
+    if (!processSingleBlockWithProcessor(proc, region, originals[i],
+                                         processed[i], refPos, rng,
+                                         useRngForBlockRot)) {
+      removed[i] = true;
     }
-    break;
   }
-  case StructureProcessor::Kind::Nop:
-    break;
-  }
-  (void)piecePos;
-  (void)refPos;
-  (void)originals;
 }
 
 } // namespace
@@ -962,6 +1221,34 @@ StructureTemplate::loadFromGzipNbtFile(const std::filesystem::path &p) {
              paletteTag && paletteTag->isList()) {
     loadPalette(*paletteTag);
   }
+
+  if (const nbt::Tag *entitiesTag = root.value.get("entities");
+      entitiesTag && entitiesTag->isList()) {
+    for (const auto &eTag : entitiesTag->asList()) {
+      if (!eTag.isCompound())
+        continue;
+      const nbt::Tag *nbtPtr = eTag.get("nbt");
+      if (!nbtPtr || !nbtPtr->isCompound())
+        continue;
+      StructureEntityInfo ei;
+      if (const nbt::Tag *posTag = eTag.get("pos");
+          posTag && posTag->isList() && posTag->asList().size() >= 3) {
+        const auto &pl = posTag->asList();
+        ei.x = pl[0].asReal();
+        ei.y = pl[1].asReal();
+        ei.z = pl[2].asReal();
+      }
+      if (const nbt::Tag *bpTag = eTag.get("blockPos");
+          bpTag && bpTag->isList() && bpTag->asList().size() >= 3) {
+        const auto &bpl = bpTag->asList();
+        ei.blockPos = Pos{static_cast<int>(bpl[0].asNumber()),
+                          static_cast<int>(bpl[1].asNumber()),
+                          static_cast<int>(bpl[2].asNumber())};
+      }
+      ei.nbt = *nbtPtr;
+      tmpl.entities.push_back(std::move(ei));
+    }
+  }
   return tmpl;
 }
 
@@ -1022,6 +1309,61 @@ bool RulePredicate::test(const BlockState &state, RandomSource &rng,
     return state == matchState && rng.nextFloat() < probability;
   }
   return false;
+}
+
+bool PosRulePredicate::test(Pos inTemplatePos, Pos worldPos, Pos worldRef,
+                            RandomSource &rng) const noexcept {
+  (void)inTemplatePos;
+  if (kind == Kind::AlwaysTrue)
+    return true;
+  int dist = 0;
+  if (kind == Kind::LinearPos) {
+    dist = std::abs(worldPos.x - worldRef.x) +
+           std::abs(worldPos.y - worldRef.y) +
+           std::abs(worldPos.z - worldRef.z);
+  } else if (kind == Kind::AxisAlignedLinearPos) {
+    if (axis == 0)
+      dist = std::abs(worldPos.x - worldRef.x);
+    else if (axis == 2)
+      dist = std::abs(worldPos.z - worldRef.z);
+    else
+      dist = std::abs(worldPos.y - worldRef.y);
+  }
+  const float invLerp =
+      (maxDist == minDist)
+          ? 0.0f
+          : static_cast<float>(dist - minDist) /
+                static_cast<float>(maxDist - minDist);
+  const float t = std::clamp(invLerp, 0.0f, 1.0f);
+  const float chance = minChance + t * (maxChance - minChance);
+  return rng.nextFloat() <= chance;
+}
+
+void BlockEntityModifier::apply(RandomSource &rng,
+                                std::optional<nbt::Tag> &nbt) const {
+  switch (kind) {
+  case Kind::Passthrough:
+    return;
+  case Kind::Clear:
+    nbt = nbt::Tag::makeCompound();
+    return;
+  case Kind::AppendLoot: {
+    if (!nbt.has_value() || !nbt->isCompound())
+      nbt = nbt::Tag::makeCompound();
+    nbt->put("LootTable", nbt::Tag::makeString(lootTable));
+    nbt->put("LootTableSeed", nbt::Tag::makeLong(rng.nextLong()));
+    return;
+  }
+  case Kind::AppendStatic: {
+    if (!staticData.has_value() || !staticData->isCompound())
+      return;
+    if (!nbt.has_value() || !nbt->isCompound())
+      nbt = nbt::Tag::makeCompound();
+    for (const auto &[k, val] : staticData->asCompound())
+      nbt->put(k, val);
+    return;
+  }
+  }
 }
 
 StructureProcessorList parseProcessorListJson(const picojson::value &v,
@@ -1163,6 +1505,32 @@ std::optional<StructureStart> generateJigsawStructureStart(
       return std::nullopt;
   }
 
+  const Pos startReferencePos{centerX, box.minY, centerZ};
+  auto appendPoolChildren = [&](const auto &self,
+                                const StructurePoolElement &node,
+                                std::vector<StructurePiece::PoolChildElement> &out) -> void {
+    if (node.kind == StructurePoolElement::Kind::Single ||
+        node.kind == StructurePoolElement::Kind::LegacySingle) {
+      StructurePiece::PoolChildElement ch;
+      ch.isFeature = false;
+      ch.overwriteAirOnly =
+          (node.kind == StructurePoolElement::Kind::LegacySingle);
+      ch.templateId = node.location;
+      ch.processorListId = node.processorListId;
+      ch.inlineProcessors = node.inlineProcessors;
+      ch.overrideLiquidSettings = node.overrideLiquidSettings;
+      out.push_back(std::move(ch));
+    } else if (node.kind == StructurePoolElement::Kind::Feature) {
+      StructurePiece::PoolChildElement ch;
+      ch.isFeature = true;
+      ch.templateId = node.location;
+      out.push_back(std::move(ch));
+    } else if (node.kind == StructurePoolElement::Kind::List) {
+      for (const auto &c : node.children)
+        self(self, c, out);
+    }
+  };
+
   auto makePiece = [&](const StructurePoolElement &el, Pos pos, int gDelta,
                        Rotation rot, BoundingBox bb) {
     StructurePiece piece;
@@ -1174,21 +1542,27 @@ std::optional<StructureStart> generateJigsawStructureStart(
     piece.mirror = Mirror::None;
     piece.position = pos;
     piece.pivot = Pos{0, 0, 0};
-    piece.liquidSettings = def.liquidSettings;
+    piece.referencePos = startReferencePos;
+    piece.liquidSettings =
+        el.overrideLiquidSettings.value_or(def.liquidSettings);
     if (el.kind == StructurePoolElement::Kind::Single ||
         el.kind == StructurePoolElement::Kind::LegacySingle) {
       piece.templateId = el.location;
       piece.processorListId = el.processorListId;
+      piece.inlineProcessors = el.inlineProcessors;
       piece.overwriteAirOnly =
           (el.kind == StructurePoolElement::Kind::LegacySingle);
     } else if (el.kind == StructurePoolElement::Kind::Feature) {
       piece.templateId = el.location;
     } else if (el.kind == StructurePoolElement::Kind::List &&
                !el.children.empty()) {
-      piece.templateId = el.children.front().location;
-      piece.processorListId = el.children.front().processorListId;
-      piece.overwriteAirOnly =
-          (el.children.front().kind == StructurePoolElement::Kind::LegacySingle);
+      appendPoolChildren(appendPoolChildren, el, piece.poolChildren);
+      if (!piece.poolChildren.empty()) {
+        piece.templateId = piece.poolChildren.front().templateId;
+        piece.processorListId = piece.poolChildren.front().processorListId;
+        piece.inlineProcessors = piece.poolChildren.front().inlineProcessors;
+        piece.overwriteAirOnly = piece.poolChildren.front().overwriteAirOnly;
+      }
     }
     return piece;
   };
@@ -1415,6 +1789,61 @@ std::optional<StructureStart> generateJigsawStructureStart(
   return result;
 }
 
+namespace {
+
+constexpr int floorDivIntJig(int a, int b) noexcept {
+  const int q = a / b;
+  const int r = a % b;
+  return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
+}
+
+std::vector<BlockState>
+sampleNetherFossilNoiseColumn(const NoiseBasedChunkGenerator &gen,
+                              RandomState &rs, int x, int z) {
+  const auto &settings = gen.settings();
+  const int cellWidth = 4 * settings.sizeHorizontal;
+  const int cellHeight = 4 * settings.sizeVertical;
+  const int startX = floorDivIntJig(x, cellWidth) * cellWidth;
+  const int startZ = floorDivIntJig(z, cellWidth) * cellWidth;
+  const int minCellY = floorDivIntJig(settings.minY, cellHeight);
+  const int cellCountY = floorDivIntJig(settings.height, cellHeight);
+
+  std::vector<BlockState> col(static_cast<std::size_t>(settings.height),
+                              settings.defaultBlockState);
+  NoiseChunk nc(1, rs, startX, startZ, settings.minY, settings.height,
+                settings.sizeHorizontal, settings.sizeVertical, settings,
+                NoiseBasedChunkGenerator::createFluidPicker(settings), {}, true,
+                true);
+  nc.initializeForFirstCellX();
+  nc.advanceCellX(0);
+
+  const double factorX =
+      static_cast<double>(x - startX) / static_cast<double>(cellWidth);
+  const double factorZ =
+      static_cast<double>(z - startZ) / static_cast<double>(cellWidth);
+
+  for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
+    nc.selectCellYZ(cellYIndex, 0);
+    for (int yInCell = cellHeight - 1; yInCell >= 0; --yInCell) {
+      const int posY = (minCellY + cellYIndex) * cellHeight + yInCell;
+      const double factorY =
+          static_cast<double>(yInCell) / static_cast<double>(cellHeight);
+      nc.updateForY(posY, factorY);
+      nc.updateForX(x, factorX);
+      nc.updateForZ(z, factorZ);
+      std::optional<BlockState> optState = nc.getInterpolatedState();
+      const int idx = posY - settings.minY;
+      if (idx >= 0 && idx < settings.height && optState.has_value()) {
+        col[static_cast<std::size_t>(idx)] = *optState;
+      }
+    }
+  }
+  nc.stopInterpolation();
+  return col;
+}
+
+} // namespace
+
 std::optional<StructureStart> generateStructureStart(
     const StructureDefinition &def, const NoiseBasedChunkGenerator &gen,
     RandomState &rs, const ChunkGeneratorStructureState &structState,
@@ -1452,12 +1881,12 @@ std::optional<StructureStart> generateStructureStart(
     start.chunkPos = chunkPos;
     start.terrainAdjustment = def.terrainAdjustment;
     StructurePiece p;
-    p.kind = StructurePiece::Kind::SimpleBoxFill;
-    const Pos chestPos{(chunkPos.x << 4) + 9, by, (chunkPos.z << 4) + 9};
-    p.boundingBox = BoundingBox{chestPos.x, chestPos.y, chestPos.z,
-                                chestPos.x, chestPos.y, chestPos.z};
-    p.position = chestPos;
-    p.fillBlock = Blocks::CHEST.defaultState();
+    p.kind = StructurePiece::Kind::ProceduralPiece;
+    p.proceduralType = ProceduralPieceType::BuriedTreasure;
+    const Pos offset{(chunkPos.x << 4) + 9, 90, (chunkPos.z << 4) + 9};
+    p.boundingBox = BoundingBox{offset.x, offset.y, offset.z,
+                                offset.x, offset.y, offset.z};
+    p.position = offset;
     start.pieces.push_back(std::move(p));
     return start;
   }
@@ -1479,7 +1908,8 @@ std::optional<StructureStart> generateStructureStart(
     auto addIglooPiece = [&](std::string_view tid, Pos pivot, Pos pos) {
       if (const auto *t = templates->getOrLoad(tid)) {
         StructurePiece p;
-        p.kind = StructurePiece::Kind::TemplatePlacement;
+        p.kind = StructurePiece::Kind::ProceduralPiece;
+        p.proceduralType = ProceduralPieceType::Igloo;
         p.templateId = std::string(tid);
         p.rotation = rot;
         p.pivot = pivot;
@@ -1506,23 +1936,49 @@ std::optional<StructureStart> generateStructureStart(
   if (def.type == StructureType::NetherFossil && templates) {
     const int bx = (chunkPos.x << 4) + random.nextInt(16);
     const int bz = (chunkPos.z << 4) + random.nextInt(16);
+    const int seaLevel = gen.settings().seaLevel;
     const WorldGenerationContext wgCtx{minY, height};
-    const int y = def.fossilHeight.sample(random, wgCtx);
-    if (y <= gen.settings().seaLevel || !checkBiomeAt(bx, y, bz))
+    int y = def.fossilHeight.sample(random, wgCtx);
+    const std::vector<BlockState> column =
+        sampleNetherFossilNoiseColumn(gen, rs, bx, bz);
+    const int settingsMinY = gen.settings().minY;
+    const int settingsHeight = gen.settings().height;
+    auto colAt = [&](int py) -> BlockState {
+      const int idx = py - settingsMinY;
+      if (idx >= 0 && idx < settingsHeight)
+        return column[static_cast<std::size_t>(idx)];
+      return Blocks::AIR.defaultState();
+    };
+    bool foundFloor = false;
+    while (y > seaLevel && y - 1 >= minY) {
+      const BlockState current = colAt(y);
+      const BlockState below = colAt(--y);
+      if (current.isAir() &&
+          (below.is(Blocks::SOUL_SAND) ||
+           faceSturdy(below, Direction::Up, SupportType::Full))) {
+        foundFloor = true;
+        break;
+      }
+    }
+    if (!foundFloor || y <= seaLevel || y < minY || y >= minY + height ||
+        !checkBiomeAt(bx, y, bz)) {
       return std::nullopt;
+    }
+    const Rotation rot = static_cast<Rotation>(random.nextInt(4));
     const int idx = random.nextInt(14) + 1;
     const std::string tid = "minecraft:nether_fossils/fossil_" + std::to_string(idx);
-    const Rotation rot = static_cast<Rotation>(random.nextInt(4));
     if (const auto *t = templates->getOrLoad(tid)) {
       StructureStart start;
       start.structureId = def.id;
       start.chunkPos = chunkPos;
       start.terrainAdjustment = def.terrainAdjustment;
       StructurePiece p;
-      p.kind = StructurePiece::Kind::TemplatePlacement;
+      p.kind = StructurePiece::Kind::ProceduralPiece;
+      p.proceduralType = ProceduralPieceType::NetherFossil;
       p.templateId = tid;
       p.rotation = rot;
       p.position = Pos{bx, y, bz};
+      p.overwriteAirOnly = true;
       p.boundingBox = t->boundingBox(p.position, rot, Pos{0, 0, 0}, Mirror::None);
       start.pieces.push_back(std::move(p));
       return start;
@@ -1557,13 +2013,143 @@ std::optional<StructureStart> generateStructureStart(
 
 namespace {
 
+void transformEntityVec3(double x, double y, double z, Mirror mirror,
+                         Rotation rotation, Pos pivot, double &outX,
+                         double &outY, double &outZ) noexcept {
+  switch (mirror) {
+  case Mirror::LeftRight:
+    z = 1.0 - z;
+    break;
+  case Mirror::FrontBack:
+    x = 1.0 - x;
+    break;
+  case Mirror::None:
+    break;
+  }
+  const double px = static_cast<double>(pivot.x);
+  const double pz = static_cast<double>(pivot.z);
+  outY = y;
+  switch (rotation) {
+  case Rotation::Counterclockwise90:
+    outX = px - pz + z;
+    outZ = px + pz + 1.0 - x;
+    return;
+  case Rotation::Clockwise90:
+    outX = px + pz + 1.0 - z;
+    outZ = pz - px + x;
+    return;
+  case Rotation::Clockwise180:
+    outX = px + px + 1.0 - x;
+    outZ = pz + pz + 1.0 - z;
+    return;
+  case Rotation::None:
+    outX = x;
+    outZ = z;
+    return;
+  }
+}
+
+float wrapDegreesFloat(float angle) noexcept {
+  float f = std::fmod(angle, 360.0f);
+  if (f >= 180.0f)
+    f -= 360.0f;
+  if (f < -180.0f)
+    f += 360.0f;
+  return f;
+}
+
+float rotateAndMirrorEntityYaw(float oldYaw, Mirror mirror,
+                               Rotation rotation) noexcept {
+  const float angle = wrapDegreesFloat(oldYaw);
+  float rotated = angle;
+  switch (rotation) {
+  case Rotation::Clockwise180:
+    rotated = angle + 180.0f;
+    break;
+  case Rotation::Counterclockwise90:
+    rotated = angle + 270.0f;
+    break;
+  case Rotation::Clockwise90:
+    rotated = angle + 90.0f;
+    break;
+  case Rotation::None:
+    break;
+  }
+  float mirrored = angle;
+  switch (mirror) {
+  case Mirror::FrontBack:
+    mirrored = -angle;
+    break;
+  case Mirror::LeftRight:
+    mirrored = 180.0f - angle;
+    break;
+  case Mirror::None:
+    break;
+  }
+  return rotated + (mirrored - oldYaw);
+}
+
+void sanitizeTemplateEntityNbt(nbt::Tag &tag) {
+  if (!tag.isCompound())
+    return;
+  const nbt::Tag *idTag = tag.get("id");
+  const std::string id =
+      (idTag && idTag->isString()) ? std::string(idTag->asStringView())
+                                   : std::string{};
+  if (id == "minecraft:armor_stand")
+    return;
+
+  tag.erase("Dimension");
+  tag.erase("ForcedAge");
+  tag.erase("Riches");
+  tag.erase("Willing");
+
+  if (id == "minecraft:cat") {
+    tag.erase("CatType");
+    tag.erase("OwnerUUID");
+    tag.erase("variant");
+  } else if (id == "minecraft:horse") {
+    tag.erase("Variant");
+    tag.erase("Bred");
+    tag.erase("EatingHaystack");
+    tag.erase("Tame");
+    tag.erase("Temper");
+  } else if (id == "minecraft:piglin_brute") {
+    tag.erase("CannotHunt");
+  } else if (id == "minecraft:villager") {
+    if (const nbt::Tag *fl = tag.get("food_level"); fl && !tag.contains("FoodLevel")) {
+      nbt::Tag flCopy = *fl;
+      tag.put("FoodLevel", std::move(flCopy));
+    }
+    tag.erase("food_level");
+    if (const nbt::Tag *lr = tag.get("lastRestock");
+        lr && !tag.contains("LastRestock")) {
+      nbt::Tag lrCopy = *lr;
+      tag.put("LastRestock", std::move(lrCopy));
+    }
+    tag.erase("lastRestock");
+  } else if (id == "minecraft:zombie_villager") {
+    tag.erase("food_level");
+    tag.erase("lastRestock");
+    tag.erase("Inventory");
+    tag.erase("CanBreakDoors");
+  }
+}
+
+bool isRandomizableContainerState(const BlockState &state) noexcept {
+  return state.is(Blocks::CHEST) || state.is(Blocks::TRAPPED_CHEST) ||
+         state.is(Blocks::BARREL) || state.is(Blocks::DISPENSER) ||
+         state.is(Blocks::DROPPER) || state.is(Blocks::HOPPER) ||
+         state.is(Blocks::DECORATED_POT);
+}
+
 bool placeTemplateCore(std::string_view templateId,
                        std::string_view processorListId,
                        std::span<const StructureProcessor> inlineProcessors,
-                       Pos position, Rotation rotation, Mirror mirror,
-                       Pos pivot, const BoundingBox &clipBounds,
+                       Pos position, Pos refPos, Rotation rotation,
+                       Mirror mirror, Pos pivot, const BoundingBox &clipBounds,
                        LiquidSettings liquidSettings, bool overwriteAirOnly,
-                       bool rigidProjection,
+                       bool rigidProjection, bool ignoreEntities,
                        const StructureTemplateCache &templates,
                        const WorldgenRegistries &registries,
                        WorldGenRegion &region, RandomSource &rng,
@@ -1574,8 +2160,15 @@ bool placeTemplateCore(std::string_view templateId,
 
   std::size_t palIdx = 0;
   if (tmpl->palettes.size() > 1) {
-    palIdx = static_cast<std::size_t>(
-        rng.nextInt(static_cast<std::int32_t>(tmpl->palettes.size())));
+    if (useRngForBlockRot) {
+      palIdx = static_cast<std::size_t>(
+          rng.nextInt(static_cast<std::int32_t>(tmpl->palettes.size())));
+    } else {
+      LegacyRandomSource palRng(
+          positionalSeedHash(position.x, position.y, position.z));
+      palIdx = static_cast<std::size_t>(
+          palRng.nextInt(static_cast<std::int32_t>(tmpl->palettes.size())));
+    }
   }
 
   const auto &srcBlocks = tmpl->palettes[palIdx].blocks;
@@ -1607,6 +2200,7 @@ bool placeTemplateCore(std::string_view templateId,
           finalName = fs->asString();
       }
       proc.state = parseBlockStateString(normId(finalName));
+      proc.nbt.reset();
     }
     processed.push_back(std::move(proc));
   }
@@ -1640,13 +2234,13 @@ bool placeTemplateCore(std::string_view templateId,
   if (!processorListId.empty() && processorListId != "minecraft:empty") {
     if (const auto *pl = registries.findProcessorList(processorListId)) {
       for (const auto &proc : pl->processors) {
-        applyProcessorRulePass(proc, region, position, position, processed,
+        applyProcessorRulePass(proc, region, position, refPos, processed,
                                originals, removed, rng, useRngForBlockRot);
       }
     }
   }
   for (const auto &proc : inlineProcessors) {
-    applyProcessorRulePass(proc, region, position, position, processed,
+    applyProcessorRulePass(proc, region, position, refPos, processed,
                            originals, removed, rng, useRngForBlockRot);
   }
 
@@ -1669,27 +2263,273 @@ bool placeTemplateCore(std::string_view templateId,
     if (region.setBlockState(info.pos.x, info.pos.y, info.pos.z, targetState,
                              flags)) {
       anyPlaced = true;
-      if (info.nbt.has_value() && info.nbt->isCompound() &&
-          info.nbt->get("LootTable") != nullptr) {
+      if (info.nbt.has_value() && info.nbt->isCompound()) {
         nbt::Tag beTag = *info.nbt;
         beTag.put("x", nbt::Tag::makeInt(info.pos.x));
         beTag.put("y", nbt::Tag::makeInt(info.pos.y));
         beTag.put("z", nbt::Tag::makeInt(info.pos.z));
+        if (beTag.get("LootTable") != nullptr &&
+            beTag.get("LootTableSeed") == nullptr &&
+            isRandomizableContainerState(targetState)) {
+          beTag.put("LootTableSeed", nbt::Tag::makeLong(rng.nextLong()));
+        }
         if (beTag.get("id") == nullptr) {
           std::string_view idStr = "minecraft:chest";
-          if (targetState.is(Blocks::BARREL))
+          if (targetState.is(Blocks::TRAPPED_CHEST))
+            idStr = "minecraft:trapped_chest";
+          else if (targetState.is(Blocks::BARREL))
             idStr = "minecraft:barrel";
           else if (targetState.is(Blocks::DISPENSER))
             idStr = "minecraft:dispenser";
           else if (targetState.is(Blocks::DROPPER))
             idStr = "minecraft:dropper";
+          else if (targetState.is(Blocks::HOPPER))
+            idStr = "minecraft:hopper";
+          else if (targetState.is(Blocks::DECORATED_POT))
+            idStr = "minecraft:decorated_pot";
+          else if (targetState.is(Blocks::SUSPICIOUS_SAND) ||
+                   targetState.is(Blocks::SUSPICIOUS_GRAVEL))
+            idStr = "minecraft:brushable_block";
           beTag.put("id", nbt::Tag::makeString(idStr));
         }
         (void)region.addPendingBlockEntity(std::move(beTag));
       }
     }
   }
+
+  if (!ignoreEntities && !tmpl->entities.empty()) {
+    const std::uint64_t tidHash = std::hash<std::string_view>{}(templateId);
+    for (std::size_t ei = 0; ei < tmpl->entities.size(); ++ei) {
+      const auto &entityInfo = tmpl->entities[ei];
+      if (!entityInfo.nbt.isCompound())
+        continue;
+      const Pos tpBlock = StructureTemplate::transformPos(
+          entityInfo.blockPos, mirror, rotation, pivot);
+      const Pos worldBlock{tpBlock.x + position.x, tpBlock.y + position.y,
+                           tpBlock.z + position.z};
+      if (!clipBounds.isInside(worldBlock.x, worldBlock.y, worldBlock.z))
+        continue;
+
+      double rx = 0.0, ry = 0.0, rz = 0.0;
+      transformEntityVec3(entityInfo.x, entityInfo.y, entityInfo.z, mirror,
+                          rotation, pivot, rx, ry, rz);
+      const double wx = rx + static_cast<double>(position.x);
+      const double wy = ry + static_cast<double>(position.y);
+      const double wz = rz + static_cast<double>(position.z);
+
+      nbt::Tag entTag = entityInfo.nbt;
+      entTag.put("Pos", nbt::Tag::makeList(
+                            6, {nbt::Tag::makeDouble(wx),
+                                nbt::Tag::makeDouble(wy),
+                                nbt::Tag::makeDouble(wz)}));
+
+      float oldYaw = 0.0f;
+      float oldPitch = 0.0f;
+      if (const nbt::Tag *rotTag = entTag.get("Rotation");
+          rotTag && rotTag->isList() && rotTag->asList().size() >= 2) {
+        oldYaw = static_cast<float>(rotTag->asList()[0].asReal());
+        oldPitch = static_cast<float>(rotTag->asList()[1].asReal());
+      }
+      const float newYaw = rotateAndMirrorEntityYaw(oldYaw, mirror, rotation);
+      entTag.put("Rotation", nbt::Tag::makeList(
+                                 5, {nbt::Tag::makeFloat(newYaw),
+                                     nbt::Tag::makeFloat(oldPitch)}));
+
+      const std::uint64_t uuidSeed =
+          static_cast<std::uint64_t>(region.seed()) ^
+          positionalSeedHash(worldBlock.x, worldBlock.y, worldBlock.z) ^
+          positionalSeedHash(position.x, position.y, position.z) ^
+          (tidHash * 0x9e3779b97f4a7c15ULL) ^
+          (static_cast<std::uint64_t>(ei + 1) * 0xbf58476d1ce4e5b9ULL);
+      const Seed128bit uuidBits = random_support::upgradeSeedTo128bit(uuidSeed);
+      std::int32_t u0 = static_cast<std::int32_t>(
+          static_cast<std::uint64_t>(uuidBits.seedHi) >> 32);
+      const std::int32_t u1 = static_cast<std::int32_t>(
+          static_cast<std::uint64_t>(uuidBits.seedHi) & 0xFFFFFFFFULL);
+      const std::int32_t u2 = static_cast<std::int32_t>(
+          static_cast<std::uint64_t>(uuidBits.seedLo) >> 32);
+      const std::int32_t u3 = static_cast<std::int32_t>(
+          static_cast<std::uint64_t>(uuidBits.seedLo) & 0xFFFFFFFFULL);
+      if (u0 == 0 && u1 == 0 && u2 == 0 && u3 == 0)
+        u0 = 1;
+      entTag.put("UUID", nbt::Tag::makeIntArray({u0, u1, u2, u3}));
+
+      sanitizeTemplateEntityNbt(entTag);
+      if (region.addFreshEntity(std::move(entTag)))
+        anyPlaced = true;
+    }
+  }
   return anyPlaced;
+}
+
+void placeBuriedTreasurePiece(const StructurePiece &piece,
+                              WorldGenRegion &region,
+                              const BoundingBox &chunkBounds,
+                              RandomSource &rng) {
+  const int bx = piece.boundingBox.minX;
+  const int bz = piece.boundingBox.minZ;
+  if (region.getChunkIfAllowed(bx >> 4, bz >> 4, ChunkStatusId::Empty) ==
+      nullptr) {
+    return;
+  }
+  const int y =
+      region.getHeight(HeightmapType::OceanFloorWG, bx, bz) + 1;
+  Pos pos{bx, y, bz};
+
+  auto isLiquid = [](const BlockState &st) noexcept {
+    return st.is(Blocks::WATER) || st.is(Blocks::LAVA);
+  };
+  constexpr std::array<Direction, 6> kAllDirs{
+      Direction::Down, Direction::Up,   Direction::North,
+      Direction::South, Direction::West, Direction::East};
+
+  while (pos.y > region.minY()) {
+    const BlockState currentState = region.getBlockState(pos.x, pos.y, pos.z);
+    const BlockState belowState = region.getBlockState(pos.x, pos.y - 1, pos.z);
+    if (belowState.is(Blocks::SANDSTONE) || belowState.is(Blocks::STONE) ||
+        belowState.is(Blocks::ANDESITE) || belowState.is(Blocks::GRANITE) ||
+        belowState.is(Blocks::DIORITE)) {
+      const BlockState softState =
+          (!currentState.isAir() && !isLiquid(currentState))
+              ? currentState
+              : Blocks::SAND.defaultState();
+      for (Direction dir : kAllDirs) {
+        const Pos rel = pos.relative(dir);
+        if (rel.y < region.minY() || rel.y >= region.maxY() ||
+            region.getChunkIfAllowed(rel.x >> 4, rel.z >> 4,
+                                     ChunkStatusId::Empty) == nullptr) {
+          continue;
+        }
+        const BlockState relState = region.getBlockState(rel.x, rel.y, rel.z);
+        if (relState.isAir() || isLiquid(relState)) {
+          const Pos belowRel = rel.relative(Direction::Down);
+          const BlockState belowRelState =
+              (belowRel.y >= region.minY())
+                  ? region.getBlockState(belowRel.x, belowRel.y, belowRel.z)
+                  : Blocks::AIR.defaultState();
+          const BlockState fill =
+              ((belowRelState.isAir() || isLiquid(belowRelState)) &&
+               dir != Direction::Up)
+                  ? belowState
+                  : softState;
+          if (chunkBounds.isInside(rel.x, rel.y, rel.z))
+            (void)region.setBlockState(rel.x, rel.y, rel.z, fill, 3);
+        }
+      }
+      (void)createChest(region, chunkBounds, rng, pos,
+                        "minecraft:chests/buried_treasure", std::nullopt);
+      return;
+    }
+    --pos.y;
+  }
+}
+
+void placeIglooPiece(const StructurePiece &piece,
+                     const StructureTemplateCache &templates,
+                     const WorldgenRegistries &registries,
+                     WorldGenRegion &region, const BoundingBox &chunkBounds,
+                     RandomSource &rng) {
+  Pos offset{0, 0, 0};
+  if (piece.templateId == "minecraft:igloo/middle")
+    offset = Pos{2, -3, 4};
+  else if (piece.templateId == "minecraft:igloo/bottom")
+    offset = Pos{0, -3, -2};
+
+  const Pos entDelta = StructureTemplate::transformPos(
+      Pos{3 - offset.x, 0, -offset.z}, piece.mirror, piece.rotation,
+      piece.pivot);
+  const Pos entrancePos{piece.position.x + entDelta.x,
+                        piece.position.y + entDelta.y,
+                        piece.position.z + entDelta.z};
+  int height = 90;
+  if (region.getChunkIfAllowed(entrancePos.x >> 4, entrancePos.z >> 4,
+                               ChunkStatusId::Empty) != nullptr) {
+    height = region.getHeight(HeightmapType::WorldSurfaceWG, entrancePos.x,
+                              entrancePos.z) +
+             1;
+  }
+  const Pos placedPos{piece.position.x, piece.position.y + (height - 90 - 1),
+                      piece.position.z};
+
+  (void)placeTemplateCore(
+      piece.templateId, piece.processorListId, piece.inlineProcessors,
+      placedPos, placedPos, piece.rotation, piece.mirror, piece.pivot,
+      chunkBounds, LiquidSettings::IgnoreWaterlogging, false, true,
+      piece.ignoreEntities, templates, registries, region, rng, false, 18);
+
+  forEachTemplateDataMarker(
+      piece.templateId, placedPos, piece.rotation, piece.mirror, piece.pivot,
+      chunkBounds, templates, [&](std::string_view metadata, Pos worldPos) {
+        if (metadata == "chest") {
+          (void)region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
+                                     Blocks::AIR.defaultState(), 3);
+          const Pos chestPos{worldPos.x, worldPos.y - 1, worldPos.z};
+          if (chunkBounds.isInside(chestPos.x, chestPos.y, chestPos.z) &&
+              region.getBlockState(chestPos.x, chestPos.y, chestPos.z)
+                  .is(Blocks::CHEST)) {
+            nbt::Tag be = nbt::Tag::makeCompound();
+            be.put("id", nbt::Tag::makeString("minecraft:chest"));
+            be.put("x", nbt::Tag::makeInt(chestPos.x));
+            be.put("y", nbt::Tag::makeInt(chestPos.y));
+            be.put("z", nbt::Tag::makeInt(chestPos.z));
+            be.put("LootTable",
+                   nbt::Tag::makeString("minecraft:chests/igloo_chest"));
+            be.put("LootTableSeed", nbt::Tag::makeLong(rng.nextLong()));
+            (void)region.addPendingBlockEntity(std::move(be));
+          }
+        }
+      });
+
+  if (piece.templateId == "minecraft:igloo/top") {
+    const Pos tdDelta = StructureTemplate::transformPos(
+        Pos{3, 0, 5}, piece.mirror, piece.rotation, piece.pivot);
+    const Pos trapDoorPos{placedPos.x + tdDelta.x, placedPos.y + tdDelta.y,
+                          placedPos.z + tdDelta.z};
+    if (chunkBounds.isInside(trapDoorPos.x, trapDoorPos.y, trapDoorPos.z) &&
+        trapDoorPos.y - 1 >= region.minY()) {
+      const BlockState belowState = region.getBlockState(
+          trapDoorPos.x, trapDoorPos.y - 1, trapDoorPos.z);
+      if (!belowState.isAir() && !belowState.is(Blocks::LADDER)) {
+        (void)region.setBlockState(trapDoorPos.x, trapDoorPos.y, trapDoorPos.z,
+                                   Blocks::SNOW_BLOCK.defaultState(), 3);
+      }
+    }
+  }
+}
+
+void placeNetherFossilPiece(const StructurePiece &piece,
+                            const StructureTemplateCache &templates,
+                            const WorldgenRegistries &registries,
+                            WorldGenRegion &region,
+                            const BoundingBox &chunkBounds, RandomSource &rng) {
+  const auto *tmpl = templates.getOrLoad(piece.templateId);
+  if (!tmpl)
+    return;
+  (void)placeTemplateCore(
+      piece.templateId, piece.processorListId, piece.inlineProcessors,
+      piece.position, piece.position, piece.rotation, piece.mirror, piece.pivot,
+      chunkBounds, piece.liquidSettings, /*overwriteAirOnly=*/true, true,
+      piece.ignoreEntities, templates, registries, region, rng, false, 18);
+
+  const BoundingBox fossilBB = tmpl->boundingBox(
+      piece.position, piece.rotation, piece.pivot, piece.mirror);
+  auto positionalRandom =
+      LegacyRandomSource(region.seed())
+          .forkPositional()
+          .at(fossilBB.centerX(), fossilBB.centerY(), fossilBB.centerZ());
+  if (positionalRandom.nextFloat() < 0.5f) {
+    const int x = fossilBB.minX + positionalRandom.nextInt(fossilBB.xSpan());
+    const int y = fossilBB.minY;
+    const int z = fossilBB.minZ + positionalRandom.nextInt(fossilBB.zSpan());
+    if (chunkBounds.isInside(x, y, z) &&
+        region.getBlockState(x, y, z).isAir()) {
+      const Rotation ghastRot =
+          static_cast<Rotation>(positionalRandom.nextInt(4));
+      const BlockState ghastState =
+          rotateSingleState(Blocks::DRIED_GHAST.defaultState(), ghastRot);
+      (void)region.setBlockState(x, y, z, ghastState, 2);
+    }
+  }
 }
 
 } // namespace
@@ -1780,15 +2620,53 @@ void placeStructurePieceBlocks(const StructurePiece &piece,
       placeMansionOrEndCityPiece(piece, templates, registries, region,
                                  chunkBounds, rng);
       return;
+    case ProceduralPieceType::BuriedTreasure:
+      placeBuriedTreasurePiece(piece, region, chunkBounds, rng);
+      return;
+    case ProceduralPieceType::Igloo:
+      placeIglooPiece(piece, templates, registries, region, chunkBounds, rng);
+      return;
+    case ProceduralPieceType::NetherFossil:
+      placeNetherFossilPiece(piece, templates, registries, region, chunkBounds,
+                             rng);
+      return;
+    }
+    return;
+  }
+
+  const Pos refPos = piece.referencePos.value_or(piece.position);
+  if (piece.kind == StructurePiece::Kind::TemplatePlacement) {
+    if (piece.templateId.starts_with("minecraft:igloo/")) {
+      placeIglooPiece(piece, templates, registries, region, chunkBounds, rng);
+      return;
+    }
+    if (piece.templateId.starts_with("minecraft:nether_fossils/")) {
+      placeNetherFossilPiece(piece, templates, registries, region, chunkBounds,
+                             rng);
+      return;
+    }
+  }
+
+  if (!piece.poolChildren.empty()) {
+    for (const auto &child : piece.poolChildren) {
+      if (child.isFeature || child.templateId.empty())
+        continue;
+      (void)placeTemplateCore(
+          child.templateId, child.processorListId, child.inlineProcessors,
+          piece.position, refPos, piece.rotation, piece.mirror, piece.pivot,
+          chunkBounds, child.overrideLiquidSettings.value_or(piece.liquidSettings),
+          child.overwriteAirOnly, piece.rigidProjection, piece.ignoreEntities,
+          templates, registries, region, rng, false, 18);
     }
     return;
   }
 
   (void)placeTemplateCore(
-      piece.templateId, piece.processorListId, {}, piece.position,
-      piece.rotation, piece.mirror, piece.pivot, chunkBounds,
-      piece.liquidSettings, piece.overwriteAirOnly, piece.rigidProjection,
-      templates, registries, region, rng, false, 18);
+      piece.templateId, piece.processorListId, piece.inlineProcessors,
+      piece.position, refPos, piece.rotation, piece.mirror, piece.pivot,
+      chunkBounds, piece.liquidSettings, piece.overwriteAirOnly,
+      piece.rigidProjection, piece.ignoreEntities, templates, registries,
+      region, rng, false, 18);
 }
 
 bool placeStructureTemplateWithProcessors(
@@ -1798,10 +2676,10 @@ bool placeStructureTemplateWithProcessors(
     const StructureTemplateCache &templates,
     const WorldgenRegistries &registries, WorldGenRegion &region,
     RandomSource &rng, bool useRngForBlockRot, int flags) {
-  return placeTemplateCore(templateId, processorListId, {}, position, rotation,
-                           mirror, pivot, clipBounds, liquidSettings, false,
-                           true, templates, registries, region, rng,
-                           useRngForBlockRot, flags);
+  return placeTemplateCore(templateId, processorListId, {}, position, position,
+                           rotation, mirror, pivot, clipBounds, liquidSettings,
+                           false, true, false, templates, registries, region,
+                           rng, useRngForBlockRot, flags);
 }
 
 bool placeStructureTemplateWithCustomProcessors(
@@ -1813,9 +2691,10 @@ bool placeStructureTemplateWithCustomProcessors(
     RandomSource &rng, bool overwriteAirOnly, bool useRngForBlockRot,
     int flags, std::string_view processorListId) {
   return placeTemplateCore(templateId, processorListId, inlineProcessors,
-                           position, rotation, mirror, pivot, clipBounds,
-                           liquidSettings, overwriteAirOnly, true, templates,
-                           registries, region, rng, useRngForBlockRot, flags);
+                           position, position, rotation, mirror, pivot,
+                           clipBounds, liquidSettings, overwriteAirOnly, true,
+                           false, templates, registries, region, rng,
+                           useRngForBlockRot, flags);
 }
 
 void forEachTemplateDataMarker(

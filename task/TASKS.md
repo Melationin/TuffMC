@@ -790,3 +790,26 @@
   - `tuff_core` 防火墙零违例；`cmake --build build -j12` 全部 536 目标 0 错误；
   - `ctest --test-dir build --output-on-failure -j12`：**153 / 153 全部通过**（`29.81 s`，新增 `tag_registry`、`batch1_worldgen_fixes`、`batch1_blocks_containers`、`batch1_gameplay_fixes`、`batch2_tag_migration` 5 套回归测试）。
 - **明确没做**：未运行真实 26.1 JVM 服务端全量联机差分，兼容性结论仅代表源码对照与 C++ 回归测试，不声称与原版服务端完全等价。
+
+---
+
+### 2026-12-05 — 批次 3 世界生成结构模板实体/非 LootTable 方块实体、缺失地物、超平坦/调试生成器与刷怪器对齐（157/157 CTest）
+
+- **范围与源码依据（对照只读 Java 26.1 源码，排除实验性特性）**：
+  - **结构模板实体、非 `LootTable` 方块实体与处理器（`jigsaw.*`, `structure.*`, `structures/*`, `minecart.cpp`）**：
+    - `StructureTemplate::loadFromGzipNbtFile` 解析 `"entities"`，`placeTemplateCore` 按旋转/镜像变换生成村庄/堡垒/雪屋/前哨站模板实体，并修复 `sanitizeTemplateEntityNbt` 中 `erase` 后悬垂 `string_view` 与 `horse`/`piglin_brute` 兼容字段清理。
+    - `placeTemplateCore` 落盘全部非 `"LootTable"` 模板方块实体 NBT，恢复试炼密室 14 种 `trial_spawner` 与 2 种 `vault`、刷怪笼、感测体、讲台、酿造台等配置。
+    - 补齐 `ProcessorRule` 的 `AppendLoot`（古迹废墟可疑沙砾考古战利品）与 `AxisAlignedLinearPosTest`，修复 `BlockAgeProcessor`、`BlackstoneReplaceProcessor`（全 23 映射）、`LavaSubmergedBlockProcessor`、`CappedProcessor`、`BlockRotProcessor`、多调色板位置种子与内联处理器；`ListPoolElement` 放置全部子元素（不再截断为 `.front()`）。
+    - 补齐 `BuriedTreasure`（下沉掩埋 + 宝箱战利品）、`Igloo`（地表高度偏移 + `"chest"` 标记 + 活板门替换）、`NetherFossil`（灵魂沙扫描 + 26.1 `minecraft:dried_ghast`）；修复 `JungleTemple`/`SwampHut` 跨区块平均高度缓存、`MinecartChest` 战利品表解码，以及 Jigsaw/Template/SimpleBoxFill 结构片与 `TerrainAdjustment` 完整持久化。
+  - **4 个缺失地物与地物/谓词/树木对齐（`feature.*`, `feature_extra.cpp`, `tree_feature.cpp`）**：
+    - 实现 `coral_tree`、`coral_claw`、`coral_mushroom` 与 `pointed_dripstone`（消除 `warm_ocean_vegetation.json`/`pointed_dripstone.json` 的 `Unsupported`）。
+    - 修复 `EndSpikeFeature` 生成 `EndCrystal` 实体、`EndGatewayFeature` 写入 `exit_portal`/`ExactTeleport` BE NBT、`ScatteredOreFeature` 遵守 `discardChanceOnAirExposure`（远古残骸不再暴露空气），以及 `SimpleBlockFeature`（`scheduleTick`/`MossyCarpet`/`spore_blossom` 顶悬）、`SnowAndFreezeFeature`（3D 群系 + 方块光 `<10`）、`BlockPredicate`（`HasSturdyFace` 方向/`Solid`）、`LakeFeature` 冰面与 `PaleMossDecorator`/`HugeFungusFeature`/`SculkSpreader`。
+  - **生成器、维度与调度管线（`generator_factory.*`, `biome_source.*`, `chunk_generator.*`, `worldgen_scheduler.*`, `chunk_status.cpp`, `storage.cpp`, `server_worlds.cpp`, `chunk_storage.cpp`, `residency_persistence.cpp`）**：
+    - 新增 `FlatLevelSource`、`DebugLevelSource` 与 `CheckerboardColumnBiomeSource`；解析 `LevelStem.generator` 与 `generate_features`，支持自定义维度生成。
+    - `Carvers` 阶段填充 `r=1` 群系缓存；`WorldGenRegion` 对已落盘 `Full` 区块施加只读 `ImposterProtoChunk` 保护，并允许 `addPendingBlockEntity`/`addFreshEntity` 写入可写的 `writeRadius=1` 邻居区块；`World::installGeneratedProtoChunk` 保留计划刻与移动活塞，并在晋升/加载后处理阶段执行非流体方块的 `updateFromNeighbourShapes`。
+  - **末影龙、袭击、村庄围攻与刷怪器（`end_dragon_fight.cpp`, `raid.cpp`, `custom_spawners.*`, `natural_spawner.cpp`, `mob.*`, `tamable_and_pets.cpp`, `player.cpp`）**：
+    - 实现 `VillageSiege` 午夜僵尸围攻；接入运行时 `PathfinderMob::getWalkTargetValue >= 0` 与 `Ocelot` 刷怪检查；`EndDragonFight::spawnNewGatewayAt` 清理角空气并初始化 `EndGatewayBlockEntity`；`Raid` 校验 `entityTickPositionReady` 并播放 `event.raid.horn`；`WanderingTraderSpawner` 补齐 `SavedData` 持久化与羊驼拴绳 UUID；`ServerPlayer` 持久化 `TimeSinceRest`。
+- **构建、全量回归与 32×32 生成验证**：
+  - `cmake --build build -j12` 全部目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**157 / 157 全部通过**（新增 `batch3_structures`、`batch3_features`、`batch3_pipeline_gens`、`batch3_dragon_raid_spawn` 4 套回归测试）。
+  - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install`（1,024 区块）：`installed = 1024/1024`、`light_correct = 1024/1024`、`install_mismatch = 0/6144`、`0` 实体物化报错。
+- **明确没做**：未运行真实 26.1 JVM 服务端整图差分；`EndDragonFight` 的 `TicketType::Dragon` 接入 `WorldObservers`/`WorldChunkManager` 仍保留 `// TODO`。

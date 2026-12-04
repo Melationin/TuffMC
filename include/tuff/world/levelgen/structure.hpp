@@ -5,6 +5,7 @@
 // `StructureStart`、`StructurePiece` 与 24×24×24 高斯核地形适应节点 `Beardifier`。
 // 全部结构与结构集参数均从游戏资源文件（`assets/worldgen26_1/structure*`）加载，不硬编码配置表。
 
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/level/chunk_lifecycle.hpp"
 #include "tuff/world/level/engine_types.hpp"
@@ -31,6 +32,7 @@ namespace tuff {
 // 结构缓存挂在 BaseChunk::structureStartsRaw() 的不透明指针上；此处只前置声明，
 // 避免世界生成头反向包含区块存储头（chunk_section.hpp）。
 class BaseChunk;
+struct WorldTagBundle;
 } // namespace tuff
 
 namespace tuff::worldgen {
@@ -224,6 +226,100 @@ enum class ProceduralPieceType : std::uint8_t {
   MonumentSimpleRoom,
   MonumentSimpleTopRoom,
   MonumentWingRoom,
+
+  // Template-assisted surface/underground structures
+  BuriedTreasure,
+  Igloo,
+  NetherFossil,
+};
+
+struct RulePredicate {
+  enum class Kind : std::uint8_t {
+    AlwaysTrue,
+    BlockMatch,
+    BlockStateMatch,
+    TagMatch,
+    RandomBlockMatch,
+    RandomBlockStateMatch,
+  };
+  Kind kind = Kind::AlwaysTrue;
+  std::string blockOrTag;
+  BlockState matchState;
+  float probability = 1.0f;
+  const Block *resolvedBlock = nullptr;
+  std::uint16_t resolvedTagId = 0xFFFFu;
+  bool resolved = false;
+
+  void prepare() noexcept;
+  bool test(const BlockState &state, RandomSource &rng,
+            const WorldTagBundle *tags = nullptr) const;
+};
+
+struct PosRulePredicate {
+  enum class Kind : std::uint8_t {
+    AlwaysTrue,
+    LinearPos,
+    AxisAlignedLinearPos,
+  };
+  Kind kind = Kind::AlwaysTrue;
+  float minChance = 0.0f;
+  float maxChance = 0.0f;
+  int minDist = 0;
+  int maxDist = 0;
+  std::uint8_t axis = 1; // 0 = x, 1 = y, 2 = z
+
+  bool test(Pos inTemplatePos, Pos worldPos, Pos worldRef,
+            RandomSource &rng) const noexcept;
+};
+
+struct BlockEntityModifier {
+  enum class Kind : std::uint8_t {
+    Passthrough,
+    Clear,
+    AppendStatic,
+    AppendLoot,
+  };
+  Kind kind = Kind::Passthrough;
+  std::string lootTable;
+  std::optional<nbt::Tag> staticData;
+
+  void apply(RandomSource &rng, std::optional<nbt::Tag> &nbt) const;
+};
+
+struct ProcessorRule {
+  RulePredicate inputPredicate;
+  RulePredicate locationPredicate;
+  PosRulePredicate positionPredicate;
+  BlockState outputState;
+  BlockEntityModifier blockEntityModifier;
+};
+
+struct StructureProcessor {
+  enum class Kind : std::uint8_t {
+    Rule,
+    BlockRot,
+    ProtectedBlocks,
+    Capped,
+    BlackstoneReplace,
+    LavaSubmerged,
+    BlockAge,
+    Nop,
+  };
+  Kind kind = Kind::Nop;
+  std::vector<ProcessorRule> rules;
+  float integrity = 1.0f;
+  float mossiness = 0.0f;
+  std::string rotTag;
+  std::string protectedTag;
+  int capLimit = 0;
+  IntProvider capLimitProvider = IntProvider::constant(0);
+  bool hasCapLimitProvider = false;
+  std::vector<StructureProcessor> delegate;
+};
+
+struct StructureProcessorList {
+  std::string id;
+  std::vector<StructureProcessor> processors;
 };
 
 struct StructurePiece {
@@ -234,6 +330,15 @@ struct StructurePiece {
     ProceduralPiece,
   };
 
+  struct PoolChildElement {
+    bool isFeature = false;
+    bool overwriteAirOnly = false;
+    std::string templateId;
+    std::string processorListId;
+    std::vector<StructureProcessor> inlineProcessors;
+    std::optional<LiquidSettings> overrideLiquidSettings;
+  };
+
   Kind kind = Kind::PoolElement;
   BoundingBox boundingBox;
   int groundLevelDelta = 0;
@@ -242,11 +347,14 @@ struct StructurePiece {
   Mirror mirror = Mirror::None;
   Pos position{};
   Pos pivot{};
+  std::optional<Pos> referencePos;
   LiquidSettings liquidSettings = LiquidSettings::ApplyWaterlogging;
   bool overwriteAirOnly = false;
   bool ignoreEntities = false;
   std::string templateId;
   std::string processorListId;
+  std::vector<StructureProcessor> inlineProcessors;
+  std::vector<PoolChildElement> poolChildren;
   BlockState fillBlock; // used when kind == SimpleBoxFill
   std::vector<JigsawJunction> junctions;
 
@@ -259,6 +367,7 @@ struct StructurePiece {
   float integrity = 1.0f;
   std::string lootTable;
   std::vector<int> extraData;
+  mutable int cachedHeightPosition = -1;
 
   bool isCloseToChunk(ChunkTicketPos pos, int padding) const noexcept {
     const int minBlockX = pos.x * 16 - padding;

@@ -1,5 +1,6 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
@@ -515,8 +516,16 @@ void Mob::addAdditionalSaveData(nbt::Tag &compound) const {
     addTag(compound, "home_pos",
            makeIntArray({homePosition_.x, homePosition_.y, homePosition_.z}));
   }
-  if (leashed && (!extraNbt || extraNbt->get("leash") == nullptr))
+  if (leashHolderUuid_.has_value()) {
+    nbt::Tag leashTag = nbt::Tag::makeCompound();
+    leashTag.put("UUID", makeIntArray({(*leashHolderUuid_)[0],
+                                        (*leashHolderUuid_)[1],
+                                        (*leashHolderUuid_)[2],
+                                        (*leashHolderUuid_)[3]}));
+    addTag(compound, "leash", std::move(leashTag));
+  } else if (leashed && (!extraNbt || extraNbt->get("leash") == nullptr)) {
     addTag(compound, "Leashed", intTag(1, 1));
+  }
 }
 
 void Mob::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -583,10 +592,19 @@ void Mob::readAdditionalSaveData(const nbt::Tag &compound) {
     clearHome();
   }
 
-  if (auto le = integerField(compound, "Leashed"))
-    setLeashed(*le != 0);
-  else if (field(compound, "leash") != nullptr)
+  leashHolderUuid_.reset();
+  if (const nbt::Tag *leashTag = field(compound, "leash")) {
     setLeashed(true);
+    if (leashTag->isCompound()) {
+      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
+          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
+        const auto &ints = uuidTag->asInts();
+        leashHolderUuid_ = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
+      }
+    }
+  } else if (auto le = integerField(compound, "Leashed")) {
+    setLeashed(*le != 0);
+  }
 }
 
 bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
@@ -703,8 +721,10 @@ bool Mob::removeWhenFarAway(double distSqr) const {
 }
 
 bool Mob::checkSpawnRules(World &world, EntitySpawnReason reason) const {
-  (void)world;
   (void)reason;
+  // 对应 PathfinderMob.java:28-31：PathfinderMob 子类检查 getWalkTargetValue >= 0.0F。
+  if (const auto *pathfinder = dynamic_cast<const PathfinderMob *>(this))
+    return pathfinder->getWalkTargetValue(world, blockPosition()) >= 0.0f;
   return true;
 }
 
@@ -724,6 +744,8 @@ bool Mob::isSpawnUnobstructed(World &world) const {
 }
 
 bool Mob::checkSpawnObstruction(World &world) const {
+  if (typeName() == "minecraft:ocelot")
+    return checkOcelotSpawnObstruction(world);
   return !world.containsAnyLiquid(boundingBox()) && isSpawnUnobstructed(world);
 }
 

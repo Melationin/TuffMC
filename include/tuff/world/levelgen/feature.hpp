@@ -265,6 +265,9 @@ struct ConfiguredFeature {
     BasaltPillar,
     BonusChest,
     ChorusPlant,
+    CoralClaw,
+    CoralMushroom,
+    CoralTree,
     DeltaFeature,
     DripstoneCluster,
     EndGateway,
@@ -275,6 +278,7 @@ struct ConfiguredFeature {
     LargeDripstone,
     MonsterRoom,
     MultifaceGrowth,
+    PointedDripstone,
     RootSystem,
     SculkPatch,
     Spike,
@@ -494,6 +498,13 @@ struct ConfiguredFeature {
     float minBluntnessForWind = 0.6f;
   };
 
+  struct PointedDripstoneConfig {
+    float chanceOfTallerDripstone = 0.2f;
+    float chanceOfDirectionalSpread = 0.7f;
+    float chanceOfSpreadRadius2 = 0.5f;
+    float chanceOfSpreadRadius3 = 0.5f;
+  };
+
   struct GeodeConfig {
     BlockStateProvider fillingProvider;
     BlockStateProvider innerLayerProvider;
@@ -627,6 +638,7 @@ struct ConfiguredFeature {
 
   // EndSpike
   bool crystalInvulnerable = false;
+  std::optional<Pos> crystalBeamTarget;
   struct EndSpikeDef {
     int centerX = 0;
     int centerZ = 0;
@@ -653,6 +665,7 @@ struct ConfiguredFeature {
   DeltaConfig delta;
   DripstoneClusterConfig dripstoneCluster;
   LargeDripstoneConfig largeDripstone;
+  PointedDripstoneConfig pointedDripstone;
   GeodeConfig geode;
   RootSystemConfig rootSystem;
   UnderwaterMagmaConfig underwaterMagma;
@@ -701,9 +714,12 @@ bool regionSetBlockState(WorldGenRegion &region, int x, int y, int z,
                          const BlockState &state, int flags = 2);
 void regionMarkPosForPostprocessing(WorldGenRegion &region, int x, int y,
                                     int z);
+void regionScheduleBlockTick(WorldGenRegion &region, int x, int y, int z,
+                             const Block &block, int delay = 0);
 void regionScheduleFluidTick(WorldGenRegion &region, int x, int y, int z,
                              const Fluid &fluid, int delay = 0);
 bool blockMatchesFaceSturdyUp(const BlockState &state) noexcept;
+bool isBlockSolidState(const BlockState &state);
 } // namespace feature_detail
 
 bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,

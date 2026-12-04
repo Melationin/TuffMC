@@ -5,8 +5,10 @@
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/poi.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,45 @@ namespace tuff {
 namespace {
 
 constexpr double kPi = std::numbers::pi;
+
+bool isPositionEntityTicking(const World &world, Pos pos) {
+  if (world.observers().entityTickPositionReady)
+    return world.observers().entityTickPositionReady(pos);
+  return world.isChunkLoaded(pos.x >> 4, pos.z >> 4);
+}
+
+void playRaidHorn(World &world, Pos soundOrigin, const Raid &raid) {
+  // 对应 Raid.java:499-515 (`playSound` / `SoundEvents.RAID_HORN`)。
+  constexpr double kDistAway = 13.0;
+  constexpr double kRange = 64.0;
+  const Vec3 raidLoc{static_cast<double>(soundOrigin.x) + 0.5,
+                     static_cast<double>(soundOrigin.y) + 0.5,
+                     static_cast<double>(soundOrigin.z) + 0.5};
+  const auto players = world.players();
+  if (players.empty()) {
+    world.playSound("minecraft:event.raid.horn", SoundSource::Neutral,
+                    soundOrigin, 64.0f, 1.0f);
+    return;
+  }
+  for (Entity *ent : players) {
+    if (!ent || ent->isRemoved())
+      continue;
+    const Vec3 playerLoc = ent->position;
+    const double dx = raidLoc.x - playerLoc.x;
+    const double dz = raidLoc.z - playerLoc.z;
+    const double distBtwn = std::sqrt(dx * dx + dz * dz);
+    const bool inRaid =
+        ent->isAlive() && world.getRaidAt(ent->blockPosition()) == &raid;
+    if (distBtwn <= kRange || inRaid) {
+      const double x3 =
+          distBtwn > 1e-6 ? playerLoc.x + (kDistAway / distBtwn) * dx : raidLoc.x;
+      const double z3 =
+          distBtwn > 1e-6 ? playerLoc.z + (kDistAway / distBtwn) * dz : raidLoc.z;
+      world.playSound("minecraft:event.raid.horn", SoundSource::Neutral,
+                      Vec3{x3, playerLoc.y, z3}, 64.0f, 1.0f);
+    }
+  }
+}
 
 std::string_view raidStatusName(RaidStatus status) noexcept {
   switch (status) {
@@ -469,7 +510,7 @@ std::optional<Pos> Raid::findRandomSpawnPos(World &world, int maxTries) {
           }
         }
       }
-      if (!chunksOk)
+      if (!chunksOk || !isPositionEntityTicking(world, spawnPos))
         continue;
       const Pos below{spawnPos.x, spawnPos.y - 1, spawnPos.z};
       const bool okPlacement =
@@ -678,9 +719,7 @@ void Raid::tick(World &world) {
       } else {
         const bool hasCached = waveSpawnPos_.has_value();
         bool shouldTry = !hasCached && (raidCooldownTicks_ % 5 == 0);
-        if (hasCached &&
-            !world.isChunkLoaded(waveSpawnPos_->x >> 4,
-                                 waveSpawnPos_->z >> 4)) {
+        if (hasCached && !isPositionEntityTicking(world, *waveSpawnPos_)) {
           shouldTry = true;
         }
         if (shouldTry)
@@ -697,6 +736,7 @@ void Raid::tick(World &world) {
     if (ticksActive_ % 20 == 0)
       updateRaiders(world);
 
+    bool soundPlayed = false;
     int attempt = 0;
     while (shouldSpawnGroup()) {
       std::optional<Pos> spawnPos = waveSpawnPos_;
@@ -705,6 +745,10 @@ void Raid::tick(World &world) {
       if (spawnPos.has_value()) {
         started_ = true;
         spawnGroup(world, *spawnPos);
+        if (!soundPlayed) {
+          playRaidHorn(world, *spawnPos, *this);
+          soundPlayed = true;
+        }
       } else {
         ++attempt;
       }

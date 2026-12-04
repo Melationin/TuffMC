@@ -150,10 +150,21 @@ std::size_t spawnMobsForChunkGeneration(
   const int zo = chunkPos.z * 16;
   // 26.1 的刷怪谓词读取 `level.getRandom()`（WorldGenRegion 区块级独立随机源），
   // 绝不能从循环参数 `random` 消费 nextLong()（否则会整体偏移动物群落生成随机流）。
-  auto regionFactory =
-      XoroshiroRandomSource(region.seed()).forkPositional();
-  auto regionRng = regionFactory.fromHashOf("minecraft:worldgen_region_random");
-  Random ruleRandom(regionRng.forkPositional().at(xo, 0, zo).nextLong());
+  // TODO: WorldGenRegion / SpawnContext 尚不携带 NoiseGeneratorSettings::legacyRandomSource
+  // （chunk_generator.hpp 超出当前修改范围）；接通后按该标志切换 Legacy/Xoroshiro。
+  constexpr bool useLegacyRandomSource = false;
+  Random ruleRandom = [&]() {
+    if (useLegacyRandomSource) {
+      auto regionFactory = LegacyRandomSource(region.seed()).forkPositional();
+      auto regionRng =
+          regionFactory.fromHashOf("minecraft:worldgen_region_random");
+      return Random(regionRng.forkPositional().at(xo, 0, zo).nextLong());
+    }
+    auto regionFactory = XoroshiroRandomSource(region.seed()).forkPositional();
+    auto regionRng =
+        regionFactory.fromHashOf("minecraft:worldgen_region_random");
+    return Random(regionRng.forkPositional().at(xo, 0, zo).nextLong());
+  }();
   std::size_t spawned = 0;
 
   while (random.nextFloat() < settings.creatureSpawnProbability) {
@@ -213,11 +224,15 @@ std::size_t spawnMobsForChunkGeneration(
           // `checkSpawnObstruction` 只剩 `!containsAnyLiquid(boundingBox)`。
           if (pathfinderCheckSpawnRulesInRegion(region, anchor) &&
               !region.containsAnyLiquid(mob->boundingBox())) {
-            // 生成 worker 没有 World difficulty；specialMultiplier 取 1.0F
-            // （Normal 基准），与运行期使用 World::currentDifficultyAt 的差异记录在
-            // docs S-5“未实现项”。
+            // TODO: WorldGenRegion 尚无 World difficulty / dayTime / moonBrightness
+            // 快照（chunk_generator.hpp 超出当前修改范围）；暂以 Normal 初始难度
+            // 计算 DifficultyInstance 局域乘数，不再硬编码 1.0f。
+            const float specialMultiplier =
+                DifficultyInstance::create(Difficulty::Normal, 0, 0, 0.0f)
+                    .getSpecialMultiplier();
             groupData = mob->finalizeSpawn(
-                ruleRandom, 1.0f, groupData, EntitySpawnReason::ChunkGeneration);
+                ruleRandom, specialMultiplier, groupData,
+                EntitySpawnReason::ChunkGeneration);
             // 生成期实体必须先有可持久化 UUID：主线程安装时 `addEntity` 只对
             // 全零 UUID 重新分配，而 `decodeEntityNbt` 会保留标签里的值。
             mob->uuid = generateEntityUuid();

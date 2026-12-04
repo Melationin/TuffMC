@@ -7,6 +7,7 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/level/world_border.hpp"
+#include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/structure.hpp"
 #include <algorithm>
 #include <bit>
@@ -965,7 +966,8 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
 }
 
 std::vector<DimensionStem>
-parseDimensionsCompound(const Tag &dimensionsTag) {
+parseDimensionsCompound(const Tag &dimensionsTag,
+                        worldgen::WorldGenSettingsSpec *outWorldGenSpec = nullptr) {
   if (!dimensionsTag.isCompound())
     throw nbt::Error("invalid dimensions compound");
   std::vector<DimensionStem> out;
@@ -998,6 +1000,13 @@ parseDimensionsCompound(const Tag &dimensionsTag) {
       stem.type = parseDimensionTypeCompound(*typeTag, dimId);
     } else {
       throw nbt::Error("invalid dimension type tag for " + dimId);
+    }
+    if (outWorldGenSpec != nullptr) {
+      if (const Tag *genTag = stemTag.get("generator")) {
+        if (auto genSpec = worldgen::parseGeneratorCompound(*genTag)) {
+          outWorldGenSpec->dimensionGenerators[dimId] = std::move(*genSpec);
+        }
+      }
     }
     out.push_back(std::move(stem));
   }
@@ -1340,6 +1349,7 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   }
   const auto settingsPath =
       worldDir / "data" / "minecraft" / "world_gen_settings.dat";
+  worldgen::WorldGenSettingsSpec worldGenSpec;
   if (std::filesystem::exists(settingsPath)) {
     auto settings = nbt::parse(nbt::decompress(file(settingsPath), 31));
     if (integer(settings, "DataVersion") != 4786)
@@ -1347,13 +1357,28 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
           "unsupported world generation DataVersion (expected 26.1: 4786)");
     const Tag &settingsData = required(settings, "data", 10);
     result.seed = required(settingsData, "seed", 4).asNumber();
+    if (settingsData.get("generate_features")) {
+      worldGenSpec.generateFeatures =
+          boolOr(settingsData, "generate_features", true);
+    } else if (settingsData.get("generate_structures")) {
+      worldGenSpec.generateFeatures =
+          boolOr(settingsData, "generate_structures", true);
+    }
     if (const Tag *dims = settingsData.get("dimensions"))
-      result.dimensions = parseDimensionsCompound(*dims);
+      result.dimensions = parseDimensionsCompound(*dims, &worldGenSpec);
   } else if (auto settings = dataTag.get("WorldGenSettings")) {
     result.seed = required(*settings, "seed", 4).asNumber();
+    if (settings->get("generate_features")) {
+      worldGenSpec.generateFeatures =
+          boolOr(*settings, "generate_features", true);
+    } else if (settings->get("generate_structures")) {
+      worldGenSpec.generateFeatures =
+          boolOr(*settings, "generate_structures", true);
+    }
     if (const Tag *dims = settings->get("dimensions"))
-      result.dimensions = parseDimensionsCompound(*dims);
+      result.dimensions = parseDimensionsCompound(*dims, &worldGenSpec);
   }
+  worldgen::registerParsedWorldGenSettings(worldDir, std::move(worldGenSpec));
   result.clearWeatherTime = intOr(dataTag, "clearWeatherTime", 0);
   result.rainTime = intOr(dataTag, "rainTime", 0);
   result.thunderTime = intOr(dataTag, "thunderTime", 0);

@@ -1,0 +1,478 @@
+#include "tuff/core/nbt.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/worldgen.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace tuff;
+using namespace tuff::worldgen;
+
+struct RegionFixture {
+  std::vector<std::shared_ptr<ProtoChunk>> chunks;
+  std::vector<BaseChunk *> grid;
+  std::unique_ptr<WorldGenRegion> region;
+
+  RegionFixture(const NoiseBasedChunkGenerator &gen, std::int64_t seed,
+                std::string defaultBiome = "minecraft:plains") {
+    chunks.reserve(9);
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        auto pc = std::make_unique<ProtoChunk>(
+            ChunkTicketPos{dx, dz}, gen.minY(), gen.height(), defaultBiome);
+        pc->primeHeightmaps(ChunkStatus::features().heightmapsAfter());
+        pc->setPersistedStatus(ChunkStatusId::Carvers);
+        chunks.push_back(std::shared_ptr<ProtoChunk>(std::move(pc)));
+      }
+    }
+    grid.resize(9, nullptr);
+    for (std::size_t i = 0; i < 9; ++i)
+      grid[i] = chunks[i].get();
+    const auto &step =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
+    region = std::make_unique<WorldGenRegion>(step, *chunks[4], grid, 1, seed);
+  }
+
+  ProtoChunk &center() { return *chunks[4]; }
+
+  void fill(int minY, int maxY, const BlockState &state) {
+    for (auto &pc : chunks) {
+      for (int lx = 0; lx < 16; ++lx) {
+        for (int lz = 0; lz < 16; ++lz) {
+          for (int y = minY; y <= maxY; ++y)
+            pc->setBlockState(lx, y, lz, state);
+        }
+      }
+    }
+  }
+
+  void setWorld(int x, int y, int z, const BlockState &state) {
+    const int cx = (x >> 4) + 1;
+    const int cz = (z >> 4) + 1;
+    if (cx >= 0 && cx < 3 && cz >= 0 && cz < 3) {
+      chunks[static_cast<std::size_t>(cz * 3 + cx)]->setBlockState(
+          x & 15, y, z & 15, state);
+    }
+  }
+};
+
+std::map<std::string, int> countBlocks(const BaseChunk &chunk) {
+  std::map<std::string, int> counts;
+  const int x0 = chunk.pos().x << 4;
+  const int z0 = chunk.pos().z << 4;
+  for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        ++counts[chunk.getBlockState(x0 + lx, y, z0 + lz).name()];
+      }
+    }
+  }
+  return counts;
+}
+
+void assertInlineNoUnsupported(const ConfiguredFeature &cf) {
+  for (const auto &entry : cf.weightedFeatures) {
+    if (entry.feature && entry.feature->inlineFeature) {
+      assert(entry.feature->inlineFeature->kind !=
+             ConfiguredFeature::Kind::Unsupported);
+      assertInlineNoUnsupported(*entry.feature->inlineFeature);
+    }
+  }
+  for (const auto &pf : cf.randomFeatures) {
+    if (pf && pf->inlineFeature) {
+      assert(pf->inlineFeature->kind != ConfiguredFeature::Kind::Unsupported);
+      assertInlineNoUnsupported(*pf->inlineFeature);
+    }
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc < 2) {
+    std::cerr << "usage: batch3_features_test <assets/worldgen26_1>\n";
+    return 2;
+  }
+  const std::filesystem::path worldgenDir(argv[1]);
+  const WorldgenRegistries reg =
+      WorldgenRegistries::loadFromDirectory(worldgenDir);
+  const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+  const auto *neSettings = reg.findNoiseSettings("minecraft:nether");
+  const auto *endSettings = reg.findNoiseSettings("minecraft:end");
+  assert(owSettings && neSettings && endSettings);
+
+  auto owBiomes = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createOverworld());
+  auto neBiomes = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createNether());
+  auto endBiomes = std::make_shared<TheEndBiomeSource>();
+
+  NoiseBasedChunkGenerator owGen(reg, *owSettings, owBiomes);
+  NoiseBasedChunkGenerator neGen(reg, *neSettings, neBiomes,
+                                 tuff::netherDimensionType().minY,
+                                 tuff::netherDimensionType().height);
+  NoiseBasedChunkGenerator endGen(reg, *endSettings, endBiomes,
+                                  tuff::endDimensionType().minY,
+                                  tuff::endDimensionType().height);
+
+  constexpr std::int64_t kSeed = 987654321LL;
+
+  // 1. warm_ocean_vegetation (coral_tree, coral_claw, coral_mushroom) & pointed_dripstone parse without Unsupported
+  {
+    const ConfiguredFeature *warmOcean =
+        reg.findConfiguredFeature("minecraft:warm_ocean_vegetation");
+    assert(warmOcean != nullptr);
+    assert(warmOcean->randomFeatures.size() == 3);
+    assertInlineNoUnsupported(*warmOcean);
+    assert(warmOcean->randomFeatures[0]->inlineFeature->kind ==
+           ConfiguredFeature::Kind::CoralTree);
+    assert(warmOcean->randomFeatures[1]->inlineFeature->kind ==
+           ConfiguredFeature::Kind::CoralClaw);
+    assert(warmOcean->randomFeatures[2]->inlineFeature->kind ==
+           ConfiguredFeature::Kind::CoralMushroom);
+
+    const ConfiguredFeature *pointedDrip =
+        reg.findConfiguredFeature("minecraft:pointed_dripstone");
+    assert(pointedDrip != nullptr);
+    assert(pointedDrip->randomFeatures.size() == 2);
+    assertInlineNoUnsupported(*pointedDrip);
+    assert(pointedDrip->randomFeatures[0]->inlineFeature->kind ==
+           ConfiguredFeature::Kind::PointedDripstone);
+    assert(pointedDrip->randomFeatures[1]->inlineFeature->kind ==
+           ConfiguredFeature::Kind::PointedDripstone);
+
+    auto countCoralBlocks = [&](const BaseChunk &c) {
+      int n = 0;
+      for (const auto &[name, cnt] : countBlocks(c)) {
+        const Block *b = findBlockByName(name);
+        if (b && blockHasTag(*b, "minecraft:coral_blocks").value_or(false))
+          n += cnt;
+      }
+      return n;
+    };
+
+    for (std::size_t idx = 0; idx < 3; ++idx) {
+      RegionFixture fx(owGen, kSeed + static_cast<std::int64_t>(idx));
+      fx.fill(40, 44, Blocks::SAND.defaultState());
+      fx.fill(45, 62, Blocks::WATER.defaultState());
+      XoroshiroRandomSource rng(kSeed + 100 + static_cast<std::int64_t>(idx));
+      const ConfiguredFeature *coralCf =
+          warmOcean->randomFeatures[idx]->inlineFeature.get();
+      assert(coralCf->place(*fx.region, owGen, kSeed, rng, Pos{8, 46, 8}));
+      assert(countCoralBlocks(fx.center()) > 0);
+    }
+
+    // Pointed dripstone (both ceiling stalactite and floor stalagmite via placed feature)
+    {
+      RegionFixture fx(owGen, kSeed + 10);
+      fx.fill(40, 44, Blocks::STONE.defaultState());
+      fx.fill(55, 60, Blocks::STONE.defaultState());
+      XoroshiroRandomSource rng(kSeed + 200);
+      assert(pointedDrip->place(*fx.region, owGen, kSeed, rng, Pos{8, 50, 8}));
+      const auto counts = countBlocks(fx.center());
+      assert(counts.count("minecraft:dripstone_block") &&
+             counts.at("minecraft:dripstone_block") >= 1);
+      assert(counts.count("minecraft:pointed_dripstone") &&
+             counts.at("minecraft:pointed_dripstone") >= 1);
+    }
+  }
+
+  // 2. EndSpikeFeature spawns EndCrystal entity via WorldGenRegion::addFreshEntity
+  {
+    ConfiguredFeature spikeCf;
+    spikeCf.kind = ConfiguredFeature::Kind::EndSpike;
+    spikeCf.crystalInvulnerable = true;
+    spikeCf.crystalBeamTarget = Pos{0, 128, 0};
+    spikeCf.endSpikes.push_back(
+        ConfiguredFeature::EndSpikeDef{8, 8, 2, 76, true});
+
+    RegionFixture fx(endGen, kSeed);
+    XoroshiroRandomSource rng(kSeed + 300);
+    assert(spikeCf.place(*fx.region, endGen, kSeed, rng, Pos{8, 0, 8}));
+    assert(fx.center().getBlockState(8, 76, 8).is(Blocks::BEDROCK));
+    assert(fx.center().getBlockState(8, 77, 8).is(Blocks::FIRE));
+    assert(fx.center().entities().size() == 1);
+
+    const nbt::Tag &cTag = fx.center().entities().front();
+    assert(cTag.get("id")->asStringView() == "minecraft:end_crystal");
+    const auto &posList = cTag.get("Pos")->asList();
+    assert(std::abs(posList[0].asReal() - 8.5) < 1e-9);
+    assert(std::abs(posList[1].asReal() - 77.0) < 1e-9);
+    assert(std::abs(posList[2].asReal() - 8.5) < 1e-9);
+    assert(cTag.get("Invulnerable")->asNumber() == 1);
+    assert(cTag.get("beam_target")->asInts() ==
+           std::vector<std::int32_t>({0, 128, 0}));
+
+    World world(endGen.minY(), endGen.minY() + endGen.height());
+    assert(world.installGeneratedProtoChunk(fx.chunks[4]));
+    bool foundCrystal = false;
+    for (const auto &ent : world.entities) {
+      if (auto *ec = dynamic_cast<EndCrystal *>(ent.get())) {
+        foundCrystal = true;
+        assert(ec->isInvulnerable());
+        assert(ec->getBeamTarget() == (Pos{0, 128, 0}));
+        assert(std::abs(ec->position.x - 8.5) < 1e-9);
+        assert(std::abs(ec->position.y - 77.0) < 1e-9);
+        assert(std::abs(ec->position.z - 8.5) < 1e-9);
+      }
+    }
+    assert(foundCrystal);
+  }
+
+  // 3. EndGatewayFeature writes exit_portal & ExactTeleport pending BE NBT
+  {
+    ConfiguredFeature gwCf;
+    gwCf.kind = ConfiguredFeature::Kind::EndGateway;
+    gwCf.endGateway.exact = true;
+    gwCf.endGateway.exit = Pos{100, 64, -200};
+
+    RegionFixture fx(endGen, kSeed);
+    XoroshiroRandomSource rng(kSeed + 400);
+    assert(gwCf.place(*fx.region, endGen, kSeed, rng, Pos{8, 70, 8}));
+    assert(fx.center().getBlockState(8, 70, 8).is(Blocks::END_GATEWAY));
+
+    bool foundPending = false;
+    for (const nbt::Tag &beTag : fx.center().pendingBlockEntities()) {
+      if (beTag.get("id") &&
+          beTag.get("id")->asStringView() == "minecraft:end_gateway") {
+        foundPending = true;
+        assert(beTag.get("exit_portal")->asInts() ==
+               std::vector<std::int32_t>({100, 64, -200}));
+        assert(beTag.get("ExactTeleport")->asNumber() == 1);
+      }
+    }
+    assert(foundPending);
+
+    World world(endGen.minY(), endGen.minY() + endGen.height());
+    assert(world.installGeneratedProtoChunk(fx.chunks[4]));
+    auto be = world.getBlockEntity<EndGatewayBlockEntity>(Pos{8, 70, 8});
+    assert(be != nullptr);
+    assert(be->exitPortal == (Pos{100, 64, -200}));
+    assert(be->exactTeleport);
+  }
+
+  // 4. ScatteredOreFeature honors discardChanceOnAirExposure = 1.0f
+  {
+    const ConfiguredFeature *debris =
+        reg.findConfiguredFeature("minecraft:ore_ancient_debris_large");
+    assert(debris != nullptr);
+    assert(debris->kind == ConfiguredFeature::Kind::ScatteredOre);
+    assert(debris->discardChanceOnAirExposure == 1.0f);
+
+    // 4a. When embedded in netherrack surrounded by air (checkerboard), every netherrack block is air-exposed
+    {
+      RegionFixture fx(neGen, kSeed);
+      for (int y = 8; y <= 24; ++y) {
+        for (int lx = 0; lx < 16; ++lx) {
+          for (int lz = 0; lz < 16; ++lz) {
+            if (((lx + y + lz) & 1) == 0)
+              fx.center().setBlockState(lx, y, lz,
+                                        Blocks::NETHERRACK.defaultState());
+          }
+        }
+      }
+      XoroshiroRandomSource rng(kSeed + 500);
+      assert(debris->place(*fx.region, neGen, kSeed, rng, Pos{8, 16, 8}));
+      const auto counts = countBlocks(fx.center());
+      assert(counts.count("minecraft:ancient_debris") == 0);
+    }
+
+    // 4b. When buried in solid netherrack, ancient_debris places cleanly
+    {
+      RegionFixture fx(neGen, kSeed);
+      fx.fill(4, 28, Blocks::NETHERRACK.defaultState());
+      XoroshiroRandomSource rng(kSeed + 501);
+      assert(debris->place(*fx.region, neGen, kSeed, rng, Pos{8, 16, 8}));
+      const auto counts = countBlocks(fx.center());
+      assert(counts.count("minecraft:ancient_debris") &&
+             counts.at("minecraft:ancient_debris") > 0);
+    }
+  }
+
+  // 5. BlockPredicate::HasSturdyFace ("down"), Solid (isSolid), Unobstructed, and ceiling VegetationPatch
+  {
+    RegionFixture fx(owGen, kSeed);
+    // Top slab has sturdy UP face, non-sturdy DOWN face; bottom slab has sturdy DOWN face, non-sturdy UP face
+    fx.setWorld(8, 65, 8, Blocks::STONE_SLAB.defaultState().with("type", "top"));
+    fx.setWorld(8, 66, 8, Blocks::STONE_SLAB.defaultState().with("type", "bottom"));
+    fx.setWorld(8, 67, 8, Blocks::ICE.defaultState());
+    fx.setWorld(8, 68, 8, Blocks::SHORT_GRASS.defaultState());
+
+    BlockPredicate downPred;
+    downPred.kind = BlockPredicate::Kind::HasSturdyFace;
+    downPred.direction = Direction::Down;
+    assert(!downPred.test(*fx.region, Pos{8, 65, 8}));
+    assert(downPred.test(*fx.region, Pos{8, 66, 8}));
+
+    BlockPredicate upPred;
+    upPred.kind = BlockPredicate::Kind::HasSturdyFace;
+    upPred.direction = Direction::Up;
+    assert(upPred.test(*fx.region, Pos{8, 65, 8}));
+    assert(!upPred.test(*fx.region, Pos{8, 66, 8}));
+
+    BlockPredicate solidPred;
+    solidPred.kind = BlockPredicate::Kind::Solid;
+    assert(solidPred.test(*fx.region, Pos{8, 67, 8}));  // ice: solid=true, conductor=false
+    assert(!solidPred.test(*fx.region, Pos{8, 68, 8})); // short_grass: solid=false
+
+    BlockPredicate unobPred;
+    unobPred.kind = BlockPredicate::Kind::Unobstructed;
+    assert(unobPred.test(*fx.region, Pos{8, 67, 8}));
+  }
+
+  // 6. SimpleBlockFeature: ceiling spore_blossom, closed_eyeblossom scheduleTick, pale_moss_vegetation, waterlogged small_dripleaf
+  {
+    // 6a. spore_blossom
+    const ConfiguredFeature *sporeCf =
+        reg.findConfiguredFeature("minecraft:spore_blossom");
+    assert(sporeCf != nullptr);
+    {
+      RegionFixture fx(owGen, kSeed);
+      fx.setWorld(8, 63, 8, Blocks::STONE.defaultState()); // floor only, air above -> must FAIL
+      XoroshiroRandomSource rng(kSeed + 600);
+      assert(!sporeCf->place(*fx.region, owGen, kSeed, rng, Pos{8, 64, 8}));
+      assert(fx.center().getBlockState(8, 64, 8).isAir());
+
+      fx.setWorld(8, 63, 8, Blocks::AIR.defaultState());
+      fx.setWorld(8, 65, 8, Blocks::STONE.defaultState()); // ceiling only -> must SUCCEED
+      assert(sporeCf->place(*fx.region, owGen, kSeed, rng, Pos{8, 64, 8}));
+      assert(fx.center().getBlockState(8, 64, 8).is(Blocks::SPORE_BLOSSOM));
+    }
+
+    // 6b. closed_eyeblossom scheduleTick
+    const ConfiguredFeature *eyeCf =
+        reg.findConfiguredFeature("minecraft:flower_pale_garden");
+    assert(eyeCf != nullptr);
+    assert(eyeCf->scheduleTick);
+    {
+      RegionFixture fx(owGen, kSeed);
+      fx.setWorld(8, 63, 8, Blocks::GRASS_BLOCK.defaultState());
+      XoroshiroRandomSource rng(kSeed + 601);
+      assert(eyeCf->place(*fx.region, owGen, kSeed, rng, Pos{8, 64, 8}));
+      assert(fx.center().getBlockState(8, 64, 8).is(Blocks::CLOSED_EYEBLOSSOM));
+      assert(fx.center().blockTicks().size() == 1);
+      const auto &tk = fx.center().blockTicks().front();
+      assert(tk.id == "minecraft:closed_eyeblossom");
+      assert(tk.x == 8 && tk.y == 64 && tk.z == 8 && tk.delay == 1);
+    }
+
+    // 6c. pale_moss_vegetation (MossyCarpetBlock::placeAt)
+    const ConfiguredFeature *mossVeg =
+        reg.findConfiguredFeature("minecraft:pale_moss_vegetation");
+    assert(mossVeg != nullptr);
+    {
+      bool placedCarpet = false;
+      for (int attempt = 0; attempt < 32 && !placedCarpet; ++attempt) {
+        RegionFixture fx(owGen, kSeed);
+        fx.setWorld(8, 63, 8, Blocks::PALE_MOSS_BLOCK.defaultState());
+        fx.setWorld(9, 64, 8, Blocks::PALE_OAK_LOG.defaultState());
+        XoroshiroRandomSource rng(kSeed + 700 + attempt);
+        assert(mossVeg->place(*fx.region, owGen, kSeed, rng, Pos{8, 64, 8}));
+        const BlockState st = fx.center().getBlockState(8, 64, 8);
+        if (st.is(Blocks::PALE_MOSS_CARPET)) {
+          placedCarpet = true;
+          assert(st.getView("bottom") == "true");
+          assert(st.getView("east") == "low" || st.getView("east") == "tall");
+        }
+      }
+      assert(placedCarpet);
+    }
+
+    // 6d. waterlogged small_dripleaf
+    const ConfiguredFeature *dripleafCf =
+        reg.findConfiguredFeature("minecraft:dripleaf");
+    assert(dripleafCf != nullptr);
+    assert(!dripleafCf->randomFeatures.empty());
+    const ConfiguredFeature *smallDripleafCf =
+        dripleafCf->randomFeatures[0]->inlineFeature.get();
+    assert(smallDripleafCf != nullptr);
+    {
+      RegionFixture fx(owGen, kSeed);
+      fx.setWorld(8, 62, 8, Blocks::CLAY.defaultState());
+      fx.setWorld(8, 63, 8, Blocks::WATER.defaultState());
+      XoroshiroRandomSource rng(kSeed + 800);
+      assert(smallDripleafCf->place(*fx.region, owGen, kSeed, rng, Pos{8, 63, 8}));
+      const BlockState lower = fx.center().getBlockState(8, 63, 8);
+      const BlockState upper = fx.center().getBlockState(8, 64, 8);
+      assert(lower.is(Blocks::SMALL_DRIPLEAF));
+      assert(lower.getView("half") == "lower");
+      assert(lower.getView("waterlogged") == "true");
+      assert(upper.is(Blocks::SMALL_DRIPLEAF));
+      assert(upper.getView("half") == "upper");
+      assert(upper.getView("waterlogged") == "false");
+    }
+  }
+
+  // 7. ConfiguredFeature::place guards origin with ensureCanWrite
+  {
+    RegionFixture fx(owGen, kSeed);
+    const ConfiguredFeature *sporeCf =
+        reg.findConfiguredFeature("minecraft:spore_blossom");
+    assert(sporeCf != nullptr);
+    XoroshiroRandomSource rng(kSeed + 900);
+    // Out-of-bounds write chunk (writeRadius = 1 -> chunk x=2 is outside [-1, 1])
+    assert(!sporeCf->place(*fx.region, owGen, kSeed, rng, Pos{32, 64, 8}));
+  }
+
+  // 8. SnowAndFreezeFeature respects LightLayer.BLOCK < 10 and 3D biome
+  {
+    const ConfiguredFeature *freezeCf =
+        reg.findConfiguredFeature("minecraft:freeze_top_layer");
+    assert(freezeCf != nullptr);
+    RegionFixture fx(owGen, kSeed, "minecraft:snowy_plains");
+    fx.fill(60, 62, Blocks::STONE.defaultState());
+    fx.fill(63, 63, Blocks::WATER.defaultState());
+
+    auto preLight = std::make_shared<PrecomputedChunkLight>();
+    preLight->isLightOn = true;
+    const int secCount = fx.center().sectionCount();
+    preLight->blockLayers.resize(static_cast<std::size_t>(secCount + 2));
+    preLight->skyLayers.resize(static_cast<std::size_t>(secCount + 2));
+    const std::size_t layerIdx =
+        static_cast<std::size_t>((63 >> 4) - (fx.center().minSectionY() - 1));
+    // Set block light >= 10 at (8, 63, 8) and (8, 64, 8)
+    preLight->blockLayers[layerIdx] = LightLayerSnapshot::mixedEmpty();
+    preLight->blockLayers[layerIdx + 1] = LightLayerSnapshot::mixedEmpty();
+    preLight->blockLayers[layerIdx].writeCell(lightIndex(8, 63 & 15, 8), 12);
+    preLight->blockLayers[layerIdx + 1].writeCell(lightIndex(8, 64 & 15, 8), 12);
+    fx.center().setPrecomputedLight(preLight);
+
+    XoroshiroRandomSource rng(kSeed + 1000);
+    assert(freezeCf->place(*fx.region, owGen, kSeed, rng, Pos{0, 0, 0}));
+    // Lit water at (8, 63, 8) must remain water; unlit water at (4, 63, 4) freezes to ice
+    assert(fx.center().getBlockState(8, 63, 8).is(Blocks::WATER));
+    assert(fx.center().getBlockState(4, 63, 4).is(Blocks::ICE));
+  }
+
+  // 9. HugeFungusFeature planted=true destroys replaceable non-air blocks above solid support
+  {
+    const ConfiguredFeature *fungusCf =
+        reg.findConfiguredFeature("minecraft:crimson_fungus_planted");
+    assert(fungusCf != nullptr);
+    assert(fungusCf->hugeFungus.planted);
+    RegionFixture fx(neGen, kSeed);
+    fx.fill(35, 39, Blocks::NETHERRACK.defaultState());
+    fx.setWorld(8, 39, 8, Blocks::CRIMSON_NYLIUM.defaultState());
+    fx.setWorld(8, 40, 8, Blocks::CRIMSON_FUNGUS.defaultState());
+    XoroshiroRandomSource rng(kSeed + 1100);
+    assert(fungusCf->place(*fx.region, neGen, kSeed, rng, Pos{8, 40, 8}));
+    assert(fx.center().getBlockState(8, 40, 8).is(Blocks::CRIMSON_STEM));
+  }
+
+  std::cout << "batch3_features_test passed!\n";
+  return 0;
+}

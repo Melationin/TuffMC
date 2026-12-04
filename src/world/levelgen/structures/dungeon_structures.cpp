@@ -489,8 +489,8 @@ bool createMinecartChest(WorldGenRegion &region, const StructurePiece &p,
     msPlaceBlock(region, p, rail, x, y, z, chunkBounds, isMesa);
 
     const std::int64_t lootSeed = rng.nextLong();
-    // TODO: 确认 MinecartChest 实体解码器后续支持 LootTable / LootTableSeed 惰性物化；
-    // 此处按原版 26.1 完整写入 `minecraft:chest_minecart` 生成期实体 NBT。
+    // 写入原版 26.1 `minecraft:chest_minecart` 实体 NBT（MinecartChest
+    // 解码器会在具备 LootTableRegistry 的世界中自动物化战利品）。
     const Seed128bit uuidBits = random_support::upgradeSeedTo128bit(
         lootSeed ^ positionalSeedHash(pos.x, pos.y, pos.z));
     std::int32_t u0 = static_cast<std::int32_t>(

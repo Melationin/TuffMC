@@ -213,6 +213,12 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
             options.worldgenDirectory));
   }
 
+  const auto parsedWorldGen = worldgen::findParsedWorldGenSettings(worldDir);
+  const bool generateFeatures =
+      parsedWorldGen ? parsedWorldGen->generateFeatures : true;
+  const worldgen::WorldgenRegistries *registriesPtr =
+      set.worldgenRegistries_ ? &*set.worldgenRegistries_ : nullptr;
+
   for (const DimensionStem &stem : set.metadata_.dimensions) {
     if (!filterSet.empty() && !filterSet.contains(stem.id))
       continue;
@@ -229,23 +235,36 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setRandomSequenceSeedOverride(set.metadata_.seed);
     if (set.lootTables_)
       level->world->setLootTables(set.lootTables_);
-    if (set.worldgenRegistries_) {
-      level->generator = worldgen::createVanillaChunkGenerator(
-          *set.worldgenRegistries_, stem.id, stem.type);
-      if (!level->generator) {
-        std::cerr << "WORLDGEN unsupported dimension " << stem.id
-                  << ": missing chunks will not be generated" << std::endl;
-      } else {
-        // S-3：生成期刷怪开关必须由主线程显式交给生成器（worker 只读快照）。
-        // spawnMobs 来自 game_rules.dat / 旧 level.dat 的 minecraft:spawn_mobs；
-        // hasCeiling 来自维度类型（下界 true）。`disableMobGeneration` 由
-        // NoiseGeneratorSettings 自己携带，不需要在这里传。
-        worldgen::SpawnContext spawnContext;
-        spawnContext.spawnMobs = set.metadata_.gameRules.spawnMobs;
-        spawnContext.hasCeiling = stem.type.hasCeiling;
-        spawnContext.skyLightEnabled = stem.type.hasSkyLight;
-        level->generator->setSpawnContext(spawnContext);
+    const worldgen::LevelStemGeneratorSpec *dimGenSpec = nullptr;
+    if (parsedWorldGen) {
+      if (auto it = parsedWorldGen->dimensionGenerators.find(stem.id);
+          it != parsedWorldGen->dimensionGenerators.end()) {
+        dimGenSpec = &it->second;
       }
+    }
+    if (dimGenSpec != nullptr) {
+      level->generator = worldgen::createChunkGenerator(
+          registriesPtr, stem.id, stem.type, *dimGenSpec, generateFeatures);
+    } else if (registriesPtr != nullptr) {
+      level->generator = worldgen::createVanillaChunkGenerator(
+          *registriesPtr, stem.id, stem.type);
+      if (level->generator)
+        level->generator->setGenerateStructuresEnabled(generateFeatures);
+    }
+    if ((registriesPtr != nullptr || dimGenSpec != nullptr) &&
+        !level->generator) {
+      std::cerr << "WORLDGEN unsupported dimension " << stem.id
+                << ": missing chunks will not be generated" << std::endl;
+    } else if (level->generator) {
+      // S-3：生成期刷怪开关必须由主线程显式交给生成器（worker 只读快照）。
+      // spawnMobs 来自 game_rules.dat / 旧 level.dat 的 minecraft:spawn_mobs；
+      // hasCeiling 来自维度类型（下界 true）。`disableMobGeneration` 由
+      // NoiseGeneratorSettings 自己携带，不需要在这里传。
+      worldgen::SpawnContext spawnContext;
+      spawnContext.spawnMobs = set.metadata_.gameRules.spawnMobs;
+      spawnContext.hasCeiling = stem.type.hasCeiling;
+      spawnContext.skyLightEnabled = stem.type.hasSkyLight;
+      level->generator->setSpawnContext(spawnContext);
     }
     level->world->setGameTime(set.metadata_.gameTime);
     level->world->setDifficulty(set.metadata_.difficulty);

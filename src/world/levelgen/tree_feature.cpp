@@ -1579,7 +1579,7 @@ void runTreeDecorators(
       if (shuffled.empty())
         break;
       const Pos origin = *std::min_element(
-          logsList.begin(), logsList.end(),
+          shuffled.begin(), shuffled.end(),
           [](Pos a, Pos b) { return a.y < b.y; });
       if (rng.nextFloat() < dec.groundProbability && generator != nullptr &&
           region.asWorldGenRegion() != nullptr) {
@@ -2320,6 +2320,16 @@ bool placeHugeFungusFeature(const ConfiguredFeature::HugeFungusConfig &cfg,
     return checkPlants ? cfg.replaceableBlocks.test(region, p) : false;
   };
 
+  auto destroyIfPlanted = [&](Pos p) {
+    if (cfg.planted &&
+        !regionGetBlockState(region, p.x, p.y - 1, p.z).isAir()) {
+      const BlockState existing = regionGetBlockState(region, p.x, p.y, p.z);
+      if (!existing.isAir())
+        regionSetBlockState(region, p.x, p.y, p.z, Blocks::AIR.defaultState(),
+                            3);
+    }
+  };
+
   // Stem
   const int stemRad = isHuge ? 1 : 0;
   for (int dx = -stemRad; dx <= stemRad; ++dx) {
@@ -2329,8 +2339,12 @@ bool placeHugeFungusFeature(const ConfiguredFeature::HugeFungusConfig &cfg,
       for (int dy = 0; dy < totalH; ++dy) {
         const Pos bp{origin.x + dx, origin.y + dy, origin.z + dz};
         if (isRepl(bp, true)) {
-          if (cfg.planted || !corner || rng.nextFloat() < 0.1f)
+          if (cfg.planted) {
+            destroyIfPlanted(bp);
+            regionSetBlockState(region, bp.x, bp.y, bp.z, cfg.stemState, 3);
+          } else if (!corner || rng.nextFloat() < 0.1f) {
             regionSetBlockState(region, bp.x, bp.y, bp.z, cfg.stemState, 2);
+          }
         }
       }
     }
@@ -2356,6 +2370,7 @@ bool placeHugeFungusFeature(const ConfiguredFeature::HugeFungusConfig &cfg,
         const Pos bp{origin.x + dx, origin.y + dy, origin.z + dz};
         if (!isRepl(bp, false))
           continue;
+        destroyIfPlanted(bp);
         auto tryVines = [&](Pos p) {
           const Pos belowPos = p.relative(Direction::Down);
           if (regionGetBlockState(region, belowPos.x, belowPos.y, belowPos.z)

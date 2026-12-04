@@ -19,7 +19,34 @@ namespace tuff::worldgen {
 namespace {
 
 bool needsPostProcess(const BlockState &state) {
-  return !fluidStateOf(state).isEmpty();
+  // 对齐 `LevelChunk.java` 的后处理标记范围：除流体（含含水）外，同步纳入依赖邻居形状拼接的方块
+  // （墙、栅栏、栅栏门、楼梯、铁栏杆/玻璃板、门、雪地方块），并通过扁平状态 ID 查找表保持 O(1) 判定。
+  static const std::vector<std::uint8_t> table = [] {
+    const std::size_t count = registeredStateCount();
+    std::vector<std::uint8_t> result(count, 0);
+    for (std::size_t i = 0; i < count; ++i) {
+      const BlockState s = BlockState::fromId(static_cast<BlockState::Id>(i));
+      const Block *block = s.blockOrNull();
+      const bool fluid = !fluidStateOf(s).isEmpty();
+      const bool shapeConn =
+          block != nullptr &&
+          (block->isWall() || block->isFence() || block->isFenceGate() ||
+           block->isStairs() || block->isIronBars() || block->isDoor() ||
+           block->isSnowy());
+      if (fluid || shapeConn)
+        result[i] = 1;
+    }
+    return result;
+  }();
+  const BlockState::Id id = state.id();
+  if (id < table.size())
+    return table[id] != 0;
+  const Block *block = state.blockOrNull();
+  return !fluidStateOf(state).isEmpty() ||
+         (block != nullptr &&
+          (block->isWall() || block->isFence() || block->isFenceGate() ||
+           block->isStairs() || block->isIronBars() || block->isDoor() ||
+           block->isSnowy()));
 }
 
 PersistedChunkLight extractPersistedLight(const ProtoChunk &proto) {
@@ -64,8 +91,10 @@ WorldGenRegion::WorldGenRegion(
     std::vector<BaseChunk *> squareCache, int radius, std::int64_t worldSeed,
     std::vector<std::shared_ptr<BaseChunk>> pinnedChunks,
     bool skyLightEnabled, std::shared_ptr<const LightOpticalTable> optical,
-    std::shared_ptr<const WorldTagBundle> tags)
+    std::shared_ptr<const WorldTagBundle> tags,
+    std::vector<std::uint8_t> readOnlyCache)
     : step_(step), center_(center), cache_(std::move(squareCache)),
+      readOnlyCache_(std::move(readOnlyCache)),
       pinned_(std::move(pinnedChunks)), centerX_(center.pos().x),
       centerZ_(center.pos().z), radius_(radius), stride_(radius * 2 + 1),
       writeRadius_(step.blockStateWriteRadius()),
@@ -79,6 +108,30 @@ WorldGenRegion::WorldGenRegion(
     throw std::invalid_argument(
         "WorldGenRegion cache size does not match radius");
   }
+  if (!readOnlyCache_.empty() && readOnlyCache_.size() != expected) {
+    throw std::invalid_argument(
+        "WorldGenRegion readOnlyCache size does not match radius");
+  }
+}
+
+bool WorldGenRegion::isChunkReadOnly(int chunkX, int chunkZ) const noexcept {
+  if (chunkX == centerX_ && chunkZ == centerZ_) {
+    return !center_.isProtoChunk() ||
+           chunkPersistedStatus(center_) == ChunkStatusId::Full;
+  }
+  const int dx = chunkX - centerX_;
+  const int dz = chunkZ - centerZ_;
+  if (dx < -radius_ || dx > radius_ || dz < -radius_ || dz > radius_)
+    return true;
+  const std::size_t idx =
+      static_cast<std::size_t>(dz + radius_) * static_cast<std::size_t>(stride_) +
+      static_cast<std::size_t>(dx + radius_);
+  if (idx < readOnlyCache_.size() && readOnlyCache_[idx] != 0)
+    return true;
+  BaseChunk *chunk = cache_[idx];
+  if (chunk == nullptr || !chunk->isProtoChunk())
+    return true;
+  return chunkPersistedStatus(*chunk) == ChunkStatusId::Full;
 }
 
 bool WorldGenRegion::hasChunk(int chunkX, int chunkZ) const noexcept {
@@ -184,7 +237,11 @@ bool WorldGenRegion::setBlockState(int x, int y, int z, const BlockState &state,
                                    int flags) {
   if (!ensureCanWrite(x, y, z))
     return false;
-  BaseChunk &chunk = getChunk(x >> 4, z >> 4, ChunkStatusId::Empty);
+  const int chunkX = x >> 4;
+  const int chunkZ = z >> 4;
+  if (isChunkReadOnly(chunkX, chunkZ))
+    return false;
+  BaseChunk &chunk = getChunk(chunkX, chunkZ, ChunkStatusId::Empty);
   if (!chunk.isProtoChunk())
     return false;
   auto &proto = static_cast<ProtoChunk &>(chunk);
@@ -240,11 +297,17 @@ bool WorldGenRegion::addPendingBlockEntity(nbt::Tag tag) {
   const int x = static_cast<int>(xt->asNumber());
   const int y = static_cast<int>(yt->asNumber());
   const int z = static_cast<int>(zt->asNumber());
-  if ((x >> 4) != center_.pos().x || (z >> 4) != center_.pos().z ||
-      y < center_.minY() || y >= center_.maxY()) {
+  if (!ensureCanWrite(x, y, z))
     return false;
-  }
-  center_.pendingBlockEntities().push_back(std::move(tag));
+  const int chunkX = x >> 4;
+  const int chunkZ = z >> 4;
+  if (isChunkReadOnly(chunkX, chunkZ))
+    return false;
+  BaseChunk *chunk = getChunkIfAllowed(chunkX, chunkZ, ChunkStatusId::Empty);
+  if (chunk == nullptr || !chunk->isProtoChunk())
+    return false;
+  static_cast<ProtoChunk *>(chunk)->pendingBlockEntities().push_back(
+      std::move(tag));
   return true;
 }
 
@@ -282,19 +345,29 @@ bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
       static_cast<int>(std::floor(coordinates[0])) >> 4;
   const int chunkZ =
       static_cast<int>(std::floor(coordinates[2])) >> 4;
-  // 26.1 `spawnMobsForChunkGeneration` 把 (fx, fz) 夹紧在中心区块内，因此这里必须
-  // 拒绝任何跨块写入：邻居区块属于其它 worker 的独占写域（writeRadius = 0）。
-  if (chunkX != center_.pos().x || chunkZ != center_.pos().z)
-    return fail("generation-time entity must fall inside the center chunk (" +
+  // 26.1 `Spawn` 阶段 writeRadius=-1 时仅允许写中心区块；`Features` 阶段 writeRadius=1
+  // 允许跨结构/地物写入可写邻居 ProtoChunk，同时拒绝只读 Full 磁盘区块。
+  const int entityWriteRadius = std::max(0, writeRadius_);
+  const int dx = chunkX - centerX_;
+  const int dz = chunkZ - centerZ_;
+  if (dx < -entityWriteRadius || dx > entityWriteRadius ||
+      dz < -entityWriteRadius || dz > entityWriteRadius) {
+    return fail("generation-time entity must fall inside write radius of (" +
                 std::to_string(center_.pos().x) + "," +
                 std::to_string(center_.pos().z) + "), got block (" +
                 std::to_string(static_cast<int>(std::floor(coordinates[0]))) +
                 "," +
                 std::to_string(static_cast<int>(std::floor(coordinates[2]))) +
                 ")");
+  }
   if (coordinates[1] < static_cast<double>(center_.minY()) ||
       coordinates[1] >= static_cast<double>(center_.maxY()))
     return fail("generation-time entity Y is outside the build height");
+  if (isChunkReadOnly(chunkX, chunkZ))
+    return fail("cannot add generation-time entity to read-only chunk");
+  BaseChunk *targetChunk = getChunkIfAllowed(chunkX, chunkZ, ChunkStatusId::Empty);
+  if (targetChunk == nullptr || !targetChunk->isProtoChunk())
+    return fail("generation-time entity target chunk is unavailable or not a ProtoChunk");
   const nbt::Tag *uuid = tag.get("UUID");
   if (uuid == nullptr || !uuid->isIntArray() || uuid->asInts().size() != 4)
     return fail("generation-time entity tag UUID must be IntArray[4]");
@@ -302,7 +375,7 @@ bool WorldGenRegion::addFreshEntity(nbt::Tag tag, std::string *error) {
   if (uuidInts[0] == 0 && uuidInts[1] == 0 && uuidInts[2] == 0 &&
       uuidInts[3] == 0)
     return fail("generation-time entity tag has a zero UUID");
-  center_.entities().push_back(std::move(tag));
+  static_cast<ProtoChunk *>(targetChunk)->entities().push_back(std::move(tag));
   return true;
 }
 
@@ -643,6 +716,9 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
   std::vector<BaseChunk *> squareCache(static_cast<std::size_t>(stride) *
                                            stride,
                                        nullptr);
+  std::vector<std::uint8_t> readOnlyCache(static_cast<std::size_t>(stride) *
+                                              stride,
+                                          0);
   for (int dz = -radius; dz <= radius; ++dz) {
     for (int dx = -radius; dx <= radius; ++dx) {
       const int dist = std::max(std::abs(dx), std::abs(dz));
@@ -658,6 +734,11 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
           static_cast<std::size_t>(dz + radius) * stride +
           static_cast<std::size_t>(dx + radius);
       squareCache[idx] = entry;
+      if (entry != nullptr &&
+          (!entry->isProtoChunk() ||
+           chunkPersistedStatus(*entry) == ChunkStatusId::Full)) {
+        readOnlyCache[idx] = 1;
+      }
     }
   }
 
@@ -666,7 +747,8 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
       lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
   auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, proto, std::move(squareCache), radius,
-                        worldSeed_, {}, skyEnabled, std::move(optical), tags_);
+                        worldSeed_, {}, skyEnabled, std::move(optical), tags_,
+                        std::move(readOnlyCache));
   std::shared_ptr<const BaseChunk> handle;
   if (auto it = chunks_.find(pos); it != chunks_.end())
     handle = it->second;
@@ -688,10 +770,12 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
   case ChunkStatusId::Empty:
     break;
   case ChunkStatusId::StructureStarts:
-    generator.createStructures(proto, worldSeed);
+    if (generator.generateStructuresEnabled())
+      generator.createStructures(proto, worldSeed);
     break;
   case ChunkStatusId::StructureReferences:
-    generator.createReferences(region, proto);
+    if (generator.generateStructuresEnabled())
+      generator.createReferences(region, proto);
     break;
   case ChunkStatusId::Biomes:
     generator.createBiomes(region, proto, worldSeed);

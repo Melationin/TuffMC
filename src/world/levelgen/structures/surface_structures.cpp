@@ -643,6 +643,8 @@ void placeJungleTemple(const StructurePiece &piece, WorldGenRegion &region,
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
+  if (p.cachedHeightPosition >= 0)
+    piece.cachedHeightPosition = p.cachedHeightPosition;
 
   constexpr int kWidth = 12;
   constexpr int kDepth = 15;
@@ -979,6 +981,8 @@ void placeSwampHut(const StructurePiece &piece, WorldGenRegion &region,
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
+  if (p.cachedHeightPosition >= 0)
+    piece.cachedHeightPosition = p.cachedHeightPosition;
 
   const BlockState planks = Blocks::SPRUCE_PLANKS.defaultState();
   const BlockState oakLog = Blocks::OAK_LOG.defaultState();
@@ -1994,30 +1998,9 @@ void placeRuinedPortal(const StructurePiece &piece,
   }
   processors.push_back(std::move(portalRuleProc));
 
-  // BlockAgeProcessor equivalent (obsidian -> crying obsidian, stone bricks/stone
-  // -> mossy/cracked stone bricks weighted by mossiness).
   StructureProcessor ageProc;
-  ageProc.kind = StructureProcessor::Kind::Rule;
-  ageProc.rules.push_back(makeBlockReplaceRule(
-      "minecraft:obsidian", 0.15f, Blocks::CRYING_OBSIDIAN.defaultState()));
-  const float pMossy = 0.5f * mossiness;
-  const float pCrackedGivenNotMossy =
-      (pMossy < 0.9999f) ? std::clamp((0.5f * (1.0f - mossiness)) / (1.0f - pMossy),
-                                      0.0f, 1.0f)
-                         : 0.0f;
-  for (std::string_view stoneId :
-       {"minecraft:stone_bricks", "minecraft:stone",
-        "minecraft:chiseled_stone_bricks"}) {
-    if (pMossy > 0.0f) {
-      ageProc.rules.push_back(makeBlockReplaceRule(
-          std::string(stoneId), pMossy, Blocks::MOSSY_STONE_BRICKS.defaultState()));
-    }
-    if (pCrackedGivenNotMossy > 0.0f) {
-      ageProc.rules.push_back(makeBlockReplaceRule(
-          std::string(stoneId), pCrackedGivenNotMossy,
-          Blocks::CRACKED_STONE_BRICKS.defaultState()));
-    }
-  }
+  ageProc.kind = StructureProcessor::Kind::BlockAge;
+  ageProc.mossiness = mossiness;
   processors.push_back(std::move(ageProc));
 
   StructureProcessor protProc;

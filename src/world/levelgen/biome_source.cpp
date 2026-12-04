@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <stdexcept>
 
 namespace tuff::worldgen {
 namespace {
@@ -669,6 +670,43 @@ std::string_view
 FixedBiomeSource::getNoiseBiome(int /*quartX*/, int /*quartY*/, int /*quartZ*/,
                                 const ClimateSampler & /*sampler*/) const {
   return biomeId_;
+}
+
+CheckerboardColumnBiomeSource::CheckerboardColumnBiomeSource(
+    std::vector<std::string> allowedBiomes, int scale)
+    : allowedBiomes_(std::move(allowedBiomes)), scale_(scale),
+      bitShift_(scale + 2) {
+  if (allowedBiomes_.empty()) {
+    throw std::invalid_argument(
+        "CheckerboardColumnBiomeSource requires at least one biome");
+  }
+  if (scale_ < 0 || scale_ > 62) {
+    throw std::invalid_argument(
+        "CheckerboardColumnBiomeSource scale must be in [0, 62]");
+  }
+  phmap::flat_hash_set<std::string_view, AnkerlStringHash, std::equal_to<>> seen;
+  uniquePossibleBiomes_.reserve(allowedBiomes_.size());
+  for (const std::string &b : allowedBiomes_) {
+    if (seen.insert(b).second)
+      uniquePossibleBiomes_.push_back(b);
+  }
+}
+
+std::vector<std::string> CheckerboardColumnBiomeSource::possibleBiomes() const {
+  return uniquePossibleBiomes_;
+}
+
+std::string_view CheckerboardColumnBiomeSource::getNoiseBiome(
+    int quartX, int /*quartY*/, int quartZ,
+    const ClimateSampler & /*sampler*/) const {
+  const int shift = std::min(bitShift_, 63);
+  const std::int64_t gridX = static_cast<std::int64_t>(quartX) >> shift;
+  const std::int64_t gridZ = static_cast<std::int64_t>(quartZ) >> shift;
+  const std::int64_t count = static_cast<std::int64_t>(allowedBiomes_.size());
+  std::int64_t idx = (gridX + gridZ) % count;
+  if (idx < 0)
+    idx += count;
+  return allowedBiomes_[static_cast<std::size_t>(idx)];
 }
 
 std::vector<std::pair<ClimateParameterPoint, std::string>>

@@ -1,6 +1,7 @@
 #include "tuff/world/levelgen/structure.hpp"
 
 #include "picojson.h"
+#include "tuff/world/block/block_nbt_codec.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
@@ -1100,6 +1101,268 @@ void addStructureReference(tuff::BaseChunk &chunk, std::string_view structureId,
     refs.push_back(source);
 }
 
+namespace {
+
+nbt::Tag encodeIntProviderNbt(const IntProvider &p) {
+  nbt::Tag t = nbt::Tag::makeCompound();
+  t.put("k", nbt::Tag::makeInt(static_cast<std::int32_t>(p.kind)));
+  t.put("min", nbt::Tag::makeInt(p.minInclusive));
+  t.put("max", nbt::Tag::makeInt(p.maxInclusive));
+  if (p.plateau != 0)
+    t.put("plat", nbt::Tag::makeInt(p.plateau));
+  if (p.mean != 0.0f)
+    t.put("mean", nbt::Tag::makeFloat(p.mean));
+  if (p.deviation != 0.0f)
+    t.put("dev", nbt::Tag::makeFloat(p.deviation));
+  if (!p.child.empty()) {
+    nbt::Tag cl = nbt::Tag::makeList(10);
+    for (const IntProvider &c : p.child)
+      cl.asList().push_back(encodeIntProviderNbt(c));
+    t.put("child", std::move(cl));
+  }
+  if (!p.weighted.empty()) {
+    nbt::Tag wl = nbt::Tag::makeList(10);
+    for (const WeightedIntEntry &w : p.weighted) {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("w", nbt::Tag::makeInt(w.weight));
+      if (!w.provider.empty())
+        entry.put("p", encodeIntProviderNbt(w.provider.front()));
+      wl.asList().push_back(std::move(entry));
+    }
+    t.put("weighted", std::move(wl));
+  }
+  return t;
+}
+
+IntProvider decodeIntProviderNbt(const nbt::Tag &t) {
+  IntProvider p;
+  if (!t.isCompound())
+    return p;
+  if (const nbt::Tag *k = t.get("k");
+      k && k->isInt() && k->asNumber() >= 0 &&
+      k->asNumber() <= static_cast<std::int64_t>(IntProviderKind::Trapezoid)) {
+    p.kind = static_cast<IntProviderKind>(k->asNumber());
+  }
+  if (const nbt::Tag *mn = t.get("min"); mn && mn->isInt())
+    p.minInclusive = static_cast<int>(mn->asNumber());
+  if (const nbt::Tag *mx = t.get("max"); mx && mx->isInt())
+    p.maxInclusive = static_cast<int>(mx->asNumber());
+  if (const nbt::Tag *pl = t.get("plat"); pl && pl->isInt())
+    p.plateau = static_cast<int>(pl->asNumber());
+  if (const nbt::Tag *m = t.get("mean"); m && (m->isFloat() || m->isDouble()))
+    p.mean = static_cast<float>(m->asReal());
+  if (const nbt::Tag *d = t.get("dev"); d && (d->isFloat() || d->isDouble()))
+    p.deviation = static_cast<float>(d->asReal());
+  if (const nbt::Tag *cl = t.get("child"); cl && cl->isList()) {
+    for (const nbt::Tag &c : cl->asList())
+      p.child.push_back(decodeIntProviderNbt(c));
+  }
+  if (const nbt::Tag *wl = t.get("weighted"); wl && wl->isList()) {
+    for (const nbt::Tag &wTag : wl->asList()) {
+      if (!wTag.isCompound())
+        continue;
+      WeightedIntEntry e;
+      if (const nbt::Tag *w = wTag.get("w"); w && w->isInt())
+        e.weight = static_cast<int>(w->asNumber());
+      if (const nbt::Tag *pr = wTag.get("p"); pr && pr->isCompound())
+        e.provider.push_back(decodeIntProviderNbt(*pr));
+      p.weighted.push_back(std::move(e));
+    }
+  }
+  return p;
+}
+
+nbt::Tag encodeRulePredicateNbt(const RulePredicate &pred) {
+  nbt::Tag t = nbt::Tag::makeCompound();
+  t.put("k", nbt::Tag::makeInt(static_cast<std::int32_t>(pred.kind)));
+  if (!pred.blockOrTag.empty())
+    t.put("bt", nbt::Tag::makeString(pred.blockOrTag));
+  if (pred.kind == RulePredicate::Kind::BlockStateMatch ||
+      pred.kind == RulePredicate::Kind::RandomBlockStateMatch) {
+    t.put("st", codec::NbtCodec<BlockState>::encode(pred.matchState));
+  }
+  if (pred.probability != 1.0f)
+    t.put("p", nbt::Tag::makeFloat(pred.probability));
+  return t;
+}
+
+RulePredicate decodeRulePredicateNbt(const nbt::Tag &t) {
+  RulePredicate pred;
+  if (!t.isCompound())
+    return pred;
+  if (const nbt::Tag *k = t.get("k");
+      k && k->isInt() && k->asNumber() >= 0 &&
+      k->asNumber() <=
+          static_cast<std::int64_t>(RulePredicate::Kind::RandomBlockStateMatch)) {
+    pred.kind = static_cast<RulePredicate::Kind>(k->asNumber());
+  }
+  if (const nbt::Tag *bt = t.get("bt"); bt && bt->isString())
+    pred.blockOrTag = bt->asString();
+  if (const nbt::Tag *st = t.get("st")) {
+    if (auto decoded = codec::NbtCodec<BlockState>::decode(*st))
+      pred.matchState = decoded.value();
+  }
+  if (const nbt::Tag *p = t.get("p"); p && (p->isFloat() || p->isDouble()))
+    pred.probability = static_cast<float>(p->asReal());
+  pred.prepare();
+  return pred;
+}
+
+nbt::Tag encodePosRulePredicateNbt(const PosRulePredicate &pred) {
+  nbt::Tag t = nbt::Tag::makeCompound();
+  t.put("k", nbt::Tag::makeInt(static_cast<std::int32_t>(pred.kind)));
+  if (pred.kind != PosRulePredicate::Kind::AlwaysTrue) {
+    t.put("minC", nbt::Tag::makeFloat(pred.minChance));
+    t.put("maxC", nbt::Tag::makeFloat(pred.maxChance));
+    t.put("minD", nbt::Tag::makeInt(pred.minDist));
+    t.put("maxD", nbt::Tag::makeInt(pred.maxDist));
+    t.put("axis", nbt::Tag::makeByte(static_cast<std::int8_t>(pred.axis)));
+  }
+  return t;
+}
+
+PosRulePredicate decodePosRulePredicateNbt(const nbt::Tag &t) {
+  PosRulePredicate pred;
+  if (!t.isCompound())
+    return pred;
+  if (const nbt::Tag *k = t.get("k");
+      k && k->isInt() && k->asNumber() >= 0 &&
+      k->asNumber() <=
+          static_cast<std::int64_t>(PosRulePredicate::Kind::AxisAlignedLinearPos)) {
+    pred.kind = static_cast<PosRulePredicate::Kind>(k->asNumber());
+  }
+  if (const nbt::Tag *v = t.get("minC"); v && (v->isFloat() || v->isDouble()))
+    pred.minChance = static_cast<float>(v->asReal());
+  if (const nbt::Tag *v = t.get("maxC"); v && (v->isFloat() || v->isDouble()))
+    pred.maxChance = static_cast<float>(v->asReal());
+  if (const nbt::Tag *v = t.get("minD"); v && v->isInt())
+    pred.minDist = static_cast<int>(v->asNumber());
+  if (const nbt::Tag *v = t.get("maxD"); v && v->isInt())
+    pred.maxDist = static_cast<int>(v->asNumber());
+  if (const nbt::Tag *v = t.get("axis"); v && v->isInteger())
+    pred.axis = static_cast<std::uint8_t>(v->asNumber());
+  return pred;
+}
+
+nbt::Tag encodeBlockEntityModifierNbt(const BlockEntityModifier &mod) {
+  nbt::Tag t = nbt::Tag::makeCompound();
+  t.put("k", nbt::Tag::makeInt(static_cast<std::int32_t>(mod.kind)));
+  if (!mod.lootTable.empty())
+    t.put("lt", nbt::Tag::makeString(mod.lootTable));
+  if (mod.staticData.has_value())
+    t.put("sd", *mod.staticData);
+  return t;
+}
+
+BlockEntityModifier decodeBlockEntityModifierNbt(const nbt::Tag &t) {
+  BlockEntityModifier mod;
+  if (!t.isCompound())
+    return mod;
+  if (const nbt::Tag *k = t.get("k");
+      k && k->isInt() && k->asNumber() >= 0 &&
+      k->asNumber() <=
+          static_cast<std::int64_t>(BlockEntityModifier::Kind::AppendLoot)) {
+    mod.kind = static_cast<BlockEntityModifier::Kind>(k->asNumber());
+  }
+  if (const nbt::Tag *lt = t.get("lt"); lt && lt->isString())
+    mod.lootTable = lt->asString();
+  if (const nbt::Tag *sd = t.get("sd"); sd && !sd->isEnd())
+    mod.staticData = *sd;
+  return mod;
+}
+
+nbt::Tag encodeStructureProcessorNbt(const StructureProcessor &proc) {
+  nbt::Tag t = nbt::Tag::makeCompound();
+  t.put("k", nbt::Tag::makeInt(static_cast<std::int32_t>(proc.kind)));
+  if (!proc.rules.empty()) {
+    nbt::Tag rl = nbt::Tag::makeList(10);
+    for (const ProcessorRule &r : proc.rules) {
+      nbt::Tag rt = nbt::Tag::makeCompound();
+      rt.put("in", encodeRulePredicateNbt(r.inputPredicate));
+      rt.put("loc", encodeRulePredicateNbt(r.locationPredicate));
+      if (r.positionPredicate.kind != PosRulePredicate::Kind::AlwaysTrue)
+        rt.put("pos", encodePosRulePredicateNbt(r.positionPredicate));
+      rt.put("out", codec::NbtCodec<BlockState>::encode(r.outputState));
+      if (r.blockEntityModifier.kind != BlockEntityModifier::Kind::Passthrough)
+        rt.put("bem", encodeBlockEntityModifierNbt(r.blockEntityModifier));
+      rl.asList().push_back(std::move(rt));
+    }
+    t.put("rules", std::move(rl));
+  }
+  if (proc.integrity != 1.0f)
+    t.put("int", nbt::Tag::makeFloat(proc.integrity));
+  if (proc.mossiness != 0.0f)
+    t.put("moss", nbt::Tag::makeFloat(proc.mossiness));
+  if (!proc.rotTag.empty())
+    t.put("rtag", nbt::Tag::makeString(proc.rotTag));
+  if (!proc.protectedTag.empty())
+    t.put("ptag", nbt::Tag::makeString(proc.protectedTag));
+  if (proc.capLimit != 0)
+    t.put("cap", nbt::Tag::makeInt(proc.capLimit));
+  if (proc.hasCapLimitProvider)
+    t.put("capP", encodeIntProviderNbt(proc.capLimitProvider));
+  if (!proc.delegate.empty()) {
+    nbt::Tag dl = nbt::Tag::makeList(10);
+    for (const StructureProcessor &d : proc.delegate)
+      dl.asList().push_back(encodeStructureProcessorNbt(d));
+    t.put("del", std::move(dl));
+  }
+  return t;
+}
+
+StructureProcessor decodeStructureProcessorNbt(const nbt::Tag &t) {
+  StructureProcessor proc;
+  if (!t.isCompound())
+    return proc;
+  if (const nbt::Tag *k = t.get("k");
+      k && k->isInt() && k->asNumber() >= 0 &&
+      k->asNumber() <=
+          static_cast<std::int64_t>(StructureProcessor::Kind::Nop)) {
+    proc.kind = static_cast<StructureProcessor::Kind>(k->asNumber());
+  }
+  if (const nbt::Tag *rl = t.get("rules"); rl && rl->isList()) {
+    for (const nbt::Tag &rt : rl->asList()) {
+      if (!rt.isCompound())
+        continue;
+      ProcessorRule rule;
+      if (const nbt::Tag *in = rt.get("in"))
+        rule.inputPredicate = decodeRulePredicateNbt(*in);
+      if (const nbt::Tag *loc = rt.get("loc"))
+        rule.locationPredicate = decodeRulePredicateNbt(*loc);
+      if (const nbt::Tag *pos = rt.get("pos"))
+        rule.positionPredicate = decodePosRulePredicateNbt(*pos);
+      if (const nbt::Tag *out = rt.get("out")) {
+        if (auto decoded = codec::NbtCodec<BlockState>::decode(*out))
+          rule.outputState = decoded.value();
+      }
+      if (const nbt::Tag *bem = rt.get("bem"))
+        rule.blockEntityModifier = decodeBlockEntityModifierNbt(*bem);
+      proc.rules.push_back(std::move(rule));
+    }
+  }
+  if (const nbt::Tag *v = t.get("int"); v && (v->isFloat() || v->isDouble()))
+    proc.integrity = static_cast<float>(v->asReal());
+  if (const nbt::Tag *v = t.get("moss"); v && (v->isFloat() || v->isDouble()))
+    proc.mossiness = static_cast<float>(v->asReal());
+  if (const nbt::Tag *v = t.get("rtag"); v && v->isString())
+    proc.rotTag = v->asString();
+  if (const nbt::Tag *v = t.get("ptag"); v && v->isString())
+    proc.protectedTag = v->asString();
+  if (const nbt::Tag *v = t.get("cap"); v && v->isInt())
+    proc.capLimit = static_cast<int>(v->asNumber());
+  if (const nbt::Tag *v = t.get("capP"); v && v->isCompound()) {
+    proc.hasCapLimitProvider = true;
+    proc.capLimitProvider = decodeIntProviderNbt(*v);
+  }
+  if (const nbt::Tag *dl = t.get("del"); dl && dl->isList()) {
+    for (const nbt::Tag &dt : dl->asList())
+      proc.delegate.push_back(decodeStructureProcessorNbt(dt));
+  }
+  return proc;
+}
+
+} // namespace
+
 nbt::Tag encodeChunkStructureDataTag(
     const ChunkStructureData *data,
     const std::map<std::string, std::vector<std::int64_t>, std::less<>>
@@ -1146,6 +1409,10 @@ nbt::Tag encodeChunkStructureDataTag(
       addField(entry, "ChunkZ", makeInt(start.chunkPos.z));
       addField(entry, "references", makeInt(start.references));
       addField(entry, "BB", makeBb(start.calculateBoundingBox()));
+      if (start.terrainAdjustment != TerrainAdjustment::None) {
+        addField(entry, "TuffTerrainAdj",
+                 makeInt(static_cast<std::int32_t>(start.terrainAdjustment)));
+      }
 
       nbt::Tag children = nbt::Tag::makeList(10);
       auto &childList = children.asList();
@@ -1156,11 +1423,104 @@ nbt::Tag encodeChunkStructureDataTag(
                  makeStr(piece.templateId.empty() ? "redstone:piece"
                                                   : piece.templateId));
         addField(child, "BB", makeBb(piece.boundingBox));
+        addField(child, "TuffKind",
+                 makeInt(static_cast<std::int32_t>(piece.kind)));
+        if (piece.rotation != Rotation::None)
+          addField(child, "TuffRot",
+                   makeInt(static_cast<std::int32_t>(piece.rotation)));
+        if (piece.mirror != Mirror::None)
+          addField(child, "TuffMir",
+                   makeInt(static_cast<std::int32_t>(piece.mirror)));
+        if (piece.position.x != 0 || piece.position.y != 0 ||
+            piece.position.z != 0) {
+          addField(child, "TuffPos",
+                   makeIntArray(
+                       {piece.position.x, piece.position.y, piece.position.z}));
+        }
+        if (piece.pivot.x != 0 || piece.pivot.y != 0 || piece.pivot.z != 0) {
+          addField(child, "TuffPivot",
+                   makeIntArray({piece.pivot.x, piece.pivot.y, piece.pivot.z}));
+        }
+        if (piece.referencePos.has_value()) {
+          addField(child, "TuffRefPos",
+                   makeIntArray({piece.referencePos->x, piece.referencePos->y,
+                                 piece.referencePos->z}));
+        }
+        if (!piece.processorListId.empty())
+          addField(child, "TuffProcList", makeStr(piece.processorListId));
+        if (piece.liquidSettings != LiquidSettings::ApplyWaterlogging) {
+          addField(child, "TuffLiq",
+                   makeInt(static_cast<std::int32_t>(piece.liquidSettings)));
+        }
+        if (piece.groundLevelDelta != 0)
+          addField(child, "TuffGld", makeInt(piece.groundLevelDelta));
+        if (!piece.rigidProjection)
+          addField(child, "TuffRigid", nbt::Tag::makeByte(0));
+        if (piece.overwriteAirOnly)
+          addField(child, "TuffAirOnly", nbt::Tag::makeByte(1));
+        if (piece.ignoreEntities)
+          addField(child, "TuffIgnoreEnt", nbt::Tag::makeByte(1));
+        if (piece.cachedHeightPosition >= 0)
+          addField(child, "TuffCachedH", makeInt(piece.cachedHeightPosition));
+        if (piece.kind == StructurePiece::Kind::SimpleBoxFill) {
+          addField(child, "TuffFillBlock",
+                   codec::NbtCodec<BlockState>::encode(piece.fillBlock));
+        }
+        if (!piece.extraData.empty()) {
+          std::vector<std::int32_t> extra(piece.extraData.begin(),
+                                          piece.extraData.end());
+          addField(child, "TuffExtra", makeIntArray(std::move(extra)));
+        }
+        if (!piece.junctions.empty()) {
+          nbt::Tag jList = nbt::Tag::makeList(10);
+          auto &jl = jList.asList();
+          jl.reserve(piece.junctions.size());
+          for (const JigsawJunction &j : piece.junctions) {
+            nbt::Tag jt = nbt::Tag::makeCompound();
+            addField(jt, "sx", makeInt(j.sourceX));
+            addField(jt, "sy", makeInt(j.sourceGroundY));
+            addField(jt, "sz", makeInt(j.sourceZ));
+            addField(jt, "dy", makeInt(j.deltaY));
+            addField(jt, "rigid",
+                     nbt::Tag::makeByte(j.destProjectionRigid ? 1 : 0));
+            jl.push_back(std::move(jt));
+          }
+          addField(child, "TuffJunctions", std::move(jList));
+        }
+        if (!piece.inlineProcessors.empty()) {
+          nbt::Tag pl = nbt::Tag::makeList(10);
+          for (const StructureProcessor &p : piece.inlineProcessors)
+            pl.asList().push_back(encodeStructureProcessorNbt(p));
+          addField(child, "TuffInlineProcs", std::move(pl));
+        }
+        if (!piece.poolChildren.empty()) {
+          nbt::Tag pcl = nbt::Tag::makeList(10);
+          for (const StructurePiece::PoolChildElement &ce : piece.poolChildren) {
+            nbt::Tag ct = nbt::Tag::makeCompound();
+            addField(ct, "feat", nbt::Tag::makeByte(ce.isFeature ? 1 : 0));
+            addField(ct, "air", nbt::Tag::makeByte(ce.overwriteAirOnly ? 1 : 0));
+            if (!ce.templateId.empty())
+              addField(ct, "tmpl", makeStr(ce.templateId));
+            if (!ce.processorListId.empty())
+              addField(ct, "proc", makeStr(ce.processorListId));
+            if (ce.overrideLiquidSettings.has_value()) {
+              addField(ct, "liq",
+                       makeInt(static_cast<std::int32_t>(
+                           *ce.overrideLiquidSettings)));
+            }
+            if (!ce.inlineProcessors.empty()) {
+              nbt::Tag ipl = nbt::Tag::makeList(10);
+              for (const StructureProcessor &ip : ce.inlineProcessors)
+                ipl.asList().push_back(encodeStructureProcessorNbt(ip));
+              addField(ct, "inProcs", std::move(ipl));
+            }
+            pcl.asList().push_back(std::move(ct));
+          }
+          addField(child, "TuffPoolChildren", std::move(pcl));
+        }
         if (piece.kind == StructurePiece::Kind::ProceduralPiece) {
           addField(child, "O", makeInt(dirToVanilla2D(piece.orientation)));
           addField(child, "GD", makeInt(piece.genDepth));
-          addField(child, "TuffKind",
-                   makeInt(static_cast<std::int32_t>(piece.kind)));
           addField(child, "TuffProc",
                    makeInt(static_cast<std::int32_t>(piece.proceduralType)));
           addField(child, "TuffDir",
@@ -1171,33 +1531,6 @@ nbt::Tag encodeChunkStructureDataTag(
           addField(child, "TuffIntegrity", makeFloat(piece.integrity));
           if (!piece.lootTable.empty())
             addField(child, "TuffLoot", makeStr(piece.lootTable));
-          if (!piece.extraData.empty()) {
-            std::vector<std::int32_t> extra(piece.extraData.begin(),
-                                            piece.extraData.end());
-            addField(child, "TuffExtra", makeIntArray(std::move(extra)));
-          }
-          if (piece.rotation != Rotation::None)
-            addField(child, "TuffRot",
-                     makeInt(static_cast<std::int32_t>(piece.rotation)));
-          if (piece.mirror != Mirror::None)
-            addField(child, "TuffMir",
-                     makeInt(static_cast<std::int32_t>(piece.mirror)));
-          if (piece.position.x != 0 || piece.position.y != 0 ||
-              piece.position.z != 0) {
-            addField(child, "TuffPos",
-                     makeIntArray(
-                         {piece.position.x, piece.position.y, piece.position.z}));
-          }
-          if (piece.pivot.x != 0 || piece.pivot.y != 0 || piece.pivot.z != 0) {
-            addField(child, "TuffPivot",
-                     makeIntArray({piece.pivot.x, piece.pivot.y, piece.pivot.z}));
-          }
-          if (!piece.processorListId.empty())
-            addField(child, "TuffProcList", makeStr(piece.processorListId));
-          if (piece.liquidSettings != LiquidSettings::ApplyWaterlogging) {
-            addField(child, "TuffLiq",
-                     makeInt(static_cast<std::int32_t>(piece.liquidSettings)));
-          }
         }
         childList.push_back(std::move(child));
       }
@@ -1267,6 +1600,13 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
         start.chunkPos.z = static_cast<int>(cz->asNumber());
       if (const nbt::Tag *refs = entry.get("references"); refs && refs->isInt())
         start.references = static_cast<int>(refs->asNumber());
+      if (const nbt::Tag *ta = entry.get("TuffTerrainAdj");
+          ta && ta->isInt() && ta->asNumber() >= 0 &&
+          ta->asNumber() <=
+              static_cast<std::int64_t>(TerrainAdjustment::Encapsulate)) {
+        start.terrainAdjustment =
+            static_cast<TerrainAdjustment>(ta->asNumber());
+      }
       if (const nbt::Tag *children = entry.get("Children");
           children && children->isList()) {
         for (const nbt::Tag &child : children->asList()) {
@@ -1293,7 +1633,7 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
               pt && pt->isInt() && pt->asNumber() >= 0 &&
               pt->asNumber() <=
                   static_cast<std::int64_t>(
-                      ProceduralPieceType::MonumentWingRoom)) {
+                      ProceduralPieceType::NetherFossil)) {
             piece.proceduralType =
                 static_cast<ProceduralPieceType>(pt->asNumber());
           }
@@ -1368,6 +1708,81 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
               (lqt->asNumber() == 0 || lqt->asNumber() == 1)) {
             piece.liquidSettings =
                 static_cast<LiquidSettings>(lqt->asNumber());
+          }
+          if (const nbt::Tag *rftag = child.get("TuffRefPos");
+              rftag && rftag->isIntArray() && rftag->asInts().size() == 3) {
+            const auto &ints = rftag->asInts();
+            piece.referencePos = Pos{ints[0], ints[1], ints[2]};
+          }
+          if (const nbt::Tag *gld = child.get("TuffGld"); gld && gld->isInt())
+            piece.groundLevelDelta = static_cast<int>(gld->asNumber());
+          if (const nbt::Tag *rg = child.get("TuffRigid");
+              rg && rg->isInteger())
+            piece.rigidProjection = rg->asNumber() != 0;
+          if (const nbt::Tag *ao = child.get("TuffAirOnly");
+              ao && ao->isInteger())
+            piece.overwriteAirOnly = ao->asNumber() != 0;
+          if (const nbt::Tag *ie = child.get("TuffIgnoreEnt");
+              ie && ie->isInteger())
+            piece.ignoreEntities = ie->asNumber() != 0;
+          if (const nbt::Tag *ch = child.get("TuffCachedH"); ch && ch->isInt())
+            piece.cachedHeightPosition = static_cast<int>(ch->asNumber());
+          if (const nbt::Tag *fb = child.get("TuffFillBlock")) {
+            if (auto decoded = codec::NbtCodec<BlockState>::decode(*fb))
+              piece.fillBlock = decoded.value();
+          }
+          if (const nbt::Tag *jl = child.get("TuffJunctions");
+              jl && jl->isList()) {
+            for (const nbt::Tag &jt : jl->asList()) {
+              if (!jt.isCompound())
+                continue;
+              JigsawJunction j;
+              if (const nbt::Tag *v = jt.get("sx"); v && v->isInt())
+                j.sourceX = static_cast<int>(v->asNumber());
+              if (const nbt::Tag *v = jt.get("sy"); v && v->isInt())
+                j.sourceGroundY = static_cast<int>(v->asNumber());
+              if (const nbt::Tag *v = jt.get("sz"); v && v->isInt())
+                j.sourceZ = static_cast<int>(v->asNumber());
+              if (const nbt::Tag *v = jt.get("dy"); v && v->isInt())
+                j.deltaY = static_cast<int>(v->asNumber());
+              if (const nbt::Tag *v = jt.get("rigid"); v && v->isInteger())
+                j.destProjectionRigid = v->asNumber() != 0;
+              piece.junctions.push_back(j);
+            }
+          }
+          if (const nbt::Tag *ipl = child.get("TuffInlineProcs");
+              ipl && ipl->isList()) {
+            for (const nbt::Tag &pt : ipl->asList())
+              piece.inlineProcessors.push_back(decodeStructureProcessorNbt(pt));
+          }
+          if (const nbt::Tag *pcl = child.get("TuffPoolChildren");
+              pcl && pcl->isList()) {
+            for (const nbt::Tag &ct : pcl->asList()) {
+              if (!ct.isCompound())
+                continue;
+              StructurePiece::PoolChildElement ce;
+              if (const nbt::Tag *v = ct.get("feat"); v && v->isInteger())
+                ce.isFeature = v->asNumber() != 0;
+              if (const nbt::Tag *v = ct.get("air"); v && v->isInteger())
+                ce.overwriteAirOnly = v->asNumber() != 0;
+              if (const nbt::Tag *v = ct.get("tmpl"); v && v->isString())
+                ce.templateId = v->asString();
+              if (const nbt::Tag *v = ct.get("proc"); v && v->isString())
+                ce.processorListId = v->asString();
+              if (const nbt::Tag *v = ct.get("liq");
+                  v && v->isInt() &&
+                  (v->asNumber() == 0 || v->asNumber() == 1)) {
+                ce.overrideLiquidSettings =
+                    static_cast<LiquidSettings>(v->asNumber());
+              }
+              if (const nbt::Tag *pl = ct.get("inProcs"); pl && pl->isList()) {
+                for (const nbt::Tag &pt : pl->asList()) {
+                  ce.inlineProcessors.push_back(
+                      decodeStructureProcessorNbt(pt));
+                }
+              }
+              piece.poolChildren.push_back(std::move(ce));
+            }
           }
           start.pieces.push_back(std::move(piece));
         }

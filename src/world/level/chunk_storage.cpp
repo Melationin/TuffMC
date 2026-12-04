@@ -897,8 +897,12 @@ bool World::installGeneratedProtoChunk(
   }
 
   std::vector<Pos> postProcessingPositions;
+  std::vector<terrain::SavedTick> blockTicks;
+  std::vector<terrain::SavedTick> fluidTicks;
+  std::vector<terrain::MovingPistonEntity> movingPistons;
   auto chunk = holder->promoteProtoToWorld(
-      minY_, maxY_, &postProcessingPositions);
+      minY_, maxY_, &postProcessingPositions, &blockTicks, &fluidTicks,
+      &movingPistons);
   if (!chunk)
     return false;
 
@@ -926,6 +930,62 @@ bool World::installGeneratedProtoChunk(
   blockReadCache_.sectionIndex = -1;
   tickQueue_->addContainer(key);
   fluidTickQueue_->addContainer(key);
+  const auto wrappingAddTime = [](std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) +
+                                     static_cast<std::uint64_t>(b));
+  };
+  std::int64_t blockOrder = -static_cast<std::int64_t>(blockTicks.size());
+  for (const terrain::SavedTick &tick : blockTicks) {
+    if ((tick.x >> 4) != pos.x || (tick.z >> 4) != pos.z || tick.y < minY_ ||
+        tick.y >= maxY_) {
+      continue;
+    }
+    if (!isSupportedBlock(tick.id))
+      continue;
+    const BlockRef block(tick.id);
+    if (block.empty())
+      continue;
+    const ScheduledTick restored{{tick.x, tick.y, tick.z},
+                                 block,
+                                 wrappingAddTime(time_, tick.delay),
+                                 std::clamp(tick.priority, -3, 3),
+                                 blockOrder++};
+    (void)tickQueue_->restore(key, restored, block.block());
+  }
+  std::int64_t fluidOrder = -static_cast<std::int64_t>(fluidTicks.size());
+  for (const terrain::SavedTick &tick : fluidTicks) {
+    if ((tick.x >> 4) != pos.x || (tick.z >> 4) != pos.z || tick.y < minY_ ||
+        tick.y >= maxY_) {
+      continue;
+    }
+    const FluidRef fluid(tick.id);
+    if (fluid.empty())
+      continue;
+    const ScheduledTick restored{{tick.x, tick.y, tick.z},
+                                 BlockRef{},
+                                 wrappingAddTime(time_, tick.delay),
+                                 std::clamp(tick.priority, -3, 3),
+                                 fluidOrder++};
+    (void)fluidTickQueue_->restore(key, restored, fluid.fluid());
+  }
+  for (const terrain::MovingPistonEntity &decoded : movingPistons) {
+    if ((decoded.x >> 4) != pos.x || (decoded.z >> 4) != pos.z ||
+        decoded.y < minY_ || decoded.y >= maxY_) {
+      continue;
+    }
+    auto piston = std::make_shared<PistonMovingBlockEntity>();
+    piston->pos = {decoded.x, decoded.y, decoded.z};
+    piston->movedState = decoded.movedState;
+    piston->direction = static_cast<Direction>(decoded.facing);
+    piston->extending = decoded.extending;
+    piston->source = decoded.source;
+    piston->progress = decoded.progressO;
+    piston->progressO = decoded.progressO;
+    piston->lastTicked = -1;
+    installLoadedBlockEntity(*chunk, piston);
+    if (!piston->removed)
+      registerBlockEntityForTicking(piston);
+  }
 
   if (lightService_) {
     flushPendingLightCells();
@@ -970,9 +1030,18 @@ bool World::installGeneratedProtoChunk(
   for (const Pos &post : postProcessingPositions) {
     if (post.y < minY_ || post.y >= maxY_)
       continue;
-    const FluidState fs = fluidStateOf(getBlock(post));
+    const BlockState current = getBlock(post);
+    if (current.isAir())
+      continue;
+    const FluidState fs = fluidStateOf(current);
     if (!fs.isEmpty())
       scheduleFluidTick(post, fs.getType(), 1);
+    const Block *block = current.blockOrNull();
+    if (block != nullptr && block != &Blocks::WATER && block != &Blocks::LAVA) {
+      const BlockState updated = updateFromNeighbourShapes(post, current);
+      if (!(updated == current))
+        setBlock(post, updated, 276);
+    }
   }
   return true;
 }

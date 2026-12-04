@@ -615,9 +615,18 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   for (const Pos &post : loaded.postProcessingPositions) {
     if (post.y < world_.minY() || post.y >= world_.maxY())
       continue;
-    const FluidState fluid = fluidStateOf(world_.getBlock(post));
+    const BlockState current = world_.getBlock(post);
+    if (current.isAir())
+      continue;
+    const FluidState fluid = fluidStateOf(current);
     if (!fluid.isEmpty())
       world_.scheduleFluidTick(post, fluid.getType(), 1);
+    const Block *block = current.blockOrNull();
+    if (block != nullptr && block != &Blocks::WATER && block != &Blocks::LAVA) {
+      const BlockState updated = world_.updateFromNeighbourShapes(post, current);
+      if (!(updated == current))
+        world_.setBlock(post, updated, 276);
+    }
   }
   for (const auto &[uuid, position] : entityPositions)
     entityLastPositions_[uuid] = position;

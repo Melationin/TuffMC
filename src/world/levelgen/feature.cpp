@@ -1,6 +1,7 @@
 #include "tuff/world/levelgen/feature.hpp"
 
 #include "picojson.h"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
@@ -83,6 +84,19 @@ void regionMarkPosForPostprocessing(WorldGenRegion &region, int x, int y,
   }
 }
 
+void regionScheduleBlockTick(WorldGenRegion &region, int x, int y, int z,
+                             const Block &block, int delay) {
+  if (!region.ensureCanWrite(x, y, z))
+    return;
+  if (BaseChunk *chunk =
+          region.getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty)) {
+    if (chunk->isProtoChunk()) {
+      static_cast<ProtoChunk *>(chunk)->blockTicks().push_back(
+          terrain::SavedTick{std::string(block.name()), x, y, z, delay, 0});
+    }
+  }
+}
+
 void regionScheduleFluidTick(WorldGenRegion &region, int x, int y, int z,
                              const Fluid &fluid, int delay) {
   if (!region.ensureCanWrite(x, y, z))
@@ -102,6 +116,11 @@ bool blockMatchesFaceSturdyUp(const BlockState &s) noexcept {
   return s.block().metadata().conductor || s.block().isLeaves() ||
          s.is(Blocks::FARMLAND) || s.is(Blocks::SOUL_SAND) ||
          s.is(Blocks::MUD);
+}
+
+bool isBlockSolidState(const BlockState &state) {
+  return blocksMotion(state) || state.is(Blocks::COBWEB) ||
+         state.is(Blocks::BAMBOO_SAPLING);
 }
 
 } // namespace feature_detail
@@ -245,6 +264,25 @@ private:
 bool canSurvivePlacement(const FeatureBlockAccess &region,
                          const BlockState &state, Pos pos) {
   const BlockState below = region.getBlockState(pos.x, pos.y - 1, pos.z);
+  if (state.is(Blocks::SPORE_BLOSSOM)) {
+    const BlockState above = region.getBlockState(pos.x, pos.y + 1, pos.z);
+    return faceSturdy(above, Direction::Down, SupportType::Center) &&
+           !region.getFluidState(pos.x, pos.y, pos.z)
+                .getType()
+                .isSame(Fluids::water());
+  }
+  if (state.is(Blocks::PALE_HANGING_MOSS)) {
+    const BlockState above = region.getBlockState(pos.x, pos.y + 1, pos.z);
+    return above.is(Blocks::PALE_HANGING_MOSS) ||
+           above.is(Blocks::PALE_OAK_LEAVES) ||
+           faceSturdy(above, Direction::Down, SupportType::Full);
+  }
+  if (state.is(Blocks::CAVE_VINES) || state.is(Blocks::CAVE_VINES_PLANT)) {
+    const BlockState above = region.getBlockState(pos.x, pos.y + 1, pos.z);
+    return above.is(Blocks::CAVE_VINES) ||
+           above.is(Blocks::CAVE_VINES_PLANT) ||
+           faceSturdy(above, Direction::Down, SupportType::Full);
+  }
   if (state.is(Blocks::SUGAR_CANE)) {
     if (below.is(Blocks::SUGAR_CANE))
       return true;
@@ -262,7 +300,42 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
     return false;
   }
   if (state.is(Blocks::CACTUS)) {
-    return below.is(Blocks::CACTUS) || region.hasTag(below, BlockTag::Sand);
+    return below.is(Blocks::CACTUS) ||
+           region.hasTag(below, BlockTag::SupportsCactus);
+  }
+  if (state.is(Blocks::CACTUS_FLOWER)) {
+    return region.hasTag(below, BlockTag::SupportOverrideCactusFlower) ||
+           faceSturdy(below, Direction::Up, SupportType::Center);
+  }
+  if (state.is(Blocks::AZALEA) || state.is(Blocks::FLOWERING_AZALEA)) {
+    return region.hasTag(below, BlockTag::SupportsAzalea);
+  }
+  if (state.is(Blocks::WITHER_ROSE)) {
+    return region.hasTag(below, BlockTag::SupportsWitherRose);
+  }
+  if (state.is(Blocks::LILY_PAD)) {
+    const FluidState belowFluid = region.getFluidState(pos.x, pos.y - 1, pos.z);
+    const FluidState atFluid = region.getFluidState(pos.x, pos.y, pos.z);
+    return (belowFluid.isSourceOfType(Fluids::water()) ||
+            region.hasTag(below, BlockTag::SupportsLilyPad)) &&
+           atFluid.isEmpty();
+  }
+  if (state.is(Blocks::SMALL_DRIPLEAF)) {
+    if (state.hasProperty("half") && state.getView("half") == "upper") {
+      return below.is(Blocks::SMALL_DRIPLEAF) &&
+             below.getView("half") == "lower";
+    }
+    return region.hasTag(below, BlockTag::SupportsSmallDripleaf) ||
+           (region.getFluidState(pos.x, pos.y, pos.z)
+                .isSourceOfType(Fluids::water()) &&
+            region.hasTag(below, BlockTag::SupportsVegetation));
+  }
+  if (state.is(Blocks::PALE_MOSS_CARPET)) {
+    if (state.hasProperty("bottom") && state.getView("bottom") == "false") {
+      return below.is(Blocks::PALE_MOSS_CARPET) &&
+             below.getView("bottom") == "true";
+    }
+    return !below.isAir();
   }
   if (state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS) ||
       state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
@@ -288,6 +361,20 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
            below.is(Blocks::SOUL_SOIL) ||
            region.hasTag(below, BlockTag::Dirt);
   }
+  if (state.is(Blocks::SOUL_FIRE)) {
+    return region.hasTag(below, BlockTag::SoulFireBaseBlocks);
+  }
+  if (state.is(Blocks::FIRE)) {
+    if (faceSturdy(below, Direction::Up, SupportType::Full))
+      return true;
+    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                        Direction::South, Direction::West, Direction::East}) {
+      const Pos np = pos.relative(d);
+      if (region.getBlockState(np.x, np.y, np.z).block().metadata().ignitedByLava)
+        return true;
+    }
+    return false;
+  }
   if (state.is(Blocks::SNOW)) {
     return isFaceSturdyUpApprox(below) &&
            !region.hasTag(below, BlockTag::CannotSupportSnowLayer);
@@ -302,15 +389,32 @@ bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
 }
 
 bool biomeShouldFreeze(const WorldgenRegistries &reg, std::string_view biomeId,
-                       const WorldGenRegion &region, Pos pos, int seaLevel) {
+                       const WorldGenRegion &region, Pos pos, int seaLevel,
+                       bool checkNeighbors = true) {
   const auto *bc = reg.findBiomeClimate(biomeId);
   if (bc && bc->warmEnoughToRain(pos.x, pos.y, pos.z, seaLevel))
     return false;
   if (pos.y < region.minY() || pos.y >= region.maxY())
     return false;
+  if (region.blockBrightness(pos) >= 10)
+    return false;
   const BlockState s = safeGetBlockState(region, pos.x, pos.y, pos.z);
   const FluidState fs = safeGetFluidState(region, pos.x, pos.y, pos.z);
-  return fs.isSourceOfType(Fluids::water()) && s.is(Blocks::WATER);
+  if (!(fs.is(Fluids::water()) && s.is(Blocks::WATER)))
+    return false;
+  if (!checkNeighbors)
+    return true;
+  auto isWaterAt = [&](int x, int y, int z) {
+    return safeGetFluidState(region, x, y, z)
+        .getType()
+        .isSame(Fluids::water());
+  };
+  const bool surroundedByWater =
+      isWaterAt(pos.x - 1, pos.y, pos.z) &&
+      isWaterAt(pos.x + 1, pos.y, pos.z) &&
+      isWaterAt(pos.x, pos.y, pos.z - 1) &&
+      isWaterAt(pos.x, pos.y, pos.z + 1);
+  return !surroundedByWater;
 }
 
 bool biomeShouldSnow(const WorldgenRegistries &reg, std::string_view biomeId,
@@ -322,9 +426,102 @@ bool biomeShouldSnow(const WorldgenRegistries &reg, std::string_view biomeId,
   }
   if (pos.y < region.minY() || pos.y >= region.maxY())
     return false;
+  if (region.blockBrightness(pos) >= 10)
+    return false;
   const BlockState s = safeGetBlockState(region, pos.x, pos.y, pos.z);
   return (s.isAir() || s.is(Blocks::SNOW)) &&
          canSurvivePlacement(region, Blocks::SNOW.defaultState(), pos);
+}
+
+void placeMossyCarpetAt(WorldGenRegion &region, Pos pos, RandomSource &rng,
+                        int flags) {
+  auto canSupportAtFace = [&](Pos p, Direction d) {
+    if (d == Direction::Up)
+      return false;
+    const Pos np = p.relative(d);
+    return faceSturdy(safeGetBlockState(region, np.x, np.y, np.z),
+                      opposite(d), SupportType::Full);
+  };
+  auto wallPropForDir = [](Direction d) -> std::string_view {
+    switch (d) {
+    case Direction::North:
+      return "north";
+    case Direction::East:
+      return "east";
+    case Direction::South:
+      return "south";
+    case Direction::West:
+      return "west";
+    default:
+      return "";
+    }
+  };
+  auto getUpdatedState = [&](BlockState state, Pos p, bool createSides) {
+    const BlockState aboveState = safeGetBlockState(region, p.x, p.y + 1, p.z);
+    const BlockState belowState = safeGetBlockState(region, p.x, p.y - 1, p.z);
+    const bool isBase = state.getView("bottom") == "true";
+    createSides = createSides || isBase;
+    for (Direction d : {Direction::North, Direction::East,
+                        Direction::South, Direction::West}) {
+      const std::string_view prop = wallPropForDir(d);
+      std::string_view side = "none";
+      if (canSupportAtFace(p, d)) {
+        side = createSides ? "low" : state.getView(prop);
+        if (side == "low") {
+          if (aboveState.is(Blocks::PALE_MOSS_CARPET) &&
+              aboveState.getView(prop) != "none" &&
+              aboveState.getView("bottom") != "true") {
+            side = "tall";
+          }
+          if (!isBase && belowState.is(Blocks::PALE_MOSS_CARPET) &&
+              belowState.getView(prop) == "none") {
+            side = "none";
+          }
+        }
+      }
+      state = state.with(prop, side);
+    }
+    return state;
+  };
+  auto hasFaces = [](const BlockState &s) {
+    if (s.getView("bottom") == "true")
+      return true;
+    for (const char *prop : {"north", "east", "south", "west"}) {
+      if (s.getView(prop) != "none")
+        return true;
+    }
+    return false;
+  };
+
+  const BlockState adjusted =
+      getUpdatedState(Blocks::PALE_MOSS_CARPET.defaultState(), pos, true);
+  safeSetBlockState(region, pos.x, pos.y, pos.z, adjusted, flags);
+
+  const Pos above{pos.x, pos.y + 1, pos.z};
+  const BlockState abovePrev =
+      safeGetBlockState(region, above.x, above.y, above.z);
+  const bool isMossAbove = abovePrev.is(Blocks::PALE_MOSS_CARPET);
+  BlockState topper = airState();
+  if ((!isMossAbove || abovePrev.getView("bottom") != "true") &&
+      (isMossAbove || abovePrev.isAir() ||
+       abovePrev.block().metadata().replaceable)) {
+    BlockState aboveState = getUpdatedState(
+        Blocks::PALE_MOSS_CARPET.defaultState().with("bottom", "false"), above,
+        true);
+    for (Direction d : {Direction::North, Direction::East,
+                        Direction::South, Direction::West}) {
+      const std::string_view prop = wallPropForDir(d);
+      if (aboveState.getView(prop) != "none" && !rng.nextBoolean())
+        aboveState = aboveState.with(prop, "none");
+    }
+    if (hasFaces(aboveState) && !(aboveState == abovePrev))
+      topper = aboveState;
+  }
+  if (!topper.isAir()) {
+    safeSetBlockState(region, above.x, above.y, above.z, topper, flags);
+    const BlockState updatedBottom = getUpdatedState(adjusted, pos, true);
+    safeSetBlockState(region, pos.x, pos.y, pos.z, updatedBottom, flags);
+  }
 }
 
 Pos parseOffsetArray(const picojson::object &obj, std::string_view ctx) {
@@ -1125,11 +1322,11 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   }
   case Kind::HasSturdyFace: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
-    return isFaceSturdyUpApprox(s);
+    return faceSturdy(s, direction, SupportType::Full);
   }
   case Kind::Solid: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
-    return !s.isAir() && !s.block().isLiquid() && s.block().metadata().conductor;
+    return feature_detail::isBlockSolidState(s);
   }
   case Kind::Replaceable: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
@@ -1140,7 +1337,7 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   case Kind::InsideWorldBounds:
     return p.y >= region.minY() && p.y < region.maxY();
   case Kind::Unobstructed:
-    return region.getBlockState(p.x, p.y, p.z).isAir();
+    return true;
   }
   return false;
 }
@@ -1289,6 +1486,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
                               const NoiseBasedChunkGenerator &generator,
                               std::int64_t worldSeed, RandomSource &rng,
                               Pos origin) const {
+  if (!region.ensureCanWrite(origin.x, origin.y, origin.z))
+    return false;
   const auto &regs = generator.registries();
   switch (kind) {
   case Kind::Ore:
@@ -1296,6 +1495,22 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
 
   case Kind::ScatteredOre: {
     const int tries = rng.nextInt(oreSize + 1);
+    auto shouldSkipAirCheck = [&]() {
+      if (discardChanceOnAirExposure <= 0.0f)
+        return true;
+      if (discardChanceOnAirExposure >= 1.0f)
+        return false;
+      return rng.nextFloat() >= discardChanceOnAirExposure;
+    };
+    auto isAdjToAir = [&](Pos p) {
+      for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                          Direction::South, Direction::West, Direction::East}) {
+        const Pos np = p.relative(d);
+        if (safeGetBlockState(region, np.x, np.y, np.z).isAir())
+          return true;
+      }
+      return false;
+    };
     for (int i = 0; i < tries; ++i) {
       const int md = std::min(i, 7);
       auto randAxis = [&]() {
@@ -1312,6 +1527,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
       const BlockState cur = safeGetBlockState(region, tp.x, tp.y, tp.z);
       for (const auto &t : oreTargets) {
         if (!t.target.test(cur, rng))
+          continue;
+        if (!shouldSkipAirCheck() && isAdjToAir(tp))
           continue;
         safeSetBlockState(region, tp.x, tp.y, tp.z, t.state, 2);
         break;
@@ -1391,15 +1608,32 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
     const BlockState st = *stOpt;
     if (!canSurvivePlacement(region, st, origin))
       return false;
+    auto copyWaterloggedFrom = [&](Pos p, BlockState s) {
+      if (s.hasProperty("waterlogged")) {
+        const bool water =
+            safeGetFluidState(region, p.x, p.y, p.z).getType().isSame(Fluids::water());
+        s = s.with("waterlogged", water ? "true" : "false");
+      }
+      return s;
+    };
     if (st.hasProperty("half")) {
       if (!safeGetBlockState(region, origin.x, origin.y + 1, origin.z).isAir())
         return false;
       safeSetBlockState(region, origin.x, origin.y, origin.z,
-                        st.with("half", "lower"), 2);
-      safeSetBlockState(region, origin.x, origin.y + 1, origin.z,
-                        st.with("half", "upper"), 2);
+                        copyWaterloggedFrom(origin, st.with("half", "lower")), 2);
+      const Pos above{origin.x, origin.y + 1, origin.z};
+      safeSetBlockState(region, above.x, above.y, above.z,
+                        copyWaterloggedFrom(above, st.with("half", "upper")), 2);
+    } else if (st.is(Blocks::PALE_MOSS_CARPET)) {
+      placeMossyCarpetAt(region, origin, rng, 2);
     } else {
       safeSetBlockState(region, origin.x, origin.y, origin.z, st, 2);
+    }
+    if (scheduleTick) {
+      const BlockState placed =
+          safeGetBlockState(region, origin.x, origin.y, origin.z);
+      feature_detail::regionScheduleBlockTick(region, origin.x, origin.y,
+                                              origin.z, placed.block(), 1);
     }
     return true;
   }
@@ -1536,7 +1770,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
         const BlockState belowS =
             safeGetBlockState(region, below.x, below.y, below.z);
         if (safeGetBlockState(region, p.x, p.y, p.z).isAir() &&
-            isFaceSturdyUpApprox(belowS)) {
+            faceSturdy(belowS, outwards, SupportType::Full)) {
           const int baseD = patchDepth.sample(rng);
           const int extraD =
               (extraBottomBlockChance > 0.0f &&
@@ -1576,8 +1810,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
     if (kind == Kind::WaterloggedVegetationPatch) {
       auto isExposedDir = [&](Pos gp, Direction d) {
         const Pos np = gp.relative(d);
-        return !isFaceSturdyUpApprox(
-            safeGetBlockState(region, np.x, np.y, np.z));
+        return !faceSturdy(safeGetBlockState(region, np.x, np.y, np.z),
+                           opposite(d), SupportType::Full);
       };
       std::vector<Pos> waterSurface;
       for (const Pos gp : groundSurface) {
@@ -1659,11 +1893,20 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
               safeGetBlockState(region, base.x + xx, base.y + yy, base.z + zz);
           if (yy >= 4 && bs.block().isLiquid())
             return false;
-          if (yy < 4 && !bs.block().metadata().conductor && !(bs == fluid))
+          if (yy < 4 && !feature_detail::isBlockSolidState(bs) && !(bs == fluid))
             return false;
         }
       }
     }
+    auto markAboveForPostProcessing = [&](Pos placePos) {
+      Pos p = placePos;
+      for (int i = 0; i < 2; ++i) {
+        p.y += 1;
+        if (safeGetBlockState(region, p.x, p.y, p.z).isAir())
+          return;
+        feature_detail::regionMarkPosForPostprocessing(region, p.x, p.y, p.z);
+      }
+    };
     for (int xx = 0; xx < 16; ++xx)
       for (int zz = 0; zz < 16; ++zz)
         for (int yy = 0; yy < 8; ++yy)
@@ -1671,10 +1914,16 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
             const Pos pp{base.x + xx, base.y + yy, base.z + zz};
             const BlockState cs = safeGetBlockState(region, pp.x, pp.y, pp.z);
             if (!region.hasTag(cs, BlockTag::FeaturesCannotReplace)) {
+              const bool placeAir = (yy >= 4);
               safeSetBlockState(region, pp.x, pp.y, pp.z,
-                                yy >= 4 ? Blocks::CAVE_AIR.defaultState()
-                                        : fluid,
+                                placeAir ? Blocks::CAVE_AIR.defaultState()
+                                         : fluid,
                                 2);
+              if (placeAir) {
+                feature_detail::regionScheduleBlockTick(
+                    region, pp.x, pp.y, pp.z, Blocks::CAVE_AIR, 0);
+                markAboveForPostProcessing(pp);
+              }
             }
           }
     const BlockState barrier = lakeBarrier.getState(rng, base);
@@ -1693,12 +1942,28 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
             if (border && (yy < 4 || rng.nextInt(2) != 0)) {
               const Pos pp{base.x + xx, base.y + yy, base.z + zz};
               const BlockState bs = safeGetBlockState(region, pp.x, pp.y, pp.z);
-              if (bs.block().metadata().conductor &&
+              if (feature_detail::isBlockSolidState(bs) &&
                   !region.hasTag(bs, BlockTag::LavaPoolStoneCannotReplace)) {
                 safeSetBlockState(region, pp.x, pp.y, pp.z, barrier, 2);
+                markAboveForPostProcessing(pp);
               }
             }
           }
+    }
+    if (fluid.is(Blocks::WATER)) {
+      const int seaLevel = generator.settings().seaLevel;
+      for (int xx = 0; xx < 16; ++xx) {
+        for (int zz = 0; zz < 16; ++zz) {
+          const Pos off{base.x + xx, base.y + 4, base.z + zz};
+          const std::string_view biome = region.getBiome(off);
+          const BlockState cur = safeGetBlockState(region, off.x, off.y, off.z);
+          if (biomeShouldFreeze(regs, biome, region, off, seaLevel, false) &&
+              !region.hasTag(cur, BlockTag::FeaturesCannotReplace)) {
+            safeSetBlockState(region, off.x, off.y, off.z,
+                              Blocks::ICE.defaultState(), 2);
+          }
+        }
+      }
     }
     return true;
   }
@@ -1818,9 +2083,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
         const int y = safeGetHeight(region, HeightmapType::MotionBlocking, x, z);
         const Pos topPos{x, y, z};
         const Pos belowPos{x, y - 1, z};
-        const std::string_view biome = region.getNoiseBiome(
-            topPos.x >> 2, topPos.y >> 2, topPos.z >> 2);
-        if (biomeShouldFreeze(regs, biome, region, belowPos, seaLevel)) {
+        const std::string_view biome = region.getBiome(topPos);
+        if (biomeShouldFreeze(regs, biome, region, belowPos, seaLevel, false)) {
           safeSetBlockState(region, belowPos.x, belowPos.y, belowPos.z,
                             Blocks::ICE.defaultState(), 2);
         }
@@ -1907,10 +2171,52 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
           }
         }
       }
-      (void)rng.nextFloat();
-      safeSetBlockState(region, spike.centerX, spike.height, spike.centerZ,
+      const float yaw = rng.nextFloat() * 360.0f;
+      const Pos crystalPos{spike.centerX, spike.height + 1, spike.centerZ};
+      if (region.ensureCanWrite(crystalPos.x, crystalPos.y, crystalPos.z)) {
+        const Seed128bit uuidBits = random_support::upgradeSeedTo128bit(
+            worldSeed ^
+            positionalSeedHash(crystalPos.x, crystalPos.y, crystalPos.z));
+        std::int32_t u0 = static_cast<std::int32_t>(
+            static_cast<std::uint64_t>(uuidBits.seedHi) >> 32);
+        const std::int32_t u1 = static_cast<std::int32_t>(
+            static_cast<std::uint64_t>(uuidBits.seedHi) & 0xFFFFFFFFULL);
+        const std::int32_t u2 = static_cast<std::int32_t>(
+            static_cast<std::uint64_t>(uuidBits.seedLo) >> 32);
+        const std::int32_t u3 = static_cast<std::int32_t>(
+            static_cast<std::uint64_t>(uuidBits.seedLo) & 0xFFFFFFFFULL);
+        if (u0 == 0 && u1 == 0 && u2 == 0 && u3 == 0)
+          u0 = 1;
+
+        nbt::Tag crystalTag = nbt::Tag::makeCompound();
+        crystalTag.put("id", nbt::Tag::makeString("minecraft:end_crystal"));
+        crystalTag.put(
+            "Pos",
+            nbt::Tag::makeList(
+                6, {nbt::Tag::makeDouble(static_cast<double>(spike.centerX) +
+                                         0.5),
+                    nbt::Tag::makeDouble(static_cast<double>(spike.height + 1)),
+                    nbt::Tag::makeDouble(static_cast<double>(spike.centerZ) +
+                                         0.5)}));
+        crystalTag.put("Rotation",
+                       nbt::Tag::makeList(5, {nbt::Tag::makeFloat(yaw),
+                                              nbt::Tag::makeFloat(0.0f)}));
+        crystalTag.put("UUID", nbt::Tag::makeIntArray({u0, u1, u2, u3}));
+        crystalTag.put("Invulnerable",
+                       nbt::Tag::makeByte(crystalInvulnerable ? 1 : 0));
+        crystalTag.put("ShowBottom", nbt::Tag::makeByte(1));
+        if (crystalBeamTarget.has_value()) {
+          crystalTag.put(
+              "beam_target",
+              nbt::Tag::makeIntArray({crystalBeamTarget->x,
+                                      crystalBeamTarget->y,
+                                      crystalBeamTarget->z}));
+        }
+        (void)region.addFreshEntity(std::move(crystalTag));
+      }
+      safeSetBlockState(region, crystalPos.x, crystalPos.y - 1, crystalPos.z,
                         Blocks::BEDROCK.defaultState(), 2);
-      safeSetBlockState(region, spike.centerX, spike.height + 1, spike.centerZ,
+      safeSetBlockState(region, crystalPos.x, crystalPos.y, crystalPos.z,
                         Blocks::FIRE.defaultState(), 2);
     }
     return true;
@@ -1959,6 +2265,9 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
   case Kind::BasaltPillar:
   case Kind::BonusChest:
   case Kind::ChorusPlant:
+  case Kind::CoralClaw:
+  case Kind::CoralMushroom:
+  case Kind::CoralTree:
   case Kind::DeltaFeature:
   case Kind::DripstoneCluster:
   case Kind::EndGateway:
@@ -1969,6 +2278,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
   case Kind::LargeDripstone:
   case Kind::MonsterRoom:
   case Kind::MultifaceGrowth:
+  case Kind::PointedDripstone:
   case Kind::RootSystem:
   case Kind::SculkPatch:
   case Kind::Spike:
@@ -2543,6 +2853,14 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::EndSpike;
     if (auto it = cfg.find("crystal_invulnerable"); it != cfg.end())
       cf->crystalInvulnerable = asBool(it->second, id);
+    if (auto it = cfg.find("crystal_beam_target");
+        it != cfg.end() && it->second.is<picojson::array>()) {
+      const auto &arr = it->second.get<picojson::array>();
+      if (arr.size() >= 3) {
+        cf->crystalBeamTarget =
+            Pos{asInt(arr[0], id), asInt(arr[1], id), asInt(arr[2], id)};
+      }
+    }
     if (auto it = cfg.find("spikes");
         it != cfg.end() && it->second.is<picojson::array>()) {
       for (const auto &sv : it->second.get<picojson::array>()) {
@@ -2800,6 +3118,26 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::BonusChest;
   } else if (t == "minecraft:chorus_plant") {
     cf->kind = ConfiguredFeature::Kind::ChorusPlant;
+  } else if (t == "minecraft:coral_tree") {
+    cf->kind = ConfiguredFeature::Kind::CoralTree;
+  } else if (t == "minecraft:coral_claw") {
+    cf->kind = ConfiguredFeature::Kind::CoralClaw;
+  } else if (t == "minecraft:coral_mushroom") {
+    cf->kind = ConfiguredFeature::Kind::CoralMushroom;
+  } else if (t == "minecraft:pointed_dripstone") {
+    cf->kind = ConfiguredFeature::Kind::PointedDripstone;
+    if (auto it = cfg.find("chance_of_taller_dripstone"); it != cfg.end())
+      cf->pointedDripstone.chanceOfTallerDripstone =
+          static_cast<float>(asNum(it->second, id));
+    if (auto it = cfg.find("chance_of_directional_spread"); it != cfg.end())
+      cf->pointedDripstone.chanceOfDirectionalSpread =
+          static_cast<float>(asNum(it->second, id));
+    if (auto it = cfg.find("chance_of_spread_radius2"); it != cfg.end())
+      cf->pointedDripstone.chanceOfSpreadRadius2 =
+          static_cast<float>(asNum(it->second, id));
+    if (auto it = cfg.find("chance_of_spread_radius3"); it != cfg.end())
+      cf->pointedDripstone.chanceOfSpreadRadius3 =
+          static_cast<float>(asNum(it->second, id));
   } else if (t == "minecraft:delta_feature") {
     cf->kind = ConfiguredFeature::Kind::DeltaFeature;
     cf->delta.contents = parseBlockStateJson(req(cfg, "contents", id), id);

@@ -1775,4 +1775,15 @@ void Rabbit::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
 }
 
+bool Mob::checkOcelotSpawnObstruction(World &world) const {
+  // 对应 Ocelot.java:236-250 (`checkSpawnObstruction`)。
+  if (!isSpawnUnobstructed(world) || world.containsAnyLiquid(boundingBox()))
+    return false;
+  const Pos pos = blockPosition();
+  if (pos.y < world.seaLevel)
+    return false;
+  const BlockState below = world.getBlock(Pos{pos.x, pos.y - 1, pos.z});
+  return below.is(Blocks::GRASS_BLOCK) || isLeavesBlock(world, below);
+}
+
 } // namespace tuff

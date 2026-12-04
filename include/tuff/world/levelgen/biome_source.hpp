@@ -56,6 +56,29 @@ private:
   std::string biomeId_;
 };
 
+// 棋盘格列生物群系源（`CheckerboardColumnBiomeSource.java`）：
+// 按 `(quartX >> (scale + 2)) + (quartZ >> (scale + 2))` 对 `allowedBiomes` 取模划分方格。
+class CheckerboardColumnBiomeSource final : public BiomeSource {
+public:
+  explicit CheckerboardColumnBiomeSource(std::vector<std::string> allowedBiomes,
+                                         int scale = 2);
+
+  const std::vector<std::string> &allowedBiomes() const noexcept {
+    return allowedBiomes_;
+  }
+  int scale() const noexcept { return scale_; }
+
+  std::vector<std::string> possibleBiomes() const override;
+  std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
+                                 const ClimateSampler &sampler) const override;
+
+private:
+  std::vector<std::string> allowedBiomes_;
+  std::vector<std::string> uniquePossibleBiomes_;
+  int scale_ = 2;
+  int bitShift_ = 4;
+};
+
 // 26.1 主世界完整 6D 生物群系参数表构建器（`OverworldBiomeBuilder.java`），生成共 7593 条超矩形条目。
 class OverworldBiomeBuilder {
 public:

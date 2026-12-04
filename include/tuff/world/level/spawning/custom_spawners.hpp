@@ -26,8 +26,11 @@
 //   * 天气/月相驱动的 skyDarken（Phantom/Patrol 的光照门控复用 S-0 的运行期字段）。
 
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/saved_data.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 
 namespace tuff {
 class World;
@@ -61,6 +64,7 @@ struct CustomSpawnerStats {
   std::uint64_t patrolSpectatorRejected = 0;
   std::uint64_t patrolVillageRejected = 0;
   std::uint64_t patrolChunksRejected = 0;
+  std::uint64_t patrolBiomeRejected = 0;
   std::uint64_t patrolGroupSpawned = 0;
   std::uint64_t patrolPillagers = 0;
 
@@ -86,9 +90,12 @@ struct CustomSpawnerStats {
   std::uint64_t catHutRejected = 0;
   std::uint64_t catSpawned = 0;
 
-  // VillageSiege（显式未实现）
+  // VillageSiege
   std::uint64_t villageSiegeTicks = 0;
   std::uint64_t villageSiegeUnimplemented = 0;
+  std::uint64_t villageSiegeAttempts = 0;
+  std::uint64_t villageSiegeSpawned = 0;
+  std::uint64_t villageSiegeBiomeRejected = 0;
 
   void reset() { *this = CustomSpawnerStats{}; }
 };
@@ -108,14 +115,40 @@ public:
   int spawnChance() const noexcept { return spawnChance_; }
   // 测试夹具钩子：只改计时/概率状态，不绕过任何真实判定。
   void setTickDelayForTesting(int value) noexcept { tickDelay_ = value; }
-  void setSpawnDelayForTesting(int value) noexcept { spawnDelay_ = value; }
-  void setSpawnChanceForTesting(int value) noexcept { spawnChance_ = value; }
+  void setSpawnDelayForTesting(int value) noexcept {
+    if (spawnDelay_ != value) {
+      spawnDelay_ = value;
+      dirty_ = true;
+    }
+  }
+  void setSpawnChanceForTesting(int value) noexcept {
+    if (spawnChance_ != value) {
+      spawnChance_ = value;
+      dirty_ = true;
+    }
+  }
+
+  // SavedData（26.1 WanderingTraderData.java：`data/minecraft/wandering_trader.dat`）
+  nbt::Tag saveNbt() const;
+  void loadNbt(const nbt::Tag &tag);
+  void loadFromDocument(const nbt::RootTag &root);
+  void saveToDocument(nbt::RootTag &document) const;
+  bool loadFile(const std::filesystem::path &path);
+  bool saveIfDirty(const std::filesystem::path &path);
+  static std::filesystem::path savedDataPath(const std::filesystem::path &worldDir) {
+    return worldDir / "data" / "minecraft" / "wandering_trader.dat";
+  }
+  bool dirty() const noexcept { return dirty_; }
+  void setDirty(bool value = true) noexcept { dirty_ = value; }
+  void clearDirty() noexcept { dirty_ = false; }
 
 private:
   bool spawn(World &world, CustomSpawnerStats &stats);
   int tickDelay_ = 1200;
   int spawnDelay_ = 24000;
   int spawnChance_ = 25;
+  bool dirty_ = false;
+  nbt::RootTag document_{};
 };
 
 // 对应 26.1 PatrolSpawner：nextTick 归零后 += 12000 + nextInt(1200)，
@@ -164,15 +197,36 @@ private:
   int nextTick_ = 0;
 };
 
-// 对应 26.1 VillageSiege。原版依赖：
-//   * level.isBrightOutside() / clockManager().isAtTimeMarker(ROLL_VILLAGE_SIEGE)
-//   * level.isVillage(pos)（POI DistanceTracker）
-//   * 20 只僵尸的围攻状态机
-// 本仓库没有村庄 DistanceTracker 与 clock 时间标记，因此本类注册为
-// **显式未实现**：只在 spawnEnemies 时计数并输出一次日志，绝不生成僵尸。
+// 对应 26.1 VillageSiege（`VillageSiege.java:34-135`）。
 class VillageSiege {
 public:
+  enum class State : std::uint8_t {
+    SiegeCanActivate,
+    SiegeTonight,
+    SiegeDone,
+  };
+
   void tick(World &world, bool spawnEnemies, CustomSpawnerStats &stats);
+
+  State siegeState() const noexcept { return siegeState_; }
+  bool hasSetupSiege() const noexcept { return hasSetupSiege_; }
+  int zombiesToSpawn() const noexcept { return zombiesToSpawn_; }
+  int nextSpawnTime() const noexcept { return nextSpawnTime_; }
+  void setSiegeStateForTesting(State state) noexcept { siegeState_ = state; }
+  void setHasSetupSiegeForTesting(bool value) noexcept { hasSetupSiege_ = value; }
+
+private:
+  bool tryToSetupSiege(World &world, CustomSpawnerStats &stats);
+  void trySpawn(World &world, CustomSpawnerStats &stats);
+  std::optional<Vec3> findRandomSpawnPos(World &world, Pos pos);
+
+  bool hasSetupSiege_ = false;
+  State siegeState_ = State::SiegeDone;
+  int zombiesToSpawn_ = 0;
+  int nextSpawnTime_ = 0;
+  int spawnX_ = 0;
+  int spawnY_ = 0;
+  int spawnZ_ = 0;
 };
 
 // World 按值持有的五个 spawner 与共享统计。tick 对应

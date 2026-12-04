@@ -95,58 +95,6 @@ struct StructureTemplate {
                                           int sizeZ) noexcept;
 };
 
-struct RulePredicate {
-  enum class Kind : std::uint8_t {
-    AlwaysTrue,
-    BlockMatch,
-    BlockStateMatch,
-    TagMatch,
-    RandomBlockMatch,
-    RandomBlockStateMatch,
-  };
-  Kind kind = Kind::AlwaysTrue;
-  std::string blockOrTag;
-  BlockState matchState;
-  float probability = 1.0f;
-  const Block *resolvedBlock = nullptr;
-  std::uint16_t resolvedTagId = 0xFFFFu;
-  bool resolved = false;
-
-  void prepare() noexcept;
-  bool test(const BlockState &state, RandomSource &rng,
-            const WorldTagBundle *tags = nullptr) const;
-};
-
-struct ProcessorRule {
-  RulePredicate inputPredicate;
-  RulePredicate locationPredicate;
-  BlockState outputState;
-};
-
-struct StructureProcessor {
-  enum class Kind : std::uint8_t {
-    Rule,
-    BlockRot,
-    ProtectedBlocks,
-    Capped,
-    BlackstoneReplace,
-    LavaSubmerged,
-    Nop,
-  };
-  Kind kind = Kind::Nop;
-  std::vector<ProcessorRule> rules;
-  float integrity = 1.0f;
-  std::string rotTag;
-  std::string protectedTag;
-  int capLimit = 0;
-  std::vector<StructureProcessor> delegate;
-};
-
-struct StructureProcessorList {
-  std::string id;
-  std::vector<StructureProcessor> processors;
-};
-
 struct StructurePoolElement {
   enum class Kind : std::uint8_t {
     Empty,
@@ -159,6 +107,7 @@ struct StructurePoolElement {
   std::string location; // template ID or feature ID
   std::string processorListId = "minecraft:empty";
   std::vector<StructureProcessor> inlineProcessors;
+  std::optional<LiquidSettings> overrideLiquidSettings;
   bool projectionRigid = true;
   std::vector<StructurePoolElement> children; // for List
 };

@@ -383,7 +383,19 @@ public:
   }
   /// S-1 只记录拴绳状态（豁免清除），绳的物理连接属于 S-5。
   bool isLeashed() const noexcept { return leashed; }
-  void setLeashed(bool value) noexcept { leashed = value; }
+  void setLeashed(bool value) noexcept {
+    leashed = value;
+    if (!value)
+      leashHolderUuid_.reset();
+  }
+  const std::optional<EntityUuid> &leashHolderUuid() const noexcept {
+    return leashHolderUuid_;
+  }
+  void setLeashHolderUuid(std::optional<EntityUuid> uuid) noexcept {
+    leashHolderUuid_ = uuid;
+    if (uuid.has_value())
+      leashed = true;
+  }
   bool canPickUpLoot() const noexcept { return canPickUpLoot_; }
   void setCanPickUpLoot(bool value) noexcept { canPickUpLoot_ = value; }
   EntitySpawnReason spawnReason() const noexcept { return spawnReason_; }
@@ -490,10 +502,14 @@ private:
     entityData_.set(kDataMobFlagsId, next);
   }
 
+  /// `Ocelot.checkSpawnObstruction` 委派（避免改写 `tamable_and_pets.hpp`）。
+  bool checkOcelotSpawnObstruction(World &world) const;
+
   const MobTypeSpec *mobSpec_ = nullptr;
   EntitySpawnReason spawnReason_ = EntitySpawnReason::Natural;
   std::int8_t cachedMobFlags_ = 0;
   bool leashed = false;
+  std::optional<EntityUuid> leashHolderUuid_;
   bool canPickUpLoot_ = false;
   bool aiInitialized_ = false;
   Difficulty cachedDifficulty_ = Difficulty::Normal;

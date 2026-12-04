@@ -21,11 +21,14 @@
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 
+#include "tuff/generated/tags.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -171,18 +174,87 @@ void WanderingTraderSpawner::tick(World &world, bool spawnEnemies,
     return;
   tickDelay_ = 1200;
   spawnDelay_ -= 1200;
+  dirty_ = true;
   if (spawnDelay_ > 0)
     return;
   spawnDelay_ = 24000;
   const int chanceToSpawn = spawnChance_;
   spawnChance_ = std::clamp(spawnChance_ + 25, 25, 75);
+  dirty_ = true;
   ++stats.traderDelayAttempts;
   if (world.random.nextInt(100) <= chanceToSpawn) {
     if (spawn(world, stats)) {
       spawnChance_ = 25;
+      dirty_ = true;
       ++stats.traderSuccesses;
     }
   }
+}
+
+nbt::Tag WanderingTraderSpawner::saveNbt() const {
+  nbt::Tag data = nbt::Tag::makeCompound();
+  data.put("spawn_delay", nbt::Tag::makeInt(spawnDelay_));
+  data.put("spawn_chance", nbt::Tag::makeInt(spawnChance_));
+  return data;
+}
+
+void WanderingTraderSpawner::loadNbt(const nbt::Tag &tag) {
+  if (!tag.isCompound()) {
+    spawnDelay_ = 24000;
+    spawnChance_ = 25;
+    dirty_ = false;
+    return;
+  }
+  if (const nbt::Tag *delay = tag.get("spawn_delay");
+      delay && delay->isInteger()) {
+    spawnDelay_ = static_cast<int>(delay->asNumber());
+  } else {
+    spawnDelay_ = 24000;
+  }
+  if (const nbt::Tag *chance = tag.get("spawn_chance");
+      chance && chance->isInteger()) {
+    spawnChance_ = static_cast<int>(chance->asNumber());
+  } else {
+    spawnChance_ = 25;
+  }
+  dirty_ = false;
+}
+
+void WanderingTraderSpawner::loadFromDocument(const nbt::RootTag &root) {
+  document_ = root;
+  const nbt::Tag *data = root.value.get("data");
+  if (data && data->isCompound())
+    loadNbt(*data);
+  else
+    loadNbt(root.value);
+}
+
+void WanderingTraderSpawner::saveToDocument(nbt::RootTag &document) const {
+  if (!document.value.isCompound())
+    document.value = nbt::Tag::makeCompound();
+  document.value.put("DataVersion",
+                     nbt::Tag::makeInt(SavedData::kDefaultDataVersion));
+  document.value.put("data", saveNbt());
+}
+
+bool WanderingTraderSpawner::loadFile(const std::filesystem::path &path) {
+  if (auto root = saved_data::readGzipNbt(path)) {
+    loadFromDocument(*root);
+    return true;
+  }
+  return false;
+}
+
+bool WanderingTraderSpawner::saveIfDirty(const std::filesystem::path &path) {
+  if (!dirty_)
+    return false;
+  nbt::RootTag doc = document_;
+  doc.name.clear();
+  saveToDocument(doc);
+  saved_data::writeGzipNbtAtomic(path, doc, false);
+  document_ = std::move(doc);
+  dirty_ = false;
+  return true;
 }
 
 bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
@@ -263,8 +335,8 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
            static_cast<double>(llamaPos.z) + 0.5,
            world.random.nextFloat() * 360.0f);
     llama->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Event);
-    // 对应 setLeashedTo(trader, true)：本仓库只持久化拴绳布尔标记，绳的物理连接 TODO。
     llama->setLeashed(true);
+    llama->setLeashHolderUuid(trader->uuid);
     world.addEntity(llama);
     ++stats.traderLlamasSpawned;
   }
@@ -315,9 +387,15 @@ void PatrolSpawner::tick(World &world, bool spawnEnemies,
     ++stats.patrolChunksRejected;
     return;
   }
-  // TODO(S-5): level.environmentAttributes().getValue(CAN_PILLAGER_PATROL_SPAWN,
-  // spawnPos)。本仓库没有环境属性系统；26.1 主世界默认值为 true，因此这里按 true
-  // 继续，并在 docs 中记录该前置缺失。
+  // TODO: 完整数据包 EnvironmentAttributes (CAN_PILLAGER_PATROL_SPAWN) 尚未接入；
+  // 当前按原版内建规则禁止下界/末地与 mushroom_fields 生物群系巡逻队生成。
+  if (!world.dimension().customSpawnersEnabled ||
+      world.dimension().id == "minecraft:the_nether" ||
+      world.dimension().id == "minecraft:the_end" ||
+      world.getBiome(spawnPos) == "minecraft:mushroom_fields") {
+    ++stats.patrolBiomeRejected;
+    return;
+  }
   const int groupSize =
       static_cast<int>(std::ceil(world.currentDifficultyAt(spawnPos)
                                      .getEffectiveDifficulty())) +
@@ -359,8 +437,8 @@ bool PatrolSpawner::spawnPatrolMember(World &world, Pos pos, bool leader,
   std::shared_ptr<Mob> mob = createMob(world, "minecraft:pillager");
   if (!mob)
     return false;
-  snapTo(*mob, static_cast<double>(pos.x) + 0.5, static_cast<double>(pos.y),
-         static_cast<double>(pos.z) + 0.5, world.random.nextFloat() * 360.0f);
+  snapTo(*mob, static_cast<double>(pos.x), static_cast<double>(pos.y),
+         static_cast<double>(pos.z), world.random.nextFloat() * 360.0f);
   if (leader) {
     if (auto *pm = dynamic_cast<PatrollingMonster *>(mob.get())) {
       pm->setPatrolLeader(true);
@@ -445,8 +523,9 @@ void PhantomSpawner::tick(World &world, bool spawnEnemies,
       snapTo(*phantom, static_cast<double>(spawnPos.x) + 0.5,
              static_cast<double>(spawnPos.y),
              static_cast<double>(spawnPos.z) + 0.5, 0.0f);
-      groupData = phantom->finalizeSpawn(world, groupData,
-                                         EntitySpawnReason::Natural);
+      groupData = phantom->finalizeSpawn(
+          world.random, difficulty.getSpecialMultiplier(), groupData,
+          EntitySpawnReason::Natural);
       world.addEntity(phantom);
       ++stats.phantomSpawned;
     }
@@ -539,16 +618,105 @@ void VillageSiege::tick(World &world, bool spawnEnemies,
     return;
   ++stats.villageSiegeTicks;
   ++stats.villageSiegeUnimplemented;
-  // 每进程只输出一次（多个维度/测试夹具不刷屏）。
-  static bool logged = false;
-  if (!logged) {
-    logged = true;
-    std::cerr << "tuff: S-5 VillageSiege is explicitly unimplemented "
-                 "(no village DistanceTracker / ROLL_VILLAGE_SIEGE clock "
-                 "marker); no siege zombies will be spawned\n";
+
+  if (!isBrightOutside(world)) {
+    const std::int64_t dayTicks =
+        ((world.dayTime() % 24000) + 24000) % 24000;
+    if (!world.dimension().hasFixedTime && world.dimension().hasSkyLight &&
+        dayTicks == 18000) {
+      siegeState_ = (world.random.nextInt(10) == 0) ? State::SiegeTonight
+                                                    : State::SiegeDone;
+    }
+
+    if (siegeState_ != State::SiegeDone) {
+      if (!hasSetupSiege_) {
+        if (!tryToSetupSiege(world, stats))
+          return;
+        hasSetupSiege_ = true;
+      }
+
+      if (nextSpawnTime_ > 0) {
+        --nextSpawnTime_;
+      } else {
+        nextSpawnTime_ = 2;
+        if (zombiesToSpawn_ > 0) {
+          trySpawn(world, stats);
+          --zombiesToSpawn_;
+        } else {
+          siegeState_ = State::SiegeDone;
+        }
+      }
+    }
+  } else {
+    siegeState_ = State::SiegeDone;
+    hasSetupSiege_ = false;
   }
-  (void)world;
-  // 绝不在这里生成僵尸冒充围攻。
+}
+
+bool VillageSiege::tryToSetupSiege(World &world, CustomSpawnerStats &stats) {
+  for (Entity *ent : world.players()) {
+    auto *player = dynamic_cast<ServerPlayer *>(ent);
+    if (!player || player->isRemoved() || player->isSpectator())
+      continue;
+    const Pos center = player->blockPosition();
+    if (!world.isVillage(center))
+      continue;
+    if (world.hasTag(world.getBiome(center), BiomeTag::WithoutZombieSieges)) {
+      ++stats.villageSiegeBiomeRejected;
+      continue;
+    }
+    ++stats.villageSiegeAttempts;
+    for (int i = 0; i < 10; ++i) {
+      const float angle =
+          world.random.nextFloat() * static_cast<float>(2.0 * std::numbers::pi);
+      spawnX_ = center.x + static_cast<int>(std::floor(std::cos(angle) * 32.0f));
+      spawnY_ = center.y;
+      spawnZ_ = center.z + static_cast<int>(std::floor(std::sin(angle) * 32.0f));
+      if (findRandomSpawnPos(world, Pos{spawnX_, spawnY_, spawnZ_}).has_value()) {
+        nextSpawnTime_ = 0;
+        zombiesToSpawn_ = 20;
+        break;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+void VillageSiege::trySpawn(World &world, CustomSpawnerStats &stats) {
+  const std::optional<Vec3> spawnPos =
+      findRandomSpawnPos(world, Pos{spawnX_, spawnY_, spawnZ_});
+  if (!spawnPos.has_value())
+    return;
+  std::shared_ptr<Mob> zombie = createMob(world, "minecraft:zombie");
+  if (!zombie)
+    return;
+  snapTo(*zombie, spawnPos->x, spawnPos->y, spawnPos->z,
+         world.random.nextFloat() * 360.0f);
+  zombie->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Event);
+  world.addEntity(zombie);
+  ++stats.villageSiegeSpawned;
+}
+
+std::optional<Vec3> VillageSiege::findRandomSpawnPos(World &world, Pos pos) {
+  const EntityType *zombieType = typeOrNull("minecraft:zombie");
+  if (zombieType == nullptr)
+    return std::nullopt;
+  for (int i = 0; i < 10; ++i) {
+    const int x = pos.x + world.random.nextInt(16) - 8;
+    const int z = pos.z + world.random.nextInt(16) - 8;
+    const int y = world.height(HeightmapType::WorldSurface, x, z) + 1;
+    const Pos offset{x, y, z};
+    if (world.isVillage(offset) &&
+        SpawnPlacements::instance().checkSpawnRules(
+            *zombieType, world, world.spawnRegistries, EntitySpawnReason::Event,
+            offset, world.random)) {
+      return Vec3{static_cast<double>(offset.x) + 0.5,
+                  static_cast<double>(offset.y),
+                  static_cast<double>(offset.z) + 0.5};
+    }
+  }
+  return std::nullopt;
 }
 
 void CustomSpawnerSet::tick(World &world, bool spawnEnemies) {

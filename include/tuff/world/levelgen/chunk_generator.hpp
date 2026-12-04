@@ -122,7 +122,8 @@ public:
                  std::vector<std::shared_ptr<BaseChunk>> pinnedChunks = {},
                  bool skyLightEnabled = true,
                  std::shared_ptr<const LightOpticalTable> optical = {},
-                 std::shared_ptr<const WorldTagBundle> tags = {});
+                 std::shared_ptr<const WorldTagBundle> tags = {},
+                 std::vector<std::uint8_t> readOnlyCache = {});
 
   ChunkTicketPos centerPos() const noexcept { return center_.pos(); }
   ProtoChunk &centerChunk() const noexcept { return center_; }
@@ -141,6 +142,7 @@ public:
                       ChunkStatusId minStatus = ChunkStatusId::Empty) const;
 
   bool ensureCanWrite(int x, int y, int z) const noexcept;
+  bool isChunkReadOnly(int chunkX, int chunkZ) const noexcept;
   BlockState getBlockState(int x, int y, int z) const;
   FluidState getFluidState(int x, int y, int z) const;
   bool setBlockState(int x, int y, int z, const BlockState &state,
@@ -222,6 +224,7 @@ private:
   const ChunkStep &step_;
   ProtoChunk &center_;
   std::vector<BaseChunk *> cache_;
+  std::vector<std::uint8_t> readOnlyCache_;
   std::vector<std::shared_ptr<BaseChunk>> pinned_;
   int centerX_ = 0;
   int centerZ_ = 0;
@@ -268,6 +271,12 @@ public:
         spawnContext_.load(std::memory_order_acquire);
     return SpawnContext{(packed & 1u) != 0u, (packed & 2u) != 0u, seaLevel(),
                         (packed & 4u) != 0u};
+  }
+  bool generateStructuresEnabled() const noexcept {
+    return generateStructures_.load(std::memory_order_acquire);
+  }
+  void setGenerateStructuresEnabled(bool enabled) noexcept {
+    generateStructures_.store(enabled, std::memory_order_release);
   }
 
   virtual void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) {
@@ -320,6 +329,7 @@ private:
   // 维度/规则由主线程通过 `setSpawnContext` 覆盖；从未设置过的生成器行为与 S-0 之前
   // 完全一致（不刷怪由各生成器的 `spawnOriginalMobs` 空实现保证）。
   std::atomic<std::uint32_t> spawnContext_{5u};
+  std::atomic<bool> generateStructures_{true};
 };
 
 // 阶段 G-0 驱动器：严格按 `ChunkPyramid::generationPyramid()` 递归满足邻域依赖，

@@ -1,6 +1,13 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+
+#include <algorithm>
+#include <memory>
+#include <utility>
 
 namespace tuff {
 Minecart::Minecart(World &world, Vec3 pos, std::string typeName)
@@ -758,15 +765,155 @@ bool Minecart::readAdditionalSaveDataChecked(World &world,
   return true;
 }
 
+namespace {
+
+template <typename T>
+void minecartShuffleList(std::vector<T> &list, LootRng &rng) {
+  for (int i = static_cast<int>(list.size()); i > 1; --i) {
+    const int j = rng.nextInt(i);
+    std::swap(list[static_cast<std::size_t>(i - 1)],
+              list[static_cast<std::size_t>(j)]);
+  }
+}
+
+void shuffleAndSplitMinecartItems(std::vector<ItemStack> &result,
+                                  int availableSlots, LootRng &rng) {
+  std::vector<ItemStack> splittable;
+  std::vector<ItemStack> singletons;
+  singletons.reserve(result.size());
+  for (auto &stack : result) {
+    if (stack.empty())
+      continue;
+    if (stack.count > 1)
+      splittable.push_back(std::move(stack));
+    else
+      singletons.push_back(std::move(stack));
+  }
+  result = std::move(singletons);
+
+  while (availableSlots - static_cast<int>(result.size()) -
+                 static_cast<int>(splittable.size()) >
+             0 &&
+         !splittable.empty()) {
+    const int pick = rng.nextInt(static_cast<std::int32_t>(splittable.size()));
+    ItemStack chosen = std::move(splittable[static_cast<std::size_t>(pick)]);
+    splittable.erase(splittable.begin() + pick);
+
+    const int maxHalf = std::max(1, chosen.count / 2);
+    const int remove = rng.nextIntBetweenInclusive(1, maxHalf);
+    ItemStack copy = chosen;
+    copy.count = remove;
+    chosen.count -= remove;
+
+    if (chosen.count > 1 && rng.nextBoolean())
+      splittable.push_back(std::move(chosen));
+    else if (!chosen.empty())
+      result.push_back(std::move(chosen));
+
+    if (copy.count > 1 && rng.nextBoolean())
+      splittable.push_back(std::move(copy));
+    else if (!copy.empty())
+      result.push_back(std::move(copy));
+  }
+
+  for (auto &rem : splittable) {
+    if (!rem.empty())
+      result.push_back(std::move(rem));
+  }
+  minecartShuffleList(result, rng);
+}
+
+void storePendingMinecartLoot(Entity &ent, std::string_view lootTableId,
+                              std::optional<std::int64_t> lootSeed) {
+  if (!ent.extraNbt || !ent.extraNbt->isCompound())
+    ent.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  entity_nbt::addTag(*ent.extraNbt, "LootTable",
+                     entity_nbt::strTag(lootTableId));
+  if (lootSeed.has_value())
+    entity_nbt::addTag(*ent.extraNbt, "LootTableSeed",
+                       entity_nbt::intTag(4, *lootSeed));
+  else
+    ent.extraNbt->asCompound().erase("LootTableSeed");
+}
+
+void clearPendingMinecartLoot(Entity &ent) {
+  if (!ent.extraNbt || !ent.extraNbt->isCompound())
+    return;
+  auto &comp = ent.extraNbt->asCompound();
+  comp.erase("LootTable");
+  comp.erase("LootTableSeed");
+  if (comp.empty())
+    ent.extraNbt.reset();
+}
+
+void fillMinecartWithLootTable(AbstractMinecartContainer &container,
+                               World &world, const LootTable &table,
+                               std::int64_t lootSeed) {
+  LootParams params;
+  params.world = &world;
+  params.origin = container.position;
+  params.thisEntity = &container;
+  LootContext context =
+      LootContext::Builder(params)
+          .withOptionalRandomSeed(lootSeed)
+          .create(table.randomSequence.has_value()
+                      ? std::optional<std::string_view>(*table.randomSequence)
+                      : std::nullopt);
+  std::vector<ItemStack> itemStacks = table.getRandomItems(context);
+  LootRng &rng = context.random();
+
+  const int size = container.containerSize();
+  std::vector<int> availableSlots;
+  availableSlots.reserve(static_cast<std::size_t>(size));
+  for (int i = 0; i < size; ++i) {
+    if (container.getContainerItem(i).empty())
+      availableSlots.push_back(i);
+  }
+  minecartShuffleList(availableSlots, rng);
+  shuffleAndSplitMinecartItems(
+      itemStacks, static_cast<int>(availableSlots.size()), rng);
+
+  for (auto &stack : itemStacks) {
+    if (availableSlots.empty())
+      break;
+    const int slot = availableSlots.back();
+    availableSlots.pop_back();
+    if (stack.empty())
+      container.setContainerItem(slot, ItemStack{});
+    else
+      container.setContainerItem(slot, std::move(stack));
+  }
+}
+
+} // namespace
+
 void AbstractMinecartContainer::addAdditionalSaveData(
     nbt::Tag &compound) const {
   Minecart::addAdditionalSaveData(compound);
+  if (extraNbt && extraNbt->isCompound()) {
+    if (const nbt::Tag *lt = extraNbt->get("LootTable");
+        lt && lt->isString() && !lt->asStringView().empty()) {
+      entity_nbt::addTag(compound, "LootTable", *lt);
+      if (const nbt::Tag *ls = extraNbt->get("LootTableSeed");
+          ls && ls->isInt()) {
+        entity_nbt::addTag(compound, "LootTableSeed", *ls);
+      }
+      return;
+    }
+  }
   entity_nbt::encodeContainerItems(compound, *this);
 }
 
 void AbstractMinecartContainer::readAdditionalSaveData(
     const nbt::Tag &compound) {
   Minecart::readAdditionalSaveData(compound);
+  if (const nbt::Tag *lt = entity_nbt::field(compound, "LootTable");
+      lt && lt->isString() && !lt->asStringView().empty()) {
+    storePendingMinecartLoot(*this, lt->asStringView(),
+                             entity_nbt::integerField(compound, "LootTableSeed"));
+    return;
+  }
+  clearPendingMinecartLoot(*this);
   std::string ignored;
   entity_nbt::decodeContainerItems(compound, *this, nullptr, ignored);
 }
@@ -777,6 +924,37 @@ bool AbstractMinecartContainer::readAdditionalSaveDataChecked(
   if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
                                                error))
     return false;
+  if (const nbt::Tag *lt = entity_nbt::field(compound, "LootTable")) {
+    if (!lt->isString()) {
+      unsupported = false;
+      error = "container entity LootTable must be TAG_String";
+      return false;
+    }
+    const auto seedOpt = entity_nbt::integerField(compound, "LootTableSeed");
+    if (entity_nbt::field(compound, "LootTableSeed") && !seedOpt.has_value()) {
+      unsupported = false;
+      error = "container entity LootTableSeed must be an integer tag";
+      return false;
+    }
+    const std::string_view tableId = lt->asStringView();
+    if (!tableId.empty()) {
+      if (const LootTable *table = world.lootTables().find(tableId)) {
+        clearPendingMinecartLoot(*this);
+        for (int i = 0; i < containerSize(); ++i)
+          setContainerItem(i, ItemStack{});
+        fillMinecartWithLootTable(*this, world, *table, seedOpt.value_or(0));
+        setContainerChanged(world);
+        return true;
+      }
+      storePendingMinecartLoot(*this, tableId, seedOpt);
+      if (!entity_nbt::decodeContainerItems(compound, *this, &world, error)) {
+        unsupported = false;
+        return false;
+      }
+      return true;
+    }
+  }
+  clearPendingMinecartLoot(*this);
   if (!entity_nbt::decodeContainerItems(compound, *this, &world, error)) {
     unsupported = false;
     return false;

@@ -44,6 +44,7 @@ StageScheduleSpec scheduleSpecForStage(ChunkStatusId stage, bool loadingPath) no
     }
   }
   switch (stage) {
+  case ChunkStatusId::Carvers:
   case ChunkStatusId::Noise:
   case ChunkStatusId::Surface:
     return {true, 1, ChunkStatusId::Biomes, 0, false};
@@ -871,13 +872,23 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
   const int radius = step.directDependencies().getRadius(), stride = radius * 2 + 1;
   const int populateRadius = std::min(radius, std::max(waitRadius, static_cast<int>(writeRadius)));
   std::vector<BaseChunk *> squareCache(static_cast<std::size_t>(stride) * stride, nullptr);
+  std::vector<std::uint8_t> readOnlyCache(static_cast<std::size_t>(stride) * stride, 0);
   std::vector<std::shared_ptr<BaseChunk>> pinned{centerShared};
-  squareCache[static_cast<std::size_t>(radius) * stride + static_cast<std::size_t>(radius)] = proto;
+  const std::size_t centerIdx =
+      static_cast<std::size_t>(radius) * stride + static_cast<std::size_t>(radius);
+  squareCache[centerIdx] = proto;
+  if (chunkPersistedStatus(*proto) == ChunkStatusId::Full)
+    readOnlyCache[centerIdx] = 1;
   if (populateRadius > 0) {
     for (const auto &dep : holder.ensureGenState().stagePinnedDeps) {
       if (std::abs(dep.dx) > populateRadius || std::abs(dep.dz) > populateRadius || (dep.dx == 0 && dep.dz == 0)) continue;
       if (auto nc = resolveDepChunk(dep)) {
-        squareCache[static_cast<std::size_t>(dep.dz + radius) * stride + static_cast<std::size_t>(dep.dx + radius)] = nc.get();
+        const std::size_t idx =
+            static_cast<std::size_t>(dep.dz + radius) * stride +
+            static_cast<std::size_t>(dep.dx + radius);
+        squareCache[idx] = nc.get();
+        if (!nc->isProtoChunk() || chunkPersistedStatus(*nc) == ChunkStatusId::Full)
+          readOnlyCache[idx] = 1;
         pinned.push_back(std::move(nc));
       }
     }
@@ -888,7 +899,7 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
   auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, *proto, std::move(squareCache), radius, worldSeed_,
                         std::move(pinned), skyEnabled, std::move(optical),
-                        tagBundle());
+                        tagBundle(), std::move(readOnlyCache));
   executeChunkGenerationStep(generator_, region, *proto, nextStage, worldSeed_, lightContext_.get(),
                              lightQueue_, chunkMap_->world() == nullptr ? centerShared : nullptr,
                              config_.asyncWorldGenLight);
@@ -1284,7 +1295,12 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
     }
     if (!pinGuard.h) continue;
     { std::lock_guard<std::mutex> dlock(demandMutex_); if (demands_.contains(holder->key())) continue; }
-    if (diskStore_ != nullptr && proto != nullptr && proto->persistedStatus() != ChunkStatusId::Empty)
+    const bool immutableDiskFull =
+        gen != nullptr && gen->fromLoaded &&
+        gen->initialPersistedStage >=
+            static_cast<std::uint8_t>(ChunkStatusId::Full);
+    if (diskStore_ != nullptr && proto != nullptr &&
+        proto->persistedStatus() != ChunkStatusId::Empty && !immutableDiskFull)
       diskStore_->writeChunkAsync(holder->pos(), terrain::encodeChunkNbt(encodeProtoChunkToNbt(*proto)), static_cast<int>(std::time(nullptr)));
 
     bool canEvict = false;
