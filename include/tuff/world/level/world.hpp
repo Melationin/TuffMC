@@ -11,6 +11,7 @@
 #include "tuff/world/entity/player_spatial_grid.hpp"
 #include "tuff/world/light/chunk_input.hpp"
 #include "tuff/core/nbt.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/level/weather.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
 #include <functional>
@@ -192,8 +193,26 @@ public:
   bool isLoaded(Pos pos, const WorldChunk *&outChunk) const;
   bool isLoaded(Pos pos, WorldChunk *&outChunk);
   // 显式有序的数据包列表，按优先级从低到高排列。仅在全部新定义构建完成后才原子替换当前世界的标签快照。
+  TagReloadResult reloadTags(const std::vector<std::filesystem::path> &packs);
   BlockTagRegistry::ReloadResult reloadBlockTags(const std::vector<std::filesystem::path> &packs);
+  const WorldTagBundle &tagBundle() const noexcept;
+  std::shared_ptr<const WorldTagBundle> tagBundlePtr() const noexcept;
+
+  bool hasTag(const BlockState &state, BlockTag tag) const noexcept;
+  bool hasTag(const Block &block, BlockTag tag) const noexcept;
+  bool hasTag(const Item &item, ItemTag tag) const noexcept;
+  bool hasTag(EntityTypeId id, EntityTypeTag tag) const noexcept;
+  bool hasTag(std::string_view entityType, EntityTypeTag tag) const noexcept;
+  bool hasTag(std::string_view biomeId, BiomeTag tag) const noexcept;
+  bool hasTag(std::string_view structureId, StructureTag tag) const noexcept;
+
   std::optional<bool> hasBlockTag(const BlockState &state, std::string_view tag) const;
+  std::optional<bool> hasItemTag(const Item &item, std::string_view tag) const;
+  std::optional<bool> hasItemTag(std::string_view itemId, std::string_view tag) const;
+  std::optional<bool> hasEntityTypeTag(std::string_view entityType, std::string_view tag) const;
+  std::optional<bool> hasBiomeTag(std::string_view biomeId, std::string_view tag) const;
+  std::optional<bool> hasStructureTag(std::string_view structureId, std::string_view tag) const;
+
   const BlockTagRegistry *customBlockTags() const { return blockTags_.get(); }
   bool hasCustomBlockTags() const noexcept { return blockTags_ != nullptr; }
   std::uint64_t blockTagRevision() const { return blockTagRevision_; }
@@ -976,6 +995,7 @@ public:
                                        int chunkZ) const;
 
 private:
+  std::shared_ptr<const WorldTagBundle> tags_;
   std::shared_ptr<const BlockTagRegistry> blockTags_;
   std::uint64_t blockTagRevision_ = 0;
   std::shared_ptr<const LootTableRegistry> lootTables_;

@@ -469,7 +469,7 @@ void testTickChunksPrecipitationLoadUnloadRefresh() {
   require(world.isRaining(), "rainLevel 1.0 makes world.isRaining() true");
 
   std::vector<std::pair<int, int>> visitedChunks;
-  world.observers().entityTickPositionReady = [&](Pos p) {
+  world.observers().blockTickPositionReady = [&](Pos p) {
     visitedChunks.emplace_back(p.x >> 4, p.z >> 4);
     return true;
   };

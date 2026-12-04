@@ -3,6 +3,7 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
@@ -17,20 +18,6 @@
 
 namespace tuff {
 namespace {
-
-std::uint64_t fnv1a64(std::string_view text) noexcept {
-  std::uint64_t h = 14695981039346656037ULL;
-  for (unsigned char c : text) {
-    h ^= c;
-    h *= 1099511628211ULL;
-  }
-  // SplitMix64 finalizer so similar names ("minecraft:the_nether" / "minecraft:the_end")
-  // diverge completely across all 64 bits.
-  h += 0x9e3779b97f4a7c15ULL;
-  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-  return h ^ (h >> 31);
-}
 
 std::vector<PersistentTicketRecord>
 buildPersistentTicketSnapshot(const WorldChunkManager &manager) {
@@ -56,10 +43,10 @@ buildPersistentTicketSnapshot(const WorldChunkManager &manager) {
 
 std::uint64_t deriveDimensionSeed(std::uint64_t worldSeed,
                                   std::string_view dimensionId) {
-  const std::string normalized = normalizeDimensionId(dimensionId);
-  if (normalized == "minecraft:overworld")
-    return worldSeed;
-  return worldSeed ^ fnv1a64(normalized);
+  // Vanilla 26.1 (MinecraftServer.java:458-460, ServerLevel.java:1770-1771)
+  // uses the single world seed across Overworld, Nether, End, and custom dimensions.
+  (void)dimensionId;
+  return worldSeed;
 }
 
 float overworldBaseSkyLightLevelForTicks(std::int64_t totalTicks) noexcept {
@@ -266,13 +253,15 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
     level->world->chunkGenerator = level->generator.get();
     {
-      const auto borderPath =
+      const auto dimDataDir =
           resolveDimensionDataDirectory(level->regionDirectory) / "data" /
-          "minecraft" / "world_border.dat";
+          "minecraft";
+      const auto borderPath = dimDataDir / "world_border.dat";
       if (!level->world->worldBorder().loadFile(borderPath) &&
           set.metadata_.worldBorder.has_value()) {
         level->world->worldBorder().loadNbt(*set.metadata_.worldBorder);
       }
+      (void)level->world->raids().loadFile(dimDataDir / "raids.dat");
     }
     if (stem.type.hasEnderDragonFight) {
       EndDragonFight &fight = level->world->ensureDragonFight();
@@ -501,10 +490,12 @@ void ServerWorldSet::saveMetadataAndTickets() {
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
-    const auto borderPath =
+    const auto dimDataDir =
         resolveDimensionDataDirectory(level->regionDirectory) / "data" /
-        "minecraft" / "world_border.dat";
-    (void)level->world->worldBorder().saveIfDirty(borderPath);
+        "minecraft";
+    (void)level->world->worldBorder().saveIfDirty(dimDataDir /
+                                                  "world_border.dat");
+    (void)level->world->raids().saveIfDirty(dimDataDir / "raids.dat");
   }
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
     setWorldMetadataWorldBorder(metadata_, ow->world->worldBorder());

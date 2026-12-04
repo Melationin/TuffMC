@@ -393,15 +393,30 @@ void redstoneLampNeighborChanged(World &world, Pos p, const BlockState &state,
   }
 }
 
+bool noteBlockWorksAbove(const BlockState &state) noexcept {
+  const auto inst = static_cast<Instrument>(
+      propertyValue(state, PropertyKind::Instrument, 0));
+  return static_cast<std::uint8_t>(inst) >=
+         static_cast<std::uint8_t>(Instrument::Zombie);
+}
+
+void noteBlockPlayNote(World &world, Pos p, const BlockState &state,
+                       Entity *source) {
+  if (noteBlockWorksAbove(state) ||
+      world.getBlock(p.relative(Direction::Up)).isAir()) {
+    world.blockEvent(p, state.block(), 0, 0);
+    world.gameEvent(GameEventId::NoteBlockPlay, p,
+                    GameEventContext::of(source));
+  }
+}
+
 void noteBlockNeighborChanged(World &world, Pos p, const BlockState &state,
                               const BlockRef &, bool) {
   const bool signal = world.hasNeighborSignal(p);
   const bool powered = poweredOf(state);
   if (signal != powered) {
-    if (signal && world.getBlock(p.relative(Direction::Up)).isAir()) {
-      world.blockEvent(p, state.block(), 0, 0);
-      world.gameEvent(GameEventId::NoteBlockPlay, p);
-    }
+    if (signal)
+      noteBlockPlayNote(world, p, state, nullptr);
     world.setBlock(
         p,
         state.with(PropertyKind::Powered,
@@ -861,17 +876,33 @@ bool daylightDetectorUseWithoutItem(World &world, Pos pos,
   return true;
 }
 
+bool noteBlockIsTopInstrumentUse(const BlockUseContext &ctx) {
+  return ctx.clickedFace == Direction::Up && ctx.heldItem &&
+         !ctx.heldItem->empty() && ctx.heldItem->item() &&
+         itemHasTag(*ctx.heldItem->item(), "minecraft:noteblock_top_instruments")
+             .value_or(false);
+}
+
+bool noteBlockUseItemOn(World &, Pos, const BlockState &,
+                        const BlockUseContext &) {
+  return false;
+}
+
 bool noteBlockUseWithoutItem(World &world, Pos pos, const BlockState &state,
                              const BlockUseContext &ctx) {
+  if (noteBlockIsTopInstrumentUse(ctx))
+    return false;
   const std::uint8_t nextNote = static_cast<std::uint8_t>(
       (propertyValue(state, PropertyKind::Note, 0) + 1) % 25);
-  world.setBlock(pos, state.with(PropertyKind::Note, nextNote), 3);
-  if (world.getBlock(pos.relative(Direction::Up)).isAir()) {
-    world.blockEvent(pos, state.name(), 0, 0);
-    world.gameEvent(GameEventId::NoteBlockPlay, pos,
-                    GameEventContext::of(ctx.sourceEntity));
-  }
+  const BlockState nextState = state.with(PropertyKind::Note, nextNote);
+  world.setBlock(pos, nextState, 3);
+  noteBlockPlayNote(world, pos, nextState, ctx.sourceEntity);
   return true;
+}
+
+void noteBlockAttack(World &world, Pos pos, const BlockState &state,
+                     const BlockUseContext &ctx) {
+  noteBlockPlayNote(world, pos, state, ctx.sourceEntity);
 }
 
 bool composterUseWithoutItem(World &world, Pos pos, const BlockState &state,
@@ -889,8 +920,47 @@ bool composterUseWithoutItem(World &world, Pos pos, const BlockState &state,
   return false;
 }
 
-bool openContainerUseWithoutItem(World &, Pos p, const BlockState &s,
+bool canOpenContainerAt(World &world, Pos p, const BlockState &s,
+                        const BlockUseContext &ctx) {
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+      player && player->isSpectator()) {
+    return true;
+  }
+  const ItemStack emptyHeld{};
+  const ItemStack &held = ctx.heldItem ? *ctx.heldItem : emptyHeld;
+  if (s.is(Blocks::BEACON)) {
+    if (auto beacon = beaconEntityAt(world, p);
+        beacon && !beacon->canUnlock(held)) {
+      world.playSound("minecraft:block.chest.locked", SoundSource::Blocks, p,
+                      1.0f, 1.0f);
+      return false;
+    }
+    return true;
+  }
+  if (isAnyChestBlock(s) && s.getView("type", "single") != "single") {
+    const ResolvedContainerView view =
+        resolveContainerView(world, p, true, false);
+    if ((view.first && !view.first->canUnlock(held)) ||
+        (view.second && !view.second->canUnlock(held))) {
+      world.playSound("minecraft:block.chest.locked", SoundSource::Blocks, p,
+                      1.0f, 1.0f);
+      return false;
+    }
+    return true;
+  }
+  if (auto container = world.containerEntity(p);
+      container && !container->canUnlock(held)) {
+    world.playSound("minecraft:block.chest.locked", SoundSource::Blocks, p,
+                    1.0f, 1.0f);
+    return false;
+  }
+  return true;
+}
+
+bool openContainerUseWithoutItem(World &world, Pos p, const BlockState &s,
                                  const BlockUseContext &ctx) {
+  if (!canOpenContainerAt(world, p, s, ctx))
+    return true;
   if (ctx.openContainer)
     ctx.openContainer(ctx.userData, p, s);
   return true;
@@ -2687,6 +2757,8 @@ void bindMechanismAndMiscInteractions(Block &block,
        }},
       {&Blocks::NOTE_BLOCK,
        [](Block &, BlockInteractionBehaviours &ib) {
+         ib.attack = &noteBlockAttack;
+         ib.useItemOn = &noteBlockUseItemOn;
          ib.useWithoutItem = &noteBlockUseWithoutItem;
          ib.getStateForPlacement = &neighborShapeInitGetStateForPlacement;
        }},
@@ -2967,8 +3039,10 @@ void bindMechanismAndMiscInteractions(Block &block,
     } else if (block.isShulkerBox()) {
       i.useWithoutItem = [](World &w, Pos p, const BlockState &s,
                             const BlockUseContext &ctx) {
-        if (shulkerBoxCanOpen(w, p, s) && ctx.openContainer)
+        if (shulkerBoxCanOpen(w, p, s) && canOpenContainerAt(w, p, s, ctx) &&
+            ctx.openContainer) {
           ctx.openContainer(ctx.userData, p, s);
+        }
         return true;
       };
     } else if (block.isRail()) {

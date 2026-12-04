@@ -491,7 +491,7 @@ void testLecternCompletion(const ProtocolData &data) {
   (void)drainPackets(session);
   require(world.getBlock(lPos).getView("has_book") == "false",
           "Take book resets has_book=false");
-  require(session.playerEntity()->inventory[9].is(Items::WRITABLE_BOOK),
+  require(session.playerEntity()->inventory[0].is(Items::WRITABLE_BOOK),
           "Player received taken book from lectern");
 
   // Creative placement with minecraft:block_entity_data (Book + Page).

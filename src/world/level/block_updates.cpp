@@ -640,7 +640,19 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
             std::max(changedChunk->requiredLightGeneration, seq);
     }
   }
-  if (!old.sameBlock(state) && !changedChunk->blockEntities.empty()) {
+  const auto isCopperChestBlock = [](const Block &b) noexcept {
+    return b.is(Blocks::COPPER_CHEST) || b.is(Blocks::EXPOSED_COPPER_CHEST) ||
+           b.is(Blocks::WEATHERED_COPPER_CHEST) ||
+           b.is(Blocks::OXIDIZED_COPPER_CHEST) ||
+           b.is(Blocks::WAXED_COPPER_CHEST) ||
+           b.is(Blocks::WAXED_EXPOSED_COPPER_CHEST) ||
+           b.is(Blocks::WAXED_WEATHERED_COPPER_CHEST) ||
+           b.is(Blocks::WAXED_OXIDIZED_COPPER_CHEST);
+  };
+  const bool keepBlockEntity =
+      old.sameBlock(state) ||
+      (isCopperChestBlock(old.block()) && isCopperChestBlock(state.block()));
+  if (!keepBlockEntity && !changedChunk->blockEntities.empty()) {
     if (auto it = changedChunk->blockEntities.find(p);
         it != changedChunk->blockEntities.end()) {
       std::shared_ptr<BlockEntity> be = std::move(it->second);

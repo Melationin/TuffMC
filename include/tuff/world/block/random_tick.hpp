@@ -102,6 +102,7 @@ public:
   virtual void playSound(std::string_view, SoundSource, Pos, float, float) {}
   virtual void levelEventBlockState(int, Pos, const BlockState &) {}
   virtual bool spawnHatchedTurtle(Pos, int) { return false; }
+  virtual bool isContainerOpen(Pos) const { return false; }
 };
 
 /// 对应 `Level.environmentAttributes().getValue(EnvironmentAttributes.TURTLE_EGG_HATCH_CHANCE, pos)`：

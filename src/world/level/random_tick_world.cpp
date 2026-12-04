@@ -335,6 +335,22 @@ public:
     return true;
   }
 
+  bool isContainerOpen(Pos pos) const override {
+    if (const auto entity = world_.containerEntity(pos);
+        entity && entity->openCount > 0) {
+      return true;
+    }
+    const BlockState state = world_.getBlock(pos);
+    if (isAnyChestBlock(state) && state.getView("type", "single") != "single") {
+      const Pos partnerPos = chestConnectedBlockPos(pos, state);
+      if (const auto partner = world_.containerEntity(partnerPos);
+          partner && partner->openCount > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
 private:
   static std::optional<int> lightBlockIntoUpFromStates(BlockState from,
                                                        BlockState to) {
@@ -608,8 +624,8 @@ void World::tickRandomTickingChunks() {
     std::uint32_t mask = chunk->randomTickingSectionMask;
     if (mask == 0)
       continue;
-    if (observers_->entityTickPositionReady &&
-        !observers_->entityTickPositionReady(
+    if (observers_->blockTickPositionReady &&
+        !observers_->blockTickPositionReady(
             Pos{entry.x * 16, minY_, entry.z * 16}))
       continue;
     ++rtStats.chunksVisited;

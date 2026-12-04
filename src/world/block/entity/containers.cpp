@@ -1,8 +1,10 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion_brewing.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -442,6 +444,368 @@ bool addItemFromWorldEntity(World &world, ContainerBlockEntity &dest,
   return false;
 }
 
+int jukeboxSongRegistryId(std::string_view songId) noexcept {
+  struct Entry {
+    std::string_view id;
+    int registryId;
+  };
+  static constexpr std::array<Entry, 21> kSongs{{
+      {"minecraft:13", 1},
+      {"minecraft:cat", 4},
+      {"minecraft:blocks", 3},
+      {"minecraft:chirp", 5},
+      {"minecraft:far", 8},
+      {"minecraft:mall", 10},
+      {"minecraft:mellohi", 11},
+      {"minecraft:stal", 16},
+      {"minecraft:strad", 17},
+      {"minecraft:ward", 20},
+      {"minecraft:11", 0},
+      {"minecraft:wait", 19},
+      {"minecraft:pigstep", 13},
+      {"minecraft:otherside", 12},
+      {"minecraft:5", 2},
+      {"minecraft:relic", 15},
+      {"minecraft:precipice", 14},
+      {"minecraft:creator", 6},
+      {"minecraft:creator_music_box", 7},
+      {"minecraft:tears", 18},
+      {"minecraft:lava_chicken", 9},
+  }};
+  for (const auto &entry : kSongs) {
+    if (entry.id == songId)
+      return entry.registryId;
+  }
+  return -1;
+}
+
+struct StorageContainerAdapter {
+  enum class Kind : std::uint8_t {
+    None = 0,
+    Jukebox,
+    DecoratedPot,
+    ChiseledBookshelf,
+    Shelf,
+  };
+
+  Kind kind = Kind::None;
+  Pos pos{};
+  std::shared_ptr<BlockEntity> entity;
+
+  bool valid() const noexcept { return kind != Kind::None && entity != nullptr; }
+
+  int size() const noexcept {
+    switch (kind) {
+    case Kind::Jukebox:
+    case Kind::DecoratedPot:
+      return 1;
+    case Kind::ChiseledBookshelf:
+      return ChiseledBookShelfBlockEntity::kSlots;
+    case Kind::Shelf:
+      return ShelfBlockEntity::kSlots;
+    default:
+      return 0;
+    }
+  }
+
+  const ItemStack &getItem(int slot) const noexcept {
+    static const ItemStack kEmpty{};
+    switch (kind) {
+    case Kind::Jukebox:
+      return slot == 0 ? static_cast<const JukeboxBlockEntity &>(*entity).item
+                       : kEmpty;
+    case Kind::DecoratedPot:
+      return slot == 0
+                 ? static_cast<const DecoratedPotBlockEntity &>(*entity).item
+                 : kEmpty;
+    case Kind::ChiseledBookshelf:
+      return (slot >= 0 && slot < ChiseledBookShelfBlockEntity::kSlots)
+                 ? static_cast<const ChiseledBookShelfBlockEntity &>(*entity)
+                       .items[static_cast<std::size_t>(slot)]
+                 : kEmpty;
+    case Kind::Shelf:
+      return (slot >= 0 && slot < ShelfBlockEntity::kSlots)
+                 ? static_cast<const ShelfBlockEntity &>(*entity)
+                       .items[static_cast<std::size_t>(slot)]
+                 : kEmpty;
+    default:
+      return kEmpty;
+    }
+  }
+
+  bool isEmpty() const noexcept {
+    for (int i = 0; i < size(); ++i) {
+      if (!getItem(i).empty())
+        return false;
+    }
+    return true;
+  }
+
+  int maxStackSize(const ItemStack &stack) const noexcept {
+    if (kind == Kind::Jukebox || kind == Kind::ChiseledBookshelf)
+      return 1;
+    return effectiveMaxStack(stack);
+  }
+
+  bool canPlaceItem(int slot, const ItemStack &stack) const {
+    if (slot < 0 || slot >= size() || stack.empty())
+      return false;
+    switch (kind) {
+    case Kind::Jukebox:
+      return getItem(slot).empty() &&
+             !JukeboxBlockEntity::songIdOf(stack).empty();
+    case Kind::DecoratedPot: {
+      const ItemStack &cur = getItem(slot);
+      return cur.empty() || stacksCanMerge(cur, stack);
+    }
+    case Kind::ChiseledBookshelf:
+      return getItem(slot).empty() && stack.item() &&
+             itemHasTag(*stack.item(), "minecraft:bookshelf_books")
+                 .value_or(false);
+    case Kind::Shelf: {
+      const ItemStack &cur = getItem(slot);
+      return cur.empty() || stacksCanMerge(cur, stack);
+    }
+    default:
+      return false;
+    }
+  }
+
+  bool canTakeItem(const ContainerBlockEntity &dest, int slot,
+                   const ItemStack &stack) const {
+    if (slot < 0 || slot >= size() || stack.empty())
+      return false;
+    if (kind == Kind::Jukebox) {
+      for (int i = 0; i < dest.containerSize(); ++i) {
+        if (dest.getItem(i).empty())
+          return true;
+      }
+      return false;
+    }
+    if (kind == Kind::ChiseledBookshelf) {
+      const int maxS = effectiveMaxStack(stack);
+      for (int i = 0; i < dest.containerSize(); ++i) {
+        const ItemStack &to = dest.getItem(i);
+        if (to.empty())
+          return true;
+        if (to.isSameItemSameComponents(stack) && to.count + 1 <= maxS)
+          return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  void unpackIfNeeded(World &world) {
+    if (kind != Kind::DecoratedPot)
+      return;
+    auto &pot = static_cast<DecoratedPotBlockEntity &>(*entity);
+    if (!pot.lootTable || pot.lootTable->empty())
+      return;
+    const std::string key = *pot.lootTable;
+    const std::int64_t seed = pot.lootTableSeed;
+    pot.lootTable.reset();
+    pot.lootTableSeed = 0;
+    if (const LootTable *table = world.lootTables().find(key)) {
+      LootParams params;
+      params.world = &world;
+      params.origin = {pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+      auto rolled = table->getRandomItems(params, seed);
+      if (!rolled.empty())
+        pot.item = std::move(rolled.front());
+    }
+    storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
+  }
+
+  void setSlotAndNotify(World &world, int slot, const ItemStack &nextStack) {
+    switch (kind) {
+    case Kind::Jukebox: {
+      auto &jukebox = static_cast<JukeboxBlockEntity &>(*entity);
+      const bool wasPlaying = jukebox.isPlaying();
+      jukebox.item = nextStack;
+      if (!jukebox.item.empty())
+        jukebox.item.count = 1;
+      const bool inserted = !jukebox.item.empty();
+      const BlockState cur = world.getBlock(pos);
+      BlockState updated = cur;
+      if (cur.hasProperty("has_record")) {
+        updated = cur.with(PropertyKind::HasRecord,
+                           static_cast<std::uint8_t>(inserted ? 1 : 0));
+        world.setBlock(pos, updated, 2);
+      }
+      if (inserted) {
+        const std::string songId = JukeboxBlockEntity::songIdOf(jukebox.item);
+        if (!songId.empty()) {
+          jukebox.playSong();
+          const int regId = jukeboxSongRegistryId(songId);
+          if (regId >= 0) {
+            world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos, regId);
+          }
+        } else {
+          jukebox.stopSong();
+        }
+      } else {
+        jukebox.stopSong();
+        if (wasPlaying) {
+          world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                          GameEventContext::of(updated));
+          world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+        }
+      }
+      if (!updated.isAir()) {
+        world.gameEvent(GameEventId::BlockChange, pos,
+                        GameEventContext::of(updated));
+      }
+      if (!cur.isAir())
+        world.updateNeighborsAt(pos, BlockRef(cur.block()));
+      storageSetChanged(world, pos, BlockEntityType::Jukebox);
+      break;
+    }
+    case Kind::DecoratedPot: {
+      auto &pot = static_cast<DecoratedPotBlockEntity &>(*entity);
+      pot.item = nextStack;
+      storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
+      break;
+    }
+    case Kind::ChiseledBookshelf: {
+      static constexpr std::array<PropertyKind, 6> kBookshelfSlotProps{
+          PropertyKind::Slot0Occupied, PropertyKind::Slot1Occupied,
+          PropertyKind::Slot2Occupied, PropertyKind::Slot3Occupied,
+          PropertyKind::Slot4Occupied, PropertyKind::Slot5Occupied};
+      auto &shelf = static_cast<ChiseledBookShelfBlockEntity &>(*entity);
+      shelf.items[static_cast<std::size_t>(slot)] = nextStack;
+      if (!shelf.items[static_cast<std::size_t>(slot)].empty())
+        shelf.items[static_cast<std::size_t>(slot)].count = 1;
+      shelf.lastInteractedSlot = slot;
+      BlockState updated = world.getBlock(pos);
+      if (!updated.isAir()) {
+        for (int s = 0; s < ChiseledBookShelfBlockEntity::kSlots; ++s) {
+          const bool occupied =
+              !shelf.items[static_cast<std::size_t>(s)].empty();
+          updated = updated.with(kBookshelfSlotProps[static_cast<std::size_t>(s)],
+                                 static_cast<std::uint8_t>(occupied ? 1 : 0));
+        }
+        world.setBlock(pos, updated, 3);
+        world.gameEvent(GameEventId::BlockChange, pos,
+                        GameEventContext::of(updated));
+      }
+      storageSetChanged(world, pos, BlockEntityType::ChiseledBookshelf);
+      break;
+    }
+    case Kind::Shelf: {
+      auto &shelf = static_cast<ShelfBlockEntity &>(*entity);
+      shelf.items[static_cast<std::size_t>(slot)] = nextStack;
+      const BlockState cur = world.getBlock(pos);
+      if (!cur.isAir()) {
+        world.gameEvent(GameEventId::BlockActivate, pos,
+                        GameEventContext::of(cur));
+      }
+      storageSetChanged(world, pos, BlockEntityType::Shelf);
+      break;
+    }
+    default:
+      break;
+    }
+  }
+};
+
+StorageContainerAdapter resolveStorageContainer(World &world, Pos pos) {
+  if (!world.isLoaded(pos))
+    return {};
+  auto be = world.getBlockEntity(pos);
+  if (!be)
+    return {};
+  switch (be->type) {
+  case BlockEntityType::Jukebox:
+    return {StorageContainerAdapter::Kind::Jukebox, pos, std::move(be)};
+  case BlockEntityType::DecoratedPot:
+    return {StorageContainerAdapter::Kind::DecoratedPot, pos, std::move(be)};
+  case BlockEntityType::ChiseledBookshelf:
+    return {StorageContainerAdapter::Kind::ChiseledBookshelf, pos,
+            std::move(be)};
+  case BlockEntityType::Shelf:
+    return {StorageContainerAdapter::Kind::Shelf, pos, std::move(be)};
+  default:
+    return {};
+  }
+}
+
+bool insertSingleIntoStorage(World &world, StorageContainerAdapter &dest,
+                             const ItemStack &single) {
+  if (!dest.valid() || single.empty())
+    return false;
+  dest.unpackIfNeeded(world);
+  const int size = dest.size();
+  for (int i = 0; i < size; ++i) {
+    if (!dest.canPlaceItem(i, single))
+      continue;
+    const ItemStack &existing = dest.getItem(i);
+    if (existing.empty()) {
+      ItemStack copy = single;
+      copy.count = 1;
+      dest.setSlotAndNotify(world, i, copy);
+      return true;
+    }
+    if (stacksCanMerge(existing, single) &&
+        existing.count < dest.maxStackSize(existing)) {
+      ItemStack updated = existing;
+      updated.count += 1;
+      dest.setSlotAndNotify(world, i, updated);
+      return true;
+    }
+  }
+  return false;
+}
+
+ItemStack insertStackIntoStorage(World &world, StorageContainerAdapter &dest,
+                                 ItemStack stack) {
+  while (!stack.empty()) {
+    ItemStack single = stack;
+    single.count = 1;
+    if (!insertSingleIntoStorage(world, dest, single))
+      break;
+    --stack.count;
+    if (stack.count <= 0)
+      stack = {};
+  }
+  return stack;
+}
+
+bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
+                        StorageContainerAdapter &src) {
+  if (!src.valid())
+    return false;
+  src.unpackIfNeeded(world);
+  if (src.isEmpty())
+    return false;
+  ResolvedContainerView destView;
+  destView.first = world.containerEntity(destHopper.pos);
+  if (!destView.valid())
+    return false;
+  const int size = src.size();
+  for (int slot = 0; slot < size; ++slot) {
+    const ItemStack &itemStack = src.getItem(slot);
+    if (itemStack.empty())
+      continue;
+    if (!src.canTakeItem(destHopper, slot, itemStack))
+      continue;
+    ItemStack single = itemStack;
+    single.count = 1;
+    ItemStack remainder =
+        addItemToResolved(world, nullptr, destView, single, Direction::Up);
+    if (remainder.empty()) {
+      ItemStack next = itemStack;
+      --next.count;
+      if (next.count <= 0)
+        next = {};
+      src.setSlotAndNotify(world, slot, next);
+      destHopper.setChanged(world);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
   const Pos targetPos = pos.relative(self.facing);
   const BlockState targetState = world.getBlock(targetPos);
@@ -476,6 +840,23 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
 
   ResolvedContainerView dest = resolveContainerView(world, targetPos, true);
   if (!dest.valid()) {
+    if (StorageContainerAdapter storage =
+            resolveStorageContainer(world, targetPos);
+        storage.valid()) {
+      for (int slot = 0; slot < self.containerSize(); ++slot) {
+        const ItemStack &slotStack = self.getItem(slot);
+        if (slotStack.empty())
+          continue;
+        ItemStack single = slotStack;
+        single.count = 1;
+        if (insertSingleIntoStorage(world, storage, single)) {
+          self.removeItem(slot, 1);
+          self.setChanged(world);
+          return true;
+        }
+      }
+      return false;
+    }
     const Aabb destBox{static_cast<double>(targetPos.x),
                        static_cast<double>(targetPos.y),
                        static_cast<double>(targetPos.z), targetPos.x + 1.0,
@@ -485,7 +866,7 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
         continue;
       if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity)) {
         if (containerEntity->isContainerFull())
-          return false;
+          continue;
         for (int slot = 0; slot < self.containerSize(); ++slot) {
           const ItemStack &slotStack = self.getItem(slot);
           if (slotStack.empty())
@@ -500,7 +881,6 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
           }
           self.setItem(slot, original);
         }
-        return false;
       }
     }
     return false;
@@ -582,12 +962,26 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
       ++world.diagnostics().containerTickStats.cachedEmptyChecks;
       return false;
     }
+    if (src.first && !src.second &&
+        AbstractFurnaceBlockEntity::matchesType(src.first->type)) {
+      static constexpr std::array<int, 2> kFurnaceSlotsForDown{2, 1};
+      for (int slot : kFurnaceSlotsForDown) {
+        if (tryTakeInItemFromSlot(world, self, src, slot, Direction::Down))
+          return true;
+      }
+      return false;
+    }
     const int size = src.size();
     for (int i = 0; i < size; ++i) {
       if (tryTakeInItemFromSlot(world, self, src, i, Direction::Down))
         return true;
     }
     return false;
+  }
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, abovePos);
+      storage.valid()) {
+    return tryTakeFromStorage(world, self, storage);
   }
 
   // No container block at abovePos: check ContainerEntity at abovePos, else ItemEntities.
@@ -966,6 +1360,16 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
     }
     return true;
   }
+  if (type == BlockEntityType::ShulkerBox) {
+    const Item *it = stack.item();
+    const Block *blk = it ? it->primaryBlock() : nullptr;
+    if (blk && blk->isShulkerBox())
+      return false;
+    const std::string_view id = stack.id();
+    if (id == "minecraft:shulker_box" || id.ends_with("_shulker_box"))
+      return false;
+    return true;
+  }
   (void)slot;
   (void)stack;
   return true;
@@ -1247,6 +1651,7 @@ void tickContainerBlockEntities(World &world) {
             }
           }
           stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
+          world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0);
         } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
           stand->brewTime = 0;
         }
@@ -1657,6 +2062,7 @@ BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
                             const BlockState &neighbor) {
   if (waterloggedOf(state))
     world.scheduleFluidTick(pos, Fluids::water(), 5);
+  BlockState updated = state;
   const bool isHorizontal =
       direction == Direction::North || direction == Direction::South ||
       direction == Direction::West || direction == Direction::East;
@@ -1666,13 +2072,26 @@ BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
         neighbourType != "single" &&
         state.getView("facing") == neighbor.getView("facing") &&
         chestConnectedDirection(neighbor) == opposite(direction)) {
-      return state.with("type", neighbourType == "left" ? "right" : "left");
+      updated = state.with("type", neighbourType == "left" ? "right" : "left");
     }
   } else if (state.getView("type", "single") != "single" &&
              chestConnectedDirection(state) == direction) {
-    return state.with("type", "single");
+    updated = state.with("type", "single");
   }
-  return state;
+  if (isBlockTypeInCopperChestFamily(state) &&
+      isBlockTypeInCopperChestFamily(neighbor)) {
+    if (updated.getView("type", "single") != "single" &&
+        chestConnectedDirection(updated) == direction) {
+      BlockState synced = neighbor.block().defaultState();
+      for (const auto &prop :
+           updated.block().stateDefinition().properties()) {
+        if (synced.hasProperty(prop.name()))
+          synced = synced.with(prop.name(), updated.getView(prop.name()));
+      }
+      return synced;
+    }
+  }
+  return updated;
 }
 
 void barrelOnPlace(World &world, Pos pos, const BlockState &state,
@@ -2574,6 +2993,48 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
     }
     return;
   }
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, targetPos);
+      storage.valid()) {
+    ItemStack single = src;
+    single.count = 1;
+    if (insertSingleIntoStorage(world, storage, single)) {
+      ItemStack copy = src;
+      --copy.count;
+      entity->setItem(slot, copy);
+      entity->setChanged(world);
+      world.log.push_back({"drop_insert", pos, std::string(single.id())});
+    }
+    return;
+  }
+  {
+    const Aabb destBox{static_cast<double>(targetPos.x),
+                       static_cast<double>(targetPos.y),
+                       static_cast<double>(targetPos.z), targetPos.x + 1.0,
+                       targetPos.y + 1.0, targetPos.z + 1.0};
+    bool hasContainerEntity = false;
+    for (Entity *e : world.entitiesIn(destBox)) {
+      if (e->isRemoved())
+        continue;
+      if (auto *containerEntity = dynamic_cast<ContainerEntity *>(e)) {
+        hasContainerEntity = true;
+        ItemStack single = src;
+        single.count = 1;
+        ItemStack remainder =
+            containerEntity->addItemToContainer(world, single);
+        if (remainder.empty()) {
+          ItemStack copy = src;
+          --copy.count;
+          entity->setItem(slot, copy);
+          entity->setChanged(world);
+          world.log.push_back({"drop_insert", pos, std::string(single.id())});
+          return;
+        }
+      }
+    }
+    if (hasContainerEntity)
+      return;
+  }
   // No container ahead: default drop into world.
   ItemStack copy = src;
   ItemStack single = copy;
@@ -2616,6 +3077,11 @@ void crafterDispenseItem(World &world, Pos pos, CrafterBlockEntity &crafter,
       remaining = addItemToResolved(world, &crafter, into, std::move(remaining),
                                     opposite(direction));
     }
+  } else if (StorageContainerAdapter storage =
+                 resolveStorageContainer(world, targetPos);
+             storage.valid()) {
+    remaining =
+        insertStackIntoStorage(world, storage, std::move(remaining));
   } else {
     const Aabb destBox{static_cast<double>(targetPos.x),
                        static_cast<double>(targetPos.y),

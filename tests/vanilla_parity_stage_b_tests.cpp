@@ -472,20 +472,20 @@ void testLocalDifficultyCalculation() {
 }
 
 // ---------------------------------------------------------------------------
-// 3.21 Managed world precipitation sampling requires EntityTicking (level 31)
+// 3.21 Managed world precipitation sampling uses BlockTicking (level <= 32)
 // ---------------------------------------------------------------------------
-void testManagedPrecipitationRequiresEntityTicking() {
+void testManagedPrecipitationRequiresBlockTicking() {
   World world;
   buildStoneFloor(world, 0, 1, 0, 0);
   setChunkBiome(world, 0, 0, "minecraft:snowy_plains");
   setChunkBiome(world, 1, 0, "minecraft:snowy_plains");
 
-  // Simulate managed ticket levels: chunk (0,0) = BlockTicking (32) only;
-  // chunk (1,0) = EntityTicking (31).
-  world.observers().blockTickPositionReady = [](Pos) { return true; };
-  world.observers().entityTickPositionReady = [](Pos p) {
+  // Simulate managed ticket levels: chunk (0,0) = EntityTicking-false, BlockTicking-false (level 33);
+  // chunk (1,0) = BlockTicking (level 32, EntityTicking-false).
+  world.observers().blockTickPositionReady = [](Pos p) {
     return (p.x >> 4) == 1 && (p.z >> 4) == 0;
   };
+  world.observers().entityTickPositionReady = [](Pos) { return false; };
   world.setWeatherParameters(0, 6000, true, false);
   world.setRainLevel(1.0f);
   world.rules.randomTickSpeed = 200;
@@ -503,9 +503,9 @@ void testManagedPrecipitationRequiresEntityTicking() {
     }
   }
   require(chunk0Snow == 0,
-          "BlockTicking-only chunk (0,0) must never sample precipitation");
+          "Full-only (non-BlockTicking) chunk (0,0) must never sample precipitation");
   require(chunk1Snow > 0,
-          "EntityTicking chunk (1,0) must sample precipitation and form snow");
+          "BlockTicking chunk (1,0) must sample precipitation even without EntityTicking");
 
   std::cout << "stage_b 3.21 managed precipitation gating passed\n";
 }
@@ -564,7 +564,7 @@ int main() {
   testSnowThickeningPushesEntityUp();
   testThunderLightningAndInhabitedTime();
   testLocalDifficultyCalculation();
-  testManagedPrecipitationRequiresEntityTicking();
+  testManagedPrecipitationRequiresBlockTicking();
   testWorldgenSpawnStageRngStream();
   return 0;
 }

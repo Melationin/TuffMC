@@ -182,6 +182,7 @@ void storageSetChanged(World &world, Pos pos, BlockEntityType type) {
   const BlockState state = world.getBlock(pos);
   if (!state.isAir())
     world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+  world.wakeHopperBlockWatchers(pos);
   world.notifyBlockEntityUpdate(pos);
 }
 
@@ -5877,6 +5878,10 @@ void conduitTickServer(World &world, Pos pos, const BlockState &,
 
 bool BeaconBlockEntity::hasCustomName() const {
   return customName && tagHasText(*customName);
+}
+
+bool BeaconBlockEntity::canUnlock(const ItemStack &held) const {
+  return canUnlockContainer(lockKey, held);
 }
 
 bool BeaconBlockEntity::setDataValue(int id, int value, World *world) {

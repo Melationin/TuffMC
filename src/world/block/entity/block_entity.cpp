@@ -6,7 +6,9 @@
 #include "storage_entities_detail.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "sculk_entities_detail.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -131,15 +133,15 @@ void captureExtraFields(BlockEntity &be, const nbt::Tag &src,
 
 constexpr std::array<std::string_view, 5> kPistonNbtFields{
     "blockState", "facing", "progress", "extending", "source"};
-constexpr std::array<std::string_view, 3> kContainerNbtFields{
-    "Items", "LootTable", "LootTableSeed"};
-constexpr std::array<std::string_view, 4> kHopperNbtFields{
-    "Items", "LootTable", "LootTableSeed", "TransferCooldown"};
+constexpr std::array<std::string_view, 4> kContainerNbtFields{
+    "Items", "LootTable", "LootTableSeed", "lock"};
+constexpr std::array<std::string_view, 5> kHopperNbtFields{
+    "Items", "LootTable", "LootTableSeed", "TransferCooldown", "lock"};
 constexpr std::array<std::string_view, 1> kComparatorNbtFields{
     "OutputSignal"};
-constexpr std::array<std::string_view, 5> kBrewingStandNbtFields{
-    "Items", "LootTable", "LootTableSeed", "BrewTime", "Fuel"};
-constexpr std::array<std::string_view, 8> kFurnaceNbtFields{
+constexpr std::array<std::string_view, 6> kBrewingStandNbtFields{
+    "Items", "LootTable", "LootTableSeed", "BrewTime", "Fuel", "lock"};
+constexpr std::array<std::string_view, 9> kFurnaceNbtFields{
     "Items",
     "LootTable",
     "LootTableSeed",
@@ -147,7 +149,8 @@ constexpr std::array<std::string_view, 8> kFurnaceNbtFields{
     "cooking_total_time",
     "lit_time_remaining",
     "lit_total_time",
-    "RecipesUsed"};
+    "RecipesUsed",
+    "lock"};
 
 // ---------------------------------------------------------------------------
 // Batch 4：新增 36 种 BlockEntityType 的 NBT 键集合
@@ -195,10 +198,10 @@ constexpr std::array<std::string_view, 2> kChiseledBookshelfNbtFields{
 // ShelfBlockEntity.java：saveAllItems(..., true) + `align_items_to_bottom`。
 constexpr std::array<std::string_view, 2> kShelfNbtFields{
     "Items", "align_items_to_bottom"};
-// CrafterBlockEntity.java：crafting_ticks_remaining + Items + disabled_slots + triggered。
-constexpr std::array<std::string_view, 6> kCrafterNbtFields{
+// CrafterBlockEntity.java：crafting_ticks_remaining + Items + disabled_slots + triggered + lock。
+constexpr std::array<std::string_view, 7> kCrafterNbtFields{
     "crafting_ticks_remaining", "Items", "LootTable", "LootTableSeed",
-    "disabled_slots", "triggered"};
+    "disabled_slots", "triggered", "lock"};
 // TrialSpawner.java：TrialSpawnerStateData.Packed + TrialSpawner.FullConfig 两张 MapCodec 平铺。
 constexpr std::array<std::string_view, 11> kTrialSpawnerNbtFields{
     "registered_players",   "current_mobs",      "cooldown_ends_at",
@@ -392,6 +395,8 @@ std::shared_ptr<BlockEntity> createHopper(Pos pos, const BlockState &state) {
 
 void containerSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &c = static_cast<const ContainerBlockEntity &>(be);
+  if (c.lockKey && !c.lockKey->isEnd())
+    setCompoundField(out, "lock", *c.lockKey);
   if (c.trySaveLootTable(out))
     return;
   nbt::Tag list = nbt::Tag::makeList(10);
@@ -444,6 +449,9 @@ void furnaceSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
 
 void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
   auto &c = static_cast<ContainerBlockEntity &>(be);
+  c.lockKey.reset();
+  if (const nbt::Tag *lock = in.get("lock"); lock && !lock->isEnd())
+    c.lockKey = *lock;
   for (int i = 0; i < c.containerSize(); ++i)
     c.removeItemNoUpdate(i);
   if (c.tryLoadLootTable(in))
@@ -528,6 +536,8 @@ void crafterSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &crafter = static_cast<const CrafterBlockEntity &>(be);
   setCompoundField(out, "crafting_ticks_remaining",
                    makeIntTag(3, crafter.craftingTicksRemaining));
+  if (crafter.lockKey && !crafter.lockKey->isEnd())
+    setCompoundField(out, "lock", *crafter.lockKey);
   if (!crafter.trySaveLootTable(out))
     containerSaveAdditional(be, out);
   std::vector<std::int32_t> disabled;
@@ -1595,6 +1605,147 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
   if (desc.saveAdditional)
     desc.saveAdditional(be, out);
   return out;
+}
+
+namespace {
+std::string canonicalLockId(std::string_view id) {
+  if (id.find(':') != std::string_view::npos)
+    return std::string(id);
+  return "minecraft:" + std::string(id);
+}
+
+bool matchLockItemSet(const nbt::Tag &itemsTag, const ItemStack &held) {
+  if (held.empty())
+    return false;
+  if (itemsTag.isString()) {
+    const std::string_view spec = itemsTag.asStringView();
+    if (spec.starts_with('#')) {
+      return itemHasTag(held.id(), canonicalLockId(spec.substr(1)))
+          .value_or(false);
+    }
+    return canonicalLockId(spec) == held.id();
+  }
+  if (itemsTag.isList()) {
+    for (const nbt::Tag &elem : itemsTag.asList()) {
+      if (elem.isString() && canonicalLockId(elem.asStringView()) == held.id())
+        return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool matchLockCount(const nbt::Tag &countTag, int count) {
+  if (countTag.isInteger())
+    return count == countTag.asNumber();
+  if (countTag.isCompound()) {
+    if (const nbt::Tag *minTag = countTag.get("min");
+        minTag && minTag->isInteger() && count < minTag->asNumber()) {
+      return false;
+    }
+    if (const nbt::Tag *maxTag = countTag.get("max");
+        maxTag && maxTag->isInteger() && count > maxTag->asNumber()) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+} // namespace
+
+bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
+                        const ItemStack &held) {
+  if (!lockKey.has_value() || lockKey->isEnd())
+    return true;
+  if (lockKey->isString()) {
+    const std::string_view secret = lockKey->asStringView();
+    if (secret.empty())
+      return true;
+    return !held.empty() && held.components &&
+           held.components->customName.has_value() &&
+           *held.components->customName == secret;
+  }
+  if (!lockKey->isCompound())
+    return false;
+  const auto &root = lockKey->asCompound();
+  if (root.empty())
+    return true;
+  if (const nbt::Tag *items = lockKey->get("items")) {
+    if (!matchLockItemSet(*items, held))
+      return false;
+  }
+  if (const nbt::Tag *count = lockKey->get("count")) {
+    if (!matchLockCount(*count, held.empty() ? 0 : held.count))
+      return false;
+  }
+  if (const nbt::Tag *components = lockKey->get("components")) {
+    if (!components->isCompound())
+      return false;
+    const auto &reqMap = components->asCompound();
+    if (!reqMap.empty()) {
+      if (held.empty())
+        return false;
+      const nbt::Tag encoded = encodeItemStackNbt(held, true);
+      const nbt::Tag *heldComps = encoded.get("components");
+      for (const auto &[rawKey, reqVal] : reqMap) {
+        const std::string normKey = canonicalLockId(rawKey);
+        if (normKey == "minecraft:custom_name") {
+          const auto expectedText = DataFixer::textComponentTagToString(reqVal);
+          if (!held.components || !held.components->customName.has_value())
+            return false;
+          if (expectedText) {
+            if (*held.components->customName != *expectedText)
+              return false;
+          } else if (!heldComps) {
+            return false;
+          } else {
+            const nbt::Tag *actual = heldComps->get(normKey);
+            if (!actual || *actual != reqVal)
+              return false;
+          }
+          continue;
+        }
+        if (normKey == "minecraft:item_name") {
+          const auto expectedText = DataFixer::textComponentTagToString(reqVal);
+          if (!held.components || !held.components->itemName.has_value())
+            return false;
+          if (expectedText) {
+            if (*held.components->itemName != *expectedText)
+              return false;
+          } else if (!heldComps) {
+            return false;
+          } else {
+            const nbt::Tag *actual = heldComps->get(normKey);
+            if (!actual || *actual != reqVal)
+              return false;
+          }
+          continue;
+        }
+        if (!heldComps || !heldComps->isCompound())
+          return false;
+        const nbt::Tag *actual = heldComps->get(normKey);
+        if (!actual || *actual != reqVal)
+          return false;
+      }
+    }
+  }
+  if (const nbt::Tag *predicates = lockKey->get("predicates");
+      predicates && predicates->isCompound() &&
+      !predicates->asCompound().empty()) {
+    if (held.empty())
+      return false;
+    const nbt::Tag encoded = encodeItemStackNbt(held, true);
+    const nbt::Tag *heldComps = encoded.get("components");
+    for (const auto &[rawKey, reqVal] : predicates->asCompound()) {
+      const std::string normKey = canonicalLockId(rawKey);
+      if (!heldComps || !heldComps->isCompound())
+        return false;
+      const nbt::Tag *actual = heldComps->get(normKey);
+      if (!actual || *actual != reqVal)
+        return false;
+    }
+  }
+  return true;
 }
 
 std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,

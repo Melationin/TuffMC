@@ -149,7 +149,8 @@ def run(server, assets):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     ticks = 320
     process = subprocess.Popen([str(server), "--port", "0", "--ticks", str(ticks),
-                                "--assets", str(assets), "--fluid-basin"],
+                                "--assets", str(assets), "--fluid-basin",
+                                "--debug-redstone-kit"],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, creationflags=flags)
     stop = threading.Event()

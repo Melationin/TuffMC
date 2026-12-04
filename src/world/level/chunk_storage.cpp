@@ -14,6 +14,7 @@
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <iostream>
@@ -83,7 +84,8 @@ bool decodeGeneratedEntityTags(World &world, std::span<const nbt::Tag> tags,
 } // namespace
 
 World::World(int minY, int maxY, int maxNeighborUpdates)
-    : randomSequences_(std::make_shared<RandomSequences>()),
+    : tags_(vanillaTagBundle()),
+      randomSequences_(std::make_shared<RandomSequences>()),
       chunkMap_(std::make_unique<ChunkMap>(this)),
       observers_(std::make_unique<WorldObservers>()),
       customSpawners_(std::make_unique<worldgen::CustomSpawnerSet>()),
@@ -472,6 +474,7 @@ World::World(World &&other) noexcept
       functions(std::move(other.functions)),
       functionTags(std::move(other.functionTags)),
       scheduledFunctions(std::move(other.scheduledFunctions)),
+      tags_(std::move(other.tags_)),
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
       lootTables_(std::move(other.lootTables_)),
@@ -553,17 +556,86 @@ World &World::operator=(World &&other) noexcept {
   return *this;
 }
 
-BlockTagRegistry::ReloadResult World::reloadBlockTags(const std::vector<std::filesystem::path> &packs) {
-  auto next = std::make_shared<BlockTagRegistry>();
-  auto result = next->reload(packs);
-  if (result.applied) {
-    blockTags_ = std::move(next);
+TagReloadResult World::reloadTags(const std::vector<std::filesystem::path> &packs) {
+  auto result = reloadWorldTagBundle(packs);
+  if (result.applied && result.bundle) {
+    tags_ = result.bundle;
+    if (result.bundle->hasCustomBlocks) {
+      blockTags_ = std::make_shared<BlockTagRegistry>(result.bundle);
+    } else {
+      blockTags_.reset();
+    }
     ++blockTagRevision_;
   }
   return result;
 }
+
+BlockTagRegistry::ReloadResult World::reloadBlockTags(const std::vector<std::filesystem::path> &packs) {
+  auto res = reloadTags(packs);
+  BlockTagRegistry::ReloadResult out;
+  out.applied = res.applied;
+  out.diagnostics = std::move(res.diagnostics);
+  return out;
+}
+
+const WorldTagBundle &World::tagBundle() const noexcept {
+  return tags_ ? *tags_ : *vanillaTagBundle();
+}
+
+std::shared_ptr<const WorldTagBundle> World::tagBundlePtr() const noexcept {
+  return tags_ ? tags_ : vanillaTagBundle();
+}
+
+bool World::hasTag(const BlockState &state, BlockTag tag) const noexcept {
+  return tagBundle().hasTag(state, tag);
+}
+
+bool World::hasTag(const Block &block, BlockTag tag) const noexcept {
+  return tagBundle().hasTag(block, tag);
+}
+
+bool World::hasTag(const Item &item, ItemTag tag) const noexcept {
+  return tagBundle().hasTag(item, tag);
+}
+
+bool World::hasTag(EntityTypeId id, EntityTypeTag tag) const noexcept {
+  return tagBundle().hasTag(id, tag);
+}
+
+bool World::hasTag(std::string_view entityType, EntityTypeTag tag) const noexcept {
+  return tagBundle().hasTag(entityType, tag);
+}
+
+bool World::hasTag(std::string_view biomeId, BiomeTag tag) const noexcept {
+  return tagBundle().hasTag(biomeId, tag);
+}
+
+bool World::hasTag(std::string_view structureId, StructureTag tag) const noexcept {
+  return tagBundle().hasTag(structureId, tag);
+}
+
 std::optional<bool> World::hasBlockTag(const BlockState &state, std::string_view tag) const {
-  return blockTags_ ? blockTags_->contains(tag, state.nameView()) : blockHasTag(state, tag);
+  return tagBundle().blocks.contains(tag, state.block().index());
+}
+
+std::optional<bool> World::hasItemTag(const Item &item, std::string_view tag) const {
+  return tagBundle().items.contains(tag, static_cast<std::uint32_t>(item.index()));
+}
+
+std::optional<bool> World::hasItemTag(std::string_view itemId, std::string_view tag) const {
+  return tagBundle().items.containsByName(tag, itemId);
+}
+
+std::optional<bool> World::hasEntityTypeTag(std::string_view entityType, std::string_view tag) const {
+  return tagBundle().entityTypes.containsByName(tag, entityType);
+}
+
+std::optional<bool> World::hasBiomeTag(std::string_view biomeId, std::string_view tag) const {
+  return tagBundle().biomes.containsByName(tag, biomeId);
+}
+
+std::optional<bool> World::hasStructureTag(std::string_view structureId, std::string_view tag) const {
+  return tagBundle().structures.containsByName(tag, structureId);
 }
 
 const LootTableRegistry &World::lootTables() const {

@@ -33,9 +33,17 @@ struct ContainerBlockEntity : BlockEntity {
   std::vector<ItemStack> items;
   std::optional<std::string> lootTable;
   std::int64_t lootTableSeed = 0;
+  std::optional<nbt::Tag> lockKey;
   std::uint64_t modCount = 1;
   int openCount = 0;
   std::vector<std::weak_ptr<HopperBlockEntity>> watchers;
+
+  bool isLocked() const noexcept {
+    return lockKey.has_value() && !lockKey->isEnd();
+  }
+  bool canUnlock(const ItemStack &held) const {
+    return canUnlockContainer(lockKey, held);
+  }
 
   void setLootTable(std::optional<std::string> id, std::int64_t seed = 0);
   bool tryLoadLootTable(const nbt::Tag &in);

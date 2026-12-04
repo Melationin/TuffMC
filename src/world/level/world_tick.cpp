@@ -491,8 +491,8 @@ void World::tickChunks() {
         }
       }
       if (rules.randomTickSpeed > 0 &&
-          (!observers_->entityTickPositionReady ||
-           observers_->entityTickPositionReady(
+          (!observers_->blockTickPositionReady ||
+           observers_->blockTickPositionReady(
                Pos{entry.x * 16, minY_, entry.z * 16}))) {
         // 对应 `ServerLevel.tickChunk`（26.1）的 `iceandsnow` 段：
         //   for (int i = 0; i < tickSpeed; i++)

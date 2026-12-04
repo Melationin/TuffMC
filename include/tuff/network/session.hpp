@@ -156,6 +156,8 @@ struct ServerOptions {
   // 可选开关：是否在 World::entities 中生成权威 ServerPlayer 实体。
   // 默认关闭，避免影响只关注离线区块编辑的测试对实体 ID 的占用预期。
   bool spawnPlayerEntity = false;
+  // 是否在玩家加入时向快捷栏 0..8 注入红石测试方块（默认关闭以对齐原版）。
+  bool grantDebugRedstoneKit = false;
   // 关闭发送队列字节/包数背压限制与区块分批吞吐上限（适合高视距本地联机调试）。
   bool unlimitedNetwork = false;
   // 区块就绪时立即下发客户端（即使光照尚未收敛），光照完成后再对仍可见区块补发 light_update。
@@ -393,6 +395,7 @@ private:
                              const ItemStack &held) const;
   void broadcastBlockDestruction(int breakerEntityId, Pos pos, int progress);
   void clearBlockDestructionProgress();
+  bool tryDestroyBlock(Pos targetPos);
   void useItemOn(Reader &);
   void useItem(Reader &);
   void playerInteract(Reader &);
@@ -663,6 +666,9 @@ private:
   bool isDestroyingBlock_ = false;
   Pos destroyPos_{};
   std::int64_t destroyStartTick_ = 0;
+  bool hasDelayedDestroy_ = false;
+  Pos delayedDestroyPos_{};
+  std::int64_t delayedTickStart_ = 0;
   int lastSentDestroyState_ = -1;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;

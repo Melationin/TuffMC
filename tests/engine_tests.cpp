@@ -1462,16 +1462,16 @@ int main() {
     assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
     rw.loadChunk(0, 0);
 
-    // 5. entityTickPositionReady gates chunk random ticking.
-    bool allowEntityTick = false;
-    rw.observers().entityTickPositionReady = [&](Pos) { return allowEntityTick; };
+    // 5. blockTickPositionReady gates chunk random ticking.
+    bool allowBlockTick = false;
+    rw.observers().blockTickPositionReady = [&](Pos) { return allowBlockTick; };
     rw.tick();
     assert(rw.diagnostics().randomTickStats.chunksVisited == 0);
-    allowEntityTick = true;
+    allowBlockTick = true;
     rw.tick();
     assert(rw.diagnostics().randomTickStats.chunksVisited == 1);
     assert(rw.diagnostics().randomTickStats.sectionsSparsePath == 1);
-    rw.observers().entityTickPositionReady = {};
+    rw.observers().blockTickPositionReady = {};
 
     // 6. 8->16 bit palette widening preserves ticking counts & sparse lookup.
     std::vector<BlockState> wideStates;

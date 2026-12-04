@@ -1092,6 +1092,7 @@ void placementRules(const ProtocolData &data) {
       world.rawSetBlock({x, 64, z}, defaultState("smooth_stone"));
   ServerOptions options;
   options.chunks = {{0, 0}};
+  options.grantDebugRedstoneKit = true;
   Session session(world, data, options);
   join(session, data);
   // RotatedPillarBlock takes its axis from the clicked face.
@@ -1548,6 +1549,7 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
   }
   ServerOptions options;
   options.chunks = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+  options.grantDebugRedstoneKit = true;
   options.spawn = {8.5, 65.0, 8.5};
   options.spawnPlayerEntity = true;
   Session session(world, data, options);
@@ -1977,6 +1979,7 @@ int main(int argc, char **argv) {
       world.rawSetBlock({x, 64, z}, defaultState("smooth_stone"));
   ServerOptions options;
   options.chunks = {{0, 0}};
+  options.grantDebugRedstoneKit = true;
   Session session(world, data, options);
   world.observers().blockUpdateObserver = [&](Pos p, const BlockState &s, int) {
     session.blockUpdate(p, s);
@@ -2334,6 +2337,7 @@ int main(int argc, char **argv) {
 
     ServerOptions netOpts;
     netOpts.chunks = {{0, 0}};
+    netOpts.grantDebugRedstoneKit = true;
     netOpts.spawn = {8.5, 65.0, 8.5};
     netOpts.dimensionId = "minecraft:the_nether";
     netOpts.dimensionTypeId = "minecraft:the_nether";

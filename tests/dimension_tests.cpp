@@ -302,10 +302,16 @@ void testNetherHasNoSkyLightAndMultiWorldIndependence() {
   DimensionLevel *nether = worlds.find("minecraft:the_nether");
   DimensionLevel *end = worlds.find("minecraft:the_end");
   assert(ow && nether && end);
-  assert(ow->seed != nether->seed && nether->seed != end->seed);
+  // Vanilla 26.1 uses the single worldOptions.seed() across all dimensions.
+  assert(ow->seed == 20261ULL && nether->seed == 20261ULL &&
+         end->seed == 20261ULL);
+  assert(ow->world->seed == 20261ULL && nether->world->seed == 20261ULL &&
+         end->world->seed == 20261ULL);
 
-  // Per-dimension RNG divergence & independent entities.
-  assert(ow->world->random.nextLong() != nether->world->random.nextLong());
+  // Per-dimension independent RNG instances & independent entities.
+  const std::int64_t owFirst = ow->world->random.nextLong();
+  (void)ow->world->random.nextLong();
+  assert(nether->world->random.nextLong() == owFirst);
   ow->world->loadChunk(0, 0);
   nether->world->loadChunk(0, 0);
   ow->world->rawSetBlock({4, 64, 4}, defaultState("smooth_stone"));

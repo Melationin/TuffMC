@@ -327,15 +327,47 @@ float Session::blockDestroyProgress(const BlockState &state,
     if (eff > 0)
       speed += static_cast<float>(eff * eff + 1);
   }
-  if (playerEntity_ && playerEntity_->isEyeInWater() &&
-      EnchantmentHelper::getEnchantmentLevel(
-          *playerEntity_, "minecraft:aqua_affinity") <= 0) {
-    speed *= 0.2f;
+  if (playerEntity_) {
+    const bool hasHaste = playerEntity_->hasEffect(MobEffectId::Haste);
+    const bool hasConduit =
+        playerEntity_->hasEffect(MobEffectId::ConduitPower);
+    if (hasHaste || hasConduit) {
+      int a = 0;
+      int b = 0;
+      if (const auto *haste = playerEntity_->getEffect(MobEffectId::Haste))
+        a = haste->amplifier;
+      if (const auto *conduit =
+              playerEntity_->getEffect(MobEffectId::ConduitPower))
+        b = conduit->amplifier;
+      const int amp = std::max(a, b);
+      speed *= 1.0f + static_cast<float>(amp + 1) * 0.2f;
+    }
+    if (const auto *fatigue =
+            playerEntity_->getEffect(MobEffectId::MiningFatigue)) {
+      float scale = 0.00081f;
+      switch (fatigue->amplifier) {
+      case 0:
+        scale = 0.3f;
+        break;
+      case 1:
+        scale = 0.09f;
+        break;
+      case 2:
+        scale = 0.0027f;
+        break;
+      default:
+        break;
+      }
+      speed *= scale;
+    }
+    if (playerEntity_->isEyeInWater() &&
+        EnchantmentHelper::getEnchantmentLevel(
+            *playerEntity_, "minecraft:aqua_affinity") <= 0) {
+      speed /= 5.0f;
+    }
+    if (!playerEntity_->onGround)
+      speed /= 5.0f;
   }
-  if (playerEntity_ && !playerEntity_->onGround)
-    speed /= 5.0f;
-  // TODO(Batch1): Haste, Mining Fatigue, and BlockBreakSpeed attribute
-  // modifiers once those effects/attributes exist.
   const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
   return speed / hardness / static_cast<float>(modifier);
 }
@@ -346,14 +378,112 @@ void Session::broadcastBlockDestruction(int breakerId, Pos pos, int progress) {
 }
 
 void Session::clearBlockDestructionProgress() {
-  if (!isDestroyingBlock_) {
-    lastSentDestroyState_ = -1;
-    return;
+  if (isDestroyingBlock_) {
+    const Pos oldPos = destroyPos_;
+    isDestroyingBlock_ = false;
+    broadcastBlockDestruction(breakerEntityId(), oldPos, -1);
   }
-  const Pos oldPos = destroyPos_;
-  isDestroyingBlock_ = false;
+  if (hasDelayedDestroy_) {
+    const Pos oldPos = delayedDestroyPos_;
+    hasDelayedDestroy_ = false;
+    broadcastBlockDestruction(breakerEntityId(), oldPos, -1);
+  }
   lastSentDestroyState_ = -1;
-  broadcastBlockDestruction(breakerEntityId(), oldPos, -1);
+}
+
+bool Session::tryDestroyBlock(Pos targetPos) {
+  if (!world_ || !world_->isLoaded(targetPos))
+    return false;
+  const bool creative = !playerEntity_ || playerEntity_->creative;
+  const bool spectator = playerEntity_ && playerEntity_->spectator;
+  if (spectator)
+    return false;
+  const bool adventure =
+      playerEntity_ ? (!playerEntity_->mayBuild && !creative && !spectator)
+                    : (gameMode_ == 2);
+  const bool nonCreativePlay = !creative && !spectator;
+
+  ItemStack mainHand = inventory_[selectedSlot_];
+  if (mainHand.empty() && playerEntity_)
+    mainHand = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+  if (!creative && adventure &&
+      !adventurePredicateAllows(*world_, targetPos, mainHand,
+                                "minecraft:can_break")) {
+    return false;
+  }
+
+  const BlockState old = world_->getBlock(targetPos);
+  const auto capturedBe =
+      nonCreativePlay ? world_->getBlockEntity(targetPos) : nullptr;
+  const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
+  BlockState destroyState = old;
+  if (nonCreativePlay && old.is(Blocks::DECORATED_POT) && !held.empty() &&
+      held.item() &&
+      itemHasTag(*held.item(), "minecraft:breaks_decorated_pots")
+          .value_or(false) &&
+      !stackHasEnchantmentTag(held,
+                              "#minecraft:prevents_decorated_pot_shattering")) {
+    destroyState = old.with(PropertyKind::Cracked, std::uint8_t{1});
+    world_->setBlock(targetPos, destroyState, 260);
+  }
+  destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
+                                         creative, mainHand);
+  const bool removed = world_->removeBlock(targetPos);
+  if (removed && !destroyState.isAir()) {
+    world_->gameEvent(GameEventId::BlockDestroy, targetPos,
+                      GameEventContext::of(playerEntity_.get(), destroyState));
+  }
+  if (nonCreativePlay && removed && !destroyState.isAir()) {
+    if (blockCanHarvestWithTool(destroyState, held)) {
+      BlockLootOptions opts;
+      opts.tool = &held;
+      opts.breaker = playerEntity_.get();
+      opts.blockEntity = capturedBe.get();
+      world_->dropBlockLoot(targetPos, destroyState, opts);
+      destroyState.block().playerDestroy(*world_, targetPos, destroyState, held);
+    }
+    if ((destroyState.is(Blocks::BEEHIVE) ||
+         destroyState.is(Blocks::BEE_NEST)) &&
+        !stackHasEnchantmentTag(held,
+                                "#minecraft:prevents_bee_spawns_when_mining")) {
+      if (auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe)) {
+        hive->emptyAllLivingFromHive(*world_, targetPos, destroyState,
+                                     playerEntity_.get(),
+                                     BeeReleaseStatus::Emergency);
+        world_->updateNeighbourForOutputSignal(targetPos, destroyState.block());
+        hive->angerNearbyBees(*world_, targetPos, playerEntity_.get());
+      }
+    }
+    if (old.block().metadata().hardness > 0.0f && !held.empty() &&
+        held.item() && held.item()->isDamageable()) {
+      const ItemBehaviorKind bk = held.item()->behavior();
+      int toolDamage = 0;
+      if (bk == ItemBehaviorKind::Pickaxe || bk == ItemBehaviorKind::Axe ||
+          bk == ItemBehaviorKind::Shovel || bk == ItemBehaviorKind::Hoe ||
+          bk == ItemBehaviorKind::Shears) {
+        toolDamage = 1;
+      } else if (bk == ItemBehaviorKind::Sword ||
+                 bk == ItemBehaviorKind::Spear) {
+        toolDamage = 2;
+      }
+      if (toolDamage > 0) {
+        ItemStack damaged = held;
+        const bool broken =
+            damaged.hurtAndBreak(toolDamage, false, &world_->random);
+        if (!inventory_[selectedSlot_].empty())
+          setSlot(selectedSlot_, std::move(damaged));
+        else if (playerEntity_)
+          playerEntity_->setItemSlot(EquipmentSlot::MainHand,
+                                     std::move(damaged));
+        if (broken && playerEntity_)
+          playerEntity_->broadcastBreakEvent(*world_, EquipmentSlot::MainHand);
+      }
+    }
+    if (isGuardedByPiglins(old)) {
+      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+    }
+  }
+  return removed;
 }
 
 void Session::playerAction(Reader &in) {
@@ -388,98 +518,12 @@ void Session::playerAction(Reader &in) {
                                                     "minecraft:can_break");
     };
 
-    auto destroyBlockNow = [&](Pos targetPos, const BlockState &old) {
-      const ItemStack mainHand = currentHeld();
-      if (!canBreakInCurrentMode(targetPos, mainHand))
-        return;
-      // Capture block entity before removal so shulker box / decorated pot
-      // loot can inspect its stored components (ServerLevel / Block.java).
-      const auto capturedBe =
-          nonCreativePlay ? world_->getBlockEntity(targetPos) : nullptr;
-      const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
-      BlockState destroyState = old;
-      if (nonCreativePlay && old.is(Blocks::DECORATED_POT) && !held.empty() &&
-          held.item() &&
-          itemHasTag(*held.item(), "minecraft:breaks_decorated_pots")
-              .value_or(false) &&
-          !stackHasEnchantmentTag(
-              held, "#minecraft:prevents_decorated_pot_shattering")) {
-        destroyState = old.with(PropertyKind::Cracked, std::uint8_t{1});
-        world_->setBlock(targetPos, destroyState, 260);
-      }
-      // Creative destruction has no drops, including the counterpart base of
-      // a piston head. Keep setBlock's normal update/removal paths.
-      destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
-                                             creative, mainHand);
-      // ServerPlayerGameMode.destroyBlock -> Level.removeBlock(pos, false):
-      // creative breaking keeps the water of a waterlogged host.
-      const bool removed = world_->removeBlock(targetPos);
-      if (removed && !destroyState.isAir()) {
-        world_->gameEvent(GameEventId::BlockDestroy, targetPos,
-                          GameEventContext::of(playerEntity_.get(),
-                                               destroyState));
-      }
-      if (nonCreativePlay && removed && !destroyState.isAir()) {
-        if (blockCanHarvestWithTool(destroyState, held)) {
-          BlockLootOptions opts;
-          opts.tool = &held;
-          opts.breaker = playerEntity_.get();
-          opts.blockEntity = capturedBe.get();
-          world_->dropBlockLoot(targetPos, destroyState, opts);
-          destroyState.block().playerDestroy(*world_, targetPos, destroyState,
-                                             held);
-        }
-        if ((destroyState.is(Blocks::BEEHIVE) ||
-             destroyState.is(Blocks::BEE_NEST)) &&
-            !stackHasEnchantmentTag(
-                held, "#minecraft:prevents_bee_spawns_when_mining")) {
-          if (auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe)) {
-            hive->emptyAllLivingFromHive(*world_, targetPos, destroyState,
-                                         playerEntity_.get(),
-                                         BeeReleaseStatus::Emergency);
-            world_->updateNeighbourForOutputSignal(targetPos,
-                                                   destroyState.block());
-            hive->angerNearbyBees(*world_, targetPos, playerEntity_.get());
-          }
-        }
-        if (old.block().metadata().hardness > 0.0f && !held.empty() &&
-            held.item() && held.item()->isDamageable()) {
-          const ItemBehaviorKind bk = held.item()->behavior();
-          int toolDamage = 0;
-          if (bk == ItemBehaviorKind::Pickaxe || bk == ItemBehaviorKind::Axe ||
-              bk == ItemBehaviorKind::Shovel || bk == ItemBehaviorKind::Hoe ||
-              bk == ItemBehaviorKind::Shears) {
-            toolDamage = 1;
-          } else if (bk == ItemBehaviorKind::Sword ||
-                     bk == ItemBehaviorKind::Spear) {
-            toolDamage = 2;
-          }
-          if (toolDamage > 0) {
-            ItemStack damaged = held;
-            const bool broken =
-                damaged.hurtAndBreak(toolDamage, false, &world_->random);
-            if (!inventory_[selectedSlot_].empty())
-              setSlot(selectedSlot_, std::move(damaged));
-            else if (playerEntity_)
-              playerEntity_->setItemSlot(EquipmentSlot::MainHand,
-                                         std::move(damaged));
-            if (broken && playerEntity_)
-              playerEntity_->broadcastBreakEvent(*world_,
-                                                 EquipmentSlot::MainHand);
-          }
-        }
-        if (isGuardedByPiglins(old)) {
-          PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
-        }
-      }
-    };
-
     if (canInteract(p) && !spectator) {
       const auto old = world_->getBlock(p);
       if (action == 0) {
         if (creative) {
           clearBlockDestructionProgress();
-          destroyBlockNow(p, old);
+          tryDestroyBlock(p);
         } else {
           const ItemStack held = currentHeld();
           if (!canBreakInCurrentMode(p, held)) {
@@ -506,7 +550,7 @@ void Session::playerAction(Reader &in) {
               const float progress = blockDestroyProgress(afterAttack, held);
               if (progress >= 1.0f) {
                 clearBlockDestructionProgress();
-                destroyBlockNow(p, afterAttack);
+                tryDestroyBlock(p);
               } else {
                 if (isDestroyingBlock_ && !(destroyPos_ == p))
                   broadcastBlockDestruction(breakerEntityId(), destroyPos_, -1);
@@ -528,18 +572,28 @@ void Session::playerAction(Reader &in) {
         broadcastBlockDestruction(breakerEntityId(), p, -1);
       } else if (action == 2 && nonCreativePlay && isDestroyingBlock_ &&
                  p == destroyPos_) {
-        isDestroyingBlock_ = false;
-        lastSentDestroyState_ = -1;
-        broadcastBlockDestruction(breakerEntityId(), p, -1);
         const ItemStack held = currentHeld();
         const float hardness = old.block().metadata().hardness;
         if (canBreakInCurrentMode(p, held) && !old.isAir() && hardness >= 0.0f) {
           const std::int64_t elapsed = std::max<std::int64_t>(
               0, world_->gameTime() - destroyStartTick_);
-          const float progress = blockDestroyProgress(old, held);
-          if (static_cast<float>(elapsed + 1) * progress >= 0.7f) {
-            destroyBlockNow(p, old);
+          const float destroyProgress =
+              blockDestroyProgress(old, held) * static_cast<float>(elapsed + 1);
+          if (destroyProgress >= 0.7f) {
+            isDestroyingBlock_ = false;
+            lastSentDestroyState_ = -1;
+            broadcastBlockDestruction(breakerEntityId(), p, -1);
+            tryDestroyBlock(p);
+          } else if (!hasDelayedDestroy_) {
+            isDestroyingBlock_ = false;
+            hasDelayedDestroy_ = true;
+            delayedDestroyPos_ = p;
+            delayedTickStart_ = destroyStartTick_;
           }
+        } else {
+          isDestroyingBlock_ = false;
+          lastSentDestroyState_ = -1;
+          broadcastBlockDestruction(breakerEntityId(), p, -1);
         }
       }
     }

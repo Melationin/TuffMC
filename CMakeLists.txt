@@ -56,10 +56,12 @@ elseif(NOT TUFF_ALLOCATOR STREQUAL "system")
   message(FATAL_ERROR "Unknown allocator: ${TUFF_ALLOCATOR}")
 endif()
 add_library(tuff_core
+  src/core/tag_registry.cpp
   src/world/block/state.cpp
   src/world/chunk/chunk_section.cpp
   src/world/block/blocks.cpp
   src/world/block/block_tags.cpp
+  src/world/block/copper_family.cpp
   src/world/item/items.cpp
   src/world/item/item_nbt_codec.cpp
   src/world/item/item_tags.cpp
@@ -293,8 +295,8 @@ set_source_files_properties(src/world/light/optical.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
 set_source_files_properties(src/world/item/items.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc")
-set_source_files_properties(src/world/item/item_tags.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/item_tags.inc")
+set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
 target_include_directories(tuff_core PUBLIC include vendor PRIVATE src)
 target_include_directories(tuff_core PUBLIC vendor/lz4)
 target_compile_definitions(tuff_core PRIVATE TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
@@ -422,6 +424,17 @@ if(TUFF_BUILD_VANILLA_SERVER)
       endif()
       add_test(NAME ${name} COMMAND ${name}_tests "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
     endforeach()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch1_gameplay_fixes_test.cpp")
+      add_executable(batch1_gameplay_fixes_test tests/batch1_gameplay_fixes_test.cpp)
+      target_link_libraries(batch1_gameplay_fixes_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch1_gameplay_fixes_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch1_gameplay_fixes_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch1_gameplay_fixes COMMAND batch1_gameplay_fixes_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/todo_net_world_spawn_tests.cpp")
       add_executable(todo_net_world_spawn_tests tests/todo_net_world_spawn_tests.cpp)
       target_link_libraries(todo_net_world_spawn_tests PRIVATE tuff_protocol tuff_allocator)
@@ -448,6 +461,14 @@ if(BUILD_TESTING)
   add_test(NAME block_tags_lookup COMMAND block_tags_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/block26_1/block_tags.tsv"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775/blocks.tsv")
+  add_executable(tag_registry_test tests/tag_registry_test.cpp)
+  target_link_libraries(tag_registry_test PRIVATE tuff_core tuff_allocator)
+  if(MSVC)
+    target_compile_options(tag_registry_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(tag_registry_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME tag_registry COMMAND tag_registry_test)
   add_executable(safesave_order_probe tests/safesave_order_probe.cpp)
   target_link_libraries(safesave_order_probe PRIVATE tuff_core tuff_allocator)
   # F-7 differential: the C++ half of the same fixture the vanilla harness runs.
@@ -660,6 +681,16 @@ if(BUILD_TESTING)
       endif()
     endif()
   endforeach()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch1_blocks_containers_test.cpp")
+    add_executable(batch1_blocks_containers_test tests/batch1_blocks_containers_test.cpp)
+    target_link_libraries(batch1_blocks_containers_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch1_blocks_containers_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch1_blocks_containers_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch1_blocks_containers COMMAND batch1_blocks_containers_test)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/light_tests.cpp")
     add_executable(light_tests tests/light_tests.cpp)
     target_link_libraries(light_tests PRIVATE tuff_core tuff_allocator)
@@ -685,6 +716,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME fluid COMMAND fluid_tests "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
     set_tests_properties(fluid PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch1_worldgen_fixes_test.cpp")
+    add_executable(batch1_worldgen_fixes_test tests/batch1_worldgen_fixes_test.cpp)
+    target_link_libraries(batch1_worldgen_fixes_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch1_worldgen_fixes_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch1_worldgen_fixes_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch1_worldgen_fixes COMMAND batch1_worldgen_fixes_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1"
+      "${CMAKE_CURRENT_BINARY_DIR}/batch1-worldgen-fixes-scratch")
+    set_tests_properties(batch1_worldgen_fixes PROPERTIES TIMEOUT 120)
   endif()
   # The clientbound command tree is encoded by the protocol library, so the
   # command tests exercise it only when the optional server is part of the build.

@@ -168,7 +168,8 @@ struct NoiseChunk::CacheAllInCellState final : CustomDensityFunction {
 
 struct NoiseChunk::CacheOnceState final : CustomDensityFunction {
   CacheOnceState(DensityNodePtr fn, NoiseChunk &owner)
-      : function(std::move(fn)), owner_(owner) {}
+      : function(std::move(fn)), owner_(owner),
+        yIndependent(!density_functions::dependsOnY(function.get())) {}
 
   double compute(const DensityFunctionContext &ctx) override {
     if (ctx.activeToken != &owner_)
@@ -205,10 +206,11 @@ struct NoiseChunk::CacheOnceState final : CustomDensityFunction {
   }
 
   DensityNodePtr wrapped() const override { return function; }
-  bool isYIndependent() const noexcept override { return true; }
+  bool isYIndependent() const noexcept override { return yIndependent; }
 
   DensityNodePtr function;
   NoiseChunk &owner_;
+  bool yIndependent = false;
   bool hasValue = false;
   bool hasArray = false;
   std::uint64_t lastCounter = 0;
@@ -693,10 +695,6 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
     // 记录 finalDensity 自身使用的 interpolator 数量；之后若有含水层/矿脉新增插值器才需在体素循环中更新
     postDensityInterpStart_ = interpolators_.size();
   }
-  // 矿脉通道的 Interpolated 插值器只在 OreVeinifier 真正读取时推进；含水层/其它
-  // postDensity 插值器仍逐体素 eager 更新。
-  eagerPostInterpEnd_ = interpolators_.size();
-  veinInterpStart_ = eagerPostInterpEnd_;
 
   NoiseRouter wrappedAquiferRouter{
       .barrierNoise = wrap(router.barrierNoise),
@@ -715,6 +713,11 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
       .veinRidged = {},
       .veinGap = {},
   };
+
+  // 矿脉通道的 Interpolated 插值器只在 OreVeinifier 真正读取时推进；含水层/其它
+  // postDensity 插值器在 [postDensityInterpStart_, eagerPostInterpEnd_) 内逐体素 eager 更新。
+  eagerPostInterpEnd_ = interpolators_.size();
+  veinInterpStart_ = eagerPostInterpEnd_;
 
   if (!settings.aquifersEnabled) {
     aquifer_ = Aquifer::createDisabled(std::move(globalFluidPicker));
@@ -1132,20 +1135,20 @@ void NoiseChunk::selectCellYZ(int cellYIndex, int cellZIndex) {
 
 void NoiseChunk::updateForY(int posY, double factorY) {
   inCellY_ = posY - cellStartBlockY_;
-  for (std::size_t i = postDensityInterpStart_; i < interpolators_.size(); ++i)
+  for (std::size_t i = postDensityInterpStart_; i < eagerPostInterpEnd_; ++i)
     interpolators_[i]->updateForY(factorY);
 }
 
 void NoiseChunk::updateForX(int posX, double factorX) {
   inCellX_ = posX - cellStartBlockX_;
-  for (std::size_t i = postDensityInterpStart_; i < interpolators_.size(); ++i)
+  for (std::size_t i = postDensityInterpStart_; i < eagerPostInterpEnd_; ++i)
     interpolators_[i]->updateForX(factorX);
 }
 
 void NoiseChunk::updateForZ(int posZ, double factorZ) {
   inCellZ_ = posZ - cellStartBlockZ_;
   ++interpolationCounter_;
-  for (std::size_t i = postDensityInterpStart_; i < interpolators_.size(); ++i)
+  for (std::size_t i = postDensityInterpStart_; i < eagerPostInterpEnd_; ++i)
     interpolators_[i]->updateForZ(factorZ);
 }
 
@@ -1233,7 +1236,10 @@ std::optional<BlockState> NoiseChunk::getInterpolatedState() {
       state.has_value()) {
     return state;
   }
-  return oreVeinifier_ ? oreVeinifier_(ctx) : std::nullopt;
+  if (!oreVeinifier_ || !cellHasOreVein_)
+    return std::nullopt;
+  prepareVeinInterpolatorsFor(ctx.blockX, ctx.blockY, ctx.blockZ);
+  return oreVeinifier_(ctx);
 }
 
 double NoiseChunk::getInterpolatedDensity() {

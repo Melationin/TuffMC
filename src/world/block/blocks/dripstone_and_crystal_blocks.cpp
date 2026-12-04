@@ -424,6 +424,13 @@ BlockState transferProperties(const BlockState &from, const Block &toBlock) {
 RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
                                             const BlockState &state,
                                             Random &random) {
+  if (state.block().isDoor() && state.getView("half", "lower") != "lower")
+    return RandomTickResult::Applied;
+  if (state.block().isChest() &&
+      (state.getView("type", "single") == "right" ||
+       level.isContainerOpen(pos))) {
+    return RandomTickResult::Applied;
+  }
   const CopperStageEntry *own = findCopperStageRuntime(state.block());
   if (!own || !own->next)
     return RandomTickResult::Applied;
@@ -455,8 +462,18 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
                        static_cast<float>(olderCount + sameAgeCount + 1);
   const float modifier = (own->age == 0) ? 0.75f : 1.0f;
   const float actualChance = chance * chance * modifier;
-  if (random.nextFloat() < actualChance)
+  if (random.nextFloat() < actualChance) {
     level.setBlockAndUpdate(pos, transferProperties(state, *own->next));
+    if (state.block().isDoor()) {
+      const Pos abovePos = pos.relative(Direction::Up);
+      const BlockState aboveState = level.getBlock(abovePos);
+      if (aboveState.block().isDoor() &&
+          aboveState.getView("half", "lower") == "upper") {
+        level.setBlockAndUpdate(abovePos,
+                                transferProperties(aboveState, *own->next));
+      }
+    }
+  }
   return RandomTickResult::Applied;
 }
 

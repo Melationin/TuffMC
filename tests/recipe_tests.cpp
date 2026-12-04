@@ -24,15 +24,9 @@ nbt::Tag makeBannerPatterns(std::size_t count) {
 
 ItemStack makeWrittenBook(int generation, std::string title = "Guide") {
   ItemStack book = itemStack("minecraft:written_book", 1);
-  ItemComponentData comp;
-  nbt::Tag wb = nbt_util::compoundTag();
-  nbt::Tag titleTag = nbt_util::compoundTag();
-  nbt_util::putTag(titleTag, "raw", nbt_util::strTag(std::move(title)));
-  nbt_util::putTag(wb, "title", std::move(titleTag));
-  nbt_util::putTag(wb, "author", nbt_util::strTag("Steve"));
-  nbt_util::putTag(wb, "generation", nbt_util::int32Tag(generation));
-  comp.extraComponents["minecraft:written_book_content"] = std::move(wb);
-  return withItemComponents(std::move(book), std::move(comp));
+  return withItemWrittenBook(
+      std::move(book),
+      WrittenBookContent{std::move(title), "Steve", generation, {"Page 1"}, false});
 }
 
 void testAll1515OfficialRecipesLoad() {
@@ -478,16 +472,15 @@ void testBannerBookAndShieldSpecials() {
     assert(m->result.id() == "minecraft:written_book" && m->result.count == 3);
     assert(m->result.components && m->result.components->customName &&
            *m->result.components->customName == "Signed Copy");
-    const auto &wb =
-        m->result.components->extraComponents.at("minecraft:written_book_content");
-    assert(nbt_util::getInt(wb, "generation") == 1);
+    assert(m->result.components->writtenBookContent.has_value());
+    assert(m->result.components->writtenBookContent->generation == 1);
+    assert(m->result.components->writtenBookContent->title == "Redstone Manual");
 
     auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
     assert(rems[0].empty());
     assert(rems[1].id() == "minecraft:written_book" && rems[1].count == 1);
-    assert(nbt_util::getInt(
-               rems[1].components->extraComponents.at("minecraft:written_book_content"),
-               "generation") == 0);
+    assert(rems[1].components && rems[1].components->writtenBookContent &&
+           rems[1].components->writtenBookContent->generation == 0);
     assert(rems[2].empty() && rems[3].empty());
 
     // Generation 2 cannot be cloned
@@ -543,16 +536,14 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(3, 3, starGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStar);
     assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
-    assert(m->result.components);
-    const auto &exp =
-        m->result.components->extraComponents.at("minecraft:firework_explosion");
-    assert(nbt_util::getString(exp, "shape") == "star");
-    const nbt::Tag *colors = nbt_util::getField(exp, "colors");
-    assert(colors && colors->type() == 9 && colors->asList().size() == 2);
-    assert(colors->asList()[0].asNumber() == 11743532); // red firework color
-    assert(colors->asList()[1].asNumber() == 2437522);  // blue firework color
-    assert(nbt_util::getBool(exp, "has_trail").value_or(false));
-    assert(nbt_util::getBool(exp, "has_twinkle").value_or(false));
+    assert(m->result.components && m->result.components->fireworkExplosion);
+    const auto &exp = *m->result.components->fireworkExplosion;
+    assert(exp.shape == 2); // star
+    assert(exp.colors.size() == 2);
+    assert(exp.colors[0] == 11743532); // red firework color
+    assert(exp.colors[1] == 2437522);  // blue firework color
+    assert(exp.hasTrail);
+    assert(exp.hasTwinkle);
     star = m->result;
 
     // Negative: two shape modifiers invalid
@@ -572,13 +563,12 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(2, 2, fadeGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStarFade);
     assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
-    const auto &exp =
-        m->result.components->extraComponents.at("minecraft:firework_explosion");
-    assert(nbt_util::getString(exp, "shape") == "star");
-    const nbt::Tag *fade = nbt_util::getField(exp, "fade_colors");
-    assert(fade && fade->type() == 9 && fade->asList().size() == 2);
-    assert(fade->asList()[0].asNumber() == 4312372);
-    assert(fade->asList()[1].asNumber() == 14602026);
+    assert(m->result.components && m->result.components->fireworkExplosion);
+    const auto &exp = *m->result.components->fireworkExplosion;
+    assert(exp.shape == 2); // star
+    assert(exp.fadeColors.size() == 2);
+    assert(exp.fadeColors[0] == 4312372);
+    assert(exp.fadeColors[1] == 14602026);
     fadedStar = m->result;
   }
 
@@ -593,11 +583,10 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(2, 2, rocketGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkRocket);
     assert(m->result.id() == "minecraft:firework_rocket" && m->result.count == 3);
-    const auto &fw =
-        m->result.components->extraComponents.at("minecraft:fireworks");
-    assert(nbt_util::getInt(fw, "flight_duration") == 2);
-    const nbt::Tag *exps = nbt_util::getField(fw, "explosions");
-    assert(exps && exps->type() == 9 && exps->asList().size() == 1);
+    assert(m->result.components && m->result.components->fireworks);
+    const auto &fw = *m->result.components->fireworks;
+    assert(fw.flightDuration == 2);
+    assert(fw.explosions.size() == 1);
 
     // Negative: 4 gunpowder (> 3) invalid
     std::array<ItemStack, 9> tooMuchFuel{
@@ -615,7 +604,7 @@ void testFireworksAndMapExtending() {
   {
     ItemStack map = itemStack("minecraft:filled_map", 1);
     ItemComponentData mComp;
-    mComp.extraComponents["minecraft:map_id"] = nbt_util::int32Tag(17);
+    mComp.mapId = 17;
     nbt::Tag cdata = nbt_util::compoundTag();
     nbt_util::putTag(cdata, "scale", nbt_util::int32Tag(1));
     mComp.extraComponents["minecraft:custom_data"] = cdata;
@@ -636,8 +625,8 @@ void testFireworksAndMapExtending() {
     assert(m && m->kind == RecipeKind::CraftingSpecialMapExtending);
     assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
     assert(m->result.components);
+    assert(m->result.components->mapId == 17);
     const auto &mExtra = m->result.components->extraComponents;
-    assert(mExtra.at("minecraft:map_id").asNumber() == 17);
     assert(mExtra.at("minecraft:map_post_processing").asNumber() == 1);
 
     // Negative: scale >= 4 rejected

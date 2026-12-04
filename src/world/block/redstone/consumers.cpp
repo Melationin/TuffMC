@@ -6,6 +6,56 @@
 namespace tuff {
 namespace {
 
+std::string_view doorSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::IRON_DOOR)) {
+    return open ? "minecraft:block.iron_door.open"
+                : "minecraft:block.iron_door.close";
+  }
+  if (state.block().shortName().ends_with("copper_door")) {
+    return open ? "minecraft:block.copper_door.open"
+                : "minecraft:block.copper_door.close";
+  }
+  if (state.is(Blocks::CHERRY_DOOR)) {
+    return open ? "minecraft:block.cherry_wood_door.open"
+                : "minecraft:block.cherry_wood_door.close";
+  }
+  if (state.is(Blocks::CRIMSON_DOOR) || state.is(Blocks::WARPED_DOOR)) {
+    return open ? "minecraft:block.nether_wood_door.open"
+                : "minecraft:block.nether_wood_door.close";
+  }
+  if (state.is(Blocks::BAMBOO_DOOR)) {
+    return open ? "minecraft:block.bamboo_wood_door.open"
+                : "minecraft:block.bamboo_wood_door.close";
+  }
+  return open ? "minecraft:block.wooden_door.open"
+              : "minecraft:block.wooden_door.close";
+}
+
+std::string_view trapdoorSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::IRON_TRAPDOOR)) {
+    return open ? "minecraft:block.iron_trapdoor.open"
+                : "minecraft:block.iron_trapdoor.close";
+  }
+  if (state.block().shortName().ends_with("copper_trapdoor")) {
+    return open ? "minecraft:block.copper_trapdoor.open"
+                : "minecraft:block.copper_trapdoor.close";
+  }
+  if (state.is(Blocks::CHERRY_TRAPDOOR)) {
+    return open ? "minecraft:block.cherry_wood_trapdoor.open"
+                : "minecraft:block.cherry_wood_trapdoor.close";
+  }
+  if (state.is(Blocks::CRIMSON_TRAPDOOR) || state.is(Blocks::WARPED_TRAPDOOR)) {
+    return open ? "minecraft:block.nether_wood_trapdoor.open"
+                : "minecraft:block.nether_wood_trapdoor.close";
+  }
+  if (state.is(Blocks::BAMBOO_TRAPDOOR)) {
+    return open ? "minecraft:block.bamboo_wood_trapdoor.open"
+                : "minecraft:block.bamboo_wood_trapdoor.close";
+  }
+  return open ? "minecraft:block.wooden_trapdoor.open"
+              : "minecraft:block.wooden_trapdoor.close";
+}
+
 void copperBulbCheckAndFlip(World &world, Pos pos, const BlockState &state) {
   const bool signal = world.hasNeighborSignal(pos);
   if (signal != poweredOf(state)) {
@@ -37,6 +87,13 @@ void doorNeighborChanged(World &world, Pos pos, const BlockState &state,
       world.hasNeighborSignal(
           pos.relative(isLower ? Direction::Up : Direction::Down));
   if (signal != poweredOf(state)) {
+    if (signal != openOf(state)) {
+      const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
+      world.playSound(doorSoundId(state, signal), SoundSource::Blocks, pos,
+                      1.0f, pitch);
+      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
+                      pos);
+    }
     const BlockState next =
         state
             .with(PropertyKind::Powered,
@@ -44,8 +101,6 @@ void doorNeighborChanged(World &world, Pos pos, const BlockState &state,
             .with(PropertyKind::Open,
                   signal ? std::uint8_t{1} : std::uint8_t{0});
     world.setBlock(pos, next, 2);
-    world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
-                    pos);
   }
 }
 
@@ -63,7 +118,7 @@ BlockState doorUpdateShape(World &world, Pos, const BlockState &state,
       return airState();
     return state;
   }
-  if (neighbor.sameBlock(state) &&
+  if (neighbor.block().isDoor() &&
       neighbor.getView("half") != state.getView("half")) {
     return neighbor.with("half", isLower ? "lower" : "upper");
   }
@@ -80,12 +135,13 @@ void trapdoorNeighborChanged(World &world, Pos pos, const BlockState &state,
     if (openOf(state) != signal) {
       next = next.with(PropertyKind::Open,
                        signal ? std::uint8_t{1} : std::uint8_t{0});
-      world.setBlock(pos, next, 2);
+      const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
+      world.playSound(trapdoorSoundId(state, signal), SoundSource::Blocks, pos,
+                      1.0f, pitch);
       world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
                       pos);
-    } else {
-      world.setBlock(pos, next, 2);
     }
+    world.setBlock(pos, next, 2);
     if (waterloggedOf(next))
       world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
                               Fluids::water().tickDelay());

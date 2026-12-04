@@ -29,6 +29,20 @@ int floorDivInt(int a, int b) noexcept {
   return d;
 }
 
+struct ClampedHeightRange {
+  int minY = 0;
+  int height = 0;
+};
+
+// Mirrors NoiseSettings.clampToHeightAccessor(LevelHeightAccessor).
+ClampedHeightRange clampHeightRange(int settingsMinY, int settingsHeight,
+                                    int boundMinY, int boundHeight) noexcept {
+  const int newMinY = std::max(settingsMinY, boundMinY);
+  const int newTop =
+      std::min(settingsMinY + settingsHeight, boundMinY + boundHeight);
+  return ClampedHeightRange{newMinY, std::max(0, newTop - newMinY)};
+}
+
 } // namespace
 
 NoiseBasedChunkGenerator::NoiseBasedChunkGenerator(
@@ -172,6 +186,9 @@ NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
   ChunkGeneratorStructureState &structState = structureStateForSeed(worldSeed);
   StructureStartsMap computed;
 
+  const ClampedHeightRange clamped = clampHeightRange(
+      settings_.minY, settings_.height, levelMinY_, levelHeight_);
+
   for (const StructureSetDefinition *set : structState.possibleStructureSets()) {
     if (!structState.isStructureChunk(*set, chunkPos.x, chunkPos.z))
       continue;
@@ -181,8 +198,8 @@ NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
       if (!def)
         return false;
       auto startOpt = generateStructureStart(
-          *def, *this, rs, structState, worldSeed, chunkPos, settings_.minY,
-          settings_.height);
+          *def, *this, rs, structState, worldSeed, chunkPos, clamped.minY,
+          clamped.height);
       if (startOpt && startOpt->isValid()) {
         computed[structId] = std::move(*startOpt);
         return true;
@@ -592,11 +609,10 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
   const int chunkStartBlockZ = chunk.pos().z << 4;
 
   Aquifer &aquifer = nc.aquifer();
-  const bool scheduleFluid = aquifer.shouldScheduleFluidUpdate();
   const bool defaultIsAir = defaultBlock.isAir();
   const bool defaultBlocksMotion = blocksMotion(defaultBlock);
   const bool defaultIsFluid =
-      scheduleFluid && !defaultIsAir && !fluidStateOf(defaultBlock).isEmpty();
+      !defaultIsAir && blockStateHasFluid(defaultBlock.id());
   const bool sectionAligned =
       (FixedH == 4 || FixedH == 8) && ((chunk.minY() & 15) == 0);
 
@@ -688,7 +704,7 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
                     worldSurface.update(localX, posY, localZ, defaultBlock,
                                         blockGetter);
                   }
-                  if (defaultIsFluid) {
+                  if (defaultIsFluid && aquifer.shouldScheduleFluidUpdate()) {
                     chunk.markPosForPostprocessing(posX, posY, posZ);
                   }
                 } else {
@@ -710,7 +726,8 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
                     worldSurface.update(localX, posY, localZ, state,
                                         blockGetter);
                   }
-                  if (scheduleFluid && blockStateHasFluid(state.id())) {
+                  if (blockStateHasFluid(state.id()) &&
+                      aquifer.shouldScheduleFluidUpdate()) {
                     chunk.markPosForPostprocessing(posX, posY, posZ);
                   }
                 }
@@ -771,7 +788,7 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
                   worldSurface.update(localX, posY, localZ, defaultBlock,
                                       blockGetter);
                 }
-                if (defaultIsFluid) {
+                if (defaultIsFluid && aquifer.shouldScheduleFluidUpdate()) {
                   chunk.markPosForPostprocessing(posX, posY, posZ);
                 }
               } else {
@@ -792,7 +809,8 @@ void fillFromNoiseCells(NoiseChunk &nc, ProtoChunk &chunk,
                   oceanFloor.update(localX, posY, localZ, state, blockGetter);
                   worldSurface.update(localX, posY, localZ, state, blockGetter);
                 }
-                if (scheduleFluid && !fluidStateOf(state).isEmpty()) {
+                if (blockStateHasFluid(state.id()) &&
+                    aquifer.shouldScheduleFluidUpdate()) {
                   chunk.markPosForPostprocessing(posX, posY, posZ);
                 }
               }
@@ -859,9 +877,16 @@ void NoiseBasedChunkGenerator::buildSurface(WorldGenRegion &region,
     }
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
+  const int boundMinY = std::max(levelMinY_, chunk.minY());
+  const int boundTop = std::min(levelMinY_ + levelHeight_, chunk.maxY());
+  const ClampedHeightRange clamped = clampHeightRange(
+      settings_.minY, settings_.height, boundMinY,
+      std::max(0, boundTop - boundMinY));
+  if (clamped.height <= 0)
+    return;
   rs.surfaceSystem(settings_).buildSurface(
       rs, biomeManager, reader, registries_, settings_.legacyRandomSource,
-      settings_.minY, settings_.height, chunk, nc, settings_.surfaceRule);
+      clamped.minY, clamped.height, chunk, nc, settings_.surfaceRule);
 }
 
 std::size_t NoiseBasedChunkGenerator::CarverBiomeKeyHash::operator()(
@@ -936,8 +961,15 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       [this, &rs](int qx, int qy, int qz) -> std::string_view {
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
-  WorldGenerationContext genCtx{settings_.minY, settings_.height};
+  const int boundMinY = std::max(levelMinY_, chunk.minY());
+  const int boundTop = std::min(levelMinY_ + levelHeight_, chunk.maxY());
+  const ClampedHeightRange clamped = clampHeightRange(
+      settings_.minY, settings_.height, boundMinY,
+      std::max(0, boundTop - boundMinY));
+  WorldGenerationContext genCtx{clamped.minY, clamped.height};
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
+  if (clamped.height <= 0)
+    return;
   LegacyRandomSource carverRng(0);
 
   if (hasUniformCarvers_) {
@@ -1044,8 +1076,10 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
   const ChunkTicketPos center = chunk.pos();
   const int originX = center.x << 4;
   const int originZ = center.z << 4;
-  const BoundingBox writableArea{originX, settings_.minY + 1, originZ,
-                                 originX + 15, settings_.minY + settings_.height - 1,
+  const int boundMinY = std::max(levelMinY_, chunk.minY());
+  const int boundMaxY = std::min(levelMinY_ + levelHeight_, chunk.maxY());
+  const BoundingBox writableArea{originX, boundMinY + 1, originZ,
+                                 originX + 15, boundMaxY - 1,
                                  originZ + 15};
 
   WorldgenRandom rng = WorldgenRandom::xoroshiro(0);
@@ -1196,7 +1230,7 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
       stepIndices.erase(std::unique(stepIndices.begin(), stepIndices.end()),
                         stepIndices.end());
 
-      const Pos featureOrigin{originX, settings_.minY, originZ};
+      const Pos featureOrigin{originX, boundMinY, originZ};
       for (const int globalIdx : stepIndices) {
         const PlacedFeature *pf =
             resolvedStep[static_cast<std::size_t>(globalIdx)];
@@ -1219,7 +1253,12 @@ int NoiseBasedChunkGenerator::getBaseHeight(int x, int z, HeightmapType type,
   const int startX = firstCellX * cellWidth;
   const int startZ = firstCellZ * cellWidth;
 
-  NoiseChunk nc(1, rs, startX, startZ, settings_.minY, settings_.height,
+  const ClampedHeightRange clamped = clampHeightRange(
+      settings_.minY, settings_.height, levelMinY_, levelHeight_);
+  if (clamped.height <= 0)
+    return levelMinY_;
+
+  NoiseChunk nc(1, rs, startX, startZ, clamped.minY, clamped.height,
                 settings_.sizeHorizontal, settings_.sizeVertical, settings_,
                 globalFluidPicker_, {}, true, true);
   return nc.evaluateColumnHeight(x, z, type, settings_.defaultBlockState);

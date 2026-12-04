@@ -725,6 +725,10 @@ struct BeaconBlockEntity final : BlockEntity {
   bool hasBeam() const noexcept {
     return levels != 0 && !beamSections.empty();
   }
+  bool isLocked() const noexcept {
+    return lockKey.has_value() && !lockKey->isEnd();
+  }
+  bool canUnlock(const ItemStack &held) const;
   const nbt::Tag *getCustomName() const {
     return customName ? &*customName : nullptr;
   }

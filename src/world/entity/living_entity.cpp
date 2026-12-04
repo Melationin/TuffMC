@@ -1404,12 +1404,15 @@ void LivingEntity::tickEffects(World &world) {
           }
         }
       } else if (id == MobEffectId::RaidOmen) {
-        if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
-          if (!sp->isSpectator()) {
-            if (const auto pos = sp->raidOmenPosition(); pos.has_value()) {
-              world.raids().createOrExtendRaid(world, *sp, *pos);
-              sp->clearRaidOmenPosition();
-              forceRemoved.push_back(id);
+        // RaidOmenMobEffect.shouldApplyEffectTickThisTick gates this branch on duration == 1.
+        if (inst.duration == 1) {
+          if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+            if (!sp->isSpectator()) {
+              if (const auto pos = sp->raidOmenPosition(); pos.has_value()) {
+                world.raids().createOrExtendRaid(world, *sp, *pos);
+                sp->clearRaidOmenPosition();
+                forceRemoved.push_back(id);
+              }
             }
           }
         }

@@ -188,6 +188,8 @@ std::size_t bannerPatternCount(const ItemStack &stack) {
 std::optional<int> writtenBookGeneration(const ItemStack &stack) {
   if (stack.empty() || !stack.components)
     return std::nullopt;
+  if (stack.components->writtenBookContent)
+    return stack.components->writtenBookContent->generation;
   const auto &extra = stack.components->extraComponents;
   auto it = extra.find("minecraft:written_book_content");
   if (it == extra.end() || !it->second.isCompound())
@@ -200,12 +202,61 @@ bool isValidFireworkShape(std::string_view shape) {
          shape == "creeper" || shape == "burst";
 }
 
-nbt::Tag intListTag(std::span<const std::int32_t> vals) {
-  std::vector<nbt::Tag> items;
-  items.reserve(vals.size());
-  for (std::int32_t v : vals)
-    items.push_back(nbt_util::int32Tag(v));
-  return nbt::Tag::makeList(3, std::move(items));
+std::uint8_t fireworkShapeIdFromName(std::string_view shape) noexcept {
+  if (shape == "large_ball")
+    return 1;
+  if (shape == "star")
+    return 2;
+  if (shape == "creeper")
+    return 3;
+  if (shape == "burst")
+    return 4;
+  return 0; // small_ball
+}
+
+std::optional<std::string> extractFilterableText(const nbt::Tag &tag) {
+  if (tag.isString())
+    return tag.asString();
+  if (tag.isCompound()) {
+    if (const nbt::Tag *raw = nbt_util::getField(tag, "raw")) {
+      if (raw->isString())
+        return raw->asString();
+      if (raw->isCompound()) {
+        if (auto txt = nbt_util::getString(*raw, "text"))
+          return std::string(*txt);
+      }
+    }
+    if (auto txt = nbt_util::getString(tag, "text"))
+      return std::string(*txt);
+  }
+  return std::nullopt;
+}
+
+std::optional<FireworkExplosionData>
+extractLegacyFireworkExplosion(const nbt::Tag &tag) {
+  if (!tag.isCompound())
+    return std::nullopt;
+  FireworkExplosionData exp;
+  if (auto shape = nbt_util::getString(tag, "shape"))
+    exp.shape = fireworkShapeIdFromName(*shape);
+  auto readInts = [](const nbt::Tag &arr, std::vector<std::int32_t> &out) {
+    if (arr.isIntArray()) {
+      const auto &v = arr.asInts();
+      out.assign(v.begin(), v.end());
+    } else if (arr.isList()) {
+      for (const nbt::Tag &el : arr.asList()) {
+        if (el.isInteger())
+          out.push_back(static_cast<std::int32_t>(el.asNumber()));
+      }
+    }
+  };
+  if (const nbt::Tag *colors = nbt_util::getField(tag, "colors"))
+    readInts(*colors, exp.colors);
+  if (const nbt::Tag *fade = nbt_util::getField(tag, "fade_colors"))
+    readInts(*fade, exp.fadeColors);
+  exp.hasTrail = nbt_util::getBool(tag, "has_trail").value_or(false);
+  exp.hasTwinkle = nbt_util::getBool(tag, "has_twinkle").value_or(false);
+  return exp;
 }
 
 nbt::Tag stringListTag(std::span<const std::string> vals) {
@@ -631,11 +682,33 @@ tryMatchBookCloning(const CraftingRecipe &rec,
       copyWithOriginalComponents(rec.result, *source, materialCount - 1);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  auto it = comp.extraComponents.find("minecraft:written_book_content");
-  if (it == comp.extraComponents.end() || !it->second.isCompound())
+  if (comp.writtenBookContent) {
+    comp.writtenBookContent->generation = sourceGen + 1;
+    comp.extraComponents.erase("minecraft:written_book_content");
+  } else if (auto it =
+                 comp.extraComponents.find("minecraft:written_book_content");
+             it != comp.extraComponents.end() && it->second.isCompound()) {
+    WrittenBookContent wb;
+    if (const nbt::Tag *titleTag = nbt_util::getField(it->second, "title")) {
+      if (auto title = extractFilterableText(*titleTag))
+        wb.title = std::move(*title);
+    }
+    if (auto author = nbt_util::getString(it->second, "author"))
+      wb.author = std::string(*author);
+    wb.generation = sourceGen + 1;
+    if (const nbt::Tag *pages = nbt_util::getField(it->second, "pages");
+        pages && pages->isList()) {
+      for (const nbt::Tag &entry : pages->asList()) {
+        if (auto page = extractFilterableText(entry))
+          wb.pages.push_back(std::move(*page));
+      }
+    }
+    wb.resolved = nbt_util::getBool(it->second, "resolved").value_or(false);
+    comp.writtenBookContent = std::move(wb);
+    comp.extraComponents.erase(it);
+  } else {
     return std::nullopt;
-  nbt_util::putTag(it->second, "generation",
-                   nbt_util::int32Tag(sourceGen + 1));
+  }
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -646,7 +719,7 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
     return std::nullopt;
   bool hasShell = false;
   int fuelCount = 0;
-  std::vector<nbt::Tag> explosions;
+  std::vector<FireworkExplosionData> explosions;
   for (const ItemStack &s : slots) {
     if (s.empty())
       continue;
@@ -659,10 +732,13 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
         return std::nullopt;
     } else if (rec.starIngredient.matches(s)) {
       if (s.components) {
-        const auto &extra = s.components->extraComponents;
-        if (auto it = extra.find("minecraft:firework_explosion");
-            it != extra.end() && it->second.isCompound()) {
-          explosions.push_back(it->second);
+        if (s.components->fireworkExplosion) {
+          explosions.push_back(*s.components->fireworkExplosion);
+        } else if (auto it = s.components->extraComponents.find(
+                       "minecraft:firework_explosion");
+                   it != s.components->extraComponents.end()) {
+          if (auto exp = extractLegacyFireworkExplosion(it->second))
+            explosions.push_back(std::move(*exp));
         }
       }
     } else {
@@ -674,14 +750,11 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
   ItemStack out = rec.result;
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  nbt::Tag fw = nbt_util::compoundTag();
-  nbt_util::putTag(fw, "flight_duration",
-                   nbt_util::byteTag(static_cast<std::int8_t>(fuelCount)));
-  if (!explosions.empty()) {
-    nbt_util::putTag(fw, "explosions",
-                     nbt::Tag::makeList(10, std::move(explosions)));
-  }
-  comp.extraComponents["minecraft:fireworks"] = std::move(fw);
+  FireworksData fw;
+  fw.flightDuration = static_cast<std::uint8_t>(fuelCount);
+  fw.explosions = std::move(explosions);
+  comp.fireworks = std::move(fw);
+  comp.extraComponents.erase("minecraft:fireworks");
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -729,14 +802,13 @@ tryMatchFireworkStar(const CraftingRecipe &rec,
   ItemStack out = rec.result;
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  nbt::Tag exp = nbt_util::compoundTag();
-  nbt_util::putTag(exp, "shape", nbt_util::strTag(std::move(shape)));
-  nbt_util::putTag(exp, "colors", intListTag(colors));
-  if (hasTrail)
-    nbt_util::putTag(exp, "has_trail", nbt_util::byteTag(1));
-  if (hasTwinkle)
-    nbt_util::putTag(exp, "has_twinkle", nbt_util::byteTag(1));
-  comp.extraComponents["minecraft:firework_explosion"] = std::move(exp);
+  FireworkExplosionData exp;
+  exp.shape = fireworkShapeIdFromName(shape);
+  exp.colors = std::move(colors);
+  exp.hasTrail = hasTrail;
+  exp.hasTwinkle = hasTwinkle;
+  comp.fireworkExplosion = std::move(exp);
+  comp.extraComponents.erase("minecraft:firework_explosion");
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -768,15 +840,17 @@ tryMatchFireworkStarFade(const CraftingRecipe &rec,
   ItemStack out = copyWithOriginalComponents(rec.result, *target);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  nbt::Tag exp = nbt_util::compoundTag();
-  if (auto it = comp.extraComponents.find("minecraft:firework_explosion");
-      it != comp.extraComponents.end() && it->second.isCompound()) {
-    exp = it->second;
-  } else {
-    nbt_util::putTag(exp, "shape", nbt_util::strTag("small_ball"));
+  FireworkExplosionData exp;
+  if (comp.fireworkExplosion) {
+    exp = *comp.fireworkExplosion;
+  } else if (auto it = comp.extraComponents.find("minecraft:firework_explosion");
+             it != comp.extraComponents.end()) {
+    if (auto legacy = extractLegacyFireworkExplosion(it->second))
+      exp = std::move(*legacy);
+    comp.extraComponents.erase(it);
   }
-  nbt_util::putTag(exp, "fade_colors", intListTag(fadeColors));
-  comp.extraComponents["minecraft:firework_explosion"] = std::move(exp);
+  exp.fadeColors = std::move(fadeColors);
+  comp.fireworkExplosion = std::move(exp);
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -792,8 +866,18 @@ tryMatchMapExtending(const CraftingRecipe &rec, int gridWidth, int gridHeight,
     if (i != 4 && !rec.imbueMaterial.matches(slots[static_cast<std::size_t>(i)]))
       return std::nullopt;
   }
-  if (!center.components ||
-      !center.components->extraComponents.contains("minecraft:map_id")) {
+  std::optional<int> mapId;
+  if (center.components) {
+    if (center.components->mapId) {
+      mapId = center.components->mapId;
+    } else if (auto it =
+                   center.components->extraComponents.find("minecraft:map_id");
+               it != center.components->extraComponents.end() &&
+               it->second.isInteger()) {
+      mapId = static_cast<int>(it->second.asNumber());
+    }
+  }
+  if (!mapId) {
     return std::nullopt;
   }
   if (isMapLocked(center) || mapScaleOf(center) >= 4)
@@ -801,6 +885,8 @@ tryMatchMapExtending(const CraftingRecipe &rec, int gridWidth, int gridHeight,
   ItemStack out = copyWithOriginalComponents(rec.result, center);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
+  comp.mapId = *mapId;
+  comp.extraComponents.erase("minecraft:map_id");
   comp.extraComponents["minecraft:map_post_processing"] =
       nbt_util::int32Tag(1);
   return withItemComponents(std::move(out), std::move(comp));

@@ -827,6 +827,7 @@ void testCrc32cAndHashedStack(const ProtocolData &data) {
     opts.chunks = {{0, 0}};
     opts.spawn = {8.5, 65.0, 8.5};
     opts.spawnPlayerEntity = true;
+    opts.grantDebugRedstoneKit = true;
     Session session(world, data, opts);
     joinOfflinePlay(session, data);
 

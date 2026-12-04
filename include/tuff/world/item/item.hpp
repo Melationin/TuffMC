@@ -330,6 +330,7 @@ public:
   Item(std::string name, ItemMetadata meta);
 
   std::uint16_t id() const noexcept { return meta_.id; }
+  std::uint16_t index() const noexcept { return meta_.id; }
   const std::string &name() const noexcept { return name_; }
   std::string_view shortName() const noexcept;
   const ItemMetadata &metadata() const noexcept { return meta_; }

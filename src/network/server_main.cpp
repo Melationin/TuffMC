@@ -859,6 +859,10 @@ int runServer(int argc, char **argv) {
         options.onlineMode = true;
         continue;
       }
+      if (arg == "--debug-redstone-kit") {
+        options.grantDebugRedstoneKit = true;
+        continue;
+      }
       if (arg == "--allow-unsupported") {
         // Preview only: unimplemented schematic blocks become smooth_stone and
         // are reported on stdout as SUBSTITUTED lines.

@@ -641,6 +641,7 @@ void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
   opts.playerId = 2003;
   opts.spawnPlayerEntity = true;
   opts.commandPermissionLevel = 2;
+  opts.grantDebugRedstoneKit = true;
   Session session(world, data, opts);
   sessions.push_back(&session);
   joinPlayer(session, data, "AdventurePlayer");

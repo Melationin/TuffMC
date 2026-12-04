@@ -1109,12 +1109,14 @@ void Session::finishJoin() {
   respawning_ = false;
   Writer out;
   sendSetTime();
-  constexpr const char *initial[]{
-      "smooth_stone",        "sticky_piston",  "slime_block",
-      "white_carpet",        "redstone_block", "observer",
-      "dead_tube_coral_fan", "honey_block",    "tnt"};
-  for (int i = 0; i < 9; ++i)
-    setSlot(i, itemStack(initial[i], 64));
+  if (options_.grantDebugRedstoneKit) {
+    constexpr const char *initial[]{
+        "smooth_stone",        "sticky_piston",  "slime_block",
+        "white_carpet",        "redstone_block", "observer",
+        "dead_tube_coral_fan", "honey_block",    "tnt"};
+    for (int i = 0; i < 9; ++i)
+      setSlot(i, itemStack(initial[i], 64));
+  }
   if (options_.spawnPlayerEntity && !playerEntity_)
     attachPlayerEntity();
   sendSetHealth();
@@ -3228,42 +3230,85 @@ void Session::performRespawn() {
   Vec3 spawnPos = options_.spawn;
   float spawnYaw = 0.0f;
   float spawnPitch = 0.0f;
-  bool foundValidBed = false;
+  bool foundValidRespawn = false;
 
   if (playerEntity_->respawnPos) {
-    World *bedWorld = nullptr;
+    World *respawnWorld = nullptr;
     if (playerEntity_->respawnDimensionId == currentDimensionId_) {
-      bedWorld = world_;
+      respawnWorld = world_;
     } else if (respawnDimensionResolver_) {
       if (auto resolved =
               respawnDimensionResolver_(playerEntity_->respawnDimensionId)) {
-        bedWorld = resolved->world;
+        respawnWorld = resolved->world;
         if (resolved->stem)
           targetStem = resolved->stem;
         ticketTransfer = std::move(resolved->transferPlayerTicket);
       }
     }
-    const Pos bedPos = *playerEntity_->respawnPos;
-    if (bedWorld && bedWorld->dimension().bedWorks &&
-        bedWorld->isLoaded(bedPos)) {
-      const BlockState state = bedWorld->getBlock(bedPos);
-      if (state.block().isBed()) {
+    const Pos respawnBlockPos = *playerEntity_->respawnPos;
+    if (respawnWorld && respawnWorld->isLoaded(respawnBlockPos)) {
+      const BlockState state = respawnWorld->getBlock(respawnBlockPos);
+      if (state.is(Blocks::RESPAWN_ANCHOR)) {
+        const int charges =
+            static_cast<int>(propertyValue(state, PropertyKind::Charges, 0));
+        const bool anchorWorks =
+            respawnWorld->dimensionId() == "minecraft:the_nether" ||
+            respawnWorld->dimension().id == "minecraft:the_nether" ||
+            (respawnWorld->dimension().waterEvaporates &&
+             !respawnWorld->dimension().bedWorks);
+        const bool forced = false;
+        if ((forced || charges > 0) && anchorWorks) {
+          if (auto standUp = findRespawnAnchorStandUpPosition(
+                  playerEntity_->type(), *respawnWorld, respawnBlockPos)) {
+            if (!forced) {
+              respawnWorld->setBlock(
+                  respawnBlockPos,
+                  state.with(PropertyKind::Charges,
+                             static_cast<std::uint8_t>(charges - 1)),
+                  3);
+              respawnWorld->playSound("minecraft:block.respawn_anchor.deplete",
+                                      SoundSource::Blocks, respawnBlockPos,
+                                      1.0f, 1.0f);
+            }
+            targetWorld = respawnWorld;
+            spawnPos = *standUp;
+            const Vec3 lookDir{
+                static_cast<double>(respawnBlockPos.x) + 0.5 - standUp->x,
+                static_cast<double>(respawnBlockPos.y) - standUp->y,
+                static_cast<double>(respawnBlockPos.z) + 0.5 - standUp->z};
+            if (lookDir.x * lookDir.x + lookDir.z * lookDir.z > 1.0e-12) {
+              double deg = std::atan2(lookDir.z, lookDir.x) *
+                               (180.0 / 3.14159265358979323846) -
+                           90.0;
+              while (deg >= 180.0)
+                deg -= 360.0;
+              while (deg < -180.0)
+                deg += 360.0;
+              spawnYaw = static_cast<float>(deg);
+            } else {
+              spawnYaw = playerEntity_->respawnYaw;
+            }
+            spawnPitch = 0.0f;
+            foundValidRespawn = true;
+          }
+        }
+      } else if (respawnWorld->dimension().bedWorks && state.block().isBed()) {
         const Direction facing =
             directionFromString(state.getView("facing", "north"));
         if (auto standUp = findBedStandUpPosition(
-                playerEntity_->type(), *bedWorld, bedPos, facing,
+                playerEntity_->type(), *respawnWorld, respawnBlockPos, facing,
                 playerEntity_->respawnYaw)) {
-          targetWorld = bedWorld;
+          targetWorld = respawnWorld;
           spawnPos = *standUp;
           spawnYaw = playerEntity_->respawnYaw;
           spawnPitch = 0.0f;
-          foundValidBed = true;
+          foundValidRespawn = true;
         }
       }
     }
   }
 
-  if (!foundValidBed) {
+  if (!foundValidRespawn) {
     if (playerEntity_->respawnPos)
       sendGameEvent(0, 0.0f); // NO_RESPAWN_BLOCK_AVAILABLE
     ticketTransfer = {};
@@ -3278,6 +3323,19 @@ void Session::performRespawn() {
     } else {
       targetWorld = world_;
       targetStem = &fallbackStem;
+    }
+    const Pos defaultWorldSpawn{0, 64, 0};
+    const Vec3 defaultOptionSpawn = ServerOptions{}.spawn;
+    const bool usesDefaultOptionSpawn =
+        (options_.spawn - defaultOptionSpawn).lengthSqr() < 1.0e-12;
+    if (targetWorld &&
+        (targetWorld != world_ ||
+         targetWorld->worldSpawn != defaultWorldSpawn ||
+         usesDefaultOptionSpawn)) {
+      const Pos ws = targetWorld->worldSpawn;
+      spawnPos = Vec3{static_cast<double>(ws.x) + 0.5,
+                      static_cast<double>(ws.y),
+                      static_cast<double>(ws.z) + 0.5};
     }
   }
 
@@ -3471,7 +3529,43 @@ void Session::tick() {
       }
       syncSelfEntityData();
     }
-    if (isDestroyingBlock_) {
+    if (hasDelayedDestroy_) {
+      if (!world_->isLoaded(delayedDestroyPos_)) {
+        hasDelayedDestroy_ = false;
+        lastSentDestroyState_ = -1;
+        broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
+      } else {
+        const BlockState blockState = world_->getBlock(delayedDestroyPos_);
+        if (blockState.isAir() ||
+            blockState.block().metadata().hardness < 0.0f) {
+          hasDelayedDestroy_ = false;
+          lastSentDestroyState_ = -1;
+          broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
+        } else {
+          ItemStack held = inventory_[selectedSlot_];
+          if (held.empty() && playerEntity_)
+            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+          const std::int64_t ticksSpent = std::max<std::int64_t>(
+              0, world_->gameTime() - delayedTickStart_);
+          const float destroyProgress =
+              blockDestroyProgress(blockState, held) *
+              static_cast<float>(ticksSpent + 1);
+          const int state = static_cast<int>(destroyProgress * 10.0f);
+          if (state != lastSentDestroyState_) {
+            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
+                                      state);
+            lastSentDestroyState_ = state;
+          }
+          if (destroyProgress >= 1.0f) {
+            hasDelayedDestroy_ = false;
+            lastSentDestroyState_ = -1;
+            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
+                                      -1);
+            tryDestroyBlock(delayedDestroyPos_);
+          }
+        }
+      }
+    } else if (isDestroyingBlock_) {
       if (!world_->isLoaded(destroyPos_)) {
         clearBlockDestructionProgress();
       } else {

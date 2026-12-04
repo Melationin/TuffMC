@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +22,7 @@ namespace tuff {
 
 class World;
 struct ContainerBlockEntity;
+struct ItemStack;
 
 // 方块实体类型枚举（零 RTTI 类型标签）。
 //
@@ -343,6 +345,8 @@ bool baseEntityBlockTriggerEvent(World &world, Pos pos, const BlockState &state,
                                  int type, int data);
 
 nbt::Tag saveBlockEntityWithId(const BlockEntity &be);
+bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
+                        const ItemStack &held);
 
 // 按 NBT 键名读取骨架方块实体的已知字段；不是骨架类型、或该字段在原始 NBT 里
 // 不存在时返回 nullptr。Batch 5/9/10 给骨架装上真实成员后，这些键会改由类型自己的
