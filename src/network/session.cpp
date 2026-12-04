@@ -2,8 +2,11 @@
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item_special_use.hpp"
@@ -378,6 +381,8 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
   } else if (availableChunks_.size() > 64) {
     chunksPerBatch_ = chunkBatchLimit_ = 2;
   }
+  onCommandBroadcast = options_.onCommandBroadcast;
+  registerAdminBroadcast();
 }
 Session::~Session() {
   assertWorldThread("Session::~Session");
@@ -403,7 +408,8 @@ void Session::detachFromWorld() {
     return;
   detachingFromWorld_ = true;
   clearBlockDestructionProgress();
-  closeAnyOpenContainer(false);
+  closeCurrentContainer(false);
+  unregisterAdminBroadcast();
   detachPlayerEntity();
   for (auto &[_, token] : chunkGenerations_) {
     if (token)
@@ -434,6 +440,16 @@ void Session::attachPlayerEntity() {
   player->yaw = yaw_;
   player->pitch = pitch_;
   player->creative = (gameMode_ == 1);
+  {
+    auto &reachAttr =
+        player->attributes().ensure(AttributeId::BlockInteractionRange);
+    if (player->creative) {
+      reachAttr.addOrUpdateTransientModifier(AttributeModifier{
+          "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
+    } else {
+      reachAttr.removeModifier("minecraft:creative_mode_block_range");
+    }
+  }
   player->setSpectator(gameMode_ == 3);
   player->noPhysics = (gameMode_ == 3);
   player->mayBuild = (gameMode_ == 0 || gameMode_ == 1);
@@ -1159,8 +1175,9 @@ void Session::switchOrRespawnDimension(World &targetWorld,
       (targetWorld.minY() & 15) != 0)
     throw ProtocolError("network dimension height must be section-aligned");
   if (openContainer_)
-    closeAnyOpenContainer(true);
+    closeCurrentContainer(true);
   World *const oldWorld = world_;
+  unregisterAdminBroadcast();
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     playerEntity_->stopRiding();
     playerEntity_->stopSleeping();
@@ -1168,6 +1185,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   }
   resetDimensionViewState();
   world_ = &targetWorld;
+  registerAdminBroadcast();
   currentDimensionId_ =
       stem.id.empty() ? targetWorld.dimensionId() : normalizeDimensionId(stem.id);
   currentDimensionTypeId_ = !stem.type.id.empty()
@@ -1380,12 +1398,7 @@ void Session::setSlot(int slot, ItemStack item) {
 bool Session::canInteract(Pos p) const {
   if (teleportPending_ || !world_->isLoaded(p) || !hasChunk(p))
     return false;
-  Vec3 eye = position_ + Vec3{0, 1.62, 0};
-  const auto dx = std::max({double(p.x) - eye.x, eye.x - (p.x + 1.0), 0.0});
-  const auto dy = std::max({double(p.y) - eye.y, eye.y - (p.y + 1.0), 0.0});
-  const auto dz = std::max({double(p.z) - eye.z, eye.z - (p.z + 1.0), 0.0});
-  return dx * dx + dy * dy + dz * dz <
-         36; // base 4.5 + creative .5 + server margin 1
+  return isWithinBlockInteractionRange(p, 1.0);
 }
 
 bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
@@ -1393,9 +1406,11 @@ bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
       (playerEntity_ && !playerEntity_->isRemoved())
           ? playerEntity_->eyePosition()
           : (position_ + Vec3{0.0, sneaking_ ? 1.27 : 1.62, 0.0});
-  // 26.1 Player.blockInteractionRange() defaults to 4.5 (Attributes.BLOCK_INTERACTION_RANGE).
-  // TODO: read Attributes.BLOCK_INTERACTION_RANGE once registered in AttributeId.
-  const double maxRange = 4.5 + buffer;
+  double blockReach = (gameMode_ == 1) ? 5.0 : 4.5;
+  if (playerEntity_ && !playerEntity_->isRemoved()) {
+    blockReach = playerEntity_->attributeValue(AttributeId::BlockInteractionRange);
+  }
+  const double maxRange = blockReach + buffer;
   const double dx =
       std::max({double(pos.x) - eye.x, eye.x - (pos.x + 1.0), 0.0});
   const double dy =
@@ -1435,10 +1450,11 @@ void Session::playerInteract(Reader &in) {
         if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
             merchant &&
             merchant->getTradingPlayer().get() == playerEntity_.get()) {
+          if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+            closeVehicleInventoryContainer(true);
           openMerchantScreen(*merchant);
         }
       } else {
-        // TODO: WanderingTrader trading once WanderingTrader inherits AbstractVillager.
         if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
           ItemStack held = inventory_[handSlot];
           if (!held.empty()) {
@@ -1810,8 +1826,11 @@ void Session::play(int id, Reader &in) {
     chunksPerBatch_ =
         static_cast<int>(std::clamp(desired, 1.0f, float(chunkBatchLimit_)));
   } else if (is("container_click")) {
-    if (openContainer_ &&
-        (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu)) {
+    if (openContainer_ && openContainer_->isVehicleInventoryMenu) {
+      handleVehicleInventoryContainerClick(in);
+    } else if (openContainer_ &&
+               (openContainer_->isEnderChestMenu ||
+                openContainer_->isLecternMenu)) {
       handleEnderOrLecternContainerClick(in);
     } else {
       containerClick(in);
@@ -1837,8 +1856,11 @@ void Session::play(int id, Reader &in) {
   } else if (is("container_slot_state_changed")) {
     containerSlotStateChanged(in);
   } else if (is("container_close")) {
-    if (openContainer_ &&
-        (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu)) {
+    if (openContainer_ && openContainer_->isVehicleInventoryMenu) {
+      handleVehicleInventoryContainerClose(in);
+    } else if (openContainer_ &&
+               (openContainer_->isEnderChestMenu ||
+                openContainer_->isLecternMenu)) {
       handleEnderOrLecternContainerClose(in);
     } else {
       containerClose(in);
@@ -1860,7 +1882,6 @@ void Session::play(int id, Reader &in) {
     const int action = in.varInt();
     const int dataVal = in.varInt();
     (void)eid;
-    (void)dataVal;
     if (!in.empty())
       throw ProtocolError("invalid player command");
     if (playerEntity_) {
@@ -1887,10 +1908,57 @@ void Session::play(int id, Reader &in) {
       } else if (action == 2) {
         if (!playerEntity_->isRemoved())
           playerEntity_->setSprinting(false);
-      } else if (action == 3 || action == 4) {
-        // TODO: mount jump handling for ServerboundPlayerCommandPacket actions 3/4.
+      } else if (action == 3) {
+        auto veh = playerEntity_->getVehicle();
+        if (auto *horse = dynamic_cast<AbstractHorse *>(veh.get());
+            horse &&
+            horse->getControllingPassenger().get() == playerEntity_.get() &&
+            horse->isSaddled() && dataVal >= 0) {
+          const int clamped = std::clamp(dataVal, 0, 100);
+          const float scale =
+              (clamped >= 90)
+                  ? 1.0f
+                  : (0.4f + 0.4f * static_cast<float>(clamped) / 90.0f);
+          horse->setStanding(20);
+          if (auto *camel = dynamic_cast<CamelHusk *>(horse)) {
+            camel->executeDashJump(scale);
+            if (camel->isDashing()) {
+              camel->hurtMarked = true;
+              ++camel->motionRevision;
+              world_->playEntitySound("minecraft:entity.camel_husk.dash",
+                                      SoundSource::Neutral, *camel, 1.0f, 1.0f);
+            }
+          } else {
+            if (horse->onGround) {
+              const double impulse =
+                  horse->attributeValue(AttributeId::JumpStrength) *
+                  static_cast<double>(scale);
+              const double rad =
+                  static_cast<double>(horse->yaw) * (std::numbers::pi / 180.0);
+              const Vec3 cur = horse->deltaMovement;
+              double hx = cur.x;
+              double hz = cur.z;
+              if (playerEntity_->zza > 0.0f) {
+                hx += -0.4 * std::sin(rad) * static_cast<double>(scale);
+                hz += 0.4 * std::cos(rad) * static_cast<double>(scale);
+              }
+              horse->setDeltaMovement({hx, impulse, hz});
+              horse->hurtMarked = true;
+              ++horse->motionRevision;
+            }
+            world_->playEntitySound("minecraft:entity.horse.jump",
+                                    SoundSource::Neutral, *horse, 0.4f, 1.0f);
+          }
+        }
+      } else if (action == 4) {
+        auto veh = playerEntity_->getVehicle();
+        if (auto *horse = dynamic_cast<AbstractHorse *>(veh.get());
+            horse &&
+            horse->getControllingPassenger().get() == playerEntity_.get()) {
+          horse->clearStanding();
+        }
       } else if (action == 5) {
-        // TODO: open vehicle inventory for ServerboundPlayerCommandPacket action 5.
+        (void)openVehicleInventory();
       } else if (action == 6) {
         if (playerEntity_->isAlive()) {
           if (!playerEntity_->tryToStartFallFlying(*world_))
@@ -2145,6 +2213,689 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   positionPacket(tp, position_, {}, yaw_, pitch_);
   packet(data_.playClientbound.playerPosition, std::move(tp));
 }
+void Session::registerAdminBroadcast() {
+  if (!world_)
+    return;
+  world_->registerAdminBroadcastListener(
+      this, [this](const World::AdminCommandBroadcast &broadcast,
+                   const void *sourceOwner) {
+        if (sourceOwner == this || phase_ != Phase::Play ||
+            options_.commandPermissionLevel < 2 || !world_ ||
+            !world_->rules.sendCommandFeedback) {
+          return;
+        }
+        nbt::Tag senderTag = nbt::Tag::makeCompound();
+        senderTag.put("text", nbt::Tag::makeString(broadcast.senderName));
+        nbt::Tag msgTag = nbt::Tag::makeCompound();
+        msgTag.put("translate", nbt::Tag::makeString(broadcast.key));
+        if (!broadcast.args.empty()) {
+          nbt::Tag argList = nbt::Tag::makeList(8);
+          for (const std::string &arg : broadcast.args)
+            argList.asList().push_back(nbt::Tag::makeString(arg));
+          msgTag.put("with", std::move(argList));
+        }
+        nbt::Tag withList = nbt::Tag::makeList(10);
+        withList.asList().push_back(std::move(senderTag));
+        withList.asList().push_back(std::move(msgTag));
+        nbt::Tag adminTag = nbt::Tag::makeCompound();
+        adminTag.put("translate", nbt::Tag::makeString("chat.type.admin"));
+        adminTag.put("color", nbt::Tag::makeString("gray"));
+        adminTag.put("italic", nbt::Tag::makeByte(1));
+        adminTag.put("with", std::move(withList));
+        sendSystemComponent(adminTag, false);
+      });
+}
+
+void Session::unregisterAdminBroadcast() {
+  if (world_)
+    world_->unregisterAdminBroadcastListener(this);
+}
+
+void Session::closeCurrentContainer(bool notifyClient) {
+  if (!openContainer_)
+    return;
+  if (openContainer_->isVehicleInventoryMenu)
+    closeVehicleInventoryContainer(notifyClient);
+  else
+    closeAnyOpenContainer(notifyClient);
+}
+
+Entity *Session::findOpenVehicle() const {
+  if (!openContainer_ || !openContainer_->isVehicleInventoryMenu || !world_ ||
+      !playerEntity_ || playerEntity_->isRemoved()) {
+    return nullptr;
+  }
+  const int eid = openContainer_->vehicleEntityId;
+  for (const auto &e : world_->entities) {
+    if (!e || e->id != eid || e->isRemoved() || !e->isAlive())
+      continue;
+    const double maxReach = playerEntity_->creative ? 9.0 : 7.0;
+    const Aabb &box = e->boundingBox();
+    const Vec3 eye = playerEntity_->eyePosition();
+    const double dx = std::max({box.minX - eye.x, eye.x - box.maxX, 0.0});
+    const double dy = std::max({box.minY - eye.y, eye.y - box.maxY, 0.0});
+    const double dz = std::max({box.minZ - eye.z, eye.z - box.maxZ, 0.0});
+    if (dx * dx + dy * dy + dz * dz >= maxReach * maxReach)
+      return nullptr;
+    if (openContainer_->isMountMenu) {
+      const auto *horse = dynamic_cast<const AbstractHorse *>(e.get());
+      if (!horse)
+        return nullptr;
+      const auto *chested = dynamic_cast<const AbstractChestedHorse *>(horse);
+      const int expectedCols = (chested && chested->hasChest()) ? 5 : 0;
+      if (expectedCols != openContainer_->mountInventoryColumns)
+        return nullptr;
+    } else if (!dynamic_cast<const ContainerEntity *>(e.get())) {
+      return nullptr;
+    }
+    return e.get();
+  }
+  return nullptr;
+}
+
+bool Session::openVehicleInventory() {
+  if (phase_ != Phase::Play || !world_ || !playerEntity_ ||
+      playerEntity_->isRemoved()) {
+    return false;
+  }
+  std::shared_ptr<Entity> veh = playerEntity_->getVehicle();
+  if (!veh || veh->isRemoved() || !veh->isAlive())
+    return false;
+
+  if (auto *horse = dynamic_cast<AbstractHorse *>(veh.get())) {
+    if (!horse->isTamed() && dynamic_cast<CamelHusk *>(horse) == nullptr)
+      return false;
+    closeCurrentContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+    const auto *chested = dynamic_cast<const AbstractChestedHorse *>(horse);
+    const int cols = (chested && chested->hasChest()) ? 5 : 0;
+
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = -1;
+    opened.slotCount = 2 + cols * 3;
+    opened.stateId = 1;
+    opened.isVehicleInventoryMenu = true;
+    opened.isMountMenu = true;
+    opened.vehicleEntityId = horse->id;
+    opened.mountInventoryColumns = cols;
+    openContainer_ = std::move(opened);
+
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(cols);
+    openOut.i32(horse->id);
+    send("mount_screen_open", std::move(openOut));
+    sendVehicleInventoryContent();
+    return true;
+  }
+
+  if (auto *ce = dynamic_cast<ContainerEntity *>(veh.get());
+      ce && (dynamic_cast<ChestBoat *>(veh.get()) ||
+             dynamic_cast<MinecartChest *>(veh.get()))) {
+    closeCurrentContainer(false);
+    const int cid = nextContainerId_;
+    nextContainerId_ = (nextContainerId_ % 100) + 1;
+
+    OpenContainer opened;
+    opened.containerId = cid;
+    opened.menuTypeId = 2; // MenuType.GENERIC_9x3
+    opened.slotCount = ce->containerSize();
+    opened.stateId = 1;
+    opened.isVehicleInventoryMenu = true;
+    opened.isMountMenu = false;
+    opened.vehicleEntityId = veh->id;
+    openContainer_ = std::move(opened);
+
+    std::string title = "Chest Boat";
+    if (dynamic_cast<const ChestRaft *>(veh.get()))
+      title = "Chest Raft";
+    else if (dynamic_cast<const MinecartChest *>(veh.get()))
+      title = "Minecart with Chest";
+    Writer openOut;
+    openOut.varInt(cid);
+    openOut.varInt(2);
+    nbtText(openOut, title);
+    send("open_screen", std::move(openOut));
+    sendVehicleInventoryContent();
+    return true;
+  }
+  return false;
+}
+
+void Session::sendVehicleInventoryContent() {
+  if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  Entity *veh = findOpenVehicle();
+  if (!veh) {
+    closeVehicleInventoryContainer(true);
+    return;
+  }
+  const int ext = openContainer_->slotCount;
+  Writer out;
+  out.varInt(openContainer_->containerId);
+  out.varInt(openContainer_->stateId);
+  out.varInt(ext + 36);
+  if (openContainer_->isMountMenu) {
+    const auto *horse = static_cast<const AbstractHorse *>(veh);
+    const auto *chested = dynamic_cast<const AbstractChestedHorse *>(horse);
+    stack(out, horse->getItemBySlot(EquipmentSlot::Saddle));
+    stack(out, horse->getItemBySlot(EquipmentSlot::Body));
+    for (int i = 2; i < ext; ++i) {
+      const int idx = i - 2;
+      if (chested && idx < static_cast<int>(chested->chestInventory().size()))
+        stack(out, chested->chestInventory()[static_cast<std::size_t>(idx)]);
+      else
+        stack(out, ItemStack{});
+    }
+  } else {
+    const auto *ce = dynamic_cast<const ContainerEntity *>(veh);
+    for (int i = 0; i < ext; ++i)
+      stack(out, ce ? ce->getContainerItem(i) : ItemStack{});
+  }
+  for (int i = 9; i <= 35; ++i)
+    stack(out, inventory_[i]);
+  for (int i = 0; i <= 8; ++i)
+    stack(out, inventory_[i]);
+  stack(out, carriedItem_);
+  send("container_set_content", std::move(out));
+}
+
+void Session::syncVehicleInventoryContainer() {
+  if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
+      phase_ != Phase::Play) {
+    return;
+  }
+  if (!findOpenVehicle())
+    closeVehicleInventoryContainer(true);
+}
+
+void Session::closeVehicleInventoryContainer(bool notifyClient) {
+  if (!openContainer_ || !openContainer_->isVehicleInventoryMenu)
+    return;
+  const int cid = openContainer_->containerId;
+  openContainer_.reset();
+  bundleSelectedItems_.clear();
+  if (!carriedItem_.empty()) {
+    if (!playerEntity_ || (!playerEntity_->isAlive() && world_ &&
+                           !world_->rules.keepInventory)) {
+      if (world_ && !EnchantmentHelper::shouldVanishOnDeath(carriedItem_) &&
+          world_->isChunkLoaded(chunkCoord(position_.x),
+                                chunkCoord(position_.z))) {
+        if (playerEntity_)
+          playerEntity_->drop(*world_, carriedItem_, true, false);
+        else
+          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
+                              std::move(carriedItem_));
+      }
+      carriedItem_ = {};
+    } else {
+      returnItemToInventory(std::move(carriedItem_));
+      carriedItem_ = {};
+    }
+  }
+  if (notifyClient && phase_ == Phase::Play) {
+    Writer out;
+    out.varInt(cid);
+    send("container_close", std::move(out));
+  }
+  for (int i = 0; i <= 35; ++i)
+    setSlot(i, inventory_[i]);
+}
+
+void Session::handleVehicleInventoryContainerClose(Reader &in) {
+  const int cid = in.varInt();
+  if (!in.empty())
+    throw ProtocolError("invalid container close");
+  if (openContainer_ && openContainer_->isVehicleInventoryMenu &&
+      cid == openContainer_->containerId) {
+    closeVehicleInventoryContainer(false);
+  }
+}
+
+void Session::handleVehicleInventoryContainerClick(Reader &in) {
+  const int cid = in.varInt();
+  const int clientStateId = in.varInt();
+  const int slotNum = in.i16();
+  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
+  const int input = in.varInt();
+  const int changedCount = in.varInt();
+  if (changedCount < 0 || changedCount > 128)
+    throw ProtocolError("invalid container_click slot count");
+  std::vector<std::pair<int, HashedStack>> changedSlots;
+  changedSlots.reserve(static_cast<std::size_t>(changedCount));
+  for (int i = 0; i < changedCount; ++i) {
+    const int changedSlot = in.i16();
+    changedSlots.emplace_back(changedSlot, readHashedStack(in));
+  }
+  const HashedStack clientCarried = readHashedStack(in);
+  if (!in.empty())
+    throw ProtocolError("trailing container_click data");
+
+  if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
+      cid != openContainer_->containerId) {
+    return;
+  }
+  Entity *veh = findOpenVehicle();
+  if (!veh || !world_) {
+    closeVehicleInventoryContainer(true);
+    return;
+  }
+
+  const bool isMount = openContainer_->isMountMenu;
+  auto *horse = isMount ? static_cast<AbstractHorse *>(veh) : nullptr;
+  auto *chested =
+      isMount ? dynamic_cast<AbstractChestedHorse *>(horse) : nullptr;
+  auto *ce = isMount ? nullptr : dynamic_cast<ContainerEntity *>(veh);
+  const int ext = openContainer_->slotCount;
+  const int totalSlots = ext + 36;
+  const bool creativeMode =
+      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+
+  auto toPlayerIdx = [ext](int menuSlot) -> int {
+    const int rel = menuSlot - ext;
+    if (rel >= 0 && rel < 27)
+      return rel + 9;
+    if (rel >= 27 && rel < 36)
+      return rel - 27;
+    return -1;
+  };
+  auto getSlot = [&](int menuSlot) -> ItemStack {
+    if (menuSlot < 0 || menuSlot >= totalSlots)
+      return {};
+    if (menuSlot < ext) {
+      if (isMount) {
+        if (menuSlot == 0)
+          return horse->getItemBySlot(EquipmentSlot::Saddle);
+        if (menuSlot == 1)
+          return horse->getItemBySlot(EquipmentSlot::Body);
+        const int idx = menuSlot - 2;
+        if (chested && idx >= 0 &&
+            idx < static_cast<int>(chested->chestInventory().size())) {
+          return chested->chestInventory()[static_cast<std::size_t>(idx)];
+        }
+        return {};
+      }
+      return ce ? ce->getContainerItem(menuSlot) : ItemStack{};
+    }
+    const int pIdx = toPlayerIdx(menuSlot);
+    return pIdx >= 0 ? inventory_[static_cast<std::size_t>(pIdx)] : ItemStack{};
+  };
+  auto canPlace = [&](int menuSlot, const ItemStack &st) -> bool {
+    if (st.empty())
+      return true;
+    if (isMount) {
+      if (menuSlot == 0)
+        return st.is(Items::SADDLE) ||
+               (st.item() && st.item()->equipSlot() == EquipSlotKind::Saddle);
+      if (menuSlot == 1)
+        return st.item() && (st.item()->equipSlot() == EquipSlotKind::Body ||
+                             st.id().ends_with("_horse_armor"));
+    }
+    return menuSlot >= 0 && menuSlot < totalSlots;
+  };
+  auto slotMaxStack = [&](int menuSlot, const ItemStack &st) -> int {
+    if (isMount && (menuSlot == 0 || menuSlot == 1))
+      return 1;
+    return st.empty() ? 64 : std::max(1, st.maxStackSize());
+  };
+  auto setSlotVal = [&](int menuSlot, ItemStack val) {
+    if (menuSlot < 0 || menuSlot >= totalSlots)
+      return;
+    if (menuSlot < ext) {
+      if (isMount) {
+        if (menuSlot == 0) {
+          horse->setItemSlot(EquipmentSlot::Saddle, std::move(val));
+        } else if (menuSlot == 1) {
+          horse->setItemSlot(EquipmentSlot::Body, std::move(val));
+        } else {
+          const int idx = menuSlot - 2;
+          if (chested && idx >= 0 &&
+              idx < static_cast<int>(chested->chestInventory().size())) {
+            chested->chestInventory()[static_cast<std::size_t>(idx)] =
+                std::move(val);
+          }
+        }
+      } else if (ce) {
+        ce->setContainerItem(menuSlot, std::move(val));
+        ce->setContainerChanged(*world_);
+      }
+      return;
+    }
+    const int pIdx = toPlayerIdx(menuSlot);
+    if (pIdx >= 0) {
+      inventory_[static_cast<std::size_t>(pIdx)] = val;
+      if (playerEntity_ && !syncingPlayerEquipment_) {
+        syncingPlayerEquipment_ = true;
+        playerEntity_->setInventoryItem(pIdx, val);
+        syncingPlayerEquipment_ = false;
+      }
+    }
+  };
+  auto canMerge = [](const ItemStack &a, const ItemStack &b) {
+    return !a.empty() && !b.empty() && a.isSameItemSameComponents(b) &&
+           a.count < a.maxStackSize();
+  };
+  auto insertRange = [&](ItemStack &moving, int startSlot, int endExcl,
+                         bool reverse) {
+    if (moving.empty())
+      return;
+    const int first = reverse ? (endExcl - 1) : startSlot;
+    const int stop = reverse ? (startSlot - 1) : endExcl;
+    const int step = reverse ? -1 : 1;
+    if (moving.maxStackSize() > 1) {
+      for (int s = first; s != stop && !moving.empty(); s += step) {
+        ItemStack cur = getSlot(s);
+        if (canPlace(s, moving) && !cur.empty() &&
+            cur.isSameItemSameComponents(moving)) {
+          const int limit = slotMaxStack(s, moving);
+          if (cur.count < limit) {
+            const int add = std::min(moving.count, limit - cur.count);
+            cur.count += add;
+            moving.count -= add;
+            setSlotVal(s, std::move(cur));
+          }
+        }
+      }
+    }
+    for (int s = first; s != stop && !moving.empty(); s += step) {
+      if (canPlace(s, moving) && getSlot(s).empty()) {
+        const int put = std::min(moving.count, slotMaxStack(s, moving));
+        ItemStack placed = moving;
+        placed.count = put;
+        moving.count -= put;
+        setSlotVal(s, std::move(placed));
+      }
+    }
+    if (moving.count <= 0)
+      moving = {};
+  };
+
+  if (input != 5) {
+    openContainer_->quickCraftMode = -1;
+    openContainer_->quickCraftSlots.clear();
+  }
+
+  switch (input) {
+  case 0: { // PICKUP
+    if (slotNum == -999) {
+      if (!carriedItem_.empty() &&
+          world_->isChunkLoaded(chunkCoord(position_.x),
+                                chunkCoord(position_.z))) {
+        if (buttonNum == 0) {
+          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
+                              std::move(carriedItem_));
+          carriedItem_ = {};
+        } else if (buttonNum == 1) {
+          ItemStack drop = carriedItem_;
+          drop.count = 1;
+          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+          if (--carriedItem_.count <= 0)
+            carriedItem_ = {};
+        }
+      }
+      break;
+    }
+    if (slotNum < 0 || slotNum >= totalSlots)
+      break;
+    ItemStack slotStack = getSlot(slotNum);
+    if ((buttonNum == 0 || buttonNum == 1) &&
+        (isBundleItem(carriedItem_) || isBundleItem(slotStack))) {
+      const auto selIt = bundleSelectedItems_.find(slotNum);
+      const int sel = (selIt != bundleSelectedItems_.end()) ? selIt->second : -1;
+      if (bundleHandleSlotClick(carriedItem_, slotStack, buttonNum == 1, sel)) {
+        setSlotVal(slotNum, slotStack);
+        if (buttonNum == 1)
+          bundleSelectedItems_.erase(slotNum);
+        break;
+      }
+    }
+    if (buttonNum == 0) {
+      if (carriedItem_.empty()) {
+        if (!slotStack.empty()) {
+          carriedItem_ = slotStack;
+          setSlotVal(slotNum, {});
+        }
+      } else if (slotStack.empty()) {
+        if (canPlace(slotNum, carriedItem_)) {
+          const int maxS = slotMaxStack(slotNum, carriedItem_);
+          const int put = std::min(carriedItem_.count, maxS);
+          ItemStack placed = carriedItem_;
+          placed.count = put;
+          carriedItem_.count -= put;
+          if (carriedItem_.count <= 0)
+            carriedItem_ = {};
+          setSlotVal(slotNum, std::move(placed));
+        }
+      } else if (canPlace(slotNum, carriedItem_) &&
+                 canMerge(slotStack, carriedItem_) &&
+                 slotStack.count < slotMaxStack(slotNum, carriedItem_)) {
+        const int maxS = slotMaxStack(slotNum, carriedItem_);
+        const int add = std::min(carriedItem_.count, maxS - slotStack.count);
+        slotStack.count += add;
+        carriedItem_.count -= add;
+        if (carriedItem_.count <= 0)
+          carriedItem_ = {};
+        setSlotVal(slotNum, slotStack);
+      } else if (canPlace(slotNum, carriedItem_) &&
+                 carriedItem_.count <= slotMaxStack(slotNum, carriedItem_)) {
+        setSlotVal(slotNum, carriedItem_);
+        carriedItem_ = slotStack;
+      }
+    } else if (buttonNum == 1) {
+      if (carriedItem_.empty() && !slotStack.empty()) {
+        const int take = (slotStack.count + 1) / 2;
+        ItemStack split = slotStack;
+        split.count = take;
+        carriedItem_ = std::move(split);
+        slotStack.count -= take;
+        setSlotVal(slotNum, slotStack.count > 0 ? slotStack : ItemStack{});
+      } else if (!carriedItem_.empty() && canPlace(slotNum, carriedItem_)) {
+        if (slotStack.empty()) {
+          ItemStack single = carriedItem_;
+          single.count = 1;
+          setSlotVal(slotNum, std::move(single));
+          if (--carriedItem_.count <= 0)
+            carriedItem_ = {};
+        } else if (canMerge(slotStack, carriedItem_) &&
+                   slotStack.count < slotMaxStack(slotNum, carriedItem_)) {
+          slotStack.count += 1;
+          setSlotVal(slotNum, slotStack);
+          if (--carriedItem_.count <= 0)
+            carriedItem_ = {};
+        } else if (carriedItem_.count <= slotMaxStack(slotNum, carriedItem_)) {
+          setSlotVal(slotNum, carriedItem_);
+          carriedItem_ = slotStack;
+        }
+      }
+    }
+    break;
+  }
+  case 1: { // QUICK_MOVE
+    if (slotNum < 0 || slotNum >= totalSlots)
+      break;
+    ItemStack moving = getSlot(slotNum);
+    if (moving.empty())
+      break;
+    if (slotNum < ext) {
+      insertRange(moving, ext, totalSlots, true);
+    } else if (isMount) {
+      if (canPlace(1, moving) && getSlot(1).empty()) {
+        insertRange(moving, 1, 2, false);
+      } else if (canPlace(0, moving) && getSlot(0).empty()) {
+        insertRange(moving, 0, 1, false);
+      } else if (ext > 2) {
+        insertRange(moving, 2, ext, false);
+      }
+    } else {
+      insertRange(moving, 0, ext, false);
+    }
+    setSlotVal(slotNum, std::move(moving));
+    break;
+  }
+  case 2: { // SWAP
+    if (slotNum < 0 || slotNum >= totalSlots)
+      break;
+    const int invIdx = (buttonNum >= 0 && buttonNum <= 8)
+                           ? buttonNum
+                           : (buttonNum == 40 ? 40 : -1);
+    if (invIdx < 0)
+      break;
+    const int hotbarMenuSlot = (invIdx <= 8) ? (ext + 27 + invIdx) : -1;
+    if (hotbarMenuSlot != slotNum) {
+      ItemStack a = getSlot(slotNum);
+      ItemStack b = inventory_[static_cast<std::size_t>(invIdx)];
+      if (canPlace(slotNum, b) &&
+          b.count <= slotMaxStack(slotNum, b)) {
+        setSlot(invIdx, std::move(a));
+        setSlotVal(slotNum, std::move(b));
+      }
+    }
+    break;
+  }
+  case 3: { // CLONE
+    if (!creativeMode || slotNum < 0 || slotNum >= totalSlots ||
+        !carriedItem_.empty()) {
+      break;
+    }
+    ItemStack s = getSlot(slotNum);
+    if (!s.empty()) {
+      s.count = s.maxStackSize();
+      carriedItem_ = std::move(s);
+    }
+    break;
+  }
+  case 4: { // THROW
+    if (slotNum < 0 || slotNum >= totalSlots || !carriedItem_.empty())
+      break;
+    ItemStack s = getSlot(slotNum);
+    if (!s.empty() &&
+        world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
+      const int dropCount = (buttonNum == 1) ? s.count : 1;
+      ItemStack drop = s;
+      drop.count = dropCount;
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      s.count -= dropCount;
+      setSlotVal(slotNum, s.count > 0 ? s : ItemStack{});
+    }
+    break;
+  }
+  case 5: { // QUICK_CRAFT
+    const int header = buttonNum & 3;
+    int &qcMode = openContainer_->quickCraftMode;
+    int &qcEvent = openContainer_->quickCraftEvent;
+    std::vector<int> &qcSlots = openContainer_->quickCraftSlots;
+    if (header == 0) {
+      qcMode = 1;
+      qcEvent = (buttonNum >> 2) & 3;
+      qcSlots.clear();
+    } else if (header == 1 && qcMode == 1 && slotNum >= 0 &&
+               slotNum < totalSlots) {
+      if (std::find(qcSlots.begin(), qcSlots.end(), slotNum) == qcSlots.end())
+        qcSlots.push_back(slotNum);
+    } else if (header == 2 && qcMode == 1) {
+      const bool allowQuickCraft = (qcEvent != 2) || creativeMode;
+      if (allowQuickCraft && !carriedItem_.empty() && !qcSlots.empty()) {
+        std::vector<int> eligible;
+        for (int s : qcSlots) {
+          if (!canPlace(s, carriedItem_))
+            continue;
+          ItemStack cur = getSlot(s);
+          if (cur.empty() ||
+              (canMerge(cur, carriedItem_) &&
+               cur.count < slotMaxStack(s, carriedItem_))) {
+            eligible.push_back(s);
+          }
+        }
+        if (!eligible.empty()) {
+          const int count = static_cast<int>(eligible.size());
+          for (int s : eligible) {
+            if (carriedItem_.empty())
+              break;
+            int add = 0;
+            if (qcEvent == 0)
+              add = std::max(1, carriedItem_.count / count);
+            else if (qcEvent == 1)
+              add = 1;
+            else
+              add = slotMaxStack(s, carriedItem_);
+            ItemStack cur = getSlot(s);
+            const int maxS = slotMaxStack(s, carriedItem_);
+            const int cap = cur.empty() ? maxS : maxS - cur.count;
+            const int place =
+                (qcEvent == 2) ? cap : std::min({add, cap, carriedItem_.count});
+            if (place > 0) {
+              ItemStack placed = carriedItem_;
+              placed.count = (cur.empty() ? 0 : cur.count) + place;
+              setSlotVal(s, std::move(placed));
+              if (qcEvent != 2)
+                carriedItem_.count -= place;
+            }
+          }
+          if (qcEvent == 2 || carriedItem_.count <= 0)
+            carriedItem_ = {};
+        }
+      }
+      qcMode = -1;
+      qcSlots.clear();
+    }
+    break;
+  }
+  case 6: { // PICKUP_ALL
+    if (carriedItem_.empty() || slotNum < 0 || slotNum >= totalSlots)
+      break;
+    const ItemStack clicked = getSlot(slotNum);
+    if (!clicked.empty())
+      break;
+    const int start = (buttonNum == 0) ? 0 : (totalSlots - 1);
+    const int step = (buttonNum == 0) ? 1 : -1;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int s = start;
+           s >= 0 && s < totalSlots &&
+           carriedItem_.count < carriedItem_.maxStackSize();
+           s += step) {
+        ItemStack cur = getSlot(s);
+        if (cur.empty() || !cur.isSameItemSameComponents(carriedItem_))
+          continue;
+        if (pass == 0 && cur.count == cur.maxStackSize())
+          continue;
+        const int take =
+            std::min(cur.count, carriedItem_.maxStackSize() - carriedItem_.count);
+        carriedItem_.count += take;
+        cur.count -= take;
+        setSlotVal(s, cur.count > 0 ? cur : ItemStack{});
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+
+  syncHeldEquipment();
+
+  const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
+  bool hashMismatch = (clientStateId != openContainer_->stateId);
+  for (const auto &[changedSlotIdx, hashed] : changedSlots) {
+    if (changedSlotIdx < 0 || changedSlotIdx >= totalSlots ||
+        !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
+      hashMismatch = true;
+      break;
+    }
+  }
+  if (!hashMismatch &&
+      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+    hashMismatch = true;
+  }
+  if (!hasClientHashes || hashMismatch) {
+    ++openContainer_->stateId;
+    sendVehicleInventoryContent();
+  }
+}
+
 void Session::runCommand(std::string_view line) {
   if (!commands_ || !commandContext_)
     return;
@@ -2168,10 +2919,21 @@ void Session::runCommand(std::string_view line) {
     packet(data_.playClientbound.systemChat, std::move(out));
     return;
   }
-  // TODO: broadcast=true lines go to every player with the command permission in
-  // vanilla; this server has a single local player, so they only echo here.
-  for (const auto &message : source.messages)
+  for (const auto &message : source.messages) {
     sendCommandMessage(message);
+    if (message.broadcast && !source.silent &&
+        (!world_ || world_->rules.sendCommandFeedback)) {
+      const std::string senderName =
+          source.name.empty() ? std::string("Server") : source.name;
+      if (onCommandBroadcast)
+        onCommandBroadcast(senderName, message);
+      if (world_) {
+        world_->notifyAdminCommandBroadcast(
+            World::AdminCommandBroadcast{senderName, message.key, message.args},
+            this);
+      }
+    }
+  }
 }
 void Session::sendBlockTagUpdate() {
   if (phase_ != Phase::Play || !world_->customBlockTags()) return;
@@ -2336,6 +3098,16 @@ void Session::setGameMode(int mode) {
   gameMode_ = mode;
   if (playerEntity_) {
     playerEntity_->creative = (mode == 1);
+    {
+      auto &reachAttr =
+          playerEntity_->attributes().ensure(AttributeId::BlockInteractionRange);
+      if (playerEntity_->creative) {
+        reachAttr.addOrUpdateTransientModifier(AttributeModifier{
+            "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
+      } else {
+        reachAttr.removeModifier("minecraft:creative_mode_block_range");
+      }
+    }
     playerEntity_->adventure = (mode == 2);
     playerEntity_->setSpectator(mode == 3);
     playerEntity_->noPhysics = (mode == 3);
@@ -2402,7 +3174,7 @@ void Session::handlePlayerDied(const DamageSource &) {
       if (!carriedItem_.empty())
         dropTransientSlot(carriedItem_);
     }
-    closeAnyOpenContainer(true);
+    closeCurrentContainer(true);
   }
   if (!world_->rules.keepInventory) {
     for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
@@ -2725,7 +3497,10 @@ void Session::tick() {
       }
     }
     refreshChunkView();
-    syncAnyOpenContainer();
+    if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+      syncVehicleInventoryContainer();
+    else
+      syncAnyOpenContainer();
     sendChunkBatch();
     if (joinPositionPending_ && !sentChunks_.empty()) {
       if (respawning_)

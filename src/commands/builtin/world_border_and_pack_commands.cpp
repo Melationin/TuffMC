@@ -25,11 +25,16 @@
 #include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/levelgen/worldgen_scheduler.hpp"
 
+#include "picojson.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -459,15 +464,15 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
                            bestPos, true, origin);
 }
 
-// TODO: Load data-driven `tags/worldgen/structure/*.json` once extracted into
-// `assets/worldgen26_1/tags/worldgen/structure/`. Until then, expand vanilla
-// 26.1 structure tags from `StructureTags.java`.
-std::vector<std::string> expandStructureTagOrId(std::string_view query) {
-  if (query.empty())
+std::string normalizeWorldgenResourceId(std::string_view id) {
+  if (id.empty())
     return {};
-  if (query.front() != '#')
-    return {std::string(query)};
-  const std::string_view tag = query.substr(1);
+  if (id.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(id);
+  return std::string(id);
+}
+
+std::vector<std::string> fallbackStructureTagEntries(std::string_view tag) {
   if (tag == "minecraft:village") {
     return {"minecraft:village_plains", "minecraft:village_desert",
             "minecraft:village_savanna", "minecraft:village_snowy",
@@ -520,6 +525,130 @@ std::vector<std::string> expandStructureTagOrId(std::string_view query) {
     return {"minecraft:swamp_hut"};
   }
   return {};
+}
+
+std::optional<std::vector<std::string>>
+loadStructureTagFileEntries(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec) ||
+      !std::filesystem::is_regular_file(path, ec)) {
+    return std::nullopt;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open())
+    return std::nullopt;
+  std::string jsonText((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+  picojson::value root;
+  const std::string err = picojson::parse(root, jsonText);
+  if (!err.empty() || !root.is<picojson::object>())
+    return std::nullopt;
+  const auto &obj = root.get<picojson::object>();
+  const auto it = obj.find("values");
+  if (it == obj.end() || !it->second.is<picojson::array>())
+    return std::vector<std::string>{};
+  std::vector<std::string> raw;
+  for (const auto &entry : it->second.get<picojson::array>()) {
+    if (entry.is<std::string>()) {
+      raw.push_back(entry.get<std::string>());
+    } else if (entry.is<picojson::object>()) {
+      const auto &eo = entry.get<picojson::object>();
+      if (auto idIt = eo.find("id");
+          idIt != eo.end() && idIt->second.is<std::string>()) {
+        raw.push_back(idIt->second.get<std::string>());
+      }
+    }
+  }
+  return raw;
+}
+
+std::optional<std::vector<std::string>>
+findStructureTagJsonRawEntries(std::string_view normalizedTag) {
+  const std::size_t colon = normalizedTag.find(':');
+  const std::string ns =
+      (colon == std::string_view::npos)
+          ? std::string("minecraft")
+          : std::string(normalizedTag.substr(0, colon));
+  const std::string rel =
+      (colon == std::string_view::npos)
+          ? std::string(normalizedTag)
+          : std::string(normalizedTag.substr(colon + 1));
+  if (rel.empty() || rel.find("..") != std::string::npos ||
+      ns.find("..") != std::string::npos) {
+    return std::nullopt;
+  }
+
+  std::vector<std::filesystem::path> roots;
+  std::error_code ec;
+  const auto cwd = std::filesystem::current_path(ec);
+  if (!ec && !cwd.empty()) {
+    roots.push_back(cwd / "assets" / "worldgen26_1");
+    roots.push_back(cwd / "worldgen26_1");
+  }
+#ifdef TUFF_ASSET_DIR
+  roots.push_back(std::filesystem::path(TUFF_ASSET_DIR) / "worldgen26_1");
+#endif
+
+  for (const auto &root : roots) {
+    if (!std::filesystem::exists(root, ec))
+      continue;
+    const std::array<std::filesystem::path, 4> candidates = {
+        root / "data" / ns / "tags" / "worldgen" / "structure" / (rel + ".json"),
+        root / "tags" / "worldgen" / "structure" /
+            (ns == "minecraft" ? (rel + ".json") : (ns + "/" + rel + ".json")),
+        root / "tags" / "worldgen" / "structure" / (rel + ".json"),
+        root / "tags" / "structure" / (rel + ".json"),
+    };
+    for (const auto &candidate : candidates) {
+      if (auto entries = loadStructureTagFileEntries(candidate))
+        return entries;
+    }
+  }
+  return std::nullopt;
+}
+
+void expandStructureTagRecursive(std::string_view normalizedTag,
+                                 std::vector<std::string> &visiting,
+                                 std::vector<std::string> &out) {
+  if (std::find(visiting.begin(), visiting.end(), normalizedTag) !=
+      visiting.end()) {
+    return;
+  }
+  visiting.push_back(std::string(normalizedTag));
+
+  std::vector<std::string> raw;
+  if (auto jsonEntries = findStructureTagJsonRawEntries(normalizedTag)) {
+    raw = std::move(*jsonEntries);
+  } else {
+    raw = fallbackStructureTagEntries(normalizedTag);
+  }
+
+  for (const std::string &entry : raw) {
+    if (entry.empty())
+      continue;
+    if (entry.front() == '#') {
+      const std::string nested = normalizeWorldgenResourceId(entry.substr(1));
+      expandStructureTagRecursive(nested, visiting, out);
+    } else {
+      const std::string id = normalizeWorldgenResourceId(entry);
+      if (std::find(out.begin(), out.end(), id) == out.end())
+        out.push_back(id);
+    }
+  }
+  visiting.pop_back();
+}
+
+std::vector<std::string> expandStructureTagOrId(std::string_view query) {
+  if (query.empty())
+    return {};
+  if (query.front() != '#')
+    return {std::string(query)};
+  const std::string normalizedTag =
+      normalizeWorldgenResourceId(query.substr(1));
+  std::vector<std::string> visiting;
+  std::vector<std::string> out;
+  expandStructureTagRecursive(normalizedTag, visiting, out);
+  return out;
 }
 
 std::optional<std::string> pickSetStructureAtChunk(
@@ -1080,6 +1209,38 @@ int executePlaceTemplate(const Context &ctx, Source &src, World &world,
   return 1;
 }
 
+const worldgen::NoiseBasedChunkGenerator *resolveOrMakeNoiseGenerator(
+    const worldgen::ChunkGenerator *gen, const World &world,
+    const worldgen::WorldgenRegistries &regs, Pos pos,
+    std::unique_ptr<worldgen::NoiseBasedChunkGenerator> &owned) {
+  if (const auto *nbg =
+          dynamic_cast<const worldgen::NoiseBasedChunkGenerator *>(gen)) {
+    return nbg;
+  }
+  worldgen::NoiseGeneratorSettings fallbackNs;
+  if (const auto *ns = regs.findNoiseSettings("minecraft:overworld")) {
+    fallbackNs = *ns;
+  } else if (!regs.noiseSettings().empty()) {
+    fallbackNs = regs.noiseSettings().begin()->second;
+  } else {
+    fallbackNs.id = "minecraft:overworld";
+    fallbackNs.minY = world.minY();
+    fallbackNs.height = world.maxY() - world.minY();
+    fallbackNs.seaLevel = world.seaLevel;
+    fallbackNs.defaultBlockState = Blocks::STONE.defaultState();
+    fallbackNs.defaultFluidState = Blocks::WATER.defaultState();
+  }
+  const std::string_view biomeAtPos = world.getBiome(pos);
+  const std::string fallbackBiome =
+      biomeAtPos.empty() ? std::string("minecraft:plains")
+                         : std::string(biomeAtPos);
+  owned = std::make_unique<worldgen::NoiseBasedChunkGenerator>(
+      regs, std::move(fallbackNs),
+      std::make_shared<worldgen::FixedBiomeSource>(fallbackBiome),
+      world.minY(), world.maxY() - world.minY());
+  return owned.get();
+}
+
 int executePlaceFeature(const Context &ctx, Source &src, World &world,
                         const std::string &featureId, Pos pos) {
   const int cx = chunkCoord(pos.x);
@@ -1113,21 +1274,10 @@ int executePlaceFeature(const Context &ctx, Source &src, World &world,
     return 1;
   }
 
-  const auto *nbg =
-      dynamic_cast<const worldgen::NoiseBasedChunkGenerator *>(gen);
   std::unique_ptr<worldgen::NoiseBasedChunkGenerator> fallbackGen;
-  if (!nbg && regs) {
-    const auto *ns = regs->findNoiseSettings("minecraft:overworld");
-    if (ns) {
-      fallbackGen = std::make_unique<worldgen::NoiseBasedChunkGenerator>(
-          *regs, *ns,
-          std::make_shared<worldgen::FixedBiomeSource>("minecraft:plains"),
-          world.minY(), world.maxY() - world.minY());
-      nbg = fallbackGen.get();
-    }
-  }
+  const auto *nbg =
+      resolveOrMakeNoiseGenerator(gen, world, *regs, pos, fallbackGen);
   if (!nbg) {
-    // TODO: Support non-tree ConfiguredFeature::place without NoiseBasedChunkGenerator.
     src.failure("commands.place.feature.failed");
     return 0;
   }
@@ -1219,11 +1369,589 @@ int executePlaceStructure(const Context &ctx, Source &src, World &world,
   return 1;
 }
 
+struct JigsawFreeRegion {
+  worldgen::BoundingBox outerBox{};
+  std::vector<worldgen::BoundingBox> carvedHoles;
+
+  bool fitsWithoutCollision(const worldgen::BoundingBox &target) const noexcept {
+    if (target.minX < outerBox.minX || target.maxX > outerBox.maxX ||
+        target.minY < outerBox.minY || target.maxY > outerBox.maxY ||
+        target.minZ < outerBox.minZ || target.maxZ > outerBox.maxZ) {
+      return false;
+    }
+    for (const auto &hole : carvedHoles) {
+      if (target.intersects(hole))
+        return false;
+    }
+    return true;
+  }
+
+  void carve(const worldgen::BoundingBox &box) { carvedHoles.push_back(box); }
+};
+
+Direction jigsawParseDir(std::string_view token) noexcept {
+  if (token == "down")
+    return Direction::Down;
+  if (token == "up")
+    return Direction::Up;
+  if (token == "south")
+    return Direction::South;
+  if (token == "west")
+    return Direction::West;
+  if (token == "east")
+    return Direction::East;
+  return Direction::North;
+}
+
+Direction jigsawOppositeDir(Direction d) noexcept {
+  switch (d) {
+  case Direction::Down:
+    return Direction::Up;
+  case Direction::Up:
+    return Direction::Down;
+  case Direction::North:
+    return Direction::South;
+  case Direction::South:
+    return Direction::North;
+  case Direction::West:
+    return Direction::East;
+  case Direction::East:
+    return Direction::West;
+  }
+  return Direction::North;
+}
+
+Pos jigsawStepPos(Pos p, Direction d) noexcept {
+  switch (d) {
+  case Direction::Down:
+    return {p.x, p.y - 1, p.z};
+  case Direction::Up:
+    return {p.x, p.y + 1, p.z};
+  case Direction::North:
+    return {p.x, p.y, p.z - 1};
+  case Direction::South:
+    return {p.x, p.y, p.z + 1};
+  case Direction::West:
+    return {p.x - 1, p.y, p.z};
+  case Direction::East:
+    return {p.x + 1, p.y, p.z};
+  }
+  return p;
+}
+
+int jigsawDirStepY(Direction d) noexcept {
+  if (d == Direction::Down)
+    return -1;
+  if (d == Direction::Up)
+    return 1;
+  return 0;
+}
+
+void jigsawParseOrientation(const BlockState &state, Direction &front,
+                            Direction &top) noexcept {
+  const std::string_view orient = state.getView("orientation", "north_up");
+  const std::size_t sep = orient.find('_');
+  if (sep == std::string_view::npos) {
+    front = Direction::North;
+    top = Direction::Up;
+    return;
+  }
+  front = jigsawParseDir(orient.substr(0, sep));
+  top = jigsawParseDir(orient.substr(sep + 1));
+}
+
+bool jigsawBlocksCanAttach(const worldgen::JigsawBlockInfo &src,
+                           const worldgen::JigsawBlockInfo &dst) {
+  Direction sf = Direction::North, st = Direction::Up;
+  Direction tf = Direction::North, tt = Direction::Up;
+  jigsawParseOrientation(src.info.state, sf, st);
+  jigsawParseOrientation(dst.info.state, tf, tt);
+  const bool rollable = (src.joint == "rollable");
+  return sf == jigsawOppositeDir(tf) && (rollable || st == tt) &&
+         normalizeWorldgenResourceId(src.target) ==
+             normalizeWorldgenResourceId(dst.name);
+}
+
+template <class T>
+void jigsawShuffle(std::vector<T> &vec, worldgen::RandomSource &rng) {
+  for (int i = static_cast<int>(vec.size()); i > 1; --i) {
+    const int j = rng.nextInt(i);
+    std::swap(vec[static_cast<std::size_t>(i - 1)],
+              vec[static_cast<std::size_t>(j)]);
+  }
+}
+
+std::vector<Rotation>
+jigsawShuffledRotations(worldgen::RandomSource &rng) {
+  std::vector<Rotation> rots = {
+      Rotation::None, Rotation::Clockwise90,
+      Rotation::Clockwise180,
+      Rotation::Counterclockwise90};
+  jigsawShuffle(rots, rng);
+  return rots;
+}
+
+const worldgen::StructurePoolElement *
+jigsawPickRandomElement(const worldgen::StructureTemplatePool &pool,
+                        worldgen::RandomSource &rng) {
+  int totalWeight = 0;
+  for (const auto &we : pool.elements) {
+    if (we.weight > 0)
+      totalWeight += we.weight;
+  }
+  if (totalWeight <= 0)
+    return nullptr;
+  int roll = rng.nextInt(totalWeight);
+  for (const auto &we : pool.elements) {
+    if (we.weight <= 0)
+      continue;
+    roll -= we.weight;
+    if (roll < 0)
+      return &we.element;
+  }
+  return nullptr;
+}
+
+std::vector<const worldgen::StructurePoolElement *>
+jigsawShuffledPoolElements(const worldgen::StructureTemplatePool &pool,
+                           worldgen::RandomSource &rng) {
+  std::vector<const worldgen::StructurePoolElement *> expanded;
+  for (const auto &we : pool.elements) {
+    if (we.weight <= 0)
+      continue;
+    for (int i = 0; i < we.weight; ++i)
+      expanded.push_back(&we.element);
+  }
+  jigsawShuffle(expanded, rng);
+  std::vector<const worldgen::StructurePoolElement *> uniqueOrder;
+  uniqueOrder.reserve(expanded.size());
+  for (const auto *el : expanded) {
+    if (std::find(uniqueOrder.begin(), uniqueOrder.end(), el) ==
+        uniqueOrder.end()) {
+      uniqueOrder.push_back(el);
+    }
+  }
+  return uniqueOrder;
+}
+
+worldgen::BoundingBox
+jigsawElementBoundingBox(const worldgen::StructurePoolElement &el,
+                         const worldgen::StructureTemplateCache &templates,
+                         Pos pos, Rotation rot) {
+  if (el.kind == worldgen::StructurePoolElement::Kind::Single ||
+      el.kind == worldgen::StructurePoolElement::Kind::LegacySingle) {
+    if (const auto *tmpl = templates.getOrLoad(el.location)) {
+      return tmpl->boundingBox(pos, rot, Pos{0, 0, 0},
+                               Mirror::None);
+    }
+  } else if (el.kind == worldgen::StructurePoolElement::Kind::List &&
+             !el.children.empty()) {
+    worldgen::BoundingBox box =
+        jigsawElementBoundingBox(el.children.front(), templates, pos, rot);
+    for (std::size_t i = 1; i < el.children.size(); ++i) {
+      if (el.children[i].kind != worldgen::StructurePoolElement::Kind::Empty) {
+        box.encapsulate(
+            jigsawElementBoundingBox(el.children[i], templates, pos, rot));
+      }
+    }
+    return box;
+  }
+  return worldgen::BoundingBox{pos.x, pos.y, pos.z, pos.x, pos.y, pos.z};
+}
+
+std::vector<worldgen::JigsawBlockInfo>
+jigsawElementShuffledJigsaws(const worldgen::StructurePoolElement &el,
+                             const worldgen::StructureTemplateCache &templates,
+                             Pos pos, Rotation rot,
+                             worldgen::RandomSource &rng) {
+  std::vector<worldgen::JigsawBlockInfo> out;
+  if (el.kind == worldgen::StructurePoolElement::Kind::Single ||
+      el.kind == worldgen::StructurePoolElement::Kind::LegacySingle) {
+    if (const auto *tmpl = templates.getOrLoad(el.location))
+      out = tmpl->getJigsaws(pos, rot);
+  } else if (el.kind == worldgen::StructurePoolElement::Kind::Feature) {
+    worldgen::JigsawBlockInfo jb;
+    jb.info.pos = pos;
+    jb.info.state =
+        Blocks::JIGSAW.defaultState().with("orientation", "down_south");
+    jb.name = "minecraft:bottom";
+    jb.target = "minecraft:empty";
+    jb.pool = "minecraft:empty";
+    jb.finalState = "minecraft:air";
+    jb.joint = "rollable";
+    out.push_back(std::move(jb));
+  } else if (el.kind == worldgen::StructurePoolElement::Kind::List &&
+             !el.children.empty()) {
+    out = jigsawElementShuffledJigsaws(el.children.front(), templates, pos, rot,
+                                       rng);
+  }
+  jigsawShuffle(out, rng);
+  std::stable_sort(out.begin(), out.end(),
+                   [](const worldgen::JigsawBlockInfo &a,
+                      const worldgen::JigsawBlockInfo &b) {
+                     return a.selectionPriority > b.selectionPriority;
+                   });
+  return out;
+}
+
+bool placeJigsawPoolInWorld(const Context &ctx, World &world,
+                            const worldgen::ChunkGenerator *gen,
+                            const worldgen::WorldgenRegistries &regs,
+                            std::string_view poolId,
+                            std::string_view targetName, int maxDepth,
+                            Pos pos) {
+  if (maxDepth < 0)
+    return false;
+  const int effectiveDepth = std::min(maxDepth, 20);
+  const auto *templates = regs.templateCache();
+  if (!templates)
+    return false;
+
+  const std::string normPool = normalizeWorldgenResourceId(poolId);
+  const auto *centerPool = regs.findTemplatePool(normPool);
+  if (!centerPool)
+    return false;
+
+  worldgen::LegacyRandomSource rng(
+      static_cast<std::uint64_t>(world.random.nextLong()));
+  const worldgen::StructurePoolElement *centerEl =
+      jigsawPickRandomElement(*centerPool, rng);
+  if (!centerEl ||
+      centerEl->kind == worldgen::StructurePoolElement::Kind::Empty) {
+    return false;
+  }
+
+  const Rotation centerRot =
+      static_cast<Rotation>(rng.nextInt(4));
+  Pos anchoredPos = pos;
+  if (!targetName.empty()) {
+    const std::string normTarget = normalizeWorldgenResourceId(targetName);
+    const auto jigsaws = jigsawElementShuffledJigsaws(
+        *centerEl, *templates, pos, centerRot, rng);
+    bool found = false;
+    for (const auto &jb : jigsaws) {
+      if (normalizeWorldgenResourceId(jb.name) == normTarget) {
+        anchoredPos = jb.info.pos;
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      return false;
+  }
+
+  const Pos localAnchor{anchoredPos.x - pos.x, anchoredPos.y - pos.y,
+                        anchoredPos.z - pos.z};
+  Pos adjustedPos{pos.x - localAnchor.x, pos.y - localAnchor.y,
+                  pos.z - localAnchor.z};
+  worldgen::BoundingBox box =
+      jigsawElementBoundingBox(*centerEl, *templates, adjustedPos, centerRot);
+  const int centerX = (box.maxX + box.minX) / 2;
+  const int centerZ = (box.maxZ + box.minZ) / 2;
+  constexpr int kCenterGroundLevelDelta = 1;
+  const int dyShift = adjustedPos.y - (box.minY + kCenterGroundLevelDelta);
+  adjustedPos.y += dyShift;
+  box = box.moved(0, dyShift, 0);
+  if (box.minY < world.minY() || box.maxY >= world.maxY())
+    return false;
+  const int centerY = adjustedPos.y + localAnchor.y;
+
+  struct PlacedEntry {
+    worldgen::StructurePiece piece;
+    const std::vector<worldgen::StructureProcessor> *inlineProcessors = nullptr;
+    bool isFeature = false;
+  };
+  struct NodeState {
+    worldgen::BoundingBox box;
+    Pos position{};
+    Rotation rotation = Rotation::None;
+    int groundLevelDelta = 1;
+    const worldgen::StructurePoolElement *element = nullptr;
+    std::shared_ptr<JigsawFreeRegion> free;
+    int depth = 0;
+  };
+
+  std::vector<PlacedEntry> placed;
+  auto emitElementEntries = [&](const worldgen::StructurePoolElement &el,
+                                Pos elPos, int gDelta, Rotation rot,
+                                worldgen::BoundingBox bb) {
+    auto emitLeaf = [&](const worldgen::StructurePoolElement &leaf,
+                        worldgen::BoundingBox leafBB) {
+      if (leaf.kind == worldgen::StructurePoolElement::Kind::Single ||
+          leaf.kind == worldgen::StructurePoolElement::Kind::LegacySingle) {
+        PlacedEntry entry;
+        entry.piece.kind = worldgen::StructurePiece::Kind::PoolElement;
+        entry.piece.boundingBox = leafBB;
+        entry.piece.groundLevelDelta = gDelta;
+        entry.piece.rigidProjection = leaf.projectionRigid;
+        entry.piece.rotation = rot;
+        entry.piece.mirror = Mirror::None;
+        entry.piece.position = elPos;
+        entry.piece.pivot = Pos{0, 0, 0};
+        entry.piece.liquidSettings =
+            worldgen::LiquidSettings::ApplyWaterlogging;
+        entry.piece.templateId = leaf.location;
+        entry.piece.processorListId = leaf.processorListId;
+        entry.piece.overwriteAirOnly =
+            (leaf.kind == worldgen::StructurePoolElement::Kind::LegacySingle);
+        entry.inlineProcessors = &leaf.inlineProcessors;
+        placed.push_back(std::move(entry));
+      } else if (leaf.kind == worldgen::StructurePoolElement::Kind::Feature) {
+        PlacedEntry entry;
+        entry.piece.boundingBox = leafBB;
+        entry.piece.position = elPos;
+        entry.piece.templateId = leaf.location;
+        entry.isFeature = true;
+        placed.push_back(std::move(entry));
+      }
+    };
+    if (el.kind == worldgen::StructurePoolElement::Kind::List) {
+      for (const auto &child : el.children) {
+        if (child.kind != worldgen::StructurePoolElement::Kind::Empty) {
+          emitLeaf(child,
+                   jigsawElementBoundingBox(child, *templates, elPos, rot));
+        }
+      }
+    } else {
+      emitLeaf(el, bb);
+    }
+  };
+
+  emitElementEntries(*centerEl, adjustedPos, kCenterGroundLevelDelta, centerRot,
+                     box);
+
+  const auto *nbg =
+      dynamic_cast<const worldgen::NoiseBasedChunkGenerator *>(gen);
+  const std::int64_t worldSeed = resolveWorldSeed(ctx, world);
+  auto sampleGroundHeight = [&](int x, int z, int fallbackY) -> int {
+    if (nbg) {
+      return nbg->getBaseHeight(x, z, HeightmapType::WorldSurfaceWG,
+                                worldSeed);
+    }
+    const int h = world.getHeight(HeightmapType::WorldSurfaceWG, x, z);
+    return h > world.minY() ? h : fallbackY;
+  };
+
+  if (effectiveDepth > 0) {
+    auto outerFree = std::make_shared<JigsawFreeRegion>();
+    outerFree->outerBox = worldgen::BoundingBox{
+        centerX - 128, std::max(centerY - 128, world.minY()), centerZ - 128,
+        centerX + 128, std::min(centerY + 128, world.maxY() - 1),
+        centerZ + 128};
+    outerFree->carve(box);
+
+    std::map<int, std::deque<NodeState>, std::greater<int>> placing;
+    auto tryChildren = [&](const NodeState &src) {
+      const int srcBoxY = src.box.minY;
+      const bool srcRigid = src.element->projectionRigid;
+      std::shared_ptr<JigsawFreeRegion> insideFree;
+
+      for (const auto &srcJig : jigsawElementShuffledJigsaws(
+               *src.element, *templates, src.position, src.rotation, rng)) {
+        Direction srcDir = Direction::North, srcTop = Direction::Up;
+        jigsawParseOrientation(srcJig.info.state, srcDir, srcTop);
+        const Pos srcJigPos = srcJig.info.pos;
+        const Pos targetJigPos = jigsawStepPos(srcJigPos, srcDir);
+        const int srcJigLocalY = srcJigPos.y - srcBoxY;
+        int cachedBaseHeight = std::numeric_limits<int>::min();
+
+        const std::string targetPoolId =
+            normalizeWorldgenResourceId(srcJig.pool);
+        const auto *targetPool = regs.findTemplatePool(targetPoolId);
+        if (!targetPool)
+          continue;
+        if (targetPool->elements.empty() && targetPoolId != "minecraft:empty")
+          continue;
+        const std::string fallbackPoolId =
+            normalizeWorldgenResourceId(targetPool->fallback);
+        const auto *fallbackPool = regs.findTemplatePool(fallbackPoolId);
+        if (!fallbackPool && fallbackPoolId != "minecraft:empty")
+          continue;
+
+        const bool attachInside =
+            src.box.isInside(targetJigPos.x, targetJigPos.y, targetJigPos.z);
+        std::shared_ptr<JigsawFreeRegion> childrenFree = src.free;
+        if (attachInside) {
+          if (!insideFree) {
+            insideFree = std::make_shared<JigsawFreeRegion>();
+            insideFree->outerBox = src.box;
+          }
+          childrenFree = insideFree;
+        }
+
+        std::vector<const worldgen::StructurePoolElement *> candidates;
+        if (src.depth != effectiveDepth) {
+          auto mainCands = jigsawShuffledPoolElements(*targetPool, rng);
+          candidates.insert(candidates.end(), mainCands.begin(),
+                            mainCands.end());
+        }
+        if (fallbackPool) {
+          auto fbCands = jigsawShuffledPoolElements(*fallbackPool, rng);
+          candidates.insert(candidates.end(), fbCands.begin(), fbCands.end());
+        }
+
+        bool placedThisJigsaw = false;
+        for (const worldgen::StructurePoolElement *targetEl : candidates) {
+          if (targetEl->kind == worldgen::StructurePoolElement::Kind::Empty)
+            break;
+          for (Rotation targetRot : jigsawShuffledRotations(rng)) {
+            const auto targetJigsaws = jigsawElementShuffledJigsaws(
+                *targetEl, *templates, Pos{0, 0, 0}, targetRot, rng);
+            for (const auto &targetJig : targetJigsaws) {
+              if (!jigsawBlocksCanAttach(srcJig, targetJig))
+                continue;
+              const Pos targetJigLocal = targetJig.info.pos;
+              const Pos rawBoxPos{targetJigPos.x - targetJigLocal.x,
+                                  targetJigPos.y - targetJigLocal.y,
+                                  targetJigPos.z - targetJigLocal.z};
+              const worldgen::BoundingBox rawBB = jigsawElementBoundingBox(
+                  *targetEl, *templates, rawBoxPos, targetRot);
+              const bool targetRigid = targetEl->projectionRigid;
+              const int deltaY =
+                  srcJigLocalY - targetJigLocal.y + jigsawDirStepY(srcDir);
+              int targetBoxY = 0;
+              if (srcRigid && targetRigid) {
+                targetBoxY = srcBoxY + deltaY;
+              } else {
+                if (cachedBaseHeight == std::numeric_limits<int>::min()) {
+                  cachedBaseHeight =
+                      sampleGroundHeight(srcJigPos.x, srcJigPos.z, pos.y);
+                }
+                targetBoxY = cachedBaseHeight - targetJigLocal.y;
+              }
+              const int yOff = targetBoxY - rawBB.minY;
+              const worldgen::BoundingBox candBB = rawBB.moved(0, yOff, 0);
+              const Pos candPos{rawBoxPos.x, rawBoxPos.y + yOff, rawBoxPos.z};
+              if (!childrenFree->fitsWithoutCollision(candBB))
+                continue;
+              childrenFree->carve(candBB);
+              const int targetGDelta =
+                  targetRigid ? (src.groundLevelDelta - deltaY) : 1;
+              emitElementEntries(*targetEl, candPos, targetGDelta, targetRot,
+                                 candBB);
+              if (src.depth + 1 <= effectiveDepth) {
+                NodeState nextState;
+                nextState.box = candBB;
+                nextState.position = candPos;
+                nextState.rotation = targetRot;
+                nextState.groundLevelDelta = targetGDelta;
+                nextState.element = targetEl;
+                nextState.free = childrenFree;
+                nextState.depth = src.depth + 1;
+                placing[srcJig.placementPriority].push_back(
+                    std::move(nextState));
+              }
+              placedThisJigsaw = true;
+              break;
+            }
+            if (placedThisJigsaw)
+              break;
+          }
+          if (placedThisJigsaw)
+            break;
+        }
+      }
+    };
+
+    NodeState rootNode;
+    rootNode.box = box;
+    rootNode.position = adjustedPos;
+    rootNode.rotation = centerRot;
+    rootNode.groundLevelDelta = kCenterGroundLevelDelta;
+    rootNode.element = centerEl;
+    rootNode.free = outerFree;
+    rootNode.depth = 0;
+    tryChildren(rootNode);
+
+    while (!placing.empty()) {
+      auto it = placing.begin();
+      NodeState cur = std::move(it->second.front());
+      it->second.pop_front();
+      if (it->second.empty())
+        placing.erase(it);
+      tryChildren(cur);
+    }
+  }
+
+  if (placed.empty())
+    return false;
+
+  int minX = placed.front().piece.boundingBox.minX;
+  int maxX = placed.front().piece.boundingBox.maxX;
+  int minZ = placed.front().piece.boundingBox.minZ;
+  int maxZ = placed.front().piece.boundingBox.maxZ;
+  for (const auto &entry : placed) {
+    minX = std::min(minX, entry.piece.boundingBox.minX);
+    maxX = std::max(maxX, entry.piece.boundingBox.maxX);
+    minZ = std::min(minZ, entry.piece.boundingBox.minZ);
+    maxZ = std::max(maxZ, entry.piece.boundingBox.maxZ);
+  }
+
+  const int minCx = chunkCoord(minX);
+  const int maxCx = chunkCoord(maxX);
+  const int minCz = chunkCoord(minZ);
+  const int maxCz = chunkCoord(maxZ);
+  const auto &step = worldgen::ChunkPyramid::generationPyramid().getStepTo(
+      worldgen::ChunkStatusId::Features);
+  TempRegionWorldBridge bridge(world, minCx - 1, maxCx + 1, minCz - 1,
+                               maxCz + 1, step, worldSeed);
+  std::unique_ptr<worldgen::NoiseBasedChunkGenerator> fallbackGen;
+  const worldgen::NoiseBasedChunkGenerator *effectiveNbg = nullptr;
+  for (const auto &entry : placed) {
+    if (entry.isFeature) {
+      effectiveNbg =
+          resolveOrMakeNoiseGenerator(gen, world, regs, pos, fallbackGen);
+      break;
+    }
+  }
+
+  EngineRngWrapper regionRng(world.random);
+  for (int cz = minCz; cz <= maxCz; ++cz) {
+    for (int cx = minCx; cx <= maxCx; ++cx) {
+      if (!world.isChunkLoaded(cx, cz))
+        continue;
+      worldgen::WorldGenRegion region = bridge.makeRegion(cx, cz, 1);
+      const worldgen::BoundingBox chunkBounds{
+          cx << 4, world.minY(), cz << 4, (cx << 4) + 15, world.maxY(),
+          (cz << 4) + 15};
+      for (const auto &entry : placed) {
+        if (entry.isFeature) {
+          if (chunkCoord(entry.piece.position.x) == cx &&
+              chunkCoord(entry.piece.position.z) == cz && effectiveNbg) {
+            if (const auto *pf = regs.findPlacedFeature(entry.piece.templateId)) {
+              (void)pf->place(region, *effectiveNbg, worldSeed, regionRng,
+                              entry.piece.position, false);
+            } else if (const auto *cf =
+                           regs.findConfiguredFeature(entry.piece.templateId)) {
+              (void)cf->place(region, *effectiveNbg, worldSeed, regionRng,
+                              entry.piece.position);
+            }
+          }
+          continue;
+        }
+        if (!entry.piece.boundingBox.intersects(chunkBounds))
+          continue;
+        if (entry.inlineProcessors && !entry.inlineProcessors->empty()) {
+          (void)worldgen::placeStructureTemplateWithCustomProcessors(
+              entry.piece.templateId, *entry.inlineProcessors,
+              entry.piece.position, entry.piece.rotation, entry.piece.mirror,
+              entry.piece.pivot, chunkBounds, entry.piece.liquidSettings,
+              *templates, regs, region, regionRng, entry.piece.overwriteAirOnly,
+              false, 18, entry.piece.processorListId);
+        } else {
+          worldgen::placeStructurePieceBlocks(entry.piece, *templates, regs,
+                                              region, chunkBounds, regionRng);
+        }
+      }
+    }
+  }
+  bridge.commitChanges();
+  return true;
+}
+
 int executePlaceJigsaw(const Context &ctx, Source &src, World &world,
                        const std::string &poolId, const std::string &target,
                        int maxDepth, Pos pos) {
-  (void)target;
-  (void)maxDepth;
   const int cx = chunkCoord(pos.x);
   const int cz = chunkCoord(pos.z);
   if (!world.isChunkLoaded(cx, cz)) {
@@ -1245,44 +1973,20 @@ int executePlaceJigsaw(const Context &ctx, Source &src, World &world,
     return 1;
   }
 
-  // TODO: Wire full standalone JigsawPlacement.generateJigsaw(pool, target,
-  // maxDepth, pos, keepJigsaws=false) once standalone pool placement without a
-  // StructureDefinition is extracted from generateJigsawStructureStart.
   const worldgen::ChunkGenerator *gen = resolveChunkGenerator(ctx, world);
   const worldgen::WorldgenRegistries *regs =
       resolveWorldgenRegistries(world, gen);
-  const worldgen::StructureTemplatePool *pool =
-      regs ? regs->findTemplatePool(poolId) : nullptr;
-  const auto *templates = regs ? regs->templateCache() : nullptr;
-  if (pool && templates && !pool->elements.empty()) {
-    for (const auto &we : pool->elements) {
-      if (we.element.kind == worldgen::StructurePoolElement::Kind::Single ||
-          we.element.kind ==
-              worldgen::StructurePoolElement::Kind::LegacySingle) {
-        if (const auto *tmpl = templates->getOrLoad(we.element.location)) {
-          if (!tmpl->palettes.empty()) {
-            for (const auto &b : tmpl->palettes.front().blocks) {
-              if (b.state.is(Blocks::STRUCTURE_VOID) ||
-                  b.state.is(Blocks::STRUCTURE_BLOCK)) {
-                continue;
-              }
-              world.setBlock(
-                  Pos{pos.x + b.pos.x, pos.y + b.pos.y, pos.z + b.pos.z},
-                  b.state, 2);
-            }
-            src.success("commands.place.jigsaw.success",
-                        {std::to_string(pos.x), std::to_string(pos.y),
-                         std::to_string(pos.z)},
-                        true);
-            return 1;
-          }
-        }
-      }
-    }
+  if (!regs || !placeJigsawPoolInWorld(ctx, world, gen, *regs, poolId, target,
+                                       maxDepth, pos)) {
+    src.failure("commands.place.jigsaw.failed");
+    return 0;
   }
 
-  src.failure("commands.place.jigsaw.failed");
-  return 0;
+  src.success("commands.place.jigsaw.success",
+              {std::to_string(pos.x), std::to_string(pos.y),
+               std::to_string(pos.z)},
+              true);
+  return 1;
 }
 
 // ---------------------------------------------------------------------------

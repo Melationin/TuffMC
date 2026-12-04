@@ -2097,8 +2097,18 @@ bool placeMonsterRoom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
           safeSetMonsterRoom(
               chestPos,
               reorientChest(region, chestPos, Blocks::CHEST.defaultState()));
-          // TODO(G-3 Feature): `ProtoChunk`/`World` 尚未支持写入地牢箱子战利品表
-          // (`minecraft:chests/simple_dungeon`)。
+          if (region.getBlockState(chestPos.x, chestPos.y, chestPos.z)
+                  .is(Blocks::CHEST)) {
+            nbt::Tag chestTag = nbt::Tag::makeCompound();
+            chestTag.put("id", makeStringTag("minecraft:chest"));
+            chestTag.put("x", makeIntTag(chestPos.x));
+            chestTag.put("y", makeIntTag(chestPos.y));
+            chestTag.put("z", makeIntTag(chestPos.z));
+            chestTag.put("LootTable",
+                         makeStringTag("minecraft:chests/simple_dungeon"));
+            chestTag.put("LootTableSeed", makeLongTag(rng.nextLong()));
+            (void)region.addPendingBlockEntity(std::move(chestTag));
+          }
           break;
         }
       }

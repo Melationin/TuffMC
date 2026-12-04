@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -726,6 +727,8 @@ bool PoiStorage::addWithTickets(PoiPos pos, PoiTypeId type,
   if (!sec.add(lp, type, freeTickets))
     return false;
   refreshColumnSectionMasks(col, si);
+  if ((poiTypeMask(type) & kVillagePoiMask) != 0)
+    villageDistanceDirty_ = true;
   markColumnDirty(cx, cz, col);
   return true;
 }
@@ -746,6 +749,7 @@ bool PoiStorage::remove(PoiPos pos) {
   if (!sec || !sec->remove(localPosFor(pos, si)))
     return false;
   refreshColumnSectionMasks(*col, si);
+  villageDistanceDirty_ = true;
   markColumnDirty(cx, cz, *col);
   return true;
 }
@@ -782,8 +786,10 @@ void PoiStorage::markSectionValidEmpty(int chunkX, int chunkZ,
   const std::uint32_t secBit = std::uint32_t{1} << sectionIndex;
   if (PoiSection *sec = col->sections[sectionIndex].get()) {
     const bool changed = !sec->empty() || !sec->valid;
-    if (!sec->empty())
+    if (!sec->empty()) {
       sec->clear();
+      villageDistanceDirty_ = true;
+    }
     sec->valid = true;
     refreshColumnSectionMasks(*col, sectionIndex);
     if (changed)
@@ -824,6 +830,7 @@ void PoiStorage::reconcileSectionFromScan(
   }
   sec.valid = true;
   refreshColumnSectionMasks(col, sectionIndex);
+  villageDistanceDirty_ = true;
   if (markDirtyOnChange)
     markColumnDirty(chunkX, chunkZ, col);
 }
@@ -847,13 +854,19 @@ void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
     refreshColumnSectionMasks(col, si);
   }
   col.dirty = false;
+  villageDistanceDirty_ = true;
 }
 
 void PoiStorage::removeChunk(int chunkX, int chunkZ) {
   columns_.erase(chunkKey(chunkX, chunkZ));
+  villageDistanceDirty_ = true;
 }
 
-void PoiStorage::clear() { columns_.clear(); }
+void PoiStorage::clear() {
+  columns_.clear();
+  villageDistances_.clear();
+  villageDistanceDirty_ = true;
+}
 
 const PoiChunkColumn *PoiStorage::findColumn(int chunkX,
                                              int chunkZ) const noexcept {
@@ -926,6 +939,8 @@ bool PoiStorage::acquireTicket(PoiPos pos) {
   if (ft == 0)
     return false;
   entry.setFreeTickets(static_cast<std::uint8_t>(ft - 1u));
+  if ((poiTypeMask(entry.type()) & kVillagePoiMask) != 0)
+    villageDistanceDirty_ = true;
   markColumnDirty(pos.x >> 4, pos.z >> 4, *col);
   return true;
 }
@@ -952,6 +967,8 @@ bool PoiStorage::releaseTicket(PoiPos pos) {
   if (ft >= maxT)
     return false;
   entry.setFreeTickets(static_cast<std::uint8_t>(ft + 1u));
+  if ((poiTypeMask(entry.type()) & kVillagePoiMask) != 0)
+    villageDistanceDirty_ = true;
   markColumnDirty(pos.x >> 4, pos.z >> 4, *col);
   return true;
 }
@@ -1515,6 +1532,95 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
         });
   }
   return flushGuaranteedPrefix(std::numeric_limits<std::int64_t>::max());
+}
+
+namespace {
+
+std::int64_t packVillageSectionKey(int secX, int secY, int secZ) noexcept {
+  const std::uint64_t x = static_cast<std::uint64_t>(secX) & 0x3fffffull;
+  const std::uint64_t y = static_cast<std::uint64_t>(secY) & 0xfffffull;
+  const std::uint64_t z = static_cast<std::uint64_t>(secZ) & 0x3fffffull;
+  return static_cast<std::int64_t>((x << 42) | (z << 20) | y);
+}
+
+struct VillageBfsNode {
+  int x = 0;
+  int y = 0;
+  int z = 0;
+  std::uint8_t dist = 0;
+};
+
+} // namespace
+
+void PoiStorage::rebuildVillageDistances() const {
+  villageDistances_.clear();
+  std::deque<VillageBfsNode> queue;
+  const int minSecY = minSectionY();
+  for (const auto &[key, col] : columns_) {
+    if ((col.typeMask & kVillagePoiMask) == 0)
+      continue;
+    const int cx = static_cast<int>(static_cast<std::int32_t>(key >> 32));
+    const int cz = static_cast<int>(static_cast<std::int32_t>(key));
+    std::uint32_t secMask = col.nonEmptyMask;
+    while (secMask != 0) {
+      const int si = std::countr_zero(secMask);
+      secMask &= secMask - 1u;
+      const PoiSection *sec = col.sections[si].get();
+      if (!sec)
+        continue;
+      bool hasOccupiedVillage = false;
+      for (PackedPoiEntry entry : sec->entries) {
+        if ((poiTypeMask(entry.type()) & kVillagePoiMask) != 0 &&
+            PoiSection::matchesOccupancy(entry, PoiOccupancy::IsOccupied)) {
+          hasOccupiedVillage = true;
+          break;
+        }
+      }
+      if (!hasOccupiedVillage)
+        continue;
+      const int sy = minSecY + si;
+      const std::int64_t secKey = packVillageSectionKey(cx, sy, cz);
+      if (villageDistances_.try_emplace(secKey, std::uint8_t{0}).second) {
+        queue.push_back(VillageBfsNode{cx, sy, cz, 0});
+      }
+    }
+  }
+  while (!queue.empty()) {
+    const VillageBfsNode cur = queue.front();
+    queue.pop_front();
+    if (cur.dist >= 6)
+      continue;
+    const std::uint8_t nextDist = static_cast<std::uint8_t>(cur.dist + 1);
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dz = -1; dz <= 1; ++dz) {
+          if (dx == 0 && dy == 0 && dz == 0)
+            continue;
+          const int nx = cur.x + dx;
+          const int ny = cur.y + dy;
+          const int nz = cur.z + dz;
+          const std::int64_t nk = packVillageSectionKey(nx, ny, nz);
+          if (villageDistances_.try_emplace(nk, nextDist).second) {
+            queue.push_back(VillageBfsNode{nx, ny, nz, nextDist});
+          }
+        }
+      }
+    }
+  }
+  villageDistanceDirty_ = false;
+}
+
+int PoiStorage::sectionsToVillage(int secX, int secY, int secZ) const {
+  if (villageDistanceDirty_)
+    rebuildVillageDistances();
+  if (villageDistances_.empty())
+    return 7;
+  const auto it = villageDistances_.find(packVillageSectionKey(secX, secY, secZ));
+  return it != villageDistances_.end() ? static_cast<int>(it->second) : 7;
+}
+
+bool PoiStorage::isVillageCenter(int secX, int secY, int secZ) const {
+  return sectionsToVillage(secX, secY, secZ) == 0;
 }
 
 } // namespace tuff

@@ -44,6 +44,7 @@ enum class AttributeId : std::uint8_t {
   StepHeight,
   WaterMovementEfficiency,
   WaypointTransmitRange,
+  BlockInteractionRange,
   Count
 };
 
@@ -108,6 +109,8 @@ inline const AttributeDef &attributeDef(AttributeId id) {
            "minecraft:water_movement_efficiency", 0.0, 0.0, 1.0, true},
           {AttributeId::WaypointTransmitRange,
            "minecraft:waypoint_transmit_range", 0.0, 0.0, 60000000.0, true},
+          {AttributeId::BlockInteractionRange,
+           "minecraft:block_interaction_range", 4.5, 0.0, 64.0, true},
       }};
   return kDefs[static_cast<std::size_t>(id)];
 }

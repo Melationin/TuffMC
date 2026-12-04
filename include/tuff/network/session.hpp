@@ -168,6 +168,10 @@ struct ServerOptions {
   std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair;
   // 可注入的正版会话校验回调（默认调用 Mojang sessionserver hasJoined）。
   crypto::AuthVerifierFn authVerifier;
+  // 管理员指令 broadcast=true 反馈跨会话转发回调。
+  std::function<void(std::string_view senderName,
+                     const command::Message &message)>
+      onCommandBroadcast;
 };
 // 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
@@ -302,6 +306,9 @@ public:
   }
   const ItemStack &carriedItem() const { return carriedItem_; }
   std::function<void(std::string_view)> diagnostic;
+  std::function<void(std::string_view senderName,
+                     const command::Message &message)>
+      onCommandBroadcast;
 
 private:
   // 对应原版 ServerEntity 跟踪状态：保存 VecDeltaCodec 坐标基准、量化旋转角以及更新/传送计时器；
@@ -509,6 +516,16 @@ private:
                                  int buttonNum);
   void handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
                                 int buttonNum);
+  void registerAdminBroadcast();
+  void unregisterAdminBroadcast();
+  void closeCurrentContainer(bool notifyClient);
+  Entity *findOpenVehicle() const;
+  bool openVehicleInventory();
+  void sendVehicleInventoryContent();
+  void syncVehicleInventoryContainer();
+  void closeVehicleInventoryContainer(bool notifyClient);
+  void handleVehicleInventoryContainerClick(Reader &in);
+  void handleVehicleInventoryContainerClose(Reader &in);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
   void runCommand(std::string_view line);
@@ -620,6 +637,10 @@ private:
     bool isBeaconMenu = false;
     bool isEnderChestMenu = false;
     bool isLecternMenu = false;
+    bool isVehicleInventoryMenu = false;
+    bool isMountMenu = false;
+    int vehicleEntityId = 0;
+    int mountInventoryColumns = 0;
     int lastLecternPage = -1;
     std::array<int, 3> lastBeaconData{{-1, -1, -1}};
     std::array<ItemStack, 10> craftingSlots{};

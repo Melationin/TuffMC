@@ -13,8 +13,10 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/level/weather.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
+#include <functional>
 #include <map>
 #include <type_traits>
+#include <vector>
 
 namespace tuff {
 
@@ -414,7 +416,10 @@ public:
     lastInhabitedUpdate_ = value;
   }
   std::int64_t dayTime() const { return dayTime_.value_or(time_); }
-  void setDayTime(std::int64_t value) { dayTime_ = value; }
+  void setDayTime(std::int64_t value) {
+    dayTime_ = value;
+    syncSkyAndMoonFromTime(true);
+  }
   void clearDayTimeOverride() noexcept { dayTime_.reset(); }
   std::int64_t chunkInhabitedTime(int chunkX, int chunkZ) const noexcept;
   void setChunkInhabitedTime(int chunkX, int chunkZ,
@@ -727,14 +732,11 @@ public:
   // === S-0：运行期自然刷怪（`NaturalSpawner` / `Mob.checkDespawn`）的世界级前置状态 ===
   // 对应 `Level.getDifficulty()` / `LevelData.getDifficulty()`。
   Difficulty difficulty = Difficulty::Normal;
-  // 对应 `LevelData.getSpawnPos()`（`level.dat` 的 `SpawnX/SpawnY/SpawnZ`）。
-  // TODO: 尚未把 `level.dat` 的出生点接线到 `World`（需要 server_worlds 层传入），
-  // 当前为原版全新世界的默认值；S-4 的「出生点 24 格禁刷圈」依赖该字段被正确设置。
+  // 对应 `LevelData.getSpawnPos()`（`level.dat` 的 `SpawnX/SpawnY/SpawnZ` 或 `spawn.pos`），
+  // 由 `ServerWorldSet` 启动时通过 `setWorldSpawn` 注入；独立构造的空 `World` 默认为 `{0, 64, 0}`。
   Pos worldSpawn{0, 64, 0};
   // 对应 `Level.getSkyDarken()`（0..15）。26.1 由 `EnvironmentAttributes.SKY_LIGHT_LEVEL`
-  // 派生：`skyDarken = (int)(15 - skyLightLevel)`。本仓库尚未实现环境属性/时间/天气，
-  // 因此这里是可显式设置、可逐刻推进的运行时状态；按时间与天气自动更新属于 TODO
-  // （见 docs/spawn/mob_spawning_implementation.md）。
+  //（`Timelines.OVERWORLD_DAY`）与雨/雷天气调制共同派生；若测试通过 `setSkyDarken` 或直接写入 `skyDarken` 覆写，则保留测试覆写。
   int skyDarken = 0;
   // 对应 `NaturalSpawner.SPAWN_DISTANCE_CHUNK` / `SPAWN_DISTANCE_BLOCK` / `MIN_SPAWN_DISTANCE`。
   static constexpr int kSpawnDistanceChunk = 8;
@@ -776,11 +778,13 @@ public:
   void setBaseSkyLightLevel(float value) noexcept {
     weather_.baseSkyLightLevel =
         value < 0.0f ? 0.0f : (value > 15.0f ? 15.0f : value);
+    skyDarkenOverride_ = false;
   }
   float baseSkyLightLevel() const noexcept {
     return weather_.baseSkyLightLevel;
   }
   void updateSkyBrightness() noexcept;
+  void syncSkyAndMoonFromTime(bool updateSky = false) noexcept;
   int getHeight(HeightmapType type, int blockX, int blockZ) const;
   bool canSeeSky(Pos pos) const;
   Precipitation precipitationAt(Pos pos) const;
@@ -791,9 +795,16 @@ public:
   Pos findLightningTargetAround(Pos pos);
   void tickThunderAtChunk(int chunkX, int chunkZ);
   // 对应 26.1 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE：沼泽地表史莱姆生成概率。
-  // 原版由 moon phase 时间线调制为 MOON_BRIGHTNESS_PER_PHASE[phase] * 0.5F（0.0..0.5）。
-  // TODO(S-5): 月相/时间线（Timelines.MOON）未实现，这里保存可配置的当前值，默认满月 0.5。
+  // 由当前月相衍生：`moonBrightness() * 0.5F`（0.0..0.5），若测试显式覆写则保留。
   float surfaceSlimeSpawnChance = 0.5f;
+  void setSurfaceSlimeSpawnChance(float value) noexcept {
+    surfaceSlimeSpawnChance = value;
+    surfaceSlimeChanceOverride_ = true;
+    lastAutoSurfaceSlimeChance_ = value;
+  }
+  void clearSurfaceSlimeSpawnChanceOverride() noexcept {
+    surfaceSlimeChanceOverride_ = false;
+  }
   // S-5：CustomSpawnerSet 在原版只挂载在 minecraft:overworld（由 setDimension 维护）。
   bool customSpawnersEnabled = true;
   // 刷怪表来源（群系 spawners / spawn_costs、结构 spawn_overrides）。
@@ -867,9 +878,13 @@ public:
     skyDarken = value < 0 ? 0 : (value > 15 ? 15 : value);
     weather_.baseSkyLightLevel = 15.0f - static_cast<float>(skyDarken);
     weather_.lastUpdatedSkyDarken = skyDarken;
+    skyDarkenOverride_ = true;
   }
-  // 逐刻推进天空光衰减。原版的推进来源（时间/天气）尚未实现，
-  // 因此这里只做状态推进，供夹具与后续环境属性系统调用。
+  void clearSkyDarkenOverride() noexcept {
+    skyDarkenOverride_ = false;
+    syncSkyAndMoonFromTime(true);
+  }
+  // 逐刻推进天空光衰减（同时作为显式测试覆写使用）。
   void advanceSkyDarken(int delta) noexcept { setSkyDarken(skyDarken + delta); }
   void setWorldSpawn(Pos pos) noexcept { worldSpawn = pos; }
   const std::string &worldSpawnDimension() const noexcept {
@@ -883,6 +898,33 @@ public:
   void sendSystemMessage(int targetEntityId, const nbt::Tag &component,
                          bool overlay = false);
   void sendTitle(const TitleBroadcast &title);
+
+  struct AdminCommandBroadcast {
+    std::string senderName;
+    std::string key;
+    std::vector<std::string> args;
+  };
+  using AdminBroadcastCallback = std::function<void(
+      const AdminCommandBroadcast &broadcast, const void *sourceOwner)>;
+  void registerAdminBroadcastListener(const void *owner,
+                                      AdminBroadcastCallback cb) {
+    unregisterAdminBroadcastListener(owner);
+    if (owner && cb)
+      adminBroadcastListeners_.emplace_back(owner, std::move(cb));
+  }
+  void unregisterAdminBroadcastListener(const void *owner) {
+    std::erase_if(adminBroadcastListeners_,
+                  [owner](const auto &entry) { return entry.first == owner; });
+  }
+  void notifyAdminCommandBroadcast(const AdminCommandBroadcast &broadcast,
+                                   const void *sourceOwner) const {
+    const auto snapshot = adminBroadcastListeners_;
+    for (const auto &[owner, cb] : snapshot) {
+      (void)owner;
+      if (cb)
+        cb(broadcast, sourceOwner);
+    }
+  }
 
   Scoreboard &scoreboard();
   const Scoreboard &scoreboard() const;
@@ -1215,5 +1257,10 @@ private:
   mutable bool defaultAdvancementsSeeded_ = false;
   void ensureDefaultAdvancements() const;
   std::uint64_t nextScheduledFunctionSeq_ = 1;
+  bool skyDarkenOverride_ = false;
+  bool surfaceSlimeChanceOverride_ = false;
+  float lastAutoSurfaceSlimeChance_ = 0.5f;
+  std::vector<std::pair<const void *, AdminBroadcastCallback>>
+      adminBroadcastListeners_;
 };
 } // namespace tuff

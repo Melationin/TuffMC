@@ -94,16 +94,12 @@ bool isBrightOutside(const World &world) {
   return !world.dimension().hasFixedTime && world.skyDarken < 4;
 }
 
-// 对应 PoiManager.sectionsToVillage（DistanceTracker）的受限替代：
-// 附近 32 格（2 个区段）内存在已占用的村庄 POI 即视为村庄。
-// TODO(S-5): 接入 village DistanceTracker 后，改为真正的区段图距离。
+// 对应 PoiManager.sectionsToVillage（0..6 区段 BFS DistanceTracker）。
 bool isCloseToVillage(World &world, Pos pos, int sectionDistance) {
-  if (sectionDistance > 6)
+  if (sectionDistance < 0 || sectionDistance > 6)
     return false;
-  const int radius = sectionDistance * 16;
-  return world.pois().countInRange(
-             PoiPos{pos.x, pos.y, pos.z}, radius, kVillagePoiMask,
-             PoiOccupancy::IsOccupied) > 0;
+  return world.pois().sectionsToVillage(pos.x >> 4, pos.y >> 4, pos.z >> 4) <=
+         sectionDistance;
 }
 
 bool biomeHasTag(const World &world, const WorldgenRegistries *registries,
@@ -250,8 +246,9 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
          world.random.nextFloat() * 360.0f);
   trader->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Event);
   trader->setDespawnDelay(48000);
-  // TODO(S-5): trader.setWanderTarget(referencePos) / setHomeTo(reference, 16)
-  // 属于 AI 目标，本阶段没有寻路；这里只保存 despawn 计时。
+  trader->setHomeTo(reference, 16);
+  if (auto *wt = dynamic_cast<WanderingTrader *>(trader.get()))
+    wt->setWanderTarget(reference);
   world.addEntity(trader);
 
   for (int i = 0; i < 2; ++i) {
@@ -364,12 +361,14 @@ bool PatrolSpawner::spawnPatrolMember(World &world, Pos pos, bool leader,
   std::shared_ptr<Mob> mob = createMob(world, "minecraft:pillager");
   if (!mob)
     return false;
-  if (leader) {
-    // TODO(S-5): mob.setPatrolLeader(true) + findPatrolTarget() + Ominous Banner。
-    // 队长旗帜需要 Raid.getOminousBannerInstance 与装备持久化；本阶段不伪造。
-  }
   snapTo(*mob, static_cast<double>(pos.x) + 0.5, static_cast<double>(pos.y),
          static_cast<double>(pos.z) + 0.5, world.random.nextFloat() * 360.0f);
+  if (leader) {
+    if (auto *pm = dynamic_cast<PatrollingMonster *>(mob.get())) {
+      pm->setPatrolLeader(true);
+      pm->findPatrolTarget(world.random);
+    }
+  }
   mob->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Patrol);
   world.addEntity(mob);
   ++stats.patrolPillagers;

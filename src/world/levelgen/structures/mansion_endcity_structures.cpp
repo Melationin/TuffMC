@@ -2,6 +2,12 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
@@ -1728,6 +1734,42 @@ generateWoodlandMansionStart(const StructureDefinition &def,
 // 3. postProcess 辅助函数
 // ===========================================================================
 
+void spawnStructureMobAt(WorldGenRegion &region, const BoundingBox &chunkBounds,
+                         Pos worldPos, std::string_view mobId,
+                         RandomSource &rng, bool callFinalizeSpawn) {
+  if (!chunkBounds.isInside(worldPos.x, worldPos.y, worldPos.z) ||
+      worldPos.y < region.minY() || worldPos.y >= region.maxY()) {
+    return;
+  }
+  std::shared_ptr<Mob> mob = createMob(mobId);
+  if (!mob)
+    return;
+  mob->setPersistenceRequired();
+  mob->setHealth(mob->maxHealth());
+  mob->setPos(static_cast<double>(worldPos.x) + 0.5,
+              static_cast<double>(worldPos.y),
+              static_cast<double>(worldPos.z) + 0.5);
+  mob->yaw = 0.0f;
+  mob->pitch = 0.0f;
+  mob->oldYaw = 0.0f;
+  mob->oldPitch = 0.0f;
+  mob->setYHeadRot(0.0f);
+  if (callFinalizeSpawn) {
+    Random spawnRng(static_cast<std::uint64_t>(rng.nextLong()));
+    SpawnGroupData groupData;
+    (void)mob->finalizeSpawn(spawnRng, 1.0f, groupData,
+                             EntitySpawnReason::Structure);
+  } else {
+    mob->setSpawnReason(EntitySpawnReason::Structure);
+  }
+  mob->uuid = generateEntityUuid();
+  std::string error;
+  nbt::Tag tag = entity_codec::encodeEntityNbt(*mob, error);
+  if (tag.isCompound()) {
+    (void)region.addFreshEntity(std::move(tag), &error);
+  }
+}
+
 void placeEndCityPieceImpl(const StructurePiece &piece,
                            const StructureTemplateCache &templates,
                            const WorldgenRegistries &registries,
@@ -1763,13 +1805,25 @@ void placeEndCityPieceImpl(const StructurePiece &piece,
         } else if (metadata.rfind("Sentry", 0) == 0) {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
-          // TODO: Spawn Shulker ("minecraft:shulker") via ProtoChunk/WorldGenRegion
-          // once EntityType::SHULKER is registered.
+          spawnStructureMobAt(region, chunkBounds, worldPos,
+                              "minecraft:shulker", rng, false);
         } else if (metadata.rfind("Elytra", 0) == 0) {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
-          // TODO: Spawn ItemFrame ("minecraft:item_frame") with minecraft:elytra
-          // facing rotateDirection(Direction::South, piece.rotation) once registered.
+          if (chunkBounds.isInside(worldPos.x, worldPos.y, worldPos.z) &&
+              worldPos.y >= region.minY() && worldPos.y < region.maxY()) {
+            ItemFrame frame(
+                worldPos, rotateDirection(Direction::South, piece.rotation));
+            frame.uuid = generateEntityUuid();
+            std::string error;
+            nbt::Tag tag = entity_codec::encodeEntityNbt(frame, error);
+            if (tag.isCompound()) {
+              tag.put("Item",
+                      encodeItemStackNbt(itemStack("minecraft:elytra", 1),
+                                         true));
+              (void)region.addFreshEntity(std::move(tag), &error);
+            }
+          }
         }
       });
 }
@@ -1810,12 +1864,29 @@ void placeWoodlandMansionPieceImpl(const StructurePiece &piece,
           }
           (void)createChest(region, chunkBounds, rng, worldPos,
                             "minecraft:chests/woodland_mansion", chestState);
-        } else if (metadata == "Mage" || metadata == "Warrior" ||
-                   metadata == "Group of Allays" || metadata == "Allay") {
+        } else if (metadata == "Mage") {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
-          // TODO: Spawn Evoker ("Mage"), Vindicator ("Warrior"), or 1..3 Allays
-          // ("Group of Allays") via ProtoChunk/WorldGenRegion once registered.
+          spawnStructureMobAt(region, chunkBounds, worldPos, "minecraft:evoker",
+                              rng, true);
+        } else if (metadata == "Warrior") {
+          region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
+                               Blocks::AIR.defaultState(), 2);
+          spawnStructureMobAt(region, chunkBounds, worldPos,
+                              "minecraft:vindicator", rng, true);
+        } else if (metadata == "Group of Allays") {
+          region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
+                               Blocks::AIR.defaultState(), 2);
+          const int allayCount = rng.nextInt(3) + 1;
+          for (int i = 0; i < allayCount; ++i) {
+            spawnStructureMobAt(region, chunkBounds, worldPos,
+                                "minecraft:allay", rng, true);
+          }
+        } else if (metadata == "Allay") {
+          region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
+                               Blocks::AIR.defaultState(), 2);
+          spawnStructureMobAt(region, chunkBounds, worldPos, "minecraft:allay",
+                              rng, true);
         }
       });
 

@@ -235,6 +235,9 @@ void testContainerDistanceValidity(const ProtocolData &data) {
   opts.viewDistance = 4;
   Session session(world, data, opts);
   joinPlayer(session, data, "DistChecker");
+  session.setGameMode(0);
+  // testContainerDistanceValidity moves along z=4.5 straight past blocks placed at z=4.
+  session.playerEntity()->noPhysics = true;
 
   const int closeId = data.packet("play", "clientbound", "container_close");
 

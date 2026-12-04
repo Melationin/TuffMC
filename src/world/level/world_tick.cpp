@@ -16,6 +16,35 @@
 
 namespace tuff {
 namespace {
+
+float computeOverworldBaseSkyLightLevel(std::int64_t totalTicks) noexcept {
+  // 26.1 Timelines.OVERWORLD_DAY (period = 24000):
+  //   SKY_LIGHT_LEVEL base = 15.0F, FloatModifier.MULTIPLY keyframes:
+  //     133 -> 1.0F, 11867 -> 1.0F, 13670 -> 0.26666668F, 22330 -> 0.26666668F
+  constexpr std::int64_t kPeriod = 24000;
+  constexpr float kNightMultiplier = 0.26666668f;
+  std::int64_t t = totalTicks % kPeriod;
+  if (t < 0)
+    t += kPeriod;
+  float mult = 1.0f;
+  if (t >= 133 && t <= 11867) {
+    mult = 1.0f;
+  } else if (t > 11867 && t < 13670) {
+    const float alpha =
+        static_cast<float>(t - 11867) / static_cast<float>(13670 - 11867);
+    mult = 1.0f + (kNightMultiplier - 1.0f) * alpha;
+  } else if (t >= 13670 && t <= 22330) {
+    mult = kNightMultiplier;
+  } else {
+    const std::int64_t elapsed =
+        (t > 22330) ? (t - 22330) : (kPeriod - 22330 + t);
+    const float alpha =
+        static_cast<float>(elapsed) / static_cast<float>(kPeriod + 133 - 22330);
+    mult = kNightMultiplier + (1.0f - kNightMultiplier) * alpha;
+  }
+  return 15.0f * mult;
+}
+
 int readNibbleLight(const std::optional<std::array<std::uint8_t, 2048>> &layer,
                     Pos pos) {
   if (!layer)
@@ -526,6 +555,25 @@ void World::tickChunks() {
   }
 }
 
+void World::syncSkyAndMoonFromTime(bool updateSky) noexcept {
+  if (skyDarken != weather_.lastUpdatedSkyDarken)
+    skyDarkenOverride_ = true;
+  if (!skyDarkenOverride_ && !dimension_.hasFixedTime &&
+      dimension_.defaultClock == "minecraft:overworld") {
+    weather_.baseSkyLightLevel = computeOverworldBaseSkyLightLevel(dayTime());
+  }
+  if (updateSky)
+    updateSkyBrightness();
+
+  if (surfaceSlimeSpawnChance != lastAutoSurfaceSlimeChance_)
+    surfaceSlimeChanceOverride_ = true;
+  if (!surfaceSlimeChanceOverride_ && !dimension_.hasFixedTime &&
+      dimension_.defaultClock == "minecraft:overworld") {
+    surfaceSlimeSpawnChance = moonBrightness() * 0.5f;
+    lastAutoSurfaceSlimeChance_ = surfaceSlimeSpawnChance;
+  }
+}
+
 void World::tick(bool runsNormally) {
   const auto worldTickStart = std::chrono::steady_clock::now();
   struct TickLightGuard {
@@ -542,7 +590,7 @@ void World::tick(bool runsNormally) {
   runsNormally_ = runsNormally;
   if (runsNormally)
     advanceWeatherCycle();
-  updateSkyBrightness();
+  syncSkyAndMoonFromTime(true);
   struct HandlingTickGuard {
     bool &flag;
     bool active = false;
@@ -555,6 +603,7 @@ void World::tick(bool runsNormally) {
     ++time_;
     if (dayTime_.has_value())
       ++(*dayTime_);
+    syncSkyAndMoonFromTime(true);
     if (worldBorder_)
       worldBorder_->tick();
     if (!scheduledFunctions.empty()) {

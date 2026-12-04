@@ -10,6 +10,20 @@
 
 namespace tuff {
 
+namespace {
+
+void syncCreativeBlockRangeAttribute(AttributeMap &attributes, bool creative) {
+  auto &attr = attributes.ensure(AttributeId::BlockInteractionRange);
+  if (creative) {
+    attr.addOrUpdateTransientModifier(AttributeModifier{
+        "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
+  } else {
+    attr.removeModifier("minecraft:creative_mode_block_range");
+  }
+}
+
+} // namespace
+
 bool isBedBlock(const BlockState &state) {
   return state.block().isBed();
 }
@@ -174,6 +188,8 @@ ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
   attributes_.ensure(AttributeId::AttackDamage).setBaseValue(1.0);
   attributes_.ensure(AttributeId::AttackSpeed).setBaseValue(4.0);
   attributes_.ensure(AttributeId::MovementSpeed).setBaseValue(0.1);
+  attributes_.ensure(AttributeId::BlockInteractionRange).setBaseValue(4.5);
+  syncCreativeBlockRangeAttribute(attributes_, creative);
   setSpeed(0.1f);
   refreshDimensions();
   setPos(pos);
@@ -726,6 +742,7 @@ Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
 }
 
 void ServerPlayer::tick(World &world) {
+  syncCreativeBlockRangeAttribute(attributes_, creative);
   ++attackStrengthTicker;
   if (invulnerableTime > 0)
     --invulnerableTime;

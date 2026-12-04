@@ -251,10 +251,7 @@ void savePoiChunkToRegion(const std::filesystem::path &poiDir, int chunkX,
                           int chunkZ, int minSectionY, int sectionCount,
                           const PoiChunkColumn &column);
 
-// 按维度维护的兴趣点存储，具备按类型的区段位掩码与同心环 L2 空间查询能力。
-//
-// TODO: 村庄 DistanceTracker（用于袭击、流浪商人及猫生成的 SectionTracker 0..6 范围追踪）
-// 尚未实现。
+// 按维度维护的兴趣点存储，具备按类型的区段位掩码、同心环 L2 空间查询与村庄区段 0..6 DistanceTracker 能力。
 class PoiStorage {
 public:
   using PosFilter = std::function<bool(PoiPos)>;
@@ -361,6 +358,13 @@ public:
     return std::nullopt;
   }
 
+  // 对齐原版 PoiManager.sectionsToVillage：按 3D 26 邻域区段 BFS 计算距离最近已占用村庄 POI 区段的切比雪夫区段距离（0..6，超出返回 7）。
+  int sectionsToVillage(int secX, int secY, int secZ) const;
+  int sectionsToVillage(PoiPos pos) const {
+    return sectionsToVillage(pos.x >> 4, pos.y >> 4, pos.z >> 4);
+  }
+  bool isVillageCenter(int secX, int secY, int secZ) const;
+
   static std::uint64_t chunkKey(int chunkX, int chunkZ) noexcept {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chunkX))
             << 32) |
@@ -412,6 +416,9 @@ private:
   DirtyObserver dirtyObserver_;
   mutable std::vector<QueuedSection> scratchSections_;
   mutable std::vector<PoiMatch> scratchMatches_;
+  mutable bool villageDistanceDirty_ = true;
+  mutable FlatHashMap<std::int64_t, std::uint8_t> villageDistances_;
+  void rebuildVillageDistances() const;
 };
 
 } // namespace tuff
