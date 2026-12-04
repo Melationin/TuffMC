@@ -486,7 +486,7 @@ void testUnsupportedPaths() {
   require(createMob(world, "minecraft:text_display") == nullptr,
           "unsupported mob type must be rejected by createMob");
   nbt::Tag unknownId = nbt::Tag::makeCompound();
-  unknownId.put("id", nbt::Tag::makeString("minecraft:text_display"));
+  unknownId.put("id", nbt::Tag::makeString("minecraft:unknown_entity"));
   unknownId.put("Pos", nbt::Tag::makeList(
                            6, {nbt::Tag::makeDouble(4.0), nbt::Tag::makeDouble(64.0),
                                nbt::Tag::makeDouble(4.0)}));

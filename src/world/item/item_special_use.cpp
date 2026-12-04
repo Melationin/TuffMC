@@ -8,6 +8,7 @@
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -413,6 +414,311 @@ void tickLodestoneCompass(World &world, ItemStack &stack) {
     updated.target.reset();
     stack = withItemLodestoneTracker(std::move(stack), std::move(updated));
   }
+}
+
+// ---------------------------------------------------------------------------
+// 拴绳（LeadItem）
+// ---------------------------------------------------------------------------
+
+ItemUseResult leadUseOn(World &world, const Item &, ItemStack &,
+                        const ItemUseOnParams &params) {
+  const BlockState state = world.getBlock(params.clickedPos);
+  const bool isFence =
+      world.hasBlockTag(state, "minecraft:fences").value_or(false) ||
+      state.block().isFence();
+  if (!isFence || !params.player)
+    return {InteractionOutcome::Pass, {}, {}};
+
+  const Vec3 center{static_cast<double>(params.clickedPos.x) + 0.5,
+                    static_cast<double>(params.clickedPos.y) + 0.5,
+                    static_cast<double>(params.clickedPos.z) + 0.5};
+  const Aabb area = Aabb::ofSize(center, 32.0, 32.0, 32.0);
+  std::vector<Entity *> toAttach;
+  for (Entity *ent : world.entitiesIn(area)) {
+    if (ent && !ent->isRemoved() && ent->canBeLeashed() &&
+        ent->getLeashHolder().get() == params.player) {
+      toAttach.push_back(ent);
+    }
+  }
+  if (toAttach.empty())
+    return {InteractionOutcome::Pass, {}, {}};
+
+  const Aabb knotScan{static_cast<double>(params.clickedPos.x) - 1.0,
+                      static_cast<double>(params.clickedPos.y) - 1.0,
+                      static_cast<double>(params.clickedPos.z) - 1.0,
+                      static_cast<double>(params.clickedPos.x) + 2.0,
+                      static_cast<double>(params.clickedPos.y) + 2.0,
+                      static_cast<double>(params.clickedPos.z) + 2.0};
+  Entity *knotPtr = nullptr;
+  bool createdNew = false;
+  for (Entity *ent : world.entitiesIn(knotScan)) {
+    if (ent && !ent->isRemoved() &&
+        ent->typeName() == "minecraft:leash_knot" &&
+        ent->blockPosition() == params.clickedPos) {
+      knotPtr = ent;
+      break;
+    }
+  }
+  if (!knotPtr) {
+    auto created = createEntityById(
+        world, "minecraft:leash_knot",
+        Vec3{static_cast<double>(params.clickedPos.x) + 0.5,
+             static_cast<double>(params.clickedPos.y) + 0.375,
+             static_cast<double>(params.clickedPos.z) + 0.5});
+    if (!created)
+      return {InteractionOutcome::Pass, {}, {}};
+    knotPtr = created.get();
+    world.addEntity(std::move(created));
+    createdNew = true;
+  }
+
+  bool anyLeashed = false;
+  for (Entity *leashee : toAttach) {
+    if (leashee->canHaveALeashAttachedTo(*knotPtr)) {
+      leashee->setLeashedTo(*knotPtr, true);
+      anyLeashed = true;
+    }
+  }
+  if (anyLeashed) {
+    world.playSound("minecraft:item.lead.tied", SoundSource::Blocks,
+                    params.clickedPos, 1.0f, 1.0f);
+    world.gameEvent(GameEventId::BlockAttach, params.clickedPos,
+                    GameEventContext::of(params.player));
+    return {InteractionOutcome::Success, {}, {}};
+  }
+  if (createdNew)
+    knotPtr->discard();
+  return {InteractionOutcome::Pass, {}, {}};
+}
+
+ItemUseResult leadInteractLivingEntity(World &world, const Item &,
+                                       ItemStack &stack, ServerPlayer &player,
+                                       LivingEntity &target, bool creative) {
+  if (!target.isAlive() || !target.canBeLeashed())
+    return {InteractionOutcome::Pass, {}, {}};
+
+  if (target.getLeashHolder().get() == &player) {
+    if (creative)
+      target.removeLeash(world);
+    else
+      target.dropLeash(world);
+    world.gameEvent(GameEventId::EntityInteract, target.position,
+                    GameEventContext::of(&player));
+    world.playSound("minecraft:item.lead.untied", SoundSource::Neutral,
+                    target.position, 1.0f, 1.0f);
+    return {InteractionOutcome::Success, {}, {}};
+  }
+
+  if (stack.is(Items::LEAD)) {
+    auto curHolder = target.getLeashHolder();
+    if (dynamic_cast<const ServerPlayer *>(curHolder.get()) != nullptr)
+      return {InteractionOutcome::Pass, {}, {}};
+    if (target.canHaveALeashAttachedTo(player)) {
+      if (target.hasLeash())
+        target.dropLeash(world, true, true);
+      target.setLeashedTo(player, true);
+      world.playSound("minecraft:item.lead.tied", SoundSource::Neutral,
+                      target.position, 1.0f, 1.0f);
+      if (!creative && !stack.empty()) {
+        --stack.count;
+        if (stack.count <= 0)
+          stack = {};
+      }
+      return {InteractionOutcome::Success, {}, {}};
+    }
+  }
+  return {InteractionOutcome::Pass, {}, {}};
+}
+
+// ---------------------------------------------------------------------------
+// 末影之眼（EnderEyeItem）
+// ---------------------------------------------------------------------------
+
+ItemUseResult enderEyeUseOn(World &world, const Item &, ItemStack &stack,
+                            const ItemUseOnParams &params) {
+  const BlockState state = world.getBlock(params.clickedPos);
+  if (!state.is(Blocks::END_PORTAL_FRAME) || state.getView("eye") == "true")
+    return {InteractionOutcome::Pass, {}, {}};
+
+  bool consumed = false;
+  BlockUseContext ctx;
+  ctx.playerHorizontalFacing = params.horizontalFacing;
+  ctx.playerYaw = params.playerYaw;
+  ctx.playerPitch = params.playerPitch;
+  ctx.clickedFace = params.clickedFace;
+  ctx.hitX = params.clickLocation.x - static_cast<double>(params.clickedPos.x);
+  ctx.hitY = params.clickLocation.y - static_cast<double>(params.clickedPos.y);
+  ctx.hitZ = params.clickLocation.z - static_cast<double>(params.clickedPos.z);
+  ctx.sneaking = params.secondaryActive;
+  ctx.creative = params.creative;
+  ctx.heldItem = &stack;
+  ctx.consumeHeldItem = &consumed;
+  ctx.sourceEntity = params.player;
+
+  if (!state.block().useItemOn(world, params.clickedPos, state, ctx))
+    return {InteractionOutcome::Pass, {}, {}};
+
+  if (consumed && !params.creative && !stack.empty()) {
+    --stack.count;
+    if (stack.count <= 0)
+      stack = {};
+  }
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(params.clickedPos);
+  return result;
+}
+
+ItemUseResult enderEyeUse(World &world, const Item &, ItemStack &stack,
+                          const ItemUseParams &params) {
+  const Vec3 look = viewVectorFromAngles(params.yaw, params.pitch);
+  const BlockHitResult hit =
+      world.clipBlock(params.eyePos, params.eyePos + look * params.reach, false);
+  if (hit.hit && world.getBlock(hit.pos).is(Blocks::END_PORTAL_FRAME))
+    return {InteractionOutcome::Pass, {}, {}};
+
+  const Vec3 spawnPos =
+      params.player
+          ? Vec3{params.player->position.x,
+                 params.player->position.y +
+                     0.5 * static_cast<double>(
+                               params.player->dimensions().height),
+                 params.player->position.z}
+          : params.eyePos;
+  const Pos origin{static_cast<int>(std::floor(spawnPos.x)),
+                   static_cast<int>(std::floor(spawnPos.y)),
+                   static_cast<int>(std::floor(spawnPos.z))};
+  const std::optional<Pos> stronghold = findNearestMapStructure(
+      world, "minecraft:eye_of_ender_located", origin, 100, false);
+  const Vec3 target =
+      stronghold.has_value()
+          ? Vec3{static_cast<double>(stronghold->x) + 0.5,
+                 static_cast<double>(stronghold->y),
+                 static_cast<double>(stronghold->z) + 0.5}
+          : (spawnPos + Vec3{look.x * 32.0, 8.0, look.z * 32.0});
+
+  auto eye = createEntityById(world, "minecraft:eye_of_ender", spawnPos);
+  if (!eye)
+    return {InteractionOutcome::Consume, {}, {}};
+
+  eye->signalTo(target);
+  Vec3 horiz{target.x - spawnPos.x, 0.0, target.z - spawnPos.z};
+  if (const double hLen = horiz.length(); hLen > 1.0e-7) {
+    eye->setDeltaMovement(horiz.x / hLen * 0.25, 0.2, horiz.z / hLen * 0.25);
+  }
+  world.addEntity(std::move(eye));
+  world.gameEvent(GameEventId::ProjectileShoot, spawnPos,
+                  GameEventContext::of(params.player));
+  const float pitch = 0.33f + world.random.nextFloat() * (0.5f - 0.33f);
+  world.playSound("minecraft:entity.ender_eye.launch", SoundSource::Neutral,
+                  spawnPos, 1.0f, pitch);
+  if (!params.creative && !stack.empty()) {
+    --stack.count;
+    if (stack.count <= 0)
+      stack = {};
+  }
+  return {InteractionOutcome::Success, {}, {}};
+}
+
+// ---------------------------------------------------------------------------
+// 调试棒（DebugStickItem）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool handleDebugStickInteraction(World &world, ServerPlayer *player,
+                                 bool creativeFlag, const BlockState &state,
+                                 Pos pos, bool cycle, bool backward,
+                                 ItemStack &stack) {
+  const bool allowed = player ? (player->canUseGameMasterBlocks() && creativeFlag)
+                              : creativeFlag;
+  if (!allowed)
+    return false;
+
+  const StateDefinition &def = state.block().stateDefinition();
+  const auto &props = def.properties();
+  if (props.empty())
+    return false;
+
+  ItemComponentData comp =
+      stack.components ? *stack.components : ItemComponentData{};
+  nbt::Tag stickState = nbt::Tag::makeCompound();
+  if (auto it = comp.extraComponents.find("minecraft:debug_stick_state");
+      it != comp.extraComponents.end() && it->second.isCompound()) {
+    stickState = it->second;
+  }
+
+  std::size_t propIdx = 0;
+  bool foundSelected = false;
+  if (auto selName = nbt_util::getString(stickState, state.name())) {
+    for (std::size_t i = 0; i < props.size(); ++i) {
+      if (props[i].name() == *selName) {
+        propIdx = i;
+        foundSelected = true;
+        break;
+      }
+    }
+  }
+
+  if (cycle) {
+    const Property &prop = props[propIdx];
+    const auto &vals = prop.values();
+    if (vals.empty())
+      return false;
+    const std::string_view curVal = state.getView(prop.name());
+    std::size_t valIdx = 0;
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+      if (vals[i] == curVal) {
+        valIdx = i;
+        break;
+      }
+    }
+    const std::size_t nextValIdx =
+        backward ? ((valIdx + vals.size() - 1) % vals.size())
+                 : ((valIdx + 1) % vals.size());
+    const BlockState newState = state.with(prop.name(), vals[nextValIdx]);
+    world.setBlock(pos, newState, 18);
+    if (!foundSelected) {
+      nbt_util::putTag(stickState, state.name(), nbt_util::strTag(prop.name()));
+      comp.extraComponents["minecraft:debug_stick_state"] = std::move(stickState);
+      stack = withItemComponents(std::move(stack), std::move(comp));
+    }
+    return true;
+  }
+
+  const std::size_t nextPropIdx =
+      foundSelected
+          ? (backward ? ((propIdx + props.size() - 1) % props.size())
+                      : ((propIdx + 1) % props.size()))
+          : (backward ? (props.size() - 1) : 0);
+  nbt_util::putTag(stickState, state.name(),
+                   nbt_util::strTag(props[nextPropIdx].name()));
+  comp.extraComponents["minecraft:debug_stick_state"] = std::move(stickState);
+  stack = withItemComponents(std::move(stack), std::move(comp));
+  return true;
+}
+
+} // namespace
+
+ItemUseResult debugStickUseOn(World &world, const Item &, ItemStack &stack,
+                              const ItemUseOnParams &params) {
+  const BlockState state = world.getBlock(params.clickedPos);
+  if (!handleDebugStickInteraction(world, params.player, params.creative, state,
+                                   params.clickedPos, true,
+                                   params.secondaryActive, stack)) {
+    return {InteractionOutcome::Fail, {}, {}};
+  }
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Success;
+  result.updatedBlocks.push_back(params.clickedPos);
+  return result;
+}
+
+bool debugStickSelectProperty(World &world, ServerPlayer &player,
+                              ItemStack &stack, Pos pos, const BlockState &state,
+                              bool backward) {
+  return handleDebugStickInteraction(world, &player, player.creative, state,
+                                     pos, false, backward, stack);
 }
 
 } // namespace tuff

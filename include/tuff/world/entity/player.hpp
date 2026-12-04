@@ -175,6 +175,38 @@ public:
   float getCurrentItemAttackStrengthDelay() const noexcept;
   float getAttackStrengthScale(float adjustTicks = 0.5f) const noexcept;
   void resetAttackStrengthTicker() noexcept { attackStrengthTicker = 0; }
+  bool cannotAttackWithItem(const ItemStack &stack,
+                            int tolerance = 0) const noexcept;
+  double blockInteractionRange() const {
+    return attributeValue(AttributeId::BlockInteractionRange);
+  }
+  double entityInteractionRange() const {
+    return attributeValue(AttributeId::EntityInteractionRange);
+  }
+  float sweepingDamageRatio() const {
+    return static_cast<float>(attributeValue(AttributeId::SweepingDamageRatio));
+  }
+  float getDestroySpeed(const BlockState &state,
+                        const WorldTagBundle *tags = nullptr) const;
+  bool isWithinEntityInteractionRange(const Entity &entity,
+                                      double buffer = 0.0) const;
+  bool isWithinEntityInteractionRange(const Aabb &box,
+                                      double buffer = 0.0) const;
+  bool attack(World &world, Entity &target);
+  bool stabAttack(World &world, EquipmentSlot slot, Entity &target,
+                  float baseDamage, bool dealsDamage = true,
+                  bool dealsKnockback = true, bool dismounts = false) override;
+  bool performPiercingAttack(World &world,
+                             EquipmentSlot slot = EquipmentSlot::MainHand);
+  void postPiercingAttack(
+      World &world, EquipmentSlot slot = EquipmentSlot::MainHand) override;
+  Vec3 knownSpeed() const override;
+  bool canUseGameMasterBlocks() const noexcept {
+    return creative && permissionLevel >= 2;
+  }
+  void updatePlayerPose(World &world);
+  Pose getDesiredPose() const;
+  bool canPlayerFitWithinBlocksAndEntitiesWhen(World &world, Pose pose) const;
   bool canGlideWithChest() const;
   bool tryToStartFallFlying(World &world);
   void stopFallFlying(World &world);
@@ -211,6 +243,7 @@ public:
   }
   bool flying = false;
   bool mayBuild = true;
+  int permissionLevel = 2;
   int attackStrengthTicker = 0;
   int fallFlyTicks = 0;
   std::optional<Pos> respawnPos;
@@ -262,6 +295,8 @@ private:
   void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
   bool changingDimension_ = false;
   std::optional<Pos> raidOmenPosition_;
+  Vec3 lastClientMovement_{};
+  bool clientMovedThisTick_ = false;
 };
 
 /// 按 `world.rules.playersSleepingPercentage` 判断当前维度中已有足够数量的存活非旁观者玩家入睡且达到 `ServerPlayer::kSleepDurationTicks`（至少 1 名）。

@@ -3,23 +3,270 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <numbers>
 
 namespace tuff {
 
 namespace {
 
 void syncCreativeBlockRangeAttribute(AttributeMap &attributes, bool creative) {
-  auto &attr = attributes.ensure(AttributeId::BlockInteractionRange);
+  auto &blockAttr = attributes.ensure(AttributeId::BlockInteractionRange);
+  auto &entityAttr = attributes.ensure(AttributeId::EntityInteractionRange);
   if (creative) {
-    attr.addOrUpdateTransientModifier(AttributeModifier{
+    blockAttr.addOrUpdateTransientModifier(AttributeModifier{
         "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
+    entityAttr.addOrUpdateTransientModifier(AttributeModifier{
+        "minecraft:creative_mode_entity_range", 2.0, AttributeOp::AddValue});
   } else {
-    attr.removeModifier("minecraft:creative_mode_block_range");
+    blockAttr.removeModifier("minecraft:creative_mode_block_range");
+    entityAttr.removeModifier("minecraft:creative_mode_entity_range");
   }
+}
+
+struct ResolvedAttackRange {
+  float minReach = 0.0f;
+  float maxReach = 3.0f;
+  float minCreativeReach = 0.0f;
+  float maxCreativeReach = 5.0f;
+  float hitboxMargin = 0.0f;
+  float mobFactor = 1.0f;
+
+  float effectiveMin(const ServerPlayer &p) const noexcept {
+    return p.creative ? minCreativeReach : minReach;
+  }
+  float effectiveMax(const ServerPlayer &p) const noexcept {
+    return p.creative ? maxCreativeReach : maxReach;
+  }
+};
+
+struct ResolvedPiercingWeapon {
+  bool present = false;
+  bool dealsKnockback = true;
+  bool dismounts = false;
+  std::string sound;
+  std::string hitSound;
+};
+
+std::optional<float> readFloatField(const nbt::Tag &tag, std::string_view key) {
+  const nbt::Tag *f = nbt_util::getField(tag, key);
+  if (!f || !f->isNumeric())
+    return std::nullopt;
+  return f->isInteger() ? static_cast<float>(f->asNumber())
+                        : static_cast<float>(f->asReal());
+}
+
+std::string readSoundIdField(const nbt::Tag &tag, std::string_view key) {
+  const nbt::Tag *f = nbt_util::getField(tag, key);
+  if (!f)
+    return {};
+  if (f->isString())
+    return f->asString();
+  if (f->isCompound()) {
+    if (auto s = nbt_util::getString(*f, "sound_id"))
+      return std::string(*s);
+  }
+  return {};
+}
+
+ResolvedAttackRange resolveAttackRange(const ItemStack &weapon,
+                                       const ServerPlayer &player) {
+  if (weapon.components) {
+    if (auto it = weapon.components->extraComponents.find("minecraft:attack_range");
+        it != weapon.components->extraComponents.end() && it->second.isCompound()) {
+      ResolvedAttackRange r;
+      r.minReach = readFloatField(it->second, "min_reach").value_or(0.0f);
+      r.maxReach = readFloatField(it->second, "max_reach").value_or(3.0f);
+      r.minCreativeReach =
+          readFloatField(it->second, "min_creative_reach").value_or(0.0f);
+      r.maxCreativeReach =
+          readFloatField(it->second, "max_creative_reach").value_or(5.0f);
+      r.hitboxMargin =
+          readFloatField(it->second, "hitbox_margin").value_or(0.3f);
+      r.mobFactor = readFloatField(it->second, "mob_factor").value_or(1.0f);
+      return r;
+    }
+  }
+  if (weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Spear) {
+    return {2.0f, 4.5f, 2.0f, 6.5f, 0.125f, 0.5f};
+  }
+  const float baseReach = static_cast<float>(player.entityInteractionRange());
+  return {0.0f, baseReach, 0.0f, baseReach, 0.0f, 1.0f};
+}
+
+ResolvedPiercingWeapon resolvePiercingWeapon(const ItemStack &weapon) {
+  ResolvedPiercingWeapon p;
+  if (weapon.components) {
+    if (auto it =
+            weapon.components->extraComponents.find("minecraft:piercing_weapon");
+        it != weapon.components->extraComponents.end() && it->second.isCompound()) {
+      p.present = true;
+      p.dealsKnockback =
+          nbt_util::getBool(it->second, "deals_knockback").value_or(true);
+      p.dismounts = nbt_util::getBool(it->second, "dismounts").value_or(false);
+      p.sound = readSoundIdField(it->second, "sound");
+      p.hitSound = readSoundIdField(it->second, "hit_sound");
+      return p;
+    }
+  }
+  if (weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Spear) {
+    p.present = true;
+    p.dealsKnockback = true;
+    p.dismounts = false;
+    const bool isWood = weapon.is(Items::WOODEN_SPEAR);
+    p.sound = isWood ? "minecraft:item.spear_wood.attack"
+                     : "minecraft:item.spear.attack";
+    p.hitSound =
+        isWood ? "minecraft:item.spear_wood.hit" : "minecraft:item.spear.hit";
+  }
+  return p;
+}
+
+bool raySegmentIntersectsAabb(Vec3 from, Vec3 to, const Aabb &box,
+                              double &outT) {
+  if (box.contains(from)) {
+    outT = 0.0;
+    return true;
+  }
+  const Vec3 dir = to - from;
+  double tMin = 0.0;
+  double tMax = 1.0;
+  auto testAxis = [&](double start, double delta, double minB, double maxB) {
+    if (std::abs(delta) < 1.0e-12)
+      return start >= minB && start <= maxB;
+    double inv = 1.0 / delta;
+    double t1 = (minB - start) * inv;
+    double t2 = (maxB - start) * inv;
+    if (t1 > t2)
+      std::swap(t1, t2);
+    tMin = std::max(tMin, t1);
+    tMax = std::min(tMax, t2);
+    return tMin <= tMax;
+  };
+  if (!testAxis(from.x, dir.x, box.minX, box.maxX) ||
+      !testAxis(from.y, dir.y, box.minY, box.maxY) ||
+      !testAxis(from.z, dir.z, box.minZ, box.maxZ)) {
+    return false;
+  }
+  outT = tMin;
+  return true;
+}
+
+std::vector<Entity *> collectPiercingHits(World &world,
+                                          const ServerPlayer &attacker,
+                                          const ResolvedAttackRange &range) {
+  const Vec3 eye = attacker.eyePosition();
+  const Vec3 look = attacker.getLookAngle();
+  const double minR = static_cast<double>(range.effectiveMin(attacker));
+  const double maxR = static_cast<double>(range.effectiveMax(attacker));
+  const Vec3 kSpeed = attacker.knownSpeed();
+  const double moveComp =
+      std::max(0.0, kSpeed.x * look.x + kSpeed.y * look.y + kSpeed.z * look.z);
+  const Vec3 from = eye + look * minR;
+  Vec3 to = eye + look * (maxR + moveComp);
+  const BlockHitResult blockHit = world.clipBlock(eye, to, false);
+  if (blockHit.hit) {
+    if ((blockHit.location - eye).lengthSqr() < (to - eye).lengthSqr()) {
+      to = blockHit.location;
+      if ((to - eye).lengthSqr() < (from - eye).lengthSqr())
+        return {};
+    }
+  }
+  const double margin = static_cast<double>(range.hitboxMargin);
+  const Aabb sweepBox =
+      Aabb::ofSize(from, margin, margin, margin)
+          .expandTowards(to - from)
+          .inflate(1.0);
+  struct HitCandidate {
+    Entity *entity = nullptr;
+    double t = 0.0;
+  };
+  std::vector<HitCandidate> hits;
+  for (Entity *e : world.entitiesIn(sweepBox)) {
+    if (!e || e == &attacker || e->isRemoved() || !e->isAlive() ||
+        e->isInvulnerable() || e->isSpectator() ||
+        attacker.isPassengerOfSameVehicle(*e)) {
+      continue;
+    }
+    if (const auto *otherPlayer = dynamic_cast<const ServerPlayer *>(e)) {
+      if (!otherPlayer->canHarmPlayer(world, attacker))
+        continue;
+    }
+    const Aabb box = e->boundingBox().inflate(margin);
+    double t = 0.0;
+    if (raySegmentIntersectsAabb(from, to, box, t))
+      hits.push_back({e, t});
+  }
+  std::sort(hits.begin(), hits.end(),
+            [](const HitCandidate &a, const HitCandidate &b) {
+              return a.t < b.t;
+            });
+  std::vector<Entity *> out;
+  out.reserve(hits.size());
+  for (const auto &h : hits)
+    out.push_back(h.entity);
+  return out;
+}
+
+void applyMaceSmashEffects(World &world, ServerPlayer &attacker, Entity &victim,
+                           double smashFallDist) {
+  if (attacker.deltaMovement.y < 0.01) {
+    attacker.deltaMovement.y = 0.01;
+    attacker.hurtMarked = true;
+    ++attacker.motionRevision;
+  }
+  attacker.setIgnoreFallDamageFromCurrentImpulse(true, attacker.position);
+
+  if (victim.onGround) {
+    std::string_view sound = smashFallDist > 5.0
+                                 ? "minecraft:item.mace.smash_ground_heavy"
+                                 : "minecraft:item.mace.smash_ground";
+    world.playSound(sound, SoundSource::Players, attacker.position, 1.0f, 1.0f);
+  } else {
+    world.playSound("minecraft:item.mace.smash_air", SoundSource::Players,
+                    attacker.position, 1.0f, 1.0f);
+  }
+
+  world.levelEvent(LevelEvents::PARTICLES_SMASH_ATTACK, victim.getOnPos(world),
+                   750);
+
+  const Aabb waveBox = victim.boundingBox().inflate(3.5, 3.5, 3.5);
+  for (Entity *nearby : world.entitiesIn(waveBox)) {
+    if (!nearby || nearby == &attacker || nearby == &victim ||
+        nearby->isRemoved() || !nearby->isLiving() || !nearby->isAlive() ||
+        nearby->isSpectator() || attacker.isAlliedTo(*nearby)) {
+      continue;
+    }
+    if (const auto *as = dynamic_cast<const ArmorStand *>(nearby);
+        as && as->isMarker()) {
+      continue;
+    }
+    if (const auto *sp = dynamic_cast<const ServerPlayer *>(nearby);
+        sp && sp->creative && sp->flying) {
+      continue;
+    }
+    if (victim.distanceToSqr(*nearby) > 3.5 * 3.5)
+      continue;
+    auto *livingNearby = static_cast<LivingEntity *>(nearby);
+    const Vec3 direction = livingNearby->position - victim.position;
+    const double dirLen = direction.length();
+    const double kbResist =
+        livingNearby->attributeValue(AttributeId::KnockbackResistance);
+    const double power = (3.5 - dirLen) * 0.7 *
+                         (smashFallDist > 5.0 ? 2.0 : 1.0) * (1.0 - kbResist);
+    if (power > 0.0) {
+      const Vec3 unit =
+          (dirLen > 1.0e-7) ? (direction * (1.0 / dirLen)) : Vec3{};
+      livingNearby->push(unit.x * power, 0.7, unit.z * power);
+      livingNearby->hurtMarked = true;
+    }
+  }
+  attacker.resetFallDistance();
 }
 
 } // namespace
@@ -189,6 +436,15 @@ ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
   attributes_.ensure(AttributeId::AttackSpeed).setBaseValue(4.0);
   attributes_.ensure(AttributeId::MovementSpeed).setBaseValue(0.1);
   attributes_.ensure(AttributeId::BlockInteractionRange).setBaseValue(4.5);
+  attributes_.ensure(AttributeId::Luck).setBaseValue(0.0);
+  attributes_.ensure(AttributeId::BlockBreakSpeed).setBaseValue(1.0);
+  attributes_.ensure(AttributeId::SubmergedMiningSpeed).setBaseValue(0.2);
+  attributes_.ensure(AttributeId::SneakingSpeed).setBaseValue(0.3);
+  attributes_.ensure(AttributeId::MiningEfficiency).setBaseValue(0.0);
+  attributes_.ensure(AttributeId::SweepingDamageRatio).setBaseValue(0.0);
+  attributes_.ensure(AttributeId::EntityInteractionRange).setBaseValue(3.0);
+  attributes_.ensure(AttributeId::WaypointTransmitRange).setBaseValue(60000000.0);
+  attributes_.ensure(AttributeId::WaypointReceiveRange).setBaseValue(60000000.0);
   syncCreativeBlockRangeAttribute(attributes_, creative);
   setSpeed(0.1f);
   refreshDimensions();
@@ -399,6 +655,428 @@ float ServerPlayer::getAttackStrengthScale(float adjustTicks) const noexcept {
   return std::clamp(
       (static_cast<float>(attackStrengthTicker) + adjustTicks) / delay, 0.0f,
       1.0f);
+}
+
+bool ServerPlayer::cannotAttackWithItem(const ItemStack &stack,
+                                          int tolerance) const noexcept {
+  float minCharge = 0.0f;
+  if (stack.item() && stack.item()->behavior() == ItemBehaviorKind::Spear) {
+    minCharge = 1.0f;
+  }
+  if (stack.components) {
+    if (auto it =
+            stack.components->extraComponents.find("minecraft:minimum_attack_charge");
+        it != stack.components->extraComponents.end() && it->second.isNumeric()) {
+      minCharge = it->second.isInteger()
+                      ? static_cast<float>(it->second.asNumber())
+                      : static_cast<float>(it->second.asReal());
+    }
+  }
+  if (minCharge <= 0.0f)
+    return false;
+  const float delay = getCurrentItemAttackStrengthDelay();
+  if (delay <= 0.0f)
+    return false;
+  const float optimistic =
+      (static_cast<float>(attackStrengthTicker) + static_cast<float>(tolerance)) /
+      delay;
+  return optimistic < minCharge;
+}
+
+float ServerPlayer::getDestroySpeed(const BlockState &state,
+                                    const WorldTagBundle *tags) const {
+  float speed = getItemBySlot(EquipmentSlot::MainHand).destroySpeed(state, tags);
+  if (speed > 1.0f) {
+    speed += static_cast<float>(attributes_.getValue(AttributeId::MiningEfficiency));
+  }
+  int digAmp = -1;
+  if (const auto *haste = getEffect(MobEffectId::Haste))
+    digAmp = std::max(digAmp, haste->amplifier);
+  if (const auto *conduit = getEffect(MobEffectId::ConduitPower))
+    digAmp = std::max(digAmp, conduit->amplifier);
+  if (digAmp >= 0)
+    speed *= 1.0f + static_cast<float>(digAmp + 1) * 0.2f;
+
+  if (const auto *fatigue = getEffect(MobEffectId::MiningFatigue)) {
+    float scale = 8.1e-4f;
+    if (fatigue->amplifier == 0)
+      scale = 0.3f;
+    else if (fatigue->amplifier == 1)
+      scale = 0.09f;
+    else if (fatigue->amplifier == 2)
+      scale = 0.0027f;
+    speed *= scale;
+  }
+
+  speed *= static_cast<float>(attributes_.getValue(AttributeId::BlockBreakSpeed));
+  if (isEyeInWater()) {
+    speed *= static_cast<float>(
+        attributes_.getValue(AttributeId::SubmergedMiningSpeed));
+  }
+  if (!onGround)
+    speed /= 5.0f;
+  return speed;
+}
+
+bool ServerPlayer::isWithinEntityInteractionRange(const Entity &entity,
+                                                  double buffer) const {
+  if (entity.isRemoved())
+    return false;
+  return isWithinEntityInteractionRange(entity.boundingBox(), buffer);
+}
+
+bool ServerPlayer::isWithinEntityInteractionRange(const Aabb &box,
+                                                  double buffer) const {
+  const double maxRange = entityInteractionRange() + buffer;
+  const Vec3 eye = eyePosition();
+  const double dx = std::max({box.minX - eye.x, 0.0, eye.x - box.maxX});
+  const double dy = std::max({box.minY - eye.y, 0.0, eye.y - box.maxY});
+  const double dz = std::max({box.minZ - eye.z, 0.0, eye.z - box.maxZ});
+  return (dx * dx + dy * dy + dz * dz) < maxRange * maxRange;
+}
+
+Vec3 ServerPlayer::knownSpeed() const {
+  if (deltaMovement.lengthSqr() > 1.0e-9)
+    return deltaMovement;
+  return lastClientMovement_;
+}
+
+bool ServerPlayer::canPlayerFitWithinBlocksAndEntitiesWhen(World &world,
+                                                           Pose p) const {
+  return world.noCollision(
+      this, getDimensions(p).makeBoundingBox(position).deflate(1.0e-7));
+}
+
+Pose ServerPlayer::getDesiredPose() const {
+  if (isSleeping())
+    return Pose::Sleeping;
+  if (isSwimming())
+    return Pose::Swimming;
+  if (isFallFlying())
+    return Pose::FallFlying;
+  if (isAutoSpinAttack())
+    return Pose::SpinAttack;
+  return (isShiftKeyDown() && !flying) ? Pose::Crouching : Pose::Standing;
+}
+
+void ServerPlayer::updatePlayerPose(World &world) {
+  if (!isAlive())
+    return;
+  if (canPlayerFitWithinBlocksAndEntitiesWhen(world, Pose::Swimming)) {
+    const Pose desired = getDesiredPose();
+    Pose actual = Pose::Standing;
+    if (isSpectator() || isPassenger() ||
+        canPlayerFitWithinBlocksAndEntitiesWhen(world, desired)) {
+      actual = desired;
+    } else if (canPlayerFitWithinBlocksAndEntitiesWhen(world, Pose::Crouching)) {
+      actual = Pose::Crouching;
+    } else {
+      actual = Pose::Swimming;
+    }
+    if (pose() != actual) {
+      setPose(actual);
+      refreshDimensions(world);
+    }
+  }
+}
+
+bool ServerPlayer::stabAttack(World &world, EquipmentSlot slot, Entity &target,
+                              float baseDamage, bool dealsDamage,
+                              bool dealsKnockback, bool dismounts) {
+  if (target.isRemoved() || !target.isAlive() || target.isInvulnerable() ||
+      target.isSpectator() || isPassengerOfSameVehicle(target)) {
+    return false;
+  }
+  if (const auto *otherPlayer = dynamic_cast<const ServerPlayer *>(&target)) {
+    if (!otherPlayer->canHarmPlayer(world, *this))
+      return false;
+  }
+
+  ItemStack weaponItem = getItemBySlot(slot);
+  DamageSource damageSource =
+      DamageSource::fromKind(DamageKind::PlayerAttack, this, this);
+  damageSource.isCreativePlayer = creative;
+  float magicBoost = EnchantmentHelper::modifyDamage(weaponItem, target,
+                                                     damageSource, baseDamage) -
+                     baseDamage;
+  if (!isUsingItem() || usedItemHand() != slot) {
+    const float scale = getAttackStrengthScale(0.5f);
+    magicBoost *= scale;
+    baseDamage *= (0.2f + scale * scale * 0.8f);
+  }
+
+  const float totalDamage = dealsDamage ? (baseDamage + magicBoost) : 0.0f;
+  const bool wasHurt =
+      dealsDamage && target.hurtServer(world, damageSource, totalDamage);
+  if (dealsKnockback) {
+    const double kb =
+        0.4 + static_cast<double>(
+                  EnchantmentHelper::modifyKnockback(weaponItem, 0.0f));
+    const double radYaw =
+        static_cast<double>(yaw) * (std::numbers::pi / 180.0);
+    const double sinYaw = std::sin(radYaw);
+    const double cosYaw = -std::cos(radYaw);
+    if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
+      livingTarget->knockback(world, kb, sinYaw, cosYaw);
+    } else {
+      target.push(-sinYaw * kb, 0.1, -cosYaw * kb);
+    }
+    setDeltaMovement(deltaMovement.x * 0.6, deltaMovement.y,
+                     deltaMovement.z * 0.6);
+    setSprinting(false);
+  }
+
+  bool dismounted = false;
+  if (dismounts && target.isPassenger()) {
+    dismounted = true;
+    target.stopRiding();
+  }
+
+  if (!wasHurt && !dealsKnockback && !dismounted)
+    return false;
+
+  if (weaponItem.item() && weaponItem.item()->weaponDamagePerAttack() > 0 &&
+      !creative) {
+    const bool broken = weaponItem.hurtAndBreak(
+        weaponItem.item()->weaponDamagePerAttack(), false, &world.random);
+    setItemSlot(slot, weaponItem);
+    if (broken)
+      broadcastBreakEvent(world, slot);
+  }
+  foodData.addExhaustion(0.1f);
+  return true;
+}
+
+void ServerPlayer::postPiercingAttack(World &world, EquipmentSlot slot) {
+  ItemStack weapon = getItemBySlot(slot);
+  const int lungeLvl = weapon.enchantmentLevel("minecraft:lunge");
+  if (lungeLvl <= 0)
+    return;
+  if (isPassenger() || isFallFlying() || isInWater() || isInWater(world))
+    return;
+  if (!creative && foodData.foodLevel < 7)
+    return;
+
+  if (!creative) {
+    foodData.addExhaustion(4.0f * static_cast<float>(lungeLvl));
+    if (weapon.isDamageableItem()) {
+      const bool broken = weapon.hurtAndBreak(1, false, &world.random);
+      setItemSlot(slot, weapon);
+      if (broken)
+        broadcastBreakEvent(world, slot);
+    }
+  }
+
+  const Vec3 look = getLookAngle();
+  const double mag = 0.458 * static_cast<double>(lungeLvl);
+  addDeltaMovement({look.x * mag, 0.0, look.z * mag});
+  hurtMarked = true;
+  ++motionRevision;
+  applyPostImpulseGraceTime(10);
+
+  std::string_view soundId = "minecraft:item.spear.lunge_1";
+  if (lungeLvl >= 3)
+    soundId = "minecraft:item.spear.lunge_3";
+  else if (lungeLvl == 2)
+    soundId = "minecraft:item.spear.lunge_2";
+  world.playSound(soundId, SoundSource::Players, position, 1.0f, 1.0f);
+}
+
+bool ServerPlayer::performPiercingAttack(World &world, EquipmentSlot slot) {
+  if (isSpectator() || !isAlive() || isRemoved())
+    return false;
+  const ItemStack weapon = getItemBySlot(slot);
+  const ResolvedPiercingWeapon piercing = resolvePiercingWeapon(weapon);
+  if (!piercing.present)
+    return false;
+  if (cannotAttackWithItem(weapon, 5) || isItemOnCooldown(weapon))
+    return false;
+
+  const ResolvedAttackRange range = resolveAttackRange(weapon, *this);
+  float baseDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  if (weapon.item())
+    baseDamage += weapon.item()->attackDamageBonus();
+
+  const std::vector<Entity *> hits = collectPiercingHits(world, *this, range);
+  bool hitSomething = false;
+  for (Entity *target : hits) {
+    hitSomething |= stabAttack(world, slot, *target, baseDamage, true,
+                               piercing.dealsKnockback, piercing.dismounts);
+  }
+  resetAttackStrengthTicker();
+  postPiercingAttack(world, slot);
+  if (hitSomething && !piercing.hitSound.empty()) {
+    world.playSound(piercing.hitSound, SoundSource::Players, position, 1.0f,
+                    1.0f);
+  }
+  if (!piercing.sound.empty()) {
+    world.playSound(piercing.sound, SoundSource::Players, position, 1.0f, 1.0f);
+  }
+  return true;
+}
+
+bool ServerPlayer::attack(World &world, Entity &target) {
+  if (isSpectator() || !isAlive() || isRemoved() || target.isRemoved() ||
+      !target.isAlive() || target.isSpectator() ||
+      isPassengerOfSameVehicle(target)) {
+    return false;
+  }
+  if (const auto *otherPlayer = dynamic_cast<const ServerPlayer *>(&target)) {
+    if (!otherPlayer->canHarmPlayer(world, *this))
+      return false;
+  }
+
+  ItemStack weapon = getItemBySlot(EquipmentSlot::MainHand);
+  const ResolvedPiercingWeapon piercing = resolvePiercingWeapon(weapon);
+  const ResolvedAttackRange range = resolveAttackRange(weapon, *this);
+
+  if (piercing.present) {
+    const double maxR = static_cast<double>(range.effectiveMax(*this)) + 1.0;
+    const Vec3 eye = eyePosition();
+    const Aabb &box = target.boundingBox();
+    const double dx = std::max({box.minX - eye.x, 0.0, eye.x - box.maxX});
+    const double dy = std::max({box.minY - eye.y, 0.0, eye.y - box.maxY});
+    const double dz = std::max({box.minZ - eye.z, 0.0, eye.z - box.maxZ});
+    if (dx * dx + dy * dy + dz * dz > maxR * maxR)
+      return false;
+
+    const std::vector<Entity *> lineHits =
+        collectPiercingHits(world, *this, range);
+    if (!lineHits.empty() &&
+        std::find(lineHits.begin(), lineHits.end(), &target) != lineHits.end()) {
+      return performPiercingAttack(world, EquipmentSlot::MainHand);
+    }
+    float rawDamage =
+        static_cast<float>(attributeValue(AttributeId::AttackDamage));
+    if (weapon.item())
+      rawDamage += weapon.item()->attackDamageBonus();
+    const bool hit = stabAttack(world, EquipmentSlot::MainHand, target,
+                                rawDamage, true, piercing.dealsKnockback,
+                                piercing.dismounts);
+    resetAttackStrengthTicker();
+    postPiercingAttack(world, EquipmentSlot::MainHand);
+    return hit;
+  }
+
+  if (!isWithinEntityInteractionRange(target, 1.0))
+    return false;
+
+  DamageSource source =
+      DamageSource::fromKind(DamageKind::PlayerAttack, this, this);
+  source.isCreativePlayer = creative;
+
+  float rawDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  if (weapon.item())
+    rawDamage += weapon.item()->attackDamageBonus();
+  const float attackStrengthScale = getAttackStrengthScale(0.5f);
+  const float magicBoost =
+      attackStrengthScale *
+      (EnchantmentHelper::modifyDamage(weapon, target, source, rawDamage) -
+       rawDamage);
+  const float baseScaleFactor =
+      0.2f + attackStrengthScale * attackStrengthScale * 0.8f;
+  float baseDamage = rawDamage * baseScaleFactor;
+  resetAttackStrengthTicker();
+
+  if (baseDamage <= 0.0f && magicBoost <= 0.0f)
+    return false;
+
+  const bool fullStrengthAttack = attackStrengthScale > 0.9f;
+  const bool knockbackAttack = isSprinting() && fullStrengthAttack;
+
+  const bool isMace =
+      weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Mace;
+  const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
+  const double smashFallDist = fallDistance;
+  if (isMaceSmash) {
+    double smashBonus = 0.0;
+    if (smashFallDist <= 3.0) {
+      smashBonus = 4.0 * smashFallDist;
+    } else if (smashFallDist <= 8.0) {
+      smashBonus = 12.0 + 2.0 * (smashFallDist - 3.0);
+    } else {
+      smashBonus = 22.0 + (smashFallDist - 8.0);
+    }
+    smashBonus += static_cast<double>(EnchantmentHelper::modifyFallBasedDamage(
+        weapon, target, source, smashFallDist, 0.0f));
+    baseDamage += static_cast<float>(smashBonus);
+  }
+
+  const bool criticalAttack =
+      fullStrengthAttack && fallDistance > 0.0 && !onGround &&
+      !onClimbable(world) && !isInWater(world) &&
+      !hasEffect(MobEffectId::Blindness) && !isPassenger() &&
+      target.isLiving() && !isSprinting();
+  if (criticalAttack)
+    baseDamage *= 1.5f;
+
+  const float totalDamage = baseDamage + magicBoost;
+  const bool sweepAttack =
+      fullStrengthAttack && !criticalAttack && !knockbackAttack && onGround &&
+      weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Sword;
+
+  const bool wasHurt = target.hurtServer(world, source, totalDamage);
+  if (wasHurt) {
+    const double radYaw =
+        static_cast<double>(yaw) * (std::numbers::pi / 180.0);
+    const double sinYaw = std::sin(radYaw);
+    const double cosYaw = -std::cos(radYaw);
+    const float kb = EnchantmentHelper::modifyKnockback(weapon, 0.0f) * 0.5f +
+                     (knockbackAttack ? 0.5f : 0.0f);
+    if (kb > 0.0f) {
+      if (auto *living = dynamic_cast<LivingEntity *>(&target)) {
+        living->knockback(world, static_cast<double>(kb), sinYaw, cosYaw);
+      } else {
+        target.push(-sinYaw * static_cast<double>(kb), 0.1,
+                    -cosYaw * static_cast<double>(kb));
+      }
+      setSprinting(false);
+    }
+
+    if (isMaceSmash) {
+      applyMaceSmashEffects(world, *this, target, smashFallDist);
+    }
+
+    if (sweepAttack) {
+      const float ratio = std::max(
+          sweepingDamageRatio(),
+          EnchantmentHelper::getSweepingDamageRatio(weapon));
+      const float sweepDamage =
+          (1.0f + ratio * baseDamage) * attackStrengthScale;
+      const auto nearby =
+          world.entitiesIn(target.boundingBox().inflate(1.0, 0.25, 1.0));
+      for (Entity *other : nearby) {
+        if (!other || other == this || other == &target || !other->isLiving() ||
+            !other->isAlive() || other->isSpectator() || isAlliedTo(*other) ||
+            other->isPassengerOfSameVehicle(*this) ||
+            (other->position - position).lengthSqr() >= 9.0) {
+          continue;
+        }
+        if (const auto *as = dynamic_cast<const ArmorStand *>(other);
+            as && as->isMarker()) {
+          continue;
+        }
+        if (other->hurtServer(world, source, sweepDamage)) {
+          auto *livingOther = static_cast<LivingEntity *>(other);
+          livingOther->knockback(world, 0.4, sinYaw, cosYaw);
+        }
+      }
+    }
+
+    if (criticalAttack && world.observers().entityAnimateObserver)
+      world.observers().entityAnimateObserver(target.id, 4);
+    foodData.addExhaustion(0.1f);
+  }
+
+  if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
+      !creative) {
+    const bool broken = weapon.hurtAndBreak(
+        weapon.item()->weaponDamagePerAttack(), false, &world.random);
+    setItemSlot(EquipmentSlot::MainHand, std::move(weapon));
+    if (broken)
+      broadcastBreakEvent(world, EquipmentSlot::MainHand);
+  }
+  return wasHurt;
 }
 
 bool ServerPlayer::canGlideWithChest() const {
@@ -689,6 +1367,8 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   setPos(pos);
   world.synchronizeEntityAfterMove(*this, prev);
   const Vec3 clientDelta = pos - prev;
+  lastClientMovement_ = clientDelta;
+  clientMovedThisTick_ = true;
   checkSupportingBlock(world, onGroundNow, clientDelta);
   if (isSprinting() && onGroundNow && horizDist > 0.0 && !creative &&
       !spectator && !flying) {
@@ -713,16 +1393,7 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
       resetFallDistance();
     }
   }
-  if (isFallFlying()) {
-    setPose(Pose::FallFlying);
-    refreshDimensions(world);
-  } else if (isShiftKeyDown() && !isSleeping()) {
-    setPose(Pose::Crouching);
-    refreshDimensions(world);
-  } else if (!isSleeping()) {
-    setPose(Pose::Standing);
-    refreshDimensions(world);
-  }
+  updatePlayerPose(world);
   if (!isRemoved()) {
     const MovementEmission emission = getMovementEmission();
     if (emission.emitsAnything()) {
@@ -847,6 +1518,11 @@ void ServerPlayer::tick(World &world) {
   if (!isSpectator() && world.runsNormally())
     pushEntities(world);
   touchNearbyEntities(world);
+  if (isAlive())
+    updatePlayerPose(world);
+  if (!clientMovedThisTick_)
+    lastClientMovement_ = {};
+  clientMovedThisTick_ = false;
 }
 
 bool allPlayersSleptThroughNight(const World &world) {

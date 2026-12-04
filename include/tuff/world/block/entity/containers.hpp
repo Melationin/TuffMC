@@ -41,8 +41,8 @@ struct ContainerBlockEntity : BlockEntity {
   bool isLocked() const noexcept {
     return lockKey.has_value() && !lockKey->isEnd();
   }
-  bool canUnlock(const ItemStack &held) const {
-    return canUnlockContainer(lockKey, held);
+  bool canUnlock(const ItemStack &held, bool isSpectator = false) const {
+    return isSpectator || canUnlockContainer(lockKey, held);
   }
 
   void setLootTable(std::optional<std::string> id, std::int64_t seed = 0);

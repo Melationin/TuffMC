@@ -856,3 +856,30 @@
   - `tuff_core` 头文件防火墙校验：`include/tuff/core|world|commands` 与 `src/core|world|commands` 除 `tuff_net` 专属的 `item_wire_codec.hpp` 外零 `#include "tuff/network/..."`。
   - `cmake --build build -j12` 全部 527 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**161 / 161 全部通过**（`30.76 s`，新增 `batch4_server_persist`、`batch4_net_chat_auth`、`batch4_item_wire_components`、`batch4_client_sync_packets` 4 套回归测试）。
 - **明确没做**：未针对真实 26.1 Java 客户端/服务端执行在线联机差分测试；聊天密码学签名链验签、客户端皮肤签名校验与实时 Mojang 会话服务器联调仍以源码对照与本地单测为准，不声称与原版服务端完全等价。
+
+---
+
+### 2026-12-05 — 批次 5 补齐 12 实体类型、11 实体化生物/6 薄 AI、26.1 重锤/长矛/拴绳、进度/统计/配方书与发射器/规则/命令（165/165 CTest）
+
+- **范围与源码依据（对照只读 Java 26.1 源码，排除实验性特性）**：
+  - **5A — 12 个缺失非玩家实体、11 个实体化生物与 6 项 AI 增强**：
+    - 新增 `display_entities.{hpp,cpp}` 并补全 `hanging.{hpp,cpp}`、`projectile.{hpp,cpp}`、`minecart.{hpp,cpp}` 与 `entity_codec_general.cpp` 工厂及 NBT 编解码，落地全部 12 个剩余非玩家 26.1 实体：`block_display`、`item_display`、`text_display`、`interaction`、`marker`、`mannequin`、`ominous_item_spawner`、`painting`（51 变种）、`leash_knot`、`eye_of_ender`、`llama_spit`、`spawner_minecart`。
+    - 在 `mob.cpp`（`mobClassFactoryIndex()`）接入原本退化为空基类的 11 种生物实体类及持久化：`horse`、`donkey`、`camel`、`llama`、`trader_llama`、`zombie_horse`（`equine.*`）、`panda`、`polar_bear`、`turtle`（`wave2_animals.*`）、`axolotl`（`aquatic_mobs.*`）、`nautilus`（`tadpole_and_nautilus.*`）。
+    - 升级 6 种薄 AI：`Drowned`（三叉戟远程 + 水中寻路）、`Dolphin`（生鳕鱼 + 海豚的恩惠 + 湿度干燥）、`Fox`（信任 UUID + 睡/坐/拾食）、`Goat`（冲撞击退/撞硬方块掉角/挤奶）、`Armadillo`（蜷缩减伤/定时掉鳞甲/刷子互动）、`Frog`（伸舌吞食小史莱姆/小岩浆怪产对应蛙明灯）。
+  - **5B — 26.1 重锤/长矛/拴绳物理、9 项缺失属性与物品交互**：
+    - `attributes.hpp` / `living_entity.cpp` / `player.cpp` 补全 9 项缺失 26.1 `Attributes`（`block_break_speed`、`camera_distance`、`entity_interaction_range`、`mining_efficiency`、`spawn_reinforcements`、`submerged_mining_speed`、`sweeping_damage_ratio`、`tempt_range`、`waypoint_receive_range`）及 `ServerPlayer::updatePlayerPose()`（`Pose::Swimming` / 爬行）。
+    - 实现 `Mace` 下落猛击公式（4/2/1 + `density`）、`breach` 护甲穿透、3.5 格范围击退波、坠落清零反弹与 `LevelEvent 2013`、`wind_burst` 附魔（1..3 级），并修复主目标近战调用 `EnchantmentHelper::doPostAttackEffects`。
+    - 实现 26.1 `Spear` 7 档材质充能/冲刺（`kinetic_weapon`）、`performPiercingAttack`/`stabAttack`（`piercing_weapon`）与 `lunge` 冲刺附魔，并在 `session_world_interaction.cpp` 接入协议 775 `player_action` `action == 7`（`STAB`）。
+    - 实现 `Entity::LeashData` + `"leash"` NBT + `tickLeash` 弹性拉扯/断裂掉落 + `ItemBehaviorKind::Lead` 拴生物与转移至 `leash_knot`，并补齐 `EyeOfEnder`、`DebugStick`、`SuspiciousStew` 与 `OminousBottle` 32 tick 饮用。
+  - **5C — 进度、统计、配方书核心与协议 775 编解码**：
+    - 在 `tuff_core` 新增 `advancement_system.{hpp,cpp}`（20 种 `CriteriaTriggers`、内置核心进度树、数据包 JSON 加载与 `advancements/<uuid>.json` 原子持久化）、`stats_counter.{hpp,cpp}`（全部 9 大 `StatCategory` + 77 项 `CUSTOM_STAT` 与 `stats/<uuid>.json` 持久化）、`recipe_book.{hpp,cpp}`（`ServerRecipeBook`、`KnowledgeBook` 解锁与 playerdata `recipeBook` NBT）。
+    - 在 `tuff_protocol`（严守防火墙）新增 `progression_sync.{hpp,cpp}` 编解码 `update_advancements`、`award_stats`、`recipe_book_add/remove/settings` 及对应服务端解包器。
+  - **5D — 发射器补全、`LockCode` 容器锁、20 条 GameRule 与剩余非调试命令**：
+    - `containers.cpp` 补全 17 色潜影盒放置、滞留药水、烟花火箭、蜜脾打蜡、刷子刷犰狳、萤石充能重生锚、凋灵骷髅头召唤、水瓶浇泥巴、剪刀/玻璃瓶采蜂箱、剪拴绳、箱子装马、雕刻南瓜召唤铜傀儡、穿戴 `Body`/`Saddle` 护甲、水下骨粉与 `1000/1001/1002/1004/1018/2000` `LevelEvent`。
+    - `ContainerBlockEntity::canUnlock` 落盘 `"lock"` NBT 并在 `session_world_interaction.cpp` 接入容器开箱校验。
+    - `world_game_rules.hpp` / `storage.cpp` / `world_commands.cpp` 新增 15 条缺失非实验 GameRule 并暴露 5 条隐藏规则（含 `max_block_modifications` 与 `max_command_forks` 实际限流及旧名别名兼容）。
+    - 新增 `/random`、`/return`（函数短路）、`/rotate`、`/fillbiome`、`/spectate`、`/swing`、`/stopwatch`、`/setidletimeout`、`/recipe`，补齐 `/execute` `on`/`summon`/`positioned over`/`if|unless biome|items|stopwatch` 与 `/data modify ... string` 子串源。
+- **构建、防火墙与全量回归结果**：
+  - 同步更新 3 处以 `text_display`/`marker` 充当“未建模实体”的旧断言（`tests/entity_codec_tests.cpp`、`tests/command_tests.cpp`、`tests/mob_spawning_tests.cpp`）为 `minecraft:unknown_entity`。
+  - `tuff_core` 头文件防火墙校验零违规；`cmake --build build -j12` 全部 542 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**165 / 165 全部通过**（`41.25 s`，新增 `batch5_entities_mobs`、`batch5_weapons_leash`、`batch5_adv_stats_recipebook`、`batch5_dispenser_cmds_rules` 4 套回归测试）。
+- **明确没做**：未针对真实 26.1 Java 服务端/客户端执行在线联机差分；`ServerStatsCounter`/`PlayerAdvancements`/`ServerRecipeBook` 与 `Session` / `PlayerDataStorage` 逐事件实时推送接线仍留作后续集成项，不声称与原版服务端完全等价。

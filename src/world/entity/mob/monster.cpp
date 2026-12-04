@@ -4,9 +4,13 @@
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace tuff {
@@ -434,10 +438,162 @@ void Creeper::explodeCreeper(World &world) {
   discard();
 }
 
+namespace {
+
+class DrownedTridentAttackGoal final : public RangedAttackGoal {
+public:
+  explicit DrownedTridentAttackGoal(Drowned &drowned)
+      : RangedAttackGoal(drowned, drowned, 1.0, 40, 10.0f), drowned_(drowned) {}
+
+  bool canUse(World &world) override {
+    return RangedAttackGoal::canUse(world) &&
+           drowned_.getItemBySlot(EquipmentSlot::MainHand).is(Items::TRIDENT);
+  }
+
+  void start(World &world) override {
+    RangedAttackGoal::start(world);
+    drowned_.setAggressive(true);
+  }
+
+  void stop(World &world) override {
+    RangedAttackGoal::stop(world);
+    drowned_.setAggressive(false);
+  }
+
+private:
+  Drowned &drowned_;
+};
+
+class DrownedAttackGoal final : public MeleeAttackGoal {
+public:
+  explicit DrownedAttackGoal(Drowned &drowned)
+      : MeleeAttackGoal(drowned, 1.0, false), drowned_(drowned) {}
+
+  bool canUse(World &world) override {
+    return MeleeAttackGoal::canUse(world) &&
+           drowned_.okTarget(world, drowned_.getTarget().get()) &&
+           !drowned_.getItemBySlot(EquipmentSlot::MainHand).is(Items::TRIDENT);
+  }
+
+  bool canContinueToUse(World &world) override {
+    return MeleeAttackGoal::canContinueToUse(world) &&
+           drowned_.okTarget(world, drowned_.getTarget().get());
+  }
+
+private:
+  Drowned &drowned_;
+};
+
+} // namespace
+
 Drowned::Drowned(std::string_view typeId) : Zombie(typeId) {}
 
 bool Drowned::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
+}
+
+std::unique_ptr<PathNavigation> Drowned::createNavigation() {
+  return std::make_unique<WaterBoundPathNavigation>(*this, false);
+}
+
+bool Drowned::okTarget(const World &world, const LivingEntity *target) const {
+  if (!target)
+    return false;
+  return world.skyDarken >= 4 || target->isInWater();
+}
+
+bool Drowned::wantsToSwim() const {
+  auto target = getTarget();
+  return target != nullptr && target->isInWater();
+}
+
+void Drowned::updateSwimming() {
+  setSwimming(isEffectiveAi() && isUnderWater() && wantsToSwim());
+}
+
+void Drowned::aiStep(World &world) {
+  Zombie::aiStep(world);
+  updateSwimming();
+}
+
+void Drowned::travel(World &world, Vec3 input) {
+  if (isEffectiveAi() && isUnderWater() && wantsToSwim()) {
+    moveRelative(0.01f, input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.9;
+  } else {
+    Zombie::travel(world, input);
+  }
+}
+
+void Drowned::performRangedAttack(World &world, LivingEntity &target, float) {
+  ItemStack mainHand = getItemBySlot(EquipmentSlot::MainHand);
+  ItemStack tridentItem =
+      mainHand.is(Items::TRIDENT) ? mainHand : ItemStack(Items::TRIDENT, 1);
+  auto trident = std::make_shared<ThrownTrident>();
+  trident->setOwner(this);
+  trident->setFiredFromWeapon(tridentItem);
+  trident->setPos(position.x, position.y + eyeHeight() - 0.1, position.z);
+  trident->oldPosition = trident->position;
+  const double xd = target.position.x - position.x;
+  const double yd =
+      (target.position.y + target.dimensions().height / 3.0) -
+      trident->position.y;
+  const double zd = target.position.z - position.z;
+  const double dist = std::sqrt(xd * xd + zd * zd);
+  const float inaccuracy =
+      std::max(0.0f, 14.0f - static_cast<float>(world.difficulty) * 4.0f);
+  trident->shoot(world, xd, yd + dist * 0.2, zd, 1.6f, inaccuracy);
+  world.addEntity(std::move(trident));
+  world.playSound("minecraft:entity.drowned.shoot", SoundSource::Hostile,
+                  position, 1.0f,
+                  1.0f / (world.random.nextFloat() * 0.4f + 0.8f));
+}
+
+SpawnGroupData Drowned::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                      EntitySpawnReason reason) {
+  SpawnGroupData result = Zombie::finalizeSpawn(world, groupData, reason);
+  if (getItemBySlot(EquipmentSlot::MainHand).empty() &&
+      world.random.nextFloat() > 0.9f) {
+    const int roll = world.random.nextInt(16);
+    if (roll < 10) {
+      setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::TRIDENT, 1));
+    } else {
+      setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::FISHING_ROD, 1));
+    }
+  }
+  return result;
+}
+
+void Drowned::registerGoals() {
+  goalSelector().addGoal(2, std::make_unique<DrownedTridentAttackGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<DrownedAttackGoal>(*this));
+  goalSelector().addGoal(7, std::make_unique<RandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      2, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
+             false, [this](const LivingEntity &e, World &w) {
+               return okTarget(w, &e);
+             }));
+  targetSelector().addGoal(
+      3, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &e, World &) {
+               return e.typeName() == "minecraft:villager" ||
+                      e.typeName() == "minecraft:wandering_trader" ||
+                      e.typeName() == "minecraft:iron_golem" ||
+                      e.typeName() == "minecraft:axolotl";
+             }));
+  targetSelector().addGoal(
+      5, std::make_unique<NearestAttackableTargetGoal>(
+             *this, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
+             false, [](const LivingEntity &e, World &) {
+               const auto *mob = dynamic_cast<const Mob *>(&e);
+               return e.typeName() == "minecraft:turtle" && mob != nullptr &&
+                      mob->isBaby() && !e.isInWater();
+             }));
 }
 
 // ===========================================================================

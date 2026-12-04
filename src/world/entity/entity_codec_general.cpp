@@ -184,6 +184,30 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
         bool) -> std::shared_ptr<Entity> {
        return std::make_shared<ArmorStand>(world, pos);
      }},
+    {"minecraft:block_display", &makePosLessEntity<BlockDisplayEntity>},
+    {"minecraft:item_display", &makePosLessEntity<ItemDisplayEntity>},
+    {"minecraft:text_display", &makePosLessEntity<TextDisplayEntity>},
+    {"minecraft:interaction", &makePosLessEntity<InteractionEntity>},
+    {"minecraft:marker", &makePosLessEntity<MarkerEntity>},
+    {"minecraft:mannequin", &makePosLessEntity<MannequinEntity>},
+    {"minecraft:ominous_item_spawner",
+     &makePosLessEntity<OminousItemSpawnerEntity>},
+    {"minecraft:painting",
+     [](World &, std::string_view, Vec3 pos, bool) -> std::shared_ptr<Entity> {
+       return std::make_shared<PaintingEntity>(floorBlockPos(pos),
+                                               Direction::South);
+     }},
+    {"minecraft:leash_knot",
+     [](World &, std::string_view, Vec3 pos, bool) -> std::shared_ptr<Entity> {
+       return std::make_shared<LeashFenceKnotEntity>(floorBlockPos(pos));
+     }},
+    {"minecraft:eye_of_ender", &makePosLessEntity<EyeOfEnderEntity>},
+    {"minecraft:llama_spit", &makePosLessEntity<LlamaSpitEntity>},
+    {"minecraft:spawner_minecart",
+     [](World &world, std::string_view, Vec3 pos,
+        bool) -> std::shared_ptr<Entity> {
+       return std::make_shared<MinecartSpawnerEntity>(world, pos);
+     }},
 });
 
 const phmap::flat_hash_map<std::string_view, EntityFactoryFn> &

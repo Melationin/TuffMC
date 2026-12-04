@@ -25,6 +25,12 @@ void registerPlaySoundCommand(Dispatcher &);
 void registerSetWorldSpawnCommand(Dispatcher &);
 void registerDefaultGameModeCommand(Dispatcher &);
 void registerHelpCommand(Dispatcher &);
+void registerFillBiomeCommand(Dispatcher &);
+void registerRandomCommand(Dispatcher &);
+void registerReturnCommand(Dispatcher &);
+void registerStopwatchCommand(Dispatcher &);
+void registerSetIdleTimeoutCommand(Dispatcher &);
+void registerRecipeCommand(Dispatcher &);
 
 // Entity, inventory, messaging, and /execute commands
 // (src/commands/builtin/entity_and_execute_commands.cpp)
@@ -36,6 +42,9 @@ void registerClearCommand(Dispatcher &);
 void registerExperienceCommand(Dispatcher &);
 void registerTagCommand(Dispatcher &);
 void registerRideCommand(Dispatcher &);
+void registerRotateCommand(Dispatcher &);
+void registerSpectateCommand(Dispatcher &);
+void registerSwingCommand(Dispatcher &);
 void registerSayCommand(Dispatcher &);
 void registerListCommand(Dispatcher &);
 void registerExecuteCommand(Dispatcher &);

@@ -2,8 +2,10 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/string_reader.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/dimension.hpp"
@@ -13,6 +15,7 @@
 #include "tuff/world/level/tickets.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/loot/random_sequences.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -31,6 +35,15 @@ namespace tuff::command {
 namespace {
 
 constexpr int kMaxBlockModifications = 32768;
+
+int resolveMaxBlockModifications(const Context &ctx,
+                                 const World *world) noexcept {
+  const int raw = ctx.gameRules
+                      ? ctx.gameRules->maxBlockModifications
+                      : (world ? world->rules.maxBlockModifications
+                               : kMaxBlockModifications);
+  return std::max(1, raw);
+}
 constexpr int kMaxForceLoadChunks = 256;
 constexpr int kMaxHorizontalCoord = 30000000;
 constexpr int kMaxSpawnableY = 20000000;
@@ -271,10 +284,10 @@ int executeFill(const Context &ctx, Source &source, Pos fromPos, Pos toPos,
   const std::int64_t area = static_cast<std::int64_t>(maxX - minX + 1) *
                             static_cast<std::int64_t>(maxY - minY + 1) *
                             static_cast<std::int64_t>(maxZ - minZ + 1);
-  if (area > kMaxBlockModifications) {
+  const int maxModifications = resolveMaxBlockModifications(ctx, world);
+  if (area > maxModifications) {
     source.failure("commands.fill.toobig",
-                   {std::to_string(kMaxBlockModifications),
-                    std::to_string(area)});
+                   {std::to_string(maxModifications), std::to_string(area)});
     return 0;
   }
 
@@ -455,10 +468,10 @@ int executeClone(const Context &ctx, Source &source, const CommandContext &cmd,
   const std::int64_t area = static_cast<std::int64_t>(spanX) *
                             static_cast<std::int64_t>(spanY) *
                             static_cast<std::int64_t>(spanZ);
-  if (area > kMaxBlockModifications) {
+  const int maxModifications = resolveMaxBlockModifications(ctx, toWorld);
+  if (area > maxModifications) {
     source.failure("commands.clone.toobig",
-                   {std::to_string(kMaxBlockModifications),
-                    std::to_string(area)});
+                   {std::to_string(maxModifications), std::to_string(area)});
     return 0;
   }
 
@@ -1636,10 +1649,643 @@ void registerHelpCommand(Dispatcher &dispatcher) {
                         return 0;
                       }
                       for (const std::string &line : lines) {
-                        src.success("/" + prefix + " " + line, {}, false);
+                      src.success("/" + prefix + " " + line, {}, false);
+                    }
+                    return static_cast<int>(lines.size());
+                  })));
+}
+
+namespace {
+
+std::string normalizeResourceName(std::string_view raw) {
+  if (raw.find(':') != std::string_view::npos)
+    return std::string(raw);
+  return std::string("minecraft:") + std::string(raw);
+}
+
+StopwatchStore &resolveStopwatchStore(const Context &ctx) {
+  if (ctx.stopwatches)
+    return *ctx.stopwatches;
+  static StopwatchStore fallbackStore;
+  return fallbackStore;
+}
+
+int executeFillBiomeImpl(const Context &ctx, Source &src, Pos rawFrom, Pos rawTo,
+                         std::string_view biomeRaw,
+                         std::optional<std::string_view> filterRaw) {
+  World *world = resolveWorld(ctx, src);
+  if (!world) {
+    src.failure("commands.fillbiome.failed");
+    return 0;
+  }
+  auto quantize = [](int v) noexcept { return (v >> 2) << 2; };
+  const int fx = quantize(rawFrom.x);
+  const int fy = quantize(rawFrom.y);
+  const int fz = quantize(rawFrom.z);
+  const int tx = quantize(rawTo.x);
+  const int ty = quantize(rawTo.y);
+  const int tz = quantize(rawTo.z);
+
+  const int bMinX = std::min(fx, tx);
+  const int bMinY = std::min(fy, ty);
+  const int bMinZ = std::min(fz, tz);
+  const int bMaxX = std::max(fx, tx);
+  const int bMaxY = std::max(fy, ty);
+  const int bMaxZ = std::max(fz, tz);
+
+  const std::int64_t volume = static_cast<std::int64_t>(bMaxX - bMinX + 1) *
+                              static_cast<std::int64_t>(bMaxY - bMinY + 1) *
+                              static_cast<std::int64_t>(bMaxZ - bMinZ + 1);
+  const int limit = resolveMaxBlockModifications(ctx, world);
+  if (volume > limit) {
+    src.failure("commands.fillbiome.toobig",
+                {std::to_string(limit), std::to_string(volume)});
+    return 0;
+  }
+
+  const int minCx = bMinX >> 4;
+  const int maxCx = bMaxX >> 4;
+  const int minCz = bMinZ >> 4;
+  const int maxCz = bMaxZ >> 4;
+  for (int cz = minCz; cz <= maxCz; ++cz) {
+    for (int cx = minCx; cx <= maxCx; ++cx) {
+      if (!world->isChunkLoaded(cx, cz)) {
+        src.failure("argument.pos.unloaded");
+        return 0;
+      }
+    }
+  }
+
+  const std::string targetBiome = normalizeResourceName(biomeRaw);
+  bool filterIsTag = false;
+  std::string filterId;
+  if (filterRaw.has_value()) {
+    if (filterRaw->starts_with('#')) {
+      filterIsTag = true;
+      filterId = normalizeResourceName(filterRaw->substr(1));
+    } else {
+      filterId = normalizeResourceName(*filterRaw);
+    }
+  }
+  auto matchesFilter = [&](std::string_view curBiome) -> bool {
+    if (!filterRaw.has_value())
+      return true;
+    if (filterIsTag)
+      return world->hasBiomeTag(curBiome, filterId).value_or(false);
+    return curBiome == filterId;
+  };
+
+  const int qMinX = bMinX >> 2;
+  const int qMaxX = bMaxX >> 2;
+  const int qMinY = std::max(bMinY >> 2, world->minY() >> 2);
+  const int qMaxY = std::min(bMaxY >> 2, (world->maxY() - 1) >> 2);
+  const int qMinZ = bMinZ >> 2;
+  const int qMaxZ = bMaxZ >> 2;
+
+  const int minSy = qMinY >> 2;
+  const int maxSy = qMaxY >> 2;
+  int changedCount = 0;
+
+  for (int cz = minCz; cz <= maxCz; ++cz) {
+    for (int cx = minCx; cx <= maxCx; ++cx) {
+      for (int sy = minSy; sy <= maxSy; ++sy) {
+        std::array<std::string, 64> cells;
+        bool sectionModified = false;
+        for (int ly = 0; ly < 4; ++ly) {
+          const int qy = sy * 4 + ly;
+          for (int lz = 0; lz < 4; ++lz) {
+            const int qz = cz * 4 + lz;
+            for (int lx = 0; lx < 4; ++lx) {
+              const int qx = cx * 4 + lx;
+              const std::size_t idx = BiomePaletteContainer::index(lx, ly, lz);
+              std::string cur(world->getNoiseBiome(qx, qy, qz));
+              if (qx >= qMinX && qx <= qMaxX && qy >= qMinY && qy <= qMaxY &&
+                  qz >= qMinZ && qz <= qMaxZ && matchesFilter(cur)) {
+                ++changedCount;
+                if (cur != targetBiome) {
+                  cur = targetBiome;
+                  sectionModified = true;
+                }
+              }
+              cells[idx] = std::move(cur);
+            }
+          }
+        }
+        if (sectionModified) {
+          auto newSec = std::make_shared<SectionBiomes>();
+          BiomePaletteContainer container(newSec, "minecraft:plains");
+          for (int ly = 0; ly < 4; ++ly) {
+            for (int lz = 0; lz < 4; ++lz) {
+              for (int lx = 0; lx < 4; ++lx) {
+                container.set(
+                    lx, ly, lz,
+                    cells[BiomePaletteContainer::index(lx, ly, lz)]);
+              }
+            }
+          }
+          world->setSectionBiomes(cx, sy, cz, std::move(newSec));
+        }
+      }
+    }
+  }
+
+  src.success("commands.fillbiome.success.count",
+              {std::to_string(changedCount), std::to_string(bMinX),
+               std::to_string(bMinY), std::to_string(bMinZ),
+               std::to_string(bMaxX), std::to_string(bMaxY),
+               std::to_string(bMaxZ)},
+              true);
+  return changedCount;
+}
+
+int executeRandomSample(const Context &ctx, Source &src,
+                        const NumberRange &range,
+                        std::optional<std::string_view> seqRaw, bool announce) {
+  World *world = resolveWorld(ctx, src);
+  if (!world) {
+    src.failure("commands.random.error.range_too_small");
+    return 0;
+  }
+  const int minVal = range.min.has_value()
+                         ? static_cast<int>(std::floor(*range.min))
+                         : std::numeric_limits<int>::min();
+  const int maxVal = range.max.has_value()
+                         ? static_cast<int>(std::floor(*range.max))
+                         : std::numeric_limits<int>::max();
+  const std::int64_t span =
+      static_cast<std::int64_t>(maxVal) - static_cast<std::int64_t>(minVal);
+  if (span <= 0) {
+    src.failure("commands.random.error.range_too_small");
+    return 0;
+  }
+  if (span >= 2147483647LL) {
+    src.failure("commands.random.error.range_too_large");
+    return 0;
+  }
+  const int bound = static_cast<int>(span + 1);
+  int value = minVal;
+  if (seqRaw.has_value()) {
+    const std::string seqId = normalizeResourceName(*seqRaw);
+    auto seq = world->randomSequences().get(seqId, world->randomSequenceSeed());
+    value = static_cast<int>(static_cast<std::int64_t>(minVal) +
+                             seq.nextInt(bound));
+  } else {
+    value = static_cast<int>(static_cast<std::int64_t>(minVal) +
+                             world->random.nextInt(bound));
+  }
+  if (announce) {
+    const std::string rollKey = "commands.random.roll";
+    src.success(rollKey,
+                {src.name, std::to_string(value), std::to_string(minVal),
+                 std::to_string(maxVal)},
+                false);
+    if (ctx.broadcastChat) {
+      ctx.broadcastChat("<" + src.name + "> rolled " + std::to_string(value) +
+                        " (from " + std::to_string(minVal) + " to " +
+                        std::to_string(maxVal) + ")");
+    }
+  } else {
+    src.success("commands.random.sample.success", {std::to_string(value)},
+                false);
+  }
+  return value;
+}
+
+} // namespace
+
+void registerFillBiomeCommand(Dispatcher &dispatcher) {
+  std::vector<std::string> biomeSuggestions;
+  for (std::string_view b : vanillaBiomeNames())
+    biomeSuggestions.emplace_back(b);
+
+  dispatcher.registerCommand(
+      literal("fillbiome")
+          .requiresPermission(2)
+          .then(
+              argument("from", Node::ArgumentKind::BlockPos)
+                  .then(
+                      argument("to", Node::ArgumentKind::BlockPos)
+                          .then(
+                              argument("biome", Node::ArgumentKind::Resource)
+                                  .registry("minecraft:worldgen/biome")
+                                  .suggests(biomeSuggestions)
+                                  .executes([](const Context &ctx, Source &src,
+                                               const CommandContext &cmd) {
+                                    return executeFillBiomeImpl(
+                                        ctx, src,
+                                        cmd.getCoords("from")
+                                            .resolveBlockPos(src),
+                                        cmd.getCoords("to").resolveBlockPos(
+                                            src),
+                                        cmd.getString("biome"), std::nullopt);
+                                  })
+                                  .then(literal("replace").then(
+                                      argument(
+                                          "filter",
+                                          Node::ArgumentKind::ResourceOrTag)
+                                          .registry("minecraft:worldgen/biome")
+                                          .executes([](const Context &ctx,
+                                                       Source &src,
+                                                       const CommandContext &cmd) {
+                                            return executeFillBiomeImpl(
+                                                ctx, src,
+                                                cmd.getCoords("from")
+                                                    .resolveBlockPos(src),
+                                                cmd.getCoords("to")
+                                                    .resolveBlockPos(src),
+                                                cmd.getString("biome"),
+                                                cmd.getString("filter"));
+                                          })))))));
+}
+
+void registerRandomCommand(Dispatcher &dispatcher) {
+  auto suggestSeqs = [](const Context *ctx, const Source &src,
+                        const CommandContext &) -> std::vector<std::string> {
+    World *w = src.world ? src.world : (ctx ? ctx->world : nullptr);
+    if (!w)
+      return {};
+    std::vector<std::string> out;
+    w->randomSequences().forAllSequences(
+        [&](std::string_view key, const RandomSequence &) {
+          out.emplace_back(key);
+        });
+    return out;
+  };
+
+  auto drawTree = [&](const char *litName, bool announce) {
+    return literal(litName).then(
+        argument("range", Node::ArgumentKind::IntRange)
+            .executes([announce](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) {
+              return executeRandomSample(ctx, src, cmd.getRange("range"),
+                                         std::nullopt, announce);
+            })
+            .then(argument("sequence", Node::ArgumentKind::Identifier)
+                      .requiresPermission(2)
+                      .suggests(suggestSeqs)
+                      .executes([announce](const Context &ctx, Source &src,
+                                           const CommandContext &cmd) {
+                        return executeRandomSample(
+                            ctx, src, cmd.getRange("range"),
+                            cmd.getString("sequence"), announce);
+                      })));
+  };
+
+  auto resetAllExec = [](const Context &ctx, Source &src,
+                         std::optional<std::int32_t> seed, bool includeWorldSeed,
+                         bool includeSeqId) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return 0;
+    if (seed.has_value())
+      w->randomSequences().setSeedDefaults(*seed, includeWorldSeed, includeSeqId);
+    const int count = w->randomSequences().clear();
+    src.success("commands.random.reset.all.success", {std::to_string(count)},
+                false);
+    return count;
+  };
+
+  auto resetOneExec = [](const Context &ctx, Source &src,
+                         std::string_view rawSeq,
+                         std::optional<std::int32_t> seed, bool includeWorldSeed,
+                         bool includeSeqId) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return 0;
+    const std::string seqId = normalizeResourceName(rawSeq);
+    if (seed.has_value()) {
+      w->randomSequences().reset(seqId, w->randomSequenceSeed(), *seed,
+                                 includeWorldSeed, includeSeqId);
+    } else {
+      w->randomSequences().reset(seqId, w->randomSequenceSeed());
+    }
+    src.success("commands.random.reset.success", {seqId}, false);
+    return 1;
+  };
+
+  dispatcher.registerCommand(
+      literal("random")
+          .then(drawTree("value", false))
+          .then(drawTree("roll", true))
+          .then(
+              literal("reset")
+                  .requiresPermission(2)
+                  .then(
+                      literal("*")
+                          .executes([resetAllExec](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &) {
+                            return resetAllExec(ctx, src, std::nullopt, true,
+                                                true);
+                          })
+                          .then(
+                              argument("seed", Node::ArgumentKind::Integer)
+                                  .executes([resetAllExec](
+                                                const Context &ctx, Source &src,
+                                                const CommandContext &cmd) {
+                                    return resetAllExec(
+                                        ctx, src, cmd.getInt("seed"), true,
+                                        true);
+                                  })
+                                  .then(
+                                      argument("includeWorldSeed",
+                                               Node::ArgumentKind::Bool)
+                                          .executes([resetAllExec](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext &
+                                                            cmd) {
+                                            return resetAllExec(
+                                                ctx, src, cmd.getInt("seed"),
+                                                cmd.getBool("includeWorldSeed"),
+                                                true);
+                                          })
+                                          .then(
+                                              argument("includeSequenceId",
+                                                       Node::ArgumentKind::Bool)
+                                                  .executes([resetAllExec](
+                                                                const Context &
+                                                                    ctx,
+                                                                Source &src,
+                                                                const CommandContext &
+                                                                    cmd) {
+                                                    return resetAllExec(
+                                                        ctx, src,
+                                                        cmd.getInt("seed"),
+                                                        cmd.getBool(
+                                                            "includeWorldSeed"),
+                                                        cmd.getBool(
+                                                            "includeSequenceI"
+                                                            "d"));
+                                                  })))))
+                  .then(
+                      argument("sequence", Node::ArgumentKind::Identifier)
+                          .suggests(suggestSeqs)
+                          .executes([resetOneExec](const Context &ctx,
+                                                   Source &src,
+                                                   const CommandContext &cmd) {
+                            return resetOneExec(
+                                ctx, src, cmd.getString("sequence"),
+                                std::nullopt, true, true);
+                          })
+                          .then(
+                              argument("seed", Node::ArgumentKind::Integer)
+                                  .executes([resetOneExec](
+                                                const Context &ctx, Source &src,
+                                                const CommandContext &cmd) {
+                                    return resetOneExec(
+                                        ctx, src, cmd.getString("sequence"),
+                                        cmd.getInt("seed"), true, true);
+                                  })
+                                  .then(
+                                      argument("includeWorldSeed",
+                                               Node::ArgumentKind::Bool)
+                                          .executes([resetOneExec](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext &
+                                                            cmd) {
+                                            return resetOneExec(
+                                                ctx, src,
+                                                cmd.getString("sequence"),
+                                                cmd.getInt("seed"),
+                                                cmd.getBool("includeWorldSeed"),
+                                                true);
+                                          })
+                                          .then(
+                                              argument("includeSequenceId",
+                                                       Node::ArgumentKind::Bool)
+                                                  .executes([resetOneExec](
+                                                                const Context &
+                                                                    ctx,
+                                                                Source &src,
+                                                                const CommandContext &
+                                                                    cmd) {
+                                                    return resetOneExec(
+                                                        ctx, src,
+                                                        cmd.getString(
+                                                            "sequence"),
+                                                        cmd.getInt("seed"),
+                                                        cmd.getBool(
+                                                            "includeWorldSeed"),
+                                                        cmd.getBool(
+                                                            "includeSequenceI"
+                                                            "d"));
+                                                  })))))));
+}
+
+void registerReturnCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("return")
+          .requiresPermission(2)
+          .then(argument("value", Node::ArgumentKind::Integer)
+                    .executes([](const Context &, Source &src,
+                                 const CommandContext &cmd) -> int {
+                      const int val = cmd.getInt("value");
+                      if (src.returnFrame) {
+                        src.returnFrame->returned = true;
+                        src.returnFrame->success = true;
+                        src.returnFrame->value = val;
                       }
-                      return static_cast<int>(lines.size());
+                      return val;
+                    }))
+          .then(literal("fail").executes([](const Context &, Source &src,
+                                            const CommandContext &) -> int {
+            src.hadFailure = true;
+            if (src.returnFrame) {
+              src.returnFrame->returned = true;
+              src.returnFrame->success = false;
+              src.returnFrame->value = 0;
+            }
+            return 0;
+          }))
+          .then(literal("run").redirect(
+              dispatcher.root(),
+              [](const Context &, const Source &src,
+                 const CommandContext &) -> std::vector<Source> {
+                Source child = src;
+                auto outerCb = src.resultCallback;
+                auto frame = src.returnFrame;
+                child.resultCallback = [outerCb, frame](bool ok, int res) {
+                  if (frame) {
+                    frame->returned = true;
+                    frame->success = ok;
+                    frame->value = res;
+                  }
+                  if (outerCb)
+                    outerCb(ok, res);
+                };
+                return {std::move(child)};
+              })));
+}
+
+void registerStopwatchCommand(Dispatcher &dispatcher) {
+  auto suggestIds = [](const Context *ctx, const Source &,
+                       const CommandContext &) -> std::vector<std::string> {
+    if (!ctx || !ctx->stopwatches)
+      return {};
+    std::vector<std::string> out;
+    out.reserve(ctx->stopwatches->entries.size());
+    for (const auto &[k, _] : ctx->stopwatches->entries)
+      out.push_back(k);
+    return out;
+  };
+
+  auto queryFn = [](const Context &ctx, Source &src, std::string_view rawId,
+                    double scale) -> int {
+    StopwatchStore &store = resolveStopwatchStore(ctx);
+    const std::string id = normalizeResourceName(rawId);
+    const StopwatchEntry *entry = store.get(id);
+    if (!entry) {
+      src.failure("commands.stopwatch.does_not_exist", {id});
+      return 0;
+    }
+    const double elapsedSec = entry->elapsedSeconds(store.nowMs());
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", elapsedSec);
+    src.success("commands.stopwatch.query", {id, std::string(buf)}, true);
+    return static_cast<int>(elapsedSec * scale);
+  };
+
+  dispatcher.registerCommand(
+      literal("stopwatch")
+          .requiresPermission(2)
+          .then(literal("create").then(
+              argument("id", Node::ArgumentKind::Identifier)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    StopwatchStore &store = resolveStopwatchStore(ctx);
+                    const std::string id =
+                        normalizeResourceName(cmd.getString("id"));
+                    if (!store.create(id)) {
+                      src.failure("commands.stopwatch.already_exists", {id});
+                      return 0;
+                    }
+                    src.success("commands.stopwatch.create.success", {id}, true);
+                    return 1;
+                  })))
+          .then(literal("query").then(
+              argument("id", Node::ArgumentKind::Identifier)
+                  .suggests(suggestIds)
+                  .executes([queryFn](const Context &ctx, Source &src,
+                                      const CommandContext &cmd) {
+                    return queryFn(ctx, src, cmd.getString("id"), 1.0);
+                  })
+                  .then(argument("scale", Node::ArgumentKind::Double)
+                            .executes([queryFn](const Context &ctx, Source &src,
+                                                const CommandContext &cmd) {
+                              return queryFn(ctx, src, cmd.getString("id"),
+                                             cmd.getDouble("scale"));
+                            }))))
+          .then(literal("restart").then(
+              argument("id", Node::ArgumentKind::Identifier)
+                  .suggests(suggestIds)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    StopwatchStore &store = resolveStopwatchStore(ctx);
+                    const std::string id =
+                        normalizeResourceName(cmd.getString("id"));
+                    if (!store.restart(id)) {
+                      src.failure("commands.stopwatch.does_not_exist", {id});
+                      return 0;
+                    }
+                    src.success("commands.stopwatch.restart.success", {id},
+                                true);
+                    return 1;
+                  })))
+          .then(literal("remove").then(
+              argument("id", Node::ArgumentKind::Identifier)
+                  .suggests(suggestIds)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cmd) {
+                    StopwatchStore &store = resolveStopwatchStore(ctx);
+                    const std::string id =
+                        normalizeResourceName(cmd.getString("id"));
+                    if (!store.remove(id)) {
+                      src.failure("commands.stopwatch.does_not_exist", {id});
+                      return 0;
+                    }
+                    src.success("commands.stopwatch.remove.success", {id}, true);
+                    return 1;
+                  }))));
+}
+
+void registerSetIdleTimeoutCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("setidletimeout")
+          .requiresPermission(3)
+          .then(argument("minutes", Node::ArgumentKind::Integer)
+                    .min(0)
+                    .executes([](const Context &ctx, Source &src,
+                                 const CommandContext &cmd) -> int {
+                      const int minutes = cmd.getInt("minutes");
+                      if (ctx.setPlayerIdleTimeout)
+                        ctx.setPlayerIdleTimeout(minutes);
+                      if (minutes > 0) {
+                        src.success("commands.setidletimeout.success",
+                                    {std::to_string(minutes)}, true);
+                      } else {
+                        src.success("commands.setidletimeout.success.disabled",
+                                    {}, true);
+                      }
+                      return minutes;
                     })));
+}
+
+void registerRecipeCommand(Dispatcher &dispatcher) {
+  auto runRecipe = [](const Context &ctx, Source &src,
+                      const CommandContext &cmd, std::string_view recipeKey,
+                      bool give) -> int {
+    auto players = cmd.getSelector("targets").findPlayers(ctx, src);
+    if (players.empty()) {
+      src.failure("argument.entity.notfound.player");
+      return 0;
+    }
+    int total = 0;
+    if (ctx.modifyRecipes) {
+      const std::string normalized =
+          recipeKey == "*" ? std::string("*") : normalizeResourceName(recipeKey);
+      for (ServerPlayer *p : players)
+        total += ctx.modifyRecipes(*p, normalized, give);
+    }
+    if (total == 0) {
+      src.failure(give ? "commands.recipe.give.failed"
+                       : "commands.recipe.take.failed");
+      return 0;
+    }
+    const std::string countStr = std::to_string(total);
+    if (players.size() == 1) {
+      src.success(give ? "commands.recipe.give.success.single"
+                       : "commands.recipe.take.success.single",
+                  {countStr, players.front()->username}, true);
+    } else {
+      src.success(give ? "commands.recipe.give.success.multiple"
+                       : "commands.recipe.take.success.multiple",
+                  {countStr, std::to_string(players.size())}, true);
+    }
+    return total;
+  };
+
+  auto makeTargets = [&](bool give) {
+    return argument("targets", Node::ArgumentKind::Players)
+        .then(argument("recipe", Node::ArgumentKind::ResourceKey)
+                  .registry("minecraft:recipe")
+                  .executes([runRecipe, give](const Context &ctx, Source &src,
+                                              const CommandContext &cmd) {
+                    return runRecipe(ctx, src, cmd, cmd.getString("recipe"),
+                                     give);
+                  }))
+        .then(literal("*").executes([runRecipe, give](
+                                        const Context &ctx, Source &src,
+                                        const CommandContext &cmd) {
+          return runRecipe(ctx, src, cmd, "*", give);
+        }));
+  };
+
+  dispatcher.registerCommand(literal("recipe")
+                                   .requiresPermission(2)
+                                   .then(literal("give").then(makeTargets(true)))
+                                   .then(literal("take").then(makeTargets(false))));
 }
 
 } // namespace tuff::command

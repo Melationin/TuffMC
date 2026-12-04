@@ -397,6 +397,34 @@ void doPostAttackEffects(World &world, LivingEntity &victim,
       victim.addEffect(
           MobEffectInstance{MobEffectId::Slowness, ticks, 3}, attacker);
     }
+
+    // 26.1 Wind Burst (Enchantments.java:984-1017): triggers on direct melee smash (fallDistance >= 1.5, not flying).
+    const int windBurstLvl = weapon.enchantmentLevel("minecraft:wind_burst");
+    const bool attackerFlying = [&]() {
+      if (attacker->isFallFlying())
+        return true;
+      if (const auto *sp = dynamic_cast<const ServerPlayer *>(attacker))
+        return sp->flying;
+      return false;
+    }();
+    if (windBurstLvl > 0 && !attackerFlying && attacker->fallDistance >= 1.5) {
+      float knockbackMult = 1.2f;
+      if (windBurstLvl == 2)
+        knockbackMult = 1.75f;
+      else if (windBurstLvl == 3)
+        knockbackMult = 2.2f;
+      else if (windBurstLvl > 3)
+        knockbackMult = 1.5f + 0.35f * static_cast<float>(windBurstLvl - 1);
+      if (attacker->deltaMovement.y < 0.01)
+        attacker->deltaMovement.y = 0.01;
+      world.explodeTriggerBlock(nullptr, attacker->position, 3.5f,
+                                knockbackMult);
+      attacker->setIgnoreFallDamageFromCurrentImpulse(true, attacker->position);
+      attacker->hurtMarked = true;
+      ++attacker->motionRevision;
+      world.playSound("minecraft:entity.wind_charge.wind_burst",
+                      SoundSource::Players, attacker->position, 1.0f, 1.0f);
+    }
   }
 }
 
@@ -624,10 +652,16 @@ bool hasAnyEnchantments(const ItemStack &stack) {
 void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {
   const int respirationLvl =
       getEnchantmentLevel(entity, "minecraft:respiration");
+  const int aquaAffinityLvl =
+      getEnchantmentLevel(entity, "minecraft:aqua_affinity");
   const int depthStriderLvl =
       getEnchantmentLevel(entity, "minecraft:depth_strider");
   const int swiftSneakLvl =
       getEnchantmentLevel(entity, "minecraft:swift_sneak");
+  const ItemStack &mainHand = entity.getItemBySlot(EquipmentSlot::MainHand);
+  const int efficiencyLvl = mainHand.enchantmentLevel("minecraft:efficiency");
+  const int sweepingEdgeLvl =
+      mainHand.enchantmentLevel("minecraft:sweeping_edge");
 
   // Highest armor piece levels for Fire Protection burn-time & Blast Protection knockback resistance.
   int maxFireProt = 0;
@@ -660,6 +694,25 @@ void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {
       attrs, AttributeId::ExplosionKnockbackResistance,
       "minecraft:enchantment.blast_protection",
       0.15 * static_cast<double>(maxBlastProt), AttributeOp::AddValue);
+  setOrEraseAttrModifier(
+      attrs, AttributeId::SubmergedMiningSpeed,
+      "minecraft:enchantment.aqua_affinity",
+      4.0 * static_cast<double>(aquaAffinityLvl),
+      AttributeOp::AddMultipliedTotal);
+  setOrEraseAttrModifier(
+      attrs, AttributeId::MiningEfficiency, "minecraft:enchantment.efficiency",
+      efficiencyLvl > 0
+          ? static_cast<double>(efficiencyLvl * efficiencyLvl + 1)
+          : 0.0,
+      AttributeOp::AddValue);
+  setOrEraseAttrModifier(
+      attrs, AttributeId::SweepingDamageRatio,
+      "minecraft:enchantment.sweeping_edge",
+      sweepingEdgeLvl > 0
+          ? static_cast<double>(sweepingEdgeLvl) /
+                static_cast<double>(sweepingEdgeLvl + 1)
+          : 0.0,
+      AttributeOp::AddValue);
 }
 
 void runLocationChangedEffects(World &world, LivingEntity &entity,

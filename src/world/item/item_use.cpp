@@ -25,6 +25,26 @@
 #include <numbers>
 
 namespace tuff {
+
+ItemUseResult spearUse(World &world, const Item &item, ItemStack &stack,
+                       const ItemUseParams &params);
+void spearOnUseTick(World &world, const Item &item, ItemStack &stack,
+                    const ItemUseParams &params, int remainingUseTicks);
+ItemUseResult spearReleaseUsing(World &world, const Item &item, ItemStack &stack,
+                                const ItemUseParams &params, int useTicks);
+
+ItemUseResult leadUseOn(World &world, const Item &item, ItemStack &stack,
+                        const ItemUseOnParams &params);
+ItemUseResult leadInteractLivingEntity(World &world, const Item &item,
+                                       ItemStack &stack, ServerPlayer &player,
+                                       LivingEntity &target, bool creative);
+ItemUseResult enderEyeUseOn(World &world, const Item &item, ItemStack &stack,
+                            const ItemUseOnParams &params);
+ItemUseResult enderEyeUse(World &world, const Item &item, ItemStack &stack,
+                          const ItemUseParams &params);
+ItemUseResult debugStickUseOn(World &world, const Item &item, ItemStack &stack,
+                              const ItemUseOnParams &params);
+
 namespace {
 
 BlockState copyMatchingProperties(const BlockState &from, const Block &to) {
@@ -1849,6 +1869,52 @@ ItemUseResult foodItemUse(World &world, const Item &, ItemStack &stack,
   return result;
 }
 
+ItemUseResult foodItemFinishUsing(World &world, const Item &, ItemStack &stack,
+                                  const ItemUseParams &params) {
+  ItemUseResult result;
+  result.outcome =
+      consumeFoodItem(world, stack, params.player, params.creative);
+  return result;
+}
+
+ItemUseResult milkBucketFinishUsing(World &world, const Item &item,
+                                    ItemStack &stack,
+                                    const ItemUseParams &params) {
+  return milkBucketUse(world, item, stack, params);
+}
+
+ItemUseResult potionFinishUsing(World &world, const Item &item, ItemStack &stack,
+                                const ItemUseParams &params) {
+  return potionUse(world, item, stack, params);
+}
+
+ItemUseResult ominousBottleUse(World &world, const Item &, ItemStack &stack,
+                               const ItemUseParams &params) {
+  ItemUseResult result;
+  if (params.player) {
+    if (params.player->isItemOnCooldown(stack)) {
+      result.outcome = InteractionOutcome::Fail;
+      return result;
+    }
+    const EquipmentSlot hand =
+        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
+    params.player->startUsingItem(hand, stack, 32);
+    result.outcome = InteractionOutcome::Consume;
+    return result;
+  }
+  result.outcome = consumeFoodItem(world, stack, nullptr, params.creative);
+  return result;
+}
+
+ItemUseResult ominousBottleFinishUsing(World &world, const Item &,
+                                       ItemStack &stack,
+                                       const ItemUseParams &params) {
+  ItemUseResult result;
+  result.outcome =
+      consumeFoodItem(world, stack, params.player, params.creative);
+  return result;
+}
+
 } // namespace
 
 std::optional<BlockState> blockStateForAxeStrip(const BlockState &oldState) {
@@ -1965,6 +2031,22 @@ void bindItemBehaviours(Item &item) {
     b.use = &tridentUseWithRiptide;
     b.releaseUsing = &tridentReleaseUsingFull;
     break;
+  case ItemBehaviorKind::Spear:
+    b.use = &spearUse;
+    b.onUseTick = &spearOnUseTick;
+    b.releaseUsing = &spearReleaseUsing;
+    break;
+  case ItemBehaviorKind::Lead:
+    b.useOn = &leadUseOn;
+    b.interactLivingEntity = &leadInteractLivingEntity;
+    break;
+  case ItemBehaviorKind::EnderEye:
+    b.useOn = &enderEyeUseOn;
+    b.use = &enderEyeUse;
+    break;
+  case ItemBehaviorKind::DebugStick:
+    b.useOn = &debugStickUseOn;
+    break;
   case ItemBehaviorKind::Shield:
     b.use = &shieldUse;
     break;
@@ -2007,9 +2089,10 @@ void bindItemBehaviours(Item &item) {
   case ItemBehaviorKind::Potion:
   case ItemBehaviorKind::SplashPotion:
   case ItemBehaviorKind::LingeringPotion:
-    if (&item == &Items::POTION)
+    if (&item == &Items::POTION) {
       b.use = &potionUse;
-    else if (&item == &Items::SPLASH_POTION)
+      b.finishUsing = &potionFinishUsing;
+    } else if (&item == &Items::SPLASH_POTION)
       b.use = &splashPotionUse;
     else if (&item == &Items::LINGERING_POTION)
       b.use = &lingeringPotionUse;
@@ -2062,16 +2145,23 @@ void bindItemBehaviours(Item &item) {
     b.use = &placeOnWaterBlockUse;
 
   // items_registry.inc classifies MILK_BUCKET & OMINOUS_BOTTLE as ItemBehaviorKind::Item.
-  if (&item == &Items::MILK_BUCKET || &item == &Items::OMINOUS_BOTTLE)
+  if (&item == &Items::MILK_BUCKET) {
     b.use = &milkBucketUse;
+    b.finishUsing = &milkBucketFinishUsing;
+  } else if (&item == &Items::OMINOUS_BOTTLE) {
+    b.use = &ominousBottleUse;
+    b.finishUsing = &ominousBottleFinishUsing;
+  }
 
   if (!b.use && item.equipSwappable() &&
       toHumanoidArmorSlot(item.equipSlot()).has_value()) {
     b.use = &equippableUse;
   }
 
-  if (!b.use && item.isFood())
+  if (!b.use && item.isFood()) {
     b.use = &foodItemUse;
+    b.finishUsing = &foodItemFinishUsing;
+  }
 }
 } // namespace detail
 
@@ -2268,6 +2358,29 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
       }
       player->addEffect(MobEffectInstance{MobEffectId::BadOmen, 120000, amp},
                         player);
+      world.playSound("minecraft:item.ominous_bottle.dispose",
+                      SoundSource::Players, player->position, 1.0f, 1.0f);
+    } else if (item == &Items::SUSPICIOUS_STEW) {
+      if (stack.components) {
+        if (auto it = stack.components->extraComponents.find(
+                "minecraft:suspicious_stew_effects");
+            it != stack.components->extraComponents.end() &&
+            it->second.isList()) {
+          for (const nbt::Tag &entry : it->second.asList()) {
+            if (!entry.isCompound())
+              continue;
+            const auto idStr = nbt_util::getString(entry, "id");
+            if (!idStr)
+              continue;
+            const auto eid = mobEffectIdFromName(*idStr);
+            if (!eid)
+              continue;
+            const int dur = static_cast<int>(
+                nbt_util::getInt(entry, "duration").value_or(160));
+            player->addEffect(MobEffectInstance{*eid, dur, 0}, player);
+          }
+        }
+      }
     } else if (item == &Items::ROTTEN_FLESH) {
       if (world.random.nextFloat() < 0.8f) {
         player->addEffect(MobEffectInstance{MobEffectId::Hunger, 600, 0},

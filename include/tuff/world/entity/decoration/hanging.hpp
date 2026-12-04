@@ -78,4 +78,72 @@ public:
   }
 };
 
+/// 画实体（`minecraft:painting`），对应原版 26.1 `Painting.java`。
+/// 持有变种尺寸与 2D 朝向（`facing` / `variant`），支持多格墙面支撑校验与破坏掉落。
+class PaintingEntity final : public HangingEntity {
+public:
+  static constexpr std::uint8_t kDataPaintingVariantId = 9;
+
+  PaintingEntity(Pos attachPos, Direction direction,
+                 std::string_view variant = "minecraft:kebab");
+
+  bool canSerialize() const override { return true; }
+  bool isPickable() const override { return true; }
+  bool survives(World &world) const override;
+  bool hurt(World &world, DamageKind kind, float damage) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  std::string_view variant() const noexcept;
+  int variantIndex() const noexcept { return variantIndex_; }
+  void setVariant(std::string_view variantId);
+  void setVariantIndex(int index);
+  int paintingWidth() const noexcept;
+  int paintingHeight() const noexcept;
+
+  static int variantIndexFromName(std::string_view name) noexcept;
+  static std::string_view variantNameFromIndex(int index) noexcept;
+
+protected:
+  Aabb calculateBoundingBox(Pos pos, Direction direction) const override;
+
+private:
+  int variantIndex_ = 0;
+};
+
+/// 拴绳结实体（`minecraft:leash_knot`），对应原版 26.1 `LeashFenceKnotEntity.java`。
+/// 依附于 `#minecraft:fences` 方块并定期检验支撑性，支持玩家交互挂接/转移/解拴。
+class LeashFenceKnotEntity final : public Entity {
+public:
+  explicit LeashFenceKnotEntity(Pos attachPos = {});
+
+  bool canSerialize() const override { return true; }
+  bool isPickable() const override { return true; }
+  Pos attachPos() const noexcept { return attachPos_; }
+  bool survives(World &world) const;
+
+  void tick(World &world) override;
+  bool interact(World &world, ServerPlayer &player) override;
+  bool hurt(World &world, DamageKind kind, float damage) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+  static std::shared_ptr<LeashFenceKnotEntity> getKnot(World &world, Pos pos);
+  static std::shared_ptr<LeashFenceKnotEntity> createKnot(World &world,
+                                                          Pos pos);
+  static std::shared_ptr<LeashFenceKnotEntity> getOrCreateKnot(World &world,
+                                                               Pos pos);
+
+private:
+  void detachAllLeashes(World &world, bool dropLeads);
+
+  Pos attachPos_{};
+  int checkInterval_ = 0;
+};
+
 } // namespace tuff

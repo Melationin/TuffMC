@@ -1,6 +1,8 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
@@ -1590,6 +1592,188 @@ void ElderGuardian::customServerAiStep(World &world) {
   if (!hasHome()) {
     setHomeTo(blockPosition(), 16);
   }
+}
+
+// ===========================================================================
+// Axolotl
+// ===========================================================================
+
+Axolotl::Axolotl(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataVariantId, EntityDataSerializer::Int, 0);
+  entityData_.define(kDataPlayingDeadId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataFromBucketId, EntityDataSerializer::Boolean, false);
+  setAirSupply(kTotalAirSupply);
+}
+
+Axolotl::Variant Axolotl::variant() const {
+  const int v = entityData_.get<int>(kDataVariantId);
+  if (v < 0 || v > 4)
+    return Variant::Lucy;
+  return static_cast<Variant>(v);
+}
+
+void Axolotl::setVariant(Variant variant) {
+  entityData_.set(kDataVariantId, static_cast<int>(variant));
+}
+
+bool Axolotl::isPlayingDead() const {
+  return entityData_.get<bool>(kDataPlayingDeadId);
+}
+
+void Axolotl::setPlayingDead(bool playingDead) {
+  entityData_.set(kDataPlayingDeadId, playingDead);
+}
+
+bool Axolotl::fromBucket() const {
+  return entityData_.get<bool>(kDataFromBucketId);
+}
+
+void Axolotl::setFromBucket(bool fromBucket) {
+  entityData_.set(kDataFromBucketId, fromBucket);
+}
+
+bool Axolotl::checkSpawnObstruction(World &world) const {
+  return isSpawnUnobstructed(world);
+}
+
+std::unique_ptr<MoveControl> Axolotl::createMoveControl() {
+  return std::make_unique<SmoothSwimmingMoveControl>(*this, 85, 10, 0.1f, 0.5f,
+                                                     false);
+}
+
+void Axolotl::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.2, true));
+  goalSelector().addGoal(3, std::make_unique<RandomSwimmingGoal>(*this, 1.0, 20));
+  goalSelector().addGoal(4, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+}
+
+bool Axolotl::isFood(const ItemStack &stack) const {
+  return (!stack.empty() && stack.item() &&
+          stack.item()->hasTag("minecraft:axolotl_food")) ||
+         stack.is(Items::TROPICAL_FISH_BUCKET);
+}
+
+std::shared_ptr<AgeableMob> Axolotl::getBreedOffspring(World &world,
+                                                       const AgeableMob &partner) {
+  auto baby = std::make_shared<Axolotl>();
+  baby->setBaby(true);
+  if (world.random.nextInt(1200) == 0) {
+    baby->setVariant(Variant::Blue);
+  } else {
+    const auto *other = dynamic_cast<const Axolotl *>(&partner);
+    baby->setVariant(
+        (world.random.nextInt(2) == 0 || !other) ? variant() : other->variant());
+  }
+  return baby;
+}
+
+bool Axolotl::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (isAlive() && !held.empty() && held.is(Items::WATER_BUCKET)) {
+    setFromBucket(true);
+    ItemStack bucket(Items::AXOLOTL_BUCKET, 1);
+    if (!player.creative) {
+      ItemStack updated = held;
+      --updated.count;
+      if (updated.count <= 0) {
+        player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
+      } else {
+        player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+        const int accepted =
+            player.onItemPickup ? player.onItemPickup(bucket) : 0;
+        if (accepted <= 0) {
+          world.spawnItemAt(player.position, "minecraft:axolotl_bucket", 1);
+        }
+      }
+    } else if (player.onItemPickup) {
+      (void)player.onItemPickup(bucket);
+    }
+    world.playSound("minecraft:item.bucket.fill_axolotl", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+    discard();
+    return true;
+  }
+  return Animal::interact(world, player);
+}
+
+bool Axolotl::hurtServer(World &world, const DamageSource &source,
+                         float damage) {
+  const float currentHp = health();
+  if (!isNoAi() && world.random.nextInt(3) == 0 &&
+      (static_cast<float>(world.random.nextInt(3)) < damage ||
+       currentHp / maxHealth() < 0.5f) &&
+      damage < currentHp && isInWater() &&
+      (source.causingEntity != nullptr || source.directEntity != nullptr) &&
+      !isPlayingDead()) {
+    playDeadTicks_ = kTotalPlayDeadTime;
+    setPlayingDead(true);
+  }
+  return Animal::hurtServer(world, source, damage);
+}
+
+void Axolotl::aiStep(World &world) {
+  if (isAlive() && !(isInWater() || world.isRainingAt(blockPosition()))) {
+    const int nextAir = airSupply() - 1;
+    setAirSupply(nextAir);
+    if (nextAir <= kDrowningDamageIntervalStop) {
+      setAirSupply(0);
+      hurt(world, DamageKind::Drown, 2.0f);
+    }
+  } else if (isAlive()) {
+    setAirSupply(kTotalAirSupply);
+  }
+  if (playDeadTicks_ > 0) {
+    --playDeadTicks_;
+    if (playDeadTicks_ == 0)
+      setPlayingDead(false);
+  }
+  Animal::aiStep(world);
+}
+
+void Axolotl::travel(World &world, Vec3 input) {
+  if (isEffectiveAi() && isInWater()) {
+    moveRelative(static_cast<float>(attributeValue(AttributeId::MovementSpeed)) *
+                     0.1f,
+                 input);
+    move(world, MoverType::Self, deltaMovement);
+    deltaMovement = deltaMovement * 0.9;
+  } else {
+    Animal::travel(world, input);
+  }
+}
+
+SpawnGroupData Axolotl::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                      EntitySpawnReason reason) {
+  if (reason != EntitySpawnReason::Bucket) {
+    setVariant(static_cast<Variant>(world.random.nextInt(4)));
+  }
+  return Animal::finalizeSpawn(world, groupData, reason);
+}
+
+void Axolotl::syncDataFields() { Animal::syncDataFields(); }
+
+void Axolotl::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Variant",
+                     entity_nbt::intTag(3, static_cast<int>(variant())));
+  entity_nbt::addTag(compound, "FromBucket",
+                     entity_nbt::intTag(1, fromBucket() ? 1 : 0));
+}
+
+void Axolotl::readAdditionalSaveData(const nbt::Tag &compound) {
+  Animal::readAdditionalSaveData(compound);
+  if (auto v = entity_nbt::integerField(compound, "Variant")) {
+    setVariant(static_cast<Variant>(std::clamp<int>(static_cast<int>(*v), 0, 4)));
+  }
+  if (auto fb = entity_nbt::integerField(compound, "FromBucket")) {
+    setFromBucket(*fb != 0);
+  }
+}
+
+bool Axolotl::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Variant" || name == "FromBucket" ||
+         Animal::isAllowedAdditionalSaveField(name);
 }
 
 } // namespace tuff

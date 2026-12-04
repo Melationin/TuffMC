@@ -4,4 +4,5 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/decoration/end_crystal.hpp"
+#include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"

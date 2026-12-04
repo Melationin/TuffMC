@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -988,15 +989,126 @@ LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
     break;
   }
 
-  auto buildTerminals = [&]() {
-    return std::make_pair(
-        literal("value").then(
-            argument("value", Node::ArgumentKind::NbtTag)
+  auto tagAsText = [](const nbt::Tag &tag, std::string &out) -> bool {
+    if (tag.isString()) {
+      out = tag.asString();
+      return true;
+    }
+    if (tag.isNumeric()) {
+      out = stringifyNbt(tag);
+      return true;
+    }
+    return false;
+  };
+
+  auto convertTagsToStrings =
+      [=](Source &src, const std::vector<nbt::Tag> &rawTags,
+          std::optional<int> startOpt, std::optional<int> endOpt,
+          std::vector<nbt::Tag> &out) -> bool {
+    out.clear();
+    out.reserve(rawTags.size());
+    for (const nbt::Tag &t : rawTags) {
+      std::string s;
+      if (!tagAsText(t, s)) {
+        src.failure("commands.data.modify.expected_value");
+        return false;
+      }
+      if (startOpt.has_value()) {
+        const int len = static_cast<int>(s.size());
+        const int absStart = *startOpt >= 0 ? *startOpt : len + *startOpt;
+        const int absEnd =
+            endOpt.has_value() ? (*endOpt >= 0 ? *endOpt : len + *endOpt) : len;
+        if (absStart < 0 || absEnd > len || absStart > absEnd) {
+          src.failure("commands.data.modify.invalid_substring",
+                      {std::to_string(absStart), std::to_string(absEnd)});
+          return false;
+        }
+        s = s.substr(static_cast<std::size_t>(absStart),
+                     static_cast<std::size_t>(absEnd - absStart));
+      }
+      out.push_back(nbt::Tag::makeString(std::move(s)));
+    }
+    return true;
+  };
+
+  auto makeStringProvider = [=](DataTargetKind srcKind,
+                                std::string_view litName,
+                                std::string_view argName,
+                                Node::ArgumentKind argKind) {
+    auto runString = [=](const Context &ctx, Source &src,
+                         const CommandContext &cc, bool hasSourcePath,
+                         std::optional<int> startOpt,
+                         std::optional<int> endOpt) -> int {
+      std::string errKey;
+      auto srcAcc = resolveDataAccessor(ctx, src, cc, srcKind, argName, errKey);
+      if (!srcAcc) {
+        src.failure(errKey);
+        return 0;
+      }
+      nbt::Tag root;
+      if (!srcAcc->read(root, errKey)) {
+        src.failure(errKey);
+        return 0;
+      }
+      std::vector<nbt::Tag> raw;
+      if (hasSourcePath)
+        raw = cc.getNbtPath("sourcePath").evaluate(root);
+      else
+        raw.push_back(std::move(root));
+      if (raw.empty()) {
+        src.failure("commands.data.get.invalid");
+        return 0;
+      }
+      std::vector<nbt::Tag> converted;
+      if (!convertTagsToStrings(src, raw, startOpt, endOpt, converted))
+        return 0;
+      return finishWithSources(src, ctx, cc, converted);
+    };
+
+    return literal(std::string(litName))
+        .then(
+            argument(std::string(argName), argKind)
                 .executes([=](const Context &ctx, Source &src,
                               const CommandContext &cc) -> int {
-                  return finishWithSources(src, ctx, cc,
-                                           {cc.getNbt("value")});
-                })),
+                  return runString(ctx, src, cc, false, std::nullopt,
+                                   std::nullopt);
+                })
+                .then(
+                    argument("sourcePath", Node::ArgumentKind::NbtPath)
+                        .executes([=](const Context &ctx, Source &src,
+                                      const CommandContext &cc) -> int {
+                          return runString(ctx, src, cc, true, std::nullopt,
+                                           std::nullopt);
+                        })
+                        .then(
+                            argument("start", Node::ArgumentKind::Integer)
+                                .executes([=](const Context &ctx, Source &src,
+                                              const CommandContext &cc) -> int {
+                                  return runString(ctx, src, cc, true,
+                                                   cc.getInt("start"),
+                                                   std::nullopt);
+                                })
+                                .then(argument("end",
+                                               Node::ArgumentKind::Integer)
+                                          .executes([=](const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext
+                                                            &cc) -> int {
+                                            return runString(
+                                                ctx, src, cc, true,
+                                                cc.getInt("start"),
+                                                cc.getInt("end"));
+                                          })))));
+  };
+
+  auto buildTerminals = [&]() {
+    auto valNode = literal("value").then(
+        argument("value", Node::ArgumentKind::NbtTag)
+            .executes([=](const Context &ctx, Source &src,
+                          const CommandContext &cc) -> int {
+              return finishWithSources(src, ctx, cc, {cc.getNbt("value")});
+            }));
+    auto fromNode =
         literal("from")
             .then(makeFromProvider(DataTargetKind::Block, "block",
                                    "sourcePosition",
@@ -1004,18 +1116,31 @@ LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
             .then(makeFromProvider(DataTargetKind::EntityTarget, "entity",
                                    "source", Node::ArgumentKind::EntitySingle))
             .then(makeFromProvider(DataTargetKind::Storage, "storage",
-                                   "source", Node::ArgumentKind::Identifier)));
+                                   "source", Node::ArgumentKind::Identifier));
+    auto stringNode =
+        literal("string")
+            .then(makeStringProvider(DataTargetKind::Block, "block",
+                                     "sourcePosition",
+                                     Node::ArgumentKind::BlockPos))
+            .then(makeStringProvider(DataTargetKind::EntityTarget, "entity",
+                                     "source", Node::ArgumentKind::EntitySingle))
+            .then(makeStringProvider(DataTargetKind::Storage, "storage",
+                                     "source", Node::ArgumentKind::Identifier));
+    return std::tuple{std::move(valNode), std::move(fromNode),
+                      std::move(stringNode)};
   };
 
-  auto [valBranch, fromBranch] = buildTerminals();
+  auto [valBranch, fromBranch, stringBranch] = buildTerminals();
   if (hasInsertIdx) {
     return literal(opName).then(argument("index", Node::ArgumentKind::Integer)
                                     .then(std::move(valBranch))
-                                    .then(std::move(fromBranch)));
+                                    .then(std::move(fromBranch))
+                                    .then(std::move(stringBranch)));
   }
   return literal(opName)
       .then(std::move(valBranch))
-      .then(std::move(fromBranch));
+      .then(std::move(fromBranch))
+      .then(std::move(stringBranch));
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,13 +1149,15 @@ LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
 
 int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
                     World &world, const Source &baseSrc, std::string_view id,
-                    bool isTag, int depth) {
+                    bool isTag, int depth, bool *outReturnFailed = nullptr) {
   if (depth > 64)
     return 0;
   Source fnSrc = baseSrc;
   fnSrc.world = &world;
   fnSrc.resultCallback = {};
   fnSrc.hadFailure = false;
+  auto frame = std::make_shared<Source::ReturnFrame>();
+  fnSrc.returnFrame = frame;
   if (isTag) {
     std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
     const auto *entries = world.findFunctionTag(tagId);
@@ -1041,13 +1168,13 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
       if (entry.starts_with('#')) {
         const int sub =
             runFunctionImpl(dispatcher, ctx, world, fnSrc, entry.substr(1),
-                            true, depth + 1);
+                            true, depth + 1, outReturnFailed);
         if (sub > 0)
           ran += sub;
       } else {
         const int sub =
             runFunctionImpl(dispatcher, ctx, world, fnSrc, entry, false,
-                            depth + 1);
+                            depth + 1, outReturnFailed);
         if (sub > 0)
           ran += sub;
       }
@@ -1059,6 +1186,8 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
     return -1;
   int ran = 0;
   for (std::string_view rawLine : *cmds) {
+    if (frame->returned)
+      break;
     while (!rawLine.empty() && (rawLine.front() == ' ' || rawLine.front() == '\t' ||
                                 rawLine.front() == '\r')) {
       rawLine.remove_prefix(1);
@@ -1076,6 +1205,16 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
     const int res = dispatcher.run(rawLine, lineSrc, ctx);
     if (res >= 0)
       ++ran;
+    if (frame->returned)
+      break;
+  }
+  if (frame->returned) {
+    if (!frame->success) {
+      if (outReturnFailed)
+        *outReturnFailed = true;
+      return 0;
+    }
+    return frame->value;
   }
   return ran;
 }
@@ -3331,12 +3470,18 @@ void registerFunctionCommand(Dispatcher &dispatcher) {
                       const std::string_view id =
                           isTag ? std::string_view(raw).substr(1)
                                 : std::string_view(raw);
+                      bool returnFailed = false;
                       const int ran = runFunctionImpl(*ctx.dispatcher, ctx, *w,
-                                                      src, id, isTag, 0);
+                                                      src, id, isTag, 0,
+                                                      &returnFailed);
                       if (ran < 0) {
                         src.failure(isTag ? "arguments.function.tag.unknown"
                                           : "commands.function.unknown",
                                     {std::string(id)});
+                        return 0;
+                      }
+                      if (returnFailed) {
+                        src.hadFailure = true;
                         return 0;
                       }
                       src.success(

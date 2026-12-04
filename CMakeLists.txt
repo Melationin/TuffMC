@@ -104,6 +104,9 @@ add_library(tuff_core
   src/world/level/world_border.cpp
   src/world/level/datapack_state.cpp
   src/world/level/map_data.cpp
+  src/world/level/advancement_system.cpp
+  src/world/level/stats_counter.cpp
+  src/world/level/recipe_book.cpp
   src/world/level/gameevent/game_event.cpp
   src/world/level/gameevent/vibration_system.cpp
   src/world/block/block_behaviours.cpp
@@ -142,6 +145,7 @@ add_library(tuff_core
   src/world/entity/vehicle/boat.cpp
   src/world/entity/vehicle/minecart.cpp
   src/world/entity/decoration/hanging.cpp
+  src/world/entity/decoration/display_entities.cpp
   src/world/entity/decoration/end_crystal.cpp
   src/world/entity/decoration/armor_stand.cpp
   src/world/entity/living_entity.cpp
@@ -397,6 +401,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/test_block_packets.cpp
     src/network/jigsaw_packet.cpp
     src/network/protocol_sync.cpp
+    src/network/progression_sync.cpp
     src/network/session_tracking.cpp
     src/network/server_properties.cpp
     src/network/player_list_store.cpp)
@@ -484,6 +489,18 @@ if(TUFF_BUILD_VANILLA_SERVER)
       add_test(NAME batch4_client_sync_packets COMMAND batch4_client_sync_packets_test
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
         "${CMAKE_CURRENT_BINARY_DIR}/batch4-client-sync-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch5_adv_stats_recipebook_test.cpp")
+      add_executable(batch5_adv_stats_recipebook_test tests/batch5_adv_stats_recipebook_test.cpp)
+      target_link_libraries(batch5_adv_stats_recipebook_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch5_adv_stats_recipebook_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch5_adv_stats_recipebook_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch5_adv_stats_recipebook COMMAND batch5_adv_stats_recipebook_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
+        "${CMAKE_CURRENT_BINARY_DIR}/batch5-adv-stats-scratch")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/todo_net_world_spawn_tests.cpp")
       add_executable(todo_net_world_spawn_tests tests/todo_net_world_spawn_tests.cpp)
@@ -749,6 +766,29 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME batch1_blocks_containers COMMAND batch1_blocks_containers_test)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch5_entities_mobs_test.cpp")
+    add_executable(batch5_entities_mobs_test tests/batch5_entities_mobs_test.cpp)
+    target_link_libraries(batch5_entities_mobs_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch5_entities_mobs_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch5_entities_mobs_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch5_entities_mobs COMMAND batch5_entities_mobs_test)
+    set_tests_properties(batch5_entities_mobs PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch5_dispenser_cmds_rules_test.cpp")
+    add_executable(batch5_dispenser_cmds_rules_test tests/batch5_dispenser_cmds_rules_test.cpp)
+    target_link_libraries(batch5_dispenser_cmds_rules_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch5_dispenser_cmds_rules_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch5_dispenser_cmds_rules_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch5_dispenser_cmds_rules COMMAND batch5_dispenser_cmds_rules_test
+      "${CMAKE_CURRENT_BINARY_DIR}/batch5-dispenser-cmds-rules-scratch")
+    set_tests_properties(batch5_dispenser_cmds_rules PROPERTIES TIMEOUT 120)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/light_tests.cpp")
     add_executable(light_tests tests/light_tests.cpp)
     target_link_libraries(light_tests PRIVATE tuff_core tuff_allocator)
@@ -838,6 +878,17 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1"
       "${CMAKE_CURRENT_SOURCE_DIR}/assets/loot26_1")
     set_tests_properties(batch3_structures PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch5_weapons_leash_test.cpp")
+    add_executable(batch5_weapons_leash_test tests/batch5_weapons_leash_test.cpp)
+    target_link_libraries(batch5_weapons_leash_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch5_weapons_leash_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch5_weapons_leash_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch5_weapons_leash COMMAND batch5_weapons_leash_test)
+    set_tests_properties(batch5_weapons_leash PROPERTIES TIMEOUT 60)
   endif()
   # The clientbound command tree is encoded by the protocol library, so the
   # command tests exercise it only when the optional server is part of the build.

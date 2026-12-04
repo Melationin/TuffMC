@@ -334,4 +334,75 @@ protected:
   void registerGoals() override;
 };
 
+/// 美西螈实体（`minecraft:axolotl`），对应原版 26.1 `Axolotl.java`。
+/// 槽位 18 `Variant`（0..4）、槽位 19 `PlayingDead`、槽位 20 `FromBucket`，
+/// 6000 刻空气槽（离水干燥受伤）、装死隐匿（`canBeSeenAsEnemy`）、热带鱼桶繁殖与水桶拾取。
+class Axolotl final : public Animal {
+public:
+  enum class Variant : int {
+    Lucy = 0,
+    Wild = 1,
+    Gold = 2,
+    Cyan = 3,
+    Blue = 4,
+  };
+
+  static constexpr std::uint8_t kDataVariantId = 18;
+  static constexpr std::uint8_t kDataPlayingDeadId = 19;
+  static constexpr std::uint8_t kDataFromBucketId = 20;
+  static constexpr int kTotalAirSupply = 6000;
+  static constexpr int kTotalPlayDeadTime = 200;
+
+  explicit Axolotl(std::string_view typeId = "minecraft:axolotl");
+
+  Variant variant() const;
+  void setVariant(Variant variant);
+  bool isPlayingDead() const;
+  void setPlayingDead(bool playingDead);
+  int playDeadTicks() const noexcept { return playDeadTicks_; }
+  void setPlayDeadTicks(int ticks) noexcept { playDeadTicks_ = ticks; }
+  bool fromBucket() const;
+  void setFromBucket(bool fromBucket);
+
+  int maxAirSupply() const override { return kTotalAirSupply; }
+  bool canBreatheUnderwater() const override { return true; }
+  bool isPushedByFluid() const { return false; }
+  bool canBeSeenAsEnemy() const override {
+    return !isPlayingDead() && Animal::canBeSeenAsEnemy();
+  }
+  bool requiresCustomPersistence() const override {
+    return Animal::requiresCustomPersistence() || fromBucket();
+  }
+  bool removeWhenFarAway(double distSqr) const override {
+    (void)distSqr;
+    return !fromBucket() && !customName().has_value();
+  }
+
+  bool checkSpawnObstruction(World &world) const;
+  bool isFood(const ItemStack &stack) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  bool interact(World &world, ServerPlayer &player) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
+  void aiStep(World &world) override;
+  void travel(World &world, Vec3 input) override;
+
+  using Animal::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override;
+  std::unique_ptr<MoveControl> createMoveControl() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  int playDeadTicks_ = 0;
+};
+
 } // namespace tuff

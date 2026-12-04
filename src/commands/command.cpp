@@ -1696,6 +1696,27 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addBoolRule("reduced_debug_info", &WorldGameRules::reducedDebugInfo);
   addBoolRule("universal_anger", &WorldGameRules::universalAnger);
   addBoolRule("forgive_dead_players", &WorldGameRules::forgiveDeadPlayers);
+  addBoolRule("command_block_output", &WorldGameRules::commandBlockOutput);
+  addBoolRule("spawner_blocks_work", &WorldGameRules::spawnerBlocksWork);
+  addBoolRule("command_blocks_work", &WorldGameRules::commandBlocksWork);
+  addBoolRule("send_command_feedback", &WorldGameRules::sendCommandFeedback);
+  addBoolRule("allow_entering_nether_using_portals",
+              &WorldGameRules::allowEnteringNetherUsingPortals);
+  addBoolRule("elytra_movement_check", &WorldGameRules::elytraMovementCheck);
+  addBoolRule("ender_pearls_vanish_on_death",
+              &WorldGameRules::enderPearlsVanishOnDeath);
+  addBoolRule("immediate_respawn", &WorldGameRules::immediateRespawn);
+  addBoolRule("limited_crafting", &WorldGameRules::limitedCrafting);
+  addBoolRule("locator_bar", &WorldGameRules::locatorBar);
+  addBoolRule("log_admin_commands", &WorldGameRules::logAdminCommands);
+  addBoolRule("player_movement_check", &WorldGameRules::playerMovementCheck);
+  addBoolRule("projectiles_can_break_blocks",
+              &WorldGameRules::projectilesCanBreakBlocks);
+  addBoolRule("show_advancement_messages",
+              &WorldGameRules::showAdvancementMessages);
+  addBoolRule("show_death_messages", &WorldGameRules::showDeathMessages);
+  addBoolRule("spectators_generate_chunks",
+              &WorldGameRules::spectatorsGenerateChunks);
 
   const auto addIntRule = [&](const char *name, int WorldGameRules::*rulesField,
                               int minVal, int maxVal, int fallback,
@@ -1753,6 +1774,15 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
   addIntRule("players_sleeping_percentage",
              &WorldGameRules::playersSleepingPercentage, 0,
              std::numeric_limits<int>::max(), 100, {"100", "0", "50"});
+  addIntRule("max_block_modifications", &WorldGameRules::maxBlockModifications,
+             1, std::numeric_limits<int>::max(), 32768, {"32768", "1000"});
+  addIntRule("max_command_forks", &WorldGameRules::maxCommandForks, 0,
+             std::numeric_limits<int>::max(), 65536, {"65536", "0"});
+  addIntRule("max_command_sequence_length",
+             &WorldGameRules::maxCommandChainLength, 0,
+             std::numeric_limits<int>::max(), 65536, {"65536", "0"});
+  addIntRule("respawn_radius", &WorldGameRules::respawnRadius, 0,
+             std::numeric_limits<int>::max(), 10, {"10", "0"});
 
   dispatcher.registerCommand(std::move(rule));
 }
@@ -1995,6 +2025,12 @@ void registerVanillaCommands(Dispatcher &d) {
   registerSetWorldSpawnCommand(d);
   registerDefaultGameModeCommand(d);
   registerHelpCommand(d);
+  registerFillBiomeCommand(d);
+  registerRandomCommand(d);
+  registerReturnCommand(d);
+  registerStopwatchCommand(d);
+  registerSetIdleTimeoutCommand(d);
+  registerRecipeCommand(d);
 
   // Entity, inventory, messaging, and /execute commands
   registerTeleportCommand(d);
@@ -2005,6 +2041,9 @@ void registerVanillaCommands(Dispatcher &d) {
   registerExperienceCommand(d);
   registerTagCommand(d);
   registerRideCommand(d);
+  registerRotateCommand(d);
+  registerSpectateCommand(d);
+  registerSwingCommand(d);
   registerSayCommand(d);
   registerListCommand(d);
   registerExecuteCommand(d);

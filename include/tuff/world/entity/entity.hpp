@@ -699,6 +699,45 @@ public:
     std::optional<Vec3> axisDependentOriginalMovement;
   };
 
+  /// 拴绳状态与延迟恢复载荷（对应 26.1 `Leashable.LeashData`）。
+  struct LeashData {
+    std::weak_ptr<Entity> leashHolder;
+    std::optional<EntityUuid> delayedLeashUuid;
+    std::optional<Pos> delayedLeashBlockPos;
+    double angularMomentum = 0.0;
+  };
+
+  const std::optional<LeashData> &getLeashData() const noexcept {
+    return leashData_;
+  }
+  void setLeashData(std::optional<LeashData> data) {
+    leashData_ = std::move(data);
+  }
+  bool hasLeash() const noexcept {
+    return leashData_.has_value() &&
+           (!leashData_->leashHolder.expired() ||
+            leashData_->delayedLeashUuid.has_value() ||
+            leashData_->delayedLeashBlockPos.has_value());
+  }
+  virtual bool canBeLeashed() const { return false; }
+  virtual double leashElasticDistance() const { return 6.0; }
+  virtual double leashSnapDistance() const { return 12.0; }
+  double leashDistanceTo(const Entity &other) const;
+  bool canHaveALeashAttachedTo(const Entity &holder) const;
+  std::shared_ptr<Entity> getLeashHolder() const;
+  void setLeashedTo(Entity &holder, bool sendPacket = true);
+  void dropLeash(World &world, bool sendPacket = true, bool dropLead = true);
+  void removeLeash(World &world, bool sendPacket = true) {
+    dropLeash(world, sendPacket, false);
+  }
+  virtual void tickLeash(World &world);
+  virtual void notifyLeasheeRemoved(Entity &leashee) { (void)leashee; }
+  std::function<void(Entity &leashee, Entity *newHolder)> onLeashChanged;
+
+  World *lastWorldPtr() const noexcept { return lastWorld_; }
+  Vec3 getLookAngle() const;
+  virtual void signalTo(Vec3 target) { (void)target; }
+
 protected:
   virtual float computeNextStep() const {
     return static_cast<float>(static_cast<int>(moveDist) + 1);
@@ -784,6 +823,7 @@ private:
   std::vector<ShapeBox> movementColliders_;
   std::vector<ShapeBox> entityColliders_;
   PortalProcessState portalProcess_{};
+  std::optional<LeashData> leashData_;
 };
 
 inline constexpr Entity::MovementEmission Entity::MovementEmission::None{

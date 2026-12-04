@@ -89,6 +89,8 @@ public:
   explicit LivingEntity(std::string_view typeId);
 
   bool isLiving() const override { return true; }
+  bool canBeLeashed() const override;
+  void tickLeash(World &world) override;
   bool isPickable() const override { return !isRemoved(); }
   bool isPushable() const override { return isAlive() && !isSpectator(); }
   bool canBeCollidedWith() const override { return false; }
@@ -403,6 +405,38 @@ protected:
                            const Aabb &currentBox);
   virtual void doAutoAttackOnTouch(World &world, LivingEntity &target);
 
+public:
+  bool wasRecentlyStabbed(const Entity &target, int allowedTime,
+                          std::int64_t gameTime) const;
+  void rememberStabbedEntity(const Entity &target, std::int64_t gameTime);
+  void clearStabbedEntities() { recentKineticEnemies_.clear(); }
+  int stabbedEntityCount() const noexcept {
+    return static_cast<int>(recentKineticEnemies_.size());
+  }
+  virtual bool stabAttack(World &world, EquipmentSlot weaponSlot,
+                          Entity &target, float baseDamage,
+                          bool dealsDamage = true, bool dealsKnockback = true,
+                          bool dismounts = false);
+  virtual void postPiercingAttack(World &world,
+                                  EquipmentSlot slot = EquipmentSlot::MainHand);
+  virtual Vec3 knownSpeed() const { return deltaMovement; }
+  void applyPostImpulseGraceTime(int ticks) noexcept {
+    currentImpulseContextResetGraceTime_ =
+        std::max(currentImpulseContextResetGraceTime_, ticks);
+  }
+  bool isIgnoringFallDamageFromCurrentImpulse() const noexcept {
+    return ignoreFallDamageFromCurrentImpulse_;
+  }
+  void setIgnoreFallDamageFromCurrentImpulse(bool value,
+                                             Vec3 impactPos = {}) noexcept {
+    ignoreFallDamageFromCurrentImpulse_ = value;
+    currentImpulseImpactPos_ = impactPos;
+  }
+  const Vec3 &currentImpulseImpactPos() const noexcept {
+    return currentImpulseImpactPos_;
+  }
+
+protected:
   AttributeMap attributes_;
   phmap::flat_hash_map<MobEffectId, MobEffectInstance> activeEffects_;
   std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
@@ -430,6 +464,10 @@ protected:
   float hurtDir_ = 0.0f;
   bool dead_ = false;
   bool experienceConsumed_ = false;
+  phmap::flat_hash_map<int, std::int64_t> recentKineticEnemies_;
+  int currentImpulseContextResetGraceTime_ = 0;
+  bool ignoreFallDamageFromCurrentImpulse_ = false;
+  Vec3 currentImpulseImpactPos_{};
 };
 
 std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,

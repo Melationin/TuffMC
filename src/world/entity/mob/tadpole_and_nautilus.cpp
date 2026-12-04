@@ -1,6 +1,8 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/water_goals.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
@@ -9,6 +11,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -399,6 +402,37 @@ bool AbstractNautilus::isAllowedAdditionalSaveField(
 }
 
 // ===========================================================================
+// Nautilus
+// ===========================================================================
+
+Nautilus::Nautilus(std::string_view typeId) : AbstractNautilus(typeId) {
+  setAirSupply(kNautilusAirSupply);
+}
+
+void Nautilus::aiStep(World &world) {
+  if (isAlive() && !(isInWater() || world.isRainingAt(blockPosition()))) {
+    const int nextAir = airSupply() - 1;
+    setAirSupply(nextAir);
+    if (nextAir <= -20) {
+      setAirSupply(0);
+      hurt(world, DamageKind::Drown, 2.0f);
+    }
+  } else if (isAlive()) {
+    setAirSupply(kNautilusAirSupply);
+  }
+  AbstractNautilus::aiStep(world);
+}
+
+std::shared_ptr<AgeableMob> Nautilus::getBreedOffspring(World &,
+                                                        const AgeableMob &) {
+  auto baby = std::make_shared<Nautilus>();
+  baby->setBaby(true);
+  if (isTamed())
+    baby->setTamed(true);
+  return baby;
+}
+
+// ===========================================================================
 // ZombieNautilus
 // ===========================================================================
 
@@ -527,11 +561,149 @@ SpawnGroupData Frog::finalizeSpawn(World &world, SpawnGroupData groupData,
   return Animal::finalizeSpawn(world, groupData, reason);
 }
 
+bool Frog::canEat(const LivingEntity &target) noexcept {
+  if (!target.isAlive() || target.isRemoved())
+    return false;
+  if (const auto *slime = dynamic_cast<const Mob *>(&target)) {
+    const std::string_view type = slime->typeName();
+    if ((type == "minecraft:slime" || type == "minecraft:magma_cube") &&
+        slime->getSize() == 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::uint32_t> Frog::tongueTargetId() const {
+  return entityData_.get<std::optional<std::uint32_t>>(kDataTongueTargetId);
+}
+
+void Frog::setTongueTarget(const Entity *target) {
+  if (target != nullptr && target->id > 0) {
+    entityData_.set(
+        kDataTongueTargetId,
+        std::optional<std::uint32_t>(static_cast<std::uint32_t>(target->id)));
+  } else {
+    eraseTongueTarget();
+  }
+}
+
+void Frog::eraseTongueTarget() {
+  entityData_.set(kDataTongueTargetId, std::optional<std::uint32_t>{});
+}
+
+bool Frog::eatEntity(World &world, LivingEntity &target) {
+  if (!canEat(target))
+    return false;
+  world.playSound("minecraft:entity.frog.eat", SoundSource::Neutral, position,
+                  2.0f, 1.0f);
+  const std::string targetType = target.typeName();
+  const Vec3 dropPos = target.position;
+  (void)doHurtTarget(world, target);
+  if (target.isAlive() && !target.isRemoved()) {
+    const DamageSource src =
+        DamageSource::fromKind(DamageKind::MobAttack, this, this);
+    (void)target.hurtServer(world, src, target.health() + 10.0f);
+  }
+  if (!target.isAlive()) {
+    target.discard();
+    if (world.rules.mobDrops) {
+      if (targetType == "minecraft:slime" &&
+          defaultLootTableRegistry().find("minecraft:entities/slime") ==
+              nullptr) {
+        world.spawnItemAt(dropPos, "minecraft:slime_ball", 1);
+      } else if (targetType == "minecraft:magma_cube" &&
+                 defaultLootTableRegistry().find(
+                     "minecraft:entities/magma_cube") == nullptr) {
+        std::string_view froglight = "minecraft:ochre_froglight";
+        if (variantId_ == kVariantCold)
+          froglight = "minecraft:verdant_froglight";
+        else if (variantId_ == kVariantWarm)
+          froglight = "minecraft:pearlescent_froglight";
+        world.spawnItemAt(dropPos, std::string(froglight), 1);
+      }
+    }
+  }
+  return true;
+}
+
+void Frog::aiStep(World &world) {
+  Animal::aiStep(world);
+  if (!isAlive() || !isEffectiveAi())
+    return;
+  if (eatCooldown_ > 0)
+    --eatCooldown_;
+
+  auto activeTarget = tongueTarget_.lock();
+  if (activeTarget && (!activeTarget->isAlive() || !canEat(*activeTarget))) {
+    tongueTarget_.reset();
+    eraseTongueTarget();
+    setPose(Pose::Standing);
+    tongueTimer_ = 0;
+    activeTarget.reset();
+  }
+
+  if (!activeTarget && eatCooldown_ <= 0) {
+    double bestDistSq = 100.0;
+    std::shared_ptr<LivingEntity> best;
+    const Aabb scan = boundingBox().inflate(10.0, 4.0, 10.0);
+    for (Entity *ent : world.entitiesIn(scan)) {
+      if (!ent || ent == this)
+        continue;
+      auto *living = dynamic_cast<LivingEntity *>(ent);
+      if (!living || !canEat(*living))
+        continue;
+      const double d2 = distanceToSqr(*living);
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        best = std::dynamic_pointer_cast<LivingEntity>(
+            living->weak_from_this().lock());
+      }
+    }
+    if (best) {
+      tongueTarget_ = best;
+      setTongueTarget(best.get());
+      tongueTimer_ = 0;
+      activeTarget = std::move(best);
+    }
+  }
+
+  if (activeTarget) {
+    lookAt(*activeTarget, 30.0f, 30.0f);
+    setTongueTarget(activeTarget.get());
+    const double dist = std::sqrt(distanceToSqr(*activeTarget));
+    if (dist < 1.75) {
+      if (pose() != Pose::UsingTongue) {
+        world.playSound("minecraft:entity.frog.tongue", SoundSource::Neutral,
+                        position, 2.0f, 1.0f);
+        setPose(Pose::UsingTongue);
+        const Vec3 pull =
+            (position - activeTarget->position).normalize() * 0.75;
+        activeTarget->deltaMovement = pull;
+      }
+      ++tongueTimer_;
+      if (tongueTimer_ >= 6) {
+        eatEntity(world, *activeTarget);
+        tongueTarget_.reset();
+        eraseTongueTarget();
+        setPose(Pose::Standing);
+        tongueTimer_ = 0;
+        eatCooldown_ = 10;
+      }
+    } else {
+      navigation().moveTo(world, activeTarget->position.x,
+                          activeTarget->position.y, activeTarget->position.z,
+                          2.0);
+    }
+  }
+}
+
 void Frog::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
-  goalSelector().addGoal(1, std::make_unique<RandomStrollGoal>(*this, 1.0));
-  goalSelector().addGoal(2, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
-  goalSelector().addGoal(3, std::make_unique<RandomLookAroundGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(2, std::make_unique<RandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(3, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
 }
 
 void Frog::syncDataFields() {

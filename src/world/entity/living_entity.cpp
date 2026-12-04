@@ -1042,6 +1042,72 @@ void LivingEntity::tick(World &world) {
   updatingUsingItem(world);
   if (!isRemoved())
     aiStep(world);
+  if (currentImpulseContextResetGraceTime_ > 0)
+    --currentImpulseContextResetGraceTime_;
+  else if (onGround)
+    ignoreFallDamageFromCurrentImpulse_ = false;
+}
+
+bool LivingEntity::canBeLeashed() const {
+  return !isPlayer() && typeName() != "minecraft:armor_stand" &&
+         typeName() != "minecraft:ender_dragon" &&
+         typeName() != "minecraft:wither" &&
+         typeName() != "minecraft:warden";
+}
+
+void LivingEntity::tickLeash(World &world) {
+  Entity::tickLeash(world);
+}
+
+bool LivingEntity::wasRecentlyStabbed(const Entity &target, int allowedTime,
+                                        std::int64_t gameTime) const {
+  const auto it = recentKineticEnemies_.find(target.id);
+  if (it == recentKineticEnemies_.end())
+    return false;
+  return (gameTime - it->second) < static_cast<std::int64_t>(allowedTime);
+}
+
+void LivingEntity::rememberStabbedEntity(const Entity &target,
+                                         std::int64_t gameTime) {
+  recentKineticEnemies_[target.id] = gameTime;
+}
+
+bool LivingEntity::stabAttack(World &world, EquipmentSlot weaponSlot,
+                              Entity &target, float baseDamage,
+                              bool dealsDamage, bool dealsKnockback,
+                              bool dismounts) {
+  const ItemStack &weaponItem = getItemBySlot(weaponSlot);
+  DamageSource damageSource = DamageSource::fromKind(
+      isPlayer() ? DamageKind::PlayerAttack : DamageKind::MobAttack, this,
+      this);
+  const float postEnchantmentDamage = EnchantmentHelper::modifyDamage(
+      weaponItem, target, damageSource, baseDamage);
+  const bool dealtDamage =
+      dealsDamage && target.hurtServer(world, damageSource, postEnchantmentDamage);
+  bool affected = dealsKnockback || dealtDamage;
+  if (dealsKnockback) {
+    const double kb =
+        0.4 + static_cast<double>(
+                  EnchantmentHelper::modifyKnockback(weaponItem, 0.0f));
+    const double radYaw = static_cast<double>(yaw) * (kPi / 180.0);
+    const double sinYaw = std::sin(radYaw);
+    const double cosYaw = -std::cos(radYaw);
+    if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
+      livingTarget->knockback(world, kb, sinYaw, cosYaw);
+    } else {
+      target.push(-sinYaw * kb, 0.1, -cosYaw * kb);
+    }
+  }
+  if (dismounts && target.isPassenger()) {
+    affected = true;
+    target.stopRiding();
+  }
+  return affected;
+}
+
+void LivingEntity::postPiercingAttack(World &world, EquipmentSlot slot) {
+  (void)world;
+  (void)slot;
 }
 
 void LivingEntity::baseTick(World &world) {
@@ -2190,6 +2256,11 @@ int LivingEntity::calculateFallDamage(double distance,
 
 bool LivingEntity::causeFallDamage(World &world, double distance,
                                    float damageMultiplier, DamageKind kind) {
+  if (ignoreFallDamageFromCurrentImpulse_ &&
+      position.y >= currentImpulseImpactPos_.y - 1.0e-5) {
+    ignoreFallDamageFromCurrentImpulse_ = false;
+    return false;
+  }
   const bool damaged =
       Entity::causeFallDamage(world, distance, damageMultiplier, kind);
   const int dmg = calculateFallDamage(distance, damageMultiplier);
@@ -2268,6 +2339,27 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   }
   if (hasAnyEq)
     addTag(compound, "equipment", std::move(eq));
+  if (const auto &leashData = getLeashData(); leashData.has_value()) {
+    if (auto holder = leashData->leashHolder.lock()) {
+      if (holder->typeName() == "minecraft:leash_knot") {
+        const Pos kp = holder->blockPosition();
+        addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+      } else {
+        nbt::Tag lt = nbt::Tag::makeCompound();
+        lt.put("UUID", makeIntArray({holder->uuid[0], holder->uuid[1],
+                                     holder->uuid[2], holder->uuid[3]}));
+        addTag(compound, "leash", std::move(lt));
+      }
+    } else if (leashData->delayedLeashBlockPos.has_value()) {
+      const Pos &kp = *leashData->delayedLeashBlockPos;
+      addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+    } else if (leashData->delayedLeashUuid.has_value()) {
+      const EntityUuid &u = *leashData->delayedLeashUuid;
+      nbt::Tag lt = nbt::Tag::makeCompound();
+      lt.put("UUID", makeIntArray({u[0], u[1], u[2], u[3]}));
+      addTag(compound, "leash", std::move(lt));
+    }
+  }
 }
 
 void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -2409,6 +2501,24 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
            ++i) {
         if (auto decoded = decodeItemStackNbt(items[i]))
           setItemSlot(kArmorSlots[i], std::move(*decoded));
+      }
+    }
+  }
+
+  setLeashData(std::nullopt);
+  if (const nbt::Tag *leashTag = field(compound, "leash")) {
+    if (leashTag->isIntArray() && leashTag->asInts().size() == 3) {
+      const auto &ints = leashTag->asInts();
+      LeashData data;
+      data.delayedLeashBlockPos = Pos{ints[0], ints[1], ints[2]};
+      setLeashData(std::move(data));
+    } else if (leashTag->isCompound()) {
+      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
+          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
+        const auto &ints = uuidTag->asInts();
+        LeashData data;
+        data.delayedLeashUuid = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
+        setLeashData(std::move(data));
       }
     }
   }

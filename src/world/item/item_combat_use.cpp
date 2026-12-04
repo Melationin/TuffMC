@@ -280,4 +280,343 @@ ItemUseResult fireworkRocketUseOn(World &world, const Item &, ItemStack &stack,
   return result;
 }
 
+namespace {
+
+inline double dotProduct(const Vec3 &a, const Vec3 &b) noexcept {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+struct KineticConditionSpec {
+  bool present = false;
+  int maxDurationTicks = 0;
+  float minSpeed = 0.0f;
+  float minRelativeSpeed = 0.0f;
+
+  bool test(int ticksUsed, double attackerSpeed, double relativeSpeed,
+            double entityFactor) const noexcept {
+    if (!present)
+      return false;
+    return ticksUsed <= maxDurationTicks &&
+           attackerSpeed >= static_cast<double>(minSpeed) * entityFactor &&
+           relativeSpeed >=
+               static_cast<double>(minRelativeSpeed) * entityFactor;
+  }
+};
+
+struct KineticWeaponSpec {
+  int contactCooldownTicks = 10;
+  int delayTicks = 0;
+  KineticConditionSpec dismount;
+  KineticConditionSpec knockback;
+  KineticConditionSpec damage;
+  float forwardMovement = 0.38f;
+  float damageMultiplier = 1.0f;
+  std::string sound;
+  std::string hitSound;
+};
+
+struct SpearAttackRangeSpec {
+  float minReach = 2.0f;
+  float maxReach = 4.5f;
+  float minCreativeReach = 2.0f;
+  float maxCreativeReach = 6.5f;
+  float hitboxMargin = 0.125f;
+};
+
+std::optional<float> readKineticFloat(const nbt::Tag &tag,
+                                      std::string_view key) {
+  const nbt::Tag *f = nbt_util::getField(tag, key);
+  if (!f || !f->isNumeric())
+    return std::nullopt;
+  return f->isInteger() ? static_cast<float>(f->asNumber())
+                        : static_cast<float>(f->asReal());
+}
+
+KineticConditionSpec readKineticCondition(const nbt::Tag &tag,
+                                          std::string_view key) {
+  KineticConditionSpec out;
+  const nbt::Tag *c = nbt_util::getField(tag, key);
+  if (!c || !c->isCompound())
+    return out;
+  out.present = true;
+  out.maxDurationTicks =
+      static_cast<int>(nbt_util::getInt(*c, "max_duration_ticks").value_or(0));
+  out.minSpeed = readKineticFloat(*c, "min_speed").value_or(0.0f);
+  out.minRelativeSpeed =
+      readKineticFloat(*c, "min_relative_speed").value_or(0.0f);
+  return out;
+}
+
+std::string readKineticSoundId(const nbt::Tag &tag, std::string_view key) {
+  const nbt::Tag *f = nbt_util::getField(tag, key);
+  if (!f)
+    return {};
+  if (f->isString())
+    return f->asString();
+  if (f->isCompound()) {
+    if (auto s = nbt_util::getString(*f, "sound_id"))
+      return std::string(*s);
+  }
+  return {};
+}
+
+KineticWeaponSpec resolveKineticWeaponSpec(const Item &item,
+                                           const ItemStack &stack) {
+  KineticWeaponSpec spec;
+  if (stack.components) {
+    if (auto it = stack.components->extraComponents.find("minecraft:kinetic_weapon");
+        it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      spec.contactCooldownTicks = static_cast<int>(
+          nbt_util::getInt(it->second, "contact_cooldown_ticks").value_or(10));
+      spec.delayTicks = static_cast<int>(
+          nbt_util::getInt(it->second, "delay_ticks").value_or(0));
+      spec.dismount = readKineticCondition(it->second, "dismount_conditions");
+      spec.knockback = readKineticCondition(it->second, "knockback_conditions");
+      spec.damage = readKineticCondition(it->second, "damage_conditions");
+      spec.forwardMovement =
+          readKineticFloat(it->second, "forward_movement").value_or(0.0f);
+      spec.damageMultiplier =
+          readKineticFloat(it->second, "damage_multiplier").value_or(1.0f);
+      spec.sound = readKineticSoundId(it->second, "sound");
+      spec.hitSound = readKineticSoundId(it->second, "hit_sound");
+      return spec;
+    }
+  }
+
+  const bool isWood = (&item == &Items::WOODEN_SPEAR);
+  spec.sound =
+      isWood ? "minecraft:item.spear_wood.use" : "minecraft:item.spear.use";
+  spec.hitSound =
+      isWood ? "minecraft:item.spear_wood.hit" : "minecraft:item.spear.hit";
+  spec.contactCooldownTicks = 10;
+  spec.forwardMovement = 0.38f;
+
+  if (&item == &Items::WOODEN_SPEAR) {
+    spec.delayTicks = 15;
+    spec.damageMultiplier = 0.7f;
+    spec.dismount = {true, 100, 14.0f, 0.0f};
+    spec.knockback = {true, 200, 5.1f, 0.0f};
+    spec.damage = {true, 300, 0.0f, 4.6f};
+  } else if (&item == &Items::STONE_SPEAR) {
+    spec.delayTicks = 14;
+    spec.damageMultiplier = 0.82f;
+    spec.dismount = {true, 90, 13.0f, 0.0f};
+    spec.knockback = {true, 180, 5.1f, 0.0f};
+    spec.damage = {true, 275, 0.0f, 4.6f};
+  } else if (&item == &Items::COPPER_SPEAR) {
+    spec.delayTicks = 13;
+    spec.damageMultiplier = 0.82f;
+    spec.dismount = {true, 80, 12.0f, 0.0f};
+    spec.knockback = {true, 165, 5.1f, 0.0f};
+    spec.damage = {true, 250, 0.0f, 4.6f};
+  } else if (&item == &Items::IRON_SPEAR) {
+    spec.delayTicks = 12;
+    spec.damageMultiplier = 0.95f;
+    spec.dismount = {true, 50, 11.0f, 0.0f};
+    spec.knockback = {true, 135, 5.1f, 0.0f};
+    spec.damage = {true, 225, 0.0f, 4.6f};
+  } else if (&item == &Items::GOLDEN_SPEAR) {
+    spec.delayTicks = 14;
+    spec.damageMultiplier = 0.7f;
+    spec.dismount = {true, 70, 13.0f, 0.0f};
+    spec.knockback = {true, 170, 5.1f, 0.0f};
+    spec.damage = {true, 275, 0.0f, 4.6f};
+  } else if (&item == &Items::DIAMOND_SPEAR) {
+    spec.delayTicks = 10;
+    spec.damageMultiplier = 1.075f;
+    spec.dismount = {true, 60, 10.0f, 0.0f};
+    spec.knockback = {true, 130, 5.1f, 0.0f};
+    spec.damage = {true, 200, 0.0f, 4.6f};
+  } else if (&item == &Items::NETHERITE_SPEAR) {
+    spec.delayTicks = 8;
+    spec.damageMultiplier = 1.2f;
+    spec.dismount = {true, 50, 9.0f, 0.0f};
+    spec.knockback = {true, 110, 5.1f, 0.0f};
+    spec.damage = {true, 175, 0.0f, 4.6f};
+  } else {
+    spec.delayTicks = 10;
+    spec.damageMultiplier = 1.0f;
+    spec.damage = {true, 200, 0.0f, 4.6f};
+  }
+  return spec;
+}
+
+SpearAttackRangeSpec resolveSpearAttackRange(const ItemStack &stack) {
+  SpearAttackRangeSpec r;
+  if (stack.components) {
+    if (auto it = stack.components->extraComponents.find("minecraft:attack_range");
+        it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      r.minReach = readKineticFloat(it->second, "min_reach").value_or(0.0f);
+      r.maxReach = readKineticFloat(it->second, "max_reach").value_or(3.0f);
+      r.minCreativeReach =
+          readKineticFloat(it->second, "min_creative_reach").value_or(0.0f);
+      r.maxCreativeReach =
+          readKineticFloat(it->second, "max_creative_reach").value_or(5.0f);
+      r.hitboxMargin =
+          readKineticFloat(it->second, "hitbox_margin").value_or(0.3f);
+    }
+  }
+  return r;
+}
+
+bool spearRayIntersectsAabb(Vec3 from, Vec3 to, const Aabb &box,
+                            double &outT) {
+  if (box.contains(from)) {
+    outT = 0.0;
+    return true;
+  }
+  const Vec3 dir = to - from;
+  double tMin = 0.0;
+  double tMax = 1.0;
+  auto testAxis = [&](double start, double delta, double minB, double maxB) {
+    if (std::abs(delta) < 1.0e-12)
+      return start >= minB && start <= maxB;
+    const double inv = 1.0 / delta;
+    double t1 = (minB - start) * inv;
+    double t2 = (maxB - start) * inv;
+    if (t1 > t2)
+      std::swap(t1, t2);
+    tMin = std::max(tMin, t1);
+    tMax = std::min(tMax, t2);
+    return tMin <= tMax;
+  };
+  if (!testAxis(from.x, dir.x, box.minX, box.maxX) ||
+      !testAxis(from.y, dir.y, box.minY, box.maxY) ||
+      !testAxis(from.z, dir.z, box.minZ, box.maxZ)) {
+    return false;
+  }
+  outT = tMin;
+  return true;
+}
+
+Vec3 entityKnownSpeedPerSec(const Entity &e) {
+  Vec3 perTick = e.deltaMovement;
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&e)) {
+    perTick = living->knownSpeed();
+  }
+  return perTick * 20.0;
+}
+
+} // namespace
+
+ItemUseResult spearUse(World &world, const Item &item, ItemStack &stack,
+                       const ItemUseParams &params) {
+  ItemUseResult result;
+  if (params.player) {
+    params.player->clearStabbedEntities();
+    const EquipmentSlot hand = resolveUsedHand(*params.player, stack);
+    params.player->startUsingItem(hand, stack, 72000);
+    const KineticWeaponSpec spec = resolveKineticWeaponSpec(item, stack);
+    if (!spec.sound.empty()) {
+      world.playSound(spec.sound, SoundSource::Players, params.player->position,
+                      1.0f, 1.0f);
+    }
+  }
+  result.outcome = InteractionOutcome::Consume;
+  return result;
+}
+
+void spearOnUseTick(World &world, const Item &item, ItemStack &stack,
+                    const ItemUseParams &params, int remainingUseTicks) {
+  if (!params.player)
+    return;
+  ServerPlayer &player = *params.player;
+  const KineticWeaponSpec spec = resolveKineticWeaponSpec(item, stack);
+  int ticksUsed = 72000 - remainingUseTicks;
+  if (ticksUsed < spec.delayTicks)
+    return;
+  ticksUsed -= spec.delayTicks;
+
+  const Vec3 look = player.getLookAngle();
+  const Vec3 attackerSpeed = entityKnownSpeedPerSec(player);
+  const double attackerSpeedProj = dotProduct(look, attackerSpeed);
+
+  const SpearAttackRangeSpec range = resolveSpearAttackRange(stack);
+  const double minR =
+      static_cast<double>(player.creative ? range.minCreativeReach : range.minReach);
+  const double maxR =
+      static_cast<double>(player.creative ? range.maxCreativeReach : range.maxReach);
+  const double moveComp = std::max(0.0, dotProduct(player.knownSpeed(), look));
+  const Vec3 eye = player.eyePosition();
+  const Vec3 from = eye + look * minR;
+  Vec3 to = eye + look * (maxR + moveComp);
+  const BlockHitResult blockHit = world.clipBlock(eye, to, false);
+  if (blockHit.hit &&
+      (blockHit.location - eye).lengthSqr() < (to - eye).lengthSqr()) {
+    to = blockHit.location;
+    if ((to - eye).lengthSqr() < (from - eye).lengthSqr())
+      return;
+  }
+
+  const double margin = static_cast<double>(range.hitboxMargin);
+  const Aabb searchBox =
+      Aabb::ofSize(from, margin, margin, margin)
+          .expandTowards(to - from)
+          .inflate(1.0);
+  struct Candidate {
+    Entity *entity = nullptr;
+    double t = 0.0;
+  };
+  std::vector<Candidate> hits;
+  for (Entity *e : world.entitiesIn(searchBox)) {
+    if (!e || e == &player || e->isRemoved() || !e->isAlive() ||
+        e->isInvulnerable() || e->isSpectator() ||
+        player.isPassengerOfSameVehicle(*e)) {
+      continue;
+    }
+    if (const auto *otherPlayer = dynamic_cast<const ServerPlayer *>(e)) {
+      if (!otherPlayer->canHarmPlayer(world, player))
+        continue;
+    }
+    double t = 0.0;
+    if (spearRayIntersectsAabb(from, to, e->boundingBox().inflate(margin), t))
+      hits.push_back({e, t});
+  }
+  std::sort(hits.begin(), hits.end(),
+            [](const Candidate &a, const Candidate &b) { return a.t < b.t; });
+
+  const EquipmentSlot hand = player.usedItemHand();
+  double baseDamage = player.attributeValue(AttributeId::AttackDamage);
+  baseDamage += static_cast<double>(item.attackDamageBonus());
+
+  bool affected = false;
+  const std::int64_t gameTime = world.gameTime();
+  for (const Candidate &cand : hits) {
+    Entity *other = cand.entity;
+    if (player.wasRecentlyStabbed(*other, spec.contactCooldownTicks, gameTime))
+      continue;
+    player.rememberStabbedEntity(*other, gameTime);
+    const double targetSpeedProj =
+        dotProduct(look, entityKnownSpeedPerSec(*other));
+    const double relativeSpeed =
+        std::max(0.0, attackerSpeedProj - targetSpeedProj);
+    const bool dealsDismount =
+        spec.dismount.test(ticksUsed, attackerSpeedProj, relativeSpeed, 1.0);
+    const bool dealsKnockback =
+        spec.knockback.test(ticksUsed, attackerSpeedProj, relativeSpeed, 1.0);
+    const bool dealsDamage =
+        spec.damage.test(ticksUsed, attackerSpeedProj, relativeSpeed, 1.0);
+    if (dealsDismount || dealsKnockback || dealsDamage) {
+      const float damageDealt =
+          static_cast<float>(baseDamage) +
+          std::floor(static_cast<float>(relativeSpeed) * spec.damageMultiplier);
+      affected |= player.stabAttack(world, hand, *other, damageDealt,
+                                    dealsDamage, dealsKnockback, dealsDismount);
+    }
+  }
+  if (affected && !spec.hitSound.empty()) {
+    world.playSound(spec.hitSound, SoundSource::Players, player.position, 1.0f,
+                    1.0f);
+  }
+}
+
+ItemUseResult spearReleaseUsing(World &, const Item &, ItemStack &,
+                                const ItemUseParams &params, int) {
+  if (params.player)
+    params.player->clearStabbedEntities();
+  ItemUseResult result;
+  result.outcome = InteractionOutcome::Pass;
+  return result;
+}
+
 } // namespace tuff

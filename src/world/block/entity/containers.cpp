@@ -1,10 +1,22 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/mob/ageable_mob.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
+#include "tuff/world/entity/mob/livestock.hpp"
+#include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
+#include "tuff/world/entity/mob/wither.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/potion_brewing.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -23,7 +35,6 @@
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
-#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 
 namespace tuff {
 namespace {
@@ -239,16 +250,31 @@ const Item *tryPickupFluidWithBucket(World &world, Pos target) {
   return nullptr;
 }
 
+void emitDispenseEvents(World &world, Pos pos, Direction facing,
+                        int soundEvent) {
+  world.levelEvent(soundEvent, pos, 0);
+  world.levelEvent(LevelEvents::PARTICLES_SHOOT_SMOKE, pos,
+                   static_cast<int>(facing));
+}
+
 ItemStack consumeDispenseRemainder(World &world, Pos pos, Direction facing,
                                    DispenserBlockEntity &entity,
                                    ItemStack dispensed,
-                                   const ItemStack &remainder) {
+                                   const ItemStack &remainder,
+                                   bool emitEvents = true) {
   --dispensed.count;
-  if (dispensed.empty())
+  if (dispensed.empty()) {
+    if (emitEvents)
+      emitDispenseEvents(world, pos, facing,
+                         LevelEvents::SOUND_DISPENSER_DISPENSE);
     return remainder;
+  }
   ItemStack leftover = entity.insertItem(world, remainder);
   if (!leftover.empty())
     spawnDefaultDispensedItem(world, pos, facing, leftover);
+  if (emitEvents)
+    emitDispenseEvents(world, pos, facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
   return dispensed;
 }
 
@@ -2226,20 +2252,29 @@ bool canSurviveFireAt(World &world, Pos p, bool soul) {
 
 ItemStack dispenseTnt(const DispenseSource &source, const Item &item,
                       ItemStack stack) {
-  if (!source.world.rules.tntExplodes)
+  if (!source.world.rules.tntExplodes) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
     return stack;
+  }
   const Pos target = source.pos.relative(source.facing);
   source.world.spawnPrimedTnt(
       {target.x + 0.5, static_cast<double>(target.y), target.z + 0.5});
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack), "dispense_tnt");
 }
 
 ItemStack dispenseFlintAndSteel(const DispenseSource &source, const Item &,
                                 ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target))
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
     return stack;
+  }
   const BlockState targetState = source.world.getBlock(target);
+  bool success = false;
   if (isAirState(targetState)) {
     const bool soul = canSurviveFireAt(source.world, target, true);
     if (soul || canSurviveFireAt(source.world, target, false)) {
@@ -2247,40 +2282,58 @@ ItemStack dispenseFlintAndSteel(const DispenseSource &source, const Item &,
           target,
           soul ? Blocks::SOUL_FIRE.defaultState() : Blocks::FIRE.defaultState(),
           3);
+      source.world.gameEvent(GameEventId::BlockPlace, target,
+                             GameEventContext::of(source.state));
       stack.hurtAndBreak(1, false);
       source.world.log.push_back(
           {"dispense_fire", source.pos,
            soul ? "minecraft:soul_fire" : "minecraft:fire"});
+      success = true;
     }
-    return stack;
-  }
-  if (canLightFlameTarget(source.world, targetState)) {
+  } else if (canLightFlameTarget(source.world, targetState)) {
     source.world.setBlock(target, targetState.with("lit", "true"), 3);
+    source.world.gameEvent(GameEventId::BlockChange, target,
+                           GameEventContext::of(source.state));
     stack.hurtAndBreak(1, false);
     source.world.log.push_back(
         {"dispense_ignite_block", source.pos, targetState.name()});
-    return stack;
-  }
-  if (targetState.is(Blocks::TNT)) {
+    success = true;
+  } else if (targetState.is(Blocks::TNT)) {
     if (source.world.primeTntBlock(target)) {
       stack.hurtAndBreak(1, false);
       source.world.log.push_back(
           {"dispense_ignite_tnt", source.pos, "minecraft:tnt"});
+      success = true;
     }
   }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     success ? LevelEvents::SOUND_DISPENSER_DISPENSE
+                             : LevelEvents::SOUND_DISPENSER_FAIL);
   return stack;
 }
 
 ItemStack dispenseBoneMeal(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target))
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
     return stack;
+  }
   const BlockState targetState = source.world.getBlock(target);
-  if (targetState.block().performBonemeal(source.world, target, targetState)) {
+  const bool grew =
+      targetState.block().performBonemeal(source.world, target, targetState) ||
+      growWaterPlant(source.world, target, std::nullopt);
+  if (grew) {
+    source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_PLANT_GROWTH,
+                            target, 15);
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return consumeDispensedItem(source, item, std::move(stack),
                                 "dispense_bone_meal");
   }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_FAIL);
   return stack;
 }
 
@@ -2346,6 +2399,8 @@ ItemStack dispenseProjectileWithParams(const DispenseSource &source,
               static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
               velocity, inaccuracy);
   source.world.addEntity(std::move(proj));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_PROJECTILE_LAUNCH);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_projectile");
 }
@@ -2380,6 +2435,8 @@ ItemStack dispenseMinecart(const DispenseSource &source, const Item &item,
   if (!cart)
     return defaultDispenseItemBehavior(source, item, std::move(stack));
   source.world.addEntity(std::move(cart));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_minecart");
 }
@@ -2412,21 +2469,31 @@ ItemStack dispenseBoat(const DispenseSource &source, const Item &item,
     return defaultDispenseItemBehavior(source, item, std::move(stack));
   boat->yaw = directionToYaw(source.facing);
   source.world.addEntity(std::move(boat));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack), "dispense_boat");
 }
 
 ItemStack dispenseArmorStand(const DispenseSource &source, const Item &item,
                              ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target))
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
+  }
   const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y),
                       target.z + 0.5};
   auto stand = createEntityById(source.world, item.spawnEntityType(), spawnPos);
-  if (!stand)
+  if (!stand) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
+  }
   stand->yaw = directionToYaw(source.facing);
   source.world.addEntity(std::move(stand));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_armor_stand");
 }
@@ -2434,13 +2501,19 @@ ItemStack dispenseArmorStand(const DispenseSource &source, const Item &item,
 ItemStack dispenseSpawnEgg(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target))
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
+  }
   const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y),
                       target.z + 0.5};
   auto entity = createEntityById(source.world, item.spawnEntityType(), spawnPos);
-  if (!entity)
+  if (!entity) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
+  }
   const float yaw = directionToYaw(source.facing);
   entity->yaw = yaw;
   entity->oldYaw = yaw;
@@ -2455,6 +2528,8 @@ ItemStack dispenseSpawnEgg(const DispenseSource &source, const Item &item,
   if (stack.components && stack.components->customName)
     entity->setCustomName(stack.components->customName);
   source.world.addEntity(std::move(entity));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_spawn_egg");
 }
@@ -2479,11 +2554,14 @@ ItemStack dispenseFireCharge(const DispenseSource &source, const Item &item,
   fireball->assignDirectionalMovement(
       dir, AbstractHurtingProjectile::kInitialAccelerationPower);
   source.world.addEntity(std::move(fireball));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_BLAZE_FIREBALL);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_fire_charge");
 }
 
-ItemStack dispenseSplashPotion(const DispenseSource &source, const Item &item,
+template <typename PotionEntity>
+ItemStack dispenseThrownPotion(const DispenseSource &source, const Item &item,
                                ItemStack stack) {
   const Pos step = Pos{}.relative(source.facing);
   const Vec3 spawnPos{source.pos.x + 0.5 + step.x * 0.7,
@@ -2491,15 +2569,38 @@ ItemStack dispenseSplashPotion(const DispenseSource &source, const Item &item,
                       source.pos.z + 0.5 + step.z * 0.7};
   ItemStack single = stack;
   single.count = 1;
-  auto proj = std::make_shared<ThrownPotion>(std::move(single));
+  auto proj = std::make_shared<PotionEntity>(std::move(single));
   proj->setPos(spawnPos);
   proj->oldPosition = spawnPos;
   proj->shoot(source.world, static_cast<double>(step.x),
               static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
               1.375f, 3.0f);
   source.world.addEntity(std::move(proj));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_PROJECTILE_LAUNCH);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_projectile");
+}
+
+ItemStack dispenseFireworkRocket(const DispenseSource &source, const Item &item,
+                                 ItemStack stack) {
+  const Pos step = Pos{}.relative(source.facing);
+  constexpr double kOffset = 0.5000099999997474;
+  const Vec3 spawnPos{source.pos.x + 0.5 + step.x * kOffset,
+                      source.pos.y + 0.5 + step.y * kOffset,
+                      source.pos.z + 0.5 + step.z * kOffset};
+  ItemStack single = stack;
+  single.count = 1;
+  auto rocket = std::make_shared<FireworkRocketEntity>(
+      source.world, spawnPos, std::move(single), nullptr, true);
+  rocket->shoot(source.world, static_cast<double>(step.x),
+                static_cast<double>(step.y), static_cast<double>(step.z), 0.5f,
+                1.0f);
+  source.world.addEntity(std::move(rocket));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_FIREWORK_SHOOT);
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_firework");
 }
 
 ItemStack dispenseMobBucket(const DispenseSource &source, const Item &item,
@@ -2540,14 +2641,55 @@ ItemStack dispenseMobBucket(const DispenseSource &source, const Item &item,
 ItemStack dispenseShears(const DispenseSource &source, const Item &,
                          ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target))
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
     return stack;
+  }
+  const BlockState targetState = source.world.getBlock(target);
+  if (source.world.hasTag(targetState, BlockTag::Beehives) &&
+      targetState.hasProperty("honey_level")) {
+    const int honeyLevel = propertyValue(targetState, PropertyKind::HoneyLevel, 0);
+    if (honeyLevel >= 5) {
+      source.world.spawnItem(target, itemStack(Items::HONEYCOMB, 3));
+      source.world.playSound("minecraft:block.beehive.shear", SoundSource::Blocks,
+                             target, 1.0f, 1.0f);
+      const BlockState resetState =
+          targetState.with(PropertyKind::HoneyLevel, std::uint8_t{0});
+      source.world.setBlock(target, resetState, 3);
+      if (auto hive = beehiveEntityAt(source.world, target)) {
+        if (!BeehiveBlockEntity::isSedated(source.world, target)) {
+          hive->emptyAllLivingFromHive(source.world, target, resetState,
+                                       nullptr, BeeReleaseStatus::BeeReleased);
+        }
+      }
+      source.world.gameEvent(GameEventId::Shear, target,
+                             GameEventContext::of(source.state));
+      stack.hurtAndBreak(1, false, &source.world.random);
+      source.world.log.push_back(
+          {"dispense_shears", source.pos, "minecraft:honeycomb"});
+      emitDispenseEvents(source.world, source.pos, source.facing,
+                         LevelEvents::SOUND_DISPENSER_DISPENSE);
+      return stack;
+    }
+  }
   const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
                  static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
                  target.z + 1.0};
   for (Entity *e : source.world.entitiesIn(box)) {
     if (!e || e->isRemoved() || !e->isAlive() || e->isSpectator())
       continue;
+    if (auto *mob = dynamic_cast<Mob *>(e); mob && mob->isLeashed()) {
+      mob->setLeashed(false);
+      source.world.spawnItemAt(mob->position + Vec3{0.0, 0.5, 0.0},
+                               itemStack(Items::LEAD, 1));
+      stack.hurtAndBreak(1, false, &source.world.random);
+      source.world.log.push_back(
+          {"dispense_shears", source.pos, "minecraft:lead"});
+      emitDispenseEvents(source.world, source.pos, source.facing,
+                         LevelEvents::SOUND_DISPENSER_DISPENSE);
+      return stack;
+    }
     if (auto *sheep = dynamic_cast<Sheep *>(e)) {
       if (!sheep->isSheared() && !sheep->isBaby()) {
         std::string woolId(Sheep::woolItemNameForColor(sheep->color()));
@@ -2575,8 +2717,10 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
               }
             });
         sheep->setSheared(true);
-        stack.hurtAndBreak(1, false);
+        stack.hurtAndBreak(1, false, &source.world.random);
         source.world.log.push_back({"dispense_shears", source.pos, woolId});
+        emitDispenseEvents(source.world, source.pos, source.facing,
+                           LevelEvents::SOUND_DISPENSER_DISPENSE);
         return stack;
       }
     } else if (auto *golem = dynamic_cast<SnowGolem *>(e)) {
@@ -2588,9 +2732,11 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
                   golem->position + Vec3{0.0, golem->eyeHeight(), 0.0}, drop);
             });
         golem->setPumpkin(false);
-        stack.hurtAndBreak(1, false);
+        stack.hurtAndBreak(1, false, &source.world.random);
         source.world.log.push_back(
             {"dispense_shears", source.pos, "minecraft:carved_pumpkin"});
+        emitDispenseEvents(source.world, source.pos, source.facing,
+                           LevelEvents::SOUND_DISPENSER_DISPENSE);
         return stack;
       }
     } else if (auto *mooshroom = dynamic_cast<Mooshroom *>(e)) {
@@ -2602,8 +2748,10 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
         mooshroom->shear(source.world, SoundSource::Blocks, stack);
         source.world.gameEvent(GameEventId::Shear, target,
                                GameEventContext::of(source.state));
-        stack.hurtAndBreak(1, false);
+        stack.hurtAndBreak(1, false, &source.world.random);
         source.world.log.push_back({"dispense_shears", source.pos, dropName});
+        emitDispenseEvents(source.world, source.pos, source.facing,
+                           LevelEvents::SOUND_DISPENSER_DISPENSE);
         return stack;
       }
     } else if (auto *bogged = dynamic_cast<Bogged *>(e)) {
@@ -2611,23 +2759,29 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
         bogged->shear(source.world, SoundSource::Blocks, stack);
         source.world.gameEvent(GameEventId::Shear, target,
                                GameEventContext::of(source.state));
-        stack.hurtAndBreak(1, false);
+        stack.hurtAndBreak(1, false, &source.world.random);
         source.world.log.push_back(
             {"dispense_shears", source.pos, "minecraft:bogged"});
+        emitDispenseEvents(source.world, source.pos, source.facing,
+                           LevelEvents::SOUND_DISPENSER_DISPENSE);
         return stack;
       }
     }
   }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_FAIL);
   return stack;
 }
 
 std::optional<EquipmentSlot> armorSlotForEquipKind(EquipSlotKind kind) noexcept {
   switch (kind) {
-  case EquipSlotKind::Feet:  return EquipmentSlot::Feet;
-  case EquipSlotKind::Legs:  return EquipmentSlot::Legs;
-  case EquipSlotKind::Chest: return EquipmentSlot::Chest;
-  case EquipSlotKind::Head:  return EquipmentSlot::Head;
-  default:                   return std::nullopt;
+  case EquipSlotKind::Feet:   return EquipmentSlot::Feet;
+  case EquipSlotKind::Legs:   return EquipmentSlot::Legs;
+  case EquipSlotKind::Chest:  return EquipmentSlot::Chest;
+  case EquipSlotKind::Head:   return EquipmentSlot::Head;
+  case EquipSlotKind::Body:   return EquipmentSlot::Body;
+  case EquipSlotKind::Saddle: return EquipmentSlot::Saddle;
+  default:                    return std::nullopt;
   }
 }
 
@@ -2641,8 +2795,51 @@ int armorStandSlotFilterBit(EquipmentSlot slot) noexcept {
   }
 }
 
-bool canDispenserEquipSlot(const LivingEntity &living,
-                           EquipmentSlot slot) noexcept {
+bool isNautilusArmorItemLocal(const Item &item) noexcept {
+  return item.id() == Items::COPPER_NAUTILUS_ARMOR.id() ||
+         item.id() == Items::IRON_NAUTILUS_ARMOR.id() ||
+         item.id() == Items::GOLDEN_NAUTILUS_ARMOR.id() ||
+         item.id() == Items::DIAMOND_NAUTILUS_ARMOR.id() ||
+         item.id() == Items::NETHERITE_NAUTILUS_ARMOR.id() ||
+         item.name().ends_with("_nautilus_armor");
+}
+
+bool canDispenserEquipSlot(const LivingEntity &living, EquipmentSlot slot,
+                           const Item &item) noexcept {
+  if (slot == EquipmentSlot::Saddle) {
+    if (const auto *pig = dynamic_cast<const Pig *>(&living))
+      return !pig->isBaby();
+    if (const auto *strider = dynamic_cast<const Strider *>(&living))
+      return !strider->isBaby();
+    if (const auto *horse = dynamic_cast<const AbstractHorse *>(&living))
+      return !horse->isBaby() && horse->isTamed();
+    if (const auto *nautilus = dynamic_cast<const AbstractNautilus *>(&living))
+      return !nautilus->isBaby() && nautilus->isTamed();
+    return false;
+  }
+  if (slot == EquipmentSlot::Body) {
+    if (const auto *wolf = dynamic_cast<const Wolf *>(&living)) {
+      return wolf->isTame() && !wolf->isBaby() &&
+             item.id() == Items::WOLF_ARMOR.id();
+    }
+    if (const auto *ghast = dynamic_cast<const HappyGhast *>(&living)) {
+      return !ghast->isBaby() &&
+             itemHasTag(item, "minecraft:harnesses").value_or(false);
+    }
+    if (const auto *nautilus = dynamic_cast<const AbstractNautilus *>(&living)) {
+      return !nautilus->isBaby() && nautilus->isTamed() &&
+             isNautilusArmorItemLocal(item);
+    }
+    if (const auto *horse = dynamic_cast<const AbstractHorse *>(&living)) {
+      if (!horse->isTamed())
+        return false;
+      const std::string_view tid = horse->typeName();
+      if (tid == "minecraft:llama" || tid == "minecraft:trader_llama")
+        return itemHasTag(item, "minecraft:wool_carpets").value_or(false);
+      return item.name().ends_with("_horse_armor");
+    }
+    return false;
+  }
   if (dynamic_cast<const ServerPlayer *>(&living) != nullptr)
     return true;
   if (const auto *stand = dynamic_cast<const ArmorStand *>(&living)) {
@@ -2673,17 +2870,21 @@ bool tryDispenseArmor(const DispenseSource &source, const Item &item,
       continue;
     if (!living->getItemBySlot(eqSlot).empty())
       continue;
-    if (!canDispenserEquipSlot(*living, eqSlot))
+    if (!canDispenserEquipSlot(*living, eqSlot, item))
       continue;
     ItemStack equip = stack;
     equip.count = 1;
     living->setItemSlot(eqSlot, std::move(equip));
-    if (auto *mob = dynamic_cast<Mob *>(living))
+    if (auto *mob = dynamic_cast<Mob *>(living)) {
+      mob->setDropChance(eqSlot, 2.0f);
       mob->setPersistenceRequired();
+    }
     --stack.count;
     if (stack.count <= 0)
       stack = {};
     source.world.log.push_back({"dispense_armor", source.pos, item.name()});
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
     return true;
   }
   return false;
@@ -2691,8 +2892,11 @@ bool tryDispenseArmor(const DispenseSource &source, const Item &item,
 
 ItemStack dispenseArmor(const DispenseSource &source, const Item &item,
                         ItemStack stack) {
-  if (const auto eqSlot = armorSlotForEquipKind(item.equipSlot());
-      eqSlot && tryDispenseArmor(source, item, stack, *eqSlot)) {
+  const std::optional<EquipmentSlot> eqSlot =
+      item.id() == Items::SADDLE.id()
+          ? std::optional<EquipmentSlot>(EquipmentSlot::Saddle)
+          : armorSlotForEquipKind(item.equipSlot());
+  if (eqSlot && tryDispenseArmor(source, item, stack, *eqSlot)) {
     return stack;
   }
   return defaultDispenseItemBehavior(source, item, std::move(stack));
@@ -2718,6 +2922,8 @@ ItemStack dispenseCarvedPumpkin(const DispenseSource &source, const Item &item,
                              EntitySpawnReason::Triggered);
         }
         source.world.addEntity(std::move(golem));
+        emitDispenseEvents(source.world, source.pos, source.facing,
+                           LevelEvents::SOUND_DISPENSER_DISPENSE);
         return consumeDispensedItem(source, item, std::move(stack),
                                     "dispense_golem");
       }
@@ -2748,14 +2954,50 @@ ItemStack dispenseCarvedPumpkin(const DispenseSource &source, const Item &item,
                                  EntitySpawnReason::Triggered);
             }
             source.world.addEntity(std::move(golem));
+            emitDispenseEvents(source.world, source.pos, source.facing,
+                               LevelEvents::SOUND_DISPENSER_DISPENSE);
             return consumeDispensedItem(source, item, std::move(stack),
                                         "dispense_golem");
           }
         }
       }
     }
+    const BlockState copperState = source.world.getBlock(below1);
+    if (source.world.hasTag(copperState, BlockTag::Copper)) {
+      if (const auto weatherState =
+              copperWeatherStateFromCopperBlock(copperState.block())) {
+        if (auto golem = createEntityById(
+                source.world, "minecraft:copper_golem",
+                {target.x + 0.5, static_cast<double>(target.y) + 0.05,
+                 target.z + 0.5})) {
+          source.world.setBlock(below1, airState(), 3);
+          const Block &chestBlock =
+              copperChestBlockForWeatherState(*weatherState);
+          const Direction chestFacing =
+              (source.facing == Direction::Up ||
+               source.facing == Direction::Down)
+                  ? Direction::North
+                  : opposite(source.facing);
+          const BlockState chestState = chestBlock.defaultState().with(
+              "facing", directionName(chestFacing));
+          source.world.setBlock(below1, chestState, 3);
+          if (auto *mob = dynamic_cast<Mob *>(golem.get()))
+            mob->setSpawnReason(EntitySpawnReason::Triggered);
+          if (auto *copper = dynamic_cast<CopperGolem *>(golem.get()))
+            copper->spawn(source.world, *weatherState);
+          source.world.addEntity(std::move(golem));
+          emitDispenseEvents(source.world, source.pos, source.facing,
+                             LevelEvents::SOUND_DISPENSER_DISPENSE);
+          return consumeDispensedItem(source, item, std::move(stack),
+                                      "dispense_golem");
+        }
+      }
+    }
   }
-  tryDispenseArmor(source, item, stack, EquipmentSlot::Head);
+  if (!tryDispenseArmor(source, item, stack, EquipmentSlot::Head)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+  }
   return stack;
 }
 
@@ -2763,18 +3005,310 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
                               ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
   if (source.world.isLoaded(target)) {
-    const FluidState fs = fluidStateOf(source.world.getBlock(target));
+    const BlockState targetState = source.world.getBlock(target);
+    if (source.world.hasTag(targetState, BlockTag::Beehives) &&
+        targetState.hasProperty("honey_level") &&
+        propertyValue(targetState, PropertyKind::HoneyLevel, 0) >= 5) {
+      const BlockState resetState =
+          targetState.with(PropertyKind::HoneyLevel, std::uint8_t{0});
+      source.world.setBlock(target, resetState, 3);
+      if (auto hive = beehiveEntityAt(source.world, target)) {
+        if (!BeehiveBlockEntity::isSedated(source.world, target)) {
+          hive->emptyAllLivingFromHive(source.world, target, resetState,
+                                       nullptr, BeeReleaseStatus::BeeReleased);
+        }
+      }
+      source.world.gameEvent(GameEventId::FluidPickup, source.pos,
+                             GameEventContext::of(source.state));
+      source.world.log.push_back(
+          {"dispense_pickup", source.pos, "minecraft:honey_bottle"});
+      return consumeDispenseRemainder(source.world, source.pos, source.facing,
+                                      source.entity, std::move(stack),
+                                      itemStack(Items::HONEY_BOTTLE, 1));
+    }
+    const FluidState fs = fluidStateOf(targetState);
     if (!fs.isEmpty() && Fluids::water().isSame(fs.getType()) &&
         fs.isSource()) {
       ItemComponentData comp;
       comp.potionId = "minecraft:water";
       ItemStack waterBottle =
           withItemComponents(itemStack(Items::POTION, 1), std::move(comp));
+      source.world.gameEvent(GameEventId::FluidPickup, source.pos,
+                             GameEventContext::of(source.state));
       source.world.log.push_back(
           {"dispense_pickup", source.pos, "minecraft:potion"});
       return consumeDispenseRemainder(source.world, source.pos, source.facing,
                                       source.entity, std::move(stack),
                                       std::move(waterBottle));
+    }
+  }
+  return defaultDispenseItemBehavior(source, item, std::move(stack));
+}
+
+ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
+                           ItemStack stack) {
+  const Block *blk = item.primaryBlock();
+  const Pos target = source.pos.relative(source.facing);
+  if (!blk || !source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+    return stack;
+  }
+  const BlockState existing = source.world.getBlock(target);
+  if (!isAirState(existing) && !isReplaceable(existing)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+    return stack;
+  }
+  const Direction clickedFace =
+      isAirState(source.world.getBlock(target.relative(Direction::Down)))
+          ? source.facing
+          : Direction::Up;
+  const BlockState placed =
+      blk->defaultState().with("facing", directionName(clickedFace));
+  source.world.setBlock(target, placed, 3);
+  if (auto be = source.world.getBlockEntity(target)) {
+    if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get());
+        shulker && stack.components) {
+      const std::size_t n = std::min<std::size_t>(
+          stack.components->containerItems.size(),
+          static_cast<std::size_t>(shulker->containerSize()));
+      for (std::size_t i = 0; i < n; ++i)
+        shulker->setItem(static_cast<int>(i), stack.components->containerItems[i]);
+      if (stack.components->customName &&
+          !stack.components->customName->empty()) {
+        if (!shulker->extraNbt || !shulker->extraNbt->isCompound()) {
+          shulker->extraNbt =
+              std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+        }
+        shulker->extraNbt->asCompound()["CustomName"] =
+            nbt::Tag::makeString(*stack.components->customName);
+      }
+      if (auto it = stack.components->extraComponents.find("minecraft:lock");
+          it != stack.components->extraComponents.end() && !it->second.isEnd()) {
+        shulker->lockKey = it->second;
+      }
+      shulker->setChanged(source.world);
+    }
+  }
+  source.world.gameEvent(GameEventId::BlockPlace, target,
+                         GameEventContext::of(source.state));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_shulker_box");
+}
+
+ItemStack dispenseHoneycomb(const DispenseSource &source, const Item &item,
+                            ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+    return stack;
+  }
+  const BlockState targetState = source.world.getBlock(target);
+  if (const auto waxed = blockStateForCopperWaxOn(targetState)) {
+    source.world.setBlock(target, *waxed, 11);
+    source.world.gameEvent(GameEventId::BlockChange, target,
+                           GameEventContext::of(source.state));
+    source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, target, 0);
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return consumeDispensedItem(source, item, std::move(stack), "dispense_wax");
+  }
+  if (auto sign = signEntityAt(source.world, target); sign && !sign->isWaxed) {
+    sign->setWaxed(true);
+    source.world.gameEvent(GameEventId::BlockChange, target,
+                           GameEventContext::of(source.state));
+    source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, target, 0);
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return consumeDispensedItem(source, item, std::move(stack), "dispense_wax");
+  }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_FAIL);
+  return stack;
+}
+
+ItemStack dispenseBrush(const DispenseSource &source, const Item &,
+                        ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+    return stack;
+  }
+  const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
+                 static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
+                 target.z + 1.0};
+  for (Entity *e : source.world.entitiesIn(box)) {
+    auto *armadillo = dynamic_cast<Armadillo *>(e);
+    if (!armadillo || armadillo->isRemoved() || !armadillo->isAlive() ||
+        armadillo->isSpectator() || armadillo->isBaby()) {
+      continue;
+    }
+    bool droppedAny = false;
+    if (const LootTable *table =
+            source.world.lootTables().find("minecraft:brush/armadillo")) {
+      LootParams params;
+      params.world = &source.world;
+      params.origin = armadillo->position;
+      params.thisEntity = armadillo;
+      params.tool = &stack;
+      for (ItemStack &drop : table->getRandomItems(params)) {
+        if (!drop.empty()) {
+          source.world.spawnItemAt(armadillo->position + Vec3{0.0, 0.25, 0.0},
+                                   std::move(drop));
+          droppedAny = true;
+        }
+      }
+    }
+    if (!droppedAny) {
+      source.world.spawnItemAt(armadillo->position + Vec3{0.0, 0.25, 0.0},
+                               itemStack(Items::ARMADILLO_SCUTE, 1));
+    }
+    source.world.gameEvent(GameEventId::EntityInteract, target,
+                           GameEventContext::of(source.state));
+    stack.hurtAndBreak(16, false, &source.world.random);
+    source.world.log.push_back(
+        {"dispense_brush", source.pos, "minecraft:armadillo_scute"});
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return stack;
+  }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_FAIL);
+  return stack;
+}
+
+ItemStack dispenseGlowstone(const DispenseSource &source, const Item &item,
+                            ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target))
+    return defaultDispenseItemBehavior(source, item, std::move(stack));
+  const BlockState targetState = source.world.getBlock(target);
+  if (!targetState.is(Blocks::RESPAWN_ANCHOR))
+    return defaultDispenseItemBehavior(source, item, std::move(stack));
+  const int charges = propertyValue(targetState, PropertyKind::Charges, 0);
+  if (charges < 4) {
+    const BlockState next =
+        targetState.with(PropertyKind::Charges, static_cast<std::uint8_t>(charges + 1));
+    source.world.setBlock(target, next, 3);
+    source.world.gameEvent(GameEventId::BlockChange, target,
+                           GameEventContext::of(source.state));
+    source.world.playSound("minecraft:block.respawn_anchor.charge",
+                           SoundSource::Blocks, target, 1.0f, 1.0f);
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return consumeDispensedItem(source, item, std::move(stack),
+                                "dispense_charge_anchor");
+  }
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_FAIL);
+  return stack;
+}
+
+bool canSpawnWitherBase(World &world, Pos topPos) {
+  if (topPos.y < world.minY() + 2 || world.difficulty == Difficulty::Peaceful)
+    return false;
+  auto isBase = [&](Pos p) {
+    return world.isLoaded(p) &&
+           world.hasTag(world.getBlock(p), BlockTag::WitherSummonBaseBlocks);
+  };
+  constexpr std::array<Direction, 2> kAxes{Direction::East, Direction::South};
+  for (Direction axis : kAxes) {
+    const int dx = axis == Direction::East ? 1 : 0;
+    const int dz = axis == Direction::South ? 1 : 0;
+    for (int centerOffset : {-1, 0, 1}) {
+      const Pos topCenter{topPos.x + dx * centerOffset, topPos.y,
+                          topPos.z + dz * centerOffset};
+      const Pos midCenter = topCenter.relative(Direction::Down);
+      const Pos midLeft{midCenter.x - dx, midCenter.y, midCenter.z - dz};
+      const Pos midRight{midCenter.x + dx, midCenter.y, midCenter.z + dz};
+      const Pos botCenter = midCenter.relative(Direction::Down);
+      const Pos botLeft{botCenter.x - dx, botCenter.y, botCenter.z - dz};
+      const Pos botRight{botCenter.x + dx, botCenter.y, botCenter.z + dz};
+      if (isBase(midLeft) && isBase(midCenter) && isBase(midRight) &&
+          isBase(botCenter) && world.isLoaded(botLeft) &&
+          world.isLoaded(botRight) && isAirState(world.getBlock(botLeft)) &&
+          isAirState(world.getBlock(botRight))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ItemStack dispenseWitherSkull(const DispenseSource &source, const Item &item,
+                              ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (source.world.isLoaded(target) &&
+      isAirState(source.world.getBlock(target)) &&
+      canSpawnWitherBase(source.world, target)) {
+    const int rot =
+        (source.facing == Direction::North || source.facing == Direction::South)
+            ? 0
+            : 4;
+    source.world.setBlock(target,
+                          Blocks::WITHER_SKELETON_SKULL.defaultState().with(
+                              "rotation", std::to_string(rot)),
+                          3);
+    source.world.gameEvent(GameEventId::BlockPlace, target,
+                           GameEventContext::of(source.state));
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return consumeDispensedItem(source, item, std::move(stack),
+                                "dispense_wither_skull");
+  }
+  if (!tryDispenseArmor(source, item, stack, EquipmentSlot::Head)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+  }
+  return stack;
+}
+
+ItemStack dispenseWaterPotion(const DispenseSource &source, const Item &item,
+                              ItemStack stack) {
+  if (!stack.components || stack.components->potionId != "minecraft:water")
+    return defaultDispenseItemBehavior(source, item, std::move(stack));
+  const Pos target = source.pos.relative(source.facing);
+  if (!source.world.isLoaded(target) ||
+      !source.world.hasTag(source.world.getBlock(target),
+                           BlockTag::ConvertableToMud)) {
+    return defaultDispenseItemBehavior(source, item, std::move(stack));
+  }
+  source.world.playSound("minecraft:item.bottle.empty", SoundSource::Blocks,
+                         source.pos, 1.0f, 1.0f);
+  source.world.gameEvent(GameEventId::FluidPlace, source.pos,
+                         GameEventContext::of(source.state));
+  source.world.setBlock(target, Blocks::MUD.defaultState(), 3);
+  source.world.log.push_back({"dispense_mud", source.pos, "minecraft:mud"});
+  return consumeDispenseRemainder(source.world, source.pos, source.facing,
+                                  source.entity, std::move(stack),
+                                  itemStack(Items::GLASS_BOTTLE, 1));
+}
+
+ItemStack dispenseChest(const DispenseSource &source, const Item &item,
+                        ItemStack stack) {
+  const Pos target = source.pos.relative(source.facing);
+  if (source.world.isLoaded(target)) {
+    const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
+                   static_cast<double>(target.z), target.x + 1.0,
+                   target.y + 1.0, target.z + 1.0};
+    for (Entity *e : source.world.entitiesIn(box)) {
+      auto *horse = dynamic_cast<AbstractChestedHorse *>(e);
+      if (!horse || horse->isRemoved() || !horse->isAlive() ||
+          horse->hasChest() || !horse->isTamed()) {
+        continue;
+      }
+      horse->setChest(true);
+      source.world.playEntitySound("minecraft:entity.donkey.chest",
+                                   SoundSource::Neutral, *horse, 1.0f, 1.0f);
+      emitDispenseEvents(source.world, source.pos, source.facing,
+                         LevelEvents::SOUND_DISPENSER_DISPENSE);
+      return consumeDispensedItem(source, item, std::move(stack),
+                                  "dispense_chest");
     }
   }
   return defaultDispenseItemBehavior(source, item, std::move(stack));
@@ -2804,10 +3338,21 @@ DispenserRegistry bootstrapDispenserRegistry() {
   reg.registerBehavior(Items::FLINT_AND_STEEL, &dispenseFlintAndSteel);
   reg.registerBehavior(Items::BONE_MEAL, &dispenseBoneMeal);
   reg.registerBehavior(Items::FIRE_CHARGE, &dispenseFireCharge);
-  reg.registerBehavior(Items::SPLASH_POTION, &dispenseSplashPotion);
+  reg.registerBehavior(Items::SPLASH_POTION,
+                       &dispenseThrownPotion<ThrownPotion>);
+  reg.registerBehavior(Items::LINGERING_POTION,
+                       &dispenseThrownPotion<ThrownLingeringPotion>);
+  reg.registerBehavior(Items::FIREWORK_ROCKET, &dispenseFireworkRocket);
   reg.registerBehavior(Items::SHEARS, &dispenseShears);
   reg.registerBehavior(Items::CARVED_PUMPKIN, &dispenseCarvedPumpkin);
   reg.registerBehavior(Items::GLASS_BOTTLE, &dispenseGlassBottle);
+  reg.registerBehavior(Items::HONEYCOMB, &dispenseHoneycomb);
+  reg.registerBehavior(Items::BRUSH, &dispenseBrush);
+  reg.registerBehavior(Items::GLOWSTONE, &dispenseGlowstone);
+  reg.registerBehavior(Items::WITHER_SKELETON_SKULL, &dispenseWitherSkull);
+  reg.registerBehavior(Items::POTION, &dispenseWaterPotion);
+  reg.registerBehavior(Items::CHEST, &dispenseChest);
+  reg.registerBehavior(Items::SADDLE, &dispenseArmor);
   reg.registerBehavior(Items::BUCKET, &dispenseEmptyBucket);
   reg.registerBehavior(Items::WATER_BUCKET, [](const DispenseSource &s,
                                                const Item &it, ItemStack st) {
@@ -2827,6 +3372,10 @@ DispenserRegistry bootstrapDispenserRegistry() {
   for (const Item *item : allItems()) {
     if (!item)
       continue;
+    if (const Block *pb = item->primaryBlock(); pb && pb->isShulkerBox()) {
+      reg.registerBehavior(*item, &dispenseShulkerBox);
+      continue;
+    }
     auto regIfEntity = [&](DispenseItemBehaviorFn fn) {
       if (canCreateEntityById(item->spawnEntityType()))
         reg.registerBehavior(*item, fn);
@@ -2887,13 +3436,12 @@ DispenserRegistry bootstrapDispenserRegistry() {
   for (const Item *item : allItems()) {
     if (!item || reg.find(item) != nullptr)
       continue;
-    if (item->equipSwappable() && item->equipSlot() != EquipSlotKind::None)
+    if ((item->equipSwappable() && item->equipSlot() != EquipSlotKind::None) ||
+        item->equipSlot() == EquipSlotKind::Body ||
+        item->equipSlot() == EquipSlotKind::Saddle) {
       reg.registerBehavior(*item, &dispenseArmor);
+    }
   }
-  // TODO: remaining vanilla DispenseItemBehavior entries once their backing
-  // entities/blocks/systems exist: shulker_boxes, lingering_potion,
-  // firework_rocket, honeycomb, brush, glowstone (respawn_anchor),
-  // wither_skeleton_skull, water potion -> mud conversion, beehive shears/bottle.
   return reg;
 }
 
@@ -2917,6 +3465,7 @@ void executeDispenseItem(World &world, Pos pos, const BlockState &state,
     entity.setItem(slot, stack);
     entity.setChanged(world);
     spawnDefaultDispensedItem(world, pos, facing, split);
+    emitDispenseEvents(world, pos, facing, LevelEvents::SOUND_DISPENSER_DISPENSE);
     return;
   }
   const DispenseItemBehaviorFn behavior = lookupDispenseBehavior(item);
@@ -2937,6 +3486,8 @@ ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
   split.count = 1;
   --stack.count;
   spawnDefaultDispensedItem(source.world, source.pos, source.facing, split);
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
   return stack.count > 0 ? stack : ItemStack{};
 }
 
@@ -2956,6 +3507,8 @@ void dispenserTick(World &world, Pos pos, const BlockState &state, Random &) {
     return;
   const int slot = entity->getRandomSlot(world);
   if (slot < 0) {
+    world.levelEvent(LevelEvents::SOUND_DISPENSER_FAIL, pos, 0);
+    world.gameEvent(GameEventId::BlockActivate, pos, GameEventContext::of(state));
     world.log.push_back({"dispense_fail", pos, ""});
     return;
   }
@@ -2968,6 +3521,7 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
     return;
   const int slot = entity->getRandomSlot(world);
   if (slot < 0) {
+    world.levelEvent(LevelEvents::SOUND_DISPENSER_FAIL, pos, 0);
     world.log.push_back({"drop_fail", pos, ""});
     return;
   }
@@ -3041,6 +3595,7 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
   entity->setItem(slot, copy);
   entity->setChanged(world);
   spawnDefaultDispensedItem(world, pos, facing, single);
+  emitDispenseEvents(world, pos, facing, LevelEvents::SOUND_DISPENSER_DISPENSE);
 }
 
 namespace {

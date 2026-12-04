@@ -1164,6 +1164,32 @@ constexpr BoolRuleSpec kBoolRuleSpecs[] = {
      &WorldGameRules::universalAnger},
     {"minecraft:forgive_dead_players", "forgiveDeadPlayers",
      &WorldGameRules::forgiveDeadPlayers},
+    {"minecraft:command_block_output", "commandBlockOutput",
+     &WorldGameRules::commandBlockOutput},
+    {"minecraft:spawner_blocks_work", "spawnerBlocksEnabled",
+     &WorldGameRules::spawnerBlocksWork},
+    {"minecraft:send_command_feedback", "sendCommandFeedback",
+     &WorldGameRules::sendCommandFeedback},
+    {"minecraft:allow_entering_nether_using_portals",
+     "allowEnteringNetherUsingPortals",
+     &WorldGameRules::allowEnteringNetherUsingPortals},
+    {"minecraft:ender_pearls_vanish_on_death", "enderPearlsVanishOnDeath",
+     &WorldGameRules::enderPearlsVanishOnDeath},
+    {"minecraft:immediate_respawn", "doImmediateRespawn",
+     &WorldGameRules::immediateRespawn},
+    {"minecraft:limited_crafting", "doLimitedCrafting",
+     &WorldGameRules::limitedCrafting},
+    {"minecraft:locator_bar", "locatorBar", &WorldGameRules::locatorBar},
+    {"minecraft:log_admin_commands", "logAdminCommands",
+     &WorldGameRules::logAdminCommands},
+    {"minecraft:projectiles_can_break_blocks", "projectilesCanBreakBlocks",
+     &WorldGameRules::projectilesCanBreakBlocks},
+    {"minecraft:show_advancement_messages", "announceAdvancements",
+     &WorldGameRules::showAdvancementMessages},
+    {"minecraft:show_death_messages", "showDeathMessages",
+     &WorldGameRules::showDeathMessages},
+    {"minecraft:spectators_generate_chunks", "spectatorsGenerateChunks",
+     &WorldGameRules::spectatorsGenerateChunks},
 };
 
 constexpr IntRuleSpec kIntRuleSpecs[] = {
@@ -1185,6 +1211,16 @@ constexpr IntRuleSpec kIntRuleSpecs[] = {
      "playersSleepingPercentage",
      &WorldGameRules::playersSleepingPercentage, 0,
      std::numeric_limits<int>::max()},
+    {"minecraft:max_block_modifications", "commandModificationBlockLimit",
+     &WorldGameRules::maxBlockModifications, 1,
+     std::numeric_limits<int>::max()},
+    {"minecraft:max_command_forks", "maxCommandForkCount",
+     &WorldGameRules::maxCommandForks, 0, std::numeric_limits<int>::max()},
+    {"minecraft:max_command_sequence_length", "maxCommandChainLength",
+     &WorldGameRules::maxCommandChainLength, 0,
+     std::numeric_limits<int>::max()},
+    {"minecraft:respawn_radius", "spawnRadius", &WorldGameRules::respawnRadius,
+     0, std::numeric_limits<int>::max()},
 };
 
 } // namespace
@@ -1208,10 +1244,31 @@ WorldGameRules loadWorldGameRulesFromLevel(const nbt::RootTag &levelRoot) {
     (void)readLegacyRuleBool(*rules, {spec.id, spec.legacyId},
                              result.*(spec.field));
   }
+  (void)readLegacyRuleBool(
+      *rules,
+      {"minecraft:command_blocks_work", "commandBlocksEnabled",
+       "enableCommandBlocks"},
+      result.commandBlocksWork);
   if (!readLegacyRuleBool(*rules, {"minecraft:raids"}, result.raids)) {
     bool disableRaids = false;
     if (readLegacyRuleBool(*rules, {"disableRaids"}, disableRaids))
       result.raids = !disableRaids;
+  }
+  if (!readLegacyRuleBool(*rules, {"minecraft:elytra_movement_check"},
+                          result.elytraMovementCheck)) {
+    bool disableElytra = false;
+    if (readLegacyRuleBool(*rules, {"disableElytraMovementCheck"},
+                           disableElytra)) {
+      result.elytraMovementCheck = !disableElytra;
+    }
+  }
+  if (!readLegacyRuleBool(*rules, {"minecraft:player_movement_check"},
+                          result.playerMovementCheck)) {
+    bool disablePlayer = false;
+    if (readLegacyRuleBool(*rules, {"disablePlayerMovementCheck"},
+                           disablePlayer)) {
+      result.playerMovementCheck = !disablePlayer;
+    }
   }
   for (const auto &spec : kIntRuleSpecs) {
     int val = result.*(spec.field);
@@ -1266,6 +1323,9 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   for (const auto &spec : kBoolRuleSpecs)
     readBool(spec.id, result.*(spec.field));
   readBool("minecraft:raids", result.raids);
+  readBool("minecraft:command_blocks_work", result.commandBlocksWork);
+  readBool("minecraft:elytra_movement_check", result.elytraMovementCheck);
+  readBool("minecraft:player_movement_check", result.playerMovementCheck);
   for (const auto &spec : kIntRuleSpecs) {
     if (const Tag *tag = data.get(spec.id)) {
       if (!tag->isInt() || tag->asNumber() < spec.minValue ||
@@ -2072,6 +2132,9 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
   for (const auto &spec : kBoolRuleSpecs)
     writeBool(spec.id, rules.*(spec.field));
   writeBool("minecraft:raids", rules.raids);
+  writeBool("minecraft:command_blocks_work", rules.commandBlocksWork);
+  writeBool("minecraft:elytra_movement_check", rules.elytraMovementCheck);
+  writeBool("minecraft:player_movement_check", rules.playerMovementCheck);
   for (const auto &spec : kIntRuleSpecs) {
     setCompoundField(
         data, spec.id,

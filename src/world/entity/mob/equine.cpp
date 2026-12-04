@@ -576,4 +576,498 @@ bool CamelHusk::isAllowedAdditionalSaveField(std::string_view name) const {
          AbstractHorse::isAllowedAdditionalSaveField(name);
 }
 
+// ===========================================================================
+// Horse
+// ===========================================================================
+
+Horse::Horse(std::string_view typeId) : AbstractHorse(typeId) {
+  entityData_.define(kDataTypeVariantId, EntityDataSerializer::Int, 0);
+}
+
+int Horse::typeVariant() const {
+  return entityData_.get<int>(kDataTypeVariantId);
+}
+
+void Horse::setTypeVariant(int value) {
+  entityData_.set(kDataTypeVariantId, value);
+}
+
+bool Horse::canMate(const Animal &partner) const {
+  if (&partner == this)
+    return false;
+  const auto *horse = dynamic_cast<const AbstractHorse *>(&partner);
+  if (!horse)
+    return false;
+  if (!dynamic_cast<const Horse *>(&partner) &&
+      !dynamic_cast<const Donkey *>(&partner)) {
+    return false;
+  }
+  return isInLove() && !isBaby() && horse->isInLove() && !horse->isBaby();
+}
+
+std::shared_ptr<AgeableMob> Horse::getBreedOffspring(World &world,
+                                                     const AgeableMob &partner) {
+  if (dynamic_cast<const Donkey *>(&partner) != nullptr) {
+    auto baby = std::make_shared<Mule>();
+    baby->setBaby(true);
+    return baby;
+  }
+  const auto *horsePartner = dynamic_cast<const Horse *>(&partner);
+  auto baby = std::make_shared<Horse>();
+  baby->setBaby(true);
+  const int vRoll = world.random.nextInt(9);
+  Variant v = Variant::White;
+  if (vRoll < 4)
+    v = variant();
+  else if (vRoll < 8 && horsePartner)
+    v = horsePartner->variant();
+  else
+    v = static_cast<Variant>(world.random.nextInt(7));
+
+  const int mRoll = world.random.nextInt(5);
+  Markings m = Markings::None;
+  if (mRoll < 2)
+    m = markings();
+  else if (mRoll < 4 && horsePartner)
+    m = horsePartner->markings();
+  else
+    m = static_cast<Markings>(world.random.nextInt(5));
+
+  baby->setVariantAndMarkings(v, m);
+  return baby;
+}
+
+SpawnGroupData Horse::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  const int v = world.random.nextInt(7);
+  const int m = world.random.nextInt(5);
+  setVariantAndMarkings(static_cast<Variant>(v), static_cast<Markings>(m));
+  return AbstractHorse::finalizeSpawn(world, groupData, reason);
+}
+
+void Horse::syncDataFields() { AbstractHorse::syncDataFields(); }
+
+void Horse::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Variant", entity_nbt::intTag(3, typeVariant()));
+}
+
+void Horse::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHorse::readAdditionalSaveData(compound);
+  setTypeVariant(
+      static_cast<int>(entity_nbt::integerField(compound, "Variant").value_or(0)));
+}
+
+bool Horse::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Variant" || AbstractHorse::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// Donkey
+// ===========================================================================
+
+Donkey::Donkey(std::string_view typeId) : AbstractChestedHorse(typeId) {}
+
+bool Donkey::canMate(const Animal &partner) const {
+  if (&partner == this)
+    return false;
+  const auto *horse = dynamic_cast<const AbstractHorse *>(&partner);
+  if (!horse)
+    return false;
+  if (!dynamic_cast<const Donkey *>(&partner) &&
+      !dynamic_cast<const Horse *>(&partner)) {
+    return false;
+  }
+  return isInLove() && !isBaby() && horse->isInLove() && !horse->isBaby();
+}
+
+std::shared_ptr<AgeableMob>
+Donkey::getBreedOffspring(World &, const AgeableMob &partner) {
+  std::shared_ptr<AgeableMob> baby;
+  if (dynamic_cast<const Horse *>(&partner) != nullptr)
+    baby = std::make_shared<Mule>();
+  else
+    baby = std::make_shared<Donkey>();
+  baby->setBaby(true);
+  return baby;
+}
+
+// ===========================================================================
+// Camel
+// ===========================================================================
+
+Camel::Camel(std::string_view typeId) : AbstractHorse(typeId) {
+  entityData_.define(kDataDashId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataLastPoseChangeTickId, EntityDataSerializer::Long,
+                     std::int64_t{0});
+}
+
+bool Camel::isDashing() const { return entityData_.get<bool>(kDataDashId); }
+
+void Camel::setDashing(bool dashing) { entityData_.set(kDataDashId, dashing); }
+
+std::int64_t Camel::lastPoseChangeTick() const {
+  return entityData_.get<std::int64_t>(kDataLastPoseChangeTickId);
+}
+
+void Camel::setLastPoseChangeTick(std::int64_t tick) {
+  entityData_.set(kDataLastPoseChangeTickId, tick);
+}
+
+void Camel::sitDown(World &world) {
+  if (isCamelSitting())
+    return;
+  setLastPoseChangeTick(-world.gameTime());
+  setPose(Pose::Sitting);
+  world.playEntitySound("minecraft:entity.camel.sit", SoundSource::Neutral,
+                        *this, 1.0f, 1.0f);
+}
+
+void Camel::standUp(World &world) {
+  if (!isCamelSitting())
+    return;
+  setLastPoseChangeTick(world.gameTime());
+  setPose(Pose::Standing);
+  world.playEntitySound("minecraft:entity.camel.stand", SoundSource::Neutral,
+                        *this, 1.0f, 1.0f);
+}
+
+void Camel::standUpInstantly(World &world) {
+  setLastPoseChangeTick(world.gameTime() - 52);
+  setPose(Pose::Standing);
+}
+
+void Camel::executeDashJump(float amount) {
+  if (!isSaddled() || dashCooldown_ > 0 || !onGround)
+    return;
+  const double rad = static_cast<double>(yaw) * (kPi / 180.0);
+  const Vec3 horiz{-std::sin(rad), 0.0, std::cos(rad)};
+  const double mult = 22.2222 * static_cast<double>(amount) *
+                      attributeValue(AttributeId::MovementSpeed);
+  push(horiz.x * mult, 1.4285 * static_cast<double>(amount) * 0.42,
+       horiz.z * mult);
+  dashCooldown_ = kDashCooldownTicks;
+  setDashing(true);
+}
+
+bool Camel::canAddPassenger(const Entity &) const {
+  return passengers_.size() < 2;
+}
+
+bool Camel::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:camel_food") || stack.is(Items::CACTUS);
+}
+
+bool Camel::canMate(const Animal &partner) const {
+  if (&partner == this)
+    return false;
+  const auto *other = dynamic_cast<const Camel *>(&partner);
+  return other != nullptr && isInLove() && !isBaby() && other->isInLove() &&
+         !other->isBaby();
+}
+
+std::shared_ptr<AgeableMob> Camel::getBreedOffspring(World &,
+                                                     const AgeableMob &) {
+  auto baby = std::make_shared<Camel>();
+  baby->setBaby(true);
+  return baby;
+}
+
+bool Camel::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() && held.is(Items::SADDLE) && !isSaddled() && !isBaby()) {
+    setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+    consumeOne(player, held);
+    world.playEntitySound("minecraft:entity.camel.saddle", SoundSource::Neutral,
+                          *this, 0.5f, 1.0f);
+    return true;
+  }
+  if (!held.empty() && isFood(held)) {
+    if (health() < maxHealth()) {
+      consumeOne(player, held);
+      heal(2.0f);
+      world.playEntitySound("minecraft:entity.camel.eat", SoundSource::Neutral,
+                            *this, 1.0f, 1.0f);
+      return true;
+    }
+    if (!isBaby() && canFallInLove()) {
+      consumeOne(player, held);
+      setInLove(world, &player);
+      return true;
+    }
+  }
+  if (passengers_.size() < 2 && !isBaby() && !player.isShiftKeyDown()) {
+    doPlayerRide(player);
+    return true;
+  }
+  return false;
+}
+
+void Camel::actuallyHurt(World &world, const DamageSource &source,
+                         float damage) {
+  standUpInstantly(world);
+  AbstractHorse::actuallyHurt(world, source, damage);
+}
+
+void Camel::tick(World &world) {
+  AbstractHorse::tick(world);
+  if (isDashing() && dashCooldown_ < 50 &&
+      (onGround || isInWater() || isPassenger())) {
+    setDashing(false);
+  }
+  if (dashCooldown_ > 0)
+    --dashCooldown_;
+  if (isCamelSitting() && isInWater())
+    standUpInstantly(world);
+}
+
+void Camel::syncDataFields() { AbstractHorse::syncDataFields(); }
+
+void Camel::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "LastPoseTick",
+                     entity_nbt::intTag(4, lastPoseChangeTick()));
+}
+
+void Camel::readAdditionalSaveData(const nbt::Tag &compound) {
+  AbstractHorse::readAdditionalSaveData(compound);
+  if (auto pt = entity_nbt::integerField(compound, "LastPoseTick")) {
+    setLastPoseChangeTick(*pt);
+    setPose(*pt < 0 ? Pose::Sitting : Pose::Standing);
+  }
+}
+
+bool Camel::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "LastPoseTick" ||
+         AbstractHorse::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// Llama
+// ===========================================================================
+
+Llama::Llama(std::string_view typeId) : AbstractChestedHorse(typeId) {
+  entityData_.define(kDataStrengthId, EntityDataSerializer::Int, 1);
+  entityData_.define(kDataVariantId, EntityDataSerializer::Int, 0);
+}
+
+int Llama::strength() const { return entityData_.get<int>(kDataStrengthId); }
+
+void Llama::setStrength(int strength) {
+  entityData_.set(kDataStrengthId, std::clamp(strength, 1, kMaxStrength));
+}
+
+Llama::Variant Llama::variant() const {
+  const int v = entityData_.get<int>(kDataVariantId);
+  if (v < 0 || v > 3)
+    return Variant::Creamy;
+  return static_cast<Variant>(v);
+}
+
+void Llama::setVariant(Variant variant) {
+  entityData_.set(kDataVariantId, static_cast<int>(variant));
+}
+
+void Llama::joinCaravan(const std::shared_ptr<Llama> &head) {
+  leaveCaravan();
+  if (!head || head.get() == this)
+    return;
+  caravanHead_ = head;
+  if (auto self = std::dynamic_pointer_cast<Llama>(weak_from_this().lock())) {
+    head->caravanTail_ = self;
+  }
+}
+
+void Llama::leaveCaravan() {
+  if (auto head = caravanHead_.lock()) {
+    if (head->caravanTail_.lock().get() == this)
+      head->caravanTail_.reset();
+  }
+  caravanHead_.reset();
+}
+
+void Llama::performRangedAttack(World &world, LivingEntity &target, float) {
+  auto spit = std::make_shared<LlamaSpitEntity>(world, *this);
+  const double xd = target.position.x - position.x;
+  const double yd =
+      (target.position.y + target.dimensions().height / 3.0) - spit->position.y;
+  const double zd = target.position.z - position.z;
+  const double yo = std::sqrt(xd * xd + zd * zd) * 0.2;
+  spit->shoot(world, xd, yd + yo, zd, 1.5f, 10.0f);
+  world.addEntity(std::move(spit));
+  if (!isSilent()) {
+    world.playEntitySound("minecraft:entity.llama.spit", SoundSource::Neutral,
+                          *this, 1.0f, 1.0f);
+  }
+  didSpit_ = true;
+}
+
+bool Llama::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:llama_food") || stack.is(Items::WHEAT) ||
+         stack.is(Items::HAY_BLOCK);
+}
+
+bool Llama::canMate(const Animal &partner) const {
+  if (&partner == this)
+    return false;
+  const auto *other = dynamic_cast<const Llama *>(&partner);
+  return other != nullptr && isInLove() && !isBaby() && other->isInLove() &&
+         !other->isBaby();
+}
+
+std::shared_ptr<Llama> Llama::makeNewLlama() {
+  return std::make_shared<Llama>();
+}
+
+std::shared_ptr<AgeableMob> Llama::getBreedOffspring(World &world,
+                                                     const AgeableMob &partner) {
+  auto baby = makeNewLlama();
+  if (!baby)
+    return nullptr;
+  baby->setBaby(true);
+  const auto *otherLlama = dynamic_cast<const Llama *>(&partner);
+  int babyStrength = world.random.nextInt(
+                         std::max(strength(), otherLlama ? otherLlama->strength() : 1)) +
+                     1;
+  if (world.random.nextFloat() < 0.03f)
+    ++babyStrength;
+  baby->setStrength(babyStrength);
+  baby->setVariant(
+      (world.random.nextInt(2) == 0 || !otherLlama) ? variant() : otherLlama->variant());
+  return baby;
+}
+
+void Llama::registerGoals() {
+  AbstractChestedHorse::registerGoals();
+  goalSelector().addGoal(
+      3, std::make_unique<RangedAttackGoal>(*this, *this, 1.25, 40, 20.0f));
+}
+
+SpawnGroupData Llama::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  const int maxStr = world.random.nextFloat() < 0.04f ? 5 : 3;
+  setStrength(1 + world.random.nextInt(maxStr));
+  setVariant(static_cast<Variant>(world.random.nextInt(4)));
+  return AbstractChestedHorse::finalizeSpawn(world, groupData, reason);
+}
+
+void Llama::syncDataFields() { AbstractChestedHorse::syncDataFields(); }
+
+void Llama::addAdditionalSaveData(nbt::Tag &compound) const {
+  AbstractChestedHorse::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Variant",
+                     entity_nbt::intTag(3, static_cast<int>(variant())));
+  entity_nbt::addTag(compound, "Strength", entity_nbt::intTag(3, strength()));
+}
+
+void Llama::readAdditionalSaveData(const nbt::Tag &compound) {
+  setStrength(
+      static_cast<int>(entity_nbt::integerField(compound, "Strength").value_or(1)));
+  AbstractChestedHorse::readAdditionalSaveData(compound);
+  if (auto v = entity_nbt::integerField(compound, "Variant")) {
+    setVariant(static_cast<Variant>(std::clamp<int>(static_cast<int>(*v), 0, 3)));
+  } else if (const nbt::Tag *vt = entity_nbt::field(compound, "Variant");
+             vt && vt->isString()) {
+    const auto s = vt->asStringView();
+    if (s == "white")
+      setVariant(Variant::White);
+    else if (s == "brown")
+      setVariant(Variant::Brown);
+    else if (s == "gray")
+      setVariant(Variant::Gray);
+    else
+      setVariant(Variant::Creamy);
+  }
+}
+
+bool Llama::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Variant" || name == "Strength" ||
+         AbstractChestedHorse::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// TraderLlama
+// ===========================================================================
+
+TraderLlama::TraderLlama(std::string_view typeId) : Llama(typeId) {}
+
+std::shared_ptr<Llama> TraderLlama::makeNewLlama() {
+  auto baby = std::make_shared<TraderLlama>();
+  baby->setPersistenceRequired();
+  return baby;
+}
+
+bool TraderLlama::canDespawn() const {
+  return !isTamed() && !isPersistenceRequired() && !isVehicle();
+}
+
+void TraderLlama::aiStep(World &world) {
+  Llama::aiStep(world);
+  if (canDespawn()) {
+    --despawnDelay_;
+    if (despawnDelay_ <= 0) {
+      setLeashed(false);
+      discard();
+    }
+  }
+}
+
+void TraderLlama::addAdditionalSaveData(nbt::Tag &compound) const {
+  Llama::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "DespawnDelay",
+                     entity_nbt::intTag(3, despawnDelay_));
+}
+
+void TraderLlama::readAdditionalSaveData(const nbt::Tag &compound) {
+  Llama::readAdditionalSaveData(compound);
+  despawnDelay_ = static_cast<int>(
+      entity_nbt::integerField(compound, "DespawnDelay")
+          .value_or(kDefaultDespawnDelay));
+}
+
+bool TraderLlama::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "DespawnDelay" || Llama::isAllowedAdditionalSaveField(name);
+}
+
+// ===========================================================================
+// ZombieHorse
+// ===========================================================================
+
+ZombieHorse::ZombieHorse(std::string_view typeId) : AbstractHorse(typeId) {}
+
+bool ZombieHorse::isMobControlled() const {
+  if (passengers_.empty())
+    return false;
+  auto first = passengers_.front().lock();
+  return first && dynamic_cast<const Mob *>(first.get()) != nullptr;
+}
+
+bool ZombieHorse::isFood(const ItemStack &stack) const {
+  return itemTagged(stack, "minecraft:zombie_horse_food") ||
+         stack.is(Items::RED_MUSHROOM);
+}
+
+bool ZombieHorse::interact(World &world, ServerPlayer &player) {
+  setPersistenceRequired();
+  return AbstractHorse::interact(world, player);
+}
+
+SpawnGroupData ZombieHorse::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                          EntitySpawnReason reason) {
+  if (reason == EntitySpawnReason::Natural) {
+    if (auto zombie =
+            std::dynamic_pointer_cast<Mob>(createMob(world, "minecraft:zombie"))) {
+      zombie->setPos(position);
+      zombie->oldPosition = position;
+      zombie->yaw = yaw;
+      zombie->finalizeSpawn(world, SpawnGroupData{}, reason);
+      zombie->setItemSlot(EquipmentSlot::MainHand,
+                          ItemStack(Items::IRON_SPEAR, 1));
+      zombie->startRiding(*this, true, false);
+      world.addEntity(std::move(zombie));
+    }
+  }
+  return AbstractHorse::finalizeSpawn(world, groupData, reason);
+}
+
 } // namespace tuff

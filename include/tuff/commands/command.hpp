@@ -7,6 +7,7 @@
 #include "tuff/world/level/engine_types.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -21,6 +22,7 @@ namespace tuff {
 struct DataPackState;
 class Entity;
 class Scoreboard;
+class ServerPlayer;
 class ServerWorldSet;
 struct TriggerStore;
 class World;
@@ -33,6 +35,50 @@ enum class BuiltinWorldClock : std::uint8_t;
 namespace tuff::command {
 
 class Dispatcher;
+
+struct StopwatchEntry {
+  std::int64_t creationTimeMs = 0;
+  std::int64_t accumulatedElapsedMs = 0;
+
+  double elapsedSeconds(std::int64_t nowMs) const noexcept {
+    return static_cast<double>(accumulatedElapsedMs + (nowMs - creationTimeMs)) /
+           1000.0;
+  }
+};
+
+struct StopwatchStore {
+  std::map<std::string, StopwatchEntry, std::less<>> entries;
+  std::function<std::int64_t()> clockMs;
+
+  std::int64_t nowMs() const {
+    if (clockMs)
+      return clockMs();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  bool create(const std::string &id) {
+    return entries.emplace(id, StopwatchEntry{nowMs(), 0}).second;
+  }
+  const StopwatchEntry *get(std::string_view id) const {
+    auto it = entries.find(id);
+    return it == entries.end() ? nullptr : &it->second;
+  }
+  bool restart(std::string_view id) {
+    auto it = entries.find(id);
+    if (it == entries.end())
+      return false;
+    it->second = StopwatchEntry{nowMs(), 0};
+    return true;
+  }
+  bool remove(std::string_view id) {
+    auto it = entries.find(id);
+    if (it == entries.end())
+      return false;
+    entries.erase(it);
+    return true;
+  }
+};
 
 // 指令产生的一条聊天输出行。原版通过可翻译文本组件（translatable component）发送给客户端解析，
 // 因此服务端仅需保存并传输翻译键及其参数列表。
@@ -78,6 +124,12 @@ struct Context {
       reloadCallback;
   Scoreboard *scoreboard = nullptr;
   const Dispatcher *dispatcher = nullptr;
+  StopwatchStore *stopwatches = nullptr;
+  std::function<void(int minutes)> setPlayerIdleTimeout;
+  std::function<void(ServerPlayer &player, Entity *target)> setPlayerCamera;
+  std::function<int(ServerPlayer &player, std::string_view recipeIdOrWildcard,
+                    bool give)>
+      modifyRecipes;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。
@@ -97,6 +149,12 @@ struct Source {
   bool silent = false;
   bool hadFailure = false;
   std::function<void(bool success, int result)> resultCallback;
+  struct ReturnFrame {
+    bool returned = false;
+    bool success = true;
+    int value = 0;
+  };
+  std::shared_ptr<ReturnFrame> returnFrame;
 
   void success(std::string key, std::vector<std::string> args = {},
                bool broadcast = false);

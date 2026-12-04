@@ -1916,4 +1916,202 @@ void FireworkRocketEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     shotAtAngle = (*sa != 0);
 }
 
+// ===========================================================================
+// EyeOfEnderEntity (`minecraft:eye_of_ender`)
+// ===========================================================================
+
+namespace {
+
+Vec3 updateEyeDeltaMovement(const Vec3 &oldMovement, const Vec3 &pos,
+                            const Vec3 &target) {
+  const double dx = target.x - pos.x;
+  const double dz = target.z - pos.z;
+  const double horizLen = std::sqrt(dx * dx + dz * dz);
+  const double oldHoriz =
+      std::sqrt(oldMovement.x * oldMovement.x + oldMovement.z * oldMovement.z);
+  double wantedSpeed = oldHoriz + 0.0025 * (horizLen - oldHoriz);
+  double movY = oldMovement.y;
+  if (horizLen < 1.0) {
+    wantedSpeed *= 0.8;
+    movY *= 0.8;
+  }
+  const double wantedY = (pos.y - oldMovement.y < target.y) ? 1.0 : -1.0;
+  const double scale = horizLen > 1.0e-7 ? (wantedSpeed / horizLen) : 0.0;
+  return Vec3{dx * scale, movY + (wantedY - movY) * 0.015, dz * scale};
+}
+
+bool boxHasNonAirBlock(const World &world, const Aabb &box) {
+  const int minX = static_cast<int>(std::floor(box.minX));
+  const int minY = static_cast<int>(std::floor(box.minY));
+  const int minZ = static_cast<int>(std::floor(box.minZ));
+  const int maxX = static_cast<int>(std::floor(box.maxX));
+  const int maxY = static_cast<int>(std::floor(box.maxY));
+  const int maxZ = static_cast<int>(std::floor(box.maxZ));
+  for (int x = minX; x <= maxX; ++x) {
+    for (int y = minY; y <= maxY; ++y) {
+      for (int z = minZ; z <= maxZ; ++z) {
+        if (!world.getBlock(Pos{x, y, z}).isAir())
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+EyeOfEnderEntity::EyeOfEnderEntity() : Entity("minecraft:eye_of_ender") {
+  entityData_.define(kDataItemStackId, EntityDataSerializer::ItemStack,
+                     itemStack("minecraft:ender_eye", 1));
+}
+
+EyeOfEnderEntity::EyeOfEnderEntity(World &world, double x, double y, double z)
+    : EyeOfEnderEntity() {
+  (void)world;
+  setPos(x, y, z);
+  oldPosition = position;
+}
+
+ItemStack EyeOfEnderEntity::item() const {
+  return entityData_.get<ItemStack>(kDataItemStackId);
+}
+
+void EyeOfEnderEntity::setItem(const ItemStack &stack) {
+  if (stack.empty()) {
+    entityData_.set(kDataItemStackId, itemStack("minecraft:ender_eye", 1));
+    return;
+  }
+  ItemStack copy = stack;
+  copy.count = 1;
+  entityData_.set(kDataItemStackId, std::move(copy));
+}
+
+void EyeOfEnderEntity::signalTo(World &world, Vec3 target) {
+  const Vec3 delta = target - position;
+  const double horiz = std::sqrt(delta.x * delta.x + delta.z * delta.z);
+  if (horiz > 12.0) {
+    target_ = Vec3{position.x + delta.x / horiz * 12.0, position.y + 8.0,
+                   position.z + delta.z / horiz * 12.0};
+  } else {
+    target_ = target;
+  }
+  life_ = 0;
+  surviveAfterDeath_ = world.random.nextInt(5) > 0;
+}
+
+void EyeOfEnderEntity::tick(World &world) {
+  baseTick(world);
+  const Vec3 newPos = position + deltaMovement;
+  if (target_.has_value()) {
+    setDeltaMovement(updateEyeDeltaMovement(deltaMovement, newPos, *target_));
+  }
+  setPos(newPos);
+
+  ++life_;
+  if (life_ > kMaxLifeTicks) {
+    world.playSound("minecraft:entity.ender_eye.death", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+    discard();
+    if (surviveAfterDeath_) {
+      world.addEntity(std::make_shared<ItemEntity>(world, position, item()));
+    } else {
+      world.levelEvent(2003, blockPosition(), 0);
+    }
+  }
+}
+
+void EyeOfEnderEntity::syncDataFields() {}
+
+void EyeOfEnderEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  entity_nbt::addTag(compound, "Item", entity_nbt::encodeItemStackTag(item()));
+}
+
+void EyeOfEnderEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  ItemStack stack;
+  if (const nbt::Tag *it = entity_nbt::field(compound, "Item");
+      it && entity_nbt::decodeItemStackTag(*it, stack)) {
+    setItem(stack);
+  } else {
+    setItem(itemStack("minecraft:ender_eye", 1));
+  }
+}
+
+// ===========================================================================
+// LlamaSpitEntity (`minecraft:llama_spit`)
+// ===========================================================================
+
+LlamaSpitEntity::LlamaSpitEntity() : Projectile("minecraft:llama_spit") {}
+
+LlamaSpitEntity::LlamaSpitEntity(World &world, const LivingEntity &owner)
+    : LlamaSpitEntity() {
+  (void)world;
+  setOwner(&owner);
+  constexpr double degToRad = std::numbers::pi / 180.0;
+  const double bodyRad = static_cast<double>(owner.yBodyRot) * degToRad;
+  const double offset = (static_cast<double>(owner.dimensions().width) + 1.0) * 0.5;
+  setPos(owner.position.x - offset * std::sin(bodyRad),
+         owner.eyePosition().y - 0.1,
+         owner.position.z + offset * std::cos(bodyRad));
+  oldPosition = position;
+}
+
+void LlamaSpitEntity::tick(World &world) {
+  Projectile::tick(world);
+  const Vec3 movement = deltaMovement;
+  const Vec3 currentPos = position;
+  Vec3 nextPos = currentPos + movement;
+
+  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  if (blockHit.hit)
+    nextPos = blockHit.location;
+  const Aabb searchBox =
+      boundingBox().expandTowards(nextPos - currentPos).inflate(1.0);
+  const auto entityHit =
+      world.clipEntity(this, currentPos, nextPos, searchBox,
+                       [&](const Entity &e) { return canHitEntity(e); });
+
+  if (entityHit.has_value()) {
+    if (tryDeflectEntityHit(world, *entityHit)) {
+      setPos(entityHit->location);
+      updateRotation();
+      return;
+    }
+    onHitEntity(world, *entityHit);
+  } else if (blockHit.hit) {
+    onHitBlock(world, blockHit);
+  }
+
+  if (isRemoved())
+    return;
+
+  updateRotation();
+  if (boxHasNonAirBlock(world, boundingBox()) || isInWater()) {
+    discard();
+    return;
+  }
+
+  deltaMovement = movement * 0.99;
+  if (!isNoGravity())
+    deltaMovement.y -= 0.06;
+  setPos(currentPos + movement);
+}
+
+void LlamaSpitEntity::onHitEntity(World &world, const EntityHitResult &hit) {
+  Projectile::onHitEntity(world, hit);
+  if (auto *livingOwner = dynamic_cast<LivingEntity *>(getOwner(world));
+      livingOwner != nullptr && hit.entity != nullptr) {
+    const DamageSource src =
+        DamageSource::fromKind(DamageKind::Projectile, livingOwner, this);
+    if (hit.entity->hurtServer(world, src, 1.0f)) {
+      if (auto *living = dynamic_cast<LivingEntity *>(hit.entity))
+        EnchantmentHelper::doPostAttackEffects(world, *living, src);
+    }
+  }
+}
+
+void LlamaSpitEntity::onHitBlock(World &world, const BlockHitResult &hit) {
+  Projectile::onHitBlock(world, hit);
+  discard();
+}
+
 } // namespace tuff

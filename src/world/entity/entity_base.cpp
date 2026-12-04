@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <numbers>
 #include <string_view>
 
 namespace tuff {
@@ -454,6 +456,7 @@ void Entity::baseTick(World &world) {
   }
   if (boardingCooldown > 0)
     --boardingCooldown;
+  tickLeash(world);
   handlePortal(world);
   wasInPowderSnow = isInPowderSnow;
   isInPowderSnow = false;
@@ -1302,5 +1305,261 @@ int Entity::countPlayerPassengers() const {
     }
   }
   return count;
+}
+
+Vec3 Entity::getLookAngle() const {
+  constexpr double kDegToRad = std::numbers::pi / 180.0;
+  const double xRot = static_cast<double>(pitch) * kDegToRad;
+  const double yRot = -static_cast<double>(yaw) * kDegToRad;
+  const double cosX = std::cos(xRot);
+  return Vec3{std::sin(yRot) * cosX, -std::sin(xRot), std::cos(yRot) * cosX};
+}
+
+double Entity::leashDistanceTo(const Entity &other) const {
+  const Vec3 a = boundingBox().getCenter();
+  const Vec3 b = other.boundingBox().getCenter();
+  return (b - a).length();
+}
+
+bool Entity::canHaveALeashAttachedTo(const Entity &holder) const {
+  if (this == &holder)
+    return false;
+  if (leashDistanceTo(holder) > leashSnapDistance())
+    return false;
+  return canBeLeashed();
+}
+
+std::shared_ptr<Entity> Entity::getLeashHolder() const {
+  if (!leashData_.has_value())
+    return nullptr;
+  return leashData_->leashHolder.lock();
+}
+
+void Entity::setLeashedTo(Entity &holder, bool sendPacket) {
+  (void)sendPacket;
+  if (this == &holder)
+    return;
+  std::shared_ptr<Entity> oldHolder;
+  if (leashData_.has_value()) {
+    oldHolder = leashData_->leashHolder.lock();
+  } else {
+    leashData_.emplace();
+  }
+  leashData_->leashHolder = holder.weak_from_this();
+  leashData_->delayedLeashUuid.reset();
+  leashData_->delayedLeashBlockPos.reset();
+
+  if (auto *mob = dynamic_cast<Mob *>(this)) {
+    if (holder.typeName() == "minecraft:leash_knot") {
+      mob->setLeashed(false);
+      mob->setLeashed(true);
+    } else {
+      mob->setLeashHolderUuid(holder.uuid);
+    }
+  }
+
+  if (oldHolder && oldHolder.get() != &holder)
+    oldHolder->notifyLeasheeRemoved(*this);
+
+  if (isPassenger())
+    stopRiding();
+
+  if (onLeashChanged && oldHolder.get() != &holder)
+    onLeashChanged(*this, &holder);
+}
+
+void Entity::dropLeash(World &world, bool sendPacket, bool dropLead) {
+  (void)sendPacket;
+  if (!leashData_.has_value()) {
+    if (auto *mob = dynamic_cast<Mob *>(this))
+      mob->setLeashed(false);
+    return;
+  }
+  auto oldHolder = leashData_->leashHolder.lock();
+  const bool hadLink = oldHolder != nullptr ||
+                       leashData_->delayedLeashUuid.has_value() ||
+                       leashData_->delayedLeashBlockPos.has_value();
+  leashData_.reset();
+  if (auto *mob = dynamic_cast<Mob *>(this))
+    mob->setLeashed(false);
+
+  if (dropLead && hadLink)
+    spawnAtLocation(world, itemStack(Items::LEAD, 1));
+
+  if (oldHolder)
+    oldHolder->notifyLeasheeRemoved(*this);
+
+  if (onLeashChanged && hadLink)
+    onLeashChanged(*this, nullptr);
+}
+
+void Entity::tickLeash(World &world) {
+  // Sync Mob::leashHolderUuid_ (e.g. WanderingTrader llamas or restored Mob NBT).
+  if (!leashData_.has_value()) {
+    if (const auto *mob = dynamic_cast<const Mob *>(this);
+        mob && mob->isLeashed() && mob->leashHolderUuid().has_value()) {
+      LeashData data;
+      data.delayedLeashUuid = mob->leashHolderUuid();
+      leashData_ = std::move(data);
+    }
+  }
+  if (!leashData_.has_value())
+    return;
+
+  if (leashData_->delayedLeashUuid.has_value() ||
+      leashData_->delayedLeashBlockPos.has_value()) {
+    Entity *resolved = nullptr;
+    if (leashData_->delayedLeashUuid.has_value()) {
+      const EntityUuid targetUuid = *leashData_->delayedLeashUuid;
+      for (const auto &ent : world.entities) {
+        if (ent && !ent->isRemoved() && ent->uuid == targetUuid) {
+          resolved = ent.get();
+          break;
+        }
+      }
+      if (!resolved) {
+        world.playerGrid().forEachPlayer([&](Entity &p) {
+          if (!p.isRemoved() && p.uuid == targetUuid) {
+            resolved = &p;
+            return false;
+          }
+          return true;
+        });
+      }
+    } else if (leashData_->delayedLeashBlockPos.has_value()) {
+      const Pos knotPos = *leashData_->delayedLeashBlockPos;
+      const Aabb scan{static_cast<double>(knotPos.x) - 1.0,
+                      static_cast<double>(knotPos.y) - 1.0,
+                      static_cast<double>(knotPos.z) - 1.0,
+                      static_cast<double>(knotPos.x) + 2.0,
+                      static_cast<double>(knotPos.y) + 2.0,
+                      static_cast<double>(knotPos.z) + 2.0};
+      for (Entity *ent : world.entitiesIn(scan)) {
+        if (ent && !ent->isRemoved() &&
+            ent->typeName() == "minecraft:leash_knot" &&
+            ent->blockPosition() == knotPos) {
+          resolved = ent;
+          break;
+        }
+      }
+      if (!resolved) {
+        auto created = createEntityById(
+            world, "minecraft:leash_knot",
+            Vec3{static_cast<double>(knotPos.x) + 0.5,
+                 static_cast<double>(knotPos.y) + 0.375,
+                 static_cast<double>(knotPos.z) + 0.5});
+        if (created) {
+          resolved = created.get();
+          world.addEntity(std::move(created));
+        }
+      }
+    }
+
+    if (resolved) {
+      setLeashedTo(*resolved, true);
+    } else if (tickCount > 100) {
+      if (world.rules.entityDrops)
+        spawnAtLocation(world, itemStack(Items::LEAD, 1));
+      leashData_.reset();
+      if (auto *mob = dynamic_cast<Mob *>(this))
+        mob->setLeashed(false);
+      return;
+    } else {
+      return;
+    }
+  }
+
+  auto holder = leashData_->leashHolder.lock();
+  if (!holder || holder->isRemoved() || !isAlive() || !holder->isAlive() ||
+      (holder->lastWorldPtr() != nullptr && holder->lastWorldPtr() != &world)) {
+    if (world.rules.entityDrops)
+      dropLeash(world, true, true);
+    else
+      removeLeash(world, true);
+    return;
+  }
+
+  const double distanceTo = leashDistanceTo(*holder);
+  if (distanceTo > leashSnapDistance()) {
+    world.playSound("minecraft:item.lead.break", SoundSource::Neutral,
+                    holder->position, 1.0f, 1.0f);
+    dropLeash(world, true, true);
+    return;
+  }
+
+  const double elasticDist = leashElasticDistance();
+  if (distanceTo > elasticDist - static_cast<double>(holder->dimensions().width) -
+                       static_cast<double>(dimensions().width)) {
+    // 26.1 Leashable.computeElasticInteraction / computeDampenedSpringInteraction
+    constexpr double kDegToRad = std::numbers::pi / 180.0;
+    const double entityYRot = static_cast<double>(yaw) * kDegToRad;
+    const double holderYRot = static_cast<double>(holder->yaw) * kDegToRad;
+    const double ew = static_cast<double>(dimensions().width);
+    const double eh = static_cast<double>(dimensions().height);
+    const double hh = static_cast<double>(holder->dimensions().height);
+
+    // ENTITY_ATTACHMENT_POINT = (0, 0.5, 0.5), LEASHER_ATTACHMENT_POINT = (0, 0.5, 0)
+    const Vec3 entityAttachLocal{0.0, 0.5 * eh, 0.5 * ew};
+    const double cosE = std::cos(-entityYRot);
+    const double sinE = std::sin(-entityYRot);
+    const Vec3 entityAttachVec{
+        entityAttachLocal.x * cosE + entityAttachLocal.z * sinE,
+        entityAttachLocal.y,
+        -entityAttachLocal.x * sinE + entityAttachLocal.z * cosE};
+    const Vec3 entityAttachPos = position + entityAttachVec;
+
+    const Vec3 holderAttachLocal{0.0, 0.5 * hh, 0.0};
+    const double cosH = std::cos(-holderYRot);
+    const double sinH = std::sin(-holderYRot);
+    const Vec3 holderAttachVec{
+        holderAttachLocal.x * cosH + holderAttachLocal.z * sinH,
+        holderAttachLocal.y,
+        -holderAttachLocal.x * sinH + holderAttachLocal.z * cosH};
+    const Vec3 holderAttachPos = holder->position + holderAttachVec;
+
+    const Vec3 delta = holderAttachPos - entityAttachPos;
+    const double attachDist = delta.length();
+    if (attachDist >= elasticDist && attachDist > 1.0e-7) {
+      Vec3 displacement =
+          delta * ((attachDist - elasticDist) / attachDist);
+      const double torque =
+          entityAttachVec.z * displacement.x - entityAttachVec.x * displacement.z;
+      Vec3 selfMotion = deltaMovement;
+      if (const auto *selfMob = dynamic_cast<const Mob *>(this);
+          selfMob && selfMob->isNoAi()) {
+        selfMotion = Vec3{};
+      }
+      const double selfDot = selfMotion.x * displacement.x +
+                           selfMotion.y * displacement.y +
+                           selfMotion.z * displacement.z;
+      if (selfDot >= 0.0)
+        displacement = displacement * 0.3;
+
+      Vec3 holderMotion = holder->deltaMovement;
+      if (const auto *holderMob = dynamic_cast<const Mob *>(holder.get());
+          holderMob && holderMob->isNoAi()) {
+        holderMotion = Vec3{};
+      }
+      const Vec3 relativeVel = holderMotion - deltaMovement;
+      const Vec3 springForce{displacement.x * 0.8 + relativeVel.x * 0.11,
+                             displacement.y * 0.2 + relativeVel.y * 0.11,
+                             displacement.z * 0.8 + relativeVel.z * 0.11};
+      addDeltaMovement(springForce);
+      ++motionRevision;
+      hurtMarked = true;
+      leashData_->angularMomentum += 10.0 * torque;
+      fallDistance = 0.0;
+    }
+  }
+
+  yaw -= static_cast<float>(leashData_->angularMomentum);
+  float friction = 0.91f;
+  if (onGround) {
+    const Pos below = getBlockPosBelowThatAffectsMyMovement(world);
+    friction = world.getBlock(below).block().metadata().friction * 0.91f;
+  } else if (isInWater() || isInLava()) {
+    friction = 0.8f;
+  }
+  leashData_->angularMomentum *= static_cast<double>(friction);
 }
 } // namespace tuff

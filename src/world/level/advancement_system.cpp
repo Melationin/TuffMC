@@ -1,0 +1,2444 @@
+#include "tuff/world/level/advancement_system.hpp"
+
+#include "picojson.h"
+#include "tuff/core/tag_registry.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+
+namespace tuff::adv {
+namespace {
+
+std::string normalizeId(std::string_view raw) {
+  if (raw.empty())
+    return {};
+  if (raw.find(':') != std::string_view::npos)
+    return std::string(raw);
+  std::string out;
+  out.reserve(10 + raw.size());
+  out.append("minecraft:");
+  out.append(raw);
+  return out;
+}
+
+std::string stripNamespaceOrNormalizeTag(std::string_view raw) {
+  if (raw.empty())
+    return {};
+  if (raw.front() == '#')
+    raw.remove_prefix(1);
+  return normalizeId(raw);
+}
+
+std::int64_t currentEpochMillis() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::int64_t timegmUtc(std::tm &tm) noexcept {
+#ifdef _WIN32
+  return static_cast<std::int64_t>(_mkgmtime(&tm));
+#else
+  return static_cast<std::int64_t>(timegm(&tm));
+#endif
+}
+
+void gmtimeUtc(std::time_t t, std::tm &out) noexcept {
+#ifdef _WIN32
+  gmtime_s(&out, &t);
+#else
+  gmtime_r(&t, &out);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file write helpers (same-directory exclusive temp + rename)
+// ---------------------------------------------------------------------------
+
+std::uint64_t processRandomPrefix() {
+  static const std::uint64_t prefix = [] {
+    try {
+      std::random_device device;
+      return (static_cast<std::uint64_t>(device()) << 32) ^
+             static_cast<std::uint64_t>(device());
+    } catch (const std::exception &) {
+      return static_cast<std::uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+  }();
+  return prefix;
+}
+
+std::string tempFileSuffix() {
+  static std::atomic<std::uint64_t> serial{0};
+  const std::uint64_t seq = serial.fetch_add(1, std::memory_order_relaxed);
+  const std::uint64_t mixed =
+      (seq * 0x9e3779b97f4a7c15ull) ^ processRandomPrefix();
+  return std::to_string(seq) + "." + std::to_string(mixed);
+}
+
+void writeUtf8Atomic(const std::filesystem::path &path,
+                     std::string_view content) {
+  const auto parent = path.parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      throw std::runtime_error("cannot create directory " + parent.string() +
+                               ": " + ec.message());
+    }
+  }
+  const std::string base = path.filename().string();
+  std::filesystem::path tmpPath;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    tmpPath = parent / (base + ".tmp." + tempFileSuffix());
+    std::FILE *out = std::fopen(tmpPath.string().c_str(), "wbx");
+    if (!out) {
+      if (errno == EEXIST)
+        continue;
+      throw std::runtime_error("cannot create temporary file for " +
+                               path.string());
+    }
+    const std::size_t written =
+        content.empty() ? 0 : std::fwrite(content.data(), 1, content.size(), out);
+    const bool flushed = std::fflush(out) == 0;
+    const bool closed = std::fclose(out) == 0;
+    if (written != content.size() || !flushed || !closed) {
+      std::error_code ignored;
+      std::filesystem::remove(tmpPath, ignored);
+      throw std::runtime_error("failed writing temporary file " +
+                               tmpPath.string());
+    }
+    std::error_code renameEc;
+    std::filesystem::rename(tmpPath, path, renameEc);
+    if (renameEc) {
+      std::error_code ignored;
+      std::filesystem::remove(tmpPath, ignored);
+      throw std::runtime_error("failed renaming " + tmpPath.string() + " to " +
+                               path.string() + ": " + renameEc.message());
+    }
+    return;
+  }
+  throw std::runtime_error("exhausted temporary filenames for " +
+                           path.string());
+}
+
+// ---------------------------------------------------------------------------
+// JSON <-> NBT / Predicate parsing helpers
+// ---------------------------------------------------------------------------
+
+nbt::Tag jsonToNbtTag(const picojson::value &v) {
+  if (v.is<std::string>())
+    return nbt::Tag::makeString(v.get<std::string>());
+  if (v.is<bool>())
+    return nbt::Tag::makeByte(static_cast<std::int8_t>(v.get<bool>() ? 1 : 0));
+  if (v.is<double>()) {
+    const double d = v.get<double>();
+    if (std::floor(d) == d && d >= -2147483648.0 && d <= 2147483647.0)
+      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
+    return nbt::Tag::makeDouble(d);
+  }
+  if (v.is<picojson::array>()) {
+    std::vector<nbt::Tag> list;
+    std::uint8_t elemType = 0;
+    for (const auto &el : v.get<picojson::array>()) {
+      nbt::Tag converted = jsonToNbtTag(el);
+      if (elemType == 0)
+        elemType = converted.type();
+      list.push_back(std::move(converted));
+    }
+    return nbt::Tag::makeList(elemType, std::move(list));
+  }
+  if (v.is<picojson::object>()) {
+    nbt::Tag comp = nbt::Tag::makeCompound();
+    for (const auto &[k, val] : v.get<picojson::object>())
+      comp.put(k, jsonToNbtTag(val));
+    return comp;
+  }
+  return nbt::Tag();
+}
+
+void parseTextComponentJson(const picojson::value &v, std::string &outText,
+                            bool &outIsTranslation, nbt::Tag &outNbt) {
+  outNbt = jsonToNbtTag(v);
+  if (v.is<std::string>()) {
+    outText = v.get<std::string>();
+    outIsTranslation = false;
+    return;
+  }
+  if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto it = obj.find("translate");
+        it != obj.end() && it->second.is<std::string>()) {
+      outText = it->second.get<std::string>();
+      outIsTranslation = true;
+      return;
+    }
+    if (auto it = obj.find("text");
+        it != obj.end() && it->second.is<std::string>()) {
+      outText = it->second.get<std::string>();
+      outIsTranslation = false;
+      return;
+    }
+  }
+}
+
+IntBounds parseIntBounds(const picojson::value &v) {
+  IntBounds b;
+  if (v.is<double>()) {
+    const int exact = static_cast<int>(v.get<double>());
+    b.min = exact;
+    b.max = exact;
+  } else if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto it = obj.find("min"); it != obj.end() && it->second.is<double>())
+      b.min = static_cast<int>(it->second.get<double>());
+    if (auto it = obj.find("max"); it != obj.end() && it->second.is<double>())
+      b.max = static_cast<int>(it->second.get<double>());
+  }
+  return b;
+}
+
+DoubleBounds parseDoubleBounds(const picojson::value &v) {
+  DoubleBounds b;
+  if (v.is<double>()) {
+    const double exact = v.get<double>();
+    b.min = exact;
+    b.max = exact;
+  } else if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto it = obj.find("min"); it != obj.end() && it->second.is<double>())
+      b.min = it->second.get<double>();
+    if (auto it = obj.find("max"); it != obj.end() && it->second.is<double>())
+      b.max = it->second.get<double>();
+  }
+  return b;
+}
+
+void parseStringOrListIds(const picojson::value &v,
+                          std::vector<std::string> &outItems,
+                          std::optional<std::string> *outTag = nullptr) {
+  if (v.is<std::string>()) {
+    const std::string &s = v.get<std::string>();
+    if (!s.empty() && s.front() == '#' && outTag != nullptr)
+      *outTag = stripNamespaceOrNormalizeTag(s);
+    else
+      outItems.push_back(normalizeId(s));
+  } else if (v.is<picojson::array>()) {
+    for (const auto &el : v.get<picojson::array>()) {
+      if (el.is<std::string>())
+        outItems.push_back(normalizeId(el.get<std::string>()));
+    }
+  }
+}
+
+AdvItemPredicate parseItemPredicate(const picojson::value &v) {
+  AdvItemPredicate p;
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("items"); it != obj.end())
+    parseStringOrListIds(it->second, p.items, &p.tag);
+  if (auto it = obj.find("tag"); it != obj.end() && it->second.is<std::string>())
+    p.tag = stripNamespaceOrNormalizeTag(it->second.get<std::string>());
+  if (auto it = obj.find("count"); it != obj.end())
+    p.count = parseIntBounds(it->second);
+  if (auto it = obj.find("potion");
+      it != obj.end() && it->second.is<std::string>())
+    p.potion = normalizeId(it->second.get<std::string>());
+  return p;
+}
+
+AdvBlockPredicate parseBlockPredicate(const picojson::value &v) {
+  AdvBlockPredicate p;
+  if (v.is<std::string>()) {
+    p.blocks.push_back(normalizeId(v.get<std::string>()));
+    return p;
+  }
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("blocks"); it != obj.end())
+    parseStringOrListIds(it->second, p.blocks, &p.tag);
+  if (auto it = obj.find("tag"); it != obj.end() && it->second.is<std::string>())
+    p.tag = stripNamespaceOrNormalizeTag(it->second.get<std::string>());
+  if (auto it = obj.find("state"); it != obj.end() && it->second.is<picojson::object>()) {
+    for (const auto &[k, val] : it->second.get<picojson::object>()) {
+      if (val.is<std::string>())
+        p.stateProperties.emplace(k, val.get<std::string>());
+      else if (val.is<bool>())
+        p.stateProperties.emplace(k, val.get<bool>() ? "true" : "false");
+      else if (val.is<double>())
+        p.stateProperties.emplace(
+            k, std::to_string(static_cast<int>(val.get<double>())));
+    }
+  }
+  return p;
+}
+
+AdvEntityPredicate parseEntityPredicateDirect(const picojson::value &v) {
+  AdvEntityPredicate p;
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("type"); it != obj.end())
+    parseStringOrListIds(it->second, p.types, &p.typeTag);
+  return p;
+}
+
+std::optional<AdvEntityPredicate>
+parseContextAwareEntity(const picojson::value &v) {
+  if (v.is<picojson::object>())
+    return parseEntityPredicateDirect(v);
+  if (v.is<picojson::array>()) {
+    for (const auto &entry : v.get<picojson::array>()) {
+      if (!entry.is<picojson::object>())
+        continue;
+      const auto &obj = entry.get<picojson::object>();
+      if (auto pred = obj.find("predicate"); pred != obj.end())
+        return parseEntityPredicateDirect(pred->second);
+    }
+    return AdvEntityPredicate{};
+  }
+  return std::nullopt;
+}
+
+AdvLocationPredicate parseLocationPredicateObj(const picojson::value &v) {
+  AdvLocationPredicate p;
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("dimension");
+      it != obj.end() && it->second.is<std::string>())
+    p.dimension = normalizeId(it->second.get<std::string>());
+  if (auto it = obj.find("biomes"); it != obj.end())
+    parseStringOrListIds(it->second, p.biomes);
+  if (auto it = obj.find("structures"); it != obj.end())
+    parseStringOrListIds(it->second, p.structures);
+  if (auto it = obj.find("position");
+      it != obj.end() && it->second.is<picojson::object>()) {
+    const auto &posObj = it->second.get<picojson::object>();
+    if (auto xi = posObj.find("x"); xi != posObj.end())
+      p.x = parseDoubleBounds(xi->second);
+    if (auto yi = posObj.find("y"); yi != posObj.end())
+      p.y = parseDoubleBounds(yi->second);
+    if (auto zi = posObj.find("z"); zi != posObj.end())
+      p.z = parseDoubleBounds(zi->second);
+  }
+  if (auto it = obj.find("block"); it != obj.end())
+    p.block = parseBlockPredicate(it->second);
+  return p;
+}
+
+std::optional<AdvLocationPredicate>
+parseContextAwareLocation(const picojson::value &v) {
+  if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto it = obj.find("location"); it != obj.end())
+      return parseLocationPredicateObj(it->second);
+    return parseLocationPredicateObj(v);
+  }
+  if (v.is<picojson::array>()) {
+    AdvLocationPredicate merged;
+    bool hasAny = false;
+    for (const auto &entry : v.get<picojson::array>()) {
+      if (!entry.is<picojson::object>())
+        continue;
+      const auto &obj = entry.get<picojson::object>();
+      if (auto pred = obj.find("predicate"); pred != obj.end()) {
+        merged = parseLocationPredicateObj(pred->second);
+        hasAny = true;
+      } else if (auto it = obj.find("block"); it != obj.end()) {
+        merged.block = parseBlockPredicate(it->second);
+        hasAny = true;
+      }
+    }
+    if (hasAny)
+      return merged;
+  }
+  return std::nullopt;
+}
+
+AdvDamageSourcePredicate parseDamageSourcePredicate(const picojson::value &v) {
+  AdvDamageSourcePredicate p;
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("tags"); it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &entry : it->second.get<picojson::array>()) {
+      if (!entry.is<picojson::object>())
+        continue;
+      const auto &tobj = entry.get<picojson::object>();
+      auto idIt = tobj.find("id");
+      auto expIt = tobj.find("expected");
+      const bool expected =
+          (expIt != tobj.end() && expIt->second.is<bool>())
+              ? expIt->second.get<bool>()
+              : true;
+      if (expected && idIt != tobj.end() && idIt->second.is<std::string>())
+        p.tags.push_back(stripNamespaceOrNormalizeTag(idIt->second.get<std::string>()));
+    }
+  }
+  if (auto it = obj.find("direct_entity"); it != obj.end())
+    p.directEntity = parseEntityPredicateDirect(it->second);
+  if (auto it = obj.find("source_entity"); it != obj.end())
+    p.sourceEntity = parseEntityPredicateDirect(it->second);
+  return p;
+}
+
+AdvDistancePredicate parseDistancePredicate(const picojson::value &v) {
+  AdvDistancePredicate p;
+  if (!v.is<picojson::object>())
+    return p;
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("horizontal"); it != obj.end())
+    p.horizontal = parseDoubleBounds(it->second);
+  if (auto it = obj.find("vertical"); it != obj.end())
+    p.vertical = parseDoubleBounds(it->second);
+  if (auto it = obj.find("absolute"); it != obj.end())
+    p.absolute = parseDoubleBounds(it->second);
+  return p;
+}
+
+CriterionConditions parseConditions(CriteriaTriggerId trigger,
+                                    const picojson::value &v) {
+  CriterionConditions c;
+  if (!v.is<picojson::object>())
+    return c;
+  const auto &obj = v.get<picojson::object>();
+
+  if (auto it = obj.find("items"); it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &el : it->second.get<picojson::array>())
+      c.items.push_back(parseItemPredicate(el));
+  }
+  if (auto it = obj.find("slots"); it != obj.end() && it->second.is<picojson::object>()) {
+    const auto &slots = it->second.get<picojson::object>();
+    if (auto ei = slots.find("empty"); ei != slots.end())
+      c.emptySlots = parseIntBounds(ei->second);
+    if (auto fi = slots.find("full"); fi != slots.end())
+      c.fullSlots = parseIntBounds(fi->second);
+    if (auto oi = slots.find("occupied"); oi != slots.end())
+      c.occupiedSlots = parseIntBounds(oi->second);
+  }
+  if (auto it = obj.find("item"); it != obj.end())
+    c.item = parseItemPredicate(it->second);
+  if (auto it = obj.find("levels"); it != obj.end())
+    c.levels = parseIntBounds(it->second);
+  if (auto it = obj.find("entity"); it != obj.end())
+    c.entity = parseContextAwareEntity(it->second);
+  if (auto it = obj.find("killing_blow"); it != obj.end())
+    c.killingBlow = parseDamageSourcePredicate(it->second);
+  if (auto it = obj.find("parent"); it != obj.end())
+    c.parent = parseContextAwareEntity(it->second);
+  if (auto it = obj.find("partner"); it != obj.end())
+    c.partner = parseContextAwareEntity(it->second);
+  if (auto it = obj.find("child"); it != obj.end())
+    c.child = parseContextAwareEntity(it->second);
+  if (auto it = obj.find("block"); it != obj.end())
+    c.block = parseBlockPredicate(it->second);
+  if (auto it = obj.find("location"); it != obj.end())
+    c.location = parseContextAwareLocation(it->second);
+  if (auto it = obj.find("player"); it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &entry : it->second.get<picojson::array>()) {
+      if (!entry.is<picojson::object>())
+        continue;
+      const auto &eobj = entry.get<picojson::object>();
+      if (auto cond = eobj.find("condition");
+          cond != eobj.end() && cond->second.is<std::string>()) {
+        const std::string condName = normalizeId(cond->second.get<std::string>());
+        if (condName == "minecraft:entity_properties") {
+          if (auto pred = eobj.find("predicate");
+              pred != eobj.end() && pred->second.is<picojson::object>()) {
+            const auto &pobj = pred->second.get<picojson::object>();
+            if (auto locIt = pobj.find("location"); locIt != pobj.end())
+              c.location = parseLocationPredicateObj(locIt->second);
+          }
+        } else if (condName == "minecraft:location_check") {
+          if (auto pred = eobj.find("predicate"); pred != eobj.end())
+            c.location = parseLocationPredicateObj(pred->second);
+        }
+      }
+    }
+  } else if (auto it2 = obj.find("player");
+             it2 != obj.end() && it2->second.is<picojson::object>()) {
+    const auto &pobj = it2->second.get<picojson::object>();
+    if (auto locIt = pobj.find("location"); locIt != pobj.end())
+      c.location = parseLocationPredicateObj(locIt->second);
+  }
+  if (auto it = obj.find("start_position"); it != obj.end())
+    c.startPosition = parseLocationPredicateObj(it->second);
+  if (auto it = obj.find("distance"); it != obj.end())
+    c.distance = parseDistancePredicate(it->second);
+  if (auto it = obj.find("from"); it != obj.end() && it->second.is<std::string>())
+    c.fromDimension = normalizeId(it->second.get<std::string>());
+  if (auto it = obj.find("to"); it != obj.end() && it->second.is<std::string>())
+    c.toDimension = normalizeId(it->second.get<std::string>());
+  if (auto it = obj.find("recipe"); it != obj.end() && it->second.is<std::string>())
+    c.recipeId = normalizeId(it->second.get<std::string>());
+  if (auto it = obj.find("potion"); it != obj.end() && it->second.is<std::string>())
+    c.potionId = normalizeId(it->second.get<std::string>());
+  if (auto it = obj.find("effects"); it != obj.end() && it->second.is<picojson::object>()) {
+    for (const auto &[k, val] : it->second.get<picojson::object>()) {
+      (void)val;
+      c.effectIds.push_back(normalizeId(k));
+    }
+  }
+  if (trigger == CriteriaTriggerId::EntityKilledPlayer ||
+      trigger == CriteriaTriggerId::PlayerKilledEntity) {
+    // Also check "damage" -> "blocked" if present on EntityHurtPlayer-style rules.
+    if (auto it = obj.find("damage"); it != obj.end() && it->second.is<picojson::object>()) {
+      const auto &dobj = it->second.get<picojson::object>();
+      if (auto bIt = dobj.find("blocked"); bIt != dobj.end() && bIt->second.is<bool>()) {
+        if (!c.killingBlow)
+          c.killingBlow = AdvDamageSourcePredicate{};
+        c.killingBlow->blocked = bIt->second.get<bool>();
+      }
+    }
+  }
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// TreeNodePosition layout (ported 1:1 from net.minecraft.advancements.TreeNodePosition)
+// ---------------------------------------------------------------------------
+
+struct LayoutNode {
+  std::string id;
+  LayoutNode *parent = nullptr;
+  LayoutNode *previousSibling = nullptr;
+  int childIndex = 0;
+  std::vector<std::unique_ptr<LayoutNode>> children;
+  LayoutNode *ancestor = nullptr;
+  LayoutNode *thread = nullptr;
+  int x = 0;
+  float y = -1.0f;
+  float mod = 0.0f;
+  float change = 0.0f;
+  float shift = 0.0f;
+
+  LayoutNode(std::string id_, LayoutNode *parent_, LayoutNode *prevSibling_,
+             int childIndex_, int depth_)
+      : id(std::move(id_)), parent(parent_), previousSibling(prevSibling_),
+        childIndex(childIndex_), ancestor(this), x(depth_) {}
+
+  LayoutNode *previousOrThread() const noexcept {
+    if (thread)
+      return thread;
+    return children.empty() ? nullptr : children.front().get();
+  }
+
+  LayoutNode *nextOrThread() const noexcept {
+    if (thread)
+      return thread;
+    return children.empty() ? nullptr : children.back().get();
+  }
+
+  LayoutNode *getAncestor(LayoutNode *node, LayoutNode *fallback) const noexcept {
+    for (const auto &c : node->parent->children) {
+      if (c.get() == ancestor)
+        return ancestor;
+    }
+    return fallback;
+  }
+
+  void moveSubtree(LayoutNode *node, float s) noexcept {
+    const float subtrees = static_cast<float>(node->childIndex - childIndex);
+    if (subtrees <= 0.0f)
+      return;
+    node->change -= s / subtrees;
+    node->shift += s;
+    change += s / subtrees;
+    node->y += s;
+    node->mod += s;
+  }
+
+  void executeShifts() noexcept {
+    float s = 0.0f;
+    float c = 0.0f;
+    for (int i = static_cast<int>(children.size()) - 1; i >= 0; --i) {
+      LayoutNode *child = children[static_cast<std::size_t>(i)].get();
+      child->y += s;
+      child->mod += s;
+      c += child->change;
+      s += child->shift + c;
+    }
+  }
+
+  LayoutNode *apportion(LayoutNode *defaultAncestor) noexcept {
+    if (!previousSibling)
+      return defaultAncestor;
+    LayoutNode *vir = this;
+    LayoutNode *vor = this;
+    LayoutNode *vil = previousSibling;
+    LayoutNode *vol = parent->children.front().get();
+    float sir = mod;
+    float sor = mod;
+    float sil = vil->mod;
+    float sol = vol->mod;
+    while (vil->nextOrThread() && vir->previousOrThread()) {
+      vil = vil->nextOrThread();
+      vir = vir->previousOrThread();
+      vol = vol->previousOrThread();
+      vor = vor->nextOrThread();
+      vor->ancestor = this;
+      const float diff = (vil->y + sil) - (vir->y + sir) + 1.0f;
+      if (diff > 0.0f) {
+        vil->getAncestor(this, defaultAncestor)->moveSubtree(this, diff);
+        sir += diff;
+        sor += diff;
+      }
+      sil += vil->mod;
+      sir += vir->mod;
+      sol += vol->mod;
+      sor += vor->mod;
+    }
+    if (vil->nextOrThread() && !vor->nextOrThread()) {
+      vor->thread = vil->nextOrThread();
+      vor->mod += sil - sor;
+    } else {
+      if (vir->previousOrThread() && !vol->previousOrThread()) {
+        vol->thread = vir->previousOrThread();
+        vol->mod += sir - sol;
+      }
+      defaultAncestor = this;
+    }
+    return defaultAncestor;
+  }
+
+  void firstWalk() noexcept {
+    if (children.empty()) {
+      y = previousSibling ? (previousSibling->y + 1.0f) : 0.0f;
+      return;
+    }
+    LayoutNode *defaultAncestor = nullptr;
+    for (auto &child : children) {
+      child->firstWalk();
+      defaultAncestor =
+          child->apportion(defaultAncestor ? defaultAncestor : child.get());
+    }
+    executeShifts();
+    const float midpoint =
+        (children.front()->y + children.back()->y) * 0.5f;
+    if (previousSibling) {
+      y = previousSibling->y + 1.0f;
+      mod = y - midpoint;
+    } else {
+      y = midpoint;
+    }
+  }
+
+  float secondWalk(float modSum, int depth, float minY) noexcept {
+    y += modSum;
+    x = depth;
+    if (y < minY)
+      minY = y;
+    for (auto &child : children)
+      minY = child->secondWalk(modSum + mod, depth + 1, minY);
+    return minY;
+  }
+
+  void thirdWalk(float offset) noexcept {
+    y += offset;
+    for (auto &child : children)
+      child->thirdWalk(offset);
+  }
+};
+
+void buildLayoutChildren(const AdvancementRegistry &registry,
+                         std::string_view parentId, LayoutNode *attachTo,
+                         LayoutNode *&prevSibling, int depth) {
+  for (const std::string &childId : registry.childrenOf(parentId)) {
+    const AdvancementDefinition *def = registry.get(childId);
+    if (!def)
+      continue;
+    if (def->display.has_value()) {
+      auto node = std::make_unique<LayoutNode>(
+          childId, attachTo, prevSibling,
+          static_cast<int>(attachTo->children.size()) + 1, depth);
+      LayoutNode *raw = node.get();
+      attachTo->children.push_back(std::move(node));
+      prevSibling = raw;
+      LayoutNode *subPrev = nullptr;
+      buildLayoutChildren(registry, childId, raw, subPrev, depth + 1);
+    } else {
+      buildLayoutChildren(registry, childId, attachTo, prevSibling, depth);
+    }
+  }
+}
+
+void applyLayoutPositions(const LayoutNode &node,
+                          std::map<std::string, AdvancementDefinition> &defs) {
+  if (auto it = defs.find(node.id); it != defs.end() && it->second.display) {
+    it->second.display->x = static_cast<float>(node.x);
+    it->second.display->y = node.y;
+  }
+  for (const auto &child : node.children)
+    applyLayoutPositions(*child, defs);
+}
+
+// ---------------------------------------------------------------------------
+// Predicate matching helpers
+// ---------------------------------------------------------------------------
+
+bool matchesItemPredicate(const AdvItemPredicate &pred, const ItemStack &stack,
+                          const WorldTagBundle *tags) {
+  if (stack.empty())
+    return false;
+  if (!pred.count.matches(stack.count))
+    return false;
+  const std::string id = normalizeId(stack.id());
+  bool idMatched = pred.items.empty() && !pred.tag.has_value();
+  if (!pred.items.empty()) {
+    for (const auto &candidate : pred.items) {
+      if (id == candidate) {
+        idMatched = true;
+        break;
+      }
+    }
+  }
+  if (!idMatched && pred.tag) {
+    if (tags != nullptr) {
+      if (const auto has = tags->items.containsByName(*pred.tag, id);
+          has.has_value() && *has) {
+        idMatched = true;
+      }
+    } else {
+      if (const auto has = itemHasTag(id, *pred.tag);
+          has.has_value() && *has) {
+        idMatched = true;
+      }
+    }
+  }
+  if (!idMatched)
+    return false;
+  if (pred.potion) {
+    const std::string stackPotion =
+        stack.components ? normalizeId(stack.components->potionId) : std::string{};
+    if (stackPotion != *pred.potion)
+      return false;
+  }
+  return true;
+}
+
+bool matchesEntityPredicate(const AdvEntityPredicate &pred,
+                            std::string_view entityType,
+                            const WorldTagBundle *tags) {
+  if (pred.types.empty() && !pred.typeTag.has_value())
+    return true;
+  if (entityType.empty())
+    return false;
+  const std::string normalized = normalizeId(entityType);
+  for (const auto &t : pred.types) {
+    if (normalized == t)
+      return true;
+  }
+  if (pred.typeTag) {
+    if (tags != nullptr) {
+      if (const auto has = tags->entityTypes.containsByName(*pred.typeTag, normalized);
+          has.has_value() && *has) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool matchesBlockPredicate(
+    const AdvBlockPredicate &pred, std::string_view blockId,
+    const std::map<std::string, std::string> &stateProperties,
+    const WorldTagBundle *tags) {
+  const bool anyBlock = pred.blocks.empty() && !pred.tag.has_value();
+  bool matchedBlock = anyBlock;
+  if (!anyBlock && !blockId.empty()) {
+    const std::string normalized = normalizeId(blockId);
+    for (const auto &b : pred.blocks) {
+      if (normalized == b) {
+        matchedBlock = true;
+        break;
+      }
+    }
+    if (!matchedBlock && pred.tag) {
+      if (tags != nullptr) {
+        if (const auto has = tags->blocks.containsByName(*pred.tag, normalized);
+            has.has_value() && *has) {
+          matchedBlock = true;
+        }
+      } else if (const Block *blk = findBlockByName(normalized); blk != nullptr) {
+        if (const auto has = blockHasTag(*blk, *pred.tag);
+            has.has_value() && *has) {
+          matchedBlock = true;
+        }
+      }
+    }
+  }
+  if (!matchedBlock)
+    return false;
+  for (const auto &[k, expected] : pred.stateProperties) {
+    auto it = stateProperties.find(k);
+    if (it == stateProperties.end() || it->second != expected)
+      return false;
+  }
+  return true;
+}
+
+bool matchesLocationPredicate(const AdvLocationPredicate &pred,
+                              const TriggerContext &ctx,
+                              const WorldTagBundle *tags) {
+  if (pred.dimension && normalizeId(ctx.dimension) != *pred.dimension)
+    return false;
+  if (!pred.biomes.empty()) {
+    const std::string b = normalizeId(ctx.biome);
+    if (std::find(pred.biomes.begin(), pred.biomes.end(), b) == pred.biomes.end())
+      return false;
+  }
+  if (!pred.structures.empty()) {
+    const std::string s = normalizeId(ctx.structure);
+    if (std::find(pred.structures.begin(), pred.structures.end(), s) ==
+        pred.structures.end())
+      return false;
+  }
+  if (!pred.x.matches(ctx.x) || !pred.y.matches(ctx.y) ||
+      !pred.z.matches(ctx.z))
+    return false;
+  if (pred.block &&
+      !matchesBlockPredicate(*pred.block, ctx.blockId, ctx.blockStateProperties,
+                             tags)) {
+    return false;
+  }
+  return true;
+}
+
+bool matchesDamageSourcePredicate(const AdvDamageSourcePredicate &pred,
+                                  const TriggerContext &ctx,
+                                  const WorldTagBundle *tags) {
+  if (pred.blocked) {
+    if (!ctx.damageBlocked || *ctx.damageBlocked != *pred.blocked)
+      return false;
+  }
+  for (const auto &requiredTag : pred.tags) {
+    bool found = false;
+    for (const auto &actual : ctx.damageTags) {
+      if (stripNamespaceOrNormalizeTag(actual) == requiredTag) {
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      return false;
+  }
+  if (pred.directEntity &&
+      !matchesEntityPredicate(*pred.directEntity, ctx.directDamageEntityType,
+                              tags)) {
+    return false;
+  }
+  if (pred.sourceEntity &&
+      !matchesEntityPredicate(*pred.sourceEntity, ctx.sourceDamageEntityType,
+                              tags)) {
+    return false;
+  }
+  return true;
+}
+
+bool matchesDistancePredicate(const AdvDistancePredicate &pred,
+                              const TriggerContext &ctx) {
+  if (pred.horizontal.empty() && pred.vertical.empty() && pred.absolute.empty())
+    return true;
+  if (!ctx.hasStartPosition)
+    return false;
+  const double dx = ctx.x - ctx.startX;
+  const double dy = ctx.y - ctx.startY;
+  const double dz = ctx.z - ctx.startZ;
+  const double horiz = std::sqrt(dx * dx + dz * dz);
+  const double vert = std::abs(dy);
+  const double absDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+  return pred.horizontal.matches(horiz) && pred.vertical.matches(vert) &&
+         pred.absolute.matches(absDist);
+}
+
+// ---------------------------------------------------------------------------
+// Builtin vanilla advancement construction helpers
+// ---------------------------------------------------------------------------
+
+AdvancementDefinition makeAdv(
+    std::string id, std::optional<std::string> parent, std::string iconItem,
+    std::string titleKey, std::string descKey,
+    std::optional<std::string> background, AdvancementFrame frame,
+    bool showToast, bool announceToChat, bool hidden,
+    std::vector<AdvancementCriterion> criteriaList,
+    bool requirementsOr = false, int rewardXp = 0) {
+  AdvancementDefinition def;
+  def.id = std::move(id);
+  def.parent = std::move(parent);
+
+  AdvancementDisplay disp;
+  disp.iconItem = std::move(iconItem);
+  disp.title = std::move(titleKey);
+  disp.description = std::move(descKey);
+  disp.titleIsTranslation = true;
+  disp.descriptionIsTranslation = true;
+  disp.background = std::move(background);
+  disp.frame = frame;
+  disp.showToast = showToast;
+  disp.announceToChat = announceToChat;
+  disp.hidden = hidden;
+  def.display = std::move(disp);
+
+  def.rewards.experience = rewardXp;
+  def.sendsTelemetry = true;
+
+  std::vector<std::string> names;
+  for (auto &crit : criteriaList) {
+    names.push_back(crit.name);
+    def.criteria.emplace(crit.name, std::move(crit));
+  }
+  if (requirementsOr && !names.empty()) {
+    def.requirements.push_back(std::move(names));
+  } else {
+    for (const auto &n : names)
+      def.requirements.push_back({n});
+  }
+  return def;
+}
+
+AdvancementCriterion critHasItem(std::string name, std::string itemOrTag,
+                                  bool isTag = false) {
+  AdvancementCriterion c;
+  c.name = std::move(name);
+  c.trigger = CriteriaTriggerId::InventoryChanged;
+  AdvItemPredicate p;
+  if (isTag)
+    p.tag = std::move(itemOrTag);
+  else
+    p.items.push_back(std::move(itemOrTag));
+  c.conditions.items.push_back(std::move(p));
+  return c;
+}
+
+AdvancementCriterion critChangedDim(std::string name, std::string toDim) {
+  AdvancementCriterion c;
+  c.name = std::move(name);
+  c.trigger = CriteriaTriggerId::ChangedDimension;
+  c.conditions.toDimension = std::move(toDim);
+  return c;
+}
+
+AdvancementCriterion critKilledEntity(std::string name,
+                                      std::optional<std::string> entityType) {
+  AdvancementCriterion c;
+  c.name = std::move(name);
+  c.trigger = CriteriaTriggerId::PlayerKilledEntity;
+  if (entityType) {
+    AdvEntityPredicate ep;
+    ep.types.push_back(std::move(*entityType));
+    c.conditions.entity = std::move(ep);
+  }
+  return c;
+}
+
+AdvancementCriterion critSimple(std::string name, CriteriaTriggerId trigger) {
+  AdvancementCriterion c;
+  c.name = std::move(name);
+  c.trigger = trigger;
+  return c;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// CriteriaTriggerId helpers
+// ---------------------------------------------------------------------------
+
+std::string_view criteriaTriggerName(CriteriaTriggerId id) noexcept {
+  switch (id) {
+  case CriteriaTriggerId::InventoryChanged:
+    return "minecraft:inventory_changed";
+  case CriteriaTriggerId::PlayerKilledEntity:
+    return "minecraft:player_killed_entity";
+  case CriteriaTriggerId::EntityKilledPlayer:
+    return "minecraft:entity_killed_player";
+  case CriteriaTriggerId::ConsumeItem:
+    return "minecraft:consume_item";
+  case CriteriaTriggerId::PlacedBlock:
+    return "minecraft:placed_block";
+  case CriteriaTriggerId::ChangedDimension:
+    return "minecraft:changed_dimension";
+  case CriteriaTriggerId::Location:
+    return "minecraft:location";
+  case CriteriaTriggerId::Tick:
+    return "minecraft:tick";
+  case CriteriaTriggerId::RecipeUnlocked:
+    return "minecraft:recipe_unlocked";
+  case CriteriaTriggerId::EnterBlock:
+    return "minecraft:enter_block";
+  case CriteriaTriggerId::Impossible:
+    return "minecraft:impossible";
+  case CriteriaTriggerId::BredAnimals:
+    return "minecraft:bred_animals";
+  case CriteriaTriggerId::TameAnimal:
+    return "minecraft:tame_animal";
+  case CriteriaTriggerId::EffectsChanged:
+    return "minecraft:effects_changed";
+  case CriteriaTriggerId::UsedTotem:
+    return "minecraft:used_totem";
+  case CriteriaTriggerId::NetherTravel:
+    return "minecraft:nether_travel";
+  case CriteriaTriggerId::EnchantedItem:
+    return "minecraft:enchanted_item";
+  case CriteriaTriggerId::BrewedPotion:
+    return "minecraft:brewed_potion";
+  case CriteriaTriggerId::SummonedEntity:
+    return "minecraft:summoned_entity";
+  case CriteriaTriggerId::HeroOfTheVillage:
+    return "minecraft:hero_of_the_village";
+  case CriteriaTriggerId::Unknown:
+    return "minecraft:unknown";
+  }
+  return "minecraft:unknown";
+}
+
+CriteriaTriggerId criteriaTriggerIdFromString(std::string_view name) noexcept {
+  if (name.starts_with("minecraft:"))
+    name.remove_prefix(10);
+  if (name == "inventory_changed")
+    return CriteriaTriggerId::InventoryChanged;
+  if (name == "player_killed_entity")
+    return CriteriaTriggerId::PlayerKilledEntity;
+  if (name == "entity_killed_player")
+    return CriteriaTriggerId::EntityKilledPlayer;
+  if (name == "consume_item")
+    return CriteriaTriggerId::ConsumeItem;
+  if (name == "placed_block")
+    return CriteriaTriggerId::PlacedBlock;
+  if (name == "changed_dimension")
+    return CriteriaTriggerId::ChangedDimension;
+  if (name == "location")
+    return CriteriaTriggerId::Location;
+  if (name == "tick")
+    return CriteriaTriggerId::Tick;
+  if (name == "recipe_unlocked")
+    return CriteriaTriggerId::RecipeUnlocked;
+  if (name == "enter_block")
+    return CriteriaTriggerId::EnterBlock;
+  if (name == "impossible")
+    return CriteriaTriggerId::Impossible;
+  if (name == "bred_animals")
+    return CriteriaTriggerId::BredAnimals;
+  if (name == "tame_animal")
+    return CriteriaTriggerId::TameAnimal;
+  if (name == "effects_changed")
+    return CriteriaTriggerId::EffectsChanged;
+  if (name == "used_totem")
+    return CriteriaTriggerId::UsedTotem;
+  if (name == "nether_travel")
+    return CriteriaTriggerId::NetherTravel;
+  if (name == "enchanted_item")
+    return CriteriaTriggerId::EnchantedItem;
+  if (name == "brewed_potion")
+    return CriteriaTriggerId::BrewedPotion;
+  if (name == "summoned_entity")
+    return CriteriaTriggerId::SummonedEntity;
+  if (name == "hero_of_the_village")
+    return CriteriaTriggerId::HeroOfTheVillage;
+  return CriteriaTriggerId::Unknown;
+}
+
+// ---------------------------------------------------------------------------
+// AdvancementDefinition
+// ---------------------------------------------------------------------------
+
+std::vector<std::vector<std::string>>
+AdvancementDefinition::effectiveRequirements() const {
+  if (!requirements.empty())
+    return requirements;
+  std::vector<std::vector<std::string>> out;
+  out.reserve(criteria.size());
+  for (const auto &[k, _] : criteria)
+    out.push_back({k});
+  return out;
+}
+
+bool AdvancementDefinition::validate(std::string *outError) const {
+  if (id.empty()) {
+    if (outError)
+      *outError = "advancement id cannot be empty";
+    return false;
+  }
+  if (criteria.empty()) {
+    if (outError)
+      *outError = "advancement criteria cannot be empty";
+    return false;
+  }
+  const auto reqs = effectiveRequirements();
+  std::set<std::string> referenced;
+  for (const auto &clause : reqs) {
+    if (clause.empty()) {
+      if (outError)
+        *outError = "requirement entry cannot be empty";
+      return false;
+    }
+    for (const auto &name : clause) {
+      if (!criteria.contains(name)) {
+        if (outError)
+          *outError = "unknown criterion in requirements: " + name;
+        return false;
+      }
+      referenced.insert(name);
+    }
+  }
+  if (referenced.size() != criteria.size()) {
+    if (outError)
+      *outError = "requirements do not cover all declared criteria";
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// AdvancementRegistry
+// ---------------------------------------------------------------------------
+
+void AdvancementRegistry::clear() { definitions_.clear(); }
+
+bool AdvancementRegistry::add(AdvancementDefinition def, std::string *outError) {
+  def.id = normalizeId(def.id);
+  if (def.parent)
+    def.parent = normalizeId(*def.parent);
+  if (def.requirements.empty() && !def.criteria.empty())
+    def.requirements = def.effectiveRequirements();
+  if (!def.validate(outError))
+    return false;
+  definitions_[def.id] = std::move(def);
+  return true;
+}
+
+bool AdvancementRegistry::loadSingleJson(std::string_view advancementId,
+                                         std::string_view jsonText,
+                                         std::string *outError) {
+  picojson::value root;
+  std::string err;
+  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
+  if (!err.empty() || !root.is<picojson::object>()) {
+    if (outError)
+      *outError = err.empty() ? "advancement JSON must be an object" : err;
+    return false;
+  }
+  const auto &obj = root.get<picojson::object>();
+
+  AdvancementDefinition def;
+  def.id = normalizeId(advancementId);
+
+  if (auto it = obj.find("parent"); it != obj.end() && it->second.is<std::string>())
+    def.parent = normalizeId(it->second.get<std::string>());
+
+  if (auto it = obj.find("display"); it != obj.end() && it->second.is<picojson::object>()) {
+    const auto &dobj = it->second.get<picojson::object>();
+    AdvancementDisplay disp;
+    if (auto iconIt = dobj.find("icon"); iconIt != dobj.end()) {
+      if (iconIt->second.is<std::string>()) {
+        disp.iconItem = normalizeId(iconIt->second.get<std::string>());
+      } else if (iconIt->second.is<picojson::object>()) {
+        const auto &iobj = iconIt->second.get<picojson::object>();
+        if (auto idIt = iobj.find("id");
+            idIt != iobj.end() && idIt->second.is<std::string>()) {
+          disp.iconItem = normalizeId(idIt->second.get<std::string>());
+        }
+        if (auto cntIt = iobj.find("count");
+            cntIt != iobj.end() && cntIt->second.is<double>()) {
+          disp.iconCount = std::max(1, static_cast<int>(cntIt->second.get<double>()));
+        }
+        if (auto compIt = iobj.find("components");
+            compIt != iobj.end() && compIt->second.is<picojson::object>()) {
+          for (const auto &[ck, cv] : compIt->second.get<picojson::object>())
+            disp.iconComponents.emplace(normalizeId(ck), jsonToNbtTag(cv));
+        }
+      }
+    }
+    if (auto tIt = dobj.find("title"); tIt != dobj.end()) {
+      parseTextComponentJson(tIt->second, disp.title, disp.titleIsTranslation,
+                             disp.titleComponent);
+    }
+    if (auto descIt = dobj.find("description"); descIt != dobj.end()) {
+      parseTextComponentJson(descIt->second, disp.description,
+                             disp.descriptionIsTranslation,
+                             disp.descriptionComponent);
+    }
+    if (auto bgIt = dobj.find("background");
+        bgIt != dobj.end() && bgIt->second.is<std::string>()) {
+      disp.background = normalizeId(bgIt->second.get<std::string>());
+    }
+    if (auto frameIt = dobj.find("frame");
+        frameIt != dobj.end() && frameIt->second.is<std::string>()) {
+      const auto &f = frameIt->second.get<std::string>();
+      if (f == "challenge")
+        disp.frame = AdvancementFrame::Challenge;
+      else if (f == "goal")
+        disp.frame = AdvancementFrame::Goal;
+      else
+        disp.frame = AdvancementFrame::Task;
+    }
+    if (auto stIt = dobj.find("show_toast");
+        stIt != dobj.end() && stIt->second.is<bool>()) {
+      disp.showToast = stIt->second.get<bool>();
+    }
+    if (auto acIt = dobj.find("announce_to_chat");
+        acIt != dobj.end() && acIt->second.is<bool>()) {
+      disp.announceToChat = acIt->second.get<bool>();
+    }
+    if (auto hidIt = dobj.find("hidden");
+        hidIt != dobj.end() && hidIt->second.is<bool>()) {
+      disp.hidden = hidIt->second.get<bool>();
+    }
+    def.display = std::move(disp);
+  }
+
+  if (auto it = obj.find("rewards"); it != obj.end() && it->second.is<picojson::object>()) {
+    const auto &robj = it->second.get<picojson::object>();
+    if (auto xpIt = robj.find("experience");
+        xpIt != robj.end() && xpIt->second.is<double>()) {
+      def.rewards.experience = static_cast<int>(xpIt->second.get<double>());
+    }
+    if (auto recIt = robj.find("recipes");
+        recIt != robj.end() && recIt->second.is<picojson::array>()) {
+      for (const auto &el : recIt->second.get<picojson::array>()) {
+        if (el.is<std::string>())
+          def.rewards.recipes.push_back(normalizeId(el.get<std::string>()));
+      }
+    }
+    if (auto lootIt = robj.find("loot");
+        lootIt != robj.end() && lootIt->second.is<picojson::array>()) {
+      for (const auto &el : lootIt->second.get<picojson::array>()) {
+        if (el.is<std::string>())
+          def.rewards.loot.push_back(normalizeId(el.get<std::string>()));
+      }
+    }
+    if (auto fnIt = robj.find("function");
+        fnIt != robj.end() && fnIt->second.is<std::string>()) {
+      def.rewards.function = normalizeId(fnIt->second.get<std::string>());
+    }
+  }
+
+  if (auto it = obj.find("criteria"); it != obj.end() && it->second.is<picojson::object>()) {
+    for (const auto &[cname, cval] : it->second.get<picojson::object>()) {
+      if (!cval.is<picojson::object>())
+        continue;
+      const auto &cobj = cval.get<picojson::object>();
+      AdvancementCriterion crit;
+      crit.name = cname;
+      if (auto trigIt = cobj.find("trigger");
+          trigIt != cobj.end() && trigIt->second.is<std::string>()) {
+        crit.trigger = criteriaTriggerIdFromString(trigIt->second.get<std::string>());
+      }
+      if (auto condIt = cobj.find("conditions"); condIt != cobj.end()) {
+        crit.conditions = parseConditions(crit.trigger, condIt->second);
+      }
+      def.criteria.emplace(cname, std::move(crit));
+    }
+  }
+
+  if (auto it = obj.find("requirements");
+      it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &clauseVal : it->second.get<picojson::array>()) {
+      if (!clauseVal.is<picojson::array>())
+        continue;
+      std::vector<std::string> clause;
+      for (const auto &nameVal : clauseVal.get<picojson::array>()) {
+        if (nameVal.is<std::string>())
+          clause.push_back(nameVal.get<std::string>());
+      }
+      def.requirements.push_back(std::move(clause));
+    }
+  }
+
+  if (auto it = obj.find("sends_telemetry_event");
+      it != obj.end() && it->second.is<bool>()) {
+    def.sendsTelemetry = it->second.get<bool>();
+  }
+
+  return add(std::move(def), outError);
+}
+
+AdvancementRegistry::LoadStats
+AdvancementRegistry::loadDatapackDirectory(const std::filesystem::path &root) {
+  LoadStats stats;
+  std::error_code ec;
+  std::filesystem::path dataDir = root;
+  if (std::filesystem::is_directory(root / "data", ec))
+    dataDir = root / "data";
+  if (!std::filesystem::is_directory(dataDir, ec))
+    return stats;
+
+  for (const auto &nsEntry : std::filesystem::directory_iterator(dataDir, ec)) {
+    if (!nsEntry.is_directory())
+      continue;
+    const std::string ns = nsEntry.path().filename().string();
+    for (std::string_view folderName : {"advancement", "advancements"}) {
+      const auto advDir = nsEntry.path() / folderName;
+      if (!std::filesystem::is_directory(advDir, ec))
+        continue;
+      for (const auto &fileEntry :
+           std::filesystem::recursive_directory_iterator(advDir, ec)) {
+        if (!fileEntry.is_regular_file() ||
+            fileEntry.path().extension() != ".json") {
+          continue;
+        }
+        std::filesystem::path rel =
+            std::filesystem::relative(fileEntry.path(), advDir, ec);
+        if (ec)
+          continue;
+        rel.replace_extension();
+        std::string relStr = rel.generic_string();
+        const std::string id = ns + ":" + relStr;
+
+        std::ifstream in(fileEntry.path(), std::ios::binary);
+        if (!in) {
+          ++stats.parseErrors;
+          stats.errors.push_back("cannot open " + fileEntry.path().string());
+          continue;
+        }
+        std::ostringstream oss;
+        oss << in.rdbuf();
+        std::string err;
+        if (loadSingleJson(id, oss.str(), &err)) {
+          ++stats.loadedCount;
+        } else {
+          ++stats.parseErrors;
+          stats.errors.push_back(id + ": " + err);
+        }
+      }
+    }
+  }
+  computeLayout();
+  return stats;
+}
+
+void AdvancementRegistry::computeLayout() {
+  for (const std::string &rootId : roots()) {
+    const AdvancementDefinition *rootDef = get(rootId);
+    if (!rootDef || !rootDef->display.has_value())
+      continue;
+    auto rootNode = std::make_unique<LayoutNode>(rootId, nullptr, nullptr, 1, 0);
+    LayoutNode *prev = nullptr;
+    buildLayoutChildren(*this, rootId, rootNode.get(), prev, 1);
+    rootNode->firstWalk();
+    const float minY = rootNode->secondWalk(0.0f, 0, rootNode->y);
+    if (minY < 0.0f)
+      rootNode->thirdWalk(-minY);
+    applyLayoutPositions(*rootNode, definitions_);
+  }
+}
+
+bool AdvancementRegistry::contains(std::string_view id) const {
+  return definitions_.contains(normalizeId(id));
+}
+
+const AdvancementDefinition *AdvancementRegistry::get(std::string_view id) const {
+  const auto it = definitions_.find(normalizeId(id));
+  return it == definitions_.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> AdvancementRegistry::roots() const {
+  std::vector<std::string> out;
+  for (const auto &[id, def] : definitions_) {
+    if (!def.parent.has_value() || !definitions_.contains(*def.parent))
+      out.push_back(id);
+  }
+  return out;
+}
+
+std::vector<std::string>
+AdvancementRegistry::childrenOf(std::string_view parentId) const {
+  const std::string norm = normalizeId(parentId);
+  std::vector<std::string> out;
+  for (const auto &[id, def] : definitions_) {
+    if (def.parent && *def.parent == norm)
+      out.push_back(id);
+  }
+  return out;
+}
+
+std::string AdvancementRegistry::rootOf(std::string_view id) const {
+  std::string cur = normalizeId(id);
+  std::set<std::string> visited;
+  while (true) {
+    if (!visited.insert(cur).second)
+      return cur;
+    const auto it = definitions_.find(cur);
+    if (it == definitions_.end() || !it->second.parent)
+      return cur;
+    if (!definitions_.contains(*it->second.parent))
+      return cur;
+    cur = *it->second.parent;
+  }
+}
+
+AdvancementRegistry AdvancementRegistry::createBuiltinVanilla() {
+  AdvancementRegistry reg;
+  reg.registerBuiltinVanilla();
+  return reg;
+}
+
+void AdvancementRegistry::registerBuiltinVanilla() {
+  auto addDef = [&](AdvancementDefinition def) {
+    (void)add(std::move(def), nullptr);
+  };
+
+  // ---- Story tab ----
+  addDef(makeAdv(
+      "minecraft:story/root", std::nullopt, "minecraft:grass_block",
+      "advancements.story.root.title", "advancements.story.root.description",
+      "minecraft:gui/advancements/backgrounds/stone", AdvancementFrame::Task,
+      false, false, false,
+      {critHasItem("crafting_table", "minecraft:crafting_table")}));
+  addDef(makeAdv(
+      "minecraft:story/mine_stone", "minecraft:story/root",
+      "minecraft:wooden_pickaxe", "advancements.story.mine_stone.title",
+      "advancements.story.mine_stone.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("get_stone", "minecraft:stone_tool_materials", true)}));
+  addDef(makeAdv(
+      "minecraft:story/upgrade_tools", "minecraft:story/mine_stone",
+      "minecraft:stone_pickaxe", "advancements.story.upgrade_tools.title",
+      "advancements.story.upgrade_tools.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("stone_pickaxe", "minecraft:stone_pickaxe")}));
+  addDef(makeAdv(
+      "minecraft:story/smelt_iron", "minecraft:story/upgrade_tools",
+      "minecraft:iron_ingot", "advancements.story.smelt_iron.title",
+      "advancements.story.smelt_iron.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("iron", "minecraft:iron_ingot")}));
+  addDef(makeAdv(
+      "minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+      "minecraft:iron_pickaxe", "advancements.story.iron_tools.title",
+      "advancements.story.iron_tools.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("iron_pickaxe", "minecraft:iron_pickaxe")}));
+  addDef(makeAdv(
+      "minecraft:story/mine_diamond", "minecraft:story/iron_tools",
+      "minecraft:diamond", "advancements.story.mine_diamond.title",
+      "advancements.story.mine_diamond.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("diamond", "minecraft:diamond")}));
+  addDef(makeAdv(
+      "minecraft:story/lava_bucket", "minecraft:story/smelt_iron",
+      "minecraft:lava_bucket", "advancements.story.lava_bucket.title",
+      "advancements.story.lava_bucket.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("lava_bucket", "minecraft:lava_bucket")}));
+  addDef(makeAdv(
+      "minecraft:story/obtain_armor", "minecraft:story/smelt_iron",
+      "minecraft:iron_chestplate", "advancements.story.obtain_armor.title",
+      "advancements.story.obtain_armor.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("iron_helmet", "minecraft:iron_helmet"),
+       critHasItem("iron_chestplate", "minecraft:iron_chestplate"),
+       critHasItem("iron_leggings", "minecraft:iron_leggings"),
+       critHasItem("iron_boots", "minecraft:iron_boots")},
+      true));
+  addDef(makeAdv(
+      "minecraft:story/enchant_item", "minecraft:story/mine_diamond",
+      "minecraft:enchanted_book", "advancements.story.enchant_item.title",
+      "advancements.story.enchant_item.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critSimple("enchanted_item", CriteriaTriggerId::EnchantedItem)}));
+  addDef(makeAdv(
+      "minecraft:story/form_obsidian", "minecraft:story/lava_bucket",
+      "minecraft:obsidian", "advancements.story.form_obsidian.title",
+      "advancements.story.form_obsidian.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("obsidian", "minecraft:obsidian")}));
+  addDef(makeAdv(
+      "minecraft:story/shiny_gear", "minecraft:story/mine_diamond",
+      "minecraft:diamond_chestplate", "advancements.story.shiny_gear.title",
+      "advancements.story.shiny_gear.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("diamond_helmet", "minecraft:diamond_helmet"),
+       critHasItem("diamond_chestplate", "minecraft:diamond_chestplate"),
+       critHasItem("diamond_leggings", "minecraft:diamond_leggings"),
+       critHasItem("diamond_boots", "minecraft:diamond_boots")},
+      true));
+  addDef(makeAdv(
+      "minecraft:story/enter_the_nether", "minecraft:story/form_obsidian",
+      "minecraft:flint_and_steel", "advancements.story.enter_the_nether.title",
+      "advancements.story.enter_the_nether.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critChangedDim("entered_nether", "minecraft:the_nether")}));
+  {
+    AdvancementCriterion c;
+    c.name = "in_stronghold";
+    c.trigger = CriteriaTriggerId::Location;
+    AdvLocationPredicate lp;
+    lp.structures.push_back("minecraft:stronghold");
+    c.conditions.location = std::move(lp);
+    addDef(makeAdv(
+        "minecraft:story/follow_ender_eye", "minecraft:story/enter_the_nether",
+        "minecraft:ender_eye", "advancements.story.follow_ender_eye.title",
+        "advancements.story.follow_ender_eye.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:story/enter_the_end", "minecraft:story/follow_ender_eye",
+      "minecraft:end_stone", "advancements.story.enter_the_end.title",
+      "advancements.story.enter_the_end.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critChangedDim("entered_end", "minecraft:the_end")}));
+
+  // ---- Nether tab ----
+  addDef(makeAdv(
+      "minecraft:nether/root", std::nullopt, "minecraft:red_nether_bricks",
+      "advancements.nether.root.title", "advancements.nether.root.description",
+      "minecraft:gui/advancements/backgrounds/nether", AdvancementFrame::Task,
+      false, false, false,
+      {critChangedDim("entered_nether", "minecraft:the_nether")}));
+  {
+    AdvancementCriterion c = critKilledEntity("killed_ghast", "minecraft:ghast");
+    AdvDamageSourcePredicate ds;
+    ds.tags.push_back("minecraft:is_projectile");
+    AdvEntityPredicate dir;
+    dir.types.push_back("minecraft:fireball");
+    ds.directEntity = std::move(dir);
+    c.conditions.killingBlow = std::move(ds);
+    addDef(makeAdv(
+        "minecraft:nether/return_to_sender", "minecraft:nether/root",
+        "minecraft:fire_charge", "advancements.nether.return_to_sender.title",
+        "advancements.nether.return_to_sender.description", std::nullopt,
+        AdvancementFrame::Challenge, true, true, false, {std::move(c)}, false,
+        50));
+  }
+  {
+    AdvancementCriterion c;
+    c.name = "fortress";
+    c.trigger = CriteriaTriggerId::Location;
+    AdvLocationPredicate lp;
+    lp.structures.push_back("minecraft:fortress");
+    c.conditions.location = std::move(lp);
+    addDef(makeAdv(
+        "minecraft:nether/find_fortress", "minecraft:nether/root",
+        "minecraft:nether_bricks", "advancements.nether.find_fortress.title",
+        "advancements.nether.find_fortress.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:nether/obtain_blaze_rod", "minecraft:nether/find_fortress",
+      "minecraft:blaze_rod", "advancements.nether.obtain_blaze_rod.title",
+      "advancements.nether.obtain_blaze_rod.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("blaze_rod", "minecraft:blaze_rod")}));
+  addDef(makeAdv(
+      "minecraft:nether/brew_potion", "minecraft:nether/obtain_blaze_rod",
+      "minecraft:potion", "advancements.nether.brew_potion.title",
+      "advancements.nether.brew_potion.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critSimple("potion", CriteriaTriggerId::BrewedPotion)}));
+  addDef(makeAdv(
+      "minecraft:nether/get_wither_skull", "minecraft:nether/find_fortress",
+      "minecraft:wither_skeleton_skull",
+      "advancements.nether.get_wither_skull.title",
+      "advancements.nether.get_wither_skull.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("wither_skull", "minecraft:wither_skeleton_skull")}));
+  {
+    AdvancementCriterion c;
+    c.name = "summoned";
+    c.trigger = CriteriaTriggerId::SummonedEntity;
+    AdvEntityPredicate ep;
+    ep.types.push_back("minecraft:wither");
+    c.conditions.entity = std::move(ep);
+    addDef(makeAdv(
+        "minecraft:nether/summon_wither", "minecraft:nether/get_wither_skull",
+        "minecraft:nether_star", "advancements.nether.summon_wither.title",
+        "advancements.nether.summon_wither.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:nether/obtain_ancient_debris", "minecraft:nether/root",
+      "minecraft:ancient_debris",
+      "advancements.nether.obtain_ancient_debris.title",
+      "advancements.nether.obtain_ancient_debris.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critHasItem("ancient_debris", "minecraft:ancient_debris")}));
+  addDef(makeAdv(
+      "minecraft:nether/netherite_armor",
+      "minecraft:nether/obtain_ancient_debris", "minecraft:netherite_chestplate",
+      "advancements.nether.netherite_armor.title",
+      "advancements.nether.netherite_armor.description", std::nullopt,
+      AdvancementFrame::Challenge, true, true, false,
+      {critHasItem("netherite_helmet", "minecraft:netherite_helmet"),
+       critHasItem("netherite_chestplate", "minecraft:netherite_chestplate"),
+       critHasItem("netherite_leggings", "minecraft:netherite_leggings"),
+       critHasItem("netherite_boots", "minecraft:netherite_boots")},
+      false, 100));
+
+  // ---- End tab ----
+  addDef(makeAdv(
+      "minecraft:end/root", std::nullopt, "minecraft:end_stone",
+      "advancements.end.root.title", "advancements.end.root.description",
+      "minecraft:gui/advancements/backgrounds/end", AdvancementFrame::Task,
+      false, false, false,
+      {critChangedDim("entered_end", "minecraft:the_end")}));
+  addDef(makeAdv(
+      "minecraft:end/kill_dragon", "minecraft:end/root",
+      "minecraft:dragon_head", "advancements.end.kill_dragon.title",
+      "advancements.end.kill_dragon.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critKilledEntity("killed_dragon", "minecraft:ender_dragon")}));
+  {
+    AdvancementCriterion c;
+    c.name = "entered_end_gateway";
+    c.trigger = CriteriaTriggerId::EnterBlock;
+    AdvBlockPredicate bp;
+    bp.blocks.push_back("minecraft:end_gateway");
+    c.conditions.block = std::move(bp);
+    addDef(makeAdv(
+        "minecraft:end/enter_end_gateway", "minecraft:end/kill_dragon",
+        "minecraft:ender_pearl", "advancements.end.enter_end_gateway.title",
+        "advancements.end.enter_end_gateway.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  {
+    AdvancementCriterion c;
+    c.name = "summoned_dragon";
+    c.trigger = CriteriaTriggerId::SummonedEntity;
+    AdvEntityPredicate ep;
+    ep.types.push_back("minecraft:ender_dragon");
+    c.conditions.entity = std::move(ep);
+    addDef(makeAdv(
+        "minecraft:end/respawn_dragon", "minecraft:end/kill_dragon",
+        "minecraft:end_crystal", "advancements.end.respawn_dragon.title",
+        "advancements.end.respawn_dragon.description", std::nullopt,
+        AdvancementFrame::Goal, true, true, false, {std::move(c)}));
+  }
+  {
+    AdvancementCriterion c;
+    c.name = "in_city";
+    c.trigger = CriteriaTriggerId::Location;
+    AdvLocationPredicate lp;
+    lp.structures.push_back("minecraft:end_city");
+    c.conditions.location = std::move(lp);
+    addDef(makeAdv(
+        "minecraft:end/find_end_city", "minecraft:end/enter_end_gateway",
+        "minecraft:purpur_block", "advancements.end.find_end_city.title",
+        "advancements.end.find_end_city.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:end/elytra", "minecraft:end/find_end_city",
+      "minecraft:elytra", "advancements.end.elytra.title",
+      "advancements.end.elytra.description", std::nullopt,
+      AdvancementFrame::Goal, true, true, false,
+      {critHasItem("elytra", "minecraft:elytra")}));
+  addDef(makeAdv(
+      "minecraft:end/dragon_egg", "minecraft:end/kill_dragon",
+      "minecraft:dragon_egg", "advancements.end.dragon_egg.title",
+      "advancements.end.dragon_egg.description", std::nullopt,
+      AdvancementFrame::Goal, true, true, false,
+      {critHasItem("dragon_egg", "minecraft:dragon_egg")}));
+
+  // ---- Adventure tab ----
+  addDef(makeAdv(
+      "minecraft:adventure/root", std::nullopt, "minecraft:map",
+      "advancements.adventure.root.title",
+      "advancements.adventure.root.description",
+      "minecraft:gui/advancements/backgrounds/adventure",
+      AdvancementFrame::Task, false, false, false,
+      {critKilledEntity("killed_something", std::nullopt),
+       critSimple("killed_by_something", CriteriaTriggerId::EntityKilledPlayer)},
+      true));
+  addDef(makeAdv(
+      "minecraft:adventure/kill_a_mob", "minecraft:adventure/root",
+      "minecraft:iron_sword", "advancements.adventure.kill_a_mob.title",
+      "advancements.adventure.kill_a_mob.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critKilledEntity("zombie", "minecraft:zombie"),
+       critKilledEntity("skeleton", "minecraft:skeleton"),
+       critKilledEntity("creeper", "minecraft:creeper"),
+       critKilledEntity("spider", "minecraft:spider"),
+       critKilledEntity("enderman", "minecraft:enderman")},
+      true));
+  addDef(makeAdv(
+      "minecraft:adventure/totem_of_undying", "minecraft:adventure/kill_a_mob",
+      "minecraft:totem_of_undying",
+      "advancements.adventure.totem_of_undying.title",
+      "advancements.adventure.totem_of_undying.description", std::nullopt,
+      AdvancementFrame::Goal, true, true, false,
+      {critSimple("used_totem", CriteriaTriggerId::UsedTotem)}));
+  {
+    AdvancementCriterion c;
+    c.name = "summoned_golem";
+    c.trigger = CriteriaTriggerId::SummonedEntity;
+    AdvEntityPredicate ep;
+    ep.types.push_back("minecraft:iron_golem");
+    c.conditions.entity = std::move(ep);
+    addDef(makeAdv(
+        "minecraft:adventure/summon_iron_golem", "minecraft:adventure/root",
+        "minecraft:carved_pumpkin",
+        "advancements.adventure.summon_iron_golem.title",
+        "advancements.adventure.summon_iron_golem.description", std::nullopt,
+        AdvancementFrame::Goal, true, true, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:adventure/hero_of_the_village", "minecraft:adventure/root",
+      "minecraft:white_banner",
+      "advancements.adventure.hero_of_the_village.title",
+      "advancements.adventure.hero_of_the_village.description", std::nullopt,
+      AdvancementFrame::Challenge, true, true, true,
+      {critSimple("hero_of_the_village", CriteriaTriggerId::HeroOfTheVillage)},
+      false, 100));
+
+  // ---- Husbandry tab ----
+  {
+    AdvancementCriterion c = critSimple("consumed_item", CriteriaTriggerId::ConsumeItem);
+    addDef(makeAdv(
+        "minecraft:husbandry/root", std::nullopt, "minecraft:hay_block",
+        "advancements.husbandry.root.title",
+        "advancements.husbandry.root.description",
+        "minecraft:gui/advancements/backgrounds/husbandry",
+        AdvancementFrame::Task, false, false, false, {std::move(c)}));
+  }
+  addDef(makeAdv(
+      "minecraft:husbandry/breed_an_animal", "minecraft:husbandry/root",
+      "minecraft:wheat", "advancements.husbandry.breed_an_animal.title",
+      "advancements.husbandry.breed_an_animal.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critSimple("bred", CriteriaTriggerId::BredAnimals)}));
+  addDef(makeAdv(
+      "minecraft:husbandry/tame_an_animal", "minecraft:husbandry/root",
+      "minecraft:lead", "advancements.husbandry.tame_an_animal.title",
+      "advancements.husbandry.tame_an_animal.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {critSimple("tamed_animal", CriteriaTriggerId::TameAnimal)}));
+  addDef(makeAdv(
+      "minecraft:husbandry/plant_seed", "minecraft:husbandry/root",
+      "minecraft:wheat", "advancements.husbandry.plant_seed.title",
+      "advancements.husbandry.plant_seed.description", std::nullopt,
+      AdvancementFrame::Task, true, true, false,
+      {[&]() {
+        AdvancementCriterion c;
+        c.name = "wheat";
+        c.trigger = CriteriaTriggerId::PlacedBlock;
+        AdvBlockPredicate bp;
+        bp.blocks.push_back("minecraft:wheat");
+        c.conditions.block = std::move(bp);
+        return c;
+      }()}));
+
+  computeLayout();
+}
+
+// ---------------------------------------------------------------------------
+// AdvancementProgress
+// ---------------------------------------------------------------------------
+
+bool AdvancementProgress::hasProgress() const noexcept {
+  for (const auto &[_, crit] : criteria) {
+    if (crit.granted)
+      return true;
+  }
+  return false;
+}
+
+void AdvancementProgress::recomputeDone(const AdvancementDefinition &def) {
+  const auto reqs = def.effectiveRequirements();
+  if (reqs.empty()) {
+    done = false;
+    return;
+  }
+  for (const auto &clause : reqs) {
+    bool clauseOk = false;
+    for (const auto &name : clause) {
+      const auto it = criteria.find(name);
+      if (it != criteria.end() && it->second.granted) {
+        clauseOk = true;
+        break;
+      }
+    }
+    if (!clauseOk) {
+      done = false;
+      return;
+    }
+  }
+  done = true;
+}
+
+// ---------------------------------------------------------------------------
+// PlayerAdvancements
+// ---------------------------------------------------------------------------
+
+std::string PlayerAdvancements::formatIso8601Utc(std::int64_t epochMillis) {
+  std::int64_t sec = epochMillis / 1000;
+  if (epochMillis < 0 && (epochMillis % 1000) != 0)
+    --sec;
+  std::tm tmUtc{};
+  gmtimeUtc(static_cast<std::time_t>(sec), tmUtc);
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+  return std::string(buf);
+}
+
+std::optional<std::int64_t>
+PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
+  if (text.empty())
+    return std::nullopt;
+  // Format 1: ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ (with optional fractional seconds)
+  int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
+  if (std::sscanf(std::string(text).c_str(), "%d-%d-%dT%d:%d:%d", &year, &mon,
+                  &day, &hour, &min, &sec) == 6) {
+    std::tm tmUtc{};
+    tmUtc.tm_year = year - 1900;
+    tmUtc.tm_mon = mon - 1;
+    tmUtc.tm_mday = day;
+    tmUtc.tm_hour = hour;
+    tmUtc.tm_min = min;
+    tmUtc.tm_sec = sec;
+    return timegmUtc(tmUtc) * 1000LL;
+  }
+  // Format 2: Vanilla JSON: "YYYY-MM-DD HH:MM:SS +HHMM"
+  char sign = '+';
+  int tzHour = 0, tzMin = 0;
+  const int matched = std::sscanf(std::string(text).c_str(),
+                                  "%d-%d-%d %d:%d:%d %c%2d%2d", &year, &mon,
+                                  &day, &hour, &min, &sec, &sign, &tzHour, &tzMin);
+  if (matched >= 6) {
+    std::tm tmVal{};
+    tmVal.tm_year = year - 1900;
+    tmVal.tm_mon = mon - 1;
+    tmVal.tm_mday = day;
+    tmVal.tm_hour = hour;
+    tmVal.tm_min = min;
+    tmVal.tm_sec = sec;
+    std::int64_t epochSec = timegmUtc(tmVal);
+    if (matched == 9) {
+      const std::int64_t offsetSec =
+          (static_cast<std::int64_t>(tzHour) * 3600LL +
+           static_cast<std::int64_t>(tzMin) * 60LL) *
+          (sign == '-' ? -1LL : 1LL);
+      epochSec -= offsetSec;
+    }
+    return epochSec * 1000LL;
+  }
+  return std::nullopt;
+}
+
+void PlayerAdvancements::ensureInitialized(const AdvancementRegistry &registry,
+                                           const AdvancementDefinition &def) {
+  (void)registry;
+  auto &prog = progress_[def.id];
+  for (const auto &[cname, _] : def.criteria) {
+    prog.criteria.try_emplace(cname, CriterionProgress{});
+  }
+  for (auto it = prog.criteria.begin(); it != prog.criteria.end();) {
+    if (!def.criteria.contains(it->first))
+      it = prog.criteria.erase(it);
+    else
+      ++it;
+  }
+  prog.recomputeDone(def);
+}
+
+void PlayerAdvancements::markTreeRootDirty(const AdvancementRegistry &registry,
+                                           std::string_view advancementId) {
+  const std::string root = registry.rootOf(advancementId);
+  if (!root.empty())
+    rootsToUpdate_.insert(root);
+}
+
+bool PlayerAdvancements::grantCriterion(
+    const AdvancementRegistry &registry, std::string_view advancementId,
+    std::string_view criterionName, std::optional<std::int64_t> epochMillis) {
+  const AdvancementDefinition *def = registry.get(advancementId);
+  if (!def)
+    return false;
+  if (!def->criteria.contains(std::string(criterionName)))
+    return false;
+
+  ensureInitialized(registry, *def);
+  auto &prog = progress_[def->id];
+  const bool wasDone = prog.isDone();
+  auto &crit = prog.criteria[std::string(criterionName)];
+  if (crit.granted)
+    return false;
+
+  const std::int64_t ts = epochMillis.value_or(currentEpochMillis());
+  crit.granted = true;
+  crit.obtainedEpochMillis = ts;
+  crit.obtainedIsoUtc = formatIso8601Utc(ts);
+
+  prog.recomputeDone(*def);
+  progressChanged_.insert(def->id);
+
+  if (!wasDone && prog.isDone()) {
+    markTreeRootDirty(registry, def->id);
+    if (rewardCallback_)
+      rewardCallback_(*def);
+    if (announceCallback_ && def->display && def->display->announceToChat)
+      announceCallback_(*def);
+  } else {
+    markTreeRootDirty(registry, def->id);
+  }
+  return true;
+}
+
+bool PlayerAdvancements::revokeCriterion(const AdvancementRegistry &registry,
+                                         std::string_view advancementId,
+                                         std::string_view criterionName) {
+  const AdvancementDefinition *def = registry.get(advancementId);
+  if (!def)
+    return false;
+  if (!def->criteria.contains(std::string(criterionName)))
+    return false;
+
+  ensureInitialized(registry, *def);
+  auto &prog = progress_[def->id];
+  const bool wasDone = prog.isDone();
+  auto &crit = prog.criteria[std::string(criterionName)];
+  if (!crit.granted)
+    return false;
+
+  crit.granted = false;
+  crit.obtainedEpochMillis = 0;
+  crit.obtainedIsoUtc.clear();
+
+  prog.recomputeDone(*def);
+  progressChanged_.insert(def->id);
+  if (wasDone && !prog.isDone())
+    markTreeRootDirty(registry, def->id);
+  else
+    markTreeRootDirty(registry, def->id);
+  return true;
+}
+
+bool PlayerAdvancements::grantAdvancement(
+    const AdvancementRegistry &registry, std::string_view advancementId,
+    std::optional<std::int64_t> epochMillis) {
+  const AdvancementDefinition *def = registry.get(advancementId);
+  if (!def)
+    return false;
+  bool anyChanged = false;
+  const std::int64_t ts = epochMillis.value_or(currentEpochMillis());
+  for (const auto &[cname, _] : def->criteria) {
+    if (grantCriterion(registry, def->id, cname, ts))
+      anyChanged = true;
+  }
+  return anyChanged;
+}
+
+bool PlayerAdvancements::revokeAdvancement(const AdvancementRegistry &registry,
+                                           std::string_view advancementId) {
+  const AdvancementDefinition *def = registry.get(advancementId);
+  if (!def)
+    return false;
+  bool anyChanged = false;
+  for (const auto &[cname, _] : def->criteria) {
+    if (revokeCriterion(registry, def->id, cname))
+      anyChanged = true;
+  }
+  return anyChanged;
+}
+
+bool PlayerAdvancements::isDone(std::string_view advancementId) const {
+  const auto it = progress_.find(normalizeId(advancementId));
+  return it != progress_.end() && it->second.isDone();
+}
+
+bool PlayerAdvancements::hasProgress(std::string_view advancementId) const {
+  const auto it = progress_.find(normalizeId(advancementId));
+  return it != progress_.end() && it->second.hasProgress();
+}
+
+const AdvancementProgress *
+PlayerAdvancements::progressOf(std::string_view advancementId) const {
+  const auto it = progress_.find(normalizeId(advancementId));
+  return it == progress_.end() ? nullptr : &it->second;
+}
+
+namespace {
+enum class VisRule : std::uint8_t { Show = 0, Hide = 1, NoChange = 2 };
+
+VisRule evalVisibilityRule(const AdvancementDefinition &def, bool isDone) {
+  if (!def.display.has_value())
+    return VisRule::Hide;
+  if (isDone)
+    return VisRule::Show;
+  return def.display->hidden ? VisRule::Hide : VisRule::NoChange;
+}
+
+bool evalUnfinishedVisibility(const std::vector<VisRule> &ascendants) {
+  const std::size_t n = ascendants.size();
+  for (std::size_t offset = 0; offset <= 2 && offset < n; ++offset) {
+    const VisRule r = ascendants[n - 1 - offset];
+    if (r == VisRule::Show)
+      return true;
+    if (r == VisRule::Hide)
+      return false;
+  }
+  return false;
+}
+
+bool evaluateVisibilityRecursive(
+    const AdvancementRegistry &registry, std::string_view id,
+    std::vector<VisRule> &ascendants,
+    const std::function<bool(std::string_view)> &isDoneFn,
+    std::map<std::string, bool> &outVisibility) {
+  const AdvancementDefinition *def = registry.get(id);
+  if (!def)
+    return false;
+  const bool selfDone = isDoneFn(id);
+  const VisRule rule = evalVisibilityRule(*def, selfDone);
+  bool selfOrDescendantDone = selfDone;
+  ascendants.push_back(rule);
+  for (const auto &childId : registry.childrenOf(id)) {
+    if (evaluateVisibilityRecursive(registry, childId, ascendants, isDoneFn,
+                                    outVisibility)) {
+      selfOrDescendantDone = true;
+    }
+  }
+  const bool vis =
+      selfOrDescendantDone || evalUnfinishedVisibility(ascendants);
+  ascendants.pop_back();
+  outVisibility[def->id] = vis;
+  return selfOrDescendantDone;
+}
+} // namespace
+
+void PlayerAdvancements::evaluateVisibilityForRoot(
+    const AdvancementRegistry &registry, std::string_view rootId,
+    const std::function<bool(std::string_view)> &isDoneFn,
+    std::map<std::string, bool> &outVisibility) {
+  std::vector<VisRule> stack{VisRule::NoChange, VisRule::NoChange,
+                             VisRule::NoChange};
+  (void)evaluateVisibilityRecursive(registry, rootId, stack, isDoneFn,
+                                    outVisibility);
+}
+
+AdvancementSyncUpdate
+PlayerAdvancements::consumeDirtyUpdate(const AdvancementRegistry &registry) {
+  AdvancementSyncUpdate update;
+  update.reset = isFirstSync_;
+
+  if (isFirstSync_) {
+    for (const auto &rootId : registry.roots())
+      rootsToUpdate_.insert(rootId);
+  }
+
+  for (const auto &rootId : rootsToUpdate_) {
+    std::map<std::string, bool> visMap;
+    evaluateVisibilityForRoot(
+        registry, rootId,
+        [this](std::string_view id) { return this->isDone(id); }, visMap);
+    for (const auto &[id, shouldBeVisible] : visMap) {
+      if (shouldBeVisible) {
+        if (visible_.insert(id).second) {
+          update.added.push_back(id);
+          if (progress_.contains(id))
+            progressChanged_.insert(id);
+        }
+      } else {
+        if (visible_.erase(id) > 0)
+          update.removed.push_back(id);
+      }
+    }
+  }
+  rootsToUpdate_.clear();
+
+  for (const auto &id : progressChanged_) {
+    if (visible_.contains(id)) {
+      if (const auto it = progress_.find(id); it != progress_.end())
+        update.progress.emplace(id, it->second);
+    }
+  }
+  progressChanged_.clear();
+  isFirstSync_ = false;
+  return update;
+}
+
+AdvancementSyncUpdate
+PlayerAdvancements::buildSyncSnapshot(const AdvancementRegistry &registry,
+                                      bool reset) const {
+  AdvancementSyncUpdate update;
+  update.reset = reset;
+
+  if (reset) {
+    for (const auto &rootId : registry.roots()) {
+      std::map<std::string, bool> visMap;
+      evaluateVisibilityForRoot(
+          registry, rootId,
+          [this](std::string_view id) { return this->isDone(id); }, visMap);
+      for (const auto &[id, shouldBeVisible] : visMap) {
+        if (shouldBeVisible) {
+          update.added.push_back(id);
+          if (const auto it = progress_.find(id);
+              it != progress_.end() && it->second.hasProgress()) {
+            update.progress.emplace(id, it->second);
+          }
+        }
+      }
+    }
+    return update;
+  }
+
+  // Non-reset const preview of currently visible/dirty advancements.
+  std::set<std::string> simulatedVisible = visible_;
+  std::set<std::string> simulatedProgress = progressChanged_;
+  for (const auto &rootId : rootsToUpdate_) {
+    std::map<std::string, bool> visMap;
+    evaluateVisibilityForRoot(
+        registry, rootId,
+        [this](std::string_view id) { return this->isDone(id); }, visMap);
+    for (const auto &[id, shouldBeVisible] : visMap) {
+      if (shouldBeVisible) {
+        if (simulatedVisible.insert(id).second) {
+          update.added.push_back(id);
+          if (progress_.contains(id))
+            simulatedProgress.insert(id);
+        }
+      } else {
+        if (simulatedVisible.erase(id) > 0)
+          update.removed.push_back(id);
+      }
+    }
+  }
+  for (const auto &id : simulatedProgress) {
+    if (simulatedVisible.contains(id)) {
+      if (const auto it = progress_.find(id); it != progress_.end())
+        update.progress.emplace(id, it->second);
+    }
+  }
+  return update;
+}
+
+void PlayerAdvancements::markAllDirty(const AdvancementRegistry &registry) {
+  isFirstSync_ = true;
+  visible_.clear();
+  for (const auto &rootId : registry.roots())
+    rootsToUpdate_.insert(rootId);
+  for (const auto &[id, prog] : progress_) {
+    if (prog.hasProgress())
+      progressChanged_.insert(id);
+  }
+}
+
+void PlayerAdvancements::reset() {
+  progress_.clear();
+  visible_.clear();
+  progressChanged_.clear();
+  rootsToUpdate_.clear();
+  isFirstSync_ = true;
+}
+
+std::filesystem::path
+PlayerAdvancements::advancementFilePath(const std::filesystem::path &worldDir,
+                                        std::string_view dashedUuid) {
+  return worldDir / "advancements" / (std::string(dashedUuid) + ".json");
+}
+
+std::string PlayerAdvancements::saveJson() const {
+  picojson::object rootObj;
+  for (const auto &[advId, prog] : progress_) {
+    if (!prog.hasProgress())
+      continue;
+    picojson::object critObj;
+    for (const auto &[cname, crit] : prog.criteria) {
+      if (crit.granted) {
+        critObj.emplace(cname,
+                        picojson::value(crit.obtainedIsoUtc.empty()
+                                            ? formatIso8601Utc(crit.obtainedEpochMillis)
+                                            : crit.obtainedIsoUtc));
+      }
+    }
+    picojson::object advObj;
+    advObj.emplace("criteria", picojson::value(std::move(critObj)));
+    advObj.emplace("done", picojson::value(prog.done));
+    rootObj.emplace(advId, picojson::value(std::move(advObj)));
+  }
+  rootObj.emplace("DataVersion",
+                  picojson::value(static_cast<double>(kDataVersion)));
+  return picojson::value(std::move(rootObj)).serialize(true);
+}
+
+bool PlayerAdvancements::loadJson(std::string_view jsonText,
+                                  const AdvancementRegistry &registry,
+                                  std::string *outError) {
+  picojson::value root;
+  std::string err;
+  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
+  if (!err.empty() || !root.is<picojson::object>()) {
+    if (outError)
+      *outError = err.empty() ? "player advancements JSON must be an object" : err;
+    return false;
+  }
+
+  reset();
+  const auto &rootObj = root.get<picojson::object>();
+  for (const auto &[key, val] : rootObj) {
+    if (key == "DataVersion")
+      continue;
+    if (!val.is<picojson::object>())
+      continue;
+    const AdvancementDefinition *def = registry.get(key);
+    if (!def)
+      continue;
+    ensureInitialized(registry, *def);
+    auto &prog = progress_[def->id];
+    const auto &advObj = val.get<picojson::object>();
+    if (auto critIt = advObj.find("criteria");
+        critIt != advObj.end() && critIt->second.is<picojson::object>()) {
+      for (const auto &[cname, tsVal] : critIt->second.get<picojson::object>()) {
+        if (!tsVal.is<std::string>() || !def->criteria.contains(cname))
+          continue;
+        auto parsedMs = parseTimestampToEpochMillis(tsVal.get<std::string>());
+        const std::int64_t ms = parsedMs.value_or(0);
+        auto &cp = prog.criteria[cname];
+        cp.granted = true;
+        cp.obtainedEpochMillis = ms;
+        cp.obtainedIsoUtc = formatIso8601Utc(ms);
+      }
+    }
+    prog.recomputeDone(*def);
+    progressChanged_.insert(def->id);
+    markTreeRootDirty(registry, def->id);
+  }
+  return true;
+}
+
+void PlayerAdvancements::saveToFile(const std::filesystem::path &path) const {
+  writeUtf8Atomic(path, saveJson());
+}
+
+bool PlayerAdvancements::loadFromFile(const std::filesystem::path &path,
+                                      const AdvancementRegistry &registry,
+                                      std::string *outError) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    reset();
+    return false;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (outError)
+      *outError = "cannot open " + path.string();
+    return false;
+  }
+  std::ostringstream oss;
+  oss << in.rdbuf();
+  return loadJson(oss.str(), registry, outError);
+}
+
+// ---------------------------------------------------------------------------
+// CriteriaTriggerEngine
+// ---------------------------------------------------------------------------
+
+bool CriteriaTriggerEngine::matchesCriterion(const AdvancementCriterion &crit,
+                                             const TriggerContext &ctx,
+                                             const WorldTagBundle *tags) {
+  const auto &c = crit.conditions;
+  switch (crit.trigger) {
+  case CriteriaTriggerId::Impossible:
+  case CriteriaTriggerId::Unknown:
+    return false;
+
+  case CriteriaTriggerId::InventoryChanged: {
+    if (!c.emptySlots.matches(ctx.emptySlots) ||
+        !c.fullSlots.matches(ctx.fullSlots) ||
+        !c.occupiedSlots.matches(ctx.occupiedSlots)) {
+      return false;
+    }
+    for (const auto &reqItem : c.items) {
+      bool matchedAny = false;
+      for (const auto &stack : ctx.inventoryItems) {
+        if (matchesItemPredicate(reqItem, stack, tags)) {
+          matchedAny = true;
+          break;
+        }
+      }
+      if (!matchedAny)
+        return false;
+    }
+    return true;
+  }
+
+  case CriteriaTriggerId::PlayerKilledEntity:
+  case CriteriaTriggerId::EntityKilledPlayer: {
+    if (c.entity && !matchesEntityPredicate(*c.entity, ctx.entityType, tags))
+      return false;
+    if (c.killingBlow &&
+        !matchesDamageSourcePredicate(*c.killingBlow, ctx, tags))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::ConsumeItem:
+  case CriteriaTriggerId::UsedTotem: {
+    if (c.item && !matchesItemPredicate(*c.item, ctx.item, tags))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::EnchantedItem: {
+    if (c.item && !matchesItemPredicate(*c.item, ctx.item, tags))
+      return false;
+    if (!c.levels.matches(ctx.enchantLevels))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::PlacedBlock: {
+    if (c.block &&
+        !matchesBlockPredicate(*c.block, ctx.blockId, ctx.blockStateProperties,
+                               tags)) {
+      return false;
+    }
+    if (c.location && !matchesLocationPredicate(*c.location, ctx, tags))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::EnterBlock: {
+    if (c.block &&
+        !matchesBlockPredicate(*c.block, ctx.blockId, ctx.blockStateProperties,
+                               tags)) {
+      return false;
+    }
+    return true;
+  }
+
+  case CriteriaTriggerId::ChangedDimension: {
+    if (c.fromDimension &&
+        normalizeId(ctx.fromDimension) != *c.fromDimension) {
+      return false;
+    }
+    if (c.toDimension && normalizeId(ctx.toDimension) != *c.toDimension)
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::Location:
+  case CriteriaTriggerId::Tick:
+  case CriteriaTriggerId::HeroOfTheVillage: {
+    if (c.location && !matchesLocationPredicate(*c.location, ctx, tags))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::RecipeUnlocked: {
+    if (c.recipeId && normalizeId(ctx.recipeId) != *c.recipeId)
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::BredAnimals: {
+    if (c.parent &&
+        !matchesEntityPredicate(*c.parent, ctx.parentEntityType, tags)) {
+      return false;
+    }
+    if (c.partner &&
+        !matchesEntityPredicate(*c.partner, ctx.partnerEntityType, tags)) {
+      return false;
+    }
+    if (c.child &&
+        !matchesEntityPredicate(*c.child, ctx.childEntityType, tags)) {
+      return false;
+    }
+    return true;
+  }
+
+  case CriteriaTriggerId::TameAnimal:
+  case CriteriaTriggerId::SummonedEntity: {
+    if (c.entity && !matchesEntityPredicate(*c.entity, ctx.entityType, tags))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::EffectsChanged: {
+    for (const auto &reqEff : c.effectIds) {
+      bool has = false;
+      for (const auto &active : ctx.activeEffects) {
+        if (normalizeId(active) == reqEff) {
+          has = true;
+          break;
+        }
+      }
+      if (!has)
+        return false;
+    }
+    return true;
+  }
+
+  case CriteriaTriggerId::NetherTravel: {
+    if (c.startPosition) {
+      TriggerContext startCtx = ctx;
+      startCtx.x = ctx.startX;
+      startCtx.y = ctx.startY;
+      startCtx.z = ctx.startZ;
+      if (!matchesLocationPredicate(*c.startPosition, startCtx, tags))
+        return false;
+    }
+    if (c.distance && !matchesDistancePredicate(*c.distance, ctx))
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::BrewedPotion: {
+    if (c.potionId && normalizeId(ctx.potionId) != *c.potionId)
+      return false;
+    return true;
+  }
+  }
+  return false;
+}
+
+std::size_t CriteriaTriggerEngine::dispatch(CriteriaTriggerId trigger,
+                                            const AdvancementRegistry &registry,
+                                            PlayerAdvancements &advancements,
+                                            const TriggerContext &ctx,
+                                            const WorldTagBundle *tags) {
+  if (trigger == CriteriaTriggerId::Impossible ||
+      trigger == CriteriaTriggerId::Unknown) {
+    return 0;
+  }
+  std::size_t grantedCount = 0;
+  for (const auto &[advId, def] : registry.all()) {
+    if (advancements.isDone(advId))
+      continue;
+    const auto *existingProg = advancements.progressOf(advId);
+    for (const auto &[cname, crit] : def.criteria) {
+      if (crit.trigger != trigger)
+        continue;
+      if (existingProg) {
+        if (auto it = existingProg->criteria.find(cname);
+            it != existingProg->criteria.end() && it->second.granted) {
+          continue;
+        }
+      }
+      if (matchesCriterion(crit, ctx, tags)) {
+        if (advancements.grantCriterion(registry, advId, cname,
+                                        ctx.timestampEpochMillis)) {
+          ++grantedCount;
+          existingProg = advancements.progressOf(advId);
+        }
+      }
+    }
+  }
+  return grantedCount;
+}
+
+} // namespace tuff::adv

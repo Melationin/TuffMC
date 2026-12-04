@@ -2,6 +2,8 @@
 /// @file monster.hpp
 /// @brief 定义敌对怪物体系（`Monster`、`Zombie`、`Spider`）。
 
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+
 namespace tuff {
 
 /// 敌对怪物基类。
@@ -44,12 +46,29 @@ protected:
   void registerGoals() override;
 };
 
-/// 溺尸（`minecraft:drowned`），对应 26.1 `Drowned.checkSpawnObstruction`：允许在液体内生成。
-class Drowned final : public Zombie {
+/// 溺尸（`minecraft:drowned`），对应 26.1 `Drowned.java`。
+/// 支持水陆双栖导航/游泳追击、持三叉戟远程投掷（`RangedAttackMob`）、与水下无阻挡生成。
+class Drowned final : public Zombie, public RangedAttackMob {
 public:
   explicit Drowned(std::string_view typeId = "minecraft:drowned");
 
   bool checkSpawnObstruction(World &world) const override;
+  bool isPushedByFluid() const { return !isSwimming(); }
+  bool okTarget(const World &world, const LivingEntity *target) const;
+  bool wantsToSwim() const;
+  void updateSwimming();
+  void aiStep(World &world) override;
+  void travel(World &world, Vec3 input) override;
+  void performRangedAttack(World &world, LivingEntity &target,
+                           float distanceFactor) override;
+
+  using Zombie::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+
+protected:
+  void registerGoals() override;
+  std::unique_ptr<PathNavigation> createNavigation() override;
 };
 
 /// 苦力怕实体（`minecraft:creeper`），持有蓄力膨胀状态、闪电充能/打火石引燃槽位与自爆逻辑。

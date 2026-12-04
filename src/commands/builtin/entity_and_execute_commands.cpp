@@ -1,18 +1,29 @@
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -30,6 +41,30 @@ namespace {
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
 constexpr int kMaxEntityTags = 1024;
 constexpr long long kMaxExecuteBlocksArea = 32768;
+
+int resolveMaxExecuteBlocksArea(const Context &ctx,
+                                const World *w) noexcept {
+  const int raw = ctx.gameRules
+                      ? ctx.gameRules->maxBlockModifications
+                      : (w ? w->rules.maxBlockModifications
+                           : static_cast<int>(kMaxExecuteBlocksArea));
+  return std::max(1, raw);
+}
+
+std::size_t resolveMaxCommandForks(const Context &ctx,
+                                   const Source &src) noexcept {
+  const World *w = src.world ? src.world : ctx.world;
+  const int raw = ctx.gameRules ? ctx.gameRules->maxCommandForks
+                                : (w ? w->rules.maxCommandForks : 65536);
+  return static_cast<std::size_t>(std::max(0, raw));
+}
+
+void capCommandForks(const Context &ctx, const Source &src,
+                     std::vector<Source> &out) {
+  const std::size_t limit = resolveMaxCommandForks(ctx, src);
+  if (out.size() > limit)
+    out.resize(limit);
+}
 
 float wrapDegrees(float value) noexcept {
   float f = std::fmod(value, 360.0f);
@@ -679,7 +714,7 @@ std::optional<int> checkExecuteBlocks(const Context &ctx, const Source &src,
   const long long spanY = static_cast<long long>(maxY) - minY + 1;
   const long long spanZ = static_cast<long long>(maxZ) - minZ + 1;
   outArea = spanX * spanY * spanZ;
-  if (outArea > kMaxExecuteBlocksArea) {
+  if (outArea > resolveMaxExecuteBlocksArea(ctx, w)) {
     outTooBig = true;
     return std::nullopt;
   }
@@ -767,8 +802,9 @@ LiteralBuilder makeBlocksSubBranch(const Node &execRoot, const char *modeName,
             cc.getCoords("destination").resolveBlockPos(src), skipAir, tooBig,
             area);
         if (tooBig) {
+          World *w = resolveWorld(ctx, src);
           src.failure("commands.execute.blocks.toobig",
-                      {std::to_string(kMaxExecuteBlocksArea),
+                      {std::to_string(resolveMaxExecuteBlocksArea(ctx, w)),
                        std::to_string(area)});
           return 0;
         }
@@ -791,8 +827,354 @@ LiteralBuilder makeBlocksSubBranch(const Node &execRoot, const char *modeName,
       });
 }
 
+std::string normalizeExecResourceId(std::string_view raw) {
+  if (raw.find(':') != std::string_view::npos)
+    return std::string(raw);
+  return std::string("minecraft:") + std::string(raw);
+}
+
+Entity *findEntityByUuidInContext(const Context &ctx, const Source &src,
+                                  const std::array<std::int32_t, 4> &uuid) {
+  auto scanWorld = [&](World *w) -> Entity * {
+    if (!w)
+      return nullptr;
+    for (const auto &ent : w->entities) {
+      if (ent && !ent->isRemoved() && ent->uuid == uuid)
+        return ent.get();
+    }
+    return nullptr;
+  };
+  if (Entity *e = scanWorld(src.world))
+    return e;
+  if (ctx.world != src.world) {
+    if (Entity *e = scanWorld(ctx.world))
+      return e;
+  }
+  if (ctx.worlds) {
+    for (const auto &lvl : ctx.worlds->levels()) {
+      if (lvl && lvl->world) {
+        if (Entity *e = scanWorld(lvl->world.get()))
+          return e;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::vector<ItemSlotInput> resolveExecuteSlotSpec(std::string_view token) {
+  std::vector<ItemSlotInput> out;
+  auto pushIndexedRange = [&](std::string_view prefix, int maxIdx,
+                              ItemSlotInput::Kind kind) {
+    out.reserve(static_cast<std::size_t>(maxIdx + 1));
+    for (int i = 0; i <= maxIdx; ++i) {
+      ItemSlotInput s;
+      s.kind = kind;
+      s.index = i;
+      s.canonical = std::string(prefix) + std::to_string(i);
+      out.push_back(std::move(s));
+    }
+  };
+  auto parseSingleIndex = [&](std::string_view prefix, int minV, int maxV,
+                              ItemSlotInput::Kind kind) -> bool {
+    if (!token.starts_with(prefix))
+      return false;
+    const std::string_view rest = token.substr(prefix.size());
+    int val = -1;
+    auto [ptr, ec] =
+        std::from_chars(rest.data(), rest.data() + rest.size(), val);
+    if (ec != std::errc() || ptr != rest.data() + rest.size() || val < minV ||
+        val > maxV) {
+      return false;
+    }
+    ItemSlotInput s;
+    s.kind = kind;
+    s.index = val;
+    s.canonical = std::string(token);
+    out.push_back(std::move(s));
+    return true;
+  };
+  if (token == "container.*") {
+    pushIndexedRange("container.", 53, ItemSlotInput::Kind::Container);
+    return out;
+  }
+  if (token == "hotbar.*") {
+    pushIndexedRange("hotbar.", 8, ItemSlotInput::Kind::Hotbar);
+    return out;
+  }
+  if (token == "inventory.*") {
+    pushIndexedRange("inventory.", 26, ItemSlotInput::Kind::Inventory);
+    return out;
+  }
+  if (token == "enderchest.*") {
+    pushIndexedRange("enderchest.", 26, ItemSlotInput::Kind::EnderChest);
+    return out;
+  }
+  if (token == "armor.*") {
+    for (const auto &[name, eq] :
+         {std::pair{"armor.feet", EquipmentSlot::Feet},
+          std::pair{"armor.legs", EquipmentSlot::Legs},
+          std::pair{"armor.chest", EquipmentSlot::Chest},
+          std::pair{"armor.head", EquipmentSlot::Head},
+          std::pair{"armor.body", EquipmentSlot::Body}}) {
+      ItemSlotInput s;
+      s.kind = ItemSlotInput::Kind::Armor;
+      s.equipmentSlot = eq;
+      s.canonical = name;
+      out.push_back(std::move(s));
+    }
+    return out;
+  }
+  if (token == "weapon.*") {
+    for (const auto &[name, eq, idx] :
+         {std::tuple{"weapon.mainhand", EquipmentSlot::MainHand, 0},
+          std::tuple{"weapon.offhand", EquipmentSlot::OffHand, 1}}) {
+      ItemSlotInput s;
+      s.kind = ItemSlotInput::Kind::Weapon;
+      s.equipmentSlot = eq;
+      s.index = idx;
+      s.canonical = name;
+      out.push_back(std::move(s));
+    }
+    return out;
+  }
+  if (parseSingleIndex("container.", 0, 53, ItemSlotInput::Kind::Container) ||
+      parseSingleIndex("hotbar.", 0, 8, ItemSlotInput::Kind::Hotbar) ||
+      parseSingleIndex("inventory.", 0, 26, ItemSlotInput::Kind::Inventory) ||
+      parseSingleIndex("enderchest.", 0, 26, ItemSlotInput::Kind::EnderChest)) {
+    return out;
+  }
+  ItemSlotInput single;
+  single.canonical = std::string(token);
+  if (token == "weapon" || token == "weapon.mainhand") {
+    single.kind = ItemSlotInput::Kind::Weapon;
+    single.equipmentSlot = EquipmentSlot::MainHand;
+    out.push_back(std::move(single));
+  } else if (token == "weapon.offhand") {
+    single.kind = ItemSlotInput::Kind::Weapon;
+    single.equipmentSlot = EquipmentSlot::OffHand;
+    single.index = 1;
+    out.push_back(std::move(single));
+  } else if (token == "armor.feet") {
+    single.kind = ItemSlotInput::Kind::Armor;
+    single.equipmentSlot = EquipmentSlot::Feet;
+    out.push_back(std::move(single));
+  } else if (token == "armor.legs") {
+    single.kind = ItemSlotInput::Kind::Armor;
+    single.equipmentSlot = EquipmentSlot::Legs;
+    out.push_back(std::move(single));
+  } else if (token == "armor.chest") {
+    single.kind = ItemSlotInput::Kind::Armor;
+    single.equipmentSlot = EquipmentSlot::Chest;
+    out.push_back(std::move(single));
+  } else if (token == "armor.head") {
+    single.kind = ItemSlotInput::Kind::Armor;
+    single.equipmentSlot = EquipmentSlot::Head;
+    out.push_back(std::move(single));
+  } else if (token == "armor.body") {
+    single.kind = ItemSlotInput::Kind::Armor;
+    single.equipmentSlot = EquipmentSlot::Body;
+    out.push_back(std::move(single));
+  } else if (token == "saddle") {
+    single.kind = ItemSlotInput::Kind::Saddle;
+    single.equipmentSlot = EquipmentSlot::Saddle;
+    out.push_back(std::move(single));
+  } else if (token == "contents") {
+    single.kind = ItemSlotInput::Kind::Contents;
+    out.push_back(std::move(single));
+  }
+  return out;
+}
+
+bool readSlotForExecuteItems(Entity &entity, const ItemSlotInput &slot,
+                             ItemStack &out) {
+  if (entity.isPlayer()) {
+    auto &player = static_cast<ServerPlayer &>(entity);
+    switch (slot.kind) {
+    case ItemSlotInput::Kind::Hotbar:
+      if (slot.index < 0 || slot.index >= 9)
+        return false;
+      out = player.getInventoryItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::Inventory:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      out = player.getInventoryItem(9 + slot.index);
+      return true;
+    case ItemSlotInput::Kind::Container:
+      if (slot.index < 0 || slot.index >= 41)
+        return false;
+      out = player.getInventoryItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::EnderChest:
+      if (slot.index < 0 || slot.index >= 27)
+        return false;
+      out = player.getEnderChestItem(slot.index);
+      return true;
+    case ItemSlotInput::Kind::Armor:
+    case ItemSlotInput::Kind::Weapon:
+      out = player.getItemBySlot(slot.equipmentSlot);
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (entity.isItemEntity()) {
+    if (slot.kind == ItemSlotInput::Kind::Contents && slot.index == 0) {
+      out = static_cast<ItemEntity &>(entity).item;
+      return true;
+    }
+    return false;
+  }
+  if (const auto *chested = dynamic_cast<const AbstractChestedHorse *>(&entity)) {
+    if (slot.kind == ItemSlotInput::Kind::Container && chested->hasChest() &&
+        slot.index >= 0 &&
+        slot.index < static_cast<int>(chested->chestInventory().size())) {
+      out = chested->chestInventory()[static_cast<std::size_t>(slot.index)];
+      return true;
+    }
+  }
+  if (auto *living = dynamic_cast<LivingEntity *>(&entity)) {
+    if (slot.kind == ItemSlotInput::Kind::Armor ||
+        slot.kind == ItemSlotInput::Kind::Weapon ||
+        slot.kind == ItemSlotInput::Kind::Saddle) {
+      out = living->getItemBySlot(slot.equipmentSlot);
+      return true;
+    }
+  }
+  return false;
+}
+
+int countItemsOnEntities(const Context &ctx, const Source &src,
+                         const CommandContext &cc,
+                         std::string_view slotOverride = {}) {
+  const std::string_view slotToken =
+      slotOverride.empty() ? std::string_view(cc.getItemSlot("slots").canonical)
+                           : slotOverride;
+  const auto slots = resolveExecuteSlotSpec(slotToken);
+  if (slots.empty())
+    return 0;
+  const ItemPredicateInput &pred = cc.getItemPredicate("item_predicate");
+  const auto entities = cc.getSelector("entities").findEntities(ctx, src);
+  int count = 0;
+  for (Entity *e : entities) {
+    if (!e || e->isRemoved())
+      continue;
+    for (const ItemSlotInput &s : slots) {
+      ItemStack stack;
+      if (readSlotForExecuteItems(*e, s, stack) && pred.matches(stack))
+        count += stack.empty() ? 0 : stack.count;
+    }
+  }
+  return count;
+}
+
+int countItemsInBlock(const Context &ctx, const Source &src,
+                      const CommandContext &cc,
+                      std::string_view slotOverride = {},
+                      bool *notContainer = nullptr) {
+  if (notContainer)
+    *notContainer = false;
+  World *w = resolveWorld(ctx, src);
+  const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
+  if (!w || !w->isLoaded(pos)) {
+    if (notContainer)
+      *notContainer = true;
+    return 0;
+  }
+  const auto be = w->getBlockEntity(pos);
+  const auto *container = blockEntityCast<ContainerBlockEntity>(be.get());
+  if (!container) {
+    if (notContainer)
+      *notContainer = true;
+    return 0;
+  }
+  const std::string_view slotToken =
+      slotOverride.empty() ? std::string_view(cc.getItemSlot("slots").canonical)
+                           : slotOverride;
+  const auto slots = resolveExecuteSlotSpec(slotToken);
+  const ItemPredicateInput &pred = cc.getItemPredicate("item_predicate");
+  int count = 0;
+  for (const ItemSlotInput &s : slots) {
+    if (s.kind != ItemSlotInput::Kind::Container || s.index < 0 ||
+        s.index >= container->containerSize()) {
+      continue;
+    }
+    const ItemStack &stack = container->getItem(s.index);
+    if (pred.matches(stack))
+      count += stack.empty() ? 0 : stack.count;
+  }
+  return count;
+}
+
 LiteralBuilder buildExecuteConditionals(const Node &execRoot,
                                         LiteralBuilder parent, bool expected) {
+  auto makeCountBranch = [&](auto builder, auto counterFn) {
+    return std::move(builder)
+        .fork(execRoot,
+              [expected, counterFn](const Context &ctx, const Source &src,
+                                    const CommandContext &cc)
+                  -> std::vector<Source> {
+                const bool pass = (counterFn(ctx, src, cc) > 0);
+                if (pass == expected)
+                  return {src};
+                return {};
+              })
+        .executes([expected, counterFn](const Context &ctx, Source &src,
+                                        const CommandContext &cc) -> int {
+          const int count = counterFn(ctx, src, cc);
+          if (expected) {
+            if (count > 0) {
+              src.success("commands.execute.conditional.pass_count",
+                          {std::to_string(count)}, false);
+              return count;
+            }
+            src.failure("commands.execute.conditional.fail");
+            return 0;
+          }
+          if (count == 0) {
+            src.success("commands.execute.conditional.pass", {}, false);
+            return 1;
+          }
+          src.failure("commands.execute.conditional.fail_count",
+                      {std::to_string(count)});
+          return 0;
+        });
+  };
+
+  auto attachSlotChildren = [&](ArgumentBuilder targetArg, bool isEntity) {
+    auto addForToken = [&](const char *wildcardToken) {
+      return literal(wildcardToken).then(makeCountBranch(
+          argument("item_predicate", Node::ArgumentKind::ItemPredicate),
+          [isEntity, wildcardToken](const Context &ctx, const Source &src,
+                                    const CommandContext &cc) {
+            return isEntity
+                       ? countItemsOnEntities(ctx, src, cc, wildcardToken)
+                       : countItemsInBlock(ctx, src, cc, wildcardToken);
+          }));
+    };
+    targetArg = std::move(targetArg)
+                    .then(addForToken("container.*"))
+                    .then(addForToken("hotbar.*"))
+                    .then(addForToken("inventory.*"))
+                    .then(addForToken("enderchest.*"))
+                    .then(addForToken("armor.*"))
+                    .then(addForToken("weapon.*"))
+                    .then(argument("slots", Node::ArgumentKind::ItemSlot)
+                              .then(makeCountBranch(
+                                  argument("item_predicate",
+                                           Node::ArgumentKind::ItemPredicate),
+                                  [isEntity](const Context &ctx,
+                                             const Source &src,
+                                             const CommandContext &cc) {
+                                    return isEntity
+                                               ? countItemsOnEntities(ctx, src,
+                                                                      cc)
+                                               : countItemsInBlock(ctx, src,
+                                                                   cc);
+                                  })));
+    return targetArg;
+  };
+
   return addExecuteScoreAndDataConditionals(
       execRoot,
       std::move(parent)
@@ -812,6 +1194,31 @@ LiteralBuilder buildExecuteConditionals(const Node &execRoot,
                         if (!w->isLoaded(pos))
                           return false;
                         return cc.getBlockPredicate("block").matches(*w, pos);
+                      }))))
+          .then(literal("biome").then(
+              argument("pos", Node::ArgumentKind::BlockPos)
+                  .then(makeConditional(
+                      execRoot,
+                      argument("biome", Node::ArgumentKind::ResourceOrTag)
+                          .registry("minecraft:worldgen/biome"),
+                      expected,
+                      [](const Context &ctx, const Source &src,
+                         const CommandContext &cc) -> bool {
+                        World *w = resolveWorld(ctx, src);
+                        if (!w)
+                          return false;
+                        const Pos pos =
+                            cc.getCoords("pos").resolveBlockPos(src);
+                        if (!w->isLoaded(pos))
+                          return false;
+                        const std::string_view curBiome = w->getBiome(pos);
+                        const std::string &raw = cc.getString("biome");
+                        if (raw.starts_with('#')) {
+                          const std::string tagId =
+                              normalizeExecResourceId(std::string_view(raw).substr(1));
+                          return w->hasBiomeTag(curBiome, tagId).value_or(false);
+                        }
+                        return curBiome == normalizeExecResourceId(raw);
                       }))))
           .then(literal("blocks").then(
               argument("start", Node::ArgumentKind::BlockPos)
@@ -881,7 +1288,32 @@ LiteralBuilder buildExecuteConditionals(const Node &execRoot,
                   return false;
                 const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
                 return w->isChunkLoaded(pos.x >> 4, pos.z >> 4);
-              }))),
+              })))
+          .then(literal("items")
+                    .then(literal("entity").then(attachSlotChildren(
+                        argument("entities", Node::ArgumentKind::Entities),
+                        true)))
+                    .then(literal("block").then(attachSlotChildren(
+                        argument("pos", Node::ArgumentKind::BlockPos), false))))
+          .then(literal("stopwatch").then(
+              argument("id", Node::ArgumentKind::Identifier)
+                  .then(makeConditional(
+                      execRoot,
+                      argument("range", Node::ArgumentKind::FloatRange),
+                      expected,
+                      [](const Context &ctx, const Source &,
+                         const CommandContext &cc) -> bool {
+                        if (!ctx.stopwatches)
+                          return false;
+                        const std::string id =
+                            normalizeExecResourceId(cc.getString("id"));
+                        const StopwatchEntry *entry = ctx.stopwatches->get(id);
+                        if (!entry)
+                          return false;
+                        const double elapsed =
+                            entry->elapsedSeconds(ctx.stopwatches->nowMs());
+                        return cc.getRange("range").matches(elapsed);
+                      })))),
       expected);
 }
 
@@ -1680,9 +2112,340 @@ void registerListCommand(Dispatcher &dispatcher) {
               })));
 }
 
+void registerRotateCommand(Dispatcher &dispatcher) {
+  auto rotateToCoords = [](const Context &, Source &src, Entity *target,
+                           const RotationCoord &rot) -> int {
+    auto [yaw, pitch] = rot.resolve(src);
+    target->yaw = wrapDegrees(yaw);
+    target->pitch = std::clamp(wrapDegrees(pitch), -90.0f, 90.0f);
+    target->setYHeadRot(target->yaw);
+    target->setOldPosAndRot();
+    src.success("commands.rotate.success", {entityDisplayName(*target)}, true);
+    return 1;
+  };
+  auto rotateFacingVec = [](Source &src, Entity *target, Vec3 to) -> int {
+    const Vec3 from = target->eyePosition();
+    auto [yaw, pitch] = computeFacing(from, to);
+    target->yaw = wrapDegrees(yaw);
+    target->pitch = std::clamp(wrapDegrees(pitch), -90.0f, 90.0f);
+    target->setYHeadRot(target->yaw);
+    target->setOldPosAndRot();
+    src.success("commands.rotate.success", {entityDisplayName(*target)}, true);
+    return 1;
+  };
+  auto findTarget = [](const Context &ctx, Source &src,
+                       const CommandContext &cc) -> Entity * {
+    CommandSyntaxError err;
+    Entity *target = cc.getSelector("target").findSingleEntity(ctx, src, &err);
+    if (!target) {
+      src.failure(err.key.empty() ? "argument.entity.notfound.entity" : err.key,
+                  err.args);
+    }
+    return target;
+  };
+
+  dispatcher.registerCommand(
+      literal("rotate")
+          .requiresPermission(2)
+          .then(
+              argument("target", Node::ArgumentKind::EntitySingle)
+                  .then(argument("rotation", Node::ArgumentKind::Rotation)
+                            .executes([findTarget, rotateToCoords](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              Entity *target = findTarget(ctx, src, cc);
+                              if (!target)
+                                return 0;
+                              return rotateToCoords(
+                                  ctx, src, target, cc.getRotation("rotation"));
+                            }))
+                  .then(
+                      literal("facing")
+                          .then(argument("facingLocation",
+                                         Node::ArgumentKind::Vec3)
+                                    .executes([findTarget, rotateFacingVec](
+                                                  const Context &ctx,
+                                                  Source &src,
+                                                  const CommandContext &cc)
+                                                  -> int {
+                                      Entity *target = findTarget(ctx, src, cc);
+                                      if (!target)
+                                        return 0;
+                                      return rotateFacingVec(
+                                          src, target,
+                                          cc.getCoords("facingLocation")
+                                              .resolve(src));
+                                    }))
+                          .then(
+                              literal("entity")
+                                  .then(
+                                      argument("facingEntity",
+                                               Node::ArgumentKind::EntitySingle)
+                                          .executes([findTarget,
+                                                     rotateFacingVec](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext
+                                                            &cc) -> int {
+                                            Entity *target =
+                                                findTarget(ctx, src, cc);
+                                            if (!target)
+                                              return 0;
+                                            CommandSyntaxError err;
+                                            Entity *fe =
+                                                cc.getSelector("facingEntity")
+                                                    .findSingleEntity(ctx, src,
+                                                                      &err);
+                                            if (!fe) {
+                                              src.failure(
+                                                  err.key.empty()
+                                                      ? "argument.entity."
+                                                        "notfound.entity"
+                                                      : err.key,
+                                                  err.args);
+                                              return 0;
+                                            }
+                                            return rotateFacingVec(
+                                                src, target, fe->position);
+                                          })
+                                          .then(argument(
+                                                    "facingAnchor",
+                                                    Node::ArgumentKind::
+                                                        EntityAnchor)
+                                                    .executes([findTarget,
+                                                               rotateFacingVec](
+                                                                  const Context
+                                                                      &ctx,
+                                                                  Source &src,
+                                                                  const CommandContext
+                                                                      &cc)
+                                                                  -> int {
+                                                      Entity *target =
+                                                          findTarget(ctx, src,
+                                                                     cc);
+                                                      if (!target)
+                                                        return 0;
+                                                      CommandSyntaxError err;
+                                                      Entity *fe =
+                                                          cc.getSelector(
+                                                                "facingEntity")
+                                                              .findSingleEntity(
+                                                                  ctx, src,
+                                                                  &err);
+                                                      if (!fe) {
+                                                        src.failure(
+                                                            err.key.empty()
+                                                                ? "argument."
+                                                                  "entity."
+                                                                  "notfound."
+                                                                  "entity"
+                                                                : err.key,
+                                                            err.args);
+                                                        return 0;
+                                                      }
+                                                      const Vec3 pos =
+                                                          cc.getAnchor(
+                                                                "facingAnchor") ==
+                                                                  EntityAnchor::
+                                                                      Eyes
+                                                              ? fe->eyePosition()
+                                                              : fe->position;
+                                                      return rotateFacingVec(
+                                                          src, target, pos);
+                                                    })))))));
+}
+
+void registerSpectateCommand(Dispatcher &dispatcher) {
+  auto runSpectate = [](const Context &ctx, Source &src, Entity *target,
+                        ServerPlayer *player) -> int {
+    if (!player) {
+      src.failure("permissions.requires.player");
+      return 0;
+    }
+    if (target == player) {
+      src.failure("commands.spectate.self");
+      return 0;
+    }
+    if (!player->isSpectator()) {
+      src.failure("commands.spectate.not_spectator", {player->username});
+      return 0;
+    }
+    if (ctx.setPlayerCamera)
+      ctx.setPlayerCamera(*player, target);
+    if (target) {
+      src.success("commands.spectate.success.started",
+                  {entityDisplayName(*target)}, false);
+    } else {
+      src.success("commands.spectate.success.stopped", {}, false);
+    }
+    return 1;
+  };
+
+  dispatcher.registerCommand(
+      literal("spectate")
+          .requiresPermission(2)
+          .executes([runSpectate](const Context &ctx, Source &src,
+                                  const CommandContext &) -> int {
+            return runSpectate(ctx, src, nullptr,
+                               dynamic_cast<ServerPlayer *>(src.entity));
+          })
+          .then(
+              argument("target", Node::ArgumentKind::EntitySingle)
+                  .executes([runSpectate](const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                    CommandSyntaxError err;
+                    Entity *target = cc.getSelector("target").findSingleEntity(
+                        ctx, src, &err);
+                    if (!target) {
+                      src.failure(err.key.empty()
+                                      ? "argument.entity.notfound.entity"
+                                      : err.key,
+                                  err.args);
+                      return 0;
+                    }
+                    return runSpectate(ctx, src, target,
+                                       dynamic_cast<ServerPlayer *>(src.entity));
+                  })
+                  .then(argument("player", Node::ArgumentKind::PlayerSingle)
+                            .executes([runSpectate](const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cc)
+                                          -> int {
+                              CommandSyntaxError err;
+                              Entity *target =
+                                  cc.getSelector("target").findSingleEntity(
+                                      ctx, src, &err);
+                              if (!target) {
+                                src.failure(err.key.empty()
+                                                ? "argument.entity.notfound."
+                                                  "entity"
+                                                : err.key,
+                                            err.args);
+                                return 0;
+                              }
+                              ServerPlayer *player =
+                                  cc.getSelector("player").findSinglePlayer(
+                                      ctx, src, &err);
+                              if (!player) {
+                                src.failure(err.key.empty()
+                                                ? "argument.entity.notfound."
+                                                  "player"
+                                                : err.key,
+                                            err.args);
+                                return 0;
+                              }
+                              return runSpectate(ctx, src, target, player);
+                            }))));
+}
+
+void registerSwingCommand(Dispatcher &dispatcher) {
+  auto runSwing = [](const Context &ctx, Source &src,
+                     const std::vector<Entity *> &targets,
+                     bool offhand) -> int {
+    int count = 0;
+    Entity *firstLiving = nullptr;
+    for (Entity *e : targets) {
+      auto *living = dynamic_cast<LivingEntity *>(e);
+      if (!living || living->isRemoved())
+        continue;
+      if (!firstLiving)
+        firstLiving = living;
+      World *ew = findEntityWorld(ctx, src, living);
+      if (ew && ew->observers().entityAnimateObserver) {
+        ew->observers().entityAnimateObserver(
+            living->id, static_cast<std::uint8_t>(offhand ? 3 : 0));
+      }
+      ++count;
+    }
+    if (count == 0) {
+      src.failure("commands.swing.failed.notliving");
+      return 0;
+    }
+    if (count == 1) {
+      src.success("commands.swing.success.single",
+                  {entityDisplayName(*firstLiving)}, true);
+    } else {
+      src.success("commands.swing.success.multiple", {std::to_string(count)},
+                  true);
+    }
+    return count;
+  };
+
+  dispatcher.registerCommand(
+      literal("swing")
+          .requiresPermission(2)
+          .executes([runSwing](const Context &ctx, Source &src,
+                               const CommandContext &) -> int {
+            if (!src.entity) {
+              src.failure("permissions.requires.entity");
+              return 0;
+            }
+            return runSwing(ctx, src, {src.entity}, false);
+          })
+          .then(
+              argument("targets", Node::ArgumentKind::Entities)
+                  .executes([runSwing](const Context &ctx, Source &src,
+                                       const CommandContext &cc) -> int {
+                    return runSwing(
+                        ctx, src, cc.getSelector("targets").findEntities(ctx, src),
+                        false);
+                  })
+                  .then(literal("mainhand").executes(
+                      [runSwing](const Context &ctx, Source &src,
+                                 const CommandContext &cc) -> int {
+                        return runSwing(
+                            ctx, src,
+                            cc.getSelector("targets").findEntities(ctx, src),
+                            false);
+                      }))
+                  .then(literal("offhand").executes(
+                      [runSwing](const Context &ctx, Source &src,
+                                 const CommandContext &cc) -> int {
+                        return runSwing(
+                            ctx, src,
+                            cc.getSelector("targets").findEntities(ctx, src),
+                            true);
+                      }))));
+}
+
 void registerExecuteCommand(Dispatcher &dispatcher) {
   Node &execRoot = dispatcher.registerCommand(
       literal("execute").requiresPermission(2));
+
+  std::vector<std::string> entitySuggestions;
+  const auto &entityIds = registeredEntityFactoryIds();
+  entitySuggestions.reserve(entityIds.size());
+  for (std::string_view id : entityIds)
+    entitySuggestions.emplace_back(id);
+
+  auto oneToOneRelation = [&execRoot](auto fn) {
+    return [&execRoot, fn](const Context &ctx, const Source &src,
+                           const CommandContext &) -> std::vector<Source> {
+      if (!src.entity)
+        return {};
+      Entity *target = fn(ctx, src, *src.entity);
+      if (!target || target->isRemoved())
+        return {};
+      return {src.withEntity(target)};
+    };
+  };
+
+  auto heightmapOverBranch = [&execRoot](const char *litName,
+                                         HeightmapType type) {
+    return literal(litName).redirect(
+        execRoot,
+        [type](const Context &ctx, const Source &src,
+               const CommandContext &) -> std::vector<Source> {
+          World *w = resolveWorld(ctx, src);
+          const int fx = static_cast<int>(std::floor(src.position.x));
+          const int fz = static_cast<int>(std::floor(src.position.z));
+          if (!w || !w->isChunkLoaded(fx >> 4, fz >> 4))
+            return {};
+          const int h = w->getHeight(type, fx, fz);
+          return {src.withPosition(
+              {src.position.x, static_cast<double>(h), src.position.z})};
+        });
+  };
 
   dispatcher.registerCommand(
       literal("execute")
@@ -1704,6 +2467,7 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                           out.reserve(entities.size());
                           for (Entity *e : entities)
                             out.push_back(src.withEntity(e));
+                          capCommandForks(ctx, src, out);
                           return out;
                         })))
           .then(literal("at").then(
@@ -1721,8 +2485,130 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                               .withPosition(e->position)
                                               .withRotation(e->yaw, e->pitch));
                           }
+                          capCommandForks(ctx, src, out);
                           return out;
                         })))
+          .then(
+              literal("on")
+                  .then(literal("owner").fork(
+                      execRoot,
+                      oneToOneRelation([](const Context &ctx, const Source &src,
+                                          Entity &e) -> Entity * {
+                        World *w = resolveWorld(ctx, src);
+                        if (auto *tame = dynamic_cast<TamableAnimal *>(&e);
+                            tame && w) {
+                          return tame->getOwner(*w).get();
+                        }
+                        if (auto *horse = dynamic_cast<AbstractHorse *>(&e);
+                            horse && horse->ownerUuid().has_value()) {
+                          return findEntityByUuidInContext(ctx, src,
+                                                           *horse->ownerUuid());
+                        }
+                        return nullptr;
+                      })))
+                  .then(literal("leasher").fork(
+                      execRoot,
+                      oneToOneRelation([](const Context &ctx, const Source &src,
+                                          Entity &e) -> Entity * {
+                        if (auto *mob = dynamic_cast<Mob *>(&e);
+                            mob && mob->isLeashed() &&
+                            mob->leashHolderUuid().has_value()) {
+                          return findEntityByUuidInContext(
+                              ctx, src, *mob->leashHolderUuid());
+                        }
+                        return nullptr;
+                      })))
+                  .then(literal("target").fork(
+                      execRoot,
+                      oneToOneRelation(
+                          [](const Context &, const Source &,
+                             Entity &e) -> Entity * {
+                            if (auto *mob = dynamic_cast<Mob *>(&e))
+                              return mob->getTarget().get();
+                            return nullptr;
+                          })))
+                  .then(literal("attacker").fork(
+                      execRoot,
+                      oneToOneRelation(
+                          [](const Context &, const Source &,
+                             Entity &e) -> Entity * {
+                            if (auto *living = dynamic_cast<LivingEntity *>(&e))
+                              return living->lastHurtByMob().get();
+                            return nullptr;
+                          })))
+                  .then(literal("vehicle").fork(
+                      execRoot,
+                      oneToOneRelation(
+                          [](const Context &, const Source &,
+                             Entity &e) -> Entity * {
+                            return e.getVehicle().get();
+                          })))
+                  .then(literal("controller").fork(
+                      execRoot,
+                      oneToOneRelation(
+                          [](const Context &, const Source &,
+                             Entity &e) -> Entity * {
+                            return e.getControllingPassenger().get();
+                          })))
+                  .then(literal("origin").fork(
+                      execRoot,
+                      oneToOneRelation([](const Context &ctx, const Source &src,
+                                          Entity &e) -> Entity * {
+                        World *w = resolveWorld(ctx, src);
+                        if (!w)
+                          return nullptr;
+                        if (auto *proj = dynamic_cast<Projectile *>(&e))
+                          return proj->getOwner(*w);
+                        if (auto *tnt = dynamic_cast<PrimedTnt *>(&e))
+                          return tnt->getOwner(*w);
+                        if (auto *cloud = dynamic_cast<AreaEffectCloud *>(&e))
+                          return cloud->owner(*w);
+                        if (auto *fangs = dynamic_cast<EvokerFangs *>(&e))
+                          return fangs->getOwner(*w);
+                        if (auto *vex = dynamic_cast<Vex *>(&e))
+                          return vex->getOwner(*w);
+                        return nullptr;
+                      })))
+                  .then(literal("passengers").fork(
+                      execRoot,
+                      [](const Context &ctx, const Source &src,
+                         const CommandContext &) -> std::vector<Source> {
+                        if (!src.entity)
+                          return {};
+                        std::vector<Source> out;
+                        for (const auto &p : src.entity->getPassengers()) {
+                          if (p && !p->isRemoved())
+                            out.push_back(src.withEntity(p.get()));
+                        }
+                        capCommandForks(ctx, src, out);
+                        return out;
+                      })))
+          .then(literal("summon").then(
+              argument("entity", Node::ArgumentKind::Resource)
+                  .registry("minecraft:entity_type")
+                  .suggests(std::move(entitySuggestions))
+                  .redirect(
+                      execRoot,
+                      [](const Context &ctx, const Source &src,
+                         const CommandContext &cc) -> std::vector<Source> {
+                        World *w = resolveWorld(ctx, src);
+                        if (!w || !isInSpawnableBounds(src.position))
+                          return {};
+                        const std::string entId =
+                            normalizeExecResourceId(cc.getString("entity"));
+                        std::shared_ptr<Entity> spawned =
+                            createEntityById(*w, entId, src.position);
+                        if (!spawned)
+                          return {};
+                        spawned->setYHeadRot(0.0f);
+                        if (auto *mob = dynamic_cast<Mob *>(spawned.get())) {
+                          mob->finalizeSpawn(*w, SpawnGroupData{},
+                                             EntitySpawnReason::Command);
+                        }
+                        Entity *rawPtr = spawned.get();
+                        w->addEntity(std::move(spawned));
+                        return {src.withEntity(rawPtr)};
+                      })))
           .then(
               literal("positioned")
                   .then(argument("pos", Node::ArgumentKind::Vec3)
@@ -1750,8 +2636,20 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                     out.push_back(
                                         src.withPosition(e->position));
                                   }
+                                  capCommandForks(ctx, src, out);
                                   return out;
-                                }))))
+                                })))
+                  .then(literal("over")
+                            .then(heightmapOverBranch(
+                                "world_surface", HeightmapType::WorldSurface))
+                            .then(heightmapOverBranch(
+                                "motion_blocking",
+                                HeightmapType::MotionBlocking))
+                            .then(heightmapOverBranch(
+                                "motion_blocking_no_leaves",
+                                HeightmapType::MotionBlockingNoLeaves))
+                            .then(heightmapOverBranch(
+                                "ocean_floor", HeightmapType::OceanFloor))))
           .then(
               literal("rotated")
                   .then(argument("rot", Node::ArgumentKind::Rotation)
@@ -1779,6 +2677,7 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                     out.push_back(
                                         src.withRotation(e->yaw, e->pitch));
                                   }
+                                  capCommandForks(ctx, src, out);
                                   return out;
                                 }))))
           .then(
@@ -1812,6 +2711,7 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                             out.push_back(
                                                 src.withRotation(yaw, pitch));
                                           }
+                                          capCommandForks(ctx, src, out);
                                           return out;
                                         }))))
                   .then(argument("pos", Node::ArgumentKind::Vec3)

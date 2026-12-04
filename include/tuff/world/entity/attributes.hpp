@@ -45,6 +45,15 @@ enum class AttributeId : std::uint8_t {
   WaterMovementEfficiency,
   WaypointTransmitRange,
   BlockInteractionRange,
+  BlockBreakSpeed,
+  CameraDistance,
+  EntityInteractionRange,
+  MiningEfficiency,
+  SpawnReinforcements,
+  SubmergedMiningSpeed,
+  SweepingDamageRatio,
+  TemptRange,
+  WaypointReceiveRange,
   Count
 };
 
@@ -111,6 +120,24 @@ inline const AttributeDef &attributeDef(AttributeId id) {
            "minecraft:waypoint_transmit_range", 0.0, 0.0, 60000000.0, true},
           {AttributeId::BlockInteractionRange,
            "minecraft:block_interaction_range", 4.5, 0.0, 64.0, true},
+          {AttributeId::BlockBreakSpeed, "minecraft:block_break_speed", 1.0, 0.0,
+           1024.0, true},
+          {AttributeId::CameraDistance, "minecraft:camera_distance", 4.0, 0.0,
+           32.0, true},
+          {AttributeId::EntityInteractionRange,
+           "minecraft:entity_interaction_range", 3.0, 0.0, 64.0, true},
+          {AttributeId::MiningEfficiency, "minecraft:mining_efficiency", 0.0,
+           0.0, 1024.0, true},
+          {AttributeId::SpawnReinforcements, "minecraft:spawn_reinforcements",
+           0.0, 0.0, 1.0, false},
+          {AttributeId::SubmergedMiningSpeed,
+           "minecraft:submerged_mining_speed", 0.2, 0.0, 20.0, true},
+          {AttributeId::SweepingDamageRatio, "minecraft:sweeping_damage_ratio",
+           0.0, 0.0, 1.0, true},
+          {AttributeId::TemptRange, "minecraft:tempt_range", 10.0, 0.0, 2048.0,
+           false},
+          {AttributeId::WaypointReceiveRange,
+           "minecraft:waypoint_receive_range", 0.0, 0.0, 60000000.0, false},
       }};
   return kDefs[static_cast<std::size_t>(id)];
 }
@@ -307,6 +334,8 @@ public:
         AttributeId::WaterMovementEfficiency,
         AttributeId::MovementEfficiency,
         AttributeId::AttackKnockback,
+        AttributeId::CameraDistance,
+        AttributeId::EntityInteractionRange,
         AttributeId::WaypointTransmitRange,
     };
     for (AttributeId id : kDefaults)

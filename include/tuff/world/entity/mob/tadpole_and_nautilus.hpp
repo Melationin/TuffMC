@@ -108,6 +108,21 @@ private:
   int dashCooldown_ = 0;
 };
 
+/// 26.1 活体鹦鹉螺实体（`minecraft:nautilus`），对应原版 `Nautilus.java`。
+/// 继承 `AbstractNautilus`：300 刻空气槽（离水干燥受伤）与驯服状态遗传繁殖。
+class Nautilus final : public AbstractNautilus {
+public:
+  static constexpr int kNautilusAirSupply = 300;
+
+  explicit Nautilus(std::string_view typeId = "minecraft:nautilus");
+  ~Nautilus() override = default;
+
+  int maxAirSupply() const override { return kNautilusAirSupply; }
+  void aiStep(World &world) override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner);
+};
+
 /// 26.1 僵尸鹦鹉螺实体（`minecraft:zombie_nautilus`），对应原版 `ZombieNautilus.java`。
 /// 15 HP / 1.1 移速 / 水下呼吸 / 亡灵治疗倒置（`isInvertedHealAndHarm()`）/ 体甲防晒（`EquipmentSlot::Body`）/
 /// 永不幼体（`isBaby() == false`）/ 变种序列化（`variant` NBT，默认 `minecraft:temperate`）。
@@ -160,14 +175,21 @@ public:
 
   static int variantIdFromName(std::string_view variant) noexcept;
   static std::string_view variantNameFromId(int id) noexcept;
+  static bool canEat(const LivingEntity &target) noexcept;
+
+  std::optional<std::uint32_t> tongueTargetId() const;
+  void setTongueTarget(const Entity *target);
+  void eraseTongueTarget();
+  bool eatEntity(World &world, LivingEntity &target);
 
   bool isBaby() const noexcept override { return false; }
   void setBaby(bool) override {}
   bool isFood(const ItemStack &stack) const override;
+  void aiStep(World &world) override;
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
   std::shared_ptr<AgeableMob>
-  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  getBreedOffspring(World &world, const AgeableMob &partner);
   using Animal::finalizeSpawn;
   SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
                                EntitySpawnReason reason) override;
@@ -181,6 +203,9 @@ protected:
 
 private:
   int variantId_ = kVariantTemperate;
+  int tongueTimer_ = 0;
+  int eatCooldown_ = 0;
+  std::weak_ptr<LivingEntity> tongueTarget_;
 };
 
 } // namespace tuff

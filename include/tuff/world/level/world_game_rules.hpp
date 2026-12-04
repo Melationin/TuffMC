@@ -79,6 +79,22 @@ struct WorldGameRules {
   int maxCommandChainLength = 65536;
   // 26.1 GameRules.PLAYERS_SLEEPING_PERCENTAGE (`minecraft:players_sleeping_percentage`，默认 100)。
   int playersSleepingPercentage = 100;
+  // 26.1 non-experimental remaining rules:
+  bool allowEnteringNetherUsingPortals = true;
+  bool elytraMovementCheck = true;
+  bool enderPearlsVanishOnDeath = true;
+  bool immediateRespawn = false;
+  bool limitedCrafting = false;
+  bool locatorBar = true;
+  bool logAdminCommands = true;
+  int maxBlockModifications = 32768;
+  int maxCommandForks = 65536;
+  bool playerMovementCheck = true;
+  bool projectilesCanBreakBlocks = true;
+  int respawnRadius = 10;
+  bool showAdvancementMessages = true;
+  bool showDeathMessages = true;
+  bool spectatorsGenerateChunks = true;
 };
 
 } // namespace tuff

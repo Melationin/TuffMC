@@ -1,7 +1,12 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/entity_event.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
@@ -63,6 +68,45 @@ void consumeOnePlayerHandItem(ServerPlayer &player, const ItemStack &held) {
                      updated.count > 0 ? std::move(updated) : ItemStack{});
 }
 
+void giveFilledBucketResult(World &world, ServerPlayer &player,
+                            const ItemStack &held, ItemStack filled) {
+  if (player.creative) {
+    if (player.onItemPickup)
+      (void)player.onItemPickup(filled);
+    return;
+  }
+  ItemStack updated = held;
+  --updated.count;
+  if (updated.count <= 0) {
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(filled));
+  } else {
+    player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
+    const int accepted =
+        player.onItemPickup ? player.onItemPickup(filled) : 0;
+    if (accepted <= 0)
+      world.spawnItemAt(player.position, std::string(filled.id()),
+                        filled.count);
+  }
+}
+
+bool isGoatHornSnapBlock(const World &world, const BlockState &state) {
+  if (state.isAir())
+    return false;
+  if (world.hasBlockTag(state, "minecraft:snaps_goat_horn").value_or(false))
+    return true;
+  return state.is(Blocks::STONE) || state.is(Blocks::PACKED_ICE) ||
+         state.is(Blocks::IRON_ORE) || state.is(Blocks::COAL_ORE) ||
+         state.is(Blocks::COPPER_ORE) || state.is(Blocks::EMERALD_ORE) ||
+         state.is(Blocks::ACACIA_LOG) || state.is(Blocks::OAK_LOG) ||
+         state.is(Blocks::BIRCH_LOG) || state.is(Blocks::SPRUCE_LOG);
+}
+
+bool isTurtleSandBlock(const World &world, const BlockState &state) {
+  if (world.hasBlockTag(state, "minecraft:sand").value_or(false))
+    return true;
+  return state.is(Blocks::SAND) || state.is(Blocks::RED_SAND);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -99,6 +143,50 @@ void Dolphin::registerGoals() {
       1, std::make_unique<DolphinSwimToTreasureGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+}
+
+bool Dolphin::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!held.empty() &&
+      ((held.item() && held.item()->hasTag("minecraft:fishes")) ||
+       held.is(Items::COD))) {
+    world.playSound("minecraft:entity.dolphin.eat", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+    if (isBaby()) {
+      ageUp(getSpeedUpSecondsWhenFeeding(-age), true);
+    } else {
+      setGotFish(true);
+    }
+    consumeOnePlayerHandItem(player, held);
+    return true;
+  }
+  return AgeableWaterCreature::interact(world, player);
+}
+
+void Dolphin::aiStep(World &world) {
+  AgeableWaterCreature::aiStep(world);
+  if (isNoAi())
+    return;
+  if (isInWater() || world.isRainingAt(blockPosition())) {
+    setMoistnessLevel(kTotalMoistnessLevel);
+  } else {
+    const int nextMoistness = moistnessLevel() - 1;
+    setMoistnessLevel(nextMoistness);
+    if (nextMoistness <= 0) {
+      hurt(world, DamageKind::Drown, 1.0f);
+    }
+  }
+  if (isAlive()) {
+    constexpr double kRangeSq = 100.0;
+    for (Entity *e : world.players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (!sp || !sp->isAlive() || sp->spectator)
+        continue;
+      if (sp->isSwimming() && distanceToSqr(*sp) <= kRangeSq) {
+        sp->addEffect(MobEffectInstance(MobEffectId::DolphinsGrace, 100, 0));
+      }
+    }
+  }
 }
 
 std::shared_ptr<AgeableMob>
@@ -154,6 +242,69 @@ void Fox::setVariantId(int variantId) {
   entityData_.set(kDataTypeId, std::clamp(variantId, 0, 1));
 }
 
+bool Fox::getFoxFlag(std::uint8_t flag) const {
+  return (static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataFlagsId)) &
+          flag) != 0;
+}
+
+void Fox::setFoxFlag(std::uint8_t flag, bool value) {
+  auto flags =
+      static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataFlagsId));
+  flags = value ? static_cast<std::uint8_t>(flags | flag)
+                : static_cast<std::uint8_t>(flags & ~flag);
+  entityData_.set(kDataFlagsId, static_cast<std::int8_t>(flags));
+}
+
+bool Fox::isSitting() const { return getFoxFlag(1); }
+void Fox::setSitting(bool sitting) { setFoxFlag(1, sitting); }
+bool Fox::isCrouching() const { return getFoxFlag(4); }
+void Fox::setIsCrouching(bool crouching) { setFoxFlag(4, crouching); }
+bool Fox::isInterested() const { return getFoxFlag(8); }
+void Fox::setIsInterested(bool interested) { setFoxFlag(8, interested); }
+bool Fox::isPouncing() const { return getFoxFlag(16); }
+void Fox::setIsPouncing(bool pouncing) { setFoxFlag(16, pouncing); }
+bool Fox::isSleeping() const { return getFoxFlag(32); }
+void Fox::setSleeping(bool sleeping) { setFoxFlag(32, sleeping); }
+bool Fox::isFaceplanted() const { return getFoxFlag(64); }
+void Fox::setFaceplanted(bool faceplanted) { setFoxFlag(64, faceplanted); }
+bool Fox::isDefending() const { return getFoxFlag(128); }
+void Fox::setDefending(bool defending) { setFoxFlag(128, defending); }
+
+std::vector<EntityUuid> Fox::trustedUuids() const {
+  std::vector<EntityUuid> out;
+  if (auto u0 =
+          entityData_.get<std::optional<EntityUuid>>(kDataTrustedId0)) {
+    out.push_back(*u0);
+  }
+  if (auto u1 =
+          entityData_.get<std::optional<EntityUuid>>(kDataTrustedId1)) {
+    out.push_back(*u1);
+  }
+  return out;
+}
+
+void Fox::addTrustedUuid(const EntityUuid &uuid) {
+  if (!entityData_.get<std::optional<EntityUuid>>(kDataTrustedId0)
+           .has_value()) {
+    entityData_.set(kDataTrustedId0, std::optional<EntityUuid>(uuid));
+  } else {
+    entityData_.set(kDataTrustedId1, std::optional<EntityUuid>(uuid));
+  }
+}
+
+bool Fox::trusts(const EntityUuid &uuid) const {
+  const auto u0 = entityData_.get<std::optional<EntityUuid>>(kDataTrustedId0);
+  if (u0 && *u0 == uuid)
+    return true;
+  const auto u1 = entityData_.get<std::optional<EntityUuid>>(kDataTrustedId1);
+  return u1 && *u1 == uuid;
+}
+
+void Fox::clearTrusted() {
+  entityData_.set(kDataTrustedId0, std::optional<EntityUuid>{});
+  entityData_.set(kDataTrustedId1, std::optional<EntityUuid>{});
+}
+
 void Fox::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
@@ -167,7 +318,7 @@ void Fox::aiStep(World &world) {
     ItemStack inMouth = getItemBySlot(EquipmentSlot::MainHand);
     const bool canEat =
         !inMouth.empty() && inMouth.item() && inMouth.item()->isFood();
-    if (canEat) {
+    if (canEat && !isSleeping()) {
       if (ticksSinceEaten_ > 600) {
         ItemUseParams params;
         params.eyePos = eyePosition();
@@ -181,6 +332,33 @@ void Fox::aiStep(World &world) {
         world.playSound("minecraft:entity.fox.eat", SoundSource::Neutral,
                         position, 1.0f, 1.0f);
         world.broadcastEntityEvent(*this, EntityEvent::FoxEat);
+      }
+    } else if (inMouth.empty() && !isSleeping() && canPickUpLoot()) {
+      const Aabb searchBox = boundingBox().inflate(8.0, 4.0, 8.0);
+      for (Entity *ent : world.entitiesIn(searchBox)) {
+        auto *itemEnt = dynamic_cast<ItemEntity *>(ent);
+        if (!itemEnt || itemEnt->isRemoved() || itemEnt->pickupDelay > 0)
+          continue;
+        const ItemStack &dropped = itemEnt->item;
+        if (dropped.empty() || !dropped.item() || !dropped.item()->isFood())
+          continue;
+        if (distanceToSqr(*itemEnt) <= 4.0) {
+          ItemStack taken = dropped;
+          taken.count = 1;
+          setItemSlot(EquipmentSlot::MainHand, std::move(taken));
+          setDropChance(EquipmentSlot::MainHand, 2.0f);
+          ticksSinceEaten_ = 0;
+          if (dropped.count > 1) {
+            --itemEnt->item.count;
+            itemEnt->syncDataFields();
+          } else {
+            itemEnt->discard();
+          }
+          break;
+        }
+        navigation().moveTo(world, itemEnt->position.x, itemEnt->position.y,
+                            itemEnt->position.z, 1.2);
+        break;
       }
     }
   }
@@ -204,22 +382,48 @@ Fox::getBreedOffspring(World &world, const AgeableMob &partner) {
 
 bool Fox::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "Type" || name == "Sitting" || name == "Crouching" ||
-         name == "Sleeping" || Animal::isAllowedAdditionalSaveField(name);
+         name == "Sleeping" || name == "Trusted" ||
+         Animal::isAllowedAdditionalSaveField(name);
 }
 
 void Fox::addAdditionalSaveData(nbt::Tag &compound) const {
   Animal::addAdditionalSaveData(compound);
-  entity_nbt::addTag(
-      compound, "Type",
-      nbt_util::strTag(variantId() == 1 ? "snow" : "red"));
+  nbt::Tag trustedList = nbt::Tag::makeList(11);
+  for (const EntityUuid &u : trustedUuids()) {
+    trustedList.asList().push_back(nbt::Tag::makeIntArray(
+        std::vector<std::int32_t>{u[0], u[1], u[2], u[3]}));
+  }
+  entity_nbt::addTag(compound, "Trusted", std::move(trustedList));
+  entity_nbt::addTag(compound, "Sleeping",
+                     nbt_util::byteTag(isSleeping() ? 1 : 0));
+  entity_nbt::addTag(compound, "Type",
+                     nbt_util::strTag(variantId() == 1 ? "snow" : "red"));
+  entity_nbt::addTag(compound, "Sitting",
+                     nbt_util::byteTag(isSitting() ? 1 : 0));
+  entity_nbt::addTag(compound, "Crouching",
+                     nbt_util::byteTag(isCrouching() ? 1 : 0));
 }
 
 void Fox::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
+  clearTrusted();
+  if (const nbt::Tag *tr = nbt_util::getField(compound, "Trusted");
+      tr && tr->isList()) {
+    for (const nbt::Tag &entry : tr->asList()) {
+      if (entry.isIntArray() && entry.asInts().size() == 4) {
+        const auto &ints = entry.asInts();
+        addTrustedUuid(EntityUuid{ints[0], ints[1], ints[2], ints[3]});
+      }
+    }
+  }
+  setSleeping(entity_nbt::integerField(compound, "Sleeping").value_or(0) != 0);
   if (const nbt::Tag *t = nbt_util::getField(compound, "Type");
       t && t->isString()) {
     setVariantId(t->asString() == "snow" ? 1 : 0);
   }
+  setSitting(entity_nbt::integerField(compound, "Sitting").value_or(0) != 0);
+  setIsCrouching(
+      entity_nbt::integerField(compound, "Crouching").value_or(0) != 0);
 }
 
 // ===========================================================================
@@ -351,8 +555,92 @@ void Goat::endRam(World &world) {
   world.broadcastEntityEvent(*this, EntityEvent::EndRam);
 }
 
+bool Goat::dropHorn(World &world) {
+  if (isBaby())
+    return false;
+  const bool left = hasLeftHorn();
+  const bool right = hasRightHorn();
+  if (!left && !right)
+    return false;
+  std::uint8_t slotToRemove = kDataHasLeftHornId;
+  if (!left)
+    slotToRemove = kDataHasRightHornId;
+  else if (!right)
+    slotToRemove = kDataHasLeftHornId;
+  else
+    slotToRemove =
+        world.random.nextInt(2) == 0 ? kDataHasLeftHornId : kDataHasRightHornId;
+  entityData_.set(slotToRemove, false);
+  auto horn = std::make_shared<ItemEntity>(world, position,
+                                           ItemStack(Items::GOAT_HORN, 1));
+  horn->deltaMovement = Vec3{(world.random.nextDouble() - 0.5) * 0.4,
+                             0.3 + world.random.nextDouble() * 0.4,
+                             (world.random.nextDouble() - 0.5) * 0.4};
+  world.addEntity(std::move(horn));
+  return true;
+}
+
+bool Goat::ramTarget(World &world, LivingEntity &target) {
+  if (isBaby() || !isAlive() || !target.isAlive())
+    return false;
+  const float dmg = static_cast<float>(attributeValue(AttributeId::AttackDamage));
+  const DamageSource src = DamageSource::fromKind(DamageKind::MobAttack, this, this);
+  (void)target.hurtServer(world, src, dmg);
+  Vec3 dir{target.position.x - position.x, 0.0, target.position.z - position.z};
+  const double len = std::sqrt(dir.x * dir.x + dir.z * dir.z);
+  if (len > 1.0e-6) {
+    dir.x /= len;
+    dir.z /= len;
+  } else {
+    dir = Vec3{1.0, 0.0, 0.0};
+  }
+  const double force = isScreamingGoat() ? 2.5 : 1.0;
+  target.knockback(world, force, -dir.x, -dir.z);
+  world.playSound(isScreamingGoat() ? "minecraft:entity.goat.screaming.ram_impact"
+                                    : "minecraft:entity.goat.ram_impact",
+                  SoundSource::Neutral, position, 1.0f, 1.0f);
+  ramCooldown_ = isScreamingGoat() ? 100 + world.random.nextInt(200)
+                                   : 600 + world.random.nextInt(600);
+  endRam(world);
+  return true;
+}
+
+bool Goat::ramBlock(World &world, Pos blockPos) {
+  if (isBaby())
+    return false;
+  if (!isGoatHornSnapBlock(world, world.getBlock(blockPos)))
+    return false;
+  world.playSound(isScreamingGoat() ? "minecraft:entity.goat.screaming.ram_impact"
+                                    : "minecraft:entity.goat.ram_impact",
+                  SoundSource::Neutral, position, 1.0f, 1.0f);
+  if (dropHorn(world)) {
+    world.playSound(isScreamingGoat()
+                        ? "minecraft:entity.goat.screaming.horn_break"
+                        : "minecraft:entity.goat.horn_break",
+                    SoundSource::Neutral, position, 1.0f, 1.0f);
+  }
+  ramCooldown_ = isScreamingGoat() ? 100 + world.random.nextInt(200)
+                                   : 600 + world.random.nextInt(600);
+  endRam(world);
+  return true;
+}
+
+bool Goat::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!isBaby() && !held.empty() && held.is(Items::BUCKET)) {
+    world.playSound(isScreamingGoat() ? "minecraft:entity.goat.screaming.milk"
+                                      : "minecraft:entity.goat.milk",
+                    SoundSource::Neutral, position, 1.0f, 1.0f);
+    giveFilledBucketResult(world, player, held, ItemStack(Items::MILK_BUCKET, 1));
+    return true;
+  }
+  return Animal::interact(world, player);
+}
+
 void Goat::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 2.0));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
   goalSelector().addGoal(
       4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
@@ -365,6 +653,22 @@ void Goat::aiStep(World &world) {
     lowerHeadTick_ -= 2;
   }
   lowerHeadTick_ = std::clamp(lowerHeadTick_, 0, 20);
+  if (ramCooldown_ > 0)
+    --ramCooldown_;
+  if (longJumpCooldown_ > 0)
+    --longJumpCooldown_;
+  if (isAlive() && isEffectiveAi() && !isBaby()) {
+    if (ramCooldown_ <= 0 && isLoweringHead_ && lowerHeadTick_ >= 20) {
+      if (auto tgt = ramTarget_.lock(); tgt && tgt->isAlive()) {
+        if (boundingBox().inflate(0.5).intersects(tgt->boundingBox())) {
+          ramTarget(world, *tgt);
+        }
+      }
+    }
+    if (longJumpCooldown_ <= 0 && onGround && !isInWater()) {
+      longJumpCooldown_ = 400 + world.random.nextInt(800);
+    }
+  }
   Animal::aiStep(world);
 }
 
@@ -428,6 +732,88 @@ void Armadillo::switchToState(ArmadilloState state) {
   inStateTicks_ = 0;
 }
 
+bool Armadillo::isScaredBy(const LivingEntity &other) const {
+  if (&other == this || !other.isAlive())
+    return false;
+  if (!boundingBox().inflate(7.0, 2.0, 7.0).intersects(other.boundingBox()))
+    return false;
+  if (tagBundle().hasTag(other.typeName(), EntityTypeTag::Undead))
+    return true;
+  if (auto lastHurt = lastHurtByMob(); lastHurt && lastHurt.get() == &other)
+    return true;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(&other)) {
+    return !player->spectator && (player->isSprinting() || player->isPassenger());
+  }
+  return false;
+}
+
+void Armadillo::rollUp(World &world) {
+  if (!isScared()) {
+    navigation().stop();
+    resetLove();
+    world.gameEvent(GameEventId::EntityAction, blockPosition(),
+                    GameEventContext::of(this));
+    world.playSound("minecraft:entity.armadillo.roll", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+    switchToState(ArmadilloState::Rolling);
+  }
+}
+
+void Armadillo::rollOut(World &world) {
+  if (isScared()) {
+    world.gameEvent(GameEventId::EntityAction, blockPosition(),
+                    GameEventContext::of(this));
+    world.playSound("minecraft:entity.armadillo.unroll_finish",
+                    SoundSource::Neutral, position, 1.0f, 1.0f);
+    switchToState(ArmadilloState::Idle);
+  }
+}
+
+bool Armadillo::brushOffScute(World &world, ServerPlayer *interactingPlayer,
+                              ItemStack &tool) {
+  if (isBaby())
+    return false;
+  auto scute = std::make_shared<ItemEntity>(
+      world, position, ItemStack(Items::ARMADILLO_SCUTE, 1));
+  scute->pickupDelay = 10;
+  world.addEntity(std::move(scute));
+  world.playSound("minecraft:entity.armadillo.brush", SoundSource::Neutral,
+                  position, 1.0f, 1.0f);
+  world.gameEvent(GameEventId::EntityInteract, blockPosition(),
+                  GameEventContext::of(this));
+  const bool creative = interactingPlayer ? interactingPlayer->creative : false;
+  (void)tool.hurtAndBreak(16, creative, &world.random);
+  return true;
+}
+
+bool Armadillo::interact(World &world, ServerPlayer &player) {
+  ItemStack held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (held.is(Items::BRUSH) && brushOffScute(world, &player, held)) {
+    player.setItemSlot(EquipmentSlot::MainHand,
+                       held.empty() ? ItemStack{} : std::move(held));
+    return true;
+  }
+  if (isScared())
+    return false;
+  return Animal::interact(world, player);
+}
+
+bool Armadillo::hurtServer(World &world, const DamageSource &source,
+                           float amount) {
+  if (isScared()) {
+    amount = (amount - 1.0f) / 2.0f;
+  }
+  const bool hurtOk = Animal::hurtServer(world, source, amount);
+  if (hurtOk && !isNoAi() && !isDeadOrDying() &&
+      source.causingEntity != nullptr && source.causingEntity->isLiving()) {
+    scaredTicks_ = 80;
+    if (!isInWater() && !isLeashed() && !isPassenger()) {
+      rollUp(world);
+    }
+  }
+  return hurtOk;
+}
+
 void Armadillo::triggerPeek(World &world) {
   world.broadcastEntityEvent(*this, EntityEvent::ArmadilloPeek);
 }
@@ -441,7 +827,69 @@ void Armadillo::registerGoals() {
 
 void Armadillo::aiStep(World &world) {
   ++inStateTicks_;
-  if (state() == ArmadilloState::Scared) {
+  if (scaredTicks_ > 0)
+    --scaredTicks_;
+
+  if (isAlive() && isEffectiveAi()) {
+    bool foundDanger = false;
+    const Aabb scanBox = boundingBox().inflate(7.0, 2.0, 7.0);
+    for (Entity *ent : world.entitiesIn(scanBox)) {
+      if (const auto *living = dynamic_cast<const LivingEntity *>(ent)) {
+        if (isScaredBy(*living)) {
+          foundDanger = true;
+          break;
+        }
+      }
+    }
+    if (foundDanger) {
+      dangerDetected_ = true;
+      scaredTicks_ = 80;
+    } else if (scaredTicks_ <= 0) {
+      dangerDetected_ = false;
+    }
+
+    switch (state()) {
+    case ArmadilloState::Idle:
+      if (dangerDetected_ && !isInWater() && !isLeashed() && !isPassenger()) {
+        rollUp(world);
+      }
+      break;
+    case ArmadilloState::Rolling:
+      if (inStateTicks_ >= 10) {
+        switchToState(ArmadilloState::Scared);
+      }
+      break;
+    case ArmadilloState::Scared:
+      if (nextPeekTimer_ > 0)
+        --nextPeekTimer_;
+      if (nextPeekTimer_ == 0 && onGround && dangerDetected_) {
+        triggerPeek(world);
+        nextPeekTimer_ = 53 + 100 + world.random.nextInt(301);
+      }
+      if (!dangerDetected_ && scaredTicks_ <= 0 && inStateTicks_ >= 80) {
+        switchToState(ArmadilloState::Unrolling);
+      }
+      break;
+    case ArmadilloState::Unrolling:
+      if (inStateTicks_ >= 15) {
+        rollOut(world);
+      }
+      break;
+    }
+
+    if (--scuteTime_ <= 0 && !isBaby() && world.rules.mobDrops) {
+      auto scute = std::make_shared<ItemEntity>(
+          world, position, ItemStack(Items::ARMADILLO_SCUTE, 1));
+      scute->pickupDelay = 10;
+      world.addEntity(std::move(scute));
+      world.playSound("minecraft:entity.armadillo.scute_drop",
+                      SoundSource::Neutral, position, 1.0f, 1.0f);
+      world.gameEvent(GameEventId::EntityPlace, blockPosition(),
+                      GameEventContext::of(this));
+      scuteTime_ =
+          kMinScuteDropTicks + world.random.nextInt(kMinScuteDropTicks);
+    }
+  } else if (state() == ArmadilloState::Scared) {
     if (nextPeekTimer_ > 0)
       --nextPeekTimer_;
     if (nextPeekTimer_ == 0 && onGround && dangerDetected_) {
@@ -468,7 +916,8 @@ Armadillo::getBreedOffspring(World &world, const AgeableMob &partner) {
 }
 
 bool Armadillo::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "state" || Animal::isAllowedAdditionalSaveField(name);
+  return name == "state" || name == "scute_time" ||
+         Animal::isAllowedAdditionalSaveField(name);
 }
 
 void Armadillo::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -488,6 +937,7 @@ void Armadillo::addAdditionalSaveData(nbt::Tag &compound) const {
     break;
   }
   entity_nbt::addTag(compound, "state", nbt_util::strTag(stateStr));
+  entity_nbt::addTag(compound, "scute_time", nbt_util::int32Tag(scuteTime_));
 }
 
 void Armadillo::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -504,6 +954,430 @@ void Armadillo::readAdditionalSaveData(const nbt::Tag &compound) {
     else
       switchToState(ArmadilloState::Idle);
   }
+  if (auto st = entity_nbt::integerField(compound, "scute_time"))
+    scuteTime_ = static_cast<int>(*st);
+}
+
+// ===========================================================================
+// Panda
+// ===========================================================================
+
+namespace {
+
+std::string_view pandaGeneName(Panda::Gene gene) {
+  switch (gene) {
+  case Panda::Gene::Normal:
+    return "normal";
+  case Panda::Gene::Lazy:
+    return "lazy";
+  case Panda::Gene::Worried:
+    return "worried";
+  case Panda::Gene::Playful:
+    return "playful";
+  case Panda::Gene::Brown:
+    return "brown";
+  case Panda::Gene::Weak:
+    return "weak";
+  case Panda::Gene::Aggressive:
+    return "aggressive";
+  }
+  return "normal";
+}
+
+Panda::Gene pandaGeneFromName(std::string_view name) {
+  if (name == "lazy")
+    return Panda::Gene::Lazy;
+  if (name == "worried")
+    return Panda::Gene::Worried;
+  if (name == "playful")
+    return Panda::Gene::Playful;
+  if (name == "brown")
+    return Panda::Gene::Brown;
+  if (name == "weak")
+    return Panda::Gene::Weak;
+  if (name == "aggressive")
+    return Panda::Gene::Aggressive;
+  return Panda::Gene::Normal;
+}
+
+Panda::Gene randomPandaGene(Random &random) {
+  const int nextInt = random.nextInt(16);
+  if (nextInt == 0)
+    return Panda::Gene::Lazy;
+  if (nextInt == 1)
+    return Panda::Gene::Worried;
+  if (nextInt == 2)
+    return Panda::Gene::Playful;
+  if (nextInt == 4)
+    return Panda::Gene::Aggressive;
+  if (nextInt < 9)
+    return Panda::Gene::Weak;
+  return nextInt < 11 ? Panda::Gene::Brown : Panda::Gene::Normal;
+}
+
+} // namespace
+
+Panda::Panda(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataUnhappyCounterId, EntityDataSerializer::Int, 0);
+  entityData_.define(kDataSneezeCounterId, EntityDataSerializer::Int, 0);
+  entityData_.define(kDataMainGeneId, EntityDataSerializer::Byte,
+                     std::int8_t{0});
+  entityData_.define(kDataHiddenGeneId, EntityDataSerializer::Byte,
+                     std::int8_t{0});
+  entityData_.define(kDataFlagsId, EntityDataSerializer::Byte, std::int8_t{0});
+  entityData_.define(kDataEatCounterId, EntityDataSerializer::Int, 0);
+  setCanPickUpLoot(true);
+}
+
+Panda::Gene Panda::mainGene() const {
+  const int raw = entityData_.get<std::int8_t>(kDataMainGeneId);
+  return static_cast<Gene>(std::clamp(raw, 0, 6));
+}
+
+void Panda::setMainGene(Gene gene) {
+  entityData_.set(kDataMainGeneId, static_cast<std::int8_t>(gene));
+}
+
+Panda::Gene Panda::hiddenGene() const {
+  const int raw = entityData_.get<std::int8_t>(kDataHiddenGeneId);
+  return static_cast<Gene>(std::clamp(raw, 0, 6));
+}
+
+void Panda::setHiddenGene(Gene gene) {
+  entityData_.set(kDataHiddenGeneId, static_cast<std::int8_t>(gene));
+}
+
+Panda::Gene Panda::variant() const {
+  const Gene m = mainGene();
+  if (m == Gene::Brown || m == Gene::Weak) {
+    return m == hiddenGene() ? m : Gene::Normal;
+  }
+  return m;
+}
+
+int Panda::unhappyCounter() const {
+  return entityData_.get<int>(kDataUnhappyCounterId);
+}
+void Panda::setUnhappyCounter(int value) {
+  entityData_.set(kDataUnhappyCounterId, value);
+}
+int Panda::sneezeCounter() const {
+  return entityData_.get<int>(kDataSneezeCounterId);
+}
+void Panda::setSneezeCounter(int value) {
+  entityData_.set(kDataSneezeCounterId, value);
+}
+int Panda::eatCounter() const { return entityData_.get<int>(kDataEatCounterId); }
+void Panda::setEatCounter(int value) {
+  entityData_.set(kDataEatCounterId, value);
+}
+
+bool Panda::getPandaFlag(std::uint8_t flag) const {
+  return (static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataFlagsId)) &
+          flag) != 0;
+}
+
+void Panda::setPandaFlag(std::uint8_t flag, bool value) {
+  auto flags =
+      static_cast<std::uint8_t>(entityData_.get<std::int8_t>(kDataFlagsId));
+  flags = value ? static_cast<std::uint8_t>(flags | flag)
+                : static_cast<std::uint8_t>(flags & ~flag);
+  entityData_.set(kDataFlagsId, static_cast<std::int8_t>(flags));
+}
+
+bool Panda::isSneezing() const { return getPandaFlag(kFlagSneeze); }
+void Panda::sneeze(bool value) {
+  setPandaFlag(kFlagSneeze, value);
+  if (!value)
+    setSneezeCounter(0);
+}
+bool Panda::isRolling() const { return getPandaFlag(kFlagRoll); }
+void Panda::roll(bool value) { setPandaFlag(kFlagRoll, value); }
+bool Panda::isSitting() const { return getPandaFlag(kFlagSit); }
+void Panda::sit(bool value) { setPandaFlag(kFlagSit, value); }
+bool Panda::isOnBack() const { return getPandaFlag(kFlagOnBack); }
+void Panda::setOnBack(bool value) { setPandaFlag(kFlagOnBack, value); }
+
+void Panda::applyGeneAttributes() {
+  if (isWeak()) {
+    attributes().setBaseValue(AttributeId::MaxHealth, 10.0);
+    setHealth(std::min(health(), 10.0f));
+  }
+  if (isLazy()) {
+    attributes().setBaseValue(AttributeId::MovementSpeed, 0.07);
+  }
+}
+
+void Panda::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.2, true));
+  goalSelector().addGoal(
+      4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+}
+
+void Panda::aiStep(World &world) {
+  if (unhappyCounter() > 0)
+    setUnhappyCounter(unhappyCounter() - 1);
+  if (isSneezing()) {
+    const int next = sneezeCounter() + 1;
+    setSneezeCounter(next);
+    if (next >= 20) {
+      sneeze(false);
+      world.playSound("minecraft:entity.panda.sneeze", SoundSource::Neutral,
+                      position, 1.0f, 1.0f);
+      if (world.random.nextInt(700) == 0 && world.rules.mobDrops) {
+        world.spawnItemAt(position, "minecraft:slime_ball", 1);
+      }
+    }
+  }
+  if (isRolling()) {
+    ++rollCounter_;
+    if (rollCounter_ > 32) {
+      roll(false);
+      rollCounter_ = 0;
+    }
+  }
+  Animal::aiStep(world);
+}
+
+bool Panda::isFood(const ItemStack &stack) const {
+  return (!stack.empty() && stack.item() &&
+          stack.item()->hasTag("minecraft:panda_food")) ||
+         stack.is(Items::BAMBOO);
+}
+
+std::shared_ptr<AgeableMob>
+Panda::getBreedOffspring(World &world, const AgeableMob &partner) {
+  auto baby = std::make_shared<Panda>();
+  baby->setBaby(true);
+  if (const auto *other = dynamic_cast<const Panda *>(&partner)) {
+    auto pickFrom = [&](const Panda &p) {
+      return world.random.nextInt(2) == 0 ? p.mainGene() : p.hiddenGene();
+    };
+    if (world.random.nextInt(2) == 0) {
+      baby->setMainGene(pickFrom(*this));
+      baby->setHiddenGene(pickFrom(*other));
+    } else {
+      baby->setMainGene(pickFrom(*other));
+      baby->setHiddenGene(pickFrom(*this));
+    }
+    if (world.random.nextInt(32) == 0)
+      baby->setMainGene(randomPandaGene(world.random));
+    if (world.random.nextInt(32) == 0)
+      baby->setHiddenGene(randomPandaGene(world.random));
+  }
+  baby->applyGeneAttributes();
+  return baby;
+}
+
+SpawnGroupData Panda::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  setMainGene(randomPandaGene(world.random));
+  setHiddenGene(randomPandaGene(world.random));
+  applyGeneAttributes();
+  return Animal::finalizeSpawn(world, groupData, reason);
+}
+
+bool Panda::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "MainGene" || name == "HiddenGene" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+void Panda::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "MainGene",
+                     nbt_util::strTag(pandaGeneName(mainGene())));
+  entity_nbt::addTag(compound, "HiddenGene",
+                     nbt_util::strTag(pandaGeneName(hiddenGene())));
+}
+
+void Panda::readAdditionalSaveData(const nbt::Tag &compound) {
+  Animal::readAdditionalSaveData(compound);
+  if (const nbt::Tag *mg = entity_nbt::field(compound, "MainGene");
+      mg && mg->isString())
+    setMainGene(pandaGeneFromName(mg->asStringView()));
+  if (const nbt::Tag *hg = entity_nbt::field(compound, "HiddenGene");
+      hg && hg->isString())
+    setHiddenGene(pandaGeneFromName(hg->asStringView()));
+  applyGeneAttributes();
+}
+
+// ===========================================================================
+// PolarBear
+// ===========================================================================
+
+PolarBear::PolarBear(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataStandingId, EntityDataSerializer::Boolean, false);
+}
+
+bool PolarBear::isStanding() const {
+  return entityData_.get<bool>(kDataStandingId);
+}
+void PolarBear::setStanding(bool standing) {
+  entityData_.set(kDataStandingId, standing);
+}
+
+void PolarBear::startPersistentAngerTimer(World &world) {
+  anger_.startPersistentAngerTimer(world.random, 20 * 20, 39 * 20);
+}
+
+std::shared_ptr<AgeableMob> PolarBear::getBreedOffspring(World &,
+                                                         const AgeableMob &) {
+  auto baby = std::make_shared<PolarBear>();
+  baby->setBaby(true);
+  return baby;
+}
+
+bool PolarBear::hurtServer(World &world, const DamageSource &source,
+                           float amount) {
+  const bool ok = Animal::hurtServer(world, source, amount);
+  if (ok && !isDeadOrDying()) {
+    if (auto *attacker = dynamic_cast<LivingEntity *>(source.causingEntity)) {
+      anger_.persistentAngerTarget = attacker->uuid;
+      startPersistentAngerTimer(world);
+    }
+  }
+  return ok;
+}
+
+void PolarBear::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<MeleeAttackGoal>(*this, 1.25, true));
+  goalSelector().addGoal(2, std::make_unique<PanicGoal>(*this, 2.0));
+  goalSelector().addGoal(5, std::make_unique<RandomStrollGoal>(*this, 1.0));
+  goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+}
+
+void PolarBear::aiStep(World &world) {
+  Animal::aiStep(world);
+  anger_.updatePersistentAnger(*this, world, true);
+}
+
+bool PolarBear::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "AngerTime" || name == "AngryAt" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+void PolarBear::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  anger_.addPersistentAngerSaveData(compound);
+}
+
+void PolarBear::readAdditionalSaveData(const nbt::Tag &compound) {
+  Animal::readAdditionalSaveData(compound);
+  anger_.readPersistentAngerSaveData(nullptr, compound);
+}
+
+// ===========================================================================
+// Turtle
+// ===========================================================================
+
+Turtle::Turtle(std::string_view typeId) : Animal(typeId) {
+  entityData_.define(kDataHasEggId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataLayingEggId, EntityDataSerializer::Boolean, false);
+}
+
+bool Turtle::hasEgg() const { return entityData_.get<bool>(kDataHasEggId); }
+void Turtle::setHasEgg(bool hasEgg) { entityData_.set(kDataHasEggId, hasEgg); }
+bool Turtle::isLayingEgg() const {
+  return entityData_.get<bool>(kDataLayingEggId);
+}
+void Turtle::setLayingEgg(bool layingEgg) {
+  layEggCounter_ = layingEgg ? 1 : 0;
+  entityData_.set(kDataLayingEggId, layingEgg);
+}
+
+bool Turtle::isFood(const ItemStack &stack) const {
+  return (!stack.empty() && stack.item() &&
+          stack.item()->hasTag("minecraft:turtle_food")) ||
+         stack.is(Items::SEAGRASS);
+}
+
+std::shared_ptr<AgeableMob> Turtle::getBreedOffspring(World &,
+                                                      const AgeableMob &) {
+  auto baby = std::make_shared<Turtle>();
+  baby->setBaby(true);
+  return baby;
+}
+
+SpawnGroupData Turtle::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                     EntitySpawnReason reason) {
+  setHomePos(blockPosition());
+  wasBaby_ = isBaby();
+  return Animal::finalizeSpawn(world, groupData, reason);
+}
+
+void Turtle::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<PanicGoal>(*this, 1.2));
+  goalSelector().addGoal(1, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
+}
+
+void Turtle::aiStep(World &world) {
+  const bool prevBaby = wasBaby_;
+  Animal::aiStep(world);
+  if (prevBaby && !isBaby() && world.rules.mobDrops) {
+    world.spawnItemAt(position, "minecraft:turtle_scute", 1);
+  }
+  wasBaby_ = isBaby();
+
+  if (isAlive() && !isBaby() && hasEgg()) {
+    const Pos here = blockPosition();
+    const Pos below{here.x, here.y - 1, here.z};
+    if (isTurtleSandBlock(world, world.getBlock(below))) {
+      if (!isLayingEgg()) {
+        setLayingEgg(true);
+      } else {
+        ++layEggCounter_;
+        if (layEggCounter_ > 200) {
+          const int count = 1 + world.random.nextInt(4);
+          BlockState eggState = Blocks::TURTLE_EGG.defaultState();
+          eggState = eggState.with(PropertyKind::Eggs, count);
+          world.setBlock(here, eggState);
+          world.gameEvent(GameEventId::BlockPlace, here,
+                          GameEventContext::of(this));
+          setHasEgg(false);
+          setLayingEgg(false);
+          setInLoveTime(0);
+        }
+      }
+    }
+  }
+}
+
+bool Turtle::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "home_pos" || name == "has_egg" ||
+         Animal::isAllowedAdditionalSaveField(name);
+}
+
+void Turtle::addAdditionalSaveData(nbt::Tag &compound) const {
+  Animal::addAdditionalSaveData(compound);
+  entity_nbt::addTag(
+      compound, "home_pos",
+      nbt::Tag::makeIntArray(
+          std::vector<std::int32_t>{homePos_.x, homePos_.y, homePos_.z}));
+  entity_nbt::addTag(compound, "has_egg",
+                     nbt_util::byteTag(hasEgg() ? 1 : 0));
+}
+
+void Turtle::readAdditionalSaveData(const nbt::Tag &compound) {
+  if (const nbt::Tag *hp = entity_nbt::field(compound, "home_pos")) {
+    if (hp->isIntArray() && hp->asInts().size() == 3) {
+      setHomePos(Pos{hp->asInts()[0], hp->asInts()[1], hp->asInts()[2]});
+    } else if (hp->isCompound()) {
+      const int x = static_cast<int>(entity_nbt::integerField(*hp, "X").value_or(0));
+      const int y = static_cast<int>(entity_nbt::integerField(*hp, "Y").value_or(0));
+      const int z = static_cast<int>(entity_nbt::integerField(*hp, "Z").value_or(0));
+      setHomePos(Pos{x, y, z});
+    }
+  } else {
+    setHomePos(blockPosition());
+  }
+  Animal::readAdditionalSaveData(compound);
+  setHasEgg(entity_nbt::integerField(compound, "has_egg").value_or(0) != 0);
+  wasBaby_ = isBaby();
 }
 
 } // namespace tuff

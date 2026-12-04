@@ -2,6 +2,7 @@
 /// @file equine.hpp
 /// @brief 26.1 马科与骆驼坐骑实体：`AbstractHorse`、`AbstractChestedHorse`、`Mule`、`SkeletonHorse`、`CamelHusk`。
 
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "tuff/world/entity/mob.hpp"
 
 #include <array>
@@ -225,6 +226,233 @@ protected:
 
 private:
   int dashCooldown_ = 0;
+};
+
+/// 26.1 马实体（`minecraft:horse`），对应原版 `Horse.java`。
+/// 槽位 19 `DATA_ID_TYPE_VARIANT` 编码毛色（低 8 位）与花纹（高 8 位），`Variant` NBT 持久化；
+/// 支持与 `Horse` 繁殖及与 `Donkey` 杂交产生 `Mule`。
+class Horse final : public AbstractHorse {
+public:
+  enum class Variant : int {
+    White = 0,
+    Creamy = 1,
+    Chestnut = 2,
+    Brown = 3,
+    Black = 4,
+    Gray = 5,
+    DarkBrown = 6,
+  };
+  enum class Markings : int {
+    None = 0,
+    White = 1,
+    WhiteField = 2,
+    WhiteDots = 3,
+    BlackDots = 4,
+  };
+
+  static constexpr std::uint8_t kDataTypeVariantId = 19;
+
+  explicit Horse(std::string_view typeId = "minecraft:horse");
+  ~Horse() override = default;
+
+  int typeVariant() const;
+  void setTypeVariant(int value);
+  Variant variant() const {
+    return static_cast<Variant>((typeVariant() & 0xFF) % 7);
+  }
+  Markings markings() const {
+    return static_cast<Markings>(((typeVariant() >> 8) & 0xFF) % 5);
+  }
+  void setVariantAndMarkings(Variant v, Markings m) {
+    setTypeVariant((static_cast<int>(v) & 0xFF) |
+                   ((static_cast<int>(m) & 0xFF) << 8));
+  }
+
+  bool canMate(const Animal &partner) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+
+  using AbstractHorse::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+};
+
+/// 26.1 驴实体（`minecraft:donkey`），对应原版 `Donkey.java`。
+/// 可驮箱，支持与 `Donkey` 繁殖 `Donkey` 或与 `Horse` 杂交产生 `Mule`。
+class Donkey final : public AbstractChestedHorse {
+public:
+  explicit Donkey(std::string_view typeId = "minecraft:donkey");
+  ~Donkey() override = default;
+
+  bool canMate(const Animal &partner) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+};
+
+/// 26.1 骆驼实体（`minecraft:camel`），对应原版 `Camel.java`。
+/// 2 名乘客、坐卧姿态（`LAST_POSE_CHANGE_TICK` / `LastPoseTick`）、冲刺跳跃（`DASH`）与繁殖。
+class Camel final : public AbstractHorse {
+public:
+  static constexpr std::uint8_t kDataDashId = 19;
+  static constexpr std::uint8_t kDataLastPoseChangeTickId = 20;
+  static constexpr int kDashCooldownTicks = 55;
+  static constexpr float kChargeSpeedModifier = 4.0f;
+
+  explicit Camel(std::string_view typeId = "minecraft:camel");
+  ~Camel() override = default;
+
+  float chargeSpeedModifier() const noexcept { return kChargeSpeedModifier; }
+  bool isDashing() const;
+  void setDashing(bool dashing);
+  int dashCooldown() const noexcept { return dashCooldown_; }
+  std::int64_t lastPoseChangeTick() const;
+  void setLastPoseChangeTick(std::int64_t tick);
+  bool isCamelSitting() const { return lastPoseChangeTick() < 0; }
+  void sitDown(World &world);
+  void standUp(World &world);
+  void standUpInstantly(World &world);
+  void executeDashJump(float amount);
+
+  bool canAddPassenger(const Entity &passenger) const override;
+  bool isFood(const ItemStack &stack) const override;
+  bool canMate(const Animal &partner) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+  bool interact(World &world, ServerPlayer &player) override;
+  void actuallyHurt(World &world, const DamageSource &source,
+                    float damage) override;
+  void tick(World &world) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  int dashCooldown_ = 0;
+};
+
+/// 26.1 羊驼实体（`minecraft:llama`），对应原版 `Llama.java`。
+/// 支持槽位 20 `Strength`（1..5）与槽位 21 `Variant`（0..3）、吐口水远程攻击与商队链表。
+class Llama : public AbstractChestedHorse, public RangedAttackMob {
+public:
+  enum class Variant : int {
+    Creamy = 0,
+    White = 1,
+    Brown = 2,
+    Gray = 3,
+  };
+
+  static constexpr std::uint8_t kDataStrengthId = 20;
+  static constexpr std::uint8_t kDataVariantId = 21;
+  static constexpr int kMaxStrength = 5;
+
+  explicit Llama(std::string_view typeId = "minecraft:llama");
+  ~Llama() override = default;
+
+  virtual bool isTraderLlama() const { return false; }
+  int strength() const;
+  void setStrength(int strength);
+  Variant variant() const;
+  void setVariant(Variant variant);
+  bool didSpit() const noexcept { return didSpit_; }
+
+  void joinCaravan(const std::shared_ptr<Llama> &head);
+  void leaveCaravan();
+  bool hasCaravanTail() const noexcept { return !caravanTail_.expired(); }
+  bool inCaravan() const noexcept { return !caravanHead_.expired(); }
+  std::shared_ptr<Llama> caravanHead() const { return caravanHead_.lock(); }
+
+  void performRangedAttack(World &world, LivingEntity &target,
+                           float distanceFactor) override;
+  bool isFood(const ItemStack &stack) const override;
+  bool canMate(const Animal &partner) const override;
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override;
+
+  using AbstractChestedHorse::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
+
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  void registerGoals() override;
+  virtual std::shared_ptr<Llama> makeNewLlama();
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+  bool didSpit_ = false;
+  std::weak_ptr<Llama> caravanHead_;
+  std::weak_ptr<Llama> caravanTail_;
+};
+
+/// 26.1 行商羊驼实体（`minecraft:trader_llama`），对应原版 `TraderLlama.java`。
+/// 继承 `Llama`，额外持久化 `DespawnDelay`（默认 47999）并在无人乘骑/未驯服时计时消失。
+class TraderLlama final : public Llama {
+public:
+  static constexpr int kDefaultDespawnDelay = 47999;
+
+  explicit TraderLlama(std::string_view typeId = "minecraft:trader_llama");
+  ~TraderLlama() override = default;
+
+  bool isTraderLlama() const override { return true; }
+  int traderDespawnDelay() const noexcept { return despawnDelay_; }
+  void setTraderDespawnDelay(int delay) noexcept { despawnDelay_ = delay; }
+
+  void aiStep(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+protected:
+  std::shared_ptr<Llama> makeNewLlama() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  bool canDespawn() const;
+  int despawnDelay_ = kDefaultDespawnDelay;
+};
+
+/// 26.1 僵尸马实体（`minecraft:zombie_horse`），对应原版 `ZombieHorse.java`。
+/// 亡灵倒置药水、自然生成附带持铁矛僵尸骑手、`minecraft:zombie_horse_food` 喂食与驯服。
+class ZombieHorse final : public AbstractHorse {
+public:
+  explicit ZombieHorse(std::string_view typeId = "minecraft:zombie_horse");
+  ~ZombieHorse() override = default;
+
+  bool isInvertedHealAndHarm() const override { return true; }
+  bool canFallInLove() const noexcept override { return false; }
+  bool canMate(const Animal &partner) const override {
+    (void)partner;
+    return false;
+  }
+  std::shared_ptr<AgeableMob>
+  getBreedOffspring(World &world, const AgeableMob &partner) override {
+    (void)world;
+    (void)partner;
+    return nullptr;
+  }
+  bool removeWhenFarAway(double distSqr) const override {
+    (void)distSqr;
+    return true;
+  }
+  bool isMobControlled() const;
+  bool isFood(const ItemStack &stack) const override;
+  bool interact(World &world, ServerPlayer &player) override;
+
+  using AbstractHorse::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
 };
 
 } // namespace tuff

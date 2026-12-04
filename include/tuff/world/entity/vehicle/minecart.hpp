@@ -248,4 +248,48 @@ private:
   int lastActivated_ = 0;
 };
 
+/// 刷怪笼矿车（`minecraft:spawner_minecart`），对应原版 26.1 `MinecartSpawner.java` 与 `BaseSpawner.java`。
+class MinecartSpawnerEntity final : public Minecart {
+public:
+  static constexpr std::int16_t kDefaultSpawnDelay = 20;
+  static constexpr std::int16_t kDefaultMinSpawnDelay = 200;
+  static constexpr std::int16_t kDefaultMaxSpawnDelay = 800;
+  static constexpr std::int16_t kDefaultSpawnCount = 4;
+  static constexpr std::int16_t kDefaultMaxNearbyEntities = 6;
+  static constexpr std::int16_t kDefaultRequiredPlayerRange = 16;
+  static constexpr std::int16_t kDefaultSpawnRange = 4;
+
+  MinecartSpawnerEntity(World &world, Vec3 pos);
+
+  std::int16_t spawnDelay = kDefaultSpawnDelay;
+  std::int16_t minSpawnDelay = kDefaultMinSpawnDelay;
+  std::int16_t maxSpawnDelay = kDefaultMaxSpawnDelay;
+  std::int16_t spawnCount = kDefaultSpawnCount;
+  std::int16_t maxNearbyEntities = kDefaultMaxNearbyEntities;
+  std::int16_t requiredPlayerRange = kDefaultRequiredPlayerRange;
+  std::int16_t spawnRange = kDefaultSpawnRange;
+  std::optional<nbt::Tag> spawnData;
+  std::optional<nbt::Tag> spawnPotentials;
+
+  void setEntityId(std::string_view entityId);
+  std::string entityId() const;
+
+  void tick(World &world) override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
+                                     bool &unsupported,
+                                     std::string &error) override;
+
+protected:
+  BlockState defaultDisplayBlock() const override {
+    return defaultState("spawner");
+  }
+  std::string dropItemId() const override { return "minecraft:minecart"; }
+
+private:
+  void tickSpawner(World &world);
+  void resetDelay(World &world);
+};
+
 } // namespace tuff

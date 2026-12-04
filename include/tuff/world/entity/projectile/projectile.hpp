@@ -446,4 +446,58 @@ private:
   bool launchSoundPlayed_ = false;
 };
 
+/// 末影之眼实体（`minecraft:eye_of_ender`），对应原版 26.1 `EyeOfEnder.java`。
+/// 支持 `signalTo` 引导弧线飞行（80 刻后碎裂或掉落 `Item`）及 `Item` NBT 持久化。
+class EyeOfEnderEntity final : public Entity {
+public:
+  static constexpr std::uint8_t kDataItemStackId = 8;
+  static constexpr int kMaxLifeTicks = 80;
+
+  EyeOfEnderEntity();
+  EyeOfEnderEntity(World &world, double x, double y, double z);
+
+  bool canSerialize() const override { return true; }
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override {
+    (void)world;
+    (void)source;
+    (void)damage;
+    return false;
+  }
+
+  ItemStack item() const;
+  void setItem(const ItemStack &stack);
+  void signalTo(World &world, Vec3 target);
+
+  void setSurviveAfterDeath(bool value) noexcept { surviveAfterDeath_ = value; }
+  bool surviveAfterDeath() const noexcept { return surviveAfterDeath_; }
+  const std::optional<Vec3> &target() const noexcept { return target_; }
+  int life() const noexcept { return life_; }
+
+  void tick(World &world) override;
+  void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+
+private:
+  std::optional<Vec3> target_;
+  int life_ = 0;
+  bool surviveAfterDeath_ = true;
+};
+
+/// 羊驼唾沫弹射物（`minecraft:llama_spit`），对应原版 26.1 `LlamaSpit.java`。
+/// 命中生物造成 1.0 点间接伤害，遇水或非空气方块立即销毁。
+class LlamaSpitEntity final : public Projectile {
+public:
+  LlamaSpitEntity();
+  LlamaSpitEntity(World &world, const LivingEntity &owner);
+
+  bool canSerialize() const override { return true; }
+  void tick(World &world) override;
+
+protected:
+  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void onHitEntity(World &world, const EntityHitResult &hit) override;
+};
+
 } // namespace tuff

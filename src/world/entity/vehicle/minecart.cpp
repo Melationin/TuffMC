@@ -1,5 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
@@ -1220,6 +1222,294 @@ void MinecartCommandBlock::readAdditionalSaveData(const nbt::Tag &compound) {
 }
 
 bool MinecartCommandBlock::readAdditionalSaveDataChecked(
+    World &world, const nbt::Tag &compound, bool &unsupported,
+    std::string &error) {
+  if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,
+                                               error))
+    return false;
+  readAdditionalSaveData(compound);
+  return true;
+}
+
+namespace {
+
+const nbt::Tag *pickSpawnerPotential(World &world, const nbt::Tag &potentials) {
+  if (!potentials.isList() || potentials.asList().empty())
+    return nullptr;
+  const auto &entries = potentials.asList();
+  std::vector<int> weights;
+  weights.reserve(entries.size());
+  int totalWeight = 0;
+  for (const nbt::Tag &entry : entries) {
+    int weight = 1;
+    if (entry.isCompound()) {
+      if (const nbt::Tag *w = entry.get("weight"); w && w->isInteger())
+        weight = static_cast<int>(w->asNumber());
+    }
+    weights.push_back(std::max(weight, 0));
+    totalWeight += weights.back();
+  }
+  if (totalWeight <= 0)
+    return nullptr;
+  int roll = world.random.nextInt(totalWeight);
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (roll < weights[i]) {
+      const nbt::Tag &entry = entries[i];
+      if (entry.isCompound()) {
+        if (const nbt::Tag *data = entry.get("data"))
+          return data;
+      }
+      return &entry;
+    }
+    roll -= weights[i];
+  }
+  return nullptr;
+}
+
+std::string spawnerEntityIdOf(const std::optional<nbt::Tag> &spawnData) {
+  if (!spawnData || !spawnData->isCompound())
+    return {};
+  if (const nbt::Tag *entity = spawnData->get("entity");
+      entity && entity->isCompound()) {
+    if (const nbt::Tag *id = entity->get("id"); id && id->isString())
+      return std::string(id->asStringView());
+  }
+  return {};
+}
+
+} // namespace
+
+MinecartSpawnerEntity::MinecartSpawnerEntity(World &world, Vec3 pos)
+    : Minecart(world, pos, "minecraft:spawner_minecart") {}
+
+void MinecartSpawnerEntity::setEntityId(std::string_view entityId) {
+  if (!spawnData || !spawnData->isCompound())
+    spawnData = nbt::Tag::makeCompound();
+  nbt::Tag *entity = spawnData->get("entity");
+  if (!entity || !entity->isCompound()) {
+    spawnData->put("entity", nbt::Tag::makeCompound());
+    entity = spawnData->get("entity");
+  }
+  if (entity)
+    entity->put("id", nbt::Tag::makeString(std::string(entityId)));
+}
+
+std::string MinecartSpawnerEntity::entityId() const {
+  return spawnerEntityIdOf(spawnData);
+}
+
+void MinecartSpawnerEntity::resetDelay(World &world) {
+  if (maxSpawnDelay <= minSpawnDelay) {
+    spawnDelay = minSpawnDelay;
+  } else {
+    spawnDelay = static_cast<std::int16_t>(
+        minSpawnDelay + world.random.nextInt(maxSpawnDelay - minSpawnDelay));
+  }
+  if (spawnPotentials.has_value() && spawnPotentials->isList() &&
+      !spawnPotentials->asList().empty()) {
+    if (const nbt::Tag *picked =
+            pickSpawnerPotential(world, *spawnPotentials)) {
+      spawnData = *picked;
+    }
+  }
+}
+
+void MinecartSpawnerEntity::tick(World &world) {
+  Minecart::tick(world);
+  if (!isRemoved())
+    tickSpawner(world);
+}
+
+void MinecartSpawnerEntity::tickSpawner(World &world) {
+  const Vec3 center = position;
+  const double range = static_cast<double>(requiredPlayerRange);
+  bool nearPlayer = false;
+  for (Entity *player : world.players()) {
+    if (!player || !player->isAlive() || player->isSpectator())
+      continue;
+    if (player->distanceToSqr(center) <= range * range) {
+      nearPlayer = true;
+      break;
+    }
+  }
+  if (!nearPlayer || !world.rules.spawnerBlocksWork)
+    return;
+
+  if (spawnDelay == -1)
+    resetDelay(world);
+  if (spawnDelay > 0) {
+    --spawnDelay;
+    return;
+  }
+
+  if (!spawnData.has_value() && spawnPotentials.has_value() &&
+      spawnPotentials->isList() && !spawnPotentials->asList().empty()) {
+    if (const nbt::Tag *picked =
+            pickSpawnerPotential(world, *spawnPotentials)) {
+      spawnData = *picked;
+    }
+  }
+
+  bool didSpawn = false;
+  const Pos blockPos{static_cast<int>(std::floor(position.x)),
+                     static_cast<int>(std::floor(position.y)),
+                     static_cast<int>(std::floor(position.z))};
+  for (int count = 0; count < spawnCount; ++count) {
+    if (!spawnData)
+      break;
+    const std::string entId = spawnerEntityIdOf(spawnData);
+    if (entId.empty()) {
+      resetDelay(world);
+      return;
+    }
+    const double dx =
+        (world.random.nextDouble() - world.random.nextDouble()) *
+            static_cast<double>(spawnRange) +
+        0.5;
+    const double dy = static_cast<double>(world.random.nextInt(3) - 1);
+    const double dz =
+        (world.random.nextDouble() - world.random.nextDouble()) *
+            static_cast<double>(spawnRange) +
+        0.5;
+    const Vec3 spawnPos{std::floor(position.x) + dx,
+                        std::floor(position.y) + dy,
+                        std::floor(position.z) + dz};
+    const EntityType *et = entityType(entId);
+    if (et != nullptr) {
+      const Aabb testBox{spawnPos.x - et->width * 0.5, spawnPos.y,
+                         spawnPos.z - et->width * 0.5,
+                         spawnPos.x + et->width * 0.5,
+                         spawnPos.y + et->height,
+                         spawnPos.z + et->width * 0.5};
+      if (!world.noCollision(testBox))
+        continue;
+    }
+
+    std::shared_ptr<Entity> spawned;
+    bool hasNoConfig = true;
+    if (const nbt::Tag *rawEntity =
+            spawnData->isCompound() ? spawnData->get("entity") : nullptr;
+        rawEntity && rawEntity->isCompound()) {
+      hasNoConfig = rawEntity->asCompound().size() == 1 &&
+                    rawEntity->get("id") != nullptr &&
+                    rawEntity->get("id")->isString();
+      nbt::Tag entityTag = *rawEntity;
+      if (!entityTag.get("id"))
+        entityTag.put("id", nbt::Tag::makeString(entId));
+      nbt::Tag posList = nbt::Tag::makeList(6);
+      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.x));
+      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.y));
+      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.z));
+      entityTag.put("Pos", std::move(posList));
+      auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
+      if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity)
+        spawned = std::move(decoded.entity);
+    }
+    if (!spawned)
+      spawned = createEntityById(world, entId, spawnPos);
+    if (!spawned)
+      continue;
+
+    spawned->setPos(spawnPos);
+    spawned->oldPosition = spawnPos;
+    spawned->yaw = world.random.nextFloat() * 360.0f;
+    spawned->pitch = 0.0f;
+    spawned->setYHeadRot(spawned->yaw);
+
+    const Aabb nearbyBox{std::floor(position.x), std::floor(position.y),
+                         std::floor(position.z), std::floor(position.x) + 1.0,
+                         std::floor(position.y) + 1.0,
+                         std::floor(position.z) + 1.0};
+    const Aabb query = nearbyBox.inflate(static_cast<double>(spawnRange));
+    int nearBy = 0;
+    for (Entity *other : world.entitiesIn(query)) {
+      if (!other || other == spawned.get() || other->isSpectator() ||
+          other->isRemoved())
+        continue;
+      if (other->typeName() == spawned->typeName())
+        ++nearBy;
+    }
+    if (nearBy >= maxNearbyEntities) {
+      resetDelay(world);
+      return;
+    }
+
+    if (auto *mob = dynamic_cast<Mob *>(spawned.get())) {
+      if (!mob->checkSpawnObstruction(world))
+        continue;
+      if (hasNoConfig) {
+        mob->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Spawner);
+      }
+    }
+
+    if (!world.addEntity(spawned)) {
+      resetDelay(world);
+      return;
+    }
+    world.levelEvent(2004, blockPos, 0);
+    world.gameEvent(GameEventId::EntityPlace,
+                    Pos{static_cast<int>(std::floor(spawnPos.x)),
+                        static_cast<int>(std::floor(spawnPos.y)),
+                        static_cast<int>(std::floor(spawnPos.z))},
+                    GameEventContext::of(spawned.get()));
+    didSpawn = true;
+  }
+
+  if (didSpawn)
+    resetDelay(world);
+}
+
+void MinecartSpawnerEntity::addAdditionalSaveData(nbt::Tag &compound) const {
+  Minecart::addAdditionalSaveData(compound);
+  entity_nbt::addTag(compound, "Delay", nbt::Tag::makeShort(spawnDelay));
+  entity_nbt::addTag(compound, "MinSpawnDelay",
+                     nbt::Tag::makeShort(minSpawnDelay));
+  entity_nbt::addTag(compound, "MaxSpawnDelay",
+                     nbt::Tag::makeShort(maxSpawnDelay));
+  entity_nbt::addTag(compound, "SpawnCount", nbt::Tag::makeShort(spawnCount));
+  entity_nbt::addTag(compound, "MaxNearbyEntities",
+                     nbt::Tag::makeShort(maxNearbyEntities));
+  entity_nbt::addTag(compound, "RequiredPlayerRange",
+                     nbt::Tag::makeShort(requiredPlayerRange));
+  entity_nbt::addTag(compound, "SpawnRange", nbt::Tag::makeShort(spawnRange));
+  if (spawnData.has_value() && !spawnData->isEnd() &&
+      !(spawnData->isCompound() && spawnData->asCompound().empty())) {
+    entity_nbt::addTag(compound, "SpawnData", *spawnData);
+  }
+  if (spawnPotentials.has_value() && !spawnPotentials->isEnd() &&
+      !(spawnPotentials->isList() && spawnPotentials->asList().empty())) {
+    entity_nbt::addTag(compound, "SpawnPotentials", *spawnPotentials);
+  }
+}
+
+void MinecartSpawnerEntity::readAdditionalSaveData(const nbt::Tag &compound) {
+  Minecart::readAdditionalSaveData(compound);
+  using namespace entity_nbt;
+  auto readShort = [&compound](std::string_view key, std::int16_t fallback) {
+    if (auto v = integerField(compound, key))
+      return static_cast<std::int16_t>(*v);
+    return fallback;
+  };
+  spawnDelay = readShort("Delay", kDefaultSpawnDelay);
+  spawnData.reset();
+  if (const nbt::Tag *data = field(compound, "SpawnData");
+      data && !data->isEnd())
+    spawnData = *data;
+  spawnPotentials.reset();
+  if (const nbt::Tag *potentials = field(compound, "SpawnPotentials");
+      potentials && potentials->isList() && !potentials->asList().empty()) {
+    spawnPotentials = *potentials;
+  }
+  minSpawnDelay = readShort("MinSpawnDelay", kDefaultMinSpawnDelay);
+  maxSpawnDelay = readShort("MaxSpawnDelay", kDefaultMaxSpawnDelay);
+  spawnCount = readShort("SpawnCount", kDefaultSpawnCount);
+  maxNearbyEntities = readShort("MaxNearbyEntities", kDefaultMaxNearbyEntities);
+  requiredPlayerRange =
+      readShort("RequiredPlayerRange", kDefaultRequiredPlayerRange);
+  spawnRange = readShort("SpawnRange", kDefaultSpawnRange);
+}
+
+bool MinecartSpawnerEntity::readAdditionalSaveDataChecked(
     World &world, const nbt::Tag &compound, bool &unsupported,
     std::string &error) {
   if (!Minecart::readAdditionalSaveDataChecked(world, compound, unsupported,

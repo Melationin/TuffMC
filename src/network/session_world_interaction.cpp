@@ -660,6 +660,11 @@ void Session::playerAction(Reader &in) {
       world_->broadcastEntityEventToTrackingOnly(*playerEntity_,
                                                  EntityEvent::SwapHands);
     }
+  } else if (action == 7) {
+    // Protocol 775 ServerboundPlayerActionPacket.Action.STAB (26.1 spear piercing attack).
+    if (playerEntity_ && !playerEntity_->spectator) {
+      playerEntity_->performPiercingAttack(*world_, EquipmentSlot::MainHand);
+    }
   } else if (action == 3 || action == 4) {
     if (activeUse_ && activeUse_->handSlot == selectedSlot_)
       cancelActiveUse();
@@ -778,6 +783,13 @@ void Session::useItemOn(Reader &in) {
       } else if (s.is(Blocks::LECTERN)) {
         self->openLecternScreen(p);
       } else {
+        if (auto cont = self->world_->containerEntity(p);
+            cont && !cont->canUnlock(self->inventory_[self->selectedSlot_],
+                                     self->playerEntity_ &&
+                                         self->playerEntity_->spectator)) {
+          self->sendSystemChat("Container is locked!");
+          return;
+        }
         self->closeEnderOrLecternContainer(false);
         self->openContainerScreen(p, s);
       }

@@ -863,7 +863,7 @@ void difficultyGameRuleGameModeSummonCommands() {
           "summon spectral_arrow via centralized factory");
   require(dispatcher.run("summon minecraft:player 9 64 9", adminSrc, ctx) == 0,
           "summon player rejected");
-  require(dispatcher.run("summon minecraft:marker 9 64 9", adminSrc, ctx) == 0,
+  require(dispatcher.run("summon minecraft:unknown_entity 9 64 9", adminSrc, ctx) == 0,
           "summon unmodeled entity rejected");
   require(world.entities.size() == 5, "all valid summoned entities added");
 }
