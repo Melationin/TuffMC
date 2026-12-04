@@ -1451,7 +1451,7 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
         const Pos p{center.x + dx, center.y + dy, center.z + dz};
         if (!world.isLoaded(p))
           continue;
-        if (isPiglinRepellent(world.getBlock(p))) {
+        if (isPiglinRepellent(world, world.getBlock(p))) {
           const double dSqr = static_cast<double>(dx * dx + dy * dy + dz * dz);
           if (dSqr < bestRepDistSqr) {
             bestRepDistSqr = dSqr;

@@ -65,6 +65,14 @@ const DimensionTypeSpec &overworldDimensionType() {
       .bedWorks = true,
       // DimensionTypes.OVERWORLD: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
+      .bedRule = BedRuleSpec::canSleepWhenDark(),
+      .respawnAnchorWorks = false,
+      .canStartRaid = true,
+      .skyLightFactor = 1.0f,
+      .increasedFireBurnout = false,
+      .snowGolemMelts = false,
+      .piglinsZombify = true,
+      .eyeblossomOpen = std::nullopt,
   };
   return spec;
 }
@@ -93,6 +101,14 @@ const DimensionTypeSpec &overworldCavesDimensionType() {
       .bedWorks = true,
       // DimensionTypes.OVERWORLD_CAVES: new MonsterSettings(UniformInt.of(0, 7), 0)
       .monsterSettings = {MonsterSpawnLightTest::uniformBetween(0, 7), 0},
+      .bedRule = BedRuleSpec::canSleepWhenDark(),
+      .respawnAnchorWorks = false,
+      .canStartRaid = true,
+      .skyLightFactor = 1.0f,
+      .increasedFireBurnout = false,
+      .snowGolemMelts = false,
+      .piglinsZombify = true,
+      .eyeblossomOpen = std::nullopt,
   };
   return spec;
 }
@@ -121,6 +137,14 @@ const DimensionTypeSpec &netherDimensionType() {
       .bedWorks = false,
       // DimensionTypes.THE_NETHER: new MonsterSettings(ConstantInt.of(7), 15)
       .monsterSettings = {MonsterSpawnLightTest::constant(7), 15},
+      .bedRule = BedRuleSpec::explodeRule(),
+      .respawnAnchorWorks = true,
+      .canStartRaid = false,
+      .skyLightFactor = 0.0f,
+      .increasedFireBurnout = false,
+      .snowGolemMelts = true,
+      .piglinsZombify = false,
+      .eyeblossomOpen = std::nullopt,
   };
   return spec;
 }
@@ -149,9 +173,78 @@ const DimensionTypeSpec &endDimensionType() {
       .bedWorks = false,
       // DimensionTypes.THE_END: new MonsterSettings(ConstantInt.of(15), 0)
       .monsterSettings = {MonsterSpawnLightTest::constant(15), 0},
+      .bedRule = BedRuleSpec::explodeRule(),
+      .respawnAnchorWorks = false,
+      .canStartRaid = true,
+      .skyLightFactor = 0.0f,
+      .increasedFireBurnout = false,
+      .snowGolemMelts = false,
+      .piglinsZombify = true,
+      .eyeblossomOpen = std::nullopt,
   };
   return spec;
 }
+
+namespace EnvironmentAttributes {
+
+bool increasedFireBurnout(const DimensionTypeSpec &dim,
+                          std::string_view biomeId) noexcept {
+  if (dim.increasedFireBurnout)
+    return true;
+  // Java 26.1 OverworldBiomes.java: jungle, bamboo_jungle, mushroom_fields,
+  // swamp, mangrove_swamp, frozen_peaks, jagged_peaks, snowy_slopes.
+  return biomeId == "minecraft:bamboo_jungle" ||
+         biomeId == "minecraft:frozen_peaks" ||
+         biomeId == "minecraft:jagged_peaks" ||
+         biomeId == "minecraft:jungle" ||
+         biomeId == "minecraft:mangrove_swamp" ||
+         biomeId == "minecraft:mushroom_fields" ||
+         biomeId == "minecraft:snowy_slopes" ||
+         biomeId == "minecraft:swamp";
+}
+
+bool snowGolemMelts(const DimensionTypeSpec &dim,
+                    std::string_view biomeId) noexcept {
+  if (dim.snowGolemMelts)
+    return true;
+  // Java 26.1 OverworldBiomes.java: desert, savanna*, badlands*.
+  return biomeId == "minecraft:desert" || biomeId == "minecraft:savanna" ||
+         biomeId == "minecraft:savanna_plateau" ||
+         biomeId == "minecraft:windswept_savanna" ||
+         biomeId == "minecraft:badlands" ||
+         biomeId == "minecraft:eroded_badlands" ||
+         biomeId == "minecraft:wooded_badlands";
+}
+
+std::optional<bool> eyeblossomOpen(const DimensionTypeSpec &dim,
+                                   std::int64_t dayTime) noexcept {
+  if (dim.eyeblossomOpen.has_value())
+    return dim.eyeblossomOpen;
+  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
+    return std::nullopt;
+  constexpr std::int64_t kPeriod = 24000;
+  constexpr std::int64_t kOpenStart = 12600;
+  constexpr std::int64_t kOpenEnd = 23401;
+  std::int64_t ticks = dayTime % kPeriod;
+  if (ticks < 0)
+    ticks += kPeriod;
+  return ticks >= kOpenStart && ticks < kOpenEnd;
+}
+
+float turtleEggHatchChance(const DimensionTypeSpec &dim,
+                           std::int64_t dayTime) noexcept {
+  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
+    return 0.002f;
+  constexpr std::int64_t kPeriod = 24000;
+  constexpr std::int64_t kBoostStart = 21062;
+  constexpr std::int64_t kBoostEnd = 21905;
+  std::int64_t ticks = dayTime % kPeriod;
+  if (ticks < 0)
+    ticks += kPeriod;
+  return (ticks >= kBoostStart && ticks < kBoostEnd) ? 1.0f : 0.002f;
+}
+
+} // namespace EnvironmentAttributes
 
 std::optional<DimensionTypeSpec> findBuiltinDimensionType(std::string_view id) {
   std::string normalized;

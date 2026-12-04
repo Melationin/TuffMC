@@ -325,7 +325,9 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
       resolveWorldgenRegistries(world, gen);
 
   if (isTag) {
-    if (!regs || !regs->findBiomeTag(query.substr(1))) {
+    const bool hasInWorld = world.tagBundle().biomes.hasTag(query);
+    const bool hasInRegs = regs != nullptr && regs->findBiomeTag(query.substr(1));
+    if (!hasInWorld && !hasInRegs) {
       src.failure("commands.locate.biome.not_found", {query});
       return 0;
     }
@@ -337,8 +339,11 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
   }
 
   auto matchesBiome = [&](std::string_view candidate) -> bool {
-    if (isTag)
+    if (isTag) {
+      if (const auto res = world.hasBiomeTag(candidate, query))
+        return *res;
       return regs != nullptr && regs->biomeMatches(candidate, query);
+    }
     return candidate == query;
   };
 
@@ -357,7 +362,7 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
         nbg->randomStateForSeed(resolveWorldSeed(ctx, world)).sampler();
     const int sampleRadius = kMaxBiomeSearchRadius / kBiomeSampleHorizontal;
     const auto sampleYs =
-        outFromOriginY(origin.y, world.minY() + 1, world.maxY() + 1,
+        outFromOriginY(origin.y, world.minY() + 1, world.maxY(),
                        kBiomeSampleVertical);
 
     auto testColumn = [&](int dx, int dz) -> std::optional<std::pair<Pos, std::string>> {
@@ -472,61 +477,6 @@ std::string normalizeWorldgenResourceId(std::string_view id) {
   return std::string(id);
 }
 
-std::vector<std::string> fallbackStructureTagEntries(std::string_view tag) {
-  if (tag == "minecraft:village") {
-    return {"minecraft:village_plains", "minecraft:village_desert",
-            "minecraft:village_savanna", "minecraft:village_snowy",
-            "minecraft:village_taiga"};
-  }
-  if (tag == "minecraft:eye_of_ender_located")
-    return {"minecraft:stronghold"};
-  if (tag == "minecraft:mineshaft")
-    return {"minecraft:mineshaft", "minecraft:mineshaft_mesa"};
-  if (tag == "minecraft:ocean_ruin")
-    return {"minecraft:ocean_ruin_cold", "minecraft:ocean_ruin_warm"};
-  if (tag == "minecraft:shipwreck")
-    return {"minecraft:shipwreck", "minecraft:shipwreck_beached"};
-  if (tag == "minecraft:ruined_portal") {
-    return {"minecraft:ruined_portal",       "minecraft:ruined_portal_desert",
-            "minecraft:ruined_portal_jungle",
-            "minecraft:ruined_portal_mountain",
-            "minecraft:ruined_portal_nether",
-            "minecraft:ruined_portal_ocean",
-            "minecraft:ruined_portal_swamp"};
-  }
-  if (tag == "minecraft:dolphin_located") {
-    return {"minecraft:ocean_ruin_cold", "minecraft:ocean_ruin_warm",
-            "minecraft:shipwreck", "minecraft:shipwreck_beached"};
-  }
-  if (tag == "minecraft:on_ocean_explorer_maps")
-    return {"minecraft:monument"};
-  if (tag == "minecraft:on_woodland_explorer_maps")
-    return {"minecraft:mansion"};
-  if (tag == "minecraft:on_treasure_maps")
-    return {"minecraft:buried_treasure"};
-  if (tag == "minecraft:on_trial_chambers_maps")
-    return {"minecraft:trial_chambers"};
-  if (tag == "minecraft:on_plains_village_maps")
-    return {"minecraft:village_plains"};
-  if (tag == "minecraft:on_desert_village_maps")
-    return {"minecraft:village_desert"};
-  if (tag == "minecraft:on_savanna_village_maps")
-    return {"minecraft:village_savanna"};
-  if (tag == "minecraft:on_snowy_village_maps")
-    return {"minecraft:village_snowy"};
-  if (tag == "minecraft:on_taiga_village_maps")
-    return {"minecraft:village_taiga"};
-  if (tag == "minecraft:on_jungle_explorer_maps")
-    return {"minecraft:jungle_pyramid"};
-  if (tag == "minecraft:on_swamp_explorer_maps")
-    return {"minecraft:swamp_hut"};
-  if (tag == "minecraft:cats_spawn_in" ||
-      tag == "minecraft:cats_spawn_as_black") {
-    return {"minecraft:swamp_hut"};
-  }
-  return {};
-}
-
 std::optional<std::vector<std::string>>
 loadStructureTagFileEntries(const std::filesystem::path &path) {
   std::error_code ec;
@@ -607,28 +557,32 @@ findStructureTagJsonRawEntries(std::string_view normalizedTag) {
   return std::nullopt;
 }
 
-void expandStructureTagRecursive(std::string_view normalizedTag,
+void expandStructureTagRecursive(const World &world,
+                                 std::string_view normalizedTag,
                                  std::vector<std::string> &visiting,
                                  std::vector<std::string> &out) {
   if (std::find(visiting.begin(), visiting.end(), normalizedTag) !=
       visiting.end()) {
     return;
   }
-  visiting.push_back(std::string(normalizedTag));
-
-  std::vector<std::string> raw;
-  if (auto jsonEntries = findStructureTagJsonRawEntries(normalizedTag)) {
-    raw = std::move(*jsonEntries);
-  } else {
-    raw = fallbackStructureTagEntries(normalizedTag);
+  if (world.tagBundle().structures.hasTag(normalizedTag)) {
+    for (std::string_view id :
+         world.tagBundle().structures.members(normalizedTag)) {
+      if (std::find(out.begin(), out.end(), id) == out.end())
+        out.emplace_back(id);
+    }
+    return;
   }
-
-  for (const std::string &entry : raw) {
+  auto raw = findStructureTagJsonRawEntries(normalizedTag);
+  if (!raw)
+    return;
+  visiting.push_back(std::string(normalizedTag));
+  for (const std::string &entry : *raw) {
     if (entry.empty())
       continue;
     if (entry.front() == '#') {
       const std::string nested = normalizeWorldgenResourceId(entry.substr(1));
-      expandStructureTagRecursive(nested, visiting, out);
+      expandStructureTagRecursive(world, nested, visiting, out);
     } else {
       const std::string id = normalizeWorldgenResourceId(entry);
       if (std::find(out.begin(), out.end(), id) == out.end())
@@ -638,16 +592,25 @@ void expandStructureTagRecursive(std::string_view normalizedTag,
   visiting.pop_back();
 }
 
-std::vector<std::string> expandStructureTagOrId(std::string_view query) {
+std::vector<std::string> expandStructureTagOrId(const World &world,
+                                                std::string_view query) {
   if (query.empty())
     return {};
   if (query.front() != '#')
-    return {std::string(query)};
+    return {normalizeWorldgenResourceId(query)};
+  if (world.tagBundle().structures.hasTag(query)) {
+    const auto members = world.tagBundle().structures.members(query);
+    std::vector<std::string> out;
+    out.reserve(members.size());
+    for (std::string_view id : members)
+      out.emplace_back(id);
+    return out;
+  }
   const std::string normalizedTag =
       normalizeWorldgenResourceId(query.substr(1));
   std::vector<std::string> visiting;
   std::vector<std::string> out;
-  expandStructureTagRecursive(normalizedTag, visiting, out);
+  expandStructureTagRecursive(world, normalizedTag, visiting, out);
   return out;
 }
 
@@ -719,7 +682,7 @@ int executeLocateStructure(const Context &ctx, Source &src, World &world,
   const worldgen::WorldgenRegistries *regs =
       resolveWorldgenRegistries(world, gen);
 
-  const std::vector<std::string> expanded = expandStructureTagOrId(query);
+  const std::vector<std::string> expanded = expandStructureTagOrId(world, query);
   std::set<std::string, std::less<>> wanted;
   for (const std::string &id : expanded) {
     if (!regs || regs->findStructure(id) != nullptr)

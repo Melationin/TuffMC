@@ -5,6 +5,7 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/item.hpp"
@@ -377,22 +378,9 @@ ceilingHangingSignGetStateForPlacement(World &world, const Block &block,
 // ---------------------------------------------------------------------------
 // Copper Golem Statues (8 blocks: 4 weathering + 4 waxed)
 // ---------------------------------------------------------------------------
-bool isWaxedCopperGolemStatue(const Block &block) noexcept {
-  return &block == &Blocks::WAXED_COPPER_GOLEM_STATUE ||
-         &block == &Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE ||
-         &block == &Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE ||
-         &block == &Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE;
-}
-
-bool isUnwaxedCopperGolemStatue(const Block &block) noexcept {
-  return &block == &Blocks::COPPER_GOLEM_STATUE ||
-         &block == &Blocks::EXPOSED_COPPER_GOLEM_STATUE ||
-         &block == &Blocks::WEATHERED_COPPER_GOLEM_STATUE ||
-         &block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE;
-}
-
 bool isCopperGolemStatue(const Block &block) noexcept {
-  return isUnwaxedCopperGolemStatue(block) || isWaxedCopperGolemStatue(block);
+  return vanillaBlockTagContainsName(BlockTag::CopperGolemStatues,
+                                     block.name());
 }
 
 std::optional<BlockState>
@@ -460,7 +448,7 @@ bool copperGolemStatueUseItemOn(World &world, Pos pos, const BlockState &state,
     }
     return false;
   }
-  if (!isWaxedCopperGolemStatue(state.block()) &&
+  if (!isWaxedCopper(state.block()) &&
       held->id() == "minecraft:honeycomb") {
     return false;
   }
@@ -473,7 +461,7 @@ bool copperGolemStatueUseWithoutItem(World &world, Pos pos,
   if (ctx.heldItem && !ctx.heldItem->empty()) {
     if (isAxeStack(ctx.heldItem))
       return false;
-    if (!isWaxedCopperGolemStatue(state.block()) &&
+    if (!isWaxedCopper(state.block()) &&
         ctx.heldItem->id() == "minecraft:honeycomb") {
       return false;
     }
@@ -485,7 +473,7 @@ bool copperGolemStatueUseWithoutItem(World &world, Pos pos,
 // Lightning Rods (8 blocks: 4 weathering + 4 waxed)
 // ---------------------------------------------------------------------------
 bool isLightningRod(const Block &block) noexcept {
-  return block.shortName().ends_with("lightning_rod");
+  return vanillaBlockTagContainsName(BlockTag::LightningRods, block.name());
 }
 
 std::optional<BlockState>
@@ -525,14 +513,14 @@ namespace detail {
 
 void bindSignAndCopperBehaviours(Block &block, BlockBehaviours &b) {
   if (block.isSign()) {
-    const std::string_view n = block.shortName();
-    if (n.ends_with("_wall_hanging_sign")) {
+    const std::string_view n = block.name();
+    if (vanillaBlockTagContainsName(BlockTag::WallHangingSigns, n)) {
       b.updateShape = &wallHangingSignUpdateShape;
-    } else if (n.ends_with("_hanging_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::CeilingHangingSigns, n)) {
       b.updateShape = &ceilingHangingSignUpdateShape;
-    } else if (n.ends_with("_wall_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::WallSigns, n)) {
       b.updateShape = &wallSignUpdateShape;
-    } else if (n.ends_with("_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::StandingSigns, n)) {
       b.updateShape = &standingSignUpdateShape;
     }
     return;
@@ -552,22 +540,22 @@ void bindSignAndCopperBehaviours(Block &block, BlockBehaviours &b) {
 
 void bindSignAndCopperRandomTick(Block &, BlockBehaviours &) {
   // 铜傀儡雕像与避雷针的 `WeatheringCopper` 随机刻已由
-  // `dripstone_and_crystal_blocks.cpp` 的 `kCopperStages` 统一绑定。
+  // `dripstone_and_crystal_blocks.cpp` 的 `copperFamilyEntries()` 统一绑定。
 }
 
 void bindSignAndCopperInteractions(Block &block,
                                    BlockInteractionBehaviours &i) {
   if (block.isSign()) {
-    const std::string_view n = block.shortName();
-    if (n.ends_with("_wall_hanging_sign")) {
+    const std::string_view n = block.name();
+    if (vanillaBlockTagContainsName(BlockTag::WallHangingSigns, n)) {
       i.getStateForPlacement = &wallHangingSignGetStateForPlacement;
-    } else if (n.ends_with("_hanging_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::CeilingHangingSigns, n)) {
       i.getStateForPlacement = &ceilingHangingSignGetStateForPlacement;
       i.canSurvive = &ceilingHangingSignCanSurvive;
-    } else if (n.ends_with("_wall_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::WallSigns, n)) {
       i.getStateForPlacement = &wallSignGetStateForPlacement;
       i.canSurvive = &wallSignCanSurvive;
-    } else if (n.ends_with("_sign")) {
+    } else if (vanillaBlockTagContainsName(BlockTag::StandingSigns, n)) {
       i.getStateForPlacement = &standingSignGetStateForPlacement;
       i.canSurvive = &standingSignCanSurvive;
     }

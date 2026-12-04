@@ -289,8 +289,7 @@ bool placeSeagrass(const ConfiguredFeature &cf, WorldGenRegion &region,
     const BlockState below = getBlock(region, posBelow(grassPos));
     const bool canSurvive =
         isFullFaceSturdy(below, Direction::Up) &&
-        !blockHasTag(below, "minecraft:cannot_support_seagrass")
-             .value_or(false) &&
+        !region.hasTag(below, BlockTag::CannotSupportSeagrass) &&
         isWaterSource(region, grassPos);
     if (canSurvive) {
       if (isTall) {
@@ -330,7 +329,7 @@ bool placeBamboo(const ConfiguredFeature &cf, WorldGenRegion &region,
   Pos bambooPos = origin;
   if (getBlock(region, bambooPos).isAir()) {
     const BlockState below = getBlock(region, posBelow(bambooPos));
-    if (blockHasTag(below, "minecraft:supports_bamboo").value_or(false)) {
+    if (region.hasTag(below, BlockTag::SupportsBamboo)) {
       const int height = rng.nextInt(12) + 5;
       if (rng.nextFloat() < cf.probability) {
         const int r = rng.nextInt(4) + 1;
@@ -343,9 +342,8 @@ bool placeBamboo(const ConfiguredFeature &cf, WorldGenRegion &region,
                   regionGetHeight(region, HeightmapType::WorldSurface, xx, zz) -
                   1;
               const Pos podzolPos{xx, py, zz};
-              if (blockHasTag(getBlock(region, podzolPos),
-                              "minecraft:beneath_bamboo_podzol_replaceable")
-                      .value_or(false)) {
+              if (region.hasTag(getBlock(region, podzolPos),
+                                BlockTag::BeneathBambooPodzolReplaceable)) {
                 setBlock(region, podzolPos, Blocks::PODZOL.defaultState(), 2);
               }
             }
@@ -706,8 +704,7 @@ BlockState chorusStateWithConnections(const WorldGenRegion &region, Pos pos) {
     return s.is(Blocks::CHORUS_PLANT) || s.is(Blocks::CHORUS_FLOWER);
   };
   const bool downConn =
-      isConn(down) ||
-      blockHasTag(down, "minecraft:supports_chorus_plant").value_or(false);
+      isConn(down) || region.hasTag(down, BlockTag::SupportsChorusPlant);
   return Blocks::CHORUS_PLANT.defaultState()
       .with("down", downConn ? "true" : "false")
       .with("up", isConn(up) ? "true" : "false")
@@ -774,9 +771,8 @@ void chorusGrowTreeRecursive(WorldGenRegion &region, Pos current,
 
 bool placeChorusPlant(WorldGenRegion &region, RandomSource &rng, Pos origin) {
   if (getBlock(region, origin).isAir() &&
-      blockHasTag(getBlock(region, posBelow(origin)),
-                  "minecraft:supports_chorus_plant")
-          .value_or(false)) {
+      region.hasTag(getBlock(region, posBelow(origin)),
+                    BlockTag::SupportsChorusPlant)) {
     setBlock(region, origin, chorusStateWithConnections(region, origin), 2);
     chorusGrowTreeRecursive(region, origin, rng, origin, 8, 0);
     return true;
@@ -959,14 +955,13 @@ bool isEmptyOrWaterOrLavaState(const BlockState &s) noexcept {
   return s.isAir() || s.is(Blocks::WATER) || s.is(Blocks::LAVA);
 }
 
-bool isDripstoneBase(const BlockState &s) {
+bool isDripstoneBase(const WorldGenRegion &region, const BlockState &s) {
   return s.is(Blocks::DRIPSTONE_BLOCK) ||
-         blockHasTag(s, "minecraft:dripstone_replaceable_blocks")
-             .value_or(false);
+         region.hasTag(s, BlockTag::DripstoneReplaceableBlocks);
 }
 
-bool isDripstoneBaseOrLava(const BlockState &s) {
-  return isDripstoneBase(s) || s.is(Blocks::LAVA);
+bool isDripstoneBaseOrLava(const WorldGenRegion &region, const BlockState &s) {
+  return isDripstoneBase(region, s) || s.is(Blocks::LAVA);
 }
 
 double getDripstoneHeight(double xzDistanceFromCenter, double dripstoneRadius,
@@ -1009,7 +1004,8 @@ BlockState createPointedDripstone(Direction direction,
 
 void growPointedDripstone(WorldGenRegion &region, Pos startPos,
                           Direction tipDirection, int height, bool mergedTip) {
-  if (!isDripstoneBase(getBlock(region, startPos.relative(opposite(tipDirection)))))
+  if (!isDripstoneBase(
+          region, getBlock(region, startPos.relative(opposite(tipDirection)))))
     return;
 
   Pos pos = startPos;
@@ -1036,8 +1032,7 @@ void growPointedDripstone(WorldGenRegion &region, Pos startPos,
 
 bool placeDripstoneBlockIfPossible(WorldGenRegion &region, Pos pos) {
   const BlockState s = getBlock(region, pos);
-  if (blockHasTag(s, "minecraft:dripstone_replaceable_blocks")
-          .value_or(false)) {
+  if (region.hasTag(s, BlockTag::DripstoneReplaceableBlocks)) {
     setBlock(region, pos, Blocks::DRIPSTONE_BLOCK.defaultState(), 2);
     return true;
   }
@@ -1074,7 +1069,7 @@ bool placeDripstoneCluster(const ConfiguredFeature &cf,
 
   auto canBeAdjToWater = [&](Pos p) {
     const BlockState s = getBlock(region, p);
-    return blockHasTag(s, "minecraft:base_stone_overworld").value_or(false) ||
+    return region.hasTag(s, BlockTag::BaseStoneOverworld) ||
            getFluid(region, p).is(Fluids::water());
   };
 
@@ -1214,9 +1209,12 @@ bool placeLargeDripstone(const ConfiguredFeature &cf, WorldGenRegion &region,
   if (!dripstone_utils::isEmptyOrWaterState(getBlock(region, origin)))
     return false;
   const auto &cfg = cf.largeDripstone;
-  auto col = scanColumn(region, origin, cfg.floorToCeilingSearchRange,
-                        dripstone_utils::isEmptyOrWaterState,
-                        dripstone_utils::isDripstoneBaseOrLava);
+  auto col = scanColumn(
+      region, origin, cfg.floorToCeilingSearchRange,
+      dripstone_utils::isEmptyOrWaterState,
+      [&](const BlockState &s) {
+        return dripstone_utils::isDripstoneBaseOrLava(region, s);
+      });
   if (!col || !col->floor || !col->ceiling)
     return false;
   const int colHeight = *col->ceiling - *col->floor - 1;
@@ -1330,9 +1328,8 @@ bool placeLargeDripstone(const ConfiguredFeature &cf, WorldGenRegion &region,
             hasBeenOutOfStone = true;
             setBlock(region, adj, Blocks::DRIPSTONE_BLOCK.defaultState(), 2);
           } else if (hasBeenOutOfStone &&
-                     blockHasTag(getBlock(region, adj),
-                                 "minecraft:base_stone_overworld")
-                         .value_or(false)) {
+                     region.hasTag(getBlock(region, adj),
+                                   BlockTag::BaseStoneOverworld)) {
             break;
           }
           p.y += (d.pointingUp ? 1 : -1);
@@ -1548,7 +1545,7 @@ bool placeGeode(const ConfiguredFeature &cf, WorldGenRegion &region,
     const Pos pos{origin.x + x, origin.y + y, origin.z + z};
     const BlockState state = getBlock(region, pos);
     if (state.isAir() ||
-        blockHasTag(state, cfg.invalidBlocksTag).value_or(false)) {
+        region.hasBlockTag(state, cfg.invalidBlocksTag).value_or(false)) {
       if (++numInvalidPoints > cfg.invalidBlocksThreshold)
         return false;
     }
@@ -1582,7 +1579,7 @@ bool placeGeode(const ConfiguredFeature &cf, WorldGenRegion &region,
   }
 
   auto safeSetGeode = [&](Pos p, const BlockState &state) {
-    if (!blockHasTag(getBlock(region, p), cfg.cannotReplaceTag)
+    if (!region.hasBlockTag(getBlock(region, p), cfg.cannotReplaceTag)
              .value_or(false)) {
       setBlock(region, p, state, 2);
     }
@@ -1935,8 +1932,7 @@ bool placeKelp(WorldGenRegion &region, RandomSource &rng, Pos origin) {
 
     auto canSurviveKelp = [&](Pos p) {
       const BlockState below = getBlock(region, posBelow(p));
-      return !blockHasTag(below, "minecraft:cannot_support_kelp")
-                  .value_or(false) &&
+      return !region.hasTag(below, BlockTag::CannotSupportKelp) &&
              (below.is(Blocks::KELP) || below.is(Blocks::KELP_PLANT) ||
               isFullFaceSturdy(below, Direction::Up));
     };
@@ -2049,8 +2045,7 @@ bool placeMonsterRoom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
 
   const BlockState caveAir = Blocks::CAVE_AIR.defaultState();
   auto safeSetMonsterRoom = [&](Pos p, const BlockState &st) {
-    if (!blockHasTag(getBlock(region, p), "minecraft:features_cannot_replace")
-             .value_or(false)) {
+    if (!region.hasTag(getBlock(region, p), BlockTag::FeaturesCannotReplace)) {
       setBlock(region, p, st, 2);
     }
   };
@@ -2244,7 +2239,7 @@ bool multifaceCanSpreadInto(const WorldGenRegion &region, const Block &block,
     const FluidState fs = getFluid(region, sp.pos);
     if (!fs.isEmpty() && !fs.is(Fluids::water()))
       return false;
-    if (blockHasTag(existing, "minecraft:fire").value_or(false))
+    if (region.hasTag(existing, BlockTag::Fire))
       return false;
     const bool replaceable =
         existing.isAir() || existing.is(block) ||
@@ -2356,7 +2351,7 @@ bool placeMultifaceGrowth(const ConfiguredFeature &cf, WorldGenRegion &region,
 
   auto canPlaceOnBlock = [&](const BlockState &s) {
     if (!cfg.canBePlacedOnTag.empty() &&
-        blockHasTag(s, cfg.canBePlacedOnTag).value_or(false)) {
+        region.hasBlockTag(s, cfg.canBePlacedOnTag).value_or(false)) {
       return true;
     }
     const std::string_view name = s.nameView();
@@ -2453,7 +2448,7 @@ bool placeRootSystem(const ConfiguredFeature &cf, WorldGenRegion &region,
       const int dz2 = rng.nextInt(cfg.rootRadius);
       const Pos wp{rowOrigin.x + dx1 - dx2, rowOrigin.y,
                    rowOrigin.z + dz1 - dz2};
-      if (blockHasTag(getBlock(region, wp), cfg.rootReplaceableTag)
+      if (region.hasBlockTag(getBlock(region, wp), cfg.rootReplaceableTag)
               .value_or(false)) {
         if (auto st = cfg.rootStateProvider.getOptionalState(region, rng, wp)) {
           setBlock(region, wp, *st, 2);
@@ -2574,9 +2569,8 @@ bool sculkVeinHasSubstrateAccess(const WorldGenRegion &region,
     return false;
   for (Direction dir : kAllDirections) {
     if (multiface_detail::multifaceHasFace(state, dir) &&
-        blockHasTag(getBlock(region, pos.relative(dir)),
-                    "minecraft:sculk_replaceable")
-            .value_or(false)) {
+        region.hasTag(getBlock(region, pos.relative(dir)),
+                      BlockTag::SculkReplaceable)) {
       return true;
     }
   }
@@ -2679,8 +2673,7 @@ int sculkVeinAttemptUseCharge(const ChargeCursor &cursor, WorldGenRegion &region
         continue;
       const Pos supportPos = pos.relative(support);
       const BlockState supportState = getBlock(region, supportPos);
-      if (blockHasTag(supportState, "minecraft:sculk_replaceable_world_gen")
-              .value_or(false)) {
+      if (region.hasTag(supportState, BlockTag::SculkReplaceableWorldGen)) {
         const BlockState defaultSculk = Blocks::SCULK.defaultState();
         setBlock(region, supportPos, defaultSculk, 3);
         static const std::vector<multiface_detail::SpreadType> kAllSpread{

@@ -1,6 +1,7 @@
 #pragma once
 // 维度类型规格、维度标识解析与原版 26.1 维度目录布局工具。
 // 用于统一描述 Overworld / Nether / End 及自定义维度的高度范围、环境规则与磁盘存储路径。
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -66,6 +67,28 @@ struct MonsterSettings {
                          const MonsterSettings &) = default;
 };
 
+// 对应 26.1 `net.minecraft.world.attribute.BedRule`。
+enum class BedRuleCondition : std::uint8_t {
+  Always = 0,
+  WhenDark = 1,
+  Never = 2,
+};
+
+struct BedRuleSpec {
+  BedRuleCondition canSleep = BedRuleCondition::WhenDark;
+  BedRuleCondition canSetSpawn = BedRuleCondition::Always;
+  bool explodes = false;
+
+  static constexpr BedRuleSpec canSleepWhenDark() noexcept {
+    return BedRuleSpec{BedRuleCondition::WhenDark, BedRuleCondition::Always,
+                       false};
+  }
+  static constexpr BedRuleSpec explodeRule() noexcept {
+    return BedRuleSpec{BedRuleCondition::Never, BedRuleCondition::Never, true};
+  }
+  friend bool operator==(const BedRuleSpec &, const BedRuleSpec &) = default;
+};
+
 // 对齐原版 26.1 `net.minecraft.world.level.dimension.DimensionType`。
 // 集中保存维度的纵向边界、光照与环境规则，使核心模拟、存档读写与传送逻辑无需硬编码维度分支。
 struct DimensionTypeSpec {
@@ -95,11 +118,38 @@ struct DimensionTypeSpec {
   // mob_spawning_implementation.md 的 TODO），因此内置维度直接在下面四个
   // `*DimensionType()` 常量里给出，自定义维度只能由调用方显式设置。
   MonsterSettings monsterSettings;
+  // 26.1 `EnvironmentAttributes`（`DimensionTypes.java` & `EnvironmentAttributes.java`）。
+  BedRuleSpec bedRule = BedRuleSpec::canSleepWhenDark();
+  bool respawnAnchorWorks = false;
+  bool canStartRaid = true;
+  float skyLightFactor = 1.0f;
+  bool increasedFireBurnout = false;
+  bool snowGolemMelts = false;
+  bool piglinsZombify = true;
+  std::optional<bool> eyeblossomOpen = std::nullopt;
 
   constexpr int maxY() const noexcept { return minY + height; }
   constexpr int sectionCount() const noexcept { return height >> 4; }
   bool operator==(const DimensionTypeSpec &) const = default;
 };
+
+// 26.1 `net.minecraft.world.attribute.EnvironmentAttributes` 查询辅助：
+// 合并维度级默认属性、时钟时间线（Overworld）与原版生物群系覆写。
+namespace EnvironmentAttributes {
+
+bool increasedFireBurnout(const DimensionTypeSpec &dim,
+                          std::string_view biomeId) noexcept;
+bool snowGolemMelts(const DimensionTypeSpec &dim,
+                    std::string_view biomeId) noexcept;
+constexpr bool piglinsZombify(const DimensionTypeSpec &dim) noexcept {
+  return dim.piglinsZombify;
+}
+std::optional<bool> eyeblossomOpen(const DimensionTypeSpec &dim,
+                                   std::int64_t dayTime) noexcept;
+float turtleEggHatchChance(const DimensionTypeSpec &dim,
+                           std::int64_t dayTime) noexcept;
+
+} // namespace EnvironmentAttributes
 
 // 拆分为命名空间与路径后的维度标识符（如 `minecraft` / `overworld`）。
 struct DimensionId {

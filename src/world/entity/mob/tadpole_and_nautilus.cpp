@@ -24,8 +24,20 @@ namespace {
 
 constexpr double kPi = std::numbers::pi;
 
-bool itemTagged(const ItemStack &stack, std::string_view tag) {
-  return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
+std::string frogVariantForBiome(const World &world, std::string_view biomeId) {
+  if (world.hasTag(biomeId, BiomeTag::SpawnsColdVariantFrogs))
+    return "minecraft:cold";
+  if (world.hasTag(biomeId, BiomeTag::SpawnsWarmVariantFrogs))
+    return "minecraft:warm";
+  return "minecraft:temperate";
+}
+
+bool isNautilusArmorItem(const Item &item) noexcept {
+  return &item == &Items::COPPER_NAUTILUS_ARMOR ||
+         &item == &Items::IRON_NAUTILUS_ARMOR ||
+         &item == &Items::GOLDEN_NAUTILUS_ARMOR ||
+         &item == &Items::DIAMOND_NAUTILUS_ARMOR ||
+         &item == &Items::NETHERITE_NAUTILUS_ARMOR;
 }
 
 void consumePlayerHeldItem(ServerPlayer &player, const ItemStack &held) {
@@ -82,39 +94,11 @@ void Tadpole::ageUp(World *world, int seconds) {
 }
 
 std::string Tadpole::determineFrogVariantForBiome(std::string_view biomeId) {
-  if (biomeId == "minecraft:snowy_plains" ||
-      biomeId == "minecraft:snowy_taiga" ||
-      biomeId == "minecraft:snowy_slopes" ||
-      biomeId == "minecraft:frozen_peaks" ||
-      biomeId == "minecraft:jagged_peaks" ||
-      biomeId == "minecraft:ice_spikes" ||
-      biomeId == "minecraft:frozen_river" ||
-      biomeId == "minecraft:frozen_ocean" ||
-      biomeId == "minecraft:deep_frozen_ocean" ||
-      biomeId == "minecraft:grove" ||
-      biomeId == "minecraft:snowy_beach" ||
-      biomeId == "minecraft:the_end") {
+  const auto &tags = *vanillaTagBundle();
+  if (tags.hasTag(biomeId, BiomeTag::SpawnsColdVariantFrogs))
     return "minecraft:cold";
-  }
-  if (biomeId == "minecraft:desert" ||
-      biomeId == "minecraft:badlands" ||
-      biomeId == "minecraft:eroded_badlands" ||
-      biomeId == "minecraft:wooded_badlands" ||
-      biomeId == "minecraft:savanna" ||
-      biomeId == "minecraft:savanna_plateau" ||
-      biomeId == "minecraft:windswept_savanna" ||
-      biomeId == "minecraft:jungle" ||
-      biomeId == "minecraft:sparse_jungle" ||
-      biomeId == "minecraft:bamboo_jungle" ||
-      biomeId == "minecraft:mangrove_swamp" ||
-      biomeId == "minecraft:warm_ocean" ||
-      biomeId.rfind("minecraft:nether", 0) == 0 ||
-      biomeId == "minecraft:crimson_forest" ||
-      biomeId == "minecraft:warped_forest" ||
-      biomeId == "minecraft:soul_sand_valley" ||
-      biomeId == "minecraft:basalt_deltas") {
+  if (tags.hasTag(biomeId, BiomeTag::SpawnsWarmVariantFrogs))
     return "minecraft:warm";
-  }
   return "minecraft:temperate";
 }
 
@@ -137,7 +121,7 @@ void Tadpole::growIntoFrog(World &world) {
     frog->setCustomNameVisible(isCustomNameVisible());
   }
   const std::string biomeVariant =
-      determineFrogVariantForBiome(world.getBiome(blockPosition()));
+      frogVariantForBiome(world, world.getBiome(blockPosition()));
   if (auto *frogEntity = dynamic_cast<Frog *>(frog.get())) {
     frogEntity->setVariant(biomeVariant);
   }
@@ -148,11 +132,15 @@ void Tadpole::growIntoFrog(World &world) {
 }
 
 bool Tadpole::isFood(const ItemStack &stack) const {
-  return itemTagged(stack, "minecraft:frog_food") ||
-         stack.is(Items::SLIME_BALL);
+  if (stack.empty() || stack.item() == nullptr)
+    return false;
+  return lastWorld_ != nullptr
+             ? lastWorld_->hasTag(*stack.item(), ItemTag::FrogFood)
+             : vanillaTagBundle()->hasTag(*stack.item(), ItemTag::FrogFood);
 }
 
 bool Tadpole::interact(World &world, ServerPlayer &player) {
+  lastWorld_ = &world;
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (isFood(held) && !isAgeLocked()) {
     consumePlayerHeldItem(player, held);
@@ -315,10 +303,10 @@ void AbstractNautilus::executeRidersJump(float amount,
 bool AbstractNautilus::interact(World &world, ServerPlayer &player) {
   setPersistenceRequired();
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty()) {
+  if (!held.empty() && held.item() != nullptr) {
     if (!isTamed() &&
-        (itemTagged(held, "minecraft:nautilus_taming_items") ||
-         itemTagged(held, "minecraft:nautilus_food"))) {
+        (world.hasTag(*held.item(), ItemTag::NautilusTamingItems) ||
+         world.hasTag(*held.item(), ItemTag::NautilusFood))) {
       consumePlayerHeldItem(player, held);
       if (world.random.nextInt(3) == 0) {
         setTamed(true);
@@ -334,8 +322,7 @@ bool AbstractNautilus::interact(World &world, ServerPlayer &player) {
       consumePlayerHeldItem(player, held);
       return true;
     }
-    if (isTamed() && !isBaby() &&
-        held.id().find("nautilus_armor") != std::string_view::npos &&
+    if (isTamed() && !isBaby() && isNautilusArmorItem(*held.item()) &&
         getItemBySlot(EquipmentSlot::Body).empty()) {
       ItemStack single = held;
       single.count = 1;
@@ -343,7 +330,8 @@ bool AbstractNautilus::interact(World &world, ServerPlayer &player) {
       consumePlayerHeldItem(player, held);
       return true;
     }
-    if (itemTagged(held, "minecraft:nautilus_food") && health() < maxHealth()) {
+    if (world.hasTag(*held.item(), ItemTag::NautilusFood) &&
+        health() < maxHealth()) {
       consumePlayerHeldItem(player, held);
       heal(2.0f);
       return true;
@@ -509,8 +497,11 @@ void Frog::setVariant(std::string_view variant) {
 }
 
 bool Frog::isFood(const ItemStack &stack) const {
-  return itemTagged(stack, "minecraft:frog_food") ||
-         stack.is(Items::SLIME_BALL);
+  if (stack.empty() || stack.item() == nullptr)
+    return false;
+  return lastWorld_ != nullptr
+             ? lastWorld_->hasTag(*stack.item(), ItemTag::FrogFood)
+             : vanillaTagBundle()->hasTag(*stack.item(), ItemTag::FrogFood);
 }
 
 bool Frog::causeFallDamage(World &world, double distance, float damageMultiplier,
@@ -531,8 +522,8 @@ std::shared_ptr<AgeableMob> Frog::getBreedOffspring(World &world,
 
 SpawnGroupData Frog::finalizeSpawn(World &world, SpawnGroupData groupData,
                                    EntitySpawnReason reason) {
-  setVariant(Tadpole::determineFrogVariantForBiome(
-      world.getBiome(blockPosition())));
+  lastWorld_ = &world;
+  setVariant(frogVariantForBiome(world, world.getBiome(blockPosition())));
   return Animal::finalizeSpawn(world, groupData, reason);
 }
 

@@ -815,8 +815,8 @@ void Hoglin::registerGoals() {
   goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
   goalSelector().addGoal(
       4, std::make_unique<TemptGoal>(
-             *this, 1.0, [](const ItemStack &stack) {
-               return stack.is(Items::CRIMSON_FUNGUS);
+             *this, 1.0, [this](const ItemStack &stack) {
+               return isFood(stack);
              }));
   goalSelector().addGoal(5, std::make_unique<FollowParentGoal>(*this, 1.1));
   goalSelector().addGoal(
@@ -841,10 +841,8 @@ void Hoglin::setImmuneToZombification(bool immune) {
 }
 
 bool Hoglin::isConverting(World &world) const {
-  // TODO: read EnvironmentAttributes.PIGLINS_ZOMBIFY / DimensionTypeSpec.piglinSafe once modeled
-  const bool piglinSafe = world.dimension().waterEvaporates ||
-                          world.dimension().id == "minecraft:the_nether";
-  return !isImmuneToZombification() && !isNoAi() && !piglinSafe;
+  return !isImmuneToZombification() && !isNoAi() &&
+         EnvironmentAttributes::piglinsZombify(world.dimension());
 }
 
 bool Hoglin::removeWhenFarAway(double distSqr) const {
@@ -859,7 +857,11 @@ float Hoglin::getWalkTargetValue(World &world, Pos pos) const {
 }
 
 bool Hoglin::isFood(const ItemStack &stack) const {
-  return stack.is(Items::CRIMSON_FUNGUS);
+  if (stack.empty() || stack.item() == nullptr)
+    return false;
+  return lastWorld_ != nullptr
+             ? lastWorld_->hasTag(*stack.item(), ItemTag::HoglinFood)
+             : vanillaTagBundle()->hasTag(*stack.item(), ItemTag::HoglinFood);
 }
 
 std::shared_ptr<AgeableMob>
@@ -892,6 +894,7 @@ void Hoglin::aiStep(World &world) {
 }
 
 void Hoglin::customServerAiStep(World &world) {
+  lastWorld_ = &world;
   if (isConverting(world)) {
     ++timeInOverworld_;
     if (timeInOverworld_ > kConversionTime) {

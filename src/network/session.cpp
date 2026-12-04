@@ -2534,8 +2534,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
         return st.is(Items::SADDLE) ||
                (st.item() && st.item()->equipSlot() == EquipSlotKind::Saddle);
       if (menuSlot == 1)
-        return st.item() && (st.item()->equipSlot() == EquipSlotKind::Body ||
-                             st.id().ends_with("_horse_armor"));
+        return st.item() && st.item()->equipSlot() == EquipSlotKind::Body;
     }
     return menuSlot >= 0 && menuSlot < totalSlots;
   };

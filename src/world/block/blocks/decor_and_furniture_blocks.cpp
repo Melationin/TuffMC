@@ -4,6 +4,7 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -40,8 +41,7 @@ std::string_view segmentedAngle16View(float degrees) noexcept {
 
 bool canSupportCenter(World &world, Pos supportPos, Direction face) {
   const BlockState support = world.getBlock(supportPos);
-  return !world.hasBlockTag(support, "minecraft:unstable_bottom_center")
-              .value_or(false) &&
+  return !world.hasTag(support, BlockTag::UnstableBottomCenter) &&
          faceSturdy(world, supportPos, support, face, SupportType::Center);
 }
 
@@ -60,87 +60,6 @@ buildLookupByBlock(std::span<const EntryT> entries,
 }
 
 // ---- WeatheringCopperDoorBlock ----
-struct CopperWeatheringEntry {
-  const Block *block = nullptr;
-  int age = 0;
-  const Block *next = nullptr;
-};
-
-constexpr std::array<CopperWeatheringEntry, 60> kCopperWeatheringEntries = {{
-    {&Blocks::COPPER_BLOCK, 0, &Blocks::EXPOSED_COPPER},
-    {&Blocks::EXPOSED_COPPER, 1, &Blocks::WEATHERED_COPPER},
-    {&Blocks::WEATHERED_COPPER, 2, &Blocks::OXIDIZED_COPPER},
-    {&Blocks::OXIDIZED_COPPER, 3, nullptr},
-    {&Blocks::CUT_COPPER, 0, &Blocks::EXPOSED_CUT_COPPER},
-    {&Blocks::EXPOSED_CUT_COPPER, 1, &Blocks::WEATHERED_CUT_COPPER},
-    {&Blocks::WEATHERED_CUT_COPPER, 2, &Blocks::OXIDIZED_CUT_COPPER},
-    {&Blocks::OXIDIZED_CUT_COPPER, 3, nullptr},
-    {&Blocks::CHISELED_COPPER, 0, &Blocks::EXPOSED_CHISELED_COPPER},
-    {&Blocks::EXPOSED_CHISELED_COPPER, 1, &Blocks::WEATHERED_CHISELED_COPPER},
-    {&Blocks::WEATHERED_CHISELED_COPPER, 2, &Blocks::OXIDIZED_CHISELED_COPPER},
-    {&Blocks::OXIDIZED_CHISELED_COPPER, 3, nullptr},
-    {&Blocks::CUT_COPPER_SLAB, 0, &Blocks::EXPOSED_CUT_COPPER_SLAB},
-    {&Blocks::EXPOSED_CUT_COPPER_SLAB, 1, &Blocks::WEATHERED_CUT_COPPER_SLAB},
-    {&Blocks::WEATHERED_CUT_COPPER_SLAB, 2, &Blocks::OXIDIZED_CUT_COPPER_SLAB},
-    {&Blocks::OXIDIZED_CUT_COPPER_SLAB, 3, nullptr},
-    {&Blocks::CUT_COPPER_STAIRS, 0, &Blocks::EXPOSED_CUT_COPPER_STAIRS},
-    {&Blocks::EXPOSED_CUT_COPPER_STAIRS, 1,
-     &Blocks::WEATHERED_CUT_COPPER_STAIRS},
-    {&Blocks::WEATHERED_CUT_COPPER_STAIRS, 2,
-     &Blocks::OXIDIZED_CUT_COPPER_STAIRS},
-    {&Blocks::OXIDIZED_CUT_COPPER_STAIRS, 3, nullptr},
-    {&Blocks::COPPER_DOOR, 0, &Blocks::EXPOSED_COPPER_DOOR},
-    {&Blocks::EXPOSED_COPPER_DOOR, 1, &Blocks::WEATHERED_COPPER_DOOR},
-    {&Blocks::WEATHERED_COPPER_DOOR, 2, &Blocks::OXIDIZED_COPPER_DOOR},
-    {&Blocks::OXIDIZED_COPPER_DOOR, 3, nullptr},
-    {&Blocks::COPPER_TRAPDOOR, 0, &Blocks::EXPOSED_COPPER_TRAPDOOR},
-    {&Blocks::EXPOSED_COPPER_TRAPDOOR, 1, &Blocks::WEATHERED_COPPER_TRAPDOOR},
-    {&Blocks::WEATHERED_COPPER_TRAPDOOR, 2, &Blocks::OXIDIZED_COPPER_TRAPDOOR},
-    {&Blocks::OXIDIZED_COPPER_TRAPDOOR, 3, nullptr},
-    {&Blocks::COPPER_BARS, 0, &Blocks::EXPOSED_COPPER_BARS},
-    {&Blocks::EXPOSED_COPPER_BARS, 1, &Blocks::WEATHERED_COPPER_BARS},
-    {&Blocks::WEATHERED_COPPER_BARS, 2, &Blocks::OXIDIZED_COPPER_BARS},
-    {&Blocks::OXIDIZED_COPPER_BARS, 3, nullptr},
-    {&Blocks::COPPER_GRATE, 0, &Blocks::EXPOSED_COPPER_GRATE},
-    {&Blocks::EXPOSED_COPPER_GRATE, 1, &Blocks::WEATHERED_COPPER_GRATE},
-    {&Blocks::WEATHERED_COPPER_GRATE, 2, &Blocks::OXIDIZED_COPPER_GRATE},
-    {&Blocks::OXIDIZED_COPPER_GRATE, 3, nullptr},
-    {&Blocks::COPPER_BULB, 0, &Blocks::EXPOSED_COPPER_BULB},
-    {&Blocks::EXPOSED_COPPER_BULB, 1, &Blocks::WEATHERED_COPPER_BULB},
-    {&Blocks::WEATHERED_COPPER_BULB, 2, &Blocks::OXIDIZED_COPPER_BULB},
-    {&Blocks::OXIDIZED_COPPER_BULB, 3, nullptr},
-    {&Blocks::COPPER_LANTERN, 0, &Blocks::EXPOSED_COPPER_LANTERN},
-    {&Blocks::EXPOSED_COPPER_LANTERN, 1, &Blocks::WEATHERED_COPPER_LANTERN},
-    {&Blocks::WEATHERED_COPPER_LANTERN, 2, &Blocks::OXIDIZED_COPPER_LANTERN},
-    {&Blocks::OXIDIZED_COPPER_LANTERN, 3, nullptr},
-    {&Blocks::COPPER_CHEST, 0, &Blocks::EXPOSED_COPPER_CHEST},
-    {&Blocks::EXPOSED_COPPER_CHEST, 1, &Blocks::WEATHERED_COPPER_CHEST},
-    {&Blocks::WEATHERED_COPPER_CHEST, 2, &Blocks::OXIDIZED_COPPER_CHEST},
-    {&Blocks::OXIDIZED_COPPER_CHEST, 3, nullptr},
-    {&Blocks::COPPER_GOLEM_STATUE, 0, &Blocks::EXPOSED_COPPER_GOLEM_STATUE},
-    {&Blocks::EXPOSED_COPPER_GOLEM_STATUE, 1,
-     &Blocks::WEATHERED_COPPER_GOLEM_STATUE},
-    {&Blocks::WEATHERED_COPPER_GOLEM_STATUE, 2,
-     &Blocks::OXIDIZED_COPPER_GOLEM_STATUE},
-    {&Blocks::OXIDIZED_COPPER_GOLEM_STATUE, 3, nullptr},
-    {&Blocks::LIGHTNING_ROD, 0, &Blocks::EXPOSED_LIGHTNING_ROD},
-    {&Blocks::EXPOSED_LIGHTNING_ROD, 1, &Blocks::WEATHERED_LIGHTNING_ROD},
-    {&Blocks::WEATHERED_LIGHTNING_ROD, 2, &Blocks::OXIDIZED_LIGHTNING_ROD},
-    {&Blocks::OXIDIZED_LIGHTNING_ROD, 3, nullptr},
-    {&Blocks::COPPER_CHAIN, 0, &Blocks::EXPOSED_COPPER_CHAIN},
-    {&Blocks::EXPOSED_COPPER_CHAIN, 1, &Blocks::WEATHERED_COPPER_CHAIN},
-    {&Blocks::WEATHERED_COPPER_CHAIN, 2, &Blocks::OXIDIZED_COPPER_CHAIN},
-    {&Blocks::OXIDIZED_COPPER_CHAIN, 3, nullptr},
-}};
-
-const CopperWeatheringEntry *findCopperWeathering(const Block &block) {
-  static const auto kMap = buildLookupByBlock<CopperWeatheringEntry>(
-      std::span<const CopperWeatheringEntry>(kCopperWeatheringEntries),
-      [](const CopperWeatheringEntry &e) { return e.block; });
-  const auto it = kMap.find(&block);
-  return it != kMap.end() ? it->second : nullptr;
-}
-
 BlockState copyStateProperties(const Block &targetBlock,
                                const BlockState &from) {
   BlockState out = targetBlock.defaultState();
@@ -156,12 +75,14 @@ RandomTickResult copperDoorRandomTick(RandomTickAccess &level, Pos pos,
   if (state.getView("half", "lower") != "lower")
     return RandomTickResult::Applied;
 
-  const CopperWeatheringEntry *own = findCopperWeathering(state.block());
-  if (!own || !own->next)
+  const Block *nextBlock = copperNextOxidized(state.block());
+  const auto ownStage = copperWeatherStage(state.block());
+  if (!nextBlock || !ownStage)
     return RandomTickResult::Applied;
   if (random.nextFloat() >= 0.05688889f)
     return RandomTickResult::Applied;
 
+  const int ownAge = static_cast<int>(*ownStage);
   int sameAgeCount = 0;
   int olderCount = 0;
   for (int dy = -4; dy <= 4; ++dy) {
@@ -173,13 +94,15 @@ RandomTickResult copperDoorRandomTick(RandomTickAccess &level, Pos pos,
           continue;
         const BlockState neighbor =
             level.getBlock(Pos{pos.x + dx, pos.y + dy, pos.z + dz});
-        const CopperWeatheringEntry *neighborEntry =
-            findCopperWeathering(neighbor.block());
-        if (!neighborEntry)
+        if (!isWeatheringCopper(neighbor.block()))
           continue;
-        if (neighborEntry->age < own->age)
+        const auto neighborStage = copperWeatherStage(neighbor.block());
+        if (!neighborStage)
+          continue;
+        const int neighborAge = static_cast<int>(*neighborStage);
+        if (neighborAge < ownAge)
           return RandomTickResult::Applied;
-        if (neighborEntry->age > own->age)
+        if (neighborAge > ownAge)
           ++olderCount;
         else
           ++sameAgeCount;
@@ -189,9 +112,9 @@ RandomTickResult copperDoorRandomTick(RandomTickAccess &level, Pos pos,
 
   const float ratio = static_cast<float>(olderCount + 1) /
                       static_cast<float>(olderCount + sameAgeCount + 1);
-  const float modifier = (own->age == 0) ? 0.75f : 1.0f;
+  const float modifier = (ownAge == 0) ? 0.75f : 1.0f;
   if (random.nextFloat() < ratio * ratio * modifier)
-    level.setBlockAndUpdate(pos, copyStateProperties(*own->next, state));
+    level.setBlockAndUpdate(pos, copyStateProperties(*nextBlock, state));
   return RandomTickResult::Applied;
 }
 
@@ -833,25 +756,8 @@ ladderGetStateForPlacement(World &world, const Block &block,
   return std::nullopt;
 }
 
-constexpr std::array<const Block *, 10> kLanternBlocks = {
-    &Blocks::LANTERN,
-    &Blocks::SOUL_LANTERN,
-    &Blocks::COPPER_LANTERN,
-    &Blocks::EXPOSED_COPPER_LANTERN,
-    &Blocks::WEATHERED_COPPER_LANTERN,
-    &Blocks::OXIDIZED_COPPER_LANTERN,
-    &Blocks::WAXED_COPPER_LANTERN,
-    &Blocks::WAXED_EXPOSED_COPPER_LANTERN,
-    &Blocks::WAXED_WEATHERED_COPPER_LANTERN,
-    &Blocks::WAXED_OXIDIZED_COPPER_LANTERN,
-};
-
 bool isLanternBlock(const Block &block) {
-  for (const Block *b : kLanternBlocks) {
-    if (&block == b)
-      return true;
-  }
-  return false;
+  return vanillaBlockTagContainsName(BlockTag::Lanterns, block.name());
 }
 
 } // namespace

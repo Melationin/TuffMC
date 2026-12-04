@@ -986,7 +986,7 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
           if (carver->isStartChunk(carverRng)) {
             carver->carve(genCtx, settings_, rs, correctBiomeManager,
                           sourceReader, registries_, chunk, nc, carverRng,
-                          aquifer, sourcePos, mask);
+                          aquifer, sourcePos, mask, &region.tagBundle());
           }
         }
       }
@@ -1016,7 +1016,7 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
         if (carver->isStartChunk(carverRng)) {
           carver->carve(genCtx, settings_, rs, correctBiomeManager, sourceReader,
                         registries_, chunk, nc, carverRng, aquifer, sourcePos,
-                        mask);
+                        mask, &region.tagBundle());
         }
       }
     }

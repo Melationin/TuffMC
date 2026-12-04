@@ -300,7 +300,7 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
 
   containerUpdateOpenCount(*world_, pos, state, +1);
   if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
-      isGuardedByPiglins(state)) {
+      isGuardedByPiglins(*world_, state)) {
     PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, false);
   }
 

@@ -1361,7 +1361,6 @@ namespace {
 // 按方块的类别位掩码 / 命名约定把 201 个 `has_block_entity` 方块归到 49 种类型。
 // 每个分支都对应 `BlockEntityType.java` 里 `register("id", ..., Blocks.A, Blocks.B, ...)`
 // 的实参列表（见 docs/batch4-block-entity-registry.md 的逐条对照表）。
-constexpr std::string_view kCopperChestPrefix = "minecraft:copper_chest";
 constexpr std::string_view kShelfSuffix = "_shelf";
 constexpr std::string_view kBannerSuffix = "_banner";
 constexpr std::string_view kSignSuffix = "_sign";
@@ -1370,7 +1369,6 @@ constexpr std::string_view kWallSignSuffix = "_wall_sign";
 constexpr std::string_view kWallHangingSignSuffix = "_wall_hanging_sign";
 constexpr std::string_view kSkullSuffix = "_skull";
 constexpr std::string_view kHeadSuffix = "_head";
-constexpr std::string_view kStatueSuffix = "_copper_golem_statue";
 constexpr std::string_view kCommandBlockSuffix = "_command_block";
 
 bool endsWith(std::string_view value, std::string_view suffix) noexcept {
@@ -1379,10 +1377,7 @@ bool endsWith(std::string_view value, std::string_view suffix) noexcept {
 }
 
 bool isCopperChestName(std::string_view name) noexcept {
-  // `BlockEntityType.CHEST` 的实参是 CHEST 与 8 个铜箱子；铜箱子的命名不统一
-  // （`copper_chest` / `waxed_oxidized_copper_chest`），因此按后缀匹配，
-  // 不能按前缀匹配（前缀会是 `minecraft:copper_chest` 只在未氧化时成立）。
-  return endsWith(name, std::string_view("copper_chest"));
+  return vanillaBlockTagContainsName(BlockTag::CopperChests, name);
 }
 
 BlockEntityType blockEntityTypeByName(std::string_view name) noexcept {
@@ -1405,9 +1400,8 @@ BlockEntityType blockEntityTypeByName(std::string_view name) noexcept {
   // 书架：12 个 `<wood>_shelf`。
   if (endsWith(name, kShelfSuffix))
     return BlockEntityType::Shelf;
-  // 铜傀儡雕像：8 个氧化/打蜡变体（`copper_golem_statue` 与 7 个变体）。
-  // 同命令方块：未氧化的那个名字没有前导下划线。
-  if (name == "minecraft:copper_golem_statue" || endsWith(name, kStatueSuffix))
+  // 铜傀儡雕像：8 个氧化/打蜡变体（`#minecraft:copper_golem_statues`）。
+  if (vanillaBlockTagContainsName(BlockTag::CopperGolemStatues, name))
     return BlockEntityType::CopperGolemStatue;
   // 命令方块：`command_block` / `chain_command_block` / `repeating_command_block`。
   // 注意 `minecraft:command_block` 只有 `command_block` 后缀（前面没有下划线），

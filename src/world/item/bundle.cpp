@@ -1,5 +1,6 @@
 #include "tuff/world/item/bundle.hpp"
 
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/item/item.hpp"
 
@@ -53,15 +54,8 @@ int bundleOccupancyImpl(const ItemStack &bundle, int depth) {
 }
 
 bool isShulkerBoxItem(const ItemStack &item) {
-  const Item *meta = item.item();
-  if (!meta)
-    return false;
-  if (const Block *primary = meta->primaryBlock();
-      primary && primary->isShulkerBox()) {
-    return true;
-  }
-  const std::string_view id = item.id();
-  return id == "minecraft:shulker_box" || id.ends_with("_shulker_box");
+  return !item.empty() && item.item() != nullptr &&
+         vanillaTagBundle()->hasTag(*item.item(), ItemTag::ShulkerBoxes);
 }
 
 int findMatchingStackIndex(const std::vector<ItemStack> &contents,

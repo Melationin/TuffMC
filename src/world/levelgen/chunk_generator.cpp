@@ -63,7 +63,8 @@ WorldGenRegion::WorldGenRegion(
     const ChunkStep &step, ProtoChunk &center,
     std::vector<BaseChunk *> squareCache, int radius, std::int64_t worldSeed,
     std::vector<std::shared_ptr<BaseChunk>> pinnedChunks,
-    bool skyLightEnabled, std::shared_ptr<const LightOpticalTable> optical)
+    bool skyLightEnabled, std::shared_ptr<const LightOpticalTable> optical,
+    std::shared_ptr<const WorldTagBundle> tags)
     : step_(step), center_(center), cache_(std::move(squareCache)),
       pinned_(std::move(pinnedChunks)), centerX_(center.pos().x),
       centerZ_(center.pos().z), radius_(radius), stride_(radius * 2 + 1),
@@ -71,7 +72,8 @@ WorldGenRegion::WorldGenRegion(
       maxDepDist_(static_cast<int>(step.directDependencies().size()) - 1),
       targetStatus_(step.targetStatus()), worldSeed_(worldSeed),
       biomeZoomSeed_(BiomeManager::obfuscateSeed(worldSeed)),
-      skyLightEnabled_(skyLightEnabled), optical_(std::move(optical)) {
+      skyLightEnabled_(skyLightEnabled), optical_(std::move(optical)),
+      tags_(tags ? std::move(tags) : vanillaTagBundle()) {
   const std::size_t expected = static_cast<std::size_t>(stride_) * stride_;
   if (cache_.size() != expected) {
     throw std::invalid_argument(
@@ -524,10 +526,14 @@ bool WorldGenRegion::hasLightData() const {
 ChunkGenerationPipeline::ChunkGenerationPipeline(
     ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore,
     World *residentWorld, std::shared_ptr<LightOpticalContext> lightContext,
-    GeneratedLightQueue *lightQueue, bool asyncWorldGenLight)
+    GeneratedLightQueue *lightQueue, bool asyncWorldGenLight,
+    std::shared_ptr<const WorldTagBundle> tags)
     : generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
       residentWorld_(residentWorld), lightContext_(std::move(lightContext)),
-      lightQueue_(lightQueue), asyncWorldGenLight_(asyncWorldGenLight) {}
+      lightQueue_(lightQueue), asyncWorldGenLight_(asyncWorldGenLight),
+      tags_(tags ? std::move(tags)
+                 : (residentWorld_ ? residentWorld_->tagBundlePtr()
+                                   : vanillaTagBundle())) {}
 
 BaseChunk *ChunkGenerationPipeline::findChunk(ChunkTicketPos pos) const {
   auto it = chunks_.find(pos);
@@ -598,6 +604,9 @@ BaseChunk &ChunkGenerationPipeline::getOrLoadChunk(ChunkTicketPos pos) {
 
 BaseChunk &ChunkGenerationPipeline::ensureStatus(ChunkTicketPos pos,
                                                  ChunkStatusId targetStatus) {
+  if (residentWorld_ != nullptr) {
+    tags_ = residentWorld_->tagBundlePtr();
+  }
   BaseChunk &chunk = getOrLoadChunk(pos);
   if (static_cast<int>(chunkPersistedStatus(chunk)) >=
       static_cast<int>(targetStatus)) {
@@ -657,7 +666,7 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
       lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
   auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, proto, std::move(squareCache), radius,
-                        worldSeed_, {}, skyEnabled, std::move(optical));
+                        worldSeed_, {}, skyEnabled, std::move(optical), tags_);
   std::shared_ptr<const BaseChunk> handle;
   if (auto it = chunks_.find(pos); it != chunks_.end())
     handle = it->second;

@@ -148,15 +148,14 @@ std::uint8_t blockMapColorId(const BlockState &state) {
   }
   if (state.is(Blocks::COBWEB) || state.is(Blocks::MUSHROOM_STEM))
     return 3; // WOOL
-  if (state.is(Blocks::ICE) || state.is(Blocks::PACKED_ICE) ||
-      state.is(Blocks::BLUE_ICE) || state.is(Blocks::FROSTED_ICE)) {
+  const auto &tags = *vanillaTagBundle();
+  if (tags.hasTag(state, BlockTag::Ice)) {
     return 5; // ICE
   }
   if (state.is(Blocks::IRON_BLOCK) || state.is(Blocks::RAW_IRON_BLOCK))
     return state.is(Blocks::RAW_IRON_BLOCK) ? 60 : 6; // RAW_IRON / METAL
   if (state.is(Blocks::HEAVY_WEIGHTED_PRESSURE_PLATE) ||
-      state.is(Blocks::ANVIL) || state.is(Blocks::CHIPPED_ANVIL) ||
-      state.is(Blocks::DAMAGED_ANVIL) || state.is(Blocks::BREWING_STAND) ||
+      tags.hasTag(state, BlockTag::Anvil) || state.is(Blocks::BREWING_STAND) ||
       state.is(Blocks::PISTON_HEAD)) {
     return 6; // METAL
   }
@@ -191,7 +190,7 @@ std::uint8_t blockMapColorId(const BlockState &state) {
   if (state.is(Blocks::QUARTZ_BLOCK) || state.is(Blocks::SMOOTH_QUARTZ) ||
       state.is(Blocks::QUARTZ_PILLAR) || state.is(Blocks::DIORITE) ||
       state.is(Blocks::POLISHED_DIORITE) || state.is(Blocks::CALCITE) ||
-      state.is(Blocks::SEA_LANTERN) || state.is(Blocks::BIRCH_LOG)) {
+      state.is(Blocks::SEA_LANTERN)) {
     return 14; // QUARTZ
   }
   if (state.is(Blocks::GOLD_BLOCK) || state.is(Blocks::RAW_GOLD_BLOCK) ||

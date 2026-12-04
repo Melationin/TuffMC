@@ -1054,11 +1054,11 @@ int runServer(int argc, char **argv) {
     auto loadBlockTagsInto = [&](World &targetWorld) {
       if (blockTagPacks.empty())
         return;
-      const auto reload = targetWorld.reloadBlockTags(blockTagPacks);
+      const auto reload = targetWorld.reloadTags(blockTagPacks);
       for (const auto &message : reload.diagnostics)
-        std::cerr << "BLOCK_TAGS: " << message << std::endl;
+        std::cerr << "TAGS: " << message << std::endl;
       if (!reload.applied)
-        throw ProtocolError("cannot load block tag packs");
+        throw ProtocolError("cannot load tag packs");
       std::cout << "BLOCK_TAGS loaded packs=" << blockTagPacks.size()
                 << std::endl;
     };
@@ -2375,9 +2375,9 @@ int runServer(int argc, char **argv) {
       bool allApplied = true;
       if (worldSet) {
         for (const auto &level : worldSet->levels()) {
-          const auto reload = level->world->reloadBlockTags(activePaths);
+          const auto reload = level->world->reloadTags(activePaths);
           for (const auto &message : reload.diagnostics)
-            std::cerr << "BLOCK_TAGS: " << message << std::endl;
+            std::cerr << "TAGS: " << message << std::endl;
           if (!reload.applied) {
             if (outError && !reload.diagnostics.empty())
               *outError = reload.diagnostics.front();
@@ -2386,9 +2386,9 @@ int runServer(int argc, char **argv) {
           }
         }
       } else {
-        const auto reload = world.reloadBlockTags(activePaths);
+        const auto reload = world.reloadTags(activePaths);
         for (const auto &message : reload.diagnostics)
-          std::cerr << "BLOCK_TAGS: " << message << std::endl;
+          std::cerr << "TAGS: " << message << std::endl;
         if (!reload.applied && outError && !reload.diagnostics.empty())
           *outError = reload.diagnostics.front();
         allApplied = reload.applied;

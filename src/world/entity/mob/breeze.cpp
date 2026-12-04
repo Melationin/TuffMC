@@ -761,7 +761,9 @@ ProjectileDeflection Breeze::deflection(const Projectile &projectile) const {
       projectile.typeName() == "minecraft:wind_charge") {
     return ProjectileDeflection::None;
   }
-  return ProjectileDeflection::Reverse;
+  return tagBundle().hasTag(typeName(), EntityTypeTag::DeflectsProjectiles)
+             ? ProjectileDeflection::Reverse
+             : ProjectileDeflection::None;
 }
 
 bool Breeze::canAttack(const LivingEntity &target) const {

@@ -17,6 +17,7 @@ class Item;
 class LivingEntity;
 class Random;
 class World;
+struct WorldTagBundle;
 
 /// 按原版 26.1 战利品表 `minecraft:gameplay/piglin_bartering` 随机抽取一次猪灵交易产出物品
 ///（直接传入显式 `Random` 覆盖，保留与早期离线夹具及 `piglin_ai_tests` 兼容的入口）。
@@ -43,9 +44,13 @@ bool isPiglinSafeArmor(const ItemStack &stack);
 bool isWearingGold(const LivingEntity &entity);
 
 /// 是否为猪灵畏惧的灵魂火方块（`#minecraft:piglin_repellents`，且灵魂营火需处于点燃状态）。
+bool isPiglinRepellent(const WorldTagBundle &tags, const BlockState &state);
+bool isPiglinRepellent(const World &world, const BlockState &state);
 bool isPiglinRepellent(const BlockState &state);
 
 /// 是否为受猪灵守卫的方块或容器（`#minecraft:guarded_by_piglins`）。
+bool isGuardedByPiglins(const WorldTagBundle &tags, const BlockState &state);
+bool isGuardedByPiglins(const World &world, const BlockState &state);
 bool isGuardedByPiglins(const BlockState &state);
 
 /// 是否为可装备到主手的武器物品。

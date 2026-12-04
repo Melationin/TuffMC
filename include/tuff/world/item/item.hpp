@@ -26,6 +26,7 @@ class World;
 struct ItemUseOnParams;
 struct ItemUseParams;
 struct ItemUseResult;
+struct WorldTagBundle;
 
 // 物品静态行为分发表：在注册期由 `detail::bindItemBehaviours` 一次性绑定静态函数指针，
 // 替代运行期 `switch (item->behavior())` 与字符串名称比对，保持 `Item` 零虚表开销。
@@ -380,8 +381,10 @@ public:
   std::string_view repairMaterial() const noexcept { return meta_.repairMaterial; }
 
   std::span<const ToolRuleDef> toolRules() const;
-  float destroySpeed(const BlockState &state) const;
-  bool isCorrectToolForDrops(const BlockState &state) const;
+  float destroySpeed(const BlockState &state,
+                     const WorldTagBundle *tags = nullptr) const;
+  bool isCorrectToolForDrops(const BlockState &state,
+                             const WorldTagBundle *tags = nullptr) const;
 
   bool hasTag(std::string_view tag) const;
   bool operator==(const Item &other) const noexcept { return this == &other; }
@@ -425,8 +428,10 @@ const Item *itemForBlock(const Block &block);
 const Item *itemForBlockState(const BlockState &state);
 
 /// 结合工具规则与附魔效果评估挖掘速度、正确工具掉落资格及方块掉落物列表。
-float itemDestroySpeed(const ItemStack &stack, const BlockState &state);
-bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state);
+float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
+                       const WorldTagBundle *tags = nullptr);
+bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state,
+                               const WorldTagBundle *tags = nullptr);
 std::vector<ItemStack> blockDropsForTool(const BlockState &state,
                                          const ItemStack &tool);
 

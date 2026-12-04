@@ -123,10 +123,8 @@ int parseIntStateProp(const BlockState &state, std::string_view key,
 // 对应 `PowderSnowBlock.canEntityWalkOnPowderSnow(Entity)`
 //（`PowderSnowBlock.java:133-141`）。
 bool canEntityWalkOnPowderSnow(const Entity &entity) {
-  // `#minecraft:powder_snow_walkable_mobs`：兔子、末影螨、蠹虫、狐狸。
-  const std::string &typeId = entity.type().name;
-  if (typeId == "minecraft:rabbit" || typeId == "minecraft:endermite" ||
-      typeId == "minecraft:silverfish" || typeId == "minecraft:fox") {
+  if (entity.tagBundle().hasTag(entity.typeName(),
+                                EntityTypeTag::PowderSnowWalkableMobs)) {
     return true;
   }
   const auto *living = dynamic_cast<const LivingEntity *>(&entity);

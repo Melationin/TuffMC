@@ -1465,8 +1465,7 @@ int computeOceanRuinHeight(Pos pos, Pos corner, const WorldGenRegion &region) {
         const BlockState st = region.getBlockState(x, floorY, z);
         const FluidState fl = region.getFluidState(x, floorY, z);
         const bool isWater = !fl.isEmpty() && fl.getType().is(Fluids::water());
-        const bool isIce =
-            blockHasTag(st, "minecraft:ice").value_or(false);
+        const bool isIce = region.hasTag(st, BlockTag::Ice);
         if (!st.isAir() && !isWater && !isIce)
           break;
         --floorY;
@@ -1879,7 +1878,7 @@ bool canReplaceWithNetherrackOrMagma(const WorldGenRegion &region, Pos pos,
   }
   const BlockState st = region.getBlockState(pos.x, pos.y, pos.z);
   return !st.isAir() && !st.is(Blocks::OBSIDIAN) &&
-         !blockHasTag(st, "minecraft:features_cannot_replace").value_or(false) &&
+         !region.hasTag(st, BlockTag::FeaturesCannotReplace) &&
          (vp == PortalVerticalPlacement::InNether || !st.is(Blocks::LAVA));
 }
 

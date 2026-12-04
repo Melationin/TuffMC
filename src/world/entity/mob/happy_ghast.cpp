@@ -18,10 +18,6 @@
 namespace tuff {
 namespace {
 
-bool itemTagged(const ItemStack &stack, std::string_view tag) {
-  return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
-}
-
 class HappyGhastFlyNodeEvaluator final : public WalkNodeEvaluator {
 public:
   void prepare(World &world, const Mob &mob,
@@ -84,12 +80,12 @@ public:
       const double dSq = body.distanceToSqr(*sp);
       if (dSq > bestDistSq)
         continue;
-      const bool mainTempt =
-          itemTagged(sp->getItemBySlot(EquipmentSlot::MainHand),
-                     "minecraft:happy_ghast_tempt_items");
-      const bool offTempt =
-          itemTagged(sp->getItemBySlot(EquipmentSlot::OffHand),
-                     "minecraft:happy_ghast_tempt_items");
+      const auto isTempt = [&](const ItemStack &stack) {
+        return !stack.empty() && stack.item() != nullptr &&
+               world.hasTag(*stack.item(), ItemTag::HappyGhastTemptItems);
+      };
+      const bool mainTempt = isTempt(sp->getItemBySlot(EquipmentSlot::MainHand));
+      const bool offTempt = isTempt(sp->getItemBySlot(EquipmentSlot::OffHand));
       if (mainTempt || offTempt) {
         if (auto locked = std::dynamic_pointer_cast<ServerPlayer>(
                 sp->weak_from_this().lock())) {
@@ -157,11 +153,13 @@ public:
       auto *sp = dynamic_cast<ServerPlayer *>(e);
       if (!sp || sp->isRemoved() || sp->spectator || !sp->isAlive())
         continue;
+      const auto isTempt = [&](const ItemStack &stack) {
+        return !stack.empty() && stack.item() != nullptr &&
+               world.hasTag(*stack.item(), ItemTag::HappyGhastTemptItems);
+      };
       const bool tempt =
-          itemTagged(sp->getItemBySlot(EquipmentSlot::MainHand),
-                     "minecraft:happy_ghast_tempt_items") ||
-          itemTagged(sp->getItemBySlot(EquipmentSlot::OffHand),
-                     "minecraft:happy_ghast_tempt_items");
+          isTempt(sp->getItemBySlot(EquipmentSlot::MainHand)) ||
+          isTempt(sp->getItemBySlot(EquipmentSlot::OffHand));
       if (!tempt)
         continue;
       const double dSq = ghast_.distanceToSqr(*sp);
@@ -285,8 +283,8 @@ EntityDimensions HappyGhast::getDimensions(Pose pose) const {
 }
 
 bool HappyGhast::isFood(const ItemStack &stack) const {
-  return itemTagged(stack, "minecraft:happy_ghast_food") ||
-         stack.is(Items::SNOWBALL);
+  return !stack.empty() && stack.item() != nullptr &&
+         tagBundle().hasTag(*stack.item(), ItemTag::HappyGhastFood);
 }
 
 std::shared_ptr<AgeableMob> HappyGhast::getBreedOffspring(World &,
@@ -305,7 +303,8 @@ bool HappyGhast::interact(World &world, ServerPlayer &player) {
     }
     return false;
   }
-  if (itemTagged(held, "minecraft:harnesses") && !isHarnessed()) {
+  if (!held.empty() && held.item() != nullptr &&
+      world.hasTag(*held.item(), ItemTag::Harnesses) && !isHarnessed()) {
     ItemStack copy = held;
     copy.count = 1;
     setItemSlot(EquipmentSlot::Body, std::move(copy));

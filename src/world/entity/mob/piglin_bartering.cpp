@@ -77,16 +77,32 @@ bool isWearingGold(const LivingEntity &entity) {
   return false;
 }
 
-bool isPiglinRepellent(const BlockState &state) {
-  if (!blockHasTag(state, "minecraft:piglin_repellents").value_or(false))
+bool isPiglinRepellent(const WorldTagBundle &tags, const BlockState &state) {
+  if (!tags.hasTag(state, BlockTag::PiglinRepellents))
     return false;
   if (state.is(Blocks::SOUL_CAMPFIRE))
     return litOf(state);
   return true;
 }
 
+bool isPiglinRepellent(const World &world, const BlockState &state) {
+  return isPiglinRepellent(world.tagBundle(), state);
+}
+
+bool isPiglinRepellent(const BlockState &state) {
+  return isPiglinRepellent(*vanillaTagBundle(), state);
+}
+
+bool isGuardedByPiglins(const WorldTagBundle &tags, const BlockState &state) {
+  return tags.hasTag(state, BlockTag::GuardedByPiglins);
+}
+
+bool isGuardedByPiglins(const World &world, const BlockState &state) {
+  return isGuardedByPiglins(world.tagBundle(), state);
+}
+
 bool isGuardedByPiglins(const BlockState &state) {
-  return blockHasTag(state, "minecraft:guarded_by_piglins").value_or(false);
+  return isGuardedByPiglins(*vanillaTagBundle(), state);
 }
 
 bool isPiglinWeaponItem(const Item &item) noexcept {

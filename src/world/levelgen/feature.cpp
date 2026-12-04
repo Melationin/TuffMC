@@ -234,6 +234,9 @@ public:
   bool setBlockState(int, int, int, const BlockState &, int) override {
     return false;
   }
+  const WorldTagBundle &tagBundle() const noexcept override {
+    return region_.tagBundle();
+  }
 
 private:
   const WorldGenRegion &region_;
@@ -241,26 +244,12 @@ private:
 
 bool canSurvivePlacement(const FeatureBlockAccess &region,
                          const BlockState &state, Pos pos) {
-  static const std::uint16_t kTagDirt = findBlockTagId("minecraft:dirt");
-  static const std::uint16_t kTagSand = findBlockTagId("minecraft:sand");
-  static const std::uint16_t kTagDeadBush =
-      findBlockTagId("minecraft:dead_bush_may_place_on");
-  static const std::uint16_t kTagSaplings = findBlockTagId("minecraft:saplings");
-  static const std::uint16_t kTagFlowers = findBlockTagId("minecraft:flowers");
-  static const std::uint16_t kTagSupportsVeg =
-      findBlockTagId("minecraft:supports_vegetation");
-  static const std::uint16_t kTagNylium = findBlockTagId("minecraft:nylium");
-  static const std::uint16_t kTagCannotSnow =
-      findBlockTagId("minecraft:cannot_support_snow_layer");
-  auto hasTagFast = [](const BlockState &s, std::uint16_t tid) noexcept {
-    return tid != kInvalidBlockTagId && blockHasTagId(s, tid);
-  };
-
   const BlockState below = region.getBlockState(pos.x, pos.y - 1, pos.z);
   if (state.is(Blocks::SUGAR_CANE)) {
     if (below.is(Blocks::SUGAR_CANE))
       return true;
-    if (!hasTagFast(below, kTagDirt) && !hasTagFast(below, kTagSand)) {
+    if (!region.hasTag(below, BlockTag::Dirt) &&
+        !region.hasTag(below, BlockTag::Sand)) {
       return false;
     }
     for (Direction d : {Direction::North, Direction::South, Direction::West,
@@ -273,7 +262,7 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
     return false;
   }
   if (state.is(Blocks::CACTUS)) {
-    return below.is(Blocks::CACTUS) || hasTagFast(below, kTagSand);
+    return below.is(Blocks::CACTUS) || region.hasTag(below, BlockTag::Sand);
   }
   if (state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS) ||
       state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
@@ -281,24 +270,27 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
   }
   if (state.is(Blocks::DEAD_BUSH) || state.is(Blocks::SHORT_DRY_GRASS) ||
       state.is(Blocks::TALL_DRY_GRASS)) {
-    return hasTagFast(below, kTagDeadBush);
+    return region.hasTag(below, BlockTag::SupportsDryVegetation);
   }
-  if (hasTagFast(state, kTagSaplings) || hasTagFast(state, kTagFlowers) ||
+  if (region.hasTag(state, BlockTag::Saplings) ||
+      region.hasTag(state, BlockTag::Flowers) ||
       state.is(Blocks::SHORT_GRASS) || state.is(Blocks::TALL_GRASS) ||
       state.is(Blocks::FERN) || state.is(Blocks::LARGE_FERN) ||
       state.is(Blocks::SWEET_BERRY_BUSH) || state.is(Blocks::BUSH) ||
       state.is(Blocks::FIREFLY_BUSH) || state.is(Blocks::WILDFLOWERS) ||
       state.is(Blocks::PINK_PETALS) || state.is(Blocks::LEAF_LITTER)) {
-    return hasTagFast(below, kTagSupportsVeg);
+    return region.hasTag(below, BlockTag::SupportsVegetation);
   }
   if (state.is(Blocks::CRIMSON_ROOTS) || state.is(Blocks::WARPED_ROOTS) ||
       state.is(Blocks::NETHER_SPROUTS) || state.is(Blocks::CRIMSON_FUNGUS) ||
       state.is(Blocks::WARPED_FUNGUS)) {
-    return hasTagFast(below, kTagNylium) || below.is(Blocks::SOUL_SOIL) ||
-           hasTagFast(below, kTagDirt);
+    return region.hasTag(below, BlockTag::Nylium) ||
+           below.is(Blocks::SOUL_SOIL) ||
+           region.hasTag(below, BlockTag::Dirt);
   }
   if (state.is(Blocks::SNOW)) {
-    return isFaceSturdyUpApprox(below) && !hasTagFast(below, kTagCannotSnow);
+    return isFaceSturdyUpApprox(below) &&
+           !region.hasTag(below, BlockTag::CannotSupportSnowLayer);
   }
   return !below.isAir();
 }
@@ -738,7 +730,8 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
     case RulePredicate::Kind::TagMatch:
       if (!t.target.resolved ||
           (t.target.resolvedTagId != kInvalidBlockTagId &&
-           blockHasTagId(kAir, t.target.resolvedTagId))) {
+           region.tagBundle().blocks.contains(t.target.resolvedTagId,
+                                              kAir.block().index()))) {
         anyTargetMatchesAir = true;
       }
       break;
@@ -1110,10 +1103,10 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   }
   case Kind::MatchingBlockTag: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
-    if (resolved) [[likely]]
-      return resolvedTagId != kInvalidBlockTagId &&
-             blockHasTagId(s, resolvedTagId);
-    return blockHasTag(s, tag).value_or(false);
+    if (resolved && resolvedTagId != kInvalidBlockTagId) [[likely]]
+      return region.tagBundle().blocks.contains(resolvedTagId,
+                                                s.block().index());
+    return region.hasBlockTag(s, tag).value_or(false);
   }
   case Kind::MatchingFluids: {
     const FluidState fs = region.getFluidState(p.x, p.y, p.z);
@@ -1561,8 +1554,9 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
               if (!replaceableTag.empty()) {
                 const bool ok =
                     resolvedReplaceableTagId != kInvalidBlockTagId
-                        ? blockHasTagId(cs, resolvedReplaceableTagId)
-                        : blockHasTag(cs, replaceableTag).value_or(false);
+                        ? region.tagBundle().blocks.contains(
+                              resolvedReplaceableTagId, cs.block().index())
+                        : region.hasBlockTag(cs, replaceableTag).value_or(false);
                 if (!ok) {
                   replaced = (i != 0);
                   break;
@@ -1670,16 +1664,13 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
         }
       }
     }
-    static const std::uint16_t kCannotReplaceTag =
-        findBlockTagId("minecraft:features_cannot_replace");
     for (int xx = 0; xx < 16; ++xx)
       for (int zz = 0; zz < 16; ++zz)
         for (int yy = 0; yy < 8; ++yy)
           if (grid[(xx * 16 + zz) * 8 + yy]) {
             const Pos pp{base.x + xx, base.y + yy, base.z + zz};
             const BlockState cs = safeGetBlockState(region, pp.x, pp.y, pp.z);
-            if (!(kCannotReplaceTag != kInvalidBlockTagId &&
-                  blockHasTagId(cs, kCannotReplaceTag))) {
+            if (!region.hasTag(cs, BlockTag::FeaturesCannotReplace)) {
               safeSetBlockState(region, pp.x, pp.y, pp.z,
                                 yy >= 4 ? Blocks::CAVE_AIR.defaultState()
                                         : fluid,
@@ -1688,8 +1679,6 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
           }
     const BlockState barrier = lakeBarrier.getState(rng, base);
     if (!barrier.isAir()) {
-      static const std::uint16_t kLavaCannotReplaceTag =
-          findBlockTagId("minecraft:lava_pool_stone_cannot_replace");
       for (int xx = 0; xx < 16; ++xx)
         for (int zz = 0; zz < 16; ++zz)
           for (int yy = 0; yy < 8; ++yy) {
@@ -1705,8 +1694,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
               const Pos pp{base.x + xx, base.y + yy, base.z + zz};
               const BlockState bs = safeGetBlockState(region, pp.x, pp.y, pp.z);
               if (bs.block().metadata().conductor &&
-                  !(kLavaCannotReplaceTag != kInvalidBlockTagId &&
-                    blockHasTagId(bs, kLavaCannotReplaceTag))) {
+                  !region.hasTag(bs, BlockTag::LavaPoolStoneCannotReplace)) {
                 safeSetBlockState(region, pp.x, pp.y, pp.z, barrier, 2);
               }
             }
@@ -1716,10 +1704,9 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
   }
 
   case Kind::NetherForestVegetation: {
-    static const std::uint16_t kNyliumTag = findBlockTagId("minecraft:nylium");
     const BlockState below =
         safeGetBlockState(region, origin.x, origin.y - 1, origin.z);
-    if (!(kNyliumTag != kInvalidBlockTagId && blockHasTagId(below, kNyliumTag)))
+    if (!region.hasTag(below, BlockTag::Nylium))
       return false;
     if (origin.y < region.minY() + 1 || origin.y + 1 > region.maxY())
       return false;

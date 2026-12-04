@@ -426,13 +426,15 @@ bool stonecutterAcceptsInput(const ItemStack &st) {
 }
 
 bool isLoomDyeItem(const ItemStack &st) {
-  return !st.empty() && loomDyeColorName(st).has_value() &&
-         itemHasTag(st.id(), "minecraft:loom_dyes").value_or(true);
+  return !st.empty() && st.item() != nullptr &&
+         loomDyeColorName(st).has_value() &&
+         vanillaTagBundle()->hasTag(*st.item(), ItemTag::LoomDyes);
 }
 
 bool isLoomPatternItem(const ItemStack &st) {
-  return !st.empty() && !loomPatternsForItem(st).empty() &&
-         itemHasTag(st.id(), "minecraft:loom_patterns").value_or(true);
+  return !st.empty() && st.item() != nullptr &&
+         !loomPatternsForItem(st).empty() &&
+         vanillaTagBundle()->hasTag(*st.item(), ItemTag::LoomPatterns);
 }
 
 std::optional<int> mapIdOfStack(const ItemStack &st) {

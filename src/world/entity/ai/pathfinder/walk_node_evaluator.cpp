@@ -47,7 +47,7 @@ bool isPathfindableLand(const World &world, const BlockState &state) {
     return propertyValue(state, PropertyKind::Layers, 1) < 5;
   }
   const Block &block = state.block();
-  if (block.isFenceGate()) {
+  if (world.hasTag(state, BlockTag::FenceGates)) {
     return openOf(state);
   }
   if (block.isDoor() || block.isTrapdoor()) {
@@ -69,8 +69,8 @@ bool isPathfindableLand(const World &world, const BlockState &state) {
       state.is(Blocks::CHORUS_PLANT) || state.is(Blocks::CHORUS_FLOWER) ||
       state.is(Blocks::DRIED_GHAST) || state.is(Blocks::HEAVY_CORE) ||
       state.is(Blocks::SNIFFER_EGG) ||
-      world.hasBlockTag(state, "minecraft:lanterns").value_or(false) ||
-      world.hasBlockTag(state, "minecraft:chains").value_or(false)) {
+      world.hasTag(state, BlockTag::Lanterns) ||
+      world.hasTag(state, BlockTag::Chains)) {
     return false;
   }
   return !blocksMotion(state) &&
@@ -660,8 +660,7 @@ PathType WalkNodeEvaluator::getPathTypeFromState(const World &world, Pos pos) {
   if (state.isAir()) {
     return PathType::OPEN;
   }
-  if (world.hasBlockTag(state, "minecraft:trapdoors")
-          .value_or(block.isTrapdoor()) ||
+  if (world.hasTag(state, BlockTag::Trapdoors) ||
       state.is(Blocks::LILY_PAD) || state.is(Blocks::BIG_DRIPLEAF)) {
     return PathType::TRAPDOOR;
   }
@@ -692,8 +691,11 @@ PathType WalkNodeEvaluator::getPathTypeFromState(const World &world, Pos pos) {
     if (openOf(state)) {
       return PathType::DOOR_OPEN;
     }
-    return !state.is(Blocks::IRON_DOOR) ? PathType::DOOR_WOOD_CLOSED
-                                        : PathType::DOOR_IRON_CLOSED;
+    // 26.1 WalkNodeEvaluator: door.type().canOpenByHand() corresponds to
+    // #minecraft:mob_interactable_doors (wooden + copper doors, excluding iron_door).
+    return world.hasTag(state, BlockTag::MobInteractableDoors)
+               ? PathType::DOOR_WOOD_CLOSED
+               : PathType::DOOR_IRON_CLOSED;
   }
   if (block.isRail()) {
     return PathType::RAIL;
@@ -701,9 +703,9 @@ PathType WalkNodeEvaluator::getPathTypeFromState(const World &world, Pos pos) {
   if (block.isLeaves()) {
     return PathType::LEAVES;
   }
-  if (world.hasBlockTag(state, "minecraft:fences").value_or(block.isFence()) ||
-      world.hasBlockTag(state, "minecraft:walls").value_or(block.isWall()) ||
-      (block.isFenceGate() && !openOf(state))) {
+  if (world.hasTag(state, BlockTag::Fences) ||
+      world.hasTag(state, BlockTag::Walls) ||
+      (world.hasTag(state, BlockTag::FenceGates) && !openOf(state))) {
     return PathType::FENCE;
   }
   if (!isPathfindableLand(world, state)) {

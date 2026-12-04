@@ -188,6 +188,10 @@ struct WorldTagBundle {
 
 const std::shared_ptr<const WorldTagBundle> &vanillaTagBundle();
 
+// SIOF-safe name check against compiled-in vanilla BlockTag members (safe to call
+// during Block static registration before blockRegistry() is populated).
+bool vanillaBlockTagContainsName(BlockTag tag, std::string_view blockName) noexcept;
+
 struct TagReloadResult {
   bool applied = false;
   std::vector<std::string> diagnostics;

@@ -57,13 +57,8 @@ void bindRandomTickBehaviour(Block &block) {
 } // namespace detail
 
 float turtleEggHatchChanceIn(const World &world) {
-  const DimensionTypeSpec &dim = world.dimension();
-  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
-    return 0.002f;
-  std::int64_t ticks = world.dayTime() % 24000;
-  if (ticks < 0)
-    ticks += 24000;
-  return (ticks >= 21062 && ticks < 21905) ? 1.0f : 0.002f;
+  return EnvironmentAttributes::turtleEggHatchChance(world.dimension(),
+                                                     world.dayTime());
 }
 
 std::optional<bool> RandomTickAccess::canSpreadGrassSurvive(BlockState state,

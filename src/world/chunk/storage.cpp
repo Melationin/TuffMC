@@ -788,6 +788,17 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   spec.id = typeId;
   spec.defaultClock.clear();
   spec.netherPortalSpawnsPiglins = false;
+  spec.waterEvaporates = false;
+  spec.fastLava = false;
+  spec.bedRule = BedRuleSpec::canSleepWhenDark();
+  spec.bedWorks = true;
+  spec.respawnAnchorWorks = false;
+  spec.canStartRaid = true;
+  spec.skyLightFactor = 1.0f;
+  spec.increasedFireBurnout = false;
+  spec.snowGolemMelts = false;
+  spec.piglinsZombify = true;
+  spec.eyeblossomOpen = std::nullopt;
   spec.customSpawnersEnabled = (typeId == "minecraft:overworld");
   spec.hasFixedTime = readOptionalBoolTag(tag, "has_fixed_time", false);
   spec.hasSkyLight = readRequiredBoolTag(tag, "has_skylight");
@@ -830,24 +841,120 @@ DimensionTypeSpec parseDimensionTypeCompound(const Tag &tag,
   if (const Tag *attrs = tag.get("attributes")) {
     if (!attrs->isCompound())
       throw nbt::Error("invalid dimension attributes");
+    const auto findAttr = [&](const char *namespaced, const char *bare,
+                              const char *shortName) -> const Tag * {
+      if (const Tag *t = attrs->get(namespaced))
+        return t;
+      if (const Tag *t = attrs->get(bare))
+        return t;
+      return attrs->get(shortName);
+    };
     const auto readAttrBool = [&](const char *namespaced, const char *bare,
-                                  bool &out) {
-      if (attrs->get(namespaced))
-        out = readOptionalBoolTag(*attrs, namespaced, out);
-      else if (attrs->get(bare))
-        out = readOptionalBoolTag(*attrs, bare, out);
+                                  const char *shortName, bool &out) {
+      if (const Tag *t = findAttr(namespaced, bare, shortName)) {
+        if (!t->isByte() || (t->asNumber() != 0 && t->asNumber() != 1))
+          throw nbt::Error(std::string("invalid boolean attribute ") + shortName);
+        out = t->asNumber() != 0;
+      }
+    };
+    const auto parseBedCondition = [](std::string_view v) -> BedRuleCondition {
+      if (v == "always")
+        return BedRuleCondition::Always;
+      if (v == "when_dark")
+        return BedRuleCondition::WhenDark;
+      if (v == "never")
+        return BedRuleCondition::Never;
+      throw nbt::Error("invalid bed_rule condition");
     };
     readAttrBool("minecraft:gameplay/water_evaporates",
-                 "gameplay/water_evaporates", spec.waterEvaporates);
+                 "gameplay/water_evaporates", "water_evaporates",
+                 spec.waterEvaporates);
     readAttrBool("minecraft:gameplay/fast_lava", "gameplay/fast_lava",
-                 spec.fastLava);
+                 "fast_lava", spec.fastLava);
     readAttrBool("minecraft:gameplay/nether_portal_spawns_piglin",
                  "gameplay/nether_portal_spawns_piglin",
+                 "nether_portal_spawns_piglin",
                  spec.netherPortalSpawnsPiglins);
-    if (const Tag *skyLight = attrs->get("minecraft:gameplay/sky_light_level"))
+    readAttrBool("minecraft:gameplay/respawn_anchor_works",
+                 "gameplay/respawn_anchor_works", "respawn_anchor_works",
+                 spec.respawnAnchorWorks);
+    readAttrBool("minecraft:gameplay/can_start_raid", "gameplay/can_start_raid",
+                 "can_start_raid", spec.canStartRaid);
+    readAttrBool("minecraft:gameplay/increased_fire_burnout",
+                 "gameplay/increased_fire_burnout", "increased_fire_burnout",
+                 spec.increasedFireBurnout);
+    readAttrBool("minecraft:gameplay/snow_golem_melts",
+                 "gameplay/snow_golem_melts", "snow_golem_melts",
+                 spec.snowGolemMelts);
+    readAttrBool("minecraft:gameplay/piglins_zombify",
+                 "gameplay/piglins_zombify", "piglins_zombify",
+                 spec.piglinsZombify);
+    if (const Tag *bedRuleTag = findAttr("minecraft:gameplay/bed_rule",
+                                         "gameplay/bed_rule", "bed_rule")) {
+      if (bedRuleTag->isCompound()) {
+        if (const Tag *cs = bedRuleTag->get("can_sleep")) {
+          if (!cs->isString())
+            throw nbt::Error("invalid bed_rule.can_sleep");
+          spec.bedRule.canSleep = parseBedCondition(cs->asStringView());
+        }
+        if (const Tag *css = bedRuleTag->get("can_set_spawn")) {
+          if (!css->isString())
+            throw nbt::Error("invalid bed_rule.can_set_spawn");
+          spec.bedRule.canSetSpawn = parseBedCondition(css->asStringView());
+        }
+        spec.bedRule.explodes = readOptionalBoolTag(*bedRuleTag, "explodes", false);
+        spec.bedWorks = !spec.bedRule.explodes &&
+                        (spec.bedRule.canSleep != BedRuleCondition::Never ||
+                         spec.bedRule.canSetSpawn != BedRuleCondition::Never);
+      } else if (bedRuleTag->isString()) {
+        const std::string_view mode = bedRuleTag->asStringView();
+        if (mode == "explodes" || mode == "never") {
+          spec.bedRule = BedRuleSpec::explodeRule();
+          spec.bedWorks = false;
+        } else if (mode == "can_sleep_when_dark" || mode == "when_dark") {
+          spec.bedRule = BedRuleSpec::canSleepWhenDark();
+          spec.bedWorks = true;
+        } else if (mode == "always") {
+          spec.bedRule = BedRuleSpec{BedRuleCondition::Always,
+                                     BedRuleCondition::Always, false};
+          spec.bedWorks = true;
+        } else {
+          throw nbt::Error("invalid bed_rule string");
+        }
+      } else {
+        throw nbt::Error("invalid bed_rule attribute");
+      }
+    }
+    if (const Tag *eyeTag = findAttr("minecraft:gameplay/eyeblossom_open",
+                                     "gameplay/eyeblossom_open",
+                                     "eyeblossom_open")) {
+      if (eyeTag->isString()) {
+        const std::string_view v = eyeTag->asStringView();
+        if (v == "true")
+          spec.eyeblossomOpen = true;
+        else if (v == "false")
+          spec.eyeblossomOpen = false;
+        else if (v == "default")
+          spec.eyeblossomOpen = std::nullopt;
+        else
+          throw nbt::Error("invalid eyeblossom_open attribute");
+      } else if (eyeTag->isByte() &&
+                 (eyeTag->asNumber() == 0 || eyeTag->asNumber() == 1)) {
+        spec.eyeblossomOpen = eyeTag->asNumber() != 0;
+      } else {
+        throw nbt::Error("invalid eyeblossom_open attribute");
+      }
+    }
+    if (const Tag *skyLight = findAttr("minecraft:gameplay/sky_light_level",
+                                       "gameplay/sky_light_level",
+                                       "sky_light_level")) {
       spec.defaultBaseSkyLightLevel = static_cast<float>(real(*skyLight));
-    else if (const Tag *skyLightBare = attrs->get("gameplay/sky_light_level"))
-      spec.defaultBaseSkyLightLevel = static_cast<float>(real(*skyLightBare));
+    }
+    if (const Tag *skyFactor = findAttr("minecraft:visual/sky_light_factor",
+                                        "visual/sky_light_factor",
+                                        "sky_light_factor")) {
+      spec.skyLightFactor = static_cast<float>(real(*skyFactor));
+    }
   }
   try {
     validateDimensionType(spec);

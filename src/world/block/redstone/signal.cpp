@@ -286,18 +286,13 @@ void bindRedstoneBehaviours(Block &block) {
     // `containers.cpp` 已把三种熔炉 BE 描述符的 `analogOutput` 接到
     // `containerComparatorSignal`，此处只需把方块侧的槽位接上。
     s.getAnalogOutputSignal = &furnaceAnalogOutput;
-  } else if (&block == &Blocks::COPPER_GOLEM_STATUE ||
-             &block == &Blocks::EXPOSED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::WEATHERED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::WAXED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE ||
-             &block == &Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE) {
+  } else if (vanillaBlockTagContainsName(BlockTag::CopperGolemStatues,
+                                         block.name())) {
     s.getAnalogOutputSignal = &copperGolemStatueAnalogOutput;
   } else if (block.blockEntityType() == BlockEntityType::Shelf) {
     s.getAnalogOutputSignal = &shelfAnalogOutput;
-  } else if (block.shortName().ends_with("lightning_rod")) {
+  } else if (vanillaBlockTagContainsName(BlockTag::LightningRods,
+                                         block.name())) {
     s.isSignalSource = &alwaysSignalSource;
     s.getSignal = &poweredFullSignal;
     s.getDirectSignal = [](const World &, Pos, const BlockState &st,

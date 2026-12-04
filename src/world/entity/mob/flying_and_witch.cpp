@@ -37,15 +37,6 @@ double signumDouble(double v) noexcept {
   return (v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : 0.0);
 }
 
-bool isRaiderType(std::string_view typeName) noexcept {
-  if (typeName.rfind("minecraft:", 0) == 0) {
-    typeName.remove_prefix(10);
-  }
-  return typeName == "evoker" || typeName == "pillager" ||
-         typeName == "ravager" || typeName == "vindicator" ||
-         typeName == "illusioner" || typeName == "witch";
-}
-
 // ===========================================================================
 // Phantom AI Controls & Goals
 // ===========================================================================
@@ -895,7 +886,7 @@ void Witch::performRangedAttack(World &world, LivingEntity &target,
   MobEffectInstance effect{MobEffectId::InstantDamage, 1, 0};
   std::string potionId = "minecraft:harming";
 
-  if (isRaiderType(target.typeName())) {
+  if (world.hasTag(target.typeName(), EntityTypeTag::Raiders)) {
     if (target.health() <= 4.0f) {
       effect = MobEffectInstance{MobEffectId::InstantHealth, 1, 0};
       potionId = "minecraft:healing";

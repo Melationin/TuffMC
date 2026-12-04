@@ -5,6 +5,7 @@
 // 每个阶段只能读写当前步骤 `directDependencies` / `blockStateWriteRadius` 规定半径内的邻域区块，
 // 防止越界写入引发数据竞争或依赖死锁，同时保持与 26.1 `ChunkStatusTasks` 完全一致的阶段推进契约。
 
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/level/chunk_lifecycle.hpp"
 #include "tuff/world/light/chunk_input.hpp"
 #include "tuff/world/levelgen/chunk_status.hpp"
@@ -120,7 +121,8 @@ public:
                  std::int64_t worldSeed,
                  std::vector<std::shared_ptr<BaseChunk>> pinnedChunks = {},
                  bool skyLightEnabled = true,
-                 std::shared_ptr<const LightOpticalTable> optical = {});
+                 std::shared_ptr<const LightOpticalTable> optical = {},
+                 std::shared_ptr<const WorldTagBundle> tags = {});
 
   ChunkTicketPos centerPos() const noexcept { return center_.pos(); }
   ProtoChunk &centerChunk() const noexcept { return center_; }
@@ -160,6 +162,28 @@ public:
   bool skyLightEnabled() const noexcept { return skyLightEnabled_; }
   void setOpticalTable(std::shared_ptr<const LightOpticalTable> optical) noexcept {
     optical_ = std::move(optical);
+  }
+
+  const WorldTagBundle &tagBundle() const noexcept { return *tags_; }
+  const std::shared_ptr<const WorldTagBundle> &tagBundlePtr() const noexcept {
+    return tags_;
+  }
+  bool hasTag(const BlockState &state, BlockTag tag) const noexcept {
+    return tags_->hasTag(state, tag);
+  }
+  bool hasTag(const Block &block, BlockTag tag) const noexcept {
+    return tags_->hasTag(block, tag);
+  }
+  bool hasTag(std::string_view biomeId, BiomeTag tag) const noexcept {
+    return tags_->hasTag(biomeId, tag);
+  }
+  std::optional<bool> hasBlockTag(const BlockState &state,
+                                  std::string_view tag) const noexcept {
+    return tags_->blocks.contains(tag, state.block().index());
+  }
+  std::optional<bool> hasBlockTag(const Block &block,
+                                  std::string_view tag) const noexcept {
+    return tags_->blocks.contains(tag, block.index());
   }
 
   BlockState getBlock(Pos pos) const {
@@ -212,6 +236,7 @@ private:
   SpawnContext spawnContext_{};
   bool skyLightEnabled_ = true;
   std::shared_ptr<const LightOpticalTable> optical_;
+  std::shared_ptr<const WorldTagBundle> tags_;
 };
 
 // 世界生成器接口（对齐 26.1 `ChunkGenerator`）：按 `ChunkStatus` 阶段拆分地形、群系、雕刻、结构与装饰入口。
@@ -313,7 +338,8 @@ public:
                           World *residentWorld = nullptr,
                           std::shared_ptr<LightOpticalContext> lightContext = {},
                           GeneratedLightQueue *lightQueue = nullptr,
-                          bool asyncWorldGenLight = true);
+                          bool asyncWorldGenLight = true,
+                          std::shared_ptr<const WorldTagBundle> tags = {});
 
   // 确保目标区块达到 `targetStatus`（若已在更高阶段则直接返回）。
   // 使用 `LOADING_PYRAMID` 当区块已在磁盘处于较后阶段时可跳过前面已固化的邻域递归。
@@ -343,6 +369,7 @@ private:
   std::shared_ptr<LightOpticalContext> lightContext_;
   GeneratedLightQueue *lightQueue_ = nullptr;
   bool asyncWorldGenLight_ = true;
+  std::shared_ptr<const WorldTagBundle> tags_;
   std::map<ChunkTicketPos, std::shared_ptr<BaseChunk>> chunks_;
   std::map<ChunkTicketPos, bool> startedLoadedFromStore_;
   Stats stats_;

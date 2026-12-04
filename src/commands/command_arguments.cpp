@@ -869,7 +869,10 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
   for (const auto &tyf : sel.typeFilters) {
     bool matches = false;
     if (tyf.isTag) {
-      matches = isKnownEntityTypeTag(tyf.id, e.typeName());
+      const WorldTagBundle &tags =
+          src.world ? src.world->tagBundle() : *vanillaTagBundle();
+      matches = tags.entityTypes.containsByName(tyf.id, e.typeName())
+                    .value_or(false);
     } else {
       matches = (e.typeName() == tyf.id);
     }
@@ -1380,58 +1383,9 @@ bool compareNbt(const nbt::Tag &expected, const nbt::Tag &actual,
 // ---------------------------------------------------------------------------
 
 bool isKnownEntityTypeTag(std::string_view tagId, std::string_view entityTypeId) {
-  auto hasSuffix = [&](std::initializer_list<std::string_view> ids) {
-    for (std::string_view id : ids)
-      if (entityTypeId == id)
-        return true;
-    return false;
-  };
-  // TODO: replace this built-in subset with full data-pack entity_type tag loading.
-  if (tagId == "minecraft:skeletons") {
-    return hasSuffix({"minecraft:skeleton", "minecraft:stray",
-                      "minecraft:wither_skeleton", "minecraft:bogged"});
-  }
-  if (tagId == "minecraft:zombies") {
-    return hasSuffix({"minecraft:zombie", "minecraft:zombie_villager",
-                      "minecraft:husk", "minecraft:drowned",
-                      "minecraft:zombified_piglin"});
-  }
-  if (tagId == "minecraft:raiders") {
-    return hasSuffix({"minecraft:evoker", "minecraft:pillager",
-                      "minecraft:ravager", "minecraft:vindicator",
-                      "minecraft:illusioner", "minecraft:witch"});
-  }
-  if (tagId == "minecraft:undead") {
-    return isKnownEntityTypeTag("minecraft:skeletons", entityTypeId) ||
-           isKnownEntityTypeTag("minecraft:zombies", entityTypeId) ||
-           hasSuffix({"minecraft:wither", "minecraft:phantom",
-                      "minecraft:skeleton_horse", "minecraft:zombie_horse",
-                      "minecraft:zoglin"});
-  }
-  if (tagId == "minecraft:arrows") {
-    return hasSuffix({"minecraft:arrow", "minecraft:spectral_arrow"});
-  }
-  if (tagId == "minecraft:illager") {
-    return hasSuffix({"minecraft:evoker", "minecraft:illusioner",
-                      "minecraft:pillager", "minecraft:vindicator"});
-  }
-  if (tagId == "minecraft:arthropod") {
-    return hasSuffix({"minecraft:bee", "minecraft:endermite",
-                      "minecraft:silverfish", "minecraft:spider",
-                      "minecraft:cave_spider"});
-  }
-  if (tagId == "minecraft:aquatic") {
-    return hasSuffix({"minecraft:turtle", "minecraft:axolotl",
-                      "minecraft:guardian", "minecraft:elder_guardian",
-                      "minecraft:cod", "minecraft:pufferfish",
-                      "minecraft:salmon", "minecraft:tropical_fish",
-                      "minecraft:dolphin", "minecraft:squid",
-                      "minecraft:glow_squid", "minecraft:tadpole"});
-  }
-  if (tagId == "minecraft:boat") {
-    return entityTypeId.ends_with("_boat") || entityTypeId.ends_with("_raft");
-  }
-  return false;
+  return vanillaTagBundle()
+      ->entityTypes.containsByName(tagId, entityTypeId)
+      .value_or(false);
 }
 
 std::optional<EntitySelector>
@@ -2319,9 +2273,13 @@ bool BlockPredicateInput::matches(const World &world, Pos pos) const {
 }
 
 bool BlockPredicateInput::matches(const BlockState &actual,
-                                  const BlockEntity *blockEntity) const {
+                                  const BlockEntity *blockEntity,
+                                  const World *world) const {
   if (isTag) {
-    if (!blockHasTag(actual, id).value_or(false))
+    const bool hasTag =
+        world ? world->hasBlockTag(actual, id).value_or(false)
+              : blockHasTag(actual, id).value_or(false);
+    if (!hasTag)
       return false;
     for (const auto &[k, v] : properties) {
       const Property *prop = actual.block().stateDefinition().find(k);

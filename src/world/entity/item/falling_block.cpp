@@ -11,9 +11,8 @@
 namespace tuff {
 namespace {
 
-bool isConcretePowderState(const BlockState &state) {
-  const std::string_view name = state.name();
-  return name.size() > 16 && name.ends_with("_concrete_powder");
+bool isConcretePowderState(const World &world, const BlockState &state) {
+  return world.hasTag(state, BlockTag::ConcretePowder);
 }
 
 BlockState solidifiedConcreteState(const BlockState &powder) {
@@ -158,7 +157,7 @@ void FallingBlockEntity::tick(World &world) {
   Pos pos{static_cast<int>(std::floor(position.x)),
           static_cast<int>(std::floor(position.y)),
           static_cast<int>(std::floor(position.z))};
-  const bool isConcrete = isConcretePowderState(blockState);
+  const bool isConcrete = isConcretePowderState(world, blockState);
   bool stuckInWater =
       isConcrete &&
       entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));

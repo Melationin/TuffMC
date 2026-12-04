@@ -16,6 +16,7 @@ namespace tuff {
 class BlockState;
 class Mob;
 class World;
+struct WorldTagBundle;
 
 /// 将方块坐标打包为 64 位缓存键（复用原版 `BlockPos.asLong` 位宽：x/z 各 26 位，y 12 位）。
 inline constexpr std::uint64_t packPathPos(int x, int y, int z) noexcept {
@@ -84,7 +85,8 @@ public:
   float getMobPathfindingMalus(PathType type) const noexcept;
 
   static bool isBurningBlock(const World &world, const BlockState &state);
-  static bool isBurningBlock(const BlockState &state);
+  static bool isBurningBlock(const BlockState &state,
+                             const WorldTagBundle *tags = nullptr);
 
 protected:
   Node *getNode(Pos pos);

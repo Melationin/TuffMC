@@ -260,17 +260,6 @@ bool fireIsNearRain(const World &world, Pos pos) {
          world.isRainingAt(pos.relative(Direction::South));
 }
 
-bool biomeHasIncreasedFireBurnout(std::string_view biomeId) {
-  return biomeId == "minecraft:bamboo_jungle" ||
-         biomeId == "minecraft:frozen_peaks" ||
-         biomeId == "minecraft:jagged_peaks" ||
-         biomeId == "minecraft:jungle" ||
-         biomeId == "minecraft:mangrove_swamp" ||
-         biomeId == "minecraft:mushroom_fields" ||
-         biomeId == "minecraft:snowy_slopes" ||
-         biomeId == "minecraft:swamp";
-}
-
 int fireIgniteOddsAt(const World &world, Pos pos) {
   if (!world.getBlock(pos).isAir())
     return 0;
@@ -374,8 +363,8 @@ void fireTick(World &world, Pos pos, const BlockState &initialState, Random &) {
     }
   }
 
-  const bool increasedBurnout =
-      biomeHasIncreasedFireBurnout(world.getBiome(pos));
+  const bool increasedBurnout = EnvironmentAttributes::increasedFireBurnout(
+      world.dimension(), world.getBiome(pos));
   const int extra = increasedBurnout ? -50 : 0;
   fireCheckBurnOut(world, pos.relative(Direction::East), 300 + extra, age);
   fireCheckBurnOut(world, pos.relative(Direction::West), 300 + extra, age);

@@ -114,7 +114,8 @@ public:
 
   bool isSunSensitive() const override { return false; }
   bool canBeAffected(MobEffectId id) const override {
-    return id != MobEffectId::Weakness;
+    return id == MobEffectId::Weakness ? false
+                                       : AbstractSkeleton::canBeAffected(id);
   }
 
 protected:

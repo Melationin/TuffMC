@@ -31,56 +31,16 @@ bool isEmptyBlock(const World &world, Pos pos) {
   return s.isAir() || s.block().isLiquid();
 }
 
-// `BlockTags.WALL_CORALS` 的 26.1 成员
-//（`assets/block26_1/block_tag_sources.tsv` 的 `minecraft:wall_corals`，共 5 项）。
-const Block *const kWallCorals[] = {
-    &Blocks::TUBE_CORAL_WALL_FAN,   &Blocks::BRAIN_CORAL_WALL_FAN,
-    &Blocks::BUBBLE_CORAL_WALL_FAN, &Blocks::FIRE_CORAL_WALL_FAN,
-    &Blocks::HORN_CORAL_WALL_FAN,
-};
-
-// `BlockTags.UNDERWATER_BONEMEALS` = `seagrass + #corals + #wall_corals`
-//（`block_tag_sources.inc:227` 的展开结果，共 11 项）。
-const Block *const kUnderwaterBonemeals[] = {
-    &Blocks::SEAGRASS,
-    &Blocks::TUBE_CORAL,
-    &Blocks::BRAIN_CORAL,
-    &Blocks::BUBBLE_CORAL,
-    &Blocks::FIRE_CORAL,
-    &Blocks::HORN_CORAL,
-    &Blocks::TUBE_CORAL_WALL_FAN,
-    &Blocks::BRAIN_CORAL_WALL_FAN,
-    &Blocks::BUBBLE_CORAL_WALL_FAN,
-    &Blocks::FIRE_CORAL_WALL_FAN,
-    &Blocks::HORN_CORAL_WALL_FAN,
-};
-
-template <std::size_t N>
-const Block *pickUniform(const Block *const (&pool)[N], Random &random) {
-  // `Util.getRandom(T[] array, RandomSource random)` -> `array[random.nextInt(len)]`
-  return pool[static_cast<std::size_t>(random.nextInt(static_cast<int>(N)))];
-}
-
-bool isWallCoralBlock(const Block &block) {
-  for (const Block *b : kWallCorals) {
-    if (&block == b)
-      return true;
-  }
-  return false;
-}
-
-// `Level.getBiome(pos).is(TagKey<Biome>)` 的方块坐标版本。
-bool biomeHasTag(const World &world, Pos pos, std::string_view tag) {
-  if (world.spawnRegistries == nullptr)
-    return false;
-  const auto *mask = world.spawnRegistries->findBiomeTagMask(tag);
-  if (mask == nullptr)
-    return false;
-  const std::uint16_t biomeId =
-      world.spawnRegistries->findBiomeId(world.getBiome(pos));
-  if (biomeId == worldgen::WorldgenRegistries::kInvalidBiomeId)
-    return false;
-  return worldgen::WorldgenRegistries::biomeMatchesMask(biomeId, *mask);
+const Block *pickBlockFromTag(World &world, BlockTag tag) {
+  const auto members =
+      world.tagBundle().blocks.members(static_cast<std::uint16_t>(tag));
+  if (members.empty())
+    return nullptr;
+  // `Util.getRandom(List<T>, RandomSource)` -> `list.get(random.nextInt(size))`
+  const std::string_view chosen =
+      members[static_cast<std::size_t>(
+          world.random.nextInt(static_cast<int>(members.size())))];
+  return findBlockByName(chosen);
 }
 
 } // namespace
@@ -150,23 +110,28 @@ bool growWaterPlant(World &world, Pos pos,
       continue;
 
     // `BoneMealItem.java:102-118`
-    if (biomeHasTag(world, testPos,
-                    "minecraft:produces_corals_from_bonemeal")) {
+    if (world.hasTag(world.getBiome(testPos),
+                     BiomeTag::ProducesCoralsFromBonemeal)) {
       if (j == 0 && clickedFace.has_value() &&
           isHorizontalDirection(*clickedFace)) {
-        stateToGrow = pickUniform(kWallCorals, world.random)->defaultState();
-        if (stateToGrow.hasProperty("facing")) {
-          stateToGrow = stateToGrow.with("facing", directionName(*clickedFace));
+        if (const Block *picked = pickBlockFromTag(world, BlockTag::WallCorals)) {
+          stateToGrow = picked->defaultState();
+          if (stateToGrow.hasProperty("facing")) {
+            stateToGrow =
+                stateToGrow.with("facing", directionName(*clickedFace));
+          }
         }
       } else if (world.random.nextInt(4) == 0) {
-        stateToGrow =
-            pickUniform(kUnderwaterBonemeals, world.random)->defaultState();
+        if (const Block *picked =
+                pickBlockFromTag(world, BlockTag::UnderwaterBonemeals)) {
+          stateToGrow = picked->defaultState();
+        }
       }
     }
 
     // `BoneMealItem.java:120-124`：只对「属于 wall_corals 且带 facing」的状态
     // 做朝向修正（26.1 全部 5 种墙扇都满足）。
-    if (isWallCoralBlock(stateToGrow.block()) &&
+    if (world.hasTag(stateToGrow, BlockTag::WallCorals) &&
         stateToGrow.hasProperty("facing")) {
       for (int d = 0;
            !stateToGrow.block().canSurvive(world, testPos, stateToGrow) && d < 4;

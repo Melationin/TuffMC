@@ -90,15 +90,13 @@ float NodeEvaluator::getMobPathfindingMalus(PathType type) const noexcept {
 
 bool NodeEvaluator::isBurningBlock(const World &world,
                                    const BlockState &state) {
-  return world.hasBlockTag(state, "minecraft:fire").value_or(false) ||
-         state.is(Blocks::LAVA) || state.is(Blocks::MAGMA_BLOCK) ||
-         ((state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE)) &&
-          litOf(state)) ||
-         state.is(Blocks::LAVA_CAULDRON);
+  return isBurningBlock(state, &world.tagBundle());
 }
 
-bool NodeEvaluator::isBurningBlock(const BlockState &state) {
-  return blockHasTag(state, "minecraft:fire").value_or(false) ||
+bool NodeEvaluator::isBurningBlock(const BlockState &state,
+                                   const WorldTagBundle *tags) {
+  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
+  return bundle.hasTag(state, BlockTag::Fire) ||
          state.is(Blocks::LAVA) || state.is(Blocks::MAGMA_BLOCK) ||
          ((state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE)) &&
           litOf(state)) ||

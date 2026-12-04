@@ -3,6 +3,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,35 +17,6 @@ constexpr double kSplashRangeSq = 16.0;
 
 bool isAffectedByPotionEntity(const LivingEntity &living) noexcept {
   return living.typeName() != "minecraft:armor_stand";
-}
-
-bool isCandleBlock(const BlockState &state) noexcept {
-  return state.is(Blocks::CANDLE) || state.is(Blocks::WHITE_CANDLE) ||
-         state.is(Blocks::ORANGE_CANDLE) || state.is(Blocks::MAGENTA_CANDLE) ||
-         state.is(Blocks::LIGHT_BLUE_CANDLE) ||
-         state.is(Blocks::YELLOW_CANDLE) || state.is(Blocks::LIME_CANDLE) ||
-         state.is(Blocks::PINK_CANDLE) || state.is(Blocks::GRAY_CANDLE) ||
-         state.is(Blocks::LIGHT_GRAY_CANDLE) || state.is(Blocks::CYAN_CANDLE) ||
-         state.is(Blocks::PURPLE_CANDLE) || state.is(Blocks::BLUE_CANDLE) ||
-         state.is(Blocks::BROWN_CANDLE) || state.is(Blocks::GREEN_CANDLE) ||
-         state.is(Blocks::RED_CANDLE) || state.is(Blocks::BLACK_CANDLE) ||
-         state.is(Blocks::CANDLE_CAKE) ||
-         state.is(Blocks::WHITE_CANDLE_CAKE) ||
-         state.is(Blocks::ORANGE_CANDLE_CAKE) ||
-         state.is(Blocks::MAGENTA_CANDLE_CAKE) ||
-         state.is(Blocks::LIGHT_BLUE_CANDLE_CAKE) ||
-         state.is(Blocks::YELLOW_CANDLE_CAKE) ||
-         state.is(Blocks::LIME_CANDLE_CAKE) ||
-         state.is(Blocks::PINK_CANDLE_CAKE) ||
-         state.is(Blocks::GRAY_CANDLE_CAKE) ||
-         state.is(Blocks::LIGHT_GRAY_CANDLE_CAKE) ||
-         state.is(Blocks::CYAN_CANDLE_CAKE) ||
-         state.is(Blocks::PURPLE_CANDLE_CAKE) ||
-         state.is(Blocks::BLUE_CANDLE_CAKE) ||
-         state.is(Blocks::BROWN_CANDLE_CAKE) ||
-         state.is(Blocks::GREEN_CANDLE_CAKE) ||
-         state.is(Blocks::RED_CANDLE_CAKE) ||
-         state.is(Blocks::BLACK_CANDLE_CAKE);
 }
 
 } // namespace
@@ -136,11 +108,13 @@ void ThrownPotion::tick(World &world) {
 
 void ThrownPotion::dowseFire(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
-  if (state.is(Blocks::FIRE) || state.is(Blocks::SOUL_FIRE)) {
+  if (world.hasTag(state, BlockTag::Fire)) {
     world.removeBlock(pos, false);
-  } else if (isCandleBlock(state) && state.getView("lit") == "true") {
+  } else if ((world.hasTag(state, BlockTag::Candles) ||
+              world.hasTag(state, BlockTag::CandleCakes)) &&
+             state.getView("lit") == "true") {
     world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
-  } else if ((state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE)) &&
+  } else if (world.hasTag(state, BlockTag::Campfires) &&
              state.getView("lit") == "true") {
     world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
   }

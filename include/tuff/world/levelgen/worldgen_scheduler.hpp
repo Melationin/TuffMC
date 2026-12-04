@@ -106,6 +106,9 @@ public:
   const ChunkMap &chunkMap() const noexcept { return *chunkMap_; }
   ChunkGenerator &generator() const noexcept { return generator_; }
 
+  void setTagBundle(std::shared_ptr<const WorldTagBundle> tags);
+  std::shared_ptr<const WorldTagBundle> tagBundle() const;
+
   // Blocking APIs (for tests, probes, benchmarks, and standalone installs).
   BaseChunk &ensureStatus(ChunkTicketPos pos, ChunkStatusId targetStatus);
   void ensureStatusBatch(std::span<const ChunkBatchRequest> requests,
@@ -227,6 +230,7 @@ private:
                       std::uint64_t onlyIfEpoch = 0);
   void finalizeResidencyHolder(const std::shared_ptr<ChunkHolder> &holder);
   void wakeSpatialWaiters(std::vector<ChunkHolder::SpatialWaiter> &woken);
+  void refreshTagBundleFromWorld();
 
   std::unique_ptr<ChunkMap> ownedChunkMap_;
   ChunkMap *chunkMap_ = nullptr;
@@ -236,6 +240,9 @@ private:
   std::shared_ptr<LightOpticalContext> lightContext_;
   GeneratedLightQueue *lightQueue_ = nullptr;
   WorldGenSchedulerConfig config_;
+  mutable std::mutex tagBundleMutex_;
+  std::shared_ptr<const WorldTagBundle> tagBundle_;
+  std::uint64_t tagRevision_ = 0;
 
   // Parallel holder init CV (waits under holder->gen.mtx).
   std::condition_variable initCv_;

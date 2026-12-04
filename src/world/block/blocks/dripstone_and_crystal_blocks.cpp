@@ -3,6 +3,7 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/copper_family.hpp"
 
 #include <algorithm>
 #include <array>
@@ -313,105 +314,6 @@ RandomTickResult buddingAmethystRandomTick(RandomTickAccess &level, Pos pos,
 // ---------------------------------------------------------------------------
 // ChangeOverTimeBlock / WeatheringCopper
 // ---------------------------------------------------------------------------
-struct CopperStageEntry {
-  const Block *block = nullptr;
-  std::uint8_t age = 0; // 0=unaffected, 1=exposed, 2=weathered, 3=oxidized
-  const Block *next = nullptr;
-};
-
-constexpr CopperStageEntry kCopperStages[] = {
-    {&Blocks::COPPER_BLOCK, 0, &Blocks::EXPOSED_COPPER},
-    {&Blocks::EXPOSED_COPPER, 1, &Blocks::WEATHERED_COPPER},
-    {&Blocks::WEATHERED_COPPER, 2, &Blocks::OXIDIZED_COPPER},
-    {&Blocks::OXIDIZED_COPPER, 3, nullptr},
-
-    {&Blocks::CUT_COPPER, 0, &Blocks::EXPOSED_CUT_COPPER},
-    {&Blocks::EXPOSED_CUT_COPPER, 1, &Blocks::WEATHERED_CUT_COPPER},
-    {&Blocks::WEATHERED_CUT_COPPER, 2, &Blocks::OXIDIZED_CUT_COPPER},
-    {&Blocks::OXIDIZED_CUT_COPPER, 3, nullptr},
-
-    {&Blocks::CHISELED_COPPER, 0, &Blocks::EXPOSED_CHISELED_COPPER},
-    {&Blocks::EXPOSED_CHISELED_COPPER, 1, &Blocks::WEATHERED_CHISELED_COPPER},
-    {&Blocks::WEATHERED_CHISELED_COPPER, 2, &Blocks::OXIDIZED_CHISELED_COPPER},
-    {&Blocks::OXIDIZED_CHISELED_COPPER, 3, nullptr},
-
-    {&Blocks::CUT_COPPER_SLAB, 0, &Blocks::EXPOSED_CUT_COPPER_SLAB},
-    {&Blocks::EXPOSED_CUT_COPPER_SLAB, 1, &Blocks::WEATHERED_CUT_COPPER_SLAB},
-    {&Blocks::WEATHERED_CUT_COPPER_SLAB, 2, &Blocks::OXIDIZED_CUT_COPPER_SLAB},
-    {&Blocks::OXIDIZED_CUT_COPPER_SLAB, 3, nullptr},
-
-    {&Blocks::CUT_COPPER_STAIRS, 0, &Blocks::EXPOSED_CUT_COPPER_STAIRS},
-    {&Blocks::EXPOSED_CUT_COPPER_STAIRS, 1, &Blocks::WEATHERED_CUT_COPPER_STAIRS},
-    {&Blocks::WEATHERED_CUT_COPPER_STAIRS, 2, &Blocks::OXIDIZED_CUT_COPPER_STAIRS},
-    {&Blocks::OXIDIZED_CUT_COPPER_STAIRS, 3, nullptr},
-
-    {&Blocks::COPPER_DOOR, 0, &Blocks::EXPOSED_COPPER_DOOR},
-    {&Blocks::EXPOSED_COPPER_DOOR, 1, &Blocks::WEATHERED_COPPER_DOOR},
-    {&Blocks::WEATHERED_COPPER_DOOR, 2, &Blocks::OXIDIZED_COPPER_DOOR},
-    {&Blocks::OXIDIZED_COPPER_DOOR, 3, nullptr},
-
-    {&Blocks::COPPER_TRAPDOOR, 0, &Blocks::EXPOSED_COPPER_TRAPDOOR},
-    {&Blocks::EXPOSED_COPPER_TRAPDOOR, 1, &Blocks::WEATHERED_COPPER_TRAPDOOR},
-    {&Blocks::WEATHERED_COPPER_TRAPDOOR, 2, &Blocks::OXIDIZED_COPPER_TRAPDOOR},
-    {&Blocks::OXIDIZED_COPPER_TRAPDOOR, 3, nullptr},
-
-    {&Blocks::COPPER_BARS, 0, &Blocks::EXPOSED_COPPER_BARS},
-    {&Blocks::EXPOSED_COPPER_BARS, 1, &Blocks::WEATHERED_COPPER_BARS},
-    {&Blocks::WEATHERED_COPPER_BARS, 2, &Blocks::OXIDIZED_COPPER_BARS},
-    {&Blocks::OXIDIZED_COPPER_BARS, 3, nullptr},
-
-    {&Blocks::COPPER_GRATE, 0, &Blocks::EXPOSED_COPPER_GRATE},
-    {&Blocks::EXPOSED_COPPER_GRATE, 1, &Blocks::WEATHERED_COPPER_GRATE},
-    {&Blocks::WEATHERED_COPPER_GRATE, 2, &Blocks::OXIDIZED_COPPER_GRATE},
-    {&Blocks::OXIDIZED_COPPER_GRATE, 3, nullptr},
-
-    {&Blocks::COPPER_BULB, 0, &Blocks::EXPOSED_COPPER_BULB},
-    {&Blocks::EXPOSED_COPPER_BULB, 1, &Blocks::WEATHERED_COPPER_BULB},
-    {&Blocks::WEATHERED_COPPER_BULB, 2, &Blocks::OXIDIZED_COPPER_BULB},
-    {&Blocks::OXIDIZED_COPPER_BULB, 3, nullptr},
-
-    {&Blocks::COPPER_LANTERN, 0, &Blocks::EXPOSED_COPPER_LANTERN},
-    {&Blocks::EXPOSED_COPPER_LANTERN, 1, &Blocks::WEATHERED_COPPER_LANTERN},
-    {&Blocks::WEATHERED_COPPER_LANTERN, 2, &Blocks::OXIDIZED_COPPER_LANTERN},
-    {&Blocks::OXIDIZED_COPPER_LANTERN, 3, nullptr},
-
-    {&Blocks::COPPER_CHEST, 0, &Blocks::EXPOSED_COPPER_CHEST},
-    {&Blocks::EXPOSED_COPPER_CHEST, 1, &Blocks::WEATHERED_COPPER_CHEST},
-    {&Blocks::WEATHERED_COPPER_CHEST, 2, &Blocks::OXIDIZED_COPPER_CHEST},
-    {&Blocks::OXIDIZED_COPPER_CHEST, 3, nullptr},
-
-    {&Blocks::COPPER_GOLEM_STATUE, 0, &Blocks::EXPOSED_COPPER_GOLEM_STATUE},
-    {&Blocks::EXPOSED_COPPER_GOLEM_STATUE, 1,
-     &Blocks::WEATHERED_COPPER_GOLEM_STATUE},
-    {&Blocks::WEATHERED_COPPER_GOLEM_STATUE, 2,
-     &Blocks::OXIDIZED_COPPER_GOLEM_STATUE},
-    {&Blocks::OXIDIZED_COPPER_GOLEM_STATUE, 3, nullptr},
-
-    {&Blocks::LIGHTNING_ROD, 0, &Blocks::EXPOSED_LIGHTNING_ROD},
-    {&Blocks::EXPOSED_LIGHTNING_ROD, 1, &Blocks::WEATHERED_LIGHTNING_ROD},
-    {&Blocks::WEATHERED_LIGHTNING_ROD, 2, &Blocks::OXIDIZED_LIGHTNING_ROD},
-    {&Blocks::OXIDIZED_LIGHTNING_ROD, 3, nullptr},
-
-    {&Blocks::COPPER_CHAIN, 0, &Blocks::EXPOSED_COPPER_CHAIN},
-    {&Blocks::EXPOSED_COPPER_CHAIN, 1, &Blocks::WEATHERED_COPPER_CHAIN},
-    {&Blocks::WEATHERED_COPPER_CHAIN, 2, &Blocks::OXIDIZED_COPPER_CHAIN},
-    {&Blocks::OXIDIZED_COPPER_CHAIN, 3, nullptr},
-};
-
-const CopperStageEntry *findCopperStageRuntime(const Block &block) {
-  static const std::vector<const CopperStageEntry *> kByIndex = [] {
-    std::size_t maxIdx = 0;
-    for (const auto &entry : kCopperStages)
-      maxIdx = std::max<std::size_t>(maxIdx, entry.block->index());
-    std::vector<const CopperStageEntry *> table(maxIdx + 1, nullptr);
-    for (const auto &entry : kCopperStages)
-      table[entry.block->index()] = &entry;
-    return table;
-  }();
-  const std::size_t idx = block.index();
-  return idx < kByIndex.size() ? kByIndex[idx] : nullptr;
-}
-
 BlockState transferProperties(const BlockState &from, const Block &toBlock) {
   BlockState out = toBlock.defaultState();
   for (const auto &prop : from.block().stateDefinition().properties()) {
@@ -431,11 +333,13 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
        level.isContainerOpen(pos))) {
     return RandomTickResult::Applied;
   }
-  const CopperStageEntry *own = findCopperStageRuntime(state.block());
-  if (!own || !own->next)
+  const Block *nextBlock = copperNextOxidized(state.block());
+  const auto ownStage = copperWeatherStage(state.block());
+  if (!nextBlock || !ownStage)
     return RandomTickResult::Applied;
   if (random.nextFloat() >= 0.05688889f)
     return RandomTickResult::Applied;
+  const int ownAge = static_cast<int>(*ownStage);
   int sameAgeCount = 0;
   int olderCount = 0;
   for (int dx = -4; dx <= 4; ++dx) {
@@ -445,13 +349,17 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
       for (int dz = -remY; dz <= remY; ++dz) {
         if (dx == 0 && dy == 0 && dz == 0)
           continue;
-        const CopperStageEntry *neighbor = findCopperStageRuntime(
-            level.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}).block());
-        if (!neighbor)
+        const Block &neighborBlock =
+            level.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}).block();
+        if (!isWeatheringCopper(neighborBlock))
           continue;
-        if (neighbor->age < own->age)
+        const auto neighborStage = copperWeatherStage(neighborBlock);
+        if (!neighborStage)
+          continue;
+        const int neighborAge = static_cast<int>(*neighborStage);
+        if (neighborAge < ownAge)
           return RandomTickResult::Applied;
-        if (neighbor->age > own->age)
+        if (neighborAge > ownAge)
           ++olderCount;
         else
           ++sameAgeCount;
@@ -460,17 +368,17 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
   }
   const float chance = static_cast<float>(olderCount + 1) /
                        static_cast<float>(olderCount + sameAgeCount + 1);
-  const float modifier = (own->age == 0) ? 0.75f : 1.0f;
+  const float modifier = (ownAge == 0) ? 0.75f : 1.0f;
   const float actualChance = chance * chance * modifier;
   if (random.nextFloat() < actualChance) {
-    level.setBlockAndUpdate(pos, transferProperties(state, *own->next));
+    level.setBlockAndUpdate(pos, transferProperties(state, *nextBlock));
     if (state.block().isDoor()) {
       const Pos abovePos = pos.relative(Direction::Up);
       const BlockState aboveState = level.getBlock(abovePos);
       if (aboveState.block().isDoor() &&
           aboveState.getView("half", "lower") == "upper") {
         level.setBlockAndUpdate(abovePos,
-                                transferProperties(aboveState, *own->next));
+                                transferProperties(aboveState, *nextBlock));
       }
     }
   }
@@ -546,10 +454,11 @@ void bindDripstoneAndCrystalRandomTick(Block &block, BlockBehaviours &b) {
   // 注册期 SIOF 安全查表：仅比较/哈希 `&Blocks::*` 链接期指针，不解引用其他 Block。
   static const phmap::flat_hash_map<const Block *, bool> kHasNextCopperStage =
       [] {
+        const auto entries = copperFamilyEntries();
         phmap::flat_hash_map<const Block *, bool> map;
-        map.reserve(std::size(kCopperStages));
-        for (const auto &entry : kCopperStages)
-          map.emplace(entry.block, entry.next != nullptr);
+        map.reserve(entries.size());
+        for (const auto &entry : entries)
+          map.emplace(entry.unwaxed, entry.nextOxidized != nullptr);
         return map;
       }();
   if (const auto it = kHasNextCopperStage.find(&block);

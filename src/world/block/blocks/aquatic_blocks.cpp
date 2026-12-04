@@ -118,8 +118,7 @@ BlockState seagrassUpdateShape(World &world, Pos p, const BlockState &state,
   const BlockState support = world.getBlock(below);
   const bool survives =
       faceSturdy(world, below, support, Direction::Up) &&
-      !world.hasBlockTag(support, "minecraft:cannot_support_seagrass")
-           .value_or(false);
+      !world.hasTag(support, BlockTag::CannotSupportSeagrass);
   if (!survives)
     return airState();
   world.scheduleFluidTick(p, FluidRef(Fluids::water()),
@@ -141,8 +140,7 @@ BlockState tallSeagrassUpdateShape(World &world, Pos p, const BlockState &state,
   const bool survives =
       lower
           ? faceSturdy(world, below, support, Direction::Up) &&
-                !world.hasBlockTag(support, "minecraft:cannot_support_seagrass")
-                     .value_or(false)
+                !world.hasTag(support, BlockTag::CannotSupportSeagrass)
           : support.is(Blocks::TALL_SEAGRASS) &&
                 support.getView("half") == "lower";
   return survives ? state : airState();
@@ -155,28 +153,29 @@ BlockState tallSeagrassUpdateShape(World &world, Pos p, const BlockState &state,
 //   - `CoralPlantBlock` / `BaseCoralPlantBlock`（5 活 + 5 死）：`[dead_]<color>_coral`
 //   - `CoralFanBlock` / `BaseCoralFanBlock`（5 活 + 5 死）：`isCoralFan() && !isCoralWallFan()`
 //   - `CoralWallFanBlock` / `BaseCoralWallFanBlock`（5 活 + 5 死）：`isCoralWallFan()`
-bool isLiveCoralName(std::string_view shortName) {
-  return !shortName.starts_with("dead_");
-}
-
 bool isCoralBlockBlock(const Block &block) {
-  return isLiveCoralName(block.shortName()) &&
-         block.shortName().ends_with("_coral_block");
-}
-
-bool isCoralPlantSuffix(std::string_view n) {
-  return n.ends_with("_coral") && !n.ends_with("_coral_block") &&
-         !n.ends_with("_coral_fan") && !n.ends_with("_coral_wall_fan");
+  return vanillaBlockTagContainsName(BlockTag::CoralBlocks, block.name());
 }
 
 bool isCoralPlantBlock(const Block &block) {
-  const std::string_view n = block.shortName();
-  return isLiveCoralName(n) && isCoralPlantSuffix(n);
+  return vanillaBlockTagContainsName(BlockTag::CoralPlants, block.name());
+}
+
+bool isLiveCoralWallFan(const Block &block) {
+  return vanillaBlockTagContainsName(BlockTag::WallCorals, block.name());
+}
+
+bool isLiveCoralFan(const Block &block) {
+  return block.isCoralFan() &&
+         vanillaBlockTagContainsName(BlockTag::Corals, block.name());
 }
 
 bool isDeadCoralPlantBlock(const Block &block) {
-  const std::string_view n = block.shortName();
-  return !isLiveCoralName(n) && isCoralPlantSuffix(n);
+  return &block == &Blocks::DEAD_TUBE_CORAL ||
+         &block == &Blocks::DEAD_BRAIN_CORAL ||
+         &block == &Blocks::DEAD_BUBBLE_CORAL ||
+         &block == &Blocks::DEAD_FIRE_CORAL ||
+         &block == &Blocks::DEAD_HORN_CORAL;
 }
 
 struct CoralFanPair {
@@ -321,7 +320,8 @@ BlockState coralPlantTypeUpdateShape(World &world, Pos pos,
     world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
                             Fluids::water().tickDelay());
   }
-  if (isLiveCoralName(state.block().shortName()))
+  if (world.hasTag(state, BlockTag::Corals) ||
+      world.hasTag(state, BlockTag::WallCorals))
     tryScheduleCoralDieTick(world, pos, state);
   return state;
 }
@@ -808,9 +808,8 @@ bool seaPickleIsValidBonemealTarget(const World &world, Pos pos,
                                     const BlockState &state) {
   if (state.getView("waterlogged") != "true")
     return false;
-  return blockHasTag(world.getBlock(pos.relative(Direction::Down)),
-                     "minecraft:coral_blocks")
-      .value_or(false);
+  return world.hasTag(world.getBlock(pos.relative(Direction::Down)),
+                      BlockTag::CoralBlocks);
 }
 
 bool bigDripleafIsValidBonemealTarget(const World &world, Pos pos,
@@ -866,9 +865,8 @@ bool seaPickleBonemeal(World &world, Pos pos, const BlockState &state) {
         const Pos p{xStart + x, startY, pos.z - zOffSet + z};
         if (p != pos && world.random.nextInt(6) == 0 &&
             world.getBlock(p).is(Blocks::WATER)) {
-          if (blockHasTag(world.getBlock(p.relative(Direction::Down)),
-                          "minecraft:coral_blocks")
-                  .value_or(false)) {
+          if (world.hasTag(world.getBlock(p.relative(Direction::Down)),
+                           BlockTag::CoralBlocks)) {
             world.setBlock(
                 p, Blocks::SEA_PICKLE.defaultState().with(
                        "pickles", std::to_string(world.random.nextInt(4) + 1)),
@@ -1073,11 +1071,11 @@ void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
   if (isCoralBlockBlock(block)) {
     b.tick = &coralBlockTick;
     b.updateShape = &coralBlockUpdateShape;
-  } else if (isLiveCoralName(block.shortName()) && block.isCoralWallFan()) {
+  } else if (isLiveCoralWallFan(block)) {
     b.onPlace = &liveCoralPlantTypeOnPlace;
     b.tick = &coralWallFanTick;
     b.updateShape = &coralPlantTypeUpdateShape;
-  } else if (isLiveCoralName(block.shortName()) && block.isCoralFan()) {
+  } else if (isLiveCoralFan(block)) {
     b.onPlace = &liveCoralPlantTypeOnPlace;
     b.tick = &coralFanTick;
     b.updateShape = &coralPlantTypeUpdateShape;

@@ -21,9 +21,6 @@ namespace {
 //   * 其它维度保持 `TriState.DEFAULT`，`toBoolean(type.open)` 恒等于当前状态，永不切换。
 // 采样语义对齐 `AttributeType.TRI_STATE` 的 `LerpFunction.ofStep(1.0F)`：`TriState`
 // 不插值，关键帧之间取起始值，因此区间是左闭右开。
-constexpr std::int64_t kEyeblossomPeriod = 24000;
-constexpr std::int64_t kEyeblossomOpenStart = 12600;
-constexpr std::int64_t kEyeblossomOpenEnd = 23401;
 
 bool eyeblossomIsOpenVariant(const BlockState &state) {
   return state.is(Blocks::OPEN_EYEBLOSSOM) ||
@@ -176,13 +173,8 @@ void eyeblossomTick(World &world, Pos pos, const BlockState &state,
 
 // 属性采样：随机刻抽象、方块 `tick` 与 `updateShape` 都走这唯一一份实现。
 std::optional<bool> eyeblossomOpenIn(const World &world) {
-  const DimensionTypeSpec &dim = world.dimension();
-  if (dim.hasFixedTime || dim.defaultClock != "minecraft:overworld")
-    return std::nullopt;
-  std::int64_t ticks = world.dayTime() % kEyeblossomPeriod;
-  if (ticks < 0)
-    ticks += kEyeblossomPeriod;
-  return ticks >= kEyeblossomOpenStart && ticks < kEyeblossomOpenEnd;
+  return EnvironmentAttributes::eyeblossomOpen(world.dimension(),
+                                               world.dayTime());
 }
 
 

@@ -55,6 +55,16 @@ public:
   virtual bool setBlockState(int x, int y, int z, const BlockState &state,
                              int flags) = 0;
   virtual WorldGenRegion *asWorldGenRegion() noexcept { return nullptr; }
+  virtual const WorldTagBundle &tagBundle() const noexcept {
+    return *vanillaTagBundle();
+  }
+  bool hasTag(const BlockState &state, BlockTag tag) const noexcept {
+    return tagBundle().hasTag(state, tag);
+  }
+  std::optional<bool> hasBlockTag(const BlockState &state,
+                                  std::string_view tag) const noexcept {
+    return tagBundle().blocks.contains(tag, state.block().index());
+  }
 };
 
 struct BlockPredicate {

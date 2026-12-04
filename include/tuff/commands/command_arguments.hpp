@@ -140,7 +140,8 @@ struct BlockPredicateInput {
 
   bool matches(const World &world, Pos pos) const;
   bool matches(const BlockState &actual,
-               const BlockEntity *blockEntity = nullptr) const;
+               const BlockEntity *blockEntity = nullptr,
+               const World *world = nullptr) const;
 };
 
 /// 物品输入（`item_id[components]`，对应 `ItemInput`）。

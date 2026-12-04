@@ -26,6 +26,10 @@ namespace picojson {
 class value;
 }
 
+namespace tuff {
+struct WorldTagBundle;
+}
+
 namespace tuff::worldgen {
 
 class NoiseBasedChunkGenerator;
@@ -109,7 +113,8 @@ struct RulePredicate {
   bool resolved = false;
 
   void prepare() noexcept;
-  bool test(const BlockState &state, RandomSource &rng) const;
+  bool test(const BlockState &state, RandomSource &rng,
+            const WorldTagBundle *tags = nullptr) const;
 };
 
 struct ProcessorRule {

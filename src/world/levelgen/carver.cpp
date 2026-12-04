@@ -69,11 +69,12 @@ int floorInt(double v) noexcept {
   return v < static_cast<double>(i) ? i - 1 : i;
 }
 
-bool canReplaceBlock(const ConfiguredCarver &cfg, const BlockState &state) noexcept {
+bool canReplaceBlock(const ConfiguredCarver &cfg, const BlockState &state,
+                     const WorldTagBundle &tags) noexcept {
   if (cfg.replaceableTagId != tuff::kInvalidBlockTagId) [[likely]]
-    return tuff::blockHasTagId(state, cfg.replaceableTagId);
-  const auto match = tuff::blockHasTag(state, cfg.replaceableTag);
-  return match.value_or(false);
+    return tags.blocks.contains(cfg.replaceableTagId, state.block().index());
+  return tags.blocks.contains(cfg.replaceableTag, state.block().index())
+      .value_or(false);
 }
 
 bool canReachChunk(ChunkTicketPos chunkPos, double x, double z, int currentStep,
@@ -106,7 +107,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
                     NoiseChunk &noiseChunk, Aquifer &aquifer, double x,
                     double y, double z, double horizontalRadius,
                     double verticalRadius, CarvingMask &mask,
-                    SkipFn &&shouldSkip) {
+                    const WorldTagBundle &tags, SkipFn &&shouldSkip) {
   const ChunkTicketPos chunkPos = chunk.pos();
   const double centerX = static_cast<double>(chunkPos.x * 16 + 8);
   const double centerZ = static_cast<double>(chunkPos.z * 16 + 8);
@@ -158,7 +159,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
 
         const BlockState existing = chunk.getBlockState(worldX, worldY, worldZ);
         if (cfg.kind == CarverKind::NetherCave) {
-          if (canReplaceBlock(cfg, existing)) {
+          if (canReplaceBlock(cfg, existing, tags)) {
             const BlockState replacement =
                 worldY <= genCtx.minGenY + 31 ? kLava : kCaveAir;
             chunk.setBlockState(worldX, worldY, worldZ, replacement, 3);
@@ -170,7 +171,7 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
         if (existing.is(Blocks::GRASS_BLOCK) || existing.is(Blocks::MYCELIUM)) {
           hasGrass = true;
         }
-        if (!canReplaceBlock(cfg, existing))
+        if (!canReplaceBlock(cfg, existing, tags))
           continue;
         const std::optional<BlockState> state =
             getCarveState(cfg, genCtx, worldX, worldY, worldZ, aquifer);
@@ -232,7 +233,8 @@ void createTunnel(const ConfiguredCarver &cfg,
                   double x, double y, double z, double hMult, double vMult,
                   float thickness, float horizontalRotation,
                   float verticalRotation, int step, int dist, double yScale,
-                  CarvingMask &mask, double floorLevel) {
+                  CarvingMask &mask, double floorLevel,
+                  const WorldTagBundle &tags) {
   LegacyRandomSource random(tunnelSeed);
   const int splitPoint = random.nextInt(dist / 2) + dist / 4;
   const bool steep = random.nextInt(6) == 0;
@@ -280,14 +282,14 @@ void createTunnel(const ConfiguredCarver &cfg,
                    registries, seedA, chunk, noiseChunk, aquifer, x,
                    y, z, hMult, vMult, thickA,
                    horizontalRotation - kHalfPiFloat, verticalRotation / 3.0f,
-                   currentStep, dist, 1.0, mask, floorLevel);
+                   currentStep, dist, 1.0, mask, floorLevel, tags);
       const std::int64_t seedB = random.nextLong();
       const float thickB = random.nextFloat() * 0.5f + 0.5f;
       createTunnel(cfg, genCtx, settings, rs, biomeManager, noiseBiomeReader,
                    registries, seedB, chunk, noiseChunk, aquifer, x,
                    y, z, hMult, vMult, thickB,
                    horizontalRotation + kHalfPiFloat, verticalRotation / 3.0f,
-                   currentStep, dist, 1.0, mask, floorLevel);
+                   currentStep, dist, 1.0, mask, floorLevel, tags);
       return;
     }
 
@@ -298,7 +300,7 @@ void createTunnel(const ConfiguredCarver &cfg,
       carveEllipsoid(cfg, genCtx, settings, rs, biomeManager, noiseBiomeReader,
                      registries, chunk, noiseChunk, aquifer, x, y, z,
                      horizontalRadius * hMult, verticalRadius * vMult, mask,
-                     skipChecker);
+                     tags, skipChecker);
     }
   }
 }
@@ -310,7 +312,8 @@ bool carveCanyon(const ConfiguredCarver &cfg,
                  const BiomeManager::NoiseBiomeReader &noiseBiomeReader,
                  const WorldgenRegistries &registries, ProtoChunk &chunk,
                  NoiseChunk &noiseChunk, RandomSource &rng, Aquifer &aquifer,
-                 ChunkTicketPos sourceChunkPos, CarvingMask &mask) {
+                 ChunkTicketPos sourceChunkPos, CarvingMask &mask,
+                 const WorldTagBundle &tags) {
   const int maxDistance = (kCarverRange * 2 - 1) * 16;
   double x = static_cast<double>((sourceChunkPos.x << 4) + rng.nextInt(16));
   double y = static_cast<double>(cfg.y.sample(rng, genCtx));
@@ -396,7 +399,7 @@ bool carveCanyon(const ConfiguredCarver &cfg,
       }
       carveEllipsoid(cfg, genCtx, settings, rs, biomeManager, noiseBiomeReader,
                      registries, chunk, noiseChunk, aquifer, x, y, z,
-                     horizontalRadius, verticalRadius, mask, skipChecker);
+                     horizontalRadius, verticalRadius, mask, tags, skipChecker);
     }
   }
   return true;
@@ -414,11 +417,13 @@ bool ConfiguredCarver::carve(
     const CarverNoiseBiomeReader &noiseBiomeReader,
     const WorldgenRegistries &registries, ProtoChunk &chunk,
     NoiseChunk &noiseChunk, RandomSource &rng, Aquifer &aquifer,
-    ChunkTicketPos sourceChunkPos, CarvingMask &mask) const {
+    ChunkTicketPos sourceChunkPos, CarvingMask &mask,
+    const WorldTagBundle *tags) const {
+  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
   if (kind == CarverKind::Canyon) {
     return carveCanyon(*this, genCtx, settings, rs, biomeManager,
                        noiseBiomeReader, registries, chunk, noiseChunk, rng,
-                       aquifer, sourceChunkPos, mask);
+                       aquifer, sourceChunkPos, mask, bundle);
   }
 
   const int maxDistance = (kCarverRange * 2 - 1) * 16;
@@ -452,7 +457,7 @@ bool ConfiguredCarver::carve(
       const double vRad = hRad * roomYScale;
       carveEllipsoid(*this, genCtx, settings, rs, biomeManager, noiseBiomeReader,
                      registries, chunk, noiseChunk, aquifer, x + 1.0, y, z,
-                     hRad, vRad, mask, skipChecker);
+                     hRad, vRad, mask, bundle, skipChecker);
       tunnels += rng.nextInt(4);
     }
 
@@ -465,7 +470,7 @@ bool ConfiguredCarver::carve(
       createTunnel(*this, genCtx, settings, rs, biomeManager, noiseBiomeReader,
                    registries, tseed, chunk, noiseChunk, aquifer, x, y,
                    z, hMult, vMult, thickness, hRot, vRot, 0, distance,
-                   defaultYScale, mask, floorLvl);
+                   defaultYScale, mask, floorLvl, bundle);
     }
   }
   return true;

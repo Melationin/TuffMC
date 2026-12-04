@@ -832,6 +832,20 @@ bool WorldTagBundle::hasTag(const Item &item, ItemTag tag) const noexcept {
                         static_cast<std::uint32_t>(item.index()));
 }
 
+bool vanillaBlockTagContainsName(BlockTag tag,
+                                 std::string_view blockName) noexcept {
+  static_assert(std::size(kBuiltinBlockTags) == kBlockTagCount);
+  const auto slot = static_cast<std::size_t>(tag);
+  if (slot >= std::size(kBuiltinBlockTags))
+    return false;
+  const BuiltinTagDesc &desc = kBuiltinBlockTags[slot];
+  for (std::size_t i = 0; i < desc.count; ++i) {
+    if (kBuiltinBlockTagMembers[desc.offset + i] == blockName)
+      return true;
+  }
+  return false;
+}
+
 const std::shared_ptr<const WorldTagBundle> &vanillaTagBundle() {
   static const std::shared_ptr<const WorldTagBundle> kBundle = []() {
     auto bundle = std::make_shared<WorldTagBundle>();

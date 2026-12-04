@@ -576,8 +576,10 @@ void applyProcessorRulePass(const StructureProcessor &proc,
       const BlockState existing =
           region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
       for (const auto &rule : proc.rules) {
-        const bool inOk = rule.inputPredicate.test(info.state, posRng);
-        const bool locOk = rule.locationPredicate.test(existing, posRng);
+        const bool inOk =
+            rule.inputPredicate.test(info.state, posRng, &region.tagBundle());
+        const bool locOk =
+            rule.locationPredicate.test(existing, posRng, &region.tagBundle());
         if (inOk && locOk) {
           info.state = rule.outputState;
           break;
@@ -591,7 +593,8 @@ void applyProcessorRulePass(const StructureProcessor &proc,
       if (removed[i])
         continue;
       auto &info = processed[i];
-      if (!proc.rotTag.empty() && !blockHasTag(info.state, proc.rotTag).value_or(false))
+      if (!proc.rotTag.empty() &&
+          !region.hasBlockTag(info.state, proc.rotTag).value_or(false))
         continue;
       if (proc.integrity < 1.0f) {
         if (useRngForBlockRot) {
@@ -614,7 +617,7 @@ void applyProcessorRulePass(const StructureProcessor &proc,
       const BlockState existing =
           region.getBlockState(processed[i].pos.x, processed[i].pos.y,
                                processed[i].pos.z);
-      if (blockHasTag(existing, proc.protectedTag).value_or(false)) {
+      if (region.hasBlockTag(existing, proc.protectedTag).value_or(false)) {
         removed[i] = true;
       }
     }
@@ -672,8 +675,10 @@ void applyProcessorRulePass(const StructureProcessor &proc,
         const BlockState existing =
             region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
         for (const auto &rule : del.rules) {
-          if (rule.inputPredicate.test(info.state, posRng) &&
-              rule.locationPredicate.test(existing, posRng)) {
+          if (rule.inputPredicate.test(info.state, posRng,
+                                       &region.tagBundle()) &&
+              rule.locationPredicate.test(existing, posRng,
+                                          &region.tagBundle())) {
             if (!(info.state == rule.outputState)) {
               info.state = rule.outputState;
               ++replaced;
@@ -988,7 +993,8 @@ void RulePredicate::prepare() noexcept {
   }
 }
 
-bool RulePredicate::test(const BlockState &state, RandomSource &rng) const {
+bool RulePredicate::test(const BlockState &state, RandomSource &rng,
+                         const WorldTagBundle *tags) const {
   switch (kind) {
   case Kind::AlwaysTrue:
     return true;
@@ -998,11 +1004,13 @@ bool RulePredicate::test(const BlockState &state, RandomSource &rng) const {
     return state.nameView() == blockOrTag;
   case Kind::BlockStateMatch:
     return state == matchState;
-  case Kind::TagMatch:
-    if (resolved) [[likely]]
-      return resolvedTagId != kInvalidBlockTagId &&
-             blockHasTagId(state, resolvedTagId);
-    return blockHasTag(state, blockOrTag).value_or(false);
+  case Kind::TagMatch: {
+    const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
+    if (resolved && resolvedTagId != kInvalidBlockTagId) [[likely]]
+      return bundle.blocks.contains(resolvedTagId, state.block().index());
+    return bundle.blocks.contains(blockOrTag, state.block().index())
+        .value_or(false);
+  }
   case Kind::RandomBlockMatch: {
     const bool match =
         resolved

@@ -673,8 +673,7 @@ public:
     const Pos target = *bee_.hivePos_;
     return !bee_.isTooFarAway(target) && !bee_.hasHome() &&
            bee_.wantsToEnterHive(world) && !hasReachedTarget(target) &&
-           world.hasBlockTag(world.getBlock(target), "minecraft:beehives")
-               .value_or(false);
+           world.hasTag(world.getBlock(target), BlockTag::Beehives);
   }
 
   bool canBeeContinueToUse(World &world) override { return canBeeUse(world); }
@@ -1095,8 +1094,7 @@ public:
       const Pos bp = bee_.blockPosition();
       const Pos belowPos{bp.x, bp.y - i, bp.z};
       const BlockState belowState = world.getBlock(belowPos);
-      if (!world.hasBlockTag(belowState, "minecraft:bee_growables")
-               .value_or(false)) {
+      if (!world.hasTag(belowState, BlockTag::BeeGrowables)) {
         continue;
       }
 
@@ -1516,7 +1514,7 @@ void Bee::dropFlower(World &world) noexcept {
 
 bool Bee::attractsBees(const World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
-  if (!world.hasBlockTag(state, "minecraft:bee_attractive").value_or(false)) {
+  if (!world.hasTag(state, BlockTag::BeeAttractive)) {
     return false;
   }
   if (waterloggedOf(state)) {

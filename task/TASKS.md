@@ -772,3 +772,21 @@
   - `ctest --test-dir build --output-on-failure -j6`：**148 / 148 全部通过**（`33.89 s`，全量测试耗时较合并前 `41.94 s` 下降 19%；其中 `worldgen_g3_structures` `2.35s → 0.78s`、`worldgen_g2_terrain` `1.65s → 0.65s`、`worldgen_carver` `1.65s → 0.57s`、`worldgen_g3_features` `2.13s → 0.87s`）。
   - `worldgen_throughput_benchmark --size 32`（1,024 区块）：纯生成 **`787.6 chunks/s`**（`1,300.2 ms`，`1.27 ms/chunk`，较基线 `190.6 chunks/s` 提升 **4.13×**）；`--size 32 --light --install`：含完整异步双光层 **`407.3 lit chunks/s`**（`2,514.2 ms`，较基线 `179.2 lit chunks/s` 提升 **2.27×**，`light_correct=1024/1024`、`install_mismatch=0/6144`）。
 - **明确没做**：未执行真实 26.1 JVM 服务端整图同种子差分测试。
+
+---
+
+### 2026-12-04 — 批次 1 原版 26.1 高 ROI Bug 速杀 + 批次 2 统一 Tag 架构与硬编码重构 + 网站/README 重设计（153/153 CTest）
+
+- **范围与源码依据（对照只读 Java 26.1 源码，排除实验性特性）**：
+  - **批次 1（Commit `5a5ee1e`）**：
+    - 世界生成与持久化：`server_worlds.cpp` 移除非主世界种子 FNV-1a XOR（对齐 `MinecraftServer.java:458-460`）并接入 `Raids` `SavedData`（`data/minecraft/raids.dat`）；`noise_chunk_generator.cpp` 修复 `Aquifer::shouldScheduleFluidUpdate()` 体素循环外冻结问题与 `levelMinY_`/`levelHeight_` 钳制；`noise_chunk.cpp` 修复 `ensureTerrainInitialized` 非 `finalDensity` 插值器边界与 `CacheOnceState::isYIndependent()`。
+    - 方块与容器：`consumers.cpp` 与 `dripstone_and_crystal_blocks.cpp` 修复铜门氧化/打蜡/刮蜡自毁（`DoorBlock.java:105-107`）与门/活板门红石音效；`block_updates.cpp` 铜箱变种切换保留 `ChestBlockEntity`；`mechanism_and_misc_blocks.cpp` 修复音符盒顶生物头颅静音与左键播放；`containers.cpp` 禁止漏斗/投掷器潜影盒套娃、新增 `StorageContainerAdapter` 支持唱片机/饰纹陶罐/雕纹书架/置物架、修复双铜箱氧化同步、熔炉 `{2, 1}` 抽取顺序与酿造台 `1035` 事件；`block_entity.*`/`storage_entities.*` 补齐全容器 `LockCode` 持久化与开箱校验。
+    - 玩法、配方与网络：`recipe.cpp` 对齐成书复制/地图扩展/烟花合成到强类型组件；`living_entity.cpp` 修复 `RaidOmen` 600 tick 倒计时；`world_tick.cpp`/`random_tick_world.cpp` 将随机刻与降水门控改回 `blockTickPositionReady`（`level <= 32`）；`session_world_interaction.cpp`/`session.cpp` 补齐急迫/挖掘疲劳/潮涌/水下/离地挖矿速度与 `hasDelayedDestroy_`、重生锚复活与 `worldSpawn` 回退，以及进服红石工具包改为 `--debug-redstone-kit` 显式开关。
+  - **批次 2（统一 Tag 架构、硬编码迁移与 26.1 `EnvironmentAttributes`）**：
+    - 统一架构：`scripts/generate_tags_data.py` 从 `assets/protocol775/configuration.bin` 与 26.1 只读源码生成强类型 `BlockTag`（248）、`ItemTag`（207）、`EntityTypeTag`（47）、`BiomeTag`（68）、`StructureTag`（20）；`include/tuff/core/tag_registry.hpp` + `src/core/tag_registry.cpp` 提供统一 `TagLoader`、O(1) 稠密位图 + 零堆分配 `string_view` 透明查找 `CompiledTagRegistry` 与不可变 `WorldTagBundle`（`World::reloadTags` 一次性原子重载全 5 类标签，`server_main.cpp` `/reload` 已接入）；`copper_family.hpp/.cpp` 收口 60 项单源铜氧化/打蜡表。
+    - 全仓迁移（91 个文件）：迁移 `bee.cpp`（`BeeGrowables`）、`walk_node_evaluator.cpp`（`MobInteractableDoors` 铜门寻路）、`thrown_potion.cpp`（34 项蜡烛）、`living_entity.cpp`（攀爬 + `FreezeHurtsExtraTypes` 5× 冰冻伤害）、`entity.hpp`/`living_entity.hpp`（`FreezeImmuneEntityTypes`/`ImmuneToInfested`/`ImmuneToOozing`/`IgnoresPoisonAndRegen`）、`enchantment.cpp`/`potion.cpp`/`command_arguments.cpp`/`loot_table.cpp`（清除冲突局部实体标签表并补齐 26.1 `parched`/`camel_husk`/`zombie_nautilus` 与战利品群系标签）、`WorldGenRegion` 捕获只读 `WorldTagBundle` 快照清除世界生成期静态 `blockHasTag`、4 处铜氧化表合并、5 处避雷针与告示牌/珊瑚/混凝土粉末/潜影盒后缀收口、`BiomeTags`/`StructureTags`（青蛙冷暖变种、`CatSpawner` `#minecraft:cats_spawn_in`、`/locate` 群系 Y 越界修复），以及 `DimensionTypeSpec` + 26.1 `EnvironmentAttributes`（`INCREASED_FIRE_BURNOUT`、`SNOW_GOLEM_MELTS`、`PIGLINS_ZOMBIFY`、`EYEBLOSSOM_OPEN`）。
+  - **文档与官网重设计（`opus-web-v2`）**：按原极简白+青色扁平化风格重设计 `TuffMC-Website`（`index.html`/`styles.css`/`app.js`）与 `README.md`，新增 TuffMC vs Fabric + Lithium 架构维度对比与诚实 Alpha 边界说明。
+- **构建与测试验证**：
+  - `tuff_core` 防火墙零违例；`cmake --build build -j12` 全部 536 目标 0 错误；
+  - `ctest --test-dir build --output-on-failure -j12`：**153 / 153 全部通过**（`29.81 s`，新增 `tag_registry`、`batch1_worldgen_fixes`、`batch1_blocks_containers`、`batch1_gameplay_fixes`、`batch2_tag_migration` 5 套回归测试）。
+- **明确没做**：未运行真实 26.1 JVM 服务端全量联机差分，兼容性结论仅代表源码对照与 C++ 回归测试，不声称与原版服务端完全等价。

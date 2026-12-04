@@ -238,6 +238,8 @@ static_assert(!std::is_polymorphic_v<AbstractFurnaceBlockEntity>);
 
 // 容器方块分类辅助函数。
 bool isAnyChestBlock(const BlockState &state);
+bool canChestsConnect(const World &world, const BlockState &a,
+                      const BlockState &b);
 bool canChestsConnect(const BlockState &a, const BlockState &b);
 
 // 世界生命周期集成接口：由方块放置回调、存档导入与 World::tick 调用。

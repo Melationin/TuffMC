@@ -40,11 +40,6 @@ constexpr double kPi = std::numbers::pi;
 constexpr float kDegToRad = static_cast<float>(kPi / 180.0);
 constexpr float kRadToDeg = static_cast<float>(180.0 / kPi);
 
-bool isIllagerType(std::string_view typeId) noexcept {
-  return typeId == "minecraft:evoker" || typeId == "minecraft:illusioner" ||
-         typeId == "minecraft:pillager" || typeId == "minecraft:vindicator";
-}
-
 bool isRaidTargetVillagerOrGolem(const LivingEntity &e) noexcept {
   return dynamic_cast<const AbstractVillager *>(&e) != nullptr ||
          e.typeName() == "minecraft:iron_golem";
@@ -1474,7 +1469,7 @@ bool AbstractIllager::canAttack(const LivingEntity &target) const {
 bool AbstractIllager::considersEntityAsAlly(const Entity &other) const {
   if (Raider::considersEntityAsAlly(other))
     return true;
-  return isIllagerType(other.typeName());
+  return tagBundle().hasTag(other.typeName(), EntityTypeTag::IllagerFriends);
 }
 
 // ===========================================================================

@@ -214,7 +214,9 @@ public:
   virtual bool ignoreExplosion(World &world) const;
   virtual ProjectileDeflection deflection(const Projectile &projectile) const {
     (void)projectile;
-    return ProjectileDeflection::None;
+    return tagBundle().hasTag(typeName(), EntityTypeTag::DeflectsProjectiles)
+               ? ProjectileDeflection::Reverse
+               : ProjectileDeflection::None;
   }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isPushable() const { return false; }
@@ -349,6 +351,9 @@ public:
 
   const EntityType &type() const { return *type_; }
   const std::string &typeName() const { return type_->name; }
+  const WorldTagBundle &tagBundle() const noexcept {
+    return lastWorld_ ? lastWorld_->tagBundle() : *vanillaTagBundle();
+  }
   int id = 0;
   // 持久化 UUID；仅用于存档与命令引用，绝不作为运行时网络协议或追踪会话的实体 ID。
   std::array<std::int32_t, 4> uuid{};
@@ -480,7 +485,11 @@ public:
     entityData_.set(kDataTicksFrozenId, clamped);
   }
   virtual int ticksRequiredToFreeze() const { return kBaseTicksRequiredToFreeze; }
-  virtual bool canFreeze() const { return !isRemoved(); }
+  virtual bool canFreeze() const {
+    return !isRemoved() &&
+           !tagBundle().hasTag(typeName(),
+                               EntityTypeTag::FreezeImmuneEntityTypes);
+  }
   bool isFullyFrozen() const {
     return ticksFrozen() >= ticksRequiredToFreeze();
   }
@@ -563,7 +572,7 @@ public:
   virtual bool is(const Entity &other) const { return this == &other; }
   void setInvulnerable(bool value) noexcept { invulnerable = value; }
   bool isInvulnerable() const noexcept { return invulnerable; }
-  virtual void onAddedToWorld(World &world) { (void)world; }
+  virtual void onAddedToWorld(World &world) { lastWorld_ = &world; }
   virtual void onRemovedFromWorld(World &world) { (void)world; }
 
   void baseTick(World &world);
@@ -707,6 +716,7 @@ protected:
                                     const EntityDimensions &previous);
   bool removed_ = false;
   bool firstTick_ = true;
+  World *lastWorld_ = nullptr;
   const EntityType *type_ = nullptr;
   EntityDimensions dimensions_;
   float eyeHeight_ = 1.53f;

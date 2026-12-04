@@ -69,6 +69,9 @@ public:
     return feature_detail::regionSetBlockState(region_, x, y, z, state, flags);
   }
   WorldGenRegion *asWorldGenRegion() noexcept override { return &region_; }
+  const WorldTagBundle &tagBundle() const noexcept override {
+    return region_.tagBundle();
+  }
 
 private:
   WorldGenRegion &region_;
@@ -91,6 +94,9 @@ public:
   bool setBlockState(int x, int y, int z, const BlockState &state,
                      int flags) override {
     return world_.isLoaded({x, y, z}) && world_.setBlock({x, y, z}, state, flags);
+  }
+  const WorldTagBundle &tagBundle() const noexcept override {
+    return world_.tagBundle();
   }
 
 private:
@@ -237,9 +243,10 @@ std::string_view dirNameLower(Direction d) noexcept {
   return "north";
 }
 
-bool matchesHolderSet(const BlockState &s, std::string_view tag,
+bool matchesHolderSet(const FeatureBlockAccess &region, const BlockState &s,
+                      std::string_view tag,
                       const std::vector<std::string> &ids) {
-  if (!tag.empty() && blockHasTag(s, tag).value_or(false))
+  if (!tag.empty() && region.hasBlockTag(s, tag).value_or(false))
     return true;
   if (!ids.empty()) {
     const std::string_view name = s.nameView();
@@ -252,10 +259,8 @@ bool matchesHolderSet(const BlockState &s, std::string_view tag,
 }
 
 bool validTreePos(const FeatureBlockAccess &region, Pos p) {
-  static const std::uint16_t kTag =
-      findBlockTagId("minecraft:replaceable_by_trees");
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return s.isAir() || (kTag != kInvalidBlockTagId && blockHasTagId(s, kTag));
+  return s.isAir() || region.hasTag(s, BlockTag::ReplaceableByTrees);
 }
 
 bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
@@ -265,7 +270,7 @@ bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
   if (!cfg.trunkCanGrowThroughTag.empty() ||
       !cfg.trunkCanGrowThroughIds.empty()) {
     const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-    return matchesHolderSet(s, cfg.trunkCanGrowThroughTag,
+    return matchesHolderSet(region, s, cfg.trunkCanGrowThroughTag,
                             cfg.trunkCanGrowThroughIds);
   }
   return false;
@@ -273,11 +278,10 @@ bool trunkValidTreePos(const ConfiguredFeature::TreeConfig &cfg,
 
 bool isTrunkFree(const ConfiguredFeature::TreeConfig &cfg,
                  const FeatureBlockAccess &region, Pos p) {
-  static const std::uint16_t kLogs = findBlockTagId("minecraft:logs");
   if (trunkValidTreePos(cfg, region, p))
     return true;
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return kLogs != kInvalidBlockTagId && blockHasTagId(s, kLogs);
+  return region.hasTag(s, BlockTag::Logs);
 }
 
 bool isVineAt(const FeatureBlockAccess &region, Pos p) {
@@ -285,9 +289,8 @@ bool isVineAt(const FeatureBlockAccess &region, Pos p) {
 }
 
 bool isAirOrLeavesAt(const FeatureBlockAccess &region, Pos p) {
-  static const std::uint16_t kLeaves = findBlockTagId("minecraft:leaves");
   const BlockState s = regionGetBlockState(region, p.x, p.y, p.z);
-  return s.isAir() || (kLeaves != kInvalidBlockTagId && blockHasTagId(s, kLeaves));
+  return s.isAir() || region.hasTag(s, BlockTag::Leaves);
 }
 
 void placeBelowTrunkBlock(const ConfiguredFeature::TreeConfig &cfg,
@@ -371,7 +374,7 @@ bool canPlaceMangroveRoot(const ConfiguredFeature::RootPlacerConfig &rp,
   if (validTreePos(region, pos))
     return true;
   const BlockState s = regionGetBlockState(region, pos.x, pos.y, pos.z);
-  return matchesHolderSet(s, rp.canGrowThroughTag, rp.canGrowThroughIds);
+  return matchesHolderSet(region, s, rp.canGrowThroughTag, rp.canGrowThroughIds);
 }
 
 BlockState potentiallyWaterlogged(const FeatureBlockAccess &region, Pos pos,
@@ -451,7 +454,7 @@ bool placeMangroveRoots(const ConfiguredFeature::RootPlacerConfig &rp,
   for (const Pos &rootPos : rootPositions) {
     const BlockState cur =
         regionGetBlockState(region, rootPos.x, rootPos.y, rootPos.z);
-    if (matchesHolderSet(cur, rp.muddyRootsInTag, rp.muddyRootsInIds)) {
+    if (matchesHolderSet(region, cur, rp.muddyRootsInTag, rp.muddyRootsInIds)) {
       BlockState mr = rp.muddyRootsProvider.getState(rng, rootPos);
       mr = potentiallyWaterlogged(region, rootPos, mr);
       if (regionSetBlockState(region, rootPos.x, rootPos.y, rootPos.z, mr, 19))
@@ -1613,9 +1616,8 @@ void runTreeDecorators(
         for (Direction d : {Direction::Down, Direction::Up, Direction::North,
                             Direction::South, Direction::West, Direction::East}) {
           const Pos nb = pos.relative(d);
-          if (!blockHasTag(regionGetBlockState(region, nb.x, nb.y, nb.z),
-                           "minecraft:logs")
-                   .value_or(false)) {
+          if (!region.hasTag(regionGetBlockState(region, nb.x, nb.y, nb.z),
+                             BlockTag::Logs)) {
             allLogs = false;
             break;
           }
@@ -1719,7 +1721,7 @@ void updateTreeLeaves(FeatureBlockAccess &region, int minX, int minY, int minZ,
         continue;
       const BlockState nbState = regionGetBlockState(region, nb.x, nb.y, nb.z);
       std::optional<int> dist;
-      if (blockHasTag(nbState, "minecraft:logs").value_or(false))
+      if (region.hasTag(nbState, BlockTag::Logs))
         dist = 0;
       else if (nbState.hasProperty("distance")) {
         const std::string_view dv = nbState.getView("distance");
@@ -2218,7 +2220,7 @@ bool placeHugeMushroomFeature(bool isRed,
         const BlockState s =
             regionGetBlockState(region, origin.x + dx, origin.y + dy,
                                 origin.z + dz);
-        if (!s.isAir() && !blockHasTag(s, "minecraft:leaves").value_or(false))
+        if (!s.isAir() && !region.hasTag(s, BlockTag::Leaves))
           return false;
       }
     }
@@ -2227,7 +2229,7 @@ bool placeHugeMushroomFeature(bool isRed,
   auto placeMush = [&](Pos pos, const BlockState &newState) {
     const BlockState cur = regionGetBlockState(region, pos.x, pos.y, pos.z);
     if (cur.isAir() ||
-        blockHasTag(cur, "minecraft:replaceable_by_mushrooms").value_or(false)) {
+        region.hasTag(cur, BlockTag::ReplaceableByMushrooms)) {
       regionSetBlockState(region, pos.x, pos.y, pos.z, newState, 2);
     }
   };

@@ -2,6 +2,7 @@
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
@@ -28,31 +29,9 @@
 namespace tuff {
 namespace {
 
-bool isFallbackHotBiomeForSnowGolem(std::string_view biomeId) {
-  return biomeId == "minecraft:desert" || biomeId == "minecraft:savanna" ||
-         biomeId == "minecraft:savanna_plateau" ||
-         biomeId == "minecraft:windswept_savanna" ||
-         biomeId == "minecraft:badlands" ||
-         biomeId == "minecraft:eroded_badlands" ||
-         biomeId == "minecraft:wooded_badlands" ||
-         biomeId == "minecraft:nether_wastes" ||
-         biomeId == "minecraft:crimson_forest" ||
-         biomeId == "minecraft:warped_forest" ||
-         biomeId == "minecraft:soul_sand_valley" ||
-         biomeId == "minecraft:basalt_deltas";
-}
-
 bool shouldSnowGolemMelt(const World &world, Pos pos) {
-  if (world.dimension().waterEvaporates) {
-    return true;
-  }
-  const std::string_view biomeId = world.getBiome(pos);
-  if (world.spawnRegistries != nullptr) {
-    if (const auto *climate = world.spawnRegistries->findBiomeClimate(biomeId)) {
-      return climate->temperature > 1.0f;
-    }
-  }
-  return isFallbackHotBiomeForSnowGolem(biomeId);
+  return EnvironmentAttributes::snowGolemMelts(world.dimension(),
+                                               world.getBiome(pos));
 }
 
 bool canSnowLayerSurvive(World &world, Pos snowPos) {
@@ -61,12 +40,10 @@ bool canSnowLayerSurvive(World &world, Pos snowPos) {
     return false;
   }
   const BlockState supportState = world.getBlock(belowPos);
-  if (world.hasBlockTag(supportState, "minecraft:cannot_support_snow_layer")
-          .value_or(false)) {
+  if (world.hasTag(supportState, BlockTag::CannotSupportSnowLayer)) {
     return false;
   }
-  return world.hasBlockTag(supportState, "minecraft:support_override_snow_layer")
-             .value_or(false) ||
+  return world.hasTag(supportState, BlockTag::SupportOverrideSnowLayer) ||
          faceSturdy(world, belowPos, supportState, Direction::Up,
                     SupportType::Full) ||
          (supportState.is(Blocks::SNOW) &&
@@ -499,73 +476,37 @@ Direction copperGolemHorizontalDirectionFromYRot(float yRot) noexcept {
 
 const Block &
 copperGolemStatueBlockForWeatherState(CopperWeatherState s) noexcept {
-  switch (s) {
-  case CopperWeatherState::Unaffected:
-    return Blocks::COPPER_GOLEM_STATUE;
-  case CopperWeatherState::Exposed:
-    return Blocks::EXPOSED_COPPER_GOLEM_STATUE;
-  case CopperWeatherState::Weathered:
-    return Blocks::WEATHERED_COPPER_GOLEM_STATUE;
-  case CopperWeatherState::Oxidized:
-    return Blocks::OXIDIZED_COPPER_GOLEM_STATUE;
-  }
-  return Blocks::COPPER_GOLEM_STATUE;
+  const Block *block = copperVariantForStage(
+      Blocks::COPPER_GOLEM_STATUE,
+      static_cast<CopperWeatherStage>(static_cast<int>(s)), false);
+  return block ? *block : Blocks::COPPER_GOLEM_STATUE;
 }
 
 std::optional<CopperWeatherState>
 weatherStateForCopperGolemStatueBlock(const Block &block) noexcept {
-  if (&block == &Blocks::COPPER_GOLEM_STATUE ||
-      &block == &Blocks::WAXED_COPPER_GOLEM_STATUE) {
-    return CopperWeatherState::Unaffected;
-  }
-  if (&block == &Blocks::EXPOSED_COPPER_GOLEM_STATUE ||
-      &block == &Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE) {
-    return CopperWeatherState::Exposed;
-  }
-  if (&block == &Blocks::WEATHERED_COPPER_GOLEM_STATUE ||
-      &block == &Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE) {
-    return CopperWeatherState::Weathered;
-  }
-  if (&block == &Blocks::OXIDIZED_COPPER_GOLEM_STATUE ||
-      &block == &Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE) {
-    return CopperWeatherState::Oxidized;
-  }
-  return std::nullopt;
+  if (!vanillaTagBundle()->hasTag(block, BlockTag::CopperGolemStatues))
+    return std::nullopt;
+  const auto stage = copperWeatherStage(block);
+  if (!stage)
+    return std::nullopt;
+  return static_cast<CopperWeatherState>(static_cast<int>(*stage));
 }
 
 const Block &copperChestBlockForWeatherState(CopperWeatherState s) noexcept {
-  switch (s) {
-  case CopperWeatherState::Unaffected:
-    return Blocks::COPPER_CHEST;
-  case CopperWeatherState::Exposed:
-    return Blocks::EXPOSED_COPPER_CHEST;
-  case CopperWeatherState::Weathered:
-    return Blocks::WEATHERED_COPPER_CHEST;
-  case CopperWeatherState::Oxidized:
-    return Blocks::OXIDIZED_COPPER_CHEST;
-  }
-  return Blocks::COPPER_CHEST;
+  const Block *block = copperVariantForStage(
+      Blocks::COPPER_CHEST,
+      static_cast<CopperWeatherStage>(static_cast<int>(s)), false);
+  return block ? *block : Blocks::COPPER_CHEST;
 }
 
 std::optional<CopperWeatherState>
 copperWeatherStateFromCopperBlock(const Block &block) noexcept {
-  if (&block == &Blocks::COPPER_BLOCK ||
-      &block == &Blocks::WAXED_COPPER_BLOCK) {
-    return CopperWeatherState::Unaffected;
-  }
-  if (&block == &Blocks::EXPOSED_COPPER ||
-      &block == &Blocks::WAXED_EXPOSED_COPPER) {
-    return CopperWeatherState::Exposed;
-  }
-  if (&block == &Blocks::WEATHERED_COPPER ||
-      &block == &Blocks::WAXED_WEATHERED_COPPER) {
-    return CopperWeatherState::Weathered;
-  }
-  if (&block == &Blocks::OXIDIZED_COPPER ||
-      &block == &Blocks::WAXED_OXIDIZED_COPPER) {
-    return CopperWeatherState::Oxidized;
-  }
-  return std::nullopt;
+  if (!vanillaTagBundle()->hasTag(block, BlockTag::Copper))
+    return std::nullopt;
+  const auto stage = copperWeatherStage(block);
+  if (!stage)
+    return std::nullopt;
+  return static_cast<CopperWeatherState>(static_cast<int>(*stage));
 }
 
 namespace {
@@ -781,8 +722,11 @@ bool CopperGolem::readyForShearing() const {
   const ItemStack &antenna = getItemBySlot(kEquipmentSlotAntenna);
   if (antenna.empty() || !antenna.item())
     return false;
-  return itemHasTag(*antenna.item(), "minecraft:shearable_from_copper_golem")
-      .value_or(false);
+  return lastWorld_ != nullptr
+             ? lastWorld_->hasTag(*antenna.item(),
+                                  ItemTag::ShearableFromCopperGolem)
+             : vanillaTagBundle()->hasTag(*antenna.item(),
+                                          ItemTag::ShearableFromCopperGolem);
 }
 
 void CopperGolem::spawn(World &world, CopperWeatherState weatherState) {
@@ -1133,7 +1077,7 @@ void CopperGolem::tickTransportBehavior(World &world) {
   const bool pickingUp = mainHand.empty();
   const auto isWantedChest = [&](const BlockState &s) {
     if (pickingUp) {
-      return world.hasBlockTag(s, "minecraft:copper_chests").value_or(false);
+      return world.hasTag(s, BlockTag::CopperChests);
     }
     return s.is(Blocks::CHEST) || s.is(Blocks::TRAPPED_CHEST);
   };

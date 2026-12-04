@@ -161,6 +161,14 @@ void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
 }
 
 void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
+  if (hit.entity &&
+      world.hasTag(hit.entity->typeName(),
+                   EntityTypeTag::RedirectableProjectile)) {
+    if (auto *proj = dynamic_cast<Projectile *>(hit.entity)) {
+      proj->deflect(world, ProjectileDeflection::AimDeflect, getOwner(world),
+                    true);
+    }
+  }
   world.gameEvent(GameEventId::ProjectileLand, hit.location,
                   GameEventContext::of(this));
 }
@@ -170,7 +178,9 @@ bool Projectile::deflect(World &world, ProjectileDeflection deflection,
   (void)byAttack;
   if (deflection == ProjectileDeflection::None)
     return false;
-  if (deflectingEntity && deflectingEntity->typeName() == "minecraft:breeze") {
+  if (deflectingEntity &&
+      world.hasTag(deflectingEntity->typeName(),
+                   EntityTypeTag::DeflectsProjectiles)) {
     world.playEntitySound("minecraft:entity.breeze.deflect",
                           SoundSource::Hostile, *deflectingEntity, 1.0f, 1.0f);
   }
@@ -634,7 +644,7 @@ void ThrownTrident::onHitBlock(World &world, const BlockHitResult &hit) {
   AbstractArrow::onHitBlock(world, hit);
   world.playSound("minecraft:item.trident.hit_ground", SoundSource::Players,
                   position, 1.0f, 1.0f);
-  if (state.block().shortName().ends_with("lightning_rod")) {
+  if (world.hasTag(state, BlockTag::LightningRods)) {
     tryTriggerChanneling(world, hit.pos, true);
   }
 }
@@ -1057,7 +1067,7 @@ void LightningBolt::powerLightningRod(World &world) {
   if (!world.isLoaded(strikePos))
     return;
   const BlockState state = world.getBlock(strikePos);
-  if (!state.block().shortName().ends_with("lightning_rod"))
+  if (!world.hasTag(state, BlockTag::LightningRods))
     return;
   world.setBlock(strikePos, state.with(PropertyKind::Powered, std::uint8_t{1}),
                  3);

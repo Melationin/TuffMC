@@ -28,15 +28,6 @@ constexpr double kClimbingMaxHoriz = 0.15;
 constexpr double kClimbingMinVert = -0.15;
 constexpr double kPi = std::numbers::pi;
 
-bool isClimbableBlock(const BlockState &state) {
-  return state.is(Blocks::LADDER) || state.is(Blocks::VINE) ||
-         state.is(Blocks::SCAFFOLDING) || state.is(Blocks::WEEPING_VINES) ||
-         state.is(Blocks::WEEPING_VINES_PLANT) ||
-         state.is(Blocks::TWISTING_VINES) ||
-         state.is(Blocks::TWISTING_VINES_PLANT) ||
-         state.is(Blocks::CAVE_VINES) || state.is(Blocks::CAVE_VINES_PLANT);
-}
-
 bool trapdoorUsableAsLadder(World &world, Pos pos, const BlockState &state) {
   if (!state.block().isTrapdoor() || state.getView("open") != "true")
     return false;
@@ -1572,7 +1563,8 @@ bool LivingEntity::onClimbable(World &world) {
                      static_cast<int>(std::floor(position.y)),
                      static_cast<int>(std::floor(position.z))};
   const BlockState state = world.getBlock(blockPos);
-  if (isClimbableBlock(state) || trapdoorUsableAsLadder(world, blockPos, state)) {
+  if (world.hasTag(state, BlockTag::Climbable) ||
+      trapdoorUsableAsLadder(world, blockPos, state)) {
     lastClimbablePos_ = blockPos;
     return true;
   }
@@ -1879,6 +1871,10 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
 
   if (damage < 0.0f)
     damage = 0.0f;
+  if ((source.isFreezing || source.kind == DamageKind::Freeze) &&
+      isFreezeHurtsExtraType()) {
+    damage *= 5.0f;
+  }
 
   float blocked = applyItemBlocking(world, source, damage);
   if (blocked <= 0.0f && isBlocking() && damage > 0.0f &&

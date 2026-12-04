@@ -27,30 +27,6 @@ constexpr double kPi = std::numbers::pi;
 constexpr float kPiF = static_cast<float>(std::numbers::pi);
 constexpr int kDrowningDamageIntervalStop = -20;
 
-/// 对应原版 `EntityTypeTags.NOT_SCARY_FOR_PUFFERFISH`（26.1 `EntityTypeTagsProvider.java:144-157`）。
-bool isNotScaryForPufferfish(std::string_view typeId) {
-  static constexpr std::array<std::string_view, 13> kNotScary{{
-      "minecraft:turtle",
-      "minecraft:guardian",
-      "minecraft:elder_guardian",
-      "minecraft:cod",
-      "minecraft:pufferfish",
-      "minecraft:salmon",
-      "minecraft:tropical_fish",
-      "minecraft:dolphin",
-      "minecraft:squid",
-      "minecraft:glow_squid",
-      "minecraft:tadpole",
-      "minecraft:nautilus",
-      "minecraft:zombie_nautilus",
-  }};
-  for (std::string_view entry : kNotScary) {
-    if (typeId == entry)
-      return true;
-  }
-  return false;
-}
-
 bool isScaryForPufferfish(const LivingEntity &self,
                           const LivingEntity &target) {
   if (&target == &self || !target.canBeSeenByAnyone())
@@ -58,7 +34,8 @@ bool isScaryForPufferfish(const LivingEntity &self,
   if (const auto *player = dynamic_cast<const ServerPlayer *>(&target)) {
     return !player->creative && !player->spectator;
   }
-  return !isNotScaryForPufferfish(target.typeName());
+  return !self.tagBundle().hasTag(target.typeName(),
+                                  EntityTypeTag::NotScaryForPufferfish);
 }
 
 // ---------------------------------------------------------------------------

@@ -321,7 +321,10 @@ float Session::blockDestroyProgress(const BlockState &state,
     return 0.0f;
   if (hardness == 0.0f)
     return 1.0f;
-  float speed = held.empty() ? 1.0f : held.destroySpeed(state);
+  float speed = held.empty()
+                    ? 1.0f
+                    : held.destroySpeed(state,
+                                        world_ ? &world_->tagBundle() : nullptr);
   if (speed > 1.0f) {
     const int eff = held.enchantmentLevel("minecraft:efficiency");
     if (eff > 0)
@@ -368,7 +371,11 @@ float Session::blockDestroyProgress(const BlockState &state,
     if (!playerEntity_->onGround)
       speed /= 5.0f;
   }
-  const int modifier = blockCanHarvestWithTool(state, held) ? 30 : 100;
+  const bool canHarvest =
+      !blockRequiresCorrectToolForDrops(state) ||
+      (!held.empty() &&
+       held.isCorrectToolForDrops(state, world_ ? &world_->tagBundle() : nullptr));
+  const int modifier = canHarvest ? 30 : 100;
   return speed / hardness / static_cast<float>(modifier);
 }
 
@@ -434,7 +441,12 @@ bool Session::tryDestroyBlock(Pos targetPos) {
                       GameEventContext::of(playerEntity_.get(), destroyState));
   }
   if (nonCreativePlay && removed && !destroyState.isAir()) {
-    if (blockCanHarvestWithTool(destroyState, held)) {
+    const bool canHarvest =
+        !blockRequiresCorrectToolForDrops(destroyState) ||
+        (!held.empty() &&
+         held.isCorrectToolForDrops(destroyState,
+                                    world_ ? &world_->tagBundle() : nullptr));
+    if (canHarvest) {
       BlockLootOptions opts;
       opts.tool = &held;
       opts.breaker = playerEntity_.get();
@@ -479,7 +491,7 @@ bool Session::tryDestroyBlock(Pos targetPos) {
           playerEntity_->broadcastBreakEvent(*world_, EquipmentSlot::MainHand);
       }
     }
-    if (isGuardedByPiglins(old)) {
+    if (isGuardedByPiglins(*world_, old)) {
       PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
     }
   }

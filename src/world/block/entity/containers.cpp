@@ -54,17 +54,6 @@ inline Direction horizontalCounterClockWise(Direction d) {
   return horizontalClockWise(horizontalClockWise(horizontalClockWise(d)));
 }
 
-inline bool isBlockTypeInCopperChestFamily(const BlockState &state) {
-  return state.is(Blocks::COPPER_CHEST) ||
-         state.is(Blocks::EXPOSED_COPPER_CHEST) ||
-         state.is(Blocks::WEATHERED_COPPER_CHEST) ||
-         state.is(Blocks::OXIDIZED_COPPER_CHEST) ||
-         state.is(Blocks::WAXED_COPPER_CHEST) ||
-         state.is(Blocks::WAXED_EXPOSED_COPPER_CHEST) ||
-         state.is(Blocks::WAXED_WEATHERED_COPPER_CHEST) ||
-         state.is(Blocks::WAXED_OXIDIZED_COPPER_CHEST);
-}
-
 bool isChestBlocked(const World &world, Pos pos) {
   if (isRedstoneConductor(world.getBlock(pos.relative(Direction::Up))))
     return true;
@@ -1552,10 +1541,20 @@ bool isAnyChestBlock(const BlockState &state) {
   return state.block().isChest();
 }
 
+bool canChestsConnect(const World &world, const BlockState &a,
+                      const BlockState &b) {
+  if (a.sameBlock(b))
+    return true;
+  return world.hasTag(a, BlockTag::CopperChests) &&
+         world.hasTag(b, BlockTag::CopperChests);
+}
+
 bool canChestsConnect(const BlockState &a, const BlockState &b) {
   if (a.sameBlock(b))
     return true;
-  return isBlockTypeInCopperChestFamily(a) && isBlockTypeInCopperChestFamily(b);
+  const auto tags = vanillaTagBundle();
+  return tags->hasTag(a, BlockTag::CopperChests) &&
+         tags->hasTag(b, BlockTag::CopperChests);
 }
 
 // ---------------------------------------------------------------------------
@@ -1887,7 +1886,7 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
     if (type != "single") {
       const Pos partnerPos = chestConnectedBlockPos(pos, state);
       const BlockState partnerState = world.getBlock(partnerPos);
-      if (canChestsConnect(state, partnerState) &&
+      if (canChestsConnect(world, state, partnerState) &&
           partnerState.getView("type", "single") != "single" &&
           partnerState.getView("facing") == state.getView("facing")) {
         if (!ignoreBeingBlocked && isChestBlocked(world, partnerPos))
@@ -1982,7 +1981,7 @@ std::optional<Direction> candidateChestPartnerFacing(const World &world,
                                                      Pos pos, Direction dir,
                                                      const BlockState &base) {
   const BlockState neighbour = world.getBlock(pos.relative(dir));
-  if (canChestsConnect(base, neighbour) &&
+  if (canChestsConnect(world, base, neighbour) &&
       neighbour.getView("type", "single") == "single") {
     return directionFromString(neighbour.getView("facing", "north"));
   }
@@ -2066,7 +2065,7 @@ BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
   const bool isHorizontal =
       direction == Direction::North || direction == Direction::South ||
       direction == Direction::West || direction == Direction::East;
-  if (canChestsConnect(state, neighbor) && isHorizontal) {
+  if (canChestsConnect(world, state, neighbor) && isHorizontal) {
     const std::string_view neighbourType = neighbor.getView("type", "single");
     if (state.getView("type", "single") == "single" &&
         neighbourType != "single" &&
@@ -2078,8 +2077,8 @@ BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
              chestConnectedDirection(state) == direction) {
     updated = state.with("type", "single");
   }
-  if (isBlockTypeInCopperChestFamily(state) &&
-      isBlockTypeInCopperChestFamily(neighbor)) {
+  if (world.hasTag(state, BlockTag::CopperChests) &&
+      world.hasTag(neighbor, BlockTag::CopperChests)) {
     if (updated.getView("type", "single") != "single" &&
         chestConnectedDirection(updated) == direction) {
       BlockState synced = neighbor.block().defaultState();
@@ -2198,9 +2197,10 @@ ItemStack consumeDispensedItem(const DispenseSource &source, const Item &item,
   return stack.count > 0 ? stack : ItemStack{};
 }
 
-bool canLightFlameTarget(const BlockState &state) {
-  if (!(state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE) ||
-        state.block().isCandle() || state.block().isCandleCake()))
+bool canLightFlameTarget(const World &world, const BlockState &state) {
+  if (!(world.hasTag(state, BlockTag::Campfires) ||
+        world.hasTag(state, BlockTag::Candles) ||
+        world.hasTag(state, BlockTag::CandleCakes)))
     return false;
   if (state.block().isWaterloggedHost() && waterloggedOf(state))
     return false;
@@ -2209,10 +2209,8 @@ bool canLightFlameTarget(const BlockState &state) {
 
 bool canSurviveFireAt(World &world, Pos p, bool soul) {
   if (soul) {
-    return world
-        .hasBlockTag(world.getBlock(p.relative(Direction::Down)),
-                     "minecraft:soul_fire_base_blocks")
-        .value_or(false);
+    return world.hasTag(world.getBlock(p.relative(Direction::Down)),
+                        BlockTag::SoulFireBaseBlocks);
   }
   const Pos below = p.relative(Direction::Down);
   const BlockState belowState = world.getBlock(below);
@@ -2256,7 +2254,7 @@ ItemStack dispenseFlintAndSteel(const DispenseSource &source, const Item &,
     }
     return stack;
   }
-  if (canLightFlameTarget(targetState)) {
+  if (canLightFlameTarget(source.world, targetState)) {
     source.world.setBlock(target, targetState.with("lit", "true"), 3);
     stack.hurtAndBreak(1, false);
     source.world.log.push_back(

@@ -121,9 +121,32 @@ public:
 
   virtual bool addEffect(MobEffectInstance instance, Entity *source = nullptr);
   virtual bool canBeAffected(MobEffectId id) const {
-    if (id == MobEffectId::Infested && typeName() == "minecraft:silverfish")
-      return false;
+    const WorldTagBundle &tags = tagBundle();
+    if (tags.hasTag(typeName(), EntityTypeTag::ImmuneToInfested))
+      return id != MobEffectId::Infested;
+    if (tags.hasTag(typeName(), EntityTypeTag::ImmuneToOozing))
+      return id != MobEffectId::Oozing;
+    if (tags.hasTag(typeName(), EntityTypeTag::IgnoresPoisonAndRegen))
+      return id != MobEffectId::Regeneration && id != MobEffectId::Poison;
     return true;
+  }
+  bool canFreeze() const override {
+    if (isSpectator())
+      return false;
+    const WorldTagBundle &tags = tagBundle();
+    for (EquipmentSlot slot : {EquipmentSlot::Feet, EquipmentSlot::Legs,
+                               EquipmentSlot::Chest, EquipmentSlot::Head,
+                               EquipmentSlot::Body}) {
+      const ItemStack &piece = getItemBySlot(slot);
+      if (!piece.empty() && piece.item() != nullptr &&
+          tags.hasTag(*piece.item(), ItemTag::FreezeImmuneWearables)) {
+        return false;
+      }
+    }
+    return Entity::canFreeze();
+  }
+  bool isFreezeHurtsExtraType() const noexcept {
+    return tagBundle().hasTag(typeName(), EntityTypeTag::FreezeHurtsExtraTypes);
   }
   bool removeEffect(MobEffectId id);
   bool removeAllEffects();
@@ -407,7 +430,6 @@ protected:
   float hurtDir_ = 0.0f;
   bool dead_ = false;
   bool experienceConsumed_ = false;
-  World *lastWorld_ = nullptr;
 };
 
 std::optional<Vec3> findBedStandUpPosition(const EntityType &type, World &world,

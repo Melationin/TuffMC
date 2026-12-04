@@ -232,28 +232,30 @@ void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
   }
 
   const BlockState copperState = world.getBlock(below1);
-  if (const auto weatherState =
-          copperWeatherStateFromCopperBlock(copperState.block())) {
-    if (auto golemEntity = createEntityById(
-            world, "minecraft:copper_golem",
-            {p.x + 0.5, static_cast<double>(p.y) + 0.05, p.z + 0.5})) {
-      const Direction facing =
-          directionFromString(state.getView("facing", "north"));
-      world.setBlock(p, airState(), 3);
-      world.setBlock(below1, airState(), 3);
-      const Block &chestBlock = copperChestBlockForWeatherState(*weatherState);
-      const BlockState chestState = chestPlacementState(
-          world, below1, chestBlock.defaultState(), opposite(facing),
-          Direction::Up, false);
-      world.setBlock(below1, chestState, 3);
-      if (auto *mob = dynamic_cast<Mob *>(golemEntity.get())) {
-        mob->setSpawnReason(EntitySpawnReason::Triggered);
+  if (world.hasTag(copperState, BlockTag::Copper)) {
+    if (const auto weatherState =
+            copperWeatherStateFromCopperBlock(copperState.block())) {
+      if (auto golemEntity = createEntityById(
+              world, "minecraft:copper_golem",
+              {p.x + 0.5, static_cast<double>(p.y) + 0.05, p.z + 0.5})) {
+        const Direction facing =
+            directionFromString(state.getView("facing", "north"));
+        world.setBlock(p, airState(), 3);
+        world.setBlock(below1, airState(), 3);
+        const Block &chestBlock = copperChestBlockForWeatherState(*weatherState);
+        const BlockState chestState = chestPlacementState(
+            world, below1, chestBlock.defaultState(), opposite(facing),
+            Direction::Up, false);
+        world.setBlock(below1, chestState, 3);
+        if (auto *mob = dynamic_cast<Mob *>(golemEntity.get())) {
+          mob->setSpawnReason(EntitySpawnReason::Triggered);
+        }
+        if (auto *copper = dynamic_cast<CopperGolem *>(golemEntity.get())) {
+          copper->spawn(world, *weatherState);
+        }
+        world.addEntity(std::move(golemEntity));
+        return;
       }
-      if (auto *copper = dynamic_cast<CopperGolem *>(golemEntity.get())) {
-        copper->spawn(world, *weatherState);
-      }
-      world.addEntity(std::move(golemEntity));
-      return;
     }
   }
 }
@@ -513,7 +515,7 @@ void redstoneLampTick(World &world, Pos pos, const BlockState &s, Random &) {
 }
 
 bool isLightningRodBlock(const Block &block) {
-  return block.shortName().ends_with("lightning_rod");
+  return vanillaBlockTagContainsName(BlockTag::LightningRods, block.name());
 }
 
 void lightningRodTick(World &world, Pos pos, const BlockState &state,
@@ -2695,14 +2697,8 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
 
   if (isLightningRodBlock(block)) {
     b.tick = &lightningRodTick;
-  } else if (block.is(Blocks::COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::EXPOSED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::WEATHERED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::OXIDIZED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::WAXED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE) ||
-             block.is(Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE)) {
+  } else if (vanillaBlockTagContainsName(BlockTag::CopperGolemStatues,
+                                         block.name())) {
     b.affectNeighborsAfterRemoval = [](World &world, Pos pos,
                                         const BlockState &state, bool) {
       world.updateNeighbourForOutputSignal(pos, state.block());

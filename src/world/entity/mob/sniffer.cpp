@@ -475,7 +475,7 @@ Pos Sniffer::headBlock() const {
 
 bool Sniffer::canDigAt(World &world, Pos pos) const {
   const BlockState st = world.getBlock(pos);
-  if (!blockHasTag(st, "minecraft:sniffer_diggable_block").value_or(false))
+  if (!world.hasTag(st, BlockTag::SnifferDiggableBlock))
     return false;
   for (const Pos &explored : exploredPositions_) {
     if (explored == pos)

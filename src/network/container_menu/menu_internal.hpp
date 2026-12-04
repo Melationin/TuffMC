@@ -105,11 +105,8 @@ inline bool canEquipInPlayerArmorSlot(int menuSlot, const ItemStack &st) {
 }
 
 inline bool isShulkerBoxItem(const ItemStack &st) {
-  const Item *it = st.item();
-  if (!it || it->primaryBlockName().empty())
-    return false;
-  const Block *b = findBlockByName(it->primaryBlockName());
-  return b && b->isShulkerBox();
+  return !st.empty() && st.item() != nullptr &&
+         vanillaTagBundle()->hasTag(*st.item(), ItemTag::ShulkerBoxes);
 }
 
 inline bool canMergeStacks(const ItemStack &a, const ItemStack &b) {

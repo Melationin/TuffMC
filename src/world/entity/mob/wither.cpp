@@ -121,8 +121,8 @@ protected:
   }
 };
 
-bool canWitherAttackEntity(const LivingEntity &target, World &) {
-  return !WitherBoss::isWitherFriend(target.typeName()) &&
+bool canWitherAttackEntity(const LivingEntity &target, World &world) {
+  return !world.hasTag(target.typeName(), EntityTypeTag::WitherFriends) &&
          target.canBeSeenAsEnemy();
 }
 
@@ -168,17 +168,7 @@ void WitherBoss::registerGoals() {
 }
 
 bool WitherBoss::isWitherFriend(std::string_view typeName) noexcept {
-  if (typeName.rfind("minecraft:", 0) == 0) {
-    typeName.remove_prefix(10);
-  }
-  return typeName == "skeleton" || typeName == "stray" ||
-         typeName == "wither_skeleton" || typeName == "skeleton_horse" ||
-         typeName == "bogged" || typeName == "parched" ||
-         typeName == "zombie" || typeName == "drowned" ||
-         typeName == "husk" || typeName == "zombie_villager" ||
-         typeName == "zombified_piglin" || typeName == "zoglin" ||
-         typeName == "zombie_horse" || typeName == "zombie_nautilus" ||
-         typeName == "wither" || typeName == "phantom";
+  return vanillaTagBundle()->hasTag(typeName, EntityTypeTag::WitherFriends);
 }
 
 bool WitherBoss::canDestroy(const World &world, const BlockState &state) {
@@ -243,11 +233,7 @@ bool WitherBoss::addEffect(MobEffectInstance instance, Entity *source) {
 }
 
 bool WitherBoss::canBeAffected(MobEffectId id) const {
-  if (id == MobEffectId::Wither || id == MobEffectId::Regeneration ||
-      id == MobEffectId::Poison) {
-    return false;
-  }
-  return Monster::canBeAffected(id);
+  return id == MobEffectId::Wither ? false : Monster::canBeAffected(id);
 }
 
 double WitherBoss::getHeadX(int index) const {
@@ -513,7 +499,8 @@ bool WitherBoss::hurtServer(World &world, const DamageSource &source,
     }
   }
   if (source.causingEntity != nullptr &&
-      isWitherFriend(source.causingEntity->typeName())) {
+      world.hasTag(source.causingEntity->typeName(),
+                   EntityTypeTag::WitherFriends)) {
     return false;
   }
 

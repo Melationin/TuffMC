@@ -97,33 +97,18 @@ int javaMathRound(float value) noexcept {
 }
 
 bool isSensitiveToSmite(const Entity &victim) {
-  const std::string_view t = victim.typeName();
-  return t == "minecraft:zombie" || t == "minecraft:zombie_villager" ||
-         t == "minecraft:husk" || t == "minecraft:drowned" ||
-         t == "minecraft:skeleton" || t == "minecraft:stray" ||
-         t == "minecraft:bogged" || t == "minecraft:wither_skeleton" ||
-         t == "minecraft:phantom" || t == "minecraft:zombified_piglin" ||
-         t == "minecraft:zoglin" || t == "minecraft:wither" ||
-         t == "minecraft:skeleton_horse" || t == "minecraft:zombie_horse" ||
-         t == "minecraft:zombie_nautilus";
+  return victim.tagBundle().hasTag(victim.typeName(),
+                                   EntityTypeTag::SensitiveToSmite);
 }
 
 bool isSensitiveToBaneOfArthropods(const Entity &victim) {
-  const std::string_view t = victim.typeName();
-  return t == "minecraft:spider" || t == "minecraft:cave_spider" ||
-         t == "minecraft:silverfish" || t == "minecraft:endermite" ||
-         t == "minecraft:bee";
+  return victim.tagBundle().hasTag(
+      victim.typeName(), EntityTypeTag::SensitiveToBaneOfArthropods);
 }
 
 bool isSensitiveToImpaling(const Entity &victim) {
-  const std::string_view t = victim.typeName();
-  return t == "minecraft:guardian" || t == "minecraft:elder_guardian" ||
-         t == "minecraft:squid" || t == "minecraft:glow_squid" ||
-         t == "minecraft:cod" || t == "minecraft:salmon" ||
-         t == "minecraft:pufferfish" || t == "minecraft:tropical_fish" ||
-         t == "minecraft:turtle" || t == "minecraft:dolphin" ||
-         t == "minecraft:axolotl" || t == "minecraft:tadpole" ||
-         t == "minecraft:nautilus" || t == "minecraft:zombie_nautilus";
+  return victim.tagBundle().hasTag(victim.typeName(),
+                                   EntityTypeTag::SensitiveToImpaling);
 }
 
 bool isTransmitterBlock(const World &world, const BlockState &state) {

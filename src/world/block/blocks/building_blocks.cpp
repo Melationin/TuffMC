@@ -3,6 +3,7 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
@@ -53,7 +54,7 @@ std::string_view doorSoundId(const BlockState &state, bool open) {
     return open ? "minecraft:block.iron_door.open"
                 : "minecraft:block.iron_door.close";
   }
-  if (state.block().shortName().ends_with("copper_door")) {
+  if (copperWeatherStage(state.block()).has_value()) {
     return open ? "minecraft:block.copper_door.open"
                 : "minecraft:block.copper_door.close";
   }
@@ -78,7 +79,7 @@ std::string_view trapdoorSoundId(const BlockState &state, bool open) {
     return open ? "minecraft:block.iron_trapdoor.open"
                 : "minecraft:block.iron_trapdoor.close";
   }
-  if (state.block().shortName().ends_with("copper_trapdoor")) {
+  if (copperWeatherStage(state.block()).has_value()) {
     return open ? "minecraft:block.copper_trapdoor.open"
                 : "minecraft:block.copper_trapdoor.close";
   }
@@ -107,7 +108,7 @@ void fallingBlockOnPlace(World &world, Pos p, const BlockState &state,
 
 bool fallingBlockIsFree(const World &world, const BlockState &state) {
   return state.isAir() ||
-         world.hasBlockTag(state, "minecraft:fire").value_or(false) ||
+         world.hasTag(state, BlockTag::Fire) ||
          isLiquidBlock(state) || state.block().metadata().replaceable ||
          isReplaceable(state);
 }
@@ -152,8 +153,9 @@ BlockState fenceGateUpdateShape(World &world, Pos p, const BlockState &state,
       direction == Direction::North || direction == Direction::South;
   if ((facingZ && directionX) || (!facingZ && directionZ)) {
     const bool inWall =
-        isWallBlock(neighbor) ||
-        isWallBlock(world.getBlock(p.relative(opposite(direction))));
+        world.hasTag(neighbor, BlockTag::Walls) ||
+        world.hasTag(world.getBlock(p.relative(opposite(direction))),
+                     BlockTag::Walls);
     return state.with("in_wall", inWall ? "true" : "false");
   }
   return state;

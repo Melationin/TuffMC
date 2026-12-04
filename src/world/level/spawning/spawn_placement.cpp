@@ -1,6 +1,6 @@
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 
-#include "tuff/world/block/block_tags.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -23,12 +23,9 @@ using worldgen::WorldGenRegion;
 
 namespace {
 
-// 26.1 的方块标签查询：优先使用世界级（数据包可重载）快照，未命中时回退到编译期内置快照，
-// 与 Java 把 BlockTags 当作可被数据包替换的注册表标签一致。
+// 26.1 的方块标签查询：通过世界级（数据包可重载）标签快照查询。
 bool blockTagged(World &world, const BlockState &state, std::string_view tag) {
-  if (const auto custom = world.hasBlockTag(state, tag))
-    return *custom;
-  return blockHasTag(state, tag).value_or(false);
+  return world.hasBlockTag(state, tag).value_or(false);
 }
 
 BlockState readBlockCached(World &world,
@@ -59,11 +56,6 @@ bool belowHasTagCached(World &world, const LocalSectionCache<3, 2, 3> *cache,
 
 bool belowHasTag(World &world, Pos pos, std::string_view tag) {
   return belowHasTagCached(world, nullptr, pos, tag);
-}
-
-bool biomeHasTag(const worldgen::WorldgenRegistries *registries,
-                 std::string_view biome, std::string_view tag) {
-  return registries != nullptr && registries->biomeMatches(biome, tag);
 }
 
 bool brightEnoughToSpawn(World &world, EntitySpawnReason reason, Pos pos) {
@@ -218,6 +210,7 @@ bool ruleDrowned(const EntityType &, World &world,
                  const worldgen::WorldgenRegistries *registries,
                  EntitySpawnReason reason, Pos pos, Random &random,
                  const LocalSectionCache<3, 2, 3> *cache) {
+  (void)registries;
   const bool waterBelow = fluidHasTag(
       spawnFluidStateAtCached(world, cache, Pos{pos.x, pos.y - 1, pos.z})
           .getType(),
@@ -233,11 +226,8 @@ bool ruleDrowned(const EntityType &, World &world,
                    FluidTag::Water));
   if (!canMonsterSpawn ||
       (!isSpawnerReason(reason) && reason != EntitySpawnReason::Reinforcement)) {
-    // registries 为空时无法判断 MORE_FREQUENT_DROWNED_SPAWNS，按「不属于该标签」处理，
-    // 走原版的下界深水分支。
-    if (registries != nullptr &&
-        biomeHasTag(registries, world.getBiome(pos),
-                    "#minecraft:more_frequent_drowned_spawns"))
+    if (world.hasTag(world.getBiome(pos),
+                     BiomeTag::MoreFrequentDrownedSpawns))
       return random.nextInt(15) == 0 && canMonsterSpawn;
     return random.nextInt(40) == 0 && pos.y < world.seaLevel - 5 &&
            canMonsterSpawn;
@@ -268,6 +258,7 @@ bool ruleSlime(const EntityType &type, World &world,
                const worldgen::WorldgenRegistries *registries,
                EntitySpawnReason reason, Pos pos, Random &random,
                const LocalSectionCache<3, 2, 3> *cache) {
+  (void)registries;
   if (world.difficulty == Difficulty::Peaceful)
     return false;
   if (isSpawnerReason(reason))
@@ -275,9 +266,7 @@ bool ruleSlime(const EntityType &type, World &world,
   // Slime.checkSlimeSpawnRules：沼泽/红树林沼泽 50 < y < 70 的月相概率分支。
   // surfaceSlimeSpawnChance 对应 EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE
   // （26.1 由月相时间线调制为 0.0..0.5，TODO(S-5) 见 engine.hpp）。
-  if (registries != nullptr &&
-      biomeHasTag(registries, world.getBiome(pos),
-                  "#minecraft:allows_surface_slime_spawns") &&
+  if (world.hasTag(world.getBiome(pos), BiomeTag::AllowsSurfaceSlimeSpawns) &&
       pos.y > 50 && pos.y < 70) {
     if (random.nextFloat() < world.surfaceSlimeSpawnChance &&
         world.maxLocalRawBrightness(pos) <= random.nextInt(8))
@@ -343,9 +332,8 @@ bool rulePolarBear(const EntityType &type, World &world,
                    const worldgen::WorldgenRegistries *registries,
                    EntitySpawnReason reason, Pos pos, Random &random,
                    const LocalSectionCache<3, 2, 3> *cache) {
-  if (registries != nullptr &&
-      biomeHasTag(registries, world.getBiome(pos),
-                  "#minecraft:polar_bears_spawn_on_alternate_blocks"))
+  if (world.hasTag(world.getBiome(pos),
+                   BiomeTag::PolarBearsSpawnOnAlternateBlocks))
     return brightEnoughToSpawn(world, reason, pos) &&
            belowHasTagCached(world, cache, pos,
                              "minecraft:polar_bears_spawnable_on_alternate");
@@ -371,9 +359,8 @@ bool ruleTropicalFish(const EntityType &type, World &world,
       !readBlockCached(world, cache, Pos{pos.x, pos.y + 1, pos.z})
            .is(Blocks::WATER))
     return false;
-  return (registries != nullptr &&
-          biomeHasTag(registries, world.getBiome(pos),
-                      "#minecraft:allows_tropical_fish_spawns_at_any_height")) ||
+  return world.hasTag(world.getBiome(pos),
+                      BiomeTag::AllowsTropicalFishSpawnsAtAnyHeight) ||
          ruleSurfaceWaterAnimal(type, world, registries, reason, pos, random,
                                 cache);
 }
@@ -585,10 +572,13 @@ bool stateIsValidSpawnInRegion(const WorldGenRegion &region, Pos pos,
   return lightPropertiesOf(state).emission < 14;
 }
 
-bool isBurningBlock(const BlockState &state) {
+bool isBurningBlockWithWorld(const World *world, const BlockState &state) {
   // NodeEvaluator.isBurningBlock：BlockTags.FIRE || LAVA || MAGMA_BLOCK ||
   // CampfireBlock.isLitCampfire || LAVA_CAULDRON。
-  if (blockHasTag(state, "minecraft:fire").value_or(false))
+  const bool isFire = world != nullptr
+                          ? world->hasTag(state, BlockTag::Fire)
+                          : vanillaTagBundle()->hasTag(state, BlockTag::Fire);
+  if (isFire)
     return true;
   const Block &block = state.block();
   if (block.is(Blocks::LAVA) || block.is(Blocks::MAGMA_BLOCK) ||
@@ -599,14 +589,24 @@ bool isBurningBlock(const BlockState &state) {
   return false;
 }
 
-bool entityTypeIsBlockDangerous(const EntityType &type,
-                                const BlockState &state) {
+bool isBurningBlock(const BlockState &state) {
+  return isBurningBlockWithWorld(nullptr, state);
+}
+
+bool entityTypeIsBlockDangerousWithWorld(const World *world,
+                                         const EntityType &type,
+                                         const BlockState &state) {
   if (!type.immuneTo.empty() && type.isImmuneToBlock(state.name()))
     return false;
-  if (!type.fireImmune && isBurningBlock(state))
+  if (!type.fireImmune && isBurningBlockWithWorld(world, state))
     return true;
   return state.is(Blocks::WITHER_ROSE) || state.is(Blocks::SWEET_BERRY_BUSH) ||
          state.is(Blocks::CACTUS) || state.is(Blocks::POWDER_SNOW);
+}
+
+bool entityTypeIsBlockDangerous(const EntityType &type,
+                                const BlockState &state) {
+  return entityTypeIsBlockDangerousWithWorld(nullptr, type, state);
 }
 
 bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
@@ -617,9 +617,9 @@ bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
     return false;
   if (!fluid.isEmpty())
     return false;
-  if (blockTagged(world, state, "minecraft:prevent_mob_spawning_inside"))
+  if (world.hasTag(state, BlockTag::PreventMobSpawningInside))
     return false;
-  return !entityTypeIsBlockDangerous(type, state);
+  return !entityTypeIsBlockDangerousWithWorld(&world, type, state);
 }
 
 bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type,
@@ -717,7 +717,7 @@ bool isCollisionShapeFullBlockInRegion(const BlockState &state) {
 // TODO(S-4): 若数据包方块标签需要影响生成期刷怪，必须把标签快照做成可跨线程只读
 // 传递的不可变对象，由主线程在启动 worker 前交给 `WorldGenRegion`。
 bool regionBlockTagged(const BlockState &state, std::string_view tag) {
-  return blockHasTag(state, tag).value_or(false);
+  return vanillaTagBundle()->blocks.contains(tag, state.block().index()).value_or(false);
 }
 
 bool regionBelowHasTag(const WorldGenRegion &region, Pos pos,

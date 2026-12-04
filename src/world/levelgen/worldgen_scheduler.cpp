@@ -227,6 +227,8 @@ WorldGenScheduler::WorldGenScheduler(
     std::shared_ptr<LightOpticalContext> lightContext, GeneratedLightQueue *lightQueue, WorldGenSchedulerConfig config)
     : chunkMap_(&chunkMap), generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
       lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
+      tagBundle_(chunkMap_->world() ? chunkMap_->world()->tagBundlePtr() : vanillaTagBundle()),
+      tagRevision_(chunkMap_->world() ? chunkMap_->world()->blockTagRevision() : 0),
       readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
 
 WorldGenScheduler::WorldGenScheduler(
@@ -236,7 +238,31 @@ WorldGenScheduler::WorldGenScheduler(
       chunkMap_(residentWorld ? &residentWorld->chunkMap() : ownedChunkMap_.get()),
       generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
       lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
+      tagBundle_(residentWorld ? residentWorld->tagBundlePtr() : vanillaTagBundle()),
+      tagRevision_(residentWorld ? residentWorld->blockTagRevision() : 0),
       readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
+
+void WorldGenScheduler::setTagBundle(std::shared_ptr<const WorldTagBundle> tags) {
+  std::lock_guard<std::mutex> lock(tagBundleMutex_);
+  tagBundle_ = tags ? std::move(tags) : vanillaTagBundle();
+}
+
+std::shared_ptr<const WorldTagBundle> WorldGenScheduler::tagBundle() const {
+  std::lock_guard<std::mutex> lock(tagBundleMutex_);
+  return tagBundle_ ? tagBundle_ : vanillaTagBundle();
+}
+
+void WorldGenScheduler::refreshTagBundleFromWorld() {
+  if (!chunkMap_) return;
+  World *world = chunkMap_->world();
+  if (!world) return;
+  const std::uint64_t rev = world->blockTagRevision();
+  std::lock_guard<std::mutex> lock(tagBundleMutex_);
+  if (rev != tagRevision_) {
+    tagBundle_ = world->tagBundlePtr();
+    tagRevision_ = rev;
+  }
+}
 
 void WorldGenScheduler::startWorkers() {
   if (config_.threadCount == 0) config_.threadCount = std::max<std::size_t>(1, std::thread::hardware_concurrency() ? std::thread::hardware_concurrency() : 4);
@@ -386,6 +412,7 @@ BaseChunk &WorldGenScheduler::ensureStatus(ChunkTicketPos pos, ChunkStatusId tar
 
 void WorldGenScheduler::ensureStatusBatch(std::span<const ChunkBatchRequest> requests, ChunkTicketPos priorityAnchor) {
   if (requests.empty()) return;
+  refreshTagBundleFromWorld();
   { std::lock_guard<std::mutex> lock(errorMutex_); lastError_.clear(); }
 
   phmap::flat_hash_map<std::uint64_t, ChunkStatusId, ChunkKeyHash> dedup;
@@ -860,7 +887,8 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
       lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
   auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, *proto, std::move(squareCache), radius, worldSeed_,
-                        std::move(pinned), skyEnabled, std::move(optical));
+                        std::move(pinned), skyEnabled, std::move(optical),
+                        tagBundle());
   executeChunkGenerationStep(generator_, region, *proto, nextStage, worldSeed_, lightContext_.get(),
                              lightQueue_, chunkMap_->world() == nullptr ? centerShared : nullptr,
                              config_.asyncWorldGenLight);
@@ -912,6 +940,7 @@ void WorldGenScheduler::pushControlCommand(ControlCommand cmd) {
   queueCv_.notify_one();
 }
 void WorldGenScheduler::submitDemand(const DemandRequest &request) {
+  refreshTagBundleFromWorld();
   ControlCommand cmd; cmd.kind = CtrlCmdKind::Submit; cmd.demand = request; pushControlCommand(std::move(cmd));
 }
 void WorldGenScheduler::cancelDemand(ChunkTicketPos pos, bool cancelResidency, std::uint64_t onlyIfEpoch) {

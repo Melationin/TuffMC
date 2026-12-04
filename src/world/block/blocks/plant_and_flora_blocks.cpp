@@ -1191,7 +1191,7 @@ void placeNetherForestVegetationBonemeal(World &world, Pos origin,
                                          int spreadWidth, int spreadHeight,
                                          bool crimson, bool sproutsOnly) {
   const BlockState below = world.getBlock(origin.relative(Direction::Down));
-  if (!world.hasBlockTag(below, "minecraft:nylium").value_or(false))
+  if (!world.hasTag(below, BlockTag::Nylium))
     return;
   if (origin.y < world.minY() + 1 || origin.y + 1 > world.maxY())
     return;
@@ -1334,9 +1334,8 @@ bool netherrackIsValidBonemealTarget(const World &world, Pos pos,
   for (int dx = -1; dx <= 1; ++dx) {
     for (int dy = -1; dy <= 1; ++dy) {
       for (int dz = -1; dz <= 1; ++dz) {
-        if (blockHasTag(world.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}),
-                        "minecraft:nylium")
-                .value_or(false)) {
+        if (world.hasTag(world.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}),
+                         BlockTag::Nylium)) {
           return true;
         }
       }

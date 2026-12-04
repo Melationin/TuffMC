@@ -82,26 +82,34 @@ std::span<const ToolRuleDef> Item::toolRules() const {
                                       meta_.toolRuleCount);
 }
 
-float Item::destroySpeed(const BlockState &state) const {
+float Item::destroySpeed(const BlockState &state,
+                         const WorldTagBundle *tags) const {
+  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
   for (const ToolRuleDef &rule : toolRules()) {
     if (!rule.hasSpeed)
       continue;
-    const bool matches = rule.isTag
-                             ? blockHasTag(state, rule.target).value_or(false)
-                             : (state.name() == rule.target);
+    const bool matches =
+        rule.isTag
+            ? bundle.blocks.contains(rule.target, state.block().index())
+                  .value_or(false)
+            : (state.name() == rule.target);
     if (matches)
       return rule.speed;
   }
   return 1.0f;
 }
 
-bool Item::isCorrectToolForDrops(const BlockState &state) const {
+bool Item::isCorrectToolForDrops(const BlockState &state,
+                                 const WorldTagBundle *tags) const {
+  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
   for (const ToolRuleDef &rule : toolRules()) {
     if (rule.correctForDrops < 0)
       continue;
-    const bool matches = rule.isTag
-                             ? blockHasTag(state, rule.target).value_or(false)
-                             : (state.name() == rule.target);
+    const bool matches =
+        rule.isTag
+            ? bundle.blocks.contains(rule.target, state.block().index())
+                  .value_or(false)
+            : (state.name() == rule.target);
     if (matches)
       return rule.correctForDrops != 0;
   }
@@ -317,12 +325,14 @@ bool ItemStack::isValidRepairItem(const ItemStack &repairItem) const {
   return repairItem.is(mat);
 }
 
-float ItemStack::destroySpeed(const BlockState &state) const {
-  return itemDestroySpeed(*this, state);
+float ItemStack::destroySpeed(const BlockState &state,
+                              const WorldTagBundle *tags) const {
+  return itemDestroySpeed(*this, state, tags);
 }
 
-bool ItemStack::isCorrectToolForDrops(const BlockState &state) const {
-  return itemIsCorrectToolForDrops(*this, state);
+bool ItemStack::isCorrectToolForDrops(const BlockState &state,
+                                      const WorldTagBundle *tags) const {
+  return itemIsCorrectToolForDrops(*this, state, tags);
 }
 
 int ItemStack::fuelBurnTime() const { return itemFuelBurnTime(*this); }
@@ -375,20 +385,22 @@ ItemStack itemStack(const Item *item, int count) {
   return ItemStack(item, count);
 }
 
-float itemDestroySpeed(const ItemStack &stack, const BlockState &state) {
+float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
+                       const WorldTagBundle *tags) {
   if (stack.empty())
     return 1.0f;
   const Item *it = stack.item();
   if (!it)
     return 1.0f;
-  return it->destroySpeed(state);
+  return it->destroySpeed(state, tags);
 }
 
-bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state) {
+bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state,
+                               const WorldTagBundle *tags) {
   if (stack.empty())
     return false;
   const Item *it = stack.item();
-  return it && it->isCorrectToolForDrops(state);
+  return it && it->isCorrectToolForDrops(state, tags);
 }
 
 std::vector<ItemStack> blockDropsForTool(const BlockState &state,

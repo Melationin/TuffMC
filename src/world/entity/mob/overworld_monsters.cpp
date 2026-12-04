@@ -313,10 +313,7 @@ public:
         std::floor(enderman_.position.z - 2.0 + world.random.nextDouble() * 4.0));
     const Pos pos{xt, yt, zt};
     const BlockState state = world.getBlock(pos);
-    const bool holdable =
-        world.hasBlockTag(state, "minecraft:enderman_holdable")
-            .value_or(blockHasTag(state, "minecraft:enderman_holdable")
-                          .value_or(false));
+    const bool holdable = world.hasTag(state, BlockTag::EndermanHoldable);
     if (!holdable)
       return;
     const Pos mobPos = enderman_.blockPosition();

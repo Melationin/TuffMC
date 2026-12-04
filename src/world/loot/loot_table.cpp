@@ -65,55 +65,6 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
 }
 
 // ---------------------------------------------------------------------------
-// Vanilla 26.1 Entity Type Tags (`EntityTypeTagsProvider.java`)
-// ---------------------------------------------------------------------------
-bool entityTypeInTag(std::string_view entityType, std::string_view tag) {
-  std::string_view clean = tag;
-  if (!clean.empty() && clean.front() == '#')
-    clean.remove_prefix(1);
-  if (clean == "minecraft:skeletons" || clean == "skeletons") {
-    return entityType == "minecraft:skeleton" ||
-           entityType == "minecraft:stray" ||
-           entityType == "minecraft:wither_skeleton" ||
-           entityType == "minecraft:skeleton_horse" ||
-           entityType == "minecraft:bogged" ||
-           entityType == "minecraft:parched";
-  }
-  if (clean == "minecraft:zombies" || clean == "zombies") {
-    return entityType == "minecraft:zombie_horse" ||
-           entityType == "minecraft:camel_husk" ||
-           entityType == "minecraft:zombie" ||
-           entityType == "minecraft:zombie_villager" ||
-           entityType == "minecraft:zombified_piglin" ||
-           entityType == "minecraft:zoglin" ||
-           entityType == "minecraft:drowned" ||
-           entityType == "minecraft:husk" ||
-           entityType == "minecraft:zombie_nautilus";
-  }
-  if (clean == "minecraft:raiders" || clean == "raiders") {
-    return entityType == "minecraft:evoker" ||
-           entityType == "minecraft:pillager" ||
-           entityType == "minecraft:ravager" ||
-           entityType == "minecraft:vindicator" ||
-           entityType == "minecraft:illusioner" ||
-           entityType == "minecraft:witch";
-  }
-  if (clean == "minecraft:undead" || clean == "undead") {
-    return entityTypeInTag(entityType, "minecraft:skeletons") ||
-           entityTypeInTag(entityType, "minecraft:zombies") ||
-           entityType == "minecraft:wither" ||
-           entityType == "minecraft:phantom";
-  }
-  if (clean == "minecraft:arrows" || clean == "arrows") {
-    return entityType == "minecraft:arrow" ||
-           entityType == "minecraft:spectral_arrow";
-  }
-  if (clean == "minecraft:beehive_inhabitors" || clean == "beehive_inhabitors")
-    return entityType == "minecraft:bee";
-  return false;
-}
-
-// ---------------------------------------------------------------------------
 // Vanilla 26.1 DamageType Tags (`DamageTypeTagsProvider.java`)
 // ---------------------------------------------------------------------------
 bool damageSourceHasTag(const DamageSource &src, std::string_view tag) {
@@ -458,11 +409,12 @@ bool matchLocationPredicate(World *world, double x, double y, double z,
       return false;
     const std::string_view biome = world->getBiome(pos);
     if (pred.biomeTag.has_value()) {
-      // TODO: biome tag lookup not yet exposed on World/WorldgenRegistries.
-      return false;
+      if (!world->hasBiomeTag(biome, *pred.biomeTag).value_or(false))
+        return false;
     }
-    if (std::find(pred.biomes.begin(), pred.biomes.end(), biome) ==
-        pred.biomes.end()) {
+    if (!pred.biomes.empty() &&
+        std::find(pred.biomes.begin(), pred.biomes.end(), biome) ==
+            pred.biomes.end()) {
       return false;
     }
   }
@@ -565,8 +517,13 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
     return false;
 
   if (pred.entityTypeTag.has_value()) {
-    if (!entityTypeInTag(entity->typeName(), *pred.entityTypeTag))
+    const WorldTagBundle &tags =
+        world ? world->tagBundle() : *vanillaTagBundle();
+    if (!tags.entityTypes
+             .containsByName(*pred.entityTypeTag, entity->typeName())
+             .value_or(false)) {
       return false;
+    }
   } else if (!pred.entityTypes.empty()) {
     if (std::find(pred.entityTypes.begin(), pred.entityTypes.end(),
                   entity->typeName()) == pred.entityTypes.end()) {
@@ -2023,24 +1980,38 @@ std::string resolveBlockLootTableId(std::string_view blockName) {
     return {};
   }
 
+  if (const Block *blk = findBlockByName(blockName)) {
+    const auto &tags = *vanillaTagBundle();
+    if (tags.hasTag(*blk, BlockTag::WallHangingSigns) &&
+        shortName.ends_with("_wall_hanging_sign")) {
+      return "minecraft:blocks/" +
+             std::string(shortName.substr(0, shortName.size() - 18)) +
+             "_hanging_sign";
+    }
+    if (tags.hasTag(*blk, BlockTag::WallSigns) &&
+        shortName.ends_with("_wall_sign")) {
+      return "minecraft:blocks/" +
+             std::string(shortName.substr(0, shortName.size() - 10)) + "_sign";
+    }
+    if (tags.hasTag(*blk, BlockTag::Banners) &&
+        shortName.ends_with("_wall_banner")) {
+      return "minecraft:blocks/" +
+             std::string(shortName.substr(0, shortName.size() - 12)) +
+             "_banner";
+    }
+    if (tags.hasTag(*blk, BlockTag::WallCorals) &&
+        shortName.ends_with("_coral_wall_fan")) {
+      return "minecraft:blocks/" +
+             std::string(shortName.substr(0, shortName.size() - 15)) +
+             "_coral_fan";
+    }
+  }
+
   if (shortName == "wall_torch")
     return "minecraft:blocks/torch";
   if (shortName.ends_with("_wall_torch")) {
     return "minecraft:blocks/" +
            std::string(shortName.substr(0, shortName.size() - 11)) + "_torch";
-  }
-  if (shortName.ends_with("_wall_hanging_sign")) {
-    return "minecraft:blocks/" +
-           std::string(shortName.substr(0, shortName.size() - 18)) +
-           "_hanging_sign";
-  }
-  if (shortName.ends_with("_wall_sign")) {
-    return "minecraft:blocks/" +
-           std::string(shortName.substr(0, shortName.size() - 10)) + "_sign";
-  }
-  if (shortName.ends_with("_wall_banner")) {
-    return "minecraft:blocks/" +
-           std::string(shortName.substr(0, shortName.size() - 12)) + "_banner";
   }
   if (shortName.ends_with("_coral_wall_fan")) {
     return "minecraft:blocks/" +

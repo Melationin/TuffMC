@@ -139,11 +139,6 @@ class Silverfish final : public Monster {
 public:
   explicit Silverfish(std::string_view typeId = "minecraft:silverfish");
 
-  bool canBeAffected(MobEffectId id) const override {
-    if (id == MobEffectId::Infested)
-      return false;
-    return Monster::canBeAffected(id);
-  }
   float getWalkTargetValue(World &world, Pos pos) const override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::Events;

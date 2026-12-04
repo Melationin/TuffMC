@@ -18,6 +18,10 @@ namespace picojson {
 class value;
 }
 
+namespace tuff {
+struct WorldTagBundle;
+}
+
 namespace tuff::worldgen {
 
 class Aquifer;
@@ -73,7 +77,8 @@ struct ConfiguredCarver {
              const CarverNoiseBiomeReader &noiseBiomeReader,
              const WorldgenRegistries &registries, ProtoChunk &chunk,
              NoiseChunk &noiseChunk, RandomSource &rng, Aquifer &aquifer,
-             ChunkTicketPos sourceChunkPos, CarvingMask &mask) const;
+             ChunkTicketPos sourceChunkPos, CarvingMask &mask,
+             const WorldTagBundle *tags = nullptr) const;
 };
 
 ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,

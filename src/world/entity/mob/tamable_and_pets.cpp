@@ -54,11 +54,7 @@ void consumeOneHeldItem(ServerPlayer &player, const ItemStack &held) {
 }
 
 bool isLeavesBlock(World &world, const BlockState &state) {
-  if (world.hasBlockTag(state, "minecraft:leaves").value_or(false)) {
-    return true;
-  }
-  const std::string_view name = state.name();
-  return name.size() >= 7 && name.substr(name.size() - 7) == "_leaves";
+  return world.hasTag(state, BlockTag::Leaves);
 }
 
 bool isWolfPrey(const LivingEntity &target) {

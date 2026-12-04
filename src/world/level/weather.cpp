@@ -540,9 +540,7 @@ void World::tickThunderAtChunk(int chunkX, int chunkZ) {
 
   const DifficultyInstance localDifficulty = currentDifficultyAt(pos);
   const BlockState below = getBlock(pos.relative(Direction::Down));
-  const bool onLightningRod =
-      hasBlockTag(below, "minecraft:lightning_rods")
-          .value_or(below.block().shortName().ends_with("lightning_rod"));
+  const bool onLightningRod = hasTag(below, BlockTag::LightningRods);
   const bool isTrap =
       rules.spawnMobs &&
       random.nextDouble() <

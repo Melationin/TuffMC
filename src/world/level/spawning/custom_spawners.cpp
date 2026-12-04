@@ -102,16 +102,14 @@ bool isCloseToVillage(World &world, Pos pos, int sectionDistance) {
          sectionDistance;
 }
 
-bool biomeHasTag(const World &world, const WorldgenRegistries *registries,
-                 Pos pos, std::string_view tag) {
-  if (registries == nullptr)
-    return false;
-  const auto tagIt = registries->biomeTags().find(tag);
-  if (tagIt == registries->biomeTags().end())
-    return false;
-  const std::string_view biome = world.getBiome(pos);
-  return std::find(tagIt->second.begin(), tagIt->second.end(), biome) !=
-         tagIt->second.end();
+bool hasStructureWithPieceInTag(World &world, Pos pos, StructureTag tag) {
+  const auto members =
+      world.tagBundle().structures.members(static_cast<std::uint16_t>(tag));
+  for (std::string_view structureId : members) {
+    if (structureWithPieceAt(world, pos, structureId).has_value())
+      return true;
+  }
+  return false;
 }
 
 bool hasEnoughSpace(World &world, Pos spawnPos) {
@@ -230,8 +228,8 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
     ++stats.traderSkippedNoSpace;
     return false;
   }
-  if (biomeHasTag(world, world.spawnRegistries, spawnPos,
-                  "minecraft:without_wandering_trader_spawns")) {
+  if (world.hasTag(world.getBiome(spawnPos),
+                   BiomeTag::WithoutWanderingTraderSpawns)) {
     ++stats.traderSkippedBiome;
     return false;
   }
@@ -506,8 +504,8 @@ void CatSpawner::tick(World &world, bool spawnEnemies,
     spawnCat(world, spawnPos, false, stats);
     return;
   }
-  // StructureTags.CATS_SPAWN_IN 中本仓库会真实生成的结构是 swamp_hut。
-  if (structureWithPieceAt(world, spawnPos, "minecraft:swamp_hut").has_value()) {
+  // Java CatSpawner.java:38: StructureTags.CATS_SPAWN_IN (#minecraft:cats_spawn_in)。
+  if (hasStructureWithPieceInTag(world, spawnPos, StructureTag::CatsSpawnIn)) {
     if (countCatsNear(world, spawnPos, 16.0, 8.0) > 0) {
       ++stats.catHutRejected;
       return;

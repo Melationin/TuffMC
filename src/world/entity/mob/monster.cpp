@@ -263,7 +263,7 @@ bool Spider::onClimbable(World &world) {
 }
 
 bool Spider::canBeAffected(MobEffectId id) const {
-  return id != MobEffectId::Poison;
+  return id == MobEffectId::Poison ? false : Monster::canBeAffected(id);
 }
 
 void Spider::syncDataFields() { Monster::syncDataFields(); }

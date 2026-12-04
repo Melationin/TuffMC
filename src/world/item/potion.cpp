@@ -11,21 +11,6 @@
 namespace tuff {
 namespace {
 
-bool isUndeadForPotion(std::string_view typeName) noexcept {
-  if (typeName.rfind("minecraft:", 0) == 0) {
-    typeName.remove_prefix(10);
-  }
-  return typeName == "skeleton" || typeName == "stray" ||
-         typeName == "wither_skeleton" || typeName == "skeleton_horse" ||
-         typeName == "bogged" || typeName == "parched" ||
-         typeName == "zombie" || typeName == "drowned" ||
-         typeName == "husk" || typeName == "zombie_villager" ||
-         typeName == "zombified_piglin" || typeName == "zoglin" ||
-         typeName == "zombie_horse" || typeName == "zombie_nautilus" ||
-         typeName == "camel_husk" || typeName == "wither" ||
-         typeName == "phantom";
-}
-
 const std::vector<PotionDef> &buildPotionRegistry() {
   static const std::array<MobEffectInstance, 0> kEmptyEffects{};
   static const std::array<MobEffectInstance, 1> kNightVision{
@@ -295,7 +280,8 @@ void applyPotionEffects(World &world, LivingEntity &target,
     return;
   Entity *causing = indirectSource ? indirectSource : source;
   const bool inverted =
-      target.isInvertedHealAndHarm() || isUndeadForPotion(target.typeName());
+      target.isInvertedHealAndHarm() ||
+      world.hasTag(target.typeName(), EntityTypeTag::InvertedHealingAndHarm);
   for (const MobEffectInstance &effect : effects) {
     if (effect.effect == MobEffectId::InstantHealth ||
         effect.effect == MobEffectId::InstantDamage) {

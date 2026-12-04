@@ -88,16 +88,15 @@ void generateBoxWithFluidTick(WorldGenRegion &region, const StructurePiece &p,
   }
 }
 
-bool isFallingBlockState(const BlockState &state) noexcept {
-  if (state.is(Blocks::SAND) || state.is(Blocks::RED_SAND) ||
-      state.is(Blocks::GRAVEL) || state.is(Blocks::SUSPICIOUS_SAND) ||
-      state.is(Blocks::SUSPICIOUS_GRAVEL) || state.is(Blocks::ANVIL) ||
-      state.is(Blocks::CHIPPED_ANVIL) || state.is(Blocks::DAMAGED_ANVIL) ||
-      state.is(Blocks::DRAGON_EGG) || state.is(Blocks::POINTED_DRIPSTONE)) {
-    return true;
-  }
-  const std::string_view sn = state.shortName();
-  return sn.ends_with("_concrete_powder");
+bool isFallingBlockState(const WorldGenRegion &region,
+                         const BlockState &state) noexcept {
+  return state.is(Blocks::SAND) || state.is(Blocks::RED_SAND) ||
+         state.is(Blocks::GRAVEL) || state.is(Blocks::SUSPICIOUS_SAND) ||
+         state.is(Blocks::SUSPICIOUS_GRAVEL) ||
+         region.hasTag(state, BlockTag::Anvil) ||
+         state.is(Blocks::DRAGON_EGG) ||
+         state.is(Blocks::POINTED_DRIPSTONE) ||
+         region.hasTag(state, BlockTag::ConcretePowder);
 }
 
 bool isFaceSturdyApprox(const BlockState &state, Direction face) noexcept {
@@ -129,8 +128,9 @@ bool isFaceSturdyApprox(const BlockState &state, Direction face) noexcept {
   return false;
 }
 
-bool canHangChainBelowApprox(const BlockState &stateAbove) noexcept {
-  if (isFallingBlockState(stateAbove))
+bool canHangChainBelowApprox(const WorldGenRegion &region,
+                              const BlockState &stateAbove) noexcept {
+  if (isFallingBlockState(region, stateAbove))
     return false;
   if (isFaceSturdyApprox(stateAbove, Direction::Down))
     return true;
@@ -387,7 +387,7 @@ void fillPillarDownOrChainUp(WorldGenRegion &region, const StructurePiece &p,
       const int ay = worldY + dist;
       const BlockState aboveState = region.getBlockState(origin.x, ay, origin.z);
       const bool emptyAbove = isReplaceableByStructures(aboveState);
-      if (!emptyAbove && canHangChainBelowApprox(aboveState)) {
+      if (!emptyAbove && canHangChainBelowApprox(region, aboveState)) {
         if (worldY + 1 <= region.maxY()) {
           region.setBlockState(origin.x, worldY + 1, origin.z,
                                fenceState(isMesa), 2);

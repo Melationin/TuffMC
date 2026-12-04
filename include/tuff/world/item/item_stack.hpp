@@ -11,6 +11,7 @@ class BlockState;
 class Item;
 struct ItemComponentData;
 class Random;
+struct WorldTagBundle;
 
 /// 表示世界与实体背包中的物品堆叠，附带数据组件（`ItemComponentData`）与工具/耐久查询。
 struct ItemStack {
@@ -48,8 +49,10 @@ struct ItemStack {
   bool isSameItem(const ItemStack &other) const;
   bool isSameItemSameComponents(const ItemStack &other) const;
   bool isValidRepairItem(const ItemStack &repairItem) const;
-  float destroySpeed(const BlockState &state) const;
-  bool isCorrectToolForDrops(const BlockState &state) const;
+  float destroySpeed(const BlockState &state,
+                     const WorldTagBundle *tags = nullptr) const;
+  bool isCorrectToolForDrops(const BlockState &state,
+                             const WorldTagBundle *tags = nullptr) const;
   int fuelBurnTime() const;
   float compostChance() const;
   int enchantmentLevel(std::string_view enchantmentId) const;

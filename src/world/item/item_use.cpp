@@ -5,6 +5,7 @@
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
@@ -77,9 +78,10 @@ bool hurtItemOne(World &world, ItemStack &stack, ServerPlayer *player,
   return false;
 }
 
-bool canLightFlameTarget(const BlockState &state) {
-  if (!(state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE) ||
-        state.block().isCandle() || state.block().isCandleCake()))
+bool canLightFlameTarget(const World &world, const BlockState &state) {
+  if (!(world.hasTag(state, BlockTag::Campfires) ||
+        world.hasTag(state, BlockTag::Candles) ||
+        world.hasTag(state, BlockTag::CandleCakes)))
     return false;
   if (state.getView("waterlogged", "false") == "true")
     return false;
@@ -88,9 +90,8 @@ bool canLightFlameTarget(const BlockState &state) {
 
 bool canSurviveFireAt(World &world, Pos p, bool soul) {
   if (soul) {
-    return world.hasBlockTag(world.getBlock(p.relative(Direction::Down)),
-                             "minecraft:soul_fire_base_blocks")
-        .value_or(false);
+    return world.hasTag(world.getBlock(p.relative(Direction::Down)),
+                        BlockTag::SoulFireBaseBlocks);
   }
   const Pos below = p.relative(Direction::Down);
   const BlockState belowState = world.getBlock(below);
@@ -281,142 +282,7 @@ axeStrippablesTable() {
   return m;
 }
 
-const std::vector<std::pair<const Block *, const Block *>> &
-copperWaxPairs() {
-  static const std::vector<std::pair<const Block *, const Block *>> pairs = {
-      {&Blocks::COPPER_BLOCK, &Blocks::WAXED_COPPER_BLOCK},
-      {&Blocks::EXPOSED_COPPER, &Blocks::WAXED_EXPOSED_COPPER},
-      {&Blocks::WEATHERED_COPPER, &Blocks::WAXED_WEATHERED_COPPER},
-      {&Blocks::OXIDIZED_COPPER, &Blocks::WAXED_OXIDIZED_COPPER},
-      {&Blocks::CUT_COPPER, &Blocks::WAXED_CUT_COPPER},
-      {&Blocks::EXPOSED_CUT_COPPER, &Blocks::WAXED_EXPOSED_CUT_COPPER},
-      {&Blocks::WEATHERED_CUT_COPPER, &Blocks::WAXED_WEATHERED_CUT_COPPER},
-      {&Blocks::OXIDIZED_CUT_COPPER, &Blocks::WAXED_OXIDIZED_CUT_COPPER},
-      {&Blocks::CUT_COPPER_SLAB, &Blocks::WAXED_CUT_COPPER_SLAB},
-      {&Blocks::EXPOSED_CUT_COPPER_SLAB, &Blocks::WAXED_EXPOSED_CUT_COPPER_SLAB},
-      {&Blocks::WEATHERED_CUT_COPPER_SLAB,
-       &Blocks::WAXED_WEATHERED_CUT_COPPER_SLAB},
-      {&Blocks::OXIDIZED_CUT_COPPER_SLAB,
-       &Blocks::WAXED_OXIDIZED_CUT_COPPER_SLAB},
-      {&Blocks::CUT_COPPER_STAIRS, &Blocks::WAXED_CUT_COPPER_STAIRS},
-      {&Blocks::EXPOSED_CUT_COPPER_STAIRS,
-       &Blocks::WAXED_EXPOSED_CUT_COPPER_STAIRS},
-      {&Blocks::WEATHERED_CUT_COPPER_STAIRS,
-       &Blocks::WAXED_WEATHERED_CUT_COPPER_STAIRS},
-      {&Blocks::OXIDIZED_CUT_COPPER_STAIRS,
-       &Blocks::WAXED_OXIDIZED_CUT_COPPER_STAIRS},
-      {&Blocks::CHISELED_COPPER, &Blocks::WAXED_CHISELED_COPPER},
-      {&Blocks::EXPOSED_CHISELED_COPPER, &Blocks::WAXED_EXPOSED_CHISELED_COPPER},
-      {&Blocks::WEATHERED_CHISELED_COPPER,
-       &Blocks::WAXED_WEATHERED_CHISELED_COPPER},
-      {&Blocks::OXIDIZED_CHISELED_COPPER,
-       &Blocks::WAXED_OXIDIZED_CHISELED_COPPER},
-      {&Blocks::COPPER_DOOR, &Blocks::WAXED_COPPER_DOOR},
-      {&Blocks::EXPOSED_COPPER_DOOR, &Blocks::WAXED_EXPOSED_COPPER_DOOR},
-      {&Blocks::WEATHERED_COPPER_DOOR, &Blocks::WAXED_WEATHERED_COPPER_DOOR},
-      {&Blocks::OXIDIZED_COPPER_DOOR, &Blocks::WAXED_OXIDIZED_COPPER_DOOR},
-      {&Blocks::COPPER_TRAPDOOR, &Blocks::WAXED_COPPER_TRAPDOOR},
-      {&Blocks::EXPOSED_COPPER_TRAPDOOR, &Blocks::WAXED_EXPOSED_COPPER_TRAPDOOR},
-      {&Blocks::WEATHERED_COPPER_TRAPDOOR,
-       &Blocks::WAXED_WEATHERED_COPPER_TRAPDOOR},
-      {&Blocks::OXIDIZED_COPPER_TRAPDOOR,
-       &Blocks::WAXED_OXIDIZED_COPPER_TRAPDOOR},
-      {&Blocks::COPPER_BARS, &Blocks::WAXED_COPPER_BARS},
-      {&Blocks::EXPOSED_COPPER_BARS, &Blocks::WAXED_EXPOSED_COPPER_BARS},
-      {&Blocks::WEATHERED_COPPER_BARS, &Blocks::WAXED_WEATHERED_COPPER_BARS},
-      {&Blocks::OXIDIZED_COPPER_BARS, &Blocks::WAXED_OXIDIZED_COPPER_BARS},
-      {&Blocks::COPPER_GRATE, &Blocks::WAXED_COPPER_GRATE},
-      {&Blocks::EXPOSED_COPPER_GRATE, &Blocks::WAXED_EXPOSED_COPPER_GRATE},
-      {&Blocks::WEATHERED_COPPER_GRATE, &Blocks::WAXED_WEATHERED_COPPER_GRATE},
-      {&Blocks::OXIDIZED_COPPER_GRATE, &Blocks::WAXED_OXIDIZED_COPPER_GRATE},
-      {&Blocks::COPPER_BULB, &Blocks::WAXED_COPPER_BULB},
-      {&Blocks::EXPOSED_COPPER_BULB, &Blocks::WAXED_EXPOSED_COPPER_BULB},
-      {&Blocks::WEATHERED_COPPER_BULB, &Blocks::WAXED_WEATHERED_COPPER_BULB},
-      {&Blocks::OXIDIZED_COPPER_BULB, &Blocks::WAXED_OXIDIZED_COPPER_BULB},
-      {&Blocks::COPPER_CHEST, &Blocks::WAXED_COPPER_CHEST},
-      {&Blocks::EXPOSED_COPPER_CHEST, &Blocks::WAXED_EXPOSED_COPPER_CHEST},
-      {&Blocks::WEATHERED_COPPER_CHEST, &Blocks::WAXED_WEATHERED_COPPER_CHEST},
-      {&Blocks::OXIDIZED_COPPER_CHEST, &Blocks::WAXED_OXIDIZED_COPPER_CHEST},
-      {&Blocks::COPPER_GOLEM_STATUE, &Blocks::WAXED_COPPER_GOLEM_STATUE},
-      {&Blocks::EXPOSED_COPPER_GOLEM_STATUE,
-       &Blocks::WAXED_EXPOSED_COPPER_GOLEM_STATUE},
-      {&Blocks::WEATHERED_COPPER_GOLEM_STATUE,
-       &Blocks::WAXED_WEATHERED_COPPER_GOLEM_STATUE},
-      {&Blocks::OXIDIZED_COPPER_GOLEM_STATUE,
-       &Blocks::WAXED_OXIDIZED_COPPER_GOLEM_STATUE},
-      {&Blocks::LIGHTNING_ROD, &Blocks::WAXED_LIGHTNING_ROD},
-      {&Blocks::EXPOSED_LIGHTNING_ROD, &Blocks::WAXED_EXPOSED_LIGHTNING_ROD},
-      {&Blocks::WEATHERED_LIGHTNING_ROD, &Blocks::WAXED_WEATHERED_LIGHTNING_ROD},
-      {&Blocks::OXIDIZED_LIGHTNING_ROD, &Blocks::WAXED_OXIDIZED_LIGHTNING_ROD},
-      {&Blocks::COPPER_LANTERN, &Blocks::WAXED_COPPER_LANTERN},
-      {&Blocks::EXPOSED_COPPER_LANTERN, &Blocks::WAXED_EXPOSED_COPPER_LANTERN},
-      {&Blocks::WEATHERED_COPPER_LANTERN,
-       &Blocks::WAXED_WEATHERED_COPPER_LANTERN},
-      {&Blocks::OXIDIZED_COPPER_LANTERN, &Blocks::WAXED_OXIDIZED_COPPER_LANTERN},
-      {&Blocks::COPPER_CHAIN, &Blocks::WAXED_COPPER_CHAIN},
-      {&Blocks::EXPOSED_COPPER_CHAIN, &Blocks::WAXED_EXPOSED_COPPER_CHAIN},
-      {&Blocks::WEATHERED_COPPER_CHAIN, &Blocks::WAXED_WEATHERED_COPPER_CHAIN},
-      {&Blocks::OXIDIZED_COPPER_CHAIN, &Blocks::WAXED_OXIDIZED_COPPER_CHAIN},
-  };
-  return pairs;
-}
-
-const std::vector<std::pair<const Block *, const Block *>> &
-copperOxidationChain() {
-  // Maps oxidized -> weathered -> exposed -> unaffected (for scrape previous).
-  static const std::vector<std::pair<const Block *, const Block *>> pairs = {
-      {&Blocks::OXIDIZED_COPPER, &Blocks::WEATHERED_COPPER},
-      {&Blocks::WEATHERED_COPPER, &Blocks::EXPOSED_COPPER},
-      {&Blocks::EXPOSED_COPPER, &Blocks::COPPER_BLOCK},
-      {&Blocks::OXIDIZED_CUT_COPPER, &Blocks::WEATHERED_CUT_COPPER},
-      {&Blocks::WEATHERED_CUT_COPPER, &Blocks::EXPOSED_CUT_COPPER},
-      {&Blocks::EXPOSED_CUT_COPPER, &Blocks::CUT_COPPER},
-      {&Blocks::OXIDIZED_CUT_COPPER_SLAB, &Blocks::WEATHERED_CUT_COPPER_SLAB},
-      {&Blocks::WEATHERED_CUT_COPPER_SLAB, &Blocks::EXPOSED_CUT_COPPER_SLAB},
-      {&Blocks::EXPOSED_CUT_COPPER_SLAB, &Blocks::CUT_COPPER_SLAB},
-      {&Blocks::OXIDIZED_CUT_COPPER_STAIRS,
-       &Blocks::WEATHERED_CUT_COPPER_STAIRS},
-      {&Blocks::WEATHERED_CUT_COPPER_STAIRS, &Blocks::EXPOSED_CUT_COPPER_STAIRS},
-      {&Blocks::EXPOSED_CUT_COPPER_STAIRS, &Blocks::CUT_COPPER_STAIRS},
-      {&Blocks::OXIDIZED_CHISELED_COPPER, &Blocks::WEATHERED_CHISELED_COPPER},
-      {&Blocks::WEATHERED_CHISELED_COPPER, &Blocks::EXPOSED_CHISELED_COPPER},
-      {&Blocks::EXPOSED_CHISELED_COPPER, &Blocks::CHISELED_COPPER},
-      {&Blocks::OXIDIZED_COPPER_DOOR, &Blocks::WEATHERED_COPPER_DOOR},
-      {&Blocks::WEATHERED_COPPER_DOOR, &Blocks::EXPOSED_COPPER_DOOR},
-      {&Blocks::EXPOSED_COPPER_DOOR, &Blocks::COPPER_DOOR},
-      {&Blocks::OXIDIZED_COPPER_TRAPDOOR, &Blocks::WEATHERED_COPPER_TRAPDOOR},
-      {&Blocks::WEATHERED_COPPER_TRAPDOOR, &Blocks::EXPOSED_COPPER_TRAPDOOR},
-      {&Blocks::EXPOSED_COPPER_TRAPDOOR, &Blocks::COPPER_TRAPDOOR},
-      {&Blocks::OXIDIZED_COPPER_BARS, &Blocks::WEATHERED_COPPER_BARS},
-      {&Blocks::WEATHERED_COPPER_BARS, &Blocks::EXPOSED_COPPER_BARS},
-      {&Blocks::EXPOSED_COPPER_BARS, &Blocks::COPPER_BARS},
-      {&Blocks::OXIDIZED_COPPER_GRATE, &Blocks::WEATHERED_COPPER_GRATE},
-      {&Blocks::WEATHERED_COPPER_GRATE, &Blocks::EXPOSED_COPPER_GRATE},
-      {&Blocks::EXPOSED_COPPER_GRATE, &Blocks::COPPER_GRATE},
-      {&Blocks::OXIDIZED_COPPER_BULB, &Blocks::WEATHERED_COPPER_BULB},
-      {&Blocks::WEATHERED_COPPER_BULB, &Blocks::EXPOSED_COPPER_BULB},
-      {&Blocks::EXPOSED_COPPER_BULB, &Blocks::COPPER_BULB},
-      {&Blocks::OXIDIZED_COPPER_CHEST, &Blocks::WEATHERED_COPPER_CHEST},
-      {&Blocks::WEATHERED_COPPER_CHEST, &Blocks::EXPOSED_COPPER_CHEST},
-      {&Blocks::EXPOSED_COPPER_CHEST, &Blocks::COPPER_CHEST},
-      {&Blocks::OXIDIZED_COPPER_GOLEM_STATUE,
-       &Blocks::WEATHERED_COPPER_GOLEM_STATUE},
-      {&Blocks::WEATHERED_COPPER_GOLEM_STATUE,
-       &Blocks::EXPOSED_COPPER_GOLEM_STATUE},
-      {&Blocks::EXPOSED_COPPER_GOLEM_STATUE, &Blocks::COPPER_GOLEM_STATUE},
-      {&Blocks::OXIDIZED_LIGHTNING_ROD, &Blocks::WEATHERED_LIGHTNING_ROD},
-      {&Blocks::WEATHERED_LIGHTNING_ROD, &Blocks::EXPOSED_LIGHTNING_ROD},
-      {&Blocks::EXPOSED_LIGHTNING_ROD, &Blocks::LIGHTNING_ROD},
-      {&Blocks::OXIDIZED_COPPER_LANTERN, &Blocks::WEATHERED_COPPER_LANTERN},
-      {&Blocks::WEATHERED_COPPER_LANTERN, &Blocks::EXPOSED_COPPER_LANTERN},
-      {&Blocks::EXPOSED_COPPER_LANTERN, &Blocks::COPPER_LANTERN},
-      {&Blocks::OXIDIZED_COPPER_CHAIN, &Blocks::WEATHERED_COPPER_CHAIN},
-      {&Blocks::WEATHERED_COPPER_CHAIN, &Blocks::EXPOSED_COPPER_CHAIN},
-      {&Blocks::EXPOSED_COPPER_CHAIN, &Blocks::COPPER_CHAIN},
-  };
-  return pairs;
-}
-
+// ---------------------------------------------------------------------------
 // 对应 `BoneMealItem.growCrop`（`BoneMealItem.java:66-81`）：
 // 第一步 `isValidBonemealTarget`，第二步 `isBonemealSuccess`，第三步 `performBonemeal`。
 // 返回 true 表示骨粉被消耗（即使 `isBonemealSuccess` 为 false，原版也同样
@@ -571,7 +437,7 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
     else
       shrinkOne(stack, params.creative);
   };
-  if (canLightFlameTarget(clickedState)) {
+  if (canLightFlameTarget(world, clickedState)) {
     world.setBlock(pos, clickedState.with("lit", "true"), 11);
     world.gameEvent(GameEventId::BlockChange, pos,
                     GameEventContext::of(params.player));
@@ -1994,26 +1860,20 @@ std::optional<BlockState> blockStateForAxeStrip(const BlockState &oldState) {
 }
 
 std::optional<BlockState> blockStateForCopperScrape(const BlockState &oldState) {
-  for (const auto &[cur, prev] : copperOxidationChain()) {
-    if (oldState.is(*cur))
-      return copyMatchingProperties(oldState, *prev);
-  }
+  if (const Block *prev = copperPrevScraped(oldState.block()))
+    return copyMatchingProperties(oldState, *prev);
   return std::nullopt;
 }
 
 std::optional<BlockState> blockStateForCopperWaxOn(const BlockState &oldState) {
-  for (const auto &[unwaxed, waxed] : copperWaxPairs()) {
-    if (oldState.is(*unwaxed))
-      return copyMatchingProperties(oldState, *waxed);
-  }
+  if (const Block *waxed = copperWaxed(oldState.block()))
+    return copyMatchingProperties(oldState, *waxed);
   return std::nullopt;
 }
 
 std::optional<BlockState> blockStateForCopperWaxOff(const BlockState &oldState) {
-  for (const auto &[unwaxed, waxed] : copperWaxPairs()) {
-    if (oldState.is(*waxed))
-      return copyMatchingProperties(oldState, *unwaxed);
-  }
+  if (const Block *unwaxed = copperUnwaxed(oldState.block()))
+    return copyMatchingProperties(oldState, *unwaxed);
   return std::nullopt;
 }
 

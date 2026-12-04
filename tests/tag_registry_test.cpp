@@ -1,9 +1,26 @@
 #include "tuff/core/tag_registry.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/copper_family.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/ai/pathfinder/node_evaluator.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/mob/piglin_bartering.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/chunk_status.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/breeze.hpp"
+#include "tuff/world/entity/mob/wither.hpp"
+#include "tuff/world/item/bundle.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <zlib.h>
@@ -467,11 +484,360 @@ void testCopperFamilyCompleteness() {
                                false) == nullptr);
 }
 
+void testWave2bItemAndEntityTags() {
+  World world;
+
+  // 1) Entity::canFreeze & LivingEntity::canFreeze (FreezeImmuneEntityTypes + FreezeImmuneWearables)
+  auto stray = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:stray"));
+  auto snowGolem = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:snow_golem"));
+  auto polarBear = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:polar_bear"));
+  auto wither = std::make_shared<WitherBoss>();
+  auto blaze = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:blaze"));
+  auto pig = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:pig"));
+  auto strider = std::dynamic_pointer_cast<Strider>(
+      createEntityById(world, "minecraft:strider"));
+  auto happyGhast = std::dynamic_pointer_cast<HappyGhast>(
+      createEntityById(world, "minecraft:happy_ghast"));
+  assert(stray && snowGolem && polarBear && wither && blaze && pig && strider &&
+         happyGhast);
+
+  world.addEntity(stray);
+  world.addEntity(snowGolem);
+  world.addEntity(polarBear);
+  world.addEntity(wither);
+  world.addEntity(blaze);
+  world.addEntity(pig);
+  world.addEntity(strider);
+  world.addEntity(happyGhast);
+
+  assert(!stray->canFreeze());
+  assert(!snowGolem->canFreeze());
+  assert(!polarBear->canFreeze());
+  assert(!wither->canFreeze());
+  assert(blaze->canFreeze());
+  assert(pig->canFreeze());
+  pig->setItemSlot(EquipmentSlot::Feet, itemStack(Items::LEATHER_BOOTS, 1));
+  assert(!pig->canFreeze());
+  pig->setItemSlot(EquipmentSlot::Feet, ItemStack{});
+  assert(pig->canFreeze());
+
+  // 2) LivingEntity::canBeAffected & FreezeHurtsExtraTypes
+  auto silverfish = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:silverfish"));
+  auto slime = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:slime"));
+  auto magmaCube = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:magma_cube"));
+  auto parched = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:parched"));
+  auto camelHusk = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:camel_husk"));
+  auto zombieNautilus = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:zombie_nautilus"));
+  auto spider = std::dynamic_pointer_cast<LivingEntity>(
+      createEntityById(world, "minecraft:spider"));
+  assert(silverfish && slime && magmaCube && parched && camelHusk &&
+         zombieNautilus && spider);
+  world.addEntity(silverfish);
+  world.addEntity(slime);
+  world.addEntity(magmaCube);
+  world.addEntity(parched);
+  world.addEntity(camelHusk);
+  world.addEntity(zombieNautilus);
+  world.addEntity(spider);
+
+  assert(!silverfish->canBeAffected(MobEffectId::Infested));
+  assert(silverfish->canBeAffected(MobEffectId::Poison));
+  assert(!slime->canBeAffected(MobEffectId::Oozing));
+  assert(magmaCube->canBeAffected(MobEffectId::Oozing));
+  assert(!parched->canBeAffected(MobEffectId::Poison));
+  assert(!parched->canBeAffected(MobEffectId::Regeneration));
+  assert(!camelHusk->canBeAffected(MobEffectId::Poison));
+  assert(!zombieNautilus->canBeAffected(MobEffectId::Poison));
+  assert(!spider->canBeAffected(MobEffectId::Poison));
+  assert(!wither->canBeAffected(MobEffectId::Wither));
+  assert(!wither->canBeAffected(MobEffectId::Poison));
+  assert(!wither->canBeAffected(MobEffectId::Regeneration));
+
+  assert(blaze->isFreezeHurtsExtraType());
+  assert(strider->isFreezeHurtsExtraType());
+  assert(magmaCube->isFreezeHurtsExtraType());
+  assert(!pig->isFreezeHurtsExtraType());
+
+  // 3) Enchantment Smite & Potion InvertedHealingAndHarm on 26.1 undead additions
+  ItemComponentData smiteComp;
+  smiteComp.enchantments["minecraft:smite"] = 2;
+  ItemStack smiteSword =
+      withItemComponents(itemStack(Items::IRON_SWORD, 1), std::move(smiteComp));
+  const DamageSource melee = DamageSource::fromKind(DamageKind::PlayerAttack);
+  assert(EnchantmentHelper::modifyDamage(smiteSword, *parched, melee, 1.0f) == 6.0f);
+  assert(EnchantmentHelper::modifyDamage(smiteSword, *camelHusk, melee, 1.0f) == 6.0f);
+  assert(EnchantmentHelper::modifyDamage(smiteSword, *pig, melee, 1.0f) == 1.0f);
+
+  parched->setHealth(10.0f);
+  const std::array<MobEffectInstance, 1> instantHeal{
+      {MobEffectInstance{MobEffectId::InstantHealth, 1, 0}}};
+  applyPotionEffects(world, *parched, instantHeal);
+  assert(parched->health() < 10.0f);
+  const std::array<MobEffectInstance, 1> instantHarm{
+      {MobEffectInstance{MobEffectId::InstantDamage, 1, 0}}};
+  const float hpBeforeHarm = parched->health();
+  applyPotionEffects(world, *parched, instantHarm);
+  assert(parched->health() > hpBeforeHarm);
+
+  // 4) Command EntityTypeTags & BlockPredicateInput::matches(state, be, &world)
+  assert(command::isKnownEntityTypeTag("minecraft:skeletons", "minecraft:parched"));
+  assert(command::isKnownEntityTypeTag("minecraft:zombies", "minecraft:camel_husk"));
+  assert(command::isKnownEntityTypeTag("minecraft:zombies", "minecraft:zombie_nautilus"));
+  assert(command::isKnownEntityTypeTag("minecraft:undead", "minecraft:parched"));
+
+  command::StringReader selReader("@e[type=#minecraft:undead]");
+  auto sel = command::parseEntitySelector(selReader, false, false);
+  assert(sel.has_value());
+  command::Context cmdCtx{};
+  command::Source cmdSrc{};
+  cmdSrc.permissionLevel = 2;
+  cmdSrc.name = "server";
+  cmdSrc.world = &world;
+  const auto undeadMatches = sel->findEntities(cmdCtx, cmdSrc);
+  auto hasEntity = [&](const LivingEntity *target) {
+    return std::find_if(undeadMatches.begin(), undeadMatches.end(),
+                        [&](const Entity *e) { return e == target; }) !=
+           undeadMatches.end();
+  };
+  assert(hasEntity(parched.get()));
+  assert(hasEntity(camelHusk.get()));
+  assert(hasEntity(zombieNautilus.get()));
+  assert(!hasEntity(pig.get()));
+
+  // 5) Breeze deflection & Projectile::isPickable (DeflectsProjectiles / RedirectableProjectile)
+  auto breeze = std::make_shared<Breeze>();
+  auto arrow = std::make_shared<Arrow>();
+  auto windCharge = std::make_shared<WindCharge>();
+  auto breezeCharge = std::make_shared<BreezeWindCharge>();
+  world.addEntity(breeze);
+  world.addEntity(arrow);
+  world.addEntity(windCharge);
+  world.addEntity(breezeCharge);
+  assert(!arrow->isPickable());
+  assert(windCharge->isPickable());
+  assert(breezeCharge->isPickable());
+  assert(breeze->deflection(*arrow) == ProjectileDeflection::Reverse);
+  assert(breeze->deflection(*windCharge) == ProjectileDeflection::None);
+
+  // 6) Bundle ShulkerBoxes check
+  assert(!bundleCanInsertItem(itemStack(Items::SHULKER_BOX, 1)));
+  assert(!bundleCanInsertItem(itemStack(Items::RED_SHULKER_BOX, 1)));
+  assert(bundleCanInsertItem(itemStack(Items::STONE, 1)));
+
+  // 7) Datapack reload removes fallback items / changes immunities & predicates
+  assert(strider->isFood(itemStack(Items::WARPED_FUNGUS, 1)));
+  assert(happyGhast->isFood(itemStack(Items::SNOWBALL, 1)));
+  const auto base = std::filesystem::temp_directory_path() /
+      ("tuff-wave2b-test-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  writeFile(base / "data/minecraft/tags/item/strider_food.json",
+            R"({"replace":true,"values":["minecraft:apple"]})");
+  writeFile(base / "data/minecraft/tags/item/happy_ghast_food.json",
+            R"({"replace":true,"values":["minecraft:apple"]})");
+  writeFile(base / "data/minecraft/tags/entity_type/freeze_immune_entity_types.json",
+            R"({"replace":true,"values":["minecraft:pig"]})");
+  writeFile(base / "data/minecraft/tags/entity_type/immune_to_oozing.json",
+            R"({"replace":true,"values":["minecraft:pig"]})");
+  writeFile(base / "data/minecraft/tags/block/dirt.json",
+            R"({"replace":true,"values":["minecraft:glass"]})");
+
+  const auto reloadRes = world.reloadTags({base});
+  assert(reloadRes.applied);
+  assert(!strider->isFood(itemStack(Items::WARPED_FUNGUS, 1)));
+  assert(strider->isFood(itemStack(Items::APPLE, 1)));
+  assert(!happyGhast->isFood(itemStack(Items::SNOWBALL, 1)));
+  assert(happyGhast->isFood(itemStack(Items::APPLE, 1)));
+  assert(!pig->canFreeze());
+  assert(!pig->canBeAffected(MobEffectId::Oozing));
+
+  command::StringReader bpReader("#minecraft:dirt");
+  auto bp = command::parseBlockPredicateInput(bpReader);
+  assert(bp.has_value());
+  assert(bp->matches(Blocks::GLASS.defaultState(), nullptr, &world));
+  assert(!bp->matches(Blocks::DIRT.defaultState(), nullptr, &world));
+
+  world.reloadTags({});
+  std::filesystem::remove_all(base);
+}
+
+void testWave2BlockTagMigrations() {
+  // 1) SIOF-safe vanillaBlockTagContainsName parity with vanillaTagBundle().
+  const auto &vanilla = vanillaTagBundle();
+  for (BlockTag tag : {BlockTag::Lanterns, BlockTag::CopperChests,
+                       BlockTag::CopperGolemStatues, BlockTag::LightningRods,
+                       BlockTag::WallHangingSigns, BlockTag::CeilingHangingSigns,
+                       BlockTag::WallSigns, BlockTag::StandingSigns}) {
+    for (const Block *b :
+         {&Blocks::LANTERN, &Blocks::COPPER_LANTERN, &Blocks::COPPER_CHEST,
+          &Blocks::WAXED_OXIDIZED_COPPER_CHEST, &Blocks::COPPER_GOLEM_STATUE,
+          &Blocks::WAXED_COPPER_GOLEM_STATUE, &Blocks::LIGHTNING_ROD,
+          &Blocks::OXIDIZED_LIGHTNING_ROD, &Blocks::OAK_SIGN,
+          &Blocks::OAK_WALL_SIGN, &Blocks::OAK_HANGING_SIGN,
+          &Blocks::OAK_WALL_HANGING_SIGN, &Blocks::STONE}) {
+      assert(vanillaBlockTagContainsName(tag, b->name()) ==
+             vanilla->hasTag(*b, tag));
+    }
+  }
+
+  // 2) WalkNodeEvaluator 26.1 copper door classification + datapack override.
+  World world;
+  world.loadChunk(0, 0);
+  world.loadChunk(1, 0);
+  world.setBlock(Pos{0, 64, 0},
+                 Blocks::COPPER_DOOR.defaultState().with("open", "false"), 18);
+  world.setBlock(Pos{1, 64, 0},
+                 Blocks::WAXED_OXIDIZED_COPPER_DOOR.defaultState().with("open",
+                                                                        "false"),
+                 18);
+  world.setBlock(Pos{2, 64, 0},
+                 Blocks::OAK_DOOR.defaultState().with("open", "false"), 18);
+  world.setBlock(Pos{3, 64, 0},
+                 Blocks::IRON_DOOR.defaultState().with("open", "false"), 18);
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{0, 64, 0}) ==
+         PathType::DOOR_WOOD_CLOSED);
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{1, 64, 0}) ==
+         PathType::DOOR_WOOD_CLOSED);
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{2, 64, 0}) ==
+         PathType::DOOR_WOOD_CLOSED);
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{3, 64, 0}) ==
+         PathType::DOOR_IRON_CLOSED);
+
+  // 3) BeeGrowables coverage.
+  for (const Block *b : {&Blocks::WHEAT, &Blocks::CARROTS, &Blocks::POTATOES,
+                         &Blocks::BEETROOTS, &Blocks::PUMPKIN_STEM,
+                         &Blocks::MELON_STEM, &Blocks::SWEET_BERRY_BUSH,
+                         &Blocks::CAVE_VINES, &Blocks::CAVE_VINES_PLANT,
+                         &Blocks::TORCHFLOWER_CROP, &Blocks::PITCHER_CROP}) {
+    assert(world.hasTag(*b, BlockTag::BeeGrowables));
+  }
+
+  // 4) Copper chest double-chest connection + BlockEntityType::Chest.
+  world.setBlock(Pos{10, 64, 0},
+                 Blocks::COPPER_CHEST.defaultState()
+                     .with("facing", "north")
+                     .with("type", "left"),
+                 18);
+  world.setBlock(Pos{11, 64, 0},
+                 Blocks::EXPOSED_COPPER_CHEST.defaultState()
+                     .with("facing", "north")
+                     .with("type", "right"),
+                 18);
+  assert(canChestsConnect(world, world.getBlock(Pos{10, 64, 0}),
+                          world.getBlock(Pos{11, 64, 0})));
+  assert(blockEntityTypeForBlock(Blocks::WAXED_OXIDIZED_COPPER_CHEST.defaultState()) ==
+         BlockEntityType::Chest);
+
+  // 5) Datapack override verification across runtime systems.
+  const auto base =
+      std::filesystem::temp_directory_path() /
+      ("tuff_wave2a_test_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  writeFile(base / "data/minecraft/tags/block/mob_interactable_doors.json",
+            R"({"replace":true,"values":["minecraft:iron_door"]})");
+  writeFile(base / "data/minecraft/tags/block/candles.json",
+            R"({"replace":true,"values":["minecraft:white_candle"]})");
+  writeFile(base / "data/minecraft/tags/block/mineable/shovel.json",
+            R"({"replace":false,"values":["minecraft:obsidian"]})");
+  writeFile(base / "data/minecraft/tags/block/needs_diamond_tool.json",
+            R"({"replace":true,"values":[]})");
+  writeFile(base / "data/minecraft/tags/block/piglin_repellents.json",
+            R"({"replace":false,"values":["minecraft:stone"]})");
+  writeFile(base / "data/minecraft/tags/block/guarded_by_piglins.json",
+            R"({"replace":false,"values":["minecraft:stone"]})");
+  writeFile(base / "data/minecraft/tags/block/fire.json",
+            R"({"replace":false,"values":["minecraft:stone"]})");
+  writeFile(base / "data/minecraft/tags/block/dirt.json",
+            R"({"replace":true,"values":["minecraft:glass"]})");
+
+  const auto reloadRes = world.reloadTags({base});
+  assert(reloadRes.applied);
+
+  // Door path type responds to datapack mob_interactable_doors override.
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{2, 64, 0}) ==
+         PathType::DOOR_IRON_CLOSED);
+  assert(WalkNodeEvaluator::getPathTypeStatic(world, Pos{3, 64, 0}) ==
+         PathType::DOOR_WOOD_CLOSED);
+
+  // ThrownPotion::dowseFire respects BlockTag::Candles override.
+  world.setBlock(Pos{20, 63, 0}, Blocks::STONE.defaultState(), 18);
+  world.setBlock(Pos{25, 63, 0}, Blocks::STONE.defaultState(), 18);
+  world.setBlock(Pos{20, 64, 0},
+                 Blocks::WHITE_CANDLE.defaultState().with("lit", "true"), 18);
+  world.setBlock(Pos{25, 64, 0},
+                 Blocks::RED_CANDLE.defaultState().with("lit", "true"), 18);
+  {
+    auto potionWhite = std::make_shared<ThrownPotion>();
+    potionWhite->setWater(true);
+    potionWhite->setPos(Vec3{20.1, 64.2, 0.1});
+    potionWhite->setDeltaMovement(Vec3{0.0, -0.5, 0.0});
+    potionWhite->tick(world);
+
+    auto potionRed = std::make_shared<ThrownPotion>();
+    potionRed->setWater(true);
+    potionRed->setPos(Vec3{25.1, 64.2, 0.1});
+    potionRed->setDeltaMovement(Vec3{0.0, -0.5, 0.0});
+    potionRed->tick(world);
+  }
+  assert(world.getBlock(Pos{20, 64, 0}).getView("lit") == "false");
+  assert(world.getBlock(Pos{25, 64, 0}).getView("lit") == "true");
+
+  // Item::destroySpeed & isCorrectToolForDrops respect WorldTagBundle.
+  assert(Items::DIAMOND_SHOVEL.destroySpeed(Blocks::OBSIDIAN.defaultState()) ==
+         1.0f);
+  assert(!Items::DIAMOND_SHOVEL.isCorrectToolForDrops(
+      Blocks::OBSIDIAN.defaultState()));
+  assert(Items::DIAMOND_SHOVEL.destroySpeed(Blocks::OBSIDIAN.defaultState(),
+                                            &world.tagBundle()) > 1.0f);
+  assert(Items::DIAMOND_SHOVEL.isCorrectToolForDrops(
+      Blocks::OBSIDIAN.defaultState(), &world.tagBundle()));
+
+  // Piglin & NodeEvaluator runtime helpers respect World tag bundle.
+  assert(!isPiglinRepellent(Blocks::STONE.defaultState()));
+  assert(isPiglinRepellent(world, Blocks::STONE.defaultState()));
+  assert(!isGuardedByPiglins(Blocks::STONE.defaultState()));
+  assert(isGuardedByPiglins(world, Blocks::STONE.defaultState()));
+  assert(!NodeEvaluator::isBurningBlock(Blocks::STONE.defaultState()));
+  assert(NodeEvaluator::isBurningBlock(world, Blocks::STONE.defaultState()));
+
+  // WorldGenRegion tag snapshot honors world.tagBundlePtr().
+  const auto &step =
+      worldgen::ChunkPyramid::generationPyramid().getStepTo(
+          worldgen::ChunkStatusId::Features);
+  worldgen::ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384);
+  const int r = step.directDependencies().getRadius();
+  const int stride = r * 2 + 1;
+  std::vector<BaseChunk *> cache(
+      static_cast<std::size_t>(stride) * stride, nullptr);
+  cache[static_cast<std::size_t>(r) * stride + static_cast<std::size_t>(r)] =
+      &proto;
+  worldgen::WorldGenRegion region(step, proto, std::move(cache), r, 12345LL,
+                                  {}, true, nullptr, world.tagBundlePtr());
+  assert(region.hasTag(Blocks::GLASS, BlockTag::Dirt));
+  assert(!region.hasTag(Blocks::DIRT, BlockTag::Dirt));
+
+  std::filesystem::remove_all(base);
+}
+
 } // namespace
 
 int main() {
   testVanillaCountsAndMembers();
   testDatapackReloadAcrossAllFiveTypes();
   testCopperFamilyCompleteness();
+  testWave2bItemAndEntityTags();
+  testWave2BlockTagMigrations();
   return 0;
 }
