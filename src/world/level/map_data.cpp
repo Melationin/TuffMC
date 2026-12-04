@@ -1,14 +1,19 @@
 #include "tuff/world/level/map_data.hpp"
 
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <mutex>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -395,8 +400,43 @@ void MapItemSavedData::sampleWorldColors(const World &world, Pos playerPos,
   }
 }
 
+namespace {
+
+std::mutex gMapIdRegistryMutex;
+int gMaxAllocatedMapId = -1;
+std::set<int> gKnownMapIds;
+
+void recordKnownMapId(int id) {
+  std::lock_guard lock(gMapIdRegistryMutex);
+  if (id > gMaxAllocatedMapId)
+    gMaxAllocatedMapId = id;
+  gKnownMapIds.insert(id);
+}
+
+std::optional<int> parseMapFilenameId(std::string_view filename) {
+  if (!filename.ends_with(".dat"))
+    return std::nullopt;
+  std::string_view stem = filename.substr(0, filename.size() - 4);
+  if (stem.starts_with("map_"))
+    stem.remove_prefix(4);
+  if (stem.empty())
+    return std::nullopt;
+  int value = 0;
+  for (char c : stem) {
+    if (c < '0' || c > '9')
+      return std::nullopt;
+    if (value > 100000000)
+      return std::nullopt;
+    value = value * 10 + (c - '0');
+  }
+  return value;
+}
+
+} // namespace
+
 int World::allocateMapId(MapItemSavedData data) {
   const int id = nextMapId_++;
+  recordKnownMapId(id);
   maps_.insert_or_assign(id, std::move(data));
   return id;
 }
@@ -414,6 +454,7 @@ const MapItemSavedData *World::getMapData(int mapId) const {
 void World::setMapData(int mapId, MapItemSavedData data) {
   if (mapId >= nextMapId_)
     nextMapId_ = mapId + 1;
+  recordKnownMapId(mapId);
   maps_.insert_or_assign(mapId, std::move(data));
 }
 
@@ -466,6 +507,256 @@ void applyMapPostProcessing(World &world, ItemStack &stack) {
     }
   }
   stack = withItemComponents(std::move(stack), std::move(comp));
+}
+
+nbt::Tag MapItemSavedData::saveNbt() const {
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("dimension",
+          nbt::Tag::makeString(dimension.empty()
+                                   ? std::string("minecraft:overworld")
+                                   : normalizeDimensionId(dimension)));
+  tag.put("xCenter", nbt::Tag::makeInt(centerX));
+  tag.put("zCenter", nbt::Tag::makeInt(centerZ));
+  tag.put("scale", nbt::Tag::makeByte(static_cast<std::int8_t>(
+                       std::min<std::uint8_t>(scale, 4))));
+  std::vector<std::int8_t> colorBytes(colors.size());
+  for (std::size_t i = 0; i < colors.size(); ++i)
+    colorBytes[i] = static_cast<std::int8_t>(colors[i]);
+  tag.put("colors", nbt::Tag::makeByteArray(std::move(colorBytes)));
+  tag.put("trackingPosition", nbt::Tag::makeByte(trackingPosition ? 1 : 0));
+  tag.put("unlimitedTracking", nbt::Tag::makeByte(unlimitedTracking ? 1 : 0));
+  tag.put("locked", nbt::Tag::makeByte(locked ? 1 : 0));
+  if (!decorations.empty()) {
+    std::vector<nbt::Tag> decList;
+    decList.reserve(decorations.size());
+    for (const auto &dec : decorations) {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("type", nbt::Tag::makeByte(static_cast<std::int8_t>(dec.type)));
+      entry.put("x", nbt::Tag::makeByte(dec.x));
+      entry.put("y", nbt::Tag::makeByte(dec.y));
+      entry.put("rot", nbt::Tag::makeByte(dec.rot));
+      if (dec.name.has_value())
+        entry.put("name", nbt::Tag::makeString(*dec.name));
+      decList.push_back(std::move(entry));
+    }
+    tag.put("decorations", nbt::Tag::makeList(10, std::move(decList)));
+  }
+  return tag;
+}
+
+MapItemSavedData MapItemSavedData::loadNbt(const nbt::Tag &tag) {
+  MapItemSavedData data;
+  if (!tag.isCompound())
+    return data;
+  if (const nbt::Tag *dim = tag.get("dimension");
+      dim && dim->isString() && !dim->asStringView().empty()) {
+    try {
+      data.dimension = normalizeDimensionId(dim->asStringView());
+    } catch (...) {
+      data.dimension = "minecraft:overworld";
+    }
+  }
+  if (const nbt::Tag *xc = tag.get("xCenter"); xc && xc->isInteger())
+    data.centerX = static_cast<int>(xc->asNumber());
+  if (const nbt::Tag *zc = tag.get("zCenter"); zc && zc->isInteger())
+    data.centerZ = static_cast<int>(zc->asNumber());
+  if (const nbt::Tag *sc = tag.get("scale"); sc && sc->isInteger()) {
+    data.scale = static_cast<std::uint8_t>(
+        std::clamp<std::int64_t>(sc->asNumber(), 0, 4));
+  }
+  if (const nbt::Tag *col = tag.get("colors");
+      col && col->isByteArray() && col->asBytes().size() == data.colors.size()) {
+    const auto &bytes = col->asBytes();
+    for (std::size_t i = 0; i < data.colors.size(); ++i)
+      data.colors[i] = static_cast<std::uint8_t>(bytes[i]);
+  }
+  if (const nbt::Tag *tp = tag.get("trackingPosition"); tp && tp->isInteger())
+    data.trackingPosition = (tp->asNumber() != 0);
+  if (const nbt::Tag *ut = tag.get("unlimitedTracking"); ut && ut->isInteger())
+    data.unlimitedTracking = (ut->asNumber() != 0);
+  if (const nbt::Tag *lk = tag.get("locked"); lk && lk->isInteger())
+    data.locked = (lk->asNumber() != 0);
+  if (const nbt::Tag *decs = tag.get("decorations"); decs && decs->isList()) {
+    for (const nbt::Tag &entry : decs->asList()) {
+      if (!entry.isCompound())
+        continue;
+      MapDecoration dec;
+      if (const nbt::Tag *t = entry.get("type"); t && t->isInteger())
+        dec.type = static_cast<std::uint8_t>(t->asNumber());
+      if (const nbt::Tag *x = entry.get("x"); x && x->isInteger())
+        dec.x = static_cast<std::int8_t>(x->asNumber());
+      if (const nbt::Tag *y = entry.get("y"); y && y->isInteger())
+        dec.y = static_cast<std::int8_t>(y->asNumber());
+      if (const nbt::Tag *r = entry.get("rot"); r && r->isInteger())
+        dec.rot = static_cast<std::int8_t>(r->asNumber());
+      if (const nbt::Tag *n = entry.get("name")) {
+        if (auto s = DataFixer::textComponentTagToString(*n))
+          dec.name = std::move(*s);
+      }
+      data.decorations.push_back(std::move(dec));
+    }
+  }
+  return data;
+}
+
+nbt::RootTag MapItemSavedData::saveDocument() const {
+  nbt::RootTag root;
+  root.name.clear();
+  root.value = nbt::Tag::makeCompound();
+  root.value.put("DataVersion", nbt::Tag::makeInt(SavedData::kDefaultDataVersion));
+  root.value.put("data", saveNbt());
+  return root;
+}
+
+MapItemSavedData MapItemSavedData::loadDocument(const nbt::RootTag &root) {
+  if (!root.value.isCompound())
+    throw nbt::Error("map SavedData root is not a compound");
+  const nbt::Tag *dvTag = root.value.get("DataVersion");
+  const std::int64_t dv =
+      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
+  if (dv > SavedData::kDefaultDataVersion) {
+    throw nbt::Error("unsupported future map DataVersion: " +
+                     std::to_string(dv));
+  }
+  const nbt::Tag *data = root.value.get("data");
+  return loadNbt((data && data->isCompound()) ? *data : root.value);
+}
+
+bool MapItemSavedData::loadFile(const std::filesystem::path &path,
+                                MapItemSavedData &out) {
+  const auto root = saved_data::readGzipNbt(path);
+  if (!root)
+    return false;
+  out = loadDocument(*root);
+  return true;
+}
+
+void MapItemSavedData::saveFile(const std::filesystem::path &path) const {
+  saved_data::writeGzipNbtAtomic(path, saveDocument(), false);
+}
+
+std::filesystem::path mapIndexPath(const std::filesystem::path &worldDir) {
+  return worldDir / "data" / "minecraft" / "maps" / "last_id.dat";
+}
+
+std::filesystem::path mapDataPath(const std::filesystem::path &worldDir,
+                                  int mapId) {
+  return worldDir / "data" / "minecraft" / "maps" /
+         ("map_" + std::to_string(mapId) + ".dat");
+}
+
+std::optional<int> loadMapIndexFile(const std::filesystem::path &path) {
+  const auto root = saved_data::readGzipNbt(path);
+  if (!root || !root->value.isCompound())
+    return std::nullopt;
+  const nbt::Tag *dvTag = root->value.get("DataVersion");
+  const std::int64_t dv =
+      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
+  if (dv > SavedData::kDefaultDataVersion) {
+    throw nbt::Error("unsupported future map index DataVersion: " +
+                     std::to_string(dv));
+  }
+  const nbt::Tag *data = root->value.get("data");
+  const nbt::Tag &src = (data && data->isCompound()) ? *data : root->value;
+  if (const nbt::Tag *mapTag = src.get("map"); mapTag && mapTag->isInteger())
+    return static_cast<int>(mapTag->asNumber());
+  return std::nullopt;
+}
+
+void saveMapIndexFile(const std::filesystem::path &path, int lastMapId) {
+  nbt::RootTag root;
+  root.name.clear();
+  root.value = nbt::Tag::makeCompound();
+  root.value.put("DataVersion", nbt::Tag::makeInt(SavedData::kDefaultDataVersion));
+  nbt::Tag data = nbt::Tag::makeCompound();
+  data.put("map", nbt::Tag::makeInt(lastMapId));
+  root.value.put("data", std::move(data));
+  saved_data::writeGzipNbtAtomic(path, root, false);
+}
+
+int loadWorldMaps(World &world, const std::filesystem::path &worldDir) {
+  if (worldDir.empty())
+    return 0;
+  std::set<int> candidateIds;
+  if (auto lastId = loadMapIndexFile(mapIndexPath(worldDir))) {
+    for (int id = 0; id <= *lastId; ++id)
+      candidateIds.insert(id);
+  }
+  const std::array<std::filesystem::path, 2> scanDirs{
+      worldDir / "data" / "minecraft" / "maps",
+      worldDir / "data",
+  };
+  for (const auto &dir : scanDirs) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec)
+      continue;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (ec)
+        break;
+      if (!entry.is_regular_file(ec))
+        continue;
+      if (auto id = parseMapFilenameId(entry.path().filename().string()))
+        candidateIds.insert(*id);
+    }
+  }
+  int loaded = 0;
+  for (int id : candidateIds) {
+    MapItemSavedData map;
+    bool ok = MapItemSavedData::loadFile(mapDataPath(worldDir, id), map);
+    if (!ok) {
+      ok = MapItemSavedData::loadFile(
+          worldDir / "data" / "minecraft" / "maps" /
+              (std::to_string(id) + ".dat"),
+          map);
+    }
+    if (!ok) {
+      ok = MapItemSavedData::loadFile(
+          worldDir / "data" / ("map_" + std::to_string(id) + ".dat"), map);
+    }
+    if (ok) {
+      world.setMapData(id, std::move(map));
+      ++loaded;
+    }
+  }
+  return loaded;
+}
+
+int saveWorldMaps(const World &world, const std::filesystem::path &worldDir) {
+  if (worldDir.empty())
+    return 0;
+  int maxProbe = 256;
+  std::set<int> extraIds;
+  {
+    std::lock_guard lock(gMapIdRegistryMutex);
+    maxProbe = std::max(maxProbe, gMaxAllocatedMapId);
+    extraIds = gKnownMapIds;
+  }
+  std::vector<std::pair<int, const MapItemSavedData *>> toSave;
+  int maxExistingId = -1;
+  std::set<int> visited;
+  for (int id = 0; id <= maxProbe; ++id) {
+    visited.insert(id);
+    if (const MapItemSavedData *data = world.getMapData(id)) {
+      toSave.emplace_back(id, data);
+      if (id > maxExistingId)
+        maxExistingId = id;
+    }
+  }
+  for (int id : extraIds) {
+    if (visited.contains(id))
+      continue;
+    if (const MapItemSavedData *data = world.getMapData(id)) {
+      toSave.emplace_back(id, data);
+      if (id > maxExistingId)
+        maxExistingId = id;
+    }
+  }
+  if (toSave.empty())
+    return 0;
+  for (const auto &[id, data] : toSave)
+    data->saveFile(mapDataPath(worldDir, id));
+  saveMapIndexFile(mapIndexPath(worldDir), maxExistingId);
+  return static_cast<int>(toSave.size());
 }
 
 } // namespace tuff

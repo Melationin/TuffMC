@@ -72,6 +72,11 @@ std::int32_t longArray(std::span<const std::int64_t> values);
 std::optional<int> dataComponentIdByName(std::string_view name);
 std::string_view dataComponentNameById(int id);
 
+/// 查询协议 775 已注册线格式编解码器支持的所有 `DataComponent` 数字 ID（按升序排列）。
+std::span<const int> registeredComponentWireIds() noexcept;
+/// 判断给定 `DataComponent` 协议数字 ID 是否已在 `kComponentWireTable` 注册。
+bool isComponentWireSupported(int protocolId) noexcept;
+
 void writeHashedStack(Writer &out, const HashedStack &stack);
 HashedStack readHashedStack(Reader &in);
 HashedPatchMap hashItemComponents(const Registry &registry,

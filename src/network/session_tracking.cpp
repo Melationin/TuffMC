@@ -315,8 +315,8 @@ bool Session::hasChunk(Pos p) const {
 bool Session::chunkVisible(std::pair<int, int> chunk) const {
   if (!chunkCenter_)
     return false;
-  return std::abs(chunk.first - chunkCenter_->first) <= options_.viewDistance &&
-         std::abs(chunk.second - chunkCenter_->second) <= options_.viewDistance;
+  return std::abs(chunk.first - chunkCenter_->first) <= effectiveViewDistance_ &&
+         std::abs(chunk.second - chunkCenter_->second) <= effectiveViewDistance_;
 }
 void Session::queuePendingChunk(std::pair<int, int> chunk) {
   const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
@@ -338,9 +338,9 @@ void Session::expireChunk(std::pair<int, int> chunk) {
   sentChunkSkyLight_.erase(key);
   awaitingLightChunks_.erase(key);
 }
-void Session::refreshChunkView() {
+void Session::refreshChunkView(bool force) {
   const std::pair center{chunkCoord(position_.x), chunkCoord(position_.z)};
-  if (chunkCenter_ == center)
+  if (!force && chunkCenter_ == center)
     return;
   chunkCenter_ = center;
   Writer out;
@@ -348,8 +348,8 @@ void Session::refreshChunkView() {
   out.varInt(center.second);
   packet(data_.playClientbound.setChunkCacheCenter, std::move(out));
   const auto visible = [&](std::pair<int, int> p) {
-    return std::abs(p.first - center.first) <= options_.viewDistance &&
-           std::abs(p.second - center.second) <= options_.viewDistance;
+    return std::abs(p.first - center.first) <= effectiveViewDistance_ &&
+           std::abs(p.second - center.second) <= effectiveViewDistance_;
   };
   for (auto it = sentChunks_.begin(); it != sentChunks_.end();) {
     const auto [cx, cz] = unpackChunkPosKey(*it);
@@ -1111,25 +1111,35 @@ void Session::syncSelfEntityData() {
 
 void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   const auto *player = dynamic_cast<const ServerPlayer *>(&e);
-  // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家仍沿用离线 UUID，
-  // 因为 26.1 客户端要求玩家档案 UUID 与登录名一致。
-  const Uuid entityUuid = player ? offlineUuid(player->username)
-                                 : uuidFromWords(e.uuid);
-  if (player && !knownPlayerInfo_.contains(e.id)) {
-    Writer info;
-    info.u8(0x0D); // ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED
-    info.varInt(1);
-    uuid(info, entityUuid);
-    info.string(player->username);
-    info.varInt(0); // empty properties
-    info.varInt(player->spectator ? 3 : (player->creative ? 1 : 0));
-    info.bool_(true);
-    packet(data_.playClientbound.playerInfoUpdate, std::move(info));
+  const Session *peer = player ? findPeerByEntityId(e.id) : nullptr;
+  // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家优先使用会话 UUID（离线默认亦为 offlineUuid）。
+  const Uuid entityUuid = player
+                              ? (peer ? peer->uuid() : offlineUuid(player->username))
+                              : uuidFromWords(e.uuid);
+  if (player && !knownTabUuids_.contains(entityUuid) &&
+      !knownPlayerInfo_.contains(e.id)) {
+    if (peer) {
+      sendPlayerInfoUpdateFor(*peer, 0x1D);
+    } else {
+      Writer info;
+      info.u8(0x1D); // ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED | UPDATE_LATENCY
+      info.varInt(1);
+      session_internal::uuid(info, entityUuid);
+      info.string(player->username);
+      info.varInt(0);
+      info.varInt(player->spectator ? 3 : (player->creative ? 1 : 0));
+      info.bool_(true);
+      info.varInt(0);
+      packet(data_.playClientbound.playerInfoUpdate, std::move(info));
+      knownTabUuids_.insert(entityUuid);
+      knownPlayerInfo_[e.id] = entityUuid;
+    }
+  } else if (player && !knownPlayerInfo_.contains(e.id)) {
     knownPlayerInfo_[e.id] = entityUuid;
   }
   Writer out;
   out.varInt(e.id);
-  uuid(out, entityUuid);
+  session_internal::uuid(out, entityUuid);
   out.varInt(data_.registry.entityTypeId(e.typeName()));
   out.f64(e.position.x);
   out.f64(e.position.y);
@@ -1289,7 +1299,7 @@ void Session::syncEntities() {
   ++syncGeneration_;
   entityScanScratch_.clear();
   if (chunkCenter_) {
-    const int range = options_.viewDistance;
+    const int range = effectiveViewDistance_;
     world_->entitySectionStorage().forEachSectionInChunkRange(
         chunkCenter_->first - range, chunkCenter_->first + range,
         chunkCenter_->second - range, chunkCenter_->second + range,
@@ -1330,25 +1340,13 @@ void Session::syncEntities() {
     if (tracked.lastSeenGeneration != syncGeneration_)
       removedEntityIdsScratch_.push_back(id);
   if (!removedEntityIdsScratch_.empty()) {
-    std::vector<Uuid> removedPlayers;
     Writer removed;
     removed.varInt(static_cast<int>(removedEntityIdsScratch_.size()));
     for (int id : removedEntityIdsScratch_) {
       removed.varInt(id);
       trackedEntities_.erase(id);
-      if (auto it = knownPlayerInfo_.find(id); it != knownPlayerInfo_.end()) {
-        removedPlayers.push_back(it->second);
-        knownPlayerInfo_.erase(it);
-      }
     }
     packet(data_.playClientbound.removeEntities, std::move(removed));
-    if (!removedPlayers.empty()) {
-      Writer infoRemove;
-      infoRemove.varInt(static_cast<int>(removedPlayers.size()));
-      for (const auto &u : removedPlayers)
-        uuid(infoRemove, u);
-      packet(data_.playClientbound.playerInfoRemove, std::move(infoRemove));
-    }
   }
 }
 void Session::broadcastEntities() {
@@ -1390,20 +1388,26 @@ void Session::entityRemoved(int entityId) {
   if (phase_ != Phase::Play)
     return;
   const auto tracked = trackedEntities_.find(entityId);
-  if (tracked == trackedEntities_.end())
-    return;
   try {
-    Writer out;
-    out.varInt(1);
-    out.varInt(entityId);
-    packet(data_.playClientbound.removeEntities, std::move(out));
-    trackedEntities_.erase(tracked);
+    if (tracked != trackedEntities_.end()) {
+      Writer out;
+      out.varInt(1);
+      out.varInt(entityId);
+      packet(data_.playClientbound.removeEntities, std::move(out));
+      trackedEntities_.erase(tracked);
+    }
     if (auto it = knownPlayerInfo_.find(entityId);
         it != knownPlayerInfo_.end()) {
+      const Session *peer = findPeerByEntityId(entityId);
+      if (peer && peer->transferringDimension_) {
+        knownPlayerInfo_.erase(it);
+        return;
+      }
       Writer infoRemove;
       infoRemove.varInt(1);
-      uuid(infoRemove, it->second);
+      session_internal::uuid(infoRemove, it->second);
       packet(data_.playClientbound.playerInfoRemove, std::move(infoRemove));
+      knownTabUuids_.erase(it->second);
       knownPlayerInfo_.erase(it);
     }
   } catch (const ProtocolError &) {

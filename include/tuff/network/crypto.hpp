@@ -5,9 +5,12 @@
 //   - RSA-1024 密钥生成、X.509 SubjectPublicKeyInfo DER 编解码与 PKCS#1 v1.5 加解密
 //   - Mojang sessionserver hasJoined HTTP 验证回调及可注入 mock 接口
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -121,5 +124,17 @@ std::optional<AuthProfile> parseMojangHasJoinedJson(std::string_view jsonText);
 std::optional<AuthProfile>
 defaultMojangHasJoinedVerifier(std::string_view username,
                                std::string_view serverHash);
+
+/// 异步在线正版验证请求句柄：由后台工作线程完成 HTTP 请求并通过 future 交付结果，
+/// 析构不会阻塞服务端主线程。
+struct AsyncAuthRequest {
+  std::shared_future<std::optional<AuthProfile>> future;
+  std::shared_ptr<std::atomic<bool>> cancelled;
+};
+
+/// 启动非阻塞异步 Mojang 正版验证；若 `verifier` 为空则使用默认 Mojang HTTP 查询。
+AsyncAuthRequest startAsyncAuthVerification(AuthVerifierFn verifier,
+                                            std::string username,
+                                            std::string serverHash);
 
 } // namespace tuff::net::crypto

@@ -813,3 +813,46 @@
   - `cmake --build build -j12` 全部目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**157 / 157 全部通过**（新增 `batch3_structures`、`batch3_features`、`batch3_pipeline_gens`、`batch3_dragon_raid_spawn` 4 套回归测试）。
   - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install`（1,024 区块）：`installed = 1024/1024`、`light_correct = 1024/1024`、`install_mismatch = 0/6144`、`0` 实体物化报错。
 - **明确没做**：未运行真实 26.1 JVM 服务端整图差分；`EndDragonFight` 的 `TicketType::Dragon` 接入 `WorldObservers`/`WorldChunkManager` 仍保留 `// TODO`。
+
+---
+
+### 2026-12-05 — 批次 3 后世界生成吞吐与安装延迟回归修复（Commit `d24f7a1`，157/157 CTest）
+
+- **问题与定位**：批次 3 合并后（`f6b70dc`）在 32×32（1,024 FULL 区块）基准上纯生成回退至 `~712 chunks/s`、含光层+安装回退至 `~327 lit chunks/s`（`install_ms ~396 ms`）。热点剖析定位到三处根因：
+  1. `NoiseChunkGenerator::getStructureStartsForChunk` 在并发生成时存在全局互斥锁竞争与重复计算，且 `isStructureChunk` 未先做无锁快速过滤；
+  2. `WorldGenScheduler` 内层区域访问频繁触发 vanilla tag 锁与预分配 `readOnlyCache`；
+  3. 批次 3 新增的 `postProcessChunk` 对 `Snowy` 草方块、海草/海带等高频方块逐格走 `World::getBlockState` 哈希查找触发冗余 `updateFromNeighbourShapes`。
+- **改动文件**：`include/tuff/world/levelgen/noise_chunk_generator.hpp`、`src/world/levelgen/noise_chunk_generator.cpp`、`include/tuff/world/levelgen/worldgen_scheduler.hpp`、`src/world/levelgen/worldgen_scheduler.cpp`、`include/tuff/world/levelgen/chunk_generator.hpp`、`src/world/levelgen/chunk_generator.cpp`、`src/world/level/chunk_storage.cpp`、`src/world/level/residency_persistence.cpp`。
+  - 结构起点缓存改为无锁单 seed 快路径 + 零锁 `isStructureChunk` 预过滤 + `inFlight` `shared_future` 单飞去重。
+  - `WorldGenScheduler` 增加 vanilla tag 零锁快路径与 `readOnlyCache` 懒分配。
+  - 拆分 O(1) `needsShapePostProcess`（排除 `Snowy` 草方块与海草/海带）并在后处理循环直接读 `chunk->getBlockState`。
+- **基准与回归结果（对比 `c0f7682` 历史峰值 `787.6` 纯生成 / `407.3` 含光层）**：
+  - `worldgen_throughput_benchmark --size 32`：纯生成 **`832.8 chunks/s`** 冷启动（`1,229.5 ms`，**+5.7%**）/ **`895.6 chunks/s`** 热缓存（`1,143.4 ms`，**+13.7%**）。
+  - `worldgen_throughput_benchmark --size 32 --light --install`：含完整双光层+安装 **`393.1 lit chunks/s`** 冷启动（`2,605 ms`，**-3.5%**，在 5% 目标内）/ **`410.4 lit chunks/s`** 热缓存（`2,495 ms`，**+0.8%**），`install_ms = 34.4 ms`（从 `396 ms` 降至 1/11），`light_correct = 1024/1024`、`install_mismatch = 0/6144`，峰值 RSS `223 MB`。
+  - `ctest --test-dir build --output-on-failure -j12`：**157 / 157 全部通过**（`22.31 s`）。
+- **明确没做**：未运行真实 26.1 JVM 服务端整图同种子差分测试。
+
+---
+
+### 2026-12-05 — 批次 4 多人联机 DedicatedServer 持久化、异步鉴权/聊天/Tab、全量 103 物品网络组件与客户端同步协议（161/161 CTest）
+
+- **范围与源码依据（对照只读 Java 26.1 源码，排除实验性特性）**：
+  - **4A — DedicatedServer 配置、管理列表与世界/玩家持久化**：
+    - 新增 `ServerProperties`（`include/tuff/network/server_properties.hpp`, `src/network/server_properties.cpp`），对齐 `DedicatedServerProperties` 解析与默认值生成。
+    - 新增 `PlayerListStore`（`include/tuff/network/player_list_store.hpp`, `src/network/player_list_store.cpp`），持久化 `ops.json`、`whitelist.json`、`banned-players.json`、`banned-ips.json` 并实现登录准入与 OP 权限判定。
+    - 新增 `PlayerDataStorage`（`include/tuff/world/level/player_data_storage.hpp`, `src/world/level/player_data_storage.cpp`），原子读写 `playerdata/<uuid>.dat`（含旧档 `.dat_old` 备份、位置/维度/背包/末影箱/生命/饥饿/经验/药水效果/重生点）。
+    - 补齐 `Scoreboard`（`data/minecraft/scoreboard.dat`）、`MapData`（`maps/last_id.dat` + `map_*.dat`）与 `command_storage.dat` 持久化，接入 `ServerWorldSet` 生命周期；`server_main.cpp` 新增 `--server-properties`、`--admin-dir`、`--no-online-mode`、`--max-players`、`--motd` 与管理命令 `/op`、`/deop`、`/whitelist`、`/ban`、`/ban-ip`、`/banlist`、`/pardon`、`/pardon-ip`、`/kick`、`/save-all`、`/save-off`、`/save-on`、`/stop`，并修复 `onCheckDuplicateUuid` 返回值契约。
+  - **4B — 异步 Mojang 鉴权、聊天/Tab/KeepAlive/玩家输入与世界边界伤害**：
+    - `crypto.{hpp,cpp}` 新增非阻塞异步 Mojang `hasJoined` 验证，避免阻塞主 tick 线程；`session.{hpp,cpp}` 新增 `LoginState::Verifying` 与 `pollAsyncLogin()`。
+    - `session.{hpp,cpp}` / `session_tracking.cpp` 解耦 Tab 列表与 `sentChunks_` 并携带登录皮肤属性 `loginProperties_`、重复 UUID 踢出旧连接、加入/离开广播、`chat` / `chat_command_signed` / `chat_ack`、`client_information`、7-bit `player_input`、15s 挂钟 KeepAlive 与 RTT `UPDATE_LATENCY`、死亡消息翻译键与 `immediateRespawn`。
+    - `world_border.cpp` / `world_tick.cpp` 补齐边界外位置钳制与 `OutOfBorder` 伤害。
+  - **4C — 全量 103/103 26.1 物品网络组件编解码**：
+    - `item_wire_codec.{hpp,cpp}` 补齐全部 77 个新增网络同步 `DataComponents`，覆盖 26.1 全部 **103 / 103** 同步组件并校验网络线协议与 NBT 往返一致。
+  - **4D — 客户端同步协议包、`SavedData` 迁移与命令补齐**：
+    - 新增 `protocol_sync.{hpp,cpp}` 编码 `update_attributes`、5 种记分板/队伍包、6 种 `worldborder` 包、6 种 `boss_event` 操作、`damage_event`、`set_entity_link`、`stop_sound`、`tab_list`、`set_simulation_distance`、`server_data`，并在 `Session::finishJoin` 接入 `initialize_border`、全量记分板同步与实体属性同步。
+    - `data_fixer.{hpp,cpp}` 与 `saved_data.cpp` 接入 `FixDomain::SavedData` 旧 `DataVersion < 4786` 自动迁移并保留未来/负数版本拒绝（同步更新 `tests/world_clock_tests.cpp` 分别断言旧版升级与未来/负版本拒绝）。
+    - 新增 `BossBar`（`include/tuff/world/scores/boss_bar.hpp`, `src/world/scores/boss_bar.cpp`）并补齐 `/attribute`、`/bossbar`、`/me`、`/msg`、`/teammsg`、`/spawnpoint`、`/stopsound`、`/version`。
+- **构建、防火墙与全量回归结果**：
+  - `tuff_core` 头文件防火墙校验：`include/tuff/core|world|commands` 与 `src/core|world|commands` 除 `tuff_net` 专属的 `item_wire_codec.hpp` 外零 `#include "tuff/network/..."`。
+  - `cmake --build build -j12` 全部 527 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**161 / 161 全部通过**（`30.76 s`，新增 `batch4_server_persist`、`batch4_net_chat_auth`、`batch4_item_wire_components`、`batch4_client_sync_packets` 4 套回归测试）。
+- **明确没做**：未针对真实 26.1 Java 客户端/服务端执行在线联机差分测试；聊天密码学签名链验签、客户端皮肤签名校验与实时 Mojang 会话服务器联调仍以源码对照与本地单测为准，不声称与原版服务端完全等价。

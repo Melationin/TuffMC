@@ -1,5 +1,6 @@
 #include "tuff/world/scores/scoreboard.hpp"
 
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 
@@ -8,6 +9,66 @@
 namespace tuff {
 
 namespace {
+
+nbt::RootTag emptyScoreboardDocument() {
+  nbt::RootTag root;
+  root.name.clear();
+  root.value = nbt::Tag::makeCompound();
+  root.value.put("DataVersion", nbt::Tag::makeInt(SavedData::kDefaultDataVersion));
+  root.value.put("data", nbt::Tag::makeCompound());
+  return root;
+}
+
+std::string readTextComponentString(const nbt::Tag *tag,
+                                    std::string_view fallback = {}) {
+  if (!tag)
+    return std::string(fallback);
+  if (auto s = DataFixer::textComponentTagToString(*tag))
+    return *s;
+  return std::string(fallback);
+}
+
+nbt::Tag encodeNumberFormat(const ScoreNumberFormat &fmt) {
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  switch (fmt.kind) {
+  case ScoreNumberFormat::Kind::Blank:
+    tag.put("type", nbt::Tag::makeString("minecraft:blank"));
+    break;
+  case ScoreNumberFormat::Kind::Fixed:
+    tag.put("type", nbt::Tag::makeString("minecraft:fixed"));
+    tag.put("value", fmt.payload.isEnd() ? nbt::Tag::makeString("") : fmt.payload);
+    break;
+  case ScoreNumberFormat::Kind::Styled:
+    tag.put("type", nbt::Tag::makeString("minecraft:styled"));
+    tag.put("style", fmt.payload.isCompound() ? fmt.payload : nbt::Tag::makeCompound());
+    break;
+  case ScoreNumberFormat::Kind::None:
+    break;
+  }
+  return tag;
+}
+
+ScoreNumberFormat decodeNumberFormat(const nbt::Tag *tag) {
+  ScoreNumberFormat out;
+  if (!tag || !tag->isCompound())
+    return out;
+  const nbt::Tag *typeTag = tag->get("type");
+  if (!typeTag || !typeTag->isString())
+    return out;
+  const std::string_view type = typeTag->asStringView();
+  if (type == "minecraft:blank" || type == "blank") {
+    out.kind = ScoreNumberFormat::Kind::Blank;
+  } else if (type == "minecraft:fixed" || type == "fixed") {
+    out.kind = ScoreNumberFormat::Kind::Fixed;
+    if (const nbt::Tag *v = tag->get("value"))
+      out.payload = *v;
+  } else if (type == "minecraft:styled" || type == "styled") {
+    out.kind = ScoreNumberFormat::Kind::Styled;
+    if (const nbt::Tag *s = tag->get("style"))
+      out.payload = *s;
+  }
+  return out;
+}
 
 constexpr std::array<std::string_view, 16> kChatColors = {
     "black",      "dark_blue",   "dark_green", "dark_aqua",
@@ -69,6 +130,10 @@ std::string formatUuidWords(const std::array<std::int32_t, 4> &w) {
 
 } // namespace
 
+Scoreboard::Scoreboard() : SavedData(emptyScoreboardDocument()) {
+  clearDirty();
+}
+
 Objective *Scoreboard::addObjective(std::string name, std::string criteria,
                                     std::string displayName,
                                     ScoreRenderType renderType,
@@ -90,6 +155,7 @@ Objective *Scoreboard::addObjective(std::string name, std::string criteria,
   obj.numberFormat = std::move(numberFormat);
   std::string key = obj.name;
   auto [it, _] = objectives_.emplace(std::move(key), std::move(obj));
+  setDirty();
   return &it->second;
 }
 
@@ -107,6 +173,7 @@ bool Scoreboard::removeObjective(std::string_view name) {
       objMap.erase(sIt);
   }
   objectives_.erase(it);
+  setDirty();
   return true;
 }
 
@@ -133,10 +200,12 @@ void Scoreboard::setDisplayObjective(DisplaySlot slot,
   const auto idx = static_cast<std::size_t>(slot);
   if (idx >= displayObjectives_.size())
     return;
-  if (objectiveName.empty() || objectives_.find(objectiveName) == objectives_.end()) {
-    displayObjectives_[idx].clear();
-  } else {
-    displayObjectives_[idx] = std::string(objectiveName);
+  std::string next;
+  if (!objectiveName.empty() && objectives_.find(objectiveName) != objectives_.end())
+    next = std::string(objectiveName);
+  if (displayObjectives_[idx] != next) {
+    displayObjectives_[idx] = std::move(next);
+    setDirty();
   }
 }
 
@@ -173,6 +242,7 @@ Score *Scoreboard::getOrCreatePlayerScore(std::string_view holder,
     init.locked = !objIt->second.readOnly;
     sIt = hIt->second.emplace(std::string(objectiveName), std::move(init)).first;
   }
+  setDirty();
   return &sIt->second;
 }
 
@@ -205,6 +275,7 @@ bool Scoreboard::resetSinglePlayerScore(std::string_view holder,
   hIt->second.erase(sIt);
   if (hIt->second.empty())
     playerScores_.erase(hIt);
+  setDirty();
   return true;
 }
 
@@ -214,6 +285,8 @@ int Scoreboard::resetAllPlayerScores(std::string_view holder) {
     return 0;
   const int removed = static_cast<int>(hIt->second.size());
   playerScores_.erase(hIt);
+  if (removed > 0)
+    setDirty();
   return removed;
 }
 
@@ -260,6 +333,7 @@ PlayerTeam *Scoreboard::addPlayerTeam(std::string name, std::string *errorKey) {
   team.displayName = team.name;
   std::string key = team.name;
   auto [it, _] = teams_.emplace(std::move(key), std::move(team));
+  setDirty();
   return &it->second;
 }
 
@@ -270,6 +344,7 @@ bool Scoreboard::removePlayerTeam(std::string_view name) {
   for (const std::string &member : it->second.players)
     playersTeam_.erase(member);
   teams_.erase(it);
+  setDirty();
   return true;
 }
 
@@ -317,6 +392,7 @@ bool Scoreboard::addPlayerToTeam(std::string playerName,
   }
   playersTeam_[playerName] = target->name;
   target->players.insert(std::move(playerName));
+  setDirty();
   return true;
 }
 
@@ -327,6 +403,7 @@ bool Scoreboard::removePlayerFromTeam(std::string_view playerName) {
   if (PlayerTeam *team = getPlayerTeam(it->second))
     team->players.erase(std::string(playerName));
   playersTeam_.erase(it);
+  setDirty();
   return true;
 }
 
@@ -340,6 +417,7 @@ bool Scoreboard::removePlayerFromTeam(std::string_view playerName,
     return false;
   team->players.erase(std::string(playerName));
   playersTeam_.erase(it);
+  setDirty();
   return true;
 }
 
@@ -351,6 +429,8 @@ int Scoreboard::emptyTeam(std::string_view teamName) {
   for (const std::string &member : team->players)
     playersTeam_.erase(member);
   team->players.clear();
+  if (count > 0)
+    setDirty();
   return count;
 }
 
@@ -521,6 +601,282 @@ std::string entityScoreboardName(const Entity &entity) {
       return player.username;
   }
   return formatUuidWords(entity.uuid);
+}
+
+nbt::Tag Scoreboard::saveNbt() const {
+  nbt::Tag data = nbt::Tag::makeCompound();
+
+  // Objectives
+  {
+    std::vector<nbt::Tag> objList;
+    objList.reserve(objectives_.size());
+    for (const auto &[_, obj] : objectives_) {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("Name", nbt::Tag::makeString(obj.name));
+      entry.put("CriteriaName", nbt::Tag::makeString(obj.criteria));
+      entry.put("DisplayName",
+                nbt::Tag::makeString(std::string(obj.effectiveDisplayName())));
+      entry.put("RenderType",
+                nbt::Tag::makeString(
+                    std::string(scoreRenderTypeName(obj.renderType))));
+      entry.put("display_auto_update",
+                nbt::Tag::makeByte(obj.displayAutoUpdate ? 1 : 0));
+      if (obj.numberFormat.kind != ScoreNumberFormat::Kind::None)
+        entry.put("format", encodeNumberFormat(obj.numberFormat));
+      objList.push_back(std::move(entry));
+    }
+    data.put("Objectives",
+             nbt::Tag::makeList(objList.empty() ? 0 : 10, std::move(objList)));
+  }
+
+  // PlayerScores
+  {
+    std::vector<nbt::Tag> scoreList;
+    for (const auto &[holder, objScores] : playerScores_) {
+      for (const auto &[objName, score] : objScores) {
+        nbt::Tag entry = nbt::Tag::makeCompound();
+        entry.put("Name", nbt::Tag::makeString(holder));
+        entry.put("Objective", nbt::Tag::makeString(objName));
+        entry.put("Score", nbt::Tag::makeInt(score.value));
+        entry.put("Locked", nbt::Tag::makeByte(score.locked ? 1 : 0));
+        if (score.display.has_value())
+          entry.put("display", nbt::Tag::makeString(*score.display));
+        if (score.numberFormat.kind != ScoreNumberFormat::Kind::None)
+          entry.put("format", encodeNumberFormat(score.numberFormat));
+        scoreList.push_back(std::move(entry));
+      }
+    }
+    data.put("PlayerScores",
+             nbt::Tag::makeList(scoreList.empty() ? 0 : 10, std::move(scoreList)));
+  }
+
+  // DisplaySlots
+  {
+    nbt::Tag slots = nbt::Tag::makeCompound();
+    for (std::size_t i = 0; i < displayObjectives_.size(); ++i) {
+      if (displayObjectives_[i].empty())
+        continue;
+      const std::string_view slotName =
+          displaySlotName(static_cast<DisplaySlot>(i));
+      if (!slotName.empty())
+        slots.put(std::string(slotName),
+                  nbt::Tag::makeString(displayObjectives_[i]));
+    }
+    data.put("DisplaySlots", std::move(slots));
+  }
+
+  // Teams
+  {
+    std::vector<nbt::Tag> teamList;
+    teamList.reserve(teams_.size());
+    for (const auto &[_, team] : teams_) {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("Name", nbt::Tag::makeString(team.name));
+      entry.put("DisplayName",
+                nbt::Tag::makeString(std::string(team.effectiveDisplayName())));
+      if (!team.color.empty() && team.color != "reset")
+        entry.put("TeamColor", nbt::Tag::makeString(team.color));
+      entry.put("AllowFriendlyFire",
+                nbt::Tag::makeByte(team.allowFriendlyFire ? 1 : 0));
+      entry.put("SeeFriendlyInvisibles",
+                nbt::Tag::makeByte(team.canSeeFriendlyInvisibles ? 1 : 0));
+      entry.put("MemberNamePrefix", nbt::Tag::makeString(team.prefix));
+      entry.put("MemberNameSuffix", nbt::Tag::makeString(team.suffix));
+      entry.put("NameTagVisibility",
+                nbt::Tag::makeString(
+                    std::string(teamVisibilityName(team.nameTagVisibility))));
+      entry.put("DeathMessageVisibility",
+                nbt::Tag::makeString(
+                    std::string(teamVisibilityName(team.deathMessageVisibility))));
+      entry.put("CollisionRule",
+                nbt::Tag::makeString(
+                    std::string(teamCollisionRuleName(team.collisionRule))));
+      std::vector<nbt::Tag> players;
+      players.reserve(team.players.size());
+      for (const std::string &member : team.players)
+        players.push_back(nbt::Tag::makeString(member));
+      entry.put("Players",
+                nbt::Tag::makeList(players.empty() ? 0 : 8, std::move(players)));
+      teamList.push_back(std::move(entry));
+    }
+    data.put("Teams",
+             nbt::Tag::makeList(teamList.empty() ? 0 : 10, std::move(teamList)));
+  }
+
+  return data;
+}
+
+void Scoreboard::loadNbt(const nbt::Tag &tag) {
+  objectives_.clear();
+  playerScores_.clear();
+  displayObjectives_.fill({});
+  teams_.clear();
+  playersTeam_.clear();
+
+  if (!tag.isCompound()) {
+    clearDirty();
+    return;
+  }
+
+  // Objectives
+  if (const nbt::Tag *objs = tag.get("Objectives"); objs && objs->isList()) {
+    for (const nbt::Tag &entry : objs->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *nameTag = entry.get("Name");
+      if (!nameTag || !nameTag->isString() || nameTag->asStringView().empty())
+        continue;
+      std::string name(nameTag->asStringView());
+      std::string criteria = "dummy";
+      if (const nbt::Tag *critTag = entry.get("CriteriaName");
+          critTag && critTag->isString() && !critTag->asStringView().empty()) {
+        criteria = std::string(critTag->asStringView());
+      }
+      std::string displayName =
+          readTextComponentString(entry.get("DisplayName"), name);
+      ScoreRenderType renderType = defaultRenderTypeForCriteria(criteria);
+      if (const nbt::Tag *rtTag = entry.get("RenderType");
+          rtTag && rtTag->isString()) {
+        if (auto parsed = parseScoreRenderType(rtTag->asStringView()))
+          renderType = *parsed;
+      }
+      bool autoUpdate = false;
+      if (const nbt::Tag *auTag = entry.get("display_auto_update");
+          auTag && auTag->isInteger()) {
+        autoUpdate = (auTag->asNumber() != 0);
+      }
+      ScoreNumberFormat fmt = decodeNumberFormat(entry.get("format"));
+      (void)addObjective(std::move(name), std::move(criteria),
+                         std::move(displayName), renderType, autoUpdate,
+                         std::move(fmt));
+    }
+  }
+
+  // PlayerScores
+  if (const nbt::Tag *scores = tag.get("PlayerScores");
+      scores && scores->isList()) {
+    for (const nbt::Tag &entry : scores->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *holderTag = entry.get("Name");
+      const nbt::Tag *objTag = entry.get("Objective");
+      if (!holderTag || !holderTag->isString() || !objTag ||
+          !objTag->isString()) {
+        continue;
+      }
+      Score *s = getOrCreatePlayerScore(holderTag->asStringView(),
+                                        objTag->asStringView());
+      if (!s)
+        continue;
+      if (const nbt::Tag *valTag = entry.get("Score");
+          valTag && valTag->isInteger()) {
+        s->value = static_cast<int>(valTag->asNumber());
+      }
+      if (const nbt::Tag *lockTag = entry.get("Locked");
+          lockTag && lockTag->isInteger()) {
+        s->locked = (lockTag->asNumber() != 0);
+      }
+      if (const nbt::Tag *dispTag = entry.get("display")) {
+        s->display = readTextComponentString(dispTag);
+      }
+      if (const nbt::Tag *fmtTag = entry.get("format")) {
+        s->numberFormat = decodeNumberFormat(fmtTag);
+      }
+    }
+  }
+
+  // DisplaySlots
+  if (const nbt::Tag *slots = tag.get("DisplaySlots");
+      slots && slots->isCompound()) {
+    for (const auto &[slotKey, objVal] : slots->asCompound()) {
+      if (!objVal.isString())
+        continue;
+      if (auto slot = parseDisplaySlot(slotKey))
+        setDisplayObjective(*slot, objVal.asStringView());
+    }
+  }
+
+  // Teams
+  if (const nbt::Tag *teams = tag.get("Teams"); teams && teams->isList()) {
+    for (const nbt::Tag &entry : teams->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *nameTag = entry.get("Name");
+      if (!nameTag || !nameTag->isString() || nameTag->asStringView().empty())
+        continue;
+      PlayerTeam *team = addPlayerTeam(std::string(nameTag->asStringView()));
+      if (!team)
+        continue;
+      team->displayName =
+          readTextComponentString(entry.get("DisplayName"), team->name);
+      if (const nbt::Tag *colTag = entry.get("TeamColor");
+          colTag && colTag->isString() &&
+          isValidTeamColor(colTag->asStringView())) {
+        team->color = std::string(colTag->asStringView());
+      }
+      if (const nbt::Tag *ffTag = entry.get("AllowFriendlyFire");
+          ffTag && ffTag->isInteger()) {
+        team->allowFriendlyFire = (ffTag->asNumber() != 0);
+      }
+      if (const nbt::Tag *invTag = entry.get("SeeFriendlyInvisibles");
+          invTag && invTag->isInteger()) {
+        team->canSeeFriendlyInvisibles = (invTag->asNumber() != 0);
+      }
+      team->prefix = readTextComponentString(entry.get("MemberNamePrefix"));
+      team->suffix = readTextComponentString(entry.get("MemberNameSuffix"));
+      if (const nbt::Tag *ntTag = entry.get("NameTagVisibility");
+          ntTag && ntTag->isString()) {
+        if (auto parsed = parseTeamVisibility(ntTag->asStringView()))
+          team->nameTagVisibility = *parsed;
+      }
+      if (const nbt::Tag *dmTag = entry.get("DeathMessageVisibility");
+          dmTag && dmTag->isString()) {
+        if (auto parsed = parseTeamVisibility(dmTag->asStringView()))
+          team->deathMessageVisibility = *parsed;
+      }
+      if (const nbt::Tag *crTag = entry.get("CollisionRule");
+          crTag && crTag->isString()) {
+        if (auto parsed = parseTeamCollisionRule(crTag->asStringView()))
+          team->collisionRule = *parsed;
+      }
+      if (const nbt::Tag *players = entry.get("Players");
+          players && players->isList()) {
+        for (const nbt::Tag &member : players->asList()) {
+          if (member.isString() && !member.asStringView().empty())
+            (void)addPlayerToTeam(std::string(member.asStringView()), team->name);
+        }
+      }
+    }
+  }
+
+  clearDirty();
+}
+
+void Scoreboard::loadFromDocument(const nbt::RootTag &root) {
+  document_ = root;
+  const nbt::Tag *data = root.value.get("data");
+  if (data && data->isCompound())
+    loadNbt(*data);
+  else
+    loadNbt(root.value);
+}
+
+void Scoreboard::saveToDocument(nbt::RootTag &document) const {
+  if (!document.value.isCompound())
+    document = emptyScoreboardDocument();
+  document.value.put("DataVersion", nbt::Tag::makeInt(expectedDataVersion()));
+  document.value.put("data", saveNbt());
+}
+
+bool Scoreboard::hasUnsavedDiffAgainstDocument() const {
+  if (dirty())
+    return true;
+  const nbt::Tag current = saveNbt();
+  const nbt::Tag *prev = document_.value.get("data");
+  if (!prev || !prev->isCompound()) {
+    return !objectives_.empty() || !playerScores_.empty() || !teams_.empty();
+  }
+  return !(current == *prev);
 }
 
 } // namespace tuff

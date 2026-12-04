@@ -9,6 +9,7 @@
 #include "tuff/network/wire.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <thread>
@@ -78,6 +79,7 @@ struct ProtocolData {
     int setHealth = -1;
     int cooldown = -1;
     int gameEvent = -1;
+    int disguisedChat = -1;
     int systemChat = -1;
     int mapItemData = -1;
     int openBook = -1;
@@ -101,6 +103,7 @@ struct ProtocolData {
   phmap::flat_hash_map<std::string, int> dimensionTypeIds;
   PlayPacketIds playClientbound;
   int dimensionId = 0;
+  int chatTypeChatId = 0;
   // 来自 registry_ids.tsv 的官方 26.1 world_clock 注册表 ID，顺序固定为 overworld、the_end；
   // 两者均存在于本 ProtocolData 实际向客户端下发的 configuration 数据包中。
   std::array<int, 2> worldClockIds{{-1, -1}};
@@ -136,6 +139,7 @@ inline Uuid uuidFromWords(const std::array<std::int32_t, 4> &words) {
 enum class Phase { Handshake, Status, Login, Configuration, Play, Closed };
 // 协议层区块视野上限仍固定为 10；服务端加载票源视距则在 TicketSourceManager 中独立校验（2..32）。
 inline constexpr int maxViewDistance = 10;
+class Session;
 // 单个协议会话的初始化配置（出生点、预置区块、玩家实体 ID、视距、维度与初始状态开关）。
 struct ServerOptions {
   Vec3 spawn{8.5, 66, 8.5};
@@ -147,6 +151,8 @@ struct ServerOptions {
   // 该玩家在 Commands.hasPermission 中对应的指令权限等级。当前原生服务端尚未接入 op 列表，
   // 因此玩家默认无管理员权限；本地控制台会单独构造服主级（owner）权限源。
   int commandPermissionLevel = 0;
+  int maxPlayers = 20;
+  std::string motd = "Tuff — Minecraft 26.1 C++20 Server";
   std::string dimensionId = "minecraft:overworld";
   std::string dimensionTypeId = "minecraft:overworld";
   std::vector<std::string> availableDimensions;
@@ -166,6 +172,13 @@ struct ServerOptions {
   int compressionThreshold = -1;
   // 是否启用在线正版登录验证与 AES-128-CFB8 链路加密。
   bool onlineMode = false;
+  // 控制在线验证是否走异步工作线程；std::nullopt 表示默认 Mojang HTTP 走异步、自定义 mock 回调保留同步。
+  std::optional<bool> asyncOnlineAuth;
+  // 是否启用跨会话 Tab/聊天/重登踢出同步；std::nullopt 时跟随 spawnPlayerEntity。
+  std::optional<bool> trackPeers;
+  // KeepAlive 发送与超时挂钟阈值（毫秒）。
+  int keepAliveIntervalMs = 15000;
+  int keepAliveTimeoutMs = 15000;
   // 在线模式使用的服务端 RSA-1024 密钥对；若为 nullptr 且启用 onlineMode，Session 将按需生成。
   std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair;
   // 可注入的正版会话校验回调（默认调用 Mojang sessionserver hasJoined）。
@@ -174,6 +187,25 @@ struct ServerOptions {
   std::function<void(std::string_view senderName,
                      const command::Message &message)>
       onCommandBroadcast;
+  // Status JSON 在线人数查询回调；为空时自动统计关联对等会话数。
+  std::function<int()> onlineCount;
+  // 可注入的当前活跃会话集合提供器，用于跨会话 Tab 列表、聊天与重登踢出同步。
+  std::function<std::vector<Session *>()> peerSessions;
+  // 玩家公屏聊天广播回调；为空时默认向所有关联会话发送 disguised_chat。
+  std::function<void(std::string_view senderName, std::string_view message)>
+      chatBroadcast;
+  // 系统消息跨会话广播回调（如加入/退出提示）。
+  std::function<void(const nbt::Tag &component, bool overlay)>
+      systemChatBroadcast;
+  // 登录完成前门禁回调（如封禁/白名单/满员检查）；返回 false 表示回调已断开该会话。
+  std::function<bool(Session &)> onBeforeLoginComplete;
+  // 会话进入 Play 阶段后的生命周期钩子。
+  std::function<void(Session &)> onSessionJoin;
+  // 会话离开 Play 阶段或断开连接时的生命周期钩子。
+  std::function<void(Session &)> onSessionLeave;
+  // 重复 UUID 检查回调；返回 false 表示拒绝新登录，默认逻辑会踢出旧会话并允许新会话登录。
+  std::function<bool(const Uuid &uuid, Session *joiningSession)>
+      onCheckDuplicateUuid;
 };
 // 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
@@ -284,12 +316,31 @@ public:
   void sendCommandMessage(const command::Message &);
   // 发送纯文本系统聊天消息（用于 /say 广播等）。
   void sendSystemChat(std::string_view text);
+  // 发送玩家公屏聊天消息（ClientboundDisguisedChatPacket）。
+  void sendDisguisedChat(std::string_view senderName, std::string_view message);
   // 发送富文本 NBT 组件聊天/actionbar 消息（用于 /tellraw、/title actionbar 等）。
   void sendSystemComponent(const nbt::Tag &component, bool overlay = false);
   // 发送标题控制数据包（clear/reset/title/subtitle/actionbar/times）。
   void sendTitle(const TitleBroadcast &title);
   // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
   void teleportPlayer(Vec3 pos, float yaw, float pitch);
+  // 非阻塞轮询异步 Mojang 在线正版验证结果；已由 tick() 自动调用，亦可外部显式驱动。
+  void pollAsyncLogin();
+  // 主动断开会话并向客户端发送断连包。
+  void disconnect(const std::string &);
+  void setCommandPermissionLevel(int level);
+  int commandPermissionLevel() const noexcept {
+    return options_.commandPermissionLevel;
+  }
+  const Uuid &uuid() const noexcept { return uuid_; }
+  const std::vector<crypto::AuthProfileProperty> &
+  loginProperties() const noexcept {
+    return loginProperties_;
+  }
+  int latencyMs() const noexcept { return latencyMs_; }
+  int effectiveViewDistance() const noexcept { return effectiveViewDistance_; }
+  void sendPlayerInfoUpdateFor(const Session &target, std::uint8_t actions);
+  void sendPlayerInfoRemoveFor(const Uuid &targetUuid);
   std::vector<Bytes> takeOutput();
   // 排空尚未组帧的 OutPacket 工作项，交由网络写线程编码发送。
   std::vector<OutPacket> takeOutputItems();
@@ -334,7 +385,20 @@ private:
   };
   void handle(Reader &);
   void handleLoginKey(Reader &);
+  void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
   void completeLogin();
+  void handleClientInformation(Reader &);
+  void handleChatPacket(Reader &);
+  void handleSignedChatCommandPacket(Reader &);
+  void handleChatAckPacket(Reader &);
+  bool shouldTrackPeers() const noexcept;
+  std::vector<Session *> collectPeerSessions() const;
+  Session *findPeerByEntityId(int entityId) const;
+  void registerPeerSession();
+  void unregisterPeerSession();
+  void broadcastPeerJoin();
+  void broadcastPeerLeave();
+  void broadcastPeerPlayerInfoUpdate(std::uint8_t actions);
   int activeCompressionThreshold() const noexcept {
     return txCompressionActive_ ? options_.compressionThreshold : -1;
   }
@@ -357,7 +421,6 @@ private:
   void queueDeferred(std::function<Bytes()> producer,
                      std::size_t retainedBytes,
                      std::function<bool()> stillValid = {});
-  void disconnect(const std::string &);
   void acknowledge(int sequence);
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
@@ -381,7 +444,7 @@ private:
   // 仅刷新可用区块集合；Play 阶段的视野数据包必须由 join() 在强制登录包之后发送，
   // 绝不能在配置完成阶段提前触发。
   void syncManagedResidency();
-  void refreshChunkView();
+  void refreshChunkView(bool force = false);
   void sendChunkBatch();
   bool chunkVisible(std::pair<int, int>) const;
   void queuePendingChunk(std::pair<int, int>);
@@ -534,23 +597,39 @@ private:
   void runCommand(std::string_view line);
   void sendSuggestions(int requestId, std::string_view line);
   World *world_;
+  World *homeWorld_;
   const ProtocolData &data_;
   ServerOptions options_;
   std::thread::id worldThreadId_;
   bool worldDetached_ = false;
   bool detachingFromWorld_ = false;
   bool backpressureClosed_ = false;
+  bool transferringDimension_ = false;
+  bool peerRegistered_ = false;
+  bool joinedPeerNotified_ = false;
   std::shared_ptr<ServerPlayer> playerEntity_;
+  struct UuidHash {
+    std::size_t operator()(const Uuid &u) const noexcept {
+      std::size_t h = 14695981039346656037ull;
+      for (std::uint8_t b : u) {
+        h ^= b;
+        h *= 1099511628211ull;
+      }
+      return h;
+    }
+  };
   phmap::flat_hash_map<int, Uuid> knownPlayerInfo_;
+  phmap::flat_hash_set<Uuid, UuidHash> knownTabUuids_;
   std::string currentDimensionId_;
   std::string currentDimensionTypeId_;
   const command::Dispatcher *commands_ = nullptr;
   const command::Context *commandContext_ = nullptr;
   const WorldClocks *worldClocks_ = nullptr;
   bool advanceTime_ = true;
-  enum class LoginState { Hello, Key, Finished };
+  enum class LoginState { Hello, Key, Verifying, Finished };
   Phase phase_ = Phase::Handshake;
   LoginState loginState_ = LoginState::Hello;
+  std::optional<crypto::AsyncAuthRequest> asyncAuth_;
   bool awaitingKnownPacks_ = false, finishSent_ = false,
        teleportPending_ = true;
   bool rxCompressionActive_ = false, txCompressionActive_ = false,
@@ -561,6 +640,17 @@ private:
   std::optional<crypto::Aes128Cfb8> rxCipher_, txCipher_;
   bool sneaking_ = false;
   int gameMode_ = 1;
+  int effectiveViewDistance_ = 3;
+  std::string clientLanguage_ = "en_us";
+  int clientViewDistance_ = 3;
+  int chatVisibility_ = 0;
+  bool chatColors_ = true;
+  std::uint8_t playerModelCustomisation_ = 0;
+  int playerMainHand_ = 1;
+  bool allowsListing_ = true;
+  int particleStatus_ = 0;
+  int latencyMs_ = 0;
+  bool hasLatencySample_ = false;
   std::uint64_t configuredBlockTagRevision_ = 0;
   Bytes input_;
   std::vector<OutPacket> output_;
@@ -701,6 +791,8 @@ private:
   int chunkBatchLimit_ = 9;
   int dropSpam_ = 0;
   std::int64_t connectionTicks_ = 0, keepAliveSent_ = 0;
+  std::chrono::steady_clock::time_point keepAliveLastWall_{};
+  std::chrono::steady_clock::time_point keepAliveSentWall_{};
   std::uint64_t syncGeneration_ = 0;
   std::optional<std::int64_t> keepAlive_;
 };

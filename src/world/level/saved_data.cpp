@@ -1,4 +1,5 @@
 #include "tuff/world/level/saved_data.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -152,17 +153,29 @@ bool SavedData::loadFile(const std::filesystem::path &path) {
     throw nbt::Error("cannot stat " + path.string() + ": " + ec.message());
   if (!present)
     return false; // 保持构造后的默认状态，不抛异常。
-  const auto parsed = saved_data::readGzipNbt(path);
+  auto parsed = saved_data::readGzipNbt(path);
   if (!parsed)
     return false;
-  // SavedDataStorage 的 DataVersion 校验：与迁移前各子类手工校验等价，
-  // 但错误信息携带子类声明的期望版本。
+  // SavedDataStorage 的 DataVersion 校验：允许旧版本经由 DataFixer 升级至 26.1，
+  // 仍拒绝缺失/非整数/负数或未来更高版本。
   const std::int64_t version = integerField(parsed->value, "DataVersion");
   const std::int32_t expected = expectedDataVersion();
-  if (version != expected)
+  if (version < 0 || version > expected)
     throw nbt::Error("unsupported SavedData DataVersion " +
-                     std::to_string(version) + " (expected 26.1: " +
+                     std::to_string(version) + " (expected <= 26.1: " +
                      std::to_string(expected) + ")");
+  if (version < expected) {
+    const std::string dataId = path.stem().string();
+    const bool upgraded =
+        (expected == kCurrentDataVersion)
+            ? DataFixer::upgradeSavedDataNbt(parsed->value, dataId)
+            : DataFixer::defaultFixer().upgrade(FixDomain::SavedData,
+                                                parsed->value, expected);
+    if (!upgraded)
+      throw nbt::Error("unsupported SavedData DataVersion " +
+                       std::to_string(version) + " (expected 26.1: " +
+                       std::to_string(expected) + ")");
+  }
   loadFromDocument(*parsed);
   // loadFromDocument 一般不修改 document_；这里统一把磁盘原始根文档作为回写模板，
   // 以保证未知顶层字段（及其键序）在保存时原样保留。

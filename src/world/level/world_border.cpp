@@ -242,8 +242,12 @@ Pos WorldBorder::clampToBounds(Pos pos) const noexcept {
 
 Vec3 WorldBorder::clampVec3ToBound(Vec3 pos) const noexcept {
   constexpr double kEps = static_cast<double>(1.0e-5f);
-  const double clampedX = std::clamp(pos.x, minX(), maxX() - kEps);
-  const double clampedZ = std::clamp(pos.z, minZ(), maxZ() - kEps);
+  const double loX = minX();
+  const double hiX = std::max(loX, maxX() - kEps);
+  const double loZ = minZ();
+  const double hiZ = std::max(loZ, maxZ() - kEps);
+  const double clampedX = std::clamp(pos.x, loX, hiX);
+  const double clampedZ = std::clamp(pos.z, loZ, hiZ);
   return Vec3{clampedX, pos.y, clampedZ};
 }
 

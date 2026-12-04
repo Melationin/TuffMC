@@ -3,9 +3,11 @@
 /// @brief 定义原版 26.1 计分板（`Scoreboard`）、计分项（`Objective`）与队伍（`PlayerTeam`）核心数据模型。
 
 #include "tuff/core/nbt.hpp"
+#include "tuff/world/level/saved_data.hpp"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
@@ -115,8 +117,21 @@ struct PlayerTeam {
   }
 };
 
-class Scoreboard {
+class Scoreboard : public SavedData {
 public:
+  Scoreboard();
+
+  static std::filesystem::path
+  savedDataPath(const std::filesystem::path &worldDir) {
+    return worldDir / "data" / "minecraft" / "scoreboard.dat";
+  }
+
+  nbt::Tag saveNbt() const;
+  void loadNbt(const nbt::Tag &tag);
+  void loadFromDocument(const nbt::RootTag &root) override;
+  void saveToDocument(nbt::RootTag &document) const override;
+  bool hasUnsavedDiffAgainstDocument() const;
+
   Objective *addObjective(std::string name, std::string criteria,
                           std::string displayName,
                           ScoreRenderType renderType = ScoreRenderType::Integer,

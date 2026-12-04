@@ -237,8 +237,16 @@ int main(int argc, char **argv) {
   check(readBytes(corruptPath) == corruptBytes,
         "corrupt file is not overwritten");
 
+  RootTag legacyVersion = officialShape();
+  legacyVersion.value.get("DataVersion")->numberRef() = 4785;
+  writeDocument(corruptPath, legacyVersion);
+  const WorldClocks upgradedClocks = WorldClocks::load(corruptPath);
+  check(upgradedClocks.state(BuiltinWorldClock::Overworld).totalTicks == 48 &&
+            upgradedClocks.state(BuiltinWorldClock::TheEnd).rate == 2.0f,
+        "legacy DataVersion upgraded via DataFixer");
+
   RootTag badVersion = officialShape();
-  badVersion.value.get("DataVersion")->numberRef() = 4785;
+  badVersion.value.get("DataVersion")->numberRef() = 4787;
   writeDocument(corruptPath, badVersion);
   rejected = false;
   try {
@@ -246,7 +254,17 @@ int main(int argc, char **argv) {
   } catch (const std::exception &) {
     rejected = true;
   }
-  check(rejected, "unsupported DataVersion rejected");
+  check(rejected, "unsupported future DataVersion rejected");
+
+  badVersion.value.get("DataVersion")->numberRef() = -1;
+  writeDocument(corruptPath, badVersion);
+  rejected = false;
+  try {
+    (void)WorldClocks::load(corruptPath);
+  } catch (const std::exception &) {
+    rejected = true;
+  }
+  check(rejected, "negative DataVersion rejected");
 
   RootTag badRate = officialShape();
   badRate.value.get("data")->get("minecraft:the_end")->put("rate", real(0.0f));

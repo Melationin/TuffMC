@@ -1,0 +1,975 @@
+#include "tuff/core/nbt.hpp"
+#include "tuff/network/wire.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace tuff;
+using namespace tuff::net;
+
+namespace {
+
+void roundTripWireAndNbt(const Registry &registry, const ItemStack &original,
+                         int expectedComponentId = -1) {
+  assert(!original.empty());
+  assert(original.components != nullptr);
+
+  if (expectedComponentId >= 0) {
+    std::vector<std::pair<int, Writer>> parts;
+    encodeItemComponents(registry, *original.components, parts);
+    bool found = false;
+    for (const auto &[cid, w] : parts) {
+      if (cid == expectedComponentId)
+        found = true;
+    }
+    if (!found) {
+      std::cerr << "FAIL: expectedComponentId=" << expectedComponentId << " ("
+                << dataComponentNameById(expectedComponentId)
+                << ") not emitted; parts.size()=" << parts.size() << "\n";
+    }
+    assert(found);
+  }
+
+  // 1. Undelimited ItemStack wire round-trip (`writeItemStack` -> `readItemStack` -> `writeItemStack`)
+  Writer w1;
+  writeItemStack(w1, registry, original);
+
+  Reader r1(w1.data);
+  const ItemStack decoded = readItemStack(r1, registry);
+  assert(r1.empty());
+  assert(decoded.item() == original.item());
+  assert(decoded.count == original.count);
+  assert(decoded.components != nullptr);
+  assert(*decoded.components == *original.components);
+
+  Writer w2;
+  writeItemStack(w2, registry, decoded);
+  assert(w2.data == w1.data);
+
+  // 2. Delimited component patch round-trip (creative_slot path)
+  {
+    std::vector<std::pair<int, Writer>> encoded;
+    encodeItemComponents(registry, *original.components, encoded);
+    Writer dw;
+    dw.varInt(static_cast<int>(encoded.size()));
+    dw.varInt(0);
+    for (const auto &[cid, cw] : encoded) {
+      dw.varInt(cid);
+      dw.varInt(static_cast<int>(cw.data.size()));
+      dw.raw(cw.data);
+    }
+    Reader dr(dw.data);
+    ItemComponentData dcomp;
+    bool hasUnsupported = false;
+    assert(decodeComponentPatch(dr, registry, /*delimited=*/true, dcomp,
+                                hasUnsupported));
+    assert(!hasUnsupported);
+    assert(dr.empty());
+    assert(dcomp == *original.components);
+  }
+
+  // 3. NBT round-trip (`encodeItemStackNbt` -> `decodeItemStackNbt` -> `writeItemStack`)
+  {
+    const nbt::Tag nbtTag = encodeItemStackNbt(decoded, /*modernLowercase=*/true);
+    const auto nbtBack = decodeItemStackNbt(nbtTag);
+    assert(nbtBack.has_value());
+    assert(nbtBack->components != nullptr);
+    assert(*nbtBack->components == *decoded.components);
+    Writer w3;
+    writeItemStack(w3, registry, *nbtBack);
+    assert(w3.data == w1.data);
+  }
+}
+
+void roundTripExtra(const Registry &registry, std::string_view itemName,
+                    std::string_view key, nbt::Tag val, int compId) {
+  ItemComponentData comp;
+  comp.extraComponents.emplace(std::string(key), std::move(val));
+  roundTripWireAndNbt(registry, withItemComponents(itemStack(itemName, 1), comp),
+                      compId);
+}
+
+void testAll103Registered() {
+  static constexpr std::array<std::string_view, 103> kExpectedNetworkSynced{{
+      "minecraft:max_stack_size",
+      "minecraft:max_damage",
+      "minecraft:damage",
+      "minecraft:unbreakable",
+      "minecraft:use_effects",
+      "minecraft:custom_name",
+      "minecraft:minimum_attack_charge",
+      "minecraft:damage_type",
+      "minecraft:item_name",
+      "minecraft:item_model",
+      "minecraft:lore",
+      "minecraft:rarity",
+      "minecraft:enchantments",
+      "minecraft:can_place_on",
+      "minecraft:can_break",
+      "minecraft:attribute_modifiers",
+      "minecraft:custom_model_data",
+      "minecraft:tooltip_display",
+      "minecraft:repair_cost",
+      "minecraft:creative_slot_lock",
+      "minecraft:enchantment_glint_override",
+      "minecraft:food",
+      "minecraft:consumable",
+      "minecraft:use_remainder",
+      "minecraft:use_cooldown",
+      "minecraft:damage_resistant",
+      "minecraft:tool",
+      "minecraft:weapon",
+      "minecraft:attack_range",
+      "minecraft:enchantable",
+      "minecraft:equippable",
+      "minecraft:repairable",
+      "minecraft:glider",
+      "minecraft:tooltip_style",
+      "minecraft:death_protection",
+      "minecraft:blocks_attacks",
+      "minecraft:piercing_weapon",
+      "minecraft:kinetic_weapon",
+      "minecraft:swing_animation",
+      "minecraft:additional_trade_cost",
+      "minecraft:stored_enchantments",
+      "minecraft:dye",
+      "minecraft:dyed_color",
+      "minecraft:map_color",
+      "minecraft:map_id",
+      "minecraft:map_post_processing",
+      "minecraft:charged_projectiles",
+      "minecraft:bundle_contents",
+      "minecraft:potion_contents",
+      "minecraft:potion_duration_scale",
+      "minecraft:suspicious_stew_effects",
+      "minecraft:writable_book_content",
+      "minecraft:written_book_content",
+      "minecraft:trim",
+      "minecraft:entity_data",
+      "minecraft:bucket_entity_data",
+      "minecraft:block_entity_data",
+      "minecraft:instrument",
+      "minecraft:provides_trim_material",
+      "minecraft:ominous_bottle_amplifier",
+      "minecraft:jukebox_playable",
+      "minecraft:provides_banner_patterns",
+      "minecraft:lodestone_tracker",
+      "minecraft:firework_explosion",
+      "minecraft:fireworks",
+      "minecraft:profile",
+      "minecraft:note_block_sound",
+      "minecraft:banner_patterns",
+      "minecraft:base_color",
+      "minecraft:pot_decorations",
+      "minecraft:container",
+      "minecraft:block_state",
+      "minecraft:bees",
+      "minecraft:break_sound",
+      "minecraft:villager/variant",
+      "minecraft:wolf/variant",
+      "minecraft:wolf/sound_variant",
+      "minecraft:wolf/collar",
+      "minecraft:fox/variant",
+      "minecraft:salmon/size",
+      "minecraft:parrot/variant",
+      "minecraft:tropical_fish/pattern",
+      "minecraft:tropical_fish/base_color",
+      "minecraft:tropical_fish/pattern_color",
+      "minecraft:mooshroom/variant",
+      "minecraft:rabbit/variant",
+      "minecraft:pig/variant",
+      "minecraft:pig/sound_variant",
+      "minecraft:cow/variant",
+      "minecraft:cow/sound_variant",
+      "minecraft:chicken/variant",
+      "minecraft:chicken/sound_variant",
+      "minecraft:zombie_nautilus/variant",
+      "minecraft:frog/variant",
+      "minecraft:horse/variant",
+      "minecraft:painting/variant",
+      "minecraft:llama/variant",
+      "minecraft:axolotl/variant",
+      "minecraft:cat/variant",
+      "minecraft:cat/sound_variant",
+      "minecraft:cat/collar",
+      "minecraft:sheep/color",
+      "minecraft:shulker/color",
+  }};
+
+  const auto ids = registeredComponentWireIds();
+  assert(ids.size() == 103);
+
+  std::set<int> expectedIds;
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    if (i > 0)
+      assert(ids[i - 1] < ids[i]);
+  }
+  for (std::string_view name : kExpectedNetworkSynced) {
+    const auto cid = dataComponentIdByName(name);
+    assert(cid.has_value());
+    assert(isComponentWireSupported(*cid));
+    expectedIds.insert(*cid);
+  }
+  assert(expectedIds.size() == 103);
+  for (int id : ids)
+    assert(expectedIds.contains(id));
+
+  for (std::string_view nonSynced : {
+           "minecraft:custom_data",
+           "minecraft:intangible_projectile",
+           "minecraft:map_decorations",
+           "minecraft:debug_stick_state",
+           "minecraft:recipes",
+           "minecraft:lock",
+           "minecraft:container_loot",
+       }) {
+    const auto cid = dataComponentIdByName(nonSynced);
+    assert(cid.has_value());
+    assert(!isComponentWireSupported(*cid));
+  }
+}
+
+void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
+  // 5: use_effects
+  {
+    nbt::Tag ue = nbt::Tag::makeCompound();
+    ue.put("can_sprint", nbt::Tag::makeByte(1));
+    ue.put("interact_vibrations", nbt::Tag::makeByte(0));
+    ue.put("speed_multiplier", nbt::Tag::makeFloat(0.45f));
+    roundTripExtra(registry, "minecraft:apple", "minecraft:use_effects",
+                   std::move(ue), 5);
+  }
+
+  // 7: minimum_attack_charge
+  roundTripExtra(registry, "minecraft:diamond_sword",
+                 "minecraft:minimum_attack_charge", nbt::Tag::makeFloat(0.75f),
+                 7);
+
+  // 8: damage_type
+  roundTripExtra(registry, "minecraft:diamond_sword", "minecraft:damage_type",
+                 nbt::Tag::makeString("minecraft:player_attack"), 8);
+
+  // 10: item_model
+  roundTripExtra(registry, "minecraft:stick", "minecraft:item_model",
+                 nbt::Tag::makeString("minecraft:blaze_rod"), 10);
+
+  // 11: lore (plain, rich compound, AND heterogeneous list!)
+  {
+    nbt::Tag lorePlain = nbt::Tag::makeList(8);
+    lorePlain.asList().push_back(nbt::Tag::makeString("First line"));
+    lorePlain.asList().push_back(nbt::Tag::makeString("Second line"));
+    roundTripExtra(registry, "minecraft:diamond", "minecraft:lore",
+                   std::move(lorePlain), 11);
+
+    nbt::Tag rich = nbt::Tag::makeCompound();
+    rich.put("text", nbt::Tag::makeString("Mythic"));
+    rich.put("color", nbt::Tag::makeString("gold"));
+    rich.put("bold", nbt::Tag::makeByte(1));
+    nbt::Tag loreMixed = nbt::Tag::makeList(10);
+    nbt::Tag wrappedStr = nbt::Tag::makeCompound();
+    wrappedStr.put("", nbt::Tag::makeString("Plain line"));
+    nbt::Tag wrappedRich = nbt::Tag::makeCompound();
+    wrappedRich.put("", std::move(rich));
+    loreMixed.asList().push_back(std::move(wrappedStr));
+    loreMixed.asList().push_back(std::move(wrappedRich));
+    roundTripExtra(registry, "minecraft:diamond", "minecraft:lore",
+                   std::move(loreMixed), 11);
+  }
+
+  // 12: rarity
+  for (std::string_view r : {"common", "uncommon", "rare", "epic"}) {
+    roundTripExtra(registry, "minecraft:nether_star", "minecraft:rarity",
+                   nbt::Tag::makeString(r), 12);
+  }
+
+  // 14 / 15: can_place_on / can_break (blocks tag & list, state exact & ranged, nbt, components, predicates)
+  {
+    nbt::Tag exactComps = nbt::Tag::makeCompound();
+    exactComps.put("minecraft:damage", nbt::Tag::makeInt(0));
+    exactComps.put("minecraft:custom_name", nbt::Tag::makeString("Marked"));
+
+    nbt::Tag partialPreds = nbt::Tag::makeCompound();
+    nbt::Tag dmgPred = nbt::Tag::makeCompound();
+    nbt::Tag dmgRange = nbt::Tag::makeCompound();
+    dmgRange.put("min", nbt::Tag::makeInt(1));
+    dmgPred.put("durability", std::move(dmgRange));
+    partialPreds.put("minecraft:damage", std::move(dmgPred));
+    partialPreds.put("minecraft:glider", nbt::Tag::makeCompound()); // AnyValue
+
+    nbt::Tag state = nbt::Tag::makeCompound();
+    state.put("facing", nbt::Tag::makeString("north"));
+    nbt::Tag powerRange = nbt::Tag::makeCompound();
+    powerRange.put("min", nbt::Tag::makeString("1"));
+    powerRange.put("max", nbt::Tag::makeString("15"));
+    state.put("power", std::move(powerRange));
+
+    nbt::Tag beNbt = nbt::Tag::makeCompound();
+    beNbt.put("CustomName", nbt::Tag::makeString("LockedChest"));
+
+    nbt::Tag blocksList = nbt::Tag::makeList(8);
+    blocksList.asList().push_back(nbt::Tag::makeString("minecraft:stone"));
+    blocksList.asList().push_back(nbt::Tag::makeString("minecraft:oak_planks"));
+
+    nbt::Tag pred1 = nbt::Tag::makeCompound();
+    pred1.put("blocks", std::move(blocksList));
+    pred1.put("state", std::move(state));
+    pred1.put("nbt", std::move(beNbt));
+    pred1.put("components", std::move(exactComps));
+    pred1.put("predicates", std::move(partialPreds));
+
+    nbt::Tag pred2 = nbt::Tag::makeCompound();
+    pred2.put("blocks", nbt::Tag::makeString("#minecraft:mineable/pickaxe"));
+
+    nbt::Tag predList = nbt::Tag::makeList(10);
+    predList.asList().push_back(pred1);
+    predList.asList().push_back(pred2);
+
+    roundTripExtra(registry, "minecraft:stone", "minecraft:can_place_on",
+                   predList, 14);
+    roundTripExtra(registry, "minecraft:iron_pickaxe", "minecraft:can_break",
+                   std::move(predList), 15);
+  }
+
+  // 16: attribute_modifiers (default, hidden, override)
+  {
+    nbt::Tag mods = nbt::Tag::makeList(10);
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("type", nbt::Tag::makeString("minecraft:attack_damage"));
+      e.put("id", nbt::Tag::makeString("minecraft:base_attack_damage"));
+      e.put("amount", nbt::Tag::makeDouble(7.5));
+      e.put("operation", nbt::Tag::makeString("add_value"));
+      e.put("slot", nbt::Tag::makeString("mainhand"));
+      mods.asList().push_back(std::move(e));
+    }
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("type", nbt::Tag::makeString("minecraft:movement_speed"));
+      e.put("id", nbt::Tag::makeString("tuff:swift"));
+      e.put("amount", nbt::Tag::makeDouble(0.15));
+      e.put("operation", nbt::Tag::makeString("add_multiplied_base"));
+      e.put("slot", nbt::Tag::makeString("feet"));
+      nbt::Tag disp = nbt::Tag::makeCompound();
+      disp.put("type", nbt::Tag::makeString("hidden"));
+      e.put("display", std::move(disp));
+      mods.asList().push_back(std::move(e));
+    }
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("type", nbt::Tag::makeString("minecraft:armor"));
+      e.put("id", nbt::Tag::makeString("tuff:plate"));
+      e.put("amount", nbt::Tag::makeDouble(4.0));
+      e.put("operation", nbt::Tag::makeString("add_value"));
+      e.put("slot", nbt::Tag::makeString("chest"));
+      nbt::Tag disp = nbt::Tag::makeCompound();
+      disp.put("type", nbt::Tag::makeString("override"));
+      nbt::Tag txt = nbt::Tag::makeCompound();
+      txt.put("text", nbt::Tag::makeString("+4 Plate"));
+      txt.put("color", nbt::Tag::makeString("aqua"));
+      disp.put("value", std::move(txt));
+      e.put("display", std::move(disp));
+      mods.asList().push_back(std::move(e));
+    }
+    roundTripExtra(registry, "minecraft:diamond_chestplate",
+                   "minecraft:attribute_modifiers", std::move(mods), 16);
+  }
+
+  // 17: custom_model_data
+  {
+    nbt::Tag cmd = nbt::Tag::makeCompound();
+    nbt::Tag fl = nbt::Tag::makeList(5);
+    fl.asList().push_back(nbt::Tag::makeFloat(1.5f));
+    nbt::Tag fg = nbt::Tag::makeList(1);
+    fg.asList().push_back(nbt::Tag::makeByte(1));
+    nbt::Tag st = nbt::Tag::makeList(8);
+    st.asList().push_back(nbt::Tag::makeString("variant_a"));
+    nbt::Tag cl = nbt::Tag::makeList(3);
+    cl.asList().push_back(nbt::Tag::makeInt(0x112233));
+    cmd.put("floats", std::move(fl));
+    cmd.put("flags", std::move(fg));
+    cmd.put("strings", std::move(st));
+    cmd.put("colors", std::move(cl));
+    roundTripExtra(registry, "minecraft:emerald", "minecraft:custom_model_data",
+                   std::move(cmd), 17);
+  }
+
+  // 18: tooltip_display
+  {
+    nbt::Tag td = nbt::Tag::makeCompound();
+    td.put("hide_tooltip", nbt::Tag::makeByte(0));
+    nbt::Tag hc = nbt::Tag::makeList(8);
+    hc.asList().push_back(nbt::Tag::makeString("minecraft:enchantments"));
+    hc.asList().push_back(nbt::Tag::makeString("minecraft:attribute_modifiers"));
+    td.put("hidden_components", std::move(hc));
+    roundTripExtra(registry, "minecraft:diamond_sword",
+                   "minecraft:tooltip_display", std::move(td), 18);
+  }
+
+  // 20: creative_slot_lock
+  roundTripExtra(registry, "minecraft:barrier", "minecraft:creative_slot_lock",
+                 nbt::Tag::makeCompound(), 20);
+
+  // 21: enchantment_glint_override
+  roundTripExtra(registry, "minecraft:stick",
+                 "minecraft:enchantment_glint_override", nbt::Tag::makeByte(1),
+                 21);
+
+  // 23: food
+  {
+    nbt::Tag food = nbt::Tag::makeCompound();
+    food.put("nutrition", nbt::Tag::makeInt(8));
+    food.put("saturation", nbt::Tag::makeFloat(12.8f));
+    food.put("can_always_eat", nbt::Tag::makeByte(1));
+    roundTripExtra(registry, "minecraft:cooked_beef", "minecraft:food",
+                   std::move(food), 23);
+  }
+
+  // 24: consumable (covering all 5 ConsumeEffect types + direct SoundEvent)
+  {
+    nbt::Tag effs = nbt::Tag::makeList(10);
+    {
+      nbt::Tag ae = nbt::Tag::makeCompound();
+      ae.put("type", nbt::Tag::makeString("minecraft:apply_effects"));
+      nbt::Tag meList = nbt::Tag::makeList(10);
+      MobEffectInstance inst(MobEffectId::Regeneration, 200, 1, false, true,
+                             true);
+      inst.hiddenEffect =
+          std::make_unique<MobEffectInstance>(MobEffectId::Regeneration, 400, 0);
+      meList.asList().push_back(codec::NbtCodec<MobEffectInstance>::encode(inst));
+      ae.put("effects", std::move(meList));
+      ae.put("probability", nbt::Tag::makeFloat(0.8f));
+      effs.asList().push_back(std::move(ae));
+    }
+    {
+      nbt::Tag re = nbt::Tag::makeCompound();
+      re.put("type", nbt::Tag::makeString("minecraft:remove_effects"));
+      nbt::Tag rlist = nbt::Tag::makeList(8);
+      rlist.asList().push_back(nbt::Tag::makeString("minecraft:poison"));
+      re.put("effects", std::move(rlist));
+      effs.asList().push_back(std::move(re));
+    }
+    {
+      nbt::Tag ce = nbt::Tag::makeCompound();
+      ce.put("type", nbt::Tag::makeString("minecraft:clear_all_effects"));
+      effs.asList().push_back(std::move(ce));
+    }
+    {
+      nbt::Tag te = nbt::Tag::makeCompound();
+      te.put("type", nbt::Tag::makeString("minecraft:teleport_randomly"));
+      te.put("diameter", nbt::Tag::makeFloat(24.0f));
+      effs.asList().push_back(std::move(te));
+    }
+    {
+      nbt::Tag ps = nbt::Tag::makeCompound();
+      ps.put("type", nbt::Tag::makeString("minecraft:play_sound"));
+      nbt::Tag directSnd = nbt::Tag::makeCompound();
+      directSnd.put("sound_id", nbt::Tag::makeString("tuff:custom_burp"));
+      directSnd.put("range", nbt::Tag::makeFloat(12.0f));
+      ps.put("sound", std::move(directSnd));
+      effs.asList().push_back(std::move(ps));
+    }
+    nbt::Tag cons = nbt::Tag::makeCompound();
+    cons.put("consume_seconds", nbt::Tag::makeFloat(2.0f));
+    cons.put("animation", nbt::Tag::makeString("drink"));
+    cons.put("sound", nbt::Tag::makeString("minecraft:entity.generic.drink"));
+    cons.put("has_consume_particles", nbt::Tag::makeByte(1));
+    cons.put("on_consume_effects", std::move(effs));
+    roundTripExtra(registry, "minecraft:honey_bottle", "minecraft:consumable",
+                   std::move(cons), 24);
+  }
+
+  // 25: use_remainder (nested ItemStack with components)
+  {
+    ItemStack rem = withItemCustomName(itemStack("minecraft:glass_bottle", 2),
+                                       "Empty Vial");
+    roundTripExtra(registry, "minecraft:potion", "minecraft:use_remainder",
+                   encodeItemStackNbt(rem, true), 25);
+  }
+
+  // 27: damage_resistant (tag & list)
+  {
+    nbt::Tag dr1 = nbt::Tag::makeCompound();
+    dr1.put("types", nbt::Tag::makeString("#minecraft:is_fire"));
+    roundTripExtra(registry, "minecraft:netherite_sword",
+                   "minecraft:damage_resistant", std::move(dr1), 27);
+
+    nbt::Tag dr2 = nbt::Tag::makeCompound();
+    nbt::Tag list = nbt::Tag::makeList(8);
+    list.asList().push_back(nbt::Tag::makeString("minecraft:arrow"));
+    list.asList().push_back(nbt::Tag::makeString("minecraft:fall"));
+    dr2.put("types", std::move(list));
+    roundTripExtra(registry, "minecraft:netherite_boots",
+                   "minecraft:damage_resistant", std::move(dr2), 27);
+  }
+
+  // 28: tool
+  {
+    nbt::Tag rules = nbt::Tag::makeList(10);
+    {
+      nbt::Tag r = nbt::Tag::makeCompound();
+      r.put("blocks", nbt::Tag::makeString("#minecraft:mineable/pickaxe"));
+      r.put("speed", nbt::Tag::makeFloat(8.0f));
+      r.put("correct_for_drops", nbt::Tag::makeByte(1));
+      rules.asList().push_back(std::move(r));
+    }
+    {
+      nbt::Tag r = nbt::Tag::makeCompound();
+      nbt::Tag bl = nbt::Tag::makeList(8);
+      bl.asList().push_back(nbt::Tag::makeString("minecraft:obsidian"));
+      r.put("blocks", std::move(bl));
+      rules.asList().push_back(std::move(r));
+    }
+    nbt::Tag tool = nbt::Tag::makeCompound();
+    tool.put("rules", std::move(rules));
+    tool.put("default_mining_speed", nbt::Tag::makeFloat(1.5f));
+    tool.put("damage_per_block", nbt::Tag::makeInt(2));
+    tool.put("can_destroy_blocks_in_creative", nbt::Tag::makeByte(0));
+    roundTripExtra(registry, "minecraft:diamond_pickaxe", "minecraft:tool",
+                   std::move(tool), 28);
+  }
+
+  // 29: weapon
+  {
+    nbt::Tag wp = nbt::Tag::makeCompound();
+    wp.put("item_damage_per_attack", nbt::Tag::makeInt(2));
+    wp.put("disable_blocking_for_seconds", nbt::Tag::makeFloat(5.0f));
+    roundTripExtra(registry, "minecraft:diamond_axe", "minecraft:weapon",
+                   std::move(wp), 29);
+  }
+
+  // 30: attack_range
+  {
+    nbt::Tag ar = nbt::Tag::makeCompound();
+    ar.put("min_reach", nbt::Tag::makeFloat(0.5f));
+    ar.put("max_reach", nbt::Tag::makeFloat(4.5f));
+    ar.put("min_creative_reach", nbt::Tag::makeFloat(0.0f));
+    ar.put("max_creative_reach", nbt::Tag::makeFloat(6.0f));
+    ar.put("hitbox_margin", nbt::Tag::makeFloat(0.25f));
+    ar.put("mob_factor", nbt::Tag::makeFloat(1.25f));
+    roundTripExtra(registry, "minecraft:trident", "minecraft:attack_range",
+                   std::move(ar), 30);
+  }
+
+  // 31: enchantable
+  {
+    nbt::Tag enc = nbt::Tag::makeCompound();
+    enc.put("value", nbt::Tag::makeInt(15));
+    roundTripExtra(registry, "minecraft:golden_sword", "minecraft:enchantable",
+                   std::move(enc), 31);
+  }
+
+  // 32: equippable (including offhand id=5, allowed_entities, asset_id, overlay)
+  {
+    nbt::Tag eq = nbt::Tag::makeCompound();
+    eq.put("slot", nbt::Tag::makeString("offhand"));
+    eq.put("equip_sound",
+           nbt::Tag::makeString("minecraft:item.armor.equip_diamond"));
+    eq.put("asset_id", nbt::Tag::makeString("minecraft:diamond"));
+    eq.put("camera_overlay",
+           nbt::Tag::makeString("minecraft:misc/pumpkinblur"));
+    nbt::Tag ents = nbt::Tag::makeList(8);
+    ents.asList().push_back(nbt::Tag::makeString("minecraft:player"));
+    ents.asList().push_back(nbt::Tag::makeString("minecraft:zombie"));
+    eq.put("allowed_entities", std::move(ents));
+    eq.put("dispensable", nbt::Tag::makeByte(1));
+    eq.put("swappable", nbt::Tag::makeByte(1));
+    eq.put("damage_on_hurt", nbt::Tag::makeByte(0));
+    eq.put("equip_on_interact", nbt::Tag::makeByte(1));
+    eq.put("can_be_sheared", nbt::Tag::makeByte(1));
+    eq.put("shearing_sound", nbt::Tag::makeString("minecraft:item.shears.snip"));
+    roundTripExtra(registry, "minecraft:carved_pumpkin", "minecraft:equippable",
+                   std::move(eq), 32);
+  }
+
+  // 33: repairable
+  {
+    nbt::Tag rep = nbt::Tag::makeCompound();
+    nbt::Tag items = nbt::Tag::makeList(8);
+    items.asList().push_back(nbt::Tag::makeString("minecraft:diamond"));
+    rep.put("items", std::move(items));
+    roundTripExtra(registry, "minecraft:diamond_sword", "minecraft:repairable",
+                   std::move(rep), 33);
+  }
+
+  // 34: glider
+  roundTripExtra(registry, "minecraft:elytra", "minecraft:glider",
+                 nbt::Tag::makeCompound(), 34);
+
+  // 35: tooltip_style
+  roundTripExtra(registry, "minecraft:diamond", "minecraft:tooltip_style",
+                 nbt::Tag::makeString("tuff:royal"), 35);
+
+  // 36: death_protection
+  {
+    nbt::Tag dp = nbt::Tag::makeCompound();
+    nbt::Tag effs = nbt::Tag::makeList(10);
+    nbt::Tag ce = nbt::Tag::makeCompound();
+    ce.put("type", nbt::Tag::makeString("minecraft:clear_all_effects"));
+    effs.asList().push_back(std::move(ce));
+    dp.put("death_effects", std::move(effs));
+    roundTripExtra(registry, "minecraft:totem_of_undying",
+                   "minecraft:death_protection", std::move(dp), 36);
+  }
+
+  // 37: blocks_attacks
+  {
+    nbt::Tag ba = nbt::Tag::makeCompound();
+    ba.put("block_delay_seconds", nbt::Tag::makeFloat(0.25f));
+    ba.put("disable_cooldown_scale", nbt::Tag::makeFloat(1.5f));
+    nbt::Tag reds = nbt::Tag::makeList(10);
+    nbt::Tag r = nbt::Tag::makeCompound();
+    r.put("horizontal_blocking_angle", nbt::Tag::makeFloat(120.0f));
+    r.put("type", nbt::Tag::makeString("#minecraft:is_projectile"));
+    r.put("base", nbt::Tag::makeFloat(1.0f));
+    r.put("factor", nbt::Tag::makeFloat(0.5f));
+    reds.asList().push_back(std::move(r));
+    ba.put("damage_reductions", std::move(reds));
+    nbt::Tag idmg = nbt::Tag::makeCompound();
+    idmg.put("threshold", nbt::Tag::makeFloat(3.0f));
+    idmg.put("base", nbt::Tag::makeFloat(1.0f));
+    idmg.put("factor", nbt::Tag::makeFloat(1.0f));
+    ba.put("item_damage", std::move(idmg));
+    ba.put("bypassed_by", nbt::Tag::makeString("#minecraft:bypasses_shield"));
+    ba.put("block_sound", nbt::Tag::makeString("minecraft:item.shield.block"));
+    ba.put("disabled_sound",
+           nbt::Tag::makeString("minecraft:item.shield.break"));
+    roundTripExtra(registry, "minecraft:shield", "minecraft:blocks_attacks",
+                   std::move(ba), 37);
+  }
+
+  // 38: piercing_weapon
+  {
+    nbt::Tag pw = nbt::Tag::makeCompound();
+    pw.put("deals_knockback", nbt::Tag::makeByte(1));
+    pw.put("dismounts", nbt::Tag::makeByte(1));
+    pw.put("sound", nbt::Tag::makeString("minecraft:item.trident.throw"));
+    pw.put("hit_sound", nbt::Tag::makeString("minecraft:item.trident.hit"));
+    roundTripExtra(registry, "minecraft:trident", "minecraft:piercing_weapon",
+                   std::move(pw), 38);
+  }
+
+  // 39: kinetic_weapon
+  {
+    nbt::Tag kw = nbt::Tag::makeCompound();
+    kw.put("contact_cooldown_ticks", nbt::Tag::makeInt(12));
+    kw.put("delay_ticks", nbt::Tag::makeInt(4));
+    nbt::Tag cond = nbt::Tag::makeCompound();
+    cond.put("max_duration_ticks", nbt::Tag::makeInt(40));
+    cond.put("min_speed", nbt::Tag::makeFloat(0.5f));
+    cond.put("min_relative_speed", nbt::Tag::makeFloat(0.25f));
+    kw.put("dismount_conditions", cond);
+    kw.put("knockback_conditions", cond);
+    kw.put("damage_conditions", std::move(cond));
+    kw.put("forward_movement", nbt::Tag::makeFloat(0.75f));
+    kw.put("damage_multiplier", nbt::Tag::makeFloat(2.0f));
+    kw.put("sound", nbt::Tag::makeString("minecraft:item.trident.throw"));
+    roundTripExtra(registry, "minecraft:trident", "minecraft:kinetic_weapon",
+                   std::move(kw), 39);
+  }
+
+  // 40: swing_animation
+  {
+    nbt::Tag sa = nbt::Tag::makeCompound();
+    sa.put("type", nbt::Tag::makeString("stab"));
+    sa.put("duration", nbt::Tag::makeInt(10));
+    roundTripExtra(registry, "minecraft:trident", "minecraft:swing_animation",
+                   std::move(sa), 40);
+  }
+
+  // 41: additional_trade_cost
+  roundTripExtra(registry, "minecraft:emerald",
+                 "minecraft:additional_trade_cost", nbt::Tag::makeInt(5), 41);
+
+  // 43: dye
+  roundTripExtra(registry, "minecraft:red_dye", "minecraft:dye",
+                 nbt::Tag::makeString("red"), 43);
+
+  // 45: map_color
+  roundTripExtra(registry, "minecraft:filled_map", "minecraft:map_color",
+                 nbt::Tag::makeInt(0x2288FF), 45);
+
+  // 52: potion_duration_scale
+  roundTripExtra(registry, "minecraft:potion",
+                 "minecraft:potion_duration_scale", nbt::Tag::makeFloat(0.25f),
+                 52);
+
+  // 53: suspicious_stew_effects
+  {
+    nbt::Tag list = nbt::Tag::makeList(10);
+    nbt::Tag e = nbt::Tag::makeCompound();
+    e.put("id", nbt::Tag::makeString("minecraft:night_vision"));
+    e.put("duration", nbt::Tag::makeInt(100));
+    list.asList().push_back(std::move(e));
+    roundTripExtra(registry, "minecraft:suspicious_stew",
+                   "minecraft:suspicious_stew_effects", std::move(list), 53);
+  }
+
+  // 58: entity_data
+  {
+    nbt::Tag ed = nbt::Tag::makeCompound();
+    ed.put("id", nbt::Tag::makeString("minecraft:creeper"));
+    ed.put("powered", nbt::Tag::makeByte(1));
+    roundTripExtra(registry, "minecraft:creeper_spawn_egg",
+                   "minecraft:entity_data", std::move(ed), 58);
+  }
+
+  // 59: bucket_entity_data
+  {
+    nbt::Tag bed = nbt::Tag::makeCompound();
+    bed.put("Age", nbt::Tag::makeInt(5000));
+    bed.put("NoAI", nbt::Tag::makeByte(1));
+    roundTripExtra(registry, "minecraft:axolotl_bucket",
+                   "minecraft:bucket_entity_data", std::move(bed), 59);
+  }
+
+  // 60: block_entity_data
+  {
+    nbt::Tag be = nbt::Tag::makeCompound();
+    be.put("id", nbt::Tag::makeString("minecraft:lectern"));
+    be.put("Page", nbt::Tag::makeInt(3));
+    roundTripExtra(registry, "minecraft:lectern",
+                   "minecraft:block_entity_data", std::move(be), 60);
+  }
+
+  // 62: provides_trim_material (registered AND direct)
+  roundTripExtra(registry, "minecraft:diamond",
+                 "minecraft:provides_trim_material",
+                 nbt::Tag::makeString("minecraft:diamond"), 62);
+  {
+    nbt::Tag directTm = nbt::Tag::makeCompound();
+    directTm.put("asset_name", nbt::Tag::makeString("custom_alloy"));
+    nbt::Tag ovr = nbt::Tag::makeCompound();
+    ovr.put("minecraft:iron", nbt::Tag::makeString("custom_alloy_dark"));
+    directTm.put("override_armor_assets", std::move(ovr));
+    directTm.put("description", nbt::Tag::makeString("Custom Alloy"));
+    roundTripExtra(registry, "minecraft:iron_ingot",
+                   "minecraft:provides_trim_material", std::move(directTm), 62);
+  }
+
+  // 63: ominous_bottle_amplifier
+  roundTripExtra(registry, "minecraft:ominous_bottle",
+                 "minecraft:ominous_bottle_amplifier", nbt::Tag::makeInt(4), 63);
+
+  // 64: jukebox_playable (registered AND direct)
+  roundTripExtra(registry, "minecraft:music_disc_cat",
+                 "minecraft:jukebox_playable",
+                 nbt::Tag::makeString("minecraft:cat"), 64);
+  {
+    nbt::Tag directSong = nbt::Tag::makeCompound();
+    directSong.put("sound_event",
+                   nbt::Tag::makeString("minecraft:music_disc.blocks"));
+    directSong.put("description", nbt::Tag::makeString("Custom Disc"));
+    directSong.put("length_in_seconds", nbt::Tag::makeFloat(120.0f));
+    directSong.put("comparator_output", nbt::Tag::makeInt(7));
+    roundTripExtra(registry, "minecraft:music_disc_13",
+                   "minecraft:jukebox_playable", std::move(directSong), 64);
+  }
+
+  // 65: provides_banner_patterns
+  roundTripExtra(registry, "minecraft:flower_banner_pattern",
+                 "minecraft:provides_banner_patterns",
+                 nbt::Tag::makeString("#minecraft:pattern_item/flower"), 65);
+
+  // 70: profile (full GameProfile + Skin Patch AND partial name-only)
+  {
+    nbt::Tag full = nbt::Tag::makeCompound();
+    full.put("id", nbt::Tag::makeIntArray({1, 2, 3, 4}));
+    full.put("name", nbt::Tag::makeString("Alex"));
+    nbt::Tag props = nbt::Tag::makeList(10);
+    nbt::Tag prop = nbt::Tag::makeCompound();
+    prop.put("name", nbt::Tag::makeString("textures"));
+    prop.put("value", nbt::Tag::makeString("e30="));
+    prop.put("signature", nbt::Tag::makeString("sigABC"));
+    props.asList().push_back(std::move(prop));
+    full.put("properties", std::move(props));
+    full.put("texture", nbt::Tag::makeString("minecraft:entity/player/slim/alex"));
+    full.put("model", nbt::Tag::makeString("slim"));
+    roundTripExtra(registry, "minecraft:player_head", "minecraft:profile",
+                   std::move(full), 70);
+
+    nbt::Tag partial = nbt::Tag::makeCompound();
+    partial.put("name", nbt::Tag::makeString("Steve"));
+    roundTripExtra(registry, "minecraft:player_head", "minecraft:profile",
+                   std::move(partial), 70);
+  }
+
+  // 71: note_block_sound
+  roundTripExtra(registry, "minecraft:zombie_head",
+                 "minecraft:note_block_sound",
+                 nbt::Tag::makeString("minecraft:entity.zombie.ambient"), 71);
+
+  // 73: base_color
+  roundTripExtra(registry, "minecraft:shield", "minecraft:base_color",
+                 nbt::Tag::makeString("cyan"), 73);
+
+  // 74: pot_decorations
+  {
+    nbt::Tag sherds = nbt::Tag::makeList(8);
+    sherds.asList().push_back(nbt::Tag::makeString("minecraft:brick"));
+    sherds.asList().push_back(
+        nbt::Tag::makeString("minecraft:angler_pottery_sherd"));
+    sherds.asList().push_back(nbt::Tag::makeString("minecraft:brick"));
+    sherds.asList().push_back(
+        nbt::Tag::makeString("minecraft:blade_pottery_sherd"));
+    roundTripExtra(registry, "minecraft:decorated_pot",
+                   "minecraft:pot_decorations", std::move(sherds), 74);
+  }
+
+  // 77: bees
+  {
+    nbt::Tag bees = nbt::Tag::makeList(10);
+    nbt::Tag occ = nbt::Tag::makeCompound();
+    nbt::Tag ed = nbt::Tag::makeCompound();
+    ed.put("id", nbt::Tag::makeString("minecraft:bee"));
+    ed.put("HasNectar", nbt::Tag::makeByte(1));
+    occ.put("entity_data", std::move(ed));
+    occ.put("ticks_in_hive", nbt::Tag::makeInt(120));
+    occ.put("min_ticks_in_hive", nbt::Tag::makeInt(2400));
+    bees.asList().push_back(std::move(occ));
+    roundTripExtra(registry, "minecraft:beehive", "minecraft:bees",
+                   std::move(bees), 77);
+  }
+
+  // 80: break_sound
+  roundTripExtra(registry, "minecraft:egg", "minecraft:break_sound",
+                 nbt::Tag::makeString("minecraft:entity.item.break"), 80);
+
+  // 81..109: ALL 29 mob/painting variant/collar/color components
+  roundTripExtra(registry, "minecraft:villager_spawn_egg",
+                 "minecraft:villager/variant",
+                 nbt::Tag::makeString("minecraft:snow"), 81);
+  roundTripExtra(registry, "minecraft:wolf_spawn_egg", "minecraft:wolf/variant",
+                 nbt::Tag::makeString("minecraft:spotted"), 82);
+  roundTripExtra(registry, "minecraft:wolf_spawn_egg",
+                 "minecraft:wolf/sound_variant",
+                 nbt::Tag::makeString("minecraft:puglin"), 83);
+  roundTripExtra(registry, "minecraft:wolf_spawn_egg", "minecraft:wolf/collar",
+                 nbt::Tag::makeString("blue"), 84);
+  roundTripExtra(registry, "minecraft:fox_spawn_egg", "minecraft:fox/variant",
+                 nbt::Tag::makeString("snow"), 85);
+  roundTripExtra(registry, "minecraft:salmon_bucket", "minecraft:salmon/size",
+                 nbt::Tag::makeString("large"), 86);
+  roundTripExtra(registry, "minecraft:parrot_spawn_egg",
+                 "minecraft:parrot/variant", nbt::Tag::makeString("green"), 87);
+  roundTripExtra(registry, "minecraft:tropical_fish_bucket",
+                 "minecraft:tropical_fish/pattern",
+                 nbt::Tag::makeString("glitter"), 88);
+  roundTripExtra(registry, "minecraft:tropical_fish_bucket",
+                 "minecraft:tropical_fish/pattern",
+                 nbt::Tag::makeString("clayfish"), 88);
+  roundTripExtra(registry, "minecraft:tropical_fish_bucket",
+                 "minecraft:tropical_fish/base_color",
+                 nbt::Tag::makeString("cyan"), 89);
+  roundTripExtra(registry, "minecraft:tropical_fish_bucket",
+                 "minecraft:tropical_fish/pattern_color",
+                 nbt::Tag::makeString("yellow"), 90);
+  roundTripExtra(registry, "minecraft:mooshroom_spawn_egg",
+                 "minecraft:mooshroom/variant", nbt::Tag::makeString("brown"),
+                 91);
+  roundTripExtra(registry, "minecraft:rabbit_spawn_egg",
+                 "minecraft:rabbit/variant", nbt::Tag::makeString("evil"), 92);
+  roundTripExtra(registry, "minecraft:pig_spawn_egg", "minecraft:pig/variant",
+                 nbt::Tag::makeString("minecraft:warm"), 93);
+  roundTripExtra(registry, "minecraft:pig_spawn_egg",
+                 "minecraft:pig/sound_variant",
+                 nbt::Tag::makeString("minecraft:mini"), 94);
+  roundTripExtra(registry, "minecraft:cow_spawn_egg", "minecraft:cow/variant",
+                 nbt::Tag::makeString("minecraft:cold"), 95);
+  roundTripExtra(registry, "minecraft:cow_spawn_egg",
+                 "minecraft:cow/sound_variant",
+                 nbt::Tag::makeString("minecraft:moody"), 96);
+  roundTripExtra(registry, "minecraft:chicken_spawn_egg",
+                 "minecraft:chicken/variant",
+                 nbt::Tag::makeString("minecraft:warm"), 97);
+  roundTripExtra(registry, "minecraft:chicken_spawn_egg",
+                 "minecraft:chicken/sound_variant",
+                 nbt::Tag::makeString("minecraft:picky"), 98);
+  roundTripExtra(registry, "minecraft:zombie_nautilus_spawn_egg",
+                 "minecraft:zombie_nautilus/variant",
+                 nbt::Tag::makeString("minecraft:warm"), 99);
+  roundTripExtra(registry, "minecraft:frog_spawn_egg", "minecraft:frog/variant",
+                 nbt::Tag::makeString("minecraft:temperate"), 100);
+  roundTripExtra(registry, "minecraft:horse_spawn_egg",
+                 "minecraft:horse/variant", nbt::Tag::makeString("chestnut"),
+                 101);
+  roundTripExtra(registry, "minecraft:painting", "minecraft:painting/variant",
+                 nbt::Tag::makeString("minecraft:kebab"), 102);
+  {
+    nbt::Tag directPaint = nbt::Tag::makeCompound();
+    directPaint.put("width", nbt::Tag::makeInt(2));
+    directPaint.put("height", nbt::Tag::makeInt(2));
+    directPaint.put("asset_id", nbt::Tag::makeString("tuff:mural"));
+    directPaint.put("title", nbt::Tag::makeString("Mural"));
+    directPaint.put("author", nbt::Tag::makeString("Tuff"));
+    roundTripExtra(registry, "minecraft:painting", "minecraft:painting/variant",
+                   std::move(directPaint), 102);
+  }
+  roundTripExtra(registry, "minecraft:llama_spawn_egg",
+                 "minecraft:llama/variant", nbt::Tag::makeString("gray"), 103);
+  roundTripExtra(registry, "minecraft:axolotl_bucket",
+                 "minecraft:axolotl/variant", nbt::Tag::makeString("blue"),
+                 104);
+  roundTripExtra(registry, "minecraft:cat_spawn_egg", "minecraft:cat/variant",
+                 nbt::Tag::makeString("minecraft:ragdoll"), 105);
+  roundTripExtra(registry, "minecraft:cat_spawn_egg",
+                 "minecraft:cat/sound_variant",
+                 nbt::Tag::makeString("minecraft:royal"), 106);
+  roundTripExtra(registry, "minecraft:cat_spawn_egg", "minecraft:cat/collar",
+                 nbt::Tag::makeString("magenta"), 107);
+  roundTripExtra(registry, "minecraft:sheep_spawn_egg",
+                 "minecraft:sheep/color", nbt::Tag::makeString("pink"), 108);
+  roundTripExtra(registry, "minecraft:shulker_box", "minecraft:shulker/color",
+                 nbt::Tag::makeString("purple"), 109);
+}
+
+void testInvalidPayloadsRejected(const Registry &registry) {
+  auto expectReject = [&](int compId, std::function<void(Writer &)> fill) {
+    Writer w;
+    w.varInt(1); // count
+    w.varInt(registry.itemId("minecraft:stone"));
+    w.varInt(1); // added
+    w.varInt(0); // removed
+    w.varInt(compId);
+    fill(w);
+    Reader r(w.data);
+    bool threw = false;
+    try {
+      (void)readItemStack(r, registry);
+    } catch (const ProtocolError &) {
+      threw = true;
+    }
+    assert(threw);
+  };
+
+  expectReject(12, [](Writer &w) { w.varInt(99); }); // invalid Rarity
+  expectReject(92, [](Writer &w) { w.varInt(42); }); // invalid Rabbit.Variant
+  expectReject(88, [](Writer &w) { w.varInt(999); }); // invalid TropicalFish.Pattern
+  expectReject(63, [](Writer &w) { w.varInt(5); }); // OminousBottleAmplifier > 4
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  const std::filesystem::path assets =
+      argc > 1 ? std::filesystem::path(argv[1])
+               : std::filesystem::path("assets/protocol775");
+  const Registry registry(assets);
+
+  testAll103Registered();
+  testAllRemaining77ComponentsRoundTrip(registry);
+  testInvalidPayloadsRejected(registry);
+
+  std::cout << "batch4_item_wire_components_test passed (103/103 components)\n";
+  return 0;
+}

@@ -23,7 +23,10 @@
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/outbox.hpp"
+#include "tuff/network/player_list_store.hpp"
+#include "tuff/network/server_properties.hpp"
 #include "tuff/network/tick_timing.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/chunk/storage.hpp"
@@ -64,6 +67,7 @@ void stop(int) { stopRequested = 1; }
 struct CommandBlockRuntimeBinding {
   const command::Dispatcher *dispatcher = nullptr;
   command::Context *context = nullptr;
+  bool enabled = true;
 };
 
 CommandBlockRuntimeBinding &commandBlockBindingStorage() noexcept {
@@ -74,9 +78,10 @@ CommandBlockRuntimeBinding &commandBlockBindingStorage() noexcept {
 class ScopedCommandBlockBinding {
 public:
   ScopedCommandBlockBinding(const command::Dispatcher &dispatcher,
-                            command::Context &context) noexcept
+                            command::Context &context,
+                            bool enabled = true) noexcept
       : previous_(commandBlockBindingStorage()) {
-    commandBlockBindingStorage() = {&dispatcher, &context};
+    commandBlockBindingStorage() = {&dispatcher, &context, enabled};
   }
   ~ScopedCommandBlockBinding() { clear(); }
   ScopedCommandBlockBinding(const ScopedCommandBlockBinding &) = delete;
@@ -98,7 +103,7 @@ bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
                                 std::string_view line, int permissionLevel,
                                 CommandBlockExecution &out) {
   const auto binding = commandBlockBindingStorage();
-  if (!binding.dispatcher || !binding.context)
+  if (!binding.enabled || !binding.dispatcher || !binding.context)
     return false;
   command::Source source;
   source.permissionLevel = permissionLevel;
@@ -175,6 +180,42 @@ const char *consoleText(std::string_view key) {
        "Time marker %s does not exist for clock %s"},
       {"commands.time.wrong_timeline_for_clock",
        "Timeline %s is not valid for clock %s"},
+      {"commands.op.success", "Made %s a server operator"},
+      {"commands.op.failed", "Nothing changed. The player already is an operator"},
+      {"commands.deop.success", "Made %s no longer a server operator"},
+      {"commands.deop.failed", "Nothing changed. The player is not an operator"},
+      {"commands.whitelist.enabled", "Whitelist is now turned on"},
+      {"commands.whitelist.alreadyOn", "Whitelist is already turned on"},
+      {"commands.whitelist.disabled", "Whitelist is now turned off"},
+      {"commands.whitelist.alreadyOff", "Whitelist is already turned off"},
+      {"commands.whitelist.list", "There are %s (out of %s seen) whitelisted player(s): %s"},
+      {"commands.whitelist.none", "There are no whitelisted players"},
+      {"commands.whitelist.reloaded", "Reloaded the whitelist"},
+      {"commands.whitelist.add.success", "Added %s to the whitelist"},
+      {"commands.whitelist.add.failed", "Player is already whitelisted"},
+      {"commands.whitelist.remove.success", "Removed %s from the whitelist"},
+      {"commands.whitelist.remove.failed", "Player is not whitelisted"},
+      {"commands.ban.success", "Banned %s: %s"},
+      {"commands.ban.failed", "Nothing changed. The player is already banned"},
+      {"commands.banip.success", "Banned IP %s: %s"},
+      {"commands.banip.failed", "Nothing changed. The IP is already banned"},
+      {"commands.banip.invalid", "Invalid IP address or unknown player"},
+      {"commands.banlist.list", "There are %s ban(s):"},
+      {"commands.banlist.none", "There are no bans"},
+      {"commands.pardon.success", "Unbanned %s"},
+      {"commands.pardon.failed", "Nothing changed. The player is not banned"},
+      {"commands.pardonip.success", "Unbanned IP %s"},
+      {"commands.pardonip.failed", "Nothing changed. The IP is not banned"},
+      {"commands.pardonip.invalid", "Invalid IP address"},
+      {"commands.kick.success", "Kicked %s: %s"},
+      {"commands.kick.player.notFound", "No player was found"},
+      {"commands.save.saving", "Saving the game (this may take a moment!)"},
+      {"commands.save.success", "Saved the game"},
+      {"commands.save.alreadyOff", "Saving is already turned off"},
+      {"commands.save.disabled", "Automatic saving is now disabled"},
+      {"commands.save.alreadyOn", "Saving is already turned on"},
+      {"commands.save.enabled", "Automatic saving is now enabled"},
+      {"commands.stop.stopping", "Stopping the server"},
   };
   const auto it = table.find(key);
   return it == table.end() ? nullptr : it->second;
@@ -390,16 +431,50 @@ struct ConnectionTransport {
   explicit ConnectionTransport(Socket accepted) : socket(std::move(accepted)) {}
 };
 
+std::string extractSocketPeerIp(SocketHandle s) {
+  sockaddr_storage addr{};
+#ifdef _WIN32
+  int len = static_cast<int>(sizeof(addr));
+#else
+  socklen_t len = static_cast<socklen_t>(sizeof(addr));
+#endif
+  if (::getpeername(s, reinterpret_cast<sockaddr *>(&addr), &len) != 0)
+    return {};
+  char buf[INET6_ADDRSTRLEN]{};
+  if (addr.ss_family == AF_INET) {
+    const auto *sin = reinterpret_cast<const sockaddr_in *>(&addr);
+    if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)))
+      return std::string(buf);
+  } else if (addr.ss_family == AF_INET6) {
+    const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(&addr);
+    if (::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+      std::string out(buf);
+      if (out.starts_with("::ffff:"))
+        out.erase(0, 7);
+      return out;
+    }
+  }
+  return {};
+}
+
 // Main/world-thread connection state: Session is owned exclusively on the
 // main/world thread and detached/reset there before dropping the connection.
 struct Connection {
   std::shared_ptr<ConnectionTransport> transport;
   std::unique_ptr<Session> session;
+  std::string peerIp;
   bool detached = false;
+  bool loginChecked = false;
+  bool playerDataLoaded = false;
+  std::string playerUuidStr;
+  std::optional<nbt::RootTag> loadedPlayerDoc;
+  bool respawnForced = false;
+  int effectiveOpLevel = 0;
   Connection(Socket accepted, World &world, const ProtocolData &data,
              ServerOptions options)
       : transport(std::make_shared<ConnectionTransport>(std::move(accepted))),
-        session(std::make_unique<Session>(world, data, std::move(options))) {
+        session(std::make_unique<Session>(world, data, std::move(options))),
+        peerIp(extractSocketPeerIp(transport->socket.get())) {
     std::weak_ptr<ConnectionTransport> weakTransport = transport;
     session->diagnostic = [weakTransport](std::string_view message) {
       auto t = weakTransport.lock();
@@ -768,7 +843,8 @@ public:
 int runServer(int argc, char **argv) {
   try {
     std::filesystem::path assets = TUFF_PROTOCOL_DIR, worldPath,
-                          schematicPath, ticketedWorldPath, worldgenDirectory;
+                          schematicPath, ticketedWorldPath, worldgenDirectory,
+                          serverPropertiesPath, adminDir;
     std::optional<std::int64_t> requestedSeed;
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
@@ -783,8 +859,15 @@ int runServer(int argc, char **argv) {
     int simulationDistance = 10;
     int worldgenThreads = 0;
     int entityCramCount = 100;
+    int maxPlayers = 20;
+    std::string motd = "Tuff — Minecraft 26.1 C++20 Server";
     bool explicitSpawn = false, explicitOffset = false;
     bool explicitViewDistance = false, explicitTicketViewDistance = false;
+    bool explicitPort = false, explicitBindHost = false;
+    bool explicitOnlineMode = false, explicitCompressionThreshold = false;
+    bool explicitSimulationDistance = false;
+    bool explicitCommandPermissionLevel = false;
+    bool explicitMaxPlayers = false, explicitMotd = false;
     bool tickReportEnabled = true;
     bool consoleEnabled = true, fluidFixture = false, entityFixture = false,
          singlePlatform = false;
@@ -798,7 +881,9 @@ int runServer(int argc, char **argv) {
       if (arg == "--help") {
         std::cout
             << "tuff_server [--port 25565] [--bind 127.0.0.1] [--assets directory] "
-               "[--world directory | --schematic file | "
+               "[--server-properties file] [--admin-dir directory] "
+               "[--max-players N] [--motd text]\n"
+               "  [--world directory | --schematic file | "
                "--ticketed-world directory]\n"
                "  [--seed N] [--dimension namespace:path] [--chunk x,z ...] [--ticks N] "
                "[--spawn x,y,z] [--offset x,y,z] [--view-distance 3] "
@@ -811,7 +896,7 @@ int runServer(int argc, char **argv) {
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
                "[--no-light] [--sync-worldgen-light|--async-worldgen-light] [--eager-autosave] "
-               "[--wait-light-before-send] [--online-mode] [--compression-threshold N] [--region-compression deflate|lz4|none]\n"
+               "[--wait-light-before-send] [--online-mode|--no-online-mode] [--compression-threshold N] [--region-compression deflate|lz4|none]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
                "for writes; missing chunks are generated only when a "
@@ -857,6 +942,12 @@ int runServer(int argc, char **argv) {
       }
       if (arg == "--online-mode") {
         options.onlineMode = true;
+        explicitOnlineMode = true;
+        continue;
+      }
+      if (arg == "--no-online-mode") {
+        options.onlineMode = false;
+        explicitOnlineMode = true;
         continue;
       }
       if (arg == "--debug-redstone-kit") {
@@ -898,9 +989,20 @@ int runServer(int argc, char **argv) {
       if (i + 1 >= argc)
         throw ProtocolError("argument needs a value");
       const std::string value = argv[++i];
-      if (arg == "--port")
+      if (arg == "--port") {
         port = integer(value, 0, 65535);
-      else if (arg == "--ticks")
+        explicitPort = true;
+      } else if (arg == "--server-properties")
+        serverPropertiesPath = utf8Path(value);
+      else if (arg == "--admin-dir")
+        adminDir = utf8Path(value);
+      else if (arg == "--max-players") {
+        maxPlayers = integer(value, 0, 100000);
+        explicitMaxPlayers = true;
+      } else if (arg == "--motd") {
+        motd = value;
+        explicitMotd = true;
+      } else if (arg == "--ticks")
         maxTicks = integer(value, 1, 10000000);
       else if (arg == "--assets")
         assets = utf8Path(value);
@@ -922,9 +1024,10 @@ int runServer(int argc, char **argv) {
         if (idx != value.size())
           throw ProtocolError("seed must be a 64-bit signed integer");
         requestedSeed = static_cast<std::int64_t>(parsed);
-      } else if (arg == "--bind")
+      } else if (arg == "--bind") {
         bindHost = value;
-      else if (arg == "--schematic")
+        explicitBindHost = true;
+      } else if (arg == "--schematic")
         schematicPath = utf8Path(value);
       else if (arg == "--view-distance") {
         options.viewDistance = integer(value, 2, maxViewDistance);
@@ -932,16 +1035,18 @@ int runServer(int argc, char **argv) {
       } else if (arg == "--ticket-view-distance") {
         options.ticketViewDistance = integer(value, 2, 32);
         explicitTicketViewDistance = true;
-      } else if (arg == "--simulation-distance")
+      } else if (arg == "--simulation-distance") {
         simulationDistance = integer(value, 2, 32);
-      else if (arg == "--force-margin")
+        explicitSimulationDistance = true;
+      } else if (arg == "--force-margin")
         forceMargin = integer(value, 0, 16);
       else if (arg == "--light-workers") {
         if (integer(value, 1, 2) != 1)
           throw ProtocolError("--light-workers only supports one worker");
-      } else if (arg == "--command-permission-level")
+      } else if (arg == "--command-permission-level") {
         options.commandPermissionLevel = integer(value, 0, 4);
-      else if (arg == "--offset") {
+        explicitCommandPermissionLevel = true;
+      } else if (arg == "--offset") {
         std::istringstream in(value);
         char a, b;
         if (!(in >> schematicOptions.offset.x >> a >>
@@ -978,6 +1083,7 @@ int runServer(int argc, char **argv) {
       } else if (arg == "--compression-threshold") {
         options.compressionThreshold =
             integer(value, -1, static_cast<int>(maxUncompressedFrameSize));
+        explicitCompressionThreshold = true;
       } else if (arg == "--region-compression") {
         if (!tuff::region::configureCompression(value))
           throw ProtocolError(
@@ -985,6 +1091,71 @@ int runServer(int argc, char **argv) {
       } else
         throw ProtocolError("unknown argument " + arg);
     }
+    std::optional<ServerProperties> loadedProps;
+    int defaultGameMode = 1;
+    bool enableCommandBlock = true;
+    int functionPermissionLevel = 2;
+    bool pvpEnabled = true;
+    bool allowFlight = false;
+    int spawnProtection = 16;
+    bool enforceSecureProfile = false;
+    PlayerListStore playerListStore;
+    if (!serverPropertiesPath.empty()) {
+      loadedProps = ServerProperties::loadOrCreate(serverPropertiesPath);
+      if (!explicitPort)
+        port = loadedProps->serverPort;
+      if (!explicitBindHost)
+        bindHost = loadedProps->serverIp.empty() ? std::string("0.0.0.0")
+                                                 : loadedProps->serverIp;
+      if (!explicitMaxPlayers)
+        maxPlayers = loadedProps->maxPlayers;
+      if (!explicitMotd)
+        motd = loadedProps->motd;
+      if (!explicitOnlineMode)
+        options.onlineMode = loadedProps->onlineMode;
+      if (!explicitViewDistance)
+        options.viewDistance =
+            std::clamp(loadedProps->viewDistance, 2, maxViewDistance);
+      if (!explicitTicketViewDistance)
+        options.ticketViewDistance =
+            std::clamp(loadedProps->viewDistance, 2, 32);
+      if (!explicitSimulationDistance)
+        simulationDistance =
+            std::clamp(loadedProps->simulationDistance, 2, 32);
+      if (!explicitCompressionThreshold)
+        options.compressionThreshold =
+            loadedProps->networkCompressionThreshold;
+      defaultGameMode = loadedProps->gamemode;
+      enableCommandBlock = loadedProps->enableCommandBlock;
+      functionPermissionLevel = loadedProps->functionPermissionLevel;
+      pvpEnabled = loadedProps->pvp;
+      allowFlight = loadedProps->allowFlight;
+      spawnProtection = loadedProps->spawnProtection;
+      enforceSecureProfile = loadedProps->enforceSecureProfile;
+      if (adminDir.empty()) {
+        adminDir = serverPropertiesPath.parent_path().empty()
+                       ? std::filesystem::path(".")
+                       : serverPropertiesPath.parent_path();
+      }
+      playerListStore.setDirectory(adminDir);
+      playerListStore.setWhitelistEnabled(loadedProps->whiteList);
+      playerListStore.setEnforceWhitelist(loadedProps->enforceWhitelist);
+      playerListStore.setMaxPlayers(maxPlayers);
+      playerListStore.setDefaultOpLevel(loadedProps->opPermissionLevel);
+      playerListStore.loadAll(/*createMissing=*/true);
+    } else if (!adminDir.empty()) {
+      playerListStore.setDirectory(adminDir);
+      playerListStore.setMaxPlayers(maxPlayers);
+      playerListStore.loadAll(/*createMissing=*/true);
+    } else {
+      playerListStore.setDirectory(".");
+      playerListStore.setMaxPlayers(maxPlayers);
+      playerListStore.loadAll(/*createMissing=*/false);
+    }
+    (void)pvpEnabled;
+    (void)allowFlight;
+    (void)spawnProtection;
+    (void)enforceSecureProfile;
     const int sourceModes = int(!worldPath.empty()) +
                             int(!schematicPath.empty()) +
                             int(!ticketedWorldPath.empty());
@@ -1021,6 +1192,13 @@ int runServer(int argc, char **argv) {
       options.rsaKeyPair = std::make_shared<const crypto::RsaKeyPair>(
           crypto::generateRsa1024KeyPair());
     }
+    if (loadedProps && !ticketedWorldPath.empty() && !requestedSeed.has_value() &&
+        !std::filesystem::exists(ticketedWorldPath / "level.dat")) {
+      requestedSeed = loadedProps->parsedLevelSeed();
+    }
+    std::optional<PlayerDataStorage> playerDataStorage;
+    if (!ticketedWorldPath.empty())
+      playerDataStorage.emplace(ticketedWorldPath);
     ProtocolData data(assets);
     std::unique_ptr<World> standaloneWorld;
     std::optional<ServerWorldSet> worldSet;
@@ -1550,10 +1728,27 @@ int runServer(int argc, char **argv) {
       return !c.detached && c.session &&
              !c.transport->dead.load(std::memory_order_acquire);
     };
+    const auto saveConnectionPlayerData = [&](Connection &c) {
+      if (!playerDataStorage || !c.session || c.playerUuidStr.empty())
+        return;
+      auto player = c.session->playerEntity();
+      if (!player)
+        return;
+      try {
+        playerDataStorage->save(
+            c.playerUuidStr, *player, c.session->currentDimensionId(),
+            c.respawnForced,
+            c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr);
+      } catch (const std::exception &err) {
+        std::cerr << "PLAYERDATA_SAVE_ERROR uuid=" << c.playerUuidStr << ": "
+                  << err.what() << std::endl;
+      }
+    };
     const auto detachConnection = [&](Connection &c) {
       assertMainThread("detachConnection");
       if (c.detached)
         return;
+      saveConnectionPlayerData(c);
       c.detached = true;
       if (c.session) {
         if (c.session->closedByBackpressure() && c.transport)
@@ -2032,7 +2227,12 @@ int runServer(int argc, char **argv) {
     command::Dispatcher commands;
     command::registerVanillaCommands(commands);
     TickRateManager tickRate;
-    int defaultGameMode = 1;
+    if (loadedProps) {
+      if (worldSet)
+        worldSet->setDifficulty(loadedProps->difficulty);
+      else
+        world.setDifficulty(loadedProps->difficulty);
+    }
     command::Context commandContext;
     commandContext.ticks = &tickRate;
     commandContext.world = &world;
@@ -2047,7 +2247,8 @@ int runServer(int argc, char **argv) {
       }
       return nullptr;
     };
-    ScopedCommandBlockBinding commandBlockBinding(commands, commandContext);
+    ScopedCommandBlockBinding commandBlockBinding(commands, commandContext,
+                                                  enableCommandBlock);
     bool metadataDirty = false;
     bool gameRulesDirty = false;
     bool initialRain = false;
@@ -2419,7 +2620,7 @@ int runServer(int argc, char **argv) {
       targetWorld.observers().functionExecutor =
           [&](World &execWorld, std::string_view id, bool isTag) -> int {
         command::Source src;
-        src.permissionLevel = 2;
+        src.permissionLevel = functionPermissionLevel;
         src.silent = true;
         src.world = &execWorld;
         src.name = "Server";
@@ -2455,6 +2656,626 @@ int runServer(int argc, char **argv) {
           installFunctionExecutor(*level->world);
     } else {
       installFunctionExecutor(world);
+    }
+
+    bool autosaveEnabled = true;
+    const auto sessionUuidString = [](const auto &s) -> std::string {
+      if constexpr (requires { s.uuid(); }) {
+        return PlayerListStore::formatUuid(s.uuid());
+      } else {
+        return PlayerListStore::offlineUuidString(s.username());
+      }
+    };
+    const auto countPlayPlayers = [&](const Connection *exclude = nullptr) -> int {
+      int count = 0;
+      for (const auto &conn : connections) {
+        if (conn && conn.get() != exclude && isConnectionActive(*conn) &&
+            !conn->session->closed() &&
+            conn->session->phase() == Phase::Play) {
+          ++count;
+        }
+      }
+      return count;
+    };
+    const auto kickSessionImpl = [&](auto &sess, Connection &c,
+                                     const std::string &reason) {
+      if constexpr (requires { sess.disconnect(reason); }) {
+        sess.disconnect(reason);
+        if (sess.hasPendingOutput())
+          writer.submit(c.transport, sess.takeOutputItems());
+        c.transport->closing.store(true, std::memory_order_release);
+      } else {
+        const Phase ph = sess.phase();
+        try {
+          OutPacket pkt{};
+          if (ph == Phase::Login) {
+            std::string escaped;
+            escaped.reserve(reason.size());
+            for (char ch : reason) {
+              if (ch == '"' || ch == '\\')
+                escaped.push_back('\\');
+              escaped.push_back(ch == '\n' ? ' ' : ch);
+            }
+            Writer payload;
+            payload.string("{\"text\":\"" + escaped + "\"}");
+            const int pid = data.packet("login", "clientbound", "login_disconnect");
+            pkt.bytes = frame(pid, payload.data);
+            pkt.packetId = pid;
+          } else if (ph == Phase::Configuration || ph == Phase::Play) {
+            const Bytes nbtBytes = encodeNetworkNbt(nbt::Tag::makeString(reason));
+            const int pid = data.packet(
+                ph == Phase::Configuration ? "configuration" : "play",
+                "clientbound", "disconnect");
+            pkt.bytes = framePacket(pid, nbtBytes, options.compressionThreshold);
+            pkt.packetId = pid;
+          }
+          if (!pkt.bytes.empty()) {
+            writer.submit(c.transport, std::vector<OutPacket>{std::move(pkt)});
+          }
+        } catch (...) {
+        }
+        c.transport->closing.store(true, std::memory_order_release);
+        detachConnection(c);
+      }
+    };
+    const auto kickConnection = [&](Connection &c, const std::string &reason) {
+      if (!c.session || c.detached)
+        return;
+      kickSessionImpl(*c.session, c, reason);
+    };
+    const auto setSessionPermImpl = [](auto &sess, int level) {
+      if constexpr (requires { sess.setCommandPermissionLevel(level); }) {
+        sess.setCommandPermissionLevel(level);
+      }
+    };
+    const auto applyOpLevelToConnection = [&](Connection &c, int level) {
+      if (!c.session || c.session->closed())
+        return;
+      c.effectiveOpLevel = std::clamp(level, 0, 4);
+      setSessionPermImpl(*c.session, c.effectiveOpLevel);
+      if (c.session->phase() == Phase::Play) {
+        c.session->sendEntityEvent(
+            c.session->playerId(),
+            static_cast<std::uint8_t>(24 + c.effectiveOpLevel),
+            EntityEventScope::SelfOnly);
+        c.session->sendCommands();
+        for (auto &conn : connections) {
+          if (conn.get() == &c) {
+            flushConnection(conn);
+            break;
+          }
+        }
+      }
+    };
+    const auto checkConnectionLogin = [&](Connection &c) -> bool {
+      if (c.loginChecked || !c.session || c.session->closed())
+        return !c.detached && c.session && !c.session->closed();
+      const Phase ph = c.session->phase();
+      if (c.session->username().empty())
+        return true;
+      if (options.onlineMode && ph == Phase::Login)
+        return true; // Wait until Mojang auth settles UUID.
+      c.loginChecked = true;
+      c.playerUuidStr = sessionUuidString(*c.session);
+      const int online = countPlayPlayers(&c);
+      if (auto reason = playerListStore.canPlayerLogin(
+              c.playerUuidStr, c.session->username(), c.peerIp, online)) {
+        kickConnection(c, *reason);
+        return false;
+      }
+      const int opLvl = explicitCommandPermissionLevel
+                            ? options.commandPermissionLevel
+                            : playerListStore.opLevel(c.playerUuidStr,
+                                                      c.session->username());
+      applyOpLevelToConnection(c, opLvl);
+      return true;
+    };
+    const auto loadConnectionPlayerDataOnJoin = [&](Connection &c) {
+      if (c.playerDataLoaded || !c.session || c.session->closed() ||
+          c.session->phase() != Phase::Play) {
+        return;
+      }
+      auto player = c.session->playerEntity();
+      if (!player)
+        return;
+      c.playerDataLoaded = true;
+      if (c.playerUuidStr.empty())
+        c.playerUuidStr = sessionUuidString(*c.session);
+      if (!explicitCommandPermissionLevel) {
+        c.session->sendEntityEvent(
+            c.session->playerId(),
+            static_cast<std::uint8_t>(24 + c.effectiveOpLevel),
+            EntityEventScope::SelfOnly);
+      }
+      if (!playerDataStorage)
+        return;
+      std::optional<LoadedPlayerData> loaded;
+      try {
+        loaded = playerDataStorage->load(c.playerUuidStr, *player);
+      } catch (const std::exception &err) {
+        std::cerr << "PLAYERDATA_LOAD_ERROR uuid=" << c.playerUuidStr << ": "
+                  << err.what() << std::endl;
+        return;
+      }
+      if (!loaded)
+        return;
+      c.loadedPlayerDoc = std::move(loaded->rawDocument);
+      c.respawnForced = loaded->respawnForced;
+      if (worldSet && loaded->dimension != c.session->currentDimensionId()) {
+        if (DimensionLevel *targetLevel = worldSet->find(loaded->dimension);
+            targetLevel && targetLevel->world) {
+          const auto pid = static_cast<std::uint64_t>(c.session->playerId());
+          for (const auto &lvl : worldSet->levels()) {
+            if (lvl && lvl->chunkManager)
+              (void)lvl->chunkManager->removePlayer(pid);
+          }
+          if (targetLevel->chunkManager) {
+            auto *targetMgr = targetLevel->chunkManager.get();
+            const ChunkTicketPos center{
+                static_cast<int>(std::floor(player->position.x)) >> 4,
+                static_cast<int>(std::floor(player->position.z)) >> 4};
+            (void)targetMgr->setPlayer(pid, true, center);
+            (void)targetMgr->pump();
+            c.session->setManagedResidencyProvider(
+                [targetMgr](int x, int z) {
+                  return targetMgr->isManaged({x, z});
+                },
+                [targetMgr]() { return targetMgr->managedChunks(); },
+                /*syncImmediately=*/false);
+          } else {
+            c.session->setManagedResidencyProvider({}, {},
+                                                   /*syncImmediately=*/false);
+          }
+          c.session->switchDimension(*targetLevel->world, targetLevel->stem,
+                                     player->position, player->yaw,
+                                     player->pitch, player->deltaMovement);
+        }
+      } else {
+        c.session->teleportPlayer(player->position, player->yaw, player->pitch);
+      }
+      c.session->setGameMode(loaded->gameMode);
+      const auto restoredInv = player->inventory;
+      const int restoredSel = player->selectedSlot;
+      for (int slot = 0; slot < static_cast<int>(restoredInv.size()); ++slot)
+        player->setInventoryItem(slot, restoredInv[static_cast<std::size_t>(slot)]);
+      player->setSelectedSlot(restoredSel);
+      c.session->sendSetHealth();
+      if (player->onExperienceChanged)
+        player->onExperienceChanged();
+      if (player->onMobEffectAdded) {
+        for (const auto &[_, eff] : player->activeEffects())
+          player->onMobEffectAdded(eff);
+      }
+    };
+    const auto saveAllWorldAndPlayerData = [&](bool flush) {
+      for (auto &c : connections) {
+        if (c && isConnectionActive(*c))
+          saveConnectionPlayerData(*c);
+      }
+      if (worldSet) {
+        if (flush) {
+          for (const auto &level : worldSet->levels()) {
+            if (level && level->chunkManager) {
+              const bool prevOnlyOnUnload = level->chunkManager->saveOnlyOnUnload();
+              level->chunkManager->setSaveOnlyOnUnload(false);
+              (void)level->chunkManager->pump();
+              level->chunkManager->setSaveOnlyOnUnload(prevOnlyOnUnload);
+            }
+          }
+        }
+        worldSet->saveMetadataAndTickets();
+        if (gameRulesDirty && !ticketedWorldPath.empty()) {
+          saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
+          gameRulesDirty = false;
+        }
+      }
+    };
+    const auto enforceWhitelistOnline = [&]() {
+      if (!playerListStore.whitelistEnabled() ||
+          !playerListStore.enforceWhitelist()) {
+        return;
+      }
+      for (auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed())
+          continue;
+        if (c->session->phase() != Phase::Play)
+          continue;
+        const std::string uuid = c->playerUuidStr.empty()
+                                     ? sessionUuidString(*c->session)
+                                     : c->playerUuidStr;
+        if (!playerListStore.isOp(uuid, c->session->username()) &&
+            !playerListStore.isWhitelisted(uuid, c->session->username())) {
+          kickConnection(*c, "You are not white-listed on this server!");
+        }
+      }
+    };
+    const auto findOnlineByName = [&](std::string_view name)
+        -> std::vector<std::shared_ptr<Connection>> {
+      std::vector<std::shared_ptr<Connection>> matched;
+      for (auto &c : connections) {
+        if (c && isConnectionActive(*c) && !c->session->closed() &&
+            !c->session->username().empty() &&
+            c->session->username() == name) {
+          matched.push_back(c);
+        }
+      }
+      return matched;
+    };
+    const auto resolveUuidForName = [&](std::string_view name) -> std::string {
+      for (const auto &c : connections) {
+        if (c && isConnectionActive(*c) && c->session->username() == name)
+          return c->playerUuidStr.empty() ? sessionUuidString(*c->session)
+                                          : c->playerUuidStr;
+      }
+      return PlayerListStore::offlineUuidString(name);
+    };
+
+    // Dedicated Server Admin Commands:
+    // /op, /deop, /whitelist, /ban, /ban-ip, /banlist, /pardon, /pardon-ip,
+    // /kick, /save-all, /save-off, /save-on, /stop
+    {
+      using command::argument;
+      using command::CommandContext;
+      using command::Context;
+      using command::literal;
+      using command::Source;
+      using CmdNode = command::Node;
+      commands.registerCommand(
+          literal("op")
+              .requiresPermission(3)
+              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
+                        .executes([&](const Context &, Source &src,
+                                      const CommandContext &cc) -> int {
+                          const std::string name = cc.getString("targets");
+                          const std::string uuid = resolveUuidForName(name);
+                          if (!playerListStore.addOp(uuid, name)) {
+                            src.failure("commands.op.failed");
+                            return 0;
+                          }
+                          const int lvl = playerListStore.opLevel(uuid, name);
+                          for (auto &c : findOnlineByName(name))
+                            applyOpLevelToConnection(*c, lvl);
+                          src.success("commands.op.success", {name}, true);
+                          return 1;
+                        })));
+      commands.registerCommand(
+          literal("deop")
+              .requiresPermission(3)
+              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
+                        .executes([&](const Context &, Source &src,
+                                      const CommandContext &cc) -> int {
+                          const std::string name = cc.getString("targets");
+                          if (!playerListStore.removeOp(name)) {
+                            src.failure("commands.deop.failed");
+                            return 0;
+                          }
+                          for (auto &c : findOnlineByName(name))
+                            applyOpLevelToConnection(*c, 0);
+                          src.success("commands.deop.success", {name}, true);
+                          return 1;
+                        })));
+      commands.registerCommand(
+          literal("whitelist")
+              .requiresPermission(3)
+              .then(literal("on").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    if (playerListStore.whitelistEnabled()) {
+                      src.failure("commands.whitelist.alreadyOn");
+                      return 0;
+                    }
+                    playerListStore.setWhitelistEnabled(true);
+                    enforceWhitelistOnline();
+                    src.success("commands.whitelist.enabled", {}, true);
+                    return 1;
+                  }))
+              .then(literal("off").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    if (!playerListStore.whitelistEnabled()) {
+                      src.failure("commands.whitelist.alreadyOff");
+                      return 0;
+                    }
+                    playerListStore.setWhitelistEnabled(false);
+                    src.success("commands.whitelist.disabled", {}, true);
+                    return 1;
+                  }))
+              .then(literal("list").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    const auto &wl = playerListStore.whitelist();
+                    if (wl.empty()) {
+                      src.success("commands.whitelist.none");
+                      return 0;
+                    }
+                    std::string joined;
+                    for (std::size_t i = 0; i < wl.size(); ++i) {
+                      if (i > 0)
+                        joined += ", ";
+                      joined += wl[i].name;
+                    }
+                    src.success("commands.whitelist.list",
+                                {std::to_string(wl.size()),
+                                 std::to_string(wl.size()), joined});
+                    return static_cast<int>(wl.size());
+                  }))
+              .then(literal("reload").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    playerListStore.loadWhitelist(false);
+                    enforceWhitelistOnline();
+                    src.success("commands.whitelist.reloaded", {}, true);
+                    return 1;
+                  }))
+              .then(literal("add").then(
+                  argument("targets", CmdNode::ArgumentKind::StringWord)
+                      .executes([&](const Context &, Source &src,
+                                    const CommandContext &cc) -> int {
+                        const std::string name = cc.getString("targets");
+                        const std::string uuid = resolveUuidForName(name);
+                        if (!playerListStore.addWhitelist(uuid, name)) {
+                          src.failure("commands.whitelist.add.failed");
+                          return 0;
+                        }
+                        src.success("commands.whitelist.add.success", {name},
+                                    true);
+                        return 1;
+                      })))
+              .then(literal("remove").then(
+                  argument("targets", CmdNode::ArgumentKind::StringWord)
+                      .executes([&](const Context &, Source &src,
+                                    const CommandContext &cc) -> int {
+                        const std::string name = cc.getString("targets");
+                        if (!playerListStore.removeWhitelist(name)) {
+                          src.failure("commands.whitelist.remove.failed");
+                          return 0;
+                        }
+                        enforceWhitelistOnline();
+                        src.success("commands.whitelist.remove.success", {name},
+                                    true);
+                        return 1;
+                      }))));
+      auto executeBan = [&](Source &src, const std::string &target,
+                            std::optional<std::string> reason) -> int {
+        const std::string uuid = resolveUuidForName(target);
+        const std::string senderName =
+            src.name.empty() ? std::string("Server") : src.name;
+        if (!playerListStore.banPlayer(uuid, target, reason, senderName)) {
+          src.failure("commands.ban.failed");
+          return 0;
+        }
+        const std::string reasonStr =
+            reason.value_or("Banned by an operator.");
+        for (auto &c : findOnlineByName(target))
+          kickConnection(*c, "You are banned from this server.\nReason: " +
+                                 reasonStr);
+        src.success("commands.ban.success", {target, reasonStr}, true);
+        return 1;
+      };
+      commands.registerCommand(
+          literal("ban")
+              .requiresPermission(3)
+              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
+                        .executes([executeBan](const Context &, Source &src,
+                                               const CommandContext &cc) {
+                          return executeBan(src, cc.getString("targets"),
+                                            std::nullopt);
+                        })
+                        .then(argument("reason",
+                                       CmdNode::ArgumentKind::StringGreedy)
+                                  .executes([executeBan](
+                                                const Context &, Source &src,
+                                                const CommandContext &cc) {
+                                    return executeBan(src,
+                                                      cc.getString("targets"),
+                                                      cc.getString("reason"));
+                                  }))));
+      auto executeBanIp = [&](Source &src, const std::string &target,
+                              std::optional<std::string> reason) -> int {
+        std::string ip = PlayerListStore::normalizeIpAddress(target);
+        const bool looksLikeIp =
+            (ip.find('.') != std::string::npos ||
+             ip.find(':') != std::string::npos);
+        if (!looksLikeIp) {
+          auto matches = findOnlineByName(target);
+          if (matches.empty() || matches.front()->peerIp.empty()) {
+            src.failure("commands.banip.invalid");
+            return 0;
+          }
+          ip = matches.front()->peerIp;
+        }
+        const std::string senderName =
+            src.name.empty() ? std::string("Server") : src.name;
+        if (!playerListStore.banIp(ip, reason, senderName)) {
+          src.failure("commands.banip.failed");
+          return 0;
+        }
+        const std::string reasonStr =
+            reason.value_or("Banned by an operator.");
+        for (auto &c : connections) {
+          if (c && isConnectionActive(*c) && !c->session->closed() &&
+              c->peerIp == ip) {
+            kickConnection(*c,
+                           "Your IP address is banned from this server.\nReason: " +
+                               reasonStr);
+          }
+        }
+        src.success("commands.banip.success", {ip, reasonStr}, true);
+        return 1;
+      };
+      commands.registerCommand(
+          literal("ban-ip")
+              .requiresPermission(3)
+              .then(argument("target", CmdNode::ArgumentKind::StringWord)
+                        .executes([executeBanIp](const Context &, Source &src,
+                                                 const CommandContext &cc) {
+                          return executeBanIp(src, cc.getString("target"),
+                                              std::nullopt);
+                        })
+                        .then(argument("reason",
+                                       CmdNode::ArgumentKind::StringGreedy)
+                                  .executes([executeBanIp](
+                                                const Context &, Source &src,
+                                                const CommandContext &cc) {
+                                    return executeBanIp(src,
+                                                        cc.getString("target"),
+                                                        cc.getString("reason"));
+                                  }))));
+      auto listBans = [&](Source &src, bool showPlayers, bool showIps) -> int {
+        int total = 0;
+        if (showPlayers)
+          total += static_cast<int>(playerListStore.bannedPlayers().size());
+        if (showIps)
+          total += static_cast<int>(playerListStore.bannedIps().size());
+        if (total == 0) {
+          src.success("commands.banlist.none");
+          return 0;
+        }
+        src.success("commands.banlist.list", {std::to_string(total)});
+        return total;
+      };
+      commands.registerCommand(
+          literal("banlist")
+              .requiresPermission(3)
+              .executes([listBans](const Context &, Source &src,
+                                   const CommandContext &) {
+                return listBans(src, true, true);
+              })
+              .then(literal("ips").executes(
+                  [listBans](const Context &, Source &src,
+                             const CommandContext &) {
+                    return listBans(src, false, true);
+                  }))
+              .then(literal("players").executes(
+                  [listBans](const Context &, Source &src,
+                             const CommandContext &) {
+                    return listBans(src, true, false);
+                  })));
+      commands.registerCommand(
+          literal("pardon")
+              .requiresPermission(3)
+              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
+                        .executes([&](const Context &, Source &src,
+                                      const CommandContext &cc) -> int {
+                          const std::string target = cc.getString("targets");
+                          if (!playerListStore.pardonPlayer(target)) {
+                            src.failure("commands.pardon.failed");
+                            return 0;
+                          }
+                          src.success("commands.pardon.success", {target}, true);
+                          return 1;
+                        })));
+      commands.registerCommand(
+          literal("pardon-ip")
+              .requiresPermission(3)
+              .then(argument("target", CmdNode::ArgumentKind::StringWord)
+                        .executes([&](const Context &, Source &src,
+                                      const CommandContext &cc) -> int {
+                          const std::string ip =
+                              PlayerListStore::normalizeIpAddress(
+                                  cc.getString("target"));
+                          if (ip.empty()) {
+                            src.failure("commands.pardonip.invalid");
+                            return 0;
+                          }
+                          if (!playerListStore.pardonIp(ip)) {
+                            src.failure("commands.pardonip.failed");
+                            return 0;
+                          }
+                          src.success("commands.pardonip.success", {ip}, true);
+                          return 1;
+                        })));
+      auto executeKick = [&](Source &src, const std::string &target,
+                             std::string reason) -> int {
+        auto matches = findOnlineByName(target);
+        if (matches.empty()) {
+          src.failure("commands.kick.player.notFound");
+          return 0;
+        }
+        for (auto &c : matches) {
+          kickConnection(*c, reason);
+          src.success("commands.kick.success", {target, reason}, true);
+        }
+        return static_cast<int>(matches.size());
+      };
+      commands.registerCommand(
+          literal("kick")
+              .requiresPermission(3)
+              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
+                        .executes([executeKick](const Context &, Source &src,
+                                                const CommandContext &cc) {
+                          return executeKick(src, cc.getString("targets"),
+                                             "Kicked by an operator.");
+                        })
+                        .then(argument("reason",
+                                       CmdNode::ArgumentKind::StringGreedy)
+                                  .executes([executeKick](
+                                                const Context &, Source &src,
+                                                const CommandContext &cc) {
+                                    return executeKick(src,
+                                                       cc.getString("targets"),
+                                                       cc.getString("reason"));
+                                  }))));
+      commands.registerCommand(
+          literal("save-all")
+              .requiresPermission(4)
+              .executes([&](const Context &, Source &src,
+                            const CommandContext &) -> int {
+                src.success("commands.save.saving");
+                saveAllWorldAndPlayerData(false);
+                src.success("commands.save.success", {}, true);
+                return 1;
+              })
+              .then(literal("flush").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    src.success("commands.save.saving");
+                    saveAllWorldAndPlayerData(true);
+                    src.success("commands.save.success", {}, true);
+                    return 1;
+                  })));
+      commands.registerCommand(
+          literal("save-off")
+              .requiresPermission(4)
+              .executes([&](const Context &, Source &src,
+                            const CommandContext &) -> int {
+                if (!autosaveEnabled) {
+                  src.failure("commands.save.alreadyOff");
+                  return 0;
+                }
+                autosaveEnabled = false;
+                if (worldSet) {
+                  for (const auto &level : worldSet->levels()) {
+                    if (level && level->chunkManager)
+                      level->chunkManager->setSaveOnlyOnUnload(true);
+                  }
+                }
+                src.success("commands.save.disabled", {}, true);
+                return 1;
+              }));
+      commands.registerCommand(
+          literal("save-on")
+              .requiresPermission(4)
+              .executes([&](const Context &, Source &src,
+                            const CommandContext &) -> int {
+                if (autosaveEnabled) {
+                  src.failure("commands.save.alreadyOn");
+                  return 0;
+                }
+                autosaveEnabled = true;
+                if (worldSet) {
+                  for (const auto &level : worldSet->levels()) {
+                    if (level && level->chunkManager)
+                      level->chunkManager->setSaveOnlyOnUnload(saveOnlyOnUnload);
+                  }
+                }
+                src.success("commands.save.enabled", {}, true);
+                return 1;
+              }));
+      commands.registerCommand(
+          literal("stop")
+              .requiresPermission(4)
+              .executes([&](const Context &, Source &src,
+                            const CommandContext &) -> int {
+                src.success("commands.stop.stopping", {}, true);
+                stopRequested = 1;
+                return 1;
+              }));
     }
     std::array<std::int64_t, 100> tickTimes{};
     std::int64_t aggregatedTickNanos = 0;
@@ -2572,10 +3393,64 @@ int runServer(int argc, char **argv) {
       }
       if (pollResult > 0 && (pollFds[0].revents & POLLIN) != 0) {
         Socket socket(accept(listener.get(), nullptr, nullptr));
-        if (socket.get() != invalidSocket && connections.size() < 8) {
+        const std::size_t acceptLimit =
+            static_cast<std::size_t>(std::max(maxPlayers + 8, 64));
+        if (socket.get() != invalidSocket && connections.size() < acceptLimit) {
           nonblocking(socket.get());
           setTcpNoDelay(socket.get());
           auto sessionOptions = options;
+          auto configureExtendedOptions = [&](auto &opts) {
+            if constexpr (requires { opts.maxPlayers; })
+              opts.maxPlayers = maxPlayers;
+            if constexpr (requires { opts.motd; })
+              opts.motd = motd;
+            if constexpr (requires { opts.onlineCount; }) {
+              opts.onlineCount = [&]() -> int { return countPlayPlayers(); };
+            }
+            if constexpr (requires { opts.peerSessions; }) {
+              opts.peerSessions = [&]() -> std::vector<Session *> {
+                std::vector<Session *> peers;
+                peers.reserve(connections.size());
+                for (const auto &conn : connections) {
+                  if (conn && isConnectionActive(*conn) &&
+                      !conn->session->closed() &&
+                      conn->session->phase() == Phase::Play) {
+                    peers.push_back(conn->session.get());
+                  }
+                }
+                return peers;
+              };
+            }
+            if constexpr (requires { opts.onBeforeLoginComplete; }) {
+              opts.onBeforeLoginComplete = [&](Session &s) -> bool {
+                for (const auto &conn : connections) {
+                  if (conn && conn->session.get() == &s)
+                    return checkConnectionLogin(*conn);
+                }
+                return true;
+              };
+            }
+            if constexpr (requires { opts.onCheckDuplicateUuid; }) {
+              opts.onCheckDuplicateUuid = [&](const Uuid &u, Session *self) -> bool {
+                const std::string targetUuid = PlayerListStore::formatUuid(u);
+                for (auto &conn : connections) {
+                  if (!conn || !isConnectionActive(*conn) ||
+                      conn->session.get() == self || conn->session->closed()) {
+                    continue;
+                  }
+                  const std::string existingUuid =
+                      conn->playerUuidStr.empty()
+                          ? sessionUuidString(*conn->session)
+                          : conn->playerUuidStr;
+                  if (existingUuid == targetUuid) {
+                    kickConnection(*conn, "You logged in from another location");
+                  }
+                }
+                return true;
+              };
+            }
+          };
+          configureExtendedOptions(sessionOptions);
           if (worldSet) {
             int allocId = 1;
             for (const auto &level : worldSet->levels())
@@ -2674,8 +3549,13 @@ int runServer(int argc, char **argv) {
           }
         }
       }
-      for (auto &c : connections)
+      for (auto &c : connections) {
+        if (c && isConnectionActive(*c)) {
+          if (checkConnectionLogin(*c))
+            loadConnectionPlayerDataOnJoin(*c);
+        }
         flushConnection(c);
+      }
       for (const auto &connection : connections) {
         if (!connection->session)
           continue;
@@ -2770,8 +3650,13 @@ int runServer(int argc, char **argv) {
         for (auto &c : connections)
           if (isConnectionActive(*c)) {
             c->session->tick();
+            if (checkConnectionLogin(*c))
+              loadConnectionPlayerDataOnJoin(*c);
             flushIfBurst(c);
           }
+        if (autosaveEnabled && ticks > 0 && (ticks % 6000) == 0) {
+          saveAllWorldAndPlayerData(false);
+        }
         if (tickRate.runsNormally()) {
           if (worldSet) {
             for (const auto &level : worldSet->levels())
@@ -2998,6 +3883,7 @@ int runServer(int argc, char **argv) {
         }
         ticketsChanged = ticketsChanged || levelChanged;
       }
+      worldSet->saveMetadataAndTickets();
       std::cout << "TICKETED_METADATA_SAVED metadata="
                 << (metadataSaved ? 1 : 0)
                 << " tickets=" << (ticketsChanged ? 1 : 0)

@@ -679,7 +679,51 @@ void World::tick(bool runsNormally) {
   // ServerLevel.tick: entities (filtered by !isEntityFrozen when frozen), then
   // block entities (only when runsNormally).
   playerGrid_.refreshAll();
+  phmap::flat_hash_set<int> withinBorderBefore;
+  if (runsNormally && worldBorder_) {
+    withinBorderBefore.reserve(entities.size());
+    for (const auto &e : entities) {
+      if (e && !e->isRemoved() && worldBorder_->isWithinBounds(e->position))
+        withinBorderBefore.insert(e->id);
+    }
+  }
   tickEntities();
+  if (runsNormally && worldBorder_) {
+    const std::vector<std::shared_ptr<Entity>> borderSnapshot = entities;
+    for (const auto &e : borderSnapshot) {
+      if (!e || e->isRemoved())
+        continue;
+      if (withinBorderBefore.contains(e->id) &&
+          !worldBorder_->isWithinBounds(e->position)) {
+        e->setPos(worldBorder_->clampVec3ToBound(e->position));
+        e->setOldPosAndRot();
+        if (entityManager_)
+          entityManager_->updateEntity(*e);
+      }
+      if (!e->isLiving() || !e->isAlive())
+        continue;
+      auto *living = static_cast<LivingEntity *>(e.get());
+      if (auto *sp = dynamic_cast<ServerPlayer *>(living);
+          sp && (sp->creative || sp->isSpectator())) {
+        continue;
+      }
+      if (!worldBorder_->isWithinBounds(living->boundingBox())) {
+        const double dist =
+            worldBorder_->getDistanceToBorder(living->position) +
+            worldBorder_->safeZone();
+        if (dist < 0.0) {
+          const double dpb = worldBorder_->damagePerBlock();
+          if (dpb > 0.0) {
+            const float dmg = static_cast<float>(
+                std::max(1, static_cast<int>(std::floor(-dist * dpb))));
+            living->hurtServer(*this,
+                               DamageSource::fromKind(DamageKind::OutOfBorder),
+                               dmg);
+          }
+        }
+      }
+    }
+  }
   if (runsNormally) {
     if (traceUpdates)
       log.push_back({"block_entities", {}, ""});

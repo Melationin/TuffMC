@@ -2,10 +2,12 @@
 /// @file map_data.hpp
 /// @brief 地图物品持久化数据（对齐 26.1 `MapItemSavedData` 与 `MapColor` 采样映射）。
 
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/level/engine_types.hpp"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,7 +49,29 @@ struct MapItemSavedData {
 
   MapItemSavedData scaled() const;
   MapItemSavedData lockedCopy() const;
+
+  // SavedData NBT 编解码与单文件持久化（`data/minecraft/maps/map_<id>.dat`）
+  nbt::Tag saveNbt() const;
+  static MapItemSavedData loadNbt(const nbt::Tag &tag);
+  nbt::RootTag saveDocument() const;
+  static MapItemSavedData loadDocument(const nbt::RootTag &root);
+  static bool loadFile(const std::filesystem::path &path,
+                       MapItemSavedData &out);
+  void saveFile(const std::filesystem::path &path) const;
 };
+
+/// 26.1 `MapIndex`（`data/minecraft/maps/last_id.dat`）与 `map_<id>.dat` 路径及读写辅助函数。
+std::filesystem::path mapIndexPath(const std::filesystem::path &worldDir);
+std::filesystem::path mapDataPath(const std::filesystem::path &worldDir,
+                                  int mapId);
+std::optional<int> loadMapIndexFile(const std::filesystem::path &path);
+void saveMapIndexFile(const std::filesystem::path &path, int lastMapId);
+
+/// 从 `<worldDir>/data/minecraft/maps/` 加载 `last_id.dat` 及全部 `map_<id>.dat` 到 `world`。
+int loadWorldMaps(World &world, const std::filesystem::path &worldDir);
+
+/// 将 `world` 中全部地图数据写入 `<worldDir>/data/minecraft/maps/map_<id>.dat` 并更新 `last_id.dat`。
+int saveWorldMaps(const World &world, const std::filesystem::path &worldDir);
 
 /// 将方块状态映射到 26.1 `MapColor` 基础色号（0..61）。
 std::uint8_t blockMapColorId(const BlockState &state);

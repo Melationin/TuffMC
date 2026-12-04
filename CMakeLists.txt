@@ -234,6 +234,7 @@ add_library(tuff_core
   src/core/shapes.cpp
   src/core/nbt.cpp
   src/world/level/saved_data.cpp
+  src/world/level/player_data_storage.cpp
   src/world/chunk/data_fixer.cpp
   src/world/chunk/atomic_journal.cpp
   src/world/chunk/storage.cpp
@@ -280,6 +281,7 @@ add_library(tuff_core
   src/world/loot/loot_table.cpp
   src/world/loot/loot_table_registry.cpp
   src/world/chunk/litematic.cpp
+  src/world/scores/boss_bar.cpp
   src/world/scores/scoreboard.cpp
   src/commands/string_reader.cpp
   src/commands/command_arguments.cpp
@@ -394,7 +396,10 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/structure_block_packet.cpp
     src/network/test_block_packets.cpp
     src/network/jigsaw_packet.cpp
-    src/network/session_tracking.cpp)
+    src/network/protocol_sync.cpp
+    src/network/session_tracking.cpp
+    src/network/server_properties.cpp
+    src/network/player_list_store.cpp)
   target_include_directories(tuff_protocol PRIVATE src)
   target_link_libraries(tuff_protocol PUBLIC tuff_core)
   if(MSVC)
@@ -434,6 +439,51 @@ if(TUFF_BUILD_VANILLA_SERVER)
       endif()
       add_test(NAME batch1_gameplay_fixes COMMAND batch1_gameplay_fixes_test
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch4_net_chat_auth_test.cpp")
+      add_executable(batch4_net_chat_auth_test tests/batch4_net_chat_auth_test.cpp)
+      target_link_libraries(batch4_net_chat_auth_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch4_net_chat_auth_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch4_net_chat_auth_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch4_net_chat_auth COMMAND batch4_net_chat_auth_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch4_server_persist_test.cpp")
+      add_executable(batch4_server_persist_test tests/batch4_server_persist_test.cpp)
+      target_link_libraries(batch4_server_persist_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch4_server_persist_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch4_server_persist_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch4_server_persist COMMAND batch4_server_persist_test
+        "${CMAKE_CURRENT_BINARY_DIR}/batch4-server-persist-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch4_item_wire_components_test.cpp")
+      add_executable(batch4_item_wire_components_test tests/batch4_item_wire_components_test.cpp)
+      target_link_libraries(batch4_item_wire_components_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch4_item_wire_components_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch4_item_wire_components_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch4_item_wire_components COMMAND batch4_item_wire_components_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch4_client_sync_packets_test.cpp")
+      add_executable(batch4_client_sync_packets_test tests/batch4_client_sync_packets_test.cpp)
+      target_link_libraries(batch4_client_sync_packets_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch4_client_sync_packets_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch4_client_sync_packets_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch4_client_sync_packets COMMAND batch4_client_sync_packets_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
+        "${CMAKE_CURRENT_BINARY_DIR}/batch4-client-sync-scratch")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/todo_net_world_spawn_tests.cpp")
       add_executable(todo_net_world_spawn_tests tests/todo_net_world_spawn_tests.cpp)

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1350,6 +1352,33 @@ defaultMojangHasJoinedVerifier(std::string_view username,
     return std::nullopt;
 #endif
   return parseMojangHasJoinedJson(body);
+}
+
+AsyncAuthRequest startAsyncAuthVerification(AuthVerifierFn verifier,
+                                            std::string username,
+                                            std::string serverHash) {
+  std::promise<std::optional<AuthProfile>> promise;
+  std::shared_future<std::optional<AuthProfile>> future =
+      promise.get_future().share();
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
+  if (!verifier) {
+    verifier = AuthVerifierFn(&defaultMojangHasJoinedVerifier);
+  }
+  std::thread([promise = std::move(promise), verifier = std::move(verifier),
+               username = std::move(username),
+               serverHash = std::move(serverHash),
+               cancelled]() mutable {
+    std::optional<AuthProfile> result;
+    if (!cancelled->load(std::memory_order_acquire)) {
+      try {
+        result = verifier(username, serverHash);
+      } catch (...) {
+        result = std::nullopt;
+      }
+    }
+    promise.set_value(std::move(result));
+  }).detach();
+  return AsyncAuthRequest{std::move(future), std::move(cancelled)};
 }
 
 } // namespace tuff::net::crypto

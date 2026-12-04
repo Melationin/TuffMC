@@ -1,19 +1,25 @@
 #include "tuff/world/level/server_worlds.hpp"
 
 #include "tuff/core/hash.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
+#include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/raid.hpp"
+#include "tuff/world/level/saved_data.hpp"
+#include "tuff/world/level/spawning/custom_spawners.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 
 namespace tuff {
@@ -281,6 +287,13 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
         level->world->worldBorder().loadNbt(*set.metadata_.worldBorder);
       }
       (void)level->world->raids().loadFile(dimDataDir / "raids.dat");
+      if (stem.type.customSpawnersEnabled) {
+        if (!level->world->customSpawners().wanderingTrader.loadFile(
+                worldgen::WanderingTraderSpawner::savedDataPath(worldDir))) {
+          (void)level->world->customSpawners().wanderingTrader.loadFile(
+              dimDataDir / "wandering_trader.dat");
+        }
+      }
     }
     if (stem.type.hasEnderDragonFight) {
       EndDragonFight &fight = level->world->ensureDragonFight();
@@ -349,6 +362,11 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     }
     set.bindNightSkippedObserver(*level->world);
     set.levels_.push_back(std::move(level));
+  }
+  if (DimensionLevel *ow = set.overworld(); ow && ow->world) {
+    (void)ow->world->scoreboard().loadFile(Scoreboard::savedDataPath(worldDir));
+    (void)loadCommandStorage(*ow->world, worldDir);
+    (void)loadWorldMaps(*ow->world, worldDir);
   }
   set.syncSkyDarken();
   return set;
@@ -515,9 +533,19 @@ void ServerWorldSet::saveMetadataAndTickets() {
     (void)level->world->worldBorder().saveIfDirty(dimDataDir /
                                                   "world_border.dat");
     (void)level->world->raids().saveIfDirty(dimDataDir / "raids.dat");
+    if (level->stem.type.customSpawnersEnabled) {
+      (void)level->world->customSpawners().wanderingTrader.saveIfDirty(
+          worldgen::WanderingTraderSpawner::savedDataPath(worldDir_));
+    }
   }
-  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
+  if (DimensionLevel *ow = overworld(); ow && ow->world) {
     setWorldMetadataWorldBorder(metadata_, ow->world->worldBorder());
+    Scoreboard &sb = ow->world->scoreboard();
+    if (sb.hasUnsavedDiffAgainstDocument())
+      sb.setDirty();
+    (void)sb.saveIfDirty(Scoreboard::savedDataPath(worldDir_));
+    (void)saveCommandStorage(*ow->world, worldDir_);
+    (void)saveWorldMaps(*ow->world, worldDir_);
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);
@@ -547,6 +575,129 @@ void ServerWorldSet::flushAndSaveOnShutdown() {
     }
   }
   saveMetadataAndTickets();
+}
+
+namespace {
+
+std::pair<std::string, std::string> splitStorageKey(std::string_view key) {
+  const std::size_t colon = key.find(':');
+  if (colon == std::string_view::npos)
+    return {"minecraft", std::string(key)};
+  std::string ns = colon == 0 ? std::string("minecraft")
+                              : std::string(key.substr(0, colon));
+  return {std::move(ns), std::string(key.substr(colon + 1))};
+}
+
+void readCommandStorageNamespaceFile(World &world,
+                                     const std::filesystem::path &path,
+                                     std::string_view ns) {
+  const auto root = saved_data::readGzipNbt(path);
+  if (!root || !root->value.isCompound())
+    return;
+  const nbt::Tag *dvTag = root->value.get("DataVersion");
+  const std::int64_t dv =
+      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
+  if (dv > kCurrentDataVersion) {
+    throw nbt::Error("unsupported future command_storage DataVersion: " +
+                     std::to_string(dv));
+  }
+  const nbt::Tag *data = root->value.get("data");
+  const nbt::Tag &src = (data && data->isCompound()) ? *data : root->value;
+  const nbt::Tag *contents = src.get("contents");
+  if (!contents || !contents->isCompound())
+    return;
+  for (const auto &[pathKey, val] : contents->asCompound()) {
+    if (val.isCompound()) {
+      world.commandStorage[std::string(ns) + ":" + pathKey] = val;
+    }
+  }
+}
+
+} // namespace
+
+std::filesystem::path commandStoragePath(const std::filesystem::path &worldDir,
+                                         std::string_view ns) {
+  return worldDir / "data" /
+         (ns.empty() ? std::string("minecraft") : std::string(ns)) /
+         "command_storage.dat";
+}
+
+int loadCommandStorage(World &world, const std::filesystem::path &worldDir) {
+  if (worldDir.empty())
+    return 0;
+  const auto dataDir = worldDir / "data";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dataDir, ec) || ec)
+    return 0;
+  const std::size_t before = world.commandStorage.size();
+  for (const auto &entry : std::filesystem::directory_iterator(dataDir, ec)) {
+    if (ec)
+      break;
+    if (entry.is_directory(ec)) {
+      const std::string ns = entry.path().filename().string();
+      const auto file = entry.path() / "command_storage.dat";
+      if (std::filesystem::exists(file, ec) && !ec)
+        readCommandStorageNamespaceFile(world, file, ns);
+    } else if (entry.is_regular_file(ec)) {
+      const std::string fname = entry.path().filename().string();
+      constexpr std::string_view kPrefix = "command_storage_";
+      if (fname.starts_with(kPrefix) && fname.ends_with(".dat") &&
+          fname.size() > kPrefix.size() + 4) {
+        const std::string ns =
+            fname.substr(kPrefix.size(), fname.size() - kPrefix.size() - 4);
+        const auto modernFile = commandStoragePath(worldDir, ns);
+        if (!std::filesystem::exists(modernFile, ec))
+          readCommandStorageNamespaceFile(world, entry.path(), ns);
+      }
+    }
+  }
+  return static_cast<int>(world.commandStorage.size() - before);
+}
+
+int saveCommandStorage(const World &world,
+                       const std::filesystem::path &worldDir) {
+  if (worldDir.empty())
+    return 0;
+  std::map<std::string, nbt::Tag, std::less<>> byNs;
+  for (const auto &[fullId, val] : world.commandStorage) {
+    if (!val.isCompound() || val.asCompound().empty())
+      continue;
+    auto [ns, path] = splitStorageKey(fullId);
+    auto it = byNs.find(ns);
+    if (it == byNs.end())
+      it = byNs.emplace(std::move(ns), nbt::Tag::makeCompound()).first;
+    it->second.put(std::move(path), val);
+  }
+  // Also clear any previously saved namespace file whose entries were all removed.
+  const auto dataDir = worldDir / "data";
+  std::error_code ec;
+  if (std::filesystem::is_directory(dataDir, ec) && !ec) {
+    for (const auto &entry : std::filesystem::directory_iterator(dataDir, ec)) {
+      if (ec)
+        break;
+      if (!entry.is_directory(ec))
+        continue;
+      const auto file = entry.path() / "command_storage.dat";
+      if (std::filesystem::exists(file, ec) && !ec) {
+        const std::string ns = entry.path().filename().string();
+        if (byNs.find(ns) == byNs.end())
+          byNs.emplace(ns, nbt::Tag::makeCompound());
+      }
+    }
+  }
+  int saved = 0;
+  for (auto &[ns, contents] : byNs) {
+    nbt::RootTag doc;
+    doc.name.clear();
+    doc.value = nbt::Tag::makeCompound();
+    doc.value.put("DataVersion", nbt::Tag::makeInt(kCurrentDataVersion));
+    nbt::Tag data = nbt::Tag::makeCompound();
+    data.put("contents", std::move(contents));
+    doc.value.put("data", std::move(data));
+    saved_data::writeGzipNbtAtomic(commandStoragePath(worldDir, ns), doc, false);
+    ++saved;
+  }
+  return saved;
 }
 
 } // namespace tuff

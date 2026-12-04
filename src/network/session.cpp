@@ -1,4 +1,5 @@
 #include "network/session_internal.hpp"
+#include "tuff/network/protocol_sync.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -13,11 +14,13 @@
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/map_data.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numbers>
 #include "tuff/world/level/world_observers.hpp"
 
@@ -44,6 +47,173 @@ bool isEntityCollidingWithAnythingNew(World &world, const Entity &entity,
     }
   }
   return false;
+}
+
+std::string jsonEscape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 8);
+  for (unsigned char c : text) {
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c < 0x20) {
+        char buf[7];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+        out += buf;
+      } else {
+        out.push_back(static_cast<char>(c));
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+std::mutex &peerRegistryMutex() {
+  static std::mutex m;
+  return m;
+}
+
+phmap::flat_hash_map<World *, std::vector<Session *>> &peerRegistryMap() {
+  static phmap::flat_hash_map<World *, std::vector<Session *>> map;
+  return map;
+}
+
+std::string entityDisplayNameForDeath(const Entity &e) {
+  if (const auto *sp = dynamic_cast<const ServerPlayer *>(&e))
+    return sp->username;
+  if (const auto &cn = e.customName(); cn && !cn->empty())
+    return *cn;
+  return std::string(e.typeName());
+}
+
+std::string damageKindMsgId(const DamageSource &source,
+                            const ServerPlayer &victim,
+                            const World &world) {
+  switch (source.kind) {
+  case DamageKind::Fire:
+    return "inFire";
+  case DamageKind::Lava:
+    return "lava";
+  case DamageKind::HotFloor:
+    return "hotFloor";
+  case DamageKind::Explosion:
+    return (source.causingEntity && source.causingEntity->isPlayer())
+               ? "explosion.player"
+               : "explosion";
+  case DamageKind::FallingBlock:
+    return "fallingBlock";
+  case DamageKind::Anvil:
+    return "anvil";
+  case DamageKind::FallingStalactite:
+    return "fallingStalactite";
+  case DamageKind::Projectile:
+    if (source.directEntity) {
+      const std::string_view tid = source.directEntity->typeName();
+      if (tid == "minecraft:arrow" || tid == "minecraft:spectral_arrow")
+        return "arrow";
+      if (tid == "minecraft:trident")
+        return "trident";
+      if (tid == "minecraft:fireball" || tid == "minecraft:small_fireball")
+        return "fireball";
+      if (tid == "minecraft:wither_skull")
+        return "witherSkull";
+      if (tid == "minecraft:firework_rocket")
+        return "fireworks";
+      return "thrown";
+    }
+    return "thrown";
+  case DamageKind::Magic:
+    return (source.causingEntity != source.directEntity) ? "indirectMagic"
+                                                         : "magic";
+  case DamageKind::Fall:
+  case DamageKind::EnderPearl:
+    return "fall";
+  case DamageKind::Attack:
+    if (source.causingEntity)
+      return source.causingEntity->isPlayer() ? "player" : "mob";
+    return "generic";
+  case DamageKind::PlayerAttack:
+    return "player";
+  case DamageKind::MobAttack:
+    return "mob";
+  case DamageKind::Cramming:
+    return "cramming";
+  case DamageKind::Drown:
+    return "drown";
+  case DamageKind::Freeze:
+    return "freeze";
+  case DamageKind::Starve:
+    return "starve";
+  case DamageKind::Cactus:
+    return "cactus";
+  case DamageKind::SweetBerryBush:
+    return "sweetBerryBush";
+  case DamageKind::InWall:
+    return "inWall";
+  case DamageKind::OutOfBorder:
+    return "outsideBorder";
+  case DamageKind::Wither:
+    return "wither";
+  case DamageKind::GenericKill:
+    return (victim.position.y < static_cast<double>(world.minY()))
+               ? "outOfWorld"
+               : "genericKill";
+  case DamageKind::LightningBolt:
+    return "lightningBolt";
+  case DamageKind::Thorns:
+    return "thorns";
+  case DamageKind::Generic:
+  default:
+    return "generic";
+  }
+}
+
+std::pair<std::string, std::vector<std::string>>
+buildDeathMessage(const DamageSource &source, const ServerPlayer &victim,
+                  const World &world) {
+  const std::string base =
+      "death.attack." + damageKindMsgId(source, victim, world);
+  const std::string victimName =
+      victim.username.empty() ? std::string("Player") : victim.username;
+  if (source.causingEntity || source.directEntity) {
+    const Entity *attacker =
+        source.causingEntity ? source.causingEntity : source.directEntity;
+    const std::string attackerName = entityDisplayNameForDeath(*attacker);
+    if (const auto *living = dynamic_cast<const LivingEntity *>(source.causingEntity)) {
+      const ItemStack &held = living->getItemBySlot(EquipmentSlot::MainHand);
+      if (!held.empty() && held.components && held.components->customName &&
+          !held.components->customName->empty()) {
+        return {base + ".item",
+                {victimName, attackerName, *held.components->customName}};
+      }
+    }
+    return {base, {victimName, attackerName}};
+  }
+  if (auto killer = victim.lastHurtByPlayer()) {
+    return {base + ".player", {victimName, entityDisplayNameForDeath(*killer)}};
+  }
+  return {base, {victimName}};
 }
 
 } // namespace
@@ -85,6 +255,9 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
         dimensionId = id;
         overworld = true;
       }
+    } else if (f[0] == "minecraft:chat_type") {
+      if (f[2] == "minecraft:chat")
+        chatTypeChatId = std::stoi(f[1]);
     }
   }
   if (!overworld)
@@ -233,6 +406,8 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
   playClientbound.setHealth = packet("play", "clientbound", "set_health");
   playClientbound.cooldown = packet("play", "clientbound", "cooldown");
   playClientbound.gameEvent = packet("play", "clientbound", "game_event");
+  playClientbound.disguisedChat =
+      packet("play", "clientbound", "disguised_chat");
   playClientbound.systemChat = packet("play", "clientbound", "system_chat");
   playClientbound.mapItemData = packet("play", "clientbound", "map_item_data");
   playClientbound.openBook = packet("play", "clientbound", "open_book");
@@ -354,8 +529,8 @@ int ProtocolData::dimensionTypeId(std::string_view id) const {
 }
 
 Session::Session(World &world, const ProtocolData &data, ServerOptions options)
-    : world_(&world), data_(data), options_(std::move(options)),
-      worldThreadId_(std::this_thread::get_id()),
+    : world_(&world), homeWorld_(&world), data_(data),
+      options_(std::move(options)), worldThreadId_(std::this_thread::get_id()),
       currentDimensionId_(options_.dimensionId.empty()
                                 ? world.dimensionId()
                                 : normalizeDimensionId(options_.dimensionId)),
@@ -366,6 +541,10 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
               : normalizeDimensionId(options_.dimensionTypeId)),
       position_(options_.spawn) {
   options_.viewDistance = std::clamp(options_.viewDistance, 2, maxViewDistance);
+  effectiveViewDistance_ = options_.viewDistance;
+  clientViewDistance_ = options_.viewDistance;
+  keepAliveLastWall_ = std::chrono::steady_clock::now();
+  keepAliveSentWall_ = keepAliveLastWall_;
   if (options_.onlineMode) {
     rsaKeyPair_ = options_.rsaKeyPair
                       ? options_.rsaKeyPair
@@ -383,6 +562,7 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
   }
   onCommandBroadcast = options_.onCommandBroadcast;
   registerAdminBroadcast();
+  registerPeerSession();
 }
 Session::~Session() {
   assertWorldThread("Session::~Session");
@@ -407,6 +587,11 @@ void Session::detachFromWorld() {
   if (worldDetached_ || detachingFromWorld_)
     return;
   detachingFromWorld_ = true;
+  if (asyncAuth_ && asyncAuth_->cancelled)
+    asyncAuth_->cancelled->store(true, std::memory_order_release);
+  asyncAuth_.reset();
+  broadcastPeerLeave();
+  unregisterPeerSession();
   clearBlockDestructionProgress();
   closeCurrentContainer(false);
   unregisterAdminBroadcast();
@@ -454,6 +639,11 @@ void Session::attachPlayerEntity() {
   player->noPhysics = (gameMode_ == 3);
   player->mayBuild = (gameMode_ == 0 || gameMode_ == 1);
   player->flying = (gameMode_ == 1 || gameMode_ == 3);
+  player->entityData().set(ServerPlayer::kDataPlayerMainHandId,
+                           playerMainHand_);
+  player->entityData().set(
+      ServerPlayer::kDataPlayerModeCustomisationId,
+      static_cast<std::int8_t>(playerModelCustomisation_));
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
@@ -718,7 +908,7 @@ void Session::disconnect(const std::string &reason) {
   error_ = reason;
   Writer payload;
   if (phase_ == Phase::Login) {
-    payload.string("{\"text\":\"" + reason + "\"}");
+    payload.string("{\"text\":\"" + jsonEscape(reason) + "\"}");
     send("login_disconnect", payload);
   } else if (phase_ == Phase::Play || phase_ == Phase::Configuration) {
     nbtText(payload, reason);
@@ -795,11 +985,23 @@ void Session::handle(Reader &in) {
       disconnect("Requires Minecraft 26.1 protocol 775");
   } else if (phase_ == Phase::Status) {
     if (id == 0 && in.empty()) {
+      int online = 0;
+      if (options_.onlineCount) {
+        online = std::max(0, options_.onlineCount());
+      } else {
+        for (Session *peer : collectPeerSessions()) {
+          if (peer && !peer->closed() && peer->phase() == Phase::Play)
+            ++online;
+        }
+      }
+      const int maxPlayers = std::max(0, options_.maxPlayers);
       Writer out;
-      out.string("{\"version\":{\"name\":\"26.1 "
-                 "Tuff\",\"protocol\":775},\"players\":{\"max\":8,\"online\":0},"
-                 "\"description\":{\"text\":\"Tuff — Minecraft 26.1 C++20 "
-                 "Server\"},\"enforcesSecureChat\":false}");
+      out.string("{\"version\":{\"name\":\"26.1 Tuff\",\"protocol\":775},"
+                 "\"players\":{\"max\":" +
+                 std::to_string(maxPlayers) +
+                 ",\"online\":" + std::to_string(online) +
+                 "},\"description\":{\"text\":\"" + jsonEscape(options_.motd) +
+                 "\"},\"enforcesSecureChat\":false}");
       send("status_response", out);
     } else if (id == 1) {
       Writer out;
@@ -882,7 +1084,9 @@ void Session::handle(Reader &in) {
       join();
       if (configuredBlockTagRevision_ != world_->blockTagRevision())
         sendBlockTagUpdate();
-    } else if (id != 0 && id != 2 && id != 5)
+    } else if (id == 0) {
+      handleClientInformation(in);
+    } else if (id != 2 && id != 5)
       throw ProtocolError("unsupported configuration packet");
     // Client information, brand payload and optional pong need no world state.
   } else if (phase_ == Phase::Play)
@@ -920,11 +1124,39 @@ void Session::handleLoginKey(Reader &in) {
 
   const std::string serverHash =
       crypto::digestData("", sharedSecret, rsaKeyPair_->publicKey.spkiDer);
-  const auto verifier =
-      options_.authVerifier
+  const bool hasCustomVerifier = static_cast<bool>(options_.authVerifier);
+  const bool runAsync = options_.asyncOnlineAuth.value_or(!hasCustomVerifier);
+  crypto::AuthVerifierFn verifier =
+      hasCustomVerifier
           ? options_.authVerifier
           : crypto::AuthVerifierFn(&crypto::defaultMojangHasJoinedVerifier);
-  const auto profile = verifier(username_, serverHash);
+  if (runAsync) {
+    loginState_ = LoginState::Verifying;
+    asyncAuth_ = crypto::startAsyncAuthVerification(std::move(verifier),
+                                                    username_, serverHash);
+    return;
+  }
+  finishOnlineLogin(verifier(username_, serverHash));
+}
+
+void Session::pollAsyncLogin() {
+  assertWorldThread("Session::pollAsyncLogin");
+  if (closed() || phase_ != Phase::Login ||
+      loginState_ != LoginState::Verifying || !asyncAuth_) {
+    return;
+  }
+  if (!asyncAuth_->future.valid() ||
+      asyncAuth_->future.wait_for(std::chrono::seconds(0)) !=
+          std::future_status::ready) {
+    return;
+  }
+  const auto profile = asyncAuth_->future.get();
+  asyncAuth_.reset();
+  finishOnlineLogin(profile);
+}
+
+void Session::finishOnlineLogin(
+    const std::optional<crypto::AuthProfile> &profile) {
   if (!profile) {
     disconnect("Failed to verify username!");
     return;
@@ -937,6 +1169,27 @@ void Session::handleLoginKey(Reader &in) {
 }
 
 void Session::completeLogin() {
+  if (options_.onBeforeLoginComplete) {
+    if (!options_.onBeforeLoginComplete(*this)) {
+      if (!closed())
+        disconnect("Disconnected by server");
+      return;
+    }
+  }
+  if (options_.onCheckDuplicateUuid) {
+    if (!options_.onCheckDuplicateUuid(uuid_, this)) {
+      if (!closed())
+        disconnect("You logged in from another location");
+      return;
+    }
+  } else if (shouldTrackPeers()) {
+    for (Session *peer : collectPeerSessions()) {
+      if (peer && peer != this && !peer->closed() &&
+          peer->phase() != Phase::Closed && peer->uuid() == uuid_) {
+        peer->disconnect("You logged in from another location");
+      }
+    }
+  }
   if (options_.compressionThreshold >= 0) {
     Writer compOut;
     compOut.varInt(options_.compressionThreshold);
@@ -946,7 +1199,7 @@ void Session::completeLogin() {
   }
   loginState_ = LoginState::Finished;
   Writer out;
-  uuid(out, uuid_);
+  session_internal::uuid(out, uuid_);
   out.string(username_);
   out.varInt(static_cast<std::int32_t>(loginProperties_.size()));
   for (const auto &prop : loginProperties_) {
@@ -1036,26 +1289,26 @@ void Session::join() {
   out.varInt(static_cast<int>(dims.size()));
   for (const auto &dim : dims)
     out.string(dim);
-  out.varInt(8);
-  out.varInt(options_.viewDistance);
-  out.varInt(options_.viewDistance);
+  out.varInt(std::max(1, options_.maxPlayers));
+  out.varInt(effectiveViewDistance_);
+  out.varInt(effectiveViewDistance_);
   out.bool_(world_->rules.reducedDebugInfo);
-  out.bool_(true);
+  const bool immediateRespawn = [](const auto &rules) {
+    if constexpr (requires { rules.immediateRespawn; }) {
+      return static_cast<bool>(rules.immediateRespawn);
+    } else {
+      return false;
+    }
+  }(world_->rules);
+  out.bool_(!immediateRespawn);
   out.bool_(false);
   writeCommonPlayerSpawnInfo(
       out, currentDimensionId_, data_.dimensionTypeId(currentDimensionTypeId_),
       options_.hashedSeed, options_.isFlat, options_.seaLevel);
   out.bool_(false);
   send("login", out);
-  out = {};
-  out.u8(0x0d);
-  out.varInt(1);
-  uuid(out, uuid_);
-  out.string(username_);
-  out.varInt(0);
-  out.varInt(gameMode_);
-  out.bool_(true);
-  packet(data_.playClientbound.playerInfoUpdate, std::move(out));
+  sendPlayerInfoUpdateFor(*this, 0x1D);
+  knownTabUuids_.insert(uuid_);
   out = {};
   const std::uint8_t abilityFlags =
       (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
@@ -1071,7 +1324,7 @@ void Session::join() {
   out.f32(0);
   send("set_default_spawn_position", out);
   out = {};
-  out.varInt(options_.viewDistance);
+  out.varInt(effectiveViewDistance_);
   send("set_chunk_cache_radius", out);
   sendCommands();
   sendUpdateRecipes();
@@ -1103,6 +1356,7 @@ void Session::join() {
     finishJoin();
   else
     joinPositionPending_ = true;
+  broadcastPeerJoin();
 }
 void Session::finishJoin() {
   joinPositionPending_ = false;
@@ -1128,6 +1382,33 @@ void Session::finishJoin() {
     lastSelfDataRevision_ = playerEntity_->entityData().revision();
   }
   syncPlayerMobEffects();
+  auto sendSyncedFrame = [this](const Bytes &framed) {
+    if (framed.empty() || closed())
+      return;
+    Reader r(framed);
+    const std::int32_t len = r.varInt();
+    if (len <= 0 || static_cast<std::size_t>(len) > r.remaining())
+      return;
+    const std::size_t bodyStart = r.pos;
+    const std::int32_t id = r.varInt();
+    const std::size_t payloadLen =
+        static_cast<std::size_t>(len) - (r.pos - bodyStart);
+    Writer payload;
+    payload.data.assign(framed.begin() + static_cast<std::ptrdiff_t>(r.pos),
+                        framed.begin() +
+                            static_cast<std::ptrdiff_t>(r.pos + payloadLen));
+    packet(id, std::move(payload));
+  };
+  if (world_) {
+    sendSyncedFrame(encodeInitializeBorder(world_->worldBorder(), data_));
+    for (const Bytes &sbFrame :
+         encodeFullScoreboardSync(world_->scoreboard(), data_)) {
+      sendSyncedFrame(sbFrame);
+    }
+  }
+  if (playerEntity_) {
+    sendSyncedFrame(encodeLivingAttributes(*playerEntity_, data_));
+  }
   out = {};
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, {}, yaw_, pitch_);
@@ -1183,7 +1464,9 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     playerEntity_->stopRiding();
     playerEntity_->stopSleeping();
+    transferringDimension_ = true;
     world_->detachEntityForDimensionTransfer(playerEntity_);
+    transferringDimension_ = false;
   }
   resetDimensionViewState();
   world_ = &targetWorld;
@@ -1249,15 +1532,15 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   sendPlayerInventoryContent();
   sendSetTime();
   out = {};
-  out.varInt(options_.viewDistance);
+  out.varInt(effectiveViewDistance_);
   send("set_chunk_cache_radius", out);
   if (managedResidency_ || managedChunks_) {
     syncManagedResidency();
   } else {
     const int cx0 = chunkCoord(position_.x);
     const int cz0 = chunkCoord(position_.z);
-    for (int dx = -options_.viewDistance; dx <= options_.viewDistance; ++dx)
-      for (int dz = -options_.viewDistance; dz <= options_.viewDistance; ++dz)
+    for (int dx = -effectiveViewDistance_; dx <= effectiveViewDistance_; ++dx)
+      for (int dz = -effectiveViewDistance_; dz <= effectiveViewDistance_; ++dz)
         if (world_->isChunkLoaded(cx0 + dx, cz0 + dz))
           availableChunks_.insert(packChunkPosKey(cx0 + dx, cz0 + dz));
   }
@@ -1488,7 +1771,22 @@ void Session::play(int id, Reader &in) {
   } else if (is("keep_alive")) {
     if (!keepAlive_ || in.i64() != *keepAlive_ || !in.empty())
       throw ProtocolError("bad keepalive");
+    const auto now = std::chrono::steady_clock::now();
+    const int rttMs = std::max(
+        0, static_cast<int>(
+               std::chrono::duration_cast<std::chrono::milliseconds>(
+                   now - keepAliveSentWall_)
+                   .count()));
+    latencyMs_ =
+        hasLatencySample_ ? ((latencyMs_ * 3 + rttMs) / 4) : rttMs;
+    hasLatencySample_ = true;
+    keepAliveLastWall_ = now;
     keepAlive_.reset();
+    if (phase_ == Phase::Play) {
+      sendPlayerInfoUpdateFor(*this, 0x10);
+      if (shouldTrackPeers())
+        broadcastPeerPlayerInfoUpdate(0x10);
+    }
   } else if (is("ping_request")) {
     Writer out;
     out.i64(in.i64());
@@ -1553,6 +1851,12 @@ void Session::play(int id, Reader &in) {
     }
 
     if (hasPos) {
+      if (world_->worldBorder().isWithinBounds(startPos) &&
+          !world_->worldBorder().isWithinBounds(pos)) {
+        const Vec3 clamped = world_->worldBorder().clampVec3ToBound(pos);
+        teleportPlayer(clamped, wrappedYaw, clampedPitch);
+        return;
+      }
       const Vec3 delta = pos - startPos;
       const bool isFallFlying = playerEntity_->isFallFlying();
       if (!playerEntity_->isChangingDimension() &&
@@ -1799,11 +2103,17 @@ void Session::play(int id, Reader &in) {
         return;
       }
     }
+  } else if (is("chat")) {
+    handleChatPacket(in);
   } else if (is("chat_command")) {
     const std::string line = in.string();
     if (!in.empty())
       throw ProtocolError("invalid chat command");
     runCommand(line);
+  } else if (is("chat_command_signed")) {
+    handleSignedChatCommandPacket(in);
+  } else if (is("chat_ack")) {
+    handleChatAckPacket(in);
   } else if (is("command_suggestion")) {
     const int requestId = in.varInt();
     const std::string line = in.string(32500);
@@ -1814,8 +2124,20 @@ void Session::play(int id, Reader &in) {
     const auto flags = in.u8();
     if (!in.empty())
       throw ProtocolError("bad player input");
-    sneaking_ = (flags & 32) != 0;
+    const bool forward = (flags & 1) != 0;
+    const bool backward = (flags & 2) != 0;
+    const bool left = (flags & 4) != 0;
+    const bool right = (flags & 8) != 0;
+    const bool jump = (flags & 16) != 0;
+    const bool shift = (flags & 32) != 0;
+    const bool sprint = (flags & 64) != 0;
+    sneaking_ = shift;
     if (playerEntity_ && !playerEntity_->isRemoved()) {
+      playerEntity_->zza =
+          (forward == backward) ? 0.0f : (forward ? 1.0f : -1.0f);
+      playerEntity_->xxa = (left == right) ? 0.0f : (left ? 1.0f : -1.0f);
+      playerEntity_->jumping = jump;
+      playerEntity_->setSprinting(sprint);
       playerEntity_->setShiftKeyDown(sneaking_);
       if (sneaking_ && playerEntity_->isPassenger())
         playerEntity_->stopRiding();
@@ -2049,6 +2371,12 @@ void Session::play(int id, Reader &in) {
       return;
     }
     const Vec3 prevRoot = root.position;
+    bool borderClamped = false;
+    if (world_->worldBorder().isWithinBounds(prevRoot) &&
+        !world_->worldBorder().isWithinBounds(pos)) {
+      pos = world_->worldBorder().clampVec3ToBound(pos);
+      borderClamped = true;
+    }
     root.oldPosition = prevRoot;
     root.yaw = std::remainder(yaw, 360.0f);
     root.pitch = std::clamp(pitch, -90.0f, 90.0f);
@@ -2061,6 +2389,15 @@ void Session::play(int id, Reader &in) {
     }
     position_ = playerEntity_->position;
     root.applyEffectsFromBlocks(*world_, prevRoot, pos);
+    if (borderClamped) {
+      Writer mv;
+      mv.f64(root.position.x);
+      mv.f64(root.position.y);
+      mv.f64(root.position.z);
+      mv.f32(root.yaw);
+      mv.f32(root.pitch);
+      send("move_vehicle", std::move(mv));
+    }
   } else if (is("paddle_boat")) {
     const bool left = in.bool_();
     const bool right = in.bool_();
@@ -2083,9 +2420,11 @@ void Session::play(int id, Reader &in) {
       if (world_->observers().entityAnimateObserver)
         world_->observers().entityAnimateObserver(playerEntity_->id, action);
     }
+  } else if (is("client_information")) {
+    handleClientInformation(in);
   } else if (is("client_tick_end") || is("player_loaded") ||
-             is("client_information") || is("custom_payload") ||
-             is("chat_session_update") || is("pong")) {
+             is("custom_payload") || is("chat_session_update") ||
+             is("pong")) {
     // These packets do not modify simulated world state.
   } else if (diagnostic)
     diagnostic("TODO: unsupported play packet ignored");
@@ -2128,6 +2467,318 @@ void Session::sendSystemChat(std::string_view text) {
   nbtText(out, std::string(text));
   out.bool_(false);
   packet(data_.playClientbound.systemChat, std::move(out));
+}
+void Session::sendDisguisedChat(std::string_view senderName,
+                                std::string_view message) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (data_.playClientbound.disguisedChat < 0 || data_.chatTypeChatId < 0) {
+    sendSystemChat("<" + std::string(senderName) + "> " +
+                   std::string(message));
+    return;
+  }
+  Writer out;
+  nbtText(out, std::string(message));
+  out.varInt(data_.chatTypeChatId + 1); // Holder<ChatType> inline registry id
+  nbtText(out, std::string(senderName));
+  out.bool_(false); // no targetName
+  packet(data_.playClientbound.disguisedChat, std::move(out));
+}
+void Session::setCommandPermissionLevel(int level) {
+  options_.commandPermissionLevel = std::clamp(level, 0, 4);
+  if (phase_ == Phase::Play && !closed()) {
+    sendEntityEvent(options_.playerId,
+                    permissionLevelEntityEvent(options_.commandPermissionLevel),
+                    EntityEventScope::SelfOnly);
+    sendCommands();
+  }
+}
+void Session::sendPlayerInfoUpdateFor(const Session &target,
+                                      std::uint8_t actions) {
+  if (phase_ != Phase::Play || closed() || actions == 0)
+    return;
+  Writer info;
+  info.u8(actions);
+  info.varInt(1);
+  session_internal::uuid(info, target.uuid());
+  if ((actions & 0x01) != 0) {
+    info.string(target.username());
+    const auto &props = target.loginProperties();
+    info.varInt(static_cast<int>(props.size()));
+    for (const auto &prop : props) {
+      info.string(prop.name);
+      info.string(prop.value);
+      info.bool_(prop.signature.has_value());
+      if (prop.signature)
+        info.string(*prop.signature);
+    }
+    knownTabUuids_.insert(target.uuid());
+    if (const auto pe = target.playerEntity())
+      knownPlayerInfo_[pe->id] = target.uuid();
+  }
+  if ((actions & 0x04) != 0)
+    info.varInt(target.gameMode());
+  if ((actions & 0x08) != 0)
+    info.bool_(target.allowsListing_);
+  if ((actions & 0x10) != 0)
+    info.varInt(target.latencyMs());
+  packet(data_.playClientbound.playerInfoUpdate, std::move(info));
+}
+void Session::sendPlayerInfoRemoveFor(const Uuid &targetUuid) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  knownTabUuids_.erase(targetUuid);
+  for (auto it = knownPlayerInfo_.begin(); it != knownPlayerInfo_.end();) {
+    if (it->second == targetUuid)
+      it = knownPlayerInfo_.erase(it);
+    else
+      ++it;
+  }
+  Writer infoRemove;
+  infoRemove.varInt(1);
+  session_internal::uuid(infoRemove, targetUuid);
+  packet(data_.playClientbound.playerInfoRemove, std::move(infoRemove));
+}
+bool Session::shouldTrackPeers() const noexcept {
+  return options_.trackPeers.value_or(options_.spawnPlayerEntity);
+}
+std::vector<Session *> Session::collectPeerSessions() const {
+  if (options_.peerSessions) {
+    std::vector<Session *> out = options_.peerSessions();
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [](Session *s) {
+                               return !s || s->closed() || s->worldDetached_;
+                             }),
+              out.end());
+    return out;
+  }
+  if (!homeWorld_)
+    return {};
+  std::lock_guard<std::mutex> lock(peerRegistryMutex());
+  const auto it = peerRegistryMap().find(homeWorld_);
+  if (it == peerRegistryMap().end())
+    return {};
+  std::vector<Session *> out;
+  out.reserve(it->second.size());
+  for (Session *s : it->second) {
+    if (s && !s->closed() && !s->worldDetached_)
+      out.push_back(s);
+  }
+  return out;
+}
+Session *Session::findPeerByEntityId(int entityId) const {
+  for (Session *s : collectPeerSessions()) {
+    if (s && s->playerEntity_ && s->playerEntity_->id == entityId)
+      return s;
+  }
+  return nullptr;
+}
+void Session::registerPeerSession() {
+  if (peerRegistered_ || !shouldTrackPeers() || !homeWorld_)
+    return;
+  std::lock_guard<std::mutex> lock(peerRegistryMutex());
+  auto &vec = peerRegistryMap()[homeWorld_];
+  if (std::find(vec.begin(), vec.end(), this) == vec.end())
+    vec.push_back(this);
+  peerRegistered_ = true;
+}
+void Session::unregisterPeerSession() {
+  if (!peerRegistered_)
+    return;
+  peerRegistered_ = false;
+  if (!homeWorld_)
+    return;
+  std::lock_guard<std::mutex> lock(peerRegistryMutex());
+  auto &reg = peerRegistryMap();
+  const auto it = reg.find(homeWorld_);
+  if (it == reg.end())
+    return;
+  auto &vec = it->second;
+  vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
+  if (vec.empty())
+    reg.erase(it);
+}
+void Session::broadcastPeerJoin() {
+  if (!shouldTrackPeers() || joinedPeerNotified_)
+    return;
+  joinedPeerNotified_ = true;
+  const std::vector<Session *> peers = collectPeerSessions();
+  for (Session *peer : peers) {
+    if (!peer || peer == this || peer->phase() != Phase::Play || peer->closed())
+      continue;
+    peer->sendPlayerInfoUpdateFor(*this, 0x1D);
+    sendPlayerInfoUpdateFor(*peer, 0x1D);
+  }
+  nbt::Tag with = nbt::Tag::makeList(10);
+  nbt::Tag nameTag = nbt::Tag::makeCompound();
+  nameTag.put("text", nbt::Tag::makeString(username_));
+  with.asList().push_back(std::move(nameTag));
+  nbt::Tag joinMsg = nbt::Tag::makeCompound();
+  joinMsg.put("translate", nbt::Tag::makeString("multiplayer.player.joined"));
+  joinMsg.put("color", nbt::Tag::makeString("yellow"));
+  joinMsg.put("with", std::move(with));
+  if (options_.systemChatBroadcast) {
+    options_.systemChatBroadcast(joinMsg, false);
+  } else {
+    sendSystemComponent(joinMsg, false);
+    for (Session *peer : peers) {
+      if (peer && peer != this && peer->phase() == Phase::Play &&
+          !peer->closed()) {
+        peer->sendSystemComponent(joinMsg, false);
+      }
+    }
+  }
+  if (options_.onSessionJoin)
+    options_.onSessionJoin(*this);
+}
+void Session::broadcastPeerLeave() {
+  if (!joinedPeerNotified_)
+    return;
+  joinedPeerNotified_ = false;
+  if (options_.onSessionLeave)
+    options_.onSessionLeave(*this);
+  if (!shouldTrackPeers())
+    return;
+  const std::vector<Session *> peers = collectPeerSessions();
+  for (Session *peer : peers) {
+    if (peer && peer != this && peer->phase() == Phase::Play &&
+        !peer->closed()) {
+      peer->sendPlayerInfoRemoveFor(uuid_);
+    }
+  }
+  nbt::Tag with = nbt::Tag::makeList(10);
+  nbt::Tag nameTag = nbt::Tag::makeCompound();
+  nameTag.put("text", nbt::Tag::makeString(username_));
+  with.asList().push_back(std::move(nameTag));
+  nbt::Tag leaveMsg = nbt::Tag::makeCompound();
+  leaveMsg.put("translate", nbt::Tag::makeString("multiplayer.player.left"));
+  leaveMsg.put("color", nbt::Tag::makeString("yellow"));
+  leaveMsg.put("with", std::move(with));
+  if (options_.systemChatBroadcast) {
+    options_.systemChatBroadcast(leaveMsg, false);
+  } else {
+    for (Session *peer : peers) {
+      if (peer && peer != this && peer->phase() == Phase::Play &&
+          !peer->closed()) {
+        peer->sendSystemComponent(leaveMsg, false);
+      }
+    }
+  }
+}
+void Session::broadcastPeerPlayerInfoUpdate(std::uint8_t actions) {
+  if (!shouldTrackPeers() || actions == 0)
+    return;
+  for (Session *peer : collectPeerSessions()) {
+    if (peer && peer != this && peer->phase() == Phase::Play && !peer->closed())
+      peer->sendPlayerInfoUpdateFor(*this, actions);
+  }
+}
+void Session::handleClientInformation(Reader &in) {
+  const std::string language = in.string(16);
+  const int rawViewDist = static_cast<int>(static_cast<std::int8_t>(in.u8()));
+  const int chatVis = in.varInt();
+  const bool chatColors = in.bool_();
+  const std::uint8_t modelCustom = in.u8();
+  const int mainHand = in.varInt();
+  (void)in.bool_(); // textFilteringEnabled
+  const bool allowsListing = in.bool_();
+  const int particleStatus = in.varInt();
+  if (chatVis < 0 || chatVis > 2 || mainHand < 0 || mainHand > 1 ||
+      particleStatus < 0 || particleStatus > 2 || !in.empty()) {
+    throw ProtocolError("invalid client_information");
+  }
+  clientLanguage_ = language;
+  clientViewDistance_ = std::clamp(rawViewDist, 1, 32);
+  chatVisibility_ = chatVis;
+  chatColors_ = chatColors;
+  playerModelCustomisation_ = modelCustom;
+  playerMainHand_ = mainHand;
+  const bool listingChanged = (allowsListing_ != allowsListing);
+  allowsListing_ = allowsListing;
+  particleStatus_ = particleStatus;
+  const int oldEffective = effectiveViewDistance_;
+  effectiveViewDistance_ =
+      std::clamp(clientViewDistance_, 1, std::max(1, options_.viewDistance));
+  if (playerEntity_) {
+    playerEntity_->entityData().set(ServerPlayer::kDataPlayerMainHandId,
+                                    playerMainHand_);
+    playerEntity_->entityData().set(
+        ServerPlayer::kDataPlayerModeCustomisationId,
+        static_cast<std::int8_t>(playerModelCustomisation_));
+  }
+  if (phase_ == Phase::Play && !closed()) {
+    if (effectiveViewDistance_ != oldEffective) {
+      Writer rad;
+      rad.varInt(effectiveViewDistance_);
+      send("set_chunk_cache_radius", std::move(rad));
+      refreshChunkView(true);
+    }
+    if (listingChanged) {
+      sendPlayerInfoUpdateFor(*this, 0x08);
+      if (shouldTrackPeers())
+        broadcastPeerPlayerInfoUpdate(0x08);
+    }
+  }
+}
+void Session::handleChatPacket(Reader &in) {
+  const std::string message = in.string(256);
+  (void)in.i64(); // timeStamp
+  (void)in.i64(); // salt
+  if (in.bool_())
+    (void)in.raw(256); // MessageSignature
+  const int offset = in.varInt();
+  (void)in.raw(3); // acknowledged FixedBitSet(20)
+  (void)in.u8();   // checksum
+  if (offset < 0 || !in.empty())
+    throw ProtocolError("invalid chat");
+  for (unsigned char c : message) {
+    if (c < 0x20 || c == 0x7F) {
+      disconnect("Illegal characters in chat");
+      return;
+    }
+  }
+  if (options_.chatBroadcast) {
+    options_.chatBroadcast(username_, message);
+    return;
+  }
+  if (shouldTrackPeers()) {
+    bool sentSelf = false;
+    for (Session *peer : collectPeerSessions()) {
+      if (!peer || peer->phase() != Phase::Play || peer->closed())
+        continue;
+      if (peer == this)
+        sentSelf = true;
+      if (peer->chatVisibility_ != 2)
+        peer->sendDisguisedChat(username_, message);
+    }
+    if (!sentSelf && chatVisibility_ != 2)
+      sendDisguisedChat(username_, message);
+  } else if (chatVisibility_ != 2) {
+    sendDisguisedChat(username_, message);
+  }
+}
+void Session::handleSignedChatCommandPacket(Reader &in) {
+  const std::string command = in.string(32767);
+  (void)in.i64(); // timeStamp
+  (void)in.i64(); // salt
+  const int argSigCount = in.varInt();
+  if (argSigCount < 0 || argSigCount > 8)
+    throw ProtocolError("invalid chat_command_signed argument signatures");
+  for (int i = 0; i < argSigCount; ++i) {
+    (void)in.string(16);
+    (void)in.raw(256);
+  }
+  const int offset = in.varInt();
+  (void)in.raw(3); // acknowledged FixedBitSet(20)
+  (void)in.u8();   // checksum
+  if (offset < 0 || !in.empty())
+    throw ProtocolError("invalid chat_command_signed");
+  runCommand(command);
+}
+void Session::handleChatAckPacket(Reader &in) {
+  const int offset = in.varInt();
+  if (offset < 0 || !in.empty())
+    throw ProtocolError("invalid chat_ack");
 }
 void Session::sendSystemComponent(const nbt::Tag &component, bool overlay) {
   if (phase_ != Phase::Play)
@@ -3124,12 +3775,8 @@ void Session::setGameMode(int mode) {
   event.u8(3);
   event.f32(static_cast<float>(mode));
   packet(data_.playClientbound.gameEvent, std::move(event));
-  Writer info;
-  info.u8(0x04); // UPDATE_GAME_MODE
-  info.varInt(1);
-  uuid(info, uuid_);
-  info.varInt(mode);
-  packet(data_.playClientbound.playerInfoUpdate, std::move(info));
+  sendPlayerInfoUpdateFor(*this, 0x04);
+  broadcastPeerPlayerInfoUpdate(0x04);
   Writer abilities;
   std::uint8_t flags = (mode == 1) ? 0x0D : ((mode == 3) ? 0x07 : 0x00);
   if ((mode == 1 || mode == 3) && (!playerEntity_ || playerEntity_->flying))
@@ -3140,7 +3787,7 @@ void Session::setGameMode(int mode) {
   send("player_abilities", abilities);
 }
 
-void Session::handlePlayerDied(const DamageSource &) {
+void Session::handlePlayerDied(const DamageSource &source) {
   if (!playerEntity_ || !world_)
     return;
   cancelActiveUse();
@@ -3209,10 +3856,21 @@ void Session::handlePlayerDied(const DamageSource &) {
   }
   sendSetHealth();
   if (phase_ == Phase::Play && !closed()) {
+    const auto [deathKey, deathArgs] =
+        buildDeathMessage(source, *playerEntity_, *world_);
     Writer kill;
     kill.varInt(playerEntity_->id);
-    nbtTranslate(kill, "death.attack.generic", {username_});
+    nbtTranslate(kill, deathKey, deathArgs);
     send("player_combat_kill", std::move(kill));
+    const bool immediateRespawn = [](const auto &rules) {
+      if constexpr (requires { rules.immediateRespawn; }) {
+        return static_cast<bool>(rules.immediateRespawn);
+      } else {
+        return false;
+      }
+    }(world_->rules);
+    if (immediateRespawn)
+      performRespawn();
   }
 }
 
@@ -3354,18 +4012,31 @@ void Session::tick() {
     ++connectionTicks_;
     if (dropSpam_ > 0)
       --dropSpam_;
+    pollAsyncLogin();
+    if (closed())
+      return;
     if (phase_ != Phase::Play) {
       if (connectionTicks_ > 600)
         disconnect("Login timed out");
       return;
     }
-    if (keepAlive_ && connectionTicks_ - keepAliveSent_ > 600) {
-      disconnect("Keepalive timed out");
-      return;
-    }
-    if (!keepAlive_ && connectionTicks_ - keepAliveSent_ >= 200) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto intervalMs = std::chrono::milliseconds(
+        std::max<std::int64_t>(1, options_.keepAliveIntervalMs));
+    const auto timeoutMs = std::chrono::milliseconds(
+        std::max<std::int64_t>(1, options_.keepAliveTimeoutMs));
+    if (keepAlive_) {
+      if (now - keepAliveSentWall_ > timeoutMs ||
+          connectionTicks_ - keepAliveSent_ > 600) {
+        disconnect("Keepalive timed out");
+        return;
+      }
+    } else if (now - keepAliveLastWall_ >= intervalMs ||
+               connectionTicks_ - keepAliveSent_ >= 200) {
       keepAlive_ = connectionTicks_;
       keepAliveSent_ = connectionTicks_;
+      keepAliveSentWall_ = now;
+      keepAliveLastWall_ = now;
       Writer out;
       out.i64(*keepAlive_);
       packet(data_.playClientbound.keepAlive, std::move(out));

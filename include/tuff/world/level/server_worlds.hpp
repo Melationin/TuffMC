@@ -157,4 +157,11 @@ float overworldBaseSkyLightLevelForTicks(std::int64_t totalTicks) noexcept;
 // `Level.updateSkyBrightness` 公式计算 Overworld 的 `skyDarken`（0..11）。
 int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept;
 
+/// 26.1 `CommandStorage`（`data/<ns>/command_storage.dat`）路径与读写辅助函数。
+std::filesystem::path commandStoragePath(const std::filesystem::path &worldDir,
+                                         std::string_view ns);
+int loadCommandStorage(World &world, const std::filesystem::path &worldDir);
+int saveCommandStorage(const World &world,
+                       const std::filesystem::path &worldDir);
+
 } // namespace tuff

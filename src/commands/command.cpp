@@ -1962,6 +1962,15 @@ void registerEffectCommand(Dispatcher &dispatcher) {
                                  .then(std::move(giveNode)));
 }
 
+void registerAttributeCommand(Dispatcher &);
+void registerBossBarCommand(Dispatcher &);
+void registerMeCommand(Dispatcher &);
+void registerMsgCommand(Dispatcher &);
+void registerTeamMsgCommand(Dispatcher &);
+void registerSpawnPointCommand(Dispatcher &);
+void registerStopSoundCommand(Dispatcher &);
+void registerVersionCommand(Dispatcher &);
+
 void registerVanillaCommands(Dispatcher &d) {
   // Core 10 commands
   registerTickCommand(d);
@@ -2003,7 +2012,8 @@ void registerVanillaCommands(Dispatcher &d) {
   // World border, locate, place, datapack, reload, and trigger commands
   registerWorldBorderAndPackCommands(d);
   // Item, scoreboard, team, data, function, schedule, title, tellraw,
-  // spreadplayers, and advancement commands
+  // spreadplayers, advancement, attribute, bossbar, messaging, spawnpoint,
+  // stopsound, and version commands
   registerItemCommand(d);
   registerScoreboardCommand(d);
   registerTeamCommand(d);
@@ -2014,6 +2024,14 @@ void registerVanillaCommands(Dispatcher &d) {
   registerTellRawCommand(d);
   registerSpreadPlayersCommand(d);
   registerAdvancementCommand(d);
+  registerAttributeCommand(d);
+  registerBossBarCommand(d);
+  registerMeCommand(d);
+  registerMsgCommand(d);
+  registerTeamMsgCommand(d);
+  registerSpawnPointCommand(d);
+  registerStopSoundCommand(d);
+  registerVersionCommand(d);
 }
 
 } // namespace tuff::command

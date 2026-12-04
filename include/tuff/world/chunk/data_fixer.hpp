@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tuff {
@@ -18,6 +19,7 @@ enum class FixDomain : std::uint8_t {
   Entity,
   BlockEntity,
   ItemStack,
+  SavedData,
 };
 
 class DataFixer;
@@ -26,6 +28,7 @@ struct FixContext {
   std::int32_t sourceVersion = 0;
   std::int32_t targetVersion = kCurrentDataVersion;
   const DataFixer *fixer = nullptr;
+  std::string_view dataId = {};
 };
 
 struct FixStep {
@@ -79,6 +82,10 @@ public:
   static bool upgradeEntityChunkNbt(nbt::RootTag &root);
   static bool upgradeBlockEntityNbt(nbt::Tag &root);
   static bool upgradeItemStackNbt(nbt::Tag &root);
+  static bool upgradeSavedDataNbt(nbt::Tag &root,
+                                  std::string_view dataId = {});
+  static bool upgradeSavedDataNbt(nbt::RootTag &root,
+                                  std::string_view dataId = {});
 
   // Extracts readable text or compact JSON string from either TAG_String or
   // 26.1 text-component TAG_Compound (returns std::nullopt for other tag types).

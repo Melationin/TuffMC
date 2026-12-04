@@ -2296,6 +2296,101 @@ void fixLevelDatDifficultyAndSpawnV4771(nbt::Tag &root, const FixContext &ctx) {
   }
 }
 
+// ---------- SavedData Fixes ----------
+
+void renameCompoundKeyIfAbsent(nbt::Tag &compound, std::string_view from,
+                               std::string to) {
+  if (!compound.isCompound())
+    return;
+  if (nbt::Tag *src = compound.get(from)) {
+    if (!compound.contains(to))
+      compound.put(std::move(to), *src);
+    compound.erase(from);
+  }
+}
+
+std::string_view stripMinecraftNamespace(std::string_view id) noexcept {
+  if (id.starts_with("minecraft:"))
+    id.remove_prefix(10);
+  return id;
+}
+
+void fixSavedDataSchemaV4786(nbt::Tag &root, const FixContext &ctx) {
+  if (!root.isCompound())
+    return;
+  nbt::Tag *data = root.get("data");
+  if (!data || !data->isCompound())
+    return;
+
+  const std::string_view id = stripMinecraftNamespace(ctx.dataId);
+  if (id == "world_border") {
+    renameCompoundKeyIfAbsent(*data, "BorderCenterX", "center_x");
+    renameCompoundKeyIfAbsent(*data, "BorderCenterZ", "center_z");
+    renameCompoundKeyIfAbsent(*data, "BorderDamagePerBlock", "damage_per_block");
+    renameCompoundKeyIfAbsent(*data, "BorderSafeZone", "safe_zone");
+    renameCompoundKeyIfAbsent(*data, "BorderWarningBlocks", "warning_blocks");
+    renameCompoundKeyIfAbsent(*data, "BorderWarningTime", "warning_time");
+    renameCompoundKeyIfAbsent(*data, "BorderSize", "size");
+    renameCompoundKeyIfAbsent(*data, "BorderSizeLerpTime", "lerp_time");
+    renameCompoundKeyIfAbsent(*data, "BorderSizeLerpTarget", "lerp_target");
+  } else if (id == "raids") {
+    renameCompoundKeyIfAbsent(*data, "NextAvailableID", "next_id");
+    renameCompoundKeyIfAbsent(*data, "Tick", "tick");
+    renameCompoundKeyIfAbsent(*data, "Raids", "raids");
+    if (nbt::Tag *raidsList = data->get("raids");
+        raidsList && raidsList->isList()) {
+      for (nbt::Tag &entry : raidsList->asList()) {
+        if (!entry.isCompound())
+          continue;
+        renameCompoundKeyIfAbsent(entry, "Started", "started");
+        renameCompoundKeyIfAbsent(entry, "Active", "active");
+        renameCompoundKeyIfAbsent(entry, "TicksActive", "ticks_active");
+        renameCompoundKeyIfAbsent(entry, "BadOmenLevel", "raid_omen_level");
+        renameCompoundKeyIfAbsent(entry, "GroupsSpawned", "groups_spawned");
+        renameCompoundKeyIfAbsent(entry, "PreRaidTicks", "cooldown_ticks");
+        renameCompoundKeyIfAbsent(entry, "PostRaidTicks", "post_raid_ticks");
+        renameCompoundKeyIfAbsent(entry, "TotalHealth", "total_health");
+        renameCompoundKeyIfAbsent(entry, "NumGroups", "group_count");
+        renameCompoundKeyIfAbsent(entry, "Status", "status");
+        renameCompoundKeyIfAbsent(entry, "Id", "id");
+        renameCompoundKeyIfAbsent(entry, "HeroesOfTheVillage",
+                                  "heroes_of_the_village");
+        if (!entry.contains("center") && entry.contains("CX") &&
+            entry.contains("CY") && entry.contains("CZ")) {
+          const nbt::Tag *cx = entry.get("CX");
+          const nbt::Tag *cy = entry.get("CY");
+          const nbt::Tag *cz = entry.get("CZ");
+          if (cx && cy && cz && cx->isInteger() && cy->isInteger() &&
+              cz->isInteger()) {
+            entry.put("center", nbt::Tag::makeIntArray({
+                                    static_cast<std::int32_t>(cx->asNumber()),
+                                    static_cast<std::int32_t>(cy->asNumber()),
+                                    static_cast<std::int32_t>(cz->asNumber()),
+                                }));
+            entry.erase("CX");
+            entry.erase("CY");
+            entry.erase("CZ");
+          }
+        }
+      }
+    }
+  } else if (id == "ender_dragon_fight") {
+    renameCompoundKeyIfAbsent(*data, "NeedsStateScanning",
+                              "needs_state_scanning");
+    renameCompoundKeyIfAbsent(*data, "DragonKilled", "dragon_killed");
+    renameCompoundKeyIfAbsent(*data, "PreviouslyKilled", "previously_killed");
+    renameCompoundKeyIfAbsent(*data, "Dragon", "dragon_uuid");
+    renameCompoundKeyIfAbsent(*data, "ExitPortalLocation",
+                              "exit_portal_location");
+    renameCompoundKeyIfAbsent(*data, "Gateways", "gateways");
+  } else if (id == "random_sequences") {
+    if (!data->contains("salt"))
+      data->put("salt", nbt::Tag::makeInt(0));
+    if (!data->contains("sequences"))
+      data->put("sequences", nbt::Tag::makeCompound());
+  }
+}
+
 void writeTargetVersion(FixDomain domain, nbt::Tag &root,
                         std::int32_t targetVersion, bool writeOnSubObject) {
   if (!root.isCompound())
@@ -2305,7 +2400,7 @@ void writeTargetVersion(FixDomain domain, nbt::Tag &root,
       data->put("DataVersion", nbt::Tag::makeInt(targetVersion));
     return;
   }
-  if (domain == FixDomain::Chunk) {
+  if (domain == FixDomain::Chunk || domain == FixDomain::SavedData) {
     root.put("DataVersion", nbt::Tag::makeInt(targetVersion));
     return;
   }
@@ -2383,6 +2478,10 @@ DataFixer DataFixer::createDefault() {
                   fixItemComponentizationV3818});
   df.registerFix({4290, FixDomain::ItemStack, "ItemLockAndUnflattenTextFix",
                   fixItemLockAndTextV4290});
+
+  // SavedData domain
+  df.registerFix({4786, FixDomain::SavedData, "SavedDataSchemaAndVersionFix",
+                  fixSavedDataSchemaV4786});
 
   return df;
 }
@@ -2554,6 +2653,29 @@ bool DataFixer::upgradeItemStackNbt(nbt::Tag &root) {
   }
   return defaultFixer().upgradeWithVersion(
       FixDomain::ItemStack, root, sourceVersion, kCurrentDataVersion, updateDv);
+}
+
+bool DataFixer::upgradeSavedDataNbt(nbt::Tag &root, std::string_view dataId) {
+  const auto detected = extractDataVersion(root, FixDomain::SavedData);
+  if (!detected || *detected >= kCurrentDataVersion)
+    return false;
+  const DataFixer &df = defaultFixer();
+  const FixContext ctx{*detected, kCurrentDataVersion, &df, dataId};
+  for (const auto &step : df.steps()) {
+    if (step.domain != FixDomain::SavedData)
+      continue;
+    if (step.version > *detected && step.version <= kCurrentDataVersion &&
+        step.apply) {
+      step.apply(root, ctx);
+    }
+  }
+  writeTargetVersion(FixDomain::SavedData, root, kCurrentDataVersion, true);
+  return true;
+}
+
+bool DataFixer::upgradeSavedDataNbt(nbt::RootTag &root,
+                                    std::string_view dataId) {
+  return upgradeSavedDataNbt(root.value, dataId);
 }
 
 namespace {
