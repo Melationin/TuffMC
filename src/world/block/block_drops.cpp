@@ -123,6 +123,14 @@ void redstoneOreSpawnAfterBreak(World &world, Pos pos, const BlockState &,
   tryDropExperience(world, pos, tool, ExperienceRange{1, 5});
 }
 
+void sculkConstantOneSpawnAfterBreak(World &world, Pos pos, const BlockState &,
+                                     const ItemStack &tool,
+                                     bool dropExperience) {
+  if (!dropExperience)
+    return;
+  tryDropExperience(world, pos, tool, ExperienceRange{1, 1});
+}
+
 // 对应 `SculkSensorBlock` / `SculkShriekerBlock` / `SculkCatalystBlock` 的
 // `ConstantInt.of(5)`。
 void sculkConstantFiveSpawnAfterBreak(World &world, Pos pos, const BlockState &,
@@ -168,6 +176,8 @@ void bindBlockDropsBehaviours(Block &block) {
   } else if (&block == &Blocks::REDSTONE_ORE ||
              &block == &Blocks::DEEPSLATE_REDSTONE_ORE) {
     b.spawnAfterBreak = &redstoneOreSpawnAfterBreak;
+  } else if (&block == &Blocks::SCULK) {
+    b.spawnAfterBreak = &sculkConstantOneSpawnAfterBreak;
   } else if (&block == &Blocks::SCULK_SENSOR ||
              &block == &Blocks::CALIBRATED_SCULK_SENSOR ||
              &block == &Blocks::SCULK_SHRIEKER ||

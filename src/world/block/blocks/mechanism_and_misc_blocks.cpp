@@ -5,15 +5,24 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/world_border.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +32,61 @@
 
 namespace tuff {
 namespace detail {
+
+void cauldronReceiveDrip(World &world, Pos pos, const Fluid &fluid) {
+  const BlockState state = world.getBlock(pos);
+  if (state.is(Blocks::CAULDRON)) {
+    if (fluid.is(Fluids::water())) {
+      const BlockState next =
+          Blocks::WATER_CAULDRON.defaultState().with("level", "1");
+      world.setBlock(pos, next, 3);
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(next));
+      world.levelEvent(LevelEvents::SOUND_DRIP_WATER_INTO_CAULDRON, pos, 0);
+    } else if (fluid.is(Fluids::lava())) {
+      const BlockState next = Blocks::LAVA_CAULDRON.defaultState();
+      world.setBlock(pos, next, 3);
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(next));
+      world.levelEvent(LevelEvents::SOUND_DRIP_LAVA_INTO_CAULDRON, pos, 0);
+    }
+    return;
+  }
+  if (state.is(Blocks::WATER_CAULDRON) && fluid.is(Fluids::water())) {
+    const int level =
+        static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
+    if (level < 3) {
+      const BlockState next =
+          state.with("level", detail::intDigitView(level + 1));
+      world.setBlock(pos, next, 3);
+      world.gameEvent(GameEventId::BlockChange, pos,
+                      GameEventContext::of(next));
+      world.levelEvent(LevelEvents::SOUND_DRIP_WATER_INTO_CAULDRON, pos, 0);
+    }
+  }
+}
+
+void bigDripleafOnProjectileHit(World &world, Pos pos, const BlockState &state) {
+  const int prevTilt =
+      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
+  world.setBlock(pos, state.with(PropertyKind::Tilt, std::uint8_t{3}), 2);
+  if (prevTilt != 3)
+    world.gameEvent(GameEventId::BlockChange, pos);
+  const float pitch = 0.8f + world.random.nextFloat() * 0.4f;
+  world.playSound("minecraft:block.big_dripleaf.tilt_down", SoundSource::Blocks,
+                  pos, 1.0f, pitch);
+  world.scheduleTick(pos, state.block(), 100);
+}
+
+void bigDripleafEntityInside(World &world, Pos pos, const BlockState &state,
+                             Entity &entity) {
+  if (propertyValue(state, PropertyKind::Tilt, 0) == 0 && entity.onGround &&
+      entity.position.y > static_cast<double>(pos.y) + 0.6875 &&
+      !world.hasNeighborSignal(pos)) {
+    world.setBlock(pos, state.with(PropertyKind::Tilt, std::uint8_t{1}), 2);
+    world.scheduleTick(pos, state.block(), 10);
+  }
+}
 
 // `World` declares `friend struct detail::WorldBehaviours;` so observer
 // callbacks can invoke `World::observerNotify` without widening `World`'s API.
@@ -1063,6 +1127,1125 @@ void driedGhastSetPlacedBy(World &world, Pos pos, const BlockState &state) {
                   SoundSource::Blocks, pos, 1.0f, 1.0f);
 }
 
+// ---- Wave 4: Cauldrons & Dripstone Drip ----
+bool isWaterAbove(const World &world, Pos pos) {
+  return fluidHasTag(
+      fluidStateOf(world.getBlock(pos.relative(Direction::Up))).getType(),
+      FluidTag::Water);
+}
+
+bool playerHasMatchingItem(const BlockUseContext &ctx,
+                           const ItemStack &needle) {
+  if (const auto *player =
+          dynamic_cast<const ServerPlayer *>(ctx.sourceEntity)) {
+    for (const auto &slot : player->inventory) {
+      if (!slot.empty() && slot.isSameItemSameComponents(needle))
+        return true;
+    }
+    return false;
+  }
+  if (ctx.getHotbarSlot) {
+    for (int slot = 0; slot < 9; ++slot) {
+      const ItemStack existing = ctx.getHotbarSlot(slot);
+      if (!existing.empty() && existing.isSameItemSameComponents(needle))
+        return true;
+    }
+  }
+  return false;
+}
+
+void cauldronCreateFilledResult(World &world, Pos pos, const BlockUseContext &ctx,
+                                const ItemStack &newItem,
+                                bool limitCreativeStackSize) {
+  if (limitCreativeStackSize && ctx.creative) {
+    if (!playerHasMatchingItem(ctx, newItem) && ctx.giveItem)
+      (void)ctx.giveItem(newItem);
+    return;
+  }
+  if (!ctx.creative && (!ctx.heldItem || ctx.heldItem->count <= 1) &&
+      ctx.setHotbarSlot && ctx.getHotbarSlot && ctx.selectedHotbarSlot >= 0 &&
+      ctx.selectedHotbarSlot <= 8 && ctx.heldItem &&
+      ctx.getHotbarSlot(ctx.selectedHotbarSlot) == *ctx.heldItem) {
+    ctx.setHotbarSlot(ctx.selectedHotbarSlot, newItem);
+    if (ctx.consumeHeldItem)
+      *ctx.consumeHeldItem = false;
+    return;
+  }
+  if (!ctx.creative && ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+  if (!newItem.empty()) {
+    if (!ctx.giveItem || !ctx.giveItem(newItem))
+      world.spawnItem(pos, newItem);
+  }
+}
+
+bool cauldronFillFromBucket(World &world, Pos pos, const BlockUseContext &ctx,
+                            const BlockState &targetState,
+                            std::string_view soundId, bool rejectUnderwater) {
+  if (rejectUnderwater && isWaterAbove(world, pos))
+    return true;
+  cauldronCreateFilledResult(world, pos, ctx,
+                             itemStack("minecraft:bucket", 1), true);
+  world.setBlock(pos, targetState, 3);
+  world.playSound(soundId, SoundSource::Blocks, pos, 1.0f, 1.0f);
+  world.gameEvent(GameEventId::FluidPlace, pos,
+                  GameEventContext::of(ctx.sourceEntity));
+  return true;
+}
+
+bool cauldronEmptyIntoBucket(World &world, Pos pos, const BlockUseContext &ctx,
+                             std::string_view filledBucketId,
+                             std::string_view soundId) {
+  cauldronCreateFilledResult(world, pos, ctx, itemStack(filledBucketId, 1),
+                             true);
+  world.setBlock(pos, Blocks::CAULDRON.defaultState(), 3);
+  world.playSound(soundId, SoundSource::Blocks, pos, 1.0f, 1.0f);
+  world.gameEvent(GameEventId::FluidPickup, pos,
+                  GameEventContext::of(ctx.sourceEntity));
+  return true;
+}
+
+void cauldronLowerFillLevel(World &world, Pos pos, const BlockState &state) {
+  const int newLevel = static_cast<int>(propertyValue(state, PropertyKind::Level, 1)) - 1;
+  const BlockState next =
+      newLevel <= 0
+          ? Blocks::CAULDRON.defaultState()
+          : state.with(PropertyKind::Level, static_cast<std::uint8_t>(newLevel));
+  world.setBlock(pos, next, 3);
+  world.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(next));
+}
+
+bool cauldronUseDefaultBucket(World &world, Pos pos, const BlockUseContext &ctx,
+                              std::string_view itemId) {
+  if (itemId == "minecraft:water_bucket") {
+    return cauldronFillFromBucket(
+        world, pos, ctx,
+        Blocks::WATER_CAULDRON.defaultState().with("level", "3"),
+        "minecraft:item.bucket.empty", false);
+  }
+  if (itemId == "minecraft:lava_bucket") {
+    return cauldronFillFromBucket(world, pos, ctx,
+                                  Blocks::LAVA_CAULDRON.defaultState(),
+                                  "minecraft:item.bucket.empty_lava", true);
+  }
+  if (itemId == "minecraft:powder_snow_bucket") {
+    return cauldronFillFromBucket(
+        world, pos, ctx,
+        Blocks::POWDER_SNOW_CAULDRON.defaultState().with("level", "3"),
+        "minecraft:item.bucket.empty_powder_snow", true);
+  }
+  return false;
+}
+
+bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
+                       const BlockUseContext &ctx) {
+  if (!ctx.heldItem || ctx.heldItem->empty())
+    return false;
+  const ItemStack &held = *ctx.heldItem;
+  const std::string_view itemId = held.id();
+
+  if (cauldronUseDefaultBucket(world, pos, ctx, itemId))
+    return true;
+
+  if (state.is(Blocks::CAULDRON)) {
+    if (itemId == "minecraft:potion" && potionIsWaterOnly(held)) {
+      cauldronCreateFilledResult(world, pos, ctx,
+                                 itemStack("minecraft:glass_bottle", 1), true);
+      world.setBlock(pos,
+                     Blocks::WATER_CAULDRON.defaultState().with("level", "1"),
+                     3);
+      world.playSound("minecraft:item.bottle.empty", SoundSource::Blocks, pos,
+                      1.0f, 1.0f);
+      world.gameEvent(GameEventId::FluidPlace, pos,
+                      GameEventContext::of(ctx.sourceEntity));
+      return true;
+    }
+    return false;
+  }
+
+  if (state.is(Blocks::LAVA_CAULDRON)) {
+    if (itemId == "minecraft:bucket") {
+      return cauldronEmptyIntoBucket(world, pos, ctx, "minecraft:lava_bucket",
+                                     "minecraft:item.bucket.fill_lava");
+    }
+    return false;
+  }
+
+  if (state.is(Blocks::POWDER_SNOW_CAULDRON)) {
+    if (itemId == "minecraft:bucket" &&
+        propertyValue(state, PropertyKind::Level, 1) == 3) {
+      return cauldronEmptyIntoBucket(world, pos, ctx,
+                                     "minecraft:powder_snow_bucket",
+                                     "minecraft:item.bucket.fill_powder_snow");
+    }
+    return false;
+  }
+
+  if (state.is(Blocks::WATER_CAULDRON)) {
+    const int level = static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
+    if (itemId == "minecraft:bucket" && level == 3) {
+      return cauldronEmptyIntoBucket(world, pos, ctx, "minecraft:water_bucket",
+                                     "minecraft:item.bucket.fill");
+    }
+    if (itemId == "minecraft:glass_bottle") {
+      cauldronCreateFilledResult(
+          world, pos, ctx,
+          makePotionStack("minecraft:potion", "minecraft:water", 1), true);
+      cauldronLowerFillLevel(world, pos, state);
+      world.playSound("minecraft:item.bottle.fill", SoundSource::Blocks, pos,
+                      1.0f, 1.0f);
+      world.gameEvent(GameEventId::FluidPickup, pos,
+                      GameEventContext::of(ctx.sourceEntity));
+      return true;
+    }
+    if (itemId == "minecraft:potion" && potionIsWaterOnly(held) && level < 3) {
+      cauldronCreateFilledResult(world, pos, ctx,
+                                 itemStack("minecraft:glass_bottle", 1), true);
+      world.setBlock(
+          pos, state.with("level", detail::intDigitView(level + 1)), 3);
+      world.playSound("minecraft:item.bottle.empty", SoundSource::Blocks, pos,
+                      1.0f, 1.0f);
+      world.gameEvent(GameEventId::FluidPlace, pos,
+                      GameEventContext::of(ctx.sourceEntity));
+      return true;
+    }
+    if (itemHasTag(itemId, "minecraft:cauldron_can_remove_dye").value_or(false)) {
+      if (!held.components || !held.components->dyedColor.has_value())
+        return false;
+      ItemStack washed = held;
+      auto comp = std::make_shared<ItemComponentData>(*held.components);
+      comp->dyedColor.reset();
+      washed.components = comp->empty() ? nullptr : std::move(comp);
+      if (ctx.setHotbarSlot && ctx.getHotbarSlot && ctx.selectedHotbarSlot >= 0 &&
+          ctx.selectedHotbarSlot <= 8 &&
+          ctx.getHotbarSlot(ctx.selectedHotbarSlot) == held) {
+        ctx.setHotbarSlot(ctx.selectedHotbarSlot, std::move(washed));
+        if (ctx.consumeHeldItem)
+          *ctx.consumeHeldItem = false;
+      } else {
+        if (!ctx.creative && ctx.consumeHeldItem)
+          *ctx.consumeHeldItem = true;
+        if (!ctx.giveItem || !ctx.giveItem(washed))
+          world.spawnItem(pos, washed);
+      }
+      cauldronLowerFillLevel(world, pos, state);
+      return true;
+    }
+    if (itemHasTag(itemId, "minecraft:banners").value_or(false)) {
+      if (!held.components)
+        return false;
+      const auto it =
+          held.components->extraComponents.find("minecraft:banner_patterns");
+      if (it == held.components->extraComponents.end() || !it->second.isList() ||
+          it->second.asList().empty()) {
+        return false;
+      }
+      ItemStack cleaned = held;
+      cleaned.count = 1;
+      auto comp = std::make_shared<ItemComponentData>(*held.components);
+      auto &layers =
+          comp->extraComponents["minecraft:banner_patterns"].asList();
+      layers.pop_back();
+      if (layers.empty())
+        comp->extraComponents.erase("minecraft:banner_patterns");
+      cleaned.components = comp->empty() ? nullptr : std::move(comp);
+      cauldronCreateFilledResult(world, pos, ctx, cleaned, false);
+      cauldronLowerFillLevel(world, pos, state);
+      return true;
+    }
+    if (itemId != "minecraft:shulker_box" &&
+        itemHasTag(itemId, "minecraft:shulker_boxes").value_or(false)) {
+      ItemStack cleaned = itemStack("minecraft:shulker_box", 1);
+      cleaned.components = held.components;
+      cauldronCreateFilledResult(world, pos, ctx, cleaned, false);
+      cauldronLowerFillLevel(world, pos, state);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool dripCanDripThroughWorld(World &world, Pos pos, const BlockState &s) {
+  if (s.isAir())
+    return true;
+  if (isSolidRenderState(s))
+    return false;
+  if (!fluidStateOf(s).isEmpty())
+    return false;
+  const VoxelShape shape = collisionShape(world, pos, s);
+  for (const ShapeBox &b : shape) {
+    if (b.x1 > 6.0 && b.x0 < 10.0 && b.y1 > 0.0 && b.y0 < 16.0 &&
+        b.z1 > 6.0 && b.z0 < 10.0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool dripCanDripState(const BlockState &s) {
+  return s.is(Blocks::POINTED_DRIPSTONE) &&
+         s.getView("vertical_direction") == "down" &&
+         s.getView("thickness") == "tip" && s.getView("waterlogged") != "true";
+}
+
+void cauldronTick(World &world, Pos pos, const BlockState &state, Random &) {
+  // Find stalactite tip within 1..10 blocks above cauldron.
+  std::optional<Pos> tipPos;
+  Pos cur = pos;
+  for (int i = 1; i < 11; ++i) {
+    cur = cur.relative(Direction::Up);
+    if (!detail::isInsideWorldY(world, cur.y))
+      return;
+    const BlockState s = world.getBlock(cur);
+    if (dripCanDripState(s)) {
+      tipPos = cur;
+      break;
+    }
+    if (!dripCanDripThroughWorld(world, cur, s))
+      return;
+  }
+  if (!tipPos)
+    return;
+
+  // Walk up from tip along downward pointed_dripstone to find root block.
+  std::optional<Pos> rootPos;
+  Pos r = *tipPos;
+  for (int i = 1; i < 11; ++i) {
+    r = r.relative(Direction::Up);
+    if (!detail::isInsideWorldY(world, r.y))
+      return;
+    const BlockState rs = world.getBlock(r);
+    if (!rs.is(Blocks::POINTED_DRIPSTONE) ||
+        rs.getView("vertical_direction") != "down") {
+      rootPos = r;
+      break;
+    }
+  }
+  if (!rootPos)
+    return;
+
+  const Pos abovePos = rootPos->relative(Direction::Up);
+  const BlockState aboveState = world.getBlock(abovePos);
+  const FluidState aboveFs = fluidStateOf(aboveState);
+  const Fluid &fluid =
+      (aboveState.is(Blocks::MUD) && !world.dimension().waterEvaporates)
+          ? Fluids::water()
+          : aboveFs.getType();
+  const bool canFill = fluid.is(Fluids::water()) ||
+                       (fluid.is(Fluids::lava()) && state.is(Blocks::CAULDRON));
+  if (canFill)
+    detail::cauldronReceiveDrip(world, pos, fluid);
+}
+
+// ---- Wave 4: BubbleColumn, Water (26.1 LiquidBlock bubble check), Ice, Snow ----
+bool bubbleColumnCanOccupyLocal(const BlockState &occupyState) {
+  if (occupyState.is(Blocks::BUBBLE_COLUMN))
+    return true;
+  const FluidState fluid = fluidStateOf(occupyState);
+  return fluidHasTag(fluid.getType(), FluidTag::Water) &&
+         isLiquidBlock(occupyState) && fluid.isSource() &&
+         fluid.getAmount() >= 8;
+}
+
+void bubbleColumnUpdateColumnLocal(World &world, Pos occupyAt) {
+  const BlockState occupyState = world.getBlock(occupyAt);
+  if (!bubbleColumnCanOccupyLocal(occupyState))
+    return;
+  const BlockState belowState = world.getBlock(occupyAt.relative(Direction::Down));
+  BlockState columnState;
+  if (belowState.is(Blocks::BUBBLE_COLUMN)) {
+    columnState = belowState;
+  } else if (world
+                 .hasBlockTag(belowState,
+                              "minecraft:enables_bubble_column_push_up")
+                 .value_or(false)) {
+    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
+                                                            std::uint8_t{0});
+  } else if (world
+                 .hasBlockTag(belowState,
+                              "minecraft:enables_bubble_column_drag_down")
+                 .value_or(false)) {
+    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
+                                                            std::uint8_t{1});
+  } else {
+    columnState = occupyState.is(Blocks::BUBBLE_COLUMN)
+                      ? Blocks::WATER.defaultState()
+                      : occupyState;
+  }
+  world.setBlock(occupyAt, columnState, 2);
+  Pos pos = occupyAt.relative(Direction::Up);
+  while (bubbleColumnCanOccupyLocal(world.getBlock(pos))) {
+    if (!world.setBlock(pos, columnState, 2))
+      return;
+    pos = pos.relative(Direction::Up);
+  }
+}
+
+bool bubbleColumnCanSurvive(World &world, Pos pos, const BlockState &) {
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  return below.is(Blocks::BUBBLE_COLUMN) ||
+         world.hasBlockTag(below, "minecraft:enables_bubble_column_push_up")
+             .value_or(false) ||
+         world.hasBlockTag(below, "minecraft:enables_bubble_column_drag_down")
+             .value_or(false);
+}
+
+BlockState bubbleColumnUpdateShape(World &world, Pos pos, const BlockState &state,
+                                   Direction direction, Pos,
+                                   const BlockState &neighbor) {
+  world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                          Fluids::water().tickDelay());
+  if (!bubbleColumnCanSurvive(world, pos, state) ||
+      direction == Direction::Down ||
+      (direction == Direction::Up && !neighbor.is(Blocks::BUBBLE_COLUMN) &&
+       bubbleColumnCanOccupyLocal(neighbor))) {
+    world.scheduleTick(pos, Blocks::BUBBLE_COLUMN, 5);
+  }
+  return state;
+}
+
+bool waterShouldBubbleColumnOccupy(const BlockState &state) {
+  const FluidState fs = fluidStateOf(state);
+  return fluidHasTag(fs.getType(), FluidTag::Water) && fs.isSource() &&
+         fs.isFull();
+}
+
+void waterTryScheduleBubbleColumn(World &world, Pos pos,
+                                  const BlockState &stateBelow) {
+  if (world.hasBlockTag(stateBelow, "minecraft:enables_bubble_column_drag_down")
+          .value_or(false) ||
+      world.hasBlockTag(stateBelow, "minecraft:enables_bubble_column_push_up")
+          .value_or(false)) {
+    world.scheduleTick(pos, Blocks::WATER, 20);
+  }
+}
+
+void waterOnPlaceWithBubble(World &world, Pos pos, const BlockState &state,
+                            const BlockState &, bool) {
+  liquidOnPlace(world, pos, state);
+  if (waterShouldBubbleColumnOccupy(state))
+    waterTryScheduleBubbleColumn(world, pos,
+                                 world.getBlock(pos.relative(Direction::Down)));
+}
+
+void waterNeighborChangedWithBubble(World &world, Pos pos,
+                                    const BlockState &state, const BlockRef &,
+                                    bool) {
+  liquidNeighborChanged(world, pos, state);
+  if (waterShouldBubbleColumnOccupy(state))
+    waterTryScheduleBubbleColumn(world, pos,
+                                 world.getBlock(pos.relative(Direction::Down)));
+}
+
+BlockState waterUpdateShapeWithBubble(World &world, Pos pos,
+                                      const BlockState &state,
+                                      Direction direction, Pos,
+                                      const BlockState &neighbor) {
+  liquidUpdateShape(world, pos, state, neighbor);
+  if (direction == Direction::Down && waterShouldBubbleColumnOccupy(state))
+    waterTryScheduleBubbleColumn(world, pos, neighbor);
+  return state;
+}
+
+void waterTickWithBubble(World &world, Pos pos, const BlockState &state,
+                         Random &) {
+  if (waterShouldBubbleColumnOccupy(state))
+    bubbleColumnUpdateColumnLocal(world, pos);
+}
+
+void icePlayerDestroy(World &world, Pos pos, const BlockState &) {
+  // TODO: BlockInteractionBehaviours::playerDestroy(World&, Pos, const BlockState&)
+  // lacks the breaking ItemStack tool parameter, so EnchantmentTags.PREVENTS_ICE_MELTING
+  // (silk_touch) cannot yet bypass ice->water conversion here.
+  if (world.dimension().waterEvaporates) {
+    world.removeBlock(pos, false);
+    return;
+  }
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  if (blocksMotion(below) || below.block().isLiquid())
+    world.setBlock(pos, Blocks::WATER.defaultState(), 3);
+}
+
+bool snowCanSurvive(World &world, Pos pos, const BlockState &) {
+  const Pos belowPos = pos.relative(Direction::Down);
+  const BlockState below = world.getBlock(belowPos);
+  if (world.hasBlockTag(below, "minecraft:cannot_support_snow_layer")
+          .value_or(false)) {
+    return false;
+  }
+  if (world.hasBlockTag(below, "minecraft:support_override_snow_layer")
+          .value_or(false)) {
+    return true;
+  }
+  if (below.is(Blocks::SNOW) &&
+      propertyValue(below, PropertyKind::Layers, 1) == 8) {
+    return true;
+  }
+  return faceSturdy(world, belowPos, below, Direction::Up, SupportType::Full);
+}
+
+BlockState snowUpdateShape(World &world, Pos pos, const BlockState &state,
+                           Direction, Pos, const BlockState &) {
+  return snowCanSurvive(world, pos, state) ? state : airState();
+}
+
+bool snowCanBeReplaced(const BlockState &state, const BlockPlaceContext &ctx) {
+  const int layers = static_cast<int>(propertyValue(state, PropertyKind::Layers, 1));
+  if (!ctx.heldItem || ctx.heldItem->id() != "minecraft:snow" || layers >= 8)
+    return layers == 1;
+  return ctx.replacingClickedOnBlock ? (ctx.clickedFace == Direction::Up) : true;
+}
+
+std::optional<BlockState>
+snowGetStateForPlacement(World &world, const Block &block,
+                         const BlockPlaceContext &ctx) {
+  const BlockState existing = world.getBlock(ctx.targetPos);
+  if (existing.is(Blocks::SNOW)) {
+    const int layers =
+        static_cast<int>(propertyValue(existing, PropertyKind::Layers, 1));
+    return existing.with("layers",
+                         detail::intDigitView(std::min(8, layers + 1)));
+  }
+  return block.defaultState();
+}
+
+// ---- Wave 4: Dripleaves & PointedDripstone ----
+void bigDripleafResetTilt(World &world, Pos pos, const BlockState &state) {
+  const int previousTilt =
+      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
+  world.setBlock(pos, state.with(PropertyKind::Tilt, std::uint8_t{0}), 2);
+  if (previousTilt != 0) {
+    world.gameEvent(GameEventId::BlockChange, pos);
+    const float pitch = 0.8f + world.random.nextFloat() * 0.4f;
+    world.playSound("minecraft:block.big_dripleaf.tilt_up", SoundSource::Blocks,
+                    pos, 1.0f, pitch);
+  }
+}
+
+bool bigDripleafCanSurvive(World &world, Pos pos, const BlockState &) {
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  return below.is(Blocks::BIG_DRIPLEAF) ||
+         below.is(Blocks::BIG_DRIPLEAF_STEM) ||
+         world.hasBlockTag(below, "minecraft:supports_big_dripleaf")
+             .value_or(false);
+}
+
+std::optional<BlockState>
+bigDripleafGetStateForPlacement(World &world, const Block &block,
+                                const BlockPlaceContext &ctx) {
+  const BlockState below = world.getBlock(ctx.targetPos.relative(Direction::Down));
+  const FluidState fs = fluidStateOf(world.getBlock(ctx.targetPos));
+  const bool belowDripleaf =
+      below.is(Blocks::BIG_DRIPLEAF) || below.is(Blocks::BIG_DRIPLEAF_STEM);
+  const Direction facing =
+      belowDripleaf ? directionOf(below) : opposite(ctx.horizontalFacing);
+  return block.defaultState()
+      .with("waterlogged", fs.isSourceOfType(Fluids::water()) ? "true" : "false")
+      .with("facing", directionName(facing));
+}
+
+BlockState bigDripleafUpdateShape(World &world, Pos pos, const BlockState &state,
+                                  Direction direction, Pos,
+                                  const BlockState &neighbor) {
+  if (direction == Direction::Down && !bigDripleafCanSurvive(world, pos, state))
+    return airState();
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  if (direction == Direction::Up && neighbor.is(Blocks::BIG_DRIPLEAF)) {
+    return Blocks::BIG_DRIPLEAF_STEM.defaultState()
+        .with("waterlogged", waterloggedOf(state) ? "true" : "false")
+        .with("facing", state.getView("facing"));
+  }
+  return state;
+}
+
+void bigDripleafNeighborChanged(World &world, Pos pos, const BlockState &state,
+                                const BlockRef &, bool) {
+  if (world.hasNeighborSignal(pos))
+    bigDripleafResetTilt(world, pos, state);
+}
+
+bool bigDripleafStemCanSurviveLocal(World &world, Pos pos, const BlockState &) {
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  const BlockState above = world.getBlock(pos.relative(Direction::Up));
+  const bool belowOk =
+      below.is(Blocks::BIG_DRIPLEAF_STEM) ||
+      world.hasBlockTag(below, "minecraft:supports_big_dripleaf")
+          .value_or(false);
+  const bool aboveOk =
+      above.is(Blocks::BIG_DRIPLEAF_STEM) || above.is(Blocks::BIG_DRIPLEAF);
+  return belowOk && aboveOk;
+}
+
+BlockState bigDripleafStemUpdateShape(World &world, Pos pos,
+                                      const BlockState &state,
+                                      Direction direction, Pos,
+                                      const BlockState &) {
+  if ((direction == Direction::Down || direction == Direction::Up) &&
+      !bigDripleafStemCanSurviveLocal(world, pos, state)) {
+    world.scheduleTick(pos, state.block(), 1);
+  }
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  return state;
+}
+
+bool smallDripleafCanSurvive(World &world, Pos pos, const BlockState &state) {
+  if (state.getView("half") == "upper") {
+    const BlockState below = world.getBlock(pos.relative(Direction::Down));
+    return below.is(Blocks::SMALL_DRIPLEAF) &&
+           below.getView("half") == "lower";
+  }
+  const BlockState below = world.getBlock(pos.relative(Direction::Down));
+  if (world.hasBlockTag(below, "minecraft:supports_small_dripleaf")
+          .value_or(false)) {
+    return true;
+  }
+  const FluidState atPos = fluidStateOf(world.getBlock(pos));
+  return atPos.isSourceOfType(Fluids::water()) &&
+         (world.hasBlockTag(below, "minecraft:dirt").value_or(false) ||
+          below.is(Blocks::FARMLAND));
+}
+
+std::optional<BlockState>
+smallDripleafGetStateForPlacement(World &world, const Block &block,
+                                  const BlockPlaceContext &ctx) {
+  if (ctx.targetPos.y >= world.maxY() - 1)
+    return std::nullopt;
+  const Pos abovePos = ctx.targetPos.relative(Direction::Up);
+  const BlockState aboveState = world.getBlock(abovePos);
+  BlockPlaceContext aboveCtx = ctx;
+  aboveCtx.clickedPos = abovePos;
+  aboveCtx.targetPos = abovePos;
+  aboveCtx.replacingClickedOnBlock = false;
+  if (!aboveState.isAir() &&
+      !aboveState.block().canBeReplaced(aboveState, aboveCtx)) {
+    return std::nullopt;
+  }
+  const FluidState fs = fluidStateOf(world.getBlock(ctx.targetPos));
+  return block.defaultState()
+      .with("half", "lower")
+      .with("waterlogged", fs.isSourceOfType(Fluids::water()) ? "true" : "false")
+      .with("facing", directionName(opposite(ctx.horizontalFacing)));
+}
+
+void smallDripleafSetPlacedBy(World &world, Pos pos, const BlockState &state) {
+  const Pos abovePos = pos.relative(Direction::Up);
+  const FluidState aboveFluid = fluidStateOf(world.getBlock(abovePos));
+  world.setBlock(
+      abovePos,
+      Blocks::SMALL_DRIPLEAF.defaultState()
+          .with("half", "upper")
+          .with("waterlogged",
+                aboveFluid.isSourceOfType(Fluids::water()) ? "true" : "false")
+          .with("facing", state.getView("facing")),
+      3);
+}
+
+BlockState smallDripleafUpdateShape(World &world, Pos pos,
+                                    const BlockState &state, Direction direction,
+                                    Pos, const BlockState &neighbor) {
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  const bool isLower = state.getView("half") == "lower";
+  if ((direction == Direction::Up && isLower) ||
+      (direction == Direction::Down && !isLower)) {
+    if (!neighbor.is(Blocks::SMALL_DRIPLEAF) ||
+        neighbor.getView("half") == state.getView("half")) {
+      return airState();
+    }
+  }
+  if (isLower && direction == Direction::Down &&
+      !smallDripleafCanSurvive(world, pos, state)) {
+    return airState();
+  }
+  return state;
+}
+
+void smallDripleafPlayerWillDestroy(World &world, Pos pos,
+                                    const BlockState &state, bool creative) {
+  if (!creative || state.getView("half") != "upper")
+    return;
+  const Pos bottomPos = pos.relative(Direction::Down);
+  const BlockState bottomState = world.getBlock(bottomPos);
+  if (bottomState.is(Blocks::SMALL_DRIPLEAF) &&
+      bottomState.getView("half") == "lower") {
+    const BlockState replacement =
+        fluidStateOf(bottomState).isSourceOfType(Fluids::water())
+            ? Blocks::WATER.defaultState()
+            : airState();
+    world.setBlock(bottomPos, replacement, 35);
+    world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, bottomPos,
+                               bottomState);
+  }
+}
+
+bool isPointedDripstoneWithDir(const BlockState &state, Direction dir) {
+  return state.is(Blocks::POINTED_DRIPSTONE) &&
+         state.getView("vertical_direction") == directionName(dir);
+}
+
+bool isValidPointedDripstonePlacement(World &world, Pos pos,
+                                      Direction tipDirection) {
+  const Pos behindPos = pos.relative(opposite(tipDirection));
+  const BlockState behindState = world.getBlock(behindPos);
+  return faceSturdy(world, behindPos, behindState, tipDirection) ||
+         isPointedDripstoneWithDir(behindState, tipDirection);
+}
+
+std::optional<Direction> calculateDripstoneTipDirection(World &world, Pos pos,
+                                                        Direction defaultDir) {
+  if (isValidPointedDripstonePlacement(world, pos, defaultDir))
+    return defaultDir;
+  if (isValidPointedDripstonePlacement(world, pos, opposite(defaultDir)))
+    return opposite(defaultDir);
+  return std::nullopt;
+}
+
+std::string_view calculateDripstoneThickness(World &world, Pos pos,
+                                             Direction tipDir,
+                                             bool mergeOpposingTips) {
+  const Direction baseDir = opposite(tipDir);
+  const BlockState inFront = world.getBlock(pos.relative(tipDir));
+  if (isPointedDripstoneWithDir(inFront, baseDir)) {
+    return (!mergeOpposingTips && inFront.getView("thickness") != "tip_merge")
+               ? "tip"
+               : "tip_merge";
+  }
+  if (!isPointedDripstoneWithDir(inFront, tipDir))
+    return "tip";
+  const std::string_view frontThick = inFront.getView("thickness");
+  if (frontThick == "tip" || frontThick == "tip_merge")
+    return "frustum";
+  const BlockState behind = world.getBlock(pos.relative(baseDir));
+  return !isPointedDripstoneWithDir(behind, tipDir) ? "base" : "middle";
+}
+
+bool pointedDripstoneCanSurvive(World &world, Pos pos, const BlockState &state) {
+  const Direction tipDir = state.getView("vertical_direction") == "down"
+                               ? Direction::Down
+                               : Direction::Up;
+  return isValidPointedDripstonePlacement(world, pos, tipDir);
+}
+
+std::optional<BlockState>
+pointedDripstoneGetStateForPlacement(World &world, const Block &block,
+                                      const BlockPlaceContext &ctx) {
+  Direction nearestVertical = Direction::Down;
+  for (Direction d : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+    if (d == Direction::Up || d == Direction::Down) {
+      nearestVertical = d;
+      break;
+    }
+  }
+  const auto tipDir = calculateDripstoneTipDirection(
+      world, ctx.targetPos, opposite(nearestVertical));
+  if (!tipDir)
+    return std::nullopt;
+  const bool mergeOpposingTips = !ctx.sneaking;
+  const std::string_view thickness = calculateDripstoneThickness(
+      world, ctx.targetPos, *tipDir, mergeOpposingTips);
+  const bool wl =
+      fluidStateOf(world.getBlock(ctx.targetPos)).isSourceOfType(Fluids::water());
+  return block.defaultState()
+      .with("vertical_direction", directionName(*tipDir))
+      .with("thickness", thickness)
+      .with("waterlogged", wl ? "true" : "false");
+}
+
+BlockState pointedDripstoneUpdateShape(World &world, Pos pos,
+                                       const BlockState &state,
+                                       Direction direction, Pos,
+                                       const BlockState &) {
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  if (direction != Direction::Up && direction != Direction::Down)
+    return state;
+  const Direction tipDir = state.getView("vertical_direction") == "down"
+                               ? Direction::Down
+                               : Direction::Up;
+  if (tipDir == Direction::Down && world.hasScheduledTick(pos, state.block()))
+    return state;
+  if (direction == opposite(tipDir) &&
+      !isValidPointedDripstonePlacement(world, pos, tipDir)) {
+    world.scheduleTick(pos, state.block(), tipDir == Direction::Down ? 2 : 1);
+    return state;
+  }
+  const bool mergeOpposing = state.getView("thickness") == "tip_merge";
+  const std::string_view nextThick =
+      calculateDripstoneThickness(world, pos, tipDir, mergeOpposing);
+  return state.with("thickness", nextThick);
+}
+
+void pointedDripstoneTick(World &world, Pos pos, const BlockState &state,
+                          Random &) {
+  if (state.getView("vertical_direction") == "up" &&
+      !isValidPointedDripstonePlacement(world, pos, Direction::Up)) {
+    detail::destroyBlockWithFluidFallback(world, pos, true);
+    return;
+  }
+  Pos fallPos = pos;
+  BlockState fallState = state;
+  while (isPointedDripstoneWithDir(fallState, Direction::Down)) {
+    auto *falling = FallingBlockEntity::fall(world, fallPos, fallState);
+    const std::string_view thick = fallState.getView("thickness");
+    if (thick == "tip" || thick == "tip_merge") {
+      const int size = std::max(1 + pos.y - fallPos.y, 6);
+      if (falling)
+        falling->setHurtsEntities(1.0f * static_cast<float>(size), 40);
+      break;
+    }
+    fallPos = fallPos.relative(Direction::Down);
+    fallState = world.getBlock(fallPos);
+  }
+}
+
+// ---- Wave 4: EndPortalFrame, RespawnAnchor, DragonEgg, Misc Special ----
+Pos dirStep(Direction d) noexcept {
+  switch (d) {
+  case Direction::Down:
+    return {0, -1, 0};
+  case Direction::Up:
+    return {0, 1, 0};
+  case Direction::North:
+    return {0, 0, -1};
+  case Direction::South:
+    return {0, 0, 1};
+  case Direction::West:
+    return {-1, 0, 0};
+  case Direction::East:
+    return {1, 0, 0};
+  }
+  return {0, 0, 0};
+}
+
+Pos crossVec(Pos a, Pos b) noexcept {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z,
+          a.x * b.y - a.y * b.x};
+}
+
+bool endPortalPatternMatchesAt(const World &world, Pos origin,
+                               Direction forwards, Direction up) {
+  static constexpr std::array<std::string_view, 5> kAisle = {
+      "?vvv?", ">\?\?\?<", ">\?\?\?<", ">\?\?\?<", "?^^^?"};
+  const Pos upVec = dirStep(up);
+  const Pos rightVec = crossVec(dirStep(forwards), upVec);
+  for (int down = 0; down < 5; ++down) {
+    for (int right = 0; right < 5; ++right) {
+      const char ch = kAisle[static_cast<std::size_t>(down)]
+                            [static_cast<std::size_t>(right)];
+      if (ch == '?')
+        continue;
+      const Pos p{
+          origin.x + upVec.x * (-down) + rightVec.x * right,
+          origin.y + upVec.y * (-down) + rightVec.y * right,
+          origin.z + upVec.z * (-down) + rightVec.z * right,
+      };
+      const BlockState s = world.getBlock(p);
+      if (!s.is(Blocks::END_PORTAL_FRAME) || s.getView("eye") != "true")
+        return false;
+      std::string_view expectedFacing = "north";
+      if (ch == '^')
+        expectedFacing = "south";
+      else if (ch == '>')
+        expectedFacing = "west";
+      else if (ch == '<')
+        expectedFacing = "east";
+      if (s.getView("facing") != expectedFacing)
+        return false;
+    }
+  }
+  return true;
+}
+
+std::optional<Pos> findEndPortalFrontTopLeft(const World &world, Pos origin) {
+  for (int dx = 0; dx < 5; ++dx) {
+    for (int dy = 0; dy < 5; ++dy) {
+      for (int dz = 0; dz < 5; ++dz) {
+        const Pos testPos{origin.x + dx, origin.y + dy, origin.z + dz};
+        for (Direction forwards : detail::kAllDirections) {
+          for (Direction up : detail::kAllDirections) {
+            if (up == forwards || up == opposite(forwards))
+              continue;
+            if (endPortalPatternMatchesAt(world, testPos, forwards, up))
+              return testPos;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool endPortalFrameUseItemOn(World &world, Pos pos, const BlockState &state,
+                             const BlockUseContext &ctx) {
+  if (!ctx.heldItem || ctx.heldItem->id() != "minecraft:ender_eye")
+    return false;
+  if (state.getView("eye") == "true")
+    return false;
+  world.setBlock(pos, state.with("eye", "true"), 2);
+  world.updateNeighbourForOutputSignal(pos, Blocks::END_PORTAL_FRAME);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+  world.levelEvent(LevelEvents::END_PORTAL_FRAME_FILL, pos, 0);
+  if (const auto frontTopLeft = findEndPortalFrontTopLeft(world, pos)) {
+    const Pos base{frontTopLeft->x - 3, frontTopLeft->y, frontTopLeft->z - 3};
+    for (int x = 0; x < 3; ++x) {
+      for (int z = 0; z < 3; ++z) {
+        const Pos portalPos{base.x + x, base.y, base.z + z};
+        detail::destroyBlockWithFluidFallback(world, portalPos, true);
+        world.setBlock(portalPos, Blocks::END_PORTAL.defaultState(), 2);
+      }
+    }
+    world.levelEvent(LevelEvents::SOUND_END_PORTAL_SPAWN,
+                     {base.x + 1, base.y, base.z + 1}, 0);
+  }
+  return true;
+}
+
+bool respawnAnchorUseItemOn(World &world, Pos pos, const BlockState &state,
+                            const BlockUseContext &ctx) {
+  if (!ctx.heldItem || ctx.heldItem->id() != "minecraft:glowstone")
+    return false;
+  const int charges =
+      static_cast<int>(propertyValue(state, PropertyKind::Charges, 0));
+  if (charges >= 4)
+    return false;
+  const BlockState next = state.with("charges", detail::intDigitView(charges + 1));
+  world.setBlock(pos, next, 3);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, next));
+  world.playSound("minecraft:block.respawn_anchor.charge", SoundSource::Blocks,
+                  pos, 1.0f, 1.0f);
+  if (ctx.consumeHeldItem)
+    *ctx.consumeHeldItem = true;
+  return true;
+}
+
+bool respawnAnchorCanSetSpawn(const World &world) noexcept {
+  const DimensionTypeSpec &dim = world.dimension();
+  return dim.id == "minecraft:the_nether" ||
+         (!dim.bedWorks && dim.waterEvaporates && dim.fastLava);
+}
+
+bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                                 const BlockUseContext &ctx) {
+  const int charges =
+      static_cast<int>(propertyValue(state, PropertyKind::Charges, 0));
+  if (charges == 0)
+    return false;
+  if (!respawnAnchorCanSetSpawn(world)) {
+    world.removeBlock(pos, false);
+    const Vec3 boomPos{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    // TODO: support custom ExplosionDamageCalculator for water-adjacent resistance override.
+    const DamageSource src =
+        DamageSource::fromKind(DamageKind::Explosion, nullptr, nullptr, boomPos);
+    world.explode(nullptr, boomPos, 5.0f, true, &src,
+                  ExplosionInteraction::Block);
+    return true;
+  }
+  if (auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity)) {
+    const std::string &dimId = world.dimensionId();
+    if (!player->respawnPos || *player->respawnPos != pos ||
+        player->respawnDimensionId != dimId) {
+      player->respawnPos = pos;
+      player->respawnDimensionId = dimId;
+      player->respawnYaw = 0.0f;
+      world.playSound("minecraft:block.respawn_anchor.set_spawn",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
+      return true;
+    }
+  }
+  return true;
+}
+
+void dragonEggOnPlace(World &world, Pos pos, const BlockState &state,
+                      const BlockState &oldState, bool) {
+  if (!oldState.sameBlock(state))
+    world.scheduleTick(pos, state.block(), 5);
+}
+
+BlockState dragonEggUpdateShape(World &world, Pos pos, const BlockState &state,
+                                Direction, Pos, const BlockState &) {
+  world.scheduleTick(pos, state.block(), 5);
+  return state;
+}
+
+bool dragonEggUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                             const BlockUseContext &) {
+  // TODO: DragonEggBlock.attack (left-click teleport) awaits a BlockInteractionBehaviours::attack hook.
+  const WorldBorder &border = world.worldBorder();
+  for (int i = 0; i < 1000; ++i) {
+    const int dx = world.random.nextInt(16) - world.random.nextInt(16);
+    const int dy = world.random.nextInt(8) - world.random.nextInt(8);
+    const int dz = world.random.nextInt(16) - world.random.nextInt(16);
+    const Pos testPos{pos.x + dx, pos.y + dy, pos.z + dz};
+    if (detail::isInsideWorldY(world, testPos.y) &&
+        detail::isInsideWorldY(world, testPos.y - 1) &&
+        world.getBlock(testPos).isAir() &&
+        !world.getBlock(testPos.relative(Direction::Down)).isAir() &&
+        border.isWithinBounds(testPos)) {
+      world.setBlock(testPos, state, 2);
+      world.removeBlock(pos, false);
+      return true;
+    }
+  }
+  return true;
+}
+
+bool redstoneOreUseItemOn(World &world, Pos pos, const BlockState &state,
+                          const BlockUseContext &ctx) {
+  // TODO: RedStoneOreBlock.attack (left-click lighting) awaits a BlockInteractionBehaviours::attack hook.
+  if (state.getView("lit") != "true")
+    world.setBlock(pos, state.with("lit", "true"), 3);
+
+  if (ctx.heldItem && !ctx.heldItem->empty()) {
+    const Item *item = ctx.heldItem->item();
+    if (item && item->behavior() == ItemBehaviorKind::Block &&
+        !item->primaryBlockName().empty()) {
+      if (const Block *placeBlock = findBlockByName(item->primaryBlockName())) {
+        const Pos targetPos = pos.relative(ctx.clickedFace);
+        if (world.isLoaded(targetPos)) {
+          const BlockState existing = world.getBlock(targetPos);
+          BlockPlaceContext placeCtx;
+          placeCtx.clickedPos = pos;
+          placeCtx.targetPos = targetPos;
+          placeCtx.clickedFace = ctx.clickedFace;
+          placeCtx.horizontalFacing = ctx.playerHorizontalFacing;
+          placeCtx.playerYaw = ctx.playerYaw;
+          placeCtx.playerPitch = ctx.playerPitch;
+          placeCtx.hitX = ctx.hitX;
+          placeCtx.hitY = ctx.hitY;
+          placeCtx.hitZ = ctx.hitZ;
+          placeCtx.sneaking = ctx.sneaking;
+          placeCtx.replacingClickedOnBlock = false;
+          placeCtx.heldItem = ctx.heldItem;
+          placeCtx.sourceEntity = ctx.sourceEntity;
+          if (existing.isAir() ||
+              existing.block().canBeReplaced(existing, placeCtx)) {
+            if (auto placed = placeBlock->getStateForPlacement(world, placeCtx);
+                placed && placeBlock->canSurvive(world, targetPos, *placed)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void tripWirePlayerWillDestroy(World &, Pos, const BlockState &, bool) {
+  // TODO: TripWireBlock.playerWillDestroy requires breaker/held-item (Items.SHEARS) to set
+  // DISARMED=true and emit GameEvent.SHEAR before removal; BlockInteractionBehaviours::playerWillDestroy
+  // currently receives only (world, pos, state, creative).
+}
+
+int scaffoldingComputeDistance(World &world, Pos pos) {
+  const Pos belowPos = pos.relative(Direction::Down);
+  const BlockState belowState = world.getBlock(belowPos);
+  int distance = 7;
+  if (belowState.is(Blocks::SCAFFOLDING)) {
+    distance =
+        static_cast<int>(propertyValue(belowState, PropertyKind::Distance, 7));
+  } else if (faceSturdy(world, belowPos, belowState, Direction::Up)) {
+    return 0;
+  }
+  for (Direction d : detail::kHorizontalDirections) {
+    const BlockState relativeState = world.getBlock(pos.relative(d));
+    if (!relativeState.is(Blocks::SCAFFOLDING))
+      continue;
+    const int neighborDist = static_cast<int>(
+        propertyValue(relativeState, PropertyKind::Distance, 7));
+    distance = std::min(distance, neighborDist + 1);
+    if (distance == 1)
+      break;
+  }
+  return distance;
+}
+
+bool scaffoldingCanBeReplaced(const BlockState &, const BlockPlaceContext &ctx) {
+  return ctx.heldItem && ctx.heldItem->id() == "minecraft:scaffolding";
+}
+
+std::optional<BlockState>
+scaffoldingGetStateForPlacement(World &world, const Block &block,
+                                const BlockPlaceContext &ctx) {
+  const int distance = scaffoldingComputeDistance(world, ctx.targetPos);
+  const bool wl =
+      fluidStateOf(world.getBlock(ctx.targetPos)).isSourceOfType(Fluids::water());
+  const bool bottom =
+      distance > 0 &&
+      !world.getBlock(ctx.targetPos.relative(Direction::Down))
+           .is(Blocks::SCAFFOLDING);
+  return block.defaultState()
+      .with("waterlogged", wl ? "true" : "false")
+      .with("distance", detail::intDigitView(distance))
+      .with("bottom", bottom ? "true" : "false");
+}
+
+void scaffoldingOnPlace(World &world, Pos pos, const BlockState &state,
+                        const BlockState &, bool) {
+  world.scheduleTick(pos, state.block(), 1);
+}
+
+BlockState scaffoldingUpdateShape(World &world, Pos pos, const BlockState &state,
+                                  Direction, Pos, const BlockState &) {
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
+  world.scheduleTick(pos, state.block(), 1);
+  return state;
+}
+
+bool scaffoldingCanSurvive(World &world, Pos pos, const BlockState &) {
+  return scaffoldingComputeDistance(world, pos) < 7;
+}
+
+bool lightUseWithoutItem(World &world, Pos pos, const BlockState &state,
+                         const BlockUseContext &ctx) {
+  // TODO: LightBlock.useWithoutItem checks player.canUseGameMasterBlocks() (creative && op >= 2);
+  // Session gates OP permission level, so core uses ctx.creative here.
+  if (ctx.creative) {
+    const int level =
+        static_cast<int>(propertyValue(state, PropertyKind::Level, 15));
+    const int nextLevel = (level + 1) % 16;
+    world.setBlock(pos, state.with("level", detail::intDigitView(nextLevel)), 2);
+    return true;
+  }
+  return true;
+}
+
+std::optional<BlockState>
+endRodGetStateForPlacement(World &world, const Block &block,
+                           const BlockPlaceContext &ctx) {
+  const Direction face = ctx.clickedFace;
+  const BlockState behind =
+      world.getBlock(ctx.targetPos.relative(opposite(face)));
+  const Direction placedFacing =
+      (behind.is(Blocks::END_ROD) && directionOf(behind) == face)
+          ? opposite(face)
+          : face;
+  return block.defaultState().with("facing", directionName(placedFacing));
+}
+
+std::optional<BlockState>
+infestedDeepslateGetStateForPlacement(World &, const Block &block,
+                                      const BlockPlaceContext &ctx) {
+  const char *axis =
+      (ctx.clickedFace == Direction::Up || ctx.clickedFace == Direction::Down)
+          ? "y"
+          : (ctx.clickedFace == Direction::East ||
+             ctx.clickedFace == Direction::West)
+                ? "x"
+                : "z";
+  return block.defaultState().with("axis", axis);
+}
+
 } // namespace
 
 void tripWireHookCalculateState(
@@ -1265,6 +2448,57 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::DRIED_GHAST,
        [](Block &, BlockBehaviours &beh) {
          beh.tick = &driedGhastTick;
+       }},
+      {&Blocks::CAULDRON,
+       [](Block &, BlockBehaviours &beh) {
+         beh.tick = &cauldronTick;
+       }},
+      {&Blocks::WATER_CAULDRON,
+       [](Block &, BlockBehaviours &beh) {
+         beh.tick = &cauldronTick;
+       }},
+      {&Blocks::BUBBLE_COLUMN,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &bubbleColumnUpdateShape;
+       }},
+      {&Blocks::WATER,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &waterOnPlaceWithBubble;
+         beh.neighborChanged = &waterNeighborChangedWithBubble;
+         beh.updateShape = &waterUpdateShapeWithBubble;
+         beh.tick = &waterTickWithBubble;
+       }},
+      {&Blocks::SNOW,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &snowUpdateShape;
+       }},
+      {&Blocks::BIG_DRIPLEAF,
+       [](Block &, BlockBehaviours &beh) {
+         beh.neighborChanged = &bigDripleafNeighborChanged;
+         beh.updateShape = &bigDripleafUpdateShape;
+       }},
+      {&Blocks::BIG_DRIPLEAF_STEM,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &bigDripleafStemUpdateShape;
+       }},
+      {&Blocks::SMALL_DRIPLEAF,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &smallDripleafUpdateShape;
+       }},
+      {&Blocks::POINTED_DRIPSTONE,
+       [](Block &, BlockBehaviours &beh) {
+         beh.updateShape = &pointedDripstoneUpdateShape;
+         beh.tick = &pointedDripstoneTick;
+       }},
+      {&Blocks::DRAGON_EGG,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &dragonEggOnPlace;
+         beh.updateShape = &dragonEggUpdateShape;
+       }},
+      {&Blocks::SCAFFOLDING,
+       [](Block &, BlockBehaviours &beh) {
+         beh.onPlace = &scaffoldingOnPlace;
+         beh.updateShape = &scaffoldingUpdateShape;
        }},
   });
   static const auto kMap =
@@ -1522,6 +2756,7 @@ void bindMechanismAndMiscInteractions(Block &block,
              -> std::optional<BlockState> {
            return tripWirePlacementState(w, ctx.targetPos);
          };
+         ib.playerWillDestroy = &tripWirePlayerWillDestroy;
        }},
       {&Blocks::TRIPWIRE_HOOK,
        [](Block &, BlockInteractionBehaviours &ib) {
@@ -1533,6 +2768,96 @@ void bindMechanismAndMiscInteractions(Block &block,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.getStateForPlacement = &driedGhastGetStateForPlacement;
          ib.setPlacedBy = &driedGhastSetPlacedBy;
+       }},
+      {&Blocks::CAULDRON,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &cauldronUseItemOn;
+       }},
+      {&Blocks::WATER_CAULDRON,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &cauldronUseItemOn;
+       }},
+      {&Blocks::LAVA_CAULDRON,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &cauldronUseItemOn;
+       }},
+      {&Blocks::POWDER_SNOW_CAULDRON,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &cauldronUseItemOn;
+       }},
+      {&Blocks::BUBBLE_COLUMN,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canSurvive = &bubbleColumnCanSurvive;
+       }},
+      {&Blocks::ICE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.playerDestroy = &icePlayerDestroy;
+       }},
+      {&Blocks::SNOW,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canBeReplaced = &snowCanBeReplaced;
+         ib.getStateForPlacement = &snowGetStateForPlacement;
+         ib.canSurvive = &snowCanSurvive;
+       }},
+      {&Blocks::BIG_DRIPLEAF,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &bigDripleafGetStateForPlacement;
+         ib.canSurvive = &bigDripleafCanSurvive;
+       }},
+      {&Blocks::BIG_DRIPLEAF_STEM,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canSurvive = &bigDripleafStemCanSurviveLocal;
+       }},
+      {&Blocks::SMALL_DRIPLEAF,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &smallDripleafGetStateForPlacement;
+         ib.canSurvive = &smallDripleafCanSurvive;
+         ib.setPlacedBy = &smallDripleafSetPlacedBy;
+         ib.playerWillDestroy = &smallDripleafPlayerWillDestroy;
+       }},
+      {&Blocks::POINTED_DRIPSTONE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &pointedDripstoneGetStateForPlacement;
+         ib.canSurvive = &pointedDripstoneCanSurvive;
+       }},
+      {&Blocks::END_PORTAL_FRAME,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &endPortalFrameUseItemOn;
+       }},
+      {&Blocks::RESPAWN_ANCHOR,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &respawnAnchorUseItemOn;
+         ib.useWithoutItem = &respawnAnchorUseWithoutItem;
+       }},
+      {&Blocks::DRAGON_EGG,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &dragonEggUseWithoutItem;
+       }},
+      {&Blocks::REDSTONE_ORE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &redstoneOreUseItemOn;
+       }},
+      {&Blocks::DEEPSLATE_REDSTONE_ORE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useItemOn = &redstoneOreUseItemOn;
+       }},
+      {&Blocks::SCAFFOLDING,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.canBeReplaced = &scaffoldingCanBeReplaced;
+         ib.getStateForPlacement = &scaffoldingGetStateForPlacement;
+         ib.canSurvive = &scaffoldingCanSurvive;
+       }},
+      {&Blocks::LIGHT,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.useWithoutItem = &lightUseWithoutItem;
+       }},
+      {&Blocks::END_ROD,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &endRodGetStateForPlacement;
+       }},
+      {&Blocks::INFESTED_DEEPSLATE,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.getStateForPlacement = &infestedDeepslateGetStateForPlacement;
        }},
   });
   static const auto kMap =

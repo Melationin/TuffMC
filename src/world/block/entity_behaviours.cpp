@@ -37,20 +37,56 @@ void campfireEntityInside(World &world, Pos, const BlockState &state,
     entity.hurt(world, DamageKind::Fire, static_cast<float>(Damage));
 }
 
-void waterCauldronEntityInside(World &, Pos, const BlockState &state, Entity &,
-                               InsideBlockEffectApplier &collector,
-                               bool isPrecise) {
-  if (isPrecise && propertyValue(state, PropertyKind::Level, 0) > 0)
-    collector.apply(InsideBlockEffectType::Extinguish);
+void layeredCauldronEntityInside(World &, Pos pos, const BlockState &state,
+                                 Entity &, InsideBlockEffectApplier &collector,
+                                 bool isPrecise) {
+  const int level = propertyValue(state, PropertyKind::Level, 0);
+  if (!isPrecise || level <= 0)
+    return;
+  const bool isPowderSnow = state.is(Blocks::POWDER_SNOW_CAULDRON);
+  collector.runBefore(
+      InsideBlockEffectType::Extinguish,
+      [pos, state, isPowderSnow](Entity &e, World &w) {
+        if (!e.isOnFire())
+          return;
+        const int curLevel =
+            static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
+        const int newLevel = curLevel - 1;
+        BlockState next;
+        if (newLevel <= 0) {
+          next = Blocks::CAULDRON.defaultState();
+        } else {
+          const BlockState &base =
+              isPowderSnow ? Blocks::WATER_CAULDRON.defaultState() : state;
+          next = base.with(PropertyKind::Level,
+                           static_cast<std::uint8_t>(newLevel));
+        }
+        w.setBlock(pos, next, 3);
+        w.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(next));
+      });
+  collector.apply(InsideBlockEffectType::Extinguish);
 }
 
-void powderSnowEntityInside(World &world, Pos, const BlockState &state,
+void lavaCauldronEntityInside(World &, Pos, const BlockState &, Entity &,
+                              InsideBlockEffectApplier &collector, bool) {
+  collector.apply(InsideBlockEffectType::ClearFreeze);
+  collector.apply(InsideBlockEffectType::LavaIgnite);
+  collector.runAfter(InsideBlockEffectType::LavaIgnite,
+                     [](Entity &e, World &w) { e.lavaHurt(w); });
+}
+
+void powderSnowEntityInside(World &world, Pos pos, const BlockState &state,
                             Entity &entity, InsideBlockEffectApplier &collector,
                             bool) {
   if (!entity.isLiving() ||
       entity.getInBlockState(world).is(Blocks::POWDER_SNOW)) {
     entity.makeStuckInBlock(state, {0.9, 1.5, 0.9});
   }
+  collector.runBefore(
+      InsideBlockEffectType::Extinguish, [pos](Entity &e, World &w) {
+        if (e.isOnFire() && (w.rules.mobGriefing || e.isPlayer()))
+          detail::destroyBlockWithFluidFallback(w, pos, false);
+      });
   collector.apply(InsideBlockEffectType::Freeze);
   collector.apply(InsideBlockEffectType::Extinguish);
 }
@@ -104,7 +140,29 @@ void slimeBlockStepOn(World &, Pos, const BlockState &, Entity &entity) {
   }
 }
 
+void magmaBlockStepOn(World &world, Pos, const BlockState &, Entity &entity) {
+  if (!entity.isSteppingCarefully() && entity.isLiving()) {
+    // TODO: add dedicated DamageKind::HotFloor if distinct death-message/exhaustion tracking is introduced.
+    entity.hurt(world, DamageKind::Lava, 1.0f);
+  }
+}
+
 // ---- fallOn ----
+void powderSnowFallOn(World &world, Pos, const BlockState &, Entity &entity,
+                      double fallDistance) {
+  if (fallDistance < 4.0 || !entity.isLiving())
+    return;
+  const std::string_view soundId =
+      entity.isPlayer()
+          ? (fallDistance < 7.0 ? "minecraft:entity.player.small_fall"
+                                : "minecraft:entity.player.big_fall")
+          : (fallDistance < 7.0 ? "minecraft:entity.generic.small_fall"
+                                : "minecraft:entity.generic.big_fall");
+  world.playSound(soundId,
+                  entity.isPlayer() ? SoundSource::Players : SoundSource::Hostile,
+                  entity.position, 1.0f, 1.0f);
+}
+
 void pointedDripstoneFallOn(World &world, Pos, const BlockState &state,
                             Entity &entity, double fallDistance) {
   if (state.getView("vertical_direction") == "up" &&
@@ -302,8 +360,11 @@ void bindEntityBlockBehaviours(Block &block) {
     e.entityInside = &campfireEntityInside<1>;
   } else if (&block == &Blocks::SOUL_CAMPFIRE) {
     e.entityInside = &campfireEntityInside<2>;
-  } else if (&block == &Blocks::WATER_CAULDRON) {
-    e.entityInside = &waterCauldronEntityInside;
+  } else if (&block == &Blocks::WATER_CAULDRON ||
+             &block == &Blocks::POWDER_SNOW_CAULDRON) {
+    e.entityInside = &layeredCauldronEntityInside;
+  } else if (&block == &Blocks::LAVA_CAULDRON) {
+    e.entityInside = &lavaCauldronEntityInside;
   } else if (&block == &Blocks::POWDER_SNOW) {
     e.entityInside = &powderSnowEntityInside;
   } else if (&block == &Blocks::COBWEB) {
@@ -350,6 +411,8 @@ void bindEntityBlockBehaviours(Block &block) {
     e.entityInside = &forwardEntityInside<tripWireEntityInside>;
   } else if (&block == &Blocks::FROGSPAWN) {
     e.entityInside = &detail::frogspawnEntityInside;
+  } else if (&block == &Blocks::BIG_DRIPLEAF) {
+    e.entityInside = &forwardEntityInside<detail::bigDripleafEntityInside>;
   } else if (&block == &Blocks::HONEY_BLOCK) {
     // 26.1 HoneyBlock.entityInside (HoneyBlock.java:64-128)
     e.entityInside = [](World &w, Pos pos, const BlockState &, Entity &ent,
@@ -403,6 +466,8 @@ void bindEntityBlockBehaviours(Block &block) {
     e.stepOn = &redstoneOreStepOn;
   } else if (&block == &Blocks::TURTLE_EGG) {
     e.stepOn = &detail::turtleEggStepOn;
+  } else if (&block == &Blocks::MAGMA_BLOCK) {
+    e.stepOn = &magmaBlockStepOn;
   }
 
   // fallOn & updateEntityMovementAfterFallOn
@@ -440,6 +505,8 @@ void bindEntityBlockBehaviours(Block &block) {
     e.fallOn = &pointedDripstoneFallOn;
   } else if (&block == &Blocks::TURTLE_EGG) {
     e.fallOn = &detail::turtleEggFallOn;
+  } else if (&block == &Blocks::POWDER_SNOW) {
+    e.fallOn = &powderSnowFallOn;
   }
 
   // onProjectileHit
@@ -470,6 +537,11 @@ void bindEntityBlockBehaviours(Block &block) {
     e.onProjectileHit = &ignitableBlockProjectileHit;
   } else if (&block == &Blocks::POINTED_DRIPSTONE) {
     e.onProjectileHit = &pointedDripstoneProjectileHit;
+  } else if (&block == &Blocks::BIG_DRIPLEAF) {
+    e.onProjectileHit = [](World &w, const BlockState &s,
+                           const BlockHitResult &hit, Projectile &) {
+      detail::bigDripleafOnProjectileHit(w, hit.pos, s);
+    };
   }
 
   // onExplosionHit

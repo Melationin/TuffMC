@@ -300,4 +300,9 @@ void frogspawnEntityInside(World &world, Pos pos, const BlockState &state,
                            Entity &entity, InsideBlockEffectApplier &applier,
                            bool isPrecise);
 
+void cauldronReceiveDrip(World &world, Pos pos, const Fluid &fluid);
+void bigDripleafOnProjectileHit(World &world, Pos pos, const BlockState &state);
+void bigDripleafEntityInside(World &world, Pos pos, const BlockState &state,
+                             Entity &entity);
+
 } // namespace tuff::detail

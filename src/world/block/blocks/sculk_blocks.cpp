@@ -121,9 +121,24 @@ bool sculkVeinHasAnyVacantFace(const BlockState &state) noexcept {
   return false;
 }
 
+bool sculkVeinCanSurvive(World &world, Pos pos, const BlockState &state) {
+  bool hasFace = false;
+  for (Direction dir : kAllDirections) {
+    if (sculkVeinHasFace(state, dir)) {
+      if (!sculkVeinCanAttachTo(world, pos, dir))
+        return false;
+      hasFace = true;
+    }
+  }
+  return hasFace;
+}
+
 BlockState sculkVeinUpdateShape(World &world, Pos pos, const BlockState &state,
                                 Direction dirToNeighbour, Pos,
                                 const BlockState &) {
+  if (waterloggedOf(state))
+    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                            Fluids::water().tickDelay());
   if (!sculkVeinHasAnyFace(state))
     return Blocks::AIR.defaultState();
   if (sculkVeinHasFace(state, dirToNeighbour) &&
@@ -219,6 +234,7 @@ void bindSculkInteractionBehaviours(Block &block,
   if (&block == &Blocks::CALIBRATED_SCULK_SENSOR) {
     i.getStateForPlacement = &calibratedSculkSensorGetStateForPlacement;
   } else if (&block == &Blocks::SCULK_VEIN) {
+    i.canSurvive = &sculkVeinCanSurvive;
     i.canBeReplaced = &sculkVeinCanBeReplaced;
     i.getStateForPlacement = &sculkVeinGetStateForPlacement;
   }
