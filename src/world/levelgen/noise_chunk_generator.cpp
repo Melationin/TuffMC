@@ -137,6 +137,10 @@ FluidPicker NoiseBasedChunkGenerator::createFluidPicker(
 
 RandomState &
 NoiseBasedChunkGenerator::randomStateForSeed(std::int64_t worldSeed) const {
+  if (RandomState *fast = fastRandomState_.load(std::memory_order_acquire);
+      fast != nullptr && fastRandomSeed_ == worldSeed) [[likely]] {
+    return *fast;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = randomStates_.find(worldSeed);
   if (it != randomStates_.end())
@@ -145,11 +149,20 @@ NoiseBasedChunkGenerator::randomStateForSeed(std::int64_t worldSeed) const {
       RandomState::create(settings_, registries_, worldSeed));
   RandomState &ref = *rs;
   randomStates_.emplace(worldSeed, std::move(rs));
+  if (fastRandomState_.load(std::memory_order_relaxed) == nullptr) {
+    fastRandomSeed_ = worldSeed;
+    fastRandomState_.store(&ref, std::memory_order_release);
+  }
   return ref;
 }
 
 ChunkGeneratorStructureState &
 NoiseBasedChunkGenerator::structureStateForSeed(std::int64_t worldSeed) const {
+  if (ChunkGeneratorStructureState *fast =
+          fastStructureState_.load(std::memory_order_acquire);
+      fast != nullptr && fastStructureSeed_ == worldSeed) [[likely]] {
+    return *fast;
+  }
   RandomState &rs = randomStateForSeed(worldSeed);
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = structureStates_.find(worldSeed);
@@ -160,100 +173,157 @@ NoiseBasedChunkGenerator::structureStateForSeed(std::int64_t worldSeed) const {
       concentricRingsEnabled_);
   ChunkGeneratorStructureState &ref = *st;
   structureStates_.emplace(worldSeed, std::move(st));
+  if (fastStructureState_.load(std::memory_order_relaxed) == nullptr) {
+    fastStructureSeed_ = worldSeed;
+    fastStructureState_.store(&ref, std::memory_order_release);
+  }
   return ref;
 }
 
 void NoiseBasedChunkGenerator::setConcentricRingsEnabled(bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
   concentricRingsEnabled_ = enabled;
+  fastStructureState_.store(nullptr, std::memory_order_release);
   structureStates_.clear();
 }
 
 std::shared_ptr<const NoiseBasedChunkGenerator::StructureStartsMap>
 NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
                                             std::int64_t worldSeed) const {
-  const CarverBiomeKey key{worldSeed, chunkPos.x, chunkPos.z};
-  const std::size_t shardIdx = CarverBiomeKeyHash{}(key) & 31u;
-  auto &shard = structureStartsCache_[shardIdx];
-  {
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    auto found = shard.map.find(key);
-    if (found != shard.map.end())
-      return found->second;
-  }
-
-  RandomState &rs = randomStateForSeed(worldSeed);
+  static const auto kEmptyStarts = std::make_shared<const StructureStartsMap>();
   ChunkGeneratorStructureState &structState = structureStateForSeed(worldSeed);
-  StructureStartsMap computed;
 
-  const ClampedHeightRange clamped = clampHeightRange(
-      settings_.minY, settings_.height, levelMinY_, levelHeight_);
-
+  // Lock-free fast-path: ~96% of chunks match zero StructureSet placements.
+  // Avoid shard mutex contention and LRU eviction of real structures.
+  const StructureSetDefinition *matchingStack[32];
+  std::size_t matchCount = 0;
+  std::vector<const StructureSetDefinition *> matchingOverflow;
   for (const StructureSetDefinition *set : structState.possibleStructureSets()) {
     if (!structState.isStructureChunk(*set, chunkPos.x, chunkPos.z))
       continue;
-
-    auto tryGenerate = [&](const std::string &structId) -> bool {
-      const StructureDefinition *def = registries_.findStructure(structId);
-      if (!def)
-        return false;
-      auto startOpt = generateStructureStart(
-          *def, *this, rs, structState, worldSeed, chunkPos, clamped.minY,
-          clamped.height);
-      if (startOpt && startOpt->isValid()) {
-        computed[structId] = std::move(*startOpt);
-        return true;
-      }
-      return false;
-    };
-
-    if (set->structures.size() == 1) {
-      (void)tryGenerate(set->structures.front().structureId);
-    } else if (!set->structures.empty()) {
-      std::vector<StructureSelectionEntry> options = set->structures;
-      LegacyRandomSource rng(0);
-      worldgen_random::setLargeFeatureSeed(rng, worldSeed, chunkPos.x,
-                                           chunkPos.z);
-      int totalWeight = 0;
-      for (const auto &opt : options)
-        totalWeight += opt.weight;
-      while (!options.empty() && totalWeight > 0) {
-        int roll = rng.nextInt(totalWeight);
-        std::size_t idx = 0;
-        for (; idx < options.size(); ++idx) {
-          roll -= options[idx].weight;
-          if (roll < 0)
-            break;
-        }
-        if (idx >= options.size())
-          break;
-        const StructureSelectionEntry selected = options[idx];
-        if (tryGenerate(selected.structureId))
-          break;
-        options.erase(options.begin() + static_cast<std::ptrdiff_t>(idx));
-        totalWeight -= selected.weight;
-      }
+    if (matchCount < std::size(matchingStack)) {
+      matchingStack[matchCount++] = set;
+    } else {
+      matchingOverflow.push_back(set);
     }
   }
+  if (matchCount == 0) [[likely]] {
+    return kEmptyStarts;
+  }
 
-  static const auto kEmptyStarts = std::make_shared<const StructureStartsMap>();
-  auto result = computed.empty()
-                    ? kEmptyStarts
-                    : std::make_shared<const StructureStartsMap>(
-                          std::move(computed));
+  const CarverBiomeKey key{worldSeed, chunkPos.x, chunkPos.z};
+  const std::size_t shardIdx = CarverBiomeKeyHash{}(key) & 31u;
+  auto &shard = structureStartsCache_[shardIdx];
+  std::promise<std::shared_ptr<const StructureStartsMap>> promise;
   {
     std::lock_guard<std::mutex> lock(shard.mutex);
-    auto [it, inserted] = shard.map.emplace(key, result);
-    if (!inserted)
-      return it->second;
-    shard.order.push_back(key);
-    constexpr std::size_t kMaxEntriesPerShard = 256;
-    while (shard.order.size() > kMaxEntriesPerShard) {
-      shard.map.erase(shard.order.front());
-      shard.order.pop_front();
+    if (auto found = shard.map.find(key); found != shard.map.end())
+      return found->second;
+    if (auto inflight = shard.inFlight.find(key);
+        inflight != shard.inFlight.end()) {
+      auto fut = inflight->second;
+      shard.mutex.unlock();
+      try {
+        auto res = fut.get();
+        shard.mutex.lock();
+        return res;
+      } catch (...) {
+        shard.mutex.lock();
+        throw;
+      }
     }
+    shard.inFlight.emplace(key, promise.get_future().share());
   }
-  return result;
+
+  auto finishGuard = [&shard, &key, &promise](
+                         std::shared_ptr<const StructureStartsMap> result) {
+    {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      auto [it, inserted] = shard.map.emplace(key, result);
+      if (inserted) {
+        shard.order.push_back(key);
+        constexpr std::size_t kMaxEntriesPerShard = 256;
+        while (shard.order.size() > kMaxEntriesPerShard) {
+          shard.map.erase(shard.order.front());
+          shard.order.pop_front();
+        }
+      } else {
+        result = it->second;
+      }
+      shard.inFlight.erase(key);
+    }
+    promise.set_value(result);
+    return result;
+  };
+
+  try {
+    RandomState &rs = randomStateForSeed(worldSeed);
+    StructureStartsMap computed;
+    const ClampedHeightRange clamped = clampHeightRange(
+        settings_.minY, settings_.height, levelMinY_, levelHeight_);
+
+    auto processSet = [&](const StructureSetDefinition *set) {
+      auto tryGenerate = [&](const std::string &structId) -> bool {
+        const StructureDefinition *def = registries_.findStructure(structId);
+        if (!def)
+          return false;
+        auto startOpt = generateStructureStart(
+            *def, *this, rs, structState, worldSeed, chunkPos, clamped.minY,
+            clamped.height);
+        if (startOpt && startOpt->isValid()) {
+          computed[structId] = std::move(*startOpt);
+          return true;
+        }
+        return false;
+      };
+
+      if (set->structures.size() == 1) {
+        (void)tryGenerate(set->structures.front().structureId);
+      } else if (!set->structures.empty()) {
+        std::vector<StructureSelectionEntry> options = set->structures;
+        LegacyRandomSource rng(0);
+        worldgen_random::setLargeFeatureSeed(rng, worldSeed, chunkPos.x,
+                                             chunkPos.z);
+        int totalWeight = 0;
+        for (const auto &opt : options)
+          totalWeight += opt.weight;
+        while (!options.empty() && totalWeight > 0) {
+          int roll = rng.nextInt(totalWeight);
+          std::size_t idx = 0;
+          for (; idx < options.size(); ++idx) {
+            roll -= options[idx].weight;
+            if (roll < 0)
+              break;
+          }
+          if (idx >= options.size())
+            break;
+          const StructureSelectionEntry selected = options[idx];
+          if (tryGenerate(selected.structureId))
+            break;
+          options.erase(options.begin() + static_cast<std::ptrdiff_t>(idx));
+          totalWeight -= selected.weight;
+        }
+      }
+    };
+
+    for (std::size_t i = 0; i < matchCount; ++i)
+      processSet(matchingStack[i]);
+    for (const StructureSetDefinition *set : matchingOverflow)
+      processSet(set);
+
+    auto result = computed.empty()
+                      ? kEmptyStarts
+                      : std::make_shared<const StructureStartsMap>(
+                            std::move(computed));
+    return finishGuard(std::move(result));
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      shard.inFlight.erase(key);
+    }
+    promise.set_exception(std::current_exception());
+    throw;
+  }
 }
 
 void NoiseBasedChunkGenerator::createStructures(ProtoChunk &chunk,

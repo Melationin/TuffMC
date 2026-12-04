@@ -242,6 +242,7 @@ private:
   WorldGenSchedulerConfig config_;
   mutable std::mutex tagBundleMutex_;
   std::shared_ptr<const WorldTagBundle> tagBundle_;
+  std::atomic<bool> hasCustomTagBundle_{false};
   std::uint64_t tagRevision_ = 0;
 
   // Parallel holder init CV (waits under holder->gen.mtx).

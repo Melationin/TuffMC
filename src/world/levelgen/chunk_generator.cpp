@@ -16,37 +16,37 @@
 #include <stdexcept>
 
 namespace tuff::worldgen {
-namespace {
 
-bool needsPostProcess(const BlockState &state) {
-  // 对齐 `LevelChunk.java` 的后处理标记范围：除流体（含含水）外，同步纳入依赖邻居形状拼接的方块
-  // （墙、栅栏、栅栏门、楼梯、铁栏杆/玻璃板、门、雪地方块），并通过扁平状态 ID 查找表保持 O(1) 判定。
+bool needsShapePostProcess(const BlockState &state) noexcept {
+  // 对齐 `LevelChunk.java` 的跨区块邻接形状后处理范围：墙、栅栏、栅栏门、楼梯、铁栏杆/玻璃板、门，
+  // 通过扁平状态 ID 查找表保持 O(1) 判定，避免把普通草方块或海草/海带误纳入形状重算。
   static const std::vector<std::uint8_t> table = [] {
     const std::size_t count = registeredStateCount();
     std::vector<std::uint8_t> result(count, 0);
     for (std::size_t i = 0; i < count; ++i) {
       const BlockState s = BlockState::fromId(static_cast<BlockState::Id>(i));
       const Block *block = s.blockOrNull();
-      const bool fluid = !fluidStateOf(s).isEmpty();
-      const bool shapeConn =
-          block != nullptr &&
+      if (block != nullptr &&
           (block->isWall() || block->isFence() || block->isFenceGate() ||
-           block->isStairs() || block->isIronBars() || block->isDoor() ||
-           block->isSnowy());
-      if (fluid || shapeConn)
+           block->isStairs() || block->isIronBars() || block->isDoor())) {
         result[i] = 1;
+      }
     }
     return result;
   }();
   const BlockState::Id id = state.id();
-  if (id < table.size())
+  if (id < table.size()) [[likely]]
     return table[id] != 0;
   const Block *block = state.blockOrNull();
-  return !fluidStateOf(state).isEmpty() ||
-         (block != nullptr &&
-          (block->isWall() || block->isFence() || block->isFenceGate() ||
-           block->isStairs() || block->isIronBars() || block->isDoor() ||
-           block->isSnowy()));
+  return block != nullptr &&
+         (block->isWall() || block->isFence() || block->isFenceGate() ||
+          block->isStairs() || block->isIronBars() || block->isDoor());
+}
+
+namespace {
+
+inline bool needsPostProcess(const BlockState &state) noexcept {
+  return blockStateHasFluid(state.id()) || needsShapePostProcess(state);
 }
 
 PersistedChunkLight extractPersistedLight(const ProtoChunk &proto) {

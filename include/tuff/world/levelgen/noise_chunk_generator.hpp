@@ -12,8 +12,10 @@
 #include "tuff/world/levelgen/surface_rules.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <limits>
 #include <cstddef>
 #include <memory>
@@ -105,6 +107,11 @@ private:
                          std::shared_ptr<const StructureStartsMap>,
                          CarverBiomeKeyHash>
         map;
+    phmap::flat_hash_map<
+        CarverBiomeKey,
+        std::shared_future<std::shared_ptr<const StructureStartsMap>>,
+        CarverBiomeKeyHash>
+        inFlight;
   };
   std::string_view carverBiomeAt(ChunkTicketPos pos, std::int64_t worldSeed,
                                  RandomState &rs) const;
@@ -118,6 +125,11 @@ private:
   std::shared_ptr<const BiomeSource> biomeSource_;
   FluidPicker globalFluidPicker_;
   mutable std::mutex mutex_;
+  mutable std::atomic<RandomState *> fastRandomState_{nullptr};
+  mutable std::int64_t fastRandomSeed_ = 0;
+  mutable std::atomic<ChunkGeneratorStructureState *> fastStructureState_{
+      nullptr};
+  mutable std::int64_t fastStructureSeed_ = 0;
   mutable phmap::flat_hash_map<std::int64_t, std::unique_ptr<RandomState>>
       randomStates_;
   mutable phmap::flat_hash_map<std::int64_t,

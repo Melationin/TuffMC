@@ -3,6 +3,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/light/chunk_input.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
 // S-4：World 的 naturalSpawnScratch_ 是指向未完整类型的 unique_ptr，
 // 析构函数在本编译单元定义，因此必须在这里看到完整定义。
 #include "tuff/world/level/spawning/natural_spawner.hpp"
@@ -1030,14 +1031,16 @@ bool World::installGeneratedProtoChunk(
   for (const Pos &post : postProcessingPositions) {
     if (post.y < minY_ || post.y >= maxY_)
       continue;
-    const BlockState current = getBlock(post);
+    const BlockState current =
+        chunk->getBlockState(post.x, post.y, post.z);
     if (current.isAir())
       continue;
-    const FluidState fs = fluidStateOf(current);
-    if (!fs.isEmpty())
-      scheduleFluidTick(post, fs.getType(), 1);
-    const Block *block = current.blockOrNull();
-    if (block != nullptr && block != &Blocks::WATER && block != &Blocks::LAVA) {
+    if (blockStateHasFluid(current.id())) {
+      const FluidState fs = fluidStateOf(current);
+      if (!fs.isEmpty())
+        scheduleFluidTick(post, fs.getType(), 1);
+    }
+    if (worldgen::needsShapePostProcess(current)) {
       const BlockState updated = updateFromNeighbourShapes(post, current);
       if (!(updated == current))
         setBlock(post, updated, 276);

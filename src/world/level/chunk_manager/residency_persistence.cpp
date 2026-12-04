@@ -618,11 +618,12 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     const BlockState current = world_.getBlock(post);
     if (current.isAir())
       continue;
-    const FluidState fluid = fluidStateOf(current);
-    if (!fluid.isEmpty())
-      world_.scheduleFluidTick(post, fluid.getType(), 1);
-    const Block *block = current.blockOrNull();
-    if (block != nullptr && block != &Blocks::WATER && block != &Blocks::LAVA) {
+    if (blockStateHasFluid(current.id())) {
+      const FluidState fluid = fluidStateOf(current);
+      if (!fluid.isEmpty())
+        world_.scheduleFluidTick(post, fluid.getType(), 1);
+    }
+    if (worldgen::needsShapePostProcess(current)) {
       const BlockState updated = world_.updateFromNeighbourShapes(post, current);
       if (!(updated == current))
         world_.setBlock(post, updated, 276);

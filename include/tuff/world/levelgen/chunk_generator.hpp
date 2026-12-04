@@ -31,6 +31,10 @@ struct EntityType;
 
 namespace tuff::worldgen {
 
+// O(1) lookup for non-fluid blocks that need cross-chunk `updateFromNeighbourShapes`
+// post-processing during `ProtoChunk -> WorldChunk` promotion.
+bool needsShapePostProcess(const BlockState &state) noexcept;
+
 // 生成期刷怪开关上下文（S-3）。对应 26.1 两个**主线程**状态：
 //   * `GameRules.SPAWN_MOBS`（`minecraft:spawn_mobs`）——关闭时区块生成期完全不刷怪；
 //   * `DimensionType.hasCeiling()`——`getTopNonCollidingPos` 需要从天花板向下扫空气。

@@ -229,6 +229,7 @@ WorldGenScheduler::WorldGenScheduler(
     : chunkMap_(&chunkMap), generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
       lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
       tagBundle_(chunkMap_->world() ? chunkMap_->world()->tagBundlePtr() : vanillaTagBundle()),
+      hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(chunkMap_->world() ? chunkMap_->world()->blockTagRevision() : 0),
       readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
 
@@ -240,15 +241,21 @@ WorldGenScheduler::WorldGenScheduler(
       generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
       lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
       tagBundle_(residentWorld ? residentWorld->tagBundlePtr() : vanillaTagBundle()),
+      hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(residentWorld ? residentWorld->blockTagRevision() : 0),
       readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
 
 void WorldGenScheduler::setTagBundle(std::shared_ptr<const WorldTagBundle> tags) {
   std::lock_guard<std::mutex> lock(tagBundleMutex_);
   tagBundle_ = tags ? std::move(tags) : vanillaTagBundle();
+  hasCustomTagBundle_.store(tagBundle_ && tagBundle_->hasCustomAny,
+                            std::memory_order_release);
 }
 
 std::shared_ptr<const WorldTagBundle> WorldGenScheduler::tagBundle() const {
+  if (!hasCustomTagBundle_.load(std::memory_order_acquire)) [[likely]] {
+    return vanillaTagBundle();
+  }
   std::lock_guard<std::mutex> lock(tagBundleMutex_);
   return tagBundle_ ? tagBundle_ : vanillaTagBundle();
 }
@@ -262,6 +269,8 @@ void WorldGenScheduler::refreshTagBundleFromWorld() {
   if (rev != tagRevision_) {
     tagBundle_ = world->tagBundlePtr();
     tagRevision_ = rev;
+    hasCustomTagBundle_.store(tagBundle_ && tagBundle_->hasCustomAny,
+                              std::memory_order_release);
   }
 }
 
@@ -872,13 +881,18 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
   const int radius = step.directDependencies().getRadius(), stride = radius * 2 + 1;
   const int populateRadius = std::min(radius, std::max(waitRadius, static_cast<int>(writeRadius)));
   std::vector<BaseChunk *> squareCache(static_cast<std::size_t>(stride) * stride, nullptr);
-  std::vector<std::uint8_t> readOnlyCache(static_cast<std::size_t>(stride) * stride, 0);
+  std::vector<std::uint8_t> readOnlyCache;
+  auto markReadOnly = [&](std::size_t idx) {
+    if (readOnlyCache.empty())
+      readOnlyCache.assign(static_cast<std::size_t>(stride) * stride, 0);
+    readOnlyCache[idx] = 1;
+  };
   std::vector<std::shared_ptr<BaseChunk>> pinned{centerShared};
   const std::size_t centerIdx =
       static_cast<std::size_t>(radius) * stride + static_cast<std::size_t>(radius);
   squareCache[centerIdx] = proto;
   if (chunkPersistedStatus(*proto) == ChunkStatusId::Full)
-    readOnlyCache[centerIdx] = 1;
+    markReadOnly(centerIdx);
   if (populateRadius > 0) {
     for (const auto &dep : holder.ensureGenState().stagePinnedDeps) {
       if (std::abs(dep.dx) > populateRadius || std::abs(dep.dz) > populateRadius || (dep.dx == 0 && dep.dz == 0)) continue;
@@ -888,7 +902,7 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
             static_cast<std::size_t>(dep.dx + radius);
         squareCache[idx] = nc.get();
         if (!nc->isProtoChunk() || chunkPersistedStatus(*nc) == ChunkStatusId::Full)
-          readOnlyCache[idx] = 1;
+          markReadOnly(idx);
         pinned.push_back(std::move(nc));
       }
     }
