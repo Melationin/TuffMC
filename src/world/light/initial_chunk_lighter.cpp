@@ -76,8 +76,8 @@ buildSummaryFromViews(const LightSectionView *views, int minSecY, int secCount,
       continue;
     }
 
-    bool anyEmission = false;
-    bool anyUnsupported = false;
+    bool anyEmission = v.isDirect();
+    bool anyUnsupported = v.isDirect();
     const std::size_t palCount = std::min<std::size_t>(v.palette.size(), 256);
     std::array<const BlockLightProperties *, 256> palProps{};
     for (std::size_t pi = 0; pi < v.palette.size(); ++pi) {
@@ -201,7 +201,7 @@ buildSummaryFromViews(const LightSectionView *views, int minSecY, int secCount,
       continue;
     }
 
-    if (v.empty) {
+    if (v.empty && !v.isDirect()) {
       bool allUniformEmpty = true;
       for (BlockState::Id sid : v.palette) {
         const auto &props = optical[optical.classForState(sid)].properties;

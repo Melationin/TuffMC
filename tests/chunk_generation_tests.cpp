@@ -596,8 +596,8 @@ void testPromotionMovesSectionStorage() {
   require(proto.setBlockState(0, -64, 0, BlockState("minecraft:stone"))
               .has_value(),
           "proto accepts a block before promotion");
-  const std::shared_ptr<tuff::SectionStorage> storage =
-      proto.section(0).storage;
+  const std::shared_ptr<const tuff::SectionStorage> storage =
+      proto.section(0).storageShared();
   require(storage != nullptr, "proto section materialized storage");
   const std::uint16_t nonEmpty = proto.section(0).nonEmpty;
 
@@ -608,7 +608,7 @@ void testPromotionMovesSectionStorage() {
   require(loaded.sections.empty(),
           "promotion no longer re-encodes sections into terrain::Section");
   const tuff::BlockSection &moved = (*loaded.prebuiltSections)[0];
-  require(moved.storage == storage,
+  require(moved.storageShared() == storage,
           "section storage is moved, not copied");
   require(moved.nonEmpty == nonEmpty && moved.get(0) ==
               BlockState("minecraft:stone").id(),

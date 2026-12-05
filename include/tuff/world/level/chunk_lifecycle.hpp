@@ -205,7 +205,7 @@ struct LifecycleLoadedChunk {
   // move 过来，安装时直接替换 World 区块区段，不再 pack -> unpack 两次重编码。
   // 为空表示仍走通用的 terrain::Section 解码路径（磁盘载入 / getter 需要光照层）。
   std::optional<std::array<BlockSection, kSectionCapacity>> prebuiltSections;
-  std::optional<std::array<std::shared_ptr<SectionBiomes>, kSectionCapacity>>
+  std::optional<std::array<BiomePalettedContainer, kSectionCapacity>>
       prebuiltBiomes;
   int prebuiltSectionCount = 0;
   int prebuiltMinSectionY = 0;

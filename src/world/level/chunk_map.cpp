@@ -24,23 +24,28 @@ LightSectionView sectionToLightViewAtomic(const BlockSection &data) noexcept {
           const_cast<std::uint16_t &>(data.nonEmpty))
           .load(std::memory_order_relaxed);
   view.empty = nonEmpty == 0;
-  const SectionStorage *base = data.storage.get();
+  const SectionStorage *base = data.storagePtr();
   if (!base) {
     view.bits = 0;
-    view.single = data.single;
+    view.single = data.singleValue();
     return view;
   }
   const std::uint16_t paletteSize =
-      std::atomic_ref<std::uint16_t>(
-          const_cast<std::uint16_t &>(base->paletteSize))
-          .load(std::memory_order_acquire);
+      base->isDirect()
+          ? std::uint16_t{0}
+          : std::atomic_ref<std::uint16_t>(
+                const_cast<std::uint16_t &>(base->paletteSize))
+                .load(std::memory_order_acquire);
   view.bits = base->bits;
   view.log2Bits = base->log2Bits;
   view.log2PerWord = base->log2PerWord;
   view.perWordMask = base->perWordMask;
   view.entryMask = base->entryMask;
-  view.storageOwner = data.storage;
-  view.palette = std::span<const BlockState::Id>(base->palettePtr, paletteSize);
+  view.storageOwner = data.storageShared();
+  view.palette = base->isDirect()
+                     ? std::span<const BlockState::Id>{}
+                     : std::span<const BlockState::Id>(base->palettePtr,
+                                                       paletteSize);
   view.packedWords =
       std::span<const std::uint64_t>(base->wordsPtr, base->wordCount);
   return view;

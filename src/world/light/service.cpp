@@ -231,7 +231,7 @@ LightService::Impl::sectionMetaSummary(const LightSectionView &view) const {
     return {view.empty, static_cast<std::uint16_t>(
                              props.supported ? 0 : kLightVolume)};
   }
-  bool anyUnsupported = false;
+  bool anyUnsupported = view.isDirect();
   for (BlockState::Id sid : view.palette) {
     if (!opticalClass(classForState(sid)).properties.supported) {
       anyUnsupported = true;

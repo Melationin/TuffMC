@@ -479,7 +479,7 @@ void sectionFluidCountTracksAllMutationsAndPromotions() {
   // 2. Single-value fill & single -> storage transition
   {
     BlockSection uniform;
-    uniform.single = water.id();
+    uniform.setSingleValue(water.id());
     uniform.nonEmpty = kLightVolume;
     uniform.initSingleRandomTick(water.id());
     if (uniform.fluidCount != kLightVolume || !uniform.hasFluid())
@@ -490,7 +490,7 @@ void sectionFluidCountTracksAllMutationsAndPromotions() {
       fail("replacing one cell in uniform water section must leave 4095");
 
     BlockSection dryUniform;
-    dryUniform.single = drySlab.id();
+    dryUniform.setSingleValue(drySlab.id());
     dryUniform.nonEmpty = kLightVolume;
     dryUniform.initSingleRandomTick(drySlab.id());
     if (dryUniform.fluidCount != 0 || dryUniform.hasFluid())
@@ -538,6 +538,169 @@ void sectionFluidCountTracksAllMutationsAndPromotions() {
       fail("post-promotion setBlock must update fluidCount");
   }
 }
+
+void palettedContainerAndCompactionTests() {
+  // 1) BlockPalettedContainer widening: Single -> 1 -> 2 -> 4 -> 8 -> Direct16
+  //    and down-packing via compact(): Direct16 -> 8 -> 4 -> 2 -> 1 -> Single.
+  BlockPalettedContainer bc(0u);
+  if (!bc.isSingle() || bc.bits() != 0)
+    fail("fresh BlockPalettedContainer must be single-value");
+
+  std::vector<BlockState::Id> distinct;
+  distinct.reserve(270);
+  for (BlockState::Id sid = 1; sid <= 270; ++sid)
+    distinct.push_back(sid);
+
+  // 2 states (0 + distinct[0]) -> 1 bit (when compactStart=true)
+  bc.set(0, distinct[0], /*compactStart=*/true);
+  if (bc.bits() != 1)
+    fail("2 distinct states must use 1-bit storage");
+
+  // 3 states -> 2 bits
+  bc.set(1, distinct[1], /*compactStart=*/true);
+  if (bc.bits() != 2)
+    fail("3 distinct states must use 2-bit storage");
+
+  // 5 states -> 4 bits
+  for (std::size_t i = 2; i < 5; ++i)
+    bc.set(i, distinct[i], /*compactStart=*/true);
+  if (bc.bits() != 4)
+    fail("6 distinct states must use 4-bit storage");
+
+  // 17 states -> 8 bits
+  for (std::size_t i = 5; i < 17; ++i)
+    bc.set(i, distinct[i], /*compactStart=*/true);
+  if (bc.bits() != 8)
+    fail("18 distinct states must use 8-bit storage");
+
+  // 257 states -> Direct 16-bit
+  for (std::size_t i = 17; i < 260; ++i)
+    bc.set(i, distinct[i], /*compactStart=*/true);
+  if (bc.bits() != 16 || !bc.storage() || !bc.storage()->isDirect() ||
+      bc.storage()->paletteSize != 0)
+    fail("261 distinct states must widen to Direct 16-bit");
+  for (std::size_t i = 0; i < 260; ++i) {
+    if (bc.get(i) != distinct[i])
+      fail("Direct16 cell mismatch");
+  }
+  if (bc.get(4095) != 0u)
+    fail("Direct16 untouched cell must stay 0");
+
+  // Overwrite cells 20..259 back to 0 -> 21 distinct states -> compact to 8-bit
+  for (std::size_t i = 20; i < 260; ++i)
+    bc.set(i, 0u);
+  if (!bc.compact() || bc.bits() != 8 || bc.storage()->isDirect())
+    fail("Direct16 with 21 states must compact down to 8-bit");
+  for (std::size_t i = 0; i < 20; ++i)
+    if (bc.get(i) != distinct[i])
+      fail("8-bit compacted cell mismatch");
+
+  // Overwrite cells 5..19 back to 0 -> 6 distinct states -> compact to 4-bit
+  for (std::size_t i = 5; i < 20; ++i)
+    bc.set(i, 0u);
+  if (!bc.compact() || bc.bits() != 4)
+    fail("8-bit with 6 states must compact down to 4-bit");
+
+  // Overwrite cells 2..4 back to 0 -> 3 distinct states -> compact to 2-bit
+  for (std::size_t i = 2; i < 5; ++i)
+    bc.set(i, 0u);
+  if (!bc.compact() || bc.bits() != 2)
+    fail("4-bit with 3 states must compact down to 2-bit");
+
+  // Overwrite cell 1 back to 0 -> 2 distinct states -> compact to 1-bit
+  bc.set(1, 0u);
+  if (!bc.compact() || bc.bits() != 1)
+    fail("2-bit with 2 states must compact down to 1-bit");
+
+  // Overwrite cell 0 back to 0 -> 1 distinct state -> collapse to SingleValue
+  bc.set(0, 0u);
+  if (!bc.compact() || !bc.isSingle() || bc.storage() != nullptr ||
+      bc.singleValue() != 0u)
+    fail("1-bit with 1 state must collapse to SingleValue");
+
+  // 2) BlockSection::compact preserves tickingBlockCount + tickingMask + nonEmpty
+  {
+    BlockSection sec;
+    const BlockState::Id grass = Blocks::GRASS_BLOCK.defaultState().id();
+    const BlockState::Id stone = Blocks::STONE.defaultState().id();
+    const BlockState::Id dirt = Blocks::DIRT.defaultState().id();
+    const BlockState::Id oak = Blocks::OAK_LOG.defaultState().id();
+    const BlockState::Id sand = Blocks::SAND.defaultState().id();
+    sec.set(0, grass, /*compact=*/true);
+    sec.set(1, stone, /*compact=*/true);
+    sec.set(2, dirt, /*compact=*/true);
+    sec.set(3, oak, /*compact=*/true);
+    sec.set(4, sand, /*compact=*/true);
+    if (sec.blocks.bits() != 4 || sec.tickingBlockCount != 1)
+      fail("BlockSection must widen to 4-bit and track tickingBlockCount == 1");
+    // Remove stone/dirt/oak/sand -> only air + grass remain
+    sec.set(1, 0u, /*compact=*/true);
+    sec.set(2, 0u, /*compact=*/true);
+    sec.set(3, 0u, /*compact=*/true);
+    sec.set(4, 0u, /*compact=*/true);
+    if (!sec.compact() || sec.blocks.bits() != 1)
+      fail("BlockSection::compact must shrink 4-bit to 1-bit");
+    if (sec.tickingBlockCount != 1 || sec.nonEmpty != 1)
+      fail("BlockSection::compact must preserve counters");
+    BlockState::Id tickSid = 0;
+    if (!sec.tryGetRandomlyTicking(0, tickSid) || tickSid != grass)
+      fail("BlockSection::compact must rebuild BlockPaletteExtra::tickingMask");
+    if (sec.tryGetRandomlyTicking(1, tickSid))
+      fail("air cell must not report randomly ticking after compact");
+  }
+
+  // 3) World periodic compaction compacts dirty sections back to SingleValue.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const BlockState stone = Blocks::STONE.defaultState();
+    const BlockState dirt = Blocks::DIRT.defaultState();
+    const BlockState oak = Blocks::OAK_LOG.defaultState();
+    const BlockState sand = Blocks::SAND.defaultState();
+    const BlockState glass = Blocks::GLASS.defaultState();
+    // Fill section y=0..15 with 5 block types -> 4-bit storage
+    world.setBlock({0, 0, 0}, stone, 0);
+    world.setBlock({1, 0, 0}, dirt, 0);
+    world.setBlock({2, 0, 0}, oak, 0);
+    world.setBlock({3, 0, 0}, sand, 0);
+    world.setBlock({4, 0, 0}, glass, 0);
+    const BlockSection *sec = world.loadedSectionAt(Pos{0, 0, 0});
+    if (!sec || sec->blocks.bits() != 4)
+      fail("world section must be 4-bit after 5 block types");
+    // Clear 4 blocks leaving only stone + air -> periodic compact shrinks to 1-bit
+    world.setBlock({1, 0, 0}, Blocks::AIR.defaultState(), 0);
+    world.setBlock({2, 0, 0}, Blocks::AIR.defaultState(), 0);
+    world.setBlock({3, 0, 0}, Blocks::AIR.defaultState(), 0);
+    world.setBlock({4, 0, 0}, Blocks::AIR.defaultState(), 0);
+    const std::size_t compacted = world.compactDirtyBlockSections(16);
+    if (compacted == 0 || sec->blocks.bits() != 1)
+      fail("compactDirtyBlockSections must shrink section from 4-bit to 1-bit");
+    if (world.getBlock({0, 0, 0}) != stone ||
+        world.getBlock({1, 0, 0}) != Blocks::AIR.defaultState())
+      fail("block values must remain exact after World compaction");
+  }
+
+  // 4) BiomePalettedContainer widening & compacting: Single -> 1 -> 2 -> 4 -> Direct16 -> Single
+  {
+    BiomePalettedContainer bio(BiomeId{1});
+    if (!bio.isSingle() || bio.get(0) != 1u || bio.get(63) != 1u)
+      fail("fresh BiomePalettedContainer must be single-value");
+    for (std::size_t i = 0; i < 17; ++i)
+      bio.set(i, static_cast<BiomeId>(i + 2));
+    if (bio.bits() != 16 || !bio.storage() || !bio.storage()->isDirect())
+      fail("18 distinct biomes must widen to Direct 16-bit");
+    for (std::size_t i = 0; i < 17; ++i)
+      if (bio.get(i) != static_cast<BiomeId>(i + 2))
+        fail("Biome Direct16 mismatch");
+    for (std::size_t i = 1; i < 17; ++i)
+      bio.set(i, BiomeId{1});
+    if (!bio.compact() || bio.bits() != 1)
+      fail("Biome Direct16 with 2 values must compact to 1-bit");
+    bio.set(0, BiomeId{1});
+    if (!bio.compact() || !bio.isSingle() || bio.storage() != nullptr)
+      fail("Biome 1-bit with 1 value must collapse to SingleValue");
+  }
+}
 } // namespace
 
 int main() {
@@ -549,5 +712,6 @@ int main() {
   readsStayLiveAcrossWritesAndGrowth();
   fluidStatePredicateMatchesAllRegisteredStates();
   sectionFluidCountTracksAllMutationsAndPromotions();
+  palettedContainerAndCompactionTests();
   return 0;
 }

@@ -568,10 +568,10 @@ void inlineSectionStorage() {
     w.rawSetBlock({0, 64, 0}, airState());
     const auto chunk = w.snapshotChunk(0, 0);
     const int section = (64 - w.minY()) / 16;
-    assert(chunk.sections[section].bits == 0);
+    assert(chunk.sections[section].blocks.bits() == 0);
     assert(chunk.sections[section].nonEmpty == 0);
-    assert(chunk.sections[section].palette.empty());
-    assert(chunk.sections[section].indices8.empty());
+    assert(chunk.sections[section].blocks.isSingle());
+    assert(chunk.sections[section].blocks.storage() == nullptr);
     assert(w.getBlock({0, 64, 0}).isAir());
   }
   // One real write materialises exactly one section; its neighbours stay empty.
@@ -582,14 +582,15 @@ void inlineSectionStorage() {
     w.rawSetBlock({3, 70, 5}, stone);
     const auto chunk = w.snapshotChunk(0, 0);
     const int section = (70 - w.minY()) / 16;
-    assert(chunk.sections[section].bits == 8);
+    assert(chunk.sections[section].blocks.bits() == 1);
     assert(chunk.sections[section].nonEmpty == 1);
     assert(w.getBlock({3, 70, 5}) == stone);
     for (std::size_t i = 0; i < chunk.sections.size(); ++i)
       if (static_cast<int>(i) != section)
-        assert(chunk.sections[i].bits == 0 && chunk.sections[i].nonEmpty == 0);
+        assert(chunk.sections[i].blocks.bits() == 0 &&
+               chunk.sections[i].nonEmpty == 0);
   }
-  // Past 256 distinct states the palette widens to 16 bit indices; every cell
+  // Past 256 distinct states the palette widens to Direct 16-bit; every cell
   // must still resolve to the state it was written with.
   {
     World w;
@@ -609,11 +610,16 @@ void inlineSectionStorage() {
     }
     const auto chunk = w.snapshotChunk(0, 0);
     const int section = (64 - w.minY()) / 16;
-    assert(chunk.sections[section].bits == 16);
+    assert(chunk.sections[section].blocks.bits() == 16);
     assert(chunk.sections[section].nonEmpty == 300);
-    assert(chunk.sections[section].palette.size() == 301); // air + 300 states
-    assert(chunk.sections[section].indices16.size() == 4096);
-    assert(chunk.sections[section].indices8.empty());
+    assert(chunk.sections[section].blocks.storage() != nullptr);
+    assert(chunk.sections[section].blocks.storage()->isDirect());
+    for (int n = 0; n < 300; ++n) {
+      const int x = n & 15, z = (n >> 4) & 15, y = n / 256;
+      const std::size_t cell =
+          static_cast<std::size_t>((y << 8) | (z << 4) | x);
+      assert(chunk.sections[section].blocks.get(cell) == states[n].id());
+    }
   }
   // The fixed inline array covers 24 sections; taller worlds are rejected
   // instead of indexing past the array.
@@ -664,8 +670,8 @@ void lowMemorySectionCompaction() {
     assert(w.getBlock({x, y, z}) == all[n]);
   }
 
-  // importSectionBlocks chooses compact bit width and snapshotChunk expands
-  // back to 8-bit indices for wire serialization.
+  // importSectionBlocks chooses compact bit width and snapshotChunk preserves
+  // the packed PalettedContainer directly without expanding to 8-bit arrays.
   w.loadChunk(1, 0);
   std::array<BlockState::Id, 5> pal5{
       airState().id(), all[0].id(), all[1].id(), all[2].id(), all[3].id()};
@@ -676,11 +682,10 @@ void lowMemorySectionCompaction() {
   assert(w.sectionStorageBitsForTest(1, secY, 0) == 4);
   const auto snap = w.snapshotChunk(1, 0);
   const int secIdx = (64 - w.minY()) / 16;
-  assert(snap.sections[secIdx].bits == 8);
-  assert(snap.sections[secIdx].indices8.size() == kLightVolume);
+  assert(snap.sections[secIdx].blocks.bits() == 4);
   for (int i = 0; i < 64; ++i) {
-    const auto pIdx = snap.sections[secIdx].indices8[i];
-    assert(snap.sections[secIdx].palette[pIdx] == pal5[i % 5]);
+    assert(snap.sections[secIdx].blocks.get(static_cast<std::size_t>(i)) ==
+           pal5[i % 5]);
   }
 
   // Sparse random ticking works across bit-packed storage.

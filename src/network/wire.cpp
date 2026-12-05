@@ -742,33 +742,59 @@ void packed(Writer &w, std::span<const int> values, int bits, bool length) {
     w.i64(std::bit_cast<std::int64_t>(word));
   }
 }
-void writePaletted(Writer &w, std::span<const int> ids, int minBits,
-                  int maxIndirectBits, int globalBits) {
-  std::map<int, int> indices;
-  std::vector<int> palette, values;
-  values.reserve(ids.size());
-  for (auto id : ids) {
-    auto [i, inserted] = indices.emplace(id, static_cast<int>(palette.size()));
-    if (inserted)
-      palette.push_back(id);
-    values.push_back(i->second);
-  }
-  if (palette.size() == 1) {
+
+void writePackedWords(Writer &w, std::span<const std::uint64_t> words) {
+  for (std::uint64_t word : words)
+    w.i64(std::bit_cast<std::int64_t>(word));
+}
+
+template <class Container>
+void writePalettedContainer(Writer &w, const Container &container, int minBits,
+                            int maxIndirectBits, int globalBits,
+                            std::vector<std::uint64_t> &scratchWords) {
+  const auto *st = container.storage();
+  if (!st) {
     w.u8(0);
-    w.varInt(palette[0]);
+    w.varInt(static_cast<int>(container.singleValue()));
     return;
   }
-  int bits = std::max(minBits, int(std::bit_width(palette.size() - 1)));
-  if (bits > maxIndirectBits) {
-    w.u8(static_cast<std::uint8_t>(globalBits));
-    packed(w, ids, globalBits, false);
-  } else {
-    w.u8(static_cast<std::uint8_t>(bits));
-    w.varInt(static_cast<int>(palette.size()));
-    for (auto id : palette)
-      w.varInt(id);
-    packed(w, values, bits, false);
+  if (!st->isDirect()) {
+    if (st->paletteSize <= 1) {
+      w.u8(0);
+      w.varInt(static_cast<int>(st->paletteSize == 1 ? st->palettePtr[0]
+                                                     : container.singleValue()));
+      return;
+    }
+    const int wireBits = std::max(
+        minBits,
+        static_cast<int>(std::bit_width(static_cast<unsigned>(st->paletteSize - 1))));
+    if (wireBits <= maxIndirectBits) {
+      w.u8(static_cast<std::uint8_t>(wireBits));
+      w.varInt(static_cast<int>(st->paletteSize));
+      for (std::uint16_t p = 0; p < st->paletteSize; ++p)
+        w.varInt(static_cast<int>(st->palettePtr[p]));
+      if (wireBits == static_cast<int>(st->bits)) {
+        const std::size_t nWords =
+            bit_packer::wordCountFor(Container::kVolume, wireBits);
+        writePackedWords(w, {st->wordsPtr, nWords});
+      } else {
+        bit_packer::packFrom(Container::kVolume, wireBits,
+                             [st](std::size_t cell) -> std::uint64_t {
+                               return st->indexAt(cell);
+                             },
+                             scratchWords);
+        writePackedWords(w, scratchWords);
+      }
+      return;
+    }
   }
+  w.u8(static_cast<std::uint8_t>(globalBits));
+  bit_packer::packFrom(Container::kVolume, globalBits,
+                       [st](std::size_t cell) -> std::uint64_t {
+                         return st->valueAt(cell);
+                       },
+                       scratchWords);
+  writePackedWords(w, scratchWords);
 }
 } // namespace
 Registry::Registry(const std::filesystem::path &dir) {
@@ -1444,13 +1470,9 @@ void appendLightSections(
 
 std::size_t ProtocolChunkSnapshot::retainedBytes() const noexcept {
   std::size_t bytes = sizeof(*this) + sections.capacity() * sizeof(SectionSnapshot) +
-                      sectionBiomes.capacity() * sizeof(std::vector<int>) +
                       blockEntities.capacity() * sizeof(BlockEntity);
-  for (const auto &biomes : sectionBiomes)
-    bytes += biomes.capacity() * sizeof(int);
   for (const auto &section : sections)
-    bytes += section.palette.capacity() * sizeof(BlockState::Id) +
-             section.indices8.capacity() + section.indices16.capacity() * 2;
+    bytes += section.blocks.heapBytes() + section.biomes.heapBytes();
   for (const auto &entity : blockEntities)
     bytes += entity.nbt.capacity();
   if (blockLight)
@@ -1471,36 +1493,54 @@ ProtocolChunkSnapshot prepareChunkSnapshot(
   result.biomeId = registry.biomeId("minecraft:plains");
   result.biomeBits = registry.biomeBits();
   result.sections = std::move(snapshot.sections);
-  bool hasCustomBiomes = false;
-  for (const auto &section : result.sections) {
-    if (section.biomes && !section.biomes->palette.empty()) {
-      hasCustomBiomes = true;
-      break;
+  for (auto &section : result.sections) {
+    if (section.blocks.isSingle()) {
+      section.blocks.setSingleValue(static_cast<BlockState::Id>(
+          registry.stateId(BlockState::fromId(section.blocks.singleValue()))));
+    } else {
+      if (section.blocks.storageShared().use_count() > 1)
+        section.blocks = section.blocks.clone();
+      auto *st = section.blocks.storageMut();
+      if (st->isDirect()) {
+        auto *direct = static_cast<BlockPalettedContainer::StorageDirect *>(st);
+        for (std::size_t cell = 0; cell < BlockPalettedContainer::kVolume;
+             ++cell) {
+          const int wireId =
+              registry.stateId(BlockState::fromId(direct->indexAt(cell)));
+          direct->setIndexAt(cell, static_cast<std::uint16_t>(wireId));
+        }
+      } else {
+        for (std::uint16_t p = 0; p < st->paletteSize; ++p) {
+          st->palettePtr[p] = static_cast<BlockState::Id>(
+              registry.stateId(BlockState::fromId(st->palettePtr[p])));
+        }
+      }
     }
-  }
-  if (hasCustomBiomes)
-    result.sectionBiomes.resize(result.sections.size());
-  for (std::size_t i = 0; i < result.sections.size(); ++i) {
-    auto &section = result.sections[i];
-    if (section.bits == 0)
-      section.single = registry.stateId(BlockState::fromId(section.single));
-    else
-      for (auto &id : section.palette)
-        id = registry.stateId(BlockState::fromId(id));
-    if (hasCustomBiomes && section.biomes && !section.biomes->palette.empty()) {
-      std::vector<int> paletteIds(section.biomes->palette.size());
-      for (std::size_t p = 0; p < section.biomes->palette.size(); ++p) {
-        const BiomeId bid = section.biomes->palette[p];
-        paletteIds[p] = registry.biomeId(biomeName(bid));
+
+    if (section.biomes.isSingle()) {
+      const BiomeId bid = section.biomes.singleValue();
+      const int wireId = (bid == kDefaultBiomeId)
+                             ? result.biomeId
+                             : registry.biomeId(biomeName(bid));
+      section.biomes.setSingleValue(static_cast<BiomeId>(wireId));
+    } else {
+      if (section.biomes.storageShared().use_count() > 1)
+        section.biomes = section.biomes.clone();
+      auto *bst = section.biomes.storageMut();
+      if (bst->isDirect()) {
+        auto *direct = static_cast<BiomePalettedContainer::StorageDirect *>(bst);
+        for (std::size_t cell = 0; cell < BiomePalettedContainer::kVolume;
+             ++cell) {
+          const int wireId =
+              registry.biomeId(biomeName(static_cast<BiomeId>(direct->indexAt(cell))));
+          direct->setIndexAt(cell, static_cast<std::uint16_t>(wireId));
+        }
+      } else {
+        for (std::uint16_t p = 0; p < bst->paletteSize; ++p) {
+          bst->palettePtr[p] = static_cast<BiomeId>(
+              registry.biomeId(biomeName(bst->palettePtr[p])));
+        }
       }
-      auto &outBiomes = result.sectionBiomes[i];
-      outBiomes.resize(64);
-      for (std::size_t c = 0; c < 64; ++c) {
-        const std::uint8_t idx = section.biomes->indices[c];
-        outBiomes[c] =
-            idx < paletteIds.size() ? paletteIds[idx] : result.biomeId;
-      }
-      section.biomes.reset();
     }
   }
   result.blockEntities.reserve(snapshot.blockEntities.size());
@@ -1553,58 +1593,104 @@ Bytes encodeChunk(const ProtocolChunkSnapshot &snapshot, int cx, int cz,
   const int sectionCount = (snapshot.maxY - snapshot.minY) / 16;
   const int airId = snapshot.airId;
   const int globalBits = snapshot.stateBits;
-  std::vector<int> ids(4096);
-  std::vector<int> mapped;
+  std::vector<std::uint64_t> scratchWords;
+  scratchWords.reserve(1024);
+  std::array<Registry::StateFlags, 256> paletteFlags{};
   for (int i = 0; i < sectionCount; ++i) {
     const SectionSnapshot *snap =
         i < static_cast<int>(snapshot.sections.size()) ? &snapshot.sections[i]
                                                        : nullptr;
-    if (!snap) {
-      std::fill(ids.begin(), ids.end(), airId);
-    } else if (snap->bits == 0) {
-      const int id = static_cast<int>(snap->single);
-      std::fill(ids.begin(), ids.end(), id);
-    } else {
-      mapped.resize(snap->palette.size());
-      for (std::size_t k = 0; k < snap->palette.size(); ++k)
-        mapped[k] = static_cast<int>(snap->palette[k]);
-      for (int cell = 0; cell < 4096; ++cell) {
-        const int paletteIndex =
-            snap->bits == 8 ? snap->indices8[cell] : snap->indices16[cell];
-        ids[cell] = mapped[paletteIndex];
-      }
-    }
     const int sy = snapshot.minY + i * 16;
     int nonEmpty = 0, fluid = 0;
-    for (int y = 0; y < 16; ++y)
-      for (int z = 0; z < 16; ++z)
-        for (int x = 0; x < 16; ++x) {
-          const int id = ids[(y << 8) | (z << 4) | x];
-          const auto flags = registry.stateFlags(id);
-          const int h = sy + y + 1 - snapshot.minY, column = z * 16 + x;
-          if (!flags.air) {
-            ++nonEmpty;
-            heights[0][column] = h;
-          }
-          if (flags.fluid)
-            ++fluid;
-          if (flags.blocksMotion || flags.fluid) {
-            heights[1][column] = h;
-            if (!flags.leaves)
-              heights[2][column] = h;
+    const BlockPalettedContainer::StorageBase *st =
+        snap ? snap->blocks.storage() : nullptr;
+    if (!st) {
+      const int id = snap ? static_cast<int>(snap->blocks.singleValue()) : airId;
+      const auto flags = registry.stateFlags(id);
+      if (!flags.air) {
+        nonEmpty = 4096;
+        const int topH = sy + 16 - snapshot.minY;
+        std::fill(heights[0].begin(), heights[0].end(), topH);
+      }
+      if (flags.fluid)
+        fluid = 4096;
+      if (flags.blocksMotion || flags.fluid) {
+        const int topH = sy + 16 - snapshot.minY;
+        std::fill(heights[1].begin(), heights[1].end(), topH);
+        if (!flags.leaves)
+          std::fill(heights[2].begin(), heights[2].end(), topH);
+      }
+    } else if (!st->isDirect()) {
+      for (std::uint16_t p = 0; p < st->paletteSize; ++p)
+        paletteFlags[p] = registry.stateFlags(static_cast<int>(st->palettePtr[p]));
+      const bool fast8 =
+          (std::endian::native == std::endian::little) && st->bits == 8;
+      const auto *bytes8 =
+          fast8 ? reinterpret_cast<const std::uint8_t *>(st->wordsPtr) : nullptr;
+      for (int y = 0; y < 16; ++y) {
+        const int h = sy + y + 1 - snapshot.minY;
+        const std::size_t yOff = static_cast<std::size_t>(y) << 8;
+        for (int z = 0; z < 16; ++z) {
+          const std::size_t zOff = yOff | (static_cast<std::size_t>(z) << 4);
+          const int colBase = z * 16;
+          for (int x = 0; x < 16; ++x) {
+            const std::size_t cell = zOff | static_cast<std::size_t>(x);
+            const std::uint16_t pIdx =
+                fast8 ? static_cast<std::uint16_t>(bytes8[cell])
+                      : st->indexAt(cell);
+            const auto flags = paletteFlags[pIdx];
+            if (!flags.air) {
+              ++nonEmpty;
+              heights[0][colBase + x] = h;
+            }
+            if (flags.fluid)
+              ++fluid;
+            if (flags.blocksMotion || flags.fluid) {
+              heights[1][colBase + x] = h;
+              if (!flags.leaves)
+                heights[2][colBase + x] = h;
+            }
           }
         }
+      }
+    } else {
+      for (int y = 0; y < 16; ++y) {
+        const int h = sy + y + 1 - snapshot.minY;
+        const std::size_t yOff = static_cast<std::size_t>(y) << 8;
+        for (int z = 0; z < 16; ++z) {
+          const std::size_t zOff = yOff | (static_cast<std::size_t>(z) << 4);
+          const int colBase = z * 16;
+          for (int x = 0; x < 16; ++x) {
+            const int id =
+                static_cast<int>(st->indexAt(zOff | static_cast<std::size_t>(x)));
+            const auto flags = registry.stateFlags(id);
+            if (!flags.air) {
+              ++nonEmpty;
+              heights[0][colBase + x] = h;
+            }
+            if (flags.fluid)
+              ++fluid;
+            if (flags.blocksMotion || flags.fluid) {
+              heights[1][colBase + x] = h;
+              if (!flags.leaves)
+                heights[2][colBase + x] = h;
+            }
+          }
+        }
+      }
+    }
     sections.i16(static_cast<std::int16_t>(nonEmpty));
     sections.i16(static_cast<std::int16_t>(fluid));
-    writePaletted(sections, ids, 4, 8, globalBits);
-    if (i < static_cast<int>(snapshot.sectionBiomes.size()) &&
-        snapshot.sectionBiomes[static_cast<std::size_t>(i)].size() == 64) {
-      writePaletted(sections,
-                    snapshot.sectionBiomes[static_cast<std::size_t>(i)], 1, 3,
-                    snapshot.biomeBits);
-    } else {
+    if (!snap) {
+      sections.u8(0);
+      sections.varInt(airId);
       sections.u8(0);
       sections.varInt(snapshot.biomeId);
+    } else {
+      writePalettedContainer(sections, snap->blocks, 4, 8, globalBits,
+                             scratchWords);
+      writePalettedContainer(sections, snap->biomes, 1, 3, snapshot.biomeBits,
+                             scratchWords);
     }
   }
   out.varInt(3);

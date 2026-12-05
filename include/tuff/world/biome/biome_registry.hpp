@@ -163,31 +163,11 @@ inline constexpr std::array<std::string_view, kVanillaBiomeCount>
         "minecraft:wooded_badlands",
 };
 
-// 区段 4x4x4 Quart 生物群系调色板容器（索引 `(qy * 4 + qz) * 4 + qx`，共 64 格）。
-// - 调色板仅存 `BiomeId`（2 B/项），消除逐区段 `std::string` 堆分配；
-// - `isSharedUniform == true` 表示该对象是 `BiomeRegistry::uniformSection()` 的不可变全局单例，
-//   写入前必须由 `BiomePaletteContainer` 执行写时复制（CoW）。
-struct SectionBiomes {
-  std::vector<BiomeId> palette;
-  std::array<std::uint8_t, 64> indices{};
-  bool isSharedUniform = false;
-
-  bool isUniform() const noexcept { return palette.size() <= 1u; }
-  BiomeId biomeIdAt(std::size_t cell,
-                    BiomeId fallback = kDefaultBiomeId) const noexcept {
-    if (palette.empty())
-      return fallback;
-    if (palette.size() == 1u)
-      return palette[0];
-    const std::uint8_t pIdx = indices[cell & 63u];
-    return pIdx < palette.size() ? palette[pIdx] : palette[0];
-  }
-};
-
 // 线程安全的全局生物群系注册表：
 // - 原版 0..64 查找与回查均无锁；
 // - 自定义群系经 `intern()` 注册并长期保持 ID 与 `string_view` 地址稳定；
-// - 缓存所有均匀单群系 `SectionBiomes` 单例供区块生成与运行态零拷贝共享。
+// - 区段生物群系存储由 `BiomePalettedContainer`（`paletted_container.hpp`）承担，
+//   单群系区段为 0 B 堆内存，无需注册表侧单例缓存。
 class BiomeRegistry {
 public:
   static BiomeRegistry &instance();
@@ -207,12 +187,8 @@ public:
   // 返回当前已注册群系总数（至少为 `kVanillaBiomeCount = 65`）。
   std::size_t count() const noexcept;
 
-  // 返回单群系不可变共享单例 `SectionBiomes`（原版 0..64 无锁、零堆分配）。
-  std::shared_ptr<SectionBiomes> uniformSection(BiomeId id);
-  std::shared_ptr<SectionBiomes> uniformSection(std::string_view name);
-
 private:
-  BiomeRegistry();
+  BiomeRegistry() = default;
 
   struct TransparentStringHash {
     using is_transparent = void;
@@ -231,12 +207,8 @@ private:
     }
   };
 
-  std::array<std::shared_ptr<SectionBiomes>, kVanillaBiomeCount>
-      vanillaUniformSections_{};
-
   mutable std::shared_mutex customMutex_;
   std::vector<std::unique_ptr<std::string>> customNames_;
-  std::vector<std::shared_ptr<SectionBiomes>> customUniformSections_;
   std::unordered_map<std::string_view, BiomeId, TransparentStringHash,
                      TransparentStringEq>
       customByName_;
@@ -253,15 +225,6 @@ inline BiomeId findBiomeId(std::string_view name) noexcept {
 
 inline std::string_view biomeName(BiomeId id) noexcept {
   return BiomeRegistry::instance().name(id);
-}
-
-inline std::shared_ptr<SectionBiomes> makeUniformSectionBiomes(BiomeId id) {
-  return BiomeRegistry::instance().uniformSection(id);
-}
-
-inline std::shared_ptr<SectionBiomes>
-makeUniformSectionBiomes(std::string_view name) {
-  return BiomeRegistry::instance().uniformSection(name);
 }
 
 } // namespace tuff

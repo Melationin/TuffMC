@@ -24,6 +24,7 @@
 
 #include "tuff/world/biome/biome_registry.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -618,12 +619,8 @@ struct EntityUuidHash {
 
 struct SectionSnapshot {
   std::uint16_t nonEmpty = 0;
-  std::uint8_t bits = 0;
-  BlockState::Id single = 0;
-  std::vector<BlockState::Id> palette;
-  std::vector<std::uint8_t> indices8;
-  std::vector<std::uint16_t> indices16;
-  std::shared_ptr<const SectionBiomes> biomes;
+  BlockPalettedContainer blocks;
+  BiomePalettedContainer biomes;
 };
 struct PistonSnapshot {
   Pos pos;

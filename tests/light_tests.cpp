@@ -75,8 +75,7 @@ void setCell(BaseChunk &chunk, int sectionIndex, Pos local,
 void setUniformSection(BaseChunk &chunk, int sectionIndex,
                        const BlockState &state) {
   BlockSection &section = chunk.sections[static_cast<std::size_t>(sectionIndex)];
-  section.storage.reset();
-  section.single = state.id();
+  section.blocks.fill(state.id());
   section.nonEmpty = state.isAir() ? 0 : kLightVolume;
   section.initSingleRandomTick(state.id());
 }
@@ -262,8 +261,8 @@ void sectionRangesAndSnapshots() {
   require(input.minLightSectionY() == -5 && input.lightSectionCount() == 5,
           "light range is min block section - 1 with two padding sections");
   require(input.blockSectionCount == 3 &&
-              input.chunkHandle->sections[0].storage != nullptr &&
-              input.chunkHandle->sections[1].storage == nullptr,
+              input.chunkHandle->sections[0].storagePtr() != nullptr &&
+              input.chunkHandle->sections[1].storagePtr() == nullptr,
           "fixture chunk carries real per-section storage");
 
   LightService service(-4, 3, LightWorkerOptions{1000, 4096, false, false});
@@ -980,7 +979,7 @@ void wideWorldInputsRemainOwned() {
     world.rawSetBlock({x, y, z}, noteStates[static_cast<std::size_t>(n)]);
   }
   const int blockSection = (64 - world.minY()) / 16;
-  require(world.snapshotChunk(0, 0).sections[blockSection].bits == 16,
+  require(world.snapshotChunk(0, 0).sections[blockSection].blocks.bits() == 16,
           "wide fixture reaches 16-bit block indices");
   const int lightSection = 64 >> 4;
   LightWorkerOptions options;

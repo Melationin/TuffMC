@@ -419,14 +419,19 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
       continue;
     const ChunkTicketPos cpos = unpackChunkKey(key);
     for (std::size_t si = 0; si < chunk->biomeSections.size(); ++si) {
-      const auto &sec = chunk->biomeSections[si];
-      if (!sec || sec->palette.empty())
-        continue;
+      const BiomePalettedContainer &sec = chunk->biomeSections[si];
+      const auto *st = sec.storage();
       bool paletteMatch = false;
-      for (const BiomeId entry : sec->palette) {
-        if (matchesBiome(biomeName(entry))) {
-          paletteMatch = true;
-          break;
+      if (!st) {
+        paletteMatch = matchesBiome(biomeName(sec.singleValue()));
+      } else if (st->isDirect()) {
+        paletteMatch = true;
+      } else {
+        for (std::uint16_t p = 0; p < st->paletteSize; ++p) {
+          if (matchesBiome(biomeName(st->palettePtr[p]))) {
+            paletteMatch = true;
+            break;
+          }
         }
       }
       if (!paletteMatch)
@@ -435,11 +440,9 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
       for (int qy = 0; qy < 4; ++qy) {
         for (int qz = 0; qz < 4; ++qz) {
           for (int qx = 0; qx < 4; ++qx) {
-            const std::uint8_t idx =
-                sec->indices[static_cast<std::size_t>((qy * 4 + qz) * 4 + qx)];
-            if (idx >= sec->palette.size())
-              continue;
-            const std::string_view b = biomeName(sec->palette[idx]);
+            const BiomeId bid =
+                sec.get(static_cast<std::size_t>((qy * 4 + qz) * 4 + qx));
+            const std::string_view b = biomeName(bid);
             if (!matchesBiome(b))
               continue;
             const Pos p{(cpos.x << 4) + qx * 4, secBaseY + qy * 4,
@@ -882,8 +885,7 @@ public:
                 }
               }
             }
-            if (si < static_cast<int>(wc->biomeSections.size()) &&
-                wc->biomeSections[static_cast<std::size_t>(si)]) {
+            if (si < static_cast<int>(wc->biomeSections.size())) {
               proto->biomeSections[static_cast<std::size_t>(si)] =
                   wc->biomeSections[static_cast<std::size_t>(si)];
             }

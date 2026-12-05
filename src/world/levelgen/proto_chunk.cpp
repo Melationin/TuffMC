@@ -109,9 +109,8 @@ ProtoChunk::ProtoChunk(ChunkTicketPos pos, int minY, int height,
   }
   initialize(pos, minY, height);
   if (defaultBiomeId() != kDefaultBiomeId) {
-    const auto uniform = makeUniformSectionBiomes(defaultBiomeId());
     for (int i = 0; i < sectionCount(); ++i)
-      biomeSections[static_cast<std::size_t>(i)] = uniform;
+      biomeSections[static_cast<std::size_t>(i)].fill(defaultBiomeId());
   }
 }
 
@@ -217,10 +216,10 @@ void ProtoChunk::flushDirtyHeightmapSingleColumnLocked(int lx, int lz,
     if (sec.hasOnlyAir())
       continue;
     const int baseY = minY_ + (s << 4);
-    const SectionStorage *st = sec.storage.get();
+    const SectionStorage *st = sec.storagePtr();
     if (!st) {
       const std::uint8_t flags =
-          blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+          blockStateFastFlags(sec.singleValue()) & detail::kStateFlagHeightmapMask;
       std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
       if (hit != 0) {
         const int availY = baseY + 16;
@@ -292,10 +291,10 @@ void ProtoChunk::flushDirtyHeightmapColumnsLocked(std::uint8_t mask) const {
         if (sec.hasOnlyAir())
           continue;
         const int baseY = minY_ + (s << 4);
-        const SectionStorage *st = sec.storage.get();
+        const SectionStorage *st = sec.storagePtr();
         if (!st) {
           const std::uint8_t flags =
-              blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+              blockStateFastFlags(sec.singleValue()) & detail::kStateFlagHeightmapMask;
           std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
           if (hit != 0) {
             const int availY = baseY + 16;
@@ -499,10 +498,10 @@ void ProtoChunk::primeHeightmapsLocked(std::span<const HeightmapType> types) {
         if (sec.hasOnlyAir())
           continue;
         const int baseY = minY_ + (s << 4);
-        const SectionStorage *st = sec.storage.get();
+        const SectionStorage *st = sec.storagePtr();
         if (!st) {
           const std::uint8_t flags =
-              blockStateFastFlags(sec.single) & detail::kStateFlagHeightmapMask;
+              blockStateFastFlags(sec.singleValue()) & detail::kStateFlagHeightmapMask;
           std::uint8_t hit = static_cast<std::uint8_t>(active & flags);
           if (hit != 0) {
             const int availY = baseY + 16;
@@ -681,17 +680,11 @@ ProtoChunkMemoryUsage ProtoChunk::memoryUsage() const {
   for (int i = 0; i < sectionCount(); ++i) {
     const BlockSection &section =
         BaseChunk::sections[static_cast<std::size_t>(i)];
-    if (section.storage) {
-      visitSectionStorage(section.storage.get(), [&](const auto *block) {
-        usage.paletteIndexWords += sizeof(*block);
-      });
+    if (section.storagePtr()) {
+      usage.paletteIndexWords += section.blocks.heapBytes();
     }
-    const auto &biomeStorage = biomeSections[static_cast<std::size_t>(i)];
-    if (biomeStorage && !biomeStorage->isSharedUniform) {
-      usage.biomePaletteVectors +=
-          sizeof(SectionBiomes) +
-          biomeStorage->palette.capacity() * sizeof(BiomeId);
-    }
+    usage.biomePaletteVectors +=
+        biomeSections[static_cast<std::size_t>(i)].heapBytes();
     usage.lightLayerBuffers +=
         section.blockLight.heapBytes() + section.skyLight.heapBytes();
   }

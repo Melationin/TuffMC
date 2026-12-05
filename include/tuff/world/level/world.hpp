@@ -247,6 +247,8 @@ public:
   LightService *lightService() const { return lightService_.get(); }
   void setCleanupManager(std::shared_ptr<PeriodicCleanupManager> manager,
                          bool autoAdvance = true);
+  // 分批压缩近期被写入过的方块区段（回收失效调色盘槽位并降位宽/折叠单值区段），返回本次检查并压缩的区段数。
+  std::size_t compactDirtyBlockSections(std::size_t maxSections = 16);
   const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept;
   // 主线程光照结果移交入口。在世界刻冻结时也可合法调用，使已完成的光照批次能立即同步至玩家会话。
   void drainLightPublications();
@@ -285,7 +287,7 @@ public:
   ChunkSnapshot snapshotChunk(int chunkX, int chunkZ) const;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ) const;
   void setSectionBiomes(int chunkX, int sectionY, int chunkZ,
-                        std::shared_ptr<SectionBiomes> biomes);
+                        BiomePalettedContainer biomes);
   bool setBlock(Pos pos, BlockState state, int flags = 3, int limit = 512);
   // 对应 `Level.removeBlock`：写回该位置当前所属的流体遗留方块而非强制写空气，
   // 从而使含水宿主方块被破坏后能保留水体（`Level.java:276-280`）。`movedByPiston` 与原版一样设置标志位 64。
@@ -1217,6 +1219,8 @@ private:
   std::deque<TorchToggle> recentTorchToggles_;
   std::vector<LightCellUpdate> pendingLightCells_;
   std::vector<std::uint64_t> pendingLightChunkKeys_;
+  std::vector<std::uint64_t> dirtyCompactChunkKeys_;
+  void markSectionDirtyForCompaction(Chunk &chunk, std::uint64_t key, int si);
   void flushPendingLightCells();
   template <class OnHit>
   bool visitBlockCollisions(const Aabb &box, double shrinkEps,

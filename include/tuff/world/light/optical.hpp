@@ -120,11 +120,16 @@ struct LightSectionView {
     return static_cast<std::uint16_t>((word >> shift) & entryMask);
   }
 
+  // 为真表示 16-bit Direct 直存模式（`packedWords` 直接存放 `BlockState::Id`，无调色板）。
+  bool isDirect() const noexcept { return bits != 0 && palette.empty(); }
+
   // 在直读模式下原子地读取调色板索引并解析出对应的 `BlockState::Id`。
   BlockState::Id atomicStateAt(std::size_t cell) const noexcept {
     if (bits == 0)
       return single;
     const std::uint16_t index = atomicPaletteIndexAt(cell);
+    if (palette.empty())
+      return static_cast<BlockState::Id>(index);
     // 调色板槽位会在其索引写入位打包字或索引数组之前以 `release` 语义填充；底层存储预留容量确保无需持锁也不会在无扩容锁时扩宽。
     auto &slot = const_cast<BlockState::Id &>(palette.data()[index]);
     return std::atomic_ref<BlockState::Id>(slot).load(

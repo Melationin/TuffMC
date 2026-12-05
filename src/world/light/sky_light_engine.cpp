@@ -1658,7 +1658,7 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
       continue;
     }
 
-    if (direct->empty) {
+    if (direct->empty && !direct->isDirect()) {
       bool allUniformEmpty = true;
       for (BlockState::Id sid : direct->palette) {
         const auto &props = owner.propertiesForState(sid);

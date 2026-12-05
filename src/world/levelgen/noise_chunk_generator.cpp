@@ -468,15 +468,8 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
     const ClimateSampler emptySampler{};
     const BiomeId fixedBiomeId =
         fbs->getNoiseBiomeId(0, 0, 0, emptySampler);
-    const BiomeId defBiomeId = chunk.defaultBiomeId();
-    if (fixedBiomeId == defBiomeId) {
-      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
-        chunk.biomeSections[static_cast<std::size_t>(secIdx)].reset();
-    } else {
-      const auto shared = makeUniformSectionBiomes(fixedBiomeId);
-      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
-        chunk.biomeSections[static_cast<std::size_t>(secIdx)] = shared;
-    }
+    for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+      chunk.biomeSections[static_cast<std::size_t>(secIdx)].fill(fixedBiomeId);
     return;
   }
 
@@ -608,48 +601,10 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
       }
     }
 
-    const BiomeId defBiomeId = chunk.defaultBiomeId();
     for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
-      const auto &cells = secCells[static_cast<std::size_t>(secIdx)];
-      const BiomeId first = cells[0];
-      bool uniform = true;
-      for (std::size_t i = 1; i < 64; ++i) {
-        if (cells[i] != first) {
-          uniform = false;
-          break;
-        }
-      }
-      if (uniform) {
-        if (first == defBiomeId) {
-          chunk.biomeSections[static_cast<std::size_t>(secIdx)].reset();
-        } else {
-          chunk.biomeSections[static_cast<std::size_t>(secIdx)] =
-              makeUniformSectionBiomes(first);
-        }
-      } else {
-        auto sb = std::make_shared<SectionBiomes>();
-        std::array<BiomeId, 64> palIds{};
-        std::size_t palCount = 0;
-        for (std::size_t i = 0; i < 64; ++i) {
-          const BiomeId bid = cells[i];
-          std::uint8_t idx = 0;
-          bool found = false;
-          for (std::size_t p = 0; p < palCount; ++p) {
-            if (bid == palIds[p]) {
-              idx = static_cast<std::uint8_t>(p);
-              found = true;
-              break;
-            }
-          }
-          if (!found) {
-            idx = static_cast<std::uint8_t>(palCount);
-            palIds[palCount++] = bid;
-            sb->palette.push_back(bid);
-          }
-          sb->indices[i] = idx;
-        }
-        chunk.biomeSections[static_cast<std::size_t>(secIdx)] = std::move(sb);
-      }
+      chunk.biomeSections[static_cast<std::size_t>(secIdx)] =
+          BiomePalettedContainer::fromValues(
+              secCells[static_cast<std::size_t>(secIdx)]);
     }
     return;
   }
@@ -1197,27 +1152,31 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
       if (!nb)
         continue;
       const int secCount = nb->sectionCount();
-      const BiomeId defBiomeId = nb->defaultBiomeId();
       for (int s = 0; s < secCount; ++s) {
-        const SectionBiomes *sb =
-            nb->biomeSections[static_cast<std::size_t>(s)].get();
-        if (!sb || sb->palette.empty()) {
-          markBiomeId(defBiomeId);
-        } else if (sb->palette.size() == 1) {
-          markBiomeId(sb->palette[0]);
+        const BiomePalettedContainer &sb =
+            nb->biomeSections[static_cast<std::size_t>(s)];
+        if (sb.isSingle()) {
+          markBiomeId(sb.singleValue());
         } else {
-          std::uint64_t usedMask = 0;
-          for (std::uint8_t idx : sb->indices) {
-            if (idx < 64)
-              usedMask |= (std::uint64_t{1} << idx);
-          }
-          const std::size_t palSz = sb->palette.size();
-          while (usedMask != 0) {
-            const std::size_t bit =
-                static_cast<std::size_t>(std::countr_zero(usedMask));
-            usedMask &= usedMask - 1;
-            if (bit < palSz)
-              markBiomeId(sb->palette[bit]);
+          const auto *st = sb.storage();
+          if (st->isDirect()) {
+            for (std::size_t c = 0; c < 64; ++c)
+              markBiomeId(st->valueAt(c));
+          } else {
+            std::uint64_t usedMask = 0;
+            for (std::size_t c = 0; c < 64; ++c) {
+              const std::uint16_t idx = st->indexAt(c);
+              if (idx < 64)
+                usedMask |= (std::uint64_t{1} << idx);
+            }
+            const std::size_t palSz = st->paletteSize;
+            while (usedMask != 0) {
+              const std::size_t bit =
+                  static_cast<std::size_t>(std::countr_zero(usedMask));
+              usedMask &= usedMask - 1;
+              if (bit < palSz)
+                markBiomeId(st->palettePtr[bit]);
+            }
           }
         }
       }

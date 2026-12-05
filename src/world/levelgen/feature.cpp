@@ -1139,9 +1139,9 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
               curId = 0u;
             } else {
               cell = cellBaseXY | (static_cast<std::size_t>(z & 15) << 4);
-              const SectionStorage *st = lastSec->storage.get();
+              const SectionStorage *st = lastSec->storagePtr();
               if (!st) {
-                curId = lastSec->single;
+                curId = lastSec->singleValue();
               } else if (st->bits == 8 &&
                          std::endian::native == std::endian::little) [[likely]] {
                 const auto *b8 =
@@ -1195,13 +1195,13 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
                 if (lastSec->hasOnlyAir()) {
                   adjAir = true;
                 } else {
-                  const SectionStorage *st = lastSec->storage.get();
+                  const SectionStorage *st = lastSec->storagePtr();
                   auto isAirId = [](BlockState::Id id) noexcept -> bool {
                     return (blockStateFastFlags(id) &
                             tuff::detail::kStateFlagNonAir) == 0u;
                   };
                   if (!st) {
-                    adjAir = isAirId(lastSec->single);
+                    adjAir = isAirId(lastSec->singleValue());
                   } else if (st->bits == 8 &&
                              std::endian::native == std::endian::little)
                       [[likely]] {

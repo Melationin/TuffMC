@@ -423,15 +423,13 @@ std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const 
   const int secIdx = sectionIndex(clampedY * 4);
   if (secIdx < 0 || secIdx >= static_cast<int>(chunk->sections.size()))
     return "minecraft:plains";
-  const auto &biomes = chunk->biomeSections[static_cast<std::size_t>(secIdx)];
-  if (!biomes || biomes->palette.empty())
-    return chunk->defaultBiome();
+  const BiomePalettedContainer &biomes =
+      chunk->biomeSections[static_cast<std::size_t>(secIdx)];
   const int lqx = quartX & 3;
   const int lqy = clampedY & 3;
   const int lqz = quartZ & 3;
-  const BiomeId bid = biomes->biomeIdAt(
-      static_cast<std::size_t>((lqy * 4 + lqz) * 4 + lqx),
-      chunk->defaultBiomeId());
+  const BiomeId bid =
+      biomes.get(static_cast<std::size_t>((lqy * 4 + lqz) * 4 + lqx));
   return biomeName(bid);
 }
 

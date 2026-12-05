@@ -24,26 +24,11 @@ std::string normalizeBiomeName(std::string_view raw) {
   return out;
 }
 
-std::shared_ptr<SectionBiomes> createUniformSection(BiomeId id) {
-  auto sb = std::make_shared<SectionBiomes>();
-  sb->palette.push_back(id);
-  sb->indices.fill(0);
-  sb->isSharedUniform = true;
-  return sb;
-}
-
 } // namespace
 
 BiomeRegistry &BiomeRegistry::instance() {
   static BiomeRegistry registry;
   return registry;
-}
-
-BiomeRegistry::BiomeRegistry() {
-  for (std::size_t i = 0; i < kVanillaBiomeCount; ++i) {
-    vanillaUniformSections_[i] =
-        createUniformSection(static_cast<BiomeId>(i));
-  }
 }
 
 BiomeId BiomeRegistry::findVanilla(std::string_view name) noexcept {
@@ -110,7 +95,6 @@ BiomeId BiomeRegistry::intern(std::string_view name) {
   auto owned = std::make_unique<std::string>(normalized);
   const std::string_view stableView(*owned);
   customNames_.push_back(std::move(owned));
-  customUniformSections_.push_back(createUniformSection(id));
   customByName_.emplace(stableView, id);
   return id;
 }
@@ -131,26 +115,6 @@ std::string_view BiomeRegistry::name(BiomeId id) const noexcept {
 std::size_t BiomeRegistry::count() const noexcept {
   std::shared_lock lock(customMutex_);
   return kVanillaBiomeCount + customNames_.size();
-}
-
-std::shared_ptr<SectionBiomes> BiomeRegistry::uniformSection(BiomeId id) {
-  if (id < kVanillaBiomeCount)
-    return vanillaUniformSections_[id];
-  if (id == kInvalidBiomeId)
-    return vanillaUniformSections_[kDefaultBiomeId];
-  std::shared_lock lock(customMutex_);
-  const std::size_t customIdx =
-      static_cast<std::size_t>(id) - kVanillaBiomeCount;
-  if (customIdx < customUniformSections_.size() &&
-      customUniformSections_[customIdx]) {
-    return customUniformSections_[customIdx];
-  }
-  return vanillaUniformSections_[kDefaultBiomeId];
-}
-
-std::shared_ptr<SectionBiomes>
-BiomeRegistry::uniformSection(std::string_view name) {
-  return uniformSection(intern(name));
 }
 
 } // namespace tuff

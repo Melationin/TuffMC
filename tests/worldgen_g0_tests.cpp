@@ -187,7 +187,7 @@ void testStatusAndPyramid() {
 
 void testBiomeContainerAndCarvingMask() {
   for (int count : {1, 2, 4, 8, 16, 64}) {
-    std::shared_ptr<SectionBiomes> boxStorage;
+    BiomePalettedContainer boxStorage;
     BiomePaletteContainer box(boxStorage, "minecraft:plains");
     for (int qy = 0; qy < 4; ++qy) {
       for (int qz = 0; qz < 4; ++qz) {
@@ -215,7 +215,7 @@ void testBiomeContainerAndCarvingMask() {
     else if (count == 64)
       require(bits == 6, "64 biomes -> 6 bits");
 
-    std::shared_ptr<SectionBiomes> restoredStorage;
+    BiomePalettedContainer restoredStorage;
     BiomePaletteContainer restored(restoredStorage, "minecraft:plains");
     std::string err;
     require(restored.unpack(palette, data, err), err.c_str());
@@ -399,23 +399,33 @@ void testBiomeRegistryAndUniformSharing() {
   require(reg.name(customA) == "test:crystal_cavern",
           "custom biome name round-trips");
 
-  // Uniform section sharing + CoW isolation
+  // Uniform section zero-heap representation + CoW isolation on shared packed storage
   auto s1 = makeUniformSectionBiomes("minecraft:forest");
   auto s2 = makeUniformSectionBiomes(static_cast<BiomeId>(VanillaBiomeId::Forest));
-  require(s1.get() == s2.get() && s1->isSharedUniform,
-          "uniform forest sections share the same singleton instance");
+  require(s1.isSingle() && s2.isSingle() && s1.storage() == nullptr &&
+              s2.storage() == nullptr &&
+              s1.singleValue() == s2.singleValue(),
+          "uniform forest sections use zero-heap SingleValue storage");
   BiomePaletteContainer view(s1, kDefaultBiomeId);
   require(view.get(2, 2, 2) == "minecraft:forest",
           "uniform view reads forest");
   view.set(1, 1, 1, "minecraft:desert");
-  require(s1.get() != s2.get() && !s1->isSharedUniform,
-          "writing to shared uniform section triggers copy-on-write");
-  require(s2->biomeIdAt(BiomePaletteContainer::index(1, 1, 1)) ==
-              static_cast<BiomeId>(VanillaBiomeId::Forest),
-          "shared singleton remains untouched after CoW");
-  require(view.get(1, 1, 1) == "minecraft:desert" &&
-              view.get(0, 0, 0) == "minecraft:forest",
-          "mutated section preserves updated and untouched cells");
+  require(!s1.isSingle() && s1.bits() == 1 && s2.isSingle(),
+          "writing to uniform section allocates 1-bit storage without affecting copies");
+  BiomePalettedContainer sharedCopy = s1;
+  require(sharedCopy.storage() == s1.storage(),
+          "copying mixed BiomePalettedContainer shares underlying storage");
+  BiomePaletteContainer viewCopy(sharedCopy, kDefaultBiomeId);
+  viewCopy.set(0, 0, 0, "minecraft:taiga");
+  require(sharedCopy.storage() != s1.storage(),
+          "writing to shared mixed section triggers copy-on-write");
+  require(s1.get(0) == static_cast<BiomeId>(VanillaBiomeId::Forest) &&
+              s1.get(BiomePaletteContainer::index(1, 1, 1)) ==
+                  static_cast<BiomeId>(VanillaBiomeId::Desert),
+          "original section remains untouched after CoW");
+  require(viewCopy.get(0, 0, 0) == "minecraft:taiga" &&
+              viewCopy.get(1, 1, 1) == "minecraft:desert",
+          "mutated CoW copy preserves updated and untouched cells");
 }
 
 } // namespace

@@ -500,8 +500,8 @@ void Session::sendChunkBatch() {
     auto snapshot = prepareChunkSnapshot(world_->snapshotChunk(x, z),
                                          data_.registry, blockLight, skyLight);
     for (const auto &section : snapshot.sections)
-      bytes += section.palette.size() * sizeof(BlockState::Id) +
-               section.indices8.size() + section.indices16.size() * 2 + 64;
+      bytes += section.blocks.heapBytes() + section.biomes.heapBytes() +
+               sizeof(SectionSnapshot);
     const auto &registry = data_.registry;
     const auto retainedBytes = snapshot.retainedBytes();
     const auto generation = std::make_shared<std::atomic<bool>>(true);

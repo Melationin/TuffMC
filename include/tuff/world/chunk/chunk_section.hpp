@@ -4,6 +4,7 @@
 // 世界生成、模拟、光照与存档不再各自维护一套方块/群系容器。
 
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/world/chunk/world_height_config.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -86,16 +87,16 @@ private:
   std::unique_ptr<Array> data_;
 };
 
-// 4x4x4 Quart 生物群系容器的非拥有视图。存储属于 BaseChunk::biomeSections；
-// 空指针表示该区段均匀默认群系（`defaultBiome_`，通常为 `VanillaBiomeId::Plains`），零额外分配；
-// 单群系写操作共享全局单例 `SectionBiomes`，修改多群系前自动执行写时复制（CoW）。
+// 4x4x4 Quart 生物群系容器的非拥有视图。底层由 `BiomePalettedContainer` 承载：
+// 单群系区段为 `bits == 0`（0 B 堆内存，零原子引用计数）；多群系区段按 1/2/4-bit 位打包或 Direct16 存储，
+// 写入共享存储前自动执行写时复制（CoW）。
 class BiomePaletteContainer {
 public:
   static constexpr std::size_t kCellCount = 64;
 
-  BiomePaletteContainer(std::shared_ptr<SectionBiomes> &storage,
-                        BiomeId defaultBiome = kDefaultBiomeId) noexcept;
-  BiomePaletteContainer(std::shared_ptr<SectionBiomes> &storage,
+  explicit BiomePaletteContainer(BiomePalettedContainer &storage,
+                                 BiomeId defaultBiome = kDefaultBiomeId) noexcept;
+  BiomePaletteContainer(BiomePalettedContainer &storage,
                         std::string_view defaultBiome);
 
   static constexpr std::size_t index(int qx, int qy, int qz) noexcept {
@@ -111,8 +112,6 @@ public:
   void fill(std::string_view biomeId);
 
   bool isUniform() const noexcept;
-  const std::vector<BiomeId> &palette();
-  const std::array<std::uint8_t, kCellCount> &indices();
 
   void pack(std::vector<std::string> &outPalette,
             std::vector<std::uint64_t> &outData, int &outBits) const;
@@ -120,93 +119,17 @@ public:
               std::span<const std::uint64_t> data, std::string &error);
 
 private:
-  SectionBiomes &ensureMutable();
-  const SectionBiomes *peek() const noexcept;
-  std::uint8_t internLocal(BiomeId biomeId);
-
-  std::shared_ptr<SectionBiomes> &storage_;
+  BiomePalettedContainer &storage_;
   BiomeId defaultBiome_ = kDefaultBiomeId;
 };
 
-// 调色板存储基类：仅使用 2 的幂位宽（1, 2, 4, 8, 16），统一以 64 位字打包存储，
-// 基类头携带无分支读取所需的指针与移位/掩码参数，读方块无需任何 switch 或除法。
-struct SectionStorage {
-  std::uint64_t *wordsPtr = nullptr;
-  BlockState::Id *palettePtr = nullptr;
-  std::uint8_t *paletteTickingPtr = nullptr;
-  std::uint64_t entryMask = 0;   // (1ull << bits) - 1
-  std::uint16_t wordCount = 0;   // 64, 128, 256, 512, 1024
-  std::uint16_t paletteCapacity = 0;
-  std::uint16_t paletteSize = 0;
-  std::uint8_t bits = 0;         // 仅限 1, 2, 4, 8, 16
-  std::uint8_t log2Bits = 0;     // 0, 1, 2, 3, 4
-  std::uint8_t log2PerWord = 0;  // 6, 5, 4, 3, 2
-  std::uint8_t perWordMask = 0;  // 63, 31, 15, 7, 3
-
-  std::uint16_t indexAt(std::size_t cell) const noexcept {
-    const std::size_t word = cell >> log2PerWord;
-    const std::size_t shift = (cell & perWordMask) << log2Bits;
-    return static_cast<std::uint16_t>((wordsPtr[word] >> shift) & entryMask);
-  }
-  BlockState::Id stateAt(std::size_t cell) const noexcept {
-    return palettePtr[indexAt(cell)];
-  }
-};
-
+// 统一调色板存储类型别名（底层实现位于 `tuff/world/chunk/paletted_container.hpp`）。
+using SectionStorage = BlockPalettedContainer::StorageBase;
 template <std::uint8_t Bits>
-struct SectionStoragePacked final : SectionStorage {
-  static_assert(Bits == 1 || Bits == 2 || Bits == 4 || Bits == 8 || Bits == 16,
-                "SectionStoragePacked only supports power-of-2 bit widths");
-  static constexpr std::uint8_t kLog2Bits =
-      Bits == 1 ? 0 : Bits == 2 ? 1 : Bits == 4 ? 2 : Bits == 8 ? 3 : 4;
-  static constexpr std::uint8_t kLog2PerWord =
-      static_cast<std::uint8_t>(6 - kLog2Bits);
-  static constexpr std::size_t kPerWord = std::size_t{1} << kLog2PerWord;
-  static constexpr std::size_t kWords = kLightVolume >> kLog2PerWord;
-  static constexpr std::size_t kPaletteCapacity =
-      Bits == 16 ? kLightVolume : (std::size_t{1} << Bits);
-  static constexpr std::uint64_t kMask = (std::uint64_t{1} << Bits) - 1u;
-
-  SectionStoragePacked() {
-    wordsPtr = words.data();
-    palettePtr = palette.data();
-    paletteTickingPtr = paletteTicking.data();
-    entryMask = kMask;
-    wordCount = static_cast<std::uint16_t>(kWords);
-    paletteCapacity = static_cast<std::uint16_t>(kPaletteCapacity);
-    bits = Bits;
-    log2Bits = kLog2Bits;
-    log2PerWord = kLog2PerWord;
-    perWordMask = static_cast<std::uint8_t>(kPerWord - 1);
-  }
-  std::array<std::uint64_t, kWords> words{};
-  std::array<BlockState::Id, kPaletteCapacity> palette{};
-  std::array<std::uint8_t, kPaletteCapacity> paletteTicking{};
-
-  std::uint16_t indexAt(std::size_t cell) const noexcept {
-    const std::size_t word = cell >> kLog2PerWord;
-    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
-    return static_cast<std::uint16_t>((words[word] >> shift) & kMask);
-  }
-  void setIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    const std::size_t word = cell >> kLog2PerWord;
-    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
-    words[word] = (words[word] & ~(kMask << shift)) |
-                  ((static_cast<std::uint64_t>(value) & kMask) << shift);
-  }
-  void atomicSetIndexAt(std::size_t cell, std::uint16_t value) noexcept {
-    const std::size_t word = cell >> kLog2PerWord;
-    const std::size_t shift = (cell & (kPerWord - 1)) << kLog2Bits;
-    std::atomic_ref<std::uint64_t> atomicWord(words[word]);
-    const std::uint64_t next =
-        (atomicWord.load(std::memory_order_relaxed) & ~(kMask << shift)) |
-        ((static_cast<std::uint64_t>(value) & kMask) << shift);
-    atomicWord.store(next, std::memory_order_release);
-  }
-};
-
-using SectionStorage8 = SectionStoragePacked<8>;
-using SectionStorage16 = SectionStoragePacked<16>;
+using SectionStoragePacked =
+    PalettedStoragePacked<BlockState::Id, kLightVolume, Bits, BlockPaletteExtra>;
+using SectionStorage8 = BlockPalettedContainer::Storage8;
+using SectionStorage16 = BlockPalettedContainer::StorageDirect;
 
 inline std::uint8_t minBitsForPaletteSize(std::size_t paletteSize) noexcept {
   if (paletteSize <= 2)
@@ -220,48 +143,21 @@ inline std::uint8_t minBitsForPaletteSize(std::size_t paletteSize) noexcept {
   return 16;
 }
 
-std::shared_ptr<SectionStorage>
-makeSectionStorageForBits(std::uint8_t bits);
+inline std::shared_ptr<SectionStorage>
+makeSectionStorageForBits(std::uint8_t bits) {
+  return BlockPalettedContainer::makeStorageForBits(bits);
+}
 
 template <typename StoragePtr, typename Fn>
 decltype(auto) visitSectionStorage(StoragePtr *base, Fn &&fn) {
-  if constexpr (std::is_const_v<StoragePtr>) {
-    switch (base->bits) {
-    case 1:
-      return fn(static_cast<const SectionStoragePacked<1> *>(base));
-    case 2:
-      return fn(static_cast<const SectionStoragePacked<2> *>(base));
-    case 4:
-      return fn(static_cast<const SectionStoragePacked<4> *>(base));
-    case 8:
-      return fn(static_cast<const SectionStorage8 *>(base));
-    case 16:
-      return fn(static_cast<const SectionStorage16 *>(base));
-    }
-    return fn(static_cast<const SectionStorage16 *>(base));
-  } else {
-    switch (base->bits) {
-    case 1:
-      return fn(static_cast<SectionStoragePacked<1> *>(base));
-    case 2:
-      return fn(static_cast<SectionStoragePacked<2> *>(base));
-    case 4:
-      return fn(static_cast<SectionStoragePacked<4> *>(base));
-    case 8:
-      return fn(static_cast<SectionStorage8 *>(base));
-    case 16:
-      return fn(static_cast<SectionStorage16 *>(base));
-    }
-    return fn(static_cast<SectionStorage16 *>(base));
-  }
+  return BlockPalettedContainer::visitStorage(base, std::forward<Fn>(fn));
 }
 
-// 统一区段：World 与 ProtoChunk 共用同一份存储与同一套计数。
+// 统一区段：World 与 ProtoChunk 共用同一份 `BlockPalettedContainer` 存储与同一套计数。
 struct BlockSection {
   std::uint16_t nonEmpty = 0;
   std::uint16_t tickingBlockCount = 0;
   std::uint16_t fluidCount = 0;
-  BlockState::Id single = 0;
 
 private:
   std::int8_t sectionY_ = 0;
@@ -276,7 +172,7 @@ public:
   std::uint32_t lastPaletteState = 0;
   std::uint16_t lastPaletteIndex = 0;
   bool lastPaletteValid = false;
-  std::shared_ptr<SectionStorage> storage;
+  BlockPalettedContainer blocks;
   LightLayerStorage blockLight;
   LightLayerStorage skyLight;
 
@@ -286,19 +182,37 @@ public:
   BlockSection(BlockSection &&) noexcept = default;
   BlockSection &operator=(BlockSection &&) noexcept = default;
 
-  std::uint8_t bits() const { return storage ? storage->bits : 0; }
-  bool hasOnlyAir() const { return nonEmpty == 0; }
-  bool isRandomlyTicking() const { return tickingBlockCount > 0; }
+  BlockState::Id singleValue() const noexcept { return blocks.singleValue(); }
+  void setSingleValue(BlockState::Id id) noexcept { blocks.setSingleValue(id); }
+  const SectionStorage *storagePtr() const noexcept { return blocks.storage(); }
+  SectionStorage *storagePtrMut() noexcept { return blocks.storageMut(); }
+  const std::shared_ptr<SectionStorage> &storageShared() const noexcept {
+    return blocks.storageShared();
+  }
+  std::shared_ptr<SectionStorage> &storageSharedMut() noexcept {
+    return blocks.storageSharedMut();
+  }
+
+  std::uint8_t bits() const noexcept { return blocks.bits(); }
+  bool hasOnlyAir() const noexcept { return nonEmpty == 0; }
+  bool isRandomlyTicking() const noexcept { return tickingBlockCount > 0; }
   bool hasFluid() const noexcept { return fluidCount > 0; }
 
-  // 共享底层存储的浅拷贝：复制计数、单值、随机刻分桶与区段号，`storage` 保持同一份。
+  // 共享底层存储的浅拷贝：复制计数、单值、随机刻分桶与区段号，`blocks` 保持同一份。
   // Proto -> World 晋升用它把区段交给 World，同时让仍持有 ProtoChunk 指针的光照
   // 工作线程可以继续读到同一份方块数据（不会把源对象掏空）。
   BlockSection share() const;
 
+  // 压缩调色板：回收死条目并降级位宽（含全单值释放回 0 B 堆内存）。
+  bool compact(std::shared_mutex *resizeMutex = nullptr) {
+    const bool changed = blocks.compact(resizeMutex);
+    if (changed)
+      lastPaletteValid = false;
+    return changed;
+  }
+
   inline BlockState::Id get(int index) const noexcept {
-    const SectionStorage *base = storage.get();
-    return base ? base->stateAt(static_cast<std::size_t>(index)) : single;
+    return blocks.get(static_cast<std::size_t>(index));
   }
   bool tryGetRandomlyTicking(int index, BlockState::Id &outId) const;
   void initSingleRandomTick(BlockState::Id state);
@@ -425,7 +339,7 @@ public:
     const BiomeId defId =
         defaultBiome.empty() ? defaultBiome_ : internBiomeId(defaultBiome);
     return BiomePaletteContainer(
-        const_cast<std::shared_ptr<SectionBiomes> &>(
+        const_cast<BiomePalettedContainer &>(
             biomeSections[static_cast<std::size_t>(index)]),
         defId);
   }
@@ -508,7 +422,7 @@ protected:
 
 public:
   std::array<BlockSection, kSectionCapacity> sections;
-  std::array<std::shared_ptr<SectionBiomes>, kSectionCapacity> biomeSections;
+  std::array<BiomePalettedContainer, kSectionCapacity> biomeSections;
   // 由 ChunkLifecycleController 分配的加载生命周期；Proto -> World 晋升时保持不变。
   std::uint64_t loadEpoch = 0;
   std::uint64_t lightEpoch = 0;

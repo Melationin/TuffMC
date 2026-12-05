@@ -1,6 +1,7 @@
 #include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,15 +62,11 @@ std::optional<std::size_t> packedCell(std::size_t bits,
                                       std::size_t index) {
   if (!bits || bits > 32 || data.empty())
     return std::nullopt;
-  const std::size_t perLong = 64 / bits;
-  const std::size_t longIndex = index / perLong;
-  if (longIndex >= data.size())
+  const std::size_t perLong = 64u / bits;
+  if (index / perLong >= data.size())
     return std::nullopt;
-  const std::size_t offset = (index % perLong) * bits;
-  if (offset + bits > 64)
-    return std::nullopt;
-  return static_cast<std::size_t>((data[longIndex] >> offset) &
-                                  ((std::uint64_t{1} << bits) - 1));
+  return static_cast<std::size_t>(
+      bit_packer::unpackAt(data, index, static_cast<int>(bits)));
 }
 bool parseBlockStateFast(const nbt::Tag &tag, BlockState &outState,
                          std::string_view &outName, bool &outIsKnownBlock,
@@ -886,25 +883,19 @@ bool validateSectionsReadOnly(const nbt::Tag &root, std::string &error,
 std::size_t PackedBlockStates::cell(std::size_t index) const {
   if (bitsPerEntry == 0)
     return 0;
-  const std::size_t bits = static_cast<std::size_t>(bitsPerEntry);
-  const std::size_t perLong = 64 / bits;
+  const std::size_t perLong = 64u / static_cast<std::size_t>(bitsPerEntry);
   if (index >= CellCount || index / perLong >= data.size())
     return std::numeric_limits<std::size_t>::max();
-  return static_cast<std::size_t>((data[index / perLong] >>
-                                   ((index % perLong) * bits)) &
-                                  ((std::uint64_t{1} << bits) - 1));
+  return static_cast<std::size_t>(bit_packer::unpackAt(data, index, bitsPerEntry));
 }
 
 std::size_t PackedBiomes::cell(std::size_t index) const {
   if (bitsPerEntry == 0)
     return 0;
-  const std::size_t bits = static_cast<std::size_t>(bitsPerEntry);
-  const std::size_t perLong = 64 / bits;
+  const std::size_t perLong = 64u / static_cast<std::size_t>(bitsPerEntry);
   if (index >= CellCount || index / perLong >= data.size())
     return std::numeric_limits<std::size_t>::max();
-  return static_cast<std::size_t>((data[index / perLong] >>
-                                   ((index % perLong) * bits)) &
-                                  ((std::uint64_t{1} << bits) - 1));
+  return static_cast<std::size_t>(bit_packer::unpackAt(data, index, bitsPerEntry));
 }
 
 DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,

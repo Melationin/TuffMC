@@ -989,8 +989,18 @@ static void fluidSectionSnapshot(const ProtocolData &data) {
   };
   for (std::size_t si = 0; si < 2; ++si) {
     std::vector<BlockState> keptStates;
-    for (auto id : snapshot.sections.at(si).palette)
-      keptStates.push_back(BlockState::fromId(id));
+    const auto &blocks = snapshot.sections.at(si).blocks;
+    if (const auto *st = blocks.storage()) {
+      if (st->isDirect()) {
+        for (std::size_t c = 0; c < BlockPalettedContainer::kVolume; ++c)
+          keptStates.push_back(BlockState::fromId(st->valueAt(c)));
+      } else {
+        for (std::uint16_t p = 0; p < st->paletteSize; ++p)
+          keptStates.push_back(BlockState::fromId(st->palettePtr[p]));
+      }
+    } else {
+      keptStates.push_back(BlockState::fromId(blocks.singleValue()));
+    }
     for (const auto &[state, what] :
          {Expected{water, "plain water"},
           Expected{flowingLava, "flowing lava"},

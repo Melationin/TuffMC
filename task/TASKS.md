@@ -1052,3 +1052,16 @@
 - **测试与验证（按用户要求仅跑针对性测试）**：
   - 10 项针对性测试全部通过（`1.39 s`）：`worldgen_g0`（含新增 `testBiomeRegistryAndUniformSharing`）、`heightmap`（含 `trivially_copyable` 与超 `kMaxWorldHeight` 拒绝校验）、`worldgen_g2_biome`、`worldgen_g2_terrain`、`chunk_generation`、`entity_core`、`natural_spawner`、`weather`、`protocol`、`world_and_datapack_commands`。
 - **明确没做**：本次未跑全量 172 项 CTest（已按要求仅运行相关 10 项针对性测试）；未改动 `BlockSection` 调色板降级（留待下一步）。
+
+
+---
+
+### 2026-12-06 — 统一调色板容器 `PalettedContainer<Strategy>`（方块/群系/快照/协议/Anvil 位流四合一）
+
+- **范围**：
+  1. **Phase 1（统一 `PalettedContainer` + `BlockSection` 迁移 + Direct 16-bit + 周期压缩）**：新增 `include/tuff/world/chunk/paletted_container.hpp`（`bit_packer`、`PalettedStorageBase`、`PalettedStoragePacked<1/2/4/8>`、`PalettedStorageDirect<16>`、`BlockStateStrategy`、`BiomeStrategy`、`PalettedContainer<Strategy>`）；将 `BlockSection` 迁移至 `BlockPalettedContainer`，16-bit 改为 Direct 直存（消除旧 20 KiB 假调色板，28.7 KiB -> 8.2 KiB），`paletteTicking[256]` 压缩为 `BlockPaletteExtra` 256-bit 位图（256 B -> 32 B）；适配 `LightSectionView`/`LightService` 与 `Explosion2BitCache` 的 `isDirect()` 路径；新增 `BlockSection::compact()` 与 `World::compactDirtyBlockSections()`（经 `WorldChunk::sectionCompactDirtyMask` 跟踪脏区段并注册至 `PeriodicCleanupManager` 任务 `"chunk_sections"`）。
+  2. **Phase 2（群系区段迁移）**：将 `BaseChunk::biomeSections`、`LifecycleLoadedChunk::prebuiltBiomes` 与 `World::setSectionBiomes` 全面迁移至 `BiomePalettedContainer`，移除旧 `SectionBiomes` 结构体及 `BiomeRegistry` 的单群系全局 `shared_ptr` 单例缓存；所有均匀单群系区段均为 0 B 堆分配且零原子引用计数，多群系按 1/2/4-bit 位打包（或 >16 种切 Direct16）并保持写时复制（CoW）。
+  3. **Phase 3（快照、协议编码与 Anvil 位流统一）**：将 `SectionSnapshot` 简化为 `{ nonEmpty, BlockPalettedContainer blocks, BiomePalettedContainer biomes }`（`World::snapshotChunk` 直接 `clone()` 打包存储，不再展开 `indices8`/`indices16`）；删除 `ProtocolChunkSnapshot::sectionBiomes` 与 `wire.cpp::writePaletted()` 的 `std::map<int, int>` 逐格重建，`prepareChunkSnapshot` 仅原地映射调色板项，`encodeChunk` 在位宽一致时直接输出打包字否则复用 `bit_packer::packFrom`；`terrain_codec.cpp` 复用 `bit_packer::unpackAt`。
+- **测试与构建（按用户要求仅跑针对性测试）**：
+  - `tuff_server` 与 16 个针对性测试目标全部编译链接通过；`ctest` **16 / 16 全部通过**（`5.44 s`）：`wire`、`protocol`、`engine`、`periodic_cleanup`、`storage`、`world_and_datapack_commands`、`weather`、`terrain_codec`、`chunk_generation`、`worldgen_g0`、`worldgen_g2_biome`、`worldgen_g2_terrain`、`natural_spawner`、`mob_spawning_metadata`、`section_cache`（含新增 `palettedContainerAndCompactionTests`）、`light`。
+- **明确没做**：本次未跑全量 172 项 CTest（已按要求仅运行相关 16 项针对性测试）；未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与二进制夹具校验）。

@@ -143,8 +143,8 @@ void BlockLightPropagator::seedChunk(std::uint64_t key) {
         std::min<std::size_t>(direct->palette.size(), 256);
     std::array<const BlockLightProperties *, 256> palProps{};
     std::array<std::uint8_t, 256> palKind{}; // 0: normal, 1..15: emits, 255: unsupported
-    bool anyEmission = false;
-    bool anyUnsupported = false;
+    bool anyEmission = direct->isDirect();
+    bool anyUnsupported = direct->isDirect();
     for (std::size_t pi = 0; pi < direct->palette.size(); ++pi) {
       const BlockState::Id sid =
           std::atomic_ref<const BlockState::Id>(direct->palette.data()[pi])

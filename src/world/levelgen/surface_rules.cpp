@@ -229,27 +229,32 @@ public:
     interior_.resize(static_cast<std::size_t>(totalQuartsY_) * 16u);
     const int secCount = chunk.sectionCount();
     for (int s = 0; s < secCount; ++s) {
-      const SectionBiomes *sb =
-          chunk.biomeSections[static_cast<std::size_t>(s)].get();
+      const BiomePalettedContainer &sb =
+          chunk.biomeSections[static_cast<std::size_t>(s)];
       const std::size_t base = static_cast<std::size_t>(s) * 64u;
-      if (!sb || sb->palette.empty()) {
-        std::fill_n(interior_.data() + base, 64u, defaultBiomeId);
-      } else if (sb->palette.size() == 1) {
-        const BiomeId bid = sb->palette[0];
+      if (sb.isSingle()) {
+        const BiomeId bid = sb.singleValue();
         if (bid == WorldgenRegistries::kInvalidBiomeId || bid >= regBiomeCount)
           return false;
         std::fill_n(interior_.data() + base, 64u, bid);
       } else {
-        const std::size_t palSz = sb->palette.size();
-        for (std::size_t p = 0; p < palSz; ++p) {
-          if (sb->palette[p] == WorldgenRegistries::kInvalidBiomeId ||
-              sb->palette[p] >= regBiomeCount)
-            return false;
-        }
-        for (std::size_t cell = 0; cell < 64u; ++cell) {
-          const std::uint8_t idx = sb->indices[cell];
-          interior_[base + cell] =
-              idx < palSz ? sb->palette[idx] : sb->palette[0];
+        const auto *st = sb.storage();
+        if (!st->isDirect()) {
+          for (std::uint16_t p = 0; p < st->paletteSize; ++p) {
+            if (st->palettePtr[p] == WorldgenRegistries::kInvalidBiomeId ||
+                st->palettePtr[p] >= regBiomeCount)
+              return false;
+          }
+          for (std::size_t cell = 0; cell < 64u; ++cell)
+            interior_[base + cell] = st->valueAt(cell);
+        } else {
+          for (std::size_t cell = 0; cell < 64u; ++cell) {
+            const BiomeId bid = st->valueAt(cell);
+            if (bid == WorldgenRegistries::kInvalidBiomeId ||
+                bid >= regBiomeCount)
+              return false;
+            interior_[base + cell] = bid;
+          }
         }
       }
     }
@@ -1732,7 +1737,7 @@ void SurfaceSystem::buildSurface(
           if (sec.hasOnlyAir()) {
             std::fill_n(colBuf + secBaseRel, static_cast<std::size_t>(maxLy + 1),
                         BlockState::Id{0});
-          } else if (const SectionStorage *st = sec.storage.get()) {
+          } else if (const SectionStorage *st = sec.storagePtr()) {
             if constexpr (std::endian::native == std::endian::little) {
               if (st->bits == 8) [[likely]] {
                 const auto *bytes =
@@ -1751,7 +1756,7 @@ void SurfaceSystem::buildSurface(
             }
           } else {
             std::fill_n(colBuf + secBaseRel, static_cast<std::size_t>(maxLy + 1),
-                        sec.single);
+                        sec.singleValue());
           }
         }
       }

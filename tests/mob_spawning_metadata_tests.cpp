@@ -808,15 +808,15 @@ void testGetBiomeUsesBiomeManager() {
   World world(-64, 320);
   constexpr std::uint64_t kSeed = 0x5EED5EEDULL;
   world.setSeed(kSeed);
-  auto biomes = std::make_shared<SectionBiomes>();
-  biomes->palette = {internBiomeId("minecraft:desert"),
-                     internBiomeId("minecraft:plains")};
+  std::array<BiomeId, 64> cells{};
+  const BiomeId desertId = internBiomeId("minecraft:desert");
+  const BiomeId plainsId = internBiomeId("minecraft:plains");
   for (int qy = 0; qy < 4; ++qy)
     for (int qz = 0; qz < 4; ++qz)
       for (int qx = 0; qx < 4; ++qx)
-        biomes->indices[static_cast<std::size_t>((qy * 4 + qz) * 4 + qx)] =
-            static_cast<std::uint8_t>((qx + qz + qy) & 1);
-  world.setSectionBiomes(0, 4, 0, std::move(biomes));
+        cells[static_cast<std::size_t>((qy * 4 + qz) * 4 + qx)] =
+            ((qx + qz + qy) & 1) ? plainsId : desertId;
+  world.setSectionBiomes(0, 4, 0, BiomePalettedContainer::fromValues(cells));
 
   const BiomeManager manager(BiomeManager::obfuscateSeed(
       static_cast<std::int64_t>(kSeed)));

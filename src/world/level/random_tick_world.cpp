@@ -525,26 +525,39 @@ int World::nextRandomBlockIndex() {
   const int sectionBlockX = chunkX * 16;
   const int sectionBlockZ = chunkZ * 16;
   const int start = mini * kRandomTickMinisectionSize;
-  const SectionStorage *base = section.storage.get();
+  const SectionStorage *base = section.storagePtr();
   if (!base) {
-    if (!stateIsRandomlyTickingId(section.single))
+    const BlockState::Id sid = section.singleValue();
+    if (!stateIsRandomlyTickingId(sid))
       throwRandomTickError(
           "single-value section marked ticking without ticking state");
     const int blockIndex = start + nth;
     if (blockIndex >= kLightVolume)
       throwRandomTickError("random-tick single-value index out of bounds");
     dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
-                            sectionBlockZ, blockIndex, section.single);
+                            sectionBlockZ, blockIndex, sid);
     return;
   }
   const int end = std::min(start + kRandomTickMinisectionSize, kLightVolume);
   const bool found = visitSectionStorage(base, [&](const auto *block) -> bool {
+    using BlockT = std::remove_cv_t<std::remove_pointer_t<decltype(block)>>;
     for (int blockIndex = start; blockIndex < end; ++blockIndex) {
-      const auto idx = block->indexAt(static_cast<std::size_t>(blockIndex));
-      if (block->paletteTicking[idx] && nth-- == 0) {
-        dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
-                                sectionBlockZ, blockIndex, block->palette[idx]);
-        return true;
+      if constexpr (BlockT::kIsDirect) {
+        const BlockState::Id sid =
+            block->valueAt(static_cast<std::size_t>(blockIndex));
+        if (stateIsRandomlyTickingId(sid) && nth-- == 0) {
+          dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
+                                  sectionBlockZ, blockIndex, sid);
+          return true;
+        }
+      } else {
+        const auto idx = block->indexAt(static_cast<std::size_t>(blockIndex));
+        if (block->extra.isTickingIndex(idx) && nth-- == 0) {
+          dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
+                                  sectionBlockZ, blockIndex,
+                                  block->palette[idx]);
+          return true;
+        }
       }
     }
     return false;

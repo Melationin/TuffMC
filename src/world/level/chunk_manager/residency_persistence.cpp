@@ -307,22 +307,20 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       const auto &srcBiomes = *loadedSection.biomes;
       if (srcBiomes.palette.size() == 1) {
         const BiomeId bid = internBiomeId(srcBiomes.palette.front());
-        if (bid != chunk.defaultBiomeId()) {
-          chunk.biomeSections[static_cast<std::size_t>(sectionIndex)] =
-              makeUniformSectionBiomes(bid);
-        }
+        chunk.biomeSections[static_cast<std::size_t>(sectionIndex)].fill(bid);
       } else {
-        auto dstBiomes = std::make_shared<SectionBiomes>();
-        dstBiomes->palette.reserve(srcBiomes.palette.size());
-        for (const std::string &name : srcBiomes.palette)
-          dstBiomes->palette.push_back(internBiomeId(name));
+        std::array<BiomeId, 64> palIds{};
+        const std::size_t palCount =
+            std::min<std::size_t>(srcBiomes.palette.size(), palIds.size());
+        for (std::size_t p = 0; p < palCount; ++p)
+          palIds[p] = internBiomeId(srcBiomes.palette[p]);
+        std::array<BiomeId, 64> cells{};
         for (std::size_t i = 0; i < 64; ++i) {
           const std::size_t cellVal = srcBiomes.cell(i);
-          dstBiomes->indices[i] = static_cast<std::uint8_t>(
-              cellVal < dstBiomes->palette.size() ? cellVal : 0);
+          cells[i] = cellVal < palCount ? palIds[cellVal] : palIds[0];
         }
         chunk.biomeSections[static_cast<std::size_t>(sectionIndex)] =
-            std::move(dstBiomes);
+            BiomePalettedContainer::fromValues(cells);
       }
     }
     if (!loadedSection.blockStates)
@@ -333,7 +331,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     section.randomTickByMinisection.fill(0);
     if (packed.palette.size() == 1) {
       const BlockState::Id id = packed.palette.front().state.id();
-      section.single = id;
+      section.setSingleValue(id);
       section.nonEmpty = BlockState::fromId(id).isAir() ? 0 : 4096;
       section.initSingleRandomTick(id);
     } else {
@@ -355,29 +353,53 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       bool outOfRange = false;
       World::visitSectionStorage(storage.get(), [&](auto *block) {
         using BlockT = std::remove_pointer_t<decltype(block)>;
-        const std::size_t paletteCount =
-            std::min(packed.palette.size(), BlockT::kPaletteCapacity);
-        block->paletteSize = static_cast<std::uint16_t>(paletteCount);
-        for (std::size_t i = 0; i < paletteCount; ++i) {
-          block->palette[i] = packed.palette[i].state.id();
-          block->paletteTicking[i] = paletteTicking[i];
-        }
-        for (std::size_t i = 0; i < terrain::PackedBlockStates::CellCount;
-             ++i) {
-          const std::size_t value = packed.cell(i);
-          if (value >= paletteCount) {
-            outOfRange = true;
-            return;
+        if constexpr (BlockT::kIsDirect) {
+          const std::size_t paletteCount = packed.palette.size();
+          for (std::size_t i = 0; i < terrain::PackedBlockStates::CellCount;
+               ++i) {
+            const std::size_t value = packed.cell(i);
+            if (value >= paletteCount) {
+              outOfRange = true;
+              return;
+            }
+            const BlockState::Id sid = packed.palette[value].state.id();
+            block->setIndexAt(i, static_cast<std::uint16_t>(sid));
+            if (!packed.palette[value].state.isAir())
+              ++nonEmpty;
+            if (paletteFluid[value])
+              ++fluidCount;
+            if (paletteTicking[value]) {
+              ++tickingCount;
+              ++section.randomTickByMinisection
+                    [i / World::kRandomTickMinisectionSize];
+            }
           }
-          block->setIndexAt(i, static_cast<std::uint16_t>(value));
-          if (!packed.palette[value].state.isAir())
-            ++nonEmpty;
-          if (paletteFluid[value])
-            ++fluidCount;
-          if (paletteTicking[value]) {
-            ++tickingCount;
-            ++section.randomTickByMinisection
-                  [i / World::kRandomTickMinisectionSize];
+        } else {
+          const std::size_t paletteCount =
+              std::min(packed.palette.size(), BlockT::kPaletteCapacity);
+          block->paletteSize = static_cast<std::uint16_t>(paletteCount);
+          for (std::size_t i = 0; i < paletteCount; ++i) {
+            block->palette[i] = packed.palette[i].state.id();
+            block->extra.setTickingIndex(static_cast<std::uint16_t>(i),
+                                         paletteTicking[i] != 0);
+          }
+          for (std::size_t i = 0; i < terrain::PackedBlockStates::CellCount;
+               ++i) {
+            const std::size_t value = packed.cell(i);
+            if (value >= paletteCount) {
+              outOfRange = true;
+              return;
+            }
+            block->setIndexAt(i, static_cast<std::uint16_t>(value));
+            if (!packed.palette[value].state.isAir())
+              ++nonEmpty;
+            if (paletteFluid[value])
+              ++fluidCount;
+            if (paletteTicking[value]) {
+              ++tickingCount;
+              ++section.randomTickByMinisection
+                    [i / World::kRandomTickMinisectionSize];
+            }
           }
         }
       });
@@ -388,7 +410,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       section.nonEmpty = nonEmpty;
       section.tickingBlockCount = tickingCount;
       section.fluidCount = fluidCount;
-      section.storage = std::move(storage);
+      section.storageSharedMut() = std::move(storage);
     }
   }
   chunk.refreshRandomTickMask(world_.sectionCount());

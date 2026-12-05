@@ -1772,18 +1772,11 @@ int executeFillBiomeImpl(const Context &ctx, Source &src, Pos rawFrom, Pos rawTo
           }
         }
         if (sectionModified) {
-          auto newSec = std::make_shared<SectionBiomes>();
-          BiomePaletteContainer container(newSec, "minecraft:plains");
-          for (int ly = 0; ly < 4; ++ly) {
-            for (int lz = 0; lz < 4; ++lz) {
-              for (int lx = 0; lx < 4; ++lx) {
-                container.set(
-                    lx, ly, lz,
-                    cells[BiomePaletteContainer::index(lx, ly, lz)]);
-              }
-            }
-          }
-          world->setSectionBiomes(cx, sy, cz, std::move(newSec));
+          std::array<BiomeId, 64> cellIds{};
+          for (std::size_t i = 0; i < 64; ++i)
+            cellIds[i] = internBiomeId(cells[i]);
+          world->setSectionBiomes(cx, sy, cz,
+                                  BiomePalettedContainer::fromValues(cellIds));
         }
       }
     }

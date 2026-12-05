@@ -133,9 +133,9 @@ struct Explosion2BitCache {
             continue;
           const int ly0 = std::max(0, cy0 - by);
           const int ly1 = std::min(15, cy1 - by);
-          const SectionStorage *st = sec->storage.get();
+          const SectionStorage *st = sec->storagePtr();
           if (!st) {
-            const std::uint8_t k = classifyBlock2Bit(sec->single);
+            const std::uint8_t k = classifyBlock2Bit(sec->singleValue());
             if (k == 0)
               continue;
             anyNonAir = true;
@@ -151,13 +151,31 @@ struct Explosion2BitCache {
             }
             continue;
           }
-          std::array<std::uint8_t, 256> smallKind{};
-          std::vector<std::uint8_t> largeKind;
-          std::uint8_t *pKind = smallKind.data();
-          if (st->paletteSize > smallKind.size()) {
-            largeKind.resize(st->paletteSize);
-            pKind = largeKind.data();
+          if (st->isDirect()) {
+            for (int ly = ly0; ly <= ly1; ++ly) {
+              const int ry = (by + ly - y0) * kSide;
+              const int yOff = ly << 8;
+              for (int lz = lz0; lz <= lz1; ++lz) {
+                const int rowOff = yOff | (lz << 4);
+                std::uint64_t rowBits = 0;
+                for (int lx = lx0; lx <= lx1; ++lx) {
+                  const std::uint8_t k = classifyBlock2Bit(
+                      st->stateAt(static_cast<std::size_t>(rowOff | lx)));
+                  if (k != 0) {
+                    anyNonAir = true;
+                    if ((k & 2u) != 0u)
+                      anyCollidable = true;
+                    rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
+                  }
+                }
+                if (rowBits != 0)
+                  rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
+              }
+            }
+            continue;
           }
+          std::array<std::uint8_t, 256> smallKind{};
+          std::uint8_t *pKind = smallKind.data();
           bool secNonAir = false;
           for (std::uint16_t pi = 0; pi < st->paletteSize; ++pi) {
             const std::uint8_t k = classifyBlock2Bit(st->palettePtr[pi]);

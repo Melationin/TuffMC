@@ -558,6 +558,7 @@ struct World::CleanupRegistryHandle {
   PeriodicCleanupManager::TaskId blockTickTaskId = 0;
   PeriodicCleanupManager::TaskId fluidTickTaskId = 0;
   PeriodicCleanupManager::TaskId entitySectionTaskId = 0;
+  PeriodicCleanupManager::TaskId chunkSectionTaskId = 0;
   PeriodicCleanupManager::TaskId lightTaskId = 0;
   ~CleanupRegistryHandle();
   CleanupRegistryHandle() = default;

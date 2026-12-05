@@ -214,7 +214,6 @@ struct ProtocolChunkSnapshot {
   int minY = 0, maxY = 0;
   int airId = 0, stateBits = 0, biomeId = 0, biomeBits = 0;
   std::vector<SectionSnapshot> sections;
-  std::vector<std::vector<int>> sectionBiomes;
   std::vector<BlockEntity> blockEntities;
   // 独立发布的单层光照视图。区块数据包仅在写线阶段拼接各自的位掩码与数据字段，
   // 绝不创建合并光照区段或额外拷贝光照页。

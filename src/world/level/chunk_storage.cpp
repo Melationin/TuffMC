@@ -130,6 +130,7 @@ World::CleanupRegistryHandle::operator=(CleanupRegistryHandle &&other) noexcept 
     blockTickTaskId = std::exchange(other.blockTickTaskId, 0);
     fluidTickTaskId = std::exchange(other.fluidTickTaskId, 0);
     entitySectionTaskId = std::exchange(other.entitySectionTaskId, 0);
+    chunkSectionTaskId = std::exchange(other.chunkSectionTaskId, 0);
     lightTaskId = std::exchange(other.lightTaskId, 0);
   }
   return *this;
@@ -141,6 +142,10 @@ void World::CleanupRegistryHandle::unregisterAll() {
   if (lightTaskId != 0) {
     manager->unregisterTask(lightTaskId);
     lightTaskId = 0;
+  }
+  if (chunkSectionTaskId != 0) {
+    manager->unregisterTask(chunkSectionTaskId);
+    chunkSectionTaskId = 0;
   }
   if (entitySectionTaskId != 0) {
     manager->unregisterTask(entitySectionTaskId);
@@ -180,6 +185,13 @@ void World::registerTickCleanupTasks() {
     cleanup_->entitySectionTaskId = cleanup_->manager->registerTask(
         "entity_sections", [manager](CleanupExecutionGate::Lease &) {
           return manager->storage().compactPeriodic();
+        });
+  }
+  if (cleanup_->chunkSectionTaskId == 0) {
+    World *world = this;
+    cleanup_->chunkSectionTaskId = cleanup_->manager->registerTask(
+        "chunk_sections", [world](CleanupExecutionGate::Lease &) {
+          return world->compactDirtyBlockSections(16) > 0;
         });
   }
 }
@@ -533,6 +545,7 @@ World::World(World &&other) noexcept
       recentTorchToggles_(std::move(other.recentTorchToggles_)),
       pendingLightCells_(std::move(other.pendingLightCells_)),
       pendingLightChunkKeys_(std::move(other.pendingLightChunkKeys_)),
+      dirtyCompactChunkKeys_(std::move(other.dirtyCompactChunkKeys_)),
       blockEventQueue_(std::move(other.blockEventQueue_)),
       blockEventsToReschedule_(std::move(other.blockEventsToReschedule_)),
       neighborUpdater_(std::move(other.neighborUpdater_)),
@@ -555,6 +568,11 @@ World::World(World &&other) noexcept
     chunkMap_->rebindWorld(this);
   if (entityManager_)
     entityManager_->rebindWorld(this);
+  if (cleanup_ && cleanup_->manager && cleanup_->chunkSectionTaskId != 0) {
+    cleanup_->manager->unregisterTask(cleanup_->chunkSectionTaskId);
+    cleanup_->chunkSectionTaskId = 0;
+    registerTickCleanupTasks();
+  }
   blockReadCache_.reset();
 }
 World &World::operator=(World &&other) noexcept {
@@ -1575,28 +1593,10 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
       const Section &section = chunk->sections[i];
       SectionSnapshot &out = snapshot.sections[i];
       out.nonEmpty = section.nonEmpty;
-      out.bits = section.bits();
-      out.single = section.single;
-      out.biomes = chunk->biomeSections[i];
-      // The snapshot stays an owning copy: the network encoder runs off the
-      // tick thread, so it must not read the live container.
-      if (const SectionStorage *base = section.storage.get()) {
-        visitSectionStorage(base, [&](const auto *block) {
-          out.palette.assign(block->palette.begin(),
-                             block->palette.begin() + block->paletteSize);
-          if (block->bits <= 8) {
-            out.bits = 8;
-            out.indices8.resize(static_cast<std::size_t>(kLightVolume));
-            for (std::size_t k = 0; k < kLightVolume; ++k)
-              out.indices8[k] = static_cast<std::uint8_t>(block->indexAt(k));
-          } else {
-            out.bits = 16;
-            out.indices16.resize(static_cast<std::size_t>(kLightVolume));
-            for (std::size_t k = 0; k < kLightVolume; ++k)
-              out.indices16[k] = block->indexAt(k);
-          }
-        });
-      }
+      // The snapshot stays an owning packed copy: the network encoder runs off
+      // the tick thread, so it must not read the live container.
+      out.blocks = section.blocks.clone();
+      out.biomes = chunk->biomeSections[i].clone();
     }
   }
   forEachBlockEntityInChunk(
@@ -1617,7 +1617,7 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
 }
 
 void World::setSectionBiomes(int chunkX, int sectionY, int chunkZ,
-                             std::shared_ptr<SectionBiomes> biomes) {
+                             BiomePalettedContainer biomes) {
   // 只保证节点存在：设置群系不是光照输入变更，不应该顺手向光照引擎登记一次
   // （生成晋升路径正处在“方块尚未导入完”的中间态，那会触发一次错误的计算）。
   loadChunk(chunkX, chunkZ, /*registerLight=*/false);
@@ -1685,8 +1685,8 @@ void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk,
     if (poiStorage_->isSectionValid(cx, cz, si))
       continue;
     const Section &sec = chunk.sections[static_cast<std::size_t>(si)];
-    if (!sec.storage) {
-      const PoiTypeId singlePoi = fastPoiTypeForState(sec.single);
+    if (!sec.storagePtr()) {
+      const PoiTypeId singlePoi = fastPoiTypeForState(sec.singleValue());
       if (singlePoi == PoiTypeId::None) {
         poiStorage_->markSectionValidEmpty(cx, cz, si);
         continue;
@@ -1702,24 +1702,35 @@ void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk,
 
     found.clear();
     bool hasAnyPoi = false;
-    visitSectionStorage(sec.storage.get(), [&](const auto *typed) {
-      using BlockT = std::remove_pointer_t<decltype(typed)>;
-      std::array<PoiTypeId, BlockT::kPaletteCapacity> palettePoi{};
-      const std::size_t paletteCount =
-          std::min<std::size_t>(typed->paletteSize, BlockT::kPaletteCapacity);
-      for (std::size_t p = 0; p < paletteCount; ++p) {
-        const PoiTypeId poi = fastPoiTypeForState(typed->palette[p]);
-        palettePoi[p] = poi;
-        if (poi != PoiTypeId::None)
-          hasAnyPoi = true;
-      }
-      if (!hasAnyPoi)
-        return;
-      for (int i = 0; i < kLightVolume; ++i) {
-        const PoiTypeId poi =
-            palettePoi[typed->indexAt(static_cast<std::size_t>(i))];
-        if (poi != PoiTypeId::None)
-          found.emplace_back(static_cast<std::uint16_t>(i), poi);
+    visitSectionStorage(sec.storagePtr(), [&](const auto *typed) {
+      using BlockT = std::remove_cv_t<std::remove_pointer_t<decltype(typed)>>;
+      if constexpr (BlockT::kIsDirect) {
+        for (int i = 0; i < kLightVolume; ++i) {
+          const PoiTypeId poi =
+              fastPoiTypeForState(typed->valueAt(static_cast<std::size_t>(i)));
+          if (poi != PoiTypeId::None) {
+            hasAnyPoi = true;
+            found.emplace_back(static_cast<std::uint16_t>(i), poi);
+          }
+        }
+      } else {
+        std::array<PoiTypeId, BlockT::kPaletteCapacity> palettePoi{};
+        const std::size_t paletteCount =
+            std::min<std::size_t>(typed->paletteSize, BlockT::kPaletteCapacity);
+        for (std::size_t p = 0; p < paletteCount; ++p) {
+          const PoiTypeId poi = fastPoiTypeForState(typed->palette[p]);
+          palettePoi[p] = poi;
+          if (poi != PoiTypeId::None)
+            hasAnyPoi = true;
+        }
+        if (!hasAnyPoi)
+          return;
+        for (int i = 0; i < kLightVolume; ++i) {
+          const PoiTypeId poi =
+              palettePoi[typed->indexAt(static_cast<std::size_t>(i))];
+          if (poi != PoiTypeId::None)
+            found.emplace_back(static_cast<std::uint16_t>(i), poi);
+        }
       }
     });
     if (!hasAnyPoi) {
@@ -1729,6 +1740,47 @@ void World::reconcilePoiFromChunk(int cx, int cz, const Chunk &chunk,
                                             markDirtyOnChange);
     }
   }
+}
+
+void World::markSectionDirtyForCompaction(Chunk &chunk, std::uint64_t key,
+                                          int si) {
+  if (si < 0 || si >= static_cast<int>(kSectionCapacity))
+    return;
+  const std::uint64_t bit = std::uint64_t{1} << static_cast<unsigned>(si);
+  if ((chunk.sectionCompactDirtyMask & bit) == 0) {
+    if (chunk.sectionCompactDirtyMask == 0)
+      dirtyCompactChunkKeys_.push_back(key);
+    chunk.sectionCompactDirtyMask |= bit;
+  }
+}
+
+std::size_t World::compactDirtyBlockSections(std::size_t maxSections) {
+  if (!chunkMap_ || dirtyCompactChunkKeys_.empty() || maxSections == 0)
+    return 0;
+  std::size_t compacted = 0;
+  const int secCount = sectionCount();
+  while (!dirtyCompactChunkKeys_.empty() && compacted < maxSections) {
+    const std::uint64_t key = dirtyCompactChunkKeys_.back();
+    Chunk *c = chunkMap_->findWorldChunk(key);
+    if (!c || c->sectionCompactDirtyMask == 0) {
+      dirtyCompactChunkKeys_.pop_back();
+      continue;
+    }
+    std::shared_mutex *resizeMutex = directResizeMutex(*c);
+    while (c->sectionCompactDirtyMask != 0 && compacted < maxSections) {
+      const int si = std::countr_zero(c->sectionCompactDirtyMask);
+      c->sectionCompactDirtyMask &= (c->sectionCompactDirtyMask - 1);
+      if (si < secCount) {
+        c->sections[static_cast<std::size_t>(si)].compact(resizeMutex);
+        ++compacted;
+      }
+    }
+    if (c->sectionCompactDirtyMask == 0)
+      dirtyCompactChunkKeys_.pop_back();
+  }
+  if (dirtyCompactChunkKeys_.empty() && dirtyCompactChunkKeys_.capacity() > 64)
+    dirtyCompactChunkKeys_.shrink_to_fit();
+  return compacted;
 }
 
 void World::rawSetBlock(Pos p, BlockState state) {
@@ -1747,8 +1799,10 @@ void World::rawSetBlock(Pos p, BlockState state) {
   const BlockState::Id previous =
       section.set(index, state.id(), /*compact=*/true, directResizeMutex(*c));
   if (previous != state.id()) {
-    updateChunkRandomTickMask(*c, chunkKey(cx, cz), si,
-                              section.isRandomlyTicking());
+    const std::uint64_t key = chunkKey(cx, cz);
+    if (section.storagePtr() != nullptr)
+      markSectionDirtyForCompaction(*c, key, si);
+    updateChunkRandomTickMask(*c, key, si, section.isRandomlyTicking());
     c->persistedLight.reset();
     if (poiStorage_ &&
         (fastPoiTypeForState(previous) != PoiTypeId::None ||
@@ -1801,8 +1855,9 @@ void World::importSectionBlocks(
       std::unique_lock<std::shared_mutex> resizeLock;
       if (std::shared_mutex *mu = directResizeMutex(*c))
         resizeLock = std::unique_lock<std::shared_mutex>(*mu);
-      sec.storage.reset();
-      sec.single = 0;
+      sec.storageSharedMut().reset();
+      sec.setSingleValue(0);
+      sec.lastPaletteValid = false;
       sec.nonEmpty = 0;
       sec.tickingBlockCount = 0;
       sec.fluidCount = 0;
@@ -1816,8 +1871,9 @@ void World::importSectionBlocks(
     std::unique_lock<std::shared_mutex> resizeLock;
     if (std::shared_mutex *mu = directResizeMutex(*c))
       resizeLock = std::unique_lock<std::shared_mutex>(*mu);
-    sec.storage.reset();
-    sec.single = sid;
+    sec.storageSharedMut().reset();
+    sec.setSingleValue(sid);
+    sec.lastPaletteValid = false;
     sec.nonEmpty = static_cast<std::uint16_t>(kLightVolume);
     sec.initSingleRandomTick(sid);
     if (poiStorage_) {
@@ -1844,37 +1900,62 @@ void World::importSectionBlocks(
     bool hasAnyPoi = false;
     visitSectionStorage(block.get(), [&](auto *typed) {
       using BlockT = std::remove_pointer_t<decltype(typed)>;
-      const std::size_t paletteCount =
-          std::min(palette.size(), BlockT::kPaletteCapacity);
-      typed->paletteSize = static_cast<std::uint16_t>(paletteCount);
-      std::array<bool, kLightVolume> isNonAir{};
-      std::array<bool, kLightVolume> hasFluid{};
-      std::array<PoiTypeId, kLightVolume> palettePoi{};
-      for (std::size_t p = 0; p < paletteCount; ++p) {
-        const BlockState::Id sid = palette[p];
-        typed->palette[p] = sid;
-        typed->paletteTicking[p] = stateIsRandomlyTickingId(sid) ? 1 : 0;
-        isNonAir[p] = !BlockState::fromId(sid).isAir();
-        hasFluid[p] = blockStateHasFluid(sid);
-        const PoiTypeId poi = fastPoiTypeForState(sid);
-        palettePoi[p] = poi;
-        if (poi != PoiTypeId::None)
-          hasAnyPoi = true;
-      }
-      for (int i = 0; i < kLightVolume; ++i) {
-        const std::uint16_t pi = indices[static_cast<std::size_t>(i)];
-        typed->setIndexAt(static_cast<std::size_t>(i), pi);
-        if (isNonAir[pi])
-          ++nonEmpty;
-        if (hasFluid[pi])
-          ++fluidCount;
-        if (typed->paletteTicking[pi]) {
-          ++tickingCount;
-          ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
-                                        kRandomTickMinisectionSize];
+      if constexpr (BlockT::kIsDirect) {
+        for (int i = 0; i < kLightVolume; ++i) {
+          const std::uint16_t pi = indices[static_cast<std::size_t>(i)];
+          const BlockState::Id sid =
+              pi < palette.size() ? palette[pi] : BlockState::Id{0};
+          typed->setIndexAt(static_cast<std::size_t>(i),
+                            static_cast<std::uint16_t>(sid));
+          if (!BlockState::fromId(sid).isAir())
+            ++nonEmpty;
+          if (blockStateHasFluid(sid))
+            ++fluidCount;
+          if (stateIsRandomlyTickingId(sid)) {
+            ++tickingCount;
+            ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
+                                          kRandomTickMinisectionSize];
+          }
+          const PoiTypeId poi = fastPoiTypeForState(sid);
+          if (poi != PoiTypeId::None) {
+            hasAnyPoi = true;
+            poiFound.emplace_back(static_cast<std::uint16_t>(i), poi);
+          }
         }
-        if (hasAnyPoi && palettePoi[pi] != PoiTypeId::None)
-          poiFound.emplace_back(static_cast<std::uint16_t>(i), palettePoi[pi]);
+      } else {
+        const std::size_t paletteCount =
+            std::min(palette.size(), BlockT::kPaletteCapacity);
+        typed->paletteSize = static_cast<std::uint16_t>(paletteCount);
+        std::array<bool, BlockT::kPaletteCapacity> isNonAir{};
+        std::array<bool, BlockT::kPaletteCapacity> hasFluid{};
+        std::array<PoiTypeId, BlockT::kPaletteCapacity> palettePoi{};
+        for (std::size_t p = 0; p < paletteCount; ++p) {
+          const BlockState::Id sid = palette[p];
+          typed->palette[p] = sid;
+          typed->extra.setTickingIndex(static_cast<std::uint16_t>(p),
+                                       stateIsRandomlyTickingId(sid));
+          isNonAir[p] = !BlockState::fromId(sid).isAir();
+          hasFluid[p] = blockStateHasFluid(sid);
+          const PoiTypeId poi = fastPoiTypeForState(sid);
+          palettePoi[p] = poi;
+          if (poi != PoiTypeId::None)
+            hasAnyPoi = true;
+        }
+        for (int i = 0; i < kLightVolume; ++i) {
+          const std::uint16_t pi = indices[static_cast<std::size_t>(i)];
+          typed->setIndexAt(static_cast<std::size_t>(i), pi);
+          if (isNonAir[pi])
+            ++nonEmpty;
+          if (hasFluid[pi])
+            ++fluidCount;
+          if (typed->extra.isTickingIndex(pi)) {
+            ++tickingCount;
+            ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
+                                          kRandomTickMinisectionSize];
+          }
+          if (hasAnyPoi && palettePoi[pi] != PoiTypeId::None)
+            poiFound.emplace_back(static_cast<std::uint16_t>(i), palettePoi[pi]);
+        }
       }
     });
     std::unique_lock<std::shared_mutex> resizeLock;
@@ -1883,11 +1964,12 @@ void World::importSectionBlocks(
     sec.nonEmpty = nonEmpty;
     sec.tickingBlockCount = tickingCount;
     sec.fluidCount = fluidCount;
+    sec.lastPaletteValid = false;
     if (nonEmpty == 0) {
-      sec.storage.reset();
-      sec.single = 0;
+      sec.storageSharedMut().reset();
+      sec.setSingleValue(0);
     } else {
-      sec.storage = std::move(block);
+      sec.storageSharedMut() = std::move(block);
     }
     if (poiStorage_) {
       if (!hasAnyPoi) {

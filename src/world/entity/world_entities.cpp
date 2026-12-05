@@ -973,8 +973,8 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
         const int baseY = minY_ + secIdx * 16;
         const int ly0 = std::max(0, yClamped0 - baseY);
         const int ly1 = std::min(15, yClamped1 - baseY);
-        if (!sec.storage) {
-          const BlockState::Id singleId = sec.single;
+        if (!sec.storagePtr()) {
+          const BlockState::Id singleId = sec.singleValue();
           const BlockCollisionKind kind = stateCollisionKindId(singleId);
           if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
             continue;
@@ -998,7 +998,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
           continue;
         }
         const bool stopped =
-            visitSectionStorage(sec.storage.get(), [&](const auto *blk) -> bool {
+            visitSectionStorage(sec.storagePtr(), [&](const auto *blk) -> bool {
               for (int ly = ly0; ly <= ly1; ++ly) {
                 const int y = baseY + ly;
                 const int sy = haveMovingPistons ? int(y == y0 || y == y1)
@@ -1012,8 +1012,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
                   for (int lx = lx0; lx <= lx1; ++lx) {
                     const int x = baseX + lx;
                     const BlockState::Id stateId =
-                        blk->palette[blk->indexAt(
-                            static_cast<std::size_t>(rowOffset | lx))];
+                        blk->valueAt(static_cast<std::size_t>(rowOffset | lx));
                     if (stateId == 0)
                       continue;
                     const int shellAxes =
