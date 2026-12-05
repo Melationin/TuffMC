@@ -1086,3 +1086,25 @@
     - 含完整异步双光层 + 安装（`--light --install`）：**`957.44 lit chunks/s`**（总耗时 `1,069.5 ms`，`light_flush_ms = 51.0 ms`，`light_correct = 1024/1024`，`install_mismatch = 0/6144`，峰值 RSS `269.7 MB`）。
   - **方块光基准（`tuff_block_light_benchmark 500`）**：`mean_pair_ms = 0.0617 ms`（`0` 错误）。
 - **明确没做**：未跑全量 172 项 CTest（已按要求仅跑相关 7 项针对性测试 + 3 项基准）；未做真实 26.1 服务端针对性差分。
+
+
+---
+
+### 2026-12-06 — 修复 `LightService` 生成缓冲孤儿泄漏、移除卸载限额并新增 3 玩家漫游内存基准
+
+- **范围**：
+  1. **修复 `LightService` 泄漏**：
+     - `src/world/level/chunk_manager/lifecycle.cpp`：`pumpGeneratedLightWork()` 提交前校验 `ChunkHolder` 仍存活且 `ProtoChunk` 句柄未过期，阻断已裁剪缓冲区块反向登记为永久孤儿；`stopGenerationThread()` 销毁调度器前排空 `unloadEvictedGeneratedLight()` 并撤销所有非驻留 `generatedLightRequests_`；`publishGenerationKeepCenters()` 在玩家移动/增删时自动调用 `scheduler->requestAsyncTrim()`；
+     - `src/world/light/service.cpp` / `service_impl.hpp`：`processBatch()` 处理 `prepared.removed` 时补清 `skyColumnSources`；新增 `compactWorkerContainers()` 在周期清理与全卸载空表时缩容工作线程哈希表并释放 `skyScratch` 自由池；`unloadChunk()` 空表时缩容 `latestBlock`/`latestSky`。
+  2. **移除 `WorldChunkManager` 卸载/保存人为限额**：
+     - `include/tuff/world/level/world_chunk_manager.hpp`：`AutosaveLimits` 默认值改为无上限（`maxCandidateChecks` / `maxSubmissions` / `maxInFlightSaves = max()`、`candidateTimeBudget = 0` 表示不限时；显式 `setAutosaveLimitsForTest` 仍完全生效）；
+     - `src/world/level/chunk_manager/lifecycle.cpp`：`pump()` 移除硬编码 `std::min(4, ...)` 限额，`processAutosaveBudget()` 支持 `candidateTimeBudget <= 0` 不限时。
+  3. **新增 3 玩家 200×200 漫游内存基准**：`benchmarks/player_roam_benchmark.cpp`（注册目标 `tuff_player_roam_benchmark`）。
+- **测试与基准复测（按用户要求仅跑针对性测试）**：
+  - 5 项针对性测试全部通过（`2.89 s`）：`periodic_cleanup`、`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`light`。
+  - `tuff_player_roam_benchmark --sweep 40 --sample-every 10`（3 玩家、10 视距、往返 3 趟 + 离线析构归因）修复前后对比：
+    - 漫游稳态 `loaded`：`4,875`（持续攀升）→ **`2,397`（完全持平）**，`holders`/`gen_cache`：`12,267` → **`6,969`（持平）**；
+    - 漫游稳态 `je_alloc`：`1,557.2 MB` → **`694.4 MB`（-55.4%）**，OS RSS：`1,462.5 MB` → **`898.3 MB`（-38.6%）**；
+    - 离线 `6_post_purge` `je_alloc`：`799.4 MB` → **`233.4 MB`（-70.8%）**；
+    - `LightService` 全卸载后残留（`7_after_mgr_close → 8_after_light_off`）：`145.2 MB` → **`33.3 MB`（-77.1%）**。
+- **明确没做**：未改动 `ChunkLifecycleController::Impl::templates_` 整块未压缩 NBT 模板缓存与 `SerializedChunkStore` 单线程写队列峰值背压；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

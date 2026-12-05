@@ -74,14 +74,14 @@ struct ChunkShutdownResult {
   std::string fatalError;
 };
 
-// 在线积极保存（eager-save）限额配置。队列每真实服务端刻最多检查指定数量的候选
-// 区块并提交上限数量的写盘任务，绝不阻塞等待 I/O 工作线程，同时限制总在途写盘数量。
-// 保存成功的区块进入原版 10 秒冷却期；失败请求则在退避后重新尝试其保留补丁。
+// 在线保存与卸载配置：默认不设人为低限额（不限制每刻检查/提交/在途保存数量与时间预算），
+// 让无需求淘汰与落盘全速推进避免内存积压；单测仍可通过 `setAutosaveLimitsForTest` 注入显式限额。
+// 保存成功的常驻区块进入原版 10 秒冷却期；失败请求则在退避后重新尝试其保留补丁。
 struct AutosaveLimits {
-  std::size_t maxCandidateChecks = 64;
-  std::size_t maxSubmissions = 4;
-  std::size_t maxInFlightSaves = 32;
-  std::chrono::milliseconds candidateTimeBudget{2};
+  std::size_t maxCandidateChecks = std::numeric_limits<std::size_t>::max();
+  std::size_t maxSubmissions = std::numeric_limits<std::size_t>::max();
+  std::size_t maxInFlightSaves = std::numeric_limits<std::size_t>::max();
+  std::chrono::milliseconds candidateTimeBudget{0};
   std::chrono::milliseconds cooldown{10000};
   std::chrono::milliseconds failureBackoff{1000};
 };

@@ -436,6 +436,8 @@ if(TUFF_BUILD_BENCHMARKS)
   target_link_libraries(tuff_random_tick_benchmark PRIVATE tuff_core tuff_allocator)
   add_executable(worldgen_throughput_benchmark benchmarks/worldgen_throughput_benchmark.cpp)
   target_link_libraries(worldgen_throughput_benchmark PRIVATE tuff_core tuff_allocator)
+  add_executable(tuff_player_roam_benchmark benchmarks/player_roam_benchmark.cpp)
+  target_link_libraries(tuff_player_roam_benchmark PRIVATE tuff_core tuff_allocator)
   # S-6: runtime natural-spawn cost (dark-room plate fixture, 1 player steady state
   # and the no-player zero-cost regression). Offline, no protocol, no save files.
   add_executable(natural_spawn_benchmark benchmarks/natural_spawn_benchmark.cpp)

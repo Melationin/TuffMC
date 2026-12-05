@@ -218,6 +218,7 @@ private:
   light_internal::PreparedBatch
   processBatch(std::vector<light_internal::PendingChunk> &batch);
   bool compactScratchTaskQueues();
+  void compactWorkerContainers();
   void refreshScratchMetrics();
 
   int minBlockSectionY;

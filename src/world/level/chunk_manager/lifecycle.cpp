@@ -556,12 +556,24 @@ void WorldChunkManager::pumpGeneratedLightWork() {
     return;
   }
   for (worldgen::GeneratedLightWork &work : works) {
+    // 若该坐标的 ChunkHolder 已被调度器裁剪（且未晋升常驻 World），绝不能把已淘汰的
+    // ProtoChunk 句柄再登记进 LightService，否则其光照快照与 ProtoChunk 句柄会永久滞留。
+    const auto holder = world_.chunkMap().findHolder(
+        packChunkKey(work.position.x, work.position.z));
+    if (!holder || holder->heldKind() == HeldChunkKind::Empty)
+      continue;
     if (work.compute) {
       const std::uint64_t generation = world_.requestGeneratedChunkLightCompute(
           work.position.x, work.position.z);
       if (generation != 0)
         generatedLightRequests_[work.position].compute = generation;
     } else {
+      if (work.input.chunkHandle &&
+          holder->heldKind() == HeldChunkKind::Proto) {
+        const auto liveProto = holder->protoShared();
+        if (!liveProto || liveProto.get() != work.input.chunkHandle.get())
+          continue;
+      }
       const bool alreadyComplete =
           (work.input.precomputedLight &&
            work.input.precomputedLight->isLightOn) ||
@@ -607,11 +619,15 @@ void WorldChunkManager::pump() {
   controller_->drain();
   processSaveCompletions();
   pumpSaveStats_ = {};
-  const std::size_t limit =
-      std::min<std::size_t>(4, autosaveLimits_.maxCandidateChecks);
+  const std::size_t limit = autosaveLimits_.maxCandidateChecks;
+  auto remainingChecks = [&]() noexcept -> std::size_t {
+    return limit > pumpSaveStats_.candidateChecks
+               ? (limit - pumpSaveStats_.candidateChecks)
+               : 0;
+  };
   processNoDemandSaveBudget(limit);
-  processDemandSaveCandidates(limit - pumpSaveStats_.candidateChecks);
-  processEvictionRetries(limit - pumpSaveStats_.candidateChecks);
+  processDemandSaveCandidates(remainingChecks());
+  processEvictionRetries(remainingChecks());
   pumpSaveStats_.inFlight = savingInFlight_.size();
   world_.drainLightPublications();
   processLightSaveCompletions();
@@ -1009,6 +1025,8 @@ bool WorldChunkManager::processAutosaveCandidate(
 
 void WorldChunkManager::processAutosaveBudget() {
   autosaveStats_ = {};
+  const bool hasTimeBudget =
+      autosaveLimits_.candidateTimeBudget > std::chrono::milliseconds{0};
   const auto deadline = std::chrono::steady_clock::now() +
                         autosaveLimits_.candidateTimeBudget;
   autosaveStats_.inFlight = savingInFlight_.size();
@@ -1027,7 +1045,7 @@ void WorldChunkManager::processAutosaveBudget() {
          autosaveStats_.submissions < autosaveLimits_.maxSubmissions &&
          savingInFlight_.size() < autosaveLimits_.maxInFlightSaves) {
     const auto now = std::chrono::steady_clock::now();
-    if (autosaveStats_.candidateChecks > 0 && now >= deadline)
+    if (hasTimeBudget && autosaveStats_.candidateChecks > 0 && now >= deadline)
       break;
     if (!heldSaveCooldowns_.empty() &&
         heldSaveCooldowns_.begin()->first <= now) {
@@ -1488,10 +1506,19 @@ worldgen::WorldGenScheduler *WorldChunkManager::ensureWorldGenScheduler() {
 
 void WorldChunkManager::stopGenerationThread() {
   if (auto *scheduler = world_.chunkMap().scheduler()) {
+    unloadEvictedGeneratedLight();
     lastGenerationStats_ = readSchedulerStats(*scheduler);
     scheduler->shutdownStreaming();
+    unloadEvictedGeneratedLight();
     world_.chunkMap().disableWorldGen();
     lastGenerationStats_.cachedChunks = 0;
+  }
+  if (LightService *light = world_.lightService()) {
+    for (const auto &[position, req] : generatedLightRequests_) {
+      (void)req;
+      if (!world_.isChunkLoaded(position.x, position.z))
+        light->unloadChunk(position.x, position.z);
+    }
   }
   if (generatedLightQueue_)
     generatedLightQueue_->clear();
@@ -1587,6 +1614,7 @@ void WorldChunkManager::publishGenerationKeepCenters() {
   lastKeepRadius_ = keepRadius;
   keepCentersSyncedWithScheduler_ = true;
   scheduler->updatePriorityCenters(lastKeepCenters_, lastKeepRadius_);
+  scheduler->requestAsyncTrim();
 }
 
 void WorldChunkManager::processCompletedGeneration() {

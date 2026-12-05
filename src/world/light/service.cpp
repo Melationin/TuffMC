@@ -578,6 +578,10 @@ bool LightService::Impl::unloadChunk(int chunkX, int chunkZ) {
   version.inactive = true;
   latestBlock.erase(key);
   latestSky.erase(key);
+  if (latestBlock.empty() && latestBlock.bucket_count() > 256)
+    latestBlock.rehash(0);
+  if (latestSky.empty() && latestSky.bucket_count() > 256)
+    latestSky.rehash(0);
   mainVersions[key] = version;
   PendingChunk state;
   state.key = key;
@@ -2244,10 +2248,53 @@ LightService::Impl::processBatch(std::vector<PendingChunk> &batch) {
     lastReadySky.erase(key);
     protocolBaseBlock.erase(key);
     protocolBaseSky.erase(key);
+    skyColumnSources.erase(key);
     deferredBlockCells.erase(key);
     deferredSkyCells.erase(key);
   }
+  if (!prepared.removed.empty() && directChunks.empty()) {
+    compactWorkerContainers();
+  }
   return prepared;
+}
+
+void LightService::Impl::compactWorkerContainers() {
+  auto shrinkMap = [](auto &m) {
+    if (m.empty()) {
+      if (m.bucket_count() > 64)
+        m.rehash(0);
+    } else if (m.bucket_count() > 256 && m.bucket_count() > m.size() * 8) {
+      m.rehash(m.size() * 2);
+    }
+  };
+  shrinkMap(directChunks);
+  shrinkMap(batchMetaCache_);
+  shrinkMap(lastReadyBlock);
+  shrinkMap(lastReadySky);
+  shrinkMap(protocolBaseBlock);
+  shrinkMap(protocolBaseSky);
+  shrinkMap(skyColumnSources);
+  shrinkMap(deferredBlockCells);
+  shrinkMap(deferredSkyCells);
+  shrinkMap(persistedLightChunks);
+  shrinkMap(readyChunks);
+  shrinkMap(neighborDeferrals);
+  shrinkMap(blockScratch.checks);
+  shrinkMap(blockScratch.lightValues);
+  shrinkMap(blockScratch.dirtySectionMasks);
+  shrinkMap(blockScratch.dirtySectionsOverflow);
+  shrinkMap(skyScratch.checks);
+  shrinkMap(skyScratch.layersByChunk);
+  shrinkMap(skyScratch.dirtySectionMasks);
+  shrinkMap(skyScratch.dirtySectionsOverflow);
+  shrinkMap(skyScratch.storedEligible);
+  shrinkMap(skyScratch.nonEmptyMasks);
+  if (directChunks.empty()) {
+    skyScratch.freeWorkingLayers.clear();
+    skyScratch.freeWorkingLayers.shrink_to_fit();
+    skyScratch.freeLightValues.clear();
+    skyScratch.freeLightValues.shrink_to_fit();
+  }
 }
 
 void LightService::Impl::refreshScratchMetrics() {
@@ -2262,6 +2309,7 @@ void LightService::Impl::refreshScratchMetrics() {
 bool LightService::Impl::compactScratchTaskQueues() {
   bool shrunk = blockScratch.compactQueues();
   shrunk |= skyScratch.compactQueues();
+  compactWorkerContainers();
   refreshScratchMetrics();
   return shrunk;
 }
