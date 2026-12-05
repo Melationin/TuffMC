@@ -128,6 +128,7 @@ World::CleanupRegistryHandle::operator=(CleanupRegistryHandle &&other) noexcept 
     autoAdvance = other.autoAdvance;
     blockTickTaskId = std::exchange(other.blockTickTaskId, 0);
     fluidTickTaskId = std::exchange(other.fluidTickTaskId, 0);
+    entitySectionTaskId = std::exchange(other.entitySectionTaskId, 0);
     lightTaskId = std::exchange(other.lightTaskId, 0);
   }
   return *this;
@@ -139,6 +140,10 @@ void World::CleanupRegistryHandle::unregisterAll() {
   if (lightTaskId != 0) {
     manager->unregisterTask(lightTaskId);
     lightTaskId = 0;
+  }
+  if (entitySectionTaskId != 0) {
+    manager->unregisterTask(entitySectionTaskId);
+    entitySectionTaskId = 0;
   }
   if (blockTickTaskId != 0) {
     manager->unregisterTask(blockTickTaskId);
@@ -167,6 +172,13 @@ void World::registerTickCleanupTasks() {
         "fluid_ticks", [queue](CleanupExecutionGate::Lease &) {
           queue->compactContainers();
           return true;
+        });
+  }
+  if (cleanup_->entitySectionTaskId == 0 && entityManager_) {
+    EntitySectionManager *manager = entityManager_.get();
+    cleanup_->entitySectionTaskId = cleanup_->manager->registerTask(
+        "entity_sections", [manager](CleanupExecutionGate::Lease &) {
+          return manager->storage().compactPeriodic();
         });
   }
 }

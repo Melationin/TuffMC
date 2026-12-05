@@ -325,24 +325,32 @@ bool World::visitEntitiesOfTypes(const Aabb &box,
       box, [&](const EntitySectionBucket &bucket) -> bool {
         if (bucket.active.empty())
           return true;
-        if (((bucket.typeMask[0] & queryMask[0]) |
-             (bucket.typeMask[1] & queryMask[1]) |
-             (bucket.typeMask[2] & queryMask[2])) == 0ull) {
+        const std::uint64_t m0 = bucket.typeMask[0] & queryMask[0];
+        const std::uint64_t m1 = bucket.typeMask[1] & queryMask[1];
+        const std::uint64_t m2 = bucket.typeMask[2] & queryMask[2];
+        if ((m0 | m1 | m2) == 0ull) {
           return true;
         }
-        // Collect matched per-type bitplanes in this section (typically 1-2).
+        // Only binary-search the live matched types (skips all tombstone TypePlanes).
         const EntitySectionBucket::BitPlane *planes[8];
         std::size_t planeCount = 0;
         std::vector<const EntitySectionBucket::BitPlane *> overflowPlanes;
-        for (const auto &tp : bucket.typePlanes) {
-          if (tp.typeId < EntitySectionBucket::kMaxIndexedTypeId &&
-              ((queryMask[tp.typeId >> 6u] >> (tp.typeId & 63u)) & 1ull) !=
-                  0ull &&
-              !tp.bits.empty()) {
+        const std::uint64_t matchedWords[3] = {m0, m1, m2};
+        for (std::size_t mw = 0; mw < 3u; ++mw) {
+          std::uint64_t bits = matchedWords[mw];
+          while (bits != 0ull) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+            bits &= (bits - 1ull);
+            const std::uint16_t tid =
+                static_cast<std::uint16_t>((mw << 6u) | bit);
+            const EntitySectionBucket::BitPlane *bp =
+                bucket.findTypePlane(tid);
+            if (!bp || bp->empty())
+              continue;
             if (planeCount < 8u)
-              planes[planeCount++] = &tp.bits;
+              planes[planeCount++] = bp;
             else
-              overflowPlanes.push_back(&tp.bits);
+              overflowPlanes.push_back(bp);
           }
         }
         if (planeCount == 0u)

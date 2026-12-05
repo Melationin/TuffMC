@@ -309,6 +309,30 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
   assert(bucket.minecart.count == minecarts);
   assert(bucket.item.count == items);
   assert(bucket.simplePushTarget.count == simplePushTargets);
+  std::size_t liveTypePlanes = 0;
+  for (std::size_t p = 0; p < bucket.typePlanes.size(); ++p) {
+    if (p > 0u)
+      assert(bucket.typePlanes[p - 1u].typeId < bucket.typePlanes[p].typeId);
+    const bool isLive = !bucket.typePlanes[p].bits.empty();
+    assert(bucket.hasType(bucket.typePlanes[p].typeId) == isLive);
+    if (isLive) {
+      ++liveTypePlanes;
+      assert(bucket.findTypePlane(bucket.typePlanes[p].typeId) ==
+             &bucket.typePlanes[p].bits);
+    } else {
+      assert(bucket.findTypePlane(bucket.typePlanes[p].typeId) == nullptr);
+    }
+  }
+  assert(bucket.liveTypePlaneCount() == liveTypePlanes);
+  assert(bucket.hasDeadTypePlanes() ==
+         (bucket.typePlanes.size() > liveTypePlanes));
+  for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
+    if (bucket.active.test(i) &&
+        bucket.typeIds[i] < EntitySectionBucket::kMaxIndexedTypeId) {
+      const auto *tp = bucket.findTypePlane(bucket.typeIds[i]);
+      assert(tp != nullptr && tp->test(i));
+    }
+  }
   if (bucket.size() <= 64u) {
     assert(bucket.active.overflowWords.empty());
     assert(bucket.pushable.overflowWords.empty());
@@ -1590,10 +1614,11 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
   buildStoneFloor(world, 0, 0);
   buildStoneFloor(world, 1, 0);
   world.setDifficulty(Difficulty::Normal);
+  world.rules.spawnMobs = false;
 
   // Spawn 80 Creepers + 2 Cats + 1 Ocelot interleaved in section (0, 4, 0)
   // to exercise >64 overflow BitPlanes, per-type insertion order, move across
-  // sections, discard, and compaction.
+  // sections, discard, tombstone reuse, and periodic compaction.
   std::vector<std::shared_ptr<Mob>> creepers;
   std::vector<Entity *> expectedFelines;
   for (int i = 0; i < 80; ++i) {
@@ -1601,6 +1626,7 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
     assert(c != nullptr);
     c->setPos(4.5 + (i % 4) * 0.5, 64.0, 4.5 + ((i / 4) % 4) * 0.5);
     c->onGround = true;
+    c->setNoAi(true);
     world.addEntity(c);
     creepers.push_back(c);
     if (i == 10 || i == 70) {
@@ -1608,6 +1634,7 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
       assert(cat != nullptr);
       cat->setPos(5.0, 64.0, 5.0);
       cat->onGround = true;
+      cat->setNoAi(true);
       world.addEntity(cat);
       expectedFelines.push_back(cat.get());
     }
@@ -1616,6 +1643,7 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
       assert(ocelot != nullptr);
       ocelot->setPos(5.2, 64.0, 5.2);
       ocelot->onGround = true;
+      ocelot->setNoAi(true);
       world.addEntity(ocelot);
       expectedFelines.push_back(ocelot.get());
     }
@@ -1647,15 +1675,26 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
       sec0Box, felineIds, [&](Entity &e) { foundFelines.push_back(&e); });
   assert(foundFelines == expectedFelines);
 
-  // Move the Ocelot to section (1, 4, 0): section 0 must lose Ocelot bitmask
-  // while world total stays 1, and section 1 must find it.
-  Entity *ocelotPtr = expectedFelines[1];
-  ocelotPtr->setPos(20.5, 64.0, 5.2);
+  // Move the Ocelot to section (1, 4, 0): section 0 must clear Ocelot bitmask
+  // and keep a sorted tombstone TypePlane (no immediate erase/free), while world
+  // total stays 1 and section 1 finds it.
   const EntitySectionBucket *b0 =
       world.findEntitySectionBucket(creepers.front()->entitySection);
   assert(b0 != nullptr);
+  assertBucketInvariants(*b0);
+  const std::size_t planesBeforeLeave = b0->typePlanes.size();
+  assert(planesBeforeLeave == 3u); // Cat, Creeper, Ocelot (sorted by typeId)
+  assert(!b0->hasDeadTypePlanes());
+
+  Entity *ocelotPtr = expectedFelines[1];
+  ocelotPtr->setPos(20.5, 64.0, 5.2);
   assert(!b0->hasType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)));
+  assert(b0->findTypePlane(static_cast<std::uint16_t>(EntityTypeId::Ocelot)) ==
+         nullptr);
   assert(b0->hasType(static_cast<std::uint16_t>(EntityTypeId::Cat)));
+  assert(b0->typePlanes.size() == planesBeforeLeave);
+  assert(b0->hasDeadTypePlanes());
+  assertBucketInvariants(*b0);
   assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)) ==
          1u);
   foundFelines.clear();
@@ -1664,9 +1703,45 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
   assert(foundFelines.size() == 2u && foundFelines[0] == expectedFelines[0] &&
          foundFelines[1] == expectedFelines[2]);
 
-  // Discard 50 Creepers to force compaction across >64 -> <=64 boundary;
-  // per-type planes for remaining Creepers and both Cats must stay exact.
-  for (int i = 0; i < 50; ++i)
+  // Moving the Ocelot back into section 0 reuses its tombstone TypePlane in-place.
+  ocelotPtr->setPos(5.2, 64.0, 5.2);
+  assert(b0->hasType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)));
+  assert(b0->typePlanes.size() == planesBeforeLeave);
+  assert(!b0->hasDeadTypePlanes());
+  assertBucketInvariants(*b0);
+
+  // Move Ocelot out again: 1 dead slot out of 83 (~1.2% < 10%) must NOT trigger
+  // slot compaction during periodic cleanup, while the dead Ocelot TypePlane IS
+  // purged cleanly.
+  ocelotPtr->setPos(20.5, 64.0, 5.2);
+  assert(b0->hasDeadTypePlanes());
+  for (int t = 0; t < 115; ++t)
+    world.tick();
+  const EntitySectionBucket *b0AfterTypeCleanup =
+      world.findEntitySectionBucket(creepers.front()->entitySection);
+  assert(b0AfterTypeCleanup != nullptr);
+  assert(!b0AfterTypeCleanup->hasDeadTypePlanes());
+  assert(b0AfterTypeCleanup->typePlanes.size() == 2u);
+  assert(b0AfterTypeCleanup->size() > b0AfterTypeCleanup->liveCount());
+  assertBucketInvariants(*b0AfterTypeCleanup);
+
+  // Discard 10 Creepers so dead slot ratio reaches >= 10% (still < 50%, so
+  // eraseAt does not compact immediately), then periodic cleanup compacts slots.
+  for (int i = 0; i < 10; ++i)
+    creepers[static_cast<std::size_t>(i)]->discard();
+  assert(b0AfterTypeCleanup->size() > b0AfterTypeCleanup->liveCount());
+  for (int t = 0; t < 115; ++t)
+    world.tick();
+  const EntitySectionBucket *b0AfterSlotCleanup =
+      world.findEntitySectionBucket(creepers[10]->entitySection);
+  assert(b0AfterSlotCleanup != nullptr);
+  assert(b0AfterSlotCleanup->size() == b0AfterSlotCleanup->liveCount());
+  assert(b0AfterSlotCleanup->liveCount() == 72u);
+  assertBucketInvariants(*b0AfterSlotCleanup);
+
+  // Discard 40 more Creepers to force immediate eraseAt compaction across >64 -> <=64;
+  // per-type planes for remaining 30 Creepers and both Cats must stay exact.
+  for (int i = 10; i < 50; ++i)
     creepers[static_cast<std::size_t>(i)]->discard();
   assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Creeper)) ==
          30u);

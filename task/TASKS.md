@@ -1031,3 +1031,12 @@
   - 全量编译（619 步）0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`31.34 s`）。
   - 4×4 苦力怕挤压复测（`--start 500 --max 3000 --step 500`，`maxEntityCramming=0`）：`N=500` `2.02 ms`、`N=1000` `4.86 ms`、`N=1500` `11.54 ms`、`N=2000` `22.92 ms`、`N=2500` `36.08 ms`、`N=3000` `52.22 ms`（中位 `51.70 ms`）。
 - **明确没做**：未改动 `posXZ` 水平位置缓存与按类型分桶位平面索引；未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与性能复测）。
+
+---
+
+### 2026-12-06 — `EntitySectionBucket::typePlanes` 有序插入、移除置墓碑与周期性压缩
+
+- **范围**：将 `EntitySectionBucket::typePlanes` 改为严格按 `typeId` 升序维护（仅在新增 `typeId` 时按序插入，`append` / `setTypeActive` / `findTypePlane` / `visitEntitiesOfTypes` 均走 `std::lower_bound` $O(\log T)$）；某类型最后一个实体离开区段时不再立即 `swap-and-pop` 释放，而是清除 `typeMask` 位并保留空 `TypePlane` 墓碑以供复用；新增 `BitPlane::setSparse` 按需扩容消除 `append()` 原先的 $O(T)$ 扫描；新增 `EntitySectionBucket::compactTypePlanes` / `shrinkExcessCapacity` 与 `EntitySectionStorage::compactPeriodic`（槽位墓碑占比 ≥ 10% 触发槽位保序压缩，否则仅清 `TypePlane` 墓碑并按需缩容），并注册为 `World` 周期性清理任务 `"entity_sections"`（由 `PeriodicCleanupManager` 默认每 100 刻错峰调度，MSPT ≥ 40 ms 自动延后）。
+- **改动文件**：`include/tuff/world/entity/entity_section_manager.hpp`、`src/world/entity/entity_section_manager.cpp`、`src/world/entity/world_entities.cpp`、`src/world/level/internal.hpp`、`src/world/level/chunk_storage.cpp`、`tests/entity_core_tests.cpp`。
+- **测试与构建**：全量编译（`ccache 4.14.4` + `mold 3.0.0`，629 步）0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`31.67 s`），`assertBucketInvariants` 与 `testPerTypeSectionIndexAndAvoidEntityGoal` 已覆盖 `typePlanes` 严格有序、移除留墓碑、同类返回原地复用及 `PeriodicCleanupManager` 周期压缩验证。
+- **明确没做**：未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与不变量断言）。

@@ -130,6 +130,46 @@ struct EntitySectionBucket {
       }
     }
     void pushBack(bool value, std::size_t oldSize);
+    // 稀疏按需置位/清位（用于 `TypePlane`）：
+    // `value == true` 且超出当前字长时按需扩容；`value == false` 时不分配、越界返回 false。
+    bool setSparse(std::size_t idx, bool value) {
+      const std::size_t wordIdx = idx >> 6u;
+      const std::uint64_t mask = 1ull << (idx & 63u);
+      if (!value) {
+        if (overflowWords.empty()) {
+          if (wordIdx != 0u || (inlineWord & mask) == 0ull)
+            return false;
+          inlineWord &= ~mask;
+          --count;
+          return true;
+        }
+        if (wordIdx >= overflowWords.size() ||
+            (overflowWords[wordIdx] & mask) == 0ull)
+          return false;
+        overflowWords[wordIdx] &= ~mask;
+        --count;
+        return true;
+      }
+      if (overflowWords.empty()) {
+        if (wordIdx == 0u) {
+          if ((inlineWord & mask) != 0ull)
+            return false;
+          inlineWord |= mask;
+          ++count;
+          return true;
+        }
+        overflowWords.assign(wordIdx + 1u, 0ull);
+        overflowWords[0] = inlineWord;
+        inlineWord = 0ull;
+      } else if (wordIdx >= overflowWords.size()) {
+        overflowWords.resize(wordIdx + 1u, 0ull);
+      }
+      if ((overflowWords[wordIdx] & mask) != 0ull)
+        return false;
+      overflowWords[wordIdx] |= mask;
+      ++count;
+      return true;
+    }
     static BitPlane makeWithSingleBit(std::size_t idx) {
       BitPlane bp;
       if (idx < 64u) {
@@ -214,9 +254,21 @@ struct EntitySectionBucket {
   // O(1) 墓碑移除 + 尾空洞回收 + 阈值触发的保序压缩（100% 保持区段内插入序）。
   void eraseAt(std::size_t idx);
   void compact();
+  // 清理 `typePlanes` 中的空墓碑条目并保持 `typeId` 升序；返回是否实际清除了墓碑或收缩了容量。
+  bool compactTypePlanes();
+  // 收缩高水位遗留的多余向量容量；返回是否发生收缩。
+  bool shrinkExcessCapacity();
   void setTypeActive(std::size_t idx, bool value);
   void clear() noexcept;
 
+  std::size_t liveTypePlaneCount() const noexcept {
+    return static_cast<std::size_t>(std::popcount(typeMask[0]) +
+                                    std::popcount(typeMask[1]) +
+                                    std::popcount(typeMask[2]));
+  }
+  bool hasDeadTypePlanes() const noexcept {
+    return typePlanes.size() > liveTypePlaneCount();
+  }
   bool hasType(std::uint16_t typeId) const noexcept {
     if (typeId >= kMaxIndexedTypeId)
       return false;
@@ -225,10 +277,11 @@ struct EntitySectionBucket {
   const BitPlane *findTypePlane(std::uint16_t typeId) const noexcept {
     if (!hasType(typeId))
       return nullptr;
-    for (const auto &tp : typePlanes) {
-      if (tp.typeId == typeId)
-        return &tp.bits;
-    }
+    auto it = std::lower_bound(
+        typePlanes.begin(), typePlanes.end(), typeId,
+        [](const TypePlane &tp, std::uint16_t key) { return tp.typeId < key; });
+    if (it != typePlanes.end() && it->typeId == typeId && !it->bits.empty())
+      return &it->bits;
     return nullptr;
   }
 
@@ -370,6 +423,8 @@ public:
   void removeSection(std::uint64_t sectionKey);
   void setFlag(EntitySectionBucket &bucket, std::size_t idx,
                EntitySectionFlag flag, bool value) noexcept;
+  // 周期性维护入口：压缩含槽位墓碑或类型墓碑的区段并按需收缩高水位容量。
+  bool compactPeriodic();
   void detachAllEntities(class EntitySectionManager *owner) noexcept;
 
   // 对应原版 `EntitySectionStorage.forEachAccessibleNonEmptySection`：

@@ -65,17 +65,15 @@ void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
   minecart.pushBack(isMinecart, oldSize);
   item.pushBack(isItem, oldSize);
   simplePushTarget.pushBack(isSimplePushTarget, oldSize);
-  bool foundTypePlane = false;
-  for (auto &tp : typePlanes) {
-    const bool match = isActive && (tp.typeId == typeId);
-    tp.bits.pushBack(match, oldSize);
-    if (tp.typeId == typeId)
-      foundTypePlane = true;
-  }
   if (isActive && typeId < kMaxIndexedTypeId) {
-    if (!foundTypePlane) {
-      typePlanes.push_back(
-          TypePlane{typeId, BitPlane::makeWithSingleBit(oldSize)});
+    auto it = std::lower_bound(
+        typePlanes.begin(), typePlanes.end(), typeId,
+        [](const TypePlane &tp, std::uint16_t key) { return tp.typeId < key; });
+    if (it != typePlanes.end() && it->typeId == typeId) {
+      it->bits.setSparse(oldSize, true);
+    } else {
+      typePlanes.insert(it,
+                        TypePlane{typeId, BitPlane::makeWithSingleBit(oldSize)});
     }
     typeMask[typeId >> 6u] |= (1ull << (typeId & 63u));
   }
@@ -102,36 +100,23 @@ void EntitySectionBucket::setTypeActive(std::size_t idx, bool value) {
   const std::uint16_t tid = typeIds[idx];
   if (tid >= kMaxIndexedTypeId)
     return;
+  auto it = std::lower_bound(
+      typePlanes.begin(), typePlanes.end(), tid,
+      [](const TypePlane &tp, std::uint16_t key) { return tp.typeId < key; });
   if (value) {
-    for (auto &tp : typePlanes) {
-      if (tp.typeId == tid) {
-        tp.bits.set(idx, true);
-        typeMask[tid >> 6u] |= (1ull << (tid & 63u));
-        return;
-      }
-    }
-    BitPlane bp;
-    const std::size_t curSize = entities.size();
-    if (curSize > 64u) {
-      bp.overflowWords.assign((curSize + 63u) >> 6u, 0ull);
-      bp.overflowWords[idx >> 6u] = 1ull << (idx & 63u);
+    if (it != typePlanes.end() && it->typeId == tid) {
+      it->bits.setSparse(idx, true);
     } else {
-      bp.inlineWord = 1ull << idx;
+      typePlanes.insert(it, TypePlane{tid, BitPlane::makeWithSingleBit(idx)});
     }
-    bp.count = 1u;
-    typePlanes.push_back(TypePlane{tid, std::move(bp)});
     typeMask[tid >> 6u] |= (1ull << (tid & 63u));
   } else {
-    for (std::size_t i = 0; i < typePlanes.size(); ++i) {
-      if (typePlanes[i].typeId == tid) {
-        typePlanes[i].bits.set(idx, false);
-        if (typePlanes[i].bits.empty()) {
-          typeMask[tid >> 6u] &= ~(1ull << (tid & 63u));
-          if (i + 1u < typePlanes.size())
-            typePlanes[i] = std::move(typePlanes.back());
-          typePlanes.pop_back();
-        }
-        return;
+    if (it != typePlanes.end() && it->typeId == tid) {
+      it->bits.setSparse(idx, false);
+      if (it->bits.empty()) {
+        // 仅清除 `typeMask` 并留作墓碑，不立即删除/释放也不破坏 `typePlanes` 有序性；
+        // 后续同类实体再进入可直接复用，或由定期压缩统一回收。
+        typeMask[tid >> 6u] &= ~(1ull << (tid & 63u));
       }
     }
   }
@@ -174,8 +159,10 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
     minecart.trimTo(newSize);
     item.trimTo(newSize);
     simplePushTarget.trimTo(newSize);
-    for (auto &tp : typePlanes)
-      tp.bits.trimTo(newSize);
+    for (auto &tp : typePlanes) {
+      if (!tp.bits.empty())
+        tp.bits.trimTo(newSize);
+    }
   }
   const std::size_t curSize = entities.size();
   if (curSize >= 64u &&
@@ -265,28 +252,27 @@ void EntitySectionBucket::compact() {
 
   typeMask.fill(0ull);
   typePlanes.clear();
+  std::uint16_t lastTid = kUnknownTypeId;
+  std::size_t lastPlaneIdx = 0;
   for (std::size_t i = 0; i < writeIdx; ++i) {
     const std::uint16_t tid = typeIds[i];
     if (tid >= kMaxIndexedTypeId)
       continue;
+    if (tid == lastTid) {
+      typePlanes[lastPlaneIdx].bits.setSparse(i, true);
+      continue;
+    }
     typeMask[tid >> 6u] |= (1ull << (tid & 63u));
-    BitPlane *targetPlane = nullptr;
-    for (auto &tp : typePlanes) {
-      if (tp.typeId == tid) {
-        targetPlane = &tp.bits;
-        break;
-      }
+    auto it = std::lower_bound(
+        typePlanes.begin(), typePlanes.end(), tid,
+        [](const TypePlane &tp, std::uint16_t key) { return tp.typeId < key; });
+    if (it == typePlanes.end() || it->typeId != tid) {
+      it = typePlanes.insert(it, TypePlane{tid, BitPlane::makeWithSingleBit(i)});
+    } else {
+      it->bits.setSparse(i, true);
     }
-    if (!targetPlane) {
-      TypePlane tp;
-      tp.typeId = tid;
-      initPlane(tp.bits);
-      if (useOverflow && writeIdx <= 64u)
-        tp.bits.trimTo(writeIdx);
-      typePlanes.push_back(std::move(tp));
-      targetPlane = &typePlanes.back().bits;
-    }
-    targetPlane->set(i, true);
+    lastTid = tid;
+    lastPlaneIdx = static_cast<std::size_t>(it - typePlanes.begin());
   }
 
   active.inlineWord = 0ull;
@@ -318,6 +304,63 @@ void EntitySectionBucket::compact() {
   minecart = std::move(newMinecart);
   item = std::move(newItem);
   simplePushTarget = std::move(newSimplePushTarget);
+}
+
+bool EntitySectionBucket::compactTypePlanes() {
+  bool changed = false;
+  std::size_t writeIdx = 0;
+  const std::size_t curSize = entities.size();
+  for (std::size_t i = 0; i < typePlanes.size(); ++i) {
+    if (typePlanes[i].bits.empty()) {
+      changed = true;
+      continue;
+    }
+    typePlanes[i].bits.trimTo(curSize);
+    if (writeIdx != i)
+      typePlanes[writeIdx] = std::move(typePlanes[i]);
+    ++writeIdx;
+  }
+  if (writeIdx < typePlanes.size())
+    typePlanes.resize(writeIdx);
+  if (typePlanes.capacity() >= 16u &&
+      typePlanes.size() * 4u <= typePlanes.capacity()) {
+    typePlanes.shrink_to_fit();
+    changed = true;
+  }
+  return changed;
+}
+
+bool EntitySectionBucket::shrinkExcessCapacity() {
+  bool shrunk = false;
+  if (entities.capacity() >= 128u &&
+      entities.size() * 4u <= entities.capacity()) {
+    entities.shrink_to_fit();
+    boxes.shrink_to_fit();
+    posXZ.shrink_to_fit();
+    typeIds.shrink_to_fit();
+    shrunk = true;
+  }
+  auto shrinkPlane = [&](BitPlane &bp) {
+    if (bp.overflowWords.capacity() >= 16u &&
+        bp.overflowWords.size() * 4u <= bp.overflowWords.capacity()) {
+      bp.overflowWords.shrink_to_fit();
+      shrunk = true;
+    }
+  };
+  shrinkPlane(active);
+  shrinkPlane(pushable);
+  shrinkPlane(hardCollider);
+  shrinkPlane(minecart);
+  shrinkPlane(item);
+  shrinkPlane(simplePushTarget);
+  if (typePlanes.capacity() >= 16u &&
+      typePlanes.size() * 4u <= typePlanes.capacity()) {
+    typePlanes.shrink_to_fit();
+    shrunk = true;
+  }
+  for (auto &tp : typePlanes)
+    shrinkPlane(tp.bits);
+  return shrunk;
 }
 
 void EntityTickList::Buffer::copyFrom(const Buffer &src) {
@@ -553,6 +596,30 @@ void EntitySectionStorage::setFlag(EntitySectionBucket &bucket, std::size_t idx,
     else if (totalHardColliders_ > 0u)
       --totalHardColliders_;
   }
+}
+
+bool EntitySectionStorage::compactPeriodic() {
+  bool compactedAny = false;
+  for (auto &[key, bucketPtr] : sections_) {
+    (void)key;
+    if (!bucketPtr)
+      continue;
+    EntitySectionBucket &bucket = *bucketPtr;
+    const std::size_t totalSlots = bucket.size();
+    const std::size_t liveSlots = bucket.liveCount();
+    const std::size_t deadSlots =
+        totalSlots > liveSlots ? (totalSlots - liveSlots) : 0u;
+    if (deadSlots > 0u && deadSlots * 10u >= totalSlots) {
+      bucket.compact();
+      compactedAny = true;
+    } else if (bucket.hasDeadTypePlanes()) {
+      if (bucket.compactTypePlanes())
+        compactedAny = true;
+    }
+    if (bucket.shrinkExcessCapacity())
+      compactedAny = true;
+  }
+  return compactedAny;
 }
 
 void EntitySectionStorage::detachAllEntities(
