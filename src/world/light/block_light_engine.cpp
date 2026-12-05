@@ -93,8 +93,7 @@ void BlockLightPropagator::seedChunk(std::uint64_t key) {
       continue;
     }
 
-    const std::optional<LightSectionView> direct =
-        owner.directSectionView(key, sectionY);
+    const auto *direct = owner.directSectionViewPtr(key, sectionY);
     if (!direct) {
       incomplete = true;
       if (!hasStoredLight)
@@ -140,48 +139,88 @@ void BlockLightPropagator::seedChunk(std::uint64_t key) {
     if (direct->empty && !hasStoredLight)
       continue;
 
+    const std::size_t palCount =
+        std::min<std::size_t>(direct->palette.size(), 256);
+    std::array<const BlockLightProperties *, 256> palProps{};
+    std::array<std::uint8_t, 256> palKind{}; // 0: normal, 1..15: emits, 255: unsupported
     bool anyEmission = false;
     bool anyUnsupported = false;
-    for (BlockState::Id sid : direct->palette) {
+    for (std::size_t pi = 0; pi < direct->palette.size(); ++pi) {
+      const BlockState::Id sid =
+          std::atomic_ref<const BlockState::Id>(direct->palette.data()[pi])
+              .load(std::memory_order_acquire);
       const auto &props = owner.propertiesForState(sid);
-      if (!props.supported)
+      if (!props.supported) {
         anyUnsupported = true;
-      else if (props.emission > 0)
+        if (pi < palCount) {
+          palProps[pi] = &props;
+          palKind[pi] = 255;
+        }
+      } else if (props.emission > 0) {
         anyEmission = true;
-      if (anyEmission && anyUnsupported)
-        break;
+        if (pi < palCount) {
+          palProps[pi] = &props;
+          palKind[pi] = props.emission;
+        }
+      } else if (pi < palCount) {
+        palProps[pi] = &props;
+      }
     }
     if (!anyEmission && !anyUnsupported && !hasStoredLight)
       continue;
 
+    const bool fast8 = (direct->bits == 8) &&
+                       (std::endian::native == std::endian::little) &&
+                       (direct->packedWords.size() >= 512);
+    const auto *bytes8 =
+        fast8
+            ? reinterpret_cast<const std::uint8_t *>(direct->packedWords.data())
+            : nullptr;
+
     for (int index = 0; index < kLightVolume; ++index) {
+      const std::uint16_t pIdx =
+          fast8 ? static_cast<std::uint16_t>(
+                      std::atomic_ref<const std::uint8_t>(bytes8[index])
+                          .load(std::memory_order_relaxed))
+                : direct->atomicPaletteIndexAt(static_cast<std::size_t>(index));
+      const std::uint8_t stored =
+          hasStoredLight
+              ? data->light(LightLayer::Block, index & 15, (index >> 8) & 15,
+                            (index >> 4) & 15)
+              : 0;
+      if (pIdx < palCount && palKind[pIdx] == 0 && stored == 0) [[likely]]
+        continue;
+      const BlockLightProperties &properties =
+          pIdx < palCount
+              ? *palProps[pIdx]
+              : owner.propertiesForState(
+                    direct->atomicStateAt(static_cast<std::size_t>(index)));
+      if (!properties.supported)
+        incomplete = true;
       const int x = index & 15;
       const int z = (index >> 4) & 15;
       const int y = (index >> 8) & 15;
-      const BlockLightProperties &properties = owner.propertiesForState(
-          direct->atomicStateAt(static_cast<std::size_t>(index)));
-      if (!properties.supported)
-        incomplete = true;
       const LightPos position{chunk->chunkX * 16 + x, sectionY * 16 + y,
                               chunk->chunkZ * 16 + z};
       if (properties.supported && properties.emission > 0)
         enqueueIncrease(position, properties.emission, 63,
                         emptyShape(properties), true);
-      if (hasStoredLight) {
-        const std::uint8_t stored = data->light(LightLayer::Block, x, y, z);
-        if (stored > 0)
-          enqueueIncrease(position, stored, 63, emptyShape(properties), false);
-      }
+      if (stored > 0)
+        enqueueIncrease(position, stored, 63, emptyShape(properties), false);
     }
   }
 }
 
 void BlockLightPropagator::seedIncoming(std::uint64_t key,
                                         std::uint8_t directionMask) {
-  const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
-  const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
+  const LightChunkSnapshot *chunk = stateFor(key);
+  if (!chunk)
+    return;
+  const int chunkX = chunk->chunkX;
+  const int chunkZ = chunk->chunkZ;
   const int minLightY = owner.minBlockSectionY - 1;
   const int maxLightY = owner.minBlockSectionY + owner.blockSectionCount;
+  const bool noPendingDecreases = checkQueue.empty() && decreaseQueue.empty();
   for (int direction = 2; direction < 6; ++direction) {
     if ((directionMask & (1u << direction)) == 0)
       continue;
@@ -210,35 +249,106 @@ void BlockLightPropagator::seedIncoming(std::uint64_t key,
       if (!lv && (layer.isMissing() ||
                   (layer.isUniform() && layer.uniformValue() <= 1)))
         continue;
+      if (lv && lv->isUniformFast() && lv->uniformValueFast() <= 1)
+        continue;
+
+      const LightSectionSnapshot *ownSec = chunk->section(sectionY);
+      if (!ownSec)
+        continue;
+      const auto ownLvIt =
+          lightValues.find(SectionPos3{chunkX, sectionY, chunkZ});
+      const LightValues *ownLv =
+          (ownLvIt != lightValues.end()) ? &ownLvIt->second : nullptr;
+      const auto &ownLayer =
+          ownSec->layers[static_cast<std::size_t>(LightLayer::Block)];
+      if (noPendingDecreases) {
+        if (ownLv ? (ownLv->isUniformFast() && ownLv->uniformValueFast() == 15)
+                  : (ownLayer.isUniform() && ownLayer.uniformValue() == 15))
+          continue;
+      }
+
+      const bool inBlockRange =
+          sectionY >= owner.minBlockSectionY &&
+          sectionY < owner.minBlockSectionY + owner.blockSectionCount;
+      const LightSectionView *ownDirectView = nullptr;
+      bool ownViewFetched = false;
+      const LightSectionView *neighborDirectView = nullptr;
+      bool neighborViewFetched = false;
+      const auto ownOpacityAt = [&](int x, int y, int z) -> int {
+        if (!inBlockRange)
+          return 1;
+        if (!ownViewFetched) {
+          ownViewFetched = true;
+          ownDirectView = owner.directSectionViewPtr(key, sectionY);
+        }
+        if (!ownDirectView)
+          return 16;
+        return lightOpacity(owner.propertiesForState(
+            ownDirectView->atomicStateAt(lightIndex(x, y, z))));
+      };
+      const auto neighborEmptyShapeAt = [&](int x, int y, int z) -> bool {
+        if (!inBlockRange)
+          return true;
+        if (!neighborViewFetched) {
+          neighborViewFetched = true;
+          neighborDirectView =
+              owner.directSectionViewPtr(neighborKey, sectionY);
+        }
+        if (!neighborDirectView)
+          return false;
+        return emptyShape(owner.propertiesForState(
+            neighborDirectView->atomicStateAt(lightIndex(x, y, z))));
+      };
+
       const int baseY = sectionY * 16;
       if (faceDir == 2 || faceDir == 3) {
         const int localZ = (faceDir == 2) ? 0 : 15;
+        const int ownLocalZ = (faceDir == 2) ? 15 : 0;
         const int worldZ = nMinZ + localZ;
         for (int y = 0; y < 16; ++y) {
           for (int x = 0; x < 16; ++x) {
             const int level =
                 lv ? (*lv)[lightIndex(x, y, localZ)]
                    : layer.get(x, y, localZ);
-            if (level > 1) {
-              const LightPos pos{nMinX + x, baseY + y, worldZ};
-              enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
-                              emptyShape(stateAt(pos)), false);
+            if (level <= 1)
+              continue;
+            if (noPendingDecreases) {
+              const int toLevel =
+                  ownLv ? (*ownLv)[lightIndex(x, y, ownLocalZ)]
+                        : ownLayer.get(x, y, ownLocalZ);
+              if (level - 1 <= toLevel)
+                continue;
+              if (level - ownOpacityAt(x, y, ownLocalZ) <= toLevel)
+                continue;
             }
+            const LightPos pos{nMinX + x, baseY + y, worldZ};
+            enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
+                            neighborEmptyShapeAt(x, y, localZ), false);
           }
         }
       } else {
         const int localX = (faceDir == 4) ? 0 : 15;
+        const int ownLocalX = (faceDir == 4) ? 15 : 0;
         const int worldX = nMinX + localX;
         for (int y = 0; y < 16; ++y) {
           for (int z = 0; z < 16; ++z) {
             const int level =
                 lv ? (*lv)[lightIndex(localX, y, z)]
                    : layer.get(localX, y, z);
-            if (level > 1) {
-              const LightPos pos{worldX, baseY + y, nMinZ + z};
-              enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
-                              emptyShape(stateAt(pos)), false);
+            if (level <= 1)
+              continue;
+            if (noPendingDecreases) {
+              const int toLevel =
+                  ownLv ? (*ownLv)[lightIndex(ownLocalX, y, z)]
+                        : ownLayer.get(ownLocalX, y, z);
+              if (level - 1 <= toLevel)
+                continue;
+              if (level - ownOpacityAt(ownLocalX, y, z) <= toLevel)
+                continue;
             }
+            const LightPos pos{worldX, baseY + y, nMinZ + z};
+            enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
+                            neighborEmptyShapeAt(localX, y, z), false);
           }
         }
       }
@@ -435,6 +545,7 @@ BlockLightPropagator::lookupSection(LightPos position) const {
   entry.values = found == lightValues.end()
                      ? nullptr
                      : const_cast<LightValues *>(&found->second);
+  entry.mixedBytes = entry.values ? entry.values->mixedBytes() : nullptr;
   return entry;
 }
 
@@ -463,6 +574,12 @@ int BlockLightPropagator::storedLevelInEntry(const SectionCacheEntry &entry,
                                              LightPos position) const {
   if (!entry.snapshot)
     return 0;
+  if (entry.mixedBytes) {
+    const std::size_t index = lightIndex(position.x, position.y, position.z);
+    const std::uint8_t packed =
+        entry.mixedBytes[index >> 1].load(std::memory_order_relaxed);
+    return static_cast<int>((packed >> ((index & 1) * 4)) & 15);
+  }
   if (entry.values)
     return (*entry.values)[lightIndex(position.x, position.y, position.z)];
   return entry.snapshot->light(LightLayer::Block, position.x & 15,
@@ -508,12 +625,30 @@ bool BlockLightPropagator::setStoredLevelInEntry(const SectionCacheEntry &entry,
     slot.epoch = cacheEpoch();
     slot.snapshot = entry.snapshot;
     slot.values = values;
+    slot.mixedBytes = values->mixedBytes();
     insertedSection = true;
   }
   const auto index = lightIndex(position.x, position.y, position.z);
-  if ((*values)[index] == level)
-    return false;
-  (*values)[index] = static_cast<std::uint8_t>(level);
+  if (entry.mixedBytes && !insertedSection) {
+    auto &slot = entry.mixedBytes[index >> 1];
+    const std::uint8_t old = slot.load(std::memory_order_relaxed);
+    const unsigned shift = static_cast<unsigned>((index & 1) * 4);
+    if (((old >> shift) & 15u) == static_cast<unsigned>(level))
+      return false;
+    const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+    slot.store(static_cast<std::uint8_t>((old & ~mask) |
+                                         ((static_cast<std::uint8_t>(level) & 15u)
+                                          << shift)),
+               std::memory_order_relaxed);
+  } else {
+    if ((*values)[index] == level)
+      return false;
+    values->writeFast(index, static_cast<std::uint8_t>(level));
+    if (insertedSection)
+      sectionCache_[sectionL1Slot(key)].mixedBytes = values->mixedBytes();
+    else
+      entry.mixedBytes = values->mixedBytes();
+  }
   markSectionDirty(key);
   return true;
 }
@@ -561,14 +696,37 @@ void BlockLightPropagator::propagateIncrease(const IncreaseTask &task) {
   // its old level into a neighbor after the source has already gone dark.
   if (fromLevel != targetLevel)
     return;
-  const auto &fromQueued =
-      task.fromEmpty ? emptyLightProperties() : stateAt(task.position);
-  for (int direction = 0; direction < 6; ++direction) {
-    if ((task.directions & (1u << direction)) == 0)
-      continue;
+  const std::uint64_t fromChunkKey = chunkKey(fromSec.x, fromSec.z);
+  const bool fromPadding =
+      fromSec.y == owner.minBlockSectionY - 1 ||
+      fromSec.y == owner.minBlockSectionY + owner.blockSectionCount;
+  const auto *fromDirect =
+      fromPadding ? nullptr
+                  : owner.lookupDirectSectionCache(fromChunkKey, fromSec.y);
+  std::uint8_t fromShape = 0;
+  if (!task.fromEmpty) {
+    const std::size_t fromCell =
+        lightIndex(task.position.x, task.position.y, task.position.z);
+    const CompactOptical fOpt =
+        fromDirect ? owner.compactInEntry(*fromDirect, fromCell, incomplete)
+                   : (fromPadding ? kEmptyCompact : kUnsupportedCompact);
+    if ((fOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+      incomplete = true;
+    fromShape = static_cast<std::uint8_t>(fOpt.shape & 0x7Fu);
+  }
+  const int fromLevelMinus1 = fromLevel - 1;
+  const bool activeMatchesFrom =
+      activeIncreaseSection && *activeIncreaseSection == fromSec;
+  std::uint8_t dirs = task.directions;
+  while (dirs != 0) {
+    const int direction = std::countr_zero(dirs);
+    dirs &= static_cast<std::uint8_t>(dirs - 1);
     const LightPos to = offset(task.position, direction);
+    const bool sameSection = ((to.x >> 4) == fromSec.x) &
+                             ((to.y >> 4) == fromSec.y) &
+                             ((to.z >> 4) == fromSec.z);
     const SectionCacheEntry &toEntry =
-        lookupNeighborSection(*fromEntry, fromSec, to);
+        sameSection ? *fromEntry : lookupSection(to);
     if (!toEntry.snapshot) {
       if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z) {
         // 目标区块还没算过（“未计算”）：把它记进收件箱，等它计算时再应用，
@@ -584,22 +742,51 @@ void BlockLightPropagator::propagateIncrease(const IncreaseTask &task) {
       continue;
     }
     const int toLevel = storedLevelInEntry(toEntry, to);
-    if (fromLevel - 1 <= toLevel)
+    if (fromLevelMinus1 <= toLevel)
       continue;
-    const auto &toState = stateAt(to);
-    const int newLevel = fromLevel - lightOpacity(toState);
+    const std::size_t toCell = lightIndex(to.x, to.y, to.z);
+    CompactOptical toOpt;
+    if (sameSection) {
+      toOpt = fromDirect ? owner.compactInEntry(*fromDirect, toCell, incomplete)
+                         : (fromPadding ? kEmptyCompact : kUnsupportedCompact);
+    } else {
+      const int toSecY = to.y >> 4;
+      const bool toPadding =
+          toSecY == owner.minBlockSectionY - 1 ||
+          toSecY == owner.minBlockSectionY + owner.blockSectionCount;
+      if (toPadding) {
+        toOpt = kEmptyCompact;
+      } else {
+        const auto *toDirect = owner.lookupDirectSectionCache(
+            chunkKey(to.x >> 4, to.z >> 4), toSecY);
+        toOpt = toDirect ? owner.compactInEntry(*toDirect, toCell, incomplete)
+                         : kUnsupportedCompact;
+      }
+    }
+    if ((toOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+      incomplete = true;
+    const int newLevel = fromLevel - static_cast<int>(toOpt.opacity);
     if (newLevel <= toLevel)
       continue;
-    if (faceShapesOcclude(fromQueued, toState, direction))
+    const std::uint8_t toShape =
+        static_cast<std::uint8_t>(toOpt.shape & 0x7Fu);
+    if (compactFaceOccludes(fromShape, toShape, direction))
       continue;
     bool insertedSection = false;
     setStoredLevelInEntry(toEntry, to, newLevel, insertedSection);
     if (insertedSection)
       fromEntry = &lookupSection(task.position);
     if (newLevel > 1) {
-      enqueueIncrease(to, static_cast<std::uint8_t>(newLevel),
-                      static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1))),
-                      emptyShape(toState), false);
+      const std::uint8_t outDirs =
+          static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1)));
+      const bool toEmpty = (toOpt.shape & 0x80u) != 0u;
+      if (sameSection && activeMatchesFrom) {
+        currentIncreaseQueue.push(IncreaseTask{
+            to, static_cast<std::uint8_t>(newLevel), outDirs, toEmpty, false});
+      } else {
+        enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
+                        toEmpty, false);
+      }
     }
   }
 }

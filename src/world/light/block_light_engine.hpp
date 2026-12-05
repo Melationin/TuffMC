@@ -96,6 +96,7 @@ private:
     std::uint64_t epoch = 0;
     const LightSectionSnapshot *snapshot = nullptr;
     LightValues *values = nullptr;
+    mutable std::atomic<std::uint8_t> *mixedBytes = nullptr;
   };
 
   static std::size_t sectionL1Slot(SectionPos3 s) {

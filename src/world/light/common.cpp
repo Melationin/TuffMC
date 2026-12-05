@@ -2,6 +2,7 @@
 
 #include "tuff/world/chunk/chunk_section.hpp"
 
+#include <bit>
 #include <limits>
 #include <shared_mutex>
 #include <utility>
@@ -141,6 +142,24 @@ void LightValues::fillInheritedMixed(
   }
 }
 
+void LightValues::fillFromLitHeights(int baseY,
+                                     const std::array<int, 256> &litFrom) {
+  layer_ = LightLayerSnapshot::mixedEmpty();
+  auto *bytes = layer_.shared()->bytes;
+  for (int y = 0; y < 16; ++y) {
+    const int worldY = baseY + y;
+    const std::size_t planeOffset = static_cast<std::size_t>(y) << 7;
+    for (int byte = 0; byte < 128; ++byte) {
+      const int col = byte << 1;
+      const std::uint8_t lo = worldY >= litFrom[static_cast<std::size_t>(col)] ? 15u : 0u;
+      const std::uint8_t hi =
+          worldY >= litFrom[static_cast<std::size_t>(col + 1)] ? 240u : 0u;
+      bytes[planeOffset + static_cast<std::size_t>(byte)].store(
+          static_cast<std::uint8_t>(lo | hi), std::memory_order_relaxed);
+    }
+  }
+}
+
 std::optional<std::uint8_t> LightValues::uniformValue() const {
   if (layer_.isMissing())
     return std::nullopt;
@@ -225,17 +244,26 @@ LightEngineHost::lookupDirectSectionCache(std::uint64_t key,
   const int index = sectionY - minBlockSectionY;
   if (index < 0 || index >= blockSectionCount)
     return nullptr;
+  if (!directCache_) {
+    ownedDirectCache_ = std::make_unique<DirectSectionCache>();
+    directCache_ = ownedDirectCache_.get();
+  }
   const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
   const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
-  const std::size_t slot = ((static_cast<std::size_t>(chunkX) & 3u) << 7) |
-                           ((static_cast<std::size_t>(chunkZ) & 3u) << 5) |
+  const std::size_t slot = ((static_cast<std::size_t>(chunkX) & 7u) << 8) |
+                           ((static_cast<std::size_t>(chunkZ) & 7u) << 5) |
                            (static_cast<std::size_t>(sectionY) & 31u);
-  DirectSectionCacheEntry &entry = directSectionCache_[slot];
-  if (entry.valid && entry.key == key && entry.sectionY == sectionY)
+  DirectSectionCacheEntry &entry = directCache_->entries[slot];
+  const std::uint32_t cacheGen = directCache_->gen;
+  if (entry.gen == cacheGen && entry.key == key && entry.sectionY == sectionY)
     return entry.present ? &entry : nullptr;
+  if (entry.gen != cacheGen) {
+    entry.gen = cacheGen;
+    directCache_->touchedSlots.push_back(static_cast<std::uint16_t>(slot));
+  }
+  entry.fastPropsBuilt = false;
   entry.key = key;
   entry.sectionY = sectionY;
-  entry.valid = true;
   const auto metaIt = directChunks.find(key);
   if (metaIt == directChunks.end()) {
     entry.present = false;
@@ -269,6 +297,59 @@ LightEngineHost::directSectionView(std::uint64_t key, int sectionY) const {
   if (!entry)
     return std::nullopt;
   return entry->view;
+}
+
+const LightSectionView *
+LightEngineHost::directSectionViewPtr(std::uint64_t key, int sectionY) const {
+  const auto *entry = lookupDirectSectionCache(key, sectionY);
+  return entry ? &entry->view : nullptr;
+}
+
+const BlockLightProperties &
+LightEngineHost::propertiesInView(const LightSectionView &view, int x, int y,
+                                  int z, bool &incomplete) const {
+  const BlockState::Id state = view.atomicStateAt(lightIndex(x, y, z));
+  const auto &props = propertiesForState(state);
+  if (!props.supported)
+    incomplete = true;
+  return props;
+}
+
+void LightEngineHost::buildFastProps(
+    const DirectSectionCacheEntry &constEntry) const {
+  auto &entry = const_cast<DirectSectionCacheEntry &>(constEntry);
+  const LightSectionView &v = entry.view;
+  if (v.bits == 0) {
+    entry.singleOpt = makeCompactOptical(propertiesForState(v.single));
+    entry.byteCells = nullptr;
+    entry.palOffset = 0;
+    entry.palCount = 0;
+    entry.kind = 1;
+    entry.fastPropsBuilt = true;
+    return;
+  }
+  auto &arena = directCache_->palArena;
+  entry.palOffset = static_cast<std::uint32_t>(arena.size());
+  const std::size_t n = std::min<std::size_t>(v.palette.size(), 65535);
+  entry.palCount = static_cast<std::uint16_t>(n);
+  if (arena.size() + n > arena.capacity())
+    arena.reserve((arena.size() + n) * 2);
+  for (std::size_t pi = 0; pi < n; ++pi) {
+    const BlockState::Id sid =
+        std::atomic_ref<const BlockState::Id>(v.palette.data()[pi])
+            .load(std::memory_order_acquire);
+    arena.push_back(makeCompactOptical(propertiesForState(sid)));
+  }
+  if (v.bits == 8 && std::endian::native == std::endian::little &&
+      v.packedWords.size() >= 512) {
+    entry.byteCells =
+        reinterpret_cast<const std::uint8_t *>(v.packedWords.data());
+    entry.kind = 2;
+  } else {
+    entry.byteCells = nullptr;
+    entry.kind = 3;
+  }
+  entry.fastPropsBuilt = true;
 }
 
 std::optional<bool>

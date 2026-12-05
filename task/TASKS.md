@@ -908,3 +908,24 @@
   - `tuff_core` 头文件防火墙校验零违规；`cmake --build build -j12` 全部 **601 / 601** 目标 0 错误。
   - `ctest --test-dir build --output-on-failure -j12`：**169 / 169 全部通过**（`22.04 s`，新增 `batch6_session_sync`、`batch6_progression_live`、`batch6_world_gameplay`、`batch6_cmds_loot_worldgen` 4 套回归测试）。
 - **明确没做**：未运行真实 26.1 Java 客户端/服务端在线联机差分；聊天密码学签名链验签、客户端皮肤签名校验与实时 Mojang 会话服务器联调仍以源码对照与本地 C++ 回归为准，不声称与原版服务端完全等价。
+
+---
+
+### 2026-12-05 — 光照引擎位等价性能优化（`495.9 -> 954.1 lit chunks/s`，169/169 CTest）
+
+- **改动文件（`include/tuff/world/light/snapshot.hpp`, `src/world/light/{common,sky_light_engine,block_light_engine,service_impl,service}.{hpp,cpp}`）**：
+  - `executeSkyLayer` / `executeBlockLayer` 改为批量 chunk seeding 后统一 `seedIncoming`，并在前置以位图完成 `syncStorageEligibility(&seedSet)`，避免先分配并填充全 15 空气区段随后又丢弃。
+  - 剪枝冗余 `seedIncoming` 检查（全 15 本区段、`nu - 1 <= ou`、`level - 1 <= toLevel`、无降光挂起时 `level - ownOpacity <= toLevel`）并自 `topSeedY` 起提前终止 `seedColumnFast`，队列操作量下降 **60.7%**。
+  - 以持久 2048 槽 `DirectSectionCache`、`palFastKind`/`CompactOptical`、BFS 源区段提升缓存与内部 `mixedBytes` `writeCellUnchecked` 快路径、epoch 标记的 `batchMetaCache_` 替代每体素 `shared_ptr<LightSectionView>` 拷贝与哈希查找。
+- **基准与正确性结果（WSL Release + jemalloc）**：
+  - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install`（1,024 FULL 区块，对比 `494f020`）：
+    - `lit_cps`：`495.94 -> 954.13 lit chunks/s`（**+92.4%**，3 次中位数 `889.61 lit chunks/s`）；
+    - `light_flush_ms`：`1,019.8 ms -> 14.7 ms`（**-98.6%**，光照几乎完全隐藏在并行生成之后）；
+    - `total_lit_wall_ms`：`2,064.8 ms -> 1,073.2 ms`（**-48.0%**）；
+    - `sky_cpu_ms`：`1,770.6 ms -> 652.3 ms`（**-63.2%**）；
+    - `light_queue`：`29,356,323 -> 11,526,028`（**-60.7%**）；
+    - 峰值 RSS：`536.9 MB -> 275.3 MB`（**-48.7%**）；
+    - 校验：`light_correct=1024/1024`、`light_incomplete_interior=0`、`light_incomplete_border=0`、`install_mismatch=0/6144`；单线程 `--threads 1` 全 24,576 区段逐行 `diff -u` 零差异（`light_sum=1069281905` 位等价）。
+  - `tuff_block_light_benchmark`：`mean_pair_ms` `0.0962 ms -> 0.0788 ms`（**-18.1%**）。
+  - `cmake --build build -j12` 全部 580 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**169 / 169 全部通过**（`21.21 s`）。
+- **明确没做**：未运行真实 26.1 JVM 服务端整图同种子光照差分测试。

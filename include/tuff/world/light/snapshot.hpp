@@ -160,6 +160,16 @@ public:
     return packed_->bytes[index].load(std::memory_order_relaxed);
   }
   void writeCell(std::size_t index, std::uint8_t value) const;
+  void writeCellUnchecked(std::size_t index, std::uint8_t value) const noexcept {
+    const std::size_t byte = index >> 1;
+    const unsigned shift = static_cast<unsigned>((index & 1) * 4);
+    auto &slot = packed_->bytes[byte];
+    const std::uint8_t old = slot.load(std::memory_order_relaxed);
+    const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+    slot.store(
+        static_cast<std::uint8_t>((old & ~mask) | ((value & 15u) << shift)),
+        std::memory_order_relaxed);
+  }
   void writePackedByte(std::size_t byte, std::uint8_t value) const;
   void readPacked(std::array<std::uint8_t, kLightLayerBytes> &out) const;
   const LightLayerSnapshot::PackedPagePtr &shared() const { return packed_; }

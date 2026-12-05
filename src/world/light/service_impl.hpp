@@ -125,7 +125,14 @@ private:
     bool empty = true;
     std::uint16_t unknown = 0;
   };
+  struct CachedChunkMeta {
+    std::uint64_t epoch = 0;
+    std::vector<SectionMetaSummary> sections;
+  };
+  SectionMetaSummary sectionMetaSummary(const LightSectionView &view) const;
   SectionMetaSummary sectionMetaSummary(std::uint64_t key, int sectionY) const;
+  void fillChunkMetaCache(std::uint64_t key,
+                          std::vector<SectionMetaSummary> &out) const;
   SectionMetaSummary cachedSectionMetaSummary(std::uint64_t key,
                                               int sectionY) const;
   const std::shared_ptr<LightChunkSnapshot> &
@@ -289,9 +296,11 @@ private:
       protocolBaseSky;
   light_internal::BlockPropagatorScratch blockScratch;
   light_internal::SkyPropagatorScratch skyScratch;
-  mutable light_internal::FlatMap<std::uint64_t, std::vector<SectionMetaSummary>,
+  light_internal::DirectSectionCache directSectionCache_;
+  mutable light_internal::FlatMap<std::uint64_t, CachedChunkMeta,
                                   light_internal::UInt64Hash>
       batchMetaCache_;
+  std::uint64_t batchMetaEpoch_ = 1;
   std::uint64_t nextBlockLayerRevision = 0;
   std::uint64_t nextSkyLayerRevision = 0;
   std::function<void(std::shared_ptr<const LightChunkSnapshot>)> publishCallback;

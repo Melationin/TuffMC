@@ -32,6 +32,8 @@ struct SkyPropagatorScratch {
 
     std::vector<std::unique_ptr<LightValues>> sections;
     mutable std::vector<int> inherited;
+    std::uint64_t eligibleMask = 0;
+    bool hasEligibleMask = false;
   };
 
   FlatSet<LightPos, LightPosHash> checks;
@@ -45,6 +47,7 @@ struct SkyPropagatorScratch {
   FlatMap<std::uint64_t, std::uint64_t, UInt64Hash> dirtySectionMasks;
   FlatSet<SectionPos3, SectionPos3Hash> dirtySectionsOverflow;
   FlatSet<SectionPos3, SectionPos3Hash> storedEligible;
+  FlatMap<std::uint64_t, std::uint64_t, UInt64Hash> nonEmptyMasks;
   std::vector<std::unique_ptr<WorkingLayers>> freeWorkingLayers;
   std::vector<std::unique_ptr<LightValues>> freeLightValues;
 
@@ -54,6 +57,8 @@ struct SkyPropagatorScratch {
       freeWorkingLayers.pop_back();
       wl->sections.resize(count);
       wl->inherited.assign(count, kUnknownInheritedSection);
+      wl->eligibleMask = 0;
+      wl->hasEligibleMask = false;
       return wl;
     }
     return std::make_unique<WorkingLayers>(count);
@@ -99,6 +104,7 @@ struct SkyPropagatorScratch {
     dirtySectionMasks.clear();
     dirtySectionsOverflow.clear();
     storedEligible.clear();
+    nonEmptyMasks.clear();
   }
   bool anyQueueNeedsCompact() const noexcept {
     return checkQueue.needsCompact() || decreaseQueue.needsCompact() ||
@@ -144,7 +150,8 @@ public:
   void applyDeferred(LightPos position, std::uint8_t level);
   void clearIncomingFrom(std::uint64_t removedKey);
   // 依据 3x3x3 方块区块段非空状态重新计算受影响区块各段的存储资格：新获得资格的段按继承值实例化，失去资格的段释放并回退为 `Missing`。
-  void syncStorageEligibility();
+  void syncStorageEligibility(
+      const FlatSet<std::uint64_t, UInt64Hash> *skipAllocateChunks = nullptr);
   bool hasPendingWork() const {
     return !checkQueue.empty() || !increaseQueue.empty() ||
            !decreaseQueue.empty() || !currentIncreaseQueue.empty() ||
@@ -181,6 +188,7 @@ private:
     const LightSectionSnapshot *snapshot = nullptr;
     WorkingLayers *layers = nullptr;
     LightValues *values = nullptr;
+    mutable std::atomic<std::uint8_t> *mixedBytes = nullptr;
   };
 
   static int HeightmapColumnKey(int x, int z) { return x + z * 16; }
@@ -202,9 +210,11 @@ private:
   // 当某区块新增或移除工作段时，作废该区块所有段的 `inherited[]` 缓存。
   void invalidateInheritedBases(std::uint64_t chunkKeyValue) const;
   LightValues *insertWorkingLayer(std::uint64_t chunkKeyValue, int sectionY,
-                                  LightValues values);
+                                  LightValues values,
+                                  bool invalidateInherited = true);
   void dropWorkingLayer(std::uint64_t chunkKeyValue, int sectionY);
   void dropAllWorkingLayers(std::uint64_t chunkKeyValue);
+  std::uint64_t chunkBlockNonEmptyMask(std::uint64_t chunkKeyValue) const;
   // 查找并缓存 `sectionY` 上方最近一个非缺失已存储段的 Y 编号（无则返回 `kNoInheritedSection`）。
   int inheritedBase(WorkingLayers &layers, const LightChunkSnapshot *chunk,
                     int sectionY) const;
@@ -246,9 +256,18 @@ private:
   void clearLines(WorkingChunk &chunk);
   int sourceFor(int blockX, int blockZ);
   void seedColumn(int chunkX, int chunkZ, int x, int z, int source);
+  void seedColumnFast(int chunkX, int chunkZ, int x, int z, int source,
+                      int north, int south, int west, int east,
+                      bool hasNorthChunk, bool hasSouthChunk,
+                      bool hasWestChunk, bool hasEastChunk);
+  const SkyColumnSources *chunkSourcesOrNull(int chunkX, int chunkZ);
   bool isSource(LightPos position);
   void checkNode(LightPos position);
   void propagateIncrease(const IncreaseTask &task);
+  void propagateIncreaseBoundary(
+      const IncreaseTask &task, const SectionCacheEntry *&fromEntry,
+      const LightEngineHost::DirectSectionCacheEntry *fromDirect,
+      bool isPadding);
   void propagateDecrease(const DecreaseTask &task);
   // 若当前节点位于段底边缘且处于水平边界，则统计其正下方连续不具存储资格的空段数量，用于跨空段快速垂直投射。
   int countEmptySectionsBelowIfAtBorder(LightPos position) const;
@@ -283,6 +302,7 @@ private:
   FlatMap<std::uint64_t, std::uint64_t, UInt64Hash> &dirtySectionMasks;
   FlatSet<SectionPos3, SectionPos3Hash> &dirtySectionsOverflow;
   FlatSet<SectionPos3, SectionPos3Hash> &storedEligible;
+  FlatMap<std::uint64_t, std::uint64_t, UInt64Hash> &nonEmptyMasks;
   std::uint64_t lastDirtyKey_ = 0;
   std::uint64_t lastDirtyEpoch_ = 0;
   std::uint64_t *lastDirtyMask_ = nullptr;

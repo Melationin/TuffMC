@@ -457,8 +457,22 @@ public:
   void fill(std::uint8_t value);
   // 用从上方继承来的 256 列底面光照一次性平铺填充整个 16x16x16 混合区块段，避免逐格位操作开销。
   void fillInheritedMixed(const std::array<std::uint8_t, 256> &cols);
+  void fillFromLitHeights(int baseY, const std::array<int, 256> &litFrom);
   // 检测当前层是否全段相同（若是混合页则扫描确认是否已退化为均一值，以便提交时折叠回 `Uniform` 省内存）。
   std::optional<std::uint8_t> uniformValue() const;
+  bool isUniformFast() const noexcept { return layer_.isUniform(); }
+  std::uint8_t uniformValueFast() const noexcept {
+    return layer_.uniformValue();
+  }
+  bool isMixedFast() const noexcept { return layer_.isMixed(); }
+  std::atomic<std::uint8_t> *mixedBytes() const noexcept {
+    return layer_.isMixed() ? layer_.shared()->bytes : nullptr;
+  }
+  void writeFast(std::size_t index, std::uint8_t value) noexcept {
+    if (!layer_.isMixed())
+      ensureMixed();
+    layer_.writeCellUnchecked(index, value);
+  }
   const LightLayerRef &ref() const { return layer_; }
   const LightLayerSnapshot::PackedPagePtr &shared() const {
     return layer_.shared();
@@ -476,17 +490,94 @@ private:
     return static_cast<std::uint8_t>((packed >> ((index & 1) * 4)) & 15);
   }
   void write(std::size_t index, std::uint8_t value) {
-    if (!layer_.isMixed())
-      ensureMixed();
-    layer_.writeCell(index, value);
+    writeFast(index, value);
   }
   void ensureMixed();
 
   LightLayerRef layer_;
 };
 
+struct CompactOptical {
+  std::uint8_t opacity = 1; // 1..15 if supported, 16 if !supported
+  // bit 7 (0x80): emptyShape; bits 0..6: occlusionShapeId (0..53), or 0x7F if !supported
+  std::uint8_t shape = 0x80u;
+};
+
+inline constexpr CompactOptical kEmptyCompact{1u, 0x80u};
+inline constexpr CompactOptical kUnsupportedCompact{16u, 0xFFu};
+
+inline CompactOptical
+makeCompactOptical(const BlockLightProperties &p) noexcept {
+  if (!p.supported)
+    return kUnsupportedCompact;
+  const std::uint8_t op = p.dampening > 1 ? p.dampening : 1u;
+  const std::uint8_t sh =
+      p.occlusionShapeId < detail::kLightOcclusionShapeTableSize
+          ? p.occlusionShapeId
+          : 0u;
+  const std::uint8_t emp =
+      (!p.canOcclude || !p.useShapeForLightOcclusion) ? 0x80u : 0u;
+  return CompactOptical{op, static_cast<std::uint8_t>(sh | emp)};
+}
+
+inline bool compactFaceOccludes(std::uint8_t fromShape, std::uint8_t toShape,
+                                int dir) noexcept {
+  if ((fromShape | toShape) == 0u) [[likely]]
+    return false;
+  if (fromShape == 0x7Fu || toShape == 0x7Fu) [[unlikely]]
+    return true;
+  return (detail::kLightFaceOcclusionTable[fromShape][toShape] &
+          (1u << dir)) != 0u;
+}
+
 // 工作线程自持的只读上下文宿主，暴露给独立的方块光与天空光传播器使用（除队列计数遥测与本地 L1 几何缓存外均为只读）。
-// 存在原因：统一屏蔽“生成期 `BaseChunk` 句柄”与“`DirectWorldGeometrySource` 实时区块”两种数据源差异，并用 64 槽 L1 缓存加速高频坐标的光学属性查询。
+// 存在原因：统一屏蔽“生成期 `BaseChunk` 句柄”与“`DirectWorldGeometrySource` 实时区块”两种数据源差异，并用 L1 缓存加速高频坐标的光学属性查询。
+struct DirectSectionCache {
+  struct Entry {
+    std::uint64_t key = 0;
+    int sectionY = 0;
+    std::uint32_t gen = 0;
+    bool present = false;
+    bool fastPropsBuilt = false;
+    std::uint8_t kind = 0; // 1: single, 2: bits==8 direct, 3: general packed
+    std::uint16_t palCount = 0;
+    std::uint32_t palOffset = 0;
+    CompactOptical singleOpt = kEmptyCompact;
+    const std::uint8_t *byteCells = nullptr;
+    LightSectionView view{};
+  };
+
+  static constexpr std::size_t kSlots = 2048;
+  std::array<Entry, kSlots> entries{};
+  std::vector<std::uint16_t> touchedSlots;
+  std::vector<CompactOptical> palArena;
+  std::uint32_t gen = 1;
+
+  void beginBatch() {
+    palArena.clear();
+    if (palArena.capacity() < 8192)
+      palArena.reserve(8192);
+    ++gen;
+    if (gen == 0) {
+      for (auto &e : entries) {
+        e.gen = 0;
+        e.fastPropsBuilt = false;
+        e.view = LightSectionView{};
+      }
+      touchedSlots.clear();
+      gen = 1;
+    }
+  }
+
+  void endBatch() {
+    for (std::uint16_t idx : touchedSlots) {
+      entries[idx].fastPropsBuilt = false;
+      entries[idx].view = LightSectionView{};
+    }
+    touchedSlots.clear();
+  }
+};
+
 struct LightEngineHost {
   LightEngineHost(
       int minSection, int sectionCount, const LightOpticalTable &table,
@@ -496,12 +587,14 @@ struct LightEngineHost {
                     UInt64Hash> &readyBlock,
       const FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
                     UInt64Hash> &readySky,
-      std::uint64_t &queueEntries, std::uint64_t &unloadedSkips)
+      std::uint64_t &queueEntries, std::uint64_t &unloadedSkips,
+      DirectSectionCache *sharedDirectCache = nullptr)
       : minBlockSectionY(minSection), blockSectionCount(sectionCount),
         opticalTable(table), directChunks(directMeta),
         directWorld(directSource), lastReadyBlock(readyBlock),
         lastReadySky(readySky), lightQueueEntries(queueEntries),
-        unloadedNeighborSkips(unloadedSkips) {}
+        unloadedNeighborSkips(unloadedSkips),
+        directCache_(sharedDirectCache) {}
 
   int minBlockSectionY = 0;
   int blockSectionCount = 0;
@@ -556,29 +649,61 @@ struct LightEngineHost {
   const BlockLightProperties &propertiesForState(BlockState::Id state) const {
     return opticalClass(opticalTable.classForState(state)).properties;
   }
-  struct DirectSectionCacheEntry {
-    std::uint64_t key = 0;
-    int sectionY = 0;
-    bool present = false;
-    bool valid = false;
-    LightSectionView view{};
-  };
+  using DirectSectionCacheEntry = DirectSectionCache::Entry;
   const DirectSectionCacheEntry *
   lookupDirectSectionCache(std::uint64_t key, int sectionY) const;
   bool hasChunkGeometry(std::uint64_t key) const;
   std::optional<LightSectionView> directSectionView(std::uint64_t key,
                                                     int sectionY) const;
+  const LightSectionView *directSectionViewPtr(std::uint64_t key,
+                                               int sectionY) const;
   std::optional<bool> sectionNonEmpty(std::uint64_t key, int sectionY) const;
   // 查询世界坐标处的方块光学属性；若遇到未受支持方块，将 `incomplete` 置为 true 以阻止本轮标记为 `protocolReady`。
   const BlockLightProperties &blockPropertiesAt(int x, int y, int z,
                                                 bool &incomplete) const;
   const BlockLightProperties *sectionPropertiesAt(std::uint64_t key, int x,
                                                    int y, int z) const;
+  const BlockLightProperties &propertiesInView(const LightSectionView &view,
+                                               int x, int y, int z,
+                                               bool &incomplete) const;
+  void buildFastProps(const DirectSectionCacheEntry &entry) const;
+  CompactOptical compactInEntry(const DirectSectionCacheEntry &entry,
+                                std::size_t cell, bool &incomplete) const {
+    if (!entry.fastPropsBuilt) [[unlikely]]
+      buildFastProps(entry);
+    if (entry.kind == 1) {
+      if ((entry.singleOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+        incomplete = true;
+      return entry.singleOpt;
+    }
+    const std::uint16_t pIdx =
+        entry.kind == 2
+            ? static_cast<std::uint16_t>(
+                  std::atomic_ref<const std::uint8_t>(entry.byteCells[cell])
+                      .load(std::memory_order_relaxed))
+            : entry.view.atomicPaletteIndexAt(cell);
+    CompactOptical opt;
+    if (pIdx < entry.palCount) [[likely]] {
+      opt = directCache_->palArena[entry.palOffset + pIdx];
+    } else {
+      opt = makeCompactOptical(
+          propertiesForState(entry.view.atomicStateAt(cell)));
+    }
+    if ((opt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+      incomplete = true;
+    return opt;
+  }
+  const CompactOptical *fastPalData(const DirectSectionCacheEntry &entry) const {
+    return entry.kind >= 2
+               ? directCache_->palArena.data() + entry.palOffset
+               : nullptr;
+  }
   const std::shared_ptr<LightChunkSnapshot> &storedLayerSnapshot(
       LightLayer layer, std::uint64_t key) const;
 
 private:
-  mutable std::array<DirectSectionCacheEntry, 512> directSectionCache_{};
+  mutable DirectSectionCache *directCache_ = nullptr;
+  mutable std::unique_ptr<DirectSectionCache> ownedDirectCache_;
 };
 
 } // namespace tuff::light_internal

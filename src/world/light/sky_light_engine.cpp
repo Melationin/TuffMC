@@ -52,7 +52,8 @@ SkyLightPropagator::SkyLightPropagator(
       layersByChunk(scratchBuffers.layersByChunk),
       dirtySectionMasks(scratchBuffers.dirtySectionMasks),
       dirtySectionsOverflow(scratchBuffers.dirtySectionsOverflow),
-      storedEligible(scratchBuffers.storedEligible) {
+      storedEligible(scratchBuffers.storedEligible),
+      nonEmptyMasks(scratchBuffers.nonEmptyMasks) {
   scratchBuffers.clear();
 }
 
@@ -76,44 +77,87 @@ void SkyLightPropagator::seedChunk(std::uint64_t key) {
   // Lowest y that still receives full sky light for each column. A column
   // without any obstruction is lit through the bottom padding as well.
   std::array<int, 256> litFrom{};
-  for (int z = 0; z < 16; ++z)
-    for (int x = 0; x < 16; ++x) {
-      const int source = sources[HeightmapColumnKey(x, z)];
-      litFrom[HeightmapColumnKey(x, z)] =
-          source == sentinel ? lightBottom : source;
-    }
+  for (int column = 0; column < 256; ++column) {
+    const int source = sources[static_cast<std::size_t>(column)];
+    litFrom[static_cast<std::size_t>(column)] =
+        source == sentinel ? lightBottom : source;
+  }
+  bool insertedAny = false;
   for (int sectionY = owner.minBlockSectionY - 1;
        sectionY <= owner.minBlockSectionY + owner.blockSectionCount;
        ++sectionY) {
-    LightValues *layer = bulkValues(key, sectionY);
-    if (!layer)
+    if (storageReady && !eligibleHere(chunkX, sectionY, chunkZ))
+      continue;
+    if (!chunk->snapshot->section(sectionY))
       continue;
     const int baseY = sectionY * 16;
     int minFirst = std::numeric_limits<int>::max();
     int maxFirst = std::numeric_limits<int>::min();
     for (int column = 0; column < 256; ++column) {
-      const int first = litFrom[column] - baseY;
+      const int first = litFrom[static_cast<std::size_t>(column)] - baseY;
       minFirst = std::min(minFirst, first);
       maxFirst = std::max(maxFirst, first);
     }
-    if (maxFirst <= 0) {
-      layer->fill(15);
-    } else if (minFirst >= 16) {
-      layer->fill(0);
+    LightValues *layer = workingLayer(key, sectionY);
+    if (!layer) {
+      LightValues fresh;
+      if (maxFirst <= 0) {
+        fresh.fill(15);
+      } else if (minFirst >= 16) {
+        fresh.fill(0);
+      } else {
+        fresh.fillFromLitHeights(baseY, litFrom);
+      }
+      layer = insertWorkingLayer(key, sectionY, std::move(fresh), false);
+      if (!layer)
+        continue;
+      insertedAny = true;
     } else {
-      for (int index = 0; index < kLightVolume; ++index) {
-        const int x = index & 15;
-        const int z = (index >> 4) & 15;
-        const int y = (index >> 8) & 15;
-        (*layer)[static_cast<std::size_t>(index)] =
-            baseY + y >= litFrom[HeightmapColumnKey(x, z)] ? 15 : 0;
+      if (maxFirst <= 0) {
+        layer->fill(15);
+      } else if (minFirst >= 16) {
+        layer->fill(0);
+      } else {
+        layer->fillFromLitHeights(baseY, litFrom);
       }
     }
     markSectionDirty({chunkX, sectionY, chunkZ});
   }
-  for (int z = 0; z < 16; ++z)
-    for (int x = 0; x < 16; ++x)
-      seedColumn(chunkX, chunkZ, x, z, sources[HeightmapColumnKey(x, z)]);
+  if (insertedAny) {
+    invalidateInheritedBases(key);
+    ++sectionCacheGen_;
+  }
+  const SkyColumnSources *northChunk = chunkSourcesOrNull(chunkX, chunkZ - 1);
+  const SkyColumnSources *southChunk = chunkSourcesOrNull(chunkX, chunkZ + 1);
+  const SkyColumnSources *westChunk = chunkSourcesOrNull(chunkX - 1, chunkZ);
+  const SkyColumnSources *eastChunk = chunkSourcesOrNull(chunkX + 1, chunkZ);
+  const bool hasNorth = northChunk != nullptr;
+  const bool hasSouth = southChunk != nullptr;
+  const bool hasWest = westChunk != nullptr;
+  const bool hasEast = eastChunk != nullptr;
+  for (int z = 0; z < 16; ++z) {
+    for (int x = 0; x < 16; ++x) {
+      const int north =
+          z > 0 ? sources[HeightmapColumnKey(x, z - 1)]
+                : (northChunk ? (*northChunk)[HeightmapColumnKey(x, 15)]
+                              : sentinel);
+      const int south =
+          z < 15 ? sources[HeightmapColumnKey(x, z + 1)]
+                 : (southChunk ? (*southChunk)[HeightmapColumnKey(x, 0)]
+                               : sentinel);
+      const int west =
+          x > 0 ? sources[HeightmapColumnKey(x - 1, z)]
+                : (westChunk ? (*westChunk)[HeightmapColumnKey(15, z)]
+                             : sentinel);
+      const int east =
+          x < 15 ? sources[HeightmapColumnKey(x + 1, z)]
+                 : (eastChunk ? (*eastChunk)[HeightmapColumnKey(0, z)]
+                              : sentinel);
+      seedColumnFast(chunkX, chunkZ, x, z, sources[HeightmapColumnKey(x, z)],
+                     north, south, west, east, hasNorth, hasSouth, hasWest,
+                     hasEast);
+    }
+  }
 }
 
 void SkyLightPropagator::initPersistedSources(std::uint64_t key) {
@@ -127,6 +171,13 @@ void SkyLightPropagator::seedIncoming(std::uint64_t key,
     return;
   const int minLightY = owner.minBlockSectionY - 1;
   const int maxLightY = owner.minBlockSectionY + owner.blockSectionCount;
+  const bool noPendingDecreases = checkQueue.empty() && decreaseQueue.empty();
+  WorkingLayers *ownLayersPtr = nullptr;
+  auto getOwnLayers = [&]() -> WorkingLayers & {
+    if (!ownLayersPtr)
+      ownLayersPtr = &workingLayers(key);
+    return *ownLayersPtr;
+  };
   for (int direction = 2; direction < 6; ++direction) {
     if ((directionMask & (1u << direction)) == 0)
       continue;
@@ -142,31 +193,97 @@ void SkyLightPropagator::seedIncoming(std::uint64_t key,
     const int nMinZ = nChunkZ * 16;
     const int faceDir = direction ^ 1;
     const std::uint8_t outMask = static_cast<std::uint8_t>(1u << faceDir);
+    WorkingLayers *nLayersPtr = nullptr;
+    auto getNLayers = [&]() -> WorkingLayers & {
+      if (!nLayersPtr)
+        nLayersPtr = &workingLayers(neighborKey);
+      return *nLayersPtr;
+    };
     for (int sectionY = minLightY; sectionY <= maxLightY; ++sectionY) {
       const LightSectionSnapshot *sec = neighbor->section(sectionY);
       if (!sec)
         continue;
+      const LightSectionSnapshot *ownSec = chunk->section(sectionY);
+      if (!ownSec)
+        continue;
+      if (storageReady && !eligibleHere(chunk->chunkX, sectionY, chunk->chunkZ))
+        continue;
+
       const LightValues *wl = workingLayer(neighborKey, sectionY);
       const auto &layer =
           sec->layers[static_cast<std::size_t>(LightLayer::Sky)];
-      if (!wl && layer.isUniform() && layer.uniformValue() <= 1)
+      std::optional<std::uint8_t> neighborUniform;
+      if (wl) {
+        if (wl->isUniformFast())
+          neighborUniform = wl->uniformValueFast();
+      } else if (!layer.isMissing()) {
+        if (layer.isUniform())
+          neighborUniform = layer.uniformValue();
+      }
+      if (neighborUniform && *neighborUniform <= 1)
+        continue;
+
+      const LightValues *ownWl = workingLayer(key, sectionY);
+      const auto &ownLayer =
+          ownSec->layers[static_cast<std::size_t>(LightLayer::Sky)];
+      const LightValues *ownInheritedWl = nullptr;
+      const LightSectionSnapshot *ownInheritedRaw = nullptr;
+      bool ownMissingAll15 = false;
+      std::optional<std::uint8_t> ownUniform;
+      if (ownWl) {
+        if (ownWl->isUniformFast())
+          ownUniform = ownWl->uniformValueFast();
+      } else if (!ownLayer.isMissing()) {
+        if (ownLayer.isUniform())
+          ownUniform = ownLayer.uniformValue();
+      } else {
+        WorkingLayers &oLayers = getOwnLayers();
+        const int ownBaseY = inheritedBase(oLayers, chunk, sectionY);
+        if (ownBaseY == kNoInheritedSection) {
+          ownMissingAll15 = true;
+          ownUniform = 15;
+        } else {
+          const int ownBaseIndex = workingSectionIndex(ownBaseY);
+          ownInheritedWl =
+              ownBaseIndex < 0
+                  ? nullptr
+                  : oLayers.sections[static_cast<std::size_t>(ownBaseIndex)]
+                        .get();
+          ownInheritedRaw = chunk->section(ownBaseY);
+          if (ownInheritedWl) {
+            if (ownInheritedWl->isUniformFast())
+              ownUniform = ownInheritedWl->uniformValueFast();
+          } else if (ownInheritedRaw) {
+            const auto &inhLayer =
+                ownInheritedRaw
+                    ->layers[static_cast<std::size_t>(LightLayer::Sky)];
+            if (inhLayer.isMissing()) {
+              ownMissingAll15 = true;
+              ownUniform = 15;
+            } else if (inhLayer.isUniform()) {
+              ownUniform = inhLayer.uniformValue();
+            }
+          } else {
+            ownMissingAll15 = true;
+            ownUniform = 15;
+          }
+        }
+      }
+
+      if (noPendingDecreases && ownUniform && *ownUniform == 15)
         continue;
 
       const LightValues *inheritedWl = nullptr;
       const LightSectionSnapshot *inheritedRaw = nullptr;
       bool missingAll15 = false;
       if (!wl && layer.isMissing()) {
-        WorkingLayers &nLayers = workingLayers(neighborKey);
+        WorkingLayers &nLayers = getNLayers();
         const int baseY = inheritedBase(nLayers, neighbor, sectionY);
         if (baseY == kNoInheritedSection) {
-          const LightSectionSnapshot *ownSec = chunk->section(sectionY);
-          if (!workingLayer(key, sectionY) && ownSec &&
-              ownSec->layers[static_cast<std::size_t>(LightLayer::Sky)]
-                  .isMissing() &&
-              inheritedBase(workingLayers(key), chunk, sectionY) ==
-                  kNoInheritedSection)
+          if (!ownWl && ownLayer.isMissing() && ownMissingAll15)
             continue;
           missingAll15 = true;
+          neighborUniform = 15;
         } else {
           const int baseIndex = workingSectionIndex(baseY);
           inheritedWl =
@@ -175,17 +292,30 @@ void SkyLightPropagator::seedIncoming(std::uint64_t key,
                   : nLayers.sections[static_cast<std::size_t>(baseIndex)].get();
           inheritedRaw = neighbor->section(baseY);
           if (inheritedWl) {
-            if (const auto u = inheritedWl->uniformValue(); u && *u <= 1)
-              continue;
+            if (inheritedWl->isUniformFast()) {
+              neighborUniform = inheritedWl->uniformValueFast();
+              if (*neighborUniform <= 1)
+                continue;
+            }
           } else if (inheritedRaw &&
-                     inheritedRaw->layers[static_cast<std::size_t>(LightLayer::Sky)]
-                         .isUniform() &&
-                     inheritedRaw->layers[static_cast<std::size_t>(LightLayer::Sky)]
-                             .uniformValue() <= 1) {
-            continue;
+                     inheritedRaw
+                         ->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                         .isUniform()) {
+            const std::uint8_t u =
+                inheritedRaw
+                    ->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                    .uniformValue();
+            if (u <= 1)
+              continue;
+            neighborUniform = u;
           }
         }
       }
+
+      if (noPendingDecreases && neighborUniform && ownUniform &&
+          static_cast<int>(*neighborUniform) - 1 <=
+              static_cast<int>(*ownUniform))
+        continue;
 
       const int baseY = sectionY * 16;
       const auto readFaceLevel = [&](int x, int y, int z) -> int {
@@ -203,31 +333,98 @@ void SkyLightPropagator::seedIncoming(std::uint64_t key,
                    ? inheritedRaw->light(LightLayer::Sky, x, 0, z)
                    : 15;
       };
+      const auto readOwnFaceLevel = [&](int x, int y, int z) -> int {
+        if (ownUniform)
+          return *ownUniform;
+        if (ownWl)
+          return (*ownWl)[lightIndex(x, y, z)];
+        if (!ownLayer.isMissing())
+          return ownLayer.get(x, y, z);
+        if (ownMissingAll15)
+          return 15;
+        if (ownInheritedWl)
+          return (*ownInheritedWl)[lightIndex(x, 0, z)];
+        return (ownInheritedRaw &&
+                !ownInheritedRaw
+                     ->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                     .isMissing())
+                   ? ownInheritedRaw->light(LightLayer::Sky, x, 0, z)
+                   : 15;
+      };
+
+      const bool inBlockRange =
+          sectionY >= owner.minBlockSectionY &&
+          sectionY < owner.minBlockSectionY + owner.blockSectionCount;
+      const LightSectionView *ownDirectView = nullptr;
+      bool ownViewFetched = false;
+      const LightSectionView *neighborDirectView = nullptr;
+      bool neighborViewFetched = false;
+      const auto ownOpacityAt = [&](int x, int y, int z) -> int {
+        if (!inBlockRange)
+          return 1;
+        if (!ownViewFetched) {
+          ownViewFetched = true;
+          ownDirectView = owner.directSectionViewPtr(key, sectionY);
+        }
+        if (!ownDirectView)
+          return 16;
+        return lightOpacity(owner.propertiesForState(
+            ownDirectView->atomicStateAt(lightIndex(x, y, z))));
+      };
+      const auto neighborEmptyShapeAt = [&](int x, int y, int z) -> bool {
+        if (!inBlockRange)
+          return true;
+        if (!neighborViewFetched) {
+          neighborViewFetched = true;
+          neighborDirectView =
+              owner.directSectionViewPtr(neighborKey, sectionY);
+        }
+        if (!neighborDirectView)
+          return false;
+        return emptyShape(owner.propertiesForState(
+            neighborDirectView->atomicStateAt(lightIndex(x, y, z))));
+      };
 
       if (faceDir == 2 || faceDir == 3) {
         const int localZ = (faceDir == 2) ? 0 : 15;
+        const int ownLocalZ = (faceDir == 2) ? 15 : 0;
         const int worldZ = nMinZ + localZ;
         for (int y = 0; y < 16; ++y) {
           for (int x = 0; x < 16; ++x) {
             const int level = readFaceLevel(x, y, localZ);
-            if (level > 1) {
-              const LightPos pos{nMinX + x, baseY + y, worldZ};
-              enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
-                              emptyShape(stateAt(pos)), false);
+            if (level <= 1)
+              continue;
+            if (noPendingDecreases) {
+              const int toLevel = readOwnFaceLevel(x, y, ownLocalZ);
+              if (level - 1 <= toLevel)
+                continue;
+              if (level - ownOpacityAt(x, y, ownLocalZ) <= toLevel)
+                continue;
             }
+            const LightPos pos{nMinX + x, baseY + y, worldZ};
+            enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
+                            neighborEmptyShapeAt(x, y, localZ), false);
           }
         }
       } else {
         const int localX = (faceDir == 4) ? 0 : 15;
+        const int ownLocalX = (faceDir == 4) ? 15 : 0;
         const int worldX = nMinX + localX;
         for (int y = 0; y < 16; ++y) {
           for (int z = 0; z < 16; ++z) {
             const int level = readFaceLevel(localX, y, z);
-            if (level > 1) {
-              const LightPos pos{worldX, baseY + y, nMinZ + z};
-              enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
-                              emptyShape(stateAt(pos)), false);
+            if (level <= 1)
+              continue;
+            if (noPendingDecreases) {
+              const int toLevel = readOwnFaceLevel(ownLocalX, y, z);
+              if (level - 1 <= toLevel)
+                continue;
+              if (level - ownOpacityAt(ownLocalX, y, z) <= toLevel)
+                continue;
             }
+            const LightPos pos{worldX, baseY + y, nMinZ + z};
+            enqueueIncrease(pos, static_cast<std::uint8_t>(level), outMask,
+                            neighborEmptyShapeAt(localX, y, z), false);
           }
         }
       }
@@ -277,9 +474,15 @@ void SkyLightPropagator::clearIncomingFrom(std::uint64_t removedKey) {
   }
 }
 
-void SkyLightPropagator::syncStorageEligibility() {
+void SkyLightPropagator::syncStorageEligibility(
+    const FlatSet<std::uint64_t, UInt64Hash> *skipAllocateChunks) {
   storedEligible.clear();
   eligibleValid = false;
+  const int lightCount = owner.blockSectionCount + 2;
+  const bool useMask = lightCount <= 64;
+  const std::uint64_t allLightMask =
+      lightCount >= 64 ? ~std::uint64_t{0}
+                       : ((std::uint64_t{1} << lightCount) - 1);
   for (std::uint64_t key : affected) {
     if (removed.contains(key))
       continue;
@@ -289,7 +492,47 @@ void SkyLightPropagator::syncStorageEligibility() {
     WorkingChunk &chunk = *chunkPtr;
     const int sectionX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
     const int sectionZ = static_cast<int>(static_cast<std::uint32_t>(key));
-    for (int y = chunk.snapshot->minLightSectionY();
+    const int minLightY = chunk.snapshot->minLightSectionY();
+    const bool skipAlloc =
+        skipAllocateChunks != nullptr && skipAllocateChunks->contains(key);
+    if (useMask) {
+      std::uint64_t combined = 0;
+      for (int dx = -1; dx <= 1; ++dx)
+        for (int dz = -1; dz <= 1; ++dz)
+          combined |= chunkBlockNonEmptyMask(chunkKey(sectionX + dx, sectionZ + dz));
+      const std::uint64_t eligibleMask =
+          ((combined << 1) | combined | (combined >> 1)) & allLightMask;
+      WorkingLayers &wl = workingLayers(key);
+      wl.eligibleMask = eligibleMask;
+      wl.hasEligibleMask = true;
+      for (int idx = 0; idx < lightCount; ++idx) {
+        const int y = minLightY + idx;
+        if (((eligibleMask >> idx) & 1u) != 0) {
+          if (!skipAlloc)
+            allocateSection(key, y);
+        } else {
+          if (wl.sections[static_cast<std::size_t>(idx)]) {
+            dropWorkingLayer(key, y);
+            invalidateInheritedBases(key);
+          }
+          unmarkSectionDirty({sectionX, y, sectionZ});
+          const auto *old = chunk.snapshot->section(y);
+          if (old &&
+              !old->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                   .isMissing()) {
+            auto *edit = chunk.sectionForEdit(y);
+            edit->layers[static_cast<std::size_t>(LightLayer::Sky)] =
+                LightLayerSnapshot::missing();
+            chunk.dirtySections.push_back(y);
+            chunk.dirty = true;
+            chunk.propagated = true;
+          }
+        }
+      }
+      continue;
+    }
+
+    for (int y = minLightY;
          y < chunk.snapshot->minBlockSectionY +
                  chunk.snapshot->blockSectionCount + 1;
          ++y) {
@@ -305,7 +548,8 @@ void SkyLightPropagator::syncStorageEligibility() {
       const SectionPos3 sectionKey{sectionX, y, sectionZ};
       if (eligible) {
         storedEligible.insert(sectionKey);
-        allocateSection(key, y);
+        if (!skipAlloc)
+          allocateSection(key, y);
       } else {
         dropWorkingLayer(key, y);
         invalidateInheritedBases(key);
@@ -425,18 +669,195 @@ void SkyLightPropagator::run() {
     if (currentDecreaseQueue.empty())
       activeDecreaseSection.reset();
   }
+  static constexpr std::array<std::ptrdiff_t, 6> kCellDelta{
+      {-256, 256, -16, 16, -1, 1}};
+  static constexpr std::array<std::uint8_t, 6> kOutDirMask{
+      {static_cast<std::uint8_t>(63u & ~(1u << 1)),
+       static_cast<std::uint8_t>(63u & ~(1u << 0)),
+       static_cast<std::uint8_t>(63u & ~(1u << 3)),
+       static_cast<std::uint8_t>(63u & ~(1u << 2)),
+       static_cast<std::uint8_t>(63u & ~(1u << 5)),
+       static_cast<std::uint8_t>(63u & ~(1u << 4))}};
+
   while (!currentIncreaseQueue.empty() || !increaseQueue.empty()) {
     if (currentIncreaseQueue.empty()) {
       const IncreaseTask first = increaseQueue.pop();
-      currentIncreaseQueue.push(std::move(first));
-      activeIncreaseSection =
-          sectionOf(currentIncreaseQueue.front().position);
+      currentIncreaseQueue.push(first);
+      activeIncreaseSection = sectionOf(first.position);
     }
-    IncreaseTask task = currentIncreaseQueue.pop();
-    ++owner.lightQueueEntries;
-    propagateIncrease(task);
-    if (currentIncreaseQueue.empty())
-      activeIncreaseSection.reset();
+    const SectionPos3 sec = *activeIncreaseSection;
+    const std::uint64_t secChunkKey = chunkKey(sec.x, sec.z);
+    const bool isPadding =
+        sec.y == owner.minBlockSectionY - 1 ||
+        sec.y == owner.minBlockSectionY + owner.blockSectionCount;
+    const SectionCacheEntry *fromEntry =
+        &lookupSection(currentIncreaseQueue.front().position);
+    const auto *fromDirect =
+        isPadding ? nullptr
+                  : owner.lookupDirectSectionCache(secChunkKey, sec.y);
+    if (fromDirect && !fromDirect->fastPropsBuilt)
+      owner.buildFastProps(*fromDirect);
+    bool dirtiedSec = false;
+
+    while (!currentIncreaseQueue.empty()) {
+      const IncreaseTask task = currentIncreaseQueue.pop();
+      ++owner.lightQueueEntries;
+      if (fromEntry->generation != sectionCacheGen_)
+        fromEntry = &lookupSection(task.position);
+      const std::size_t fromCell =
+          lightIndex(task.position.x, task.position.y, task.position.z);
+      int fromLevel;
+      if (fromEntry->mixedBytes) {
+        const std::uint8_t packed =
+            fromEntry->mixedBytes[fromCell >> 1].load(std::memory_order_relaxed);
+        fromLevel = static_cast<int>((packed >> ((fromCell & 1) * 4)) & 15);
+      } else {
+        fromLevel = storedLevelInEntry(*fromEntry, task.position);
+      }
+      if (task.fromEmission && fromLevel < task.level) {
+        bool insertedSection = false;
+        setStoredLevelInEntry(*fromEntry, task.position, task.level, fromLevel,
+                              insertedSection);
+        if (insertedSection)
+          fromEntry = &lookupSection(task.position);
+        fromLevel = task.level;
+      }
+      if (fromLevel != task.level)
+        continue;
+
+      const int lx = task.position.x & 15;
+      const int ly = task.position.y & 15;
+      const int lz = task.position.z & 15;
+      const bool isInterior =
+          (static_cast<unsigned>(lx - 1) < 14u) &
+          (static_cast<unsigned>(ly - 1) < 14u) &
+          (static_cast<unsigned>(lz - 1) < 14u);
+      if (isInterior && fromEntry->mixedBytes != nullptr &&
+          (isPadding || (fromDirect != nullptr && fromDirect->kind <= 2)))
+          [[likely]] {
+        std::atomic<std::uint8_t> *const bytes = fromEntry->mixedBytes;
+        const std::uint8_t kind = isPadding ? 1 : fromDirect->kind;
+        const CompactOptical singleOpt =
+            isPadding ? kEmptyCompact : fromDirect->singleOpt;
+        const std::uint8_t *const byteCells =
+            kind == 2 ? fromDirect->byteCells : nullptr;
+        const std::uint16_t palCount = kind == 2 ? fromDirect->palCount : 0;
+        const CompactOptical *const pal =
+            kind == 2 ? owner.fastPalData(*fromDirect) : nullptr;
+
+        std::uint8_t fromShape = 0;
+        if (!task.fromEmpty) {
+          CompactOptical fOpt;
+          if (kind == 1) {
+            fOpt = singleOpt;
+          } else {
+            const std::uint16_t pIdx = static_cast<std::uint16_t>(
+                std::atomic_ref<const std::uint8_t>(byteCells[fromCell])
+                    .load(std::memory_order_relaxed));
+            fOpt = pIdx < palCount
+                       ? pal[pIdx]
+                       : makeCompactOptical(owner.propertiesForState(
+                             fromDirect->view.atomicStateAt(fromCell)));
+          }
+          if ((fOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+            incomplete = true;
+          fromShape = static_cast<std::uint8_t>(fOpt.shape & 0x7Fu);
+        }
+
+        const int fromLevelMinus1 = fromLevel - 1;
+        std::uint8_t dirs = task.directions;
+        if (kind == 1) {
+          const int newLevel = fromLevel - static_cast<int>(singleOpt.opacity);
+          if ((singleOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+            incomplete = true;
+          if (newLevel > 0) {
+            const std::uint8_t toShape =
+                static_cast<std::uint8_t>(singleOpt.shape & 0x7Fu);
+            const bool toEmpty = (singleOpt.shape & 0x80u) != 0u;
+            while (dirs != 0) {
+              const int dir = std::countr_zero(dirs);
+              dirs &= static_cast<std::uint8_t>(dirs - 1);
+              const std::size_t nCell = static_cast<std::size_t>(
+                  static_cast<std::ptrdiff_t>(fromCell) + kCellDelta[dir]);
+              auto &slot = bytes[nCell >> 1];
+              const std::uint8_t packed = slot.load(std::memory_order_relaxed);
+              const unsigned shift = static_cast<unsigned>((nCell & 1) * 4);
+              const int toLevel = static_cast<int>((packed >> shift) & 15);
+              if (newLevel <= toLevel)
+                continue;
+              if ((fromShape | toShape) != 0u &&
+                  compactFaceOccludes(fromShape, toShape, dir))
+                continue;
+              const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+              slot.store(static_cast<std::uint8_t>(
+                             (packed & ~mask) |
+                             (static_cast<std::uint8_t>(newLevel) << shift)),
+                         std::memory_order_relaxed);
+              if (!dirtiedSec) {
+                dirtiedSec = true;
+                markSectionDirty(sec);
+              }
+              if (newLevel > 1) {
+                currentIncreaseQueue.push(
+                    IncreaseTask{offset(task.position, dir),
+                                 static_cast<std::uint8_t>(newLevel),
+                                 kOutDirMask[dir], toEmpty, false});
+              }
+            }
+          }
+        } else {
+          while (dirs != 0) {
+            const int dir = std::countr_zero(dirs);
+            dirs &= static_cast<std::uint8_t>(dirs - 1);
+            const std::size_t nCell = static_cast<std::size_t>(
+                static_cast<std::ptrdiff_t>(fromCell) + kCellDelta[dir]);
+            auto &slot = bytes[nCell >> 1];
+            const std::uint8_t packed = slot.load(std::memory_order_relaxed);
+            const unsigned shift = static_cast<unsigned>((nCell & 1) * 4);
+            const int toLevel = static_cast<int>((packed >> shift) & 15);
+            if (fromLevelMinus1 <= toLevel)
+              continue;
+            const std::uint16_t pIdx = static_cast<std::uint16_t>(
+                std::atomic_ref<const std::uint8_t>(byteCells[nCell])
+                    .load(std::memory_order_relaxed));
+            const CompactOptical toOpt =
+                pIdx < palCount
+                    ? pal[pIdx]
+                    : makeCompactOptical(owner.propertiesForState(
+                          fromDirect->view.atomicStateAt(nCell)));
+            if ((toOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+              incomplete = true;
+            const int newLevel = fromLevel - static_cast<int>(toOpt.opacity);
+            if (newLevel <= toLevel)
+              continue;
+            const std::uint8_t toShape =
+                static_cast<std::uint8_t>(toOpt.shape & 0x7Fu);
+            if ((fromShape | toShape) != 0u &&
+                compactFaceOccludes(fromShape, toShape, dir))
+              continue;
+            const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+            slot.store(static_cast<std::uint8_t>(
+                           (packed & ~mask) |
+                           (static_cast<std::uint8_t>(newLevel) << shift)),
+                       std::memory_order_relaxed);
+            if (!dirtiedSec) {
+              dirtiedSec = true;
+              markSectionDirty(sec);
+            }
+            if (newLevel > 1) {
+              currentIncreaseQueue.push(
+                  IncreaseTask{offset(task.position, dir),
+                               static_cast<std::uint8_t>(newLevel),
+                               kOutDirMask[dir],
+                               (toOpt.shape & 0x80u) != 0u, false});
+            }
+          }
+        }
+      } else {
+        propagateIncreaseBoundary(task, fromEntry, fromDirect, isPadding);
+      }
+    }
+    activeIncreaseSection.reset();
   }
 }
 
@@ -573,7 +994,8 @@ void SkyLightPropagator::invalidateInheritedBases(
 
 LightValues *SkyLightPropagator::insertWorkingLayer(std::uint64_t chunkKeyValue,
                                                     int sectionY,
-                                                    LightValues values) {
+                                                    LightValues values,
+                                                    bool invalidateInherited) {
   const int index = workingSectionIndex(sectionY);
   if (index < 0)
     return nullptr;
@@ -583,9 +1005,39 @@ LightValues *SkyLightPropagator::insertWorkingLayer(std::uint64_t chunkKeyValue,
   if (slot)
     return slot.get();
   slot = scratch_.acquireLightValues(std::move(values));
-  invalidateInheritedBases(chunkKeyValue);
-  ++sectionCacheGen_;
+  if (invalidateInherited) {
+    invalidateInheritedBases(chunkKeyValue);
+    ++sectionCacheGen_;
+  }
   return slot.get();
+}
+
+std::uint64_t
+SkyLightPropagator::chunkBlockNonEmptyMask(std::uint64_t chunkKeyValue) const {
+  if (const auto it = nonEmptyMasks.find(chunkKeyValue);
+      it != nonEmptyMasks.end())
+    return it->second;
+  std::uint64_t mask = 0;
+  const int count = std::min(owner.blockSectionCount, 62);
+  if (owner.hasChunkGeometry(chunkKeyValue)) {
+    for (int i = 0; i < count; ++i) {
+      const int secY = owner.minBlockSectionY + i;
+      if (const std::optional<bool> nonEmpty =
+              owner.sectionNonEmpty(chunkKeyValue, secY)) {
+        if (*nonEmpty)
+          mask |= (std::uint64_t{1} << (i + 1));
+      }
+    }
+  } else if (const LightChunkSnapshot *chunk = stateFor(chunkKeyValue)) {
+    for (int i = 0; i < count; ++i) {
+      const int secY = owner.minBlockSectionY + i;
+      const LightSectionSnapshot *sec = chunk->section(secY);
+      if (sec && !sec->empty)
+        mask |= (std::uint64_t{1} << (i + 1));
+    }
+  }
+  nonEmptyMasks.emplace(chunkKeyValue, mask);
+  return mask;
 }
 
 void SkyLightPropagator::dropWorkingLayer(std::uint64_t chunkKeyValue,
@@ -806,6 +1258,7 @@ SkyLightPropagator::lookupSection(LightPos position) const {
   entry.snapshot = snapshot;
   entry.layers = layers;
   entry.values = values;
+  entry.mixedBytes = values ? values->mixedBytes() : nullptr;
   return entry;
 }
 
@@ -832,6 +1285,12 @@ SkyLightPropagator::stateAt(LightPos position) const {
 
 int SkyLightPropagator::storedLevelInEntry(const SectionCacheEntry &entry,
                                            LightPos position) const {
+  if (entry.mixedBytes) {
+    const std::size_t index = lightIndex(position.x, position.y, position.z);
+    const std::uint8_t packed =
+        entry.mixedBytes[index >> 1].load(std::memory_order_relaxed);
+    return static_cast<int>((packed >> ((index & 1) * 4)) & 15);
+  }
   if (entry.values)
     return (*entry.values)[lightIndex(position.x, position.y, position.z)];
   const LightChunkSnapshot *chunk = entry.chunk;
@@ -870,6 +1329,13 @@ int SkyLightPropagator::storedLevel(LightPos position) const {
 bool SkyLightPropagator::isSectionStoredEligible(int sectionX, int sectionY,
                                                  int sectionZ) const {
   const std::uint64_t packed = chunkKey(sectionX, sectionZ);
+  if (owner.blockSectionCount + 2 <= 64) {
+    if (const WorkingLayers *wl = findWorkingLayers(packed);
+        wl && wl->hasEligibleMask) {
+      const int idx = workingSectionIndex(sectionY);
+      return idx >= 0 && ((wl->eligibleMask >> idx) & 1u) != 0;
+    }
+  }
   if (affected.contains(packed))
     return storedEligible.contains({sectionX, sectionY, sectionZ});
   const LightChunkSnapshot *chunk = stateFor(packed);
@@ -975,7 +1441,20 @@ bool SkyLightPropagator::setStoredLevelInEntry(const SectionCacheEntry &entry,
     insertedSection = true;
   }
   const auto index = lightIndex(position.x, position.y, position.z);
-  (*layer)[index] = static_cast<std::uint8_t>(level);
+  if (entry.mixedBytes) {
+    auto &slot = entry.mixedBytes[index >> 1];
+    const std::uint8_t old = slot.load(std::memory_order_relaxed);
+    const unsigned shift = static_cast<unsigned>((index & 1) * 4);
+    const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+    slot.store(static_cast<std::uint8_t>((old & ~mask) |
+                                         ((static_cast<std::uint8_t>(level) & 15u)
+                                          << shift)),
+               std::memory_order_relaxed);
+  } else {
+    layer->writeFast(index, static_cast<std::uint8_t>(level));
+    if (!insertedSection)
+      entry.mixedBytes = layer->mixedBytes();
+  }
   markSectionDirty(key);
   return true;
 }
@@ -1117,8 +1596,7 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
 
   for (int sectionY = topSectionY;
        sectionY >= bottomSectionY && remainingOpen > 0; --sectionY) {
-    const std::optional<LightSectionView> direct =
-        owner.directSectionView(key, sectionY);
+    const auto *direct = owner.directSectionViewPtr(key, sectionY);
     const int baseY = sectionY * 16;
     if (!direct) {
       for (int col = 0; col < 256; ++col) {
@@ -1211,14 +1689,58 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
       }
     }
 
+    const std::size_t palCount =
+        std::min<std::size_t>(direct->palette.size(), 256);
+    std::array<const BlockLightProperties *, 256> palProps{};
+    std::array<std::uint8_t, 256> palFastKind{}; // 1: air-like, 2: occludes empty
+    for (std::size_t pi = 0; pi < palCount; ++pi) {
+      const BlockState::Id sid =
+          std::atomic_ref<const BlockState::Id>(direct->palette.data()[pi])
+              .load(std::memory_order_acquire);
+      const auto &props = owner.propertiesForState(sid);
+      palProps[pi] = &props;
+      if (props.supported && props.dampening == 0 &&
+          !hasLightFaceRect(props, 0) && !hasLightFaceRect(props, 1)) {
+        palFastKind[pi] = 1;
+      } else if (isSourceEdgeOccluded(empty, props)) {
+        palFastKind[pi] = 2;
+      }
+    }
+    const bool fast8 = (direct->bits == 8) &&
+                       (std::endian::native == std::endian::little) &&
+                       (direct->packedWords.size() >= 512);
+    const auto *bytes8 =
+        fast8
+            ? reinterpret_cast<const std::uint8_t *>(direct->packedWords.data())
+            : nullptr;
+
     for (int localY = 15; localY >= 0 && remainingOpen > 0; --localY) {
       const std::size_t planeBase = static_cast<std::size_t>(localY) << 8;
       const int edgeResultY = baseY + localY + 1;
       for (int col = 0; col < 256; ++col) {
         if (done[col])
           continue;
-        const BlockLightProperties &bottom = owner.propertiesForState(
-            direct->atomicStateAt(planeBase + static_cast<std::size_t>(col)));
+        const std::size_t cell = planeBase + static_cast<std::size_t>(col);
+        const std::uint16_t pIdx =
+            fast8 ? static_cast<std::uint16_t>(
+                        std::atomic_ref<const std::uint8_t>(bytes8[cell])
+                            .load(std::memory_order_relaxed))
+                  : direct->atomicPaletteIndexAt(cell);
+        if (pIdx < palCount && tops[col] == &empty) [[likely]] {
+          const std::uint8_t fk = palFastKind[pIdx];
+          if (fk == 1)
+            continue;
+          if (fk == 2) {
+            result[col] = edgeResultY;
+            done[col] = true;
+            --remainingOpen;
+            continue;
+          }
+        }
+        const BlockLightProperties &bottom =
+            pIdx < palCount
+                ? *palProps[pIdx]
+                : owner.propertiesForState(direct->atomicStateAt(cell));
         if (isSourceEdgeOccluded(*tops[col], bottom)) {
           result[col] = edgeResultY;
           done[col] = true;
@@ -1251,51 +1773,129 @@ void SkyLightPropagator::clearLines(WorkingChunk &chunk) {
     if (chunk.inPlace)
       chunk.dirtySections.push_back(section->sectionY);
   }
-  dropAllWorkingLayers(chunkKey(chunk.chunkX, chunk.chunkZ));
-  invalidateInheritedBases(chunkKey(chunk.chunkX, chunk.chunkZ));
+  const std::uint64_t key = chunkKey(chunk.chunkX, chunk.chunkZ);
+  if (WorkingLayers *wl = findWorkingLayers(key); wl && wl->hasEligibleMask) {
+    for (auto &sec : wl->sections)
+      scratch_.releaseLightValues(sec);
+    std::fill(wl->inherited.begin(), wl->inherited.end(),
+              kUnknownInheritedSection);
+    ++sectionCacheGen_;
+  } else {
+    dropAllWorkingLayers(key);
+    invalidateInheritedBases(key);
+  }
+}
+
+const SkyColumnSources *
+SkyLightPropagator::chunkSourcesOrNull(int chunkX, int chunkZ) {
+  const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  auto found = sourceHeights.find(key);
+  if (found == sourceHeights.end()) {
+    if (!owner.hasChunkGeometry(key))
+      return nullptr;
+    found = sourceHeights.emplace(key, computeSources(key)).first;
+  }
+  return &found->second;
 }
 
 int SkyLightPropagator::sourceFor(int blockX, int blockZ) {
   const int chunkX = blockX >> 4;
   const int chunkZ = blockZ >> 4;
-  const std::uint64_t key = chunkKey(chunkX, chunkZ);
-  auto found = sourceHeights.find(key);
-  if (found == sourceHeights.end()) {
-    if (!owner.hasChunkGeometry(key))
-      return owner.minBlockSectionY * 16 - 1;
-    found = sourceHeights.emplace(key, computeSources(key)).first;
-  }
-  return found->second[HeightmapColumnKey(blockX & 15, blockZ & 15)];
+  const SkyColumnSources *src = chunkSourcesOrNull(chunkX, chunkZ);
+  if (!src)
+    return owner.minBlockSectionY * 16 - 1;
+  return (*src)[HeightmapColumnKey(blockX & 15, blockZ & 15)];
 }
 
 void SkyLightPropagator::seedColumn(int chunkX, int chunkZ, int x, int z,
                                     int source) {
+  const int bx = chunkX * 16 + x;
+  const int bz = chunkZ * 16 + z;
+  const std::uint64_t selfKey = chunkKey(chunkX, chunkZ);
+  const auto hasChunk = [&](int cx, int cz) {
+    const std::uint64_t k = chunkKey(cx, cz);
+    return k == selfKey || owner.hasChunkGeometry(k);
+  };
+  const int north = sourceFor(bx, bz - 1);
+  const int south = sourceFor(bx, bz + 1);
+  const int west = sourceFor(bx - 1, bz);
+  const int east = sourceFor(bx + 1, bz);
+  seedColumnFast(chunkX, chunkZ, x, z, source, north, south, west, east,
+                 z > 0 || hasChunk(chunkX, chunkZ - 1),
+                 z < 15 || hasChunk(chunkX, chunkZ + 1),
+                 x > 0 || hasChunk(chunkX - 1, chunkZ),
+                 x < 15 || hasChunk(chunkX + 1, chunkZ));
+}
+
+void SkyLightPropagator::seedColumnFast(int chunkX, int chunkZ, int x, int z,
+                                        int source, int north, int south,
+                                        int west, int east, bool hasNorthChunk,
+                                        bool hasSouthChunk, bool hasWestChunk,
+                                        bool hasEastChunk) {
   const int minY = owner.minBlockSectionY * 16;
+  const int lightBottom = (owner.minBlockSectionY - 1) * 16;
   const int lightTop =
       (owner.minBlockSectionY + owner.blockSectionCount + 1) * 16;
   const int sentinel = minY - 1;
   const int bx = chunkX * 16 + x;
   const int bz = chunkZ * 16 + z;
-  const int north = sourceFor(bx, bz - 1);
-  const int south = sourceFor(bx, bz + 1);
-  const int west = sourceFor(bx - 1, bz);
-  const int east = sourceFor(bx + 1, bz);
+  const std::uint64_t selfKey = chunkKey(chunkX, chunkZ);
   const int neighborHighest = std::max({north, south, west, east});
   const int first = source == sentinel ? minY : source;
-  for (int y = lightTop - 1; y >= first; --y) {
+  const int topSeedY =
+      std::min(lightTop - 1, std::max(source, neighborHighest - 1));
+  if (topSeedY < first)
+    return;
+  const std::uint64_t northKey =
+      z > 0 ? selfKey : chunkKey(chunkX, chunkZ - 1);
+  const std::uint64_t southKey =
+      z < 15 ? selfKey : chunkKey(chunkX, chunkZ + 1);
+  const std::uint64_t westKey =
+      x > 0 ? selfKey : chunkKey(chunkX - 1, chunkZ);
+  const std::uint64_t eastKey =
+      x < 15 ? selfKey : chunkKey(chunkX + 1, chunkZ);
+  const bool northLoaded = (z > 0) || (hasNorthChunk && stateFor(northKey) != nullptr);
+  const bool southLoaded = (z < 15) || (hasSouthChunk && stateFor(southKey) != nullptr);
+  const bool westLoaded = (x > 0) || (hasWestChunk && stateFor(westKey) != nullptr);
+  const bool eastLoaded = (x < 15) || (hasEastChunk && stateFor(eastKey) != nullptr);
+
+  for (int y = topSeedY; y >= first; --y) {
     if (y != source && y >= neighborHighest)
       continue;
     std::uint8_t directions = 0;
-    if (y == source)
-      directions |= 1u << 0;
+    if (y == source && y - 1 >= lightBottom) {
+      if (y - 1 < minY) {
+        directions |= 1u << 0;
+      } else if (const BlockLightProperties *below =
+                     owner.sectionPropertiesAt(selfKey, bx, y - 1, bz)) {
+        if (lightOpacity(*below) < 15) {
+          const BlockLightProperties &selfProps = sourcePropertyAt(selfKey, x, y, z);
+          if (!faceShapesOcclude(selfProps, *below, 0))
+            directions |= 1u << 0;
+        }
+      } else {
+        directions |= 1u << 0;
+      }
+    }
+    const auto checkHoriz = [&](int dir, bool loaded, std::uint64_t toKey,
+                                int nx, int nz) {
+      if (!loaded) {
+        directions |= static_cast<std::uint8_t>(1u << dir);
+        return;
+      }
+      const BlockLightProperties *toProps =
+          owner.sectionPropertiesAt(toKey, nx, y, nz);
+      if (!toProps || lightOpacity(*toProps) < 15)
+        directions |= static_cast<std::uint8_t>(1u << dir);
+    };
     if (y < north)
-      directions |= 1u << 2;
+      checkHoriz(2, northLoaded, northKey, bx, bz - 1);
     if (y < south)
-      directions |= 1u << 3;
+      checkHoriz(3, southLoaded, southKey, bx, bz + 1);
     if (y < west)
-      directions |= 1u << 4;
+      checkHoriz(4, westLoaded, westKey, bx - 1, bz);
     if (y < east)
-      directions |= 1u << 5;
+      checkHoriz(5, eastLoaded, eastKey, bx + 1, bz);
     if (directions)
       enqueueIncrease({bx, y, bz}, 15, directions, false, true);
   }
@@ -1322,6 +1922,101 @@ void SkyLightPropagator::checkNode(LightPos position) {
   }
 }
 
+void SkyLightPropagator::propagateIncreaseBoundary(
+    const IncreaseTask &task, const SectionCacheEntry *&fromEntry,
+    const LightEngineHost::DirectSectionCacheEntry *fromDirect,
+    bool isPadding) {
+  const SectionPos3 fromSec = sectionOf(task.position);
+  const int fromLevel = task.level;
+  const int emptySectionsBelow =
+      countEmptySectionsBelowIfAtBorder(task.position);
+  std::uint8_t fromShape = 0;
+  if (!task.fromEmpty) {
+    const std::size_t fromCell =
+        lightIndex(task.position.x, task.position.y, task.position.z);
+    const CompactOptical fOpt =
+        fromDirect ? owner.compactInEntry(*fromDirect, fromCell, incomplete)
+                   : (isPadding ? kEmptyCompact : kUnsupportedCompact);
+    if ((fOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+      incomplete = true;
+    fromShape = static_cast<std::uint8_t>(fOpt.shape & 0x7Fu);
+  }
+  const int fromLevelMinus1 = fromLevel - 1;
+  std::uint8_t dirs = task.directions;
+  while (dirs != 0) {
+    const int direction = std::countr_zero(dirs);
+    dirs &= static_cast<std::uint8_t>(dirs - 1);
+    const LightPos to = offset(task.position, direction);
+    const bool sameSection = ((to.x >> 4) == fromSec.x) &
+                             ((to.y >> 4) == fromSec.y) &
+                             ((to.z >> 4) == fromSec.z);
+    const SectionCacheEntry &toEntry =
+        sameSection ? *fromEntry : lookupSection(to);
+    if (!toEntry.snapshot) {
+      if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z) {
+        // 目标区块“未计算”：记进收件箱，等它计算时再应用。
+        const auto &toState = stateAt(to);
+        const int incoming = fromLevel - lightOpacity(toState);
+        if (incoming > 0 &&
+            owner.deferIncoming(true, to, direction,
+                                static_cast<std::uint8_t>(incoming)))
+          continue;
+        ++owner.unloadedNeighborSkips;
+      }
+      continue;
+    }
+    const int toLevel = storedLevelInEntry(toEntry, to);
+    if (fromLevelMinus1 <= toLevel)
+      continue;
+    const std::size_t toCell = lightIndex(to.x, to.y, to.z);
+    CompactOptical toOpt;
+    if (sameSection) {
+      toOpt = fromDirect ? owner.compactInEntry(*fromDirect, toCell, incomplete)
+                         : (isPadding ? kEmptyCompact : kUnsupportedCompact);
+    } else {
+      const int toSecY = to.y >> 4;
+      const bool toPadding =
+          toSecY == owner.minBlockSectionY - 1 ||
+          toSecY == owner.minBlockSectionY + owner.blockSectionCount;
+      if (toPadding) {
+        toOpt = kEmptyCompact;
+      } else {
+        const auto *toDirect = owner.lookupDirectSectionCache(
+            chunkKey(to.x >> 4, to.z >> 4), toSecY);
+        toOpt = toDirect ? owner.compactInEntry(*toDirect, toCell, incomplete)
+                         : kUnsupportedCompact;
+      }
+    }
+    if ((toOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
+      incomplete = true;
+    const int newLevel = fromLevel - static_cast<int>(toOpt.opacity);
+    const std::uint8_t toShape =
+        static_cast<std::uint8_t>(toOpt.shape & 0x7Fu);
+    if (newLevel <= toLevel || compactFaceOccludes(fromShape, toShape, direction))
+      continue;
+    bool insertedSection = false;
+    if (!setStoredLevelInEntry(toEntry, to, newLevel, toLevel, insertedSection))
+      continue;
+    if (insertedSection || fromEntry->generation != sectionCacheGen_)
+      fromEntry = &lookupSection(task.position);
+    if (newLevel > 1) {
+      const std::uint8_t outDirs =
+          static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1)));
+      const bool toEmpty = (toOpt.shape & 0x80u) != 0u;
+      if (sameSection) {
+        currentIncreaseQueue.push(IncreaseTask{
+            to, static_cast<std::uint8_t>(newLevel), outDirs, toEmpty, false});
+      } else {
+        enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
+                        toEmpty, false);
+      }
+    }
+    if (emptySectionsBelow > 0)
+      propagateFromEmptySections(to, direction, newLevel, true,
+                                 emptySectionsBelow);
+  }
+}
+
 void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
   const SectionPos3 fromSec = sectionOf(task.position);
   const SectionCacheEntry *fromEntry = &lookupSection(task.position);
@@ -1340,14 +2035,29 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
     return;
   const int emptySectionsBelow =
       countEmptySectionsBelowIfAtBorder(task.position);
+  const std::uint64_t fromChunkKey = chunkKey(fromSec.x, fromSec.z);
+  const LightSectionView *fromDirectView =
+      owner.directSectionViewPtr(fromChunkKey, fromSec.y);
   const auto &fromQueued =
-      task.fromEmpty ? emptyLightProperties() : stateAt(task.position);
-  for (int direction = 0; direction < 6; ++direction) {
-    if ((task.directions & (1u << direction)) == 0)
-      continue;
+      task.fromEmpty
+          ? emptyLightProperties()
+          : (fromDirectView
+                 ? owner.propertiesInView(*fromDirectView, task.position.x,
+                                          task.position.y, task.position.z,
+                                          incomplete)
+                 : stateAt(task.position));
+  const bool activeMatchesFrom =
+      activeIncreaseSection && *activeIncreaseSection == fromSec;
+  std::uint8_t dirs = task.directions;
+  while (dirs != 0) {
+    const int direction = std::countr_zero(dirs);
+    dirs &= static_cast<std::uint8_t>(dirs - 1);
     const LightPos to = offset(task.position, direction);
+    const bool sameSection = ((to.x >> 4) == fromSec.x) &
+                             ((to.y >> 4) == fromSec.y) &
+                             ((to.z >> 4) == fromSec.z);
     const SectionCacheEntry &toEntry =
-        lookupNeighborSection(*fromEntry, fromSec, to);
+        sameSection ? *fromEntry : lookupSection(to);
     if (!toEntry.snapshot) {
       if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z) {
         // 目标区块“未计算”：记进收件箱，等它计算时再应用。
@@ -1364,7 +2074,11 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
     const int toLevel = storedLevelInEntry(toEntry, to);
     if (fromLevel - 1 <= toLevel)
       continue;
-    const auto &toState = stateAt(to);
+    const auto &toState =
+        (sameSection && fromDirectView)
+            ? owner.propertiesInView(*fromDirectView, to.x, to.y, to.z,
+                                     incomplete)
+            : stateAt(to);
     const int newLevel = fromLevel - lightOpacity(toState);
     if (newLevel <= toLevel || faceShapesOcclude(fromQueued, toState, direction))
       continue;
@@ -1373,12 +2087,21 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
       continue;
     if (insertedSection)
       fromEntry = &lookupSection(task.position);
-    if (newLevel > 1)
-      enqueueIncrease(to, static_cast<std::uint8_t>(newLevel),
-                      static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1))),
-                      emptyShape(toState), false);
-    propagateFromEmptySections(to, direction, newLevel, true,
-                               emptySectionsBelow);
+    if (newLevel > 1) {
+      const std::uint8_t outDirs =
+          static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1)));
+      const bool toEmpty = emptyShape(toState);
+      if (sameSection && activeMatchesFrom) {
+        currentIncreaseQueue.push(IncreaseTask{
+            to, static_cast<std::uint8_t>(newLevel), outDirs, toEmpty, false});
+      } else {
+        enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
+                        toEmpty, false);
+      }
+    }
+    if (emptySectionsBelow > 0)
+      propagateFromEmptySections(to, direction, newLevel, true,
+                                 emptySectionsBelow);
   }
 }
 
@@ -1433,7 +2156,21 @@ int SkyLightPropagator::countEmptySectionsBelowIfAtBorder(
     return 0;
   const int sectionX = position.x >> 4;
   const int sectionZ = position.z >> 4;
-  int sectionY = position.y >> 4;
+  const int sectionY = position.y >> 4;
+  if (owner.blockSectionCount + 2 <= 64) {
+    if (const WorkingLayers *wl = findWorkingLayers(chunkKey(sectionX, sectionZ));
+        wl && wl->hasEligibleMask) {
+      const int idx = workingSectionIndex(sectionY);
+      if (idx <= 0)
+        return 0;
+      const std::uint64_t belowMask =
+          wl->eligibleMask & ((std::uint64_t{1} << idx) - 1);
+      if (belowMask == 0)
+        return idx;
+      const int highest = 63 - std::countl_zero(belowMask);
+      return idx - 1 - highest;
+    }
+  }
   int count = 0;
   while (sectionY - count - 1 >= owner.minBlockSectionY - 1) {
     if (isSectionStoredEligible(sectionX, sectionY - count - 1, sectionZ))
