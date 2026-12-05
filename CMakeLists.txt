@@ -237,8 +237,12 @@ add_library(tuff_core
   src/world/block/redstone/consumers.cpp
   src/core/shapes.cpp
   src/core/nbt.cpp
+  src/core/asset_locator.cpp
   src/world/level/saved_data.cpp
   src/world/level/player_data_storage.cpp
+  src/world/storage/world_layout.cpp
+  src/world/storage/world_compat.cpp
+  src/world/storage/world_upgrader.cpp
   src/world/chunk/data_fixer.cpp
   src/world/chunk/atomic_journal.cpp
   src/world/chunk/storage.cpp
@@ -305,7 +309,9 @@ set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
 target_include_directories(tuff_core PUBLIC include vendor PRIVATE src)
 target_include_directories(tuff_core PUBLIC vendor/lz4)
-target_compile_definitions(tuff_core PRIVATE TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+target_compile_definitions(tuff_core PRIVATE
+  TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+  TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 target_link_libraries(tuff_core PUBLIC ZLIB::ZLIB Threads::Threads)
 if(MSVC)
   target_compile_options(tuff_core PRIVATE /W4 /utf-8)
@@ -405,7 +411,15 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/session_progression.cpp
     src/network/session_tracking.cpp
     src/network/server_properties.cpp
-    src/network/player_list_store.cpp)
+    src/network/player_list_store.cpp
+    src/server/cli/dialect.cpp
+    src/server/config/toml_lite.cpp
+    src/server/config/effective_config.cpp
+    src/server/eula.cpp
+    src/server/session_lock.cpp
+    src/server/logging.cpp
+    src/server/console_input.cpp
+    src/server/shutdown.cpp)
   target_include_directories(tuff_protocol PRIVATE src)
   target_link_libraries(tuff_protocol PUBLIC tuff_core)
   if(MSVC)
@@ -467,6 +481,17 @@ if(TUFF_BUILD_VANILLA_SERVER)
       endif()
       add_test(NAME batch4_server_persist COMMAND batch4_server_persist_test
         "${CMAKE_CURRENT_BINARY_DIR}/batch4-server-persist-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_config_cli_eula_test.cpp")
+      add_executable(server_config_cli_eula_test tests/server_config_cli_eula_test.cpp)
+      target_link_libraries(server_config_cli_eula_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(server_config_cli_eula_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(server_config_cli_eula_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME server_config_cli_eula COMMAND server_config_cli_eula_test
+        "${CMAKE_CURRENT_BINARY_DIR}/server-config-cli-eula-scratch")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch4_item_wire_components_test.cpp")
       add_executable(batch4_item_wire_components_test tests/batch4_item_wire_components_test.cpp)
@@ -539,6 +564,17 @@ if(TUFF_BUILD_VANILLA_SERVER)
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1"
         "${CMAKE_CURRENT_BINARY_DIR}/todo-net-world-spawn-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_runtime_ux_test.cpp")
+      add_executable(server_runtime_ux_test tests/server_runtime_ux_test.cpp)
+      target_link_libraries(server_runtime_ux_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(server_runtime_ux_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(server_runtime_ux_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME server_runtime_ux COMMAND server_runtime_ux_test
+        "${CMAKE_CURRENT_BINARY_DIR}/server-runtime-ux-scratch")
     endif()
   endif()
 endif()
@@ -925,6 +961,17 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME batch6_world_gameplay COMMAND batch6_world_gameplay_test)
     set_tests_properties(batch6_world_gameplay PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_world_layout_compat_test.cpp")
+    add_executable(server_world_layout_compat_test tests/server_world_layout_compat_test.cpp)
+    target_link_libraries(server_world_layout_compat_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(server_world_layout_compat_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(server_world_layout_compat_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME server_world_layout_compat COMMAND server_world_layout_compat_test
+      "${CMAKE_CURRENT_BINARY_DIR}/server-world-layout-compat-scratch")
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch6_cmds_loot_worldgen_test.cpp")
     add_executable(batch6_cmds_loot_worldgen_test tests/batch6_cmds_loot_worldgen_test.cpp)

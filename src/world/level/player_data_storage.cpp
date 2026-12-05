@@ -142,13 +142,14 @@ PlayerDataStorage::formatUuid(const std::array<std::int32_t, 4> &words) {
 
 std::filesystem::path
 PlayerDataStorage::playerFilePath(std::string_view dashedUuid) const {
-  return playerDataDirectory() / (sanitizeUuidFilename(dashedUuid) + ".dat");
+  return storage::WorldLayout(worldDir_).playerData(
+      sanitizeUuidFilename(dashedUuid));
 }
 
 std::filesystem::path
 PlayerDataStorage::playerOldFilePath(std::string_view dashedUuid) const {
-  return playerDataDirectory() /
-         (sanitizeUuidFilename(dashedUuid) + ".dat_old");
+  return storage::WorldLayout(worldDir_).playerDataOld(
+      sanitizeUuidFilename(dashedUuid));
 }
 
 nbt::RootTag PlayerDataStorage::encodePlayer(

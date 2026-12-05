@@ -1,12 +1,13 @@
 #pragma once
 /// @file player_data_storage.hpp
-/// @brief 原版 26.1 玩家档案持久化（`<worldDir>/playerdata/<uuid-dashed>.dat` 原子 gzip NBT 读写）。
+/// @brief 原版 26.1 玩家档案持久化（`<worldDir>/players/data/<uuid-dashed>.dat` 原子 gzip NBT 读写）。
 ///
 /// 源码对照：`net/minecraft/world/level/storage/PlayerDataStorage.java`、`ServerPlayer.java`、`Player.java`。
 /// 本头文件位于 `tuff_core`，严禁引入任何 `tuff/network/*` 头文件。
 
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/storage/world_layout.hpp"
 
 #include <array>
 #include <cstdint>
@@ -27,7 +28,7 @@ struct LoadedPlayerData {
   nbt::RootTag rawDocument;
 };
 
-/// 对齐 26.1 `PlayerDataStorage`：负责 `<worldDir>/playerdata/<uuid-dashed>.dat`
+/// 对齐 26.1 `PlayerDataStorage`：负责 `<worldDir>/players/data/<uuid-dashed>.dat`
 /// 的原子 gzip NBT 读写（写 `.dat.tmp.*` + 保留 `.dat_old` 备份 + 重命名替换），
 /// 并在主文件损坏时回退读取 `.dat_old`。
 class PlayerDataStorage {
@@ -42,7 +43,7 @@ public:
     return worldDir_;
   }
   std::filesystem::path playerDataDirectory() const {
-    return worldDir_ / "playerdata";
+    return storage::WorldLayout(worldDir_).playerDataDir();
   }
   std::filesystem::path playerFilePath(std::string_view dashedUuid) const;
   std::filesystem::path playerOldFilePath(std::string_view dashedUuid) const;
@@ -59,7 +60,7 @@ public:
   static LoadedPlayerData decodePlayer(ServerPlayer &player,
                                        const nbt::RootTag &root);
 
-  /// 原子保存 `player` 档案到 `<worldDir>/playerdata/<uuid>.dat`（自动保留 `.dat_old`）。
+  /// 原子保存 `player` 档案到 `<worldDir>/players/data/<uuid>.dat`（自动保留 `.dat_old`）。
   void save(const ServerPlayer &player,
             std::string_view dimensionId = "minecraft:overworld",
             bool respawnForced = false,
@@ -71,7 +72,7 @@ public:
             const nbt::RootTag *existingDocument = nullptr,
             const nbt::Tag *recipeBookTag = nullptr) const;
 
-  /// 从 `<worldDir>/playerdata/<uuid>.dat`（损坏时回退 `.dat_old`）加载玩家档案并填充 `player`。
+  /// 从 `<worldDir>/players/data/<uuid>.dat`（损坏时回退 `.dat_old`）加载玩家档案并填充 `player`。
   /// 档案不存在时返回 `std::nullopt`（不修改 `player`）。
   std::optional<LoadedPlayerData> load(std::string_view dashedUuid,
                                        ServerPlayer &player) const;

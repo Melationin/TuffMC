@@ -1,5 +1,6 @@
 #include "tuff/world/level/server_worlds.hpp"
 
+#include "tuff/commands/command.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
@@ -14,7 +15,10 @@
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
+#include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
+#include "tuff/world/storage/world_layout.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -92,6 +96,12 @@ ServerWorldSet::ServerWorldSet()
       selfHandle_(std::make_shared<ServerWorldSet *>(this)) {}
 
 ServerWorldSet::~ServerWorldSet() noexcept {
+  for (const auto &level : levels_) {
+    if (level && level->world) {
+      BossBarManager::clearWorld(*level->world);
+      storage::clearStopwatchesForWorld(*level->world);
+    }
+  }
   if (selfHandle_)
     *selfHandle_ = nullptr;
 }
@@ -225,12 +235,13 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   const worldgen::WorldgenRegistries *registriesPtr =
       set.worldgenRegistries_ ? &*set.worldgenRegistries_ : nullptr;
 
+  const storage::WorldLayout layout(worldDir);
   for (const DimensionStem &stem : set.metadata_.dimensions) {
     if (!filterSet.empty() && !filterSet.contains(stem.id))
       continue;
     auto level = std::make_unique<DimensionLevel>();
     level->stem = stem;
-    level->regionDirectory = dimensionRegionDirectory(worldDir, stem.id);
+    level->regionDirectory = layout.regionDir(stem.id);
     level->world = std::make_unique<World>(
         stem.type, options.maxNeighborUpdates, stem.id);
     level->world->setCleanupManager(set.cleanupManager_, false);
@@ -367,6 +378,10 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     (void)ow->world->scoreboard().loadFile(Scoreboard::savedDataPath(worldDir));
     (void)loadCommandStorage(*ow->world, worldDir);
     (void)loadWorldMaps(*ow->world, worldDir);
+    (void)storage::loadCustomBossEventsSavedData(
+        layout, BossBarManager::forWorld(*ow->world));
+    (void)storage::loadStopwatchesSavedData(
+        layout, storage::stopwatchesForWorld(*ow->world));
   }
   set.syncSkyDarken();
   return set;
@@ -509,10 +524,15 @@ void ServerWorldSet::pumpAll() {
 void ServerWorldSet::saveMetadataAndTickets() {
   if (worldDir_.empty())
     return;
+  const storage::WorldLayout layout(worldDir_);
   if (const DimensionLevel *ow = overworld(); ow && ow->world) {
     const auto &w = ow->world->weather();
-    setWorldMetadataWeather(metadata_, w.clearWeatherTime, w.rainTime,
-                            w.thunderTime, w.raining, w.thundering);
+    metadata_.clearWeatherTime = w.clearWeatherTime;
+    metadata_.rainTime = w.rainTime;
+    metadata_.thunderTime = w.thunderTime;
+    metadata_.raining = w.raining;
+    metadata_.thundering = w.thundering;
+    (void)storage::saveWeatherSavedData(layout, w);
   }
   for (const auto &level : levels_) {
     if (!level || !level->world || !level->world->dragonFight())
@@ -546,6 +566,10 @@ void ServerWorldSet::saveMetadataAndTickets() {
     (void)sb.saveIfDirty(Scoreboard::savedDataPath(worldDir_));
     (void)saveCommandStorage(*ow->world, worldDir_);
     (void)saveWorldMaps(*ow->world, worldDir_);
+    (void)storage::saveCustomBossEventsSavedData(
+        layout, BossBarManager::forWorld(*ow->world));
+    (void)storage::saveStopwatchesSavedData(
+        layout, storage::stopwatchesForWorld(*ow->world));
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);

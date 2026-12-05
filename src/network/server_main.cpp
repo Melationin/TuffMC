@@ -21,6 +21,7 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
 #include "tuff/world/chunk/region.hpp"
+#include "tuff/core/asset_locator.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/player_list_store.hpp"
@@ -29,7 +30,18 @@
 #include "tuff/network/server_properties.hpp"
 #include "tuff/network/session_progression.hpp"
 #include "tuff/network/tick_timing.hpp"
+#include "tuff/server/cli/dialect.hpp"
+#include "tuff/server/config/effective_config.hpp"
+#include "tuff/server/config/toml_lite.hpp"
+#include "tuff/server/console_input.hpp"
+#include "tuff/server/eula.hpp"
+#include "tuff/server/logging.hpp"
+#include "tuff/server/session_lock.hpp"
+#include "tuff/server/shutdown.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/storage/world_compat.hpp"
+#include "tuff/world/storage/world_layout.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 #include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/server_worlds.hpp"
@@ -863,6 +875,21 @@ public:
 } // namespace
 int runServer(int argc, char **argv) {
   try {
+    const auto serverStartTime = std::chrono::steady_clock::now();
+    const auto dialectResult = tuff::server::cli::classifyCliDialect(argc, argv);
+    if (!dialectResult.ok) {
+      std::cerr << dialectResult.error << std::endl;
+      return dialectResult.exitCode;
+    }
+    const bool dedicatedMode =
+        (dialectResult.dialect == tuff::server::cli::CliDialect::Dedicated);
+    bool readOnlyMode = false;
+    bool safeMode = false;
+    std::optional<tuff::server::config::EffectiveConfig> effectiveConfig;
+    std::optional<tuff::storage::WorldCompatReport> compatReport;
+    std::unique_ptr<tuff::server::ServerLogger> serverLogger;
+    std::optional<tuff::server::SessionLock> dedicatedLock;
+
     std::filesystem::path assets = TUFF_PROTOCOL_DIR, worldPath,
                           schematicPath, ticketedWorldPath, worldgenDirectory,
                           serverPropertiesPath, adminDir;
@@ -897,6 +924,301 @@ int runServer(int argc, char **argv) {
     ServerOptions options;
     options.spawnPlayerEntity = true;
     LightWorkerOptions lightOptions;
+    std::optional<ServerProperties> loadedProps;
+    int defaultGameMode = 1;
+    bool enableCommandBlock = true;
+    int functionPermissionLevel = 2;
+    bool pvpEnabled = true;
+    bool allowFlight = false;
+    int spawnProtection = 16;
+    bool enforceSecureProfile = false;
+    PlayerListStore playerListStore;
+
+    if (dedicatedMode) {
+      const auto parsed = tuff::server::cli::parseDedicatedCli(argc, argv);
+      if (!parsed.ok) {
+        std::cerr << parsed.error << std::endl;
+        return parsed.exitCode;
+      }
+      const auto &dopt = parsed.options;
+      if (dopt.showHelp) {
+        std::cout << tuff::server::cli::dedicatedHelpText();
+        return 0;
+      }
+      if (dopt.showVersion) {
+        std::cout << tuff::server::cli::versionText(TUFF_ALLOCATOR_NAME);
+        return 0;
+      }
+      if (dopt.checkWorld.has_value()) {
+        AssetLocateOptions locOpts;
+        if (dopt.assetsDir.has_value())
+          locOpts.cliAssetsDir = *dopt.assetsDir;
+        locOpts.executableDir = AssetLocator::currentExecutableDir();
+        const auto assetRes = AssetLocator::locate(locOpts);
+        const auto layout = tuff::storage::WorldLayout::detect(*dopt.checkWorld);
+        const bool lockedByOther =
+            tuff::server::SessionLock::isLockedByOther(*dopt.checkWorld);
+        const auto report = tuff::storage::assessWorld(
+            layout, &assetRes, tuff::storage::AccessIntent::CheckOnly,
+            dopt.checkWorldFull, lockedByOther);
+        if (dopt.checkWorldJson)
+          std::cout << report.formatJson() << std::endl;
+        else
+          std::cout << report.formatText() << std::endl;
+        return report.exitCode();
+      }
+
+      const std::filesystem::path serverDir =
+          dopt.serverDir.empty() ? std::filesystem::path(".") : dopt.serverDir;
+      tuff::server::EulaCheckOptions eulaOpts;
+      eulaOpts.serverDir = serverDir;
+      eulaOpts.configPath = dopt.configPath;
+      eulaOpts.initSettings = dopt.initSettings;
+      eulaOpts.acceptEulaCli = dopt.acceptEula;
+      const auto eulaOut = tuff::server::runEulaAndInitFlow(eulaOpts);
+      if (eulaOut.status == tuff::server::EulaOutcome::Status::InitializedExitZero) {
+        std::cout << "[ServerMain/INFO]: Initialized configuration files in "
+                  << serverDir.string() << " (eula.txt, server.properties, tuff.toml)"
+                  << std::endl;
+        return 0;
+      }
+      if (eulaOut.status == tuff::server::EulaOutcome::Status::NotAgreedExitOne) {
+        for (const auto &line : eulaOut.promptLines)
+          std::cout << line << std::endl;
+        std::cout << "[Server thread/INFO]: 容器/CI 可设置 TUFF_EULA=TRUE 或使用 --accept-eula"
+                  << std::endl;
+        return 1;
+      }
+      if (eulaOut.status == tuff::server::EulaOutcome::Status::Error) {
+        std::cerr << "[ServerMain/ERROR]: " << eulaOut.error << std::endl;
+        return 1;
+      }
+
+      const std::filesystem::path tomlPath =
+          dopt.configPath.has_value() ? *dopt.configPath : (serverDir / "tuff.toml");
+      const auto tomlRes =
+          tuff::server::config::loadOrCreateTuffToml(tomlPath);
+      if (!tomlRes.ok) {
+        std::cerr << "[ServerMain/ERROR]: Failed to parse " << tomlPath.string()
+                  << ": " << tomlRes.error << std::endl;
+        return 2;
+      }
+      const std::filesystem::path propsPath = serverDir / "server.properties";
+      const ServerProperties baseProps =
+          ServerProperties::loadOrCreate(propsPath);
+
+      tuff::server::config::EffectiveConfigInput cfgIn;
+      cfgIn.dialect = tuff::server::cli::CliDialect::Dedicated;
+      cfgIn.cli = dopt;
+      cfgIn.toml = tomlRes.config;
+      cfgIn.serverProperties = baseProps;
+      cfgIn.eulaFileAgreed = eulaOut.eulaAgreed;
+      cfgIn.eulaFileOrigin = eulaOut.eulaPath.string();
+      const auto cfgRes = tuff::server::config::resolveEffectiveConfig(cfgIn);
+      if (!cfgRes.ok) {
+        std::cerr << "[ServerMain/ERROR]: Configuration error: " << cfgRes.error
+                  << std::endl;
+        return 2;
+      }
+      effectiveConfig = cfgRes.config;
+
+      // Setup structured logger (aligns with §6.1).
+      tuff::server::LoggerOptions logOpts;
+      if (auto lv = tuff::server::parseLogLevel(effectiveConfig->loggingLevel.value))
+        logOpts.minLevel = *lv;
+      if (effectiveConfig->consoleColor.value == "always")
+        logOpts.color = tuff::server::ColorMode::Always;
+      else if (effectiveConfig->consoleColor.value == "never")
+        logOpts.color = tuff::server::ColorMode::Never;
+      else
+        logOpts.color = tuff::server::ColorMode::Auto;
+      logOpts.logDir = serverDir / effectiveConfig->loggingDir.value;
+      logOpts.rotateDaily = (effectiveConfig->loggingRotate.value == "daily");
+      logOpts.compressRotated = effectiveConfig->loggingCompress.value;
+      logOpts.maxFiles = static_cast<std::size_t>(
+          std::max(0, effectiveConfig->loggingMaxFiles.value));
+      logOpts.async = false;
+      serverLogger = std::make_unique<tuff::server::ServerLogger>(logOpts);
+
+      serverLogger->info("ServerMain",
+                         "Starting TuffMC (Minecraft 26.1, protocol 775, DataVersion 4786)");
+      serverLogger->info("ServerMain", effectiveConfig->formatStartupSummary());
+      for (const auto &w : tomlRes.warnings)
+        serverLogger->warn("ServerMain", w);
+      for (const auto &w : effectiveConfig->warnings)
+        serverLogger->warn("ServerMain", w);
+
+      // 7-step AssetLocator discovery chain.
+      AssetLocateOptions locOpts;
+      if (dopt.assetsDir.has_value())
+        locOpts.cliAssetsDir = *dopt.assetsDir;
+      if (!effectiveConfig->assetsDir.value.empty())
+        locOpts.tomlAssetsDir = std::filesystem::path(effectiveConfig->assetsDir.value);
+      locOpts.executableDir = AssetLocator::currentExecutableDir();
+      const auto assetRes = AssetLocator::locate(locOpts);
+      if (!assetRes.ok) {
+        serverLogger->error("ServerMain", assetRes.formatError());
+        return 30;
+      }
+      serverLogger->info("ServerMain", assetRes.formatSummary());
+      assets = assetRes.categoryPath("protocol775");
+      if (std::filesystem::is_directory(assetRes.categoryPath("worldgen26_1")))
+        worldgenDirectory = assetRes.categoryPath("worldgen26_1");
+
+      // World compatibility preflight gate (A/B/C/D).
+      const std::filesystem::path worldDir =
+          serverDir / effectiveConfig->levelName.value;
+      readOnlyMode = effectiveConfig->readOnly.value;
+      safeMode = effectiveConfig->safeMode.value;
+      auto layout = tuff::storage::WorldLayout::detect(worldDir);
+      const bool lockedByOther =
+          tuff::server::SessionLock::isLockedByOther(worldDir);
+      auto accessIntent = readOnlyMode ? tuff::storage::AccessIntent::ReadOnly
+                                       : tuff::storage::AccessIntent::ReadWrite;
+      compatReport = tuff::storage::assessWorld(layout, &assetRes, accessIntent,
+                                                false, lockedByOther);
+
+      if (compatReport->tier == tuff::storage::CompatTier::D_Refuse) {
+        serverLogger->error("Server thread", compatReport->formatText());
+        return 30;
+      }
+      if (compatReport->tier == tuff::storage::CompatTier::C_NeedsUpgrade) {
+        if (!dopt.forceUpgrade) {
+          serverLogger->error("Server thread", compatReport->formatText());
+          serverLogger->error(
+              "Server thread",
+              "旧版本存档需要升级：请先备份，然后使用 --forceUpgrade（会自动备份到 ../backups）。仅浏览可用 --read-only。");
+          return 20;
+        }
+        tuff::storage::WorldUpgradeOptions upOpts;
+        upOpts.worldRoot = worldDir;
+        upOpts.backupsDir = serverDir / effectiveConfig->backupsDir.value;
+        upOpts.createBackup = effectiveConfig->backupBeforeForceUpgrade.value;
+        upOpts.verifyBackup = true;
+        upOpts.progressCallback = [&](const tuff::storage::UpgradeProgress &p) {
+          serverLogger->info("Server thread",
+                             "Upgrading [" + p.phase + "] " + p.dimensionId +
+                                 " chunks=" + std::to_string(p.upgradedChunks) +
+                                 "/" + std::to_string(p.totalChunks));
+        };
+        const auto upRes = tuff::storage::WorldUpgrader::run(upOpts);
+        if (!upRes.ok) {
+          serverLogger->error("Server thread",
+                              "World upgrade failed: " + upRes.errorMessage);
+          return 30;
+        }
+        serverLogger->info("Server thread",
+                           "World upgrade complete (backup=" +
+                               upRes.backupArchivePath.string() +
+                               ", upgraded_chunks=" +
+                               std::to_string(upRes.upgradedChunks) + ")");
+        layout = tuff::storage::WorldLayout::detect(worldDir);
+        compatReport = tuff::storage::assessWorld(
+            layout, &assetRes, accessIntent, false,
+            tuff::server::SessionLock::isLockedByOther(worldDir));
+        if (compatReport->tier == tuff::storage::CompatTier::D_Refuse ||
+            compatReport->tier == tuff::storage::CompatTier::C_NeedsUpgrade) {
+          serverLogger->error("Server thread", compatReport->formatText());
+          return compatReport->exitCode();
+        }
+      }
+      if (compatReport->tier == tuff::storage::CompatTier::B_ReadOnly) {
+        readOnlyMode = true;
+        if (lockedByOther) {
+          serverLogger->warn("Server thread",
+                             "World '" + worldDir.string() +
+                                 "' appears to be in use by another process; continuing in [READ-ONLY] mode.");
+        }
+      }
+
+      if (!readOnlyMode) {
+        std::string lockErr;
+        dedicatedLock =
+            tuff::server::SessionLock::acquire(worldDir, &lockErr);
+        if (!dedicatedLock.has_value()) {
+          serverLogger->error(
+              "Server thread",
+              "世界 '" + worldDir.string() +
+                  "' 正被另一个进程使用（session.lock 已锁定）：" + lockErr);
+          return 30;
+        }
+      }
+
+      // Apply effective config to runtime parameters.
+      loadedProps = effectiveConfig->toServerProperties(baseProps);
+      port = effectiveConfig->serverPort.value;
+      bindHost = effectiveConfig->serverIp.value.empty()
+                     ? std::string("0.0.0.0")
+                     : effectiveConfig->serverIp.value;
+      maxPlayers = effectiveConfig->maxPlayers.value;
+      motd = effectiveConfig->motd.value;
+      if (readOnlyMode && motd.find("[READ-ONLY]") == std::string::npos)
+        motd += " [READ-ONLY]";
+      options.onlineMode = effectiveConfig->onlineMode.value;
+      options.viewDistance =
+          std::clamp(effectiveConfig->viewDistance.value, 2, maxViewDistance);
+      options.ticketViewDistance =
+          std::clamp(effectiveConfig->viewDistance.value, 2, 32);
+      simulationDistance =
+          std::clamp(effectiveConfig->simulationDistance.value, 2, 32);
+      options.compressionThreshold =
+          effectiveConfig->networkCompressionThreshold.value;
+      defaultGameMode = effectiveConfig->gamemode.value;
+      enableCommandBlock = effectiveConfig->enableCommandBlock.value;
+      functionPermissionLevel = effectiveConfig->functionPermissionLevel.value;
+      pvpEnabled = effectiveConfig->pvp.value;
+      allowFlight = effectiveConfig->allowFlight.value;
+      spawnProtection = effectiveConfig->spawnProtection.value;
+      enforceSecureProfile = effectiveConfig->enforceSecureProfile.value;
+      worldgenThreads = std::max(0, effectiveConfig->threadsWorldgen.value);
+      tickReportEnabled = false;
+      ticketedWorldPath = worldDir;
+      adminDir = serverDir;
+
+      const std::string comp =
+          effectiveConfig->storageRegionCompression.value == "inherit"
+              ? effectiveConfig->regionFileCompression.value
+              : effectiveConfig->storageRegionCompression.value;
+      (void)tuff::region::configureCompression(comp);
+
+      playerListStore.setDirectory(adminDir);
+      playerListStore.setWhitelistEnabled(effectiveConfig->whiteList.value);
+      playerListStore.setEnforceWhitelist(
+          effectiveConfig->enforceWhitelist.value);
+      playerListStore.setMaxPlayers(maxPlayers);
+      playerListStore.setDefaultOpLevel(
+          effectiveConfig->opPermissionLevel.value);
+      playerListStore.loadAll(/*createMissing=*/!readOnlyMode);
+
+      if (!std::filesystem::exists(layout.levelDat()) && !readOnlyMode) {
+        requestedSeed = loadedProps->parsedLevelSeed().value_or(
+            ServerProperties::generateRandomSeed());
+      }
+
+      serverLogger->info("Server thread",
+                         "Starting minecraft server version 26.1");
+      serverLogger->info("Server thread", "Loading properties");
+      serverLogger->info("Server thread",
+                         "Default game type: " +
+                             std::to_string(defaultGameMode));
+      serverLogger->info("Server thread",
+                         "Starting Minecraft server on " +
+                             (bindHost == "0.0.0.0" ? std::string("*") : bindHost) +
+                             ":" + std::to_string(port));
+      if (!options.onlineMode) {
+        serverLogger->warn("Server thread",
+                           "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!");
+        serverLogger->warn("Server thread",
+                           "The server will make no attempt to authenticate usernames. Beware.");
+      }
+      serverLogger->info("Server thread",
+                         "Preparing level \"" + effectiveConfig->levelName.value + "\"");
+      serverLogger->info("Server thread",
+                         "World compat: " +
+                             std::string(tuff::storage::compatTierName(compatReport->tier)) +
+                             " | layout " +
+                             std::string(tuff::storage::layoutKindName(compatReport->layoutKind)));
+    } else {
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--help") {
@@ -1112,15 +1434,6 @@ int runServer(int argc, char **argv) {
       } else
         throw ProtocolError("unknown argument " + arg);
     }
-    std::optional<ServerProperties> loadedProps;
-    int defaultGameMode = 1;
-    bool enableCommandBlock = true;
-    int functionPermissionLevel = 2;
-    bool pvpEnabled = true;
-    bool allowFlight = false;
-    int spawnProtection = 16;
-    bool enforceSecureProfile = false;
-    PlayerListStore playerListStore;
     if (!serverPropertiesPath.empty()) {
       loadedProps = ServerProperties::loadOrCreate(serverPropertiesPath);
       if (!explicitPort)
@@ -1173,6 +1486,8 @@ int runServer(int argc, char **argv) {
       playerListStore.setMaxPlayers(maxPlayers);
       playerListStore.loadAll(/*createMissing=*/false);
     }
+    } // end Dev dialect parsing
+    (void)safeMode;
     (void)pvpEnabled;
     (void)allowFlight;
     (void)spawnProtection;
@@ -1277,7 +1592,8 @@ int runServer(int argc, char **argv) {
                     << " path=" << ticketedWorldPath.string() << std::endl;
         }
       }
-      ticketedLock = std::make_unique<TicketedWorldLock>(ticketedWorldPath);
+      if (!dedicatedMode)
+        ticketedLock = std::make_unique<TicketedWorldLock>(ticketedWorldPath);
       const std::string targetDim = requestedDimension.empty()
                                         ? std::string("minecraft:overworld")
                                         : requestedDimension;
@@ -1750,7 +2066,8 @@ int runServer(int argc, char **argv) {
              !c.transport->dead.load(std::memory_order_acquire);
     };
     const auto saveConnectionPlayerData = [&](Connection &c) {
-      if (!playerDataStorage || !c.session || c.playerUuidStr.empty())
+      if (readOnlyMode || !playerDataStorage || !c.session ||
+          c.playerUuidStr.empty())
         return;
       auto player = c.session->playerEntity();
       if (!player)
@@ -3532,8 +3849,55 @@ int runServer(int argc, char **argv) {
                             const CommandContext &) -> int {
                 src.success("commands.stop.stopping", {}, true);
                 stopRequested = 1;
+                tuff::server::requestStop();
                 return 1;
               }));
+      commands.registerCommand(
+          literal("tuff")
+              .requiresPermission(4)
+              .then(literal("status").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    std::ostringstream oss;
+                    oss << "TuffMC status: players=" << countPlayPlayers()
+                        << "/" << maxPlayers
+                        << " loaded_chunks=" << world.chunkMap().worldChunkCount()
+                        << " entities=" << world.entities.size()
+                        << " read_only=" << (readOnlyMode ? "true" : "false");
+                    if (compatReport) {
+                      oss << " compat="
+                          << tuff::storage::compatTierName(compatReport->tier);
+                    }
+                    src.success(oss.str());
+                    return 1;
+                  }))
+              .then(literal("config")
+                        .executes([&](const Context &, Source &src,
+                                      const CommandContext &) {
+                          if (effectiveConfig)
+                            src.success(effectiveConfig->formatConfigReport());
+                          else
+                            src.success("Running in Dev CLI dialect");
+                          return 1;
+                        })
+                        .then(argument("key", CmdNode::ArgumentKind::StringWord)
+                                  .executes([&](const Context &, Source &src,
+                                                const CommandContext &cc) {
+                                    if (effectiveConfig)
+                                      src.success(
+                                          effectiveConfig->formatConfigReport(
+                                              cc.getString("key")));
+                                    else
+                                      src.success("Running in Dev CLI dialect");
+                                    return 1;
+                                  })))
+              .then(literal("compat").executes(
+                  [&](const Context &, Source &src, const CommandContext &) {
+                    if (compatReport)
+                      src.success(compatReport->formatText());
+                    else
+                      src.success("World compat preflight not active (Dev mode)");
+                    return 1;
+                  })));
     }
     std::array<std::int64_t, 100> tickTimes{};
     std::int64_t aggregatedTickNanos = 0;
@@ -3547,11 +3911,25 @@ int runServer(int argc, char **argv) {
     double totalTickMilliseconds = 0, maxTickMilliseconds = 0;
     // Console front end: the same dispatcher the client uses, with a source at
     // owner level so the local operator can drive /tick without an op list.
+    if (dedicatedMode) {
+      tuff::server::installSignalHandlers();
+      if (serverLogger) {
+        const double elapsedSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          serverStartTime)
+                .count();
+        std::ostringstream doneMsg;
+        doneMsg << "Done (" << std::fixed << std::setprecision(3) << elapsedSec
+                << "s)! For help, type \"help\"";
+        serverLogger->info("Server thread", doneMsg.str());
+      }
+    }
     ConsoleInput console(consoleEnabled);
-    if (consoleEnabled)
+    if (consoleEnabled && !dedicatedMode)
       std::cout << "CONSOLE ready: type /tick ... (stop to shut down)"
                 << std::endl;
-    while (!stopRequested && (!maxTicks || ticks < maxTicks)) {
+    while (!stopRequested && !tuff::server::isStopRequested() &&
+           (!maxTicks || ticks < maxTicks)) {
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)
@@ -3593,10 +3971,13 @@ int runServer(int argc, char **argv) {
           for (const auto &message : source.messages) {
             std::cout << (message.failure ? "[FAIL] " : "")
                       << formatConsole(message) << std::endl;
-            // A broadcast line reaches connected players, like a vanilla server.
-            if (message.broadcast)
+            // A broadcast line reaches connected OPs in Dedicated mode (respecting
+            // log_admin_commands) or all players in Dev mode.
+            if (message.broadcast &&
+                (!dedicatedMode || world.rules.logAdminCommands))
               for (auto &c : connections)
-                if (isConnectionActive(*c)) {
+                if (isConnectionActive(*c) &&
+                    (!dedicatedMode || c->effectiveOpLevel >= 2)) {
                   c->session->sendCommandMessage(message);
                   flushConnection(c);
                 }
@@ -4088,14 +4469,24 @@ int runServer(int argc, char **argv) {
           }
       }
     }
-    // Detach and destroy all Sessions on the main/world thread while World and
-    // observers are still intact, before closing chunk managers or stopping
-    // NetworkWriter (which holds only ConnectionTransport).
+    // Graceful shutdown: in Dedicated mode send vanilla shutdown disconnect first,
+    // then save/detach sessions and skip disk writes in read-only mode.
+    if (dedicatedMode) {
+      if (serverLogger)
+        serverLogger->info("Server thread", "Stopping server");
+      for (auto &c : connections) {
+        if (c && isConnectionActive(*c)) {
+          if (!readOnlyMode)
+            saveConnectionPlayerData(*c);
+          kickConnection(*c, "multiplayer.disconnect.server_shutdown");
+        }
+      }
+    }
     for (auto &c : connections)
       if (c)
         detachConnection(*c);
     connections.clear();
-    if (worldSet) {
+    if (worldSet && !readOnlyMode) {
       if (!prewarmTickets.empty() && primaryTicketedLevel &&
           primaryTicketedLevel->chunkManager) {
         for (const ChunkTicketPos &cp : prewarmTickets)

@@ -348,7 +348,7 @@ void testAdvancementsCoreAndTriggers(const std::filesystem::path &scratchDir) {
             "tick/recipe_unlocked/effects_changed/used_totem/nether_travel must complete");
   }
 
-  // Test revoke and JSON persistence round-trip (<world>/advancements/<uuid>.json, DataVersion: 4786)
+  // Test revoke and JSON persistence round-trip (<world>/players/advancements/<uuid>.json, DataVersion: 4786)
   require(adv.revokeCriterion(reg, "custom:master_crafter", "has_diamond"),
           "revokeCriterion must succeed");
   require(!adv.isDone("custom:master_crafter"),
@@ -356,6 +356,9 @@ void testAdvancementsCoreAndTriggers(const std::filesystem::path &scratchDir) {
 
   const std::string uuid = "12345678-1234-3456-9abc-1234567890ab";
   const auto advPath = PlayerAdvancements::advancementFilePath(scratchDir, uuid);
+  require(advPath ==
+              scratchDir / "players" / "advancements" / (uuid + ".json"),
+          "advancementFilePath uses 26.1 players/advancements/<uuid>.json");
   adv.saveToFile(advPath);
   require(std::filesystem::exists(advPath), "advancements json must exist");
   {
@@ -405,9 +408,11 @@ void testStatsCounter(const std::filesystem::path &scratchDir) {
   require(dirty1.size() == 9, "expected 9 dirty stat entries");
   require(!stats.hasDirty(), "dirtySnapshot must clear dirty set");
 
-  // JSON save/load round-trip.
+  // JSON save/load round-trip (<world>/players/stats/<uuid>.json).
   const std::string uuid = "12345678-1234-3456-9abc-1234567890ab";
   const auto statsPath = ServerStatsCounter::statsFilePath(scratchDir, uuid);
+  require(statsPath == scratchDir / "players" / "stats" / (uuid + ".json"),
+          "statsFilePath uses 26.1 players/stats/<uuid>.json");
   stats.saveToFile(statsPath);
   require(std::filesystem::exists(statsPath), "stats json must exist");
   {

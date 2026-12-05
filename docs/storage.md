@@ -1,8 +1,60 @@
-# Anvil loading
+# Anvil loading & 26.1 storage layout
+
+> **Compatibility verification boundary**: Storage format behavior and bidirectional 26.1 layout rules documented here are verified against **read-only Java 26.1 sources** (`LevelResource`, `DimensionType`, `PrimaryLevelData`, `LevelStorageSource`, `FileFixerUpper`, `WorldOptions`, `SavedData`) and **C++ CTest regression suites**. **Live differential testing against an official 26.1 `server.jar` (V→T→V and T→V→T round-trips) has NOT been executed yet**; therefore, full production equivalence with a running JVM server is not claimed until that differential matrix is completed.
+
+## 26.1 `WorldLayout` & single source of truth
+
+`include/tuff/world/storage/world_layout.hpp` (`tuff::storage::WorldLayout`) defines the single canonical path resolver for every world directory, matching `LevelResource.java` and `DimensionType.getStorageFolder`:
+
+- **Root & locking**: `<root>/level.dat`, `<root>/level.dat_old`, `<root>/session.lock` (UTF-8 `"☃"` payload; POSIX `fcntl(F_SETLK)` on Linux and `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)` on Windows — Windows cross-process lock parity with Java `FileChannel.tryLock` remains to be confirmed in live differential testing).
+- **26.1 player data**:
+  - `<root>/players/data/<uuid>.dat` (and `.dat_old`)
+  - `<root>/players/stats/<uuid>.json`
+  - `<root>/players/advancements/<uuid>.json`
+- **All dimensions (including Overworld)**: `<root>/dimensions/<namespace>/<path>/{region,entities,poi}/r.x.z.mca` and `<root>/dimensions/<namespace>/<path>/data/minecraft/{chunk_tickets,raids,world_border,ender_dragon_fight}.dat` (`minecraft:overworld` lives under `dimensions/minecraft/overworld/`, not `<root>/region/`).
+- **Global SavedData & datapacks**: `<root>/data/<namespace>/<id>.dat`, `<root>/datapacks/`, `<root>/generated/`.
+
+`WorldLayout::detect(worldRoot)` performs pure read-only inspection (never creates directories or files) and classifies the directory into one of four `LayoutKind` states:
+
+| `LayoutKind` | Condition | Handling |
+|---|---|---|
+| `Modern26_1` | `level.dat` `DataVersion >= 4772` and no non-empty legacy directories (`playerdata/`, `DIM-1/region`, `DIM1/region`, `<root>/region`) | Canonical 26.1 layout |
+| `LegacyPre4772` | `DataVersion < 4772` | Routed to pre-flight gate Tier C (`--forceUpgrade` required) |
+| `Mixed` | `DataVersion >= 4772` while non-empty legacy directories (`.mca` or `.dat`) still exist | Dangerous half-upgraded state; rejected (Tier D) |
+| `Empty` | No `level.dat` / `level.dat_old` | Initialized as a fresh 26.1 `Modern26_1` layout |
+
+Runtime read/write paths do **not** silently fall back to legacy `DIM-1/`, `DIM1/`, or `<root>/region/` or silently upgrade `level.dat` without migrating directories; legacy upgrades are gated exclusively behind `WorldCompatReport` and `--forceUpgrade`.
+
+## `WorldCompatReport` pre-flight gates & `--forceUpgrade`
+
+`include/tuff/world/storage/world_compat.hpp` (`assessWorld`, also exposed via `tuff_server --check-world <dir> [--full] [--json]`) performs a strictly read-only inspection of `level.dat` / `level.dat_old`, `version` (`{19132, 19133}`), `DataVersion` (`4786`), `LayoutKind`, sampled region chunk DataVersions (up to 64 chunks per dimension, or exhaustive with `--full`), `DataPacks.Enabled`, `enabled_features` / `removed_features`, modeled custom dimensions, `session.lock` status, required assets, and backup disk space:
+
+| Tier | Exit code | Conditions | Behavior |
+|---|---|---|---|
+| **A (`A_ReadWrite`)** | `0` | `DataVersion == 4786`, `Modern26_1`, sampled chunks all `4786`, lock available, datapacks/features modeled | Normal read-write open |
+| **B (`B_ReadOnly`)** | `10` | Unknown datapack, unmodeled custom dimension, unknown `enabled_features`, or explicit `--read-only` | Read-only open (`[READ-ONLY]`); chunks, players, and SavedData are never written back |
+| **C (`C_NeedsUpgrade`)** | `20` | `DataVersion < 4786` (within C++ `DataFixer` floor), `LegacyPre4772` layout, or mixed chunk DataVersions | **Refused by default with zero disk writes**; requires `--forceUpgrade` |
+| **D (`D_Refuse`)** | `30` | `DataVersion > 4786`, invalid `version`, `Mixed` layout, `session.lock` conflict (read-write), DV below `DataFixer` floor, missing required assets, or insufficient backup space | Startup aborted with diagnostic paths and exit code `30` |
+
+When `--forceUpgrade` is explicitly passed for a Tier C world, `include/tuff/world/storage/world_upgrader.hpp` (`WorldUpgrader`) executes four ordered stages:
+1. Create and verify a full backup under `<backups>/<level>_<yyyyMMdd-HHmmss>` (default `../backups`, matching `makeWorldBackup`).
+2. Copy-on-write migrate legacy directories (`playerdata -> players/data`, `stats -> players/stats`, `advancements -> players/advancements`, `<root>/{region,entities,poi} -> dimensions/minecraft/overworld/...`, `DIM-1 -> dimensions/minecraft/the_nether`, `DIM1 -> dimensions/minecraft/the_end`, and legacy `level.dat` weather/border tags into SavedData) using temporary staging + atomic `rename`.
+3. Upgrade legacy chunks to `DataVersion = 4786` via C++ `DataFixer` with console progress reporting.
+4. Write `level.dat` `DataVersion = 4786` and `version = 19133` **last**, so an interrupted upgrade never strands a world in the `Mixed` state.
+
+## `level.dat` (`version=19133`) & `world_gen_settings.dat`
+
+- **`level.dat` `version = 19133`**: Both new-world creation (`ensureWorldDirectory`) and `level.dat` saves always write `Data.version = 19133` (int), matching `PrimaryLevelData.setTagData` so vanilla 26.1 `makeLevelSummary` does not reject the world with `Unknown data version: 0`. Retained unknown fields in the `level.dat` template are preserved across saves, and legacy `level.dat` fields migrated to 26.1 SavedData files are not re-injected into 26.1 `level.dat`.
+- **`world_gen_settings.dat` (`data/minecraft/world_gen_settings.dat`)**:
+  - Reads `DataVersion: 4786` and `data.seed` (falling back to embedded `level.dat/Data.WorldGenSettings.seed` only for legacy compatibility).
+  - Writes complete `biome_source` definitions for built-in dimensions (Overworld `minecraft:multi_noise` with `preset: "minecraft:overworld"`, Nether `preset: "minecraft:nether"`, End `minecraft:the_end`), `settings`, and `generate_structures` (matching `WorldOptions.java`, replacing `generate_features`), while preserving any unknown fields read from existing files.
+  - For dedicated new-world creation, an empty `level-seed` generates a random 64-bit seed via `std::random_device`, and non-numeric `level-seed` strings follow Java `WorldOptions.parseSeed` / `String.hashCode()` over **UTF-16 code units** (`h = 31 * h + codeUnit`, int32 wrap, sign-extended to `int64_t`).
+
+## Anvil loading
 
 Saved tick import now follows vanilla's per-chunk `LevelChunkTicks.unpack`: signed subTickOrder values `-N..-1` in saved-list order, with duplicate pending entries retained in the queue. Live new ticks use nonnegative sequence values. This was verified by the [SafeSave-inspired ordering probes](../validation/safesave_order/README.md).
 
-The reader opens `level.dat` from the world directory and `r.x.z.mca` files from a caller-selected dimension's `region` directory. `dimensionRegionDirectory` / `defaultRegionDirectory` resolves 26.1's `dimensions/<namespace>/<path>/region` (preferring `<world>/region` for `minecraft:overworld`, `DIM-1/region` for `minecraft:the_nether`, and `DIM1/region` for `minecraft:the_end` when modern folders are absent only if those legacy directories exist, and preferring modern `dimensions/minecraft/...` first). It reads `Data.Time` as the current game time, and `world_gen_settings.dat` (`data.dimensions`) parses builtin or inline `DimensionTypeSpec` entries with vertical bounds, environment attributes (`water_evaporates`, `fast_lava`), sky-light flags, and `default_clock`. Only chunks present on disk are loaded; absent chunks or absent dimensions are not generated. The reader checks chunk positions, region allocation and lengths, and preserves unknown block names and string properties rather than mapping them to air. The modern `sections` / `block_states` layout is supported; older chunk formats and data fixing are not implemented. World and chunk DataVersion must equal 4786 (26.1), and chunk status must be full; other versions and incomplete chunks are rejected because data fixing and generation are not implemented.
+The reader opens `level.dat` from the world directory and `r.x.z.mca` files from a caller-selected dimension's `region` directory via `WorldLayout`. It reads `Data.Time` as the current game time, and `world_gen_settings.dat` (`data.dimensions`) parses builtin or inline `DimensionTypeSpec` entries with vertical bounds, environment attributes (`water_evaporates`, `fast_lava`), sky-light flags, and `default_clock`. Only chunks present on disk are loaded when `--worldgen` is absent; absent chunks or absent dimensions are not generated. The reader checks chunk positions, region allocation and lengths, and preserves unknown block names and string properties rather than mapping them to air. In the read-only `--world` importer, `DataVersion` must equal `4786` (26.1) and chunk status must be `full`; legacy chunk upgrades belong to `--ticketed-world` / `--forceUpgrade` via `DataFixer` rather than silent mutation during read-only import.
 
 Section palette values use the modern non-spanning long layout with a minimum of four bits per block. Palette indices and exact packed-array lengths are checked. Single-entry palettes are expected to omit the packed data. Gzip, zlib, uncompressed, and vanilla legacy LZ4Block region records and external `.mcc` chunks are supported; LZ4 blocks are checked using their XXH32 checksums. `level.dat` must be gzip compressed.
 
@@ -30,6 +82,9 @@ With `--worldgen <dir>`, chunks missing from disk are generated by `WorldGenSche
 
 ## SavedData persistence
 
-`include/tuff/world/level/saved_data.hpp` / `src/world/level/saved_data.cpp` implement the `net.minecraft.world.level.saveddata.SavedData` contract shared by every `data/<ns>/<name>.dat` file: the dirty flag, a retained raw root document template (so unknown top-level and nested extension fields and their key order survive a rewrite), the `DataVersion == 4786` check, and the `saved_data::readGzipNbt` / `saved_data::writeGzipNbtAtomic` helpers now used for `level.dat`, `chunk_tickets.dat`, `world_clocks.dat`, `game_rules.dat` and `world_gen_settings.dat`. `WorldClocks` and `RandomSequences` are `SavedData` subclasses with their public API unchanged: `load()` returns the defaults for a missing file and rejects `DataVersion != 4786` with `nbt::Error`, and `saveIfDirty()` returns false without touching the disk while the object is clean.
+`include/tuff/world/level/saved_data.hpp` / `src/world/level/saved_data.cpp` implement the `net.minecraft.world.level.saveddata.SavedData` contract shared by every `data/<ns>/<name>.dat` file: the dirty flag, a retained raw root document template (so unknown top-level and nested extension fields and their key order survive a rewrite), the `DataVersion == 4786` check, and the `saved_data::readGzipNbt` / `saved_data::writeGzipNbtAtomic` helpers used for `level.dat`, `world_clocks.dat`, `game_rules.dat`, `world_gen_settings.dat`, `random_sequences.dat`, `weather.dat`, `custom_boss_events.dat`, `scheduled_events.dat`, `stopwatches.dat`, `wandering_trader.dat`, and dimension-scoped `chunk_tickets.dat`, `raids.dat`, `world_border.dat`, and `ender_dragon_fight.dat`. `WorldClocks` and `RandomSequences` are `SavedData` subclasses with their public API unchanged: `load()` returns the defaults for a missing file and rejects `DataVersion != 4786` with `nbt::Error`, and `saveIfDirty()` returns false without touching the disk while the object is clean.
+
+- **`weather.dat`**: Weather state persists to `<root>/data/minecraft/weather.dat` rather than injecting legacy weather fields into 26.1 `level.dat` (legacy `level.dat` weather tags are read only as an input fallback when `weather.dat` is absent).
+- **`custom_boss_events.dat` & `stopwatches.dat`**: Persist custom boss bars and `/stopwatch` state under `<root>/data/minecraft/`. For SavedData entries whose full runtime fields remain partially modeled (e.g., `scheduled_events.dat`, `wandering_trader.dat`), unknown NBT fields are preserved round-trip through the `SavedData` template and remaining gaps are marked `// TODO` in code.
 
 `writeGzipNbtAtomic` stages the payload in a same-directory file named `<name>.tmp.<serial>.<mixed>` created exclusively (`fopen("wbx")`, i.e. `O_CREAT|O_EXCL`), so an existing file is never truncated and a pre-planted symlink is never followed. Any write/flush/close failure removes the temporary before rethrowing, and the target is replaced by `rename` only after the payload is complete. With `keepOldBackup`, the previous `level.dat` is first copied to `level.dat_old` through the same exclusive-temporary + rename path, so the backup is always a complete, readable file. A failed save leaves the dirty flag set so the next autosave retries.

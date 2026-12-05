@@ -235,13 +235,16 @@ void testPlayerDataStorage(const std::filesystem::path &dir) {
 
   const std::string uuidStr = PlayerDataStorage::formatUuid(srcPlayer.uuid);
   const auto primaryPath = storage.playerFilePath(uuidStr);
-  require(std::filesystem::exists(primaryPath), "playerdata/<uuid>.dat created");
+  require(primaryPath == worldDir / "players" / "data" / (uuidStr + ".dat"),
+          "playerFilePath uses 26.1 players/data/<uuid>.dat");
+  require(std::filesystem::exists(primaryPath),
+          "players/data/<uuid>.dat created");
 
   // Save a second time to verify .dat_old backup creation
   srcPlayer.experienceLevel = 11;
   storage.save(srcPlayer, "minecraft:the_nether", /*respawnForced=*/true);
   require(std::filesystem::exists(storage.playerOldFilePath(uuidStr)),
-          "playerdata/<uuid>.dat_old backup created");
+          "players/data/<uuid>.dat_old backup created");
 
   const auto raw = storage.readRaw(uuidStr);
   require(raw.has_value(), "readRaw succeeds");

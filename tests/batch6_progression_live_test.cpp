@@ -103,8 +103,14 @@ void testPlayerDataAndSessionPersistence(const std::filesystem::path &scratch,
   prog.onItemCrafted("minecraft:crafting_table", 1, &player);
   prog.onEntityKilled("minecraft:zombie");
   prog.saveForPlayer(worldDir, uuidStr);
+  require(std::filesystem::exists(worldDir / "players" / "advancements" /
+                                  (uuidStr + ".json")),
+          "players/advancements/<uuid>.json created");
+  require(std::filesystem::exists(worldDir / "players" / "stats" /
+                                  (uuidStr + ".json")),
+          "players/stats/<uuid>.json created");
 
-  // Save playerdata/<uuid>.dat with recipeBook + preserved custom field.
+  // Save players/data/<uuid>.dat with recipeBook + preserved custom field.
   nbt::RootTag existingDoc;
   existingDoc.value = nbt::Tag::makeCompound();
   existingDoc.value.put("CustomUnknownTag", nbt::Tag::makeInt(98765));
@@ -112,6 +118,9 @@ void testPlayerDataAndSessionPersistence(const std::filesystem::path &scratch,
   PlayerDataStorage pds(worldDir);
   const nbt::Tag rbNbt = prog.saveRecipeBookNbt();
   pds.save(uuidStr, player, "minecraft:overworld", false, &existingDoc, &rbNbt);
+  require(std::filesystem::exists(worldDir / "players" / "data" /
+                                  (uuidStr + ".dat")),
+          "players/data/<uuid>.dat created");
 
   // 2. Reload into fresh ServerPlayer + SessionProgression.
   ServerPlayer restoredPlayer(world, {0.0, 64.0, 0.0}, "Alex");

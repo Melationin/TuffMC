@@ -148,11 +148,32 @@ ctest --test-dir build --output-on-failure -j8
 
 **3 · 运行**
 
+#### 快速开服（Dedicated 服务端模式）
+
+1. 将构建产物 `tuff_server` 与上一步提取的 `assets/` 放入服务端目录（或通过 `--assets` / `TUFF_ASSETS_DIR` 指定资产路径）。
+2. 初始化配置模板：`./tuff_server --init-settings`，按需编辑 `server.properties`（26.1 原版键）与 `tuff.toml`（线程、日志、备份等引擎选项）。
+3. 同意 EULA：将 `eula.txt` 中的 `eula=false` 改为 `eula=true`（容器 / CI 可传 `--accept-eula` 或设置 `TUFF_EULA=TRUE`）。
+4. 零参数启动：`./tuff_server`（或 `--server-dir /path/to/server`）。看到 `Done (x.xxxs)! For help, type "help"` 即可进服；控制台输入 `stop` 或按 Ctrl+C 优雅关服（二次 Ctrl+C 为紧急中止）。
+
+#### 从原版 26.1 服务端迁移
+
+1. **先停掉原版 `server.jar`**（`session.lock` 会阻止两个进程同时以读写模式打开同一世界）并做好备份。
+2. 无损预检：`./tuff_server --check-world ./world`
+   - **A 读写直开**：直接将 `tuff_server` 放入原版 26.1 服务端目录运行，沿用 `server.properties`、`ops.json`、`whitelist.json`、`players/*` 与维度目录。
+   - **B 只读**：存在尚未支持的数据包或自定义维度，可进服浏览但不会写回磁盘。
+   - **C 需升级**：1.21 等旧布局/旧版本存档，执行 `./tuff_server --forceUpgrade`（先自动备份到 `../backups`，再原子迁移至 26.1 布局并升级区块）。
+   - **D 拒绝**：例如未来版本存档、`Mixed` 半升级目录、锁冲突或缺少必需资产，按提示排查。
+3. 回到原版：在 TuffMC 执行 `stop` 优雅关服后，原版 `server.jar` 可直接打开同一目录。
+
+> 完整配置体系（`CLI > TUFF_* > tuff.toml > server.properties > 26.1 默认值`）、7 级资产发现链、Docker / systemd 部署与错误速查见 **[专用服务端用户手册](docs/server_guide.md)**；离线测试/CI 参数与机读 stdout 契约见 **[Dev/CI CLI 参考](docs/server_dev_cli.md)**。
+>
+> 兼容性边界：当前对原版 26.1 存档与配置的互通结论依据 **Java 26.1 源码对照**与 **C++ 回归测试**，真实官方 26.1 `server.jar` 双向差分尚未运行（见 [docs/compatibility.md](docs/compatibility.md)）。
+
 ```bash
-# 离线模拟器：内置示例 + 逐刻 JSON 快照
+# 离线红石/世界模拟器：内置示例 + 逐刻 JSON 快照
 ./build/tuff_cli --demo --ticks 10 --dump
 
-# 原生协议 775 服务端：加载票驱动 + 在线世界生成 + Anvil 写回
+# Dev/CI 模式（显式指定 --ticketed-world / --world / --ticks 时切换）
 ./build/tuff_server --bind 127.0.0.1 --port 25565 \
   --ticketed-world /path/to/save \
   --worldgen ./assets/worldgen26_1
@@ -184,7 +205,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 ## 文档与贡献 · Docs & contributing
 
-- **文档**：[docs/README.md](docs/README.md) · [docs/architecture.md](docs/architecture.md) · [docs/protocol775.md](docs/protocol775.md) · [docs/compatibility.md](docs/compatibility.md)
+- **文档**：[docs/README.md](docs/README.md) · [docs/server_guide.md](docs/server_guide.md) · [docs/server_dev_cli.md](docs/server_dev_cli.md) · [docs/architecture.md](docs/architecture.md) · [docs/protocol775.md](docs/protocol775.md) · [docs/compatibility.md](docs/compatibility.md)
 - **规范与进度**：[AGENTS.md](AGENTS.md) · [PLAN.md](PLAN.md) · [task/TASKS.md](task/TASKS.md)
 - **贡献要求**：行为修改以只读 26.1 Java 源码为依据（包括更新顺序与原版漏洞）；`tuff_core` 不得引入 `tuff/network/*`；未实现路径保留 `// TODO` 并在 `docs/` 说明；提交前 `ctest --test-dir build --output-on-failure` 必须 100% 通过。
 

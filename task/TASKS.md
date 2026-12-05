@@ -929,3 +929,29 @@
   - `tuff_block_light_benchmark`：`mean_pair_ms` `0.0962 ms -> 0.0788 ms`（**-18.1%**）。
   - `cmake --build build -j12` 全部 580 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**169 / 169 全部通过**（`21.21 s`）。
 - **明确没做**：未运行真实 26.1 JVM 服务端整图同种子光照差分测试。
+
+---
+
+### 2026-12-05 — 专用服务端启动/配置体系、用户文档与原版 26.1 世界直开兼容落地（172/172 CTest）
+
+- **设计依据**：按 Opus 5.5 设计方案（`tuff_server_ux_and_vanilla_world_design.md`）与 Java 26.1 只读源码（`Main.java`、`DedicatedServer.java`、`LevelResource.java`、`DimensionType.java`、`FileFixerUpper.java`、`PrimaryLevelData.java`、`NoiseBasedChunkGenerator.java`、`WorldOptions.java`、`Eula.java`）实现。
+- **核心改动**：
+  - **26.1 世界布局、预检门禁、无损升级与资产发现（`include/tuff/world/storage/{world_layout,world_compat,world_upgrader}.hpp`, `src/world/storage/*.cpp`, `include/tuff/core/asset_locator.hpp`, `src/core/asset_locator.cpp`, `player_data_storage.*`, `stats_counter.cpp`, `advancement_system.cpp`, `storage.cpp`, `server_worlds.cpp`）**：
+    - `WorldLayout` 统一 26.1 路径（`players/{data,stats,advancements}`、`dimensions/<ns>/<path>`、`data/<ns>/<id>.dat`）并只读探测 `Modern26_1`/`LegacyPre4772`/`Mixed`/`Empty`。
+    - `WorldCompatReport` 实现纯只读 A（读写直开，`0`）/ B（只读，`10`）/ C（需 `--forceUpgrade`，`20`）/ D（拒绝，`30`）四档预检门禁，彻底杜绝静默半升级改写。
+    - `WorldUpgrader` 实现 `--forceUpgrade` 先备份校验 → 原子迁移目录与 SavedData → 区块 DataFixer 升级 → 最后写 `level.dat`（`DataVersion=4786`、`version=19133`），含故障注入回滚测试。
+    - `AssetLocator` 实现 7 级资产发现链（`--assets > TUFF_ASSETS_DIR > tuff.toml > <exe>/assets > <exe>/../share/tuffmc/assets > <cwd>/assets > compiled-in`）与必需项显式报错。
+    - 双向兼容补齐：`level.dat` 写入 `version=19133`；`world_gen_settings.dat` 补全三维度 `biome_source` 与 `generate_structures`；持久化 `data/minecraft/{weather,custom_boss_events,stopwatches}.dat`。
+  - **双 CLI 方言、五层配置与 EULA（`include/tuff/server/{cli/dialect,config/toml_lite,config/effective_config,eula}.hpp`, `src/server/*`, `server_properties.*`）**：
+    - 全 `argv` 扫描区分 Dedicated 方言（零参数/`--server-dir`/`--init-settings`/`--accept-eula`/`--check-world`/`--forceUpgrade`/`--safeMode`/`--read-only`/`--nogui`）与 Dev/CI 方言（冻结现有 CTest 契约），混用返回退出码 2。
+    - 零依赖 `toml_lite` 解析器与 `EffectiveConfig` 五层优先级（`CLI > TUFF_* > tuff.toml > server.properties > 26.1 默认值`），强制原版键与引擎键空间分离，记录每项 `ConfigSource`/`origin`，未实现原版属性显式输出 `WARN`。
+    - `ServerProperties` 修复种子哈希为 Java UTF-16 `String.hashCode()`（含代理对），空 `level-seed` 新建世界随机化，默认保留注释与未知键写回（并支持 `vanilla` 模式）。
+  - **运行时运维与 `server_main.cpp` 集成（`include/tuff/server/{session_lock,logging,console_input,shutdown}.hpp`, `src/server/*.cpp`, `src/network/server_main.cpp`）**：
+    - 跨平台 `SessionLock`（Linux `fcntl` + Windows `LockFileEx` + UTF-8 `☃` + 只读探测）、结构化日志 `ServerLogger`（`[HH:MM:SS] [thread/LEVEL]: msg` + `logs/latest.log` 每日压缩滚动）与 `LangTranslator`、TTY 行编辑与非 TTY 管道降级 `ServerConsole`、异步信号安全的有序关服状态机 `ShutdownCoordinator`。
+    - `server_main.cpp` 接入完整 Dedicated 启动链、`/tuff status` / `/tuff config [key]` / `/tuff compat`、`log_admin_commands` 仅向 OP 广播，以及关服发送 `multiplayer.disconnect.server_shutdown` 与只读模式零写入。
+  - **用户文档（`README.md`, `docs/server_guide.md`, `docs/server_dev_cli.md`, `docs/storage.md`）**：补齐中文快速开服、原版 26.1 存档迁移、配置/环境变量参考、Docker/systemd 部署与 Dev CLI 契约文档。
+- **构建、实测与全量回归结果**：
+  - `tuff_core` 头文件防火墙校验零违规；`cmake --build build -j12` 全部目标 0 错误。
+  - `ctest --test-dir build --output-on-failure -j12`：**172 / 172 全部通过**（`30.95 s`，新增 `server_world_layout_compat`、`server_config_cli_eula`、`server_runtime_ux` 3 套回归测试，原有全部 smoke/协议测试 100% 保持通过）。
+  - 实机端到端 CLI 冒烟验证通过：`--version`、`--init-settings`、未同意 EULA 拦截（exit 1）、`--accept-eula --port 0` 0.536s 创建并启动 3 维度世界 + 执行 `tuff status` / `tuff config server-port` / `stop` 优雅停服、`--check-world` 输出 `A_ReadWrite (exit 0) | layout 26.1 | DV 4786 | version 19133`。
+- **明确没做**：尚未针对官方 26.1 `server.jar` 执行真实双向存档读写差分（`V→T→V` / `T→V→T`），兼容性结论仍限定在源码对照、C++ 回归与本地 CLI 实测；`--eraseCache`、`--recreateRegionFiles` 与 RCON/Query 保持显式 `TODO`/报错。

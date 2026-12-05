@@ -1,6 +1,7 @@
 #include "tuff/world/level/stats_counter.hpp"
 
 #include "picojson.h"
+#include "tuff/world/storage/world_layout.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -326,7 +327,7 @@ std::size_t ServerStatsCounter::size() const noexcept {
 std::filesystem::path
 ServerStatsCounter::statsFilePath(const std::filesystem::path &worldDir,
                                   std::string_view dashedUuid) {
-  return worldDir / "stats" / (std::string(dashedUuid) + ".json");
+  return storage::WorldLayout(worldDir).playerStats(dashedUuid);
 }
 
 std::string ServerStatsCounter::saveJson() const {

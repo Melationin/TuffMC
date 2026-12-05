@@ -3,11 +3,17 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tuff::net {
@@ -271,11 +277,217 @@ std::string_view gameModeName(int mode) noexcept {
   }
 }
 
-std::int32_t javaStringHashCode(std::string_view sv) noexcept {
-  std::uint32_t h = 0;
-  for (unsigned char c : sv)
-    h = 31u * h + static_cast<std::uint32_t>(c);
-  return static_cast<std::int32_t>(h);
+std::string trimJavaWhitespace(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() && static_cast<unsigned char>(sv[start]) <= 0x20u) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start && static_cast<unsigned char>(sv[end - 1]) <= 0x20u) {
+    --end;
+  }
+  return std::string(sv.substr(start, end - start));
+}
+
+bool isValidUtf8(std::string_view sv) noexcept {
+  const std::size_t n = sv.size();
+  std::size_t i = 0;
+  while (i < n) {
+    const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+    if (b0 <= 0x7Fu) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 >= n || (static_cast<unsigned char>(sv[i + 1]) & 0xC0u) != 0x80u)
+        return false;
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      if (i + 2 >= n)
+        return false;
+      const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
+        return false;
+      if (b0 == 0xE0u && b1 < 0xA0u)
+        return false; // overlong
+      if (b0 == 0xEDu && b1 >= 0xA0u)
+        return false; // UTF-16 surrogate
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      if (i + 3 >= n)
+        return false;
+      const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(sv[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(sv[i + 3]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+          (b3 & 0xC0u) != 0x80u)
+        return false;
+      if (b0 == 0xF0u && b1 < 0x90u)
+        return false; // overlong
+      if (b0 == 0xF4u && b1 > 0x8Fu)
+        return false; // > U+10FFFF
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::int64_t> parseJavaLongStrict(std::string_view sv) noexcept {
+  if (sv.empty())
+    return std::nullopt;
+  std::size_t i = 0;
+  bool negative = false;
+  if (sv[i] == '-') {
+    negative = true;
+    ++i;
+  } else if (sv[i] == '+') {
+    ++i;
+  }
+  if (i >= sv.size())
+    return std::nullopt;
+  constexpr std::uint64_t kMaxPos =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  constexpr std::uint64_t kMaxNeg = kMaxPos + 1ULL;
+  const std::uint64_t limit = negative ? kMaxNeg : kMaxPos;
+  std::uint64_t acc = 0;
+  for (; i < sv.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(sv[i]);
+    if (c < '0' || c > '9')
+      return std::nullopt;
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (acc > (limit - digit) / 10ULL)
+      return std::nullopt;
+    acc = acc * 10ULL + digit;
+  }
+  if (negative) {
+    if (acc == kMaxNeg)
+      return std::numeric_limits<std::int64_t>::min();
+    return -static_cast<std::int64_t>(acc);
+  }
+  return static_cast<std::int64_t>(acc);
+}
+
+struct ParsedPropertyBlock {
+  bool isEntry = false;
+  std::vector<std::string> rawLines;
+  std::string key;
+  std::string value;
+};
+
+std::vector<std::string> splitPhysicalLines(std::string_view text) {
+  std::vector<std::string> rawLines;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    std::string_view line = nl == std::string_view::npos
+                                ? text.substr(pos)
+                                : text.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r')
+      line.remove_suffix(1);
+    rawLines.emplace_back(line);
+    if (nl == std::string_view::npos)
+      break;
+    pos = nl + 1;
+  }
+  return rawLines;
+}
+
+std::pair<std::string, std::string> parseLogicalPropertyLine(std::string_view logical) {
+  std::size_t keyEnd = 0;
+  bool escaped = false;
+  bool hasSep = false;
+  char sepChar = '\0';
+  for (; keyEnd < logical.size(); ++keyEnd) {
+    const char c = logical[keyEnd];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c == '\\') {
+      escaped = true;
+      continue;
+    }
+    if (c == '=' || c == ':' || isPropWhitespace(c)) {
+      hasSep = true;
+      sepChar = c;
+      break;
+    }
+  }
+
+  std::string_view rawKey = logical.substr(0, keyEnd);
+  std::string_view rawVal;
+  if (hasSep) {
+    std::size_t valStart = keyEnd;
+    if (isPropWhitespace(sepChar)) {
+      while (valStart < logical.size() && isPropWhitespace(logical[valStart]))
+        ++valStart;
+      if (valStart < logical.size() &&
+          (logical[valStart] == '=' || logical[valStart] == ':')) {
+        ++valStart;
+      }
+    } else {
+      ++valStart;
+    }
+    while (valStart < logical.size() && isPropWhitespace(logical[valStart]))
+      ++valStart;
+    rawVal = logical.substr(valStart);
+  }
+  return {unescapeJavaProperty(rawKey), unescapeJavaProperty(rawVal)};
+}
+
+std::vector<ParsedPropertyBlock> parsePropertyBlocks(std::string_view text) {
+  std::vector<ParsedPropertyBlock> blocks;
+  const std::vector<std::string> rawLines = splitPhysicalLines(text);
+  for (std::size_t li = 0; li < rawLines.size(); ++li) {
+    const std::string &line = rawLines[li];
+    std::size_t start = 0;
+    while (start < line.size() && isPropWhitespace(line[start]))
+      ++start;
+    if (start == line.size() || line[start] == '#' || line[start] == '!') {
+      // Avoid emitting an artificial trailing empty block caused by final '\n'.
+      if (li + 1 == rawLines.size() && line.empty())
+        continue;
+      ParsedPropertyBlock blk;
+      blk.isEntry = false;
+      blk.rawLines.push_back(line);
+      blocks.push_back(std::move(blk));
+      continue;
+    }
+
+    ParsedPropertyBlock blk;
+    blk.isEntry = true;
+    blk.rawLines.push_back(line);
+    std::string logical = line.substr(start);
+    while (!logical.empty()) {
+      std::size_t backslashes = 0;
+      for (std::size_t idx = logical.size(); idx > 0 && logical[idx - 1] == '\\';
+           --idx) {
+        ++backslashes;
+      }
+      if ((backslashes % 2) == 0 || li + 1 >= rawLines.size())
+        break;
+      logical.pop_back();
+      const std::string &nextLine = rawLines[++li];
+      blk.rawLines.push_back(nextLine);
+      std::size_t nextStart = 0;
+      while (nextStart < nextLine.size() && isPropWhitespace(nextLine[nextStart]))
+        ++nextStart;
+      logical.append(nextLine, nextStart, std::string::npos);
+    }
+
+    auto [k, v] = parseLogicalPropertyLine(logical);
+    blk.key = std::move(k);
+    blk.value = std::move(v);
+    blocks.push_back(std::move(blk));
+  }
+  return blocks;
 }
 
 } // namespace
@@ -494,11 +706,70 @@ std::map<std::string, std::string> ServerProperties::toRawMap() const {
 }
 
 ServerProperties ServerProperties::parse(std::string_view text) {
-  return fromRawMap(parseJavaProperties(text));
+  ServerProperties props = fromRawMap(parseJavaProperties(text));
+  props.sourceText = std::string(text);
+  return props;
 }
 
 std::string ServerProperties::serialize() const {
-  return writeJavaProperties(toRawMap());
+  return serialize(PropertiesWriteMode::Preserve);
+}
+
+std::string ServerProperties::serialize(PropertiesWriteMode mode) const {
+  const std::map<std::string, std::string> currentMap = toRawMap();
+  if (mode == PropertiesWriteMode::Vanilla || !sourceText.has_value()) {
+    return writeJavaProperties(currentMap);
+  }
+
+  const std::vector<ParsedPropertyBlock> blocks =
+      parsePropertyBlocks(*sourceText);
+  std::unordered_map<std::string, std::size_t> lastIdx;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    if (blocks[i].isEntry)
+      lastIdx[blocks[i].key] = i;
+  }
+
+  std::ostringstream out;
+  std::set<std::string> emitted;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    const ParsedPropertyBlock &blk = blocks[i];
+    if (!blk.isEntry) {
+      for (const std::string &l : blk.rawLines)
+        out << l << "\n";
+      continue;
+    }
+
+    auto curIt = currentMap.find(blk.key);
+    if (curIt == currentMap.end())
+      continue;
+
+    const bool isLast = (lastIdx[blk.key] == i);
+    if (!isLast) {
+      // Preserve earlier duplicate only if its value already matches final value.
+      if (curIt->second == blk.value) {
+        for (const std::string &l : blk.rawLines)
+          out << l << "\n";
+      }
+      continue;
+    }
+
+    if (curIt->second == blk.value) {
+      for (const std::string &l : blk.rawLines)
+        out << l << "\n";
+    } else {
+      out << escapeJavaProperty(blk.key, true) << "="
+          << escapeJavaProperty(curIt->second, false) << "\n";
+    }
+    emitted.insert(blk.key);
+  }
+
+  for (const auto &[k, v] : currentMap) {
+    if (emitted.find(k) == emitted.end()) {
+      out << escapeJavaProperty(k, true) << "=" << escapeJavaProperty(v, false)
+          << "\n";
+    }
+  }
+  return out.str();
 }
 
 ServerProperties ServerProperties::load(const std::filesystem::path &path) {
@@ -507,21 +778,31 @@ ServerProperties ServerProperties::load(const std::filesystem::path &path) {
     throw std::runtime_error("cannot open server.properties: " + path.string());
   std::ostringstream buf;
   buf << in.rdbuf();
-  return parse(buf.str());
+  std::string raw = buf.str();
+  if (!isValidUtf8(raw)) {
+    // Align with Settings.java:34-96: UTF-8 first, fallback to ISO-8859-1.
+    std::string decoded;
+    decoded.reserve(raw.size() * 2);
+    for (unsigned char b : raw)
+      appendUtf8Codepoint(decoded, static_cast<std::uint32_t>(b));
+    raw = std::move(decoded);
+  }
+  return parse(raw);
 }
 
 ServerProperties ServerProperties::loadOrCreate(
-    const std::filesystem::path &path) {
+    const std::filesystem::path &path, PropertiesWriteMode mode) {
   std::error_code ec;
   if (std::filesystem::exists(path, ec) && !ec) {
     return load(path);
   }
   ServerProperties defaults;
-  defaults.save(path);
+  defaults.save(path, mode);
   return defaults;
 }
 
-void ServerProperties::save(const std::filesystem::path &path) const {
+void ServerProperties::save(const std::filesystem::path &path,
+                            PropertiesWriteMode mode) const {
   const auto parent = path.parent_path();
   if (!parent.empty()) {
     std::error_code ec;
@@ -531,7 +812,7 @@ void ServerProperties::save(const std::filesystem::path &path) const {
                                ": " + ec.message());
     }
   }
-  const std::string data = serialize();
+  const std::string data = serialize(mode);
   const auto tmp = path.parent_path() /
                    (path.filename().string() + ".tmp");
   {
@@ -554,20 +835,183 @@ void ServerProperties::save(const std::filesystem::path &path) const {
   }
 }
 
-std::optional<std::int64_t> ServerProperties::parsedLevelSeed() const {
-  const std::string trimmed = trimAscii(levelSeed);
+std::int32_t ServerProperties::javaStringHashCodeUtf16(std::string_view utf8) {
+  std::uint32_t h = 0;
+  const std::size_t n = utf8.size();
+  std::size_t i = 0;
+  auto feedUnit = [&h](std::uint32_t codeUnit) {
+    h = 31u * h + (codeUnit & 0xFFFFu);
+  };
+  while (i < n) {
+    const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+    std::uint32_t cp = 0xFFFDu;
+    if (b0 <= 0x7Fu) {
+      cp = b0;
+      ++i;
+    } else if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u) {
+      cp = (static_cast<std::uint32_t>(b0 & 0x1Fu) << 6) |
+           static_cast<std::uint32_t>(static_cast<unsigned char>(utf8[i + 1]) &
+                                      0x3Fu);
+      i += 2;
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(utf8[i + 2]) & 0xC0u) == 0x80u) {
+      const std::uint32_t candidate =
+          (static_cast<std::uint32_t>(b0 & 0x0Fu) << 12) |
+          (static_cast<std::uint32_t>(
+               static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu)
+           << 6) |
+          static_cast<std::uint32_t>(static_cast<unsigned char>(utf8[i + 2]) &
+                                     0x3Fu);
+      if (candidate >= 0x800u && !(candidate >= 0xD800u && candidate <= 0xDFFFu)) {
+        cp = candidate;
+        i += 3;
+      } else {
+        ++i;
+      }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(utf8[i + 2]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(utf8[i + 3]) & 0xC0u) == 0x80u) {
+      const std::uint32_t candidate =
+          (static_cast<std::uint32_t>(b0 & 0x07u) << 18) |
+          (static_cast<std::uint32_t>(
+               static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu)
+           << 12) |
+          (static_cast<std::uint32_t>(
+               static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu)
+           << 6) |
+          static_cast<std::uint32_t>(static_cast<unsigned char>(utf8[i + 3]) &
+                                     0x3Fu);
+      if (candidate >= 0x10000u && candidate <= 0x10FFFFu) {
+        cp = candidate;
+        i += 4;
+      } else {
+        ++i;
+      }
+    } else {
+      ++i;
+    }
+
+    if (cp <= 0xFFFFu) {
+      feedUnit(cp);
+    } else {
+      const std::uint32_t v = cp - 0x10000u;
+      feedUnit(0xD800u + (v >> 10));
+      feedUnit(0xDC00u + (v & 0x3FFu));
+    }
+  }
+  return static_cast<std::int32_t>(h);
+}
+
+std::int64_t ServerProperties::generateRandomSeed() {
+  std::random_device rd;
+  const std::uint64_t hi = static_cast<std::uint64_t>(rd());
+  const std::uint64_t lo = static_cast<std::uint64_t>(rd());
+  return static_cast<std::int64_t>((hi << 32) | (lo & 0xFFFFFFFFULL));
+}
+
+std::optional<std::int64_t> ServerProperties::parseLevelSeed(
+    std::string_view rawSeed) {
+  const std::string trimmed = trimJavaWhitespace(rawSeed);
   if (trimmed.empty())
     return std::nullopt;
-  try {
-    std::size_t idx = 0;
-    const long long val = std::stoll(trimmed, &idx, 10);
-    if (idx == trimmed.size() && val != 0)
-      return static_cast<std::int64_t>(val);
-    if (idx == trimmed.size() && val == 0)
-      return static_cast<std::int64_t>(0);
-  } catch (...) {
-  }
-  return static_cast<std::int64_t>(javaStringHashCode(trimmed));
+  if (const auto parsed = parseJavaLongStrict(trimmed))
+    return *parsed;
+  return static_cast<std::int64_t>(javaStringHashCodeUtf16(trimmed));
+}
+
+std::optional<std::int64_t> ServerProperties::parsedLevelSeed() const {
+  return parseLevelSeed(levelSeed);
+}
+
+const std::vector<std::string_view> &ServerProperties::knownVanillaKeys() {
+  static const std::vector<std::string_view> kKeys = {
+      "accepts-transfers",
+      "allow-flight",
+      "allow-nether",
+      "announce-player-achievements",
+      "broadcast-console-to-ops",
+      "broadcast-rcon-to-ops",
+      "bug-report-link",
+      "debug",
+      "difficulty",
+      "enable-code-of-conduct",
+      "enable-command-block",
+      "enable-jmx-monitoring",
+      "enable-query",
+      "enable-rcon",
+      "enable-status",
+      "enforce-secure-profile",
+      "enforce-whitelist",
+      "entity-broadcast-range-percentage",
+      "force-gamemode",
+      "function-permission-level",
+      "gamemode",
+      "generate-structures",
+      "generator-settings",
+      "hardcore",
+      "hide-online-players",
+      "initial-disabled-packs",
+      "initial-enabled-packs",
+      "level-name",
+      "level-seed",
+      "level-type",
+      "log-ips",
+      "management-server-allowed-origins",
+      "management-server-enabled",
+      "management-server-host",
+      "management-server-port",
+      "management-server-secret",
+      "management-server-tls-enabled",
+      "management-server-tls-keystore",
+      "management-server-tls-keystore-password",
+      "max-chained-neighbor-updates",
+      "max-players",
+      "max-tick-time",
+      "max-world-size",
+      "motd",
+      "network-compression-threshold",
+      "online-mode",
+      "op-permission-level",
+      "pause-when-empty-seconds",
+      "player-idle-timeout",
+      "prevent-proxy-connections",
+      "pvp",
+      "query.port",
+      "rate-limit",
+      "rcon.password",
+      "rcon.port",
+      "region-file-compression",
+      "require-resource-pack",
+      "resource-pack",
+      "resource-pack-hash",
+      "resource-pack-id",
+      "resource-pack-prompt",
+      "resource-pack-sha1",
+      "server-ip",
+      "server-port",
+      "simulation-distance",
+      "spawn-animals",
+      "spawn-monsters",
+      "spawn-npcs",
+      "spawn-protection",
+      "status-heartbeat-interval",
+      "sync-chunk-writes",
+      "text-filtering-config",
+      "text-filtering-version",
+      "use-native-transport",
+      "view-distance",
+      "white-list",
+  };
+  return kKeys;
+}
+
+bool ServerProperties::isKnownVanillaKey(std::string_view key) {
+  static const std::unordered_set<std::string_view> kSet(
+      knownVanillaKeys().begin(), knownVanillaKeys().end());
+  return kSet.find(key) != kSet.end();
 }
 
 } // namespace tuff::net

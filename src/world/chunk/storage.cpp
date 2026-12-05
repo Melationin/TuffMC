@@ -9,6 +9,8 @@
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/storage/world_layout.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 #include <algorithm>
 #include <bit>
 #include <climits>
@@ -1408,7 +1410,8 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     }
   }
   const auto settingsPath =
-      worldDir / "data" / "minecraft" / "world_gen_settings.dat";
+      storage::WorldLayout(worldDir).globalSavedData("minecraft",
+                                                     "world_gen_settings");
   worldgen::WorldGenSettingsSpec worldGenSpec;
   if (std::filesystem::exists(settingsPath)) {
     auto settings = nbt::parse(nbt::decompress(file(settingsPath), 31));
@@ -1417,39 +1420,31 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
           "unsupported world generation DataVersion (expected 26.1: 4786)");
     const Tag &settingsData = required(settings, "data", 10);
     result.seed = required(settingsData, "seed", 4).asNumber();
-    if (settingsData.get("generate_features")) {
-      worldGenSpec.generateFeatures =
-          boolOr(settingsData, "generate_features", true);
-    } else if (settingsData.get("generate_structures")) {
+    if (settingsData.get("generate_structures")) {
       worldGenSpec.generateFeatures =
           boolOr(settingsData, "generate_structures", true);
+    } else if (settingsData.get("generate_features")) {
+      worldGenSpec.generateFeatures =
+          boolOr(settingsData, "generate_features", true);
     }
     if (const Tag *dims = settingsData.get("dimensions"))
       result.dimensions = parseDimensionsCompound(*dims, &worldGenSpec);
   } else if (auto settings = dataTag.get("WorldGenSettings")) {
     result.seed = required(*settings, "seed", 4).asNumber();
-    if (settings->get("generate_features")) {
-      worldGenSpec.generateFeatures =
-          boolOr(*settings, "generate_features", true);
-    } else if (settings->get("generate_structures")) {
+    if (settings->get("generate_structures")) {
       worldGenSpec.generateFeatures =
           boolOr(*settings, "generate_structures", true);
+    } else if (settings->get("generate_features")) {
+      worldGenSpec.generateFeatures =
+          boolOr(*settings, "generate_features", true);
     }
     if (const Tag *dims = settings->get("dimensions"))
       result.dimensions = parseDimensionsCompound(*dims, &worldGenSpec);
   }
   worldgen::registerParsedWorldGenSettings(worldDir, std::move(worldGenSpec));
-  result.clearWeatherTime = intOr(dataTag, "clearWeatherTime", 0);
-  result.rainTime = intOr(dataTag, "rainTime", 0);
-  result.thunderTime = intOr(dataTag, "thunderTime", 0);
-  result.raining = boolOr(dataTag, "raining", false);
-  result.thundering = boolOr(dataTag, "thundering", false);
-  const bool hasLevelWeather =
-      dataTag.get("clearWeatherTime") || dataTag.get("rainTime") ||
-      dataTag.get("thunderTime") || dataTag.get("raining") ||
-      dataTag.get("thundering");
-  const auto weatherPath = worldDir / "data" / "minecraft" / "weather.dat";
-  if (!hasLevelWeather && std::filesystem::exists(weatherPath)) {
+  const auto weatherPath =
+      storage::WorldLayout(worldDir).globalSavedData("minecraft", "weather");
+  if (std::filesystem::exists(weatherPath)) {
     const auto bytes = file(weatherPath);
     const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
     auto weatherRoot =
@@ -1462,6 +1457,12 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     result.thunderTime = intOr(wData, "thunder_time", 0);
     result.raining = boolOr(wData, "raining", false);
     result.thundering = boolOr(wData, "thundering", false);
+  } else {
+    result.clearWeatherTime = intOr(dataTag, "clearWeatherTime", 0);
+    result.rainTime = intOr(dataTag, "rainTime", 0);
+    result.thunderTime = intOr(dataTag, "thunderTime", 0);
+    result.raining = boolOr(dataTag, "raining", false);
+    result.thundering = boolOr(dataTag, "thundering", false);
   }
   if (result.dimensions.empty())
     result.dimensions = discoverFallbackDimensions(worldDir);
@@ -2081,9 +2082,13 @@ void savePersistentTickets(const std::filesystem::path &path,
 
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata) {
+  nbt::RootTag rootToSave = metadata.levelRoot;
+  if (Tag *data = rootToSave.value.get("Data"); data && data->isCompound()) {
+    data->put("version", Tag::makeInt(storage::kRegionFormatAnvil));
+  }
   // 先写同目录临时文件，再原子替换，并把替换前的 level.dat 保留为 level.dat_old。
-  saved_data::writeGzipNbtAtomic(worldDir / "level.dat", metadata.levelRoot,
-                                 /*keepOldBackup=*/true);
+  saved_data::writeGzipNbtAtomic(storage::WorldLayout(worldDir).levelDat(),
+                                 rootToSave, /*keepOldBackup=*/true);
 }
 
 namespace {
@@ -2149,29 +2154,23 @@ void saveWorldGameRules(const std::filesystem::path &worldDir,
 
 bool ensureWorldDirectory(const std::filesystem::path &worldDir,
                           std::int64_t seed) {
-  const auto levelPath = worldDir / "level.dat";
+  const storage::WorldLayout layout(worldDir);
+  const auto levelPath = layout.levelDat();
   if (std::filesystem::exists(levelPath))
     return false;
 
   std::filesystem::create_directories(worldDir / "data" / "minecraft");
-  std::filesystem::create_directories(worldDir / "dimensions" / "minecraft" /
-                                      "overworld" / "region");
-  std::filesystem::create_directories(worldDir / "dimensions" / "minecraft" /
-                                      "the_nether" / "region");
-  std::filesystem::create_directories(worldDir / "dimensions" / "minecraft" /
-                                      "the_end" / "region");
+  std::filesystem::create_directories(layout.regionDir("minecraft:overworld"));
+  std::filesystem::create_directories(layout.regionDir("minecraft:the_nether"));
+  std::filesystem::create_directories(layout.regionDir("minecraft:the_end"));
 
   nbt::RootTag levelRoot;
   levelRoot.name = "";
   levelRoot.value = makeCompoundTag();
   Tag data = makeCompoundTag();
   setTag(data, "DataVersion", makeIntTag(4786));
+  setTag(data, "version", makeIntTag(storage::kRegionFormatAnvil));
   setTag(data, "Time", makeLongTag(0));
-  setTag(data, "clearWeatherTime", makeIntTag(0));
-  setTag(data, "rainTime", makeIntTag(0));
-  setTag(data, "thunderTime", makeIntTag(0));
-  setTag(data, "raining", makeByteTag(0));
-  setTag(data, "thundering", makeByteTag(0));
   const std::string levelName = worldDir.filename().empty()
                                     ? std::string("world")
                                     : worldDir.filename().string();
@@ -2190,6 +2189,8 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
   setTag(dataPacks, "Enabled", std::move(enabled));
   setTag(dataPacks, "Disabled", std::move(disabled));
   setTag(data, "DataPacks", std::move(dataPacks));
+  setTag(data, "enabled_features",
+         Tag::makeList(8, {makeStringTag("minecraft:vanilla")}));
 
   setTag(levelRoot.value, "Data", std::move(data));
   saved_data::writeGzipNbtAtomic(levelPath, levelRoot);
@@ -2200,32 +2201,12 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
   setTag(settingsRoot.value, "DataVersion", makeIntTag(4786));
   Tag settingsData = makeCompoundTag();
   setTag(settingsData, "seed", makeLongTag(seed));
-  setTag(settingsData, "generate_features", makeByteTag(1));
-
-  Tag dims = makeCompoundTag();
-  const struct {
-    const char *id;
-    const char *type;
-    const char *settings;
-  } builtinDims[] = {
-      {"minecraft:overworld", "minecraft:overworld", "minecraft:overworld"},
-      {"minecraft:the_nether", "minecraft:the_nether", "minecraft:nether"},
-      {"minecraft:the_end", "minecraft:the_end", "minecraft:end"},
-  };
-  for (const auto &spec : builtinDims) {
-    Tag entry = makeCompoundTag();
-    setTag(entry, "type", makeStringTag(spec.type));
-    Tag gen = makeCompoundTag();
-    setTag(gen, "type", makeStringTag("minecraft:noise"));
-    setTag(gen, "settings", makeStringTag(spec.settings));
-    setTag(entry, "generator", std::move(gen));
-    setTag(dims, spec.id, std::move(entry));
-  }
-  setTag(settingsData, "dimensions", std::move(dims));
+  setTag(settingsData, "generate_structures", makeByteTag(1));
   setTag(settingsRoot.value, "data", std::move(settingsData));
+  storage::normalizeWorldGenSettingsDocument(settingsRoot, seed);
 
   const auto settingsPath =
-      worldDir / "data" / "minecraft" / "world_gen_settings.dat";
+      layout.globalSavedData("minecraft", "world_gen_settings");
   saved_data::writeGzipNbtAtomic(settingsPath, settingsRoot);
   return true;
 }

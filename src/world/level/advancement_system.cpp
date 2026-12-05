@@ -6,6 +6,7 @@
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/storage/world_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2156,7 +2157,7 @@ void PlayerAdvancements::reset() {
 std::filesystem::path
 PlayerAdvancements::advancementFilePath(const std::filesystem::path &worldDir,
                                         std::string_view dashedUuid) {
-  return worldDir / "advancements" / (std::string(dashedUuid) + ".json");
+  return storage::WorldLayout(worldDir).playerAdvancements(dashedUuid);
 }
 
 std::string PlayerAdvancements::saveJson() const {
