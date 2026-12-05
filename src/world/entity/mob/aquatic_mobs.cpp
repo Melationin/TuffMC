@@ -34,7 +34,8 @@ bool isScaryForPufferfish(const LivingEntity &self,
                           const LivingEntity &target) {
   if (&target == &self || !target.canBeSeenByAnyone())
     return false;
-  if (const auto *player = dynamic_cast<const ServerPlayer *>(&target)) {
+  if (target.isPlayer()) {
+    const auto *player = static_cast<const ServerPlayer *>(&target);
     return !player->creative && !player->spectator;
   }
   return !self.tagBundle().hasTag(target.typeName(),
@@ -674,9 +675,8 @@ void AbstractFish::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<PanicGoal>(*this, 1.25));
   goalSelector().addGoal(
       2, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &target) { return target.isPlayer(); }, 8.0f,
-             1.6, 1.4));
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Player},
+             8.0f, 1.6, 1.4));
   goalSelector().addGoal(4, std::make_unique<FishSwimGoal>(*this));
 }
 

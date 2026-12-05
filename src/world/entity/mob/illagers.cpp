@@ -1537,10 +1537,7 @@ void Pillager::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
       1, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:creaking";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Creaking},
              8.0f, 1.0, 1.2));
   goalSelector().addGoal(2, std::make_unique<HoldGroundAttackGoal>(*this, 10.0f));
   goalSelector().addGoal(
@@ -1675,10 +1672,7 @@ void Vindicator::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
       1, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:creaking";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Creaking},
              8.0f, 1.0, 1.2));
   goalSelector().addGoal(2, std::make_unique<VindicatorBreakDoorGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<HoldGroundAttackGoal>(*this, 10.0f));
@@ -1758,15 +1752,11 @@ void Evoker::registerGoals() {
       1, std::make_unique<SpellcasterCastingSpellGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) { return e.isPlayer(); },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Player},
              8.0f, 0.6, 1.0));
   goalSelector().addGoal(
       3, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:creaking";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Creaking},
              8.0f, 0.6, 1.0));
   goalSelector().addGoal(4, std::make_unique<EvokerSummonSpellGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<EvokerAttackSpellGoal>(*this));
@@ -1931,10 +1921,7 @@ void Illusioner::registerGoals() {
       1, std::make_unique<SpellcasterCastingSpellGoal>(*this));
   goalSelector().addGoal(
       3, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:creaking";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Creaking},
              8.0f, 1.0, 1.2));
   goalSelector().addGoal(4, std::make_unique<IllusionerMirrorSpellGoal>(*this));
   goalSelector().addGoal(

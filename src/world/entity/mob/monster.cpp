@@ -223,10 +223,7 @@ void Spider::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:armadillo";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Armadillo},
              6.0f, 1.0, 1.2));
   goalSelector().addGoal(3, std::make_unique<LeapAtTargetGoal>(*this, 0.4f));
   goalSelector().addGoal(4, std::make_unique<SpiderAttackGoal>(*this));
@@ -331,10 +328,8 @@ void Creeper::registerGoals() {
   goalSelector().addGoal(
       3, std::make_unique<AvoidEntityGoal>(
              *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:ocelot" ||
-                      e.typeName() == "minecraft:cat";
-             },
+             std::initializer_list<EntityTypeId>{EntityTypeId::Ocelot,
+                                                 EntityTypeId::Cat},
              6.0f, 1.0, 1.2));
   goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(

@@ -56,12 +56,14 @@ EntitySectionBucket::~EntitySectionBucket() {
 void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
                                  double posZ, bool isActive, bool isPushable,
                                  bool isHardCollider, bool isMinecart,
-                                 bool isItem, bool isSimplePushTarget) {
+                                 bool isItem, bool isSimplePushTarget,
+                                 std::uint16_t typeId) {
   const std::size_t oldSize = entities.size();
   entities.push_back(&entity);
   boxes.push_back(box);
   posXZ.push_back(PosXZ{posX, posZ});
   pendingPushDelta.push_back(PushDeltaXZ{0.0, 0.0});
+  typeIds.push_back(typeId);
   active.pushBack(isActive, oldSize);
   pushable.pushBack(isPushable, oldSize);
   hardCollider.pushBack(isHardCollider, oldSize);
@@ -69,6 +71,20 @@ void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
   item.pushBack(isItem, oldSize);
   simplePushTarget.pushBack(isSimplePushTarget, oldSize);
   pendingPush.pushBack(false, oldSize);
+  bool foundTypePlane = false;
+  for (auto &tp : typePlanes) {
+    const bool match = isActive && (tp.typeId == typeId);
+    tp.bits.pushBack(match, oldSize);
+    if (tp.typeId == typeId)
+      foundTypePlane = true;
+  }
+  if (isActive && typeId < kMaxIndexedTypeId) {
+    if (!foundTypePlane) {
+      typePlanes.push_back(
+          TypePlane{typeId, BitPlane::makeWithSingleBit(oldSize)});
+    }
+    typeMask[typeId >> 6u] |= (1ull << (typeId & 63u));
+  }
 }
 
 void EntitySectionBucket::flushPendingPushAt(std::size_t idx) noexcept {
@@ -120,6 +136,9 @@ void EntitySectionBucket::clear() noexcept {
   boxes.clear();
   posXZ.clear();
   pendingPushDelta.clear();
+  typeIds.clear();
+  typeMask.fill(0ull);
+  typePlanes.clear();
   active.clear();
   pushable.clear();
   hardCollider.clear();
@@ -127,6 +146,47 @@ void EntitySectionBucket::clear() noexcept {
   item.clear();
   simplePushTarget.clear();
   pendingPush.clear();
+}
+
+void EntitySectionBucket::setTypeActive(std::size_t idx, bool value) {
+  if (idx >= typeIds.size())
+    return;
+  const std::uint16_t tid = typeIds[idx];
+  if (tid >= kMaxIndexedTypeId)
+    return;
+  if (value) {
+    for (auto &tp : typePlanes) {
+      if (tp.typeId == tid) {
+        tp.bits.set(idx, true);
+        typeMask[tid >> 6u] |= (1ull << (tid & 63u));
+        return;
+      }
+    }
+    BitPlane bp;
+    const std::size_t curSize = entities.size();
+    if (curSize > 64u) {
+      bp.overflowWords.assign((curSize + 63u) >> 6u, 0ull);
+      bp.overflowWords[idx >> 6u] = 1ull << (idx & 63u);
+    } else {
+      bp.inlineWord = 1ull << idx;
+    }
+    bp.count = 1u;
+    typePlanes.push_back(TypePlane{tid, std::move(bp)});
+    typeMask[tid >> 6u] |= (1ull << (tid & 63u));
+  } else {
+    for (std::size_t i = 0; i < typePlanes.size(); ++i) {
+      if (typePlanes[i].typeId == tid) {
+        typePlanes[i].bits.set(idx, false);
+        if (typePlanes[i].bits.empty()) {
+          typeMask[tid >> 6u] &= ~(1ull << (tid & 63u));
+          if (i + 1u < typePlanes.size())
+            typePlanes[i] = std::move(typePlanes.back());
+          typePlanes.pop_back();
+        }
+        return;
+      }
+    }
+  }
 }
 
 void EntitySectionBucket::eraseAt(std::size_t idx) {
@@ -139,8 +199,10 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
     removed->sectionBucket_ = nullptr;
     removed->entitySectionIndex = Entity::kInvalidSectionIndex;
   }
+  setTypeActive(idx, false);
   entities[idx] = nullptr;
   pendingPushDelta[idx] = PushDeltaXZ{0.0, 0.0};
+  typeIds[idx] = kUnknownTypeId;
   active.set(idx, false);
   pushable.set(idx, false);
   hardCollider.set(idx, false);
@@ -159,6 +221,7 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
       boxes.pop_back();
       posXZ.pop_back();
       pendingPushDelta.pop_back();
+      typeIds.pop_back();
     }
     const std::size_t newSize = entities.size();
     active.trimTo(newSize);
@@ -168,6 +231,8 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
     item.trimTo(newSize);
     simplePushTarget.trimTo(newSize);
     pendingPush.trimTo(newSize);
+    for (auto &tp : typePlanes)
+      tp.bits.trimTo(newSize);
   }
   const std::size_t curSize = entities.size();
   if (curSize >= 64u &&
@@ -232,6 +297,7 @@ void EntitySectionBucket::compact() {
         boxes[writeIdx] = boxes[readIdx];
         posXZ[writeIdx] = posXZ[readIdx];
         pendingPushDelta[writeIdx] = pendingPushDelta[readIdx];
+        typeIds[writeIdx] = typeIds[readIdx];
         e->entitySectionIndex = static_cast<std::uint32_t>(writeIdx);
       }
       if (anyPushable && pushable.test(readIdx))
@@ -259,6 +325,33 @@ void EntitySectionBucket::compact() {
   boxes.resize(writeIdx);
   posXZ.resize(writeIdx);
   pendingPushDelta.resize(writeIdx);
+  typeIds.resize(writeIdx);
+
+  typeMask.fill(0ull);
+  typePlanes.clear();
+  for (std::size_t i = 0; i < writeIdx; ++i) {
+    const std::uint16_t tid = typeIds[i];
+    if (tid >= kMaxIndexedTypeId)
+      continue;
+    typeMask[tid >> 6u] |= (1ull << (tid & 63u));
+    BitPlane *targetPlane = nullptr;
+    for (auto &tp : typePlanes) {
+      if (tp.typeId == tid) {
+        targetPlane = &tp.bits;
+        break;
+      }
+    }
+    if (!targetPlane) {
+      TypePlane tp;
+      tp.typeId = tid;
+      initPlane(tp.bits);
+      if (useOverflow && writeIdx <= 64u)
+        tp.bits.trimTo(writeIdx);
+      typePlanes.push_back(std::move(tp));
+      targetPlane = &typePlanes.back().bits;
+    }
+    targetPlane->set(i, true);
+  }
 
   active.inlineWord = 0ull;
   active.overflowWords.clear();
@@ -430,10 +523,18 @@ void EntitySectionStorage::addEntity(Entity &entity,
   const bool isHardCollider = entity.canBeCollidedWith();
   const bool isSimplePushTarget =
       computeSimplePushTarget(entity, isActive, isPushable);
+  const int pid = entity.type().protocolId;
+  const std::uint16_t typeId =
+      (pid >= 0 &&
+       static_cast<std::size_t>(pid) < EntitySectionBucket::kMaxIndexedTypeId)
+          ? static_cast<std::uint16_t>(pid)
+          : EntitySectionBucket::kUnknownTypeId;
   bucket.append(entity, entity.boundingBox(), entity.position.x,
                 entity.position.z, isActive, isPushable, isHardCollider,
                 entity.isMinecart(), entity.isItemEntity(),
-                isSimplePushTarget);
+                isSimplePushTarget, typeId);
+  if (isActive && typeId < EntitySectionBucket::kMaxIndexedTypeId)
+    ++totalByType_[typeId];
   if (isPushable)
     ++totalPushables_;
   if (isHardCollider)
@@ -462,9 +563,17 @@ void EntitySectionStorage::removeFromBucket(Entity &entity,
     }
     idx = static_cast<std::size_t>(found - bucket->entities.begin());
   }
+  const bool wasActive = bucket->active.test(idx);
+  const std::uint16_t wasTypeId =
+      idx < bucket->typeIds.size() ? bucket->typeIds[idx]
+                                   : EntitySectionBucket::kUnknownTypeId;
   const bool wasPushable = bucket->pushable.test(idx);
   const bool wasHardCollider = bucket->hardCollider.test(idx);
   bucket->eraseAt(idx);
+  if (wasActive && wasTypeId < EntitySectionBucket::kMaxIndexedTypeId &&
+      totalByType_[wasTypeId] > 0u) {
+    --totalByType_[wasTypeId];
+  }
   if (wasPushable && totalPushables_ > 0u)
     --totalPushables_;
   if (wasHardCollider && totalHardColliders_ > 0u)
@@ -505,7 +614,18 @@ void EntitySectionStorage::setFlag(EntitySectionBucket &bucket, std::size_t idx,
                                    bool value) noexcept {
   if (!bucket.setFlag(idx, flag, value))
     return;
-  if (flag == EntitySectionFlag::Pushable) {
+  if (flag == EntitySectionFlag::Active) {
+    const std::uint16_t tid =
+        idx < bucket.typeIds.size() ? bucket.typeIds[idx]
+                                    : EntitySectionBucket::kUnknownTypeId;
+    bucket.setTypeActive(idx, value);
+    if (tid < EntitySectionBucket::kMaxIndexedTypeId) {
+      if (value)
+        ++totalByType_[tid];
+      else if (totalByType_[tid] > 0u)
+        --totalByType_[tid];
+    }
+  } else if (flag == EntitySectionFlag::Pushable) {
     if (value)
       ++totalPushables_;
     else if (totalPushables_ > 0u)

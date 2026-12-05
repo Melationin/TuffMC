@@ -9,12 +9,14 @@
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -128,6 +130,17 @@ struct EntitySectionBucket {
       }
     }
     void pushBack(bool value, std::size_t oldSize);
+    static BitPlane makeWithSingleBit(std::size_t idx) {
+      BitPlane bp;
+      if (idx < 64u) {
+        bp.inlineWord = 1ull << idx;
+      } else {
+        bp.overflowWords.assign((idx >> 6u) + 1u, 0ull);
+        bp.overflowWords[idx >> 6u] = 1ull << (idx & 63u);
+      }
+      bp.count = 1u;
+      return bp;
+    }
     void trimTo(std::size_t newSize) noexcept {
       if (overflowWords.empty())
         return;
@@ -162,6 +175,13 @@ struct EntitySectionBucket {
   };
   static constexpr std::uint32_t kInvalidDirtyIndex =
       std::numeric_limits<std::uint32_t>::max();
+  static constexpr std::uint16_t kUnknownTypeId = 0xFFFFu;
+  static constexpr std::size_t kMaxIndexedTypeId = 192u;
+
+  struct TypePlane {
+    std::uint16_t typeId = kUnknownTypeId;
+    BitPlane bits;
+  };
 
   EntitySectionBucket() = default;
   ~EntitySectionBucket();
@@ -195,18 +215,38 @@ struct EntitySectionBucket {
   }
   void append(Entity &entity, const Aabb &box, double posX, double posZ,
               bool isActive, bool isPushable, bool isHardCollider,
-              bool isMinecart, bool isItem, bool isSimplePushTarget);
+              bool isMinecart, bool isItem, bool isSimplePushTarget,
+              std::uint16_t typeId = kUnknownTypeId);
   // O(1) 墓碑移除 + 尾空洞回收 + 阈值触发的保序压缩（100% 保持区段内插入序）。
   void eraseAt(std::size_t idx);
   void compact();
+  void setTypeActive(std::size_t idx, bool value);
   void flushPendingPushAt(std::size_t idx) noexcept;
   void flushAllPendingPushes() noexcept;
   void clear() noexcept;
+
+  bool hasType(std::uint16_t typeId) const noexcept {
+    if (typeId >= kMaxIndexedTypeId)
+      return false;
+    return ((typeMask[typeId >> 6u] >> (typeId & 63u)) & 1ull) != 0ull;
+  }
+  const BitPlane *findTypePlane(std::uint16_t typeId) const noexcept {
+    if (!hasType(typeId))
+      return nullptr;
+    for (const auto &tp : typePlanes) {
+      if (tp.typeId == typeId)
+        return &tp.bits;
+    }
+    return nullptr;
+  }
 
   std::vector<Entity *> entities;
   std::vector<Aabb> boxes;
   std::vector<PosXZ> posXZ;
   std::vector<PushDeltaXZ> pendingPushDelta;
+  std::vector<std::uint16_t> typeIds;
+  std::array<std::uint64_t, 3> typeMask{};
+  std::vector<TypePlane> typePlanes;
   BitPlane active;
   BitPlane pushable;
   BitPlane hardCollider;
@@ -318,6 +358,18 @@ public:
     return totalHardColliders_;
   }
   std::size_t totalPushables() const noexcept { return totalPushables_; }
+  std::uint32_t totalOfType(std::uint16_t typeId) const noexcept {
+    return typeId < EntitySectionBucket::kMaxIndexedTypeId
+               ? totalByType_[typeId]
+               : 0u;
+  }
+  bool hasAnyOfTypes(std::span<const std::uint16_t> typeIds) const noexcept {
+    for (std::uint16_t tid : typeIds) {
+      if (tid < EntitySectionBucket::kMaxIndexedTypeId && totalByType_[tid] > 0u)
+        return true;
+    }
+    return false;
+  }
 
   const EntitySectionBucket *getSection(std::uint64_t key) const noexcept {
     auto it = sections_.find(key);
@@ -541,6 +593,8 @@ private:
   std::size_t outOfRangeYCount_ = 0;
   std::size_t totalHardColliders_ = 0;
   std::size_t totalPushables_ = 0;
+  std::array<std::uint32_t, EntitySectionBucket::kMaxIndexedTypeId>
+      totalByType_{};
 };
 
 // 对应原版 `PersistentEntitySectionManager` 及其 `EntityInLevelCallback`：

@@ -348,10 +348,7 @@ void AbstractSkeleton::registerGoals() {
   goalSelector().addGoal(3, std::make_unique<FleeSunGoal>(*this, 1.0));
   goalSelector().addGoal(
       3, std::make_unique<AvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return e.typeName() == "minecraft:wolf";
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Wolf},
              6.0f, 1.0, 1.2));
   goalSelector().addGoal(
       5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));

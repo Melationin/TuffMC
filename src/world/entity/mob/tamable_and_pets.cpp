@@ -222,11 +222,11 @@ public:
   CatAvoidEntityGoal(Cat &cat, float maxDist, double walkSpeedModifier,
                      double sprintSpeedModifier)
       : AvoidEntityGoal(
-            cat,
+            cat, std::initializer_list<EntityTypeId>{EntityTypeId::Player},
+            maxDist, walkSpeedModifier, sprintSpeedModifier,
             [](const LivingEntity &e) {
               return e.isPlayer() && !e.isCrouching();
-            },
-            maxDist, walkSpeedModifier, sprintSpeedModifier),
+            }),
         cat_(cat) {}
 
   bool canUse(World &world) override {
@@ -283,11 +283,11 @@ public:
   OcelotAvoidEntityGoal(Ocelot &ocelot, float maxDist, double walkSpeedModifier,
                         double sprintSpeedModifier)
       : AvoidEntityGoal(
-            ocelot,
+            ocelot, std::initializer_list<EntityTypeId>{EntityTypeId::Player},
+            maxDist, walkSpeedModifier, sprintSpeedModifier,
             [](const LivingEntity &e) {
               return e.isPlayer() && !e.isCrouching();
-            },
-            maxDist, walkSpeedModifier, sprintSpeedModifier),
+            }),
         ocelot_(ocelot) {}
 
   bool canUse(World &world) override {
@@ -340,6 +340,13 @@ public:
                         double sprintSpeedModifier)
       : AvoidEntityGoal(rabbit, std::move(predicate), maxDist,
                         walkSpeedModifier, sprintSpeedModifier),
+        rabbit_(rabbit) {}
+  RabbitAvoidEntityGoal(Rabbit &rabbit,
+                        std::initializer_list<EntityTypeId> targetTypes,
+                        float maxDist, double walkSpeedModifier,
+                        double sprintSpeedModifier)
+      : AvoidEntityGoal(rabbit, targetTypes, maxDist, walkSpeedModifier,
+                        sprintSpeedModifier),
         rabbit_(rabbit) {}
 
   bool canUse(World &world) override {
@@ -1535,14 +1542,11 @@ void Rabbit::registerGoals() {
              false));
   goalSelector().addGoal(
       4, std::make_unique<RabbitAvoidEntityGoal>(
-             *this, [](const LivingEntity &e) { return e.isPlayer(); }, 8.0f,
-             2.2, 2.2));
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Player},
+             8.0f, 2.2, 2.2));
   goalSelector().addGoal(
       4, std::make_unique<RabbitAvoidEntityGoal>(
-             *this,
-             [](const LivingEntity &e) {
-               return dynamic_cast<const Wolf *>(&e) != nullptr;
-             },
+             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Wolf},
              10.0f, 2.2, 2.2));
   goalSelector().addGoal(
       4, std::make_unique<RabbitAvoidEntityGoal>(

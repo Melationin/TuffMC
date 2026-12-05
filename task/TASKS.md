@@ -996,3 +996,24 @@
     - `N=2000`：TuffMC `103.28 ms`（触线停） vs +ECO **`25.85 ms`**
     - `N=3000`：+ECO 跑满全程仅 **`51.64 ms`**（ECO 原生 FFM 宽相/批处理碰撞求解显著领先当前单桶 $O(N^2)$ 扫描）。
 - **测试与验证**：`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`40.79 s`）。
+
+---
+
+### 2026-12-05 — 实体区段按类型分桶索引（对齐原版 `ClassInstanceMultiMap`）与热路径去 `dynamic_cast`
+
+- **问题根因（2 kHz SIGPROF 采样剖析）**：在 4×4 苦力怕挤压（`N=1500`）场景下，我们的 SoA `World::pushLivingEntities` 仅占 `9.24%`（~5.0 ms）；超过 `81%` 的时间（~44 ms）耗在 `AvoidEntityGoal::canUse()`：缺少原版 `EntitySection` 的 `ClassInstanceMultiMap` 类型分桶索引，导致每只苦力怕调用 `world.entitiesIn(searchBox)` 构造全量临时向量并对全部苦力怕逐一执行 `dynamic_cast<const ServerPlayer*>`（30.13% RTTI + 30.02% `libc` 字符串/类型比较）。
+- **核心改动**：
+  - `include/tuff/world/entity/entity_section_manager.hpp`、`src/world/entity/entity_section_manager.cpp`：
+    - 在 `EntitySectionBucket` 中新增 192 位实体类型存在掩码 `typeMask`、平行 `typeIds` 与按类型维护的稀疏 `BitPlane` 列表 `typePlanes`（100% 保持区段插入序，支持 `append`/`eraseAt`/`setTypeActive`/`compact`/`clear`），并在 `EntitySectionStorage` 维护世界级 `totalByType_` 计数。
+  - `include/tuff/world/level/world.hpp`、`src/world/entity/world_entities.cpp`：
+    - 新增零堆分配的 `World::forEachEntityOfTypes` / `visitEntitiesOfTypes`（世界级 → 区段级 `typeMask` → 目标类型位平面三重剪枝，多类型按位或保持精确插入序），并修复 `forEachEntityInFlags` 对左值 lambda 的 `std::remove_reference_t<F>` 推导。
+  - `include/tuff/world/entity/ai/goal/ranged_and_special_goals.hpp`、`src/world/entity/ai/goal/ranged_and_special_goals.cpp`、`src/world/entity/mob/{monster,overworld_monsters,aquatic_mobs,illagers,tamable_and_pets}.cpp`：
+    - 为 `AvoidEntityGoal` 增加按 `EntityTypeId` 分桶查询的重载并全量接入（苦力怕避猫/豹猫、蜘蛛避犰狳、骷髅避狼、灾厄村民避嘎枝/玩家、猫/豹猫/鱼/兔子避玩家/狼），同时消除 `AvoidEntityGoal` 与 `aquatic_mobs.cpp` 中的热路径 `dynamic_cast<const ServerPlayer*>`（改用 `isPlayer()` + `static_cast`）。
+  - `tests/entity_core_tests.cpp`：新增 `testPerTypeSectionIndexAndAvoidEntityGoal` 回归测试，覆盖 >64 溢出位平面、多类型插入序、跨区段移动、压缩回收及苦力怕避猫实际行为。
+- **复测结果（4×4 苦力怕挤压，N=100..3000 步长 100，`maxEntityCramming=0`，同机 WSL2）**：
+  - `N=100`：`0.55 ms` → **`0.34 ms`**（快于 Fabric+Lithium 4.36× / +ECO 4.02×）
+  - `N=1,000`：`25.08 ms` → **`5.00 ms`**（5.0× 提速；快于 Fabric+Lithium 3.91× / +ECO 2.19×）
+  - `N=1,900`：`96.49 ms` → **`16.03 ms`**（6.0× 提速；Fabric+Lithium 为 101.28 ms 触线停止；快于 +ECO 1.48×）
+  - `N=2,000`：`103.28 ms` → **`18.23 ms`**（5.66× 提速；快于 +ECO 25.85 ms 1.42×）
+  - `N=3,000`：从原 2,000 触线停止变为**跑满 3,000 仅 `48.22 ms`**（快于 +ECO `51.64 ms`，仍高于 20 TPS）。
+- **构建与测试**：全量编译 0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`20.45 s`）。

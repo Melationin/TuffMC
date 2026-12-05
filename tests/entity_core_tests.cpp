@@ -1611,6 +1611,120 @@ void testItemEntityVanilla261Parity() {
   assert(splashItem->wasTouchingWater);
 }
 
+void testPerTypeSectionIndexAndAvoidEntityGoal() {
+  World world;
+  buildStoneFloor(world, 0, 0);
+  buildStoneFloor(world, 1, 0);
+  world.setDifficulty(Difficulty::Normal);
+
+  // Spawn 80 Creepers + 2 Cats + 1 Ocelot interleaved in section (0, 4, 0)
+  // to exercise >64 overflow BitPlanes, per-type insertion order, move across
+  // sections, discard, and compaction.
+  std::vector<std::shared_ptr<Mob>> creepers;
+  std::vector<Entity *> expectedFelines;
+  for (int i = 0; i < 80; ++i) {
+    auto c = createMob("minecraft:creeper");
+    assert(c != nullptr);
+    c->setPos(4.5 + (i % 4) * 0.5, 64.0, 4.5 + ((i / 4) % 4) * 0.5);
+    c->onGround = true;
+    world.addEntity(c);
+    creepers.push_back(c);
+    if (i == 10 || i == 70) {
+      auto cat = createMob("minecraft:cat");
+      assert(cat != nullptr);
+      cat->setPos(5.0, 64.0, 5.0);
+      cat->onGround = true;
+      world.addEntity(cat);
+      expectedFelines.push_back(cat.get());
+    }
+    if (i == 40) {
+      auto ocelot = createMob("minecraft:ocelot");
+      assert(ocelot != nullptr);
+      ocelot->setPos(5.2, 64.0, 5.2);
+      ocelot->onGround = true;
+      world.addEntity(ocelot);
+      expectedFelines.push_back(ocelot.get());
+    }
+  }
+
+  const auto &storage = world.entitySectionStorage();
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Creeper)) ==
+         80u);
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Cat)) ==
+         2u);
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)) ==
+         1u);
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Wolf)) ==
+         0u);
+
+  const Aabb sec0Box{0.0, 63.0, 0.0, 16.0, 68.0, 16.0};
+  const std::uint16_t wolfIds[] = {
+      static_cast<std::uint16_t>(EntityTypeId::Wolf)};
+  std::size_t wolfVisited = 0;
+  world.forEachEntityOfTypes(sec0Box, wolfIds,
+                             [&](Entity &) { ++wolfVisited; });
+  assert(wolfVisited == 0u);
+
+  const std::uint16_t felineIds[] = {
+      static_cast<std::uint16_t>(EntityTypeId::Ocelot),
+      static_cast<std::uint16_t>(EntityTypeId::Cat)};
+  std::vector<Entity *> foundFelines;
+  world.forEachEntityOfTypes(
+      sec0Box, felineIds, [&](Entity &e) { foundFelines.push_back(&e); });
+  assert(foundFelines == expectedFelines);
+
+  // Move the Ocelot to section (1, 4, 0): section 0 must lose Ocelot bitmask
+  // while world total stays 1, and section 1 must find it.
+  Entity *ocelotPtr = expectedFelines[1];
+  ocelotPtr->setPos(20.5, 64.0, 5.2);
+  const EntitySectionBucket *b0 =
+      world.findEntitySectionBucket(creepers.front()->entitySection);
+  assert(b0 != nullptr);
+  assert(!b0->hasType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)));
+  assert(b0->hasType(static_cast<std::uint16_t>(EntityTypeId::Cat)));
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Ocelot)) ==
+         1u);
+  foundFelines.clear();
+  world.forEachEntityOfTypes(
+      sec0Box, felineIds, [&](Entity &e) { foundFelines.push_back(&e); });
+  assert(foundFelines.size() == 2u && foundFelines[0] == expectedFelines[0] &&
+         foundFelines[1] == expectedFelines[2]);
+
+  // Discard 50 Creepers to force compaction across >64 -> <=64 boundary;
+  // per-type planes for remaining Creepers and both Cats must stay exact.
+  for (int i = 0; i < 50; ++i)
+    creepers[static_cast<std::size_t>(i)]->discard();
+  assert(storage.totalOfType(static_cast<std::uint16_t>(EntityTypeId::Creeper)) ==
+         30u);
+  foundFelines.clear();
+  world.forEachEntityOfTypes(
+      sec0Box, felineIds, [&](Entity &e) { foundFelines.push_back(&e); });
+  assert(foundFelines.size() == 2u && foundFelines[0] == expectedFelines[0] &&
+         foundFelines[1] == expectedFelines[2]);
+
+  // Behavioral check: a Creeper near a Cat still triggers AvoidEntityGoal
+  // via the per-type index and moves away from the Cat.
+  World fleeWorld;
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      buildStoneFloor(fleeWorld, cx, cz);
+  fleeWorld.setDifficulty(Difficulty::Normal);
+  fleeWorld.rules.spawnMobs = false;
+  auto creeper = createMob("minecraft:creeper");
+  auto cat = createMob("minecraft:cat");
+  creeper->setPos(6.5, 64.0, 6.5);
+  creeper->onGround = true;
+  cat->setPos(8.5, 64.0, 6.5);
+  cat->onGround = true;
+  cat->setNoAi(true);
+  fleeWorld.addEntity(creeper);
+  fleeWorld.addEntity(cat);
+  const double startDist = std::sqrt(creeper->distanceToSqr(*cat));
+  for (int t = 0; t < 40; ++t)
+    fleeWorld.tick();
+  assert(std::sqrt(creeper->distanceToSqr(*cat)) > startDist + 1.0);
+}
+
 } // namespace
 
 int main() {
@@ -1638,5 +1752,6 @@ int main() {
   testSynchedEntityDataCachedMirrors();
   testNoCollisionSingleCellFastPathParity();
   testItemEntityVanilla261Parity();
+  testPerTypeSectionIndexAndAvoidEntityGoal();
   return 0;
 }

@@ -606,18 +606,39 @@ public:
   template <class F>
   bool forEachEntityInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             F &&visitor) const {
+    using Fn = std::remove_reference_t<F>;
     struct Dispatch {
       static bool call(void *ctx, Entity &entity) {
-        if constexpr (std::is_same_v<std::invoke_result_t<F &, Entity &>,
+        if constexpr (std::is_same_v<std::invoke_result_t<Fn &, Entity &>,
                                      bool>) {
-          return (*static_cast<F *>(ctx))(entity);
+          return (*static_cast<Fn *>(ctx))(entity);
         } else {
-          (*static_cast<F *>(ctx))(entity);
+          (*static_cast<Fn *>(ctx))(entity);
           return true;
         }
       }
     };
     return visitEntitiesInFlags(box, anyFlagsMask, &visitor, &Dispatch::call);
+  }
+  // 对齐原版 `EntitySection` / `ClassInstanceMultiMap` 按实体类型分桶查询：
+  // 先在世界级与区段级 O(1) 位图剪枝，再仅遍历目标类型位平面（零堆分配、严格保持插入序）。
+  template <class F>
+  bool forEachEntityOfTypes(const Aabb &box,
+                            std::span<const std::uint16_t> typeIds,
+                            F &&visitor) const {
+    using Fn = std::remove_reference_t<F>;
+    struct Dispatch {
+      static bool call(void *ctx, Entity &entity) {
+        if constexpr (std::is_same_v<std::invoke_result_t<Fn &, Entity &>,
+                                     bool>) {
+          return (*static_cast<Fn *>(ctx))(entity);
+        } else {
+          (*static_cast<Fn *>(ctx))(entity);
+          return true;
+        }
+      }
+    };
+    return visitEntitiesOfTypes(box, typeIds, &visitor, &Dispatch::call);
   }
   const EntitySectionBucket *findEntitySectionBucket(std::uint64_t key) const {
     return entityManager_ ? entityManager_->storage().getSection(key) : nullptr;
@@ -1143,6 +1164,9 @@ private:
   PlayerSpatialGrid playerGrid_;
   bool visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             void *ctx, bool (*callback)(void *, Entity &)) const;
+  bool visitEntitiesOfTypes(const Aabb &box,
+                            std::span<const std::uint16_t> typeIds, void *ctx,
+                            bool (*callback)(void *, Entity &)) const;
   friend class EntitySectionManager;
   void notifyEntityRemoved(Entity &entity);
   void onPlayerMoved(Entity &player);

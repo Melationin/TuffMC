@@ -306,6 +306,74 @@ bool World::visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
       });
   return completed;
 }
+bool World::visitEntitiesOfTypes(const Aabb &box,
+                                 std::span<const std::uint16_t> typeIds,
+                                 void *ctx,
+                                 bool (*callback)(void *, Entity &)) const {
+  if (typeIds.empty())
+    return true;
+  const auto &storage = entityManager_->storage();
+  if (!storage.hasAnyOfTypes(typeIds))
+    return true;
+  std::array<std::uint64_t, 3> queryMask{};
+  for (std::uint16_t tid : typeIds) {
+    if (tid < EntitySectionBucket::kMaxIndexedTypeId)
+      queryMask[tid >> 6u] |= (1ull << (tid & 63u));
+  }
+  bool completed = true;
+  storage.forEachAccessibleNonEmptySection(
+      box, [&](const EntitySectionBucket &bucket) -> bool {
+        if (bucket.active.empty())
+          return true;
+        if (((bucket.typeMask[0] & queryMask[0]) |
+             (bucket.typeMask[1] & queryMask[1]) |
+             (bucket.typeMask[2] & queryMask[2])) == 0ull) {
+          return true;
+        }
+        // Collect matched per-type bitplanes in this section (typically 1-2).
+        const EntitySectionBucket::BitPlane *planes[8];
+        std::size_t planeCount = 0;
+        std::vector<const EntitySectionBucket::BitPlane *> overflowPlanes;
+        for (const auto &tp : bucket.typePlanes) {
+          if (tp.typeId < EntitySectionBucket::kMaxIndexedTypeId &&
+              ((queryMask[tp.typeId >> 6u] >> (tp.typeId & 63u)) & 1ull) !=
+                  0ull &&
+              !tp.bits.empty()) {
+            if (planeCount < 8u)
+              planes[planeCount++] = &tp.bits;
+            else
+              overflowPlanes.push_back(&tp.bits);
+          }
+        }
+        if (planeCount == 0u)
+          return true;
+        const std::size_t words = bucket.wordCount();
+        for (std::size_t w = 0; w < words; ++w) {
+          std::uint64_t typeWord = 0ull;
+          for (std::size_t p = 0; p < planeCount; ++p)
+            typeWord |= planes[p]->wordAt(w);
+          for (const auto *bp : overflowPlanes)
+            typeWord |= bp->wordAt(w);
+          std::uint64_t word = bucket.active.wordAt(w) & typeWord;
+          while (word != 0ull) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+            word &= (word - 1ull);
+            const std::size_t idx = (w << 6u) | bit;
+            if (!aabbIntersectsInline(bucket.boxes[idx], box))
+              continue;
+            Entity *entity = bucket.entities[idx];
+            if (!entity || entity->isRemoved())
+              continue;
+            if (!callback(ctx, *entity)) {
+              completed = false;
+              return false;
+            }
+          }
+        }
+        return true;
+      });
+  return completed;
+}
 int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                               bool selfCanReceivePush, bool selfPassenger,
                               const Entity *selfRoot, double sx, double sz,

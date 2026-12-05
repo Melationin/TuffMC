@@ -154,6 +154,13 @@ public:
                   std::function<bool(const LivingEntity &)> predicate,
                   float maxDist, double walkSpeedModifier,
                   double sprintSpeedModifier);
+  // 按原版 `Class<T>` 类型分桶查询的重载：传入目标 `EntityTypeId` 列表后，
+  // `canUse` 走 `World::forEachEntityOfTypes`（世界级与区段级 O(1) 位图剪枝）。
+  AvoidEntityGoal(PathfinderMob &mob,
+                  std::initializer_list<EntityTypeId> targetTypes,
+                  float maxDist, double walkSpeedModifier,
+                  double sprintSpeedModifier,
+                  std::function<bool(const LivingEntity &)> extraPredicate = {});
 
   bool canUse(World &world) override;
   bool canContinueToUse(World &world) override;
@@ -164,6 +171,7 @@ public:
 protected:
   PathfinderMob &mob_;
   std::function<bool(const LivingEntity &)> predicate_;
+  std::vector<std::uint16_t> targetTypes_;
   float maxDist_ = 6.0f;
   double walkSpeedModifier_ = 1.0;
   double sprintSpeedModifier_ = 1.2;

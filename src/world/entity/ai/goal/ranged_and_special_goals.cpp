@@ -416,9 +416,9 @@ AvoidEntityGoal::AvoidEntityGoal(
                               .setRange(static_cast<double>(maxDist_))
                               .setSelector([this](const LivingEntity &target,
                                                   World &) {
-                                if (const auto *player =
-                                        dynamic_cast<const ServerPlayer *>(
-                                            &target)) {
+                                if (target.isPlayer()) {
+                                  const auto *player =
+                                      static_cast<const ServerPlayer *>(&target);
                                   if (player->creative || player->spectator) {
                                     return false;
                                   }
@@ -428,19 +428,31 @@ AvoidEntityGoal::AvoidEntityGoal(
                               });
 }
 
+AvoidEntityGoal::AvoidEntityGoal(
+    PathfinderMob &mob, std::initializer_list<EntityTypeId> targetTypes,
+    float maxDist, double walkSpeedModifier, double sprintSpeedModifier,
+    std::function<bool(const LivingEntity &)> extraPredicate)
+    : AvoidEntityGoal(mob, std::move(extraPredicate), maxDist,
+                      walkSpeedModifier, sprintSpeedModifier) {
+  targetTypes_.reserve(targetTypes.size());
+  for (EntityTypeId tid : targetTypes) {
+    targetTypes_.push_back(static_cast<std::uint16_t>(tid));
+  }
+}
+
 bool AvoidEntityGoal::canUse(World &world) {
   const Aabb searchBox = mob_.boundingBox().inflate(
       static_cast<double>(maxDist_), 3.0, static_cast<double>(maxDist_));
   double bestDistSqr = std::numeric_limits<double>::max();
   std::shared_ptr<LivingEntity> nearest;
-  for (Entity *e : world.entitiesIn(searchBox)) {
-    if (!e || e == &mob_ || e->isRemoved() || !e->isLiving() ||
-        !e->isAlive() || e->isSpectator()) {
-      continue;
+  auto visitCandidate = [&](Entity &entity) {
+    if (&entity == &mob_ || entity.isRemoved() || !entity.isLiving() ||
+        !entity.isAlive() || entity.isSpectator()) {
+      return;
     }
-    auto *living = static_cast<LivingEntity *>(e);
+    auto *living = static_cast<LivingEntity *>(&entity);
     if (!avoidEntityTargeting_.test(world, &mob_, *living)) {
-      continue;
+      return;
     }
     const double dSqr = mob_.distanceToSqr(*living);
     if (dSqr < bestDistSqr) {
@@ -450,6 +462,13 @@ bool AvoidEntityGoal::canUse(World &world) {
         nearest = std::move(shared);
       }
     }
+  };
+  if (!targetTypes_.empty()) {
+    world.forEachEntityOfTypes(searchBox, targetTypes_, visitCandidate);
+  } else {
+    world.forEachEntityInFlags(
+        searchBox, static_cast<std::uint8_t>(EntitySectionFlag::Active),
+        visitCandidate);
   }
 
   toAvoid_ = nearest;
