@@ -169,12 +169,6 @@ struct EntitySectionBucket {
     double x = 0.0;
     double z = 0.0;
   };
-  struct PushDeltaXZ {
-    double x = 0.0;
-    double z = 0.0;
-  };
-  static constexpr std::uint32_t kInvalidDirtyIndex =
-      std::numeric_limits<std::uint32_t>::max();
   static constexpr std::uint16_t kUnknownTypeId = 0xFFFFu;
   static constexpr std::size_t kMaxIndexedTypeId = 192u;
 
@@ -221,8 +215,6 @@ struct EntitySectionBucket {
   void eraseAt(std::size_t idx);
   void compact();
   void setTypeActive(std::size_t idx, bool value);
-  void flushPendingPushAt(std::size_t idx) noexcept;
-  void flushAllPendingPushes() noexcept;
   void clear() noexcept;
 
   bool hasType(std::uint16_t typeId) const noexcept {
@@ -243,7 +235,6 @@ struct EntitySectionBucket {
   std::vector<Entity *> entities;
   std::vector<Aabb> boxes;
   std::vector<PosXZ> posXZ;
-  std::vector<PushDeltaXZ> pendingPushDelta;
   std::vector<std::uint16_t> typeIds;
   std::array<std::uint64_t, 3> typeMask{};
   std::vector<TypePlane> typePlanes;
@@ -253,10 +244,6 @@ struct EntitySectionBucket {
   BitPlane minecart;
   BitPlane item;
   BitPlane simplePushTarget;
-  BitPlane pendingPush;
-  class EntitySectionStorage *ownerStorage = nullptr;
-  std::uint32_t dirtyPushIndex = kInvalidDirtyIndex;
-  bool inDirtyPushList = false;
 };
 
 // 对应原版 `net.minecraft.world.level.entity.EntityTickList`：
@@ -384,12 +371,6 @@ public:
   void setFlag(EntitySectionBucket &bucket, std::size_t idx,
                EntitySectionFlag flag, bool value) noexcept;
   void detachAllEntities(class EntitySectionManager *owner) noexcept;
-  void markDirtyPushBucket(EntitySectionBucket &bucket);
-  void removeDirtyPushBucket(EntitySectionBucket &bucket) noexcept;
-  void flushAllPendingPushes() noexcept;
-  std::size_t dirtyPushBucketCountForTest() const noexcept {
-    return dirtyPushBuckets_.size();
-  }
 
   // 对应原版 `EntitySectionStorage.forEachAccessibleNonEmptySection`：
   // 水平搜索范围外扩 2 格、向下外扩 4 格（`CHONKY_ENTITY_SEARCH_GRACE = 2`）。
@@ -581,9 +562,6 @@ private:
     }
   }
 
-  // `dirtyPushBuckets_` 必须声明在 `sections_` 之前（后于 `sections_` 销毁），
-  // 确保析构期间 `EntitySectionBucket` 触及 `removeDirtyPushBucket` 时向量仍然有效。
-  std::vector<EntitySectionBucket *> dirtyPushBuckets_;
   phmap::flat_hash_map<std::uint64_t, std::unique_ptr<EntitySectionBucket>,
                        ChunkKeyHash>
       sections_;
@@ -638,8 +616,6 @@ public:
   void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
   void onPlayerMoved(Entity &entity) noexcept;
-  void flushPendingPush(Entity &entity) noexcept;
-  void flushAllPendingPushes() noexcept { storage_.flushAllPendingPushes(); }
 
   bool consumePendingSweep() noexcept {
     const bool pending = pendingEntitySweep_;

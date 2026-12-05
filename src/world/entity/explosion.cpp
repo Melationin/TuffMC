@@ -460,7 +460,6 @@ ExplosionResult World::explode(
     const DamageSource *damageSource,
     std::optional<ExplosionInteraction> interaction,
     const ExplosionDamageCalculator *damageCalculator) {
-  entityManager_->flushAllPendingPushes();
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   const ExplosionInteraction effectiveInteraction =
       interaction.value_or(inferExplosionInteraction(source));

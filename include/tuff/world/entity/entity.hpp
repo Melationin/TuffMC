@@ -611,10 +611,6 @@ public:
   }
   void push(const Vec3 &value);
   virtual void push(Entity &entity);
-  void flushPendingSectionPush() noexcept {
-    if (levelCallback_ != nullptr)
-      levelCallback_->flushPendingPush(*this);
-  }
   void igniteForSeconds(float seconds);
   virtual void igniteForTicks(int ticks);
   virtual int getFireImmuneTicks() const { return 1; }

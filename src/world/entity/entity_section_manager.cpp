@@ -41,10 +41,6 @@ void EntitySectionBucket::BitPlane::pushBack(bool value, std::size_t oldSize) {
 }
 
 EntitySectionBucket::~EntitySectionBucket() {
-  flushAllPendingPushes();
-  if (inDirtyPushList && ownerStorage != nullptr) {
-    ownerStorage->removeDirtyPushBucket(*this);
-  }
   for (Entity *entity : entities) {
     if (entity && entity->sectionBucket_ == this) {
       entity->sectionBucket_ = nullptr;
@@ -62,7 +58,6 @@ void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
   entities.push_back(&entity);
   boxes.push_back(box);
   posXZ.push_back(PosXZ{posX, posZ});
-  pendingPushDelta.push_back(PushDeltaXZ{0.0, 0.0});
   typeIds.push_back(typeId);
   active.pushBack(isActive, oldSize);
   pushable.pushBack(isPushable, oldSize);
@@ -70,7 +65,6 @@ void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
   minecart.pushBack(isMinecart, oldSize);
   item.pushBack(isItem, oldSize);
   simplePushTarget.pushBack(isSimplePushTarget, oldSize);
-  pendingPush.pushBack(false, oldSize);
   bool foundTypePlane = false;
   for (auto &tp : typePlanes) {
     const bool match = isActive && (tp.typeId == typeId);
@@ -87,55 +81,10 @@ void EntitySectionBucket::append(Entity &entity, const Aabb &box, double posX,
   }
 }
 
-void EntitySectionBucket::flushPendingPushAt(std::size_t idx) noexcept {
-  if (idx >= entities.size() || !pendingPush.test(idx))
-    return;
-  Entity *entity = entities[idx];
-  const PushDeltaXZ delta = pendingPushDelta[idx];
-  pendingPushDelta[idx] = PushDeltaXZ{0.0, 0.0};
-  pendingPush.set(idx, false);
-  if (entity != nullptr && std::isfinite(delta.x) && std::isfinite(delta.z)) {
-    entity->deltaMovement.x += delta.x;
-    entity->deltaMovement.z += delta.z;
-    ++entity->motionRevision;
-  }
-}
-
-void EntitySectionBucket::flushAllPendingPushes() noexcept {
-  if (pendingPush.empty())
-    return;
-  const std::size_t words = wordCount();
-  for (std::size_t w = 0; w < words; ++w) {
-    std::uint64_t word = pendingPush.wordAt(w);
-    while (word != 0ull) {
-      const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-      word &= (word - 1ull);
-      const std::size_t idx = (w << 6u) | bit;
-      Entity *entity = entities[idx];
-      const PushDeltaXZ delta = pendingPushDelta[idx];
-      pendingPushDelta[idx] = PushDeltaXZ{0.0, 0.0};
-      if (entity != nullptr && std::isfinite(delta.x) && std::isfinite(delta.z)) {
-        entity->deltaMovement.x += delta.x;
-        entity->deltaMovement.z += delta.z;
-        ++entity->motionRevision;
-      }
-    }
-  }
-  pendingPush.clearAllBits();
-}
-
 void EntitySectionBucket::clear() noexcept {
-  flushAllPendingPushes();
-  if (inDirtyPushList && ownerStorage != nullptr) {
-    ownerStorage->removeDirtyPushBucket(*this);
-  } else {
-    inDirtyPushList = false;
-    dirtyPushIndex = kInvalidDirtyIndex;
-  }
   entities.clear();
   boxes.clear();
   posXZ.clear();
-  pendingPushDelta.clear();
   typeIds.clear();
   typeMask.fill(0ull);
   typePlanes.clear();
@@ -145,7 +94,6 @@ void EntitySectionBucket::clear() noexcept {
   minecart.clear();
   item.clear();
   simplePushTarget.clear();
-  pendingPush.clear();
 }
 
 void EntitySectionBucket::setTypeActive(std::size_t idx, bool value) {
@@ -193,7 +141,6 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
   const std::size_t oldSize = entities.size();
   if (idx >= oldSize)
     return;
-  flushPendingPushAt(idx);
   Entity *removed = entities[idx];
   if (removed && removed->sectionBucket_ == this) {
     removed->sectionBucket_ = nullptr;
@@ -201,7 +148,6 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
   }
   setTypeActive(idx, false);
   entities[idx] = nullptr;
-  pendingPushDelta[idx] = PushDeltaXZ{0.0, 0.0};
   typeIds[idx] = kUnknownTypeId;
   active.set(idx, false);
   pushable.set(idx, false);
@@ -209,7 +155,6 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
   minecart.set(idx, false);
   item.set(idx, false);
   simplePushTarget.set(idx, false);
-  pendingPush.set(idx, false);
 
   if (active.empty()) {
     clear();
@@ -220,7 +165,6 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
       entities.pop_back();
       boxes.pop_back();
       posXZ.pop_back();
-      pendingPushDelta.pop_back();
       typeIds.pop_back();
     }
     const std::size_t newSize = entities.size();
@@ -230,7 +174,6 @@ void EntitySectionBucket::eraseAt(std::size_t idx) {
     minecart.trimTo(newSize);
     item.trimTo(newSize);
     simplePushTarget.trimTo(newSize);
-    pendingPush.trimTo(newSize);
     for (auto &tp : typePlanes)
       tp.bits.trimTo(newSize);
   }
@@ -266,20 +209,17 @@ void EntitySectionBucket::compact() {
   BitPlane newMinecart;
   BitPlane newItem;
   BitPlane newSimplePushTarget;
-  BitPlane newPendingPush;
   initPlane(newPushable);
   initPlane(newHardCollider);
   initPlane(newMinecart);
   initPlane(newItem);
   initPlane(newSimplePushTarget);
-  initPlane(newPendingPush);
 
   const bool anyPushable = !pushable.empty();
   const bool anyHardCollider = !hardCollider.empty();
   const bool anyMinecart = !minecart.empty();
   const bool anyItem = !item.empty();
   const bool anySimplePushTarget = !simplePushTarget.empty();
-  const bool anyPendingPush = !pendingPush.empty();
 
   std::size_t writeIdx = 0;
   const std::size_t oldWords = (oldSize + 63u) >> 6u;
@@ -296,7 +236,6 @@ void EntitySectionBucket::compact() {
         entities[writeIdx] = e;
         boxes[writeIdx] = boxes[readIdx];
         posXZ[writeIdx] = posXZ[readIdx];
-        pendingPushDelta[writeIdx] = pendingPushDelta[readIdx];
         typeIds[writeIdx] = typeIds[readIdx];
         e->entitySectionIndex = static_cast<std::uint32_t>(writeIdx);
       }
@@ -310,8 +249,6 @@ void EntitySectionBucket::compact() {
         newItem.set(writeIdx, true);
       if (anySimplePushTarget && simplePushTarget.test(readIdx))
         newSimplePushTarget.set(writeIdx, true);
-      if (anyPendingPush && pendingPush.test(readIdx))
-        newPendingPush.set(writeIdx, true);
       ++writeIdx;
     }
   }
@@ -324,7 +261,6 @@ void EntitySectionBucket::compact() {
   entities.resize(writeIdx);
   boxes.resize(writeIdx);
   posXZ.resize(writeIdx);
-  pendingPushDelta.resize(writeIdx);
   typeIds.resize(writeIdx);
 
   typeMask.fill(0ull);
@@ -376,14 +312,12 @@ void EntitySectionBucket::compact() {
     newMinecart.trimTo(writeIdx);
     newItem.trimTo(writeIdx);
     newSimplePushTarget.trimTo(writeIdx);
-    newPendingPush.trimTo(writeIdx);
   }
   pushable = std::move(newPushable);
   hardCollider = std::move(newHardCollider);
   minecart = std::move(newMinecart);
   item = std::move(newItem);
   simplePushTarget = std::move(newSimplePushTarget);
-  pendingPush = std::move(newPendingPush);
 }
 
 void EntityTickList::Buffer::copyFrom(const Buffer &src) {
@@ -480,25 +414,13 @@ void EntityTickList::clear() noexcept {
   iterated_ = nullptr;
 }
 
-EntitySectionStorage::~EntitySectionStorage() {
-  flushAllPendingPushes();
-  for (auto &[key, bucket] : sections_) {
-    (void)key;
-    if (bucket) {
-      bucket->ownerStorage = nullptr;
-      bucket->inDirtyPushList = false;
-      bucket->dirtyPushIndex = EntitySectionBucket::kInvalidDirtyIndex;
-    }
-  }
-  dirtyPushBuckets_.clear();
-}
+EntitySectionStorage::~EntitySectionStorage() = default;
 
 EntitySectionBucket &
 EntitySectionStorage::getOrCreateSection(std::uint64_t key) {
   auto [it, inserted] = sections_.try_emplace(key);
   if (inserted || !it->second) {
     it->second = std::make_unique<EntitySectionBucket>();
-    it->second->ownerStorage = this;
     sectionIds_.insert(key);
     const int sy = sectionKeyY(key);
     if (sy >= kMinMaskSectionY && sy <= kMaxMaskSectionY) {
@@ -586,11 +508,6 @@ void EntitySectionStorage::removeSection(std::uint64_t sectionKey) {
   auto it = sections_.find(sectionKey);
   if (it == sections_.end())
     return;
-  if (it->second) {
-    it->second->flushAllPendingPushes();
-    removeDirtyPushBucket(*it->second);
-    it->second->ownerStorage = nullptr;
-  }
   sections_.erase(it);
   sectionIds_.erase(sectionKey);
   const int sy = sectionKeyY(sectionKey);
@@ -640,7 +557,6 @@ void EntitySectionStorage::setFlag(EntitySectionBucket &bucket, std::size_t idx,
 
 void EntitySectionStorage::detachAllEntities(
     EntitySectionManager *owner) noexcept {
-  flushAllPendingPushes();
   for (auto &[key, bucket] : sections_) {
     (void)key;
     if (!bucket)
@@ -656,43 +572,6 @@ void EntitySectionStorage::detachAllEntities(
       }
     }
   }
-}
-
-void EntitySectionStorage::markDirtyPushBucket(EntitySectionBucket &bucket) {
-  if (!bucket.inDirtyPushList) {
-    bucket.inDirtyPushList = true;
-    bucket.dirtyPushIndex =
-        static_cast<std::uint32_t>(dirtyPushBuckets_.size());
-    dirtyPushBuckets_.push_back(&bucket);
-  }
-}
-
-void EntitySectionStorage::removeDirtyPushBucket(
-    EntitySectionBucket &bucket) noexcept {
-  if (!bucket.inDirtyPushList)
-    return;
-  const std::size_t idx = bucket.dirtyPushIndex;
-  if (idx < dirtyPushBuckets_.size() && dirtyPushBuckets_[idx] == &bucket) {
-    EntitySectionBucket *back = dirtyPushBuckets_.back();
-    dirtyPushBuckets_[idx] = back;
-    back->dirtyPushIndex = static_cast<std::uint32_t>(idx);
-    dirtyPushBuckets_.pop_back();
-  }
-  bucket.inDirtyPushList = false;
-  bucket.dirtyPushIndex = EntitySectionBucket::kInvalidDirtyIndex;
-}
-
-void EntitySectionStorage::flushAllPendingPushes() noexcept {
-  if (dirtyPushBuckets_.empty())
-    return;
-  for (EntitySectionBucket *bucket : dirtyPushBuckets_) {
-    if (!bucket)
-      continue;
-    bucket->flushAllPendingPushes();
-    bucket->inDirtyPushList = false;
-    bucket->dirtyPushIndex = EntitySectionBucket::kInvalidDirtyIndex;
-  }
-  dirtyPushBuckets_.clear();
 }
 
 EntitySectionManager::~EntitySectionManager() {
@@ -808,8 +687,6 @@ void EntitySectionManager::updateEntity(Entity &entity) {
                      isHardCollider);
     const bool isSimple =
         computeSimplePushTarget(entity, isActive, isPushable);
-    if (!isSimple && bucket.pendingPush.test(idx))
-      bucket.flushPendingPushAt(idx);
     bucket.simplePushTarget.set(idx, isSimple);
     return;
   }
@@ -835,8 +712,6 @@ void EntitySectionManager::syncEntityPushState(Entity &entity) noexcept {
     storage_.setFlag(bucket, idx, EntitySectionFlag::Pushable, isPushable);
     const bool isSimple =
         computeSimplePushTarget(entity, isActive, isPushable);
-    if (!isSimple && bucket.pendingPush.test(idx))
-      bucket.flushPendingPushAt(idx);
     bucket.simplePushTarget.set(idx, isSimple);
   }
 }
@@ -853,16 +728,6 @@ void EntitySectionManager::syncEntityHardCollider(Entity &entity) noexcept {
 void EntitySectionManager::onPlayerMoved(Entity &entity) noexcept {
   if (world_ != nullptr)
     world_->onPlayerMoved(entity);
-}
-
-void EntitySectionManager::flushPendingPush(Entity &entity) noexcept {
-  if (entity.sectionBucket_ != nullptr &&
-      entity.entitySectionIndex < entity.sectionBucket_->size()) {
-    EntitySectionBucket &bucket = *entity.sectionBucket_;
-    const std::size_t idx = entity.entitySectionIndex;
-    if (bucket.entities[idx] == &entity && bucket.pendingPush.test(idx))
-      bucket.flushPendingPushAt(idx);
-  }
 }
 
 void EntitySectionManager::decrementChunkEntityCount(

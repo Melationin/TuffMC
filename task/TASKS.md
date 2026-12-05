@@ -1017,3 +1017,17 @@
   - `N=2,000`：`103.28 ms` → **`18.23 ms`**（5.66× 提速；快于 +ECO 25.85 ms 1.42×）
   - `N=3,000`：从原 2,000 触线停止变为**跑满 3,000 仅 `48.22 ms`**（快于 +ECO `51.64 ms`，仍高于 20 TPS）。
 - **构建与测试**：全量编译 0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`20.45 s`）。
+
+---
+
+### 2026-12-06 — 移除 `EntitySectionBucket::pendingPushDelta` 延迟推挤缓冲（改为直接写入 `Entity::deltaMovement`）
+
+- **范围**：移除 `EntitySectionBucket` 中的 `pendingPushDelta` / `pendingPush` 延迟推挤数组与 `dirtyPushBuckets_` 脏桶队列，以及 `EntitySectionStorage::flushPendingPush` / `flushAllPendingPushes`、`Entity::flushPendingSectionPush` 等同步刷回路径；`World::pushLivingEntities` 改为直接更新目标 `Entity::deltaMovement` 并递增 `motionRevision`，同步更新单元测试与断言。
+- **改动文件**：
+  - `include/tuff/world/entity/entity_section_manager.hpp`、`src/world/entity/entity_section_manager.cpp`（桶头由 `464 B` 缩至 `384 B`，单实体热 SoA 由 `90 B` 缩至 `74 B`）
+  - `include/tuff/world/entity/entity.hpp`、`include/tuff/world/level/world.hpp`、`src/world/entity/world_entities.cpp`、`src/world/entity/explosion.cpp`、`src/world/entity/vehicle/minecart.cpp`
+  - `tests/entity_core_tests.cpp`（更新桶不变量与直接推挤语义测试）
+- **构建、测试与复测**：
+  - 全量编译（619 步）0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`31.34 s`）。
+  - 4×4 苦力怕挤压复测（`--start 500 --max 3000 --step 500`，`maxEntityCramming=0`）：`N=500` `2.02 ms`、`N=1000` `4.86 ms`、`N=1500` `11.54 ms`、`N=2000` `22.92 ms`、`N=2500` `36.08 ms`、`N=3000` `52.22 ms`（中位 `51.70 ms`）。
+- **明确没做**：未改动 `posXZ` 水平位置缓存与按类型分桶位平面索引；未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与性能复测）。

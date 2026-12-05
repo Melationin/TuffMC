@@ -383,15 +383,12 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
   auto &storage = entityManager_->storage();
   if (storage.empty() || storage.totalPushables() == 0u)
     return 0;
-  const bool deferTargetPush = inTickEntities_;
   auto scanBucket = [&](EntitySectionBucket &bucket) {
     if (bucket.active.empty() || bucket.pushable.empty())
       return;
     const std::size_t words = bucket.wordCount();
     const Aabb *boxes = bucket.boxes.data();
     const EntitySectionBucket::PosXZ *posXZ = bucket.posXZ.data();
-    EntitySectionBucket::PushDeltaXZ *pendingDelta =
-        bucket.pendingPushDelta.data();
     Entity *const *entities = bucket.entities.data();
     const bool isSelfBucket = (&bucket == self.sectionBucket_);
     const std::size_t selfIdx = self.entitySectionIndex;
@@ -400,7 +397,6 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                                                   : ~std::size_t{0};
     const std::uint64_t selfMask =
         (selfWord != ~std::size_t{0}) ? ~(1ull << (selfIdx & 63u)) : ~0ull;
-    bool bucketAddedPendingPush = false;
 
     for (std::size_t w = 0; w < words; ++w) {
       std::uint64_t activePush =
@@ -412,7 +408,6 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
       std::uint64_t fastWord = activePush & bucket.simplePushTarget.wordAt(w);
       std::uint64_t slowWord = activePush & ~fastWord;
       if (applyPush) {
-        std::uint64_t pushedMask = 0ull;
         while (fastWord != 0ull) {
           const unsigned bit = static_cast<unsigned>(std::countr_zero(fastWord));
           fastWord &= (fastWord - 1ull);
@@ -429,20 +424,10 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
             selfAccZ -= dz;
             anySelfPush = true;
           }
-          if (deferTargetPush) {
-            pendingDelta[idx].x += dx;
-            pendingDelta[idx].z += dz;
-            pushedMask |= (1ull << bit);
-          } else {
-            Entity *other = entities[idx];
-            other->deltaMovement.x += dx;
-            other->deltaMovement.z += dz;
-            ++other->motionRevision;
-          }
-        }
-        if (pushedMask != 0ull) {
-          bucket.pendingPush.orWord(w, pushedMask);
-          bucketAddedPendingPush = true;
+          Entity *other = entities[idx];
+          other->deltaMovement.x += dx;
+          other->deltaMovement.z += dz;
+          ++other->motionRevision;
         }
         while (slowWord != 0ull) {
           const unsigned bit = static_cast<unsigned>(std::countr_zero(slowWord));
@@ -505,8 +490,6 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
         }
       }
     }
-    if (bucketAddedPendingPush)
-      storage.markDirtyPushBucket(bucket);
   };
   const int xMin = blockToSection(box.minX - 2.0);
   const int yMin = blockToSection(box.minY - 4.0);
@@ -789,7 +772,6 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
            static_cast<int>(std::floor(passenger.position.y)),
            static_cast<int>(std::floor(passenger.position.z))}))
     return;
-  passenger.flushPendingSectionPush();
   const Vec3 previousPosition = passenger.position;
   passenger.setOldPosAndRot();
   ++passenger.tickCount;
@@ -810,7 +792,6 @@ void World::tickEntities() {
     World &world;
     bool prev;
     ~TickEntitiesGuard() {
-      world.entityManager_->flushAllPendingPushes();
       world.inTickEntities_ = prev;
     }
   } guard{*this, inTickEntities_};
@@ -846,7 +827,6 @@ void World::tickEntities() {
              static_cast<int>(std::floor(entity.position.y)),
              static_cast<int>(std::floor(entity.position.z))}))
       return;
-    entityManager_->flushPendingPush(entity);
     const Vec3 previousPosition = entity.position;
     entity.setOldPosAndRot();
     ++entity.tickCount;
