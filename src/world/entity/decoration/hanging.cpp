@@ -6,6 +6,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 
 #include <algorithm>
 #include <array>
@@ -183,6 +184,53 @@ void ItemFrame::rotate(World &world) {
 
 int ItemFrame::getAnalogOutput() const noexcept {
   return framedItem_.empty() ? 0 : (rotation_ % 8) + 1;
+}
+
+bool ItemFrame::interact(World &world, ServerPlayer &player) {
+  return interact(world, player, false);
+}
+
+bool ItemFrame::interact(World &world, ServerPlayer &player, bool offhand) {
+  if (fixed)
+    return false;
+  const EquipmentSlot handSlot =
+      offhand ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
+  ItemStack held = player.getItemBySlot(handSlot);
+  const bool frameHasItem = !framedItem_.empty();
+  const bool hasHeldItem = !held.empty();
+  if (!frameHasItem) {
+    if (hasHeldItem && !isRemoved()) {
+      if (held.is(Items::FILLED_MAP) && held.components &&
+          held.components->mapId.has_value()) {
+        if (const MapItemSavedData *data =
+                world.getMapData(*held.components->mapId);
+            data && data->decorations.size() >= 256) {
+          return false;
+        }
+      }
+      setFramedItem(world, held);
+      world.playSound(isGlow() ? "minecraft:entity.glow_item_frame.add_item"
+                               : "minecraft:entity.item_frame.add_item",
+                      SoundSource::Neutral, position, 1.0f, 1.0f);
+      world.gameEvent(GameEventId::BlockChange, position,
+                      GameEventContext::of(&player));
+      if (!player.creative) {
+        --held.count;
+        if (held.count <= 0)
+          held = ItemStack{};
+        player.setItemSlot(handSlot, std::move(held));
+      }
+      return true;
+    }
+    return false;
+  }
+  world.playSound(isGlow() ? "minecraft:entity.glow_item_frame.rotate_item"
+                           : "minecraft:entity.item_frame.rotate_item",
+                  SoundSource::Neutral, position, 1.0f, 1.0f);
+  rotate(world);
+  world.gameEvent(GameEventId::BlockChange, position,
+                  GameEventContext::of(&player));
+  return true;
 }
 
 bool ItemFrame::hurt(World &world, DamageKind kind, float) {

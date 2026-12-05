@@ -8,6 +8,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,6 +234,39 @@ FluidState WorldGenRegion::getFluidState(int x, int y, int z) const {
   return chunk.getFluidState(x, y, z);
 }
 
+namespace {
+
+bool isPendingBeAt(const nbt::Tag &tag, int x, int y, int z) noexcept {
+  if (!tag.isCompound())
+    return false;
+  const nbt::Tag *xt = tag.get("x");
+  const nbt::Tag *yt = tag.get("y");
+  const nbt::Tag *zt = tag.get("z");
+  return xt && yt && zt && xt->isInteger() && yt->isInteger() &&
+         zt->isInteger() && static_cast<int>(xt->asNumber()) == x &&
+         static_cast<int>(yt->asNumber()) == y &&
+         static_cast<int>(zt->asNumber()) == z;
+}
+
+void removePendingBlockEntityAt(ProtoChunk &proto, int x, int y, int z) {
+  auto &pending = proto.pendingBlockEntities();
+  pending.erase(std::remove_if(pending.begin(), pending.end(),
+                               [x, y, z](const nbt::Tag &tag) {
+                                 return isPendingBeAt(tag, x, y, z);
+                               }),
+                pending.end());
+}
+
+bool hasPendingBlockEntityAt(const ProtoChunk &proto, int x, int y, int z) {
+  for (const nbt::Tag &tag : proto.pendingBlockEntities()) {
+    if (isPendingBeAt(tag, x, y, z))
+      return true;
+  }
+  return false;
+}
+
+} // namespace
+
 bool WorldGenRegion::setBlockState(int x, int y, int z, const BlockState &state,
                                    int flags) {
   if (!ensureCanWrite(x, y, z))
@@ -245,7 +279,32 @@ bool WorldGenRegion::setBlockState(int x, int y, int z, const BlockState &state,
   if (!chunk.isProtoChunk())
     return false;
   auto &proto = static_cast<ProtoChunk &>(chunk);
-  proto.setBlockState(x, y, z, state, flags);
+  const std::optional<BlockState> oldState =
+      proto.setBlockState(x, y, z, state, flags);
+  if (state.block().hasBlockEntity()) {
+    // Match WorldGenRegion.java:262: record a default BE placeholder when
+    // placing a block entity block (evicting any stale BE if block changed,
+    // while keeping an existing pending BE if the block is unchanged).
+    const bool sameBlock =
+        oldState.has_value() && oldState->blockOrNull() == state.blockOrNull();
+    if (!sameBlock) {
+      removePendingBlockEntityAt(proto, x, y, z);
+    }
+    if (!hasPendingBlockEntityAt(proto, x, y, z)) {
+      const BlockEntityType beType = blockEntityTypeForBlock(state);
+      const std::string_view beId = beType != BlockEntityType::Unknown
+                                        ? blockEntityTypeDesc(beType).id
+                                        : std::string_view("DUMMY");
+      nbt::Tag tag = nbt::Tag::makeCompound();
+      tag.put("x", nbt::Tag::makeIntKind(3, x));
+      tag.put("y", nbt::Tag::makeIntKind(3, y));
+      tag.put("z", nbt::Tag::makeIntKind(3, z));
+      tag.put("id", nbt::Tag::makeString(std::string(beId)));
+      proto.pendingBlockEntities().push_back(std::move(tag));
+    }
+  } else if (oldState.has_value() && oldState->block().hasBlockEntity()) {
+    removePendingBlockEntityAt(proto, x, y, z);
+  }
   if ((flags & 16) == 0 && needsPostProcess(state))
     proto.markPosForPostprocessing(x, y, z);
   return true;
@@ -306,8 +365,9 @@ bool WorldGenRegion::addPendingBlockEntity(nbt::Tag tag) {
   BaseChunk *chunk = getChunkIfAllowed(chunkX, chunkZ, ChunkStatusId::Empty);
   if (chunk == nullptr || !chunk->isProtoChunk())
     return false;
-  static_cast<ProtoChunk *>(chunk)->pendingBlockEntities().push_back(
-      std::move(tag));
+  auto *proto = static_cast<ProtoChunk *>(chunk);
+  removePendingBlockEntityAt(*proto, x, y, z);
+  proto->pendingBlockEntities().push_back(std::move(tag));
   return true;
 }
 

@@ -8,6 +8,7 @@
 #include <vector>
 #include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff {
@@ -155,10 +156,7 @@ bool powered(World &w, Pos p, Direction f) {
 } // namespace
 bool pistonIsPushable(World &w, Pos p, const BlockState &s, Direction d,
                       bool allowDestroy, Direction connection) {
-  // TODO: configurable world borders and full block entity metadata.
-  if (p.x < -29999984 || p.x >= 29999984 || p.z < -29999984 || p.z >= 29999984)
-    return false;
-  if (p.y < w.minY() || p.y >= w.maxY())
+  if (p.y < w.minY() || p.y >= w.maxY() || !w.worldBorder().isWithinBounds(p))
     return false;
   if (air(s))
     return true;

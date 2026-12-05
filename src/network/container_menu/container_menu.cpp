@@ -565,6 +565,7 @@ void Session::containerClose(Reader &in) {
     closeOpenContainer(false);
   } else if (cid == 0 && !openContainer_) {
     bundleSelectedItems_.clear();
+    invStateId_ = 0;
     closePlayerInventoryMenu();
   }
 }
@@ -1447,7 +1448,7 @@ void Session::containerClick(Reader &in) {
     }
   }
 
-  const int expectedStateId = isPlayerInv ? 0 : openContainer_->stateId;
+  const int expectedStateId = isPlayerInv ? invStateId_ : openContainer_->stateId;
   const bool hasClientHashes =
       !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != expectedStateId);
@@ -1466,8 +1467,27 @@ void Session::containerClick(Reader &in) {
   const bool sendFullResync = !hasClientHashes || hashMismatch;
 
   if (isPlayerInv) {
-    if (sendFullResync)
-      sendPlayerInventoryContent();
+    if (sendFullResync) {
+      invStateId_ = (invStateId_ + 1) & 0x7FFF;
+      if (phase_ == Phase::Play) {
+        Writer out;
+        out.varInt(0);
+        out.varInt(invStateId_);
+        out.varInt(46);
+        stack(out, craftingOutput_);
+        for (int i = 0; i < 4; ++i)
+          stack(out, craftingGrid_[static_cast<std::size_t>(i)]);
+        for (int i = 5; i <= 8; ++i)
+          stack(out, inventory_[39 - (i - 5)]);
+        for (int i = 9; i <= 35; ++i)
+          stack(out, inventory_[i]);
+        for (int i = 0; i <= 8; ++i)
+          stack(out, inventory_[i]);
+        stack(out, inventory_[40]);
+        stack(out, carriedItem_);
+        send("container_set_content", std::move(out));
+      }
+    }
   } else {
     if (sendFullResync) {
       ++openContainer_->stateId;

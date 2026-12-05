@@ -6,7 +6,10 @@
 #include "storage_entities_detail.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "sculk_entities_detail.hpp"
+#include "tuff/commands/command_arguments.hpp"
+#include "tuff/commands/string_reader.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
@@ -1352,7 +1355,9 @@ constexpr bool kDescTableAligned =
     allDescTypesMatch(std::make_index_sequence<kTypeDescs.size()>{});
 static_assert(kDescTableAligned,
               "kTypeDescs index must equal uint8_t(BlockEntityType)");
+
 } // namespace
+
 } // namespace
 
 namespace detail {
@@ -1513,6 +1518,7 @@ void bindBlockEntityType(Block &block) {
   else
     block.blockEntityType_ = blockEntityTypeByName(name);
 }
+
 } // namespace detail
 
 const BlockEntityTypeDesc &
@@ -1601,6 +1607,9 @@ nbt::Tag saveBlockEntityWithId(const BlockEntity &be) {
   return out;
 }
 
+bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
+                        const ItemStack &held);
+
 namespace {
 std::string canonicalLockId(std::string_view id) {
   if (id.find(':') != std::string_view::npos)
@@ -1645,6 +1654,497 @@ bool matchLockCount(const nbt::Tag &countTag, int count) {
   }
   return false;
 }
+bool matchLockDoubleBounds(const nbt::Tag &boundsTag, double value) {
+  if (boundsTag.isNumeric()) {
+    const double expected = boundsTag.isInteger()
+                                ? static_cast<double>(boundsTag.asNumber())
+                                : boundsTag.asReal();
+    return value == expected;
+  }
+  if (boundsTag.isCompound()) {
+    if (const nbt::Tag *minTag = boundsTag.get("min"); minTag && minTag->isNumeric()) {
+      const double minV = minTag->isInteger()
+                              ? static_cast<double>(minTag->asNumber())
+                              : minTag->asReal();
+      if (value < minV)
+        return false;
+    }
+    if (const nbt::Tag *maxTag = boundsTag.get("max"); maxTag && maxTag->isNumeric()) {
+      const double maxV = maxTag->isInteger()
+                              ? static_cast<double>(maxTag->asNumber())
+                              : maxTag->asReal();
+      if (value > maxV)
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool matchIdOrHolderSet(const nbt::Tag &specTag, std::string_view actualId) {
+  const std::string normActual = canonicalLockId(actualId);
+  if (specTag.isString()) {
+    const std::string_view spec = specTag.asStringView();
+    if (spec.starts_with('#')) {
+      const std::string tagId = canonicalLockId(spec.substr(1));
+      if (const EnchantmentSpec *es = findEnchantmentSpec(normActual))
+        return enchantmentInTag(*es, tagId);
+      return false;
+    }
+    return canonicalLockId(spec) == normActual;
+  }
+  if (specTag.isList()) {
+    for (const nbt::Tag &el : specTag.asList()) {
+      if (el.isString() && canonicalLockId(el.asStringView()) == normActual)
+        return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool nbtSubsetMatches(const nbt::Tag &pattern, const nbt::Tag &target) {
+  if (pattern.isCompound()) {
+    if (!target.isCompound())
+      return false;
+    for (const auto &[k, v] : pattern.asCompound()) {
+      const nbt::Tag *actual = target.get(k);
+      if (!actual || !nbtSubsetMatches(v, *actual))
+        return false;
+    }
+    return true;
+  }
+  if (pattern.isList()) {
+    if (!target.isList())
+      return false;
+    const auto &patList = pattern.asList();
+    const auto &tgtList = target.asList();
+    if (patList.empty())
+      return tgtList.empty();
+    for (const nbt::Tag &patEl : patList) {
+      bool matched = false;
+      for (const nbt::Tag &tgtEl : tgtList) {
+        if (nbtSubsetMatches(patEl, tgtEl)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched)
+        return false;
+    }
+    return true;
+  }
+  return pattern == target;
+}
+
+template <typename ElemT, typename PredFn>
+bool matchLockCollectionPredicate(const nbt::Tag &predTag,
+                                  const std::vector<ElemT> &items,
+                                  PredFn matchElem) {
+  if (!predTag.isCompound())
+    return false;
+  if (const nbt::Tag *sizeTag = predTag.get("size")) {
+    if (!matchLockCount(*sizeTag, static_cast<int>(items.size())))
+      return false;
+  }
+  if (const nbt::Tag *containsTag = predTag.get("contains");
+      containsTag && containsTag->isList()) {
+    for (const nbt::Tag &req : containsTag->asList()) {
+      bool anyMatch = false;
+      for (const ElemT &item : items) {
+        if (matchElem(req, item)) {
+          anyMatch = true;
+          break;
+        }
+      }
+      if (!anyMatch)
+        return false;
+    }
+  }
+  if (const nbt::Tag *countTag = predTag.get("count");
+      countTag && countTag->isList()) {
+    for (const nbt::Tag &entry : countTag->asList()) {
+      if (!entry.isCompound())
+        return false;
+      const nbt::Tag *testTag = entry.get("test");
+      const nbt::Tag *cntTag = entry.get("count");
+      if (!testTag || !cntTag)
+        return false;
+      int matches = 0;
+      for (const ElemT &item : items) {
+        if (matchElem(*testTag, item))
+          ++matches;
+      }
+      if (!matchLockCount(*cntTag, matches))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool matchLockItemPredicateTag(const nbt::Tag &predTag, const ItemStack &stack) {
+  return canUnlockContainer(predTag, stack);
+}
+
+bool matchLockEnchantments(const nbt::Tag &reqVal,
+                           const std::map<std::string, int> &enchMap) {
+  if (reqVal.isList()) {
+    for (const nbt::Tag &ep : reqVal.asList()) {
+      if (!ep.isCompound())
+        return false;
+      const nbt::Tag *enchs = ep.get("enchantments");
+      const nbt::Tag *levels = ep.get("levels");
+      bool found = false;
+      for (const auto &[eid, lvl] : enchMap) {
+        if (enchs && !matchIdOrHolderSet(*enchs, eid))
+          continue;
+        if (levels && !matchLockCount(*levels, lvl))
+          continue;
+        found = true;
+        break;
+      }
+      if (!found)
+        return false;
+    }
+    return true;
+  }
+  if (reqVal.isCompound()) {
+    for (const auto &[k, v] : reqVal.asCompound()) {
+      auto it = enchMap.find(canonicalLockId(k));
+      if (it == enchMap.end() || !matchLockCount(v, it->second))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool matchLockAttributeModifierEntry(const nbt::Tag &predTag,
+                                     const nbt::Tag &entryTag) {
+  if (!predTag.isCompound() || !entryTag.isCompound())
+    return false;
+  if (const nbt::Tag *attrPred = predTag.get("attribute")) {
+    const nbt::Tag *actualAttr = entryTag.get("type");
+    if (!actualAttr)
+      actualAttr = entryTag.get("attribute");
+    if (!actualAttr || !actualAttr->isString() ||
+        !matchIdOrHolderSet(*attrPred, actualAttr->asStringView())) {
+      return false;
+    }
+  }
+  if (const nbt::Tag *idPred = predTag.get("id");
+      idPred && idPred->isString()) {
+    const nbt::Tag *actualId = entryTag.get("id");
+    if (!actualId || !actualId->isString() ||
+        canonicalLockId(actualId->asStringView()) !=
+            canonicalLockId(idPred->asStringView())) {
+      return false;
+    }
+  }
+  if (const nbt::Tag *amtPred = predTag.get("amount")) {
+    const nbt::Tag *actualAmt = entryTag.get("amount");
+    if (!actualAmt || !actualAmt->isNumeric())
+      return false;
+    const double amt = actualAmt->isInteger()
+                           ? static_cast<double>(actualAmt->asNumber())
+                           : actualAmt->asReal();
+    if (!matchLockDoubleBounds(*amtPred, amt))
+      return false;
+  }
+  if (const nbt::Tag *opPred = predTag.get("operation");
+      opPred && opPred->isString()) {
+    const nbt::Tag *actualOp = entryTag.get("operation");
+    if (!actualOp || !actualOp->isString() ||
+        actualOp->asStringView() != opPred->asStringView()) {
+      return false;
+    }
+  }
+  if (const nbt::Tag *slotPred = predTag.get("slot");
+      slotPred && slotPred->isString()) {
+    const nbt::Tag *actualSlot = entryTag.get("slot");
+    const std::string_view slotView =
+        (actualSlot && actualSlot->isString()) ? actualSlot->asStringView()
+                                               : std::string_view("any");
+    if (slotView != slotPred->asStringView())
+      return false;
+  }
+  return true;
+}
+
+bool matchLockFireworkExplosion(const nbt::Tag &predTag,
+                                const FireworkExplosionData &ex) {
+  if (!predTag.isCompound())
+    return false;
+  static constexpr std::array<std::string_view, 5> kShapes{
+      "small_ball", "large_ball", "star", "creeper", "burst"};
+  if (const nbt::Tag *shapeTag = predTag.get("shape");
+      shapeTag && shapeTag->isString()) {
+    const std::string_view actualShape =
+        ex.shape < kShapes.size() ? kShapes[ex.shape] : std::string_view{};
+    if (actualShape != shapeTag->asStringView())
+      return false;
+  }
+  if (const nbt::Tag *twinkleTag = predTag.get("has_twinkle");
+      twinkleTag && twinkleTag->isInteger()) {
+    if ((twinkleTag->asNumber() != 0) != ex.hasTwinkle)
+      return false;
+  }
+  if (const nbt::Tag *trailTag = predTag.get("has_trail");
+      trailTag && trailTag->isInteger()) {
+    if ((trailTag->asNumber() != 0) != ex.hasTrail)
+      return false;
+  }
+  return true;
+}
+
+bool matchLockComponentSubPredicate(const std::string &normKey,
+                                    const nbt::Tag &reqVal,
+                                    const ItemStack &held,
+                                    const nbt::Tag *heldComps) {
+  if (normKey == "minecraft:damage") {
+    const int baseMax = held.item() ? held.item()->maxDamage() : 0;
+    const bool hasDamageComp =
+        baseMax > 0 ||
+        (held.components && (held.components->damage > 0 ||
+                             held.components->maxDamage.has_value()));
+    if (!hasDamageComp)
+      return false;
+    const int dmg = held.components ? held.components->damage : 0;
+    const int maxDmg =
+        (held.components && held.components->maxDamage.has_value())
+            ? *held.components->maxDamage
+            : baseMax;
+    if (reqVal.isInteger())
+      return dmg == reqVal.asNumber();
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *durTag = reqVal.get("durability")) {
+      if (!matchLockCount(*durTag, maxDmg - dmg))
+        return false;
+    }
+    if (const nbt::Tag *dmgTag = reqVal.get("damage")) {
+      if (!matchLockCount(*dmgTag, dmg))
+        return false;
+    }
+    return true;
+  }
+  if (normKey == "minecraft:enchantments") {
+    if (!held.components || held.components->enchantments.empty())
+      return reqVal.isList() && reqVal.asList().empty();
+    return matchLockEnchantments(reqVal, held.components->enchantments);
+  }
+  if (normKey == "minecraft:stored_enchantments") {
+    if (!held.components || held.components->storedEnchantments.empty())
+      return reqVal.isList() && reqVal.asList().empty();
+    return matchLockEnchantments(reqVal, held.components->storedEnchantments);
+  }
+  if (normKey == "minecraft:custom_data") {
+    if (!heldComps || !heldComps->isCompound())
+      return false;
+    const nbt::Tag *actual = heldComps->get("minecraft:custom_data");
+    if (!actual)
+      return false;
+    if (reqVal.isString()) {
+      command::StringReader sr(reqVal.asStringView());
+      command::CommandSyntaxError err;
+      auto parsed = command::parseSnbtCompound(sr, &err);
+      if (!parsed || sr.canRead())
+        return false;
+      return nbtSubsetMatches(*parsed, *actual);
+    }
+    return nbtSubsetMatches(reqVal, *actual);
+  }
+  if (normKey == "minecraft:potion_contents") {
+    if (!held.components || held.components->potionId.empty())
+      return false;
+    const nbt::Tag *potSpec = &reqVal;
+    if (reqVal.isCompound()) {
+      if (const nbt::Tag *p = reqVal.get("potion"))
+        potSpec = p;
+      else
+        return nbtSubsetMatches(reqVal, heldComps && heldComps->isCompound()
+                                            ? *heldComps->get(normKey)
+                                            : nbt::Tag{});
+    }
+    return matchIdOrHolderSet(*potSpec, held.components->potionId);
+  }
+  if (normKey == "minecraft:attribute_modifiers") {
+    if (!heldComps || !heldComps->isCompound())
+      return false;
+    const nbt::Tag *actual = heldComps->get("minecraft:attribute_modifiers");
+    std::vector<nbt::Tag> entries;
+    if (actual) {
+      if (actual->isList())
+        entries = actual->asList();
+      else if (actual->isCompound()) {
+        if (const nbt::Tag *mods = actual->get("modifiers");
+            mods && mods->isList())
+          entries = mods->asList();
+      }
+    }
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *modsPred = reqVal.get("modifiers")) {
+      return matchLockCollectionPredicate(*modsPred, entries,
+                                          matchLockAttributeModifierEntry);
+    }
+    return true;
+  }
+  if (normKey == "minecraft:container") {
+    if (!held.components)
+      return false;
+    std::vector<ItemStack> nonEmpty;
+    for (const ItemStack &it : held.components->containerItems) {
+      if (!it.empty())
+        nonEmpty.push_back(it);
+    }
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *itemsPred = reqVal.get("items")) {
+      return matchLockCollectionPredicate(*itemsPred, nonEmpty,
+                                          matchLockItemPredicateTag);
+    }
+    return true;
+  }
+  if (normKey == "minecraft:bundle_contents") {
+    if (!held.components)
+      return false;
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *itemsPred = reqVal.get("items")) {
+      return matchLockCollectionPredicate(*itemsPred,
+                                          held.components->bundleContents,
+                                          matchLockItemPredicateTag);
+    }
+    return true;
+  }
+  if (normKey == "minecraft:written_book_content") {
+    if (!held.components || !held.components->writtenBookContent.has_value())
+      return false;
+    const WrittenBookContent &book = *held.components->writtenBookContent;
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *author = reqVal.get("author");
+        author && author->isString() && author->asStringView() != book.author) {
+      return false;
+    }
+    if (const nbt::Tag *title = reqVal.get("title");
+        title && title->isString() && title->asStringView() != book.title) {
+      return false;
+    }
+    if (const nbt::Tag *gen = reqVal.get("generation");
+        gen && !matchLockCount(*gen, book.generation)) {
+      return false;
+    }
+    if (const nbt::Tag *res = reqVal.get("resolved");
+        res && res->isInteger() && ((res->asNumber() != 0) != book.resolved)) {
+      return false;
+    }
+    if (const nbt::Tag *pagesPred = reqVal.get("pages")) {
+      return matchLockCollectionPredicate(
+          *pagesPred, book.pages,
+          [](const nbt::Tag &req, const std::string &page) {
+            if (req.isString())
+              return req.asStringView() == page;
+            if (auto txt = DataFixer::textComponentTagToString(req))
+              return *txt == page;
+            return false;
+          });
+    }
+    return true;
+  }
+  if (normKey == "minecraft:writable_book_content") {
+    if (!held.components)
+      return false;
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *pagesPred = reqVal.get("pages")) {
+      return matchLockCollectionPredicate(
+          *pagesPred, held.components->writableBookPages,
+          [](const nbt::Tag &req, const std::string &page) {
+            return req.isString() && req.asStringView() == page;
+          });
+    }
+    return true;
+  }
+  if (normKey == "minecraft:fireworks") {
+    if (!held.components || !held.components->fireworks.has_value())
+      return false;
+    const FireworksData &fw = *held.components->fireworks;
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *dur = reqVal.get("flight_duration");
+        dur && !matchLockCount(*dur, fw.flightDuration)) {
+      return false;
+    }
+    if (const nbt::Tag *expPred = reqVal.get("explosions")) {
+      return matchLockCollectionPredicate(*expPred, fw.explosions,
+                                          matchLockFireworkExplosion);
+    }
+    return true;
+  }
+  if (normKey == "minecraft:firework_explosion") {
+    if (!held.components || !held.components->fireworkExplosion.has_value())
+      return false;
+    return matchLockFireworkExplosion(reqVal,
+                                      *held.components->fireworkExplosion);
+  }
+  if (normKey == "minecraft:trim") {
+    if (!heldComps || !heldComps->isCompound())
+      return false;
+    const nbt::Tag *actual = heldComps->get("minecraft:trim");
+    if (!actual || !actual->isCompound())
+      return false;
+    if (!reqVal.isCompound())
+      return false;
+    if (const nbt::Tag *mat = reqVal.get("material")) {
+      const nbt::Tag *am = actual->get("material");
+      if (!am || !am->isString() || !matchIdOrHolderSet(*mat, am->asStringView()))
+        return false;
+    }
+    if (const nbt::Tag *pat = reqVal.get("pattern")) {
+      const nbt::Tag *ap = actual->get("pattern");
+      if (!ap || !ap->isString() || !matchIdOrHolderSet(*pat, ap->asStringView()))
+        return false;
+    }
+    return true;
+  }
+  if (normKey == "minecraft:jukebox_playable") {
+    if (!heldComps || !heldComps->isCompound())
+      return false;
+    const nbt::Tag *actual = heldComps->get("minecraft:jukebox_playable");
+    if (!actual)
+      return false;
+    if (reqVal.isCompound()) {
+      if (const nbt::Tag *songPred = reqVal.get("song")) {
+        const nbt::Tag *actualSong =
+            actual->isCompound() ? actual->get("song") : actual;
+        if (!actualSong || !actualSong->isString() ||
+            !matchIdOrHolderSet(*songPred, actualSong->asStringView())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return *actual == reqVal;
+  }
+  if (normKey == "minecraft:villager/variant") {
+    if (!heldComps || !heldComps->isCompound())
+      return false;
+    const nbt::Tag *actual = heldComps->get("minecraft:villager/variant");
+    return actual && actual->isString() &&
+           matchIdOrHolderSet(reqVal, actual->asStringView());
+  }
+  if (!heldComps || !heldComps->isCompound())
+    return false;
+  const nbt::Tag *actual = heldComps->get(normKey);
+  if (!actual)
+    return false;
+  if (reqVal.isCompound() && reqVal.asCompound().empty())
+    return true;
+  return *actual == reqVal;
+}
+
 } // namespace
 
 bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
@@ -1732,10 +2232,7 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
     const nbt::Tag *heldComps = encoded.get("components");
     for (const auto &[rawKey, reqVal] : predicates->asCompound()) {
       const std::string normKey = canonicalLockId(rawKey);
-      if (!heldComps || !heldComps->isCompound())
-        return false;
-      const nbt::Tag *actual = heldComps->get(normKey);
-      if (!actual || *actual != reqVal)
+      if (!matchLockComponentSubPredicate(normKey, reqVal, held, heldComps))
         return false;
     }
   }
@@ -1756,7 +2253,10 @@ std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
   };
   const Pos pos{readCoord("x"), readCoord("y"), readCoord("z")};
 
-  const BlockEntityType type = blockEntityTypeById(rawId);
+  BlockEntityType type = blockEntityTypeById(rawId);
+  if (type == BlockEntityType::Unknown && rawId == "DUMMY") {
+    type = blockEntityTypeForBlock(state);
+  }
   if (type == BlockEntityType::Unknown) {
     return std::make_shared<UnknownBlockEntity>(pos, rawId, tag, state);
   }

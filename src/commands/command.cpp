@@ -2071,6 +2071,10 @@ void registerVanillaCommands(Dispatcher &d) {
   registerSpawnPointCommand(d);
   registerStopSoundCommand(d);
   registerVersionCommand(d);
+  registerTransferCommand(d);
+  registerFetchProfileCommand(d);
+  registerWaypointCommand(d);
+  registerDialogCommand(d);
 }
 
 } // namespace tuff::command

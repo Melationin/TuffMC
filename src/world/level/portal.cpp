@@ -1423,6 +1423,10 @@ std::optional<PortalTransitionResult> computeNetherPortalTransition(
       sourceWorld.dimensionId() == "minecraft:the_nether"
           ? "minecraft:overworld"
           : "minecraft:the_nether";
+  if (targetDimensionId == "minecraft:the_nether" &&
+      !sourceWorld.rules.allowEnteringNetherUsingPortals) {
+    return std::nullopt;
+  }
   World *targetWorld = findWorld(targetDimensionId);
   if (!targetWorld) {
     return std::nullopt;
@@ -1762,6 +1766,10 @@ bool teleportEntityThroughPortal(
                               findWorld, targetBorder, findChunkManager);
   if (!transition.has_value())
     return false;
+  if (transition->targetDimensionId == "minecraft:the_nether" &&
+      !sourceWorld.rules.allowEnteringNetherUsingPortals) {
+    return false;
+  }
   World *targetWorld = findWorld ? findWorld(transition->targetDimensionId)
                                  : (&sourceWorld);
   if (!targetWorld && transition->targetDimensionId == sourceWorld.dimensionId())

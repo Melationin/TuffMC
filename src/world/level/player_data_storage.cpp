@@ -153,7 +153,8 @@ PlayerDataStorage::playerOldFilePath(std::string_view dashedUuid) const {
 
 nbt::RootTag PlayerDataStorage::encodePlayer(
     const ServerPlayer &player, std::string_view dimensionId,
-    bool respawnForced, const nbt::RootTag *existingDocument) {
+    bool respawnForced, const nbt::RootTag *existingDocument,
+    const nbt::Tag *recipeBookTag) {
   nbt::RootTag root;
   if (existingDocument && existingDocument->value.isCompound()) {
     root = *existingDocument;
@@ -306,6 +307,11 @@ nbt::RootTag PlayerDataStorage::encodePlayer(
     c.put("respawn", std::move(respawn));
   } else {
     c.erase("respawn");
+  }
+
+  // RecipeBook (26.1 ServerRecipeBook)
+  if (recipeBookTag && recipeBookTag->isCompound()) {
+    c.put("recipeBook", *recipeBookTag);
   }
 
   return root;
@@ -517,27 +523,34 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
     result.respawnForced = boolField(*respawnTag, "forced", false);
   }
 
+  if (const nbt::Tag *rbTag = field(c, "recipeBook");
+      rbTag && rbTag->isCompound()) {
+    result.recipeBook = *rbTag;
+  }
+
   return result;
 }
 
 void PlayerDataStorage::save(const ServerPlayer &player,
                              std::string_view dimensionId, bool respawnForced,
-                             const nbt::RootTag *existingDocument) const {
+                             const nbt::RootTag *existingDocument,
+                             const nbt::Tag *recipeBookTag) const {
   save(formatUuid(player.uuid), player, dimensionId, respawnForced,
-       existingDocument);
+       existingDocument, recipeBookTag);
 }
 
 void PlayerDataStorage::save(std::string_view dashedUuid,
                              const ServerPlayer &player,
                              std::string_view dimensionId, bool respawnForced,
-                             const nbt::RootTag *existingDocument) const {
+                             const nbt::RootTag *existingDocument,
+                             const nbt::Tag *recipeBookTag) const {
   if (worldDir_.empty())
     return;
   const std::string cleanUuid = sanitizeUuidFilename(dashedUuid);
   if (cleanUuid.empty())
     throw nbt::Error("cannot save player data with empty UUID");
-  const nbt::RootTag doc =
-      encodePlayer(player, dimensionId, respawnForced, existingDocument);
+  const nbt::RootTag doc = encodePlayer(player, dimensionId, respawnForced,
+                                        existingDocument, recipeBookTag);
   saved_data::writeGzipNbtAtomic(playerFilePath(cleanUuid), doc,
                                  /*keepOldBackup=*/true);
 }

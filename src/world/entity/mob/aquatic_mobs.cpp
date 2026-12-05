@@ -13,6 +13,7 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -1578,11 +1579,15 @@ void ElderGuardian::customServerAiStep(World &world) {
       if (!existing || existing->amplifier < kEffectAmplifier ||
           (!existing->isInfiniteDuration() &&
            existing->duration <= (kEffectDisplayLimit - 1))) {
-        if (player->addEffect(miningFatigue, this) && !isSilent()) {
-          // TODO: send per-player ClientboundGameEventPacket(GUARDIAN_ELDER_EFFECT)
-          // ghost overlay once per-player game event callback is exposed on ServerPlayer.
-          world.playSound("minecraft:entity.elder_guardian.curse",
-                          SoundSource::Hostile, player->position, 1.0f, 1.0f);
+        if (player->addEffect(miningFatigue, this)) {
+          if (world.observers().weatherEventObserver) {
+            world.observers().weatherEventObserver(
+                10, isSilent() ? 0.0f : 1.0f, true);
+          }
+          if (!isSilent()) {
+            world.playSound("minecraft:entity.elder_guardian.curse",
+                            SoundSource::Hostile, player->position, 1.0f, 1.0f);
+          }
         }
       }
       return true;

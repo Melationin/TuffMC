@@ -1,5 +1,8 @@
 #include "tuff/world/scores/boss_bar.hpp"
 
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
+
 #include <algorithm>
 #include <mutex>
 #include <unordered_map>
@@ -26,6 +29,18 @@ float CustomBossBar::progress() const noexcept {
   return std::clamp(raw, 0.0f, 1.0f);
 }
 
+void BossBarManager::notifyObserver(const CustomBossBar &bar,
+                                    std::uint8_t op) const {
+  if (observers_ && observers_->bossBarObserver)
+    observers_->bossBarObserver(bar, op);
+}
+
+void BossBarManager::notifyUpdated(std::string_view id,
+                                   std::uint8_t op) const {
+  if (const CustomBossBar *bar = get(id))
+    notifyObserver(*bar, op);
+}
+
 CustomBossBar *BossBarManager::create(std::string id, nbt::Tag nameComponent,
                                       std::string displayText) {
   if (id.empty() || bars_.find(id) != bars_.end())
@@ -42,6 +57,7 @@ CustomBossBar *BossBarManager::create(std::string id, nbt::Tag nameComponent,
   bar.name = std::move(nameComponent);
   bar.displayText = std::move(displayText);
   auto [it, _] = bars_.emplace(std::move(id), std::move(bar));
+  notifyObserver(it->second, 0);
   return &it->second;
 }
 
@@ -49,7 +65,9 @@ bool BossBarManager::remove(std::string_view id) {
   auto it = bars_.find(id);
   if (it == bars_.end())
     return false;
+  CustomBossBar removed = std::move(it->second);
   bars_.erase(it);
+  notifyObserver(removed, 1);
   return true;
 }
 
@@ -73,7 +91,9 @@ std::vector<const CustomBossBar *> BossBarManager::list() const {
 
 BossBarManager &BossBarManager::forWorld(const World &world) {
   std::lock_guard<std::mutex> lock(bossBarStoreMutex());
-  return bossBarStoreMap()[&world];
+  auto &mgr = bossBarStoreMap()[&world];
+  mgr.setObservers(&world.observers());
+  return mgr;
 }
 
 void BossBarManager::clearWorld(const World &world) {

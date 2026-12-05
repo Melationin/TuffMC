@@ -883,3 +883,28 @@
   - 同步更新 3 处以 `text_display`/`marker` 充当“未建模实体”的旧断言（`tests/entity_codec_tests.cpp`、`tests/command_tests.cpp`、`tests/mob_spawning_tests.cpp`）为 `minecraft:unknown_entity`。
   - `tuff_core` 头文件防火墙校验零违规；`cmake --build build -j12` 全部 542 目标 0 错误；`ctest --test-dir build --output-on-failure -j12`：**165 / 165 全部通过**（`41.25 s`，新增 `batch5_entities_mobs`、`batch5_weapons_leash`、`batch5_adv_stats_recipebook`、`batch5_dispenser_cmds_rules` 4 套回归测试）。
 - **明确没做**：未针对真实 26.1 Java 服务端/客户端执行在线联机差分；`ServerStatsCounter`/`PlayerAdvancements`/`ServerRecipeBook` 与 `Session` / `PlayerDataStorage` 逐事件实时推送接线仍留作后续集成项，不声称与原版服务端完全等价。
+
+---
+
+### 2026-12-05 — 批次 6 Codex `gpt-6.2-sol` 差异收口：在线闭环接线、战斗/同步/协议边界、世界/规则消费者与宏/战利品/Blender（169/169 CTest）
+
+- **范围与源码依据（依据 Codex CLI `gpt-6.2-sol xhigh` 只读审计报告逐项对照 Java 26.1 源码，排除实验性特性）**：
+  - **6A — 会话战斗统一、实时实体/拴绳/HUD 同步与协议 775 边界修复（`session.*`, `session_tracking.cpp`, `session_world_interaction.cpp`, `protocol_sync.*`, `container_menu.cpp`）**：
+    - `Session` 客户端左键实体攻击统一委托 `playerEntity_->attack(*world_, *target)`，使真实 26.1 客户端近战完整触发重锤砸击、`density`/`breach`/`wind_burst`、3.5 格范围击退与主目标附魔后置效果；攻击/交互距离改为 `isWithinEntityInteractionRange(*target, 3.0)`；`INTERACT_AT` 保留点击坐标并支持主/副手回退。
+    - `session_tracking.cpp` 接入实体类型追踪距离（`minecraft:marker` 追踪距离 0 不下发）、圆形 `ChunkTrackingView`、初始追踪发送 `set_entity_link`（拴绳）与非默认 `update_attributes`，并对未知实体数据序列化器安全跳过不踢线。
+    - 修复 `ClientboundLoginPacket` 写入独立 `simulationDistance`、真实 `limitedCrafting` 与 `worldSpawn`；移除 `world_clock` 硬编码 `== 2` 限制；配置阶段平滑接受可选包（`cookie_response`/`resource_pack`/`accept_code_of_conduct`/`custom_click_action` 等）；接入 `teleport_to_entity`、`set_command_minecart`、水平碰撞位、生存防飞 `aboveGroundTickCount > 80`（受 `playerMovementCheck`/`elytraMovementCheck` 门控）、放置方块多玩家碰撞检测及单调递增的背包 `stateId`。
+  - **6B — 进度/统计/配方书在线闭环、`recipeBook` 持久化与事务性 `/reload`（`session_progression.*`, `progression_sync.*`, `player_data_storage.*`, `server_main.cpp`, `session.*`）**：
+    - 新增 `SessionProgression` 并在 `Session` / `server_main.cpp` 接通完整生命周期：登录加载 `advancements/<uuid>.json`、`stats/<uuid>.json` 与 `playerdata/<uuid>.dat` 中的 `recipeBook` 并下发初始 `update_advancements`/`recipe_book_settings`/`recipe_book_add`；游玩中响应 `client_command(1)` (`REQUEST_STATS`)、`recipe_book_change_settings`、`recipe_book_seen_recipe`、`seen_advancements`、`place_recipe`（遵循 `limited_crafting`）与每刻增量刷新；断线/保存落盘。
+    - `server_main.cpp` 接入 `/recipe`、`/setidletimeout`（超时踢出）、`/stopwatch`、`#minecraft:load` 与 `#minecraft:tick` 执行、多维度事务回滚式 `/reload`（5 类标签 + 进度 + 函数 + `update_tags` 广播），以及 `worldBorderObserver`、`scoreboardObserver`、`bossBarObserver`、`entityLeashObserver`、`damageEventObserver`、`/stopsound` 与 `/spectate` 实时广播。
+  - **6C — 世界观察者、龙战票据、空维度停刻、非生物右键与 GameRule 消费者（`world_observers.hpp`, `world_tick.cpp`, `end_dragon_fight.cpp`, `world_chunk_manager.*`, `piston.cpp`, `storage_entities.cpp`, `armor_stand.*`, `hanging.*`, `aquatic_mobs.cpp`, `portal.cpp`, `projectile.cpp`, `world_border.*`, `scoreboard.*`, `boss_bar.*`）**：
+    - `EndDragonFight` 接入 `TicketType::Dragon`（半径 9）并实现 `ServerLevel` 空维度 `emptyTime >= 300` 暂停（有玩家或活跃票时重置）。
+    - 修复活塞动态世界边界检查（`PistonBaseBlock.java:225`）、宝库允许创造玩家（`VaultConfig.java:45`）、嘎枝之心树脂拖尾粒子（`minecraft:trail`）、盔甲架按高度选槽 `ArmorStand::interactAt`、展示框 `ItemFrame::interact` 放/转物品与远古守卫者事件 `10`。
+    - 落实 `allow_entering_nether_using_portals`、`projectiles_can_break_blocks`、`ender_pearls_vanish_on_death` 与 `spectators_generate_chunks` 消费者。
+  - **6D — 宏函数、`/execute`、`/item modify`、剩余命令、战利品表、`LockCode` 子谓词与 `WorldGenRegion` / `Blender`（`commands/*`, `loot/*`, `block_entity.cpp`, `chunk_generator.cpp`, `density_function.*`）**：
+    - 实现 `/function` 参数（`with storage|entity|block`/内联 NBT）与 `$` 宏展开、`/execute if|unless predicate|function`、`/item modify`、`/transfer`、`/fetchprofile`、`/waypoint`、`/dialog` 及 `/stopsound` 真实回调。
+    - 补全战利品 `environment_attribute` 数值提供器与条件、`weather_check`/`time_check`/`value_check`/`entity_scores`/`enchantment_active_check` 条件、`set_item`/`copy_name`/`set_lore`/`set_attributes`/`set_contents`/`set_loot_table`/`set_fireworks`/`fill_player_head`/`set_custom_data` 函数与 `group`/`sequence` 组合条目。
+    - `canUnlockContainer` 升级为 `DataComponentMatchers` 组件子谓词匹配；`WorldGenRegion::setBlockState` 补齐 BE 占位与过期清理；`DensityFunction` 接入 `BlendingData`/`Blender`（无 `Blender` 时零开销 `[[likely]]` 快路径）。
+- **构建、防火墙、性能与全量回归结果**：
+  - `tuff_core` 头文件防火墙校验零违规；`cmake --build build -j12` 全部 **601 / 601** 目标 0 错误。
+  - `ctest --test-dir build --output-on-failure -j12`：**169 / 169 全部通过**（`22.04 s`，新增 `batch6_session_sync`、`batch6_progression_live`、`batch6_world_gameplay`、`batch6_cmds_loot_worldgen` 4 套回归测试）。
+- **明确没做**：未运行真实 26.1 Java 客户端/服务端在线联机差分；聊天密码学签名链验签、客户端皮肤签名校验与实时 Mojang 会话服务器联调仍以源码对照与本地 C++ 回归为准，不声称与原版服务端完全等价。

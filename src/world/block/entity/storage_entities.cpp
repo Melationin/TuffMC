@@ -4398,16 +4398,15 @@ bool vaultCycleDisplayItem(World &world, Pos pos, VaultBlockEntity &vault,
   return true;
 }
 
-// `VaultSharedData.updateConnectedPlayersWithinRange`：只收集未奖励过的
-// 生存/冒险模式玩家（创造与旁观者不计；任务口径如此，Java 的缺省探测器
-// INCLUDING_CREATIVE_PLAYERS 会包含创造模式，这里按验收要求收紧）。
+// `VaultSharedData.updateConnectedPlayersWithinRange`：收集未奖励过的
+// 非旁观者玩家（对应 VaultConfig.java:45 `PlayerDetector.INCLUDING_CREATIVE_PLAYERS`）。
 bool vaultUpdateConnectedPlayers(World &world, Pos pos, VaultBlockEntity &vault,
                                  double range) {
   std::vector<VaultUuid> connected;
   for (Entity *entity : world.players()) {
     auto *player = dynamic_cast<ServerPlayer *>(entity);
     if (!player || !player->isAlive() || player->isRemoved() ||
-        player->creative || player->spectator)
+        player->spectator)
       continue;
     const Pos playerPos = player->blockPosition();
     const double dx = static_cast<double>(playerPos.x - pos.x);
@@ -5157,6 +5156,29 @@ std::optional<Pos> spreadResin(World &world, Pos origin) {
   return std::nullopt;
 }
 
+void emitCreakingTrailParticles(World &world, Pos pos, Creaking &creaking,
+                                int count, bool towardsCreaking) {
+  const std::int32_t rgb = towardsCreaking ? 16545810 : 6250335;
+  const Aabb box = creaking.boundingBox();
+  const double sx = box.maxX - box.minX;
+  const double sy = box.maxY - box.minY;
+  const double sz = box.maxZ - box.minZ;
+  for (int i = 0; i < count; ++i) {
+    Vec3 source{box.minX + world.random.nextDouble() * sx,
+                box.minY + world.random.nextDouble() * sy,
+                box.minZ + world.random.nextDouble() * sz};
+    Vec3 destination{static_cast<double>(pos.x) + world.random.nextDouble(),
+                     static_cast<double>(pos.y) + world.random.nextDouble(),
+                     static_cast<double>(pos.z) + world.random.nextDouble()};
+    if (towardsCreaking)
+      std::swap(source, destination);
+    const std::int32_t duration = world.random.nextInt(40) + 10;
+    world.sendParticles("minecraft:trail", source, 1, Vec3{0.0, 0.0, 0.0}, 0.0f,
+                        TrailParticlePayload{destination, rgb, duration},
+                        /*overrideLimiter=*/true, /*alwaysShow=*/true);
+  }
+}
+
 } // namespace
 
 
@@ -5179,8 +5201,10 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
 
   if (heart->emitter > 0) {
     if (heart->emitter > 50) {
-      // TODO: 26.1 通过 `sendParticles(TrailParticleOption)` 发出朝向/背离
-      // Creaking 的树脂拖尾粒子；本仓库尚未接入粒子网络层。
+      if (auto *creaking = heart->liveProtector(world)) {
+        emitCreakingTrailParticles(world, pos, *creaking, 1, true);
+        emitCreakingTrailParticles(world, pos, *creaking, 1, false);
+      }
     }
     if (heart->emitter % CreakingHeartBlockEntity::kHurtCallInterval == 0 &&
         heart->emitterTarget.has_value()) {
@@ -5328,7 +5352,7 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
   // `if (this.emitter <= 0)`：脉冲期间不能再次喷树脂。
   if (heart.emitter > 0 || heart.hurtCooldown > 0)
     return;
-  // TODO: `emitParticles(serverLevel, 20, false)` 的拖尾粒子尚未接入。
+  emitCreakingTrailParticles(world, pos, *creaking, 20, false);
   if (heartState.getView("creaking_heart_state") == "awake") {
     // `nextIntBetweenInclusive(2, 3)`
     const int numberOfClumps = 2 + world.random.nextInt(2);

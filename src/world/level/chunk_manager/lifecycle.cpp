@@ -223,6 +223,16 @@ void WorldChunkManager::installWorldCallbacks() {
     addEnderPearlTicket({chunkX, chunkZ}, 2);
     return ticket_types::EnderPearl.timeout;
   };
+  world_.observers().dragonTicketObserver =
+      [this](bool active, ChunkTicketPos center, int radius) {
+        if (active)
+          (void)addDragonTicket(center, radius);
+        else
+          (void)removeDragonTicket(center, radius);
+      };
+  world_.observers().hasActiveTickets = [this]() {
+    return tickets_.tickets().storage().shouldKeepDimensionActive();
+  };
   world_.pois().setDirtyObserver([this](int chunkX, int chunkZ) {
     recordPoiMutation(chunkX, chunkZ);
   });
@@ -238,6 +248,8 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.observers().entityTickPositionReady = {};
   world_.observers().managedLightPublishedObserver = {};
   world_.observers().enderPearlTicketObserver = {};
+  world_.observers().dragonTicketObserver = {};
+  world_.observers().hasActiveTickets = {};
   world_.pois().setDirtyObserver({});
 }
 
@@ -251,27 +263,59 @@ void WorldChunkManager::initializeCallbacks() {
 }
 
 TicketSourceUpdate WorldChunkManager::setPlayer(PlayerTicketId id, bool present,
-                                                ChunkTicketPos center) {
+                                                ChunkTicketPos center,
+                                                bool spectator) {
   if (!accepting())
     return {};
-  TicketSourceUpdate update = tickets_.setPlayer(id, present, center);
+  const bool ignored = spectator && !world_.rules.spectatorsGenerateChunks;
+  if (!present || ignored) {
+    if (present && ignored)
+      ignoredSpectators_.insert(id);
+    else
+      ignoredSpectators_.erase(id);
+    TicketSourceUpdate update = tickets_.removePlayer(id);
+    applyTicketUpdate(update.tickets);
+    return update;
+  }
+  ignoredSpectators_.erase(id);
+  TicketSourceUpdate update = tickets_.setPlayer(id, true, center);
   applyTicketUpdate(update.tickets);
   return update;
 }
 
 TicketSourceUpdate WorldChunkManager::addPlayer(PlayerTicketId id,
-                                                ChunkTicketPos center) {
+                                                ChunkTicketPos center,
+                                                bool spectator) {
   if (!accepting())
     return {};
+  if (spectator && !world_.rules.spectatorsGenerateChunks) {
+    ignoredSpectators_.insert(id);
+    TicketSourceUpdate update = tickets_.removePlayer(id);
+    applyTicketUpdate(update.tickets);
+    return update;
+  }
+  ignoredSpectators_.erase(id);
   TicketSourceUpdate update = tickets_.addPlayer(id, center);
   applyTicketUpdate(update.tickets);
   return update;
 }
 
 TicketSourceUpdate WorldChunkManager::movePlayer(PlayerTicketId id,
-                                                 ChunkTicketPos center) {
+                                                 ChunkTicketPos center,
+                                                 bool spectator) {
   if (!accepting())
     return {};
+  if (spectator && !world_.rules.spectatorsGenerateChunks) {
+    ignoredSpectators_.insert(id);
+    TicketSourceUpdate update = tickets_.removePlayer(id);
+    applyTicketUpdate(update.tickets);
+    return update;
+  }
+  if (ignoredSpectators_.erase(id) > 0) {
+    TicketSourceUpdate update = tickets_.addPlayer(id, center);
+    applyTicketUpdate(update.tickets);
+    return update;
+  }
   TicketSourceUpdate update = tickets_.movePlayer(id, center);
   applyTicketUpdate(update.tickets);
   return update;
@@ -281,6 +325,7 @@ TicketSourceUpdate
 WorldChunkManager::removePlayer(PlayerTicketId id) {
   if (!accepting())
     return {};
+  ignoredSpectators_.erase(id);
   TicketSourceUpdate update = tickets_.removePlayer(id);
   applyTicketUpdate(update.tickets);
   return update;
@@ -344,6 +389,33 @@ WorldChunkManager::addEnderPearlTicket(const ChunkTicketPos &position,
   tickets_.tickets().addTicket(
       position,
       Ticket(ticket_types::EnderPearl, ticket_levels::FullChunkLevel - radius),
+      &update);
+  applyTicketUpdate(update);
+  return update;
+}
+
+TicketSystemUpdate
+WorldChunkManager::addDragonTicket(const ChunkTicketPos &position, int radius) {
+  if (!accepting())
+    return {};
+  TicketSystemUpdate update;
+  tickets_.tickets().addTicket(
+      position,
+      Ticket(ticket_types::Dragon, ticket_levels::FullChunkLevel - radius),
+      &update);
+  applyTicketUpdate(update);
+  return update;
+}
+
+TicketSystemUpdate
+WorldChunkManager::removeDragonTicket(const ChunkTicketPos &position,
+                                      int radius) {
+  if (!accepting())
+    return {};
+  TicketSystemUpdate update;
+  tickets_.tickets().removeTicket(
+      position,
+      Ticket(ticket_types::Dragon, ticket_levels::FullChunkLevel - radius),
       &update);
   applyTicketUpdate(update);
   return update;

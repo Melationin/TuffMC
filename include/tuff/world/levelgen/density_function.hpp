@@ -10,13 +10,16 @@
 #include "tuff/world/levelgen/cubic_spline.hpp"
 #include "tuff/world/levelgen/noise.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace tuff::worldgen {
@@ -92,12 +95,15 @@ struct DensityEvalCache {
   }
 };
 
+class Blender;
+
 struct DensityFunctionContext {
   int blockX = 0;
   int blockY = 0;
   int blockZ = 0;
   const void *activeToken = nullptr;
   DensityEvalCache *evalCache = nullptr;
+  const Blender *blender = nullptr;
 };
 
 struct DensityContextProvider {
@@ -106,6 +112,7 @@ struct DensityContextProvider {
   virtual void fillAllDirectly(double *output, std::size_t count,
                                const DensityNode &node) = 0;
   virtual const void *noiseChunkToken() const noexcept { return nullptr; }
+  virtual const Blender *blender() const noexcept { return nullptr; }
   virtual bool cellBounds(int &minX, int &minY, int &minZ, int &maxX,
                           int &maxY, int &maxZ) const noexcept {
     (void)minX;
@@ -289,6 +296,7 @@ private:
     EndIslands,
     BlendAlpha,
     BlendOffset,
+    BlendDensity,
     Beardifier,
     PassThrough,
   };
@@ -322,6 +330,148 @@ private:
   std::vector<Op> ops_;
   std::vector<FlatSpline> splines_;
   std::vector<std::uint32_t> roots_;
+};
+
+// 对齐 26.1 `BlendingData` 与 `Blender`：在旧版区块边界处提供地形高度、密度与 Alpha 混合。
+struct BlendingData {
+  static constexpr int kCellWidth = 4;
+  static constexpr int kCellHeight = 8;
+  static constexpr double kBlendingDensityFactor = 0.1;
+  static constexpr int kQuartsPerSection = 4;
+  static constexpr int kCellHorizontalMaxInside = kQuartsPerSection - 1;
+  static constexpr int kCellHorizontalMaxOutside = kQuartsPerSection;
+  static constexpr int kCellColumnInsideCount =
+      2 * kCellHorizontalMaxInside + 1;
+  static constexpr int kCellColumnOutsideCount =
+      2 * kCellHorizontalMaxOutside + 1;
+  static constexpr int kCellColumnCount =
+      kCellColumnInsideCount + kCellColumnOutsideCount;
+  static constexpr double kNoValue = std::numeric_limits<double>::max();
+
+  int minSectionY = -4;
+  int sectionCount = 24;
+  std::array<double, kCellColumnCount> heights;
+  std::array<std::vector<double>, kCellColumnCount> densities;
+
+  explicit BlendingData(int minSecY = -4, int secCount = 24)
+      : minSectionY(minSecY), sectionCount(secCount) {
+    heights.fill(kNoValue);
+  }
+
+  static int getInsideIndex(int x, int z) noexcept {
+    return kCellHorizontalMaxInside - x + z;
+  }
+  static int getOutsideIndex(int x, int z) noexcept {
+    return kCellColumnInsideCount + x + kCellHorizontalMaxOutside - z;
+  }
+  static int zeroIfNegative(int value) noexcept {
+    return value & ~(value >> 31);
+  }
+  static int getX(int index) noexcept {
+    if (index < kCellColumnInsideCount)
+      return zeroIfNegative(kCellHorizontalMaxInside - index);
+    const int offsetIndex = index - kCellColumnInsideCount;
+    return kCellHorizontalMaxOutside -
+           zeroIfNegative(kCellHorizontalMaxOutside - offsetIndex);
+  }
+  static int getZ(int index) noexcept {
+    if (index < kCellColumnInsideCount)
+      return zeroIfNegative(index - kCellHorizontalMaxInside);
+    const int offsetIndex = index - kCellColumnInsideCount;
+    return kCellHorizontalMaxOutside -
+           zeroIfNegative(offsetIndex - kCellHorizontalMaxOutside);
+  }
+
+  int minCellY() const noexcept { return minSectionY * 2; }
+  int columnMinY() const noexcept { return minCellY() + 1; }
+  int cellCountPerColumn() const noexcept { return sectionCount * 2; }
+
+  void setColumnHeight(int localCellX, int localCellZ, double height) noexcept;
+  void setColumnDensities(int localCellX, int localCellZ,
+                          std::vector<double> rawColumn);
+
+  double getHeight(int cellX, int cellY, int cellZ) const noexcept;
+  double getDensity(int cellX, int cellY, int cellZ) const noexcept;
+
+  template <typename Fn>
+  void iterateHeights(int minCellX, int minCellZ, Fn &&fn) const {
+    for (int i = 0; i < kCellColumnCount; ++i) {
+      const double value = heights[static_cast<std::size_t>(i)];
+      if (value != kNoValue)
+        fn(minCellX + getX(i), minCellZ + getZ(i), value);
+    }
+  }
+
+  template <typename Fn>
+  void iterateDensities(int minCellX, int minCellZ, int fromCellY, int toCellY,
+                        Fn &&fn) const {
+    const int minCy = columnMinY();
+    const int minYIndex = std::max(0, fromCellY - minCy);
+    const int maxYIndex = std::min(cellCountPerColumn(), toCellY - minCy);
+    for (int i = 0; i < kCellColumnCount; ++i) {
+      const auto &col = densities[static_cast<std::size_t>(i)];
+      if (!col.empty()) {
+        const int testCellX = minCellX + getX(i);
+        const int testCellZ = minCellZ + getZ(i);
+        for (int yIdx = minYIndex; yIdx < maxYIndex &&
+                                  yIdx < static_cast<int>(col.size());
+             ++yIdx) {
+          fn(testCellX, yIdx + minCy, testCellZ,
+             col[static_cast<std::size_t>(yIdx)] * kBlendingDensityFactor);
+        }
+      }
+    }
+  }
+};
+
+class Blender {
+public:
+  struct BlendingOutput {
+    double alpha = 1.0;
+    double blendingOffset = 0.0;
+  };
+
+  static constexpr int kHeightBlendingRangeCells = 27; // QuartPos.fromSection(7) - 1
+  static constexpr int kHeightBlendingRangeChunks = 7; // QuartPos.toSection(27 + 3)
+  static constexpr int kDensityBlendingRangeCells = 2;
+  static constexpr int kDensityBlendingRangeChunks = 1; // QuartPos.toSection(5)
+
+  static const Blender &empty() noexcept;
+
+  bool isEmpty() const noexcept {
+    return heightAndBiomeBlendingData_.empty() && densityBlendingData_.empty();
+  }
+
+  void addChunkData(int chunkX, int chunkZ,
+                    std::shared_ptr<const BlendingData> data,
+                    bool includeDensity = true);
+
+  BlendingOutput blendOffsetAndFactor(int blockX, int blockZ) const;
+  double blendDensity(const DensityFunctionContext &ctx,
+                      double noiseValue) const;
+
+  static double heightToOffset(double height) noexcept;
+
+private:
+  static std::int64_t packChunkPos(int chunkX, int chunkZ) noexcept {
+    return (static_cast<std::int64_t>(static_cast<std::uint32_t>(chunkZ)) << 32) |
+           static_cast<std::int64_t>(static_cast<std::uint32_t>(chunkX));
+  }
+  static int unpackChunkX(std::int64_t packed) noexcept {
+    return static_cast<int>(static_cast<std::int32_t>(packed & 0xffffffff));
+  }
+  static int unpackChunkZ(std::int64_t packed) noexcept {
+    return static_cast<int>(
+        static_cast<std::int32_t>((packed >> 32) & 0xffffffff));
+  }
+
+  double getBlendingDataHeight(int cellX, int cellY, int cellZ) const noexcept;
+  double getBlendingDataDensity(int cellX, int cellY, int cellZ) const noexcept;
+
+  std::unordered_map<std::int64_t, std::shared_ptr<const BlendingData>>
+      heightAndBiomeBlendingData_;
+  std::unordered_map<std::int64_t, std::shared_ptr<const BlendingData>>
+      densityBlendingData_;
 };
 
 namespace density_functions {

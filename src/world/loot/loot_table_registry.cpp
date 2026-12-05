@@ -1,6 +1,8 @@
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include "picojson.h"
+#include "tuff/commands/command_arguments.hpp"
+#include "tuff/commands/string_reader.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -55,7 +57,14 @@ std::string readTextFile(const std::filesystem::path &path) {
 // ---------------------------------------------------------------------------
 // ZIP data-pack reader (mirrors block_tags.cpp for data/<ns>/loot_table/*.json)
 // ---------------------------------------------------------------------------
+enum class LootResourceKind : std::uint8_t {
+  LootTable = 0,
+  Predicate = 1,
+  ItemModifier = 2,
+};
+
 struct LootPackResource {
+  LootResourceKind kind = LootResourceKind::LootTable;
   std::string id;
   std::string data;
   std::string origin;
@@ -75,24 +84,35 @@ std::uint32_t readU32(const std::vector<unsigned char> &data,
          (std::uint32_t(readU16(data, offset + 2)) << 16);
 }
 
-std::optional<std::string> resourceLootTableId(std::string_view path) {
+std::optional<std::pair<LootResourceKind, std::string>>
+resourceLootPackId(std::string_view path) {
   constexpr std::string_view prefix = "data/";
-  constexpr std::string_view marker = "/loot_table/";
   constexpr std::string_view suffix = ".json";
   if (!path.starts_with(prefix) || !path.ends_with(suffix))
     return std::nullopt;
-  const auto split = path.find(marker, prefix.size());
-  if (split == std::string_view::npos ||
-      split + marker.size() + suffix.size() >= path.size()) {
-    return std::nullopt;
+  static constexpr std::array<std::pair<std::string_view, LootResourceKind>, 3>
+      kMarkers{{
+          {"/loot_table/", LootResourceKind::LootTable},
+          {"/predicate/", LootResourceKind::Predicate},
+          {"/item_modifier/", LootResourceKind::ItemModifier},
+      }};
+  for (const auto &[marker, kind] : kMarkers) {
+    const auto split = path.find(marker, prefix.size());
+    if (split == std::string_view::npos ||
+        split + marker.size() + suffix.size() >= path.size()) {
+      continue;
+    }
+    if (path.find('/', prefix.size()) != split)
+      continue;
+    std::string id(path.substr(prefix.size(), split - prefix.size()));
+    id.push_back(':');
+    id.append(path.substr(split + marker.size(),
+                          path.size() - split - marker.size() - suffix.size()));
+    if (!isValidIdentifier(id) || id.find("..") != std::string::npos)
+      return std::nullopt;
+    return std::make_pair(kind, std::move(id));
   }
-  std::string id(path.substr(prefix.size(), split - prefix.size()));
-  id.push_back(':');
-  id.append(path.substr(split + marker.size(),
-                        path.size() - split - marker.size() - suffix.size()));
-  if (!isValidIdentifier(id) || id.find("..") != std::string::npos)
-    return std::nullopt;
-  return id;
+  return std::nullopt;
 }
 
 std::vector<LootPackResource> readZipLootPack(const std::filesystem::path &path) {
@@ -144,8 +164,8 @@ std::vector<LootPackResource> readZipLootPack(const std::filesystem::path &path)
     const std::string name(
         reinterpret_cast<const char *>(data.data() + cursor + 46), nameLen);
     cursor += length;
-    const auto id = resourceLootTableId(name);
-    if (!id)
+    const auto parsed = resourceLootPackId(name);
+    if (!parsed)
       continue;
     if ((flags & 1) || (method != 0 && method != 8) ||
         compressed == 0xffffffff || size == 0xffffffff ||
@@ -191,7 +211,8 @@ std::vector<LootPackResource> readZipLootPack(const std::filesystem::path &path)
               static_cast<uInt>(contents.size()));
     if (crc != expectedCrc)
       throw std::runtime_error("ZIP CRC mismatch: " + name);
-    out.push_back({*id, std::move(contents), path.string() + ":" + name});
+    out.push_back({parsed->first, parsed->second, std::move(contents),
+                   path.string() + ":" + name});
   }
   if (cursor != directoryEnd)
     throw std::runtime_error("invalid ZIP directory length");
@@ -228,6 +249,18 @@ LootConditionNode::Kind classifyConditionKind(std::string_view type) noexcept {
     return LootConditionNode::Kind::LocationCheck;
   if (type == "minecraft:all_of")
     return LootConditionNode::Kind::AllOf;
+  if (type == "minecraft:environment_attribute_check")
+    return LootConditionNode::Kind::EnvironmentAttributeCheck;
+  if (type == "minecraft:weather_check")
+    return LootConditionNode::Kind::WeatherCheck;
+  if (type == "minecraft:time_check")
+    return LootConditionNode::Kind::TimeCheck;
+  if (type == "minecraft:value_check")
+    return LootConditionNode::Kind::ValueCheck;
+  if (type == "minecraft:entity_scores")
+    return LootConditionNode::Kind::EntityScores;
+  if (type == "minecraft:enchantment_active_check")
+    return LootConditionNode::Kind::EnchantmentActiveCheck;
   return LootConditionNode::Kind::Unknown;
 }
 
@@ -270,6 +303,24 @@ LootFunctionNode::Kind classifyFunctionKind(std::string_view type) noexcept {
     return LootFunctionNode::Kind::SetInstrument;
   if (type == "minecraft:set_components")
     return LootFunctionNode::Kind::SetComponents;
+  if (type == "minecraft:set_item")
+    return LootFunctionNode::Kind::SetItem;
+  if (type == "minecraft:copy_name")
+    return LootFunctionNode::Kind::CopyName;
+  if (type == "minecraft:set_lore")
+    return LootFunctionNode::Kind::SetLore;
+  if (type == "minecraft:set_attributes")
+    return LootFunctionNode::Kind::SetAttributes;
+  if (type == "minecraft:set_contents")
+    return LootFunctionNode::Kind::SetContents;
+  if (type == "minecraft:set_loot_table")
+    return LootFunctionNode::Kind::SetLootTable;
+  if (type == "minecraft:set_fireworks")
+    return LootFunctionNode::Kind::SetFireworks;
+  if (type == "minecraft:fill_player_head")
+    return LootFunctionNode::Kind::FillPlayerHead;
+  if (type == "minecraft:set_custom_data")
+    return LootFunctionNode::Kind::SetCustomData;
   return LootFunctionNode::Kind::Unknown;
 }
 
@@ -453,7 +504,17 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
     return true;
   }
 
-  // TODO(LT-2/LT-5): support environment_attribute number provider.
+  if (type == "minecraft:environment_attribute") {
+    auto attrIt = obj.find("attribute");
+    if (attrIt == obj.end() || !attrIt->second.is<std::string>()) {
+      error = "environment_attribute number provider missing string 'attribute'";
+      return false;
+    }
+    out = NumberProvider::environmentAttribute(
+        normalizeId(attrIt->second.get<std::string>()));
+    return true;
+  }
+
   out = NumberProvider::unsupported(std::move(type), v.serialize());
   return true;
 }
@@ -1178,6 +1239,133 @@ bool parseDamageSourcePredicateJson(const picojson::value &v,
   return true;
 }
 
+bool parseEntityTargetString(std::string_view target, LootEntityTarget &out) {
+  if (target == "this")
+    out = LootEntityTarget::This;
+  else if (target == "attacker")
+    out = LootEntityTarget::Attacker;
+  else if (target == "direct_attacker")
+    out = LootEntityTarget::DirectAttacker;
+  else if (target == "attacking_player")
+    out = LootEntityTarget::AttackingPlayer;
+  else
+    return false;
+  return true;
+}
+
+LootFunctionNode::CopySource parseCopySourceString(std::string_view src) {
+  if (src == "block_entity")
+    return LootFunctionNode::CopySource::BlockEntity;
+  if (src == "this")
+    return LootFunctionNode::CopySource::This;
+  if (src == "attacking_entity")
+    return LootFunctionNode::CopySource::AttackingEntity;
+  if (src == "direct_attacking_entity")
+    return LootFunctionNode::CopySource::DirectAttackingEntity;
+  if (src == "last_damage_player")
+    return LootFunctionNode::CopySource::LastDamagePlayer;
+  if (src == "tool")
+    return LootFunctionNode::CopySource::Tool;
+  return LootFunctionNode::CopySource::Unsupported;
+}
+
+nbt::Tag jsonToNbtTag(const picojson::value &v);
+
+bool parseListOpSpec(const picojson::object &obj, LootFunctionNode::ListOpSpec &out,
+                     std::string &error) {
+  const picojson::object *src = &obj;
+  auto modeIt = obj.find("mode");
+  if (modeIt != obj.end() && modeIt->second.is<picojson::object>()) {
+    src = &modeIt->second.get<picojson::object>();
+    modeIt = src->find("mode");
+  }
+  if (modeIt == src->end()) {
+    if (auto repIt = obj.find("replace");
+        repIt != obj.end() && repIt->second.is<bool>() && repIt->second.get<bool>()) {
+      out.mode = LootFunctionNode::ListOpMode::ReplaceAll;
+      return true;
+    }
+    out.mode = LootFunctionNode::ListOpMode::Append;
+    return true;
+  }
+  if (!modeIt->second.is<std::string>()) {
+    error = "list operation 'mode' must be string";
+    return false;
+  }
+  const std::string &m = modeIt->second.get<std::string>();
+  if (m == "append")
+    out.mode = LootFunctionNode::ListOpMode::Append;
+  else if (m == "replace_all")
+    out.mode = LootFunctionNode::ListOpMode::ReplaceAll;
+  else if (m == "insert")
+    out.mode = LootFunctionNode::ListOpMode::Insert;
+  else if (m == "replace_section")
+    out.mode = LootFunctionNode::ListOpMode::ReplaceSection;
+  else {
+    error = "unsupported list operation mode: " + m;
+    return false;
+  }
+  if (auto offIt = src->find("offset"); offIt != src->end() && offIt->second.is<double>())
+    out.offset = static_cast<int>(offIt->second.get<double>());
+  if (auto szIt = src->find("size"); szIt != src->end() && szIt->second.is<double>())
+    out.size = static_cast<int>(szIt->second.get<double>());
+  return true;
+}
+
+std::string extractTextComponentString(const picojson::value &v) {
+  if (v.is<std::string>())
+    return v.get<std::string>();
+  if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto txt = obj.find("text"); txt != obj.end() && txt->second.is<std::string>())
+      return txt->second.get<std::string>();
+    if (auto tr = obj.find("translate"); tr != obj.end() && tr->second.is<std::string>())
+      return tr->second.get<std::string>();
+  }
+  return v.serialize();
+}
+
+std::uint8_t parseFireworkShapeId(std::string_view shape) {
+  if (shape == "large_ball")
+    return 1;
+  if (shape == "star")
+    return 2;
+  if (shape == "creeper")
+    return 3;
+  if (shape == "burst")
+    return 4;
+  return 0; // small_ball
+}
+
+bool parseFireworkExplosionJson(const picojson::value &v,
+                                FireworkExplosionData &out,
+                                std::string &error) {
+  if (!v.is<picojson::object>()) {
+    error = "firework explosion must be object";
+    return false;
+  }
+  const auto &obj = v.get<picojson::object>();
+  if (auto it = obj.find("shape"); it != obj.end() && it->second.is<std::string>())
+    out.shape = parseFireworkShapeId(it->second.get<std::string>());
+  if (auto it = obj.find("colors"); it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &c : it->second.get<picojson::array>()) {
+      if (c.is<double>())
+        out.colors.push_back(static_cast<std::int32_t>(c.get<double>()));
+    }
+  }
+  if (auto it = obj.find("fade_colors"); it != obj.end() && it->second.is<picojson::array>()) {
+    for (const auto &c : it->second.get<picojson::array>()) {
+      if (c.is<double>())
+        out.fadeColors.push_back(static_cast<std::int32_t>(c.get<double>()));
+    }
+  }
+  if (auto it = obj.find("has_trail"); it != obj.end() && it->second.is<bool>())
+    out.hasTrail = it->second.get<bool>();
+  if (auto it = obj.find("has_twinkle"); it != obj.end() && it->second.is<bool>())
+    out.hasTwinkle = it->second.get<bool>();
+  return true;
+}
+
 bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
                         LootTableRegistry::Diagnostics &diag,
                         std::string &error) {
@@ -1356,6 +1544,91 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
     }
     break;
   }
+  case LootConditionNode::Kind::EnvironmentAttributeCheck: {
+    auto attrIt = obj.find("attribute");
+    auto valIt = obj.find("value");
+    if (attrIt == obj.end() || !attrIt->second.is<std::string>() ||
+        valIt == obj.end()) {
+      error = "environment_attribute_check missing 'attribute' or 'value'";
+      return false;
+    }
+    out.attributeId = normalizeId(attrIt->second.get<std::string>());
+    out.attributeValue = jsonToNbtTag(valIt->second);
+    break;
+  }
+  case LootConditionNode::Kind::WeatherCheck: {
+    if (auto rIt = obj.find("raining"); rIt != obj.end()) {
+      if (!rIt->second.is<bool>()) {
+        error = "weather_check 'raining' must be bool";
+        return false;
+      }
+      out.raining = rIt->second.get<bool>();
+    }
+    if (auto tIt = obj.find("thundering"); tIt != obj.end()) {
+      if (!tIt->second.is<bool>()) {
+        error = "weather_check 'thundering' must be bool";
+        return false;
+      }
+      out.thundering = tIt->second.get<bool>();
+    }
+    break;
+  }
+  case LootConditionNode::Kind::TimeCheck: {
+    if (auto cIt = obj.find("clock"); cIt != obj.end() && cIt->second.is<std::string>())
+      out.clockId = normalizeId(cIt->second.get<std::string>());
+    if (auto pIt = obj.find("period"); pIt != obj.end() && pIt->second.is<double>())
+      out.timePeriod = static_cast<std::int64_t>(pIt->second.get<double>());
+    auto valIt = obj.find("value");
+    if (valIt == obj.end()) {
+      error = "time_check missing 'value'";
+      return false;
+    }
+    if (!parseIntRangeJson(valIt->second, out.timeRange, error))
+      return false;
+    break;
+  }
+  case LootConditionNode::Kind::ValueCheck: {
+    auto valIt = obj.find("value");
+    auto rngIt = obj.find("range");
+    if (valIt == obj.end() || rngIt == obj.end()) {
+      error = "value_check missing 'value' or 'range'";
+      return false;
+    }
+    if (!parseNumberProviderJson(valIt->second, out.checkValue, error))
+      return false;
+    if (!parseIntRangeJson(rngIt->second, out.valueRange, error))
+      return false;
+    break;
+  }
+  case LootConditionNode::Kind::EntityScores: {
+    auto entIt = obj.find("entity");
+    auto scIt = obj.find("scores");
+    if (entIt == obj.end() || !entIt->second.is<std::string>() ||
+        scIt == obj.end() || !scIt->second.is<picojson::object>()) {
+      error = "entity_scores missing 'entity' or 'scores'";
+      return false;
+    }
+    if (!parseEntityTargetString(entIt->second.get<std::string>(), out.entityTarget)) {
+      error = "unsupported entity_scores target";
+      return false;
+    }
+    for (const auto &[objName, rngVal] : scIt->second.get<picojson::object>()) {
+      IntRange r;
+      if (!parseIntRangeJson(rngVal, r, error))
+        return false;
+      out.entityScores.emplace_back(objName, std::move(r));
+    }
+    break;
+  }
+  case LootConditionNode::Kind::EnchantmentActiveCheck: {
+    auto actIt = obj.find("active");
+    if (actIt == obj.end() || !actIt->second.is<bool>()) {
+      error = "enchantment_active_check missing bool 'active'";
+      return false;
+    }
+    out.enchantmentActive = actIt->second.get<bool>();
+    break;
+  }
   case LootConditionNode::Kind::Unknown:
     break;
   }
@@ -1433,6 +1706,9 @@ nbt::Tag jsonToNbtTag(const picojson::value &v) {
   }
   return nbt::Tag::makeCompound();
 }
+
+bool parseEntryJson(const picojson::value &v, LootEntry &out,
+                    LootTableRegistry::Diagnostics &diag, std::string &error);
 
 bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
                        LootTableRegistry::Diagnostics &diag,
@@ -1817,6 +2093,179 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
     }
     break;
   }
+  case LootFunctionNode::Kind::SetItem: {
+    auto itemIt = obj.find("item");
+    if (itemIt == obj.end() || !itemIt->second.is<std::string>()) {
+      error = "set_item missing string 'item'";
+      return false;
+    }
+    out.id = normalizeId(itemIt->second.get<std::string>());
+    break;
+  }
+  case LootFunctionNode::Kind::CopyName: {
+    auto srcIt = obj.find("source");
+    if (srcIt == obj.end() || !srcIt->second.is<std::string>()) {
+      error = "copy_name missing string 'source'";
+      return false;
+    }
+    out.copySource = parseCopySourceString(srcIt->second.get<std::string>());
+    break;
+  }
+  case LootFunctionNode::Kind::SetLore: {
+    auto loreIt = obj.find("lore");
+    if (loreIt == obj.end() || !loreIt->second.is<picojson::array>()) {
+      error = "set_lore missing array 'lore'";
+      return false;
+    }
+    for (const auto &line : loreIt->second.get<picojson::array>())
+      out.loreLines.push_back(extractTextComponentString(line));
+    if (!parseListOpSpec(obj, out.loreOp, error))
+      return false;
+    break;
+  }
+  case LootFunctionNode::Kind::SetAttributes: {
+    auto modsIt = obj.find("modifiers");
+    if (modsIt == obj.end() || !modsIt->second.is<picojson::array>()) {
+      error = "set_attributes missing array 'modifiers'";
+      return false;
+    }
+    if (auto repIt = obj.find("replace"); repIt != obj.end()) {
+      if (!repIt->second.is<bool>()) {
+        error = "set_attributes 'replace' must be bool";
+        return false;
+      }
+      out.replaceAttributes = repIt->second.get<bool>();
+    }
+    for (const auto &modVal : modsIt->second.get<picojson::array>()) {
+      if (!modVal.is<picojson::object>()) {
+        error = "set_attributes modifier must be object";
+        return false;
+      }
+      const auto &mObj = modVal.get<picojson::object>();
+      auto idIt = mObj.find("id");
+      auto attrIt = mObj.find("attribute");
+      auto opIt = mObj.find("operation");
+      auto amtIt = mObj.find("amount");
+      if (idIt == mObj.end() || !idIt->second.is<std::string>() ||
+          attrIt == mObj.end() || !attrIt->second.is<std::string>() ||
+          opIt == mObj.end() || !opIt->second.is<std::string>() ||
+          amtIt == mObj.end()) {
+        error = "set_attributes modifier missing required field";
+        return false;
+      }
+      LootFunctionNode::AttributeModSpec spec;
+      spec.id = normalizeId(idIt->second.get<std::string>());
+      spec.attribute = normalizeId(attrIt->second.get<std::string>());
+      spec.operation = opIt->second.get<std::string>();
+      if (!parseNumberProviderJson(amtIt->second, spec.amount, error))
+        return false;
+      if (auto slIt = mObj.find("slot"); slIt != mObj.end()) {
+        if (slIt->second.is<std::string>()) {
+          spec.slots.push_back(slIt->second.get<std::string>());
+        } else if (slIt->second.is<picojson::array>()) {
+          for (const auto &s : slIt->second.get<picojson::array>()) {
+            if (s.is<std::string>())
+              spec.slots.push_back(s.get<std::string>());
+          }
+        }
+      }
+      out.attributeModifiers.push_back(std::move(spec));
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::SetContents: {
+    auto compIt = obj.find("component");
+    auto entIt = obj.find("entries");
+    if (compIt == obj.end() || !compIt->second.is<std::string>() ||
+        entIt == obj.end() || !entIt->second.is<picojson::array>()) {
+      error = "set_contents missing 'component' or 'entries'";
+      return false;
+    }
+    out.contentsComponent = normalizeId(compIt->second.get<std::string>());
+    auto entries = std::make_shared<std::vector<LootEntry>>();
+    for (const auto &eVal : entIt->second.get<picojson::array>()) {
+      LootEntry entry;
+      if (!parseEntryJson(eVal, entry, diag, error))
+        return false;
+      entries->push_back(std::move(entry));
+    }
+    out.contentEntries = std::move(entries);
+    break;
+  }
+  case LootFunctionNode::Kind::SetLootTable: {
+    auto nameIt = obj.find("name");
+    if (nameIt == obj.end() || !nameIt->second.is<std::string>()) {
+      error = "set_loot_table missing string 'name'";
+      return false;
+    }
+    out.id = normalizeId(nameIt->second.get<std::string>());
+    if (auto seedIt = obj.find("seed");
+        seedIt != obj.end() && seedIt->second.is<double>()) {
+      out.lootTableSeed = static_cast<std::int64_t>(seedIt->second.get<double>());
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::SetFireworks: {
+    if (auto durIt = obj.find("flight_duration");
+        durIt != obj.end() && durIt->second.is<double>()) {
+      out.flightDuration = static_cast<int>(durIt->second.get<double>());
+    }
+    if (auto expIt = obj.find("explosions"); expIt != obj.end()) {
+      if (!expIt->second.is<picojson::object>()) {
+        error = "set_fireworks 'explosions' must be object";
+        return false;
+      }
+      const auto &eObj = expIt->second.get<picojson::object>();
+      out.hasFireworkExplosions = true;
+      if (!parseListOpSpec(eObj, out.fireworksOp, error))
+        return false;
+      if (auto valsIt = eObj.find("values");
+          valsIt != eObj.end() && valsIt->second.is<picojson::array>()) {
+        for (const auto &exVal : valsIt->second.get<picojson::array>()) {
+          FireworkExplosionData ex;
+          if (!parseFireworkExplosionJson(exVal, ex, error))
+            return false;
+          out.fireworkExplosions.push_back(std::move(ex));
+        }
+      }
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::FillPlayerHead: {
+    auto entIt = obj.find("entity");
+    if (entIt == obj.end() || !entIt->second.is<std::string>()) {
+      error = "fill_player_head missing string 'entity'";
+      return false;
+    }
+    if (!parseEntityTargetString(entIt->second.get<std::string>(), out.entityTarget)) {
+      error = "unsupported fill_player_head entity target";
+      return false;
+    }
+    break;
+  }
+  case LootFunctionNode::Kind::SetCustomData: {
+    auto tagIt = obj.find("tag");
+    if (tagIt == obj.end()) {
+      error = "set_custom_data missing 'tag'";
+      return false;
+    }
+    if (tagIt->second.is<std::string>()) {
+      command::StringReader sr(tagIt->second.get<std::string>());
+      command::CommandSyntaxError snbtErr;
+      auto parsed = command::parseSnbtCompound(sr, &snbtErr);
+      if (!parsed || sr.canRead()) {
+        error = "set_custom_data invalid SNBT 'tag'";
+        return false;
+      }
+      out.customDataTag = std::move(*parsed);
+    } else if (tagIt->second.is<picojson::object>()) {
+      out.customDataTag = jsonToNbtTag(tagIt->second);
+    } else {
+      error = "set_custom_data 'tag' must be string or object";
+      return false;
+    }
+    break;
+  }
   case LootFunctionNode::Kind::Unknown:
     break;
   }
@@ -1891,12 +2340,18 @@ bool parseEntryJson(const picojson::value &v, LootEntry &out,
     out.itemName = normalizeId(nameIt->second.get<std::string>());
     return true;
   }
-  if (type == "minecraft:alternatives") {
-    out.type = LootEntry::Type::Alternatives;
+  if (type == "minecraft:alternatives" || type == "minecraft:group" ||
+      type == "minecraft:sequence") {
+    if (type == "minecraft:group")
+      out.type = LootEntry::Type::Group;
+    else if (type == "minecraft:sequence")
+      out.type = LootEntry::Type::Sequence;
+    else
+      out.type = LootEntry::Type::Alternatives;
     auto chIt = obj.find("children");
     if (chIt != obj.end()) {
       if (!chIt->second.is<picojson::array>()) {
-        error = "alternatives entry 'children' must be an array";
+        error = "composite entry 'children' must be an array";
         return false;
       }
       for (const auto &childVal : chIt->second.get<picojson::array>()) {
@@ -2048,10 +2503,8 @@ bool parseLootTableValue(const picojson::value &root, std::string_view id,
   return true;
 }
 
-bool parseLootTableJson(std::string_view jsonText, std::string_view id,
-                        LootTable &out, LootTableRegistry::Diagnostics &diag,
-                        std::string &error) {
-  picojson::value root;
+bool parseJsonRootStrict(std::string_view jsonText, picojson::value &root,
+                         std::string &error) {
   error.clear();
   auto end = picojson::parse(root, jsonText.begin(), jsonText.end(), &error);
   if (!error.empty())
@@ -2064,12 +2517,55 @@ bool parseLootTableJson(std::string_view jsonText, std::string_view id,
     error = "trailing JSON content";
     return false;
   }
+  return true;
+}
+
+bool parseLootTableJson(std::string_view jsonText, std::string_view id,
+                        LootTable &out, LootTableRegistry::Diagnostics &diag,
+                        std::string &error) {
+  picojson::value root;
+  if (!parseJsonRootStrict(jsonText, root, error))
+    return false;
   return parseLootTableValue(root, id, out, diag, error);
 }
 
-} // namespace
+bool parsePredicateValueJson(std::string_view jsonText, LootConditionNode &out,
+                             LootTableRegistry::Diagnostics &diag,
+                             std::string &error) {
+  picojson::value root;
+  if (!parseJsonRootStrict(jsonText, root, error))
+    return false;
+  if (root.is<picojson::array>()) {
+    out = {};
+    out.kind = LootConditionNode::Kind::AllOf;
+    out.type = "minecraft:all_of";
+    out.rawJson = std::string(jsonText);
+    for (const auto &elem : root.get<picojson::array>()) {
+      LootConditionNode child;
+      if (!parseConditionJson(elem, child, diag, error))
+        return false;
+      out.children.push_back(std::move(child));
+    }
+    return true;
+  }
+  return parseConditionJson(root, out, diag, error);
+}
 
-void LootTableRegistry::resolveEntryReferences(LootEntry &entry) {
+void resolveEntryRefs(LootEntry &entry);
+void resolveTableRefs(LootTable &table);
+
+void resolveFunctionRefs(LootFunctionNode &fn) {
+  if (fn.contentEntries) {
+    auto copy = *fn.contentEntries;
+    for (LootEntry &e : copy)
+      resolveEntryRefs(e);
+    fn.contentEntries = std::make_shared<std::vector<LootEntry>>(std::move(copy));
+  }
+}
+
+void resolveEntryRefs(LootEntry &entry) {
+  for (LootFunctionNode &fn : entry.functions)
+    resolveFunctionRefs(fn);
   switch (entry.type) {
   case LootEntry::Type::Item:
     entry.resolvedItem = itemByName(entry.itemName);
@@ -2085,13 +2581,15 @@ void LootTableRegistry::resolveEntryReferences(LootEntry &entry) {
     break;
   }
   case LootEntry::Type::Alternatives:
+  case LootEntry::Type::Group:
+  case LootEntry::Type::Sequence:
     for (LootEntry &child : entry.children)
-      resolveEntryReferences(child);
+      resolveEntryRefs(child);
     break;
   case LootEntry::Type::LootTable:
     if (entry.inlineTable) {
       auto copy = *entry.inlineTable;
-      resolveTableReferences(copy);
+      resolveTableRefs(copy);
       entry.inlineTable = std::make_shared<LootTable>(std::move(copy));
     }
     break;
@@ -2101,17 +2599,66 @@ void LootTableRegistry::resolveEntryReferences(LootEntry &entry) {
   }
 }
 
-void LootTableRegistry::resolveTableReferences(LootTable &table) {
+void resolveTableRefs(LootTable &table) {
+  for (LootFunctionNode &fn : table.functions)
+    resolveFunctionRefs(fn);
   for (LootPool &pool : table.pools) {
+    for (LootFunctionNode &fn : pool.functions)
+      resolveFunctionRefs(fn);
     for (LootEntry &entry : pool.entries)
-      resolveEntryReferences(entry);
+      resolveEntryRefs(entry);
   }
+}
+
+bool parseItemModifierValueJson(std::string_view jsonText,
+                                std::vector<LootFunctionNode> &out,
+                                LootTableRegistry::Diagnostics &diag,
+                                std::string &error) {
+  picojson::value root;
+  if (!parseJsonRootStrict(jsonText, root, error))
+    return false;
+  out.clear();
+  if (root.is<picojson::array>()) {
+    for (const auto &elem : root.get<picojson::array>()) {
+      LootFunctionNode fn;
+      if (!parseFunctionJson(elem, fn, diag, error))
+        return false;
+      resolveFunctionRefs(fn);
+      out.push_back(std::move(fn));
+    }
+    return true;
+  }
+  LootFunctionNode fn;
+  if (!parseFunctionJson(root, fn, diag, error))
+    return false;
+  resolveFunctionRefs(fn);
+  out.push_back(std::move(fn));
+  return true;
+}
+
+} // namespace
+
+void LootTableRegistry::resolveFunctionReferences(LootFunctionNode &fn) {
+  resolveFunctionRefs(fn);
+}
+
+void LootTableRegistry::resolveEntryReferences(LootEntry &entry) {
+  resolveEntryRefs(entry);
+}
+
+void LootTableRegistry::resolveTableReferences(LootTable &table) {
+  resolveTableRefs(table);
 }
 
 void LootTableRegistry::resolveAllReferences() {
   for (auto &[id, table] : tables_) {
     (void)id;
     resolveTableReferences(table);
+  }
+  for (auto &[id, fns] : itemModifiers_) {
+    (void)id;
+    for (LootFunctionNode &fn : fns)
+      resolveFunctionReferences(fn);
   }
 }
 
@@ -2137,10 +2684,54 @@ bool LootTableRegistry::loadSingleJson(std::string_view tableId,
   return true;
 }
 
+bool LootTableRegistry::loadSinglePredicateJson(std::string_view predicateId,
+                                                std::string_view jsonText,
+                                                std::string &outError) {
+  std::string normalized = normalizeId(predicateId);
+  if (!isValidIdentifier(normalized)) {
+    outError = "invalid predicate identifier: " + std::string(predicateId);
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(outError);
+    return false;
+  }
+  LootConditionNode cond;
+  if (!parsePredicateValueJson(jsonText, cond, diagnostics_, outError)) {
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(normalized + ": " + outError);
+    return false;
+  }
+  predicates_[normalized] = std::move(cond);
+  return true;
+}
+
+bool LootTableRegistry::loadSingleItemModifierJson(std::string_view modifierId,
+                                                   std::string_view jsonText,
+                                                   std::string &outError) {
+  std::string normalized = normalizeId(modifierId);
+  if (!isValidIdentifier(normalized)) {
+    outError = "invalid item modifier identifier: " + std::string(modifierId);
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(outError);
+    return false;
+  }
+  std::vector<LootFunctionNode> fns;
+  if (!parseItemModifierValueJson(jsonText, fns, diagnostics_, outError)) {
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(normalized + ": " + outError);
+    return false;
+  }
+  for (LootFunctionNode &fn : fns)
+    resolveFunctionReferences(fn);
+  itemModifiers_[normalized] = std::move(fns);
+  return true;
+}
+
 bool LootTableRegistry::load(
     const std::filesystem::path &defaultLootDir,
     std::span<const std::filesystem::path> dataPacks) {
   tables_.clear();
+  predicates_.clear();
+  itemModifiers_.clear();
   diagnostics_ = {};
 
   if (!defaultLootDir.empty()) {
@@ -2193,14 +2784,32 @@ bool LootTableRegistry::load(
     try {
       if (std::filesystem::is_regular_file(pack)) {
         for (const auto &res : readZipLootPack(pack)) {
-          LootTable table;
           std::string err;
-          if (!parseLootTableJson(res.data, res.id, table, diagnostics_, err)) {
-            ++diagnostics_.parseErrors;
-            diagnostics_.errors.push_back(res.origin + ": " + err);
-            continue;
+          if (res.kind == LootResourceKind::LootTable) {
+            LootTable table;
+            if (!parseLootTableJson(res.data, res.id, table, diagnostics_, err)) {
+              ++diagnostics_.parseErrors;
+              diagnostics_.errors.push_back(res.origin + ": " + err);
+              continue;
+            }
+            tables_[res.id] = std::move(table);
+          } else if (res.kind == LootResourceKind::Predicate) {
+            LootConditionNode cond;
+            if (!parsePredicateValueJson(res.data, cond, diagnostics_, err)) {
+              ++diagnostics_.parseErrors;
+              diagnostics_.errors.push_back(res.origin + ": " + err);
+              continue;
+            }
+            predicates_[res.id] = std::move(cond);
+          } else {
+            std::vector<LootFunctionNode> fns;
+            if (!parseItemModifierValueJson(res.data, fns, diagnostics_, err)) {
+              ++diagnostics_.parseErrors;
+              diagnostics_.errors.push_back(res.origin + ": " + err);
+              continue;
+            }
+            itemModifiers_[res.id] = std::move(fns);
           }
-          tables_[res.id] = std::move(table);
         }
         continue;
       }
@@ -2216,38 +2825,64 @@ bool LootTableRegistry::load(
       for (const auto &nsEntry : std::filesystem::directory_iterator(dataDir)) {
         if (!nsEntry.is_directory())
           continue;
-        const auto base = nsEntry.path() / "loot_table";
-        if (!std::filesystem::exists(base))
-          continue;
-        std::vector<std::filesystem::path> packFiles;
-        for (const auto &fileEntry :
-             std::filesystem::recursive_directory_iterator(base)) {
-          if (fileEntry.is_regular_file() &&
-              fileEntry.path().extension() == ".json") {
-            packFiles.push_back(fileEntry.path());
-          }
-        }
-        std::sort(packFiles.begin(), packFiles.end());
-        for (const auto &filePath : packFiles) {
-          auto rel = std::filesystem::relative(filePath, base);
-          rel.replace_extension();
-          std::string id =
-              nsEntry.path().filename().string() + ":" + rel.generic_string();
-          if (!isValidIdentifier(id)) {
-            ++diagnostics_.parseErrors;
-            diagnostics_.errors.push_back("invalid pack loot table path: " +
-                                          filePath.string());
+        const std::string ns = nsEntry.path().filename().string();
+        static constexpr std::array<std::pair<const char *, LootResourceKind>, 3>
+            kDirs{{
+                {"loot_table", LootResourceKind::LootTable},
+                {"predicate", LootResourceKind::Predicate},
+                {"item_modifier", LootResourceKind::ItemModifier},
+            }};
+        for (const auto &[subDir, kind] : kDirs) {
+          const auto base = nsEntry.path() / subDir;
+          if (!std::filesystem::exists(base))
             continue;
+          std::vector<std::filesystem::path> packFiles;
+          for (const auto &fileEntry :
+               std::filesystem::recursive_directory_iterator(base)) {
+            if (fileEntry.is_regular_file() &&
+                fileEntry.path().extension() == ".json") {
+              packFiles.push_back(fileEntry.path());
+            }
           }
-          const std::string jsonText = readTextFile(filePath);
-          LootTable table;
-          std::string err;
-          if (!parseLootTableJson(jsonText, id, table, diagnostics_, err)) {
-            ++diagnostics_.parseErrors;
-            diagnostics_.errors.push_back(filePath.string() + ": " + err);
-            continue;
+          std::sort(packFiles.begin(), packFiles.end());
+          for (const auto &filePath : packFiles) {
+            auto rel = std::filesystem::relative(filePath, base);
+            rel.replace_extension();
+            std::string id = ns + ":" + rel.generic_string();
+            if (!isValidIdentifier(id)) {
+              ++diagnostics_.parseErrors;
+              diagnostics_.errors.push_back("invalid pack loot resource path: " +
+                                            filePath.string());
+              continue;
+            }
+            const std::string jsonText = readTextFile(filePath);
+            std::string err;
+            if (kind == LootResourceKind::LootTable) {
+              LootTable table;
+              if (!parseLootTableJson(jsonText, id, table, diagnostics_, err)) {
+                ++diagnostics_.parseErrors;
+                diagnostics_.errors.push_back(filePath.string() + ": " + err);
+                continue;
+              }
+              tables_[id] = std::move(table);
+            } else if (kind == LootResourceKind::Predicate) {
+              LootConditionNode cond;
+              if (!parsePredicateValueJson(jsonText, cond, diagnostics_, err)) {
+                ++diagnostics_.parseErrors;
+                diagnostics_.errors.push_back(filePath.string() + ": " + err);
+                continue;
+              }
+              predicates_[id] = std::move(cond);
+            } else {
+              std::vector<LootFunctionNode> fns;
+              if (!parseItemModifierValueJson(jsonText, fns, diagnostics_, err)) {
+                ++diagnostics_.parseErrors;
+                diagnostics_.errors.push_back(filePath.string() + ": " + err);
+                continue;
+              }
+              itemModifiers_[id] = std::move(fns);
+            }
           }
-          tables_[id] = std::move(table);
         }
       }
     } catch (const std::exception &e) {
@@ -2268,6 +2903,37 @@ const LootTable *LootTableRegistry::find(std::string_view id) const {
   const std::string key = normalizeId(id);
   const auto it = tables_.find(key);
   return it == tables_.end() ? nullptr : &it->second;
+}
+
+const LootConditionNode *
+LootTableRegistry::findPredicate(std::string_view id) const {
+  if (id.empty())
+    return nullptr;
+  const std::string key = normalizeId(id);
+  const auto it = predicates_.find(key);
+  return it == predicates_.end() ? nullptr : &it->second;
+}
+
+const std::vector<LootFunctionNode> *
+LootTableRegistry::findItemModifier(std::string_view id) const {
+  if (id.empty())
+    return nullptr;
+  const std::string key = normalizeId(id);
+  const auto it = itemModifiers_.find(key);
+  return it == itemModifiers_.end() ? nullptr : &it->second;
+}
+
+bool parseLootPredicateJson(std::string_view jsonText, LootConditionNode &out,
+                            std::string &outError) {
+  LootTableRegistry::Diagnostics diag;
+  return parsePredicateValueJson(jsonText, out, diag, outError);
+}
+
+bool parseLootItemModifierJson(std::string_view jsonText,
+                               std::vector<LootFunctionNode> &out,
+                               std::string &outError) {
+  LootTableRegistry::Diagnostics diag;
+  return parseItemModifierValueJson(jsonText, out, diag, outError);
 }
 
 std::filesystem::path discoverDefaultLootDirectory() {

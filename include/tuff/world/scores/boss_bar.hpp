@@ -19,6 +19,7 @@
 namespace tuff {
 
 class World;
+struct WorldObservers;
 
 /// 对齐 `net.minecraft.world.BossEvent.BossBarColor` 枚举序数（线格式 VarInt 0..6）。
 enum class BossBarColor : std::uint8_t {
@@ -70,13 +71,20 @@ public:
   std::vector<const CustomBossBar *> list() const;
   std::size_t size() const noexcept { return bars_.size(); }
   void clear() noexcept { bars_.clear(); }
+  void notifyUpdated(std::string_view id, std::uint8_t op) const;
+  void setObservers(const WorldObservers *observers) noexcept {
+    observers_ = observers;
+  }
 
   static BossBarManager &forWorld(const World &world);
   static void clearWorld(const World &world);
 
 private:
+  void notifyObserver(const CustomBossBar &bar, std::uint8_t op) const;
+
   std::map<std::string, CustomBossBar, std::less<>> bars_;
   std::uint64_t nextUuidCounter_ = 1;
+  const WorldObservers *observers_ = nullptr;
 };
 
 std::optional<BossBarColor> parseBossBarColor(std::string_view name);

@@ -1278,30 +1278,38 @@ bool AdvancementRegistry::loadSingleJson(std::string_view advancementId,
 AdvancementRegistry::LoadStats
 AdvancementRegistry::loadDatapackDirectory(const std::filesystem::path &root) {
   LoadStats stats;
-  std::error_code ec;
+  std::error_code statEc;
   std::filesystem::path dataDir = root;
-  if (std::filesystem::is_directory(root / "data", ec))
+  if (std::filesystem::is_directory(root / "data", statEc))
     dataDir = root / "data";
-  if (!std::filesystem::is_directory(dataDir, ec))
+  if (!std::filesystem::is_directory(dataDir, statEc))
     return stats;
 
-  for (const auto &nsEntry : std::filesystem::directory_iterator(dataDir, ec)) {
+  std::error_code dirEc;
+  for (const auto &nsEntry :
+       std::filesystem::directory_iterator(dataDir, dirEc)) {
+    if (dirEc)
+      break;
     if (!nsEntry.is_directory())
       continue;
     const std::string ns = nsEntry.path().filename().string();
     for (std::string_view folderName : {"advancement", "advancements"}) {
       const auto advDir = nsEntry.path() / folderName;
-      if (!std::filesystem::is_directory(advDir, ec))
+      if (!std::filesystem::is_directory(advDir, statEc))
         continue;
+      std::error_code recEc;
       for (const auto &fileEntry :
-           std::filesystem::recursive_directory_iterator(advDir, ec)) {
+           std::filesystem::recursive_directory_iterator(advDir, recEc)) {
+        if (recEc)
+          break;
         if (!fileEntry.is_regular_file() ||
             fileEntry.path().extension() != ".json") {
           continue;
         }
+        std::error_code relEc;
         std::filesystem::path rel =
-            std::filesystem::relative(fileEntry.path(), advDir, ec);
-        if (ec)
+            std::filesystem::relative(fileEntry.path(), advDir, relEc);
+        if (relEc)
           continue;
         rel.replace_extension();
         std::string relStr = rel.generic_string();

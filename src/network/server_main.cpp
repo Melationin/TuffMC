@@ -24,9 +24,13 @@
 #include "tuff/network/session.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/player_list_store.hpp"
+#include "tuff/network/progression_sync.hpp"
+#include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/server_properties.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/network/tick_timing.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/chunk/storage.hpp"
@@ -462,6 +466,7 @@ std::string extractSocketPeerIp(SocketHandle s) {
 struct Connection {
   std::shared_ptr<ConnectionTransport> transport;
   std::unique_ptr<Session> session;
+  SessionProgression progression;
   std::string peerIp;
   bool detached = false;
   bool loginChecked = false;
@@ -470,6 +475,17 @@ struct Connection {
   std::optional<nbt::RootTag> loadedPlayerDoc;
   bool respawnForced = false;
   int effectiveOpLevel = 0;
+  std::chrono::steady_clock::time_point lastActionWall{
+      std::chrono::steady_clock::now()};
+  bool hasActivitySnapshot = false;
+  Vec3 lastActivityPos{};
+  float lastActivityYaw = 0.0f;
+  float lastActivityPitch = 0.0f;
+  int lastActivitySlot = 0;
+  int lastActivityContainerId = 0;
+  bool lastActivitySneaking = false;
+  bool lastActivitySprinting = false;
+  std::array<ItemStack, 41> lastActivityInventory{};
   Connection(Socket accepted, World &world, const ProtocolData &data,
              ServerOptions options)
       : transport(std::make_shared<ConnectionTransport>(std::move(accepted))),
@@ -812,6 +828,11 @@ public:
       world->observers().soundEntityObserver = {};
       world->observers().particleObserver = {};
       world->observers().titleObserver = {};
+      world->observers().worldBorderObserver = {};
+      world->observers().scoreboardObserver = {};
+      world->observers().bossBarObserver = {};
+      world->observers().entityLeashObserver = {};
+      world->observers().damageEventObserver = {};
       world->observers().systemChatObserver = {};
       world->observers().fallingBlockLandObserver = {};
       world->observers().weatherEventObserver = {};
@@ -1735,10 +1756,13 @@ int runServer(int argc, char **argv) {
       if (!player)
         return;
       try {
+        const nbt::Tag recipeBookNbt = c.progression.saveRecipeBookNbt();
         playerDataStorage->save(
             c.playerUuidStr, *player, c.session->currentDimensionId(),
             c.respawnForced,
-            c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr);
+            c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr,
+            &recipeBookNbt);
+        c.progression.saveForPlayer(ticketedWorldPath, c.playerUuidStr);
       } catch (const std::exception &err) {
         std::cerr << "PLAYERDATA_SAVE_ERROR uuid=" << c.playerUuidStr << ": "
                   << err.what() << std::endl;
@@ -1786,6 +1810,30 @@ int runServer(int argc, char **argv) {
         writer.submit(c->transport, c->session->takeOutputItems());
       if (c->session->closed())
         c->transport->closing.store(true, std::memory_order_release);
+    };
+    const auto sendProgressionFrames = [&](Connection &c,
+                                           std::vector<Bytes> frames) {
+      if (frames.empty() || !c.session || c.detached || c.session->closed() ||
+          c.transport->dead.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (c.session->hasPendingOutput())
+        writer.submit(c.transport, c.session->takeOutputItems());
+      std::vector<OutPacket> outPackets;
+      outPackets.reserve(frames.size());
+      for (Bytes &frameBytes : frames) {
+        if (frameBytes.empty())
+          continue;
+        OutPacket pkt{};
+        pkt.bytes = std::move(frameBytes);
+        pkt.packetId = -1;
+        pkt.compressionThreshold = options.compressionThreshold;
+        pkt.preframedBody = true;
+        pkt.encrypted = options.onlineMode;
+        outPackets.push_back(std::move(pkt));
+      }
+      if (!outPackets.empty())
+        writer.submit(c.transport, std::move(outPackets));
     };
     const auto flushIfBurst = [&](const std::shared_ptr<Connection> &c) {
       if (!c->session)
@@ -2080,6 +2128,95 @@ int runServer(int argc, char **argv) {
             for (auto &c : connections)
               if (isConnectionActive(*c) && &c->session->world() == wp) {
                 c->session->sendAnimate(entityId, action);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().worldBorderObserver =
+          [&, wp](const WorldBorder &border) {
+            assertMainThread("worldBorderObserver");
+            const Bytes frameBytes = encodeInitializeBorder(border, data);
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendSyncedPacket(frameBytes);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().scoreboardObserver =
+          [&, wp](std::string_view, std::string_view) {
+            assertMainThread("scoreboardObserver");
+            const auto frames = encodeFullScoreboardSync(wp->scoreboard(), data);
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                for (const Bytes &frameBytes : frames)
+                  c->session->sendSyncedPacket(frameBytes);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().bossBarObserver =
+          [&, wp](const CustomBossBar &bar, std::uint8_t op) {
+            assertMainThread("bossBarObserver");
+            Uuid barUuid{};
+            for (std::size_t i = 0; i < 4; ++i) {
+              const auto w = static_cast<std::uint32_t>(bar.uuidWords[i]);
+              barUuid[i * 4 + 0] = static_cast<std::uint8_t>((w >> 24) & 0xFFu);
+              barUuid[i * 4 + 1] = static_cast<std::uint8_t>((w >> 16) & 0xFFu);
+              barUuid[i * 4 + 2] = static_cast<std::uint8_t>((w >> 8) & 0xFFu);
+              barUuid[i * 4 + 3] = static_cast<std::uint8_t>(w & 0xFFu);
+            }
+            Bytes frameBytes;
+            switch (static_cast<BossEventOperation>(op)) {
+            case BossEventOperation::Add:
+              frameBytes = encodeBossEventAdd(bar, data);
+              break;
+            case BossEventOperation::Remove:
+              frameBytes = encodeBossEventRemove(barUuid, data);
+              break;
+            case BossEventOperation::UpdateProgress:
+              frameBytes =
+                  encodeBossEventUpdateProgress(barUuid, bar.progress(), data);
+              break;
+            case BossEventOperation::UpdateName:
+              frameBytes = encodeBossEventUpdateName(
+                  barUuid,
+                  bar.name.isEnd() ? nbt::Tag::makeString(bar.displayText)
+                                   : bar.name,
+                  data);
+              break;
+            case BossEventOperation::UpdateStyle:
+              frameBytes = encodeBossEventUpdateStyle(barUuid, bar.color,
+                                                      bar.overlay, data);
+              break;
+            case BossEventOperation::UpdateProperties:
+              frameBytes = encodeBossEventUpdateProperties(
+                  barUuid, bar.darkenScreen, bar.playMusic,
+                  bar.createWorldFog, data);
+              break;
+            default:
+              return;
+            }
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendBossEventRaw(frameBytes);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().entityLeashObserver =
+          [&, wp](int leasheeId, int holderId) {
+            assertMainThread("entityLeashObserver");
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendSetEntityLink(leasheeId, holderId);
+                flushIfBurst(c);
+              }
+          };
+      targetWorld.observers().damageEventObserver =
+          [&, wp](int entityId, int sourceTypeId, int causeId, int directId,
+                  std::optional<Vec3> sourcePos) {
+            assertMainThread("damageEventObserver");
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && &c->session->world() == wp) {
+                c->session->sendDamageEvent(entityId, sourceTypeId, causeId,
+                                            directId, sourcePos);
                 flushIfBurst(c);
               }
           };
@@ -2554,6 +2691,37 @@ int runServer(int argc, char **argv) {
         return found;
       };
     }
+    AdvancementRegistry serverAdvancements =
+        AdvancementRegistry::createBuiltinVanilla();
+    RecipeDisplayCatalog serverRecipeCatalog =
+        RecipeDisplayCatalog::defaultCatalog();
+    command::StopwatchStore serverStopwatches;
+    int playerIdleTimeoutMinutes = 0;
+    if (loadedProps) {
+      if (auto it = loadedProps->extraProperties.find("player-idle-timeout");
+          it != loadedProps->extraProperties.end() && !it->second.empty()) {
+        try {
+          playerIdleTimeoutMinutes = std::max(0, std::stoi(it->second));
+        } catch (...) {
+        }
+      }
+    }
+    const auto allRuntimeWorlds = [&]() -> std::vector<World *> {
+      std::vector<World *> out;
+      if (worldSet) {
+        for (const auto &level : worldSet->levels()) {
+          if (level && level->world)
+            out.push_back(level->world.get());
+        }
+      } else {
+        out.push_back(&world);
+      }
+      return out;
+    };
+    const auto showAdvancementsRule = [&]() -> bool {
+      return worldSet ? worldSet->metadata().gameRules.showAdvancementMessages
+                      : world.rules.showAdvancementMessages;
+    };
     auto reloadDataPacksFn = [&](const std::vector<std::string> &enabledIds,
                                  std::string *outError) -> bool {
       std::vector<std::filesystem::path> activePaths;
@@ -2573,41 +2741,48 @@ int runServer(int argc, char **argv) {
             activePaths.push_back(candidate);
         }
       }
-      bool allApplied = true;
-      if (worldSet) {
-        for (const auto &level : worldSet->levels()) {
-          const auto reload = level->world->reloadTags(activePaths);
-          for (const auto &message : reload.diagnostics)
-            std::cerr << "TAGS: " << message << std::endl;
-          if (!reload.applied) {
-            if (outError && !reload.diagnostics.empty())
-              *outError = reload.diagnostics.front();
-            allApplied = false;
-            break;
-          }
-        }
-      } else {
-        const auto reload = world.reloadTags(activePaths);
-        for (const auto &message : reload.diagnostics)
-          std::cerr << "TAGS: " << message << std::endl;
-        if (!reload.applied && outError && !reload.diagnostics.empty())
-          *outError = reload.diagnostics.front();
-        allApplied = reload.applied;
-      }
-      if (!allApplied)
+      TransactionalReloadTargets targets;
+      targets.worlds = allRuntimeWorlds();
+      targets.advancements = &serverAdvancements;
+      targets.recipeCatalog = &serverRecipeCatalog;
+      targets.previousPacks = blockTagPacks;
+      const TransactionalReloadResult reloadRes =
+          reloadDataPacksTransactional(targets, activePaths);
+      for (const auto &message : reloadRes.diagnostics)
+        std::cerr << "TAGS: " << message << std::endl;
+      if (!reloadRes.applied) {
+        if (outError && !reloadRes.diagnostics.empty())
+          *outError = reloadRes.diagnostics.front();
         return false;
+      }
       blockTagPacks = std::move(activePaths);
       for (auto &c : connections) {
-        if (isConnectionActive(*c) && !c->session->closed()) {
-          c->session->sendBlockTagUpdate();
-          flushConnection(c);
+        if (isConnectionActive(*c) && !c->session->closed() &&
+            c->session->phase() == Phase::Play) {
+          std::vector<Bytes> reloadFrames;
+          reloadFrames.push_back(
+              encodePlayUpdateTags(data, c->session->world().tagBundle()));
+          auto advSync = c->progression.buildInitialSyncFrames(
+              data, showAdvancementsRule());
+          reloadFrames.insert(reloadFrames.end(),
+                              std::make_move_iterator(advSync.begin()),
+                              std::make_move_iterator(advSync.end()));
+          sendProgressionFrames(*c, std::move(reloadFrames));
         }
+      }
+      if (world.findFunctionTag("minecraft:load") != nullptr &&
+          world.observers().functionExecutor) {
+        (void)world.observers().functionExecutor(world, "minecraft:load", true);
       }
       return true;
     };
     serverDataPacks.reloadCallback = reloadDataPacksFn;
     commandContext.dataPacks = &serverDataPacks;
     commandContext.reloadCallback = reloadDataPacksFn;
+    commandContext.stopwatches = &serverStopwatches;
+    commandContext.setPlayerIdleTimeout = [&](int minutes) {
+      playerIdleTimeoutMinutes = std::max(0, minutes);
+    };
     world.dataPacks() = serverDataPacks;
     if (worldSet) {
       for (const auto &level : worldSet->levels()) {
@@ -2656,6 +2831,24 @@ int runServer(int argc, char **argv) {
           installFunctionExecutor(*level->world);
     } else {
       installFunctionExecutor(world);
+    }
+    if (!blockTagPacks.empty()) {
+      for (const auto &pack : blockTagPacks) {
+        (void)serverAdvancements.loadDatapackDirectory(pack);
+        (void)serverRecipeCatalog.loadDatapackDirectory(pack);
+      }
+      const DataPackFunctionLoadResult initFn =
+          loadDataPackFunctions(blockTagPacks);
+      if (initFn.ok) {
+        for (World *rw : allRuntimeWorlds()) {
+          rw->functions = initFn.functions;
+          rw->functionTags = initFn.functionTags;
+        }
+      }
+      if (world.findFunctionTag("minecraft:load") != nullptr &&
+          world.observers().functionExecutor) {
+        (void)world.observers().functionExecutor(world, "minecraft:load", true);
+      }
     }
 
     bool autosaveEnabled = true;
@@ -2787,65 +2980,77 @@ int runServer(int argc, char **argv) {
             static_cast<std::uint8_t>(24 + c.effectiveOpLevel),
             EntityEventScope::SelfOnly);
       }
-      if (!playerDataStorage)
-        return;
+      c.lastActionWall = std::chrono::steady_clock::now();
+      c.progression.setAdvancementRegistry(&serverAdvancements);
+      c.progression.setRecipeCatalog(&serverRecipeCatalog);
       std::optional<LoadedPlayerData> loaded;
-      try {
-        loaded = playerDataStorage->load(c.playerUuidStr, *player);
-      } catch (const std::exception &err) {
-        std::cerr << "PLAYERDATA_LOAD_ERROR uuid=" << c.playerUuidStr << ": "
-                  << err.what() << std::endl;
-        return;
-      }
-      if (!loaded)
-        return;
-      c.loadedPlayerDoc = std::move(loaded->rawDocument);
-      c.respawnForced = loaded->respawnForced;
-      if (worldSet && loaded->dimension != c.session->currentDimensionId()) {
-        if (DimensionLevel *targetLevel = worldSet->find(loaded->dimension);
-            targetLevel && targetLevel->world) {
-          const auto pid = static_cast<std::uint64_t>(c.session->playerId());
-          for (const auto &lvl : worldSet->levels()) {
-            if (lvl && lvl->chunkManager)
-              (void)lvl->chunkManager->removePlayer(pid);
-          }
-          if (targetLevel->chunkManager) {
-            auto *targetMgr = targetLevel->chunkManager.get();
-            const ChunkTicketPos center{
-                static_cast<int>(std::floor(player->position.x)) >> 4,
-                static_cast<int>(std::floor(player->position.z)) >> 4};
-            (void)targetMgr->setPlayer(pid, true, center);
-            (void)targetMgr->pump();
-            c.session->setManagedResidencyProvider(
-                [targetMgr](int x, int z) {
-                  return targetMgr->isManaged({x, z});
-                },
-                [targetMgr]() { return targetMgr->managedChunks(); },
-                /*syncImmediately=*/false);
-          } else {
-            c.session->setManagedResidencyProvider({}, {},
-                                                   /*syncImmediately=*/false);
-          }
-          c.session->switchDimension(*targetLevel->world, targetLevel->stem,
-                                     player->position, player->yaw,
-                                     player->pitch, player->deltaMovement);
+      if (playerDataStorage) {
+        try {
+          loaded = playerDataStorage->load(c.playerUuidStr, *player);
+        } catch (const std::exception &err) {
+          std::cerr << "PLAYERDATA_LOAD_ERROR uuid=" << c.playerUuidStr << ": "
+                    << err.what() << std::endl;
+          loaded.reset();
         }
+      }
+      if (loaded) {
+        c.loadedPlayerDoc = std::move(loaded->rawDocument);
+        c.respawnForced = loaded->respawnForced;
+        if (worldSet && loaded->dimension != c.session->currentDimensionId()) {
+          if (DimensionLevel *targetLevel = worldSet->find(loaded->dimension);
+              targetLevel && targetLevel->world) {
+            const auto pid = static_cast<std::uint64_t>(c.session->playerId());
+            for (const auto &lvl : worldSet->levels()) {
+              if (lvl && lvl->chunkManager)
+                (void)lvl->chunkManager->removePlayer(pid);
+            }
+            if (targetLevel->chunkManager) {
+              auto *targetMgr = targetLevel->chunkManager.get();
+              const ChunkTicketPos center{
+                  static_cast<int>(std::floor(player->position.x)) >> 4,
+                  static_cast<int>(std::floor(player->position.z)) >> 4};
+              (void)targetMgr->setPlayer(pid, true, center);
+              (void)targetMgr->pump();
+              c.session->setManagedResidencyProvider(
+                  [targetMgr](int x, int z) {
+                    return targetMgr->isManaged({x, z});
+                  },
+                  [targetMgr]() { return targetMgr->managedChunks(); },
+                  /*syncImmediately=*/false);
+            } else {
+              c.session->setManagedResidencyProvider({}, {},
+                                                     /*syncImmediately=*/false);
+            }
+            c.session->switchDimension(*targetLevel->world, targetLevel->stem,
+                                       player->position, player->yaw,
+                                       player->pitch, player->deltaMovement);
+          }
+        } else {
+          c.session->teleportPlayer(player->position, player->yaw, player->pitch);
+        }
+        c.session->setGameMode(loaded->gameMode);
+        const auto restoredInv = player->inventory;
+        const int restoredSel = player->selectedSlot;
+        for (int slot = 0; slot < static_cast<int>(restoredInv.size()); ++slot)
+          player->setInventoryItem(slot, restoredInv[static_cast<std::size_t>(slot)]);
+        player->setSelectedSlot(restoredSel);
+        c.session->sendSetHealth();
+        if (player->onExperienceChanged)
+          player->onExperienceChanged();
+        if (player->onMobEffectAdded) {
+          for (const auto &[_, eff] : player->activeEffects())
+            player->onMobEffectAdded(eff);
+        }
+      }
+      if (!ticketedWorldPath.empty()) {
+        c.progression.loadForPlayer(
+            ticketedWorldPath, c.playerUuidStr,
+            c.loadedPlayerDoc ? &c.loadedPlayerDoc->value : nullptr);
       } else {
-        c.session->teleportPlayer(player->position, player->yaw, player->pitch);
+        c.progression.resetForSession();
       }
-      c.session->setGameMode(loaded->gameMode);
-      const auto restoredInv = player->inventory;
-      const int restoredSel = player->selectedSlot;
-      for (int slot = 0; slot < static_cast<int>(restoredInv.size()); ++slot)
-        player->setInventoryItem(slot, restoredInv[static_cast<std::size_t>(slot)]);
-      player->setSelectedSlot(restoredSel);
-      c.session->sendSetHealth();
-      if (player->onExperienceChanged)
-        player->onExperienceChanged();
-      if (player->onMobEffectAdded) {
-        for (const auto &[_, eff] : player->activeEffects())
-          player->onMobEffectAdded(eff);
-      }
+      sendProgressionFrames(
+          c, c.progression.buildInitialSyncFrames(data, showAdvancementsRule()));
     };
     const auto saveAllWorldAndPlayerData = [&](bool flush) {
       for (auto &c : connections) {
@@ -2908,6 +3113,59 @@ int runServer(int argc, char **argv) {
                                           : c->playerUuidStr;
       }
       return PlayerListStore::offlineUuidString(name);
+    };
+    commandContext.modifyRecipes = [&](ServerPlayer &player,
+                                       std::string_view recipeIdOrWildcard,
+                                       bool give) -> int {
+      for (auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed())
+          continue;
+        auto pe = c->session->playerEntity();
+        if (pe.get() != &player)
+          continue;
+        std::vector<Bytes> frames;
+        const std::vector<std::string> ids{std::string(recipeIdOrWildcard)};
+        const int changed =
+            give ? c->progression.grantRecipes(ids, data, frames)
+                 : c->progression.revokeRecipes(ids, data, frames);
+        auto dirtyAdv = c->progression.flushDirtyFrames(data, showAdvancementsRule());
+        frames.insert(frames.end(), std::make_move_iterator(dirtyAdv.begin()),
+                      std::make_move_iterator(dirtyAdv.end()));
+        sendProgressionFrames(*c, std::move(frames));
+        return changed;
+      }
+      return 0;
+    };
+    commandContext.stopSound = [&](const std::vector<int> &targetPlayerIds,
+                                   std::optional<std::string_view> soundId,
+                                   std::optional<std::uint8_t> source) -> int {
+      int sent = 0;
+      for (auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed())
+          continue;
+        auto pe = c->session->playerEntity();
+        if (!pe)
+          continue;
+        if (std::find(targetPlayerIds.begin(), targetPlayerIds.end(), pe->id) !=
+            targetPlayerIds.end()) {
+          c->session->sendStopSound(soundId, source);
+          flushConnection(c);
+          ++sent;
+        }
+      }
+      return sent;
+    };
+    commandContext.setPlayerCamera = [&](ServerPlayer &player, Entity *target) {
+      for (auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed())
+          continue;
+        auto pe = c->session->playerEntity();
+        if (pe.get() != &player)
+          continue;
+        c->session->sendSetCamera(target ? target->id : player.id);
+        flushConnection(c);
+        return;
+      }
     };
 
     // Dedicated Server Admin Commands:
@@ -3404,6 +3662,8 @@ int runServer(int argc, char **argv) {
               opts.maxPlayers = maxPlayers;
             if constexpr (requires { opts.motd; })
               opts.motd = motd;
+            if constexpr (requires { opts.simulationDistance; })
+              opts.simulationDistance = simulationDistance;
             if constexpr (requires { opts.onlineCount; }) {
               opts.onlineCount = [&]() -> int { return countPlayPlayers(); };
             }
@@ -3465,6 +3725,12 @@ int runServer(int argc, char **argv) {
           }
           connections.push_back(std::make_shared<Connection>(
               std::move(socket), world, data, std::move(sessionOptions)));
+          connections.back()->progression.setAdvancementRegistry(
+              &serverAdvancements);
+          connections.back()->progression.setRecipeCatalog(
+              &serverRecipeCatalog);
+          connections.back()->session->setProgression(
+              &connections.back()->progression);
           connections.back()->session->setGameMode(defaultGameMode);
           writer.add(connections.back()->transport);
           connections.back()->session->attachCommands(&commands, &commandContext);
@@ -3642,6 +3908,12 @@ int runServer(int argc, char **argv) {
       if (now >= nextTick) {
         const auto tickStart = now;
         tickRate.tick();
+        if (tickRate.runsNormally() &&
+            world.findFunctionTag("minecraft:tick") != nullptr &&
+            world.observers().functionExecutor) {
+          (void)world.observers().functionExecutor(world, "minecraft:tick",
+                                                   true);
+        }
         if (worldSet) {
           worldSet->tick(tickRate.runsNormally(), true);
         } else {
@@ -3652,6 +3924,80 @@ int runServer(int argc, char **argv) {
             c->session->tick();
             if (checkConnectionLogin(*c))
               loadConnectionPlayerDataOnJoin(*c);
+            if (isConnectionActive(*c) && !c->session->closed() &&
+                c->session->phase() == Phase::Play) {
+              if (auto player = c->session->playerEntity()) {
+                bool activeNow = false;
+                if (!c->hasActivitySnapshot) {
+                  c->hasActivitySnapshot = true;
+                  activeNow = true;
+                } else if (player->position.x != c->lastActivityPos.x ||
+                           player->position.y != c->lastActivityPos.y ||
+                           player->position.z != c->lastActivityPos.z ||
+                           player->yaw != c->lastActivityYaw ||
+                           player->pitch != c->lastActivityPitch ||
+                           player->selectedSlot != c->lastActivitySlot ||
+                           c->session->openContainerId() !=
+                               c->lastActivityContainerId ||
+                           player->isShiftKeyDown() != c->lastActivitySneaking ||
+                           player->isSprinting() != c->lastActivitySprinting ||
+                           player->isUsingItem() ||
+                           player->inventory != c->lastActivityInventory) {
+                  activeNow = true;
+                }
+                if (activeNow) {
+                  c->lastActionWall = now;
+                  c->lastActivityPos = player->position;
+                  c->lastActivityYaw = player->yaw;
+                  c->lastActivityPitch = player->pitch;
+                  c->lastActivitySlot = player->selectedSlot;
+                  c->lastActivityContainerId = c->session->openContainerId();
+                  c->lastActivitySneaking = player->isShiftKeyDown();
+                  c->lastActivitySprinting = player->isSprinting();
+                  c->lastActivityInventory = player->inventory;
+                } else if (playerIdleTimeoutMinutes > 0 &&
+                           now - c->lastActionWall >
+                               std::chrono::minutes(playerIdleTimeoutMinutes)) {
+                  kickConnection(*c, "You have been idle for too long!");
+                  continue;
+                }
+                if (tickRate.runsNormally()) {
+                  c->progression.onTick(*player, &c->session->world());
+                  const int rewardXp = c->progression.takePendingRewardExperience();
+                  if (rewardXp > 0)
+                    player->giveExperiencePoints(rewardXp);
+                  for (const std::string &fnId :
+                       c->progression.takePendingRewardFunctions()) {
+                    if (c->session->world().observers().functionExecutor) {
+                      (void)c->session->world().observers().functionExecutor(
+                          c->session->world(), fnId, false);
+                    }
+                  }
+                  for (const tuff::adv::AdvancementDefinition &ann :
+                       c->progression.takePendingAnnouncements()) {
+                    if (!showAdvancementsRule() || !ann.display)
+                      continue;
+                    std::string key = "chat.type.advancement.task";
+                    if (ann.display->frame == AdvancementFrame::Challenge)
+                      key = "chat.type.advancement.challenge";
+                    else if (ann.display->frame == AdvancementFrame::Goal)
+                      key = "chat.type.advancement.goal";
+                    const command::Message msg{
+                        key, {player->username, ann.display->title}, false, true};
+                    for (auto &peer : connections) {
+                      if (isConnectionActive(*peer) && !peer->session->closed() &&
+                          peer->session->phase() == Phase::Play) {
+                        peer->session->sendCommandMessage(msg);
+                        flushConnection(peer);
+                      }
+                    }
+                  }
+                  sendProgressionFrames(
+                      *c, c->progression.flushDirtyFrames(
+                              data, showAdvancementsRule()));
+                }
+              }
+            }
             flushIfBurst(c);
           }
         if (autosaveEnabled && ticks > 0 && (ticks % 6000) == 0) {

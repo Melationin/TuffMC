@@ -402,6 +402,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/jigsaw_packet.cpp
     src/network/protocol_sync.cpp
     src/network/progression_sync.cpp
+    src/network/session_progression.cpp
     src/network/session_tracking.cpp
     src/network/server_properties.cpp
     src/network/player_list_store.cpp)
@@ -501,6 +502,30 @@ if(TUFF_BUILD_VANILLA_SERVER)
       add_test(NAME batch5_adv_stats_recipebook COMMAND batch5_adv_stats_recipebook_test
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
         "${CMAKE_CURRENT_BINARY_DIR}/batch5-adv-stats-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch6_session_sync_test.cpp")
+      add_executable(batch6_session_sync_test tests/batch6_session_sync_test.cpp)
+      target_link_libraries(batch6_session_sync_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch6_session_sync_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch6_session_sync_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch6_session_sync COMMAND batch6_session_sync_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
+        "${CMAKE_CURRENT_BINARY_DIR}/batch6-session-sync-scratch")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch6_progression_live_test.cpp")
+      add_executable(batch6_progression_live_test tests/batch6_progression_live_test.cpp)
+      target_link_libraries(batch6_progression_live_test PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(batch6_progression_live_test PRIVATE /UNDEBUG /W4 /utf-8)
+      else()
+        target_compile_options(batch6_progression_live_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+      endif()
+      add_test(NAME batch6_progression_live COMMAND batch6_progression_live_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775"
+        "${CMAKE_CURRENT_BINARY_DIR}/batch6-progression-live-scratch")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/todo_net_world_spawn_tests.cpp")
       add_executable(todo_net_world_spawn_tests tests/todo_net_world_spawn_tests.cpp)
@@ -889,6 +914,29 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME batch5_weapons_leash COMMAND batch5_weapons_leash_test)
     set_tests_properties(batch5_weapons_leash PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch6_world_gameplay_test.cpp")
+    add_executable(batch6_world_gameplay_test tests/batch6_world_gameplay_test.cpp)
+    target_link_libraries(batch6_world_gameplay_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch6_world_gameplay_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch6_world_gameplay_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch6_world_gameplay COMMAND batch6_world_gameplay_test)
+    set_tests_properties(batch6_world_gameplay PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/batch6_cmds_loot_worldgen_test.cpp")
+    add_executable(batch6_cmds_loot_worldgen_test tests/batch6_cmds_loot_worldgen_test.cpp)
+    target_link_libraries(batch6_cmds_loot_worldgen_test PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(batch6_cmds_loot_worldgen_test PRIVATE /UNDEBUG /W4 /utf-8)
+    else()
+      target_compile_options(batch6_cmds_loot_worldgen_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME batch6_cmds_loot_worldgen COMMAND batch6_cmds_loot_worldgen_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/assets/loot26_1")
+    set_tests_properties(batch6_cmds_loot_worldgen PROPERTIES TIMEOUT 120)
   endif()
   # The clientbound command tree is encoded by the protocol library, so the
   # command tests exercise it only when the optional server is part of the build.

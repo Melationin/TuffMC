@@ -8,6 +8,8 @@
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/climate.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/scores/boss_bar.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/commands/builtin_commands.hpp"
 
 #include <algorithm>
@@ -588,6 +590,23 @@ void World::tick(bool runsNormally) {
   inWorldTick_ = true;
   TickLightGuard tickLightGuard{*this, runsNormally_};
   runsNormally_ = runsNormally;
+  if (worldBorder_ && observers_)
+    worldBorder_->setObservers(observers_.get());
+  if (scoreboard_ && observers_)
+    scoreboard_->setObservers(observers_.get());
+  if (observers_ && observers_->entityLeashObserver) {
+    WorldObservers *obs = observers_.get();
+    for (const auto &e : entities) {
+      if (e && !e->isRemoved() && !e->onLeashChanged) {
+        e->onLeashChanged = [obs](Entity &leashee, Entity *newHolder) {
+          if (obs->entityLeashObserver)
+            obs->entityLeashObserver(leashee.id, newHolder ? newHolder->id : 0);
+        };
+      }
+    }
+  }
+  if (!playerGrid_.empty())
+    hadPlayersForEmptyTime_ = true;
   if (runsNormally)
     advanceWeatherCycle();
   syncSkyAndMoonFromTime(true);
@@ -646,10 +665,65 @@ void World::tick(bool runsNormally) {
                           [this](Pos pos, const Fluid *fluid) {
                             tickFluidAt(pos, fluid);
                           });
-    if (raids_)
-      raids_->tick(*this);
-    if (dragonFight_)
-      dragonFight_->tick(*this);
+    if (raids_) {
+      if (observers_ && observers_->bossBarObserver && raids_->nextId() > 1) {
+        struct RaidBarSnap {
+          int id = 0;
+          bool active = false;
+          float progress = 0.0f;
+        };
+        std::vector<RaidBarSnap> before;
+        const int maxId = raids_->nextId();
+        for (int rid = 1; rid < maxId; ++rid) {
+          if (const Raid *r = raids_->get(rid)) {
+            before.push_back(
+                {rid, r->isActive() && !r->isStopped(), r->bossbarProgress()});
+          }
+        }
+        raids_->tick(*this);
+        auto makeRaidBar = [](int rid, float progress, bool visible) {
+          CustomBossBar bar;
+          bar.id = "raid:" + std::to_string(rid);
+          bar.uuidWords = {0x52414944, 0, 0, rid};
+          bar.name = nbt::Tag::makeCompound();
+          bar.name.put("translate",
+                       nbt::Tag::makeString("event.minecraft.raid"));
+          bar.displayText = "Raid";
+          bar.color = BossBarColor::Red;
+          bar.overlay = BossBarOverlay::Notched10;
+          bar.max = 10000;
+          bar.value = static_cast<int>(
+              std::lround(std::clamp(progress, 0.0f, 1.0f) * 10000.0f));
+          bar.visible = visible;
+          return bar;
+        };
+        const int maxAfterId = raids_->nextId();
+        for (int rid = 1; rid < maxAfterId; ++rid) {
+          const Raid *r = raids_->get(rid);
+          const bool nowActive = r && r->isActive() && !r->isStopped();
+          const float nowProg = r ? r->bossbarProgress() : 0.0f;
+          bool wasActive = false;
+          float prevProg = 0.0f;
+          for (const auto &snap : before) {
+            if (snap.id == rid) {
+              wasActive = snap.active;
+              prevProg = snap.progress;
+              break;
+            }
+          }
+          if (!wasActive && nowActive) {
+            observers_->bossBarObserver(makeRaidBar(rid, nowProg, true), 0);
+          } else if (wasActive && !nowActive) {
+            observers_->bossBarObserver(makeRaidBar(rid, nowProg, false), 1);
+          } else if (wasActive && nowActive &&
+                     std::abs(nowProg - prevProg) > 1.0e-4f) {
+            observers_->bossBarObserver(makeRaidBar(rid, nowProg, true), 2);
+          }
+        }
+      } else {
+        raids_->tick(*this);
+      }
+    }
     // ServerLevel.tick -> ServerChunkCache.tick -> ServerChunkCache.tickChunks:
     // random block/fluid ticks run after scheduled ticks and before broadcasting
     // dirty block updates.
@@ -676,87 +750,111 @@ void World::tick(bool runsNormally) {
     runEvents();
   handlingTick_ = false;
   handlingTickGuard.active = false;
-  // ServerLevel.tick: entities (filtered by !isEntityFrozen when frozen), then
-  // block entities (only when runsNormally).
-  playerGrid_.refreshAll();
-  phmap::flat_hash_set<int> withinBorderBefore;
-  if (runsNormally && worldBorder_) {
-    withinBorderBefore.reserve(entities.size());
-    for (const auto &e : entities) {
-      if (e && !e->isRemoved() && worldBorder_->isWithinBounds(e->position))
-        withinBorderBefore.insert(e->id);
-    }
+  // ServerLevel.java:400-409: track emptyTime when empty-dimension pause is enabled,
+  // players have joined, or chunk-manager ticket tracking is active.
+  const bool trackEmptyTime =
+      emptyTimePauseEnabled || hadPlayersForEmptyTime_ ||
+      (observers_ && observers_->hasActiveTickets);
+  if (trackEmptyTime) {
+    const bool hasPlayers = !playerGrid_.empty();
+    const bool hasActiveTickets =
+        observers_ && observers_->hasActiveTickets &&
+        observers_->hasActiveTickets();
+    if (hasPlayers || hasActiveTickets)
+      resetEmptyTime();
+    if (runsNormally)
+      ++emptyTime_;
   }
-  tickEntities();
-  if (runsNormally && worldBorder_) {
-    const std::vector<std::shared_ptr<Entity>> borderSnapshot = entities;
-    for (const auto &e : borderSnapshot) {
-      if (!e || e->isRemoved())
-        continue;
-      if (withinBorderBefore.contains(e->id) &&
-          !worldBorder_->isWithinBounds(e->position)) {
-        e->setPos(worldBorder_->clampVec3ToBound(e->position));
-        e->setOldPosAndRot();
-        if (entityManager_)
-          entityManager_->updateEntity(*e);
+  const bool emptyPaused = trackEmptyTime && emptyTime_ >= 300;
+  // ServerLevel.tick: dragonFight (runsNormally), entities (filtered by !isEntityFrozen when frozen),
+  // then block entities (only when runsNormally), all gated by emptyTime < 300.
+  playerGrid_.refreshAll();
+  if (!emptyPaused) {
+    if (runsNormally && dragonFight_)
+      dragonFight_->tick(*this);
+    phmap::flat_hash_set<int> withinBorderBefore;
+    if (runsNormally && worldBorder_) {
+      withinBorderBefore.reserve(entities.size());
+      for (const auto &e : entities) {
+        if (e && !e->isRemoved() && worldBorder_->isWithinBounds(e->position))
+          withinBorderBefore.insert(e->id);
       }
-      if (!e->isLiving() || !e->isAlive())
-        continue;
-      auto *living = static_cast<LivingEntity *>(e.get());
-      if (auto *sp = dynamic_cast<ServerPlayer *>(living);
-          sp && (sp->creative || sp->isSpectator())) {
-        continue;
-      }
-      if (!worldBorder_->isWithinBounds(living->boundingBox())) {
-        const double dist =
-            worldBorder_->getDistanceToBorder(living->position) +
-            worldBorder_->safeZone();
-        if (dist < 0.0) {
-          const double dpb = worldBorder_->damagePerBlock();
-          if (dpb > 0.0) {
-            const float dmg = static_cast<float>(
-                std::max(1, static_cast<int>(std::floor(-dist * dpb))));
-            living->hurtServer(*this,
-                               DamageSource::fromKind(DamageKind::OutOfBorder),
-                               dmg);
+    }
+    tickEntities();
+    if (runsNormally && worldBorder_) {
+      const std::vector<std::shared_ptr<Entity>> borderSnapshot = entities;
+      for (const auto &e : borderSnapshot) {
+        if (!e || e->isRemoved())
+          continue;
+        if (withinBorderBefore.contains(e->id) &&
+            !worldBorder_->isWithinBounds(e->position)) {
+          e->setPos(worldBorder_->clampVec3ToBound(e->position));
+          e->setOldPosAndRot();
+          if (entityManager_)
+            entityManager_->updateEntity(*e);
+        }
+        if (!e->isLiving() || !e->isAlive())
+          continue;
+        auto *living = static_cast<LivingEntity *>(e.get());
+        if (auto *sp = dynamic_cast<ServerPlayer *>(living);
+            sp && (sp->creative || sp->isSpectator())) {
+          continue;
+        }
+        if (!worldBorder_->isWithinBounds(living->boundingBox())) {
+          const double dist =
+              worldBorder_->getDistanceToBorder(living->position) +
+              worldBorder_->safeZone();
+          if (dist < 0.0) {
+            const double dpb = worldBorder_->damagePerBlock();
+            if (dpb > 0.0) {
+              const float dmg = static_cast<float>(
+                  std::max(1, static_cast<int>(std::floor(-dist * dpb))));
+              living->hurtServer(*this,
+                                 DamageSource::fromKind(DamageKind::OutOfBorder),
+                                 dmg);
+            }
           }
         }
       }
     }
+    if (runsNormally) {
+      if (traceUpdates)
+        log.push_back({"block_entities", {}, ""});
+      pistonTickBlockEntities(*this);
+      tickContainerBlockEntities(*this);
+      {
+        const auto &tickers = blockEntityTickers();
+        if (!tickers.genericBlockEntityTickers.empty() ||
+            !tickers.pendingGenericBlockEntityTickers_.empty())
+          tickGenericBlockEntities();
+      }
+      if (observers_->blockEntityTicker) {
+        struct GenericPassGuard {
+          bool &flag;
+          bool prev;
+          explicit GenericPassGuard(bool &value) : flag(value), prev(value) {
+            flag = true;
+          }
+          ~GenericPassGuard() { flag = prev; }
+        } guard{blockEntityTickers().tickingGenericBlockEntities_};
+        observers_->blockEntityTicker(*this);
+      }
+    }
   }
-  if (runsNormally) {
-    if (traceUpdates)
-      log.push_back({"block_entities", {}, ""});
-    pistonTickBlockEntities(*this);
-    tickContainerBlockEntities(*this);
-    {
-      const auto &tickers = blockEntityTickers();
-      if (!tickers.genericBlockEntityTickers.empty() ||
-          !tickers.pendingGenericBlockEntityTickers_.empty())
-        tickGenericBlockEntities();
-    }
-    if (observers_->blockEntityTicker) {
-      struct GenericPassGuard {
-        bool &flag;
-        bool prev;
-        explicit GenericPassGuard(bool &value) : flag(value), prev(value) {
-          flag = true;
-        }
-        ~GenericPassGuard() { flag = prev; }
-      } guard{blockEntityTickers().tickingGenericBlockEntities_};
-      observers_->blockEntityTicker(*this);
-    }
-    if (cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
-      const double elapsedMs =
-          std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - worldTickStart)
-              .count();
-      cleanup_->manager->advanceTick(elapsedMs);
-    }
+  if (runsNormally && cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - worldTickStart)
+            .count();
+    cleanup_->manager->advanceTick(elapsedMs);
   }
 }
 
-WorldBorder &World::worldBorder() noexcept { return *worldBorder_; }
+WorldBorder &World::worldBorder() noexcept {
+  if (worldBorder_ && observers_)
+    worldBorder_->setObservers(observers_.get());
+  return *worldBorder_;
+}
 const WorldBorder &World::worldBorder() const noexcept { return *worldBorder_; }
 DataPackState &World::dataPacks() noexcept { return *dataPacks_; }
 const DataPackState &World::dataPacks() const noexcept { return *dataPacks_; }

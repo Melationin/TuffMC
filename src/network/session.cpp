@@ -1,5 +1,6 @@
 #include "network/session_internal.hpp"
 #include "tuff/network/protocol_sync.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -307,8 +308,8 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
           throw ProtocolError("duplicate world_clock registry_data frame");
         worldClockRegistryFrame = true;
         const int count = registry.varInt();
-        if (count != 2)
-          throw ProtocolError("world_clock registry must contain two entries");
+        if (count < 2)
+          throw ProtocolError("world_clock registry must contain at least two entries");
         std::array<bool, 2> seen{};
         for (int holderId = 0; holderId < count; ++holderId) {
           const std::string entry = registry.string();
@@ -317,21 +318,28 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
             target = 0;
           else if (entry == "minecraft:the_end")
             target = 1;
-          else
-            throw ProtocolError("unsupported world_clock registry entry: " +
-                                entry);
-          if (seen[target])
-            throw ProtocolError("duplicate world_clock registry entry: " +
-                                entry);
-          seen[target] = true;
-          // The current official WorldClock.DIRECT_CODEC is an empty compound.
-          // Optional<Tag> is present and encoded as TAG_Compound followed by
-          // its immediate TAG_End. Reject richer profiles instead of silently
-          // assigning an ID for a codec this server does not implement.
-          if (!registry.bool_() || registry.u8() != 10 ||
-              registry.u8() != 0)
-            throw ProtocolError("unsupported world_clock registry payload");
-          worldClockIds[target] = holderId;
+          if (target >= 0) {
+            if (seen[target])
+              throw ProtocolError("duplicate world_clock registry entry: " +
+                                  entry);
+            seen[target] = true;
+            // The current official WorldClock.DIRECT_CODEC is an empty compound.
+            // Optional<Tag> is present and encoded as TAG_Compound followed by
+            // its immediate TAG_End. Reject richer profiles instead of silently
+            // assigning an ID for a codec this server does not implement.
+            if (!registry.bool_() || registry.u8() != 10 ||
+                registry.u8() != 0)
+              throw ProtocolError("unsupported world_clock registry payload");
+            worldClockIds[target] = holderId;
+          } else {
+            // Skip optional NBT payload on custom datapack clocks cleanly.
+            if (registry.bool_()) {
+              std::size_t consumed = 0;
+              (void)nbt::readNetworkAny(registry.data.subspan(registry.pos),
+                                        &consumed);
+              registry.pos += consumed;
+            }
+          }
         }
         if (!seen[0] || !seen[1] || !registry.empty())
           throw ProtocolError("invalid world_clock registry frame");
@@ -431,6 +439,7 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
       packet("play", "clientbound", "change_difficulty");
   playClientbound.setPlayerInventory =
       packet("play", "clientbound", "set_player_inventory");
+  playClientbound.setCamera = packet("play", "clientbound", "set_camera");
 }
 int ProtocolData::packet(std::string_view phase, std::string_view flow,
                          std::string_view name) const {
@@ -1057,8 +1066,10 @@ void Session::handle(Reader &in) {
     } else
       throw ProtocolError("unexpected login packet");
   } else if (phase_ == Phase::Configuration) {
-    if (id ==
-        data_.packet("configuration", "serverbound", "select_known_packs")) {
+    const auto isCfg = [&](std::string_view name) {
+      return id == data_.packet("configuration", "serverbound", name);
+    };
+    if (isCfg("select_known_packs")) {
       if (!awaitingKnownPacks_ || in.varInt() != 0 || !in.empty())
         throw ProtocolError("bad known packs reply");
       awaitingKnownPacks_ = false;
@@ -1076,7 +1087,7 @@ void Session::handle(Reader &in) {
       configuredBlockTagRevision_ = world_->blockTagRevision();
       send("finish_configuration");
       finishSent_ = true;
-    } else if (id == 3) {
+    } else if (isCfg("finish_configuration")) {
       if (!finishSent_ || !in.empty())
         throw ProtocolError("early configuration finish");
       phase_ = Phase::Play;
@@ -1084,11 +1095,15 @@ void Session::handle(Reader &in) {
       join();
       if (configuredBlockTagRevision_ != world_->blockTagRevision())
         sendBlockTagUpdate();
-    } else if (id == 0) {
+    } else if (isCfg("client_information")) {
       handleClientInformation(in);
-    } else if (id != 2 && id != 5)
+    } else if (!isCfg("cookie_response") && !isCfg("resource_pack") &&
+               !isCfg("accept_code_of_conduct") &&
+               !isCfg("custom_click_action") && !isCfg("keep_alive") &&
+               !isCfg("pong") && !isCfg("custom_payload")) {
       throw ProtocolError("unsupported configuration packet");
-    // Client information, brand payload and optional pong need no world state.
+    }
+    // Client information and optional configuration ack/keepalive/payload packets need no world state.
   } else if (phase_ == Phase::Play)
     play(id, in);
 }
@@ -1264,6 +1279,8 @@ void Session::resetDimensionViewState() {
   wasSleeping_ = false;
   awaitingChunkBatch_ = false;
   joinPositionPending_ = false;
+  clientIsFloating_ = false;
+  aboveGroundTickCount_ = 0;
 }
 
 void Session::join() {
@@ -1291,7 +1308,7 @@ void Session::join() {
     out.string(dim);
   out.varInt(std::max(1, options_.maxPlayers));
   out.varInt(effectiveViewDistance_);
-  out.varInt(effectiveViewDistance_);
+  out.varInt(std::clamp(options_.simulationDistance, 1, 32));
   out.bool_(world_->rules.reducedDebugInfo);
   const bool immediateRespawn = [](const auto &rules) {
     if constexpr (requires { rules.immediateRespawn; }) {
@@ -1301,7 +1318,7 @@ void Session::join() {
     }
   }(world_->rules);
   out.bool_(!immediateRespawn);
-  out.bool_(false);
+  out.bool_(world_->rules.limitedCrafting);
   writeCommonPlayerSpawnInfo(
       out, currentDimensionId_, data_.dimensionTypeId(currentDimensionTypeId_),
       options_.hashedSeed, options_.isFlat, options_.seaLevel);
@@ -1317,11 +1334,28 @@ void Session::join() {
   out.f32(0.1f);
   send("player_abilities", out);
   out = {};
+  const Pos defaultWorldSpawn{0, 64, 0};
+  const Vec3 defaultOptionSpawn = ServerOptions{}.spawn;
+  const bool usesDefaultOptionSpawn =
+      (options_.spawn - defaultOptionSpawn).lengthSqr() < 1.0e-12;
+  const Pos spawnBlock =
+      (world_->worldSpawn != defaultWorldSpawn || usesDefaultOptionSpawn)
+          ? world_->worldSpawn
+          : Pos{static_cast<int>(std::floor(position_.x)),
+                static_cast<int>(std::floor(position_.y)),
+                static_cast<int>(std::floor(position_.z))};
+  const float spawnYaw = [](const auto &w) -> float {
+    if constexpr (requires { w.spawnAngle(); }) {
+      return w.spawnAngle();
+    } else {
+      (void)w;
+      return 0.0f;
+    }
+  }(*world_);
   out.string(currentDimensionId_);
-  out.position({int(std::floor(position_.x)), int(std::floor(position_.y)),
-                int(std::floor(position_.z))});
-  out.f32(0);
-  out.f32(0);
+  out.position(spawnBlock);
+  out.f32(spawnYaw);
+  out.f32(0.0f);
   send("set_default_spawn_position", out);
   out = {};
   out.varInt(effectiveViewDistance_);
@@ -1382,32 +1416,21 @@ void Session::finishJoin() {
     lastSelfDataRevision_ = playerEntity_->entityData().revision();
   }
   syncPlayerMobEffects();
-  auto sendSyncedFrame = [this](const Bytes &framed) {
-    if (framed.empty() || closed())
-      return;
-    Reader r(framed);
-    const std::int32_t len = r.varInt();
-    if (len <= 0 || static_cast<std::size_t>(len) > r.remaining())
-      return;
-    const std::size_t bodyStart = r.pos;
-    const std::int32_t id = r.varInt();
-    const std::size_t payloadLen =
-        static_cast<std::size_t>(len) - (r.pos - bodyStart);
-    Writer payload;
-    payload.data.assign(framed.begin() + static_cast<std::ptrdiff_t>(r.pos),
-                        framed.begin() +
-                            static_cast<std::ptrdiff_t>(r.pos + payloadLen));
-    packet(id, std::move(payload));
-  };
   if (world_) {
-    sendSyncedFrame(encodeInitializeBorder(world_->worldBorder(), data_));
+    sendSyncedPacket(encodeInitializeBorder(world_->worldBorder(), data_));
     for (const Bytes &sbFrame :
          encodeFullScoreboardSync(world_->scoreboard(), data_)) {
-      sendSyncedFrame(sbFrame);
+      sendSyncedPacket(sbFrame);
     }
   }
   if (playerEntity_) {
-    sendSyncedFrame(encodeLivingAttributes(*playerEntity_, data_));
+    sendSyncedPacket(encodeLivingAttributes(*playerEntity_, data_));
+  }
+  if (progression_) {
+    for (const Bytes &frameBytes : progression_->buildInitialSyncFrames(
+             data_, world_ ? world_->rules.showAdvancementMessages : true)) {
+      sendSyncedPacket(frameBytes);
+    }
   }
   out = {};
   out.varInt(pendingTeleportId_);
@@ -1708,7 +1731,7 @@ bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
 void Session::playerInteract(Reader &in) {
   const int targetId = in.varInt();
   const int hand = in.varInt();
-  (void)readLpVector(in);
+  const Vec3 location = readLpVector(in);
   const bool secondary = in.bool_();
   if (!in.empty() || !playerEntity_ || playerEntity_->isRemoved() ||
       teleportPending_)
@@ -1720,17 +1743,41 @@ void Session::playerInteract(Reader &in) {
   const int handSlot = hand ? 40 : selectedSlot_;
   for (const auto &ptr : world_->entities) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
-      if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
+      if (!playerEntity_->isWithinEntityInteractionRange(*ptr, 3.0))
         return;
       syncHeldEquipment();
-      const ItemStack beforeMainHand =
-          playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-      const bool entityHandled =
-          (hand == 0) ? ptr->interact(*world_, *playerEntity_) : false;
-      const ItemStack &afterMainHand =
-          playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-      if (afterMainHand != beforeMainHand)
-        setSlot(selectedSlot_, afterMainHand);
+      bool entityHandled = false;
+      auto tryInteractAt = [&](auto &targetRef) -> bool {
+        if constexpr (requires {
+                        targetRef.interactAt(*world_, *playerEntity_, location,
+                                             hand == 1);
+                      }) {
+          return targetRef.interactAt(*world_, *playerEntity_, location,
+                                      hand == 1);
+        } else {
+          (void)targetRef;
+          return false;
+        }
+      };
+      if (hand == 0) {
+        const ItemStack beforeMainHand =
+            playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+        entityHandled = tryInteractAt(*ptr);
+        if (!entityHandled)
+          entityHandled = ptr->interact(*world_, *playerEntity_);
+        const ItemStack &afterMainHand =
+            playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+        if (afterMainHand != beforeMainHand)
+          setSlot(selectedSlot_, afterMainHand);
+      } else {
+        const ItemStack beforeOffHand =
+            playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
+        entityHandled = tryInteractAt(*ptr);
+        const ItemStack &afterOffHand =
+            playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
+        if (afterOffHand != beforeOffHand)
+          setSlot(40, afterOffHand);
+      }
       if (entityHandled) {
         if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
             merchant &&
@@ -1740,14 +1787,43 @@ void Session::playerInteract(Reader &in) {
           openMerchantScreen(*merchant);
         }
       } else {
+        bool livingHandled = false;
         if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
           ItemStack held = inventory_[handSlot];
           if (!held.empty()) {
             const ItemUseResult res = interactItemOnLivingEntity(
                 *world_, held, *playerEntity_, *living,
                 !playerEntity_ || playerEntity_->creative);
-            if (res.consumesAction() && held != inventory_[handSlot])
-              setSlot(handSlot, std::move(held));
+            if (res.consumesAction()) {
+              livingHandled = true;
+              if (held != inventory_[handSlot])
+                setSlot(handSlot, std::move(held));
+            }
+          }
+        }
+        if (!livingHandled && hand == 1 && !inventory_[40].empty()) {
+          const ItemStack savedMain =
+              playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+          const ItemStack offBefore = inventory_[40];
+          syncingPlayerEquipment_ = true;
+          playerEntity_->setItemSlot(EquipmentSlot::MainHand, offBefore);
+          syncingPlayerEquipment_ = false;
+          const bool offHandled = ptr->interact(*world_, *playerEntity_);
+          const ItemStack afterSwapMain =
+              playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
+          syncingPlayerEquipment_ = true;
+          playerEntity_->setItemSlot(EquipmentSlot::MainHand, savedMain);
+          syncingPlayerEquipment_ = false;
+          if (afterSwapMain != offBefore)
+            setSlot(40, afterSwapMain);
+          if (offHandled) {
+            if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
+                merchant &&
+                merchant->getTradingPlayer().get() == playerEntity_.get()) {
+              if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+                closeVehicleInventoryContainer(true);
+              openMerchantScreen(*merchant);
+            }
           }
         }
       }
@@ -1810,6 +1886,7 @@ void Session::play(int id, Reader &in) {
     }
     const std::uint8_t moveFlags = in.u8();
     const bool onGroundNow = (moveFlags & 1) != 0;
+    const bool horizontalCollisionNow = (moveFlags & 2) != 0;
     if (!in.empty() || !std::isfinite(pos.x) || !std::isfinite(pos.y) ||
         !std::isfinite(pos.z) || !std::isfinite(yaw) || !std::isfinite(pitch) ||
         std::abs(pos.x) > 29999984 || std::abs(pos.z) > 29999984 ||
@@ -1859,8 +1936,12 @@ void Session::play(int id, Reader &in) {
       }
       const Vec3 delta = pos - startPos;
       const bool isFallFlying = playerEntity_->isFallFlying();
-      if (!playerEntity_->isChangingDimension() &&
-          !playerEntity_->isSpectator()) {
+      const bool shouldCheckMovement =
+          !playerEntity_->isChangingDimension() &&
+          !playerEntity_->isSpectator() &&
+          world_->rules.playerMovementCheck &&
+          (!isFallFlying || world_->rules.elytraMovementCheck);
+      if (shouldCheckMovement) {
         const double maxSpeedSq =
             (isFallFlying || playerEntity_->creative) ? 300.0 : 100.0;
         const double movedDistSq = delta.lengthSqr();
@@ -1900,11 +1981,24 @@ void Session::play(int id, Reader &in) {
       }
     }
 
+    const Vec3 moveDelta = pos - startPos;
+    const bool standsOnSomething =
+        onGroundNow || playerEntity_->verticalCollisionBelow;
     position_ = pos;
     yaw_ = wrappedYaw;
     pitch_ = clampedPitch;
     playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
                                        onGroundNow);
+    playerEntity_->horizontalCollision = horizontalCollisionNow;
+    clientIsFloating_ =
+        moveDelta.y >= -0.03125 && !standsOnSomething &&
+        !playerEntity_->isSpectator() && !options_.allowFlight &&
+        !playerEntity_->creative && !playerEntity_->flying &&
+        !playerEntity_->hasEffect(MobEffectId::Levitation) &&
+        !playerEntity_->hasEffect(MobEffectId::SlowFalling) &&
+        !playerEntity_->isFallFlying() && !playerEntity_->isInWater(*world_) &&
+        !playerEntity_->isInLava(*world_) &&
+        !playerEntity_->onClimbable(*world_) && noBlocksAroundPlayer();
   } else if (is("set_carried_item")) {
     int slot = in.i16();
     if (slot < 0 || slot > 8 || !in.empty())
@@ -1986,120 +2080,12 @@ void Session::play(int id, Reader &in) {
     for (const auto &ptr : world_->entities) {
       if (ptr && ptr->id == targetId && ptr->isAlive() &&
           ptr.get() != playerEntity_.get()) {
-        if ((ptr->position - playerEntity_->position).lengthSqr() > 36.0)
+        if (!playerEntity_->isWithinEntityInteractionRange(*ptr, 3.0))
           return;
         if (ptr->isSpectator())
           return;
-        ItemStack weapon = inventory_[selectedSlot_];
-        auto source = DamageSource::fromKind(
-            DamageKind::PlayerAttack, playerEntity_.get(),
-            playerEntity_.get());
-        source.isCreativePlayer = playerEntity_->creative;
-
-        float rawDamage = static_cast<float>(
-            playerEntity_->attributeValue(AttributeId::AttackDamage));
-        if (weapon.item())
-          rawDamage += weapon.item()->attackDamageBonus();
-        const float attackStrengthScale =
-            playerEntity_->getAttackStrengthScale(0.5f);
-        const float magicBoost =
-            attackStrengthScale *
-            (EnchantmentHelper::modifyDamage(weapon, *ptr, source, rawDamage) -
-             rawDamage);
-        const float baseScaleFactor =
-            0.2f + attackStrengthScale * attackStrengthScale * 0.8f;
-        float baseDamage = rawDamage * baseScaleFactor;
-        playerEntity_->resetAttackStrengthTicker();
-
-        if (baseDamage <= 0.0f && magicBoost <= 0.0f)
-          return;
-
-        const bool fullStrengthAttack = attackStrengthScale > 0.9f;
-        const bool knockbackAttack =
-            playerEntity_->isSprinting() && fullStrengthAttack;
-        const bool criticalAttack =
-            fullStrengthAttack && playerEntity_->fallDistance > 0.0 &&
-            !playerEntity_->onGround && !playerEntity_->onClimbable(*world_) &&
-            !playerEntity_->isInWater(*world_) &&
-            !playerEntity_->hasEffect(MobEffectId::Blindness) &&
-            !playerEntity_->isPassenger() && ptr->isLiving() &&
-            !playerEntity_->isSprinting();
-        if (criticalAttack)
-          baseDamage *= 1.5f;
-
-        float totalDamage = baseDamage + magicBoost;
-        if (playerEntity_->fallDistance > 0.0 && !playerEntity_->onGround) {
-          totalDamage = EnchantmentHelper::modifyFallBasedDamage(
-              weapon, *ptr, source, playerEntity_->fallDistance, totalDamage);
-        }
-        const bool sweepAttack =
-            fullStrengthAttack && !criticalAttack && !knockbackAttack &&
-            playerEntity_->onGround && weapon.item() &&
-            weapon.item()->behavior() == ItemBehaviorKind::Sword;
-
-        const bool wasHurt = ptr->hurtServer(*world_, source, totalDamage);
-        if (wasHurt) {
-          const double radYaw =
-              static_cast<double>(playerEntity_->yaw) *
-              (std::numbers::pi / 180.0);
-          const double sinYaw = std::sin(radYaw);
-          const double cosYaw = -std::cos(radYaw);
-          const float kb =
-              EnchantmentHelper::modifyKnockback(weapon, 0.0f) * 0.5f +
-              (knockbackAttack ? 0.5f : 0.0f);
-          if (kb > 0.0f) {
-            if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
-              living->knockback(*world_, static_cast<double>(kb), sinYaw,
-                                cosYaw);
-            } else {
-              ptr->push(-sinYaw * static_cast<double>(kb), 0.1,
-                        -cosYaw * static_cast<double>(kb));
-            }
-            playerEntity_->setSprinting(false);
-          }
-
-          if (sweepAttack) {
-            const float sweepDamage =
-                (1.0f + EnchantmentHelper::getSweepingDamageRatio(weapon) *
-                            baseDamage) *
-                attackStrengthScale;
-            const auto nearby = world_->entitiesIn(
-                ptr->boundingBox().inflate(1.0, 0.25, 1.0));
-            for (Entity *other : nearby) {
-              if (!other || other == playerEntity_.get() ||
-                  other == ptr.get() || !other->isLiving() ||
-                  !other->isAlive() || other->isSpectator() ||
-                  other->isPassengerOfSameVehicle(*playerEntity_) ||
-                  (other->position - playerEntity_->position).lengthSqr() >=
-                      9.0) {
-                continue;
-              }
-              if (other->hurtServer(*world_, source, sweepDamage)) {
-                auto *livingOther = static_cast<LivingEntity *>(other);
-                livingOther->knockback(*world_, 0.4, sinYaw, cosYaw);
-                EnchantmentHelper::doPostAttackEffects(*world_, *livingOther,
-                                                       source);
-              }
-            }
-          }
-
-          if (criticalAttack) {
-            if (world_->observers().entityAnimateObserver)
-              world_->observers().entityAnimateObserver(ptr->id, 4);
-            else
-              sendAnimate(ptr->id, 4);
-          }
-          playerEntity_->foodData.addExhaustion(0.1f);
-        }
-        if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
-            !playerEntity_->creative) {
-          const bool broken = weapon.hurtAndBreak(
-              weapon.item()->weaponDamagePerAttack(), false, &world_->random);
-          setSlot(selectedSlot_, std::move(weapon));
-          if (broken)
-            playerEntity_->broadcastBreakEvent(*world_,
-                                               EquipmentSlot::MainHand);
-        }
+        syncHeldEquipment();
+        (void)playerEntity_->attack(*world_, *ptr);
         return;
       }
     }
@@ -2163,6 +2149,10 @@ void Session::play(int id, Reader &in) {
     handleSetBeaconPacket(in);
   } else if (is("set_command_block")) {
     handleSetCommandBlockPacket(in);
+  } else if (is("set_command_minecart")) {
+    handleSetCommandMinecartPacket(in);
+  } else if (is("teleport_to_entity")) {
+    handleTeleportToEntityPacket(in);
   } else if (is("set_structure_block")) {
     handleSetStructureBlockPacket(in);
   } else if (is("set_jigsaw_block")) {
@@ -2195,6 +2185,29 @@ void Session::play(int id, Reader &in) {
       throw ProtocolError("invalid client command");
     if (action == 0)
       performRespawn();
+    else if (action == 1 && progression_)
+      sendSyncedPacket(progression_->buildStatsResponseFrame(data_));
+  } else if (is("recipe_book_change_settings")) {
+    if (progression_) {
+      for (const Bytes &frameBytes :
+           progression_->handleRecipeBookChangeSettings(data_, in)) {
+        sendSyncedPacket(frameBytes);
+      }
+    }
+  } else if (is("recipe_book_seen_recipe")) {
+    if (progression_)
+      progression_->handleRecipeBookSeenRecipe(in);
+  } else if (is("seen_advancements")) {
+    if (progression_)
+      progression_->handleSeenAdvancements(in);
+  } else if (is("place_recipe")) {
+    if (progression_ && playerEntity_ && world_) {
+      for (const Bytes &frameBytes : progression_->handlePlaceRecipe(
+               data_, in, *playerEntity_, *world_,
+               world_->rules.limitedCrafting)) {
+        sendSyncedPacket(frameBytes);
+      }
+    }
   } else if (is("change_game_mode")) {
     const int mode = in.varInt();
     if (!in.empty())
@@ -2846,6 +2859,8 @@ void Session::sendTitle(const TitleBroadcast &title) {
   }
 }
 void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
+  clientIsFloating_ = false;
+  aboveGroundTickCount_ = 0;
   position_ = pos;
   yaw_ = yaw;
   pitch_ = pitch;
@@ -3769,6 +3784,10 @@ void Session::setGameMode(int mode) {
     else if (mode == 3)
       playerEntity_->flying = true;
   }
+  if (mode == 1 || mode == 3) {
+    clientIsFloating_ = false;
+    aboveGroundTickCount_ = 0;
+  }
   if (phase_ != Phase::Play)
     return;
   Writer event;
@@ -4043,6 +4062,13 @@ void Session::tick() {
     }
     if (connectionTicks_ % 20 == 0)
       sendSetTime();
+    if (progression_ && playerEntity_ && world_) {
+      progression_->onTick(*playerEntity_);
+      for (const Bytes &frameBytes : progression_->flushDirtyFrames(
+               data_, world_->rules.showAdvancementMessages)) {
+        sendSyncedPacket(frameBytes);
+      }
+    }
     if (activeUse_) {
       const bool validSlot = (activeUse_->handSlot == selectedSlot_ ||
                               activeUse_->handSlot == 40);
@@ -4198,6 +4224,35 @@ void Session::tick() {
         sendSetHealth();
       }
       syncSelfEntityData();
+      if (const auto dirtyAttrs =
+              encodeDirtyLivingAttributes(*playerEntity_, data_)) {
+        sendSyncedPacket(*dirtyAttrs);
+      }
+      if (clientIsFloating_ && !playerEntity_->isSleeping() &&
+          !playerEntity_->isPassenger() && playerEntity_->isAlive() &&
+          !playerEntity_->isSpectator() && !playerEntity_->creative &&
+          !options_.allowFlight && !playerEntity_->flying &&
+          !playerEntity_->isFallFlying() &&
+          !playerEntity_->hasEffect(MobEffectId::Levitation) &&
+          !playerEntity_->hasEffect(MobEffectId::SlowFalling)) {
+        const double gravity =
+            playerEntity_->attributeValue(AttributeId::Gravity);
+        const int maxFlyingTicks =
+            (gravity < 1.0e-5)
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(
+                      std::ceil(80.0 * std::max(0.08 / gravity, 1.0)));
+        if (++aboveGroundTickCount_ > maxFlyingTicks) {
+          disconnect("Kicked for flying (or related)");
+          return;
+        }
+      } else {
+        clientIsFloating_ = false;
+        aboveGroundTickCount_ = 0;
+      }
+    } else {
+      clientIsFloating_ = false;
+      aboveGroundTickCount_ = 0;
     }
     if (hasDelayedDestroy_) {
       if (!world_->isLoaded(delayedDestroyPos_)) {
@@ -4276,4 +4331,89 @@ void Session::tick() {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
+
+bool Session::noBlocksAroundPlayer() const {
+  if (!world_ || !playerEntity_)
+    return false;
+  Aabb box = playerEntity_->boundingBox().inflate(0.0625);
+  box.minY -= 0.55;
+  const int minX = static_cast<int>(std::floor(box.minX));
+  const int minY = static_cast<int>(std::floor(box.minY));
+  const int minZ = static_cast<int>(std::floor(box.minZ));
+  const int maxX = static_cast<int>(std::floor(box.maxX));
+  const int maxY = static_cast<int>(std::floor(box.maxY));
+  const int maxZ = static_cast<int>(std::floor(box.maxZ));
+  for (int x = minX; x <= maxX; ++x) {
+    for (int z = minZ; z <= maxZ; ++z) {
+      for (int y = minY; y <= maxY; ++y) {
+        const Pos p{x, y, z};
+        if (!world_->isLoaded(p) || !world_->getBlock(p).isAir())
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+void Session::handleTeleportToEntityPacket(Reader &in) {
+  const auto rawUuid = in.raw(16);
+  if (!in.empty())
+    throw ProtocolError("invalid teleport_to_entity");
+  if (!world_ || !playerEntity_ || playerEntity_->isRemoved() ||
+      !playerEntity_->isSpectator() || teleportPending_) {
+    return;
+  }
+  Uuid targetUuid{};
+  std::copy(rawUuid.begin(), rawUuid.end(), targetUuid.begin());
+  for (const auto &ptr : world_->entities) {
+    if (!ptr || ptr->isRemoved() || ptr.get() == playerEntity_.get())
+      continue;
+    if (uuidFromWords(ptr->uuid) == targetUuid) {
+      teleportPlayer(ptr->position, ptr->yaw, ptr->pitch);
+      return;
+    }
+  }
+  for (Session *peer : collectPeerSessions()) {
+    if (peer && peer != this && peer->uuid() == targetUuid &&
+        peer->playerEntity() && !peer->playerEntity()->isRemoved()) {
+      const auto &pe = *peer->playerEntity();
+      teleportPlayer(pe.position, pe.yaw, pe.pitch);
+      return;
+    }
+  }
+}
+
+void Session::handleSetCommandMinecartPacket(Reader &in) {
+  const int entityId = in.varInt();
+  const std::string command = in.string(32767 * 3);
+  const bool trackOutput = in.bool_();
+  if (!in.empty())
+    throw ProtocolError("invalid set_command_minecart");
+  if (!canUseGameMasterBlocks()) {
+    sendCommandMessage(command::Message{"advMode.notAllowed", {}});
+    return;
+  }
+  if (!world_)
+    return;
+  for (const auto &ptr : world_->entities) {
+    if (!ptr || ptr->id != entityId || ptr->isRemoved())
+      continue;
+    if (auto *cart = dynamic_cast<MinecartCommandBlock *>(ptr.get())) {
+      cart->command = command;
+      cart->successCount = 0;
+      cart->trackOutput = trackOutput;
+      if (!trackOutput)
+        cart->lastOutput.reset();
+      cart->syncDataFields();
+      if (!command.empty()) {
+        const char *key = world_->rules.commandBlocksWork
+                              ? "advMode.setCommand.success"
+                              : "advMode.setCommand.disabled";
+        sendCommandMessage(command::Message{key, {command}});
+      }
+    }
+    return;
+  }
+}
+
 } // namespace tuff::net

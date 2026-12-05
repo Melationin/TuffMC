@@ -23,6 +23,7 @@ struct LoadedPlayerData {
   int gameMode = 0;
   std::optional<int> previousGameMode;
   bool respawnForced = false;
+  std::optional<nbt::Tag> recipeBook;
   nbt::RootTag rawDocument;
 };
 
@@ -51,7 +52,8 @@ public:
       const ServerPlayer &player,
       std::string_view dimensionId = "minecraft:overworld",
       bool respawnForced = false,
-      const nbt::RootTag *existingDocument = nullptr);
+      const nbt::RootTag *existingDocument = nullptr,
+      const nbt::Tag *recipeBookTag = nullptr);
 
   /// 将 NBT 根文档恢复到 `player`（含位置、速度、朝向、模式、生命/饥饿/经验、背包/末影箱、效果、重生点等）。
   static LoadedPlayerData decodePlayer(ServerPlayer &player,
@@ -61,11 +63,13 @@ public:
   void save(const ServerPlayer &player,
             std::string_view dimensionId = "minecraft:overworld",
             bool respawnForced = false,
-            const nbt::RootTag *existingDocument = nullptr) const;
+            const nbt::RootTag *existingDocument = nullptr,
+            const nbt::Tag *recipeBookTag = nullptr) const;
   void save(std::string_view dashedUuid, const ServerPlayer &player,
             std::string_view dimensionId = "minecraft:overworld",
             bool respawnForced = false,
-            const nbt::RootTag *existingDocument = nullptr) const;
+            const nbt::RootTag *existingDocument = nullptr,
+            const nbt::Tag *recipeBookTag = nullptr) const;
 
   /// 从 `<worldDir>/playerdata/<uuid>.dat`（损坏时回退 `.dat_old`）加载玩家档案并填充 `player`。
   /// 档案不存在时返回 `std::nullopt`（不修改 `player`）。

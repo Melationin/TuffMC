@@ -8,6 +8,7 @@
 
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/entity/entity_data.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/number_provider.hpp"
 
@@ -202,6 +203,12 @@ struct LootConditionNode {
     DamageSourceProperties,
     LocationCheck,
     AllOf,
+    EnvironmentAttributeCheck,
+    WeatherCheck,
+    TimeCheck,
+    ValueCheck,
+    EntityScores,
+    EnchantmentActiveCheck,
     Unknown,
   };
 
@@ -239,10 +246,34 @@ struct LootConditionNode {
   int offsetZ = 0;
   std::optional<LocationPredicateIR> locationPredicate;
 
+  // EnvironmentAttributeCheck
+  std::string attributeId;
+  nbt::Tag attributeValue;
+
+  // WeatherCheck
+  std::optional<bool> raining;
+  std::optional<bool> thundering;
+
+  // TimeCheck
+  std::string clockId = "minecraft:overworld";
+  std::optional<std::int64_t> timePeriod;
+  IntRange timeRange;
+
+  // ValueCheck
+  NumberProvider checkValue = NumberProvider::constant(0.0f);
+  IntRange valueRange;
+
+  // EntityScores
+  std::vector<std::pair<std::string, IntRange>> entityScores;
+
+  // EnchantmentActiveCheck
+  bool enchantmentActive = true;
+
   std::string rawJson;
 };
 
 /// 战利品修饰函数节点（LT-1 基础 5 种 + LT-2 高频 8 种；LT-5 长尾 6 种保持显式 `// TODO(LT-5)`）。
+struct LootEntry;
 struct LootFunctionNode {
   enum class Kind : std::uint8_t {
     // LT-1 implemented:
@@ -267,6 +298,15 @@ struct LootFunctionNode {
     SetOminousBottleAmplifier,
     SetInstrument,
     SetComponents,
+    SetItem,
+    CopyName,
+    SetLore,
+    SetAttributes,
+    SetContents,
+    SetLootTable,
+    SetFireworks,
+    FillPlayerHead,
+    SetCustomData,
     Unknown,
   };
 
@@ -291,6 +331,24 @@ struct LootFunctionNode {
     NumberProvider duration;
   };
   enum class NameTarget : std::uint8_t { CustomName = 0, ItemName = 1 };
+  enum class ListOpMode : std::uint8_t {
+    Append = 0,
+    ReplaceAll = 1,
+    Insert = 2,
+    ReplaceSection = 3,
+  };
+  struct ListOpSpec {
+    ListOpMode mode = ListOpMode::Append;
+    int offset = 0;
+    std::optional<int> size;
+  };
+  struct AttributeModSpec {
+    std::string id;
+    std::string attribute;
+    std::string operation;
+    NumberProvider amount;
+    std::vector<std::string> slots;
+  };
 
   Kind kind = Kind::Unknown;
   std::string type;
@@ -351,10 +409,38 @@ struct LootFunctionNode {
   std::vector<std::pair<std::string, nbt::Tag>> componentsToSet;
   std::vector<std::string> componentsToRemove;
 
+  // SetLore
+  std::vector<std::string> loreLines;
+  ListOpSpec loreOp;
+
+  // SetAttributes
+  std::vector<AttributeModSpec> attributeModifiers;
+  bool replaceAttributes = true;
+
+  // SetContents
+  std::string contentsComponent = "minecraft:container";
+  std::shared_ptr<std::vector<LootEntry>> contentEntries;
+
+  // SetLootTable
+  std::int64_t lootTableSeed = 0;
+
+  // SetFireworks
+  std::optional<int> flightDuration;
+  std::vector<FireworkExplosionData> fireworkExplosions;
+  bool hasFireworkExplosions = false;
+  ListOpSpec fireworksOp;
+
+  // FillPlayerHead
+  LootEntityTarget entityTarget = LootEntityTarget::This;
+
+  // SetCustomData
+  nbt::Tag customDataTag;
+
   // Preserved raw JSON
   std::string rawJson;
 };
 
+struct LootEntry;
 struct LootTable;
 
 /// 战利品池条目（覆盖 26.1 全部 6 种条目类型）。
@@ -366,6 +452,8 @@ struct LootEntry {
     Empty = 3,
     Tag = 4,
     Dynamic = 5,
+    Group = 6,
+    Sequence = 7,
   };
 
   Type type = Type::Empty;
@@ -475,5 +563,12 @@ std::optional<Pos> findNearestMapStructure(World &world,
 ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPos,
                                    std::uint8_t zoom,
                                    std::string_view decorationTypeId);
+
+/// 计算 26.1 `EnvironmentAttributes` 数值与条件匹配（供 `environment_attribute` 提供器与条件共用）。
+std::optional<float> evaluateEnvironmentAttributeFloat(
+    const World &world, std::optional<Pos> pos, std::string_view attributeId);
+bool testEnvironmentAttributeValue(const World &world, std::optional<Pos> pos,
+                                   std::string_view attributeId,
+                                   const nbt::Tag &expected);
 
 } // namespace tuff

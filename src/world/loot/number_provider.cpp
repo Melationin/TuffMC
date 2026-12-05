@@ -157,6 +157,13 @@ NumberProvider NumberProvider::sum(std::vector<NumberProvider> summands) {
   return p;
 }
 
+NumberProvider NumberProvider::environmentAttribute(std::string attributeId) {
+  NumberProvider p;
+  p.kind_ = Kind::EnvironmentAttribute;
+  p.stringA_ = normalizeStorageId(attributeId);
+  return p;
+}
+
 NumberProvider NumberProvider::unsupported(std::string typeId,
                                            std::string rawJson) {
   NumberProvider p;
@@ -198,8 +205,20 @@ float NumberProvider::getFloat(LootContext &context) const {
       total += child.getFloat(context);
     return total;
   }
+  case Kind::EnvironmentAttribute: {
+    const World *world = context.world();
+    if (!world)
+      return 0.0f;
+    std::optional<Pos> pos;
+    if (context.params().origin) {
+      const Vec3 &o = *context.params().origin;
+      pos = Pos{static_cast<int>(std::floor(o.x)),
+                static_cast<int>(std::floor(o.y)),
+                static_cast<int>(std::floor(o.z))};
+    }
+    return evaluateEnvironmentAttributeFloat(*world, pos, stringA_).value_or(0.0f);
+  }
   case Kind::Unsupported:
-    // TODO(LT-2/LT-5): support environment_attribute number provider.
     return 0.0f;
   }
   return 0.0f;
@@ -237,8 +256,9 @@ int NumberProvider::getInt(LootContext &context) const {
   }
   case Kind::Sum:
     return static_cast<int>(std::floor(getFloat(context)));
+  case Kind::EnvironmentAttribute:
+    return javaMathRound(getFloat(context));
   case Kind::Unsupported:
-    // TODO(LT-2/LT-5): support environment_attribute number provider.
     return 0;
   }
   return 0;

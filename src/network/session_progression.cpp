@@ -1,0 +1,1837 @@
+#include "tuff/network/session_progression.hpp"
+
+#include "picojson.h"
+#include "tuff/core/tag_registry.hpp"
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <set>
+#include <sstream>
+
+namespace tuff::net {
+namespace {
+
+std::string normalizeId(std::string_view raw) {
+  if (raw.empty())
+    return {};
+  if (raw.find(':') != std::string_view::npos)
+    return std::string(raw);
+  std::string out;
+  out.reserve(10 + raw.size());
+  out.append("minecraft:");
+  out.append(raw);
+  return out;
+}
+
+std::string sanitizeUuidFilename(std::string_view uuid) {
+  std::string out;
+  out.reserve(uuid.size());
+  for (char c : uuid) {
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+        (c >= 'A' && c <= 'F') || c == '-') {
+      out.push_back(static_cast<char>(
+          (c >= 'A' && c <= 'F') ? (c - 'A' + 'a') : c));
+    }
+  }
+  return out;
+}
+
+std::string trimAscii(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() &&
+         std::isspace(static_cast<unsigned char>(sv[start]))) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(sv[end - 1]))) {
+    --end;
+  }
+  return std::string(sv.substr(start, end - start));
+}
+
+bool parseIngredientSpec(const picojson::value &v, RecipeIngredient &outIng,
+                         SlotDisplay &outDisplay,
+                         RecipeIngredientWire &outWire) {
+  outIng = RecipeIngredient{};
+  outDisplay = SlotDisplay::empty();
+  outWire = RecipeIngredientWire{};
+
+  if (v.is<std::string>()) {
+    const std::string &s = v.get<std::string>();
+    if (s.empty())
+      return false;
+    if (s.front() == '#') {
+      const std::string tagId = normalizeId(s.substr(1));
+      outIng.tagIds.push_back(tagId);
+      outDisplay = SlotDisplay::itemTag(tagId);
+      outWire.tag = tagId;
+    } else {
+      const std::string itemId = normalizeId(s);
+      outIng.itemIds.push_back(itemId);
+      outDisplay = SlotDisplay::item(itemId);
+      outWire.items.push_back(itemId);
+    }
+    return true;
+  }
+
+  if (v.is<picojson::array>()) {
+    std::vector<SlotDisplay> children;
+    for (const auto &el : v.get<picojson::array>()) {
+      if (el.is<std::string>()) {
+        const std::string itemId = normalizeId(el.get<std::string>());
+        if (!itemId.empty()) {
+          outIng.itemIds.push_back(itemId);
+          outWire.items.push_back(itemId);
+          children.push_back(SlotDisplay::item(itemId));
+        }
+      } else if (el.is<picojson::object>()) {
+        const auto &obj = el.get<picojson::object>();
+        if (auto it = obj.find("item");
+            it != obj.end() && it->second.is<std::string>()) {
+          const std::string itemId = normalizeId(it->second.get<std::string>());
+          outIng.itemIds.push_back(itemId);
+          outWire.items.push_back(itemId);
+          children.push_back(SlotDisplay::item(itemId));
+        } else if (auto tit = obj.find("tag");
+                   tit != obj.end() && tit->second.is<std::string>()) {
+          const std::string tagId = normalizeId(tit->second.get<std::string>());
+          outIng.tagIds.push_back(tagId);
+          children.push_back(SlotDisplay::itemTag(tagId));
+        }
+      }
+    }
+    if (children.empty())
+      return false;
+    if (children.size() == 1) {
+      outDisplay = std::move(children.front());
+      if (outWire.items.empty() && !outIng.tagIds.empty())
+        outWire.tag = outIng.tagIds.front();
+    } else {
+      outDisplay = SlotDisplay::composite(std::move(children));
+    }
+    return true;
+  }
+
+  if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    if (auto it = obj.find("item");
+        it != obj.end() && it->second.is<std::string>()) {
+      const std::string itemId = normalizeId(it->second.get<std::string>());
+      outIng.itemIds.push_back(itemId);
+      outDisplay = SlotDisplay::item(itemId);
+      outWire.items.push_back(itemId);
+      return true;
+    }
+    if (auto it = obj.find("tag");
+        it != obj.end() && it->second.is<std::string>()) {
+      const std::string tagId = normalizeId(it->second.get<std::string>());
+      outIng.tagIds.push_back(tagId);
+      outDisplay = SlotDisplay::itemTag(tagId);
+      outWire.tag = tagId;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parseResultDisplay(const picojson::value &v, SlotDisplay &outDisplay,
+                        ItemStack &outStack) {
+  outDisplay = SlotDisplay::empty();
+  outStack = ItemStack{};
+  if (v.is<std::string>()) {
+    const std::string itemId = normalizeId(v.get<std::string>());
+    if (itemByName(itemId) != nullptr) {
+      outStack = itemStack(itemId, 1);
+      outDisplay = SlotDisplay::stack(outStack);
+    } else {
+      outDisplay = SlotDisplay::item(itemId);
+    }
+    return true;
+  }
+  if (!v.is<picojson::object>())
+    return false;
+  const auto &obj = v.get<picojson::object>();
+  auto idIt = obj.find("id");
+  if (idIt == obj.end() || !idIt->second.is<std::string>())
+    return false;
+  const std::string itemId = normalizeId(idIt->second.get<std::string>());
+  int count = 1;
+  if (auto cntIt = obj.find("count");
+      cntIt != obj.end() && cntIt->second.is<double>()) {
+    count = std::max(1, static_cast<int>(cntIt->second.get<double>()));
+  }
+  if (itemByName(itemId) != nullptr) {
+    outStack = itemStack(itemId, count);
+    outDisplay = SlotDisplay::stack(outStack);
+  } else {
+    outDisplay = SlotDisplay::item(itemId);
+  }
+  return true;
+}
+
+RecipeBookCategoryId categoryFromStrings(std::string_view recipeType,
+                                         std::string_view category) {
+  if (recipeType == "minecraft:smelting") {
+    if (category == "food")
+      return RecipeBookCategoryId::FurnaceFood;
+    if (category == "blocks")
+      return RecipeBookCategoryId::FurnaceBlocks;
+    return RecipeBookCategoryId::FurnaceMisc;
+  }
+  if (recipeType == "minecraft:blasting") {
+    if (category == "blocks")
+      return RecipeBookCategoryId::BlastFurnaceBlocks;
+    return RecipeBookCategoryId::BlastFurnaceMisc;
+  }
+  if (recipeType == "minecraft:smoking")
+    return RecipeBookCategoryId::SmokerFood;
+  if (recipeType == "minecraft:campfire_cooking")
+    return RecipeBookCategoryId::Campfire;
+  if (recipeType == "minecraft:stonecutting")
+    return RecipeBookCategoryId::Stonecutter;
+  if (recipeType == "minecraft:smithing_transform" ||
+      recipeType == "minecraft:smithing_trim") {
+    return RecipeBookCategoryId::Smithing;
+  }
+  if (category == "building")
+    return RecipeBookCategoryId::CraftingBuildingBlocks;
+  if (category == "redstone")
+    return RecipeBookCategoryId::CraftingRedstone;
+  if (category == "equipment")
+    return RecipeBookCategoryId::CraftingEquipment;
+  return RecipeBookCategoryId::CraftingMisc;
+}
+
+bool ingredientMatchesWithTags(const RecipeIngredient &ing,
+                               const ItemStack &stack,
+                               const WorldTagBundle &tags) {
+  if (stack.empty())
+    return false;
+  const std::string id = normalizeId(stack.id());
+  for (const auto &item : ing.itemIds) {
+    if (item == id)
+      return true;
+  }
+  for (const auto &tag : ing.tagIds) {
+    if (const auto res = tags.items.containsByName(tag, id);
+        res.has_value() && *res) {
+      return true;
+    }
+    if (const auto res = itemHasTag(stack.id(), tag);
+        res.has_value() && *res) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool returnStackToInventory(std::array<ItemStack, 41> &inv, ItemStack stack) {
+  if (stack.empty())
+    return true;
+  const int maxStack = stack.maxStackSize();
+  for (int i = 0; i < 36 && !stack.empty(); ++i) {
+    if (!inv[static_cast<std::size_t>(i)].empty() &&
+        inv[static_cast<std::size_t>(i)].isSameItemSameComponents(stack) &&
+        inv[static_cast<std::size_t>(i)].count < maxStack) {
+      const int add = std::min(
+          stack.count, maxStack - inv[static_cast<std::size_t>(i)].count);
+      inv[static_cast<std::size_t>(i)].count += add;
+      stack.count -= add;
+    }
+  }
+  for (int i = 0; i < 36 && !stack.empty(); ++i) {
+    if (inv[static_cast<std::size_t>(i)].empty()) {
+      const int put = std::min(stack.count, maxStack);
+      inv[static_cast<std::size_t>(i)] = stack;
+      inv[static_cast<std::size_t>(i)].count = put;
+      stack.count -= put;
+    }
+  }
+  return stack.empty();
+}
+
+std::filesystem::path resolveRecipeDirectoryWithFallback() {
+  std::filesystem::path primary = discoverDefaultRecipeDirectory();
+  std::error_code ec;
+  if (std::filesystem::is_directory(primary, ec))
+    return primary;
+  const std::filesystem::path fallback(
+      "/home/zhddsj/cpp/redstone-cpp/assets/recipe26_1");
+  if (std::filesystem::is_directory(fallback, ec))
+    return fallback;
+  return primary;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// RecipeDisplayCatalog
+// ---------------------------------------------------------------------------
+
+void RecipeDisplayCatalog::clear() {
+  entries_.clear();
+  byId_.clear();
+  byDisplayId_.clear();
+}
+
+bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
+                                          std::string_view jsonText,
+                                          std::string *outError) {
+  picojson::value root;
+  std::string err;
+  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
+  if (!err.empty() || !root.is<picojson::object>()) {
+    if (outError)
+      *outError = err.empty() ? "recipe JSON must be an object" : err;
+    return false;
+  }
+  const auto &obj = root.get<picojson::object>();
+  const auto typeIt = obj.find("type");
+  if (typeIt == obj.end() || !typeIt->second.is<std::string>()) {
+    if (outError)
+      *outError = "missing recipe type";
+    return false;
+  }
+  const std::string type = normalizeId(typeIt->second.get<std::string>());
+  std::string category;
+  if (auto catIt = obj.find("category");
+      catIt != obj.end() && catIt->second.is<std::string>()) {
+    category = catIt->second.get<std::string>();
+  }
+
+  RecipeDisplayCatalogEntry entry;
+  entry.recipeId = normalizeId(recipeId);
+  entry.displayEntry.category = categoryFromStrings(type, category);
+  if (auto grpIt = obj.find("group");
+      grpIt != obj.end() && grpIt->second.is<std::string>()) {
+    entry.groupName = grpIt->second.get<std::string>();
+  }
+  if (auto notifIt = obj.find("show_notification");
+      notifIt != obj.end() && notifIt->second.is<bool>()) {
+    entry.showNotification = notifIt->second.get<bool>();
+  }
+
+  std::vector<RecipeIngredientWire> requirements;
+  auto &disp = entry.displayEntry.display;
+
+  if (type == "minecraft:crafting_shaped") {
+    const auto patIt = obj.find("pattern");
+    const auto keyIt = obj.find("key");
+    const auto resIt = obj.find("result");
+    if (patIt == obj.end() || !patIt->second.is<picojson::array>() ||
+        keyIt == obj.end() || !keyIt->second.is<picojson::object>() ||
+        resIt == obj.end()) {
+      if (outError)
+        *outError = "invalid crafting_shaped recipe";
+      return false;
+    }
+    const auto &patArr = patIt->second.get<picojson::array>();
+    const auto &keyObj = keyIt->second.get<picojson::object>();
+    if (patArr.empty() || patArr.size() > 3) {
+      if (outError)
+        *outError = "invalid shaped pattern height";
+      return false;
+    }
+    int width = 0;
+    std::vector<std::string> rows;
+    for (const auto &rowVal : patArr) {
+      if (!rowVal.is<std::string>())
+        return false;
+      rows.push_back(rowVal.get<std::string>());
+      width = std::max(width, static_cast<int>(rows.back().size()));
+    }
+    const int height = static_cast<int>(rows.size());
+    if (width <= 0 || width > 3)
+      return false;
+
+    entry.isCrafting = true;
+    entry.isShaped = true;
+    entry.shapedWidth = width;
+    entry.shapedHeight = height;
+    entry.shapedSlots.resize(static_cast<std::size_t>(width * height));
+
+    disp.kind = RecipeDisplayKind::CraftingShaped;
+    disp.width = width;
+    disp.height = height;
+    disp.ingredients.resize(static_cast<std::size_t>(width * height),
+                            SlotDisplay::empty());
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+
+    for (int y = 0; y < height; ++y) {
+      const std::string &row = rows[static_cast<std::size_t>(y)];
+      for (int x = 0; x < width; ++x) {
+        const char ch =
+            (x < static_cast<int>(row.size())) ? row[static_cast<std::size_t>(x)]
+                                               : ' ';
+        const std::size_t idx = static_cast<std::size_t>(y * width + x);
+        if (ch == ' ')
+          continue;
+        const auto kIt = keyObj.find(std::string(1, ch));
+        if (kIt == keyObj.end())
+          return false;
+        RecipeIngredient ing;
+        SlotDisplay sdisp;
+        RecipeIngredientWire wire;
+        if (!parseIngredientSpec(kIt->second, ing, sdisp, wire))
+          return false;
+        entry.shapedSlots[idx] = std::move(ing);
+        disp.ingredients[idx] = std::move(sdisp);
+        requirements.push_back(std::move(wire));
+      }
+    }
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:crafting_shapeless") {
+    const auto ingIt = obj.find("ingredients");
+    const auto resIt = obj.find("result");
+    if (ingIt == obj.end() || !ingIt->second.is<picojson::array>() ||
+        resIt == obj.end()) {
+      return false;
+    }
+    entry.isCrafting = true;
+    entry.isShaped = false;
+    disp.kind = RecipeDisplayKind::CraftingShapeless;
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+
+    for (const auto &el : ingIt->second.get<picojson::array>()) {
+      RecipeIngredient ing;
+      SlotDisplay sdisp;
+      RecipeIngredientWire wire;
+      if (!parseIngredientSpec(el, ing, sdisp, wire))
+        return false;
+      entry.shapelessIngredients.push_back(std::move(ing));
+      disp.ingredients.push_back(std::move(sdisp));
+      requirements.push_back(std::move(wire));
+    }
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:crafting_transmute") {
+    const auto inIt = obj.find("input");
+    const auto matIt = obj.find("material");
+    const auto resIt = obj.find("result");
+    if (inIt == obj.end() || matIt == obj.end() || resIt == obj.end())
+      return false;
+    entry.isCrafting = true;
+    entry.isShaped = false;
+    disp.kind = RecipeDisplayKind::CraftingShapeless;
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+    for (const auto *src : {&inIt->second, &matIt->second}) {
+      RecipeIngredient ing;
+      SlotDisplay sdisp;
+      RecipeIngredientWire wire;
+      if (!parseIngredientSpec(*src, ing, sdisp, wire))
+        return false;
+      entry.shapelessIngredients.push_back(std::move(ing));
+      disp.ingredients.push_back(std::move(sdisp));
+      requirements.push_back(std::move(wire));
+    }
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:crafting_imbue") {
+    const auto srcIt = obj.find("source");
+    const auto matIt = obj.find("material");
+    const auto resIt = obj.find("result");
+    if (srcIt == obj.end() || matIt == obj.end() || resIt == obj.end())
+      return false;
+    RecipeIngredient srcIng, matIng;
+    SlotDisplay srcDisp, matDisp;
+    RecipeIngredientWire srcWire, matWire;
+    if (!parseIngredientSpec(srcIt->second, srcIng, srcDisp, srcWire) ||
+        !parseIngredientSpec(matIt->second, matIng, matDisp, matWire)) {
+      return false;
+    }
+    entry.isCrafting = true;
+    entry.isShaped = true;
+    entry.shapedWidth = 3;
+    entry.shapedHeight = 3;
+    entry.shapedSlots.resize(9);
+    disp.kind = RecipeDisplayKind::CraftingShaped;
+    disp.width = 3;
+    disp.height = 3;
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+    for (int i = 0; i < 9; ++i) {
+      if (i == 4) {
+        entry.shapedSlots[i] = srcIng;
+        disp.ingredients.push_back(srcDisp);
+        requirements.push_back(srcWire);
+      } else {
+        entry.shapedSlots[i] = matIng;
+        disp.ingredients.push_back(matDisp);
+        requirements.push_back(matWire);
+      }
+    }
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:smelting" || type == "minecraft:blasting" ||
+             type == "minecraft:smoking" ||
+             type == "minecraft:campfire_cooking") {
+    const auto ingIt = obj.find("ingredient");
+    const auto resIt = obj.find("result");
+    if (ingIt == obj.end() || resIt == obj.end())
+      return false;
+    RecipeIngredient ing;
+    RecipeIngredientWire wire;
+    if (!parseIngredientSpec(ingIt->second, ing, disp.input, wire))
+      return false;
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+    disp.kind = RecipeDisplayKind::Furnace;
+    disp.fuel = SlotDisplay::anyFuel();
+    if (type == "minecraft:blasting") {
+      disp.craftingStation = SlotDisplay::item("minecraft:blast_furnace");
+      disp.duration = 100;
+    } else if (type == "minecraft:smoking") {
+      disp.craftingStation = SlotDisplay::item("minecraft:smoker");
+      disp.duration = 100;
+    } else if (type == "minecraft:campfire_cooking") {
+      disp.craftingStation = SlotDisplay::item("minecraft:campfire");
+      disp.duration = 600;
+    } else {
+      disp.craftingStation = SlotDisplay::item("minecraft:furnace");
+      disp.duration = 200;
+    }
+    if (auto timeIt = obj.find("cookingtime");
+        timeIt != obj.end() && timeIt->second.is<double>()) {
+      disp.duration =
+          std::max(1, static_cast<int>(timeIt->second.get<double>()));
+    }
+    if (auto expIt = obj.find("experience");
+        expIt != obj.end() && expIt->second.is<double>()) {
+      disp.experience = static_cast<float>(expIt->second.get<double>());
+    }
+    requirements.push_back(std::move(wire));
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:stonecutting") {
+    const auto ingIt = obj.find("ingredient");
+    const auto resIt = obj.find("result");
+    if (ingIt == obj.end() || resIt == obj.end())
+      return false;
+    RecipeIngredient ing;
+    RecipeIngredientWire wire;
+    if (!parseIngredientSpec(ingIt->second, ing, disp.input, wire))
+      return false;
+    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+      return false;
+    disp.kind = RecipeDisplayKind::Stonecutter;
+    disp.craftingStation = SlotDisplay::item("minecraft:stonecutter");
+    requirements.push_back(std::move(wire));
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:smithing_transform" ||
+             type == "minecraft:smithing_trim") {
+    const auto baseIt = obj.find("base");
+    if (baseIt == obj.end())
+      return false;
+    RecipeIngredient baseIng;
+    RecipeIngredientWire baseWire;
+    if (!parseIngredientSpec(baseIt->second, baseIng, disp.baseSlot, baseWire))
+      return false;
+    requirements.push_back(std::move(baseWire));
+
+    if (auto tmplIt = obj.find("template"); tmplIt != obj.end()) {
+      RecipeIngredient tmplIng;
+      RecipeIngredientWire tmplWire;
+      if (parseIngredientSpec(tmplIt->second, tmplIng, disp.templateSlot,
+                              tmplWire)) {
+        requirements.push_back(std::move(tmplWire));
+      }
+    }
+    if (auto addIt = obj.find("addition"); addIt != obj.end()) {
+      RecipeIngredient addIng;
+      RecipeIngredientWire addWire;
+      if (parseIngredientSpec(addIt->second, addIng, disp.additionSlot,
+                              addWire)) {
+        requirements.push_back(std::move(addWire));
+      }
+    }
+    if (auto resIt = obj.find("result"); resIt != obj.end()) {
+      (void)parseResultDisplay(resIt->second, disp.result, entry.resultStack);
+    } else {
+      disp.result = disp.baseSlot;
+    }
+    disp.kind = RecipeDisplayKind::Smithing;
+    disp.craftingStation = SlotDisplay::item("minecraft:smithing_table");
+    entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else {
+    // crafting_special_* / crafting_dye / crafting_decorated_pot
+    entry.isSpecial = true;
+    disp.kind = RecipeDisplayKind::CraftingShapeless;
+    disp.result = SlotDisplay::empty();
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+  }
+
+  addCustomEntry(std::move(entry));
+  return true;
+}
+
+void RecipeDisplayCatalog::addCustomEntry(RecipeDisplayCatalogEntry entry) {
+  entry.recipeId = normalizeId(entry.recipeId);
+  if (entry.recipeId.empty())
+    return;
+  if (auto it = byId_.find(entry.recipeId); it != byId_.end()) {
+    entries_[it->second] = std::move(entry);
+  } else {
+    byId_.emplace(entry.recipeId, entries_.size());
+    entries_.push_back(std::move(entry));
+  }
+}
+
+void RecipeDisplayCatalog::finalize() {
+  std::sort(entries_.begin(), entries_.end(),
+            [](const RecipeDisplayCatalogEntry &a,
+               const RecipeDisplayCatalogEntry &b) {
+              return a.recipeId < b.recipeId;
+            });
+  byId_.clear();
+  byDisplayId_.clear();
+  byDisplayId_.resize(entries_.size());
+
+  phmap::flat_hash_map<std::string, std::int32_t> groupIds;
+  std::int32_t nextGroupId = 0;
+
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    auto &e = entries_[i];
+    e.displayEntry.id = static_cast<std::int32_t>(i);
+    if (!e.groupName.empty()) {
+      auto [git, inserted] = groupIds.emplace(e.groupName, nextGroupId);
+      if (inserted)
+        ++nextGroupId;
+      e.displayEntry.group = git->second;
+    } else {
+      e.displayEntry.group.reset();
+    }
+    byId_[e.recipeId] = i;
+    byDisplayId_[i] = i;
+  }
+}
+
+bool RecipeDisplayCatalog::loadDirectory(const std::filesystem::path &dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec))
+    return false;
+  std::vector<std::filesystem::path> files;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(dir, ec)) {
+    if (ec)
+      break;
+    if (entry.is_regular_file() && entry.path().extension() == ".json")
+      files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  bool allOk = true;
+  for (const auto &path : files) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+      allOk = false;
+      continue;
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    auto rel = std::filesystem::relative(path, dir, ec);
+    if (ec) {
+      allOk = false;
+      continue;
+    }
+    rel.replace_extension();
+    const std::string id = "minecraft:" + rel.generic_string();
+    std::string err;
+    if (!loadSingleJson(id, content, &err))
+      allOk = false;
+  }
+  finalize();
+  return allOk;
+}
+
+bool RecipeDisplayCatalog::loadDatapackDirectory(
+    const std::filesystem::path &packRoot) {
+  std::error_code statEc;
+  std::filesystem::path dataDir = packRoot;
+  if (std::filesystem::is_directory(packRoot / "data", statEc))
+    dataDir = packRoot / "data";
+  if (!std::filesystem::is_directory(dataDir, statEc))
+    return true;
+
+  bool allOk = true;
+  std::error_code dirEc;
+  for (const auto &nsEntry :
+       std::filesystem::directory_iterator(dataDir, dirEc)) {
+    if (dirEc)
+      break;
+    if (!nsEntry.is_directory())
+      continue;
+    const std::string ns = nsEntry.path().filename().string();
+    for (std::string_view folder : {"recipe", "recipes"}) {
+      const auto recDir = nsEntry.path() / folder;
+      if (!std::filesystem::is_directory(recDir, statEc))
+        continue;
+      std::error_code recEc;
+      for (const auto &fileEntry :
+           std::filesystem::recursive_directory_iterator(recDir, recEc)) {
+        if (recEc)
+          break;
+        if (!fileEntry.is_regular_file() ||
+            fileEntry.path().extension() != ".json") {
+          continue;
+        }
+        std::error_code relEc;
+        auto rel = std::filesystem::relative(fileEntry.path(), recDir, relEc);
+        if (relEc)
+          continue;
+        rel.replace_extension();
+        const std::string id = ns + ":" + rel.generic_string();
+        std::ifstream ifs(fileEntry.path(), std::ios::binary);
+        if (!ifs) {
+          allOk = false;
+          continue;
+        }
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+        std::string err;
+        if (!loadSingleJson(id, content, &err))
+          allOk = false;
+      }
+    }
+  }
+  finalize();
+  return allOk;
+}
+
+const RecipeDisplayCatalogEntry *
+RecipeDisplayCatalog::findById(std::string_view recipeId) const {
+  const std::string norm = normalizeId(recipeId);
+  const auto it = byId_.find(norm);
+  if (it == byId_.end())
+    return nullptr;
+  return &entries_[it->second];
+}
+
+const RecipeDisplayCatalogEntry *
+RecipeDisplayCatalog::findByDisplayId(std::int32_t displayId) const {
+  if (displayId < 0 ||
+      static_cast<std::size_t>(displayId) >= byDisplayId_.size()) {
+    return nullptr;
+  }
+  return &entries_[byDisplayId_[static_cast<std::size_t>(displayId)]];
+}
+
+std::vector<std::string> RecipeDisplayCatalog::allUnlockableRecipeIds() const {
+  std::vector<std::string> out;
+  out.reserve(entries_.size());
+  for (const auto &e : entries_) {
+    if (!e.isSpecial)
+      out.push_back(e.recipeId);
+  }
+  return out;
+}
+
+const RecipeDisplayCatalog &RecipeDisplayCatalog::defaultCatalog() {
+  static const RecipeDisplayCatalog *instance = []() {
+    auto *cat = new RecipeDisplayCatalog();
+    (void)cat->loadDirectory(resolveRecipeDirectoryWithFallback());
+    return cat;
+  }();
+  return *instance;
+}
+
+// ---------------------------------------------------------------------------
+// SessionProgression
+// ---------------------------------------------------------------------------
+
+SessionProgression::SessionProgression()
+    : recipeCatalog_(&RecipeDisplayCatalog::defaultCatalog()) {
+  bindCallbacks();
+}
+
+SessionProgression::SessionProgression(const AdvancementRegistry &registry,
+                                       const RecipeDisplayCatalog *recipes)
+    : advancementRegistry_(&registry),
+      recipeCatalog_(recipes ? recipes
+                             : &RecipeDisplayCatalog::defaultCatalog()) {
+  bindCallbacks();
+}
+
+SessionProgression::SessionProgression(const AdvancementRegistry *registry,
+                                       const RecipeDisplayCatalog *recipes)
+    : advancementRegistry_(registry),
+      recipeCatalog_(recipes ? recipes
+                             : &RecipeDisplayCatalog::defaultCatalog()) {
+  bindCallbacks();
+}
+
+void SessionProgression::bindCallbacks() {
+  advancements_.setRewardCallback(
+      [this](const tuff::adv::AdvancementDefinition &def) {
+        if (def.rewards.experience > 0)
+          pendingRewardXp_ += def.rewards.experience;
+        if (!def.rewards.recipes.empty()) {
+          const auto added = recipeBook_.addRecipes(def.rewards.recipes, true);
+          for (const auto &rid : added)
+            pendingAddedRecipes_.push_back(rid);
+        }
+        if (!def.rewards.loot.empty()) {
+          for (const auto &lt : def.rewards.loot)
+            pendingRewardLoot_.push_back(lt);
+        }
+        if (def.rewards.function && !def.rewards.function->empty())
+          pendingRewardFunctions_.push_back(*def.rewards.function);
+      });
+  advancements_.setAnnounceCallback(
+      [this](const tuff::adv::AdvancementDefinition &def) {
+        pendingAnnouncements_.push_back(def);
+      });
+}
+
+void SessionProgression::resetForSession() {
+  advancements_.reset();
+  stats_.clear();
+  recipeBook_.clear();
+  selectedAdvancementTab_.reset();
+  tabDirty_ = false;
+  pendingAddedRecipes_.clear();
+  pendingRemovedDisplayIds_.clear();
+  pendingRewardXp_ = 0;
+  pendingRewardFunctions_.clear();
+  pendingRewardLoot_.clear();
+  pendingAnnouncements_.clear();
+  lastPlacedGrid_.fill(ItemStack{});
+  lastPlacedOutput_ = ItemStack{};
+  lastPlacedGridWidth_ = 0;
+  lastPlacedGridHeight_ = 0;
+  tickCounter_ = 0;
+  bindCallbacks();
+}
+
+void SessionProgression::loadForPlayer(const std::filesystem::path &worldDir,
+                                       std::string_view uuidStr,
+                                       const nbt::Tag *playerDataRoot) {
+  resetForSession();
+  const std::string cleanUuid = sanitizeUuidFilename(uuidStr);
+
+  if (!worldDir.empty() && !cleanUuid.empty()) {
+    if (advancementRegistry_ != nullptr) {
+      const auto advPath =
+          PlayerAdvancements::advancementFilePath(worldDir, cleanUuid);
+      (void)advancements_.loadFromFile(advPath, *advancementRegistry_);
+      advancements_.markAllDirty(*advancementRegistry_);
+    }
+    const auto statsPath =
+        ServerStatsCounter::statsFilePath(worldDir, cleanUuid);
+    (void)stats_.loadFromFile(statsPath);
+  }
+
+  const auto &catalog = recipeCatalog();
+  const ServerRecipeBook::RecipeValidator validator =
+      catalog.empty() ? ServerRecipeBook::RecipeValidator{}
+                      : ServerRecipeBook::RecipeValidator{
+                            [&catalog](std::string_view id) {
+                              return catalog.findById(id) != nullptr;
+                            }};
+
+  if (playerDataRoot && playerDataRoot->isCompound()) {
+    if (const nbt::Tag *rb =
+            playerDataRoot->get(ServerRecipeBook::kPlayerDataTag);
+        rb && rb->isCompound()) {
+      recipeBook_.loadNbt(*rb, validator);
+    } else if (playerDataRoot->get("recipes") != nullptr ||
+               playerDataRoot->get("isGuiOpen") != nullptr) {
+      recipeBook_.loadNbt(*playerDataRoot, validator);
+    }
+  }
+
+  // Re-bind callbacks after loadFromFile (loadJson does not clear callbacks,
+  // but re-binding ensures deterministic state without triggering rewards on load).
+  pendingAddedRecipes_.clear();
+  pendingRemovedDisplayIds_.clear();
+  pendingRewardXp_ = 0;
+  pendingRewardFunctions_.clear();
+  pendingRewardLoot_.clear();
+  pendingAnnouncements_.clear();
+  bindCallbacks();
+}
+
+void SessionProgression::saveForPlayer(const std::filesystem::path &worldDir,
+                                       std::string_view uuidStr) const {
+  if (worldDir.empty())
+    return;
+  const std::string cleanUuid = sanitizeUuidFilename(uuidStr);
+  if (cleanUuid.empty())
+    return;
+  advancements_.saveToFile(
+      PlayerAdvancements::advancementFilePath(worldDir, cleanUuid));
+  stats_.saveToFile(
+      ServerStatsCounter::statsFilePath(worldDir, cleanUuid));
+}
+
+nbt::Tag SessionProgression::saveRecipeBookNbt() const {
+  return recipeBook_.saveNbt();
+}
+
+std::vector<Bytes>
+SessionProgression::buildInitialSyncFrames(const ProtocolData &protocol,
+                                           bool showAdvancements) {
+  std::vector<Bytes> frames;
+
+  if (advancementRegistry_ != nullptr) {
+    advancements_.markAllDirty(*advancementRegistry_);
+    const AdvancementSyncUpdate update =
+        advancements_.consumeDirtyUpdate(*advancementRegistry_);
+    frames.push_back(encodeUpdateAdvancements(protocol, update,
+                                              *advancementRegistry_,
+                                              showAdvancements));
+  }
+
+  frames.push_back(encodeRecipeBookSettings(protocol, recipeBook_));
+
+  const auto &catalog = recipeCatalog();
+  std::vector<RecipeDisplayEntry> knownEntries;
+  knownEntries.reserve(recipeBook_.knownRecipes().size());
+  for (const auto &recipeId : recipeBook_.knownRecipes()) {
+    if (const auto *catEntry = catalog.findById(recipeId)) {
+      if (catEntry->isSpecial)
+        continue;
+      RecipeDisplayEntry wireEntry = catEntry->displayEntry;
+      wireEntry.notification = false;
+      wireEntry.highlight = recipeBook_.isHighlighted(recipeId);
+      knownEntries.push_back(std::move(wireEntry));
+    }
+  }
+  frames.push_back(encodeRecipeBookAdd(protocol, knownEntries, /*replace=*/true));
+  pendingAddedRecipes_.clear();
+  pendingRemovedDisplayIds_.clear();
+  return frames;
+}
+
+std::vector<Bytes>
+SessionProgression::flushDirtyFrames(const ProtocolData &protocol,
+                                     bool showAdvancements) {
+  std::vector<Bytes> frames;
+
+  if (advancementRegistry_ != nullptr) {
+    const AdvancementSyncUpdate update =
+        advancements_.consumeDirtyUpdate(*advancementRegistry_);
+    if (!update.empty()) {
+      frames.push_back(encodeUpdateAdvancements(protocol, update,
+                                                *advancementRegistry_,
+                                                showAdvancements));
+    }
+  }
+
+  if (tabDirty_) {
+    frames.push_back(
+        encodeSelectAdvancementsTab(protocol, selectedAdvancementTab_));
+    tabDirty_ = false;
+  }
+
+  if (!pendingAddedRecipes_.empty()) {
+    const auto &catalog = recipeCatalog();
+    std::vector<RecipeDisplayEntry> entries;
+    for (const auto &rid : pendingAddedRecipes_) {
+      if (const auto *catEntry = catalog.findById(rid)) {
+        if (catEntry->isSpecial)
+          continue;
+        RecipeDisplayEntry wireEntry = catEntry->displayEntry;
+        wireEntry.notification = catEntry->showNotification;
+        wireEntry.highlight = recipeBook_.isHighlighted(rid);
+        entries.push_back(std::move(wireEntry));
+      }
+    }
+    pendingAddedRecipes_.clear();
+    if (!entries.empty())
+      frames.push_back(encodeRecipeBookAdd(protocol, entries, /*replace=*/false));
+  }
+
+  if (!pendingRemovedDisplayIds_.empty()) {
+    frames.push_back(
+        encodeRecipeBookRemove(protocol, pendingRemovedDisplayIds_));
+    pendingRemovedDisplayIds_.clear();
+  }
+
+  return frames;
+}
+
+Bytes SessionProgression::buildStatsResponseFrame(
+    const ProtocolData &protocol) {
+  const auto all = stats_.allStats();
+  std::vector<StatEntry> encodable;
+  encodable.reserve(all.size());
+  for (const auto &entry : all) {
+    if (canEncodeStatEntry(protocol, entry))
+      encodable.push_back(entry);
+  }
+  stats_.clearDirty();
+  return encodeAwardStats(protocol, encodable);
+}
+
+std::vector<Bytes>
+SessionProgression::handleRecipeBookChangeSettings(const ProtocolData &protocol,
+                                                   Reader &in) {
+  (void)protocol;
+  const RecipeBookChangeSettingsPacket pkt = decodeRecipeBookChangeSettings(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in recipe_book_change_settings");
+  recipeBook_.setBookSetting(pkt.bookType, pkt.open, pkt.filtering);
+  return {};
+}
+
+void SessionProgression::handleRecipeBookSeenRecipe(Reader &in) {
+  const RecipeBookSeenRecipePacket pkt = decodeRecipeBookSeenRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in recipe_book_seen_recipe");
+  if (const auto *catEntry = recipeCatalog().findByDisplayId(pkt.displayId)) {
+    (void)recipeBook_.removeHighlight(catEntry->recipeId);
+  }
+}
+
+void SessionProgression::handleSeenAdvancements(Reader &in) {
+  const SeenAdvancementsPacket pkt = decodeSeenAdvancements(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in seen_advancements");
+  if (pkt.action == SeenAdvancementsAction::OpenedTab && pkt.tab) {
+    const std::string tabId = normalizeId(*pkt.tab);
+    const tuff::adv::AdvancementDefinition *def =
+        advancementRegistry_ ? advancementRegistry_->get(tabId) : nullptr;
+    std::optional<std::string> nextTab;
+    if (def != nullptr && def->isRoot() && def->display.has_value())
+      nextTab = def->id;
+    else if (advancementRegistry_ == nullptr)
+      nextTab = tabId;
+    if (nextTab != selectedAdvancementTab_) {
+      selectedAdvancementTab_ = std::move(nextTab);
+      tabDirty_ = true;
+    }
+  }
+}
+
+std::vector<Bytes>
+SessionProgression::handlePlaceRecipe(const ProtocolData &protocol, Reader &in,
+                                        ServerPlayer &player, World &world,
+                                        bool limitedCrafting) {
+  const std::size_t savedPos = in.pos;
+  const PlaceRecipePacket peekPkt = decodePlaceRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in place_recipe");
+  in.pos = savedPos;
+
+  const int gw = (peekPkt.containerId == 0) ? 2 : 3;
+  const int gh = (peekPkt.containerId == 0) ? 2 : 3;
+  const std::size_t gridLen = static_cast<std::size_t>(gw * gh);
+  lastPlacedGridWidth_ = gw;
+  lastPlacedGridHeight_ = gh;
+  return handlePlaceRecipe(protocol, in, player, world, limitedCrafting, gw, gh,
+                           std::span<ItemStack>(lastPlacedGrid_.data(), gridLen),
+                           1);
+}
+
+std::vector<Bytes> SessionProgression::handlePlaceRecipe(
+    const ProtocolData &protocol, Reader &in, ServerPlayer &player,
+    World &world, bool limitedCrafting, int gridWidth, int gridHeight,
+    std::span<ItemStack> craftingGrid, std::int32_t stateId) {
+  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in place_recipe");
+  if (player.isSpectator())
+    return {};
+
+  const auto *catEntry = recipeCatalog().findByDisplayId(pkt.recipeDisplayId);
+  if (!catEntry || catEntry->isSpecial)
+    return {};
+
+  if (limitedCrafting && !recipeBook_.contains(catEntry->recipeId))
+    return {};
+
+  if (!catEntry->isCrafting || gridWidth <= 0 || gridHeight <= 0 ||
+      craftingGrid.size() < static_cast<std::size_t>(gridWidth * gridHeight)) {
+    return {encodePlaceGhostRecipe(protocol, pkt.containerId,
+                                   catEntry->displayEntry.display)};
+  }
+
+  // Build slot placement plan (gridIdx -> ingredient).
+  struct GridPlacementSlot {
+    int gridIdx = 0;
+    const RecipeIngredient *ingredient = nullptr;
+  };
+  std::vector<GridPlacementSlot> plan;
+  if (catEntry->isShaped) {
+    if (catEntry->shapedWidth > gridWidth ||
+        catEntry->shapedHeight > gridHeight) {
+      return {encodePlaceGhostRecipe(protocol, pkt.containerId,
+                                     catEntry->displayEntry.display)};
+    }
+    for (int y = 0; y < catEntry->shapedHeight; ++y) {
+      for (int x = 0; x < catEntry->shapedWidth; ++x) {
+        const auto &optIng = catEntry->shapedSlots[static_cast<std::size_t>(
+            y * catEntry->shapedWidth + x)];
+        if (optIng.has_value()) {
+          plan.push_back(GridPlacementSlot{y * gridWidth + x, &*optIng});
+        }
+      }
+    }
+  } else {
+    if (catEntry->shapelessIngredients.size() >
+        static_cast<std::size_t>(gridWidth * gridHeight)) {
+      return {encodePlaceGhostRecipe(protocol, pkt.containerId,
+                                     catEntry->displayEntry.display)};
+    }
+    for (std::size_t i = 0; i < catEntry->shapelessIngredients.size(); ++i) {
+      plan.push_back(GridPlacementSlot{static_cast<int>(i),
+                                       &catEntry->shapelessIngredients[i]});
+    }
+  }
+  if (plan.empty())
+    return {};
+
+  const WorldTagBundle &tags = world.tagBundle();
+
+  // Stage 1: return current craftingGrid items into working copy of inventory[0..35].
+  std::array<ItemStack, 41> workingInv = player.inventory;
+  for (std::size_t i = 0; i < static_cast<std::size_t>(gridWidth * gridHeight);
+       ++i) {
+    if (!craftingGrid[i].empty()) {
+      if (!returnStackToInventory(workingInv, craftingGrid[i])) {
+        // Not enough space in inventory to clear grid.
+        return {};
+      }
+    }
+  }
+
+  // Check if grid currently matched this recipe (when !useMaxItems, vanilla increments by 1).
+  int existingMinCount = 0;
+  if (!pkt.useMaxItems) {
+    bool allMatched = true;
+    int minExisting = std::numeric_limits<int>::max();
+    for (const auto &ps : plan) {
+      const ItemStack &cur = craftingGrid[static_cast<std::size_t>(ps.gridIdx)];
+      if (cur.empty() || !ingredientMatchesWithTags(*ps.ingredient, cur, tags)) {
+        allMatched = false;
+        break;
+      }
+      minExisting = std::min(minExisting, cur.count);
+    }
+    if (allMatched && minExisting != std::numeric_limits<int>::max())
+      existingMinCount = minExisting;
+  }
+
+  // Stage 2: greedily allocate 1 craft first (or existingMinCount + 1 if repeating).
+  std::vector<ItemStack> placedGrid(
+      static_cast<std::size_t>(gridWidth * gridHeight));
+  auto tryConsumeOneRound = [&](std::array<ItemStack, 41> &invCopy,
+                                std::vector<ItemStack> &gridCopy) -> bool {
+    std::array<ItemStack, 41> rollbackInv = invCopy;
+    std::vector<ItemStack> rollbackGrid = gridCopy;
+    for (const auto &ps : plan) {
+      ItemStack &dst = gridCopy[static_cast<std::size_t>(ps.gridIdx)];
+      const int maxDst = dst.empty() ? 64 : dst.maxStackSize();
+      if (!dst.empty() && dst.count >= maxDst) {
+        invCopy = std::move(rollbackInv);
+        gridCopy = std::move(rollbackGrid);
+        return false;
+      }
+      int matchedSlot = -1;
+      for (int s = 0; s < 36; ++s) {
+        const ItemStack &cand = invCopy[static_cast<std::size_t>(s)];
+        if (cand.empty())
+          continue;
+        if (!ingredientMatchesWithTags(*ps.ingredient, cand, tags))
+          continue;
+        if (!dst.empty() && !dst.isSameItemSameComponents(cand))
+          continue;
+        matchedSlot = s;
+        break;
+      }
+      if (matchedSlot < 0) {
+        invCopy = std::move(rollbackInv);
+        gridCopy = std::move(rollbackGrid);
+        return false;
+      }
+      ItemStack &src = invCopy[static_cast<std::size_t>(matchedSlot)];
+      if (dst.empty()) {
+        dst = src;
+        dst.count = 1;
+      } else {
+        ++dst.count;
+      }
+      --src.count;
+      if (src.count <= 0)
+        src = ItemStack{};
+    }
+    return true;
+  };
+
+  if (!tryConsumeOneRound(workingInv, placedGrid)) {
+    return {encodePlaceGhostRecipe(protocol, pkt.containerId,
+                                   catEntry->displayEntry.display)};
+  }
+
+  const int targetRounds =
+      pkt.useMaxItems ? 64 : std::max(1, existingMinCount + 1);
+  for (int r = 1; r < targetRounds; ++r) {
+    if (!tryConsumeOneRound(workingInv, placedGrid))
+      break;
+  }
+
+  // Commit workingInv and placedGrid to authoritative ServerPlayer & grid.
+  for (int s = 0; s < 36; ++s)
+    player.setInventoryItem(s, workingInv[static_cast<std::size_t>(s)]);
+  for (std::size_t i = 0; i < placedGrid.size(); ++i)
+    craftingGrid[i] = placedGrid[i];
+
+  auto match = defaultRecipeRegistry().matchCrafting(
+      gridWidth, gridHeight,
+      std::span<const ItemStack>(placedGrid.data(), placedGrid.size()));
+  lastPlacedOutput_ = match ? match->result : catEntry->resultStack;
+
+  // Build container_set_content frame matching protocol 775 slot layout.
+  std::vector<ItemStack> wireSlots;
+  if (pkt.containerId == 0 && gridWidth == 2 && gridHeight == 2) {
+    wireSlots.reserve(46);
+    wireSlots.push_back(lastPlacedOutput_);
+    for (std::size_t i = 0; i < 4; ++i)
+      wireSlots.push_back(craftingGrid[i]);
+    for (int i = 5; i <= 8; ++i)
+      wireSlots.push_back(player.inventory[static_cast<std::size_t>(39 - (i - 5))]);
+    for (int i = 9; i <= 35; ++i)
+      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+    for (int i = 0; i <= 8; ++i)
+      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+    wireSlots.push_back(player.inventory[40]);
+  } else {
+    wireSlots.reserve(10 + 36);
+    wireSlots.push_back(lastPlacedOutput_);
+    for (std::size_t i = 0; i < 9; ++i) {
+      wireSlots.push_back(i < craftingGrid.size() ? craftingGrid[i]
+                                                  : ItemStack{});
+    }
+    for (int i = 9; i <= 35; ++i)
+      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+    for (int i = 0; i <= 8; ++i)
+      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+  }
+  return {encodeContainerSetContent(protocol, pkt.containerId, stateId,
+                                    wireSlots, ItemStack{})};
+}
+
+// ---------------------------------------------------------------------------
+// Action Hooks
+// ---------------------------------------------------------------------------
+
+void SessionProgression::onBlockMined(std::string_view blockId,
+                                      const WorldTagBundle *tags) {
+  (void)tags;
+  if (!blockId.empty())
+    stats_.increment(StatCategory::Mined, blockId, 1);
+}
+
+void SessionProgression::onBlockMined(const Block &block,
+                                      const WorldTagBundle *tags) {
+  onBlockMined(block.name(), tags);
+}
+
+void SessionProgression::onItemCrafted(std::string_view itemId, int count,
+                                       const ServerPlayer *player,
+                                       const WorldTagBundle *tags) {
+  const int n = std::max(1, count);
+  if (!itemId.empty())
+    stats_.increment(StatCategory::Crafted, itemId, n);
+  if (advancementRegistry_ == nullptr)
+    return;
+  if (player != nullptr) {
+    onInventoryChanged(*player, tags);
+  } else if (!itemId.empty() && itemByName(normalizeId(itemId)) != nullptr) {
+    TriggerContext ctx;
+    ctx.inventoryItems.push_back(itemStack(normalizeId(itemId), n));
+    ctx.occupiedSlots = 1;
+    ctx.emptySlots = 40;
+    CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
+                                              advancements_, ctx, tags);
+  }
+}
+
+void SessionProgression::onItemCrafted(const Item &item, int count,
+                                       const ServerPlayer *player,
+                                       const WorldTagBundle *tags) {
+  onItemCrafted(item.name(), count, player, tags);
+}
+
+void SessionProgression::onItemUsed(std::string_view itemId, int count,
+                                    const WorldTagBundle *tags) {
+  (void)tags;
+  if (!itemId.empty())
+    stats_.increment(StatCategory::Used, itemId, std::max(1, count));
+}
+
+void SessionProgression::onItemUsed(const Item &item, int count,
+                                    const WorldTagBundle *tags) {
+  onItemUsed(item.name(), count, tags);
+}
+
+void SessionProgression::onEntityKilled(
+    std::string_view entityTypeId, const std::vector<std::string> &damageTags,
+    std::string_view directEntity, std::string_view sourceEntity,
+    const WorldTagBundle *tags) {
+  if (!entityTypeId.empty()) {
+    const std::string norm = normalizeId(entityTypeId);
+    stats_.increment(StatCategory::Killed, norm, 1);
+    if (norm == "minecraft:player")
+      stats_.increment(StatCategory::Custom, "minecraft:player_kills", 1);
+    else
+      stats_.increment(StatCategory::Custom, "minecraft:mob_kills", 1);
+  }
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.entityType = normalizeId(entityTypeId);
+  ctx.damageTags = damageTags;
+  ctx.directDamageEntityType = normalizeId(directEntity);
+  ctx.sourceDamageEntityType = normalizeId(sourceEntity);
+  CriteriaTriggerEngine::onPlayerKilledEntity(*advancementRegistry_,
+                                              advancements_, ctx, tags);
+}
+
+void SessionProgression::onPlayerKilledBy(std::string_view entityTypeId,
+                                          const WorldTagBundle *tags) {
+  stats_.increment(StatCategory::Custom, "minecraft:deaths", 1);
+  if (!entityTypeId.empty())
+    stats_.increment(StatCategory::KilledBy, entityTypeId, 1);
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.entityType = normalizeId(entityTypeId);
+  CriteriaTriggerEngine::onEntityKilledPlayer(*advancementRegistry_,
+                                              advancements_, ctx, tags);
+}
+
+void SessionProgression::onInventoryChanged(const ServerPlayer &player,
+                                            const WorldTagBundle *tags) {
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  for (const auto &st : player.inventory) {
+    if (st.empty()) {
+      ++ctx.emptySlots;
+    } else {
+      ++ctx.occupiedSlots;
+      if (st.count >= st.maxStackSize())
+        ++ctx.fullSlots;
+      ctx.inventoryItems.push_back(st);
+    }
+  }
+  CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
+                                            advancements_, ctx, tags);
+}
+
+void SessionProgression::onDimensionChanged(std::string_view from,
+                                            std::string_view to,
+                                            const WorldTagBundle *tags) {
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.fromDimension = normalizeId(from);
+  ctx.toDimension = normalizeId(to);
+  ctx.dimension = ctx.toDimension;
+  CriteriaTriggerEngine::onChangedDimension(*advancementRegistry_,
+                                            advancements_, ctx, tags);
+}
+
+void SessionProgression::onConsumeItem(const ItemStack &stack,
+                                       const WorldTagBundle *tags) {
+  if (!stack.empty())
+    stats_.increment(StatCategory::Used, stack.id(), 1);
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.item = stack;
+  CriteriaTriggerEngine::onConsumeItem(*advancementRegistry_, advancements_, ctx,
+                                       tags);
+}
+
+void SessionProgression::onBlockPlaced(std::string_view blockId,
+                                       const WorldTagBundle *tags) {
+  if (!blockId.empty())
+    stats_.increment(StatCategory::Used, blockId, 1);
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.blockId = normalizeId(blockId);
+  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements_, ctx,
+                                       tags);
+}
+
+void SessionProgression::onBlockPlaced(const BlockState &state,
+                                       const ServerPlayer &player,
+                                       const WorldTagBundle *tags) {
+  const std::string blockId = state.name();
+  if (!blockId.empty())
+    stats_.increment(StatCategory::Used, blockId, 1);
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.blockId = blockId;
+  ctx.blockStateProperties = state.properties();
+  ctx.x = player.position.x;
+  ctx.y = player.position.y;
+  ctx.z = player.position.z;
+  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements_, ctx,
+                                       tags);
+}
+
+void SessionProgression::onTick(const ServerPlayer &player, const World *world) {
+  ++tickCounter_;
+  stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
+  stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
+  if (player.isAlive())
+    stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
+  stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
+  if (player.isShiftKeyDown())
+    stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
+
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.x = player.position.x;
+  ctx.y = player.position.y;
+  ctx.z = player.position.z;
+  if (world != nullptr)
+    ctx.dimension = world->dimensionId();
+  const WorldTagBundle *tags = world ? &world->tagBundle() : nullptr;
+  CriteriaTriggerEngine::onTick(*advancementRegistry_, advancements_, ctx, tags);
+  CriteriaTriggerEngine::onLocation(*advancementRegistry_, advancements_, ctx,
+                                    tags);
+}
+
+// ---------------------------------------------------------------------------
+// /recipe give|take
+// ---------------------------------------------------------------------------
+
+std::vector<std::string> SessionProgression::expandRecipeTargets(
+    const std::vector<std::string> &ids, bool onlyKnown) const {
+  const auto &catalog = recipeCatalog();
+  std::vector<std::string> expanded;
+  for (const auto &raw : ids) {
+    if (raw == "*") {
+      if (onlyKnown) {
+        for (const auto &knownId : recipeBook_.knownRecipes())
+          expanded.push_back(knownId);
+      } else {
+        for (const auto &rid : catalog.allUnlockableRecipeIds())
+          expanded.push_back(rid);
+      }
+      continue;
+    }
+    const std::string norm = normalizeId(raw);
+    if (!norm.empty())
+      expanded.push_back(norm);
+  }
+  return expanded;
+}
+
+int SessionProgression::grantRecipes(const std::vector<std::string> &ids,
+                                     const ProtocolData &protocol,
+                                     std::vector<Bytes> &outFrames) {
+  const auto &catalog = recipeCatalog();
+  std::vector<std::string> candidates = expandRecipeTargets(ids, false);
+
+  std::vector<std::string> valid;
+  valid.reserve(candidates.size());
+  for (const auto &rid : candidates) {
+    const auto *entry = catalog.findById(rid);
+    if (entry && !entry->isSpecial)
+      valid.push_back(entry->recipeId);
+  }
+
+  const std::vector<std::string> newlyAdded =
+      recipeBook_.addRecipes(valid, /*markHighlight=*/true);
+  if (newlyAdded.empty())
+    return 0;
+
+  std::vector<RecipeDisplayEntry> wireEntries;
+  wireEntries.reserve(newlyAdded.size());
+  for (const auto &rid : newlyAdded) {
+    if (advancementRegistry_ != nullptr) {
+      TriggerContext ctx;
+      ctx.recipeId = rid;
+      CriteriaTriggerEngine::onRecipeUnlocked(*advancementRegistry_,
+                                              advancements_, ctx);
+    }
+    if (const auto *entry = catalog.findById(rid)) {
+      RecipeDisplayEntry wire = entry->displayEntry;
+      wire.notification = entry->showNotification;
+      wire.highlight = true;
+      wireEntries.push_back(std::move(wire));
+    }
+  }
+  if (!wireEntries.empty()) {
+    outFrames.push_back(
+        encodeRecipeBookAdd(protocol, wireEntries, /*replace=*/false));
+  }
+  return static_cast<int>(newlyAdded.size());
+}
+
+int SessionProgression::revokeRecipes(const std::vector<std::string> &ids,
+                                      const ProtocolData &protocol,
+                                      std::vector<Bytes> &outFrames) {
+  const auto &catalog = recipeCatalog();
+  const std::vector<std::string> candidates = expandRecipeTargets(ids, true);
+  const std::vector<std::string> removed = recipeBook_.removeRecipes(candidates);
+  if (removed.empty())
+    return 0;
+
+  std::vector<std::int32_t> displayIds;
+  displayIds.reserve(removed.size());
+  for (const auto &rid : removed) {
+    if (const auto *entry = catalog.findById(rid)) {
+      if (!entry->isSpecial)
+        displayIds.push_back(entry->displayEntry.id);
+    }
+  }
+  if (!displayIds.empty())
+    outFrames.push_back(encodeRecipeBookRemove(protocol, displayIds));
+  return static_cast<int>(removed.size());
+}
+
+int SessionProgression::takePendingRewardExperience() noexcept {
+  const int xp = pendingRewardXp_;
+  pendingRewardXp_ = 0;
+  return xp;
+}
+
+std::vector<std::string> SessionProgression::takePendingRewardFunctions() {
+  std::vector<std::string> out;
+  out.swap(pendingRewardFunctions_);
+  return out;
+}
+
+std::vector<tuff::adv::AdvancementDefinition>
+SessionProgression::takePendingAnnouncements() {
+  std::vector<tuff::adv::AdvancementDefinition> out;
+  out.swap(pendingAnnouncements_);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Datapack Functions + Transactional /reload
+// ---------------------------------------------------------------------------
+
+DataPackFunctionLoadResult
+loadDataPackFunctions(const std::vector<std::filesystem::path> &packs) {
+  DataPackFunctionLoadResult result;
+
+  TagLoader::Definitions tagDefs;
+
+  for (const auto &pack : packs) {
+    std::error_code statEc;
+    if (std::filesystem::is_regular_file(pack, statEc))
+      continue;
+    if (!std::filesystem::is_directory(pack, statEc)) {
+      result.ok = false;
+      result.errors.push_back("datapack is not a directory: " + pack.string());
+      return result;
+    }
+    const auto dataDir = pack / "data";
+    if (!std::filesystem::is_directory(dataDir, statEc))
+      continue;
+
+    std::error_code dirEc;
+    for (const auto &nsEntry :
+         std::filesystem::directory_iterator(dataDir, dirEc)) {
+      if (dirEc) {
+        result.ok = false;
+        result.errors.push_back("error iterating datapack data dir: " +
+                                dirEc.message());
+        return result;
+      }
+      if (!nsEntry.is_directory())
+        continue;
+      const std::string ns = nsEntry.path().filename().string();
+
+      // 1. Functions: data/<ns>/function(s)/**/*.mcfunction
+      for (std::string_view fnFolder : {"function", "functions"}) {
+        const auto fnDir = nsEntry.path() / fnFolder;
+        if (!std::filesystem::is_directory(fnDir, statEc))
+          continue;
+        std::error_code recEc;
+        for (const auto &fileEntry :
+             std::filesystem::recursive_directory_iterator(fnDir, recEc)) {
+          if (recEc) {
+            result.ok = false;
+            result.errors.push_back("error scanning function dir: " +
+                                    recEc.message());
+            return result;
+          }
+          if (!fileEntry.is_regular_file() ||
+              fileEntry.path().extension() != ".mcfunction") {
+            continue;
+          }
+          std::error_code relEc;
+          auto rel = std::filesystem::relative(fileEntry.path(), fnDir, relEc);
+          if (relEc)
+            continue;
+          rel.replace_extension();
+          std::string fnId = ns + ":" + rel.generic_string();
+          if (!TagLoader::canonicalizeIdentifier(fnId)) {
+            result.ok = false;
+            result.errors.push_back("invalid function id: " + fnId);
+            return result;
+          }
+
+          std::ifstream ifs(fileEntry.path(), std::ios::binary);
+          if (!ifs) {
+            result.ok = false;
+            result.errors.push_back("cannot open function: " +
+                                    fileEntry.path().string());
+            return result;
+          }
+          std::vector<std::string> commands;
+          std::string rawLine;
+          std::string continued;
+          bool inContinuation = false;
+          while (std::getline(ifs, rawLine)) {
+            if (!rawLine.empty() && rawLine.back() == '\r')
+              rawLine.pop_back();
+            std::string trimmed = trimAscii(rawLine);
+            if (!inContinuation) {
+              if (trimmed.empty() || trimmed.front() == '#')
+                continue;
+              continued = std::move(trimmed);
+            } else {
+              continued += trimmed;
+              inContinuation = false;
+            }
+            if (!continued.empty() && continued.back() == '\\') {
+              continued.pop_back();
+              inContinuation = true;
+              continue;
+            }
+            if (!continued.empty() && continued.front() == '/') {
+              result.ok = false;
+              result.errors.push_back("leading slash not allowed in " + fnId);
+              return result;
+            }
+            commands.push_back(std::move(continued));
+            continued.clear();
+          }
+          if (inContinuation) {
+            result.ok = false;
+            result.errors.push_back("unterminated line continuation in " +
+                                    fnId);
+            return result;
+          }
+          result.functions[fnId] = std::move(commands);
+        }
+      }
+
+      // 2. Function tags: data/<ns>/tags/function(s)/**/*.json
+      for (std::string_view tagFolder : {"function", "functions"}) {
+        const auto tagDir = nsEntry.path() / "tags" / tagFolder;
+        if (!std::filesystem::is_directory(tagDir, statEc))
+          continue;
+        std::error_code recEc;
+        for (const auto &fileEntry :
+             std::filesystem::recursive_directory_iterator(tagDir, recEc)) {
+          if (recEc) {
+            result.ok = false;
+            result.errors.push_back("error scanning function tag dir: " +
+                                    recEc.message());
+            return result;
+          }
+          if (!fileEntry.is_regular_file() ||
+              fileEntry.path().extension() != ".json") {
+            continue;
+          }
+          std::error_code relEc;
+          auto rel = std::filesystem::relative(fileEntry.path(), tagDir, relEc);
+          if (relEc)
+            continue;
+          rel.replace_extension();
+          std::string tagId = ns + ":" + rel.generic_string();
+          if (!TagLoader::canonicalizeIdentifier(tagId)) {
+            result.ok = false;
+            result.errors.push_back("invalid function tag id: " + tagId);
+            return result;
+          }
+          std::ifstream ifs(fileEntry.path(), std::ios::binary);
+          if (!ifs) {
+            result.ok = false;
+            result.errors.push_back("cannot open function tag: " +
+                                    fileEntry.path().string());
+            return result;
+          }
+          std::string json{std::istreambuf_iterator<char>(ifs), {}};
+          bool replace = false;
+          std::vector<TagLoader::Entry> entries;
+          std::string parseErr;
+          if (!TagLoader::parseTagJson(json, replace, entries, parseErr)) {
+            result.ok = false;
+            result.errors.push_back("invalid function tag " + tagId + ": " +
+                                    parseErr);
+            return result;
+          }
+          auto &target = tagDefs[tagId];
+          if (replace)
+            target.clear();
+          target.insert(target.end(), entries.begin(), entries.end());
+        }
+      }
+    }
+  }
+
+  // Validate function tag cycles and required targets.
+  for (const auto &[tagId, entries] : tagDefs) {
+    std::vector<std::string> resolvedTargets;
+    for (const auto &entry : entries) {
+      if (entry.tag) {
+        if (entry.required && !tagDefs.contains(entry.id)) {
+          result.ok = false;
+          result.errors.push_back("missing required function tag #" + entry.id +
+                                  " referenced by #" + tagId);
+          return result;
+        }
+        if (tagDefs.contains(entry.id))
+          resolvedTargets.push_back("#" + entry.id);
+      } else {
+        if (entry.required && !result.functions.contains(entry.id)) {
+          result.ok = false;
+          result.errors.push_back("missing required function " + entry.id +
+                                  " referenced by #" + tagId);
+          return result;
+        }
+        if (result.functions.contains(entry.id))
+          resolvedTargets.push_back(entry.id);
+      }
+    }
+    result.functionTags[tagId] = std::move(resolvedTargets);
+  }
+
+  // Detect function tag cycles.
+  std::function<bool(const std::string &, std::set<std::string> &,
+                     std::set<std::string> &)>
+      hasCycle = [&](const std::string &cur, std::set<std::string> &visiting,
+                     std::set<std::string> &visited) -> bool {
+    if (visited.contains(cur))
+      return false;
+    if (!visiting.insert(cur).second)
+      return true;
+    if (auto it = result.functionTags.find(cur);
+        it != result.functionTags.end()) {
+      for (const auto &ref : it->second) {
+        if (ref.starts_with('#') &&
+            hasCycle(ref.substr(1), visiting, visited)) {
+          return true;
+        }
+      }
+    }
+    visiting.erase(cur);
+    visited.insert(cur);
+    return false;
+  };
+  std::set<std::string> visited;
+  for (const auto &[tagId, _] : result.functionTags) {
+    std::set<std::string> visiting;
+    if (hasCycle(tagId, visiting, visited)) {
+      result.ok = false;
+      result.errors.push_back("cyclic function tag detected at #" + tagId);
+      return result;
+    }
+  }
+
+  return result;
+}
+
+TransactionalReloadResult reloadDataPacksTransactional(
+    const TransactionalReloadTargets &targets,
+    const std::vector<std::filesystem::path> &nextPacks) {
+  TransactionalReloadResult result;
+
+  // 1. Pre-load functions & function tags (non-mutating).
+  DataPackFunctionLoadResult fnRes = loadDataPackFunctions(nextPacks);
+  if (!fnRes.ok) {
+    result.diagnostics = std::move(fnRes.errors);
+    return result;
+  }
+
+  // 2. Pre-load advancements (non-mutating).
+  AdvancementRegistry candidateAdv;
+  if (targets.advancements != nullptr) {
+    candidateAdv = AdvancementRegistry::createBuiltinVanilla();
+    for (const auto &pack : nextPacks) {
+      const auto advStats = candidateAdv.loadDatapackDirectory(pack);
+      if (advStats.parseErrors > 0) {
+        result.diagnostics = advStats.errors;
+        return result;
+      }
+    }
+  }
+
+  // 3. Pre-load recipe catalog (non-mutating).
+  RecipeDisplayCatalog candidateRecipes;
+  if (targets.recipeCatalog != nullptr) {
+    candidateRecipes = RecipeDisplayCatalog::defaultCatalog();
+    for (const auto &pack : nextPacks) {
+      if (!candidateRecipes.loadDatapackDirectory(pack)) {
+        result.diagnostics.push_back("failed to load recipes from pack: " +
+                                     pack.string());
+        return result;
+      }
+    }
+  }
+
+  // 4. Reload all 5 tag registries across all dimensions, rolling back on any failure.
+  std::vector<World *> mutatedWorlds;
+  auto rollbackWorlds = [&]() {
+    for (World *w : mutatedWorlds) {
+      if (w != nullptr)
+        (void)w->reloadTags(targets.previousPacks);
+    }
+  };
+
+  for (World *w : targets.worlds) {
+    if (!w)
+      continue;
+    const TagReloadResult tagRes = w->reloadTags(nextPacks);
+    for (const auto &diag : tagRes.diagnostics)
+      result.diagnostics.push_back(diag);
+    if (!tagRes.applied) {
+      rollbackWorlds();
+      return result;
+    }
+    mutatedWorlds.push_back(w);
+    if (targets.extraWorldValidator) {
+      std::string err;
+      if (!targets.extraWorldValidator(*w, nextPacks, &err)) {
+        if (!err.empty())
+          result.diagnostics.push_back(std::move(err));
+        rollbackWorlds();
+        return result;
+      }
+    }
+  }
+
+  // 5. All worlds succeeded: commit functions, functionTags, advancements, recipes.
+  for (World *w : targets.worlds) {
+    if (!w)
+      continue;
+    w->functions = fnRes.functions;
+    w->functionTags = fnRes.functionTags;
+  }
+  if (targets.advancements != nullptr)
+    *targets.advancements = std::move(candidateAdv);
+  if (targets.recipeCatalog != nullptr)
+    *targets.recipeCatalog = std::move(candidateRecipes);
+
+  result.applied = true;
+  result.activePacks = nextPacks;
+  return result;
+}
+
+} // namespace tuff::net

@@ -742,6 +742,10 @@ public:
   // 26.1 游戏规则运行时快照（由 `ServerWorldSet` / `/gamerule` 注入，保持按值访问零间接开销）。
   WorldGameRules rules{};
   void applyGameRules(const WorldGameRules &r) noexcept { rules = r; }
+  // 26.1 ServerLevel.emptyTime / resetEmptyTime：空维度停跑门控（默认关闭以保持离线无玩家单测兼容）。
+  bool emptyTimePauseEnabled = false;
+  int emptyTime() const noexcept { return emptyTime_; }
+  void resetEmptyTime() noexcept { emptyTime_ = 0; }
   // 命令方块执行器（见 `CommandBlockExecutorFn`）；由 `tuff_server` 的指令调度器注入。
   CommandBlockExecutorFn commandBlockExecutor = nullptr;
   bool waterEvaporates = false;
@@ -1280,6 +1284,8 @@ private:
   bool skyDarkenOverride_ = false;
   bool surfaceSlimeChanceOverride_ = false;
   float lastAutoSurfaceSlimeChance_ = 0.5f;
+  int emptyTime_ = 0;
+  bool hadPlayersForEmptyTime_ = false;
   std::vector<std::pair<const void *, AdminBroadcastCallback>>
       adminBroadcastListeners_;
 };

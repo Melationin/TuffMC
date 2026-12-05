@@ -1,4 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <cmath>
@@ -86,6 +88,159 @@ EntityDimensions ArmorStand::getDimensions(Pose) const {
   if (isSmall())
     return {base.width * 0.5f, base.height * 0.5f, 0.9875f, base.fixed};
   return base;
+}
+
+bool ArmorStand::isHandSlot(EquipmentSlot slot) noexcept {
+  return slot == EquipmentSlot::MainHand || slot == EquipmentSlot::OffHand;
+}
+
+int ArmorStand::filterBitId(EquipmentSlot slot) noexcept {
+  switch (slot) {
+  case EquipmentSlot::MainHand:
+    return 0;
+  case EquipmentSlot::Feet:
+    return 1;
+  case EquipmentSlot::Legs:
+    return 2;
+  case EquipmentSlot::Chest:
+    return 3;
+  case EquipmentSlot::Head:
+    return 4;
+  case EquipmentSlot::OffHand:
+    return 5;
+  case EquipmentSlot::Body:
+    return 6;
+  case EquipmentSlot::Saddle:
+    return 7;
+  default:
+    return 0;
+  }
+}
+
+bool ArmorStand::isDisabled(EquipmentSlot slot) const noexcept {
+  const int bit = filterBitId(slot);
+  return (disabledSlots & (1 << bit)) != 0 ||
+         (isHandSlot(slot) && !showArms());
+}
+
+EquipmentSlot
+ArmorStand::getEquipmentSlotForItem(const ItemStack &stack) const {
+  if (stack.empty() || !stack.item())
+    return EquipmentSlot::MainHand;
+  EquipmentSlot candidate = EquipmentSlot::MainHand;
+  switch (stack.item()->metadata().equipSlot) {
+  case EquipSlotKind::Head:
+    candidate = EquipmentSlot::Head;
+    break;
+  case EquipSlotKind::Chest:
+    candidate = EquipmentSlot::Chest;
+    break;
+  case EquipSlotKind::Legs:
+    candidate = EquipmentSlot::Legs;
+    break;
+  case EquipSlotKind::Feet:
+    candidate = EquipmentSlot::Feet;
+    break;
+  case EquipSlotKind::OffHand:
+    candidate = EquipmentSlot::OffHand;
+    break;
+  default:
+    return EquipmentSlot::MainHand;
+  }
+  return !isDisabled(candidate) ? candidate : EquipmentSlot::MainHand;
+}
+
+EquipmentSlot ArmorStand::getClickedSlot(Vec3 localHitPos) const {
+  EquipmentSlot slotClicked = EquipmentSlot::MainHand;
+  const bool small = isSmall();
+  const double scale =
+      attributeValue(AttributeId::Scale) * (small ? 0.5 : 1.0);
+  const double clickY = scale > 0.0 ? localHitPos.y / scale : localHitPos.y;
+  if (clickY >= 0.1 && clickY < 0.1 + (small ? 0.8 : 0.45) &&
+      !getItemBySlot(EquipmentSlot::Feet).empty()) {
+    slotClicked = EquipmentSlot::Feet;
+  } else if (clickY >= 0.9 + (small ? 0.3 : 0.0) &&
+             clickY < 0.9 + (small ? 1.0 : 0.7) &&
+             !getItemBySlot(EquipmentSlot::Chest).empty()) {
+    slotClicked = EquipmentSlot::Chest;
+  } else if (clickY >= 0.4 && clickY < 0.4 + (small ? 1.0 : 0.8) &&
+             !getItemBySlot(EquipmentSlot::Legs).empty()) {
+    slotClicked = EquipmentSlot::Legs;
+  } else if (clickY >= 1.6 &&
+             !getItemBySlot(EquipmentSlot::Head).empty()) {
+    slotClicked = EquipmentSlot::Head;
+  } else if (getItemBySlot(EquipmentSlot::MainHand).empty() &&
+             !getItemBySlot(EquipmentSlot::OffHand).empty()) {
+    slotClicked = EquipmentSlot::OffHand;
+  }
+  return slotClicked;
+}
+
+bool ArmorStand::swapItem(World &world, ServerPlayer &player,
+                          EquipmentSlot slot, const ItemStack &playerItemStack,
+                          EquipmentSlot handSlot) {
+  (void)world;
+  const ItemStack standStack = getItemBySlot(slot);
+  const int bit = filterBitId(slot);
+  if (!standStack.empty() && (disabledSlots & (1 << (bit + 8))) != 0)
+    return false;
+  if (standStack.empty() && (disabledSlots & (1 << (bit + 16))) != 0)
+    return false;
+  if (player.creative && standStack.empty() && !playerItemStack.empty()) {
+    ItemStack copy = playerItemStack;
+    copy.count = 1;
+    setItemSlot(slot, std::move(copy));
+    return true;
+  }
+  if (playerItemStack.empty() || playerItemStack.count <= 1) {
+    setItemSlot(slot, playerItemStack);
+    player.setItemSlot(handSlot, standStack);
+    return true;
+  }
+  if (!standStack.empty())
+    return false;
+  ItemStack one = playerItemStack;
+  one.count = 1;
+  setItemSlot(slot, std::move(one));
+  ItemStack remainder = playerItemStack;
+  --remainder.count;
+  player.setItemSlot(handSlot, std::move(remainder));
+  return true;
+}
+
+bool ArmorStand::interact(World &world, ServerPlayer &player) {
+  return interactAt(
+      world, player,
+      Vec3{0.0, static_cast<double>(dimensions().height) * 0.5, 0.0}, false);
+}
+
+bool ArmorStand::interactAt(World &world, ServerPlayer &player,
+                            Vec3 localHitPos, bool offhand) {
+  const EquipmentSlot handSlot =
+      offhand ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
+  const ItemStack itemStack = player.getItemBySlot(handSlot);
+  if (isMarker() || itemStack.is(Items::NAME_TAG))
+    return false;
+  if (player.isSpectator())
+    return true;
+  const EquipmentSlot itemInHandSlot = getEquipmentSlotForItem(itemStack);
+  if (itemStack.empty()) {
+    const EquipmentSlot clickedSlot = getClickedSlot(localHitPos);
+    const EquipmentSlot targetSlot =
+        isDisabled(clickedSlot) ? itemInHandSlot : clickedSlot;
+    if (!getItemBySlot(targetSlot).empty() &&
+        swapItem(world, player, targetSlot, itemStack, handSlot)) {
+      return true;
+    }
+  } else {
+    if (isDisabled(itemInHandSlot))
+      return false;
+    if (isHandSlot(itemInHandSlot) && !showArms())
+      return false;
+    if (swapItem(world, player, itemInHandSlot, itemStack, handSlot))
+      return true;
+  }
+  return false;
 }
 
 void ArmorStand::travel(World &world, Vec3 input) {

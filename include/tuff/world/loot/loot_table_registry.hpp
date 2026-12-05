@@ -42,22 +42,49 @@ public:
   /// 仅从 JSON 文本加载或覆盖指定表（供单测与合成夹具使用）。
   bool loadSingleJson(std::string_view tableId, std::string_view jsonText,
                       std::string &outError);
+  bool loadSinglePredicateJson(std::string_view predicateId,
+                               std::string_view jsonText,
+                               std::string &outError);
+  bool loadSingleItemModifierJson(std::string_view modifierId,
+                                  std::string_view jsonText,
+                                  std::string &outError);
 
   const LootTable *find(std::string_view id) const;
+  const LootConditionNode *findPredicate(std::string_view id) const;
+  const std::vector<LootFunctionNode> *
+  findItemModifier(std::string_view id) const;
   std::size_t size() const noexcept { return tables_.size(); }
+  std::size_t predicateCount() const noexcept { return predicates_.size(); }
+  std::size_t itemModifierCount() const noexcept {
+    return itemModifiers_.size();
+  }
   bool empty() const noexcept { return tables_.empty(); }
 
   const Diagnostics &diagnostics() const noexcept { return diagnostics_; }
 
 private:
   void resolveEntryReferences(LootEntry &entry);
+  void resolveFunctionReferences(LootFunctionNode &fn);
   void resolveTableReferences(LootTable &table);
   void resolveAllReferences();
 
   phmap::flat_hash_map<std::string, LootTable, AnkerlStringHash, std::equal_to<>>
       tables_;
+  phmap::flat_hash_map<std::string, LootConditionNode, AnkerlStringHash,
+                       std::equal_to<>>
+      predicates_;
+  phmap::flat_hash_map<std::string, std::vector<LootFunctionNode>,
+                       AnkerlStringHash, std::equal_to<>>
+      itemModifiers_;
   Diagnostics diagnostics_;
 };
+
+/// 解析独立战利品谓词 / 物品修饰器 JSON（支持单对象或修饰器数组）。
+bool parseLootPredicateJson(std::string_view jsonText, LootConditionNode &out,
+                            std::string &outError);
+bool parseLootItemModifierJson(std::string_view jsonText,
+                               std::vector<LootFunctionNode> &out,
+                               std::string &outError);
 
 /// 自动定位默认 `assets/loot26_1/` 目录（优先 `TUFF_ASSET_DIR`，否则回退相对路径探测）。
 std::filesystem::path discoverDefaultLootDirectory();

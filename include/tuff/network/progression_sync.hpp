@@ -14,6 +14,7 @@
 /// - `ServerboundSeenAdvancementsPacket` (`play/serverbound/seen_advancements`)
 /// - `ServerboundPlaceRecipePacket` (`play/serverbound/place_recipe`)
 
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -182,6 +183,24 @@ Bytes encodeRecipeBookAdd(const ProtocolData &protocol,
 
 Bytes encodeRecipeBookRemove(const ProtocolData &protocol,
                              const std::vector<std::int32_t> &displayIds);
+
+Bytes encodePlaceGhostRecipe(const ProtocolData &protocol,
+                             std::int32_t containerId,
+                             const RecipeDisplay &display);
+
+Bytes encodeSelectAdvancementsTab(const ProtocolData &protocol,
+                                  const std::optional<std::string> &tab);
+
+Bytes encodePlayUpdateTags(const ProtocolData &protocol,
+                           const WorldTagBundle &tags);
+
+Bytes encodeContainerSetContent(const ProtocolData &protocol,
+                                std::int32_t containerId,
+                                std::int32_t stateId,
+                                std::span<const tuff::ItemStack> slots,
+                                const tuff::ItemStack &carriedItem);
+
+bool canEncodeStatEntry(const ProtocolData &protocol, const StatEntry &entry);
 
 // ---------------------------------------------------------------------------
 // 3. Serverbound Progression Decoders (Payload Readers)

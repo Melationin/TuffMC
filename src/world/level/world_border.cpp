@@ -1,4 +1,5 @@
 #include "tuff/world/level/world_border.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -71,12 +72,18 @@ WorldBorder WorldBorder::load(const std::filesystem::path &path) {
   return border;
 }
 
+void WorldBorder::notifyObserver() const noexcept {
+  if (!suppressObserver_ && observers_ && observers_->worldBorderObserver)
+    observers_->worldBorderObserver(*this);
+}
+
 void WorldBorder::setCenter(double x, double z) noexcept {
   centerX_ = x;
   centerZ_ = z;
   if (!moving_)
     updateStaticBounds();
   setDirty();
+  notifyObserver();
 }
 
 void WorldBorder::setSize(double size) noexcept {
@@ -91,6 +98,7 @@ void WorldBorder::setSize(double size) noexcept {
   lerpProgress_ = 0;
   updateStaticBounds();
   setDirty();
+  notifyObserver();
 }
 
 void WorldBorder::lerpSizeBetween(double from, double to, std::int64_t ticks,
@@ -109,6 +117,7 @@ void WorldBorder::lerpSizeBetween(double from, double to, std::int64_t ticks,
   size_ = calculateMovingSize();
   previousSize_ = size_;
   setDirty();
+  notifyObserver();
 }
 
 double WorldBorder::lerpSpeed() const noexcept {
@@ -127,6 +136,7 @@ BorderStatus WorldBorder::status() const noexcept {
 void WorldBorder::setDamagePerBlock(double value) noexcept {
   damagePerBlock_ = value;
   setDirty();
+  notifyObserver();
 }
 
 void WorldBorder::setSafeZone(double value) noexcept {
@@ -137,11 +147,13 @@ void WorldBorder::setSafeZone(double value) noexcept {
 void WorldBorder::setWarningBlocks(int value) noexcept {
   warningBlocks_ = value;
   setDirty();
+  notifyObserver();
 }
 
 void WorldBorder::setWarningTime(int ticks) noexcept {
   warningTime_ = ticks;
   setDirty();
+  notifyObserver();
 }
 
 void WorldBorder::setAbsoluteMaxSize(int value) noexcept {
@@ -358,7 +370,9 @@ void WorldBorder::loadNbt(const nbt::Tag &tag) {
     s.lerpTime = readLongOr(tag, "BorderSizeLerpTime", 0);
     s.lerpTarget = readDoubleOr(tag, "BorderSizeLerpTarget", s.size);
   }
+  suppressObserver_ = true;
   applySettings(s, 0);
+  suppressObserver_ = false;
   clearDirty();
 }
 

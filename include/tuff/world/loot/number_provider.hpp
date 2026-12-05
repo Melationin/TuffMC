@@ -31,7 +31,8 @@ public:
     Storage = 4,
     EnchantmentLevel = 5,
     Sum = 6,
-    Unsupported = 7,
+    EnvironmentAttribute = 7,
+    Unsupported = 8,
   };
 
   enum class ScoreTarget : std::uint8_t {
@@ -52,6 +53,7 @@ public:
   static NumberProvider
   enchantmentLevel(std::shared_ptr<const LevelBasedValueIR> amount);
   static NumberProvider sum(std::vector<NumberProvider> summands);
+  static NumberProvider environmentAttribute(std::string attributeId);
   static NumberProvider unsupported(std::string typeId,
                                     std::string rawJson = {});
 

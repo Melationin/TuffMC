@@ -13,6 +13,8 @@
 
 namespace tuff {
 
+struct WorldObservers;
+
 enum class BorderStatus : std::uint8_t {
   Growing = 0,
   Shrinking = 1,
@@ -108,7 +110,12 @@ public:
   void loadFromDocument(const nbt::RootTag &root) override;
   void saveToDocument(nbt::RootTag &document) const override;
 
+  void setObservers(const WorldObservers *observers) noexcept {
+    observers_ = observers;
+  }
+
 private:
+  void notifyObserver() const noexcept;
   double interpolatedSize(float deltaPartialTick) const noexcept;
   double calculateMovingSize() const noexcept;
   void updateStaticBounds() noexcept;
@@ -135,6 +142,8 @@ private:
   double staticMinZ_ = -kDefaultAbsoluteMaxSize;
   double staticMaxX_ = kDefaultAbsoluteMaxSize;
   double staticMaxZ_ = kDefaultAbsoluteMaxSize;
+  const WorldObservers *observers_ = nullptr;
+  bool suppressObserver_ = false;
 };
 
 } // namespace tuff

@@ -1,6 +1,41 @@
 #include "network/session_internal.hpp"
+#include "tuff/network/protocol_sync.hpp"
 
 namespace tuff::net {
+namespace {
+
+/// 对应原版 `ChunkTrackingView.isWithinDistance(..., includeNeighbors=false)`（`ChunkTrackingView.java:70-82`）。
+bool isChunkWithinTrackingView(int centerX, int centerZ, int viewDistance,
+                               int chunkX, int chunkZ) noexcept {
+  const long long dx = std::max<long long>(
+      0, std::abs(static_cast<long long>(chunkX) - centerX) - 1);
+  const long long dz = std::max<long long>(
+      0, std::abs(static_cast<long long>(chunkZ) - centerZ) - 1);
+  const long long distSq = dx * dx + dz * dz;
+  const long long radiusSq =
+      static_cast<long long>(viewDistance) * static_cast<long long>(viewDistance);
+  return distSq < radiusSq;
+}
+
+/// 对应原版 `ChunkMap.TrackedEntity.getEffectiveRange()`：返回实体的有效追踪半径（区块数），0 表示不向客户端同步（如 `minecraft:marker`）。
+int effectiveEntityTrackingRangeChunks(const Entity &e) {
+  int range = e.type().clientTrackingRange;
+  if (range <= 0)
+    return 0;
+  auto passengers = e.getPassengers();
+  std::size_t idx = 0;
+  while (idx < passengers.size()) {
+    const auto &p = passengers[idx++];
+    if (!p || p->isRemoved())
+      continue;
+    range = std::max(range, p->type().clientTrackingRange);
+    const auto sub = p->getPassengers();
+    passengers.insert(passengers.end(), sub.begin(), sub.end());
+  }
+  return range;
+}
+
+} // namespace
 void Session::blockUpdate(Pos p, const BlockState &) {
   if (phase_ == Phase::Play && hasChunk(p))
     changedBlocks_.push_back({static_cast<std::uint64_t>(packSectionPos(p)),
@@ -315,8 +350,9 @@ bool Session::hasChunk(Pos p) const {
 bool Session::chunkVisible(std::pair<int, int> chunk) const {
   if (!chunkCenter_)
     return false;
-  return std::abs(chunk.first - chunkCenter_->first) <= effectiveViewDistance_ &&
-         std::abs(chunk.second - chunkCenter_->second) <= effectiveViewDistance_;
+  return isChunkWithinTrackingView(chunkCenter_->first, chunkCenter_->second,
+                                   effectiveViewDistance_, chunk.first,
+                                   chunk.second);
 }
 void Session::queuePendingChunk(std::pair<int, int> chunk) {
   const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
@@ -348,8 +384,8 @@ void Session::refreshChunkView(bool force) {
   out.varInt(center.second);
   packet(data_.playClientbound.setChunkCacheCenter, std::move(out));
   const auto visible = [&](std::pair<int, int> p) {
-    return std::abs(p.first - center.first) <= effectiveViewDistance_ &&
-           std::abs(p.second - center.second) <= effectiveViewDistance_;
+    return isChunkWithinTrackingView(center.first, center.second,
+                                     effectiveViewDistance_, p.first, p.second);
   };
   for (auto it = sentChunks_.begin(); it != sentChunks_.end();) {
     const auto [cx, cz] = unpackChunkPosKey(*it);
@@ -382,8 +418,6 @@ void Session::refreshChunkView(bool force) {
       return distance(a) < distance(b);
     return a < b;
   });
-  // TODO: vanilla rounded tracking-view boundary and client settings radius;
-  // this fixed square is only the visualization view, not simulation loading.
 }
 void Session::sendChunkBatch() {
   if (inSendChunkBatch_ || closed())
@@ -693,96 +727,100 @@ void Session::sendEntityDataValues(
     return;
   Writer values;
   values.varInt(entityId);
+  Writer entryOut;
+  std::size_t encodedCount = 0;
   for (const auto &entry : entries) {
-    values.u8(entry.id);
-    values.varInt(static_cast<int>(entry.serializer));
+    entryOut.data.clear();
+    entryOut.u8(entry.id);
+    entryOut.varInt(static_cast<int>(entry.serializer));
+    bool skipEntry = false;
     switch (entry.serializer) {
     case EntityDataSerializer::Byte:
-      values.u8(static_cast<std::uint8_t>(std::get<std::int8_t>(entry.value)));
+      entryOut.u8(static_cast<std::uint8_t>(std::get<std::int8_t>(entry.value)));
       break;
     case EntityDataSerializer::Int:
-      values.varInt(std::get<int>(entry.value));
+      entryOut.varInt(std::get<int>(entry.value));
       break;
     case EntityDataSerializer::Long:
-      values.varLong(std::get<std::int64_t>(entry.value));
+      entryOut.varLong(std::get<std::int64_t>(entry.value));
       break;
     case EntityDataSerializer::Float:
-      values.f32(std::get<float>(entry.value));
+      entryOut.f32(std::get<float>(entry.value));
       break;
     case EntityDataSerializer::String:
-      values.string(std::get<std::string>(entry.value));
+      entryOut.string(std::get<std::string>(entry.value));
       break;
     case EntityDataSerializer::Component:
       // `ComponentSerialization.STREAM_CODEC` 在网络上是 NBT 文本组件；本实现的
       // `EntityDataValue` 用 JSON 文本承载，与 OptionalComponent 共用一个编码器。
-      nbtText(values, std::get<std::string>(entry.value));
+      nbtText(entryOut, std::get<std::string>(entry.value));
       break;
     case EntityDataSerializer::OptionalComponent: {
       const auto &opt = std::get<std::optional<std::string>>(entry.value);
-      values.bool_(opt.has_value());
+      entryOut.bool_(opt.has_value());
       if (opt.has_value())
-        nbtText(values, *opt);
+        nbtText(entryOut, *opt);
       break;
     }
     case EntityDataSerializer::ItemStack:
-      stack(values, std::get<ItemStack>(entry.value));
+      stack(entryOut, std::get<ItemStack>(entry.value));
       break;
     case EntityDataSerializer::Boolean:
-      values.bool_(std::get<bool>(entry.value));
+      entryOut.bool_(std::get<bool>(entry.value));
       break;
     case EntityDataSerializer::Rotations: {
       const auto &r = std::get<Rotations3f>(entry.value);
-      values.f32(r.x);
-      values.f32(r.y);
-      values.f32(r.z);
+      entryOut.f32(r.x);
+      entryOut.f32(r.y);
+      entryOut.f32(r.z);
       break;
     }
     case EntityDataSerializer::BlockPos:
-      values.position(std::get<Pos>(entry.value));
+      entryOut.position(std::get<Pos>(entry.value));
       break;
     case EntityDataSerializer::OptionalBlockPos: {
       const auto &opt = std::get<std::optional<Pos>>(entry.value);
-      values.bool_(opt.has_value());
+      entryOut.bool_(opt.has_value());
       if (opt.has_value())
-        values.position(*opt);
+        entryOut.position(*opt);
       break;
     }
     case EntityDataSerializer::Direction:
-      values.varInt(static_cast<int>(std::get<Direction>(entry.value)));
+      entryOut.varInt(static_cast<int>(std::get<Direction>(entry.value)));
       break;
     case EntityDataSerializer::OptionalLivingEntityReference: {
       const auto &opt = std::get<std::optional<EntityUuid>>(entry.value);
-      values.bool_(opt.has_value());
+      entryOut.bool_(opt.has_value());
       if (opt.has_value()) {
         for (std::int32_t word : *opt)
-          values.i32(word);
+          entryOut.i32(word);
       }
       break;
     }
     case EntityDataSerializer::BlockState:
-      values.varInt(
+      entryOut.varInt(
           data_.registry.stateId(std::get<BlockState>(entry.value)));
       break;
     case EntityDataSerializer::OptionalBlockState: {
       const auto &opt = std::get<std::optional<BlockState>>(entry.value);
-      values.varInt(opt.has_value() ? data_.registry.stateId(*opt) : 0);
+      entryOut.varInt(opt.has_value() ? data_.registry.stateId(*opt) : 0);
       break;
     }
     case EntityDataSerializer::OptionalUnsignedInt: {
       const auto &opt = std::get<std::optional<std::uint32_t>>(entry.value);
-      values.varInt(opt.has_value() ? static_cast<int>(*opt + 1u) : 0);
+      entryOut.varInt(opt.has_value() ? static_cast<int>(*opt + 1u) : 0);
       break;
     }
     case EntityDataSerializer::Pose:
-      values.varInt(static_cast<int>(std::get<Pose>(entry.value)));
+      entryOut.varInt(static_cast<int>(std::get<Pose>(entry.value)));
       break;
     case EntityDataSerializer::VillagerData: {
       // `VillagerData.STREAM_CODEC` = holderRegistry(VILLAGER_TYPE) +
       // holderRegistry(VILLAGER_PROFESSION) + VAR_INT(level)。
       const auto &villager = std::get<VillagerDataValue>(entry.value);
-      values.varInt(villager.type);
-      values.varInt(villager.profession);
-      values.varInt(villager.level);
+      entryOut.varInt(villager.type);
+      entryOut.varInt(villager.profession);
+      entryOut.varInt(villager.level);
       break;
     }
     // 26.1 的变体/皮肤/状态类序列化器全部是 `ByteBufCodecs.holderRegistry` 或
@@ -805,137 +843,155 @@ void Session::sendEntityDataValues(
     case EntityDataSerializer::ArmadilloState:
     case EntityDataSerializer::CopperGolemState:
     case EntityDataSerializer::WeatheringCopperState:
-      values.varInt(std::get<int>(entry.value));
+      entryOut.varInt(std::get<int>(entry.value));
       break;
     case EntityDataSerializer::OptionalGlobalPos: {
       // `GlobalPos.STREAM_CODEC` = ResourceKey<DIMENSION>(varInt) + BlockPos。
       const auto &global = std::get<std::optional<GlobalPosValue>>(entry.value);
-      values.bool_(global.has_value());
+      entryOut.bool_(global.has_value());
       if (global.has_value()) {
-        values.varInt(global->dimension);
-        values.position(global->pos);
+        entryOut.varInt(global->dimension);
+        entryOut.position(global->pos);
       }
       break;
     }
     case EntityDataSerializer::Quaternion: {
       // `ByteBufCodecs.QUATERNIONF`：x/y/z/w 四个 float。
       const auto &q = std::get<Quaternionf>(entry.value);
-      values.f32(q.x);
-      values.f32(q.y);
-      values.f32(q.z);
-      values.f32(q.w);
+      entryOut.f32(q.x);
+      entryOut.f32(q.y);
+      entryOut.f32(q.z);
+      entryOut.f32(q.w);
       break;
     }
     case EntityDataSerializer::ResolvableProfile: {
       // `ResolvableProfile.STREAM_CODEC` = either(GAME_PROFILE, Partial) + PlayerSkin.Patch。
       // 本实现只产生 Partial 形式（可选名字/可选 UUID + 空 properties + 无皮肤补丁）。
       const auto &profile = std::get<ProfileValue>(entry.value);
-      values.bool_(false); // Partial 分支。
-      values.bool_(profile.name.has_value());
+      entryOut.bool_(false); // Partial 分支。
+      entryOut.bool_(profile.name.has_value());
       if (profile.name.has_value())
-        values.string(*profile.name);
-      values.bool_(profile.id.has_value());
+        entryOut.string(*profile.name);
+      entryOut.bool_(profile.id.has_value());
       if (profile.id.has_value())
         for (std::int32_t word : *profile.id)
-          values.i32(word);
-      values.varInt(0); // GAME_PROFILE_PROPERTIES: 空表。
-      values.bool_(false); // skin patch: body。
-      values.bool_(false); // skin patch: cape。
-      values.bool_(false); // skin patch: elytra。
-      values.bool_(false); // skin patch: model。
+          entryOut.i32(word);
+      entryOut.varInt(0); // GAME_PROFILE_PROPERTIES: 空表。
+      entryOut.bool_(false); // skin patch: body。
+      entryOut.bool_(false); // skin patch: cape。
+      entryOut.bool_(false); // skin patch: elytra。
+      entryOut.bool_(false); // skin patch: model。
       break;
     }
     case EntityDataSerializer::Particle:
     case EntityDataSerializer::Particles: {
-      const auto writeParticle = [&](const ParticleOptionValue &p) {
+      const auto writeParticle = [&](const ParticleOptionValue &p) -> bool {
         const std::string_view typeName =
             data_.registry.particleTypeName(p.typeId);
         if (typeName.empty()) {
-          throw ProtocolError("unknown Particle typeId in tracking: " +
-                              std::to_string(p.typeId));
+          if (diagnostic)
+            diagnostic("Skipped unknown Particle typeId in tracking: " +
+                       std::to_string(p.typeId));
+          return false;
         }
-        values.varInt(p.typeId);
+        entryOut.varInt(p.typeId);
         if (typeName == "minecraft:entity_effect" ||
             typeName == "minecraft:tinted_leaves" ||
             typeName == "minecraft:flash") {
-          values.i32(p.color);
+          entryOut.i32(p.color);
         } else if (typeName == "minecraft:dragon_breath") {
-          values.f32(p.power);
+          entryOut.f32(p.power);
         } else if (typeName == "minecraft:effect" ||
                    typeName == "minecraft:instant_effect") {
-          values.i32(p.color);
-          values.f32(p.power);
+          entryOut.i32(p.color);
+          entryOut.f32(p.power);
         } else if (typeName == "minecraft:dust") {
-          values.i32(p.color);
-          values.f32(p.power > 0.0f ? p.power : 1.0f);
+          entryOut.i32(p.color);
+          entryOut.f32(p.power > 0.0f ? p.power : 1.0f);
         } else if (typeName == "minecraft:dust_color_transition") {
-          values.i32(p.color);
-          values.i32(p.toColor);
-          values.f32(p.power > 0.0f ? p.power : 1.0f);
+          entryOut.i32(p.color);
+          entryOut.i32(p.toColor);
+          entryOut.f32(p.power > 0.0f ? p.power : 1.0f);
         } else if (typeName == "minecraft:block" ||
                    typeName == "minecraft:block_marker" ||
                    typeName == "minecraft:falling_dust" ||
                    typeName == "minecraft:dust_pillar" ||
                    typeName == "minecraft:block_crumble") {
-          values.varInt(data_.registry.stateId(p.blockState));
+          entryOut.varInt(data_.registry.stateId(p.blockState));
         } else if (typeName == "minecraft:item") {
           if (p.item.empty() || !p.item.item()) {
-            throw ProtocolError("item particle requires a non-empty item");
+            if (diagnostic)
+              diagnostic("Skipped item particle without valid item in tracking");
+            return false;
           }
-          values.varInt(data_.registry.itemId(p.item.item()));
-          values.varInt(p.item.count > 0 ? p.item.count : 1);
+          entryOut.varInt(data_.registry.itemId(p.item.item()));
+          entryOut.varInt(p.item.count > 0 ? p.item.count : 1);
           if (p.item.components) {
-            writeComponentPatch(values, p.item);
+            writeComponentPatch(entryOut, p.item);
           } else {
-            values.varInt(0);
-            values.varInt(0);
+            entryOut.varInt(0);
+            entryOut.varInt(0);
           }
         } else if (typeName == "minecraft:sculk_charge") {
-          values.f32(p.power);
+          entryOut.f32(p.power);
         } else if (typeName == "minecraft:shriek") {
-          values.varInt(p.delay);
+          entryOut.varInt(p.delay);
         } else if (typeName == "minecraft:vibration") {
           const int blockSrcId =
               data_.registry.positionSourceTypeId("minecraft:block");
-          values.varInt(blockSrcId >= 0 ? blockSrcId : 0);
-          values.position(Pos{});
-          values.varInt(std::max(1, p.delay));
+          entryOut.varInt(blockSrcId >= 0 ? blockSrcId : 0);
+          entryOut.position(Pos{});
+          entryOut.varInt(std::max(1, p.delay));
         } else if (typeName == "minecraft:trail") {
-          values.f64(0.0);
-          values.f64(0.0);
-          values.f64(0.0);
-          values.i32(p.color);
-          values.varInt(std::max(1, p.delay));
+          entryOut.f64(0.0);
+          entryOut.f64(0.0);
+          entryOut.f64(0.0);
+          entryOut.i32(p.color);
+          entryOut.varInt(std::max(1, p.delay));
         }
-        // Remaining ParticleTypes entries are SimpleParticleType (no extra payload).
+        return true;
       };
 
       if (entry.serializer == EntityDataSerializer::Particle) {
-        writeParticle(std::get<ParticleOptionValue>(entry.value));
+        if (!writeParticle(std::get<ParticleOptionValue>(entry.value)))
+          skipEntry = true;
       } else {
         const auto &list = std::get<std::vector<ParticleOptionValue>>(entry.value);
-        values.varInt(static_cast<int>(list.size()));
+        entryOut.varInt(static_cast<int>(list.size()));
         for (const ParticleOptionValue &p : list) {
-          writeParticle(p);
+          if (!writeParticle(p)) {
+            skipEntry = true;
+            break;
+          }
         }
       }
       break;
     }
     case EntityDataSerializer::HumanoidArm:
-      values.varInt(std::get<int>(entry.value));
+      entryOut.varInt(std::get<int>(entry.value));
       break;
     case EntityDataSerializer::Vector3: {
       const auto &v = std::get<Vector3f>(entry.value);
-      values.f32(v.x);
-      values.f32(v.y);
-      values.f32(v.z);
+      entryOut.f32(v.x);
+      entryOut.f32(v.y);
+      entryOut.f32(v.z);
       break;
     }
     default:
-      throw ProtocolError("unsupported EntityDataSerializer in tracking: " +
-                          std::to_string(static_cast<int>(entry.serializer)));
+      if (diagnostic) {
+        diagnostic("Skipped unsupported EntityDataSerializer in tracking: " +
+                   std::to_string(static_cast<int>(entry.serializer)));
+      }
+      skipEntry = true;
+      break;
+    }
+    if (!skipEntry) {
+      values.raw(entryOut.data);
+      ++encodedCount;
     }
   }
+  if (encodedCount == 0)
+    return;
   values.u8(255);
   packet(data_.playClientbound.setEntityData, std::move(values));
 }
@@ -1158,9 +1214,19 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   sendEntityDataValues(e.id, initialValues);
   tracked.lastDataRevision = e.entityData().revision();
   packet(data_.playClientbound.bundleDelimiter);
-  if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&e)) {
+    sendSyncedPacket(encodeLivingAttributes(*living, data_));
     sendEntityEquipment(*living, tracked, true);
+  }
   sendPassengers(e, tracked);
+  if (e.hasLeash()) {
+    if (const auto &ld = e.getLeashData()) {
+      if (const auto holder = ld->leashHolder.lock();
+          holder && !holder->isRemoved() && holder->id > 0) {
+        sendSetEntityLink(e.id, holder->id);
+      }
+    }
+  }
 
   tracked.base = e.position;
   tracked.lastMovement = e.deltaMovement;
@@ -1322,9 +1388,18 @@ void Session::syncEntities() {
     const auto &e = *candidate;
     const int ecx = chunkCoord(e.position.x);
     const int ecz = chunkCoord(e.position.z);
-    if (e.id == options_.playerId || e.isRemoved() ||
+    if (e.id == options_.playerId || e.isRemoved() || e.isSpectator() ||
         !world_->isChunkLoaded(ecx, ecz) ||
         !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
+      continue;
+    const int trackingChunks = effectiveEntityTrackingRangeChunks(e);
+    if (trackingChunks <= 0)
+      continue;
+    const double visibleRange =
+        static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
+    const double dx = position_.x - e.position.x;
+    const double dz = position_.z - e.position.z;
+    if (dx * dx + dz * dz > visibleRange * visibleRange)
       continue;
     const auto [tracked, inserted] = trackedEntities_.try_emplace(e.id);
     if (inserted) {
@@ -1364,8 +1439,18 @@ void Session::entityAdded(const Entity &entity) {
   const int ecx = chunkCoord(entity.position.x);
   const int ecz = chunkCoord(entity.position.z);
   if (phase_ != Phase::Play || entity.id == options_.playerId ||
-      entity.isRemoved() || !world_->isChunkLoaded(ecx, ecz) ||
+      entity.isRemoved() || entity.isSpectator() ||
+      !world_->isChunkLoaded(ecx, ecz) ||
       !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
+    return;
+  const int trackingChunks = effectiveEntityTrackingRangeChunks(entity);
+  if (trackingChunks <= 0)
+    return;
+  const double visibleRange =
+      static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
+  const double dx = position_.x - entity.position.x;
+  const double dz = position_.z - entity.position.z;
+  if (dx * dx + dz * dz > visibleRange * visibleRange)
     return;
   try {
     const auto [tracked, inserted] = trackedEntities_.try_emplace(entity.id);
@@ -1414,4 +1499,67 @@ void Session::entityRemoved(int entityId) {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
+
+void Session::sendSyncedPacket(const Bytes &framedPacket) {
+  if (phase_ != Phase::Play || closed() || framedPacket.empty())
+    return;
+  Reader r(framedPacket);
+  const std::int32_t len = r.varInt();
+  if (len <= 0 || static_cast<std::size_t>(len) > r.remaining())
+    return;
+  const std::size_t bodyStart = r.pos;
+  const std::int32_t id = r.varInt();
+  const std::size_t payloadLen =
+      static_cast<std::size_t>(len) - (r.pos - bodyStart);
+  Writer payload;
+  payload.data.assign(
+      framedPacket.begin() + static_cast<std::ptrdiff_t>(r.pos),
+      framedPacket.begin() + static_cast<std::ptrdiff_t>(r.pos + payloadLen));
+  packet(id, std::move(payload));
+}
+
+void Session::sendBossEventRaw(const Bytes &framedPacket) {
+  sendSyncedPacket(framedPacket);
+}
+
+void Session::sendSetEntityLink(int leasheeId, int holderId) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  sendSyncedPacket(encodeSetEntityLink(leasheeId, holderId, data_));
+}
+
+void Session::sendDirtyAttributes(const LivingEntity &entity) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  if (const auto frame = encodeDirtyLivingAttributesSnapshot(entity, data_))
+    sendSyncedPacket(*frame);
+}
+
+void Session::sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
+                              int sourceDirectId,
+                              std::optional<Vec3> sourcePos) {
+  if (phase_ != Phase::Play || closed() || sourceTypeId < 0)
+    return;
+  sendSyncedPacket(encodeDamageEventById(entityId, sourceTypeId, sourceCauseId,
+                                         sourceDirectId, sourcePos, data_));
+}
+
+void Session::sendStopSound(std::optional<std::string_view> soundId,
+                            std::optional<std::uint8_t> source) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  std::optional<SoundSource> srcEnum;
+  if (source.has_value())
+    srcEnum = static_cast<SoundSource>(*source);
+  sendSyncedPacket(encodeStopSound(srcEnum, soundId, data_));
+}
+
+void Session::sendSetCamera(int entityId) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  Writer out;
+  out.varInt(entityId);
+  packet(data_.playClientbound.setCamera, std::move(out));
+}
+
 } // namespace tuff::net

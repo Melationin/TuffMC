@@ -130,6 +130,28 @@ struct Context {
   std::function<int(ServerPlayer &player, std::string_view recipeIdOrWildcard,
                     bool give)>
       modifyRecipes;
+
+  struct WaypointIcon {
+    std::optional<std::uint32_t> color;
+    std::string style = "minecraft:default";
+  };
+
+  std::function<int(const std::vector<int> &targetPlayerIds,
+                    std::optional<std::string_view> soundId,
+                    std::optional<std::uint8_t> source)>
+      stopSound;
+  std::function<int(const std::vector<int> &targetPlayerIds,
+                    std::string_view hostname, int port)>
+      transferPlayer;
+  std::function<bool(Source &src, std::string_view query, bool byUuid)>
+      fetchProfile;
+  std::function<int(const std::vector<int> &targetPlayerIds,
+                    std::string_view dialogSpec)>
+      showDialog;
+  std::function<int(const std::vector<int> &targetPlayerIds)> clearDialog;
+  std::map<std::array<std::int32_t, 4>, WaypointIcon> *waypointIcons = nullptr;
+  std::function<void(Entity &waypointEntity, const WaypointIcon &icon)>
+      waypointChanged;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。

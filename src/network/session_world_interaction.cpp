@@ -931,6 +931,7 @@ void Session::useItemOn(Reader &in) {
                 ? playerEntity_->boundingBox()
                 : Aabb{position_.x - .3, position_.y, position_.z - .3,
                        position_.x + .3, position_.y + 1.8, position_.z + .3};
+        const std::vector<Session *> peers = collectPeerSessions();
         for (const auto &box : collisionShape(*world_, target, state)) {
           const Aabb placed{target.x + box.x0 / 16, target.y + box.y0 / 16,
                             target.z + box.z0 / 16, target.x + box.x1 / 16,
@@ -939,10 +940,22 @@ void Session::useItemOn(Reader &in) {
             valid = false;
           // CollisionGetter.isUnobstructed / EntityGetter.isUnobstructed (EntityGetter.java:33-48)
           for (Entity *entity : world_->entitiesIn(placed))
-            if (entity && !entity->isRemoved() && entity->blocksBuilding &&
+            if (entity && !entity->isRemoved() &&
+                (entity->blocksBuilding || entity->isPlayer()) &&
                 !entity->isSpectator() &&
                 placed.intersects(entity->boundingBox()))
               valid = false;
+          for (Session *peer : peers) {
+            if (!peer || peer == this || &peer->world() != world_ ||
+                peer->playerEntity() || peer->gameMode() == 3) {
+              continue;
+            }
+            const Vec3 ppos = peer->playerPosition();
+            const Aabb peerBox{ppos.x - 0.3, ppos.y, ppos.z - 0.3,
+                               ppos.x + 0.3, ppos.y + 1.8, ppos.z + 0.3};
+            if (placed.intersects(peerBox))
+              valid = false;
+          }
         }
         if (valid && !isAirState(state)) {
           state = applyItemBlockStateComponent(held, state);
@@ -1095,9 +1108,9 @@ void Session::useItemOn(Reader &in) {
           }
         }
       }
-      // TODO: other players' placement collision, exact Mth trigonometric
-      // lookup ties, replaceable-by-item predicates, skull note overrides and
-      // arbitrary items. Never force-load a chunk on placement.
+      // TODO: exact Mth trigonometric lookup ties, replaceable-by-item
+      // predicates, skull note overrides and arbitrary items. Never force-load
+      // a chunk on placement.
     } else if (diagnostic) {
       diagnostic("TODO: unsupported placement item");
     }

@@ -61,6 +61,11 @@ Bytes encodeLivingAttributes(const LivingEntity &entity,
 std::optional<Bytes> encodeDirtyLivingAttributes(LivingEntity &entity,
                                                  const ProtocolData &protocol);
 
+/// 编码 `LivingEntity` 上 `isSyncDirty()` 的可同步属性快照（不清除脏标志），供只读广播使用。
+std::optional<Bytes>
+encodeDirtyLivingAttributesSnapshot(const LivingEntity &entity,
+                                    const ProtocolData &protocol);
+
 // ---------------------------------------------------------------------------
 // 2. Scoreboard & Teams Sync
 // ---------------------------------------------------------------------------

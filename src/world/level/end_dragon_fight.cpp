@@ -7,7 +7,9 @@
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
+#include "tuff/world/scores/boss_bar.hpp"
 
 #include <algorithm>
 #include <array>
@@ -106,6 +108,23 @@ std::optional<Pos> readPosTag(const nbt::Tag *tag) {
     }
   }
   return std::nullopt;
+}
+
+CustomBossBar makeDragonBossBar(float progress, bool visible) {
+  CustomBossBar bar;
+  bar.id = "minecraft:ender_dragon";
+  bar.uuidWords = {0x44524147, 0x4f4e4241, 0x52000001, 0x00000001};
+  bar.name = nbt::Tag::makeCompound();
+  bar.name.put("translate", nbt::Tag::makeString("entity.minecraft.ender_dragon"));
+  bar.displayText = "Ender Dragon";
+  bar.color = BossBarColor::Pink;
+  bar.overlay = BossBarOverlay::Progress;
+  bar.max = 10000;
+  bar.value = static_cast<int>(std::lround(std::clamp(progress, 0.0f, 1.0f) * 10000.0f));
+  bar.visible = visible;
+  bar.playMusic = true;
+  bar.createWorldFog = true;
+  return bar;
 }
 
 } // namespace
@@ -488,15 +507,28 @@ void EndDragonFight::findOrCreateDragon(World &world) {
 }
 
 void EndDragonFight::tick(World &world) {
+  const bool prevShown = bossBarVisible_ && !bossBarPlayerIds_.empty();
   bossBarVisible_ = !dragonKilled_;
   if (++ticksSinceLastPlayerScan_ >= kTimeBetweenPlayerScans) {
     updatePlayers(world);
     ticksSinceLastPlayerScan_ = 0;
   }
+  const bool nowShown = bossBarVisible_ && !bossBarPlayerIds_.empty();
+  if (world.observers().bossBarObserver) {
+    if (!prevShown && nowShown) {
+      world.observers().bossBarObserver(
+          makeDragonBossBar(bossBarProgress_, true), 0);
+    } else if (prevShown && !nowShown) {
+      world.observers().bossBarObserver(
+          makeDragonBossBar(bossBarProgress_, false), 1);
+    }
+  }
 
   if (!bossBarPlayerIds_.empty()) {
-    // TODO: 对应 EnderDragonFight.java:184 addTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
-    // `World` / `WorldObservers` / `WorldChunkManager` 尚无龙战票据回调钩子（超出当前文件修改边界）。
+    // 对应 EnderDragonFight.java:184 addTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
+    if (world.observers().dragonTicketObserver) {
+      world.observers().dragonTicketObserver(true, ChunkTicketPos{0, 0}, 9);
+    }
     if (!isArenaLoaded(world))
       return;
 
@@ -537,8 +569,10 @@ void EndDragonFight::tick(World &world) {
       }
     }
   } else {
-    // TODO: 对应 EnderDragonFight.java:222 removeTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
-    // 需在 `WorldObservers` / `WorldChunkManager` 接入 `TicketType::Dragon` 回调后移除。
+    // 对应 EnderDragonFight.java:222 removeTicketWithRadius(TicketType.DRAGON, ChunkPos(0, 0), 9);
+    if (world.observers().dragonTicketObserver) {
+      world.observers().dragonTicketObserver(false, ChunkTicketPos{0, 0}, 9);
+    }
   }
 }
 
@@ -559,20 +593,30 @@ void EndDragonFight::updateCrystalCount(World &world) {
 }
 
 void EndDragonFight::updateDragon(World &world, EnderDragon &dragon) {
-  (void)world;
   if (dragonUuid_.has_value() && dragon.uuid == *dragonUuid_) {
+    const float prevProgress = bossBarProgress_;
     bossBarProgress_ =
         dragon.maxHealth() > 0.0f
             ? std::clamp(dragon.health() / dragon.maxHealth(), 0.0f, 1.0f)
             : 0.0f;
     ticksSinceDragonSeen_ = 0;
+    if (bossBarVisible_ && !bossBarPlayerIds_.empty() &&
+        std::abs(bossBarProgress_ - prevProgress) > 1.0e-4f &&
+        world.observers().bossBarObserver) {
+      world.observers().bossBarObserver(
+          makeDragonBossBar(bossBarProgress_, true), 2);
+    }
   }
 }
 
 void EndDragonFight::setDragonKilled(World &world, EnderDragon &dragon) {
   if (dragonUuid_.has_value() && dragon.uuid == *dragonUuid_) {
+    const bool wasShown = bossBarVisible_ && !bossBarPlayerIds_.empty();
     bossBarProgress_ = 0.0f;
     bossBarVisible_ = false;
+    if (wasShown && world.observers().bossBarObserver) {
+      world.observers().bossBarObserver(makeDragonBossBar(0.0f, false), 1);
+    }
     spawnExitPortal(world, true);
     spawnNewGateway(world);
     if (!hasPreviouslyKilledDragon_) {

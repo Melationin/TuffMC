@@ -5,6 +5,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -12,9 +13,11 @@
 #include "tuff/world/entity/mob/livestock.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/chunk_map.hpp"
@@ -24,6 +27,7 @@
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -912,6 +916,87 @@ void emitCollectVector(void *ctx, ItemStack stack) {
   vec->push_back(std::move(stack));
 }
 
+Entity *resolveLootTargetEntity(LootEntityTarget target,
+                                const LootContext &context) noexcept {
+  switch (target) {
+  case LootEntityTarget::This:
+    return context.params().thisEntity;
+  case LootEntityTarget::Attacker:
+    return context.params().attackingEntity;
+  case LootEntityTarget::DirectAttacker:
+    return context.params().directAttackingEntity;
+  case LootEntityTarget::AttackingPlayer:
+    return context.params().lastDamagePlayer;
+  }
+  return nullptr;
+}
+
+template <typename T>
+std::vector<T> applyListOperation(const std::vector<T> &original,
+                                  const std::vector<T> &replacement,
+                                  const LootFunctionNode::ListOpSpec &op,
+                                  std::size_t maxSize = 256) {
+  switch (op.mode) {
+  case LootFunctionNode::ListOpMode::ReplaceAll:
+    return replacement.size() > maxSize ? original : replacement;
+  case LootFunctionNode::ListOpMode::Append: {
+    if (original.size() + replacement.size() > maxSize)
+      return original;
+    std::vector<T> out = original;
+    out.insert(out.end(), replacement.begin(), replacement.end());
+    return out;
+  }
+  case LootFunctionNode::ListOpMode::Insert: {
+    const std::size_t off = static_cast<std::size_t>(std::max(0, op.offset));
+    if (off > original.size() || original.size() + replacement.size() > maxSize)
+      return original;
+    std::vector<T> out;
+    out.reserve(original.size() + replacement.size());
+    out.insert(out.end(), original.begin(), original.begin() + off);
+    out.insert(out.end(), replacement.begin(), replacement.end());
+    out.insert(out.end(), original.begin() + off, original.end());
+    return out;
+  }
+  case LootFunctionNode::ListOpMode::ReplaceSection: {
+    const std::size_t off = static_cast<std::size_t>(std::max(0, op.offset));
+    if (off > original.size())
+      return original;
+    const std::size_t span =
+        op.size.has_value()
+            ? static_cast<std::size_t>(std::max(0, *op.size))
+            : replacement.size();
+    const std::size_t resume = std::min(original.size(), off + span);
+    const std::size_t newSize = off + replacement.size() + (original.size() - resume);
+    if (newSize > maxSize)
+      return original;
+    std::vector<T> out;
+    out.reserve(newSize);
+    out.insert(out.end(), original.begin(), original.begin() + off);
+    out.insert(out.end(), replacement.begin(), replacement.end());
+    out.insert(out.end(), original.begin() + resume, original.end());
+    return out;
+  }
+  }
+  return original;
+}
+
+void mergeNbtCompounds(nbt::Tag &dst, const nbt::Tag &src) {
+  if (!dst.isCompound())
+    dst = nbt::Tag::makeCompound();
+  if (!src.isCompound())
+    return;
+  for (const auto &[k, v] : src.asCompound()) {
+    if (v.isCompound()) {
+      nbt::Tag *existing = dst.get(k);
+      if (existing && existing->isCompound()) {
+        mergeNbtCompounds(*existing, v);
+        continue;
+      }
+    }
+    dst.put(k, v);
+  }
+}
+
 bool expandEntry(const LootEntry &entry, LootContext &context,
                  std::vector<ExpandedChoice> &out, int &totalWeight) {
   if (!evaluateLootConditions(entry.conditions, context))
@@ -924,6 +1009,18 @@ bool expandEntry(const LootEntry &entry, LootContext &context,
         return true;
     }
     return false;
+  }
+  case LootEntry::Type::Group: {
+    for (const LootEntry &child : entry.children)
+      (void)expandEntry(child, context, out, totalWeight);
+    return true;
+  }
+  case LootEntry::Type::Sequence: {
+    for (const LootEntry &child : entry.children) {
+      if (!expandEntry(child, context, out, totalWeight))
+        return false;
+    }
+    return true;
   }
   case LootEntry::Type::Tag: {
     if (entry.expand) {
@@ -1012,6 +1109,8 @@ void createEntryItemStacks(const ExpandedChoice &choice, LootContext &context,
     break;
   }
   case LootEntry::Type::Alternatives:
+  case LootEntry::Type::Group:
+  case LootEntry::Type::Sequence:
     break;
   }
 }
@@ -1445,6 +1544,63 @@ bool evaluateLootCondition(const LootConditionNode &cond,
                                   origin->y + cond.offsetY,
                                   origin->z + cond.offsetZ,
                                   *cond.locationPredicate);
+  }
+  case LootConditionNode::Kind::EnvironmentAttributeCheck: {
+    const World *w = context.world();
+    if (!w)
+      return false;
+    std::optional<Pos> pos;
+    if (context.params().origin) {
+      const Vec3 &o = *context.params().origin;
+      pos = Pos{static_cast<int>(std::floor(o.x)),
+                static_cast<int>(std::floor(o.y)),
+                static_cast<int>(std::floor(o.z))};
+    }
+    return testEnvironmentAttributeValue(*w, pos, cond.attributeId,
+                                         cond.attributeValue);
+  }
+  case LootConditionNode::Kind::WeatherCheck: {
+    const World *w = context.world();
+    if (!w)
+      return false;
+    if (cond.raining.has_value() && *cond.raining != w->isRaining())
+      return false;
+    if (cond.thundering.has_value() && *cond.thundering != w->isThundering())
+      return false;
+    return true;
+  }
+  case LootConditionNode::Kind::TimeCheck: {
+    const World *w = context.world();
+    if (!w)
+      return false;
+    std::int64_t time = w->dayTime();
+    if (cond.timePeriod.has_value() && *cond.timePeriod > 0)
+      time %= *cond.timePeriod;
+    return cond.timeRange.test(context, static_cast<int>(time));
+  }
+  case LootConditionNode::Kind::ValueCheck: {
+    return cond.valueRange.test(context, cond.checkValue.getInt(context));
+  }
+  case LootConditionNode::Kind::EntityScores: {
+    const World *w = context.world();
+    Entity *ent = resolveLootTargetEntity(cond.entityTarget, context);
+    if (!w || !ent)
+      return false;
+    const std::string holder = entityScoreboardName(*ent);
+    if (holder.empty())
+      return false;
+    const Scoreboard &sb = w->scoreboard();
+    for (const auto &[objName, range] : cond.entityScores) {
+      if (!sb.getObjective(objName))
+        return false;
+      const Score *info = sb.getPlayerScoreInfo(holder, objName);
+      if (!info || !range.test(context, info->value))
+        return false;
+    }
+    return true;
+  }
+  case LootConditionNode::Kind::EnchantmentActiveCheck: {
+    return context.params().enchantmentActive == cond.enchantmentActive;
   }
   case LootConditionNode::Kind::Unknown:
     context.recordUnsupportedCondition();
@@ -1940,6 +2096,206 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         data.extraComponents[key] = val;
       }
     }
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetItem: {
+    if (stack.empty())
+      return stack;
+    const Item *target = itemByName(fn.id);
+    if (!target || *target == airItem())
+      return stack;
+    ItemStack result = itemStack(
+        *target, std::min(stack.count, std::max(1, target->maxStackSize())));
+    result.components = stack.components;
+    return result;
+  }
+  case LootFunctionNode::Kind::CopyName: {
+    if (stack.empty())
+      return stack;
+    std::optional<std::string> copiedName;
+    if (fn.copySource == LootFunctionNode::CopySource::BlockEntity) {
+      if (const BlockEntity *be = context.params().blockEntity) {
+        const nbt::Tag beTag = saveBlockEntityWithId(*be);
+        if (const nbt::Tag *cn = beTag.get("CustomName"); cn && cn->isString()) {
+          copiedName = cn->asString();
+        } else if (const nbt::Tag *comps = beTag.get("components");
+                   comps && comps->isCompound()) {
+          if (const nbt::Tag *cnComp = comps->get("minecraft:custom_name");
+              cnComp && cnComp->isString()) {
+            copiedName = cnComp->asString();
+          }
+        }
+      }
+    } else if (fn.copySource == LootFunctionNode::CopySource::Tool) {
+      if (context.params().tool && context.params().tool->components &&
+          context.params().tool->components->customName) {
+        copiedName = *context.params().tool->components->customName;
+      }
+    } else {
+      Entity *ent = nullptr;
+      switch (fn.copySource) {
+      case LootFunctionNode::CopySource::This:
+        ent = context.params().thisEntity;
+        break;
+      case LootFunctionNode::CopySource::AttackingEntity:
+        ent = context.params().attackingEntity;
+        break;
+      case LootFunctionNode::CopySource::DirectAttackingEntity:
+        ent = context.params().directAttackingEntity;
+        break;
+      case LootFunctionNode::CopySource::LastDamagePlayer:
+        ent = context.params().lastDamagePlayer;
+        break;
+      default:
+        break;
+      }
+      if (ent && ent->customName().has_value())
+        copiedName = *ent->customName();
+    }
+    if (copiedName.has_value())
+      return withItemCustomName(std::move(stack), *copiedName);
+    return stack;
+  }
+  case LootFunctionNode::Kind::SetLore: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    std::vector<std::string> current;
+    if (auto it = data.extraComponents.find("minecraft:lore");
+        it != data.extraComponents.end() && it->second.isList()) {
+      for (const nbt::Tag &el : it->second.asList()) {
+        if (el.isString())
+          current.push_back(el.asString());
+        else if (auto txt = DataFixer::textComponentTagToString(el))
+          current.push_back(*txt);
+      }
+    }
+    const std::vector<std::string> updated =
+        applyListOperation(current, fn.loreLines, fn.loreOp, 256);
+    std::vector<nbt::Tag> loreTags;
+    loreTags.reserve(updated.size());
+    for (const std::string &line : updated)
+      loreTags.push_back(nbt::Tag::makeString(line));
+    data.extraComponents["minecraft:lore"] =
+        nbt::Tag::makeList(8, std::move(loreTags));
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetAttributes: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    std::vector<nbt::Tag> entries;
+    if (!fn.replaceAttributes) {
+      if (auto it = data.extraComponents.find("minecraft:attribute_modifiers");
+          it != data.extraComponents.end() && it->second.isList()) {
+        entries = it->second.asList();
+      }
+    }
+    for (const auto &mod : fn.attributeModifiers) {
+      std::string chosenSlot = "any";
+      if (!mod.slots.empty()) {
+        const std::size_t idx =
+            mod.slots.size() == 1
+                ? 0
+                : static_cast<std::size_t>(context.random().nextInt(
+                      static_cast<std::int32_t>(mod.slots.size())));
+        chosenSlot = mod.slots[idx];
+      }
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("type", nbt::Tag::makeString(mod.attribute));
+      entry.put("id", nbt::Tag::makeString(mod.id));
+      entry.put("amount",
+                nbt::Tag::makeDouble(static_cast<double>(
+                    mod.amount.getFloat(context))));
+      entry.put("operation", nbt::Tag::makeString(mod.operation));
+      entry.put("slot", nbt::Tag::makeString(chosenSlot));
+      entries.push_back(std::move(entry));
+    }
+    data.extraComponents["minecraft:attribute_modifiers"] =
+        nbt::Tag::makeList(10, std::move(entries));
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetContents: {
+    if (stack.empty())
+      return stack;
+    std::vector<ItemStack> generated;
+    if (fn.contentEntries) {
+      LootStackSink collectSink{&generated, &emitCollectVector};
+      LootStackSink splitSink{&collectSink, &emitSplitterCallback};
+      std::vector<ExpandedChoice> choices;
+      int totalWeight = 0;
+      for (const LootEntry &entry : *fn.contentEntries)
+        (void)expandEntry(entry, context, choices, totalWeight);
+      for (const ExpandedChoice &choice : choices)
+        createEntryItemStacks(choice, context, splitSink);
+    }
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    if (fn.contentsComponent == "minecraft:bundle_contents") {
+      data.bundleContents = std::move(generated);
+    } else if (fn.contentsComponent == "minecraft:charged_projectiles") {
+      data.chargedProjectiles = std::move(generated);
+    } else {
+      data.containerItems = std::move(generated);
+    }
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetLootTable: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    nbt::Tag comp = nbt::Tag::makeCompound();
+    comp.put("loot_table", nbt::Tag::makeString(fn.id));
+    if (fn.lootTableSeed != 0)
+      comp.put("seed", nbt::Tag::makeLong(fn.lootTableSeed));
+    data.extraComponents["minecraft:container_loot"] = std::move(comp);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetFireworks: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    FireworksData fw = data.fireworks.value_or(FireworksData{0, {}});
+    if (fn.flightDuration.has_value()) {
+      fw.flightDuration =
+          static_cast<std::uint8_t>(std::clamp(*fn.flightDuration, 0, 255));
+    }
+    if (fn.hasFireworkExplosions) {
+      fw.explosions = applyListOperation(
+          fw.explosions, fn.fireworkExplosions, fn.fireworksOp, 256);
+    }
+    data.fireworks = std::move(fw);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::FillPlayerHead: {
+    if (stack.empty() || !stack.is(Items::PLAYER_HEAD))
+      return stack;
+    Entity *ent = resolveLootTargetEntity(fn.entityTarget, context);
+    if (!ent || !ent->isPlayer())
+      return stack;
+    const auto &player = static_cast<const ServerPlayer &>(*ent);
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    nbt::Tag profile = nbt::Tag::makeCompound();
+    if (!player.username.empty())
+      profile.put("name", nbt::Tag::makeString(player.username));
+    profile.put("id", nbt::Tag::makeIntArray(
+                          std::vector<std::int32_t>(player.uuid.begin(),
+                                                    player.uuid.end())));
+    data.extraComponents["minecraft:profile"] = std::move(profile);
+    return withItemComponents(std::move(stack), std::move(data));
+  }
+  case LootFunctionNode::Kind::SetCustomData: {
+    if (stack.empty())
+      return stack;
+    ItemComponentData data =
+        stack.components ? *stack.components : ItemComponentData{};
+    mergeNbtCompounds(data.extraComponents["minecraft:custom_data"],
+                      fn.customDataTag);
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::Unknown:
@@ -2543,6 +2899,208 @@ ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPo
     data.extraComponents["minecraft:map_color"] = nbt::Tag::makeInt(dec.mapColor);
   }
   return withItemComponents(std::move(result), std::move(data));
+}
+
+namespace {
+
+std::string normalizeEnvAttrId(std::string_view id) {
+  if (id.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(id);
+  return std::string(id);
+}
+
+std::string_view moonPhaseName(int phase) noexcept {
+  static constexpr std::array<std::string_view, 8> kNames{
+      "full_moon",     "waning_gibbous",  "third_quarter",  "waning_crescent",
+      "new_moon",      "waxing_crescent", "first_quarter",  "waxing_gibbous",
+  };
+  return kNames[static_cast<std::size_t>(phase & 7)];
+}
+
+bool evalEnvBoolAttr(const World &world, std::optional<Pos> pos,
+                     std::string_view attrId, bool &outVal) {
+  const std::string_view biome =
+      pos ? world.getBiome(*pos) : std::string_view{};
+  const auto &dim = world.dimension();
+  if (attrId == "minecraft:gameplay/can_start_raid") {
+    outVal = dim.canStartRaid;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/water_evaporates") {
+    outVal = dim.waterEvaporates;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/respawn_anchor_works") {
+    outVal = dim.respawnAnchorWorks;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/nether_portal_spawns_piglin" ||
+      attrId == "minecraft:gameplay/nether_portal_spawns_piglins") {
+    outVal = dim.netherPortalSpawnsPiglins;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/fast_lava") {
+    outVal = dim.fastLava;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/increased_fire_burnout") {
+    outVal = EnvironmentAttributes::increasedFireBurnout(dim, biome);
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/snow_golem_melts") {
+    outVal = EnvironmentAttributes::snowGolemMelts(dim, biome);
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/piglins_zombify") {
+    outVal = dim.piglinsZombify;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/creaking_active") {
+    outVal = EnvironmentAttributes::eyeblossomOpen(dim, world.dayTime())
+                 .value_or(false);
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/bees_stay_in_hive") {
+    const std::int64_t ticks = ((world.dayTime() % 24000) + 24000) % 24000;
+    const bool isNight = !dim.hasFixedTime && ticks >= 12000 && ticks < 24000;
+    outVal = world.isRaining() || isNight;
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/monsters_burn") {
+    const std::int64_t ticks = ((world.dayTime() % 24000) + 24000) % 24000;
+    const bool isDay = !dim.hasFixedTime &&
+                       dim.defaultClock == "minecraft:overworld" &&
+                       (ticks < 12542 || ticks > 23458);
+    outVal = dim.hasSkyLight && !dim.hasCeiling && isDay && !world.isRaining() &&
+             !world.isThundering();
+    return true;
+  }
+  if (attrId == "minecraft:gameplay/can_pillager_patrol_spawn") {
+    outVal = dim.id == "minecraft:overworld";
+    return true;
+  }
+  if (attrId == "minecraft:audio/firefly_bush_sounds") {
+    const std::int64_t ticks = ((world.dayTime() % 24000) + 24000) % 24000;
+    outVal = !dim.hasFixedTime && ticks >= 12542 && ticks <= 23458;
+    return true;
+  }
+  return false;
+}
+
+} // namespace
+
+std::optional<float> evaluateEnvironmentAttributeFloat(
+    const World &world, std::optional<Pos> pos, std::string_view attributeId) {
+  const std::string attr = normalizeEnvAttrId(attributeId);
+  const auto &dim = world.dimension();
+  if (attr == "minecraft:gameplay/turtle_egg_hatch_chance") {
+    return EnvironmentAttributes::turtleEggHatchChance(dim, world.dayTime());
+  }
+  if (attr == "minecraft:gameplay/sky_light_level") {
+    return static_cast<float>(std::clamp(15 - world.skyDarken, 0, 15));
+  }
+  if (attr == "minecraft:visual/sky_light_factor") {
+    return dim.skyLightFactor;
+  }
+  if (attr == "minecraft:gameplay/surface_slime_spawn_chance") {
+    if (pos) {
+      const std::string_view biome = world.getBiome(*pos);
+      if (biome != "minecraft:swamp" && biome != "minecraft:mangrove_swamp")
+        return 0.0f;
+    }
+    return world.surfaceSlimeSpawnChance;
+  }
+  if (attr == "minecraft:gameplay/cat_waking_up_gift_chance") {
+    return dim.id == "minecraft:overworld" ? 0.7f : 0.0f;
+  }
+  if (attr == "minecraft:visual/moon_phase") {
+    return static_cast<float>(world.moonPhase());
+  }
+  if (attr == "minecraft:visual/sun_angle" ||
+      attr == "minecraft:visual/moon_angle" ||
+      attr == "minecraft:visual/star_angle") {
+    const std::int64_t ticks = ((world.dayTime() % 24000) + 24000) % 24000;
+    float frac = static_cast<float>(ticks) / 24000.0f - 0.25f;
+    if (frac < 0.0f)
+      frac += 1.0f;
+    return frac * 360.0f;
+  }
+  if (attr == "minecraft:visual/cloud_height") {
+    return 192.33f;
+  }
+  if (attr == "minecraft:visual/fog_start_distance") {
+    return 0.0f;
+  }
+  if (attr == "minecraft:visual/fog_end_distance") {
+    return 1024.0f;
+  }
+  if (attr == "minecraft:visual/sky_fog_end_distance") {
+    return 512.0f;
+  }
+  if (attr == "minecraft:visual/cloud_fog_end_distance") {
+    return 2048.0f;
+  }
+  if (attr == "minecraft:visual/water_fog_start_distance") {
+    return -8.0f;
+  }
+  if (attr == "minecraft:visual/water_fog_end_distance") {
+    return 96.0f;
+  }
+  if (attr == "minecraft:audio/music_volume") {
+    return 1.0f;
+  }
+  if (attr == "minecraft:visual/star_brightness") {
+    const std::int64_t ticks = ((world.dayTime() % 24000) + 24000) % 24000;
+    return (!dim.hasFixedTime && ticks >= 12000 && ticks < 24000) ? 0.5f : 0.0f;
+  }
+  return std::nullopt;
+}
+
+bool testEnvironmentAttributeValue(const World &world, std::optional<Pos> pos,
+                                   std::string_view attributeId,
+                                   const nbt::Tag &expected) {
+  const std::string attr = normalizeEnvAttrId(attributeId);
+  bool boolVal = false;
+  if (evalEnvBoolAttr(world, pos, attr, boolVal)) {
+    if (expected.isInteger())
+      return (expected.asNumber() != 0) == boolVal;
+    if (expected.isString()) {
+      const std::string_view s = expected.asStringView();
+      if (s == "true")
+        return boolVal;
+      if (s == "false")
+        return !boolVal;
+    }
+    return false;
+  }
+  if (attr == "minecraft:gameplay/eyeblossom_open") {
+    const std::optional<bool> state =
+        EnvironmentAttributes::eyeblossomOpen(world.dimension(), world.dayTime());
+    const std::string_view actual =
+        !state.has_value() ? "default" : (*state ? "true" : "false");
+    if (expected.isString())
+      return expected.asStringView() == actual;
+    if (expected.isInteger() && state.has_value())
+      return (expected.asNumber() != 0) == *state;
+    return false;
+  }
+  if (attr == "minecraft:visual/moon_phase") {
+    const int phase = world.moonPhase();
+    if (expected.isString())
+      return expected.asStringView() == moonPhaseName(phase);
+    if (expected.isInteger())
+      return expected.asNumber() == phase;
+    return false;
+  }
+  if (const auto floatVal = evaluateEnvironmentAttributeFloat(world, pos, attr)) {
+    if (expected.isNumeric()) {
+      const double exp = expected.isInteger()
+                             ? static_cast<double>(expected.asNumber())
+                             : expected.asReal();
+      return std::abs(static_cast<double>(*floatVal) - exp) < 1e-4;
+    }
+  }
+  return false;
 }
 
 } // namespace tuff

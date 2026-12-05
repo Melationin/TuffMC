@@ -279,19 +279,23 @@ Bytes encodeLivingAttributes(const LivingEntity &entity,
   return encodeUpdateAttributes(entity.id, entries, protocol);
 }
 
-std::optional<Bytes> encodeDirtyLivingAttributes(LivingEntity &entity,
-                                                 const ProtocolData &protocol) {
+std::optional<Bytes> encodeDirtyLivingAttributesImpl(const LivingEntity &entity,
+                                                     AttributeMap *mutableMap,
+                                                     const ProtocolData &protocol) {
   std::vector<AttributeSnapshotEntry> entries;
-  AttributeMap &map = entity.attributes();
+  const AttributeMap &map = entity.attributes();
   for (std::size_t i = 0; i < static_cast<std::size_t>(AttributeId::Count);
        ++i) {
     const auto attrId = static_cast<AttributeId>(i);
     if (!isProtocolSyncableAttribute(attrId))
       continue;
-    AttributeInstance *inst = map.getInstance(attrId);
+    const AttributeInstance *inst = map.getInstance(attrId);
     if (!inst || !inst->isSyncDirty())
       continue;
-    inst->clearSyncDirty();
+    if (mutableMap) {
+      if (AttributeInstance *mutInst = mutableMap->getInstance(attrId))
+        mutInst->clearSyncDirty();
+    }
     const auto regId = attributeRegistryId(attrId);
     if (!regId)
       continue;
@@ -305,6 +309,18 @@ std::optional<Bytes> encodeDirtyLivingAttributes(LivingEntity &entity,
               return a.registryId < b.registryId;
             });
   return encodeUpdateAttributes(entity.id, entries, protocol);
+}
+
+std::optional<Bytes> encodeDirtyLivingAttributes(LivingEntity &entity,
+                                                 const ProtocolData &protocol) {
+  return encodeDirtyLivingAttributesImpl(entity, &entity.attributes(),
+                                         protocol);
+}
+
+std::optional<Bytes>
+encodeDirtyLivingAttributesSnapshot(const LivingEntity &entity,
+                                    const ProtocolData &protocol) {
+  return encodeDirtyLivingAttributesImpl(entity, nullptr, protocol);
 }
 
 Bytes encodeSetDisplayObjective(DisplaySlot slot,

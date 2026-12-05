@@ -97,6 +97,7 @@ struct LootParams {
   std::optional<float> explosionRadius;
   float luck = 0.0f;
   int enchantmentLevel = 0;
+  bool enchantmentActive = false;
 
   DynamicDropCallback dynamicDropCallback = nullptr;
   void *dynamicDropUserData = nullptr;

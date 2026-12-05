@@ -5,6 +5,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <string_view>
 
@@ -390,6 +391,164 @@ Bytes encodeRecipeBookRemove(const ProtocolData &protocol,
     out.varInt(id);
   return frame(protocol.packet("play", "clientbound", "recipe_book_remove"),
                out.data);
+}
+
+Bytes encodePlaceGhostRecipe(const ProtocolData &protocol,
+                             std::int32_t containerId,
+                             const RecipeDisplay &display) {
+  Writer out;
+  out.varInt(containerId);
+  writeRecipeDisplay(out, protocol.registry, display);
+  return frame(protocol.packet("play", "clientbound", "place_ghost_recipe"),
+               out.data);
+}
+
+Bytes encodeSelectAdvancementsTab(const ProtocolData &protocol,
+                                  const std::optional<std::string> &tab) {
+  Writer out;
+  out.bool_(tab.has_value());
+  if (tab)
+    out.string(normalizeId(*tab));
+  return frame(
+      protocol.packet("play", "clientbound", "select_advancements_tab"),
+      out.data);
+}
+
+namespace {
+
+void writeCompiledTagRegistrySection(
+    Writer &out, std::string_view registryName, const CompiledTagRegistry &reg,
+    const std::function<std::optional<int>(std::string_view)> &idLookup) {
+  out.string(registryName);
+  out.varInt(static_cast<std::int32_t>(reg.entries().size()));
+  for (const auto &[tagName, members] : reg.entries()) {
+    out.string(tagName);
+    std::vector<int> resolvedIds;
+    resolvedIds.reserve(members.size());
+    for (const auto &member : members) {
+      if (const auto id = idLookup(member))
+        resolvedIds.push_back(*id);
+    }
+    out.varInt(static_cast<std::int32_t>(resolvedIds.size()));
+    for (int id : resolvedIds)
+      out.varInt(id);
+  }
+}
+
+} // namespace
+
+Bytes encodePlayUpdateTags(const ProtocolData &protocol,
+                           const WorldTagBundle &tags) {
+  const int configTagPktId =
+      protocol.packet("configuration", "clientbound", "update_tags");
+  const int playTagPktId =
+      protocol.packet("play", "clientbound", "update_tags");
+
+  std::vector<Bytes> preserved;
+  bool foundConfigPacket = false;
+  for (const auto &bytes : protocol.configuration) {
+    std::size_t off = 0;
+    const auto body = popFrameView(bytes, off);
+    if (!body)
+      continue;
+    Reader in(*body);
+    if (in.varInt() != configTagPktId)
+      continue;
+    foundConfigPacket = true;
+    const int count = in.varInt();
+    if (count < 0 || count > 10000)
+      throw ProtocolError("invalid tag registry count");
+    for (int i = 0; i < count; ++i) {
+      const auto start = in.pos;
+      const std::string regName = in.string();
+      const int tagCount = in.varInt();
+      if (tagCount < 0 || tagCount > 100000)
+        throw ProtocolError("invalid tag count");
+      for (int t = 0; t < tagCount; ++t) {
+        (void)in.string();
+        const int members = in.varInt();
+        if (members < 0 || members > 100000)
+          throw ProtocolError("invalid tag member count");
+        for (int j = 0; j < members; ++j)
+          (void)in.varInt();
+      }
+      if (regName != "minecraft:block" && regName != "minecraft:item" &&
+          regName != "minecraft:entity_type" &&
+          regName != "minecraft:worldgen/biome") {
+        preserved.emplace_back(body->begin() + start, body->begin() + in.pos);
+      }
+    }
+    if (!in.empty())
+      throw ProtocolError("trailing update_tags payload");
+    break;
+  }
+  if (!foundConfigPacket)
+    throw ProtocolError("missing configuration update_tags");
+
+  Writer out;
+  out.varInt(static_cast<std::int32_t>(preserved.size() + 4));
+  for (const auto &rawSection : preserved)
+    out.raw(rawSection);
+
+  writeCompiledTagRegistrySection(
+      out, "minecraft:block", tags.blocks,
+      [&](std::string_view id) -> std::optional<int> {
+        const auto it = protocol.blockIds.find(normalizeId(id));
+        if (it == protocol.blockIds.end())
+          return std::nullopt;
+        return it->second;
+      });
+  writeCompiledTagRegistrySection(
+      out, "minecraft:item", tags.items,
+      [&](std::string_view id) -> std::optional<int> {
+        const int rid = protocol.registry.tryItemId(normalizeId(id));
+        return rid >= 0 ? std::optional<int>(rid) : std::nullopt;
+      });
+  writeCompiledTagRegistrySection(
+      out, "minecraft:entity_type", tags.entityTypes,
+      [&](std::string_view id) -> std::optional<int> {
+        try {
+          return protocol.registry.entityTypeId(normalizeId(id));
+        } catch (...) {
+          return std::nullopt;
+        }
+      });
+  writeCompiledTagRegistrySection(
+      out, "minecraft:worldgen/biome", tags.biomes,
+      [&](std::string_view id) -> std::optional<int> {
+        try {
+          return protocol.registry.biomeId(normalizeId(id));
+        } catch (...) {
+          return std::nullopt;
+        }
+      });
+
+  return frame(playTagPktId, out.data);
+}
+
+Bytes encodeContainerSetContent(const ProtocolData &protocol,
+                                std::int32_t containerId,
+                                std::int32_t stateId,
+                                std::span<const tuff::ItemStack> slots,
+                                const tuff::ItemStack &carriedItem) {
+  Writer out;
+  out.varInt(containerId);
+  out.varInt(stateId);
+  out.varInt(static_cast<std::int32_t>(slots.size()));
+  for (const auto &slot : slots)
+    writeItemStack(out, protocol.registry, slot);
+  writeItemStack(out, protocol.registry, carriedItem);
+  return frame(protocol.packet("play", "clientbound", "container_set_content"),
+               out.data);
+}
+
+bool canEncodeStatEntry(const ProtocolData &protocol, const StatEntry &entry) {
+  try {
+    (void)statValueRegistryId(protocol, entry.category, entry.key);
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------

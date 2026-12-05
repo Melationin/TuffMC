@@ -19,6 +19,7 @@
 namespace tuff {
 
 class Entity;
+struct WorldObservers;
 
 enum class DisplaySlot : std::uint8_t {
   List = 0,
@@ -144,17 +145,25 @@ public:
   std::vector<const Objective *> listObjectives() const;
 
   void setDisplayObjective(DisplaySlot slot, std::string_view objectiveName);
+  void setDisplaySlot(DisplaySlot slot, std::string_view objectiveName) {
+    setDisplayObjective(slot, objectiveName);
+  }
   const Objective *getDisplayObjective(DisplaySlot slot) const;
   std::string_view getDisplayObjectiveName(DisplaySlot slot) const;
 
   Score *getOrCreatePlayerScore(std::string_view holder,
                                 std::string_view objectiveName);
+  Score *setScore(std::string_view holder, std::string_view objectiveName,
+                  int value);
   Score *getPlayerScoreInfo(std::string_view holder,
                             std::string_view objectiveName);
   const Score *getPlayerScoreInfo(std::string_view holder,
                                   std::string_view objectiveName) const;
   bool resetSinglePlayerScore(std::string_view holder,
                               std::string_view objectiveName);
+  bool resetScore(std::string_view holder, std::string_view objectiveName) {
+    return resetSinglePlayerScore(holder, objectiveName);
+  }
   int resetAllPlayerScores(std::string_view holder);
   std::vector<std::string> getTrackedPlayers() const;
   std::vector<std::pair<std::string, const Score *>>
@@ -175,7 +184,13 @@ public:
                             std::string_view teamName);
   int emptyTeam(std::string_view teamName);
 
+  void setObservers(const WorldObservers *observers) noexcept {
+    observers_ = observers;
+  }
+
 private:
+  void notifyObserver(std::string_view kind, std::string_view name) const;
+
   std::map<std::string, Objective, std::less<>> objectives_;
   std::map<std::string, std::map<std::string, Score, std::less<>>, std::less<>>
       playerScores_;
@@ -183,6 +198,8 @@ private:
       displayObjectives_{};
   std::map<std::string, PlayerTeam, std::less<>> teams_;
   std::unordered_map<std::string, std::string> playersTeam_;
+  const WorldObservers *observers_ = nullptr;
+  bool suppressObserver_ = false;
 };
 
 std::optional<DisplaySlot> parseDisplaySlot(std::string_view name);

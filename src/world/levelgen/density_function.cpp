@@ -447,11 +447,19 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
     return static_cast<double>(lower);
   }
   case DensityNodeKind::BlendAlpha:
-    return 1.0;
+    return ctx.blender
+               ? ctx.blender->blendOffsetAndFactor(ctx.blockX, ctx.blockZ).alpha
+               : 1.0;
   case DensityNodeKind::BlendOffset:
+    return ctx.blender ? ctx.blender->blendOffsetAndFactor(ctx.blockX, ctx.blockZ)
+                             .blendingOffset
+                       : 0.0;
   case DensityNodeKind::Beardifier:
     return 0.0;
-  case DensityNodeKind::BlendDensity:
+  case DensityNodeKind::BlendDensity: {
+    const double val = computeChild(arg1, ctx);
+    return ctx.blender ? ctx.blender->blendDensity(ctx, val) : val;
+  }
   case DensityNodeKind::Marker:
     return computeChild(arg1, ctx);
   case DensityNodeKind::Custom:
@@ -1169,13 +1177,49 @@ void DensityNode::fillArray(double *output, std::size_t count,
     return;
   }
   case DensityNodeKind::BlendAlpha:
+    if (const Blender *b = provider.blender(); b != nullptr && !b->isEmpty()) {
+      int bx = 0, bz = 0, baseY = 0, stepY = 0;
+      if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+        std::fill_n(output, count, b->blendOffsetAndFactor(bx, bz).alpha);
+      } else {
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto c = provider.forIndex(static_cast<int>(i));
+          output[i] = b->blendOffsetAndFactor(c.blockX, c.blockZ).alpha;
+        }
+      }
+      return;
+    }
     std::fill_n(output, count, 1.0);
     return;
   case DensityNodeKind::BlendOffset:
+    if (const Blender *b = provider.blender(); b != nullptr && !b->isEmpty()) {
+      int bx = 0, bz = 0, baseY = 0, stepY = 0;
+      if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+        std::fill_n(output, count,
+                    b->blendOffsetAndFactor(bx, bz).blendingOffset);
+      } else {
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto c = provider.forIndex(static_cast<int>(i));
+          output[i] =
+              b->blendOffsetAndFactor(c.blockX, c.blockZ).blendingOffset;
+        }
+      }
+      return;
+    }
+    std::fill_n(output, count, 0.0);
+    return;
   case DensityNodeKind::Beardifier:
     std::fill_n(output, count, 0.0);
     return;
   case DensityNodeKind::BlendDensity:
+    arg1->fillArray(output, count, provider);
+    if (const Blender *b = provider.blender(); b != nullptr && !b->isEmpty()) {
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto c = provider.forIndex(static_cast<int>(i));
+        output[i] = b->blendDensity(c, output[i]);
+      }
+    }
+    return;
   case DensityNodeKind::Marker:
     arg1->fillArray(output, count, provider);
     return;
@@ -1436,7 +1480,13 @@ struct FlatDensityCompiler {
       return push(node.get(), [&](FlatDensityFunction::Op &op) {
         op.kind = FlatDensityFunction::OpKind::Beardifier;
       });
-    case DensityNodeKind::BlendDensity:
+    case DensityNodeKind::BlendDensity: {
+      const std::uint32_t a = visit(node->arg1);
+      return push(node.get(), [&](FlatDensityFunction::Op &op) {
+        op.kind = FlatDensityFunction::OpKind::BlendDensity;
+        op.a = a;
+      });
+    }
     case DensityNodeKind::Marker: {
       const std::uint32_t a = visit(node->arg1);
       return push(node.get(), [&](FlatDensityFunction::Op &op) {
@@ -1675,9 +1725,27 @@ void FlatDensityFunction::evaluate(const DensityFunctionContext &ctx,
       break;
     }
     case OpKind::BlendAlpha:
-      slots[i] = 1.0;
+      if (ctx.blender == nullptr) [[likely]] {
+        slots[i] = 1.0;
+      } else {
+        slots[i] = ctx.blender->blendOffsetAndFactor(blockX, blockZ).alpha;
+      }
       break;
     case OpKind::BlendOffset:
+      if (ctx.blender == nullptr) [[likely]] {
+        slots[i] = 0.0;
+      } else {
+        slots[i] =
+            ctx.blender->blendOffsetAndFactor(blockX, blockZ).blendingOffset;
+      }
+      break;
+    case OpKind::BlendDensity:
+      if (ctx.blender == nullptr) [[likely]] {
+        slots[i] = slots[op.a];
+      } else {
+        slots[i] = ctx.blender->blendDensity(ctx, slots[op.a]);
+      }
+      break;
     case OpKind::Beardifier:
       slots[i] = 0.0;
       break;
@@ -1689,6 +1757,258 @@ void FlatDensityFunction::evaluate(const DensityFunctionContext &ctx,
   for (std::size_t r = 0; r < roots_.size(); ++r) {
     out[r] = roots_[r] == kFlatInvalid ? 0.0 : slots[roots_[r]];
   }
+}
+
+void BlendingData::setColumnHeight(int localCellX, int localCellZ,
+                                   double height) noexcept {
+  if (localCellX < 0 || localCellZ < 0 ||
+      localCellX > kCellHorizontalMaxOutside ||
+      localCellZ > kCellHorizontalMaxOutside) {
+    return;
+  }
+  if (localCellX == kCellHorizontalMaxOutside ||
+      localCellZ == kCellHorizontalMaxOutside) {
+    heights[static_cast<std::size_t>(getOutsideIndex(localCellX, localCellZ))] =
+        height;
+  } else if (localCellX == 0 || localCellZ == 0) {
+    heights[static_cast<std::size_t>(getInsideIndex(localCellX, localCellZ))] =
+        height;
+  }
+}
+
+void BlendingData::setColumnDensities(int localCellX, int localCellZ,
+                                      std::vector<double> rawColumn) {
+  if (localCellX < 0 || localCellZ < 0 ||
+      localCellX > kCellHorizontalMaxOutside ||
+      localCellZ > kCellHorizontalMaxOutside) {
+    return;
+  }
+  if (localCellX == kCellHorizontalMaxOutside ||
+      localCellZ == kCellHorizontalMaxOutside) {
+    densities[static_cast<std::size_t>(
+        getOutsideIndex(localCellX, localCellZ))] = std::move(rawColumn);
+  } else if (localCellX == 0 || localCellZ == 0) {
+    densities[static_cast<std::size_t>(
+        getInsideIndex(localCellX, localCellZ))] = std::move(rawColumn);
+  }
+}
+
+double BlendingData::getHeight(int cellX, int /*cellY*/,
+                               int cellZ) const noexcept {
+  if (cellX == kCellHorizontalMaxOutside ||
+      cellZ == kCellHorizontalMaxOutside) {
+    return heights[static_cast<std::size_t>(getOutsideIndex(cellX, cellZ))];
+  }
+  return (cellX != 0 && cellZ != 0)
+             ? kNoValue
+             : heights[static_cast<std::size_t>(getInsideIndex(cellX, cellZ))];
+}
+
+double BlendingData::getDensity(int cellX, int cellY, int cellZ) const noexcept {
+  if (cellY == minCellY())
+    return 0.1;
+  const std::vector<double> *col = nullptr;
+  if (cellX == kCellHorizontalMaxOutside ||
+      cellZ == kCellHorizontalMaxOutside) {
+    col = &densities[static_cast<std::size_t>(getOutsideIndex(cellX, cellZ))];
+  } else if (cellX == 0 || cellZ == 0) {
+    col = &densities[static_cast<std::size_t>(getInsideIndex(cellX, cellZ))];
+  } else {
+    return kNoValue;
+  }
+  if (col->empty())
+    return kNoValue;
+  const int yIndex = cellY - columnMinY();
+  return (yIndex >= 0 && yIndex < static_cast<int>(col->size()))
+             ? (*col)[static_cast<std::size_t>(yIndex)] * kBlendingDensityFactor
+             : kNoValue;
+}
+
+const Blender &Blender::empty() noexcept {
+  static const Blender kEmpty;
+  return kEmpty;
+}
+
+void Blender::addChunkData(int chunkX, int chunkZ,
+                           std::shared_ptr<const BlendingData> data,
+                           bool includeDensity) {
+  if (!data)
+    return;
+  const std::int64_t key = packChunkPos(chunkX, chunkZ);
+  heightAndBiomeBlendingData_[key] = data;
+  if (includeDensity)
+    densityBlendingData_[key] = std::move(data);
+}
+
+double Blender::heightToOffset(double height) noexcept {
+  const double targetY = height + 0.5;
+  double targetYMod = std::fmod(targetY, 8.0);
+  if (targetYMod < 0.0)
+    targetYMod += 8.0;
+  return (32.0 * (targetY - 128.0) - 3.0 * (targetY - 120.0) * targetYMod +
+          3.0 * targetYMod * targetYMod) /
+         (128.0 * (32.0 - 3.0 * targetYMod));
+}
+
+double Blender::getBlendingDataHeight(int cellX, int cellY,
+                                      int cellZ) const noexcept {
+  auto lookup = [&](int chunkX, int chunkZ) -> double {
+    const auto it = heightAndBiomeBlendingData_.find(packChunkPos(chunkX, chunkZ));
+    if (it == heightAndBiomeBlendingData_.end() || !it->second)
+      return BlendingData::kNoValue;
+    return it->second->getHeight(cellX - (chunkX << 2), cellY,
+                                 cellZ - (chunkZ << 2));
+  };
+  const int chunkX = cellX >> 2;
+  const int chunkZ = cellZ >> 2;
+  const bool minX = (cellX & 3) == 0;
+  const bool minZ = (cellZ & 3) == 0;
+  double value = lookup(chunkX, chunkZ);
+  if (value == BlendingData::kNoValue) {
+    if (minX && minZ)
+      value = lookup(chunkX - 1, chunkZ - 1);
+    if (value == BlendingData::kNoValue) {
+      if (minX)
+        value = lookup(chunkX - 1, chunkZ);
+      if (value == BlendingData::kNoValue && minZ)
+        value = lookup(chunkX, chunkZ - 1);
+    }
+  }
+  return value;
+}
+
+double Blender::getBlendingDataDensity(int cellX, int cellY,
+                                       int cellZ) const noexcept {
+  auto lookup = [&](int chunkX, int chunkZ) -> double {
+    const auto it = heightAndBiomeBlendingData_.find(packChunkPos(chunkX, chunkZ));
+    if (it == heightAndBiomeBlendingData_.end() || !it->second)
+      return BlendingData::kNoValue;
+    return it->second->getDensity(cellX - (chunkX << 2), cellY,
+                                  cellZ - (chunkZ << 2));
+  };
+  const int chunkX = cellX >> 2;
+  const int chunkZ = cellZ >> 2;
+  const bool minX = (cellX & 3) == 0;
+  const bool minZ = (cellZ & 3) == 0;
+  double value = lookup(chunkX, chunkZ);
+  if (value == BlendingData::kNoValue) {
+    if (minX && minZ)
+      value = lookup(chunkX - 1, chunkZ - 1);
+    if (value == BlendingData::kNoValue) {
+      if (minX)
+        value = lookup(chunkX - 1, chunkZ);
+      if (value == BlendingData::kNoValue && minZ)
+        value = lookup(chunkX, chunkZ - 1);
+    }
+  }
+  return value;
+}
+
+Blender::BlendingOutput Blender::blendOffsetAndFactor(int blockX,
+                                                      int blockZ) const {
+  if (heightAndBiomeBlendingData_.empty())
+    return {1.0, 0.0};
+  const int cellX = blockX >> 2;
+  const int cellZ = blockZ >> 2;
+  const double fixedHeight = getBlendingDataHeight(cellX, 0, cellZ);
+  if (fixedHeight != BlendingData::kNoValue)
+    return {0.0, heightToOffset(fixedHeight)};
+
+  double totalWeight = 0.0;
+  double weightedHeights = 0.0;
+  double closestDistance = std::numeric_limits<double>::infinity();
+  for (const auto &[packedPos, data] : heightAndBiomeBlendingData_) {
+    if (!data)
+      continue;
+    const int minCx = unpackChunkX(packedPos) << 2;
+    const int minCz = unpackChunkZ(packedPos) << 2;
+    bool exactHit = false;
+    double exactHeight = 0.0;
+    data->iterateHeights(minCx, minCz,
+                         [&](int testCellX, int testCellZ, double height) {
+                           const double dx =
+                               static_cast<double>(cellX - testCellX);
+                           const double dz =
+                               static_cast<double>(cellZ - testCellZ);
+                           const double distance = std::hypot(dx, dz);
+                           if (!(distance >
+                                 static_cast<double>(kHeightBlendingRangeCells))) {
+                             if (distance == 0.0) {
+                               exactHit = true;
+                               exactHeight = height;
+                               return;
+                             }
+                             if (distance < closestDistance)
+                               closestDistance = distance;
+                             const double d2 = distance * distance;
+                             const double weight = 1.0 / (d2 * d2);
+                             weightedHeights += height * weight;
+                             totalWeight += weight;
+                           }
+                         });
+    if (exactHit)
+      return {0.0, heightToOffset(exactHeight)};
+  }
+  if (closestDistance == std::numeric_limits<double>::infinity())
+    return {1.0, 0.0};
+  const double averageHeight = weightedHeights / totalWeight;
+  double alpha = std::clamp(
+      closestDistance / static_cast<double>(kHeightBlendingRangeCells + 1), 0.0,
+      1.0);
+  alpha = 3.0 * alpha * alpha - 2.0 * alpha * alpha * alpha;
+  return {alpha, heightToOffset(averageHeight)};
+}
+
+double Blender::blendDensity(const DensityFunctionContext &ctx,
+                             double noiseValue) const {
+  if (heightAndBiomeBlendingData_.empty() && densityBlendingData_.empty())
+    return noiseValue;
+  const int cellX = ctx.blockX >> 2;
+  const int cellY = ctx.blockY / 8;
+  const int cellZ = ctx.blockZ >> 2;
+  const double fixedDensity = getBlendingDataDensity(cellX, cellY, cellZ);
+  if (fixedDensity != BlendingData::kNoValue)
+    return fixedDensity;
+
+  double totalWeight = 0.0;
+  double weightedDensities = 0.0;
+  double closestDistance = std::numeric_limits<double>::infinity();
+  for (const auto &[packedPos, data] : densityBlendingData_) {
+    if (!data)
+      continue;
+    const int minCx = unpackChunkX(packedPos) << 2;
+    const int minCz = unpackChunkZ(packedPos) << 2;
+    bool exactHit = false;
+    double exactDensity = 0.0;
+    data->iterateDensities(
+        minCx, minCz, cellY - 1, cellY + 1,
+        [&](int testCellX, int testCellY, int testCellZ, double density) {
+          const double dx = static_cast<double>(cellX - testCellX);
+          const double dy = static_cast<double>((cellY - testCellY) * 2);
+          const double dz = static_cast<double>(cellZ - testCellZ);
+          const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (!(distance > 2.0)) {
+            if (distance == 0.0) {
+              exactHit = true;
+              exactDensity = density;
+              return;
+            }
+            if (distance < closestDistance)
+              closestDistance = distance;
+            const double d2 = distance * distance;
+            const double weight = 1.0 / (d2 * d2);
+            weightedDensities += density * weight;
+            totalWeight += weight;
+          }
+        });
+    if (exactHit)
+      return exactDensity;
+  }
+  if (closestDistance == std::numeric_limits<double>::infinity())
+    return noiseValue;
+  const double averageDensity = weightedDensities / totalWeight;
+  const double alpha = std::clamp(closestDistance / 3.0, 0.0, 1.0);
+  return averageDensity + alpha * (noiseValue - averageDensity);
 }
 
 namespace density_functions {

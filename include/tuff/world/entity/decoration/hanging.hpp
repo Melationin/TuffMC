@@ -44,6 +44,8 @@ public:
                                      bool &unsupported,
                                      std::string &error) override;
   bool isPickable() const override { return true; }
+  bool interact(World &world, ServerPlayer &player) override;
+  bool interact(World &world, ServerPlayer &player, bool offhand);
   bool hurt(World &world, DamageKind kind, float damage) override;
   void setFramedItem(World &world, ItemStack stack);
   void setRotation(World &world, int rot);

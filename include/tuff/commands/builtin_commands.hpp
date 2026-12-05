@@ -71,6 +71,10 @@ void registerTitleCommand(Dispatcher &);
 void registerTellRawCommand(Dispatcher &);
 void registerSpreadPlayersCommand(Dispatcher &);
 void registerAdvancementCommand(Dispatcher &);
+void registerTransferCommand(Dispatcher &);
+void registerFetchProfileCommand(Dispatcher &);
+void registerWaypointCommand(Dispatcher &);
+void registerDialogCommand(Dispatcher &);
 
 LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
                                                   LiteralBuilder parent,

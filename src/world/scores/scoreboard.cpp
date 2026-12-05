@@ -3,6 +3,7 @@
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cstdio>
 
@@ -134,6 +135,12 @@ Scoreboard::Scoreboard() : SavedData(emptyScoreboardDocument()) {
   clearDirty();
 }
 
+void Scoreboard::notifyObserver(std::string_view kind,
+                                std::string_view name) const {
+  if (!suppressObserver_ && observers_ && observers_->scoreboardObserver)
+    observers_->scoreboardObserver(kind, name);
+}
+
 Objective *Scoreboard::addObjective(std::string name, std::string criteria,
                                     std::string displayName,
                                     ScoreRenderType renderType,
@@ -156,6 +163,7 @@ Objective *Scoreboard::addObjective(std::string name, std::string criteria,
   std::string key = obj.name;
   auto [it, _] = objectives_.emplace(std::move(key), std::move(obj));
   setDirty();
+  notifyObserver("objective_add", it->second.name);
   return &it->second;
 }
 
@@ -163,6 +171,7 @@ bool Scoreboard::removeObjective(std::string_view name) {
   auto it = objectives_.find(name);
   if (it == objectives_.end())
     return false;
+  std::string removedName = it->second.name;
   for (std::string &slotName : displayObjectives_) {
     if (slotName == name)
       slotName.clear();
@@ -174,6 +183,7 @@ bool Scoreboard::removeObjective(std::string_view name) {
   }
   objectives_.erase(it);
   setDirty();
+  notifyObserver("objective_remove", removedName);
   return true;
 }
 
@@ -206,6 +216,7 @@ void Scoreboard::setDisplayObjective(DisplaySlot slot,
   if (displayObjectives_[idx] != next) {
     displayObjectives_[idx] = std::move(next);
     setDirty();
+    notifyObserver("display_slot", displaySlotName(slot));
   }
 }
 
@@ -243,7 +254,21 @@ Score *Scoreboard::getOrCreatePlayerScore(std::string_view holder,
     sIt = hIt->second.emplace(std::string(objectiveName), std::move(init)).first;
   }
   setDirty();
+  notifyObserver("score_set", hIt->first);
   return &sIt->second;
+}
+
+Score *Scoreboard::setScore(std::string_view holder,
+                            std::string_view objectiveName, int value) {
+  const bool prevSuppress = suppressObserver_;
+  suppressObserver_ = true;
+  Score *s = getOrCreatePlayerScore(holder, objectiveName);
+  suppressObserver_ = prevSuppress;
+  if (!s)
+    return nullptr;
+  s->value = value;
+  notifyObserver("score_set", holder);
+  return s;
 }
 
 Score *Scoreboard::getPlayerScoreInfo(std::string_view holder,
@@ -276,6 +301,7 @@ bool Scoreboard::resetSinglePlayerScore(std::string_view holder,
   if (hIt->second.empty())
     playerScores_.erase(hIt);
   setDirty();
+  notifyObserver("score_reset", holder);
   return true;
 }
 
@@ -285,8 +311,10 @@ int Scoreboard::resetAllPlayerScores(std::string_view holder) {
     return 0;
   const int removed = static_cast<int>(hIt->second.size());
   playerScores_.erase(hIt);
-  if (removed > 0)
+  if (removed > 0) {
     setDirty();
+    notifyObserver("score_reset", holder);
+  }
   return removed;
 }
 
@@ -334,6 +362,7 @@ PlayerTeam *Scoreboard::addPlayerTeam(std::string name, std::string *errorKey) {
   std::string key = team.name;
   auto [it, _] = teams_.emplace(std::move(key), std::move(team));
   setDirty();
+  notifyObserver("team_add", it->second.name);
   return &it->second;
 }
 
@@ -341,10 +370,12 @@ bool Scoreboard::removePlayerTeam(std::string_view name) {
   auto it = teams_.find(name);
   if (it == teams_.end())
     return false;
+  std::string removedName = it->second.name;
   for (const std::string &member : it->second.players)
     playersTeam_.erase(member);
   teams_.erase(it);
   setDirty();
+  notifyObserver("team_remove", removedName);
   return true;
 }
 
@@ -393,6 +424,7 @@ bool Scoreboard::addPlayerToTeam(std::string playerName,
   playersTeam_[playerName] = target->name;
   target->players.insert(std::move(playerName));
   setDirty();
+  notifyObserver("team_join", target->name);
   return true;
 }
 
@@ -400,10 +432,12 @@ bool Scoreboard::removePlayerFromTeam(std::string_view playerName) {
   auto it = playersTeam_.find(std::string(playerName));
   if (it == playersTeam_.end())
     return false;
-  if (PlayerTeam *team = getPlayerTeam(it->second))
+  std::string teamName = it->second;
+  if (PlayerTeam *team = getPlayerTeam(teamName))
     team->players.erase(std::string(playerName));
   playersTeam_.erase(it);
   setDirty();
+  notifyObserver("team_leave", teamName);
   return true;
 }
 
@@ -418,6 +452,7 @@ bool Scoreboard::removePlayerFromTeam(std::string_view playerName,
   team->players.erase(std::string(playerName));
   playersTeam_.erase(it);
   setDirty();
+  notifyObserver("team_leave", team->name);
   return true;
 }
 
@@ -429,8 +464,10 @@ int Scoreboard::emptyTeam(std::string_view teamName) {
   for (const std::string &member : team->players)
     playersTeam_.erase(member);
   team->players.clear();
-  if (count > 0)
+  if (count > 0) {
     setDirty();
+    notifyObserver("team_empty", team->name);
+  }
   return count;
 }
 
@@ -707,6 +744,13 @@ nbt::Tag Scoreboard::saveNbt() const {
 }
 
 void Scoreboard::loadNbt(const nbt::Tag &tag) {
+  struct SuppressGuard {
+    bool &flag;
+    bool prev;
+    explicit SuppressGuard(bool &f) : flag(f), prev(f) { flag = true; }
+    ~SuppressGuard() { flag = prev; }
+  } suppressGuard(suppressObserver_);
+
   objectives_.clear();
   playerScores_.clear();
   displayObjectives_.fill({});

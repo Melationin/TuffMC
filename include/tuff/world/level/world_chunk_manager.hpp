@@ -156,9 +156,11 @@ public:
 
   // 各类加载票来源更新接口：同步修改 TicketSourceManager 并将等级差异转发至生命周期控制器。
   TicketSourceUpdate setPlayer(PlayerTicketId id, bool present,
-                               ChunkTicketPos center);
-  TicketSourceUpdate addPlayer(PlayerTicketId id, ChunkTicketPos center);
-  TicketSourceUpdate movePlayer(PlayerTicketId id, ChunkTicketPos center);
+                               ChunkTicketPos center, bool spectator = false);
+  TicketSourceUpdate addPlayer(PlayerTicketId id, ChunkTicketPos center,
+                               bool spectator = false);
+  TicketSourceUpdate movePlayer(PlayerTicketId id, ChunkTicketPos center,
+                                bool spectator = false);
   TicketSourceUpdate removePlayer(PlayerTicketId id);
   TicketSourceUpdate setViewDistance(int distance);
   TicketSourceUpdate setSimulationDistance(int distance);
@@ -167,6 +169,10 @@ public:
                                      int radius = 3);
   TicketSystemUpdate addEnderPearlTicket(const ChunkTicketPos &position,
                                           int radius = 2);
+  TicketSystemUpdate addDragonTicket(const ChunkTicketPos &position,
+                                     int radius = 9);
+  TicketSystemUpdate removeDragonTicket(const ChunkTicketPos &position,
+                                        int radius = 9);
   // 启动阶段批量恢复：按精确的票据标识与剩余刻数安装所有校验通过的持久化加载票，
   // 并将加载等级变化转发给生命周期控制器。
   TicketSystemUpdate restorePersistentTickets(
@@ -475,6 +481,7 @@ private:
   bool asyncWorldGenLight_ = true;
   bool saveOnlyOnUnload_ = true;
   ChunkGenerationStats lastGenerationStats_;
+  phmap::flat_hash_set<PlayerTicketId> ignoredSpectators_;
 };
 
 } // namespace tuff

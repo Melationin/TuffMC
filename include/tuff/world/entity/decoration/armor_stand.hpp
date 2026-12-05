@@ -83,6 +83,9 @@ public:
   const Rotations3f &rightLegPose() const noexcept { return rightLegPose_; }
 
   EntityDimensions getDimensions(Pose pose) const override;
+  bool interact(World &world, ServerPlayer &player) override;
+  bool interactAt(World &world, ServerPlayer &player, Vec3 localHitPos,
+                  bool offhand = false);
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   void travel(World &world, Vec3 input) override;
@@ -99,6 +102,13 @@ public:
   bool standInvisible = false;
 
 private:
+  static bool isHandSlot(EquipmentSlot slot) noexcept;
+  static int filterBitId(EquipmentSlot slot) noexcept;
+  bool isDisabled(EquipmentSlot slot) const noexcept;
+  EquipmentSlot getEquipmentSlotForItem(const ItemStack &stack) const;
+  EquipmentSlot getClickedSlot(Vec3 localHitPos) const;
+  bool swapItem(World &world, ServerPlayer &player, EquipmentSlot slot,
+                const ItemStack &playerItemStack, EquipmentSlot handSlot);
   void setClientFlagBit(std::int8_t bit, bool value);
   void causeDamage(World &world, const DamageSource &source, float dmg);
   void brokenByPlayer(World &world);

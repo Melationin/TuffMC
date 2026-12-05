@@ -23,6 +23,7 @@ enum class BuiltinWorldClock : std::uint8_t;
 }
 namespace tuff::net {
 struct MenuClickContext;
+class SessionProgression;
 enum class StationMenuKind : std::uint8_t {
   None = 0,
   Crafting,
@@ -94,6 +95,7 @@ struct ProtocolData {
     int tickingStep = -1;
     int changeDifficulty = -1;
     int setPlayerInventory = -1;
+    int setCamera = -1;
   };
   explicit ProtocolData(const std::filesystem::path &directory);
   Registry registry;
@@ -147,7 +149,9 @@ struct ServerOptions {
   int playerId = 1000000;
   // 客户端可见视距与服务端加载票源覆盖范围相互独立。
   int viewDistance = 3;
+  int simulationDistance = 10;
   int ticketViewDistance = 3;
+  bool allowFlight = false;
   // 该玩家在 Commands.hasPermission 中对应的指令权限等级。当前原生服务端尚未接入 op 列表，
   // 因此玩家默认无管理员权限；本地控制台会单独构造服主级（owner）权限源。
   int commandPermissionLevel = 0;
@@ -235,6 +239,19 @@ public:
   void sendAnimate(int entityId, std::uint8_t action);
   void sendCooldown(std::string_view itemId, int durationTicks);
   void sendSetHealth();
+  void sendSetEntityLink(int leasheeId, int holderId);
+  void sendDirtyAttributes(const LivingEntity &entity);
+  void sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
+                       int sourceDirectId, std::optional<Vec3> sourcePos);
+  void sendStopSound(std::optional<std::string_view> soundId,
+                     std::optional<std::uint8_t> source);
+  void sendBossEventRaw(const Bytes &framedPacket);
+  void sendSyncedPacket(const Bytes &framedPacket);
+  void sendSetCamera(int entityId);
+  void setProgression(SessionProgression *progression) noexcept {
+    progression_ = progression;
+  }
+  SessionProgression *progression() const noexcept { return progression_; }
   void sendMapItemData(int mapId, const MapItemSavedData &data);
   // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
   // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
@@ -508,6 +525,9 @@ private:
   void handleJigsawGeneratePacket(Reader &in);
   void handleSetTestBlockPacket(Reader &in);
   void handleTestInstanceBlockActionPacket(Reader &in);
+  void handleTeleportToEntityPacket(Reader &in);
+  void handleSetCommandMinecartPacket(Reader &in);
+  bool noBlocksAroundPlayer() const;
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();
@@ -746,6 +766,7 @@ private:
   std::array<ItemStack, 27> enderChestFallback_{};
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
+  int invStateId_ = 0;
   ItemStack carriedItem_;
   phmap::flat_hash_map<int, int> bundleSelectedItems_;
   std::array<ItemStack, 4> craftingGrid_{};
@@ -790,10 +811,13 @@ private:
   int chunksPerBatch_ = 9;
   int chunkBatchLimit_ = 9;
   int dropSpam_ = 0;
+  bool clientIsFloating_ = false;
+  int aboveGroundTickCount_ = 0;
   std::int64_t connectionTicks_ = 0, keepAliveSent_ = 0;
   std::chrono::steady_clock::time_point keepAliveLastWall_{};
   std::chrono::steady_clock::time_point keepAliveSentWall_{};
   std::uint64_t syncGeneration_ = 0;
   std::optional<std::int64_t> keepAlive_;
+  SessionProgression *progression_ = nullptr;
 };
 } // namespace tuff::net

@@ -155,7 +155,12 @@ void Projectile::tick(World &world) {
 
 void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
   const BlockState state = world.getBlock(hit.pos);
-  state.block().onProjectileHit(world, state, hit, *this);
+  const bool isBreakableByProjectile =
+      state.is(Blocks::CHORUS_FLOWER) || state.is(Blocks::DECORATED_POT) ||
+      state.is(Blocks::POINTED_DRIPSTONE) || state.is(Blocks::TNT);
+  if (!isBreakableByProjectile || world.rules.projectilesCanBreakBlocks) {
+    state.block().onProjectileHit(world, state, hit, *this);
+  }
   world.gameEvent(GameEventId::ProjectileLand, hit.pos,
                   GameEventContext::of(this, state));
 }
@@ -762,12 +767,16 @@ ThrownEnderpearl::ThrownEnderpearl()
                               itemStack("minecraft:ender_pearl", 1)) {}
 
 void ThrownEnderpearl::teleportOwnerOnHit(World &world, Vec3 destination) {
-  if (Entity *owner = getOwner(world); owner && !owner->isRemoved()) {
-    const Vec3 prev = owner->position;
-    owner->setPos(destination);
-    owner->resetFallDistance();
-    owner->hurt(world, DamageKind::EnderPearl, 5.0f);
-    world.synchronizeEntityAfterMove(*owner, prev);
+  if (Entity *owner = getOwner(world);
+      owner && !owner->isRemoved() && owner->isAlive()) {
+    const auto *living = dynamic_cast<const LivingEntity *>(owner);
+    if (!living || !living->isSleeping()) {
+      const Vec3 prev = owner->position;
+      owner->setPos(destination);
+      owner->resetFallDistance();
+      owner->hurt(world, DamageKind::EnderPearl, 5.0f);
+      world.synchronizeEntityAfterMove(*owner, prev);
+    }
   }
   discard();
 }
@@ -785,6 +794,26 @@ void ThrownEnderpearl::onHitEntity(World &world, const EntityHitResult &hit) {
 }
 
 void ThrownEnderpearl::tick(World &world) {
+  ServerPlayer *deadOrLiveOwner = nullptr;
+  if (ownerId_ != 0 || ownerUuid_ != std::array<std::int32_t, 4>{}) {
+    for (const auto &e : world.entities) {
+      if (!e)
+        continue;
+      if ((ownerId_ != 0 && e->id == ownerId_) ||
+          (ownerUuid_ != std::array<std::int32_t, 4>{} &&
+           e->uuid == ownerUuid_)) {
+        if (auto *sp = dynamic_cast<ServerPlayer *>(e.get())) {
+          deadOrLiveOwner = sp;
+          break;
+        }
+      }
+    }
+  }
+  if (deadOrLiveOwner && !deadOrLiveOwner->isAlive() &&
+      !deadOrLiveOwner->wonGame && world.rules.enderPearlsVanishOnDeath) {
+    discard();
+    return;
+  }
   ThrowableItemProjectile::tick(world);
   if (!isAlive())
     return;

@@ -1,3 +1,4 @@
+#include "picojson.h"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/block.hpp"
@@ -12,10 +13,19 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
+
+#include <cctype>
+#include <cstdio>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
 
 #include <algorithm>
 #include <cmath>
@@ -1147,9 +1157,114 @@ LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
 // 3. /function & /schedule helpers
 // ---------------------------------------------------------------------------
 
+std::string stringifyMacroTag(const nbt::Tag &tag) {
+  switch (tag.type()) {
+  case 1: // Byte
+  case 2: // Short
+  case 3: // Int
+  case 4: // Long
+    return std::to_string(tag.asNumber());
+  case 5:   // Float
+  case 6: { // Double
+    std::ostringstream oss;
+    oss << std::setprecision(15) << tag.asReal();
+    return oss.str();
+  }
+  case 8: // String
+    return tag.asString();
+  default:
+    return stringifyNbt(tag);
+  }
+}
+
+bool isValidMacroVarName(std::string_view name) noexcept {
+  if (name.empty())
+    return false;
+  for (unsigned char c : name) {
+    if (!std::isalnum(c) && c != '_')
+      return false;
+  }
+  return true;
+}
+
+bool instantiateMacroLine(std::string_view templateLine,
+                          const nbt::Tag *macroArgs, std::string_view fnId,
+                          std::string &outExpanded, std::string &outErrKey,
+                          std::vector<std::string> &outErrArgs) {
+  if (!macroArgs || !macroArgs->isCompound()) {
+    outErrKey = "commands.function.error.missing_arguments";
+    outErrArgs = {std::string(fnId)};
+    return false;
+  }
+  outExpanded.clear();
+  std::size_t start = 0;
+  std::size_t varCount = 0;
+  std::size_t pos = templateLine.find('$');
+  while (pos != std::string_view::npos) {
+    if (pos + 1 < templateLine.size() && templateLine[pos + 1] == '(') {
+      outExpanded.append(templateLine.substr(start, pos - start));
+      const std::size_t endParen = templateLine.find(')', pos + 2);
+      if (endParen == std::string_view::npos) {
+        outErrKey = "commands.function.instantiationFailure";
+        outErrArgs = {std::string(fnId), "Unterminated macro variable"};
+        return false;
+      }
+      const std::string_view varName =
+          templateLine.substr(pos + 2, endParen - (pos + 2));
+      if (!isValidMacroVarName(varName)) {
+        outErrKey = "commands.function.instantiationFailure";
+        outErrArgs = {std::string(fnId),
+                      "Invalid macro variable name '" + std::string(varName) +
+                          "'"};
+        return false;
+      }
+      const nbt::Tag *val = macroArgs->get(varName);
+      if (!val) {
+        outErrKey = "commands.function.error.missing_argument";
+        outErrArgs = {std::string(fnId), std::string(varName)};
+        return false;
+      }
+      outExpanded.append(stringifyMacroTag(*val));
+      ++varCount;
+      start = endParen + 1;
+      pos = templateLine.find('$', start);
+    } else {
+      pos = templateLine.find('$', pos + 1);
+    }
+  }
+  if (varCount == 0) {
+    outErrKey = "commands.function.instantiationFailure";
+    outErrArgs = {std::string(fnId), "No variables in macro"};
+    return false;
+  }
+  if (start < templateLine.size())
+    outExpanded.append(templateLine.substr(start));
+  if (outExpanded.size() > 2000000) {
+    outErrKey = "commands.function.instantiationFailure";
+    outErrArgs = {std::string(fnId), "Expanded macro line exceeds 2000000"};
+    return false;
+  }
+  return true;
+}
+
+std::string_view trimAsciiWs(std::string_view s) noexcept {
+  while (!s.empty() &&
+         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
 int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
                     World &world, const Source &baseSrc, std::string_view id,
-                    bool isTag, int depth, bool *outReturnFailed = nullptr) {
+                    bool isTag, int depth, bool *outReturnFailed = nullptr,
+                    const nbt::Tag *macroArgs = nullptr,
+                    Source *errorReportSrc = nullptr,
+                    bool *outInstantiationFailed = nullptr) {
   if (depth > 64)
     return 0;
   Source fnSrc = baseSrc;
@@ -1166,43 +1281,98 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
     int ran = 0;
     for (const std::string &entry : *entries) {
       if (entry.starts_with('#')) {
-        const int sub =
-            runFunctionImpl(dispatcher, ctx, world, fnSrc, entry.substr(1),
-                            true, depth + 1, outReturnFailed);
+        const int sub = runFunctionImpl(dispatcher, ctx, world, fnSrc,
+                                        entry.substr(1), true, depth + 1,
+                                        outReturnFailed, macroArgs,
+                                        errorReportSrc, outInstantiationFailed);
         if (sub > 0)
           ran += sub;
       } else {
-        const int sub =
-            runFunctionImpl(dispatcher, ctx, world, fnSrc, entry, false,
-                            depth + 1, outReturnFailed);
+        const int sub = runFunctionImpl(dispatcher, ctx, world, fnSrc, entry,
+                                        false, depth + 1, outReturnFailed,
+                                        macroArgs, errorReportSrc,
+                                        outInstantiationFailed);
         if (sub > 0)
           ran += sub;
       }
+      if (outInstantiationFailed && *outInstantiationFailed)
+        return 0;
     }
     return ran;
   }
   const auto *cmds = world.findFunction(id);
   if (!cmds)
     return -1;
+
+  // Pre-join line continuations (`\` at end of line) and expand `$` macros
+  // up front (matching CommandFunction.fromLines + MacroFunction.instantiate).
+  struct PreparedLine {
+    std::string text;
+    bool isMacro = false;
+  };
+  std::vector<PreparedLine> prepared;
+  prepared.reserve(cmds->size());
+  for (std::size_t i = 0; i < cmds->size(); ++i) {
+    std::string line(trimAsciiWs((*cmds)[i]));
+    if (!line.empty() && line.back() == '\\') {
+      do {
+        line.pop_back();
+        if (i + 1 >= cmds->size()) {
+          if (errorReportSrc) {
+            errorReportSrc->failure("commands.function.instantiationFailure",
+                                    {std::string(id),
+                                     "Line continuation at end of file"});
+          }
+          if (outInstantiationFailed)
+            *outInstantiationFailed = true;
+          return 0;
+        }
+        line.append(trimAsciiWs((*cmds)[++i]));
+      } while (!line.empty() && line.back() == '\\');
+    }
+    std::string_view trimmed = trimAsciiWs(line);
+    if (trimmed.empty() || trimmed.front() == '#')
+      continue;
+    if (trimmed.front() == '$') {
+      std::string expanded;
+      std::string errKey;
+      std::vector<std::string> errArgs;
+      if (!instantiateMacroLine(trimmed.substr(1), macroArgs, id, expanded,
+                                errKey, errArgs)) {
+        if (errorReportSrc)
+          errorReportSrc->failure(std::move(errKey), std::move(errArgs));
+        if (outInstantiationFailed)
+          *outInstantiationFailed = true;
+        return 0;
+      }
+      prepared.push_back({std::move(expanded), true});
+    } else {
+      prepared.push_back({std::string(trimmed), false});
+    }
+  }
+
   int ran = 0;
-  for (std::string_view rawLine : *cmds) {
+  for (const PreparedLine &pl : prepared) {
     if (frame->returned)
       break;
-    while (!rawLine.empty() && (rawLine.front() == ' ' || rawLine.front() == '\t' ||
-                                rawLine.front() == '\r')) {
-      rawLine.remove_prefix(1);
-    }
-    while (!rawLine.empty() && (rawLine.back() == ' ' || rawLine.back() == '\t' ||
-                                rawLine.back() == '\r')) {
-      rawLine.remove_suffix(1);
-    }
-    if (rawLine.empty() || rawLine.front() == '#')
+    std::string_view lineView = trimAsciiWs(pl.text);
+    if (lineView.empty() || lineView.front() == '#')
       continue;
-    if (rawLine.front() == '/')
-      rawLine.remove_prefix(1);
+    if (lineView.front() == '/')
+      lineView.remove_prefix(1);
     Source lineSrc = fnSrc;
     lineSrc.messages.clear();
-    const int res = dispatcher.run(rawLine, lineSrc, ctx);
+    const int res = dispatcher.run(lineView, lineSrc, ctx);
+    if (res < 0 && pl.isMacro) {
+      if (errorReportSrc) {
+        errorReportSrc->failure("commands.function.error.parse",
+                                {std::string(id), std::string(lineView),
+                                 "Invalid macro command"});
+      }
+      if (outInstantiationFailed)
+        *outInstantiationFailed = true;
+      return 0;
+    }
     if (res >= 0)
       ++ran;
     if (frame->returned)
@@ -1398,6 +1568,86 @@ auto makeConditionalTerminal(const Node &execRoot, bool expected,
   };
 }
 
+picojson::value nbtTagToJsonValue(const nbt::Tag &tag) {
+  switch (tag.type()) {
+  case 1: // Byte (boolean/byte)
+    if (tag.asNumber() == 0 || tag.asNumber() == 1)
+      return picojson::value(tag.asNumber() != 0);
+    return picojson::value(static_cast<double>(tag.asNumber()));
+  case 2: // Short
+  case 3: // Int
+  case 4: // Long
+    return picojson::value(static_cast<double>(tag.asNumber()));
+  case 5: // Float
+  case 6: // Double
+    return picojson::value(tag.asReal());
+  case 8: // String
+    return picojson::value(tag.asString());
+  case 9: { // List
+    picojson::array arr;
+    for (const nbt::Tag &el : tag.asList())
+      arr.push_back(nbtTagToJsonValue(el));
+    return picojson::value(std::move(arr));
+  }
+  case 10: { // Compound
+    picojson::object obj;
+    for (const auto &[k, v] : tag.asCompound())
+      obj.emplace(k, nbtTagToJsonValue(v));
+    return picojson::value(std::move(obj));
+  }
+  default:
+    return picojson::value();
+  }
+}
+
+bool resolveItemModifierFns(World &world, std::string_view rawSpec,
+                            std::vector<LootFunctionNode> &outFns,
+                            std::string &outErr) {
+  std::string_view trimmed = trimAsciiWs(rawSpec);
+  if (trimmed.empty()) {
+    outErr = "commands.item.modifier.unknown";
+    return false;
+  }
+  if (trimmed.front() == '{' || trimmed.front() == '[') {
+    std::string parseErr;
+    if (parseLootItemModifierJson(trimmed, outFns, parseErr))
+      return true;
+    StringReader sr(trimmed);
+    CommandSyntaxError snbtErr;
+    if (auto tag = parseSnbtTag(sr, &snbtErr); tag && !sr.canRead()) {
+      const std::string json = nbtTagToJsonValue(*tag).serialize();
+      if (parseLootItemModifierJson(json, outFns, parseErr))
+        return true;
+    }
+    outErr = "commands.item.modifier.unknown";
+    return false;
+  }
+  const auto *found =
+      world.lootTables().findItemModifier(normalizeResourceId(trimmed));
+  if (!found) {
+    outErr = "commands.item.modifier.unknown";
+    return false;
+  }
+  outFns = *found;
+  return true;
+}
+
+ItemStack applyItemModifierToStack(World &world, const Source &src,
+                                   const std::vector<LootFunctionNode> &fns,
+                                   ItemStack stack) {
+  LootParams params;
+  params.world = &world;
+  params.origin = src.position;
+  params.thisEntity = src.entity;
+  LootContext lootCtx =
+      LootContext::Builder(params).withRegistry(&world.lootTables()).create();
+  ItemStack out = applyLootFunctions(fns, std::move(stack), lootCtx);
+  if (!out.empty() && out.item()) {
+    out.count = std::min(out.count, std::max(1, out.maxStackSize()));
+  }
+  return out;
+}
+
 } // namespace
 
 int executeWorldFunction(World &world, std::string_view id, bool isTag) {
@@ -1498,6 +1748,63 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
       return false;
     return cc.getNbtPath("path").countMatching(root) > 0;
   };
+  auto predicateIdEval = [](const Context &ctx, const Source &src,
+                            const CommandContext &cc) -> bool {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return false;
+    const LootConditionNode *pred =
+        w->lootTables().findPredicate(normalizeResourceId(cc.getString("predicate")));
+    if (!pred)
+      return false;
+    LootParams params;
+    params.world = w;
+    params.origin = src.position;
+    params.thisEntity = src.entity;
+    LootContext lootCtx =
+        LootContext::Builder(params).withRegistry(&w->lootTables()).create();
+    return evaluateLootCondition(*pred, lootCtx);
+  };
+  auto predicateInlineEval = [](const Context &ctx, const Source &src,
+                                const CommandContext &cc) -> bool {
+    World *w = resolveWorld(ctx, src);
+    if (!w)
+      return false;
+    LootConditionNode pred;
+    std::string parseErr;
+    const std::string_view raw = cc.rawInput("predicate");
+    if (!parseLootPredicateJson(raw, pred, parseErr)) {
+      const std::string json = nbtTagToJsonValue(cc.getNbt("predicate")).serialize();
+      if (!parseLootPredicateJson(json, pred, parseErr))
+        return false;
+    }
+    LootParams params;
+    params.world = w;
+    params.origin = src.position;
+    params.thisEntity = src.entity;
+    LootContext lootCtx =
+        LootContext::Builder(params).withRegistry(&w->lootTables()).create();
+    return evaluateLootCondition(pred, lootCtx);
+  };
+  auto functionCheckEval = [](const Context &ctx, const Source &src,
+                              const CommandContext &cc) -> std::optional<bool> {
+    World *w = resolveWorld(ctx, src);
+    if (!w || !ctx.dispatcher)
+      return std::nullopt;
+    const std::string &raw = cc.getString("name");
+    const bool isTag = raw.starts_with('#');
+    const std::string_view id =
+        isTag ? std::string_view(raw).substr(1) : std::string_view(raw);
+    Source fnSrc = src.withSuppressedOutput(true);
+    if (fnSrc.permissionLevel < 2)
+      fnSrc.permissionLevel = 2;
+    bool returnFailed = false;
+    const int res = runFunctionImpl(*ctx.dispatcher, ctx, *w, fnSrc, id, isTag,
+                                    0, &returnFailed);
+    if (res < 0)
+      return std::nullopt;
+    return !returnFailed && res != 0;
+  };
 
   return std::move(parent)
       .then(
@@ -1530,7 +1837,36 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
                     argument("source", Node::ArgumentKind::Identifier)
                         .then(makeConditionalTerminal(
                             execRoot, expected, dataStorageEval)(argument(
-                            "path", Node::ArgumentKind::NbtPath))))));
+                            "path", Node::ArgumentKind::NbtPath))))))
+      .then(literal("predicate")
+                .then(makeConditionalTerminal(execRoot, expected,
+                                              predicateIdEval)(
+                    argument("predicate", Node::ArgumentKind::Identifier)))
+                .then(makeConditionalTerminal(execRoot, expected,
+                                              predicateInlineEval)(
+                    argument("predicate", Node::ArgumentKind::NbtCompoundTag))))
+      .then(literal("function").then(
+          argument("name", Node::ArgumentKind::Function)
+              .fork(execRoot,
+                    [expected, functionCheckEval](
+                        const Context &ctx, const Source &src,
+                        const CommandContext &cc) -> std::vector<Source> {
+                      const auto res = functionCheckEval(ctx, src, cc);
+                      if (res.has_value() && *res == expected)
+                        return {src};
+                      return {};
+                    })
+              .executes([expected, functionCheckEval](
+                            const Context &ctx, Source &src,
+                            const CommandContext &cc) -> int {
+                const auto res = functionCheckEval(ctx, src, cc);
+                if (res.has_value() && *res == expected) {
+                  src.success("commands.execute.conditional.pass", {}, false);
+                  return 1;
+                }
+                src.failure("commands.execute.conditional.fail");
+                return 0;
+              })));
 }
 
 LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
@@ -1850,11 +2186,115 @@ void registerItemCommand(Dispatcher &dispatcher) {
                                               })))))));
   };
 
+  auto buildModifyBlockTarget = []() {
+    return literal("block").then(
+        argument("pos", Node::ArgumentKind::BlockPos)
+            .then(argument("slot", Node::ArgumentKind::ItemSlot)
+                      .then(argument("modifier", Node::ArgumentKind::StringGreedy)
+                                .executes([](const Context &ctx, Source &src,
+                                             const CommandContext &cc) -> int {
+                                  World *w = resolveWorld(ctx, src);
+                                  if (!w) {
+                                    src.failure("commands.item.target.not_a_container");
+                                    return 0;
+                                  }
+                                  std::vector<LootFunctionNode> fns;
+                                  std::string modErr;
+                                  if (!resolveItemModifierFns(
+                                          *w, cc.getString("modifier"), fns,
+                                          modErr)) {
+                                    src.failure(modErr,
+                                                {cc.getString("modifier")});
+                                    return 0;
+                                  }
+                                  const Pos pos =
+                                      cc.getCoords("pos").resolveBlockPos(src);
+                                  const ItemSlotInput slot =
+                                      cc.getItemSlot("slot");
+                                  ItemStack existing;
+                                  std::string errKey;
+                                  if (!readBlockSlotItem(*w, pos, slot, existing,
+                                                         errKey)) {
+                                    src.failure(errKey,
+                                                {std::to_string(pos.x),
+                                                 std::to_string(pos.y),
+                                                 std::to_string(pos.z),
+                                                 slot.canonical});
+                                    return 0;
+                                  }
+                                  const ItemStack modified =
+                                      applyItemModifierToStack(*w, src, fns,
+                                                               std::move(existing));
+                                  return executeItemSetBlock(src, w, pos, slot,
+                                                             modified);
+                                }))));
+  };
+
+  auto buildModifyEntityTarget = []() {
+    return literal("entity").then(
+        argument("targets", Node::ArgumentKind::Entities)
+            .then(argument("slot", Node::ArgumentKind::ItemSlot)
+                      .then(argument("modifier", Node::ArgumentKind::StringGreedy)
+                                .executes([](const Context &ctx, Source &src,
+                                             const CommandContext &cc) -> int {
+                                  World *w = resolveWorld(ctx, src);
+                                  if (!w)
+                                    return 0;
+                                  std::vector<LootFunctionNode> fns;
+                                  std::string modErr;
+                                  if (!resolveItemModifierFns(
+                                          *w, cc.getString("modifier"), fns,
+                                          modErr)) {
+                                    src.failure(modErr,
+                                                {cc.getString("modifier")});
+                                    return 0;
+                                  }
+                                  const auto targets =
+                                      cc.getSelector("targets").findEntities(ctx,
+                                                                             src);
+                                  if (targets.empty()) {
+                                    src.failure("argument.entity.notfound.entity");
+                                    return 0;
+                                  }
+                                  const ItemSlotInput slot =
+                                      cc.getItemSlot("slot");
+                                  int updated = 0;
+                                  for (Entity *e : targets) {
+                                    if (!e)
+                                      continue;
+                                    ItemStack existing;
+                                    if (!readEntitySlotItem(*e, slot, existing))
+                                      continue;
+                                    ItemStack modified =
+                                        applyItemModifierToStack(
+                                            *w, src, fns, std::move(existing));
+                                    if (writeEntitySlotItem(*e, slot, modified))
+                                      ++updated;
+                                  }
+                                  if (updated == 0) {
+                                    src.failure("commands.item.target.no_changes",
+                                                {slot.canonical});
+                                    return 0;
+                                  }
+                                  src.success(
+                                      updated == 1
+                                          ? "commands.item.entity.set.success.single"
+                                          : "commands.item.entity.set.success.multiple",
+                                      {std::to_string(updated), slot.canonical},
+                                      true);
+                                  return updated;
+                                }))));
+  };
+
   dispatcher.registerCommand(
-      literal("item").requiresPermission(2).then(
-          literal("replace")
-              .then(buildBlockTarget())
-              .then(buildEntityTarget())));
+      literal("item")
+          .requiresPermission(2)
+          .then(literal("replace")
+                    .then(buildBlockTarget())
+                    .then(buildEntityTarget()))
+          .then(literal("modify")
+                    .then(buildModifyBlockTarget())
+                    .then(buildModifyEntityTarget())));
 }
 
 // ---------------------------------------------------------------------------
@@ -3453,43 +3893,122 @@ void registerDataCommand(Dispatcher &dispatcher) {
 // ---------------------------------------------------------------------------
 
 void registerFunctionCommand(Dispatcher &dispatcher) {
+  auto executeFn = [](const Context &ctx, Source &src, const CommandContext &cc,
+                      const nbt::Tag *macroArgs) -> int {
+    World *w = resolveWorld(ctx, src);
+    if (!w || !ctx.dispatcher) {
+      src.failure("commands.function.unknown", {cc.getString("name")});
+      return 0;
+    }
+    const std::string &raw = cc.getString("name");
+    const bool isTag = raw.starts_with('#');
+    const std::string_view id =
+        isTag ? std::string_view(raw).substr(1) : std::string_view(raw);
+    bool returnFailed = false;
+    bool instantiationFailed = false;
+    const int ran = runFunctionImpl(*ctx.dispatcher, ctx, *w, src, id, isTag,
+                                    0, &returnFailed, macroArgs, &src,
+                                    &instantiationFailed);
+    if (ran < 0) {
+      src.failure(isTag ? "arguments.function.tag.unknown"
+                        : "commands.function.unknown",
+                  {std::string(id)});
+      return 0;
+    }
+    if (instantiationFailed) {
+      src.hadFailure = true;
+      return 0;
+    }
+    if (returnFailed) {
+      src.hadFailure = true;
+      return 0;
+    }
+    src.success(isTag ? "commands.function.success.multiple"
+                      : "commands.function.success.single",
+                {std::to_string(ran), std::string(id)}, true);
+    return ran;
+  };
+
+  auto makeWithSourceBranch = [executeFn](DataTargetKind kind,
+                                          const char *litName,
+                                          const char *argName,
+                                          Node::ArgumentKind argKind) {
+    auto runWithAccessor = [executeFn, kind, argName = std::string(argName)](
+                               const Context &ctx, Source &src,
+                               const CommandContext &cc, bool hasPath) -> int {
+      std::string errKey;
+      auto acc = resolveDataAccessor(ctx, src, cc, kind, argName, errKey);
+      if (!acc) {
+        src.failure(errKey);
+        return 0;
+      }
+      nbt::Tag root;
+      if (!acc->read(root, errKey)) {
+        src.failure(errKey);
+        return 0;
+      }
+      const nbt::Tag *compoundPtr = &root;
+      if (hasPath) {
+        const std::vector<const nbt::Tag *> matches =
+            cc.getNbtPath("path").get(root);
+        if (matches.empty()) {
+          src.failure("commands.data.get.invalid");
+          return 0;
+        }
+        if (matches.size() > 1) {
+          src.failure("commands.data.get.multiple");
+          return 0;
+        }
+        compoundPtr = matches.front();
+      }
+      if (!compoundPtr || !compoundPtr->isCompound()) {
+        src.failure("commands.function.error.argument_not_compound");
+        return 0;
+      }
+      return executeFn(ctx, src, cc, compoundPtr);
+    };
+
+    return literal(litName).then(
+        argument(argName, argKind)
+            .executes([runWithAccessor](const Context &ctx, Source &src,
+                                        const CommandContext &cc) -> int {
+              return runWithAccessor(ctx, src, cc, false);
+            })
+            .then(argument("path", Node::ArgumentKind::NbtPath)
+                      .executes([runWithAccessor](
+                                    const Context &ctx, Source &src,
+                                    const CommandContext &cc) -> int {
+                        return runWithAccessor(ctx, src, cc, true);
+                      })));
+  };
+
   dispatcher.registerCommand(
       literal("function")
           .requiresPermission(2)
-          .then(argument("name", Node::ArgumentKind::Function)
-                    .executes([](const Context &ctx, Source &src,
-                                 const CommandContext &cc) -> int {
-                      World *w = resolveWorld(ctx, src);
-                      if (!w || !ctx.dispatcher) {
-                        src.failure("commands.function.unknown",
-                                    {cc.getString("name")});
-                        return 0;
-                      }
-                      const std::string &raw = cc.getString("name");
-                      const bool isTag = raw.starts_with('#');
-                      const std::string_view id =
-                          isTag ? std::string_view(raw).substr(1)
-                                : std::string_view(raw);
-                      bool returnFailed = false;
-                      const int ran = runFunctionImpl(*ctx.dispatcher, ctx, *w,
-                                                      src, id, isTag, 0,
-                                                      &returnFailed);
-                      if (ran < 0) {
-                        src.failure(isTag ? "arguments.function.tag.unknown"
-                                          : "commands.function.unknown",
-                                    {std::string(id)});
-                        return 0;
-                      }
-                      if (returnFailed) {
-                        src.hadFailure = true;
-                        return 0;
-                      }
-                      src.success(
-                          isTag ? "commands.function.success.multiple"
-                                : "commands.function.success.single",
-                          {std::to_string(ran), std::string(id)}, true);
-                      return ran;
-                    })));
+          .then(
+              argument("name", Node::ArgumentKind::Function)
+                  .executes([executeFn](const Context &ctx, Source &src,
+                                        const CommandContext &cc) -> int {
+                    return executeFn(ctx, src, cc, nullptr);
+                  })
+                  .then(argument("arguments", Node::ArgumentKind::NbtCompoundTag)
+                            .executes([executeFn](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              const nbt::Tag &args = cc.getNbt("arguments");
+                              return executeFn(ctx, src, cc, &args);
+                            }))
+                  .then(
+                      literal("with")
+                          .then(makeWithSourceBranch(DataTargetKind::Block,
+                                                     "block", "sourcePos",
+                                                     Node::ArgumentKind::BlockPos))
+                          .then(makeWithSourceBranch(
+                              DataTargetKind::EntityTarget, "entity", "source",
+                              Node::ArgumentKind::EntitySingle))
+                          .then(makeWithSourceBranch(
+                              DataTargetKind::Storage, "storage", "source",
+                              Node::ArgumentKind::Identifier)))));
 }
 
 // ---------------------------------------------------------------------------
@@ -5236,6 +5755,7 @@ void registerStopSoundCommand(Dispatcher &dispatcher) {
 
   auto runStop = [](const Context &ctx, Source &src, const CommandContext &cc,
                     std::optional<std::string> sourceName,
+                    std::optional<std::uint8_t> sourceId,
                     bool hasSound) -> int {
     const auto players = cc.getSelector("targets").findPlayers(ctx, src);
     if (players.empty()) {
@@ -5246,6 +5766,19 @@ void registerStopSoundCommand(Dispatcher &dispatcher) {
         hasSound ? std::optional<std::string>(
                        normalizeResourceId(cc.getString("sound")))
                  : std::nullopt;
+    std::vector<int> playerIds;
+    playerIds.reserve(players.size());
+    for (const ServerPlayer *p : players) {
+      if (p)
+        playerIds.push_back(p->id);
+    }
+    const int affected =
+        ctx.stopSound
+            ? ctx.stopSound(playerIds,
+                            soundId ? std::optional<std::string_view>(*soundId)
+                                    : std::nullopt,
+                            sourceId)
+            : static_cast<int>(players.size());
     if (sourceName.has_value()) {
       if (soundId.has_value()) {
         src.success("commands.stopsound.success.source.sound",
@@ -5260,35 +5793,38 @@ void registerStopSoundCommand(Dispatcher &dispatcher) {
     } else {
       src.success("commands.stopsound.success.sourceless.any", {}, true);
     }
-    return static_cast<int>(players.size());
+    return affected;
   };
 
   ArgumentBuilder targetNode =
       argument("targets", Node::ArgumentKind::Players)
           .executes([runStop](const Context &ctx, Source &src,
                               const CommandContext &cc) -> int {
-            return runStop(ctx, src, cc, std::nullopt, false);
+            return runStop(ctx, src, cc, std::nullopt, std::nullopt, false);
           })
           .then(literal("*").then(
               argument("sound", Node::ArgumentKind::Identifier)
                   .executes([runStop](const Context &ctx, Source &src,
                                       const CommandContext &cc) -> int {
-                    return runStop(ctx, src, cc, std::nullopt, true);
+                    return runStop(ctx, src, cc, std::nullopt, std::nullopt,
+                                   true);
                   })));
 
-  for (const auto &[sourceName, _] : kSources) {
+  for (const auto &[sourceName, sourceEnum] : kSources) {
     const std::string nameCopy(sourceName);
+    const std::uint8_t idCopy = static_cast<std::uint8_t>(sourceEnum);
     targetNode.then(
         literal(nameCopy)
-            .executes([runStop, nameCopy](const Context &ctx, Source &src,
-                                          const CommandContext &cc) -> int {
-              return runStop(ctx, src, cc, nameCopy, false);
+            .executes([runStop, nameCopy, idCopy](
+                          const Context &ctx, Source &src,
+                          const CommandContext &cc) -> int {
+              return runStop(ctx, src, cc, nameCopy, idCopy, false);
             })
             .then(argument("sound", Node::ArgumentKind::Identifier)
-                      .executes([runStop, nameCopy](
+                      .executes([runStop, nameCopy, idCopy](
                                     const Context &ctx, Source &src,
                                     const CommandContext &cc) -> int {
-                        return runStop(ctx, src, cc, nameCopy, true);
+                        return runStop(ctx, src, cc, nameCopy, idCopy, true);
                       })));
   }
 
@@ -5313,6 +5849,584 @@ void registerVersionCommand(Dispatcher &dispatcher) {
             src.success("commands.version.stable.yes", {}, false);
             return 1;
           }));
+}
+
+// ---------------------------------------------------------------------------
+// 17. /transfer
+// ---------------------------------------------------------------------------
+
+void registerTransferCommand(Dispatcher &dispatcher) {
+  auto runTransfer = [](const Context &ctx, Source &src,
+                        const std::string &hostname, int port,
+                        const std::vector<ServerPlayer *> &players) -> int {
+    if (players.empty()) {
+      src.failure("commands.transfer.error.no_players");
+      return 0;
+    }
+    std::vector<int> ids;
+    ids.reserve(players.size());
+    for (const ServerPlayer *p : players) {
+      if (p)
+        ids.push_back(p->id);
+    }
+    const int affected = ctx.transferPlayer
+                             ? ctx.transferPlayer(ids, hostname, port)
+                             : static_cast<int>(ids.size());
+    if (players.size() == 1 && players.front()) {
+      src.success("commands.transfer.success.single",
+                  {players.front()->username, hostname, std::to_string(port)},
+                  true);
+    } else {
+      src.success("commands.transfer.success.multiple",
+                  {std::to_string(affected), hostname, std::to_string(port)},
+                  true);
+    }
+    return affected;
+  };
+
+  dispatcher.registerCommand(
+      literal("transfer")
+          .requiresPermission(3)
+          .then(
+              argument("hostname", Node::ArgumentKind::StringQuotable)
+                  .executes([runTransfer](const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                    auto *sp = dynamic_cast<ServerPlayer *>(src.entity);
+                    if (!sp) {
+                      src.failure("permissions.requires.player");
+                      return 0;
+                    }
+                    return runTransfer(ctx, src, cc.getString("hostname"),
+                                       25565, {sp});
+                  })
+                  .then(
+                      argument("port", Node::ArgumentKind::Integer)
+                          .bounds(1.0, 65535.0)
+                          .executes([runTransfer](
+                                        const Context &ctx, Source &src,
+                                        const CommandContext &cc) -> int {
+                            auto *sp = dynamic_cast<ServerPlayer *>(src.entity);
+                            if (!sp) {
+                              src.failure("permissions.requires.player");
+                              return 0;
+                            }
+                            return runTransfer(ctx, src,
+                                               cc.getString("hostname"),
+                                               cc.getInt("port"), {sp});
+                          })
+                          .then(argument("players", Node::ArgumentKind::Players)
+                                    .executes([runTransfer](
+                                                  const Context &ctx,
+                                                  Source &src,
+                                                  const CommandContext &cc)
+                                                  -> int {
+                                      return runTransfer(
+                                          ctx, src, cc.getString("hostname"),
+                                          cc.getInt("port"),
+                                          cc.getSelector("players").findPlayers(
+                                              ctx, src));
+                                    })))));
+}
+
+// ---------------------------------------------------------------------------
+// 18. /fetchprofile
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string formatEntityUuidCanonical(const std::array<std::int32_t, 4> &w) {
+  std::uint32_t w0 = static_cast<std::uint32_t>(w[0]);
+  std::uint32_t w1 = static_cast<std::uint32_t>(w[1]);
+  std::uint32_t w2 = static_cast<std::uint32_t>(w[2]);
+  std::uint32_t w3 = static_cast<std::uint32_t>(w[3]);
+  char buf[40];
+  std::snprintf(buf, sizeof(buf),
+                "%08x-%04x-%04x-%04x-%04x%08x",
+                w0,
+                (w1 >> 16) & 0xffffu,
+                w1 & 0xffffu,
+                (w2 >> 16) & 0xffffu,
+                w2 & 0xffffu,
+                w3);
+  return std::string(buf);
+}
+
+const ServerPlayer *findOnlinePlayerByName(const Context &ctx, const Source &src,
+                                           std::string_view name) {
+  auto scan = [&](const World *w) -> const ServerPlayer * {
+    if (!w)
+      return nullptr;
+    for (const auto &ent : w->entities) {
+      if (ent && ent->isPlayer() && !ent->isRemoved()) {
+        const auto *sp = static_cast<const ServerPlayer *>(ent.get());
+        if (sp->username == name)
+          return sp;
+      }
+    }
+    return nullptr;
+  };
+  if (const auto *hit = scan(resolveWorld(ctx, src)))
+    return hit;
+  if (ctx.worlds) {
+    for (const auto &lvl : ctx.worlds->levels()) {
+      if (lvl && lvl->world) {
+        if (const auto *hit = scan(lvl->world.get()))
+          return hit;
+      }
+    }
+  }
+  return nullptr;
+}
+
+const ServerPlayer *
+findOnlinePlayerByUuid(const Context &ctx, const Source &src,
+                       const std::array<std::int32_t, 4> &words) {
+  auto scan = [&](const World *w) -> const ServerPlayer * {
+    if (!w)
+      return nullptr;
+    for (const auto &ent : w->entities) {
+      if (ent && ent->isPlayer() && !ent->isRemoved() && ent->uuid == words) {
+        return static_cast<const ServerPlayer *>(ent.get());
+      }
+    }
+    return nullptr;
+  };
+  if (const auto *hit = scan(resolveWorld(ctx, src)))
+    return hit;
+  if (ctx.worlds) {
+    for (const auto &lvl : ctx.worlds->levels()) {
+      if (lvl && lvl->world) {
+        if (const auto *hit = scan(lvl->world.get()))
+          return hit;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::optional<std::uint32_t> chatColorNameToRgb(std::string_view name) noexcept {
+  struct ColorPair {
+    std::string_view name;
+    std::uint32_t rgb;
+  };
+  static constexpr std::array<ColorPair, 16> kColors{{
+      {"black", 0x000000},
+      {"dark_blue", 0x0000AA},
+      {"dark_green", 0x00AA00},
+      {"dark_aqua", 0x00AAAA},
+      {"dark_red", 0xAA0000},
+      {"dark_purple", 0xAA00AA},
+      {"gold", 0xFFAA00},
+      {"gray", 0xAAAAAA},
+      {"dark_gray", 0x555555},
+      {"blue", 0x5555FF},
+      {"green", 0x55FF55},
+      {"aqua", 0x55FFFF},
+      {"red", 0xFF5555},
+      {"light_purple", 0xFF55FF},
+      {"yellow", 0xFFFF55},
+      {"white", 0xFFFFFF},
+  }};
+  for (const auto &c : kColors) {
+    if (c.name == name)
+      return c.rgb;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint32_t> parseHexColorArg(std::string_view raw) noexcept {
+  auto hexDigit = [](char c) -> int {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+      return 10 + (c - 'A');
+    return -1;
+  };
+  if (raw.size() == 3) {
+    const int r = hexDigit(raw[0]);
+    const int g = hexDigit(raw[1]);
+    const int b = hexDigit(raw[2]);
+    if (r < 0 || g < 0 || b < 0)
+      return std::nullopt;
+    return static_cast<std::uint32_t>(((r * 17) << 16) | ((g * 17) << 8) |
+                                      (b * 17));
+  }
+  if (raw.size() == 6) {
+    std::uint32_t rgb = 0;
+    for (char c : raw) {
+      const int d = hexDigit(c);
+      if (d < 0)
+        return std::nullopt;
+      rgb = (rgb << 4) | static_cast<std::uint32_t>(d);
+    }
+    return rgb;
+  }
+  return std::nullopt;
+}
+
+std::map<std::array<std::int32_t, 4>, Context::WaypointIcon> &
+fallbackWaypointMap() {
+  static std::map<std::array<std::int32_t, 4>, Context::WaypointIcon> map;
+  return map;
+}
+
+std::mutex &fallbackWaypointMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+
+bool isWaypointTransmitter(const Entity &e) {
+  if (e.isRemoved() || !e.isLiving())
+    return false;
+  const auto &living = static_cast<const LivingEntity &>(e);
+  const auto *inst =
+      living.attributes().getInstance(AttributeId::WaypointTransmitRange);
+  return inst != nullptr && inst->getValue() > 0.0;
+}
+
+} // namespace
+
+void registerFetchProfileCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("fetchprofile")
+          .requiresPermission(2)
+          .then(literal("name").then(
+              argument("name", Node::ArgumentKind::StringGreedy)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    const std::string &name = cc.getString("name");
+                    if (ctx.fetchProfile) {
+                      return ctx.fetchProfile(src, name, false) ? 1 : 0;
+                    }
+                    if (const ServerPlayer *sp =
+                            findOnlinePlayerByName(ctx, src, name)) {
+                      src.success("commands.fetchprofile.name.success",
+                                  {sp->username,
+                                   formatEntityUuidCanonical(sp->uuid)},
+                                  false);
+                      return 1;
+                    }
+                    src.failure("commands.fetchprofile.name.failure", {name});
+                    return 0;
+                  })))
+          .then(literal("id").then(
+              argument("id", Node::ArgumentKind::Uuid)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    const UuidValue &uuid = cc.getUuid("id");
+                    if (ctx.fetchProfile) {
+                      return ctx.fetchProfile(src, uuid.canonical, true) ? 1
+                                                                         : 0;
+                    }
+                    if (const ServerPlayer *sp =
+                            findOnlinePlayerByUuid(ctx, src, uuid.words)) {
+                      src.success("commands.fetchprofile.id.success",
+                                  {uuid.canonical, sp->username}, false);
+                      return 1;
+                    }
+                    src.failure("commands.fetchprofile.id.failure",
+                                {uuid.canonical});
+                    return 0;
+                  })))
+          .then(literal("entity").then(
+              argument("entity", Node::ArgumentKind::EntitySingle)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    CommandSyntaxError err;
+                    Entity *ent = cc.getSelector("entity")
+                                      .findSingleEntity(ctx, src, &err);
+                    if (!ent) {
+                      src.failure(err.key.empty()
+                                      ? "argument.entity.notfound.entity"
+                                      : err.key,
+                                  err.args);
+                      return 0;
+                    }
+                    if (!ent->isPlayer()) {
+                      src.failure("commands.fetchprofile.no_profile",
+                                  {cmdEntityDisplayName(*ent)});
+                      return 0;
+                    }
+                    const auto &sp = static_cast<const ServerPlayer &>(*ent);
+                    src.success("commands.fetchprofile.entity.success",
+                                {sp.username,
+                                 formatEntityUuidCanonical(sp.uuid)},
+                                false);
+                    return 1;
+                  }))));
+}
+
+// ---------------------------------------------------------------------------
+// 19. /waypoint
+// ---------------------------------------------------------------------------
+
+void registerWaypointCommand(Dispatcher &dispatcher) {
+  auto mutateWaypoint = [](const Context &ctx, Source &src,
+                           const CommandContext &cc, auto mutator) -> bool {
+    CommandSyntaxError err;
+    Entity *ent =
+        cc.getSelector("waypoint").findSingleEntity(ctx, src, &err);
+    if (!ent) {
+      src.failure(err.key.empty() ? "argument.entity.notfound.entity"
+                                  : err.key,
+                  err.args);
+      return false;
+    }
+    if (!isWaypointTransmitter(*ent)) {
+      src.failure("argument.waypoint.invalid");
+      return false;
+    }
+    Context::WaypointIcon iconCopy;
+    if (ctx.waypointIcons) {
+      auto &icon = (*ctx.waypointIcons)[ent->uuid];
+      mutator(icon);
+      iconCopy = icon;
+    } else {
+      std::lock_guard<std::mutex> lock(fallbackWaypointMutex());
+      auto &icon = fallbackWaypointMap()[ent->uuid];
+      mutator(icon);
+      iconCopy = icon;
+    }
+    if (ctx.waypointChanged)
+      ctx.waypointChanged(*ent, iconCopy);
+    return true;
+  };
+
+  dispatcher.registerCommand(
+      literal("waypoint")
+          .requiresPermission(2)
+          .then(literal("list").executes([](const Context &ctx, Source &src,
+                                            const CommandContext &) -> int {
+            World *w = resolveWorld(ctx, src);
+            if (!w)
+              return 0;
+            std::vector<std::string> names;
+            for (const auto &ent : w->entities) {
+              if (ent && isWaypointTransmitter(*ent))
+                names.push_back(cmdEntityDisplayName(*ent));
+            }
+            if (names.empty()) {
+              src.success("commands.waypoint.list.empty", {w->dimensionId()},
+                          false);
+              return 0;
+            }
+            std::string joined;
+            for (std::size_t i = 0; i < names.size(); ++i) {
+              if (i > 0)
+                joined += ", ";
+              joined += names[i];
+            }
+            src.success("commands.waypoint.list.success",
+                        {std::to_string(names.size()), w->dimensionId(), joined},
+                        false);
+            return static_cast<int>(names.size());
+          }))
+          .then(
+              literal("modify")
+                  .then(
+                      argument("waypoint", Node::ArgumentKind::EntitySingle)
+                          .then(
+                              literal("color")
+                                  .then(literal("reset").executes(
+                                      [mutateWaypoint](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                                        if (!mutateWaypoint(
+                                                ctx, src, cc,
+                                                [](Context::WaypointIcon &ic) {
+                                                  ic.color.reset();
+                                                })) {
+                                          return 0;
+                                        }
+                                        src.success(
+                                            "commands.waypoint.modify.color.reset",
+                                            {}, false);
+                                        return 0;
+                                      }))
+                                  .then(
+                                      literal("hex").then(
+                                          argument("color",
+                                                   Node::ArgumentKind::StringWord)
+                                              .executes([mutateWaypoint](
+                                                            const Context &ctx,
+                                                            Source &src,
+                                                            const CommandContext
+                                                                &cc) -> int {
+                                                const auto rgb =
+                                                    parseHexColorArg(
+                                                        cc.getString("color"));
+                                                if (!rgb) {
+                                                  src.failure(
+                                                      "argument.hexcolor.invalid");
+                                                  return 0;
+                                                }
+                                                if (!mutateWaypoint(
+                                                        ctx, src, cc,
+                                                        [rgb](
+                                                            Context::WaypointIcon
+                                                                &ic) {
+                                                          ic.color = *rgb;
+                                                        })) {
+                                                  return 0;
+                                                }
+                                                char hexBuf[8];
+                                                std::snprintf(hexBuf,
+                                                              sizeof(hexBuf),
+                                                              "%06X", *rgb);
+                                                src.success(
+                                                    "commands.waypoint.modify.color",
+                                                    {std::string(hexBuf)},
+                                                    false);
+                                                return 0;
+                                              })))
+                                  .then(
+                                      argument("color",
+                                               Node::ArgumentKind::Color)
+                                          .executes([mutateWaypoint](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext
+                                                            &cc) -> int {
+                                            const std::string &cname =
+                                                cc.getString("color");
+                                            const auto rgb =
+                                                chatColorNameToRgb(cname);
+                                            if (!rgb) {
+                                              src.failure(
+                                                  "argument.color.invalid",
+                                                  {cname});
+                                              return 0;
+                                            }
+                                            if (!mutateWaypoint(
+                                                    ctx, src, cc,
+                                                    [rgb](
+                                                        Context::WaypointIcon
+                                                            &ic) {
+                                                      ic.color = *rgb;
+                                                    })) {
+                                              return 0;
+                                            }
+                                            src.success(
+                                                "commands.waypoint.modify.color",
+                                                {cname}, false);
+                                            return 0;
+                                          })))
+                          .then(
+                              literal("style")
+                                  .then(literal("reset").executes(
+                                      [mutateWaypoint](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                                        if (!mutateWaypoint(
+                                                ctx, src, cc,
+                                                [](Context::WaypointIcon &ic) {
+                                                  ic.style = "minecraft:default";
+                                                })) {
+                                          return 0;
+                                        }
+                                        src.success(
+                                            "commands.waypoint.modify.style",
+                                            {}, false);
+                                        return 0;
+                                      }))
+                                  .then(literal("set").then(
+                                      argument("style",
+                                               Node::ArgumentKind::Identifier)
+                                          .executes([mutateWaypoint](
+                                                        const Context &ctx,
+                                                        Source &src,
+                                                        const CommandContext
+                                                            &cc) -> int {
+                                            const std::string styleId =
+                                                normalizeResourceId(
+                                                    cc.getString("style"));
+                                            if (!mutateWaypoint(
+                                                    ctx, src, cc,
+                                                    [&styleId](
+                                                        Context::WaypointIcon
+                                                            &ic) {
+                                                      ic.style = styleId;
+                                                    })) {
+                                              return 0;
+                                            }
+                                            src.success(
+                                                "commands.waypoint.modify.style",
+                                                {}, false);
+                                            return 0;
+                                          })))))));
+}
+
+// ---------------------------------------------------------------------------
+// 20. /dialog
+// ---------------------------------------------------------------------------
+
+void registerDialogCommand(Dispatcher &dispatcher) {
+  dispatcher.registerCommand(
+      literal("dialog")
+          .requiresPermission(2)
+          .then(literal("show").then(
+              argument("targets", Node::ArgumentKind::Players)
+                  .then(argument("dialog", Node::ArgumentKind::StringGreedy)
+                            .executes([](const Context &ctx, Source &src,
+                                         const CommandContext &cc) -> int {
+                              const auto players =
+                                  cc.getSelector("targets").findPlayers(ctx,
+                                                                        src);
+                              if (players.empty()) {
+                                src.failure("argument.entity.notfound.player");
+                                return 0;
+                              }
+                              std::vector<int> ids;
+                              ids.reserve(players.size());
+                              for (const ServerPlayer *p : players) {
+                                if (p)
+                                  ids.push_back(p->id);
+                              }
+                              const std::string &dialogSpec =
+                                  cc.getString("dialog");
+                              const int count =
+                                  ctx.showDialog
+                                      ? ctx.showDialog(ids, dialogSpec)
+                                      : static_cast<int>(ids.size());
+                              if (players.size() == 1 && players.front()) {
+                                src.success("commands.dialog.show.single",
+                                            {players.front()->username}, true);
+                              } else {
+                                src.success("commands.dialog.show.multiple",
+                                            {std::to_string(count)}, true);
+                              }
+                              return count;
+                            }))))
+          .then(literal("clear").then(
+              argument("targets", Node::ArgumentKind::Players)
+                  .executes([](const Context &ctx, Source &src,
+                               const CommandContext &cc) -> int {
+                    const auto players =
+                        cc.getSelector("targets").findPlayers(ctx, src);
+                    if (players.empty()) {
+                      src.failure("argument.entity.notfound.player");
+                      return 0;
+                    }
+                    std::vector<int> ids;
+                    ids.reserve(players.size());
+                    for (const ServerPlayer *p : players) {
+                      if (p)
+                        ids.push_back(p->id);
+                    }
+                    const int count = ctx.clearDialog
+                                          ? ctx.clearDialog(ids)
+                                          : static_cast<int>(ids.size());
+                    if (players.size() == 1 && players.front()) {
+                      src.success("commands.dialog.clear.single",
+                                  {players.front()->username}, true);
+                    } else {
+                      src.success("commands.dialog.clear.multiple",
+                                  {std::to_string(count)}, true);
+                    }
+                    return count;
+                  }))));
 }
 
 } // namespace tuff::command

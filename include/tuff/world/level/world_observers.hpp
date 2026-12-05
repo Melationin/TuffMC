@@ -3,16 +3,19 @@
 // 从 `World` 头文件解耦所有 `std::function` 回调，减少头文件体积并消除 128 个 TU 对
 // `std::function` 实例化与完整观测目标类型头文件的依赖。
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/tickets.hpp"
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace tuff {
 
 struct BlockEntity;
+struct CustomBossBar;
 class Entity;
 struct EntitySoundBroadcast;
 enum class GameEventId : std::uint8_t;
@@ -24,6 +27,7 @@ struct SoundBroadcast;
 struct SystemChatBroadcast;
 struct TitleBroadcast;
 class World;
+class WorldBorder;
 
 struct WorldObservers {
   std::function<void(World &)> blockEntityTicker;
@@ -91,6 +95,24 @@ struct WorldObservers {
   std::function<void(const TitleBroadcast &)> titleObserver;
   std::function<void(const SystemChatBroadcast &)> systemChatObserver;
   std::function<int(World &, std::string_view id, bool isTag)> functionExecutor;
+  // 龙战竞技场票据（对应 EnderDragonFight.java:184,222 TicketType.DRAGON 半径 9）。
+  std::function<void(bool active, ChunkTicketPos center, int radius)>
+      dragonTicketObserver;
+  // 世界边界配置变更通知（由 WorldBorder setter 在挂载后触发）。
+  std::function<void(const WorldBorder &)> worldBorderObserver;
+  // 计分板实况变更通知（objective / display_slot / score / team）。
+  std::function<void(std::string_view kind, std::string_view name)>
+      scoreboardObserver;
+  // BossBar 生命周期与进度/属性变更通知（op 对应 BossEventOperation 0..5）。
+  std::function<void(const CustomBossBar &, std::uint8_t op)> bossBarObserver;
+  // 实体拴绳挂接/解除通知（holderId == 0 表示解除）。
+  std::function<void(int leasheeId, int holderId)> entityLeashObserver;
+  // 实体受击伤害事件通知（对应 ClientboundDamageEventPacket 载荷）。
+  std::function<void(int entityId, int sourceTypeId, int causeId, int directId,
+                     std::optional<Vec3> sourcePos)>
+      damageEventObserver;
+  // 对应 ServerChunkCache.hasActiveTickets()：存在 KeepDimensionActive 票据时返回 true。
+  std::function<bool()> hasActiveTickets;
 };
 
 } // namespace tuff
