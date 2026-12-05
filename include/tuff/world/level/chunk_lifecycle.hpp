@@ -6,6 +6,7 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/chunk/atomic_journal.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
+#include "tuff/world/chunk/region.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/chunk/terrain_codec.hpp"
@@ -106,9 +107,12 @@ public:
   virtual bool hasFailedWrites() const { return false; }
   virtual std::vector<AsyncChunkWriteFailure> failedWrites() const { return {}; }
   virtual std::size_t retryFailed() { return 0; }
+  // 返回 true 表示底层存储内部已按 region/坐标做好线程安全隔离，允许
+  // ChunkLifecycleController 与 SerializedChunkStore 多线程并发读写不同坐标/地区。
+  virtual bool supportsConcurrentAccess() const noexcept { return false; }
 };
 
-// 控制器在同一条单 I/O worker 线程上串行执行地形（`region/`）与实体（`entities/`）读写。
+// 控制器在后台 I/O 线程上执行地形（`region/`）与实体（`entities/`）读写。
 class RawEntityStore {
 public:
   virtual ~RawEntityStore() = default;
@@ -116,35 +120,41 @@ public:
   virtual StoreWriteResult writeEntities(
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) = 0;
+  virtual bool supportsConcurrentAccess() const noexcept { return false; }
 };
 
 class RegionEntityStore final : public RawEntityStore {
 public:
   explicit RegionEntityStore(std::filesystem::path entityDirectory);
+  ~RegionEntityStore() override;
   StoreReadResult readEntities(const ChunkTicketPos &position) override;
   StoreWriteResult writeEntities(
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) override;
+  bool supportsConcurrentAccess() const noexcept override { return true; }
 
 private:
   std::filesystem::path entityDirectory_;
+  std::unique_ptr<region::RegionFileCache> cache_;
 };
 
 class RegionFileStore final : public RawChunkStore {
 public:
   explicit RegionFileStore(std::filesystem::path regionDirectory);
+  ~RegionFileStore() override;
   StoreReadResult readChunk(const ChunkTicketPos &position) override;
   StoreWriteResult writeChunk(const ChunkTicketPos &position,
                               std::span<const std::uint8_t> nbt,
                               int timestampSeconds) override;
+  bool supportsConcurrentAccess() const noexcept override { return true; }
 
 private:
   std::filesystem::path regionDirectory_;
+  std::unique_ptr<region::RegionFileCache> cache_;
 };
 
-// 跨线程串行化同一 region 目录的读写：ChunkLifecycleController 的单 I/O worker
-// 与专用世界生成线程共享同一个实例，保证任何时刻只有一个线程打开/改写 region 文件。
-// 存在原因：26.1 的 RegionFile 头部扇区分配不是并发的；生成线程只读也必须与写盘互斥。
+// 跨线程协调同一 region 目录的读写：当底层 store 支持并发（RegionFileStore）时，
+// 读盘全无锁并发、写盘按区块条带锁并发；对非线程安全的自定义/测试 store 保持全局串行。
 class SerializedChunkStore final : public RawChunkStore {
 public:
   static constexpr std::size_t kDefaultRetainedChunks = 128;
@@ -166,6 +176,7 @@ public:
   bool hasFailedWrites() const override;
   std::vector<AsyncChunkWriteFailure> failedWrites() const override;
   std::size_t retryFailed() override;
+  bool supportsConcurrentAccess() const noexcept override;
 
 private:
   struct Impl;
@@ -395,6 +406,7 @@ public:
   std::size_t activeEntryCountForTest() const;
   std::size_t workerLedgerCountForTest();
   std::size_t templateCountForTest();
+  std::size_t ioWorkerCountForTest() const;
 
   // 停止接收新请求，排空已受理的后台命令后等待 I/O worker 线程退出。
   // 正常主循环运行期间绝不阻塞等待磁盘。

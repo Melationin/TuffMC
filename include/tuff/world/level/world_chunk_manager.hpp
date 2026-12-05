@@ -80,7 +80,9 @@ struct ChunkShutdownResult {
 struct AutosaveLimits {
   std::size_t maxCandidateChecks = std::numeric_limits<std::size_t>::max();
   std::size_t maxSubmissions = std::numeric_limits<std::size_t>::max();
-  std::size_t maxInFlightSaves = std::numeric_limits<std::size_t>::max();
+  // 有界在途写盘窗口：保持多线程 I/O 与批量 WAL 满载，同时防止大批玩家同刻离线时
+  // 瞬间将数千块地形/光照快照全堆进队列造成 HWM 尖峰。
+  std::size_t maxInFlightSaves = 512;
   std::chrono::milliseconds candidateTimeBudget{0};
   std::chrono::milliseconds cooldown{10000};
   std::chrono::milliseconds failureBackoff{1000};

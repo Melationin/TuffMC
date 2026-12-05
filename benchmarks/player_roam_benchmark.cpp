@@ -393,10 +393,19 @@ int main(int argc, char **argv) {
     {
       const double elapsedSec =
           std::chrono::duration<double>(Clock::now() - t0).count();
-      std::printf("  close_ok=%d unsaved=%zu world_chunks=%zu holders=%zu ent=%zu elapsed=%.1fs\n",
+      const auto ls = world.lightService() ? world.lightService()->stats()
+                                           : LightService::Stats{};
+      const std::size_t scratchBytes =
+          world.lightService()
+              ? world.lightService()->scratchTaskQueueBytesForTesting()
+              : 0;
+      std::printf("  close_ok=%d unsaved=%zu world_chunks=%zu holders=%zu ent=%zu "
+                  "light_q=%zu light_scratch=%.1fMB elapsed=%.1fs\n",
                   closeRes.complete ? 1 : 0, closeRes.unsavedChunks.size(),
                   world.chunkMap().worldIndex().size(),
                   world.chunkMap().holderCount(), world.entities.size(),
+                  ls.lightQueueEntries,
+                  static_cast<double>(scratchBytes) / 1048576.0,
                   elapsedSec);
     }
     printStage("7_after_mgr_close");

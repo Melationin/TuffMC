@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -102,5 +103,34 @@ WriteResult writeChunkNbt(const std::filesystem::path &regionDirectory,
                           std::span<const std::uint8_t> nbt,
                           int timestampSeconds = 0,
                           std::optional<Compression> compression = std::nullopt);
+
+// 线程安全的地区文件缓存（对齐原版 `RegionFileStorage` / Paper 分片锁模型）：
+// - 维护 LRU 上限（默认 256）个常开 `.mca` 文件描述符与内存 8 KiB 头部/扇区位图；
+// - 压缩与解压在锁外全并行执行，文件读写按 `(regionX, regionZ)` 独立加锁互不阻塞；
+// - Linux 下使用 `pread`/`pwrite` 定点读写，避免每区块反复 open/read-8K/write-8K/close。
+class RegionFileCache {
+public:
+  static constexpr std::size_t kDefaultMaxOpenFiles = 256;
+
+  explicit RegionFileCache(std::filesystem::path directory,
+                           std::size_t maxOpenFiles = kDefaultMaxOpenFiles);
+  ~RegionFileCache();
+
+  RegionFileCache(const RegionFileCache &) = delete;
+  RegionFileCache &operator=(const RegionFileCache &) = delete;
+
+  ReadResult readChunk(int chunkX, int chunkZ);
+  WriteResult writeChunk(int chunkX, int chunkZ,
+                         std::span<const std::uint8_t> nbt,
+                         int timestampSeconds = 0,
+                         std::optional<Compression> compression = std::nullopt);
+  void syncRegion(int regionX, int regionZ);
+  void syncAll();
+  void clear();
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 } // namespace tuff::region

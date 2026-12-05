@@ -1132,3 +1132,24 @@
     - 3 趟往返稳态完全持平：`2_leg1_gen_settle` `je_alloc=1,177.3 MB / RSS=1,354.2 MB`（`loaded=7,438`）→ `3_leg2_back_settle` `1,189.7 MB / 1,433.4 MB`（`6,945`）→ `4_leg3_fwd_settle` **`1,196.0 MB / 1,415.6 MB`**（`loaded=6,536`，`holders=17,501`，`ent=1,167`）；
     - 全员离线 `6_post_purge`：`je_alloc` 降至 `186.7 MB`（-84.4%）、`RSS` 降至 `381.3 MB`（-73.1%）；`close_ok=1 unsaved=0`；全析构 `11_after_reg_del` **`je_alloc=15.8 MB`**（空基线 `15.9 MB`，零泄漏）。
 - **明确没做**：未加回有界写队列背压（导致 10 玩家同刻全断连刷盘 6,536 块时瞬时 `HWM` 尖峰至 `5,225.2 MB`，稳态漫游 `HWM` 为 `1,985.0 MB`）；未裁剪 10 玩家 `holders - loaded ≈ 10,965` 缓冲 `ProtoChunk` 内存；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。
+
+### 2026-12-06 | 多线程区块 I/O + `RegionFileCache` 分片常开 FD + `AtomicJournal` 去重 `fsync`（方案 1）
+- **Commit**：待填（见本条目对应提交）
+- **范围**：
+  1. **`RegionFileCache`（按 region 分片锁 + LRU 256 常开 FD + `pread`/`pwrite`）**：
+     - `include/tuff/world/chunk/region.hpp` / `src/world/chunk/region.cpp`：新增线程安全的 `tuff::region::RegionFileCache`，维护 LRU-256 常开 `.mca` FD、内存 8 KiB 头部与 `SectorBitmap`（`liveFiles` `weak_ptr` 防 LRU 驱逐重入竞态）；`zlib`/`lz4` 压缩解压完全在 `fileMutex` 锁外全并行执行；写入仅定点 `pwrite` 新扇区 + 4B 位置 + 4B 时间戳，提交后再释放旧扇区。
+  2. **`ChunkLifecycleController` 多线程按坐标邮箱调度 + `SerializedChunkStore` 并发化**：
+     - `include/tuff/world/level/chunk_lifecycle.hpp` / `src/world/level/chunk_lifecycle.cpp`：`RawChunkStore` / `RawEntityStore` 新增 `supportsConcurrentAccess()`；`RegionFileStore` / `RegionEntityStore` 接入 `RegionFileCache` 并声明支持并发；`SerializedChunkStore` 对并发 store 取消读盘全局锁、写盘改用 64 路条带锁；`ChunkLifecycleController` 对并发 store 自动启用 `clamp(hw/4, 2, 6)` 条 I/O worker（mock store 仍保单线程契约），采用 per-coordinate mailbox 保证同坐标严格 FIFO，并保持读任务优先于写任务、`AtomicJournal` 批量上限提升至 64。
+  3. **`AtomicJournal` 按批去重 `fsync` + `WorldChunkManager` 写背压 + `LightService` 空表自动缩容队列**：
+     - `src/world/chunk/atomic_journal.cpp`：`commit()` Apply 阶段去重涉及的 `.mca` 文件与目录，整批写完后再各自 `fsync` 一次（保持崩溃恢复与故障注入语义不变，大幅减少重复 `fsync`）；
+     - `include/tuff/world/level/world_chunk_manager.hpp`：默认 `AutosaveLimits::maxInFlightSaves = 512`；
+     - `src/world/light/service.cpp`：`directChunks` 归零时自动调用 `compactScratchTaskQueues()` 立刻回收传播器临时队列内存。
+  4. **新增并发单测**：`tests/chunk_lifecycle_tests.cpp` 新增 `testConcurrentRegionFileCacheAndMultiWorkerIo()`（8 线程跨 8 region + `maxOpenFiles=4` 压测 + 多 worker 跨 6 region 并发读改存驱逐校验）。
+- **测试与 10 玩家基准结果（按用户要求仅跑针对性测试）**：
+  - 7 项针对性 CTest 全部通过（`1.27 s`）：`light`、`region`、`datafixer_and_atomic_save`、`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`storage`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8` 与改造前 (`6adaeaa`) 对比：
+    - 总耗时：**`574.9 s` → `293.1 s`（加速 ~2.0×）**；
+    - 稳态 `4_leg3_fwd_settle`：`je_alloc` `1,196.0 MB` → **`1,135.2 MB`**（`loaded=6,887`、`RSS=1,473.6 MB`）；
+    - 全离线 `close()` 后 `7_after_mgr_close`：`je_alloc` `117.0 MB` → **`92.7 MB`**，其中 `LightService` 残留 `35.6 MB` → **`12.2 MB`**（`light_scratch=0.1 MB`）；
+    - 全析构 `11_after_reg_del`：**`15.0 MB`**（空基线 `15.9 MB`，零泄漏）。
+- **明确没做**：未引入 `io_uring`/协程；`AtomicJournal::commit()` 内 Apply 阶段写盘仍受单 `journalWorldMutex` 串行约束且默认压缩仍为 `zlib`（切换 26.1 原生 `lz4` 或平行 Apply 可进一步压低落盘耗时）；未改造单线程 `LightService` 在 10 玩家高速移动时的瞬时队列峰值（`HWM=4,940.5 MB`）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

@@ -1535,6 +1535,130 @@ void testDirectGeneratedChunkAndLz4LosslessTemplate() {
   controller.close();
 }
 
+void testConcurrentRegionFileCacheAndMultiWorkerIo(
+    const std::filesystem::path &scratch) {
+  // 1) RegionFileCache 多线程并发读写与小 LRU 上限驱逐安全校验。
+  const std::filesystem::path cacheDir = scratch / "concurrent_region_cache";
+  std::filesystem::remove_all(cacheDir);
+  {
+    region::RegionFileCache cache(cacheDir, /*maxOpenFiles=*/4);
+    constexpr int kThreads = 8;
+    constexpr int kChunksPerThread = 24;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    std::atomic<bool> failed{false};
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t] {
+        try {
+          for (int i = 0; i < kChunksPerThread; ++i) {
+            const int rx = (t + i) % 8 - 4;
+            const int rz = (t * 3 + i) % 4 - 2;
+            const int cx = rx * 32 + (t * 2 + (i & 1));
+            const int cz = rz * 32 + i;
+            const std::vector<std::uint8_t> payload = makeChunkNbt({cx, cz});
+            const auto wr1 = cache.writeChunk(cx, cz, payload, 1000 + i);
+            if (!wr1.wrote) {
+              failed.store(true);
+              return;
+            }
+            // 重写同一槽位以验证扇区位图安全分配与旧扇区释放。
+            const auto wr2 = cache.writeChunk(cx, cz, payload, 2000 + i);
+            if (!wr2.wrote) {
+              failed.store(true);
+              return;
+            }
+            const auto rd = cache.readChunk(cx, cz);
+            if (rd.status != region::ReadStatus::Found || rd.nbt != payload) {
+              failed.store(true);
+              return;
+            }
+          }
+        } catch (...) {
+          failed.store(true);
+        }
+      });
+    }
+    for (auto &w : workers)
+      w.join();
+    require(!failed.load(), "concurrent RegionFileCache reads/writes succeeded");
+    cache.syncAll();
+  }
+
+  // 2) ChunkLifecycleController 面对真实 RegionFileStore 启用多线程池并跨多 region 并发落盘/重载。
+  const std::filesystem::path worldDir = scratch / "multi_worker_world";
+  const std::filesystem::path regionDir = worldDir / "region";
+  std::filesystem::remove_all(worldDir);
+  std::filesystem::create_directories(regionDir);
+
+  std::vector<ChunkTicketPos> coords;
+  for (int rx = -1; rx <= 1; ++rx) {
+    for (int rz = -1; rz <= 0; ++rz) {
+      for (int lx = 0; lx < 6; ++lx) {
+        const ChunkTicketPos pos{rx * 32 + lx, rz * 32 + (lx & 3)};
+        coords.push_back(pos);
+        const auto wr = region::writeChunkNbt(regionDir, pos.x, pos.z,
+                                              makeChunkNbt(pos), 100);
+        require(wr.wrote, "seed multi-region chunk on disk");
+      }
+    }
+  }
+
+  {
+    Installs installs;
+    ChunkLifecycleController controller(regionDir, callbacksFor(installs));
+    require(controller.ioWorkerCountForTest() >= 2,
+            "real RegionFileStore activates multi-threaded I/O worker pool");
+    for (const ChunkTicketPos &pos : coords)
+      require(controller.updateDemand(pos, LoadLevel), "demand multi-region chunk");
+    require(waitUntil(controller,
+                      [&] {
+                        return static_cast<std::size_t>(installs.count) ==
+                               coords.size();
+                      }),
+            "all multi-region chunks loaded concurrently");
+
+    for (const ChunkTicketPos &pos : coords) {
+      require(controller.requestSave(
+                  pos, 1,
+                  std::vector<terrain::BlockEdit>{
+                      {0, 0, BlockState("minecraft:diamond_block")}}),
+              "save multi-region chunk edit");
+    }
+    require(waitUntil(controller, [&] {
+              for (const ChunkTicketPos &pos : coords) {
+                const auto st = controller.status(pos);
+                if (!st || st->savedDirtyVersion < 1)
+                  return false;
+              }
+              return true;
+            }),
+            "all multi-region edits saved through batched journal");
+
+    for (const ChunkTicketPos &pos : coords)
+      require(controller.updateDemand(pos, NoDemand), "release multi-region chunk");
+    require(waitUntil(controller,
+                      [&] { return controller.activeEntryCountForTest() == 0; }),
+            "all multi-region chunks evicted cleanly");
+    require(controller.workerLedgerCountForTest() == 0 &&
+                controller.templateCountForTest() == 0,
+            "multi-worker ledgers and templates fully drained");
+    controller.close();
+  }
+
+  // 重新从磁盘校验所有跨 region 修改均已持久化。
+  for (const ChunkTicketPos &pos : coords) {
+    const auto rd = region::readChunkNbt(regionDir, pos.x, pos.z);
+    require(rd.status == region::ReadStatus::Found, "reloaded multi-region chunk");
+    const terrain::DecodedChunk dec = terrain::decodeChunkNbt(rd.nbt);
+    require(dec.status == terrain::DecodeStatus::Ok &&
+                !dec.sections.empty() && dec.sections[0].blockStates &&
+                dec.sections[0].blockStates
+                        ->palette[dec.sections[0].blockStates->cell(0)]
+                        .name == "minecraft:diamond_block",
+            "multi-region concurrent edit persisted accurately");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1561,6 +1685,7 @@ int main(int argc, char **argv) {
     testLightPatchRoundTrip();
     testGeneratedChunkHandoffAndTemplate();
     testDirectGeneratedChunkAndLz4LosslessTemplate();
+    testConcurrentRegionFileCacheAndMultiWorkerIo(scratch);
     testSerializedChunkStoreRetainedQueueAndPartialLoad();
     testSerializedChunkStoreFailureTrackingAndVersioning();
     if (argc == 3)

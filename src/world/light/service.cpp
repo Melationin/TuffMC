@@ -2253,7 +2253,7 @@ LightService::Impl::processBatch(std::vector<PendingChunk> &batch) {
     deferredSkyCells.erase(key);
   }
   if (!prepared.removed.empty() && directChunks.empty()) {
-    compactWorkerContainers();
+    compactScratchTaskQueues();
   }
   return prepared;
 }

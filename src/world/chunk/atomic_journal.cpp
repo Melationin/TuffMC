@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <unordered_map>
 
@@ -345,7 +346,9 @@ void applyFilePayloadEntry(const std::filesystem::path &worldDir,
 
 void applyChunkPayloadEntry(const std::filesystem::path &worldDir,
                             const AtomicJournalChunkEntry &entry,
-                            const AtomicJournalCommitOptions &options) {
+                            const AtomicJournalCommitOptions &options,
+                            std::set<std::filesystem::path> *deferredFiles = nullptr,
+                            std::set<std::filesystem::path> *deferredDirs = nullptr) {
   const std::filesystem::path relDir =
       validateRelativeSubPath(entry.relativeRegionDir);
   const std::filesystem::path regionDir = worldDir / relDir;
@@ -366,8 +369,13 @@ void applyChunkPayloadEntry(const std::filesystem::path &worldDir,
   }
   const region::ChunkSlot slot =
       region::locateChunk(regionDir, entry.chunkX, entry.chunkZ);
-  syncExistingFile(slot.path);
-  syncDirectory(regionDir);
+  if (deferredFiles && deferredDirs) {
+    deferredFiles->insert(slot.path);
+    deferredDirs->insert(regionDir);
+  } else {
+    syncExistingFile(slot.path);
+    syncDirectory(regionDir);
+  }
 }
 
 using VariantEntry = std::variant<AtomicJournalFileEntry, AtomicJournalChunkEntry>;
@@ -605,20 +613,33 @@ bool AtomicJournal::commit(const AtomicJournalCommitOptions &options) {
   if (options.faultPoint == AtomicJournalFaultPoint::AfterCommitMarker)
     return false;
 
-  // Phase 2 (Apply): apply all staged payloads, sync targets, then remove .commit then .wal.
+  // Phase 2 (Apply): apply all staged payloads, sync each unique touched .mca/dir once,
+  // then remove .commit before .wal so crash safety holds without O(N) duplicate fsyncs.
+  std::set<std::filesystem::path> touchedChunkFiles;
+  std::set<std::filesystem::path> touchedChunkDirs;
+  auto flushTouchedChunkSyncs = [&]() {
+    for (const auto &p : touchedChunkFiles)
+      syncExistingFile(p);
+    for (const auto &d : touchedChunkDirs)
+      syncDirectory(d);
+    touchedChunkFiles.clear();
+    touchedChunkDirs.clear();
+  };
   for (std::size_t i = 0; i < entries_.size(); ++i) {
     const auto &entry = entries_[i];
     if (std::holds_alternative<AtomicJournalFileEntry>(entry)) {
       applyFilePayloadEntry(worldDir_, std::get<AtomicJournalFileEntry>(entry));
     } else {
       applyChunkPayloadEntry(worldDir_, std::get<AtomicJournalChunkEntry>(entry),
-                             options);
+                             options, &touchedChunkFiles, &touchedChunkDirs);
     }
     if (options.faultPoint == AtomicJournalFaultPoint::AfterPartialApply &&
         (i + 1) >= options.faultAfterApplyCount) {
+      flushTouchedChunkSyncs();
       return false;
     }
   }
+  flushTouchedChunkSyncs();
 
   // Unlink .commit BEFORE .wal so crash between unlinks discards already-applied .wal cleanly.
   std::error_code ec;

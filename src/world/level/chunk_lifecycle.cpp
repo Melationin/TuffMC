@@ -110,12 +110,14 @@ ChunkLoadFailure mapReadFailure(StoreReadStatus status) {
 } // namespace
 
 RegionFileStore::RegionFileStore(std::filesystem::path regionDirectory)
-    : regionDirectory_(std::move(regionDirectory)) {}
+    : regionDirectory_(std::move(regionDirectory)),
+      cache_(std::make_unique<region::RegionFileCache>(regionDirectory_)) {}
+
+RegionFileStore::~RegionFileStore() = default;
 
 StoreReadResult RegionFileStore::readChunk(const ChunkTicketPos &position) {
   try {
-    region::ReadResult raw =
-        region::readChunkNbt(regionDirectory_, position.x, position.z);
+    region::ReadResult raw = cache_->readChunk(position.x, position.z);
     StoreReadResult result;
     result.status =
         raw.status == region::ReadStatus::Found
@@ -137,8 +139,8 @@ StoreWriteResult RegionFileStore::writeChunk(
     const ChunkTicketPos &position, std::span<const std::uint8_t> bytes,
     int timestampSeconds) {
   try {
-    region::WriteResult raw = region::writeChunkNbt(
-        regionDirectory_, position.x, position.z, bytes, timestampSeconds);
+    region::WriteResult raw =
+        cache_->writeChunk(position.x, position.z, bytes, timestampSeconds);
     return {raw.wrote, raw.cleanupPending,
             raw.cleanupPending ? raw.warning : std::string{}};
   } catch (const std::exception &error) {
@@ -169,8 +171,9 @@ struct SerializedChunkStore::Impl {
 
   Impl(std::shared_ptr<RawChunkStore> innerStore, std::size_t retained,
        std::size_t maxRetries)
-      : inner(std::move(innerStore)), retainedChunks(retained),
-        maxAutoRetries(maxRetries) {
+      : inner(std::move(innerStore)),
+        innerConcurrent(inner && inner->supportsConcurrentAccess()),
+        retainedChunks(retained), maxAutoRetries(maxRetries) {
     if (!inner)
       throw std::invalid_argument("serialized chunk store requires inner store");
     worker = std::thread([this] { runWriter(); });
@@ -270,6 +273,12 @@ struct SerializedChunkStore::Impl {
     }
   }
 
+  std::mutex &writeMutexFor(std::uint64_t key) noexcept {
+    if (!innerConcurrent)
+      return ioMutex;
+    return writeStripes[(key * 0x9E3779B97F4A7C15ull) >> 58];
+  }
+
   StoreReadResult readChunk(const ChunkTicketPos &position) {
     const std::uint64_t key = packKey(position);
     {
@@ -277,6 +286,8 @@ struct SerializedChunkStore::Impl {
       if (auto it = cache.find(key); it != cache.end())
         return {StoreReadStatus::Found, it->second.bytes, {}};
     }
+    if (innerConcurrent)
+      return inner->readChunk(position);
     std::lock_guard ioLock(ioMutex);
     return inner->readChunk(position);
   }
@@ -292,7 +303,7 @@ struct SerializedChunkStore::Impl {
           position, key, std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
           timestampSeconds);
     }
-    std::lock_guard ioLock(ioMutex);
+    std::lock_guard ioLock(writeMutexFor(key));
     std::vector<std::uint8_t> localBytes;
     int localTs = timestampSeconds;
     {
@@ -414,7 +425,7 @@ struct SerializedChunkStore::Impl {
       }
 
       {
-        std::lock_guard ioLock(ioMutex);
+        std::lock_guard ioLock(writeMutexFor(item.key));
         std::vector<std::uint8_t> localBytes;
         int localTs = 0;
         bool shouldWrite = false;
@@ -478,9 +489,11 @@ struct SerializedChunkStore::Impl {
   }
 
   std::shared_ptr<RawChunkStore> inner;
+  bool innerConcurrent = false;
   std::size_t retainedChunks = kDefaultRetainedChunks;
   std::size_t maxAutoRetries = 0;
   std::mutex ioMutex;
+  std::array<std::mutex, 64> writeStripes;
   mutable std::mutex mutex;
   std::condition_variable cv;
   FlatHashMap<std::uint64_t, std::uint64_t> latestVersions;
@@ -534,15 +547,20 @@ std::size_t SerializedChunkStore::retryFailed() {
   return impl_->retryFailed();
 }
 
-RegionEntityStore::RegionEntityStore(
-    std::filesystem::path entityDirectory)
-    : entityDirectory_(std::move(entityDirectory)) {}
+bool SerializedChunkStore::supportsConcurrentAccess() const noexcept {
+  return impl_->innerConcurrent;
+}
+
+RegionEntityStore::RegionEntityStore(std::filesystem::path entityDirectory)
+    : entityDirectory_(std::move(entityDirectory)),
+      cache_(std::make_unique<region::RegionFileCache>(entityDirectory_)) {}
+
+RegionEntityStore::~RegionEntityStore() = default;
 
 StoreReadResult RegionEntityStore::readEntities(
     const ChunkTicketPos &position) {
   try {
-    region::ReadResult raw =
-        region::readChunkNbt(entityDirectory_, position.x, position.z);
+    region::ReadResult raw = cache_->readChunk(position.x, position.z);
     StoreReadResult result;
     result.status =
         raw.status == region::ReadStatus::Found
@@ -564,8 +582,8 @@ StoreWriteResult RegionEntityStore::writeEntities(
     const ChunkTicketPos &position, std::span<const std::uint8_t> bytes,
     int timestampSeconds) {
   try {
-    region::WriteResult raw = region::writeChunkNbt(
-        entityDirectory_, position.x, position.z, bytes, timestampSeconds);
+    region::WriteResult raw =
+        cache_->writeChunk(position.x, position.z, bytes, timestampSeconds);
     return {raw.wrote, raw.cleanupPending,
             raw.cleanupPending ? raw.warning : std::string{}};
   } catch (const std::exception &error) {
@@ -606,7 +624,18 @@ public:
         hasGenerator_(static_cast<bool>(callbacks_.requestGeneration)) {
     if (!store_)
       throw std::invalid_argument("chunk lifecycle requires a raw store");
-    worker_ = std::thread([this] { runWorker(); });
+    const bool allConcurrent =
+        store_->supportsConcurrentAccess() &&
+        (!entityStore_ || entityStore_->supportsConcurrentAccess()) &&
+        (!poiStore_ || poiStore_->supportsConcurrentAccess());
+    std::size_t workerCount = 1;
+    if (allConcurrent) {
+      const unsigned hc = std::thread::hardware_concurrency();
+      workerCount = std::clamp<std::size_t>(hc / 4u, 2u, 6u);
+    }
+    workers_.reserve(workerCount);
+    for (std::size_t i = 0; i < workerCount; ++i)
+      workers_.emplace_back([this] { runWorker(); });
   }
 
   ~Impl() { close(); }
@@ -961,6 +990,7 @@ public:
     const WorkerLedgerSample sample = sampleWorkerLedger();
     return sample.templates + sample.entityTemplates;
   }
+  std::size_t ioWorkerCountForTest() const noexcept { return workers_.size(); }
 
   void close() {
     {
@@ -970,18 +1000,23 @@ public:
       stopping_ = true;
     }
     commandReady_.notify_all();
-    if (worker_.joinable())
-      worker_.join();
+    for (std::thread &worker : workers_) {
+      if (worker.joinable())
+        worker.join();
+    }
     // No worker remains to consume DropTemplate. Release its owned roots and
     // version bookkeeping now; main-side status remains available for cleanup.
-    templates_.clear();
-    templates_.rehash(0);
-    entityTemplates_.clear();
-    entityTemplates_.rehash(0);
-    workerEpochs_.clear();
-    workerEpochs_.rehash(0);
-    workerWrittenVersions_.clear();
-    workerWrittenVersions_.rehash(0);
+    {
+      std::lock_guard lock(ledgerMutex_);
+      templates_.clear();
+      templates_.rehash(0);
+      entityTemplates_.clear();
+      entityTemplates_.rehash(0);
+      workerEpochs_.clear();
+      workerEpochs_.rehash(0);
+      workerWrittenVersions_.clear();
+      workerWrittenVersions_.rehash(0);
+    }
     pendingGenerated_.clear();
     pendingGenerated_.rehash(0);
   }
@@ -1128,10 +1163,50 @@ private:
       std::lock_guard lock(commandMutex_);
       if (stopping_)
         return false;
-      commands_.push_back(std::move(command));
+      const ChunkTicketPos pos = command.position;
+      auto &q = coordMailboxes_[pos];
+      const bool wasEmpty = q.empty();
+      q.push_back(std::move(command));
+      if (wasEmpty && !activeCoords_.contains(pos)) {
+        if (q.front().kind == CommandKind::Save)
+          readySaveCoords_.push_back(pos);
+        else
+          readyReadCoords_.push_back(pos);
+      }
     }
     commandReady_.notify_one();
     return true;
+  }
+
+  void releaseCoordsLocked(std::span<const ChunkTicketPos> positions) {
+    bool woke = false;
+    for (const ChunkTicketPos &pos : positions) {
+      activeCoords_.erase(pos);
+      auto it = coordMailboxes_.find(pos);
+      if (it != coordMailboxes_.end()) {
+        if (it->second.empty()) {
+          coordMailboxes_.erase(it);
+        } else {
+          if (it->second.front().kind == CommandKind::Save)
+            readySaveCoords_.push_back(pos);
+          else
+            readyReadCoords_.push_back(pos);
+          woke = true;
+        }
+      }
+    }
+    maybeShrinkEmptyMap(coordMailboxes_);
+    maybeShrinkEmptyMap(activeCoords_);
+    if (coordMailboxes_.empty() && activeCoords_.empty()) {
+      idleCv_.notify_all();
+      if (stopping_)
+        commandReady_.notify_all();
+    } else if (woke) {
+      if (positions.size() > 1)
+        commandReady_.notify_all();
+      else
+        commandReady_.notify_one();
+    }
   }
 
   void post(Result result) {
@@ -1140,22 +1215,23 @@ private:
   }
 
   WorkerLedgerSample sampleWorkerLedger() {
-    WorkerLedgerSample empty;
     {
-      std::lock_guard lock(sampleMutex_);
-      sample_.reset();
+      std::unique_lock lock(commandMutex_);
+      idleCv_.wait(lock, [this] {
+        return coordMailboxes_.empty() && activeCoords_.empty();
+      });
     }
-    if (!enqueue(Command::ledgerSample()))
-      return empty;
-    std::unique_lock lock(sampleMutex_);
-    sampleReady_.wait(lock, [this] { return sample_.has_value(); });
-    WorkerLedgerSample result = *sample_;
-    sample_.reset();
-    return result;
+    std::lock_guard lock(ledgerMutex_);
+    WorkerLedgerSample sample;
+    sample.epochs = workerEpochs_.size();
+    sample.written = workerWrittenVersions_.size();
+    sample.templates = templates_.size();
+    sample.entityTemplates = entityTemplates_.size();
+    return sample;
   }
 
-  bool advanceEpoch(const ChunkTicketPos &position, std::uint64_t epoch,
-                    bool createIfMissing) {
+  bool advanceEpochLocked(const ChunkTicketPos &position, std::uint64_t epoch,
+                          bool createIfMissing) {
     auto found = workerEpochs_.find(position);
     if (found == workerEpochs_.end()) {
       if (!createIfMissing)
@@ -1173,60 +1249,93 @@ private:
     for (;;) {
       Command command;
       std::vector<Command> saveBatch;
+      bool hasSingle = false;
       {
         std::unique_lock lock(commandMutex_);
         commandReady_.wait(lock, [this] {
-          return stopping_ || !commands_.empty();
+          return !readyReadCoords_.empty() || !readySaveCoords_.empty() ||
+                 (stopping_ && coordMailboxes_.empty() &&
+                  activeCoords_.empty());
         });
-        if (commands_.empty()) {
-          if (stopping_)
-            return;
-          continue;
-        }
-        command = std::move(commands_.front());
-        commands_.pop_front();
-        if (command.kind == CommandKind::Save && journalConfig_.has_value()) {
-          saveBatch.push_back(std::move(command));
-          constexpr std::size_t kMaxJournalBatchSize = 32;
-          while (!commands_.empty() &&
-                 commands_.front().kind == CommandKind::Save &&
-                 saveBatch.size() < kMaxJournalBatchSize) {
-            const ChunkTicketPos nextPos = commands_.front().position;
-            const bool duplicate = std::any_of(
-                saveBatch.begin(), saveBatch.end(),
-                [&](const Command &existing) {
-                  return existing.position == nextPos;
-                });
-            if (duplicate)
-              break;
-            saveBatch.push_back(std::move(commands_.front()));
-            commands_.pop_front();
+        if (!readyReadCoords_.empty()) {
+          const ChunkTicketPos pos = readyReadCoords_.front();
+          readyReadCoords_.pop_front();
+          auto it = coordMailboxes_.find(pos);
+          if (it == coordMailboxes_.end() || it->second.empty() ||
+              activeCoords_.contains(pos))
+            continue;
+          command = std::move(it->second.front());
+          it->second.pop_front();
+          if (it->second.empty())
+            coordMailboxes_.erase(it);
+          activeCoords_.insert(pos);
+          hasSingle = true;
+        } else if (!readySaveCoords_.empty()) {
+          if (journalConfig_.has_value()) {
+            constexpr std::size_t kMaxJournalBatchSize = 64;
+            while (!readySaveCoords_.empty() &&
+                   saveBatch.size() < kMaxJournalBatchSize) {
+              const ChunkTicketPos pos = readySaveCoords_.front();
+              readySaveCoords_.pop_front();
+              auto it = coordMailboxes_.find(pos);
+              if (it == coordMailboxes_.end() || it->second.empty() ||
+                  activeCoords_.contains(pos))
+                continue;
+              if (it->second.front().kind != CommandKind::Save) {
+                readyReadCoords_.push_back(pos);
+                continue;
+              }
+              saveBatch.push_back(std::move(it->second.front()));
+              it->second.pop_front();
+              if (it->second.empty())
+                coordMailboxes_.erase(it);
+              activeCoords_.insert(pos);
+            }
+            if (saveBatch.empty())
+              continue;
+          } else {
+            const ChunkTicketPos pos = readySaveCoords_.front();
+            readySaveCoords_.pop_front();
+            auto it = coordMailboxes_.find(pos);
+            if (it == coordMailboxes_.end() || it->second.empty() ||
+                activeCoords_.contains(pos))
+              continue;
+            command = std::move(it->second.front());
+            it->second.pop_front();
+            if (it->second.empty())
+              coordMailboxes_.erase(it);
+            activeCoords_.insert(pos);
+            hasSingle = true;
           }
+        } else if (stopping_ && coordMailboxes_.empty() &&
+                   activeCoords_.empty()) {
+          return;
+        } else {
+          continue;
         }
       }
       if (!saveBatch.empty()) {
+        std::vector<ChunkTicketPos> batchPositions;
+        batchPositions.reserve(saveBatch.size());
+        for (const auto &c : saveBatch)
+          batchPositions.push_back(c.position);
         processSaveBatch(std::move(saveBatch));
-      } else {
+        std::lock_guard lock(commandMutex_);
+        releaseCoordsLocked(batchPositions);
+      } else if (hasSingle) {
+        const ChunkTicketPos pos = command.position;
         process(std::move(command));
+        std::lock_guard lock(commandMutex_);
+        releaseCoordsLocked(std::span<const ChunkTicketPos>(&pos, 1));
       }
     }
   }
 
   void process(Command command) {
-    if (command.kind == CommandKind::LedgerSample) {
-      WorkerLedgerSample sample;
-      sample.epochs = workerEpochs_.size();
-      sample.written = workerWrittenVersions_.size();
-      sample.templates = templates_.size();
-      sample.entityTemplates = entityTemplates_.size();
-      {
-        std::lock_guard lock(sampleMutex_);
-        sample_ = sample;
-      }
-      sampleReady_.notify_all();
+    if (command.kind == CommandKind::LedgerSample)
       return;
-    }
     if (command.kind == CommandKind::Invalidate) {
+      std::lock_guard lock(ledgerMutex_);
       auto latest = workerEpochs_.find(command.position);
       if (latest != workerEpochs_.end() &&
           command.epoch >= latest->second)
@@ -1244,29 +1353,32 @@ private:
       return;
     }
     if (command.kind == CommandKind::DropTemplate) {
-      auto found = templates_.find(command.position);
-      if (found != templates_.end() &&
-          found->second.epoch == command.epoch)
-        templates_.erase(found);
-      auto entities = entityTemplates_.find(command.position);
-      if (entities != entityTemplates_.end() &&
-          entities->second.epoch == command.epoch)
-        entityTemplates_.erase(entities);
-      auto epoch = workerEpochs_.find(command.position);
-      if (epoch != workerEpochs_.end() &&
-          epoch->second == command.epoch)
-        workerEpochs_.erase(epoch);
-      auto written = workerWrittenVersions_.find(command.position);
-      // An invalidation drop owns the just-retired generation; it may remove
-      // the version written by that generation even though the written token
-      // was recorded before the invalidation epoch was allocated.
-      if (written != workerWrittenVersions_.end() &&
-          written->second.first <= command.epoch)
-        workerWrittenVersions_.erase(written);
-      maybeShrinkEmptyMap(templates_);
-      maybeShrinkEmptyMap(entityTemplates_);
-      maybeShrinkEmptyMap(workerEpochs_);
-      maybeShrinkEmptyMap(workerWrittenVersions_);
+      {
+        std::lock_guard lock(ledgerMutex_);
+        auto found = templates_.find(command.position);
+        if (found != templates_.end() &&
+            found->second.epoch == command.epoch)
+          templates_.erase(found);
+        auto entities = entityTemplates_.find(command.position);
+        if (entities != entityTemplates_.end() &&
+            entities->second.epoch == command.epoch)
+          entityTemplates_.erase(entities);
+        auto epoch = workerEpochs_.find(command.position);
+        if (epoch != workerEpochs_.end() &&
+            epoch->second == command.epoch)
+          workerEpochs_.erase(epoch);
+        auto written = workerWrittenVersions_.find(command.position);
+        // An invalidation drop owns the just-retired generation; it may remove
+        // the version written by that generation even though the written token
+        // was recorded before the invalidation epoch was allocated.
+        if (written != workerWrittenVersions_.end() &&
+            written->second.first <= command.epoch)
+          workerWrittenVersions_.erase(written);
+        maybeShrinkEmptyMap(templates_);
+        maybeShrinkEmptyMap(entityTemplates_);
+        maybeShrinkEmptyMap(workerEpochs_);
+        maybeShrinkEmptyMap(workerWrittenVersions_);
+      }
       Result result;
       result.kind = ResultKind::DropDone;
       result.position = command.position;
@@ -1286,19 +1398,21 @@ private:
   }
 
   void processLoad(Command command) {
-    auto previous = workerEpochs_.find(command.position);
-    if (previous != workerEpochs_.end() && previous->second > command.epoch)
-      return;
-    // A load at this coordinate starts a fresh worker lifecycle. Remove the
-    // previous generation's template/version before the read can complete.
-    if (previous != workerEpochs_.end() && previous->second < command.epoch) {
-      templates_.erase(command.position);
-      entityTemplates_.erase(command.position);
-      workerWrittenVersions_.erase(command.position);
+    {
+      std::lock_guard lock(ledgerMutex_);
+      auto previous = workerEpochs_.find(command.position);
+      if (previous != workerEpochs_.end() && previous->second > command.epoch)
+        return;
+      // A load at this coordinate starts a fresh worker lifecycle. Remove the
+      // previous generation's template/version before the read can complete.
+      if (previous != workerEpochs_.end() && previous->second < command.epoch) {
+        templates_.erase(command.position);
+        entityTemplates_.erase(command.position);
+        workerWrittenVersions_.erase(command.position);
+      }
+      workerEpochs_[command.position] = command.epoch;
+      workerWrittenVersions_[command.position] = {command.epoch, 0};
     }
-    auto &epoch = workerEpochs_[command.position];
-    epoch = command.epoch;
-    workerWrittenVersions_[command.position] = {command.epoch, 0};
     StoreReadResult raw;
     try {
       raw = store_->readChunk(command.position);
@@ -1418,8 +1532,12 @@ private:
           post(std::move(result));
           return;
         }
-        entityTemplates_[command.position] =
-            WorkerEntityTemplate{command.epoch, compressNbtBytes(entities.nbt)};
+        CompressedNbtBlob compressedEntities = compressNbtBytes(entities.nbt);
+        {
+          std::lock_guard lock(ledgerMutex_);
+          entityTemplates_[command.position] =
+              WorkerEntityTemplate{command.epoch, std::move(compressedEntities)};
+        }
         entityRecords = std::move(decodedEntities.records);
         entitySlotPresent = true;
       } else if (entities.status != StoreReadStatus::Missing) {
@@ -1450,8 +1568,12 @@ private:
           poiData = std::move(decodedPoi);
       }
     }
-    templates_[command.position] =
-        WorkerTemplate{command.epoch, compressNbtBytes(raw.nbt)};
+    CompressedNbtBlob compressedTerrain = compressNbtBytes(raw.nbt);
+    {
+      std::lock_guard lock(ledgerMutex_);
+      templates_[command.position] =
+          WorkerTemplate{command.epoch, std::move(compressedTerrain)};
+    }
     Result result;
     result.kind = ResultKind::LoadReady;
     result.position = command.position;
@@ -1492,10 +1614,14 @@ private:
   // 当 `command.directMode == true` 时不持有任何 NBT 模板（常驻 0 B），后续由
   // `ChunkSavePayload::directTerrain` 按需即时编码落盘。
   void processInstallGenerated(Command command) {
-    if (!advanceEpoch(command.position, command.epoch, false))
-      return;
+    {
+      std::lock_guard lock(ledgerMutex_);
+      if (!advanceEpochLocked(command.position, command.epoch, false))
+        return;
+      if (command.directMode)
+        templates_.erase(command.position);
+    }
     if (command.directMode) {
-      templates_.erase(command.position);
       Result result;
       result.kind = ResultKind::GenerationReady;
       result.position = command.position;
@@ -1518,8 +1644,12 @@ private:
       post(std::move(result));
       return;
     }
-    templates_[command.position] =
-        WorkerTemplate{command.epoch, compressRootTag(*command.root)};
+    CompressedNbtBlob compressedRoot = compressRootTag(*command.root);
+    {
+      std::lock_guard lock(ledgerMutex_);
+      templates_[command.position] =
+          WorkerTemplate{command.epoch, std::move(compressedRoot)};
+    }
     Result result;
     result.kind = ResultKind::GenerationReady;
     result.position = command.position;
@@ -1535,32 +1665,59 @@ private:
   };
 
   bool prepareSaveCommand(Command command, PreparedSave &prepared) {
-    if (!advanceEpoch(command.position, command.epoch, false))
-      return false;
-    auto writtenEntry = workerWrittenVersions_.find(command.position);
-    if (writtenEntry == workerWrittenVersions_.end() ||
-        writtenEntry->second.first != command.epoch) {
-      Result result;
-      result.kind = ResultKind::SaveDone;
-      result.position = command.position;
-      result.epoch = command.epoch;
-      result.dirtyVersion = command.dirtyVersion;
-      result.detail = "save command belongs to a retired worker lifecycle";
-      post(std::move(result));
-      return false;
-    }
-    const std::uint64_t writtenVersion = writtenEntry->second.second;
-    if (command.dirtyVersion == 0 ||
-        (writtenVersion != 0 &&
-         command.dirtyVersion <= writtenVersion)) {
-      Result result;
-      result.kind = ResultKind::SaveDone;
-      result.position = command.position;
-      result.epoch = command.epoch;
-      result.dirtyVersion = command.dirtyVersion;
-      result.detail = "save snapshot version would regress the worker root";
-      post(std::move(result));
-      return false;
+    std::optional<CompressedNbtBlob> cachedTerrainBlob;
+    std::optional<CompressedNbtBlob> cachedEntityBlob;
+    {
+      std::lock_guard lock(ledgerMutex_);
+      if (!advanceEpochLocked(command.position, command.epoch, false))
+        return false;
+      auto writtenEntry = workerWrittenVersions_.find(command.position);
+      if (writtenEntry == workerWrittenVersions_.end() ||
+          writtenEntry->second.first != command.epoch) {
+        Result result;
+        result.kind = ResultKind::SaveDone;
+        result.position = command.position;
+        result.epoch = command.epoch;
+        result.dirtyVersion = command.dirtyVersion;
+        result.detail = "save command belongs to a retired worker lifecycle";
+        post(std::move(result));
+        return false;
+      }
+      const std::uint64_t writtenVersion = writtenEntry->second.second;
+      if (command.dirtyVersion == 0 ||
+          (writtenVersion != 0 &&
+           command.dirtyVersion <= writtenVersion)) {
+        Result result;
+        result.kind = ResultKind::SaveDone;
+        result.position = command.position;
+        result.epoch = command.epoch;
+        result.dirtyVersion = command.dirtyVersion;
+        result.detail = "save snapshot version would regress the worker root";
+        post(std::move(result));
+        return false;
+      }
+      if (command.writeTerrain && !command.directTerrain && !command.root) {
+        auto found = templates_.find(command.position);
+        if (found == templates_.end() ||
+            found->second.epoch != command.epoch) {
+          Result result;
+          result.kind = ResultKind::SaveDone;
+          result.position = command.position;
+          result.epoch = command.epoch;
+          result.dirtyVersion = command.dirtyVersion;
+          result.detail = "no matching worker-owned NBT template";
+          post(std::move(result));
+          return false;
+        }
+        cachedTerrainBlob = found->second.compressed;
+      }
+      if (command.writeTerrain && command.entityRecords && entityStore_) {
+        auto existingEntity = entityTemplates_.find(command.position);
+        if (existingEntity != entityTemplates_.end() &&
+            existingEntity->second.epoch == command.epoch) {
+          cachedEntityBlob = existingEntity->second.compressed;
+        }
+      }
     }
 
     std::optional<std::vector<std::uint8_t>> terrainBytes;
@@ -1590,19 +1747,7 @@ private:
           workingRoot = std::move(*command.root);
           persistTemplate = true;
         } else {
-          auto found = templates_.find(command.position);
-          if (found == templates_.end() ||
-              found->second.epoch != command.epoch) {
-            Result result;
-            result.kind = ResultKind::SaveDone;
-            result.position = command.position;
-            result.epoch = command.epoch;
-            result.dirtyVersion = command.dirtyVersion;
-            result.detail = "no matching worker-owned NBT template";
-            post(std::move(result));
-            return false;
-          }
-          workingRoot = decompressRootTag(found->second.compressed);
+          workingRoot = decompressRootTag(*cachedTerrainBlob);
           persistTemplate = true;
         }
 
@@ -1689,12 +1834,11 @@ private:
           }
         }
 
+        std::optional<CompressedNbtBlob> updatedEntityBlob;
         if (command.entityRecords && entityStore_) {
-          auto existingEntity = entityTemplates_.find(command.position);
           nbt::RootTag entityRoot =
-              (existingEntity != entityTemplates_.end() &&
-               existingEntity->second.epoch == command.epoch)
-                  ? decompressRootTag(existingEntity->second.compressed)
+              cachedEntityBlob
+                  ? decompressRootTag(*cachedEntityBlob)
                   : entity_codec::emptyEntityRoot(command.position.x,
                                                   command.position.z);
           std::string entityError;
@@ -1711,8 +1855,7 @@ private:
             return false;
           }
           entityBytes = entity_codec::encodeEntityChunk(entityRoot);
-          entityTemplates_[command.position] = WorkerEntityTemplate{
-              command.epoch, compressNbtBytes(*entityBytes)};
+          updatedEntityBlob = compressNbtBytes(*entityBytes);
         }
 
         if (command.inhabitedTime.has_value()) {
@@ -1721,9 +1864,20 @@ private:
         }
 
         terrainBytes = terrain::encodeChunkNbt(workingRoot);
-        if (persistTemplate) {
-          templates_[command.position] = WorkerTemplate{
-              command.epoch, compressNbtBytes(*terrainBytes)};
+        std::optional<CompressedNbtBlob> updatedTerrainBlob;
+        if (persistTemplate)
+          updatedTerrainBlob = compressNbtBytes(*terrainBytes);
+
+        if (updatedTerrainBlob || updatedEntityBlob) {
+          std::lock_guard lock(ledgerMutex_);
+          if (updatedTerrainBlob) {
+            templates_[command.position] =
+                WorkerTemplate{command.epoch, std::move(*updatedTerrainBlob)};
+          }
+          if (updatedEntityBlob) {
+            entityTemplates_[command.position] = WorkerEntityTemplate{
+                command.epoch, std::move(*updatedEntityBlob)};
+          }
         }
       }
 
@@ -1802,6 +1956,7 @@ private:
     result.cleanupPending = write.cleanupPending;
     result.detail = std::move(write.detail);
     if (write.wrote) {
+      std::lock_guard lock(ledgerMutex_);
       auto written = workerWrittenVersions_.find(prepared.command.position);
       if (written != workerWrittenVersions_.end() &&
           written->second.first == prepared.command.epoch)
@@ -1912,6 +2067,7 @@ private:
         result.cleanupPending = cleanupPending[i];
         result.detail = std::move(extra.detail);
         if (extra.wrote) {
+          std::lock_guard lock(ledgerMutex_);
           auto written = workerWrittenVersions_.find(item.command.position);
           if (written != workerWrittenVersions_.end() &&
               written->second.first == item.command.epoch) {
@@ -2059,13 +2215,19 @@ private:
 
   mutable std::mutex commandMutex_;
   std::condition_variable commandReady_;
-  std::deque<Command> commands_;
+  std::condition_variable idleCv_;
+  phmap::flat_hash_map<ChunkTicketPos, std::deque<Command>, ChunkTicketPosHash>
+      coordMailboxes_;
+  std::deque<ChunkTicketPos> readyReadCoords_;
+  std::deque<ChunkTicketPos> readySaveCoords_;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> activeCoords_;
   bool stopping_ = false;
-  std::thread worker_;
+  std::vector<std::thread> workers_;
 
   std::mutex resultsMutex_;
   std::deque<Result> results_;
 
+  std::mutex ledgerMutex_;
   phmap::flat_hash_map<ChunkTicketPos, Entry, ChunkTicketPosHash> entries_;
   phmap::flat_hash_map<ChunkTicketPos, WorkerTemplate, ChunkTicketPosHash>
       templates_;
@@ -2082,10 +2244,6 @@ private:
       workerWrittenVersions_;
   std::uint64_t nextEpoch_ = 0;
   bool hasGenerator_ = false;
-
-  std::mutex sampleMutex_;
-  std::condition_variable sampleReady_;
-  std::optional<WorkerLedgerSample> sample_;
 };
 
 ChunkLifecycleController::ChunkLifecycleController(
@@ -2200,6 +2358,9 @@ std::size_t ChunkLifecycleController::workerLedgerCountForTest() {
 }
 std::size_t ChunkLifecycleController::templateCountForTest() {
   return impl_->templateCountForTest();
+}
+std::size_t ChunkLifecycleController::ioWorkerCountForTest() const {
+  return impl_->ioWorkerCountForTest();
 }
 
 bool ChunkLifecycleController::accepting() const {
