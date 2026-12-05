@@ -3,6 +3,36 @@ project(tuff VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
+option(TUFF_USE_FAST_LINKER "Use mold/lld/gold fast linker when available" ON)
+option(TUFF_USE_CCACHE "Use sccache or ccache compiler launcher when available" ON)
+option(BUILD_TESTING "Build TuffMC test suite" OFF)
+option(TUFF_BUILD_TESTS "Build TuffMC test suite (alias for BUILD_TESTING)" OFF)
+if(TUFF_BUILD_TESTS)
+  set(BUILD_TESTING ON)
+endif()
+
+if(TUFF_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  find_program(TUFF_CCACHE_PROGRAM NAMES sccache ccache)
+  if(TUFF_CCACHE_PROGRAM)
+    set(CMAKE_C_COMPILER_LAUNCHER "${TUFF_CCACHE_PROGRAM}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${TUFF_CCACHE_PROGRAM}")
+    message(STATUS "TuffMC compiler cache: ${TUFF_CCACHE_PROGRAM}")
+  endif()
+endif()
+
+if(TUFF_USE_FAST_LINKER AND NOT MSVC AND NOT APPLE)
+  include(CheckLinkerFlag)
+  foreach(_tuff_ld IN ITEMS mold lld gold)
+    check_linker_flag(CXX "-fuse-ld=${_tuff_ld}" TUFF_HAS_LD_${_tuff_ld})
+    if(TUFF_HAS_LD_${_tuff_ld})
+      add_link_options("-fuse-ld=${_tuff_ld}")
+      message(STATUS "TuffMC linker: ${_tuff_ld}")
+      break()
+    endif()
+  endforeach()
+endif()
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775/manifest.json"
    OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/loot26_1/manifest.json"
    OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/worldgen26_1/noise_settings/overworld.json")
@@ -63,6 +93,7 @@ add_library(tuff_core
   src/world/block/block_tags.cpp
   src/world/block/copper_family.cpp
   src/world/item/items.cpp
+  src/world/item/items_registry.cpp
   src/world/item/item_nbt_codec.cpp
   src/world/item/item_tags.cpp
   src/world/item/item_use.cpp
@@ -303,12 +334,30 @@ add_library(tuff_core
   vendor/lz4/xxhash.c)
 set_source_files_properties(src/world/light/optical.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
+set_source_files_properties(src/world/block/blocks.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/blocks_registry.inc"
+  SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(src/world/item/items.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc")
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc")
+set_source_files_properties(src/world/item/items_registry.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc"
+  SKIP_PRECOMPILE_HEADERS ON)
+# Static registry tables (1,168 Block + 1,506 Item global constructors, zero
+# hot-path runtime methods): compiling at -O0 avoids GCC/Clang quadratic/cubic
+# optimizer passes on the giant static-init function (~180s -> ~12s) with zero
+# runtime hot-path cost.
+set_source_files_properties(
+  src/world/block/blocks.cpp
+  src/world/item/items_registry.cpp
+  PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/Od,-O0>")
+set_source_files_properties(
+  vendor/lz4/lz4.c
+  vendor/lz4/xxhash.c
+  PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
-target_include_directories(tuff_core PUBLIC include vendor PRIVATE src)
-target_include_directories(tuff_core PUBLIC vendor/lz4)
+target_include_directories(tuff_core PUBLIC include PRIVATE src)
+target_include_directories(tuff_core SYSTEM PUBLIC vendor vendor/lz4)
 target_compile_definitions(tuff_core PRIVATE
   TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
   TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
@@ -318,16 +367,49 @@ if(MSVC)
 else()
   target_compile_options(tuff_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
-add_executable(tuff_cli src/main.cpp)
-target_link_libraries(tuff_cli PRIVATE tuff_core tuff_allocator)
-add_executable(tuff_create_test_world tools/create_test_world.cpp)
-target_link_libraries(tuff_create_test_world PRIVATE tuff_core tuff_allocator)
-add_executable(tuff_fill_tnt tools/fill_tnt_cube.cpp)
-target_link_libraries(tuff_fill_tnt PRIVATE tuff_core tuff_allocator)
-if(MSVC)
-  target_compile_options(tuff_create_test_world PRIVATE /W4 /utf-8)
-else()
-  target_compile_options(tuff_create_test_world PRIVATE -Wall -Wextra -Wpedantic)
+if(TUFF_USE_PCH)
+  target_precompile_headers(tuff_core PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+    $<$<COMPILE_LANGUAGE:CXX>:<array>>
+    $<$<COMPILE_LANGUAGE:CXX>:<chrono>>
+    $<$<COMPILE_LANGUAGE:CXX>:<cmath>>
+    $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+    $<$<COMPILE_LANGUAGE:CXX>:<filesystem>>
+    $<$<COMPILE_LANGUAGE:CXX>:<functional>>
+    $<$<COMPILE_LANGUAGE:CXX>:<limits>>
+    $<$<COMPILE_LANGUAGE:CXX>:<map>>
+    $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+    $<$<COMPILE_LANGUAGE:CXX>:<optional>>
+    $<$<COMPILE_LANGUAGE:CXX>:<span>>
+    $<$<COMPILE_LANGUAGE:CXX>:<string>>
+    $<$<COMPILE_LANGUAGE:CXX>:<string_view>>
+    $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+    $<$<COMPILE_LANGUAGE:CXX>:<utility>>
+    $<$<COMPILE_LANGUAGE:CXX>:<vector>>
+    $<$<COMPILE_LANGUAGE:CXX>:<parallel_hashmap/phmap.h>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/core/nbt.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/block/block.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/level/engine_types.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/item/item.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/entity.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/level/world.hpp>>
+  )
+endif()
+option(TUFF_BUILD_TOOLS "Build offline CLI and world utility tools (tuff_cli, tuff_create_test_world, tuff_fill_tnt)" OFF)
+if(TUFF_BUILD_TOOLS)
+  add_executable(tuff_cli src/main.cpp)
+  target_link_libraries(tuff_cli PRIVATE tuff_core tuff_allocator)
+  add_executable(tuff_fill_tnt tools/fill_tnt_cube.cpp)
+  target_link_libraries(tuff_fill_tnt PRIVATE tuff_core tuff_allocator)
+endif()
+if(TUFF_BUILD_TOOLS OR BUILD_TESTING)
+  add_executable(tuff_create_test_world tools/create_test_world.cpp)
+  target_link_libraries(tuff_create_test_world PRIVATE tuff_core tuff_allocator)
+  if(MSVC)
+    target_compile_options(tuff_create_test_world PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(tuff_create_test_world PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
 endif()
 option(TUFF_BUILD_BENCHMARKS "Build offline tick benchmarks" OFF)
 option(TUFF_BENCHMARK_COUNT_ALLOCATIONS "Count global new allocations in the tick benchmark" OFF)
@@ -371,7 +453,7 @@ if(TUFF_BUILD_BENCHMARKS)
     target_link_libraries(tuff_tick_benchmark PRIVATE tuff_allocator)
   endif()
 endif()
-option(TUFF_BUILD_CLIENT "Build the lightweight Windows OpenGL debug client" ON)
+option(TUFF_BUILD_CLIENT "Build the lightweight Windows OpenGL debug client" OFF)
 if(WIN32 AND TUFF_BUILD_CLIENT)
   add_executable(tuff_client WIN32 src/client/client_win32.cpp)
   target_include_directories(tuff_client PRIVATE src)
@@ -388,7 +470,7 @@ if(WIN32 AND TUFF_BUILD_CLIENT)
   endif()
 endif()
 include(CTest)
-option(TUFF_BUILD_VANILLA_SERVER "Build the optional protocol 775 native server" OFF)
+option(TUFF_BUILD_VANILLA_SERVER "Build the protocol 775 native server (tuff_server)" ON)
 if(TUFF_BUILD_VANILLA_SERVER)
   add_library(tuff_protocol
     src/world/item/item_wire_codec.cpp
@@ -426,6 +508,21 @@ if(TUFF_BUILD_VANILLA_SERVER)
     target_compile_options(tuff_protocol PRIVATE /W4 /utf-8)
   else()
     target_compile_options(tuff_protocol PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  if(TUFF_USE_PCH)
+    target_precompile_headers(tuff_protocol PRIVATE
+      <algorithm> <array> <chrono> <cmath> <cstdint> <filesystem>
+      <functional> <limits> <map> <memory> <optional> <span>
+      <string> <string_view> <unordered_map> <utility> <vector>
+      <parallel_hashmap/phmap.h>
+      <tuff/core/nbt.hpp>
+      <tuff/world/block/block.hpp>
+      <tuff/world/level/engine_types.hpp>
+      <tuff/world/item/item.hpp>
+      <tuff/world/entity/entity.hpp>
+      <tuff/world/level/world.hpp>
+      <tuff/network/wire.hpp>
+    )
   endif()
   add_executable(tuff_server src/network/server_main.cpp)
   target_link_libraries(tuff_server PRIVATE tuff_protocol tuff_allocator)

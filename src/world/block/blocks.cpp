@@ -1,4 +1,4 @@
-#include "tuff/world/level/world.hpp"
+#include "tuff/world/block/block.hpp"
 
 // net/minecraft/world/level/block/Blocks: one static singleton per block type.
 // Declaration order matches official 26.1 BuiltInRegistries.BLOCK, so

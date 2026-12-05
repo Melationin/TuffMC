@@ -955,3 +955,23 @@
   - `ctest --test-dir build --output-on-failure -j12`：**172 / 172 全部通过**（`30.95 s`，新增 `server_world_layout_compat`、`server_config_cli_eula`、`server_runtime_ux` 3 套回归测试，原有全部 smoke/协议测试 100% 保持通过）。
   - 实机端到端 CLI 冒烟验证通过：`--version`、`--init-settings`、未同意 EULA 拦截（exit 1）、`--accept-eula --port 0` 0.536s 创建并启动 3 维度世界 + 执行 `tuff status` / `tuff config server-port` / `stop` 优雅停服、`--check-world` 输出 `A_ReadWrite (exit 0) | layout 26.1 | DV 4786 | version 19133`。
 - **明确没做**：尚未针对官方 26.1 `server.jar` 执行真实双向存档读写差分（`V→T→V` / `T→V→T`），兼容性结论仍限定在源码对照、C++ 回归与本地 CLI 实测；`--eraseCache`、`--recreateRegionFiles` 与 RCON/Query 保持显式 `TODO`/报错。
+
+---
+
+### 2026-12-05 — 构建加速、默认仅编译服务端（关闭默认测试）与文档/官网清理
+
+- **范围**：优化 CMake 默认构建目标与编译链路，移除普通用户文档与官网快速开始中的测试构建/运行指令。
+- **改动文件**：
+  - `CMakeLists.txt`：
+    - 默认 `BUILD_TESTING=OFF` / `TUFF_BUILD_TESTS=OFF`、`TUFF_BUILD_TOOLS=OFF`、`TUFF_BUILD_CLIENT=OFF`，默认 `TUFF_BUILD_VANILLA_SERVER=ON`（常规构建仅产出 `tuff_server`，不再编译 170+ 测试与离线工具；开启测试时自动保留 `tuff_create_test_world`）。
+    - 新增 `TUFF_USE_PCH=ON`（为 `tuff_core` 与 `tuff_protocol` 启用预编译头，跳过 C 文件与纯静态注册表单元）、`TUFF_USE_FAST_LINKER=ON`（Linux 自动探测 `mold > lld > gold`）与 `TUFF_USE_CCACHE=ON`（自动探测 `sccache > ccache`）。
+    - 将 `vendor`、`vendor/lz4` 标记为 `SYSTEM` 头文件以屏蔽第三方告警。
+  - `src/world/block/blocks.cpp`、`src/world/item/items.cpp`、`src/world/item/items_registry.cpp`：
+    - 将 `items_registry.inc`（1,506 个静态 `Item` 构造与只读表）拆入独立单元 `items_registry.cpp`，`items.cpp` 全部运行期热路径保持 `-O3`；`blocks.cpp` 改为仅包含 `tuff/world/block/block.hpp`。
+    - 对仅含启动期静态注册表的 `blocks.cpp` 与 `items_registry.cpp` 单独使用 `-O0`（MSVC `/Od`），避免 GCC/Clang 在超长静态初始化函数上的二次/三次优化开销，运行期零开销。
+  - `README.md` 与 `../TuffMC-Website/{index.html,app.js,styles.css}`：移除快速开始中的 `ctest` 与 `-DTUFF_BUILD_BENCHMARKS=ON` 命令，同步新默认 CMake 选项表及 Dedicated 开服命令。
+- **构建与验证结果**：
+  - 全新默认 Release 构建（24 核 WSL2 + `jemalloc` + `ld.gold`）：构建步骤由带测试的 **631 步降至 282 步**；`items_registry.cpp.o` **5.09 s**（原合并 `items.cpp` `-O3` 74.6–82.5 s），`blocks.cpp.o` **12.82 s** 单核 / **23.42 s** 满载（原 `-O3` 96.6–106.0 s），`tuff_server` 链接 **0.50 s**；整库默认全新构建 **`132.52 s` wall / `2,376.0 s` user**（关闭 PCH 对比为 `192.41 s` wall / `3,623.3 s` user，PCH 单项节省 31% 墙钟 / 34% CPU）。
+  - `-DTUFF_BUILD_TESTS=ON -DTUFF_BUILD_BENCHMARKS=ON -DTUFF_BUILD_TOOLS=ON` 全量重建并运行 `ctest --test-dir build --output-on-failure -j12`：**172 / 172 全部通过**（`20.74 s`）。
+  - `tuff_core` 头文件防火墙校验 0 违规。
+- **明确没做**：未引入 Unity Build（避免匿名命名空间冲突与增量开发退化）；未对 Windows MSVC 实测编译耗时（仅按 CMake 跨平台生成式配置 `/Od` 与 PCH）。

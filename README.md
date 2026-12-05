@@ -136,15 +136,14 @@ python3 scripts/extract_assets.py --server-jar /path/to/minecraft_server_26.1.ja
 #   --client-jar /path/to/26.1.jar
 ```
 
-**2 · 构建并运行 CTest**（WSL / Ubuntu 24.04；依赖 `build-essential`、`cmake` ≥ 3.24、`ninja-build`、`zlib1g-dev`、`libjemalloc-dev`）
+**2 · 构建服务端**（WSL / Ubuntu 24.04；依赖 `build-essential`、`cmake` ≥ 3.24、`ninja-build`、`zlib1g-dev`、`libjemalloc-dev`）
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DTUFF_BUILD_VANILLA_SERVER=ON \
-  -DTUFF_BUILD_BENCHMARKS=ON
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure -j8
 ```
+
+> 默认仅构建 `tuff_server`（启用预编译头并自动选用 `mold` / `lld` / `gold` 链接器与 `sccache` / `ccache`），不编译测试套、基准程序或离线工具。
 
 **3 · 运行**
 
@@ -169,34 +168,27 @@ ctest --test-dir build --output-on-failure -j8
 >
 > 兼容性边界：当前对原版 26.1 存档与配置的互通结论依据 **Java 26.1 源码对照**与 **C++ 回归测试**，真实官方 26.1 `server.jar` 双向差分尚未运行（见 [docs/compatibility.md](docs/compatibility.md)）。
 
-```bash
-# 离线红石/世界模拟器：内置示例 + 逐刻 JSON 快照
-./build/tuff_cli --demo --ticks 10 --dump
-
-# Dev/CI 模式（显式指定 --ticketed-world / --world / --ticks 时切换）
-./build/tuff_server --bind 127.0.0.1 --port 25565 \
-  --ticketed-world /path/to/save \
-  --worldgen ./assets/worldgen26_1
-```
-
 <details>
 <summary>Windows（MSVC + 静态 jemalloc）与 CMake 选项</summary>
 
 ```powershell
 cmake -S . -B build-jemalloc -G "Visual Studio 18 2026" -A x64 `
-  -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static" `
-  -DTUFF_BUILD_VANILLA_SERVER=ON
+  -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static"
 cmake --build build-jemalloc --config Release -j 6
-ctest --test-dir build-jemalloc -C Release --output-on-failure
 ```
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `TUFF_ALLOCATOR` | `jemalloc` | 分配后端：`jemalloc` 或 `system`（Linux 自定义安装可加 `-DCMAKE_PREFIX_PATH`） |
-| `TUFF_BUILD_VANILLA_SERVER` | `OFF` | 构建协议 775 服务端 `tuff_server`、`tuff_protocol` 与网络测试 |
+| `TUFF_BUILD_VANILLA_SERVER` | `ON` | 构建协议 775 服务端 `tuff_server` 与 `tuff_protocol` |
+| `TUFF_BUILD_TESTS` | `OFF` | 构建 CTest 回归测试套（同 `BUILD_TESTING`，仅开发与贡献时需要） |
+| `TUFF_BUILD_TOOLS` | `OFF` | 构建离线 CLI 与世界辅助工具（`tuff_cli`、`tuff_create_test_world`、`tuff_fill_tnt`） |
 | `TUFF_BUILD_CLIENT` | `OFF` | 构建 Windows 轻量 OpenGL 调试客户端 `tuff_client` |
 | `TUFF_BUILD_BENCHMARKS` | `OFF` | 构建刻 / 流体 / 光照 / 随机刻 / 世界生成 / 刷怪基准 |
 | `TUFF_BENCHMARK_COUNT_ALLOCATIONS` | `OFF` | 为 `tuff_tick_benchmark` 开启全局 `new` 分配计数 |
+| `TUFF_USE_PCH` | `ON` | 为 `tuff_core` / `tuff_protocol` 启用预编译头加速编译 |
+| `TUFF_USE_FAST_LINKER` | `ON` | Linux 下自动选用 `mold` / `lld` / `gold` 加速链接 |
+| `TUFF_USE_CCACHE` | `ON` | 自动检测并启用 `sccache` / `ccache` 编译缓存 |
 | `TUFF_FETCH_ZLIB` | `ON` | 系统缺少 zlib 时自动拉取固定版本 |
 
 </details>
@@ -207,7 +199,7 @@ ctest --test-dir build-jemalloc -C Release --output-on-failure
 
 - **文档**：[docs/README.md](docs/README.md) · [docs/server_guide.md](docs/server_guide.md) · [docs/server_dev_cli.md](docs/server_dev_cli.md) · [docs/architecture.md](docs/architecture.md) · [docs/protocol775.md](docs/protocol775.md) · [docs/compatibility.md](docs/compatibility.md)
 - **规范与进度**：[AGENTS.md](AGENTS.md) · [PLAN.md](PLAN.md) · [task/TASKS.md](task/TASKS.md)
-- **贡献要求**：行为修改以只读 26.1 Java 源码为依据（包括更新顺序与原版漏洞）；`tuff_core` 不得引入 `tuff/network/*`；未实现路径保留 `// TODO` 并在 `docs/` 说明；提交前 `ctest --test-dir build --output-on-failure` 必须 100% 通过。
+- **贡献要求**：行为修改以只读 26.1 Java 源码为依据（包括更新顺序与原版漏洞）；`tuff_core` 不得引入 `tuff/network/*`；未实现路径保留 `// TODO` 并在 `docs/` 说明；提交前需以 `-DTUFF_BUILD_TESTS=ON` 构建并通过完整 CTest 回归。
 
 ## 致谢 · Acknowledgements
 

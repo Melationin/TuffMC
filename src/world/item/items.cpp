@@ -39,7 +39,13 @@ std::shared_ptr<ItemComponentData> cloneOrCreateComponents(const ItemStack &s) {
 
 } // namespace
 
-#include "generated/items_registry.inc"
+namespace detail {
+std::span<const ToolRuleDef> allItemToolRules() noexcept;
+std::size_t blockToItemEntryCount() noexcept;
+void forEachBlockToItemEntry(
+    void (*fn)(std::string_view blockName, const Item *item, void *ctx),
+    void *ctx);
+} // namespace detail
 
 Item::Item(std::string name, ItemMetadata meta)
     : name_(std::move(name)), meta_(meta) {
@@ -78,8 +84,8 @@ const Block *Item::wallBlock() const {
 std::span<const ToolRuleDef> Item::toolRules() const {
   if (meta_.toolRuleCount == 0)
     return {};
-  return std::span<const ToolRuleDef>(kToolRules + meta_.toolRuleOffset,
-                                      meta_.toolRuleCount);
+  return detail::allItemToolRules().subspan(meta_.toolRuleOffset,
+                                            meta_.toolRuleCount);
 }
 
 float Item::destroySpeed(const BlockState &state,
@@ -182,11 +188,15 @@ const Item *itemForBlock(const Block &block) {
   static const phmap::flat_hash_map<std::string_view, const Item *,
                                     AnkerlStringHash>
       byBlockName = [] {
-        phmap::flat_hash_map<std::string_view, const Item *, AnkerlStringHash>
-            m;
-        m.reserve(std::size(kBlockToItemEntries));
-        for (const auto &entry : kBlockToItemEntries)
-          m.emplace(entry.block, entry.item);
+        using Map = phmap::flat_hash_map<std::string_view, const Item *,
+                                         AnkerlStringHash>;
+        Map m;
+        m.reserve(detail::blockToItemEntryCount());
+        detail::forEachBlockToItemEntry(
+            [](std::string_view blockName, const Item *item, void *ctx) {
+              static_cast<Map *>(ctx)->emplace(blockName, item);
+            },
+            &m);
         return m;
       }();
   const auto it = byBlockName.find(block.name());
