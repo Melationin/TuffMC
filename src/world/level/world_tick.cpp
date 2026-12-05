@@ -48,13 +48,8 @@ float computeOverworldBaseSkyLightLevel(std::int64_t totalTicks) noexcept {
   return 15.0f * mult;
 }
 
-int readNibbleLight(const std::optional<std::array<std::uint8_t, 2048>> &layer,
-                    Pos pos) {
-  if (!layer)
-    return 0;
-  const std::size_t idx = lightIndex(pos.x, pos.y, pos.z);
-  const std::uint8_t byteVal = (*layer)[idx >> 1];
-  return static_cast<int>((idx & 1u) ? (byteVal >> 4) : (byteVal & 0x0fu));
+int readNibbleLight(const CompactLightLayer &layer, Pos pos) {
+  return static_cast<int>(layer.get(pos.x, pos.y, pos.z));
 }
 
 template <class ChunkPtr>

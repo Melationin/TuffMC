@@ -411,6 +411,15 @@ LightLayerRef layerRefFromNibbles(const std::array<std::uint8_t, 2048> &bytes) {
   return LightLayerRef(std::move(page));
 }
 
+LightLayerRef layerRefFromCompact(const CompactLightLayer &layer) {
+  if (layer.isUniform())
+    return LightLayerRef(LightLayerSnapshot::uniform(layer.uniformValue()));
+  const auto *bytes = layer.packedPtr();
+  if (!bytes)
+    return LightLayerRef(LightLayerSnapshot::uniform(0));
+  return layerRefFromNibbles(*bytes);
+}
+
 } // namespace
 
 void LightService::Impl::applyPersistedChunkLight(
@@ -455,12 +464,12 @@ void LightService::Impl::applyPersistedChunkLight(
         slot = std::make_shared<LightSectionSnapshot>(*slot);
       auto *mutableSec = const_cast<LightSectionSnapshot *>(slot.get());
       mutableSec->layers[static_cast<std::size_t>(LightLayer::Block)] =
-          layerRefFromNibbles(*psec->blockLight);
+          layerRefFromCompact(psec->blockLight);
     }
     if (options.hasSkyLight && skyShell) {
       std::optional<LightLayerRef> skyRef;
       if (psec && psec->skyLight) {
-        skyRef = layerRefFromNibbles(*psec->skyLight);
+        skyRef = layerRefFromCompact(psec->skyLight);
       } else if (sectionNonEmptyInChunk(sectionY - 1) ||
                  sectionNonEmptyInChunk(sectionY) ||
                  sectionNonEmptyInChunk(sectionY + 1)) {

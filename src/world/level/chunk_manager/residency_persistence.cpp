@@ -613,6 +613,13 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     persisted.isLightOn = true;
     const int minLightSec = (world_.minY() >> 4) - 1;
     const int maxLightSec = (world_.minY() >> 4) + world_.sectionCount();
+    std::size_t lightSecCount = 0;
+    for (const terrain::Section &sec : loaded.sections) {
+      if ((sec.blockLight || sec.skyLight) && sec.y >= minLightSec &&
+          sec.y <= maxLightSec)
+        ++lightSecCount;
+    }
+    persisted.sections.reserve(lightSecCount);
     for (const terrain::Section &sec : loaded.sections) {
       if ((!sec.blockLight && !sec.skyLight) || sec.y < minLightSec ||
           sec.y > maxLightSec)

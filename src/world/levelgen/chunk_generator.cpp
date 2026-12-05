@@ -53,7 +53,12 @@ inline bool needsPostProcess(const BlockState &state) noexcept {
 PersistedChunkLight extractPersistedLight(const ProtoChunk &proto) {
   PersistedChunkLight persisted;
   persisted.isLightOn = proto.isLightCorrect();
-  persisted.sections.reserve(proto.sections().size());
+  std::size_t count = 0;
+  for (const ProtoChunkSection &sec : proto.sections()) {
+    if (sec.blockLight.has_value() || sec.skyLight.has_value())
+      ++count;
+  }
+  persisted.sections.reserve(count);
   for (const ProtoChunkSection &sec : proto.sections()) {
     if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
       continue;

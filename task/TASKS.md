@@ -1065,3 +1065,24 @@
 - **测试与构建（按用户要求仅跑针对性测试）**：
   - `tuff_server` 与 16 个针对性测试目标全部编译链接通过；`ctest` **16 / 16 全部通过**（`5.44 s`）：`wire`、`protocol`、`engine`、`periodic_cleanup`、`storage`、`world_and_datapack_commands`、`weather`、`terrain_codec`、`chunk_generation`、`worldgen_g0`、`worldgen_g2_biome`、`worldgen_g2_terrain`、`natural_spawner`、`mob_spawning_metadata`、`section_cache`（含新增 `palettedContainerAndCompactionTests`）、`light`。
 - **明确没做**：本次未跑全量 172 项 CTest（已按要求仅运行相关 16 项针对性测试）；未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与二进制夹具校验）。
+
+
+---
+
+### 2026-12-06 — `PersistedLightSection` 紧凑化（`CompactLightLayer`）与 9,000 区块 / 世界生成 / 光照复测
+
+- **范围**：
+  - 在 `include/tuff/world/light/snapshot.hpp` 新增 24 B 的 `CompactLightLayer`（三态：`Absent` 0 B 堆、`Uniform 0..15` 0 B 堆、`Mixed` 共享 `std::shared_ptr<Array>` 2048 B 页），替换 `PersistedLightSection` 中两个内联 2049 B 的 `std::optional<std::array<uint8_t, 2048>>`（`sizeof(PersistedLightSection)` 从 **4,104 B → 56 B**）；
+  - 更新 `src/world/light/service.cpp`（`layerRefFromCompact` 对均一区段 O(1) 构造 `LightLayerSnapshot::uniform`）、`src/world/level/world_tick.cpp`（`readNibbleLight` 走 `CompactLightLayer::get`）、`src/world/levelgen/chunk_generator.cpp` 与 `src/world/level/chunk_manager/residency_persistence.cpp`（精确计数后 `reserve` 避免 24 段空槽预留）；
+  - 为 `benchmarks/random_tick_benchmark.cpp` 新增可选 `--mem-report` / `--load-biomes` / `--compact` 分项内存统计参数（默认行为不变）。
+- **构建、针对性测试与基准复测**：
+  - 7 项针对性测试全部通过（`2.73 s`）：`blocks_clear_be_completion`、`chunk_map`、`storage`、`chunk_generation`、`natural_spawner`、`mob_spawning_metadata`、`light`。
+  - **9,000 区块真实主世界（`tuff_random_tick_benchmark --mem-report --load-biomes --compact`）**：
+    - OS RSS **`1,230.88 MB → 486.03 MB`**（**-744.85 MB / -60.5%**，单区块均值 **55.30 KB**，可核算区块+Holder 均值 **42.10 KB**）；
+    - `PersistedChunkLight` 从 **845.40 MB → 109.31 MB**（**-87.1%**；其中 12,656 个均一天空光层自动折叠为 0 B 堆，另省 24.72 MB）；
+    - 随机刻中位数 **2.88 ms/tick**，整刻中位数 **3.26 ms/tick**（1,000 刻后 RSS 494.36 MB）。
+  - **32×32 世界生成（`worldgen_throughput_benchmark assets/worldgen26_1 --size 32`）**：
+    - 纯生成（`--mem-report`）：**`940.13 chunks/s`**（`1,089.2 ms`，1,024 目标区块仅占 `51.4 MB`，群系仅 `0.5 MB`，峰值 RSS `220.5 MB`）；
+    - 含完整异步双光层 + 安装（`--light --install`）：**`957.44 lit chunks/s`**（总耗时 `1,069.5 ms`，`light_flush_ms = 51.0 ms`，`light_correct = 1024/1024`，`install_mismatch = 0/6144`，峰值 RSS `269.7 MB`）。
+  - **方块光基准（`tuff_block_light_benchmark 500`）**：`mean_pair_ms = 0.0617 ms`（`0` 错误）。
+- **明确没做**：未跑全量 172 项 CTest（已按要求仅跑相关 7 项针对性测试 + 3 项基准）；未做真实 26.1 服务端针对性差分。

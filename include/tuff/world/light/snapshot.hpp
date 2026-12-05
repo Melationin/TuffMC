@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -208,11 +209,158 @@ struct LightSectionSnapshot {
   }
 };
 
+// 紧凑持久化单层光照存储（24 B，替代 2049 B 的 inline std::optional<std::array<uint8_t, 2048>>）：
+// - Absent（0 B 堆）：该层在存档中缺失；
+// - Uniform（0 B 堆）：4096 格全为同一 0..15 亮度值（如地下全 0 或天空全 15）；
+// - Mixed（2048 B 堆，shared_ptr 共享）：仅混合亮度区段才分配 4-bit 半字节页，拷贝 O(1)。
+class CompactLightLayer {
+public:
+  using Array = std::array<std::uint8_t, kLightLayerBytes>;
+
+  CompactLightLayer() noexcept = default;
+  CompactLightLayer(std::nullopt_t) noexcept {}
+  CompactLightLayer(const Array &bytes) { assignNibbles(bytes); }
+  CompactLightLayer(const std::optional<Array> &opt) {
+    if (opt)
+      assignNibbles(*opt);
+  }
+
+  CompactLightLayer &operator=(std::nullopt_t) noexcept {
+    reset();
+    return *this;
+  }
+  CompactLightLayer &operator=(const Array &bytes) {
+    assignNibbles(bytes);
+    return *this;
+  }
+  CompactLightLayer &operator=(const std::optional<Array> &opt) {
+    if (opt)
+      assignNibbles(*opt);
+    else
+      reset();
+    return *this;
+  }
+
+  static CompactLightLayer uniform(std::uint8_t value) noexcept {
+    CompactLightLayer out;
+    out.state_ = static_cast<std::uint8_t>(value & 0x0Fu);
+    return out;
+  }
+
+  bool has_value() const noexcept { return state_ != kAbsent; }
+  explicit operator bool() const noexcept { return has_value(); }
+  bool isUniform() const noexcept { return state_ <= 15u; }
+  bool isMixed() const noexcept { return state_ == kMixed && data_ != nullptr; }
+  std::uint8_t uniformValue() const noexcept {
+    return isUniform() ? state_ : 0u;
+  }
+
+  std::size_t heapBytes() const noexcept {
+    return isMixed() ? kLightLayerBytes : 0u;
+  }
+
+  void reset() noexcept {
+    data_.reset();
+    state_ = kAbsent;
+  }
+
+  Array &emplace() {
+    data_ = std::make_shared<Array>();
+    state_ = kMixed;
+    return *data_;
+  }
+
+  Array &operator*() { return ensureMutable(); }
+  Array *operator->() { return &ensureMutable(); }
+
+  const Array *packedPtr() const noexcept {
+    return isMixed() ? data_.get() : nullptr;
+  }
+
+  std::uint8_t get(int x, int y, int z) const noexcept {
+    if (state_ == kAbsent)
+      return 0;
+    if (state_ <= 15u)
+      return state_;
+    if (!data_)
+      return 0;
+    const std::size_t idx = lightIndex(x, y, z);
+    const std::uint8_t byteVal = (*data_)[idx >> 1];
+    return static_cast<std::uint8_t>((idx & 1u) ? (byteVal >> 4)
+                                                : (byteVal & 0x0Fu));
+  }
+
+  void copyTo(Array &out) const noexcept {
+    if (state_ == kAbsent) {
+      out.fill(0);
+    } else if (state_ <= 15u) {
+      const std::uint8_t paired =
+          static_cast<std::uint8_t>(state_ | (state_ << 4));
+      out.fill(paired);
+    } else if (data_) {
+      out = *data_;
+    } else {
+      out.fill(0);
+    }
+  }
+
+private:
+  static constexpr std::uint8_t kMixed = 0xFEu;
+  static constexpr std::uint8_t kAbsent = 0xFFu;
+
+  static bool detectUniform(const Array &bytes,
+                            std::uint8_t &outNibble) noexcept {
+    const std::uint8_t low = static_cast<std::uint8_t>(bytes[0] & 0x0Fu);
+    const std::uint8_t paired = static_cast<std::uint8_t>(low | (low << 4));
+    if (bytes[0] != paired)
+      return false;
+    const std::uint64_t expectedWord =
+        static_cast<std::uint64_t>(paired) * 0x0101010101010101ULL;
+    static_assert(kLightLayerBytes % sizeof(std::uint64_t) == 0);
+    for (std::size_t off = 0; off < kLightLayerBytes;
+         off += sizeof(std::uint64_t)) {
+      std::uint64_t word = 0;
+      std::memcpy(&word, bytes.data() + off, sizeof(word));
+      if (word != expectedWord)
+        return false;
+    }
+    outNibble = low;
+    return true;
+  }
+
+  void assignNibbles(const Array &bytes) {
+    std::uint8_t uniformVal = 0;
+    if (detectUniform(bytes, uniformVal)) {
+      data_.reset();
+      state_ = uniformVal;
+      return;
+    }
+    data_ = std::make_shared<Array>(bytes);
+    state_ = kMixed;
+  }
+
+  Array &ensureMutable() {
+    if (state_ == kMixed && data_) {
+      if (data_.use_count() > 1)
+        data_ = std::make_shared<Array>(*data_);
+      return *data_;
+    }
+    auto fresh = std::make_shared<Array>();
+    copyTo(*fresh);
+    data_ = std::move(fresh);
+    state_ = kMixed;
+    return *data_;
+  }
+
+  std::shared_ptr<Array> data_;
+  std::uint8_t state_ = kAbsent;
+};
+
 // 从存档读取的单个区块段持久化光照数据（对应 Anvil `sections[].BlockLight` / `SkyLight`）。
 struct PersistedLightSection {
   int sectionY = 0;
-  std::optional<std::array<std::uint8_t, 2048>> blockLight;
-  std::optional<std::array<std::uint8_t, 2048>> skyLight;
+  CompactLightLayer blockLight;
+  CompactLightLayer skyLight;
 };
 
 // 整区块的持久化光照载荷；当 `isLightOn` 为 true 时，服务端可直接复原已有半字节数据而无需整区块重算。
