@@ -2287,26 +2287,34 @@ void blockLightBoundariesAndEpochs() {
           "west source propagates into the east chunk");
   const auto oldEpoch =
       cross.latestLayerChunk(LightLayer::Block, -1, 0)->lifecycleEpoch;
+  const std::uint64_t queueBeforeUnload = cross.stats().lightQueueEntries;
   require(cross.unloadChunk(-1, 0), "west chunk unloads");
   require(cross.latestLayerChunk(LightLayer::Block, -1, 0) == nullptr &&
               cross.latestLayerChunk(LightLayer::Sky, -1, 0) == nullptr,
           "unload hides the old lifecycle immediately");
-  auto decayed = settledChunk(cross, 0, 0);
-  require(blockLightAt(decayed, 0, -8, 0) == 0,
-          "unload removes cross-boundary light from the loaded side");
+  require(cross.waitIdleForTesting(), "unload settles on worker");
+  cross.drainPublished();
+  require(cross.stats().lightQueueEntries == queueBeforeUnload,
+          "vanilla 26.1 chunk unload runs zero neighbor dark-wave propagation");
+  auto retained = settledChunk(cross, 0, 0);
+  require(blockLightAt(retained, 0, -8, 0) == 14,
+          "unload preserves cross-boundary light on the loaded neighbor (vanilla 26.1)");
 
   require(cross.submitChunk(emptyChunkFixture(-1, 0, -1, 1)) != 0,
           "west chunk reloads");
   auto reloaded = settledChunk(cross, -1, 0);
   require(reloaded->lifecycleEpoch > oldEpoch,
           "reload advances lifecycle epoch");
-  require(blockLightAt(settledChunk(cross, 0, 0), 0, -8, 0) == 0,
-          "reloaded empty chunk does not resurrect old light");
   require(reportBlock(cross, -1, 0, {-1, -8, 0}, air, lamp),
           "new-lifetime source enters");
   auto newAcross = settledChunk(cross, 0, 0);
   require(blockLightAt(newAcross, 0, -8, 0) == 14,
           "new lifecycle propagates across the boundary");
+  require(reportBlock(cross, -1, 0, {-1, -8, 0}, lamp, air),
+          "new-lifetime source removal clears cross-boundary light");
+  auto clearedAcross = settledChunk(cross, 0, 0);
+  require(blockLightAt(clearedAcross, 0, -8, 0) == 0,
+          "explicit source removal clears cross-boundary light on the east chunk");
 
   LightService vertical(0, 2);
   require(vertical.submitChunk(emptyChunkFixture(0, 0, 0, 2)) != 0,

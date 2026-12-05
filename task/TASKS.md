@@ -1179,3 +1179,25 @@
 - **明确没做与新暴露瓶颈**：
   - 实测同时暴露 `LightService` 卸载区块时 `clearIncomingFrom()` 对卸载边界执行暗波传播，在 10 玩家压测中产生 `8.29 亿` 光照队列项、`settle_light` 占总耗时 `109.95 s / 129.6 s`（85%）且推高 `HWM` 至 `6.5 GB`；该问题留待下一步单独处理，本次未改动 `LightService`。
   - 未修改默认压缩格式（仍保持 `deflate`）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。
+
+### 2026-12-06 | 修复 `LightService` 区块卸载触发非原版邻居暗波传播（对齐 26.1 原版语义）
+- **Commit**：待填（见本条目对应提交）
+- **源码依据**：对照 26.1 原版 `ThreadedLevelLightEngine.updateChunkStatus()`（`net/minecraft/server/level/ThreadedLevelLightEngine.java:68-82`）与 `LayerLightSectionStorage.markNewInconsistencies()`（`net/minecraft/world/level/lighting/LayerLightSectionStorage.java:132-269`）：区块卸载仅调用 `retainData(pos, false)` / `setLightEnabled(pos, false)` / 清空队列与释放本块光照段，**绝不**向已加载邻居发起暗波清除传播（否则不仅造成巨量冗余 BFS 与内存尖峰，还会破坏已加载邻居边界光照并诱发无谓脏标与写盘）。
+- **范围**：
+  - `src/world/light/service.cpp`：
+    - `prepareBatch()` 处理 `command.unload` 时同步清理同批 `computed` / `registered` / `replaced`，不再为 `prepared.removed` 调用 `markAffected()`；
+    - `executeBlockLayer()` 与 `executeSkyLayer()` 移除对 `prepared.removed` 调用 `clearIncomingFrom(key)`（保留同坐标原地几何替换 `prepared.replaced` 的清理）；
+    - `executeLayers()` / `executeSkyLayer()` 移除 `!prepared.removed.empty()` 对传播与资格重扫的强触发，使纯卸载批次直接跳过传播、仅回收 worker 状态并在 `directChunks` 为空时缩容临时队列。
+  - `tests/light_tests.cpp`：更新 `crossChunkLightLifecycle()` 断言以对齐 26.1 原版语义——卸载西侧光源区块后东侧邻居保留跨界光照、worker 零传播队列开销（`lightQueueEntries` 增量 = 0），重载后递增 `lifecycleEpoch` 且显式移除光源仍正确清除跨界光照。
+- **测试与 10 玩家基准结果（按用户要求仅跑针对性测试）**：
+  - 7 项针对性 CTest 全部通过：`storage`、`datafixer_and_atomic_save`、`region`、`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`light`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 10 --sample-every 5`：
+    - `lz4`：总耗时 `129.6 s` → **`20.4 s`（6.4×）**，`settle_light` `109.95 s` → **`0.00 s`**，峰值 `HWM` `6,541.9 MB` → **`950.2 MB`（-85.5%）**；
+    - `deflate`：总耗时 **`22.8 s`**，`settle_light = 0.00 s`，`HWM = 940.0 MB`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate`（与 `6adaeaa` / `03281ab` 完全同口径对照，累计 `+32,772` 安装 / `-32,772` 卸载）：
+    - 总耗时：`574.9 s`（`6adaeaa`）→ `293.1 s`（`03281ab`）→ **`50.3 s`（累计提速 11.4×）**；
+    - 峰值 `HWM`：`5,225.2 MB` → `4,940.5 MB` → **`1,156.1 MB`（-77.9%）**；
+    - 稳态 `4_leg3_fwd_settle`（`loaded=6,250`）：`je_alloc` `1,196.0 MB` → `1,135.2 MB` → **`904.5 MB`**，`RSS` `1,415.6 MB` → `1,473.6 MB` → **`1,109.0 MB`**，`lscr = 0.4 MB`；
+    - 往返重载 8,875 块 `wait_ready = 0.26–0.29 s`；全员离线 6,250 块 `unload_loop = 1.47 s`（0 滞留）、`settle_light = 0.00 s`、`manager_close = 0.30 s`；
+    - 离线 `6_post_purge`：`je_alloc = 127.6 MB / RSS = 213.9 MB`；`close()` 后 `LightService` 残留降至 **`6.3 MB`**；全析构 `11_after_reg_del = 15.8 MB`（空基线 `15.9 MB`，零泄漏）。
+- **明确没做**：未做离线卸块时剩余邻居空天光段的 `neighborCount` 级联回收（保留已有合法天光数据不影响正确性）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

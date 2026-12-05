@@ -1498,6 +1498,9 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       readyChunks.erase(key);
       neighborDeferrals.erase(key);
       prepared.loaded.erase(key);
+      prepared.computed.erase(key);
+      prepared.registered.erase(key);
+      prepared.replaced.erase(key);
       prepared.precomputedBlockLoaded.erase(key);
       prepared.precomputedSkyLoaded.erase(key);
       prepared.skyOnlyCompute.erase(key);
@@ -1693,8 +1696,6 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
   };
   for (std::uint64_t key : prepared.touched)
     markAffected(key);
-  for (std::uint64_t key : prepared.removed)
-    markAffected(key);
   return prepared;
 }
 
@@ -1845,8 +1846,9 @@ LayerOutcome LightService::Impl::executeBlockLayer(
   for (std::uint64_t key : prepared.computed)
     if (!prepared.loaded.contains(key))
       drainDeferredBlock(key);
-  for (std::uint64_t key : prepared.removed)
-    propagation.clearIncomingFrom(key);
+  // 对齐原版 26.1 ThreadedLevelLightEngine.updateChunkStatus +
+  // LayerLightSectionStorage：卸载区块仅回收自身存储，不向已加载邻居触发暗波清除；
+  // 只有同坐标原地替换几何（prepared.replaced）时才清旧入向光。
   for (std::uint64_t key : prepared.replaced)
     if (!prepared.removed.contains(key))
       propagation.clearIncomingFrom(key);
@@ -1886,13 +1888,12 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
                                          result.layers.removed,
                                          skyColumnSources, eligibilityScope,
                                          skyScratch);
-  const bool simpleLoadPhase = prepared.changedPositions.empty() &&
-                               prepared.removed.empty() &&
-                               prepared.replaced.empty();
+  const bool simpleLoadPhase =
+      prepared.changedPositions.empty() && prepared.replaced.empty();
   const bool needEligibilitySync =
-      !prepared.loaded.empty() || !prepared.removed.empty() ||
-      !prepared.replaced.empty() || !prepared.computed.empty() ||
-      !prepared.skyOnlyCompute.empty() || !prepared.changedPositions.empty();
+      !prepared.loaded.empty() || !prepared.replaced.empty() ||
+      !prepared.computed.empty() || !prepared.skyOnlyCompute.empty() ||
+      !prepared.changedPositions.empty();
   if (simpleLoadPhase && needEligibilitySync) {
     light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> seedSet;
     seedSet.reserve(prepared.loaded.size() + prepared.computed.size() +
@@ -1980,8 +1981,7 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
   for (std::uint64_t key : prepared.computed)
     if (!prepared.loaded.contains(key))
       drainDeferredSky(key);
-  for (std::uint64_t key : prepared.removed)
-    sky.clearIncomingFrom(key);
+  // 同方块光：卸载区块不向邻居传播暗波，仅原地替换时清理旧入向天空光。
   for (std::uint64_t key : prepared.replaced)
     if (!prepared.removed.contains(key))
       sky.clearIncomingFrom(key);
@@ -2028,9 +2028,8 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
     sky.enqueueCheck(position);
   const bool needsSkyWork =
       sky.hasPendingWork() || !prepared.changedPositions.empty() ||
-      !prepared.removed.empty() || !prepared.replaced.empty() ||
-      !prepared.computed.empty() || !prepared.touched.empty() ||
-      !prepared.skyOnlyCompute.empty() ||
+      !prepared.replaced.empty() || !prepared.computed.empty() ||
+      !prepared.touched.empty() || !prepared.skyOnlyCompute.empty() ||
       prepared.persistedLoaded.size() != prepared.loaded.size();
   if (needsSkyWork) {
     // 只有几何/方块分布变化时才需要重扫 3x3x3 的存储资格。纯边界重算不重扫，
@@ -2214,7 +2213,6 @@ void LightService::Impl::publishPrecomputedLayers(const PreparedBatch &prepared,
 
 void LightService::Impl::executeLayers(const PreparedBatch &prepared) {
   const bool needBlockPropagation = !prepared.touched.empty() ||
-                                    !prepared.removed.empty() ||
                                     !prepared.replaced.empty() ||
                                     !prepared.changedPositions.empty();
   if (needBlockPropagation) {
