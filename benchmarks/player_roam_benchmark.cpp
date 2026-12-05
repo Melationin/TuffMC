@@ -1,4 +1,4 @@
-// 200x200 区块区域内 3 名 10 视距玩家来回移动的驻留与内存释放基准。
+// 200x200 区块区域内多名（默认 10 名）10 视距玩家来回移动的驻留与内存释放基准。
 // 使用真实 World + WorldChunkManager + WorldGenScheduler + LightService + 磁盘 Anvil 区域存储，
 // 观测：新生成 → 卸载落盘 → 返程从磁盘重载 → 再次往返 → 全员离线的完整内存曲线与释放能力。
 
@@ -168,8 +168,8 @@ void printSnapshot(const char *tag, int step, const World &world,
 }
 
 void waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
-                               const std::array<ChunkTicketPos, 3> &players,
-                               int vd, int maxWaitMs = 60000) {
+                               const std::vector<ChunkTicketPos> &players,
+                               int vd, int maxWaitMs = 120000) {
   const auto deadline = Clock::now() + std::chrono::milliseconds(maxWaitMs);
   int ticks = 0;
   while (Clock::now() < deadline) {
@@ -215,6 +215,7 @@ int main(int argc, char **argv) {
   try {
     std::filesystem::path assetsDir = "assets/worldgen26_1";
     std::filesystem::path workDir = "/tmp/tuff_roam_200x200_bench";
+    int playerCount = 10;
     int viewDistance = 10;
     int sweepSteps = 160; // x from -80 to +80 inside [-100, 99] (200x200 box)
     int stepStride = 2;   // move 2 chunks per movement phase -> 80 move steps per leg
@@ -228,6 +229,8 @@ int main(int argc, char **argv) {
         assetsDir = argv[++i];
       else if (arg == "--workdir" && i + 1 < argc)
         workDir = argv[++i];
+      else if (arg == "--players" && i + 1 < argc)
+        playerCount = std::max(1, std::stoi(argv[++i]));
       else if (arg == "--vd" && i + 1 < argc)
         viewDistance = std::stoi(argv[++i]);
       else if (arg == "--sweep" && i + 1 < argc)
@@ -246,9 +249,9 @@ int main(int argc, char **argv) {
     std::filesystem::remove_all(workDir, ec);
     std::filesystem::create_directories(workDir / "region");
 
-    std::printf("=== 3-Player Roam Memory Benchmark (200x200 arena, VD=%d, "
+    std::printf("=== %d-Player Roam Memory Benchmark (200x200 arena, VD=%d, "
                 "sweep=%d, stride=%d, threads=%d) ===\n",
-                viewDistance, sweepSteps, stepStride, genThreads);
+                playerCount, viewDistance, sweepSteps, stepStride, genThreads);
     std::fflush(stdout);
 
     auto registries = std::make_unique<WorldgenRegistries>(
@@ -288,12 +291,21 @@ int main(int argc, char **argv) {
 
     const int xMin = -(sweepSteps / 2);
     const int xMax = sweepSteps / 2;
-    std::array<ChunkTicketPos, 3> players = {
-        ChunkTicketPos{xMin, -60},
-        ChunkTicketPos{xMax, 0},
-        ChunkTicketPos{xMin, 60},
-    };
-    std::array<int, 3> dirs = {+1, -1, +1};
+    const int zMin = -90;
+    const int zMax = 90;
+    std::vector<ChunkTicketPos> players;
+    std::vector<int> dirs;
+    players.reserve(static_cast<std::size_t>(playerCount));
+    dirs.reserve(static_cast<std::size_t>(playerCount));
+    for (int i = 0; i < playerCount; ++i) {
+      const int laneZ =
+          playerCount == 1
+              ? 0
+              : zMin + (i * (zMax - zMin)) / (playerCount - 1);
+      const bool forward = (i % 2 == 0);
+      players.push_back(ChunkTicketPos{forward ? xMin : xMax, laneZ});
+      dirs.push_back(forward ? +1 : -1);
+    }
 
     printSnapshot("0_empty", 0, world, *manager, totalInstalled, totalEvicted);
 

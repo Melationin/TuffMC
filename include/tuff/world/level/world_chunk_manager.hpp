@@ -334,6 +334,7 @@ private:
     bool initialLightBaselineRecorded = false;
     bool needsLightSave = false;
     bool generated = false;
+    bool directEncode = false;
     std::uint64_t savedBlockLightRevision = 0;
     std::uint64_t savedSkyLightRevision = 0;
   };

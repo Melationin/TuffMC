@@ -708,8 +708,9 @@ void World::invalidateChunkCaches(std::uint64_t key,
                                   WorldChunk *expected) noexcept {
   ChunkCacheSlot &slot =
       blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
-  if (slot.key == key && (expected == nullptr || slot.chunk == expected)) {
-    slot.key = ~std::uint64_t{0};
+  if (slot.valid && slot.key == key &&
+      (expected == nullptr || slot.chunk == expected)) {
+    slot.valid = false;
     slot.chunk = nullptr;
   }
   if (blockReadCache_.sectionKey == key) {
@@ -723,13 +724,14 @@ void World::invalidateChunkCaches(std::uint64_t key,
 const World::Chunk *World::chunkAtCached(int x, int z) const {
   const auto key = chunkKey(x, z);
   ChunkCacheSlot &slot = blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
-  if (slot.key == key)
+  if (slot.valid && slot.key == key)
     return (slot.chunk && slot.chunk->loaded && !slot.chunk->isInvalidated())
                ? slot.chunk
                : nullptr;
   Chunk *found = chunkMap_ ? chunkMap_->findWorldChunk(key) : nullptr;
   slot.key = key;
   slot.chunk = found;
+  slot.valid = true;
   return (found && found->loaded && !found->isInvalidated()) ? found : nullptr;
 }
 std::uint64_t World::chunkLoadEpochForTest(int x, int z) const {
@@ -959,6 +961,7 @@ bool World::installGeneratedProtoChunk(
       blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
   slot.key = key;
   slot.chunk = chunk.get();
+  slot.valid = true;
   blockReadCache_.sectionIndex = -1;
   tickQueue_->addContainer(key);
   fluidTickQueue_->addContainer(key);
@@ -1234,6 +1237,7 @@ void World::loadChunk(int x, int z, bool registerLight,
   ChunkCacheSlot &slot = blockReadCache_.chunks[(key * 0x9E3779B97F4A7C15ull) >> 58];
   slot.key = key;
   slot.chunk = &c;
+  slot.valid = true;
   // LevelTicks.addContainer: every ticking chunk owns exactly one tick
   // container in each queue. Reloading a chunk keeps the pending ticks it
   // already had.

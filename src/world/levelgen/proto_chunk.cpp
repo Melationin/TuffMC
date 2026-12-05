@@ -1,5 +1,6 @@
 #include "tuff/world/levelgen/proto_chunk.hpp"
 
+#include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/structure.hpp"
 
@@ -744,13 +745,14 @@ nbt::Tag makeBlockStatePaletteEntry(const BlockState &state) {
   return entry;
 }
 
-terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
+terrain::PackedBlockStates packBlockContainer(const BlockPalettedContainer &blocks) {
   terrain::PackedBlockStates packed;
-  if (sec.hasOnlyAir()) {
-    const BlockState air{};
+  if (blocks.isSingle()) {
+    const BlockState st = BlockState::fromId(blocks.singleValue());
     terrain::PaletteEntry pe;
-    pe.name = std::string(air.name());
-    pe.state = air;
+    pe.name = std::string(st.name());
+    pe.properties = st.properties();
+    pe.state = st;
     pe.supported = true;
     packed.palette.push_back(std::move(pe));
     packed.bitsPerEntry = 0;
@@ -760,10 +762,10 @@ terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
   // BlockSection 的运行时存储是“调色板 + 索引”，Anvil 需要“调色板 + 非跨字
   // 位打包”；这里按格子顺序重建调色板（首次出现顺序），保留旧输出字节语义。
   std::array<std::uint16_t, 4096> cellIndices{};
-  std::map<BlockState::Id, std::uint16_t> lookup;
+  phmap::flat_hash_map<BlockState::Id, std::uint16_t> lookup;
+  lookup.reserve(32);
   for (std::size_t i = 0; i < 4096; ++i) {
-    const BlockState st = BlockState::fromId(static_cast<BlockState::Id>(
-        sec.get(static_cast<int>(i))));
+    const BlockState st = BlockState::fromId(blocks.get(i));
     auto [it, inserted] = lookup.emplace(
         st.id(), static_cast<std::uint16_t>(packed.palette.size()));
     if (inserted) {
@@ -793,6 +795,21 @@ terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
   return packed;
 }
 
+terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
+  if (sec.hasOnlyAir()) {
+    terrain::PackedBlockStates packed;
+    const BlockState air{};
+    terrain::PaletteEntry pe;
+    pe.name = std::string(air.name());
+    pe.state = air;
+    pe.supported = true;
+    packed.palette.push_back(std::move(pe));
+    packed.bitsPerEntry = 0;
+    return packed;
+  }
+  return packBlockContainer(sec.blocks);
+}
+
 nbt::Tag makeBlockStatesTag(const terrain::PackedBlockStates &packed) {
   nbt::Tag container = nbt::Tag::makeCompound();
   std::vector<nbt::Tag> palItems;
@@ -812,11 +829,8 @@ nbt::Tag makeBlockStatesTag(const terrain::PackedBlockStates &packed) {
   return container;
 }
 
-nbt::Tag makeBiomesTag(const BiomePaletteContainer &biomes) {
-  std::vector<std::string> palette;
-  std::vector<std::uint64_t> data;
-  int bits = 0;
-  biomes.pack(palette, data, bits);
+nbt::Tag makeBiomesTagFromPacked(std::vector<std::string> &&palette,
+                                 const std::vector<std::uint64_t> &data) {
   nbt::Tag container = nbt::Tag::makeCompound();
   std::vector<nbt::Tag> palItems;
   palItems.reserve(palette.size());
@@ -833,6 +847,22 @@ nbt::Tag makeBiomesTag(const BiomePaletteContainer &biomes) {
                      nbt::Tag::makeLongArray(std::move(longs)));
   }
   return container;
+}
+
+nbt::Tag makeBiomesTag(const BiomePaletteContainer &biomes) {
+  std::vector<std::string> palette;
+  std::vector<std::uint64_t> data;
+  int bits = 0;
+  biomes.pack(palette, data, bits);
+  return makeBiomesTagFromPacked(std::move(palette), data);
+}
+
+nbt::Tag makeBiomesTagFromStorage(const BiomePalettedContainer &storage) {
+  std::vector<std::string> palette;
+  std::vector<std::uint64_t> data;
+  int bits = 0;
+  BiomePaletteContainer::packStorage(storage, palette, data, bits);
+  return makeBiomesTagFromPacked(std::move(palette), data);
 }
 
 nbt::Tag makeSavedTickList(const std::vector<terrain::SavedTick> &ticks) {
@@ -1210,4 +1240,74 @@ LifecycleLoadedChunk promoteProtoChunkToLoaded(
   return out;
 }
 
+nbt::RootTag encodeDirectChunkToNbtImpl(const DirectChunkTerrainSnapshot &snap) {
+  nbt::RootTag root{"", nbt::Tag::makeCompound()};
+  addCompoundField(root.value, "DataVersion", makeIntTag(4786));
+  addCompoundField(root.value, "xPos", makeIntTag(snap.position.x));
+  addCompoundField(root.value, "yPos", makeIntTag(snap.minSectionY));
+  addCompoundField(root.value, "zPos", makeIntTag(snap.position.z));
+  addCompoundField(root.value, "LastUpdate", makeLongTag(snap.lastUpdate));
+  addCompoundField(root.value, "InhabitedTime", makeLongTag(snap.inhabitedTime));
+  addCompoundField(root.value, "Status", makeStringTag("minecraft:full"));
+
+  const int secCount = snap.sectionCount;
+  nbt::Tag sectionsTag = nbt::Tag::makeList(10);
+  sectionsTag.asList().reserve(static_cast<std::size_t>(secCount));
+  const BlockPalettedContainer emptyBlocks;
+  const BiomePalettedContainer defaultBiomes(kDefaultBiomeId);
+  for (int i = 0; i < secCount; ++i) {
+    const std::size_t idx = static_cast<std::size_t>(i);
+    nbt::Tag secTag = nbt::Tag::makeCompound();
+    addCompoundField(
+        secTag, "Y",
+        makeByteTag(static_cast<std::int8_t>(snap.minSectionY + i)));
+    const BlockPalettedContainer &blocks =
+        idx < snap.blockSections.size() ? snap.blockSections[idx] : emptyBlocks;
+    const BiomePalettedContainer &biomes =
+        idx < snap.biomeSections.size() ? snap.biomeSections[idx] : defaultBiomes;
+    addCompoundField(secTag, "block_states",
+                     makeBlockStatesTag(packBlockContainer(blocks)));
+    addCompoundField(secTag, "biomes", makeBiomesTagFromStorage(biomes));
+    sectionsTag.asList().push_back(std::move(secTag));
+  }
+  addCompoundField(root.value, "sections", std::move(sectionsTag));
+
+  addCompoundField(root.value, "block_entities", nbt::Tag::makeList(0));
+  addCompoundField(root.value, "block_ticks", nbt::Tag::makeList(0));
+  addCompoundField(root.value, "fluid_ticks", nbt::Tag::makeList(0));
+
+  nbt::Tag postProcTag = nbt::Tag::makeList(9);
+  auto &postProcList = postProcTag.asList();
+  postProcList.reserve(static_cast<std::size_t>(secCount));
+  for (int i = 0; i < secCount; ++i)
+    postProcList.push_back(nbt::Tag::makeList(0));
+  addCompoundField(root.value, "PostProcessing", std::move(postProcTag));
+
+  nbt::Tag hmTag = nbt::Tag::makeCompound();
+  for (const auto &[key, words] : snap.heightmaps) {
+    std::vector<std::int64_t> longs;
+    longs.reserve(words.size());
+    for (std::uint64_t w : words)
+      longs.push_back(static_cast<std::int64_t>(w));
+    addCompoundField(hmTag, key, nbt::Tag::makeLongArray(std::move(longs)));
+  }
+  addCompoundField(root.value, "Heightmaps", std::move(hmTag));
+
+  if (snap.structuresTag.has_value()) {
+    addCompoundField(root.value, "structures", *snap.structuresTag);
+  } else {
+    addCompoundField(root.value, "structures",
+                     encodeChunkStructureDataTag(nullptr, nullptr));
+  }
+  return root;
+}
+
 } // namespace tuff::worldgen
+
+namespace tuff {
+
+nbt::RootTag encodeDirectChunkToNbt(const DirectChunkTerrainSnapshot &snapshot) {
+  return worldgen::encodeDirectChunkToNbtImpl(snapshot);
+}
+
+} // namespace tuff

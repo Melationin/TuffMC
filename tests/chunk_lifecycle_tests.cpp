@@ -104,9 +104,12 @@ struct BlockingStore final : RawChunkStore {
                                     : StoreReadStatus::Found;
     StoreReadResult result;
     result.status = status;
-    if (status == StoreReadStatus::Found)
-      result.nbt = makeChunkNbt(position);
-    else
+    if (status == StoreReadStatus::Found) {
+      if (auto it = customPayloads.find(position); it != customPayloads.end())
+        result.nbt = it->second;
+      else
+        result.nbt = makeChunkNbt(position);
+    } else
       result.detail = "injected read status";
     --active;
     return result;
@@ -214,6 +217,7 @@ struct BlockingStore final : RawChunkStore {
   int readCalls = 0;
   int writeCalls = 0;
   std::map<ChunkTicketPos, StoreReadStatus> statuses;
+  std::map<ChunkTicketPos, std::vector<std::uint8_t>> customPayloads;
   std::vector<std::string> operations;
   std::vector<std::vector<std::uint8_t>> writePayloads;
 
@@ -1416,6 +1420,121 @@ void testSerializedChunkStoreFailureTrackingAndVersioning() {
     require(raw->data.at({6, 0}) == v2Bytes, "backing store holds v2 bytes");
   }
 }
+void testDirectGeneratedChunkAndLz4LosslessTemplate() {
+  // 1) 直出生成区块不缓存 worker NBT 模板（templateCountForTest() == 0），
+  //    通过 directTerrain 即时编码写出有效 FULL 区块后仍不残留模板。
+  auto store = std::make_shared<BlockingStore>();
+  const ChunkTicketPos directPos{7, -3};
+  store->statuses[directPos] = StoreReadStatus::Missing;
+  Installs installs;
+  std::vector<std::uint64_t> requested;
+  ChunkResidentCallbacks callbacks = callbacksFor(installs);
+  callbacks.requestGeneration =
+      [&](const ChunkTicketPos &p, std::uint64_t epoch, int) {
+        if (p == directPos) {
+          requested.push_back(epoch);
+          return true;
+        }
+        return false;
+      };
+  ChunkLifecycleController controller(store, callbacks);
+  require(controller.updateDemand(directPos, LoadLevel), "direct demand");
+  require(waitUntil(controller, [&] { return !requested.empty(); }),
+          "direct missing read requests generation");
+  const std::uint64_t epoch = requested.front();
+
+  LifecycleLoadedChunk loaded;
+  loaded.position = directPos;
+  loaded.epoch = epoch;
+  loaded.chunkX = directPos.x;
+  loaded.chunkZ = directPos.z;
+  loaded.statusName = "minecraft:full";
+  loaded.generated = true;
+  loaded.directEncode = true;
+  loaded.entityData = EntityChunkDataResult{EntityChunkDataResult::Status::Empty, {}};
+  require(controller.completeGeneratedChunkDirect(directPos, epoch,
+                                                  std::move(loaded)),
+          "direct generated chunk accepted");
+  require(waitUntil(controller, [&] { return installs.count == 1; }),
+          "direct generated chunk installed");
+  require(controller.templateCountForTest() == 0,
+          "direct generated chunk keeps zero worker NBT templates");
+
+  auto snap = std::make_shared<DirectChunkTerrainSnapshot>();
+  snap->position = directPos;
+  snap->minSectionY = -4;
+  snap->sectionCount = 24;
+  snap->lastUpdate = 1234;
+  snap->inhabitedTime = 567;
+  snap->blockSections.resize(24);
+  snap->biomeSections.resize(24, BiomePalettedContainer(kDefaultBiomeId));
+  snap->blockSections[4].set(0, BlockState("minecraft:emerald_block").id(), true);
+  snap->biomeSections[4].fill(internBiomeId("minecraft:desert"));
+
+  ChunkLifecycleController::ChunkSavePayload payload;
+  payload.directTerrain = snap;
+  payload.inhabitedTime = 567;
+  require(controller.requestSavePayload(directPos, 1, std::move(payload)),
+          "direct terrain save accepted");
+  require(waitUntil(controller, [&] { return store->writeCalls >= 1; }),
+          "direct terrain written by worker");
+  require(controller.templateCountForTest() == 0,
+          "direct terrain save still retains zero worker NBT templates");
+
+  const auto writes = store->writes();
+  require(!writes.empty(), "direct terrain bytes present");
+  const terrain::DecodedChunk decoded =
+      terrain::decodeChunkNbt(std::span<const std::uint8_t>(writes.back()));
+  require(decoded.status == terrain::DecodeStatus::Ok &&
+              decoded.statusName == "minecraft:full" &&
+              decoded.chunkX == directPos.x && decoded.chunkZ == directPos.z &&
+              decoded.inhabitedTime == 567,
+          "direct terrain NBT decodes with matching metadata");
+  bool sawEmerald = false;
+  bool sawDesert = false;
+  for (const terrain::Section &sec : decoded.sections) {
+    if (sec.y == 0) {
+      if (sec.blockStates &&
+          sec.blockStates->palette[sec.blockStates->cell(0)].name ==
+              "minecraft:emerald_block")
+        sawEmerald = true;
+      if (sec.biomes && !sec.biomes->palette.empty() &&
+          sec.biomes->palette[sec.biomes->cell(0)] == "minecraft:desert")
+        sawDesert = true;
+    }
+  }
+  require(sawEmerald && sawDesert,
+          "direct terrain save preserves blocks and biomes");
+
+  // 2) 磁盘载入区块经 LZ4 压缩模板缓存保存时，必须无损保留未知/自定义顶层 NBT 字段。
+  const ChunkTicketPos diskPos{8, -3};
+  nbt::RootTag customRoot = nbt::parseRoot(writes.back());
+  customRoot.value.put("xPos", nbt::Tag::makeInt(diskPos.x));
+  customRoot.value.put("zPos", nbt::Tag::makeInt(diskPos.z));
+  customRoot.value.put("TuffCustomMeta", nbt::Tag::makeString("keep-me-lz4"));
+  store->customPayloads[diskPos] = terrain::encodeChunkNbt(customRoot);
+  store->statuses[diskPos] = StoreReadStatus::Found;
+
+  require(controller.updateDemand(diskPos, LoadLevel), "disk demand");
+  require(waitUntil(controller, [&] { return installs.count == 2; }),
+          "disk chunk loaded");
+  require(controller.templateCountForTest() == 1,
+          "disk chunk caches LZ4 compressed template");
+  require(controller.requestSave(
+              diskPos, 1,
+              std::vector<terrain::BlockEdit>{{0, 1, BlockState("minecraft:gold_block")}}),
+          "disk chunk edit save accepted");
+  require(waitUntil(controller, [&] { return store->writeCalls >= 2; }),
+          "disk chunk edit written");
+  const auto writesAfterDisk = store->writes();
+  const nbt::RootTag roundTripped = nbt::parseRoot(writesAfterDisk.back());
+  const nbt::Tag *meta = roundTripped.value.get("TuffCustomMeta");
+  require(meta != nullptr && meta->isString() &&
+              meta->asStringView() == "keep-me-lz4",
+          "LZ4 compressed template preserves unknown NBT fields losslessly");
+  controller.close();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1441,6 +1560,7 @@ int main(int argc, char **argv) {
     testCloseDrainsAndRejects();
     testLightPatchRoundTrip();
     testGeneratedChunkHandoffAndTemplate();
+    testDirectGeneratedChunkAndLz4LosslessTemplate();
     testSerializedChunkStoreRetainedQueueAndPartialLoad();
     testSerializedChunkStoreFailureTrackingAndVersioning();
     if (argc == 3)

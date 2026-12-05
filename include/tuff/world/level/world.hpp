@@ -1078,8 +1078,9 @@ private:
   // 爆炸、碰撞与计划刻容器往往反复访问相邻的少数几个区块；由于 `unordered_map` 节点地址稳定，
   // 维护一个 64 槽的最近区块直映缓存（外加最近访问的区段缓存）可在 `getBlock` 热路径中跳过哈希探针与桶取模。
   struct ChunkCacheSlot {
-    std::uint64_t key = ~std::uint64_t{0};
+    std::uint64_t key = 0;
     const Chunk *chunk = nullptr;
+    bool valid = false;
   };
   struct BlockReadCache {
     std::array<ChunkCacheSlot, 64> chunks{};

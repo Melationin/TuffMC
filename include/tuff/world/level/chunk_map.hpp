@@ -46,6 +46,7 @@ struct WorldGenSchedulerConfig {
   std::size_t maxInFlightBuffer = 0;    // 0 = auto clamp(threadCount*2, 8, 32)
   std::size_t batchWavefrontLimit = 0;  // 0 = auto clamp(threadCount*4, 32, 128)
   bool asyncWorldGenLight = true;       // true = non-blocking InitializeLight/Light -> LightService (SPAWN uses sky-column fallback); false = inline worker light
+  bool encodeResidencyRoot = true;      // false = skip encoding ProtoChunk -> nbt::RootTag on FULL completion (WorldChunkManager snapshots WorldChunk directly on save)
 };
 } // namespace worldgen
 

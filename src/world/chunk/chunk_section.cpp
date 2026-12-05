@@ -113,10 +113,17 @@ bool BiomePaletteContainer::isUniform() const noexcept {
 void BiomePaletteContainer::pack(std::vector<std::string> &outPalette,
                                  std::vector<std::uint64_t> &outData,
                                  int &outBits) const {
+  packStorage(storage_, outPalette, outData, outBits);
+}
+
+void BiomePaletteContainer::packStorage(const BiomePalettedContainer &storage,
+                                        std::vector<std::string> &outPalette,
+                                        std::vector<std::uint64_t> &outData,
+                                        int &outBits) {
   outPalette.clear();
   outData.clear();
-  if (storage_.isSingle()) {
-    outPalette.emplace_back(biomeName(storage_.singleValue()));
+  if (storage.isSingle()) {
+    outPalette.emplace_back(biomeName(storage.singleValue()));
     outBits = 0;
     return;
   }
@@ -125,7 +132,7 @@ void BiomePaletteContainer::pack(std::vector<std::string> &outPalette,
   std::size_t uniqueCount = 0;
   std::array<std::uint8_t, kCellCount> remappedCells{};
   for (std::size_t i = 0; i < kCellCount; ++i) {
-    const BiomeId bid = storage_.get(i);
+    const BiomeId bid = storage.get(i);
     std::size_t found = uniqueCount;
     for (std::size_t p = 0; p < uniqueCount; ++p) {
       if (uniqueIds[p] == bid) {

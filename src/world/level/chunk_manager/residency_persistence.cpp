@@ -4,6 +4,7 @@
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/proto_chunk.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -682,6 +683,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   managed.initialLightComplete = loaded.isLightOn;
   managed.needsLightSave = world_.lightingEnabled() && !loaded.isLightOn;
   managed.generated = loaded.generated;
+  managed.directEncode = loaded.directEncode;
   if (managed.needsLightSave)
     pendingLightSave_.insert(position);
   managed_.emplace(position, std::move(managed));
@@ -821,15 +823,17 @@ void WorldChunkManager::recordBlockMutation(Pos pos,
     errors_[position] = chunk.blocker;
   }
   chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
-  const std::uint16_t localIndex =
-      static_cast<std::uint16_t>(((pos.y & 15) << 8) |
-                                 ((pos.z & 15) << 4) | (pos.x & 15));
-  const std::uint32_t cell =
-      (static_cast<std::uint32_t>(
-           static_cast<std::uint8_t>(static_cast<std::int8_t>(sectionY)))
-       << 12) |
-      localIndex;
-  chunk.pendingEdits[cell] = newState.id();
+  if (!chunk.directEncode) {
+    const std::uint16_t localIndex =
+        static_cast<std::uint16_t>(((pos.y & 15) << 8) |
+                                   ((pos.z & 15) << 4) | (pos.x & 15));
+    const std::uint32_t cell =
+        (static_cast<std::uint32_t>(
+             static_cast<std::uint8_t>(static_cast<std::int8_t>(sectionY)))
+         << 12) |
+        localIndex;
+    chunk.pendingEdits[cell] = newState.id();
+  }
   (void)controller_->markDirty(position, chunk.dirtyVersion);
   enqueueAutosaveCandidate(position);
 }
@@ -1104,17 +1108,60 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
   ChunkLifecycleController::ChunkEditPatch editPatch;
 
   if (needTerrainSave) {
-    if (const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z))
-      payload.inhabitedTime = worldChunk->inhabitedTime;
-    editPatch = chunk.retainedPatch;
-    if (!chunk.pendingEdits.empty())
-      editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
-
     const std::int64_t snapshotTime = world_.gameTime();
     chunk.lastObservedGameTime = snapshotTime;
+    const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
+    if (worldChunk)
+      payload.inhabitedTime = worldChunk->inhabitedTime;
+
+    if (chunk.directEncode) {
+      if (!worldChunk) {
+        errors_[position] = "resident direct-encode chunk is missing from World";
+        return false;
+      }
+      auto snap = std::make_shared<DirectChunkTerrainSnapshot>();
+      snap->position = position;
+      snap->minSectionY = world_.minY() >> 4;
+      snap->sectionCount = world_.sectionCount();
+      snap->lastUpdate = snapshotTime;
+      snap->inhabitedTime = worldChunk->inhabitedTime;
+      const std::size_t secCount = static_cast<std::size_t>(snap->sectionCount);
+      snap->blockSections.reserve(secCount);
+      snap->biomeSections.reserve(secCount);
+      for (std::size_t i = 0; i < secCount; ++i) {
+        snap->blockSections.push_back(worldChunk->sections[i].blocks.clone());
+        snap->biomeSections.push_back(worldChunk->biomeSections[i].clone());
+      }
+      static constexpr std::array<HeightmapType, 4> kFinalHeightmaps = {
+          HeightmapType::WorldSurface,
+          HeightmapType::OceanFloor,
+          HeightmapType::MotionBlocking,
+          HeightmapType::MotionBlockingNoLeaves,
+      };
+      snap->heightmaps.reserve(kFinalHeightmaps.size());
+      for (HeightmapType hmType : kFinalHeightmaps) {
+        if (const Heightmap *hm = worldChunk->heightmaps.find(hmType)) {
+          const auto raw = hm->rawData();
+          snap->heightmaps.emplace_back(
+              std::string(heightmapSerializationKey(hmType)),
+              std::vector<std::uint64_t>(raw.begin(), raw.end()));
+        }
+      }
+      if (const auto *sdata = worldgen::findChunkStructureData(*worldChunk);
+          sdata && (!sdata->starts.empty() || !sdata->references.empty())) {
+        snap->structuresTag =
+            worldgen::encodeChunkStructureDataTag(sdata, nullptr);
+      }
+      payload.directTerrain = std::move(snap);
+    } else {
+      editPatch = chunk.retainedPatch;
+      if (!chunk.pendingEdits.empty())
+        editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
+      payload.edits = editPatch;
+    }
+
     const ChunkTickSnapshot tickSnapshot =
         world_.snapshotChunkTicks(position.x, position.z);
-    payload.edits = editPatch;
     payload.blockEntities =
         world_.snapshotChunkBlockEntities(position.x, position.z);
     World::ItemEntitySnapshotResult itemSnapshot =
@@ -1178,26 +1225,26 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
           (!skyEnabled ||
            (skySnap &&
             skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch));
-      terrain::ChunkLightPatch lightPatch;
-      if (lightReady) {
-        lightPatch.isLightOn = true;
+      auto buildLightPatchFromSnapshots = [&]() {
+        terrain::ChunkLightPatch out;
+        out.isLightOn = true;
         const int minLightSec = blockSnap->minLightSectionY();
         const int maxLightSec =
             blockSnap->minBlockSectionY + blockSnap->blockSectionCount;
-        lightPatch.sections.reserve(
+        out.sections.reserve(
             static_cast<std::size_t>(maxLightSec - minLightSec + 1));
         auto extractLayer = [](const LightSectionSnapshot *sec,
                                LightLayer layer,
-                               std::optional<std::array<std::uint8_t, 2048>> &out) {
+                               std::optional<std::array<std::uint8_t, 2048>> &dst) {
           if (!sec)
             return;
           const auto &ref = sec->layers[static_cast<std::size_t>(layer)];
           if (ref.isUniform() && ref.uniformValue() != 0) {
             const std::uint8_t byte = static_cast<std::uint8_t>(
                 ref.uniformValue() | (ref.uniformValue() << 4));
-            out.emplace().fill(byte);
+            dst.emplace().fill(byte);
           } else if (ref.isMixed() && ref.shared()) {
-            auto &arr = out.emplace();
+            auto &arr = dst.emplace();
             for (std::size_t i = 0; i < 2048; ++i)
               arr[i] = ref.shared()->bytes[i].load(std::memory_order_relaxed);
           }
@@ -1210,20 +1257,87 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
           if (skyEnabled && skySnap)
             extractLayer(skySnap->section(secY), LightLayer::Sky,
                          secPatch.skyLight);
-          lightPatch.sections.push_back(std::move(secPatch));
+          out.sections.push_back(std::move(secPatch));
         }
+        return out;
+      };
+      if (lightReady) {
+        payload.light = buildLightPatchFromSnapshots();
         chunk.savedBlockLightRevision = blockSnap->revision;
         chunk.savedSkyLightRevision = skySnap ? skySnap->revision : 0;
         chunk.initialLightBaselineRecorded = true;
         chunk.needsLightSave = false;
         pendingLightSave_.erase(position);
-        payload.light = std::move(lightPatch);
       } else if (!chunk.initialLightComplete) {
+        terrain::ChunkLightPatch lightPatch;
         lightPatch.isLightOn = false;
         chunk.needsLightSave = true;
         pendingLightSave_.insert(position);
         payload.light = std::move(lightPatch);
+      } else if (chunk.directEncode && worldChunk) {
+        if (blockSnap &&
+            blockSnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
+            (!skyEnabled ||
+             (skySnap &&
+              skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch))) {
+          payload.light = buildLightPatchFromSnapshots();
+        } else if (worldChunk->persistedLight.has_value() &&
+                   worldChunk->persistedLight->isLightOn) {
+          terrain::ChunkLightPatch lightPatch;
+          lightPatch.isLightOn = true;
+          lightPatch.sections.reserve(
+              worldChunk->persistedLight->sections.size());
+          auto copyCompactLayer =
+              [](const CompactLightLayer &layer,
+                 std::optional<std::array<std::uint8_t, 2048>> &out) {
+                if (layer.isUniform() && layer.uniformValue() != 0) {
+                  const std::uint8_t byte = static_cast<std::uint8_t>(
+                      layer.uniformValue() | (layer.uniformValue() << 4));
+                  out.emplace().fill(byte);
+                } else if (const auto *ptr = layer.packedPtr()) {
+                  out.emplace(*ptr);
+                }
+              };
+          for (const PersistedLightSection &sec :
+               worldChunk->persistedLight->sections) {
+            terrain::SectionLightPatch secPatch;
+            secPatch.y = sec.sectionY;
+            copyCompactLayer(sec.blockLight, secPatch.blockLight);
+            copyCompactLayer(sec.skyLight, secPatch.skyLight);
+            if (secPatch.blockLight || secPatch.skyLight)
+              lightPatch.sections.push_back(std::move(secPatch));
+          }
+          payload.light = std::move(lightPatch);
+        }
+        chunk.needsLightSave = true;
+        pendingLightSave_.insert(position);
       }
+    } else if (chunk.directEncode && worldChunk &&
+               worldChunk->persistedLight.has_value() &&
+               worldChunk->persistedLight->isLightOn) {
+      terrain::ChunkLightPatch lightPatch;
+      lightPatch.isLightOn = true;
+      lightPatch.sections.reserve(worldChunk->persistedLight->sections.size());
+      auto copyCompactLayer = [](const CompactLightLayer &layer,
+                                 std::optional<std::array<std::uint8_t, 2048>> &out) {
+        if (layer.isUniform() && layer.uniformValue() != 0) {
+          const std::uint8_t byte = static_cast<std::uint8_t>(
+              layer.uniformValue() | (layer.uniformValue() << 4));
+          out.emplace().fill(byte);
+        } else if (const auto *ptr = layer.packedPtr()) {
+          out.emplace(*ptr);
+        }
+      };
+      for (const PersistedLightSection &sec :
+           worldChunk->persistedLight->sections) {
+        terrain::SectionLightPatch secPatch;
+        secPatch.y = sec.sectionY;
+        copyCompactLayer(sec.blockLight, secPatch.blockLight);
+        copyCompactLayer(sec.skyLight, secPatch.skyLight);
+        if (secPatch.blockLight || secPatch.skyLight)
+          lightPatch.sections.push_back(std::move(secPatch));
+      }
+      payload.light = std::move(lightPatch);
     }
   }
 

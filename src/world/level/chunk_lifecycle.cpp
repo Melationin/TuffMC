@@ -1,12 +1,14 @@
 #include "tuff/world/level/chunk_lifecycle.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 #include <atomic>
+#include <lz4.h>
 
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -15,6 +17,64 @@
 
 namespace tuff {
 namespace {
+
+struct CompressedNbtBlob {
+  std::uint32_t rawSize = 0;
+  std::vector<std::uint8_t> lz4Data;
+
+  bool empty() const noexcept { return rawSize == 0; }
+};
+
+CompressedNbtBlob compressNbtBytes(std::span<const std::uint8_t> raw) {
+  CompressedNbtBlob blob;
+  if (raw.empty())
+    return blob;
+  if (raw.size() > static_cast<std::size_t>(LZ4_MAX_INPUT_SIZE))
+    throw std::runtime_error("NBT payload exceeds LZ4 max input size");
+  const int srcSize = static_cast<int>(raw.size());
+  const int maxDstSize = LZ4_compressBound(srcSize);
+  if (maxDstSize <= 0)
+    throw std::runtime_error("LZ4_compressBound failed for NBT payload");
+  std::vector<std::uint8_t> scratch(static_cast<std::size_t>(maxDstSize));
+  const int compressedSize = LZ4_compress_default(
+      reinterpret_cast<const char *>(raw.data()),
+      reinterpret_cast<char *>(scratch.data()), srcSize, maxDstSize);
+  if (compressedSize <= 0)
+    throw std::runtime_error("LZ4_compress_default failed for NBT payload");
+  blob.rawSize = static_cast<std::uint32_t>(raw.size());
+  blob.lz4Data.assign(scratch.begin(),
+                      scratch.begin() + static_cast<std::ptrdiff_t>(compressedSize));
+  return blob;
+}
+
+std::vector<std::uint8_t> decompressNbtBlob(const CompressedNbtBlob &blob) {
+  if (blob.rawSize == 0)
+    return {};
+  std::vector<std::uint8_t> raw(blob.rawSize);
+  const int decoded = LZ4_decompress_safe(
+      reinterpret_cast<const char *>(blob.lz4Data.data()),
+      reinterpret_cast<char *>(raw.data()),
+      static_cast<int>(blob.lz4Data.size()), static_cast<int>(blob.rawSize));
+  if (decoded != static_cast<int>(blob.rawSize))
+    throw std::runtime_error("LZ4_decompress_safe failed for cached NBT template");
+  return raw;
+}
+
+CompressedNbtBlob compressRootTag(const nbt::RootTag &root) {
+  const std::vector<std::uint8_t> encoded = terrain::encodeChunkNbt(root);
+  return compressNbtBytes(encoded);
+}
+
+nbt::RootTag decompressRootTag(const CompressedNbtBlob &blob) {
+  const std::vector<std::uint8_t> raw = decompressNbtBlob(blob);
+  return nbt::parseRoot(raw);
+}
+
+template <typename MapT>
+void maybeShrinkEmptyMap(MapT &map) {
+  if (map.empty() && map.bucket_count() > 64)
+    map.rehash(0);
+}
 
 bool rootMatchesPosition(const nbt::RootTag &root,
                          const ChunkTicketPos &position, std::string &error) {
@@ -699,6 +759,7 @@ public:
     command.light = std::move(payload.light);
     command.poiBytes = std::move(payload.poiBytes);
     command.inhabitedTime = payload.inhabitedTime;
+    command.directTerrain = std::move(payload.directTerrain);
     command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
       return false;
@@ -750,6 +811,27 @@ public:
     pendingGenerated_[position] = std::move(pending);
     Command command = Command::installGenerated(position, epoch);
     command.root.emplace(std::move(root));
+    if (!enqueue(std::move(command))) {
+      pendingGenerated_.erase(position);
+      return false;
+    }
+    return true;
+  }
+
+  bool completeGeneratedChunkDirect(const ChunkTicketPos &position,
+                                    std::uint64_t epoch,
+                                    LifecycleLoadedChunk &&loaded) {
+    auto found = entries_.find(position);
+    if (found == entries_.end() || found->second.status.epoch != epoch ||
+        found->second.status.state != ChunkResidencyState::Reading ||
+        !found->second.status.demand || !accepting())
+      return false;
+    PendingGenerated pending;
+    pending.epoch = epoch;
+    pending.loaded = std::move(loaded);
+    pendingGenerated_[position] = std::move(pending);
+    Command command = Command::installGenerated(position, epoch);
+    command.directMode = true;
     if (!enqueue(std::move(command))) {
       pendingGenerated_.erase(position);
       return false;
@@ -849,6 +931,8 @@ public:
             !current->second.resident && current->second.inFlightSaves == 0) {
           pendingGenerated_.erase(result.position);
           entries_.erase(current);
+          maybeShrinkEmptyMap(entries_);
+          maybeShrinkEmptyMap(pendingGenerated_);
         }
       }
     }
@@ -891,10 +975,15 @@ public:
     // No worker remains to consume DropTemplate. Release its owned roots and
     // version bookkeeping now; main-side status remains available for cleanup.
     templates_.clear();
+    templates_.rehash(0);
     entityTemplates_.clear();
+    entityTemplates_.rehash(0);
     workerEpochs_.clear();
+    workerEpochs_.rehash(0);
     workerWrittenVersions_.clear();
+    workerWrittenVersions_.rehash(0);
     pendingGenerated_.clear();
+    pendingGenerated_.rehash(0);
   }
 
 private:
@@ -924,6 +1013,7 @@ private:
     std::uint64_t epoch = 0;
     std::uint64_t dirtyVersion = 0;
     bool ownsRoot = false;
+    bool directMode = false;
     std::optional<nbt::RootTag> root;
     ChunkEditPatch edits;
     std::optional<ChunkTickSaveData> ticks;
@@ -933,6 +1023,7 @@ private:
     std::optional<terrain::ChunkLightPatch> light;
     std::optional<std::vector<std::uint8_t>> poiBytes;
     std::optional<std::int64_t> inhabitedTime;
+    std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     bool writeTerrain = true;
 
     static Command load(const ChunkTicketPos &position, std::uint64_t epoch) {
@@ -996,12 +1087,12 @@ private:
 
   struct WorkerTemplate {
     std::uint64_t epoch = 0;
-    nbt::RootTag root;
+    CompressedNbtBlob compressed;
   };
 
   struct WorkerEntityTemplate {
     std::uint64_t epoch = 0;
-    nbt::RootTag root;
+    CompressedNbtBlob compressed;
   };
 
   // 生成线程已产出、等待 worker 装好模板后由主线程安装的载荷。只在主线程访问。
@@ -1172,6 +1263,10 @@ private:
       if (written != workerWrittenVersions_.end() &&
           written->second.first <= command.epoch)
         workerWrittenVersions_.erase(written);
+      maybeShrinkEmptyMap(templates_);
+      maybeShrinkEmptyMap(entityTemplates_);
+      maybeShrinkEmptyMap(workerEpochs_);
+      maybeShrinkEmptyMap(workerWrittenVersions_);
       Result result;
       result.kind = ResultKind::DropDone;
       result.position = command.position;
@@ -1324,8 +1419,7 @@ private:
           return;
         }
         entityTemplates_[command.position] =
-            WorkerEntityTemplate{command.epoch,
-                                 std::move(decodedEntities.root)};
+            WorkerEntityTemplate{command.epoch, compressNbtBytes(entities.nbt)};
         entityRecords = std::move(decodedEntities.records);
         entitySlotPresent = true;
       } else if (entities.status != StoreReadStatus::Missing) {
@@ -1357,7 +1451,7 @@ private:
       }
     }
     templates_[command.position] =
-        WorkerTemplate{command.epoch, std::move(decoded.root)};
+        WorkerTemplate{command.epoch, compressNbtBytes(raw.nbt)};
     Result result;
     result.kind = ResultKind::LoadReady;
     result.position = command.position;
@@ -1395,10 +1489,20 @@ private:
   }
 
   // 校验世界生成交付的完整 NBT 模板并交给 worker 持有：后续增量保存直接在该模板上打补丁。
-  // 校验失败不安装区块，避免把不受支持的生成状态写进存档。
+  // 当 `command.directMode == true` 时不持有任何 NBT 模板（常驻 0 B），后续由
+  // `ChunkSavePayload::directTerrain` 按需即时编码落盘。
   void processInstallGenerated(Command command) {
     if (!advanceEpoch(command.position, command.epoch, false))
       return;
+    if (command.directMode) {
+      templates_.erase(command.position);
+      Result result;
+      result.kind = ResultKind::GenerationReady;
+      result.position = command.position;
+      result.epoch = command.epoch;
+      post(std::move(result));
+      return;
+    }
     std::string error;
     if (!command.root ||
         !rootMatchesPosition(*command.root, command.position, error) ||
@@ -1415,7 +1519,7 @@ private:
       return;
     }
     templates_[command.position] =
-        WorkerTemplate{command.epoch, std::move(*command.root)};
+        WorkerTemplate{command.epoch, compressRootTag(*command.root)};
     Result result;
     result.kind = ResultKind::GenerationReady;
     result.position = command.position;
@@ -1459,59 +1563,65 @@ private:
       return false;
     }
 
-    if (command.root) {
-      std::string validationError;
-      if (!rootMatchesPosition(*command.root, command.position,
-                               validationError) ||
-          !terrain::validateChunkRootForSave(*command.root,
-                                             validationError)) {
-        Result result;
-        result.kind = ResultKind::SaveDone;
-        result.position = command.position;
-        result.epoch = command.epoch;
-        result.dirtyVersion = command.dirtyVersion;
-        result.detail = std::move(validationError);
-        post(std::move(result));
-        return false;
-      }
-      templates_[command.position] =
-          WorkerTemplate{command.epoch, std::move(*command.root)};
-    }
-    auto found = templates_.find(command.position);
-    if (found == templates_.end() ||
-        found->second.epoch != command.epoch) {
-      Result result;
-      result.kind = ResultKind::SaveDone;
-      result.position = command.position;
-      result.epoch = command.epoch;
-      result.dirtyVersion = command.dirtyVersion;
-      result.detail = "no matching worker-owned NBT template";
-      post(std::move(result));
-      return false;
-    }
-
-    std::string rootError;
-    if (!rootMatchesPosition(found->second.root, command.position,
-                             rootError)) {
-      Result result;
-      result.kind = ResultKind::SaveDone;
-      result.position = command.position;
-      result.epoch = command.epoch;
-      result.dirtyVersion = command.dirtyVersion;
-      result.detail = std::move(rootError);
-      post(std::move(result));
-      return false;
-    }
-
     std::optional<std::vector<std::uint8_t>> terrainBytes;
     std::optional<std::vector<std::uint8_t>> entityBytes;
     try {
       const int timestamp = static_cast<int>(std::time(nullptr));
       if (command.writeTerrain) {
-        if (command.edits && !command.edits->empty()) {
+        nbt::RootTag workingRoot;
+        bool persistTemplate = false;
+        if (command.directTerrain) {
+          workingRoot = encodeDirectChunkToNbt(*command.directTerrain);
+        } else if (command.root) {
+          std::string validationError;
+          if (!rootMatchesPosition(*command.root, command.position,
+                                   validationError) ||
+              !terrain::validateChunkRootForSave(*command.root,
+                                                 validationError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(validationError);
+            post(std::move(result));
+            return false;
+          }
+          workingRoot = std::move(*command.root);
+          persistTemplate = true;
+        } else {
+          auto found = templates_.find(command.position);
+          if (found == templates_.end() ||
+              found->second.epoch != command.epoch) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = "no matching worker-owned NBT template";
+            post(std::move(result));
+            return false;
+          }
+          workingRoot = decompressRootTag(found->second.compressed);
+          persistTemplate = true;
+        }
+
+        std::string rootError;
+        if (!rootMatchesPosition(workingRoot, command.position, rootError)) {
+          Result result;
+          result.kind = ResultKind::SaveDone;
+          result.position = command.position;
+          result.epoch = command.epoch;
+          result.dirtyVersion = command.dirtyVersion;
+          result.detail = std::move(rootError);
+          post(std::move(result));
+          return false;
+        }
+
+        if (!command.directTerrain && command.edits &&
+            !command.edits->empty()) {
           terrain::PatchResult patch =
-              terrain::patchBlockStatesCompact(found->second.root,
-                                               *command.edits);
+              terrain::patchBlockStatesCompact(workingRoot, *command.edits);
           if (!patch.edited && !patch.error.empty()) {
             Result result;
             result.kind = ResultKind::SaveDone;
@@ -1525,9 +1635,8 @@ private:
         }
         if (command.blockEntities) {
           std::string blockEntityError;
-          if (!terrain::patchBlockEntities(
-                  found->second.root, *command.blockEntities,
-                  blockEntityError)) {
+          if (!terrain::patchBlockEntities(workingRoot, *command.blockEntities,
+                                           blockEntityError)) {
             Result result;
             result.kind = ResultKind::SaveDone;
             result.position = command.position;
@@ -1540,8 +1649,7 @@ private:
         } else if (command.movingPistons) {
           std::string blockEntityError;
           if (!terrain::patchMovingPistonEntities(
-                  found->second.root, *command.movingPistons,
-                  blockEntityError)) {
+                  workingRoot, *command.movingPistons, blockEntityError)) {
             Result result;
             result.kind = ResultKind::SaveDone;
             result.position = command.position;
@@ -1554,8 +1662,8 @@ private:
         }
         if (command.ticks) {
           std::string tickError;
-          if (!terrain::patchChunkTicks(found->second.root,
-                                        command.ticks->ticks, tickError)) {
+          if (!terrain::patchChunkTicks(workingRoot, command.ticks->ticks,
+                                        tickError)) {
             Result result;
             result.kind = ResultKind::SaveDone;
             result.position = command.position;
@@ -1568,7 +1676,7 @@ private:
         }
         if (command.light) {
           std::string lightError;
-          if (!terrain::patchChunkLight(found->second.root, *command.light,
+          if (!terrain::patchChunkLight(workingRoot, *command.light,
                                         lightError)) {
             Result result;
             result.kind = ResultKind::SaveDone;
@@ -1582,19 +1690,15 @@ private:
         }
 
         if (command.entityRecords && entityStore_) {
-          nbt::RootTag *entityRoot = nullptr;
           auto existingEntity = entityTemplates_.find(command.position);
-          nbt::RootTag freshEntity;
-          if (existingEntity != entityTemplates_.end() &&
-              existingEntity->second.epoch == command.epoch) {
-            entityRoot = &existingEntity->second.root;
-          } else {
-            freshEntity = entity_codec::emptyEntityRoot(
-                command.position.x, command.position.z);
-            entityRoot = &freshEntity;
-          }
+          nbt::RootTag entityRoot =
+              (existingEntity != entityTemplates_.end() &&
+               existingEntity->second.epoch == command.epoch)
+                  ? decompressRootTag(existingEntity->second.compressed)
+                  : entity_codec::emptyEntityRoot(command.position.x,
+                                                  command.position.z);
           std::string entityError;
-          if (!entity_codec::patchEntitySequence(*entityRoot,
+          if (!entity_codec::patchEntitySequence(entityRoot,
                                                  *command.entityRecords,
                                                  entityError)) {
             Result result;
@@ -1606,19 +1710,21 @@ private:
             post(std::move(result));
             return false;
           }
-          entityBytes = entity_codec::encodeEntityChunk(*entityRoot);
-          if (existingEntity == entityTemplates_.end() ||
-              existingEntity->second.epoch != command.epoch)
-            entityTemplates_[command.position] =
-                WorkerEntityTemplate{command.epoch, std::move(freshEntity)};
+          entityBytes = entity_codec::encodeEntityChunk(entityRoot);
+          entityTemplates_[command.position] = WorkerEntityTemplate{
+              command.epoch, compressNbtBytes(*entityBytes)};
         }
 
         if (command.inhabitedTime.has_value()) {
-          found->second.root.value.put(
-              "InhabitedTime", nbt::Tag::makeLong(*command.inhabitedTime));
+          workingRoot.value.put("InhabitedTime",
+                                nbt::Tag::makeLong(*command.inhabitedTime));
         }
 
-        terrainBytes = terrain::encodeChunkNbt(found->second.root);
+        terrainBytes = terrain::encodeChunkNbt(workingRoot);
+        if (persistTemplate) {
+          templates_[command.position] = WorkerTemplate{
+              command.epoch, compressNbtBytes(*terrainBytes)};
+        }
       }
 
       prepared.command = std::move(command);
@@ -2059,6 +2165,13 @@ bool ChunkLifecycleController::completeGeneratedChunk(
     LifecycleLoadedChunk &&loaded, nbt::RootTag &&root) {
   return impl_->completeGeneratedChunk(position, epoch, std::move(loaded),
                                        std::move(root));
+}
+
+bool ChunkLifecycleController::completeGeneratedChunkDirect(
+    const ChunkTicketPos &position, std::uint64_t epoch,
+    LifecycleLoadedChunk &&loaded) {
+  return impl_->completeGeneratedChunkDirect(position, epoch,
+                                             std::move(loaded));
 }
 
 void ChunkLifecycleController::failGeneratedChunk(

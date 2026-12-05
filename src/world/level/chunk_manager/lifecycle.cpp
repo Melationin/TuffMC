@@ -1493,6 +1493,7 @@ worldgen::WorldGenScheduler *WorldChunkManager::ensureWorldGenScheduler() {
   }
   config.threadCount = static_cast<std::size_t>(threads);
   config.asyncWorldGenLight = asyncWorldGenLight_;
+  config.encodeResidencyRoot = false;
   // 并行生成引擎：挂在 World::chunkMap() 内共享 ChunkHolder 表与光照直读视图，
   // 其邻居生成视图仍只读磁盘 store；worker 只构造光照输入投递，主线程 pump 提交。
   auto &scheduler = world_.chunkMap().enableWorldGen(
@@ -1649,6 +1650,7 @@ void WorldChunkManager::processCompletedGeneration() {
     loaded.chunkZ = item.pos.z;
     loaded.statusName = "minecraft:full";
     loaded.generated = true;
+    loaded.directEncode = true;
     loaded.isLightOn = item.proto->isLightCorrect();
     loaded.entityData = EntityChunkDataResult{
         EntityChunkDataResult::Status::Empty, {}};
@@ -1677,8 +1679,8 @@ void WorldChunkManager::processCompletedGeneration() {
       loaded.lightSubmissionGeneration = found->second.submit;
       loaded.lightComputeGeneration = found->second.compute;
     }
-    if (!controller_->completeGeneratedChunk(
-            item.pos, item.epoch, std::move(loaded), std::move(item.root))) {
+    if (!controller_->completeGeneratedChunkDirect(
+            item.pos, item.epoch, std::move(loaded))) {
       errors_[item.pos] =
           "generated chunk arrived after its demand was retired";
       // 迟到的结果不会再安装：撤销光照引擎里的生成期登记，避免无主区块常驻。

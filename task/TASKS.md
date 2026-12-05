@@ -1108,3 +1108,27 @@
     - 离线 `6_post_purge` `je_alloc`：`799.4 MB` → **`233.4 MB`（-70.8%）**；
     - `LightService` 全卸载后残留（`7_after_mgr_close → 8_after_light_off`）：`145.2 MB` → **`33.3 MB`（-77.1%）**。
 - **明确没做**：未改动 `ChunkLifecycleController::Impl::templates_` 整块未压缩 NBT 模板缓存与 `SerializedChunkStore` 单线程写队列峰值背压；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。
+
+### 2026-12-06 | 消除 `ChunkLifecycleController::templates_` 整块未压缩 NBT 缓存（方案 A：生成区块直出 + 磁盘模板 LZ4 压缩）+ 修复 `ChunkCacheSlot` `(-1,-1)` 哨兵冲突 + 10 玩家漫游压测
+- **Commit**：待填（见本条目对应提交）
+- **范围**：
+  1. **在线生成区块零模板直出存盘（0 B 常驻模板）**：
+     - `include/tuff/world/level/chunk_map.hpp` / `src/world/levelgen/worldgen_scheduler.cpp`：新增 `WorldGenSchedulerConfig::encodeResidencyRoot = true`，`WorldChunkManager::ensureWorldGenScheduler()` 置为 `false`，跳过生成完成时 `encodeProtoChunkToNbt()` 构造约 200 KB `nbt::RootTag` 树；
+     - `include/tuff/world/level/chunk_lifecycle.hpp` / `src/world/levelgen/proto_chunk.cpp` / `src/world/level/chunk_lifecycle.cpp` / `src/world/level/chunk_manager/lifecycle.cpp` / `src/world/level/chunk_manager/residency_persistence.cpp`：新增 `DirectChunkTerrainSnapshot`、`encodeDirectChunkToNbt()`、`completeGeneratedChunkDirect()` 与 `BiomePaletteContainer::packStorage()`；在线生成区块落盘时直接从 `WorldChunk` 拍摄紧凑调色板/高度图/结构快照，在 I/O worker 线程即时编码 Anvil NBT 并立刻释放，不保留任何模板，同时对 `initialLightComplete && !lightReady` 及无 `LightService` 场景保留光照层回退。
+  2. **磁盘载入与实体模板改为 LZ4 压缩存储**：
+     - `src/world/level/chunk_lifecycle.cpp`：`WorkerTemplate` / `WorkerEntityTemplate` 由整棵 `nbt::RootTag` 改为 `CompressedNbtBlob`（`#include <lz4.h>`）；`processLoad()` 直接 LZ4 压缩 `raw.nbt`/`entities.nbt` 并立即销毁解码树，落盘时按需解压打补丁再重压，100% 无损保留未知/自定义顶层 NBT 字段；空表时通过 `maybeShrinkEmptyMap()` 缩容释放桶内存。
+  3. **修复 `World::BlockReadCache::ChunkCacheSlot` 与区块 `(-1, -1)` 哨兵冲突**：
+     - `include/tuff/world/level/world.hpp` / `src/world/level/chunk_storage.cpp`：`ChunkCacheSlot` 原本以 `key = ~std::uint64_t{0}` 作为空槽哨兵，恰好等于 `packChunkKey(-1, -1)`，导致每次 `blockReadCache_.reset()` 后 `(-1, -1)` 对 `chunkAt(-1, -1)` 不可见；改为显式 `bool valid = false;`。
+  4. **测试与 10 玩家基准**：
+     - `tests/chunk_lifecycle_tests.cpp`：新增 `testDirectGeneratedChunkAndLz4LosslessTemplate()` 验证直出零模板保存与 LZ4 未知字段无损往返；
+     - `benchmarks/player_roam_benchmark.cpp`：支持 `--players N` 且默认改为 **10 玩家**分布在 200×200 区域往返移动。
+- **测试与基准结果（按用户要求仅跑针对性测试）**：
+  - 7 项针对性 CTest 全部通过（`5.81 s`）：`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`storage`、`terrain_codec`、`worldgen_scheduler`、`light`。
+  - `tuff_player_roam_benchmark --players 3 --sweep 40 --sample-every 10 --threads 8` 与 `c88c7a4` 同口径对照：
+    - `1_spawned`（`loaded=1,857`）：`je_alloc` `309.3 MB`、`RSS` `357.3 MB`；
+    - 稳态 `4_leg3_fwd_settle`（`loaded=2,408`）：`other` `621.8 MB` → **`356.2 MB`（-42.7%）**，`je_alloc` `694.4 MB` → **`429.3 MB`（-38.2%）**，`RSS` `898.3 MB` → **`610.4 MB`（-32.0%）**；
+    - 离线 `6_post_purge`：`je_alloc` `233.4 MB` → **`143.6 MB`（-38.5%）**；全析构 `11_after_reg_del`：`15.0 MB`（空基线 `15.9 MB`，无泄漏）。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8`（10 玩家 10 视距，累计 `+28,725` 安装 / `-28,238` 卸载）：
+    - 3 趟往返稳态完全持平：`2_leg1_gen_settle` `je_alloc=1,177.3 MB / RSS=1,354.2 MB`（`loaded=7,438`）→ `3_leg2_back_settle` `1,189.7 MB / 1,433.4 MB`（`6,945`）→ `4_leg3_fwd_settle` **`1,196.0 MB / 1,415.6 MB`**（`loaded=6,536`，`holders=17,501`，`ent=1,167`）；
+    - 全员离线 `6_post_purge`：`je_alloc` 降至 `186.7 MB`（-84.4%）、`RSS` 降至 `381.3 MB`（-73.1%）；`close_ok=1 unsaved=0`；全析构 `11_after_reg_del` **`je_alloc=15.8 MB`**（空基线 `15.9 MB`，零泄漏）。
+- **明确没做**：未加回有界写队列背压（导致 10 玩家同刻全断连刷盘 6,536 块时瞬时 `HWM` 尖峰至 `5,225.2 MB`，稳态漫游 `HWM` 为 `1,985.0 MB`）；未裁剪 10 玩家 `holders - loaded ≈ 10,965` 缓冲 `ProtoChunk` 内存；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

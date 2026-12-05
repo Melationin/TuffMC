@@ -197,6 +197,9 @@ struct LifecycleLoadedChunk {
   // 由世界生成产出的区块（promoteProtoChunkToLoaded）标记为 true：管理器据此在安装后
   // 把区块纳入待落盘状态，使专用 I/O 线程把这次生成真正写回 Anvil。
   bool generated = false;
+  // 为 true 表示该生成区块不向 I/O worker 缓存 NBT 模板，落盘时直接从 WorldChunk
+  // 拍摄压缩区段快照并即时编码 Anvil NBT（常驻模板内存 0 B）。
+  bool directEncode = false;
   // 生成期光照交接：主线程把 worker 构造的几何/首次计算请求提交给 LightService 后
   // 记录的请求序号。安装时据此跳过整份几何重传，并对齐光照生命周期代次。
   std::uint64_t lightSubmissionGeneration = 0;
@@ -263,6 +266,24 @@ struct ChunkJournalConfig {
   bool journalPoi = true;
 };
 
+// 供直出存盘路径使用的轻量不可变地形快照：仅携带写时隔离后的紧凑调色板容器、
+// 高度图与结构数据，在 I/O worker 线程按需即时编码为 Anvil NBT 后立刻释放，不常驻 NBT 树。
+struct DirectChunkTerrainSnapshot {
+  ChunkTicketPos position;
+  int minSectionY = -4;
+  int sectionCount = 24;
+  std::int64_t lastUpdate = 0;
+  std::int64_t inhabitedTime = 0;
+  std::vector<BlockPalettedContainer> blockSections;
+  std::vector<BiomePalettedContainer> biomeSections;
+  std::vector<std::pair<std::string, std::vector<std::uint64_t>>> heightmaps;
+  std::optional<nbt::Tag> structuresTag;
+};
+
+// 将 `DirectChunkTerrainSnapshot` 编码为对齐 26.1 Anvil（DataVersion=4786, Status=minecraft:full）
+// 的临时 NBT 根节点，供 I/O worker 套用方块实体/计划刻/光照补丁后直接写盘并释放。
+nbt::RootTag encodeDirectChunkToNbt(const DirectChunkTerrainSnapshot &snapshot);
+
 // 异步区块生命周期状态机控制器（仅负责加载/保存/驱逐调度；世界生成与刻门控由上层管理器串联）。
 // `updateDemand` / `drain` / `status` 均为仅限主线程调用的接口。
 class ChunkLifecycleController {
@@ -322,6 +343,8 @@ public:
     std::optional<std::vector<std::uint8_t>> poiBytes;
     // 有值时更新地形 NBT 根节点上的 InhabitedTime。
     std::optional<std::int64_t> inhabitedTime;
+    // 有值时表示本次地形写盘跳过 worker 模板缓存，直接在 I/O 线程从此快照即时编码 Anvil NBT。
+    std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。
     bool writeTerrain = true;
   };
@@ -347,6 +370,11 @@ public:
   bool completeGeneratedChunk(const ChunkTicketPos &position,
                               std::uint64_t epoch,
                               LifecycleLoadedChunk &&loaded, nbt::RootTag &&root);
+  // 无模板直出交接：用于在线世界生成区块，不在 I/O worker 中保留任何 NBT 模板，
+  // 后续存盘由调用方通过 `ChunkSavePayload::directTerrain` 即时编码。
+  bool completeGeneratedChunkDirect(const ChunkTicketPos &position,
+                                    std::uint64_t epoch,
+                                    LifecycleLoadedChunk &&loaded);
   // 生成失败：仅在 epoch 仍有效时把条目推进为 Failed 并保留 detail，不自动重试。
   void failGeneratedChunk(const ChunkTicketPos &position, std::uint64_t epoch,
                           std::string detail);

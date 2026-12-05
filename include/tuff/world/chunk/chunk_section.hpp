@@ -115,6 +115,9 @@ public:
 
   void pack(std::vector<std::string> &outPalette,
             std::vector<std::uint64_t> &outData, int &outBits) const;
+  static void packStorage(const BiomePalettedContainer &storage,
+                          std::vector<std::string> &outPalette,
+                          std::vector<std::uint64_t> &outData, int &outBits);
   bool unpack(std::span<const std::string> palette,
               std::span<const std::uint64_t> data, std::string &error);
 
