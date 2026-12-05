@@ -110,6 +110,8 @@ public:
   // 返回 true 表示底层存储内部已按 region/坐标做好线程安全隔离，允许
   // ChunkLifecycleController 与 SerializedChunkStore 多线程并发读写不同坐标/地区。
   virtual bool supportsConcurrentAccess() const noexcept { return false; }
+  // 刷盘所有已打开的底层地区文件（通常在关服或显式存档检查点调用）。
+  virtual void syncAll() {}
 };
 
 // 控制器在后台 I/O 线程上执行地形（`region/`）与实体（`entities/`）读写。
@@ -121,6 +123,7 @@ public:
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) = 0;
   virtual bool supportsConcurrentAccess() const noexcept { return false; }
+  virtual void syncAll() {}
 };
 
 class RegionEntityStore final : public RawEntityStore {
@@ -132,6 +135,7 @@ public:
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) override;
   bool supportsConcurrentAccess() const noexcept override { return true; }
+  void syncAll() override;
 
 private:
   std::filesystem::path entityDirectory_;
@@ -147,6 +151,7 @@ public:
                               std::span<const std::uint8_t> nbt,
                               int timestampSeconds) override;
   bool supportsConcurrentAccess() const noexcept override { return true; }
+  void syncAll() override;
 
 private:
   std::filesystem::path regionDirectory_;
@@ -177,6 +182,7 @@ public:
   std::vector<AsyncChunkWriteFailure> failedWrites() const override;
   std::size_t retryFailed() override;
   bool supportsConcurrentAccess() const noexcept override;
+  void syncAll() override;
 
 private:
   struct Impl;

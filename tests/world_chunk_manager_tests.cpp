@@ -2400,6 +2400,7 @@ void testFrozenPumpExpiresNoDemandCooldownAndFailure() {
     limits.maxInFlightSaves = 1;
     limits.candidateTimeBudget = std::chrono::milliseconds(50);
     limits.cooldown = std::chrono::milliseconds(30);
+    limits.noDemandCooldown = std::chrono::milliseconds(30);
     limits.failureBackoff = std::chrono::milliseconds(30);
     manager.setAutosaveLimitsForTest(limits);
     manager.setForced(successPosition, true);
@@ -5642,6 +5643,79 @@ void testMobEntityStoreLifecycle() {
             << std::endl;
 }
 
+void testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop() {
+  // 1) Default noDemandCooldown == 0 evicts a mid-save dirtied chunk immediately
+  //    without stalling on the 10s held-chunk cooldown.
+  {
+    const ChunkTicketPos position{182, 0};
+    auto store = std::make_shared<FakeStore>();
+    store->setPayload(position, makeChunkNbt(position));
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    manager.setForced(position, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z);
+            }),
+            "no-demand instant eviction fixture reaches Resident");
+    const Pos target{position.x * 16, 0, 0};
+    require(manager.setBlock(target, Blocks::AIR.defaultState()),
+            "no-demand instant eviction v1 edit succeeds");
+    store->setBlockWrites(true);
+    manager.serverTick(true, true);
+    store->waitForWrite(1);
+    manager.setForced(position, false);
+    require(manager.setBlock(target, Blocks::GLASS.defaultState()),
+            "no-demand instant eviction v2 edit lands during v1 save");
+    const auto t0 = std::chrono::steady_clock::now();
+    store->releaseWrites();
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(position.x, position.z) &&
+                     store->successes() == 2;
+            }),
+            "no-demand chunk evicts immediately without waiting 10s held cooldown");
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    require(elapsedMs < 2000,
+            "no-demand eviction completes well below held 10s cooldown");
+    require(manager.close().complete, "no-demand instant eviction manager closes");
+  }
+
+  // 2) Advancing gameTime while a no-demand chunk with pending scheduled ticks
+  //    is saving must NOT re-dirty it into an infinite save loop.
+  {
+    const ChunkTicketPos position{183, 0};
+    auto store = std::make_shared<FakeStore>();
+    store->setPayload(position, makeSavedTickChunkNbt(position));
+    World world(-64, 320);
+    world.setGameTime(100);
+    WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    manager.setForced(position, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z);
+            }),
+            "no-demand tick-time fixture reaches Resident");
+    require(world.chunkTickCount(position.x, position.z) > 0,
+            "no-demand tick-time fixture loaded pending ticks");
+    world.setGameTime(102);
+    manager.pump();
+    store->setBlockWrites(true);
+    manager.setForced(position, false);
+    store->waitForWrite(1);
+    // Advance gameTime repeatedly while the unload write is in flight.
+    for (int i = 0; i < 20; ++i)
+      manager.serverTick(true, true);
+    store->releaseWrites();
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(position.x, position.z);
+            }),
+            "no-demand chunk with pending ticks evicts cleanly after single save");
+    require(store->writeCallCount() == 1 && store->successes() == 1,
+            "observeTickTime does not re-dirty no-demand saving chunk");
+    require(manager.close().complete, "no-demand tick-time manager closes");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string(argv[1]) == "compact") {
@@ -5682,6 +5756,7 @@ int main(int argc, char **argv) {
     testCooldownPromotionConsumesCandidateBudget();
     testRepeatedFailurePatchIsDeduplicatedByCell();
     testFrozenPumpExpiresNoDemandCooldownAndFailure();
+    testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop();
     testDynamicBlockerBacklogRefillsWithinBudget();
     testTransientBlockEventDoesNotBecomeStickyBlocker();
     testCloseDrainsPendingSnapshot();

@@ -1050,11 +1050,19 @@ void WorldChunkManager::observeTickTime() {
       ++it;
       continue;
     }
-    chunk.lastObservedGameTime = now;
     if (world_.chunkTickCount(position.x, position.z) == 0) {
+      chunk.lastObservedGameTime = now;
       it = tickTimeSensitive_.erase(it);
       continue;
     }
+    const auto status = controller_->status(position);
+    if (!status || !status->demand) {
+      // 无加载需求的区块已进入卸载/落盘流程，不得随 gameTime 推进反复标脏，
+      // 否则异步写盘期间每刻递增 dirtyVersion 会导致无限重试写盘、无法驱逐。
+      ++it;
+      continue;
+    }
+    chunk.lastObservedGameTime = now;
     chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
     (void)controller_->markDirty(position, chunk.dirtyVersion);
     enqueueAutosaveCandidate(position);

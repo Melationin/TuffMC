@@ -108,12 +108,12 @@ WorldChunkManager::WorldChunkManager(
   generator_ = std::move(generator);
   const int minPoiSecY = world_.pois().minSectionY();
   const int maxPoiSecY = minPoiSecY + world_.pois().sectionCount() - 1;
-  std::optional<ChunkJournalConfig> journalConfig;
-  if (!journalWorldDir.empty()) {
-    journalConfig = ChunkJournalConfig{journalWorldDir,   regionSubDir,
-                                       "entities",        "poi",
-                                       defaultEntityStore, defaultPoiStore};
-  }
+  (void)regionSubDir;
+  (void)defaultEntityStore;
+  (void)defaultPoiStore;
+  // 启动阶段已通过 AtomicJournal::recover 完成崩溃日志回放；运行期区块写盘默认走
+  // 多线程 RegionFileCache 并发直写（单块写时复制扇区安全）并在 close() 统一 syncAll()，
+  // 避免所有 I/O 线程在 journalWorldMutex 与逐批 fsync 上串行排队。
   controller_ = std::make_unique<ChunkLifecycleController>(
       terrainStore_,
       ChunkResidentCallbacks{
@@ -128,8 +128,7 @@ WorldChunkManager::WorldChunkManager(
             return requestChunkGeneration(position, epoch, loadingLevel);
           },
       },
-      entityStore_, poiStore_, minPoiSecY, maxPoiSecY,
-      std::move(journalConfig));
+      entityStore_, poiStore_, minPoiSecY, maxPoiSecY, std::nullopt);
   installWorldCallbacks();
 }
 
@@ -519,6 +518,19 @@ void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
       managed->second.transientEventRetryScheduled = false;
       continue;
     }
+    // 失去加载需求准备卸载时，若非写盘失败退避且 noDemandCooldown==0，则清除残留的
+    // 常驻 10 秒自动保存冷却，使脏块可以立即落盘驱逐而不必干等冷却到期。
+    if (autosaveLimits_.noDemandCooldown.count() <= 0 &&
+        managed->second.failedVersion == 0) {
+      if (managed->second.cooldownScheduled) {
+        heldSaveCooldowns_.erase(
+            {managed->second.nextSaveAttempt, change.position});
+        noDemandSaveCooldowns_.erase(
+            {managed->second.nextSaveAttempt, change.position});
+        managed->second.cooldownScheduled = false;
+      }
+      managed->second.nextSaveAttempt = {};
+    }
     // The demand edge is the only work this socket-facing path extracts. Held
     // and unrelated resident chunks remain absent from this loop.
     if (managed->second.inFlightVersion != 0) {
@@ -713,10 +725,13 @@ void WorldChunkManager::processSaveCompletions() {
         if (status->demand) {
           deferSaveCandidate(position, autosaveLimits_.cooldown);
           enqueueAutosaveCandidate(position);
-        } else {
+        } else if (autosaveLimits_.noDemandCooldown.count() > 0) {
           // No-demand cooldown is consumed by bounded pump work even while
           // the game tick is frozen.
-          deferSaveCandidate(position, autosaveLimits_.cooldown);
+          deferSaveCandidate(position, autosaveLimits_.noDemandCooldown);
+        } else {
+          chunk.nextSaveAttempt = {};
+          enqueueDemandSaveCandidate(position);
         }
       } else if (!status->demand) {
         enqueueEvictionRetry(position);

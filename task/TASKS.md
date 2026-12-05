@@ -1153,3 +1153,29 @@
     - 全离线 `close()` 后 `7_after_mgr_close`：`je_alloc` `117.0 MB` → **`92.7 MB`**，其中 `LightService` 残留 `35.6 MB` → **`12.2 MB`**（`light_scratch=0.1 MB`）；
     - 全析构 `11_after_reg_del`：**`15.0 MB`**（空基线 `15.9 MB`，零泄漏）。
 - **明确没做**：未引入 `io_uring`/协程；`AtomicJournal::commit()` 内 Apply 阶段写盘仍受单 `journalWorldMutex` 串行约束且默认压缩仍为 `zlib`（切换 26.1 原生 `lz4` 或平行 Apply 可进一步压低落盘耗时）；未改造单线程 `LightService` 在 10 玩家高速移动时的瞬时队列峰值（`HWM=4,940.5 MB`）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。
+
+### 2026-12-06 | 消除卸载无需求区块 10s 冷却与 `observeTickTime()` 重复标脏死循环 + 解锁多线程常规并发直写（1+2）
+- **Commit**：待填（见本条目对应提交）
+- **源码依据**：对照 26.1 原版 `ChunkMap.processUnloads` / `IOWorker`（卸载区块进入异步写盘后直接落盘驱逐，不叠加常驻自动保存冷却，也不会因后续游戏刻推进反复标脏正在卸载的区块；常规区块写入直接落向各自 `.mca` 并在关服时统一 `fsync`，无需按批全局 WAL 串行）。
+- **范围**：
+  1. **分离无需求卸载冷却 (`noDemandCooldown`)，消除 10s 驱逐停顿**：
+     - `include/tuff/world/level/world_chunk_manager.hpp`：`AutosaveLimits` 新增 `std::chrono::milliseconds noDemandCooldown{0}`（常驻自动保存 `cooldown` 维持 `10000ms`）；
+     - `src/world/level/chunk_manager/lifecycle.cpp`：`applyTicketUpdate()` 在区块失去加载需求且 `noDemandCooldown <= 0 && failedVersion == 0` 时清除残留常驻冷却；`processSaveCompletions()` 在 `!status->demand && newerDirty` 分支改用 `noDemandCooldown`，`<= 0` 时立即重新入队写盘；
+     - `tests/world_chunk_manager_tests.cpp`：原冻结 pump 无需求冷却单测显式配置 `noDemandCooldown = 30ms`，并新增 `testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop()` 验证默认 `noDemandCooldown = 0` 下立刻驱逐。
+  2. **修复 `observeTickTime()` 卸载区块无限标脏死循环**：
+     - `src/world/level/chunk_manager/residency_persistence.cpp`：`observeTickTime()` 跳过 `!status || !status->demand` 的区块，防止含未执行计划刻的卸载中区块在 `serverTick()` 推进 `gameTime` 时每刻递增 `dirtyVersion`、在异步写盘期间陷入无限重试落盘而无法驱逐；
+     - `tests/world_chunk_manager_tests.cpp`：`testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop()` 补充阻塞写盘期间推进 20 刻并校验仅写盘 1 次即驱逐的回归断言。
+  3. **解锁多线程并发直写 `.mca` + 关服统一 `syncAll()`**：
+     - `include/tuff/world/level/chunk_lifecycle.hpp` / `src/world/level/chunk_lifecycle.cpp`：`RawChunkStore` / `RawEntityStore` 新增 `syncAll()` 并在 `RegionFileStore` / `RegionEntityStore` / `SerializedChunkStore` 实现，`ChunkLifecycleController::Impl::close()` 在 worker join 后统一调用 `syncAll()` 保证关服落盘持久；常规 `ChunkLifecycleController` 与 `WorldChunkManager` 构造默认 `journalConfig = std::nullopt`（启动仍执行 `AtomicJournal::recover()` 恢复残留日志，显式传入 `ChunkJournalConfig` 时仍保留逐批 WAL 路径），使全部 I/O worker 真正跨 `.mca` 并发写盘。
+  4. **漫游基准分阶段耗时与光照队列观测**：
+     - `benchmarks/player_roam_benchmark.cpp`：补充各阶段耗时拆分（`wait_ready` / `move_ticks` / `settle_ticks` / `settle_light` / `unload_loop` / `manager_close`）、`--compression deflate|lz4|none` 参数、`lscr` 光照临时队列统计以及超时残留区块诊断打印。
+- **测试与 10 玩家基准结果（按用户要求仅跑针对性测试）**：
+  - 7 项针对性 CTest 全部通过（`3.43 s`）：`storage`、`datafixer_and_atomic_save`、`region`、`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`light`（注：`chunk_generation` 的异步生成期光照用例存在既有偶发竞态，未在本改动触及范围）。
+  - `tuff_player_roam_benchmark --players 10 --sweep 10 --sample-every 5 --compression lz4`：
+    - 漫游期 `loaded` 全程稳定在 `5,381–5,575`（零驱逐积压）；往返重载 1,960–1,997 块 `wait_ready = 0.05–0.06 s`；
+    - 全员离线 `5_unloaded`：`unload_loop` 从 **`60.74 s`（21,945 刻、滞留 55 块）降至 `0.76 s`（12 刻、0 块滞留）**，全部 5,575 块完成落盘驱逐；
+    - `manager_close = 0.04 s`（含 `syncAll()`），全流程磁盘读写 I/O 合计仅 **`0.91 s`**；
+    - 内存：`6_post_purge = 131.5 MB`，`7_after_mgr_close = 80.5 MB`，`8_after_light_off = 73.0 MB`，全析构 `11_after_reg_del = 15.0 MB`（零泄漏）。
+- **明确没做与新暴露瓶颈**：
+  - 实测同时暴露 `LightService` 卸载区块时 `clearIncomingFrom()` 对卸载边界执行暗波传播，在 10 玩家压测中产生 `8.29 亿` 光照队列项、`settle_light` 占总耗时 `109.95 s / 129.6 s`（85%）且推高 `HWM` 至 `6.5 GB`；该问题留待下一步单独处理，本次未改动 `LightService`。
+  - 未修改默认压缩格式（仍保持 `deflate`）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

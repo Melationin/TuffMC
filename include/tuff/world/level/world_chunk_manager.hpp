@@ -85,6 +85,9 @@ struct AutosaveLimits {
   std::size_t maxInFlightSaves = 512;
   std::chrono::milliseconds candidateTimeBudget{0};
   std::chrono::milliseconds cooldown{10000};
+  // 已失去加载需求的待卸载区块不再套用常驻 10 秒冷却（默认 0ms 立即落盘），
+  // 避免卸载在途期间被光照/计划刻再次标脏后白白空等 10 秒。
+  std::chrono::milliseconds noDemandCooldown{0};
   std::chrono::milliseconds failureBackoff{1000};
 };
 

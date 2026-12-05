@@ -148,6 +148,11 @@ StoreWriteResult RegionFileStore::writeChunk(
   }
 }
 
+void RegionFileStore::syncAll() {
+  if (cache_)
+    cache_->syncAll();
+}
+
 struct SerializedChunkStore::Impl {
   struct CacheEntry {
     ChunkTicketPos position;
@@ -551,6 +556,11 @@ bool SerializedChunkStore::supportsConcurrentAccess() const noexcept {
   return impl_->innerConcurrent;
 }
 
+void SerializedChunkStore::syncAll() {
+  if (impl_ && impl_->inner)
+    impl_->inner->syncAll();
+}
+
 RegionEntityStore::RegionEntityStore(std::filesystem::path entityDirectory)
     : entityDirectory_(std::move(entityDirectory)),
       cache_(std::make_unique<region::RegionFileCache>(entityDirectory_)) {}
@@ -589,6 +599,11 @@ StoreWriteResult RegionEntityStore::writeEntities(
   } catch (const std::exception &error) {
     return {false, false, error.what()};
   }
+}
+
+void RegionEntityStore::syncAll() {
+  if (cache_)
+    cache_->syncAll();
 }
 
 class ChunkLifecycleController::Impl {
@@ -1004,6 +1019,12 @@ public:
       if (worker.joinable())
         worker.join();
     }
+    if (store_)
+      store_->syncAll();
+    if (entityStore_)
+      entityStore_->syncAll();
+    if (poiStore_)
+      poiStore_->syncAll();
     // No worker remains to consume DropTemplate. Release its owned roots and
     // version bookkeeping now; main-side status remains available for cleanup.
     {
@@ -2250,23 +2271,19 @@ ChunkLifecycleController::ChunkLifecycleController(
     std::filesystem::path regionDirectory, ChunkResidentCallbacks callbacks,
     int minSectionY, int maxSectionYInclusive) {
   const auto worldDir = regionDirectory.parent_path();
-  const auto regionSubDir = regionDirectory.filename().empty()
-                                ? std::filesystem::path("region")
-                                : regionDirectory.filename();
   const auto entityDirectory = worldDir / "entities";
   const auto poiDirectory = worldDir / "poi";
   if (!worldDir.empty())
     (void)AtomicJournal::recover(worldDir);
-  ChunkJournalConfig journalConfig{
-      worldDir, regionSubDir, "entities", "poi", true, true};
+  // 对齐原版 26.1 RegionFileStorage：启动仍先做 AtomicJournal 崩溃恢复，日常区块落盘走
+  // 多线程 RegionFileCache 按 region 并发直写（单块写时复制扇区安全）并在 close() 统一 syncAll()，
+  // 避免每 64 块被单把 journalWorldMutex + 十余次 fsync 串行卡死；需逐批 WAL 时可显式传入 ChunkJournalConfig。
   impl_ = std::make_unique<Impl>(
       std::make_shared<RegionFileStore>(std::move(regionDirectory)),
       std::make_shared<RegionEntityStore>(entityDirectory),
       std::make_shared<RegionFileStore>(poiDirectory),
       minSectionY, maxSectionYInclusive,
-      std::move(callbacks),
-      worldDir.empty() ? std::nullopt
-                       : std::optional<ChunkJournalConfig>(std::move(journalConfig)));
+      std::move(callbacks), std::nullopt);
 }
 
 ChunkLifecycleController::ChunkLifecycleController(

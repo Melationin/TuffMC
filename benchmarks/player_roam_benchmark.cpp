@@ -153,17 +153,24 @@ void printSnapshot(const char *tag, int step, const World &world,
   const double biomeMb = static_cast<double>(cm.biomeHeap) / 1048576.0;
   const double plightMb = static_cast<double>(cm.persistedLightBytes) / 1048576.0;
   const double otherAllocMb = std::max(0.0, je.allocMb - chunkMb);
+  const double lightScratchMb =
+      world.lightService()
+          ? static_cast<double>(
+                world.lightService()->scratchTaskQueueBytesForTesting()) /
+                1048576.0
+          : 0.0;
 
   std::printf(
       "[%-14s step=%3d] loaded=%4zu holders=%4zu mgd=%4zu rdy=%4zu "
       "gen_cache=%4zu ent=%4zu | +inst=%5zu -evict=%5zu | "
-      "chunk=%6.1fMB(blk=%5.1f bio=%4.1f pl=%5.1f) other=%6.1fMB | "
+      "chunk=%6.1fMB(blk=%5.1f bio=%4.1f pl=%5.1f) other=%6.1fMB(lscr=%5.1f) | "
       "je_alloc=%6.1fMB je_res=%6.1fMB RSS=%6.1fMB HWM=%6.1fMB\n",
       tag, step, cm.chunks, world.chunkMap().holderCount(),
       manager.lifecycleCoordinateCountForTest(),
       manager.readinessCacheSizeForTest(), gs.cachedChunks,
       world.entities.size(), totalInstalled, totalEvicted, chunkMb, blockMb,
-      biomeMb, plightMb, otherAllocMb, je.allocMb, je.residentMb, rssMb, hwmMb);
+      biomeMb, plightMb, otherAllocMb, lightScratchMb, je.allocMb, je.residentMb,
+      rssMb, hwmMb);
   std::fflush(stdout);
 }
 
@@ -197,16 +204,24 @@ void waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
 }
 
 void pumpAndSettle(WorldChunkManager &manager, World &world, int extraTicks,
-                   int sleepMs = 1) {
+                   int sleepMs = 1, double *tickSecOut = nullptr,
+                   double *lightSecOut = nullptr) {
+  const auto tTick0 = Clock::now();
   for (int i = 0; i < extraTicks; ++i) {
     manager.serverTick(true, true);
     if (sleepMs > 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
   }
+  const auto tTick1 = Clock::now();
+  if (tickSecOut)
+    *tickSecOut += std::chrono::duration<double>(tTick1 - tTick0).count();
   if (world.lightService()) {
     world.lightService()->flushAndWait();
     world.drainLightPublications();
   }
+  const auto tLight1 = Clock::now();
+  if (lightSecOut)
+    *lightSecOut += std::chrono::duration<double>(tLight1 - tTick1).count();
 }
 
 } // namespace
@@ -221,6 +236,7 @@ int main(int argc, char **argv) {
     int stepStride = 2;   // move 2 chunks per movement phase -> 80 move steps per leg
     int genThreads = 8;
     int sampleEvery = 20;
+    std::string compression = "deflate";
     bool keepDir = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -241,17 +257,23 @@ int main(int argc, char **argv) {
         genThreads = std::stoi(argv[++i]);
       else if (arg == "--sample-every" && i + 1 < argc)
         sampleEvery = std::stoi(argv[++i]);
+      else if (arg == "--compression" && i + 1 < argc)
+        compression = argv[++i];
       else if (arg == "--keep-dir")
         keepDir = true;
     }
+
+    if (!region::configureCompression(compression))
+      throw std::runtime_error("unsupported --compression: " + compression);
 
     std::error_code ec;
     std::filesystem::remove_all(workDir, ec);
     std::filesystem::create_directories(workDir / "region");
 
     std::printf("=== %d-Player Roam Memory Benchmark (200x200 arena, VD=%d, "
-                "sweep=%d, stride=%d, threads=%d) ===\n",
-                playerCount, viewDistance, sweepSteps, stepStride, genThreads);
+                "sweep=%d, stride=%d, threads=%d, comp=%s) ===\n",
+                playerCount, viewDistance, sweepSteps, stepStride, genThreads,
+                compression.c_str());
     std::fflush(stdout);
 
     auto registries = std::make_unique<WorldgenRegistries>(
@@ -314,11 +336,19 @@ int main(int argc, char **argv) {
 
     const auto t0 = Clock::now();
     waitForPlayerWindowsReady(*manager, world, players, viewDistance, 120000);
-    pumpAndSettle(*manager, world, 20, 1);
+    const auto tSpawnReady = Clock::now();
+    double spawnTickSec = 0.0, spawnLightSec = 0.0;
+    pumpAndSettle(*manager, world, 20, 1, &spawnTickSec, &spawnLightSec);
+    std::printf("  [TIMING 1_spawned] wait=%.2fs settle_ticks=%.2fs settle_light=%.2fs\n",
+                std::chrono::duration<double>(tSpawnReady - t0).count(),
+                spawnTickSec, spawnLightSec);
     printSnapshot("1_spawned", 0, world, *manager, totalInstalled, totalEvicted);
 
     const int numMovesPerLeg = std::max(1, sweepSteps / stepStride);
     auto runLeg = [&](const char *legName, bool reverseDirs) {
+      double waitSec = 0.0, moveTickSec = 0.0, settleTickSec = 0.0,
+             settleLightSec = 0.0;
+      const auto tLeg0 = Clock::now();
       if (reverseDirs) {
         for (int &d : dirs)
           d = -d;
@@ -330,45 +360,85 @@ int main(int argc, char **argv) {
           (void)manager->movePlayer(static_cast<PlayerTicketId>(i + 1),
                                     players[i]);
         }
+        const auto tw0 = Clock::now();
         waitForPlayerWindowsReady(*manager, world, players, viewDistance, 60000);
+        const auto tw1 = Clock::now();
+        waitSec += std::chrono::duration<double>(tw1 - tw0).count();
         // 模拟玩家移动间隙的几个游戏刻，让淘汰、落盘与周期性清理充分推进。
         for (int t = 0; t < 5; ++t)
           manager->serverTick(true, true);
+        const auto tw2 = Clock::now();
+        moveTickSec += std::chrono::duration<double>(tw2 - tw1).count();
         if (m % sampleEvery == 0 || m == numMovesPerLeg) {
           printSnapshot(legName, m, world, *manager, totalInstalled,
                         totalEvicted);
         }
       }
       // 每段结束多跑 100 刻触发一次完整的 PeriodicCleanupManager 周期。
-      pumpAndSettle(*manager, world, 110, 1);
+      pumpAndSettle(*manager, world, 110, 1, &settleTickSec, &settleLightSec);
       manager->requestGenerationCacheTrimForTest();
-      pumpAndSettle(*manager, world, 20, 2);
+      pumpAndSettle(*manager, world, 20, 2, &settleTickSec, &settleLightSec);
+      std::printf(
+          "  [TIMING %s] total=%.2fs (wait_ready=%.2fs move_ticks=%.2fs "
+          "settle_ticks=%.2fs settle_light=%.2fs)\n",
+          legName, std::chrono::duration<double>(Clock::now() - tLeg0).count(),
+          waitSec, moveTickSec, settleTickSec, settleLightSec);
       printSnapshot((std::string(legName) + "_settle").c_str(), numMovesPerLeg,
                     world, *manager, totalInstalled, totalEvicted);
     };
 
-    // Leg 1: 3 players sweep across the 200x200 arena generating brand-new chunks
+    // Leg 1: sweep across the 200x200 arena generating brand-new chunks
     runLeg("2_leg1_gen", false);
     // Leg 2: reverse direction -> reload from Anvil disk & unload behind
     runLeg("3_leg2_back", true);
     // Leg 3: sweep forward again -> verify steady-state flat memory
     runLeg("4_leg3_fwd", true);
 
-    // Phase 5: Remove all 3 players and verify full memory release!
+    // Phase 5: Remove all players and verify full memory release!
+    const auto tUnload0 = Clock::now();
     for (std::size_t i = 0; i < players.size(); ++i)
       (void)manager->removePlayer(static_cast<PlayerTicketId>(i + 1));
 
     const auto unloadDeadline = Clock::now() + std::chrono::seconds(60);
+    int unloadTicks = 0;
     while (Clock::now() < unloadDeadline) {
       manager->serverTick(true, true);
+      ++unloadTicks;
       if (world.chunkMap().worldIndex().empty() &&
           manager->lifecycleCoordinateCountForTest() == 0) {
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    const auto tUnload1 = Clock::now();
+    if (!world.chunkMap().worldIndex().empty()) {
+      int shown = 0;
+      for (const auto &[key, chunk] : world.chunkMap().worldIndex()) {
+        if (!chunk || shown >= 5)
+          continue;
+        const ChunkTicketPos pos = unpackChunkKey(key);
+        const auto lc = manager->lifecycleStatus(pos);
+        std::printf(
+            "  [STUCK_CHUNK (%d,%d)] ticks=%zu lc_state=%d demand=%d "
+            "dirty=%llu saved=%llu detail='%s'\n",
+            pos.x, pos.z, world.chunkTickCount(pos.x, pos.z),
+            lc ? static_cast<int>(lc->state) : -1, lc ? (lc->demand ? 1 : 0) : -1,
+            static_cast<unsigned long long>(lc ? lc->dirtyVersion : 0),
+            static_cast<unsigned long long>(lc ? lc->savedDirtyVersion : 0),
+            lc ? lc->detail.c_str() : "");
+        ++shown;
+      }
+      std::fflush(stdout);
+    }
+    double unloadSettleTickSec = 0.0, unloadSettleLightSec = 0.0;
     manager->requestGenerationCacheTrimForTest();
-    pumpAndSettle(*manager, world, 120, 2);
+    pumpAndSettle(*manager, world, 120, 2, &unloadSettleTickSec,
+                  &unloadSettleLightSec);
+    std::printf(
+        "  [TIMING 5_unloaded] unload_loop=%.2fs (ticks=%d) settle_ticks=%.2fs "
+        "settle_light=%.2fs\n",
+        std::chrono::duration<double>(tUnload1 - tUnload0).count(), unloadTicks,
+        unloadSettleTickSec, unloadSettleLightSec);
     printSnapshot("5_unloaded", 0, world, *manager, totalInstalled,
                   totalEvicted);
 
@@ -376,7 +446,11 @@ int main(int argc, char **argv) {
     printSnapshot("6_post_purge", 0, world, *manager, totalInstalled,
                   totalEvicted);
 
+    const auto tClose0 = Clock::now();
     const auto closeRes = manager->close();
+    const auto tClose1 = Clock::now();
+    std::printf("  [TIMING close] manager_close=%.2fs\n",
+                std::chrono::duration<double>(tClose1 - tClose0).count());
     manager.reset();
     if (world.lightService()) {
       world.lightService()->flushAndWait();
