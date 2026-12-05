@@ -975,3 +975,24 @@
   - `-DTUFF_BUILD_TESTS=ON -DTUFF_BUILD_BENCHMARKS=ON -DTUFF_BUILD_TOOLS=ON` 全量重建并运行 `ctest --test-dir build --output-on-failure -j12`：**172 / 172 全部通过**（`20.74 s`）。
   - `tuff_core` 头文件防火墙校验 0 违规。
 - **明确没做**：未引入 Unity Build（避免匿名命名空间冲突与增量开发退化）；未对 Windows MSVC 实测编译耗时（仅按 CMake 跨平台生成式配置 `/Od` 与 PCH）。
+
+---
+
+### 2026-12-05 — 26.1 Fabric + Lithium (+ EntityCollisionOptimizer) 全套同机基准对照与 4×4 苦力怕挤压基准
+
+- **范围**：新增 `tuff_creeper_cramming_benchmark`（4×4×3 密闭石室、N=100..3000 步长 100、`maxEntityCramming=0`、平均 MSPT ≥ 100 ms 停止），扩展 `validation/random_tick_bench/mod`（`TuffBenchController.java`）并新增统一跑分脚本 `validation/random_tick_bench/run_fabric26_1_benchmarks.py`，在同台 WSL2（i9-13980HX、JDK 25、Release + jemalloc）上对 **TuffMC** vs **Fabric 26.1 + Lithium 0.24.7**（以及碰撞基准三方对照 **+ EntityCollisionOptimizer 1.0.0-mc26.1-alpha.12**）跑齐全部 7 项基准。
+- **改动文件**：`benchmarks/creeper_cramming_benchmark.cpp`、`CMakeLists.txt`、`validation/random_tick_bench/run_fabric26_1_benchmarks.py`（以及 gitignore 的 `validation/random_tick_bench/mod` 中的 `TuffBenchController.java` / `MinecraftServerMixin.java`）。
+- **核心同机实测结果（WSL2 Linux · MC 26.1）**：
+  - **世界生成（32×32 = 1,024 FULL 区块，seed `849201745213`）**：TuffMC（含异步双光层 + 安装）`1.13 s` / **`906.3 lit chunks/s`**（纯生成 `0.986 s` / `1,038.5 chunks/s`） vs Fabric+Lithium `21.93 s` / **`46.69 chunks/s`**（**19.4×** 提速）。
+  - **方块光（500 轮 × 2 红石灯亮灭）**：TuffMC **`0.0631 ms/对`** vs Fabric+Lithium **`1.1103 ms/对`**（**17.6×** 提速）。
+  - **9,000 区块随机刻（`randomTickSpeed=3`，1,000 刻）**：TuffMC randomTick 中位 **`3.181 ms`** / 整刻中位 **`3.584 ms`** vs Fabric+Lithium randomTick 中位 **`7.369 ms`** / 整刻中位 **`18.689 ms`**（randomTick **2.32×** / 整刻 **5.21×**）。
+  - **流体传播（1,000 刻水源调度）**：TuffMC 中位 **`0.0178 ms`**（均值 `0.0221 ms`） vs Fabric+Lithium 中位 **`0.0371 ms`**（均值 `0.0710 ms`，**2.08×** 中位 / **3.21×** 均值）。
+  - **800×83×800 世吞红石（70,111 方块、2,916 区块、3,000 刻）**：TuffMC（`--lighting`，含 133 初始实体）均值 **`5.628 ms`** / 中位 **`4.658 ms`** / max `43.19 ms` / `over50=0` / **`177.7 TPS`** vs Fabric+Lithium（70,111 方块、无初始实体）均值 **`10.111 ms`** / 中位 **`9.107 ms`** / max `94.16 ms` / `over50=14` / **`98.9 TPS`**（均值 **1.80×** / 中位 **1.96×**）。
+  - **自然刷怪（7 区块暗室、70 怪物）**：TuffMC（有 1 真实 `ServerPlayer`）中位 `22.16 µs`（均值 `23.38 µs`）；Fabric+Lithium 无在线玩家时 `getNearestPlayer==null` 短路为中位 `2.80 µs`（口径不等价，不可直接对比）。
+  - **4×4 苦力怕挤压（N=100..3000 步长 100，`maxEntityCramming=0`，平均 MSPT ≥ 100 ms 停止）**：
+    - `N=100`：TuffMC **`0.55 ms`** vs Fabric+Lithium `1.46 ms` vs +ECO `1.35 ms`
+    - `N=1000`：TuffMC `25.08 ms` vs Fabric+Lithium `19.56 ms` vs +ECO **`10.94 ms`**
+    - `N=1900`：TuffMC `96.49 ms` vs Fabric+Lithium `101.28 ms`（触线停） vs +ECO **`23.78 ms`**
+    - `N=2000`：TuffMC `103.28 ms`（触线停） vs +ECO **`25.85 ms`**
+    - `N=3000`：+ECO 跑满全程仅 **`51.64 ms`**（ECO 原生 FFM 宽相/批处理碰撞求解显著领先当前单桶 $O(N^2)$ 扫描）。
+- **测试与验证**：`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`40.79 s`）。
