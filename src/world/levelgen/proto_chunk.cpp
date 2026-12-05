@@ -1158,6 +1158,150 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
   return std::optional<ProtoChunk>(std::move(chunk));
 }
 
+std::optional<ChunkStatusId>
+peekPersistedChunkStatus(std::span<const std::uint8_t> nbtBytes) noexcept {
+  std::size_t off = 0;
+  const auto readU8 = [&](std::uint8_t &out) noexcept -> bool {
+    if (off >= nbtBytes.size())
+      return false;
+    out = nbtBytes[off++];
+    return true;
+  };
+  const auto readU16 = [&](std::uint16_t &out) noexcept -> bool {
+    if (nbtBytes.size() - off < 2)
+      return false;
+    out = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(nbtBytes[off]) << 8) | nbtBytes[off + 1]);
+    off += 2;
+    return true;
+  };
+  const auto readI32 = [&](std::int32_t &out) noexcept -> bool {
+    if (nbtBytes.size() - off < 4)
+      return false;
+    const std::uint32_t u =
+        (static_cast<std::uint32_t>(nbtBytes[off]) << 24) |
+        (static_cast<std::uint32_t>(nbtBytes[off + 1]) << 16) |
+        (static_cast<std::uint32_t>(nbtBytes[off + 2]) << 8) |
+        static_cast<std::uint32_t>(nbtBytes[off + 3]);
+    off += 4;
+    out = static_cast<std::int32_t>(u);
+    return true;
+  };
+  const auto skipBytes = [&](std::size_t n) noexcept -> bool {
+    if (nbtBytes.size() - off < n)
+      return false;
+    off += n;
+    return true;
+  };
+  auto skipPayload = [&](auto &self, std::uint8_t type, int depth) noexcept
+      -> bool {
+    if (depth > 512)
+      return false;
+    switch (type) {
+    case 1: // Byte
+      return skipBytes(1);
+    case 2: // Short
+      return skipBytes(2);
+    case 3: // Int
+    case 5: // Float
+      return skipBytes(4);
+    case 4: // Long
+    case 6: // Double
+      return skipBytes(8);
+    case 7: { // ByteArray
+      std::int32_t n = 0;
+      if (!readI32(n) || n < 0)
+        return false;
+      return skipBytes(static_cast<std::size_t>(n));
+    }
+    case 8: { // String
+      std::uint16_t n = 0;
+      if (!readU16(n))
+        return false;
+      return skipBytes(n);
+    }
+    case 9: { // List
+      std::uint8_t elemType = 0;
+      std::int32_t n = 0;
+      if (!readU8(elemType) || !readI32(n))
+        return false;
+      if (n <= 0)
+        return true;
+      for (std::int32_t i = 0; i < n; ++i) {
+        if (!self(self, elemType, depth + 1))
+          return false;
+      }
+      return true;
+    }
+    case 10: { // Compound
+      for (;;) {
+        std::uint8_t childType = 0;
+        if (!readU8(childType))
+          return false;
+        if (childType == 0)
+          return true;
+        std::uint16_t nameLen = 0;
+        if (!readU16(nameLen) || !skipBytes(nameLen))
+          return false;
+        if (!self(self, childType, depth + 1))
+          return false;
+      }
+    }
+    case 11: { // IntArray
+      std::int32_t n = 0;
+      if (!readI32(n) || n < 0)
+        return false;
+      const std::size_t count = static_cast<std::size_t>(n);
+      if (count > (nbtBytes.size() - off) / 4)
+        return false;
+      off += count * 4;
+      return true;
+    }
+    case 12: { // LongArray
+      std::int32_t n = 0;
+      if (!readI32(n) || n < 0)
+        return false;
+      const std::size_t count = static_cast<std::size_t>(n);
+      if (count > (nbtBytes.size() - off) / 8)
+        return false;
+      off += count * 8;
+      return true;
+    }
+    default:
+      return false;
+    }
+  };
+
+  std::uint8_t rootType = 0;
+  std::uint16_t rootNameLen = 0;
+  if (!readU8(rootType) || rootType != 10 || !readU16(rootNameLen) ||
+      !skipBytes(rootNameLen))
+    return std::nullopt;
+
+  for (;;) {
+    std::uint8_t tagType = 0;
+    if (!readU8(tagType) || tagType == 0)
+      return std::nullopt;
+    std::uint16_t nameLen = 0;
+    if (!readU16(nameLen) || nbtBytes.size() - off < nameLen)
+      return std::nullopt;
+    const std::string_view name(
+        reinterpret_cast<const char *>(nbtBytes.data() + off), nameLen);
+    off += nameLen;
+    if (tagType == 8 && name == "Status") {
+      std::uint16_t valLen = 0;
+      if (!readU16(valLen) || nbtBytes.size() - off < valLen)
+        return std::nullopt;
+      const std::string_view statusSv(
+          reinterpret_cast<const char *>(nbtBytes.data() + off), valLen);
+      const ChunkStatus *cs = ChunkStatus::byName(statusSv);
+      return cs ? std::optional<ChunkStatusId>(cs->id()) : std::nullopt;
+    }
+    if (!skipPayload(skipPayload, tagType, 1))
+      return std::nullopt;
+  }
+}
+
 std::optional<ProtoChunk>
 decodeProtoChunkNbt(std::span<const std::uint8_t> nbtBytes, int minY, int height,
                     std::string &error) {

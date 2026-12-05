@@ -1005,6 +1005,31 @@ public:
     const WorkerLedgerSample sample = sampleWorkerLedger();
     return sample.templates + sample.entityTemplates;
   }
+  ChunkLifecycleController::MemoryBreakdown memoryBreakdownForTest() {
+    {
+      std::unique_lock lock(commandMutex_);
+      idleCv_.wait(lock, [this] {
+        return coordMailboxes_.empty() && activeCoords_.empty();
+      });
+    }
+    ChunkLifecycleController::MemoryBreakdown out;
+    out.activeEntryCount = entries_.size();
+    std::lock_guard lock(ledgerMutex_);
+    out.workerLedgerCount =
+        workerEpochs_.size() + workerWrittenVersions_.size();
+    out.templateCount = templates_.size();
+    for (const auto &[pos, tmpl] : templates_) {
+      (void)pos;
+      out.templateCompressedBytes += tmpl.compressed.lz4Data.capacity();
+      out.templateOriginalBytes += tmpl.compressed.rawSize;
+    }
+    out.entityTemplateCount = entityTemplates_.size();
+    for (const auto &[pos, tmpl] : entityTemplates_) {
+      (void)pos;
+      out.entityTemplateCompressedBytes += tmpl.compressed.lz4Data.capacity();
+    }
+    return out;
+  }
   std::size_t ioWorkerCountForTest() const noexcept { return workers_.size(); }
 
   void close() {
@@ -2375,6 +2400,10 @@ std::size_t ChunkLifecycleController::workerLedgerCountForTest() {
 }
 std::size_t ChunkLifecycleController::templateCountForTest() {
   return impl_->templateCountForTest();
+}
+ChunkLifecycleController::MemoryBreakdown
+ChunkLifecycleController::memoryBreakdownForTest() {
+  return impl_->memoryBreakdownForTest();
 }
 std::size_t ChunkLifecycleController::ioWorkerCountForTest() const {
   return impl_->ioWorkerCountForTest();

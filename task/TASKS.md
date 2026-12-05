@@ -1201,3 +1201,31 @@
     - 往返重载 8,875 块 `wait_ready = 0.26–0.29 s`；全员离线 6,250 块 `unload_loop = 1.47 s`（0 滞留）、`settle_light = 0.00 s`、`manager_close = 0.30 s`；
     - 离线 `6_post_purge`：`je_alloc = 127.6 MB / RSS = 213.9 MB`；`close()` 后 `LightService` 残留降至 **`6.3 MB`**；全析构 `11_after_reg_del = 15.8 MB`（空基线 `15.9 MB`，零泄漏）。
 - **明确没做**：未做离线卸块时剩余邻居空天光段的 `neighborCount` 级联回收（保留已有合法天光数据不影响正确性）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。
+
+### 2026-12-06 | 消除外圈已落盘 `Full` 区块的缓冲 `ProtoChunk` 驻留 + 预生成分项内存剖面 + `SkyColumnSources` 降宽 `int16_t`
+- **Commit**：待填（见本条目对应提交）
+- **源码依据**：对照 26.1 原版 `ChunkMap` / `ChunkGenerationTask`（外圈 `34..44` 级缓冲票据仅用于推进未生成完毕的区块，磁盘上已达到 `minecraft:full` 的区块无需作为 `ProtoChunk` 解码常驻，仅在相邻内圈缺失块实际生成需要依赖时按需加载）；对照 `SkyLightSectionStorage`（已持久化 `isLightOn=1` 区块直接沿用磁盘天光段）。
+- **范围**：
+  1. **零分配 NBT `Status` 探测与缓冲需求快路径（省 ~315–380 MB）**：
+     - `include/tuff/world/levelgen/proto_chunk.hpp` / `src/world/levelgen/proto_chunk.cpp`：新增 `peekPersistedChunkStatus()` 零堆分配扫描未压缩区块 NBT 顶层 `Status` 字段；
+     - `src/world/levelgen/worldgen_scheduler.cpp`：`executeAdmissions()` 对 `residency == false` 的缓冲需求，若 `ChunkMap` 已持有 `WorldChunk` 或磁盘已满足 `persistedStatus >= targetStatus`（如 `minecraft:full`），直接完成缓冲需求而不创建 `ChunkHolder` / `ProtoChunk`；若磁盘 `Missing` 则透传 `knownMissingOnDisk = true` 避免重复读盘；
+     - `src/world/level/chunk_manager/lifecycle.cpp`：`applyTicketUpdate()` 仅在票据等级增强（`change.newLevel < change.oldLevel`）时调用 `requestBufferGeneration()`，玩家远离导致等级减弱不再反复投递无用缓冲需求。
+  2. **`LightService` 持久化载入保护与 `SkyColumnSources` 降宽**：
+     - `src/world/light/service.cpp`：`executeSkyLayer()` 纯加载阶段仅对非持久化区块（`loaded \ persistedLoaded`、`computed`、`skyOnlyCompute`）执行 `syncStorageEligibility()`，不再误删无外圈邻居的持久化边界天光段；`publishIndependentLayer()` 移除仅因 `chunk.propagated` 就把未改方块持久化区块移出 `persistedLightChunks` 的逻辑；
+     - `src/world/light/sky_light_engine.hpp` / `src/world/light/sky_light_engine.cpp` / `src/world/light/service.cpp`：`SkyColumnSources` 由 `std::array<int, 256>` 缩为 `std::array<std::int16_t, 256>`（`skyColumnSourcesForTesting()` 保持 `std::array<int, 256>` 兼容接口），天空光列高缓存减半（`16.1 MB → 8.1 MB`）。
+  3. **分项内存统计探针与预生成漫游模式**：
+     - `include/tuff/world/light/service.hpp` / `src/world/light/service_impl.hpp` / `src/world/light/service.cpp`：新增只读诊断接口 `LightService::memoryBreakdownForTesting()`；
+     - `include/tuff/world/level/chunk_lifecycle.hpp` / `src/world/level/chunk_lifecycle.cpp` / `include/tuff/world/level/world_chunk_manager.hpp` / `src/world/level/chunk_manager/lifecycle.cpp`：新增只读诊断接口 `ChunkLifecycleController::memoryBreakdownForTest()` 与 `WorldChunkManager::lifecycleMemoryBreakdownForTest()`；
+     - `benchmarks/player_roam_benchmark.cpp`：新增 `--pregen`、`--reuse-dir`、`--no-worldgen-roam` 参数与全子系统内存占比剖面打印。
+- **测试与 10 玩家基准结果（按用户要求仅跑针对性测试）**：
+  - 8 项针对性 CTest 全部通过（`7.72 s`）：`storage`、`datafixer_and_atomic_save`、`region`、`chunk_lifecycle`、`world_chunk_manager`、`chunk_generation`、`worldgen_scheduler`、`light`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`（预生成 14,851 块，常规挂生成器服务端模式 `roam_worldgen=1`，稳态 6,250 活跃块）：
+    - 缓冲 `ProtoChunk`：`7,330` 块 / `315.8 MB` → **`0` 块 / `0.0 MB`（-315.8 MB）**；
+    - `ChunkHolder + GenTaskState`：`13,586` 个 / `7.6 MB` → **`6,250` 个 / `1.2 MB`**；
+    - `LightService` `skyCol`：`16.1 MB` → **`8.1 MB`**；
+    - 稳态 `4_leg3_fwd_settle`：`je_alloc` `914.0 MB` → **`532.4 MB`（-41.7%）**，`RSS` `1,175.8 MB` → **`668.4 MB`（-43.2%）**，峰值 `HWM` `1,696.3 MB` → **`1,053.8 MB`**；
+    - 3 趟漫游总耗时：`33.9 s` → **`27.4 s`**（往返重载 8,875 块 `wait_ready = 0.20–0.25 s`，全员离线 6,250 块 `unload_loop = 0.57 s`、`settle_light = 0.00 s`）；
+    - 全析构 `11_after_reg_del = 15.8 MB`（空基线 `15.9 MB`，零泄漏）。
+- **明确没做与待继续定位**：
+  - 无生成器纯磁盘高速移动（`--no-worldgen-roam`）在 `step 11..20` 仍有 `settle_light = 12–17 s` / `lscr = 484–964 MB` 峰值，待进一步排查（可能是预生成阶段部分尚未完成光照的块以 `isLightOn=0` 落盘，或大批量连续到达导致的单批队列膨胀）；
+  - 未扁平化 `LightChunkSnapshot::sections`（`38.7 MB`）；未跑全量 172 项 CTest；未做真实 26.1 服务端差分。

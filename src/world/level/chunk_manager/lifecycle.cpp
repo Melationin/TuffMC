@@ -501,7 +501,10 @@ void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
       cancelGeneration(change.position, false);
     else if (change.newLevel <= ticket_levels::MaxLevel) {
       cancelGeneration(change.position, true);
-      requestBufferGeneration(change.position, change.newLevel);
+      // 仅当票据等级增强（数值变小、目标生成阶段提高）时才发起缓冲生成；
+      // 玩家远离导致等级变大（如 33→35→37）无需把离开中的区块重新塞进缓冲队列。
+      if (change.newLevel < change.oldLevel)
+        requestBufferGeneration(change.position, change.newLevel);
     } else
       cancelGeneration(change.position, true);
   }
@@ -1146,6 +1149,12 @@ std::vector<std::pair<int, int>> WorldChunkManager::managedChunks() const {
 
 std::size_t WorldChunkManager::entityReadMetadataCountForTest() const {
   return 0;
+}
+
+ChunkLifecycleController::MemoryBreakdown
+WorldChunkManager::lifecycleMemoryBreakdownForTest() const {
+  return controller_ ? controller_->memoryBreakdownForTest()
+                     : ChunkLifecycleController::MemoryBreakdown{};
 }
 
 bool WorldChunkManager::setBlock(Pos pos, BlockState state, int flags,

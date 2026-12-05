@@ -293,6 +293,8 @@ public:
   std::size_t lifecycleCoordinateCountForTest() const {
     return managed_.size();
   }
+  ChunkLifecycleController::MemoryBreakdown
+  lifecycleMemoryBreakdownForTest() const;
   bool accepting() const {
     return !closing_.load(std::memory_order_acquire) &&
            !closed_.load(std::memory_order_acquire);

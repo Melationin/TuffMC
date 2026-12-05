@@ -408,10 +408,25 @@ public:
   status(const ChunkTicketPos &position) const;
   bool accepting() const;
 
+  struct MemoryBreakdown {
+    std::size_t templateCount = 0;
+    std::size_t templateCompressedBytes = 0;
+    std::size_t templateOriginalBytes = 0;
+    std::size_t entityTemplateCount = 0;
+    std::size_t entityTemplateCompressedBytes = 0;
+    std::size_t activeEntryCount = 0;
+    std::size_t workerLedgerCount = 0;
+
+    std::size_t totalPayloadBytes() const noexcept {
+      return templateCompressedBytes + entityTemplateCompressedBytes;
+    }
+  };
+
   // 仅用于测试的容器计数校验：确保成功卸载或失效读取不会为历史坐标永久残留映射节点。
   std::size_t activeEntryCountForTest() const;
   std::size_t workerLedgerCountForTest();
   std::size_t templateCountForTest();
+  MemoryBreakdown memoryBreakdownForTest();
   std::size_t ioWorkerCountForTest() const;
 
   // 停止接收新请求，排空已受理的后台命令后等待 I/O worker 线程退出。

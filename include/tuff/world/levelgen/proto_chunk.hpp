@@ -443,6 +443,11 @@ std::optional<ProtoChunk>
 decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
                             int height, std::string &error);
 
+// 轻量零分配扫描原始未压缩区块 NBT 的顶层 `Status` 字段，不解码方块区段/高度图/生物群系。
+// 畸形或缺失 `Status` 时返回 nullopt（调用方可回退到完整解码报错路径）。
+std::optional<ChunkStatusId>
+peekPersistedChunkStatus(std::span<const std::uint8_t> nbtBytes) noexcept;
+
 // 直接从原始未压缩区块 NBT 字节流解码为 `ProtoChunk`（内部设 `requireFullStatus = false`）。
 std::optional<ProtoChunk>
 decodeProtoChunkNbt(std::span<const std::uint8_t> nbtBytes, int minY, int height,

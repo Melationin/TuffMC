@@ -700,7 +700,10 @@ LightService::Impl::skyColumnSourcesForTesting(int x, int z) const {
   const auto found = skyColumnSources.find(chunkKey(x, z));
   if (found == skyColumnSources.end())
     return std::nullopt;
-  return found->second;
+  std::array<int, 256> out{};
+  for (std::size_t i = 0; i < 256; ++i)
+    out[i] = static_cast<int>(found->second[i]);
+  return out;
 }
 
 std::optional<BlockLightProperties>
@@ -880,6 +883,99 @@ bool LightService::Impl::needsTaskQueueCompact() const noexcept {
 
 std::size_t LightService::Impl::scratchTaskQueueBytesForTesting() const noexcept {
   return scratchQueueBytes.load(std::memory_order_acquire);
+}
+
+LightService::MemoryBreakdown
+LightService::Impl::memoryBreakdownForTesting() const {
+  std::lock_guard lock(mutex);
+  LightService::MemoryBreakdown out;
+  out.latestBlockChunks = latestBlock.size();
+  out.latestSkyChunks = latestSky.size();
+  out.workerBlockChunks = lastReadyBlock.size();
+  out.workerSkyChunks = lastReadySky.size();
+  out.directChunkCount = directChunks.size();
+  out.scratchBytes = scratchQueueBytes.load(std::memory_order_acquire);
+
+  phmap::flat_hash_set<const void *> seenSnaps;
+  phmap::flat_hash_set<const void *> seenSections;
+  phmap::flat_hash_set<const void *> seenBlockPages;
+  phmap::flat_hash_set<const void *> seenSkyPages;
+  auto visitSnap = [&](const std::shared_ptr<LightChunkSnapshot> &snap) {
+    if (!snap)
+      return;
+    if (!seenSnaps.insert(snap.get()).second)
+      return;
+    ++out.uniqueSnapshots;
+    out.snapshotShellBytes +=
+        sizeof(LightChunkSnapshot) + 32 +
+        snap->sections.capacity() *
+            sizeof(std::shared_ptr<const LightSectionSnapshot>) +
+        snap->changedSections.capacity() *
+            sizeof(LightChunkSnapshot::LayerChange);
+    for (const auto &sec : snap->sections) {
+      if (!sec)
+        continue;
+      if (!seenSections.insert(sec.get()).second)
+        continue;
+      ++out.uniqueSections;
+      out.snapshotShellBytes += sizeof(LightSectionSnapshot) + 32;
+      const auto &bLayer = sec->layers[static_cast<std::size_t>(LightLayer::Block)];
+      if (bLayer.isMixed()) {
+        if (const auto page = bLayer.shared()) {
+          if (seenBlockPages.insert(page.get()).second) {
+            ++out.uniqueBlockPages;
+            out.packedBlockPageBytes += sizeof(LightLayerSnapshot::PackedPage) + 32;
+          }
+        }
+      }
+      const auto &sLayer = sec->layers[static_cast<std::size_t>(LightLayer::Sky)];
+      if (sLayer.isMixed()) {
+        if (const auto page = sLayer.shared()) {
+          if (seenSkyPages.insert(page.get()).second) {
+            ++out.uniqueSkyPages;
+            out.packedSkyPageBytes += sizeof(LightLayerSnapshot::PackedPage) + 32;
+          }
+        }
+      }
+    }
+  };
+  for (const auto &[k, s] : latestBlock) {
+    (void)k;
+    visitSnap(s);
+  }
+  for (const auto &[k, s] : latestSky) {
+    (void)k;
+    visitSnap(s);
+  }
+  for (const auto &[k, s] : lastReadyBlock) {
+    (void)k;
+    visitSnap(s);
+  }
+  for (const auto &[k, s] : lastReadySky) {
+    (void)k;
+    visitSnap(s);
+  }
+
+  out.skyColumnSourceBytes =
+      skyColumnSources.bucket_count() *
+      (sizeof(std::uint64_t) + sizeof(light_internal::SkyColumnSources) + 1);
+  auto mapBytes = [](const auto &m) -> std::size_t {
+    using V = typename std::decay_t<decltype(m)>::value_type;
+    return m.bucket_count() * (sizeof(V) + 1);
+  };
+  out.mapOverheadBytes =
+      mapBytes(directChunks) + mapBytes(versions) + mapBytes(workerVersions) +
+      mapBytes(mainVersions) + mapBytes(latestBlock) + mapBytes(latestSky) +
+      mapBytes(lastReadyBlock) + mapBytes(lastReadySky) +
+      mapBytes(protocolBaseBlock) + mapBytes(protocolBaseSky) +
+      mapBytes(batchMetaCache_) + mapBytes(processedGeneration) +
+      mapBytes(readyChunks) + mapBytes(persistedLightChunks) +
+      mapBytes(deferredBlockCells) + mapBytes(deferredSkyCells);
+  for (const auto &[k, bm] : batchMetaCache_) {
+    (void)k;
+    out.mapOverheadBytes += bm.sections.capacity() * sizeof(SectionMetaSummary);
+  }
+  return out;
 }
 
 bool LightService::Impl::requestTaskQueueCompact(
@@ -1576,8 +1672,11 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
                 key, command.load->chunkX, command.load->chunkZ,
                 command.generation, command.lifecycleEpoch, pre,
                 LightLayer::Sky);
-            if (pre.hasSkySources)
-              skyColumnSources[key] = pre.skySources;
+            if (pre.hasSkySources) {
+              auto &dst = skyColumnSources[key];
+              for (std::size_t i = 0; i < 256; ++i)
+                dst[i] = static_cast<std::int16_t>(pre.skySources[i]);
+            }
           } else {
             lastReadySky[key] = makeRawLayerShell(
                 key, command.load->chunkX, command.load->chunkZ,
@@ -1879,34 +1978,38 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
                        unloadedSkips,       &directSectionCache_};
   host.deferredBlock = &deferredBlockCells;
   host.deferredSky = &deferredSkyCells;
-  // 存储资格判定范围：首批计算只看本批真正要算的区块（窗口 = 自身 + 8 邻居，
-  // 依赖保证邻居几何已注册 → 判定确定）；有方块变更时仍看 3x3 邻域，因为这次
-  // 改动可能改变邻居的存储资格。
+  // 存储资格判定范围：纯加载阶段仅对“非持久化新算块”（loaded\persistedLoaded、
+  // computed、skyOnlyCompute）做资格同步；已从磁盘载入 isLightOn=1 的持久化块保留
+  // Anvil 原始天光段，避免无外圈邻居时误删边界段导致 chunk.propagated=true、触发
+  // persistedLightChunks 级联雪崩。有方块变更或原地替换时仍看 3x3 邻域（affected）。
+  const bool simpleLoadPhase =
+      prepared.changedPositions.empty() && prepared.replaced.empty();
+  light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
+      nonPersistedLoadScope;
+  if (simpleLoadPhase) {
+    nonPersistedLoadScope.reserve(prepared.loaded.size() +
+                                  prepared.computed.size() +
+                                  prepared.skyOnlyCompute.size());
+    for (std::uint64_t key : prepared.loaded) {
+      if (!prepared.persistedLoaded.contains(key))
+        nonPersistedLoadScope.insert(key);
+    }
+    for (std::uint64_t key : prepared.computed)
+      nonPersistedLoadScope.insert(key);
+    for (std::uint64_t key : prepared.skyOnlyCompute)
+      nonPersistedLoadScope.insert(key);
+  }
   const auto &eligibilityScope =
-      prepared.changedPositions.empty() ? prepared.touched : prepared.affected;
+      simpleLoadPhase ? nonPersistedLoadScope : prepared.affected;
   light_internal::SkyLightPropagator sky(host, result.layers.chunks,
                                          result.layers.removed,
                                          skyColumnSources, eligibilityScope,
                                          skyScratch);
-  const bool simpleLoadPhase =
-      prepared.changedPositions.empty() && prepared.replaced.empty();
   const bool needEligibilitySync =
-      !prepared.loaded.empty() || !prepared.replaced.empty() ||
-      !prepared.computed.empty() || !prepared.skyOnlyCompute.empty() ||
+      !nonPersistedLoadScope.empty() || !prepared.replaced.empty() ||
       !prepared.changedPositions.empty();
   if (simpleLoadPhase && needEligibilitySync) {
-    light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> seedSet;
-    seedSet.reserve(prepared.loaded.size() + prepared.computed.size() +
-                    prepared.skyOnlyCompute.size());
-    for (std::uint64_t key : prepared.loaded) {
-      if (!prepared.persistedLoaded.contains(key))
-        seedSet.insert(key);
-    }
-    for (std::uint64_t key : prepared.computed)
-      seedSet.insert(key);
-    for (std::uint64_t key : prepared.skyOnlyCompute)
-      seedSet.insert(key);
-    sky.syncStorageEligibility(&seedSet);
+    sky.syncStorageEligibility(&nonPersistedLoadScope);
   }
 
   for (std::uint64_t key : prepared.loaded) {
@@ -2133,8 +2236,6 @@ void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
   std::vector<LayerResult> ready;
   std::uint64_t batchRevision = 0;
   for (auto &[key, chunk] : outcome.layers.chunks) {
-    if (chunk.propagated)
-      persistedLightChunks.erase(key);
     if (!chunk.dirty || prepared.removed.contains(key))
       continue;
     if (batchRevision == 0)
@@ -2398,6 +2499,10 @@ bool LightService::requestTaskQueueCompact(CleanupExecutionGate::Lease lease) {
 }
 std::size_t LightService::scratchTaskQueueBytesForTesting() const noexcept {
   return impl_->scratchTaskQueueBytesForTesting();
+}
+LightService::MemoryBreakdown
+LightService::memoryBreakdownForTesting() const {
+  return impl_->memoryBreakdownForTesting();
 }
 void LightService::resetMeasurementStats() { impl_->resetMeasurementStats(); }
 std::string LightService::workerError() const { return impl_->workerError(); }

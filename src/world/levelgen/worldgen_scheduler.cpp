@@ -1125,9 +1125,54 @@ void WorldGenScheduler::selectAdmissionsLocked(std::vector<AdmitAction> &toAdmit
 
 void WorldGenScheduler::executeAdmissions(const std::vector<AdmitAction> &toAdmit) {
   std::vector<std::shared_ptr<ChunkHolder>> workStack; workStack.reserve(toAdmit.size());
+  auto completeBufferWithoutHolder = [&](ChunkTicketPos pos, std::uint8_t reachedStage) {
+    bool admitNew = false;
+    {
+      std::lock_guard<std::mutex> dlock(demandMutex_);
+      auto it = demands_.find(packChunkKey(pos.x, pos.z));
+      if (it != demands_.end()) {
+        DemandEntry &e = it->second;
+        if (e.bufferTarget > 0 && e.bufferDispatched && !e.bufferCompleted &&
+            reachedStage >= e.bufferTarget) {
+          retireBufferLocked(e, true, false);
+          admitNew = true;
+        }
+        if (e.residencyTarget == 0 && (e.bufferTarget == 0 || e.bufferCompleted))
+          demands_.erase(it);
+      }
+    }
+    if (admitNew)
+      controlPending_.store(true, std::memory_order_seq_cst);
+  };
   for (const AdmitAction &act : toAdmit) {
     try {
-      auto holder = getOrCreateHolder(act.pos, act.distBucket, act.knownMissingOnDisk);
+      bool knownMissing = act.knownMissingOnDisk;
+      if (!act.residency) {
+        if (auto existing = findHolder(act.pos)) {
+          if (existing->heldKind() == HeldChunkKind::World) {
+            completeBufferWithoutHolder(
+                act.pos, static_cast<std::uint8_t>(ChunkStatusId::Full));
+            continue;
+          }
+        } else if (!knownMissing && diskStore_ != nullptr) {
+          // 缓冲等级（34..44）仅用于推进尚未生成完毕的区块：若磁盘上已达到目标阶段
+          // （例如预生成/已探索世界的 minecraft:full），无需解码为 ProtoChunk 常驻内存；
+          // 真正有内圈缺失块需要它作生成依赖时，armHoldersIterative 会按需加载。
+          const StoreReadResult raw = diskStore_->readChunk(act.pos);
+          if (raw.status == StoreReadStatus::Found) {
+            const auto diskStatus = peekPersistedChunkStatus(raw.nbt);
+            if (diskStatus &&
+                static_cast<std::uint8_t>(*diskStatus) >= act.targetStatus) {
+              completeBufferWithoutHolder(
+                  act.pos, static_cast<std::uint8_t>(*diskStatus));
+              continue;
+            }
+          } else if (raw.status == StoreReadStatus::Missing) {
+            knownMissing = true;
+          }
+        }
+      }
+      auto holder = getOrCreateHolder(act.pos, act.distBucket, knownMissing);
       if (armExplicitTarget(holder, act.distBucket, act.targetStatus, act.residency, false, workStack)) continue;
       if (!act.residency) { onHolderProgressedOrIdle(holder, act.targetStatus, 0); continue; }
       bool enq = false;

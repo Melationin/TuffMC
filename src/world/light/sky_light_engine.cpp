@@ -613,7 +613,7 @@ int SkyLightPropagator::updateColumnSource(std::uint64_t key, int localX,
   };
   updateEdge(changedY);
   updateEdge(changedY - 1);
-  sources[column] = source;
+  sources[column] = static_cast<std::int16_t>(source);
   return source;
 }
 
@@ -1587,7 +1587,7 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
   const auto &empty = emptyLightProperties();
 
   SkyColumnSources result;
-  result.fill(sentinel);
+  result.fill(static_cast<std::int16_t>(sentinel));
   std::array<const BlockLightProperties *, 256> tops;
   tops.fill(&empty);
   std::array<bool, 256> done{};

@@ -178,7 +178,31 @@ public:
   // 检查后台传播器的 TaskQueue 是否存在过多空位可收缩，并在空闲/批间触发一次异步回缩。
   bool needsTaskQueueCompact() const noexcept;
   bool requestTaskQueueCompact(CleanupExecutionGate::Lease lease = {});
+  struct MemoryBreakdown {
+    std::size_t latestBlockChunks = 0;
+    std::size_t latestSkyChunks = 0;
+    std::size_t workerBlockChunks = 0;
+    std::size_t workerSkyChunks = 0;
+    std::size_t directChunkCount = 0;
+    std::size_t uniqueSnapshots = 0;
+    std::size_t uniqueSections = 0;
+    std::size_t uniqueBlockPages = 0;
+    std::size_t uniqueSkyPages = 0;
+    std::size_t packedBlockPageBytes = 0;
+    std::size_t packedSkyPageBytes = 0;
+    std::size_t snapshotShellBytes = 0;
+    std::size_t skyColumnSourceBytes = 0;
+    std::size_t scratchBytes = 0;
+    std::size_t mapOverheadBytes = 0;
+
+    std::size_t totalBytes() const noexcept {
+      return packedBlockPageBytes + packedSkyPageBytes + snapshotShellBytes +
+             skyColumnSourceBytes + scratchBytes + mapOverheadBytes;
+    }
+  };
+
   std::size_t scratchTaskQueueBytesForTesting() const noexcept;
+  MemoryBreakdown memoryBreakdownForTesting() const;
   // 在初始预热照明完成后重置单调性能计数器；仍保留待处理工作计数，基准测试调用方必须在空闲排空后再调用。
   void resetMeasurementStats();
   std::string workerError() const;

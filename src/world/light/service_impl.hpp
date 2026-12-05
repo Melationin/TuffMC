@@ -67,6 +67,7 @@ public:
   bool needsTaskQueueCompact() const noexcept;
   bool requestTaskQueueCompact(CleanupExecutionGate::Lease lease = {});
   std::size_t scratchTaskQueueBytesForTesting() const noexcept;
+  LightService::MemoryBreakdown memoryBreakdownForTesting() const;
   void resetMeasurementStats();
   std::string workerError() const;
   bool waitIdleForTesting();

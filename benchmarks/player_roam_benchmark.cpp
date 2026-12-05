@@ -174,6 +174,108 @@ void printSnapshot(const char *tag, int step, const World &world,
   std::fflush(stdout);
 }
 
+void printMemoryBreakdown(const char *tag, World &world,
+                          const WorldChunkManager &manager,
+                          double staticBaselineMb) {
+  if (world.lightService()) {
+    world.lightService()->flushAndWait();
+    world.drainLightPublications();
+  }
+  const JeStats je = readJeStats();
+  const ChunkMemTotals cm = measureChunkMem(world);
+  const auto lm = world.lightService()
+                      ? world.lightService()->memoryBreakdownForTesting()
+                      : LightService::MemoryBreakdown{};
+  const auto lcm = manager.lifecycleMemoryBreakdownForTest();
+
+  std::size_t protoCount = 0;
+  std::size_t worldHolderCount = 0;
+  std::size_t emptyHolderCount = 0;
+  std::size_t genStateCount = 0;
+  ProtoChunkMemoryUsage protoSum{};
+  world.chunkMap().holders().for_each([&](const auto &kv) {
+    const auto &holder = kv.second;
+    if (!holder)
+      return;
+    if (holder->genState() != nullptr)
+      ++genStateCount;
+    const HeldChunkKind kind = holder->heldKind();
+    if (kind == HeldChunkKind::Proto) {
+      ++protoCount;
+      if (auto p = holder->protoShared())
+        protoSum.add(p->memoryUsage());
+    } else if (kind == HeldChunkKind::World) {
+      ++worldHolderCount;
+    } else {
+      ++emptyHolderCount;
+    }
+  });
+  const std::size_t genStateBytes =
+      genStateCount * sizeof(ChunkHolder::GenTaskState);
+
+  const auto toMb = [](std::size_t bytes) {
+    return static_cast<double>(bytes) / 1048576.0;
+  };
+  const double worldChunkMb = toMb(cm.structBytes + cm.blockHeap + cm.biomeHeap +
+                                   cm.sectionLightBytes + cm.persistedLightBytes);
+  const double holderAndGenMb = toMb(cm.holderBytes + genStateBytes);
+  const double protoTotalMb = toMb(protoSum.total());
+  const double lightTotalMb = toMb(lm.totalBytes());
+  const double lifecycleTmplMb = toMb(lcm.totalPayloadBytes());
+  const double accountedMb = staticBaselineMb + worldChunkMb + holderAndGenMb +
+                             protoTotalMb + lightTotalMb + lifecycleTmplMb;
+  const double unaccountedMb = je.allocMb - accountedMb;
+  const auto pct = [&](double mb) {
+    return je.allocMb > 0.0 ? (100.0 * mb / je.allocMb) : 0.0;
+  };
+
+  std::printf(
+      "\n  === Memory Breakdown [%s] (je_alloc=%.1fMB, je_res=%.1fMB, RSS=%.1fMB, "
+      "je_meta=%.1fMB) ===\n"
+      "    1. WorldChunk (%zu chunks, sizeof=%zuB):         %6.1f MB (%5.1f%%)\n"
+      "       - struct=%.1fMB  blocks=%.1fMB  biomes=%.1fMB  secLight=%.1fMB  persLight=%.1fMB\n"
+      "    2. Buffer ProtoChunk (%zu protos):               %6.1f MB (%5.1f%%)\n"
+      "       - obj+sec=%.1fMB  blocks=%.1fMB  biomes=%.1fMB  hm=%.1fMB  carve=%.1fMB  "
+      "structRef=%.1fMB  ticks+pp=%.1fMB  ent/be=%.1fMB  light=%.1fMB\n"
+      "    3. ChunkHolder+GenState (%zu holders, %zu gen):  %6.1f MB (%5.1f%%)\n"
+      "       - worldHolders=%zu  protoHolders=%zu  emptyHolders=%zu  "
+      "(holder=%.1fMB, genState=%.1fMB)\n"
+      "    4. LightService (dir=%zu latB/S=%zu/%zu wrkB/S=%zu/%zu): %6.1f MB (%5.1f%%)\n"
+      "       - blkPages=%zu (%.1fMB)  skyPages=%zu (%.1fMB)  shells=%zu/%zu (%.1fMB)\n"
+      "       - skyCol=%.1fMB  scratch=%.1fMB  maps=%.1fMB\n"
+      "    5. Lifecycle LZ4 Templates (t=%zu et=%zu):       %6.1f MB (%5.1f%%)\n"
+      "       - terrainLz4=%.1fMB (raw=%.1fMB)  entityLz4=%.1fMB  active=%zu  ledger=%zu\n"
+      "    6. Static Baseline (reg+gen+world+proc):         %6.1f MB (%5.1f%%)\n"
+      "    7. Unaccounted (entities/BE/ticks/WCM/misc):     %6.1f MB (%5.1f%%)\n\n",
+      tag, je.allocMb, je.residentMb,
+      static_cast<double>(statusKb("VmRSS:")) / 1024.0, je.metaMb, cm.chunks,
+      sizeof(WorldChunk), worldChunkMb, pct(worldChunkMb), toMb(cm.structBytes),
+      toMb(cm.blockHeap), toMb(cm.biomeHeap), toMb(cm.sectionLightBytes),
+      toMb(cm.persistedLightBytes), protoCount, protoTotalMb, pct(protoTotalMb),
+      toMb(protoSum.chunkObject + protoSum.sectionsArray),
+      toMb(protoSum.paletteIndexWords + protoSum.paletteEntries),
+      toMb(protoSum.biomePaletteVectors + protoSum.biomeStrings),
+      toMb(protoSum.heightmapObjects + protoSum.heightmapData),
+      toMb(protoSum.carvingMask), toMb(protoSum.structureReferences),
+      toMb(protoSum.ticks + protoSum.postProcessing),
+      toMb(protoSum.entities + protoSum.blockEntities + protoSum.movingPistons),
+      toMb(protoSum.lightLayerBuffers), world.chunkMap().holderCount(),
+      genStateCount, holderAndGenMb, pct(holderAndGenMb), worldHolderCount,
+      protoCount, emptyHolderCount, toMb(cm.holderBytes), toMb(genStateBytes),
+      lm.directChunkCount, lm.latestBlockChunks, lm.latestSkyChunks,
+      lm.workerBlockChunks, lm.workerSkyChunks, lightTotalMb, pct(lightTotalMb),
+      lm.uniqueBlockPages, toMb(lm.packedBlockPageBytes), lm.uniqueSkyPages,
+      toMb(lm.packedSkyPageBytes), lm.uniqueSnapshots, lm.uniqueSections,
+      toMb(lm.snapshotShellBytes), toMb(lm.skyColumnSourceBytes),
+      toMb(lm.scratchBytes), toMb(lm.mapOverheadBytes), lcm.templateCount,
+      lcm.entityTemplateCount, lifecycleTmplMb, pct(lifecycleTmplMb),
+      toMb(lcm.templateCompressedBytes), toMb(lcm.templateOriginalBytes),
+      toMb(lcm.entityTemplateCompressedBytes), lcm.activeEntryCount,
+      lcm.workerLedgerCount, staticBaselineMb, pct(staticBaselineMb),
+      unaccountedMb, pct(unaccountedMb));
+  std::fflush(stdout);
+}
+
 void waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
                                const std::vector<ChunkTicketPos> &players,
                                int vd, int maxWaitMs = 120000) {
@@ -238,6 +340,9 @@ int main(int argc, char **argv) {
     int sampleEvery = 20;
     std::string compression = "deflate";
     bool keepDir = false;
+    bool pregen = false;
+    bool noWorldgenRoam = false;
+    bool reuseDir = false;
 
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg(argv[i]);
@@ -261,19 +366,31 @@ int main(int argc, char **argv) {
         compression = argv[++i];
       else if (arg == "--keep-dir")
         keepDir = true;
+      else if (arg == "--pregen")
+        pregen = true;
+      else if (arg == "--no-worldgen-roam")
+        noWorldgenRoam = true;
+      else if (arg == "--reuse-dir")
+        reuseDir = true;
     }
 
     if (!region::configureCompression(compression))
       throw std::runtime_error("unsupported --compression: " + compression);
 
     std::error_code ec;
-    std::filesystem::remove_all(workDir, ec);
-    std::filesystem::create_directories(workDir / "region");
+    if (!reuseDir) {
+      std::filesystem::remove_all(workDir, ec);
+      std::filesystem::create_directories(workDir / "region");
+    } else {
+      std::filesystem::create_directories(workDir / "region");
+    }
 
     std::printf("=== %d-Player Roam Memory Benchmark (200x200 arena, VD=%d, "
-                "sweep=%d, stride=%d, threads=%d, comp=%s) ===\n",
+                "sweep=%d, stride=%d, threads=%d, comp=%s, pregen=%d, "
+                "roam_worldgen=%d) ===\n",
                 playerCount, viewDistance, sweepSteps, stepStride, genThreads,
-                compression.c_str());
+                compression.c_str(), pregen ? 1 : 0,
+                noWorldgenRoam ? 0 : 1);
     std::fflush(stdout);
 
     auto registries = std::make_unique<WorldgenRegistries>(
@@ -287,6 +404,98 @@ int main(int argc, char **argv) {
             MultiNoiseBiomeSource::createOverworld()),
         overworldDimensionType().minY, overworldDimensionType().height);
 
+    const int xMin = -(sweepSteps / 2);
+    const int xMax = sweepSteps / 2;
+    const int zMin = -90;
+    const int zMax = 90;
+    const int numMovesPerLeg = std::max(1, sweepSteps / stepStride);
+
+    if (pregen && !reuseDir) {
+      const auto tPre0 = Clock::now();
+      auto preWorld = std::make_unique<World>(overworldDimensionType());
+      preWorld->setSeed(849201745213LL);
+      LightWorkerOptions preLight;
+      preLight.deferUntilNeighborsReady = true;
+      preLight.batchWindowMs = 0;
+      preWorld->enableLighting(preLight);
+      auto preMgr = std::make_unique<WorldChunkManager>(
+          *preWorld, workDir / "region", viewDistance, viewDistance,
+          EntityChunkDataProbe{}, std::shared_ptr<RawEntityStore>{}, generator);
+      preMgr->setGenerationThreads(genThreads);
+      preMgr->setAsyncWorldGenLight(true);
+      preMgr->setSaveOnlyOnUnload(true);
+
+      std::vector<ChunkTicketPos> prePlayers;
+      std::vector<int> preDirs;
+      for (int i = 0; i < playerCount; ++i) {
+        const int laneZ =
+            playerCount == 1
+                ? 0
+                : zMin + (i * (zMax - zMin)) / (playerCount - 1);
+        const bool forward = (i % 2 == 0);
+        prePlayers.push_back(ChunkTicketPos{forward ? xMin : xMax, laneZ});
+        preDirs.push_back(forward ? +1 : -1);
+      }
+      std::size_t pregenInstalled = 0;
+      preMgr->managedChunkInstalled = [&](const ChunkTicketPos &) {
+        ++pregenInstalled;
+      };
+      for (std::size_t i = 0; i < prePlayers.size(); ++i)
+        (void)preMgr->addPlayer(static_cast<PlayerTicketId>(i + 1),
+                                prePlayers[i]);
+      waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers, viewDistance,
+                                120000);
+      for (int m = 1; m <= numMovesPerLeg; ++m) {
+        for (std::size_t i = 0; i < prePlayers.size(); ++i) {
+          prePlayers[i].x =
+              std::clamp(prePlayers[i].x + preDirs[i] * stepStride, xMin, xMax);
+          (void)preMgr->movePlayer(static_cast<PlayerTicketId>(i + 1),
+                                   prePlayers[i]);
+        }
+        waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers, viewDistance,
+                                  60000);
+        for (int t = 0; t < 2; ++t)
+          preMgr->serverTick(true, true);
+        if ((m % 5) == 0 && preWorld->lightService()) {
+          preWorld->lightService()->flushAndWait();
+          preWorld->drainLightPublications();
+        }
+      }
+      if (preWorld->lightService()) {
+        preWorld->lightService()->flushAndWait();
+        preWorld->drainLightPublications();
+      }
+      for (int t = 0; t < 5; ++t)
+        preMgr->serverTick(true, true);
+      for (std::size_t i = 0; i < prePlayers.size(); ++i)
+        (void)preMgr->removePlayer(static_cast<PlayerTicketId>(i + 1));
+      const auto preDeadline = Clock::now() + std::chrono::seconds(60);
+      while (Clock::now() < preDeadline) {
+        preMgr->serverTick(true, true);
+        if (preWorld->chunkMap().worldIndex().empty() &&
+            preMgr->lifecycleCoordinateCountForTest() == 0)
+          break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const auto preClose = preMgr->close();
+      preMgr.reset();
+      preWorld->disableLighting();
+      preWorld.reset();
+      purgeJemalloc();
+      std::printf(
+          "  [PREGEN] generated=%zu chunks in %.2fs (close_ok=%d unsaved=%zu)\n",
+          pregenInstalled,
+          std::chrono::duration<double>(Clock::now() - tPre0).count(),
+          preClose.complete ? 1 : 0, preClose.unsavedChunks.size());
+      std::fflush(stdout);
+    }
+
+    if (noWorldgenRoam) {
+      generator.reset();
+      registries.reset();
+      purgeJemalloc();
+    }
+
     auto worldPtr = std::make_unique<World>(overworldDimensionType());
     World &world = *worldPtr;
     world.setSeed(849201745213LL);
@@ -297,9 +506,12 @@ int main(int argc, char **argv) {
 
     auto manager = std::make_unique<WorldChunkManager>(
         world, workDir / "region", viewDistance, viewDistance,
-        EntityChunkDataProbe{}, std::shared_ptr<RawEntityStore>{}, generator);
-    manager->setGenerationThreads(genThreads);
-    manager->setAsyncWorldGenLight(true);
+        EntityChunkDataProbe{}, std::shared_ptr<RawEntityStore>{},
+        noWorldgenRoam ? std::shared_ptr<ChunkGenerator>{} : generator);
+    if (!noWorldgenRoam) {
+      manager->setGenerationThreads(genThreads);
+      manager->setAsyncWorldGenLight(true);
+    }
     manager->setSaveOnlyOnUnload(true);
 
     std::size_t totalInstalled = 0;
@@ -311,10 +523,6 @@ int main(int argc, char **argv) {
       ++totalEvicted;
     };
 
-    const int xMin = -(sweepSteps / 2);
-    const int xMax = sweepSteps / 2;
-    const int zMin = -90;
-    const int zMax = 90;
     std::vector<ChunkTicketPos> players;
     std::vector<int> dirs;
     players.reserve(static_cast<std::size_t>(playerCount));
@@ -329,6 +537,8 @@ int main(int argc, char **argv) {
       dirs.push_back(forward ? +1 : -1);
     }
 
+    purgeJemalloc();
+    const double staticBaselineMb = readJeStats().allocMb;
     printSnapshot("0_empty", 0, world, *manager, totalInstalled, totalEvicted);
 
     for (std::size_t i = 0; i < players.size(); ++i)
@@ -343,8 +553,8 @@ int main(int argc, char **argv) {
                 std::chrono::duration<double>(tSpawnReady - t0).count(),
                 spawnTickSec, spawnLightSec);
     printSnapshot("1_spawned", 0, world, *manager, totalInstalled, totalEvicted);
+    printMemoryBreakdown("1_spawned", world, *manager, staticBaselineMb);
 
-    const int numMovesPerLeg = std::max(1, sweepSteps / stepStride);
     auto runLeg = [&](const char *legName, bool reverseDirs) {
       double waitSec = 0.0, moveTickSec = 0.0, settleTickSec = 0.0,
              settleLightSec = 0.0;
@@ -393,6 +603,7 @@ int main(int argc, char **argv) {
     runLeg("3_leg2_back", true);
     // Leg 3: sweep forward again -> verify steady-state flat memory
     runLeg("4_leg3_fwd", true);
+    printMemoryBreakdown("4_leg3_fwd_settle", world, *manager, staticBaselineMb);
 
     // Phase 5: Remove all players and verify full memory release!
     const auto tUnload0 = Clock::now();
@@ -496,7 +707,7 @@ int main(int argc, char **argv) {
     purgeJemalloc();
     printStage("11_after_reg_del");
 
-    if (!keepDir)
+    if (!keepDir && !reuseDir)
       std::filesystem::remove_all(workDir, ec);
     return 0;
   } catch (const std::exception &ex) {

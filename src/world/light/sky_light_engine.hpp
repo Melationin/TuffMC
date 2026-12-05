@@ -16,7 +16,7 @@
 namespace tuff::light_internal {
 
 // 单区块 16x16=256 列的最低直射天空光起始 Y 高度表（对应原版 `ChunkSkyLightSources`）。
-using SkyColumnSources = std::array<int, 256>;
+using SkyColumnSources = std::array<std::int16_t, 256>;
 
 // 天空光传播器跨批次复用的工作缓冲池。
 // 存在原因：保留队列、稀疏工作段容器与存储资格集合的已分配内存，减少每批重构开销。
