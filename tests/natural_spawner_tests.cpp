@@ -85,10 +85,8 @@ void setBiomeAllSections(World &world, int chunkX, int chunkZ,
                          const char *biomeId) {
   for (int sectionY = world.minY() >> 4; sectionY <= (world.maxY() - 1) >> 4;
        ++sectionY) {
-    auto biomes = std::make_shared<SectionBiomes>();
-    biomes->palette = {std::string(biomeId)};
-    biomes->indices.fill(0);
-    world.setSectionBiomes(chunkX, sectionY, chunkZ, std::move(biomes));
+    world.setSectionBiomes(chunkX, sectionY, chunkZ,
+                           makeUniformSectionBiomes(biomeId));
   }
 }
 

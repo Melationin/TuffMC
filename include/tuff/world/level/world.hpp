@@ -7,9 +7,7 @@
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/level_effects.hpp"
-#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player_spatial_grid.hpp"
-#include "tuff/world/light/chunk_input.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/level/weather.hpp"
@@ -24,10 +22,15 @@ namespace tuff {
 struct BlockEntityTickManager;
 struct DamageSource;
 struct DataPackState;
+struct EntitySectionBucket;
+enum class EntitySectionFlag : std::uint8_t;
+class EntitySectionManager;
+class EntitySectionStorage;
 struct ExplosionWorkspace;
 class GameEventDispatcher;
 enum class GameEventId : std::uint8_t;
 struct GameEventContext;
+struct LightChunkInput;
 class LootTableRegistry;
 struct NeighborUpdater;
 class PeriodicCleanupManager;
@@ -640,12 +643,8 @@ public:
     };
     return visitEntitiesOfTypes(box, typeIds, &visitor, &Dispatch::call);
   }
-  const EntitySectionBucket *findEntitySectionBucket(std::uint64_t key) const {
-    return entityManager_ ? entityManager_->storage().getSection(key) : nullptr;
-  }
-  const EntitySectionStorage &entitySectionStorage() const noexcept {
-    return entityManager_->storage();
-  }
+  const EntitySectionBucket *findEntitySectionBucket(std::uint64_t key) const;
+  const EntitySectionStorage &entitySectionStorage() const noexcept;
   // 查询区块范围 `[minX,maxX] x [minZ,maxZ]` 全高度内的实体并按实体 ID（生成顺序）排序。
   // 使 `ChunkMap` 追踪器只需扫描玩家可见范围内的区块，而不必遍历整个世界的实体列表。
   std::vector<Entity *> entitiesInSectionRange(int minX, int maxX, int minZ,

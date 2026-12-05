@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"

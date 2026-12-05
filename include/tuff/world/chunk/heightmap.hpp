@@ -15,6 +15,7 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/bit_storage.hpp"
+#include "tuff/world/chunk/world_height_config.hpp"
 
 namespace tuff {
 
@@ -164,12 +165,11 @@ using EndHeightmap = FixedHeightmap<0, 256>;
 
 // 对应 `Heightmap.java` 的终态高度图 `BitStorage`：将 16x16=256 列高度按每列
 // `ceil(log2(height + 1))` 位打包到 64 位字的小端位域中（每个字独立存放整数个高度，不跨字）。
-// 常规维度（height <= 511，bits <= 9）全部内联于 `inlineData_`（零堆分配、零 `idiv`），
-// 仅超高自定义维度（height >= 512）回退到 `overflowData_`。
+// 按编译期 `kMaxWorldHeight`（默认 384，bits <= 9）全内联于 `inlineData_`，彻底移除堆 `overflowData_` vector。
 class Heightmap {
 public:
   static constexpr std::size_t kInlineWordCapacity =
-      FixedBitStorage<9, 256>::kWordCount;
+      FixedBitStorage<kMaxHeightmapBits, 256>::kWordCount;
 
   Heightmap() noexcept = default;
   Heightmap(HeightmapType type, int minY, int height);
@@ -185,11 +185,9 @@ public:
   }
   int height(int x, int z) const noexcept { return highestTaken(x, z); }
   std::span<const std::uint64_t> rawData() const noexcept {
-    return {wordsPtr(), wordCount_};
+    return {inlineData_.data(), wordCount_};
   }
-  std::size_t heapBytes() const noexcept {
-    return overflowData_.capacity() * sizeof(std::uint64_t);
-  }
+  std::size_t heapBytes() const noexcept { return 0; }
 
   // 对应 `Heightmap.update`：`localY` 为世界绝对 Y 坐标，`getBlock` 用于移除最高方块时向下回扫当前列。
   bool update(int localX, int localY, int localZ, const BlockState &state,
@@ -206,13 +204,6 @@ public:
 private:
   friend class ChunkHeightmaps;
   friend class worldgen::ProtoChunk;
-
-  const std::uint64_t *wordsPtr() const noexcept {
-    return overflowData_.empty() ? inlineData_.data() : overflowData_.data();
-  }
-  std::uint64_t *wordsPtrMut() noexcept {
-    return overflowData_.empty() ? inlineData_.data() : overflowData_.data();
-  }
 
   int get(int valueIndex) const noexcept {
     if (bits_ == 9) [[likely]]
@@ -243,29 +234,33 @@ private:
     case 8:
       return FixedBitStorage<8, 256>::getFromWords(inlineData_.data(),
                                                    valueIndex);
+    case 10:
+      return FixedBitStorage<10, 256>::getFromWords(inlineData_.data(),
+                                                    valueIndex);
+    case 11:
+      return FixedBitStorage<11, 256>::getFromWords(inlineData_.data(),
+                                                    valueIndex);
     default:
       break;
     }
-    const std::uint64_t *words = wordsPtr();
     const int cell = valueIndex / valuesPerLong_;
     const int bit = (valueIndex % valuesPerLong_) * bits_;
-    return static_cast<int>((words[static_cast<std::size_t>(cell)] >> bit) &
-                            mask_);
+    return static_cast<int>(
+        (inlineData_[static_cast<std::size_t>(cell)] >> bit) & mask_);
   }
   void set(int index, int value);
   void setHeight(int x, int z, int height);
   void reset();
   static constexpr int index(int x, int z) noexcept { return x + z * 16; }
 
-  HeightmapType type_ = HeightmapType::WorldSurface;
-  int minY_ = 0;
-  int height_ = 0;
-  int bits_ = 0;
-  int valuesPerLong_ = 64;
+  std::int16_t minY_ = 0;
+  std::uint16_t height_ = 0;
   std::uint16_t wordCount_ = 0;
-  std::uint64_t mask_ = 0;
+  std::uint8_t bits_ = 0;
+  std::uint8_t valuesPerLong_ = 64;
+  std::uint32_t mask_ = 0;
+  HeightmapType type_ = HeightmapType::WorldSurface;
   std::array<std::uint64_t, kInlineWordCapacity> inlineData_{};
-  std::vector<std::uint64_t> overflowData_;
 };
 
 // `LevelChunk` 持有的四张 `ChunkStatus.FINAL_HEIGHTMAPS`（按枚举顺序存储），

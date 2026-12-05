@@ -233,7 +233,7 @@ struct PrecomputedChunkLight {
   std::array<int, 256> skySources{};
   bool hasSkySources = false;
   // Bit i (0..blockSectionCount-1) = blockSection i has nonEmpty > 0
-  std::uint32_t nonEmptySectionMask = 0;
+  std::uint64_t nonEmptySectionMask = 0;
 };
 
 // 主线程向 `LightService::submitChunk` 提交区块加载/重载时使用的输入载荷。

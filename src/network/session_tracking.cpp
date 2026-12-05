@@ -1,4 +1,5 @@
 #include "network/session_internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/network/protocol_sync.hpp"
 
 namespace tuff::net {

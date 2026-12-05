@@ -82,26 +82,40 @@ makeSectionStorageForBits(std::uint8_t bits) {
 // BiomePaletteContainer（Section::biomeData 的非拥有视图）
 // ---------------------------------------------------------------------------
 BiomePaletteContainer::BiomePaletteContainer(
-    std::shared_ptr<SectionBiomes> &storage, std::string defaultBiome)
+    std::shared_ptr<SectionBiomes> &storage, BiomeId defaultBiome) noexcept
     : storage_(storage),
-      defaultBiome_(defaultBiome.empty() ? std::string("minecraft:plains")
-                                         : std::move(defaultBiome)) {}
+      defaultBiome_(defaultBiome == kInvalidBiomeId ? kDefaultBiomeId
+                                                    : defaultBiome) {}
 
-SectionBiomes &BiomePaletteContainer::ensure() {
+BiomePaletteContainer::BiomePaletteContainer(
+    std::shared_ptr<SectionBiomes> &storage, std::string_view defaultBiome)
+    : storage_(storage),
+      defaultBiome_(defaultBiome.empty() ? kDefaultBiomeId
+                                         : internBiomeId(defaultBiome)) {}
+
+SectionBiomes &BiomePaletteContainer::ensureMutable() {
   if (!storage_) {
     storage_ = std::make_shared<SectionBiomes>();
+    storage_->palette.push_back(defaultBiome_);
+    storage_->indices.fill(0);
+  } else if (storage_->isSharedUniform || storage_.use_count() > 1) {
+    auto copy = std::make_shared<SectionBiomes>(*storage_);
+    copy->isSharedUniform = false;
+    storage_ = std::move(copy);
+  }
+  if (storage_->palette.empty()) {
     storage_->palette.push_back(defaultBiome_);
     storage_->indices.fill(0);
   }
   return *storage_;
 }
 
-const SectionBiomes *BiomePaletteContainer::peek() const {
+const SectionBiomes *BiomePaletteContainer::peek() const noexcept {
   return storage_.get();
 }
 
-std::uint8_t BiomePaletteContainer::intern(std::string_view biomeId) {
-  SectionBiomes &data = ensure();
+std::uint8_t BiomePaletteContainer::internLocal(BiomeId biomeId) {
+  SectionBiomes &data = ensureMutable();
   for (std::size_t i = 0; i < data.palette.size(); ++i) {
     if (data.palette[i] == biomeId)
       return static_cast<std::uint8_t>(i);
@@ -114,12 +128,12 @@ std::uint8_t BiomePaletteContainer::intern(std::string_view biomeId) {
         used[idx] = true;
     }
     std::array<std::uint8_t, kCellCount> remap{};
-    std::vector<std::string> compacted;
+    std::vector<BiomeId> compacted;
     compacted.reserve(data.palette.size());
     for (std::size_t i = 0; i < data.palette.size(); ++i) {
       if (used[i]) {
         remap[i] = static_cast<std::uint8_t>(compacted.size());
-        compacted.push_back(std::move(data.palette[i]));
+        compacted.push_back(data.palette[i]);
       }
     }
     for (std::uint8_t &idx : data.indices)
@@ -131,47 +145,72 @@ std::uint8_t BiomePaletteContainer::intern(std::string_view biomeId) {
     }
   }
   const std::uint8_t id = static_cast<std::uint8_t>(data.palette.size());
-  data.palette.emplace_back(biomeId);
+  data.palette.push_back(biomeId);
   return id;
 }
 
-const std::string &BiomePaletteContainer::get(int qx, int qy, int qz) const {
+BiomeId BiomePaletteContainer::getId(int qx, int qy, int qz) const noexcept {
   const SectionBiomes *data = peek();
   if (!data || data->palette.empty())
     return defaultBiome_;
-  const std::uint8_t pIdx = data->indices[index(qx, qy, qz)];
-  return data->palette[pIdx < data->palette.size() ? pIdx : 0];
+  return data->biomeIdAt(index(qx, qy, qz), defaultBiome_);
+}
+
+std::string_view BiomePaletteContainer::get(int qx, int qy,
+                                            int qz) const noexcept {
+  return biomeName(getId(qx, qy, qz));
+}
+
+void BiomePaletteContainer::set(int qx, int qy, int qz, BiomeId biomeId) {
+  if (biomeId == kInvalidBiomeId)
+    biomeId = defaultBiome_;
+  const SectionBiomes *existing = peek();
+  const std::size_t cell = index(qx, qy, qz);
+  if (!existing) {
+    if (biomeId == defaultBiome_)
+      return;
+  } else if (existing->biomeIdAt(cell, defaultBiome_) == biomeId) {
+    return;
+  }
+  SectionBiomes &data = ensureMutable();
+  data.indices[cell] = internLocal(biomeId);
 }
 
 void BiomePaletteContainer::set(int qx, int qy, int qz,
                                 std::string_view biomeId) {
-  SectionBiomes &data = ensure();
-  const std::size_t cell = index(qx, qy, qz);
-  const std::uint8_t prev = data.indices[cell];
-  if (prev < data.palette.size() && data.palette[prev] == biomeId)
+  set(qx, qy, qz, internBiomeId(biomeId));
+}
+
+void BiomePaletteContainer::fill(BiomeId biomeId) {
+  if (biomeId == kInvalidBiomeId)
+    biomeId = kDefaultBiomeId;
+  if (biomeId == defaultBiome_) {
+    storage_.reset();
     return;
-  data.indices[cell] = intern(biomeId);
+  }
+  storage_ = makeUniformSectionBiomes(biomeId);
 }
 
 void BiomePaletteContainer::fill(std::string_view biomeId) {
-  storage_ = std::make_shared<SectionBiomes>();
-  storage_->palette.emplace_back(
-      biomeId.empty() ? std::string_view{"minecraft:plains"} : biomeId);
-  storage_->indices.fill(0);
+  fill(biomeId.empty() ? kDefaultBiomeId : internBiomeId(biomeId));
 }
 
-bool BiomePaletteContainer::isUniform() const {
+bool BiomePaletteContainer::isUniform() const noexcept {
   const SectionBiomes *data = peek();
-  return !data || data->palette.size() <= 1;
+  return !data || data->palette.size() <= 1u;
 }
 
-const std::vector<std::string> &BiomePaletteContainer::palette() {
-  return ensure().palette;
+const std::vector<BiomeId> &BiomePaletteContainer::palette() {
+  if (!storage_)
+    storage_ = makeUniformSectionBiomes(defaultBiome_);
+  return storage_->palette;
 }
 
 const std::array<std::uint8_t, BiomePaletteContainer::kCellCount> &
 BiomePaletteContainer::indices() {
-  return ensure().indices;
+  if (!storage_)
+    storage_ = makeUniformSectionBiomes(defaultBiome_);
+  return storage_->indices;
 }
 
 void BiomePaletteContainer::pack(std::vector<std::string> &outPalette,
@@ -181,7 +220,7 @@ void BiomePaletteContainer::pack(std::vector<std::string> &outPalette,
   outData.clear();
   const SectionBiomes *data = peek();
   if (!data || data->palette.empty()) {
-    outPalette.push_back(defaultBiome_);
+    outPalette.emplace_back(biomeName(defaultBiome_));
     outBits = 0;
     return;
   }
@@ -193,8 +232,9 @@ void BiomePaletteContainer::pack(std::vector<std::string> &outPalette,
     const std::uint8_t raw = data->indices[i];
     if (remap[raw] < 0) {
       remap[raw] = static_cast<std::int16_t>(outPalette.size());
-      outPalette.push_back(
-          raw < data->palette.size() ? data->palette[raw] : defaultBiome_);
+      const BiomeId bid =
+          raw < data->palette.size() ? data->palette[raw] : defaultBiome_;
+      outPalette.emplace_back(biomeName(bid));
     }
     remappedCells[i] = static_cast<std::uint8_t>(remap[raw]);
   }
@@ -228,8 +268,7 @@ bool BiomePaletteContainer::unpack(std::span<const std::string> palette,
       error = "single biome palette has unexpected data";
       return false;
     }
-    ensure().palette.assign(palette.begin(), palette.end());
-    storage_->indices.fill(0);
+    fill(palette.front());
     return true;
   }
   const std::size_t perLong = 64u / bits;
@@ -251,8 +290,12 @@ bool BiomePaletteContainer::unpack(std::span<const std::string> palette,
     }
     parsed[i] = static_cast<std::uint8_t>(val);
   }
-  ensure().palette.assign(palette.begin(), palette.end());
-  storage_->indices = parsed;
+  auto next = std::make_shared<SectionBiomes>();
+  next->palette.reserve(palette.size());
+  for (const std::string &name : palette)
+    next->palette.push_back(internBiomeId(name));
+  next->indices = parsed;
+  storage_ = std::move(next);
   return true;
 }
 
@@ -496,13 +539,14 @@ BiomePaletteContainer BaseChunk::biomes(int sectionIndex,
                                        std::string_view defaultBiome) {
   const int index =
       sectionIndex >= 0 && sectionIndex < sectionCount() ? sectionIndex : 0;
+  const BiomeId defId =
+      defaultBiome.empty() ? defaultBiome_ : internBiomeId(defaultBiome);
   return BiomePaletteContainer(
-      biomeSections[static_cast<std::size_t>(index)],
-      defaultBiome.empty() ? defaultBiome_ : std::string(defaultBiome));
+      biomeSections[static_cast<std::size_t>(index)], defId);
 }
 
-std::string_view BaseChunk::getNoiseBiome(int quartX, int quartY,
-                                          int quartZ) const {
+BiomeId BaseChunk::getNoiseBiomeId(int quartX, int quartY,
+                                   int quartZ) const noexcept {
   const int minQuartY = minY_ >> 2;
   const int maxQuartY = (maxY() >> 2) - 1;
   const int clampedY = std::clamp(quartY, minQuartY, maxQuartY);
@@ -512,10 +556,14 @@ std::string_view BaseChunk::getNoiseBiome(int quartX, int quartY,
   const auto &storage = biomeSections[static_cast<std::size_t>(secIdx)];
   if (!storage || storage->palette.empty())
     return defaultBiome_;
-  const std::uint8_t pIdx =
-      storage->indices[BiomePaletteContainer::index(quartX & 3, clampedY & 3,
-                                                    quartZ & 3)];
-  return storage->palette[pIdx < storage->palette.size() ? pIdx : 0];
+  return storage->biomeIdAt(
+      BiomePaletteContainer::index(quartX & 3, clampedY & 3, quartZ & 3),
+      defaultBiome_);
+}
+
+std::string_view BaseChunk::getNoiseBiome(int quartX, int quartY,
+                                          int quartZ) const {
+  return biomeName(getNoiseBiomeId(quartX, quartY, quartZ));
 }
 
 BlockState BaseChunk::voidAirStateSlow() noexcept {

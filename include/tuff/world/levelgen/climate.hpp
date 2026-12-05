@@ -232,6 +232,9 @@ public:
   bool empty() const noexcept { return entries_.empty(); }
   std::size_t size() const noexcept { return entries_.size(); }
 
+  std::size_t findValueIndex(const ClimateTargetPoint &target) const {
+    return tree_.search(target);
+  }
   const T &findValue(const ClimateTargetPoint &target) const {
     return values_[tree_.search(target)];
   }

@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/item/item.hpp"
@@ -1561,5 +1562,20 @@ void Entity::tickLeash(World &world) {
     friction = 0.8f;
   }
   leashData_->angularMomentum *= static_cast<double>(friction);
+}
+
+void Entity::syncSectionPushable() noexcept {
+  if (levelCallback_ != nullptr)
+    levelCallback_->syncEntityPushState(*this);
+}
+
+void Entity::syncSectionPushState() noexcept {
+  if (levelCallback_ != nullptr)
+    levelCallback_->syncEntityPushState(*this);
+}
+
+void Entity::syncSectionHardCollider() noexcept {
+  if (levelCallback_ != nullptr)
+    levelCallback_->syncEntityHardCollider(*this);
 }
 } // namespace tuff

@@ -279,10 +279,8 @@ void testLocateAndPlaceCommands(const std::filesystem::path &worldgenDir) {
             "/locate poi missing returns not_found");
 
     // Standalone biome fallback
-    auto biomes = std::make_shared<SectionBiomes>();
-    biomes->palette.push_back("minecraft:desert");
-    biomes->indices.fill(0);
-    world.setSectionBiomes(1, 4, 2, biomes);
+    world.setSectionBiomes(1, 4, 2,
+                           makeUniformSectionBiomes("minecraft:desert"));
     require(runCmd(dispatcher, src, ctx, "locate biome minecraft:desert") > 0 &&
                 hasMsg(src, "commands.locate.biome.success"),
             "/locate biome finds biome in loaded chunk section");

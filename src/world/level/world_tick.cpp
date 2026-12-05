@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 
 #include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
@@ -424,15 +425,14 @@ std::string_view World::getNoiseBiome(int quartX, int quartY, int quartZ) const 
     return "minecraft:plains";
   const auto &biomes = chunk->biomeSections[static_cast<std::size_t>(secIdx)];
   if (!biomes || biomes->palette.empty())
-    return "minecraft:plains";
+    return chunk->defaultBiome();
   const int lqx = quartX & 3;
   const int lqy = clampedY & 3;
   const int lqz = quartZ & 3;
-  const std::uint8_t idx =
-      biomes->indices[static_cast<std::size_t>((lqy * 4 + lqz) * 4 + lqx)];
-  if (idx >= biomes->palette.size())
-    return "minecraft:plains";
-  return biomes->palette[idx];
+  const BiomeId bid = biomes->biomeIdAt(
+      static_cast<std::size_t>((lqy * 4 + lqz) * 4 + lqx),
+      chunk->defaultBiomeId());
+  return biomeName(bid);
 }
 
 std::string_view World::getBiome(Pos pos) const {

@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_event.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -27,6 +28,13 @@ std::array<std::int32_t, 4> generateEntityUuid() {
           static_cast<std::int32_t>(low)};
 }
 int World::allocateEntityId() { return nextEntityId++; }
+const EntitySectionBucket *
+World::findEntitySectionBucket(std::uint64_t key) const {
+  return entityManager_ ? entityManager_->storage().getSection(key) : nullptr;
+}
+const EntitySectionStorage &World::entitySectionStorage() const noexcept {
+  return entityManager_->storage();
+}
 bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {
   return entityManager_->hasUuid(uuid);

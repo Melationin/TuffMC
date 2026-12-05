@@ -1,4 +1,5 @@
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
@@ -304,12 +305,17 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     World::Section &section = chunk.sections[sectionIndex];
     if (loadedSection.biomes && !loadedSection.biomes->palette.empty()) {
       const auto &srcBiomes = *loadedSection.biomes;
-      const bool uniformPlains =
-          srcBiomes.palette.size() == 1 &&
-          srcBiomes.palette.front() == "minecraft:plains";
-      if (!uniformPlains) {
+      if (srcBiomes.palette.size() == 1) {
+        const BiomeId bid = internBiomeId(srcBiomes.palette.front());
+        if (bid != chunk.defaultBiomeId()) {
+          chunk.biomeSections[static_cast<std::size_t>(sectionIndex)] =
+              makeUniformSectionBiomes(bid);
+        }
+      } else {
         auto dstBiomes = std::make_shared<SectionBiomes>();
-        dstBiomes->palette = srcBiomes.palette;
+        dstBiomes->palette.reserve(srcBiomes.palette.size());
+        for (const std::string &name : srcBiomes.palette)
+          dstBiomes->palette.push_back(internBiomeId(name));
         for (std::size_t i = 0; i < 64; ++i) {
           const std::size_t cellVal = srcBiomes.cell(i);
           dstBiomes->indices[i] = static_cast<std::uint8_t>(

@@ -129,10 +129,7 @@ void buildFloor(World &world, int minCx, int maxCx, int minCz, int maxCz,
 
 void setChunkBiome(World &world, int cx, int cz, const char *biomeId) {
   for (int sy = world.minY() >> 4; sy <= (world.maxY() - 1) >> 4; ++sy) {
-    auto biomes = std::make_shared<SectionBiomes>();
-    biomes->palette = {std::string(biomeId)};
-    biomes->indices.fill(0);
-    world.setSectionBiomes(cx, sy, cz, std::move(biomes));
+    world.setSectionBiomes(cx, sy, cz, makeUniformSectionBiomes(biomeId));
   }
 }
 

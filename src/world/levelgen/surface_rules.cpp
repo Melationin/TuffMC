@@ -217,17 +217,17 @@ public:
     ringMinQy_ = minQuartY_ - 1;
     ringQuartsY_ = totalQuartsY_ + 2;
 
-    if (registries.biomeCount() == 0 || totalQuartsY_ <= 0)
+    const std::size_t regBiomeCount = registries.biomeCount();
+    if (regBiomeCount == 0 || totalQuartsY_ <= 0)
       return false;
 
-    const std::uint16_t defaultBiomeId =
-        registries.findBiomeId(chunk.defaultBiome());
-    if (defaultBiomeId == WorldgenRegistries::kInvalidBiomeId)
+    const BiomeId defaultBiomeId = chunk.defaultBiomeId();
+    if (defaultBiomeId == WorldgenRegistries::kInvalidBiomeId ||
+        defaultBiomeId >= regBiomeCount)
       return false;
 
     interior_.resize(static_cast<std::size_t>(totalQuartsY_) * 16u);
     const int secCount = chunk.sectionCount();
-    std::array<std::uint16_t, 64> palIds{};
     for (int s = 0; s < secCount; ++s) {
       const SectionBiomes *sb =
           chunk.biomeSections[static_cast<std::size_t>(s)].get();
@@ -235,21 +235,21 @@ public:
       if (!sb || sb->palette.empty()) {
         std::fill_n(interior_.data() + base, 64u, defaultBiomeId);
       } else if (sb->palette.size() == 1) {
-        const std::uint16_t bid = registries.findBiomeId(sb->palette[0]);
-        if (bid == WorldgenRegistries::kInvalidBiomeId)
+        const BiomeId bid = sb->palette[0];
+        if (bid == WorldgenRegistries::kInvalidBiomeId || bid >= regBiomeCount)
           return false;
         std::fill_n(interior_.data() + base, 64u, bid);
       } else {
         const std::size_t palSz = sb->palette.size();
         for (std::size_t p = 0; p < palSz; ++p) {
-          const std::uint16_t bid = registries.findBiomeId(sb->palette[p]);
-          if (bid == WorldgenRegistries::kInvalidBiomeId)
+          if (sb->palette[p] == WorldgenRegistries::kInvalidBiomeId ||
+              sb->palette[p] >= regBiomeCount)
             return false;
-          palIds[p] = bid;
         }
         for (std::size_t cell = 0; cell < 64u; ++cell) {
           const std::uint8_t idx = sb->indices[cell];
-          interior_[base + cell] = idx < palSz ? palIds[idx] : palIds[0];
+          interior_[base + cell] =
+              idx < palSz ? sb->palette[idx] : sb->palette[0];
         }
       }
     }

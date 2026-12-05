@@ -779,19 +779,10 @@ protected:
   std::vector<Movement> finalMovementsThisTick_;
   StepBasedInsideBlockEffectApplier insideEffectCollector_;
   std::optional<BlockState> inBlockState_;
-  // 以下内联同步方法用于原位更新 `EntitySectionBucket` 中的 SOA 缓存与全局计数：
-  void syncSectionPushable() noexcept {
-    if (levelCallback_ != nullptr)
-      levelCallback_->syncEntityPushState(*this);
-  }
-  void syncSectionPushState() noexcept {
-    if (levelCallback_ != nullptr)
-      levelCallback_->syncEntityPushState(*this);
-  }
-  void syncSectionHardCollider() noexcept {
-    if (levelCallback_ != nullptr)
-      levelCallback_->syncEntityHardCollider(*this);
-  }
+  // 以下同步方法用于原位更新 `EntitySectionBucket` 中的 SOA 缓存与全局计数：
+  void syncSectionPushable() noexcept;
+  void syncSectionPushState() noexcept;
+  void syncSectionHardCollider() noexcept;
 
 private:
   friend struct EntitySectionBucket;

@@ -234,9 +234,9 @@ std::optional<std::uint32_t> findBiomeIndex(std::string_view name) noexcept {
         phmap::flat_hash_map<std::string_view, std::uint32_t, AnkerlStringHash,
                              std::equal_to<>>
             m;
-        m.reserve(std::size(kVanillaBiomeNames) * 2);
-        for (std::size_t i = 0; i < std::size(kVanillaBiomeNames); ++i)
-          m.emplace(kVanillaBiomeNames[i], static_cast<std::uint32_t>(i));
+        m.reserve(std::size(tuff::kVanillaBiomeNames) * 2);
+        for (std::size_t i = 0; i < std::size(tuff::kVanillaBiomeNames); ++i)
+          m.emplace(tuff::kVanillaBiomeNames[i], static_cast<std::uint32_t>(i));
         return m;
       }();
   char buf[256];
@@ -273,7 +273,7 @@ findStructureIndex(std::string_view name) noexcept {
 }
 
 std::span<const std::string_view> vanillaBiomeNames() noexcept {
-  return kVanillaBiomeNames;
+  return tuff::kVanillaBiomeNames;
 }
 
 std::span<const std::string_view> vanillaStructureNames() noexcept {
@@ -872,7 +872,7 @@ const std::shared_ptr<const WorldTagBundle> &vanillaTagBundle() {
         kBiomeTagNames,
         entriesFromBuiltin(kBuiltinBiomeTags, kBuiltinBiomeTagMembers),
         std::max<std::uint32_t>(
-            static_cast<std::uint32_t>(std::size(kVanillaBiomeNames)), 128u),
+            static_cast<std::uint32_t>(std::size(tuff::kVanillaBiomeNames)), 128u),
         &findBiomeIndex);
     bundle->structures = CompiledTagRegistry(
         kStructureTagNames,

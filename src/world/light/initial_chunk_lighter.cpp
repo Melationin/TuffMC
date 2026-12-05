@@ -57,8 +57,8 @@ buildSummaryFromViews(const LightSectionView *views, int minSecY, int secCount,
 
   for (int s = 0; s < secCount; ++s) {
     const LightSectionView &v = views[s];
-    if (!v.empty && s < 32)
-      summary->nonEmptySectionMask |= (std::uint32_t{1} << s);
+    if (!v.empty && s < 64)
+      summary->nonEmptySectionMask |= (std::uint64_t{1} << s);
     const int baseY = (minSecY + s) * 16;
     if (v.bits == 0) {
       const auto &props = optical[optical.classForState(v.single)].properties;
@@ -996,7 +996,7 @@ TUFF_LIGHT_NOINLINE void initSkyLightGrid(InitialLightContext &ctx) {
       continue;
     const int cx = ci % 3;
     const int cz = ci / 3;
-    std::uint32_t combinedNonEmpty = 0;
+    std::uint64_t combinedNonEmpty = 0;
     for (int ncz = std::max(0, cz - 1); ncz <= std::min(2, cz + 1); ++ncz) {
       for (int ncx = std::max(0, cx - 1); ncx <= std::min(2, cx + 1); ++ncx) {
         const int nci = ncz * 3 + ncx;
@@ -1009,8 +1009,8 @@ TUFF_LIGHT_NOINLINE void initSkyLightGrid(InitialLightContext &ctx) {
       bool eligible = false;
       for (int dy = -1; dy <= 1; ++dy) {
         const int blockIdx = (sy - 1) + dy;
-        if (blockIdx >= 0 && blockIdx < ctx.secCount && blockIdx < 32 &&
-            ((combinedNonEmpty >> blockIdx) & 1u) != 0) {
+        if (blockIdx >= 0 && blockIdx < ctx.secCount && blockIdx < 64 &&
+            ((combinedNonEmpty >> blockIdx) & 1ull) != 0) {
           eligible = true;
           break;
         }

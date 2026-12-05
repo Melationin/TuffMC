@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "tuff/world/biome/biome_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/level/dimension.hpp"
@@ -598,11 +599,21 @@ struct EntityHitResult {
 class WorldChunkManager;
 // 面向网络编码器导出的区块只读快照：完整拷贝调色板、索引数组以及移动活塞方块实体，
 // 使耗时的协议封包编码可以在 tick 线程之外安全执行，避免读写正在演进的活跃区块容器。
-// 区段 4x4x4 Quart 生物群系调色板只读容器（索引 `(qy * 4 + qz) * 4 + qx`，共 64 格）。
-// 空指针表示全区段均匀 `"minecraft:plains"`，对不含自定义生物群系的干态测试与基准保持零额外内存分配。
-struct SectionBiomes {
-  std::vector<std::string> palette;
-  std::array<std::uint8_t, 64> indices{};
+// （`SectionBiomes` 定义位于 `tuff/world/biome/biome_registry.hpp`。）
+
+struct EntityUuidHash {
+  std::size_t operator()(const std::array<std::int32_t, 4> &u) const noexcept {
+    const std::uint64_t hi =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u[0])) << 32) |
+        static_cast<std::uint32_t>(u[1]);
+    const std::uint64_t lo =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u[2])) << 32) |
+        static_cast<std::uint32_t>(u[3]);
+    std::uint64_t key = (hi ^ (lo * 0x9E3779B97F4A7C15ULL)) + 0x9E3779B97F4A7C15ULL;
+    key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    key = (key ^ (key >> 27)) * 0x94D049BB133111EBULL;
+    return static_cast<std::size_t>(key ^ (key >> 31));
+  }
 };
 
 struct SectionSnapshot {

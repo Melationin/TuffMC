@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/light/chunk_input.hpp"

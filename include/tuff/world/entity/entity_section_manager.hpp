@@ -60,19 +60,6 @@ inline std::uint64_t entityColumnKey(int chunkX, int chunkZ) noexcept {
          static_cast<std::uint32_t>(chunkZ);
 }
 
-struct EntityUuidHash {
-  std::size_t operator()(const std::array<std::int32_t, 4> &u) const noexcept {
-    const std::uint64_t hi =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u[0])) << 32) |
-        static_cast<std::uint32_t>(u[1]);
-    const std::uint64_t lo =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u[2])) << 32) |
-        static_cast<std::uint32_t>(u[3]);
-    return static_cast<std::size_t>(
-        ChunkKeyHash{}(hi ^ (lo * 0x9E3779B97F4A7C15ULL)));
-  }
-};
-
 // 实体区段位平面分类标记：用于在 `EntitySectionBucket` 中按类别在位运算层面快速筛选实体。
 enum class EntitySectionFlag : std::uint8_t {
   Active = 1 << 0,

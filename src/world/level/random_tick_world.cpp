@@ -438,9 +438,9 @@ void World::updateChunkRandomTickMask(Chunk &chunk, std::uint64_t key,
                                       int sectionIdx, bool sectionTicking) {
   if (sectionIdx < 0 || sectionIdx >= kSectionCapacity)
     return;
-  const std::uint32_t bit = std::uint32_t{1} << sectionIdx;
-  const std::uint32_t prevMask = chunk.randomTickingSectionMask;
-  const std::uint32_t nextMask =
+  const std::uint64_t bit = std::uint64_t{1} << sectionIdx;
+  const std::uint64_t prevMask = chunk.randomTickingSectionMask;
+  const std::uint64_t nextMask =
       sectionTicking ? (prevMask | bit) : (prevMask & ~bit);
   if (nextMask == prevMask)
     return;
@@ -621,7 +621,7 @@ void World::tickRandomTickingChunks() {
     Chunk *chunk = entry.chunk;
     if (!chunk->loaded)
       continue;
-    std::uint32_t mask = chunk->randomTickingSectionMask;
+    std::uint64_t mask = chunk->randomTickingSectionMask;
     if (mask == 0)
       continue;
     if (observers_->blockTickPositionReady &&

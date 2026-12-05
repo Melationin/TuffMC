@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"

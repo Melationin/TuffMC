@@ -29,6 +29,10 @@ public:
   virtual ~BiomeSource() = default;
 
   virtual std::vector<std::string> possibleBiomes() const = 0;
+  virtual BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                                  const ClimateSampler &sampler) const {
+    return internBiomeId(getNoiseBiome(quartX, quartY, quartZ, sampler));
+  }
   virtual std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                          const ClimateSampler &sampler) const = 0;
 
@@ -49,11 +53,14 @@ public:
   explicit FixedBiomeSource(std::string biomeId);
 
   std::vector<std::string> possibleBiomes() const override;
+  BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                          const ClimateSampler &sampler) const override;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                  const ClimateSampler &sampler) const override;
 
 private:
   std::string biomeId_;
+  BiomeId biomeNumId_ = kDefaultBiomeId;
 };
 
 // 棋盘格列生物群系源（`CheckerboardColumnBiomeSource.java`）：
@@ -69,11 +76,14 @@ public:
   int scale() const noexcept { return scale_; }
 
   std::vector<std::string> possibleBiomes() const override;
+  BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                          const ClimateSampler &sampler) const override;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                  const ClimateSampler &sampler) const override;
 
 private:
   std::vector<std::string> allowedBiomes_;
+  std::vector<BiomeId> allowedBiomeIds_;
   std::vector<std::string> uniquePossibleBiomes_;
   int scale_ = 2;
   int bitShift_ = 4;
@@ -98,6 +108,12 @@ public:
   createFromList(std::vector<std::pair<ClimateParameterPoint, std::string>> list);
 
   std::vector<std::string> possibleBiomes() const override;
+  BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                          const ClimateSampler &sampler) const override;
+  BiomeId getNoiseBiomeId(const ClimateTargetPoint &target) const;
+  BiomeId valueBiomeIdAt(std::size_t idx) const noexcept {
+    return valueBiomeIds_[idx];
+  }
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                  const ClimateSampler &sampler) const override;
   const std::string &getNoiseBiome(const ClimateTargetPoint &target) const;
@@ -108,6 +124,7 @@ public:
 
 private:
   ClimateParameterList<std::string> parameters_;
+  std::vector<BiomeId> valueBiomeIds_;
   std::vector<std::string> cachedPossibleBiomes_;
 };
 
@@ -116,6 +133,8 @@ private:
 class TheEndBiomeSource final : public BiomeSource {
 public:
   std::vector<std::string> possibleBiomes() const override;
+  BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                          const ClimateSampler &sampler) const override;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                  const ClimateSampler &sampler) const override;
 };

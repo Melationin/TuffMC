@@ -660,10 +660,16 @@ private:
 } // namespace
 
 FixedBiomeSource::FixedBiomeSource(std::string biomeId)
-    : biomeId_(std::move(biomeId)) {}
+    : biomeId_(std::move(biomeId)), biomeNumId_(internBiomeId(biomeId_)) {}
 
 std::vector<std::string> FixedBiomeSource::possibleBiomes() const {
   return {biomeId_};
+}
+
+BiomeId FixedBiomeSource::getNoiseBiomeId(
+    int /*quartX*/, int /*quartY*/, int /*quartZ*/,
+    const ClimateSampler & /*sampler*/) const {
+  return biomeNumId_;
 }
 
 std::string_view
@@ -686,7 +692,9 @@ CheckerboardColumnBiomeSource::CheckerboardColumnBiomeSource(
   }
   phmap::flat_hash_set<std::string_view, AnkerlStringHash, std::equal_to<>> seen;
   uniquePossibleBiomes_.reserve(allowedBiomes_.size());
+  allowedBiomeIds_.reserve(allowedBiomes_.size());
   for (const std::string &b : allowedBiomes_) {
+    allowedBiomeIds_.push_back(internBiomeId(b));
     if (seen.insert(b).second)
       uniquePossibleBiomes_.push_back(b);
   }
@@ -694,6 +702,19 @@ CheckerboardColumnBiomeSource::CheckerboardColumnBiomeSource(
 
 std::vector<std::string> CheckerboardColumnBiomeSource::possibleBiomes() const {
   return uniquePossibleBiomes_;
+}
+
+BiomeId CheckerboardColumnBiomeSource::getNoiseBiomeId(
+    int quartX, int /*quartY*/, int quartZ,
+    const ClimateSampler & /*sampler*/) const {
+  const int shift = std::min(bitShift_, 63);
+  const std::int64_t gridX = static_cast<std::int64_t>(quartX) >> shift;
+  const std::int64_t gridZ = static_cast<std::int64_t>(quartZ) >> shift;
+  const std::int64_t count = static_cast<std::int64_t>(allowedBiomeIds_.size());
+  std::int64_t idx = (gridX + gridZ) % count;
+  if (idx < 0)
+    idx += count;
+  return allowedBiomeIds_[static_cast<std::size_t>(idx)];
 }
 
 std::string_view CheckerboardColumnBiomeSource::getNoiseBiome(
@@ -736,7 +757,9 @@ MultiNoiseBiomeSource::MultiNoiseBiomeSource(
     ClimateParameterList<std::string> parameters)
     : parameters_(std::move(parameters)) {
   phmap::flat_hash_set<std::string_view, AnkerlStringHash, std::equal_to<>> seen;
+  valueBiomeIds_.reserve(parameters_.entries().size());
   for (const auto &entry : parameters_.entries()) {
+    valueBiomeIds_.push_back(internBiomeId(entry.second));
     if (seen.insert(entry.second).second)
       cachedPossibleBiomes_.push_back(entry.second);
   }
@@ -770,6 +793,16 @@ std::vector<std::string> MultiNoiseBiomeSource::possibleBiomes() const {
   return cachedPossibleBiomes_;
 }
 
+BiomeId MultiNoiseBiomeSource::getNoiseBiomeId(
+    int quartX, int quartY, int quartZ, const ClimateSampler &sampler) const {
+  return getNoiseBiomeId(sampler.sample(quartX, quartY, quartZ));
+}
+
+BiomeId MultiNoiseBiomeSource::getNoiseBiomeId(
+    const ClimateTargetPoint &target) const {
+  return valueBiomeIds_[parameters_.findValueIndex(target)];
+}
+
 std::string_view
 MultiNoiseBiomeSource::getNoiseBiome(int quartX, int quartY, int quartZ,
                                      const ClimateSampler &sampler) const {
@@ -787,16 +820,15 @@ std::vector<std::string> TheEndBiomeSource::possibleBiomes() const {
           "minecraft:end_barrens"};
 }
 
-std::string_view
-TheEndBiomeSource::getNoiseBiome(int quartX, int quartY, int quartZ,
-                                 const ClimateSampler &sampler) const {
+BiomeId TheEndBiomeSource::getNoiseBiomeId(int quartX, int quartY, int quartZ,
+                                           const ClimateSampler &sampler) const {
   const int blockX = quartX * 4;
   const int blockY = quartY * 4;
   const int blockZ = quartZ * 4;
   const std::int64_t chunkX = floorDiv16(blockX);
   const std::int64_t chunkZ = floorDiv16(blockZ);
   if (chunkX * chunkX + chunkZ * chunkZ <= 4096LL) {
-    return "minecraft:the_end";
+    return static_cast<BiomeId>(VanillaBiomeId::TheEnd);
   }
   const int weirdBlockX = static_cast<int>((chunkX * 2 + 1) * 8);
   const int weirdBlockZ = static_cast<int>((chunkZ * 2 + 1) * 8);
@@ -804,11 +836,18 @@ TheEndBiomeSource::getNoiseBiome(int quartX, int quartY, int quartZ,
       sampler.erosion ? sampler.erosion->compute(weirdBlockX, blockY, weirdBlockZ)
                       : 0.0;
   if (heightValue > 0.25)
-    return "minecraft:end_highlands";
+    return static_cast<BiomeId>(VanillaBiomeId::EndHighlands);
   if (heightValue >= -0.0625)
-    return "minecraft:end_midlands";
-  return heightValue < -0.21875 ? "minecraft:small_end_islands"
-                                : "minecraft:end_barrens";
+    return static_cast<BiomeId>(VanillaBiomeId::EndMidlands);
+  return heightValue < -0.21875
+             ? static_cast<BiomeId>(VanillaBiomeId::SmallEndIslands)
+             : static_cast<BiomeId>(VanillaBiomeId::EndBarrens);
+}
+
+std::string_view
+TheEndBiomeSource::getNoiseBiome(int quartX, int quartY, int quartZ,
+                                 const ClimateSampler &sampler) const {
+  return biomeName(getNoiseBiomeId(quartX, quartY, quartZ, sampler));
 }
 
 std::int64_t BiomeManager::obfuscateSeed(std::int64_t worldSeed) noexcept {
@@ -988,10 +1027,10 @@ void fillBiomesFromNoise(ProtoChunk &chunk, const BiomeSource &biomeSource,
     for (int qy = 0; qy < 4; ++qy) {
       for (int qx = 0; qx < 4; ++qx) {
         for (int qz = 0; qz < 4; ++qz) {
-          const std::string_view biomeId = biomeSource.getNoiseBiome(
+          const BiomeId bid = biomeSource.getNoiseBiomeId(
               chunkStartQuartX + qx, secStartQuartY + qy, chunkStartQuartZ + qz,
               sampler);
-          biomes.set(qx, qy, qz, biomeId);
+          biomes.set(qx, qy, qz, bid);
         }
       }
     }

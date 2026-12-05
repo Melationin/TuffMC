@@ -7,6 +7,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_USE_FAST_LINKER "Use mold/lld/gold fast linker when available" ON)
 option(TUFF_USE_CCACHE "Use sccache or ccache compiler launcher when available" ON)
+set(TUFF_MAX_WORLD_HEIGHT 384 CACHE STRING "Compile-time maximum world height in blocks (multiple of 16, 16..1024)")
+if(NOT TUFF_MAX_WORLD_HEIGHT MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "TUFF_MAX_WORLD_HEIGHT must be a positive integer (got: ${TUFF_MAX_WORLD_HEIGHT})")
+endif()
+math(EXPR _tuff_max_h_mod "${TUFF_MAX_WORLD_HEIGHT} % 16")
+if(TUFF_MAX_WORLD_HEIGHT LESS 16 OR TUFF_MAX_WORLD_HEIGHT GREATER 1024 OR NOT _tuff_max_h_mod EQUAL 0)
+  message(FATAL_ERROR "TUFF_MAX_WORLD_HEIGHT must be a multiple of 16 in 16..1024 (got: ${TUFF_MAX_WORLD_HEIGHT})")
+endif()
+message(STATUS "TuffMC max world height: ${TUFF_MAX_WORLD_HEIGHT} (${TUFF_MAX_WORLD_HEIGHT}/16 sections)")
 option(BUILD_TESTING "Build TuffMC test suite" OFF)
 option(TUFF_BUILD_TESTS "Build TuffMC test suite (alias for BUILD_TESTING)" OFF)
 if(TUFF_BUILD_TESTS)
@@ -88,6 +97,7 @@ endif()
 add_library(tuff_core
   src/core/tag_registry.cpp
   src/world/block/state.cpp
+  src/world/biome/biome_registry.cpp
   src/world/chunk/chunk_section.cpp
   src/world/block/blocks.cpp
   src/world/block/block_tags.cpp
@@ -358,9 +368,11 @@ set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
 target_include_directories(tuff_core PUBLIC include PRIVATE src)
 target_include_directories(tuff_core SYSTEM PUBLIC vendor vendor/lz4)
-target_compile_definitions(tuff_core PRIVATE
-  TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
-  TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+target_compile_definitions(tuff_core
+  PUBLIC TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT}
+  PRIVATE
+    TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 target_link_libraries(tuff_core PUBLIC ZLIB::ZLIB Threads::Threads)
 if(MSVC)
   target_compile_options(tuff_core PRIVATE /W4 /utf-8)

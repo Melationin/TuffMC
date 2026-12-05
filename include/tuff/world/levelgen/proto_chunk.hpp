@@ -35,14 +35,20 @@ class World;
 namespace tuff::worldgen {
 
 // 全区块三维雕刻位掩码（对齐 26.1 `CarvingMask.java`）。
-// 仅在首次调用 `set` 时按需分配 `256 * height / 64` 个字，未进入洞穴雕刻的区块保持零堆分配。
+// 仅在首次调用 `set` 时按需分配 `256 * height / 64` 个字，未进入洞穴雕刻的区块保持零堆分配；
+// 使用 `unique_ptr<uint64_t[]>` 替代 `std::vector`，消除容量余量与三指针头。
 class CarvingMask {
 public:
   CarvingMask(int minY, int height);
+  CarvingMask(const CarvingMask &other);
+  CarvingMask &operator=(const CarvingMask &other);
+  CarvingMask(CarvingMask &&) noexcept = default;
+  CarvingMask &operator=(CarvingMask &&) noexcept = default;
+  ~CarvingMask() = default;
 
   int minY() const noexcept { return minY_; }
   int height() const noexcept { return height_; }
-  bool empty() const noexcept { return words_.empty(); }
+  bool empty() const noexcept { return words_ == nullptr; }
 
   bool get(int localX, int y, int localZ) const;
   void set(int localX, int y, int localZ);
@@ -50,7 +56,8 @@ public:
   std::vector<std::uint64_t> toLongArray() const;
   // 诊断用：雕刻位掩码占用的堆容量（字节）；未分配时为 0。
   std::size_t memoryBytes() const noexcept {
-    return words_.capacity() * sizeof(std::uint64_t);
+    return words_ ? static_cast<std::size_t>(wordCount_) * sizeof(std::uint64_t)
+                  : std::size_t{0};
   }
   static CarvingMask fromLongArray(std::span<const std::uint64_t> data, int minY,
                                    int height);
@@ -58,9 +65,10 @@ public:
 private:
   std::size_t bitIndex(int localX, int y, int localZ) const;
 
-  int minY_ = -64;
-  int height_ = 384;
-  std::vector<std::uint64_t> words_;
+  std::int16_t minY_ = -64;
+  std::uint16_t height_ = 384;
+  std::uint16_t wordCount_ = 0;
+  std::unique_ptr<std::uint64_t[]> words_;
 };
 
 using ProtoChunkSection = tuff::BlockSection;
@@ -76,7 +84,7 @@ struct ProtoChunkLightSummary {
   std::array<int, 256> skySources{}; // z * 16 + x, matching SkyLightEngine
   int minSkySourceY = 0;
   int maxSkySourceY = 0;
-  std::uint32_t nonEmptySectionMask = 0;
+  std::uint64_t nonEmptySectionMask = 0;
   std::uint32_t unsupportedCells = 0;
   std::uint64_t mutationSeq = 0;
   bool skyLightEnabled = true;
@@ -194,7 +202,9 @@ public:
     precomputedLight_.store(std::move(light));
   }
 
-  std::string_view defaultBiome() const noexcept { return defaultBiome_; }
+  std::string_view defaultBiome() const noexcept {
+    return BaseChunk::defaultBiome();
+  }
 
   std::int64_t inhabitedTime() const noexcept { return inhabitedTime_; }
   void setInhabitedTime(std::int64_t time) noexcept { inhabitedTime_ = time; }
@@ -238,8 +248,9 @@ public:
   void setCarvingMask(CarvingMask mask);
   void clearCarvingMask() noexcept { carvingMask_.reset(); }
 
-  const std::vector<std::vector<std::int16_t>> &postProcessing() const noexcept {
-    return postProcessing_;
+  std::span<const std::vector<std::int16_t>> postProcessing() const noexcept {
+    return std::span<const std::vector<std::int16_t>>(
+        postProcessing_.data(), static_cast<std::size_t>(sectionCount()));
   }
   void clearPostProcessing();
 
@@ -412,7 +423,7 @@ protected:
   mutable std::uint8_t dirtyHeightmapSummaryMask_ = 0;
   mutable std::array<std::uint8_t, 256> dirtyHeightmapColsMask_{};
   std::optional<CarvingMask> carvingMask_;
-  std::vector<std::vector<std::int16_t>> postProcessing_;
+  std::array<std::vector<std::int16_t>, kSectionCapacity> postProcessing_{};
   std::vector<terrain::SavedTick> blockTicks_;
   std::vector<terrain::SavedTick> fluidTicks_;
   std::vector<nbt::Tag> entities_;

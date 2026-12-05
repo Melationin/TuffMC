@@ -370,6 +370,54 @@ void testPipelineWithLightService() {
           "carved underground cave brightness must be 0");
 }
 
+void testBiomeRegistryAndUniformSharing() {
+  static_assert(kMaxWorldHeight == TUFF_MAX_WORLD_HEIGHT);
+  static_assert(kSectionCapacity == kMaxWorldHeight / 16);
+
+  auto &reg = BiomeRegistry::instance();
+  require(reg.count() >= kVanillaBiomeCount,
+          "BiomeRegistry pre-registers all 65 vanilla 26.1 biomes");
+  require(BiomeRegistry::findVanilla("minecraft:badlands") == 0u &&
+              BiomeRegistry::findVanilla("badlands") == 0u,
+          "badlands has vanilla id 0");
+  require(BiomeRegistry::findVanilla("minecraft:plains") == kDefaultBiomeId &&
+              BiomeRegistry::findVanilla("plains") == 40u,
+          "plains has vanilla id 40");
+  require(BiomeRegistry::findVanilla("minecraft:wooded_badlands") == 64u,
+          "wooded_badlands has vanilla id 64");
+  for (BiomeId id = 0; id < kVanillaBiomeCount; ++id) {
+    const std::string_view n = reg.name(id);
+    require(BiomeRegistry::findVanilla(n) == id && reg.find(n) == id,
+            "vanilla biome round-trip matches id");
+  }
+
+  // Dynamic custom biome interning
+  const BiomeId customA = reg.intern("test:crystal_cavern");
+  const BiomeId customB = reg.intern("test:crystal_cavern");
+  require(customA >= kVanillaBiomeCount && customA == customB,
+          "custom biome interning is stable");
+  require(reg.name(customA) == "test:crystal_cavern",
+          "custom biome name round-trips");
+
+  // Uniform section sharing + CoW isolation
+  auto s1 = makeUniformSectionBiomes("minecraft:forest");
+  auto s2 = makeUniformSectionBiomes(static_cast<BiomeId>(VanillaBiomeId::Forest));
+  require(s1.get() == s2.get() && s1->isSharedUniform,
+          "uniform forest sections share the same singleton instance");
+  BiomePaletteContainer view(s1, kDefaultBiomeId);
+  require(view.get(2, 2, 2) == "minecraft:forest",
+          "uniform view reads forest");
+  view.set(1, 1, 1, "minecraft:desert");
+  require(s1.get() != s2.get() && !s1->isSharedUniform,
+          "writing to shared uniform section triggers copy-on-write");
+  require(s2->biomeIdAt(BiomePaletteContainer::index(1, 1, 1)) ==
+              static_cast<BiomeId>(VanillaBiomeId::Forest),
+          "shared singleton remains untouched after CoW");
+  require(view.get(1, 1, 1) == "minecraft:desert" &&
+              view.get(0, 0, 0) == "minecraft:forest",
+          "mutated section preserves updated and untouched cells");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -377,6 +425,7 @@ int main(int argc, char **argv) {
       argc > 1 ? std::filesystem::path(argv[1])
                : std::filesystem::temp_directory_path() /
                      "redstone-worldgen-g0-test";
+  testBiomeRegistryAndUniformSharing();
   testStatusAndPyramid();
   testBiomeContainerAndCarvingMask();
   testProtoChunkPersistenceAndPipeline(scratchDir);

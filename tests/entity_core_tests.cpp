@@ -1,4 +1,5 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"

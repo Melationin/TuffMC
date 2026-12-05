@@ -4,6 +4,7 @@
 // 世界生成、模拟、光照与存档不再各自维护一套方块/群系容器。
 
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/world_height_config.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/light/types.hpp"
@@ -23,7 +24,6 @@
 
 namespace tuff {
 
-inline constexpr int kSectionCapacity = 24;
 inline constexpr int kRandomTickMinisectionSize = 248;
 inline constexpr int kRandomTickMinisectionCount =
     (kLightVolume + kRandomTickMinisectionSize - 1) /
@@ -31,8 +31,8 @@ inline constexpr int kRandomTickMinisectionCount =
 inline constexpr int kRandomTickLastMinisectionSize =
     kLightVolume -
     kRandomTickMinisectionSize * (kRandomTickMinisectionCount - 1);
-static_assert(kSectionCapacity <= 32,
-              "randomTickingSectionMask requires <= 32 sections");
+static_assert(kSectionCapacity <= 64,
+              "randomTickingSectionMask requires <= 64 sections");
 
 // 世界生成期/存档期区段的两个光照层。按需分配 2 KiB，World 模拟路径不使用这两层。
 class LightLayerStorage {
@@ -87,25 +87,31 @@ private:
 };
 
 // 4x4x4 Quart 生物群系容器的非拥有视图。存储属于 BaseChunk::biomeSections；
-// 空指针表示该区段均匀默认群系（minecraft:plains），保持零额外分配。
+// 空指针表示该区段均匀默认群系（`defaultBiome_`，通常为 `VanillaBiomeId::Plains`），零额外分配；
+// 单群系写操作共享全局单例 `SectionBiomes`，修改多群系前自动执行写时复制（CoW）。
 class BiomePaletteContainer {
 public:
   static constexpr std::size_t kCellCount = 64;
 
   BiomePaletteContainer(std::shared_ptr<SectionBiomes> &storage,
-                        std::string defaultBiome);
+                        BiomeId defaultBiome = kDefaultBiomeId) noexcept;
+  BiomePaletteContainer(std::shared_ptr<SectionBiomes> &storage,
+                        std::string_view defaultBiome);
 
   static constexpr std::size_t index(int qx, int qy, int qz) noexcept {
     return static_cast<std::size_t>(((qy & 3) << 4) | ((qz & 3) << 2) |
                                     (qx & 3));
   }
 
-  const std::string &get(int qx, int qy, int qz) const;
+  BiomeId getId(int qx, int qy, int qz) const noexcept;
+  std::string_view get(int qx, int qy, int qz) const noexcept;
+  void set(int qx, int qy, int qz, BiomeId biomeId);
   void set(int qx, int qy, int qz, std::string_view biomeId);
+  void fill(BiomeId biomeId);
   void fill(std::string_view biomeId);
 
-  bool isUniform() const;
-  const std::vector<std::string> &palette();
+  bool isUniform() const noexcept;
+  const std::vector<BiomeId> &palette();
   const std::array<std::uint8_t, kCellCount> &indices();
 
   void pack(std::vector<std::string> &outPalette,
@@ -114,12 +120,12 @@ public:
               std::span<const std::uint64_t> data, std::string &error);
 
 private:
-  SectionBiomes &ensure();
-  const SectionBiomes *peek() const;
-  std::uint8_t intern(std::string_view biomeId);
+  SectionBiomes &ensureMutable();
+  const SectionBiomes *peek() const noexcept;
+  std::uint8_t internLocal(BiomeId biomeId);
 
   std::shared_ptr<SectionBiomes> &storage_;
-  std::string defaultBiome_;
+  BiomeId defaultBiome_ = kDefaultBiomeId;
 };
 
 // 调色板存储基类：仅使用 2 的幂位宽（1, 2, 4, 8, 16），统一以 64 位字打包存储，
@@ -399,10 +405,15 @@ public:
         sections.data(), static_cast<std::size_t>(sectionCount()));
   }
 
-  std::string_view defaultBiome() const noexcept { return defaultBiome_; }
-  void setDefaultBiome(std::string biome) {
-    defaultBiome_ = biome.empty() ? std::string("minecraft:plains")
-                                  : std::move(biome);
+  BiomeId defaultBiomeId() const noexcept { return defaultBiome_; }
+  std::string_view defaultBiome() const noexcept {
+    return biomeName(defaultBiome_);
+  }
+  void setDefaultBiomeId(BiomeId id) noexcept {
+    defaultBiome_ = (id == kInvalidBiomeId) ? kDefaultBiomeId : id;
+  }
+  void setDefaultBiome(std::string_view biome) {
+    defaultBiome_ = biome.empty() ? kDefaultBiomeId : internBiomeId(biome);
   }
 
   BiomePaletteContainer biomes(int sectionIndex,
@@ -411,12 +422,15 @@ public:
                                std::string_view defaultBiome = {}) const {
     const int index =
         sectionIndex >= 0 && sectionIndex < sectionCount() ? sectionIndex : 0;
+    const BiomeId defId =
+        defaultBiome.empty() ? defaultBiome_ : internBiomeId(defaultBiome);
     return BiomePaletteContainer(
         const_cast<std::shared_ptr<SectionBiomes> &>(
             biomeSections[static_cast<std::size_t>(index)]),
-        defaultBiome.empty() ? defaultBiome_ : std::string(defaultBiome));
+        defId);
   }
 
+  BiomeId getNoiseBiomeId(int quartX, int quartY, int quartZ) const noexcept;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ) const;
 
   bool isLightCorrect() const noexcept { return lightCorrect_; }
@@ -489,7 +503,7 @@ protected:
   int minY_ = -64;
   int height_ = 384;
   bool lightCorrect_ = false;
-  std::string defaultBiome_ = "minecraft:plains";
+  BiomeId defaultBiome_ = kDefaultBiomeId;
   OpaqueUniquePtr structureData_{nullptr, +[](void *) {}};
 
 public:

@@ -1489,8 +1489,10 @@ ProtocolChunkSnapshot prepareChunkSnapshot(
         id = registry.stateId(BlockState::fromId(id));
     if (hasCustomBiomes && section.biomes && !section.biomes->palette.empty()) {
       std::vector<int> paletteIds(section.biomes->palette.size());
-      for (std::size_t p = 0; p < section.biomes->palette.size(); ++p)
-        paletteIds[p] = registry.biomeId(section.biomes->palette[p]);
+      for (std::size_t p = 0; p < section.biomes->palette.size(); ++p) {
+        const BiomeId bid = section.biomes->palette[p];
+        paletteIds[p] = registry.biomeId(biomeName(bid));
+      }
       auto &outBiomes = result.sectionBiomes[i];
       outBiomes.resize(64);
       for (std::size_t c = 0; c < 64; ++c) {

@@ -70,7 +70,7 @@ struct WorldChunk : public BaseChunk {
 
   bool loaded = true;
   bool hasPendingLightCell = false;
-  std::uint32_t randomTickingSectionMask = 0;
+  std::uint64_t randomTickingSectionMask = 0;
   std::uint32_t randomTickIndex = kInvalidRandomTickIndex;
   // 当前已加载生命周期的 `LightService` 代数令牌；同一地址重载区块会递增它，
   // 从而安全丢弃队列中旧生命周期的单元更新。

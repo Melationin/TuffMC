@@ -10,24 +10,57 @@
 
 namespace tuff::worldgen {
 
-CarvingMask::CarvingMask(int minY, int height) : minY_(minY), height_(height) {
-  if (height <= 0)
-    throw std::invalid_argument("CarvingMask height must be positive");
+CarvingMask::CarvingMask(int minY, int height)
+    : minY_(static_cast<std::int16_t>(minY)),
+      height_(static_cast<std::uint16_t>(height > 0 ? height : 0)),
+      wordCount_(static_cast<std::uint16_t>(
+          height > 0 ? ((static_cast<std::size_t>(256) *
+                             static_cast<std::size_t>(height) +
+                         63u) >>
+                        6u)
+                     : 0u)) {
+  if (height <= 0 || height > kMaxWorldHeight)
+    throw std::invalid_argument(
+        "CarvingMask height must be in 1..kMaxWorldHeight");
+}
+
+CarvingMask::CarvingMask(const CarvingMask &other)
+    : minY_(other.minY_), height_(other.height_), wordCount_(other.wordCount_) {
+  if (other.words_ && wordCount_ > 0) {
+    words_ = std::make_unique<std::uint64_t[]>(wordCount_);
+    std::copy_n(other.words_.get(), wordCount_, words_.get());
+  }
+}
+
+CarvingMask &CarvingMask::operator=(const CarvingMask &other) {
+  if (this != &other) {
+    minY_ = other.minY_;
+    height_ = other.height_;
+    wordCount_ = other.wordCount_;
+    if (other.words_ && wordCount_ > 0) {
+      words_ = std::make_unique<std::uint64_t[]>(wordCount_);
+      std::copy_n(other.words_.get(), wordCount_, words_.get());
+    } else {
+      words_.reset();
+    }
+  }
+  return *this;
 }
 
 std::size_t CarvingMask::bitIndex(int localX, int y, int localZ) const {
-  if (y < minY_ || y >= minY_ + height_)
+  if (y < minY_ || y >= static_cast<int>(minY_) + static_cast<int>(height_))
     throw std::out_of_range("CarvingMask y coordinate out of range");
   return static_cast<std::size_t>((localX & 15) | ((localZ & 15) << 4) |
                                   ((y - minY_) << 8));
 }
 
 bool CarvingMask::get(int localX, int y, int localZ) const {
-  if (words_.empty() || y < minY_ || y >= minY_ + height_)
+  if (!words_ || y < minY_ ||
+      y >= static_cast<int>(minY_) + static_cast<int>(height_))
     return false;
   const std::size_t idx = bitIndex(localX, y, localZ);
   const std::size_t wordIdx = idx >> 6u;
-  if (wordIdx >= words_.size())
+  if (wordIdx >= wordCount_)
     return false;
   return ((words_[wordIdx] >> (idx & 63u)) & 1ull) != 0ull;
 }
@@ -35,21 +68,20 @@ bool CarvingMask::get(int localX, int y, int localZ) const {
 void CarvingMask::set(int localX, int y, int localZ) {
   const std::size_t idx = bitIndex(localX, y, localZ);
   const std::size_t wordIdx = idx >> 6u;
-  if (words_.empty()) {
-    const std::size_t totalBits = static_cast<std::size_t>(256) * height_;
-    words_.assign((totalBits + 63u) >> 6u, 0ull);
+  if (!words_) {
+    words_ = std::make_unique<std::uint64_t[]>(wordCount_);
+    std::fill_n(words_.get(), wordCount_, std::uint64_t{0});
   }
   words_[wordIdx] |= (std::uint64_t{1} << (idx & 63u));
 }
 
 std::vector<std::uint64_t> CarvingMask::toLongArray() const {
-  if (words_.empty())
+  if (!words_)
     return {};
-  std::size_t end = words_.size();
+  std::size_t end = wordCount_;
   while (end > 0 && words_[end - 1] == 0ull)
     --end;
-  return std::vector<std::uint64_t>(words_.begin(),
-                                    words_.begin() + static_cast<std::ptrdiff_t>(end));
+  return std::vector<std::uint64_t>(words_.get(), words_.get() + end);
 }
 
 CarvingMask CarvingMask::fromLongArray(std::span<const std::uint64_t> data,
@@ -57,10 +89,10 @@ CarvingMask CarvingMask::fromLongArray(std::span<const std::uint64_t> data,
   CarvingMask mask(minY, height);
   if (data.empty())
     return mask;
-  const std::size_t totalBits = static_cast<std::size_t>(256) * height;
-  const std::size_t maxWords = (totalBits + 63u) >> 6u;
-  mask.words_.assign(maxWords, 0ull);
-  const std::size_t copyCount = std::min(maxWords, data.size());
+  mask.words_ = std::make_unique<std::uint64_t[]>(mask.wordCount_);
+  std::fill_n(mask.words_.get(), mask.wordCount_, std::uint64_t{0});
+  const std::size_t copyCount =
+      std::min<std::size_t>(mask.wordCount_, data.size());
   for (std::size_t i = 0; i < copyCount; ++i)
     mask.words_[i] = data[i];
   return mask;
@@ -70,19 +102,16 @@ ProtoChunk::ProtoChunk(ChunkTicketPos pos, int minY, int height,
                        std::string defaultBiome)
     : BaseChunk(ChunkKind::Proto) {
   setDefaultBiome(std::move(defaultBiome));
-  if ((minY & 15) != 0 || height <= 0 || (height & 15) != 0) {
+  if ((minY & 15) != 0 || height <= 0 || (height & 15) != 0 ||
+      height > kMaxWorldHeight) {
     throw std::invalid_argument(
-        "ProtoChunk minY and height must be multiples of 16");
+        "ProtoChunk minY and height must be multiples of 16 within kMaxWorldHeight");
   }
   initialize(pos, minY, height);
-  postProcessing_.resize(static_cast<std::size_t>(height >> 4));
-  if (defaultBiome_ != "minecraft:plains") {
-    for (int i = 0; i < sectionCount(); ++i) {
-      auto storage = std::make_shared<SectionBiomes>();
-      storage->palette.push_back(defaultBiome_);
-      storage->indices.fill(0);
-      biomeSections[static_cast<std::size_t>(i)] = std::move(storage);
-    }
+  if (defaultBiomeId() != kDefaultBiomeId) {
+    const auto uniform = makeUniformSectionBiomes(defaultBiomeId());
+    for (int i = 0; i < sectionCount(); ++i)
+      biomeSections[static_cast<std::size_t>(i)] = uniform;
   }
 }
 
@@ -142,8 +171,7 @@ void ProtoChunk::setNoiseBiome(int quartX, int quartY, int quartZ,
   if (quartY < minQuartY || quartY > maxQuartY)
     return;
   const int secIdx = (quartY >> 2) - minSectionY();
-  biomes(secIdx, defaultBiome_).set(quartX & 3, quartY & 3, quartZ & 3,
-                                    biomeId);
+  biomes(secIdx).set(quartX & 3, quartY & 3, quartZ & 3, biomeId);
 }
 
 void ProtoChunk::recomputeHeightmapColumn(Heightmap &hm, int lx, int lz) {
@@ -585,15 +613,15 @@ void ProtoChunk::markPosForPostprocessing(int x, int y, int z) {
 
 void ProtoChunk::addPackedPostProcess(std::span<const std::int16_t> offsets,
                                       int secIdx) {
-  if (secIdx < 0 || static_cast<std::size_t>(secIdx) >= postProcessing_.size())
+  if (secIdx < 0 || secIdx >= sectionCount())
     return;
   auto &dst = postProcessing_[static_cast<std::size_t>(secIdx)];
   dst.insert(dst.end(), offsets.begin(), offsets.end());
 }
 
 void ProtoChunk::clearPostProcessing() {
-  for (auto &list : postProcessing_)
-    list.clear();
+  for (int i = 0; i < sectionCount(); ++i)
+    postProcessing_[static_cast<std::size_t>(i)].clear();
 }
 
 CarvingMask &ProtoChunk::getOrCreateCarvingMask() {
@@ -659,13 +687,10 @@ ProtoChunkMemoryUsage ProtoChunk::memoryUsage() const {
       });
     }
     const auto &biomeStorage = biomeSections[static_cast<std::size_t>(i)];
-    if (biomeStorage) {
+    if (biomeStorage && !biomeStorage->isSharedUniform) {
       usage.biomePaletteVectors +=
-          biomeStorage->palette.capacity() * sizeof(std::string);
-      for (const std::string &id : biomeStorage->palette) {
-        if (id.capacity() > 15)
-          usage.biomeStrings += id.capacity() + 1;
-      }
+          sizeof(SectionBiomes) +
+          biomeStorage->palette.capacity() * sizeof(BiomeId);
     }
     usage.lightLayerBuffers +=
         section.blockLight.heapBytes() + section.skyLight.heapBytes();
@@ -678,10 +703,11 @@ ProtoChunkMemoryUsage ProtoChunk::memoryUsage() const {
   }
   if (carvingMask_)
     usage.carvingMask = carvingMask_->memoryBytes();
-  usage.postProcessing =
-      postProcessing_.capacity() * sizeof(std::vector<std::int16_t>);
-  for (const std::vector<std::int16_t> &offsets : postProcessing_)
-    usage.postProcessing += offsets.capacity() * sizeof(std::int16_t);
+  usage.postProcessing = 0;
+  for (int i = 0; i < sectionCount(); ++i)
+    usage.postProcessing +=
+        postProcessing_[static_cast<std::size_t>(i)].capacity() *
+        sizeof(std::int16_t);
   usage.ticks = blockTicks_.capacity() * sizeof(terrain::SavedTick) +
                 fluidTicks_.capacity() * sizeof(terrain::SavedTick);
   usage.entities = entities_.capacity() * sizeof(nbt::Tag);

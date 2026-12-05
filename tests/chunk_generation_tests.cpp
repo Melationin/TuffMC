@@ -1,4 +1,5 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/light/chunk_input.hpp"
 #include "tuff/world/light/service.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"

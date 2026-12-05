@@ -79,20 +79,29 @@ bool heightmapMatches(HeightmapType type, const BlockState &state) {
 }
 
 Heightmap::Heightmap(HeightmapType type, int minY, int height)
-    : type_(type), minY_(minY), height_(height),
-      bits_(height <= 0 ? 0 : heightmapBitsForHeight(height)),
-      valuesPerLong_(bits_ ? 64 / bits_ : 64),
-      mask_(bits_ == 64 ? ~0ull : ((std::uint64_t{1} << bits_) - 1ull)) {
-  if (bits_ < 1 || bits_ > 32)
-    throw std::invalid_argument("heightmap bit width must be 1..32: minY=" +
+    : minY_(static_cast<std::int16_t>(minY)),
+      height_(static_cast<std::uint16_t>(height > 0 ? height : 0)),
+      bits_(static_cast<std::uint8_t>(
+          height <= 0 ? 0 : heightmapBitsForHeight(height))),
+      valuesPerLong_(static_cast<std::uint8_t>(bits_ ? 64 / bits_ : 64)),
+      mask_(bits_ >= 32 ? ~std::uint32_t{0}
+                        : ((std::uint32_t{1} << bits_) - 1u)),
+      type_(type) {
+  if (height <= 0 || height > kMaxWorldHeight)
+    throw std::invalid_argument(
+        "heightmap height must be in 1..kMaxWorldHeight (" +
+        std::to_string(kMaxWorldHeight) + "): minY=" + std::to_string(minY) +
+        " height=" + std::to_string(height));
+  if (bits_ < 1 || bits_ > kMaxHeightmapBits)
+    throw std::invalid_argument("heightmap bit width out of range: minY=" +
                                 std::to_string(minY) + " height=" +
                                 std::to_string(height));
   const std::size_t count =
       (256u + static_cast<std::size_t>(valuesPerLong_) - 1u) /
       static_cast<std::size_t>(valuesPerLong_);
-  wordCount_ = static_cast<std::uint16_t>(count);
   if (count > kInlineWordCapacity)
-    overflowData_.assign(count, 0);
+    throw std::invalid_argument("heightmap word count exceeds inline capacity");
+  wordCount_ = static_cast<std::uint16_t>(count);
 }
 
 void Heightmap::set(int valueIndex, int value) {
@@ -127,14 +136,19 @@ void Heightmap::set(int valueIndex, int value) {
   case 8:
     FixedBitStorage<8, 256>::setInWords(inlineData_.data(), valueIndex, value);
     return;
+  case 10:
+    FixedBitStorage<10, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
+  case 11:
+    FixedBitStorage<11, 256>::setInWords(inlineData_.data(), valueIndex, value);
+    return;
   default:
     break;
   }
-  std::uint64_t *words = wordsPtrMut();
   const int cell = valueIndex / valuesPerLong_;
   const int bit = (valueIndex % valuesPerLong_) * bits_;
-  auto &word = words[static_cast<std::size_t>(cell)];
-  word = (word & ~(mask_ << bit)) |
+  auto &word = inlineData_[static_cast<std::size_t>(cell)];
+  word = (word & ~(static_cast<std::uint64_t>(mask_) << bit)) |
          ((static_cast<std::uint64_t>(value) & mask_) << bit);
 }
 
@@ -150,7 +164,7 @@ bool Heightmap::raiseHeight(int x, int z, int firstAvailableY) {
 }
 
 void Heightmap::reset() {
-  std::fill_n(wordsPtrMut(), wordCount_, std::uint64_t{0});
+  std::fill_n(inlineData_.data(), wordCount_, std::uint64_t{0});
 }
 
 bool Heightmap::matches(const BlockState &state) const {
@@ -184,7 +198,7 @@ bool Heightmap::update(int localX, int localY, int localZ,
 bool Heightmap::setRawData(std::span<const std::uint64_t> data, int maxY,
                            const HeightmapBlockGetter &getBlock) {
   if (data.size() == wordCount_) {
-    std::copy(data.begin(), data.end(), wordsPtrMut());
+    std::copy(data.begin(), data.end(), inlineData_.data());
     return true;
   }
   reset();

@@ -87,10 +87,7 @@ nbt::Tag compoundTag(std::map<std::string, nbt::Tag> entries) {
 void setChunkBiome(World &world, int cx, int cz, std::string_view biomeId) {
   for (int sectionY = world.minY() >> 4; sectionY <= (world.maxY() - 1) >> 4;
        ++sectionY) {
-    auto biomes = std::make_shared<SectionBiomes>();
-    biomes->palette = {std::string(biomeId)};
-    biomes->indices.fill(0);
-    world.setSectionBiomes(cx, sectionY, cz, std::move(biomes));
+    world.setSectionBiomes(cx, sectionY, cz, makeUniformSectionBiomes(biomeId));
   }
 }
 

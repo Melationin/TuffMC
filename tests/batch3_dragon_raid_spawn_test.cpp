@@ -44,10 +44,8 @@ void prepareFlatArea(World &world, int minCx, int maxCx, int minCz, int maxCz,
       world.loadChunk(cx, cz);
       for (int sectionY = world.minY() >> 4;
            sectionY <= (world.maxY() - 1) >> 4; ++sectionY) {
-        auto biomes = std::make_shared<SectionBiomes>();
-        biomes->palette = {std::string(biome)};
-        biomes->indices.fill(0);
-        world.setSectionBiomes(cx, sectionY, cz, std::move(biomes));
+        world.setSectionBiomes(cx, sectionY, cz,
+                               makeUniformSectionBiomes(biome));
       }
       for (int lx = 0; lx < 16; ++lx) {
         for (int lz = 0; lz < 16; ++lz) {

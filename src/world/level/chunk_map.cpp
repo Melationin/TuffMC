@@ -53,10 +53,10 @@ LightSectionView sectionToLightViewAtomic(const BlockSection &data) noexcept {
 // ---------------------------------------------------------------------------
 
 void WorldChunk::refreshRandomTickMask(int count) {
-  std::uint32_t mask = 0;
+  std::uint64_t mask = 0;
   for (int i = 0; i < count; ++i) {
     if (sections[static_cast<std::size_t>(i)].isRandomlyTicking())
-      mask |= (std::uint32_t{1} << i);
+      mask |= (std::uint64_t{1} << i);
   }
   randomTickingSectionMask = mask;
 }

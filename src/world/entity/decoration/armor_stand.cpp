@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"

@@ -1040,3 +1040,15 @@
 - **改动文件**：`include/tuff/world/entity/entity_section_manager.hpp`、`src/world/entity/entity_section_manager.cpp`、`src/world/entity/world_entities.cpp`、`src/world/level/internal.hpp`、`src/world/level/chunk_storage.cpp`、`tests/entity_core_tests.cpp`。
 - **测试与构建**：全量编译（`ccache 4.14.4` + `mold 3.0.0`，629 步）0 错误，`ctest --test-dir build --output-on-failure -j12` **172 / 172 全部通过**（`31.67 s`），`assertBucketInvariants` 与 `testPerTypeSectionIndexAndAvoidEntityGoal` 已覆盖 `typePlanes` 严格有序、移除留墓碑、同类返回原地复用及 `PeriodicCleanupManager` 周期压缩验证。
 - **明确没做**：未做真实 26.1 服务端针对性差分（仅 C++ 回归测试与不变量断言）。
+
+---
+
+### 2026-12-06 — 生物群系注册表（`BiomeRegistry`）、编译期最大世界高度 `TUFF_MAX_WORLD_HEIGHT` 与 `world.hpp` 头文件解耦
+
+- **范围**：
+  1. **统一生物群系注册表与区块生成接入**：新增 `include/tuff/world/biome/biome_registry.hpp` 与 `src/world/biome/biome_registry.cpp`，0..64 严格对齐原版 26.1 `assets/protocol775/biomes.tsv`（无锁查表与回查），支持自定义群系动态 `intern()` 及全局单群系 `SectionBiomes` 单例共享（写时复制）；将 `SectionBiomes::palette` 由 `std::vector<std::string>` 压缩为 `std::vector<BiomeId>`（2 B/项），`BaseChunk::defaultBiome_` 由 `std::string` 缩为 `BiomeId`（2 B），并将 `WorldgenRegistries`、`BiomeSource`（全部 4 类子类）、`NoiseBasedChunkGenerator::createBiomes`、`surface_rules::ChunkBiomeCache`、持久化加载、命令与协议编码全部对齐到 `BiomeId`。
+  2. **编译期最大世界高度参数（`TUFF_MAX_WORLD_HEIGHT`，默认 `384`）与去高度 `std::vector`**：新增 `include/tuff/world/chunk/world_height_config.hpp` 及 CMake 缓存参数 `TUFF_MAX_WORLD_HEIGHT`（16 的正整数倍，上限 1024），`randomTickingSectionMask` 与 `nonEmptySectionMask` 扩宽为 `uint64_t`；彻底移除 `Heightmap::overflowData_`（`Heightmap` 全内联且 `trivially_copyable`，同时压缩头部字段，每区块省 ~256 B）；将 `ProtoChunk::postProcessing_` 外层改为 `std::array<..., kSectionCapacity>`，将 `CarvingMask::words_` 改为 `unique_ptr<uint64_t[]>`。
+  3. **`world.hpp` 头文件解耦**：移除 `world.hpp` 对 `entity_section_manager.hpp` 与 `chunk_input.hpp` 的直接包含，改为前置声明 `EntitySectionManager`/`EntitySectionStorage`/`EntitySectionBucket`/`EntitySectionFlag`/`LightChunkInput`，并将 `Entity::syncSection*` 移至 `entity_base.cpp`、`EntityUuidHash` 移至 `engine_types.hpp`。
+- **测试与验证（按用户要求仅跑针对性测试）**：
+  - 10 项针对性测试全部通过（`1.39 s`）：`worldgen_g0`（含新增 `testBiomeRegistryAndUniformSharing`）、`heightmap`（含 `trivially_copyable` 与超 `kMaxWorldHeight` 拒绝校验）、`worldgen_g2_biome`、`worldgen_g2_terrain`、`chunk_generation`、`entity_core`、`natural_spawner`、`weather`、`protocol`、`world_and_datapack_commands`。
+- **明确没做**：本次未跑全量 172 项 CTest（已按要求仅运行相关 10 项针对性测试）；未改动 `BlockSection` 调色板降级（留待下一步）。

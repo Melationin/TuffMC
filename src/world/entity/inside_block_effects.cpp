@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/block/redstone.hpp"

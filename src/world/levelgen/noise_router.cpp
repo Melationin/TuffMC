@@ -1075,25 +1075,32 @@ void WorldgenRegistries::rebuildLookupIndices() {
     }
   }
 
-  // 注册稠密整数 BiomeId（0..N-1），按持久化 string 键地址建索引
-  biomeNames_.clear();
-  biomeIdByName_.clear();
-  auto registerBiome = [&](std::string_view name) -> std::uint16_t {
-    if (auto it = biomeIdByName_.find(name); it != biomeIdByName_.end())
-      return it->second;
-    const std::uint16_t id = static_cast<std::uint16_t>(biomeNames_.size());
-    biomeNames_.push_back(name);
-    biomeIdByName_[name] = id;
-    return id;
-  };
+  // 与全局 `BiomeRegistry` 对齐稠密整数 BiomeId（0..N-1）：
+  // 0..64 严格匹配 26.1 原版 `biomes.tsv`，额外数据包群系经 `intern()` 追加，
+  // 使 `SectionBiomes::palette` 中的 `BiomeId` 与 `WorldgenRegistries` 的查表下标 1:1 一致。
+  auto &globalBiomes = BiomeRegistry::instance();
   for (const auto &[k, _] : biomeClimates_)
-    (void)registerBiome(k);
+    (void)globalBiomes.intern(k);
   for (const auto &[k, _] : biomeGenerations_)
-    (void)registerBiome(k);
+    (void)globalBiomes.intern(k);
+  for (const auto &[k, _] : biomeSpawns_)
+    (void)globalBiomes.intern(k);
   for (const auto &[tagKey, list] : biomeTags_) {
     (void)tagKey;
     for (const std::string &b : list)
-      (void)registerBiome(b);
+      (void)globalBiomes.intern(b);
+  }
+
+  const std::size_t totalBiomes = globalBiomes.count();
+  biomeNames_.clear();
+  biomeNames_.resize(totalBiomes);
+  biomeIdByName_.clear();
+  biomeIdByName_.reserve(totalBiomes);
+  for (std::size_t i = 0; i < totalBiomes; ++i) {
+    const std::string_view canonical =
+        globalBiomes.name(static_cast<BiomeId>(i));
+    biomeNames_[i] = canonical;
+    biomeIdByName_[canonical] = static_cast<std::uint16_t>(i);
   }
 
   biomeClimatesById_.assign(biomeNames_.size(), nullptr);

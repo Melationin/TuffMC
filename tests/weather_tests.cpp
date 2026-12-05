@@ -30,10 +30,8 @@ void require(bool cond, const char *msg) {
 void setChunkUniformBiome(World &world, int chunkX, int chunkZ,
                           std::string_view biomeId) {
   for (int sy = world.minY() >> 4; sy < (world.maxY() >> 4); ++sy) {
-    auto biomes = std::make_shared<SectionBiomes>();
-    biomes->palette.emplace_back(biomeId);
-    biomes->indices.fill(0);
-    world.setSectionBiomes(chunkX, sy, chunkZ, std::move(biomes));
+    world.setSectionBiomes(chunkX, sy, chunkZ,
+                           makeUniformSectionBiomes(biomeId));
   }
 }
 

@@ -1,4 +1,5 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"

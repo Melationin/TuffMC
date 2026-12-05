@@ -106,10 +106,8 @@ bool checkRule(const char *typeId, World &world, Pos pos,
 
 void setUniformBiome(World &world, int chunkX, int chunkZ, int sectionY,
                      const char *biomeId) {
-  auto biomes = std::make_shared<SectionBiomes>();
-  biomes->palette = {std::string(biomeId)};
-  biomes->indices.fill(0);
-  world.setSectionBiomes(chunkX, sectionY, chunkZ, std::move(biomes));
+  world.setSectionBiomes(chunkX, sectionY, chunkZ,
+                         makeUniformSectionBiomes(biomeId));
 }
 
 // ===========================================================================

@@ -466,10 +466,17 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
   if (const auto *fbs =
           dynamic_cast<const FixedBiomeSource *>(biomeSource_.get())) {
     const ClimateSampler emptySampler{};
-    const std::string_view fixedBiome =
-        fbs->getNoiseBiome(0, 0, 0, emptySampler);
-    for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
-      chunk.biomes(secIdx, chunk.defaultBiome()).fill(fixedBiome);
+    const BiomeId fixedBiomeId =
+        fbs->getNoiseBiomeId(0, 0, 0, emptySampler);
+    const BiomeId defBiomeId = chunk.defaultBiomeId();
+    if (fixedBiomeId == defBiomeId) {
+      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+        chunk.biomeSections[static_cast<std::size_t>(secIdx)].reset();
+    } else {
+      const auto shared = makeUniformSectionBiomes(fixedBiomeId);
+      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+        chunk.biomeSections[static_cast<std::size_t>(secIdx)] = shared;
+    }
     return;
   }
 
@@ -486,7 +493,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
 
   if (const auto *mnbs =
           dynamic_cast<const MultiNoiseBiomeSource *>(biomeSource_.get())) {
-    std::array<std::array<std::string_view, 64>, kSectionCapacity> secCells{};
+    std::array<std::array<BiomeId, 64>, kSectionCapacity> secCells{};
     const int cappedSections = std::min(sectionCount, kSectionCapacity);
     for (int qx = 0; qx < 4; ++qx) {
       const int quartX = quartMinX + qx;
@@ -530,11 +537,11 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
         const ClimateTargetPoint basePoint =
             ClimateTargetPoint::make(baseT, baseH, baseC, baseE, baseD, baseW);
         if (yMask == 0) {
-          const std::string_view biomeId = mnbs->getNoiseBiome(basePoint);
+          const BiomeId bid = mnbs->getNoiseBiomeId(basePoint);
           for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
             for (int qy = 0; qy < 4; ++qy)
-              cells[BiomePaletteContainer::index(qx, qy, qz)] = biomeId;
+              cells[BiomePaletteContainer::index(qx, qy, qz)] = bid;
           }
           continue;
         }
@@ -564,7 +571,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
             for (int qy = 0; qy < 4; ++qy) {
               cells[BiomePaletteContainer::index(qx, qy, qz)] =
-                  params.valueAt(valueIndices[q++]);
+                  mnbs->valueBiomeIdAt(valueIndices[q++]);
             }
           }
           continue;
@@ -595,42 +602,40 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
               pt.weirdness = quantizeClimateCoord(static_cast<float>(
                   sampler.weirdness->compute(blockX, blockY, blockZ)));
             cells[BiomePaletteContainer::index(qx, qy, qz)] =
-                mnbs->getNoiseBiome(pt);
+                mnbs->getNoiseBiomeId(pt);
           }
         }
       }
     }
 
-    const std::string_view defBiome = chunk.defaultBiome();
+    const BiomeId defBiomeId = chunk.defaultBiomeId();
     for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
       const auto &cells = secCells[static_cast<std::size_t>(secIdx)];
-      const std::string_view first = cells[0];
+      const BiomeId first = cells[0];
       bool uniform = true;
       for (std::size_t i = 1; i < 64; ++i) {
-        if (cells[i].data() != first.data() && cells[i] != first) {
+        if (cells[i] != first) {
           uniform = false;
           break;
         }
       }
       if (uniform) {
-        if (first == defBiome) {
+        if (first == defBiomeId) {
           chunk.biomeSections[static_cast<std::size_t>(secIdx)].reset();
         } else {
-          auto sb = std::make_shared<SectionBiomes>();
-          sb->palette.emplace_back(first);
-          sb->indices.fill(0);
-          chunk.biomeSections[static_cast<std::size_t>(secIdx)] = std::move(sb);
+          chunk.biomeSections[static_cast<std::size_t>(secIdx)] =
+              makeUniformSectionBiomes(first);
         }
       } else {
         auto sb = std::make_shared<SectionBiomes>();
-        std::array<std::string_view, 64> palViews{};
+        std::array<BiomeId, 64> palIds{};
         std::size_t palCount = 0;
         for (std::size_t i = 0; i < 64; ++i) {
-          const std::string_view sv = cells[i];
+          const BiomeId bid = cells[i];
           std::uint8_t idx = 0;
           bool found = false;
           for (std::size_t p = 0; p < palCount; ++p) {
-            if (sv.data() == palViews[p].data() || sv == palViews[p]) {
+            if (bid == palIds[p]) {
               idx = static_cast<std::uint8_t>(p);
               found = true;
               break;
@@ -638,8 +643,8 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
           }
           if (!found) {
             idx = static_cast<std::uint8_t>(palCount);
-            palViews[palCount++] = sv;
-            sb->palette.emplace_back(sv);
+            palIds[palCount++] = bid;
+            sb->palette.push_back(bid);
           }
           sb->indices[i] = idx;
         }
@@ -655,9 +660,9 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
         auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
         const int quartMinY = (minSectionY + secIdx) << 2;
         for (int qy = 0; qy < 4; ++qy) {
-          const std::string_view biomeId = biomeSource_->getNoiseBiome(
+          const BiomeId bid = biomeSource_->getNoiseBiomeId(
               quartMinX + qx, quartMinY + qy, quartMinZ + qz, sampler);
-          biomes.set(qx, qy, qz, biomeId);
+          biomes.set(qx, qy, qz, bid);
         }
       }
     }
@@ -1168,8 +1173,7 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
   std::array<std::uint16_t, 64> presentListStack{};
   std::vector<std::uint16_t> presentListHeap;
   std::size_t presentCount = 0;
-  auto markBiome = [&](std::string_view b) {
-    const std::uint16_t biomeId = registries_.findBiomeId(b);
+  auto markBiomeId = [&](BiomeId biomeId) {
     if (biomeId != WorldgenRegistries::kInvalidBiomeId &&
         biomeId < numBiomes && allowedBiomeMask_[biomeId] &&
         presentMask[biomeId] == 0) {
@@ -1193,14 +1197,14 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
       if (!nb)
         continue;
       const int secCount = nb->sectionCount();
-      const std::string_view defBiome = nb->defaultBiome();
+      const BiomeId defBiomeId = nb->defaultBiomeId();
       for (int s = 0; s < secCount; ++s) {
         const SectionBiomes *sb =
             nb->biomeSections[static_cast<std::size_t>(s)].get();
         if (!sb || sb->palette.empty()) {
-          markBiome(defBiome);
+          markBiomeId(defBiomeId);
         } else if (sb->palette.size() == 1) {
-          markBiome(sb->palette[0]);
+          markBiomeId(sb->palette[0]);
         } else {
           std::uint64_t usedMask = 0;
           for (std::uint8_t idx : sb->indices) {
@@ -1213,7 +1217,7 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
                 static_cast<std::size_t>(std::countr_zero(usedMask));
             usedMask &= usedMask - 1;
             if (bit < palSz)
-              markBiome(sb->palette[bit]);
+              markBiomeId(sb->palette[bit]);
           }
         }
       }

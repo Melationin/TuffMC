@@ -682,10 +682,8 @@ void testWorldTimeSkyDarkenMoonAndPoiSpawners(
     for (int cx = -4; cx <= 4; ++cx) {
       for (int cz = -4; cz <= 4; ++cz) {
         for (int sy = world.minY() >> 4; sy <= (world.maxY() - 1) >> 4; ++sy) {
-          auto biomes = std::make_shared<SectionBiomes>();
-          biomes->palette = {"minecraft:plains"};
-          biomes->indices.fill(0);
-          world.setSectionBiomes(cx, sy, cz, std::move(biomes));
+          world.setSectionBiomes(cx, sy, cz,
+                                 makeUniformSectionBiomes("minecraft:plains"));
         }
       }
     }

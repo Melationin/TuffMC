@@ -423,8 +423,8 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
       if (!sec || sec->palette.empty())
         continue;
       bool paletteMatch = false;
-      for (const std::string &entry : sec->palette) {
-        if (matchesBiome(entry)) {
+      for (const BiomeId entry : sec->palette) {
+        if (matchesBiome(biomeName(entry))) {
           paletteMatch = true;
           break;
         }
@@ -439,7 +439,7 @@ int executeLocateBiome(const Context &ctx, Source &src, World &world,
                 sec->indices[static_cast<std::size_t>((qy * 4 + qz) * 4 + qx)];
             if (idx >= sec->palette.size())
               continue;
-            const std::string &b = sec->palette[idx];
+            const std::string_view b = biomeName(sec->palette[idx]);
             if (!matchesBiome(b))
               continue;
             const Pos p{(cpos.x << 4) + qx * 4, secBaseY + qy * 4,

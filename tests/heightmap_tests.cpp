@@ -527,11 +527,15 @@ void fixedHeightmapTests() {
 }
 
 void runtimeInlineAndOverflowAndWorldChunkTests() {
-  // Inline path (bits <= 9 -> zero overflow heap allocation)
-  for (int h : {1, 64, 255, 256, 384, 511}) {
+  // Inline path (all heights <= kMaxWorldHeight use zero heap allocation, no overflow vector)
+  static_assert(std::is_trivially_copyable_v<Heightmap>,
+                "Heightmap must be trivially copyable with no heap overflow vector");
+  for (int h : {1, 64, 255, 256, kMaxWorldHeight}) {
+    if (h > kMaxWorldHeight)
+      continue;
     Heightmap hm(HeightmapType::WorldSurface, -64, h);
     require(hm.heapBytes() == 0,
-            "runtime Heightmap uses inline storage with zero heap alloc for height <= 511");
+            "runtime Heightmap uses inline storage with zero heap alloc for height <= kMaxWorldHeight");
     require(hm.bits() == heightmapBitsForHeight(h),
             "runtime Heightmap bit width matches heightmapBitsForHeight");
     for (int x = 0; x < 16; ++x) {
@@ -545,15 +549,22 @@ void runtimeInlineAndOverflowAndWorldChunkTests() {
     }
   }
 
-  // Tall custom dimension overflow path (height = 1024 -> bits = 11 -> 52 words)
-  Heightmap tall(HeightmapType::WorldSurface, -64, 1024);
+  // Heights above compile-time kMaxWorldHeight are rejected cleanly.
+  bool rejectedTooTall = false;
+  try {
+    Heightmap tooTall(HeightmapType::WorldSurface, -64, kMaxWorldHeight + 16);
+    (void)tooTall;
+  } catch (const std::invalid_argument &) {
+    rejectedTooTall = true;
+  }
+  require(rejectedTooTall,
+          "Heightmap rejects height > compile-time kMaxWorldHeight");
+
+  // Compile-time FixedHeightmap template still works for arbitrary custom heights (e.g. 1024).
   FixedHeightmap<-64, 1024> fixedTall(HeightmapType::WorldSurface);
-  require(tall.bits() == 11 && fixedTall.bits() == 11,
-          "height 1024 uses 11 bits");
-  require(tall.rawData().size() == 52 && fixedTall.rawData().size() == 52,
+  require(fixedTall.bits() == 11, "FixedHeightmap<-64, 1024> uses 11 bits");
+  require(fixedTall.rawData().size() == 52,
           "11-bit 256-entry storage uses 52 longs (5 per long)");
-  require(tall.heapBytes() >= 52 * sizeof(std::uint64_t),
-          "tall custom dimension allocates overflow buffer");
 
   std::map<Pos, BlockState> tallBlocks;
   const auto tallGet = [&](int x, int y, int z) {
@@ -563,32 +574,16 @@ void runtimeInlineAndOverflowAndWorldChunkTests() {
   tallBlocks[{2, 900, 14}] = Blocks::STONE.defaultState();
   tallBlocks[{2, 959, 14}] = Blocks::GLASS.defaultState();
   tallBlocks[{7, -64, 1}] = Blocks::STONE.defaultState();
-  require(tall.update(2, 900, 14, tallBlocks[{2, 900, 14}], tallGet) &&
-              fixedTall.update(2, 900, 14, tallBlocks[{2, 900, 14}], tallGet),
-          "tall heightmap updates at y=900");
-  require(tall.update(2, 959, 14, tallBlocks[{2, 959, 14}], tallGet) &&
-              fixedTall.update(2, 959, 14, tallBlocks[{2, 959, 14}], tallGet),
-          "tall heightmap updates at y=959 (top of -64..960)");
-  require(tall.update(7, -64, 1, tallBlocks[{7, -64, 1}], tallGet) &&
-              fixedTall.update(7, -64, 1, tallBlocks[{7, -64, 1}], tallGet),
-          "tall heightmap updates at y=-64");
+  require(fixedTall.update(2, 900, 14, tallBlocks[{2, 900, 14}], tallGet),
+          "FixedHeightmap tall updates at y=900");
+  require(fixedTall.update(2, 959, 14, tallBlocks[{2, 959, 14}], tallGet),
+          "FixedHeightmap tall updates at y=959");
+  require(fixedTall.update(7, -64, 1, tallBlocks[{7, -64, 1}], tallGet),
+          "FixedHeightmap tall updates at y=-64");
   tallBlocks.erase({2, 959, 14});
-  require(tall.update(2, 959, 14, airState(), tallGet) &&
-              fixedTall.update(2, 959, 14, airState(), tallGet),
-          "tall heightmap rescans down to y=900");
-  require(tall.highestTaken(2, 14) == 900 &&
+  require(fixedTall.update(2, 959, 14, airState(), tallGet) &&
               fixedTall.highestTaken(2, 14) == 900,
-          "tall heightmap matches FixedHeightmap after rescan");
-  require(tall.rawData().size() == fixedTall.rawData().size() &&
-              std::equal(tall.rawData().begin(), tall.rawData().end(),
-                         fixedTall.rawData().begin()),
-          "tall runtime Heightmap rawData matches FixedHeightmap<-64, 1024>");
-
-  ChunkHeightmaps tallChunk(-64, 1024);
-  tallChunk.prime(960, tallGet);
-  require(tallChunk.get(HeightmapType::WorldSurface).highestTaken(2, 14) == 900 &&
-              tallChunk.get(HeightmapType::OceanFloor).highestTaken(7, 1) == -64,
-          "ChunkHeightmaps works for tall 1024-block dimension");
+          "FixedHeightmap tall rescans down to y=900");
 
   // WorldChunk value-embedded ChunkHeightmaps
   static_assert(std::is_same_v<decltype(WorldChunk::heightmaps), ChunkHeightmaps>);

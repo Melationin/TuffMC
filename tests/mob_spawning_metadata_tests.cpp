@@ -809,7 +809,8 @@ void testGetBiomeUsesBiomeManager() {
   constexpr std::uint64_t kSeed = 0x5EED5EEDULL;
   world.setSeed(kSeed);
   auto biomes = std::make_shared<SectionBiomes>();
-  biomes->palette = {"minecraft:desert", "minecraft:plains"};
+  biomes->palette = {internBiomeId("minecraft:desert"),
+                     internBiomeId("minecraft:plains")};
   for (int qy = 0; qy < 4; ++qy)
     for (int qz = 0; qz < 4; ++qz)
       for (int qx = 0; qx < 4; ++qx)
