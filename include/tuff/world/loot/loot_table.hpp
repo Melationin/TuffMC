@@ -149,6 +149,28 @@ enum class LootEntityTarget : std::uint8_t {
   AttackingPlayer = 3,
 };
 
+/// 26.1 `DataComponentExactPredicate` 单条期望值（保留 JSON 原始类型与结构，不经有损字符串化）。
+struct EntityComponentValueIR {
+  enum class Kind : std::uint8_t {
+    String = 0,
+    Bool,
+    Number,
+    JsonObject,
+    JsonArray,
+    Null,
+  };
+
+  Kind kind = Kind::String;
+  std::string stringValue;
+  bool boolValue = false;
+  double numberValue = 0.0;
+  bool isInteger = false;
+  std::int64_t integerValue = 0;
+  std::string textComponentPlain;
+  std::string rawJson;
+  std::optional<nbt::Tag> nbtValue;
+};
+
 /// 26.1 `EntityPredicate` IR（用于 `entity_properties` 与 `damage_source_properties`）。
 struct EntityPredicateIR {
   std::optional<std::string> entityTypeTag;
@@ -175,7 +197,7 @@ struct EntityPredicateIR {
   std::optional<bool> raiderIsCaptain;
   std::optional<bool> raiderHasRaid;
   std::optional<bool> fishingInOpenWater;
-  std::vector<std::pair<std::string, std::string>> exactComponents;
+  std::vector<std::pair<std::string, EntityComponentValueIR>> exactComponents;
   bool hasUnsupported = false;
 };
 

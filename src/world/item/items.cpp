@@ -37,6 +37,180 @@ std::shared_ptr<ItemComponentData> cloneOrCreateComponents(const ItemStack &s) {
   return std::make_shared<ItemComponentData>();
 }
 
+std::string canonicalComponentId(std::string_view key) {
+  if (!key.empty() && key.front() == '!')
+    key.remove_prefix(1);
+  return canonicalId(key);
+}
+
+void clearAddedComponentField(ItemComponentData &data,
+                              std::string_view canonicalKey) {
+  if (canonicalKey == "minecraft:max_stack_size") {
+    data.maxStackSize.reset();
+  } else if (canonicalKey == "minecraft:max_damage") {
+    data.maxDamage.reset();
+  } else if (canonicalKey == "minecraft:damage") {
+    data.damage = 0;
+  } else if (canonicalKey == "minecraft:unbreakable") {
+    data.unbreakable = false;
+  } else if (canonicalKey == "minecraft:custom_name") {
+    data.customName.reset();
+  } else if (canonicalKey == "minecraft:item_name") {
+    data.itemName.reset();
+  } else if (canonicalKey == "minecraft:repair_cost") {
+    data.repairCost.reset();
+  } else if (canonicalKey == "minecraft:enchantments") {
+    data.enchantments.clear();
+  } else if (canonicalKey == "minecraft:stored_enchantments") {
+    data.storedEnchantments.clear();
+  } else if (canonicalKey == "minecraft:block_state") {
+    data.blockState.clear();
+  } else if (canonicalKey == "minecraft:potion_contents") {
+    data.potionId.clear();
+    data.potionCustomColor.reset();
+    data.potionCustomEffects.clear();
+    data.potionCustomName.reset();
+  } else if (canonicalKey == "minecraft:dyed_color") {
+    data.dyedColor.reset();
+  } else if (canonicalKey == "minecraft:container") {
+    data.containerItems.clear();
+  } else if (canonicalKey == "minecraft:bundle_contents") {
+    data.bundleContents.clear();
+  } else if (canonicalKey == "minecraft:charged_projectiles") {
+    data.chargedProjectiles.clear();
+  } else if (canonicalKey == "minecraft:map_id") {
+    data.mapId.reset();
+  } else if (canonicalKey == "minecraft:writable_book_content") {
+    data.writableBookPages.clear();
+  } else if (canonicalKey == "minecraft:written_book_content") {
+    data.writtenBookContent.reset();
+  } else if (canonicalKey == "minecraft:instrument") {
+    data.instrumentId.reset();
+  } else if (canonicalKey == "minecraft:lodestone_tracker") {
+    data.lodestoneTracker.reset();
+  } else if (canonicalKey == "minecraft:firework_explosion") {
+    data.fireworkExplosion.reset();
+  } else if (canonicalKey == "minecraft:fireworks") {
+    data.fireworks.reset();
+  } else if (canonicalKey == "minecraft:use_cooldown") {
+    data.useCooldown.reset();
+  }
+  data.extraComponents.erase(std::string(canonicalKey));
+}
+
+void normalizeComponentPatch(ItemComponentData &data) {
+  if (data.removedComponents.empty())
+    return;
+  for (std::string &entry : data.removedComponents)
+    entry = canonicalComponentId(entry);
+  std::erase_if(data.removedComponents,
+                [](const std::string &s) { return s.empty(); });
+  std::sort(data.removedComponents.begin(), data.removedComponents.end());
+  data.removedComponents.erase(
+      std::unique(data.removedComponents.begin(), data.removedComponents.end()),
+      data.removedComponents.end());
+  for (const std::string &removedKey : data.removedComponents)
+    clearAddedComponentField(data, removedKey);
+}
+
+void normalizeComponentPatchForItem(ItemComponentData &data, const Item *item) {
+  normalizeComponentPatch(data);
+  if (!item || data.removedComponents.empty())
+    return;
+  std::erase_if(data.removedComponents, [item](const std::string &removedKey) {
+    return !itemPrototypeHasComponent(*item, removedKey);
+  });
+}
+
+bool needsItemComponentNormalization(const Item *item,
+                                     const ItemComponentData &data) {
+  if (data.removedComponents.empty())
+    return false;
+  for (std::size_t i = 0; i < data.removedComponents.size(); ++i) {
+    const std::string &entry = data.removedComponents[i];
+    if (entry.empty() || entry.front() == '!' ||
+        entry.find(':') == std::string::npos) {
+      return true;
+    }
+    if (i > 0 && data.removedComponents[i - 1] >= entry)
+      return true;
+    if (item && !itemPrototypeHasComponent(*item, entry))
+      return true;
+    if (data.extraComponents.contains(entry))
+      return true;
+  }
+  return false;
+}
+
+bool effectiveComponentsEmptyForItem(const Item *item,
+                                     const ItemComponentData *comp) {
+  if (!comp || comp->empty())
+    return true;
+  if (!needsItemComponentNormalization(item, *comp))
+    return false;
+  ItemComponentData copy = *comp;
+  normalizeComponentPatchForItem(copy, item);
+  return copy.empty();
+}
+
+bool effectiveComponentsEqualForItem(const Item *item,
+                                     const ItemComponentData *a,
+                                     const ItemComponentData *b) {
+  const bool aNeedsNorm = a && needsItemComponentNormalization(item, *a);
+  const bool bNeedsNorm = b && needsItemComponentNormalization(item, *b);
+  if (!aNeedsNorm && !bNeedsNorm) {
+    const bool aEmpty = !a || a->empty();
+    const bool bEmpty = !b || b->empty();
+    if (aEmpty && bEmpty)
+      return true;
+    if (aEmpty || bEmpty)
+      return false;
+    return *a == *b;
+  }
+  ItemComponentData na;
+  if (a) {
+    na = *a;
+    normalizeComponentPatchForItem(na, item);
+  }
+  ItemComponentData nb;
+  if (b) {
+    nb = *b;
+    normalizeComponentPatchForItem(nb, item);
+  }
+  if (na.empty() && nb.empty())
+    return true;
+  if (na.empty() || nb.empty())
+    return false;
+  return na == nb;
+}
+
+float sumAttributeModifierExtra(const ItemStack &stack,
+                                std::string_view attributeType) {
+  if (!stack.components)
+    return 0.0f;
+  const auto it =
+      stack.components->extraComponents.find("minecraft:attribute_modifiers");
+  if (it == stack.components->extraComponents.end() || !it->second.isList())
+    return 0.0f;
+  float total = 0.0f;
+  for (const nbt::Tag &entry : it->second.asList()) {
+    if (!entry.isCompound())
+      continue;
+    const auto typeStr = nbt_util::getString(entry, "type");
+    if (!typeStr || canonicalId(*typeStr) != attributeType)
+      continue;
+    const auto op = nbt_util::getString(entry, "operation");
+    if (op && *op != "add_value")
+      continue;
+    const nbt::Tag *amountTag = nbt_util::getField(entry, "amount");
+    if (!amountTag || !amountTag->isNumeric())
+      continue;
+    total += amountTag->isInteger() ? static_cast<float>(amountTag->asNumber())
+                                    : static_cast<float>(amountTag->asReal());
+  }
+  return total;
+}
+
 } // namespace
 
 namespace detail {
@@ -126,6 +300,51 @@ bool Item::hasTag(std::string_view tag) const {
   return itemHasTag(*this, tag).value_or(false);
 }
 
+bool ItemComponentData::isComponentRemoved(
+    std::string_view componentId) const noexcept {
+  if (removedComponents.empty() || componentId.empty())
+    return false;
+  if (componentId.front() == '!')
+    componentId.remove_prefix(1);
+  if (componentId.empty())
+    return false;
+  const bool hasNamespace = componentId.find(':') != std::string_view::npos;
+  for (const std::string &entry : removedComponents) {
+    if (hasNamespace) {
+      if (entry == componentId)
+        return true;
+    } else {
+      constexpr std::string_view kPrefix = "minecraft:";
+      if (entry.size() == kPrefix.size() + componentId.size() &&
+          std::string_view(entry).starts_with(kPrefix) &&
+          std::string_view(entry).substr(kPrefix.size()) == componentId) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void ItemComponentData::markComponentRemoved(std::string_view componentId) {
+  const std::string key = canonicalComponentId(componentId);
+  if (key.empty())
+    return;
+  clearAddedComponentField(*this, key);
+  const auto it = std::lower_bound(removedComponents.begin(),
+                                   removedComponents.end(), key);
+  if (it == removedComponents.end() || *it != key)
+    removedComponents.insert(it, key);
+}
+
+void ItemComponentData::unmarkComponentRemoved(std::string_view componentId) {
+  if (removedComponents.empty())
+    return;
+  const std::string key = canonicalComponentId(componentId);
+  if (key.empty())
+    return;
+  std::erase(removedComponents, key);
+}
+
 bool ItemComponentData::operator==(const ItemComponentData &other) const {
   if (maxStackSize != other.maxStackSize || maxDamage != other.maxDamage ||
       damage != other.damage || unbreakable != other.unbreakable ||
@@ -145,6 +364,7 @@ bool ItemComponentData::operator==(const ItemComponentData &other) const {
       lodestoneTracker != other.lodestoneTracker ||
       fireworkExplosion != other.fireworkExplosion ||
       fireworks != other.fireworks || useCooldown != other.useCooldown ||
+      removedComponents != other.removedComponents ||
       extraComponents.size() != other.extraComponents.size())
     return false;
   for (const auto &[k, v] : extraComponents) {
@@ -216,7 +436,17 @@ ItemStack::ItemStack(const Item *item, int c,
     return;
   item_ = item;
   count = c;
-  components = std::move(comp);
+  if (comp) {
+    if (comp->empty()) {
+      components.reset();
+    } else if (needsItemComponentNormalization(item_, *comp)) {
+      auto normalized = std::make_shared<ItemComponentData>(*comp);
+      normalizeComponentPatchForItem(*normalized, item_);
+      components = normalized->empty() ? nullptr : std::move(normalized);
+    } else {
+      components = std::move(comp);
+    }
+  }
 }
 
 ItemStack::ItemStack(const Item &item, int c,
@@ -244,23 +474,33 @@ void ItemStack::setItem(const Item *item) {
 }
 
 int ItemStack::maxStackSize() const {
-  if (components && components->maxStackSize)
-    return std::clamp(*components->maxStackSize, 1, 99);
+  if (components) {
+    if (components->isComponentRemoved("minecraft:max_stack_size"))
+      return 1;
+    if (components->maxStackSize)
+      return std::clamp(*components->maxStackSize, 1, 99);
+  }
   if (const Item *it = item())
     return it->maxStackSize();
   return 64;
 }
 
 int ItemStack::maxDamage() const {
-  if (components && components->maxDamage)
-    return std::max(0, *components->maxDamage);
+  if (components) {
+    if (components->isComponentRemoved("minecraft:max_damage"))
+      return 0;
+    if (components->maxDamage)
+      return std::max(0, *components->maxDamage);
+  }
   if (const Item *it = item())
     return it->maxDamage();
   return 0;
 }
 
 int ItemStack::damageValue() const {
-  return components ? std::max(0, components->damage) : 0;
+  if (!components || components->isComponentRemoved("minecraft:damage"))
+    return 0;
+  return std::max(0, components->damage);
 }
 
 bool ItemStack::isDamaged() const {
@@ -268,11 +508,20 @@ bool ItemStack::isDamaged() const {
 }
 
 bool ItemStack::isDamageableItem() const {
-  return !empty() && maxDamage() > 0 && !isUnbreakable();
+  if (empty())
+    return false;
+  if (components &&
+      (components->isComponentRemoved("minecraft:max_damage") ||
+       components->isComponentRemoved("minecraft:damage"))) {
+    return false;
+  }
+  return maxDamage() > 0 && !isUnbreakable();
 }
 
 bool ItemStack::isUnbreakable() const {
-  return components && components->unbreakable;
+  return components &&
+         !components->isComponentRemoved("minecraft:unbreakable") &&
+         components->unbreakable;
 }
 
 bool ItemStack::hurtAndBreak(int amount, bool instabuild) {
@@ -315,17 +564,14 @@ bool ItemStack::isSameItemSameComponents(const ItemStack &other) const {
     return true;
   if (empty() || other.empty() || item_ != other.item_)
     return false;
-  const bool aEmpty = !components || components->empty();
-  const bool bEmpty = !other.components || other.components->empty();
-  if (aEmpty && bEmpty)
-    return true;
-  if (aEmpty || bEmpty)
-    return false;
-  return *components == *other.components;
+  return effectiveComponentsEqualForItem(item_, components.get(),
+                                         other.components.get());
 }
 
 bool ItemStack::isValidRepairItem(const ItemStack &repairItem) const {
   if (empty() || repairItem.empty() || !item_)
+    return false;
+  if (components && components->isComponentRemoved("minecraft:repairable"))
     return false;
   const std::string_view mat = item_->repairMaterial();
   if (mat.empty())
@@ -356,7 +602,8 @@ float ItemStack::compostChance() const {
 }
 
 int ItemStack::enchantmentLevel(std::string_view enchantmentId) const {
-  if (!components || components->enchantments.empty())
+  if (!components || components->enchantments.empty() ||
+      components->isComponentRemoved("minecraft:enchantments"))
     return 0;
   const std::string key = canonicalId(enchantmentId);
   const auto it = components->enchantments.find(key);
@@ -364,7 +611,7 @@ int ItemStack::enchantmentLevel(std::string_view enchantmentId) const {
 }
 
 bool ItemStack::hasNonEmptyComponents() const {
-  return components && !components->empty();
+  return !effectiveComponentsEmptyForItem(item_, components.get());
 }
 
 bool ItemStack::operator==(const ItemStack &other) const {
@@ -372,13 +619,8 @@ bool ItemStack::operator==(const ItemStack &other) const {
     return true;
   if (empty() || other.empty() || item_ != other.item_ || count != other.count)
     return false;
-  const bool aEmpty = !components || components->empty();
-  const bool bEmpty = !other.components || other.components->empty();
-  if (aEmpty && bEmpty)
-    return true;
-  if (aEmpty || bEmpty)
-    return false;
-  return *components == *other.components;
+  return effectiveComponentsEqualForItem(item_, components.get(),
+                                         other.components.get());
 }
 
 ItemStack itemStack(std::string_view id, int count) {
@@ -399,6 +641,8 @@ float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
                        const WorldTagBundle *tags) {
   if (stack.empty())
     return 1.0f;
+  if (stack.components && stack.components->isComponentRemoved("minecraft:tool"))
+    return 1.0f;
   const Item *it = stack.item();
   if (!it)
     return 1.0f;
@@ -408,6 +652,8 @@ float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
 bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state,
                                const WorldTagBundle *tags) {
   if (stack.empty())
+    return false;
+  if (stack.components && stack.components->isComponentRemoved("minecraft:tool"))
     return false;
   const Item *it = stack.item();
   return it && it->isCorrectToolForDrops(state, tags);
@@ -447,10 +693,313 @@ int itemFuelBurnTime(const ItemStack &stack) {
 
 bool isFuelItem(const ItemStack &stack) { return itemFuelBurnTime(stack) > 0; }
 
+bool isItemComponentPersistent(std::string_view componentId) noexcept {
+  if (!componentId.empty() && componentId.front() == '!')
+    componentId.remove_prefix(1);
+  if (componentId.empty())
+    return false;
+  if (componentId.starts_with("minecraft:"))
+    componentId.remove_prefix(10);
+  // Vanilla 26.1 DataComponents.java: the exact 3 transient (non-persistent)
+  // DataComponentTypes registered without `.persistent(...)`.
+  return componentId != "creative_slot_lock" &&
+         componentId != "additional_trade_cost" &&
+         componentId != "map_post_processing";
+}
+
+bool itemPrototypeHasComponent(const Item &it, std::string_view componentId) {
+  if (componentId.empty())
+    return false;
+  const std::string key = canonicalComponentId(componentId);
+  if (key.empty())
+    return false;
+  // DataComponents.COMMON_ITEM_COMPONENTS + Item.Properties defaults.
+  if (key == "minecraft:max_stack_size")
+    return it.maxStackSize() > 0;
+  if (key == "minecraft:lore" || key == "minecraft:enchantments" ||
+      key == "minecraft:repair_cost" || key == "minecraft:use_effects" ||
+      key == "minecraft:attribute_modifiers" || key == "minecraft:rarity" ||
+      key == "minecraft:break_sound" || key == "minecraft:tooltip_display" ||
+      key == "minecraft:swing_animation" || key == "minecraft:item_name" ||
+      key == "minecraft:item_model") {
+    return true;
+  }
+  if (key == "minecraft:max_damage" || key == "minecraft:damage")
+    return it.maxDamage() > 0;
+  if (key == "minecraft:food")
+    return it.isFood();
+  if (key == "minecraft:consumable") {
+    return it.isFood() || &it == &Items::POTION || &it == &Items::MILK_BUCKET ||
+           &it == &Items::HONEY_BOTTLE || &it == &Items::OMINOUS_BOTTLE ||
+           (it.consumeSeconds() > 0.0f &&
+            (it.useAnim() == ItemUseAnim::Eat ||
+             it.useAnim() == ItemUseAnim::Drink));
+  }
+  if (key == "minecraft:tool")
+    return !it.toolRules().empty();
+  if (key == "minecraft:weapon")
+    return it.weaponDamagePerAttack() > 0;
+  if (key == "minecraft:use_cooldown")
+    return it.useCooldownSeconds() > 0.0f;
+  if (key == "minecraft:use_remainder")
+    return !it.useRemainderItem().empty();
+  if (key == "minecraft:repairable")
+    return !it.repairMaterial().empty();
+  if (key == "minecraft:equippable")
+    return it.equipSlot() != EquipSlotKind::None;
+  if (key == "minecraft:glider")
+    return it.glider();
+  if (key == "minecraft:blocks_attacks")
+    return it.blocksAttacks();
+  if (key == "minecraft:enchantable")
+    return it.enchantableValue() > 0;
+  if (key == "minecraft:damage_resistant")
+    return it.fireResistant();
+  if (key == "minecraft:potion_contents") {
+    return it.behavior() == ItemBehaviorKind::Potion ||
+           it.behavior() == ItemBehaviorKind::SplashPotion ||
+           it.behavior() == ItemBehaviorKind::LingeringPotion ||
+           it.behavior() == ItemBehaviorKind::TippedArrow;
+  }
+  if (key == "minecraft:bundle_contents")
+    return it.behavior() == ItemBehaviorKind::Bundle;
+  if (key == "minecraft:charged_projectiles")
+    return it.behavior() == ItemBehaviorKind::Crossbow;
+  if (key == "minecraft:stored_enchantments")
+    return &it == &Items::ENCHANTED_BOOK;
+  if (key == "minecraft:writable_book_content")
+    return it.behavior() == ItemBehaviorKind::WritableBook;
+  if (key == "minecraft:ominous_bottle_amplifier")
+    return &it == &Items::OMINOUS_BOTTLE;
+  if (key == "minecraft:suspicious_stew_effects")
+    return &it == &Items::SUSPICIOUS_STEW;
+  if (key == "minecraft:fireworks")
+    return it.behavior() == ItemBehaviorKind::FireworkRocket;
+  if (key == "minecraft:banner_patterns")
+    return it.behavior() == ItemBehaviorKind::Banner ||
+           it.behavior() == ItemBehaviorKind::Shield;
+  if (key == "minecraft:pot_decorations")
+    return &it == &Items::DECORATED_POT;
+  if (key == "minecraft:instrument")
+    return it.behavior() == ItemBehaviorKind::Instrument;
+  return false;
+}
+
+bool itemIsComponentRemoved(const ItemStack &stack,
+                            std::string_view componentId) noexcept {
+  return stack.components && stack.components->isComponentRemoved(componentId);
+}
+
+bool itemHasComponent(const ItemStack &stack, std::string_view componentId) {
+  if (stack.empty() || !stack.item() || componentId.empty())
+    return false;
+  const std::string key = canonicalComponentId(componentId);
+  if (key.empty())
+    return false;
+  if (stack.components && stack.components->isComponentRemoved(key))
+    return false;
+  if (stack.components) {
+    const auto &c = *stack.components;
+    if (key == "minecraft:max_stack_size" && c.maxStackSize)
+      return true;
+    if (key == "minecraft:max_damage" && c.maxDamage)
+      return true;
+    if (key == "minecraft:damage" && c.damage > 0)
+      return true;
+    if (key == "minecraft:unbreakable" && c.unbreakable)
+      return true;
+    if (key == "minecraft:custom_name" && c.customName)
+      return true;
+    if (key == "minecraft:item_name" && c.itemName)
+      return true;
+    if (key == "minecraft:repair_cost" && c.repairCost)
+      return true;
+    if (key == "minecraft:enchantments" && !c.enchantments.empty())
+      return true;
+    if (key == "minecraft:stored_enchantments" && !c.storedEnchantments.empty())
+      return true;
+    if (key == "minecraft:block_state" && !c.blockState.empty())
+      return true;
+    if (key == "minecraft:potion_contents" &&
+        (!c.potionId.empty() || c.potionCustomColor ||
+         !c.potionCustomEffects.empty() || c.potionCustomName))
+      return true;
+    if (key == "minecraft:dyed_color" && c.dyedColor)
+      return true;
+    if (key == "minecraft:container" && !c.containerItems.empty())
+      return true;
+    if (key == "minecraft:bundle_contents" && !c.bundleContents.empty())
+      return true;
+    if (key == "minecraft:charged_projectiles" && !c.chargedProjectiles.empty())
+      return true;
+    if (key == "minecraft:map_id" && c.mapId)
+      return true;
+    if (key == "minecraft:writable_book_content" && !c.writableBookPages.empty())
+      return true;
+    if (key == "minecraft:written_book_content" && c.writtenBookContent)
+      return true;
+    if (key == "minecraft:instrument" && c.instrumentId)
+      return true;
+    if (key == "minecraft:lodestone_tracker" && c.lodestoneTracker)
+      return true;
+    if (key == "minecraft:firework_explosion" && c.fireworkExplosion)
+      return true;
+    if (key == "minecraft:fireworks" && c.fireworks)
+      return true;
+    if (key == "minecraft:use_cooldown" && c.useCooldown)
+      return true;
+    if (c.extraComponents.contains(key))
+      return true;
+  }
+  return itemPrototypeHasComponent(*stack.item(), key);
+}
+
+bool itemIsFood(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return false;
+  if (itemIsComponentRemoved(stack, "minecraft:food"))
+    return false;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:food"))
+    return true;
+  return stack.item()->isFood();
+}
+
+int itemFoodNutrition(const ItemStack &stack) {
+  if (!itemIsFood(stack))
+    return 0;
+  if (stack.components) {
+    const auto it = stack.components->extraComponents.find("minecraft:food");
+    if (it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      return static_cast<int>(
+          std::max<std::int64_t>(0, nbt_util::getInt(it->second, "nutrition").value_or(0)));
+    }
+  }
+  return stack.item()->nutrition();
+}
+
+float itemFoodSaturation(const ItemStack &stack) {
+  if (!itemIsFood(stack))
+    return 0.0f;
+  if (stack.components) {
+    const auto it = stack.components->extraComponents.find("minecraft:food");
+    if (it != stack.components->extraComponents.end() && it->second.isCompound()) {
+      const nbt::Tag *satTag = nbt_util::getField(it->second, "saturation");
+      if (satTag && satTag->isNumeric()) {
+        return satTag->isInteger() ? static_cast<float>(satTag->asNumber())
+                                   : static_cast<float>(satTag->asReal());
+      }
+      return 0.0f;
+    }
+  }
+  return stack.item()->saturation();
+}
+
+bool itemCanAlwaysEat(const ItemStack &stack) {
+  if (!itemIsFood(stack))
+    return false;
+  if (stack.components) {
+    const auto it = stack.components->extraComponents.find("minecraft:food");
+    if (it != stack.components->extraComponents.end() && it->second.isCompound())
+      return nbt_util::getBool(it->second, "can_always_eat").value_or(false);
+  }
+  return stack.item()->canAlwaysEat();
+}
+
+bool itemIsConsumable(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return false;
+  if (itemIsComponentRemoved(stack, "minecraft:consumable"))
+    return false;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:consumable"))
+    return true;
+  return itemPrototypeHasComponent(*stack.item(), "minecraft:consumable");
+}
+
+float itemConsumeSeconds(const ItemStack &stack) {
+  if (!itemIsConsumable(stack))
+    return 0.0f;
+  if (stack.components) {
+    const auto it =
+        stack.components->extraComponents.find("minecraft:consumable");
+    if (it != stack.components->extraComponents.end() &&
+        it->second.isCompound()) {
+      const nbt::Tag *secTag =
+          nbt_util::getField(it->second, "consume_seconds");
+      if (secTag && secTag->isNumeric()) {
+        const float sec = secTag->isInteger()
+                              ? static_cast<float>(secTag->asNumber())
+                              : static_cast<float>(secTag->asReal());
+        return std::max(0.0f, sec);
+      }
+      return 1.6f;
+    }
+  }
+  const float base = stack.item()->consumeSeconds();
+  return base > 0.0f ? base : 1.6f;
+}
+
+float itemAttackDamageBonus(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return 0.0f;
+  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
+    return 0.0f;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
+    return sumAttributeModifierExtra(stack, "minecraft:attack_damage");
+  return stack.item()->attackDamageBonus();
+}
+
+float itemAttackSpeedModifier(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return 0.0f;
+  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
+    return 0.0f;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
+    return sumAttributeModifierExtra(stack, "minecraft:attack_speed");
+  return stack.item()->attackSpeedModifier();
+}
+
+float itemArmorValue(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return 0.0f;
+  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
+    return 0.0f;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
+    return sumAttributeModifierExtra(stack, "minecraft:armor");
+  return stack.item()->armorValue();
+}
+
+float itemArmorToughness(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return 0.0f;
+  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
+    return 0.0f;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
+    return sumAttributeModifierExtra(stack, "minecraft:armor_toughness");
+  return stack.item()->armorToughness();
+}
+
+float itemKnockbackResistance(const ItemStack &stack) {
+  if (stack.empty() || !stack.item())
+    return 0.0f;
+  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
+    return 0.0f;
+  if (stack.components &&
+      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
+    return sumAttributeModifierExtra(stack, "minecraft:knockback_resistance");
+  return stack.item()->knockbackResistance();
+}
+
 ItemStack withItemDamage(ItemStack stack, int damage) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:damage");
   data->damage = std::max(0, damage);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -460,6 +1009,8 @@ ItemStack withItemUnbreakable(ItemStack stack, bool unbreakable) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  if (unbreakable)
+    data->unmarkComponentRemoved("minecraft:unbreakable");
   data->unbreakable = unbreakable;
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -469,6 +1020,7 @@ ItemStack withItemCustomName(ItemStack stack, std::string name) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:custom_name");
   data->customName = std::move(name);
   stack.components = std::move(data);
   return stack;
@@ -479,6 +1031,8 @@ ItemStack withItemBlockState(ItemStack stack,
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  if (!props.empty())
+    data->unmarkComponentRemoved("minecraft:block_state");
   data->blockState = std::move(props);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -490,10 +1044,12 @@ ItemStack withItemEnchantment(ItemStack stack, std::string enchantmentId,
     return stack;
   auto data = cloneOrCreateComponents(stack);
   const std::string key = canonicalId(enchantmentId);
-  if (level <= 0)
+  if (level <= 0) {
     data->enchantments.erase(key);
-  else
+  } else {
+    data->unmarkComponentRemoved("minecraft:enchantments");
     data->enchantments[key] = level;
+  }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -502,6 +1058,7 @@ ItemStack withItemMapId(ItemStack stack, int mapId) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:map_id");
   data->mapId = mapId;
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -512,6 +1069,8 @@ ItemStack withItemWritableBook(ItemStack stack,
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  if (!pages.empty())
+    data->unmarkComponentRemoved("minecraft:writable_book_content");
   data->writableBookPages = std::move(pages);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -521,6 +1080,7 @@ ItemStack withItemWrittenBook(ItemStack stack, WrittenBookContent content) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:written_book_content");
   data->writtenBookContent = std::move(content);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -530,10 +1090,12 @@ ItemStack withItemInstrument(ItemStack stack, std::string instrumentId) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  if (instrumentId.empty())
+  if (instrumentId.empty()) {
     data->instrumentId.reset();
-  else
+  } else {
+    data->unmarkComponentRemoved("minecraft:instrument");
     data->instrumentId = canonicalId(instrumentId);
+  }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -542,6 +1104,7 @@ ItemStack withItemLodestoneTracker(ItemStack stack, LodestoneTracker tracker) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:lodestone_tracker");
   data->lodestoneTracker = std::move(tracker);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -551,6 +1114,7 @@ ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
+  data->unmarkComponentRemoved("minecraft:fireworks");
   data->fireworks = std::move(fireworks);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -564,6 +1128,7 @@ ItemStack withItemUseCooldown(ItemStack stack, float seconds,
   if (seconds <= 0.0f) {
     data->useCooldown.reset();
   } else {
+    data->unmarkComponentRemoved("minecraft:use_cooldown");
     UseCooldownData cd;
     cd.seconds = seconds;
     if (cooldownGroup && !cooldownGroup->empty())
@@ -579,7 +1144,20 @@ ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items) 
     return stack;
   auto data = cloneOrCreateComponents(stack);
   std::erase_if(items, [](const ItemStack &s) { return s.empty(); });
+  if (!items.empty())
+    data->unmarkComponentRemoved("minecraft:bundle_contents");
   data->bundleContents = std::move(items);
+  stack.components = data->empty() ? nullptr : std::move(data);
+  return stack;
+}
+
+ItemStack withRemovedItemComponent(ItemStack stack,
+                                   std::string_view componentId) {
+  if (stack.empty())
+    return stack;
+  auto data = cloneOrCreateComponents(stack);
+  data->markComponentRemoved(componentId);
+  normalizeComponentPatchForItem(*data, stack.item());
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -587,6 +1165,7 @@ ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items) 
 ItemStack withItemComponents(ItemStack stack, ItemComponentData data) {
   if (stack.empty())
     return stack;
+  normalizeComponentPatchForItem(data, stack.item());
   if (data.empty())
     stack.components.reset();
   else

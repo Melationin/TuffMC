@@ -423,21 +423,43 @@ bool PoiSection::matchesOccupancy(PackedPoiEntry entry,
   return false;
 }
 
-std::uint32_t
-PoiChunkColumn::candidateSections(std::uint32_t queryTypeMask) const noexcept {
+PoiSectionBitset
+PoiChunkColumn::candidateSectionMask(std::uint32_t queryTypeMask) const noexcept {
+  PoiSectionBitset result{};
   std::uint32_t activeTypes = typeMask & queryTypeMask;
   if (activeTypes == 0)
-    return 0;
+    return result;
   // Fast single-bit path (nether_portal, home, lightning_rod, etc.)
   if (std::has_single_bit(activeTypes))
-    return sectionMasksByType[static_cast<std::size_t>(std::countr_zero(activeTypes))];
-  std::uint32_t result = 0;
+    return sectionMasksByType[static_cast<std::size_t>(
+        std::countr_zero(activeTypes))];
   while (activeTypes != 0) {
     const unsigned bit = static_cast<unsigned>(std::countr_zero(activeTypes));
     result |= sectionMasksByType[bit];
     activeTypes &= activeTypes - 1u;
   }
   return result;
+}
+
+bool PoiChunkColumn::hasCandidateSection(std::uint32_t queryTypeMask,
+                                         int sectionIndex) const noexcept {
+  if (sectionIndex < 0 ||
+      static_cast<std::size_t>(sectionIndex) >= kPoiMaxSections)
+    return false;
+  std::uint32_t activeTypes = typeMask & queryTypeMask;
+  while (activeTypes != 0) {
+    const unsigned bit = static_cast<unsigned>(std::countr_zero(activeTypes));
+    if (sectionMasksByType[bit].test(sectionIndex))
+      return true;
+    activeTypes &= activeTypes - 1u;
+  }
+  return false;
+}
+
+std::uint32_t
+PoiChunkColumn::candidateSections(std::uint32_t queryTypeMask) const noexcept {
+  return static_cast<std::uint32_t>(
+      candidateSectionMask(queryTypeMask).words[0] & 0xFFFFFFFFu);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,9 +588,10 @@ std::vector<std::uint8_t> encodePoiChunk(int chunkX, int chunkZ, int minSectionY
   nbt::RootTag root{"", nbt::Tag::makeCompound()};
 
   nbt::Tag sectionsTag = nbt::Tag::makeCompound();
-  for (int si = 0; si < sectionCount && si < static_cast<int>(kPoiSectionCapacity);
-       ++si) {
-    const PoiSection *section = column.sections[si].get();
+  const int limit =
+      std::min(sectionCount, static_cast<int>(column.sections.size()));
+  for (int si = 0; si < limit; ++si) {
+    const PoiSection *section = column.sections[static_cast<std::size_t>(si)].get();
     if (!section || (section->empty() && !section->valid))
       continue;
     if (section->empty())
@@ -642,12 +665,14 @@ void savePoiChunkToRegion(const std::filesystem::path &poiDir, int chunkX,
 PoiStorage::PoiStorage(int minY, int maxY)
     : minY_(minY), maxY_(maxY),
       sectionCount_(std::clamp(((maxY - minY) + 15) / 16, 1,
-                               static_cast<int>(kPoiSectionCapacity))) {
+                               static_cast<int>(kPoiMaxSections))) {
   ensurePoiStateTable();
 }
 
 PoiChunkColumn &PoiStorage::getOrCreateColumn(int chunkX, int chunkZ) {
-  return columns_[chunkKey(chunkX, chunkZ)];
+  PoiChunkColumn &col = columns_[chunkKey(chunkX, chunkZ)];
+  col.ensureSectionCapacity(sectionCount_);
+  return col;
 }
 
 void PoiStorage::markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col) {
@@ -659,38 +684,39 @@ void PoiStorage::markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col) {
 
 void PoiStorage::refreshColumnSectionMasks(PoiChunkColumn &col,
                                            int sectionIndex) {
-  const std::uint32_t secBit = std::uint32_t{1} << sectionIndex;
-  const PoiSection *sec = col.sections[sectionIndex].get();
+  if (sectionIndex < 0 || sectionIndex >= sectionCount_)
+    return;
+  const PoiSection *sec = col.sectionAt(sectionIndex);
   if (!sec || sec->empty()) {
-    col.nonEmptyMask &= ~secBit;
+    col.nonEmptyMask.reset(sectionIndex);
     for (std::size_t t = 0; t < kPoiTypeCount; ++t) {
-      if (col.sectionMasksByType[t] & secBit) {
-        col.sectionMasksByType[t] &= ~secBit;
-        if (col.sectionMasksByType[t] == 0)
+      if (col.sectionMasksByType[t].test(sectionIndex)) {
+        col.sectionMasksByType[t].reset(sectionIndex);
+        if (col.sectionMasksByType[t].none())
           col.typeMask &= ~(std::uint32_t{1} << t);
       }
     }
     if (sec && sec->valid)
-      col.validMask |= secBit;
+      col.validMask.set(sectionIndex);
     else
-      col.validMask &= ~secBit;
+      col.validMask.reset(sectionIndex);
     return;
   }
 
-  col.nonEmptyMask |= secBit;
+  col.nonEmptyMask.set(sectionIndex);
   if (sec->valid)
-    col.validMask |= secBit;
+    col.validMask.set(sectionIndex);
   else
-    col.validMask &= ~secBit;
+    col.validMask.reset(sectionIndex);
 
   for (std::size_t t = 0; t < kPoiTypeCount; ++t) {
     const std::uint32_t tBit = std::uint32_t{1} << t;
     if (sec->typeMask & tBit) {
-      col.sectionMasksByType[t] |= secBit;
+      col.sectionMasksByType[t].set(sectionIndex);
       col.typeMask |= tBit;
-    } else if (col.sectionMasksByType[t] & secBit) {
-      col.sectionMasksByType[t] &= ~secBit;
-      if (col.sectionMasksByType[t] == 0)
+    } else if (col.sectionMasksByType[t].test(sectionIndex)) {
+      col.sectionMasksByType[t].reset(sectionIndex);
+      if (col.sectionMasksByType[t].none())
         col.typeMask &= ~tBit;
     }
   }
@@ -698,12 +724,13 @@ void PoiStorage::refreshColumnSectionMasks(PoiChunkColumn &col,
 
 PoiSection &PoiStorage::getOrCreateSection(PoiChunkColumn &col, int sectionIndex,
                                            bool markValid) {
-  auto &ptr = col.sections[sectionIndex];
+  col.ensureSectionCapacity(sectionIndex + 1);
+  auto &ptr = col.sections[static_cast<std::size_t>(sectionIndex)];
   if (!ptr)
     ptr = std::make_unique<PoiSection>();
   if (markValid && !ptr->valid) {
     ptr->valid = true;
-    col.validMask |= (std::uint32_t{1} << sectionIndex);
+    col.validMask.set(sectionIndex);
   }
   return *ptr;
 }
@@ -745,7 +772,7 @@ bool PoiStorage::remove(PoiPos pos) {
   if (colIt == columns_.end())
     return false;
   PoiChunkColumn *col = &colIt->second;
-  PoiSection *sec = col->sections[si].get();
+  PoiSection *sec = col->sectionAt(si);
   if (!sec || !sec->remove(localPosFor(pos, si)))
     return false;
   refreshColumnSectionMasks(*col, si);
@@ -771,8 +798,7 @@ bool PoiStorage::isSectionValid(int chunkX, int chunkZ,
   if (sectionIndex < 0 || sectionIndex >= sectionCount_)
     return false;
   const PoiChunkColumn *col = findColumn(chunkX, chunkZ);
-  return col != nullptr &&
-         (col->validMask & (std::uint32_t{1} << sectionIndex)) != 0;
+  return col != nullptr && col->validMask.test(sectionIndex);
 }
 
 void PoiStorage::markSectionValidEmpty(int chunkX, int chunkZ,
@@ -783,8 +809,7 @@ void PoiStorage::markSectionValidEmpty(int chunkX, int chunkZ,
   if (colIt == columns_.end())
     return;
   PoiChunkColumn *col = &colIt->second;
-  const std::uint32_t secBit = std::uint32_t{1} << sectionIndex;
-  if (PoiSection *sec = col->sections[sectionIndex].get()) {
+  if (PoiSection *sec = col->sectionAt(sectionIndex)) {
     const bool changed = !sec->empty() || !sec->valid;
     if (!sec->empty()) {
       sec->clear();
@@ -795,7 +820,7 @@ void PoiStorage::markSectionValidEmpty(int chunkX, int chunkZ,
     if (changed)
       markColumnDirty(chunkX, chunkZ, *col);
   } else {
-    col->validMask |= secBit;
+    col->validMask.set(sectionIndex);
   }
 }
 
@@ -850,7 +875,7 @@ void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
     for (PackedPoiEntry entry : dsec.entries) {
       sec->add(entry.localPos(), entry.type(), entry.freeTickets());
     }
-    col.sections[si] = std::move(sec);
+    col.sections[static_cast<std::size_t>(si)] = std::move(sec);
     refreshColumnSectionMasks(col, si);
   }
   col.dirty = false;
@@ -890,10 +915,9 @@ PoiTypeId PoiStorage::getType(PoiPos pos) const noexcept {
   if (!col)
     return PoiTypeId::None;
   const int si = sectionIndexForY(pos.y);
-  if (si < 0 || si >= sectionCount_ ||
-      (col->nonEmptyMask & (std::uint32_t{1} << si)) == 0)
+  if (si < 0 || si >= sectionCount_ || !col->nonEmptyMask.test(si))
     return PoiTypeId::None;
-  const PoiSection *sec = col->sections[si].get();
+  const PoiSection *sec = col->sectionAt(si);
   if (!sec)
     return PoiTypeId::None;
   if (auto idx = sec->findIndex(localPosFor(pos, si)))
@@ -910,7 +934,7 @@ std::uint8_t PoiStorage::freeTickets(PoiPos pos) const noexcept {
   const int si = sectionIndexForY(pos.y);
   if (si < 0 || si >= sectionCount_)
     return 0;
-  const PoiSection *sec = col->sections[si].get();
+  const PoiSection *sec = col->sectionAt(si);
   if (!sec)
     return 0;
   if (auto idx = sec->findIndex(localPosFor(pos, si)))
@@ -928,7 +952,7 @@ bool PoiStorage::acquireTicket(PoiPos pos) {
   const int si = sectionIndexForY(pos.y);
   if (si < 0 || si >= sectionCount_)
     return false;
-  PoiSection *sec = col->sections[si].get();
+  PoiSection *sec = col->sectionAt(si);
   if (!sec)
     return false;
   auto idx = sec->findIndex(localPosFor(pos, si));
@@ -955,7 +979,7 @@ bool PoiStorage::releaseTicket(PoiPos pos) {
   const int si = sectionIndexForY(pos.y);
   if (si < 0 || si >= sectionCount_)
     return false;
-  PoiSection *sec = col->sections[si].get();
+  PoiSection *sec = col->sectionAt(si);
   if (!sec)
     return false;
   auto idx = sec->findIndex(localPosFor(pos, si));
@@ -1020,13 +1044,10 @@ void PoiStorage::collectInChunk(int chunkX, int chunkZ, std::uint32_t typeMask,
   const PoiChunkColumn *col = findColumn(chunkX, chunkZ);
   if (!col)
     return;
-  std::uint32_t secMask = col->candidateSections(typeMask);
-  while (secMask != 0) {
-    const int si = std::countr_zero(secMask);
-    secMask &= secMask - 1u;
-    const PoiSection *sec = col->sections[si].get();
+  col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
+    const PoiSection *sec = col->sectionAt(si);
     if (!sec)
-      continue;
+      return;
     for (PackedPoiEntry entry : sec->entries) {
       if ((poiTypeMask(entry.type()) & typeMask) == 0)
         continue;
@@ -1035,28 +1056,25 @@ void PoiStorage::collectInChunk(int chunkX, int chunkZ, std::uint32_t typeMask,
       out.push_back(PoiMatch{worldPosFor(chunkX, chunkZ, si, entry.localPos()),
                              entry.type(), entry.freeTickets()});
     }
-  }
+  });
 }
 
 void PoiStorage::enqueueColumnCandidateSections(
     int chunkX, int chunkZ, const PoiChunkColumn &col, std::uint32_t typeMask,
     PoiPos center, std::vector<QueuedSection> &queue) const {
-  std::uint32_t secMask = col.candidateSections(typeMask);
-  while (secMask != 0) {
-    const int si = std::countr_zero(secMask);
-    secMask &= secMask - 1u;
-    const PoiSection *sec = col.sections[si].get();
+  col.candidateSectionMask(typeMask).forEachSetBit([&](int si) {
+    const PoiSection *sec = col.sectionAt(si);
     if (!sec)
-      continue;
+      return;
     const std::int64_t d2 =
         minSectionDistSq(center, chunkX, sectionBaseY(si), chunkZ);
     queue.push_back(QueuedSection{d2, chunkX, chunkZ,
-                                  static_cast<std::uint8_t>(si), sec});
+                                  static_cast<std::uint16_t>(si), sec});
     std::push_heap(queue.begin(), queue.end(),
                    [](const QueuedSection &a, const QueuedSection &b) {
                      return a.minDistSq > b.minDistSq;
                    });
-  }
+  });
 }
 
 void PoiStorage::collectInSquare(PoiPos center, int radius,
@@ -1075,13 +1093,10 @@ void PoiStorage::collectInSquare(PoiPos center, int radius,
       const PoiChunkColumn *col = findColumn(cx, cz);
       if (!col)
         continue;
-      std::uint32_t secMask = col->candidateSections(typeMask);
-      while (secMask != 0) {
-        const int si = std::countr_zero(secMask);
-        secMask &= secMask - 1u;
-        const PoiSection *sec = col->sections[si].get();
+      col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
+        const PoiSection *sec = col->sectionAt(si);
         if (!sec)
-          continue;
+          return;
         for (PackedPoiEntry entry : sec->entries) {
           if ((poiTypeMask(entry.type()) & typeMask) == 0 ||
               !PoiSection::matchesOccupancy(entry, occupancy))
@@ -1092,7 +1107,7 @@ void PoiStorage::collectInSquare(PoiPos center, int radius,
             out.push_back(PoiMatch{p, entry.type(), entry.freeTickets()});
           }
         }
-      }
+      });
     }
   }
 }
@@ -1117,15 +1132,12 @@ void PoiStorage::collectInRange(PoiPos center, int radius,
       const PoiChunkColumn *col = findColumn(cx, cz);
       if (!col)
         continue;
-      std::uint32_t secMask = col->candidateSections(typeMask);
-      while (secMask != 0) {
-        const int si = std::countr_zero(secMask);
-        secMask &= secMask - 1u;
+      col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
         if (minSectionDistSq(center, cx, sectionBaseY(si), cz) > rSq)
-          continue;
-        const PoiSection *sec = col->sections[si].get();
+          return;
+        const PoiSection *sec = col->sectionAt(si);
         if (!sec)
-          continue;
+          return;
         for (PackedPoiEntry entry : sec->entries) {
           if ((poiTypeMask(entry.type()) & typeMask) == 0 ||
               !PoiSection::matchesOccupancy(entry, occupancy))
@@ -1134,7 +1146,7 @@ void PoiStorage::collectInRange(PoiPos center, int radius,
           if (distSq64(center, p) <= rSq)
             out.push_back(PoiMatch{p, entry.type(), entry.freeTickets()});
         }
-      }
+      });
     }
   }
 }
@@ -1158,15 +1170,12 @@ std::size_t PoiStorage::countInRange(PoiPos center, int radius,
       const PoiChunkColumn *col = findColumn(cx, cz);
       if (!col)
         continue;
-      std::uint32_t secMask = col->candidateSections(typeMask);
-      while (secMask != 0) {
-        const int si = std::countr_zero(secMask);
-        secMask &= secMask - 1u;
+      col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
         if (minSectionDistSq(center, cx, sectionBaseY(si), cz) > rSq)
-          continue;
-        const PoiSection *sec = col->sections[si].get();
+          return;
+        const PoiSection *sec = col->sectionAt(si);
         if (!sec)
-          continue;
+          return;
         for (PackedPoiEntry entry : sec->entries) {
           if ((poiTypeMask(entry.type()) & typeMask) == 0 ||
               !PoiSection::matchesOccupancy(entry, occupancy))
@@ -1175,7 +1184,7 @@ std::size_t PoiStorage::countInRange(PoiPos center, int radius,
           if (distSq64(center, p) <= rSq)
             ++count;
         }
-      }
+      });
     }
   }
   return count;
@@ -1200,22 +1209,26 @@ std::optional<PoiPos> PoiStorage::findFirst(PoiPos center, int radius,
       const PoiChunkColumn *col = findColumn(cx, cz);
       if (!col)
         continue;
-      std::uint32_t secMask = col->candidateSections(typeMask);
-      while (secMask != 0) {
-        const int si = std::countr_zero(secMask);
-        secMask &= secMask - 1u;
-        if (minSectionDistSq(center, cx, sectionBaseY(si), cz) > rSq)
-          continue;
-        const PoiSection *sec = col->sections[si].get();
-        if (!sec)
-          continue;
-        for (PackedPoiEntry entry : sec->entries) {
-          if ((poiTypeMask(entry.type()) & typeMask) == 0 ||
-              !PoiSection::matchesOccupancy(entry, occupancy))
+      const PoiSectionBitset secMask = col->candidateSectionMask(typeMask);
+      for (std::size_t w = 0; w < kPoiMaskWords; ++w) {
+        std::uint64_t bits = secMask.words[w];
+        const int base = static_cast<int>(w * 64u);
+        while (bits != 0) {
+          const int si = base + std::countr_zero(bits);
+          bits &= bits - 1u;
+          if (minSectionDistSq(center, cx, sectionBaseY(si), cz) > rSq)
             continue;
-          const PoiPos p = worldPosFor(cx, cz, si, entry.localPos());
-          if (distSq64(center, p) <= rSq && (!filter || filter(p)))
-            return p;
+          const PoiSection *sec = col->sectionAt(si);
+          if (!sec)
+            continue;
+          for (PackedPoiEntry entry : sec->entries) {
+            if ((poiTypeMask(entry.type()) & typeMask) == 0 ||
+                !PoiSection::matchesOccupancy(entry, occupancy))
+              continue;
+            const PoiPos p = worldPosFor(cx, cz, si, entry.localPos());
+            if (distSq64(center, p) <= rSq && (!filter || filter(p)))
+              return p;
+          }
         }
       }
     }
@@ -1306,21 +1319,18 @@ PoiStorage::findClosestWithType(PoiPos center, int radius,
           const PoiChunkColumn *col = findColumn(cx, cz);
           if (!col)
             return;
-          std::uint32_t secMask = col->candidateSections(typeMask);
-          while (secMask != 0) {
-            const int si = std::countr_zero(secMask);
-            secMask &= secMask - 1u;
+          col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
             const std::int64_t sMin =
                 minSectionDistSq(center, cx, sectionBaseY(si), cz);
             if (sMin > rSq || (hasBest && sMin > best.distSq))
-              continue;
-            const PoiSection *sec = col->sections[si].get();
+              return;
+            const PoiSection *sec = col->sectionAt(si);
             if (!sec)
-              continue;
+              return;
             sectionHeap.push_back(QueuedSection{
-                sMin, cx, cz, static_cast<std::uint8_t>(si), sec});
+                sMin, cx, cz, static_cast<std::uint16_t>(si), sec});
             std::push_heap(sectionHeap.begin(), sectionHeap.end(), secGreater);
-          }
+          });
         });
   }
 
@@ -1441,21 +1451,18 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
             const PoiChunkColumn *col = findColumn(cx, cz);
             if (!col)
               return;
-            std::uint32_t secMask = col->candidateSections(kPortalMask);
-            while (secMask != 0) {
-              const int si = std::countr_zero(secMask);
-              secMask &= secMask - 1u;
+            col->candidateSectionMask(kPortalMask).forEachSetBit([&](int si) {
               const std::int64_t sMin =
                   minSectionDistSq(center, cx, sectionBaseY(si), cz);
               if (hasBest && sMin > best.distSq)
-                continue;
-              const PoiSection *sec = col->sections[si].get();
+                return;
+              const PoiSection *sec = col->sectionAt(si);
               if (!sec)
-                continue;
+                return;
               sectionHeap.push_back(QueuedSection{
-                  sMin, cx, cz, static_cast<std::uint8_t>(si), sec});
+                  sMin, cx, cz, static_cast<std::uint16_t>(si), sec});
               std::push_heap(sectionHeap.begin(), sectionHeap.end(), secGreater);
-            }
+            });
           });
     }
     processSectionsUpTo(std::numeric_limits<std::int64_t>::max());
@@ -1516,19 +1523,16 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
           const PoiChunkColumn *col = findColumn(cx, cz);
           if (!col)
             return;
-          std::uint32_t secMask = col->candidateSections(kPortalMask);
-          while (secMask != 0) {
-            const int si = std::countr_zero(secMask);
-            secMask &= secMask - 1u;
-            const PoiSection *sec = col->sections[si].get();
+          col->candidateSectionMask(kPortalMask).forEachSetBit([&](int si) {
+            const PoiSection *sec = col->sectionAt(si);
             if (!sec)
-              continue;
+              return;
             const std::int64_t sMin =
                 minSectionDistSq(center, cx, sectionBaseY(si), cz);
             sectionHeap.push_back(QueuedSection{
-                sMin, cx, cz, static_cast<std::uint8_t>(si), sec});
+                sMin, cx, cz, static_cast<std::uint16_t>(si), sec});
             std::push_heap(sectionHeap.begin(), sectionHeap.end(), secGreater);
-          }
+          });
         });
   }
   return flushGuaranteedPrefix(std::numeric_limits<std::int64_t>::max());
@@ -1561,13 +1565,10 @@ void PoiStorage::rebuildVillageDistances() const {
       continue;
     const int cx = static_cast<int>(static_cast<std::int32_t>(key >> 32));
     const int cz = static_cast<int>(static_cast<std::int32_t>(key));
-    std::uint32_t secMask = col.nonEmptyMask;
-    while (secMask != 0) {
-      const int si = std::countr_zero(secMask);
-      secMask &= secMask - 1u;
-      const PoiSection *sec = col.sections[si].get();
+    col.nonEmptyMask.forEachSetBit([&](int si) {
+      const PoiSection *sec = col.sectionAt(si);
       if (!sec)
-        continue;
+        return;
       bool hasOccupiedVillage = false;
       for (PackedPoiEntry entry : sec->entries) {
         if ((poiTypeMask(entry.type()) & kVillagePoiMask) != 0 &&
@@ -1577,13 +1578,13 @@ void PoiStorage::rebuildVillageDistances() const {
         }
       }
       if (!hasOccupiedVillage)
-        continue;
+        return;
       const int sy = minSecY + si;
       const std::int64_t secKey = packVillageSectionKey(cx, sy, cz);
       if (villageDistances_.try_emplace(secKey, std::uint8_t{0}).second) {
         queue.push_back(VillageBfsNode{cx, sy, cz, 0});
       }
-    }
+    });
   }
   while (!queue.empty()) {
     const VillageBfsNode cur = queue.front();

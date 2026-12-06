@@ -64,7 +64,8 @@ enum class DamageKind {
   Wither,
   GenericKill,
   LightningBolt,
-  Thorns
+  Thorns,
+  MaceSmash
 };
 
 struct DamageSource;
@@ -574,6 +575,8 @@ public:
   bool isInvulnerable() const noexcept { return invulnerable; }
   virtual void onAddedToWorld(World &world) { lastWorld_ = &world; }
   virtual void onRemovedFromWorld(World &world) { (void)world; }
+  virtual void onUnloadFromWorld(World &world) { onRemovedFromWorld(world); }
+  virtual void onSectionChanged(World &world) { (void)world; }
 
   void baseTick(World &world);
   void checkBelowWorld(World &world);
@@ -825,6 +828,11 @@ inline constexpr Entity::MovementEmission Entity::MovementEmission::All{true,
 inline Entity::MovementEmission Entity::getMovementEmission() const {
   return MovementEmission::All;
 }
+
+/// Clears cross-dimension AI targets, revenge/stabbed state, navigation/sensing,
+/// Brain target memories, and source-world Raid membership before moving `entity`
+/// out of `sourceWorld` into a different dimension.
+void prepareEntityDimensionTransfer(World &sourceWorld, Entity &entity);
 
 /// 统一实体工厂注册表：按规范或短资源 ID 构造全部已建模实体（含非 AI 实体与受支持生物）。
 /// `forRestore == true` 时用于存档恢复路径，不消耗 `World::random`。

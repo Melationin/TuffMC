@@ -1315,12 +1315,50 @@ void Raider::registerGoals() {
   goalSelector().addGoal(5, std::make_unique<RaiderCelebrationGoal>(*this));
 }
 
+void Raider::setCurrentRaid(Raid *raid) noexcept {
+  if (!raid) {
+    raidWeak_.reset();
+    return;
+  }
+  raidWeak_ = raid->weak_from_this();
+}
+
+void Raider::setCurrentRaid(const std::shared_ptr<Raid> &raid) noexcept {
+  raidWeak_ = raid;
+}
+
+void Raider::clearCurrentRaid() noexcept { raidWeak_.reset(); }
+
+bool Raider::isBoundToRaid(const Raid *raid) const noexcept {
+  if (!raid)
+    return false;
+  auto sp = raidWeak_.lock();
+  return sp && sp.get() == raid;
+}
+
+std::shared_ptr<Raid> Raider::currentRaidShared() const noexcept {
+  auto sp = raidWeak_.lock();
+  if (!sp || sp->isStopped())
+    return nullptr;
+  return sp;
+}
+
+Raid *Raider::currentRaid() const noexcept {
+  auto sp = raidWeak_.lock();
+  return (sp && !sp->isStopped()) ? sp.get() : nullptr;
+}
+
+bool Raider::hasRaid() const noexcept {
+  return currentRaid() != nullptr || diedInsideRaid_;
+}
+
 bool Raider::hasRaid(const World &world) const {
-  return raid_ != nullptr || world.getRaidAt(blockPosition()) != nullptr;
+  return currentRaid() != nullptr || world.getRaidAt(blockPosition()) != nullptr;
 }
 
 bool Raider::hasActiveRaid() const {
-  return raid_ != nullptr && raid_->isActive();
+  Raid *raid = currentRaid();
+  return raid != nullptr && raid->isActive();
 }
 
 bool Raider::isCaptain() const {
@@ -1329,9 +1367,9 @@ bool Raider::isCaptain() const {
 }
 
 void Raider::aiStep(World &world) {
-  if (pendingRaidId_ > 0 && !raid_) {
-    if (Raid *resolved = world.raids().get(pendingRaidId_)) {
-      raid_ = resolved;
+  if (pendingRaidId_ > 0 && !currentRaid()) {
+    if (auto resolved = world.raids().getShared(pendingRaidId_)) {
+      setCurrentRaid(resolved);
       if (auto self = std::dynamic_pointer_cast<Raider>(
               weak_from_this().lock())) {
         resolved->addWaveMob(world, wave_, self, false);
@@ -1344,7 +1382,7 @@ void Raider::aiStep(World &world) {
 
   if (isAlive()) {
     if (canJoinRaid_) {
-      if (!raid_) {
+      if (!currentRaid()) {
         if (world.gameTime() % 20 == 0) {
           if (Raid *nearby = world.getRaidAt(blockPosition());
               nearby && Raids::canJoinRaid(*this)) {
@@ -1365,20 +1403,23 @@ void Raider::aiStep(World &world) {
 }
 
 bool Raider::hurtServer(World &world, const DamageSource &source, float amount) {
-  if (hasActiveRaid() && raid_)
-    raid_->updateBossbar();
+  if (auto raidSp = currentRaidShared()) {
+    if (raidSp->isActive())
+      raidSp->updateBossbar();
+  }
   return PatrollingMonster::hurtServer(world, source, amount);
 }
 
 void Raider::die(World &world, const DamageSource &source) {
+  auto raidSp = currentRaidShared();
   diedInsideRaid_ =
-      (raid_ != nullptr || world.getRaidAt(blockPosition()) != nullptr);
-  if (raid_) {
+      (raidSp != nullptr || world.getRaidAt(blockPosition()) != nullptr);
+  if (raidSp) {
     if (isPatrolLeader())
-      raid_->removeLeader(wave_);
+      raidSp->removeLeader(wave_);
     if (source.causingEntity && source.causingEntity->isPlayer())
-      raid_->addHeroOfTheVillage(*source.causingEntity);
-    raid_->removeFromRaid(world, *this, false);
+      raidSp->addHeroOfTheVillage(*source.causingEntity);
+    raidSp->removeFromRaid(world, *this, false);
   }
   PatrollingMonster::die(world, source);
 }
@@ -1428,9 +1469,9 @@ void Raider::addAdditionalSaveData(nbt::Tag &compound) const {
   entity_nbt::addTag(compound, "Wave", entity_nbt::intTag(3, wave_));
   entity_nbt::addTag(compound, "CanJoinRaid",
                      entity_nbt::intTag(1, canJoinRaid_ ? 1 : 0));
-  if (raid_) {
+  if (Raid *raid = currentRaid()) {
     if (lastWorld_) {
-      if (const auto id = lastWorld_->raids().getId(raid_); id.has_value())
+      if (const auto id = lastWorld_->raids().getId(raid); id.has_value())
         entity_nbt::addTag(compound, "RaidId", entity_nbt::intTag(3, *id));
     }
   } else if (pendingRaidId_ > 0) {
@@ -1598,7 +1639,8 @@ SpawnGroupData Pillager::finalizeSpawn(World &world, SpawnGroupData groupData,
 void Pillager::applyRaidBuffs(World &world, int wave, bool always) {
   (void)always;
   ItemStack crossbow(Items::CROSSBOW, 1);
-  if (raid_ && world.random.nextFloat() <= raid_->getEnchantOdds()) {
+  if (Raid *raid = currentRaid();
+      raid && world.random.nextFloat() <= raid->getEnchantOdds()) {
     if (wave > Raid::getNumGroups(Difficulty::Normal)) {
       crossbow =
           makeEnchantedItem(Items::CROSSBOW, "minecraft:quick_charge", 2);
@@ -1706,7 +1748,7 @@ SpawnGroupData Vindicator::finalizeSpawn(World &world, SpawnGroupData groupData,
                                        EntitySpawnReason reason) {
   SpawnGroupData out = AbstractIllager::finalizeSpawn(world, groupData, reason);
   navigation().setCanOpenDoors(true);
-  if (!raid_)
+  if (!currentRaid())
     setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::IRON_AXE, 1));
   return out;
 }
@@ -1714,7 +1756,8 @@ SpawnGroupData Vindicator::finalizeSpawn(World &world, SpawnGroupData groupData,
 void Vindicator::applyRaidBuffs(World &world, int wave, bool always) {
   (void)always;
   ItemStack axe(Items::IRON_AXE, 1);
-  if (raid_ && world.random.nextFloat() <= raid_->getEnchantOdds()) {
+  if (Raid *raid = currentRaid();
+      raid && world.random.nextFloat() <= raid->getEnchantOdds()) {
     const int lvl = wave > Raid::getNumGroups(Difficulty::Normal) ? 2 : 1;
     axe = makeEnchantedItem(Items::IRON_AXE, "minecraft:sharpness", lvl);
   }

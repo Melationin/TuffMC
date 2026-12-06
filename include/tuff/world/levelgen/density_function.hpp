@@ -350,8 +350,10 @@ struct BlendingData {
 
   int minSectionY = -4;
   int sectionCount = 24;
+  bool hasCalculatedData = false;
   std::array<double, kCellColumnCount> heights;
   std::array<std::vector<double>, kCellColumnCount> densities;
+  std::array<std::vector<std::string>, kCellColumnCount> biomes;
 
   explicit BlendingData(int minSecY = -4, int secCount = 24)
       : minSectionY(minSecY), sectionCount(secCount) {
@@ -385,13 +387,33 @@ struct BlendingData {
   int minCellY() const noexcept { return minSectionY * 2; }
   int columnMinY() const noexcept { return minCellY() + 1; }
   int cellCountPerColumn() const noexcept { return sectionCount * 2; }
+  int quartCountPerColumn() const noexcept {
+    return sectionCount * kQuartsPerSection;
+  }
 
   void setColumnHeight(int localCellX, int localCellZ, double height) noexcept;
   void setColumnDensities(int localCellX, int localCellZ,
                           std::vector<double> rawColumn);
+  void setColumnBiomes(int localCellX, int localCellZ,
+                       std::vector<std::string> columnBiomes);
 
   double getHeight(int cellX, int cellY, int cellZ) const noexcept;
   double getDensity(int cellX, int cellY, int cellZ) const noexcept;
+
+  template <typename Fn>
+  void iterateBiomes(int minCellX, int quartY, int minCellZ, Fn &&fn) const {
+    const int quartIndex = quartY - (minSectionY * kQuartsPerSection);
+    if (quartIndex < 0 || quartIndex >= quartCountPerColumn())
+      return;
+    for (int i = 0; i < kCellColumnCount; ++i) {
+      const auto &col = biomes[static_cast<std::size_t>(i)];
+      if (static_cast<std::size_t>(quartIndex) < col.size() &&
+          !col[static_cast<std::size_t>(quartIndex)].empty()) {
+        fn(minCellX + getX(i), minCellZ + getZ(i),
+           std::string_view(col[static_cast<std::size_t>(quartIndex)]));
+      }
+    }
+  }
 
   template <typename Fn>
   void iterateHeights(int minCellX, int minCellZ, Fn &&fn) const {
@@ -449,6 +471,23 @@ public:
   BlendingOutput blendOffsetAndFactor(int blockX, int blockZ) const;
   double blendDensity(const DensityFunctionContext &ctx,
                       double noiseValue) const;
+  // 对齐 26.1 `Blender.blendBiome` / `Blender.getBiomeResolver`（`Blender.java:233-264`）：
+  // 当 quart 坐标落在旧世界群系混合半径内且 `alpha <= 0.5` 时返回混合后的群系 ID，否则返回 nullopt。
+  std::optional<std::string_view> blendBiome(int quartX, int quartY,
+                                             int quartZ) const;
+
+  template <typename Resolver>
+  auto getBiomeResolver(Resolver &&fallback) const {
+    return [this, fb = std::forward<Resolver>(fallback)](
+               int quartX, int quartY, int quartZ,
+               const auto &sampler) -> std::string_view {
+      if (auto blended = blendBiome(quartX, quartY, quartZ);
+          blended.has_value()) {
+        return *blended;
+      }
+      return fb(quartX, quartY, quartZ, sampler);
+    };
+  }
 
   static double heightToOffset(double height) noexcept;
 

@@ -223,8 +223,11 @@ bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
           break;
         }
       }
-      if (owned && oldWorld->detachEntityForDimensionTransfer(owned))
-        effectiveWorld->addEntity(std::move(owned));
+      if (owned) {
+        prepareEntityDimensionTransfer(*oldWorld, *owned);
+        if (oldWorld->detachEntityForDimensionTransfer(owned))
+          effectiveWorld->addEntity(std::move(owned));
+      }
     }
     const Vec3 prevPos = target.position;
     target.setPos(destPos);
@@ -403,8 +406,9 @@ DamageKind mapDamageKind(std::string_view id) noexcept {
   }
   if (id == "minecraft:ender_pearl")
     return DamageKind::EnderPearl;
-  if (id == "minecraft:player_attack" || id == "minecraft:mace_smash" ||
-      id == "minecraft:spear") {
+  if (id == "minecraft:mace_smash")
+    return DamageKind::MaceSmash;
+  if (id == "minecraft:player_attack" || id == "minecraft:spear") {
     return DamageKind::PlayerAttack;
   }
   if (id == "minecraft:mob_attack" || id == "minecraft:mob_attack_no_aggro" ||

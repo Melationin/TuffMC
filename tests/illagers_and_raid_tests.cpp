@@ -195,9 +195,9 @@ void testVindicator() {
             vind->getTarget().get() == cow.get());
 
   // ApplyRaidBuffs enchants axe with Sharpness when raidOmenLevel == 5 (0.75 odds).
-  Raid dummyRaid(Pos{0, 64, 0}, Difficulty::Hard);
-  dummyRaid.setRaidOmenLevel(5);
-  vind->setCurrentRaid(&dummyRaid);
+  auto dummyRaid = std::make_shared<Raid>(Pos{0, 64, 0}, Difficulty::Hard);
+  dummyRaid->setRaidOmenLevel(5);
+  vind->setCurrentRaid(dummyRaid);
   world.random.setSeed(1);
   bool gotSharpness = false;
   for (int i = 0; i < 10; ++i) {
@@ -599,10 +599,10 @@ void testOminousBottleAndRaiderHierarchy() {
   auto player = makeSurvivalPlayer(world, Vec3{0.5, 64.0, 0.5});
   world.addEntity(player);
   player->addEffect(MobEffectInstance{MobEffectId::RaidOmen, 100, 4});
-  Raid dummyRaid(Pos{0, 64, 0}, Difficulty::Hard);
-  IAR_CHECK(dummyRaid.absorbRaidOmen(*player));
-  IAR_CHECK(dummyRaid.raidOmenLevel() == 5);
-  pillager->setCurrentRaid(&dummyRaid);
+  auto dummyRaid = std::make_shared<Raid>(Pos{0, 64, 0}, Difficulty::Hard);
+  IAR_CHECK(dummyRaid->absorbRaidOmen(*player));
+  IAR_CHECK(dummyRaid->raidOmenLevel() == 5);
+  pillager->setCurrentRaid(dummyRaid);
   bool gotQuickCharge2 = false;
   for (int attempt = 0; attempt < 20; ++attempt) {
     pillager->setItemSlot(EquipmentSlot::MainHand,

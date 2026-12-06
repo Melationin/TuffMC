@@ -24,7 +24,6 @@
 #include <cctype>
 #include <cstdio>
 #include <iomanip>
-#include <mutex>
 #include <sstream>
 
 #include <algorithm>
@@ -6066,15 +6065,74 @@ std::optional<std::uint32_t> parseHexColorArg(std::string_view raw) noexcept {
   return std::nullopt;
 }
 
-std::map<std::array<std::int32_t, 4>, Context::WaypointIcon> &
-fallbackWaypointMap() {
-  static std::map<std::array<std::int32_t, 4>, Context::WaypointIcon> map;
-  return map;
+Context::WaypointIcon readEntityWaypointIcon(const Entity &e) {
+  Context::WaypointIcon icon;
+  if (!e.extraNbt || !e.extraNbt->isCompound())
+    return icon;
+  const nbt::Tag *tag = e.extraNbt->get("locator_bar_icon");
+  if (!tag || !tag->isCompound())
+    return icon;
+  if (const nbt::Tag *styleTag = tag->get("style");
+      styleTag && styleTag->isString()) {
+    icon.style = styleTag->asString();
+  }
+  if (const nbt::Tag *colorTag = tag->get("color");
+      colorTag && colorTag->isInt()) {
+    icon.color =
+        static_cast<std::uint32_t>(colorTag->asNumber()) & 0xFFFFFFu;
+  }
+  return icon;
 }
 
-std::mutex &fallbackWaypointMutex() {
-  static std::mutex mtx;
-  return mtx;
+void writeEntityWaypointIcon(Entity &e, const Context::WaypointIcon &icon) {
+  if (!icon.hasData()) {
+    if (e.extraNbt && e.extraNbt->isCompound())
+      e.extraNbt->erase("locator_bar_icon");
+    return;
+  }
+  if (!e.extraNbt || !e.extraNbt->isCompound())
+    e.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("style", nbt::Tag::makeString(icon.style));
+  if (icon.color.has_value()) {
+    tag.put("color",
+            nbt::Tag::makeInt(static_cast<std::int32_t>(*icon.color & 0xFFFFFFu)));
+  }
+  e.extraNbt->put("locator_bar_icon", std::move(tag));
+}
+
+bool isUuidLiveInContext(const Context &ctx, const Source &src,
+                         const std::array<std::int32_t, 4> &uuid) {
+  auto hasInWorld = [&](const World *w) -> bool {
+    if (!w)
+      return false;
+    for (const auto &ent : w->entities) {
+      if (ent && !ent->isRemoved() && ent->uuid == uuid)
+        return true;
+    }
+    return false;
+  };
+  if (ctx.worlds) {
+    for (const auto &lvl : ctx.worlds->levels()) {
+      if (lvl && hasInWorld(lvl->world.get()))
+        return true;
+    }
+    return false;
+  }
+  return hasInWorld(resolveWorld(ctx, src));
+}
+
+void pruneOwnedWaypointIcons(const Context &ctx, const Source &src) {
+  if (!ctx.ownedWaypointIcons || ctx.ownedWaypointIcons->empty())
+    return;
+  for (auto it = ctx.ownedWaypointIcons->begin();
+       it != ctx.ownedWaypointIcons->end();) {
+    if (!isUuidLiveInContext(ctx, src, it->first)) {
+      it = ctx.ownedWaypointIcons->erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 bool isWaypointTransmitter(const Entity &e) {
@@ -6178,16 +6236,27 @@ void registerWaypointCommand(Dispatcher &dispatcher) {
       src.failure("argument.waypoint.invalid");
       return false;
     }
-    Context::WaypointIcon iconCopy;
+    pruneOwnedWaypointIcons(ctx, src);
+    // Entity extraNbt["locator_bar_icon"] is the single mutable source of truth:
+    // external/owned maps are strictly updated as read-only mirrors so a stale
+    // context cache can never resurrect a reset made by another context or
+    // overwrite entity state.
+    Context::WaypointIcon iconCopy = readEntityWaypointIcon(*ent);
+    mutator(iconCopy);
+    writeEntityWaypointIcon(*ent, iconCopy);
     if (ctx.waypointIcons) {
-      auto &icon = (*ctx.waypointIcons)[ent->uuid];
-      mutator(icon);
-      iconCopy = icon;
-    } else {
-      std::lock_guard<std::mutex> lock(fallbackWaypointMutex());
-      auto &icon = fallbackWaypointMap()[ent->uuid];
-      mutator(icon);
-      iconCopy = icon;
+      if (iconCopy.hasData()) {
+        (*ctx.waypointIcons)[ent->uuid] = iconCopy;
+      } else {
+        ctx.waypointIcons->erase(ent->uuid);
+      }
+    }
+    if (ctx.ownedWaypointIcons) {
+      if (iconCopy.hasData()) {
+        (*ctx.ownedWaypointIcons)[ent->uuid] = iconCopy;
+      } else {
+        ctx.ownedWaypointIcons->erase(ent->uuid);
+      }
     }
     if (ctx.waypointChanged)
       ctx.waypointChanged(*ent, iconCopy);
@@ -6199,6 +6268,7 @@ void registerWaypointCommand(Dispatcher &dispatcher) {
           .requiresPermission(2)
           .then(literal("list").executes([](const Context &ctx, Source &src,
                                             const CommandContext &) -> int {
+            pruneOwnedWaypointIcons(ctx, src);
             World *w = resolveWorld(ctx, src);
             if (!w)
               return 0;

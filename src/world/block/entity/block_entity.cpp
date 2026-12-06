@@ -28,6 +28,9 @@
 
 namespace tuff {
 
+void unregisterHopperSleepWatchers(World &world, Pos pos,
+                                   const HopperBlockEntity *hopper);
+
 // 编译期验证：所有 BlockEntity 基类及 concrete 子类均无虚表（zero vtable / RTTI）。
 static_assert(!std::is_polymorphic_v<BlockEntity>);
 static_assert(!std::is_polymorphic_v<PistonMovingBlockEntity>);
@@ -627,10 +630,22 @@ void containerOnDetach(World &world, BlockEntity &be) {
   static_cast<ContainerBlockEntity &>(be).wakeWatchers(world);
 }
 
+void hopperOnDetach(World &world, BlockEntity &be) {
+  auto &hopper = static_cast<HopperBlockEntity &>(be);
+  hopper.wakeWatchers(world);
+  unregisterHopperSleepWatchers(world, hopper.pos, &hopper);
+}
+
 bool hopperUnregisterTicker(World &world, Pos pos) {
   auto &tickers = world.blockEntityTickers();
   if (auto it = tickers.containerTickerSlots.find(pos);
       it != tickers.containerTickerSlots.end()) {
+    if (it->second && it->second->entity &&
+        it->second->entity->type == BlockEntityType::Hopper) {
+      unregisterHopperSleepWatchers(
+          world, pos,
+          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+    }
     it->second->removed = true;
     tickers.containerTickerSlots.erase(it);
     return true;
@@ -768,6 +783,7 @@ constexpr BlockEntityTypeDesc makeHopperDesc() {
   d.registerTicker = [](World &world, const std::shared_ptr<BlockEntity> &e) {
     world.registerContainerTicker(e->pos, blockEntityCast<ContainerBlockEntity>(e));
   };
+  d.onDetach = &hopperOnDetach;
   d.unregisterTicker = &hopperUnregisterTicker;
   d.onBlockStateUpdated = &hopperOnBlockStateUpdated;
   d.knownNbtFields = kHopperNbtFields;

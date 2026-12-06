@@ -549,6 +549,149 @@ void testNoiseBasedChunkGeneratorHeightClamping(const WorldgenRegistries &reg) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Fix 5: High-dimension (>384 blocks) POI storage, query, and encode/decode
+// -----------------------------------------------------------------------------
+void requirePoi(bool cond, const char *msg) {
+  if (!cond) {
+    std::cerr << "FAIL testHighDimensionPoiAbove384: " << msg << '\n';
+    std::exit(1);
+  }
+}
+
+void testHighDimensionPoiAbove384() {
+  // 512-block tall dimension: [-64, 448) -> 32 sections (exceeds old 24-section cap)
+  {
+    PoiStorage pois(-64, 448);
+    requirePoi(pois.sectionCount() == 32, "512-block dimension must have 32 sections");
+
+    const PoiPos bedPos{3, 400, 5};     // sectionIndex = (400 + 64) / 16 = 29 (> 23)
+    const PoiPos lecternPos{4, 430, 6}; // sectionIndex = 30
+    const PoiPos portalPos{2, 442, 2};  // sectionIndex = 31
+
+    requirePoi(pois.add(bedPos, PoiTypeId::Home), "add bed at y=400");
+    requirePoi(pois.add(lecternPos, PoiTypeId::Librarian), "add lectern at y=430");
+    requirePoi(pois.add(portalPos, PoiTypeId::NetherPortal), "add portal at y=442");
+
+    requirePoi(pois.getType(bedPos) == PoiTypeId::Home, "getType bed");
+    requirePoi(pois.getType(lecternPos) == PoiTypeId::Librarian, "getType lectern");
+    requirePoi(pois.getType(portalPos) == PoiTypeId::NetherPortal, "getType portal");
+    requirePoi(pois.exists(bedPos, poiTypeMask(PoiTypeId::Home)), "exists bed");
+
+    const PoiChunkColumn *col = pois.findColumn(0, 0);
+    requirePoi(col != nullptr, "column exists");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::Home), 29), "sec 29 mask");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::Librarian), 30), "sec 30 mask");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::NetherPortal), 31), "sec 31 mask");
+    requirePoi(pois.isSectionValid(0, 0, 29), "sec 29 valid");
+    requirePoi(pois.isSectionValid(0, 0, 30), "sec 30 valid");
+    requirePoi(pois.isSectionValid(0, 0, 31), "sec 31 valid");
+
+    std::vector<PoiMatch> matches;
+    pois.collectInChunk(0, 0, kAllPoiMask, PoiOccupancy::Any, matches);
+    requirePoi(matches.size() == 3, "collectInChunk 3 matches");
+    requirePoi(pois.countInRange(bedPos, 64, kAllPoiMask, PoiOccupancy::Any) == 3,
+               "countInRange 3 matches");
+    requirePoi(pois.findFirst(bedPos, 16, poiTypeMask(PoiTypeId::Home),
+                              PoiOccupancy::HasSpace) == bedPos,
+               "findFirst bed");
+    requirePoi(pois.findClosest(PoiPos{3, 401, 5}, 16, kVillagePoiMask,
+                                PoiOccupancy::HasSpace) == bedPos,
+               "findClosest bed");
+    requirePoi(pois.findClosestPortal(PoiPos{2, 440, 2}, 16) == portalPos,
+               "findClosestPortal");
+
+    // Ticket occupancy and village distance above y=384
+    requirePoi(pois.acquireTicket(bedPos), "acquireTicket bed");
+    requirePoi(pois.freeTickets(bedPos) == 0, "bed freeTickets == 0");
+    requirePoi(pois.sectionsToVillage(bedPos) == 0, "sectionsToVillage == 0 at y=400");
+
+    // Encode -> decode -> reload round-trip preserves all >384 POIs
+    const std::vector<std::uint8_t> encoded =
+        encodePoiChunk(0, 0, pois.minSectionY(), pois.sectionCount(), *col);
+    const DecodedPoiChunk decoded = decodePoiChunk(
+        encoded, pois.minSectionY(), pois.minSectionY() + pois.sectionCount() - 1);
+    requirePoi(decoded.status == DecodedPoiChunk::Status::Ok, "decode 512-tall chunk");
+    requirePoi(decoded.sections.size() == 3, "decoded 3 sections");
+
+    PoiStorage reloaded(-64, 448);
+    reloaded.applyDecodedChunk(0, 0, decoded);
+    requirePoi(reloaded.getType(bedPos) == PoiTypeId::Home, "reloaded bed");
+    requirePoi(reloaded.freeTickets(bedPos) == 0, "reloaded bed tickets");
+    requirePoi(reloaded.getType(lecternPos) == PoiTypeId::Librarian, "reloaded lectern");
+    requirePoi(reloaded.getType(portalPos) == PoiTypeId::NetherPortal, "reloaded portal");
+    requirePoi(reloaded.findClosestPortal(PoiPos{2, 440, 2}, 16) == portalPos,
+               "reloaded findClosestPortal");
+    requirePoi(reloaded.sectionsToVillage(bedPos) == 0, "reloaded sectionsToVillage");
+  }
+
+  // Max-height 4096-block dimension ([-2048, 2048) -> 256 sections):
+  // explicitly covers 64-bit word boundaries (secIdx 63, 64) and highest valid index (255).
+  {
+    PoiStorage maxTall(-2048, 2048);
+    requirePoi(maxTall.sectionCount() == static_cast<int>(kPoiMaxSections),
+               "maxTall sectionCount must equal kPoiMaxSections (256)");
+    const int highestIdx = maxTall.sectionCount() - 1; // 255
+    const PoiPos sec63Pos{2, -2048 + 63 * 16 + 5, 3};   // sectionIndex = 63 (word 0 MSB)
+    const PoiPos sec64Pos{4, -2048 + 64 * 16 + 7, 5};   // sectionIndex = 64 (word 1 LSB)
+    const PoiPos topPos{7, -2048 + highestIdx * 16 + 15, 9}; // sectionIndex = 255 (word 3 MSB)
+
+    requirePoi(maxTall.add(sec63Pos, PoiTypeId::Home), "add at secIdx 63");
+    requirePoi(maxTall.add(sec64Pos, PoiTypeId::Librarian), "add at secIdx 64");
+    requirePoi(maxTall.add(topPos, PoiTypeId::NetherPortal), "add at highest secIdx 255");
+
+    requirePoi(maxTall.getType(sec63Pos) == PoiTypeId::Home, "getType secIdx 63");
+    requirePoi(maxTall.getType(sec64Pos) == PoiTypeId::Librarian, "getType secIdx 64");
+    requirePoi(maxTall.getType(topPos) == PoiTypeId::NetherPortal, "getType secIdx 255");
+
+    const PoiChunkColumn *col = maxTall.findColumn(0, 0);
+    requirePoi(col != nullptr, "maxTall column exists");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::Home), 63),
+               "hasCandidateSection secIdx 63");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::Librarian), 64),
+               "hasCandidateSection secIdx 64");
+    requirePoi(col->hasCandidateSection(poiTypeMask(PoiTypeId::NetherPortal), highestIdx),
+               "hasCandidateSection secIdx 255");
+    requirePoi(maxTall.isSectionValid(0, 0, 63) &&
+                   maxTall.isSectionValid(0, 0, 64) &&
+                   maxTall.isSectionValid(0, 0, highestIdx),
+               "isSectionValid at 63/64/255");
+
+    requirePoi(maxTall.findClosest(PoiPos{sec63Pos.x, sec63Pos.y + 1, sec63Pos.z},
+                                   16, poiTypeMask(PoiTypeId::Home),
+                                   PoiOccupancy::HasSpace) == sec63Pos,
+               "findClosest at secIdx 63");
+    requirePoi(maxTall.findClosest(PoiPos{sec64Pos.x, sec64Pos.y + 1, sec64Pos.z},
+                                   16, poiTypeMask(PoiTypeId::Librarian),
+                                   PoiOccupancy::HasSpace) == sec64Pos,
+               "findClosest at secIdx 64");
+    requirePoi(maxTall.findClosestPortal(PoiPos{topPos.x, topPos.y - 1, topPos.z},
+                                         16) == topPos,
+               "findClosestPortal at highest secIdx 255");
+
+    std::vector<PoiMatch> allMatches;
+    maxTall.collectInChunk(0, 0, kAllPoiMask, PoiOccupancy::Any, allMatches);
+    requirePoi(allMatches.size() == 3, "collectInChunk must return all 3 across words 0/1/3");
+
+    const std::vector<std::uint8_t> encoded =
+        encodePoiChunk(0, 0, maxTall.minSectionY(), maxTall.sectionCount(), *col);
+    const DecodedPoiChunk decoded = decodePoiChunk(
+        encoded, maxTall.minSectionY(),
+        maxTall.minSectionY() + maxTall.sectionCount() - 1);
+    requirePoi(decoded.status == DecodedPoiChunk::Status::Ok, "decode 4096-tall chunk");
+    requirePoi(decoded.sections.size() == 3, "decoded 3 high sections");
+
+    PoiStorage reloaded(-2048, 2048);
+    reloaded.applyDecodedChunk(0, 0, decoded);
+    requirePoi(reloaded.getType(sec63Pos) == PoiTypeId::Home, "reloaded secIdx 63");
+    requirePoi(reloaded.getType(sec64Pos) == PoiTypeId::Librarian, "reloaded secIdx 64");
+    requirePoi(reloaded.getType(topPos) == PoiTypeId::NetherPortal, "reloaded secIdx 255");
+    requirePoi(reloaded.findClosestPortal(PoiPos{topPos.x, topPos.y - 1, topPos.z},
+                                          16) == topPos,
+               "reloaded findClosestPortal at secIdx 255");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -566,6 +709,7 @@ int main(int argc, char **argv) {
   testAquiferFluidPostprocessingPerVoxel(reg);
   testNoiseChunkCacheOnceAndPostDensityInterpolators(reg);
   testNoiseBasedChunkGeneratorHeightClamping(reg);
+  testHighDimensionPoiAbove384();
 
   std::cout << "batch1_worldgen_fixes_test passed\n";
   return 0;

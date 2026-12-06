@@ -392,6 +392,16 @@ public:
     return std::move(structureData_);
   }
 
+  // 旧世界接缝混合数据（实际类型为 `std::shared_ptr<const worldgen::BlendingData>`），
+  // 仅当区块携带 `blending_data` 时非空，常规区块保持零开销 nullptr。
+  const std::shared_ptr<const void> &blendingDataRaw() const noexcept {
+    return blendingData_;
+  }
+  void setBlendingDataRaw(std::shared_ptr<const void> data) noexcept {
+    blendingData_ = std::move(data);
+  }
+  bool hasBlendingData() const noexcept { return blendingData_ != nullptr; }
+
 protected:
   template <typename T> struct MovableAtomic {
     std::atomic<T> value{};
@@ -422,6 +432,7 @@ protected:
   bool lightCorrect_ = false;
   BiomeId defaultBiome_ = kDefaultBiomeId;
   OpaqueUniquePtr structureData_{nullptr, +[](void *) {}};
+  std::shared_ptr<const void> blendingData_;
 
 public:
   std::array<BlockSection, kSectionCapacity> sections;

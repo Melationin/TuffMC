@@ -483,6 +483,10 @@ struct Connection {
   bool detached = false;
   bool loginChecked = false;
   bool playerDataLoaded = false;
+  bool playerDatSavedOnDisconnect_ = false;
+  bool advancementsSavedOnDisconnect_ = false;
+  bool statsSavedOnDisconnect_ = false;
+  bool playerSavedOnDisconnect_ = false;
   std::string playerUuidStr;
   std::optional<nbt::RootTag> loadedPlayerDoc;
   bool respawnForced = false;
@@ -2065,36 +2069,232 @@ int runServer(int argc, char **argv) {
       return !c.detached && c.session &&
              !c.transport->dead.load(std::memory_order_acquire);
     };
-    const auto saveConnectionPlayerData = [&](Connection &c) {
+    struct PendingDisconnectSave {
+      std::string uuidStr;
+      std::shared_ptr<ServerPlayer> playerSnapshot;
+      std::string dimensionId;
+      bool respawnForced = false;
+      std::optional<nbt::RootTag> existingDoc;
+      std::optional<nbt::Tag> recipeBookNbt;
+      PlayerAdvancements advancements;
+      ServerStatsCounter stats;
+      bool datSaved = false;
+      bool advancementsSaved = false;
+      bool statsSaved = false;
+    };
+    std::vector<PendingDisconnectSave> pendingDisconnectSaves;
+    const auto syncUnreturnedMenuItemsIntoDoc = [](Connection &c) {
+      if (!c.session)
+        return;
+      const std::vector<ItemStack> leftovers = c.session->unreturnedMenuItems();
+      if (leftovers.empty()) {
+        if (c.loadedPlayerDoc && c.loadedPlayerDoc->value.isCompound())
+          c.loadedPlayerDoc->value.erase("tuff_unreturned_menu_items");
+        return;
+      }
+      if (!c.loadedPlayerDoc || !c.loadedPlayerDoc->value.isCompound()) {
+        c.loadedPlayerDoc = nbt::RootTag{"", nbt::Tag::makeCompound()};
+      }
+      std::vector<nbt::Tag> list;
+      list.reserve(leftovers.size());
+      for (const ItemStack &st : leftovers) {
+        if (st.empty())
+          continue;
+        list.push_back(encodeItemStackNbt(st, true));
+      }
+      if (!list.empty()) {
+        c.loadedPlayerDoc->value.put(
+            "tuff_unreturned_menu_items",
+            nbt::Tag::makeList(10, std::move(list)));
+      }
+    };
+    const auto retryPendingDisconnectSaves = [&]() {
+      if (readOnlyMode || pendingDisconnectSaves.empty())
+        return;
+      std::erase_if(pendingDisconnectSaves, [&](PendingDisconnectSave &pending) {
+        if (!pending.datSaved && playerDataStorage && pending.playerSnapshot) {
+          try {
+            playerDataStorage->save(
+                pending.uuidStr, *pending.playerSnapshot, pending.dimensionId,
+                pending.respawnForced,
+                pending.existingDoc ? &*pending.existingDoc : nullptr,
+                pending.recipeBookNbt ? &*pending.recipeBookNbt : nullptr);
+            pending.datSaved = true;
+          } catch (const std::exception &err) {
+            std::cerr << "PLAYERDATA_RETRY_SAVE_ERROR uuid=" << pending.uuidStr
+                      << ": " << err.what() << std::endl;
+          }
+        }
+        if (!pending.advancementsSaved) {
+          if (ticketedWorldPath.empty()) {
+            pending.advancementsSaved = true;
+          } else {
+            try {
+              pending.advancements.saveToFile(
+                  PlayerAdvancements::advancementFilePath(ticketedWorldPath,
+                                                          pending.uuidStr));
+              pending.advancementsSaved = true;
+            } catch (const std::exception &err) {
+              std::cerr << "PLAYER_ADVANCEMENTS_RETRY_SAVE_ERROR uuid="
+                        << pending.uuidStr << ": " << err.what() << std::endl;
+            }
+          }
+        }
+        if (!pending.statsSaved) {
+          if (ticketedWorldPath.empty()) {
+            pending.statsSaved = true;
+          } else {
+            try {
+              pending.stats.saveToFile(ServerStatsCounter::statsFilePath(
+                  ticketedWorldPath, pending.uuidStr));
+              pending.statsSaved = true;
+            } catch (const std::exception &err) {
+              std::cerr << "PLAYER_STATS_RETRY_SAVE_ERROR uuid="
+                        << pending.uuidStr << ": " << err.what() << std::endl;
+            }
+          }
+        }
+        return pending.datSaved && pending.advancementsSaved &&
+               pending.statsSaved;
+      });
+    };
+    const auto saveConnectionPlayerData = [&](Connection &c,
+                                              bool forDisconnect = false) {
       if (readOnlyMode || !playerDataStorage || !c.session ||
-          c.playerUuidStr.empty())
+          !c.playerDataLoaded)
+        return;
+      if (c.playerUuidStr.empty())
+        c.playerUuidStr = PlayerListStore::formatUuid(c.session->uuid());
+      if (c.playerUuidStr.empty())
         return;
       auto player = c.session->playerEntity();
       if (!player)
         return;
+      syncUnreturnedMenuItemsIntoDoc(c);
+
+      std::optional<nbt::Tag> recipeBookNbt;
       try {
-        const nbt::Tag recipeBookNbt = c.progression.saveRecipeBookNbt();
-        playerDataStorage->save(
-            c.playerUuidStr, *player, c.session->currentDimensionId(),
-            c.respawnForced,
-            c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr,
-            &recipeBookNbt);
-        c.progression.saveForPlayer(ticketedWorldPath, c.playerUuidStr);
+        recipeBookNbt = c.progression.saveRecipeBookNbt();
       } catch (const std::exception &err) {
-        std::cerr << "PLAYERDATA_SAVE_ERROR uuid=" << c.playerUuidStr << ": "
-                  << err.what() << std::endl;
+        std::cerr << "PLAYER_RECIPEBOOK_ENCODE_ERROR uuid=" << c.playerUuidStr
+                  << ": " << err.what() << std::endl;
       }
+
+      // 1. Persist player .dat (including embedded recipeBook) in its own try/catch
+      //    so a .dat write error never blocks advancements or stats persistence
+      //    (vanilla PlayerDataStorage.java:34, PlayerList.java:292).
+      if (!forDisconnect || !c.playerDatSavedOnDisconnect_) {
+        try {
+          playerDataStorage->save(
+              c.playerUuidStr, *player, c.session->currentDimensionId(),
+              c.respawnForced,
+              c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr,
+              recipeBookNbt ? &*recipeBookNbt : nullptr);
+          if (forDisconnect)
+            c.playerDatSavedOnDisconnect_ = true;
+        } catch (const std::exception &err) {
+          std::cerr << "PLAYERDATA_SAVE_ERROR uuid=" << c.playerUuidStr << ": "
+                    << err.what() << std::endl;
+        }
+      }
+
+      // 2. Persist advancements in its own try/catch.
+      if (!forDisconnect || !c.advancementsSavedOnDisconnect_) {
+        if (ticketedWorldPath.empty()) {
+          if (forDisconnect)
+            c.advancementsSavedOnDisconnect_ = true;
+        } else {
+          try {
+            c.progression.advancements().saveToFile(
+                PlayerAdvancements::advancementFilePath(ticketedWorldPath,
+                                                        c.playerUuidStr));
+            if (forDisconnect)
+              c.advancementsSavedOnDisconnect_ = true;
+          } catch (const std::exception &err) {
+            std::cerr << "PLAYER_ADVANCEMENTS_SAVE_ERROR uuid="
+                      << c.playerUuidStr << ": " << err.what() << std::endl;
+          }
+        }
+      }
+
+      // 3. Persist stats in its own try/catch.
+      if (!forDisconnect || !c.statsSavedOnDisconnect_) {
+        if (ticketedWorldPath.empty()) {
+          if (forDisconnect)
+            c.statsSavedOnDisconnect_ = true;
+        } else {
+          try {
+            c.progression.stats().saveToFile(ServerStatsCounter::statsFilePath(
+                ticketedWorldPath, c.playerUuidStr));
+            if (forDisconnect)
+              c.statsSavedOnDisconnect_ = true;
+          } catch (const std::exception &err) {
+            std::cerr << "PLAYER_STATS_SAVE_ERROR uuid=" << c.playerUuidStr
+                      << ": " << err.what() << std::endl;
+          }
+        }
+      }
+
+      if (forDisconnect) {
+        if (c.playerDatSavedOnDisconnect_ &&
+            c.advancementsSavedOnDisconnect_ && c.statsSavedOnDisconnect_) {
+          c.playerSavedOnDisconnect_ = true;
+          std::erase_if(pendingDisconnectSaves,
+                        [&](const PendingDisconnectSave &p) {
+                          return p.uuidStr == c.playerUuidStr;
+                        });
+        } else {
+          // Retain the live snapshot for any failed target so subsequent retry
+          // barriers (detachConnection / autosave / shutdown) can finish it
+          // even after playerEntity_ is detached from Session.
+          std::erase_if(pendingDisconnectSaves,
+                        [&](const PendingDisconnectSave &p) {
+                          return p.uuidStr == c.playerUuidStr;
+                        });
+          PendingDisconnectSave snap;
+          snap.uuidStr = c.playerUuidStr;
+          snap.playerSnapshot = player;
+          snap.dimensionId = c.session->currentDimensionId();
+          snap.respawnForced = c.respawnForced;
+          snap.existingDoc = c.loadedPlayerDoc;
+          snap.recipeBookNbt = std::move(recipeBookNbt);
+          snap.advancements = c.progression.advancements();
+          snap.stats = c.progression.stats();
+          snap.datSaved = c.playerDatSavedOnDisconnect_;
+          snap.advancementsSaved = c.advancementsSavedOnDisconnect_;
+          snap.statsSaved = c.statsSavedOnDisconnect_;
+          pendingDisconnectSaves.push_back(std::move(snap));
+        }
+      }
+    };
+    const auto saveConnectionPlayerDataOnDisconnect = [&](Connection &c) {
+      if (c.playerSavedOnDisconnect_)
+        return;
+      saveConnectionPlayerData(c, /*forDisconnect=*/true);
+      if (!c.playerSavedOnDisconnect_)
+        retryPendingDisconnectSaves();
     };
     const auto detachConnection = [&](Connection &c) {
       assertMainThread("detachConnection");
       if (c.detached)
         return;
-      saveConnectionPlayerData(c);
       c.detached = true;
       if (c.session) {
-        if (c.session->closedByBackpressure() && c.transport)
-          writer.recordBackpressureDisconnect(*c.transport);
         const auto pid = static_cast<std::uint64_t>(c.session->playerId());
+        const bool wasBackpressure = c.session->closedByBackpressure();
+        // Unified idempotent leave order (vanilla ServerGamePacketListenerImpl.onDisconnect
+        // -> PlayerList.remove -> AbstractContainerMenu.removed):
+        //   1. detachFromWorld() closes active menus + player inventory cursor/2x2 crafting
+        //      while playerEntity_ is still valid and bound;
+        //   2. onSessionLeave persists player data, advancements, stats, and recipe book
+        //      independently (retaining failed targets for retry);
+        //   3. detachFromWorld() detaches playerEntity_ and cleans up world tracking;
+        //   4. ONLY AFTER saving & detaching: remove player tickets and reset session.
+        c.session->detachFromWorld();
+        saveConnectionPlayerDataOnDisconnect(c);
+        retryPendingDisconnectSaves();
+        if (wasBackpressure && c.transport)
+          writer.recordBackpressureDisconnect(*c.transport);
         if (worldSet) {
           for (const auto &level : worldSet->levels())
             if (level->chunkManager)
@@ -2102,7 +2302,6 @@ int runServer(int argc, char **argv) {
         } else {
           (void)ticketSources.removePlayer(pid);
         }
-        c.session->detachFromWorld();
         c.session.reset();
       }
     };
@@ -2806,6 +3005,7 @@ int runServer(int argc, char **argv) {
         (void)findOwnedIn(world);
       }
       if (sourceWorld && sourceWorld != &targetWorld && owned) {
+        prepareEntityDimensionTransfer(*sourceWorld, *owned);
         if (sourceWorld->detachEntityForDimensionTransfer(owned))
           targetWorld.addEntity(std::move(owned));
       }
@@ -2914,6 +3114,19 @@ int runServer(int argc, char **argv) {
             flushConnection(c);
           }
       };
+      auto bindWorldClockChangedById = [&](auto &ctx) {
+        if constexpr (requires { ctx.worldClockChangedById; }) {
+          ctx.worldClockChangedById = [&](std::string_view clockId) {
+            worldSet->syncSkyDarken();
+            for (auto &c : connections)
+              if (isConnectionActive(*c) && !c->session->closed()) {
+                c->session->sendWorldClockUpdate(clockId);
+                flushConnection(c);
+              }
+          };
+        }
+      };
+      bindWorldClockChangedById(commandContext);
       commandContext.gameRulesChanged = [&]() {
         gameRulesDirty = true;
         const auto &rules = worldSet->metadata().gameRules;
@@ -3351,6 +3564,20 @@ int runServer(int argc, char **argv) {
         for (int slot = 0; slot < static_cast<int>(restoredInv.size()); ++slot)
           player->setInventoryItem(slot, restoredInv[static_cast<std::size_t>(slot)]);
         player->setSelectedSlot(restoredSel);
+        if (c.loadedPlayerDoc && c.loadedPlayerDoc->value.isCompound()) {
+          if (const nbt::Tag *unret =
+                  c.loadedPlayerDoc->value.get("tuff_unreturned_menu_items");
+              unret && unret->isList()) {
+            std::vector<ItemStack> leftovers;
+            for (const nbt::Tag &entry : unret->asList()) {
+              if (auto st = decodeItemStackNbt(entry); st && !st->empty())
+                leftovers.push_back(std::move(*st));
+            }
+            c.loadedPlayerDoc->value.erase("tuff_unreturned_menu_items");
+            if (!leftovers.empty())
+              c.session->restoreUnreturnedMenuItems(leftovers);
+          }
+        }
         c.session->sendSetHealth();
         if (player->onExperienceChanged)
           player->onExperienceChanged();
@@ -3370,6 +3597,7 @@ int runServer(int argc, char **argv) {
           c, c.progression.buildInitialSyncFrames(data, showAdvancementsRule()));
     };
     const auto saveAllWorldAndPlayerData = [&](bool flush) {
+      retryPendingDisconnectSaves();
       for (auto &c : connections) {
         if (c && isConnectionActive(*c))
           saveConnectionPlayerData(*c);
@@ -4071,6 +4299,16 @@ int runServer(int argc, char **argv) {
                 return true;
               };
             }
+            if constexpr (requires { opts.onSessionLeave; }) {
+              opts.onSessionLeave = [&](Session &s) {
+                for (auto &conn : connections) {
+                  if (conn && conn->session.get() == &s) {
+                    saveConnectionPlayerDataOnDisconnect(*conn);
+                    break;
+                  }
+                }
+              };
+            }
             if constexpr (requires { opts.onCheckDuplicateUuid; }) {
               opts.onCheckDuplicateUuid = [&](const Uuid &u, Session *self) -> bool {
                 const std::string targetUuid = PlayerListStore::formatUuid(u);
@@ -4470,14 +4708,13 @@ int runServer(int argc, char **argv) {
       }
     }
     // Graceful shutdown: in Dedicated mode send vanilla shutdown disconnect first,
-    // then save/detach sessions and skip disk writes in read-only mode.
+    // routing through Session::disconnect -> detachFromWorld (close menus, save
+    // once via onSessionLeave, then detach) and skipping disk writes in read-only mode.
     if (dedicatedMode) {
       if (serverLogger)
         serverLogger->info("Server thread", "Stopping server");
       for (auto &c : connections) {
         if (c && isConnectionActive(*c)) {
-          if (!readOnlyMode)
-            saveConnectionPlayerData(*c);
           kickConnection(*c, "multiplayer.disconnect.server_shutdown");
         }
       }
@@ -4486,6 +4723,7 @@ int runServer(int argc, char **argv) {
       if (c)
         detachConnection(*c);
     connections.clear();
+    retryPendingDisconnectSaves();
     if (worldSet && !readOnlyMode) {
       if (!prewarmTickets.empty() && primaryTicketedLevel &&
           primaryTicketedLevel->chunkManager) {

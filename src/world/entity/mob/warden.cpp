@@ -594,6 +594,14 @@ protected:
   }
 };
 
+bool isWardenTargetInWorld(const World &world, const Entity &target) noexcept {
+  if (target.isRemoved())
+    return false;
+  if (const World *tw = target.lastWorldPtr(); tw != nullptr)
+    return tw == &world;
+  return target.id <= 0 || world.hasEntityUuid(target.uuid);
+}
+
 class StopAttackingIfTargetInvalidBehavior final : public Behavior {
 public:
   StopAttackingIfTargetInvalidBehavior()
@@ -601,22 +609,24 @@ public:
                  0, 0) {}
 
 protected:
-  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
     auto *warden = dynamic_cast<Warden *>(&body);
     if (!warden || !brain_)
       return false;
     auto target = getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget);
-    return !target || warden->getAngerLevel() != AngerLevel::Angry ||
+    return !target || !isWardenTargetInWorld(world, *target) ||
+           warden->getAngerLevel() != AngerLevel::Angry ||
            !warden->canTargetEntity(target.get());
   }
 
-  void start(World &, LivingEntity &body, std::int64_t) override {
+  void start(World &world, LivingEntity &body, std::int64_t) override {
     auto *warden = dynamic_cast<Warden *>(&body);
     if (!warden || !brain_)
       return;
     if (auto target =
             getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget)) {
-      if (!warden->canTargetEntity(target.get()))
+      if (!isWardenTargetInWorld(world, *target) ||
+          !warden->canTargetEntity(target.get()))
         warden->clearAnger(*target);
     }
     warden->setDigCooldown();
@@ -693,15 +703,23 @@ public:
                  kDuration) {}
 
 protected:
-  bool checkExtraStartConditions(World &, LivingEntity &body) override {
-    if (!brain_ || !brain_->isActive(Activity::Fight))
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
+    auto *warden = dynamic_cast<Warden *>(&body);
+    if (!warden || !brain_ || !brain_->isActive(Activity::Fight))
       return false;
     auto target = getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget);
-    return target && closerThanXZ_Y(body, *target, kDistanceXZ, kDistanceY);
+    return target && isWardenTargetInWorld(world, *target) &&
+           warden->canTargetEntity(target.get()) &&
+           closerThanXZ_Y(body, *target, kDistanceXZ, kDistanceY);
   }
 
-  bool canStillUse(World &, LivingEntity &, std::int64_t) override {
-    return brain_ && brain_->isActive(Activity::Fight);
+  bool canStillUse(World &world, LivingEntity &body, std::int64_t) override {
+    auto *warden = dynamic_cast<Warden *>(&body);
+    if (!warden || !brain_ || !brain_->isActive(Activity::Fight))
+      return false;
+    auto target = getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget);
+    return target && isWardenTargetInWorld(world, *target) &&
+           warden->canTargetEntity(target.get());
   }
 
   void start(World &world, LivingEntity &body, std::int64_t) override {
@@ -721,6 +739,12 @@ protected:
     if (!warden || !brain_)
       return;
     auto target = getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget);
+    if (target && !isWardenTargetInWorld(world, *target)) {
+      warden->clearAnger(*target);
+      brain_->eraseMemory(MemoryModuleType::AttackTarget);
+      warden->setTarget(nullptr);
+      return;
+    }
     if (target)
       warden->lookControl().setLookAt(target->position);
 
@@ -728,7 +752,8 @@ protected:
         !brain_->hasMemoryValue(MemoryModuleType::SonicBoomSoundCooldown)) {
       brain_->setMemoryWithExpiry(MemoryModuleType::SonicBoomSoundCooldown,
                                   true, kDuration - kTicksBeforePlayingSound);
-      if (target && warden->canTargetEntity(target.get()) &&
+      if (target && isWardenTargetInWorld(world, *target) &&
+          warden->canTargetEntity(target.get()) &&
           closerThanXZ_Y(body, *target, kDistanceXZ, kDistanceY)) {
         // 26.1 WARDEN_CHEST attachment offset is (0, 1.6, 0).
         const Vec3 source = body.position + Vec3{0.0, 1.6, 0.0};
@@ -1252,6 +1277,15 @@ void Warden::setDisturbanceLocation(const World &world, Pos position) {
 bool Warden::canTargetEntity(const Entity *entity) const {
   if (!entity || !entity->isLiving() || entity->isRemoved())
     return false;
+  if (lastWorld_ != nullptr) {
+    const World *targetWorld = entity->lastWorldPtr();
+    if (targetWorld != nullptr && targetWorld != lastWorld_)
+      return false;
+    if (targetWorld == nullptr && entity->id > 0 &&
+        !lastWorld_->hasEntityUuid(entity->uuid)) {
+      return false;
+    }
+  }
   const auto *living = static_cast<const LivingEntity *>(entity);
   if (living->isDeadOrDying())
     return false;
@@ -1391,7 +1425,10 @@ void Warden::refreshVibrationListener(World &world) {
   listenerHandle_ = dispatcher.registerListener(bp, listener);
 }
 
-void Warden::onAddedToWorld(World &world) { refreshVibrationListener(world); }
+void Warden::onAddedToWorld(World &world) {
+  Monster::onAddedToWorld(world);
+  refreshVibrationListener(world);
+}
 
 void Warden::onRemovedFromWorld(World &world) {
   if (listenerHandle_) {

@@ -7,6 +7,7 @@
 #include "tuff/core/flat_hash_map.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -46,7 +47,56 @@ enum class PoiTypeId : std::uint8_t {
 };
 
 inline constexpr std::size_t kPoiTypeCount = 21;
-inline constexpr std::size_t kPoiSectionCapacity = 24;
+// 对齐原版 26.1 最大合法维度高度 4064 格（254 段），按 4×64 位掩码上限 256 段（4096 格）。
+inline constexpr std::size_t kPoiMaxSections = 256;
+inline constexpr std::size_t kPoiSectionCapacity = kPoiMaxSections;
+inline constexpr std::size_t kPoiMaskWords = (kPoiMaxSections + 63u) / 64u;
+
+// 固定 256 位按字分片区段掩码，支持任意合法维度高度（>384 格，最高 4096 格）零堆分配扫描。
+struct PoiSectionBitset {
+  std::array<std::uint64_t, kPoiMaskWords> words{};
+
+  constexpr bool test(int index) const noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= kPoiMaxSections)
+      return false;
+    const auto u = static_cast<std::size_t>(index);
+    return (words[u >> 6u] & (std::uint64_t{1} << (u & 63u))) != 0;
+  }
+  constexpr void set(int index) noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= kPoiMaxSections)
+      return;
+    const auto u = static_cast<std::size_t>(index);
+    words[u >> 6u] |= (std::uint64_t{1} << (u & 63u));
+  }
+  constexpr void reset(int index) noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= kPoiMaxSections)
+      return;
+    const auto u = static_cast<std::size_t>(index);
+    words[u >> 6u] &= ~(std::uint64_t{1} << (u & 63u));
+  }
+  constexpr bool any() const noexcept {
+    std::uint64_t acc = 0;
+    for (std::size_t w = 0; w < kPoiMaskWords; ++w)
+      acc |= words[w];
+    return acc != 0;
+  }
+  constexpr bool none() const noexcept { return !any(); }
+  constexpr void operator|=(const PoiSectionBitset &other) noexcept {
+    for (std::size_t w = 0; w < kPoiMaskWords; ++w)
+      words[w] |= other.words[w];
+  }
+  template <typename Fn> void forEachSetBit(Fn &&fn) const {
+    for (std::size_t w = 0; w < kPoiMaskWords; ++w) {
+      std::uint64_t bits = words[w];
+      const int base = static_cast<int>(w * 64u);
+      while (bits != 0) {
+        const int bit = std::countr_zero(bits);
+        bits &= bits - 1u;
+        fn(base + bit);
+      }
+    }
+  }
+};
 
 // 将 PoiTypeId 转为 32 位位掩码，以便在区段和区块列级别用按位与 O(1) 筛选类型。
 constexpr std::uint32_t poiTypeMask(PoiTypeId id) noexcept {
@@ -211,16 +261,40 @@ struct PoiSection {
                                PoiOccupancy occupancy) noexcept;
 };
 
-// 单个区块列的 POI 容器，通过列级与按类型的区段位掩码，让空间搜索快速跳过无关高度层。
+// 单个区块列的 POI 容器，通过列级与按类型的按字分片区段位掩码，让空间搜索在任意合法高度（最高 4096 格）下快速跳过无关高度层。
 struct PoiChunkColumn {
-  std::uint32_t validMask = 0;
-  std::uint32_t nonEmptyMask = 0;
+  PoiSectionBitset validMask{};
+  PoiSectionBitset nonEmptyMask{};
   std::uint32_t typeMask = 0;
-  std::array<std::uint32_t, kPoiTypeCount> sectionMasksByType{};
-  std::array<std::unique_ptr<PoiSection>, kPoiSectionCapacity> sections{};
+  std::array<PoiSectionBitset, kPoiTypeCount> sectionMasksByType{};
+  std::vector<std::unique_ptr<PoiSection>> sections;
   bool dirty = false;
   std::uint64_t revision = 0;
 
+  PoiSection *sectionAt(int sectionIndex) noexcept {
+    if (sectionIndex < 0 ||
+        static_cast<std::size_t>(sectionIndex) >= sections.size())
+      return nullptr;
+    return sections[static_cast<std::size_t>(sectionIndex)].get();
+  }
+  const PoiSection *sectionAt(int sectionIndex) const noexcept {
+    if (sectionIndex < 0 ||
+        static_cast<std::size_t>(sectionIndex) >= sections.size())
+      return nullptr;
+    return sections[static_cast<std::size_t>(sectionIndex)].get();
+  }
+  void ensureSectionCapacity(int sectionCount) {
+    if (sectionCount > 0 &&
+        sections.size() < static_cast<std::size_t>(sectionCount)) {
+      sections.resize(static_cast<std::size_t>(sectionCount));
+    }
+  }
+
+  PoiSectionBitset
+  candidateSectionMask(std::uint32_t queryTypeMask) const noexcept;
+  bool hasCandidateSection(std::uint32_t queryTypeMask,
+                           int sectionIndex) const noexcept;
+  // 低 32 段兼容视图（仅覆盖 sectionIndex < 32；高维度请使用 candidateSectionMask / hasCandidateSection）。
   std::uint32_t candidateSections(std::uint32_t queryTypeMask) const noexcept;
 };
 
@@ -377,7 +451,7 @@ private:
     std::int64_t minDistSq = 0;
     int chunkX = 0;
     int chunkZ = 0;
-    std::uint8_t sectionIndex = 0;
+    std::uint16_t sectionIndex = 0;
     const PoiSection *section = nullptr;
   };
 

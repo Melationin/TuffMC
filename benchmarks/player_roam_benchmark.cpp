@@ -4,6 +4,7 @@
 
 #include "tuff/core/allocator.hpp"
 #include "tuff/core/periodic_cleanup.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
@@ -276,13 +277,18 @@ void printMemoryBreakdown(const char *tag, World &world,
   std::fflush(stdout);
 }
 
-void waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
+bool waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
                                const std::vector<ChunkTicketPos> &players,
-                               int vd, int maxWaitMs = 120000) {
+                               int vd, int maxWaitMs = 120000,
+                               bool tickChunks = true) {
   const auto deadline = Clock::now() + std::chrono::milliseconds(maxWaitMs);
   int ticks = 0;
   while (Clock::now() < deadline) {
-    manager.serverTick(true, true);
+    if (!tickChunks && world.lightService()) {
+      world.lightService()->flushAndWait(std::chrono::seconds(60));
+      world.drainLightPublications();
+    }
+    manager.serverTick(tickChunks, true);
     ++ticks;
     bool allLoaded = true;
     for (const ChunkTicketPos &p : players) {
@@ -299,10 +305,11 @@ void waitForPlayerWindowsReady(WorldChunkManager &manager, World &world,
         break;
     }
     if (allLoaded)
-      return;
+      return true;
     if ((ticks & 3) == 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  return false;
 }
 
 void pumpAndSettle(WorldChunkManager &manager, World &world, int extraTicks,
@@ -415,14 +422,16 @@ int main(int argc, char **argv) {
       auto preWorld = std::make_unique<World>(overworldDimensionType());
       preWorld->setSeed(849201745213LL);
       LightWorkerOptions preLight;
-      preLight.deferUntilNeighborsReady = true;
+      // 预生成阶段不推迟外圈边界算光，确保竞技场外缘区块也能在落盘前收敛到 isLightOn=1。
+      preLight.deferUntilNeighborsReady = false;
       preLight.batchWindowMs = 0;
       preWorld->enableLighting(preLight);
       auto preMgr = std::make_unique<WorldChunkManager>(
           *preWorld, workDir / "region", viewDistance, viewDistance,
           EntityChunkDataProbe{}, std::shared_ptr<RawEntityStore>{}, generator);
       preMgr->setGenerationThreads(genThreads);
-      preMgr->setAsyncWorldGenLight(true);
+      // 预生成阶段使用生成线程同步内联算光，确保常驻区块与外圈缓冲 ProtoChunk 落盘均携带 isLightOn=1。
+      preMgr->setAsyncWorldGenLight(false);
       preMgr->setSaveOnlyOnUnload(true);
 
       std::vector<ChunkTicketPos> prePlayers;
@@ -437,14 +446,33 @@ int main(int argc, char **argv) {
         preDirs.push_back(forward ? +1 : -1);
       }
       std::size_t pregenInstalled = 0;
-      preMgr->managedChunkInstalled = [&](const ChunkTicketPos &) {
+      phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash>
+          pregenTargetCoords;
+      preMgr->managedChunkInstalled = [&](const ChunkTicketPos &pos) {
         ++pregenInstalled;
+        pregenTargetCoords.insert(pos);
       };
+      auto settlePregenLight = [&]() {
+        if (preWorld->lightService()) {
+          if (!preWorld->lightService()->flushAndWait(
+                  std::chrono::seconds(60))) {
+            throw std::runtime_error(
+                "pregen timed out waiting for LightService flushAndWait");
+          }
+          preWorld->drainLightPublications();
+        }
+        preMgr->pump();
+      };
+      const int preFullRadius = viewDistance + 2;
       for (std::size_t i = 0; i < prePlayers.size(); ++i)
         (void)preMgr->addPlayer(static_cast<PlayerTicketId>(i + 1),
                                 prePlayers[i]);
-      waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers, viewDistance,
-                                120000);
+      if (!waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers,
+                                     preFullRadius, 120000, false)) {
+        throw std::runtime_error(
+            "pregen timed out waiting for initial player windows");
+      }
+      settlePregenLight();
       for (int m = 1; m <= numMovesPerLeg; ++m) {
         for (std::size_t i = 0; i < prePlayers.size(); ++i) {
           prePlayers[i].x =
@@ -452,26 +480,29 @@ int main(int argc, char **argv) {
           (void)preMgr->movePlayer(static_cast<PlayerTicketId>(i + 1),
                                    prePlayers[i]);
         }
-        waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers, viewDistance,
-                                  60000);
-        for (int t = 0; t < 2; ++t)
-          preMgr->serverTick(true, true);
-        if ((m % 5) == 0 && preWorld->lightService()) {
-          preWorld->lightService()->flushAndWait();
-          preWorld->drainLightPublications();
+        if (!waitForPlayerWindowsReady(*preMgr, *preWorld, prePlayers,
+                                       preFullRadius, 60000, false)) {
+          throw std::runtime_error(
+              "pregen timed out waiting for player windows at move step " +
+              std::to_string(m));
+        }
+        // 每一步移动后都在下一次驱逐前排空光照并发布，确保预生成区块落盘时携带 isLightOn=1。
+        settlePregenLight();
+        for (int t = 0; t < 2; ++t) {
+          preMgr->serverTick(false, true);
+          settlePregenLight();
         }
       }
-      if (preWorld->lightService()) {
-        preWorld->lightService()->flushAndWait();
-        preWorld->drainLightPublications();
+      for (int t = 0; t < 5; ++t) {
+        preMgr->serverTick(false, true);
+        settlePregenLight();
       }
-      for (int t = 0; t < 5; ++t)
-        preMgr->serverTick(true, true);
       for (std::size_t i = 0; i < prePlayers.size(); ++i)
         (void)preMgr->removePlayer(static_cast<PlayerTicketId>(i + 1));
       const auto preDeadline = Clock::now() + std::chrono::seconds(60);
       while (Clock::now() < preDeadline) {
-        preMgr->serverTick(true, true);
+        settlePregenLight();
+        preMgr->serverTick(false, true);
         if (preWorld->chunkMap().worldIndex().empty() &&
             preMgr->lifecycleCoordinateCountForTest() == 0)
           break;
@@ -482,12 +513,57 @@ int main(int argc, char **argv) {
       preWorld->disableLighting();
       preWorld.reset();
       purgeJemalloc();
+      if (!preClose.complete) {
+        throw std::runtime_error(
+            "pregen close failed: unsaved=" +
+            std::to_string(preClose.unsavedChunks.size()) +
+            (preClose.fatalError.empty() ? ""
+                                         : (" fatal=" + preClose.fatalError)));
+      }
+      // 关服后回读预生成目标区块，核验磁盘 Anvil 区块确实携带 isLightOn=1。
+      terrain::DecodeOptions verifyOpts;
+      verifyOpts.allowUnimplementedBlocks = true;
+      verifyOpts.requireFullStatus = true;
+      std::size_t verifiedCount = 0;
+      std::size_t verifiedLightOn = 0;
+      std::string firstBadDetail;
+      const std::filesystem::path regionDir = workDir / "region";
+      const std::size_t verifyStride =
+          std::max<std::size_t>(1, pregenTargetCoords.size() / 256);
+      std::size_t idx = 0;
+      for (const ChunkTicketPos &pos : pregenTargetCoords) {
+        const bool shouldCheck = (idx % verifyStride) == 0;
+        ++idx;
+        if (!shouldCheck)
+          continue;
+        ++verifiedCount;
+        const terrain::DecodedChunk diskChunk =
+            terrain::decodeChunkAt(regionDir, pos.x, pos.z, verifyOpts);
+        if (diskChunk.status == terrain::DecodeStatus::Ok &&
+            diskChunk.isLightOn) {
+          ++verifiedLightOn;
+        } else if (firstBadDetail.empty()) {
+          firstBadDetail =
+              "(" + std::to_string(pos.x) + "," + std::to_string(pos.z) +
+              ") status=" + std::to_string(static_cast<int>(diskChunk.status)) +
+              " isLightOn=" + std::to_string(diskChunk.isLightOn ? 1 : 0) +
+              (diskChunk.detail.empty() ? "" : (" detail=" + diskChunk.detail));
+        }
+      }
       std::printf(
-          "  [PREGEN] generated=%zu chunks in %.2fs (close_ok=%d unsaved=%zu)\n",
-          pregenInstalled,
+          "  [PREGEN] generated=%zu chunks (unique=%zu, verified_light_on=%zu/%zu) "
+          "in %.2fs (close_ok=%d unsaved=%zu)\n",
+          pregenInstalled, pregenTargetCoords.size(), verifiedLightOn,
+          verifiedCount,
           std::chrono::duration<double>(Clock::now() - tPre0).count(),
           preClose.complete ? 1 : 0, preClose.unsavedChunks.size());
       std::fflush(stdout);
+      if (verifiedCount == 0 || verifiedLightOn != verifiedCount) {
+        throw std::runtime_error(
+            "pregen disk verification failed: verified_light_on=" +
+            std::to_string(verifiedLightOn) + "/" +
+            std::to_string(verifiedCount) + " first_bad=" + firstBadDetail);
+      }
     }
 
     if (noWorldgenRoam) {
@@ -545,7 +621,11 @@ int main(int argc, char **argv) {
       (void)manager->addPlayer(static_cast<PlayerTicketId>(i + 1), players[i]);
 
     const auto t0 = Clock::now();
-    waitForPlayerWindowsReady(*manager, world, players, viewDistance, 120000);
+    if (!waitForPlayerWindowsReady(*manager, world, players, viewDistance,
+                                   120000)) {
+      throw std::runtime_error(
+          "benchmark timed out waiting for initial player windows");
+    }
     const auto tSpawnReady = Clock::now();
     double spawnTickSec = 0.0, spawnLightSec = 0.0;
     pumpAndSettle(*manager, world, 20, 1, &spawnTickSec, &spawnLightSec);
@@ -571,7 +651,12 @@ int main(int argc, char **argv) {
                                     players[i]);
         }
         const auto tw0 = Clock::now();
-        waitForPlayerWindowsReady(*manager, world, players, viewDistance, 60000);
+        if (!waitForPlayerWindowsReady(*manager, world, players, viewDistance,
+                                       60000)) {
+          throw std::runtime_error(
+              std::string("benchmark timed out waiting for player windows in ") +
+              legName + " at step " + std::to_string(m));
+        }
         const auto tw1 = Clock::now();
         waitSec += std::chrono::duration<double>(tw1 - tw0).count();
         // 模拟玩家移动间隙的几个游戏刻，让淘汰、落盘与周期性清理充分推进。
@@ -709,6 +794,12 @@ int main(int argc, char **argv) {
 
     if (!keepDir && !reuseDir)
       std::filesystem::remove_all(workDir, ec);
+    if (!closeRes.complete) {
+      std::fprintf(stderr,
+                   "player_roam_benchmark close failed: unsaved=%zu fatal=%s\n",
+                   closeRes.unsavedChunks.size(), closeRes.fatalError.c_str());
+      return 1;
+    }
     return 0;
   } catch (const std::exception &ex) {
     std::fprintf(stderr, "player_roam_benchmark error: %s\n", ex.what());

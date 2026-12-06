@@ -178,19 +178,44 @@ void syncDirectory(const std::filesystem::path &dir) {
     return;
 #ifdef _WIN32
   HANDLE h = ::CreateFileW(
-      dir.c_str(), GENERIC_READ,
+      dir.c_str(), GENERIC_READ | GENERIC_WRITE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (h != INVALID_HANDLE_VALUE) {
-    (void)::FlushFileBuffers(h);
-    ::CloseHandle(h);
+  if (h == INVALID_HANDLE_VALUE) {
+    h = ::CreateFileW(
+        dir.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  }
+  if (h == INVALID_HANDLE_VALUE) {
+    throw AtomicJournalError("failed to open directory for sync: " +
+                             dir.string());
+  }
+  const BOOL ok = ::FlushFileBuffers(h);
+  const DWORD errCode = ok ? 0 : ::GetLastError();
+  ::CloseHandle(h);
+  if (!ok && errCode != ERROR_ACCESS_DENIED &&
+      errCode != ERROR_INVALID_FUNCTION) {
+    throw AtomicJournalError("failed to flush directory " + dir.string() +
+                             " (code " + std::to_string(errCode) + ")");
   }
 #else
   const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-  if (fd >= 0) {
-    (void)::fsync(fd);
-    ::close(fd);
+  if (fd < 0) {
+    throw AtomicJournalError("failed to open directory for fsync " +
+                             dir.string() + ": " + std::strerror(errno));
   }
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR)
+      continue;
+    if (errno == EINVAL || errno == EROFS)
+      break;
+    const int err = errno;
+    ::close(fd);
+    throw AtomicJournalError("failed to fsync directory " + dir.string() +
+                             ": " + std::strerror(err));
+  }
+  ::close(fd);
 #endif
 }
 
@@ -257,24 +282,30 @@ void syncExistingFile(const std::filesystem::path &path) {
       path.c_str(), GENERIC_READ | GENERIC_WRITE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h != INVALID_HANDLE_VALUE) {
-    const BOOL ok = ::FlushFileBuffers(h);
-    ::CloseHandle(h);
-    if (!ok) {
-      throw AtomicJournalError("failed to flush target file: " + path.string());
-    }
+  if (h == INVALID_HANDLE_VALUE) {
+    throw AtomicJournalError("failed to open target file for flush: " +
+                             path.string());
+  }
+  const BOOL ok = ::FlushFileBuffers(h);
+  ::CloseHandle(h);
+  if (!ok) {
+    throw AtomicJournalError("failed to flush target file: " + path.string());
   }
 #else
-  const int fd = ::open(path.c_str(), O_RDWR);
-  if (fd >= 0) {
-    while (::fsync(fd) != 0) {
-      if (errno == EINTR)
-        continue;
-      ::close(fd);
-      throw AtomicJournalError("failed to fsync target file: " + path.string());
-    }
-    ::close(fd);
+  int fd = ::open(path.c_str(), O_RDWR);
+  if (fd < 0)
+    fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    throw AtomicJournalError("failed to open target file for fsync: " +
+                             path.string());
   }
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR)
+      continue;
+    ::close(fd);
+    throw AtomicJournalError("failed to fsync target file: " + path.string());
+  }
+  ::close(fd);
 #endif
 }
 
@@ -352,28 +383,42 @@ void applyChunkPayloadEntry(const std::filesystem::path &worldDir,
   const std::filesystem::path relDir =
       validateRelativeSubPath(entry.relativeRegionDir);
   const std::filesystem::path regionDir = worldDir / relDir;
+  std::filesystem::path externalMccPath;
   if (options.chunkWriter) {
     std::string detail;
     if (!options.chunkWriter(entry, detail)) {
       throw AtomicJournalError("chunk writer failed during WAL apply: " +
                                detail);
     }
+    const std::filesystem::path candidate =
+        regionDir / ("c." + std::to_string(entry.chunkX) + "." +
+                     std::to_string(entry.chunkZ) + ".mcc");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+      externalMccPath = candidate;
   } else {
     const region::WriteResult wr = region::writeChunkNbt(
         regionDir, entry.chunkX, entry.chunkZ, entry.nbtBytes,
-        entry.timestampSeconds, entry.compression);
+        entry.timestampSeconds, entry.compression,
+        /*allowRepairMissingExternal=*/true);
     if (!wr.wrote) {
       throw AtomicJournalError("region writeChunkNbt failed during WAL apply: " +
                                wr.warning);
     }
+    if (wr.external && !wr.mccPath.empty())
+      externalMccPath = wr.mccPath;
   }
   const region::ChunkSlot slot =
       region::locateChunk(regionDir, entry.chunkX, entry.chunkZ);
   if (deferredFiles && deferredDirs) {
     deferredFiles->insert(slot.path);
+    if (!externalMccPath.empty())
+      deferredFiles->insert(externalMccPath);
     deferredDirs->insert(regionDir);
   } else {
     syncExistingFile(slot.path);
+    if (!externalMccPath.empty())
+      syncExistingFile(externalMccPath);
     syncDirectory(regionDir);
   }
 }

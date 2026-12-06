@@ -3,8 +3,10 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/poi.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/tickets.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
@@ -1155,6 +1157,61 @@ std::optional<Pos> findOrCreateValidGatewayTeleportPos(
   return findTallestGatewayBlock(world, *exitPortalPos, 16, true);
 }
 
+void clearBrainCrossDimensionState(World &sourceWorld, LivingEntity &body,
+                                   Brain &brain) {
+  brain.stopAll(sourceWorld, body);
+  static constexpr std::array<MemoryModuleType, 41> kCrossDimensionMemories = {
+      MemoryModuleType::NearestLivingEntities,
+      MemoryModuleType::NearestVisibleLivingEntities,
+      MemoryModuleType::VisibleVillagerBabies,
+      MemoryModuleType::NearestPlayers,
+      MemoryModuleType::NearestVisiblePlayer,
+      MemoryModuleType::NearestVisibleAttackablePlayer,
+      MemoryModuleType::NearestVisibleAttackablePlayers,
+      MemoryModuleType::WalkTarget,
+      MemoryModuleType::LookTarget,
+      MemoryModuleType::AttackTarget,
+      MemoryModuleType::InteractTarget,
+      MemoryModuleType::BreedTarget,
+      MemoryModuleType::RideTarget,
+      MemoryModuleType::Path,
+      MemoryModuleType::DoorsToClose,
+      MemoryModuleType::NearestBed,
+      MemoryModuleType::HurtBy,
+      MemoryModuleType::HurtByEntity,
+      MemoryModuleType::AvoidTarget,
+      MemoryModuleType::NearestHostile,
+      MemoryModuleType::NearestAttackable,
+      MemoryModuleType::HidingPlace,
+      MemoryModuleType::CantReachWalkTargetSince,
+      MemoryModuleType::NearestVisibleAdult,
+      MemoryModuleType::NearestVisibleWantedItem,
+      MemoryModuleType::NearestVisibleNemesis,
+      MemoryModuleType::TemptingPlayer,
+      MemoryModuleType::RamTarget,
+      MemoryModuleType::CelebrateLocation,
+      MemoryModuleType::NearestRepellent,
+      MemoryModuleType::DisturbanceLocation,
+      MemoryModuleType::NearestVisibleAdultPiglins,
+      MemoryModuleType::NearbyAdultPiglins,
+      MemoryModuleType::NearestPlayerHoldingWantedItem,
+      MemoryModuleType::NearestTargetablePlayerNotWearingGold,
+      MemoryModuleType::NearestVisibleZombified,
+      MemoryModuleType::NearestVisibleHuntableHoglin,
+      MemoryModuleType::NearestVisibleBabyHoglin,
+      MemoryModuleType::RoarTarget,
+      MemoryModuleType::BreezeJumpTarget,
+      MemoryModuleType::SnifferSniffingTarget,
+  };
+  for (MemoryModuleType mem : kCrossDimensionMemories) {
+    brain.eraseMemory(mem);
+  }
+}
+
+void clearCrossDimensionCombatAndAiState(World &sourceWorld, Entity &entity) {
+  prepareEntityDimensionTransfer(sourceWorld, entity);
+}
+
 bool teleportEntityTreeThroughPortal(
     World &sourceWorld, const std::shared_ptr<Entity> &entity,
     World &targetWorld, WorldChunkManager *sourceChunkManager,
@@ -1270,6 +1327,8 @@ bool teleportEntityTreeThroughPortal(
   }
 
   if (entity->isPlayer() && playerTransferHandler) {
+    if (&sourceWorld != &targetWorld)
+      clearCrossDimensionCombatAndAiState(sourceWorld, *entity);
     if (!asPassenger)
       entity->setPortalCooldown(cooldownDelay);
     entity->clearPortalProcess();
@@ -1295,6 +1354,9 @@ bool teleportEntityTreeThroughPortal(
       return true;
     }
   }
+
+  if (&sourceWorld != &targetWorld)
+    clearCrossDimensionCombatAndAiState(sourceWorld, *entity);
 
   if (!sourceWorld.detachEntityForDimensionTransfer(entity))
     return false;
@@ -1334,6 +1396,50 @@ bool teleportEntityTreeThroughPortal(
 }
 
 } // namespace
+
+void prepareEntityDimensionTransfer(World &sourceWorld, Entity &entity) {
+  if (auto *raider = dynamic_cast<Raider *>(&entity)) {
+    if (auto raidSp = raider->currentRaidShared()) {
+      if (raider->isPatrolLeader())
+        raidSp->removeLeader(raider->wave());
+      raidSp->removeFromRaid(sourceWorld, *raider, true);
+    }
+    raider->clearCurrentRaid();
+  }
+  auto *living = dynamic_cast<LivingEntity *>(&entity);
+  if (!living)
+    return;
+  living->setLastHurtByMob(nullptr);
+  living->setLastHurtByPlayer(nullptr, 0);
+  living->clearStabbedEntities();
+  auto *mob = dynamic_cast<Mob *>(living);
+  if (!mob)
+    return;
+  mob->setTarget(nullptr);
+  if (mob->isAiInitialized()) {
+    mob->navigation().stop();
+    mob->sensing().tick();
+  }
+  if (auto *e = dynamic_cast<Allay *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<AbstractPiglin *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Zoglin *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Villager *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Warden *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Breeze *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Creaking *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<Sniffer *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  } else if (auto *e = dynamic_cast<HappyGhast *>(mob)) {
+    clearBrainCrossDimensionState(sourceWorld, *living, e->brain());
+  }
+}
 
 bool isInPortalDimension(const World &world) noexcept {
   return world.dimensionId() == "minecraft:overworld" ||

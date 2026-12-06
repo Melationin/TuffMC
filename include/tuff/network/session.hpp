@@ -17,6 +17,7 @@
 namespace tuff {
 class AbstractVillager;
 class WorldClocks;
+struct WorldClockState;
 struct MapItemSavedData;
 struct StonecutterRecipe;
 enum class BuiltinWorldClock : std::uint8_t;
@@ -109,6 +110,8 @@ struct ProtocolData {
   // 来自 registry_ids.tsv 的官方 26.1 world_clock 注册表 ID，顺序固定为 overworld、the_end；
   // 两者均存在于本 ProtocolData 实际向客户端下发的 configuration 数据包中。
   std::array<int, 2> worldClockIds{{-1, -1}};
+  // configuration 阶段向客户端下发的全部 world_clock 注册表项（含内置与自定义 datapack 时钟）。
+  phmap::flat_hash_map<std::string, int> worldClockIdsByName;
   int packet(std::string_view phase, std::string_view flow,
              std::string_view name) const;
   int dimensionTypeId(std::string_view id) const;
@@ -258,6 +261,7 @@ public:
   void setWorldClockSource(const WorldClocks &, bool advanceTime);
   // 对应 ServerClockManager.modifyClock：仅发送发生变更的那一条世界时钟记录。
   void sendWorldClockUpdate(BuiltinWorldClock);
+  void sendWorldClockUpdate(std::string_view clockId);
   // 发送完整时间同步包（`ClientboundSetTimePacket`），单世界无 WorldClocks 时仅同步 `gameTime`。
   void sendSetTime();
   // 在游戏阶段（Play）向客户端同步当前世界的方块标签快照。
@@ -375,6 +379,16 @@ public:
     return openContainer_ ? openContainer_->containerId : 0;
   }
   const ItemStack &carriedItem() const { return carriedItem_; }
+  const std::array<ItemStack, 4> &craftingGrid() const noexcept {
+    return craftingGrid_;
+  }
+  const std::vector<ItemStack> &unreturnedOverflowItems() const noexcept {
+    return unreturnedOverflowItems_;
+  }
+  /// 返回因背包已满且当前区块未加载而未能归还/掉落的游标、2x2 合成格与临时菜单剩余物品。
+  std::vector<ItemStack> unreturnedMenuItems() const;
+  /// 在玩家重连且区块已加载后重新尝试归还/掉落上次未落盘掉落的临时菜单物品。
+  void restoreUnreturnedMenuItems(const std::vector<ItemStack> &items);
   std::function<void(std::string_view)> diagnostic;
   std::function<void(std::string_view senderName,
                      const command::Message &message)>
@@ -429,6 +443,8 @@ private:
                                     std::int64_t hashedSeed, bool isFlat,
                                     int seaLevel) const;
   void writeWorldClock(Writer &, BuiltinWorldClock) const;
+  void writeWorldClock(Writer &, int holderId,
+                       const WorldClockState &state) const;
   void send(std::string_view name, const Writer &payload = {});
   void send(std::string_view name, Writer &&payload);
   void packet(int id, const Writer &payload = {});
@@ -442,7 +458,7 @@ private:
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
   void syncHeldEquipment();
-  void returnItemToInventory(ItemStack stack);
+  ItemStack returnItemToInventory(ItemStack stack);
   void sendPlayerInventoryContent();
   std::optional<ItemStack> findOrConsumeArrow(bool consume);
   void encodeItemComponents(
@@ -627,6 +643,7 @@ private:
   bool transferringDimension_ = false;
   bool peerRegistered_ = false;
   bool joinedPeerNotified_ = false;
+  bool leaveHookNotified_ = false;
   std::shared_ptr<ServerPlayer> playerEntity_;
   struct UuidHash {
     std::size_t operator()(const Uuid &u) const noexcept {
@@ -771,6 +788,7 @@ private:
   phmap::flat_hash_map<int, int> bundleSelectedItems_;
   std::array<ItemStack, 4> craftingGrid_{};
   ItemStack craftingOutput_;
+  std::vector<ItemStack> unreturnedOverflowItems_;
   int invQuickCraftMode_ = -1;
   int invQuickCraftEvent_ = 0;
   std::vector<int> invQuickCraftSlots_;

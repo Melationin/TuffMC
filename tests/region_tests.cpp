@@ -508,6 +508,251 @@ int main(int argc, char **argv) {
               "configureCompression(deflate) restores default");
     }
 
+    // 8. RegionFileCache P0-1 & P0-2: dirty LRU eviction sync, fsync error propagation,
+    //    header-write failure rollback, quarantine on failed restore, and .mcc sector guard.
+    {
+      const auto lruDir = scratch / "cache-lru-sync";
+      std::filesystem::create_directories(lruDir);
+      RegionFileCache cache(lruDir, /*maxOpenFiles=*/2);
+
+      require(cache.writeChunk(0, 0, a, 601).wrote, "write region (0,0)");
+      require(cache.writeChunk(32, 0, b, 602).wrote, "write region (1,0)");
+      require(cache.fsyncCountForTest() == 0,
+              "no fsync yet while both dirty regions stay within LRU capacity");
+
+      // Opening a 3rd region evicts dirty region (0,0) and must fsync it before closing.
+      require(cache.writeChunk(64, 0, a, 603).wrote, "write region (2,0)");
+      require(cache.fsyncCountForTest() >= 1,
+              "evicting a dirty region from LRU triggers fsync before close");
+
+      std::string syncErr;
+      require(cache.syncAll(&syncErr) && syncErr.empty(),
+              "syncAll succeeds after dirty eviction");
+      require(cache.fsyncCountForTest() >= 3,
+              "syncAll fsyncs remaining dirty regions");
+
+      // Inject FsyncFile failure and verify error propagation + dirty preservation for retry.
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return op == RegionFileCache::FaultOp::FsyncFile && rx == 2 &&
+                   rz == 0;
+          });
+      require(cache.writeChunk(64, 0, b, 604).wrote,
+              "rewrite region (2,0) before sync fault");
+      syncErr.clear();
+      require(!cache.syncAll(&syncErr) && !syncErr.empty(),
+              "syncAll returns false and populates error on fsync failure");
+
+      // Clear fault and verify retry syncs the still-dirty region cleanly.
+      cache.setFaultHookForTest({});
+      syncErr.clear();
+      const std::size_t beforeRetryFsync = cache.fsyncCountForTest();
+      require(cache.syncAll(&syncErr) && syncErr.empty() &&
+                  cache.fsyncCountForTest() > beforeRetryFsync,
+              "retry syncAll succeeds and flushes previously failed dirty region");
+
+      // Inject FsyncFile during LRU eviction and verify pending-sync registry retains
+      // evicted (1,0) across repeated syncAll/syncRegion calls until fsync succeeds.
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return op == RegionFileCache::FaultOp::FsyncFile && rx == 1 &&
+                   rz == 0;
+          });
+      require(cache.writeChunk(32, 0, a, 605).wrote, "dirty region (1,0)");
+      require(cache.writeChunk(64, 0, a, 606).wrote, "keep (2,0) hot");
+      // Region (3,0) evicts dirty (1,0), whose eviction fsync fails.
+      require(cache.writeChunk(96, 0, a, 607).wrote,
+              "write region (3,0) evicting dirty (1,0)");
+      syncErr.clear();
+      require(!cache.syncAll(&syncErr) && !syncErr.empty(),
+              "first syncAll retries and fails on pending evicted region (1,0)");
+      std::string syncErr2;
+      require(!cache.syncAll(&syncErr2) && !syncErr2.empty(),
+              "second syncAll still retains failed evicted region (1,0)");
+      std::string regionErr;
+      require(!cache.syncRegion(1, 0, &regionErr) && !regionErr.empty(),
+              "syncRegion(1,0) also retries and reports failure while fault persists");
+
+      // Clearing the fault lets syncAll retry fsync on evicted (1,0) and clear the pending entry.
+      cache.setFaultHookForTest({});
+      const std::size_t beforeEvictedRetry = cache.fsyncCountForTest();
+      syncErr.clear();
+      require(cache.syncAll(&syncErr) && syncErr.empty() &&
+                  cache.fsyncCountForTest() > beforeEvictedRetry,
+              "syncAll retries evicted dirty region (1,0) and succeeds once fault clears");
+      syncErr.clear();
+      require(cache.syncAll(&syncErr) && syncErr.empty(),
+              "subsequent syncAll stays clean after evicted region synced");
+
+      // Inject FsyncDir failure when creating a new region file.
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int, int) {
+            return op == RegionFileCache::FaultOp::FsyncDir;
+          });
+      require(cache.writeChunk(128, 0, a, 608).wrote, "write new region (4,0)");
+      syncErr.clear();
+      require(!cache.syncAll(&syncErr) && !syncErr.empty(),
+              "syncAll returns false on directory fsync failure");
+      cache.setFaultHookForTest({});
+      syncErr.clear();
+      require(cache.syncAll(&syncErr) && syncErr.empty(),
+              "syncAll succeeds once directory fsync fault clears");
+    }
+
+#ifndef _WIN32
+    {
+      const auto faultDir = scratch / "cache-header-fault";
+      std::filesystem::create_directories(faultDir);
+      RegionFileCache cache(faultDir, /*maxOpenFiles=*/4);
+
+      require(cache.writeChunk(0, 0, a, 701).wrote, "seed chunk (0,0)");
+      require(cache.writeChunk(1, 0, b, 702).wrote, "seed neighbor (1,0)");
+
+      // Case 1: Timestamp pwrite fails AFTER location pwrite succeeded; restore succeeds.
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return op == RegionFileCache::FaultOp::HeaderTimestampWrite &&
+                   rx == 0 && rz == 0;
+          });
+      bool tsThrew = false;
+      try {
+        (void)cache.writeChunk(0, 0, b, 703);
+      } catch (const std::runtime_error &) {
+        tsThrew = true;
+      }
+      require(tsThrew, "timestamp header write failure throws");
+      require(!cache.isRegionPoisonedForTest(0, 0),
+              "successful header restore keeps region handle unpoisoned");
+      const auto afterTsRollback = cache.readChunk(0, 0);
+      const auto neighborAfterRollback = cache.readChunk(1, 0);
+      require(afterTsRollback.status == ReadStatus::Found &&
+                  afterTsRollback.nbt == a &&
+                  neighborAfterRollback.status == ReadStatus::Found &&
+                  neighborAfterRollback.nbt == b,
+              "rolled-back timestamp fault preserves old chunk and neighbor");
+
+      // Subsequent write succeeds cleanly once fault clears.
+      cache.setFaultHookForTest({});
+      const auto recoveredWrite = cache.writeChunk(0, 0, b, 704);
+      require(recoveredWrite.wrote && cache.readChunk(0, 0).nbt == b &&
+                  cache.readChunk(1, 0).nbt == b,
+              "region remains healthy after verified header rollback");
+
+      // Case 2: Repeated external .mcc temp fsync failures -> SectorReservationGuard releases
+      // the exact sector every time (zero file growth across repeats, reused by next write).
+      const auto extBase = cache.writeChunk(2, 0, a, 705);
+      require(extBase.wrote, "seed slot (2,0)");
+      const auto regionMca = faultDir / "r.0.0.mca";
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return op == RegionFileCache::FaultOp::FsyncFile && rx == 0 &&
+                   rz == 0;
+          });
+      std::uintmax_t sizeAfterFirstFail = 0;
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        bool extTempThrew = false;
+        try {
+          (void)cache.writeChunk(2, 0, large, 706 + attempt);
+        } catch (const std::runtime_error &) {
+          extTempThrew = true;
+        }
+        require(extTempThrew && !cache.isRegionPoisonedForTest(0, 0),
+                "external temp fsync failure throws without poisoning region");
+        const std::uintmax_t curSize = std::filesystem::file_size(regionMca);
+        if (attempt == 0) {
+          sizeAfterFirstFail = curSize;
+        } else {
+          require(curSize == sizeAfterFirstFail,
+                  "repeated external temp failures do not leak sectors or grow .mca file");
+        }
+      }
+      const std::uint32_t expectedReusedSector =
+          static_cast<std::uint32_t>(sizeAfterFirstFail / 4096u) - 1u;
+      cache.setFaultHookForTest({});
+      const auto afterExtFail = cache.writeChunk(3, 0, a, 712);
+      require(afterExtFail.wrote &&
+                  std::filesystem::file_size(regionMca) == sizeAfterFirstFail &&
+                  afterExtFail.sectorNumber <= expectedReusedSector &&
+                  cache.readChunk(2, 0).nbt == a &&
+                  cache.readChunk(3, 0).nbt == a,
+              "next write reuses rolled-back external sector with zero .mca growth");
+
+      // Case 2b: External -> inline conversion persists .mca before unlinking .mcc;
+      // if .mca fsync fails, stale .mcc is preserved with cleanupPending=true.
+      const auto extCommit = cache.writeChunk(4, 0, large, 713);
+      require(extCommit.wrote && extCommit.external &&
+                  std::filesystem::is_regular_file(faultDir / "c.4.0.mcc"),
+              "external chunk (4,0) committed before inline downgrade test");
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return op == RegionFileCache::FaultOp::FsyncFile && rx == 0 &&
+                   rz == 0;
+          });
+      const auto downgradeWithSyncFail = cache.writeChunk(4, 0, a, 714);
+      require(downgradeWithSyncFail.wrote && !downgradeWithSyncFail.external &&
+                  downgradeWithSyncFail.cleanupPending &&
+                  std::filesystem::is_regular_file(faultDir / "c.4.0.mcc"),
+              "external->inline keeps old .mcc when .mca fsync fails");
+      cache.setFaultHookForTest({});
+      std::string errAfterDowngrade;
+      require(cache.syncAll(&errAfterDowngrade) && errAfterDowngrade.empty(),
+              "syncAll succeeds after clearing fsync fault");
+      std::error_code rmEc;
+      std::filesystem::remove(faultDir / "c.4.0.mcc", rmEc);
+
+      // Case 2c: allowRepairMissingExternal lets validated WAL replay repair missing .mcc
+      // while normal writes continue refusing it.
+      const auto repairDir = scratch / "repair-missing-ext";
+      std::filesystem::create_directories(repairDir);
+      require(writeChunkNbt(repairDir, 0, 0, large, 720).external,
+              "seed external chunk for repair test");
+      std::filesystem::remove(repairDir / "c.0.0.mcc");
+      bool normalRefused = false;
+      try {
+        (void)writeChunkNbt(repairDir, 0, 0, a, 721);
+      } catch (const std::runtime_error &) {
+        normalRefused = true;
+      }
+      require(normalRefused,
+              "default writeChunkNbt still refuses missing external payload");
+      const auto repaired =
+          writeChunkNbt(repairDir, 0, 0, a, 722, std::nullopt,
+                        /*allowRepairMissingExternal=*/true);
+      require(repaired.wrote && !repaired.external &&
+                  readChunkNbt(repairDir, 0, 0).nbt == a,
+              "allowRepairMissingExternal=true repairs slot with missing .mcc");
+
+      // Case 3: Timestamp write fails AND header restore fails -> quarantine handle!
+      cache.setFaultHookForTest(
+          [](RegionFileCache::FaultOp op, int rx, int rz) {
+            return (op == RegionFileCache::FaultOp::HeaderTimestampWrite ||
+                    op == RegionFileCache::FaultOp::HeaderRestoreWrite) &&
+                   rx == 0 && rz == 0;
+          });
+      bool poisonThrew = false;
+      try {
+        (void)cache.writeChunk(0, 0, a, 708);
+      } catch (const std::runtime_error &) {
+        poisonThrew = true;
+      }
+      require(poisonThrew && cache.isRegionPoisonedForTest(0, 0),
+              "failed location restore after timestamp failure quarantines region handle");
+
+      // Clear faults and verify quarantined handle refuses further writes (preventing sector reuse).
+      cache.setFaultHookForTest({});
+      bool blockedWrite = false;
+      try {
+        (void)cache.writeChunk(1, 0, a, 709);
+      } catch (const std::runtime_error &) {
+        blockedWrite = true;
+      }
+      require(blockedWrite,
+              "quarantined region handle rejects subsequent writes to prevent sector aliasing");
+      require(cache.readChunk(0, 0).status == ReadStatus::Corrupt,
+              "quarantined region handle reports Corrupt on read");
+    }
+#endif
+
     if (argc == 3) {
       const auto cppForJava = scratch / "cpp-for-java";
       std::filesystem::create_directories(cppForJava);

@@ -665,6 +665,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         world_.setBlock(post, updated, 276);
     }
   }
+  if (!loaded.postProcessingPositions.empty())
+    world_.flushPendingLightCells();
   for (const auto &[uuid, position] : entityPositions)
     entityLastPositions_[uuid] = position;
 
@@ -764,8 +766,30 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
     errors_[position] = "dirty managed chunk cannot be evicted";
     return false;
   }
-  const World::ItemEntitySnapshotResult unloadedItems =
-      world_.snapshotChunkItemEntities(position.x, position.z);
+  std::vector<EntityUuid> detachedUuids;
+  {
+    // 在 removeManagedChunk 递归卸下以本区块为根载具的跨区块骑乘树之前，先收集所有
+    // 候选非玩家实体及其递归乘客 UUID；卸载后仅删除已实际脱离 World 的条目，
+    // 确保根载具位于邻区块而保留在 World 中的乘客不会被误删。
+    const std::vector<Entity *> chunkEntities =
+        world_.entitiesInSectionRange(position.x, position.x, position.z,
+                                      position.z);
+    detachedUuids.reserve(chunkEntities.size());
+    auto collectTree = [&](auto &&self, const Entity *entity) -> void {
+      if (!entity)
+        return;
+      if (!entity->isPlayer() && entity->uuid != EntityUuid{})
+        detachedUuids.push_back(entity->uuid);
+      if (entity->isVehicle()) {
+        for (const auto &passenger : entity->getPassengers()) {
+          if (passenger)
+            self(self, passenger.get());
+        }
+      }
+    };
+    for (const Entity *entity : chunkEntities)
+      collectTree(collectTree, entity);
+  }
   if (!world_.removeManagedChunk(position.x, position.z, reason,
                                  allowTransientDrop)) {
     if (reason == "chunk is pinned by active world generation") {
@@ -778,10 +802,12 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
     errors_[position] = std::move(reason);
     return false;
   }
-  if (!unloadedItems.hasUnsupported) {
-    for (const auto &record : unloadedItems.records)
-      entityLastPositions_.erase(entity_codec::recordUuid(record));
+  for (const EntityUuid &uuid : detachedUuids) {
+    if (!world_.hasEntityUuid(uuid))
+      entityLastPositions_.erase(uuid);
   }
+  if (entityLastPositions_.empty() && entityLastPositions_.bucket_count() > 256)
+    entityLastPositions_.rehash(0);
   if (found->second.cooldownScheduled) {
     heldSaveCooldowns_.erase({found->second.nextSaveAttempt, position});
     noDemandSaveCooldowns_.erase({found->second.nextSaveAttempt, position});
@@ -823,6 +849,16 @@ void WorldChunkManager::recordBlockMutation(Pos pos,
     errors_[position] = chunk.blocker;
   }
   chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
+  if (LightService *light = world_.lightService()) {
+    const auto table = light->opticalTable();
+    if (!table ||
+        table->classForState(oldState.id()) !=
+            table->classForState(newState.id())) {
+      chunk.initialLightComplete = false;
+      chunk.needsLightSave = true;
+      pendingLightSave_.insert(position);
+    }
+  }
   if (!chunk.directEncode) {
     const std::uint16_t localIndex =
         static_cast<std::uint16_t>(((pos.y & 15) << 8) |
@@ -1247,10 +1283,14 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
           if (!sec)
             return;
           const auto &ref = sec->layers[static_cast<std::size_t>(layer)];
-          if (ref.isUniform() && ref.uniformValue() != 0) {
-            const std::uint8_t byte = static_cast<std::uint8_t>(
-                ref.uniformValue() | (ref.uniformValue() << 4));
-            dst.emplace().fill(byte);
+          if (ref.isUniform()) {
+            // SkyLight 的 Uniform(0) 与 Missing（向下继承）语义不同，必须保留显式全零层；
+            // BlockLight 的 Uniform(0) 与 Missing 语义一致，继续省略以保持紧凑。
+            if (ref.uniformValue() != 0 || layer == LightLayer::Sky) {
+              const std::uint8_t byte = static_cast<std::uint8_t>(
+                  ref.uniformValue() | (ref.uniformValue() << 4));
+              dst.emplace().fill(byte);
+            }
           } else if (ref.isMixed() && ref.shared()) {
             auto &arr = dst.emplace();
             for (std::size_t i = 0; i < 2048; ++i)
@@ -1269,6 +1309,10 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         }
         return out;
       };
+      const bool lightInvalidated =
+          !chunk.initialLightComplete ||
+          (chunk.initialLightBaselineRecorded && requiredGen > 0 &&
+           satisfiedGen < requiredGen);
       if (lightReady) {
         payload.light = buildLightPatchFromSnapshots();
         chunk.savedBlockLightRevision = blockSnap->revision;
@@ -1276,9 +1320,10 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         chunk.initialLightBaselineRecorded = true;
         chunk.needsLightSave = false;
         pendingLightSave_.erase(position);
-      } else if (!chunk.initialLightComplete) {
+      } else if (lightInvalidated) {
         terrain::ChunkLightPatch lightPatch;
         lightPatch.isLightOn = false;
+        chunk.initialLightComplete = false;
         chunk.needsLightSave = true;
         pendingLightSave_.insert(position);
         payload.light = std::move(lightPatch);
@@ -1296,12 +1341,16 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
           lightPatch.sections.reserve(
               worldChunk->persistedLight->sections.size());
           auto copyCompactLayer =
-              [](const CompactLightLayer &layer,
+              [](const CompactLightLayer &layer, LightLayer kind,
                  std::optional<std::array<std::uint8_t, 2048>> &out) {
-                if (layer.isUniform() && layer.uniformValue() != 0) {
-                  const std::uint8_t byte = static_cast<std::uint8_t>(
-                      layer.uniformValue() | (layer.uniformValue() << 4));
-                  out.emplace().fill(byte);
+                if (!layer)
+                  return;
+                if (layer.isUniform()) {
+                  if (layer.uniformValue() != 0 || kind == LightLayer::Sky) {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(
+                        layer.uniformValue() | (layer.uniformValue() << 4));
+                    out.emplace().fill(byte);
+                  }
                 } else if (const auto *ptr = layer.packedPtr()) {
                   out.emplace(*ptr);
                 }
@@ -1310,8 +1359,9 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
                worldChunk->persistedLight->sections) {
             terrain::SectionLightPatch secPatch;
             secPatch.y = sec.sectionY;
-            copyCompactLayer(sec.blockLight, secPatch.blockLight);
-            copyCompactLayer(sec.skyLight, secPatch.skyLight);
+            copyCompactLayer(sec.blockLight, LightLayer::Block,
+                             secPatch.blockLight);
+            copyCompactLayer(sec.skyLight, LightLayer::Sky, secPatch.skyLight);
             if (secPatch.blockLight || secPatch.skyLight)
               lightPatch.sections.push_back(std::move(secPatch));
           }
@@ -1327,11 +1377,16 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
       lightPatch.isLightOn = true;
       lightPatch.sections.reserve(worldChunk->persistedLight->sections.size());
       auto copyCompactLayer = [](const CompactLightLayer &layer,
+                                 LightLayer kind,
                                  std::optional<std::array<std::uint8_t, 2048>> &out) {
-        if (layer.isUniform() && layer.uniformValue() != 0) {
-          const std::uint8_t byte = static_cast<std::uint8_t>(
-              layer.uniformValue() | (layer.uniformValue() << 4));
-          out.emplace().fill(byte);
+        if (!layer)
+          return;
+        if (layer.isUniform()) {
+          if (layer.uniformValue() != 0 || kind == LightLayer::Sky) {
+            const std::uint8_t byte = static_cast<std::uint8_t>(
+                layer.uniformValue() | (layer.uniformValue() << 4));
+            out.emplace().fill(byte);
+          }
         } else if (const auto *ptr = layer.packedPtr()) {
           out.emplace(*ptr);
         }
@@ -1340,8 +1395,9 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
            worldChunk->persistedLight->sections) {
         terrain::SectionLightPatch secPatch;
         secPatch.y = sec.sectionY;
-        copyCompactLayer(sec.blockLight, secPatch.blockLight);
-        copyCompactLayer(sec.skyLight, secPatch.skyLight);
+        copyCompactLayer(sec.blockLight, LightLayer::Block,
+                         secPatch.blockLight);
+        copyCompactLayer(sec.skyLight, LightLayer::Sky, secPatch.skyLight);
         if (secPatch.blockLight || secPatch.skyLight)
           lightPatch.sections.push_back(std::move(secPatch));
       }

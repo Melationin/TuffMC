@@ -7213,11 +7213,13 @@ bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
   const int removed = in.varInt();
   if (added < 0 || removed < 0 || added > 256 || removed > 256 || depth > 4)
     throw ProtocolError("invalid components");
-  if (removed > 0)
-    hasUnsupportedComponent = true;
 
   for (int i = 0; i < added; ++i) {
     const int compId = in.varInt();
+    if (const std::string_view compName = dataComponentNameById(compId);
+        !compName.empty()) {
+      compData.unmarkComponentRemoved(compName);
+    }
     if (delimited) {
       const int size = in.varInt();
       if (size < 0)
@@ -7239,8 +7241,17 @@ bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
         return false;
     }
   }
-  for (int i = 0; i < removed; ++i)
-    (void)in.varInt();
+  for (int i = 0; i < removed; ++i) {
+    const int compId = in.varInt();
+    const std::string_view compName = dataComponentNameById(compId);
+    if (compName.empty()) {
+      hasUnsupportedComponent = true;
+      if (!delimited)
+        return false;
+      continue;
+    }
+    compData.markComponentRemoved(compName);
+  }
   return true;
 }
 
@@ -7252,6 +7263,12 @@ void encodeItemComponents(const Registry &registry,
   // 26.1 DataComponentType 数字 ID 的序列化顺序由 kComponentWireTable 固定（协议 ID 升序）。
   for (const ComponentWireCodecEntry &entry : kComponentWireTable)
     entry.encode(registry, c, encoded);
+  if (!c.removedComponents.empty() && !encoded.empty()) {
+    std::erase_if(encoded, [&](const auto &entry) {
+      const std::string_view name = dataComponentNameById(entry.first);
+      return !name.empty() && c.isComponentRemoved(name);
+    });
+  }
 }
 
 std::span<const int> registeredComponentWireIds() noexcept {
@@ -7278,12 +7295,31 @@ void writeComponentPatch(Writer &out, const Registry &registry,
                          const ItemComponentData &c) {
   std::vector<std::pair<int, Writer>> encoded;
   encodeItemComponents(registry, c, encoded);
+  std::vector<int> removedIds;
+  if (!c.removedComponents.empty()) {
+    removedIds.reserve(c.removedComponents.size());
+    for (const std::string &name : c.removedComponents) {
+      if (const auto cid = dataComponentIdByName(name))
+        removedIds.push_back(*cid);
+    }
+    std::sort(removedIds.begin(), removedIds.end());
+    removedIds.erase(std::unique(removedIds.begin(), removedIds.end()),
+                     removedIds.end());
+  }
+  if (!removedIds.empty() && !encoded.empty()) {
+    std::erase_if(encoded, [&](const auto &entry) {
+      return std::binary_search(removedIds.begin(), removedIds.end(),
+                                entry.first);
+    });
+  }
   out.varInt(static_cast<int>(encoded.size()));
-  out.varInt(0);
+  out.varInt(static_cast<int>(removedIds.size()));
   for (const auto &[cid, w] : encoded) {
     out.varInt(cid);
     out.raw(w.data);
   }
+  for (int cid : removedIds)
+    out.varInt(cid);
 }
 
 void writeItemStack(Writer &out, const Registry &registry,
@@ -7295,6 +7331,23 @@ void writeItemStack(Writer &out, const Registry &registry,
   out.varInt(item.count);
   out.varInt(registry.itemId(item.item()));
   if (item.components) {
+    if (!item.components->removedComponents.empty() && item.item()) {
+      bool hasRedundant = false;
+      for (const std::string &rem : item.components->removedComponents) {
+        if (!itemPrototypeHasComponent(*item.item(), rem)) {
+          hasRedundant = true;
+          break;
+        }
+      }
+      if (hasRedundant) {
+        ItemComponentData normalized = *item.components;
+        std::erase_if(normalized.removedComponents, [&](const std::string &rem) {
+          return !itemPrototypeHasComponent(*item.item(), rem);
+        });
+        writeComponentPatch(out, registry, normalized);
+        return;
+      }
+    }
     writeComponentPatch(out, registry, *item.components);
   } else {
     out.varInt(0);
@@ -7657,15 +7710,31 @@ std::int32_t hashItemStackTemplate(const Registry &registry,
                          hash_ops::intVal(sub.count));
   }
   if (sub.components) {
-    const HashedPatchMap subPatch =
+    HashedPatchMap subPatch =
         hashItemComponents(registry, *sub.components);
-    if (!subPatch.addedComponents.empty()) {
+    if (sub.item() && !subPatch.removedComponents.empty()) {
+      std::erase_if(subPatch.removedComponents, [&](int cid) {
+        const std::string_view cname = dataComponentNameById(cid);
+        return cname.empty() || !itemPrototypeHasComponent(*sub.item(), cname);
+      });
+    }
+    if (!subPatch.addedComponents.empty() ||
+        !subPatch.removedComponents.empty()) {
       std::vector<std::pair<std::int32_t, std::int32_t>> compEntries;
-      compEntries.reserve(subPatch.addedComponents.size());
+      compEntries.reserve(subPatch.addedComponents.size() +
+                          subPatch.removedComponents.size());
       for (const auto &[cid, h] : subPatch.addedComponents) {
         const std::string_view cname = dataComponentNameById(cid);
         if (!cname.empty())
           compEntries.emplace_back(hash_ops::stringVal(cname), h);
+      }
+      for (int cid : subPatch.removedComponents) {
+        const std::string_view cname = dataComponentNameById(cid);
+        if (!cname.empty()) {
+          compEntries.emplace_back(
+              hash_ops::stringVal("!" + std::string(cname)),
+              hash_ops::map({}));
+        }
       }
       if (!compEntries.empty()) {
         entries.emplace_back(hash_ops::stringVal("components"),
@@ -8180,6 +8249,19 @@ HashedPatchMap hashItemComponents(const Registry &registry,
     if (const auto h = hashNbtTag(tag))
       out.addedComponents[*cid] = *h;
   }
+  if (!c.removedComponents.empty()) {
+    out.removedComponents.reserve(c.removedComponents.size());
+    for (const std::string &name : c.removedComponents) {
+      if (const auto cid = dataComponentIdByName(name)) {
+        out.addedComponents.erase(*cid);
+        out.removedComponents.push_back(*cid);
+      }
+    }
+    std::sort(out.removedComponents.begin(), out.removedComponents.end());
+    out.removedComponents.erase(
+        std::unique(out.removedComponents.begin(), out.removedComponents.end()),
+        out.removedComponents.end());
+  }
   return out;
 }
 
@@ -8190,8 +8272,15 @@ HashedStack hashItemStack(const Registry &registry, const ItemStack &item) {
   out.present = true;
   out.itemId = registry.itemId(item.item());
   out.count = item.count;
-  if (item.components)
+  if (item.components) {
     out.components = hashItemComponents(registry, *item.components);
+    if (item.item() && !out.components.removedComponents.empty()) {
+      std::erase_if(out.components.removedComponents, [&](int cid) {
+        const std::string_view cname = dataComponentNameById(cid);
+        return cname.empty() || !itemPrototypeHasComponent(*item.item(), cname);
+      });
+    }
+  }
   return out;
 }
 
@@ -8203,10 +8292,26 @@ bool hashedStackMatches(const Registry &registry, const HashedStack &hashed,
     return false;
   if (hashed.itemId != registry.itemId(authoritative.item()))
     return false;
-  const HashedPatchMap authPatch =
+  HashedPatchMap authPatch =
       authoritative.components
           ? hashItemComponents(registry, *authoritative.components)
           : HashedPatchMap{};
+  if (authoritative.item() && !authPatch.removedComponents.empty()) {
+    std::erase_if(authPatch.removedComponents, [&](int cid) {
+      const std::string_view cname = dataComponentNameById(cid);
+      return cname.empty() ||
+             !itemPrototypeHasComponent(*authoritative.item(), cname);
+    });
+  }
+  if (authoritative.item() && !hashed.components.removedComponents.empty()) {
+    HashedPatchMap clientPatch = hashed.components;
+    std::erase_if(clientPatch.removedComponents, [&](int cid) {
+      const std::string_view cname = dataComponentNameById(cid);
+      return cname.empty() ||
+             !itemPrototypeHasComponent(*authoritative.item(), cname);
+    });
+    return clientPatch == authPatch;
+  }
   return hashed.components == authPatch;
 }
 

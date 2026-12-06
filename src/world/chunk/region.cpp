@@ -20,8 +20,14 @@
 #include <xxhash.h>
 #include <zlib.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -361,6 +367,217 @@ std::filesystem::path tempPathFor(const std::filesystem::path &directory) {
   }
 }
 
+#ifndef _WIN32
+bool fsyncFd(int fd, std::string &errorOut) {
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR)
+      continue;
+    errorOut = std::strerror(errno);
+    return false;
+  }
+  return true;
+}
+#endif
+
+bool fsyncFilePath(const std::filesystem::path &path, std::string &errorOut) {
+#ifdef _WIN32
+  HANDLE h = ::CreateFileW(
+      path.c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    errorOut = "CreateFileW failed for flush: " + path.string();
+    return false;
+  }
+  const BOOL ok = ::FlushFileBuffers(h);
+  const DWORD errCode = ok ? 0 : ::GetLastError();
+  ::CloseHandle(h);
+  if (!ok) {
+    errorOut = "FlushFileBuffers failed for " + path.string() +
+               " (code " + std::to_string(errCode) + ")";
+    return false;
+  }
+  return true;
+#else
+  int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    errorOut = "open failed for fsync " + path.string() + ": " +
+               std::strerror(errno);
+    return false;
+  }
+  std::string err;
+  const bool ok = fsyncFd(fd, err);
+  ::close(fd);
+  if (!ok) {
+    errorOut = "fsync failed for " + path.string() + ": " + err;
+    return false;
+  }
+  return true;
+#endif
+}
+
+bool syncDirectoryPath(const std::filesystem::path &dir, std::string &errorOut) {
+  if (dir.empty())
+    return true;
+#ifdef _WIN32
+  HANDLE h = ::CreateFileW(
+      dir.c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    h = ::CreateFileW(
+        dir.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  }
+  if (h == INVALID_HANDLE_VALUE) {
+    errorOut = "CreateFileW failed for directory sync: " + dir.string();
+    return false;
+  }
+  const BOOL ok = ::FlushFileBuffers(h);
+  const DWORD errCode = ok ? 0 : ::GetLastError();
+  ::CloseHandle(h);
+  if (!ok && errCode != ERROR_ACCESS_DENIED &&
+      errCode != ERROR_INVALID_FUNCTION) {
+    errorOut = "FlushFileBuffers failed for directory " + dir.string() +
+               " (code " + std::to_string(errCode) + ")";
+    return false;
+  }
+  return true;
+#else
+  const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    errorOut = "open dir failed for " + dir.string() + ": " +
+               std::strerror(errno);
+    return false;
+  }
+  bool ok = true;
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR)
+      continue;
+    if (errno == EINVAL || errno == EROFS)
+      break;
+    errorOut = "fsync dir failed for " + dir.string() + ": " +
+               std::strerror(errno);
+    ok = false;
+    break;
+  }
+  ::close(fd);
+  return ok;
+#endif
+}
+
+bool atomicReplaceFilePath(const std::filesystem::path &tempPath,
+                           const std::filesystem::path &targetPath,
+                           std::string &errorOut) {
+#ifdef _WIN32
+  if (!::MoveFileExW(tempPath.c_str(), targetPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    errorOut = "MoveFileExW failed replacing " + targetPath.string() +
+               " (code " + std::to_string(::GetLastError()) + ")";
+    return false;
+  }
+  return true;
+#else
+  if (::rename(tempPath.c_str(), targetPath.c_str()) != 0) {
+    errorOut = "rename failed replacing " + targetPath.string() + ": " +
+               std::strerror(errno);
+    return false;
+  }
+  return true;
+#endif
+}
+
+void writeAndFsyncTempFile(const std::filesystem::path &tempPath,
+                           std::span<const std::uint8_t> data,
+                           bool failFsyncForTest,
+                           std::atomic<std::size_t> *fsyncCounter = nullptr) {
+#ifdef _WIN32
+  const int fd = ::_wopen(tempPath.c_str(),
+                          _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
+                          _S_IREAD | _S_IWRITE);
+  if (fd < 0)
+    throw std::runtime_error("cannot create external temporary: " +
+                             tempPath.string());
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0)
+        ::_close(fd);
+    }
+  } fdGuard{fd};
+
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const unsigned int chunk = static_cast<unsigned int>(
+        std::min<std::size_t>(data.size() - written, 1u << 30));
+    const int n = ::_write(fd, data.data() + written, chunk);
+    if (n <= 0)
+      throw std::runtime_error("cannot write external temporary: " +
+                               tempPath.string());
+    written += static_cast<std::size_t>(n);
+  }
+  if (fsyncCounter)
+    fsyncCounter->fetch_add(1, std::memory_order_relaxed);
+  if (failFsyncForTest)
+    throw std::runtime_error("injected fsync failure on external temporary");
+  if (::_commit(fd) != 0)
+    throw std::runtime_error("cannot fsync/_commit external temporary: " +
+                             tempPath.string());
+  if (::_close(fdGuard.fd) != 0) {
+    fdGuard.fd = -1;
+    throw std::runtime_error("cannot close external temporary: " +
+                             tempPath.string());
+  }
+  fdGuard.fd = -1;
+#else
+  const int fd = ::open(tempPath.c_str(),
+                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0)
+    throw std::runtime_error("cannot create external temporary: " +
+                             tempPath.string());
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0)
+        ::close(fd);
+    }
+  } fdGuard{fd};
+
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n =
+        ::write(fd, data.data() + written, data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      throw std::runtime_error("cannot write external temporary: " +
+                               tempPath.string());
+    }
+    if (n == 0)
+      throw std::runtime_error("short write on external temporary: " +
+                               tempPath.string());
+    written += static_cast<std::size_t>(n);
+  }
+  if (fsyncCounter)
+    fsyncCounter->fetch_add(1, std::memory_order_relaxed);
+  if (failFsyncForTest)
+    throw std::runtime_error("injected fsync failure on external temporary");
+  std::string fsyncErr;
+  if (!fsyncFd(fd, fsyncErr))
+    throw std::runtime_error("cannot fsync external temporary: " +
+                             tempPath.string() + ": " + fsyncErr);
+  if (::close(fdGuard.fd) != 0) {
+    fdGuard.fd = -1;
+    throw std::runtime_error("cannot close external temporary: " +
+                             tempPath.string());
+  }
+  fdGuard.fd = -1;
+#endif
+}
+
 } // namespace
 
 ChunkSlot locateChunk(const std::filesystem::path &directory, int chunkX,
@@ -556,7 +773,8 @@ ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
 WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
                           int chunkZ, std::span<const std::uint8_t> nbtBytes,
                           int timestampSeconds,
-                          std::optional<Compression> compression) {
+                          std::optional<Compression> compression,
+                          bool allowRepairMissingExternal) {
   if (nbtBytes.empty() || nbtBytes.size() > kMaxNbtBytes ||
       timestampSeconds < 0)
     throw std::invalid_argument("raw NBT or timestamp is invalid");
@@ -590,7 +808,7 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
     const bool oldIsExternal =
         (oldRecord[0] & kExternalFlag) != 0;
     std::error_code externalError;
-    if (oldIsExternal &&
+    if (!allowRepairMissingExternal && oldIsExternal &&
         !std::filesystem::is_regular_file(externalFile, externalError))
       throw std::runtime_error(
           "refuse to overwrite allocated external slot with missing payload");
@@ -631,21 +849,25 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
     writeAt(slot.path, std::uint64_t(newSector) * kSectorBytes, payload);
     temp = tempPathFor(directory);
     TempFileGuard tempGuard(temp);
-    {
-      std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-      if (!out)
-        throw std::runtime_error("cannot create external temporary");
-      out.write(reinterpret_cast<const char *>(compressed.data()),
-                static_cast<std::streamsize>(compressed.size()));
-      out.flush();
-      if (!out)
-        throw std::runtime_error("cannot write external temporary");
-      out.close();
-      if (!out)
-        throw std::runtime_error("cannot close external temporary");
+    writeAndFsyncTempFile(temp, compressed, false);
+
+    // Publish and durably sync the new external .mcc BEFORE updating the .mca header
+    // so a crash never leaves the .mca header pointing at a missing .mcc file.
+    std::string replaceErr;
+    if (!atomicReplaceFilePath(temp, externalFile, replaceErr))
+      throw std::runtime_error("cannot commit external chunk file: " +
+                               replaceErr);
+    tempGuard.release();
+    std::string dirSyncErr;
+    if (!syncDirectoryPath(directory, dirSyncErr)) {
+      if (!oldExternal) {
+        std::error_code ignored;
+        std::filesystem::remove(externalFile, ignored);
+      }
+      throw std::runtime_error("cannot sync directory for external chunk: " +
+                               dirSyncErr);
     }
 
-    const auto oldHeader = state.header;
     const int timestamp = timestampSeconds != 0
                               ? timestampSeconds
                               : static_cast<int>(nowSeconds());
@@ -653,19 +875,15 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
             (newSector << 8) | neededSectors);
     putBe32(state.header.data() + 4096 + slot.slot * 4,
             static_cast<std::uint32_t>(timestamp));
-    writeAt(slot.path, 0, state.header);
-    if (std::rename(temp.string().c_str(), externalFile.string().c_str()) != 0) {
-      try {
-        writeAt(slot.path, 0, oldHeader);
-      } catch (const std::exception &restoreError) {
-        throw std::runtime_error(
-            std::string("external commit and header restore failed: ") +
-            restoreError.what());
+    try {
+      writeAt(slot.path, 0, state.header);
+    } catch (...) {
+      if (!oldExternal) {
+        std::error_code ignored;
+        std::filesystem::remove(externalFile, ignored);
       }
-      throw std::runtime_error(
-          "cannot commit external chunk file; previous header restored");
+      throw;
     }
-    tempGuard.release();
     return {true, true, neededSectors, newSector, timestamp, externalFile,
             oldExternal, false, {}};
   }
@@ -687,11 +905,23 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
   bool cleanupPending = false;
   std::string warning;
   if (oldSector && oldExternal) {
-    std::error_code cleanupError;
-    std::filesystem::remove(externalFile, cleanupError);
-    if (cleanupError) {
+    // Persist the new inline .mca header before unlinking the old external .mcc.
+    std::string syncErr;
+    if (!fsyncFilePath(slot.path, syncErr)) {
       cleanupPending = true;
-      warning = "region slot committed; stale external chunk cleanup failed";
+      warning =
+          "region slot committed; skipped stale external chunk cleanup because region fsync failed: " +
+          syncErr;
+    } else {
+      std::error_code cleanupError;
+      std::filesystem::remove(externalFile, cleanupError);
+      if (cleanupError) {
+        cleanupPending = true;
+        warning = "region slot committed; stale external chunk cleanup failed";
+      } else {
+        std::string dirErr;
+        (void)syncDirectoryPath(directory, dirErr);
+      }
     }
   }
   // The region header already points at the new payload. Old in-region sectors
@@ -824,6 +1054,21 @@ bool pwriteAll(int fd, std::uint64_t offset, const std::uint8_t *src,
   }
   return true;
 }
+
+struct SectorReservationGuard {
+  SectorBitmap &bitmap;
+  std::uint32_t first = 0;
+  std::uint32_t count = 0;
+  bool armed = true;
+
+  void commit() noexcept { armed = false; }
+  void keepReserved() noexcept { armed = false; }
+
+  ~SectorReservationGuard() {
+    if (armed && count > 0)
+      bitmap.clearRange(first, count);
+  }
+};
 #endif
 
 struct CachedRegionFile {
@@ -831,6 +1076,9 @@ struct CachedRegionFile {
   int regionX = 0;
   int regionZ = 0;
   std::mutex fileMutex;
+  bool dirty = false;
+  bool poisoned = false;
+  std::string poisonReason;
 #ifndef _WIN32
   int fd = -1;
   bool writable = false;
@@ -840,7 +1088,14 @@ struct CachedRegionFile {
   std::array<std::uint8_t, kHeaderBytes> header{};
   SectorBitmap usedSectors;
 
-  ~CachedRegionFile() { closeLocked(); }
+  ~CachedRegionFile() {
+    if (fd >= 0 && writable && dirty) {
+      while (::fsync(fd) != 0 && errno == EINTR) {
+      }
+      dirty = false;
+    }
+    closeLocked();
+  }
 
   void closeLocked() noexcept {
     if (fd >= 0) {
@@ -849,6 +1104,7 @@ struct CachedRegionFile {
     }
     writable = false;
     initialized = false;
+    dirty = false;
     fileBytes = 0;
     fileSectors = kHeaderSectors;
     header.fill(0);
@@ -905,6 +1161,10 @@ struct CachedRegionFile {
   }
 
   ReadStatus ensureOpenForReadLocked(std::string &detail) {
+    if (poisoned) {
+      detail = "region file handle quarantined: " + poisonReason;
+      return ReadStatus::Corrupt;
+    }
     if (fd >= 0 && initialized)
       return ReadStatus::Found;
     closeLocked();
@@ -931,7 +1191,9 @@ struct CachedRegionFile {
     return ReadStatus::Found;
   }
 
-  void ensureOpenForWriteLocked() {
+  void ensureOpenForWriteLocked(bool *createdNewFile = nullptr) {
+    if (poisoned)
+      throw std::runtime_error("region file handle quarantined: " + poisonReason);
     if (fd >= 0 && writable && initialized)
       return;
     closeLocked();
@@ -952,6 +1214,9 @@ struct CachedRegionFile {
       fileSectors = kHeaderSectors;
       usedSectors.reset();
       initialized = true;
+      dirty = true;
+      if (createdNewFile)
+        *createdNewFile = true;
       return;
     }
     if (st != ReadStatus::Found) {
@@ -968,8 +1233,13 @@ struct RegionFileCache::Impl {
   std::filesystem::path directory;
   std::size_t maxOpenFiles = kDefaultMaxOpenFiles;
   std::atomic<bool> dirCreated{false};
+  std::atomic<bool> dirDirty{false};
+  std::atomic<std::size_t> fsyncCount{0};
 
-  std::mutex tableMutex;
+  mutable std::mutex faultMutex;
+  FaultHook faultHook;
+
+  mutable std::mutex tableMutex;
   using LruList = std::list<std::uint64_t>;
   struct Entry {
     std::shared_ptr<CachedRegionFile> file;
@@ -977,53 +1247,182 @@ struct RegionFileCache::Impl {
   };
   LruList lru;
   std::unordered_map<std::uint64_t, Entry> entries;
+  struct PendingEvictedSync {
+    int regionX = 0;
+    int regionZ = 0;
+    std::filesystem::path path;
+    std::string lastError;
+  };
   // 防止某 region 在被其他线程持有期间被 LRU 驱逐后又被新建第二份 CachedRegionFile
   // 导致同一 .mca 出现两把 fileMutex 与两份头部缓存。
   std::unordered_map<std::uint64_t, std::weak_ptr<CachedRegionFile>> liveFiles;
+  // 按 region 键去重记录驱逐时刷盘失败的区域，供后续 syncRegion/syncAll 持续重试直至成功。
+  std::unordered_map<std::uint64_t, PendingEvictedSync> pendingEvictedSyncs;
 
   Impl(std::filesystem::path dir, std::size_t maxOpen)
       : directory(std::move(dir)), maxOpenFiles(std::max<std::size_t>(1, maxOpen)) {}
 
+  ~Impl() { clear(); }
+
+  bool shouldFault(FaultOp op, int regionX, int regionZ) const {
+    std::lock_guard lock(faultMutex);
+    return faultHook && faultHook(op, regionX, regionZ);
+  }
+
+  void recordPendingEvictedSync(int regionX, int regionZ,
+                                const std::filesystem::path &path,
+                                const std::string &err) {
+    const std::uint64_t key = packRegionKey(regionX, regionZ);
+    std::lock_guard lock(tableMutex);
+    pendingEvictedSyncs[key] = PendingEvictedSync{
+        regionX, regionZ, path,
+        err.empty() ? ("fsync failed for " + path.string()) : err};
+  }
+
+  void clearPendingEvictedSync(int regionX, int regionZ) {
+    const std::uint64_t key = packRegionKey(regionX, regionZ);
+    std::lock_guard lock(tableMutex);
+    pendingEvictedSyncs.erase(key);
+  }
+
+  bool hasPendingEvictedSync(int regionX, int regionZ) const {
+    const std::uint64_t key = packRegionKey(regionX, regionZ);
+    std::lock_guard lock(tableMutex);
+    return pendingEvictedSyncs.contains(key);
+  }
+
+  bool syncEvictedPath(const PendingEvictedSync &pending,
+                       std::string &errorOut) {
+    fsyncCount.fetch_add(1, std::memory_order_relaxed);
+    if (shouldFault(FaultOp::FsyncFile, pending.regionX, pending.regionZ)) {
+      errorOut = "injected fsync failure for " + pending.path.string();
+      return false;
+    }
+    return fsyncFilePath(pending.path, errorOut);
+  }
+
+  bool syncFileLocked(CachedRegionFile &file, std::string &errorOut,
+                      bool forceSync = false) {
+#ifndef _WIN32
+    if (file.fd < 0 || !file.writable || (!file.dirty && !forceSync))
+      return true;
+    fsyncCount.fetch_add(1, std::memory_order_relaxed);
+    if (shouldFault(FaultOp::FsyncFile, file.regionX, file.regionZ)) {
+      errorOut = "injected fsync failure for " + file.path.string();
+      return false;
+    }
+    std::string err;
+    if (!fsyncFd(file.fd, err)) {
+      errorOut = "fsync failed for " + file.path.string() + ": " + err;
+      return false;
+    }
+    file.dirty = false;
+    return true;
+#else
+    if (!file.dirty && !forceSync)
+      return true;
+    fsyncCount.fetch_add(1, std::memory_order_relaxed);
+    if (shouldFault(FaultOp::FsyncFile, file.regionX, file.regionZ)) {
+      errorOut = "injected fsync failure for " + file.path.string();
+      return false;
+    }
+    if (!fsyncFilePath(file.path, errorOut))
+      return false;
+    file.dirty = false;
+    return true;
+#endif
+  }
+
+  bool syncDirectoryIfDirty(std::string &errorOut) {
+    if (!dirDirty.exchange(false, std::memory_order_acq_rel))
+      return true;
+    if (shouldFault(FaultOp::FsyncDir, 0, 0)) {
+      dirDirty.store(true, std::memory_order_release);
+      errorOut = "injected directory fsync failure for " + directory.string();
+      return false;
+    }
+    std::string err;
+    if (!syncDirectoryPath(directory, err)) {
+      dirDirty.store(true, std::memory_order_release);
+      errorOut = err;
+      return false;
+    }
+    return true;
+  }
+
   std::shared_ptr<CachedRegionFile> getOrCreate(int regionX, int regionZ,
                                                 const std::filesystem::path &path) {
     const std::uint64_t key = packRegionKey(regionX, regionZ);
-    std::lock_guard lock(tableMutex);
-    auto it = entries.find(key);
-    if (it != entries.end()) {
-      lru.splice(lru.begin(), lru, it->second.lruIt);
-      return it->second.file;
-    }
     std::shared_ptr<CachedRegionFile> file;
-    if (auto lit = liveFiles.find(key); lit != liveFiles.end()) {
-      file = lit->second.lock();
-      if (!file)
-        liveFiles.erase(lit);
-    }
-    if (!file) {
-      file = std::make_shared<CachedRegionFile>();
-      file->path = path;
-      file->regionX = regionX;
-      file->regionZ = regionZ;
-      liveFiles[key] = file;
-    }
-    lru.push_front(key);
-    entries.emplace(key, Entry{file, lru.begin()});
-    while (entries.size() > maxOpenFiles && !lru.empty()) {
-      const std::uint64_t victim = lru.back();
-      lru.pop_back();
-      entries.erase(victim);
-      if (auto lit = liveFiles.find(victim);
-          lit != liveFiles.end() && lit->second.expired()) {
-        liveFiles.erase(lit);
+    std::vector<std::shared_ptr<CachedRegionFile>> evicted;
+    {
+      std::lock_guard lock(tableMutex);
+      auto it = entries.find(key);
+      if (it != entries.end()) {
+        lru.splice(lru.begin(), lru, it->second.lruIt);
+        return it->second.file;
+      }
+      if (auto lit = liveFiles.find(key); lit != liveFiles.end()) {
+        file = lit->second.lock();
+        if (!file)
+          liveFiles.erase(lit);
+      }
+      if (!file) {
+        file = std::make_shared<CachedRegionFile>();
+        file->path = path;
+        file->regionX = regionX;
+        file->regionZ = regionZ;
+        liveFiles[key] = file;
+      }
+      lru.push_front(key);
+      entries.emplace(key, Entry{file, lru.begin()});
+      while (entries.size() > maxOpenFiles && !lru.empty()) {
+        const std::uint64_t victim = lru.back();
+        auto vit = entries.find(victim);
+        if (vit != entries.end() && vit->second.file)
+          evicted.push_back(vit->second.file);
+        lru.pop_back();
+        entries.erase(victim);
+        if (auto lit = liveFiles.find(victim);
+            lit != liveFiles.end() && lit->second.expired()) {
+          liveFiles.erase(lit);
+        }
+      }
+      if (liveFiles.size() > maxOpenFiles * 2 + 64) {
+        std::erase_if(liveFiles, [](const auto &kv) { return kv.second.expired(); });
       }
     }
-    if (liveFiles.size() > maxOpenFiles * 2 + 64) {
-      std::erase_if(liveFiles, [](const auto &kv) { return kv.second.expired(); });
+    // Sync evicted dirty region files OUTSIDE tableMutex to avoid blocking/deadlocks.
+    for (const auto &victim : evicted) {
+      std::lock_guard guard(victim->fileMutex);
+      if (victim->dirty) {
+        std::string err;
+        if (!syncFileLocked(*victim, err)) {
+          recordPendingEvictedSync(victim->regionX, victim->regionZ,
+                                   victim->path, err);
+        } else {
+          clearPendingEvictedSync(victim->regionX, victim->regionZ);
+        }
+      }
     }
     return file;
   }
 
-  std::shared_ptr<CachedRegionFile> findIfOpen(int regionX, int regionZ) {
+  std::shared_ptr<CachedRegionFile> findIfOpen(int regionX, int regionZ) const {
+    const std::uint64_t key = packRegionKey(regionX, regionZ);
+    std::lock_guard lock(tableMutex);
+    auto it = entries.find(key);
+    if (it != entries.end()) {
+      return it->second.file;
+    }
+    if (auto lit = liveFiles.find(key); lit != liveFiles.end()) {
+      if (auto existing = lit->second.lock())
+        return existing;
+    }
+    return nullptr;
+  }
+
+  std::shared_ptr<CachedRegionFile> findIfOpenPromote(int regionX, int regionZ) {
     const std::uint64_t key = packRegionKey(regionX, regionZ);
     std::lock_guard lock(tableMutex);
     auto it = entries.find(key);
@@ -1041,11 +1440,27 @@ struct RegionFileCache::Impl {
 
   void evictKey(int regionX, int regionZ) {
     const std::uint64_t key = packRegionKey(regionX, regionZ);
-    std::lock_guard lock(tableMutex);
-    auto it = entries.find(key);
-    if (it != entries.end()) {
-      lru.erase(it->second.lruIt);
-      entries.erase(it);
+    std::shared_ptr<CachedRegionFile> evicted;
+    {
+      std::lock_guard lock(tableMutex);
+      auto it = entries.find(key);
+      if (it != entries.end()) {
+        evicted = it->second.file;
+        lru.erase(it->second.lruIt);
+        entries.erase(it);
+      }
+    }
+    if (evicted) {
+      std::lock_guard guard(evicted->fileMutex);
+      if (evicted->dirty) {
+        std::string err;
+        if (!syncFileLocked(*evicted, err)) {
+          recordPendingEvictedSync(evicted->regionX, evicted->regionZ,
+                                   evicted->path, err);
+        } else {
+          clearPendingEvictedSync(evicted->regionX, evicted->regionZ);
+        }
+      }
     }
   }
 
@@ -1054,9 +1469,12 @@ struct RegionFileCache::Impl {
 #ifdef _WIN32
     auto file = getOrCreate(slot.regionX, slot.regionZ, slot.path);
     std::lock_guard guard(file->fileMutex);
+    if (file->poisoned)
+      return {ReadStatus::Corrupt, {},
+              "region file handle quarantined: " + file->poisonReason};
     return readChunkNbt(directory, chunkX, chunkZ);
 #else
-    auto file = findIfOpen(slot.regionX, slot.regionZ);
+    auto file = findIfOpenPromote(slot.regionX, slot.regionZ);
     if (!file) {
       std::error_code ec;
       if (!std::filesystem::is_regular_file(slot.path, ec) || ec)
@@ -1132,10 +1550,83 @@ struct RegionFileCache::Impl {
 #endif
   }
 
+#ifndef _WIN32
+  bool restoreAndVerifySlotHeaderLocked(
+      CachedRegionFile &file, int slotIndex,
+      const std::array<std::uint8_t, 4> &oldLocBytes,
+      const std::array<std::uint8_t, 4> &oldTsBytes) {
+    const std::uint64_t locOffset = static_cast<std::uint64_t>(slotIndex) * 4;
+    const std::uint64_t tsOffset = 4096 + locOffset;
+    if (shouldFault(FaultOp::HeaderRestoreWrite, file.regionX, file.regionZ))
+      return false;
+    if (!pwriteAll(file.fd, locOffset, oldLocBytes.data(), 4))
+      return false;
+    if (!pwriteAll(file.fd, tsOffset, oldTsBytes.data(), 4))
+      return false;
+    if (shouldFault(FaultOp::HeaderRestoreVerifyRead, file.regionX, file.regionZ))
+      return false;
+    std::array<std::uint8_t, 4> verifyLoc{};
+    if (!preadAll(file.fd, locOffset, verifyLoc.data(), 4))
+      return false;
+    return verifyLoc == oldLocBytes;
+  }
+
+  void commitSlotHeaderLocked(CachedRegionFile &file, int slotIndex,
+                              const std::array<std::uint8_t, 4> &oldLocBytes,
+                              const std::array<std::uint8_t, 4> &oldTsBytes,
+                              const std::array<std::uint8_t, 4> &locBytes,
+                              const std::array<std::uint8_t, 4> &tsBytes,
+                              SectorReservationGuard &sectorGuard,
+                              const std::string &context) {
+    const std::uint64_t locOffset = static_cast<std::uint64_t>(slotIndex) * 4;
+    const std::uint64_t tsOffset = 4096 + locOffset;
+
+    const bool locOk =
+        !shouldFault(FaultOp::HeaderLocationWrite, file.regionX, file.regionZ) &&
+        pwriteAll(file.fd, locOffset, locBytes.data(), 4);
+    if (!locOk) {
+      if (!restoreAndVerifySlotHeaderLocked(file, slotIndex, oldLocBytes,
+                                            oldTsBytes)) {
+        sectorGuard.keepReserved();
+        file.poisoned = true;
+        file.poisonReason =
+            "region location header write and restore verification failed (" +
+            context + ")";
+        throw std::runtime_error(file.poisonReason);
+      }
+      throw std::runtime_error("short region location header write (" +
+                               context + ")");
+    }
+
+    file.dirty = true;
+
+    const bool tsOk =
+        !shouldFault(FaultOp::HeaderTimestampWrite, file.regionX, file.regionZ) &&
+        pwriteAll(file.fd, tsOffset, tsBytes.data(), 4);
+    if (!tsOk) {
+      if (!restoreAndVerifySlotHeaderLocked(file, slotIndex, oldLocBytes,
+                                            oldTsBytes)) {
+        // On-disk location header may still point to the newly allocated sector.
+        // Keep it reserved in SectorBitmap and quarantine this region handle.
+        sectorGuard.keepReserved();
+        file.poisoned = true;
+        file.poisonReason =
+            "region timestamp header write and location restore failed (" +
+            context + ")";
+        throw std::runtime_error(file.poisonReason);
+      }
+      throw std::runtime_error(
+          "short region timestamp header write; previous header restored (" +
+          context + ")");
+    }
+  }
+#endif
+
   WriteResult writeChunk(int chunkX, int chunkZ,
                          std::span<const std::uint8_t> nbtBytes,
                          int timestampSeconds,
-                         std::optional<Compression> compression) {
+                         std::optional<Compression> compression,
+                         bool allowRepairMissingExternal = false) {
     if (nbtBytes.empty() || nbtBytes.size() > kMaxNbtBytes ||
         timestampSeconds < 0)
       throw std::invalid_argument("raw NBT or timestamp is invalid");
@@ -1154,8 +1645,17 @@ struct RegionFileCache::Impl {
 #ifdef _WIN32
     auto file = getOrCreate(slot.regionX, slot.regionZ, slot.path);
     std::lock_guard guard(file->fileMutex);
-    return writeChunkNbt(directory, chunkX, chunkZ, nbtBytes, timestampSeconds,
-                         compression);
+    if (file->poisoned)
+      throw std::runtime_error("region file handle quarantined: " +
+                               file->poisonReason);
+    WriteResult res = writeChunkNbt(directory, chunkX, chunkZ, nbtBytes,
+                                    timestampSeconds, compression,
+                                    allowRepairMissingExternal);
+    if (res.wrote) {
+      file->dirty = true;
+      dirDirty.store(true, std::memory_order_release);
+    }
+    return res;
 #else
     // Compress completely OUTSIDE fileMutex so all cores run zlib/lz4 in parallel!
     const auto compressed = compressChunkPayload(nbtBytes, activeCompression);
@@ -1166,7 +1666,10 @@ struct RegionFileCache::Impl {
 
     auto file = getOrCreate(slot.regionX, slot.regionZ, slot.path);
     std::lock_guard guard(file->fileMutex);
-    file->ensureOpenForWriteLocked();
+    bool createdNewFile = false;
+    file->ensureOpenForWriteLocked(&createdNewFile);
+    if (createdNewFile)
+      dirDirty.store(true, std::memory_order_release);
 
     std::error_code ec;
     const auto externalFile = externalPath(directory, slot);
@@ -1187,13 +1690,15 @@ struct RegionFileCache::Impl {
         throw std::runtime_error("cannot read existing region slot version");
       const bool oldIsExternal = (oldVerByte & kExternalFlag) != 0;
       std::error_code externalError;
-      if (oldIsExternal &&
+      if (!allowRepairMissingExternal && oldIsExternal &&
           !std::filesystem::is_regular_file(externalFile, externalError))
         throw std::runtime_error(
             "refuse to overwrite allocated external slot with missing payload");
     }
 
     const std::uint32_t newSector = file->usedSectors.allocate(neededSectors);
+    SectorReservationGuard sectorGuard{file->usedSectors, newSector,
+                                       neededSectors};
     const std::uint64_t newOffset =
         static_cast<std::uint64_t>(newSector) * kSectorBytes;
     const std::uint64_t requiredBytes =
@@ -1203,7 +1708,6 @@ struct RegionFileCache::Impl {
         std::filesystem::exists(externalFile, ec);
     if (external && externalTargetExists &&
         !std::filesystem::is_regular_file(externalFile, ec)) {
-      file->usedSectors.clearRange(newSector, neededSectors);
       throw std::runtime_error("external chunk path is not a regular file");
     }
 
@@ -1214,14 +1718,24 @@ struct RegionFileCache::Impl {
     putBe32(locBytes.data(), (newSector << 8) | neededSectors);
     putBe32(tsBytes.data(), static_cast<std::uint32_t>(timestamp));
 
+    std::array<std::uint8_t, 4> oldLocBytes{};
+    std::array<std::uint8_t, 4> oldTsBytes{};
+    std::memcpy(oldLocBytes.data(),
+                file->header.data() + static_cast<std::size_t>(slot.slot) * 4,
+                4);
+    std::memcpy(oldTsBytes.data(),
+                file->header.data() + 4096 +
+                    static_cast<std::size_t>(slot.slot) * 4,
+                4);
+
     if (external) {
       std::vector<std::uint8_t> payload(kSectorBytes, 0);
       putBe32(payload.data(), 1);
       payload[4] = static_cast<std::uint8_t>(versionByte | kExternalFlag);
       if (!pwriteAll(file->fd, newOffset, payload.data(), payload.size())) {
-        file->usedSectors.clearRange(newSector, neededSectors);
         throw std::runtime_error("short region write for external marker");
       }
+      file->dirty = true;
       if (requiredBytes > file->fileBytes) {
         file->fileBytes = requiredBytes;
         file->fileSectors =
@@ -1229,56 +1743,56 @@ struct RegionFileCache::Impl {
       }
       std::filesystem::path temp = tempPathFor(directory);
       TempFileGuard tempGuard(temp);
-      {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out)
-          throw std::runtime_error("cannot create external temporary");
-        out.write(reinterpret_cast<const char *>(compressed.data()),
-                  static_cast<std::streamsize>(compressed.size()));
-        out.flush();
-        if (!out)
-          throw std::runtime_error("cannot write external temporary");
-        out.close();
-        if (!out)
-          throw std::runtime_error("cannot close external temporary");
-      }
-      std::array<std::uint8_t, 4> oldLocBytes{};
-      std::array<std::uint8_t, 4> oldTsBytes{};
-      std::memcpy(oldLocBytes.data(),
-                  file->header.data() + static_cast<std::size_t>(slot.slot) * 4,
-                  4);
-      std::memcpy(oldTsBytes.data(),
-                  file->header.data() + 4096 +
-                      static_cast<std::size_t>(slot.slot) * 4,
-                  4);
-      if (!pwriteAll(file->fd, static_cast<std::uint64_t>(slot.slot) * 4,
-                     locBytes.data(), 4) ||
-          !pwriteAll(file->fd, 4096 + static_cast<std::uint64_t>(slot.slot) * 4,
-                     tsBytes.data(), 4)) {
-        file->usedSectors.clearRange(newSector, neededSectors);
-        throw std::runtime_error("short region header write for external chunk");
-      }
-      if (std::rename(temp.string().c_str(), externalFile.string().c_str()) !=
-          0) {
-        const bool restored =
-            pwriteAll(file->fd, static_cast<std::uint64_t>(slot.slot) * 4,
-                      oldLocBytes.data(), 4) &&
-            pwriteAll(file->fd,
-                      4096 + static_cast<std::uint64_t>(slot.slot) * 4,
-                      oldTsBytes.data(), 4);
-        file->usedSectors.clearRange(newSector, neededSectors);
-        if (!restored)
-          throw std::runtime_error(
-              "external commit and header restore failed");
-        throw std::runtime_error(
-            "cannot commit external chunk file; previous header restored");
+      writeAndFsyncTempFile(
+          temp, compressed,
+          shouldFault(FaultOp::FsyncFile, file->regionX, file->regionZ),
+          &fsyncCount);
+
+      // Publish and durably sync the new external .mcc BEFORE updating the .mca header
+      // so a crash never leaves the .mca header pointing at a missing .mcc file.
+      std::string replaceErr;
+      if (!atomicReplaceFilePath(temp, externalFile, replaceErr)) {
+        throw std::runtime_error("cannot commit external chunk file: " +
+                                 replaceErr);
       }
       tempGuard.release();
+      if (shouldFault(FaultOp::FsyncDir, file->regionX, file->regionZ)) {
+        if (!oldExternal) {
+          std::error_code ignored;
+          std::filesystem::remove(externalFile, ignored);
+        }
+        throw std::runtime_error(
+            "injected directory fsync failure for external chunk");
+      }
+      std::string dirSyncErr;
+      if (!syncDirectoryPath(directory, dirSyncErr)) {
+        if (!oldExternal) {
+          std::error_code ignored;
+          std::filesystem::remove(externalFile, ignored);
+        }
+        throw std::runtime_error("cannot sync directory for external chunk: " +
+                                 dirSyncErr);
+      }
+
+      try {
+        commitSlotHeaderLocked(*file, slot.slot, oldLocBytes, oldTsBytes,
+                               locBytes, tsBytes, sectorGuard,
+                               "external chunk " + slot.path.string());
+      } catch (...) {
+        if (!oldExternal && !file->poisoned) {
+          std::error_code ignored;
+          std::filesystem::remove(externalFile, ignored);
+        }
+        throw;
+      }
+
+      dirDirty.store(true, std::memory_order_release);
       std::memcpy(file->header.data() + static_cast<std::size_t>(slot.slot) * 4,
                   locBytes.data(), 4);
       std::memcpy(file->header.data() + 4096 +
                       static_cast<std::size_t>(slot.slot) * 4,
                   tsBytes.data(), 4);
+      sectorGuard.commit();
       if (oldLocation != 0)
         file->usedSectors.clearRange(oldSector, oldSectors);
       return {true, true, neededSectors, newSector, timestamp, externalFile,
@@ -1290,39 +1804,48 @@ struct RegionFileCache::Impl {
     payload[4] = versionByte;
     std::memcpy(payload.data() + 5, compressed.data(), compressed.size());
     if (!pwriteAll(file->fd, newOffset, payload.data(), payload.size())) {
-      file->usedSectors.clearRange(newSector, neededSectors);
       throw std::runtime_error("short region payload write: " +
                                slot.path.string());
     }
+    file->dirty = true;
     if (requiredBytes > file->fileBytes) {
       file->fileBytes = requiredBytes;
       file->fileSectors =
           std::max<std::uint64_t>(file->fileSectors, newSector + neededSectors);
     }
-    if (!pwriteAll(file->fd, static_cast<std::uint64_t>(slot.slot) * 4,
-                   locBytes.data(), 4) ||
-        !pwriteAll(file->fd, 4096 + static_cast<std::uint64_t>(slot.slot) * 4,
-                   tsBytes.data(), 4)) {
-      file->usedSectors.clearRange(newSector, neededSectors);
-      throw std::runtime_error("short region header write: " +
-                               slot.path.string());
-    }
+
+    commitSlotHeaderLocked(*file, slot.slot, oldLocBytes, oldTsBytes, locBytes,
+                           tsBytes, sectorGuard, slot.path.string());
+
     std::memcpy(file->header.data() + static_cast<std::size_t>(slot.slot) * 4,
                 locBytes.data(), 4);
     std::memcpy(file->header.data() + 4096 +
                     static_cast<std::size_t>(slot.slot) * 4,
                 tsBytes.data(), 4);
+    sectorGuard.commit();
     if (oldLocation != 0)
       file->usedSectors.clearRange(oldSector, oldSectors);
 
     bool cleanupPending = false;
     std::string warning;
     if (oldSector && oldExternal) {
-      std::error_code cleanupError;
-      std::filesystem::remove(externalFile, cleanupError);
-      if (cleanupError) {
+      // Persist the new inline .mca header before unlinking the old external .mcc.
+      std::string syncErr;
+      if (!syncFileLocked(*file, syncErr)) {
         cleanupPending = true;
-        warning = "region slot committed; stale external chunk cleanup failed";
+        warning =
+            "region slot committed; skipped stale external chunk cleanup because region fsync failed: " +
+            syncErr;
+      } else {
+        clearPendingEvictedSync(file->regionX, file->regionZ);
+        std::error_code cleanupError;
+        std::filesystem::remove(externalFile, cleanupError);
+        if (cleanupError) {
+          cleanupPending = true;
+          warning = "region slot committed; stale external chunk cleanup failed";
+        } else {
+          dirDirty.store(true, std::memory_order_release);
+        }
       }
     }
     return {true, false, neededSectors, newSector, timestamp, {}, oldExternal,
@@ -1330,46 +1853,200 @@ struct RegionFileCache::Impl {
 #endif
   }
 
-  void syncRegion(int regionX, int regionZ) {
-#ifndef _WIN32
-    auto file = findIfOpen(regionX, regionZ);
-    if (!file)
-      return;
-    std::lock_guard guard(file->fileMutex);
-    if (file->fd >= 0 && file->writable) {
-      while (::fsync(file->fd) != 0 && errno == EINTR) {
-      }
-    }
-#else
-    (void)regionX;
-    (void)regionZ;
-#endif
-  }
-
-  void syncAll() {
-#ifndef _WIN32
-    std::vector<std::shared_ptr<CachedRegionFile>> snapshot;
-    {
-      std::lock_guard lock(tableMutex);
-      snapshot.reserve(entries.size());
-      for (const auto &[_, e] : entries)
-        snapshot.push_back(e.file);
-    }
-    for (const auto &file : snapshot) {
+  bool syncRegion(int regionX, int regionZ, std::string *errorOut = nullptr) {
+    const std::uint64_t key = packRegionKey(regionX, regionZ);
+    auto file = findIfOpenPromote(regionX, regionZ);
+    std::string combinedError;
+    auto appendErr = [&](const std::string &e) {
+      if (e.empty())
+        return;
+      if (!combinedError.empty())
+        combinedError += "; ";
+      combinedError += e;
+    };
+    bool handledByOpenFile = false;
+    if (file) {
       std::lock_guard guard(file->fileMutex);
-      if (file->fd >= 0 && file->writable) {
-        while (::fsync(file->fd) != 0 && errno == EINTR) {
+      const bool needsPendingRetry = hasPendingEvictedSync(regionX, regionZ);
+      if (file->dirty || needsPendingRetry) {
+        handledByOpenFile = true;
+        std::string err;
+        if (file->dirty) {
+          if (!syncFileLocked(*file, err)) {
+            recordPendingEvictedSync(regionX, regionZ, file->path, err);
+            appendErr(err);
+          } else {
+            clearPendingEvictedSync(regionX, regionZ);
+          }
+        } else {
+          PendingEvictedSync pending{regionX, regionZ, file->path, {}};
+          if (!syncEvictedPath(pending, err)) {
+            recordPendingEvictedSync(regionX, regionZ, file->path, err);
+            appendErr(err);
+          } else {
+            clearPendingEvictedSync(regionX, regionZ);
+          }
         }
       }
     }
-#endif
+    if (!handledByOpenFile) {
+      std::optional<PendingEvictedSync> pending;
+      {
+        std::lock_guard lock(tableMutex);
+        if (auto it = pendingEvictedSyncs.find(key);
+            it != pendingEvictedSyncs.end()) {
+          pending = it->second;
+        }
+      }
+      if (pending) {
+        std::string err;
+        if (!syncEvictedPath(*pending, err)) {
+          recordPendingEvictedSync(pending->regionX, pending->regionZ,
+                                   pending->path, err);
+          appendErr(err);
+        } else {
+          clearPendingEvictedSync(pending->regionX, pending->regionZ);
+        }
+      }
+    }
+    std::string dirErr;
+    if (!syncDirectoryIfDirty(dirErr))
+      appendErr(dirErr);
+    if (!combinedError.empty()) {
+      if (errorOut)
+        *errorOut = combinedError;
+      return false;
+    }
+    return true;
+  }
+
+  bool syncAll(std::string *errorOut = nullptr) {
+    std::vector<std::shared_ptr<CachedRegionFile>> snapshot;
+    std::vector<PendingEvictedSync> pendingSnapshot;
+    std::set<std::string> uniqueErrors;
+    std::string combinedError;
+    auto appendErr = [&](const std::string &e) {
+      if (e.empty() || !uniqueErrors.insert(e).second)
+        return;
+      if (!combinedError.empty())
+        combinedError += "; ";
+      combinedError += e;
+    };
+    {
+      std::lock_guard lock(tableMutex);
+      snapshot.reserve(entries.size() + liveFiles.size());
+      std::set<std::uint64_t> seen;
+      for (const auto &[k, e] : entries) {
+        if (e.file && seen.insert(k).second)
+          snapshot.push_back(e.file);
+      }
+      for (auto it = liveFiles.begin(); it != liveFiles.end();) {
+        if (auto locked = it->second.lock()) {
+          if (seen.insert(it->first).second)
+            snapshot.push_back(std::move(locked));
+          ++it;
+        } else {
+          it = liveFiles.erase(it);
+        }
+      }
+      pendingSnapshot.reserve(pendingEvictedSyncs.size());
+      for (const auto &[k, pending] : pendingEvictedSyncs) {
+        if (!seen.contains(k))
+          pendingSnapshot.push_back(pending);
+      }
+    }
+    for (const auto &file : snapshot) {
+      std::lock_guard guard(file->fileMutex);
+      const bool needsPendingRetry =
+          hasPendingEvictedSync(file->regionX, file->regionZ);
+      if (file->dirty || needsPendingRetry) {
+        std::string err;
+        if (file->dirty) {
+          if (!syncFileLocked(*file, err)) {
+            recordPendingEvictedSync(file->regionX, file->regionZ, file->path,
+                                     err);
+            appendErr(err);
+          } else {
+            clearPendingEvictedSync(file->regionX, file->regionZ);
+          }
+        } else {
+          PendingEvictedSync pending{file->regionX, file->regionZ, file->path,
+                                     {}};
+          if (!syncEvictedPath(pending, err)) {
+            recordPendingEvictedSync(file->regionX, file->regionZ, file->path,
+                                     err);
+            appendErr(err);
+          } else {
+            clearPendingEvictedSync(file->regionX, file->regionZ);
+          }
+        }
+      }
+    }
+    for (const auto &pending : pendingSnapshot) {
+      std::string err;
+      if (!syncEvictedPath(pending, err)) {
+        recordPendingEvictedSync(pending.regionX, pending.regionZ, pending.path,
+                                 err);
+        appendErr(err);
+      } else {
+        clearPendingEvictedSync(pending.regionX, pending.regionZ);
+      }
+    }
+    {
+      std::string dirErr;
+      if (!syncDirectoryIfDirty(dirErr))
+        appendErr(dirErr);
+    }
+    if (!combinedError.empty()) {
+      if (errorOut)
+        *errorOut = combinedError;
+      return false;
+    }
+    return true;
   }
 
   void clear() {
-    std::lock_guard lock(tableMutex);
-    entries.clear();
-    lru.clear();
-    liveFiles.clear();
+    std::vector<std::shared_ptr<CachedRegionFile>> toSync;
+    {
+      std::lock_guard lock(tableMutex);
+      toSync.reserve(entries.size());
+      for (const auto &[_, e] : entries) {
+        if (e.file)
+          toSync.push_back(e.file);
+      }
+      entries.clear();
+      lru.clear();
+      liveFiles.clear();
+    }
+    for (const auto &file : toSync) {
+      std::lock_guard guard(file->fileMutex);
+      if (file->dirty) {
+        std::string err;
+        if (!syncFileLocked(*file, err)) {
+          recordPendingEvictedSync(file->regionX, file->regionZ, file->path,
+                                   err);
+        } else {
+          clearPendingEvictedSync(file->regionX, file->regionZ);
+        }
+      }
+    }
+  }
+
+  void setFaultHookForTest(FaultHook hook) {
+    std::lock_guard lock(faultMutex);
+    faultHook = std::move(hook);
+  }
+
+  std::size_t fsyncCountForTest() const noexcept {
+    return fsyncCount.load(std::memory_order_relaxed);
+  }
+
+  bool isRegionPoisonedForTest(int regionX, int regionZ) const {
+    auto file = findIfOpen(regionX, regionZ);
+    if (!file)
+      return false;
+    std::lock_guard guard(file->fileMutex);
+    return file->poisoned;
   }
 };
 
@@ -1386,16 +2063,33 @@ ReadResult RegionFileCache::readChunk(int chunkX, int chunkZ) {
 WriteResult RegionFileCache::writeChunk(int chunkX, int chunkZ,
                                         std::span<const std::uint8_t> nbt,
                                         int timestampSeconds,
-                                        std::optional<Compression> compression) {
-  return impl_->writeChunk(chunkX, chunkZ, nbt, timestampSeconds, compression);
+                                        std::optional<Compression> compression,
+                                        bool allowRepairMissingExternal) {
+  return impl_->writeChunk(chunkX, chunkZ, nbt, timestampSeconds, compression,
+                           allowRepairMissingExternal);
 }
 
-void RegionFileCache::syncRegion(int regionX, int regionZ) {
-  impl_->syncRegion(regionX, regionZ);
+bool RegionFileCache::syncRegion(int regionX, int regionZ,
+                                 std::string *errorOut) {
+  return impl_->syncRegion(regionX, regionZ, errorOut);
 }
 
-void RegionFileCache::syncAll() { impl_->syncAll(); }
+bool RegionFileCache::syncAll(std::string *errorOut) {
+  return impl_->syncAll(errorOut);
+}
 
 void RegionFileCache::clear() { impl_->clear(); }
+
+void RegionFileCache::setFaultHookForTest(FaultHook hook) {
+  impl_->setFaultHookForTest(std::move(hook));
+}
+
+std::size_t RegionFileCache::fsyncCountForTest() const noexcept {
+  return impl_->fsyncCountForTest();
+}
+
+bool RegionFileCache::isRegionPoisonedForTest(int regionX, int regionZ) const {
+  return impl_->isRegionPoisonedForTest(regionX, regionZ);
+}
 
 } // namespace tuff::region

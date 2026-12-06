@@ -602,8 +602,18 @@ std::filesystem::path ticketDataPath(const std::filesystem::path &regionDirector
 // 原子替换 + 失败清理，不再各写一份。
 
 namespace {
-constexpr std::array<const char *, 2> kClockNames = {
+constexpr std::array<std::string_view, 2> kBuiltinClockNames = {
     "minecraft:overworld", "minecraft:the_end"};
+bool isBuiltinClockName(std::string_view id) noexcept {
+  return id == kBuiltinClockNames[0] || id == kBuiltinClockNames[1];
+}
+std::string normalizeClockId(std::string_view clockId) {
+  if (clockId.empty())
+    return {};
+  if (clockId.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(clockId);
+  return std::string(clockId);
+}
 nbt::RootTag emptyWorldClockDocument() {
   nbt::RootTag root;
   root.name.clear();
@@ -626,7 +636,17 @@ std::int64_t wrappingClockAdd(std::int64_t value, int increment) {
 }
 } // namespace
 
-WorldClocks::WorldClocks() : SavedData(emptyWorldClockDocument()) {}
+WorldClocks::WorldClocks() : SavedData(emptyWorldClockDocument()) {
+  for (std::string_view name : kBuiltinClockNames) {
+    clocks_.emplace(std::string(name), WorldClockState{});
+  }
+  // Built-in Overworld day timeline supplies minecraft:wake_up_from_sleep (0, period 24000).
+  wakeUpMarkers_.emplace("minecraft:overworld", ClockTimeMarkerSpec{0, 24000});
+}
+
+std::string_view WorldClocks::builtinClockId(BuiltinWorldClock clock) noexcept {
+  return kBuiltinClockNames[static_cast<std::size_t>(clock)];
+}
 
 WorldClocks WorldClocks::load(const std::filesystem::path &path) {
   WorldClocks result;
@@ -637,53 +657,100 @@ WorldClocks WorldClocks::load(const std::filesystem::path &path) {
 }
 
 void WorldClocks::loadFromDocument(const nbt::RootTag &root) {
-  auto &data = const_cast<nbt::Tag &>(required(root.value, "data", 10));
-  for (std::size_t i = 0; i < kClockNames.size(); ++i) {
-    const nbt::Tag *clock = data.get(kClockNames[i]);
-    if (!clock)
+  clocks_.clear();
+  for (std::string_view name : kBuiltinClockNames) {
+    clocks_.emplace(std::string(name), WorldClockState{});
+  }
+  const auto &data = required(root.value, "data", 10);
+  for (const auto &[clockName, clockTag] : data.asCompound()) {
+    const bool builtin = isBuiltinClockName(clockName);
+    if (!clockTag.isCompound()) {
+      if (builtin)
+        throw nbt::Error(std::string("invalid world clock ") + clockName);
       continue;
-    if (!clock->isCompound())
-      throw nbt::Error(std::string("invalid world clock ") + kClockNames[i]);
+    }
+    if (!builtin && clockTag.get("total_ticks") == nullptr) {
+      // Preserve unknown non-clock metadata compounds under `data`.
+      continue;
+    }
     WorldClockState state;
-    state.totalTicks = required(*clock, "total_ticks", 4).asNumber();
-    if (const nbt::Tag *partial = clock->get("partial_tick")) {
+    state.totalTicks = required(clockTag, "total_ticks", 4).asNumber();
+    if (const nbt::Tag *partial = clockTag.get("partial_tick")) {
       if (!partial->isFloat())
-        throw nbt::Error(std::string("invalid partial_tick for ") +
-                         kClockNames[i]);
+        throw nbt::Error(std::string("invalid partial_tick for ") + clockName);
       state.partialTick = static_cast<float>(partial->asReal());
       if (!std::isfinite(state.partialTick))
         throw nbt::Error(std::string("non-finite partial_tick for ") +
-                         kClockNames[i]);
+                         clockName);
     }
-    if (const nbt::Tag *rate = clock->get("rate")) {
+    if (const nbt::Tag *rate = clockTag.get("rate")) {
       if (!rate->isFloat())
-        throw nbt::Error(std::string("invalid rate for ") + kClockNames[i]);
+        throw nbt::Error(std::string("invalid rate for ") + clockName);
       state.rate = static_cast<float>(rate->asReal());
       if (!std::isfinite(state.rate) || state.rate <= 0.0f)
-        throw nbt::Error(std::string("non-positive rate for ") +
-                         kClockNames[i]);
+        throw nbt::Error(std::string("non-positive rate for ") + clockName);
     }
-    if (const nbt::Tag *paused = clock->get("paused")) {
+    if (const nbt::Tag *paused = clockTag.get("paused")) {
       if (!paused->isByte() ||
           (paused->asNumber() != 0 && paused->asNumber() != 1))
-        throw nbt::Error(std::string("invalid paused for ") + kClockNames[i]);
+        throw nbt::Error(std::string("invalid paused for ") + clockName);
       state.paused = paused->asNumber() != 0;
     }
-    states_[i] = state;
+    clocks_[clockName] = state;
   }
 }
 
 const WorldClockState &
 WorldClocks::state(BuiltinWorldClock clock) const {
-  return states_[static_cast<std::size_t>(clock)];
+  const auto it = clocks_.find(builtinClockId(clock));
+  if (it != clocks_.end())
+    return it->second;
+  static const WorldClockState kDefault{};
+  return kDefault;
+}
+
+const WorldClockState *
+WorldClocks::findClock(std::string_view clockId) const noexcept {
+  if (clockId.empty())
+    return nullptr;
+  if (auto it = clocks_.find(clockId); it != clocks_.end())
+    return &it->second;
+  if (clockId.find(':') == std::string_view::npos) {
+    const std::string canonical = "minecraft:" + std::string(clockId);
+    if (auto it = clocks_.find(canonical); it != clocks_.end())
+      return &it->second;
+  }
+  return nullptr;
+}
+
+void WorldClocks::ensureClock(std::string_view clockId,
+                              const WorldClockState &initialState) {
+  const std::string key = normalizeClockId(clockId);
+  if (key.empty())
+    return;
+  if (!std::isfinite(initialState.partialTick) ||
+      !std::isfinite(initialState.rate) || initialState.rate <= 0.0f)
+    throw nbt::Error("invalid world clock state");
+  clocks_.try_emplace(key, initialState);
 }
 
 bool WorldClocks::setClock(BuiltinWorldClock clock,
                            const WorldClockState &state) {
-  if (!std::isfinite(state.partialTick) ||
+  return setClock(builtinClockId(clock), state);
+}
+
+bool WorldClocks::setClock(std::string_view clockId,
+                           const WorldClockState &state) {
+  const std::string key = normalizeClockId(clockId);
+  if (key.empty() || !std::isfinite(state.partialTick) ||
       !std::isfinite(state.rate) || state.rate <= 0.0f)
     throw nbt::Error("invalid world clock state");
-  auto &current = states_[static_cast<std::size_t>(clock)];
+  auto [it, inserted] = clocks_.try_emplace(key, state);
+  if (inserted) {
+    dirty_ = true;
+    return true;
+  }
+  auto &current = it->second;
   if (current.totalTicks == state.totalTicks &&
       current.partialTick == state.partialTick &&
       current.rate == state.rate && current.paused == state.paused)
@@ -693,23 +760,71 @@ bool WorldClocks::setClock(BuiltinWorldClock clock,
   return true;
 }
 
+void WorldClocks::registerWakeUpMarker(std::string_view clockId,
+                                       ClockTimeMarkerSpec marker) {
+  const std::string key = normalizeClockId(clockId);
+  if (key.empty())
+    return;
+  wakeUpMarkers_[key] = marker;
+}
+
+void WorldClocks::clearWakeUpMarker(std::string_view clockId) {
+  const std::string key = normalizeClockId(clockId);
+  if (key.empty())
+    return;
+  wakeUpMarkers_.erase(key);
+}
+
+const ClockTimeMarkerSpec *
+WorldClocks::findWakeUpMarker(std::string_view clockId) const noexcept {
+  if (clockId.empty())
+    return nullptr;
+  if (auto it = wakeUpMarkers_.find(clockId); it != wakeUpMarkers_.end())
+    return &it->second;
+  if (clockId.find(':') == std::string_view::npos) {
+    const std::string canonical = "minecraft:" + std::string(clockId);
+    if (auto it = wakeUpMarkers_.find(canonical); it != wakeUpMarkers_.end())
+      return &it->second;
+  }
+  return nullptr;
+}
+
 bool WorldClocks::skipToWakeUpFromSleep(BuiltinWorldClock clock) {
-  WorldClockState next = state(clock);
-  constexpr std::int64_t kDayPeriod = 24000;
-  const std::int64_t from =
-      ((next.totalTicks % kDayPeriod) + kDayPeriod) % kDayPeriod;
-  const std::int64_t offset = kDayPeriod - from;
-  next.totalTicks = static_cast<std::int64_t>(
-      static_cast<std::uint64_t>(next.totalTicks) +
-      static_cast<std::uint64_t>(offset));
+  return skipToWakeUpFromSleep(builtinClockId(clock));
+}
+
+bool WorldClocks::skipToWakeUpFromSleep(std::string_view clockId) {
+  const std::string key = normalizeClockId(clockId);
+  if (key.empty())
+    return false;
+  // Match vanilla ServerClockManager.moveToTimeMarker(clock, WAKE_UP_FROM_SLEEP):
+  // if the clock does not exist or has no registered wake_up_from_sleep marker,
+  // leave the clock untouched and return false.
+  const WorldClockState *existing = findClock(key);
+  const ClockTimeMarkerSpec *marker = findWakeUpMarker(key);
+  if (!existing || !marker)
+    return false;
+  WorldClockState next = *existing;
+  if (!marker->periodTicks.has_value() || *marker->periodTicks <= 0) {
+    next.totalTicks = marker->ticks;
+  } else {
+    const std::int64_t period = *marker->periodTicks;
+    const std::int64_t from = next.totalTicks % period;
+    const std::int64_t forward = static_cast<std::int64_t>(marker->ticks) - from;
+    const std::int64_t offset = forward > 0 ? forward : period + forward;
+    next.totalTicks = static_cast<std::int64_t>(
+        static_cast<std::uint64_t>(next.totalTicks) +
+        static_cast<std::uint64_t>(offset));
+  }
   next.partialTick = 0.0f;
-  return setClock(clock, next);
+  return setClock(key, next);
 }
 
 void WorldClocks::tick(bool runsNormally, bool advanceTime) {
   if (!runsNormally || !advanceTime)
     return;
-  for (WorldClockState &clock : states_) {
+  for (auto &[clockName, clock] : clocks_) {
+    (void)clockName;
     if (clock.paused)
       continue;
     const WorldClockState before = clock;
@@ -738,15 +853,14 @@ void WorldClocks::tick(bool runsNormally, bool advanceTime) {
 void WorldClocks::saveToDocument(nbt::RootTag &document) const {
   auto &root = document.value;
   auto &data = const_cast<nbt::Tag &>(required(root, "data", 10));
-  for (std::size_t i = 0; i < kClockNames.size(); ++i) {
-    nbt::Tag *clock = data.get(kClockNames[i]);
+  for (const auto &[clockName, state] : clocks_) {
+    nbt::Tag *clock = data.get(clockName);
     if (!clock) {
-      setCompoundField(data, kClockNames[i], Tag::makeCompound());
-      clock = data.get(kClockNames[i]);
+      setCompoundField(data, clockName, Tag::makeCompound());
+      clock = data.get(clockName);
     }
     if (!clock->isCompound())
-      throw nbt::Error(std::string("invalid world clock ") + kClockNames[i]);
-    const WorldClockState &state = states_[i];
+      throw nbt::Error(std::string("invalid world clock ") + clockName);
     setCompoundField(*clock, "total_ticks", Tag::makeLong(state.totalTicks));
     if (state.partialTick == 0.0f) {
       eraseCompoundField(*clock, "partial_tick");

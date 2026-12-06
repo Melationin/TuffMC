@@ -217,12 +217,12 @@ constexpr std::array<MarkerDefinition, 6> kTimeMarkers{{
      24000, false},
 }};
 
-BuiltinWorldClock clockFrom(const CommandContext &cmd) {
-  if (!cmd.has("clock"))
-    return BuiltinWorldClock::Overworld;
-  return cmd.getString("clock") == "minecraft:the_end"
-             ? BuiltinWorldClock::TheEnd
-             : BuiltinWorldClock::Overworld;
+std::string normalizeClockId(std::string_view clockId) {
+  if (clockId.empty())
+    return {};
+  if (clockId.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(clockId);
+  return std::string(clockId);
 }
 
 const char *clockName(BuiltinWorldClock clock) {
@@ -230,9 +230,72 @@ const char *clockName(BuiltinWorldClock clock) {
                                             : "minecraft:overworld";
 }
 
-void clockChanged(const Context &context, BuiltinWorldClock clock) {
-  if (context.worldClockChanged)
-    context.worldClockChanged(clock);
+std::string clockIdForSuggestions(const Source &source,
+                                  const CommandContext &cmd) {
+  if (cmd.has("clock"))
+    return normalizeClockId(cmd.getString("clock"));
+  if (source.world != nullptr)
+    return normalizeClockId(source.world->dimension().defaultClock);
+  return "minecraft:overworld";
+}
+
+// Match vanilla TimeCommand.java:46-60,205-208:
+// - Explicit `of <clock>` resolves any registered clock in context.worldClocks
+//   (unknown ID fails with argument.resource.not_found and returns -1).
+// - Omitted `of <clock>` resolves the executing dimension's defaultClock
+//   (empty defaultClock fails with commands.time.no_default_clock; falls back to
+//   minecraft:overworld only when no World* is bound in headless unit tests).
+std::optional<std::string> resolveClockId(const Context &context,
+                                          Source &source,
+                                          const CommandContext &cmd,
+                                          bool *outUnknownResource = nullptr) {
+  if (outUnknownResource)
+    *outUnknownResource = false;
+  if (cmd.has("clock")) {
+    const std::string clockId = normalizeClockId(cmd.getString("clock"));
+    if (clockId.empty() || !context.worldClocks ||
+        !context.worldClocks->hasClock(clockId)) {
+      source.failure("argument.resource.not_found",
+                     {clockId, "minecraft:world_clock"});
+      if (outUnknownResource)
+        *outUnknownResource = true;
+      return std::nullopt;
+    }
+    return clockId;
+  }
+  World *w = source.world ? source.world : context.world;
+  if (w != nullptr) {
+    const DimensionTypeSpec &dim = w->dimension();
+    if (dim.defaultClock.empty()) {
+      source.failure("commands.time.no_default_clock",
+                     {dim.id.empty() ? std::string("minecraft:overworld")
+                                     : dim.id});
+      return std::nullopt;
+    }
+    const std::string clockId = normalizeClockId(dim.defaultClock);
+    if (context.worldClocks && !context.worldClocks->hasClock(clockId)) {
+      source.failure("argument.resource.not_found",
+                     {clockId, "minecraft:world_clock"});
+      if (outUnknownResource)
+        *outUnknownResource = true;
+      return std::nullopt;
+    }
+    return clockId;
+  }
+  return std::string("minecraft:overworld");
+}
+
+void clockChanged(const Context &context, std::string_view clockId) {
+  if (context.worldClockChangedById) {
+    context.worldClockChangedById(clockId);
+    return;
+  }
+  if (context.worldClockChanged) {
+    if (clockId == "minecraft:overworld")
+      context.worldClockChanged(BuiltinWorldClock::Overworld);
+    else if (clockId == "minecraft:the_end")
+      context.worldClockChanged(BuiltinWorldClock::TheEnd);
+  }
 }
 
 int wrapTime(std::int64_t value) {
@@ -249,9 +312,9 @@ const TimelineDefinition &timelineFrom(const CommandContext &cmd) {
 }
 
 const MarkerDefinition *markerById(std::string_view id,
-                                   BuiltinWorldClock clock) {
+                                   std::string_view clockId) {
   for (const MarkerDefinition &marker : kTimeMarkers)
-    if (marker.clock == clock && marker.id == id)
+    if (clockName(marker.clock) == clockId && marker.id == id)
       return &marker;
   return nullptr;
 }
@@ -270,20 +333,22 @@ std::int64_t moveToMarker(std::int64_t totalTicks,
                                    static_cast<std::uint64_t>(offset));
 }
 
-std::vector<std::string> visibleMarkerSuggestions(const CommandContext &cmd) {
-  const BuiltinWorldClock clock = clockFrom(cmd);
+std::vector<std::string> visibleMarkerSuggestions(const Source &source,
+                                                  const CommandContext &cmd) {
+  const std::string clockId = clockIdForSuggestions(source, cmd);
   std::vector<std::string> result;
   for (const MarkerDefinition &marker : kTimeMarkers)
-    if (marker.clock == clock && marker.showInCommands)
+    if (clockName(marker.clock) == clockId && marker.showInCommands)
       result.emplace_back(marker.id);
   return result;
 }
 
-std::vector<std::string> timelineSuggestions(const CommandContext &cmd) {
-  const BuiltinWorldClock clock = clockFrom(cmd);
+std::vector<std::string> timelineSuggestions(const Source &source,
+                                             const CommandContext &cmd) {
+  const std::string clockId = clockIdForSuggestions(source, cmd);
   std::vector<std::string> result;
   for (const TimelineDefinition &timeline : kTimelines)
-    if (timeline.clock == clock)
+    if (clockName(timeline.clock) == clockId)
       result.emplace_back(timeline.id);
   return result;
 }
@@ -292,36 +357,52 @@ int timeSetMarker(const Context &context, Source &source,
                   const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
   const std::string &id = cmd.getString("timemarker");
-  const MarkerDefinition *marker = markerById(id, clock);
-  if (!marker) {
-    source.failure("commands.time.no_time_marker_found",
-                   {"ResourceKey[minecraft:clock_time_marker / " + id + "]",
-                    clockName(clock)});
-    return 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  if (!existing)
+    return -1;
+  if (const MarkerDefinition *marker = markerById(id, *clockId)) {
+    WorldClockState state = *existing;
+    state.totalTicks = moveToMarker(state.totalTicks, *marker);
+    state.partialTick = 0.0f;
+    (void)context.worldClocks->setClock(*clockId, state);
+    clockChanged(context, *clockId);
+    source.success("commands.time.set.time_marker", {*clockId, id}, true);
+    return wrapTime(state.totalTicks);
   }
-  WorldClockState state = context.worldClocks->state(clock);
-  state.totalTicks = moveToMarker(state.totalTicks, *marker);
-  state.partialTick = 0.0f;
-  (void)context.worldClocks->setClock(clock, state);
-  clockChanged(context, clock);
-  source.success("commands.time.set.time_marker", {clockName(clock), id}, true);
-  return wrapTime(state.totalTicks);
+  if (id == "minecraft:wake_up_from_sleep" &&
+      context.worldClocks->skipToWakeUpFromSleep(*clockId)) {
+    const WorldClockState *updated = context.worldClocks->findClock(*clockId);
+    clockChanged(context, *clockId);
+    source.success("commands.time.set.time_marker", {*clockId, id}, true);
+    return updated ? wrapTime(updated->totalTicks) : 0;
+  }
+  source.failure("commands.time.no_time_marker_found",
+                 {"ResourceKey[minecraft:clock_time_marker / " + id + "]",
+                  *clockId});
+  return 0;
 }
 
 int timeQueryTimeline(const Context &context, Source &source,
                       const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
   const TimelineDefinition &timeline = timelineFrom(cmd);
-  if (timeline.clock != clock) {
+  if (clockName(timeline.clock) != *clockId) {
     source.failure("commands.time.wrong_timeline_for_clock",
-                   {timeline.id, clockName(clock)});
+                   {timeline.id, *clockId});
     return 0;
   }
-  const std::int64_t total = context.worldClocks->state(clock).totalTicks;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  const std::int64_t total = existing ? existing->totalTicks : 0;
   const std::int64_t current =
       timeline.periodTicks ? total % timeline.periodTicks : total;
   source.success("commands.time.query.timeline",
@@ -333,17 +414,21 @@ int timeQueryTimelineRepetitions(const Context &context, Source &source,
                                  const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
   const TimelineDefinition &timeline = timelineFrom(cmd);
-  if (timeline.clock != clock) {
+  if (clockName(timeline.clock) != *clockId) {
     source.failure("commands.time.wrong_timeline_for_clock",
-                   {timeline.id, clockName(clock)});
+                   {timeline.id, *clockId});
     return 0;
   }
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  const std::int64_t total = existing ? existing->totalTicks : 0;
   std::int64_t repetitions = 0;
   if (timeline.periodTicks) {
-    const std::int64_t quotient =
-        context.worldClocks->state(clock).totalTicks / timeline.periodTicks;
+    const std::int64_t quotient = total / timeline.periodTicks;
     // Timeline.getPeriodCount returns an int narrowed from the long quotient;
     // queryTimelineRepetitions then sign-extends that int back to long.
     const auto bits =
@@ -368,43 +453,59 @@ int timeQuery(const Context &context, Source &source,
               const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
-  const std::int64_t total = context.worldClocks->state(clock).totalTicks;
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  const std::int64_t total = existing ? existing->totalTicks : 0;
   source.success("commands.time.query.absolute",
-                 {clockName(clock), std::to_string(total)});
+                 {*clockId, std::to_string(total)});
   return wrapTime(total);
 }
 
 int timeSet(const Context &context, Source &source, const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
-  WorldClockState state = context.worldClocks->state(clock);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  if (!existing)
+    return -1;
+  WorldClockState state = *existing;
   const int ticks = cmd.getInt("time");
   state.totalTicks = ticks;
   state.partialTick = 0.0f;
-  (void)context.worldClocks->setClock(clock, state);
-  clockChanged(context, clock);
+  (void)context.worldClocks->setClock(*clockId, state);
+  clockChanged(context, *clockId);
   source.success("commands.time.set.absolute",
-                 {clockName(clock), std::to_string(ticks)}, true);
+                 {*clockId, std::to_string(ticks)}, true);
   return ticks;
 }
 
 int timeAdd(const Context &context, Source &source, const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
-  WorldClockState state = context.worldClocks->state(clock);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  if (!existing)
+    return -1;
+  WorldClockState state = *existing;
   const int delta = cmd.getInt("time");
   state.totalTicks = static_cast<std::int64_t>(
       static_cast<std::uint64_t>(state.totalTicks) +
       static_cast<std::uint64_t>(static_cast<std::int64_t>(delta)));
   if (state.totalTicks < 0)
     state.totalTicks = 0;
-  (void)context.worldClocks->setClock(clock, state);
-  clockChanged(context, clock);
+  (void)context.worldClocks->setClock(*clockId, state);
+  clockChanged(context, *clockId);
   source.success("commands.time.set.absolute",
-                 {clockName(clock), std::to_string(state.totalTicks)}, true);
+                 {*clockId, std::to_string(state.totalTicks)}, true);
   return wrapTime(state.totalTicks);
 }
 
@@ -412,13 +513,19 @@ int timePause(const Context &context, Source &source, const CommandContext &cmd,
               bool paused) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
-  WorldClockState state = context.worldClocks->state(clock);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  if (!existing)
+    return -1;
+  WorldClockState state = *existing;
   state.paused = paused;
-  (void)context.worldClocks->setClock(clock, state);
-  clockChanged(context, clock);
+  (void)context.worldClocks->setClock(*clockId, state);
+  clockChanged(context, *clockId);
   source.success(paused ? "commands.time.pause" : "commands.time.resume",
-                 {clockName(clock)}, true);
+                 {*clockId}, true);
   return 1;
 }
 
@@ -449,13 +556,18 @@ int timeRate(const Context &context, Source &source,
              const CommandContext &cmd) {
   if (!context.worldClocks)
     return 0;
-  const BuiltinWorldClock clock = clockFrom(cmd);
-  WorldClockState state = context.worldClocks->state(clock);
+  bool unknownClock = false;
+  const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
+  if (!clockId)
+    return unknownClock ? -1 : 0;
+  const WorldClockState *existing = context.worldClocks->findClock(*clockId);
+  if (!existing)
+    return -1;
+  WorldClockState state = *existing;
   state.rate = cmd.getFloat("rate");
-  (void)context.worldClocks->setClock(clock, state);
-  clockChanged(context, clock);
-  source.success("commands.time.rate",
-                 {clockName(clock), floatText(state.rate)}, true);
+  (void)context.worldClocks->setClock(*clockId, state);
+  clockChanged(context, *clockId);
+  source.success("commands.time.rate", {*clockId, floatText(state.rate)}, true);
   return 1;
 }
 
@@ -470,8 +582,8 @@ template <class Builder> void addClockActions(Builder &parent) {
                       return timeSet(ctx, src, cmd);
                     }))
           .then(argument("timemarker", Node::ArgumentKind::Identifier)
-                    .suggests([](const Source &, const CommandContext &cmd) {
-                      return visibleMarkerSuggestions(cmd);
+                    .suggests([](const Source &src, const CommandContext &cmd) {
+                      return visibleMarkerSuggestions(src, cmd);
                     })
                     .executes([](const Context &ctx, Source &src,
                                  const CommandContext &cmd) {
@@ -519,8 +631,8 @@ template <class Builder> void addClockActions(Builder &parent) {
                              {"minecraft:early_game", 1},
                              {"minecraft:moon", 2},
                              {"minecraft:villager_schedule", 3}})
-                  .suggests([](const Source &, const CommandContext &cmd) {
-                    return timelineSuggestions(cmd);
+                  .suggests([](const Source &src, const CommandContext &cmd) {
+                    return timelineSuggestions(src, cmd);
                   })
                   .executes([](const Context &ctx, Source &src,
                                const CommandContext &cmd) {
@@ -1577,8 +1689,7 @@ void registerTimeCommand(Dispatcher &dispatcher) {
 
   ArgumentBuilder clock =
       argument("clock", Node::ArgumentKind::Resource)
-          .registry("minecraft:world_clock",
-                    {{"minecraft:overworld", 0}, {"minecraft:the_end", 1}})
+          .registry("minecraft:world_clock")
           .suggests({"minecraft:overworld", "minecraft:the_end"});
   addClockActions(clock);
   time.then(literal("of").then(std::move(clock)));

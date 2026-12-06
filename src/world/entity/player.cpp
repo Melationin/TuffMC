@@ -213,6 +213,92 @@ std::vector<Entity *> collectPiercingHits(World &world,
   return out;
 }
 
+std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
+  if (weapon.empty() || !weapon.components ||
+      itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
+    return std::nullopt;
+  }
+  const nbt::Tag *tag = nullptr;
+  if (auto it = weapon.components->extraComponents.find("minecraft:damage_type");
+      it != weapon.components->extraComponents.end()) {
+    tag = &it->second;
+  } else if (auto it2 = weapon.components->extraComponents.find("damage_type");
+             it2 != weapon.components->extraComponents.end()) {
+    tag = &it2->second;
+  }
+  if (!tag || !tag->isString())
+    return std::nullopt;
+  const std::string id = canonicalName(std::string(tag->asStringView()));
+  if (id == "minecraft:in_fire" || id == "minecraft:on_fire" ||
+      id == "minecraft:campfire") {
+    return DamageKind::Fire;
+  }
+  if (id == "minecraft:lava")
+    return DamageKind::Lava;
+  if (id == "minecraft:hot_floor")
+    return DamageKind::HotFloor;
+  if (id == "minecraft:explosion" || id == "minecraft:player_explosion" ||
+      id == "minecraft:bad_respawn_point" || id == "minecraft:fireworks") {
+    return DamageKind::Explosion;
+  }
+  if (id == "minecraft:falling_block")
+    return DamageKind::FallingBlock;
+  if (id == "minecraft:falling_anvil")
+    return DamageKind::Anvil;
+  if (id == "minecraft:falling_stalactite")
+    return DamageKind::FallingStalactite;
+  if (id == "minecraft:arrow" || id == "minecraft:trident" ||
+      id == "minecraft:mob_projectile" || id == "minecraft:spit" ||
+      id == "minecraft:wind_charge" || id == "minecraft:fireball" ||
+      id == "minecraft:unattributed_fireball" || id == "minecraft:wither_skull" ||
+      id == "minecraft:thrown") {
+    return DamageKind::Projectile;
+  }
+  if (id == "minecraft:magic" || id == "minecraft:indirect_magic" ||
+      id == "minecraft:dragon_breath" || id == "minecraft:sonic_boom") {
+    return DamageKind::Magic;
+  }
+  if (id == "minecraft:fall" || id == "minecraft:stalagmite" ||
+      id == "minecraft:fly_into_wall") {
+    return DamageKind::Fall;
+  }
+  if (id == "minecraft:ender_pearl")
+    return DamageKind::EnderPearl;
+  if (id == "minecraft:mace_smash")
+    return DamageKind::MaceSmash;
+  if (id == "minecraft:player_attack" || id == "minecraft:spear")
+    return DamageKind::PlayerAttack;
+  if (id == "minecraft:mob_attack" || id == "minecraft:mob_attack_no_aggro" ||
+      id == "minecraft:sting") {
+    return DamageKind::MobAttack;
+  }
+  if (id == "minecraft:cramming")
+    return DamageKind::Cramming;
+  if (id == "minecraft:drown" || id == "minecraft:dry_out")
+    return DamageKind::Drown;
+  if (id == "minecraft:freeze")
+    return DamageKind::Freeze;
+  if (id == "minecraft:starve")
+    return DamageKind::Starve;
+  if (id == "minecraft:cactus")
+    return DamageKind::Cactus;
+  if (id == "minecraft:sweet_berry_bush")
+    return DamageKind::SweetBerryBush;
+  if (id == "minecraft:in_wall")
+    return DamageKind::InWall;
+  if (id == "minecraft:outside_border" || id == "minecraft:out_of_world")
+    return DamageKind::OutOfBorder;
+  if (id == "minecraft:wither")
+    return DamageKind::Wither;
+  if (id == "minecraft:generic_kill")
+    return DamageKind::GenericKill;
+  if (id == "minecraft:lightning_bolt")
+    return DamageKind::LightningBolt;
+  if (id == "minecraft:thorns")
+    return DamageKind::Thorns;
+  return DamageKind::Generic;
+}
+
 void applyMaceSmashEffects(World &world, ServerPlayer &attacker, Entity &victim,
                            double smashFallDist) {
   if (attacker.deltaMovement.y < 0.01) {
@@ -534,11 +620,10 @@ void ServerPlayer::applyEquipmentSlotInternal(EquipmentSlot slot,
   const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
   if (slot == EquipmentSlot::MainHand) {
     auto &attackSpeed = attributes_.ensure(AttributeId::AttackSpeed);
-    if (!stored.empty() && stored.item() &&
-        stored.item()->attackSpeedModifier() != 0.0f) {
+    const float speedMod = itemAttackSpeedModifier(stored);
+    if (speedMod != 0.0f) {
       attackSpeed.addOrUpdateTransientModifier(AttributeModifier{
-          "minecraft:base_attack_speed",
-          static_cast<double>(stored.item()->attackSpeedModifier()),
+          "minecraft:base_attack_speed", static_cast<double>(speedMod),
           AttributeOp::AddValue});
     } else {
       attackSpeed.removeModifier("minecraft:base_attack_speed");
@@ -894,8 +979,7 @@ bool ServerPlayer::performPiercingAttack(World &world, EquipmentSlot slot) {
 
   const ResolvedAttackRange range = resolveAttackRange(weapon, *this);
   float baseDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));
-  if (weapon.item())
-    baseDamage += weapon.item()->attackDamageBonus();
+  baseDamage += itemAttackDamageBonus(weapon);
 
   const std::vector<Entity *> hits = collectPiercingHits(world, *this, range);
   bool hitSomething = false;
@@ -948,8 +1032,7 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     }
     float rawDamage =
         static_cast<float>(attributeValue(AttributeId::AttackDamage));
-    if (weapon.item())
-      rawDamage += weapon.item()->attackDamageBonus();
+    rawDamage += itemAttackDamageBonus(weapon);
     const bool hit = stabAttack(world, EquipmentSlot::MainHand, target,
                                 rawDamage, true, piercing.dealsKnockback,
                                 piercing.dismounts);
@@ -961,13 +1044,19 @@ bool ServerPlayer::attack(World &world, Entity &target) {
   if (!isWithinEntityInteractionRange(target, 1.0))
     return false;
 
-  DamageSource source =
-      DamageSource::fromKind(DamageKind::PlayerAttack, this, this);
+  const bool isMace =
+      weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Mace;
+  const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
+  const double smashFallDist = fallDistance;
+
+  const DamageKind attackKind =
+      damageKindFromItemComponent(weapon).value_or(
+          isMaceSmash ? DamageKind::MaceSmash : DamageKind::PlayerAttack);
+  DamageSource source = DamageSource::fromKind(attackKind, this, this);
   source.isCreativePlayer = creative;
 
   float rawDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));
-  if (weapon.item())
-    rawDamage += weapon.item()->attackDamageBonus();
+  rawDamage += itemAttackDamageBonus(weapon);
   const float attackStrengthScale = getAttackStrengthScale(0.5f);
   const float magicBoost =
       attackStrengthScale *
@@ -984,10 +1073,6 @@ bool ServerPlayer::attack(World &world, Entity &target) {
   const bool fullStrengthAttack = attackStrengthScale > 0.9f;
   const bool knockbackAttack = isSprinting() && fullStrengthAttack;
 
-  const bool isMace =
-      weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Mace;
-  const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
-  const double smashFallDist = fallDistance;
   if (isMaceSmash) {
     double smashBonus = 0.0;
     if (smashFallDist <= 3.0) {

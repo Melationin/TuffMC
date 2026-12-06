@@ -1265,7 +1265,11 @@ void testSerializedChunkStoreFailureTrackingAndVersioning() {
       data[position].assign(bytes.begin(), bytes.end());
       return {true, false, {}};
     }
+    bool supportsConcurrentAccess() const noexcept override {
+      return concurrent;
+    }
 
+    bool concurrent = false;
     std::mutex mutex;
     std::condition_variable cv;
     std::map<ChunkTicketPos, Behavior> behaviors;
@@ -1418,6 +1422,121 @@ void testSerializedChunkStoreFailureTrackingAndVersioning() {
     require(!store.hasFailedWrites(), "stale v1 failure ignored after v2 queued");
     std::lock_guard lock(raw->mutex);
     require(raw->data.at({6, 0}) == v2Bytes, "backing store holds v2 bytes");
+  }
+
+  // 4c. Wave 2 P1: Async v1 queued -> replaced by failing sync v2 -> retryFailed() must retry v2.
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    raw->concurrent = true;
+    raw->behaviors[{0, 99}] = {0, false, false, {}, /*blockThisWrite=*/true};
+    raw->behaviors[{7, 0}] = {1, false, false, "sync v2 transient failure", false};
+    SerializedChunkStore store(raw, /*retainedChunks=*/16, /*maxAutoRetries=*/0);
+    const auto v1Bytes = makeChunkNbt({7, 0});
+    auto v2Bytes = v1Bytes;
+    v2Bytes.push_back(0x77);
+
+    // Block the single async writer on {0, 99} so async v1 for {7, 0} stays queued in pendingWrites.
+    store.writeChunkAsync({0, 99}, makeChunkNbt({0, 99}), 650);
+    {
+      std::unique_lock lock(raw->mutex);
+      require(raw->cv.wait_for(lock, std::chrono::seconds(5),
+                               [&] { return raw->enteredBlockedPos == ChunkTicketPos(0, 99); }),
+              "blocker write entered backing store");
+    }
+    store.writeChunkAsync({7, 0}, v1Bytes, 651);
+
+    // Replace queued async v1 with synchronous v2 while v1 is still sitting in pendingWrites.
+    const auto syncRes = store.writeChunk({7, 0}, v2Bytes, 652);
+    require(!syncRes.wrote, "synchronous v2 write fails as configured");
+
+    // Unblock {0, 99} so async worker pops and discards stale v1.
+    {
+      std::lock_guard lock(raw->mutex);
+      raw->releaseBlocked = true;
+      raw->cv.notify_all();
+    }
+    require(!store.flushPending(),
+            "flushPending reports failed sync v2 after stale v1 drained");
+    require(store.hasFailedWrites(), "failed sync v2 remains recorded");
+    require(store.retryFailed() == 1,
+            "retryFailed re-queues failed sync v2 instead of skipping due to stale v1 queued flag");
+    require(store.flushPending(), "retried sync v2 succeeds cleanly");
+    require(!store.hasFailedWrites(), "failed writes cleared after v2 retry");
+    std::lock_guard lock(raw->mutex);
+    require(raw->data.at({7, 0}) == v2Bytes,
+            "backing store receives retried v2 bytes");
+  }
+
+  // 5. P1-4: Bounded latestVersions & flushedQueue under repeated same-coord overwrites
+  //    and many distinct coordinates (including retainedChunks == 0).
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    SerializedChunkStore store(raw, /*retainedChunks=*/8, /*maxAutoRetries=*/0);
+    // Pin {0, 0} at front of flushed list, then rewrite {1, 0} 200 times.
+    store.writeChunkAsync({0, 0}, makeChunkNbt({0, 0}), 700);
+    require(store.flushPending(), "pin front flushed chunk");
+    for (int i = 0; i < 200; ++i) {
+      store.writeChunkAsync({1, 0}, makeChunkNbt({1, 0}), 701 + i);
+      require(store.flushPending(), "repeated overwrite flush");
+    }
+    require(store.flushedQueueSizeForTest() == 2 &&
+                store.latestVersionCountForTest() == 2 &&
+                store.cachedEntryCountForTest() == 2,
+            "repeated overwrites do not accumulate stale flushedQueue nodes");
+
+    // Write 300 distinct coordinates and verify all maps remain bounded by retainedChunks=8.
+    for (int i = 0; i < 300; ++i)
+      store.writeChunkAsync({i + 100, 0}, makeChunkNbt({i + 100, 0}), 1000 + i);
+    require(store.flushPending(), "300 distinct async writes flushed");
+    require(store.flushedQueueSizeForTest() == 8 &&
+                store.latestVersionCountForTest() == 8 &&
+                store.cachedEntryCountForTest() == 8,
+            "latestVersions and flushedQueue stay bounded by retainedChunks after 300 coords");
+  }
+  {
+    auto raw = std::make_shared<ProgrammableStore>();
+    SerializedChunkStore store(raw, /*retainedChunks=*/0, /*maxAutoRetries=*/0);
+    for (int i = 0; i < 40; ++i) {
+      if ((i & 1) == 0) {
+        const auto res = store.writeChunk({i, 5}, makeChunkNbt({i, 5}), 1500 + i);
+        require(res.wrote, "sync write with retainedChunks=0");
+      } else {
+        store.writeChunkAsync({i, 5}, makeChunkNbt({i, 5}), 1500 + i);
+      }
+    }
+    require(store.flushPending(), "flush with retainedChunks=0");
+    require(store.latestVersionCountForTest() == 0 &&
+                store.flushedQueueSizeForTest() == 0 &&
+                store.cachedEntryCountForTest() == 0,
+            "retainedChunks=0 prunes latestVersions, flushedQueue, and cache to 0");
+  }
+
+  // 6. P0-2: ChunkLifecycleController::close() records and reports syncAll failures.
+  {
+    struct FailingSyncStore final : RawChunkStore {
+      StoreReadResult readChunk(const ChunkTicketPos &) override {
+        return {StoreReadStatus::Missing, {}, {}, std::nullopt};
+      }
+      StoreWriteResult writeChunk(const ChunkTicketPos &,
+                                  std::span<const std::uint8_t>, int) override {
+        return {true, false, {}};
+      }
+      bool syncAll(std::string *errorOut) override {
+        if (errorOut)
+          *errorOut = "injected terrain fsync failure";
+        return false;
+      }
+    };
+    auto failStore = std::make_shared<FailingSyncStore>();
+    Installs installs;
+    ChunkLifecycleController controller(failStore, callbacksFor(installs));
+    std::string syncErr;
+    require(!controller.close(&syncErr),
+            "controller.close returns false when underlying store syncAll fails");
+    require(syncErr.find("injected terrain fsync failure") != std::string::npos &&
+                controller.lastSyncError().find("injected terrain fsync failure") !=
+                    std::string::npos,
+            "controller.close and lastSyncError preserve syncAll failure detail");
   }
 }
 void testDirectGeneratedChunkAndLz4LosslessTemplate() {

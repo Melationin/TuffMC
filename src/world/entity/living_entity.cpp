@@ -36,47 +36,21 @@ bool trapdoorUsableAsLadder(World &world, Pos pos, const BlockState &state) {
          below.getView("facing") == state.getView("facing");
 }
 
-int armorSlotProtection(const ItemStack &stack) {
-  if (stack.empty())
-    return 0;
-  std::string_view id = stack.id();
-  if (id.rfind("minecraft:", 0) == 0)
-    id.remove_prefix(10);
-  if (id == "netherite_helmet" || id == "diamond_helmet")
-    return 3;
-  if (id == "iron_helmet" || id == "chainmail_helmet" || id == "turtle_helmet")
-    return 2;
-  if (id == "golden_helmet" || id == "copper_helmet")
-    return 2;
-  if (id == "leather_helmet")
-    return 1;
-  if (id == "netherite_chestplate" || id == "diamond_chestplate")
-    return 8;
-  if (id == "iron_chestplate")
-    return 6;
-  if (id == "chainmail_chestplate" || id == "golden_chestplate" ||
-      id == "copper_chestplate")
-    return 5;
-  if (id == "leather_chestplate")
-    return 3;
-  if (id == "netherite_leggings" || id == "diamond_leggings")
-    return 6;
-  if (id == "iron_leggings")
-    return 5;
-  if (id == "chainmail_leggings")
-    return 4;
-  if (id == "golden_leggings" || id == "copper_leggings")
-    return 3;
-  if (id == "leather_leggings")
-    return 2;
-  if (id == "netherite_boots" || id == "diamond_boots")
-    return 3;
-  if (id == "iron_boots")
-    return 2;
-  if (id == "chainmail_boots" || id == "golden_boots" || id == "copper_boots" ||
-      id == "leather_boots")
-    return 1;
-  return 0;
+std::string_view armorSlotModifierId(EquipmentSlot slot) noexcept {
+  switch (slot) {
+  case EquipmentSlot::Feet:
+    return "minecraft:armor.feet";
+  case EquipmentSlot::Legs:
+    return "minecraft:armor.legs";
+  case EquipmentSlot::Chest:
+    return "minecraft:armor.chest";
+  case EquipmentSlot::Head:
+    return "minecraft:armor.head";
+  case EquipmentSlot::Body:
+    return "minecraft:armor.body";
+  default:
+    return {};
+  }
 }
 
 bool boxCollidesWithBlocks(World &world, const Aabb &box) {
@@ -232,6 +206,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::Attack:
   case DamageKind::PlayerAttack:
   case DamageKind::MobAttack:
+  case DamageKind::MaceSmash:
     src.canBreakArmorStand = true;
     break;
   case DamageKind::Thorns:
@@ -563,6 +538,24 @@ const ItemStack &LivingEntity::getItemBySlot(EquipmentSlot slot) const {
 
 void LivingEntity::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   equipment_[static_cast<std::size_t>(slot)] = std::move(stack);
+  const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
+  if (const std::string_view modId = armorSlotModifierId(slot);
+      !modId.empty()) {
+    const auto updateAttr = [&](AttributeId attrId, float value) {
+      auto &inst = attributes_.ensure(attrId);
+      if (value != 0.0f) {
+        inst.addOrUpdateTransientModifier(AttributeModifier{
+            std::string(modId), static_cast<double>(value),
+            AttributeOp::AddValue});
+      } else {
+        inst.removeModifier(modId);
+      }
+    };
+    updateAttr(AttributeId::Armor, itemArmorValue(stored));
+    updateAttr(AttributeId::ArmorToughness, itemArmorToughness(stored));
+    updateAttr(AttributeId::KnockbackResistance,
+               itemKnockbackResistance(stored));
+  }
   EnchantmentHelper::updateEquipmentEnchantmentAttributes(*this);
 }
 
@@ -657,15 +650,8 @@ void LivingEntity::updateLocationEnchantments(World &world) {
 }
 
 int LivingEntity::armorValue() const {
-  int armor =
-      static_cast<int>(std::floor(attributes_.getValue(AttributeId::Armor)));
-  if (armor > 0)
-    return armor;
-  for (EquipmentSlot slot : {EquipmentSlot::Feet, EquipmentSlot::Legs,
-                             EquipmentSlot::Chest, EquipmentSlot::Head}) {
-    armor += armorSlotProtection(getItemBySlot(slot));
-  }
-  return armor;
+  return std::max(0, static_cast<int>(std::floor(
+                         attributes_.getValue(AttributeId::Armor))));
 }
 
 void LivingEntity::updateEffectFlags() {
@@ -1166,8 +1152,15 @@ void LivingEntity::baseTick(World &world) {
       lastHurtByPlayer_.reset();
   }
   if (auto hurtByMob = lastHurtByMob()) {
-    if (!hurtByMob->isAlive() || tickCount - lastHurtByMobTimestamp_ > 100)
+    const bool wrongWorld =
+        (hurtByMob->lastWorldPtr() != nullptr &&
+         hurtByMob->lastWorldPtr() != &world) ||
+        (hurtByMob->lastWorldPtr() == nullptr && hurtByMob->id > 0 &&
+         !world.hasEntityUuid(hurtByMob->uuid));
+    if (!hurtByMob->isAlive() || wrongWorld ||
+        tickCount - lastHurtByMobTimestamp_ > 100) {
       lastHurtByMob_.reset();
+    }
   }
 
   tickEffects(world);
@@ -1639,8 +1632,19 @@ bool LivingEntity::onClimbable(World &world) {
 
 bool LivingEntity::hasLineOfSight(World &world, const Entity &target) const {
   // 源码对照 `LivingEntity.hasLineOfSight`（LivingEntity.java:3257-3274）：
-  // 距离 > 128 格直接返回 false；否则执行 COLLIDER / Fluid.NONE 射线裁剪。
-  // TODO(Wave 3): add cross-dimension guard once entities store dimension/world ref.
+  // 跨维度或已移除目标无视线；距离 > 128 格直接返回 false；否则执行 COLLIDER / Fluid.NONE 射线裁剪。
+  if (target.isRemoved())
+    return false;
+  if (lastWorld_ != nullptr && lastWorld_ != &world)
+    return false;
+  if (const World *targetWorld = target.lastWorldPtr();
+      targetWorld != nullptr && targetWorld != &world) {
+    return false;
+  }
+  if (target.lastWorldPtr() == nullptr && target.id > 0 &&
+      !world.hasEntityUuid(target.uuid)) {
+    return false;
+  }
   const Vec3 from = eyePosition();
   const Vec3 to = target.eyePosition();
   const double rawX = to.x - from.x;
@@ -1688,6 +1692,16 @@ bool LivingEntity::hasLineOfSight(World &world, const Entity &target) const {
 }
 
 bool LivingEntity::canAttack(World &world, const LivingEntity &target) const {
+  if (target.isRemoved())
+    return false;
+  if (const World *targetWorld = target.lastWorldPtr();
+      targetWorld != nullptr && targetWorld != &world) {
+    return false;
+  }
+  if (target.lastWorldPtr() == nullptr && target.id > 0 &&
+      !world.hasEntityUuid(target.uuid)) {
+    return false;
+  }
   if (target.isPlayer() && world.difficulty == Difficulty::Peaceful)
     return false;
   return target.canBeSeenAsEnemy();
@@ -1924,7 +1938,12 @@ bool LivingEntity::hurt(World &world, DamageKind kind, float amount) {
 
 bool LivingEntity::hurtServer(World &world, const DamageSource &source,
                               float damage) {
-  lastWorld_ = &world;
+  if (lastWorld_ != nullptr && lastWorld_ != &world)
+    return false;
+  if (lastWorld_ == nullptr && id > 0 && !world.hasEntityUuid(uuid))
+    return false;
+  if (lastWorld_ == nullptr)
+    lastWorld_ = &world;
   if (isDeadOrDying())
     return false;
   if (source.isFire && hasEffect(MobEffectId::FireResistance))

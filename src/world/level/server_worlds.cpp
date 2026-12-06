@@ -167,16 +167,16 @@ void ServerWorldSet::bindNightSkippedObservers() {
 
 void ServerWorldSet::handleNightSkipped(World &world) {
   const DimensionTypeSpec &dim = world.dimension();
-  if (!dim.hasSkyLight || dim.hasFixedTime ||
-      dim.defaultClock != "minecraft:overworld") {
+  if (!dim.hasSkyLight || dim.hasFixedTime || dim.defaultClock.empty()) {
     return;
   }
   if (metadata_.gameRules.advanceTime && world.rules.advanceTime) {
-    if (metadata_.worldClocks.skipToWakeUpFromSleep(
-            BuiltinWorldClock::Overworld)) {
+    if (metadata_.worldClocks.skipToWakeUpFromSleep(dim.defaultClock)) {
       syncSkyDarken();
-      if (worldClockChangedHandler_)
+      if (worldClockChangedHandler_ &&
+          dim.defaultClock == "minecraft:overworld") {
         worldClockChangedHandler_(BuiltinWorldClock::Overworld);
+      }
     }
   }
   if (world.rules.advanceWeather &&
@@ -239,6 +239,9 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   for (const DimensionStem &stem : set.metadata_.dimensions) {
     if (!filterSet.empty() && !filterSet.contains(stem.id))
       continue;
+    if (!stem.type.hasFixedTime && !stem.type.defaultClock.empty()) {
+      set.metadata_.worldClocks.ensureClock(stem.type.defaultClock);
+    }
     auto level = std::make_unique<DimensionLevel>();
     level->stem = stem;
     level->regionDirectory = layout.regionDir(stem.id);
@@ -428,20 +431,24 @@ void ServerWorldSet::enableLighting(LightWorkerOptions options) {
 }
 
 void ServerWorldSet::syncSkyDarken() {
-  const std::int64_t overworldTicks =
-      metadata_.worldClocks.state(BuiltinWorldClock::Overworld).totalTicks;
-  const float overworldBase = overworldBaseSkyLightLevelForTicks(overworldTicks);
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
     const DimensionTypeSpec &dimType = level->world->dimension();
-    const bool usesOverworldClock =
-        !dimType.hasFixedTime && dimType.defaultClock == "minecraft:overworld";
-    const float baseSkyLight =
-        usesOverworldClock ? overworldBase : dimType.defaultBaseSkyLightLevel;
-    if (usesOverworldClock) {
-      level->world->setDayTime(overworldTicks);
+    const WorldClockState *dimClock =
+        (!dimType.hasFixedTime && !dimType.defaultClock.empty())
+            ? metadata_.worldClocks.findClock(dimType.defaultClock)
+            : nullptr;
+    if (dimClock != nullptr) {
+      level->world->setDayTime(dimClock->totalTicks);
     }
+    const bool usesDayNightCycle =
+        dimClock != nullptr && dimType.hasSkyLight &&
+        dimType.defaultClock != "minecraft:the_end";
+    const float baseSkyLight =
+        usesDayNightCycle
+            ? overworldBaseSkyLightLevelForTicks(dimClock->totalTicks)
+            : dimType.defaultBaseSkyLightLevel;
     level->world->setBaseSkyLightLevel(baseSkyLight);
     level->world->updateSkyBrightness();
   }

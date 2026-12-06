@@ -308,6 +308,13 @@ struct ItemComponentData {
   std::optional<FireworksData> fireworks;
   std::optional<UseCooldownData> useCooldown;
   std::map<std::string, nbt::Tag> extraComponents;
+  /// 显式移除的组件 ID 列表（对应 26.1 `DataComponentPatch` 中的 `!minecraft:<id>`），
+  /// 按规范化 `minecraft:<id>` 升序去重存储；常见空场景下零堆分配。
+  std::vector<std::string> removedComponents;
+
+  bool isComponentRemoved(std::string_view componentId) const noexcept;
+  void markComponentRemoved(std::string_view componentId);
+  void unmarkComponentRemoved(std::string_view componentId);
 
   bool empty() const noexcept {
     return !maxStackSize && !maxDamage && damage == 0 && !unbreakable &&
@@ -319,7 +326,7 @@ struct ItemComponentData {
            chargedProjectiles.empty() && !mapId && writableBookPages.empty() &&
            !writtenBookContent && !instrumentId && !lodestoneTracker &&
            !fireworkExplosion && !fireworks && !useCooldown &&
-           extraComponents.empty();
+           extraComponents.empty() && removedComponents.empty();
   }
   bool operator==(const ItemComponentData &other) const;
 };
@@ -439,6 +446,25 @@ std::vector<ItemStack> blockDropsForTool(const BlockState &state,
 int itemFuelBurnTime(const ItemStack &stack);
 bool isFuelItem(const ItemStack &stack);
 
+/// 查询 26.1 DataComponent 补丁状态与运行时默认组件解析（遵循 `!minecraft:<id>` 显式移除语义，
+/// 对齐 `PatchedDataComponentMap`：已移除组件不回退物品原型默认值）。
+bool isItemComponentPersistent(std::string_view componentId) noexcept;
+bool itemPrototypeHasComponent(const Item &item, std::string_view componentId);
+bool itemIsComponentRemoved(const ItemStack &stack,
+                            std::string_view componentId) noexcept;
+bool itemHasComponent(const ItemStack &stack, std::string_view componentId);
+bool itemIsFood(const ItemStack &stack);
+int itemFoodNutrition(const ItemStack &stack);
+float itemFoodSaturation(const ItemStack &stack);
+bool itemCanAlwaysEat(const ItemStack &stack);
+bool itemIsConsumable(const ItemStack &stack);
+float itemConsumeSeconds(const ItemStack &stack);
+float itemAttackDamageBonus(const ItemStack &stack);
+float itemAttackSpeedModifier(const ItemStack &stack);
+float itemArmorValue(const ItemStack &stack);
+float itemArmorToughness(const ItemStack &stack);
+float itemKnockbackResistance(const ItemStack &stack);
+
 /// 非破坏性辅助函数：复制并修改 ItemStack::components，保证组件写时按值更新语义清晰。
 ItemStack withItemDamage(ItemStack stack, int damage);
 ItemStack withItemUnbreakable(ItemStack stack, bool unbreakable = true);
@@ -458,6 +484,8 @@ ItemStack withItemUseCooldown(
     ItemStack stack, float seconds,
     std::optional<std::string> cooldownGroup = std::nullopt);
 ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items);
+ItemStack withRemovedItemComponent(ItemStack stack,
+                                   std::string_view componentId);
 ItemStack withItemComponents(ItemStack stack, ItemComponentData data);
 
 } // namespace tuff

@@ -474,6 +474,10 @@ private:
   struct GeneratedLightRequest {
     std::uint64_t submit = 0;
     std::uint64_t compute = 0;
+    // 提交时绑定的 ProtoChunk 身份与 LightService 生命周期代次，用于在安装接管或
+    // 迟到撤销时精确匹配对应的生成实例，防止误卸载或误接管新代次区块。
+    std::weak_ptr<const BaseChunk> proto;
+    std::uint64_t lifecycleEpoch = 0;
   };
   std::shared_ptr<worldgen::GeneratedLightQueue> generatedLightQueue_;
   std::shared_ptr<worldgen::LightOpticalContext> generatedLightContext_;

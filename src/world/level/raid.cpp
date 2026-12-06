@@ -168,11 +168,10 @@ bool poiSectionHasOccupiedVillage(const PoiStorage &pois, int chunkX,
   const PoiChunkColumn *col = pois.findColumn(chunkX, chunkZ);
   if (!col)
     return false;
-  if ((col->candidateSections(kVillagePoiMask) &
-       (std::uint32_t{1} << secIdx)) == 0) {
+  if (!col->hasCandidateSection(kVillagePoiMask, secIdx)) {
     return false;
   }
-  const PoiSection *sec = col->sections[static_cast<std::size_t>(secIdx)].get();
+  const PoiSection *sec = col->sectionAt(secIdx);
   if (!sec)
     return false;
   for (const PackedPoiEntry entry : sec->entries) {
@@ -329,6 +328,24 @@ float Raid::getHealthOfLivingRaiders() const {
 void Raid::stop() noexcept {
   active_ = false;
   status_ = RaidStatus::Stopped;
+  for (auto &[wave, vec] : groupRaiderMap_) {
+    (void)wave;
+    for (const auto &wp : vec) {
+      if (auto sp = wp.lock()) {
+        if (sp->isBoundToRaid(this))
+          sp->clearCurrentRaid();
+      }
+    }
+  }
+  for (auto &[wave, wp] : groupToLeaderMap_) {
+    (void)wave;
+    if (auto sp = wp.lock()) {
+      if (sp->isBoundToRaid(this))
+        sp->clearCurrentRaid();
+    }
+  }
+  groupRaiderMap_.clear();
+  groupToLeaderMap_.clear();
 }
 
 bool Raid::hasMoreWaves() const noexcept {
@@ -543,7 +560,12 @@ void Raid::updateRaiders(World &world) {
       const double dy = static_cast<double>(center_.y - rpos.y);
       const double dz = static_cast<double>(center_.z - rpos.z);
       const double distSqr = dx * dx + dy * dy + dz * dz;
-      if (raider->isRemoved() || !raider->isAlive() ||
+      const bool wrongWorld =
+          (raider->lastWorldPtr() != nullptr &&
+           raider->lastWorldPtr() != &world) ||
+          (raider->lastWorldPtr() == nullptr && raider->id > 0 &&
+           !world.hasEntityUuid(raider->uuid));
+      if (raider->isRemoved() || !raider->isAlive() || wrongWorld ||
           distSqr >= static_cast<double>(kRaidRemovalThresholdSqr)) {
         toRemove.push_back(raider);
       } else if (raider->tickCount > 600) {
@@ -889,6 +911,16 @@ const Raid *Raids::get(int raidId) const {
   return it != raidMap_.end() ? it->second.get() : nullptr;
 }
 
+std::shared_ptr<Raid> Raids::getShared(int raidId) {
+  auto it = raidMap_.find(raidId);
+  return it != raidMap_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<const Raid> Raids::getShared(int raidId) const {
+  auto it = raidMap_.find(raidId);
+  return it != raidMap_.end() ? it->second : nullptr;
+}
+
 std::optional<int> Raids::getId(const Raid *raid) const {
   for (const auto &[id, ptr] : raidMap_) {
     if (ptr.get() == raid)
@@ -928,7 +960,7 @@ Raid &Raids::getOrCreateRaid(World &world, Pos pos, int *outId) {
   }
   const int newId = ++nextId_;
   auto inserted =
-      raidMap_.emplace(newId, std::make_unique<Raid>(pos, world.difficulty));
+      raidMap_.emplace(newId, std::make_shared<Raid>(pos, world.difficulty));
   if (outId)
     *outId = newId;
   return *inserted.first->second;
@@ -1037,6 +1069,11 @@ nbt::Tag Raids::saveNbt() const {
 }
 
 void Raids::loadNbt(const nbt::Tag &tag) {
+  for (auto &[id, ptr] : raidMap_) {
+    (void)id;
+    if (ptr)
+      ptr->stop();
+  }
   raidMap_.clear();
   nextId_ = 1;
   tick_ = 0;
@@ -1054,7 +1091,7 @@ void Raids::loadNbt(const nbt::Tag &tag) {
       if (id <= 0)
         id = ++nextId_;
       nextId_ = std::max(nextId_, id);
-      raidMap_[id] = std::make_unique<Raid>(std::move(*parsed));
+      raidMap_[id] = std::make_shared<Raid>(std::move(*parsed));
     }
   }
 }

@@ -3,17 +3,25 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/mob/livestock.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/saved_data.hpp"
+#include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
 #include "tuff/world/levelgen/chunk_status.hpp"
 #include "tuff/world/levelgen/density_function.hpp"
+#include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/proto_chunk.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
@@ -812,6 +820,840 @@ void testWorldGenRegionBeAndBlender() {
           "FlatDensityFunction with Blender must match DensityNode bit-for-bit");
 }
 
+void testBlenderWiredIntoNoiseChunkGenerator() {
+  WorldgenRegistries reg;
+  NoiseGeneratorSettings settings;
+  settings.id = "custom:blender_test";
+  settings.minY = -64;
+  settings.height = 128;
+  settings.sizeHorizontal = 1;
+  settings.sizeVertical = 2;
+  settings.seaLevel = -100;
+  settings.defaultBlockName = "minecraft:stone";
+  settings.defaultFluidName = "minecraft:air";
+  settings.defaultBlockState = Blocks::STONE.defaultState();
+  settings.defaultFluidState = Blocks::AIR.defaultState();
+  settings.aquifersEnabled = false;
+  settings.oreVeinsEnabled = false;
+  settings.disableMobGeneration = true;
+  settings.noiseRouter.barrierNoise = density_functions::constant(0.0);
+  settings.noiseRouter.fluidLevelFloodednessNoise =
+      density_functions::constant(0.0);
+  settings.noiseRouter.fluidLevelSpreadNoise = density_functions::constant(0.0);
+  settings.noiseRouter.lavaNoise = density_functions::constant(0.0);
+  // Temperature uses blendAlpha(): 1.0 when unblended -> desert, <0.5 near border -> snowy_plains
+  settings.noiseRouter.temperature = density_functions::blendAlpha();
+  settings.noiseRouter.vegetation = density_functions::constant(0.0);
+  settings.noiseRouter.continents = density_functions::constant(0.0);
+  settings.noiseRouter.erosion = density_functions::constant(0.0);
+  settings.noiseRouter.depth = density_functions::constant(0.0);
+  settings.noiseRouter.ridges = density_functions::constant(0.0);
+  settings.noiseRouter.preliminarySurfaceLevel =
+      density_functions::constant(0.0);
+  // finalDensity blends constant -1.0 (air) with neighbor positive density -> solid stone near seam
+  settings.noiseRouter.finalDensity =
+      density_functions::blendDensity(density_functions::constant(-1.0));
+  settings.noiseRouter.veinToggle = density_functions::constant(0.0);
+  settings.noiseRouter.veinRidged = density_functions::constant(0.0);
+  settings.noiseRouter.veinGap = density_functions::constant(0.0);
+
+  auto paramZero = ClimateParameter::point(0.0f);
+  std::vector<std::pair<ClimateParameterPoint, std::string>> biomeEntries = {
+      {ClimateParameterPoint::make(ClimateParameter::span(-1.0f, 0.5f),
+                                   paramZero, paramZero, paramZero, paramZero,
+                                   paramZero, 0.0f),
+       "minecraft:snowy_plains"},
+      {ClimateParameterPoint::make(ClimateParameter::span(0.51f, 1.5f),
+                                   paramZero, paramZero, paramZero, paramZero,
+                                   paramZero, 0.0f),
+       "minecraft:desert"},
+  };
+  auto biomeSource = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createFromList(std::move(biomeEntries)));
+  NoiseBasedChunkGenerator gen(reg, settings, biomeSource, -64, 128);
+
+  const ChunkStep &biomeStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Biomes);
+  const ChunkStep &noiseStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Noise);
+
+  // Build 3x3 region centered at (0, 0) where neighbor (-1, 0) carries BlendingData
+  auto runCase = [&](bool withOldNeighbor, int &outSolidCount,
+                     std::string &outBorderBiome) {
+    std::vector<std::unique_ptr<ProtoChunk>> chunks;
+    std::vector<BaseChunk *> grid(9, nullptr);
+    ProtoChunk *centerPtr = nullptr;
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        auto c = std::make_unique<ProtoChunk>(ChunkTicketPos{dx, dz}, -64, 128,
+                                              "minecraft:plains");
+        c->setPersistedStatus(ChunkStatusId::StructureReferences);
+        if (withOldNeighbor && dx == -1 && dz == 0) {
+          auto bdata = std::make_shared<BlendingData>(-4, 8);
+          // Populate outside eastern border (localCellX = 4) of chunk (-1, 0),
+          // which touches chunk (0, 0) at x = 0 (world cellX = 0)!
+          for (int qz = 0; qz <= 4; ++qz) {
+            bdata->setColumnHeight(4, qz, 16.0);
+            std::vector<double> col(16, 10.0); // 10.0 * 0.1 = +1.0 solid density
+            bdata->setColumnDensities(4, qz, col);
+          }
+          c->setBlendingDataRaw(std::move(bdata));
+        }
+        grid[static_cast<std::size_t>((dz + 1) * 3 + (dx + 1))] = c.get();
+        if (dx == 0 && dz == 0)
+          centerPtr = c.get();
+        chunks.push_back(std::move(c));
+      }
+    }
+    WorldGenRegion biomeRegion(biomeStep, *centerPtr, grid, 1, 12345LL);
+    gen.createBiomes(biomeRegion, *centerPtr, 12345LL);
+    centerPtr->setPersistedStatus(ChunkStatusId::Biomes);
+
+    WorldGenRegion noiseRegion(noiseStep, *centerPtr, grid, 1, 12345LL);
+    gen.fillFromNoise(noiseRegion, *centerPtr, 12345LL);
+
+    outBorderBiome = std::string(centerPtr->getNoiseBiome(0, 0, 0));
+    outSolidCount = 0;
+    for (int y = -56; y < 48; ++y) {
+      if (centerPtr->getBlockState(0, y, 0) == Blocks::STONE.defaultState())
+        ++outSolidCount;
+    }
+  };
+
+  int unblendedSolid = 0;
+  std::string unblendedBiome;
+  runCase(false, unblendedSolid, unblendedBiome);
+  require(unblendedSolid == 0,
+          "unblended chunk must remain all-air on negative constant density");
+  require(unblendedBiome == "minecraft:desert",
+          "unblended chunk must see blendAlpha()==1.0 -> desert");
+
+  int blendedSolid = 0;
+  std::string blendedBiome;
+  runCase(true, blendedSolid, blendedBiome);
+  require(blendedSolid > 0,
+          "chunk adjacent to BlendingData neighbor must blend positive stone density");
+  require(blendedBiome == "minecraft:snowy_plains",
+          "chunk adjacent to BlendingData neighbor must blend blendAlpha()<0.5 -> snowy_plains");
+}
+
+void testWaypointNoStaticLeakAndCleanup() {
+  Dispatcher d;
+  registerVanillaCommands(d);
+
+  const std::array<std::int32_t, 4> sharedUuid{11, 22, 33, 44};
+  Context::WaypointIcon lastObserved;
+
+  {
+    World world1;
+    world1.loadChunk(0, 0);
+    auto alice =
+        std::make_shared<ServerPlayer>(world1, Vec3{0.5, 64.0, 0.5}, "Alice");
+    alice->uuid = sharedUuid;
+    world1.addEntity(alice);
+
+    // Run without external ctx.waypointIcons: must store on entity + ctx.ownedWaypointIcons,
+    // never in a process-static global map!
+    Context ctx1;
+    ctx1.world = &world1;
+    ctx1.waypointChanged = [&](Entity &, const Context::WaypointIcon &ic) {
+      lastObserved = ic;
+    };
+    Source src1 = makeAdminSource(world1, alice.get());
+
+    require(d.run("waypoint modify Alice color hex 112233", src1, ctx1) == 0,
+            "waypoint color modify without external map should succeed");
+    require(lastObserved.color == std::optional<std::uint32_t>(0x112233u),
+            "waypoint color callback mismatch");
+    require(ctx1.ownedWaypointIcons &&
+                ctx1.ownedWaypointIcons->size() == 1 &&
+                ctx1.ownedWaypointIcons->at(sharedUuid).color ==
+                    std::optional<std::uint32_t>(0x112233u),
+            "ownedWaypointIcons must record Alice");
+
+    // A separate Context on the same live entity must preserve color from entity NBT
+    Context ctx2;
+    ctx2.world = &world1;
+    ctx2.waypointChanged = [&](Entity &, const Context::WaypointIcon &ic) {
+      lastObserved = ic;
+    };
+    require(d.run("waypoint modify Alice style set minecraft:bowtie", src1,
+                  ctx2) == 0,
+            "waypoint style modify on second Context should succeed");
+    require(lastObserved.color == std::optional<std::uint32_t>(0x112233u) &&
+                lastObserved.style == "minecraft:bowtie",
+            "entity-backed waypoint icon must preserve color across Contexts");
+
+    // Removing the entity must prune ctx1.ownedWaypointIcons on next command
+    alice->discard();
+    world1.entities.clear();
+    require(d.run("waypoint list", src1, ctx1) == 0,
+            "waypoint list on empty world should return 0");
+    require(ctx1.ownedWaypointIcons && ctx1.ownedWaypointIcons->empty(),
+            "ownedWaypointIcons must prune destroyed entities");
+  }
+
+  // Fresh world & fresh entity with the exact same UUID must NOT inherit stale static state!
+  {
+    World world2;
+    world2.loadChunk(0, 0);
+    auto freshAlice =
+        std::make_shared<ServerPlayer>(world2, Vec3{0.5, 64.0, 0.5}, "Alice");
+    freshAlice->uuid = sharedUuid;
+    world2.addEntity(freshAlice);
+
+    Context ctxFresh;
+    ctxFresh.world = &world2;
+    ctxFresh.waypointChanged = [&](Entity &, const Context::WaypointIcon &ic) {
+      lastObserved = ic;
+    };
+    Source src2 = makeAdminSource(world2, freshAlice.get());
+    require(d.run("waypoint modify Alice style set minecraft:default", src2,
+                  ctxFresh) == 0,
+            "waypoint modify in fresh world should succeed");
+    require(!lastObserved.color.has_value() &&
+                lastObserved.style == "minecraft:default",
+            "fresh world entity must NOT inherit leaked static waypoint color/style");
+  }
+}
+
+void testCustomWorldClocksIterationAndSync() {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "tuff_batch6_custom_clocks_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpDir, ec);
+  std::filesystem::create_directories(tmpDir);
+
+  // 1. Load, tick, save, and reload custom clocks while preserving unknown fields
+  const auto clocksPath = tmpDir / "data" / "minecraft" / "world_clocks.dat";
+  {
+    nbt::RootTag root;
+    root.value = nbt::Tag::makeCompound();
+    root.value.put("DataVersion", nbt::Tag::makeInt(4786));
+    nbt::Tag data = nbt::Tag::makeCompound();
+    nbt::Tag ow = nbt::Tag::makeCompound();
+    ow.put("total_ticks", nbt::Tag::makeLong(100));
+    nbt::Tag lunar = nbt::Tag::makeCompound();
+    lunar.put("total_ticks", nbt::Tag::makeLong(1000));
+    lunar.put("rate", nbt::Tag::makeFloat(2.0f));
+    lunar.put("custom_meta", nbt::Tag::makeByte(1));
+    data.put("minecraft:overworld", std::move(ow));
+    data.put("custom:lunar", std::move(lunar));
+    root.value.put("data", std::move(data));
+    saved_data::writeGzipNbtAtomic(clocksPath, root);
+  }
+
+  WorldClocks clocks = WorldClocks::load(clocksPath);
+  const WorldClockState *lunarState = clocks.findClock("custom:lunar");
+  require(lunarState != nullptr && lunarState->totalTicks == 1000 &&
+              lunarState->rate == 2.0f && !lunarState->paused,
+          "custom:lunar must load from world_clocks.dat");
+  require(!clocks.dirty(), "freshly loaded clocks must be clean");
+
+  // Tick 3 times -> overworld 100->103, custom:lunar 1000->1006
+  for (int i = 0; i < 3; ++i)
+    clocks.tick(true, true);
+  require(clocks.state(BuiltinWorldClock::Overworld).totalTicks == 103,
+          "overworld clock must advance by 3");
+  require(clocks.findClock("custom:lunar")->totalTicks == 1006,
+          "custom:lunar must advance by 6 (rate 2.0)");
+
+  // Add another custom clock dynamically and persist both
+  require(clocks.setClock("custom:solar", WorldClockState{6000, 0.0f, 1.5f, false}),
+          "setClock for custom:solar must mark dirty");
+  require(clocks.saveIfDirty(clocksPath), "saveIfDirty must write custom clocks");
+
+  WorldClocks reloaded = WorldClocks::load(clocksPath);
+  require(reloaded.findClock("custom:lunar") != nullptr &&
+              reloaded.findClock("custom:lunar")->totalTicks == 1006 &&
+              reloaded.findClock("custom:lunar")->rate == 2.0f,
+          "custom:lunar must round-trip across save/load");
+  require(reloaded.findClock("custom:solar") != nullptr &&
+              reloaded.findClock("custom:solar")->totalTicks == 6000 &&
+              reloaded.findClock("custom:solar")->rate == 1.5f,
+          "custom:solar must round-trip across save/load");
+
+  // Verify unknown custom_meta field inside custom:lunar was preserved
+  const auto savedDoc = saved_data::readGzipNbt(clocksPath);
+  require(savedDoc.has_value(), "saved world_clocks.dat must exist");
+  const nbt::Tag *savedLunar =
+      savedDoc->value.get("data") ? savedDoc->value.get("data")->get("custom:lunar")
+                                  : nullptr;
+  require(savedLunar != nullptr && savedLunar->get("custom_meta") != nullptr &&
+              savedLunar->get("custom_meta")->asNumber() == 1,
+          "unknown subfield on custom clock must be preserved");
+
+  // 2. ServerWorldSet syncs a custom dimension's dayTime from its custom default_clock
+  const auto worldDir = tmpDir / "world_custom_clock_dim";
+  require(ensureWorldDirectory(worldDir, 26100), "ensureWorldDirectory failed");
+  {
+    nbt::Tag customDimType = nbt::Tag::makeCompound();
+    customDimType.put("has_fixed_time", nbt::Tag::makeByte(0));
+    customDimType.put("has_skylight", nbt::Tag::makeByte(1));
+    customDimType.put("has_ceiling", nbt::Tag::makeByte(0));
+    customDimType.put("has_ender_dragon_fight", nbt::Tag::makeByte(0));
+    customDimType.put("coordinate_scale", nbt::Tag::makeDouble(1.0));
+    customDimType.put("min_y", nbt::Tag::makeInt(0));
+    customDimType.put("height", nbt::Tag::makeInt(128));
+    customDimType.put("logical_height", nbt::Tag::makeInt(128));
+    customDimType.put("infiniburn",
+                      nbt::Tag::makeString("#minecraft:infiniburn_overworld"));
+    customDimType.put("ambient_light", nbt::Tag::makeFloat(0.0f));
+    customDimType.put("default_clock", nbt::Tag::makeString("custom:lunar"));
+
+    nbt::Tag dims = nbt::Tag::makeCompound();
+    nbt::Tag owEntry = nbt::Tag::makeCompound();
+    owEntry.put("type", nbt::Tag::makeString("minecraft:overworld"));
+    dims.put("minecraft:overworld", std::move(owEntry));
+    nbt::Tag customEntry = nbt::Tag::makeCompound();
+    customEntry.put("type", std::move(customDimType));
+    dims.put("custom:moon", std::move(customEntry));
+
+    nbt::Tag wgsData = nbt::Tag::makeCompound();
+    wgsData.put("seed", nbt::Tag::makeLong(26100));
+    wgsData.put("dimensions", std::move(dims));
+    nbt::Tag wgsRoot = nbt::Tag::makeCompound();
+    wgsRoot.put("DataVersion", nbt::Tag::makeInt(4786));
+    wgsRoot.put("data", std::move(wgsData));
+    saved_data::writeGzipNbtAtomic(
+        worldDir / "data" / "minecraft" / "world_gen_settings.dat",
+        nbt::RootTag{"", std::move(wgsRoot)});
+  }
+  {
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet sws = ServerWorldSet::open(worldDir, opts);
+    auto *moon = sws.find("custom:moon");
+    require(moon != nullptr && moon->world != nullptr,
+            "custom:moon dimension must load");
+    sws.metadata().worldClocks.setClock(
+        "custom:lunar", WorldClockState{18000, 0.0f, 3.0f, false});
+    sws.tick(true, false);
+    require(moon->world->dayTime() == 18003,
+            "custom:moon dayTime must sync from custom:lunar clock (18000+3)");
+    require(moon->world->skyDarken >= 10,
+            "custom:moon skyDarken at 18003 must reflect night");
+  }
+
+  std::filesystem::remove_all(tmpDir, ec);
+}
+
+void testLootEntityComponentPredicatesGeneric() {
+  LootTableRegistry reg;
+  std::string err;
+  require(
+      reg.loadSingleJson(
+          "test:cold_chicken_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{"minecraft:chicken/variant":"minecraft:cold"}
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:feather"}]
+            }]
+          })",
+          err),
+      err);
+  require(
+      reg.loadSingleJson(
+          "test:temperate_chicken_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{"minecraft:chicken/variant":"minecraft:temperate"}
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:egg"}]
+            }]
+          })",
+          err),
+      err);
+  require(
+      reg.loadSingleJson(
+          "test:custom_entity_component_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{
+                    "minecraft:custom_name":"Lucky",
+                    "example:rank":"gold"
+                  }
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:gold_nugget"}]
+            }]
+          })",
+          err),
+      err);
+
+  World world;
+  world.loadChunk(0, 0);
+  auto chicken = std::make_shared<Chicken>();
+  chicken->setPos(0.5, 64.0, 0.5);
+  world.addEntity(chicken);
+  auto pig = std::make_shared<Pig>();
+  pig->setPos(2.5, 64.0, 0.5);
+  world.addEntity(pig);
+
+  const LootTable *coldTbl = reg.find("test:cold_chicken_table");
+  const LootTable *tempTbl = reg.find("test:temperate_chicken_table");
+  const LootTable *customTbl = reg.find("test:custom_entity_component_table");
+  require(coldTbl && tempTbl && customTbl, "loot test tables missing");
+
+  LootParams params;
+  params.world = &world;
+  params.origin = chicken->position;
+  params.thisEntity = chicken.get();
+
+  // Default chicken matches temperate, not cold
+  require(tempTbl->getRandomItems(params, 7).size() == 1,
+          "default chicken must match minecraft:temperate");
+  require(coldTbl->getRandomItems(params, 7).empty(),
+          "default chicken must not match minecraft:cold");
+
+  // Pig must not match chicken/variant
+  params.thisEntity = pig.get();
+  require(tempTbl->getRandomItems(params, 7).empty(),
+          "pig must not match minecraft:chicken/variant");
+
+  // Chicken with extraNbt variant = minecraft:cold matches cold, not temperate
+  params.thisEntity = chicken.get();
+  chicken->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  chicken->extraNbt->put("variant", nbt::Tag::makeString("minecraft:cold"));
+  require(coldTbl->getRandomItems(params, 7).size() == 1,
+          "cold chicken via extraNbt must match minecraft:cold");
+  require(tempTbl->getRandomItems(params, 7).empty(),
+          "cold chicken must not match minecraft:temperate");
+
+  // Generic custom_name + extraNbt.components entry
+  chicken->setCustomName(std::string("Lucky"));
+  nbt::Tag comps = nbt::Tag::makeCompound();
+  comps.put("example:rank", nbt::Tag::makeString("gold"));
+  chicken->extraNbt->put("components", std::move(comps));
+  require(customTbl->getRandomItems(params, 7).size() == 1,
+          "generic entity custom_name + extraNbt.components predicate must match");
+}
+
+void testWave2BlenderEndToEndAndProtoSkyLight() {
+  // 1. ProtoChunk blending_data + explicit-zero SkyLight NBT round-trip.
+  auto oldChunk = std::make_shared<ProtoChunk>(ChunkTicketPos{-1, 0}, -64, 128,
+                                               "minecraft:desert");
+  oldChunk->setPersistedStatus(ChunkStatusId::Full);
+  const BlockState stone = Blocks::STONE.defaultState();
+  for (int x = 0; x < 16; ++x) {
+    for (int z = 0; z < 16; ++z) {
+      for (int y = -64; y <= 40; ++y) {
+        oldChunk->setBlockState(x, y, z, stone);
+      }
+    }
+  }
+  for (int si = 0; si < oldChunk->sectionCount(); ++si) {
+    auto &sec = oldChunk->section(si);
+    sec.skyLight.emplace().fill(0);
+  }
+  auto packedBlend = std::make_shared<BlendingData>(-4, 4);
+  packedBlend->hasCalculatedData = false;
+  oldChunk->setBlendingDataRaw(packedBlend);
+
+  const nbt::RootTag encoded = encodeProtoChunkToNbt(*oldChunk, 42);
+  require(encoded.value.get("blending_data") != nullptr &&
+              encoded.value.get("blending_data")->isCompound(),
+          "encodeProtoChunkToNbt must serialize blending_data compound");
+  const nbt::Tag *sectionsTag = encoded.value.get("sections");
+  require(sectionsTag != nullptr && sectionsTag->isList() &&
+              !sectionsTag->asList().empty(),
+          "encoded ProtoChunk must have sections list");
+  bool sawZeroSkyLight = false;
+  for (const auto &secTag : sectionsTag->asList()) {
+    if (const nbt::Tag *sky = secTag.get("SkyLight");
+        sky && sky->isByteArray() && sky->asBytes().size() == 2048) {
+      sawZeroSkyLight = true;
+      break;
+    }
+  }
+  require(sawZeroSkyLight,
+          "encodeProtoChunkToNbt must preserve explicit all-zero SkyLight");
+
+  const std::vector<std::uint8_t> rawBytes = nbt::writeRoot(encoded);
+  std::string decodeErr;
+  auto decodedOpt = decodeProtoChunkNbt(rawBytes, -64, 128, decodeErr);
+  require(decodedOpt.has_value(),
+          "decodeProtoChunkNbt failed: " + decodeErr);
+  auto decodedNeighbor = std::make_shared<ProtoChunk>(std::move(*decodedOpt));
+  require(decodedNeighbor->blendingDataRaw() != nullptr,
+          "decoded ProtoChunk must preserve blending_data payload");
+  require(decodedNeighbor->section(0).skyLight.has_value() &&
+              (*decodedNeighbor->section(0).skyLight)[0] == 0,
+          "decoded ProtoChunk must preserve explicit zero SkyLight layer");
+
+  // 2. End-to-end NoiseBasedChunkGenerator createBiomes + fillFromNoise
+  //    adjacent to decoded blending_data neighbor on FixedBiomeSource AND
+  //    MultiNoiseBiomeSource.
+  WorldgenRegistries reg;
+  NoiseGeneratorSettings settings;
+  settings.minY = -64;
+  settings.height = 128;
+  settings.sizeHorizontal = 1;
+  settings.sizeVertical = 2;
+  settings.seaLevel = -100;
+  settings.defaultBlockName = "minecraft:stone";
+  settings.defaultFluidName = "minecraft:air";
+  settings.defaultBlockState = Blocks::STONE.defaultState();
+  settings.defaultFluidState = Blocks::AIR.defaultState();
+  settings.aquifersEnabled = false;
+  settings.oreVeinsEnabled = false;
+  settings.disableMobGeneration = true;
+  settings.noiseRouter.barrierNoise = density_functions::constant(0.0);
+  settings.noiseRouter.fluidLevelFloodednessNoise =
+      density_functions::constant(0.0);
+  settings.noiseRouter.fluidLevelSpreadNoise = density_functions::constant(0.0);
+  settings.noiseRouter.lavaNoise = density_functions::constant(0.0);
+  settings.noiseRouter.temperature = density_functions::constant(0.0);
+  settings.noiseRouter.vegetation = density_functions::constant(0.0);
+  settings.noiseRouter.continents = density_functions::constant(0.0);
+  settings.noiseRouter.erosion = density_functions::constant(0.0);
+  settings.noiseRouter.depth = density_functions::constant(0.0);
+  settings.noiseRouter.ridges = density_functions::constant(0.0);
+  settings.noiseRouter.preliminarySurfaceLevel =
+      density_functions::constant(0.0);
+  settings.noiseRouter.finalDensity =
+      density_functions::blendDensity(density_functions::constant(-1.0));
+  settings.noiseRouter.veinToggle = density_functions::constant(0.0);
+  settings.noiseRouter.veinRidged = density_functions::constant(0.0);
+  settings.noiseRouter.veinGap = density_functions::constant(0.0);
+
+  const ChunkStep &biomeStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Biomes);
+  const ChunkStep &noiseStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Noise);
+
+  auto runBiomeAndNoise = [&](std::shared_ptr<const BiomeSource> src,
+                              bool &outBlendedDesert, int &outSolidCount) {
+    NoiseBasedChunkGenerator gen(reg, settings, std::move(src), -64, 128);
+    std::vector<std::unique_ptr<ProtoChunk>> owned;
+    std::vector<BaseChunk *> grid(9, nullptr);
+    ProtoChunk *centerPtr = nullptr;
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        if (dx == -1 && dz == 0) {
+          grid[static_cast<std::size_t>((dz + 1) * 3 + (dx + 1))] =
+              decodedNeighbor.get();
+          continue;
+        }
+        auto c = std::make_unique<ProtoChunk>(ChunkTicketPos{dx, dz}, -64, 128,
+                                              "minecraft:plains");
+        c->setPersistedStatus(ChunkStatusId::StructureReferences);
+        grid[static_cast<std::size_t>((dz + 1) * 3 + (dx + 1))] = c.get();
+        if (dx == 0 && dz == 0)
+          centerPtr = c.get();
+        owned.push_back(std::move(c));
+      }
+    }
+    WorldGenRegion biomeRegion(biomeStep, *centerPtr, grid, 1, 12345LL);
+    gen.createBiomes(biomeRegion, *centerPtr, 12345LL);
+    centerPtr->setPersistedStatus(ChunkStatusId::Biomes);
+
+    WorldGenRegion noiseRegion(noiseStep, *centerPtr, grid, 1, 12345LL);
+    gen.fillFromNoise(noiseRegion, *centerPtr, 12345LL);
+
+    outBlendedDesert = false;
+    for (int qy = -16; qy < 16; ++qy) {
+      for (int qz = 0; qz < 4; ++qz) {
+        if (centerPtr->getNoiseBiome(0, qy, qz) == "minecraft:desert") {
+          outBlendedDesert = true;
+          break;
+        }
+      }
+      if (outBlendedDesert)
+        break;
+    }
+    outSolidCount = 0;
+    for (int y = -56; y < 32; ++y) {
+      if (centerPtr->getBlockState(0, y, 0) == Blocks::STONE.defaultState())
+        ++outSolidCount;
+    }
+  };
+
+  {
+    bool blendedDesert = false;
+    int solidCount = 0;
+    runBiomeAndNoise(std::make_shared<FixedBiomeSource>("minecraft:plains"),
+                     blendedDesert, solidCount);
+    require(blendedDesert,
+            "Blender::blendBiome must blend decoded neighbor desert biome into FixedBiomeSource chunk");
+    require(solidCount > 0,
+            "decoded blending_data neighbor must lazily calculate densities and blend solid terrain");
+  }
+
+  {
+    ClimateParameter full = ClimateParameter::span(-2.0f, 2.0f);
+    std::vector<std::pair<ClimateParameterPoint, std::string>> entries{
+        {ClimateParameterPoint::make(full, full, full, full, full, full, 0.0f),
+         "minecraft:plains"},
+    };
+    auto multiSource = std::make_shared<MultiNoiseBiomeSource>(
+        MultiNoiseBiomeSource::createFromList(std::move(entries)));
+    bool blendedDesert = false;
+    int solidCount = 0;
+    runBiomeAndNoise(multiSource, blendedDesert, solidCount);
+    require(blendedDesert,
+            "Blender::blendBiome must blend decoded neighbor desert biome into MultiNoiseBiomeSource chunk");
+    require(solidCount > 0,
+            "decoded blending_data neighbor must blend solid terrain on MultiNoiseBiomeSource");
+  }
+}
+
+void testWave2CustomClocksCommandAndSleepMarker() {
+  Dispatcher d;
+  registerVanillaCommands(d);
+
+  WorldClocks clocks;
+  clocks.ensureClock("custom:lunar", WorldClockState{1000, 0.0f, 1.0f, false});
+
+  std::vector<std::string> changedById;
+  Context ctx;
+  ctx.worldClocks = &clocks;
+  ctx.worldClockChangedById = [&](std::string_view id) {
+    changedById.emplace_back(id);
+  };
+
+  DimensionTypeSpec lunarDim = overworldDimensionType();
+  lunarDim.id = "custom:moon";
+  lunarDim.defaultClock = "custom:lunar";
+  World lunarWorld(lunarDim);
+  Source src = makeAdminSource(lunarWorld);
+
+  // Explicit `/time of custom:lunar ...`
+  require(d.run("time of custom:lunar set 1200", src, ctx) == 1200,
+          "/time of custom:lunar set must succeed");
+  require(d.run("time of custom:lunar add 300", src, ctx) == 1500,
+          "/time of custom:lunar add must succeed");
+  require(d.run("time of custom:lunar query time", src, ctx) == 1500,
+          "/time of custom:lunar query time must return 1500");
+  require(d.run("time of custom:lunar rate 2.5", src, ctx) == 1,
+          "/time of custom:lunar rate must succeed");
+  require(d.run("time of custom:lunar pause", src, ctx) == 1,
+          "/time of custom:lunar pause must succeed");
+  require(d.run("time of custom:lunar resume", src, ctx) == 1,
+          "/time of custom:lunar resume must succeed");
+  require(changedById.size() == 5 && changedById.front() == "custom:lunar",
+          "worldClockChangedById must fire for custom:lunar mutations");
+
+  // Unknown clock rejected with -1
+  require(d.run("time of custom:missing set 10", src, ctx) == -1,
+          "unknown custom clock must be rejected with -1");
+
+  // Default clock resolved from executing dimension (`custom:lunar`)
+  require(d.run("time query time", src, ctx) == 1500,
+          "/time without `of` must resolve executing dimension defaultClock");
+
+  // Dimension without defaultClock fails with commands.time.no_default_clock
+  World netherWorld(netherDimensionType());
+  Source netherSrc = makeAdminSource(netherWorld);
+  require(d.run("time query time", netherSrc, ctx) == 0,
+          "/time in dimension without defaultClock must fail");
+  bool sawNoDefaultClock = false;
+  for (const auto &m : netherSrc.messages) {
+    if (m.failure && m.key == "commands.time.no_default_clock")
+      sawNoDefaultClock = true;
+  }
+  require(sawNoDefaultClock,
+          "/time in dimension without defaultClock must report commands.time.no_default_clock");
+
+  // Sleep wake-up marker check (26.1 ServerLevel.java:360 / ServerClockManager.java:88)
+  require(!clocks.skipToWakeUpFromSleep("custom:lunar"),
+          "clock without wake_up_from_sleep marker must remain unchanged on sleep");
+  require(clocks.findClock("custom:lunar")->totalTicks == 1500,
+          "custom:lunar ticks must remain 1500 without wake-up marker");
+  require(!clocks.skipToWakeUpFromSleep("minecraft:the_end"),
+          "minecraft:the_end has no wake-up marker and must remain unchanged");
+
+  clocks.registerWakeUpMarker("custom:lunar", ClockTimeMarkerSpec{0, 12000});
+  require(clocks.skipToWakeUpFromSleep("custom:lunar"),
+          "clock with registered wake-up marker must advance on sleep");
+  require(clocks.findClock("custom:lunar")->totalTicks == 12000,
+          "custom:lunar with period 12000 must jump from 1500 to 12000");
+
+  clocks.setClock(BuiltinWorldClock::Overworld,
+                  WorldClockState{13000, 0.5f, 1.0f, false});
+  require(clocks.skipToWakeUpFromSleep(BuiltinWorldClock::Overworld),
+          "Overworld default wake-up marker must advance on sleep");
+  require(clocks.state(BuiltinWorldClock::Overworld).totalTicks == 24000 &&
+              clocks.state(BuiltinWorldClock::Overworld).partialTick == 0.0f,
+          "Overworld must advance 13000 -> 24000 with partialTick cleared");
+}
+
+void testWave2LootEntityComponentTypedPredicates() {
+  LootTableRegistry reg;
+  std::string err;
+  require(
+      reg.loadSingleJson(
+          "test:brown_rabbit_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{"minecraft:rabbit/variant":"brown"}
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:rabbit_foot"}]
+            }]
+          })",
+          err),
+      err);
+  require(
+      reg.loadSingleJson(
+          "test:json_custom_name_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{
+                    "minecraft:custom_name":{"text":"Lucky","color":"gold"}
+                  }
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]
+            }]
+          })",
+          err),
+      err);
+  require(
+      reg.loadSingleJson(
+          "test:typed_float_and_bool_table",
+          R"({
+            "pools":[{
+              "rolls":1,
+              "conditions":[{
+                "condition":"minecraft:entity_properties",
+                "entity":"this",
+                "predicate":{
+                  "components":{
+                    "example:flag":true,
+                    "example:score":1.5
+                  }
+                }
+              }],
+              "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]
+            }]
+          })",
+          err),
+      err);
+
+  World world;
+  world.loadChunk(0, 0);
+  auto rabbit = std::make_shared<Rabbit>();
+  rabbit->setPos(0.5, 64.0, 0.5);
+  rabbit->setRabbitVariant(Rabbit::kVariantBrown);
+  world.addEntity(rabbit);
+
+  const LootTable *brownTbl = reg.find("test:brown_rabbit_table");
+  const LootTable *nameTbl = reg.find("test:json_custom_name_table");
+  const LootTable *typedTbl = reg.find("test:typed_float_and_bool_table");
+  require(brownTbl && nameTbl && typedTbl, "wave2 loot test tables missing");
+
+  LootParams params;
+  params.world = &world;
+  params.origin = rabbit->position;
+  params.thisEntity = rabbit.get();
+
+  require(brownTbl->getRandomItems(params, 11).size() == 1,
+          "brown Rabbit (RabbitType=0) must match minecraft:rabbit/variant == \"brown\"");
+  rabbit->setRabbitVariant(Rabbit::kVariantWhite);
+  require(brownTbl->getRandomItems(params, 11).empty(),
+          "white Rabbit (RabbitType=1) must not match \"brown\"");
+
+  // JSON object custom_name predicate
+  require(nameTbl->getRandomItems(params, 11).empty(),
+          "unnamed rabbit must not match JSON object custom_name");
+  rabbit->setCustomName(std::string("Lucky"));
+  require(nameTbl->getRandomItems(params, 11).size() == 1,
+          "rabbit named Lucky must match JSON object custom_name {\"text\":\"Lucky\"}");
+
+  // Typed bool + non-integer float must preserve precision and type
+  rabbit->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  nbt::Tag comps = nbt::Tag::makeCompound();
+  comps.put("example:flag", nbt::Tag::makeString("true"));
+  comps.put("example:score", nbt::Tag::makeDouble(1.0));
+  rabbit->extraNbt->put("components", std::move(comps));
+  require(typedTbl->getRandomItems(params, 11).empty(),
+          "string \"true\" and score 1.0 must NOT match bool true and float 1.5");
+
+  nbt::Tag comps2 = nbt::Tag::makeCompound();
+  comps2.put("example:flag", nbt::Tag::makeByte(1));
+  comps2.put("example:score", nbt::Tag::makeDouble(1.5));
+  rabbit->extraNbt->put("components", std::move(comps2));
+  require(typedTbl->getRandomItems(params, 11).size() == 1,
+          "byte 1 and double 1.5 must match bool true and float 1.5");
+}
+
+void testWave2WaypointSingleSourceOfTruth() {
+  Dispatcher d;
+  registerVanillaCommands(d);
+
+  World world;
+  world.loadChunk(0, 0);
+  auto alice =
+      std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alice");
+  alice->uuid = {40, 41, 42, 43};
+  world.addEntity(alice);
+
+  Source src = makeAdminSource(world, alice.get());
+  Context ctxA;
+  ctxA.world = &world;
+  Context ctxB;
+  ctxB.world = &world;
+
+  // Context A sets color
+  require(d.run("waypoint modify Alice color hex 112233", src, ctxA) == 0,
+          "ctxA color hex must succeed");
+  require(ctxA.ownedWaypointIcons->at(alice->uuid).color ==
+              std::optional<std::uint32_t>(0x112233u),
+          "ctxA mirror must reflect 0x112233");
+
+  // Context B resets color (leaving ctxA's mirror stale!)
+  require(d.run("waypoint modify Alice color reset", src, ctxB) == 0,
+          "ctxB color reset must succeed");
+
+  // Context A now modifies style: must read from entity NBT (color=nullopt),
+  // NOT resurrect stale 0x112233 from ctxA.ownedWaypointIcons!
+  require(d.run("waypoint modify Alice style set minecraft:bowtie", src, ctxA) == 0,
+          "ctxA style set must succeed");
+  require(!ctxA.ownedWaypointIcons->at(alice->uuid).color.has_value() &&
+              ctxA.ownedWaypointIcons->at(alice->uuid).style == "minecraft:bowtie",
+          "ctxA must NOT resurrect color reset by ctxB");
+
+  // External map pre-populated with stale entry must NEVER overwrite entity state
+  Context::WaypointIconMap extMap;
+  extMap[alice->uuid] = Context::WaypointIcon{0xAABBCCu, "minecraft:stale"};
+  Context ctxExt;
+  ctxExt.world = &world;
+  ctxExt.waypointIcons = &extMap;
+  require(d.run("waypoint modify Alice style reset", src, ctxExt) == 0,
+          "ctxExt style reset must succeed");
+  require(extMap.find(alice->uuid) == extMap.end(),
+          "resetting entity with no color must erase stale external map entry instead of resurrecting 0xAABBCC");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -822,6 +1664,14 @@ int main(int argc, char **argv) {
   testLootConditionsFunctionsEntriesAndEnvAttr(lootDir);
   testLockCodeComponentSubPredicates();
   testWorldGenRegionBeAndBlender();
+  testBlenderWiredIntoNoiseChunkGenerator();
+  testWaypointNoStaticLeakAndCleanup();
+  testCustomWorldClocksIterationAndSync();
+  testLootEntityComponentPredicatesGeneric();
+  testWave2BlenderEndToEndAndProtoSkyLight();
+  testWave2CustomClocksCommandAndSleepMarker();
+  testWave2LootEntityComponentTypedPredicates();
+  testWave2WaypointSingleSourceOfTruth();
   std::cout << "batch6_cmds_loot_worldgen_test: all assertions passed\n";
   return 0;
 }

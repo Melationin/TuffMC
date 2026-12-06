@@ -38,6 +38,13 @@
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff {
+
+void recordHopperContainerWatcher(
+    const HopperBlockEntity *hopper,
+    const std::shared_ptr<ContainerBlockEntity> &container);
+void unregisterHopperSleepWatchers(World &world, Pos pos,
+                                   const HopperBlockEntity *hopper);
+
 namespace {
 
 inline double randomTriangle(Random &rng, double origin, double deviation) {
@@ -1092,22 +1099,31 @@ void attachSleepWatchers(World &world, Pos pos,
     return;
 
   hopper->addWatcher(hopper);
+  recordHopperContainerWatcher(hopper.get(), hopper);
 
   const Pos destPos = pos.relative(hopper->facing);
   world.watchHopperBlock(destPos, hopper);
   ResolvedContainerView dest = resolveContainerView(world, destPos, true);
-  if (dest.first)
+  if (dest.first) {
     dest.first->addWatcher(hopper);
-  if (dest.second)
+    recordHopperContainerWatcher(hopper.get(), dest.first);
+  }
+  if (dest.second) {
     dest.second->addWatcher(hopper);
+    recordHopperContainerWatcher(hopper.get(), dest.second);
+  }
 
   const Pos abovePos = pos.relative(Direction::Up);
   world.watchHopperBlock(abovePos, hopper);
   ResolvedContainerView src = resolveContainerView(world, abovePos, true);
-  if (src.first)
+  if (src.first) {
     src.first->addWatcher(hopper);
-  if (src.second)
+    recordHopperContainerWatcher(hopper.get(), src.first);
+  }
+  if (src.second) {
     src.second->addWatcher(hopper);
+    recordHopperContainerWatcher(hopper.get(), src.second);
+  }
 
   const BlockState aboveState = world.getBlock(abovePos);
   if (!src.valid() && !aboveState.is(Blocks::COMPOSTER) &&
@@ -1393,8 +1409,12 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
 
 void ContainerBlockEntity::addWatcher(
     const std::shared_ptr<HopperBlockEntity> &hopper) {
-  if (!hopper)
+  if (!hopper || hopper->removed)
     return;
+  std::erase_if(watchers, [](const std::weak_ptr<HopperBlockEntity> &w) {
+    auto locked = w.lock();
+    return !locked || locked->removed;
+  });
   for (const auto &w : watchers) {
     if (w.lock().get() == hopper.get())
       return;
@@ -1537,8 +1557,12 @@ void HopperBlockEntity::setCooldown(World *world, int time) {
 void HopperBlockEntity::wake(World &world) {
   ContainerTickerSlot *slot = findActiveTickerSlot(world, pos);
   if (slot && slot->sleepMode != ContainerSleepMode::Active) {
+    const bool wasIndefinite =
+        slot->sleepMode == ContainerSleepMode::SleepIndefinite;
     slot->sleepMode = ContainerSleepMode::Active;
     ++world.diagnostics().containerTickStats.wakeups;
+    if (wasIndefinite)
+      unregisterHopperSleepWatchers(world, pos, this);
   }
 }
 
@@ -1555,10 +1579,14 @@ void HopperBlockEntity::sleepOnlyCurrentTick(World &world) {
   ContainerTickerSlot *slot = findActiveTickerSlot(world, pos);
   if (!slot)
     return;
-  if (slot->sleepMode == ContainerSleepMode::SleepIndefinite)
+  const bool wasIndefinite =
+      slot->sleepMode == ContainerSleepMode::SleepIndefinite;
+  if (wasIndefinite)
     ++world.diagnostics().containerTickStats.wakeups;
   slot->sleepMode = ContainerSleepMode::SleepUntil;
   slot->wakeGameTime = world.gameTime() + 1;
+  if (wasIndefinite)
+    unregisterHopperSleepWatchers(world, pos, this);
 }
 
 // ---------------------------------------------------------------------------

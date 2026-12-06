@@ -99,6 +99,8 @@ struct Context {
   WorldGameRules *gameRules = nullptr;
   // 对应 ServerClockManager.modifyClock：仅广播发生变更的单一世界时钟。
   std::function<void(BuiltinWorldClock)> worldClockChanged;
+  // 按完整注册键（含自定义世界时钟 ID）广播发生变更的单一世界时钟；若已绑定则优先于 worldClockChanged。
+  std::function<void(std::string_view)> worldClockChangedById;
   std::function<void(Difficulty)> difficultyChanged;
   std::function<void()> gameRulesChanged;
   std::function<void(int clearTime, int rainTime, bool raining, bool thundering)>
@@ -134,6 +136,10 @@ struct Context {
   struct WaypointIcon {
     std::optional<std::uint32_t> color;
     std::string style = "minecraft:default";
+
+    bool hasData() const noexcept {
+      return color.has_value() || style != "minecraft:default";
+    }
   };
 
   std::function<int(const std::vector<int> &targetPlayerIds,
@@ -149,7 +155,13 @@ struct Context {
                     std::string_view dialogSpec)>
       showDialog;
   std::function<int(const std::vector<int> &targetPlayerIds)> clearDialog;
-  std::map<std::array<std::int32_t, 4>, WaypointIcon> *waypointIcons = nullptr;
+  using WaypointIconMap =
+      std::map<std::array<std::int32_t, 4>, WaypointIcon>;
+  WaypointIconMap *waypointIcons = nullptr;
+  // 当调用方未注入外部 waypointIcons 映射时，随 Context 生命周期共享存放路标样式（绝不使用进程级静态表），
+  // 拷贝 Context（如 Dispatcher::run）时共享同一份存储，并在实体/世界销毁后按存活实体集合自动清理。
+  std::shared_ptr<WaypointIconMap> ownedWaypointIcons =
+      std::make_shared<WaypointIconMap>();
   std::function<void(Entity &waypointEntity, const WaypointIcon &icon)>
       waypointChanged;
 };

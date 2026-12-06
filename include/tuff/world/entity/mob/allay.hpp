@@ -30,7 +30,7 @@ public:
   static constexpr int kVibrationListenerRange = 16;
 
   explicit Allay(std::string_view typeId = "minecraft:allay");
-  ~Allay() override = default;
+  ~Allay() override;
 
   Brain &brain() noexcept { return brain_; }
   const Brain &brain() const noexcept { return brain_; }
@@ -65,6 +65,7 @@ public:
 
   void onAddedToWorld(World &world) override;
   void onRemovedFromWorld(World &world) override;
+  void onSectionChanged(World &world) override;
   bool removeWhenFarAway(double distSqr) const override {
     (void)distSqr;
     return false;
@@ -106,6 +107,8 @@ private:
   VibrationData vibrationData_{};
   GameEventListenerHandle vibrationListenerHandle_{};
   GameEventListenerHandle jukeboxListenerHandle_{};
+  std::uintptr_t vibrationListenerToken_ = 0;
+  std::uintptr_t jukeboxListenerToken_ = 0;
 };
 
 } // namespace tuff

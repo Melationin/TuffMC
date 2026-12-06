@@ -111,7 +111,10 @@ public:
   // ChunkLifecycleController 与 SerializedChunkStore 多线程并发读写不同坐标/地区。
   virtual bool supportsConcurrentAccess() const noexcept { return false; }
   // 刷盘所有已打开的底层地区文件（通常在关服或显式存档检查点调用）。
-  virtual void syncAll() {}
+  virtual bool syncAll(std::string *errorOut = nullptr) {
+    (void)errorOut;
+    return true;
+  }
 };
 
 // 控制器在后台 I/O 线程上执行地形（`region/`）与实体（`entities/`）读写。
@@ -123,7 +126,10 @@ public:
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) = 0;
   virtual bool supportsConcurrentAccess() const noexcept { return false; }
-  virtual void syncAll() {}
+  virtual bool syncAll(std::string *errorOut = nullptr) {
+    (void)errorOut;
+    return true;
+  }
 };
 
 class RegionEntityStore final : public RawEntityStore {
@@ -135,7 +141,7 @@ public:
       const ChunkTicketPos &position,
       std::span<const std::uint8_t> nbt, int timestampSeconds) override;
   bool supportsConcurrentAccess() const noexcept override { return true; }
-  void syncAll() override;
+  bool syncAll(std::string *errorOut = nullptr) override;
 
 private:
   std::filesystem::path entityDirectory_;
@@ -151,7 +157,7 @@ public:
                               std::span<const std::uint8_t> nbt,
                               int timestampSeconds) override;
   bool supportsConcurrentAccess() const noexcept override { return true; }
-  void syncAll() override;
+  bool syncAll(std::string *errorOut = nullptr) override;
 
 private:
   std::filesystem::path regionDirectory_;
@@ -182,7 +188,11 @@ public:
   std::vector<AsyncChunkWriteFailure> failedWrites() const override;
   std::size_t retryFailed() override;
   bool supportsConcurrentAccess() const noexcept override;
-  void syncAll() override;
+  bool syncAll(std::string *errorOut = nullptr) override;
+
+  std::size_t latestVersionCountForTest() const;
+  std::size_t flushedQueueSizeForTest() const;
+  std::size_t cachedEntryCountForTest() const;
 
 private:
   struct Impl;
@@ -429,9 +439,10 @@ public:
   MemoryBreakdown memoryBreakdownForTest();
   std::size_t ioWorkerCountForTest() const;
 
-  // 停止接收新请求，排空已受理的后台命令后等待 I/O worker 线程退出。
-  // 正常主循环运行期间绝不阻塞等待磁盘。
-  void close();
+  // 停止接收新请求，排空已受理的后台命令后等待 I/O worker 线程退出，并对底层存储执行 syncAll。
+  // 正常主循环运行期间绝不阻塞等待磁盘。返回 true 表示所有底层存储均刷盘成功。
+  bool close(std::string *syncErrorOut = nullptr);
+  std::string lastSyncError() const;
 
 private:
   class Impl;

@@ -318,7 +318,9 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     sendCrafterMenuData(true);
 }
 
-void Session::returnItemToInventory(ItemStack stack) {
+ItemStack Session::returnItemToInventory(ItemStack stack) {
+  if (stack.empty())
+    return {};
   for (int i = 0; i <= 35 && !stack.empty(); ++i) {
     if (!inventory_[i].empty() &&
         inventory_[i].isSameItemSameComponents(stack) &&
@@ -338,10 +340,22 @@ void Session::returnItemToInventory(ItemStack stack) {
       stack.count -= take;
     }
   }
-  if (!stack.empty() && world_->isChunkLoaded(chunkCoord(position_.x),
-                                              chunkCoord(position_.z))) {
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(stack));
+  if (stack.empty())
+    return {};
+  if (world_ &&
+      world_->isChunkLoaded(chunkCoord(position_.x),
+                            chunkCoord(position_.z))) {
+    if (playerEntity_) {
+      if (playerEntity_->drop(*world_, stack, false, false) != nullptr)
+        return {};
+    } else {
+      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(stack));
+      return {};
+    }
   }
+  // Inventory is full and the target chunk is unloaded: return leftover so
+  // callers never silently discard unreturned items.
+  return stack;
 }
 
 void Session::closeOpenContainer(bool sendPacket) {
@@ -384,54 +398,53 @@ void Session::closeOpenContainer(bool sendPacket) {
   }
   openContainer_.reset();
   bundleSelectedItems_.clear();
-  const bool keepInv = world_->rules.keepInventory;
-  auto returnOrDrop = [&](ItemStack &s) {
+  const bool keepInv = world_ && world_->rules.keepInventory;
+  auto returnOrDrop = [&](ItemStack &s, bool keepInPlaceIfUnreturned) {
     if (s.empty())
       return;
-    if (!playerEntity_ || (!playerEntity_->isAlive() && !keepInv)) {
-      if (!EnchantmentHelper::shouldVanishOnDeath(s) &&
-          world_->isChunkLoaded(chunkCoord(position_.x),
-                                chunkCoord(position_.z))) {
-        if (playerEntity_)
-          playerEntity_->drop(*world_, s, true, false);
-        else
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(s));
+    if (playerEntity_ && !playerEntity_->isAlive() && !keepInv) {
+      if (EnchantmentHelper::shouldVanishOnDeath(s)) {
+        s = {};
+      } else if (world_ &&
+                 world_->isChunkLoaded(chunkCoord(position_.x),
+                                       chunkCoord(position_.z)) &&
+                 playerEntity_->drop(*world_, s, true, false) != nullptr) {
+        s = {};
+      } else if (!keepInPlaceIfUnreturned) {
+        unreturnedOverflowItems_.push_back(std::move(s));
+        s = {};
       }
-      s = {};
     } else {
-      returnItemToInventory(std::move(s));
-      s = {};
+      ItemStack rem = returnItemToInventory(std::move(s));
+      if (keepInPlaceIfUnreturned) {
+        s = std::move(rem);
+      } else {
+        if (!rem.empty())
+          unreturnedOverflowItems_.push_back(std::move(rem));
+        s = {};
+      }
     }
   };
   if (wasEnchantmentMenu) {
-    for (ItemStack &s : returnedEnchantSlots) {
-      if (playerEntity_)
-        returnOrDrop(s);
-      else if (!s.empty())
-        returnItemToInventory(std::move(s));
-    }
+    for (ItemStack &s : returnedEnchantSlots)
+      returnOrDrop(s, false);
   }
   if (wasMerchantMenu) {
     if (merchant)
       merchant->setTradingPlayer(nullptr);
     for (ItemStack &s : returnedMerchantSlots)
-      returnOrDrop(s);
+      returnOrDrop(s, false);
   }
   if (wasCraftingMenu) {
     for (ItemStack &s : returnedCraftingSlots)
-      returnOrDrop(s);
+      returnOrDrop(s, false);
   }
   for (int i = 0; i < returnedStationCount; ++i)
-    returnOrDrop(returnedStationInputs[static_cast<std::size_t>(i)]);
+    returnOrDrop(returnedStationInputs[static_cast<std::size_t>(i)], false);
   if (wasBeaconMenu)
-    returnOrDrop(returnedBeaconPayment);
-  if (!carriedItem_.empty()) {
-    if (playerEntity_)
-      returnOrDrop(carriedItem_);
-    else
-      returnItemToInventory(std::move(carriedItem_));
-    carriedItem_ = {};
-  }
+    returnOrDrop(returnedBeaconPayment, false);
+  if (!carriedItem_.empty())
+    returnOrDrop(carriedItem_, true);
   if (wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
       !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu &&
       world_->isLoaded(pos)) {
@@ -439,14 +452,19 @@ void Session::closeOpenContainer(bool sendPacket) {
     if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
       containerUpdateOpenCount(*world_, pos, state, -1);
   }
-  if (sendPacket && phase_ == Phase::Play) {
+  if (sendPacket && phase_ == Phase::Play && !closed() &&
+      !detachingFromWorld_) {
     Writer out;
     out.varInt(cid);
     send("container_close", std::move(out));
   }
   // Sync player hotbar/main inventory after closing a container menu.
-  for (int i = 0; i <= 35; ++i)
-    setSlot(i, inventory_[i]);
+  if (detachingFromWorld_ || closed()) {
+    syncHeldEquipment();
+  } else {
+    for (int i = 0; i <= 35; ++i)
+      setSlot(i, inventory_[i]);
+  }
 }
 
 void Session::syncOpenContainer() {

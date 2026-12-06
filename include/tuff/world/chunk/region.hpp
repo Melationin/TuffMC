@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -102,7 +103,8 @@ WriteResult writeChunkNbt(const std::filesystem::path &regionDirectory,
                           int chunkX, int chunkZ,
                           std::span<const std::uint8_t> nbt,
                           int timestampSeconds = 0,
-                          std::optional<Compression> compression = std::nullopt);
+                          std::optional<Compression> compression = std::nullopt,
+                          bool allowRepairMissingExternal = false);
 
 // 线程安全的地区文件缓存（对齐原版 `RegionFileStorage` / Paper 分片锁模型）：
 // - 维护 LRU 上限（默认 256）个常开 `.mca` 文件描述符与内存 8 KiB 头部/扇区位图；
@@ -119,14 +121,30 @@ public:
   RegionFileCache(const RegionFileCache &) = delete;
   RegionFileCache &operator=(const RegionFileCache &) = delete;
 
+  enum class FaultOp {
+    HeaderLocationWrite,
+    HeaderTimestampWrite,
+    HeaderRestoreWrite,
+    HeaderRestoreVerifyRead,
+    FsyncFile,
+    FsyncDir,
+  };
+  using FaultHook = std::function<bool(FaultOp op, int regionX, int regionZ)>;
+
   ReadResult readChunk(int chunkX, int chunkZ);
   WriteResult writeChunk(int chunkX, int chunkZ,
                          std::span<const std::uint8_t> nbt,
                          int timestampSeconds = 0,
-                         std::optional<Compression> compression = std::nullopt);
-  void syncRegion(int regionX, int regionZ);
-  void syncAll();
+                         std::optional<Compression> compression = std::nullopt,
+                         bool allowRepairMissingExternal = false);
+  bool syncRegion(int regionX, int regionZ, std::string *errorOut = nullptr);
+  bool syncAll(std::string *errorOut = nullptr);
   void clear();
+
+  // 仅用于单元测试的故障注入与刷盘观测接口（回调返回 true 表示模拟该次底层 I/O 失败）。
+  void setFaultHookForTest(FaultHook hook);
+  std::size_t fsyncCountForTest() const noexcept;
+  bool isRegionPoisonedForTest(int regionX, int regionZ) const;
 
 private:
   struct Impl;

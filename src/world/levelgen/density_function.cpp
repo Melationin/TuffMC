@@ -1,5 +1,6 @@
 #include "tuff/world/levelgen/density_function.hpp"
 #include "tuff/core/flat_hash_map.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -441,7 +442,9 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
     if (topY <= lower)
       return static_cast<double>(lower);
     for (int y = topY; y >= lower; y -= step) {
-      if (arg1->computeUncached(DensityFunctionContext{blockX, y, blockZ, nullptr}) > 0.0)
+      if (arg1->computeUncached(
+              DensityFunctionContext{blockX, y, blockZ, nullptr, nullptr,
+                                     ctx.blender}) > 0.0)
         return static_cast<double>(y);
     }
     return static_cast<double>(lower);
@@ -1787,9 +1790,30 @@ void BlendingData::setColumnDensities(int localCellX, int localCellZ,
       localCellZ == kCellHorizontalMaxOutside) {
     densities[static_cast<std::size_t>(
         getOutsideIndex(localCellX, localCellZ))] = std::move(rawColumn);
+    hasCalculatedData = true;
   } else if (localCellX == 0 || localCellZ == 0) {
     densities[static_cast<std::size_t>(
         getInsideIndex(localCellX, localCellZ))] = std::move(rawColumn);
+    hasCalculatedData = true;
+  }
+}
+
+void BlendingData::setColumnBiomes(int localCellX, int localCellZ,
+                                   std::vector<std::string> columnBiomes) {
+  if (localCellX < 0 || localCellZ < 0 ||
+      localCellX > kCellHorizontalMaxOutside ||
+      localCellZ > kCellHorizontalMaxOutside) {
+    return;
+  }
+  if (localCellX == kCellHorizontalMaxOutside ||
+      localCellZ == kCellHorizontalMaxOutside) {
+    biomes[static_cast<std::size_t>(
+        getOutsideIndex(localCellX, localCellZ))] = std::move(columnBiomes);
+    hasCalculatedData = true;
+  } else if (localCellX == 0 || localCellZ == 0) {
+    biomes[static_cast<std::size_t>(
+        getInsideIndex(localCellX, localCellZ))] = std::move(columnBiomes);
+    hasCalculatedData = true;
   }
 }
 
@@ -2009,6 +2033,50 @@ double Blender::blendDensity(const DensityFunctionContext &ctx,
   const double averageDensity = weightedDensities / totalWeight;
   const double alpha = std::clamp(closestDistance / 3.0, 0.0, 1.0);
   return averageDensity + alpha * (noiseValue - averageDensity);
+}
+
+std::optional<std::string_view> Blender::blendBiome(int quartX, int quartY,
+                                                    int quartZ) const {
+  if (heightAndBiomeBlendingData_.empty())
+    return std::nullopt;
+  double closestDistance = std::numeric_limits<double>::infinity();
+  std::string_view closestBiome;
+  for (const auto &[packedPos, data] : heightAndBiomeBlendingData_) {
+    if (!data)
+      continue;
+    const int minCx = unpackChunkX(packedPos) << 2;
+    const int minCz = unpackChunkZ(packedPos) << 2;
+    data->iterateBiomes(
+        minCx, quartY, minCz,
+        [&](int testCellX, int testCellZ, std::string_view biome) {
+          const double dx = static_cast<double>(quartX - testCellX);
+          const double dz = static_cast<double>(quartZ - testCellZ);
+          const double distance = std::hypot(dx, dz);
+          if (!(distance > static_cast<double>(kHeightBlendingRangeCells))) {
+            if (distance < closestDistance) {
+              closestBiome = biome;
+              closestDistance = distance;
+            }
+          }
+        });
+  }
+  if (closestDistance == std::numeric_limits<double>::infinity() ||
+      closestBiome.empty()) {
+    return std::nullopt;
+  }
+  static const NormalNoise kShiftNoise = []() {
+    XoroshiroRandomSource rng(42ULL);
+    return NormalNoise::create(rng, NoiseParameters{-3, {1.0, 1.0, 1.0, 0.0}});
+  }();
+  const double shiftNoise =
+      kShiftNoise.getValue(static_cast<double>(quartX), 0.0,
+                           static_cast<double>(quartZ)) *
+      12.0;
+  const double alpha = std::clamp(
+      (closestDistance + shiftNoise) /
+          static_cast<double>(kHeightBlendingRangeCells + 1),
+      0.0, 1.0);
+  return alpha > 0.5 ? std::nullopt : std::optional<std::string_view>(closestBiome);
 }
 
 namespace density_functions {

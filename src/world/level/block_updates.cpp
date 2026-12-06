@@ -1,7 +1,129 @@
 #include "world/level/internal.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
+#include <array>
+#include <cmath>
+#include <mutex>
+
 namespace tuff {
+namespace {
+
+struct HopperContainerWatcherRegistry {
+  std::mutex mutex;
+  FlatHashMap<const HopperBlockEntity *,
+              std::vector<std::weak_ptr<ContainerBlockEntity>>>
+      byHopper;
+};
+
+HopperContainerWatcherRegistry &hopperContainerWatcherRegistry() {
+  static HopperContainerWatcherRegistry reg;
+  return reg;
+}
+
+} // namespace
+
+void recordHopperContainerWatcher(
+    const HopperBlockEntity *hopper,
+    const std::shared_ptr<ContainerBlockEntity> &container) {
+  if (!hopper || !container)
+    return;
+  auto &reg = hopperContainerWatcherRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto &list = reg.byHopper[hopper];
+  std::erase_if(list, [](const std::weak_ptr<ContainerBlockEntity> &w) {
+    auto locked = w.lock();
+    return !locked || locked->removed;
+  });
+  for (const auto &w : list) {
+    if (w.lock().get() == container.get())
+      return;
+  }
+  list.push_back(container);
+}
+
+void unregisterHopperSleepWatchers(World &world, Pos pos,
+                                   const HopperBlockEntity *hopper) {
+  auto pruneList =
+      [hopper](std::vector<std::weak_ptr<HopperBlockEntity>> &list) {
+        std::erase_if(list,
+                      [hopper](const std::weak_ptr<HopperBlockEntity> &weak) {
+                        auto locked = weak.lock();
+                        return !locked || locked->removed ||
+                               (hopper != nullptr && locked.get() == hopper);
+                      });
+      };
+
+  if (hopper != nullptr) {
+    std::vector<std::weak_ptr<ContainerBlockEntity>> watchedContainers;
+    {
+      auto &reg = hopperContainerWatcherRegistry();
+      std::lock_guard<std::mutex> lock(reg.mutex);
+      if (auto it = reg.byHopper.find(hopper); it != reg.byHopper.end()) {
+        watchedContainers = std::move(it->second);
+        reg.byHopper.erase(it);
+      }
+    }
+    for (const auto &weakContainer : watchedContainers) {
+      if (auto container = weakContainer.lock()) {
+        pruneList(container->watchers);
+      }
+    }
+  }
+
+  auto &tickers = world.blockEntityTickers();
+  auto &byPos = tickers.hopperBlockWatchersByPos_;
+  if (!byPos.empty()) {
+    const std::array<Pos, 7> watchedPositions = {
+        pos,
+        pos.relative(Direction::Up),
+        pos.relative(Direction::Down),
+        pos.relative(Direction::North),
+        pos.relative(Direction::South),
+        pos.relative(Direction::East),
+        pos.relative(Direction::West),
+    };
+    for (const Pos &p : watchedPositions) {
+      auto it = byPos.find(p);
+      if (it == byPos.end())
+        continue;
+      pruneList(it->second);
+      if (it->second.empty())
+        byPos.erase(it);
+    }
+  }
+
+  auto &bySection = tickers.hopperItemWatchersBySection_;
+  if (!bySection.empty()) {
+    const double minX = static_cast<double>(pos.x);
+    const double minY = static_cast<double>(pos.y) + 11.0 / 16.0;
+    const double minZ = static_cast<double>(pos.z);
+    const double maxX = static_cast<double>(pos.x) + 1.0;
+    const double maxY = static_cast<double>(pos.y) + 2.0;
+    const double maxZ = static_cast<double>(pos.z) + 1.0;
+    const int x0 = static_cast<int>(std::floor(minX - 2.0)) >> 4;
+    const int y0 = static_cast<int>(std::floor(minY - 4.0)) >> 4;
+    const int z0 = static_cast<int>(std::floor(minZ - 2.0)) >> 4;
+    const int x1 = static_cast<int>(std::floor(maxX + 2.0)) >> 4;
+    const int y1 = static_cast<int>(std::floor(maxY)) >> 4;
+    const int z1 = static_cast<int>(std::floor(maxZ + 2.0)) >> 4;
+    for (int sx = x0; sx <= x1; ++sx) {
+      for (int sy = y0; sy <= y1; ++sy) {
+        for (int sz = z0; sz <= z1; ++sz) {
+          const std::uint64_t key =
+              (static_cast<std::uint64_t>(sx) & 0x3FFFFFFull) << 38 |
+              (static_cast<std::uint64_t>(sz) & 0x3FFFFFFull) << 12 |
+              (static_cast<std::uint64_t>(sy) & 0xFFFull);
+          auto it = bySection.find(key);
+          if (it == bySection.end())
+            continue;
+          pruneList(it->second);
+          if (it->second.empty())
+            bySection.erase(it);
+        }
+      }
+    }
+  }
+}
 
 World::Chunk *World::findChunkForBlockEntity(int chunkX, int chunkZ) const {
   if (!chunkMap_)
@@ -159,6 +281,12 @@ void World::removeBlockEntity(Pos pos) {
     }
     if (auto cit = tickers.containerTickerSlots.find(pos);
         cit != tickers.containerTickerSlots.end()) {
+      if (cit->second && cit->second->entity &&
+          cit->second->entity->type == BlockEntityType::Hopper) {
+        unregisterHopperSleepWatchers(
+            *this, pos,
+            static_cast<const HopperBlockEntity *>(cit->second->entity.get()));
+      }
       cit->second->removed = true;
       tickers.containerTickerSlots.erase(cit);
     }
@@ -374,6 +502,14 @@ void World::registerContainerTicker(
   auto &tickers = blockEntityTickers();
   if (auto it = tickers.containerTickerSlots.find(pos);
       it != tickers.containerTickerSlots.end()) {
+    if (it->second &&
+        it->second->sleepMode == ContainerSleepMode::SleepIndefinite &&
+        it->second->entity &&
+        it->second->entity->type == BlockEntityType::Hopper) {
+      unregisterHopperSleepWatchers(
+          *this, pos,
+          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+    }
     it->second->entity = std::move(entity);
     it->second->sleepMode = ContainerSleepMode::Active;
     it->second->removed = false;
@@ -424,6 +560,12 @@ void World::removeContainerEntity(Pos pos, bool dropContents, bool notify) {
   auto &tickers = blockEntityTickers();
   if (auto it = tickers.containerTickerSlots.find(pos);
       it != tickers.containerTickerSlots.end()) {
+    if (it->second && it->second->entity &&
+        it->second->entity->type == BlockEntityType::Hopper) {
+      unregisterHopperSleepWatchers(
+          *this, pos,
+          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+    }
     it->second->removed = true;
     tickers.containerTickerSlots.erase(it);
   }
@@ -468,9 +610,13 @@ void World::sweepContainerTickers() {
 
 void World::watchHopperBlock(Pos pos,
                              const std::shared_ptr<HopperBlockEntity> &hopper) {
-  if (!hopper)
+  if (!hopper || hopper->removed)
     return;
   auto &list = blockEntityTickers().hopperBlockWatchersByPos_[pos];
+  std::erase_if(list, [](const std::weak_ptr<HopperBlockEntity> &w) {
+    auto locked = w.lock();
+    return !locked || locked->removed;
+  });
   for (const auto &w : list) {
     if (w.lock().get() == hopper.get())
       return;
@@ -481,9 +627,13 @@ void World::watchHopperBlock(Pos pos,
 void World::watchHopperItemSection(
     std::uint64_t sectionKey,
     const std::shared_ptr<HopperBlockEntity> &hopper) {
-  if (!hopper)
+  if (!hopper || hopper->removed)
     return;
   auto &list = blockEntityTickers().hopperItemWatchersBySection_[sectionKey];
+  std::erase_if(list, [](const std::weak_ptr<HopperBlockEntity> &w) {
+    auto locked = w.lock();
+    return !locked || locked->removed;
+  });
   for (const auto &w : list) {
     if (w.lock().get() == hopper.get())
       return;

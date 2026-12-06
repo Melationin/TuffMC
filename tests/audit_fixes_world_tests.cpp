@@ -8,10 +8,16 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -888,6 +894,619 @@ void testAudit14UnlitChunksAndMissingSections() {
   }
 }
 
+void testAuditP03RaidStopSurvivingRaiders() {
+  World world(-64, 320);
+  for (int cx = -2; cx <= 2; ++cx)
+    for (int cz = -2; cz <= 2; ++cz)
+      world.loadChunk(cx, cz);
+  world.setDifficulty(Difficulty::Normal);
+  world.pois().addWithTickets(PoiPos{0, 64, 0}, PoiTypeId::Home, 0);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5},
+                                               "RaidStarter");
+  player->creative = false;
+  player->spectator = false;
+  player->addEffect(MobEffectInstance{MobEffectId::RaidOmen, 100, 0});
+  world.addEntity(player);
+
+  Raid *raid = world.raids().createOrExtendRaid(world, *player, Pos{0, 64, 0});
+  require(raid != nullptr, "active raid created at village POI");
+
+  auto vindicator = std::dynamic_pointer_cast<Vindicator>(
+      createMob(world, "minecraft:vindicator"));
+  auto pillager = std::dynamic_pointer_cast<Pillager>(
+      createMob(world, "minecraft:pillager"));
+  require(vindicator != nullptr && pillager != nullptr,
+          "raider entities constructed");
+  vindicator->setPos(2.5, 64.0, 2.5);
+  pillager->setPos(-2.5, 64.0, 2.5);
+  world.addEntity(vindicator);
+  world.addEntity(pillager);
+
+  // One raider joins normally (tracked in Raid::groupRaiderMap_); second raider
+  // binds directly via setCurrentRaid(raid) to verify weak_ptr expiration even
+  // if not tracked in groupRaiderMap_.
+  raid->joinRaid(world, 1, vindicator, std::nullopt, true);
+  pillager->setCurrentRaid(raid);
+  require(vindicator->currentRaid() == raid && vindicator->hasActiveRaid(),
+          "vindicator bound to active raid");
+  require(pillager->currentRaid() == raid && pillager->hasActiveRaid(),
+          "pillager bound via weak_ptr to active raid");
+
+  // Disable raids rule and tick Raids so the Raid stops and is erased from map.
+  world.rules.raids = false;
+  world.raids().tick(world);
+  require(world.raids().activeRaidCount() == 0,
+          "stopped raid erased from Raids map");
+  require(vindicator->currentRaid() == nullptr && !vindicator->hasActiveRaid(),
+          "vindicator unbound cleanly after Raid::stop()");
+  require(pillager->currentRaid() == nullptr && !pillager->hasActiveRaid(),
+          "pillager weak_ptr expired cleanly after Raid erasure");
+
+  // Tick, hurt, and kill both surviving raiders with zero UAF/crash.
+  for (int i = 0; i < 5; ++i)
+    world.tick(true);
+  const DamageSource hit =
+      DamageSource::fromKind(DamageKind::PlayerAttack, player.get(), player.get());
+  require(vindicator->hurtServer(world, hit, 2.0f),
+          "surviving vindicator hurtServer succeeds without dangling Raid*");
+  require(pillager->hurtServer(world, hit, 2.0f),
+          "surviving pillager hurtServer succeeds without dangling Raid*");
+  vindicator->invulnerableTime = 0;
+  pillager->invulnerableTime = 0;
+  require(vindicator->hurtServer(world, hit, 1000.0f) &&
+              vindicator->isDeadOrDying(),
+          "surviving vindicator die() succeeds without dangling Raid*");
+  require(pillager->hurtServer(world, hit, 1000.0f) &&
+              pillager->isDeadOrDying(),
+          "surviving pillager die() succeeds without dangling Raid*");
+  world.tick(true);
+}
+
+void testAuditP04AllayChunkUnloadGameEventListener() {
+  auto makeBlankChunk = [](const ChunkTicketPos &p) {
+    nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
+    root.value.put("DataVersion", num(3, 4786));
+    root.value.put("xPos", num(3, p.x));
+    root.value.put("zPos", num(3, p.z));
+    root.value.put("yPos", num(3, -4));
+    root.value.put("Status", str("minecraft:full"));
+    root.value.put("isLightOn", num(1, 1));
+    root.value.put("sections", nbtList(10, {}));
+    return terrain::encodeChunkNbt(root);
+  };
+
+  // 1) Belt: Allay registers listeners in chunk (0,0), crosses into chunk (1,0)
+  // before next tick, chunk (1,0) is evicted while chunk (0,0) stays loaded,
+  // and a game event fires in chunk (0,0) with zero UAF.
+  {
+    auto terrain = std::make_shared<MemTerrainStore>();
+    auto entityStore = std::make_shared<MemEntityStore>();
+    for (int cx = -4; cx <= 3; ++cx)
+      for (int cz = -2; cz <= 2; ++cz)
+        terrain->setPayload({cx, cz}, makeBlankChunk({cx, cz}));
+
+    World world(-64, 320);
+    WorldChunkManager manager(world, terrain, 2, 4, {}, entityStore);
+    // Forced ticket at {-2, 0} (level 31) propagates level 33 (Full) to {0, 0}
+    // and level 34 (unloaded) to {1, 0}, so dropping {1, 0}'s ticket evicts
+    // {1, 0} while keeping {0, 0} loaded!
+    manager.setForced({-2, 0}, true);
+    manager.setForced({1, 0}, true);
+    require(waitUntil(manager, world,
+                      [&] {
+                        return world.isChunkLoaded(0, 0) &&
+                               world.isChunkLoaded(1, 0);
+                      }),
+            "chunks (0,0) and (1,0) installed for Allay unload test");
+
+    std::weak_ptr<Allay> allayWeak;
+    {
+      auto allay =
+          std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+      require(allay != nullptr, "Allay created");
+      allay->setPos(15.5, 64.0, 8.5); // chunk (0,0)
+      world.addEntity(allay);
+      allayWeak = allay;
+      require(world.gameEventDispatcher().listenerCount() >= 2,
+              "Allay registered vibration & jukebox listeners in chunk (0,0)");
+
+      // Move across chunk column boundary into chunk (1,0) WITHOUT ticking so
+      // listeners remain registered in chunk (0,0) while entity sits in (1,0).
+      world.moveEntityForManagedTest(*allay, Vec3{17.5, 64.0, 8.5});
+    }
+
+    // Evict chunk (1,0) while keeping chunk (0,0) loaded (via {-2, 0} ticket).
+    manager.setForced({1, 0}, false);
+    require(waitUntil(manager, world,
+                      [&] {
+                        manager.serverTick(true, true);
+                        return !world.isChunkLoaded(1, 0);
+                      }),
+            "chunk (1,0) evicted while chunk (0,0) stays loaded");
+    require(world.isChunkLoaded(0, 0), "chunk (0,0) remains loaded");
+    require(allayWeak.expired(),
+            "Allay was destroyed when chunk (1,0) was evicted");
+    require(world.gameEventDispatcher().listenerCount() == 0,
+            "Allay listeners in chunk (0,0) were unregistered on chunk (1,0) eviction");
+
+    // Fire game events in chunk (0,0) — must not UAF.
+    world.gameEvent(GameEventId::NoteBlockPlay, Pos{14, 64, 8});
+    world.gameEvent(GameEventId::JukeboxPlay, Pos{14, 64, 8});
+    require(manager.close().complete, "Allay unload manager closes cleanly");
+  }
+
+  // 2) Suspenders: Even if an Allay is destroyed out-of-order without
+  // onRemovedFromWorld(), its weak_ptr callback safely no-ops and self-prunes.
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    std::weak_ptr<Allay> allayWeak;
+    {
+      auto allay =
+          std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+      require(allay != nullptr, "second Allay created");
+      allay->setPos(8.5, 64.0, 8.5);
+      world.addEntity(allay);
+      allayWeak = allay;
+      require(world.gameEventDispatcher().listenerCount() == 2,
+              "second Allay registered 2 listeners");
+      // Erase from World::entities directly without calling onRemovedFromWorld.
+      world.entities.clear();
+    }
+    require(allayWeak.expired(), "second Allay destroyed out-of-order");
+    world.gameEvent(GameEventId::NoteBlockPlay, Pos{8, 64, 8});
+    world.gameEvent(GameEventId::JukeboxPlay, Pos{8, 64, 8});
+    require(world.gameEventDispatcher().listenerCount() == 0,
+            "expired Allay weak_ptr listeners self-pruned on dispatch");
+  }
+}
+
+void testAuditP2CrossDimensionAiTarget() {
+  World overworld(overworldDimensionType());
+  World theEnd(endDimensionType());
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      overworld.loadChunk(cx, cz);
+  for (int cx = 5; cx <= 7; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      theEnd.loadChunk(cx, cz);
+  overworld.setBlock(Pos{0, 64, 0}, Blocks::END_PORTAL.defaultState(), 3);
+
+  auto findWorld = [&](std::string_view dim) -> World * {
+    if (dim == "minecraft:overworld")
+      return &overworld;
+    if (dim == "minecraft:the_end")
+      return &theEnd;
+    return nullptr;
+  };
+
+  // 1) Mob migrating across dimensions clears target, revenge target, and Brain memories.
+  auto piglin = std::dynamic_pointer_cast<Piglin>(
+      createMob(overworld, "minecraft:piglin"));
+  auto targetPlayer = std::make_shared<ServerPlayer>(
+      overworld, Vec3{2.5, 64.0, 0.5}, "OverworldTarget");
+  targetPlayer->creative = false;
+  targetPlayer->spectator = false;
+  piglin->setPos(0.5, 64.0, 0.5);
+  overworld.addEntity(piglin);
+  overworld.addEntity(targetPlayer);
+
+  piglin->setTarget(targetPlayer);
+  piglin->setLastHurtByMob(targetPlayer);
+  piglin->brain().setMemory(MemoryModuleType::AttackTarget,
+                            std::weak_ptr<LivingEntity>(targetPlayer));
+  piglin->brain().setMemory(MemoryModuleType::HurtByEntity,
+                            std::weak_ptr<LivingEntity>(targetPlayer));
+  require(piglin->getTarget().get() == targetPlayer.get(),
+          "piglin targets overworld player before portal");
+  require(piglin->hasLineOfSight(overworld, *targetPlayer),
+          "piglin has line of sight in same world");
+
+  require(teleportEntityThroughPortal(overworld, piglin, Pos{0, 64, 0},
+                                      findWorld, {}, {}, {},
+                                      PortalKind::EndPortal),
+          "piglin teleports to the_end via end portal");
+  require(piglin->lastWorldPtr() == &theEnd,
+          "piglin lastWorldPtr updated to target world");
+  require(piglin->getTarget() == nullptr,
+          "piglin AI target cleared on cross-dimension portal transfer");
+  require(piglin->lastHurtByMob() == nullptr,
+          "piglin lastHurtByMob cleared on cross-dimension portal transfer");
+  require(!piglin->brain().hasMemoryValue(MemoryModuleType::AttackTarget) &&
+              !piglin->brain().hasMemoryValue(MemoryModuleType::HurtByEntity),
+          "piglin Brain target memories cleared on cross-dimension portal transfer");
+  require(!piglin->hasLineOfSight(theEnd, *targetPlayer),
+          "cross-dimension hasLineOfSight returns false");
+  require(!piglin->canAttack(theEnd, *targetPlayer),
+          "cross-dimension canAttack returns false");
+  require(!piglin->doHurtTarget(theEnd, *targetPlayer),
+          "cross-dimension doHurtTarget refuses to hurt target in old world");
+
+  // 2) Target migrating across dimensions invalidates staying mob's target.
+  auto zombie = std::dynamic_pointer_cast<Mob>(
+      createMob(overworld, "minecraft:zombie"));
+  zombie->setPos(1.5, 64.0, 0.5);
+  overworld.addEntity(zombie);
+  zombie->setTarget(targetPlayer);
+  require(zombie->getTarget().get() == targetPlayer.get(),
+          "zombie targets player while both in overworld");
+
+  targetPlayer->setPos(0.5, 64.0, 0.5);
+  require(teleportEntityThroughPortal(overworld, targetPlayer, Pos{0, 64, 0},
+                                      findWorld, {}, {}, {},
+                                      PortalKind::EndPortal),
+          "target player teleports to the_end");
+  require(zombie->getTarget() == nullptr,
+          "zombie getTarget() returns nullptr after target migrated worlds");
+  require(!zombie->hasLineOfSight(overworld, *targetPlayer),
+          "zombie hasLineOfSight returns false for target in other world");
+  require(!zombie->doHurtTarget(overworld, *targetPlayer),
+          "zombie doHurtTarget refuses target in other world");
+}
+
+void testAuditP2MaceSmashDamageKind() {
+  class DamageProbeEntity final : public LivingEntity {
+  public:
+    DamageProbeEntity() : LivingEntity("minecraft:cow") {}
+    bool hurtServer(World &world, const DamageSource &source,
+                    float amount) override {
+      lastKind = source.kind;
+      lastAmount = amount;
+      return LivingEntity::hurtServer(world, source, amount);
+    }
+    DamageKind lastKind = DamageKind::Generic;
+    float lastAmount = 0.0f;
+  };
+
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  auto player =
+      std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "MaceTester");
+  player->creative = false;
+  player->spectator = false;
+  player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::MACE, 1));
+  world.addEntity(player);
+
+  auto probe = std::make_shared<DamageProbeEntity>();
+  probe->setPos(5.5, 64.0, 4.5);
+  world.addEntity(probe);
+
+  // 1) Normal mace attack (fallDistance <= 1.5) uses DamageKind::PlayerAttack.
+  player->fallDistance = 0.0;
+  player->attackStrengthTicker = 100;
+  require(player->attack(world, *probe), "normal mace attack lands");
+  require(probe->lastKind == DamageKind::PlayerAttack,
+          "normal mace attack uses DamageKind::PlayerAttack");
+
+  // 2) Falling mace smash (fallDistance > 1.5 && !isFallFlying()) uses DamageKind::MaceSmash.
+  probe->invulnerableTime = 0;
+  probe->setHealth(probe->maxHealth());
+  probe->lastKind = DamageKind::Generic;
+  player->fallDistance = 4.0;
+  player->setSharedFlag(Entity::kFlagFallFlying, false);
+  player->attackStrengthTicker = 100;
+  require(player->attack(world, *probe), "mace smash attack lands");
+  require(probe->lastKind == DamageKind::MaceSmash,
+          "mace smash attack uses DamageKind::MaceSmash");
+
+  // 3) Elytra fall-flying disables smash -> falls back to DamageKind::PlayerAttack.
+  probe->invulnerableTime = 0;
+  probe->setHealth(probe->maxHealth());
+  probe->lastKind = DamageKind::Generic;
+  player->fallDistance = 4.0;
+  player->setSharedFlag(Entity::kFlagFallFlying, true);
+  player->attackStrengthTicker = 100;
+  require(player->attack(world, *probe), "elytra mace attack lands");
+  require(probe->lastKind == DamageKind::PlayerAttack,
+          "mace attack while fall-flying uses DamageKind::PlayerAttack");
+
+  // 4) Explicit minecraft:damage_type component overrides MaceSmash (26.1 ItemStack.java:1119).
+  {
+    ItemComponentData comp;
+    comp.extraComponents["minecraft:damage_type"] =
+        nbt::Tag::makeString("minecraft:magic");
+    ItemStack magicMace =
+        withItemComponents(itemStack(Items::MACE, 1), std::move(comp));
+    player->setItemSlot(EquipmentSlot::MainHand, std::move(magicMace));
+    probe->invulnerableTime = 0;
+    probe->setHealth(probe->maxHealth());
+    probe->lastKind = DamageKind::Generic;
+    player->fallDistance = 4.0;
+    player->setSharedFlag(Entity::kFlagFallFlying, false);
+    player->attackStrengthTicker = 100;
+    require(player->attack(world, *probe), "damage_type-overridden mace lands");
+    require(probe->lastKind == DamageKind::Magic,
+            "minecraft:damage_type component overrides MaceSmash");
+  }
+}
+
+void testAuditWave2CrossChunkRidingAndSectionRelocation() {
+  auto makeBlankChunk = [](const ChunkTicketPos &p) {
+    nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
+    root.value.put("DataVersion", num(3, 4786));
+    root.value.put("xPos", num(3, p.x));
+    root.value.put("zPos", num(3, p.z));
+    root.value.put("yPos", num(3, -4));
+    root.value.put("Status", str("minecraft:full"));
+    root.value.put("isLightOn", num(1, 1));
+    root.value.put("sections", nbtList(10, {}));
+    return terrain::encodeChunkNbt(root);
+  };
+
+  // 1) Cross-chunk riding tree:
+  //    (a) Evicting passenger's chunk does NOT detach passenger whose root is in loaded chunk.
+  //    (b) Evicting root's chunk recursively detaches cross-chunk passenger and reloads both.
+  {
+    auto terrain = std::make_shared<MemTerrainStore>();
+    auto entityStore = std::make_shared<MemEntityStore>();
+    for (int cx = -4; cx <= 3; ++cx)
+      for (int cz = -2; cz <= 2; ++cz)
+        terrain->setPayload({cx, cz}, makeBlankChunk({cx, cz}));
+
+    World world(-64, 320);
+    WorldChunkManager manager(world, terrain, 2, 4, {}, entityStore);
+    manager.setForced({-2, 0}, true); // keeps (0,0) loaded at level 33
+    manager.setForced({1, 0}, true);  // keeps (1,0) loaded at level 31
+    require(waitUntil(manager, world,
+                      [&] {
+                        return world.isChunkLoaded(0, 0) &&
+                               world.isChunkLoaded(1, 0);
+                      }),
+            "chunks (0,0) and (1,0) loaded for cross-chunk riding test");
+
+    // (a) Root vehicle in (0,0), passenger placed across border in (1,0).
+    auto rootIn0 = createMob(world, "minecraft:pig");
+    auto passIn1 = createMob(world, "minecraft:zombie");
+    rootIn0->setPos(15.5, 64.0, 8.5);
+    passIn1->setPos(17.5, 64.0, 8.5);
+    world.addEntity(rootIn0);
+    world.addEntity(passIn1);
+    require(passIn1->startRiding(*rootIn0, true, false),
+            "passenger mounts rootIn0");
+    world.moveEntityForManagedTest(*passIn1, Vec3{17.5, 64.0, 8.5});
+    const auto passIn1Uuid = passIn1->uuid;
+
+    manager.setForced({1, 0}, false);
+    require(waitUntil(manager, world,
+                      [&] {
+                        manager.serverTick(true, true);
+                        return !world.isChunkLoaded(1, 0);
+                      }),
+            "chunk (1,0) evicted while rootIn0 chunk (0,0) stays loaded");
+    require(world.hasEntityUuid(passIn1Uuid) && !passIn1->isRemoved(),
+            "passenger whose root vehicle is in loaded (0,0) is NOT detached on (1,0) eviction");
+
+    // Remove (a) pair cleanly, then test (b): root in (1,0), passenger in (0,0).
+    passIn1->discard();
+    rootIn0->discard();
+    world.tick(true);
+    passIn1.reset();
+    rootIn0.reset();
+
+    manager.setForced({1, 0}, true);
+    require(waitUntil(manager, world, [&] { return world.isChunkLoaded(1, 0); }),
+            "chunk (1,0) reloaded for root-in-(1,0) riding tree test");
+
+    std::weak_ptr<Entity> rootWeak;
+    std::weak_ptr<Entity> passWeak;
+    std::array<std::int32_t, 4> rootUuid{};
+    std::array<std::int32_t, 4> passUuid{};
+    {
+      auto rootIn1 = createMob(world, "minecraft:pig");
+      auto passIn0 = createMob(world, "minecraft:zombie");
+      rootIn1->setPos(17.5, 64.0, 8.5);
+      passIn0->setPos(15.5, 64.0, 8.5);
+      world.addEntity(rootIn1);
+      world.addEntity(passIn0);
+      require(passIn0->startRiding(*rootIn1, true, false),
+              "passenger mounts rootIn1");
+      world.moveEntityForManagedTest(*passIn0, Vec3{15.5, 64.0, 8.5});
+      rootWeak = rootIn1;
+      passWeak = passIn0;
+      rootUuid = rootIn1->uuid;
+      passUuid = passIn0->uuid;
+    }
+
+    manager.setForced({1, 0}, false);
+    require(waitUntil(manager, world,
+                      [&] {
+                        manager.serverTick(true, true);
+                        return !world.isChunkLoaded(1, 0);
+                      }),
+            "chunk (1,0) evicted while passenger coords are in loaded (0,0)");
+    require(world.isChunkLoaded(0, 0), "chunk (0,0) stayed loaded");
+    require(rootWeak.expired() && passWeak.expired(),
+            "both root vehicle and cross-chunk passenger unloaded & freed");
+    require(!world.hasEntityUuid(rootUuid) && !world.hasEntityUuid(passUuid),
+            "both root and cross-chunk passenger UUIDs detached from World");
+
+    // Reload (1,0) and verify both root vehicle and passenger restore with riding link.
+    manager.setForced({1, 0}, true);
+    require(waitUntil(manager, world,
+                      [&] {
+                        return world.isChunkLoaded(1, 0) &&
+                               world.hasEntityUuid(rootUuid) &&
+                               world.hasEntityUuid(passUuid);
+                      }),
+            "both root vehicle and passenger reload cleanly when (1,0) reloads");
+    bool linked = false;
+    for (const auto &e : world.entities) {
+      if (e && e->uuid == passUuid && e->getVehicle() &&
+          e->getVehicle()->uuid == rootUuid) {
+        linked = true;
+      }
+    }
+    require(linked, "reloaded passenger remains mounted on reloaded root vehicle");
+    require(manager.close().complete, "cross-chunk riding manager closes");
+  }
+
+  // 2) Allay immediate dynamic listener relocation on section change (before tick).
+  {
+    World world(-64, 320);
+    for (int cx = 0; cx <= 2; ++cx)
+      world.loadChunk(cx, 0);
+    auto allay =
+        std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+    require(allay != nullptr, "Allay created for immediate section move test");
+    allay->setPos(8.5, 64.0, 8.5);
+    world.addEntity(allay);
+    require(!allay->isDancing(), "Allay not dancing initially");
+
+    const Vec3 prev = allay->position;
+    allay->setPos(36.5, 64.0, 8.5); // chunk (2,0), far outside chunk (0,0) radius
+    world.synchronizeEntityAfterMove(*allay, prev);
+    // Fire JukeboxPlay in chunk (2,0) immediately BEFORE ticking the Allay.
+    world.gameEvent(GameEventId::JukeboxPlay, Pos{36, 64, 8});
+    require(allay->isDancing(),
+            "Allay receives JukeboxPlay immediately after section move before tick");
+  }
+}
+
+void testAuditWave2WardenCrossDimRaidAndItemAttributes() {
+  // 1) Warden cross-dim target/sonic boom guard & hurtServer preserves lastWorld_.
+  {
+    World overworld(overworldDimensionType());
+    World theEnd(endDimensionType());
+    overworld.loadChunk(0, 0);
+    theEnd.loadChunk(0, 0);
+
+    auto warden =
+        std::dynamic_pointer_cast<Warden>(createMob(overworld, "minecraft:warden"));
+    auto player = std::make_shared<ServerPlayer>(
+        theEnd, Vec3{4.5, 64.0, 4.5}, "EndVictim");
+    player->creative = false;
+    player->spectator = false;
+    warden->setPos(2.5, 64.0, 4.5);
+    overworld.addEntity(warden);
+    theEnd.addEntity(player);
+
+    require(!warden->canTargetEntity(player.get()),
+            "Warden::canTargetEntity rejects cross-dimension player");
+    const float hpBefore = player->health();
+    require(!player->hurtServer(overworld,
+                                DamageSource::fromKind(DamageKind::Magic,
+                                                       warden.get(), warden.get()),
+                                10.0f),
+            "LivingEntity::hurtServer rejects damage from wrong World");
+    require(player->health() == hpBefore && player->lastWorldPtr() == &theEnd,
+            "cross-dim hurtServer never overwrites target lastWorld_ or health");
+
+    // Even if AttackTarget memory is forcibly set to cross-dim player, sonic boom
+    // must not fire and target is cleared cleanly.
+    warden->brain().setMemory(MemoryModuleType::AttackTarget,
+                              std::weak_ptr<LivingEntity>(player));
+    warden->brain().setActiveActivityIfPossible(Activity::Fight);
+    for (int i = 0; i < 40; ++i)
+      overworld.tick(true);
+    require(player->health() == hpBefore && player->lastWorldPtr() == &theEnd,
+            "Warden sonic boom never damages cross-dimension target");
+  }
+
+  // 2) Raider dimension transfer unbinds from source Raid (members, leader, health).
+  {
+    World overworld(overworldDimensionType());
+    World theEnd(endDimensionType());
+    for (int cx = -1; cx <= 1; ++cx)
+      for (int cz = -1; cz <= 1; ++cz)
+        overworld.loadChunk(cx, cz);
+    for (int cx = 5; cx <= 7; ++cx)
+      for (int cz = -1; cz <= 1; ++cz)
+        theEnd.loadChunk(cx, cz);
+    overworld.setDifficulty(Difficulty::Normal);
+    overworld.pois().addWithTickets(PoiPos{0, 64, 0}, PoiTypeId::Home, 0);
+    overworld.setBlock(Pos{0, 64, 0}, Blocks::END_PORTAL.defaultState(), 3);
+
+    auto player = std::make_shared<ServerPlayer>(
+        overworld, Vec3{0.5, 64.0, 0.5}, "RaidOwner");
+    player->creative = false;
+    player->spectator = false;
+    player->addEffect(MobEffectInstance{MobEffectId::RaidOmen, 100, 0});
+    overworld.addEntity(player);
+    Raid *raid = overworld.raids().createOrExtendRaid(overworld, *player, Pos{0, 64, 0});
+    require(raid != nullptr, "raid created for cross-dim transfer test");
+
+    auto vind = std::dynamic_pointer_cast<Vindicator>(
+        createMob(overworld, "minecraft:vindicator"));
+    vind->setPos(0.5, 64.0, 0.5);
+    overworld.addEntity(vind);
+    vind->setPatrolLeader(true);
+    raid->setLeader(1, vind);
+    raid->joinRaid(overworld, 1, vind, std::nullopt, true);
+    require(raid->getTotalRaidersAlive() == 1 && raid->getLeader(1) != nullptr,
+            "vindicator joined raid as wave 1 leader");
+
+    auto findWorld = [&](std::string_view dim) -> World * {
+      if (dim == "minecraft:overworld")
+        return &overworld;
+      if (dim == "minecraft:the_end")
+        return &theEnd;
+      return nullptr;
+    };
+    require(teleportEntityThroughPortal(overworld, vind, Pos{0, 64, 0},
+                                        findWorld, {}, {}, {},
+                                        PortalKind::EndPortal),
+            "raider teleports to the_end");
+    require(vind->currentRaid() == nullptr,
+            "raider unbound from source raid on dimension transfer");
+    require(raid->getTotalRaidersAlive() == 0 && raid->getLeader(1) == nullptr,
+            "source raid removed migrated raider and cleared wave leader");
+  }
+
+  // 3) !minecraft:attribute_modifiers removes prototype weapon/armor stats in combat/equip.
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{4.5, 64.0, 4.5}, "AttrTester");
+    player->creative = false;
+    player->spectator = false;
+    world.addEntity(player);
+
+    // Weapon: normal diamond_sword vs !minecraft:attribute_modifiers diamond_sword.
+    ItemStack normalSword = itemStack(Items::DIAMOND_SWORD, 1);
+    ItemStack strippedSword =
+        withRemovedItemComponent(normalSword, "minecraft:attribute_modifiers");
+    player->setItemSlot(EquipmentSlot::MainHand, normalSword);
+    require(player->attributeValue(AttributeId::AttackSpeed) < 3.9,
+            "normal diamond_sword applies negative attack_speed modifier");
+    auto victim1 = createMob(world, "minecraft:cow");
+    victim1->setPos(5.5, 64.0, 4.5);
+    world.addEntity(victim1);
+    player->attackStrengthTicker = 100;
+    require(player->attack(world, *victim1), "normal sword hits victim1");
+    const float dmgNormal = victim1->maxHealth() - victim1->health();
+
+    player->setItemSlot(EquipmentSlot::MainHand, strippedSword);
+    require(std::abs(player->attributeValue(AttributeId::AttackSpeed) - 4.0) <
+                1.0e-5,
+            "!attribute_modifiers removes sword attack_speed modifier");
+    auto victim2 = createMob(world, "minecraft:cow");
+    victim2->setPos(5.5, 64.0, 4.5);
+    world.addEntity(victim2);
+    player->attackStrengthTicker = 100;
+    require(player->attack(world, *victim2), "stripped sword hits victim2");
+    const float dmgStripped = victim2->maxHealth() - victim2->health();
+    require(dmgNormal > 6.5f && std::abs(dmgStripped - 1.0f) < 1.0e-4f,
+            "!attribute_modifiers removes sword attack_damage bonus");
+
+    // Armor: normal diamond_chestplate vs !minecraft:attribute_modifiers diamond_chestplate.
+    ItemStack normalChest = itemStack(Items::DIAMOND_CHESTPLATE, 1);
+    ItemStack strippedChest =
+        withRemovedItemComponent(normalChest, "minecraft:attribute_modifiers");
+    player->setItemSlot(EquipmentSlot::Chest, normalChest);
+    require(player->armorValue() == 8 &&
+                std::abs(player->attributeValue(AttributeId::ArmorToughness) -
+                         2.0) < 1.0e-5,
+            "normal diamond_chestplate grants armor=8 and toughness=2");
+    player->setItemSlot(EquipmentSlot::Chest, strippedChest);
+    require(player->armorValue() == 0 &&
+                std::abs(player->attributeValue(AttributeId::ArmorToughness)) <
+                    1.0e-5,
+            "!attribute_modifiers removes diamond_chestplate armor & toughness");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -914,6 +1533,14 @@ int main(int argc, char **argv) {
       testAudit7MinecartsAndItemComponentsPersistence(scratch);
     });
     runTimed("audit14", testAudit14UnlitChunksAndMissingSections);
+    runTimed("p0_3_raid", testAuditP03RaidStopSurvivingRaiders);
+    runTimed("p0_4_allay", testAuditP04AllayChunkUnloadGameEventListener);
+    runTimed("p2_cross_dim_ai", testAuditP2CrossDimensionAiTarget);
+    runTimed("p2_mace_smash", testAuditP2MaceSmashDamageKind);
+    runTimed("wave2_riding_allay",
+             testAuditWave2CrossChunkRidingAndSectionRelocation);
+    runTimed("wave2_warden_raid_attr",
+             testAuditWave2WardenCrossDimRaidAndItemAttributes);
 
     std::cout << "audit fixes world tests passed\n";
     return 0;

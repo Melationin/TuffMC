@@ -698,6 +698,8 @@ void EntitySectionManager::onEntityMove(Entity &entity,
       ++entityCountsByChunk_[entityColumnKey(newChunkX, newChunkZ)];
     }
   }
+  if (world_ != nullptr && !entity.isRemoved())
+    entity.onSectionChanged(*world_);
 }
 
 void EntitySectionManager::onEntityRemove(Entity &entity) {

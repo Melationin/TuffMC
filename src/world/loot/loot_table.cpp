@@ -6,13 +6,20 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
+#include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/mob/end_mobs.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/livestock.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
@@ -664,34 +671,568 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
     }
   }
 
-  for (const auto &[compId, expected] : pred.exactComponents) {
-    if (compId == "minecraft:sheep/color") {
-      const auto *sheep = dynamic_cast<const Sheep *>(entity);
-      if (!sheep || dyeColorName(sheep->color()) != expected)
+  auto stripMinecraftNs = [](std::string_view s) noexcept -> std::string_view {
+    if (s.starts_with("minecraft:"))
+      s.remove_prefix(10);
+    return s;
+  };
+  auto matchesComponentString = [&](std::string_view actual,
+                                    const EntityComponentValueIR &expected) noexcept -> bool {
+    if (expected.kind != EntityComponentValueIR::Kind::String)
+      return false;
+    return actual == expected.stringValue ||
+           stripMinecraftNs(actual) == stripMinecraftNs(expected.stringValue);
+  };
+  auto rabbitVariantName = [](int id) noexcept -> std::string_view {
+    switch (id) {
+    case Rabbit::kVariantBrown:
+      return "brown";
+    case Rabbit::kVariantWhite:
+      return "white";
+    case Rabbit::kVariantBlack:
+      return "black";
+    case Rabbit::kVariantWhiteSplotched:
+      return "white_splotched";
+    case Rabbit::kVariantGold:
+      return "gold";
+    case Rabbit::kVariantSalt:
+      return "salt";
+    case Rabbit::kVariantEvil:
+      return "evil";
+    default:
+      return "brown";
+    }
+  };
+  auto foxVariantName = [](int id) noexcept -> std::string_view {
+    return id == 1 ? "snow" : "red";
+  };
+  auto parrotVariantName = [](int id) noexcept -> std::string_view {
+    switch (std::clamp(id, 0, 4)) {
+    case 0:
+      return "red_blue";
+    case 1:
+      return "blue";
+    case 2:
+      return "green";
+    case 3:
+      return "yellow_blue";
+    case 4:
+      return "gray";
+    default:
+      return "red_blue";
+    }
+  };
+  auto salmonSizeName = [](int id) noexcept -> std::string_view {
+    switch (std::clamp(id, 0, 2)) {
+    case 0:
+      return "small";
+    case 1:
+      return "medium";
+    case 2:
+      return "large";
+    default:
+      return "medium";
+    }
+  };
+  auto axolotlVariantName = [](Axolotl::Variant v) noexcept -> std::string_view {
+    switch (v) {
+    case Axolotl::Variant::Lucy:
+      return "lucy";
+    case Axolotl::Variant::Wild:
+      return "wild";
+    case Axolotl::Variant::Gold:
+      return "gold";
+    case Axolotl::Variant::Cyan:
+      return "cyan";
+    case Axolotl::Variant::Blue:
+      return "blue";
+    }
+    return "lucy";
+  };
+  auto horseVariantName = [](Horse::Variant v) noexcept -> std::string_view {
+    switch (v) {
+    case Horse::Variant::White:
+      return "white";
+    case Horse::Variant::Creamy:
+      return "creamy";
+    case Horse::Variant::Chestnut:
+      return "chestnut";
+    case Horse::Variant::Brown:
+      return "brown";
+    case Horse::Variant::Black:
+      return "black";
+    case Horse::Variant::Gray:
+      return "gray";
+    case Horse::Variant::DarkBrown:
+      return "dark_brown";
+    }
+    return "white";
+  };
+  auto llamaVariantName = [](Llama::Variant v) noexcept -> std::string_view {
+    switch (v) {
+    case Llama::Variant::Creamy:
+      return "creamy";
+    case Llama::Variant::White:
+      return "white";
+    case Llama::Variant::Brown:
+      return "brown";
+    case Llama::Variant::Gray:
+      return "gray";
+    }
+    return "creamy";
+  };
+  auto tropicalFishPatternName = [](int packed) noexcept -> std::string_view {
+    const int base = packed & 0xFF;
+    const int idx = (packed >> 8) & 0xFF;
+    if (base == 0) {
+      switch (idx) {
+      case 0:
+        return "kob";
+      case 1:
+        return "sunstreak";
+      case 2:
+        return "snooper";
+      case 3:
+        return "dasher";
+      case 4:
+        return "brinely";
+      case 5:
+        return "spotty";
+      default:
+        return "kob";
+      }
+    }
+    switch (idx) {
+    case 0:
+      return "flopper";
+    case 1:
+      return "stripey";
+    case 2:
+      return "glitter";
+    case 3:
+      return "blockfish";
+    case 4:
+      return "betty";
+    case 5:
+      return "clayfish";
+    default:
+      return "kob";
+    }
+  };
+
+  std::function<bool(const nbt::Tag &, const nbt::Tag &)> nbtEquals;
+  nbtEquals = [&](const nbt::Tag &a, const nbt::Tag &b) -> bool {
+    if (a.isString() && b.isString())
+      return a.asStringView() == b.asStringView();
+    if ((a.isByte() || a.isShort() || a.isInt() || a.isLong()) &&
+        (b.isByte() || b.isShort() || b.isInt() || b.isLong())) {
+      return a.asNumber() == b.asNumber();
+    }
+    if ((a.isFloat() || a.isDouble() || a.isByte() || a.isShort() || a.isInt() ||
+         a.isLong()) &&
+        (b.isFloat() || b.isDouble() || b.isByte() || b.isShort() || b.isInt() ||
+         b.isLong())) {
+      return std::abs(a.asReal() - b.asReal()) <= 1e-6;
+    }
+    if (a.isCompound() && b.isCompound()) {
+      const auto &am = a.asCompound();
+      const auto &bm = b.asCompound();
+      if (am.size() != bm.size())
         return false;
-    } else if (compId == "minecraft:mooshroom/variant") {
-      const auto *mooshroom = dynamic_cast<const Mooshroom *>(entity);
-      if (!mooshroom)
+      for (const auto &[k, av] : am) {
+        auto it = bm.find(k);
+        if (it == bm.end() || !nbtEquals(av, it->second))
+          return false;
+      }
+      return true;
+    }
+    if (a.isList() && b.isList()) {
+      const auto &al = a.asList();
+      const auto &bl = b.asList();
+      if (al.size() != bl.size())
         return false;
-      std::string_view exp = expected;
-      if (exp.starts_with("minecraft:"))
-        exp.remove_prefix(10);
-      if (mooshroom->variantName() != exp)
-        return false;
-    } else if (compId == "minecraft:frog/variant") {
-      const auto *frog = dynamic_cast<const Frog *>(entity);
-      if (!frog)
-        return false;
-      std::string norm = expected;
-      if (norm.find(':') == std::string::npos)
-        norm.insert(0, "minecraft:");
-      if (frog->variantName() != norm)
-        return false;
-    } else {
-      // TODO: remaining Entity DataComponents (e.g. `chicken/variant`)
-      // not yet stored on Entity instances in C++.
+      for (std::size_t i = 0; i < al.size(); ++i) {
+        if (!nbtEquals(al[i], bl[i]))
+          return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  auto matchesNbtComponentValue = [&](const nbt::Tag &tag,
+                                      const EntityComponentValueIR &expected,
+                                      bool allowDyeColor,
+                                      bool allowRabbitVariant) -> bool {
+    switch (expected.kind) {
+    case EntityComponentValueIR::Kind::String: {
+      if (tag.isString())
+        return matchesComponentString(tag.asStringView(), expected);
+      if (tag.isByte() || tag.isShort() || tag.isInt() || tag.isLong()) {
+        const std::int64_t v = tag.asNumber();
+        if (allowDyeColor && v >= 0 && v < 16 &&
+            matchesComponentString(dyeColorName(static_cast<std::uint8_t>(v)),
+                                   expected)) {
+          return true;
+        }
+        if (allowRabbitVariant &&
+            matchesComponentString(rabbitVariantName(static_cast<int>(v)),
+                                   expected)) {
+          return true;
+        }
+      }
       return false;
     }
+    case EntityComponentValueIR::Kind::Bool: {
+      if (tag.isByte())
+        return (tag.asNumber() != 0) == expected.boolValue;
+      return false;
+    }
+    case EntityComponentValueIR::Kind::Number: {
+      if (tag.isByte() || tag.isShort() || tag.isInt() || tag.isLong()) {
+        if (expected.isInteger)
+          return tag.asNumber() == expected.integerValue;
+        return std::abs(static_cast<double>(tag.asNumber()) -
+                        expected.numberValue) <= 1e-6;
+      }
+      if (tag.isFloat() || tag.isDouble()) {
+        return std::abs(tag.asReal() - expected.numberValue) <= 1e-6;
+      }
+      return false;
+    }
+    case EntityComponentValueIR::Kind::JsonObject:
+    case EntityComponentValueIR::Kind::JsonArray: {
+      if (tag.isString()) {
+        return tag.asStringView() == expected.rawJson ||
+               (!expected.textComponentPlain.empty() &&
+                tag.asStringView() == expected.textComponentPlain);
+      }
+      if (expected.nbtValue.has_value())
+        return nbtEquals(tag, *expected.nbtValue);
+      return false;
+    }
+    case EntityComponentValueIR::Kind::Null:
+      return false;
+    }
+    return false;
+  };
+  auto entityMatchesComponentPrefix = [&](std::string_view entityType,
+                                          std::string_view prefix) noexcept -> bool {
+    if (entityType == prefix ||
+        stripMinecraftNs(entityType) == stripMinecraftNs(prefix)) {
+      return true;
+    }
+    const std::string_view eShort = stripMinecraftNs(entityType);
+    const std::string_view pShort = stripMinecraftNs(prefix);
+    if (pShort == "villager" && eShort == "zombie_villager")
+      return true;
+    if (pShort == "llama" && eShort == "trader_llama")
+      return true;
+    return false;
+  };
+
+  std::optional<nbt::Tag> lazySaveData;
+  auto getEntitySaveData = [&]() -> const nbt::Tag & {
+    if (!lazySaveData.has_value()) {
+      nbt::Tag compound = nbt::Tag::makeCompound();
+      entity->addAdditionalSaveData(compound);
+      lazySaveData = std::move(compound);
+    }
+    return *lazySaveData;
+  };
+
+  for (const auto &[compId, expected] : pred.exactComponents) {
+    if (compId == "minecraft:custom_name") {
+      const auto &cn = entity->customName();
+      if (!cn.has_value())
+        return false;
+      if (expected.kind == EntityComponentValueIR::Kind::String) {
+        if (*cn != expected.stringValue && *cn != expected.rawJson)
+          return false;
+      } else if (expected.kind == EntityComponentValueIR::Kind::JsonObject ||
+                 expected.kind == EntityComponentValueIR::Kind::JsonArray) {
+        if (*cn != expected.rawJson && *cn != expected.textComponentPlain)
+          return false;
+      } else {
+        return false;
+      }
+      continue;
+    }
+    if (compId == "minecraft:sheep/color") {
+      const auto *sheep = dynamic_cast<const Sheep *>(entity);
+      if (!sheep ||
+          !matchesComponentString(dyeColorName(sheep->color()), expected)) {
+        return false;
+      }
+      continue;
+    }
+    if (compId == "minecraft:mooshroom/variant") {
+      const auto *mooshroom = dynamic_cast<const Mooshroom *>(entity);
+      if (!mooshroom ||
+          !matchesComponentString(mooshroom->variantName(), expected)) {
+        return false;
+      }
+      continue;
+    }
+    if (compId == "minecraft:frog/variant") {
+      const auto *frog = dynamic_cast<const Frog *>(entity);
+      if (!frog || !matchesComponentString(frog->variantName(), expected))
+        return false;
+      continue;
+    }
+    if (compId == "minecraft:zombie_nautilus/variant") {
+      const auto *zn = dynamic_cast<const ZombieNautilus *>(entity);
+      if (!zn || !matchesComponentString(zn->variant(), expected))
+        return false;
+      continue;
+    }
+    if (compId == "minecraft:rabbit/variant") {
+      if (const auto *rabbit = dynamic_cast<const Rabbit *>(entity)) {
+        if (!matchesComponentString(rabbitVariantName(rabbit->rabbitVariant()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:wolf/collar") {
+      if (const auto *wolf = dynamic_cast<const Wolf *>(entity)) {
+        const int c = wolf->collarColor();
+        if (c < 0 || c >= 16 ||
+            !matchesComponentString(dyeColorName(static_cast<std::uint8_t>(c)),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:cat/collar") {
+      if (const auto *cat = dynamic_cast<const Cat *>(entity)) {
+        const int c = cat->collarColor();
+        if (c < 0 || c >= 16 ||
+            !matchesComponentString(dyeColorName(static_cast<std::uint8_t>(c)),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:fox/variant") {
+      if (const auto *fox = dynamic_cast<const Fox *>(entity)) {
+        if (!matchesComponentString(foxVariantName(fox->variantId()), expected))
+          return false;
+        continue;
+      }
+    }
+    if (compId == "minecraft:parrot/variant") {
+      if (const auto *parrot = dynamic_cast<const Parrot *>(entity)) {
+        if (!matchesComponentString(parrotVariantName(parrot->variantId()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:salmon/size") {
+      if (const auto *salmon = dynamic_cast<const Salmon *>(entity)) {
+        if (!matchesComponentString(salmonSizeName(salmon->variantId()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:axolotl/variant") {
+      if (const auto *axolotl = dynamic_cast<const Axolotl *>(entity)) {
+        if (!matchesComponentString(axolotlVariantName(axolotl->variant()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:horse/variant") {
+      if (const auto *horse = dynamic_cast<const Horse *>(entity)) {
+        if (!matchesComponentString(horseVariantName(horse->variant()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:llama/variant") {
+      if (const auto *llama = dynamic_cast<const Llama *>(entity)) {
+        if (!matchesComponentString(llamaVariantName(llama->variant()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:shulker/color") {
+      if (const auto *shulker = dynamic_cast<const Shulker *>(entity)) {
+        const std::uint8_t c = shulker->getColor();
+        if (c >= 16 || !matchesComponentString(dyeColorName(c), expected))
+          return false;
+        continue;
+      }
+    }
+    if (compId == "minecraft:painting/variant") {
+      if (const auto *painting = dynamic_cast<const PaintingEntity *>(entity)) {
+        if (!matchesComponentString(painting->variant(), expected))
+          return false;
+        continue;
+      }
+    }
+    if (compId == "minecraft:villager/variant") {
+      if (const auto *villager = dynamic_cast<const Villager *>(entity)) {
+        if (!matchesComponentString(villagerTypeName(villager->villagerType()),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:tropical_fish/pattern") {
+      if (const auto *fish = dynamic_cast<const TropicalFish *>(entity)) {
+        if (!matchesComponentString(
+                tropicalFishPatternName(fish->getPackedVariant()), expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:tropical_fish/base_color") {
+      if (const auto *fish = dynamic_cast<const TropicalFish *>(entity)) {
+        const int c = (fish->getPackedVariant() >> 16) & 0xFF;
+        if (c < 0 || c >= 16 ||
+            !matchesComponentString(dyeColorName(static_cast<std::uint8_t>(c)),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (compId == "minecraft:tropical_fish/pattern_color") {
+      if (const auto *fish = dynamic_cast<const TropicalFish *>(entity)) {
+        const int c = (fish->getPackedVariant() >> 24) & 0xFF;
+        if (c < 0 || c >= 16 ||
+            !matchesComponentString(dyeColorName(static_cast<std::uint8_t>(c)),
+                                    expected)) {
+          return false;
+        }
+        continue;
+      }
+    }
+
+    const std::string_view shortComp = stripMinecraftNs(compId);
+    const std::size_t slashPos = compId.find('/');
+    const bool allowDye =
+        compId.ends_with("/color") || compId.ends_with("/collar") ||
+        compId.ends_with("/base_color") || compId.ends_with("/pattern_color");
+    const bool allowRabbitVariant = (compId == "minecraft:rabbit/variant");
+
+    // 1. Check explicit entity extraNbt `components` map or direct component key.
+    if (entity->extraNbt && entity->extraNbt->isCompound()) {
+      if (const nbt::Tag *compMap = entity->extraNbt->get("components");
+          compMap && compMap->isCompound()) {
+        const nbt::Tag *entry = compMap->get(compId);
+        if (!entry)
+          entry = compMap->get(shortComp);
+        if (entry) {
+          if (!matchesNbtComponentValue(*entry, expected, allowDye,
+                                        allowRabbitVariant)) {
+            return false;
+          }
+          continue;
+        }
+      }
+      if (const nbt::Tag *direct = entity->extraNbt->get(compId)) {
+        if (!matchesNbtComponentValue(*direct, expected, allowDye,
+                                      allowRabbitVariant)) {
+          return false;
+        }
+        continue;
+      }
+    }
+
+    // 2. Entity-scoped component `<entity>/<field>` (e.g., chicken/variant,
+    //    villager/variant, wolf/collar, shulker/color, painting/variant).
+    if (slashPos != std::string::npos) {
+      const std::string_view prefix(compId.data(), slashPos);
+      const std::string_view field(compId.data() + slashPos + 1,
+                                   compId.size() - slashPos - 1);
+      if (!entityMatchesComponentPrefix(entity->typeName(), prefix))
+        return false;
+
+      auto findFieldTag = [&](const nbt::Tag *root) -> const nbt::Tag * {
+        if (!root || !root->isCompound())
+          return nullptr;
+        if (const nbt::Tag *t = root->get(field))
+          return t;
+        if (field == "variant") {
+          for (const char *k : {"variant", "Variant", "Type", "RabbitType"}) {
+            if (const nbt::Tag *t = root->get(k))
+              return t;
+          }
+          if (const nbt::Tag *vd = root->get("VillagerData");
+              vd && vd->isCompound()) {
+            if (const nbt::Tag *t = vd->get("type"))
+              return t;
+          }
+        } else if (field == "collar") {
+          for (const char *k : {"CollarColor", "collar_color", "collar"}) {
+            if (const nbt::Tag *t = root->get(k))
+              return t;
+          }
+        } else if (field == "color") {
+          for (const char *k : {"Color", "color"}) {
+            if (const nbt::Tag *t = root->get(k))
+              return t;
+          }
+        } else if (field == "size") {
+          for (const char *k : {"type", "Size", "size"}) {
+            if (const nbt::Tag *t = root->get(k))
+              return t;
+          }
+        }
+        return nullptr;
+      };
+
+      const nbt::Tag *foundTag = findFieldTag(entity->extraNbt.get());
+      if (!foundTag)
+        foundTag = findFieldTag(&getEntitySaveData());
+      if (foundTag) {
+        if (!matchesNbtComponentValue(*foundTag, expected, allowDye,
+                                      allowRabbitVariant)) {
+          return false;
+        }
+        continue;
+      }
+
+      // Vanilla 26.1 default temperate variant for farm mobs without explicit NBT.
+      if (field == "variant" &&
+          (stripMinecraftNs(prefix) == "chicken" ||
+           stripMinecraftNs(prefix) == "cow" ||
+           stripMinecraftNs(prefix) == "pig")) {
+        if (!matchesComponentString("minecraft:temperate", expected))
+          return false;
+        continue;
+      }
+      return false;
+    }
+
+    // 3. Generic top-level component lookup in extraNbt (e.g. custom_data or custom keys).
+    if (entity->extraNbt && entity->extraNbt->isCompound()) {
+      if (const nbt::Tag *t = entity->extraNbt->get(shortComp)) {
+        if (!matchesNbtComponentValue(*t, expected, allowDye,
+                                      allowRabbitVariant)) {
+          return false;
+        }
+        continue;
+      }
+    }
+    return false;
   }
   return true;
 }

@@ -3123,6 +3123,287 @@ void precomputedAdoptionAndOcclusionTable() {
           "precomputed chunk with unsupportedCells > 0 stays protocolReady == false");
 }
 
+void unloadedChunksShrinkHistoricalVersionMapsAndAdvanceEpoch() {
+  LightWorkerOptions options;
+  options.batchWindowMs = 0;
+  LightService service(0, 2, options);
+
+  constexpr int kChunkCount = 500;
+  std::uint64_t firstCoordEpoch = 0;
+  std::uint64_t firstCoordGen = 0;
+  for (int i = 0; i < kChunkCount; ++i) {
+    auto fixture = makeFixtureChunk(i, 0, 0, 2);
+    const std::uint64_t gen = service.submitChunk(inputFor(fixture));
+    require(gen != 0, "historical map test submit succeeds");
+    if (i == 0)
+      firstCoordGen = gen;
+  }
+  require(service.flushAndWait(std::chrono::seconds(5)),
+          "500 distinct chunks flush cleanly");
+  service.drainPublished();
+  const auto firstSnap = service.latestLayerChunk(LightLayer::Block, 0, 0);
+  require(firstSnap && firstSnap->lifecycleEpoch != 0,
+          "chunk (0,0) gets non-zero lifecycleEpoch");
+  firstCoordEpoch = firstSnap->lifecycleEpoch;
+  const auto loadedMem = service.memoryBreakdownForTesting();
+  require(loadedMem.directChunkCount == kChunkCount &&
+              loadedMem.mapOverheadBytes > 32768,
+          "loaded 500 chunks occupy expected internal maps");
+
+  for (int i = 0; i < kChunkCount; ++i)
+    require(service.unloadChunk(i, 0), "unload historical coordinate succeeds");
+  require(service.flushAndWait(std::chrono::seconds(5)),
+          "500 unloads flush cleanly");
+  service.drainPublished();
+
+  const auto unloadedMem = service.memoryBreakdownForTesting();
+  require(unloadedMem.directChunkCount == 0 &&
+              unloadedMem.latestBlockChunks == 0 &&
+              unloadedMem.latestSkyChunks == 0 &&
+              unloadedMem.workerBlockChunks == 0 &&
+              unloadedMem.workerSkyChunks == 0,
+          "all 500 chunk snapshots and direct metadata released");
+  require(unloadedMem.mapOverheadBytes < 4096,
+          "internal version/processed maps shrink back near zero after unload (got " +
+              std::to_string(unloadedMem.mapOverheadBytes) + "B)");
+
+  // waitForChunk on an already-unloaded coordinate must return cleanly without hanging.
+  require(service.waitForChunk(0, 0, firstCoordGen,
+                               std::chrono::milliseconds(500)),
+          "waitForChunk on unloaded chunk returns cleanly");
+
+  // Reloading a previously unloaded coordinate must still obtain a strictly larger epoch.
+  auto reloadedFixture = makeFixtureChunk(0, 0, 0, 2);
+  const std::uint64_t reloadGen =
+      service.submitChunk(inputFor(reloadedFixture));
+  require(reloadGen != 0, "reload previously unloaded coordinate succeeds");
+  require(service.waitForChunk(0, 0, reloadGen, std::chrono::seconds(2)),
+          "reloaded coordinate waits cleanly");
+  service.drainPublished();
+  const auto reloadedSnap = service.latestLayerChunk(LightLayer::Block, 0, 0);
+  require(reloadedSnap && reloadedSnap->lifecycleEpoch > firstCoordEpoch,
+          "reloaded coordinate gets strictly larger monotonic lifecycleEpoch");
+}
+
+void persistedChunkPropagatedFromNeighborPropagatesToNextPersistedNeighbor() {
+  LightWorkerOptions options;
+  options.batchWindowMs = 0;
+  LightService service(0, 2, options);
+
+  auto makeDarkRoofedPersisted = [&](int cx, int cz) {
+    auto roofChunk = makeFixtureChunk(cx, cz, 0, 2);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        setCell(*roofChunk, 1, {x, 6, z}, Blocks::STONE.defaultState());
+    LightChunkInput input = inputFor(roofChunk);
+    PersistedChunkLight saved;
+    saved.isLightOn = true;
+    input.persistedLight = std::move(saved);
+    return input;
+  };
+
+  // Load persisted dark chunk (0,0) first.
+  require(service.submitChunk(makeDarkRoofedPersisted(0, 0)) != 0,
+          "submit persisted (0,0)");
+  require(service.flushAndWait(std::chrono::seconds(2)), "flush persisted (0,0)");
+  service.drainPublished();
+
+  // Load non-persisted bright chunk (-1,0) with a lamp at (-1,20,15) so block
+  // light propagates into persisted (0,0) at (0,20,15)=14 on its south border.
+  auto brightWest = makeFixtureChunk(-1, 0, 0, 2);
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      setCell(*brightWest, 1, {x, 6, z}, Blocks::STONE.defaultState());
+  setCell(*brightWest, 1, {15, 4, 15},
+          Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+  require(service.submitChunk(inputFor(brightWest)) != 0,
+          "submit non-persisted bright (-1,0)");
+  require(service.flushAndWait(std::chrono::seconds(2)),
+          "flush propagation from (-1,0) into persisted (0,0)");
+  service.drainPublished();
+
+  auto snap0Block = service.latestLayerChunk(LightLayer::Block, 0, 0);
+  require(snap0Block && blockLightAt(snap0Block, 0, 20, 15) == 14,
+          "persisted (0,0) receives BlockLight=14 from (-1,0) at (0,20,15)");
+
+  // Now load persisted dark chunk (0,1) south of (0,0). Because (0,0) was modified
+  // by propagation, it must no longer be skipped as untouched persisted light, so
+  // (0,20,16) in (0,1) must receive BlockLight=13!
+  require(service.submitChunk(makeDarkRoofedPersisted(0, 1)) != 0,
+          "submit persisted (0,1)");
+  require(service.flushAndWait(std::chrono::seconds(2)),
+          "flush persisted (0,1) boundary propagation");
+  service.drainPublished();
+
+  auto snapSouthBlock = service.latestLayerChunk(LightLayer::Block, 0, 1);
+  require(snapSouthBlock && blockLightAt(snapSouthBlock, 0, 20, 16) == 13,
+          "propagation-dirtied persisted (0,0) seeds newly loaded persisted (0,1) to 13 (got " +
+              std::to_string(snapSouthBlock ? blockLightAt(snapSouthBlock, 0, 20, 16) : -1) +
+              ")");
+}
+
+void explicitReusedEpochRejectsStalePreviousLifecycleSnapshots() {
+  LightWorkerOptions options;
+  options.batchWindowMs = 0;
+  LightService service(0, 2, options);
+
+  // Lifecycle 1: chunk (6,0) with a bright lamp and explicit epoch 7.
+  auto brightChunk = makeFixtureChunk(6, 0, 0, 2);
+  setCell(*brightChunk, 0, {8, 8, 8},
+          Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+  LightChunkInput first = inputFor(brightChunk);
+  first.lifecycleEpoch = 7;
+  require(service.submitChunk(std::move(first)) != 0,
+          "submit bright lifecycle 1 with explicit epoch 7");
+  // Wait for worker to finish and push bright snapshot into resultQueue,
+  // intentionally WITHOUT calling drainPublished().
+  require(service.flushAndWait(std::chrono::seconds(2)),
+          "bright lifecycle 1 publishes into resultQueue");
+
+  // Pause worker, unload (6,0), and immediately reload an EMPTY dark chunk
+  // reusing the EXACT SAME explicit epoch 7.
+  service.pauseForTesting();
+  require(service.unloadChunk(6, 0), "unload lifecycle 1");
+  auto darkChunk = makeFixtureChunk(6, 0, 0, 2);
+  LightChunkInput second = inputFor(darkChunk);
+  second.lifecycleEpoch = 7;
+  require(service.submitChunk(std::move(second)) != 0,
+          "submit dark lifecycle 2 reusing explicit epoch 7");
+
+  // Drain now: the undrained bright snapshot from lifecycle 1 (also epoch 7!)
+  // must be rejected as stale via internalLifecycleId, never admitted!
+  const std::uint64_t staleBefore = service.stats().stalePublications;
+  service.drainPublished();
+  require(service.latestLayerChunk(LightLayer::Block, 6, 0) == nullptr,
+          "stale snapshot from previous lifecycle with reused epoch 7 must not be admitted");
+  require(service.stats().stalePublications > staleBefore,
+          "reused-epoch stale snapshot increments stalePublications");
+
+  // Now let lifecycle 2 run and publish, verifying it publishes dark light at epoch 7.
+  service.resumeForTesting();
+  require(service.flushAndWait(std::chrono::seconds(2)),
+          "dark lifecycle 2 flushes cleanly");
+  service.drainPublished();
+  const auto snap2 = service.latestLayerChunk(LightLayer::Block, 6, 0);
+  require(snap2 && snap2->lifecycleEpoch == 7 &&
+              blockLightAt(snap2, 6 * 16 + 8, 8, 8) == 0,
+          "lifecycle 2 with reused epoch 7 publishes clean dark snapshot");
+
+  // Also verify simultaneous undrained snapshots (old + new both in resultQueue
+  // before drainPublished) do not coalesce across internalLifecycleId.
+  auto brightAgain = makeFixtureChunk(7, 0, 0, 2);
+  setCell(*brightAgain, 0, {4, 4, 4},
+          Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+  LightChunkInput l1 = inputFor(brightAgain);
+  l1.lifecycleEpoch = 7;
+  require(service.submitChunk(std::move(l1)) != 0, "submit (7,0) bright epoch 7");
+  require(service.flushAndWait(std::chrono::seconds(2)), "publish (7,0) bright");
+  require(service.unloadChunk(7, 0), "unload (7,0) bright");
+  auto darkAgain = makeFixtureChunk(7, 0, 0, 2);
+  LightChunkInput l2 = inputFor(darkAgain);
+  l2.lifecycleEpoch = 7;
+  require(service.submitChunk(std::move(l2)) != 0, "submit (7,0) dark epoch 7");
+  require(service.flushAndWait(std::chrono::seconds(2)), "publish (7,0) dark");
+  service.drainPublished();
+  const auto snap7 = service.latestLayerChunk(LightLayer::Block, 7, 0);
+  require(snap7 && snap7->lifecycleEpoch == 7 &&
+              blockLightAt(snap7, 7 * 16 + 4, 4, 4) == 0 &&
+              snap7->deltaBaseRevision == 0,
+          "reused epoch 7 starts a fresh protocol baseline without stale delta coalescing");
+}
+
+void sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet() {
+  LightWorkerOptions options;
+  options.batchWindowMs = 0;
+  LightService service(0, 2, options);
+
+  auto setNibble = [](std::array<std::uint8_t, 2048> &layer, int lx, int ly,
+                      int lz, int value) {
+    const std::size_t idx = lightIndex(lx, ly, lz);
+    const std::uint8_t prev = layer[idx >> 1];
+    layer[idx >> 1] =
+        (idx & 1u)
+            ? static_cast<std::uint8_t>((prev & 0x0Fu) |
+                                        ((value & 0x0Fu) << 4))
+            : static_cast<std::uint8_t>((prev & 0xF0u) | (value & 0x0Fu));
+  };
+
+  auto makeDarkRoofedPersisted = [&](int cx, int cz) {
+    auto roofChunk = makeFixtureChunk(cx, cz, 0, 2);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        setCell(*roofChunk, 1, {x, 6, z}, Blocks::STONE.defaultState());
+    LightChunkInput input = inputFor(roofChunk);
+    PersistedChunkLight saved;
+    saved.isLightOn = true;
+    input.persistedLight = std::move(saved);
+    return input;
+  };
+
+  // Load persisted B=(0,0) with an existing persisted border BlockLight=12 at
+  // its east face (15,20,8).
+  {
+    auto bChunk = makeFixtureChunk(0, 0, 0, 2);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        setCell(*bChunk, 1, {x, 6, z}, Blocks::STONE.defaultState());
+    LightChunkInput bInput = inputFor(bChunk);
+    PersistedChunkLight saved;
+    saved.isLightOn = true;
+    PersistedLightSection sec1;
+    sec1.sectionY = 1;
+    sec1.blockLight.emplace().fill(0);
+    setNibble(*sec1.blockLight, 15, 4, 8, 12);
+    saved.sections.push_back(std::move(sec1));
+    bInput.persistedLight = std::move(saved);
+    require(service.submitChunk(std::move(bInput)) != 0,
+            "submit persisted B=(0,0)");
+    require(service.flushAndWait(std::chrono::seconds(2)),
+            "flush persisted B=(0,0)");
+    service.drainPublished();
+  }
+
+  // In a single batch (paused), load:
+  // - non-persisted bright A=(-1,0) with lamps at (-1,20,8) and (-1,20,15):
+  //   (-1,20,8) propagates into B's west face and dirties B without reaching x=15;
+  //   (-1,20,15) propagates to B's south-west border (0,20,15)=14;
+  // - persisted dark C=(1,0) east of B;
+  // - persisted dark D=(0,1) south of B.
+  service.pauseForTesting();
+  auto brightA = makeFixtureChunk(-1, 0, 0, 2);
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      setCell(*brightA, 1, {x, 6, z}, Blocks::STONE.defaultState());
+  setCell(*brightA, 1, {15, 4, 8},
+          Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+  setCell(*brightA, 1, {15, 4, 15},
+          Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+  require(service.submitChunk(inputFor(brightA)) != 0,
+          "submit same-batch non-persisted A=(-1,0)");
+  require(service.submitChunk(makeDarkRoofedPersisted(1, 0)) != 0,
+          "submit same-batch persisted C=(1,0)");
+  require(service.submitChunk(makeDarkRoofedPersisted(0, 1)) != 0,
+          "submit same-batch persisted D=(0,1)");
+
+  // One single resume + flushAndWait must propagate BOTH:
+  // 1) B's east face (15,20,8)=12 -> C's (16,20,8)=11 via boundary re-seeding
+  //    when B leaves persistedLightChunks;
+  // 2) A->B->D across (0,20,15)=14 -> (0,20,16)=13.
+  service.resumeForTesting();
+  require(service.flushAndWait(std::chrono::seconds(2)),
+          "single flushAndWait converges same-batch persisted boundary re-seed");
+  service.drainPublished();
+
+  const auto snapC = service.latestLayerChunk(LightLayer::Block, 1, 0);
+  const auto snapD = service.latestLayerChunk(LightLayer::Block, 0, 1);
+  require(snapC && blockLightAt(snapC, 16, 20, 8) == 11,
+          "same-batch persisted C=(1,0) receives re-seeded boundary light 11 from B=(0,0) (got " +
+              std::to_string(snapC ? blockLightAt(snapC, 16, 20, 8) : -1) + ")");
+  require(snapD && blockLightAt(snapD, 0, 20, 16) == 13,
+          "same-batch persisted D=(0,1) receives propagated light 13 via B=(0,0) (got " +
+              std::to_string(snapD ? blockLightAt(snapD, 0, 20, 16) : -1) + ")");
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3168,6 +3449,10 @@ int main(int argc, char **argv) {
     runTest(lowMemoryDirectLightParityAndConcurrency);
     runTest(installRebindsLightGeometryWithoutRecompute);
     runTest(precomputedAdoptionAndOcclusionTable);
+    runTest(unloadedChunksShrinkHistoricalVersionMapsAndAdvanceEpoch);
+    runTest(persistedChunkPropagatedFromNeighborPropagatesToNextPersistedNeighbor);
+    runTest(explicitReusedEpochRejectsStalePreviousLifecycleSnapshots);
+    runTest(sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

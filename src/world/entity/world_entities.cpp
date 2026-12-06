@@ -82,6 +82,7 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
                                   entity->uuid, false);
   if (observers().entityAddedObserver)
     observers().entityAddedObserver(*entity);
+  entity->lastWorld_ = this;
   entity->onAddedToWorld(*this);
   return entity;
 }
@@ -150,9 +151,11 @@ bool World::detachEntityForDimensionTransfer(
                                   entity->uuid, true);
   if (entity->isPlayer())
     playerGrid_.remove(*entity);
+  prepareEntityDimensionTransfer(*this, *entity);
   notifyEntityRemoved(*entity);
   entityManager_->detachEntity(*entity);
   entities.erase(it);
+  entity->lastWorld_ = nullptr;
   entity->removed_ = false;
   entity->removalObserved_ = false;
   return true;
@@ -610,8 +613,8 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
   for (const Entity *entity : entities) {
     if (!entity || entity->isPlayer())
       continue;
-    // 乘客随载具的 Passengers 一起保存；若在此重复记录会把同一 UUID 写两次。
-    if (entity->isPassenger() && !entity->getRootVehicle().isPlayer())
+    // 乘客随载具的 Passengers 一起保存；骑乘玩家或跨区块载具的乘客均不由本区块单独持久化。
+    if (entity->isPassenger())
       continue;
     if (const auto *tnt = dynamic_cast<const PrimedTnt *>(entity)) {
       if (tnt->uuid == entity_codec::EntityUuid{} || tnt->usedPortal ||

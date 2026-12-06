@@ -936,6 +936,14 @@ RootTag parseRoot(std::span<const uint8_t> data) {
   thread_local std::vector<Compound::value_type> tlScratch;
   if (tlScratch.capacity() < 128)
     tlScratch.reserve(128);
+  struct ScratchCapacityGuard {
+    std::vector<Compound::value_type> &s;
+    ~ScratchCapacityGuard() {
+      if (s.empty() && s.capacity() > 4096) {
+        std::vector<Compound::value_type>().swap(s);
+      }
+    }
+  } scratchCapacityGuard{tlScratch};
 
   const std::size_t initialSlab =
       std::clamp<std::size_t>(data.size(), 2048, 98304);
@@ -960,9 +968,6 @@ RootTag parseRoot(std::span<const uint8_t> data) {
     throw Error("trailing NBT data");
   arena->finishBuilding(r.arenaCompounds);
   arenaGuard.dismiss();
-  if (tlScratch.capacity() > 4096) {
-    std::vector<Compound::value_type>().swap(tlScratch);
-  }
   return result;
 }
 

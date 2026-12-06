@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <span>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "tuff/core/hash.hpp"
@@ -40,6 +42,11 @@ struct WorldClockState {
   bool paused = false;
 };
 enum class BuiltinWorldClock : std::uint8_t { Overworld, TheEnd };
+// 对应原版 ClockTimeMarker（用于睡眠跳过夜晚时的 minecraft:wake_up_from_sleep 判定）。
+struct ClockTimeMarkerSpec {
+  int ticks = 0;
+  std::optional<int> periodTicks;
+};
 // 对应原版 ServerClockManager 内核及 26.1 版本 data/minecraft/world_clocks.dat SavedData 中已支持的部分。
 // 存在原因：26.1 将时间系统从单纯的 gameTime 拆分为独立时钟，且存档中可能带有未知的自定义时钟或扩展字段；
 // 本类内部保留完整 NBT 文档，修改已支持时钟时绝不丢弃未识别的顶层数据、时钟条目与字段。
@@ -48,11 +55,38 @@ public:
   WorldClocks();
   // 文件不存在时返回默认时钟；文件畸形或 DataVersion != 4786 时抛 `nbt::Error`。
   static WorldClocks load(const std::filesystem::path &path);
+  static std::string_view builtinClockId(BuiltinWorldClock clock) noexcept;
+
   const WorldClockState &state(BuiltinWorldClock clock) const;
+  const WorldClockState *findClock(std::string_view clockId) const noexcept;
+  bool hasClock(std::string_view clockId) const noexcept {
+    return findClock(clockId) != nullptr;
+  }
+  const std::map<std::string, WorldClockState, std::less<>> &
+  clocks() const noexcept {
+    return clocks_;
+  }
+  // 注册一个尚未存在的自定义时钟（不标记 dirty，供维度加载期登记默认时钟使用）。
+  void ensureClock(std::string_view clockId,
+                   const WorldClockState &initialState = {});
+
+  // 注册或清除时钟对应的 `minecraft:wake_up_from_sleep` 时间标记（默认仅内置 Overworld 持有 {0, 24000}）。
+  void registerWakeUpMarker(std::string_view clockId,
+                            ClockTimeMarkerSpec marker = {0, 24000});
+  void clearWakeUpMarker(std::string_view clockId);
+  bool hasWakeUpMarker(std::string_view clockId) const noexcept {
+    return findWakeUpMarker(clockId) != nullptr;
+  }
+  const ClockTimeMarkerSpec *
+  findWakeUpMarker(std::string_view clockId) const noexcept;
+
   // 仅当请求的状态与当前状态存在差异时返回 true 并标记脏状态；随后在 saveIfDirty 成功时写盘。
   bool setClock(BuiltinWorldClock clock, const WorldClockState &state);
-  // 推进时钟到下一个 `minecraft:wake_up_from_sleep` 清晨边界（24000 刻的下一个整数倍，并清零 partialTick）。
+  bool setClock(std::string_view clockId, const WorldClockState &state);
+  // 仅当目标时钟存在且注册了 `minecraft:wake_up_from_sleep` 标记时推进时钟并清零 partialTick；
+  // 未注册该标记的时钟保持不变并返回 false（对齐 26.1 ServerClockManager.moveToTimeMarker）。
   bool skipToWakeUpFromSleep(BuiltinWorldClock clock = BuiltinWorldClock::Overworld);
+  bool skipToWakeUpFromSleep(std::string_view clockId);
   // 遵循原版推进顺序：MinecraftServer.tickChildren 仅在 tick-rate 管理器正常运行（runsNormally）时
   // 调用 clocks.tick，再由 ServerClockManager.tick 结合 advanceTime 规则决定是否推进时钟。
   void tick(bool runsNormally, bool advanceTime);
@@ -62,7 +96,8 @@ public:
   void loadFromDocument(const nbt::RootTag &root) override;
   void saveToDocument(nbt::RootTag &document) const override;
 private:
-  std::array<WorldClockState, 2> states_{};
+  std::map<std::string, WorldClockState, std::less<>> clocks_;
+  std::map<std::string, ClockTimeMarkerSpec, std::less<>> wakeUpMarkers_;
 };
 
 // 聚合跨维度共享的世界级元数据，供多维度运行时初始化、/time 控制与存档回写共享。

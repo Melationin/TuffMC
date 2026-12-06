@@ -9,6 +9,7 @@
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -148,30 +149,39 @@ StoreWriteResult RegionFileStore::writeChunk(
   }
 }
 
-void RegionFileStore::syncAll() {
-  if (cache_)
-    cache_->syncAll();
+bool RegionFileStore::syncAll(std::string *errorOut) {
+  if (!cache_)
+    return true;
+  return cache_->syncAll(errorOut);
 }
 
 struct SerializedChunkStore::Impl {
+  struct KeyVersionState {
+    std::uint64_t version = 0;
+    std::uint64_t seq = 0;
+  };
   struct CacheEntry {
     ChunkTicketPos position;
     std::vector<std::uint8_t> bytes;
     int timestampSeconds = 0;
     std::uint64_t version = 0;
+    std::uint64_t seq = 0;
     bool flushed = false;
     bool failed = false;
-    bool queued = false;
+    std::uint64_t queuedSeq = 0;
+    bool inFlushedList = false;
+    std::list<std::uint64_t>::iterator flushedIt{};
   };
   struct PendingWrite {
     ChunkTicketPos position;
     std::uint64_t key = 0;
     std::uint64_t version = 0;
+    std::uint64_t seq = 0;
     std::size_t autoRetriesRemaining = 0;
   };
-  struct FlushedRef {
-    std::uint64_t key = 0;
-    std::uint64_t version = 0;
+  struct FailureEntry {
+    AsyncChunkWriteFailure info;
+    std::uint64_t seq = 0;
   };
 
   Impl(std::shared_ptr<RawChunkStore> innerStore, std::size_t retained,
@@ -201,78 +211,113 @@ struct SerializedChunkStore::Impl {
            static_cast<std::uint32_t>(position.z);
   }
 
-  std::uint64_t putCacheLocked(const ChunkTicketPos &position,
-                               std::uint64_t key,
-                               std::vector<std::uint8_t> bytes,
-                               int timestampSeconds) {
-    const std::uint64_t ver = ++latestVersions[key];
-    auto [it, inserted] = cache.try_emplace(key);
-    if (!inserted && it->second.flushed)
+  void detachFlushedLocked(CacheEntry &entry) {
+    if (entry.inFlushedList) {
+      flushedList.erase(entry.flushedIt);
+      entry.inFlushedList = false;
       --flushedCount;
+    }
+  }
+
+  void pruneVersionIfIdleLocked(std::uint64_t key) {
+    if (cache.contains(key) || failures.contains(key) ||
+        inFlightPerKey.contains(key)) {
+      return;
+    }
+    latestVersions.erase(key);
+    maybeShrinkEmptyMap(latestVersions);
+    maybeShrinkEmptyMap(inFlightPerKey);
+    maybeShrinkEmptyMap(cache);
+  }
+
+  void releaseInFlightLocked(std::uint64_t key) {
+    auto it = inFlightPerKey.find(key);
+    if (it != inFlightPerKey.end()) {
+      if (it->second <= 1)
+        inFlightPerKey.erase(it);
+      else
+        --it->second;
+    }
+    pruneVersionIfIdleLocked(key);
+  }
+
+  KeyVersionState putCacheLocked(const ChunkTicketPos &position,
+                                 std::uint64_t key,
+                                 std::vector<std::uint8_t> bytes,
+                                 int timestampSeconds) {
+    KeyVersionState &vstate = latestVersions[key];
+    ++vstate.version;
+    vstate.seq = ++nextWriteSeq;
+    const KeyVersionState assigned = vstate;
+    auto [it, inserted] = cache.try_emplace(key);
+    if (!inserted)
+      detachFlushedLocked(it->second);
     it->second.position = position;
     it->second.bytes = std::move(bytes);
     it->second.timestampSeconds = timestampSeconds;
-    it->second.version = ver;
+    it->second.version = assigned.version;
+    it->second.seq = assigned.seq;
     it->second.flushed = false;
     it->second.failed = false;
-    return ver;
+    it->second.queuedSeq = 0;
+    return assigned;
   }
 
-  void markFlushedLocked(std::uint64_t key, std::uint64_t ver) {
+  void markFlushedLocked(std::uint64_t key, std::uint64_t seq) {
     auto it = cache.find(key);
-    if (it != cache.end() && it->second.version == ver &&
-        !it->second.flushed) {
+    if (it != cache.end() && it->second.seq == seq && !it->second.flushed) {
       it->second.flushed = true;
       it->second.failed = false;
-      flushedQueue.push_back({key, ver});
-      ++flushedCount;
+      if (it->second.inFlushedList) {
+        flushedList.splice(flushedList.end(), flushedList, it->second.flushedIt);
+      } else {
+        flushedList.push_back(key);
+        it->second.flushedIt = std::prev(flushedList.end());
+        it->second.inFlushedList = true;
+        ++flushedCount;
+      }
     }
-    while (!flushedQueue.empty()) {
-      const FlushedRef &front = flushedQueue.front();
-      auto fit = cache.find(front.key);
-      const bool live = fit != cache.end() &&
-                        fit->second.version == front.version &&
-                        fit->second.flushed;
-      if (!live) {
-        flushedQueue.pop_front();
-        continue;
-      }
-      if (flushedCount > retainedChunks) {
+    while (flushedCount > retainedChunks && !flushedList.empty()) {
+      const std::uint64_t victimKey = flushedList.front();
+      flushedList.pop_front();
+      --flushedCount;
+      auto fit = cache.find(victimKey);
+      if (fit != cache.end()) {
+        fit->second.inFlushedList = false;
         cache.erase(fit);
-        --flushedCount;
-        flushedQueue.pop_front();
-        continue;
       }
-      break;
+      pruneVersionIfIdleLocked(victimKey);
     }
   }
 
   void markWriteOutcomeLocked(std::uint64_t key, const ChunkTicketPos &position,
-                              std::uint64_t version, bool wrote,
-                              const std::string &detail) {
+                              std::uint64_t version, std::uint64_t seq,
+                              bool wrote, const std::string &detail) {
     const auto vit = latestVersions.find(key);
-    if (vit != latestVersions.end() && version < vit->second) {
-      // Stale older version completion must never clear a newer failure or
-      // overwrite a newer version's outcome.
+    if (vit != latestVersions.end() && seq < vit->second.seq) {
+      // Stale older write completion must never clear a newer failure or
+      // overwrite a newer write's outcome.
       return;
     }
     if (wrote) {
       failures.erase(key);
-      markFlushedLocked(key, version);
+      markFlushedLocked(key, seq);
       return;
     }
     auto [fit, inserted] = failures.try_emplace(key);
-    if (inserted || fit->second.version != version) {
-      fit->second.position = position;
-      fit->second.version = version;
-      fit->second.attempts = 1;
+    if (inserted || fit->second.seq != seq) {
+      fit->second.info.position = position;
+      fit->second.info.version = version;
+      fit->second.info.attempts = 1;
+      fit->second.seq = seq;
     } else {
-      ++fit->second.attempts;
+      ++fit->second.info.attempts;
     }
-    fit->second.detail =
+    fit->second.info.detail =
         detail.empty() ? "chunk store write returned wrote=false" : detail;
     auto it = cache.find(key);
-    if (it != cache.end() && it->second.version == version) {
+    if (it != cache.end() && it->second.seq == seq) {
+      detachFlushedLocked(it->second);
       it->second.flushed = false;
       it->second.failed = true;
     }
@@ -301,20 +346,30 @@ struct SerializedChunkStore::Impl {
                               std::span<const std::uint8_t> bytes,
                               int timestampSeconds) {
     const std::uint64_t key = packKey(position);
-    std::uint64_t ver = 0;
+    KeyVersionState assigned{};
     {
       std::lock_guard lock(mutex);
-      ver = putCacheLocked(
+      assigned = putCacheLocked(
           position, key, std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
           timestampSeconds);
+      ++inFlightPerKey[key];
     }
+    struct InFlightGuard {
+      Impl &self;
+      std::uint64_t k;
+      ~InFlightGuard() {
+        std::lock_guard lock(self.mutex);
+        self.releaseInFlightLocked(k);
+      }
+    } inFlightGuard{*this, key};
+
     std::lock_guard ioLock(writeMutexFor(key));
     std::vector<std::uint8_t> localBytes;
     int localTs = timestampSeconds;
     {
       std::lock_guard lock(mutex);
       auto it = cache.find(key);
-      if (it == cache.end() || it->second.version != ver)
+      if (it == cache.end() || it->second.seq != assigned.seq)
         return {true, false, {}};
       localBytes = it->second.bytes;
       localTs = it->second.timestampSeconds;
@@ -324,21 +379,22 @@ struct SerializedChunkStore::Impl {
           inner->writeChunk(position, localBytes, localTs);
       {
         std::lock_guard lock(mutex);
-        markWriteOutcomeLocked(key, position, ver, result.wrote,
-                               result.detail);
+        markWriteOutcomeLocked(key, position, assigned.version, assigned.seq,
+                               result.wrote, result.detail);
       }
       return result;
     } catch (const std::exception &error) {
       {
         std::lock_guard lock(mutex);
-        markWriteOutcomeLocked(key, position, ver, false, error.what());
+        markWriteOutcomeLocked(key, position, assigned.version, assigned.seq,
+                               false, error.what());
       }
       throw;
     } catch (...) {
       {
         std::lock_guard lock(mutex);
-        markWriteOutcomeLocked(key, position, ver, false,
-                               "unknown exception during chunk write");
+        markWriteOutcomeLocked(key, position, assigned.version, assigned.seq,
+                               false, "unknown exception during chunk write");
       }
       throw;
     }
@@ -351,10 +407,12 @@ struct SerializedChunkStore::Impl {
     std::lock_guard lock(mutex);
     if (stopping)
       return;
-    const std::uint64_t ver =
+    const KeyVersionState assigned =
         putCacheLocked(position, key, std::move(bytes), timestampSeconds);
-    cache[key].queued = true;
-    pendingWrites.push_back({position, key, ver, maxAutoRetries});
+    cache[key].queuedSeq = assigned.seq;
+    ++inFlightPerKey[key];
+    pendingWrites.push_back(
+        {position, key, assigned.version, assigned.seq, maxAutoRetries});
     cv.notify_one();
   }
 
@@ -377,7 +435,7 @@ struct SerializedChunkStore::Impl {
       std::lock_guard lock(mutex);
       out.reserve(failures.size());
       for (const auto &[_, f] : failures)
-        out.push_back(f);
+        out.push_back(f.info);
     }
     std::sort(out.begin(), out.end(),
               [](const AsyncChunkWriteFailure &a,
@@ -396,13 +454,14 @@ struct SerializedChunkStore::Impl {
     std::size_t retried = 0;
     for (const auto &[key, failure] : failures) {
       auto it = cache.find(key);
-      if (it == cache.end() || it->second.version != failure.version ||
-          it->second.flushed || it->second.queued)
+      if (it == cache.end() || it->second.seq != failure.seq ||
+          it->second.flushed || it->second.queuedSeq == it->second.seq)
         continue;
-      it->second.queued = true;
+      it->second.queuedSeq = it->second.seq;
       it->second.failed = false;
-      pendingWrites.push_back(
-          {it->second.position, key, it->second.version, maxAutoRetries});
+      ++inFlightPerKey[key];
+      pendingWrites.push_back({it->second.position, key, it->second.version,
+                               it->second.seq, maxAutoRetries});
       ++retried;
     }
     if (retried > 0)
@@ -423,12 +482,13 @@ struct SerializedChunkStore::Impl {
         item = pendingWrites.front();
         pendingWrites.pop_front();
         if (auto it = cache.find(item.key);
-            it != cache.end() && it->second.version == item.version) {
-          it->second.queued = false;
+            it != cache.end() && it->second.queuedSeq == item.seq) {
+          it->second.queuedSeq = 0;
         }
         ++activeWrites;
       }
 
+      bool requeued = false;
       {
         std::lock_guard ioLock(writeMutexFor(item.key));
         std::vector<std::uint8_t> localBytes;
@@ -437,7 +497,7 @@ struct SerializedChunkStore::Impl {
         {
           std::lock_guard lock(mutex);
           auto it = cache.find(item.key);
-          if (it != cache.end() && it->second.version == item.version) {
+          if (it != cache.end() && it->second.seq == item.seq) {
             localBytes = it->second.bytes;
             localTs = it->second.timestampSeconds;
             shouldWrite = true;
@@ -462,24 +522,25 @@ struct SerializedChunkStore::Impl {
             std::lock_guard lock(mutex);
             const auto vit = latestVersions.find(item.key);
             const bool isLatest =
-                vit == latestVersions.end() || item.version >= vit->second;
+                vit == latestVersions.end() || item.seq >= vit->second.seq;
             if (!wrote && isLatest && item.autoRetriesRemaining > 0 &&
                 !stopping) {
               auto it = cache.find(item.key);
-              if (it != cache.end() && it->second.version == item.version &&
-                  !it->second.queued) {
-                it->second.queued = true;
+              if (it != cache.end() && it->second.seq == item.seq &&
+                  it->second.queuedSeq != item.seq) {
+                it->second.queuedSeq = item.seq;
+                requeued = true;
                 pendingWrites.push_back(
-                    {item.position, item.key, item.version,
+                    {item.position, item.key, item.version, item.seq,
                      item.autoRetriesRemaining - 1});
                 cv.notify_one();
               } else {
                 markWriteOutcomeLocked(item.key, item.position, item.version,
-                                       false, detail);
+                                       item.seq, false, detail);
               }
             } else {
               markWriteOutcomeLocked(item.key, item.position, item.version,
-                                     wrote, detail);
+                                     item.seq, wrote, detail);
             }
           }
         }
@@ -487,10 +548,27 @@ struct SerializedChunkStore::Impl {
 
       {
         std::lock_guard lock(mutex);
+        if (!requeued)
+          releaseInFlightLocked(item.key);
         --activeWrites;
         cv.notify_all();
       }
     }
+  }
+
+  std::size_t latestVersionCountForTest() const {
+    std::lock_guard lock(mutex);
+    return latestVersions.size();
+  }
+
+  std::size_t flushedQueueSizeForTest() const {
+    std::lock_guard lock(mutex);
+    return flushedList.size();
+  }
+
+  std::size_t cachedEntryCountForTest() const {
+    std::lock_guard lock(mutex);
+    return cache.size();
   }
 
   std::shared_ptr<RawChunkStore> inner;
@@ -501,10 +579,12 @@ struct SerializedChunkStore::Impl {
   std::array<std::mutex, 64> writeStripes;
   mutable std::mutex mutex;
   std::condition_variable cv;
-  FlatHashMap<std::uint64_t, std::uint64_t> latestVersions;
+  std::uint64_t nextWriteSeq = 0;
+  FlatHashMap<std::uint64_t, KeyVersionState> latestVersions;
+  FlatHashMap<std::uint64_t, std::size_t> inFlightPerKey;
   FlatHashMap<std::uint64_t, CacheEntry> cache;
-  FlatHashMap<std::uint64_t, AsyncChunkWriteFailure> failures;
-  std::deque<FlushedRef> flushedQueue;
+  FlatHashMap<std::uint64_t, FailureEntry> failures;
+  std::list<std::uint64_t> flushedList;
   std::size_t flushedCount = 0;
   std::deque<PendingWrite> pendingWrites;
   std::size_t activeWrites = 0;
@@ -556,9 +636,22 @@ bool SerializedChunkStore::supportsConcurrentAccess() const noexcept {
   return impl_->innerConcurrent;
 }
 
-void SerializedChunkStore::syncAll() {
-  if (impl_ && impl_->inner)
-    impl_->inner->syncAll();
+bool SerializedChunkStore::syncAll(std::string *errorOut) {
+  if (!impl_ || !impl_->inner)
+    return true;
+  return impl_->inner->syncAll(errorOut);
+}
+
+std::size_t SerializedChunkStore::latestVersionCountForTest() const {
+  return impl_->latestVersionCountForTest();
+}
+
+std::size_t SerializedChunkStore::flushedQueueSizeForTest() const {
+  return impl_->flushedQueueSizeForTest();
+}
+
+std::size_t SerializedChunkStore::cachedEntryCountForTest() const {
+  return impl_->cachedEntryCountForTest();
 }
 
 RegionEntityStore::RegionEntityStore(std::filesystem::path entityDirectory)
@@ -601,9 +694,10 @@ StoreWriteResult RegionEntityStore::writeEntities(
   }
 }
 
-void RegionEntityStore::syncAll() {
-  if (cache_)
-    cache_->syncAll();
+bool RegionEntityStore::syncAll(std::string *errorOut) {
+  if (!cache_)
+    return true;
+  return cache_->syncAll(errorOut);
 }
 
 class ChunkLifecycleController::Impl {
@@ -653,7 +747,7 @@ public:
       workers_.emplace_back([this] { runWorker(); });
   }
 
-  ~Impl() { close(); }
+  ~Impl() { (void)close(); }
 
   bool updateDemand(const ChunkTicketPos &position, int loadingLevel) {
     if (!accepting())
@@ -1032,11 +1126,14 @@ public:
   }
   std::size_t ioWorkerCountForTest() const noexcept { return workers_.size(); }
 
-  void close() {
+  bool close(std::string *syncErrorOut = nullptr) {
     {
       std::lock_guard lock(commandMutex_);
-      if (stopping_)
-        return;
+      if (stopping_) {
+        if (syncErrorOut && !lastSyncError_.empty())
+          *syncErrorOut = lastSyncError_;
+        return lastSyncError_.empty();
+      }
       stopping_ = true;
     }
     commandReady_.notify_all();
@@ -1044,12 +1141,35 @@ public:
       if (worker.joinable())
         worker.join();
     }
-    if (store_)
-      store_->syncAll();
-    if (entityStore_)
-      entityStore_->syncAll();
-    if (poiStore_)
-      poiStore_->syncAll();
+    std::string combinedError;
+    auto appendSyncError = [&](const char *label, const std::string &err) {
+      if (!combinedError.empty())
+        combinedError += "; ";
+      combinedError += label;
+      combinedError += ": ";
+      combinedError += err.empty() ? "syncAll failed" : err;
+    };
+    if (store_) {
+      std::string err;
+      if (!store_->syncAll(&err))
+        appendSyncError("terrain store", err);
+    }
+    if (entityStore_) {
+      std::string err;
+      if (!entityStore_->syncAll(&err))
+        appendSyncError("entity store", err);
+    }
+    if (poiStore_) {
+      std::string err;
+      if (!poiStore_->syncAll(&err))
+        appendSyncError("poi store", err);
+    }
+    {
+      std::lock_guard lock(commandMutex_);
+      lastSyncError_ = combinedError;
+    }
+    if (syncErrorOut && !combinedError.empty())
+      *syncErrorOut = combinedError;
     // No worker remains to consume DropTemplate. Release its owned roots and
     // version bookkeeping now; main-side status remains available for cleanup.
     {
@@ -1065,6 +1185,12 @@ public:
     }
     pendingGenerated_.clear();
     pendingGenerated_.rehash(0);
+    return combinedError.empty();
+  }
+
+  std::string lastSyncError() const {
+    std::lock_guard lock(commandMutex_);
+    return lastSyncError_;
   }
 
 private:
@@ -2268,6 +2394,7 @@ private:
   std::deque<ChunkTicketPos> readySaveCoords_;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> activeCoords_;
   bool stopping_ = false;
+  std::string lastSyncError_;
   std::vector<std::thread> workers_;
 
   std::mutex resultsMutex_;
@@ -2413,6 +2540,12 @@ bool ChunkLifecycleController::accepting() const {
   return impl_->accepting();
 }
 
-void ChunkLifecycleController::close() { impl_->close(); }
+bool ChunkLifecycleController::close(std::string *syncErrorOut) {
+  return impl_->close(syncErrorOut);
+}
+
+std::string ChunkLifecycleController::lastSyncError() const {
+  return impl_->lastSyncError();
+}
 
 } // namespace tuff

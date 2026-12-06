@@ -840,6 +840,17 @@ std::shared_ptr<LivingEntity>
 Mob::asValidTarget(std::shared_ptr<LivingEntity> target) const {
   if (!target)
     return nullptr;
+  if (target->isRemoved() || !target->isAlive())
+    return nullptr;
+  if (lastWorld_ != nullptr) {
+    const World *targetWorld = target->lastWorldPtr();
+    if (targetWorld != nullptr && targetWorld != lastWorld_)
+      return nullptr;
+    if (targetWorld == nullptr && target->id > 0 &&
+        !lastWorld_->hasEntityUuid(target->uuid)) {
+      return nullptr;
+    }
+  }
   if (const auto *player = dynamic_cast<const ServerPlayer *>(target.get())) {
     if (player->creative || player->spectator)
       return nullptr;
@@ -858,6 +869,16 @@ void Mob::setTarget(std::shared_ptr<LivingEntity> target) {
 }
 
 bool Mob::canAttack(World &world, const LivingEntity &target) const {
+  if (target.isRemoved())
+    return false;
+  if (const World *targetWorld = target.lastWorldPtr();
+      targetWorld != nullptr && targetWorld != &world) {
+    return false;
+  }
+  if (target.lastWorldPtr() == nullptr && target.id > 0 &&
+      !world.hasEntityUuid(target.uuid)) {
+    return false;
+  }
   if (target.typeName() == "minecraft:ghast")
     return false;
   return LivingEntity::canAttack(world, target);
@@ -872,6 +893,16 @@ bool Mob::canAttack(const LivingEntity &target) const {
 }
 
 bool Mob::doHurtTarget(World &world, Entity &target) {
+  if (target.isRemoved())
+    return false;
+  if (const World *targetWorld = target.lastWorldPtr();
+      targetWorld != nullptr && targetWorld != &world) {
+    return false;
+  }
+  if (target.lastWorldPtr() == nullptr && target.id > 0 &&
+      !world.hasEntityUuid(target.uuid)) {
+    return false;
+  }
   const ItemStack &weapon = getItemBySlot(EquipmentSlot::MainHand);
   const DamageSource damageSource =
       DamageSource::fromKind(DamageKind::MobAttack, this, this);

@@ -23,23 +23,33 @@ public:
   static std::unique_ptr<NoiseChunk>
   forChunk(const BaseChunk &chunk, RandomState &randomState,
            const NoiseGeneratorSettings &settings,
-           FluidPicker globalFluidPicker, DensityNodePtr beardifier = {});
+           FluidPicker globalFluidPicker, DensityNodePtr beardifier = {},
+           std::shared_ptr<const Blender> blender = {});
 
   static std::unique_ptr<NoiseChunk>
   forChunkBiomes(const BaseChunk &chunk, RandomState &randomState,
-                 const NoiseGeneratorSettings &settings);
+                 const NoiseGeneratorSettings &settings,
+                 std::shared_ptr<const Blender> blender = {});
 
   NoiseChunk(int cellCountXZ, RandomState &randomState, int firstBlockX,
              int firstBlockZ, int minY, int height, int sizeHorizontal,
              int sizeVertical, const NoiseGeneratorSettings &settings,
              FluidPicker globalFluidPicker, DensityNodePtr beardifier = {},
-             bool initTerrain = true, bool isColumn = false);
+             bool initTerrain = true, bool isColumn = false,
+             std::shared_ptr<const Blender> blender = {});
 
   bool isTerrainInitialized() const noexcept { return terrainInitialized_; }
   void ensureTerrainInitialized(RandomState &randomState,
                                 const NoiseGeneratorSettings &settings,
                                 FluidPicker globalFluidPicker,
-                                DensityNodePtr beardifier = {});
+                                DensityNodePtr beardifier = {},
+                                std::shared_ptr<const Blender> blender = {});
+  bool hasActiveBlender() const noexcept {
+    return blender_ && !blender_->isEmpty();
+  }
+  const Blender *activeBlender() const noexcept {
+    return hasActiveBlender() ? blender_.get() : nullptr;
+  }
 
   ~NoiseChunk() override = default;
   NoiseChunk(const NoiseChunk &) = delete;
@@ -96,6 +106,7 @@ public:
   void fillAllDirectly(double *output, std::size_t count,
                        const DensityNode &node) override;
   const void *noiseChunkToken() const noexcept override { return this; }
+  const Blender *blender() const noexcept override { return activeBlender(); }
   bool cellBounds(int &minX, int &minY, int &minZ, int &maxX, int &maxY,
                   int &maxZ) const noexcept override {
     minX = cellStartBlockX_;
@@ -113,6 +124,8 @@ public:
         cellStartBlockY_ + inCellY_,
         cellStartBlockZ_ + inCellZ_,
         this,
+        nullptr,
+        activeBlender(),
     };
   }
 
@@ -131,6 +144,9 @@ private:
     DensityFunctionContext forIndex(int cellYIndex) override;
     void fillAllDirectly(double *output, std::size_t count,
                          const DensityNode &node) override;
+    const Blender *blender() const noexcept override {
+      return owner_.activeBlender();
+    }
     bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
                            int &stepY) const noexcept override;
 
@@ -214,6 +230,9 @@ private:
   DensityNodePtr preliminarySurfaceLevel_;
   DensityNodePtr fullNoiseDensity_;
   DensityNodePtr beardifier_;
+  std::shared_ptr<const Blender> blender_;
+  DensityNodePtr blendAlphaNode_;
+  DensityNodePtr blendOffsetNode_;
   std::unique_ptr<Aquifer> aquifer_;
   BlockStateFiller oreVeinifier_;
 };

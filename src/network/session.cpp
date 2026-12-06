@@ -184,6 +184,8 @@ std::string damageKindMsgId(const DamageSource &source,
     return "lightningBolt";
   case DamageKind::Thorns:
     return "thorns";
+  case DamageKind::MaceSmash:
+    return "mace_smash";
   case DamageKind::Generic:
   default:
     return "generic";
@@ -331,6 +333,7 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
                 registry.u8() != 0)
               throw ProtocolError("unsupported world_clock registry payload");
             worldClockIds[target] = holderId;
+            worldClockIdsByName[entry] = holderId;
           } else {
             // Skip optional NBT payload on custom datapack clocks cleanly.
             if (registry.bool_()) {
@@ -339,6 +342,7 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
                                         &consumed);
               registry.pos += consumed;
             }
+            worldClockIdsByName[entry] = holderId;
           }
         }
         if (!seen[0] || !seen[1] || !registry.empty())
@@ -599,10 +603,23 @@ void Session::detachFromWorld() {
   if (asyncAuth_ && asyncAuth_->cancelled)
     asyncAuth_->cancelled->store(true, std::memory_order_release);
   asyncAuth_.reset();
+  clearBlockDestructionProgress();
+  // 1. Align with vanilla ServerGamePacketListenerImpl.onDisconnect ->
+  //    AbstractContainerMenu.removed: while playerEntity_ is STILL valid and
+  //    bound, close any open container menu AND drain player inventory (cid 0)
+  //    cursor + 2x2 crafting grid items, syncing them into playerEntity_.
+  closeCurrentContainer(false);
+  // 2. Align with vanilla PlayerList.remove -> save(player): invoke host leave
+  //    callback ONCE while playerEntity_ is still bound and holds all returned
+  //    menu/cursor/crafting items.
+  if (options_.onSessionLeave && !leaveHookNotified_) {
+    leaveHookNotified_ = true;
+    options_.onSessionLeave(*this);
+  }
+  // 3. Only AFTER saving: broadcast peer leave, unregister peer/admin
+  //    tracking, detach playerEntity_, and invalidate chunk tokens.
   broadcastPeerLeave();
   unregisterPeerSession();
-  clearBlockDestructionProgress();
-  closeCurrentContainer(false);
   unregisterAdminBroadcast();
   detachPlayerEntity();
   for (auto &[_, token] : chunkGenerations_) {
@@ -758,18 +775,21 @@ void Session::setWorldClockSource(const WorldClocks &clocks,
   worldClocks_ = &clocks;
   advanceTime_ = advanceTime;
 }
-void Session::writeWorldClock(Writer &out,
-                              BuiltinWorldClock clock) const {
-  const std::size_t index = static_cast<std::size_t>(clock);
-  const WorldClockState &state = worldClocks_->state(clock);
+void Session::writeWorldClock(Writer &out, int holderId,
+                              const WorldClockState &state) const {
   // ClientboundSetTimePacket / ClockNetworkState: registry holder identity,
   // VarLong total, partial, then the effective rate. A paused clock and the
   // global advance_time rule both advertise zero; tick-freeze is represented
   // separately by the existing ticking-state packet and does not change this.
-  out.varInt(data_.worldClockIds[index]);
+  out.varInt(holderId);
   out.varLong(state.totalTicks);
   out.f32(state.partialTick);
   out.f32(state.paused || !advanceTime_ ? 0.0f : state.rate);
+}
+void Session::writeWorldClock(Writer &out,
+                              BuiltinWorldClock clock) const {
+  const std::size_t index = static_cast<std::size_t>(clock);
+  writeWorldClock(out, data_.worldClockIds[index], worldClocks_->state(clock));
 }
 void Session::sendSetTime() {
   Writer out;
@@ -779,9 +799,34 @@ void Session::sendSetTime() {
     packet(data_.playClientbound.setTime, std::move(out));
     return;
   }
-  out.varInt(2);
-  writeWorldClock(out, BuiltinWorldClock::Overworld);
-  writeWorldClock(out, BuiltinWorldClock::TheEnd);
+  struct ClockWireEntry {
+    int holderId = -1;
+    const WorldClockState *state = nullptr;
+  };
+  std::vector<ClockWireEntry> entries;
+  entries.reserve(worldClocks_->clocks().size());
+  // Emit the two built-in clocks first in fixed order (overworld, the_end) for
+  // deterministic wire parity, followed by all other registered clocks present
+  // in the client's world_clock registry.
+  if (const auto *ov = worldClocks_->findClock("minecraft:overworld");
+      ov && data_.worldClockIds[0] >= 0) {
+    entries.push_back({data_.worldClockIds[0], ov});
+  }
+  if (const auto *end = worldClocks_->findClock("minecraft:the_end");
+      end && data_.worldClockIds[1] >= 0) {
+    entries.push_back({data_.worldClockIds[1], end});
+  }
+  for (const auto &[clockId, state] : worldClocks_->clocks()) {
+    if (clockId == "minecraft:overworld" || clockId == "minecraft:the_end")
+      continue;
+    if (const auto it = data_.worldClockIdsByName.find(clockId);
+        it != data_.worldClockIdsByName.end() && it->second >= 0) {
+      entries.push_back({it->second, &state});
+    }
+  }
+  out.varInt(static_cast<int>(entries.size()));
+  for (const ClockWireEntry &entry : entries)
+    writeWorldClock(out, entry.holderId, *entry.state);
   packet(data_.playClientbound.setTime, std::move(out));
 }
 void Session::sendWorldClockUpdate(BuiltinWorldClock clock) {
@@ -791,6 +836,24 @@ void Session::sendWorldClockUpdate(BuiltinWorldClock clock) {
   out.i64(world_->gameTime());
   out.varInt(1);
   writeWorldClock(out, clock);
+  packet(data_.playClientbound.setTime, std::move(out));
+}
+void Session::sendWorldClockUpdate(std::string_view clockId) {
+  if (!worldClocks_ || phase_ != Phase::Play || clockId.empty())
+    return;
+  const std::string key = (clockId.find(':') != std::string_view::npos)
+                              ? std::string(clockId)
+                              : ("minecraft:" + std::string(clockId));
+  const WorldClockState *state = worldClocks_->findClock(key);
+  if (!state)
+    return;
+  const auto it = data_.worldClockIdsByName.find(key);
+  if (it == data_.worldClockIdsByName.end() || it->second < 0)
+    return;
+  Writer out;
+  out.i64(world_->gameTime());
+  out.varInt(1);
+  writeWorldClock(out, it->second, *state);
   packet(data_.playClientbound.setTime, std::move(out));
 }
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
@@ -913,7 +976,6 @@ void Session::disconnect(const std::string &reason) {
   assertWorldThread("Session::disconnect");
   if (closed() || detachingFromWorld_)
     return;
-  detachFromWorld();
   error_ = reason;
   Writer payload;
   if (phase_ == Phase::Login) {
@@ -924,6 +986,7 @@ void Session::disconnect(const std::string &reason) {
     send("disconnect", payload);
   }
   phase_ = Phase::Closed;
+  detachFromWorld();
   if (diagnostic)
     diagnostic(reason);
 }
@@ -2648,8 +2711,6 @@ void Session::broadcastPeerLeave() {
   if (!joinedPeerNotified_)
     return;
   joinedPeerNotified_ = false;
-  if (options_.onSessionLeave)
-    options_.onSessionLeave(*this);
   if (!shouldTrackPeers())
     return;
   const std::vector<Session *> peers = collectPeerSessions();
@@ -2919,13 +2980,96 @@ void Session::unregisterAdminBroadcast() {
     world_->unregisterAdminBroadcastListener(this);
 }
 
-void Session::closeCurrentContainer(bool notifyClient) {
-  if (!openContainer_)
+std::vector<ItemStack> Session::unreturnedMenuItems() const {
+  std::vector<ItemStack> out;
+  if (!carriedItem_.empty())
+    out.push_back(carriedItem_);
+  for (const ItemStack &craftSlot : craftingGrid_) {
+    if (!craftSlot.empty())
+      out.push_back(craftSlot);
+  }
+  for (const ItemStack &extra : unreturnedOverflowItems_) {
+    if (!extra.empty())
+      out.push_back(extra);
+  }
+  return out;
+}
+
+void Session::restoreUnreturnedMenuItems(const std::vector<ItemStack> &items) {
+  if (items.empty())
     return;
-  if (openContainer_->isVehicleInventoryMenu)
-    closeVehicleInventoryContainer(notifyClient);
-  else
-    closeAnyOpenContainer(notifyClient);
+  bool anyChanged = false;
+  for (ItemStack st : items) {
+    if (st.empty())
+      continue;
+    ItemStack rem = returnItemToInventory(std::move(st));
+    anyChanged = true;
+    if (!rem.empty())
+      unreturnedOverflowItems_.push_back(std::move(rem));
+  }
+  if (anyChanged) {
+    syncHeldEquipment();
+    if (phase_ == Phase::Play && !closed() && !detachingFromWorld_)
+      sendPlayerInventoryContent();
+  }
+}
+
+void Session::closeCurrentContainer(bool notifyClient) {
+  if (openContainer_) {
+    if (openContainer_->isVehicleInventoryMenu)
+      closeVehicleInventoryContainer(notifyClient);
+    else
+      closeAnyOpenContainer(notifyClient);
+  }
+  // Always drain player inventory (cid == 0) cursor + 2x2 crafting grid items
+  // even when no external container is open (aligns with vanilla
+  // InventoryMenu.removed -> AbstractContainerMenu.removed).
+  // Never silently clear a slot whose remainder could neither fit in inventory
+  // nor be dropped into a loaded chunk.
+  const bool keepInv = world_ && world_->rules.keepInventory;
+  const bool dropInsteadOfReturn =
+      playerEntity_ && !playerEntity_->isAlive() && !keepInv;
+  auto returnOrDrop = [&](ItemStack &s) {
+    if (s.empty())
+      return;
+    if (dropInsteadOfReturn) {
+      if (EnchantmentHelper::shouldVanishOnDeath(s)) {
+        s = {};
+      } else if (world_ &&
+                 world_->isChunkLoaded(chunkCoord(position_.x),
+                                       chunkCoord(position_.z)) &&
+                 playerEntity_->drop(*world_, s, true, false) != nullptr) {
+        s = {};
+      }
+      // If the chunk is unloaded and drop could not occur, preserve `s` so it
+      // is never silently discarded.
+    } else {
+      s = returnItemToInventory(std::move(s));
+    }
+  };
+  bool drainedPlayerMenu = false;
+  if (!carriedItem_.empty()) {
+    returnOrDrop(carriedItem_);
+    drainedPlayerMenu = true;
+  }
+  for (ItemStack &craftSlot : craftingGrid_) {
+    if (!craftSlot.empty()) {
+      returnOrDrop(craftSlot);
+      drainedPlayerMenu = true;
+    }
+  }
+  craftingOutput_ = {};
+  invQuickCraftMode_ = -1;
+  invQuickCraftEvent_ = 0;
+  invQuickCraftSlots_.clear();
+  bundleSelectedItems_.clear();
+  if (drainedPlayerMenu) {
+    syncHeldEquipment();
+    if (notifyClient && phase_ == Phase::Play && !closed() &&
+        !detachingFromWorld_) {
+      sendPlayerInventoryContent();
+    }
+  }
 }
 
 Entity *Session::findOpenVehicle() const {
@@ -3088,30 +3232,32 @@ void Session::closeVehicleInventoryContainer(bool notifyClient) {
   openContainer_.reset();
   bundleSelectedItems_.clear();
   if (!carriedItem_.empty()) {
-    if (!playerEntity_ || (!playerEntity_->isAlive() && world_ &&
-                           !world_->rules.keepInventory)) {
-      if (world_ && !EnchantmentHelper::shouldVanishOnDeath(carriedItem_) &&
-          world_->isChunkLoaded(chunkCoord(position_.x),
-                                chunkCoord(position_.z))) {
-        if (playerEntity_)
-          playerEntity_->drop(*world_, carriedItem_, true, false);
-        else
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
-                              std::move(carriedItem_));
+    if (playerEntity_ && !playerEntity_->isAlive() && world_ &&
+        !world_->rules.keepInventory) {
+      if (EnchantmentHelper::shouldVanishOnDeath(carriedItem_)) {
+        carriedItem_ = {};
+      } else if (world_->isChunkLoaded(chunkCoord(position_.x),
+                                       chunkCoord(position_.z)) &&
+                 playerEntity_->drop(*world_, carriedItem_, true, false) !=
+                     nullptr) {
+        carriedItem_ = {};
       }
-      carriedItem_ = {};
     } else {
-      returnItemToInventory(std::move(carriedItem_));
-      carriedItem_ = {};
+      carriedItem_ = returnItemToInventory(std::move(carriedItem_));
     }
   }
-  if (notifyClient && phase_ == Phase::Play) {
+  if (notifyClient && phase_ == Phase::Play && !closed() &&
+      !detachingFromWorld_) {
     Writer out;
     out.varInt(cid);
     send("container_close", std::move(out));
   }
-  for (int i = 0; i <= 35; ++i)
-    setSlot(i, inventory_[i]);
+  if (detachingFromWorld_ || closed()) {
+    syncHeldEquipment();
+  } else {
+    for (int i = 0; i <= 35; ++i)
+      setSlot(i, inventory_[i]);
+  }
 }
 
 void Session::handleVehicleInventoryContainerClose(Reader &in) {

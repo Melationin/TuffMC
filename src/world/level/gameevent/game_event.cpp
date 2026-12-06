@@ -319,8 +319,13 @@ void GameEventDispatcher::post(World &world, GameEventId event, Vec3 pos,
 
           const std::optional<Vec3> listenerPos =
               entry.listener.resolvePosition(world);
-          if (!listenerPos)
+          if (!listenerPos) {
+            if (entry.listener.positionFn &&
+                !isPendingRemoval(sec->toRemove, entry.id)) {
+              sec->toRemove.push_back(entry.id);
+            }
             continue;
+          }
 
           const double distSqr =
               blockDistSqr(blockPosContaining(*listenerPos), center);

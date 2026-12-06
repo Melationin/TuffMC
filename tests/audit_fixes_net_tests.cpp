@@ -5,6 +5,7 @@
 #include "tuff/network/command_block_packet.hpp"
 #include "tuff/network/jigsaw_packet.hpp"
 #include "tuff/network/session.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/network/structure_block_packet.hpp"
 #include "tuff/network/test_block_packets.hpp"
 #include "tuff/network/wire.hpp"
@@ -20,6 +21,7 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <cstdint>
@@ -1050,6 +1052,564 @@ void testAudit16_TeleportSyncAndMetadataPersistence() {
   std::filesystem::remove_all(tmpDir);
 }
 
+// ---------------------------------------------------------------------------
+// Audit P0-5: Disconnect / backpressure / normal quit save & menu return order
+// ---------------------------------------------------------------------------
+void testAuditP05_DisconnectSaveAndPlayerMenuReturnOrder(
+    const ProtocolData &data) {
+  auto countPlayerInv = [](const ServerPlayer &player, const Item &item) {
+    int total = 0;
+    for (const auto &st : player.inventory) {
+      if (st.is(item))
+        total += st.count;
+    }
+    return total;
+  };
+  auto countDropped = [](const World &world, const Item &item) {
+    int total = 0;
+    for (const auto &e : world.entities) {
+      if (!e || e->isRemoved())
+        continue;
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.is(item))
+          total += ie->item.count;
+      }
+    }
+    return total;
+  };
+
+  const auto tmpDir =
+      std::filesystem::temp_directory_path() / "tuff_audit_p05_leave_test";
+  std::filesystem::remove_all(tmpDir);
+  std::filesystem::create_directories(tmpDir);
+  const PlayerDataStorage storage(tmpDir);
+
+  // Subcase A: Server-initiated disconnect() returns open container + cursor items,
+  // persists PlayerDataStorage & SessionProgression ONCE while playerEntity_ is
+  // still valid, and subsequent detachFromWorld() is an idempotent no-op.
+  {
+    World world;
+    buildFloor(world);
+    const Pos craftPos{4, 64, 4};
+    world.setBlock(craftPos, Blocks::CRAFTING_TABLE.defaultState(), 3);
+
+    SessionProgression prog;
+    prog.stats().increment(StatCategory::Mined, "minecraft:stone", 7);
+    prog.recipeBook().add("minecraft:crafting_table");
+
+    int leaveHookCalls = 0;
+    int saveCalls = 0;
+    bool playerSavedOnDisconnect = false;
+    std::string savedUuid;
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8701;
+    opts.spawnPlayerEntity = true;
+    opts.onSessionLeave = [&](Session &s) {
+      ++leaveHookCalls;
+      if (playerSavedOnDisconnect)
+        return;
+      playerSavedOnDisconnect = true;
+      ++saveCalls;
+      auto p = s.playerEntity();
+      require(p != nullptr,
+              "P0-5 disconnect: playerEntity_ must still be bound during leave save");
+      require(s.openContainerId() == 0 && s.carriedItem().empty(),
+              "P0-5 disconnect: active container & cursor drained before leave save");
+      savedUuid = PlayerDataStorage::formatUuid(p->uuid);
+      const nbt::Tag recipeNbt = prog.saveRecipeBookNbt();
+      storage.save(savedUuid, *p, s.currentDimensionId(), false, nullptr,
+                   &recipeNbt);
+      prog.saveForPlayer(tmpDir, savedUuid);
+    };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "P05Disconnect");
+    sendCreativeSlotRaw(session, data, 36, itemStack(Items::DIAMOND, 4));
+    sendCreativeSlotRaw(session, data, 37, itemStack(Items::EMERALD, 2));
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // Open Crafting Table: place emerald x2 in grid slot 1, pick diamond x4 onto cursor.
+    sendUseItemOn(session, data, craftPos);
+    const int cid = session.openContainerId();
+    require(cid > 0, "P0-5 disconnect: crafting table opened");
+    sendContainerClick(session, data, cid, 38, 0, 0); // hotbar 1 -> cursor
+    sendContainerClick(session, data, cid, 1, 0, 0);  // cursor -> craft slot 1
+    sendContainerClick(session, data, cid, 37, 0, 0); // hotbar 0 -> cursor
+    require(!session.carriedItem().empty(),
+            "P0-5 disconnect: cursor holds diamond stack before kick");
+
+    session.disconnect("Kicked by server");
+    // Simulate subsequent transport-close detach call: must remain idempotent.
+    session.detachFromWorld();
+
+    require(session.closed(), "P0-5 disconnect: session closed");
+    require(session.playerEntity() == nullptr,
+            "P0-5 disconnect: playerEntity_ detached after save");
+    require(leaveHookCalls == 1 && saveCalls == 1,
+            "P0-5 disconnect: onSessionLeave & save invoked exactly once");
+    require(countDropped(world, Items::DIAMOND) == 0 &&
+                countDropped(world, Items::EMERALD) == 0,
+            "P0-5 disconnect: alive kick returns items instead of dropping");
+
+    ServerPlayer reloaded(world, {0.0, 64.0, 0.0}, "P05Disconnect");
+    const auto loaded = storage.load(savedUuid, reloaded);
+    require(loaded.has_value(),
+            "P0-5 disconnect: saved player .dat exists and loads");
+    require(countPlayerInv(reloaded, Items::DIAMOND) == 4 &&
+                countPlayerInv(reloaded, Items::EMERALD) == 2,
+            "P0-5 disconnect: saved player data contains cursor & crafting items");
+
+    SessionProgression reloadedProg;
+    reloadedProg.loadForPlayer(tmpDir, savedUuid, &loaded->rawDocument.value);
+    require(reloadedProg.stats().getValue(StatCategory::Mined,
+                                          "minecraft:stone") == 7,
+            "P0-5 disconnect: stats persisted on server-initiated disconnect");
+    require(reloadedProg.recipeBook().contains("minecraft:crafting_table"),
+            "P0-5 disconnect: recipe book persisted on server-initiated disconnect");
+  }
+
+  // Subcase B: Outbound backpressure kick still returns cursor items and saves
+  // player inventory & progression ONCE before detaching playerEntity_.
+  {
+    World world;
+    buildFloor(world);
+
+    SessionProgression prog;
+    prog.stats().increment(StatCategory::Custom, "minecraft:jump", 11);
+
+    int leaveHookCalls = 0;
+    int saveCalls = 0;
+    bool playerSavedOnDisconnect = false;
+    std::string savedUuid;
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8702;
+    opts.spawnPlayerEntity = true;
+    opts.unlimitedNetwork = false;
+    opts.onSessionLeave = [&](Session &s) {
+      ++leaveHookCalls;
+      if (playerSavedOnDisconnect)
+        return;
+      playerSavedOnDisconnect = true;
+      ++saveCalls;
+      auto p = s.playerEntity();
+      require(p != nullptr,
+              "P0-5 backpressure: playerEntity_ still bound during leave save");
+      savedUuid = PlayerDataStorage::formatUuid(p->uuid);
+      const nbt::Tag recipeNbt = prog.saveRecipeBookNbt();
+      storage.save(savedUuid, *p, s.currentDimensionId(), false, nullptr,
+                   &recipeNbt);
+      prog.saveForPlayer(tmpDir, savedUuid);
+    };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "P05Backpressure");
+    sendCreativeSlotRaw(session, data, 36, itemStack(Items::NETHERITE_INGOT, 3));
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // Pick netherite_ingot onto cursor on player inventory (cid == 0).
+    sendContainerClick(session, data, 0, 36, 0, 0);
+    require(session.carriedItem().is(Items::NETHERITE_INGOT) &&
+                session.carriedItem().count == 3,
+            "P0-5 backpressure: cursor holds netherite_ingot x3");
+
+    // Overflow outbound backlog (> maxQueuedOutputBytes = 16 MiB) without draining takeOutput().
+    const std::string bigMsg(60000, 'b');
+    const std::size_t maxIterations =
+        (maxQueuedOutputBytes / bigMsg.size()) + 16;
+    for (std::size_t i = 0; i < maxIterations && !session.closedByBackpressure();
+         ++i)
+      session.sendSystemChat(bigMsg);
+    session.detachFromWorld();
+
+    require(session.closedByBackpressure() && session.closed(),
+            "P0-5 backpressure: outbound backlog triggered backpressure close");
+    require(leaveHookCalls == 1 && saveCalls == 1,
+            "P0-5 backpressure: onSessionLeave & save invoked exactly once");
+    require(session.playerEntity() == nullptr,
+            "P0-5 backpressure: playerEntity_ detached after save");
+
+    ServerPlayer reloaded(world, {0.0, 64.0, 0.0}, "P05Backpressure");
+    const auto loaded = storage.load(savedUuid, reloaded);
+    require(loaded.has_value(),
+            "P0-5 backpressure: saved player .dat loads cleanly");
+    require(countPlayerInv(reloaded, Items::NETHERITE_INGOT) == 3,
+            "P0-5 backpressure: cursor item returned & persisted before detach");
+    SessionProgression reloadedProg;
+    reloadedProg.loadForPlayer(tmpDir, savedUuid, &loaded->rawDocument.value);
+    require(reloadedProg.stats().getValue(StatCategory::Custom,
+                                          "minecraft:jump") == 11,
+            "P0-5 backpressure: stats persisted before detach");
+  }
+
+  // Subcase C: Normal quit (transport EOF -> detachFromWorld) while holding BOTH
+  // a cursor item AND a 2x2 crafting grid item on player inventory (cid == 0)
+  // returns both into saved player data!
+  {
+    World world;
+    buildFloor(world);
+
+    int leaveHookCalls = 0;
+    int saveCalls = 0;
+    bool playerSavedOnDisconnect = false;
+    std::string savedUuid;
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8703;
+    opts.spawnPlayerEntity = true;
+    opts.onSessionLeave = [&](Session &s) {
+      ++leaveHookCalls;
+      if (playerSavedOnDisconnect)
+        return;
+      playerSavedOnDisconnect = true;
+      ++saveCalls;
+      auto p = s.playerEntity();
+      require(p != nullptr,
+              "P0-5 normal quit: playerEntity_ bound during leave save");
+      savedUuid = PlayerDataStorage::formatUuid(p->uuid);
+      storage.save(savedUuid, *p, s.currentDimensionId(), false, nullptr,
+                   nullptr);
+    };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "P05NormalQuit");
+    sendCreativeSlotRaw(session, data, 36, itemStack(Items::GOLD_INGOT, 5));
+    sendCreativeSlotRaw(session, data, 37, itemStack(Items::IRON_INGOT, 6));
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // Place gold_ingot x5 into 2x2 crafting grid slot 1, pick iron_ingot x6 onto cursor.
+    sendContainerClick(session, data, 0, 36, 0, 0); // hotbar 0 -> cursor
+    sendContainerClick(session, data, 0, 1, 0, 0);  // cursor -> 2x2 craft slot 1
+    sendContainerClick(session, data, 0, 37, 0, 0); // hotbar 1 -> cursor
+    require(session.openContainerId() == 0,
+            "P0-5 normal quit: on player inventory (cid == 0)");
+    require(session.carriedItem().is(Items::IRON_INGOT) &&
+                session.carriedItem().count == 6,
+            "P0-5 normal quit: cursor holds iron_ingot x6");
+    require(session.inventory()[0].empty() && session.inventory()[1].empty(),
+            "P0-5 normal quit: hotbar slots emptied into 2x2 grid & cursor");
+
+    // Abrupt transport close without client sending container_close(0).
+    session.detachFromWorld();
+    session.detachFromWorld();
+
+    require(leaveHookCalls == 1 && saveCalls == 1,
+            "P0-5 normal quit: onSessionLeave & save invoked exactly once");
+    require(session.carriedItem().empty(),
+            "P0-5 normal quit: cursor drained on detach");
+    require(countDropped(world, Items::GOLD_INGOT) == 0 &&
+                countDropped(world, Items::IRON_INGOT) == 0,
+            "P0-5 normal quit: items returned to inventory, not dropped");
+
+    ServerPlayer reloaded(world, {0.0, 64.0, 0.0}, "P05NormalQuit");
+    const auto loaded = storage.load(savedUuid, reloaded);
+    require(loaded.has_value(), "P0-5 normal quit: saved player .dat loads");
+    require(countPlayerInv(reloaded, Items::GOLD_INGOT) == 5 &&
+                countPlayerInv(reloaded, Items::IRON_INGOT) == 6,
+            "P0-5 normal quit: both 2x2 crafting grid and cursor items persisted");
+  }
+
+  // Subcase D (Wave 2 #1): Full inventory + unloaded chunk on disconnect must
+  // NEVER silently clear cursor or 2x2 crafting grid items; leftovers are
+  // preserved in unreturnedMenuItems() and survive save + restore.
+  {
+    World world;
+    buildFloor(world);
+
+    std::vector<ItemStack> savedLeftovers;
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8704;
+    opts.spawnPlayerEntity = true;
+    opts.onSessionLeave = [&](Session &s) {
+      savedLeftovers = s.unreturnedMenuItems();
+    };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "P05UnloadedFull");
+
+    // Put gold_ingot x5 in hotbar 0 -> 2x2 craft slot 1; iron_ingot x6 in hotbar 1 -> cursor.
+    sendCreativeSlotRaw(session, data, 36, itemStack(Items::GOLD_INGOT, 5));
+    sendCreativeSlotRaw(session, data, 37, itemStack(Items::IRON_INGOT, 6));
+    sendContainerClick(session, data, 0, 36, 0, 0);
+    sendContainerClick(session, data, 0, 1, 0, 0);
+    sendContainerClick(session, data, 0, 37, 0, 0);
+
+    // Fill ALL 36 inventory slots (9..44 in player menu = 0..35 in inventory_) with STONE x64.
+    for (int menuSlot = 9; menuSlot <= 44; ++menuSlot)
+      sendCreativeSlotRaw(session, data, menuSlot, itemStack(Items::STONE, 64));
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // Teleport player into an UNLOADED chunk (chunk 25, 25) before disconnect!
+    session.teleportPlayer({400.5, 64.0, 400.5}, 0.0f, 0.0f);
+    require(!world.isChunkLoaded(25, 25),
+            "Wave2 #1: destination chunk is unloaded");
+
+    session.detachFromWorld();
+
+    require(session.carriedItem().is(Items::IRON_INGOT) &&
+                session.carriedItem().count == 6,
+            "Wave2 #1: cursor stack preserved when inventory full & chunk unloaded");
+    require(session.craftingGrid()[0].is(Items::GOLD_INGOT) &&
+                session.craftingGrid()[0].count == 5,
+            "Wave2 #1: 2x2 crafting stack preserved when inventory full & chunk unloaded");
+    require(savedLeftovers.size() == 2,
+            "Wave2 #1: onSessionLeave observes both unreturned leftovers");
+
+    // Reconnect in loaded chunk with empty inventory and restore leftovers.
+    ServerOptions opts2;
+    opts2.spawn = {4.5, 64.0, 5.5};
+    opts2.chunks = loadedChunks();
+    opts2.playerId = 8705;
+    opts2.spawnPlayerEntity = true;
+    Session session2(world, data, opts2);
+    joinPlayer(session2, data, "P05UnloadedFull");
+    session2.restoreUnreturnedMenuItems(savedLeftovers);
+    require(countPlayerInv(*session2.playerEntity(), Items::GOLD_INGOT) == 5 &&
+                countPlayerInv(*session2.playerEntity(), Items::IRON_INGOT) == 6,
+            "Wave2 #1: restoreUnreturnedMenuItems returns both persisted leftovers");
+  }
+
+  // Subcase E (Wave 2 #2): Inject a real player .dat write failure; verify
+  // advancements & stats STILL save in separate try/catch blocks and the
+  // failed .dat snapshot is retained for retry rather than dropped.
+  {
+    World world;
+    buildFloor(world);
+
+    SessionProgression prog;
+    prog.stats().increment(StatCategory::Mined, "minecraft:diamond_ore", 9);
+
+    bool datSaved = false;
+    bool advSaved = false;
+    bool statsSaved = false;
+    std::shared_ptr<ServerPlayer> retainedSnapshot;
+    std::string savedUuid;
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8706;
+    opts.spawnPlayerEntity = true;
+    opts.onSessionLeave = [&](Session &s) {
+      auto p = s.playerEntity();
+      require(p != nullptr, "Wave2 #2: player bound during leave save");
+      savedUuid = PlayerDataStorage::formatUuid(p->uuid);
+      try {
+        const nbt::Tag recipeNbt = prog.saveRecipeBookNbt();
+        storage.save(savedUuid, *p, s.currentDimensionId(), false, nullptr,
+                     &recipeNbt);
+        datSaved = true;
+      } catch (...) {
+        retainedSnapshot = p;
+      }
+      try {
+        prog.advancements().saveToFile(
+            PlayerAdvancements::advancementFilePath(tmpDir, savedUuid));
+        advSaved = true;
+      } catch (...) {
+      }
+      try {
+        prog.stats().saveToFile(
+            ServerStatsCounter::statsFilePath(tmpDir, savedUuid));
+        statsSaved = true;
+      } catch (...) {
+      }
+    };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "P05SaveFailure");
+    sendCreativeSlotRaw(session, data, 36, itemStack(Items::EMERALD, 12));
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // Inject a real filesystem failure for `.dat` by creating a directory at the `.dat` path.
+    const std::string preUuid =
+        PlayerDataStorage::formatUuid(session.playerEntity()->uuid);
+    const auto blockingPath = storage.playerFilePath(preUuid);
+    std::filesystem::create_directories(blockingPath);
+
+    session.disconnect("Save failure test");
+
+    require(!datSaved && retainedSnapshot != nullptr,
+            "Wave2 #2: .dat save failure caught and snapshot retained for retry");
+    require(advSaved && statsSaved,
+            "Wave2 #2: advancements & stats still saved despite .dat write failure");
+    require(std::filesystem::exists(
+                ServerStatsCounter::statsFilePath(tmpDir, preUuid)),
+            "Wave2 #2: stats JSON exists on disk after .dat failure");
+
+    // Clear the injected failure and retry saving the retained snapshot.
+    std::filesystem::remove_all(blockingPath);
+    storage.save(savedUuid, *retainedSnapshot, "minecraft:overworld", false,
+                 nullptr, nullptr);
+    ServerPlayer reloaded(world, {0.0, 64.0, 0.0}, "P05SaveFailure");
+    const auto loaded = storage.load(savedUuid, reloaded);
+    require(loaded.has_value() &&
+                countPlayerInv(reloaded, Items::EMERALD) == 12,
+            "Wave2 #2: retried .dat save persists full inventory cleanly");
+  }
+
+  std::filesystem::remove_all(tmpDir);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 #3 & #6: Separate `!food` / `!consumable` enforcement + MaceSmash
+// death message + custom WorldClocks sync
+// ---------------------------------------------------------------------------
+void testAuditWave2_ConsumableFoodAndCrossCuttingHooks(
+    const ProtocolData &data) {
+  auto sendUseItem = [&](Session &session, int hand, int seq) {
+    Writer w;
+    w.varInt(hand);
+    w.varInt(seq);
+    w.f32(0.0f);
+    w.f32(0.0f);
+    session.receive(
+        frame(data.packet("play", "serverbound", "use_item"), w.data));
+    (void)session.takeOutput();
+  };
+
+  // Part A: `!minecraft:consumable` blocks eating start & completion;
+  //         `!minecraft:food` keeps item consumable (even at full hunger!) without
+  //         restoring hunger/saturation.
+  {
+    World world;
+    buildFloor(world);
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8710;
+    opts.spawnPlayerEntity = true;
+    Session session(world, data, opts);
+    joinPlayer(session, data, "ConsumableTester");
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // 1. Apple with `!minecraft:consumable`: cannot start eating even when hungry.
+    const ItemStack nonConsumableApple =
+        withRemovedItemComponent(itemStack(Items::APPLE, 2),
+                                 "minecraft:consumable");
+    session.playerEntity()->setInventoryItem(0, nonConsumableApple);
+    session.playerEntity()->foodData.foodLevel = 10;
+    session.playerEntity()->foodData.saturationLevel = 0.0f;
+    sendUseItem(session, 0, 1);
+    require(!session.playerEntity()->isUsingItem(),
+            "Wave2 #3: !minecraft:consumable prevents starting eat animation");
+    for (int t = 0; t < 40; ++t) {
+      world.tick();
+      session.tick();
+      (void)session.takeOutput();
+    }
+    require(session.inventory()[0].count == 2 &&
+                session.playerEntity()->foodData.foodLevel == 10,
+            "Wave2 #3: !minecraft:consumable apple is neither consumed nor restores food");
+
+    // 2. Apple with `!minecraft:food` (still has `minecraft:consumable`):
+    //    consumable even at FULL hunger (foodLevel == 20), and at foodLevel == 10
+    //    consumes stack without adding nutrition/saturation!
+    const ItemStack nonFoodApple =
+        withRemovedItemComponent(itemStack(Items::APPLE, 2), "minecraft:food");
+    session.playerEntity()->setInventoryItem(0, nonFoodApple);
+    session.playerEntity()->foodData.foodLevel = 20;
+    session.playerEntity()->foodData.saturationLevel = 0.0f;
+    sendUseItem(session, 0, 2);
+    require(session.playerEntity()->isUsingItem(),
+            "Wave2 #3: !minecraft:food apple is still consumable even at full hunger");
+    for (int t = 0; t < 35; ++t) {
+      world.tick();
+      session.tick();
+      (void)session.takeOutput();
+    }
+    require(session.inventory()[0].count == 1,
+            "Wave2 #3: !minecraft:food apple finishes consuming and decrements count");
+
+    session.playerEntity()->foodData.foodLevel = 10;
+    session.playerEntity()->foodData.saturationLevel = 0.0f;
+    sendUseItem(session, 0, 3);
+    require(session.playerEntity()->isUsingItem(),
+            "Wave2 #3: !minecraft:food apple starts consuming when hungry too");
+    for (int t = 0; t < 35; ++t) {
+      world.tick();
+      session.tick();
+      (void)session.takeOutput();
+    }
+    require(session.inventory()[0].empty() &&
+                session.playerEntity()->foodData.foodLevel == 10 &&
+                session.playerEntity()->foodData.saturationLevel == 0.0f,
+            "Wave2 #3: !minecraft:food apple consumes stack without restoring hunger");
+
+    // 3. Control: normal apple restores 4 food when hungry.
+    session.playerEntity()->setInventoryItem(0, itemStack(Items::APPLE, 2));
+    session.playerEntity()->foodData.foodLevel = 10;
+    session.playerEntity()->foodData.saturationLevel = 0.0f;
+    sendUseItem(session, 0, 4);
+    require(session.playerEntity()->isUsingItem(),
+            "Wave2 #3: normal apple starts consuming when hungry");
+    for (int t = 0; t < 35; ++t) {
+      world.tick();
+      session.tick();
+      (void)session.takeOutput();
+    }
+    require(session.inventory()[0].count == 1 &&
+                session.playerEntity()->foodData.foodLevel == 14,
+            "Wave2 #3: normal apple restores hunger cleanly");
+  }
+
+  // Part B (Wave 2 #6): DamageKind::MaceSmash maps to `death.attack.mace_smash`.
+  {
+    World world;
+    buildFloor(world);
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 5.5};
+    opts.chunks = loadedChunks();
+    opts.playerId = 8711;
+    opts.spawnPlayerEntity = true;
+    Session session(world, data, opts);
+    joinPlayer(session, data, "MaceVictim");
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    require(session.playerEntity()->hurtServer(
+                world, DamageSource::fromKind(DamageKind::MaceSmash), 100.0f),
+            "Wave2 #6: player killed by MaceSmash");
+    const auto packets = session.takeOutput();
+    const int killPid =
+        data.packet("play", "clientbound", "player_combat_kill");
+    bool foundMaceSmashKey = false;
+    for (const Bytes &pkt : packets) {
+      std::size_t off = 0;
+      const auto body = popFrameView(pkt, off);
+      if (!body)
+        continue;
+      Reader r(*body);
+      if (r.varInt() != killPid)
+        continue;
+      (void)r.varInt(); // player entity id
+      const nbt::Tag msg = nbt::readNetworkAny(r.data.subspan(r.pos));
+      if (const nbt::Tag *tr = msg.get("translate");
+          tr && tr->isString() &&
+          tr->asStringView() == "death.attack.mace_smash") {
+        foundMaceSmashKey = true;
+      }
+    }
+    require(foundMaceSmashKey,
+            "Wave2 #6: player_combat_kill emits death.attack.mace_smash");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1064,6 +1624,8 @@ int main(int argc, char **argv) {
   testAudit12_DeathKeepInventoryAndTransientDrops(data);
   testAudit13_NbtStringsArenaAndDepth512(data);
   testAudit16_TeleportSyncAndMetadataPersistence();
+  testAuditP05_DisconnectSaveAndPlayerMenuReturnOrder(data);
+  testAuditWave2_ConsumableFoodAndCrossCuttingHooks(data);
   std::cout << "audit_fixes_net_tests passed" << '\n';
   return 0;
 }

@@ -1134,22 +1134,23 @@ void Session::useItem(Reader &in) {
   const auto held = inventory_[handSlot];
   if (!held.empty() && !teleportPending_) {
     const Item *heldDef = held.item();
-    const bool isTimedConsumable =
-        heldDef && (heldDef->isFood() || heldDef == &Items::POTION ||
-                    heldDef == &Items::MILK_BUCKET);
+    const bool isTimedConsumable = itemIsConsumable(held);
     if (isTimedConsumable) {
       const bool onCooldown =
           playerEntity_ && playerEntity_->isItemOnCooldown(held);
       const bool creativeMode = !playerEntity_ || playerEntity_->creative;
+      const bool hasFood = itemIsFood(held);
+      // Vanilla Consumable.canConsume (Consumable.java:95-98):
+      // when DataComponents.FOOD is present, require needsFood || canAlwaysEat || creative;
+      // when DataComponents.FOOD is absent (potion, milk, or !minecraft:food), always consumable.
       const bool needsFoodOrAlways =
-          (heldDef == &Items::POTION || heldDef == &Items::MILK_BUCKET) ||
-          !playerEntity_ || creativeMode || heldDef->canAlwaysEat() ||
-          playerEntity_->foodData.needsFood();
+          !hasFood || !playerEntity_ || creativeMode ||
+          itemCanAlwaysEat(held) || playerEntity_->foodData.needsFood();
       if (!onCooldown && needsFoodOrAlways) {
+        const float consumeSec = itemConsumeSeconds(held);
         const int useTicks =
-            (heldDef->consumeSeconds() > 0.0f)
-                ? static_cast<int>(
-                      std::lround(heldDef->consumeSeconds() * 20.0f))
+            (consumeSec > 0.0f)
+                ? static_cast<int>(std::lround(consumeSec * 20.0f))
                 : 32;
         activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
                                    std::string(held.id()), useTicks, true};

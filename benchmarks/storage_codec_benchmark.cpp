@@ -696,8 +696,8 @@ struct ChunkFixture {
   std::vector<std::uint8_t> zlibEntityBytes;
   std::vector<std::uint8_t> lz4EntityBytes;
 
-  // POI (owned directly on fixture to avoid hash map pointer invalidation)
-  PoiChunkColumn poiColumn;
+  // POI (built via PoiStorage::add so section allocation and bitset masks stay canonical)
+  PoiStorage poiStorage{-64, 320};
   std::vector<std::uint8_t> rawPoiBytes;
   std::vector<std::uint8_t> zlibPoiBytes;
   std::vector<std::uint8_t> lz4PoiBytes;
@@ -863,23 +863,8 @@ void populateChunkPois(ChunkFixture &fix) {
   const int bx = fix.cx * 16;
   const int bz = fix.cz * 16;
   auto addPoi = [&](int wx, int wy, int wz, PoiTypeId type) {
-    const int si = (wy - (-64)) >> 4;
-    require(si >= 0 && si < static_cast<int>(kPoiSectionCapacity),
-            "POI section index out of range");
-    auto &sec = fix.poiColumn.sections[static_cast<std::size_t>(si)];
-    if (!sec) {
-      sec = std::make_unique<PoiSection>();
-      sec->valid = true;
-    }
-    const std::uint16_t localPos = static_cast<std::uint16_t>(
-        ((wy & 15) << 8) | ((wz & 15) << 4) | (wx & 15));
-    const std::uint8_t tickets = poiTypeSpec(type).maxTickets;
-    require(sec->add(localPos, type, tickets), "add POI to section failed");
-    const std::uint32_t secBit = std::uint32_t{1} << static_cast<unsigned>(si);
-    fix.poiColumn.validMask |= secBit;
-    fix.poiColumn.nonEmptyMask |= secBit;
-    fix.poiColumn.typeMask |= poiTypeMask(type);
-    fix.poiColumn.sectionMasksByType[static_cast<std::size_t>(type) - 1u] |= secBit;
+    require(fix.poiStorage.add(PoiPos{wx, wy, wz}, type),
+            "add POI to PoiStorage failed");
   };
 
   addPoi(bx + 3, 64, bz + 3, PoiTypeId::Home);
@@ -889,7 +874,9 @@ void populateChunkPois(ChunkFixture &fix) {
   addPoi(bx + 10, 80, bz + 10, PoiTypeId::Beehive);
   addPoi(bx + 12, 12, bz + 12, PoiTypeId::NetherPortal);
 
-  fix.rawPoiBytes = encodePoiChunk(fix.cx, fix.cz, -4, 24, fix.poiColumn);
+  const PoiChunkColumn *col = fix.poiStorage.findColumn(fix.cx, fix.cz);
+  require(col != nullptr, "PoiStorage missing populated chunk column");
+  fix.rawPoiBytes = encodePoiChunk(fix.cx, fix.cz, -4, 24, *col);
   require(!fix.rawPoiBytes.empty(), "encodePoiChunk returned empty");
   fix.zlibPoiBytes = nbt::compress(fix.rawPoiBytes, 15);
   fix.lz4PoiBytes = region::compressLz4BlockStream(fix.rawPoiBytes);
@@ -1384,7 +1371,8 @@ int main(int argc, char **argv) {
         "poi_chunk_encode", corpus, opts.rounds, avgRawPoi,
         [](const ChunkFixture &fix) {
           std::vector<std::uint8_t> out =
-              encodePoiChunk(fix.cx, fix.cz, -4, 24, fix.poiColumn);
+              encodePoiChunk(fix.cx, fix.cz, -4, 24,
+                             *fix.poiStorage.findColumn(fix.cx, fix.cz));
           consumeBytes(out);
         }));
 
@@ -1462,7 +1450,8 @@ int main(int argc, char **argv) {
         const auto zEnt = nbt::compress(rawEnt, 15);
         const auto t5 = Clock::now();
         const auto rawPoi =
-            encodePoiChunk(fix.cx, fix.cz, -4, 24, fix.poiColumn);
+            encodePoiChunk(fix.cx, fix.cz, -4, 24,
+                           *fix.poiStorage.findColumn(fix.cx, fix.cz));
         const auto t6 = Clock::now();
         const auto zPoi = nbt::compress(rawPoi, 15);
         const auto t7 = Clock::now();
@@ -1577,7 +1566,8 @@ int main(int argc, char **argv) {
         const auto lEnt = region::compressLz4BlockStream(rawEnt);
         const auto t5 = Clock::now();
         const auto rawPoi =
-            encodePoiChunk(fix.cx, fix.cz, -4, 24, fix.poiColumn);
+            encodePoiChunk(fix.cx, fix.cz, -4, 24,
+                           *fix.poiStorage.findColumn(fix.cx, fix.cz));
         const auto t6 = Clock::now();
         const auto lPoi = region::compressLz4BlockStream(rawPoi);
         const auto t7 = Clock::now();

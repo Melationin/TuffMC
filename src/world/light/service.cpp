@@ -101,19 +101,28 @@ std::uint64_t LightService::Impl::submitChunk(LightChunkInput input) {
   const bool immediate =
       input.precomputedLight && input.precomputedLight->isLightOn;
   const auto key = chunkKey(input.chunkX, input.chunkZ);
-  auto &active = versions[key];
-  const bool newLifetime = active.inactive || active.requestRevision == 0;
+  auto activeIt = versions.find(key);
+  const bool newLifetime =
+      activeIt == versions.end() || activeIt->second.inactive ||
+      activeIt->second.requestRevision == 0;
+  if (!newLifetime && input.lifecycleEpoch != 0 &&
+      input.lifecycleEpoch != activeIt->second.epoch) {
+    ++statsRejected;
+    return 0;
+  }
+  auto &active = activeIt != versions.end() ? activeIt->second : versions[key];
   if (newLifetime) {
-    if (input.lifecycleEpoch != 0)
+    if (input.lifecycleEpoch != 0) {
       active.epoch = input.lifecycleEpoch;
-    else
-      ++active.epoch;
+      if (input.lifecycleEpoch > nextLifecycleEpoch)
+        nextLifecycleEpoch = input.lifecycleEpoch;
+    } else {
+      active.epoch = nextLifecycleEpoch;
+    }
+    active.internalLifecycleId = ++nextInternalLifecycleId;
     active.requestRevision = 0;
     latestBlock.erase(key);
     latestSky.erase(key);
-  } else if (input.lifecycleEpoch != 0 && input.lifecycleEpoch != active.epoch) {
-    ++statsRejected;
-    return 0;
   }
   const auto generation = nextRequestGeneration();
   ++active.requestRevision;
@@ -126,6 +135,7 @@ std::uint64_t LightService::Impl::submitChunk(LightChunkInput input) {
   state.generation = generation;
   state.inputSequence = generation;
   state.lifecycleEpoch = active.epoch;
+  state.internalLifecycleId = active.internalLifecycleId;
   state.revision = active.requestRevision;
   state.load = std::make_unique<LightChunkInput>(std::move(input));
   return enqueueControl(std::move(state), immediate) ? generation : 0;
@@ -151,6 +161,7 @@ std::uint64_t LightService::Impl::requestChunkCompute(int chunkX, int chunkZ) {
   command.generation = generation;
   command.inputSequence = generation;
   command.lifecycleEpoch = active->second.epoch;
+  command.internalLifecycleId = active->second.internalLifecycleId;
   command.revision = active->second.requestRevision;
   command.compute = true;
   return enqueueControl(std::move(command), true) ? generation : 0;
@@ -181,6 +192,7 @@ std::uint64_t LightService::Impl::rebindChunkGeometry(int chunkX, int chunkZ) {
   command.generation = generation;
   command.inputSequence = generation;
   command.lifecycleEpoch = active->second.epoch;
+  command.internalLifecycleId = active->second.internalLifecycleId;
   command.revision = active->second.requestRevision;
   command.chunkX = chunkX;
   command.chunkZ = chunkZ;
@@ -192,7 +204,8 @@ std::uint64_t LightService::Impl::nextRequestGeneration() {
   return nextGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
-void LightService::Impl::loadGeometry(std::uint64_t key, LightChunkInput &input) {
+void LightService::Impl::loadGeometry(std::uint64_t key, LightChunkInput &input,
+                                      std::uint64_t internalLifecycleId) {
   if (auto it = batchMetaCache_.find(key); it != batchMetaCache_.end())
     it->second.epoch = 0;
   if (readyChunks.insert(key).second)
@@ -200,7 +213,7 @@ void LightService::Impl::loadGeometry(std::uint64_t key, LightChunkInput &input)
   // 只有直读一种来源：句柄（生成期 ProtoChunk）或 World 回调。
   directChunks[key] = light_internal::DirectChunkMeta{
       input.chunkX, input.chunkZ, input.lifecycleEpoch,
-      std::move(input.chunkHandle)};
+      std::move(input.chunkHandle), internalLifecycleId};
 }
 
 std::optional<LightSectionView>
@@ -553,6 +566,7 @@ bool LightService::Impl::applyOwnedCellLocked(std::uint64_t sequence,
     return true;
   state.generation = sequence;
   state.lifecycleEpoch = active->second.epoch;
+  state.internalLifecycleId = active->second.internalLifecycleId;
   state.revision = ++active->second.requestRevision;
   const std::uint16_t localIndex =
       static_cast<std::uint16_t>(lightIndex(update.x, update.y, update.z));
@@ -571,22 +585,30 @@ bool LightService::Impl::unloadChunk(int chunkX, int chunkZ) {
     return false;
   }
   const auto generation = nextRequestGeneration();
-  auto &version = active->second;
-  ++version.epoch;
-  version.requestRevision = 0;
-  version.submittedGeneration = generation;
-  version.inactive = true;
+  const std::uint64_t unloadEpoch = ++nextLifecycleEpoch;
+  ++nextLifecycleEpoch;
+  const std::uint64_t unloadInternalId = ++nextInternalLifecycleId;
   latestBlock.erase(key);
   latestSky.erase(key);
-  if (latestBlock.empty() && latestBlock.bucket_count() > 256)
-    latestBlock.rehash(0);
-  if (latestSky.empty() && latestSky.bucket_count() > 256)
-    latestSky.rehash(0);
-  mainVersions[key] = version;
+  versions.erase(active);
+  mainVersions.erase(key);
+  auto shrinkMainMap = [](auto &m) {
+    if (m.empty()) {
+      if (m.bucket_count() > 64)
+        m.rehash(0);
+    } else if (m.bucket_count() > 256 && m.bucket_count() > m.size() * 8) {
+      m.rehash(m.size() * 2);
+    }
+  };
+  shrinkMainMap(latestBlock);
+  shrinkMainMap(latestSky);
+  shrinkMainMap(versions);
+  shrinkMainMap(mainVersions);
   PendingChunk state;
   state.key = key;
   state.generation = generation;
-  state.lifecycleEpoch = version.epoch;
+  state.lifecycleEpoch = unloadEpoch;
+  state.internalLifecycleId = unloadInternalId;
   state.unload = true;
   return enqueueControl(std::move(state));
 }
@@ -627,7 +649,8 @@ void LightService::Impl::drainPublished() {
       continue;
     }
     const DrainResultKey identity{incoming.layer, incoming.key,
-                                  incoming.snapshot->lifecycleEpoch};
+                                  incoming.snapshot->lifecycleEpoch,
+                                  incoming.internalLifecycleId};
     const auto [it, inserted] =
         latestResult.emplace(identity, coalesced.size());
     if (inserted) {
@@ -658,7 +681,8 @@ void LightService::Impl::drainPublished() {
     }
     const auto active = mainVersions.find(item.key);
     if (active == mainVersions.end() || active->second.inactive ||
-        active->second.epoch != item.snapshot->lifecycleEpoch) {
+        active->second.epoch != item.snapshot->lifecycleEpoch ||
+        active->second.internalLifecycleId != item.internalLifecycleId) {
       ++statsStale;
       continue;
     }
@@ -807,7 +831,8 @@ bool LightService::Impl::flushAndWait(std::chrono::milliseconds timeout) {
   auto done = [&] {
     return closing || (!busy && !compacting &&
                        !compactRequested.load(std::memory_order_acquire) &&
-                       pending.empty() && orderedInputEmptyLocked());
+                       pending.empty() && needsUpdate.empty() &&
+                       orderedInputEmptyLocked());
   };
   bool reached = true;
   if (timeout.count() > 0)
@@ -835,7 +860,10 @@ bool LightService::Impl::waitForChunk(int chunkX, int chunkZ,
     if (!orderedInputEmptyLocked())
       return false;
     const auto found = processedGeneration.find(key);
-    return found != processedGeneration.end() && found->second >= generation;
+    if (found != processedGeneration.end() && found->second >= generation)
+      return true;
+    // 已卸载且已排空所有输入与在途批次的坐标不再留在 processedGeneration 中，直接返回避免挂死。
+    return !workerVersions.contains(key) && !pending.contains(key) && !busy;
   };
   bool reached = true;
   if (timeout.count() > 0)
@@ -1059,7 +1087,7 @@ bool LightService::Impl::waitIdleForTesting() {
   idle.wait(lock, [&] {
     return !busy && !compacting &&
            !compactRequested.load(std::memory_order_acquire) &&
-           pending.empty() && orderedInputEmptyLocked();
+           pending.empty() && needsUpdate.empty() && orderedInputEmptyLocked();
   });
   flushRequested = false;
   return error.empty();
@@ -1203,8 +1231,13 @@ bool LightService::Impl::orderedInputEmptyLocked() const {
 }
 
 void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
-  workerVersions[control.key] = {control.lifecycleEpoch, control.revision,
-                                 control.generation, control.unload};
+  if (control.unload) {
+    workerVersions.erase(control.key);
+  } else {
+    workerVersions[control.key] = {control.lifecycleEpoch, control.revision,
+                                   control.generation, false,
+                                   control.internalLifecycleId};
+  }
   if (control.rebind && !control.load && !control.unload) {
     // 重定向只换直读句柄，不影响已算好的层；与同区块排队的 cell 命令合并，
     // 由 prepareBatch 在应用 cell 之前完成切换。
@@ -1215,6 +1248,7 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
       state.generation = control.generation;
       state.inputSequence = control.generation;
       state.lifecycleEpoch = control.lifecycleEpoch;
+      state.internalLifecycleId = control.internalLifecycleId;
       state.revision = control.revision;
     }
     state.rebind = true;
@@ -1230,6 +1264,7 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
       state.generation = control.generation;
       state.inputSequence = control.generation;
       state.lifecycleEpoch = control.lifecycleEpoch;
+      state.internalLifecycleId = control.internalLifecycleId;
       state.revision = control.revision;
     }
     state.compute = true;
@@ -1251,6 +1286,7 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
   state.key = control.key;
   state.generation = control.generation;
   state.lifecycleEpoch = control.lifecycleEpoch;
+  state.internalLifecycleId = control.internalLifecycleId;
   state.revision = control.revision;
   for (const auto &[slot, owned] : control.ownedCells) {
     auto &current = state.ownedCells[slot];
@@ -1441,6 +1477,7 @@ void LightService::Impl::run() {
       trigger.generation = nextRequestGeneration();
       trigger.inputSequence = trigger.generation;
       trigger.lifecycleEpoch = version->second.epoch;
+      trigger.internalLifecycleId = version->second.internalLifecycleId;
       trigger.revision = version->second.requestRevision;
       batch.push_back(std::move(trigger));
       it = needsUpdate.erase(it);
@@ -1473,6 +1510,12 @@ void LightService::Impl::run() {
     busyChunks = 0;
     busyMinGeneration = 0;
     for (const PendingChunk &command : batch) {
+      if (command.unload) {
+        if (!pending.contains(command.key) &&
+            !workerVersions.contains(command.key))
+          processedGeneration.erase(command.key);
+        continue;
+      }
       auto &processed = processedGeneration[command.key];
       processed = std::max(processed, command.generation);
     }
@@ -1498,7 +1541,34 @@ void LightService::Impl::run() {
     for (std::uint64_t key : summary.removed) {
       needsCompute.erase(key);
       needsUpdate.erase(key);
+      if (!pending.contains(key) && !workerVersions.contains(key))
+        processedGeneration.erase(key);
     }
+    if (!summary.removed.empty()) {
+      auto shrinkLocked = [](auto &m) {
+        if (m.empty()) {
+          if (m.bucket_count() > 64)
+            m.rehash(0);
+        } else if (m.bucket_count() > 256 && m.bucket_count() > m.size() * 8) {
+          m.rehash(m.size() * 2);
+        }
+      };
+      shrinkLocked(workerVersions);
+      shrinkLocked(processedGeneration);
+      shrinkLocked(pending);
+      shrinkLocked(needsCompute);
+      shrinkLocked(needsUpdate);
+    }
+    // 持久化区块被传播改脏后，为相邻仍停留在 persistedLightChunks 的已加载邻居安排一次边界重播，
+    // 确保同批加载（非持久化 A + 持久化 C 与持久化 B 相邻）在同一次 flush 内完成边界传播。
+    for (std::uint64_t neighborKey : persistedReseedNeighbors) {
+      if (summary.removed.contains(neighborKey))
+        continue;
+      const auto version = workerVersions.find(neighborKey);
+      if (version != workerVersions.end() && !version->second.inactive)
+        needsUpdate.insert(neighborKey);
+    }
+    persistedReseedNeighbors.clear();
     // checkEdge 的等价物：几何新就绪的区块会让已处理过的邻居多出一条边界光。
     // 这里只置“未计算”位，不再往 pending 塞命令——状态不会被后来的命令覆盖，
     // 下一次切批时由本函数统一物化成触发。
@@ -1625,13 +1695,19 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
           existingDirectIt != directChunks.end()
               ? existingDirectIt->second.lifecycleEpoch
               : (oldLayer ? oldLayer->lifecycleEpoch : 0);
+      const std::uint64_t existingInternalId =
+          existingDirectIt != directChunks.end()
+              ? existingDirectIt->second.internalLifecycleId
+              : 0;
       const bool hasExisting = existingDirectIt != directChunks.end() ||
                                static_cast<bool>(oldLayer);
       const bool replacedEpoch =
-          hasExisting && existingEpoch != command.lifecycleEpoch;
-      const bool sameEpoch =
-          hasExisting && existingEpoch == command.lifecycleEpoch;
-      loadGeometry(key, *command.load);
+          hasExisting &&
+          (existingEpoch != command.lifecycleEpoch ||
+           (existingInternalId != 0 &&
+            existingInternalId != command.internalLifecycleId));
+      const bool sameEpoch = hasExisting && !replacedEpoch;
+      loadGeometry(key, *command.load, command.internalLifecycleId);
       if (replacedEpoch) {
         lastReadyBlock.erase(key);
         lastReadySky.erase(key);
@@ -1740,7 +1816,7 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       if (!command.ownedCells.empty()) {
         if (applyCells(key, command.load->chunkX, command.load->chunkZ,
                        command))
-          persistedLightChunks.erase(key);
+          markPersistedChunkModified(key, prepared.removed);
       }
       continue;
     }
@@ -1755,6 +1831,7 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
     }
     const bool changed = applyCells(key, chunkX, chunkZ, command);
     if (command.compute) {
+      persistedLightChunks.erase(key);
       // 首次计算：“未计算” → “完整”。壳此前不存在（Deferred 注册时刻意没建），
       // 这里补齐；随后按“新块”完整播种一次并发布。
       auto &blockShell = lastReadyBlock[key];
@@ -1782,7 +1859,7 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       touchKey(key, false);
     }
     if (changed)
-      persistedLightChunks.erase(key);
+      markPersistedChunkModified(key, prepared.removed);
   }
 
   const auto markAffected = [&](std::uint64_t key) {
@@ -1814,6 +1891,8 @@ LayerWorkspace LightService::Impl::layerWorkspace(const PreparedBatch &prepared,
     WorkingChunk chunk;
     chunk.key = key;
     chunk.lifecycleEpoch = ownView->lifecycleEpoch;
+    if (const auto dirIt = directChunks.find(key); dirIt != directChunks.end())
+      chunk.internalLifecycleId = dirIt->second.internalLifecycleId;
     chunk.chunkX = ownView->chunkX;
     chunk.chunkZ = ownView->chunkZ;
     chunk.snapshot = ownView;
@@ -2163,12 +2242,32 @@ void LightService::Impl::publishResult(LayerResult result) {
   }
 }
 
+void LightService::Impl::markPersistedChunkModified(
+    std::uint64_t key,
+    const light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
+        &removed) {
+  if (persistedLightChunks.erase(key) == 0)
+    return;
+  const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
+  const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
+  for (int direction = 2; direction < 6; ++direction) {
+    const LightPos delta = light_internal::kDirectionOffsets[direction];
+    const std::uint64_t neighborKey =
+        chunkKey(chunkX + delta.x, chunkZ + delta.z);
+    if (!removed.contains(neighborKey) &&
+        persistedLightChunks.contains(neighborKey)) {
+      persistedReseedNeighbors.push_back(neighborKey);
+    }
+  }
+}
+
 void LightService::Impl::publishChunkLayerSnapshot(
     LightLayer layer, std::uint64_t key,
     std::shared_ptr<LightChunkSnapshot> &view, std::uint64_t generation,
-    std::uint64_t batchRevision, bool blockComplete, bool skyComplete,
-    bool propagationComplete, bool protocolReady,
-    std::uint32_t unsupportedCells, const std::vector<int> &dirtySections,
+    std::uint64_t batchRevision, std::uint64_t internalLifecycleId,
+    bool blockComplete, bool skyComplete, bool propagationComplete,
+    bool protocolReady, std::uint32_t unsupportedCells,
+    const std::vector<int> &dirtySections,
     std::vector<LayerResult> &ready) {
   auto &last = layer == LightLayer::Block ? lastReadyBlock : lastReadySky;
   auto &protocolBase =
@@ -2189,25 +2288,34 @@ void LightService::Impl::publishChunkLayerSnapshot(
   auto &meta = protocolBase[key];
   if (protocolReady) {
     if (meta.hasBase && meta.epoch == view->lifecycleEpoch &&
+        meta.internalLifecycleId == internalLifecycleId &&
         meta.minBlockSectionY == view->minBlockSectionY &&
         meta.blockSectionCount == view->blockSectionCount)
       view->deltaBaseRevision = meta.revision;
     if (!meta.pendingDirty.empty() &&
-        meta.pendingEpoch == view->lifecycleEpoch) {
+        meta.pendingEpoch == view->lifecycleEpoch &&
+        meta.pendingInternalLifecycleId == internalLifecycleId) {
       changed.insert(changed.end(), meta.pendingDirty.begin(),
                      meta.pendingDirty.end());
       meta.pendingDirty.clear();
       meta.pendingEpoch = 0;
+      meta.pendingInternalLifecycleId = 0;
     }
     meta.hasBase = true;
     meta.epoch = view->lifecycleEpoch;
+    meta.internalLifecycleId = internalLifecycleId;
     meta.revision = view->revision;
     meta.minBlockSectionY = view->minBlockSectionY;
     meta.blockSectionCount = view->blockSectionCount;
   } else {
+    if (meta.pendingEpoch != view->lifecycleEpoch ||
+        meta.pendingInternalLifecycleId != internalLifecycleId) {
+      meta.pendingDirty.clear();
+    }
     meta.pendingDirty.insert(meta.pendingDirty.end(), changed.begin(),
                              changed.end());
     meta.pendingEpoch = view->lifecycleEpoch;
+    meta.pendingInternalLifecycleId = internalLifecycleId;
   }
   std::sort(changed.begin(), changed.end());
   changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
@@ -2223,7 +2331,7 @@ void LightService::Impl::publishChunkLayerSnapshot(
       statsSkyChanges.fetch_add(count, std::memory_order_relaxed);
   }
   last[key] = view;
-  ready.push_back({layer, key, view});
+  ready.push_back({layer, key, view, internalLifecycleId});
 }
 
 void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
@@ -2236,13 +2344,18 @@ void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
   std::vector<LayerResult> ready;
   std::uint64_t batchRevision = 0;
   for (auto &[key, chunk] : outcome.layers.chunks) {
+    if (!prepared.removed.contains(key) && chunk.propagated)
+      markPersistedChunkModified(key, prepared.removed);
     if (!chunk.dirty || prepared.removed.contains(key))
       continue;
     if (batchRevision == 0)
       batchRevision = ++nextRevision;
     chunk.snapshot->lifecycleEpoch = chunk.lifecycleEpoch;
+    std::uint64_t internalId = chunk.internalLifecycleId;
     std::uint32_t unsupported = 0;
-    if (directChunks.contains(key)) {
+    if (const auto dirIt = directChunks.find(key);
+        dirIt != directChunks.end()) {
+      internalId = dirIt->second.internalLifecycleId;
       for (const auto &sec : chunk.snapshot->sections)
         if (sec)
           unsupported += sec->unsupportedCells;
@@ -2255,8 +2368,8 @@ void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
             : (!options.hasSkyLight && layer == LightLayer::Block);
     publishChunkLayerSnapshot(
         layer, key, chunk.snapshot, prepared.maxGeneration, batchRevision,
-        blockComplete, skyComplete, outcome.complete, outcome.complete,
-        unsupported, chunk.dirtySections, ready);
+        internalId, blockComplete, skyComplete, outcome.complete,
+        outcome.complete, unsupported, chunk.dirtySections, ready);
   }
   std::sort(ready.begin(), ready.end(),
             [](const LayerResult &left, const LayerResult &right) {
@@ -2293,6 +2406,10 @@ void LightService::Impl::publishPrecomputedLayers(const PreparedBatch &prepared,
     if (it == last.end() || !it->second)
       continue;
     auto view = it->second;
+    std::uint64_t internalId = 0;
+    if (const auto dirIt = directChunks.find(key);
+        dirIt != directChunks.end())
+      internalId = dirIt->second.internalLifecycleId;
     const std::uint32_t unsupported = view->unsupportedCells;
     const bool protocolReady = (unsupported == 0);
     const bool blockComplete = (layer == LightLayer::Block);
@@ -2300,8 +2417,9 @@ void LightService::Impl::publishPrecomputedLayers(const PreparedBatch &prepared,
         (layer == LightLayer::Sky) ||
         (!options.hasSkyLight && layer == LightLayer::Block);
     publishChunkLayerSnapshot(
-        layer, key, view, prepared.maxGeneration, batchRevision, blockComplete,
-        skyComplete, true, protocolReady, unsupported, allSections, ready);
+        layer, key, view, prepared.maxGeneration, batchRevision, internalId,
+        blockComplete, skyComplete, true, protocolReady, unsupported,
+        allSections, ready);
   }
   std::sort(ready.begin(), ready.end(),
             [](const LayerResult &left, const LayerResult &right) {

@@ -124,9 +124,13 @@ public:
   int ticksOutsideRaid() const noexcept { return ticksOutsideRaid_; }
   void setTicksOutsideRaid(int ticks) noexcept { ticksOutsideRaid_ = ticks; }
 
-  void setCurrentRaid(Raid *raid) noexcept { raid_ = raid; }
-  Raid *currentRaid() const noexcept { return raid_; }
-  bool hasRaid() const noexcept { return raid_ != nullptr || diedInsideRaid_; }
+  void setCurrentRaid(Raid *raid) noexcept;
+  void setCurrentRaid(const std::shared_ptr<Raid> &raid) noexcept;
+  void clearCurrentRaid() noexcept;
+  bool isBoundToRaid(const Raid *raid) const noexcept;
+  Raid *currentRaid() const noexcept;
+  std::shared_ptr<Raid> currentRaidShared() const noexcept;
+  bool hasRaid() const noexcept;
   bool hasRaid(const World &world) const;
   bool hasActiveRaid() const;
   bool isCaptain() const;
@@ -166,7 +170,7 @@ protected:
                            bool killedByPlayer) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
-  Raid *raid_ = nullptr;
+  std::weak_ptr<Raid> raidWeak_;
   int pendingRaidId_ = 0;
   int wave_ = 0;
   bool canJoinRaid_ = false;

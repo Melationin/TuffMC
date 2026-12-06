@@ -43,7 +43,7 @@ enum class RaiderType : std::uint8_t {
 };
 
 /// 26.1 村庄袭击状态机（`net.minecraft.world.entity.raid.Raid`）。
-class Raid {
+class Raid : public std::enable_shared_from_this<Raid> {
 public:
   static constexpr int kVillageRadiusBuffer = 16;
   static constexpr int kPostRaidTickLimit = 40;
@@ -175,6 +175,8 @@ public:
 
   Raid *get(int raidId);
   const Raid *get(int raidId) const;
+  std::shared_ptr<Raid> getShared(int raidId);
+  std::shared_ptr<const Raid> getShared(int raidId) const;
   std::optional<int> getId(const Raid *raid) const;
 
   void tick(World &world);
@@ -202,7 +204,7 @@ public:
 private:
   Raid &getOrCreateRaid(World &world, Pos pos, int *outId = nullptr);
 
-  std::map<int, std::unique_ptr<Raid>> raidMap_;
+  std::map<int, std::shared_ptr<Raid>> raidMap_;
   int nextId_ = 1;
   int tick_ = 0;
 };

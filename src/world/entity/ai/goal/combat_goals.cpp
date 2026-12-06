@@ -19,6 +19,16 @@ bool isNoCreativeOrSpectator(const Entity *entity) noexcept {
   return !entity->isSpectator();
 }
 
+bool isTargetInWorld(const World &world, const Entity &target) noexcept {
+  if (target.isRemoved()) {
+    return false;
+  }
+  if (const World *targetWorld = target.lastWorldPtr(); targetWorld != nullptr) {
+    return targetWorld == &world;
+  }
+  return target.id <= 0 || world.hasEntityUuid(target.uuid);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -39,7 +49,7 @@ bool MeleeAttackGoal::canUse(World &world) {
   }
   lastCanUseCheck_ = time;
   const auto target = mob_.getTarget();
-  if (!target || !target->isAlive()) {
+  if (!target || !target->isAlive() || !isTargetInWorld(world, *target)) {
     return false;
   }
   path_ = mob_.navigation().createPath(world, *target, 0);
@@ -47,9 +57,8 @@ bool MeleeAttackGoal::canUse(World &world) {
 }
 
 bool MeleeAttackGoal::canContinueToUse(World &world) {
-  (void)world;
   const auto target = mob_.getTarget();
-  if (!target || !target->isAlive()) {
+  if (!target || !target->isAlive() || !isTargetInWorld(world, *target)) {
     return false;
   }
   if (!followingTargetEvenIfNotSeen_) {
@@ -80,7 +89,8 @@ void MeleeAttackGoal::stop(World &world) {
 
 void MeleeAttackGoal::tick(World &world) {
   const auto target = mob_.getTarget();
-  if (!target) {
+  if (!target || !isTargetInWorld(world, *target)) {
+    mob_.setTarget(nullptr);
     return;
   }
   mob_.lookControl().setLookAt(*target, 30.0f, 30.0f);
@@ -126,7 +136,8 @@ void MeleeAttackGoal::checkAndPerformAttack(World &world,
 
 bool MeleeAttackGoal::canPerformAttack(World &world,
                                        const LivingEntity &target) {
-  return isTimeToAttack() && mob_.isWithinMeleeAttackRange(target) &&
+  return isTargetInWorld(world, target) && isTimeToAttack() &&
+         mob_.isWithinMeleeAttackRange(target) &&
          mob_.sensing().hasLineOfSight(world, target);
 }
 
@@ -139,10 +150,10 @@ SwellGoal::SwellGoal(Creeper &creeper) : creeper_(creeper) {
 }
 
 bool SwellGoal::canUse(World &world) {
-  (void)world;
   const auto target = creeper_.getTarget();
   return creeper_.getSwellDir() > 0 ||
          (target != nullptr && !target->isDeadOrDying() &&
+          isTargetInWorld(world, *target) &&
           creeper_.distanceToSqr(*target) < 9.0);
 }
 
@@ -159,7 +170,7 @@ void SwellGoal::stop(World &world) {
 
 void SwellGoal::tick(World &world) {
   const auto target = target_.lock();
-  if (!target || target->isDeadOrDying()) {
+  if (!target || target->isDeadOrDying() || !isTargetInWorld(world, *target)) {
     creeper_.setSwellDir(-1);
     return;
   }

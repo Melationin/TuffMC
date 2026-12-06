@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -41,6 +42,298 @@ ClampedHeightRange clampHeightRange(int settingsMinY, int settingsHeight,
   const int newTop =
       std::min(settingsMinY + settingsHeight, boundMinY + boundHeight);
   return ClampedHeightRange{newMinY, std::max(0, newTop - newMinY)};
+}
+
+bool isBlendingSurfaceBlock(const Block &block) noexcept {
+  return &block == &Blocks::PODZOL || &block == &Blocks::GRAVEL ||
+         &block == &Blocks::GRASS_BLOCK || &block == &Blocks::STONE ||
+         &block == &Blocks::COARSE_DIRT || &block == &Blocks::SAND ||
+         &block == &Blocks::RED_SAND || &block == &Blocks::MYCELIUM ||
+         &block == &Blocks::SNOW_BLOCK || &block == &Blocks::TERRACOTTA ||
+         &block == &Blocks::DIRT;
+}
+
+bool isBlendingGroundBlock(const WorldGenRegion &region,
+                           const BlockState &state) noexcept {
+  if (state.isAir())
+    return false;
+  if (region.hasTag(state, BlockTag::Leaves) ||
+      region.hasTag(state, BlockTag::Logs))
+    return false;
+  const Block &b = state.block();
+  if (&b == &Blocks::BROWN_MUSHROOM_BLOCK || &b == &Blocks::RED_MUSHROOM_BLOCK)
+    return false;
+  return blocksMotion(state);
+}
+
+// Mirrors 26.1 `BlendingData.calculateData(ChunkAccess, Set<Direction8>)`:
+// computes heights (when missing), 8-block density columns, and 4-block biome
+// columns on a thread-local copy when a chunk carries NBT-decoded BlendingData
+// whose transient density/biome arrays haven't been calculated yet.
+std::shared_ptr<const BlendingData>
+calculateBlendingDataFromChunk(const BaseChunk &chunk,
+                               const BlendingData &raw,
+                               const WorldGenRegion &region) {
+  auto out = std::make_shared<BlendingData>(raw);
+  const int oldMinY = out->minSectionY * 16;
+  const int oldMaxYInclusive = (out->minSectionY + out->sectionCount) * 16 - 1;
+  const int cellCount = out->cellCountPerColumn();
+  const int quartCount = out->quartCountPerColumn();
+  const int minQuartY = out->minSectionY * BlendingData::kQuartsPerSection;
+  const int chunkMinBlockX = chunk.pos().x * 16;
+  const int chunkMinBlockZ = chunk.pos().z * 16;
+
+  auto getHeightAtXZ = [&](int localX, int localZ) -> int {
+    const int startY = std::min(oldMaxYInclusive, chunk.maxY() - 1);
+    const int stopY = std::max(oldMinY, chunk.minY());
+    for (int y = startY; y > stopY; --y) {
+      const BlockState st =
+          chunk.getBlockState(chunkMinBlockX + localX, y, chunkMinBlockZ + localZ);
+      if (isBlendingSurfaceBlock(st.block()))
+        return y;
+    }
+    return oldMinY;
+  };
+
+  auto read1 = [&](int localX, int &y, int localZ) -> double {
+    --y;
+    if (y < chunk.minY() || y >= chunk.maxY())
+      return -1.0;
+    const BlockState st =
+        chunk.getBlockState(chunkMinBlockX + localX, y, chunkMinBlockZ + localZ);
+    return isBlendingGroundBlock(region, st) ? 1.0 : -1.0;
+  };
+
+  auto read7 = [&](int localX, int &y, int localZ) -> double {
+    double sum = 0.0;
+    for (int i = 0; i < 7; ++i)
+      sum += read1(localX, y, localZ);
+    return sum;
+  };
+
+  auto computeDensityColumn = [&](int localX, int localZ,
+                                  int height) -> std::vector<double> {
+    std::vector<double> col(static_cast<std::size_t>(std::max(0, cellCount)),
+                            -1.0);
+    if (cellCount <= 0)
+      return col;
+    int y = oldMaxYInclusive + 1;
+    double last7 = read7(localX, y, localZ);
+    for (int cellIndex = cellCount - 2; cellIndex >= 0; --cellIndex) {
+      const double one = read1(localX, y, localZ);
+      const double current7 = read7(localX, y, localZ);
+      col[static_cast<std::size_t>(cellIndex)] = (last7 + one + current7) / 15.0;
+      last7 = current7;
+    }
+    const int highestCellWithSurfaceIndex =
+        floorDivInt(height, 8) - out->columnMinY();
+    if (highestCellWithSurfaceIndex >= 0 &&
+        highestCellWithSurfaceIndex < cellCount - 1) {
+      double mod = std::fmod(static_cast<double>(height) + 0.5, 8.0);
+      if (mod < 0.0)
+        mod += 8.0;
+      const double inCellIndex = mod / 8.0;
+      const double ampAbove = (1.0 - inCellIndex) / inCellIndex;
+      const double scale = std::max(ampAbove, 1.0) * 0.25;
+      col[static_cast<std::size_t>(highestCellWithSurfaceIndex + 1)] =
+          -ampAbove / scale;
+      col[static_cast<std::size_t>(highestCellWithSurfaceIndex)] = 1.0 / scale;
+    }
+    return col;
+  };
+
+  auto computeBiomeColumn = [&](int localX,
+                                int localZ) -> std::vector<std::string> {
+    std::vector<std::string> col(
+        static_cast<std::size_t>(std::max(0, quartCount)));
+    const int qx = (chunkMinBlockX + localX) >> 2;
+    const int qz = (chunkMinBlockZ + localZ) >> 2;
+    for (int qi = 0; qi < quartCount; ++qi) {
+      col[static_cast<std::size_t>(qi)] =
+          std::string(chunk.getNoiseBiome(qx, minQuartY + qi, qz));
+    }
+    return col;
+  };
+
+  auto addValuesForColumn = [&](int index, int localX, int localZ) {
+    if (out->heights[static_cast<std::size_t>(index)] == BlendingData::kNoValue) {
+      out->heights[static_cast<std::size_t>(index)] =
+          static_cast<double>(getHeightAtXZ(localX, localZ));
+    }
+    const int hFloor = static_cast<int>(
+        std::floor(out->heights[static_cast<std::size_t>(index)]));
+    out->densities[static_cast<std::size_t>(index)] =
+        computeDensityColumn(localX, localZ, hFloor);
+    out->biomes[static_cast<std::size_t>(index)] =
+        computeBiomeColumn(localX, localZ);
+  };
+
+  auto isNewGenSide = [&](int dx, int dz) -> bool {
+    const BaseChunk *sideChunk = region.getChunkIfAllowed(
+        chunk.pos().x + dx, chunk.pos().z + dz, ChunkStatusId::Empty);
+    return sideChunk == nullptr || !sideChunk->hasBlendingData();
+  };
+
+  const bool north = isNewGenSide(0, -1);
+  const bool south = isNewGenSide(0, 1);
+  const bool west = isNewGenSide(-1, 0);
+  const bool east = isNewGenSide(1, 0);
+  const bool northWest = isNewGenSide(-1, -1);
+  const bool northEast = isNewGenSide(1, -1);
+  const bool southEast = isNewGenSide(1, 1);
+
+  if (north || west || northWest)
+    addValuesForColumn(BlendingData::getInsideIndex(0, 0), 0, 0);
+  if (north) {
+    for (int i = 1; i < BlendingData::kQuartsPerSection; ++i)
+      addValuesForColumn(BlendingData::getInsideIndex(i, 0), 4 * i, 0);
+  }
+  if (west) {
+    for (int i = 1; i < BlendingData::kQuartsPerSection; ++i)
+      addValuesForColumn(BlendingData::getInsideIndex(0, i), 0, 4 * i);
+  }
+  if (east) {
+    for (int i = 1; i < BlendingData::kQuartsPerSection; ++i) {
+      addValuesForColumn(
+          BlendingData::getOutsideIndex(BlendingData::kCellHorizontalMaxOutside, i),
+          15, 4 * i);
+    }
+  }
+  if (south) {
+    for (int i = 0; i < BlendingData::kQuartsPerSection; ++i) {
+      addValuesForColumn(
+          BlendingData::getOutsideIndex(i, BlendingData::kCellHorizontalMaxOutside),
+          4 * i, 15);
+    }
+  }
+  if (east && northEast) {
+    addValuesForColumn(
+        BlendingData::getOutsideIndex(BlendingData::kCellHorizontalMaxOutside, 0),
+        15, 0);
+  }
+  if (east && south && southEast) {
+    addValuesForColumn(
+        BlendingData::getOutsideIndex(BlendingData::kCellHorizontalMaxOutside,
+                                      BlendingData::kCellHorizontalMaxOutside),
+        15, 15);
+  }
+  out->hasCalculatedData = true;
+  return out;
+}
+
+// Mirrors 26.1 `Blender.of(WorldGenRegion)`: builds a Blender from neighbor
+// chunks carrying `BlendingData`. Fast-paths to nullptr (zero heap allocations)
+// when no chunk in the blending neighborhood carries old-world blending data.
+std::shared_ptr<const Blender>
+buildBlenderForRegion(const WorldGenRegion *region, ChunkTicketPos centerPos) {
+  if (region == nullptr)
+    return nullptr;
+  constexpr int kHeightRange = Blender::kHeightBlendingRangeChunks;
+  constexpr int kDensityRange = Blender::kDensityBlendingRangeChunks;
+  constexpr int kMaxDistSq = (kHeightRange + 1) * (kHeightRange + 1);
+  std::shared_ptr<Blender> blender;
+  for (int dx = -kHeightRange; dx <= kHeightRange; ++dx) {
+    for (int dz = -kHeightRange; dz <= kHeightRange; ++dz) {
+      if (dx * dx + dz * dz > kMaxDistSq)
+        continue;
+      const int cx = centerPos.x + dx;
+      const int cz = centerPos.z + dz;
+      const BaseChunk *nb =
+          region->getChunkIfAllowed(cx, cz, ChunkStatusId::Empty);
+      if (!nb || !nb->hasBlendingData())
+        continue;
+      auto data =
+          std::static_pointer_cast<const BlendingData>(nb->blendingDataRaw());
+      if (!data)
+        continue;
+      if (!data->hasCalculatedData)
+        data = calculateBlendingDataFromChunk(*nb, *data, *region);
+      if (!blender)
+        blender = std::make_shared<Blender>();
+      const bool includeDensity =
+          dx >= -kDensityRange && dx <= kDensityRange &&
+          dz >= -kDensityRange && dz <= kDensityRange;
+      blender->addChunkData(cx, cz, std::move(data), includeDensity);
+    }
+  }
+  return blender;
+}
+
+const NormalNoise &blenderShiftNoise() {
+  static const NormalNoise kShiftNoise = []() {
+    XoroshiroRandomSource rng(42ULL);
+    return NormalNoise::create(rng, NoiseParameters{-3, {1.0, 1.0, 1.0, 0.0}});
+  }();
+  return kShiftNoise;
+}
+
+struct OldChunkBox {
+  double offsetX = 0.0;
+  double offsetZ = 0.0;
+  double centerY = 0.0;
+  double radiusY = 0.0;
+};
+
+// Mirrors 26.1 `Blender.addAroundOldChunksCarvingMaskFilter`:
+// returns true and populates `outProtected` (in chunk-local [0..15, minY..maxY, 0..15])
+// when the center chunk or any of its 8 immediate neighbors carries BlendingData.
+bool buildOldChunksCarvingProtection(const WorldGenRegion &region,
+                                     const ProtoChunk &chunk,
+                                     CarvingMask &outProtected) {
+  std::vector<OldChunkBox> boxes;
+  const ChunkTicketPos cpos = chunk.pos();
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dz = -1; dz <= 1; ++dz) {
+      const BaseChunk *nb =
+          (dx == 0 && dz == 0)
+              ? static_cast<const BaseChunk *>(&chunk)
+              : region.getChunkIfAllowed(cpos.x + dx, cpos.z + dz,
+                                         ChunkStatusId::Empty);
+      if (!nb || !nb->hasBlendingData())
+        continue;
+      auto data =
+          std::static_pointer_cast<const BlendingData>(nb->blendingDataRaw());
+      if (!data)
+        continue;
+      const double radiusY = static_cast<double>(data->sectionCount * 16) * 0.5;
+      const double centerY =
+          static_cast<double>(data->minSectionY * 16) + radiusY;
+      boxes.push_back(OldChunkBox{static_cast<double>(dx * 16),
+                                  static_cast<double>(dz * 16), centerY,
+                                  radiusY});
+    }
+  }
+  if (boxes.empty())
+    return false;
+
+  const NormalNoise &shiftNoise = blenderShiftNoise();
+  const int minY = chunk.minY();
+  const int maxY = chunk.maxY();
+  for (int lx = 0; lx < 16; ++lx) {
+    for (int lz = 0; lz < 16; ++lz) {
+      for (int y = minY; y < maxY; ++y) {
+        const double sx = static_cast<double>(lx) + 0.5 +
+                          shiftNoise.getValue(lx, y, lz) * 4.0;
+        const double sy = static_cast<double>(y) + 0.5 +
+                          shiftNoise.getValue(y, lz, lx) * 4.0;
+        const double sz = static_cast<double>(lz) + 0.5 +
+                          shiftNoise.getValue(lz, lx, y) * 4.0;
+        double closest = std::numeric_limits<double>::infinity();
+        for (const OldChunkBox &box : boxes) {
+          const double dx = std::max(0.0, std::abs(sx - 8.0 - box.offsetX) - 8.0);
+          const double dy =
+              std::max(0.0, std::abs(sy - box.centerY) - box.radiusY);
+          const double dz = std::max(0.0, std::abs(sz - 8.0 - box.offsetZ) - 8.0);
+          const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (d < closest)
+            closest = d;
+        }
+        if (closest < 4.0)
+          outProtected.set(lx, y, lz);
+      }
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -441,17 +734,22 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
     }
   }
 
+  std::shared_ptr<const Blender> blender =
+      buildBlenderForRegion(region, chunk.pos());
+
   if (cached != nullptr) {
     cached->ensureTerrainInitialized(rs, settings_, globalFluidPicker_,
-                                     std::move(beardifierNode));
+                                     std::move(beardifierNode),
+                                     std::move(blender));
     return *cached;
   }
 
   std::unique_ptr<NoiseChunk> created =
       requireTerrain
           ? NoiseChunk::forChunk(chunk, rs, settings_, globalFluidPicker_,
-                                 std::move(beardifierNode))
-          : NoiseChunk::forChunkBiomes(chunk, rs, settings_);
+                                 std::move(beardifierNode), std::move(blender))
+          : NoiseChunk::forChunkBiomes(chunk, rs, settings_,
+                                       std::move(blender));
   NoiseChunk *raw = created.release();
   chunk.setCachedNoiseChunkRaw(
       BaseChunk::OpaqueUniquePtr(raw, &deleteNoiseChunk));
@@ -461,27 +759,48 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
 void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
                                             ProtoChunk &chunk,
                                             std::int64_t worldSeed) {
-  (void)region;
   const int sectionCount = chunk.sectionCount();
+  const int quartMinX = chunk.pos().x << 2;
+  const int quartMinZ = chunk.pos().z << 2;
+  const int minSectionY = chunk.minSectionY();
+
   if (const auto *fbs =
           dynamic_cast<const FixedBiomeSource *>(biomeSource_.get())) {
     const ClimateSampler emptySampler{};
     const BiomeId fixedBiomeId =
         fbs->getNoiseBiomeId(0, 0, 0, emptySampler);
-    for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
-      chunk.biomeSections[static_cast<std::size_t>(secIdx)].fill(fixedBiomeId);
+    std::shared_ptr<const Blender> fixedBlender =
+        buildBlenderForRegion(&region, chunk.pos());
+    if (!fixedBlender || fixedBlender->isEmpty()) {
+      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+        chunk.biomeSections[static_cast<std::size_t>(secIdx)].fill(fixedBiomeId);
+      return;
+    }
+    for (int secIdx = 0; secIdx < sectionCount; ++secIdx) {
+      auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
+      const int quartMinY = (minSectionY + secIdx) << 2;
+      for (int qx = 0; qx < 4; ++qx) {
+        for (int qz = 0; qz < 4; ++qz) {
+          for (int qy = 0; qy < 4; ++qy) {
+            if (auto blended = fixedBlender->blendBiome(
+                    quartMinX + qx, quartMinY + qy, quartMinZ + qz)) {
+              biomes.set(qx, qy, qz, internBiomeId(*blended));
+            } else {
+              biomes.set(qx, qy, qz, fixedBiomeId);
+            }
+          }
+        }
+      }
+    }
     return;
   }
 
   RandomState &rs = randomStateForSeed(worldSeed);
-  NoiseChunk &nc = getOrCreateNoiseChunk(chunk, rs, worldSeed, nullptr,
+  NoiseChunk &nc = getOrCreateNoiseChunk(chunk, rs, worldSeed, &region,
                                          /*requireTerrain=*/false);
   ClimateSampler sampler =
       nc.cachedClimateSampler(rs.router(), settings_.spawnTarget);
-
-  const int quartMinX = chunk.pos().x << 2;
-  const int quartMinZ = chunk.pos().z << 2;
-  const int minSectionY = chunk.minSectionY();
+  const Blender *activeBlend = nc.activeBlender();
   const std::uint8_t yMask = sampler.yDependentMask;
 
   if (const auto *mnbs =
@@ -533,8 +852,16 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
           const BiomeId bid = mnbs->getNoiseBiomeId(basePoint);
           for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
-            for (int qy = 0; qy < 4; ++qy)
-              cells[BiomePaletteContainer::index(qx, qy, qz)] = bid;
+            const int quartMinY = (minSectionY + secIdx) << 2;
+            for (int qy = 0; qy < 4; ++qy) {
+              BiomeId resolved = bid;
+              if (activeBlend != nullptr) {
+                if (auto blended =
+                        activeBlend->blendBiome(quartX, quartMinY + qy, quartZ))
+                  resolved = internBiomeId(*blended);
+              }
+              cells[BiomePaletteContainer::index(qx, qy, qz)] = resolved;
+            }
           }
           continue;
         }
@@ -562,9 +889,15 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
           q = 0;
           for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
+            const int quartMinY = (minSectionY + secIdx) << 2;
             for (int qy = 0; qy < 4; ++qy) {
-              cells[BiomePaletteContainer::index(qx, qy, qz)] =
-                  mnbs->valueBiomeIdAt(valueIndices[q++]);
+              BiomeId resolved = mnbs->valueBiomeIdAt(valueIndices[q++]);
+              if (activeBlend != nullptr) {
+                if (auto blended =
+                        activeBlend->blendBiome(quartX, quartMinY + qy, quartZ))
+                  resolved = internBiomeId(*blended);
+              }
+              cells[BiomePaletteContainer::index(qx, qy, qz)] = resolved;
             }
           }
           continue;
@@ -574,6 +907,14 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
           auto &cells = secCells[static_cast<std::size_t>(secIdx)];
           const int quartMinY = (minSectionY + secIdx) << 2;
           for (int qy = 0; qy < 4; ++qy) {
+            if (activeBlend != nullptr) {
+              if (auto blended =
+                      activeBlend->blendBiome(quartX, quartMinY + qy, quartZ)) {
+                cells[BiomePaletteContainer::index(qx, qy, qz)] =
+                    internBiomeId(*blended);
+                continue;
+              }
+            }
             const int blockY = (quartMinY + qy) * 4;
             ClimateTargetPoint pt = basePoint;
             if ((yMask & (1u << 0u)) && sampler.temperature)
@@ -615,8 +956,17 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
         auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
         const int quartMinY = (minSectionY + secIdx) << 2;
         for (int qy = 0; qy < 4; ++qy) {
-          const BiomeId bid = biomeSource_->getNoiseBiomeId(
-              quartMinX + qx, quartMinY + qy, quartMinZ + qz, sampler);
+          BiomeId bid = kDefaultBiomeId;
+          if (activeBlend != nullptr) {
+            if (auto blended = activeBlend->blendBiome(
+                    quartMinX + qx, quartMinY + qy, quartMinZ + qz)) {
+              bid = internBiomeId(*blended);
+              biomes.set(qx, qy, qz, bid);
+              continue;
+            }
+          }
+          bid = biomeSource_->getNoiseBiomeId(quartMinX + qx, quartMinY + qy,
+                                              quartMinZ + qz, sampler);
           biomes.set(qx, qy, qz, bid);
         }
       }
@@ -1000,6 +1350,38 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
   if (clamped.height <= 0)
     return;
+
+  CarvingMask oldChunkProtected(chunk.minY(), chunk.height());
+  const bool hasOldChunkProtection =
+      buildOldChunksCarvingProtection(region, chunk, oldChunkProtected);
+  CarvingMask workingMask =
+      hasOldChunkProtection ? CarvingMask(mask)
+                            : CarvingMask(chunk.minY(), chunk.height());
+  if (hasOldChunkProtection) {
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
+          if (oldChunkProtected.get(lx, y, lz))
+            workingMask.set(lx, y, lz);
+        }
+      }
+    }
+  }
+  CarvingMask &activeMask = hasOldChunkProtection ? workingMask : mask;
+
+  auto flushProtectedMask = [&]() {
+    if (!hasOldChunkProtection)
+      return;
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
+          if (workingMask.get(lx, y, lz) && !oldChunkProtected.get(lx, y, lz))
+            mask.set(lx, y, lz);
+        }
+      }
+    }
+  };
+
   LegacyRandomSource carverRng(0);
 
   if (hasUniformCarvers_) {
@@ -1016,11 +1398,12 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
           if (carver->isStartChunk(carverRng)) {
             carver->carve(genCtx, settings_, rs, correctBiomeManager,
                           sourceReader, registries_, chunk, nc, carverRng,
-                          aquifer, sourcePos, mask, &region.tagBundle());
+                          aquifer, sourcePos, activeMask, &region.tagBundle());
           }
         }
       }
     }
+    flushProtectedMask();
     return;
   }
 
@@ -1046,11 +1429,12 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
         if (carver->isStartChunk(carverRng)) {
           carver->carve(genCtx, settings_, rs, correctBiomeManager, sourceReader,
                         registries_, chunk, nc, carverRng, aquifer, sourcePos,
-                        mask, &region.tagBundle());
+                        activeMask, &region.tagBundle());
         }
       }
     }
   }
+  flushProtectedMask();
 }
 
 void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,

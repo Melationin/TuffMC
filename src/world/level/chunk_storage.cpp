@@ -858,8 +858,15 @@ bool World::installManagedChunk(
       }
     }
     // 生成期已通过 ChunkMap 提交过光照登记：直接接管同一 ChunkHolder 的直读源，只对齐代次。
+    // 若未接管（例如旧缓冲 ProtoChunk 曾以自动 epoch 登记过光照，或未匹配当前完成实例），
+    // 必须先卸载残留的 LightService 登记，避免 submitChunk 因 epoch 不一致被静默拒绝。
     const bool lightAlreadySubmitted =
-        chunk->requiredLightGeneration != 0 && lightService_;
+        chunk->requiredLightGeneration != 0 && lightService_ &&
+        lightService_->chunkStatus(x, z).loaded;
+    if (!lightAlreadySubmitted && lightService_ &&
+        lightService_->chunkStatus(x, z).loaded) {
+      lightService_->unloadChunk(x, z);
+    }
     loadChunk(x, z, /*registerLight=*/!lightAlreadySubmitted, loadEpoch);
     if (lightAlreadySubmitted) {
       ++generatedLightAdoptions_;
@@ -1179,12 +1186,52 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   clearChunkBlockEntities(*resident);
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);
+  std::vector<std::shared_ptr<Entity>> toUnload;
+  phmap::flat_hash_set<const Entity *> seenUnload;
+  auto collectRidingTree = [&](auto &&self, Entity &ent) -> void {
+    if (ent.isPlayer())
+      return;
+    if (!seenUnload.insert(&ent).second)
+      return;
+    for (const auto &owned : entities) {
+      if (owned && owned.get() == &ent) {
+        toUnload.push_back(owned);
+        break;
+      }
+    }
+    for (const auto &passenger : ent.getPassengers()) {
+      if (passenger)
+        self(self, *passenger);
+    }
+  };
   for (Entity *entity : chunkEntities) {
     if (!entity || entity->isPlayer())
       continue;
+    // 26.1 PersistentEntitySectionManager.java:214 & snapshotChunkItemEntities:
+    // passengers belong to their root vehicle's chunk lifecycle; never detach a
+    // passenger whose root vehicle is a player or sits in a different chunk.
+    if (entity->isPassenger()) {
+      const Entity &root = entity->getRootVehicle();
+      if (root.isPlayer())
+        continue;
+      const int rootCx = static_cast<int>(std::floor(root.position.x / 16.0));
+      const int rootCz = static_cast<int>(std::floor(root.position.z / 16.0));
+      if (rootCx != x || rootCz != z)
+        continue;
+    }
+    collectRidingTree(collectRidingTree, *entity);
+  }
+  for (const std::shared_ptr<Entity> &owned : toUnload) {
+    Entity *entity = owned.get();
+    entity->onUnloadFromWorld(*this);
+    if (observers().entityRemovedObserver && !entity->removalObserved_) {
+      entity->removalObserved_ = true;
+      observers().entityRemovedObserver(entity->id);
+    }
     entityManager_->detachEntity(*entity);
-    std::erase_if(entities, [entity](const std::shared_ptr<Entity> &owned) {
-      return owned.get() == entity;
+    entity->lastWorld_ = nullptr;
+    std::erase_if(entities, [entity](const std::shared_ptr<Entity> &cand) {
+      return cand.get() == entity;
     });
   }
   removeRandomTickingChunk(*resident);

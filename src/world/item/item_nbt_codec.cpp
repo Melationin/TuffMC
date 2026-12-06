@@ -763,11 +763,19 @@ constexpr std::array<ComponentNbtCodecEntry, 23> kComponentNbtTable{{
     {"minecraft:use_cooldown", encodeUseCooldownNbt, acceptsCompoundTag, decodeUseCooldownNbt},
 }};
 
-/// 按 `components` 复合标签中的单个组件分发到描述表；未建模的组件原样保留到
-/// `extraComponents`，避免往返丢失 26.1 尚未建模的 DataComponent。
+/// 按 `components` 复合标签中的单个组件分发到描述表；`!minecraft:<id>` 进入
+/// `removedComponents`（对齐 26.1 `DataComponentPatch.PatchKey`），未建模组件原样
+/// 保留到 `extraComponents`，避免往返丢失 26.1 尚未建模的 DataComponent。
 void decodeComponentEntry(const std::string &rawKey, const nbt::Tag &val,
                           ItemComponentData &data) {
+  if (!rawKey.empty() && rawKey.front() == '!') {
+    const std::string_view stripped = std::string_view(rawKey).substr(1);
+    if (!stripped.empty() && isItemComponentPersistent(stripped))
+      data.markComponentRemoved(stripped);
+    return;
+  }
   const std::string key = canonicalId(rawKey);
+  data.unmarkComponentRemoved(key);
   for (const ComponentNbtCodecEntry &entry : kComponentNbtTable) {
     if (entry.nbtKey != key)
       continue;
@@ -781,15 +789,29 @@ void decodeComponentEntry(const std::string &rawKey, const nbt::Tag &val,
   data.extraComponents.emplace(key, val);
 }
 
-/// 依次调用描述表的 encode 项，再补写未被已建模组件覆盖的 `extraComponents`。
+/// 依次调用描述表的 encode 项，再补写未被已建模组件覆盖的 `extraComponents`，
+/// 最后写出可持久化的 `removedComponents` 为 `"!minecraft:<id>": {}`。
 nbt::Tag encodeComponents(const ItemComponentData &c) {
   nbt::Tag comp = nbt_util::compoundTag();
-  for (const ComponentNbtCodecEntry &entry : kComponentNbtTable)
-    entry.encode(c, comp);
-  // 未建模组件只在没有同名已建模值时回写，保证已建模组件优先且不产生重复键。
+  for (const ComponentNbtCodecEntry &entry : kComponentNbtTable) {
+    if (!c.isComponentRemoved(entry.nbtKey))
+      entry.encode(c, comp);
+  }
+  // 未建模组件只在没有同名已建模值且未被显式移除时回写，保证已建模组件优先且不产生重复键。
   for (const auto &[k, v] : c.extraComponents) {
-    if (!comp.contains(k))
+    if (!comp.contains(k) && !c.isComponentRemoved(k))
       nbt_util::putTag(comp, k, v);
+  }
+  for (const std::string &removedId : c.removedComponents) {
+    std::string_view sv = removedId;
+    if (!sv.empty() && sv.front() == '!')
+      sv.remove_prefix(1);
+    const std::string canon = canonicalId(sv);
+    if (canon.empty() || !isItemComponentPersistent(canon))
+      continue;
+    const std::string removedKey = "!" + canon;
+    if (!comp.contains(canon) && !comp.contains(removedKey))
+      nbt_util::putTag(comp, removedKey, nbt_util::compoundTag());
   }
   return comp;
 }
@@ -826,6 +848,18 @@ nbt::Tag NbtCodec<ItemStack>::encode(const ItemStack &stack,
     return tag;
 
   nbt::Tag comp = encodeComponents(*stack.components);
+  if (stack.item() && comp.isCompound()) {
+    std::vector<std::string> redundantKeys;
+    for (const auto &[k, _] : comp.asCompound()) {
+      if (!k.empty() && k.front() == '!' &&
+          !itemPrototypeHasComponent(*stack.item(),
+                                     std::string_view(k).substr(1))) {
+        redundantKeys.push_back(k);
+      }
+    }
+    for (const std::string &rk : redundantKeys)
+      comp.erase(rk);
+  }
   if (!comp.asCompound().empty())
     nbt_util::putTag(tag, "components", std::move(comp));
   return tag;

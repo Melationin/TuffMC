@@ -84,11 +84,12 @@ private:
     bool emptyChanged = false;
   };
 
-  // `drainPublished()` 合并同批次多次发布结果时的去重键（按层、区块键与生命周期代次区分）。
+  // `drainPublished()` 合并同批次多次发布结果时的去重键（按层、区块键、外部代次与内部生命周期令牌区分）。
   struct DrainResultKey {
     LightLayer layer = LightLayer::Block;
     std::uint64_t key = 0;
     std::uint64_t epoch = 0;
+    std::uint64_t internalLifecycleId = 0;
     bool operator==(const DrainResultKey &) const = default;
   };
 
@@ -96,6 +97,8 @@ private:
     std::size_t operator()(const DrainResultKey &value) const noexcept {
       std::uint64_t h = value.key * 0x9e3779b97f4a7c15ULL;
       h ^= (value.epoch + 0x517cc1b727220a95ULL) + (h << 6) + (h >> 2);
+      h ^= (value.internalLifecycleId + 0x94d049bb133111ebULL) + (h << 6) +
+           (h >> 2);
       h ^= static_cast<std::uint64_t>(value.layer) * 0xbf58476d1ce4e5b9ULL;
       return static_cast<std::size_t>(h ^ (h >> 30));
     }
@@ -108,6 +111,9 @@ private:
     std::uint64_t submittedGeneration = 0;
     // 由原先独立的 `inactive` 集合合并而来：原先每次方块变更上报都要额外做一次哈希查找来探测是否已卸载。
     bool inactive = false;
+    // 严格单调不可复用的内部生命周期令牌：即使调用方卸载后重用显式 external epoch，
+    // 也能绝对隔离前后两次生命周期的快照与协议基线。
+    std::uint64_t internalLifecycleId = 0;
   };
 
   bool enqueueControl(light_internal::PendingChunk state,
@@ -119,7 +125,8 @@ private:
   std::uint8_t classForState(BlockState::Id stateId) const {
     return opticalTable->classForState(stateId);
   }
-  void loadGeometry(std::uint64_t key, LightChunkInput &input);
+  void loadGeometry(std::uint64_t key, LightChunkInput &input,
+                    std::uint64_t internalLifecycleId);
   std::optional<LightSectionView> readDirectSection(std::uint64_t key,
                                                     int sectionY) const;
   struct SectionMetaSummary {
@@ -197,10 +204,15 @@ private:
   void publishChunkLayerSnapshot(
       LightLayer layer, std::uint64_t key,
       std::shared_ptr<LightChunkSnapshot> &view, std::uint64_t generation,
-      std::uint64_t batchRevision, bool blockComplete, bool skyComplete,
-      bool propagationComplete, bool protocolReady,
-      std::uint32_t unsupportedCells, const std::vector<int> &dirtySections,
+      std::uint64_t batchRevision, std::uint64_t internalLifecycleId,
+      bool blockComplete, bool skyComplete, bool propagationComplete,
+      bool protocolReady, std::uint32_t unsupportedCells,
+      const std::vector<int> &dirtySections,
       std::vector<light_internal::LayerResult> &ready);
+  void markPersistedChunkModified(
+      std::uint64_t key,
+      const light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
+          &removed);
   void publishIndependentLayer(const light_internal::PreparedBatch &prepared,
                                light_internal::LayerOutcome &outcome,
                                LightLayer layer);
@@ -253,6 +265,11 @@ private:
       controlQueue;
   std::unique_ptr<light_internal::GrowableSpscRing<light_internal::LayerResult>>
       resultQueue;
+  // 仅主线程访问的全局单调生命周期代次：初始代次为 1，每次卸载推进代次，
+  // 确保卸载清理历史坐标后重入仍获得严格递增的 epoch，且同批初载区块保持一致起始代次。
+  std::uint64_t nextLifecycleEpoch = 1;
+  // 严格单调且永不复用的内部生命周期令牌（不接受外部覆盖）。
+  std::uint64_t nextInternalLifecycleId = 0;
   light_internal::FlatMap<std::uint64_t, ChunkVersion,
                           light_internal::UInt64Hash>
       versions;
@@ -324,6 +341,9 @@ private:
   bool neighborsReadyFor(std::uint64_t key) const;
   // 本批次新变为"几何就绪"的区块，用于在批次结束后唤醒邻居重传播。
   std::vector<std::uint64_t> justBecameReady;
+  // 本批次中离开 persistedLightChunks 的区块所相邻的已加载持久化邻居，
+  // 批次结束后转入 needsUpdate 做一次边界衔接重播。
+  std::vector<std::uint64_t> persistedReseedNeighbors;
   bool compacting = false;
   std::size_t busyChunks = 0;
   std::uint64_t nextPublicationRevision = 0;

@@ -741,6 +741,8 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
   return false;
 }
 
+nbt::Tag jsonToNbtTag(const picojson::value &v);
+
 std::string jsonScalarToString(const picojson::value &v) {
   if (v.is<std::string>())
     return v.get<std::string>();
@@ -749,6 +751,81 @@ std::string jsonScalarToString(const picojson::value &v) {
   if (v.is<double>())
     return std::to_string(static_cast<int>(v.get<double>()));
   return {};
+}
+
+std::string extractTextComponentPlain(const picojson::value &v) {
+  if (v.is<std::string>())
+    return v.get<std::string>();
+  if (v.is<picojson::object>()) {
+    const auto &obj = v.get<picojson::object>();
+    std::string out;
+    if (auto it = obj.find("text"); it != obj.end() && it->second.is<std::string>()) {
+      out += it->second.get<std::string>();
+    } else if (auto trIt = obj.find("translate");
+               trIt != obj.end() && trIt->second.is<std::string>()) {
+      out += trIt->second.get<std::string>();
+    }
+    if (auto exIt = obj.find("extra");
+        exIt != obj.end() && exIt->second.is<picojson::array>()) {
+      for (const auto &elem : exIt->second.get<picojson::array>()) {
+        out += extractTextComponentPlain(elem);
+      }
+    }
+    return out;
+  }
+  if (v.is<picojson::array>()) {
+    std::string out;
+    for (const auto &elem : v.get<picojson::array>()) {
+      out += extractTextComponentPlain(elem);
+    }
+    return out;
+  }
+  return {};
+}
+
+EntityComponentValueIR parseEntityComponentValueJson(const picojson::value &v) {
+  EntityComponentValueIR out;
+  out.rawJson = v.serialize();
+  if (v.is<std::string>()) {
+    out.kind = EntityComponentValueIR::Kind::String;
+    out.stringValue = v.get<std::string>();
+    out.textComponentPlain = out.stringValue;
+    out.nbtValue = nbt::Tag::makeString(out.stringValue);
+    return out;
+  }
+  if (v.is<bool>()) {
+    out.kind = EntityComponentValueIR::Kind::Bool;
+    out.boolValue = v.get<bool>();
+    out.nbtValue = nbt::Tag::makeByte(out.boolValue ? 1 : 0);
+    return out;
+  }
+  if (v.is<double>()) {
+    out.kind = EntityComponentValueIR::Kind::Number;
+    const double d = v.get<double>();
+    out.numberValue = d;
+    if (std::isfinite(d) && std::trunc(d) == d &&
+        d >= static_cast<double>(std::numeric_limits<std::int64_t>::min()) &&
+        d < static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+      out.isInteger = true;
+      out.integerValue = static_cast<std::int64_t>(d);
+    }
+    out.nbtValue = jsonToNbtTag(v);
+    return out;
+  }
+  if (v.is<picojson::object>()) {
+    out.kind = EntityComponentValueIR::Kind::JsonObject;
+    out.textComponentPlain = extractTextComponentPlain(v);
+    out.nbtValue = jsonToNbtTag(v);
+    return out;
+  }
+  if (v.is<picojson::array>()) {
+    out.kind = EntityComponentValueIR::Kind::JsonArray;
+    out.textComponentPlain = extractTextComponentPlain(v);
+    out.nbtValue = jsonToNbtTag(v);
+    return out;
+  }
+  out.kind = EntityComponentValueIR::Kind::Null;
+  return out;
 }
 
 bool parseStatePropertiesJson(const picojson::object &obj,
@@ -1178,7 +1255,7 @@ bool parseEntityPredicateJson(const picojson::value &v, EntityPredicateIR &out,
       }
       for (const auto &[ck, cv] : val.get<picojson::object>()) {
         out.exactComponents.emplace_back(normalizeId(ck),
-                                         jsonScalarToString(cv));
+                                         parseEntityComponentValueJson(cv));
       }
     } else {
       out.hasUnsupported = true;

@@ -5716,6 +5716,366 @@ void testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop() {
   }
 }
 
+void testPersistedLightOpticalEditWhilePausedClearsIsLightOn() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos pos{0, 0};
+
+  // Build a persisted isLightOn=1 template on disk first.
+  {
+    nbt::RootTag root = decodeChunkNbt(makeTwoSectionAirChunkNbt(pos)).root;
+    terrain::ChunkLightPatch patch;
+    patch.isLightOn = true;
+    terrain::SectionLightPatch sec1;
+    sec1.y = 1;
+    sec1.blockLight.emplace().fill(0);
+    sec1.blockLight->at(0) = 0x55;
+    sec1.skyLight.emplace().fill(0xFF);
+    patch.sections.push_back(std::move(sec1));
+    std::string lightErr;
+    require(terrain::patchChunkLight(root, patch, lightErr),
+            "seed persisted isLightOn=1 fixture: " + lightErr);
+    store->setPayload(pos, terrain::encodeChunkNbt(root));
+  }
+
+  World world(0, 64);
+  world.enableLighting();
+  WorldChunkManager manager(world, store);
+  manager.setSaveOnlyOnUnload(false);
+  AutosaveLimits limits;
+  limits.cooldown = std::chrono::milliseconds{0};
+  limits.failureBackoff = std::chrono::milliseconds{0};
+  manager.setAutosaveLimitsForTest(limits);
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] {
+            auto st = manager.managedStatus(pos);
+            return st && st->lifecycle.state == ChunkResidencyState::Resident &&
+                   st->light && st->light->complete;
+          }),
+          "isLightOn=1 template loads and settles");
+
+  // Pause LightService, mutate an optical block, and save: disk must NOT retain
+  // stale isLightOn=1 with old light nibbles.
+  world.lightService()->pauseForTesting();
+  require(manager.setBlock({8, 20, 8}, Blocks::REDSTONE_LAMP.defaultState()
+                                           .with("lit", "true")),
+          "mutate optical block on isLightOn=1 disk chunk while paused");
+
+  const int writesBefore = store->successes();
+  for (int i = 0; i < 8 && store->successes() == writesBefore; ++i) {
+    manager.serverTick(true, true);
+    manager.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  require(waitManager(manager, [&] {
+            return store->successes() > writesBefore;
+          }),
+          "paused save completes for optically-edited isLightOn=1 chunk");
+  {
+    auto saved = store->latestPayload(pos);
+    require(saved.has_value(), "saved payload present after paused optical edit");
+    const DecodedChunk decoded = decodeChunkNbt(*saved);
+    require(decoded.status == DecodeStatus::Ok && !decoded.isLightOn,
+            "optically-edited isLightOn=1 disk chunk saves isLightOn=0 while light backlogged");
+    for (const auto &sec : decoded.sections) {
+      require(!sec.blockLight && !sec.skyLight,
+              "isLightOn=0 save strips stale light nibbles from isLightOn=1 template");
+    }
+  }
+
+  // Resume LightService and confirm follow-up save restores isLightOn=1 with fresh light.
+  const int writesBeforeResume = store->successes();
+  world.lightService()->resumeForTesting();
+  require(world.lightService()->flushAndWait(std::chrono::seconds(2)),
+          "resumed light flushes after isLightOn=0 invalidation");
+  for (int i = 0; i < 10 && store->successes() == writesBeforeResume; ++i) {
+    manager.serverTick(true, true);
+    manager.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  require(waitManager(manager, [&] {
+            return store->successes() > writesBeforeResume;
+          }),
+          "follow-up save runs once light converges");
+  {
+    auto saved = store->latestPayload(pos);
+    require(saved.has_value(), "follow-up payload present");
+    const DecodedChunk decoded = decodeChunkNbt(*saved);
+    require(decoded.status == DecodeStatus::Ok && decoded.isLightOn,
+            "follow-up save restores isLightOn=1");
+    const auto sec1 = std::find_if(
+        decoded.sections.begin(), decoded.sections.end(),
+        [](const terrain::Section &s) { return s.y == 1; });
+    require(sec1 != decoded.sections.end() &&
+                extractNibbleAt(sec1->blockLight, 8, 4, 8) == 15,
+            "follow-up save writes fresh BlockLight=15 for edited lamp");
+  }
+  require(manager.close().complete,
+          "persisted-light optical edit test closes cleanly");
+  world.disableLighting();
+}
+
+void testPassengerUuidLedgerClearedOnUnload() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos position{-125, 87};
+  terrain->setPayload(position, makeChunkNbt(position));
+  const double baseX = position.x * 16.0;
+  const double baseZ = position.z * 16.0;
+
+  World source(-64, 320);
+  source.loadChunk(position.x, position.z);
+  auto cow = createMob(source, "minecraft:cow");
+  require(cow != nullptr, "create vehicle cow");
+  cow->setPos({baseX + 4.5, 2.0, baseZ + 4.5});
+  cow->setPersistenceRequired();
+  cow->setNoAi(true);
+  source.addEntity(cow);
+  auto chicken = createMob(source, "minecraft:chicken");
+  require(chicken != nullptr, "create passenger chicken");
+  chicken->setPos({baseX + 4.5, 2.0, baseZ + 4.5});
+  chicken->setPersistenceRequired();
+  chicken->setNoAi(true);
+  source.addEntity(chicken);
+  require(chicken->startRiding(*cow, true, false), "chicken mounts cow");
+
+  const auto snapshot =
+      source.snapshotChunkItemEntities(position.x, position.z);
+  require(!snapshot.hasUnsupported && snapshot.records.size() == 1,
+          "vehicle+passenger snapshot has 1 root record");
+  std::string err;
+  nbt::RootTag entityRoot =
+      entity_codec::emptyEntityRoot(position.x, position.z);
+  require(entity_codec::patchEntitySequence(entityRoot, snapshot.records, err),
+          err);
+  entities->setPayload(position, entity_codec::encodeEntityChunk(entityRoot));
+
+  World world(-64, 320);
+  WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                            entities);
+  manager.setForced(position, true);
+  require(waitManager(manager, [&] {
+            return world.isChunkLoaded(position.x, position.z) &&
+                   world.entities.size() == 2;
+          }),
+          "vehicle and nested passenger load into World");
+  require(manager.entityPositionLedgerSizeForTest() == 2,
+          "both vehicle and nested passenger UUIDs are indexed in ledger (got " +
+              std::to_string(manager.entityPositionLedgerSizeForTest()) + ")");
+
+  manager.setForced(position, false);
+  require(waitManager(manager, [&] {
+            return !world.isChunkLoaded(position.x, position.z) &&
+                   !manager.isManaged(position);
+          }),
+          "chunk with vehicle+passenger unloads cleanly");
+  require(manager.entityPositionLedgerSizeForTest() == 0,
+          "evictLoaded clears both vehicle and nested passenger UUIDs from ledger (got " +
+              std::to_string(manager.entityPositionLedgerSizeForTest()) + ")");
+  require(manager.close().complete, "passenger ledger test closes cleanly");
+
+  // Cross-chunk riding tree: root vehicle in (-125,87), passenger positioned
+  // across the east boundary in (-124,87). Unloading (-125,87) while (-124,87)
+  // remains loaded (via forced anchor at (-122,87)) must detach both entities
+  // and clear both UUIDs from entityLastPositions_.
+  {
+    const ChunkTicketPos rootChunk{-125, 87};
+    const ChunkTicketPos adjChunk{-124, 87};
+    const ChunkTicketPos anchorChunk{-122, 87};
+    auto crossTerrain = std::make_shared<FakeStore>();
+    auto crossEntities = std::make_shared<FakeEntityStore>();
+    for (int cx = -125; cx <= -120; ++cx) {
+      for (int cz = 85; cz <= 89; ++cz)
+        crossTerrain->setPayload({cx, cz}, makeChunkNbt({cx, cz}));
+    }
+    crossEntities->setPayload(rootChunk,
+                              entity_codec::encodeEntityChunk(entityRoot));
+
+    World crossWorld(-64, 320);
+    WorldChunkManager crossMgr(crossWorld, crossTerrain, 2, 10,
+                               knownEmptyEntityData, crossEntities);
+    crossMgr.setForced(anchorChunk, true);
+    crossMgr.setForced(rootChunk, true);
+    require(waitManager(crossMgr, [&] {
+              return crossWorld.isChunkLoaded(rootChunk.x, rootChunk.z) &&
+                     crossWorld.isChunkLoaded(adjChunk.x, adjChunk.z) &&
+                     crossWorld.entities.size() == 2;
+            }),
+            "cross-chunk riding tree chunks and entities load");
+    // Move the passenger's coordinates into adjacent loaded chunk (-124,87)
+    // while keeping its root vehicle in (-125,87).
+    for (const auto &ent : crossWorld.entities) {
+      if (ent && ent->isPassenger()) {
+        const Vec3 oldPos = ent->position;
+        ent->setPos({adjChunk.x * 16.0 + 0.5, oldPos.y,
+                     adjChunk.z * 16.0 + 4.5});
+      }
+    }
+    require(crossMgr.entityPositionLedgerSizeForTest() == 2,
+            "cross-chunk riding tree tracks both root and passenger UUIDs");
+    crossMgr.setForced(rootChunk, false);
+    require(waitManager(crossMgr, [&] {
+              return !crossWorld.isChunkLoaded(rootChunk.x, rootChunk.z) &&
+                     crossWorld.isChunkLoaded(adjChunk.x, adjChunk.z);
+            }),
+            "root vehicle chunk unloads while adjacent chunk stays loaded");
+    require(crossWorld.entities.empty() &&
+                crossMgr.entityPositionLedgerSizeForTest() == 0,
+            "cross-chunk passenger detached with root vehicle and cleared from ledger (entities=" +
+                std::to_string(crossWorld.entities.size()) + " ledger=" +
+                std::to_string(crossMgr.entityPositionLedgerSizeForTest()) + ")");
+    require(crossMgr.close().complete,
+            "cross-chunk riding tree test closes cleanly");
+  }
+}
+
+void testCloseSyncFailurePropagatesToShutdownResult() {
+  class SyncFailStore final : public RawChunkStore {
+  public:
+    explicit SyncFailStore(int failOnSyncCall, bool failFirstBufferWrite = false)
+        : failOnSyncCall_(failOnSyncCall),
+          failFirstBufferWrite_(failFirstBufferWrite) {}
+
+    StoreReadResult readChunk(const ChunkTicketPos &position) override {
+      std::lock_guard lock(mutex_);
+      const auto it = payloads_.find(position);
+      if (it == payloads_.end())
+        return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+      return {StoreReadStatus::Found, it->second, {}, std::nullopt};
+    }
+    StoreWriteResult writeChunk(const ChunkTicketPos &position,
+                                std::span<const std::uint8_t> bytes,
+                                int) override {
+      std::lock_guard lock(mutex_);
+      if (failFirstBufferWrite_) {
+        const int dist0 = std::max(std::abs(position.x), std::abs(position.z));
+        if (dist0 >= 3 && dist0 <= 12) {
+          if (failedOnceCoords_.insert(position).second)
+            return {false, false, "transient generated write failure"};
+          retriedWrites_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      payloads_[position].assign(bytes.begin(), bytes.end());
+      return {true, false, {}};
+    }
+    bool syncAll(std::string *errorOut = nullptr) override {
+      const int callNum =
+          syncCalls_.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (callNum == failOnSyncCall_) {
+        if (errorOut) {
+          *errorOut =
+              callNum == 1 ? "injected initial controller syncAll failure"
+                           : "injected final post-retry syncAll failure";
+        }
+        return false;
+      }
+      return true;
+    }
+    void setPayload(const ChunkTicketPos &position,
+                    std::vector<std::uint8_t> bytes) {
+      std::lock_guard lock(mutex_);
+      payloads_[position] = std::move(bytes);
+    }
+    int syncCalls() const {
+      return syncCalls_.load(std::memory_order_relaxed);
+    }
+    int retriedWrites() const {
+      return retriedWrites_.load(std::memory_order_relaxed);
+    }
+
+  private:
+    std::mutex mutex_;
+    std::map<ChunkTicketPos, std::vector<std::uint8_t>> payloads_;
+    std::set<ChunkTicketPos> failedOnceCoords_;
+    int failOnSyncCall_ = 1;
+    bool failFirstBufferWrite_ = false;
+    std::atomic<int> syncCalls_{0};
+    std::atomic<int> retriedWrites_{0};
+  };
+
+  // Subcase 1: controller_->close() syncAll failure propagates to fatalError.
+  {
+    auto store = std::make_shared<SyncFailStore>(1, false);
+    const ChunkTicketPos position{191, 0};
+    store->setPayload(position, makeChunkNbt(position));
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    manager.setForced(position, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z);
+            }),
+            "sync-failure subcase 1 chunk loads");
+    require(
+        manager.setBlock({position.x * 16, 0, 0}, Blocks::AIR.defaultState()),
+        "sync-failure subcase 1 block edit succeeds");
+    const ChunkShutdownResult shutdown = manager.close();
+    require(store->syncCalls() >= 1,
+            "WorldChunkManager::close invokes syncAll on underlying store");
+    require(!shutdown.complete && shutdown.workerStopped &&
+                shutdown.fatalError.find(
+                    "injected initial controller syncAll failure") !=
+                    std::string::npos,
+            "WorldChunkManager::close propagates controller syncAll failure");
+  }
+
+  // Subcase 2: controller_->close() initial syncAll SUCCEEDS (call #1),
+  // retryFailed() re-writes a transiently failed generated buffer chunk, and
+  // ONLY the final post-retry generationStore_->syncAll() barrier fails (call #2).
+  // Deleting the final barrier would leave syncCalls()==1 and complete==true.
+  {
+    class MinimalGen final : public worldgen::ChunkGenerator {
+    public:
+      int minY() const noexcept override { return -64; }
+      int height() const noexcept override { return 384; }
+      void fillFromNoise(worldgen::WorldGenRegion &,
+                         worldgen::ProtoChunk &chunk,
+                         std::int64_t) override {
+        const int bx = chunk.pos().x << 4;
+        const int bz = chunk.pos().z << 4;
+        const BlockState stone("minecraft:stone");
+        for (int lz = 0; lz < 16; ++lz)
+          for (int lx = 0; lx < 16; ++lx)
+            chunk.setBlockState(bx + lx, 0, bz + lz, stone, 3);
+      }
+    };
+
+    auto store = std::make_shared<SyncFailStore>(2, true);
+    auto entities = std::make_shared<FakeEntityStore>();
+    auto gen = std::make_shared<MinimalGen>();
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 4, {}, entities, gen);
+    manager.setGenerationThreadsForTest(2);
+
+    manager.addPlayer(1, {0, 0});
+    require(waitManager(manager, [&] { return world.isChunkLoaded(0, 0); }),
+            "final-barrier test initial generated chunk installs");
+    manager.movePlayer(1, {40, 40});
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(40, 40) && !world.isChunkLoaded(0, 0);
+            }),
+            "final-barrier test player moves away");
+    for (int i = 0; i < 60 && !manager.hasFailedGenerationWrites(); ++i) {
+      manager.requestGenerationCacheTrimForTest();
+      manager.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    require(manager.hasFailedGenerationWrites(),
+            "transient buffer write failure queued before close retry");
+
+    const ChunkShutdownResult shutdown = manager.close();
+    require(store->retriedWrites() >= 1,
+            "close() retried failed generated chunk writes after controller close");
+    require(store->syncCalls() >= 2,
+            "close() executed final generationStore_->syncAll() barrier after retry");
+    require(shutdown.unsavedChunks.empty(),
+            "retried generated chunk writes succeeded cleanly");
+    require(!shutdown.complete && shutdown.workerStopped &&
+                shutdown.fatalError.find(
+                    "injected final post-retry syncAll failure") !=
+                    std::string::npos,
+            "final post-retry generationStore_->syncAll() failure propagates to fatalError/complete");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string(argv[1]) == "compact") {
@@ -5765,6 +6125,9 @@ int main(int argc, char **argv) {
     testManagedLightDelayedNeighborCompletion();
     testManagedLightBacklogAutosaveNonBlocking();
     testManagedLightUnloadReloadStaleEpochIsolation();
+    testPersistedLightOpticalEditWhilePausedClearsIsLightOn();
+    testPassengerUuidLedgerClearedOnUnload();
+    testCloseSyncFailurePropagatesToShutdownResult();
     if (argc >= 3) {
       testRealWorldDiskCycle(argv[2], scratch);
       testRealWorldLightPersistenceCycle(argv[2], scratch);

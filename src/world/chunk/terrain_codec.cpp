@@ -1485,7 +1485,9 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
       } else {
         eraseCompoundField(sec, "BlockLight");
       }
-      if (entry.skyLight && !isAllZeroLight(*entry.skyLight)) {
+      // SkyLight 中“显式全零层”与“缺失层（向下继承上方亮度）”语义不同，
+      // 只要补丁给出了 SkyLight 数组就必须保留，仅在 nullopt（Missing）时移除。
+      if (entry.skyLight) {
         setCompoundField(sec, "SkyLight",
                          makeLightByteArrayTag(*entry.skyLight));
       } else {
@@ -1498,7 +1500,7 @@ bool patchChunkLight(nbt::RootTag &root, const ChunkLightPatch &patch,
         continue;
       const bool hasBlock =
           entry.blockLight && !isAllZeroLight(*entry.blockLight);
-      const bool hasSky = entry.skyLight && !isAllZeroLight(*entry.skyLight);
+      const bool hasSky = entry.skyLight.has_value();
       if (!hasBlock && !hasSky)
         continue;
       nbt::Tag sec = nbt::Tag::makeCompound();

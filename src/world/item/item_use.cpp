@@ -1313,20 +1313,27 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
 
 ItemUseResult milkBucketUse(World &world, const Item &, ItemStack &stack,
                             const ItemUseParams &params) {
+  ItemUseResult result;
+  if (!itemIsConsumable(stack))
+    return result;
   if (params.player) {
     params.player->removeAllEffects();
     world.gameEvent(GameEventId::Drink, params.player->position,
                     GameEventContext::of(params.player));
   }
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                         "minecraft:bucket");
-  ItemUseResult result;
+                         itemIsComponentRemoved(stack, "minecraft:use_remainder")
+                             ? std::string_view{}
+                             : std::string_view("minecraft:bucket"));
   result.outcome = InteractionOutcome::Success;
   return result;
 }
 
 ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
                         const ItemUseParams &params) {
+  ItemUseResult result;
+  if (!itemIsConsumable(stack))
+    return result;
   if (params.player) {
     const std::vector<MobEffectInstance> effects = collectPotionEffects(stack);
     if (!effects.empty()) {
@@ -1337,8 +1344,9 @@ ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
                     GameEventContext::of(params.player));
   }
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                         "minecraft:glass_bottle");
-  ItemUseResult result;
+                         itemIsComponentRemoved(stack, "minecraft:use_remainder")
+                             ? std::string_view{}
+                             : std::string_view("minecraft:glass_bottle"));
   result.outcome = InteractionOutcome::Success;
   return result;
 }
@@ -1891,6 +1899,8 @@ ItemUseResult potionFinishUsing(World &world, const Item &item, ItemStack &stack
 ItemUseResult ominousBottleUse(World &world, const Item &, ItemStack &stack,
                                const ItemUseParams &params) {
   ItemUseResult result;
+  if (!itemIsConsumable(stack))
+    return result;
   if (params.player) {
     if (params.player->isItemOnCooldown(stack)) {
       result.outcome = InteractionOutcome::Fail;
@@ -1898,7 +1908,10 @@ ItemUseResult ominousBottleUse(World &world, const Item &, ItemStack &stack,
     }
     const EquipmentSlot hand =
         params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
-    params.player->startUsingItem(hand, stack, 32);
+    const float sec = itemConsumeSeconds(stack);
+    const int ticks =
+        (sec > 0.0f) ? static_cast<int>(std::lround(sec * 20.0f)) : 32;
+    params.player->startUsingItem(hand, stack, ticks);
     result.outcome = InteractionOutcome::Consume;
     return result;
   }
@@ -2316,14 +2329,18 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
   const Item *item = stack.item();
   if (!item)
     return InteractionOutcome::Pass;
-  if (!item->isFood() && item->useRemainderItem().empty() &&
-      item != &Items::OMINOUS_BOTTLE)
+  // Vanilla Item.finishUsingItem / Consumable: requires DataComponents.CONSUMABLE.
+  if (!itemIsConsumable(stack))
     return InteractionOutcome::Pass;
 
-  if (player && item->isFood()) {
-    if (!creative && !item->canAlwaysEat() && !player->foodData.needsFood())
+  // Vanilla FoodProperties.onConsume & Consumable.canConsume:
+  // DataComponents.FOOD controls hunger gating and nutrition/saturation gain;
+  // removing !minecraft:food leaves the item consumable (like a potion) without
+  // restoring hunger or saturation.
+  if (player && itemIsFood(stack)) {
+    if (!creative && !itemCanAlwaysEat(stack) && !player->foodData.needsFood())
       return InteractionOutcome::Pass;
-    player->foodData.add(item->nutrition(), item->saturation());
+    player->foodData.add(itemFoodNutrition(stack), itemFoodSaturation(stack));
   }
   if (player) {
     if (item == &Items::MILK_BUCKET) {
@@ -2412,8 +2429,11 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
             : GameEventId::Eat;
     world.gameEvent(foodEvent, player->position, GameEventContext::of(player));
   }
-  consumeOrGiveRemainder(world, stack, player, creative,
-                         item->useRemainderItem());
+  consumeOrGiveRemainder(
+      world, stack, player, creative,
+      itemIsComponentRemoved(stack, "minecraft:use_remainder")
+          ? std::string_view{}
+          : item->useRemainderItem());
   return InteractionOutcome::Consume;
 }
 
@@ -2422,7 +2442,16 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
   if (stack.empty())
     return {};
   const Item *item = stack.item();
-  return item ? item->use(world, stack, params) : ItemUseResult{};
+  if (!item)
+    return {};
+  if (item->behaviours().use)
+    return item->use(world, stack, params);
+  if (itemIsConsumable(stack)) {
+    ItemUseResult res;
+    res.outcome = consumeFoodItem(world, stack, params.player, params.creative);
+    return res;
+  }
+  return {};
 }
 
 ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,

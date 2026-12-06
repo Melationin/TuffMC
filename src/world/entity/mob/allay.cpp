@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
@@ -12,13 +13,60 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace tuff {
 namespace {
+
+struct AllayListenerRegistry {
+  std::mutex mutex;
+  FlatHashMap<std::uintptr_t, std::weak_ptr<Allay>> bindings;
+  std::uintptr_t nextToken = 1;
+};
+
+AllayListenerRegistry &allayListenerRegistry() {
+  static AllayListenerRegistry registry;
+  return registry;
+}
+
+std::uintptr_t registerAllayListenerToken(const std::shared_ptr<Allay> &self) {
+  auto &reg = allayListenerRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  const std::uintptr_t token = reg.nextToken++;
+  reg.bindings.emplace(token, self);
+  return token;
+}
+
+void releaseAllayListenerToken(std::uintptr_t &token) {
+  if (token == 0)
+    return;
+  auto &reg = allayListenerRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  reg.bindings.erase(token);
+  token = 0;
+}
+
+std::shared_ptr<Allay> lockAllayListener(void *raw) {
+  const std::uintptr_t token = reinterpret_cast<std::uintptr_t>(raw);
+  if (token == 0)
+    return nullptr;
+  auto &reg = allayListenerRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto it = reg.bindings.find(token);
+  if (it == reg.bindings.end())
+    return nullptr;
+  auto sp = it->second.lock();
+  if (!sp || sp->isRemoved()) {
+    reg.bindings.erase(it);
+    return nullptr;
+  }
+  return sp;
+}
 
 bool itemTagged(const ItemStack &stack, std::string_view tag) {
   return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
@@ -470,6 +518,10 @@ VibrationUserCallbacks Allay::makeVibrationUser() {
 }
 
 void Allay::refreshListeners(World &world) {
+  const auto selfSp =
+      std::dynamic_pointer_cast<Allay>(weak_from_this().lock());
+  if (!selfSp)
+    return;
   const Pos bp = blockPosition();
   const int sx = bp.x >> 4;
   const int sy = bp.y >> 4;
@@ -482,24 +534,29 @@ void Allay::refreshListeners(World &world) {
       dispatcher.unregisterListener(vibrationListenerHandle_);
       vibrationListenerHandle_ = {};
     }
+    releaseAllayListenerToken(vibrationListenerToken_);
+    vibrationListenerToken_ = registerAllayListenerToken(selfSp);
     GameEventListener listener;
     listener.blockPos = bp;
     listener.positionFn = [](const World &, void *raw) -> std::optional<Vec3> {
-      return static_cast<const Allay *>(raw)->eyePosition();
+      auto self = lockAllayListener(raw);
+      if (!self)
+        return std::nullopt;
+      return self->eyePosition();
     };
     listener.radius = kVibrationListenerRange;
     listener.deliveryMode = GameEventDeliveryMode::Unspecified;
     listener.handleEvent = [](World &w, GameEventId event,
                               const GameEventContext &ctx, Vec3 sourcePos,
                               void *raw) -> bool {
-      auto *self = static_cast<Allay *>(raw);
-      if (self->isRemoved())
+      auto self = lockAllayListener(raw);
+      if (!self)
         return false;
       return handleVibrationGameEvent(w, self->vibrationData_,
                                       self->makeVibrationUser(), event,
                                       sourcePos, ctx);
     };
-    listener.userData = this;
+    listener.userData = reinterpret_cast<void *>(vibrationListenerToken_);
     vibrationListenerHandle_ = dispatcher.registerListener(bp, listener);
   }
   if (!jukeboxListenerHandle_ || jukeboxListenerHandle_.sectionX != sx ||
@@ -509,18 +566,23 @@ void Allay::refreshListeners(World &world) {
       dispatcher.unregisterListener(jukeboxListenerHandle_);
       jukeboxListenerHandle_ = {};
     }
+    releaseAllayListenerToken(jukeboxListenerToken_);
+    jukeboxListenerToken_ = registerAllayListenerToken(selfSp);
     GameEventListener jukebox;
     jukebox.blockPos = bp;
     jukebox.positionFn = [](const World &, void *raw) -> std::optional<Vec3> {
-      return static_cast<const Allay *>(raw)->eyePosition();
+      auto self = lockAllayListener(raw);
+      if (!self)
+        return std::nullopt;
+      return self->eyePosition();
     };
     jukebox.radius = 16;
     jukebox.deliveryMode = GameEventDeliveryMode::Unspecified;
     jukebox.handleEvent = [](World &, GameEventId event,
                              const GameEventContext &, Vec3 sourcePos,
                              void *raw) -> bool {
-      auto *self = static_cast<Allay *>(raw);
-      if (self->isRemoved())
+      auto self = lockAllayListener(raw);
+      if (!self)
         return false;
       const Pos p{static_cast<int>(std::floor(sourcePos.x)),
                   static_cast<int>(std::floor(sourcePos.y)),
@@ -535,12 +597,22 @@ void Allay::refreshListeners(World &world) {
       }
       return false;
     };
-    jukebox.userData = this;
+    jukebox.userData = reinterpret_cast<void *>(jukeboxListenerToken_);
     jukeboxListenerHandle_ = dispatcher.registerListener(bp, jukebox);
   }
 }
 
-void Allay::onAddedToWorld(World &world) { refreshListeners(world); }
+Allay::~Allay() {
+  releaseAllayListenerToken(vibrationListenerToken_);
+  releaseAllayListenerToken(jukeboxListenerToken_);
+}
+
+void Allay::onAddedToWorld(World &world) {
+  PathfinderMob::onAddedToWorld(world);
+  refreshListeners(world);
+}
+
+void Allay::onSectionChanged(World &world) { refreshListeners(world); }
 
 void Allay::onRemovedFromWorld(World &world) {
   auto &dispatcher = world.gameEventDispatcher();
@@ -548,10 +620,13 @@ void Allay::onRemovedFromWorld(World &world) {
     dispatcher.unregisterListener(vibrationListenerHandle_);
     vibrationListenerHandle_ = {};
   }
+  releaseAllayListenerToken(vibrationListenerToken_);
   if (jukeboxListenerHandle_) {
     dispatcher.unregisterListener(jukeboxListenerHandle_);
     jukeboxListenerHandle_ = {};
   }
+  releaseAllayListenerToken(jukeboxListenerToken_);
+  PathfinderMob::onRemovedFromWorld(world);
 }
 
 void Allay::tick(World &world) {

@@ -70,6 +70,9 @@ public:
     return inner_->failedWrites();
   }
   std::size_t retryFailed() override { return inner_->retryFailed(); }
+  bool syncAll(std::string *errorOut = nullptr) override {
+    return inner_->syncAll(errorOut);
+  }
 
 private:
   std::shared_ptr<RawChunkStore> inner_;
@@ -571,23 +574,44 @@ void WorldChunkManager::pumpGeneratedLightWork() {
     return;
   }
   for (worldgen::GeneratedLightWork &work : works) {
-    // 若该坐标的 ChunkHolder 已被调度器裁剪（且未晋升常驻 World），绝不能把已淘汰的
-    // ProtoChunk 句柄再登记进 LightService，否则其光照快照与 ProtoChunk 句柄会永久滞留。
+    // 若该坐标的 ChunkHolder 已被调度器裁剪，或已晋升为常驻 WorldChunk，绝不能再把
+    // 生成期的 ProtoChunk 光照输入覆盖提交进 LightService（否则会覆盖 WorldChunk 的
+    // lifecycleEpoch 导致 lightReady 永久为 false，且滞留旧 ProtoChunk 句柄）。
     const auto holder = world_.chunkMap().findHolder(
         packChunkKey(work.position.x, work.position.z));
-    if (!holder || holder->heldKind() == HeldChunkKind::Empty)
+    if (!holder || holder->heldKind() != HeldChunkKind::Proto)
       continue;
     if (work.compute) {
+      if (holder->heldKind() == HeldChunkKind::Proto) {
+        const auto liveProto = holder->protoShared();
+        if (const auto existing = generatedLightRequests_.find(work.position);
+            existing != generatedLightRequests_.end()) {
+          const auto boundProto = existing->second.proto.lock();
+          if (boundProto && liveProto && boundProto.get() != liveProto.get())
+            continue;
+        }
+      }
       const std::uint64_t generation = world_.requestGeneratedChunkLightCompute(
           work.position.x, work.position.z);
-      if (generation != 0)
-        generatedLightRequests_[work.position].compute = generation;
+      if (generation != 0) {
+        auto &req = generatedLightRequests_[work.position];
+        req.compute = generation;
+        if (req.proto.expired() && holder->heldKind() == HeldChunkKind::Proto)
+          req.proto = holder->protoShared();
+        if (req.lifecycleEpoch == 0)
+          req.lifecycleEpoch =
+              light->chunkStatus(work.position.x, work.position.z)
+                  .lifecycleEpoch;
+      }
     } else {
-      if (work.input.chunkHandle &&
-          holder->heldKind() == HeldChunkKind::Proto) {
+      std::weak_ptr<const BaseChunk> protoWeak = work.input.chunkHandle;
+      if (holder->heldKind() == HeldChunkKind::Proto) {
         const auto liveProto = holder->protoShared();
-        if (!liveProto || liveProto.get() != work.input.chunkHandle.get())
+        if (work.input.chunkHandle &&
+            (!liveProto || liveProto.get() != work.input.chunkHandle.get()))
           continue;
+        if (protoWeak.expired())
+          protoWeak = liveProto;
       }
       const bool alreadyComplete =
           (work.input.precomputedLight &&
@@ -596,10 +620,13 @@ void WorldChunkManager::pumpGeneratedLightWork() {
       const std::uint64_t generation =
           world_.submitGeneratedChunkLight(std::move(work.input));
       if (generation != 0) {
+        const std::uint64_t lightEpoch =
+            light->chunkStatus(work.position.x, work.position.z).lifecycleEpoch;
         auto &req = generatedLightRequests_[work.position];
         req.submit = generation;
-        if (alreadyComplete)
-          req.compute = generation;
+        req.compute = alreadyComplete ? generation : 0;
+        req.proto = std::move(protoWeak);
+        req.lifecycleEpoch = lightEpoch;
       }
     }
   }
@@ -614,6 +641,8 @@ void WorldChunkManager::unloadEvictedGeneratedLight() {
     return;
   LightService *light = world_.lightService();
   for (const ChunkTicketPos &position : evicted) {
+    if (world_.isChunkLoaded(position.x, position.z))
+      continue;
     generatedLightRequests_.erase(position);
     if (light != nullptr)
       light->unloadChunk(position.x, position.z);
@@ -1421,14 +1450,31 @@ ChunkShutdownResult WorldChunkManager::close() {
       }
     }
 
-    controller_->close();
+    std::string closeSyncError;
+    const bool closeSyncOk = controller_->close(&closeSyncError);
     result.workerStopped = true;
+    if (!closeSyncOk) {
+      const std::string detail =
+          closeSyncError.empty()
+              ? "chunk storage syncAll failed during close"
+              : closeSyncError;
+      if (result.fatalError.empty())
+        result.fatalError = detail;
+      else
+        result.fatalError += "; " + detail;
+    }
     drain();
     detachWorldCallbacks();
   } catch (const std::exception &error) {
     result.fatalError = error.what();
-    if (controller_)
-      controller_->close();
+    if (controller_) {
+      std::string closeSyncError;
+      if (!controller_->close(&closeSyncError) && !closeSyncError.empty()) {
+        if (!result.fatalError.empty())
+          result.fatalError += "; ";
+        result.fatalError += closeSyncError;
+      }
+    }
     result.workerStopped = true;
     detachWorldCallbacks();
     for (const ChunkTicketPos &position : initiallyManaged) {
@@ -1466,6 +1512,17 @@ ChunkShutdownResult WorldChunkManager::close() {
     if (hasUnmanagedFailure) {
       (void)generationStore_->retryFailed();
       (void)generationStore_->flushPending();
+    }
+    std::string genSyncError;
+    if (!generationStore_->syncAll(&genSyncError)) {
+      const std::string detail =
+          genSyncError.empty()
+              ? "generation store syncAll failed during close"
+              : genSyncError;
+      if (result.fatalError.empty())
+        result.fatalError = detail;
+      else
+        result.fatalError += "; " + detail;
     }
     for (const AsyncChunkWriteFailure &failure :
          generationStore_->failedWrites()) {
@@ -1695,26 +1752,100 @@ void WorldChunkManager::processCompletedGeneration() {
                 packed, item.pos, secY));
       }
     }
+    const std::shared_ptr<const BaseChunk> completedProtoBase = item.proto;
+    const std::uint64_t protoLightSubGen =
+        item.proto->lightSubmissionGeneration();
     loaded.generatedProto = std::move(item.proto);
 
-    // 生成期光照：把主线程 pump 得到的请求序号带进安装载荷，安装时据此跳过重传。
+    auto requestMatchesCompletedProto =
+        [&](const GeneratedLightRequest &req) -> bool {
+      const std::weak_ptr<const BaseChunk> emptyWeak;
+      const bool protoUnset =
+          !req.proto.owner_before(emptyWeak) &&
+          !emptyWeak.owner_before(req.proto);
+      if (!protoUnset) {
+        const auto locked = req.proto.lock();
+        if (!locked || locked.get() != completedProtoBase.get())
+          return false;
+      }
+      if (protoLightSubGen != 0 && req.submit != 0 &&
+          req.submit != protoLightSubGen)
+        return false;
+      return true;
+    };
+
+    // 生成期光照：仅当 generatedLightRequests_ 中的 ProtoChunk 身份与 LightService
+    // 生命周期代次均匹配当前完成的生成实例时，才接管其请求序号。
+    LightService *light = world_.lightService();
+    const LightService::ChunkStatus preStatus =
+        light ? light->chunkStatus(item.pos.x, item.pos.z)
+              : LightService::ChunkStatus{};
+    std::uint64_t expectedSubmit = 0;
+    std::uint64_t expectedCompute = 0;
+    std::uint64_t expectedLightEpoch = 0;
+    bool matchedLightRequest = false;
     if (auto found = generatedLightRequests_.find(item.pos);
-        found != generatedLightRequests_.end()) {
+        found != generatedLightRequests_.end() &&
+        requestMatchesCompletedProto(found->second) &&
+        (found->second.lifecycleEpoch == 0 || !preStatus.loaded ||
+         preStatus.lifecycleEpoch == found->second.lifecycleEpoch)) {
       loaded.lightSubmissionGeneration = found->second.submit;
       loaded.lightComputeGeneration = found->second.compute;
+      expectedSubmit = found->second.submit;
+      expectedCompute = found->second.compute;
+      expectedLightEpoch = found->second.lifecycleEpoch;
+      matchedLightRequest = true;
     }
     if (!controller_->completeGeneratedChunkDirect(
             item.pos, item.epoch, std::move(loaded))) {
-      errors_[item.pos] =
-          "generated chunk arrived after its demand was retired";
-      // 迟到的结果不会再安装：撤销光照引擎里的生成期登记，避免无主区块常驻。
-      if (generatedLightRequests_.erase(item.pos) != 0) {
-        if (LightService *light = world_.lightService())
-          light->unloadChunk(item.pos.x, item.pos.z);
+      // 仅当该坐标仍受管或仍持有 FULL 驻留需求时保留诊断文本，避免已退出的历史坐标永久滞留 errors_。
+      if (managed_.contains(item.pos) ||
+          tickets_.query(item.pos).loadingLevel <=
+              ticket_levels::FullChunkLevel) {
+        errors_[item.pos] =
+            "generated chunk arrived after its demand was retired";
+      } else {
+        errors_.erase(item.pos);
+      }
+      // 迟到的结果不会再安装：仅在当前坐标未常驻 World、未切换到新的 ProtoChunk、
+      // 且 generatedLightRequests_ 与 LightService 当前记录均匹配该过期生成实例时才撤销。
+      if (matchedLightRequest && !world_.isChunkLoaded(item.pos.x, item.pos.z)) {
+        const auto holder = world_.chunkMap().findHolder(
+            packChunkKey(item.pos.x, item.pos.z));
+        const bool newerProtoActive =
+            holder && holder->heldKind() == HeldChunkKind::Proto &&
+            holder->protoShared().get() != completedProtoBase.get();
+        if (!newerProtoActive) {
+          if (auto reqIt = generatedLightRequests_.find(item.pos);
+              reqIt != generatedLightRequests_.end() &&
+              requestMatchesCompletedProto(reqIt->second) &&
+              reqIt->second.submit == expectedSubmit &&
+              reqIt->second.compute == expectedCompute &&
+              reqIt->second.lifecycleEpoch == expectedLightEpoch) {
+            const std::uint64_t reqMaxGen =
+                std::max(reqIt->second.submit, reqIt->second.compute);
+            generatedLightRequests_.erase(reqIt);
+            if (light != nullptr) {
+              const LightService::ChunkStatus lstatus =
+                  light->chunkStatus(item.pos.x, item.pos.z);
+              if (lstatus.loaded &&
+                  (expectedLightEpoch == 0 ||
+                   lstatus.lifecycleEpoch == expectedLightEpoch) &&
+                  (reqMaxGen == 0 ||
+                   lstatus.submittedGeneration <= reqMaxGen)) {
+                light->unloadChunk(item.pos.x, item.pos.z);
+              }
+            }
+          }
+        }
       }
       continue;
     }
-    generatedLightRequests_.erase(item.pos);
+    if (auto reqIt = generatedLightRequests_.find(item.pos);
+        reqIt != generatedLightRequests_.end() &&
+        requestMatchesCompletedProto(reqIt->second)) {
+      generatedLightRequests_.erase(reqIt);
+    }
   }
 }
 

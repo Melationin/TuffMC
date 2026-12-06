@@ -114,6 +114,15 @@ void notifyIdleIfZero(std::atomic<std::size_t> &counter, std::mutex &mtx, std::c
   }
 }
 
+bool rawNbtContainsBlendingDataKey(std::span<const std::uint8_t> nbt) noexcept {
+  static constexpr std::string_view kKey = "blending_data";
+  if (nbt.size() < kKey.size())
+    return false;
+  const auto *begin = reinterpret_cast<const char *>(nbt.data());
+  const auto *end = begin + nbt.size();
+  return std::search(begin, end, kKey.begin(), kKey.end()) != end;
+}
+
 } // namespace
 
 double WorldGenSchedulerStats::latencyPercentileMs(double p) const noexcept {
@@ -159,9 +168,35 @@ public:
     }
     return false;
   }
+  bool lookupBlendingProbe(std::uint64_t key,
+                           std::shared_ptr<ProtoChunk> &out) const {
+    std::lock_guard<std::mutex> lock(blendingProbeMutex_);
+    auto it = blendingProbeCache_.find(key);
+    if (it == blendingProbeCache_.end())
+      return false;
+    out = it->second;
+    return true;
+  }
+  void storeBlendingProbe(std::uint64_t key,
+                          std::shared_ptr<ProtoChunk> value) {
+    std::lock_guard<std::mutex> lock(blendingProbeMutex_);
+    if (blendingProbeCache_.size() >= kMaxBlendingProbeEntries &&
+        !blendingProbeCache_.contains(key)) {
+      blendingProbeCache_.clear();
+    }
+    blendingProbeCache_[key] = std::move(value);
+  }
+  void clearBlendingProbes() {
+    std::lock_guard<std::mutex> lock(blendingProbeMutex_);
+    blendingProbeCache_.clear();
+  }
 private:
+  static constexpr std::size_t kMaxBlendingProbeEntries = 2048;
   std::array<std::uint64_t, kBitsetWords> nonEmpty_{};
   std::array<std::deque<ReadyEntry>, kTotalBuckets> buckets_;
+  mutable std::mutex blendingProbeMutex_;
+  phmap::flat_hash_map<std::uint64_t, std::shared_ptr<ProtoChunk>, ChunkKeyHash>
+      blendingProbeCache_;
 };
 
 enum class CtrlCmdKind : std::uint8_t { Submit, Cancel, UpdateCenters, Trim, Shutdown };
@@ -324,6 +359,7 @@ void WorldGenScheduler::ensureHolderInitialized(
         initCv_.wait(lock, [&]() { return gen.initState != ChunkHolder::GenTaskState::InitState::Initializing; });
         --gen.initWaiters; continue;
       }
+      if (holder->evicted()) return;
       const HeldChunkKind kind = holder->heldKind();
       if (kind == HeldChunkKind::World) { setReadyGenStateLocked(gen, static_cast<std::uint8_t>(ChunkStatusId::Full), true, distBucket); return; }
       if (kind == HeldChunkKind::Proto) {
@@ -334,14 +370,38 @@ void WorldGenScheduler::ensureHolderInitialized(
       gen.initState = ChunkHolder::GenTaskState::InitState::Initializing;
     }
     struct InitResetGuard {
-      ChunkHolder::GenTaskState &g; std::condition_variable &cv; bool committed = false;
+      ChunkHolder::GenTaskState &g;
+      std::condition_variable &cv;
+      const std::shared_ptr<ChunkHolder> &holder;
+      ChunkMap *chunkMap;
+      bool committed = false;
       ~InitResetGuard() {
         if (committed) return;
         bool wake = false;
-        { std::lock_guard<std::mutex> lock(g.mtx); g.initState = ChunkHolder::GenTaskState::InitState::Uninitialized; wake = g.initWaiters > 0; }
+        bool shouldErase = false;
+        {
+          std::lock_guard<std::mutex> lock(g.mtx);
+          g.initState = ChunkHolder::GenTaskState::InitState::Uninitialized;
+          wake = g.initWaiters > 0;
+          if (!wake && !holder->evicted() &&
+              holder->heldKind() == HeldChunkKind::Empty &&
+              holder->generationRefCount.load(std::memory_order_acquire) == 0 &&
+              g.execState == ChunkHolder::ExecState::Idle &&
+              !g.isActive && !g.arming) {
+            holder->markEvicted();
+            shouldErase = true;
+          }
+        }
+        if (shouldErase && chunkMap != nullptr) {
+          chunkMap->eraseHolderIf(holder->key(), [&](ChunkHolder &h) {
+            return &h == holder.get() && h.evicted() &&
+                   h.heldKind() == HeldChunkKind::Empty &&
+                   h.generationRefCount.load(std::memory_order_acquire) == 0;
+          });
+        }
         if (wake) cv.notify_all();
       }
-    } resetGuard{gen, initCv_};
+    } resetGuard{gen, initCv_, holder, chunkMap_};
 
     std::shared_ptr<ProtoChunk> loadedProto;
     bool fromLoaded = false;
@@ -422,6 +482,7 @@ BaseChunk &WorldGenScheduler::ensureStatus(ChunkTicketPos pos, ChunkStatusId tar
 
 void WorldGenScheduler::ensureStatusBatch(std::span<const ChunkBatchRequest> requests, ChunkTicketPos priorityAnchor) {
   if (requests.empty()) return;
+  if (readyQueue_) readyQueue_->clearBlendingProbes();
   refreshTagBundleFromWorld();
   { std::lock_guard<std::mutex> lock(errorMutex_); lastError_.clear(); }
 
@@ -627,50 +688,85 @@ void WorldGenScheduler::armHoldersIterative(std::vector<std::shared_ptr<ChunkHol
 
     std::uint32_t registeredCount = 0;
     std::vector<ChunkHolder::GenTaskState::PinnedDep> pinnedForStage;
+    std::vector<std::shared_ptr<ChunkHolder>> newlyArmedNeighbors;
+    std::string neighborAssemblyError;
     if (spec.hasWait && spec.waitRadius > 0) {
       const auto reqStage = static_cast<std::uint8_t>(spec.waitStatus);
       pinnedForStage.reserve(static_cast<std::size_t>((spec.waitRadius * 2 + 1) * (spec.waitRadius * 2 + 1) - 1));
-      for (int dz = -spec.waitRadius; dz <= spec.waitRadius; ++dz) {
-        for (int dx = -spec.waitRadius; dx <= spec.waitRadius; ++dx) {
-          if (dx == 0 && dz == 0) continue;
-          const ChunkTicketPos nPos{holder->pos().x + dx, holder->pos().z + dz};
-          for (;;) {
-            auto neighbor = getOrCreateHolder(nPos, distBucket);
-            neighbor->generationRefCount.fetch_add(1, std::memory_order_acq_rel);
-            auto nChunk = neighbor->chunkShared(); if (nChunk) nChunk->addGenerationUser();
-            auto &nGen = neighbor->ensureGenState();
-            bool evictedRace = false, registered = false, armNeighbor = false;
-            {
-              std::lock_guard<std::mutex> nlock(nGen.mtx);
-              if (neighbor->evicted()) evictedRace = true;
-              else {
-                nGen.distBucket = std::min(nGen.distBucket, distBucket);
-                if (residencyPath) nGen.residencyPath = true;
-                if (nGen.currentStage < reqStage) {
-                  nGen.waitersByStage[reqStage].push_back({holder, myArmSeq});
-                  ++nGen.depTargetCounts[reqStage]; nGen.recomputeDependentTargetLocked();
-                  registered = true;
-                  if (nGen.execState == ChunkHolder::ExecState::Idle && nGen.currentStage < nGen.effectiveTarget()) {
-                    nGen.dependencyFailed = false; nGen.execState = ChunkHolder::ExecState::WaitingDeps;
-                    markActiveLocked(nGen); armNeighbor = true;
+      try {
+        for (int dz = -spec.waitRadius; dz <= spec.waitRadius; ++dz) {
+          for (int dx = -spec.waitRadius; dx <= spec.waitRadius; ++dx) {
+            if (dx == 0 && dz == 0) continue;
+            const ChunkTicketPos nPos{holder->pos().x + dx, holder->pos().z + dz};
+            for (;;) {
+              auto neighbor = getOrCreateHolder(nPos, distBucket);
+              neighbor->generationRefCount.fetch_add(1, std::memory_order_acq_rel);
+              auto nChunk = neighbor->chunkShared();
+              if (nChunk) nChunk->addGenerationUser();
+              auto &nGen = neighbor->ensureGenState();
+              bool evictedRace = false, registered = false, armNeighbor = false;
+              {
+                std::lock_guard<std::mutex> nlock(nGen.mtx);
+                if (neighbor->evicted()) evictedRace = true;
+                else {
+                  nGen.distBucket = std::min(nGen.distBucket, distBucket);
+                  if (residencyPath) nGen.residencyPath = true;
+                  if (nGen.currentStage < reqStage) {
+                    nGen.waitersByStage[reqStage].push_back({holder, myArmSeq});
+                    ++nGen.depTargetCounts[reqStage]; nGen.recomputeDependentTargetLocked();
+                    registered = true;
+                    if (nGen.execState == ChunkHolder::ExecState::Idle && nGen.currentStage < nGen.effectiveTarget()) {
+                      nGen.dependencyFailed = false; nGen.execState = ChunkHolder::ExecState::WaitingDeps;
+                      markActiveLocked(nGen); armNeighbor = true;
+                    }
                   }
                 }
               }
+              if (evictedRace) {
+                if (nChunk) nChunk->releaseGenerationUser();
+                neighbor->generationRefCount.fetch_sub(1, std::memory_order_acq_rel); continue;
+              }
+              pinnedForStage.push_back({neighbor, std::move(nChunk), registered ? reqStage : std::uint8_t{0}, static_cast<std::int8_t>(dx), static_cast<std::int8_t>(dz)});
+              if (registered) {
+                ++registeredCount;
+                if (armNeighbor) newlyArmedNeighbors.push_back(std::move(neighbor));
+              }
+              break;
             }
-            if (evictedRace) {
-              if (nChunk) nChunk->releaseGenerationUser();
-              neighbor->generationRefCount.fetch_sub(1, std::memory_order_acq_rel); continue;
-            }
-            pinnedForStage.push_back({neighbor, std::move(nChunk), registered ? reqStage : std::uint8_t{0}, static_cast<std::int8_t>(dx), static_cast<std::int8_t>(dz)});
-            if (registered) {
-              ++registeredCount;
-              if (armNeighbor) workStack.push_back(std::move(neighbor));
-            }
-            break;
+          }
+        }
+      } catch (const std::exception &ex) {
+        neighborAssemblyError = ex.what();
+      } catch (...) {
+        neighborAssemblyError = "unknown exception while assembling neighbor dependencies";
+      }
+    }
+
+    if (!neighborAssemblyError.empty()) {
+      std::vector<std::shared_ptr<ChunkHolder>> cascadeWork;
+      unregisterPinnedDeps(holder.get(), myArmSeq, pinnedForStage, cascadeWork);
+      for (const auto &n : newlyArmedNeighbors)
+        cascadeWork.push_back(n);
+      if (!cascadeWork.empty())
+        cancelHolderWorklist(std::move(cascadeWork), false, 0, false);
+      for (auto &n : newlyArmedNeighbors) {
+        if (auto *nGen = n ? n->genState() : nullptr) {
+          std::lock_guard<std::mutex> nlock(nGen->mtx);
+          if (nGen->execState == ChunkHolder::ExecState::WaitingDeps &&
+              !nGen->arming && nGen->pendingDeps.load(std::memory_order_relaxed) == 0 &&
+              nGen->currentStage < nGen->effectiveTarget()) {
+            workStack.push_back(std::move(n));
           }
         }
       }
+      auto waiters = recordStageFailure(*holder, neighborAssemblyError);
+      onHolderFailed(holder->pos(), neighborAssemblyError);
+      if (!waiters.empty()) notifyWaiters(waiters);
+      continue;
     }
+
+    for (auto &n : newlyArmedNeighbors)
+      workStack.push_back(std::move(n));
 
     bool aborted = false; WaitOutcome outcome;
     {
@@ -904,6 +1000,63 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
         if (!nc->isProtoChunk() || chunkPersistedStatus(*nc) == ChunkStatusId::Full)
           markReadOnly(idx);
         pinned.push_back(std::move(nc));
+      }
+    }
+  }
+  const bool needsBlenderNeighbors =
+      !loadingPath &&
+      (nextStage == ChunkStatusId::Biomes || nextStage == ChunkStatusId::Noise ||
+       nextStage == ChunkStatusId::Surface || nextStage == ChunkStatusId::Carvers);
+  if (needsBlenderNeighbors && radius > 0) {
+    // Match 26.1 Blender::kHeightBlendingRangeChunks = 7 (maxDistSq = 64)
+    // using already-resident holders or a bounded disk probe without retaining
+    // permanent Empty ChunkHolders in ChunkMap.
+    const int blendRadius = std::min(radius, 7);
+    const int maxDistSq = (blendRadius + 1) * (blendRadius + 1);
+    for (int dz = -blendRadius; dz <= blendRadius; ++dz) {
+      for (int dx = -blendRadius; dx <= blendRadius; ++dx) {
+        if ((dx == 0 && dz == 0) || dx * dx + dz * dz > maxDistSq)
+          continue;
+        const std::size_t idx =
+            static_cast<std::size_t>(dz + radius) * stride +
+            static_cast<std::size_t>(dx + radius);
+        if (squareCache[idx] != nullptr)
+          continue;
+        const ChunkTicketPos nPos{holder.pos().x + dx, holder.pos().z + dz};
+        std::shared_ptr<BaseChunk> nc;
+        if (auto existing = findHolder(nPos)) {
+          nc = existing->chunkShared();
+        } else if (diskStore_ != nullptr && readyQueue_) {
+          const std::uint64_t key = packChunkKey(nPos.x, nPos.z);
+          std::shared_ptr<ProtoChunk> cached;
+          if (readyQueue_->lookupBlendingProbe(key, cached)) {
+            nc = std::move(cached);
+          } else {
+            const StoreReadResult raw = diskStore_->readChunk(nPos);
+            if (raw.status == StoreReadStatus::Found) {
+              std::shared_ptr<ProtoChunk> decodedPtr;
+              if (rawNbtContainsBlendingDataKey(raw.nbt)) {
+                std::string err;
+                if (auto decoded = decodeProtoChunkNbt(
+                        raw.nbt, generator_.chunkMinY(),
+                        generator_.chunkHeight(), err)) {
+                  decodedPtr = std::make_shared<ProtoChunk>(std::move(*decoded));
+                }
+              }
+              readyQueue_->storeBlendingProbe(key, decodedPtr);
+              nc = std::move(decodedPtr);
+            } else if (raw.status == StoreReadStatus::Missing) {
+              readyQueue_->storeBlendingProbe(key, nullptr);
+            }
+          }
+        }
+        if (nc) {
+          squareCache[idx] = nc.get();
+          if (!nc->isProtoChunk() ||
+              chunkPersistedStatus(*nc) == ChunkStatusId::Full)
+            markReadOnly(idx);
+          pinned.push_back(std::move(nc));
+        }
       }
     }
   }

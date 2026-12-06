@@ -2,6 +2,7 @@
 
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
 #include "tuff/world/levelgen/structure.hpp"
 
 #include <algorithm>
@@ -900,12 +901,13 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   const auto preLight = chunk.precomputedLight();
   const bool usePrecomputed = preLight && preLight->isLightOn;
   const auto addLayerTag = [](nbt::Tag &secTag, const char *name,
-                              const LightLayerSnapshot &layer) {
+                              const LightLayerSnapshot &layer,
+                              bool omitAllZero) {
     if (layer.isMissing())
       return;
     if (layer.isUniform()) {
       const std::uint8_t v = layer.uniformValue();
-      if (v == 0)
+      if (v == 0 && omitAllZero)
         return;
       std::vector<std::int8_t> bytes(kLightLayerBytes,
                                      static_cast<std::int8_t>(v | (v << 4)));
@@ -915,15 +917,17 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
     const auto &page = layer.packedPtr();
     if (!page)
       return;
-    bool allZero = true;
-    for (std::size_t i = 0; i < kLightLayerBytes; ++i) {
-      if (page->bytes[i].load(std::memory_order_relaxed) != 0) {
-        allZero = false;
-        break;
+    if (omitAllZero) {
+      bool allZero = true;
+      for (std::size_t i = 0; i < kLightLayerBytes; ++i) {
+        if (page->bytes[i].load(std::memory_order_relaxed) != 0) {
+          allZero = false;
+          break;
+        }
       }
+      if (allZero)
+        return;
     }
-    if (allZero)
-      return;
     std::vector<std::int8_t> bytes(kLightLayerBytes);
     for (std::size_t i = 0; i < kLightLayerBytes; ++i)
       bytes[i] = static_cast<std::int8_t>(
@@ -937,9 +941,9 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
     nbt::Tag padTag = nbt::Tag::makeCompound();
     addCompoundField(padTag, "Y", makeByteTag(static_cast<std::int8_t>(secY)));
     if (layerIdx < preLight->blockLayers.size())
-      addLayerTag(padTag, "BlockLight", preLight->blockLayers[layerIdx]);
+      addLayerTag(padTag, "BlockLight", preLight->blockLayers[layerIdx], true);
     if (preLight->skyLightEnabled && layerIdx < preLight->skyLayers.size())
-      addLayerTag(padTag, "SkyLight", preLight->skyLayers[layerIdx]);
+      addLayerTag(padTag, "SkyLight", preLight->skyLayers[layerIdx], false);
     if (padTag.asCompound().size() > 1)
       listTag.asList().push_back(std::move(padTag));
   };
@@ -959,9 +963,9 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
     if (usePrecomputed) {
       const std::size_t layerIdx = secIdx + 1;
       if (layerIdx < preLight->blockLayers.size())
-        addLayerTag(secTag, "BlockLight", preLight->blockLayers[layerIdx]);
+        addLayerTag(secTag, "BlockLight", preLight->blockLayers[layerIdx], true);
       if (preLight->skyLightEnabled && layerIdx < preLight->skyLayers.size())
-        addLayerTag(secTag, "SkyLight", preLight->skyLayers[layerIdx]);
+        addLayerTag(secTag, "SkyLight", preLight->skyLayers[layerIdx], false);
     } else {
       if (sec.blockLight) {
         const auto &layer = *sec.blockLight;
@@ -1048,6 +1052,34 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
       root.value, "structures",
       encodeChunkStructureDataTag(findChunkStructureData(chunk),
                                   &chunk.allStructureReferences()));
+
+  // 对齐 26.1 `SerializableChunkData.write` / `BlendingData.Packed.CODEC`:
+  // 将 `blending_data`（min_section, max_section, 可选 16 项 heights）编码回区块根 NBT。
+  if (chunk.hasBlendingData()) {
+    if (auto bdata =
+            std::static_pointer_cast<const BlendingData>(chunk.blendingDataRaw())) {
+      nbt::Tag bdTag = nbt::Tag::makeCompound();
+      addCompoundField(bdTag, "min_section", makeIntTag(bdata->minSectionY));
+      addCompoundField(bdTag, "max_section",
+                       makeIntTag(bdata->minSectionY + bdata->sectionCount));
+      bool hasAnyHeight = false;
+      for (double h : bdata->heights) {
+        if (h != BlendingData::kNoValue) {
+          hasAnyHeight = true;
+          break;
+        }
+      }
+      if (hasAnyHeight) {
+        std::vector<nbt::Tag> heightList;
+        heightList.reserve(BlendingData::kCellColumnCount);
+        for (double h : bdata->heights)
+          heightList.push_back(nbt::Tag::makeDouble(h));
+        addCompoundField(bdTag, "heights",
+                         nbt::Tag::makeList(6, std::move(heightList)));
+      }
+      addCompoundField(root.value, "blending_data", std::move(bdTag));
+    }
+  }
   return root;
 }
 
@@ -1154,6 +1186,42 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
     ChunkStructureData parsed = decodeChunkStructureDataTag(*structures);
     if (!parsed.starts.empty() || !parsed.references.empty())
       chunkStructureData(chunk) = std::move(parsed);
+  }
+
+  // 对齐 26.1 `SerializableChunkData.parse` / `BlendingData.Packed.CODEC`:
+  // 解码区块根上的 `blending_data` 复合标签并挂载到 `BaseChunk::blendingDataRaw()`。
+  if (const nbt::Tag *bdTag = decoded.root.value.get("blending_data");
+      bdTag && bdTag->isCompound()) {
+    const nbt::Tag *minSecTag = bdTag->get("min_section");
+    const nbt::Tag *maxSecTag = bdTag->get("max_section");
+    if (minSecTag && maxSecTag &&
+        (minSecTag->isInt() || minSecTag->isByte() || minSecTag->isShort()) &&
+        (maxSecTag->isInt() || maxSecTag->isByte() || maxSecTag->isShort())) {
+      const int minSecVal = static_cast<int>(minSecTag->asNumber());
+      const int maxSecVal = static_cast<int>(maxSecTag->asNumber());
+      if (maxSecVal > minSecVal) {
+        auto bdata =
+            std::make_shared<BlendingData>(minSecVal, maxSecVal - minSecVal);
+        if (const nbt::Tag *heightsTag = bdTag->get("heights");
+            heightsTag && heightsTag->isList() &&
+            heightsTag->asList().size() ==
+                static_cast<std::size_t>(BlendingData::kCellColumnCount)) {
+          bool validHeights = true;
+          for (std::size_t i = 0; i < heightsTag->asList().size(); ++i) {
+            const nbt::Tag &el = heightsTag->asList()[i];
+            if (el.isDouble() || el.isFloat()) {
+              bdata->heights[i] = el.asReal();
+            } else {
+              validHeights = false;
+              break;
+            }
+          }
+          if (!validHeights)
+            bdata->heights.fill(BlendingData::kNoValue);
+        }
+        chunk.setBlendingDataRaw(std::move(bdata));
+      }
+    }
   }
   return std::optional<ProtoChunk>(std::move(chunk));
 }

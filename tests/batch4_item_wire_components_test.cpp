@@ -958,6 +958,343 @@ void testInvalidPayloadsRejected(const Registry &registry) {
   expectReject(63, [](Writer &w) { w.varInt(5); }); // OminousBottleAmplifier > 4
 }
 
+void testComponentRemovalPatchSemantics(const Registry &registry) {
+  auto roundTripWithRemovals = [&](const ItemStack &original,
+                                   const std::vector<int> &expectedRemovedIds) {
+    assert(!original.empty());
+    assert(original.components != nullptr);
+    assert(!original.components->removedComponents.empty());
+
+    // 1. Undelimited protocol 775 ItemStack wire round-trip
+    Writer w1;
+    writeItemStack(w1, registry, original);
+    Reader r1(w1.data);
+    const ItemStack wireDecoded = readItemStack(r1, registry);
+    assert(r1.empty());
+    assert(wireDecoded.item() == original.item());
+    assert(wireDecoded.count == original.count);
+    assert(wireDecoded.components != nullptr);
+    assert(*wireDecoded.components == *original.components);
+
+    Writer w2;
+    writeItemStack(w2, registry, wireDecoded);
+    assert(w2.data == w1.data);
+
+    // 2. Delimited component patch round-trip (creative_slot path)
+    {
+      std::vector<std::pair<int, Writer>> encoded;
+      encodeItemComponents(registry, *original.components, encoded);
+      Writer dw;
+      dw.varInt(static_cast<int>(encoded.size()));
+      dw.varInt(static_cast<int>(expectedRemovedIds.size()));
+      for (const auto &[cid, cw] : encoded) {
+        dw.varInt(cid);
+        dw.varInt(static_cast<int>(cw.data.size()));
+        dw.raw(cw.data);
+      }
+      for (int rid : expectedRemovedIds)
+        dw.varInt(rid);
+
+      Reader dr(dw.data);
+      ItemComponentData dcomp;
+      bool hasUnsupported = false;
+      assert(decodeComponentPatch(dr, registry, /*delimited=*/true, dcomp,
+                                  hasUnsupported));
+      assert(!hasUnsupported);
+      assert(dr.empty());
+      assert(dcomp == *original.components);
+    }
+
+    // 3. HashedStack round-trip & match
+    {
+      const HashedStack hashed = hashItemStack(registry, original);
+      assert(hashed.present);
+      assert(hashed.components.removedComponents == expectedRemovedIds);
+      Writer hw;
+      writeHashedStack(hw, hashed);
+      Reader hr(hw.data);
+      const HashedStack decodedHashed = readHashedStack(hr);
+      assert(hr.empty());
+      assert(decodedHashed == hashed);
+      assert(hashedStackMatches(registry, decodedHashed, original));
+      assert(!hashedStackMatches(registry, decodedHashed,
+                                 itemStack(original.item(), original.count)));
+    }
+
+    // 4. NBT round-trip (`!minecraft:<id>: {}`)
+    {
+      const nbt::Tag nbtTag = encodeItemStackNbt(original, /*modernLowercase=*/true);
+      const nbt::Tag *compTag = nbtTag.get("components");
+      assert(compTag != nullptr && compTag->isCompound());
+      for (const std::string &remId : original.components->removedComponents) {
+        const std::string bangKey = "!" + remId;
+        const nbt::Tag *remVal = compTag->get(bangKey);
+        assert(remVal != nullptr && remVal->isCompound() &&
+               remVal->asCompound().empty());
+        assert(compTag->get(remId) == nullptr);
+      }
+      const auto nbtDecoded = decodeItemStackNbt(nbtTag);
+      assert(nbtDecoded.has_value());
+      assert(nbtDecoded->components != nullptr);
+      assert(nbtDecoded->components->extraComponents ==
+             original.components->extraComponents);
+      assert(nbtDecoded->components->removedComponents ==
+             original.components->removedComponents);
+      assert(*nbtDecoded->components == *original.components);
+      Writer w3;
+      writeItemStack(w3, registry, *nbtDecoded);
+      assert(w3.data == w1.data);
+    }
+  };
+
+  // A. `!minecraft:max_damage` on diamond_pickaxe: no longer damageable, maxDamage == 0
+  {
+    const ItemStack basePick = itemStack(Items::DIAMOND_PICKAXE, 1);
+    assert(basePick.maxDamage() > 0 && basePick.isDamageableItem());
+    assert(itemHasComponent(basePick, "minecraft:max_damage"));
+
+    ItemStack noMaxDmg =
+        withRemovedItemComponent(basePick, "minecraft:max_damage");
+    assert(!noMaxDmg.isSameItemSameComponents(basePick));
+    assert(itemIsComponentRemoved(noMaxDmg, "minecraft:max_damage"));
+    assert(!itemHasComponent(noMaxDmg, "minecraft:max_damage"));
+    assert(noMaxDmg.maxDamage() == 0);
+    assert(!noMaxDmg.isDamageableItem());
+    assert(!noMaxDmg.hurtAndBreak(5, false));
+    assert(noMaxDmg.damageValue() == 0);
+
+    const auto maxDmgId = dataComponentIdByName("minecraft:max_damage");
+    assert(maxDmgId.has_value());
+    roundTripWithRemovals(noMaxDmg, {*maxDmgId});
+  }
+
+  // B. `!minecraft:food` on apple: no longer food, nutrition/saturation == 0
+  {
+    const ItemStack baseApple = itemStack(Items::APPLE, 1);
+    assert(itemIsFood(baseApple) && itemFoodNutrition(baseApple) > 0 &&
+           itemFoodSaturation(baseApple) > 0.0f);
+    assert(itemHasComponent(baseApple, "minecraft:food"));
+
+    const ItemStack nonFoodApple =
+        withRemovedItemComponent(baseApple, "minecraft:food");
+    assert(!nonFoodApple.isSameItemSameComponents(baseApple));
+    assert(itemIsComponentRemoved(nonFoodApple, "minecraft:food"));
+    assert(!itemHasComponent(nonFoodApple, "minecraft:food"));
+    assert(!itemIsFood(nonFoodApple));
+    assert(itemFoodNutrition(nonFoodApple) == 0);
+    assert(itemFoodSaturation(nonFoodApple) == 0.0f);
+
+    const auto foodId = dataComponentIdByName("minecraft:food");
+    assert(foodId.has_value());
+    roundTripWithRemovals(nonFoodApple, {*foodId});
+  }
+
+  // C. `!minecraft:attribute_modifiers` on diamond_sword and diamond_chestplate
+  {
+    const ItemStack baseSword = itemStack(Items::DIAMOND_SWORD, 1);
+    assert(itemAttackDamageBonus(baseSword) > 0.0f);
+    assert(itemHasComponent(baseSword, "minecraft:attribute_modifiers"));
+
+    const ItemStack bluntSword =
+        withRemovedItemComponent(baseSword, "minecraft:attribute_modifiers");
+    assert(itemIsComponentRemoved(bluntSword, "minecraft:attribute_modifiers"));
+    assert(!itemHasComponent(bluntSword, "minecraft:attribute_modifiers"));
+    assert(itemAttackDamageBonus(bluntSword) == 0.0f);
+    assert(itemAttackSpeedModifier(bluntSword) == 0.0f);
+
+    const ItemStack baseChest = itemStack(Items::DIAMOND_CHESTPLATE, 1);
+    assert(itemArmorValue(baseChest) > 0.0f &&
+           itemArmorToughness(baseChest) > 0.0f);
+    const ItemStack softChest =
+        withRemovedItemComponent(baseChest, "minecraft:attribute_modifiers");
+    assert(itemArmorValue(softChest) == 0.0f &&
+           itemArmorToughness(softChest) == 0.0f);
+
+    const auto attrId = dataComponentIdByName("minecraft:attribute_modifiers");
+    assert(attrId.has_value());
+    roundTripWithRemovals(bluntSword, {*attrId});
+    roundTripWithRemovals(softChest, {*attrId});
+  }
+
+  // D. Combined added + multiple removed components (including `!minecraft:tool`
+  //    and `!minecraft:max_stack_size`) + nested inside bundle_contents
+  {
+    ItemStack pick = itemStack(Items::DIAMOND_PICKAXE, 1);
+    pick = withItemCustomName(std::move(pick), "Ceremonial Pick");
+    pick = withRemovedItemComponent(std::move(pick), "minecraft:max_damage");
+    pick = withRemovedItemComponent(std::move(pick), "minecraft:attribute_modifiers");
+    pick = withRemovedItemComponent(std::move(pick), "minecraft:tool");
+
+    assert(pick.maxDamage() == 0);
+    assert(!pick.isDamageableItem());
+    assert(itemAttackDamageBonus(pick) == 0.0f);
+    assert(itemDestroySpeed(pick, Blocks::STONE.defaultState()) == 1.0f);
+    assert(!itemIsCorrectToolForDrops(pick, Blocks::STONE.defaultState()));
+
+    std::vector<int> expectedIds{
+        *dataComponentIdByName("minecraft:max_damage"),
+        *dataComponentIdByName("minecraft:attribute_modifiers"),
+        *dataComponentIdByName("minecraft:tool"),
+    };
+    std::sort(expectedIds.begin(), expectedIds.end());
+    roundTripWithRemovals(pick, expectedIds);
+
+    // Nested inside a bundle
+    const ItemStack bundle =
+        withItemBundleContents(itemStack(Items::BUNDLE, 1), {pick});
+    Writer bw;
+    writeItemStack(bw, registry, bundle);
+    Reader br(bw.data);
+    const ItemStack bundleBack = readItemStack(br, registry);
+    assert(br.empty());
+    assert(bundleBack == bundle);
+    assert(bundleBack.components &&
+           bundleBack.components->bundleContents.size() == 1);
+    assert(bundleBack.components->bundleContents[0].maxDamage() == 0);
+    assert(itemIsComponentRemoved(bundleBack.components->bundleContents[0],
+                                  "minecraft:tool"));
+  }
+
+  // E. Decode NBT with raw `"!max_damage": {}` (un-namespaced) normalizes to
+  //    `"minecraft:max_damage"` and does NOT pollute `extraComponents`.
+  {
+    nbt::Tag raw = nbt::Tag::makeCompound();
+    raw.put("id", nbt::Tag::makeString("minecraft:iron_shovel"));
+    raw.put("count", nbt::Tag::makeInt(1));
+    nbt::Tag comps = nbt::Tag::makeCompound();
+    comps.put("!max_damage", nbt::Tag::makeCompound());
+    raw.put("components", std::move(comps));
+
+    const auto decoded = decodeItemStackNbt(raw);
+    assert(decoded.has_value());
+    assert(decoded->components != nullptr);
+    assert(decoded->components->extraComponents.empty());
+    assert(decoded->components->removedComponents ==
+           std::vector<std::string>{"minecraft:max_damage"});
+    assert(decoded->maxDamage() == 0 && !decoded->isDamageableItem());
+  }
+
+  // F. Out-of-range removed component ID still rejected in wire codec.
+  {
+    Writer bad;
+    bad.varInt(1);
+    bad.varInt(registry.itemId("minecraft:stone"));
+    bad.varInt(0);    // added
+    bad.varInt(1);    // removed
+    bad.varInt(9999); // invalid component type id
+    Reader r(bad.data);
+    bool threw = false;
+    try {
+      (void)readItemStack(r, registry);
+    } catch (const ProtocolError &) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // G (Wave 2 #4): Redundant `!removal` against prototype defaults normalizes
+  //    to plain stack across construction, mutation, comparison, wire & hashing.
+  {
+    const ItemStack plainStone = itemStack(Items::STONE, 4);
+    assert(!itemPrototypeHasComponent(Items::STONE, "minecraft:food"));
+    assert(!itemPrototypeHasComponent(Items::STONE, "minecraft:max_damage"));
+
+    // 1. withRemovedItemComponent normalizes redundant `!minecraft:food` away.
+    const ItemStack normStone =
+        withRemovedItemComponent(plainStone, "minecraft:food");
+    assert(normStone.components == nullptr);
+    assert(normStone == plainStone);
+    assert(normStone.isSameItemSameComponents(plainStone));
+    assert(!normStone.hasNonEmptyComponents());
+
+    // 2. Direct `.components` assignment with redundant `!minecraft:food` still
+    //    compares equal, merges identically, and produces identical wire/hashes.
+    ItemStack rawStone = plainStone;
+    auto rawComp = std::make_shared<ItemComponentData>();
+    rawComp->removedComponents.push_back("minecraft:food");
+    rawStone.components = rawComp;
+    assert(rawStone == plainStone);
+    assert(rawStone.isSameItemSameComponents(plainStone));
+    assert(!rawStone.hasNonEmptyComponents());
+
+    const HashedStack plainHash = hashItemStack(registry, plainStone);
+    const HashedStack rawHash = hashItemStack(registry, rawStone);
+    assert(rawHash == plainHash);
+    assert(rawHash.components.removedComponents.empty());
+    assert(hashedStackMatches(registry, plainHash, rawStone));
+    assert(hashedStackMatches(registry, rawHash, plainStone));
+
+    Writer wPlain, wRaw;
+    writeItemStack(wPlain, registry, plainStone);
+    writeItemStack(wRaw, registry, rawStone);
+    assert(wRaw.data == wPlain.data);
+
+    const nbt::Tag nbtRaw = encodeItemStackNbt(rawStone, true);
+    assert(nbtRaw.get("components") == nullptr);
+
+    // 3. Constructor also normalizes redundant removals on construction.
+    const ItemStack ctorStone(&Items::STONE, 4, rawComp);
+    assert(ctorStone.components == nullptr);
+    assert(ctorStone == plainStone);
+  }
+
+  // H (Wave 2 #5): Non-persistent (transient) component removals are filtered
+  //    during NBT encode & decode while remaining supported in protocol 775 wire.
+  {
+    assert(!isItemComponentPersistent("minecraft:creative_slot_lock"));
+    assert(!isItemComponentPersistent("minecraft:additional_trade_cost"));
+    assert(!isItemComponentPersistent("minecraft:map_post_processing"));
+    assert(isItemComponentPersistent("minecraft:max_damage"));
+    assert(isItemComponentPersistent("minecraft:food"));
+
+    // 1. Wire patch codec accepts and round-trips `!minecraft:creative_slot_lock` (id 20).
+    const auto lockId = dataComponentIdByName("minecraft:creative_slot_lock");
+    assert(lockId.has_value());
+    ItemComponentData wirePatch;
+    wirePatch.markComponentRemoved("minecraft:creative_slot_lock");
+    Writer pw;
+    writeComponentPatch(pw, registry, wirePatch);
+    Reader pr(pw.data);
+    ItemComponentData decodedPatch;
+    bool hasUnsup = false;
+    assert(decodeComponentPatch(pr, registry, /*delimited=*/false, decodedPatch,
+                                hasUnsup));
+    assert(!hasUnsup && pr.empty());
+    assert(decodedPatch.removedComponents ==
+           std::vector<std::string>{"minecraft:creative_slot_lock"});
+
+    // 2. NBT encode strips non-persistent `!minecraft:creative_slot_lock` while
+    //    preserving persistent `!minecraft:max_damage`.
+    ItemStack pick = itemStack(Items::DIAMOND_PICKAXE, 1);
+    auto mixed = std::make_shared<ItemComponentData>();
+    mixed->removedComponents = {"minecraft:creative_slot_lock",
+                                "minecraft:max_damage"};
+    pick.components = mixed;
+    const nbt::Tag encoded = encodeItemStackNbt(pick, true);
+    const nbt::Tag *compTag = encoded.get("components");
+    assert(compTag != nullptr && compTag->isCompound());
+    assert(compTag->get("!minecraft:max_damage") != nullptr);
+    assert(compTag->get("!minecraft:creative_slot_lock") == nullptr);
+
+    // 3. NBT decode filters non-persistent `!minecraft:creative_slot_lock`
+    //    (does not land in removedComponents OR extraComponents).
+    nbt::Tag rawNbt = nbt::Tag::makeCompound();
+    rawNbt.put("id", nbt::Tag::makeString("minecraft:diamond_pickaxe"));
+    rawNbt.put("count", nbt::Tag::makeInt(1));
+    nbt::Tag rawComps = nbt::Tag::makeCompound();
+    rawComps.put("!minecraft:creative_slot_lock", nbt::Tag::makeCompound());
+    rawComps.put("!minecraft:additional_trade_cost", nbt::Tag::makeCompound());
+    rawComps.put("!minecraft:map_post_processing", nbt::Tag::makeCompound());
+    rawComps.put("!minecraft:max_damage", nbt::Tag::makeCompound());
+    rawNbt.put("components", std::move(rawComps));
+    const auto decodedNbt = decodeItemStackNbt(rawNbt);
+    assert(decodedNbt.has_value() && decodedNbt->components != nullptr);
+    assert(decodedNbt->components->extraComponents.empty());
+    assert(decodedNbt->components->removedComponents ==
+           std::vector<std::string>{"minecraft:max_damage"});
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -969,7 +1306,8 @@ int main(int argc, char **argv) {
   testAll103Registered();
   testAllRemaining77ComponentsRoundTrip(registry);
   testInvalidPayloadsRejected(registry);
+  testComponentRemovalPatchSemantics(registry);
 
-  std::cout << "batch4_item_wire_components_test passed (103/103 components)\n";
+  std::cout << "batch4_item_wire_components_test passed (103/103 components + !removal)\n";
   return 0;
 }

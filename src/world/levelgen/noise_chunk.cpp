@@ -28,6 +28,87 @@ std::int64_t packColumn(int x, int z) noexcept {
          ((static_cast<std::int64_t>(z) & 0xFFFFFFFFLL) << 32);
 }
 
+struct BlendAlphaState final : CustomDensityFunction {
+  explicit BlendAlphaState(std::shared_ptr<const Blender> b)
+      : blender(std::move(b)) {}
+
+  double compute(const DensityFunctionContext &ctx) override {
+    return blender->blendOffsetAndFactor(ctx.blockX, ctx.blockZ).alpha;
+  }
+
+  void fillArray(double *output, std::size_t count,
+                 DensityContextProvider &provider) override {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      std::fill_n(output, count, blender->blendOffsetAndFactor(bx, bz).alpha);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto c = provider.forIndex(static_cast<int>(i));
+      output[i] = blender->blendOffsetAndFactor(c.blockX, c.blockZ).alpha;
+    }
+  }
+
+  bool isYIndependent() const noexcept override { return true; }
+
+  std::shared_ptr<const Blender> blender;
+};
+
+struct BlendOffsetState final : CustomDensityFunction {
+  explicit BlendOffsetState(std::shared_ptr<const Blender> b)
+      : blender(std::move(b)) {}
+
+  double compute(const DensityFunctionContext &ctx) override {
+    return blender->blendOffsetAndFactor(ctx.blockX, ctx.blockZ).blendingOffset;
+  }
+
+  void fillArray(double *output, std::size_t count,
+                 DensityContextProvider &provider) override {
+    int bx = 0, bz = 0, baseY = 0, stepY = 0;
+    if (provider.sliceColumnParams(bx, bz, baseY, stepY)) {
+      std::fill_n(output, count,
+                  blender->blendOffsetAndFactor(bx, bz).blendingOffset);
+      return;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto c = provider.forIndex(static_cast<int>(i));
+      output[i] =
+          blender->blendOffsetAndFactor(c.blockX, c.blockZ).blendingOffset;
+    }
+  }
+
+  bool isYIndependent() const noexcept override { return true; }
+
+  std::shared_ptr<const Blender> blender;
+};
+
+struct BlendDensityState final : CustomDensityFunction {
+  BlendDensityState(DensityNodePtr in, std::shared_ptr<const Blender> b)
+      : input(std::move(in)), blender(std::move(b)) {}
+
+  double compute(const DensityFunctionContext &ctx) override {
+    const double val = input ? input->compute(ctx) : 0.0;
+    return blender->blendDensity(ctx, val);
+  }
+
+  void fillArray(double *output, std::size_t count,
+                 DensityContextProvider &provider) override {
+    if (input)
+      input->fillArray(output, count, provider);
+    else
+      std::fill_n(output, count, 0.0);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto c = provider.forIndex(static_cast<int>(i));
+      output[i] = blender->blendDensity(c, output[i]);
+    }
+  }
+
+  bool isYIndependent() const noexcept override { return false; }
+
+  DensityNodePtr input;
+  std::shared_ptr<const Blender> blender;
+};
+
 } // namespace
 
 struct NoiseChunk::Cache2DState final : CustomDensityFunction {
@@ -89,7 +170,8 @@ struct NoiseChunk::FlatCacheState final : CustomDensityFunction {
           const int quartZ = owner_.firstNoiseZ_ + z;
           const int blockZ = quartZ * 4;
           values[static_cast<std::size_t>(x + z * sizeXZ)] = function->compute(
-              DensityFunctionContext{blockX, 0, blockZ, nullptr});
+              DensityFunctionContext{blockX, 0, blockZ, nullptr, nullptr,
+                                     owner_.activeBlender()});
         }
       }
     }
@@ -467,7 +549,8 @@ bool NoiseChunk::SliceContextProvider::sliceColumnParams(
 std::unique_ptr<NoiseChunk>
 NoiseChunk::forChunk(const BaseChunk &chunk, RandomState &randomState,
                      const NoiseGeneratorSettings &settings,
-                     FluidPicker globalFluidPicker, DensityNodePtr beardifier) {
+                     FluidPicker globalFluidPicker, DensityNodePtr beardifier,
+                     std::shared_ptr<const Blender> blender) {
   const int newMinY = std::max(settings.minY, chunk.minY());
   const int rawTop = std::min(settings.minY + settings.height, chunk.maxY());
   const int clampedHeight = std::max(0, rawTop - newMinY);
@@ -477,12 +560,13 @@ NoiseChunk::forChunk(const BaseChunk &chunk, RandomState &randomState,
       cellCountXZ, randomState, chunk.pos().x * 16, chunk.pos().z * 16,
       newMinY, clampedHeight, settings.sizeHorizontal, settings.sizeVertical,
       settings, std::move(globalFluidPicker), std::move(beardifier), true,
-      false);
+      false, std::move(blender));
 }
 
 std::unique_ptr<NoiseChunk>
 NoiseChunk::forChunkBiomes(const BaseChunk &chunk, RandomState &randomState,
-                           const NoiseGeneratorSettings &settings) {
+                           const NoiseGeneratorSettings &settings,
+                           std::shared_ptr<const Blender> blender) {
   const int newMinY = std::max(settings.minY, chunk.minY());
   const int rawTop = std::min(settings.minY + settings.height, chunk.maxY());
   const int clampedHeight = std::max(0, rawTop - newMinY);
@@ -491,7 +575,8 @@ NoiseChunk::forChunkBiomes(const BaseChunk &chunk, RandomState &randomState,
   return std::make_unique<NoiseChunk>(
       cellCountXZ, randomState, chunk.pos().x * 16, chunk.pos().z * 16,
       newMinY, clampedHeight, settings.sizeHorizontal, settings.sizeVertical,
-      settings, FluidPicker{}, DensityNodePtr{}, false, false);
+      settings, FluidPicker{}, DensityNodePtr{}, false, false,
+      std::move(blender));
 }
 
 NoiseChunk::NoiseChunk(int cellCountXZ, RandomState &randomState,
@@ -499,13 +584,16 @@ NoiseChunk::NoiseChunk(int cellCountXZ, RandomState &randomState,
                        int sizeHorizontal, int sizeVertical,
                        const NoiseGeneratorSettings &settings,
                        FluidPicker globalFluidPicker, DensityNodePtr beardifier,
-                       bool initTerrain, bool isColumn)
+                       bool initTerrain, bool isColumn,
+                       std::shared_ptr<const Blender> blender)
     : randomState_(&randomState), cellCountXZ_(cellCountXZ),
       cellWidth_(sizeHorizontal * 4), cellHeight_(sizeVertical * 4),
       minY_(minY), height_(height), isColumn_(isColumn),
       sliceFillingContextProvider_(*this),
       beardifier_(beardifier ? std::move(beardifier)
-                             : density_functions::beardifier()) {
+                             : density_functions::beardifier()),
+      blender_((blender && !blender->isEmpty()) ? std::move(blender)
+                                                : nullptr) {
   wrapped_.reserve(isColumn ? 64 : 256);
   interpolators_.reserve(16);
   cellCaches_.reserve(4);
@@ -527,14 +615,15 @@ NoiseChunk::NoiseChunk(int cellCountXZ, RandomState &randomState,
   if (initTerrain) {
     ensureTerrainInitialized(randomState, settings,
                              std::move(globalFluidPicker),
-                             std::move(beardifier_));
+                             std::move(beardifier_), blender_);
   }
 }
 
 void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
                                           const NoiseGeneratorSettings &settings,
                                           FluidPicker globalFluidPicker,
-                                          DensityNodePtr beardifier) {
+                                          DensityNodePtr beardifier,
+                                          std::shared_ptr<const Blender> blender) {
   if (terrainInitialized_)
     return;
   terrainInitialized_ = true;
@@ -542,6 +631,12 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
     beardifier_ = std::move(beardifier);
   if (!beardifier_)
     beardifier_ = density_functions::beardifier();
+  if (blender && !blender->isEmpty() && blender_.get() != blender.get()) {
+    blender_ = std::move(blender);
+    blendAlphaNode_.reset();
+    blendOffsetNode_.reset();
+    wrapped_.clear();
+  }
 
   const NoiseRouter &router = randomState.router();
   const int firstBlockX = firstCellX_ * cellWidth_;
@@ -594,8 +689,10 @@ void NoiseChunk::ensureTerrainInitialized(RandomState &randomState,
           return ProofCond{true, {}};
         return std::nullopt;
       case DensityNodeKind::Marker:
-      case DensityNodeKind::BlendDensity:
         return self(self, node->arg1.get());
+      case DensityNodeKind::BlendDensity:
+        return activeBlender() != nullptr ? std::nullopt
+                                          : self(self, node->arg1.get());
       case DensityNodeKind::Clamp:
         if (std::isfinite(node->param1) && node->param1 <= 0.0)
           return self(self, node->arg1.get());
@@ -810,10 +907,30 @@ DensityNodePtr NoiseChunk::wrapRec(const DensityNodePtr &node) {
     case DensityNodeKind::Shift:
     case DensityNodeKind::OldBlendedNoise:
     case DensityNodeKind::EndIslands:
-    case DensityNodeKind::BlendAlpha:
-    case DensityNodeKind::BlendOffset:
     case DensityNodeKind::Custom:
       result = node;
+      break;
+    case DensityNodeKind::BlendAlpha:
+      if (activeBlender() != nullptr) {
+        if (!blendAlphaNode_) {
+          blendAlphaNode_ = density_functions::custom(
+              std::make_shared<BlendAlphaState>(blender_), 0.0, 1.0);
+        }
+        result = blendAlphaNode_;
+      } else {
+        result = node;
+      }
+      break;
+    case DensityNodeKind::BlendOffset:
+      if (activeBlender() != nullptr) {
+        if (!blendOffsetNode_) {
+          blendOffsetNode_ = density_functions::custom(
+              std::make_shared<BlendOffsetState>(blender_), -1.0e9, 1.0e9);
+        }
+        result = blendOffsetNode_;
+      } else {
+        result = node;
+      }
       break;
     case DensityNodeKind::Beardifier:
       result = beardifier_;
@@ -895,9 +1012,15 @@ DensityNodePtr NoiseChunk::wrapRec(const DensityNodePtr &node) {
     }
     case DensityNodeKind::BlendDensity: {
       DensityNodePtr c1 = rec(node->arg1);
-      result = (c1.get() == node->arg1.get())
-                   ? node
-                   : density_functions::blendDensity(std::move(c1));
+      if (activeBlender() != nullptr) {
+        result = density_functions::custom(
+            std::make_shared<BlendDensityState>(std::move(c1), blender_),
+            node->minValue, node->maxValue);
+      } else {
+        result = (c1.get() == node->arg1.get())
+                     ? node
+                     : density_functions::blendDensity(std::move(c1));
+      }
       break;
     }
     case DensityNodeKind::Marker:
@@ -928,7 +1051,9 @@ ClimateSampler NoiseChunk::cachedClimateSampler(
 int NoiseChunk::preliminarySurfaceLevel(int sampleX, int sampleZ) {
   const int quartX = sampleX >> 2;
   const int quartZ = sampleZ >> 2;
-  if (randomState_ && randomState_->isPreliminarySurfacePure()) {
+  const Blender *activeBlend = activeBlender();
+  if (activeBlend == nullptr && randomState_ &&
+      randomState_->isPreliminarySurfacePure()) {
     int cached = 0;
     if (randomState_->tryGetPreliminarySurface(quartX, quartZ, cached))
       return cached;
@@ -951,8 +1076,8 @@ int NoiseChunk::preliminarySurfaceLevel(int sampleX, int sampleZ) {
   }
   const int val = static_cast<int>(std::floor(
       preliminarySurfaceLevel_
-          ? preliminarySurfaceLevel_->compute(
-                DensityFunctionContext{quantizedX, 0, quantizedZ, nullptr})
+          ? preliminarySurfaceLevel_->compute(DensityFunctionContext{
+                quantizedX, 0, quantizedZ, nullptr, nullptr, activeBlend})
           : 0.0));
   preliminarySurfaceLevelCache_[key] = val;
   return val;
@@ -1012,7 +1137,7 @@ void NoiseChunk::fillSlice(bool slice0, int cellX) {
   const std::size_t sliceLen = static_cast<std::size_t>(cellCountY_ + 1);
   const std::size_t nInterp = interpolators_.size();
   const bool canShareCorners =
-      !isColumn_ && randomState_ &&
+      !isColumn_ && activeBlender() == nullptr && randomState_ &&
       randomState_->areInterpolatedSubtreesPure() && nInterp > 0 &&
       cellWidth_ * cellCountXZ_ == 16;
   const bool sharedX = canShareCorners && ((cellX % cellCountXZ_) == 0);
@@ -1219,7 +1344,7 @@ void NoiseChunk::prepareVeinInterpolatorsFor(int x, int y, int z) {
 
 std::optional<BlockState> NoiseChunk::computeSubstanceFast(int x, int y, int z,
                                                            double density) {
-  const DensityFunctionContext ctx{x, y, z, this};
+  const DensityFunctionContext ctx{x, y, z, this, nullptr, activeBlender()};
   if (auto state = aquifer_->computeSubstance(ctx, density); state.has_value()) {
     return state;
   }
@@ -1313,6 +1438,9 @@ int NoiseChunk::evaluateColumnHeight(int blockX, int blockZ, HeightmapType type,
                            const DensityNode &node) override {
         for (std::size_t i = 0; i < count; ++i)
           output[i] = node.compute(forIndex(static_cast<int>(i)));
+      }
+      const Blender *blender() const noexcept override {
+        return owner_.activeBlender();
       }
       bool sliceColumnParams(int &blockX, int &blockZ, int &baseY,
                              int &stepY) const noexcept override {
@@ -1476,7 +1604,8 @@ int NoiseChunk::evaluateColumnHeight(int blockX, int blockZ, HeightmapType type,
           const double z1 = worldgen_math::lerp(fy, y10Ptr[k], y11Ptr[k]);
           interpolators_[k]->value = worldgen_math::lerp(fz, z0, z1);
         }
-        const DensityFunctionContext ctx{blockX, posY, blockZ, this};
+        const DensityFunctionContext ctx{blockX, posY, blockZ, this, nullptr,
+                                         activeBlender()};
         const double density = fullNoiseDensity_->compute(ctx);
         const std::optional<BlockState> optState =
             aquifer_->computeSubstance(ctx, density);
@@ -1543,7 +1672,8 @@ int NoiseChunk::evaluateColumnHeight(int blockX, int blockZ, HeightmapType type,
         const double z1 = worldgen_math::lerp(fy, y10Ptr[k], y11Ptr[k]);
         interpolators_[k]->value = worldgen_math::lerp(fz, z0, z1);
       }
-      const DensityFunctionContext ctx{blockX, posY, blockZ, this};
+      const DensityFunctionContext ctx{blockX, posY, blockZ, this, nullptr,
+                                       activeBlender()};
       const double density = fullNoiseDensity_->compute(ctx);
       const std::optional<BlockState> optState =
           aquifer_->computeSubstance(ctx, density);

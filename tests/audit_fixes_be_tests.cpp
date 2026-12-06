@@ -2,6 +2,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
@@ -9,7 +10,9 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
 
 #include <cassert>
@@ -18,8 +21,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace tuff;
@@ -560,6 +566,201 @@ void testP2BeaconTagReloadAndSkeletonCleanup() {
   std::filesystem::remove_all(tempBase);
 }
 
+// ===========================================================================
+// P1-5 (Part B): Sleeping Hopper observer maps shrink to empty on remove/unload
+// ===========================================================================
+void testAuditP15SleepingHopperObserverCleanup() {
+  // 1) Breaking a sleeping hopper clears both block-pos and item-section watchers.
+  {
+    World w;
+    loadFlatArea(w);
+    const Pos hopPos{6, 64, 6};
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    tickN(w, 4);
+    const auto &tickers = w.blockEntityTickers();
+    assert(!tickers.hopperBlockWatchersByPos_.empty());
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+
+    w.removeBlock(hopPos, false);
+    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(tickers.hopperItemWatchersBySection_.empty());
+  }
+
+  // 2) Two sleeping hoppers sharing destination/section: removing one keeps the
+  //    other registered (in both world maps and chest->watchers); removing both
+  //    shrinks all observer maps & container watchers to empty.
+  {
+    World w;
+    loadFlatArea(w);
+    const Pos dstPos{8, 64, 8};
+    const Pos hopA{7, 64, 8};
+    const Pos hopB{9, 64, 8};
+    w.setBlock(dstPos, Blocks::CHEST.defaultState().with("facing", "north"), 3);
+    w.setBlock(hopA, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+    w.setBlock(hopB, Blocks::HOPPER.defaultState().with("facing", "west"), 3);
+    auto chest = chestEntityAt(w, dstPos);
+    auto hopperBEntity = hopperEntityAt(w, hopB);
+    assert(chest != nullptr && hopperBEntity != nullptr);
+    tickN(w, 4);
+    const auto &tickers = w.blockEntityTickers();
+    assert(!tickers.hopperBlockWatchersByPos_.empty());
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+    assert(chest->watchers.size() == 2);
+    assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 2);
+
+    w.removeBlock(hopA, false);
+    assert(chest->watchers.size() == 1);
+    assert(chest->watchers[0].lock().get() == hopperBEntity.get());
+    assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 1);
+    assert(tickers.hopperBlockWatchersByPos_.at(dstPos)[0].lock().get() ==
+           hopperBEntity.get());
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+
+    w.removeBlock(hopB, false);
+    assert(chest->watchers.empty());
+    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(tickers.hopperItemWatchersBySection_.empty());
+  }
+
+  // 2b) Leaving SleepIndefinite via registerContainerTicker (block state change)
+  //     and sleepOnlyCurrentTick cleans both container watchers and world maps.
+  {
+    World w;
+    loadFlatArea(w);
+    const Pos dstPos{12, 64, 8};
+    const Pos hopPos{11, 64, 8};
+    w.setBlock(dstPos, Blocks::CHEST.defaultState().with("facing", "north"), 3);
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+    auto chest = chestEntityAt(w, dstPos);
+    auto hopper = hopperEntityAt(w, hopPos);
+    assert(chest != nullptr && hopper != nullptr);
+    tickN(w, 4);
+    const auto &tickers = w.blockEntityTickers();
+    assert(chest->watchers.size() == 1);
+    assert(!tickers.hopperBlockWatchersByPos_.empty());
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+
+    // Transition out of SleepIndefinite via registerContainerTicker (block_updates.cpp:454).
+    w.registerContainerTicker(hopPos, hopper);
+    assert(chest->watchers.empty());
+    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(tickers.hopperItemWatchersBySection_.empty());
+
+    // Put back to sleep, then leave via sleepOnlyCurrentTick.
+    tickN(w, 4);
+    assert(chest->watchers.size() == 1);
+    assert(!tickers.hopperBlockWatchersByPos_.empty());
+    hopper->sleepOnlyCurrentTick(w);
+    assert(chest->watchers.empty());
+    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(tickers.hopperItemWatchersBySection_.empty());
+  }
+
+  // 3) Managed chunk eviction clears sleeping hopper observers without waking.
+  {
+    class LocalMemStore final : public RawChunkStore {
+    public:
+      StoreReadResult readChunk(const ChunkTicketPos &position) override {
+        std::lock_guard lock(mutex_);
+        auto it = chunks_.find(position);
+        if (it == chunks_.end())
+          return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+        return {StoreReadStatus::Found, it->second, {}, std::nullopt};
+      }
+      StoreWriteResult writeChunk(const ChunkTicketPos &position,
+                                  std::span<const std::uint8_t> bytes,
+                                  int) override {
+        std::lock_guard lock(mutex_);
+        chunks_[position].assign(bytes.begin(), bytes.end());
+        return {true, false, {}};
+      }
+      void setPayload(const ChunkTicketPos &position,
+                      std::vector<std::uint8_t> bytes) {
+        std::lock_guard lock(mutex_);
+        chunks_[position] = std::move(bytes);
+      }
+
+    private:
+      mutable std::mutex mutex_;
+      std::map<ChunkTicketPos, std::vector<std::uint8_t>> chunks_;
+    };
+
+    class LocalEntityStore final : public RawEntityStore {
+    public:
+      StoreReadResult readEntities(const ChunkTicketPos &) override {
+        return {StoreReadStatus::Missing, {}, "missing", std::nullopt};
+      }
+      StoreWriteResult writeEntities(const ChunkTicketPos &,
+                                     std::span<const std::uint8_t>,
+                                     int) override {
+        return {true, false, {}};
+      }
+    };
+
+    auto store = std::make_shared<LocalMemStore>();
+    auto entityStore = std::make_shared<LocalEntityStore>();
+    for (int cx = -2; cx <= 2; ++cx) {
+      for (int cz = -2; cz <= 2; ++cz) {
+        nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
+        root.value.put("DataVersion", nbt::Tag::makeInt(4786));
+        root.value.put("xPos", nbt::Tag::makeInt(cx));
+        root.value.put("zPos", nbt::Tag::makeInt(cz));
+        root.value.put("yPos", nbt::Tag::makeInt(-4));
+        root.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+        root.value.put("isLightOn", nbt::Tag::makeByte(1));
+        root.value.put("sections", nbt::Tag::makeList(10, {}));
+        store->setPayload({cx, cz}, terrain::encodeChunkNbt(root));
+      }
+    }
+
+    World w(-64, 320);
+    WorldChunkManager manager(w, store, 2, 4, {}, entityStore);
+    manager.setForced({0, 0}, true);
+    const auto waitLoaded = [&] {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (std::chrono::steady_clock::now() < deadline) {
+        manager.pump();
+        if (w.isChunkLoaded(0, 0) &&
+            manager.tickReadiness({0, 0}).blockTicking)
+          return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return false;
+    };
+    assert(waitLoaded());
+
+    assert(manager.setBlock({4, 64, 4},
+                            Blocks::HOPPER.defaultState().with("facing", "down")));
+    assert(manager.setBlock(
+        {8, 64, 8},
+        Blocks::HOPPER.defaultState().with("facing", "north").with("enabled",
+                                                                   "false")));
+    tickN(w, 4);
+    const auto &tickers = w.blockEntityTickers();
+    assert(!tickers.hopperBlockWatchersByPos_.empty());
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+
+    manager.setForced({0, 0}, false);
+    const auto waitEvicted = [&] {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (std::chrono::steady_clock::now() < deadline) {
+        manager.pump();
+        manager.serverTick(true, true);
+        if (!w.isChunkLoaded(0, 0))
+          return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return false;
+    };
+    assert(waitEvicted());
+    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(tickers.hopperItemWatchersBySection_.empty());
+    assert(manager.close().complete);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +768,7 @@ int main() {
   testAudit8ContainerComponents();
   testAudit15SpawnerAndBeehive();
   testP2BeaconTagReloadAndSkeletonCleanup();
+  testAuditP15SleepingHopperObserverCleanup();
   std::cout << "audit_fixes_be_tests passed\n";
   return 0;
 }
