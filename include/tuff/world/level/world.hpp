@@ -14,6 +14,7 @@
 #include "tuff/world/level/world_game_rules.hpp"
 #include <functional>
 #include <map>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -236,6 +237,11 @@ public:
 
   bool lightingEnabled() const { return lightService_ != nullptr; }
   LightService *lightService() const { return lightService_.get(); }
+  // 线程安全获取当前光照服务共享所有权，供后台世界生成线程在 `disableLighting()` / 析构并发窗口内安全调用。
+  std::shared_ptr<LightService> lightServiceShared() const {
+    std::lock_guard<std::mutex> lock(lightServiceMutex_);
+    return lightService_;
+  }
   void setCleanupManager(std::shared_ptr<PeriodicCleanupManager> manager,
                          bool autoAdvance = true);
   // 分批压缩近期被写入过的方块区段（回收失效调色盘槽位并降位宽/折叠单值区段），返回本次检查并压缩的区段数。
@@ -1178,7 +1184,8 @@ private:
   // 对应 `ServerLevel.fluidTicks`：拥有独立 65536 每刻上限的第二个 `LevelTicks` 队列，
   // 在方块计划刻之后、区块随机刻之前收集并执行。
   std::unique_ptr<FluidTickQueue> fluidTickQueue_;
-  std::unique_ptr<LightService> lightService_;
+  mutable std::mutex lightServiceMutex_;
+  std::shared_ptr<LightService> lightService_;
   struct CleanupRegistryHandle;
   std::unique_ptr<CleanupRegistryHandle> cleanup_;
   void registerTickCleanupTasks();

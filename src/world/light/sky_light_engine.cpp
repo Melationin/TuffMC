@@ -571,6 +571,120 @@ void SkyLightPropagator::syncStorageEligibility(
   storageReady = true;
 }
 
+std::vector<std::uint64_t> SkyLightPropagator::expandNeighborEligibility(
+    const FlatSet<std::uint64_t, UInt64Hash> &loadedChunks,
+    const FlatSet<std::uint64_t, UInt64Hash> &alreadyScoped) {
+  std::vector<std::uint64_t> expanded;
+  if (loadedChunks.empty())
+    return expanded;
+  const int lightCount = owner.blockSectionCount + 2;
+  const bool useMask = lightCount <= 64;
+  const std::uint64_t allLightMask =
+      lightCount >= 64 ? ~std::uint64_t{0}
+                       : ((std::uint64_t{1} << lightCount) - 1);
+  const int minLightY = owner.minBlockSectionY - 1;
+  FlatSet<std::uint64_t, UInt64Hash> expandedSet;
+
+  for (std::uint64_t dKey : loadedChunks) {
+    if (removed.contains(dKey))
+      continue;
+    const int dX = static_cast<int>(static_cast<std::int32_t>(dKey >> 32));
+    const int dZ = static_cast<int>(static_cast<std::uint32_t>(dKey));
+    if (useMask) {
+      const std::uint64_t dMask = chunkBlockNonEmptyMask(dKey);
+      if (dMask == 0)
+        continue;
+      const std::uint64_t addedEligible =
+          ((dMask << 1) | dMask | (dMask >> 1)) & allLightMask;
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -1; dz <= 1; ++dz) {
+          if (dx == 0 && dz == 0)
+            continue;
+          const std::uint64_t nKey = chunkKey(dX + dx, dZ + dz);
+          if (removed.contains(nKey) || alreadyScoped.contains(nKey))
+            continue;
+          const LightChunkSnapshot *nSnap = stateFor(nKey);
+          if (!nSnap)
+            continue;
+          std::uint64_t existingMask = 0;
+          if (const WorkingLayers *existingWl = findWorkingLayers(nKey);
+              existingWl && existingWl->hasEligibleMask) {
+            existingMask = existingWl->eligibleMask;
+          } else {
+            for (int idx = 0; idx < lightCount; ++idx) {
+              const int y = minLightY + idx;
+              if (workingLayer(nKey, y) != nullptr) {
+                existingMask |= (std::uint64_t{1} << idx);
+                continue;
+              }
+              const auto *sec = nSnap->section(y);
+              if (sec &&
+                  !sec->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                       .isMissing()) {
+                existingMask |= (std::uint64_t{1} << idx);
+              }
+            }
+          }
+          const std::uint64_t newlyEligible = addedEligible & ~existingMask;
+          if (newlyEligible == 0)
+            continue;
+          WorkingLayers &wl = workingLayers(nKey);
+          wl.eligibleMask = existingMask | newlyEligible;
+          wl.hasEligibleMask = true;
+          std::uint64_t bits = newlyEligible;
+          while (bits != 0) {
+            const int idx = std::countr_zero(bits);
+            bits &= bits - 1;
+            allocateSection(nKey, minLightY + idx);
+          }
+          if (expandedSet.insert(nKey).second)
+            expanded.push_back(nKey);
+        }
+      }
+      continue;
+    }
+
+    // Fallback for > 62 block sections.
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        if (dx == 0 && dz == 0)
+          continue;
+        const int nX = dX + dx;
+        const int nZ = dZ + dz;
+        const std::uint64_t nKey = chunkKey(nX, nZ);
+        if (removed.contains(nKey) || alreadyScoped.contains(nKey))
+          continue;
+        const LightChunkSnapshot *nSnap = stateFor(nKey);
+        if (!nSnap)
+          continue;
+        bool addedAny = false;
+        for (int y = minLightY; y < minLightY + lightCount; ++y) {
+          if (!blockSectionNonEmpty(dX, y - 1, dZ) &&
+              !blockSectionNonEmpty(dX, y, dZ) &&
+              !blockSectionNonEmpty(dX, y + 1, dZ))
+            continue;
+          const auto *sec = nSnap->section(y);
+          if (sec &&
+              sec->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                  .isMissing() &&
+              workingLayer(nKey, y) == nullptr) {
+            storedEligible.insert({nX, y, nZ});
+            allocateSection(nKey, y);
+            addedAny = true;
+          }
+        }
+        if (addedAny && expandedSet.insert(nKey).second)
+          expanded.push_back(nKey);
+      }
+    }
+  }
+  if (!expanded.empty()) {
+    eligibleValid = false;
+    storageReady = true;
+  }
+  return expanded;
+}
+
 int SkyLightPropagator::columnSource(std::uint64_t key, int localX,
                                      int localZ) {
   WorkingChunk *chunk = workingChunk(key);

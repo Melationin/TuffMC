@@ -3199,6 +3199,235 @@ void mpscEnqueueLightCallbackAndFuture() {
   (void)futClose.get();
 }
 
+void skyLightLateNeighborExpandsRoofedStorageOrderParity() {
+  // P1-6 regression: roofed chunk C (roof at y=64, empty sections 0..2) + late-arriving
+  // neighbor D with a block in section 1 (y=20) and an open sky column on its border.
+  // Loading C then D must match D then C identically (lateral sky light enters C at y=20).
+  auto buildC = []() {
+    auto c = makeFixtureChunk(0, 0, 0, 6);
+    const BlockState stone = Blocks::STONE.defaultState();
+    for (int z = 0; z < 16; ++z)
+      for (int x = 0; x < 16; ++x)
+        setCell(*c, 4, {x, 0, z}, stone);
+    return c;
+  };
+  auto buildD = []() {
+    auto d = makeFixtureChunk(1, 0, 0, 6);
+    setCell(*d, 1, {4, 4, 8}, Blocks::STONE.defaultState());
+    return d;
+  };
+
+  LightWorkerOptions opts;
+  opts.batchWindowMs = 0;
+  opts.hasSkyLight = true;
+
+  // Order 1: D first, then C.
+  auto d1 = buildD();
+  auto c1 = buildC();
+  LightService svc1(0, 6, opts);
+  require(svc1.submitChunk(inputFor(d1)) != 0, "order1 submit D");
+  require(svc1.waitIdleForTesting(), "order1 D idle");
+  require(svc1.submitChunk(inputFor(c1)) != 0, "order1 submit C");
+  require(svc1.waitIdleForTesting(), "order1 C idle");
+  svc1.drainPublished();
+  auto sky1 = svc1.latestLayerChunk(LightLayer::Sky, 0, 0);
+  require(sky1 != nullptr, "order1 C sky snapshot exists");
+
+  // Order 2: C first (roofed, sections 0..2 initially Missing), then D arrives later.
+  auto c2 = buildC();
+  auto d2 = buildD();
+  LightService svc2(0, 6, opts);
+  require(svc2.submitChunk(inputFor(c2)) != 0, "order2 submit C");
+  require(svc2.waitIdleForTesting(), "order2 C idle");
+  require(svc2.submitChunk(inputFor(d2)) != 0, "order2 submit D");
+  require(svc2.waitIdleForTesting(), "order2 D idle");
+  svc2.drainPublished();
+  auto sky2 = svc2.latestLayerChunk(LightLayer::Sky, 0, 0);
+  require(sky2 != nullptr, "order2 C sky snapshot exists");
+
+  const int borderSky1 = skyLightAt(sky1, 15, 20, 8);
+  const int borderSky2 = skyLightAt(sky2, 15, 20, 8);
+  require(borderSky1 == 14,
+          "order1 lateral sky light enters roofed C at y=20 (expected 14, got " +
+              std::to_string(borderSky1) + ")");
+  require(borderSky2 == 14,
+          "order2 late neighbor D expands C sky storage at y=20 (expected 14, got " +
+              std::to_string(borderSky2) + ")");
+  for (int y = 0; y < 96; y += 3) {
+    for (int z = 0; z < 16; z += 4) {
+      for (int x = 0; x < 16; x += 4) {
+        require(skyLightAt(sky1, x, y, z) == skyLightAt(sky2, x, y, z),
+                "order1 and order2 sky light parity at (" + std::to_string(x) +
+                    "," + std::to_string(y) + "," + std::to_string(z) + ")");
+      }
+    }
+  }
+}
+
+void mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety() {
+  // 1) unloadChunkIfEpoch never unloads a newer lifecycle epoch at the same coordinate (P0-1/P1-1).
+  {
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    LightService svc(0, 2, opts);
+    auto f1 = makeFixtureChunk(0, 0, 0, 2);
+    std::uint64_t e1 = 0;
+    require(svc.enqueueChunkLight(inputFor(f1), {}, &e1) != 0 && e1 != 0,
+            "epoch1 enqueued");
+    require(svc.waitIdleForTesting(), "epoch1 settled");
+    require(svc.unloadChunkIfEpoch(0, 0, e1), "matching epoch1 unloads");
+    auto f2 = makeFixtureChunk(0, 0, 0, 2);
+    std::uint64_t e2 = 0;
+    require(svc.enqueueChunkLight(inputFor(f2), {}, &e2) != 0 && e2 > e1,
+            "epoch2 enqueued with strictly higher epoch");
+    require(svc.waitIdleForTesting(), "epoch2 settled");
+    require(!svc.unloadChunkIfEpoch(0, 0, e1),
+            "stale epoch1 conditional unload must not touch epoch2");
+    require(svc.chunkEpoch(0, 0) == e2, "epoch2 remains active after stale unload");
+    require(svc.unloadChunkIfEpoch(0, 0, e2), "matching epoch2 unloads");
+  }
+
+  // 2) Incomplete chunk (future_light_probe) reports complete == false in LightCompletionResult (P1-4).
+  {
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    LightService svc(0, 1, opts);
+    auto f = makeFixtureChunk(0, 0, 0, 1);
+    setCell(*f, 0, {4, 5, 6},
+            BlockState("minecraft:future_light_probe", {{"future", "value"}}));
+    auto res = svc.lightChunkAsync(inputFor(f)).get();
+    require(res.ok && !res.complete && res.block && !res.block->blockLightComplete,
+            "future_light_probe resolves ok=true but complete=false");
+  }
+
+  // 3) Per-chunk chunkStatus stays non-pending for settled chunk while an unrelated chunk is busy (P1-7).
+  {
+    std::mutex gateMtx;
+    std::condition_variable gateCv;
+    std::atomic<bool> blockNextBatch{false};
+    bool enteredBarrier = false;
+    bool releaseBarrier = false;
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    opts.beforeLayerForTesting = [&](LightLayer layer) {
+      if (layer == LightLayer::Block &&
+          blockNextBatch.load(std::memory_order_acquire)) {
+        std::unique_lock lk(gateMtx);
+        enteredBarrier = true;
+        gateCv.notify_all();
+        gateCv.wait(lk, [&] { return releaseBarrier; });
+      }
+    };
+    LightService svc(0, 2, opts);
+    auto c0 = makeFixtureChunk(0, 0, 0, 2);
+    require(svc.submitChunk(inputFor(c0)) != 0, "submit settled (0,0)");
+    require(svc.waitIdleForTesting(), "(0,0) settles");
+    svc.drainPublished();
+    auto st0 = svc.chunkStatus(0, 0);
+    require(st0.loaded && !st0.pending && st0.complete, "(0,0) initially complete");
+
+    blockNextBatch.store(true, std::memory_order_release);
+    auto farChunk = makeFixtureChunk(50, 0, 0, 2);
+    require(svc.submitChunk(inputFor(farChunk)) != 0, "submit unrelated (50,0)");
+    {
+      std::unique_lock lk(gateMtx);
+      require(gateCv.wait_for(lk, std::chrono::seconds(5),
+                              [&] { return enteredBarrier; }),
+              "worker entered busy batch for unrelated (50,0)");
+    }
+    const auto stDuringBusy = svc.chunkStatus(0, 0);
+    require(stDuringBusy.loaded && !stDuringBusy.pending && stDuringBusy.complete,
+            "unrelated busy batch at (50,0) must not mark settled (0,0) pending");
+    {
+      std::lock_guard lk(gateMtx);
+      releaseBarrier = true;
+      blockNextBatch.store(false, std::memory_order_release);
+    }
+    gateCv.notify_all();
+    require(svc.waitIdleForTesting(), "unrelated (50,0) finishes");
+  }
+
+  // 4) publishCallback re-entering drainPublished() must not self-deadlock (P1-9).
+  {
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    LightService svc(0, 1, opts);
+    int reentryCount = 0;
+    svc.setPublishCallback([&](std::shared_ptr<const LightChunkSnapshot>) {
+      ++reentryCount;
+      svc.drainPublished();
+    });
+    auto c = makeFixtureChunk(0, 0, 0, 1);
+    require(svc.submitChunk(inputFor(c)) != 0, "submit for callback reentry");
+    require(svc.waitIdleForTesting(), "callback reentry fixture settles");
+    svc.drainPublished();
+    require(reentryCount >= 1, "publishCallback safely re-entered drainPublished()");
+  }
+
+  // 5) Calling close() from inside a completion callback on the light worker thread must not self-join/terminate (P1-9).
+  {
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    auto svc = std::make_unique<LightService>(0, 1, opts);
+    auto c = makeFixtureChunk(0, 0, 0, 1);
+    std::promise<bool> done;
+    auto fut = done.get_future();
+    require(svc->enqueueChunkLight(
+                inputFor(c),
+                [&](LightService::LightCompletionResult res) {
+                  svc->close();
+                  done.set_value(res.ok);
+                }) != 0,
+            "enqueue callback that calls close()");
+    require(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+                fut.get(),
+            "close() from worker completion callback completed without std::terminate");
+    // Give detached worker loop a moment to exit before destroying svc.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    svc.reset();
+  }
+
+  // 6) Concurrent SPSC reportBlockCell + MPSC submitChunk linearization stress (P1-3).
+  {
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    LightService svc(0, 2, opts);
+    auto c0 = makeFixtureChunk(0, 0, 0, 2);
+    require(svc.submitChunk(inputFor(c0)) != 0, "initial (0,0) loaded");
+    require(svc.waitIdleForTesting(), "initial (0,0) settled");
+
+    std::atomic<bool> stopMpsc{false};
+    std::thread mpscProducer([&]() {
+      int n = 1;
+      while (!stopMpsc.load(std::memory_order_acquire) && n <= 40) {
+        auto other = makeFixtureChunk(n, 0, 0, 2);
+        (void)svc.submitChunk(inputFor(other));
+        ++n;
+      }
+    });
+    const BlockState lamp =
+        Blocks::REDSTONE_LAMP.defaultState().with("lit", "true");
+    const BlockState air = Blocks::AIR.defaultState();
+    for (int i = 0; i < 60; ++i) {
+      const BlockState state = (i % 2 == 0) ? lamp : air;
+      setCell(*c0, 0, {4, 4, 4}, state);
+      require(svc.reportBlockCell({4, 4, 4, state.id()}) != 0,
+              "concurrent reportBlockCell accepted");
+    }
+    setCell(*c0, 0, {4, 4, 4}, lamp);
+    require(svc.reportBlockCell({4, 4, 4, lamp.id()}) != 0,
+            "final lamp edit accepted");
+    stopMpsc.store(true, std::memory_order_release);
+    mpscProducer.join();
+    require(svc.flushAndWait(std::chrono::seconds(5)),
+            "concurrent SPSC+MPSC flushed");
+    svc.drainPublished();
+    auto snap = svc.latestLayerChunk(LightLayer::Block, 0, 0);
+    require(snap && blockLightAt(snap, 4, 4, 4) == 15,
+            "final SPSC lamp edit preserved after concurrent MPSC submissions");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3246,6 +3475,8 @@ int main(int argc, char **argv) {
     runTest(explicitReusedEpochRejectsStalePreviousLifecycleSnapshots);
     runTest(sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet);
     runTest(mpscEnqueueLightCallbackAndFuture);
+    runTest(skyLightLateNeighborExpandsRoofedStorageOrderParity);
+    runTest(mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

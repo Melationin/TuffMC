@@ -194,7 +194,9 @@ private:
   void executeHolder(const std::shared_ptr<ChunkHolder> &holder,
                      std::uint32_t expectedGenId);
   void onLightStageDone(const std::shared_ptr<ChunkHolder> &holder,
-                        std::uint32_t lightGenId, bool ok,
+                        const ProtoChunk *expectedProto,
+                        std::uint32_t lightGenId, std::uint64_t serviceId,
+                        std::uint64_t lifecycleEpoch, bool ok, bool complete,
                         std::shared_ptr<const LightChunkSnapshot> blockSnap,
                         std::shared_ptr<const LightChunkSnapshot> skySnap);
   void runSingleStage(ChunkHolder &holder, ChunkStatusId nextStage,
@@ -209,6 +211,9 @@ private:
   void workerLoop();
   void startWorkers();
 
+  std::vector<ChunkHolder::GenTaskState::WaiterRef>
+  recordStageFailureLocked(ChunkHolder &holder, ChunkHolder::GenTaskState &gen,
+                           std::string_view detail);
   std::vector<ChunkHolder::GenTaskState::WaiterRef>
   recordStageFailure(ChunkHolder &holder, std::string detail);
   void recordTargetLatencyUs(std::uint64_t latencyUs) noexcept;

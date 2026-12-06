@@ -112,9 +112,12 @@ public:
   // 返回用于直读模式 `World` 区块段转换的不可变 `stateId -> opticalClass` 查找表；在服务启动工作线程前即已构建完毕。
   std::shared_ptr<const LightOpticalTable> opticalTable() const;
   bool skyLightEnabled() const noexcept;
+  // 本服务实例的全局唯一单调标识（用于跨重启/多实例的区块光照身份校验）。
+  std::uint64_t instanceId() const noexcept;
   // 生成期/异步光照完成载荷：由光照工作线程在 `POST_UPDATE` 完成后传给回调或 `std::future`。
   struct LightCompletionResult {
     bool ok = false;
+    bool complete = false;
     std::uint64_t lifecycleEpoch = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<const LightChunkSnapshot> block;
@@ -127,19 +130,35 @@ public:
   std::uint64_t submitChunk(LightChunkInput input);
   // 提交区块光照任务并注册完成回调（等价 26.1 `ThreadedLevelLightEngine.lightChunk`）：
   // 线程安全 MPSC 入队，不阻塞调用线程；当该次提交在光照线程完成传播（或因卸载/关闭中止）时调用 `onComplete`。
+  // 若 `outEpoch != nullptr` 且提交被接受，则在返回前写入本次分配/复用的 `lifecycleEpoch`。
   std::uint64_t enqueueChunkLight(LightChunkInput input,
-                                  LightCompletionCallback onComplete);
+                                  LightCompletionCallback onComplete,
+                                  std::uint64_t *outEpoch = nullptr);
   // 基于 `enqueueChunkLight` 的 `std::future` 包装，便于同步调用方与测试等待单区块算光完成。
   std::future<LightCompletionResult> lightChunkAsync(LightChunkInput input);
   // 返回当前已加载区块的 `lifecycleEpoch`（未加载时返回 0，线程安全）。
   std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
   // 返回当前已加载区块最近一次提交的请求序号（未加载时返回 0，线程安全）。
   std::uint64_t chunkSubmittedGeneration(int chunkX, int chunkZ) const;
-  // 热路径上的无锁方块单元变更投递入口，记录内仅含坐标与原始状态 ID，工作线程负责一切光学解析；环形缓冲区满时会自动扩容并合并到待处理工作中而不会静默丢弃。返回分配的单调请求序号（被拒绝时返回 0）。
+  // 热路径上的方块单元变更投递入口，记录内仅含坐标与原始状态 ID，工作线程负责一切光学解析；环形缓冲区满时会自动扩容并合并到待处理工作中而不会静默丢弃。返回分配的单调请求序号（被拒绝时返回 0）。
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
   // 通知工作线程卸载指定区块并推进其生命周期代次，丢弃该区块遗留的过期光照状态。
   bool unloadChunk(int chunkX, int chunkZ);
+  // 仅当坐标当前仍处于指定 `expectedEpoch`（且当 `expectedMaxGeneration != 0` 时未出现更新提交）时才执行卸载，
+  // 避免旧逐出或迟到的取消误卸新加载/重投的同坐标区块。
+  bool unloadChunkIfEpoch(int chunkX, int chunkZ, std::uint64_t expectedEpoch,
+                          std::uint64_t expectedMaxGeneration = 0);
+
+  // 供后台逐出落盘路径按精确 epoch 读取最新已收敛快照（线程安全，不要求主线程先调用 `drainPublished()`）。
+  struct EvictionLightSnapshot {
+    bool settled = false;
+    bool complete = false;
+    std::shared_ptr<const LightChunkSnapshot> block;
+    std::shared_ptr<const LightChunkSnapshot> sky;
+  };
+  EvictionLightSnapshot evictionSnapshotForEpoch(
+      int chunkX, int chunkZ, std::uint64_t expectedEpoch) const;
 
   // 主线程结果排空与发布交接。排空时仅复制区块快照头部并触发回调，层描述符与 2048 字节原子页仍与工作线程共享；因此混合区块段中的半字节可能在发布后继续原地更新，并发读取方可能观察到新旧半字节的混合状态（但单字节内无撕裂风险）。
   void drainPublished();

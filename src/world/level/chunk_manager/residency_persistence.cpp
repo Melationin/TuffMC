@@ -234,11 +234,17 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     chunk.setStructureStartsRaw(worldgen::cloneChunkStructureDataRaw(
         loaded.generatedProto->structureStartsRaw()));
     chunk.setLightCorrect(proto.isLightCorrect());
+    const LightService *liveLight = world_.lightService();
     const bool alreadyInLiveLight =
-        proto.isLightCorrect() && proto.litByCurrentLightService() &&
-        world_.lightService() != nullptr &&
-        world_.lightService()->chunkEpoch(position.x, position.z) != 0;
-    chunk.setLitByCurrentLightService(alreadyInLiveLight);
+        proto.isLightCorrect() && liveLight != nullptr &&
+        proto.litLightServiceId() == liveLight->instanceId() &&
+        proto.litLightEpoch() != 0 &&
+        liveLight->chunkEpoch(position.x, position.z) == proto.litLightEpoch();
+    if (alreadyInLiveLight)
+      chunk.setLitLightIdentity(proto.litLightServiceId(),
+                                proto.litLightEpoch());
+    else
+      chunk.clearLitLightIdentity();
     if (loaded.isLightOn && !alreadyInLiveLight &&
         !chunk.persistedLight.has_value()) {
       PersistedChunkLight persisted;
@@ -602,7 +608,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     treePassengers.clear();
   }
 
-  if (loaded.isLightOn && !chunk.litByCurrentLightService() &&
+  if (loaded.isLightOn && !chunk.hasLitLightIdentity() &&
       !chunk.persistedLight.has_value()) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;
@@ -935,8 +941,11 @@ void WorldChunkManager::processLightSaveCompletions() {
         blockSnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
         (!skyEnabled ||
          (skySnap && skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch));
-    if (!ready)
+    if (!ready) {
+      // 保留尚未就绪的候选，避免一次性发布通知被无关批次或瞬时 pending 吞掉后永久漏存。
+      pendingLightSave_.insert(position);
       continue;
+    }
 
     const std::uint64_t blockRev = blockSnap->revision;
     const std::uint64_t skyRev = skySnap ? skySnap->revision : 0;
@@ -1238,6 +1247,7 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
 
     if (LightService *light = world_.lightService()) {
       world_.flushPendingLightCells();
+      world_.drainLightPublications();
       const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
       const std::uint64_t requiredGen =
           worldChunk ? worldChunk->requiredLightGeneration : 0;
@@ -1304,8 +1314,11 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         }
         return out;
       };
+      const bool lightPendingOrIncomplete =
+          lstatus.loaded &&
+          (lstatus.pending || lstatus.needsUpdate || !lstatus.complete);
       const bool lightInvalidated =
-          !chunk.initialLightComplete ||
+          !chunk.initialLightComplete || lightPendingOrIncomplete ||
           (chunk.initialLightBaselineRecorded && requiredGen > 0 &&
            satisfiedGen < requiredGen);
       if (lightReady) {
@@ -1316,55 +1329,14 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         chunk.initialLightBaselineRecorded = true;
         chunk.needsLightSave = false;
         pendingLightSave_.erase(position);
-      } else if (lightInvalidated) {
+      } else if (lightInvalidated || chunk.directEncode) {
+        // 未通过完整收敛校验时绝不以 isLightOn=1 落盘旧快照，写入 isLightOn=0 并保持待补存队列。
         terrain::ChunkLightPatch lightPatch;
         lightPatch.isLightOn = false;
         chunk.initialLightComplete = false;
         chunk.needsLightSave = true;
         pendingLightSave_.insert(position);
         payload.light = std::move(lightPatch);
-      } else if (chunk.directEncode && worldChunk) {
-        if (blockSnap &&
-            blockSnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch &&
-            (!skyEnabled ||
-             (skySnap &&
-              skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch))) {
-          payload.light = buildLightPatchFromSnapshots();
-        } else if (worldChunk->persistedLight.has_value() &&
-                   worldChunk->persistedLight->isLightOn) {
-          terrain::ChunkLightPatch lightPatch;
-          lightPatch.isLightOn = true;
-          lightPatch.sections.reserve(
-              worldChunk->persistedLight->sections.size());
-          auto copyCompactLayer =
-              [](const CompactLightLayer &layer, LightLayer kind,
-                 std::optional<std::array<std::uint8_t, 2048>> &out) {
-                if (!layer)
-                  return;
-                if (layer.isUniform()) {
-                  if (layer.uniformValue() != 0 || kind == LightLayer::Sky) {
-                    const std::uint8_t byte = static_cast<std::uint8_t>(
-                        layer.uniformValue() | (layer.uniformValue() << 4));
-                    out.emplace().fill(byte);
-                  }
-                } else if (const auto *ptr = layer.packedPtr()) {
-                  out.emplace(*ptr);
-                }
-              };
-          for (const PersistedLightSection &sec :
-               worldChunk->persistedLight->sections) {
-            terrain::SectionLightPatch secPatch;
-            secPatch.y = sec.sectionY;
-            copyCompactLayer(sec.blockLight, LightLayer::Block,
-                             secPatch.blockLight);
-            copyCompactLayer(sec.skyLight, LightLayer::Sky, secPatch.skyLight);
-            if (secPatch.blockLight || secPatch.skyLight)
-              lightPatch.sections.push_back(std::move(secPatch));
-          }
-          payload.light = std::move(lightPatch);
-        }
-        chunk.needsLightSave = true;
-        pendingLightSave_.insert(position);
       }
     } else if (chunk.directEncode && worldChunk &&
                worldChunk->persistedLight.has_value() &&

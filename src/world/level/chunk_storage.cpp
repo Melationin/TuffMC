@@ -463,11 +463,13 @@ World::advancements() const {
   return advancements_;
 }
 World::~World() {
+  // 必须先停止世界生成线程池，再关闭并销毁光照服务，最后释放 ChunkMap；
+  // 避免生成线程在析构窗口向已销毁的 LightService 提交，或 LightService 读已销毁的 ChunkMap。
+  if (chunkMap_)
+    chunkMap_->disableWorldGen();
   disableLighting();
   if (cleanup_)
     cleanup_->unregisterAll();
-  if (chunkMap_)
-    chunkMap_->disableWorldGen();
   chunkMap_.reset();
   entityManager_.reset();
 }
@@ -577,11 +579,11 @@ World::World(World &&other) noexcept
 World &World::operator=(World &&other) noexcept {
   if (this == &other)
     return *this;
+  if (chunkMap_)
+    chunkMap_->disableWorldGen();
   disableLighting();
   if (cleanup_)
     cleanup_->unregisterAll();
-  if (chunkMap_)
-    chunkMap_->disableWorldGen();
   this->~World();
   new (this) World(std::move(other));
   return *this;
@@ -1009,9 +1011,15 @@ bool World::installGeneratedProtoChunk(
 
   if (lightService_) {
     flushPendingLightCells();
+    const std::uint64_t expectedEpoch =
+        (chunk->isLightCorrect() &&
+         chunk->litLightServiceId() == lightService_->instanceId())
+            ? chunk->litLightEpoch()
+            : 0;
     const std::uint64_t liveEpoch =
-        (chunk->isLightCorrect() && chunk->litByCurrentLightService())
-            ? lightService_->chunkEpoch(pos.x, pos.z)
+        (expectedEpoch != 0 &&
+         lightService_->chunkEpoch(pos.x, pos.z) == expectedEpoch)
+            ? expectedEpoch
             : 0;
     if (liveEpoch != 0) {
       chunk->lightLifecycleEpoch = liveEpoch;
@@ -1020,6 +1028,7 @@ bool World::installGeneratedProtoChunk(
           lightService_->chunkSubmittedGeneration(pos.x, pos.z));
       chunk->persistedLight.reset();
     } else if (auto input = makeLightChunkInput(pos.x, pos.z)) {
+      chunk->clearLitLightIdentity();
       const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
       if (seq > 0) {
         chunk->lightLifecycleEpoch = lightService_->chunkEpoch(pos.x, pos.z);
@@ -1246,9 +1255,15 @@ void World::loadChunk(int x, int z, bool registerLight) {
   if (lightService_) {
     flushPendingLightCells();
     if (registerLight) {
+      const std::uint64_t expectedEpoch =
+          (c.isLightCorrect() &&
+           c.litLightServiceId() == lightService_->instanceId())
+              ? c.litLightEpoch()
+              : 0;
       const std::uint64_t liveEpoch =
-          (c.isLightCorrect() && c.litByCurrentLightService())
-              ? lightService_->chunkEpoch(x, z)
+          (expectedEpoch != 0 &&
+           lightService_->chunkEpoch(x, z) == expectedEpoch)
+              ? expectedEpoch
               : 0;
       if (liveEpoch != 0) {
         c.lightLifecycleEpoch = liveEpoch;
@@ -1257,6 +1272,7 @@ void World::loadChunk(int x, int z, bool registerLight) {
             lightService_->chunkSubmittedGeneration(x, z));
         c.persistedLight.reset();
       } else if (auto input = makeLightChunkInput(x, z)) {
+        c.clearLitLightIdentity();
         const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
         if (seq > 0) {
           c.lightLifecycleEpoch = lightService_->chunkEpoch(x, z);
@@ -1334,11 +1350,9 @@ void World::enableLighting(LightWorkerOptions options) {
     options.directWorld.context = chunkMap_.get();
     options.directWorld.readSection = &ChunkMap::directReadSectionCallback;
   }
-  lightService_ = std::make_unique<LightService>(
+  auto service = std::make_shared<LightService>(
       minY_ >> 4, sectionCount(), options);
-  lightOptical_ = lightService_->opticalTable().get();
-  registerLightCleanupTask();
-  lightService_->setPublishCallback(
+  service->setPublishCallback(
       [this](std::shared_ptr<const LightChunkSnapshot> snapshot) {
         if (observers_->managedLightPublishedObserver && snapshot)
           observers_->managedLightPublishedObserver(snapshot->chunkX,
@@ -1346,6 +1360,12 @@ void World::enableLighting(LightWorkerOptions options) {
         if (observers_->lightPublicationObserver)
           observers_->lightPublicationObserver(std::move(snapshot));
       });
+  {
+    std::lock_guard<std::mutex> lock(lightServiceMutex_);
+    lightService_ = std::move(service);
+  }
+  lightOptical_ = lightService_->opticalTable().get();
+  registerLightCleanupTask();
   refreshLightSnapshots();
 }
 
@@ -1470,7 +1490,13 @@ void World::disableLighting() {
   pendingLightChunkKeys_.clear();
   pendingLightCells_.clear();
   lightOptical_ = nullptr;
-  lightService_.reset();
+  std::shared_ptr<LightService> oldService;
+  {
+    std::lock_guard<std::mutex> lock(lightServiceMutex_);
+    oldService = std::move(lightService_);
+  }
+  if (oldService)
+    oldService->close();
 }
 bool World::isChunkLoaded(int x, int z) const { return chunkAt(x, z) != nullptr; }
 bool World::isLoaded(Pos p) const {

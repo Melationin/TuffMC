@@ -39,16 +39,22 @@ public:
     return opticalTable;
   }
   bool skyLightEnabled() const noexcept { return options.hasSkyLight; }
+  std::uint64_t instanceId() const noexcept { return serviceInstanceId; }
 
   std::uint64_t submitChunk(LightChunkInput input);
   std::uint64_t enqueueChunkLight(LightChunkInput input,
-                                  LightCompletionCallback onComplete);
+                                  LightCompletionCallback onComplete,
+                                  std::uint64_t *outEpoch = nullptr);
   std::future<LightCompletionResult> lightChunkAsync(LightChunkInput input);
   std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
   std::uint64_t chunkSubmittedGeneration(int chunkX, int chunkZ) const;
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
   bool unloadChunk(int chunkX, int chunkZ);
+  bool unloadChunkIfEpoch(int chunkX, int chunkZ, std::uint64_t expectedEpoch,
+                          std::uint64_t expectedMaxGeneration = 0);
+  EvictionLightSnapshot evictionSnapshotForEpoch(
+      int chunkX, int chunkZ, std::uint64_t expectedEpoch) const;
 
   void drainPublished();
   std::shared_ptr<const LightChunkSnapshot> latestLayerChunk(LightLayer layer,
@@ -123,6 +129,11 @@ private:
     LightCompletionCallback callback;
   };
 
+  bool unloadChunkInternal(int chunkX, int chunkZ,
+                           std::optional<std::uint64_t> expectedEpoch,
+                           std::uint64_t expectedMaxGeneration = 0);
+  bool hasPendingForChunkLocked(std::uint64_t key,
+                                bool includeCardinalNeighbors) const;
   void enqueueControlLocked(light_internal::PendingChunk state,
                             bool immediate = false);
   std::uint64_t nextRequestGeneration();
@@ -235,13 +246,16 @@ private:
   void compactWorkerContainers();
   void refreshScratchMetrics();
 
+  const std::uint64_t serviceInstanceId;
   int minBlockSectionY;
   int blockSectionCount;
   LightWorkerOptions options;
   mutable std::mutex mutex;
-  // 锁序：drainMutex -> latestMutex -> mutex（严格单向，杜绝死锁）。
+  // 锁序：drainMutex -> latestMutex -> mutex -> sequenceMutex（严格单向，杜绝死锁）。
+  // `sequenceMutex` 仅作为叶锁，把 SPSC 方块变更取号入队与 MPSC 控制取号入队放进同一线性化点。
   std::mutex drainMutex;
   mutable std::shared_mutex latestMutex;
+  mutable std::mutex sequenceMutex;
   std::condition_variable wake;
   std::condition_variable idle;
   std::condition_variable batchDone;
@@ -249,6 +263,11 @@ private:
   phmap::flat_hash_map<std::uint64_t, light_internal::PendingChunk,
                        light_internal::UInt64Hash>
       pending;
+  // `controlQueue` 中每个区块键的在途命令计数（受 `mutex` 保护），支持按区块判定 pending。
+  phmap::flat_hash_map<std::uint64_t, std::uint32_t, light_internal::UInt64Hash>
+      queuedControlCounts;
+  // 当前正在执行批次所影响的区块键集合（含 3x3 邻域，受 `mutex` 保护），避免无关批次误判其他区块 pending。
+  light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> busyKeys;
   // 邻居边界变化后等待一次边界重算的区块集合（工作线程在 `mutex` 下维护，主线程的状态查询走同一把锁）。
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> needsUpdate;
   std::shared_ptr<const LightOpticalTable> opticalTable;
@@ -292,6 +311,21 @@ private:
   light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
                           light_internal::UInt64Hash>
       lastReadySky;
+  // 受 `mutex` 保护的最新已发布快照镜像（共享底层 `shared_ptr`，零额外页内存），
+  // 供 `evictionSnapshotForEpoch()` 与 `chunkStatus()` 在任意线程安全读取并判断未排空修订。
+  light_internal::FlatMap<std::uint64_t,
+                          std::shared_ptr<const LightChunkSnapshot>,
+                          light_internal::UInt64Hash>
+      settledBlock;
+  light_internal::FlatMap<std::uint64_t,
+                          std::shared_ptr<const LightChunkSnapshot>,
+                          light_internal::UInt64Hash>
+      settledSky;
+  // 单批次发布暂存（工作线程独占写入，批次结束后在 `mutex` 下搬入 `settledBlock`/`settledSky`）。
+  std::vector<std::pair<std::uint64_t, std::shared_ptr<const LightChunkSnapshot>>>
+      batchPublishedBlock;
+  std::vector<std::pair<std::uint64_t, std::shared_ptr<const LightChunkSnapshot>>>
+      batchPublishedSky;
   // 当前仍保持持久化 `isLightOn` 原始光照状态、尚未发生动态方块修改或传播改动的已加载区块集合。
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
       persistedLightChunks;

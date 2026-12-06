@@ -227,6 +227,36 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
   };
 
   std::uint64_t nextEpoch = 1;
+  auto isWorldChunkLightReady = [&](int cx, int cz) -> bool {
+    if (!withLight)
+      return true;
+    if (!world || world->lightService() == nullptr)
+      return false;
+    const WorldChunk *wc =
+        world->chunkMap().findWorldChunk(packChunkKey(cx, cz));
+    if (!wc)
+      return false;
+    const auto st = world->lightService()->chunkStatus(cx, cz);
+    if (!st.loaded || st.pending || !st.complete ||
+        st.lifecycleEpoch != wc->lightLifecycleEpoch)
+      return false;
+    const auto blk =
+        world->lightService()->latestLayerChunk(LightLayer::Block, cx, cz);
+    if (!blk || blk->lifecycleEpoch != wc->lightLifecycleEpoch ||
+        !blk->blockLightComplete ||
+        blk->generation < wc->requiredLightGeneration)
+      return false;
+    if (world->lightService()->skyLightEnabled()) {
+      const auto sky =
+          world->lightService()->latestLayerChunk(LightLayer::Sky, cx, cz);
+      if (!sky || sky->lifecycleEpoch != wc->lightLifecycleEpoch ||
+          !sky->skyLightComplete ||
+          sky->generation < wc->requiredLightGeneration)
+        return false;
+    }
+    return true;
+  };
+
   {
     const std::array<ChunkTicketPos, 1> initCenter{{{0, 0}}};
     scheduler.updatePriorityCenters(initCenter, viewDistance + 13);
@@ -253,11 +283,17 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
       for (CompletedResidency &item : scheduler.drainCompletedResidency()) {
         if (item.ok) {
           const std::uint64_t key = packChunkKey(item.pos.x, item.pos.z);
+          bool installedOk = true;
           if (withLight) {
-            (void)scheduler.generateAndInstallIntoWorld(item.pos, *world);
+            installedOk =
+                scheduler.generateAndInstallIntoWorld(item.pos, *world);
           }
-          if (!withLight ||
-              world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
+          if (!installedOk) {
+            activeSubmitted.erase(key);
+            pendingLightReady.erase(key);
+            continue;
+          }
+          if (isWorldChunkLightReady(item.pos.x, item.pos.z)) {
             activeSubmitted.erase(key);
             pendingLightReady.erase(key);
             readyChunks.insert(key);
@@ -269,8 +305,7 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
       if (withLight) {
         for (auto it = pendingLightReady.begin();
              it != pendingLightReady.end();) {
-          if (world->lightService()->isChunkSettled(it->second.x,
-                                                    it->second.z)) {
+          if (isWorldChunkLightReady(it->second.x, it->second.z)) {
             activeSubmitted.erase(it->first);
             readyChunks.insert(it->first);
             it = pendingLightReady.erase(it);
@@ -338,8 +373,12 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
         pendingLightReady.erase(key);
         finishReady(key, item.pos.x);
       } else if (item.pos.x >= minKeepCx) {
-        (void)scheduler.generateAndInstallIntoWorld(item.pos, *world);
-        if (world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
+        if (!scheduler.generateAndInstallIntoWorld(item.pos, *world)) {
+          activeSubmitted.erase(key);
+          pendingLightReady.erase(key);
+          continue;
+        }
+        if (isWorldChunkLightReady(item.pos.x, item.pos.z)) {
           pendingLightReady.erase(key);
           finishReady(key, item.pos.x);
         } else {
@@ -354,8 +393,7 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
         if (it->second.x < minKeepCx) {
           activeSubmitted.erase(it->first);
           it = pendingLightReady.erase(it);
-        } else if (world->lightService()->isChunkSettled(it->second.x,
-                                                         it->second.z)) {
+        } else if (isWorldChunkLightReady(it->second.x, it->second.z)) {
           finishReady(it->first, it->second.x);
           it = pendingLightReady.erase(it);
         } else {
@@ -869,14 +907,19 @@ int main(int argc, char **argv) {
       // WaitingLight 已经在 ensureStatusBatch 期间把全部区块并发提交进 LightService；
       // 这里仅做尾部边界收敛排空（不重提交）。
       double lightFlushMs = 0.0;
+      bool lightFlushOk = true;
       if (world->lightService() != nullptr) {
         const auto flushStart = std::chrono::steady_clock::now();
-        world->lightService()->flushAndWait();
+        lightFlushOk = world->lightService()->flushAndWait();
         world->drainLightPublications();
         lightFlushMs =
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - flushStart)
                 .count();
+        if (!lightFlushOk) {
+          std::fprintf(stderr, "worldgen_throughput_benchmark: light flush failed: %s\n",
+                       world->lightService()->workerError().c_str());
+        }
       }
       const double totalLitWallMs = wallMs + lightFlushMs;
       const double litCps =
@@ -942,10 +985,29 @@ int main(int argc, char **argv) {
             }
           }
         }
-        const bool settled =
-            world && world->lightService() != nullptr &&
-            world->lightService()->isChunkSettled(pos.x, pos.z);
-        if (settled || proto->isLightCorrect()) {
+        bool lightVerified = false;
+        if (world && world->lightService() != nullptr) {
+          const auto st = world->lightService()->chunkStatus(pos.x, pos.z);
+          const auto blk = world->lightService()->latestLayerChunk(
+              LightLayer::Block, pos.x, pos.z);
+          const bool skyEnabled = world->lightService()->skyLightEnabled();
+          const auto sky =
+              skyEnabled ? world->lightService()->latestLayerChunk(
+                               LightLayer::Sky, pos.x, pos.z)
+                         : nullptr;
+          lightVerified =
+              lightFlushOk && st.loaded && !st.pending && st.complete &&
+              blk && blk->lifecycleEpoch == st.lifecycleEpoch &&
+              blk->blockLightComplete &&
+              blk->generation >= st.submittedGeneration &&
+              (!skyEnabled ||
+               (sky && sky->lifecycleEpoch == st.lifecycleEpoch &&
+                sky->skyLightComplete &&
+                sky->generation >= st.submittedGeneration));
+        } else {
+          lightVerified = proto->isLightCorrect();
+        }
+        if (lightVerified) {
           ++lightCorrect;
         } else {
           const int halfSize = size / 2;

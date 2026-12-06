@@ -85,7 +85,6 @@ void testProtoToWorldPromotionAndZeroRescanHeightmaps() {
   proto->fluidTicks().push_back(fTick);
 
   proto->setLightCorrect(true);
-  proto->setLightSubmissionGeneration(42);
   const int secIdx = proto->sectionIndex(64);
   proto->section(secIdx).blockLight.emplace().fill(0xAB);
 
@@ -113,8 +112,8 @@ void testProtoToWorldPromotionAndZeroRescanHeightmaps() {
           "holder switched union to HeldChunkKind::World");
   require(map.findWorldChunk(pos.x, pos.z) == wc.get(),
           "main-thread worldIndex_ points to promoted WorldChunk");
-  require(wc->requiredLightGeneration == 42 && wc->isLightCorrect(),
-          "light generation & lightCorrect transferred");
+  require(wc->isLightCorrect() && !wc->hasLitLightIdentity(),
+          "lightCorrect transferred and non-live light identity cleared");
   require(!wc->sections[static_cast<std::size_t>(secIdx)].blockLight.has_value(),
           "live WorldChunk clears ProtoChunk section blockLight");
   require(wc->persistedLight.has_value() && wc->persistedLight->sections.size() == 1,

@@ -352,13 +352,23 @@ public:
 
   bool isLightCorrect() const noexcept { return lightCorrect_; }
   void setLightCorrect(bool correct) noexcept { lightCorrect_ = correct; }
-  // 标记本区块是否已由当前 `World::lightService()` 在生成期 `Light` 阶段算光登记；
-  // 晋升为 `WorldChunk` 时直接复用同一槽位登记，无需重复提交或重定基。
-  bool litByCurrentLightService() const noexcept {
-    return litByCurrentLightService_;
+  // 标记本区块由哪一个 `LightService` 实例及其精确 `lifecycleEpoch` 在生成期 `Light` 阶段算光登记；
+  // 晋升为 `WorldChunk` 时仅在实例 ID 与 epoch 精确匹配时才复用同一槽位登记，逐出时按该 epoch 条件卸载。
+  std::uint64_t litLightServiceId() const noexcept {
+    return litLightServiceId_;
   }
-  void setLitByCurrentLightService(bool lit) noexcept {
-    litByCurrentLightService_ = lit;
+  std::uint64_t litLightEpoch() const noexcept { return litLightEpoch_; }
+  bool hasLitLightIdentity() const noexcept {
+    return litLightServiceId_ != 0 && litLightEpoch_ != 0;
+  }
+  void setLitLightIdentity(std::uint64_t serviceId,
+                           std::uint64_t epoch) noexcept {
+    litLightServiceId_ = serviceId;
+    litLightEpoch_ = epoch;
+  }
+  void clearLitLightIdentity() noexcept {
+    litLightServiceId_ = 0;
+    litLightEpoch_ = 0;
   }
 
   BlockState getBlock(int x, int y, int z) const noexcept {
@@ -438,7 +448,8 @@ protected:
   int minY_ = -64;
   int height_ = 384;
   bool lightCorrect_ = false;
-  bool litByCurrentLightService_ = false;
+  std::uint64_t litLightServiceId_ = 0;
+  std::uint64_t litLightEpoch_ = 0;
   BiomeId defaultBiome_ = kDefaultBiomeId;
   OpaqueUniquePtr structureData_{nullptr, +[](void *) {}};
   std::shared_ptr<const void> blendingData_;

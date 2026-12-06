@@ -1335,3 +1335,33 @@
     - 预生成 `15,125` 块（`unique=13,325`）耗时 **`20.95 s`**（较前版 `22.28 s` 更快），关服读盘校验 **`verified_light_on=257/257（100%）`**，`close_ok=1 unsaved=0`；
     - 稳态 `4_leg3_fwd_settle`（6,250 活跃块）：`je_alloc = 528.1 MB`、`RSS = 635.5 MB`、`HWM = 1088.5 MB`（低于前版 `1113.8 MB`），`Buffer ProtoChunk = 0.0 MB`，3 趟漫游 `29.2 s`，`light_q = 118,210,077`，全卸载 `world_chunks = 0 holders = 0`，全析构 `11_after_reg_del = 15.6 MB`。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 定向回归测试（10/10）+ 预生成漫游压测**，未运行全量 172 项 CTest 及真实 26.1 服务端差分测试。
+
+---
+
+### 2026-12-06 — 修复 Codex 对抗审查 `61e885f..8a1510f` 的全部 13 项问题（2 P0 + 9 P1 + 2 P2）
+
+- **范围**：逐条修复 Codex CLI（`gpt-6.2-sol`，`xhigh`）对抗审查发现的 `LightService` / `World` / `WorldGenScheduler` / `WorldChunkManager` 并发安全、生命周期、天光邻区存储资格、存盘收敛、异常收尾及基准验收问题，补齐全部回归测试并通过完整 172/172 CTest 与三项性能基准验证。
+- **源码依据**：只读 26.1 源码 `ThreadedLevelLightEngine.java`、`SkyLightSectionStorage.java`、`ChunkStatusTasks.java` 与本次对抗审查报告（`codex_light_refactor_review.md`）。
+- **改动文件**：
+  1. **`LightService` 与天光传播器（P0-1/P1-1 支持、P1-3、P1-4、P1-5、P1-6、P1-7、P1-9）**：
+     - `include/tuff/world/light/service.hpp`、`src/world/light/service_impl.hpp`、`src/world/light/service.cpp`：新增全局单调 `instanceId()`、`enqueueChunkLight(..., outEpoch)`、按 `(expectedEpoch, expectedMaxGeneration)` 条件卸载的 `unloadChunkIfEpoch()`、供后台逐出线程安全读取的 `evictionSnapshotForEpoch()`（基于受 `mutex` 保护的 `settledBlock`/`settledSky` 共享镜像）以及 `LightCompletionResult::complete`；新增叶锁 `sequenceMutex`（严格锁序 `drainMutex -> latestMutex -> mutex -> sequenceMutex`）把 SPSC `reportBlockCell(s)` 与 MPSC `enqueueChunkLight`/`unloadChunk` 放进同一线性化点；将 `chunkStatus()` 从全局 `busy`/`resultQueue` 改为按区块（`busyKeys` 3×3、`queuedControlCounts`、`settled*` vs `latest*` 修订对比）；`drainPublished()` 在离开 `drainMutex` 后再派发 `publishCallback`；`close()` 防工作线程自 `join`。
+     - `src/world/light/sky_light_engine.hpp`、`src/world/light/sky_light_engine.cpp`：新增 `expandNeighborEligibility()`，晚到邻区携带非空方块段时为已加载 3×3 邻区增量补齐新获得资格的天空光段（不剥离既有持久化段）并触发 `seedIncoming()`。
+  2. **`World` / `BaseChunk` / `ChunkMap` / 存盘与 `WorldGenScheduler`（P0-1、P0-2、P1-1、P1-2、P1-4、P1-5、P1-8）**：
+     - `include/tuff/world/chunk/chunk_section.hpp`、`include/tuff/world/level/chunk_map.hpp`、`src/world/level/chunk_map.cpp`：将 `BaseChunk::litByCurrentLightService_` 升级为精确 `(litLightServiceId_, litLightEpoch_)`；`GenTaskState` 增记 `(pendingLightServiceId, pendingLightEpoch, pendingLightGen)`；晋升仅在 `(instanceId, epoch)` 精确匹配时跳过 `persistedLight` 构建。
+     - `include/tuff/world/level/world.hpp`、`src/world/level/chunk_storage.cpp`：`lightService_` 改为受 `lightServiceMutex_` 保护的 `std::shared_ptr<LightService>` 并提供线程安全 `lightServiceShared()`；`~World()` 与移动赋值先 `disableWorldGen()` 再 `disableLighting()`；`disableLighting()` 摘出句柄后显式 `close()`。
+     - `src/world/level/chunk_manager/residency_persistence.cpp`：`installLoaded` 校验精确 `(instanceId, epoch)`；`processLightSaveCompletions()` 未就绪候选保留在 `pendingLightSave_` 不再丢弃一次性通知；`saveChunk()` 写盘前先 `drainLightPublications()`，未通过完整收敛校验的直编码路径一律写 `isLightOn=0` 并保留待补存。
+     - `include/tuff/world/levelgen/worldgen_scheduler.hpp`、`src/world/levelgen/worldgen_scheduler.cpp`：后台线程全程改用 `lightServiceShared()` 且彻底移除对主线程专用 `World::isChunkLoaded()` 的调用；`executeHolder` 在 `enqueueChunkLight` 期间保持 `Running` 并 pin 住 `generationRefCount`，关闭取消/重投与入队窗口；`onLightStageDone` 在同一 `gen.mtx` 临界区校验 `expectedProto` 身份与 `lightGenId` 并原子提交失败/完成态，完整 `try/catch` 确保任意异常均释放 pin、回退 `Idle`、递减 `activeHolders_` 并唤醒等待者；处理 `ok && !complete` 保持 `isLightCorrect=false`，读盘 `Status>=Light && !isLightCorrect()` 自动回退 `InitializeLight` 重跑 `Light`；`evictIdleOutsideRadius` 写盘前通过 `evictionSnapshotForEpoch` 刷新最新跨界光（未收敛写 `isLightOn=0`）。
+  3. **测试与基准（P2-1、P2-2）**：
+     - `tests/light_tests.cpp`：新增 `skyLightLateNeighborExpandsRoofedStorageOrderParity` 与 `mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety`（覆盖 P1-6 顺序互换一致性、`unloadChunkIfEpoch`、`future_light_probe`、`chunkStatus` 隔离、`publishCallback` 重入、`close()` 回调自调用、SPSC+MPSC 并发压测）。
+     - `tests/worldgen_scheduler_tests.cpp`：Part A 增断言 `stats().submitted` 与 `chunkSubmittedGeneration` 晋升零增量；新增 Part C（晚到邻区更新 `C` 逐出写盘刷新 / 暂停态写 `isLightOn=0`）、Part D（磁盘 `Status=light, isLightOn=0` 重跑 + `future_light_probe` 不误标 `isLightOn=1`）、Part E（取消+立刻重投竞争 + `disableLighting()` 并发安全）。
+     - `tests/audit_fixes_world_tests.cpp`：新增 `2c)`（`WaitingLight` 期间关服不挂死且不写 `isLightOn=true`）与 `2d)`（邻区边界光在途时保存本块写 `isLightOn=false` 并在收敛后自动补存 `isLightOn=true`）。
+     - `tests/chunk_map_tests.cpp`：清理旧提交遗留的 `setLightSubmissionGeneration` 测试调用。
+     - `benchmarks/worldgen_throughput_benchmark.cpp`：校验 `generateAndInstallIntoWorld` 与 `flushAndWait` 返回值，要求同 epoch 双层快照满足 `complete` 与 `generation` 后才计入 `light_correct` / ready。
+- **构建、测试与基准结果**：
+  - 全部 166 个 CTest 目标、`tuff_server` 及 3 个基准可执行文件零错误编译链接；`tuff_core` 变更文件零 `tuff/network/*` 依赖。
+  - 完整 CTest：**172/172 全部通过（25.96 s）**。
+  - `tuff_block_light_benchmark 500`：`mean_pair_ms=0.0893`，`error=none`。
+  - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install --repeat 3`：中位 **`795.65 lit_cps`**（峰值 `835.63`），`light_flush_ms=1.4~1.6 ms`，严格校验 `light_correct=1024/1024`、`install_mismatch=0/6144`、`no_light_chunks=0`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：预生成 `15,125` 块耗时 `21.36 s`，`verified_light_on=257/257`，峰值 `HWM=1071.0 MB`，稳态 `je_alloc=529.4 MB`、`RSS=652.5 MB`，`close_ok=1 unsaved=0 world_chunks=0 holders=0`。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（172/172 CTest）+ 吞吐/漫游压测**；未运行真实 26.1 服务端差分测试与 TSAN。
+- **Commit**：见本次提交 hash。

@@ -77,6 +77,7 @@ public:
     std::lock_guard lock(mutex_);
     chunks_[position].assign(bytes.begin(), bytes.end());
     ++writes_;
+    ++writesByChunk_[position];
     return {true, false, {}};
   }
 
@@ -100,9 +101,16 @@ public:
     return writes_;
   }
 
+  int writesFor(const ChunkTicketPos &position) const {
+    std::lock_guard lock(mutex_);
+    const auto it = writesByChunk_.find(position);
+    return it == writesByChunk_.end() ? 0 : it->second;
+  }
+
 private:
   mutable std::mutex mutex_;
   std::map<ChunkTicketPos, std::vector<std::uint8_t>> chunks_;
+  std::map<ChunkTicketPos, int> writesByChunk_;
   int writes_ = 0;
 };
 
@@ -895,6 +903,123 @@ void testAudit14UnlitChunksAndMissingSections() {
               "evicted chunk with pending light saved with isLightOn=false");
       require(manager.close().complete, "eviction test manager closes");
     }
+  }
+
+  // 2c) Shutdown while chunk is parked in generation WaitingLight must not hang or write Status=light/isLightOn=true.
+  {
+    auto store = std::make_shared<MemTerrainStore>();
+    auto entityStore = std::make_shared<MemEntityStore>();
+    auto gen = std::make_shared<MinimalGen>();
+    World world(-64, 320);
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    world.enableLighting(opts);
+    world.lightService()->pauseForTesting();
+    WorldChunkManager manager(world, store, 2, 4, {}, entityStore, gen);
+    manager.setGenerationThreadsForTest(1);
+    manager.setForced({0, 0}, true);
+
+    bool enteredWaiting = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      manager.serverTick(true, true);
+      if (auto holder = world.chunkMap().findHolder(ChunkTicketPos{0, 0})) {
+        if (auto *gs = holder->genState()) {
+          std::lock_guard gl(gs->mtx);
+          if (gs->execState == ChunkHolder::ExecState::WaitingLight) {
+            enteredWaiting = true;
+            break;
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(enteredWaiting, "chunk reached WaitingLight while LightService paused");
+    const auto shutdown = manager.close();
+    require(shutdown.complete, "close() during WaitingLight completes cleanly");
+    if (const auto saved = store->payload({0, 0})) {
+      const terrain::DecodedChunk decoded = terrain::decodeChunkNbt(*saved);
+      require(decoded.status == terrain::DecodeStatus::Ok && !decoded.isLightOn,
+              "shutdown during WaitingLight must never persist isLightOn=true");
+    }
+    world.lightService()->resumeForTesting();
+  }
+
+  // 2d) P1-7: Neighbor D changes border light of already-saved C; saving C while D is pending
+  // must write isLightOn=false (never stale isLightOn=true), and once resumed C re-saves with isLightOn=true.
+  {
+    auto store = std::make_shared<MemTerrainStore>();
+    auto entityStore = std::make_shared<MemEntityStore>();
+    auto gen = std::make_shared<MinimalGen>();
+    World world(-64, 320);
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    world.enableLighting(opts);
+    WorldChunkManager manager(world, store, 2, 4, {}, entityStore, gen);
+    manager.setGenerationThreadsForTest(1);
+    manager.setSaveOnlyOnUnload(false);
+    AutosaveLimits fastSaveLimits;
+    fastSaveLimits.cooldown = std::chrono::milliseconds{0};
+    manager.setAutosaveLimitsForTest(fastSaveLimits);
+    manager.setForced({0, 0}, true);
+    manager.setForced({1, 0}, true);
+    require(waitUntil(manager, world,
+                      [&] {
+                        return world.isChunkLoaded(0, 0) &&
+                               world.isChunkLoaded(1, 0);
+                      }),
+            "C and D generated and installed");
+    require(world.lightService()->flushAndWait(std::chrono::seconds(5)),
+            "initial light settled");
+    require(waitUntil(manager, world,
+                      [&] {
+                        world.drainLightPublications();
+                        manager.serverTick(true, true);
+                        const auto p = store->payload({0, 0});
+                        if (!p) return false;
+                        const auto d = terrain::decodeChunkNbt(*p);
+                        return d.status == terrain::DecodeStatus::Ok && d.isLightOn;
+                      }),
+            "initial autosave persists C with isLightOn=true");
+
+    // Pause LightService and place glowstone on D's west face (16, 1, 8).
+    // C has NO local light-affecting edit (stone -> cobblestone has identical opacity, so
+    // requiredLightGeneration stays unchanged): saving C while neighbor D border light is
+    // pending must write isLightOn=false, NEVER stale isLightOn=true.
+    world.lightService()->pauseForTesting();
+    require(manager.setBlock({16, 1, 8}, Blocks::GLOWSTONE.defaultState()),
+            "place border glowstone in D");
+    const int writesBefore = store->writesFor({0, 0});
+    require(manager.setBlock({8, 0, 8}, Blocks::COBBLESTONE.defaultState()),
+            "optically-neutral terrain edit in C triggers save without advancing C light gen");
+    require(waitUntil(manager, world,
+                      [&] {
+                        manager.serverTick(true, true);
+                        return store->writesFor({0, 0}) > writesBefore;
+                      }),
+            "C saves while neighbor D light is pending");
+    const auto midSaved = store->payload({0, 0});
+    require(midSaved.has_value(), "C saved during pending neighbor light");
+    const terrain::DecodedChunk midDecoded = terrain::decodeChunkNbt(*midSaved);
+    require(midDecoded.status == terrain::DecodeStatus::Ok && !midDecoded.isLightOn,
+            "saving C while neighbor D border light is pending must write isLightOn=false");
+
+    // Resume LightService: C must converge and automatically re-save with isLightOn=true.
+    world.lightService()->resumeForTesting();
+    require(world.lightService()->flushAndWait(std::chrono::seconds(5)),
+            "neighbor border light finishes");
+    require(waitUntil(manager, world,
+                      [&] {
+                        world.drainLightPublications();
+                        manager.serverTick(true, true);
+                        const auto p = store->payload({0, 0});
+                        if (!p) return false;
+                        const auto d = terrain::decodeChunkNbt(*p);
+                        return d.status == terrain::DecodeStatus::Ok && d.isLightOn;
+                      }),
+            "C automatically re-saves with isLightOn=true after neighbor border light converges");
+    require(manager.close().complete, "border re-save manager closes");
   }
 }
 

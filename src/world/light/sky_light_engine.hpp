@@ -150,6 +150,11 @@ public:
   // 依据 3x3x3 方块区块段非空状态重新计算受影响区块各段的存储资格：新获得资格的段按继承值实例化，失去资格的段释放并回退为 `Missing`。
   void syncStorageEligibility(
       const FlatSet<std::uint64_t, UInt64Hash> *skipAllocateChunks = nullptr);
+  // 晚到新加载区块携带非空方块段时，为已加载的 3x3 邻区增量补齐新获得资格的天空光段（绝不剥离邻区已有段），
+  // 返回新增了天光存储段的邻区键列表，以便主循环随后触发边界重播。
+  std::vector<std::uint64_t> expandNeighborEligibility(
+      const FlatSet<std::uint64_t, UInt64Hash> &loadedChunks,
+      const FlatSet<std::uint64_t, UInt64Hash> &alreadyScoped);
   bool hasPendingWork() const {
     return !checkQueue.empty() || !increaseQueue.empty() ||
            !decreaseQueue.empty() || !currentIncreaseQueue.empty() ||

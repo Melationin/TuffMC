@@ -440,8 +440,24 @@ void WorldGenScheduler::ensureHolderInitialized(
       if (holder->evicted()) gen.initState = ChunkHolder::GenTaskState::InitState::Uninitialized;
       else if (kindNow == HeldChunkKind::World) setReadyGenStateLocked(gen, static_cast<std::uint8_t>(ChunkStatusId::Full), true, distBucket);
       else if (kindNow == HeldChunkKind::Empty) {
-        const auto st = static_cast<std::uint8_t>(loadedProto->persistedStatus());
-        holder->setProto(std::move(loadedProto)); setReadyGenStateLocked(gen, st, fromLoaded, distBucket);
+        const auto persistedSt =
+            static_cast<std::uint8_t>(loadedProto->persistedStatus());
+        std::uint8_t startSt = persistedSt;
+        const bool hasLiveLight =
+            chunkMap_ != nullptr && chunkMap_->world() != nullptr &&
+            chunkMap_->world()->lightServiceShared() != nullptr;
+        if (fromLoaded &&
+            persistedSt >= static_cast<std::uint8_t>(ChunkStatusId::Light) &&
+            !loadedProto->isLightCorrect() &&
+            (persistedSt < static_cast<std::uint8_t>(ChunkStatusId::Full) ||
+             hasLiveLight)) {
+          // 磁盘区块停在 Light/Spawn（或开启光照时的 Full）但 isLightOn=0：
+          // 必须从 InitializeLight 重跑 Light 阶段，保留 initialPersistedStage 以维持 LOADING_PYRAMID 语义。
+          startSt = static_cast<std::uint8_t>(ChunkStatusId::InitializeLight);
+        }
+        holder->setProto(std::move(loadedProto));
+        setReadyGenStateLocked(gen, startSt, fromLoaded, distBucket);
+        gen.initialPersistedStage = persistedSt;
       } else { gen.initState = ChunkHolder::GenTaskState::InitState::Ready; gen.distBucket = std::min(gen.distBucket, distBucket); }
     }
     if (wake) initCv_.notify_all();
@@ -554,23 +570,45 @@ void WorldGenScheduler::recordTargetLatencyUs(std::uint64_t latencyUs) noexcept 
 }
 
 std::vector<ChunkHolder::GenTaskState::WaiterRef>
-WorldGenScheduler::recordStageFailure(ChunkHolder &holder, std::string detail) {
+WorldGenScheduler::recordStageFailureLocked(ChunkHolder &holder,
+                                            ChunkHolder::GenTaskState &gen,
+                                            std::string_view detail) {
   {
     std::lock_guard<std::mutex> lock(errorMutex_);
     if (lastError_.empty())
-      lastError_ = "worldgen stage failed for chunk " + std::to_string(holder.pos().x) + "," + std::to_string(holder.pos().z) + ": " + detail;
+      lastError_ = "worldgen stage failed for chunk " +
+                   std::to_string(holder.pos().x) + "," +
+                   std::to_string(holder.pos().z) + ": " + std::string(detail);
   }
+  std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;
+  for (auto &list : gen.waitersByStage) {
+    waiters.insert(waiters.end(), list.begin(), list.end());
+    list.clear();
+  }
+  gen.depTargetCounts.fill(0);
+  gen.dependentTarget = 0;
+  gen.clearPinnedDeps();
+  gen.pendingLightServiceId = 0;
+  gen.pendingLightEpoch = 0;
+  gen.pendingLightGen = 0;
+  ++gen.armSeq;
+  ++gen.generationId;
+  gen.arming = false;
+  gen.pendingDeps.store(0, std::memory_order_release);
+  gen.satisfiedDeps = 0;
+  gen.firstArmedNs = 0;
+  gen.execState = ChunkHolder::ExecState::Idle;
+  markInactiveLocked(gen);
+  return waiters;
+}
+
+std::vector<ChunkHolder::GenTaskState::WaiterRef>
+WorldGenScheduler::recordStageFailure(ChunkHolder &holder, std::string detail) {
   std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;
   auto &gen = holder.ensureGenState();
   {
     std::lock_guard<std::mutex> lock(gen.mtx);
-    for (auto &list : gen.waitersByStage) { waiters.insert(waiters.end(), list.begin(), list.end()); list.clear(); }
-    gen.depTargetCounts.fill(0); gen.dependentTarget = 0; gen.clearPinnedDeps();
-    ++gen.armSeq; ++gen.generationId;
-    gen.arming = false;
-    gen.pendingDeps.store(0, std::memory_order_release);
-    gen.satisfiedDeps = 0;
-    gen.execState = ChunkHolder::ExecState::Idle; markInactiveLocked(gen);
+    waiters = recordStageFailureLocked(holder, gen, detail);
   }
   for (const auto &w : waiters) {
     if (!w.holder) continue;
@@ -619,6 +657,9 @@ void WorldGenScheduler::cancelHolderWorklist(
     auto *gen = holder ? holder->genState() : nullptr;
     if (!gen) { applyExplicitToFirst = false; continue; }
     std::uint32_t oldArmSeq = 0;
+    std::uint64_t cancelLightServiceId = 0;
+    std::uint64_t cancelLightEpoch = 0;
+    std::uint64_t cancelLightGen = 0;
     std::vector<ChunkHolder::GenTaskState::PinnedDep> pinned;
     {
       std::lock_guard<std::mutex> lock(gen->mtx);
@@ -635,6 +676,14 @@ void WorldGenScheduler::cancelHolderWorklist(
         // （InitializeLight，isLightCorrect == false），确保落盘绝不写出未完成的 Light 状态。
         if (gen->execState == ChunkHolder::ExecState::Queued ||
             gen->execState == ChunkHolder::ExecState::WaitingLight) {
+          if (gen->execState == ChunkHolder::ExecState::WaitingLight) {
+            cancelLightServiceId = gen->pendingLightServiceId;
+            cancelLightEpoch = gen->pendingLightEpoch;
+            cancelLightGen = gen->pendingLightGen;
+            gen->pendingLightServiceId = 0;
+            gen->pendingLightEpoch = 0;
+            gen->pendingLightGen = 0;
+          }
           ++gen->generationId;
           gen->clearPinnedDeps();
         } else {
@@ -646,6 +695,14 @@ void WorldGenScheduler::cancelHolderWorklist(
         }
         gen->firstArmedNs = 0;
         gen->execState = ChunkHolder::ExecState::Idle; markInactiveLocked(*gen);
+      }
+    }
+    if (cancelLightServiceId != 0 && cancelLightEpoch != 0 &&
+        chunkMap_ != nullptr && chunkMap_->world() != nullptr) {
+      if (auto light = chunkMap_->world()->lightServiceShared();
+          light && light->instanceId() == cancelLightServiceId) {
+        light->unloadChunkIfEpoch(holder->pos().x, holder->pos().z,
+                                  cancelLightEpoch, cancelLightGen);
       }
     }
     if (!pinned.empty()) unregisterPinnedDeps(holder.get(), oldArmSeq, pinned, worklist);
@@ -960,62 +1017,124 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
     // 挂起期间绝不推进 currentStage 或 proto->persistedStatus()（仍停在 InitializeLight），
     // 若中途取消或卸载则安全回退到上一等级落盘。
     if (nextEnum == ChunkStatusId::Light && chunkMap_ != nullptr &&
-        chunkMap_->world() != nullptr &&
-        chunkMap_->world()->lightService() != nullptr) {
-      auto centerShared = holder->chunkShared();
-      auto *proto = (centerShared && centerShared->isProtoChunk())
-                        ? static_cast<ProtoChunk *>(centerShared.get())
-                        : nullptr;
-      if (proto != nullptr) {
-        proto->flushDirtyHeightmaps();
-        std::optional<PersistedChunkLight> persistedOpt;
-        if (proto->isLightCorrect()) {
-          PersistedChunkLight persisted;
-          persisted.isLightOn = true;
-          for (int s = 0; s < proto->sectionCount(); ++s) {
-            const ProtoChunkSection &sec = proto->section(s);
-            if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
-              continue;
-            PersistedLightSection ls;
-            ls.sectionY = sec.sectionY();
-            ls.blockLight = sec.blockLight.copy();
-            ls.skyLight = sec.skyLight.copy();
-            persisted.sections.push_back(std::move(ls));
+        chunkMap_->world() != nullptr) {
+      std::shared_ptr<LightService> light =
+          chunkMap_->world()->lightServiceShared();
+      if (light != nullptr) {
+        auto centerShared = holder->chunkShared();
+        auto *proto = (centerShared && centerShared->isProtoChunk())
+                          ? static_cast<ProtoChunk *>(centerShared.get())
+                          : nullptr;
+        if (proto != nullptr) {
+          proto->flushDirtyHeightmaps();
+          std::optional<PersistedChunkLight> persistedOpt;
+          if (proto->isLightCorrect()) {
+            PersistedChunkLight persisted;
+            persisted.isLightOn = true;
+            for (int s = 0; s < proto->sectionCount(); ++s) {
+              const ProtoChunkSection &sec = proto->section(s);
+              if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
+                continue;
+              PersistedLightSection ls;
+              ls.sectionY = sec.sectionY();
+              ls.blockLight = sec.blockLight.copy();
+              ls.skyLight = sec.skyLight.copy();
+              persisted.sections.push_back(std::move(ls));
+            }
+            persistedOpt = std::move(persisted);
           }
-          persistedOpt = std::move(persisted);
-        }
-        LightChunkInput lightInput =
-            buildLightChunkInput(*proto, std::move(persistedOpt));
-        spatialGuard.release();
+          LightChunkInput lightInput =
+              buildLightChunkInput(*proto, std::move(persistedOpt));
+          spatialGuard.release();
 
-        std::uint32_t lightGenId = 0;
-        WaitOutcome earlyOut;
-        {
-          std::lock_guard<std::mutex> lock(gen.mtx);
-          if (gen.dependencyFailed || gen.currentStage >= gen.effectiveTarget()) {
-            earlyOut = resolveWaitingLocked(gen, 0);
-          } else {
-            gen.execState = ChunkHolder::ExecState::WaitingLight;
-            lightGenId = ++gen.generationId;
+          // 在整个 WaitingLight 状态切换 + enqueueChunkLight 窗口内 pin 住 holder，
+          // 防止取消后立刻被逐出导致迟到的 enqueueChunkLight 留下孤儿坐标。
+          holder->generationRefCount.fetch_add(1, std::memory_order_acq_rel);
+          struct EnqueuePinGuard {
+            ChunkHolder *h;
+            ~EnqueuePinGuard() {
+              h->generationRefCount.fetch_sub(1, std::memory_order_acq_rel);
+            }
+          } enqueuePin{holder.get()};
+
+          const std::uint64_t serviceId = light->instanceId();
+          std::uint32_t lightGenId = 0;
+          WaitOutcome earlyOut;
+          {
+            std::lock_guard<std::mutex> lock(gen.mtx);
+            if (gen.dependencyFailed || gen.currentStage >= gen.effectiveTarget()) {
+              earlyOut = resolveWaitingLocked(gen, 0);
+            } else {
+              // 保持 Running 状态穿过 enqueueChunkLight：防止取消后同坐标立即重投并发调用
+              // enqueueChunkLight 共享同一 epoch；入队成功后再原子切入 WaitingLight。
+              lightGenId = ++gen.generationId;
+              gen.pendingLightServiceId = serviceId;
+              gen.pendingLightEpoch = 0;
+              gen.pendingLightGen = 0;
+            }
           }
-        }
-        if (earlyOut.kind != WaitOutcome::Kind::None) {
-          dispatchWaitingOutcome(holder, earlyOut);
+          if (earlyOut.kind != WaitOutcome::Kind::None) {
+            dispatchWaitingOutcome(holder, earlyOut);
+            return;
+          }
+
+          auto gate = callbackGate_;
+          const ProtoChunk *expectedProto = proto;
+          std::uint64_t enqueuedEpoch = 0;
+          const std::uint64_t genSeq = light->enqueueChunkLight(
+              std::move(lightInput),
+              [this, gate = std::move(gate), holder, expectedProto, lightGenId,
+               serviceId](LightService::LightCompletionResult res) mutable {
+                std::shared_lock gateLock(gate->rwMtx);
+                if (!gate->alive)
+                  return;
+                onLightStageDone(holder, expectedProto, lightGenId, serviceId,
+                                 res.lifecycleEpoch, res.ok, res.complete,
+                                 std::move(res.block), std::move(res.sky));
+              },
+              &enqueuedEpoch);
+
+          if (genSeq > 0 && enqueuedEpoch != 0) {
+            bool needCleanupUnload = false;
+            WaitOutcome postOut;
+            {
+              std::lock_guard<std::mutex> lock(gen.mtx);
+              if (gen.execState == ChunkHolder::ExecState::Running &&
+                  gen.generationId == lightGenId && !holder->evicted()) {
+                if (gen.dependencyFailed ||
+                    gen.currentStage >= gen.effectiveTarget()) {
+                  gen.pendingLightServiceId = 0;
+                  gen.pendingLightEpoch = 0;
+                  gen.pendingLightGen = 0;
+                  ++gen.generationId;
+                  postOut = resolveWaitingLocked(gen, 0);
+                  needCleanupUnload = true;
+                } else {
+                  gen.execState = ChunkHolder::ExecState::WaitingLight;
+                  gen.pendingLightEpoch = enqueuedEpoch;
+                  gen.pendingLightGen = genSeq;
+                }
+              } else {
+                // 若回调已提前处理完或 holder 已被摘除，确认回调未接收该 epoch 时按 (epoch, genSeq) 清理。
+                auto curProto = holder->protoShared();
+                const bool acceptedByCallback =
+                    curProto && curProto.get() == expectedProto &&
+                    !curProto->isInvalidated() &&
+                    curProto->litLightServiceId() == serviceId &&
+                    curProto->litLightEpoch() == enqueuedEpoch;
+                if (!acceptedByCallback)
+                  needCleanupUnload = true;
+              }
+            }
+            if (needCleanupUnload) {
+              light->unloadChunkIfEpoch(holder->pos().x, holder->pos().z,
+                                        enqueuedEpoch, genSeq);
+            }
+            if (postOut.kind != WaitOutcome::Kind::None)
+              dispatchWaitingOutcome(holder, postOut);
+          }
           return;
         }
-        LightService *light = chunkMap_->world()->lightService();
-        auto gate = callbackGate_;
-        light->enqueueChunkLight(
-            std::move(lightInput),
-            [this, gate = std::move(gate), holder, lightGenId](
-                LightService::LightCompletionResult res) mutable {
-              std::shared_lock gateLock(gate->rwMtx);
-              if (!gate->alive)
-                return;
-              onLightStageDone(holder, lightGenId, res.ok, std::move(res.block),
-                               std::move(res.sky));
-            });
-        return;
       }
     }
 
@@ -1049,96 +1168,217 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
 }
 
 void WorldGenScheduler::onLightStageDone(
-    const std::shared_ptr<ChunkHolder> &holder, std::uint32_t lightGenId,
-    bool ok, std::shared_ptr<const LightChunkSnapshot> blockSnap,
+    const std::shared_ptr<ChunkHolder> &holder,
+    const ProtoChunk *expectedProto, std::uint32_t lightGenId,
+    std::uint64_t serviceId, std::uint64_t lifecycleEpoch, bool ok,
+    bool complete, std::shared_ptr<const LightChunkSnapshot> blockSnap,
     std::shared_ptr<const LightChunkSnapshot> skySnap) {
   auto &gen = holder->ensureGenState();
+  auto propagateWaiterFailure =
+      [this](std::vector<ChunkHolder::GenTaskState::WaiterRef> &failedWaiters,
+             const std::string &detail, ChunkTicketPos pos) {
+        for (const auto &w : failedWaiters) {
+          if (!w.holder)
+            continue;
+          auto &wGen = w.holder->ensureGenState();
+          std::lock_guard<std::mutex> wlock(wGen.mtx);
+          if (wGen.execState == ChunkHolder::ExecState::WaitingDeps &&
+              wGen.armSeq == w.armSeq) {
+            wGen.dependencyFailed = true;
+          }
+        }
+        onHolderFailed(pos, detail);
+        if (!failedWaiters.empty())
+          notifyWaiters(failedWaiters);
+      };
+
+  auto isMyLightStateLocked = [&](const ChunkHolder::GenTaskState &g) noexcept {
+    return (g.execState == ChunkHolder::ExecState::WaitingLight ||
+            g.execState == ChunkHolder::ExecState::Running) &&
+           g.generationId == lightGenId;
+  };
+
   if (!ok) {
-    bool shouldFail = false;
+    std::vector<ChunkHolder::GenTaskState::WaiterRef> failedWaiters;
+    bool didFail = false;
     {
       std::lock_guard<std::mutex> lock(gen.mtx);
-      if (gen.execState != ChunkHolder::ExecState::WaitingLight ||
-          gen.generationId != lightGenId) {
+      if (!isMyLightStateLocked(gen)) {
         return;
       }
-      if (streamingShuttingDownAtomic_.load(std::memory_order_acquire)) {
+      gen.pendingLightServiceId = 0;
+      gen.pendingLightEpoch = 0;
+      gen.pendingLightGen = 0;
+      if (streamingShuttingDownAtomic_.load(std::memory_order_acquire) ||
+          gen.currentStage >= gen.effectiveTarget()) {
+        ++gen.generationId;
         gen.firstArmedNs = 0;
         gen.clearPinnedDeps();
         gen.execState = ChunkHolder::ExecState::Idle;
         markInactiveLocked(gen);
         return;
       }
-      shouldFail = true;
+      // 在同一 gen.mtx 临界区内原子完成失败态转换，杜绝取消+重投后被旧失败回调误杀。
+      failedWaiters = recordStageFailureLocked(*holder, gen, "light stage aborted");
+      didFail = true;
     }
-    if (shouldFail) {
-      auto w = recordStageFailure(*holder, "light stage aborted");
-      onHolderFailed(holder->pos(), "light stage aborted");
-      if (!w.empty())
-        notifyWaiters(w);
-    }
+    if (didFail)
+      propagateWaiterFailure(failedWaiters, "light stage aborted", holder->pos());
     return;
   }
 
-  auto proto = holder->protoShared();
   constexpr std::uint8_t kLightStage =
       static_cast<std::uint8_t>(ChunkStatusId::Light);
   std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;
+  std::vector<ChunkHolder::GenTaskState::WaiterRef> failedWaiters;
   bool enqueueNext = false;
   bool depFailed = false;
+  bool orphanUnload = false;
   std::uint8_t distBucket = kMaxDistBucket;
   bool residencyPath = false;
   std::uint32_t nextGenId = 0;
   std::uint64_t armedNs = 0;
-  {
-    std::lock_guard<std::mutex> lock(gen.mtx);
-    if (gen.execState != ChunkHolder::ExecState::WaitingLight ||
-        gen.generationId != lightGenId) {
-      // 已取消或被重装：绝不改写 ProtoChunk 状态，保持上一已完成等级。
+  std::uint64_t orphanGen = 0;
+
+  try {
+    {
+      std::lock_guard<std::mutex> lock(gen.mtx);
+      if (!isMyLightStateLocked(gen)) {
+        // 已取消或被重装：绝不改写 ProtoChunk 状态，保持上一已完成等级。
+        return;
+      }
+      orphanGen = gen.pendingLightGen;
+      gen.pendingLightServiceId = 0;
+      gen.pendingLightEpoch = 0;
+      gen.pendingLightGen = 0;
+      // 若在 Running -> WaitingLight 过渡窗内已被取消，绝不改写 ProtoChunk。
+      if (gen.currentStage >= gen.effectiveTarget()) {
+        ++gen.generationId;
+        gen.firstArmedNs = 0;
+        gen.clearPinnedDeps();
+        gen.execState = ChunkHolder::ExecState::Idle;
+        markInactiveLocked(gen);
+        orphanUnload = true;
+      } else {
+        // 锁序：gen.mtx -> chunkMtx_（与 takeProtoChunk / evictIdleOutsideRadius 一致），
+        // 防止回调写入已被摘除或失效的 ProtoChunk。
+        auto proto = holder->protoShared();
+        if (!proto || proto.get() != expectedProto || proto->isInvalidated()) {
+          ++gen.generationId;
+          gen.firstArmedNs = 0;
+          gen.clearPinnedDeps();
+          gen.execState = ChunkHolder::ExecState::Idle;
+          markInactiveLocked(gen);
+          orphanUnload = true;
+        } else {
+          applyLightSnapshotsToProtoChunk(*proto, blockSnap.get(), skySnap.get());
+          proto->setLightCorrect(complete);
+          if (complete && serviceId != 0 && lifecycleEpoch != 0)
+            proto->setLitLightIdentity(serviceId, lifecycleEpoch);
+          else
+            proto->clearLitLightIdentity();
+          proto->setPersistedStatus(ChunkStatusId::Light);
+          stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
+          gen.currentStage = kLightStage;
+          waiters = std::move(gen.waitersByStage[kLightStage]);
+          gen.waitersByStage[kLightStage].clear();
+          gen.depTargetCounts[kLightStage] = 0;
+          gen.recomputeDependentTargetLocked();
+          gen.clearPinnedDeps();
+          if (gen.dependencyFailed) {
+            failedWaiters = recordStageFailureLocked(
+                *holder, gen, "neighbor dependency stage failed");
+            depFailed = true;
+          } else if (kLightStage < gen.effectiveTarget()) {
+            // 交回 worldgen 线程池继续执行后续阶段（Spawn/Full），避免在光照线程上做任何重活或磁盘 I/O。
+            gen.execState = ChunkHolder::ExecState::Queued;
+            nextGenId = ++gen.generationId;
+            distBucket = gen.distBucket;
+            residencyPath = gen.residencyPath;
+            enqueueNext = true;
+          } else {
+            ++gen.generationId;
+            armedNs = gen.firstArmedNs;
+            gen.firstArmedNs = 0;
+            gen.execState = ChunkHolder::ExecState::Idle;
+            markInactiveLocked(gen);
+          }
+        }
+      }
+    }
+    if (orphanUnload) {
+      if (serviceId != 0 && lifecycleEpoch != 0 && chunkMap_ != nullptr &&
+          chunkMap_->world() != nullptr) {
+        if (auto light = chunkMap_->world()->lightServiceShared();
+            light && light->instanceId() == serviceId) {
+          light->unloadChunkIfEpoch(holder->pos().x, holder->pos().z,
+                                    lifecycleEpoch, orphanGen);
+        }
+      }
       return;
     }
-    if (proto) {
-      applyLightSnapshotsToProtoChunk(*proto, blockSnap.get(), skySnap.get());
-      proto->setLightCorrect(true);
-      proto->setLitByCurrentLightService(true);
-      proto->setPersistedStatus(ChunkStatusId::Light);
+    if (!waiters.empty())
+      notifyWaiters(waiters);
+    if (depFailed) {
+      propagateWaiterFailure(failedWaiters, "neighbor dependency stage failed",
+                             holder->pos());
+      return;
     }
-    stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
-    gen.currentStage = kLightStage;
-    waiters = std::move(gen.waitersByStage[kLightStage]);
-    gen.waitersByStage[kLightStage].clear();
-    gen.depTargetCounts[kLightStage] = 0;
-    gen.recomputeDependentTargetLocked();
-    gen.clearPinnedDeps();
-    if (gen.dependencyFailed) {
-      depFailed = true;
-    } else if (kLightStage < gen.effectiveTarget()) {
-      // 交回 worldgen 线程池继续执行后续阶段（Spawn/Full），避免在光照线程上做任何重活或磁盘 I/O。
-      gen.execState = ChunkHolder::ExecState::Queued;
-      nextGenId = ++gen.generationId;
-      distBucket = gen.distBucket;
-      residencyPath = gen.residencyPath;
-      enqueueNext = true;
+    if (enqueueNext) {
+      enqueueReady(holder, static_cast<std::uint8_t>(kLightStage + 1),
+                   distBucket, residencyPath, nextGenId);
     } else {
-      armedNs = gen.firstArmedNs;
-      gen.firstArmedNs = 0;
-      gen.execState = ChunkHolder::ExecState::Idle;
-      markInactiveLocked(gen);
+      onHolderProgressedOrIdle(holder, kLightStage, armedNs);
     }
-  }
-  if (!waiters.empty())
-    notifyWaiters(waiters);
-  if (depFailed) {
-    auto w = recordStageFailure(*holder, "neighbor dependency stage failed");
-    onHolderFailed(holder->pos(), "neighbor dependency stage failed");
-    if (!w.empty())
-      notifyWaiters(w);
-    return;
-  }
-  if (enqueueNext) {
-    enqueueReady(holder, static_cast<std::uint8_t>(kLightStage + 1), distBucket,
-                 residencyPath, nextGenId);
-  } else {
-    onHolderProgressedOrIdle(holder, kLightStage, armedNs);
+  } catch (const std::exception &ex) {
+    const std::string detail =
+        std::string("light completion exception: ") + ex.what();
+    std::vector<ChunkHolder::GenTaskState::WaiterRef> catchWaiters;
+    bool didFail = false;
+    {
+      std::lock_guard<std::mutex> lock(gen.mtx);
+      const bool stillWaiting = isMyLightStateLocked(gen);
+      const bool failedAfterQueue =
+          enqueueNext && gen.execState == ChunkHolder::ExecState::Queued &&
+          gen.generationId == nextGenId;
+      if (stillWaiting || failedAfterQueue) {
+        if (stillWaiting) {
+          if (auto proto = holder->protoShared();
+              proto && proto.get() == expectedProto && !proto->isInvalidated()) {
+            proto->setLightCorrect(false);
+            proto->clearLitLightIdentity();
+          }
+        }
+        catchWaiters = recordStageFailureLocked(*holder, gen, detail);
+        didFail = true;
+      }
+    }
+    if (didFail)
+      propagateWaiterFailure(catchWaiters, detail, holder->pos());
+  } catch (...) {
+    const std::string detail = "light completion unknown exception";
+    std::vector<ChunkHolder::GenTaskState::WaiterRef> catchWaiters;
+    bool didFail = false;
+    {
+      std::lock_guard<std::mutex> lock(gen.mtx);
+      const bool stillWaiting = isMyLightStateLocked(gen);
+      const bool failedAfterQueue =
+          enqueueNext && gen.execState == ChunkHolder::ExecState::Queued &&
+          gen.generationId == nextGenId;
+      if (stillWaiting || failedAfterQueue) {
+        if (stillWaiting) {
+          if (auto proto = holder->protoShared();
+              proto && proto.get() == expectedProto && !proto->isInvalidated()) {
+            proto->setLightCorrect(false);
+            proto->clearLitLightIdentity();
+          }
+        }
+        catchWaiters = recordStageFailureLocked(*holder, gen, detail);
+        didFail = true;
+      }
+    }
+    if (didFail)
+      propagateWaiterFailure(catchWaiters, detail, holder->pos());
   }
 }
 
@@ -1626,17 +1866,50 @@ BaseChunk *WorldGenScheduler::findChunk(ChunkTicketPos pos) const { return findC
 
 std::shared_ptr<ProtoChunk> WorldGenScheduler::takeProtoChunk(ChunkTicketPos pos) {
   auto holder = findHolder(pos);
-  auto proto = holder ? holder->protoShared() : nullptr;
-  if (!proto) return nullptr;
-  holder->markEvicted(); holder->resetChunk();
+  if (!holder) return nullptr;
+  std::shared_ptr<ProtoChunk> proto;
+  std::uint64_t pendingServiceId = 0;
+  std::uint64_t pendingEpoch = 0;
+  std::uint64_t pendingGen = 0;
+  if (auto *gen = holder->genState()) {
+    std::lock_guard<std::mutex> lock(gen->mtx);
+    proto = holder->protoShared();
+    if (!proto) return nullptr;
+    pendingServiceId = gen->pendingLightServiceId;
+    pendingEpoch = gen->pendingLightEpoch;
+    pendingGen = gen->pendingLightGen;
+    gen->pendingLightServiceId = 0;
+    gen->pendingLightEpoch = 0;
+    gen->pendingLightGen = 0;
+    ++gen->generationId;
+    ++gen->armSeq;
+    gen->arming = false;
+    gen->pendingDeps.store(0, std::memory_order_release);
+    gen->satisfiedDeps = 0;
+    gen->firstArmedNs = 0;
+    gen->clearPinnedDeps();
+    gen->execState = ChunkHolder::ExecState::Idle;
+    markInactiveLocked(*gen);
+    holder->markEvicted();
+    holder->resetChunk();
+  } else {
+    proto = holder->protoShared();
+    if (!proto) return nullptr;
+    holder->markEvicted();
+    holder->resetChunk();
+  }
   chunkMap_->eraseHolderIf(holder->key(), [&](ChunkHolder &h) { return &h == holder.get(); });
-  if (chunkMap_->world() != nullptr && chunkMap_->world()->lightService() != nullptr) {
-    if (proto->litByCurrentLightService() ||
-        (!chunkMap_->world()->isChunkLoaded(pos.x, pos.z) &&
-         chunkMap_->world()->lightService()->chunkEpoch(pos.x, pos.z) != 0)) {
-      chunkMap_->world()->lightService()->unloadChunk(pos.x, pos.z);
+  const std::uint64_t protoServiceId = proto->litLightServiceId();
+  const std::uint64_t protoEpoch = proto->litLightEpoch();
+  proto->clearLitLightIdentity();
+  if (chunkMap_->world() != nullptr) {
+    if (auto light = chunkMap_->world()->lightServiceShared()) {
+      if (protoServiceId == light->instanceId() && protoEpoch != 0) {
+        light->unloadChunkIfEpoch(pos.x, pos.z, protoEpoch);
+      } else if (pendingServiceId == light->instanceId() && pendingEpoch != 0) {
+        light->unloadChunkIfEpoch(pos.x, pos.z, pendingEpoch, pendingGen);
+      }
     }
-    proto->setLitByCurrentLightService(false);
   }
   return proto;
 }
@@ -1696,8 +1969,26 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
         gen->initialPersistedStage >=
             static_cast<std::uint8_t>(ChunkStatusId::Full);
     if (diskStore_ != nullptr && proto != nullptr &&
-        proto->persistedStatus() != ChunkStatusId::Empty && !immutableDiskFull)
+        proto->persistedStatus() != ChunkStatusId::Empty && !immutableDiskFull) {
+      // 逐出写盘前从实时 LightService 按精确 epoch 刷新最新跨界光照；
+      // 若边界仍未收敛或光照不完整，退回 isLightOn=0，防止旧暗边被固化为已完成。
+      if (proto->isLightCorrect() && proto->hasLitLightIdentity() &&
+          chunkMap_->world() != nullptr) {
+        if (auto light = chunkMap_->world()->lightServiceShared();
+            light && light->instanceId() == proto->litLightServiceId()) {
+          const auto ev = light->evictionSnapshotForEpoch(
+              holder->pos().x, holder->pos().z, proto->litLightEpoch());
+          if (ev.settled && ev.complete && ev.block &&
+              (!light->skyLightEnabled() || ev.sky)) {
+            applyLightSnapshotsToProtoChunk(*proto, ev.block.get(),
+                                            ev.sky.get());
+          } else {
+            proto->setLightCorrect(false);
+          }
+        }
+      }
       diskStore_->writeChunkAsync(holder->pos(), terrain::encodeChunkNbt(encodeProtoChunkToNbt(*proto)), static_cast<int>(std::time(nullptr)));
+    }
 
     bool canEvict = false;
     {
@@ -1707,13 +1998,15 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
     pinGuard.release();
     if (canEvict) {
       const ChunkTicketPos pos = holder->pos();
+      const std::uint64_t protoServiceId = proto ? proto->litLightServiceId() : 0;
+      const std::uint64_t protoEpoch = proto ? proto->litLightEpoch() : 0;
+      if (proto) proto->clearLitLightIdentity();
       chunkMap_->eraseHolderIf(holder->key(), [&](ChunkHolder &h) { return &h == holder.get() && h.evicted() && h.heldKind() == HeldChunkKind::Empty; });
-      if (chunkMap_->world() != nullptr &&
-          chunkMap_->world()->lightService() != nullptr &&
-          !chunkMap_->world()->isChunkLoaded(pos.x, pos.z)) {
-        if ((proto && proto->litByCurrentLightService()) ||
-            chunkMap_->world()->lightService()->chunkEpoch(pos.x, pos.z) != 0) {
-          chunkMap_->world()->lightService()->unloadChunk(pos.x, pos.z);
+      // 严禁在后台线程调用主线程专用的 World::isChunkLoaded()；直接按被摘除 Proto 的精确 (serviceId, epoch) 条件卸载。
+      if (protoServiceId != 0 && protoEpoch != 0 && chunkMap_->world() != nullptr) {
+        if (auto light = chunkMap_->world()->lightServiceShared();
+            light && light->instanceId() == protoServiceId) {
+          light->unloadChunkIfEpoch(pos.x, pos.z, protoEpoch);
         }
       }
       if (evictedOut != nullptr) evictedOut->push_back(pos);

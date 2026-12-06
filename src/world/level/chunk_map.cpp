@@ -204,7 +204,8 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->loaded = true;
   worldChunk->inhabitedTime = proto->inhabitedTime();
   worldChunk->setLightCorrect(proto->isLightCorrect());
-  worldChunk->setLitByCurrentLightService(proto->litByCurrentLightService());
+  worldChunk->setLitLightIdentity(proto->litLightServiceId(),
+                                  proto->litLightEpoch());
 
   const int count = worldChunk->sectionCount();
   const int protoSections = proto->sectionCount();
@@ -300,7 +301,18 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
         worldgen::cloneChunkStructureDataRaw(proto->structureStartsRaw()));
   }
 
-  if (proto->isLightCorrect() && !proto->litByCurrentLightService()) {
+  bool matchesLiveLightService = false;
+  if (proto->isLightCorrect() && proto->hasLitLightIdentity() &&
+      owner_ != nullptr && owner_->world() != nullptr) {
+    if (LightService *light = owner_->world()->lightService()) {
+      matchesLiveLightService =
+          proto->litLightServiceId() == light->instanceId() &&
+          light->chunkEpoch(pos_.x, pos_.z) == proto->litLightEpoch();
+    }
+  }
+  if (!matchesLiveLightService)
+    worldChunk->clearLitLightIdentity();
+  if (proto->isLightCorrect() && !matchesLiveLightService) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;
     for (int i = 0; i < protoSections; ++i) {
