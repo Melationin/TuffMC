@@ -36,8 +36,6 @@ class World;
 
 namespace worldgen {
 class ChunkGenerator;
-class GeneratedLightQueue;
-class LightOpticalContext;
 class WorldGenScheduler;
 struct WorldGenSchedulerConfig {
   std::size_t threadCount = 0; // 0 = auto hardware_concurrency()
@@ -45,7 +43,6 @@ struct WorldGenSchedulerConfig {
   std::size_t maxInFlightResidency = 0; // 0 = auto clamp(threadCount*3, 16, 64)
   std::size_t maxInFlightBuffer = 0;    // 0 = auto clamp(threadCount*2, 8, 32)
   std::size_t batchWavefrontLimit = 0;  // 0 = auto clamp(threadCount*4, 32, 128)
-  bool asyncWorldGenLight = true;       // true = non-blocking InitializeLight/Light -> LightService (SPAWN uses sky-column fallback); false = inline worker light
   bool encodeResidencyRoot = true;      // false = skip encoding ProtoChunk -> nbt::RootTag on FULL completion (WorldChunkManager snapshots WorldChunk directly on save)
 };
 } // namespace worldgen
@@ -348,8 +345,6 @@ public:
   worldgen::WorldGenScheduler &enableWorldGen(
       worldgen::ChunkGenerator &generator, std::int64_t worldSeed,
       RawChunkStore *diskStore = nullptr,
-      std::shared_ptr<worldgen::LightOpticalContext> lightContext = {},
-      worldgen::GeneratedLightQueue *lightQueue = nullptr,
       worldgen::WorldGenSchedulerConfig config = {});
   void disableWorldGen();
   worldgen::WorldGenScheduler *scheduler() noexcept { return scheduler_.get(); }

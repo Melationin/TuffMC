@@ -260,9 +260,9 @@ private:
 
 WorldGenScheduler::WorldGenScheduler(
     ChunkMap &chunkMap, ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore,
-    std::shared_ptr<LightOpticalContext> lightContext, GeneratedLightQueue *lightQueue, WorldGenSchedulerConfig config)
+    WorldGenSchedulerConfig config)
     : chunkMap_(&chunkMap), generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
-      lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
+      config_(config),
       tagBundle_(chunkMap_->world() ? chunkMap_->world()->tagBundlePtr() : vanillaTagBundle()),
       hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(chunkMap_->world() ? chunkMap_->world()->blockTagRevision() : 0),
@@ -270,11 +270,11 @@ WorldGenScheduler::WorldGenScheduler(
 
 WorldGenScheduler::WorldGenScheduler(
     ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore, World *residentWorld,
-    std::shared_ptr<LightOpticalContext> lightContext, GeneratedLightQueue *lightQueue, WorldGenSchedulerConfig config)
+    WorldGenSchedulerConfig config)
     : ownedChunkMap_(residentWorld ? nullptr : std::make_unique<ChunkMap>(nullptr)),
       chunkMap_(residentWorld ? &residentWorld->chunkMap() : ownedChunkMap_.get()),
       generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
-      lightContext_(std::move(lightContext)), lightQueue_(lightQueue), config_(config),
+      config_(config),
       tagBundle_(residentWorld ? residentWorld->tagBundlePtr() : vanillaTagBundle()),
       hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(residentWorld ? residentWorld->blockTagRevision() : 0),
@@ -1061,15 +1061,10 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
     }
   }
   const SpawnContext spawnCtx = generator_.spawnContext();
-  const bool skyEnabled =
-      lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
-  auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, *proto, std::move(squareCache), radius, worldSeed_,
-                        std::move(pinned), skyEnabled, std::move(optical),
+                        std::move(pinned), spawnCtx.skyLightEnabled, nullptr,
                         tagBundle(), std::move(readOnlyCache));
-  executeChunkGenerationStep(generator_, region, *proto, nextStage, worldSeed_, lightContext_.get(),
-                             lightQueue_, chunkMap_->world() == nullptr ? centerShared : nullptr,
-                             config_.asyncWorldGenLight);
+  executeChunkGenerationStep(generator_, region, *proto, nextStage, worldSeed_);
 }
 
 void WorldGenScheduler::notifyWaiters(std::vector<ChunkHolder::GenTaskState::WaiterRef> &waiters) {

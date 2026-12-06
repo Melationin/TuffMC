@@ -100,8 +100,6 @@ public:
     std::uint64_t skyWorkerAffinityRequested = 0;
     std::uint64_t skyWorkerAffinityMask = 0;
     std::uint32_t skyWorkerAffinityError = 0;
-    // 几何直读源重定向次数（ProtoChunk 句柄 -> World/ChunkMap 直读，不重算光照）。
-    std::uint64_t rebindings = 0;
   };
 
   explicit LightService(int minBlockSectionY, int blockSectionCount,
@@ -115,15 +113,6 @@ public:
   bool skyLightEnabled() const noexcept;
   // 提交区块加载或重载输入；有效更新会按区块合并，不会因队列容量受限而拒收，仅在服务正在关闭或输入非法时返回 0。
   std::uint64_t submitChunk(LightChunkInput input);
-  // 把已注册几何、停在“未计算”的区块推进到“完整”：登记一次首次计算请求，
-  // 返回请求序号（0 表示区块未注册或服务正在关闭）。与 `submitChunk` 一样只在
-  // 主线程调用；真正的播种与传播由工作线程在下一批执行。
-  std::uint64_t requestChunkCompute(int chunkX, int chunkZ);
-  // 把已注册区块的几何直读源从生成期的 ProtoChunk 句柄切换为 directWorld
-  // （World/ChunkMap 直读），保留已发布的各光照层、协议基准与天空光列源。用于
-  // 零拷贝晋升：区段内容不变，因此不需要重算；返回请求序号（0 表示区块未注册、
-  // 没有可用的直读回调或服务正在关闭，此时调用方应退回整块重提交）。
-  std::uint64_t rebindChunkGeometry(int chunkX, int chunkZ);
   // 热路径上的无锁方块单元变更投递入口，记录内仅含坐标与原始状态 ID，工作线程负责一切光学解析；环形缓冲区满时会自动扩容并合并到待处理工作中而不会静默丢弃。返回分配的单调请求序号（被拒绝时返回 0）。
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
@@ -149,10 +138,6 @@ public:
   struct ChunkStatus {
     bool loaded = false;
     bool pending = false;
-    // 三态模型：`loaded == false` 为“不可访问”；`needsCompute`（几何已注册、
-    // 从未算过）或 `needsUpdate`（已完整、边界变脏待重算）为“未计算”；
-    // 两者皆假且 `pending == false` 为“完整”。
-    bool needsCompute = false;
     bool needsUpdate = false;
     bool blockComplete = false;
     bool skyComplete = false;

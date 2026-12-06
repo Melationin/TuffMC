@@ -1,7 +1,6 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/light/light.hpp"
 #include "tuff/world/light/chunk_input.hpp"
-#include "tuff/world/light/initial_chunk_lighter.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
 #include "tuff/world/chunk/storage.hpp"
 
@@ -2833,126 +2832,8 @@ void lowMemoryDirectLightParityAndConcurrency() {
 }
 } // namespace
 
-// 三态模型：Deferred 提交只注册几何（未计算），requestChunkCompute 把它推进到完整。
-void deferredComputeStates() {
-  LightService service(-1, 1, LightWorkerOptions{1000, 16, false, true});
-  LightChunkInput deferred = chunkFixture(0, 0, -1, 1);
-  deferred.completion = LightChunkInput::Completion::Deferred;
-  require(service.submitChunk(std::move(deferred)) != 0,
-          "deferred submission is accepted");
-  require(service.waitIdleForTesting(), "deferred registration settles");
-
-  // 未计算：几何已注册，但没有光照壳，也不发布任何快照。
-  auto status = service.chunkStatus(0, 0);
-  require(status.loaded && status.needsCompute && !status.needsUpdate &&
-              status.pending && !status.complete,
-          "deferred chunk is registered but still needs compute");
-  require(!service.isChunkSettled(0, 0),
-          "deferred chunk is not settled before its first compute");
-  service.drainPublished();
-  require(service.latestLayerChunk(LightLayer::Block, 0, 0) == nullptr,
-          "deferred registration publishes no light");
-
-  // 未计算 → 完整：首次计算后发布完整光照。
-  require(service.requestChunkCompute(0, 0) != 0,
-          "compute request is accepted for a registered chunk");
-  require(service.waitIdleForTesting(), "first compute completes");
-  service.drainPublished();
-  const auto lit = service.latestLayerChunk(LightLayer::Block, 0, 0);
-  require(lit && lit->propagationComplete && lit->protocolReady,
-          "first compute publishes a complete block-light snapshot");
-  require(lit->section(-1)->light(LightLayer::Block, 1, 2, 3) == 15,
-          "first compute seeds the emitting block");
-  status = service.chunkStatus(0, 0);
-  require(!status.needsCompute && !status.needsUpdate && status.complete,
-          "first compute moves the chunk to complete");
-  require(service.isChunkSettled(0, 0), "computed chunk is settled");
-
-  // 未注册的区块不能请求计算。
-  require(service.requestChunkCompute(7, 7) == 0,
-          "compute request on an unknown chunk is rejected");
-}
-
-// 计算请求必须与同区块已排队的 load 合并，而不是把它覆盖掉。
-void computeRequestMergesWithPendingLoad() {
-  LightService service(-1, 1, LightWorkerOptions{1000, 16, true, false});
-  LightChunkInput input = chunkFixture(0, 0, -1, 1);
-  input.completion = LightChunkInput::Completion::Deferred;
-  require(service.submitChunk(std::move(input)) != 0,
-          "deferred load is queued while paused");
-  require(service.requestChunkCompute(0, 0) != 0,
-          "compute request is queued behind the load");
-  service.resumeForTesting();
-  require(service.waitIdleForTesting(), "merged load and compute settle");
-  service.drainPublished();
-  const auto lit = service.latestLayerChunk(LightLayer::Block, 0, 0);
-  require(lit != nullptr,
-          "compute request must not overwrite the pending load");
-  require(lit->section(-1)->light(LightLayer::Block, 1, 2, 3) == 15,
-          "merged request computes the registered geometry");
-  require(service.isChunkSettled(0, 0), "merged chunk reaches complete");
-}
-
-// 外部安装（生成器 -> 独立 World）必须把光照几何直读源从 ProtoChunk 句柄重定基到
-// World/ChunkMap 直读，而不是整块重算：已发布层与协议基准保留，ProtoChunk 句柄释放。
-void installRebindsLightGeometryWithoutRecompute() {
-  World world(-64, 320);
-  LightWorkerOptions options;
-  options.batchWindowMs = 0;
-  world.enableLighting(options);
-  auto *service = world.lightService();
-
-  auto proto = std::make_shared<worldgen::ProtoChunk>(ChunkTicketPos{0, 0}, -64,
-                                                      384);
-  require(proto->setBlockState(3, 64, 5,
-                               BlockState("minecraft:glowstone")).has_value(),
-          "proto accepts a light source");
-
-  auto input =
-      buildLightChunkInput(*proto, std::nullopt, /*deferCompute=*/true, proto);
-  require(service->submitChunk(std::move(input)) != 0,
-          "generation-time geometry registers against the ProtoChunk handle");
-  require(service->requestChunkCompute(0, 0) != 0, "first compute requested");
-  require(service->waitIdleForTesting(), "generation-time light settles");
-  service->drainPublished();
-  const auto before = service->latestLayerChunk(LightLayer::Block, 0, 0);
-  require(before != nullptr && blockLightAt(before, 3, 64, 5) == 15,
-          "proto geometry produced block light");
-  const LightService::Stats statsBefore = service->stats();
-  require(statsBefore.rebindings == 0, "no rebinding before install");
-
-  require(world.installGeneratedProtoChunk(proto),
-          "external install promotes the proto");
-  require(service->waitIdleForTesting(), "rebinding command drains");
-  const auto after = service->latestLayerChunk(LightLayer::Block, 0, 0);
-  require(after == before,
-          "install rebinding keeps the published light revision");
-  require(service->stats().rebindings == statsBefore.rebindings + 1,
-          "install rebinds the geometry source exactly once");
-  require(service->stats().published == statsBefore.published,
-          "install rebinding publishes no new light");
-  require(service->stats().rejected == statsBefore.rejected,
-          "install rebinding needs no fallback reload");
-  require(proto.use_count() == 1,
-          "light worker released the ProtoChunk handle after rebinding");
-  require(blockLightAt(after, 3, 64, 5) == 15 &&
-              blockLightAt(after, 4, 64, 5) == 14,
-          "block light values survive the rebind");
-
-  require(world.setBlock({6, 64, 5}, BlockState("minecraft:glowstone")),
-          "installed chunk accepts a runtime light source");
-  require(service->waitIdleForTesting(), "post-install edit settles");
-  service->drainPublished();
-  const auto edited = service->latestLayerChunk(LightLayer::Block, 0, 0);
-  require(edited != before && edited->revision > before->revision,
-          "post-install edits publish a newer revision");
-  require(blockLightAt(edited, 6, 64, 5) == 15,
-          "direct World geometry keeps light live after rebinding");
-  world.disableLighting();
-}
-
-void precomputedAdoptionAndOcclusionTable() {
-  // 1) 54x54 静态遮挡表与 BlockLightProperties 全方向一致。
+void occlusionShapeIdTableMatchesProperties() {
+  // 54x54 静态遮挡表与 BlockLightProperties 全方向一致。
   const auto air = lightPropertiesOf(airState());
   const auto stone = lightPropertiesOf(BlockState("minecraft:stone"));
   const auto topSlab =
@@ -2991,136 +2872,6 @@ void precomputedAdoptionAndOcclusionTable() {
           "extended north piston occludes light entering from North");
   require(!lightFaceShapesOcclude(air, extPiston, LightDirection::South),
           "extended north piston leaves South open");
-
-  // 2) PrecomputedChunkLight 零拷贝采纳（无 BFS + 即时唤醒 + rebind + 增量编辑等价）。
-  World preWorld(-64, 320);
-  LightWorkerOptions fastOpts;
-  fastOpts.batchWindowMs = 30; // 验证 precomputedLight 绕过 30ms 合批等待立即发布
-  preWorld.enableLighting(fastOpts);
-  auto *preSvc = preWorld.lightService();
-
-  World refWorld(-64, 320);
-  LightWorkerOptions refOpts;
-  refOpts.batchWindowMs = 0;
-  refWorld.enableLighting(refOpts);
-  auto *refSvc = refWorld.lightService();
-
-  auto proto =
-      std::make_shared<worldgen::ProtoChunk>(ChunkTicketPos{0, 0}, -64, 384);
-  for (int x = 0; x < 8; ++x)
-    for (int z = 0; z < 16; ++z)
-      proto->setBlockState(x, 70, z, BlockState("minecraft:stone"));
-  proto->setBlockState(8, 64, 8, BlockState("minecraft:glowstone"));
-  proto->setBlockState(8, 68, 8,
-                       BlockState("minecraft:stone_slab").with("type", "top"));
-
-  auto pre = computeInitialChunkLight(
-      {nullptr, nullptr, nullptr, nullptr, proto.get(), nullptr, nullptr, nullptr,
-       nullptr},
-      *preSvc->opticalTable(), true);
-  require(pre && pre->isLightOn && pre->hasSkySources &&
-              pre->unsupportedCells == 0,
-          "initial lighter produced valid precomputed chunk light");
-
-  const std::uint64_t tStart = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
-  const std::uint64_t gen = preSvc->submitChunk(
-      buildLightChunkInput(*proto, std::nullopt, false, proto, pre));
-  require(gen != 0, "precomputed chunk submitted");
-  require(preSvc->waitForChunk(0, 0, gen, std::chrono::milliseconds{500}),
-          "precomputed chunk settles via immediate wakeup");
-  const std::uint64_t tEnd = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
-  require(tEnd - tStart < 25,
-          "precomputedLight bypassed the 30ms batch window");
-  require(preSvc->stats().lightQueueEntries == 0,
-          "precomputedLight adopted with zero BFS entries");
-  require(preSvc->isChunkSettled(0, 0), "precomputed chunk is settled");
-  preWorld.drainLightPublications();
-
-  const auto adoptedBlock = preSvc->latestLayerChunk(LightLayer::Block, 0, 0);
-  const auto adoptedSky = preSvc->latestLayerChunk(LightLayer::Sky, 0, 0);
-  require(adoptedBlock && adoptedBlock->protocolReady &&
-              adoptedBlock->blockLightComplete,
-          "adopted block snapshot is protocolReady");
-  require(adoptedSky && adoptedSky->protocolReady &&
-              adoptedSky->skyLightComplete,
-          "adopted sky snapshot is protocolReady");
-
-  // 对比无 precomputedLight 的标准 LightService 路径：
-  auto refProto =
-      std::make_shared<worldgen::ProtoChunk>(ChunkTicketPos{0, 0}, -64, 384);
-  for (int x = 0; x < 8; ++x)
-    for (int z = 0; z < 16; ++z)
-      refProto->setBlockState(x, 70, z, BlockState("minecraft:stone"));
-  refProto->setBlockState(8, 64, 8, BlockState("minecraft:glowstone"));
-  refProto->setBlockState(8, 68, 8,
-                          BlockState("minecraft:stone_slab").with("type", "top"));
-  require(refWorld.installGeneratedProtoChunk(refProto),
-          "reference world installs proto");
-  require(refSvc->flushAndWait(), "reference light converges");
-  refWorld.drainLightPublications();
-
-  require(preWorld.installGeneratedProtoChunk(proto),
-          "precomputed proto installs into World via rebind");
-  require(preSvc->waitIdleForTesting(), "rebind drains");
-  require(preSvc->stats().rebindings == 1 &&
-              preSvc->stats().lightQueueEntries == 0,
-          "rebind did not recompute precomputed chunk");
-
-  for (int y : {63, 64, 65, 68, 69, 70, 71}) {
-    for (int z = 0; z < 16; ++z) {
-      for (int x = 0; x < 16; ++x) {
-        require(preWorld.getBrightness({x, y, z}, 0) ==
-                    refWorld.getBrightness({x, y, z}, 0),
-                "adopted initial block & sky brightness match reference");
-      }
-    }
-  }
-
-  // 运行时增量编辑（方块光 + 天空光遮挡解除）应保持完全一致。
-  preWorld.setBlock({8, 66, 8}, BlockState("minecraft:glowstone"));
-  refWorld.setBlock({8, 66, 8}, BlockState("minecraft:glowstone"));
-  preWorld.setBlock({4, 70, 4}, airState());
-  refWorld.setBlock({4, 70, 4}, airState());
-  require(preSvc->flushAndWait(), "preWorld runtime edit settles");
-  require(refSvc->flushAndWait(), "refWorld runtime edit settles");
-  preWorld.drainLightPublications();
-  refWorld.drainLightPublications();
-
-  for (int y : {63, 64, 66, 68, 69, 70, 71}) {
-    for (int z = 0; z < 16; ++z) {
-      for (int x = 0; x < 16; ++x) {
-        require(preWorld.getBrightness({x, y, z}, 0) ==
-                    refWorld.getBrightness({x, y, z}, 0),
-                "incremental block & sky edits after adoption match reference");
-      }
-    }
-  }
-
-  // unsupportedCells > 0 时 protocolReady 必须保持 false。
-  auto badPre = std::make_shared<PrecomputedChunkLight>(*pre);
-  badPre->unsupportedCells = 3;
-  LightChunkInput badInput =
-      buildLightChunkInput(*proto, std::nullopt, false, nullptr, badPre);
-  badInput.chunkX = 3;
-  badInput.chunkZ = 3;
-  badInput.lifecycleEpoch = 99;
-  LightService isolated(-4, 24, refOpts);
-  auto dummy =
-      std::make_shared<worldgen::ProtoChunk>(ChunkTicketPos{3, 3}, -64, 384);
-  badInput.chunkHandle = dummy;
-  require(isolated.submitChunk(std::move(badInput)) != 0,
-          "precomputed chunk with unsupported cells accepted");
-  require(isolated.flushAndWait(), "isolated service settles");
-  isolated.drainPublished();
-  const auto badSnap = isolated.latestLayerChunk(LightLayer::Block, 3, 3);
-  require(badSnap && !badSnap->protocolReady && badSnap->unsupportedCells == 3,
-          "precomputed chunk with unsupportedCells > 0 stays protocolReady == false");
 }
 
 void unloadedChunksShrinkHistoricalVersionMapsAndAdvanceEpoch() {
@@ -3444,11 +3195,8 @@ int main(int argc, char **argv) {
     runTest(pausedWorldRecoveryAndImport);
     runTest(persistedLightReuseNeighborPropagationAndStatus);
     runTest(persistedNeighborsSkipRedundantSeedingAndEditPropagates);
-    runTest(deferredComputeStates);
-    runTest(computeRequestMergesWithPendingLoad);
     runTest(lowMemoryDirectLightParityAndConcurrency);
-    runTest(installRebindsLightGeometryWithoutRecompute);
-    runTest(precomputedAdoptionAndOcclusionTable);
+    runTest(occlusionShapeIdTableMatchesProperties);
     runTest(unloadedChunksShrinkHistoricalVersionMapsAndAdvanceEpoch);
     runTest(persistedChunkPropagatedFromNeighborPropagatesToNextPersistedNeighbor);
     runTest(explicitReusedEpochRejectsStalePreviousLifecycleSnapshots);

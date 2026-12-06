@@ -940,8 +940,7 @@ BenchmarkCorpus buildCorpus(const Options &opts, const SupportedPalette &pal) {
     const unsigned hw = std::thread::hardware_concurrency();
     cfg.threadCount = hw > 0 ? hw : 4;
     worldgen::WorldGenScheduler scheduler(
-        generator, static_cast<std::int64_t>(opts.seed), nullptr, nullptr,
-        nullptr, nullptr, cfg);
+        generator, static_cast<std::int64_t>(opts.seed), nullptr, nullptr, cfg);
 
     std::vector<worldgen::ChunkBatchRequest> reqs;
     reqs.reserve(static_cast<std::size_t>(opts.chunks));

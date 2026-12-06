@@ -1468,9 +1468,8 @@ void NoiseBasedChunkGenerator::spawnOriginalMobs(WorldGenRegion &region,
     return;
   }
 
-  // 光照可用性诊断：asyncWorldGenLight=true（默认）时 Light 阶段只把工作投递给
-  // LightService，SPAWN 不阻塞等待，而是由 WorldGenRegion::lightAt 走零开销垂直
-  // 天空柱亮度估算；这里记录未持有完整生成期光照的区块数。
+  // 光照可用性诊断：生成期尚未持有完整光照数据时，SPAWN 由 WorldGenRegion::lightAt
+  // 走零开销垂直天空柱亮度估算；这里记录未持有完整生成期光照的区块数。
   noteChunkGenerationSpawnLightAvailability(region.hasLightData());
 
   // 26.1：`new WorldgenRandom(new LegacyRandomSource(generateUniqueSeed()))` 后

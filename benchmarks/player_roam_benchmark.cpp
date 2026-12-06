@@ -430,8 +430,6 @@ int main(int argc, char **argv) {
           *preWorld, workDir / "region", viewDistance, viewDistance,
           EntityChunkDataProbe{}, std::shared_ptr<RawEntityStore>{}, generator);
       preMgr->setGenerationThreads(genThreads);
-      // 预生成阶段使用生成线程同步内联算光，确保常驻区块与外圈缓冲 ProtoChunk 落盘均携带 isLightOn=1。
-      preMgr->setAsyncWorldGenLight(false);
       preMgr->setSaveOnlyOnUnload(true);
 
       std::vector<ChunkTicketPos> prePlayers;
@@ -586,7 +584,6 @@ int main(int argc, char **argv) {
         noWorldgenRoam ? std::shared_ptr<ChunkGenerator>{} : generator);
     if (!noWorldgenRoam) {
       manager->setGenerationThreads(genThreads);
-      manager->setAsyncWorldGenLight(true);
     }
     manager->setSaveOnlyOnUnload(true);
 

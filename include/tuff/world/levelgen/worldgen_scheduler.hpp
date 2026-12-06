@@ -86,16 +86,12 @@ public:
   // Embedded construction inside `ChunkMap`.
   WorldGenScheduler(ChunkMap &chunkMap, ChunkGenerator &generator,
                     std::int64_t worldSeed, RawChunkStore *diskStore = nullptr,
-                    std::shared_ptr<LightOpticalContext> lightContext = {},
-                    GeneratedLightQueue *lightQueue = nullptr,
                     WorldGenSchedulerConfig config = {});
 
   // Standalone construction (tests/benchmarks; shares `residentWorld->chunkMap()` if non-null).
   WorldGenScheduler(ChunkGenerator &generator, std::int64_t worldSeed,
                     RawChunkStore *diskStore = nullptr,
                     World *residentWorld = nullptr,
-                    std::shared_ptr<LightOpticalContext> lightContext = {},
-                    GeneratedLightQueue *lightQueue = nullptr,
                     WorldGenSchedulerConfig config = {});
   ~WorldGenScheduler();
 
@@ -237,8 +233,6 @@ private:
   ChunkGenerator &generator_;
   std::int64_t worldSeed_ = 0;
   RawChunkStore *diskStore_ = nullptr;
-  std::shared_ptr<LightOpticalContext> lightContext_;
-  GeneratedLightQueue *lightQueue_ = nullptr;
   WorldGenSchedulerConfig config_;
   mutable std::mutex tagBundleMutex_;
   std::shared_ptr<const WorldTagBundle> tagBundle_;

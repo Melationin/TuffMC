@@ -369,23 +369,8 @@ struct PersistedChunkLight {
   std::vector<PersistedLightSection> sections;
 };
 
-// 生成期 3x3 并行初始光照直接算出的整区块光照载荷；`LightService` 收到后零拷贝采纳其 `PackedPagePtr`，不再跑 BFS。
-struct PrecomputedChunkLight {
-  bool isLightOn = false;
-  bool skyLightEnabled = true;
-  std::uint32_t unsupportedCells = 0;
-  // Length = blockSectionCount + 2, indexed by sectionY - (minBlockSectionY - 1)
-  std::vector<LightLayerSnapshot> blockLayers;
-  std::vector<LightLayerSnapshot> skyLayers;
-  // 256-column sky entry heights matching SkyLightEngine (z * 16 + x), valid when hasSkySources == true
-  std::array<int, 256> skySources{};
-  bool hasSkySources = false;
-  // Bit i (0..blockSectionCount-1) = blockSection i has nonEmpty > 0
-  std::uint64_t nonEmptySectionMask = 0;
-};
-
 // 主线程向 `LightService::submitChunk` 提交区块加载/重载时使用的输入载荷。
-// 只登记元数据：`chunkHandle`（生成期 ProtoChunk）或 `(chunkX, chunkZ)` 经 `World` 直读回调取几何。
+// 只登记元数据：`chunkHandle`（独立单测/基准区块句柄）或 `(chunkX, chunkZ)` 经 `World` 直读回调取几何。
 struct LightChunkInput {
   int chunkX = 0;
   int chunkZ = 0;
@@ -393,19 +378,10 @@ struct LightChunkInput {
   std::uint64_t lifecycleEpoch = 0;
   int minBlockSectionY = 0;
   int blockSectionCount = 0;
-  // 非空时工作线程直接读这个区块的区段（生成期 `ProtoChunk`），句柄同时保活；
+  // 非空时工作线程直接读这个区块的区段，句柄同时保活；
   // 为空时按 `(chunkX, chunkZ)` 通过 `World` 直读回调取几何。
   std::shared_ptr<const BaseChunk> chunkHandle;
   std::optional<PersistedChunkLight> persistedLight;
-  std::shared_ptr<const PrecomputedChunkLight> precomputedLight;
-  // 本次提交如何推进到“完整区块”：
-  //   Immediate —— 立即在工作线程计算（默认）。
-  //   Deferred  —— 只注册几何与空壳，区块停在“未计算”，由
-  //                `LightService::requestChunkCompute()` 触发首次计算。
-  // 若 `persistedLight.isLightOn` 为真，则总是走“直接完整”（装填存档半字节、
-  // 不跑 BFS），与本字段无关。
-  enum class Completion { Immediate, Deferred };
-  Completion completion = Completion::Immediate;
 
   // 光照区块段比方块区块段在上下各多 1 个缓冲区段（对应原版 `minSection - 1 .. maxSection + 1`）。
   int minLightSectionY() const { return minBlockSectionY - 1; }

@@ -1921,7 +1921,6 @@ void SurfaceSystem::buildSurface(
             }
           }
         }
-        chunk.bumpBlockMutationSeq();
         if (surfHChanged)
           surfH[colIdx] = chunk.getHeight(HeightmapType::WorldSurfaceWG, x, z);
       }

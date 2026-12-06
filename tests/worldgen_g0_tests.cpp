@@ -318,50 +318,20 @@ void testPipelineWithLightService() {
   world.enableLighting(opts);
 
   TestTerrainGenerator gen;
-  auto lightContext = std::make_shared<LightOpticalContext>();
-  lightContext->set(world.lightService()->opticalTable(),
-                    world.lightService()->skyLightEnabled());
-  GeneratedLightQueue lightQueue;
-  ChunkGenerationPipeline pipe(gen, 123456789LL, nullptr, &world, lightContext,
-                               &lightQueue, /*asyncWorldGenLight=*/false);
+  ChunkGenerationPipeline pipe(gen, 123456789LL, nullptr, &world);
   BaseChunk &litChunk = pipe.ensureStatus({0, 0}, ChunkStatusId::Light);
-  // Light 阶段完成并行 3x3 初始光照计算并产出 PrecomputedChunkLight。
-  require(litChunk.isLightCorrect(),
-          "ChunkStatusId::Light completes parallel initial light computation");
-
-  // 生成期只投递纯值输入；LightService 的提交在主线程 pump 里完成。
-  require(lightQueue.size() > 0, "pipeline queued generation-time light work");
-  for (GeneratedLightWork &work : lightQueue.drain()) {
-    if (work.compute) {
-      require(world.requestGeneratedChunkLightCompute(work.position.x,
-                                                      work.position.z) != 0,
-              "compute request accepted");
-    } else {
-      require(world.submitGeneratedChunkLight(std::move(work.input)) != 0,
-              "geometry submission accepted");
-    }
-  }
-
-  auto *proto =
-      litChunk.isProtoChunk() ? static_cast<ProtoChunk *>(&litChunk) : nullptr;
-  require(proto != nullptr, "chunk before Full must be ProtoChunk");
-  const int topSecIdx = proto->sectionIndex(64);
+  require(litChunk.isProtoChunk(), "chunk before Full must be ProtoChunk");
   require(world.lightService() != nullptr, "light service is attached");
 
-  // 流水线已经继续往下走了，这里才回头等引擎把这一块算完。
+  require(pipe.generateAndInstallIntoWorld({0, 0}, world),
+          "install Full chunk into World");
   world.lightService()->flushAndWait();
   world.drainLightPublications();
   require(world.lightService()->isChunkSettled(0, 0),
-          "async light reaches complete after the pipeline moved on");
+          "LightService reaches complete after World install");
   require(world.lightService()->latestLayerChunk(LightLayer::Sky, 0, 0) !=
               nullptr,
-          "Light engine publishes sky layer for the generated chunk");
-  (void)topSecIdx;
-
-  require(pipe.generateAndInstallIntoWorld({0, 0}, world),
-          "install lit Full chunk into World");
-  world.lightService()->flushAndWait();
-  world.drainLightPublications();
+          "Light engine publishes sky layer for the installed chunk");
 
   // Open sky at y=64 above grass_block at y=63 has sky light 15; underground carved cave (4,10,7) has 0.
   require(world.getBrightness({0, 64, 0}, 0) == 15,

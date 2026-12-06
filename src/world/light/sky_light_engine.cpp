@@ -1953,16 +1953,8 @@ void SkyLightPropagator::propagateIncreaseBoundary(
     const SectionCacheEntry &toEntry =
         sameSection ? *fromEntry : lookupSection(to);
     if (!toEntry.snapshot) {
-      if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z) {
-        // 目标区块“未计算”：记进收件箱，等它计算时再应用。
-        const auto &toState = stateAt(to);
-        const int incoming = fromLevel - lightOpacity(toState);
-        if (incoming > 0 &&
-            owner.deferIncoming(true, to, direction,
-                                static_cast<std::uint8_t>(incoming)))
-          continue;
+      if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z)
         ++owner.unloadedNeighborSkips;
-      }
       continue;
     }
     const int toLevel = storedLevelInEntry(toEntry, to);
@@ -2059,16 +2051,8 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
     const SectionCacheEntry &toEntry =
         sameSection ? *fromEntry : lookupSection(to);
     if (!toEntry.snapshot) {
-      if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z) {
-        // 目标区块“未计算”：记进收件箱，等它计算时再应用。
-        const auto &toState = stateAt(to);
-        const int incoming = fromLevel - lightOpacity(toState);
-        if (incoming > 0 &&
-            owner.deferIncoming(true, to, direction,
-                                static_cast<std::uint8_t>(incoming)))
-          continue;
+      if ((to.x >> 4) != fromSec.x || (to.z >> 4) != fromSec.z)
         ++owner.unloadedNeighborSkips;
-      }
       continue;
     }
     const int toLevel = storedLevelInEntry(toEntry, to);
@@ -2227,16 +2211,6 @@ void SkyLightPropagator::propagateFromEmptySections(LightPos to, int direction,
     }
     --sectionY;
   }
-}
-
-void SkyLightPropagator::applyDeferred(LightPos position, std::uint8_t level) {
-  if (!sectionAt(position))
-    return;
-  if (storedLevel(position) >= static_cast<int>(level))
-    return;
-  if (!setStoredLevel(position, level))
-    return;
-  enqueueIncrease(position, level, 63, emptyShape(stateAt(position)), false);
 }
 
 void SkyLightPropagator::enqueueIncrease(LightPos position, std::uint8_t level,

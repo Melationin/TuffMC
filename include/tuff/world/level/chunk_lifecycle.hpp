@@ -227,10 +227,6 @@ struct LifecycleLoadedChunk {
   // 为 true 表示该生成区块不向 I/O worker 缓存 NBT 模板，落盘时直接从 WorldChunk
   // 拍摄压缩区段快照并即时编码 Anvil NBT（常驻模板内存 0 B）。
   bool directEncode = false;
-  // 生成期光照交接：主线程把 worker 构造的几何/首次计算请求提交给 LightService 后
-  // 记录的请求序号。安装时据此跳过整份几何重传，并对齐光照生命周期代次。
-  std::uint64_t lightSubmissionGeneration = 0;
-  std::uint64_t lightComputeGeneration = 0;
   // 生成路径零拷贝晋升：区段（位宽/调色板/计数器/随机刻分桶）与生物群系存储整体
   // move 过来，安装时直接替换 World 区块区段，不再 pack -> unpack 两次重编码。
   // 为空表示仍走通用的 terrain::Section 解码路径（磁盘载入 / getter 需要光照层）。

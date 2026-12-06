@@ -423,8 +423,7 @@ void testWorldGenRegionIsolationAndDependencies() {
     World world(-64, 320);
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 2;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler scheduler(gen, 100, &store, &world, nullptr, nullptr, cfg);
+    WorldGenScheduler scheduler(gen, 100, &store, &world, cfg);
     BaseChunk &done = scheduler.ensureStatus({0, 0}, ChunkStatusId::Full);
     assert(chunkPersistedStatus(done) == ChunkStatusId::Full);
 

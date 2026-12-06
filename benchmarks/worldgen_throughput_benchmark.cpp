@@ -5,11 +5,7 @@
 //   * --spawn-mobs：主线程注入 SpawnContext{spawnMobs=true}，让区块生成期走 SPAWN；
 //   * --no-spawn-mobs：显式注入 SpawnContext{spawnMobs=false}，作为「关闭 SPAWN」的
 //     A 组基线。必须显式给出，因为 S-3 的 ChunkGenerator 默认 spawnContext 就是
-//     spawnMobs=true（server_worlds 会按 game_rules 注入，历史基准因此一直隐含 SPAWN）；
-//   * 默认：config.asyncWorldGenLight=true，Light 阶段不阻塞 worker，SPAWN 通过
-//     WorldGenRegion::lightAt 零开销垂直天空柱估算亮度，正常产出 CREATURE；
-//   * --sync-light：在生成 worker 内联算光（config.asyncWorldGenLight=false），
-//     用于对比同步算光的吞吐与实体产出。
+//     spawnMobs=true（server_worlds 会按 game_rules 注入，历史基准因此一直隐含 SPAWN）。
 
 #include "tuff/core/allocator.hpp"
 #include "tuff/world/level/dimension.hpp"
@@ -197,25 +193,19 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
 
   const DimensionTypeSpec dimSpec = dimensionSpecForName(dim);
   std::unique_ptr<World> world;
-  std::shared_ptr<LightOpticalContext> lightContext;
-  GeneratedLightQueue lightQueue;
   if (withLight) {
     world = std::make_unique<World>(dimSpec.minY, dimSpec.minY + dimSpec.height);
     LightWorkerOptions lightOptions;
     lightOptions.batchWindowMs = 0;
     lightOptions.hasSkyLight = dimSpec.hasSkyLight;
     world->enableLighting(lightOptions);
-    lightContext = std::make_shared<LightOpticalContext>();
-    lightContext->set(world->lightService()->opticalTable(),
-                      world->lightService()->skyLightEnabled());
   }
 
   WorldGenSchedulerConfig config;
   if (threads > 0)
     config.threadCount = static_cast<std::size_t>(threads);
 
-  WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, lightContext,
-                              withLight ? &lightQueue : nullptr, config);
+  WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, config);
 
   const int side = 2 * viewDistance + 1;
   const std::size_t viewSquareCount =
@@ -232,14 +222,6 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
   auto pumpLight = [&]() {
     if (!withLight || !world)
       return;
-    for (GeneratedLightWork &work : lightQueue.drain()) {
-      if (work.compute) {
-        (void)world->requestGeneratedChunkLightCompute(work.position.x,
-                                                       work.position.z);
-      } else {
-        (void)world->submitGeneratedChunkLight(std::move(work.input));
-      }
-    }
     world->drainLightPublications();
   };
 
@@ -270,6 +252,10 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
       for (CompletedResidency &item : scheduler.drainCompletedResidency()) {
         if (item.ok) {
           const std::uint64_t key = packChunkKey(item.pos.x, item.pos.z);
+          if (withLight) {
+            if (auto proto = scheduler.takeProtoChunk(item.pos))
+              (void)installProtoChunkIntoWorld(std::move(proto), *world);
+          }
           if (!withLight ||
               world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
             activeSubmitted.erase(key);
@@ -348,12 +334,18 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
         pendingLightReady.erase(key);
         continue;
       }
-      if (!withLight ||
-          world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
+      if (!withLight) {
         pendingLightReady.erase(key);
         finishReady(key, item.pos.x);
       } else if (item.pos.x >= minKeepCx) {
-        pendingLightReady.emplace(key, item.pos);
+        if (auto proto = scheduler.takeProtoChunk(item.pos))
+          (void)installProtoChunkIntoWorld(std::move(proto), *world);
+        if (world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
+          pendingLightReady.erase(key);
+          finishReady(key, item.pos.x);
+        } else {
+          pendingLightReady.emplace(key, item.pos);
+        }
       } else {
         activeSubmitted.erase(key);
       }
@@ -413,6 +405,8 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
           }
           pendingLightReady.erase(key);
           readyChunks.erase(key);
+          if (withLight && world)
+            (void)world->unloadChunk(ox, oz);
         }
       }
 
@@ -692,8 +686,6 @@ int main(int argc, char **argv) {
   bool withInstall = false;
   bool spawnMobs = false;
   bool noSpawnMobs = false;
-  bool syncLight = false;
-  bool asyncLight = false;
   bool flyBench = false;
   int viewDistance = 10;
   double flyDurationSec = 4.0;
@@ -726,11 +718,6 @@ int main(int argc, char **argv) {
       spawnMobs = true;
     } else if (arg == "--no-spawn-mobs") {
       noSpawnMobs = true;
-    } else if (arg == "--sync-light") {
-      syncLight = true;
-    } else if (arg == "--async-light") {
-      // 默认已是异步模式；保留该开关作为显式确认。
-      asyncLight = true;
     } else if (arg == "--fly-bench") {
       flyBench = true;
     } else if (arg == "--view-distance" && i + 1 < argc) {
@@ -756,20 +743,6 @@ int main(int argc, char **argv) {
     return 2;
   if (spawnMobs && noSpawnMobs) {
     std::fprintf(stderr, "--spawn-mobs and --no-spawn-mobs are mutually exclusive\n");
-    return 2;
-  }
-  if (syncLight && asyncLight) {
-    std::fprintf(stderr, "--sync-light and --async-light are mutually exclusive\n");
-    return 2;
-  }
-  const bool useAsyncLight = !syncLight;
-  if (withLight && syncLight) {
-    // --light 走 LightService 异步发布；--sync-light 在生成期同步算光，两者不能同时开。
-    std::fprintf(stderr, "--light requires async worldgen light (omit --sync-light)\n");
-    return 2;
-  }
-  if (flyBench && syncLight) {
-    std::fprintf(stderr, "--fly-bench requires async worldgen light (omit --sync-light)\n");
     return 2;
   }
 
@@ -799,9 +772,6 @@ int main(int argc, char **argv) {
     WorldGenSchedulerConfig config;
     if (threads > 0)
       config.threadCount = static_cast<std::size_t>(threads);
-    // S-3b：默认异步投递光照（SPAWN 阶段使用零开销天空柱亮度估算，正常产出
-    // CREATURE）；--sync-light 改为在 worker 内联算光并写入 PrecomputedChunkLight。
-    config.asyncWorldGenLight = useAsyncLight;
 
     // 运行态世界只在需要光照 / 序列化 / 晋升时创建：光照引擎由 World 持有，
     // 序列化与 ProtoChunk->World 晋升都围绕同一个世界进行（仍然不落盘）。
@@ -817,20 +787,7 @@ int main(int argc, char **argv) {
         world->enableLighting(lightOptions);
       }
     }
-    std::shared_ptr<LightOpticalContext> lightContext;
-    if (withLight) {
-      lightContext = std::make_shared<LightOpticalContext>();
-      lightContext->set(world->lightService()->opticalTable(),
-                        world->lightService()->skyLightEnabled());
-    } else if (!useAsyncLight) {
-      // 同步光照只需要 26.1 光学查找表，不需要 LightService 与泵线程：光照完全在
-      // 生成 worker 的 Light 阶段内联完成，不投递任何队列（lightQueue == nullptr）。
-      lightContext = std::make_shared<LightOpticalContext>();
-      lightContext->set(defaultLightOpticalTable(), runDimSpec.hasSkyLight);
-    }
-    GeneratedLightQueue lightQueue;
-    WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, lightContext,
-                                withLight ? &lightQueue : nullptr, config);
+    WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, config);
 
     std::vector<ChunkBatchRequest> requests;
     requests.reserve(static_cast<std::size_t>(size) * size);
@@ -841,27 +798,6 @@ int main(int argc, char **argv) {
             ChunkBatchRequest{ChunkTicketPos{x, z}, ChunkStatusId::Full});
     }
 
-    // 生成期光照由单线程 pump 提交：批处理调用会阻塞主线程，这里单独起投递线程，
-    // 保持“生成 worker 只构造输入、LightService 只被一个线程提交”的契约。
-    std::atomic<bool> lightPumpRunning{true};
-    std::thread lightPump;
-    auto drainLightQueue = [&]() {
-      for (GeneratedLightWork &work : lightQueue.drain()) {
-        if (work.compute)
-          world->requestGeneratedChunkLightCompute(work.position.x,
-                                                   work.position.z);
-        else
-          world->submitGeneratedChunkLight(std::move(work.input));
-      }
-    };
-    if (withLight) {
-      lightPump = std::thread([&]() {
-        while (lightPumpRunning.load(std::memory_order_relaxed)) {
-          drainLightQueue();
-          std::this_thread::sleep_for(std::chrono::microseconds(200));
-        }
-      });
-    }
     // SPAWN 的「缺光照」计数是进程级全局量，用差值而不是假设从 0 开始。
     const std::uint64_t noLightBefore = chunkGenerationSpawnWithoutLightCount();
     const auto wallStart = std::chrono::steady_clock::now();
@@ -869,11 +805,6 @@ int main(int argc, char **argv) {
     scheduler.ensureStatusBatch(requests, ChunkTicketPos{0, 0});
     const double cpuEnd = processCpuSeconds();
     const auto wallEnd = std::chrono::steady_clock::now();
-    lightPumpRunning.store(false, std::memory_order_relaxed);
-    if (lightPump.joinable())
-      lightPump.join();
-    if (withLight)
-      drainLightQueue();
     const std::uint64_t noLightChunks =
         chunkGenerationSpawnWithoutLightCount() - noLightBefore;
 
@@ -928,19 +859,27 @@ int main(int argc, char **argv) {
         latAvgMs, latP50Ms, latP95Ms, latP99Ms, latMaxMs, cps,
         stats.spatialConflicts);
     const int spawnMobsReported = spawnMobs ? 1 : (noSpawnMobs ? 0 : -1);
-    std::printf("spawn spawn_mobs=%d sync_light=%d entities=%zu "
+    std::printf("spawn spawn_mobs=%d entities=%zu "
                 "entity_chunks=%zu no_light_chunks=%llu\n",
-                spawnMobsReported, (useAsyncLight ? 0 : 1), spawnEntities,
-                spawnEntityChunks,
+                spawnMobsReported, spawnEntities, spawnEntityChunks,
                 static_cast<unsigned long long>(noLightChunks));
     std::fflush(stdout);
 
     if (world) {
-      // 批处理场景的收敛点：全部区块到 Full 后让光照队列排空一次，之后逐块
-      // 刷新快照就是同一不动点的稳定值（流式场景由邻居到达时的增量更新保证）。
+      // 取出所有 ProtoChunk；若启用了 --light，先统一提交给 LightService 并排空收敛。
+      std::vector<std::shared_ptr<ProtoChunk>> takenProtos;
+      takenProtos.reserve(requests.size());
+      for (const ChunkBatchRequest &request : requests) {
+        if (auto taken = scheduler.takeProtoChunk(request.pos))
+          takenProtos.push_back(std::shared_ptr<ProtoChunk>(std::move(taken)));
+      }
       double lightFlushMs = 0.0;
       if (world->lightService() != nullptr) {
         const auto flushStart = std::chrono::steady_clock::now();
+        for (const std::shared_ptr<ProtoChunk> &proto : takenProtos) {
+          world->lightService()->submitChunk(
+              buildLightChunkInput(*proto, std::nullopt, proto));
+        }
         world->lightService()->flushAndWait();
         lightFlushMs =
             std::chrono::duration<double, std::milli>(
@@ -966,10 +905,11 @@ int main(int argc, char **argv) {
       std::size_t lightIncompleteBorder = 0;
       std::size_t installMismatch = 0;
       std::size_t installSamples = 0;
-      for (const ChunkBatchRequest &request : requests) {
-        auto proto = scheduler.takeProtoChunk(request.pos);
-        if (!proto)
+      for (std::shared_ptr<ProtoChunk> &protoShared : takenProtos) {
+        if (!protoShared)
           continue;
+        ProtoChunk *proto = protoShared.get();
+        const ChunkTicketPos pos = proto->pos();
         // 光照数据只存在于光照引擎里，统计/序列化前先按"存档时"的方式取一次。
         if (world && world->lightService() != nullptr)
           refreshProtoChunkLight(*proto, *world->lightService());
@@ -995,8 +935,8 @@ int main(int argc, char **argv) {
               for (std::uint8_t value : *sec.skyLight)
                 skySum += value;
             if (FILE *dump = std::fopen(dumpPath, "a")) {
-              std::fprintf(dump, "%d %d %d %llu %llu %d %d\n", request.pos.x,
-                           request.pos.z, sec.sectionY(),
+              std::fprintf(dump, "%d %d %d %llu %llu %d %d\n", pos.x, pos.z,
+                           sec.sectionY(),
                            static_cast<unsigned long long>(blockSum),
                            static_cast<unsigned long long>(skySum),
                            sec.blockLight.has_value() ? 1 : 0,
@@ -1007,15 +947,14 @@ int main(int argc, char **argv) {
         }
         const bool settled =
             world && world->lightService() != nullptr &&
-            world->lightService()->isChunkSettled(request.pos.x,
-                                                  request.pos.z);
+            world->lightService()->isChunkSettled(pos.x, pos.z);
         if (settled || proto->isLightCorrect()) {
           ++lightCorrect;
         } else {
           const int halfSize = size / 2;
           const bool border =
-              request.pos.x == -halfSize || request.pos.x == size - halfSize - 1 ||
-              request.pos.z == -halfSize || request.pos.z == size - halfSize - 1;
+              pos.x == -halfSize || pos.x == size - halfSize - 1 ||
+              pos.z == -halfSize || pos.z == size - halfSize - 1;
           if (border)
             ++lightIncompleteBorder;
           else
@@ -1056,8 +995,10 @@ int main(int argc, char **argv) {
                 Pos{(proto->pos().x << 4) + lx, y, (proto->pos().z << 4) + lz},
                 proto->getBlockState(lx, y, lz).id()};
           }
+          auto ownedProto = std::make_unique<ProtoChunk>(std::move(*proto));
+          protoShared.reset();
           const auto t0 = std::chrono::steady_clock::now();
-          if (installProtoChunkIntoWorld(std::move(proto), *world)) {
+          if (installProtoChunkIntoWorld(std::move(ownedProto), *world)) {
             ++installed;
             for (const Sample &s : samples) {
               ++installSamples;
@@ -1101,14 +1042,13 @@ int main(int argc, char **argv) {
                     "total_lit_wall_ms=%.1f lit_cps=%.2f "
                     "batches=%llu published=%llu "
                     "worker_cpu_ms=%.1f block_cpu_ms=%.1f sky_cpu_ms=%.1f "
-                    "light_queue=%llu unloaded_skips=%llu rebound=%llu\n",
+                    "light_queue=%llu unloaded_skips=%llu\n",
                     wallMs, lightFlushMs, totalLitWallMs, litCps,
                     static_cast<unsigned long long>(ls.processedBatches),
                     static_cast<unsigned long long>(ls.published),
                     ls.workerCpuMs, ls.blockWorkerCpuMs, ls.skyWorkerCpuMs,
                     static_cast<unsigned long long>(ls.lightQueueEntries),
-                    static_cast<unsigned long long>(ls.unloadedNeighborSkips),
-                    static_cast<unsigned long long>(ls.rebindings));
+                    static_cast<unsigned long long>(ls.unloadedNeighborSkips));
         std::fflush(stdout);
       }
     }

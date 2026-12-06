@@ -147,7 +147,6 @@ std::optional<BlockState> ProtoChunk::setBlockState(int x, int y, int z,
   const BlockState::Id oldId = sec.set(
       static_cast<int>(BlockSection::cellIndex(lx, ly, lz)), newId, false,
       resizeMutex);
-  bumpBlockMutationSeq();
   if (oldId != newId) {
     const std::uint8_t created =
         createdHeightmapMask_.value.load(std::memory_order_acquire);
@@ -898,59 +897,8 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   addCompoundField(root.value, "Status",
                    makeStringTag(std::string(status.name())));
 
-  const auto preLight = chunk.precomputedLight();
-  const bool usePrecomputed = preLight && preLight->isLightOn;
-  const auto addLayerTag = [](nbt::Tag &secTag, const char *name,
-                              const LightLayerSnapshot &layer,
-                              bool omitAllZero) {
-    if (layer.isMissing())
-      return;
-    if (layer.isUniform()) {
-      const std::uint8_t v = layer.uniformValue();
-      if (v == 0 && omitAllZero)
-        return;
-      std::vector<std::int8_t> bytes(kLightLayerBytes,
-                                     static_cast<std::int8_t>(v | (v << 4)));
-      addCompoundField(secTag, name, nbt::Tag::makeByteArray(std::move(bytes)));
-      return;
-    }
-    const auto &page = layer.packedPtr();
-    if (!page)
-      return;
-    if (omitAllZero) {
-      bool allZero = true;
-      for (std::size_t i = 0; i < kLightLayerBytes; ++i) {
-        if (page->bytes[i].load(std::memory_order_relaxed) != 0) {
-          allZero = false;
-          break;
-        }
-      }
-      if (allZero)
-        return;
-    }
-    std::vector<std::int8_t> bytes(kLightLayerBytes);
-    for (std::size_t i = 0; i < kLightLayerBytes; ++i)
-      bytes[i] = static_cast<std::int8_t>(
-          page->bytes[i].load(std::memory_order_relaxed));
-    addCompoundField(secTag, name, nbt::Tag::makeByteArray(std::move(bytes)));
-  };
-  const auto emitPaddingSection = [&](nbt::Tag &listTag, int secY,
-                                      std::size_t layerIdx) {
-    if (!usePrecomputed)
-      return;
-    nbt::Tag padTag = nbt::Tag::makeCompound();
-    addCompoundField(padTag, "Y", makeByteTag(static_cast<std::int8_t>(secY)));
-    if (layerIdx < preLight->blockLayers.size())
-      addLayerTag(padTag, "BlockLight", preLight->blockLayers[layerIdx], true);
-    if (preLight->skyLightEnabled && layerIdx < preLight->skyLayers.size())
-      addLayerTag(padTag, "SkyLight", preLight->skyLayers[layerIdx], false);
-    if (padTag.asCompound().size() > 1)
-      listTag.asList().push_back(std::move(padTag));
-  };
-
   nbt::Tag sectionsTag = nbt::Tag::makeList(10);
-  sectionsTag.asList().reserve(chunk.sections().size() + 2);
-  emitPaddingSection(sectionsTag, chunk.minSectionY() - 1, 0);
+  sectionsTag.asList().reserve(chunk.sections().size());
   for (std::size_t secIdx = 0; secIdx < chunk.sections().size(); ++secIdx) {
     const ProtoChunkSection &sec = chunk.sections()[secIdx];
     nbt::Tag secTag = nbt::Tag::makeCompound();
@@ -960,38 +908,28 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
     addCompoundField(secTag, "biomes",
                      makeBiomesTag(chunk.biomes(static_cast<int>(secIdx),
                                                 chunk.defaultBiome())));
-    if (usePrecomputed) {
-      const std::size_t layerIdx = secIdx + 1;
-      if (layerIdx < preLight->blockLayers.size())
-        addLayerTag(secTag, "BlockLight", preLight->blockLayers[layerIdx], true);
-      if (preLight->skyLightEnabled && layerIdx < preLight->skyLayers.size())
-        addLayerTag(secTag, "SkyLight", preLight->skyLayers[layerIdx], false);
-    } else {
-      if (sec.blockLight) {
-        const auto &layer = *sec.blockLight;
-        std::vector<std::int8_t> bytes(
-            reinterpret_cast<const std::int8_t *>(layer.data()),
-            reinterpret_cast<const std::int8_t *>(layer.data()) + layer.size());
-        addCompoundField(secTag, "BlockLight",
-                         nbt::Tag::makeByteArray(std::move(bytes)));
-      }
-      if (sec.skyLight) {
-        const auto &skyLayer = *sec.skyLight;
-        std::vector<std::int8_t> bytes(
-            reinterpret_cast<const std::int8_t *>(skyLayer.data()),
-            reinterpret_cast<const std::int8_t *>(skyLayer.data()) +
-                skyLayer.size());
-        addCompoundField(secTag, "SkyLight",
-                         nbt::Tag::makeByteArray(std::move(bytes)));
-      }
+    if (sec.blockLight) {
+      const auto &layer = *sec.blockLight;
+      std::vector<std::int8_t> bytes(
+          reinterpret_cast<const std::int8_t *>(layer.data()),
+          reinterpret_cast<const std::int8_t *>(layer.data()) + layer.size());
+      addCompoundField(secTag, "BlockLight",
+                       nbt::Tag::makeByteArray(std::move(bytes)));
+    }
+    if (sec.skyLight) {
+      const auto &skyLayer = *sec.skyLight;
+      std::vector<std::int8_t> bytes(
+          reinterpret_cast<const std::int8_t *>(skyLayer.data()),
+          reinterpret_cast<const std::int8_t *>(skyLayer.data()) +
+              skyLayer.size());
+      addCompoundField(secTag, "SkyLight",
+                       nbt::Tag::makeByteArray(std::move(bytes)));
     }
     sectionsTag.asList().push_back(std::move(secTag));
   }
-  emitPaddingSection(sectionsTag, chunk.minSectionY() + chunk.sectionCount(),
-                     static_cast<std::size_t>(chunk.sectionCount() + 1));
   addCompoundField(root.value, "sections", std::move(sectionsTag));
 
-  if (chunk.isLightCorrect() || usePrecomputed)
+  if (chunk.isLightCorrect())
     addCompoundField(root.value, "isLightOn", makeByteTag(1));
 
   addCompoundField(

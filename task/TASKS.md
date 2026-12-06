@@ -1267,3 +1267,31 @@
     - 稳态 `4_leg3_fwd_settle`（6,250 活跃块）：`je_alloc = 528.1 MB`、`RSS = 643.2 MB`、`Buffer ProtoChunk = 0.0 MB`，3 趟漫游总耗时 `27.1 s`，`light_q` 从 `272,081,757` 降至 `120,601,477`，`unload_loop = 0.59 s`、`manager_close = 0.18 s`、`settle_light = 0.00 s`；全析构 `11_after_reg_del = 15.1 MB`。
 - **兼容性边界说明与明确没做**：
   - 本次验证属于 **26.1 源码对照 + C++ 回归测试（27/27）+ 压测基准**；3 套真实 26.1 服务端差分 C++ 测试（`tests/vanilla26_1_diff_*_tests.cpp`）已基于真实 26.1 服务端采集完成 golden fixture，但按用户要求**尚未接入 CMake、编译或执行运行期差分**（其中 `neon-diff-entities` 静态对照已提前暴露 4 项独立实体/投掷物/药水/矿车差异待后续处理）；未跑全量 172 项 CTest。
+
+
+---
+
+### 2026-12-06 — 彻底移除生成期独立算光与旁路光照生命周期（收敛为 `World::loadChunk` / `unloadChunk` 单入口）
+
+- **范围**：彻底删除世界生成期独立 3×3 离线算光器、旁路生成光照队列、`Proto -> World` 光照接管/重定基及 `LightService` 三态 Deferred/Precomputed/Rebind 分支，使所有区块统一在进入 `World::loadChunk()` 时提交 `LightService`、在 `World::unloadChunk()` 时注销；顺带修复基准暴露的 `WorldChunkManager::processLightSaveCompletions()` / `saveChunk()` 漏置 `initialLightComplete = true` 潜伏 bug。
+- **源码依据**：对照 Minecraft Java Edition 26.1 只读源码 `net/minecraft/server/level/ThreadedLevelLightEngine.java`（单一 `ConsecutiveExecutor` 邮箱 + `CompletableFuture<ChunkAccess>`，不存在生成线程离线算光旁路或 `Proto -> World` 重定基状态机）。
+- **改动文件（44 个文件，+226 / -3,896 行，净删 3,670 行）**：
+  1. **删除离线算光器与 `LightService` 三态/预计算/重定基路径**：
+     - 删除 `include/tuff/world/light/initial_chunk_lighter.hpp`、`src/world/light/initial_chunk_lighter.cpp`，从 `CMakeLists.txt` 移除。
+     - `include/tuff/world/light/{snapshot,chunk_input,service}.hpp`、`src/world/light/{chunk_input,common,service_impl,service,block_light_engine,sky_light_engine}.{hpp,cpp}`：移除 `PrecomputedChunkLight`、`Completion::Deferred`、`DeferredSectionInbox`/`DeferredChunkInbox`、`requestChunkCompute`、`rebindChunkGeometry`、`ChunkStatus::needsCompute`、`Stats::rebindings` 及相关 `deferIncoming`/`applyDeferred`/零拷贝采纳壳逻辑。
+  2. **删除生成期光照旁路队列、`asyncWorldGenLight` 开关与 `Proto -> World` 接管生命周期**：
+     - `include/tuff/world/levelgen/{proto_chunk,chunk_generator,worldgen_scheduler}.hpp`、`src/world/levelgen/{proto_chunk,chunk_generator,noise_chunk_generator,surface_rules,worldgen_scheduler}.cpp`：移除 `ProtoChunkLightSummary`、`precomputedLight_`、`deferredLightSubmitted_`、`lightGeneration_`、`blockMutationSeq_`、`GeneratedLightWork`、`GeneratedLightQueue`、`LightOpticalContext` 与 `asyncWorldGenLight`；`InitializeLight`/`Light` 阶段仅刷新高度图，`WorldGenRegion::lightAt()` 继续优先读取已有持久化光照层，否则使用垂直天空柱估算。
+     - `include/tuff/world/level/{chunk_lifecycle,chunk_map,world,world_chunk_manager,server_worlds}.hpp`、`src/world/level/{chunk_map,chunk_storage,server_worlds}.cpp`、`src/world/level/chunk_manager/{lifecycle,residency_persistence}.cpp`、`src/network/server_main.cpp`：移除 `generatedLightQueue_`/`generatedLightRequests_`/`generatedLightAdoptions_`/`pumpGeneratedLightWork()`/`unloadEvictedGeneratedLight()`、`--sync-worldgen-light`/`--async-worldgen-light`；`World::installManagedChunk()` 与 `installGeneratedProtoChunk()` 统一走 `World::loadChunk()` 单入口提交 `LightService`。
+     - `src/world/level/chunk_manager/residency_persistence.cpp`：修复 `processLightSaveCompletions()` 与 `saveChunk()` 在初始光照首次收敛后未置 `chunk.initialLightComplete = true` 导致后续卸载若恰逢 `LightService` 忙于其他区块即被误判 `lightInvalidated` 并写回 `isLightOn=0` 的潜伏 bug。
+  3. **测试与基准同步清理**：
+     - 更新 `tests/{light,chunk_generation,batch3_features,batch3_pipeline_gens,worldgen_g0,worldgen_scheduler,worldgen_spawn_stage}_test*.cpp` 与 `benchmarks/{player_roam,storage_codec,worldgen_throughput}_benchmark.cpp`（保留 54×54 静态遮挡表、持久化光照覆盖与单入口光照回归断言）。
+- **构建、测试与基准结果**：
+  - `tuff_core` 边界检查：零新增 `tuff/network/*` 依赖；残留已删符号 grep 清零。
+  - 编译通过：`tuff_server`、4 个基准工具（`tuff_player_roam_benchmark`、`tuff_storage_codec_benchmark`、`worldgen_throughput_benchmark`、`tuff_block_light_benchmark`）及 17 个定向测试可执行文件全部零错误链接。
+  - 定向 CTest：**17/17 全部通过（30.73 s）**——`light`、`light_protocol`、`world_chunk_manager`、`chunk_generation`、`worldgen_scheduler`、`worldgen_g0`、`worldgen_spawn_stage`、`batch3_features`、`batch3_pipeline_gens`、`worldgen_g2_terrain`、`worldgen_g2_biome`、`worldgen_g3_features`、`worldgen_g3_structures`、`worldgen_carver`、`batch1_worldgen_fixes`、`batch6_cmds_loot_worldgen`、`audit_fixes_world`（修复 `initialLightComplete` 后重跑 `audit_fixes_world`、`chunk_generation`、`world_chunk_manager` 3/3 通过）。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：
+    - 预生成 `15,125` 块（`unique=13,325`）耗时 `22.28 s`，关服后读盘校验 **`verified_light_on=257/257（100%）`**，`close_ok=1 unsaved=0`；
+    - 稳态 `4_leg3_fwd_settle`（6,250 活跃块）：`je_alloc = 529.8 MB`、`RSS = 639.1 MB`、`Buffer ProtoChunk = 0.0 MB`，3 趟漫游总耗时 `28.4 s`，`light_q = 117,302,426`，`light_scratch = 0.1 MB`，全卸载 `world_chunks = 0 holders = 0`，全析构 `11_after_reg_del = 15.6 MB`。
+- **兼容性边界与明确没做**：
+  - 本次验证属于 **26.1 源码对照 + C++ 定向回归测试（17/17）+ 预生成漫游压测**，未运行全量 172 项 CTest，亦未运行真实 26.1 服务端差分测试。
+  - 当前阶段仅为删减清理，尚未在 `WorldGenScheduler` 的 `InitializeLight`/`Light` 阶段接入对齐 26.1 `ThreadedLevelLightEngine` 的异步 `future`/回调等待机制（因此 `SPAWN` 阶段当前仍使用垂直天空柱估算；完整生成期单邮箱光照等待留待下一步重构）。

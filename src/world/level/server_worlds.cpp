@@ -356,7 +356,6 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
           std::shared_ptr<RawEntityStore>{}, level->generator);
       if (options.worldgenThreads > 0)
         level->chunkManager->setGenerationThreads(options.worldgenThreads);
-      level->chunkManager->setAsyncWorldGenLight(options.asyncWorldGenLight);
       level->chunkManager->setSaveOnlyOnUnload(options.saveOnlyOnUnload);
       if (!level->initialTickets.empty()) {
         std::vector<std::pair<ChunkTicketPos, Ticket>> restore;

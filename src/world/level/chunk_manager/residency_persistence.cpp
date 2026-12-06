@@ -601,14 +601,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   chunk.loadEpoch = loadEpoch;
   chunk.lightEpoch = loadEpoch;
   chunk.lightLifecycleEpoch = loadEpoch;
-  // 生成期已在光照引擎里登记过几何/首次计算：把请求序号带进安装路径，让
-  // World::installManagedChunk 走“接管”而不是重新提交整份几何。
-  if (loaded.lightSubmissionGeneration != 0)
-    chunk.requiredLightGeneration = std::max(
-        chunk.requiredLightGeneration, loaded.lightSubmissionGeneration);
-  if (loaded.lightComputeGeneration != 0)
-    chunk.requiredLightGeneration = std::max(
-        chunk.requiredLightGeneration, loaded.lightComputeGeneration);
   if (loaded.isLightOn && !chunk.persistedLight.has_value()) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;
@@ -957,6 +949,7 @@ void WorldChunkManager::processLightSaveCompletions() {
     if (chunk.needsLightSave ||
         blockRev != chunk.savedBlockLightRevision ||
         skyRev != chunk.savedSkyLightRevision) {
+      chunk.initialLightComplete = true;
       chunk.needsLightSave = false;
       chunk.initialLightBaselineRecorded = true;
       pendingLightSave_.erase(position);
@@ -1317,6 +1310,7 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         payload.light = buildLightPatchFromSnapshots();
         chunk.savedBlockLightRevision = blockSnap->revision;
         chunk.savedSkyLightRevision = skySnap ? skySnap->revision : 0;
+        chunk.initialLightComplete = true;
         chunk.initialLightBaselineRecorded = true;
         chunk.needsLightSave = false;
         pendingLightSave_.erase(position);

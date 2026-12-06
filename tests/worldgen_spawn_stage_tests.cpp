@@ -2,10 +2,9 @@
 // 口径遵循 docs/spawn/mob_spawning_testing_plan.md：硬不变量精确断言，随机行为用
 // 「确定 seed 下的大样本统计收敛」验证，不锁定随机序列。
 //
-// 光照前提：默认 asyncWorldGenLight=true 时 Light 阶段只把工作投递给主线程
-// LightService，SPAWN 不阻塞等待完整光照，而是通过 WorldGenRegion::lightAt
-// 的零开销垂直天空柱估算亮度，因此默认路径直接产出 CREATURE；--sync-worldgen-light
-// （asyncWorldGenLight=false）走内联预计算光照，同样保持可用。
+// 光照前提：生成阶段尚未具备完整光照数据时，SPAWN 通过 WorldGenRegion::lightAt
+// 的零开销垂直天空柱估算亮度，直接产出 CREATURE；若中心区块已持有持久化光照层
+// （isLightCorrect=true）则优先读真实光照。
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/light/service.hpp"
@@ -105,13 +104,10 @@ bool typeInCreatureTable(const std::vector<MobSpawnerData> &table,
                      });
 }
 
-// 生成夹具：真实 26.1 overworld 噪声生成器 + 独立 LightService 光学表。
-// LightService 只用于给 Light 阶段提供光学表；本测试不把区块提交给它。
+// 生成夹具：真实 26.1 overworld 噪声生成器。
 struct GeneratorRig {
   std::shared_ptr<MultiNoiseBiomeSource> biomes;
   std::unique_ptr<NoiseBasedChunkGenerator> generator;
-  std::unique_ptr<LightService> lightService;
-  std::shared_ptr<LightOpticalContext> lightContext;
 
   explicit GeneratorRig(bool disableMobGeneration = false) {
     const NoiseGeneratorSettings *settings =
@@ -123,22 +119,12 @@ struct GeneratorRig {
         MultiNoiseBiomeSource::createOverworld());
     generator = std::make_unique<NoiseBasedChunkGenerator>(
         *gRegistries, copy, biomes, kOverworldMinY, kOverworldHeight);
-    LightWorkerOptions options;
-    options.batchWindowMs = 0;
-    lightService = std::make_unique<LightService>(kOverworldMinY >> 4,
-                                                  kOverworldHeight >> 4,
-                                                  options);
-    lightContext = std::make_shared<LightOpticalContext>();
-    lightContext->set(lightService->opticalTable(),
-                      lightService->skyLightEnabled());
   }
 };
 
 std::unique_ptr<ChunkGenerationPipeline>
-makePipeline(GeneratorRig &rig, bool asyncWorldGenLight = true) {
-  return std::make_unique<ChunkGenerationPipeline>(
-      *rig.generator, kSeed, nullptr, nullptr, rig.lightContext, nullptr,
-      asyncWorldGenLight);
+makePipeline(GeneratorRig &rig) {
+  return std::make_unique<ChunkGenerationPipeline>(*rig.generator, kSeed);
 }
 
 struct SpawnedEntity {
@@ -200,8 +186,7 @@ void testG01SwitchGate() {
               "spawnMobs=false must never add generation-time entities");
     }
   }
-  // (c) 默认 asyncWorldGenLight=true：SPAWN 不等待完整光照，使用天空柱亮度估算
-  //     直接产出 CREATURE（entities > 0 且未计算完整光照）。
+  // (c) 生成期 SPAWN 在未持有完整光照时使用天空柱亮度估算直接产出 CREATURE。
   {
     resetChunkGenerationSpawnDiagnosticsForTest();
     GeneratorRig rig;
@@ -212,39 +197,18 @@ void testG01SwitchGate() {
         BaseChunk &chunk =
             pipeline->ensureStatus({cx, cz}, ChunkStatusId::Full);
         const auto &proto = static_cast<const ProtoChunk &>(chunk);
-        require(proto.precomputedLight() == nullptr && !proto.isLightCorrect(),
-                "async worldgen light must not compute full light inline");
+        require(!proto.isLightCorrect(),
+                "generation pipeline does not precompute offline light");
         entityCount += proto.entities().size();
       }
     }
     require(entityCount > 0,
-            "default async worldgen light must spawn CREATURE mobs via "
+            "generation-time SPAWN must spawn CREATURE mobs via "
             "sky-column brightness fallback");
     require(chunkGenerationSpawnWithoutLightCount() == 64,
-            "async worldgen light: every SPAWN chunk must be counted as "
+            "every unlit SPAWN chunk must be counted as "
             "using sky-column fallback, got " +
                 std::to_string(chunkGenerationSpawnWithoutLightCount()));
-  }
-  // (d) 显式同步模式（--sync-worldgen-light / asyncWorldGenLight=false）仍正常工作。
-  {
-    resetChunkGenerationSpawnDiagnosticsForTest();
-    GeneratorRig rig;
-    auto pipeline = makePipeline(rig, /*asyncWorldGenLight=*/false);
-    std::size_t entityCount = 0;
-    for (int cz = 0; cz < 8; ++cz) {
-      for (int cx = 0; cx < 8; ++cx) {
-        BaseChunk &chunk =
-            pipeline->ensureStatus({cx, cz}, ChunkStatusId::Full);
-        const auto &proto = static_cast<const ProtoChunk &>(chunk);
-        require(proto.isLightCorrect() && proto.precomputedLight() != nullptr,
-                "sync worldgen light must compute precomputedLight inline");
-        entityCount += proto.entities().size();
-      }
-    }
-    require(entityCount > 0,
-            "sync worldgen light must still spawn CREATURE mobs");
-    require(chunkGenerationSpawnWithoutLightCount() == 0,
-            "sync worldgen light must have 0 fallback chunks");
   }
   resetChunkGenerationSpawnDiagnosticsForTest();
 }
@@ -317,29 +281,28 @@ void testSkyColumnLightFallback() {
     require(noSkyRegion.skyBrightness(Pos{3, 64, 3}) == 0,
             "skyLightEnabled=false with short_grass must return 0");
 
-    // 5. 已持有真实光照（PrecomputedChunkLight）时优先读真实值而非回退。
-    auto pre = std::make_shared<PrecomputedChunkLight>();
-    pre->isLightOn = true;
-    pre->skyLightEnabled = true;
-    pre->blockLayers.resize(static_cast<std::size_t>(proto.sectionCount() + 2));
-    pre->skyLayers.resize(static_cast<std::size_t>(proto.sectionCount() + 2));
-    const int secIdx = (64 >> 4) - (proto.minSectionY() - 1);
-    pre->blockLayers[static_cast<std::size_t>(secIdx)] =
-        LightLayerSnapshot::mixedEmpty();
-    pre->blockLayers[static_cast<std::size_t>(secIdx)].writeCell(
-        lightIndex(8, 64 & 15, 8), 9);
-    pre->skyLayers[static_cast<std::size_t>(secIdx)] =
-        LightLayerSnapshot::mixedEmpty();
-    pre->skyLayers[static_cast<std::size_t>(secIdx)].writeCell(
-        lightIndex(8, 64 & 15, 8), 5);
-    proto.setPrecomputedLight(pre);
+    // 5. 已持有真实光照（ProtoChunkSection 持久化光照层 + isLightCorrect=true）时优先读真实值而非回退。
+    auto setNibble = [](LightLayerStorage &storage,
+                        int x, int y, int z, std::uint8_t val) {
+      if (!storage.has_value())
+        storage.emplace().fill(0);
+      const std::size_t idx = lightIndex(x & 15, y & 15, z & 15);
+      std::uint8_t &byte = (*storage)[idx >> 1];
+      if ((idx & 1u) == 0u)
+        byte = static_cast<std::uint8_t>((byte & 0xF0u) | (val & 0x0Fu));
+      else
+        byte = static_cast<std::uint8_t>((byte & 0x0Fu) | ((val & 0x0Fu) << 4u));
+    };
+    const int secIdx = (64 >> 4) - proto.minSectionY();
+    setNibble(proto.section(secIdx).blockLight, 8, 64, 8, 9);
+    setNibble(proto.section(secIdx).skyLight, 8, 64, 8, 5);
     proto.setLightCorrect(true);
     require(region.hasLightData(),
-            "precomputedLight with isLightOn must report hasLightData() == true");
+            "persisted section light with isLightCorrect must report hasLightData() == true");
     require(region.blockBrightness(Pos{8, 64, 8}) == 9,
-            "real precomputed block light must override fallback");
+            "real persisted block light must override fallback");
     require(region.skyBrightness(Pos{8, 64, 8}) == 5,
-            "real precomputed sky light must override fallback");
+            "real persisted sky light must override fallback");
   }
 
   // 洞穴整块石顶覆盖草地：spawnMobsForChunkGeneration 必须产出 0 只动物。
@@ -613,10 +576,7 @@ void testG04ConcurrentScheduler() {
   rig.generator->setSpawnContext(SpawnContext{true, false, 63});
   WorldGenSchedulerConfig config;
   config.threadCount = 8;
-  require(config.asyncWorldGenLight,
-          "WorldGenSchedulerConfig::asyncWorldGenLight must default to true");
-  WorldGenScheduler scheduler(*rig.generator, kSeed, nullptr, nullptr,
-                              rig.lightContext, nullptr, config);
+  WorldGenScheduler scheduler(*rig.generator, kSeed, nullptr, nullptr, config);
 
   std::uint64_t epoch = 1;
   std::size_t validatedEntities = 0;
@@ -768,8 +728,6 @@ void testG05Materialization(const std::filesystem::path &scratch) {
     rig.generator->setSpawnContext(SpawnContext{true, false, 63});
     auto generator = std::shared_ptr<ChunkGenerator>(rig.generator.release());
     WorldChunkManager manager(world, regionDir, 2, 10, {}, {}, generator);
-    require(manager.asyncWorldGenLight(),
-            "WorldChunkManager::asyncWorldGenLight must default to true");
     manager.setSaveOnlyOnUnload(true);
 
     // 选一个已知会产出生成期生物的区块（与 GridFixture 同一 seed/取点）。

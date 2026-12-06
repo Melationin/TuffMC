@@ -75,10 +75,9 @@ std::size_t spawnMobsForChunkGeneration(WorldGenRegion &region,
 
 // ---- 生成期刷怪诊断（S-3）----
 //
-// `asyncWorldGenLight = true`（默认）时，`Light` 阶段只把光照工作投递给主线程的
-// `LightService`，`SPAWN` 不阻塞等待完整光照，而是由 `WorldGenRegion::lightAt`
-// 使用零开销垂直天空柱亮度估算；`asyncWorldGenLight = false`（`--sync-worldgen-light`）
-// 时读内联预计算光照。
+// 生成期 `Light` 阶段尚未持有完整光照层时，`SPAWN` 由 `WorldGenRegion::lightAt`
+// 使用零开销垂直天空柱亮度估算；若中心区块已持有 `isLightCorrect()` 的持久化光照层
+// 则直接读真实光照。
 //   * `noteChunkGenerationSpawnLightAvailability(available)` 在每个走到 `SPAWN`
 //     的区块上调用一次（`NoiseBasedChunkGenerator::spawnOriginalMobs`）；
 //   * `chunkGenerationSpawnWithoutLightCount()` 返回「未持有完整生成期光照、

@@ -28,9 +28,6 @@ namespace tuff {
 
 namespace worldgen {
 class ChunkGenerator;
-struct GeneratedLightWork;
-class GeneratedLightQueue;
-class LightOpticalContext;
 class WorldGenScheduler;
 } // namespace worldgen
 
@@ -267,10 +264,6 @@ public:
   void setGenerationThreadsForTest(int threads) {
     setGenerationThreads(threads);
   }
-  void setAsyncWorldGenLight(bool enabled) noexcept {
-    asyncWorldGenLight_ = enabled;
-  }
-  bool asyncWorldGenLight() const noexcept { return asyncWorldGenLight_; }
   void setSaveOnlyOnUnload(bool enabled) noexcept {
     saveOnlyOnUnload_ = enabled;
   }
@@ -411,11 +404,6 @@ private:
                         bool cancelResidency = false);
   void processCompletedGeneration();
   void publishGenerationKeepCenters();
-  // 生成期光照：worker 只投递纯值工作，这里在主线程真正提交给 LightService
-  // （submitChunk/requestChunkCompute 的主线程契约）。
-  void pumpGeneratedLightWork();
-  // 调度器裁剪掉生成缓存后，主线程同步注销光照引擎里的生成期登记。
-  void unloadEvictedGeneratedLight();
 
   // 在未单独提供 RawEntityStore 时，于地形读盘阶段同步探查实体区块可读性的包装存储。
   class EntityReadStore;
@@ -470,27 +458,10 @@ private:
   // ---- 世界生成（统一由 World::chunkMap() 持有调度器与 ChunkHolder）----
   std::shared_ptr<worldgen::ChunkGenerator> generator_;
   std::shared_ptr<RawChunkStore> generationStore_;
-  // ---- 生成期光照交接（worker 构造输入，主线程提交）----
-  struct GeneratedLightRequest {
-    std::uint64_t submit = 0;
-    std::uint64_t compute = 0;
-    // 提交时绑定的 ProtoChunk 身份与 LightService 生命周期代次，用于在安装接管或
-    // 迟到撤销时精确匹配对应的生成实例，防止误卸载或误接管新代次区块。
-    std::weak_ptr<const BaseChunk> proto;
-    std::uint64_t lifecycleEpoch = 0;
-  };
-  std::shared_ptr<worldgen::GeneratedLightQueue> generatedLightQueue_;
-  std::shared_ptr<worldgen::LightOpticalContext> generatedLightContext_;
-  phmap::flat_hash_map<ChunkTicketPos, GeneratedLightRequest,
-                       ChunkTicketPosHash>
-      generatedLightRequests_;
   std::vector<ChunkTicketPos> lastKeepCenters_;
   int lastKeepRadius_ = 15;
   bool keepCentersSyncedWithScheduler_ = false;
   std::atomic<int> generationThreads_{0};
-  // S-3b：默认异步投递光照给 LightService，SPAWN 阶段使用零开销天空柱亮度估算；
-  // 显式关闭 async 时改为生成 worker 同步内联算光。
-  bool asyncWorldGenLight_ = true;
   bool saveOnlyOnUnload_ = true;
   ChunkGenerationStats lastGenerationStats_;
   phmap::flat_hash_set<PlayerTicketId> ignoredSpectators_;

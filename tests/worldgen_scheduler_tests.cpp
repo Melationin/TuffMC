@@ -70,8 +70,7 @@ void testParityWithSingleThreadCarvers(const WorldgenRegistries &reg) {
   NoiseBasedChunkGenerator mtGen(reg, *owSettings, owBiomes);
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(mtGen, kSeed, nullptr, nullptr, nullptr, nullptr,
-                          cfg);
+  WorldGenScheduler sched(mtGen, kSeed, nullptr, nullptr, cfg);
 
   const std::vector<ChunkTicketPos> coords = {
       {0, 0}, {1, 0}, {0, 1}, {1, 1}, {3, -2}, {-6, 1},
@@ -105,7 +104,7 @@ void testClusteredBatchFullAndEviction(const WorldgenRegistries &reg) {
 
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(gen, kSeed, nullptr, nullptr, nullptr, nullptr, cfg);
+  WorldGenScheduler sched(gen, kSeed, nullptr, nullptr, cfg);
 
   // Simulate fast player movement submitting a clustered 3x3 grid of FULL targets,
   // first upgrading center to Biomes, then pushing full 3x3 to FULL incrementally.
@@ -162,13 +161,7 @@ void testClusteredLightService(const WorldgenRegistries &reg) {
 
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 4;
-  cfg.asyncWorldGenLight = false;
-  auto lightContext = std::make_shared<LightOpticalContext>();
-  lightContext->set(world.lightService()->opticalTable(),
-                    world.lightService()->skyLightEnabled());
-  GeneratedLightQueue lightQueue;
-  WorldGenScheduler sched(gen, kSeed, nullptr, &world, lightContext, &lightQueue,
-                          cfg);
+  WorldGenScheduler sched(gen, kSeed, nullptr, &world, cfg);
 
   std::vector<ChunkBatchRequest> batch = {
       {{0, 0}, ChunkStatusId::Full},
@@ -177,171 +170,18 @@ void testClusteredLightService(const WorldgenRegistries &reg) {
       {{1, 1}, ChunkStatusId::Full},
   };
   sched.ensureStatusBatch(batch, {0, 0});
-  // 生成 worker 只投递纯值光照输入；LightService 的提交契约要求在主线程执行。
-  assert(lightQueue.size() > 0);
-  for (GeneratedLightWork &work : lightQueue.drain()) {
-    if (work.compute) {
-      assert(world.requestGeneratedChunkLightCompute(work.position.x,
-                                                     work.position.z) != 0);
-    } else {
-      assert(world.submitGeneratedChunkLight(std::move(work.input)) != 0);
-    }
-  }
   for (const auto &req : batch) {
-    BaseChunk *c = sched.findChunk(req.pos);
-    assert(c != nullptr);
-    assert(chunkPersistedStatus(*c) == ChunkStatusId::Full);
-    // 并行 3x3 初始光照在 Light 阶段直接完成，Full 区块已携带预计算光照。
-    assert(c->isLightCorrect());
+    auto taken = sched.takeProtoChunk(req.pos);
+    assert(taken != nullptr);
+    assert(chunkPersistedStatus(*taken) == ChunkStatusId::Full);
+    assert(installProtoChunkIntoWorld(std::move(taken), world));
   }
-  // 需要光照数据的消费方自己等：零拷贝采纳与发布收敛后这些区块才算“完整”。
   assert(world.lightService() != nullptr);
   world.lightService()->flushAndWait();
-  assert(world.lightService()->stats().lightQueueEntries == 0);
+  world.drainLightPublications();
   for (const auto &req : batch) {
     assert(world.lightService()->isChunkSettled(req.pos.x, req.pos.z));
   }
-}
-
-void testParallelInitialLightParityWithLightService(
-    const WorldgenRegistries &reg) {
-  auto runParityCase = [&](const DimensionTypeSpec &dim, const char *noiseId,
-                           std::shared_ptr<BiomeSource> biomes,
-                           std::int64_t seed) {
-    const auto *settings = reg.findNoiseSettings(noiseId);
-    assert(settings != nullptr);
-    NoiseBasedChunkGenerator gen(reg, *settings, std::move(biomes), dim.minY,
-                                 dim.height);
-
-    World world(dim.minY, dim.minY + dim.height);
-    LightWorkerOptions lopts;
-    lopts.batchWindowMs = 0;
-    lopts.hasSkyLight = dim.hasSkyLight;
-    world.enableLighting(lopts);
-
-    WorldGenSchedulerConfig cfg;
-    cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    auto lightContext = std::make_shared<LightOpticalContext>();
-    lightContext->set(world.lightService()->opticalTable(),
-                      world.lightService()->skyLightEnabled());
-    GeneratedLightQueue lightQueue;
-    WorldGenScheduler sched(gen, seed, nullptr, &world, lightContext,
-                            &lightQueue, cfg);
-
-    std::vector<ChunkBatchRequest> batch;
-    batch.reserve(25);
-    for (int cz = -2; cz <= 2; ++cz) {
-      for (int cx = -2; cx <= 2; ++cx) {
-        batch.push_back({{cx, cz}, ChunkStatusId::Full});
-      }
-    }
-    sched.ensureStatusBatch(batch, {0, 0});
-    for (GeneratedLightWork &work : lightQueue.drain()) {
-      if (work.compute) {
-        assert(world.requestGeneratedChunkLightCompute(work.position.x,
-                                                       work.position.z) != 0);
-      } else {
-        assert(world.submitGeneratedChunkLight(std::move(work.input)) != 0);
-      }
-    }
-    world.lightService()->flushAndWait();
-    world.drainLightPublications();
-    assert(world.lightService()->stats().lightQueueEntries == 0);
-
-    const int minSectionY = dim.minY >> 4;
-    const int sectionCount = dim.height >> 4;
-    LightWorkerOptions refOpts;
-    refOpts.batchWindowMs = 0;
-    refOpts.hasSkyLight = dim.hasSkyLight;
-    LightService refService(minSectionY, sectionCount, refOpts);
-
-    for (const auto &req : batch) {
-      std::shared_ptr<BaseChunk> c = sched.findChunkShared(req.pos);
-      assert(c != nullptr);
-      assert(c->isLightCorrect());
-      assert(world.lightService()->isChunkSettled(req.pos.x, req.pos.z));
-      const auto *proto = static_cast<const ProtoChunk *>(c.get());
-      assert(proto->precomputedLight() != nullptr);
-      assert(proto->precomputedLight()->isLightOn);
-      if (!dim.hasSkyLight) {
-        assert(proto->precomputedLight()->skyLayers.empty());
-        assert(world.lightService()->latestLayerChunk(LightLayer::Sky,
-                                                      req.pos.x,
-                                                      req.pos.z) == nullptr);
-      }
-      LightChunkInput refInput =
-          buildLightChunkInput(*c, std::nullopt, true, c);
-      assert(refInput.precomputedLight == nullptr);
-      assert(refService.submitChunk(std::move(refInput)) != 0);
-    }
-    for (const auto &req : batch) {
-      assert(refService.requestChunkCompute(req.pos.x, req.pos.z) != 0);
-    }
-    refService.flushAndWait();
-    refService.drainPublished();
-
-    const int yBegin = (minSectionY - 1) * 16;
-    const int yEnd = (minSectionY + sectionCount + 1) * 16;
-    for (int cz = -1; cz <= 1; ++cz) {
-      for (int cx = -1; cx <= 1; ++cx) {
-        const auto checkLayer = [&](LightLayer layer) {
-          const auto parSnap =
-              world.lightService()->latestLayerChunk(layer, cx, cz);
-          const auto refSnap = refService.latestLayerChunk(layer, cx, cz);
-          assert(parSnap != nullptr);
-          assert(refSnap != nullptr);
-          const auto layerIdx = static_cast<std::size_t>(layer);
-          for (int secY = minSectionY - 1; secY <= minSectionY + sectionCount;
-               ++secY) {
-            const LightSectionSnapshot *parSec = parSnap->section(secY);
-            const LightSectionSnapshot *refSec = refSnap->section(secY);
-            assert(parSec != nullptr && refSec != nullptr);
-            if (parSec->layers[layerIdx].storage() !=
-                    refSec->layers[layerIdx].storage() ||
-                parSec->layers[layerIdx].uniformValue() !=
-                    refSec->layers[layerIdx].uniformValue()) {
-              std::cerr << "Storage mismatch dim=" << noiseId << " layer="
-                        << static_cast<int>(layer) << " chunk=(" << cx << ","
-                        << cz << ") secY=" << secY << "\n";
-              assert(false);
-            }
-          }
-          const int bx0 = cx * 16;
-          const int bz0 = cz * 16;
-          for (int y = yBegin; y < yEnd; ++y) {
-            for (int lz = 0; lz < 16; ++lz) {
-              for (int lx = 0; lx < 16; ++lx) {
-                const int pv =
-                    parSnap->lightValue(layer, bx0 + lx, y, bz0 + lz);
-                const int rv =
-                    refSnap->lightValue(layer, bx0 + lx, y, bz0 + lz);
-                if (pv != rv) {
-                  std::cerr << "Voxel mismatch dim=" << noiseId << " layer="
-                            << static_cast<int>(layer) << " pos=(" << (bx0 + lx)
-                            << "," << y << "," << (bz0 + lz) << ") par=" << pv
-                            << " ref=" << rv << "\n";
-                  assert(false);
-                }
-              }
-            }
-          }
-        };
-        checkLayer(LightLayer::Block);
-        if (dim.hasSkyLight)
-          checkLayer(LightLayer::Sky);
-      }
-    }
-  };
-
-  runParityCase(overworldDimensionType(), "minecraft:overworld",
-                std::make_shared<MultiNoiseBiomeSource>(
-                    MultiNoiseBiomeSource::createOverworld()),
-                123456LL);
-  runParityCase(netherDimensionType(), "minecraft:nether",
-                std::make_shared<MultiNoiseBiomeSource>(
-                    MultiNoiseBiomeSource::createNether()),
-                654321LL);
 }
 
 void testGenerationUsersProtoRetentionAndStructures(
@@ -386,10 +226,8 @@ void testGenerationUsersProtoRetentionAndStructures(
   NoiseBasedChunkGenerator mtGen(reg, *owSettings, owBiomes);
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 4;
-  cfg.asyncWorldGenLight = false;
   World world;
-  WorldGenScheduler sched(mtGen, kSeed, cachedStore.get(), &world, nullptr,
-                          nullptr, cfg);
+  WorldGenScheduler sched(mtGen, kSeed, cachedStore.get(), &world, cfg);
   ChunkMap &chunkMap = world.chunkMap();
 
   // Single-chunk Features parity (before neighbor Features execution order diverges in Light/Full).
@@ -542,8 +380,7 @@ void testSpatial3x3MutualExclusionAndMultiColorParallelism() {
   SpatialProbeGenerator gen;
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(gen, 112233LL, nullptr, nullptr, nullptr, nullptr,
-                          cfg);
+  WorldGenScheduler sched(gen, 112233LL, nullptr, nullptr, cfg);
 
   std::vector<ChunkBatchRequest> batch;
   batch.reserve(64);
@@ -618,9 +455,7 @@ void testFourDispatchInlineChaining(const WorldgenRegistries &reg) {
     InlineProbeGenerator probeGen;
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler sched(probeGen, 445566LL, nullptr, nullptr, nullptr,
-                            nullptr, cfg);
+    WorldGenScheduler sched(probeGen, 445566LL, nullptr, nullptr, cfg);
     std::vector<ChunkBatchRequest> batch;
     for (int x = 0; x < 6; ++x) {
       for (int z = 0; z < 6; ++z) {
@@ -650,8 +485,7 @@ void testFourDispatchInlineChaining(const WorldgenRegistries &reg) {
 
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(realGen, 778899LL, nullptr, nullptr, nullptr, nullptr,
-                          cfg);
+  WorldGenScheduler sched(realGen, 778899LL, nullptr, nullptr, cfg);
   std::vector<ChunkBatchRequest> batch;
   for (int x = 0; x < 4; ++x) {
     for (int z = 0; z < 4; ++z) {
@@ -708,9 +542,7 @@ void testStreamingLowLatencyAndCancellation() {
     gen.delayMs.store(10);
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler sched(gen, 4242LL, nullptr, nullptr, nullptr, nullptr,
-                            cfg);
+    WorldGenScheduler sched(gen, 4242LL, nullptr, nullptr, cfg);
     const std::array<ChunkTicketPos, 1> center{{{0, 0}}};
     sched.updatePriorityCenters(center, 12);
 
@@ -761,8 +593,7 @@ void testStreamingLowLatencyAndCancellation() {
     gen.delayMs.store(25);
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 2;
-    WorldGenScheduler sched(gen, 4243LL, nullptr, nullptr, nullptr, nullptr,
-                            cfg);
+    WorldGenScheduler sched(gen, 4243LL, nullptr, nullptr, cfg);
     const std::array<ChunkTicketPos, 1> center{{{102, 102}}};
     sched.updatePriorityCenters(center, 14);
 
@@ -819,8 +650,7 @@ void testParallelNbtEncodeSafety(const WorldgenRegistries &reg) {
 
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(gen, 99887766LL, nullptr, nullptr, nullptr, nullptr,
-                          cfg);
+  WorldGenScheduler sched(gen, 99887766LL, nullptr, nullptr, cfg);
   const std::array<ChunkTicketPos, 1> center{{{0, 0}}};
   sched.updatePriorityCenters(center, 16);
 
@@ -992,9 +822,7 @@ void testCancelAndRearmWhileRunningDoesNotRace(const WorldgenRegistries &reg) {
 
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler sched(gatedGen, 123456LL, nullptr, nullptr, nullptr,
-                            nullptr, cfg);
+    WorldGenScheduler sched(gatedGen, 123456LL, nullptr, nullptr, cfg);
     const std::array<ChunkTicketPos, 1> center{{{0, 0}}};
     sched.updatePriorityCenters(center, 12);
 
@@ -1088,8 +916,7 @@ void testCancelAndRearmWhileRunningDoesNotRace(const WorldgenRegistries &reg) {
 
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 8;
-    WorldGenScheduler sched(realGen, 123456LL, nullptr, nullptr, nullptr,
-                            nullptr, cfg);
+    WorldGenScheduler sched(realGen, 123456LL, nullptr, nullptr, cfg);
 
     constexpr int kRadius = 6;
     std::uint64_t nextEpoch = 1;
@@ -1227,8 +1054,7 @@ void testArmHoldersCancelRearmNoDeadlock() {
   ChurnTestGenerator gen;
   WorldGenSchedulerConfig cfg;
   cfg.threadCount = 8;
-  WorldGenScheduler sched(gen, 55667788LL, nullptr, nullptr, nullptr, nullptr,
-                          cfg);
+  WorldGenScheduler sched(gen, 55667788LL, nullptr, nullptr, cfg);
 
   std::set<ChunkTicketPos> touched;
   std::uint64_t nextEpoch = 1;
@@ -1386,67 +1212,6 @@ void testArmHoldersCancelRearmNoDeadlock() {
   sched.shutdownStreaming();
 }
 
-void testAsyncWorldGenLightNonBlocking(const WorldgenRegistries &reg) {
-  constexpr std::int64_t kSeed = -987654321LL;
-  const auto *endSettings = reg.findNoiseSettings("minecraft:end");
-  assert(endSettings != nullptr);
-  auto endBiomes = std::make_shared<TheEndBiomeSource>();
-  NoiseBasedChunkGenerator gen(reg, *endSettings, endBiomes,
-                               tuff::endDimensionType().minY,
-                               tuff::endDimensionType().height);
-
-  World world(0, 256);
-  LightWorkerOptions lopts;
-  lopts.batchWindowMs = 0;
-  world.enableLighting(lopts);
-
-  WorldGenSchedulerConfig cfg;
-  cfg.threadCount = 4;
-  // S-3b：默认异步非阻塞模式，确认默认值就是 true。
-  assert(cfg.asyncWorldGenLight);
-  auto lightContext = std::make_shared<LightOpticalContext>();
-  lightContext->set(world.lightService()->opticalTable(),
-                    world.lightService()->skyLightEnabled());
-  GeneratedLightQueue lightQueue;
-  WorldGenScheduler sched(gen, kSeed, nullptr, &world, lightContext,
-                          &lightQueue, cfg);
-
-  std::vector<ChunkBatchRequest> batch = {
-      {{0, 0}, ChunkStatusId::Full},
-      {{1, 0}, ChunkStatusId::Full},
-      {{0, 1}, ChunkStatusId::Full},
-      {{1, 1}, ChunkStatusId::Full},
-  };
-  sched.ensureStatusBatch(batch, {0, 0});
-  assert(lightQueue.size() > 0);
-  bool sawSubmit = false;
-  bool sawCompute = false;
-  for (GeneratedLightWork &work : lightQueue.drain()) {
-    if (work.compute) {
-      sawCompute = true;
-      assert(world.requestGeneratedChunkLightCompute(work.position.x,
-                                                     work.position.z) != 0);
-    } else {
-      sawSubmit = true;
-      assert(work.input.completion == LightChunkInput::Completion::Deferred);
-      assert(world.submitGeneratedChunkLight(std::move(work.input)) != 0);
-    }
-  }
-  assert(sawSubmit && sawCompute);
-  for (const auto &req : batch) {
-    BaseChunk *c = sched.findChunk(req.pos);
-    assert(c != nullptr);
-    assert(chunkPersistedStatus(*c) == ChunkStatusId::Full);
-    // 非阻塞模式：worldgen worker 不计算 3x3 初始光照，直接推进到 Full。
-    assert(!c->isLightCorrect());
-  }
-  world.lightService()->flushAndWait();
-  assert(world.lightService()->stats().lightQueueEntries > 0);
-  for (const auto &req : batch) {
-    assert(world.lightService()->isChunkSettled(req.pos.x, req.pos.z));
-  }
-}
-
 void verifyChunkFinalHeightmapsMatchBlocks(ProtoChunk &proto) {
   assert(!proto.hasDirtyHeightmaps());
   static constexpr std::array<HeightmapType, 4> kFinalTypes = {
@@ -1568,9 +1333,7 @@ void testConcurrentFeaturesInitializeLightHeightmapParity(
     CrossChunkFeatureStressGenerator stressGen;
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler sched(stressGen, 777LL + iter, nullptr, nullptr, nullptr,
-                            nullptr, cfg);
+    WorldGenScheduler sched(stressGen, 777LL + iter, nullptr, nullptr, cfg);
     std::vector<ChunkBatchRequest> batch;
     for (int dz = 0; dz < 5; ++dz) {
       for (int dx = 0; dx < 5; ++dx) {
@@ -1597,9 +1360,7 @@ void testConcurrentFeaturesInitializeLightHeightmapParity(
     NoiseBasedChunkGenerator gen(reg, *owSettings, owBiomes);
     WorldGenSchedulerConfig cfg;
     cfg.threadCount = 4;
-    cfg.asyncWorldGenLight = false;
-    WorldGenScheduler sched(gen, kSeed, nullptr, nullptr, nullptr, nullptr,
-                            cfg);
+    WorldGenScheduler sched(gen, kSeed, nullptr, nullptr, cfg);
     std::vector<ChunkBatchRequest> batch;
     for (int dz = 0; dz < 4; ++dz) {
       for (int dx = 0; dx < 4; ++dx) {
@@ -1629,8 +1390,6 @@ int main(int argc, char **argv) {
   testParityWithSingleThreadCarvers(reg);
   testClusteredBatchFullAndEviction(reg);
   testClusteredLightService(reg);
-  testAsyncWorldGenLightNonBlocking(reg);
-  testParallelInitialLightParityWithLightService(reg);
   testGenerationUsersProtoRetentionAndStructures(reg);
   testSpatial3x3MutualExclusionAndMultiColorParallelism();
   testFourDispatchInlineChaining(reg);

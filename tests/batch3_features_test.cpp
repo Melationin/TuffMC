@@ -437,19 +437,23 @@ int main(int argc, char **argv) {
     fx.fill(60, 62, Blocks::STONE.defaultState());
     fx.fill(63, 63, Blocks::WATER.defaultState());
 
-    auto preLight = std::make_shared<PrecomputedChunkLight>();
-    preLight->isLightOn = true;
-    const int secCount = fx.center().sectionCount();
-    preLight->blockLayers.resize(static_cast<std::size_t>(secCount + 2));
-    preLight->skyLayers.resize(static_cast<std::size_t>(secCount + 2));
-    const std::size_t layerIdx =
-        static_cast<std::size_t>((63 >> 4) - (fx.center().minSectionY() - 1));
+    auto setBlockLightNibble = [](ProtoChunk &chunk, int x, int y, int z,
+                                  std::uint8_t val) {
+      const int secIdx = (y >> 4) - chunk.minSectionY();
+      auto &sec = chunk.section(secIdx);
+      if (!sec.blockLight.has_value())
+        sec.blockLight.emplace().fill(0);
+      const std::size_t idx = lightIndex(x & 15, y & 15, z & 15);
+      std::uint8_t &byte = (*sec.blockLight)[idx >> 1];
+      if ((idx & 1u) == 0u)
+        byte = static_cast<std::uint8_t>((byte & 0xF0u) | (val & 0x0Fu));
+      else
+        byte = static_cast<std::uint8_t>((byte & 0x0Fu) | ((val & 0x0Fu) << 4u));
+    };
     // Set block light >= 10 at (8, 63, 8) and (8, 64, 8)
-    preLight->blockLayers[layerIdx] = LightLayerSnapshot::mixedEmpty();
-    preLight->blockLayers[layerIdx + 1] = LightLayerSnapshot::mixedEmpty();
-    preLight->blockLayers[layerIdx].writeCell(lightIndex(8, 63 & 15, 8), 12);
-    preLight->blockLayers[layerIdx + 1].writeCell(lightIndex(8, 64 & 15, 8), 12);
-    fx.center().setPrecomputedLight(preLight);
+    setBlockLightNibble(fx.center(), 8, 63, 8, 12);
+    setBlockLightNibble(fx.center(), 8, 64, 8, 12);
+    fx.center().setLightCorrect(true);
 
     XoroshiroRandomSource rng(kSeed + 1000);
     assert(freezeCf->place(*fx.region, owGen, kSeed, rng, Pos{0, 0, 0}));

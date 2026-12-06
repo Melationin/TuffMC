@@ -38,8 +38,6 @@ public:
   bool skyLightEnabled() const noexcept { return options.hasSkyLight; }
 
   std::uint64_t submitChunk(LightChunkInput input);
-  std::uint64_t requestChunkCompute(int chunkX, int chunkZ);
-  std::uint64_t rebindChunkGeometry(int chunkX, int chunkZ);
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
   bool unloadChunk(int chunkX, int chunkZ);
@@ -149,10 +147,6 @@ private:
   std::shared_ptr<LightChunkSnapshot>
   makeRawLayerShell(std::uint64_t key, int chunkX, int chunkZ,
                     std::uint64_t generation, std::uint64_t epoch) const;
-  std::shared_ptr<LightChunkSnapshot> makePrecomputedLayerShell(
-      std::uint64_t key, int chunkX, int chunkZ, std::uint64_t generation,
-      std::uint64_t epoch, const PrecomputedChunkLight &precomputed,
-      LightLayer layer) const;
   void syncRawLayerGeometry(std::shared_ptr<LightChunkSnapshot> &snapshot,
                             std::uint64_t key) const;
   // 将磁盘持久化读取到的半字节光照数据直接装填进区块原始快照外壳（仅在 `isLightOn == true` 时启用）。
@@ -216,8 +210,6 @@ private:
   void publishIndependentLayer(const light_internal::PreparedBatch &prepared,
                                light_internal::LayerOutcome &outcome,
                                LightLayer layer);
-  void publishPrecomputedLayers(const light_internal::PreparedBatch &prepared,
-                                LightLayer layer);
   // 计算持久化加载区块需要与非持久化（或新重算）邻区执行边界衔接的方向掩码。
   std::uint8_t persistedBoundaryMask(
       std::uint64_t key,
@@ -247,10 +239,7 @@ private:
   phmap::flat_hash_map<std::uint64_t, light_internal::PendingChunk,
                        light_internal::UInt64Hash>
       pending;
-  // “未计算”的两个来源（工作线程在 `mutex` 下维护，主线程的状态查询走同一把锁）：
-  //   needsCompute —— 几何已注册、从未算过（`Completion::Deferred`）；
-  //   needsUpdate  —— 已完整，但邻居边界变了，等待一次边界重算。
-  light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> needsCompute;
+  // 邻居边界变化后等待一次边界重算的区块集合（工作线程在 `mutex` 下维护，主线程的状态查询走同一把锁）。
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> needsUpdate;
   std::shared_ptr<const LightOpticalTable> opticalTable;
 
@@ -284,13 +273,6 @@ private:
   light_internal::FlatMap<std::uint64_t, light_internal::SkyColumnSources,
                           light_internal::UInt64Hash>
       skyColumnSources;
-  // “未计算”区块收到、尚未应用的入向光照传播（每层一个收件箱）。
-  light_internal::FlatMap<std::uint64_t, light_internal::DeferredChunkInbox,
-                          light_internal::UInt64Hash>
-      deferredBlockCells;
-  light_internal::FlatMap<std::uint64_t, light_internal::DeferredChunkInbox,
-                          light_internal::UInt64Hash>
-      deferredSkyCells;
   light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
                           light_internal::UInt64Hash>
       latestBlock;
@@ -381,7 +363,6 @@ private:
   mutable std::atomic<std::uint64_t> statsReceivedSkySections{0};
   mutable std::atomic<std::uint64_t> statsReceivedBlockSections{0};
   mutable std::atomic<std::uint64_t> statsUnloadedNeighborSkips{0};
-  mutable std::atomic<std::uint64_t> statsRebound{0};
   mutable std::atomic<double> statsWorkerCpuMs{0};
   mutable std::atomic<double> statsBlockWorkerCpuMs{0};
   mutable std::atomic<double> statsSkyWorkerCpuMs{0};

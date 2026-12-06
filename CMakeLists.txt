@@ -119,7 +119,6 @@ add_library(tuff_core
   src/world/fluid/fluid_flow.cpp
   src/world/light/optical.cpp
   src/world/light/chunk_input.cpp
-  src/world/light/initial_chunk_lighter.cpp
   src/world/light/snapshot.cpp
   src/world/light/common.cpp
   src/world/light/block_light_engine.cpp

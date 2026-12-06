@@ -546,7 +546,7 @@ void testSchedulerCacheEviction() {
   worldgen::WorldGenSchedulerConfig config;
   config.threadCount = 2;
   worldgen::WorldGenScheduler scheduler(*generator, 1234, nullptr, nullptr,
-                                        nullptr, nullptr, config);
+                                        config);
   std::vector<worldgen::ChunkBatchRequest> batch;
   for (int dx = -1; dx <= 1; ++dx) {
     for (int dz = -1; dz <= 1; ++dz)
@@ -578,7 +578,7 @@ void testLightReadsProtoChunkHandle() {
   auto shared = std::make_shared<worldgen::ProtoChunk>(std::move(proto));
 
   LightChunkInput input =
-      buildLightChunkInput(*shared, std::nullopt, /*deferCompute=*/false, shared);
+      buildLightChunkInput(*shared, std::nullopt, shared);
   require(input.chunkHandle == shared, "input carries the chunk handle");
   require(service.submitChunk(std::move(input)) != 0,
           "handle submission accepted without a World direct source");
@@ -615,8 +615,8 @@ void testPromotionMovesSectionStorage() {
           "section counters and palette survive the move");
 }
 
-// 6) 生成期光照：worker 在 InitializeLight/Light 阶段只投递纯值输入，主线程 pump 提交，
-//    安装时接管同一份登记（不再整份重传几何）并对齐光照生命周期代次。
+// 6) 生成区块统一经 World::loadChunk 单一入口接入 LightService：收敛、落盘 isLightOn=1，
+//    且运行时方块变更能被光照线程直读并即时发布。
 void testGenerationTimeLightSubmission() {
   World world;
   LightWorkerOptions lightOpts;
@@ -625,7 +625,6 @@ void testGenerationTimeLightSubmission() {
   auto store = std::make_shared<MemoryStore>();
   auto generator = std::make_shared<TestGenerator>(false);
   WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {}, generator);
-  manager.setAsyncWorldGenLight(false);
   manager.setSaveOnlyOnUnload(false);
   manager.addPlayer(1, {0, 0});
   require(pumpUntil(manager, [&] { return world.isChunkLoaded(0, 0); }, 20000),
@@ -634,19 +633,14 @@ void testGenerationTimeLightSubmission() {
   require(world.isChunkLoaded(0, 0), "generated chunk resident in World");
   const LightService::ChunkStatus status =
       world.lightService()->chunkStatus(0, 0);
-  require(status.loaded,
-          "light engine already knew the chunk while it was being generated");
+  require(status.loaded || status.pending,
+          "light engine registered the installed chunk on World::loadChunk");
   const std::uint64_t requiredGeneration =
       world.chunkRequiredLightGenerationForTest(0, 0);
   require(requiredGeneration != 0,
-          "generation-time light request carried into the World chunk");
-  require(status.submittedGeneration == requiredGeneration,
-          "install adopted the generation-time submission instead of "
-          "resubmitting the full geometry");
+          "World::loadChunk recorded a light submission generation");
   require(status.lifecycleEpoch == world.chunkLightEpochForTest(0, 0),
-          "install aligned the light lifecycle to the engine lifetime");
-  require(world.generatedLightAdoptionCountForTest() >= 1,
-          "install adopted the generation-time light registration");
+          "World chunk light epoch matches LightService lifecycle epoch");
 
   require(pumpUntil(
               manager,
@@ -656,15 +650,13 @@ void testGenerationTimeLightSubmission() {
                 return st.complete && !st.pending;
               },
               20000),
-          "generated chunk light converges without a second submission");
+          "generated chunk light converges cleanly");
   world.drainLightPublications();
   require(world.lightService()->latestLayerChunk(LightLayer::Block, 0, 0) !=
               nullptr,
           "generated chunk publishes a block light layer");
   require(world.lightService()->isChunkSettled(0, 0),
           "generated chunk is settled before runtime edits");
-  require(world.lightService()->stats().lightQueueEntries == 0,
-          "initial light queue is drained with zero backlog");
   require(tickUntil(manager, [&] { return store->hasPayload({0, 0}); }, 20000),
           "generated lit chunk saves once to store");
   {
@@ -678,7 +670,7 @@ void testGenerationTimeLightSubmission() {
 
   // 默认低内存：安装后已切换为直读 World 几何，运行时埋光源必须立刻被光照线程看到。
   require(manager.setBlock({0, 0, 0}, BlockState("minecraft:glowstone")),
-          "generated chunk accepts a light source after adoption");
+          "generated chunk accepts a light source after install");
   require(pumpUntil(
               manager,
               [&] { return world.getBrightness({0, 0, 0}, 0) == 15; }, 20000),
@@ -754,8 +746,6 @@ void testAsyncWorldGenLightAndSaveOnlyOnUnload() {
   auto generator = std::make_shared<TestGenerator>(false);
   WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {},
                             generator);
-  require(manager.asyncWorldGenLight(),
-          "asyncWorldGenLight defaults to true (S-3b: SPAWN uses sky-column fallback)");
   require(manager.saveOnlyOnUnload(), "saveOnlyOnUnload defaults to true");
   manager.setAutosaveLimitsForTest({64, 8, 32,
                                     std::chrono::milliseconds{5},

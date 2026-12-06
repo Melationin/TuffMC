@@ -2,8 +2,6 @@
 
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/level/world.hpp"
-#include "tuff/world/light/chunk_input.hpp"
-#include "tuff/world/light/initial_chunk_lighter.hpp"
 #include "tuff/world/light/service.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
@@ -48,27 +46,6 @@ namespace {
 
 inline bool needsPostProcess(const BlockState &state) noexcept {
   return blockStateHasFluid(state.id()) || needsShapePostProcess(state);
-}
-
-PersistedChunkLight extractPersistedLight(const ProtoChunk &proto) {
-  PersistedChunkLight persisted;
-  persisted.isLightOn = proto.isLightCorrect();
-  std::size_t count = 0;
-  for (const ProtoChunkSection &sec : proto.sections()) {
-    if (sec.blockLight.has_value() || sec.skyLight.has_value())
-      ++count;
-  }
-  persisted.sections.reserve(count);
-  for (const ProtoChunkSection &sec : proto.sections()) {
-    if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
-      continue;
-    PersistedLightSection ps;
-    ps.sectionY = sec.sectionY();
-    ps.blockLight = sec.blockLight.copy();
-    ps.skyLight = sec.skyLight.copy();
-    persisted.sections.push_back(std::move(ps));
-  }
-  return persisted;
 }
 
 void copySnapshotLayerToOptional(const LightSectionSnapshot *secSnap,
@@ -557,24 +534,10 @@ std::optional<int> WorldGenRegion::lightAt(LightLayer layer, Pos pos) const {
             (bytes[index >> 1] >> ((index & 1u) * 4u)) & 15u);
       }
     }
-    const std::shared_ptr<const PrecomputedChunkLight> precomputed =
-        proto.precomputedLight();
-    if (precomputed && precomputed->isLightOn) {
-      // `blockLayers` / `skyLayers` 的长度为 blockSectionCount + 2，
-      // 下标 = sectionY - (minBlockSectionY - 1)（上下各一个缓冲区段）。
-      const auto &layers =
-          layer == LightLayer::Sky ? precomputed->skyLayers
-                                   : precomputed->blockLayers;
-      const std::size_t layerIndex = static_cast<std::size_t>(
-          sectionY - (proto.minSectionY() - 1));
-      if (layerIndex < layers.size())
-        return static_cast<int>(
-            layers[layerIndex].get(pos.x & 15, pos.y & 15, pos.z & 15));
-    }
   }
 
-  // 异步光照模式下实时光照尚未发布：不等待 LightService，使用零开销垂直天空柱
-  // 亮度估算。方块光保守返回 0；无天空光维度（Nether 等）直接返回 0。
+  // 生成期未持有已计算光照时，使用零开销垂直天空柱亮度估算；
+  // 方块光保守返回 0，无天空光维度（Nether 等）直接返回 0。
   if (layer == LightLayer::Block || !skyLightEnabled_)
     return 0;
 
@@ -649,10 +612,6 @@ int WorldGenRegion::maxLocalRawBrightness(Pos pos, int skyDarkening) const {
 }
 
 bool WorldGenRegion::hasLightData() const {
-  if (const std::shared_ptr<const PrecomputedChunkLight> precomputed =
-          center_.precomputedLight();
-      precomputed && precomputed->isLightOn)
-    return true;
   if (center_.isLightCorrect()) {
     for (const ProtoChunkSection &section : center_.sections())
       if (section.blockLight || section.skyLight)
@@ -663,12 +622,9 @@ bool WorldGenRegion::hasLightData() const {
 
 ChunkGenerationPipeline::ChunkGenerationPipeline(
     ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore,
-    World *residentWorld, std::shared_ptr<LightOpticalContext> lightContext,
-    GeneratedLightQueue *lightQueue, bool asyncWorldGenLight,
-    std::shared_ptr<const WorldTagBundle> tags)
+    World *residentWorld, std::shared_ptr<const WorldTagBundle> tags)
     : generator_(generator), worldSeed_(worldSeed), diskStore_(diskStore),
-      residentWorld_(residentWorld), lightContext_(std::move(lightContext)),
-      lightQueue_(lightQueue), asyncWorldGenLight_(asyncWorldGenLight),
+      residentWorld_(residentWorld),
       tags_(tags ? std::move(tags)
                  : (residentWorld_ ? residentWorld_->tagBundlePtr()
                                    : vanillaTagBundle())) {}
@@ -808,29 +764,17 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
   }
 
   const SpawnContext spawnCtx = generator_.spawnContext();
-  const bool skyEnabled =
-      lightContext_ ? lightContext_->skyLightEnabled() : spawnCtx.skyLightEnabled;
-  auto optical = lightContext_ ? lightContext_->get() : nullptr;
   WorldGenRegion region(step, proto, std::move(squareCache), radius,
-                        worldSeed_, {}, skyEnabled, std::move(optical), tags_,
-                        std::move(readOnlyCache));
-  std::shared_ptr<const BaseChunk> handle;
-  if (auto it = chunks_.find(pos); it != chunks_.end())
-    handle = it->second;
+                        worldSeed_, {}, spawnCtx.skyLightEnabled, nullptr,
+                        tags_, std::move(readOnlyCache));
   executeChunkGenerationStep(generator_, region, proto, step.targetStatus(),
-                             worldSeed_, lightContext_.get(), lightQueue_,
-                             std::move(handle), asyncWorldGenLight_);
+                             worldSeed_);
   ++stats_.stepsExecuted;
 }
 
 void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &region,
                                 ProtoChunk &proto, ChunkStatusId targetStatus,
-                                std::int64_t worldSeed,
-                                LightOpticalContext *lightContext,
-                                GeneratedLightQueue *lightQueue,
-                                std::shared_ptr<const BaseChunk> chunkHandle,
-                                bool asyncWorldGenLight) {
-  const ChunkTicketPos pos = proto.pos();
+                                std::int64_t worldSeed) {
   switch (targetStatus) {
   case ChunkStatusId::Empty:
     break;
@@ -870,118 +814,9 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
   case ChunkStatusId::InitializeLight:
     proto.primeHeightmaps(ChunkStatus::initializeLight().heightmapsAfter());
     proto.flushDirtyHeightmaps();
-    if (lightContext != nullptr) {
-      if (const auto optical = lightContext->get()) {
-        if (asyncWorldGenLight) {
-          if (lightQueue != nullptr && !proto.deferredLightSubmitted()) {
-            GeneratedLightWork work;
-            work.position = pos;
-            work.compute = false;
-            work.input = buildLightChunkInput(
-                proto,
-                proto.isLightCorrect()
-                    ? std::optional<PersistedChunkLight>(
-                          extractPersistedLight(proto))
-                    : std::nullopt,
-                /*deferCompute=*/!proto.isLightCorrect(),
-                std::move(chunkHandle));
-            lightQueue->push(std::move(work));
-            proto.setDeferredLightSubmitted(true);
-          }
-        } else if (!proto.isLightCorrect()) {
-          auto summary = computeProtoChunkLightSummary(
-              proto, *optical, lightContext->skyLightEnabled());
-          if (summary && summary->mutationSeq == proto.blockMutationSeq()) {
-            proto.setLightSummary(std::move(summary));
-          }
-        }
-      }
-    }
     break;
   case ChunkStatusId::Light:
     proto.flushDirtyHeightmaps();
-    if (lightContext != nullptr) {
-      if (const auto optical = lightContext->get()) {
-        if (asyncWorldGenLight) {
-          if (proto.isLightCorrect()) {
-            if (lightQueue != nullptr && !proto.deferredLightSubmitted()) {
-              GeneratedLightWork work;
-              work.position = pos;
-              work.compute = false;
-              work.input = buildLightChunkInput(
-                  proto,
-                  std::optional<PersistedChunkLight>(
-                      extractPersistedLight(proto)),
-                  /*deferCompute=*/false, std::move(chunkHandle));
-              lightQueue->push(std::move(work));
-              proto.setDeferredLightSubmitted(true);
-            }
-          } else {
-            proto.setLightCorrect(false);
-            if (lightQueue != nullptr) {
-              if (!proto.deferredLightSubmitted()) {
-                GeneratedLightWork initWork;
-                initWork.position = pos;
-                initWork.compute = false;
-                initWork.input = buildLightChunkInput(
-                    proto, std::nullopt, /*deferCompute=*/true,
-                    std::move(chunkHandle));
-                lightQueue->push(std::move(initWork));
-                proto.setDeferredLightSubmitted(true);
-              }
-              GeneratedLightWork computeWork;
-              computeWork.position = pos;
-              computeWork.compute = true;
-              lightQueue->push(std::move(computeWork));
-            }
-          }
-          break;
-        }
-        const bool skyEnabled = lightContext->skyLightEnabled();
-        std::shared_ptr<const PrecomputedChunkLight> precomputed =
-            proto.precomputedLight();
-        if (!proto.isLightCorrect()) {
-          std::array<const BaseChunk *, 9> chunks3x3{};
-          for (int dz = -1; dz <= 1; ++dz) {
-            for (int dx = -1; dx <= 1; ++dx) {
-              chunks3x3[static_cast<std::size_t>((dz + 1) * 3 + (dx + 1))] =
-                  region.getChunkIfAllowed(pos.x + dx, pos.z + dz,
-                                           ChunkStatusId::InitializeLight);
-            }
-          }
-          auto computed =
-              computeInitialChunkLight(chunks3x3, *optical, skyEnabled);
-          proto.setPrecomputedLight(computed);
-          proto.setLightCorrect(computed->isLightOn);
-          precomputed = std::move(computed);
-        }
-        if (lightQueue != nullptr) {
-          GeneratedLightWork work;
-          work.position = pos;
-          work.compute = false;
-          if (precomputed && precomputed->isLightOn) {
-            work.input = buildLightChunkInput(proto, std::nullopt,
-                                              /*deferCompute=*/false,
-                                              std::move(chunkHandle),
-                                              std::move(precomputed));
-          } else {
-            work.input = buildLightChunkInput(
-                proto,
-                proto.isLightCorrect()
-                    ? std::optional<PersistedChunkLight>(
-                          extractPersistedLight(proto))
-                    : std::nullopt,
-                /*deferCompute=*/!proto.isLightCorrect(),
-                std::move(chunkHandle));
-          }
-          lightQueue->push(std::move(work));
-        }
-      } else {
-        proto.setLightCorrect(false);
-      }
-    } else {
-      proto.setLightCorrect(false);
-    }
     break;
   case ChunkStatusId::Spawn: {
     proto.flushDirtyHeightmaps();
@@ -989,13 +824,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
     const SpawnContext spawnCtx = generator.spawnContext();
     region.setSpawnContext(spawnCtx);
-    if (lightContext != nullptr) {
-      region.setSkyLightEnabled(lightContext->skyLightEnabled());
-      if (auto optical = lightContext->get())
-        region.setOpticalTable(std::move(optical));
-    } else {
-      region.setSkyLightEnabled(spawnCtx.skyLightEnabled);
-    }
+    region.setSkyLightEnabled(spawnCtx.skyLightEnabled);
     generator.spawnOriginalMobs(region, proto, worldSeed);
     break;
   }

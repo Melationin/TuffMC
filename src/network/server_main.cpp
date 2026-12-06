@@ -901,9 +901,6 @@ int runServer(int argc, char **argv) {
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
     bool lightingDisabled = false;
-    // S-3b：默认异步投递光照，SPAWN 使用零开销天空柱亮度估算；
-    // --sync-worldgen-light 改为生成期同步内联算光，--async-worldgen-light 显式确认异步。
-    bool asyncWorldGenLight = true;
     bool saveOnlyOnUnload = true;
     std::string requestedDimension;
     std::vector<std::filesystem::path> blockTagPacks;
@@ -1242,7 +1239,7 @@ int runServer(int argc, char **argv) {
                "[--simulation-distance 10] [--command-permission-level 0] "
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
-               "[--no-light] [--sync-worldgen-light|--async-worldgen-light] [--eager-autosave] "
+               "[--no-light] [--eager-autosave] "
                "[--wait-light-before-send] [--online-mode|--no-online-mode] [--compression-threshold N] [--region-compression deflate|lz4|none]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
@@ -1268,15 +1265,6 @@ int runServer(int argc, char **argv) {
       }
       if (arg == "--no-light") {
         lightingDisabled = true;
-        continue;
-      }
-      if (arg == "--sync-worldgen-light") {
-        asyncWorldGenLight = false;
-        continue;
-      }
-      if (arg == "--async-worldgen-light") {
-        // 默认已是异步模式，这里显式确认。
-        asyncWorldGenLight = true;
         continue;
       }
       if (arg == "--eager-autosave") {
@@ -1608,7 +1596,6 @@ int runServer(int argc, char **argv) {
       worldOpts.extraBlockTagPacks = explicitBlockTagPacks;
       worldOpts.worldgenDirectory = worldgenDirectory;
       worldOpts.worldgenThreads = worldgenThreads;
-      worldOpts.asyncWorldGenLight = asyncWorldGenLight;
       worldOpts.saveOnlyOnUnload = saveOnlyOnUnload;
       worldSet = ServerWorldSet::open(ticketedWorldPath, worldOpts);
       if (requestedSeed.has_value() &&

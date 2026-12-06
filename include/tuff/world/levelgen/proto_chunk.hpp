@@ -73,24 +73,6 @@ private:
 
 using ProtoChunkSection = tuff::BlockSection;
 
-// InitializeLight 阶段预计算的区块光学摘要：供 Light 阶段 3x3 并行初始光照直接汇总，
-// 避免每块重复扫描全部 98,304 格。
-struct ProtoChunkLightSummary {
-  struct EmissiveCell {
-    std::uint16_t packedLocal = 0; // (y & 15) << 8 | (z & 15) << 4 | (x & 15)
-    std::int16_t worldY = 0;
-    std::uint8_t emission = 0;
-  };
-  std::array<int, 256> skySources{}; // z * 16 + x, matching SkyLightEngine
-  int minSkySourceY = 0;
-  int maxSkySourceY = 0;
-  std::uint64_t nonEmptySectionMask = 0;
-  std::uint32_t unsupportedCells = 0;
-  std::uint64_t mutationSeq = 0;
-  bool skyLightEnabled = true;
-  std::vector<EmissiveCell> emissiveBlocks;
-};
-
 // 生成期 ProtoChunk 常驻堆内存的分项统计（仅诊断/基准使用）。
 // 把整批区块常驻内存拆成区段数组、方块调色板、生物群系调色板、高度图、
 // 结构引用与待激活实体等来源，用于定位 50x50 这类全量常驻场景的构成。
@@ -167,40 +149,6 @@ public:
   // Extract the 4 final heightmaps (flushing dirty columns first) for zero-rescan
   // promotion into WorldChunk.
   std::optional<std::array<Heightmap, 4>> takeFinalHeightmaps();
-
-  // InitializeLight 阶段提交给光照引擎的请求序号，供 Light 阶段按区块等待。
-  void setLightSubmissionGeneration(std::uint64_t generation) noexcept {
-    lightGeneration_ = generation;
-  }
-  std::uint64_t lightSubmissionGeneration() const noexcept {
-    return lightGeneration_;
-  }
-  bool deferredLightSubmitted() const noexcept {
-    return deferredLightSubmitted_;
-  }
-  void setDeferredLightSubmitted(bool submitted) noexcept {
-    deferredLightSubmitted_ = submitted;
-  }
-
-  std::shared_ptr<const ProtoChunkLightSummary> lightSummary() const noexcept {
-    return lightSummary_.load();
-  }
-  bool hasLightSummary() const noexcept { return lightSummary_.hasValue(); }
-  void setLightSummary(std::shared_ptr<const ProtoChunkLightSummary> summary) const noexcept {
-    lightSummary_.store(std::move(summary));
-  }
-  std::uint64_t blockMutationSeq() const noexcept {
-    return blockMutationSeq_.value.load(std::memory_order_acquire);
-  }
-  void bumpBlockMutationSeq() noexcept {
-    blockMutationSeq_.value.fetch_add(1, std::memory_order_acq_rel);
-  }
-  std::shared_ptr<const PrecomputedChunkLight> precomputedLight() const noexcept {
-    return precomputedLight_.load();
-  }
-  void setPrecomputedLight(std::shared_ptr<const PrecomputedChunkLight> light) noexcept {
-    precomputedLight_.store(std::move(light));
-  }
 
   std::string_view defaultBiome() const noexcept {
     return BaseChunk::defaultBiome();
@@ -411,11 +359,6 @@ protected:
 
   AtomicChunkStatus status_{};
   std::int64_t inhabitedTime_ = 0;
-  std::uint64_t lightGeneration_ = 0;
-  bool deferredLightSubmitted_ = false;
-  mutable AtomicSharedSlot<ProtoChunkLightSummary> lightSummary_;
-  AtomicU64 blockMutationSeq_;
-  AtomicSharedSlot<PrecomputedChunkLight> precomputedLight_;
   OpaqueUniquePtr cachedNoiseChunk_{nullptr, +[](void *) {}};
   HeightmapMutex heightmapMutex_;
   mutable std::array<std::optional<Heightmap>, 6> heightmaps_{};

@@ -206,7 +206,6 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->lightEpoch = proto->lightEpoch;
   worldChunk->lightLifecycleEpoch =
       proto->lightEpoch != 0 ? proto->lightEpoch : 1;
-  worldChunk->requiredLightGeneration = proto->lightSubmissionGeneration();
   worldChunk->inhabitedTime = proto->inhabitedTime();
   worldChunk->setLightCorrect(proto->isLightCorrect());
 
@@ -502,12 +501,9 @@ bool ChunkMap::evictChunk(int x, int z) {
 worldgen::WorldGenScheduler &ChunkMap::enableWorldGen(
     worldgen::ChunkGenerator &generator, std::int64_t worldSeed,
     RawChunkStore *diskStore,
-    std::shared_ptr<worldgen::LightOpticalContext> lightContext,
-    worldgen::GeneratedLightQueue *lightQueue,
     worldgen::WorldGenSchedulerConfig config) {
   scheduler_ = std::make_unique<worldgen::WorldGenScheduler>(
-      *this, generator, worldSeed, diskStore, std::move(lightContext),
-      lightQueue, config);
+      *this, generator, worldSeed, diskStore, config);
   return *scheduler_;
 }
 

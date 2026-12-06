@@ -98,8 +98,6 @@ std::uint64_t LightService::Impl::submitChunk(LightChunkInput input) {
     ++statsRejected;
     return 0;
   }
-  const bool immediate =
-      input.precomputedLight && input.precomputedLight->isLightOn;
   const auto key = chunkKey(input.chunkX, input.chunkZ);
   auto activeIt = versions.find(key);
   const bool newLifetime =
@@ -138,66 +136,7 @@ std::uint64_t LightService::Impl::submitChunk(LightChunkInput input) {
   state.internalLifecycleId = active.internalLifecycleId;
   state.revision = active.requestRevision;
   state.load = std::make_unique<LightChunkInput>(std::move(input));
-  return enqueueControl(std::move(state), immediate) ? generation : 0;
-}
-
-std::uint64_t LightService::Impl::requestChunkCompute(int chunkX, int chunkZ) {
-  if (!accepting) {
-    ++statsRejected;
-    return 0;
-  }
-  const std::uint64_t key = chunkKey(chunkX, chunkZ);
-  const auto active = versions.find(key);
-  if (active == versions.end() || active->second.inactive) {
-    ++statsRejected;
-    return 0;
-  }
-  const auto generation = nextRequestGeneration();
-  ++active->second.requestRevision;
-  active->second.submittedGeneration = generation;
-  mainVersions[key] = active->second;
-  PendingChunk command;
-  command.key = key;
-  command.generation = generation;
-  command.inputSequence = generation;
-  command.lifecycleEpoch = active->second.epoch;
-  command.internalLifecycleId = active->second.internalLifecycleId;
-  command.revision = active->second.requestRevision;
-  command.compute = true;
-  return enqueueControl(std::move(command), true) ? generation : 0;
-}
-
-std::uint64_t LightService::Impl::rebindChunkGeometry(int chunkX, int chunkZ) {
-  if (!accepting) {
-    ++statsRejected;
-    return 0;
-  }
-  // 没有 World/ChunkMap 直读回调时句柄是唯一几何来源，不能清掉。
-  if (options.directWorld.readSection == nullptr) {
-    ++statsRejected;
-    return 0;
-  }
-  const std::uint64_t key = chunkKey(chunkX, chunkZ);
-  auto active = versions.find(key);
-  if (active == versions.end() || active->second.inactive) {
-    ++statsRejected;
-    return 0;
-  }
-  const std::uint64_t generation = nextRequestGeneration();
-  ++active->second.requestRevision;
-  active->second.submittedGeneration = generation;
-  mainVersions[key] = active->second;
-  PendingChunk command;
-  command.key = key;
-  command.generation = generation;
-  command.inputSequence = generation;
-  command.lifecycleEpoch = active->second.epoch;
-  command.internalLifecycleId = active->second.internalLifecycleId;
-  command.revision = active->second.requestRevision;
-  command.chunkX = chunkX;
-  command.chunkZ = chunkZ;
-  command.rebind = true;
-  return enqueueControl(std::move(command)) ? generation : 0;
+  return enqueueControl(std::move(state)) ? generation : 0;
 }
 
 std::uint64_t LightService::Impl::nextRequestGeneration() {
@@ -349,56 +288,6 @@ std::shared_ptr<LightChunkSnapshot> LightService::Impl::makeRawLayerShell(
     snapshot->sections.push_back(std::make_shared<LightSectionSnapshot>(
         sectionY, summary.empty, std::array<LightLayerRef, kLightLayerCount>{},
         summary.unknown));
-  }
-  return snapshot;
-}
-
-std::shared_ptr<LightChunkSnapshot>
-LightService::Impl::makePrecomputedLayerShell(
-    std::uint64_t key, int chunkX, int chunkZ, std::uint64_t generation,
-    std::uint64_t epoch, const PrecomputedChunkLight &precomputed,
-    LightLayer layer) const {
-  auto snapshot = std::make_shared<LightChunkSnapshot>();
-  snapshot->chunkX = chunkX;
-  snapshot->chunkZ = chunkZ;
-  snapshot->minBlockSectionY = minBlockSectionY;
-  snapshot->blockSectionCount = blockSectionCount;
-  snapshot->skyLightEnabled = options.hasSkyLight;
-  snapshot->generation = generation;
-  snapshot->lifecycleEpoch = epoch;
-  snapshot->revision = 0;
-  snapshot->unsupportedCells = precomputed.unsupportedCells;
-  const std::size_t count = static_cast<std::size_t>(blockSectionCount + 2);
-  snapshot->sections.reserve(count);
-  const auto &srcLayers = layer == LightLayer::Block ? precomputed.blockLayers
-                                                     : precomputed.skyLayers;
-  const std::size_t layerIdx = static_cast<std::size_t>(layer);
-  const bool trustMask =
-      precomputed.hasSkySources || precomputed.nonEmptySectionMask != 0;
-  for (std::size_t i = 0; i < count; ++i) {
-    const int sectionY = minBlockSectionY - 1 + static_cast<int>(i);
-    const bool inBlockRange =
-        i >= 1 && i <= static_cast<std::size_t>(blockSectionCount);
-    bool isEmpty = true;
-    std::uint16_t unknown = 0;
-    if (inBlockRange) {
-      const std::size_t blockIdx = i - 1;
-      if (trustMask && blockIdx < 32) {
-        isEmpty = ((precomputed.nonEmptySectionMask >> blockIdx) & 1u) == 0;
-        if (precomputed.unsupportedCells != 0)
-          unknown = cachedSectionMetaSummary(key, sectionY).unknown;
-      } else {
-        const SectionMetaSummary summary =
-            cachedSectionMetaSummary(key, sectionY);
-        isEmpty = summary.empty;
-        unknown = summary.unknown;
-      }
-    }
-    std::array<LightLayerRef, kLightLayerCount> layers{};
-    if (i < srcLayers.size())
-      layers[layerIdx] = LightLayerRef(srcLayers[i]);
-    snapshot->sections.push_back(std::make_shared<LightSectionSnapshot>(
-        sectionY, isEmpty, std::move(layers), unknown));
   }
   return snapshot;
 }
@@ -771,7 +660,6 @@ LightService::Stats LightService::Impl::stats() const {
       statsReceivedBlockSections.load(std::memory_order_relaxed);
   result.unloadedNeighborSkips =
       statsUnloadedNeighborSkips.load(std::memory_order_relaxed);
-  result.rebindings = statsRebound.load(std::memory_order_relaxed);
   result.workerCpuMs = statsWorkerCpuMs.load(std::memory_order_relaxed);
   result.blockWorkerCpuMs =
       statsBlockWorkerCpuMs.load(std::memory_order_relaxed);
@@ -815,7 +703,6 @@ void LightService::Impl::resetMeasurementStats() {
   statsReceivedSkySections.store(0, std::memory_order_relaxed);
   statsReceivedBlockSections.store(0, std::memory_order_relaxed);
   statsUnloadedNeighborSkips.store(0, std::memory_order_relaxed);
-  statsRebound.store(0, std::memory_order_relaxed);
 }
 
 std::string LightService::Impl::workerError() const {
@@ -900,9 +787,7 @@ bool LightService::Impl::isChunkSettled(int chunkX, int chunkZ) const {
   if (processed == processedGeneration.end() ||
       processed->second < version->second.submittedGeneration)
     return false;
-  // “完整”= 已处理完自己的输入 + 不在待处理命令里 + 不在两种“未计算”状态里。
-  return !pending.contains(key) && !needsCompute.contains(key) &&
-         !needsUpdate.contains(key);
+  return !pending.contains(key) && !needsUpdate.contains(key);
 }
 
 bool LightService::Impl::needsTaskQueueCompact() const noexcept {
@@ -997,8 +882,7 @@ LightService::Impl::memoryBreakdownForTesting() const {
       mapBytes(lastReadyBlock) + mapBytes(lastReadySky) +
       mapBytes(protocolBaseBlock) + mapBytes(protocolBaseSky) +
       mapBytes(batchMetaCache_) + mapBytes(processedGeneration) +
-      mapBytes(readyChunks) + mapBytes(persistedLightChunks) +
-      mapBytes(deferredBlockCells) + mapBytes(deferredSkyCells);
+      mapBytes(readyChunks) + mapBytes(persistedLightChunks);
   for (const auto &[k, bm] : batchMetaCache_) {
     (void)k;
     out.mapOverheadBytes += bm.sections.capacity() * sizeof(SectionMetaSummary);
@@ -1067,14 +951,12 @@ LightService::ChunkStatus LightService::Impl::chunkStatus(int chunkX,
   bool workerPending = false;
   {
     std::lock_guard lock(mutex);
-    status.needsCompute = needsCompute.contains(key);
     status.needsUpdate = needsUpdate.contains(key);
     if (!missingGeneration)
       workerPending = pending.contains(key) || !resultQueue->empty() || busy ||
                       !orderedInputEmptyLocked();
   }
-  status.pending = missingGeneration || workerPending || status.needsCompute ||
-                   status.needsUpdate;
+  status.pending = missingGeneration || workerPending || status.needsUpdate;
   status.complete =
       !status.pending && status.blockComplete && status.skyComplete;
   return status;
@@ -1174,15 +1056,6 @@ bool LightService::Impl::validInput(const LightChunkInput &input) const {
         return false;
     }
   }
-  if (input.precomputedLight && input.precomputedLight->isLightOn) {
-    const auto expectedLayers =
-        static_cast<std::size_t>(blockSectionCount + 2);
-    if (input.precomputedLight->blockLayers.size() != expectedLayers)
-      return false;
-    if (options.hasSkyLight && input.precomputedLight->skyLightEnabled &&
-        input.precomputedLight->skyLayers.size() != expectedLayers)
-      return false;
-  }
   return true;
 }
 
@@ -1238,44 +1111,7 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
                                    control.generation, false,
                                    control.internalLifecycleId};
   }
-  if (control.rebind && !control.load && !control.unload) {
-    // 重定向只换直读句柄，不影响已算好的层；与同区块排队的 cell 命令合并，
-    // 由 prepareBatch 在应用 cell 之前完成切换。
-    auto inserted = pending.try_emplace(control.key, PendingChunk{});
-    PendingChunk &state = inserted.first->second;
-    if (control.generation > state.inputSequence) {
-      state.key = control.key;
-      state.generation = control.generation;
-      state.inputSequence = control.generation;
-      state.lifecycleEpoch = control.lifecycleEpoch;
-      state.internalLifecycleId = control.internalLifecycleId;
-      state.revision = control.revision;
-    }
-    state.rebind = true;
-    return;
-  }
-  if (control.compute && !control.load && !control.unload) {
-    // 计算请求是“状态提升”而不是一条独立命令：它绝不能覆盖同区块已排队的
-    // load/cell 命令，只能与它们合并。
-    auto inserted = pending.try_emplace(control.key, PendingChunk{});
-    PendingChunk &state = inserted.first->second;
-    if (control.generation > state.inputSequence) {
-      state.key = control.key;
-      state.generation = control.generation;
-      state.inputSequence = control.generation;
-      state.lifecycleEpoch = control.lifecycleEpoch;
-      state.internalLifecycleId = control.internalLifecycleId;
-      state.revision = control.revision;
-    }
-    state.compute = true;
-    return;
-  }
   if (control.load || control.unload) {
-    if (control.load) {
-      const auto previous = pending.find(control.key);
-      if (previous != pending.end())
-        control.compute = control.compute || previous->second.compute;
-    }
     pending[control.key] = std::move(control);
     return;
   }
@@ -1519,27 +1355,10 @@ void LightService::Impl::run() {
       auto &processed = processedGeneration[command.key];
       processed = std::max(processed, command.generation);
     }
-    // 维护“未计算”状态集合：注册 → needsCompute；首次计算完成 → 清除；
     // 本批处理过的区块边界已经新鲜，清掉旧的 needsUpdate。
-    for (std::uint64_t key : summary.registered)
-      needsCompute.insert(key);
-    for (std::uint64_t key : summary.computed)
-      needsCompute.erase(key);
-    // 整块重新加载会覆盖掉此前登记的“待首次计算”。
-    for (std::uint64_t key : summary.loaded)
-      needsCompute.erase(key);
-    for (std::uint64_t key : summary.precomputedBlockLoaded) {
-      needsCompute.erase(key);
-      needsUpdate.erase(key);
-    }
-    for (std::uint64_t key : summary.precomputedSkyLoaded) {
-      needsCompute.erase(key);
-      needsUpdate.erase(key);
-    }
     for (std::uint64_t key : summary.touched)
       needsUpdate.erase(key);
     for (std::uint64_t key : summary.removed) {
-      needsCompute.erase(key);
       needsUpdate.erase(key);
       if (!pending.contains(key) && !workerVersions.contains(key))
         processedGeneration.erase(key);
@@ -1556,7 +1375,6 @@ void LightService::Impl::run() {
       shrinkLocked(workerVersions);
       shrinkLocked(processedGeneration);
       shrinkLocked(pending);
-      shrinkLocked(needsCompute);
       shrinkLocked(needsUpdate);
     }
     // 持久化区块被传播改脏后，为相邻仍停留在 persistedLightChunks 的已加载邻居安排一次边界重播，
@@ -1664,26 +1482,10 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       readyChunks.erase(key);
       neighborDeferrals.erase(key);
       prepared.loaded.erase(key);
-      prepared.computed.erase(key);
-      prepared.registered.erase(key);
       prepared.replaced.erase(key);
-      prepared.precomputedBlockLoaded.erase(key);
-      prepared.precomputedSkyLoaded.erase(key);
-      prepared.skyOnlyCompute.erase(key);
       prepared.touched.erase(key);
       prepared.dirty.erase(key);
       persistedLightChunks.erase(key);
-      continue;
-    }
-
-    if (command.rebind && !command.load) {
-      // 零拷贝晋升：区段内容未变，只把直读源从 ProtoChunk 句柄切到
-      // World/ChunkMap 直读。已发布的层、协议基准、天空光列源与 readyChunks
-      // 全部保留，因此本批不产生任何光照工作，也不需要重新发布。
-      if (auto it = directChunks.find(key); it != directChunks.end()) {
-        it->second.chunk.reset();
-        statsRebound.fetch_add(1, std::memory_order_relaxed);
-      }
       continue;
     }
 
@@ -1723,59 +1525,6 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
         protocolBaseBlock.erase(key);
         protocolBaseSky.erase(key);
         skyColumnSources.erase(key);
-      }
-      const bool hasPrecomputed = command.load->precomputedLight &&
-                                  command.load->precomputedLight->isLightOn;
-      if (command.load->completion == LightChunkInput::Completion::Deferred &&
-          !command.compute && !command.load->persistedLight && !hasPrecomputed) {
-        // 生成区块：只注册几何，停在“未计算”。这里刻意不建光照壳——壳存在
-        // 意味着邻居的边界传播可以写进来，那就是“算过一半”了。首次计算由
-        // requestChunkCompute() 触发（对应原版 InitializeLight → Light 的分界）。
-        prepared.registered.insert(key);
-        continue;
-      }
-      if (hasPrecomputed) {
-        const auto &pre = *command.load->precomputedLight;
-        persistedLightChunks.erase(key);
-        deferredBlockCells.erase(key);
-        deferredSkyCells.erase(key);
-        lastReadyBlock[key] = makePrecomputedLayerShell(
-            key, command.load->chunkX, command.load->chunkZ, command.generation,
-            command.lifecycleEpoch, pre, LightLayer::Block);
-        if (options.hasSkyLight) {
-          if (pre.skyLightEnabled) {
-            lastReadySky[key] = makePrecomputedLayerShell(
-                key, command.load->chunkX, command.load->chunkZ,
-                command.generation, command.lifecycleEpoch, pre,
-                LightLayer::Sky);
-            if (pre.hasSkySources) {
-              auto &dst = skyColumnSources[key];
-              for (std::size_t i = 0; i < 256; ++i)
-                dst[i] = static_cast<std::int16_t>(pre.skySources[i]);
-            }
-          } else {
-            lastReadySky[key] = makeRawLayerShell(
-                key, command.load->chunkX, command.load->chunkZ,
-                command.generation, command.lifecycleEpoch);
-          }
-        } else {
-          lastReadySky.erase(key);
-        }
-        const bool cellsChanged =
-            !command.ownedCells.empty() &&
-            applyCells(key, command.load->chunkX, command.load->chunkZ,
-                       command);
-        if (cellsChanged) {
-          touchKey(key, true);
-        } else if (options.hasSkyLight && !pre.skyLightEnabled) {
-          prepared.precomputedBlockLoaded.insert(key);
-          prepared.skyOnlyCompute.insert(key);
-        } else {
-          prepared.precomputedBlockLoaded.insert(key);
-          if (options.hasSkyLight)
-            prepared.precomputedSkyLoaded.insert(key);
-        }
-        continue;
       }
       auto &blockShell = lastReadyBlock[key];
       const bool usePersisted =
@@ -1830,29 +1579,7 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       continue;
     }
     const bool changed = applyCells(key, chunkX, chunkZ, command);
-    if (command.compute) {
-      persistedLightChunks.erase(key);
-      // 首次计算：“未计算” → “完整”。壳此前不存在（Deferred 注册时刻意没建），
-      // 这里补齐；随后按“新块”完整播种一次并发布。
-      auto &blockShell = lastReadyBlock[key];
-      if (!blockShell || blockShell->lifecycleEpoch != command.lifecycleEpoch)
-        blockShell = makeRawLayerShell(key, chunkX, chunkZ, command.generation,
-                                       command.lifecycleEpoch);
-      else
-        syncRawLayerGeometry(blockShell, key);
-      if (options.hasSkyLight) {
-        auto &skyShell = lastReadySky[key];
-        if (!skyShell || skyShell->lifecycleEpoch != command.lifecycleEpoch)
-          skyShell = makeRawLayerShell(key, chunkX, chunkZ, command.generation,
-                                       command.lifecycleEpoch);
-        else
-          syncRawLayerGeometry(skyShell, key);
-      } else {
-        lastReadySky.erase(key);
-      }
-      prepared.computed.insert(key);
-      touchKey(key, true);
-    } else if (changed) {
+    if (changed) {
       touchKey(key, true);
     } else if (command.ownedCells.empty()) {
       // 纯触发：邻居边界发生了变化，只把边界光重新拉一次；没有实际改动就不算脏。
@@ -1909,12 +1636,6 @@ LayerWorkspace LightService::Impl::layerWorkspace(const PreparedBatch &prepared,
   for (std::uint64_t key : prepared.touched)
     addWorking(key, prepared.loaded.contains(key),
                prepared.dirty.contains(key));
-  if (layer == LightLayer::Sky) {
-    for (std::uint64_t key : prepared.skyOnlyCompute) {
-      if (!result.chunks.contains(key))
-        addWorking(key, true, true);
-    }
-  }
   return result;
 }
 
@@ -1953,8 +1674,6 @@ LayerOutcome LightService::Impl::executeBlockLayer(
                        options.directWorld, lastReadyBlock,
                        lastReadySky,        queueEntries,
                        unloadedSkips,       &directSectionCache_};
-  host.deferredBlock = &deferredBlockCells;
-  host.deferredSky = &deferredSkyCells;
   light_internal::BlockLightPropagator propagation(host, result.layers.chunks,
                                                    result.layers.removed,
                                                    blockScratch);
@@ -1962,10 +1681,6 @@ LayerOutcome LightService::Impl::executeBlockLayer(
     propagation.enqueueCheck(position);
   for (std::uint64_t key : prepared.loaded) {
     if (!prepared.persistedLoaded.contains(key))
-      propagation.seedChunk(key);
-  }
-  for (std::uint64_t key : prepared.computed) {
-    if (!prepared.loaded.contains(key))
       propagation.seedChunk(key);
   }
   for (std::uint64_t key : prepared.loaded) {
@@ -1980,50 +1695,12 @@ LayerOutcome LightService::Impl::executeBlockLayer(
       propagation.seedIncoming(key);
     }
   }
-  // 首次计算：几何在“未计算”阶段就已注册，这里补上完整播种。
-  for (std::uint64_t key : prepared.computed) {
-    if (!prepared.loaded.contains(key))
-      propagation.seedIncoming(key);
-  }
   // 边界重算：只把邻居贴面光拉进来一次，不做整块扫描。
   for (std::uint64_t key : prepared.touched) {
-    if (prepared.loaded.contains(key) || prepared.computed.contains(key))
+    if (prepared.loaded.contains(key))
       continue;
     propagation.seedIncoming(key);
   }
-  // 应用“未计算”期间攒下的入向传播（等价于原版直接写进邻居光照段的那一步）。
-  const auto drainDeferredBlock = [&](std::uint64_t key) {
-    const auto it = deferredBlockCells.find(key);
-    if (it == deferredBlockCells.end())
-      return;
-    const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
-    const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
-    for (const auto &[sectionY, inbox] : it->second) {
-      for (int face = 0; face < light_internal::DeferredSectionInbox::kFaceCount;
-           ++face) {
-        for (int v = 0; v < 16; ++v) {
-          for (int u = 0; u < 16; ++u) {
-            const std::uint8_t level = inbox.get(face, u, v);
-            if (level == 0)
-              continue;
-            int x = chunkX * 16 + u;
-            int z = chunkZ * 16 + ((face == 1) ? 15 : 0);
-            if (face >= 2) {
-              x = chunkX * 16 + ((face == 3) ? 15 : 0);
-              z = chunkZ * 16 + u;
-            }
-            propagation.applyDeferred({x, sectionY * 16 + v, z}, level);
-          }
-        }
-      }
-    }
-    deferredBlockCells.erase(key);
-  };
-  for (std::uint64_t key : prepared.loaded)
-    drainDeferredBlock(key);
-  for (std::uint64_t key : prepared.computed)
-    if (!prepared.loaded.contains(key))
-      drainDeferredBlock(key);
   // 对齐原版 26.1 ThreadedLevelLightEngine.updateChunkStatus +
   // LayerLightSectionStorage：卸载区块仅回收自身存储，不向已加载邻居触发暗波清除；
   // 只有同坐标原地替换几何（prepared.replaced）时才清旧入向光。
@@ -2055,28 +1732,20 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
                        options.directWorld, lastReadyBlock,
                        lastReadySky,        queueEntries,
                        unloadedSkips,       &directSectionCache_};
-  host.deferredBlock = &deferredBlockCells;
-  host.deferredSky = &deferredSkyCells;
-  // 存储资格判定范围：纯加载阶段仅对“非持久化新算块”（loaded\persistedLoaded、
-  // computed、skyOnlyCompute）做资格同步；已从磁盘载入 isLightOn=1 的持久化块保留
-  // Anvil 原始天光段，避免无外圈邻居时误删边界段导致 chunk.propagated=true、触发
-  // persistedLightChunks 级联雪崩。有方块变更或原地替换时仍看 3x3 邻域（affected）。
+  // 存储资格判定范围：纯加载阶段仅对“非持久化新算块”（loaded\persistedLoaded）
+  // 做资格同步；已从磁盘载入 isLightOn=1 的持久化块保留 Anvil 原始天光段，避免无外圈
+  // 邻居时误删边界段导致 chunk.propagated=true、触发 persistedLightChunks 级联雪崩。
+  // 有方块变更或原地替换时仍看 3x3 邻域（affected）。
   const bool simpleLoadPhase =
       prepared.changedPositions.empty() && prepared.replaced.empty();
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
       nonPersistedLoadScope;
   if (simpleLoadPhase) {
-    nonPersistedLoadScope.reserve(prepared.loaded.size() +
-                                  prepared.computed.size() +
-                                  prepared.skyOnlyCompute.size());
+    nonPersistedLoadScope.reserve(prepared.loaded.size());
     for (std::uint64_t key : prepared.loaded) {
       if (!prepared.persistedLoaded.contains(key))
         nonPersistedLoadScope.insert(key);
     }
-    for (std::uint64_t key : prepared.computed)
-      nonPersistedLoadScope.insert(key);
-    for (std::uint64_t key : prepared.skyOnlyCompute)
-      nonPersistedLoadScope.insert(key);
   }
   const auto &eligibilityScope =
       simpleLoadPhase ? nonPersistedLoadScope : prepared.affected;
@@ -2097,14 +1766,6 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
     else
       sky.seedChunk(key);
   }
-  for (std::uint64_t key : prepared.computed) {
-    if (!prepared.loaded.contains(key))
-      sky.seedChunk(key);
-  }
-  for (std::uint64_t key : prepared.skyOnlyCompute) {
-    if (!prepared.loaded.contains(key) && !prepared.computed.contains(key))
-      sky.seedChunk(key);
-  }
   for (std::uint64_t key : prepared.loaded) {
     if (prepared.persistedLoaded.contains(key)) {
       const std::uint8_t mask =
@@ -2117,52 +1778,11 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
       sky.seedIncoming(key);
     }
   }
-  for (std::uint64_t key : prepared.computed) {
-    if (!prepared.loaded.contains(key))
-      sky.seedIncoming(key);
-  }
-  for (std::uint64_t key : prepared.skyOnlyCompute) {
-    if (!prepared.loaded.contains(key) && !prepared.computed.contains(key))
-      sky.seedIncoming(key);
-  }
   for (std::uint64_t key : prepared.touched) {
-    if (prepared.loaded.contains(key) || prepared.computed.contains(key) ||
-        prepared.skyOnlyCompute.contains(key))
+    if (prepared.loaded.contains(key))
       continue;
     sky.seedIncoming(key);
   }
-  const auto drainDeferredSky = [&](std::uint64_t key) {
-    const auto it = deferredSkyCells.find(key);
-    if (it == deferredSkyCells.end())
-      return;
-    const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
-    const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
-    for (const auto &[sectionY, inbox] : it->second) {
-      for (int face = 0; face < light_internal::DeferredSectionInbox::kFaceCount;
-           ++face) {
-        for (int v = 0; v < 16; ++v) {
-          for (int u = 0; u < 16; ++u) {
-            const std::uint8_t level = inbox.get(face, u, v);
-            if (level == 0)
-              continue;
-            int x = chunkX * 16 + u;
-            int z = chunkZ * 16 + ((face == 1) ? 15 : 0);
-            if (face >= 2) {
-              x = chunkX * 16 + ((face == 3) ? 15 : 0);
-              z = chunkZ * 16 + u;
-            }
-            sky.applyDeferred({x, sectionY * 16 + v, z}, level);
-          }
-        }
-      }
-    }
-    deferredSkyCells.erase(key);
-  };
-  for (std::uint64_t key : prepared.loaded)
-    drainDeferredSky(key);
-  for (std::uint64_t key : prepared.computed)
-    if (!prepared.loaded.contains(key))
-      drainDeferredSky(key);
   // 同方块光：卸载区块不向邻居传播暗波，仅原地替换时清理旧入向天空光。
   for (std::uint64_t key : prepared.replaced)
     if (!prepared.removed.contains(key))
@@ -2210,8 +1830,7 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
     sky.enqueueCheck(position);
   const bool needsSkyWork =
       sky.hasPendingWork() || !prepared.changedPositions.empty() ||
-      !prepared.replaced.empty() || !prepared.computed.empty() ||
-      !prepared.touched.empty() || !prepared.skyOnlyCompute.empty() ||
+      !prepared.replaced.empty() || !prepared.touched.empty() ||
       prepared.persistedLoaded.size() != prepared.loaded.size();
   if (needsSkyWork) {
     // 只有几何/方块分布变化时才需要重扫 3x3x3 的存储资格。纯边界重算不重扫，
@@ -2380,73 +1999,17 @@ void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
   statsPublished.fetch_add(ready.size(), std::memory_order_relaxed);
 }
 
-void LightService::Impl::publishPrecomputedLayers(const PreparedBatch &prepared,
-                                                  LightLayer layer) {
-  if (layer == LightLayer::Sky && !options.hasSkyLight)
-    return;
-  const auto &keys = layer == LightLayer::Block ? prepared.precomputedBlockLoaded
-                                                : prepared.precomputedSkyLoaded;
-  if (keys.empty())
-    return;
-  auto &nextRevision =
-      layer == LightLayer::Block ? nextBlockLayerRevision : nextSkyLayerRevision;
-  auto &last = layer == LightLayer::Block ? lastReadyBlock : lastReadySky;
-  std::vector<int> allSections;
-  allSections.reserve(static_cast<std::size_t>(blockSectionCount + 2));
-  for (int sectionY = minBlockSectionY - 1;
-       sectionY <= minBlockSectionY + blockSectionCount; ++sectionY)
-    allSections.push_back(sectionY);
-  std::vector<LayerResult> ready;
-  ready.reserve(keys.size());
-  const std::uint64_t batchRevision = ++nextRevision;
-  for (std::uint64_t key : keys) {
-    if (prepared.removed.contains(key))
-      continue;
-    const auto it = last.find(key);
-    if (it == last.end() || !it->second)
-      continue;
-    auto view = it->second;
-    std::uint64_t internalId = 0;
-    if (const auto dirIt = directChunks.find(key);
-        dirIt != directChunks.end())
-      internalId = dirIt->second.internalLifecycleId;
-    const std::uint32_t unsupported = view->unsupportedCells;
-    const bool protocolReady = (unsupported == 0);
-    const bool blockComplete = (layer == LightLayer::Block);
-    const bool skyComplete =
-        (layer == LightLayer::Sky) ||
-        (!options.hasSkyLight && layer == LightLayer::Block);
-    publishChunkLayerSnapshot(
-        layer, key, view, prepared.maxGeneration, batchRevision, internalId,
-        blockComplete, skyComplete, true, protocolReady, unsupported,
-        allSections, ready);
-  }
-  std::sort(ready.begin(), ready.end(),
-            [](const LayerResult &left, const LayerResult &right) {
-              return left.key < right.key;
-            });
-  for (LayerResult &result : ready)
-    publishResult(std::move(result));
-  statsPublished.fetch_add(ready.size(), std::memory_order_relaxed);
-}
-
 void LightService::Impl::executeLayers(const PreparedBatch &prepared) {
-  const bool needBlockPropagation = !prepared.touched.empty() ||
-                                    !prepared.replaced.empty() ||
-                                    !prepared.changedPositions.empty();
-  if (needBlockPropagation) {
-    LayerOutcome block = executeBlockLayer(prepared);
-    publishIndependentLayer(prepared, block, LightLayer::Block);
-  }
-  publishPrecomputedLayers(prepared, LightLayer::Block);
+  const bool needPropagation = !prepared.touched.empty() ||
+                               !prepared.replaced.empty() ||
+                               !prepared.changedPositions.empty();
+  if (!needPropagation)
+    return;
+  LayerOutcome block = executeBlockLayer(prepared);
+  publishIndependentLayer(prepared, block, LightLayer::Block);
   if (options.hasSkyLight) {
-    const bool needSkyPropagation =
-        needBlockPropagation || !prepared.skyOnlyCompute.empty();
-    if (needSkyPropagation) {
-      LayerOutcome sky = executeSkyLayer(prepared);
-      publishIndependentLayer(prepared, sky, LightLayer::Sky);
-    }
-    publishPrecomputedLayers(prepared, LightLayer::Sky);
+    LayerOutcome sky = executeSkyLayer(prepared);
+    publishIndependentLayer(prepared, sky, LightLayer::Sky);
   }
 }
 
@@ -2466,8 +2029,6 @@ LightService::Impl::processBatch(std::vector<PendingChunk> &batch) {
     protocolBaseBlock.erase(key);
     protocolBaseSky.erase(key);
     skyColumnSources.erase(key);
-    deferredBlockCells.erase(key);
-    deferredSkyCells.erase(key);
   }
   if (!prepared.removed.empty() && directChunks.empty()) {
     compactScratchTaskQueues();
@@ -2491,8 +2052,6 @@ void LightService::Impl::compactWorkerContainers() {
   shrinkMap(protocolBaseBlock);
   shrinkMap(protocolBaseSky);
   shrinkMap(skyColumnSources);
-  shrinkMap(deferredBlockCells);
-  shrinkMap(deferredSkyCells);
   shrinkMap(persistedLightChunks);
   shrinkMap(readyChunks);
   shrinkMap(neighborDeferrals);
@@ -2548,14 +2107,6 @@ bool LightService::skyLightEnabled() const noexcept {
 
 std::uint64_t LightService::submitChunk(LightChunkInput input) {
   return impl_->submitChunk(std::move(input));
-}
-
-std::uint64_t LightService::requestChunkCompute(int chunkX, int chunkZ) {
-  return impl_->requestChunkCompute(chunkX, chunkZ);
-}
-
-std::uint64_t LightService::rebindChunkGeometry(int chunkX, int chunkZ) {
-  return impl_->rebindChunkGeometry(chunkX, chunkZ);
 }
 
 std::uint64_t LightService::reportBlockCell(LightCellUpdate update) {

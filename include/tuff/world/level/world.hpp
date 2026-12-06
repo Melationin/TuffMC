@@ -186,12 +186,8 @@ public:
   // 受管安装必须让两者等于生成/读取请求的代次（Proto -> World 不换代）。
   std::uint64_t chunkLoadEpochForTest(int x, int z) const;
   std::uint64_t chunkLightEpochForTest(int x, int z) const;
-  // 测试可见：生成期光照请求序号（0 = 安装时由 World 自行登记）。
+  // 测试可见：光照请求序号。
   std::uint64_t chunkRequiredLightGenerationForTest(int x, int z) const;
-  // 测试可见：安装时接管生成期光照登记（而不是重新提交几何）的次数。
-  std::uint64_t generatedLightAdoptionCountForTest() const {
-    return generatedLightAdoptions_;
-  }
   bool isLoaded(Pos pos) const;
   bool isLoaded(Pos pos, const WorldChunk *&outChunk) const;
   bool isLoaded(Pos pos, WorldChunk *&outChunk);
@@ -271,10 +267,6 @@ public:
   // 不能用 refreshLightSnapshots()（后者会重投所有已加载区块，令 N 个区块的
   // 导入退化为 O(N^2) 次提交）。
   void reloadChunkLight(int x, int z);
-  // 生成期光照交接（主线程）：生成 worker 只构造输入并投递，由这里真正提交给光照引擎。
-  // 返回请求序号（0 = 未开启光照 / 服务已关闭），安装时据此跳过重复提交。
-  std::uint64_t submitGeneratedChunkLight(LightChunkInput input);
-  std::uint64_t requestGeneratedChunkLightCompute(int x, int z);
   void setChunkPersistedLight(int x, int z, PersistedChunkLight persisted);
   // 生成路径零拷贝安装：把 ProtoChunk 的区段存储整体 move 进已加载区块
   // （位宽/调色板/计数器/随机刻分桶原样保留），并按新内容重建该区段的 POI。
@@ -1192,8 +1184,6 @@ private:
   // 在方块计划刻之后、区块随机刻之前收集并执行。
   std::unique_ptr<FluidTickQueue> fluidTickQueue_;
   std::unique_ptr<LightService> lightService_;
-  // 生成期光照接管次数（安装路径诊断/测试可见）。
-  std::uint64_t generatedLightAdoptions_ = 0;
   struct CleanupRegistryHandle;
   std::unique_ptr<CleanupRegistryHandle> cleanup_;
   void registerTickCleanupTasks();

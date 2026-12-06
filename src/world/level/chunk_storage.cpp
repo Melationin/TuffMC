@@ -535,7 +535,6 @@ World::World(World &&other) noexcept
       tickQueue_(std::move(other.tickQueue_)),
       fluidTickQueue_(std::move(other.fluidTickQueue_)),
       lightService_(std::move(other.lightService_)),
-      generatedLightAdoptions_(other.generatedLightAdoptions_),
       cleanup_(std::move(other.cleanup_)),
       pendingPortalTransferIds_(std::move(other.pendingPortalTransferIds_)),
       poiStorage_(std::move(other.poiStorage_)),
@@ -857,23 +856,8 @@ bool World::installManagedChunk(
         throw std::logic_error("duplicate entity UUID during install");
       }
     }
-    // 生成期已通过 ChunkMap 提交过光照登记：直接接管同一 ChunkHolder 的直读源，只对齐代次。
-    // 若未接管（例如旧缓冲 ProtoChunk 曾以自动 epoch 登记过光照，或未匹配当前完成实例），
-    // 必须先卸载残留的 LightService 登记，避免 submitChunk 因 epoch 不一致被静默拒绝。
-    const bool lightAlreadySubmitted =
-        chunk->requiredLightGeneration != 0 && lightService_ &&
-        lightService_->chunkStatus(x, z).loaded;
-    if (!lightAlreadySubmitted && lightService_ &&
-        lightService_->chunkStatus(x, z).loaded) {
-      lightService_->unloadChunk(x, z);
-    }
-    loadChunk(x, z, /*registerLight=*/!lightAlreadySubmitted, loadEpoch);
-    if (lightAlreadySubmitted) {
-      ++generatedLightAdoptions_;
-      const LightService::ChunkStatus status = lightService_->chunkStatus(x, z);
-      if (status.loaded && status.lifecycleEpoch != 0)
-        chunk->lightLifecycleEpoch = status.lifecycleEpoch;
-    }
+    // 唯一光照入口：所有区块都在进入 World 时由 loadChunk 统一登记进 LightService。
+    loadChunk(x, z, /*registerLight=*/true, loadEpoch);
     if (poiStorage_) {
       poiStorage_->removeChunk(x, z);
       if (decodedPoi.has_value())
@@ -1031,41 +1015,15 @@ bool World::installGeneratedProtoChunk(
 
   if (lightService_) {
     flushPendingLightCells();
-    const LightService::ChunkStatus status =
-        lightService_->chunkStatus(pos.x, pos.z);
-    if (status.loaded) {
-      ++generatedLightAdoptions_;
-      if (status.lifecycleEpoch != 0)
-        chunk->lightLifecycleEpoch = status.lifecycleEpoch;
-      if (fromExternal) {
-        // 零拷贝晋升后区段内容与原 ProtoChunk 相同，已经算好的光照仍然有效：
-        // 只把 worker 的直读源从 ProtoChunk 句柄切到 ChunkMap 直读，保留各层与
-        // 协议基准。切换不可用（没有直读回调等）时才退回整块重提交。
-        const std::uint64_t rebound =
-            lightService_->rebindChunkGeometry(pos.x, pos.z);
-        if (rebound != 0)
-          chunk->requiredLightGeneration =
-              std::max(chunk->requiredLightGeneration, rebound);
-        else
-          reloadChunkLight(pos.x, pos.z);
-      } else {
-        // 引擎内部安装（调度器与 World 共用 ChunkMap）：同样把晋升后失效的
-        // ProtoChunk 句柄切到 World 直读；没有句柄时该请求是廉价空操作。
-        (void)lightService_->rebindChunkGeometry(pos.x, pos.z);
-      }
-      if (observers_->lightChunkLifecycleObserver)
-        observers_->lightChunkLifecycleObserver(pos.x, pos.z, true);
-    } else {
-      if (auto input = makeLightChunkInput(pos.x, pos.z)) {
-        const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
-        if (seq > 0)
-          chunk->requiredLightGeneration =
-              std::max(chunk->requiredLightGeneration, seq);
-        chunk->persistedLight.reset();
-      }
-      if (observers_->lightChunkLifecycleObserver)
-        observers_->lightChunkLifecycleObserver(pos.x, pos.z, true);
+    if (auto input = makeLightChunkInput(pos.x, pos.z)) {
+      const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
+      if (seq > 0)
+        chunk->requiredLightGeneration =
+            std::max(chunk->requiredLightGeneration, seq);
+      chunk->persistedLight.reset();
     }
+    if (observers_->lightChunkLifecycleObserver)
+      observers_->lightChunkLifecycleObserver(pos.x, pos.z, true);
   }
   reconcilePoiFromChunk(pos.x, pos.z, *chunk);
 
@@ -1423,18 +1381,6 @@ void World::reloadChunkLight(int x, int z) {
           std::max(chunk->requiredLightGeneration, seq);
     chunk->persistedLight.reset();
   }
-}
-
-std::uint64_t World::submitGeneratedChunkLight(LightChunkInput input) {
-  if (!lightService_)
-    return 0;
-  return lightService_->submitChunk(std::move(input));
-}
-
-std::uint64_t World::requestGeneratedChunkLightCompute(int x, int z) {
-  if (!lightService_)
-    return 0;
-  return lightService_->requestChunkCompute(x, z);
 }
 
 bool World::adoptSectionStorage(int x, int z, int sectionY,

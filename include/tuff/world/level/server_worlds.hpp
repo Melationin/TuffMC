@@ -51,9 +51,6 @@ struct ServerWorldOptions {
   std::filesystem::path worldgenDirectory;
   // 世界生成工作线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。
   int worldgenThreads = 0;
-  // S-3b：默认异步投递光照（SPAWN 阶段使用零开销垂直天空柱亮度估算）；
-  // 显式设为 false（--sync-worldgen-light）可改为生成期同步内联算光。
-  bool asyncWorldGenLight = true;
   bool saveOnlyOnUnload = true;
 };
 
