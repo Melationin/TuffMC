@@ -1,6 +1,9 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/core/shapes.hpp"
 
@@ -865,6 +868,455 @@ void testTopic2EntityCombatEffectsAndRidingP1Fixes() {
   }
 }
 
+void testTrackABRemainingP1AndP2ParityFixes() {
+  // 1. A-P1-2: Outside-world-border damage in LivingEntity::baseTick.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -20, 20, 63, -4, 4);
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(20.0); // [-10, 10]
+    world.worldBorder().setSafeZone(2.0);
+    world.worldBorder().setDamagePerBlock(1.0);
+
+    auto surv =
+        std::make_shared<ServerPlayer>(world, Vec3{15.5, 64.0, 0.5}, "Surv");
+    surv->creative = false;
+    world.addEntity(surv);
+
+    auto crea =
+        std::make_shared<ServerPlayer>(world, Vec3{15.5, 64.0, 0.5}, "Crea");
+    crea->creative = true;
+    world.addEntity(crea);
+
+    auto mob = createMob(world, "minecraft:villager");
+    assert(mob != nullptr);
+    mob->setPos({15.5, 64.0, 0.5});
+    mob->setNoAi(true);
+    world.addEntity(mob);
+
+    // Invoke baseTick directly (independent of World::tick) to verify LivingEntity::baseTick parity.
+    // dist = (10.0 - 15.5) + 2.0 = -3.5 => floor(3.5 * 1.0) = 3 damage.
+    surv->baseTick(world);
+    crea->baseTick(world);
+    mob->baseTick(world);
+    assert(std::abs(surv->health() - 17.0f) < 1e-4f);
+    assert(std::abs(crea->health() - 20.0f) < 1e-4f);
+    assert(std::abs(mob->health() - mob->maxHealth()) < 1e-4f);
+  }
+
+  // 2. A-P1-4: Client-driven player landings go through checkFallDamage / fallOn.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 8, 63, -4, 4);
+    world.setBlock(Pos{0, 63, 0}, Blocks::HONEY_BLOCK.defaultState(), 18);
+    world.setBlock(Pos{2, 63, 0}, Blocks::HAY_BLOCK.defaultState(), 18);
+    world.setBlock(Pos{4, 63, 0}, Blocks::SLIME_BLOCK.defaultState(), 18);
+
+    // Drop 13 blocks onto Honey Block -> (13 - 3) * 0.2 = 2 damage (includes landing dy).
+    auto honeyPlayer =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 77.0, 0.5}, "Honey");
+    honeyPlayer->creative = false;
+    world.addEntity(honeyPlayer);
+    honeyPlayer->applyClientMovement(world, {0.5, 67.0, 0.5}, 0.0f, 0.0f, false);
+    assert(std::abs(honeyPlayer->fallDistance - 10.0) < 1e-5);
+    honeyPlayer->applyClientMovement(world, {0.5, 64.0, 0.5}, 0.0f, 0.0f, true);
+    assert(std::abs(honeyPlayer->health() - 18.0f) < 1e-4f);
+    assert(honeyPlayer->fallDistance == 0.0);
+
+    // Drop 13 blocks onto Hay Block -> (13 - 3) * 0.2 = 2 damage.
+    auto hayPlayer =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 77.0, 0.5}, "Hay");
+    hayPlayer->creative = false;
+    world.addEntity(hayPlayer);
+    hayPlayer->applyClientMovement(world, {2.5, 67.0, 0.5}, 0.0f, 0.0f, false);
+    hayPlayer->applyClientMovement(world, {2.5, 64.0, 0.5}, 0.0f, 0.0f, true);
+    assert(std::abs(hayPlayer->health() - 18.0f) < 1e-4f);
+
+    // Drop 13 blocks onto Slime Block -> 0 damage.
+    auto slimePlayer =
+        std::make_shared<ServerPlayer>(world, Vec3{4.5, 77.0, 0.5}, "Slime");
+    slimePlayer->creative = false;
+    world.addEntity(slimePlayer);
+    slimePlayer->applyClientMovement(world, {4.5, 67.0, 0.5}, 0.0f, 0.0f, false);
+    slimePlayer->applyClientMovement(world, {4.5, 64.0, 0.5}, 0.0f, 0.0f, true);
+    assert(std::abs(slimePlayer->health() - 20.0f) < 1e-4f);
+  }
+
+  // 3. A-P1-6: Player::isPushedByFluid returns !flying.
+  {
+    World world;
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Flyer");
+    player->flying = false;
+    assert(player->isPushedByFluid());
+    player->flying = true;
+    assert(!player->isPushedByFluid());
+  }
+
+  // 4. A-P1-7: LivingEntity::stopRiding relocates via dismountVehicle / getDismountLocationForPassenger.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    auto cart = std::make_shared<Minecart>(world, Vec3{0.5, 64.0, 0.5});
+    auto rider = createMob(world, "minecraft:villager");
+    assert(rider != nullptr);
+    rider->setNoAi(true);
+    rider->setPos({0.5, 64.0, 0.5});
+    world.addEntity(cart);
+    world.addEntity(rider);
+    assert(rider->startRiding(*cart, true));
+    world.tick();
+    rider->stopRiding();
+    assert(!rider->isPassenger());
+    assert(world.noCollision(rider.get(), rider->boundingBox()));
+
+    // Worldless rider (lastWorld_ == nullptr) skips relocation cleanly without crashing.
+    auto unattached = std::make_shared<LivingEntity>("minecraft:villager");
+    unattached->stopRiding();
+    assert(!unattached->isPassenger());
+  }
+
+  // 5. A-P1-18: Block jump factor (honey 0.5x before Jump Boost) & Elytra glide travel + wall damage.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 10, 63, -4, 4);
+    world.setBlock(Pos{0, 63, 0}, Blocks::HONEY_BLOCK.defaultState(), 18);
+
+    auto jumper = std::make_shared<LivingEntity>("minecraft:villager");
+    jumper->setPos({0.5, 64.0, 0.5});
+    jumper->onGround = true;
+    jumper->jumping = true;
+    world.addEntity(jumper);
+    world.tick();
+    // Base JumpStrength 0.42 * 0.5 (honey) = 0.21; after travelInAir gravity (0.08) and 0.98 drag,
+    // initial jump was 0.21 -> far below normal stone jump (0.42).
+    const double honeyY = jumper->position.y;
+    assert(honeyY > 64.0 && honeyY < 64.25);
+
+    auto boosted = std::make_shared<LivingEntity>("minecraft:villager");
+    boosted->setPos({0.5, 64.0, 0.5});
+    boosted->onGround = true;
+    boosted->jumping = true;
+    assert(boosted->addEffect(MobEffectInstance{MobEffectId::JumpBoost, 200, 0}));
+    world.addEntity(boosted);
+    world.tick();
+    // Honey 0.5x applied BEFORE JumpBoost (+0.1): 0.42*0.5 + 0.1 = 0.31 > 0.21.
+    assert(boosted->position.y > honeyY + 0.08);
+
+    // Elytra glide travel: unobstructed lift + (0.99, 0.98, 0.99) drag.
+    auto soaring = std::make_shared<LivingEntity>("minecraft:villager");
+    soaring->setPos({-2.5, 70.0, 0.5});
+    soaring->yaw = -90.0f; // looking +X
+    soaring->pitch = 0.0f;
+    soaring->setSharedFlag(Entity::kFlagFallFlying, true);
+    soaring->setDeltaMovement({1.0, 0.0, 0.0});
+    world.addEntity(soaring);
+    soaring->travel(world, {});
+    assert(soaring->deltaMovement.y > -0.04 && soaring->deltaMovement.y < 0.0);
+    assert(soaring->deltaMovement.x > 0.95 && soaring->deltaMovement.x < 1.0);
+
+    // Elytra glide travel: horizontal wall collision deals FlyIntoWall damage.
+    for (int y = 64; y <= 74; ++y)
+      world.setBlock(Pos{6, y, 0}, Blocks::STONE.defaultState(), 18);
+    auto glider = std::make_shared<LivingEntity>("minecraft:villager");
+    glider->setPos({5.0, 70.0, 0.5});
+    glider->yaw = -90.0f; // looking +X
+    glider->pitch = 0.0f;
+    glider->setSharedFlag(Entity::kFlagFallFlying, true);
+    glider->setDeltaMovement({1.2, 0.0, 0.0});
+    world.addEntity(glider);
+    const float hpBefore = glider->health();
+    glider->travel(world, {});
+    assert(glider->horizontalCollision);
+    assert(glider->health() < hpBefore);
+  }
+
+  // 6. A-P1-20: Swimming/wading/sprinting exhaustion & damage exhaustion after absorption.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 10, 63, -4, 4);
+    for (int x = 0; x <= 6; ++x) {
+      world.setBlock(Pos{x, 64, 0}, Blocks::WATER.defaultState(), 18);
+      world.setBlock(Pos{x, 65, 0}, Blocks::WATER.defaultState(), 18);
+    }
+
+    auto swimmer =
+        std::make_shared<ServerPlayer>(world, Vec3{1.5, 64.0, 0.5}, "Swimmer");
+    swimmer->creative = false;
+    world.addEntity(swimmer);
+    swimmer->updateFluidInteraction(world);
+    swimmer->setSwimming(true);
+    swimmer->foodData.exhaustionLevel = 0.0f;
+    swimmer->applyClientMovement(world, {3.5, 64.0, 0.5}, 0.0f, 0.0f, false);
+    assert(std::abs(swimmer->foodData.exhaustionLevel - 0.02f) < 1e-4f);
+
+    // Underwater walking (not swimming, eyes in water) adds 0.01 * dist.
+    swimmer->setSwimming(false);
+    swimmer->foodData.exhaustionLevel = 0.0f;
+    swimmer->applyClientMovement(world, {4.5, 64.0, 0.5}, 0.0f, 0.0f, false);
+    assert(std::abs(swimmer->foodData.exhaustionLevel - 0.01f) < 1e-4f);
+
+    // Shallow wading (in water, eyes above water) adds 0.01 * horizDist.
+    for (int x = 0; x <= 6; ++x)
+      world.setBlock(Pos{x, 64, 2}, Blocks::WATER.defaultState(), 18);
+    auto wader =
+        std::make_shared<ServerPlayer>(world, Vec3{1.5, 64.0, 2.5}, "Wader");
+    wader->creative = false;
+    world.addEntity(wader);
+    wader->updateFluidInteraction(world);
+    assert(wader->isInWater() && !wader->isEyeInWater());
+    wader->foodData.exhaustionLevel = 0.0f;
+    wader->applyClientMovement(world, {3.5, 64.0, 2.5}, 0.0f, 0.0f, false);
+    assert(std::abs(wader->foodData.exhaustionLevel - 0.02f) < 1e-4f);
+
+    // Health damage exhaustion: absorbed -> 0; MobAttack health loss -> 0.1f; Starve -> 0.0f.
+    auto victim =
+        std::make_shared<ServerPlayer>(world, Vec3{-2.5, 64.0, 0.5}, "Victim");
+    victim->creative = false;
+    world.addEntity(victim);
+    victim->attributes().ensure(AttributeId::MaxAbsorption).setBaseValue(10.0);
+    victim->setAbsorptionAmount(10.0f);
+    victim->foodData.exhaustionLevel = 0.0f;
+    assert(victim->hurtServer(world, DamageSource::fromKind(DamageKind::MobAttack),
+                              4.0f));
+    assert(victim->foodData.exhaustionLevel == 0.0f);
+
+    victim->invulnerableTime = 0;
+    victim->setAbsorptionAmount(0.0f);
+    assert(victim->hurtServer(world, DamageSource::fromKind(DamageKind::MobAttack),
+                              4.0f));
+    assert(std::abs(victim->foodData.exhaustionLevel - 0.1f) < 1e-5f);
+
+    victim->invulnerableTime = 0;
+    victim->foodData.exhaustionLevel = 0.0f;
+    assert(victim->hurtServer(world, DamageSource::fromKind(DamageKind::Starve),
+                              1.0f));
+    assert(victim->foodData.exhaustionLevel == 0.0f);
+  }
+
+  // 7. A-P1-21: Main-hand item type swap resets attackStrengthTicker.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Swapper");
+    world.addEntity(player);
+    player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::IRON_SWORD, 1));
+    player->tick(world);
+    player->attackStrengthTicker = 30;
+    // Same item type (even with damage changed) does NOT reset ticker.
+    ItemStack damagedSword = itemStack(Items::IRON_SWORD, 1);
+    damagedSword.hurtAndBreak(1, false);
+    player->setItemSlot(EquipmentSlot::MainHand, damagedSword);
+    player->tick(world);
+    assert(player->attackStrengthTicker == 31);
+    // Different item type resets ticker to 0.
+    player->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::IRON_AXE, 1));
+    player->tick(world);
+    assert(player->attackStrengthTicker == 0);
+  }
+
+  // 8. A-P1-22: Sword sweep speed gate, per-target enchanted damage, and 0.6x attacker knockback.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 6, 63, -4, 4);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Sweeper");
+    player->creative = false;
+    player->onGround = true;
+    ItemStack smiteSword =
+        withItemEnchantment(itemStack(Items::IRON_SWORD, 1), "minecraft:smite", 5);
+    player->setItemSlot(EquipmentSlot::MainHand, smiteSword);
+    world.addEntity(player);
+    player->tick(world);
+
+    auto primary = createMob(world, "minecraft:pig");
+    auto sideZombie = createMob(world, "minecraft:zombie");
+    auto sideCow = createMob(world, "minecraft:cow");
+    assert(primary && sideZombie && sideCow);
+    primary->setNoAi(true);
+    sideZombie->setNoAi(true);
+    sideCow->setNoAi(true);
+    sideZombie->attributes().ensure(AttributeId::Armor).setBaseValue(0.0);
+    primary->setPos({1.8, 64.0, 0.5});
+    sideZombie->setPos({2.2, 64.0, 1.0});
+    sideCow->setPos({2.2, 64.0, 0.0});
+    world.addEntity(primary);
+    world.addEntity(sideZombie);
+    world.addEntity(sideCow);
+
+    // Moving faster than speed * 2.5 gates off sweep attack.
+    player->setDeltaMovement({0.5, 0.0, 0.0});
+    player->attackStrengthTicker = 100;
+    assert(player->attack(world, *primary));
+    assert(sideZombie->health() == sideZombie->maxHealth());
+    assert(sideCow->health() == sideCow->maxHealth());
+
+    // Stationary sweep hits both, and Smite V applies to undead sideZombie but not sideCow.
+    primary->invulnerableTime = 0;
+    primary->setHealth(primary->maxHealth());
+    player->setDeltaMovement({});
+    player->attackStrengthTicker = 100;
+    assert(player->attack(world, *primary));
+    const float zombieLost = sideZombie->maxHealth() - sideZombie->health();
+    const float cowLost = sideCow->maxHealth() - sideCow->health();
+    assert(cowLost > 0.5f);
+    assert(zombieLost > cowLost + 5.0f);
+
+    // Sprint knockback scales attacker horizontal deltaMovement by 0.6x and clears sprint.
+    primary->invulnerableTime = 0;
+    primary->setHealth(primary->maxHealth());
+    player->setSprinting(true);
+    player->setDeltaMovement({1.0, 0.0, -0.5});
+    player->attackStrengthTicker = 100;
+    assert(player->attack(world, *primary));
+    assert(!player->isSprinting());
+    assert(std::abs(player->deltaMovement.x - 0.6) < 1e-6);
+    assert(std::abs(player->deltaMovement.z - (-0.3)) < 1e-6);
+  }
+
+  // 9. A-P1-23: Sleeper bed validity & dimension sleep rule.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 6, 63, -2, 6);
+    const Pos bedPos{2, 64, 2};
+    world.setBlock(bedPos, Blocks::RED_BED.defaultState().with("part", "head"),
+                   18);
+
+    auto sleeper =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 2.5}, "Sleeper");
+    world.addEntity(sleeper);
+    assert(sleeper->sleepInBedAt(world, bedPos));
+    assert(sleeper->isSleeping());
+    // Break the bed -> next tick wakes player without advancing sleepCounter.
+    world.setBlock(bedPos, Blocks::AIR.defaultState(), 18);
+    sleeper->tick(world);
+    assert(!sleeper->isSleeping());
+    assert(sleeper->sleepCounter == 0);
+
+    // LivingEntity (villager) also wakes when its bed is broken.
+    world.setBlock(bedPos, Blocks::RED_BED.defaultState().with("part", "head"),
+                   18);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setNoAi(true);
+    villager->setPos({2.5, 64.0, 2.5});
+    world.addEntity(villager);
+    villager->startSleeping(world, bedPos);
+    assert(villager->isSleeping());
+    world.setBlock(bedPos, Blocks::AIR.defaultState(), 18);
+    villager->tick(world);
+    assert(!villager->isSleeping());
+
+    // Dimension forbidding sleep (Nether) wakes sleeping player before sleepCounter advances.
+    World nether(netherDimensionType(), 1000000, "minecraft:the_nether");
+    setupFloor(nether, Blocks::NETHERRACK.defaultState(), -2, 6, 63, -2, 6);
+    nether.setBlock(bedPos, Blocks::RED_BED.defaultState().with("part", "head"),
+                    18);
+    auto netherSleeper = std::make_shared<ServerPlayer>(
+        nether, Vec3{2.5, 64.0, 2.5}, "NetherSleeper");
+    nether.addEntity(netherSleeper);
+    netherSleeper->startSleeping(nether, bedPos);
+    assert(netherSleeper->isSleeping());
+    netherSleeper->tick(nether);
+    assert(!netherSleeper->isSleeping());
+    assert(netherSleeper->sleepCounter == 0);
+  }
+
+  // 10. A-P2-6: Fluid exit hop uses Entity::isFree (blocked by liquid above wall).
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    world.setBlock(Pos{0, 64, 0}, Blocks::WATER.defaultState(), 18);
+    world.setBlock(Pos{1, 64, 0}, Blocks::STONE.defaultState(), 18);
+    // Case A: near water surface (y=64.5) with air at y=65 -> isFree is true -> hops to y=0.3f.
+    auto hopper = std::make_shared<LivingEntity>("minecraft:villager");
+    hopper->setPos({0.65, 64.5, 0.5});
+    hopper->yaw = -90.0f; // +X
+    world.addEntity(hopper);
+    hopper->updateFluidInteraction(world);
+    assert(hopper->isInWater());
+    hopper->setDeltaMovement({0.2, 0.0, 0.0});
+    hopper->travel(world, {});
+    assert(hopper->horizontalCollision);
+    assert(std::abs(hopper->deltaMovement.y - static_cast<double>(0.3f)) < 1e-5);
+
+    // Case B: water at y=65 above wall -> isFree is false (liquid in target AABB) -> no 0.3f hop.
+    world.setBlock(Pos{0, 65, 0}, Blocks::WATER.defaultState(), 18);
+    world.setBlock(Pos{1, 65, 0}, Blocks::WATER.defaultState(), 18);
+    auto submerged = std::make_shared<LivingEntity>("minecraft:villager");
+    submerged->setPos({0.65, 64.5, 0.5});
+    submerged->yaw = -90.0f;
+    world.addEntity(submerged);
+    submerged->updateFluidInteraction(world);
+    assert(submerged->isInWater());
+    submerged->setDeltaMovement({0.2, 0.0, 0.0});
+    submerged->travel(world, {});
+    assert(submerged->horizontalCollision);
+    assert(submerged->deltaMovement.y < 0.25);
+  }
+
+  // 11. A-P2-8: Missing Health in NBT defaults to post-load maxHealth().
+  {
+    auto mob = createMob("minecraft:villager");
+    assert(mob != nullptr);
+    mob->setHealth(5.0f);
+    nbt::Tag root = nbt::Tag::makeCompound();
+    nbt::Tag attrs = nbt::Tag::makeList(10);
+    nbt::Tag maxHp = nbt::Tag::makeCompound();
+    maxHp.put("id", nbt::Tag::makeString("minecraft:max_health"));
+    maxHp.put("base", nbt::Tag::makeDouble(44.0));
+    attrs.asList().push_back(std::move(maxHp));
+    root.put("attributes", std::move(attrs));
+    mob->readAdditionalSaveData(root);
+    assert(std::abs(mob->maxHealth() - 44.0f) < 1e-4f);
+    assert(std::abs(mob->health() - 44.0f) < 1e-4f);
+  }
+
+  // 12. B-P2-7: Mob checked loader accepts compound (and list) CustomName while preserving PersistenceRequired.
+  {
+    World world;
+    nbt::Tag zombieTag = nbt::Tag::makeCompound();
+    zombieTag.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    zombieTag.put("UUID", nbt::Tag::makeIntArray({1, 2, 3, 4}));
+    nbt::Tag posList = nbt::Tag::makeList(6);
+    posList.asList().push_back(nbt::Tag::makeDouble(0.5));
+    posList.asList().push_back(nbt::Tag::makeDouble(64.0));
+    posList.asList().push_back(nbt::Tag::makeDouble(0.5));
+    zombieTag.put("Pos", std::move(posList));
+    nbt::Tag customNameComp = nbt::Tag::makeCompound();
+    customNameComp.put("text", nbt::Tag::makeString("Captain"));
+    zombieTag.put("CustomName", std::move(customNameComp));
+    zombieTag.put("PersistenceRequired", nbt::Tag::makeByte(0));
+
+    const auto decoded = entity_codec::decodeEntityNbt(world, zombieTag);
+    assert(decoded.status == entity_codec::DecodeStatus::Ok);
+    assert(decoded.entity != nullptr);
+    assert(decoded.entity->customName().has_value());
+    assert(*decoded.entity->customName() == "Captain");
+    auto *mob = dynamic_cast<Mob *>(decoded.entity.get());
+    assert(mob != nullptr && !mob->isPersistenceRequired());
+
+    // Direct checked loader accepts TAG_List CustomName and rejects non-component TAG_Int.
+    auto directMob = createMob(world, "minecraft:zombie");
+    assert(directMob != nullptr);
+    bool unsupported = false;
+    std::string err;
+    nbt::Tag listNameTag = nbt::Tag::makeCompound();
+    listNameTag.put("CustomName", nbt::Tag::makeList(8));
+    listNameTag.put("PersistenceRequired", nbt::Tag::makeByte(1));
+    assert(directMob->readAdditionalSaveDataChecked(world, listNameTag,
+                                                    unsupported, err));
+    assert(directMob->isPersistenceRequired());
+
+    nbt::Tag badNameTag = nbt::Tag::makeCompound();
+    badNameTag.put("CustomName", nbt::Tag::makeInt(42));
+    assert(!directMob->readAdditionalSaveDataChecked(world, badNameTag,
+                                                     unsupported, err));
+    assert(!unsupported);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -879,5 +1331,6 @@ int main() {
   testFallDamageIncludesLandingTickDisplacement();
   testBatch1CoreP0Regressions();
   testTopic2EntityCombatEffectsAndRidingP1Fixes();
+  testTrackABRemainingP1AndP2ParityFixes();
   return 0;
 }

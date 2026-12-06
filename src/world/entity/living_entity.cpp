@@ -53,8 +53,9 @@ std::string_view armorSlotModifierId(EquipmentSlot slot) noexcept {
   }
 }
 
-bool boxCollidesWithBlocks(World &world, const Aabb &box) {
-  return world.hasBlockCollision(box);
+float blockJumpFactor(const BlockState &state) noexcept {
+  // Matches Blocks.java: only HoneyBlock sets jumpFactor(0.5F) in Vanilla 26.1.
+  return state.is(Blocks::HONEY_BLOCK) ? 0.5f : 1.0f;
 }
 
 bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
@@ -174,10 +175,12 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::Fire:
     src.isFire = true;
     src.bypassesArmor = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Lava:
   case DamageKind::HotFloor:
     src.isFire = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Explosion:
     src.scaling = DamageScaling::Always;
@@ -185,19 +188,23 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.noKnockback = true;
     src.alwaysKillsArmorStands = true;
     src.alwaysHurtsEnderDragons = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::FallingBlock:
   case DamageKind::Anvil:
   case DamageKind::FallingStalactite:
     src.damagesHelmet = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Projectile:
     src.isProjectile = true;
     src.canBreakArmorStand = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::LightningBolt:
     src.isLightning = true;
     src.isFire = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Magic:
     // Matches DamageTypeTagsProvider.java:55-58: magic bypasses armor, not Resistance.
@@ -214,8 +221,10 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::MobAttack:
   case DamageKind::MaceSmash:
     src.canBreakArmorStand = true;
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Thorns:
+    src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Cramming:
   case DamageKind::Drown:
@@ -246,14 +255,24 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.alwaysKillsArmorStands = true;
     break;
   case DamageKind::OutOfBorder:
+    // Matches DamageTypeTagsProvider.java:39,55-57,122 + DamageTypes.java:111:
+    // outside_border bypasses armor and has no knockback, but does NOT bypass
+    // invulnerability (creative/spectator players take no border damage).
+    src.bypassesArmor = true;
+    src.noKnockback = true;
+    break;
   case DamageKind::GenericKill:
     src.bypassesArmor = true;
     src.bypassesInvulnerability = true;
     src.bypassesEffects = true;
+    src.bypassesResistance = true;
+    src.noKnockback = true;
     src.alwaysKillsArmorStands = true;
     break;
   case DamageKind::Cactus:
   case DamageKind::SweetBerryBush:
+    src.foodExhaustion = 0.1f;
+    break;
   case DamageKind::Generic:
     break;
   }
@@ -676,6 +695,19 @@ float LivingEntity::getBlockSpeedFactor(World &world) const {
   return base + eff * (1.0f - base);
 }
 
+float LivingEntity::getBlockJumpFactor(World &world) const {
+  // Matches Entity.getBlockJumpFactor (Entity.java:1035-1039).
+  const float here = blockJumpFactor(world.getBlock(blockPosition()));
+  const float below =
+      blockJumpFactor(world.getBlock(getBlockPosBelowThatAffectsMyMovement(world)));
+  return here == 1.0f ? below : here;
+}
+
+void LivingEntity::stopFallFlying(World &world) {
+  (void)world;
+  setSharedFlag(kFlagFallFlying, false);
+}
+
 void LivingEntity::updateLocationEnchantments(World &world) {
   const Pos cur = blockPosition();
   const bool changed = !lastPos_.has_value() || *lastPos_ != cur;
@@ -993,6 +1025,13 @@ void LivingEntity::setPosToBed(Pos bedPos) {
          static_cast<double>(bedPos.z) + 0.5);
 }
 
+bool LivingEntity::checkBedExists(const World &world) const {
+  // Matches LivingEntity.checkBedExists (LivingEntity.java:3724-3726).
+  const auto bed = sleepingPos();
+  return bed.has_value() && world.isLoaded(*bed) &&
+         world.getBlock(*bed).block().isBed();
+}
+
 void LivingEntity::startSleeping(World &world, Pos bedPos) {
   lastWorld_ = &world;
   if (isPassenger())
@@ -1058,9 +1097,61 @@ void LivingEntity::stopSleeping() {
   refreshDimensions();
 }
 
+void LivingEntity::dismountVehicle(World &world, Entity &vehicle) {
+  // Matches LivingEntity.dismountVehicle (LivingEntity.java:2302-2324).
+  if (isRemoved())
+    return;
+  Vec3 teleportTarget = position;
+  const BlockState vehicleState = world.getBlock(vehicle.blockPosition());
+  const bool inPortal =
+      world.hasTag(vehicleState, BlockTag::Portals) ||
+      vehicleState.is(Blocks::NETHER_PORTAL) ||
+      vehicleState.is(Blocks::END_PORTAL) ||
+      vehicleState.is(Blocks::END_GATEWAY);
+  if (!vehicle.isRemoved() && !inPortal) {
+    teleportTarget = vehicle.getDismountLocationForPassenger(world, *this);
+  } else {
+    const double maxY = std::max(position.y, vehicle.position.y);
+    teleportTarget = {position.x, maxY, position.z};
+    const EntityDimensions dims = dimensions();
+    const bool isSmall = dims.width <= 4.0f && dims.height <= 4.0f;
+    if (isSmall) {
+      const double halfHeight = static_cast<double>(dims.height) * 0.5;
+      const Vec3 center = teleportTarget + Vec3{0.0, halfHeight, 0.0};
+      const Aabb allowed = Aabb::ofSize(
+          center, static_cast<double>(dims.width),
+          static_cast<double>(dims.height), static_cast<double>(dims.width));
+      if (auto free = world.findFreePosition(
+              this, allowed, center, static_cast<double>(dims.width),
+              static_cast<double>(dims.height),
+              static_cast<double>(dims.width))) {
+        teleportTarget = *free + Vec3{0.0, -halfHeight, 0.0};
+      }
+    }
+  }
+  const Vec3 prevPos = position;
+  setPos(teleportTarget);
+  world.synchronizeEntityAfterMove(*this, prevPos);
+}
+
+void LivingEntity::stopRiding() {
+  // Matches LivingEntity.stopRiding (LivingEntity.java:3213-3219).
+  std::shared_ptr<Entity> oldVehicle = getVehicle();
+  Entity::stopRiding();
+  if (oldVehicle && oldVehicle != getVehicle()) {
+    World *world = lastWorld_ ? lastWorld_ : oldVehicle->lastWorldPtr();
+    if (world != nullptr) {
+      dismountVehicle(*world, *oldVehicle);
+    }
+  }
+}
+
 void LivingEntity::tick(World &world) {
   baseTick(world);
   updatingUsingItem(world);
+  // Matches LivingEntity.tick (LivingEntity.java:2725-2727).
+  if (isSleeping() && !checkBedExists(world))
+    stopSleeping(world);
   if (!isRemoved())
     aiStep(world);
   if (currentImpulseContextResetGraceTime_ > 0)
@@ -1176,6 +1267,21 @@ void LivingEntity::baseTick(World &world) {
   if (isAlive()) {
     if (isInWall(world)) {
       hurtServer(world, DamageSource::fromKind(DamageKind::InWall), 1.0f);
+    } else if (isPlayer() &&
+               !world.worldBorder().isWithinBounds(boundingBox())) {
+      // Matches LivingEntity.baseTick (LivingEntity.java:426-434).
+      const WorldBorder &border = world.worldBorder();
+      const double dist =
+          border.getDistanceToBorder(position) + border.safeZone();
+      if (dist < 0.0) {
+        const double damagePerBlock = border.damagePerBlock();
+        if (damagePerBlock > 0.0) {
+          const float dmg = static_cast<float>(
+              std::max(1, static_cast<int>(std::floor(-dist * damagePerBlock))));
+          hurtServer(world, DamageSource::fromKind(DamageKind::OutOfBorder),
+                     dmg);
+        }
+      }
     }
 
     const Vec3 eye = eyePosition();
@@ -1701,6 +1807,10 @@ void LivingEntity::aiStep(World &world) {
   zza *= 0.98f;
   const Vec3 travelInput{static_cast<double>(xxa), static_cast<double>(yya),
                          static_cast<double>(zza)};
+  if (hasEffect(MobEffectId::SlowFalling) ||
+      hasEffect(MobEffectId::Levitation)) {
+    resetFallDistance();
+  }
   const Aabb beforeTravelBox = boundingBox();
   if (isPassenger()) {
     // Wait for vehicle positioning in World::tick.
@@ -1881,19 +1991,29 @@ Vec3 LivingEntity::getFluidFallingAdjustedMovement(double baseGravity,
   return movement;
 }
 
-void LivingEntity::jumpFromGround(World &world) {
-  (void)world;
-  double jumpPower = attributes_.getValue(AttributeId::JumpStrength);
+float LivingEntity::getJumpPower(World &world, float multiplier) const {
+  // Matches LivingEntity.getJumpPower (LivingEntity.java:2335-2341):
+  // block jump factor scales base JumpStrength BEFORE adding Jump Boost.
+  const float base =
+      static_cast<float>(attributes_.getValue(AttributeId::JumpStrength)) *
+      multiplier * getBlockJumpFactor(world);
+  float boost = 0.0f;
   if (const auto *jb = getEffect(MobEffectId::JumpBoost))
-    jumpPower += 0.1 * static_cast<double>(jb->amplifier + 1);
-  if (jumpPower <= 1.0e-5)
+    boost = 0.1f * static_cast<float>(jb->amplifier + 1);
+  return base + boost;
+}
+
+void LivingEntity::jumpFromGround(World &world) {
+  const float jumpPower = getJumpPower(world, 1.0f);
+  if (jumpPower <= 1.0e-5f)
     return;
-  deltaMovement = {deltaMovement.x, std::max(jumpPower, deltaMovement.y),
+  deltaMovement = {deltaMovement.x,
+                   std::max(static_cast<double>(jumpPower), deltaMovement.y),
                    deltaMovement.z};
   if (isSprinting()) {
-    const double rad = static_cast<double>(yaw) * (kPi / 180.0);
-    deltaMovement.x += -std::sin(rad) * 0.2;
-    deltaMovement.z += std::cos(rad) * 0.2;
+    const float rad = yaw * static_cast<float>(kPi / 180.0);
+    deltaMovement.x += -static_cast<double>(std::sin(rad)) * 0.2;
+    deltaMovement.z += static_cast<double>(std::cos(rad)) * 0.2;
   }
 }
 
@@ -1903,20 +2023,91 @@ void LivingEntity::jumpInLiquid(bool isWater) {
 }
 
 void LivingEntity::jumpOutOfFluid(World &world, double oldY) {
+  // Matches LivingEntity.jumpOutOfFluid (LivingEntity.java:2506-2511).
   const Vec3 m = deltaMovement;
-  if (!horizontalCollision)
-    return;
-  const Aabb testBox =
-      boundingBox().move({m.x, m.y + 0.6 - position.y + oldY, m.z});
-  if (!boxCollidesWithBlocks(world, testBox))
-    deltaMovement = {m.x, 0.3, m.z};
+  if (horizontalCollision &&
+      isFree(world, m.x, m.y + static_cast<double>(0.6f) - position.y + oldY,
+             m.z)) {
+    deltaMovement = {m.x, static_cast<double>(0.3f), m.z};
+  }
 }
 
 void LivingEntity::travel(World &world, Vec3 input) {
   if (isInWater() || isInLava())
     travelInFluid(world, input);
+  else if (isFallFlying())
+    travelFallFlying(world, input);
   else
     travelInAir(world, input);
+}
+
+void LivingEntity::travelFallFlying(World &world, Vec3 input) {
+  // Matches LivingEntity.travelFallFlying (LivingEntity.java:2520-2534).
+  if (onClimbable(world)) {
+    travelInAir(world, input);
+    stopFallFlying(world);
+    return;
+  }
+  const Vec3 lastMovement = deltaMovement;
+  const double lastSpeed = lastMovement.horizontalDistance();
+  deltaMovement = updateFallFlyingMovement(lastMovement);
+  move(world, MoverType::Self, deltaMovement);
+  const double newSpeed = deltaMovement.horizontalDistance();
+  handleFallFlyingCollisions(world, lastSpeed, newSpeed);
+}
+
+Vec3 LivingEntity::updateFallFlyingMovement(Vec3 movement) const {
+  // Matches LivingEntity.updateFallFlyingMovement (LivingEntity.java:2541-2566).
+  const Vec3 lookAngle = getLookAngle();
+  const float leanAngle = pitch * static_cast<float>(kPi / 180.0);
+  const double lookHorLength =
+      std::sqrt(lookAngle.x * lookAngle.x + lookAngle.z * lookAngle.z);
+  const double moveHorLength = movement.horizontalDistance();
+  const double gravity = getEffectiveGravity();
+  const double cosLean = std::cos(static_cast<double>(leanAngle));
+  const double liftForce = cosLean * cosLean;
+  movement = movement + Vec3{0.0, gravity * (-1.0 + liftForce * 0.75), 0.0};
+  if (movement.y < 0.0 && lookHorLength > 0.0) {
+    const double convert = movement.y * -0.1 * liftForce;
+    movement = movement + Vec3{lookAngle.x * convert / lookHorLength, convert,
+                               lookAngle.z * convert / lookHorLength};
+  }
+  if (leanAngle < 0.0f && lookHorLength > 0.0) {
+    const double convert =
+        moveHorLength * static_cast<double>(-std::sin(leanAngle)) * 0.04;
+    movement = movement + Vec3{-lookAngle.x * convert / lookHorLength,
+                               convert * 3.2,
+                               -lookAngle.z * convert / lookHorLength};
+  }
+  if (lookHorLength > 0.0) {
+    movement =
+        movement +
+        Vec3{(lookAngle.x / lookHorLength * moveHorLength - movement.x) * 0.1,
+             0.0,
+             (lookAngle.z / lookHorLength * moveHorLength - movement.z) * 0.1};
+  }
+  return movement.multiply(static_cast<double>(0.99f),
+                           static_cast<double>(0.98f),
+                           static_cast<double>(0.99f));
+}
+
+void LivingEntity::handleFallFlyingCollisions(World &world,
+                                              double moveHorLength,
+                                              double newMoveHorLength) {
+  // Matches LivingEntity.handleFallFlyingCollisions (LivingEntity.java:2568-2577).
+  if (horizontalCollision) {
+    const double diff = moveHorLength - newMoveHorLength;
+    const float dmg = static_cast<float>(diff * 10.0 - 3.0);
+    if (dmg > 0.0f) {
+      DamageSource src = DamageSource::fromKind(DamageKind::Generic);
+      // TODO: add dedicated DamageKind::FlyIntoWall in entity.hpp for distinct
+      // death.attack.flyIntoWall messaging.
+      src.bypassesArmor = true;
+      src.noKnockback = true;
+      src.foodExhaustion = 0.0f;
+      hurtServer(world, src, dmg);
+    }
+  }
 }
 
 void LivingEntity::travelInAir(World &world, Vec3 input) {
@@ -2596,6 +2787,8 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
 
   if (auto h = realField(compound, "Health"))
     setHealth(static_cast<float>(*h));
+  else
+    setHealth(maxHealth());
   if (auto ht = integerField(compound, "HurtTime"))
     hurtTime = static_cast<int>(*ht);
   if (auto hbt = integerField(compound, "HurtByTimestamp"))

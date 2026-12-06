@@ -41,6 +41,8 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   /// 命中标靶方块时输出的红石脉冲时长：普通投掷物为 8 刻，箭矢类覆写为 20 刻（对齐原版 `TargetBlock`）。
   virtual int targetBlockPulseTicks() const { return 8; }
+  /// 对齐 26.1 `Projectile.getDimensionChangingDelay()`（`Projectile.java:386-389`）：弹射物传送门冷却为 2 刻。
+  int dimensionChangingDelay() const override { return 2; }
   bool isPickable() const override {
     return !isRemoved() &&
            tagBundle().hasTag(typeName(),

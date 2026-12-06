@@ -3,6 +3,7 @@
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -484,18 +485,21 @@ void testPhase3VirtualHooksAndMinecartTntRailProtection() {
   Entity &raftBase = *raft;
   assert(raftBase.interact(world, *player));
   assert(player->isPassenger() && player->getVehicle().get() == raft.get());
-  // Raft overrides rideHeightOffset() to 0.25 vs 0.0 for Boat.
+  // Raft overrides rideHeight() to height * 0.8888889f (~0.5) vs height / 3.0f (0.1875) for Boat.
   auto oakBoat = std::make_shared<Boat>(world, Vec3{12.5, 64.0, 4.5},
                                         "minecraft:oak_boat",
                                         "minecraft:oak_boat");
-  assert(std::abs(raft->getPassengerAttachmentPoint(*player, player->dimensions(),
+  assert(std::abs(raft->getPassengerAttachmentPoint(*player, raft->dimensions(),
                                                     1.0f)
                       .y -
-                  0.25) < 1e-6);
+                  static_cast<double>(raft->dimensions().height * 0.8888889f)) <
+         1e-6);
   assert(std::abs(oakBoat
-                      ->getPassengerAttachmentPoint(*player, player->dimensions(),
+                      ->getPassengerAttachmentPoint(*player, oakBoat->dimensions(),
                                                     1.0f)
-                      .y) < 1e-6);
+                      .y -
+                  static_cast<double>(oakBoat->dimensions().height / 3.0f)) <
+         1e-6);
   player->stopRiding();
   player->boardingCooldown = 0;
 
@@ -686,15 +690,22 @@ void testEntityOopHierarchyAndVirtualDispatch() {
          dynamic_cast<ChestBoat *>(chestRaftPtr) != nullptr);
   ServerPlayer rider(world, {6.5, 64.0, 6.5}, "Rider");
   assert(std::abs(raftPtr
-                      ->getPassengerAttachmentPoint(rider, rider.dimensions(),
+                      ->getPassengerAttachmentPoint(rider, raftPtr->dimensions(),
                                                     1.0f)
                       .y -
-                  0.25) < 1e-6);
+                  static_cast<double>(raftPtr->dimensions().height * 0.8888889f)) <
+         1e-6);
   assert(std::abs(chestRaftPtr
-                      ->getPassengerAttachmentPoint(rider, rider.dimensions(),
-                                                    1.0f)
+                      ->getPassengerAttachmentPoint(
+                          rider, chestRaftPtr->dimensions(), 1.0f)
                       .y -
-                  0.25) < 1e-6);
+                  static_cast<double>(chestRaftPtr->dimensions().height *
+                                      0.8888889f)) < 1e-6);
+  assert(std::abs(chestRaftPtr
+                      ->getPassengerAttachmentPoint(
+                          rider, chestRaftPtr->dimensions(), 1.0f)
+                      .z -
+                  0.15) < 1e-6);
 
   auto glowEnt = createEntityById(world, "minecraft:glow_item_frame",
                                   {2.5, 65.0, 2.5});
@@ -1283,6 +1294,344 @@ void testProjectiles26_1ParityP1() {
     assert(!poweredOf(world.getBlock({2, 64, 4})));
   }
 }
+
+void testTrackBP1P2PhysicsProjectileVehicleParity() {
+  auto fillSectionLight = [](World &world, Pos pos, std::uint8_t blockPair,
+                             std::uint8_t skyPair) {
+    world.loadChunk(pos.x >> 4, pos.z >> 4);
+    WorldChunk *chunk = nullptr;
+    assert(world.isLoaded(pos, chunk) && chunk != nullptr);
+    PersistedChunkLight pcl;
+    pcl.isLightOn = true;
+    PersistedLightSection sec;
+    sec.sectionY = pos.y >> 4;
+    sec.blockLight.emplace().fill(blockPair);
+    sec.skyLight.emplace().fill(skyPair);
+    pcl.sections.push_back(std::move(sec));
+    chunk->persistedLight = std::move(pcl);
+    chunk->refreshPersistedLightIndex(world.minY() >> 4, world.sectionCount());
+  };
+
+  // 1. A-P1-6: Surfaced boat clips passenger fluid interaction box above hull top;
+  // submerged boat returns std::nullopt (no clipping).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5},
+                                       "minecraft:oak_boat",
+                                       "minecraft:oak_boat");
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.1875, 4.5},
+                                                 "Sailor");
+    world.addEntity(boat);
+    world.addEntity(player);
+    assert(player->startRiding(*boat, true));
+    boat->tick(world);
+    assert(boat->status() == AbstractBoat::Status::OnLand);
+    const auto clipped = boat->getFluidInteractionBoxForPassenger(*player);
+    assert(clipped.has_value());
+    assert(std::abs(clipped->minY - boat->boundingBox().maxY) < 1e-6);
+    assert(clipped->maxY > clipped->minY);
+
+    // Tiny passenger whose maxY <= boatBox.maxY yields empty box (min==max==0).
+    auto tiny = createMob(world, "minecraft:endermite");
+    assert(tiny != nullptr);
+    tiny->setPos({4.5, 64.0, 4.5});
+    assert(tiny->boundingBox().maxY <= boat->boundingBox().maxY);
+    const auto emptyBox = boat->getFluidInteractionBoxForPassenger(*tiny);
+    assert(emptyBox.has_value());
+    assert(emptyBox->minX == 0.0 && emptyBox->maxX == 0.0 &&
+           emptyBox->minY == 0.0 && emptyBox->maxY == 0.0);
+
+    // Submerge the boat in water -> status UnderWater -> returns std::nullopt.
+    for (int x = 3; x <= 5; ++x)
+      for (int z = 3; z <= 5; ++z)
+        for (int y = 64; y <= 66; ++y)
+          world.setBlock({x, y, z}, defaultState("water"), 3);
+    boat->tick(world);
+    assert(boat->status() == AbstractBoat::Status::UnderWater ||
+           boat->status() == AbstractBoat::Status::UnderFlowingWater);
+    assert(!boat->getFluidInteractionBoxForPassenger(*player).has_value());
+  }
+
+  // 2. A-P2-4: Projectile::dimensionChangingDelay() returns 2.
+  {
+    auto arrow = std::make_shared<Arrow>();
+    auto snowball = std::make_shared<Snowball>();
+    auto pearl = std::make_shared<ThrownEnderpearl>();
+    auto wind = std::make_shared<WindCharge>();
+    assert(static_cast<const Entity &>(*arrow).dimensionChangingDelay() == 2);
+    assert(static_cast<const Entity &>(*snowball).dimensionChangingDelay() == 2);
+    assert(static_cast<const Entity &>(*pearl).dimensionChangingDelay() == 2);
+    assert(static_cast<const Entity &>(*wind).dimensionChangingDelay() == 2);
+  }
+
+  // 3. B-P1-27: MinecartSpawner respects explicit Pos & custom/standard spawn rules.
+  {
+    // 3a. Explicit Pos spawns at exact coordinates without randomizing.
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setBlock({10, 63, 10}, Blocks::GRASS_BLOCK.defaultState(), 3);
+    fillSectionLight(world, {10, 64, 10}, 0x00, 0xFF);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5},
+                                                 "SpawnerP");
+    world.addEntity(player);
+    auto ms = std::make_shared<MinecartSpawnerEntity>(world, Vec3{4.5, 64.0, 4.5});
+    nbt::Tag sd = nbt::Tag::makeCompound();
+    nbt::Tag ent = nbt::Tag::makeCompound();
+    ent.put("id", nbt::Tag::makeString("minecraft:pig"));
+    nbt::Tag posList = nbt::Tag::makeList(6);
+    posList.asList().push_back(nbt::Tag::makeDouble(10.25));
+    posList.asList().push_back(nbt::Tag::makeDouble(64.0));
+    posList.asList().push_back(nbt::Tag::makeDouble(10.75));
+    ent.put("Pos", std::move(posList));
+    sd.put("entity", std::move(ent));
+    ms->spawnData = std::move(sd);
+    ms->spawnDelay = 0;
+    ms->spawnCount = 1;
+    ms->spawnRange = 4;
+    world.addEntity(ms);
+    ms->tick(world);
+    Entity *spawnedPig = nullptr;
+    for (const auto &e : world.entities) {
+      if (e && e->typeName() == "minecraft:pig") {
+        spawnedPig = e.get();
+        break;
+      }
+    }
+    assert(spawnedPig != nullptr);
+    assert(std::abs(spawnedPig->position.x - 10.25) < 1e-6);
+    assert(std::abs(spawnedPig->position.y - 64.0) < 1e-6);
+    assert(std::abs(spawnedPig->position.z - 10.75) < 1e-6);
+
+    // 3b. custom_spawn_rules block_light_limit [0, 3] rejects blockLight=15,
+    // and allows spawning when blockLight=0.
+    World w2;
+    w2.loadChunk(0, 0);
+    buildFloor(w2, 63);
+    fillSectionLight(w2, {6, 64, 6}, 0xFF, 0x00);
+    auto p2 = std::make_shared<ServerPlayer>(w2, Vec3{4.5, 64.0, 4.5}, "P2");
+    w2.addEntity(p2);
+    auto ms2 = std::make_shared<MinecartSpawnerEntity>(w2, Vec3{6.5, 64.0, 6.5});
+    nbt::Tag sd2 = nbt::Tag::makeCompound();
+    nbt::Tag ent2 = nbt::Tag::makeCompound();
+    ent2.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    nbt::Tag pos2 = nbt::Tag::makeList(6);
+    pos2.asList().push_back(nbt::Tag::makeDouble(8.5));
+    pos2.asList().push_back(nbt::Tag::makeDouble(64.0));
+    pos2.asList().push_back(nbt::Tag::makeDouble(6.5));
+    ent2.put("Pos", std::move(pos2));
+    nbt::Tag csr = nbt::Tag::makeCompound();
+    nbt::Tag bll = nbt::Tag::makeCompound();
+    bll.put("min_inclusive", nbt::Tag::makeInt(0));
+    bll.put("max_inclusive", nbt::Tag::makeInt(3));
+    csr.put("block_light_limit", std::move(bll));
+    sd2.put("entity", std::move(ent2));
+    sd2.put("custom_spawn_rules", std::move(csr));
+    ms2->spawnData = std::move(sd2);
+    ms2->spawnDelay = 0;
+    ms2->spawnCount = 1;
+    w2.addEntity(ms2);
+    ms2->tick(w2);
+    auto hasZombie = [](const World &w) {
+      for (const auto &e : w.entities)
+        if (e && e->typeName() == "minecraft:zombie")
+          return true;
+      return false;
+    };
+    assert(!hasZombie(w2));
+
+    fillSectionLight(w2, {6, 64, 6}, 0x00, 0x00);
+    ms2->spawnDelay = 0;
+    ms2->tick(w2);
+    assert(hasZombie(w2));
+  }
+
+  // 4. B-P2-1: ItemEntity partial pickup reports orgCount to entityTakenObserver.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5},
+                                                 "Partial");
+    player->onItemPickup = [](const ItemStack &) { return 3; };
+    world.addEntity(player);
+    auto dropped = std::make_shared<ItemEntity>(
+        world, Vec3{4.5, 64.0, 4.5}, itemStack(Items::REDSTONE, 10), Vec3{},
+        RestoreFromStorageTag{});
+    dropped->pickupDelay = 0;
+    world.addEntity(dropped);
+
+    int observedAmount = -1;
+    world.observers().entityTakenObserver = [&](int, int, int amount) {
+      observedAmount = amount;
+    };
+    dropped->playerTouch(world, *player);
+    assert(observedAmount == 10);
+    assert(!dropped->isRemoved());
+    assert(dropped->item.count == 7);
+  }
+
+  // 5. B-P2-2: FallingBlockEntity anvil break callback emits levelEvent(1029).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    std::vector<LevelEventBroadcast> events;
+    world.observers().levelEventObserver =
+        [&](const LevelEventBroadcast &ev) { events.push_back(ev); };
+
+    // 5a. cancelDrop == true emits 1029 when not silent.
+    auto anvil = std::make_shared<FallingBlockEntity>(
+        world, Vec3{4.5, 64.5, 4.5}, defaultState("damaged_anvil"));
+    anvil->cancelDrop = true;
+    world.addEntity(anvil);
+    for (int t = 0; t < 15 && !anvil->isRemoved(); ++t)
+      world.tick();
+    assert(anvil->isRemoved());
+    bool got1029 = false;
+    for (const auto &ev : events)
+      if (ev.type == LevelEvents::SOUND_ANVIL_BROKEN)
+        got1029 = true;
+    assert(got1029);
+
+    // 5b. Silent anvil does NOT emit 1029.
+    events.clear();
+    auto silentAnvil = std::make_shared<FallingBlockEntity>(
+        world, Vec3{6.5, 64.5, 4.5}, defaultState("damaged_anvil"));
+    silentAnvil->cancelDrop = true;
+    silentAnvil->setSilent(true);
+    world.addEntity(silentAnvil);
+    for (int t = 0; t < 15 && !silentAnvil->isRemoved(); ++t)
+      world.tick();
+    assert(silentAnvil->isRemoved());
+    for (const auto &ev : events)
+      assert(ev.type != LevelEvents::SOUND_ANVIL_BROKEN);
+
+    // 5c. Non-replaceable obstacle (torch) drops anvil and emits 1029.
+    events.clear();
+    world.setBlock({8, 64, 4}, defaultState("torch"), 3);
+    auto blockedAnvil = std::make_shared<FallingBlockEntity>(
+        world, Vec3{8.5, 64.5, 4.5}, defaultState("anvil"));
+    blockedAnvil->dropItem = true;
+    world.addEntity(blockedAnvil);
+    for (int t = 0; t < 15 && !blockedAnvil->isRemoved(); ++t)
+      world.tick();
+    assert(blockedAnvil->isRemoved());
+    bool gotBlocked1029 = false;
+    for (const auto &ev : events)
+      if (ev.type == LevelEvents::SOUND_ANVIL_BROKEN)
+        gotBlocked1029 = true;
+    assert(gotBlocked1029);
+  }
+
+  // 6. B-P2-3: AbstractArrow Punch vertical push gated on nonzero resistance-adjusted vector.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    const ItemStack punchBow =
+        withItemEnchantment(itemStack(Items::BOW, 1), "minecraft:punch", 2);
+
+    // Target with KnockbackResistance = 1.0 gets zero horizontal AND zero vertical (0.1) push.
+    auto immune = createMob(world, "minecraft:zombie");
+    assert(immune != nullptr);
+    immune->setNoAi(true);
+    immune->setPos({6.5, 64.0, 4.5});
+    immune->attributes().setBaseValue(AttributeId::KnockbackResistance, 1.0);
+    immune->setDeltaMovement(0.0, 0.0, 0.0);
+    world.addEntity(immune);
+
+    auto arrow1 = std::make_shared<Arrow>();
+    arrow1->setFiredFromWeapon(punchBow);
+    arrow1->setPos({5.0, 65.0, 4.5});
+    arrow1->setDeltaMovement(2.5, 0.0, 0.0);
+    world.addEntity(arrow1);
+    world.tick();
+    assert(arrow1->isRemoved());
+    assert(std::abs(immune->deltaMovement.x) < 1e-6);
+    assert(immune->deltaMovement.y <= 0.0);
+
+    // Target with KnockbackResistance = 0.0 gets both horizontal and vertical push.
+    auto normal = createMob(world, "minecraft:zombie");
+    assert(normal != nullptr);
+    normal->setNoAi(true);
+    normal->setPos({6.5, 64.0, 8.5});
+    normal->attributes().setBaseValue(AttributeId::KnockbackResistance, 0.0);
+    normal->setDeltaMovement(0.0, 0.0, 0.0);
+    world.addEntity(normal);
+
+    auto arrow2 = std::make_shared<Arrow>();
+    arrow2->setFiredFromWeapon(punchBow);
+    arrow2->setPos({5.0, 65.0, 8.5});
+    arrow2->setDeltaMovement(2.5, 0.0, 0.0);
+    world.addEntity(arrow2);
+    world.tick();
+    assert(arrow2->isRemoved());
+    assert(normal->deltaMovement.x > 0.5);
+    assert(normal->deltaMovement.y > 0.05);
+  }
+
+  // 7. B-P2-5 & A-P1-7: Minecart & Boat attachment points and safe dismount.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setBlock({4, 64, 4}, defaultState("rail"), 3);
+
+    auto cart = std::make_shared<Minecart>(world, Vec3{4.5, 64.0625, 4.5});
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5},
+                                                 "Rider");
+    auto villager = createMob(world, "minecraft:villager");
+    auto trader = createMob(world, "minecraft:wandering_trader");
+    assert(villager != nullptr && trader != nullptr);
+
+    // Minecart attachment Y = 0.1875 for ordinary passengers, 0.0 for Villager/WanderingTrader.
+    assert(std::abs(cart->getPassengerAttachmentPoint(*player, cart->dimensions(),
+                                                      1.0f)
+                        .y -
+                    0.1875) < 1e-6);
+    assert(std::abs(cart->getPassengerAttachmentPoint(*villager,
+                                                      cart->dimensions(), 1.0f)
+                        .y) < 1e-6);
+    assert(std::abs(cart->getPassengerAttachmentPoint(*trader,
+                                                      cart->dimensions(), 1.0f)
+                        .y) < 1e-6);
+
+    // Minecart safe dismount finds adjacent floor beside the cart.
+    const Vec3 cartDismount = cart->getDismountLocationForPassenger(world, *player);
+    assert(std::abs(cartDismount.y - 64.0) < 1e-6);
+    assert(std::abs(cartDismount.x - cart->position.x) > 0.5 ||
+           std::abs(cartDismount.z - cart->position.z) > 0.5);
+
+    // Boat & ChestBoat attachment points.
+    auto oakBoat = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 10.5});
+    auto chestBoat = std::make_shared<ChestBoat>(world, Vec3{12.5, 64.0, 10.5});
+    const Vec3 boatAttach =
+        oakBoat->getPassengerAttachmentPoint(*player, oakBoat->dimensions(), 1.0f);
+    const Vec3 chestAttach = chestBoat->getPassengerAttachmentPoint(
+        *player, chestBoat->dimensions(), 1.0f);
+    assert(std::abs(boatAttach.y - 0.1875) < 1e-6);
+    assert(std::abs(boatAttach.z) < 1e-6);
+    assert(std::abs(chestAttach.y - 0.1875) < 1e-6);
+    assert(std::abs(chestAttach.z - 0.15) < 1e-6);
+
+    // Boat safe dismount onto adjacent shore when facing dry land (+Z, yaw=0).
+    for (int x = 9; x <= 11; ++x)
+      for (int z = 9; z <= 11; ++z)
+        world.setBlock({x, 63, z}, defaultState("water"), 3);
+    world.setBlock({10, 63, 12}, defaultState("stone"), 3);
+    world.setBlock({10, 64, 12}, airState(), 3);
+    world.setBlock({10, 65, 12}, airState(), 3);
+    oakBoat->setPos({10.5, 63.8, 10.9});
+    player->yaw = 0.0f; // faces +Z toward shore block (10, 63, 12)
+    const Vec3 boatDismount =
+        oakBoat->getDismountLocationForPassenger(world, *player);
+    assert(boatDismount.z > 12.0);
+    assert(std::abs(boatDismount.y - 64.0) < 1e-6);
+  }
+}
 } // namespace
 
 int main() {
@@ -1295,5 +1644,6 @@ int main() {
   testEntityOopHierarchyAndVirtualDispatch();
   testBatch1PhysicsAndContainerP0Regressions();
   testProjectiles26_1ParityP1();
+  testTrackBP1P2PhysicsProjectileVehicleParity();
   return 0;
 }

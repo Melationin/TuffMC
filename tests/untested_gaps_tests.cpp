@@ -1044,31 +1044,27 @@ void testFlowingWaterCurrentOnItemXpAndPlayer() {
   require(std::abs(fastLavaDelta - 0.007) < 1e-9,
           "fastLava scale equals 0.007 (3x normal lava)");
 
-  // Passenger keeps fluid height sampling without current velocity push in updateFluidInteraction.
-  auto vehicle =
-      createEntityById(world, "minecraft:minecart", {1.5, 64.0, 0.5});
-  require(vehicle != nullptr, "create minecart vehicle entity");
-  world.addEntity(vehicle);
-  auto rider = std::make_shared<ItemEntity>(
-      world, Vec3{1.5, 64.0, 0.5}, itemStack(Items::STONE, 1), Vec3{0.0, 0.0, 0.0});
-  world.addEntity(rider);
-  require(rider->startRiding(*vehicle, true) && rider->isPassenger(),
-          "rider mounts vehicle cleanly");
-  rider->deltaMovement = {0.0, 0.0, 0.0};
-  rider->updateFluidInteraction(world);
-  require(rider->isInWater() && rider->fluidHeight(false) > 0.0,
-          "passenger still samples positive water height");
-  require(rider->deltaMovement.x == 0.0 &&
-              rider->deltaMovement.y == 0.0 &&
-              rider->deltaMovement.z == 0.0,
-          "passenger is not pushed by fluid current");
+  // Matches Vanilla 26.1 Entity.java:1565-1588 & Player.java:1656-1659:
+  // fluid current eligibility is governed by isPushedByFluid() (e.g. a flying
+  // player still samples positive water height without receiving current push).
+  auto flyingPlayer = std::make_shared<ServerPlayer>(
+      world, Vec3{1.5, 64.0, 0.5}, "fluid_flyer");
+  flyingPlayer->flying = true;
+  world.addEntity(flyingPlayer);
+  flyingPlayer->deltaMovement = {0.0, 0.0, 0.0};
+  flyingPlayer->updateFluidInteraction(world);
+  require(flyingPlayer->isInWater() && flyingPlayer->fluidHeight(false) > 0.0,
+          "flying player still samples positive water height");
+  require(flyingPlayer->deltaMovement.x == 0.0 &&
+              flyingPlayer->deltaMovement.y == 0.0 &&
+              flyingPlayer->deltaMovement.z == 0.0,
+          "flying player is not pushed by fluid current");
 
-  rider->stopRiding();
-  rider->setPos({1.5, 64.1, 0.5});
-  rider->deltaMovement = {0.0, 0.0, 0.0};
-  rider->updateFluidInteraction(world);
-  require(rider->deltaMovement.x > 0.0,
-          "dismounted entity resumes being pushed by fluid current");
+  flyingPlayer->flying = false;
+  flyingPlayer->deltaMovement = {0.0, 0.0, 0.0};
+  flyingPlayer->updateFluidInteraction(world);
+  require(flyingPlayer->deltaMovement.x > 0.0,
+          "non-flying player resumes being pushed by fluid current");
 }
 
 void testEntityFluidPushing() {

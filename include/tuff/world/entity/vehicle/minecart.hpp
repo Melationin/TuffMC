@@ -43,6 +43,8 @@ public:
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
                                    float scale) const override;
+  Vec3 getDismountLocationForPassenger(
+      World &world, const LivingEntity &passenger) const override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

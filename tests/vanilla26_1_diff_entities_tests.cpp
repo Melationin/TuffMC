@@ -486,14 +486,8 @@ void runThrowableTrajectory(DiffRunner &r, const std::string &name,
                      std::abs(proj->position.x - expPos.x) < 1.0 &&
                      std::abs(proj->position.y - expPos.y) < 1.0,
                  "projectile diverged wildly from trajectory");
-    r.checkOrKnownDiffVec3(
-        pfx + ".pos", expPos, proj->position, 1e-4,
-        "26.1 ThrowableProjectile applies gravity+drag before pos update; "
-        "TuffMC applies pos update before drag+gravity");
-    r.checkOrKnownDiffVec3(
-        pfx + ".motion", expMot, proj->deltaMovement, 1e-4,
-        "26.1 ThrowableProjectile applies gravity before 0.99 drag; "
-        "TuffMC applies 0.99 drag before -0.03 gravity");
+    r.expectVec3Near(pfx + ".pos", expPos, proj->position, 1e-4);
+    r.expectVec3Near(pfx + ".motion", expMot, proj->deltaMovement, 1e-4);
   }
 }
 
@@ -556,11 +550,8 @@ void runCombatArmorAndMagic(DiffRunner &r, const picojson::object &sc) {
     r.expectTrue("combat_armor.diamond_full_10.reduced",
                  v->health() > 10.0f && v->health() < 20.0f,
                  "diamond armor must reduce physical damage");
-    r.checkOrKnownDiffNear(
-        "combat_armor.diamond_full_10.health", getNum(c, "health_after"),
-        static_cast<double>(v->health()), 1e-4,
-        "LivingEntity::setItemSlot does not apply equipment ArmorToughness "
-        "attribute modifiers (+8 for full diamond)");
+    r.expectNear("combat_armor.diamond_full_10.health", getNum(c, "health_after"),
+                 static_cast<double>(v->health()), 1e-4);
   }
 
   // 12b: Partial iron armor (armor=11, toughness=0) taking 8 player_attack
@@ -627,11 +618,9 @@ void runCombatEnchantments(DiffRunner &r, const picojson::object &sc) {
     r.expectTrue("combat_enchantments.chest_prot4.reduced",
                  v->health() > 12.0f && v->health() < 15.0f,
                  "Protection IV chestplate must reduce damage");
-    r.checkOrKnownDiffNear(
-        "combat_enchantments.chest_prot4.health", getNum(c, "health_after"),
-        static_cast<double>(v->health()), 1e-4,
-        "LivingEntity::setItemSlot does not apply diamond chestplate +2 "
-        "ArmorToughness modifier");
+    r.expectNear("combat_enchantments.chest_prot4.health",
+                 getNum(c, "health_after"), static_cast<double>(v->health()),
+                 1e-4);
   }
 
   // 13b: Diamond boots Feather Falling IV vs 10 fall damage (bypasses armor!)
@@ -677,11 +666,9 @@ void runCombatEnchantments(DiffRunner &r, const picojson::object &sc) {
     r.expectTrue("combat_enchantments.full_prot4.reduced",
                  v->health() > 17.5f && v->health() < 19.5f,
                  "Full diamond Prot IV must heavily reduce 12 dmg");
-    r.checkOrKnownDiffNear(
-        "combat_enchantments.full_prot4.health", getNum(c, "health_after"),
-        static_cast<double>(v->health()), 1e-4,
-        "LivingEntity::setItemSlot does not apply full diamond +8 "
-        "ArmorToughness modifier");
+    r.expectNear("combat_enchantments.full_prot4.health",
+                 getNum(c, "health_after"), static_cast<double>(v->health()),
+                 1e-4);
   }
 }
 
@@ -927,12 +914,9 @@ void runInstantEffectsNormalVsUndead(DiffRunner &r,
 
     v->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0});
     world.tick();
-    r.checkOrKnownDiffNear(
-        "instant_normal.after_instant_damage",
-        getNum(c, "after_instant_damage_amp0"),
-        static_cast<double>(v->health()), 1e-4,
-        "LivingEntity::addEffect drops InstantDamage when duration <= 1 "
-        "(missing World& to call hurtServer)");
+    r.expectNear("instant_normal.after_instant_damage",
+                 getNum(c, "after_instant_damage_amp0"),
+                 static_cast<double>(v->health()), 1e-4);
   }
 
   // 17b & 17c: Undead mobs (husk & shaded zombie)
@@ -950,21 +934,15 @@ void runInstantEffectsNormalVsUndead(DiffRunner &r,
                       static_cast<float>(getNum(c, "initial_health")), true);
     m->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 0});
     world.tick();
-    r.checkOrKnownDiffNear(
-        std::string("instant_") + key + ".after_instant_health",
-        getNum(c, "after_instant_health_amp0"),
-        static_cast<double>(m->health()), 1e-4,
-        "Zombie/Husk do not override isInvertedHealAndHarm() and "
-        "addEffect/tickEffects lack undead damage branch for InstantHealth");
+    r.expectNear(std::string("instant_") + key + ".after_instant_health",
+                 getNum(c, "after_instant_health_amp0"),
+                 static_cast<double>(m->health()), 1e-4);
 
     m->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0});
     world.tick();
-    r.checkOrKnownDiffNear(
-        std::string("instant_") + key + ".after_instant_damage",
-        getNum(c, "after_instant_damage_amp0"),
-        static_cast<double>(m->health()), 1e-4,
-        "LivingEntity::addEffect drops InstantDamage (duration <= 1) and "
-        "Zombie/Husk do not override isInvertedHealAndHarm()");
+    r.expectNear(std::string("instant_") + key + ".after_instant_damage",
+                 getNum(c, "after_instant_damage_amp0"),
+                 static_cast<double>(m->health()), 1e-4);
   }
 }
 
@@ -1029,14 +1007,10 @@ void runRidingMountDismount(DiffRunner &r, const picojson::object &sc) {
     }
 
     if (cur > 0) {
-      r.checkOrKnownDiffVec3(
-          pfx + ".vehicle_pos", getVec3(s, "vehicle_pos"), cart->position, 1e-3,
-          "Vanilla 26.1 occupied minecart uses 0.75 speed cap & 0.997 drag "
-          "vs TuffMC Minecart::naturalSlowdown 0.96");
-      r.checkOrKnownDiffVec3(
-          pfx + ".vehicle_motion", getVec3(s, "vehicle_motion"),
-          cart->deltaMovement, 1e-3,
-          "Vanilla 26.1 occupied minecart drag is 0.997 vs TuffMC 0.96");
+      r.expectVec3Near(pfx + ".vehicle_pos", getVec3(s, "vehicle_pos"),
+                       cart->position, 1e-3);
+      r.expectVec3Near(pfx + ".vehicle_motion", getVec3(s, "vehicle_motion"),
+                       cart->deltaMovement, 1e-3);
     }
   }
 

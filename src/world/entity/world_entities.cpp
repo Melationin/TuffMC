@@ -2,8 +2,10 @@
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <random>
 
@@ -34,6 +36,12 @@ World::findEntitySectionBucket(std::uint64_t key) const {
 }
 const EntitySectionStorage &World::entitySectionStorage() const noexcept {
   return entityManager_->storage();
+}
+EntitySectionManager &World::entitySectionManager() noexcept {
+  return *entityManager_;
+}
+const EntitySectionManager &World::entitySectionManager() const noexcept {
+  return *entityManager_;
 }
 bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {
@@ -402,16 +410,59 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                               const Entity *selfRoot, double sx, double sz,
                               double &selfAccX, double &selfAccZ,
                               bool &anySelfPush) {
-  int crammingCount = 0;
   auto &storage = entityManager_->storage();
   if (storage.empty() || storage.totalPushables() == 0u)
     return 0;
+
+  // Matches EntitySelector.pushableBy (EntitySelector.java:27-52):
+  // evaluate scoreboard team collision rules BEFORE counting candidates for
+  // maxEntityCramming or applying push impulses.
+  const bool hasTeams =
+      scoreboard_ != nullptr && !scoreboard_->listPlayerTeams().empty();
+  const PlayerTeam *ownTeam = nullptr;
+  TeamCollisionRule ownRule = TeamCollisionRule::Always;
+  if (hasTeams) {
+    ownTeam = scoreboard_->getPlayersTeam(entityScoreboardName(self));
+    if (ownTeam != nullptr)
+      ownRule = ownTeam->collisionRule;
+    if (ownRule == TeamCollisionRule::Never)
+      return 0;
+  }
+  auto isTeamPushAllowed = [&](const Entity &other) -> bool {
+    if (!hasTeams)
+      return true;
+    const PlayerTeam *theirTeam =
+        scoreboard_->getPlayersTeam(entityScoreboardName(other));
+    const TeamCollisionRule theirRule =
+        theirTeam != nullptr ? theirTeam->collisionRule
+                             : TeamCollisionRule::Always;
+    if (theirRule == TeamCollisionRule::Never)
+      return false;
+    const bool sameTeam =
+        ownTeam != nullptr && theirTeam != nullptr && ownTeam == theirTeam;
+    if ((ownRule == TeamCollisionRule::PushOwnTeam ||
+         theirRule == TeamCollisionRule::PushOwnTeam) &&
+        sameTeam) {
+      return false;
+    }
+    return (ownRule != TeamCollisionRule::PushOtherTeams &&
+            theirRule != TeamCollisionRule::PushOtherTeams) ||
+           sameTeam;
+  };
+
+  // Phase 1: collect pushable entities (Level.getPushableEntities /
+  // LivingEntity.java:3153) and count non-passenger entities for cramming.
+  constexpr std::size_t kStackCandidates = 32;
+  std::array<Entity *, kStackCandidates> stackCandidates{};
+  std::size_t stackCount = 0;
+  std::vector<Entity *> overflowCandidates;
+  int crammingCount = 0;
+
   auto scanBucket = [&](EntitySectionBucket &bucket) {
     if (bucket.active.empty() || bucket.pushable.empty())
       return;
     const std::size_t words = bucket.wordCount();
     const Aabb *boxes = bucket.boxes.data();
-    const EntitySectionBucket::PosXZ *posXZ = bucket.posXZ.data();
     Entity *const *entities = bucket.entities.data();
     const bool isSelfBucket = (&bucket == self.sectionBucket_);
     const std::size_t selfIdx = self.entitySectionIndex;
@@ -426,91 +477,27 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
           bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
       if (w == selfWord)
         activePush &= selfMask;
-      if (activePush == 0ull)
-        continue;
-      std::uint64_t fastWord = activePush & bucket.simplePushTarget.wordAt(w);
-      std::uint64_t slowWord = activePush & ~fastWord;
-      if (applyPush) {
-        while (fastWord != 0ull) {
-          const unsigned bit = static_cast<unsigned>(std::countr_zero(fastWord));
-          fastWord &= (fastWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
-            continue;
+      while (activePush != 0ull) {
+        const unsigned bit =
+            static_cast<unsigned>(std::countr_zero(activePush));
+        activePush &= (activePush - 1ull);
+        const std::size_t idx = (w << 6u) | bit;
+        if (!aabbIntersectsInline(boxes[idx], box))
+          continue;
+        Entity *other = entities[idx];
+        if (!other || other == &self || other->isRemoved())
+          continue;
+        // Player spectators may be toggled directly without syncSectionPushable.
+        if (other->isPlayer() && (other->isSpectator() || !other->isPushable()))
+          continue;
+        if (!isTeamPushAllowed(*other))
+          continue;
+        if (stackCount < kStackCandidates)
+          stackCandidates[stackCount++] = other;
+        else
+          overflowCandidates.push_back(other);
+        if (!other->isPassenger())
           ++crammingCount;
-          double dx = 0.0;
-          double dz = 0.0;
-          if (!computePushImpulse(posXZ[idx].x, posXZ[idx].z, sx, sz, dx, dz))
-            continue;
-          if (selfCanReceivePush) {
-            selfAccX -= dx;
-            selfAccZ -= dz;
-            anySelfPush = true;
-          }
-          Entity *other = entities[idx];
-          other->deltaMovement.x += dx;
-          other->deltaMovement.z += dz;
-          ++other->motionRevision;
-        }
-        while (slowWord != 0ull) {
-          const unsigned bit = static_cast<unsigned>(std::countr_zero(slowWord));
-          slowWord &= (slowWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
-            continue;
-          Entity *other = entities[idx];
-          if (!other || other == &self)
-            continue;
-          // Player spectators may be toggled directly without syncSectionPushable.
-          // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
-          if (other->isPlayer() && !other->isPushable())
-            continue;
-          const bool otherPassenger = other->isPassenger();
-          if (!otherPassenger)
-            ++crammingCount;
-          if (other->noPhysics)
-            continue;
-          if ((selfPassenger || otherPassenger) &&
-              selfRoot == &other->getRootVehicle())
-            continue;
-          double dx = 0.0;
-          double dz = 0.0;
-          if (!computePushImpulse(other->position.x, other->position.z, sx, sz,
-                                  dx, dz))
-            continue;
-          if (selfCanReceivePush) {
-            selfAccX -= dx;
-            selfAccZ -= dz;
-            anySelfPush = true;
-          }
-          if (!other->isVehicle()) {
-            other->deltaMovement.x += dx;
-            other->deltaMovement.z += dz;
-            ++other->motionRevision;
-          }
-        }
-      } else {
-        while (fastWord != 0ull) {
-          const unsigned bit = static_cast<unsigned>(std::countr_zero(fastWord));
-          fastWord &= (fastWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (aabbIntersectsInline(boxes[idx], box))
-            ++crammingCount;
-        }
-        while (slowWord != 0ull) {
-          const unsigned bit = static_cast<unsigned>(std::countr_zero(slowWord));
-          slowWord &= (slowWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
-            continue;
-          Entity *other = entities[idx];
-          if (!other || other == &self)
-            continue;
-          if (other->isPlayer() && !other->isPushable())
-            continue;
-          if (!other->isPassenger())
-            ++crammingCount;
-        }
       }
     }
   };
@@ -523,10 +510,74 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
   if (self.sectionBucket_ != nullptr && xMin == xMax && yMin == yMax &&
       zMin == zMax && self.entitySection == sectionPosKey(xMin, yMin, zMin)) {
     scanBucket(*self.sectionBucket_);
-    return crammingCount;
+  } else {
+    storage.forEachAccessibleNonEmptySectionMut(box, scanBucket);
   }
-  storage.forEachAccessibleNonEmptySectionMut(box, scanBucket);
-  return crammingCount;
+
+  const std::size_t totalCandidates = stackCount + overflowCandidates.size();
+  if (totalCandidates == 0u)
+    return 0;
+
+  // Phase 2: apply cramming damage BEFORE pushing targets
+  // (LivingEntity.java:3155-3170).
+  double curSx = sx;
+  double curSz = sz;
+  bool curSelfCanReceivePush = selfCanReceivePush;
+  bool curSelfPassenger = selfPassenger;
+  const Entity *curSelfRoot = selfRoot;
+  const int maxCramming = rules.maxEntityCramming;
+  if (maxCramming > 0 &&
+      static_cast<int>(totalCandidates) > maxCramming - 1 &&
+      self.getRandom().nextInt(4) == 0) {
+    if (crammingCount > maxCramming - 1) {
+      self.hurtServer(*this, DamageSource::fromKind(DamageKind::Cramming),
+                      6.0f);
+      curSx = self.position.x;
+      curSz = self.position.z;
+      curSelfCanReceivePush = applyPush && !self.isVehicle() &&
+                              self.isPushable() && !self.isRemoved() &&
+                              !self.noPhysics;
+      curSelfPassenger = applyPush && self.isPassenger();
+      curSelfRoot = curSelfPassenger ? &self.getRootVehicle() : &self;
+    }
+  }
+
+  // Phase 3: apply push impulses to collected targets (LivingEntity.java:3172-3174).
+  if (applyPush && !self.noPhysics) {
+    auto applyImpulse = [&](Entity *other) {
+      if (!other || other->isRemoved() || other->noPhysics)
+        return;
+      const bool otherPassenger = other->isPassenger();
+      if ((curSelfPassenger || otherPassenger) &&
+          curSelfRoot == &other->getRootVehicle()) {
+        return;
+      }
+      double dx = 0.0;
+      double dz = 0.0;
+      if (!computePushImpulse(other->position.x, other->position.z, curSx,
+                              curSz, dx, dz)) {
+        return;
+      }
+      if (curSelfCanReceivePush) {
+        selfAccX -= dx;
+        selfAccZ -= dz;
+        anySelfPush = true;
+      }
+      if (!other->isVehicle() && other->isPushable()) {
+        other->deltaMovement.x += dx;
+        other->deltaMovement.z += dz;
+        ++other->motionRevision;
+      }
+    };
+    for (std::size_t i = 0; i < stackCount; ++i)
+      applyImpulse(stackCandidates[i]);
+    for (Entity *other : overflowCandidates)
+      applyImpulse(other);
+  }
+
+  // Cramming damage has already been evaluated before impulse application;
+  // return 0 so LivingEntity::pushEntities does not apply cramming twice.
+  return 0;
 }
 std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX, int minZ,
                                                      int maxZ) const {
@@ -785,16 +836,24 @@ void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
     passenger.stopRiding();
     return;
   }
-  const int chunkX = static_cast<int>(std::floor(passenger.position.x / 16));
-  const int chunkZ = static_cast<int>(std::floor(passenger.position.z / 16));
-  if (!world.isChunkLoaded(chunkX, chunkZ))
-    return;
-  if (world.observers().entityTickPositionReady &&
-      !world.observers().entityTickPositionReady(
-          {static_cast<int>(std::floor(passenger.position.x)),
-           static_cast<int>(std::floor(passenger.position.y)),
-           static_cast<int>(std::floor(passenger.position.z))}))
-    return;
+  // Matches ServerLevel.tickPassenger (ServerLevel.java:826-841):
+  // riding players are exempt from entityTickList and chunk/position-readiness
+  // gating; non-player passengers must be in the active tick list and ready.
+  if (!passenger.isPlayer()) {
+    if (!world.entitySectionManager().tickList().contains(passenger.id))
+      return;
+    const int chunkX = blockToSection(passenger.position.x);
+    const int chunkZ = blockToSection(passenger.position.z);
+    if (!world.isChunkLoaded(chunkX, chunkZ))
+      return;
+    if (world.observers().entityTickPositionReady &&
+        !world.observers().entityTickPositionReady(
+            {static_cast<int>(std::floor(passenger.position.x)),
+             static_cast<int>(std::floor(passenger.position.y)),
+             static_cast<int>(std::floor(passenger.position.z))})) {
+      return;
+    }
+  }
   const Vec3 previousPosition = passenger.position;
   passenger.setOldPosAndRot();
   ++passenger.tickCount;
@@ -829,27 +888,47 @@ void World::tickEntities() {
         entity.countPlayerPassengers() <= 0) {
       return;
     }
+    const int chunkX = blockToSection(entity.position.x);
+    const int chunkZ = blockToSection(entity.position.z);
+    const Pos blockPos{static_cast<int>(std::floor(entity.position.x)),
+                       static_cast<int>(std::floor(entity.position.y)),
+                       static_cast<int>(std::floor(entity.position.z))};
+    // Managed ticketed-chunk visibility gating (PersistentEntitySectionManager.java:75-102,
+    // 150-168; ServerLevel.java:2004-2010): when explicit section visibility is
+    // not installed and WorldChunkManager drives ticking via
+    // entityTickPositionReady, tracked non-player entities in non-entity-ticking
+    // chunks are not ticking-eligible and must not run checkDespawn().
+    if (!entity.isPlayer() &&
+        !entityManager_->hasExplicitChunkVisibility(chunkX, chunkZ) &&
+        observers().entityTickPositionReady &&
+        !observers().entityTickPositionReady(blockPos)) {
+      return;
+    }
     // 源码对照 `ServerLevel.java:420-421`：`entityTickList.forEach` 在
-    // `tickNonPassenger` 之前先对每个实体（含乘客）执行 `checkDespawn`。
-    // 这里的阶段顺序不变：方块刻/流体刻已经在更早的阶段完成，实体刻仍是本阶段的唯一条目。
+    // position-readiness 与 `tickNonPassenger` 之前先对活跃刻列表中的实体执行 `checkDespawn`。
     entity.checkDespawn(*this);
     if (entity.isRemoved())
       return;
-    if (entity.isPassenger())
-      return;
-    // Entity-ticking visibility belongs to the X/Z chunk, including sections
-    // above/below build height. isLoaded(BlockPos) also bounds Y and would
-    // freeze falling entities before they can reach Entity.onBelowWorld.
-    const int chunkX = blockToSection(entity.position.x);
-    const int chunkZ = blockToSection(entity.position.z);
-    if (!isChunkLoaded(chunkX, chunkZ))
-      return;
-    if (observers().entityTickPositionReady &&
-        !observers().entityTickPositionReady(
-            {static_cast<int>(std::floor(entity.position.x)),
-             static_cast<int>(std::floor(entity.position.y)),
-             static_cast<int>(std::floor(entity.position.z))}))
-      return;
+    // ServerLevel.java:423: ServerPlayer is exempt from chunk-loaded and
+    // inEntityTickingRange / position-readiness gating.
+    if (!entity.isPlayer()) {
+      // Entity-ticking visibility belongs to the X/Z chunk, including sections
+      // above/below build height. isLoaded(BlockPos) also bounds Y and would
+      // freeze falling entities before they can reach Entity.onBelowWorld.
+      if (!isChunkLoaded(chunkX, chunkZ))
+        return;
+      if (observers().entityTickPositionReady &&
+          !observers().entityTickPositionReady(blockPos)) {
+        return;
+      }
+    }
+    // ServerLevel.java:424-431: skip root tick when riding a live vehicle that
+    // still tracks this passenger; clear stale vehicle references otherwise.
+    if (const auto vehicle = entity.getVehicle()) {
+      if (!vehicle->isRemoved() && vehicle->hasPassenger(entity))
+        return;
+      entity.stopRiding();
+    }
     const Vec3 previousPosition = entity.position;
     entity.setOldPosAndRot();
     ++entity.tickCount;
@@ -1329,12 +1408,23 @@ bool World::isStepUpFullyBlocked(const Aabb &groundedBox, float maxStep,
     return true;
   };
 
-  if ((movementStep.x == 0.0 && movementStep.z == 0.0) ||
-      std::abs(movementStep.x) > 1.0 || std::abs(movementStep.z) > 1.0)
+  // Never falsely reject step-up when horizontal motion clipped to zero (e.g.
+  // entity already flush against a slab) or exceeds one block per step.
+  const bool hasStepX = std::abs(movementStep.x) > EPS;
+  const bool hasStepZ = std::abs(movementStep.z) > EPS;
+  if ((!hasStepX && !hasStepZ) || std::abs(movementStep.x) > 1.0 ||
+      std::abs(movementStep.z) > 1.0) {
     return false;
-  const int zMin = floorToInt(groundedBox.minZ + EPS);
-  const int zMax = floorToInt(groundedBox.maxZ - EPS);
-  if (movementStep.x != 0.0) {
+  }
+
+  bool checkedAnyAxis = false;
+  if (hasStepX) {
+    const double shiftedMinZ =
+        std::min(groundedBox.minZ, groundedBox.minZ + movementStep.z);
+    const double shiftedMaxZ =
+        std::max(groundedBox.maxZ, groundedBox.maxZ + movementStep.z);
+    const int zMin = floorToInt(shiftedMinZ + EPS);
+    const int zMax = floorToInt(shiftedMaxZ - EPS);
     const int checkX =
         movementStep.x > 0.0
             ? floorToInt(groundedBox.maxX + movementStep.x + EPS)
@@ -1343,17 +1433,16 @@ bool World::isStepUpFullyBlocked(const Aabb &groundedBox, float maxStep,
       if (!isFullWallColumn(checkX, bz))
         return false;
     }
-  } else {
-    // Only skip if both sides were collided OR movement.x was 0, handled by Z check.
+    checkedAnyAxis = true;
   }
 
-  const double shiftedMinX =
-      std::min(groundedBox.minX, groundedBox.minX + movementStep.x);
-  const double shiftedMaxX =
-      std::max(groundedBox.maxX, groundedBox.maxX + movementStep.x);
-  const int xMin = floorToInt(shiftedMinX + EPS);
-  const int xMax = floorToInt(shiftedMaxX - EPS);
-  if (movementStep.z != 0.0) {
+  if (hasStepZ) {
+    const double shiftedMinX =
+        std::min(groundedBox.minX, groundedBox.minX + movementStep.x);
+    const double shiftedMaxX =
+        std::max(groundedBox.maxX, groundedBox.maxX + movementStep.x);
+    const int xMin = floorToInt(shiftedMinX + EPS);
+    const int xMax = floorToInt(shiftedMaxX - EPS);
     const int checkZ =
         movementStep.z > 0.0
             ? floorToInt(groundedBox.maxZ + movementStep.z + EPS)
@@ -1362,8 +1451,9 @@ bool World::isStepUpFullyBlocked(const Aabb &groundedBox, float maxStep,
       if (!isFullWallColumn(bx, checkZ))
         return false;
     }
+    checkedAnyAxis = true;
   }
-  return true;
+  return checkedAnyAxis;
 }
 std::vector<VoxelShape> World::blockCollisions(const Aabb &box) {
   std::vector<VoxelShape> result;
@@ -1545,6 +1635,44 @@ void World::collectEntityCollisions(const Entity *source, const Aabb &box,
         }
       });
 }
+void World::collectWorldBorderCollisions(const Entity *source, const Aabb &box,
+                                         std::vector<ShapeBox> &out) const {
+  // Matches Entity.collectColliders (Entity.java:1169-1173) and
+  // WorldBorder.isInsideCloseToBorder / getCollisionShape (WorldBorder.java:115-118,
+  // 447-460, 562-573).
+  if (source == nullptr || !worldBorder_)
+    return;
+  const WorldBorder &border = *worldBorder_;
+  const double bbMax = std::max(
+      std::max(std::abs(box.getXsize()), std::abs(box.getZsize())), 1.0);
+  if (!(border.getDistanceToBorder(source->position.x, source->position.z) <
+            bbMax * 2.0 &&
+        border.isWithinBounds(source->position.x, source->position.z, bbMax))) {
+    return;
+  }
+  const double innerMinX = std::floor(border.minX());
+  const double innerMaxX = std::ceil(border.maxX());
+  const double innerMinZ = std::floor(border.minZ());
+  const double innerMaxZ = std::ceil(border.maxZ());
+  const double outerMinX = std::min(innerMinX, box.minX) - 1.0e6;
+  const double outerMaxX = std::max(innerMaxX, box.maxX) + 1.0e6;
+  const double outerMinY =
+      std::min(static_cast<double>(minY_), box.minY) - 1.0e6;
+  const double outerMaxY =
+      std::max(static_cast<double>(maxY_), box.maxY) + 1.0e6;
+  const double outerMinZ = std::min(innerMinZ, box.minZ) - 1.0e6;
+  const double outerMaxZ = std::max(innerMaxZ, box.maxZ) + 1.0e6;
+  // Complement of [innerMinX, innerMaxX] x (-inf, +inf) x [innerMinZ, innerMaxZ]
+  // represented as 4 non-overlapping axis-aligned wall slabs (West, East, North, South).
+  out.push_back(
+      {outerMinX, outerMinY, outerMinZ, innerMinX, outerMaxY, outerMaxZ});
+  out.push_back(
+      {innerMaxX, outerMinY, outerMinZ, outerMaxX, outerMaxY, outerMaxZ});
+  out.push_back(
+      {innerMinX, outerMinY, outerMinZ, innerMaxX, outerMaxY, innerMinZ});
+  out.push_back(
+      {innerMinX, outerMinY, innerMaxZ, innerMaxX, outerMaxY, outerMaxZ});
+}
 bool World::hasEntityCollision(const Entity *source, const Aabb &box) const {
   if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
       box.getZsize() < 1.0e-7)
@@ -1602,7 +1730,26 @@ bool World::hasEntityCollision(const Entity *source, const Aabb &box) const {
 bool World::noCollision(const Entity *source, const Aabb &box) {
   if (!noCollision(box))
     return false;
-  return !hasEntityCollision(source, box);
+  if (hasEntityCollision(source, box))
+    return false;
+  if (source != nullptr && worldBorder_) {
+    const WorldBorder &border = *worldBorder_;
+    const double bbMax = std::max(
+        std::max(std::abs(box.getXsize()), std::abs(box.getZsize())), 1.0);
+    if (border.getDistanceToBorder(source->position.x, source->position.z) <
+            bbMax * 2.0 &&
+        border.isWithinBounds(source->position.x, source->position.z, bbMax)) {
+      const double innerMinX = std::floor(border.minX());
+      const double innerMaxX = std::ceil(border.maxX());
+      const double innerMinZ = std::floor(border.minZ());
+      const double innerMaxZ = std::ceil(border.maxZ());
+      if (box.minX < innerMinX - EPS || box.maxX > innerMaxX + EPS ||
+          box.minZ < innerMinZ - EPS || box.maxZ > innerMaxZ + EPS) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 std::optional<Pos> World::findSupportingBlock(const Entity &source,
                                               const Aabb &box) {
@@ -1670,11 +1817,14 @@ std::optional<Pos> World::findSupportingBlock(const Entity &source,
         const double dy = (y + 0.5) - source.position.y;
         const double dz = (z + 0.5) - source.position.z;
         const double dist = dx * dx + dy * dy + dz * dz;
+        // Matches CollisionGetter.findSupportingBlock (CollisionGetter.java:148)
+        // and Vec3i.compareTo (Vec3i.java:55-61): on equal distance, select the
+        // greater position in (y, z, x) order.
         if (dist < mainDist ||
             (dist == mainDist &&
              (!mainSupport.has_value() ||
-              std::tie(pos.x, pos.y, pos.z) <
-                  std::tie(mainSupport->x, mainSupport->y, mainSupport->z)))) {
+              std::tie(mainSupport->y, mainSupport->z, mainSupport->x) <
+                  std::tie(pos.y, pos.z, pos.x)))) {
           mainDist = dist;
           mainSupport = pos;
         }
@@ -1822,6 +1972,112 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
 }
 
 bool World::clip(Vec3 from, Vec3 to) { return clipBlock(from, to, false).hit; }
+
+BlockHitResult World::clipFallDamageResetting(Vec3 from, Vec3 to,
+                                              const Entity *entity) const {
+  // Matches Entity.move (Entity.java:756-763), ClipContext.Block.FALLDAMAGE_RESETTING
+  // & ClipContext.Fluid.WATER (ClipContext.java:60-101), and BlockGetter.clip
+  // (BlockGetter.java:65-82, 115-170).
+  if (from.x == to.x && from.y == to.y && from.z == to.z)
+    return {};
+  const double rawX = to.x - from.x;
+  const double rawY = to.y - from.y;
+  const double rawZ = to.z - from.z;
+  const double fromX = from.x - rawX * 1.0e-7;
+  const double fromY = from.y - rawY * 1.0e-7;
+  const double fromZ = from.z - rawZ * 1.0e-7;
+  const double toX = to.x + rawX * 1.0e-7;
+  const double toY = to.y + rawY * 1.0e-7;
+  const double toZ = to.z + rawZ * 1.0e-7;
+
+  const auto hits = [&](int x, int y, int z) -> std::optional<BlockHitResult> {
+    const Pos p{x, y, z};
+    const BlockState state = getBlock(p);
+    std::optional<BoxHitInfo> blockHit;
+    bool isResettingBlock = hasTag(state, BlockTag::FallDamageResetting);
+    if (!isResettingBlock && entity != nullptr && entity->isPlayer()) {
+      if (state.is(Blocks::END_GATEWAY) || state.is(Blocks::END_PORTAL) ||
+          (state.is(Blocks::NETHER_PORTAL) &&
+           rules.playersNetherPortalDefaultDelay == 0)) {
+        isResettingBlock = true;
+      }
+    }
+    if (isResettingBlock) {
+      blockHit = clipSegmentBox(from, to, static_cast<double>(x),
+                                static_cast<double>(y), static_cast<double>(z),
+                                x + 1.0, y + 1.0, z + 1.0);
+    }
+
+    std::optional<BoxHitInfo> fluidHit;
+    const FluidState fs = resolveEntityFluidState(state);
+    if (isWaterFluidState(fs)) {
+      const double h = static_cast<double>(
+          tuff::fluidHeight(const_cast<World &>(*this), p, fs));
+      if (h > 0.0) {
+        fluidHit = clipSegmentBox(from, to, static_cast<double>(x),
+                                  static_cast<double>(y),
+                                  static_cast<double>(z), x + 1.0, y + h,
+                                  z + 1.0);
+      }
+    }
+
+    if (!blockHit.has_value() && !fluidHit.has_value())
+      return std::nullopt;
+    const BoxHitInfo &chosen =
+        (blockHit.has_value() &&
+         (!fluidHit.has_value() || blockHit->t <= fluidHit->t))
+            ? *blockHit
+            : *fluidHit;
+    return BlockHitResult{true, p, chosen.face, chosen.location,
+                          chosen.t == 0.0};
+  };
+
+  int cellX = floorToInt(fromX);
+  int cellY = floorToInt(fromY);
+  int cellZ = floorToInt(fromZ);
+  if (auto r = hits(cellX, cellY, cellZ))
+    return *r;
+
+  const double dx = toX - fromX;
+  const double dy = toY - fromY;
+  const double dz = toZ - fromZ;
+  const int stepX = dx == 0.0 ? 0 : (dx > 0.0 ? 1 : -1);
+  const int stepY = dy == 0.0 ? 0 : (dy > 0.0 ? 1 : -1);
+  const int stepZ = dz == 0.0 ? 0 : (dz > 0.0 ? 1 : -1);
+  const double deltaX =
+      stepX == 0 ? std::numeric_limits<double>::max() : stepX / dx;
+  const double deltaY =
+      stepY == 0 ? std::numeric_limits<double>::max() : stepY / dy;
+  const double deltaZ =
+      stepZ == 0 ? std::numeric_limits<double>::max() : stepZ / dz;
+  const double fracX = fromX - std::floor(fromX);
+  const double fracY = fromY - std::floor(fromY);
+  const double fracZ = fromZ - std::floor(fromZ);
+  double nextX = deltaX * (stepX > 0 ? 1.0 - fracX : fracX);
+  double nextY = deltaY * (stepY > 0 ? 1.0 - fracY : fracY);
+  double nextZ = deltaZ * (stepZ > 0 ? 1.0 - fracZ : fracZ);
+
+  while (nextX <= 1.0 || nextY <= 1.0 || nextZ <= 1.0) {
+    if (nextX < nextY) {
+      if (nextX < nextZ) {
+        cellX += stepX;
+        nextX += deltaX;
+      } else {
+        cellZ += stepZ;
+        nextZ += deltaZ;
+      }
+    } else if (nextY < nextZ) {
+      cellY += stepY;
+      nextY += deltaY;
+    } else {
+      cellZ += stepZ;
+      nextZ += deltaZ;
+    }
+    if (auto r = hits(cellX, cellY, cellZ))
+      return *r;
+  }
+  return {};
+}
 
 std::optional<EntityHitResult> World::clipEntity(
     const Entity *source, Vec3 from, Vec3 to, const Aabb &searchBox,

@@ -180,16 +180,14 @@ void testPowderSnowPlacementVsWalking() {
   assert(collisionShape(world, pos, world.getBlock(pos), sinking).empty());
 
   // 3) 穿皮革靴、站在上方、未下蹲 -> 走 `super.getCollisionShape` 分支。
-  //    注意 26.1 的 `powder_snow` 在 `Blocks.java` 里是 `noCollision()`，
-  //    因此「默认碰撞形状」本身就是空形状——该分支的可观测差异是
-  //    「走 `canEntityWalkOnPowderSnow` 判定」而不是「形状非空」。
-  //    这里断言它与静态形状完全一致（即确实是 `super` 的结果）。
+  //    26.1 `Blocks.java:5855-5864` 中 `powder_snow` 具有 `hasCollision = true`，
+  //    `super.getCollisionShape` 返回 `state.getShape()` = `Shapes.block()`（满方块）。
   player.setItemSlot(EquipmentSlot::Feet,
                      itemStack("minecraft:leather_boots", 1));
   const CollisionContext walking = CollisionContext::of(&player);
   assert(walking.entity() != nullptr);
   assert(collisionShape(world, pos, world.getBlock(pos), walking) ==
-         collisionShape(world.getBlock(pos)));
+         collisionShape(Blocks::STONE.defaultState()));
 
   // 4) 同样穿靴但下蹲 -> 不进 `super` 分支，返回空形状。
   player.setDescending(true);

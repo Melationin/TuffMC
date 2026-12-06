@@ -121,6 +121,7 @@ public:
   }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
+  bool isPushedByFluid() const override { return !flying; }
   bool canBeSeenAsEnemy() const override {
     return !creative && LivingEntity::canBeSeenAsEnemy();
   }
@@ -209,8 +210,10 @@ public:
   bool canPlayerFitWithinBlocksAndEntitiesWhen(World &world, Pose pose) const;
   bool canGlideWithChest() const;
   bool tryToStartFallFlying(World &world);
-  void stopFallFlying(World &world);
+  void stopFallFlying(World &world) override;
   void resetForRespawn(Vec3 spawnPos, float newYaw, float newPitch);
+  void causeFoodExhaustion(float amount);
+  void checkMovementStatistics(World &world, double dx, double dy, double dz);
 
   int getXpNeededForNextLevel() const noexcept;
   void giveExperiencePoints(int points);
@@ -290,6 +293,8 @@ public:
 
 protected:
   void tickDeath(World &world) override;
+  void actuallyHurt(World &world, const DamageSource &source,
+                    float damage) override;
 
 private:
   void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
@@ -297,6 +302,7 @@ private:
   std::optional<Pos> raidOmenPosition_;
   Vec3 lastClientMovement_{};
   bool clientMovedThisTick_ = false;
+  ItemStack lastItemInMainHand_;
 };
 
 /// 按 `world.rules.playersSleepingPercentage` 判断当前维度中已有足够数量的存活非旁观者玩家入睡且达到 `ServerPlayer::kSleepDurationTicks`（至少 1 名）。

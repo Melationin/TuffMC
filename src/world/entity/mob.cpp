@@ -821,9 +821,11 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
     }
   }
   if (const nbt::Tag *name = field(compound, "CustomName")) {
-    if (!name->isString()) {
+    // Matches Entity.java:2091-2092 + ComponentSerialization.java:93-110:
+    // 26.1 text components serialize as TAG_String, TAG_Compound, or TAG_List.
+    if (!name->isString() && !name->isCompound() && !name->isList()) {
       unsupported = false;
-      error = "mob CustomName must be TAG_String";
+      error = "mob CustomName must be TAG_String, TAG_Compound, or TAG_List";
       return false;
     }
   }

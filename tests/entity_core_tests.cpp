@@ -1,4 +1,5 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -7,8 +8,10 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -2209,6 +2212,421 @@ void testBoatBuoyancyFrictionBubbleColumnPaddlesAndBoarding() {
   }
 }
 
+void testTrackAStepUpWorldBorderAndFallResetClip() {
+  // 1. A-P1-1: Flush-against-slab step-up & World::isStepUpFullyBlocked.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({5, 64, 4},
+                   defaultState("stone_slab").with("type", "bottom"), 0);
+    // Entity (width 0.6) already flush against x = 5.0 (center x = 4.7).
+    auto probe = std::make_shared<StepProbeEntity>();
+    probe->setPos(4.7, 64.0, 4.5);
+    probe->onGround = true;
+    world.addEntity(probe);
+
+    const Aabb flushBox = probe->boundingBox();
+    assert(!world.isStepUpFullyBlocked(flushBox, 0.6f, Vec3{0.0, 0.0, 0.0}));
+    // Diagonal step where X is blocked by a slab at (5,64,5) after shifting Z.
+    world.setBlock({5, 64, 4}, defaultState("stone"), 0);
+    world.setBlock({5, 65, 4}, defaultState("stone"), 0);
+    world.setBlock({5, 66, 4}, defaultState("stone"), 0);
+    world.setBlock({5, 64, 5},
+                   defaultState("stone_slab").with("type", "bottom"), 0);
+    assert(!world.isStepUpFullyBlocked(
+        Aabb{4.2, 64.0, 4.3, 4.8, 65.8, 4.9}, 0.6f, Vec3{0.2, 0.0, 0.3}));
+
+    // Restore bottom slab at (5, 64, 4) and verify Entity::move steps up cleanly
+    // when starting completely flush at maxX == 5.0.
+    world.setBlock({5, 64, 4},
+                   defaultState("stone_slab").with("type", "bottom"), 0);
+    world.setBlock({5, 65, 4}, airState(), 0);
+    world.setBlock({5, 66, 4}, airState(), 0);
+    probe->setPos(4.7, 64.0, 4.5);
+    probe->onGround = true;
+    probe->move(world, MoverType::Self, {0.3, 0.0, 0.0});
+    assert(std::abs(probe->position.y - 64.5) < 1e-5);
+    assert(probe->position.x > 4.95);
+  }
+
+  // 2. A-P1-2: World::collectWorldBorderCollisions & noCollision border gate.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.worldBorder().setCenter(8.0, 8.0);
+    world.worldBorder().setSize(10.0); // [3.0, 13.0] x [3.0, 13.0]
+
+    auto insideNear = std::make_shared<StepProbeEntity>();
+    insideNear->setPos(12.5, 64.0, 8.0);
+    world.addEntity(insideNear);
+
+    std::vector<ShapeBox> borderBoxes;
+    const Aabb crossingBox = insideNear->boundingBox().expandTowards({1.0, 0.0, 0.0});
+    world.collectWorldBorderCollisions(insideNear.get(), crossingBox, borderBoxes);
+    assert(borderBoxes.size() == 4u);
+    assert(!world.noCollision(insideNear.get(), crossingBox));
+    assert(world.noCollision(insideNear.get(), insideNear->boundingBox()));
+
+    // Entity well inside border (distance >= bbMax * 2.0) emits no walls.
+    auto insideFar = std::make_shared<StepProbeEntity>();
+    insideFar->setPos(8.0, 64.0, 8.0);
+    world.addEntity(insideFar);
+    borderBoxes.clear();
+    world.collectWorldBorderCollisions(insideFar.get(), insideFar->boundingBox(),
+                                       borderBoxes);
+    assert(borderBoxes.empty());
+
+    // Entity far outside border emits no walls (can re-enter).
+    auto outsideFar = std::make_shared<StepProbeEntity>();
+    outsideFar->setPos(25.0, 64.0, 8.0);
+    world.addEntity(outsideFar);
+    borderBoxes.clear();
+    world.collectWorldBorderCollisions(outsideFar.get(),
+                                       outsideFar->boundingBox(), borderBoxes);
+    assert(borderBoxes.empty());
+  }
+
+  // 3. A-P1-3: World::clipFallDamageResetting (FallDamageResetting tag, water,
+  //    player portal rule, and ignoring ordinary solid blocks).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({2, 65, 2}, defaultState("stone"), 0);
+    world.setBlock({4, 65, 2}, defaultState("cobweb"), 0);
+    world.setBlock({6, 65, 2}, defaultState("water"), 0);
+    world.setBlock({8, 65, 2}, defaultState("end_portal"), 0);
+    world.setBlock({10, 65, 2}, defaultState("nether_portal"), 0);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{2.5, 68.0, 2.5}, "P");
+    auto zombie = createMob(world, "minecraft:zombie");
+    assert(zombie != nullptr);
+    zombie->setPos(2.5, 68.0, 2.5);
+
+    // Ordinary solid stone must NOT hit clipFallDamageResetting.
+    assert(!world.clipFallDamageResetting({2.5, 67.0, 2.5}, {2.5, 64.0, 2.5},
+                                          player.get())
+                .hit);
+    // Cobweb (minecraft:fall_damage_resetting) hits for any entity.
+    const auto webHit = world.clipFallDamageResetting(
+        {4.5, 67.0, 2.5}, {4.5, 64.0, 2.5}, zombie.get());
+    assert(webHit.hit && webHit.pos == (Pos{4, 65, 2}));
+    // Water hits for any entity.
+    const auto waterHit = world.clipFallDamageResetting(
+        {6.5, 67.0, 2.5}, {6.5, 64.0, 2.5}, zombie.get());
+    assert(waterHit.hit && waterHit.pos == (Pos{6, 65, 2}));
+    // End portal resets fall damage for players only.
+    assert(world.clipFallDamageResetting({8.5, 67.0, 2.5}, {8.5, 64.0, 2.5},
+                                         player.get())
+               .hit);
+    assert(!world.clipFallDamageResetting({8.5, 67.0, 2.5}, {8.5, 64.0, 2.5},
+                                          zombie.get())
+                .hit);
+    // Nether portal resets fall damage for players ONLY when default delay == 0.
+    world.rules.playersNetherPortalDefaultDelay = 80;
+    assert(!world.clipFallDamageResetting({10.5, 67.0, 2.5}, {10.5, 64.0, 2.5},
+                                          player.get())
+                .hit);
+    world.rules.playersNetherPortalDefaultDelay = 0;
+    assert(world.clipFallDamageResetting({10.5, 67.0, 2.5}, {10.5, 64.0, 2.5},
+                                         player.get())
+               .hit);
+    assert(!world.clipFallDamageResetting({10.5, 67.0, 2.5}, {10.5, 64.0, 2.5},
+                                          zombie.get())
+                .hit);
+  }
+
+  // 4. A-P2-2: World::findSupportingBlock equal-distance tie-breaker uses
+  //    greater Vec3i::compareTo in (y, z, x) order.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto probe = std::make_shared<StepProbeEntity>();
+    // Centered exactly at (5.0, 64.0, 5.0): equidistant to (4,63,4), (5,63,4),
+    // (4,63,5), (5,63,5). Greater (y, z, x) is (5, 63, 5).
+    probe->setPos(5.0, 64.0, 5.0);
+    world.addEntity(probe);
+    const Aabb supportBox{4.7, 63.99, 4.7, 5.3, 64.01, 5.3};
+    const auto best4 = world.findSupportingBlock(*probe, supportBox);
+    assert(best4.has_value() && *best4 == (Pos{5, 63, 5}));
+
+    // Remove (5,63,5) and (4,63,4) so only (5,63,4) and (4,63,5) remain at
+    // equal distance: z takes precedence over x -> (4, 63, 5) wins!
+    world.setBlock({5, 63, 5}, airState(), 0);
+    world.setBlock({4, 63, 4}, airState(), 0);
+    const auto best2 = world.findSupportingBlock(*probe, supportBox);
+    assert(best2.has_value() && *best2 == (Pos{4, 63, 5}));
+  }
+}
+
+void testTrackACrammingTeamRulesAndSectionVisibility() {
+  // 1. A-P1-11: Team collision rules filter both pushing and cramming count,
+  //    and cramming damage occurs BEFORE push impulse application.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.rules.maxEntityCramming = 2;
+
+    PlayerTeam *teamNever = world.scoreboard().addPlayerTeam("never_team");
+    assert(teamNever != nullptr);
+    teamNever->collisionRule = TeamCollisionRule::Never;
+
+    PlayerTeam *teamPushOwn = world.scoreboard().addPlayerTeam("push_own_team");
+    assert(teamPushOwn != nullptr);
+    teamPushOwn->collisionRule = TeamCollisionRule::PushOwnTeam;
+
+    PlayerTeam *teamPushOther =
+        world.scoreboard().addPlayerTeam("push_other_team");
+    assert(teamPushOther != nullptr);
+    teamPushOther->collisionRule = TeamCollisionRule::PushOtherTeams;
+
+    auto mobA = std::make_shared<PushObserverLiving>();
+    auto mobB = std::make_shared<PushObserverLiving>();
+    auto mobC = std::make_shared<PushObserverLiving>();
+    mobA->setPos(4.5, 64.0, 4.5);
+    mobB->setPos(4.65, 64.0, 4.5);
+    mobC->setPos(4.65, 64.0, 4.5);
+    world.addEntity(mobA);
+    world.addEntity(mobB);
+    world.addEntity(mobC);
+
+    // CollisionRule::Never excludes from pushing AND cramming.
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*mobA),
+                                              "never_team"));
+    for (int i = 0; i < 32; ++i)
+      mobA->pushEntities(world);
+    assert(mobA->health() == mobA->maxHealth());
+    assert(mobA->deltaMovement.lengthSqr() == 0.0);
+    assert(mobB->deltaMovement.lengthSqr() == 0.0);
+
+    // Vanilla EntitySelector.pushableBy: PushOwnTeam excludes same-team, allows other-team.
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*mobA),
+                                              "push_own_team"));
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*mobB),
+                                              "push_own_team"));
+    assert(world.scoreboard().getPlayersTeam(entityScoreboardName(*mobC)) ==
+           nullptr);
+    mobA->deltaMovement = {};
+    mobB->deltaMovement = {};
+    mobC->deltaMovement = {};
+    mobA->pushEntities(world);
+    assert(mobB->deltaMovement.lengthSqr() == 0.0);
+    assert(mobC->deltaMovement.x > 0.0);
+
+    // Vanilla EntitySelector.pushableBy: PushOtherTeams excludes other-team, allows same-team.
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*mobA),
+                                              "push_other_team"));
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*mobB),
+                                              "push_other_team"));
+    mobA->deltaMovement = {};
+    mobB->deltaMovement = {};
+    mobC->deltaMovement = {};
+    mobA->pushEntities(world);
+    assert(mobB->deltaMovement.x > 0.0);
+    assert(mobC->deltaMovement.lengthSqr() == 0.0);
+
+    // Cramming damage runs BEFORE push: a 1-HP mob killed by cramming does NOT
+    // receive self push impulse after dying.
+    assert(world.scoreboard().removePlayerFromTeam(entityScoreboardName(*mobA)));
+    assert(world.scoreboard().removePlayerFromTeam(entityScoreboardName(*mobB)));
+    mobA->setHealth(1.0f);
+    mobA->deltaMovement = {};
+    mobB->deltaMovement = {};
+    mobC->deltaMovement = {};
+    bool killed = false;
+    for (int i = 0; i < 64 && !killed; ++i) {
+      mobA->deltaMovement = {};
+      mobA->pushEntities(world);
+      if (mobA->isDeadOrDying())
+        killed = true;
+    }
+    assert(killed);
+    assert(mobA->deltaMovement.lengthSqr() == 0.0);
+  }
+
+  // 2. A-P1-25: Chunk tick visibility, despawn gating, and root/riding player exemption.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    buildStoneFloor(world, 10, 0);
+    world.setDifficulty(Difficulty::Normal);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{8.5, 64.0, 8.5}, "P");
+    world.addEntity(player);
+    auto farZombie = createMob(world, "minecraft:zombie");
+    assert(farZombie != nullptr);
+    farZombie->setPos(168.5, 64.0, 8.5); // > 128 blocks from player
+    world.addEntity(farZombie);
+
+    // Explicit Tracked visibility removes non-player mob from tickList so
+    // checkDespawn does not run, while players stay in tickList.
+    world.entitySectionManager().updateChunkVisibility(
+        10, 0, EntitySectionVisibility::Tracked);
+    assert(!world.entitySectionManager().tickList().contains(farZombie->id));
+    world.tickEntities();
+    assert(!farZombie->isRemoved());
+
+    // Moving mob into a Ticking chunk re-adds it to tickList.
+    world.entitySectionManager().updateChunkVisibility(
+        0, 0, EntitySectionVisibility::Ticking);
+    farZombie->setPos(8.5, 64.0, 8.5);
+    assert(world.entitySectionManager().tickList().contains(farZombie->id));
+    farZombie->setPos(168.5, 64.0, 8.5);
+    assert(!world.entitySectionManager().tickList().contains(farZombie->id));
+
+    // Managed entityTickPositionReady=false also gates checkDespawn for mobs,
+    // while exempting root and riding ServerPlayers.
+    world.entitySectionManager().clearChunkVisibility(10, 0);
+    world.entitySectionManager().clearChunkVisibility(0, 0);
+    world.observers().entityTickPositionReady = [](Pos p) {
+      return (p.x >> 4) == 0 && (p.z >> 4) == 0;
+    };
+    world.tickEntities();
+    assert(!farZombie->isRemoved());
+
+    // Root player in non-ready chunk (10, 0) still ticks!
+    player->setPos(168.5, 64.0, 8.5);
+    const int rootTicksBefore = player->tickCount;
+    world.tickEntities();
+    assert(player->tickCount == rootTicksBefore + 1);
+
+    // Riding player whose mount is in ready chunk (0, 0) but player position
+    // is in non-ready chunk (10, 0) still ticks via tickPassengerEntity!
+    auto boat = std::make_shared<Boat>(world, Vec3{8.5, 64.0, 8.5});
+    world.addEntity(boat);
+    assert(player->startRiding(*boat, true));
+    player->setPos(168.5, 64.0, 8.5);
+    const int rideTicksBefore = player->tickCount;
+    world.tickEntities();
+    assert(player->tickCount == rideTicksBefore + 1);
+    player->stopRiding();
+
+    // When chunk (10, 0) becomes entity-ticking ready, far zombie despawns.
+    player->setPos(8.5, 64.0, 8.5);
+    world.observers().entityTickPositionReady = [](Pos) { return true; };
+    world.tickEntities();
+    assert(farZombie->isRemoved());
+  }
+}
+
+void testTrackAWindBurstExplosionExposureAndCodecPassengerSkip() {
+  // 1. A-P1-28: Wind burst respects BLOCKS_WIND_CHARGE_EXPLOSIONS (bedrock/barrier)
+  //    blast rays AND evaluates entity exposure BEFORE block onExplosionHit.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+
+    // 3x3 bedrock wall at x = 6 shielding lever at (7, 65, 5) from center (5.5, 65.5, 5.5).
+    for (int y = 64; y <= 66; ++y)
+      for (int z = 4; z <= 6; ++z)
+        world.setBlock({6, y, z}, defaultState("bedrock"), 0);
+    world.setBlock({8, 65, 5}, defaultState("stone"), 0);
+    world.setBlock(
+        {7, 65, 5},
+        defaultState("lever").with("face", "wall").with("facing", "west"), 0);
+    // Unobstructed lever on the opposite side at (4, 65, 5).
+    world.setBlock({3, 65, 5}, defaultState("stone"), 0);
+    world.setBlock(
+        {4, 65, 5},
+        defaultState("lever").with("face", "wall").with("facing", "east"), 0);
+
+    world.explodeTriggerBlock(nullptr, {5.5, 65.5, 5.5}, 2.0f, 1.22f);
+    assert(world.getBlock({7, 65, 5}).getView("powered") != "true");
+    assert(world.getBlock({4, 65, 5}).getView("powered") == "true");
+
+    // Entity exposure BEFORE block mutation: 3x3 closed top trapdoor sheet at y=65
+    // blocks knockback to zombie at (5.5, 66.0, 5.5) on that same burst, while
+    // the trapdoor itself is toggled open AFTER entity knockback.
+    World world2;
+    buildStoneFloor(world2, 0, 0);
+    const BlockState closedTrapdoor = defaultState("oak_trapdoor")
+                                          .with("half", "top")
+                                          .with("open", "false");
+    for (int x = 4; x <= 6; ++x)
+      for (int z = 4; z <= 6; ++z)
+        world2.setBlock({x, 65, z}, closedTrapdoor, 0);
+
+    auto zombie = createMob(world2, "minecraft:zombie");
+    assert(zombie != nullptr);
+    zombie->setNoAi(true);
+    zombie->setPos(5.5, 66.0, 5.5);
+    world2.addEntity(zombie);
+
+    world2.explodeTriggerBlock(nullptr, {5.5, 64.5, 5.5}, 2.0f, 1.22f);
+    assert(zombie->deltaMovement.lengthSqr() == 0.0);
+    assert(world2.getBlock({5, 65, 5}).getView("open") == "true");
+  }
+
+  // 2. A-P1-29: Target-aware explosion exposure around PowderSnow (leather boots vs barefoot).
+  for (bool disableGrid : {false, true}) {
+    World world;
+    world.disableExplosionGrid = disableGrid;
+    buildStoneFloor(world, 0, 0);
+    for (int x = 4; x <= 6; ++x)
+      for (int z = 4; z <= 6; ++z)
+        world.setBlock({x, 65, z}, defaultState("powder_snow"), 0);
+
+    auto booted =
+        std::make_shared<ServerPlayer>(world, Vec3{5.5, 66.0, 5.5}, "Booted");
+    booted->creative = false;
+    booted->setItemSlot(EquipmentSlot::Feet,
+                        itemStack("minecraft:leather_boots", 1));
+    auto barefoot =
+        std::make_shared<ServerPlayer>(world, Vec3{5.5, 66.0, 5.5}, "Barefoot");
+    barefoot->creative = false;
+    world.addEntity(booted);
+    world.addEntity(barefoot);
+
+    world.explode(nullptr, {5.5, 64.5, 5.5}, 2.0f, false, nullptr,
+                  ExplosionInteraction::None);
+    // Leather boots above powder snow treat it as full collision -> 0% exposure:
+    // zero knockback and only the base +1.0 explosion formula damage.
+    assert(booted->deltaMovement.lengthSqr() == 0.0);
+    // Barefoot player above powder snow treats it as empty -> 100% exposure:
+    // strong upward knockback and substantially higher blast damage.
+    assert(barefoot->deltaMovement.y > 0.3);
+    assert(booted->health() > barefoot->health() + 5.0f);
+  }
+
+  // 3. A-P2-7: Bad passenger skips only that child subtree, preserving valid root
+  //    and valid sibling passengers.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto makeBasicEntityTag = [](std::string id, double x, double y, double z) {
+      nbt::Tag tag = nbt::Tag::makeCompound();
+      tag.put("id", nbt::Tag::makeString(std::move(id)));
+      tag.put("Pos",
+              nbt::Tag::makeList(
+                  6, {nbt::Tag::makeDouble(x), nbt::Tag::makeDouble(y),
+                      nbt::Tag::makeDouble(z)}));
+      return tag;
+    };
+
+    nbt::Tag boatTag = makeBasicEntityTag("minecraft:oak_boat", 4.5, 64.0, 4.5);
+    nbt::Tag validFirst = makeBasicEntityTag("minecraft:zombie", 4.5, 64.0, 4.5);
+    nbt::Tag badChild =
+        makeBasicEntityTag("minecraft:nonexistent_passenger", 4.5, 64.0, 4.5);
+    nbt::Tag nestedUnderBad =
+        makeBasicEntityTag("minecraft:skeleton", 4.5, 64.0, 4.5);
+    badChild.put("Passengers", nbt::Tag::makeList(10, {nestedUnderBad}));
+    nbt::Tag validSecond = makeBasicEntityTag("minecraft:cow", 4.5, 64.0, 4.5);
+    boatTag.put("Passengers",
+                nbt::Tag::makeList(10, {validFirst, badChild, validSecond}));
+
+    const auto decoded = entity_codec::decodeEntityNbt(world, boatTag);
+    assert(decoded.status == entity_codec::DecodeStatus::Ok);
+    assert(decoded.entity != nullptr);
+    assert(decoded.entity->typeName() == "minecraft:oak_boat");
+    const auto passengers = decoded.entity->getPassengers();
+    assert(passengers.size() == 2u);
+    assert(passengers[0]->typeName() == "minecraft:zombie");
+    assert(passengers[1]->typeName() == "minecraft:cow");
+    // Root + 2 valid siblings = 3 entities (bad child + its nested skeleton skipped).
+    assert(decoded.entities.size() == 3u);
+    assert(!decoded.detail.empty());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2242,5 +2660,8 @@ int main() {
   testMinecartExperimentalMovementParity();
   testMinecartActivatorEjectionAutoBoardingFurnaceAndTnt();
   testBoatBuoyancyFrictionBubbleColumnPaddlesAndBoarding();
+  testTrackAStepUpWorldBorderAndFallResetClip();
+  testTrackACrammingTeamRulesAndSectionVisibility();
+  testTrackAWindBurstExplosionExposureAndCodecPassengerSkip();
   return 0;
 }

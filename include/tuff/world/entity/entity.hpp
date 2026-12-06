@@ -581,9 +581,15 @@ public:
   virtual bool is(const Entity &other) const { return this == &other; }
   void setInvulnerable(bool value) noexcept { invulnerable = value; }
   bool isInvulnerable() const noexcept { return invulnerable; }
-  virtual void onAddedToWorld(World &world) { lastWorld_ = &world; }
+  virtual void onAddedToWorld(World &world) {
+    lastWorld_ = &world;
+    unloading_ = false;
+  }
   virtual void onRemovedFromWorld(World &world) { (void)world; }
-  virtual void onUnloadFromWorld(World &world) { onRemovedFromWorld(world); }
+  virtual void onUnloadFromWorld(World &world) {
+    unloading_ = true;
+    onRemovedFromWorld(world);
+  }
   virtual void onSectionChanged(World &world) { (void)world; }
 
   void baseTick(World &world);
@@ -646,6 +652,13 @@ public:
   bool isInLava() const { return fluidInteraction_.isInFluid(true); }
   bool isEyeInWater() const { return fluidInteraction_.isEyeInFluid(false); }
   bool isUnderWater() const { return wasEyeInWater && isInWater(); }
+  virtual bool isPushedByFluid() const { return true; }
+  virtual std::optional<Aabb>
+  getFluidInteractionBoxForPassenger(const Entity &passenger) const {
+    (void)passenger;
+    return std::nullopt;
+  }
+  bool isFree(World &world, double dx, double dy, double dz) const;
   double fluidHeight(bool lava) const {
     return fluidInteraction_.getFluidHeight(lava);
   }
@@ -660,9 +673,11 @@ public:
   virtual Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                            EntityDimensions dims,
                                            float scale) const;
-  bool startRiding(Entity &vehicle, bool force = false,
-                   bool sendEvent = true);
-  void stopRiding();
+  virtual bool startRiding(Entity &vehicle, bool force = false,
+                           bool sendEvent = true);
+  virtual void stopRiding();
+  virtual Vec3 getDismountLocationForPassenger(World &world,
+                                               const LivingEntity &passenger) const;
   void removeVehicle();
   void ejectPassengers();
   void unRide();
@@ -768,7 +783,10 @@ protected:
   /// 当姿态或尺度变化导致碰撞箱变大时，尝试将实体挤出卡住的方块空间。
   bool fudgePositionAfterSizeChange(World &world,
                                     const EntityDimensions &previous);
+  bool isClientAuthoritative() const;
+  bool isLocalInstanceAuthoritative() const;
   bool removed_ = false;
+  bool unloading_ = false;
   bool firstTick_ = true;
   World *lastWorld_ = nullptr;
   const EntityType *type_ = nullptr;

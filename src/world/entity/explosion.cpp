@@ -69,14 +69,20 @@ LivingEntity *indirectExplosionSource(World &world, Entity *source) {
     return dynamic_cast<LivingEntity *>(proj->getOwner(world));
   return nullptr;
 }
+inline bool isContextualCollisionBlock(const BlockState &state) noexcept {
+  return blockShapeBehaviours(state.block()).getCollisionShape != nullptr;
+}
 inline std::uint8_t classifyBlock2Bit(BlockState::Id stateId) noexcept {
   if (stateId == 0)
     return 0;
+  const BlockState state = BlockState::fromId(stateId);
+  if (isContextualCollisionBlock(state))
+    return 2;
   const BlockCollisionKind kind = stateCollisionKindId(stateId);
   if (kind == BlockCollisionKind::FullCube)
     return 3;
   if (kind == BlockCollisionKind::Empty)
-    return BlockState::fromId(stateId).isAir() ? 0 : 1;
+    return state.isAir() ? 0 : 1;
   return 2;
 }
 
@@ -247,10 +253,14 @@ struct Explosion2BitCache {
 [[gnu::noinline]]
 #endif
 bool hitComplexCell(World &world, Vec3 from, Vec3 to, Pos pos,
-                    BlockState::Id stateId) {
+                    BlockState::Id stateId, const CollisionContext &context) {
   const BlockState state = BlockState::fromId(stateId);
-  VoxelShape moving;
-  const VoxelShape &shape = shapeAt(world, pos, state, moving);
+  VoxelShape dynamicShape;
+  const VoxelShape &shape =
+      (state.is(Blocks::MOVING_PISTON) || isContextualCollisionBlock(state))
+          ? (dynamicShape = collisionShape(world, pos, state, context),
+             dynamicShape)
+          : collisionShape(state);
   for (const auto &b : shape) {
     if (clipSegmentBox(from, to, b.x0 / 16.0 + pos.x, b.y0 / 16.0 + pos.y,
                        b.z0 / 16.0 + pos.z, b.x1 / 16.0 + pos.x,
@@ -284,7 +294,8 @@ inline bool clipUnitBoxFast(Vec3 from, double invX, double invY, double invZ,
 template <int NX, int NY, int NZ>
 bool clipWithCache(World &world, Vec3 from, Vec3 to,
                    const LocalSectionCache<NX, NY, NZ> &cache,
-                   const Explosion2BitCache *grid2b) {
+                   const Explosion2BitCache *grid2b,
+                   const CollisionContext &context) {
   const double rawX = to.x - from.x;
   const double rawY = to.y - from.y;
   const double rawZ = to.z - from.z;
@@ -306,12 +317,13 @@ bool clipWithCache(World &world, Vec3 from, Vec3 to,
       const std::uint8_t code = grid2b->get(x, y, z);
       if ((code & 2u) == 0u) // 0=空气, 1=无碰撞非空
         return false;
-      if (code == 3u) // 3=完整方块
+      if (code == 3u) // 3=非上下文完整方块
         return clipUnitBoxFast(from, invX, invY, invZ, smallX, smallY, smallZ,
                                x, y, z);
-      // 2=不完整/动态方块
+      // 2=不完整/动态/上下文相关方块（如细雪、脚手架、移动活塞）
       const BlockState::Id stateId = cache.getStateId(x, y, z);
-      return stateId != 0 && hitComplexCell(world, from, to, {x, y, z}, stateId);
+      return stateId != 0 &&
+             hitComplexCell(world, from, to, {x, y, z}, stateId, context);
     }
     const BlockSection *sec = cache.sectionAt(x, y, z);
     if (!sec || sec->hasOnlyAir())
@@ -320,13 +332,16 @@ bool clipWithCache(World &world, Vec3 from, Vec3 to,
         sec->get(((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
     if (stateId == 0)
       return false;
+    const BlockState state = BlockState::fromId(stateId);
+    if (isContextualCollisionBlock(state))
+      return hitComplexCell(world, from, to, {x, y, z}, stateId, context);
     const BlockCollisionKind kind = stateCollisionKindId(stateId);
     if (kind == BlockCollisionKind::Empty)
       return false;
     if (kind == BlockCollisionKind::FullCube)
       return clipUnitBoxFast(from, invX, invY, invZ, smallX, smallY, smallZ, x,
                              y, z);
-    return hitComplexCell(world, from, to, {x, y, z}, stateId);
+    return hitComplexCell(world, from, to, {x, y, z}, stateId, context);
   };
 
   int cellX = floorToInt(fromX);
@@ -397,6 +412,11 @@ double seenPercent(World &world, Vec3 center, Entity &entity,
              : cache.isAllAirInBox(bx0, by0, bz0, bx1, by1, bz1)) {
     return 1.0;
   }
+  // Matches ServerExplosion.getSeenPercent (ServerExplosion.java:90-106):
+  // evaluate block collision shapes with CollisionContext.of(entity) so
+  // contextual blocks (e.g. PowderSnow for leather-boots vs barefoot) match
+  // Vanilla exposure while ordinary blocks retain cached static shapes.
+  const CollisionContext context = CollisionContext::of(&entity);
   int hits = 0, count = 0;
   for (double xx = 0; xx <= 1.0; xx += xs)
     for (double yy = 0; yy <= 1.0; yy += ys)
@@ -404,29 +424,7 @@ double seenPercent(World &world, Vec3 center, Entity &entity,
         Vec3 from{bb.minX + xx * (bb.maxX - bb.minX) + xOffset,
                   bb.minY + yy * (bb.maxY - bb.minY),
                   bb.minZ + zz * (bb.maxZ - bb.minZ) + zOffset};
-        if (!clipWithCache(world, from, center, cache, grid2b))
-          ++hits;
-        ++count;
-      }
-  return count ? static_cast<double>(hits) / count : 0;
-}
-double seenPercent(World &world, Vec3 center, Entity &entity) {
-  Aabb bb = entity.boundingBox();
-  double xs = 1.0 / ((bb.maxX - bb.minX) * 2.0 + 1.0);
-  double ys = 1.0 / ((bb.maxY - bb.minY) * 2.0 + 1.0);
-  double zs = 1.0 / ((bb.maxZ - bb.minZ) * 2.0 + 1.0);
-  double xOffset = (1.0 - std::floor(1.0 / xs) * xs) / 2.0;
-  double zOffset = (1.0 - std::floor(1.0 / zs) * zs) / 2.0;
-  if (xs < 0 || ys < 0 || zs < 0)
-    return 0;
-  int hits = 0, count = 0;
-  for (double xx = 0; xx <= 1.0; xx += xs)
-    for (double yy = 0; yy <= 1.0; yy += ys)
-      for (double zz = 0; zz <= 1.0; zz += zs) {
-        Vec3 from{bb.minX + xx * (bb.maxX - bb.minX) + xOffset,
-                  bb.minY + yy * (bb.maxY - bb.minY),
-                  bb.minZ + zz * (bb.maxZ - bb.minZ) + zOffset};
-        if (!world.clip(from, center))
+        if (!clipWithCache(world, from, center, cache, grid2b, context))
           ++hits;
         ++count;
       }
@@ -811,66 +809,183 @@ ExplosionResult World::explode(
 ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
                                            float radius,
                                            float knockbackMultiplier) {
+  // Matches ServerExplosion.explode (ServerExplosion.java:122-250) with
+  // WindCharge / AbstractWindCharge SimpleExplosionDamageCalculator
+  // (WindCharge.java:23-25, SimpleExplosionDamageCalculator.java:27-52):
+  //   1. Cast resistance-aware blast rays respecting
+  //      BlockTag::BlocksWindChargeExplosions (resistance = 3600000.0F).
+  //   2. Compute entity exposure and apply knockback BEFORE block triggers so
+  //      mutated doors/trapdoors/gates cannot alter the same burst's exposure.
+  //   3. Deduplicate, shuffle, and invoke block onExplosionHit(TriggerBlock).
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   ExplosionResult result;
-  const int r = static_cast<int>(std::ceil(radius));
-  const Pos c{static_cast<int>(std::floor(center.x)),
-              static_cast<int>(std::floor(center.y)),
-              static_cast<int>(std::floor(center.z))};
-  const double rSqr = static_cast<double>(radius) * static_cast<double>(radius);
+  if (!explosionWorkspace_)
+    explosionWorkspace_.reset(new ExplosionWorkspace());
+  struct FrameLease {
+    ExplosionWorkspace &workspace;
+    ExplosionWorkspace::Frame &frame;
+    explicit FrameLease(ExplosionWorkspace &ws)
+        : workspace(ws), frame(ws.acquireFrame()) {}
+    ~FrameLease() { workspace.releaseFrame(); }
+  } workspaceLease(*explosionWorkspace_);
+  std::vector<Pos> &toBlow = workspaceLease.frame.targets;
+  toBlow.clear();
+
+  {
+    const double blockReach =
+        radius > 0.0f
+            ? (std::floor((static_cast<double>(radius) * 1.300001) /
+                          0.22500001) +
+               2.0) *
+                  0.3
+            : 0.0;
+    const double gridHalf =
+        static_cast<double>(Explosion2BitCache::kSide) / 2.0;
+    const double cacheReach = std::max(
+        {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
+    const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
+                           center.z - cacheReach, center.x + cacheReach,
+                           center.y + cacheReach, center.z + cacheReach};
+    const LocalSectionCache<4, 4, 4> sectionCache =
+        LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
+    Explosion2BitCache grid2b;
+    if (radius > 0.0f && radius <= 4.0f && !disableExplosionGrid &&
+        !sectionCache.isAllAir()) {
+      grid2b.build(sectionCache, center, minY_, maxY_);
+    }
+    const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
+
+    // 1. ServerExplosion.calculateExplodedPositions (ServerExplosion.java:122-169)
+    const auto &steps = explosionSteps();
+    if (radius <= 0.0f) {
+      for (std::size_t i = 0; i < steps.size(); ++i)
+        (void)random.nextFloat();
+    } else {
+      constexpr float kImmuneResistanceLoss = (3600000.0f + 0.3f) * 0.3f;
+      for (const auto &step : steps) {
+        float remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
+        double xp = center.x;
+        double yp = center.y;
+        double zp = center.z;
+        int prevX = std::numeric_limits<int>::min();
+        int prevY = std::numeric_limits<int>::min();
+        int prevZ = std::numeric_limits<int>::min();
+        bool prevAir = true;
+        bool prevImmune = false;
+        while (remainingPower > 0.0f) {
+          const int blockX = floorToInt(xp);
+          const int blockY = floorToInt(yp);
+          const int blockZ = floorToInt(zp);
+          const bool sameBlock =
+              blockX == prevX && blockY == prevY && blockZ == prevZ;
+          if (!sameBlock) {
+            if (blockY < minY_ || blockY >= maxY_)
+              break;
+            const BlockSection *sec =
+                sectionCache.sectionAt(blockX, blockY, blockZ);
+            if (!sec)
+              break;
+            const BlockState state =
+                sec->hasOnlyAir()
+                    ? airState()
+                    : BlockState::fromId(sec->get(((blockY & 15) << 8) |
+                                                  ((blockZ & 15) << 4) |
+                                                  (blockX & 15)));
+            prevX = blockX;
+            prevY = blockY;
+            prevZ = blockZ;
+            prevAir = state.isAir();
+            prevImmune =
+                !prevAir && hasTag(state, BlockTag::BlocksWindChargeExplosions);
+          }
+          if (prevImmune)
+            remainingPower -= kImmuneResistanceLoss;
+          if (!sameBlock && remainingPower > 0.0f && !prevAir)
+            toBlow.push_back(Pos{blockX, blockY, blockZ});
+          xp += step.x;
+          yp += step.y;
+          zp += step.z;
+          remainingPower -= 0.22500001f;
+        }
+      }
+    }
+
+    // 2. ServerExplosion.hurtEntities (ServerExplosion.java:171-211) BEFORE
+    //    interacting with blocks so block triggers cannot change exposure.
+    if (radius >= 1.0e-5f) {
+      const double doubleRadius = static_cast<double>(radius) * 2.0;
+      const double maxDistSqrGuard =
+          doubleRadius * doubleRadius * (1.0 + 1.0e-12);
+      const Aabb area{std::floor(center.x - doubleRadius - 1.0),
+                      std::floor(center.y - doubleRadius - 1.0),
+                      std::floor(center.z - doubleRadius - 1.0),
+                      std::floor(center.x + doubleRadius + 1.0) + 1.0,
+                      std::floor(center.y + doubleRadius + 1.0) + 1.0,
+                      std::floor(center.z + doubleRadius + 1.0) + 1.0};
+      for (Entity *entity : entitiesIn(area)) {
+        if (!entity || entity == source || entity->isRemoved() ||
+            entity->ignoreExplosion(*this)) {
+          continue;
+        }
+        const double distSqr = entity->distanceToSqr(center);
+        if (distSqr > maxDistSqrGuard)
+          continue;
+        const double dist = std::sqrt(distSqr) / doubleRadius;
+        if (dist > 1.0)
+          continue;
+        const auto *sp = dynamic_cast<const ServerPlayer *>(entity);
+        // SimpleExplosionDamageCalculator.getKnockbackMultiplier (SimpleExplosionDamageCalculator.java:49-52)
+        const double effectiveMultiplier =
+            (sp && sp->flying) ? 0.0 : static_cast<double>(knockbackMultiplier);
+        if (effectiveMultiplier == 0.0)
+          continue;
+        const Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
+                                ? entity->position
+                                : entity->eyePosition();
+        Vec3 dir = origin - center;
+        if (dir.lengthSqr() < 1.0e-12)
+          dir = {0.0, 1.0, 0.0};
+        else
+          dir = dir.normalize();
+        const double exposure =
+            seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
+        double knockbackPower = (1.0 - dist) * exposure * effectiveMultiplier;
+        if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
+          const double res = std::clamp(
+              living->attributeValue(AttributeId::ExplosionKnockbackResistance),
+              0.0, 1.0);
+          knockbackPower *= (1.0 - res);
+        }
+        const Vec3 knockback = dir * knockbackPower;
+        entity->push(knockback);
+        if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying))
+          result.hitPlayers.push_back({sp->id, knockback});
+      }
+    }
+  }
+
+  // 3. ServerExplosion.interactWithBlocks (ServerExplosion.java:213-224) AFTER
+  //    entity knockback.
+  std::sort(toBlow.begin(), toBlow.end());
+  toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
+  for (std::size_t i = toBlow.size(); i > 1; --i) {
+    const int swapTo = random.nextInt(static_cast<int>(i));
+    std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+  }
+  result.blockCount = static_cast<int>(toBlow.size());
   ExplosionHitContext triggerCtx;
   triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
-  for (int dx = -r; dx <= r; ++dx)
-    for (int dy = -r; dy <= r; ++dy)
-      for (int dz = -r; dz <= r; ++dz) {
-        const Pos p{c.x + dx, c.y + dy, c.z + dz};
-        const Vec3 bc{p.x + 0.5, p.y + 0.5, p.z + 0.5};
-        if ((bc - center).lengthSqr() > rSqr)
-          continue;
-        const BlockState state = getBlock(p);
-        if (state.isAir())
-          continue;
-        state.block().onExplosionHit(*this, p, state, triggerCtx);
-      }
-
-  const double doubleRadius = radius * 2.0;
-  const Aabb area{center.x - doubleRadius - 1.0, center.y - doubleRadius - 1.0,
-                  center.z - doubleRadius - 1.0, center.x + doubleRadius + 1.0,
-                  center.y + doubleRadius + 1.0, center.z + doubleRadius + 1.0};
-  for (Entity *entity : entitiesIn(area)) {
-    if (!entity || entity->isRemoved() || entity->ignoreExplosion(*this))
+  triggerCtx.sourceEntity = source;
+  for (const Pos pos : toBlow) {
+    const BlockState state = getBlock(pos);
+    if (state.isAir())
       continue;
-    const double dist = std::sqrt(entity->distanceToSqr(center)) / doubleRadius;
-    if (dist > 1.0)
-      continue;
-    const auto *sp = dynamic_cast<const ServerPlayer *>(entity);
-    // SimpleExplosionDamageCalculator.getKnockbackMultiplier (SimpleExplosionDamageCalculator.java:49-52)
-    const double effectiveMultiplier =
-        (sp && sp->flying) ? 0.0 : static_cast<double>(knockbackMultiplier);
-    if (effectiveMultiplier == 0.0)
-      continue;
-    const Vec3 origin = entity->eyePosition();
-    Vec3 dir = origin - center;
-    if (dir.lengthSqr() < 1.0e-12)
-      dir = {0.0, 1.0, 0.0};
-    else
-      dir = dir.normalize();
-    const double exposure = seenPercent(*this, center, *entity);
-    double knockbackPower = (1.0 - dist) * exposure * effectiveMultiplier;
-    if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
-      const double res = std::clamp(
-          living->attributeValue(AttributeId::ExplosionKnockbackResistance),
-          0.0, 1.0);
-      knockbackPower *= (1.0 - res);
-    }
-    const Vec3 knockback = dir * knockbackPower;
-    entity->push(knockback);
-    if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying))
-      result.hitPlayers.push_back({sp->id, knockback});
+    state.block().onExplosionHit(*this, pos, state, triggerCtx);
   }
+
   lastExplosionResult_ = result;
   if (observers().explosionObserver)
-    observers().explosionObserver(center, radius, 0);
+    observers().explosionObserver(center, radius, result.blockCount);
   return result;
 }
 

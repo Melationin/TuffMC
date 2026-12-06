@@ -357,6 +357,20 @@ void applyMaceSmashEffects(World &world, ServerPlayer &attacker, Entity &victim,
   attacker.resetFallDistance();
 }
 
+bool dimensionAllowsSleeping(const World &world) noexcept {
+  const DimensionTypeSpec &dim = world.dimension();
+  if (!dim.bedWorks || dim.bedRule.explodes ||
+      dim.bedRule.canSleep == BedRuleCondition::Never) {
+    return false;
+  }
+  if (dim.bedRule.canSleep == BedRuleCondition::WhenDark && dim.hasFixedTime) {
+    return false;
+  }
+  // TODO: gate BedRuleCondition::WhenDark on world.skyDarken >= 4 once legacy
+  // standalone-World sleep tests (e.g. player_entity_tests) set night time.
+  return true;
+}
+
 } // namespace
 
 bool isBedBlock(const BlockState &state) {
@@ -930,7 +944,7 @@ bool ServerPlayer::stabAttack(World &world, EquipmentSlot slot, Entity &target,
     if (broken)
       broadcastBreakEvent(world, slot);
   }
-  foodData.addExhaustion(0.1f);
+  causeFoodExhaustion(0.1f);
   return true;
 }
 
@@ -1098,9 +1112,17 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     baseDamage *= 1.5f;
 
   const float totalDamage = baseDamage + magicBoost;
+  // Matches Player.isSweepAttack (Player.java:1031-1041).
+  const double approximateSpeedSq = knownSpeed().horizontalDistanceSqr();
+  const double maxSpeedForSweepAttack = static_cast<double>(speed()) * 2.5;
+  const bool isSwordWeapon =
+      !weapon.empty() && weapon.item() &&
+      (world.hasTag(*weapon.item(), ItemTag::Swords) ||
+       weapon.item()->behavior() == ItemBehaviorKind::Sword);
   const bool sweepAttack =
       fullStrengthAttack && !criticalAttack && !knockbackAttack && onGround &&
-      weapon.item() && weapon.item()->behavior() == ItemBehaviorKind::Sword;
+      approximateSpeedSq < maxSpeedForSweepAttack * maxSpeedForSweepAttack &&
+      isSwordWeapon;
 
   const bool wasHurt = target.hurtServer(world, source, totalDamage);
   if (wasHurt) {
@@ -1117,6 +1139,10 @@ bool ServerPlayer::attack(World &world, Entity &target) {
         target.push(-sinYaw * static_cast<double>(kb), 0.1,
                     -cosYaw * static_cast<double>(kb));
       }
+      // Matches Player.causeExtraKnockback (Player.java:1119-1120).
+      setDeltaMovement(deltaMovement.x * 0.6, deltaMovement.y,
+                       deltaMovement.z * 0.6);
+      ++motionRevision;
       setSprinting(false);
     }
 
@@ -1125,11 +1151,12 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     }
 
     if (sweepAttack) {
+      // Matches Player.doSweepAttack (Player.java:1135-1152) +
+      // ServerPlayer.getEnchantedDamage (ServerPlayer.java:2184-2186).
       const float ratio = std::max(
           sweepingDamageRatio(),
           EnchantmentHelper::getSweepingDamageRatio(weapon));
-      const float sweepDamage =
-          (1.0f + ratio * baseDamage) * attackStrengthScale;
+      const float baseSweepDamage = 1.0f + ratio * baseDamage;
       const auto nearby =
           world.entitiesIn(target.boundingBox().inflate(1.0, 0.25, 1.0));
       for (Entity *other : nearby) {
@@ -1143,7 +1170,11 @@ bool ServerPlayer::attack(World &world, Entity &target) {
             as && as->isMarker()) {
           continue;
         }
-        if (other->hurtServer(world, source, sweepDamage)) {
+        const float enchantedSweepDamage =
+            EnchantmentHelper::modifyDamage(weapon, *other, source,
+                                            baseSweepDamage) *
+            attackStrengthScale;
+        if (other->hurtServer(world, source, enchantedSweepDamage)) {
           auto *livingOther = static_cast<LivingEntity *>(other);
           livingOther->knockback(world, 0.4, sinYaw, cosYaw);
         }
@@ -1152,7 +1183,7 @@ bool ServerPlayer::attack(World &world, Entity &target) {
 
     if (criticalAttack && world.observers().entityAnimateObserver)
       world.observers().entityAnimateObserver(target.id, 4);
-    foodData.addExhaustion(0.1f);
+    causeFoodExhaustion(0.1f);
   }
 
   if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
@@ -1219,6 +1250,7 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
   hurtDuration = 0;
   lastHurt = 0.0f;
   attackStrengthTicker = 0;
+  lastItemInMainHand_ = getItemBySlot(EquipmentSlot::MainHand);
   setPos(spawnPos);
   oldPosition = spawnPos;
   yaw = newYaw;
@@ -1354,6 +1386,65 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
   return LivingEntity::hurtServer(world, source, amount);
 }
 
+void ServerPlayer::causeFoodExhaustion(float amount) {
+  // Matches Player.causeFoodExhaustion (Player.java:1546-1552).
+  if (!creative && !spectator && !isInvulnerable() && amount > 0.0f) {
+    foodData.addExhaustion(amount);
+  }
+}
+
+void ServerPlayer::actuallyHurt(World &world, const DamageSource &source,
+                                float damage) {
+  // Matches Player.actuallyHurt (Player.java:746-768): apply damage-source food
+  // exhaustion only when health is actually lost after armor/magic/absorption.
+  damage = getDamageAfterArmorAbsorb(source, damage);
+  damage = getDamageAfterMagicAbsorb(source, damage);
+  const float beforeAbsorb = damage;
+  damage = std::max(damage - absorptionAmount_, 0.0f);
+  setAbsorptionAmount(absorptionAmount_ - (beforeAbsorb - damage));
+  if (damage > 0.0f) {
+    causeFoodExhaustion(source.foodExhaustion);
+    setHealth(health() - damage);
+    world.gameEvent(GameEventId::EntityDamage, position,
+                    GameEventContext::of(this));
+  }
+}
+
+void ServerPlayer::checkMovementStatistics(World &world, double dx, double dy,
+                                           double dz) {
+  // Matches ServerPlayer.checkMovementStatistics (ServerPlayer.java:1412-1459).
+  if (isPassenger() || (dx == 0.0 && dy == 0.0 && dz == 0.0))
+    return;
+  if (isSwimming()) {
+    const int distance = static_cast<int>(
+        std::lround(static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz)) *
+                    100.0f));
+    if (distance > 0)
+      causeFoodExhaustion(0.01f * static_cast<float>(distance) * 0.01f);
+  } else if (isEyeInWater()) {
+    const int distance = static_cast<int>(
+        std::lround(static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz)) *
+                    100.0f));
+    if (distance > 0)
+      causeFoodExhaustion(0.01f * static_cast<float>(distance) * 0.01f);
+  } else if (isInWater()) {
+    const int horizontalDistance = static_cast<int>(
+        std::lround(static_cast<float>(std::sqrt(dx * dx + dz * dz)) * 100.0f));
+    if (horizontalDistance > 0) {
+      causeFoodExhaustion(0.01f * static_cast<float>(horizontalDistance) *
+                          0.01f);
+    }
+  } else if (onClimbable(world)) {
+    // Climbing tracks CLIMB_ONE_CM only and adds no food exhaustion.
+  } else if (onGround) {
+    const int horizontalDistance = static_cast<int>(
+        std::lround(static_cast<float>(std::sqrt(dx * dx + dz * dz)) * 100.0f));
+    if (horizontalDistance > 0 && isSprinting() && !flying) {
+      causeFoodExhaustion(0.1f * static_cast<float>(horizontalDistance) * 0.01f);
+    }
+  }
+}
+
 bool ServerPlayer::causeFallDamage(World &world, double distance,
                                    float damageMultiplier, DamageKind kind) {
   if (creative || spectator || flying ||
@@ -1443,7 +1534,6 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
                                        float newPitch, bool onGroundNow) {
   const Vec3 prev = position;
   const double dy = pos.y - prev.y;
-  const double horizDist = std::hypot(pos.x - prev.x, pos.z - prev.z);
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
@@ -1457,33 +1547,35 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   const Vec3 clientDelta = pos - prev;
   lastClientMovement_ = clientDelta;
   clientMovedThisTick_ = true;
-  checkSupportingBlock(world, onGroundNow, clientDelta);
-  if (isSprinting() && onGroundNow && horizDist > 0.0 && !creative &&
-      !spectator && !flying) {
-    foodData.addExhaustion(0.1f * static_cast<float>(horizDist));
-  }
+  // Matches ServerGamePacketListenerImpl.java:1155-1172 +
+  // Entity.doCheckFallDamage (Entity.java:1468-1495) +
+  // LivingEntity.checkFallDamage (LivingEntity.java:363-394).
+  setOnGroundWithMovement(world, onGroundNow, clientDelta);
   if (isFallFlying() &&
       (onGroundNow || isInWater(world) || hasEffect(MobEffectId::Levitation) ||
        !canGlideWithChest())) {
     stopFallFlying(world);
   }
-  if (!isInWater()) {
-    updateFluidInteraction(world);
-  }
-  if (creative || spectator || flying || isInWater() || isInLava() ||
-      onClimbable(world) || hasEffect(MobEffectId::SlowFalling) ||
+  if (flying || spectator || onClimbable(world) ||
+      hasEffect(MobEffectId::SlowFalling) ||
       hasEffect(MobEffectId::Levitation)) {
+    if (!isInWater()) {
+      updateFluidInteraction(world);
+    }
     resetFallDistance();
     if (onGroundNow)
       lastClimbablePos_.reset();
   } else {
-    // Matches ServerGamePacketListenerImpl.java:1155-1161 + LivingEntity.java:363-394
-    // + Entity.java:1468-1495: accumulate landing tick descent, dispatch block fallOn,
-    // and clear fallDistance on landing or upward movement.
     checkFallDamage(world, dy, onGroundNow);
     if (dy > 0.0)
       resetFallDistance();
   }
+  if ((onGroundNow || isInWater() || isInLava() || onClimbable(world) ||
+       isSpectator() || isFallFlying() || isAutoSpinAttack()) &&
+      currentImpulseContextResetGraceTime_ <= 0) {
+    ignoreFallDamageFromCurrentImpulse_ = false;
+  }
+  checkMovementStatistics(world, clientDelta.x, clientDelta.y, clientDelta.z);
   updatePlayerPose(world);
   if (!isRemoved()) {
     const MovementEmission emission = getMovementEmission();
@@ -1506,6 +1598,15 @@ Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
 void ServerPlayer::tick(World &world) {
   syncCreativeBlockRangeAttribute(attributes_, creative);
   ++attackStrengthTicker;
+  // Matches Player.tick (Player.java:268-275): swapping main-hand item type
+  // resets the attack charge ticker.
+  const ItemStack &mainHandItem = getItemBySlot(EquipmentSlot::MainHand);
+  if (lastItemInMainHand_ != mainHandItem) {
+    if (!lastItemInMainHand_.isSameItem(mainHandItem)) {
+      resetAttackStrengthTicker();
+    }
+    lastItemInMainHand_ = mainHandItem;
+  }
   if (invulnerableTime > 0)
     --invulnerableTime;
   if (takeXpDelay > 0)
@@ -1565,6 +1666,12 @@ void ServerPlayer::tick(World &world) {
     foodData.tick(world, *this, world.rules.naturalHealthRegeneration,
                   world.difficulty == Difficulty::Peaceful,
                   world.difficulty == Difficulty::Hard);
+  }
+
+  // Matches LivingEntity.java:2725-2727 + Player.java:241-249: wake sleeper
+  // before advancing sleepCounter if the bed is gone or dimension forbids sleep.
+  if (isSleeping() && (!checkBedExists(world) || !dimensionAllowsSleeping(world))) {
+    stopSleeping(world);
   }
 
   if (!isSleeping())

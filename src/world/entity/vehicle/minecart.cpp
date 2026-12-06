@@ -6,12 +6,17 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <utility>
@@ -83,6 +88,69 @@ bool damageSourceIgnitesTnt(const DamageSource &source) {
          source.kind == DamageKind::Explosion;
 }
 
+Direction directionFromYRot(float yRot) noexcept {
+  // 26.1 Direction.fromYRot: 0=South, 1=West, 2=North, 3=East.
+  static constexpr std::array<Direction, 4> kBy2d = {
+      Direction::South, Direction::West, Direction::North, Direction::East};
+  const int idx =
+      static_cast<int>(std::floor(static_cast<double>(yRot) / 90.0 + 0.5)) & 3;
+  return kBy2d[static_cast<std::size_t>(idx)];
+}
+
+Direction directionClockWise(Direction d) noexcept {
+  switch (d) {
+  case Direction::North:
+    return Direction::East;
+  case Direction::East:
+    return Direction::South;
+  case Direction::South:
+    return Direction::West;
+  case Direction::West:
+    return Direction::North;
+  default:
+    return d;
+  }
+}
+
+int directionStepX(Direction d) noexcept {
+  return d == Direction::East ? 1 : (d == Direction::West ? -1 : 0);
+}
+
+int directionStepZ(Direction d) noexcept {
+  return d == Direction::South ? 1 : (d == Direction::North ? -1 : 0);
+}
+
+VoxelShape minecartDismountNonClimbableShape(World &world, Pos pos) {
+  if (!world.isLoaded(pos))
+    return {};
+  const BlockState state = world.getBlock(pos);
+  if (world.hasBlockTag(state, "minecraft:climbable").value_or(false) ||
+      (state.block().isTrapdoor() && openOf(state))) {
+    return {};
+  }
+  return collisionShape(world, pos, state);
+}
+
+double minecartVoxelShapeMaxYBlocks(const VoxelShape &shape) noexcept {
+  if (shape.empty())
+    return -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
+  for (const ShapeBox &box : shape)
+    maxY = std::max(maxY, box.y1 / 16.0);
+  return maxY;
+}
+
+double minecartDismountBlockFloorHeight(World &world, Pos pos) {
+  const VoxelShape blockShape = minecartDismountNonClimbableShape(world, pos);
+  if (!blockShape.empty())
+    return minecartVoxelShapeMaxYBlocks(blockShape);
+  const VoxelShape belowShape =
+      minecartDismountNonClimbableShape(world, pos.relative(Direction::Down));
+  const double belowFloor = minecartVoxelShapeMaxYBlocks(belowShape);
+  return belowFloor >= 1.0 ? belowFloor - 1.0
+                           : -std::numeric_limits<double>::infinity();
+}
+
 } // namespace
 Minecart::Minecart(World &world, Vec3 pos, std::string typeName)
     : VehicleEntity(std::move(typeName)) {
@@ -113,13 +181,90 @@ float Minecart::getBlockSpeedFactor(World &world) const {
     return 1.0f;
   return Entity::getBlockSpeedFactor(world);
 }
-Vec3 Minecart::getPassengerAttachmentPoint(const Entity &,
-                                           EntityDimensions dims,
+Vec3 Minecart::getPassengerAttachmentPoint(const Entity &passenger,
+                                           EntityDimensions,
                                            float scale) const {
-  const bool flippedBox = false;
-  (void)flippedBox;
-  const double offset = static_cast<double>(dims.height) * 0.75 - 0.5;
-  return {0.0, offset * static_cast<double>(scale), 0.0};
+  // Matches EntityType.MINECART (EntityType.java:676-678: passengerAttachments(0.1875F))
+  // and AbstractMinecart.getPassengerAttachmentPoint (AbstractMinecart.java:52, 181-184):
+  // Villager & WanderingTrader use LOWERED_PASSENGER_ATTACHMENT (0, 0, 0).
+  if (passenger.typeName() == "minecraft:villager" ||
+      passenger.typeName() == "minecraft:wandering_trader") {
+    return {0.0, 0.0, 0.0};
+  }
+  return {0.0, static_cast<double>(0.1875f) * static_cast<double>(scale), 0.0};
+}
+
+Vec3 Minecart::getDismountLocationForPassenger(
+    World &world, const LivingEntity &passenger) const {
+  // Matches AbstractMinecart.getDismountLocationForPassenger (AbstractMinecart.java:57-59, 186-237)
+  // with OldMinecartBehavior.getMotionDirection (OldMinecartBehavior.java:395-397) and
+  // MinecartBehavior.getMotionDirection (MinecartBehavior.java:90-92).
+  const Direction dir = directionFromYRot(yaw);
+  const Direction forward =
+      world.minecartImprovements
+          ? dir
+          : (flipped ? directionClockWise(opposite(dir))
+                     : directionClockWise(dir));
+  if (forward == Direction::Up || forward == Direction::Down) {
+    return Entity::getDismountLocationForPassenger(world, passenger);
+  }
+  const Direction right = directionClockWise(forward);
+  const Direction left = opposite(right);
+  const Direction back = opposite(forward);
+  const std::array<std::pair<int, int>, 8> offsets = {{
+      {directionStepX(right), directionStepZ(right)},
+      {directionStepX(left), directionStepZ(left)},
+      {directionStepX(back) + directionStepX(right),
+       directionStepZ(back) + directionStepZ(right)},
+      {directionStepX(back) + directionStepX(left),
+       directionStepZ(back) + directionStepZ(left)},
+      {directionStepX(forward) + directionStepX(right),
+       directionStepZ(forward) + directionStepZ(right)},
+      {directionStepX(forward) + directionStepX(left),
+       directionStepZ(forward) + directionStepZ(left)},
+      {directionStepX(back), directionStepZ(back)},
+      {directionStepX(forward), directionStepZ(forward)},
+  }};
+  const Pos vehicleBlockPos = blockPosition();
+  const std::array<Pose, 3> poses{Pose::Standing, Pose::Crouching,
+                                  Pose::Swimming};
+  const std::size_t poseCount = passenger.isPlayer() ? 3u : 1u;
+  for (std::size_t pi = 0; pi < poseCount; ++pi) {
+    const Pose pose = poses[pi];
+    const EntityDimensions pDims = passenger.getDimensions(pose);
+    const double dismountAreaReach =
+        static_cast<double>(std::min(pDims.width, 1.0f)) / 2.0;
+    const std::array<int, 3> heights{0, 1, -1};
+    const std::size_t heightCount = (pose == Pose::Swimming) ? 2u : 3u;
+    for (std::size_t hi = 0; hi < heightCount; ++hi) {
+      const int offsetY = heights[hi];
+      for (const auto &[ox, oz] : offsets) {
+        const Pos targetBlockPos{vehicleBlockPos.x + ox,
+                                 vehicleBlockPos.y + offsetY,
+                                 vehicleBlockPos.z + oz};
+        const double blockFloorHeight =
+            minecartDismountBlockFloorHeight(world, targetBlockPos);
+        if (!std::isinf(blockFloorHeight) && blockFloorHeight < 1.0) {
+          const Vec3 location{
+              static_cast<double>(targetBlockPos.x) + 0.5,
+              static_cast<double>(targetBlockPos.y) + blockFloorHeight,
+              static_cast<double>(targetBlockPos.z) + 0.5};
+          const Aabb dismountBox{
+              location.x - dismountAreaReach,
+              location.y,
+              location.z - dismountAreaReach,
+              location.x + dismountAreaReach,
+              location.y + static_cast<double>(pDims.height),
+              location.z + dismountAreaReach};
+          if (!world.hasBlockCollision(dismountBox) &&
+              world.worldBorder().isWithinBounds(dismountBox)) {
+            return location;
+          }
+        }
+      }
+    }
+  }
+  return Entity::getDismountLocationForPassenger(world, passenger);
 }
 bool Minecart::ignoreExplosion(World &) const { return false; }
 void Minecart::push(Entity &entity) {
@@ -1809,6 +1954,113 @@ std::string spawnerEntityIdOf(const std::optional<nbt::Tag> &spawnData) {
   return {};
 }
 
+const nbt::Tag *extractMinecartSpawnerEntityTag(const nbt::Tag &spawnData) {
+  if (!spawnData.isCompound())
+    return nullptr;
+  if (const nbt::Tag *entity = spawnData.get("entity");
+      entity && entity->isCompound()) {
+    return entity;
+  }
+  if (spawnData.get("id") != nullptr)
+    return &spawnData;
+  return nullptr;
+}
+
+std::optional<Vec3> minecartSpawnerExplicitPos(const nbt::Tag &spawnData) {
+  const nbt::Tag *pos = nullptr;
+  if (const nbt::Tag *entity = extractMinecartSpawnerEntityTag(spawnData))
+    pos = entity->get("Pos");
+  if (!pos && spawnData.isCompound())
+    pos = spawnData.get("Pos");
+  if (!pos || !pos->isList() || pos->asList().size() < 3)
+    return std::nullopt;
+  const auto coord = [](const nbt::Tag &v) -> double {
+    if (!v.isNumeric())
+      return 0.0;
+    return v.isInteger() ? static_cast<double>(v.asNumber()) : v.asReal();
+  };
+  return Vec3{coord(pos->asList()[0]), coord(pos->asList()[1]),
+              coord(pos->asList()[2])};
+}
+
+void injectMissingMinecartSpawnerPositions(nbt::Tag &entityTag, Vec3 spawnPos) {
+  if (!entityTag.isCompound())
+    return;
+  if (const nbt::Tag *existing = entityTag.get("Pos");
+      !existing || !existing->isList() || existing->asList().size() < 3) {
+    nbt::Tag posList = nbt::Tag::makeList(6);
+    posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.x));
+    posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.y));
+    posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.z));
+    entityTag.put("Pos", std::move(posList));
+  }
+  if (nbt::Tag *passengers = entityTag.get("Passengers");
+      passengers && passengers->isList()) {
+    for (nbt::Tag &p : passengers->asList()) {
+      injectMissingMinecartSpawnerPositions(p, spawnPos);
+    }
+  }
+}
+
+struct MinecartCustomSpawnRules {
+  int blockLightMin = 0;
+  int blockLightMax = 15;
+  int skyLightMin = 0;
+  int skyLightMax = 15;
+
+  bool isValidPosition(World &world, Pos pos) const {
+    const int blockLight = blockLightAt(world, pos);
+    const int effSkyLight =
+        std::max(0, skyLightAt(world, pos) - world.skyDarken);
+    return blockLight >= blockLightMin && blockLight <= blockLightMax &&
+           effSkyLight >= skyLightMin && effSkyLight <= skyLightMax;
+  }
+};
+
+std::optional<std::pair<int, int>>
+parseMinecartLightRange(const nbt::Tag *tag) {
+  if (!tag)
+    return std::make_pair(0, 15);
+  int minV = 0;
+  int maxV = 15;
+  if (tag->isInteger()) {
+    minV = maxV = static_cast<int>(tag->asNumber());
+  } else if (tag->isList() && tag->asList().size() == 2 &&
+             tag->asList()[0].isInteger() && tag->asList()[1].isInteger()) {
+    minV = static_cast<int>(tag->asList()[0].asNumber());
+    maxV = static_cast<int>(tag->asList()[1].asNumber());
+  } else if (tag->isCompound()) {
+    const nbt::Tag *minTag = tag->get("min_inclusive");
+    const nbt::Tag *maxTag = tag->get("max_inclusive");
+    if (!minTag || !maxTag || !minTag->isInteger() || !maxTag->isInteger())
+      return std::nullopt;
+    minV = static_cast<int>(minTag->asNumber());
+    maxV = static_cast<int>(maxTag->asNumber());
+  } else {
+    return std::nullopt;
+  }
+  if (minV < 0 || maxV > 15 || minV > maxV)
+    return std::nullopt;
+  return std::make_pair(minV, maxV);
+}
+
+std::optional<MinecartCustomSpawnRules>
+parseMinecartCustomSpawnRules(const nbt::Tag &spawnData) {
+  if (!spawnData.isCompound())
+    return std::nullopt;
+  const nbt::Tag *rulesTag = spawnData.get("custom_spawn_rules");
+  if (!rulesTag || !rulesTag->isCompound())
+    return std::nullopt;
+  const auto blockRange =
+      parseMinecartLightRange(rulesTag->get("block_light_limit"));
+  const auto skyRange =
+      parseMinecartLightRange(rulesTag->get("sky_light_limit"));
+  if (!blockRange || !skyRange)
+    return MinecartCustomSpawnRules{};
+  return MinecartCustomSpawnRules{blockRange->first, blockRange->second,
+                                  skyRange->first, skyRange->second};
+}
+
 } // namespace
 
 MinecartSpawnerEntity::MinecartSpawnerEntity(World &world, Vec3 pos)
@@ -1844,6 +2096,9 @@ void MinecartSpawnerEntity::resetDelay(World &world) {
       spawnData = *picked;
     }
   }
+  // Matches MinecartSpawner.broadcastEvent -> broadcastEntityEvent(this, 1)
+  // called from BaseSpawner.delay (MinecartSpawner.java:24-26, BaseSpawner.java:198).
+  world.broadcastEntityEvent(*this, static_cast<std::uint8_t>(1));
 }
 
 void MinecartSpawnerEntity::tick(World &world) {
@@ -1853,7 +2108,11 @@ void MinecartSpawnerEntity::tick(World &world) {
 }
 
 void MinecartSpawnerEntity::tickSpawner(World &world) {
-  const Vec3 center = position;
+  // Matches MinecartSpawner.java:45-48, 74-76 & BaseSpawner.java:85-187.
+  const Pos blockPos = blockPosition();
+  const Vec3 center{static_cast<double>(blockPos.x) + 0.5,
+                    static_cast<double>(blockPos.y) + 0.5,
+                    static_cast<double>(blockPos.z) + 0.5};
   const double range = static_cast<double>(requiredPlayerRange);
   bool nearPlayer = false;
   for (Entity *player : world.players()) {
@@ -1883,9 +2142,6 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
   }
 
   bool didSpawn = false;
-  const Pos blockPos{static_cast<int>(std::floor(position.x)),
-                     static_cast<int>(std::floor(position.y)),
-                     static_cast<int>(std::floor(position.z))};
   for (int count = 0; count < spawnCount; ++count) {
     if (!spawnData)
       break;
@@ -1894,53 +2150,77 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
       resetDelay(world);
       return;
     }
-    const double dx =
-        (world.random.nextDouble() - world.random.nextDouble()) *
-            static_cast<double>(spawnRange) +
-        0.5;
-    const double dy = static_cast<double>(world.random.nextInt(3) - 1);
-    const double dz =
-        (world.random.nextDouble() - world.random.nextDouble()) *
-            static_cast<double>(spawnRange) +
-        0.5;
-    const Vec3 spawnPos{std::floor(position.x) + dx,
-                        std::floor(position.y) + dy,
-                        std::floor(position.z) + dz};
+    const std::optional<Vec3> explicitPos =
+        minecartSpawnerExplicitPos(*spawnData);
+    const Vec3 spawnPos =
+        explicitPos.has_value()
+            ? *explicitPos
+            : Vec3{static_cast<double>(blockPos.x) +
+                       (world.random.nextDouble() - world.random.nextDouble()) *
+                           static_cast<double>(spawnRange) +
+                       0.5,
+                   static_cast<double>(blockPos.y + world.random.nextInt(3) - 1),
+                   static_cast<double>(blockPos.z) +
+                       (world.random.nextDouble() - world.random.nextDouble()) *
+                           static_cast<double>(spawnRange) +
+                       0.5};
     const EntityType *et = entityType(entId);
     if (et != nullptr) {
-      const Aabb testBox{spawnPos.x - et->width * 0.5, spawnPos.y,
-                         spawnPos.z - et->width * 0.5,
-                         spawnPos.x + et->width * 0.5,
-                         spawnPos.y + et->height,
-                         spawnPos.z + et->width * 0.5};
-      if (!world.noCollision(testBox))
+      if (!world.noCollision(
+              worldgen::spawnAabb(*et, spawnPos.x, spawnPos.y, spawnPos.z))) {
         continue;
+      }
+    } else {
+      const Pos fallbackPos{static_cast<int>(std::floor(spawnPos.x)),
+                            static_cast<int>(std::floor(spawnPos.y)),
+                            static_cast<int>(std::floor(spawnPos.z))};
+      const BlockState spawnState = world.getBlock(fallbackPos);
+      if (!spawnState.isAir() &&
+          !collisionShape(world, fallbackPos, spawnState).empty()) {
+        continue;
+      }
+    }
+
+    const Pos spawnBlockPos{static_cast<int>(std::floor(spawnPos.x)),
+                            static_cast<int>(std::floor(spawnPos.y)),
+                            static_cast<int>(std::floor(spawnPos.z))};
+    const auto customRules = parseMinecartCustomSpawnRules(*spawnData);
+    if (customRules.has_value()) {
+      if (et && !mobCategorySettings(et->category).friendly &&
+          world.difficulty == Difficulty::Peaceful) {
+        continue;
+      }
+      if (!customRules->isValidPosition(world, spawnBlockPos))
+        continue;
+    } else if (et != nullptr) {
+      if (!spawnCheckSpawnRules(*et, world, world.spawnRegistries,
+                                EntitySpawnReason::Spawner, spawnBlockPos,
+                                world.random)) {
+        continue;
+      }
     }
 
     std::shared_ptr<Entity> spawned;
     bool hasNoConfig = true;
     if (const nbt::Tag *rawEntity =
-            spawnData->isCompound() ? spawnData->get("entity") : nullptr;
-        rawEntity && rawEntity->isCompound()) {
+            extractMinecartSpawnerEntityTag(*spawnData)) {
       hasNoConfig = rawEntity->asCompound().size() == 1 &&
                     rawEntity->get("id") != nullptr &&
                     rawEntity->get("id")->isString();
       nbt::Tag entityTag = *rawEntity;
       if (!entityTag.get("id"))
         entityTag.put("id", nbt::Tag::makeString(entId));
-      nbt::Tag posList = nbt::Tag::makeList(6);
-      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.x));
-      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.y));
-      posList.asList().push_back(nbt::Tag::makeDouble(spawnPos.z));
-      entityTag.put("Pos", std::move(posList));
+      injectMissingMinecartSpawnerPositions(entityTag, spawnPos);
       auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
       if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity)
         spawned = std::move(decoded.entity);
     }
     if (!spawned)
       spawned = createEntityById(world, entId, spawnPos);
-    if (!spawned)
-      continue;
+    if (!spawned) {
+      resetDelay(world);
+      return;
+    }
 
     spawned->setPos(spawnPos);
     spawned->oldPosition = spawnPos;
@@ -1948,10 +2228,12 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
     spawned->pitch = 0.0f;
     spawned->setYHeadRot(spawned->yaw);
 
-    const Aabb nearbyBox{std::floor(position.x), std::floor(position.y),
-                         std::floor(position.z), std::floor(position.x) + 1.0,
-                         std::floor(position.y) + 1.0,
-                         std::floor(position.z) + 1.0};
+    const Aabb nearbyBox{static_cast<double>(blockPos.x),
+                         static_cast<double>(blockPos.y),
+                         static_cast<double>(blockPos.z),
+                         static_cast<double>(blockPos.x) + 1.0,
+                         static_cast<double>(blockPos.y) + 1.0,
+                         static_cast<double>(blockPos.z) + 1.0};
     const Aabb query = nearbyBox.inflate(static_cast<double>(spawnRange));
     int nearBy = 0;
     for (Entity *other : world.entitiesIn(query)) {
@@ -1967,8 +2249,11 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
     }
 
     if (auto *mob = dynamic_cast<Mob *>(spawned.get())) {
-      if (!mob->checkSpawnObstruction(world))
+      if ((!customRules.has_value() &&
+           !mob->checkSpawnRules(world, EntitySpawnReason::Spawner)) ||
+          !mob->checkSpawnObstruction(world)) {
         continue;
+      }
       if (hasNoConfig) {
         mob->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Spawner);
       }
@@ -1978,11 +2263,12 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
       resetDelay(world);
       return;
     }
+    for (const auto &passenger : spawned->getPassengers()) {
+      if (passenger)
+        entity_codec::addEntityTreeToWorld(world, passenger);
+    }
     world.levelEvent(2004, blockPos, 0);
-    world.gameEvent(GameEventId::EntityPlace,
-                    Pos{static_cast<int>(std::floor(spawnPos.x)),
-                        static_cast<int>(std::floor(spawnPos.y)),
-                        static_cast<int>(std::floor(spawnPos.z))},
+    world.gameEvent(GameEventId::EntityPlace, spawnBlockPos,
                     GameEventContext::of(spawned.get()));
     didSpawn = true;
   }

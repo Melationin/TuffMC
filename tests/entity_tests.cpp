@@ -13,6 +13,8 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 using namespace tuff;
@@ -1533,6 +1535,315 @@ void generalEntityCodecMotionNormalization() {
               close(decoded.entity->deltaMovement.z, 2.5),
           "general entity NBT zeros Motion components with |v| > 10.0");
 }
+
+void flushAgainstSlabStepUp() {
+  auto world = floorWorld();
+  world.setBlock({1, 64, 0}, defaultState("oak_slab"), 0);
+  auto zombie = createMob(world, "minecraft:zombie");
+  require(zombie != nullptr, "createMob(zombie) succeeds for slab step-up");
+  zombie->setPos(0.7, 64.0, 0.5); // width=0.6 -> maxX=1.0, flush against slab
+  zombie->onGround = true;
+  world.addEntity(zombie);
+
+  zombie->move(world, MoverType::Self, {0.5, 0.0, 0.0});
+  require(close(zombie->position.y, 64.5, 1.0e-4) &&
+              close(zombie->position.x, 1.2, 1.0e-4),
+          "grounded entity flush against a slab steps up onto it");
+}
+
+void worldBorderMovementAndStepUpCollisions() {
+  auto world = floorWorld();
+  for (int x = 3; x <= 6; ++x)
+    world.rawSetBlock({x, 63, 0}, defaultState("smooth_stone"));
+  world.worldBorder().setCenter(0.0, 0.0);
+  world.worldBorder().setSize(10.0); // X/Z in [-5.0, 5.0]
+
+  // Open-air movement must not bypass WorldBorder via the all-air fast path.
+  auto walker = createMob(world, "minecraft:zombie");
+  walker->setPos(4.4, 64.0, 0.5); // maxX = 4.7
+  walker->onGround = true;
+  world.addEntity(walker);
+  walker->move(world, MoverType::Self, {1.0, 0.0, 0.0});
+  require(walker->boundingBox().maxX <= 5.0 + 1.0e-5 &&
+              walker->horizontalCollision,
+          "WorldBorder blocks movement even in open air");
+
+  // Step-up against a slab behind the border must still respect WorldBorder.
+  world.setBlock({5, 64, 0}, defaultState("oak_slab"), 0);
+  auto stepper = createMob(world, "minecraft:zombie");
+  stepper->setPos(4.69, 64.0, 0.5); // maxX = 4.99, inside border
+  stepper->onGround = true;
+  world.addEntity(stepper);
+  stepper->move(world, MoverType::Self, {0.5, 0.0, 0.0});
+  require(stepper->boundingBox().maxX <= 5.0 + 1.0e-5,
+          "WorldBorder blocks step-up past border boundary");
+}
+
+void fastFallResetProbe() {
+  // Water at y=67; zombie falls from y=69.0 to y=64.5 (final box [64.5, 66.45]
+  // is completely below y=67, so only the fast-fall clip probe touches water).
+  auto world = floorWorld();
+  world.setBlock({0, 67, 0}, defaultState("water"), 0);
+  auto waterFaller = createMob(world, "minecraft:zombie");
+  waterFaller->setPos(0.5, 69.0, 0.5);
+  waterFaller->fallDistance = 10.0;
+  world.addEntity(waterFaller);
+  waterFaller->move(world, MoverType::Self, {0.0, -4.5, 0.0});
+  require(!waterFaller->isInWater() &&
+              close(waterFaller->fallDistance, 4.5, 1.0e-4),
+          "fast-fall probe resets fallDistance when clipping through water");
+
+  auto airWorld = floorWorld();
+  auto airFaller = createMob(airWorld, "minecraft:zombie");
+  airFaller->setPos(0.5, 69.0, 0.5);
+  airFaller->fallDistance = 10.0;
+  airWorld.addEntity(airFaller);
+  airFaller->move(airWorld, MoverType::Self, {0.0, -4.5, 0.0});
+  require(close(airFaller->fallDistance, 14.5, 1.0e-4),
+          "fast-fall probe preserves fallDistance through air");
+}
+
+void eyeImmersionAndFluidPushingParity() {
+  // 1. Eye immersion uses exact position.y + eyeHeight() (no -0.11111111).
+  auto eyeWorld = floorWorld();
+  eyeWorld.setBlock({0, 65, 0}, defaultState("water"), 0);
+  auto zombie = createMob(eyeWorld, "minecraft:zombie");
+  const double eh = zombie->eyeHeight();
+  eyeWorld.addEntity(zombie);
+
+  // Water surface at (0, 65, 0) is 65 + 8/9 ~= 65.8889.
+  // eyeY = 65.94 is above water surface (old -0.1111 offset would have been submerged).
+  zombie->setPos(0.5, 65.94 - eh, 0.5);
+  zombie->updateFluidInteraction(eyeWorld);
+  require(!zombie->isEyeInWater(),
+          "eye immersion samples exact eyeY without stale -0.11111111 offset");
+
+  zombie->setPos(0.5, 65.86 - eh, 0.5);
+  zombie->updateFluidInteraction(eyeWorld);
+  require(zombie->isEyeInWater(),
+          "eye immersion triggers once exact eyeY is at or below fluid surface");
+
+  // 2. Vehicle getFluidInteractionBoxForPassenger override and isPushedByFluid().
+  struct DrySeatVehicle final : public Entity {
+    explicit DrySeatVehicle() : Entity("minecraft:minecart") {}
+    void tick(World &) override {}
+    std::optional<Aabb>
+    getFluidInteractionBoxForPassenger(const Entity &passenger) const override {
+      const Aabb b = passenger.boundingBox().deflate(0.001);
+      return Aabb{b.minX, 66.0, b.minZ, b.maxX, std::max(66.1, b.maxY), b.maxZ};
+    }
+  };
+  struct UnpushedFluidEntity final : public Entity {
+    explicit UnpushedFluidEntity() : Entity("minecraft:pig") {}
+    void tick(World &) override {}
+    bool isPushedByFluid() const override { return false; }
+  };
+
+  auto flowWorld = floorWorld();
+  flowWorld.setBlock({0, 64, 0}, defaultState("water"), 0);
+  flowWorld.setBlock({1, 64, 0}, defaultState("water").with("level", "2"), 0);
+
+  auto dryVehicle = std::make_shared<DrySeatVehicle>();
+  dryVehicle->setPos(0.5, 64.0, 0.5);
+  flowWorld.addEntity(dryVehicle);
+  auto rider = createMob(flowWorld, "minecraft:zombie");
+  rider->setPos(0.5, 64.0, 0.5);
+  flowWorld.addEntity(rider);
+  require(rider->startRiding(*dryVehicle, true, false),
+          "rider mounts DrySeatVehicle");
+  rider->updateFluidInteraction(flowWorld);
+  require(!rider->isInWater(),
+          "vehicle getFluidInteractionBoxForPassenger overrides passenger fluid box");
+  rider->stopRiding();
+
+  auto pushed = createMob(flowWorld, "minecraft:zombie");
+  pushed->setPos(1.5, 64.0, 0.5);
+  flowWorld.addEntity(pushed);
+  pushed->deltaMovement = {};
+  pushed->updateFluidInteraction(flowWorld);
+  require(pushed->isInWater() && pushed->deltaMovement.x > 0.0,
+          "default entity with isPushedByFluid()==true is pushed by water current");
+
+  auto unpushed = std::make_shared<UnpushedFluidEntity>();
+  unpushed->setPos(1.5, 64.0, 0.5);
+  flowWorld.addEntity(unpushed);
+  unpushed->deltaMovement = {};
+  unpushed->updateFluidInteraction(flowWorld);
+  require(unpushed->isInWater() && close(unpushed->deltaMovement.x, 0.0) &&
+              close(unpushed->deltaMovement.z, 0.0),
+          "entity with isPushedByFluid()==false detects fluid without current push");
+}
+
+void entityIsFreeAndDefaultDismountLocation() {
+  auto world = floorWorld();
+  world.setBlock({1, 64, 0}, defaultState("stone"), 0);
+  world.setBlock({-1, 64, 0}, defaultState("water"), 0);
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos(0.5, 64.0, 0.5);
+  world.addEntity(zombie);
+
+  require(zombie->isFree(world, 0.0, 0.0, 0.0),
+          "Entity::isFree returns true in open air");
+  require(!zombie->isFree(world, 1.0, 0.0, 0.0),
+          "Entity::isFree returns false when offset intersects solid block");
+  require(!zombie->isFree(world, -1.0, 0.0, 0.0),
+          "Entity::isFree returns false when offset intersects liquid");
+
+  struct PlainVehicle final : public Entity {
+    explicit PlainVehicle() : Entity("minecraft:pig") {}
+    void tick(World &) override {}
+  };
+  auto vehicle = std::make_shared<PlainVehicle>();
+  vehicle->setPos(2.25, 64.0, -1.5);
+  const Vec3 dismount = vehicle->getDismountLocationForPassenger(world, *zombie);
+  require(close(dismount.x, 2.25) &&
+              close(dismount.y, vehicle->boundingBox().maxY) &&
+              close(dismount.z, -1.5),
+          "default Entity::getDismountLocationForPassenger returns (x, maxY, z)");
+}
+
+void insideBlockAxisOrderAndCustomShape() {
+  // 1. EndPortalBlock custom entity-inside collision shape: y in [6/16, 12/16].
+  auto portalWorld = floorWorld();
+  portalWorld.setBlock({0, 64, 0}, defaultState("end_portal"), 0);
+
+  auto belowItem = std::make_shared<ItemEntity>(
+      portalWorld, Vec3{0.5, 64.0, 0.5}, itemStack("minecraft:stone", 1));
+  belowItem->oldPosition = belowItem->position;
+  portalWorld.addEntity(belowItem);
+  belowItem->applyEffectsFromBlocks(portalWorld);
+  require(!belowItem->portalProcess().active,
+          "item strictly below EndPortalBlock slab (y in [0, 0.25]) does not trigger portal");
+
+  auto aboveItem = std::make_shared<ItemEntity>(
+      portalWorld, Vec3{0.5, 64.8, 0.5}, itemStack("minecraft:stone", 1));
+  aboveItem->oldPosition = aboveItem->position;
+  portalWorld.addEntity(aboveItem);
+  aboveItem->applyEffectsFromBlocks(portalWorld);
+  require(!aboveItem->portalProcess().active,
+          "item strictly above EndPortalBlock slab (y in [0.8, 1.05]) does not trigger portal");
+
+  auto insideItem = std::make_shared<ItemEntity>(
+      portalWorld, Vec3{0.5, 64.4, 0.5}, itemStack("minecraft:stone", 1));
+  insideItem->oldPosition = insideItem->position;
+  portalWorld.addEntity(insideItem);
+  insideItem->applyEffectsFromBlocks(portalWorld);
+  require(insideItem->portalProcess().active &&
+              insideItem->portalProcess().kind == PortalKind::EndPortal,
+          "item overlapping EndPortalBlock slab (y in [0.375, 0.75]) triggers portal");
+
+  // Moving sweep at y=64.8 across (0, 64, 0) must also respect the portal slab.
+  auto sweepItem = std::make_shared<ItemEntity>(
+      portalWorld, Vec3{-0.5, 64.8, 0.5}, itemStack("minecraft:stone", 1));
+  sweepItem->oldPosition = sweepItem->position;
+  portalWorld.addEntity(sweepItem);
+  sweepItem->move(portalWorld, MoverType::Self, {2.0, 0.0, 0.0});
+  sweepItem->applyEffectsFromBlocks(portalWorld);
+  require(!sweepItem->portalProcess().active,
+          "moving sweep above EndPortalBlock slab does not trigger portal");
+
+  // 2. Axis replay order: |Z| > |X| > |Y| replays Y -> Z -> X.
+  auto axisWorld = floorWorld();
+  axisWorld.setBlock({0, 64, 2}, defaultState("fire"), 0);
+  auto runner = createMob(axisWorld, "minecraft:zombie");
+  runner->setPos(0.5, 64.0, 0.5);
+  runner->oldPosition = runner->position;
+  axisWorld.addEntity(runner);
+  runner->move(axisWorld, MoverType::Self, {1.0, 0.0, 2.0});
+  runner->applyEffectsFromBlocks(axisWorld);
+  require(runner->isOnFire(),
+          "|Z| > |X| > |Y| replays Y -> Z -> X and hits fire at (0, 64, 2)");
+}
+
+void smallVerticalCollisionAndNonAuthoritativeGround() {
+  auto world = floorWorld();
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos(0.5, 64.0, 0.5);
+  zombie->onGround = false;
+  world.addEntity(zombie);
+
+  // Downward movement smaller than COLLISION_EPS (1e-5) must still register exact Y collision.
+  zombie->move(world, MoverType::Self, {0.0, -1.0e-6, 0.0});
+  require(zombie->verticalCollision && zombie->verticalCollisionBelow &&
+              zombie->onGround,
+          "small vertical collision (-1e-6) uses exact delta.y != movement.y");
+
+  // Non-local-authoritative entity (ServerPlayer) with delta.y == 0 preserves onGround.
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "P2");
+  player->onGround = true;
+  world.addEntity(player);
+  player->move(world, MoverType::Self, {0.2, 0.0, 0.0});
+  require(player->onGround,
+          "client-authoritative player preserves onGround on zero-Y move");
+}
+
+void hitGroundSupportingStateAndMountDismountVibrations() {
+  auto world = floorWorld();
+  world.setBlock({0, 64, 0}, defaultState("white_carpet"), 0);
+
+  struct CapturedEvent {
+    GameEventId id;
+    Vec3 pos;
+    Entity *source = nullptr;
+    std::optional<BlockState> state;
+  };
+  std::vector<CapturedEvent> events;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                            const GameEventContext &ctx) {
+    events.push_back({id, pos, ctx.sourceEntity, ctx.affectedState});
+  };
+
+  // HIT_GROUND should report mainSupportingBlockPos state (white_carpet), not getOnPosLegacy (smooth_stone).
+  auto jumper = createMob(world, "minecraft:zombie");
+  jumper->setPos(0.5, 65.5, 0.5);
+  world.addEntity(jumper);
+  jumper->move(world, MoverType::Self, {0.0, -1.5, 0.0});
+  require(std::any_of(events.begin(), events.end(),
+                      [&](const CapturedEvent &e) {
+                        return e.id == GameEventId::HitGround &&
+                               e.source == jumper.get() &&
+                               e.state.has_value() &&
+                               e.state->is(Blocks::WHITE_CARPET);
+                      }),
+          "HitGround uses recorded supporting block state (white_carpet)");
+
+  // Mount & dismount vibrations.
+  events.clear();
+  auto cart = std::make_shared<Minecart>(world, Vec3{1.5, 64.0, 0.5});
+  world.addEntity(cart);
+  require(jumper->startRiding(*cart, true, true), "zombie mounts minecart");
+  require(std::any_of(events.begin(), events.end(),
+                      [&](const CapturedEvent &e) {
+                        return e.id == GameEventId::EntityMount &&
+                               e.source == jumper.get() &&
+                               close(e.pos.x, cart->position.x) &&
+                               close(e.pos.y, cart->position.y) &&
+                               close(e.pos.z, cart->position.z);
+                      }),
+          "startRiding(sendEvent=true) emits EntityMount at vehicle position");
+
+  events.clear();
+  jumper->stopRiding();
+  require(std::any_of(events.begin(), events.end(),
+                      [&](const CapturedEvent &e) {
+                        return e.id == GameEventId::EntityDismount &&
+                               e.source == jumper.get() &&
+                               close(e.pos.x, cart->position.x) &&
+                               close(e.pos.y, cart->position.y) &&
+                               close(e.pos.z, cart->position.z);
+                      }),
+          "removeVehicle emits EntityDismount at former vehicle position");
+
+  // sendEvent=false must not emit EntityMount; unloading must not emit EntityDismount.
+  events.clear();
+  require(jumper->startRiding(*cart, true, false),
+          "zombie mounts minecart silently with sendEvent=false");
+  require(events.empty(), "startRiding(sendEvent=false) emits no vibration");
+
+  jumper->onUnloadFromWorld(world);
+  jumper->stopRiding();
+  require(events.empty(), "dismounting during unload emits no EntityDismount");
+}
 } // namespace
 
 int main() {
@@ -1585,6 +1896,14 @@ int main() {
     experienceOrbMendingOddDurability();
     mobCanPickUpLootEquip();
     generalEntityCodecMotionNormalization();
+    flushAgainstSlabStepUp();
+    worldBorderMovementAndStepUpCollisions();
+    fastFallResetProbe();
+    eyeImmersionAndFluidPushingParity();
+    entityIsFreeAndDefaultDismountLocation();
+    insideBlockAxisOrderAndCustomShape();
+    smallVerticalCollisionAndNonAuthoritativeGround();
+    hitGroundSupportingStateAndMountDismountVibrations();
     std::cout << "entity tests passed\n";
     return 0;
   } catch (const std::exception &e) {

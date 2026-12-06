@@ -291,9 +291,12 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
       const Pos onPos = getOnPosLegacy(world);
       const BlockState onState = world.getBlock(onPos);
       onState.block().fallOn(world, onPos, onState, *this, fallDistance);
-      const BlockState hitState = mainSupportingBlockPos.has_value()
-                                      ? world.getBlock(*mainSupportingBlockPos)
-                                      : onState;
+      BlockState hitState = onState;
+      if (mainSupportingBlockPos.has_value()) {
+        const BlockState supportState = world.getBlock(*mainSupportingBlockPos);
+        if (!supportState.isAir())
+          hitState = supportState;
+      }
       world.gameEvent(GameEventId::HitGround, position,
                       GameEventContext::of(this, hitState));
     }
@@ -686,6 +689,8 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
   entityColliders.clear();
   const Aabb swept = box.expandTowards(movement);
   world.collectEntityCollisions(this, swept, entityColliders);
+  const std::size_t entityColliderCount = entityColliders.size();
+  world.collectWorldBorderCollisions(this, swept, entityColliders);
   if (entityColliders.empty() && !world.hasMovingPistons()) {
     const int x0 = floorToInt(swept.minX) - 1;
     const int y0 = floorToInt(swept.minY) - 1;
@@ -747,9 +752,13 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
       if (!onGroundAfterCollision)
         stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
       world.collectCollisionBoxes(stepUpBox, colliders);
-      if (!entityColliders.empty()) {
-        world.collectEntityCollisions(this, stepUpBox, colliders);
+      if (entityColliderCount > 0) {
+        colliders.insert(
+            colliders.end(), entityColliders.begin(),
+            entityColliders.begin() +
+                static_cast<std::ptrdiff_t>(entityColliderCount));
       }
+      world.collectWorldBorderCollisions(this, stepUpBox, colliders);
       const auto candidates = collectCandidateStepUpHeights(
           groundedBox, colliders, maxStep, static_cast<float>(movementStep.y));
       for (float h : candidates) {
@@ -792,9 +801,10 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   const double resolvedLenSqr = resolved.lengthSqr();
   if (resolvedLenSqr > EPS || (movement - resolved).lengthSqr() < EPS) {
     if (fallDistance != 0.0 && resolvedLenSqr >= 1.0) {
-      const double checkDist = std::min(std::sqrt(resolvedLenSqr), 8.0);
-      const Vec3 dir = resolved * (checkDist / std::sqrt(resolvedLenSqr));
-      if (world.clip(position, position + dir))
+      const double resolvedLen = std::sqrt(resolvedLenSqr);
+      const double checkDist = std::min(resolvedLen, 8.0);
+      const Vec3 checkTo = position + resolved * (checkDist / resolvedLen);
+      if (world.clipFallDamageResetting(position, checkTo, this).hit)
         resetFallDistance();
     }
     const Vec3 oldPos = position;
@@ -812,10 +822,12 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   const bool xCollision = std::abs(movement.x - resolved.x) > COLLISION_EPS;
   const bool zCollision = std::abs(movement.z - resolved.z) > COLLISION_EPS;
   horizontalCollision = xCollision || zCollision;
-  verticalCollision = std::abs(movement.y - resolved.y) > COLLISION_EPS;
-  verticalCollisionBelow = verticalCollision && movement.y < 0;
-  setOnGroundWithMovement(world, verticalCollisionBelow, horizontalCollision,
-                          resolved);
+  if (std::abs(movement.y) > 0.0 || isLocalInstanceAuthoritative()) {
+    verticalCollision = movement.y != resolved.y;
+    verticalCollisionBelow = verticalCollision && movement.y < 0.0;
+    setOnGroundWithMovement(world, verticalCollisionBelow, horizontalCollision,
+                            resolved);
+  }
   checkFallDamage(world, resolved.y, onGround);
   minorHorizontalCollision = false;
   if (horizontalCollision) {
@@ -988,7 +1000,14 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
                                     bool ignoreCurrent) {
   water_.reset();
   lava_.reset();
-  const Aabb box = entity.boundingBox().deflate(0.001);
+  Aabb box = entity.boundingBox().deflate(0.001);
+  if (auto veh = entity.getVehicle()) {
+    if (auto overrideBox = veh->getFluidInteractionBoxForPassenger(entity)) {
+      box = *overrideBox;
+    }
+  }
+  if (box.minX >= box.maxX || box.minY >= box.maxY || box.minZ >= box.maxZ)
+    return;
   const int x0 = static_cast<int>(std::floor(box.minX));
   const int y0 = static_cast<int>(std::floor(box.minY));
   const int z0 = static_cast<int>(std::floor(box.minZ));
@@ -1107,10 +1126,13 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
   }
 }
 bool Entity::updateFluidHeightAndDoFluidPushing(World &world, bool lava) {
-  fluidInteraction_.update(world, *this, false);
-  const double scale =
-      lava ? (world.fastLava ? 0.007 : 0.0023333333333333335) : 0.014;
-  fluidInteraction_.applyCurrentTo(lava, *this, scale);
+  const bool pushed = isPushedByFluid();
+  fluidInteraction_.update(world, *this, !pushed);
+  if (pushed) {
+    const double scale =
+        lava ? (world.fastLava ? 0.007 : 0.0023333333333333335) : 0.014;
+    fluidInteraction_.applyCurrentTo(lava, *this, scale);
+  }
   return fluidInteraction_.isInFluid(lava);
 }
 void Entity::doWaterSplashEffect(World &world) {
@@ -1118,12 +1140,12 @@ void Entity::doWaterSplashEffect(World &world) {
   world.gameEvent(GameEventId::Splash, position, GameEventContext::of(this));
 }
 bool Entity::updateFluidInteraction(World &world) {
-  const bool ignoreCurrent = isPassenger();
-  fluidInteraction_.update(world, *this, ignoreCurrent);
+  const bool pushed = isPushedByFluid();
+  fluidInteraction_.update(world, *this, !pushed);
   const bool inWater = fluidInteraction_.isInFluid(false);
   const bool inLava = fluidInteraction_.isInFluid(true);
   if (inWater) {
-    fallDistance = 0.0;
+    resetFallDistance();
     if (!wasTouchingWater && !firstTick_) {
       doWaterSplashEffect(world);
     }
@@ -1132,7 +1154,7 @@ bool Entity::updateFluidInteraction(World &world) {
   } else {
     wasTouchingWater = false;
   }
-  if (!ignoreCurrent) {
+  if (pushed) {
     if (inWater)
       fluidInteraction_.applyCurrentTo(false, *this, 0.014);
     if (inLava)
@@ -1168,6 +1190,20 @@ bool Entity::isInRain(const World &world) const {
   return world.isRainingAt(pos) ||
          world.isRainingAt(Pos{pos.x, floorToInt(boundingBox().maxY), pos.z});
 }
+bool Entity::isFree(World &world, double dx, double dy, double dz) const {
+  const Aabb moved = boundingBox().move(dx, dy, dz);
+  return world.noCollision(this, moved) && !world.containsAnyLiquid(moved);
+}
+bool Entity::isClientAuthoritative() const {
+  if (isPlayer())
+    return true;
+  if (auto passenger = getControllingPassenger())
+    return passenger->isClientAuthoritative();
+  return false;
+}
+bool Entity::isLocalInstanceAuthoritative() const {
+  return !isClientAuthoritative();
+}
 void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
   if (!stack.empty())
     world.spawnItemAt(position, stack);
@@ -1198,7 +1234,6 @@ void Entity::positionRider(Entity &passenger) {
                    target.z - offset.z);
 }
 bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
-  (void)sendEvent;
   if (&vehicle == vehicle_.lock().get())
     return false;
   if (!vehicle.couldAcceptPassenger())
@@ -1219,6 +1254,12 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
   hasVehicle_ = true;
   syncSectionPushState();
   vehicle.addPassenger(*this);
+  if (sendEvent) {
+    if (World *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr()) {
+      w->gameEvent(GameEventId::EntityMount, vehicle.position,
+                   GameEventContext::of(this));
+    }
+  }
   // 26.1 Mob.startRiding (Mob.java:1280-1286): drop leash when a mob mounts.
   if (auto *mob = dynamic_cast<Mob *>(this);
       mob && (mob->isLeashed() || hasLeash())) {
@@ -1237,12 +1278,22 @@ void Entity::removeVehicle() {
     hasVehicle_ = false;
     syncSectionPushState();
     old->removePassenger(*this);
+    if (!unloading_ && lastWorld_ != nullptr) {
+      lastWorld_->gameEvent(GameEventId::EntityDismount, old->position,
+                            GameEventContext::of(this));
+    }
   } else {
     hasVehicle_ = false;
     syncSectionPushState();
   }
 }
 void Entity::stopRiding() { removeVehicle(); }
+Vec3 Entity::getDismountLocationForPassenger(
+    World &world, const LivingEntity &passenger) const {
+  (void)world;
+  (void)passenger;
+  return {position.x, boundingBox().maxY, position.z};
+}
 void Entity::ejectPassengers() {
   for (std::size_t i = passengers_.size(); i > 0; --i) {
     if (auto p = passengers_[i - 1].lock())

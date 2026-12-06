@@ -1,15 +1,69 @@
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numbers>
 
 namespace tuff {
+namespace {
+
+double boatVoxelShapeMaxYBlocks(const VoxelShape &shape) noexcept {
+  if (shape.empty())
+    return -std::numeric_limits<double>::infinity();
+  double maxY = -std::numeric_limits<double>::infinity();
+  for (const ShapeBox &box : shape)
+    maxY = std::max(maxY, box.y1 / 16.0);
+  return maxY;
+}
+
+// 26.1 BlockGetter.getBlockFloorHeight(BlockPos)
+double boatBlockFloorHeight(World &world, Pos pos) {
+  if (!world.isLoaded(pos))
+    return -std::numeric_limits<double>::infinity();
+  const VoxelShape shape = collisionShape(world, pos, world.getBlock(pos));
+  if (!shape.empty())
+    return boatVoxelShapeMaxYBlocks(shape);
+  const Pos below = pos.relative(Direction::Down);
+  if (!world.isLoaded(below))
+    return -std::numeric_limits<double>::infinity();
+  const double belowMaxY =
+      boatVoxelShapeMaxYBlocks(collisionShape(world, below, world.getBlock(below)));
+  return belowMaxY >= 1.0 ? belowMaxY - 1.0
+                          : -std::numeric_limits<double>::infinity();
+}
+
+bool boatIsBlockFloorValid(double floorHeight) noexcept {
+  return !std::isinf(floorHeight) && floorHeight < 1.0;
+}
+
+// 26.1 Entity.getCollisionHorizontalEscapeVector(double, double, float)
+Vec3 boatHorizontalEscapeVector(double colliderWidth, double collidingWidth,
+                                float directionDegrees) noexcept {
+  const double distance =
+      (colliderWidth + collidingWidth + static_cast<double>(1.0e-5f)) / 2.0;
+  const float rad =
+      directionDegrees * static_cast<float>(std::numbers::pi / 180.0);
+  const float directionX = -std::sin(rad);
+  const float directionZ = std::cos(rad);
+  const float scale = std::max(std::abs(directionX), std::abs(directionZ));
+  if (scale <= 0.0f)
+    return {};
+  return {static_cast<double>(directionX) * distance /
+              static_cast<double>(scale),
+          0.0,
+          static_cast<double>(directionZ) * distance /
+              static_cast<double>(scale)};
+}
+
+} // namespace
 
 int ContainerEntity::comparatorSignal() const {
   const int size = containerSize();
@@ -142,6 +196,24 @@ void AbstractBoat::setPaddleState(bool left, bool right) {
   syncDataFields();
 }
 
+std::optional<Aabb>
+AbstractBoat::getFluidInteractionBoxForPassenger(const Entity &passenger) const {
+  // Matches AbstractBoat.modifyPassengerFluidInteractionBox (AbstractBoat.java:773-785):
+  // when submerged, do not clip; when surfaced, clip minY to hull top (or
+  // return an empty box when the passenger sits completely below hull maxY).
+  if (status_ == Status::UnderWater || status_ == Status::UnderFlowingWater) {
+    return std::nullopt;
+  }
+  const Aabb passengerBox = passenger.boundingBox().deflate(0.001);
+  const Aabb boatBox = boundingBox();
+  if (boatBox.maxY >= passengerBox.maxY) {
+    return Aabb{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  }
+  const double minY = std::max(passengerBox.minY, boatBox.maxY);
+  return Aabb{passengerBox.minX, minY, passengerBox.minZ,
+              passengerBox.maxX, passengerBox.maxY, passengerBox.maxZ};
+}
+
 std::shared_ptr<Entity> AbstractBoat::getControllingPassenger() const {
   if (!passengers_.empty()) {
     if (auto first = passengers_.front().lock();
@@ -153,10 +225,13 @@ std::shared_ptr<Entity> AbstractBoat::getControllingPassenger() const {
 }
 
 Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
-                                               EntityDimensions,
+                                               EntityDimensions dims,
                                                float scale) const {
   (void)scale;
-  float offset = 0.0f;
+  // Matches AbstractBoat.getPassengerAttachmentPoint (AbstractBoat.java:139-155):
+  // single passenger uses singlePassengerXOffset() (0.0f Boat, 0.15f ChestBoat);
+  // multi-passenger uses 0.2f / -0.6f (+0.2f for Animal); Y uses rideHeight(dims).
+  float offset = singlePassengerXOffset();
   if (passengers_.size() > 1) {
     int idx = 0;
     for (std::size_t i = 0; i < passengers_.size(); ++i) {
@@ -166,9 +241,64 @@ Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
       }
     }
     offset = (idx == 0) ? 0.2f : -0.6f;
+    if (dynamic_cast<const Animal *>(&passenger) != nullptr) {
+      offset += 0.2f;
+    }
   }
   const double rad = static_cast<double>(yaw) * std::numbers::pi / 180.0;
-  return {-std::sin(rad) * offset, rideHeightOffset(), std::cos(rad) * offset};
+  return {-std::sin(rad) * static_cast<double>(offset), rideHeight(dims),
+          std::cos(rad) * static_cast<double>(offset)};
+}
+
+Vec3 AbstractBoat::getDismountLocationForPassenger(
+    World &world, const LivingEntity &passenger) const {
+  // Matches AbstractBoat.getDismountLocationForPassenger (AbstractBoat.java:629-659).
+  const Vec3 direction = boatHorizontalEscapeVector(
+      static_cast<double>(dimensions().width) * std::numbers::sqrt2,
+      static_cast<double>(passenger.dimensions().width), passenger.yaw);
+  const double targetX = position.x + direction.x;
+  const double targetZ = position.z + direction.z;
+  const Pos targetBlockPos{static_cast<int>(std::floor(targetX)),
+                           static_cast<int>(std::floor(boundingBox().maxY)),
+                           static_cast<int>(std::floor(targetZ))};
+  const Pos belowBlockPos = targetBlockPos.relative(Direction::Down);
+  if (!entity_internal::isWaterFluidState(
+          resolveEntityFluidState(world.getBlock(belowBlockPos)))) {
+    std::vector<Vec3> targets;
+    targets.reserve(2);
+    const double targetFloor = boatBlockFloorHeight(world, targetBlockPos);
+    if (boatIsBlockFloorValid(targetFloor)) {
+      targets.push_back(
+          {targetX, static_cast<double>(targetBlockPos.y) + targetFloor,
+           targetZ});
+    }
+    const double belowFloor = boatBlockFloorHeight(world, belowBlockPos);
+    if (boatIsBlockFloorValid(belowFloor)) {
+      targets.push_back(
+          {targetX, static_cast<double>(belowBlockPos.y) + belowFloor,
+           targetZ});
+    }
+    const std::array<Pose, 3> playerPoses{Pose::Standing, Pose::Crouching,
+                                          Pose::Swimming};
+    const std::size_t poseCount = passenger.isPlayer() ? 3u : 1u;
+    for (std::size_t pi = 0; pi < poseCount; ++pi) {
+      const EntityDimensions pDims = passenger.getDimensions(playerPoses[pi]);
+      const double halfW = static_cast<double>(pDims.width) / 2.0;
+      for (const Vec3 &target : targets) {
+        const Aabb box{target.x - halfW,
+                       target.y,
+                       target.z - halfW,
+                       target.x + halfW,
+                       target.y + static_cast<double>(pDims.height),
+                       target.z + halfW};
+        if (!world.hasBlockCollision(box) &&
+            world.worldBorder().isWithinBounds(box)) {
+          return target;
+        }
+      }
+    }
+  }
+  return Entity::getDismountLocationForPassenger(world, passenger);
 }
 
 void AbstractBoat::push(Entity &entity) {

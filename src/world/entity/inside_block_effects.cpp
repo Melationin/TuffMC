@@ -38,22 +38,12 @@ void applyBuiltinEffect(InsideBlockEffectType type, Entity &entity,
   }
 }
 
+// Matches Direction.axisStepOrder(Vec3) (Direction.java:48-49, 381-383):
+// always Y first, then Z -> X when |x| < |z|, otherwise X -> Z.
 std::array<int, 3> axisStepOrder(Vec3 movement) {
-  const double x = std::abs(movement.x);
-  const double y = std::abs(movement.y);
-  const double z = std::abs(movement.z);
-  if (x < z) {
-    if (y < x)
-      return {1, 0, 2};
-    if (z < y)
-      return {0, 2, 1};
-    return {0, 1, 2};
-  }
-  if (y < z)
-    return {1, 2, 0};
-  if (x < y)
-    return {2, 0, 1};
-  return {2, 1, 0};
+  return std::abs(movement.x) < std::abs(movement.z)
+             ? std::array<int, 3>{1, 2, 0}
+             : std::array<int, 3>{1, 0, 2};
 }
 
 template <class F>
@@ -269,6 +259,67 @@ bool collidedAlongVector(const Aabb &fromBox, Vec3 vector,
                  inflated.maxY, inflated.maxZ});
 }
 
+// Matches BlockBehaviour.getEntityInsideCollisionShape (26.1) and all 5 vanilla
+// block overrides:
+// - EndPortalBlock (EndPortalBlock.java:34, 56-58): state.getShape (y in [6,12]/16)
+// - TripWireBlock (TripWireBlock.java:43-44, 145-147): state.getShape
+// - LavaCauldronBlock (LavaCauldronBlock.java:19-20, 42-44): cauldron + column(12, 4, 15)
+// - LayeredCauldronBlock (LayeredCauldronBlock.java:42-44, 80-82): cauldron + column(12, 4, 6 + 3*level)
+// - PowderSnowBlock (PowderSnowBlock.java:110-113): collisionShape(entity), else full cube
+bool hasCustomEntityInsideShape(const BlockState &state) noexcept {
+  const Block &b = state.block();
+  return &b == &Blocks::END_PORTAL || &b == &Blocks::TRIPWIRE ||
+         &b == &Blocks::LAVA_CAULDRON || &b == &Blocks::WATER_CAULDRON ||
+         &b == &Blocks::POWDER_SNOW_CAULDRON || &b == &Blocks::POWDER_SNOW;
+}
+
+bool collidedWithEntityInsideShape(World &world, Pos pos,
+                                   const BlockState &state,
+                                   const Entity &entity, const Aabb &fromBox,
+                                   Vec3 travel) {
+  if (state.isAir())
+    return false;
+  if (!hasCustomEntityInsideShape(state)) {
+    const Aabb cellBox{double(pos.x),     double(pos.y),     double(pos.z),
+                       double(pos.x + 1), double(pos.y + 1), double(pos.z + 1)};
+    return collidedAlongVector(fromBox, travel, cellBox);
+  }
+  const Block &b = state.block();
+  VoxelShape shape;
+  if (&b == &Blocks::END_PORTAL || &b == &Blocks::TRIPWIRE) {
+    shape = outlineShape(state);
+  } else if (&b == &Blocks::LAVA_CAULDRON) {
+    shape = outlineShape(state);
+    shape.push_back(ShapeBox{2.0, 4.0, 2.0, 14.0, 15.0, 14.0});
+  } else if (&b == &Blocks::WATER_CAULDRON ||
+             &b == &Blocks::POWDER_SNOW_CAULDRON) {
+    shape = outlineShape(state);
+    const int level =
+        std::clamp(static_cast<int>(propertyValue(state, PropertyKind::Level, 1)),
+                   1, 3);
+    shape.push_back(ShapeBox{2.0, 4.0, 2.0, 14.0, 6.0 + 3.0 * level, 14.0});
+  } else if (&b == &Blocks::POWDER_SNOW) {
+    shape = collisionShape(world, pos, state, CollisionContext::of(&entity));
+    if (shape.empty()) {
+      const Aabb cellBox{double(pos.x),     double(pos.y),
+                         double(pos.z),     double(pos.x + 1),
+                         double(pos.y + 1), double(pos.z + 1)};
+      return collidedAlongVector(fromBox, travel, cellBox);
+    }
+  }
+  for (const ShapeBox &part : shape) {
+    const Aabb partBox{double(pos.x) + part.x0 / 16.0,
+                       double(pos.y) + part.y0 / 16.0,
+                       double(pos.z) + part.z0 / 16.0,
+                       double(pos.x) + part.x1 / 16.0,
+                       double(pos.y) + part.y1 / 16.0,
+                       double(pos.z) + part.z1 / 16.0};
+    if (collidedAlongVector(fromBox, travel, partBox))
+      return true;
+  }
+  return false;
+}
+
 void applyFluidEntityInside(const FluidState &fs, Entity &entity,
                             InsideBlockEffectApplier &collector) {
   if (fs.isEmpty())
@@ -371,12 +422,11 @@ int Entity::checkInsideBlocksSegment(
         if (state.isAir() && fs.isEmpty())
           return true;
 
-        const Aabb cellBox{double(pos.x),     double(pos.y),     double(pos.z),
-                           double(pos.x + 1), double(pos.y + 1), double(pos.z + 1)};
         const Aabb fromBox = dimensions_.makeBoundingBox(from);
         const Vec3 travel = to - from;
 
-        bool insideBlock = !state.isAir() && collidedAlongVector(fromBox, travel, cellBox);
+        const bool insideBlock = collidedWithEntityInsideShape(
+            world, pos, state, *this, fromBox, travel);
         bool insideFluid = false;
         if (!fs.isEmpty()) {
           const float fh = tuff::fluidHeight(world, pos, fs);
@@ -443,12 +493,10 @@ void Entity::applyEffectsFromBlocksList(
       auto processStationaryCell = [&](int x, int y, int z,
                                        const BlockState &state) {
         const FluidState fs = resolveEntityFluidState(state);
-        const Aabb cellBox{double(x),     double(y),     double(z),
-                           double(x + 1), double(y + 1), double(z + 1)};
-        const bool insideBlock =
-            collidedAlongVector(fromBox, Vec3{}, cellBox);
-        bool insideFluid = false;
         const Pos pos{x, y, z};
+        const bool insideBlock = collidedWithEntityInsideShape(
+            world, pos, state, *this, fromBox, Vec3{});
+        bool insideFluid = false;
         if (!fs.isEmpty()) {
           const float fh = tuff::fluidHeight(world, pos, fs);
           if (fh > 0.0f) {

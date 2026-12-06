@@ -645,6 +645,62 @@ EntitySectionManager::~EntitySectionManager() {
   storage_.detachAllEntities(this);
 }
 
+bool EntitySectionManager::hasExplicitChunkVisibility(int chunkX,
+                                                      int chunkZ) const noexcept {
+  return chunkVisibility_.contains(entityColumnKey(chunkX, chunkZ));
+}
+
+EntitySectionVisibility
+EntitySectionManager::chunkVisibility(int chunkX, int chunkZ) const noexcept {
+  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
+  if (it != chunkVisibility_.end())
+    return it->second;
+  return EntitySectionVisibility::Ticking;
+}
+
+bool EntitySectionManager::isChunkTickingForList(int chunkX,
+                                                 int chunkZ) const noexcept {
+  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
+  if (it != chunkVisibility_.end())
+    return it->second == EntitySectionVisibility::Ticking;
+  return true;
+}
+
+void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
+                                                    bool shouldTick) {
+  storage_.forEachSectionInChunkRange(
+      chunkX, chunkX, chunkZ, chunkZ, [&](const EntitySectionBucket &bucket) {
+        for (Entity *entity : bucket.entities) {
+          if (!entity || entity->isRemoved())
+            continue;
+          // Matches PersistentEntitySectionManager.java:100-102, 157, 167:
+          // always-ticking entities (Player) remain in EntityTickList regardless
+          // of chunk section visibility.
+          if (entity->isPlayer())
+            continue;
+          if (shouldTick) {
+            if (!tickList_.contains(entity->id))
+              tickList_.add(entity);
+          } else {
+            tickList_.remove(entity->id);
+          }
+        }
+      });
+}
+
+void EntitySectionManager::updateChunkVisibility(
+    int chunkX, int chunkZ, EntitySectionVisibility visibility) {
+  chunkVisibility_[entityColumnKey(chunkX, chunkZ)] = visibility;
+  syncChunkEntitiesTicking(chunkX, chunkZ,
+                           visibility == EntitySectionVisibility::Ticking);
+}
+
+void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
+  if (chunkVisibility_.erase(entityColumnKey(chunkX, chunkZ)) > 0u) {
+    syncChunkEntitiesTicking(chunkX, chunkZ, true);
+  }
+}
+
 bool EntitySectionManager::registerEntity(Entity &entity) {
   if (entity.isRemoved())
     return false;
@@ -659,13 +715,21 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
     }
   }
   const std::uint64_t sectionKey = entitySectionKey(entity.position);
+  const int chunkX = sectionKeyX(sectionKey);
+  const int chunkZ = sectionKeyZ(sectionKey);
   storage_.addEntity(entity, sectionKey);
   entity.levelCallback_ = this;
   if (!entity.isPlayer()) {
-    ++entityCountsByChunk_[entityColumnKey(sectionKeyX(sectionKey),
-                                           sectionKeyZ(sectionKey))];
+    ++entityCountsByChunk_[entityColumnKey(chunkX, chunkZ)];
   }
-  tickList_.add(&entity);
+  // Matches PersistentEntitySectionManager.addEntity (lines 87-94):
+  // always-ticking entities (players) and entities in TICKING sections join
+  // EntityTickList; entities in TRACKED/HIDDEN sections do not.
+  if (entity.isPlayer() || isChunkTickingForList(chunkX, chunkZ)) {
+    tickList_.add(&entity);
+  } else {
+    tickList_.remove(entity.id);
+  }
   return true;
 }
 
@@ -687,14 +751,24 @@ void EntitySectionManager::onEntityMove(Entity &entity,
   if (hadBucket)
     storage_.removeFromBucket(entity, oldSectionKey, entity.sectionBucket_);
   storage_.addEntity(entity, newSectionKey);
+  const int newChunkX = sectionKeyX(newSectionKey);
+  const int newChunkZ = sectionKeyZ(newSectionKey);
   if (!entity.isPlayer()) {
-    const int newChunkX = sectionKeyX(newSectionKey);
-    const int newChunkZ = sectionKeyZ(newSectionKey);
     if (!hadBucket) {
       ++entityCountsByChunk_[entityColumnKey(newChunkX, newChunkZ)];
     } else if (oldChunkX != newChunkX || oldChunkZ != newChunkZ) {
       decrementChunkEntityCount(entityColumnKey(oldChunkX, oldChunkZ));
       ++entityCountsByChunk_[entityColumnKey(newChunkX, newChunkZ)];
+    }
+    if (!entity.isRemoved() &&
+        (!hadBucket || oldChunkX != newChunkX || oldChunkZ != newChunkZ)) {
+      // Matches PersistentEntitySectionManager.Callback.updateStatus (lines 404-410).
+      if (isChunkTickingForList(newChunkX, newChunkZ)) {
+        if (!tickList_.contains(entity.id))
+          tickList_.add(&entity);
+      } else {
+        tickList_.remove(entity.id);
+      }
     }
   }
   if (world_ != nullptr && !entity.isRemoved())

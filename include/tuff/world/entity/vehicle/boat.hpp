@@ -48,10 +48,14 @@ public:
   bool hasEnoughSpaceFor(const Entity &entity) const {
     return entity.dimensions().width < dimensions().width;
   }
+  std::optional<Aabb>
+  getFluidInteractionBoxForPassenger(const Entity &passenger) const override;
   std::shared_ptr<Entity> getControllingPassenger() const override;
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
                                    float scale) const override;
+  Vec3 getDismountLocationForPassenger(
+      World &world, const LivingEntity &passenger) const override;
   void setPaddleState(bool left, bool right);
   Status status() const noexcept { return status_; }
 
@@ -65,8 +69,13 @@ public:
 
 protected:
   virtual int maxPassengers() const { return 2; }
-  /// 乘客乘坐高度偏移：普通船为 0.0，竹筏（`Raft` / `ChestRaft`）覆写为 0.25。
-  virtual double rideHeightOffset() const { return 0.0; }
+  /// 单名乘客时的前向偏移：普通船为 `0.0f`，运输船（`ChestBoat` / `ChestRaft`）覆写为 `0.15f`（`AbstractChestBoat.java:43-46`）。
+  virtual float singlePassengerXOffset() const { return 0.0f; }
+  /// 乘客乘坐高度：木船为 `dims.height / 3.0f`（`Boat.java:14-17` / `ChestBoat.java:14-17`），
+  /// 竹筏（`Raft` / `ChestRaft`）覆写为 `dims.height * 0.8888889f`（`Raft.java:14-17` / `ChestRaft.java:14-17`）。
+  virtual double rideHeight(EntityDimensions dims) const {
+    return static_cast<double>(dims.height / 3.0f);
+  }
   std::string dropItemId() const override { return dropItemId_; }
 
 private:
@@ -116,6 +125,7 @@ public:
                                      std::string &error) override;
 
 protected:
+  float singlePassengerXOffset() const override { return 0.15f; }
   int maxPassengers() const override { return 1; }
   void onDestroyDrop(World &world) override;
 
@@ -123,7 +133,7 @@ private:
   std::vector<ItemStack> items_;
 };
 
-/// 竹筏（`minecraft:bamboo_raft`），通过虚分发覆写乘客高度偏移（0.25）。
+/// 竹筏（`minecraft:bamboo_raft`），通过虚分发覆写乘客乘坐高度（`height * 0.8888889f`）。
 class Raft final : public Boat {
 public:
   Raft(World &world, Vec3 pos,
@@ -131,10 +141,12 @@ public:
        std::string dropItem = "minecraft:bamboo_raft");
 
 protected:
-  double rideHeightOffset() const override { return 0.25; }
+  double rideHeight(EntityDimensions dims) const override {
+    return static_cast<double>(dims.height * 0.8888889f);
+  }
 };
 
-/// 运输竹筏（`minecraft:bamboo_chest_raft`），通过虚分发覆写乘客高度偏移（0.25）。
+/// 运输竹筏（`minecraft:bamboo_chest_raft`），通过虚分发覆写乘客乘坐高度（`height * 0.8888889f`）。
 class ChestRaft final : public ChestBoat {
 public:
   ChestRaft(World &world, Vec3 pos,
@@ -142,7 +154,9 @@ public:
             std::string dropItem = "minecraft:bamboo_chest_raft");
 
 protected:
-  double rideHeightOffset() const override { return 0.25; }
+  double rideHeight(EntityDimensions dims) const override {
+    return static_cast<double>(dims.height * 0.8888889f);
+  }
 };
 
 } // namespace tuff

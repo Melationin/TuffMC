@@ -584,11 +584,15 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       DecodedGeneralEntity child =
           decodeEntityRecursive(world, pTag, depth + 1);
       if (child.status != DecodeStatus::Ok || !child.entity) {
-        out.status = child.status;
-        out.detail = std::move(child.detail);
-        out.entity.reset();
-        out.entities.clear();
-        return out;
+        // Matches EntityType.loadPassengersRecursive (EntityType.java:1467-1477):
+        // skip only the failing/unrecognized passenger subtree and retain the
+        // valid root vehicle and valid sibling passengers.
+        if (!child.detail.empty()) {
+          if (!out.detail.empty())
+            out.detail += "; ";
+          out.detail += "skipped passenger: " + child.detail;
+        }
+        continue;
       }
       child.entity->startRiding(*ent, true, false);
       for (auto &owned : child.entities)

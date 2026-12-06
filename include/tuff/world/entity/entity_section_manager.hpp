@@ -617,6 +617,14 @@ private:
       totalByType_{};
 };
 
+// 对应原版 `net.minecraft.world.level.entity.Visibility`：
+// 区块在实体管理层面的可见性与刻活跃等级（HIDDEN / TRACKED / TICKING）。
+enum class EntitySectionVisibility : std::uint8_t {
+  Hidden = 0,
+  Tracked = 1,
+  Ticking = 2,
+};
+
 // 对应原版 `PersistentEntitySectionManager` 及其 `EntityInLevelCallback`：
 // 由 `World` 通过 `std::unique_ptr` 持有，因此在 `World` 移动构造/赋值时地址保持稳定，
 // 所有实体持有的 `levelCallback_` 指针无需逐个重写，仅需调用 `rebindWorld(this)`。
@@ -643,7 +651,17 @@ public:
     return entityCountsByChunk_.contains(chunkKey);
   }
 
-  // 注册新实体（UUID 去重 + 加入空间区段 + 绑定 `levelCallback_` + 加入 `tickList_`）。
+  // 对应 `PersistentEntitySectionManager.updateChunkStatus(ChunkPos, Visibility)`：
+  // 显式更新区块实体可见性，并同步维护非玩家实体在 `tickList_` 中的进出（玩家 `isAlwaysTicking()` 豁免）。
+  void updateChunkVisibility(int chunkX, int chunkZ,
+                             EntitySectionVisibility visibility);
+  void clearChunkVisibility(int chunkX, int chunkZ);
+  bool hasExplicitChunkVisibility(int chunkX, int chunkZ) const noexcept;
+  EntitySectionVisibility chunkVisibility(int chunkX,
+                                          int chunkZ) const noexcept;
+  bool isChunkTickingForList(int chunkX, int chunkZ) const noexcept;
+
+  // 注册新实体（UUID 去重 + 加入空间区段 + 绑定 `levelCallback_` + 按可见性加入 `tickList_`）。
   // 返回 `false` 表示 UUID 已存在。
   bool registerEntity(Entity &entity);
   // 对应 `EntityInLevelCallback.onMove`：由 `Entity::setPos` 在跨区段位移时即时调用。
@@ -667,6 +685,7 @@ public:
 
 private:
   void decrementChunkEntityCount(std::uint64_t chunkKey) noexcept;
+  void syncChunkEntitiesTicking(int chunkX, int chunkZ, bool shouldTick);
 
   World *world_ = nullptr;
   EntitySectionStorage storage_;
@@ -674,6 +693,8 @@ private:
   phmap::flat_hash_set<std::array<std::int32_t, 4>, EntityUuidHash> knownUuids_;
   phmap::flat_hash_map<std::uint64_t, std::size_t, ChunkKeyHash>
       entityCountsByChunk_;
+  phmap::flat_hash_map<std::uint64_t, EntitySectionVisibility, ChunkKeyHash>
+      chunkVisibility_;
   bool pendingEntitySweep_ = false;
 };
 

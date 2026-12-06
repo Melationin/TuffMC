@@ -640,6 +640,8 @@ public:
   }
   const EntitySectionBucket *findEntitySectionBucket(std::uint64_t key) const;
   const EntitySectionStorage &entitySectionStorage() const noexcept;
+  EntitySectionManager &entitySectionManager() noexcept;
+  const EntitySectionManager &entitySectionManager() const noexcept;
   // 查询区块范围 `[minX,maxX] x [minZ,maxZ]` 全高度内的实体并按实体 ID（生成顺序）排序。
   // 使 `ChunkMap` 追踪器只需扫描玩家可见范围内的区块，而不必遍历整个世界的实体列表。
   std::vector<Entity *> entitiesInSectionRange(int minX, int maxX, int minZ,
@@ -690,6 +692,8 @@ public:
                                             const Aabb &box) const;
   void collectEntityCollisions(const Entity *source, const Aabb &box,
                                std::vector<ShapeBox> &out) const;
+  void collectWorldBorderCollisions(const Entity *source, const Aabb &box,
+                                    std::vector<ShapeBox> &out) const;
   bool hasEntityCollision(const Entity *source, const Aabb &box) const;
   std::optional<Pos> findSupportingBlock(const Entity &source,
                                          const Aabb &box);
@@ -701,6 +705,8 @@ public:
   bool noCollision(const Entity *source, const Aabb &box);
   bool clip(Vec3 from, Vec3 to);
   BlockHitResult clipBlock(Vec3 from, Vec3 to, bool fluidsOnly = false);
+  BlockHitResult clipFallDamageResetting(Vec3 from, Vec3 to,
+                                         const Entity *entity) const;
   std::optional<EntityHitResult>
   clipEntity(const Entity *source, Vec3 from, Vec3 to, const Aabb &searchBox,
              const std::function<bool(const Entity &)> &filter = {}) const;

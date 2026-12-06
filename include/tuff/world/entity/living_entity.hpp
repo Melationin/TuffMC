@@ -52,6 +52,7 @@ struct DamageSource {
   bool alwaysKillsArmorStands = false;
   bool canBreakArmorStand = false;
   bool alwaysHurtsEnderDragons = false;
+  float foodExhaustion = 0.0f;
 
   /// 对应 26.1 `DamageSource.scalesWithDifficulty()`。
   bool scalesWithDifficulty() const noexcept;
@@ -233,9 +234,11 @@ public:
     entityData_.set(kDataSleepingPosId, pos);
   }
   void setPosToBed(Pos bedPos);
+  bool checkBedExists(const World &world) const;
   virtual void startSleeping(World &world, Pos bedPos);
   virtual void stopSleeping(World &world);
   virtual void stopSleeping();
+  void stopRiding() override;
   virtual void indicateDamage(World &world, double xd, double zd);
   float hurtDir() const noexcept { return hurtDir_; }
 
@@ -262,6 +265,8 @@ public:
   virtual bool onClimbable(World &world);
   void igniteForTicks(int ticks) override;
   float getBlockSpeedFactor(World &world) const override;
+  virtual float getBlockJumpFactor(World &world) const;
+  virtual void stopFallFlying(World &world);
   void updateLocationEnchantments(World &world);
 
   bool hurt(World &world, DamageKind kind, float amount) override;
@@ -403,9 +408,15 @@ protected:
                      bool isFalling, double oldY);
   void travelInLava(World &world, Vec3 input, double baseGravity,
                     bool isFalling, double oldY);
+  void travelFallFlying(World &world, Vec3 input);
+  Vec3 updateFallFlyingMovement(Vec3 movement) const;
+  void handleFallFlyingCollisions(World &world, double moveHorLength,
+                                  double newMoveHorLength);
   void jumpOutOfFluid(World &world, double oldY);
+  float getJumpPower(World &world, float multiplier = 1.0f) const;
   void jumpFromGround(World &world);
   void jumpInLiquid(bool isWater);
+  void dismountVehicle(World &world, Entity &vehicle);
   void setLivingFlag(std::int8_t flag, bool value);
   void updatingUsingItem(World &world);
   void checkAutoSpinAttack(World &world, const Aabb &oldBox,

@@ -261,8 +261,10 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
     accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
   if (accepted <= 0)
     return;
+  // Matches ItemEntity.playerTouch (ItemEntity.java:333-343):
+  // report pre-pickup orgCount to entityTakenObserver even on partial pickup.
   if (world.observers().entityTakenObserver)
-    world.observers().entityTakenObserver(player.id, id, accepted);
+    world.observers().entityTakenObserver(player.id, id, originalCount);
   item.count -= accepted;
   if (item.count <= 0)
     discard();

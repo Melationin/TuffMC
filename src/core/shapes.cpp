@@ -193,14 +193,19 @@ void bindBlockShapeBehaviours(Block &block) {
 
   // ---- PowderSnowBlock（`PowderSnowBlock.java:115-131`）----
   if (block.is(Blocks::POWDER_SNOW)) {
-    b.getCollisionShape = [](World &, Pos pos, const BlockState &state,
+    b.getCollisionShape = [](World &, Pos pos, const BlockState &,
                              const CollisionContext &ctx) -> VoxelShape {
       if (!ctx.isPlacement() && ctx.entity() != nullptr) {
         if (ctx.entity()->fallDistance > 2.5)
           return kPowderSnowFallingCollision;
-        if (canEntityWalkOnPowderSnow(*ctx.entity()) &&
-            ctx.isAbove(unitCubeShape(), pos, false) && !ctx.isDescending()) {
-          return collisionShape(state);
+        const bool isFallingBlock =
+            ctx.entity()->typeName() == "minecraft:falling_block";
+        if (isFallingBlock ||
+            (canEntityWalkOnPowderSnow(*ctx.entity()) &&
+             ctx.isAbove(unitCubeShape(), pos, false) && !ctx.isDescending())) {
+          // `Blocks.java:5855-5864` has `hasCollision = true`; `super.getCollisionShape`
+          // returns `state.getShape()` = `Shapes.block()` (`unitCubeShape()`).
+          return unitCubeShape();
         }
       }
       return VoxelShape{};

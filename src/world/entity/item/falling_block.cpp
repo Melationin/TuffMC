@@ -208,7 +208,8 @@ void FallingBlockEntity::tick(World &world) {
       if (!cancelDrop) {
         bool mayReplace = isReplaceable(current);
         bool wouldContinueFalling =
-            isFree(world, world.getBlock(pos.relative(Direction::Down))) &&
+            ::tuff::isFree(world,
+                           world.getBlock(pos.relative(Direction::Down))) &&
             (!isConcrete || !stuckInWater);
         bool wouldSurvive =
             canSurvive(world, pos, blockState) && !wouldContinueFalling;
@@ -222,6 +223,13 @@ void FallingBlockEntity::tick(World &world) {
           if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
             finalState = solidifiedConcreteState(finalState);
           }
+          const auto callOnBrokenAfterFall = [&]() {
+            // Matches FallingBlockEntity.callOnBrokenAfterFall (FallingBlockEntity.java:245-249)
+            // and AnvilBlock.onBrokenAfterFall (AnvilBlock.java:92-97).
+            if (isAnvilBlock(blockState) && !isSilent()) {
+              world.levelEvent(1029, pos, 0);
+            }
+          };
           if (world.setBlock(pos, finalState, 3)) {
             if (isAnvilBlock(finalState))
               world.log.push_back({"anvil_land", pos, finalState.name()});
@@ -232,17 +240,23 @@ void FallingBlockEntity::tick(World &world) {
             discard();
           } else if (dropItem && world.rules.entityDrops) {
             discard();
+            callOnBrokenAfterFall();
             spawnAtLocation(world, itemStack(blockItem(blockState), 1));
           }
         } else {
           discard();
-          if (dropItem && world.rules.entityDrops)
+          if (dropItem && world.rules.entityDrops) {
+            if (isAnvilBlock(blockState) && !isSilent())
+              world.levelEvent(1029, pos, 0);
             spawnAtLocation(world, itemStack(blockItem(blockState), 1));
+          }
         }
       } else {
         if (isAnvilBlock(blockState))
           world.log.push_back({"anvil_broken", pos, blockState.name()});
         discard();
+        if (isAnvilBlock(blockState) && !isSilent())
+          world.levelEvent(1029, pos, 0);
       }
     }
   }
