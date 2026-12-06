@@ -3,6 +3,7 @@
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace tuff {
@@ -338,10 +340,16 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
         *firedFromWeapon_, *hit.entity, src, static_cast<float>(arrowDamage));
   }
   const double speed = std::sqrt(deltaMovement.lengthSqr());
-  int dmg = static_cast<int>(
+  std::int64_t dmg = static_cast<std::int64_t>(
       std::ceil(std::clamp(speed * arrowDamage, 0.0, 2.147483647e9)));
-  if (crit_)
-    dmg += world.random.nextInt(dmg / 2 + 2);
+  if (crit_) {
+    // Matches AbstractArrow.java:448-450: compute crit bonus in 64-bit and
+    // saturate to INT32_MAX to avoid signed int overflow UB on custom damage.
+    const std::int64_t bonus = static_cast<std::int64_t>(
+        world.random.nextInt(static_cast<int>(dmg / 2 + 2)));
+    dmg = std::min<std::int64_t>(dmg + bonus,
+                                 std::numeric_limits<std::int32_t>::max());
+  }
   const bool isEnderman = hit.entity->typeName() == "minecraft:enderman";
   if (isOnFire() && !isEnderman)
     hit.entity->igniteForSeconds(5.0f);
@@ -460,12 +468,24 @@ void Arrow::doPostHurtEffects(World &world, LivingEntity &target) {
 
 SpectralArrow::SpectralArrow() : AbstractArrow("minecraft:spectral_arrow") {}
 
+ItemStack AbstractArrow::defaultPickupItem() const {
+  return itemStack(Items::ARROW, 1);
+}
+
+ItemStack SpectralArrow::defaultPickupItem() const {
+  return itemStack(Items::SPECTRAL_ARROW, 1);
+}
+
+ItemStack ThrownTrident::defaultPickupItem() const {
+  return itemStack(Items::TRIDENT, 1);
+}
+
 bool AbstractArrow::tryPickup(ServerPlayer &player) {
   if (pickup == Pickup::Allowed) {
+    // Matches AbstractArrow.getPickupItem (AbstractArrow.java:654-664):
+    // return a copy of the ammunition stack, never the firing bow/crossbow.
     ItemStack pickupItem =
-        (firedFromWeapon_ && !firedFromWeapon_->empty())
-            ? *firedFromWeapon_
-            : itemStack(Items::ARROW, 1);
+        !pickupItemStack_.empty() ? pickupItemStack_ : defaultPickupItem();
     pickupItem.count = 1;
     if (player.onItemPickup) {
       return player.onItemPickup(pickupItem) > 0;
@@ -514,9 +534,11 @@ bool ThrownTrident::tryPickup(ServerPlayer &player) {
       (ownerId_ != 0 && player.id == ownerId_) ||
       (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
   ItemStack pickupItem =
-      (firedFromWeapon() && !firedFromWeapon()->empty())
-          ? *firedFromWeapon()
-          : itemStack(Items::TRIDENT, 1);
+      !pickupItemStack().empty()
+          ? pickupItemStack()
+          : ((firedFromWeapon() && !firedFromWeapon()->empty())
+                 ? *firedFromWeapon()
+                 : defaultPickupItem());
   pickupItem.count = 1;
 
   if (pickup == Pickup::Allowed) {
@@ -1008,6 +1030,8 @@ void AbstractArrow::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "PierceLevel", intTag(1, pierceLevel_));
   addTag(compound, "inGround", intTag(1, inGround_ ? 1 : 0));
   addTag(compound, "life", intTag(2, life_));
+  if (!pickupItemStack_.empty())
+    addTag(compound, "item", encodeItemStackTag(pickupItemStack_));
 }
 
 void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -1027,6 +1051,12 @@ void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
     setInGround(*ig != 0);
   if (auto lf = integerField(compound, "life"))
     setLife(static_cast<int>(*lf));
+  if (const nbt::Tag *itemTag = field(compound, "item")) {
+    if (auto decoded = decodeItemStackNbt(*itemTag);
+        decoded && !decoded->empty()) {
+      setPickupItemStack(std::move(*decoded));
+    }
+  }
 }
 
 void SpectralArrow::addAdditionalSaveData(nbt::Tag &compound) const {

@@ -530,8 +530,8 @@ bool MinecartHopper::suckInItems(World &world) {
                      static_cast<int>(std::floor(position.z))};
   if (auto container = world.containerEntity(abovePos)) {
     for (int i = 0; i < container->containerSize(); ++i) {
-      const ItemStack &s = container->getItem(i);
-      if (s.empty())
+      const ItemStack original = container->getItem(i);
+      if (original.empty())
         continue;
       ItemStack single = container->removeItem(i, 1);
       ItemStack rem = addItemToContainer(world, single);
@@ -539,7 +539,7 @@ bool MinecartHopper::suckInItems(World &world) {
         container->setChanged(world);
         return true;
       }
-      container->setItem(i, s);
+      container->setItem(i, original);
     }
     return false;
   }

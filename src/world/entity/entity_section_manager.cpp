@@ -646,6 +646,8 @@ EntitySectionManager::~EntitySectionManager() {
 }
 
 bool EntitySectionManager::registerEntity(Entity &entity) {
+  if (entity.isRemoved())
+    return false;
   if (!knownUuids_.insert(entity.uuid).second)
     return false;
   if (entity.sectionBucket_ != nullptr) {
@@ -663,10 +665,7 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
     ++entityCountsByChunk_[entityColumnKey(sectionKeyX(sectionKey),
                                            sectionKeyZ(sectionKey))];
   }
-  if (!entity.isRemoved())
-    tickList_.add(&entity);
-  else
-    pendingEntitySweep_ = true;
+  tickList_.add(&entity);
   return true;
 }
 

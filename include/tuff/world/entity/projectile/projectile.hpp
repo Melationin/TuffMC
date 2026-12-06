@@ -115,6 +115,12 @@ public:
   const std::optional<ItemStack> &firedFromWeapon() const noexcept {
     return firedFromWeapon_;
   }
+  void setPickupItemStack(ItemStack item) {
+    pickupItemStack_ = std::move(item);
+    if (!pickupItemStack_.empty())
+      pickupItemStack_.count = 1;
+  }
+  const ItemStack &pickupItemStack() const noexcept { return pickupItemStack_; }
 
   Pickup pickup = Pickup::Disallowed;
   int shakeTime = 0;
@@ -122,6 +128,7 @@ public:
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
+  virtual ItemStack defaultPickupItem() const;
   virtual bool tryPickup(ServerPlayer &player);
   virtual bool shouldDespawnOnLife() const { return true; }
   void doKnockback(World &world, LivingEntity &mob,
@@ -148,6 +155,7 @@ private:
   std::optional<Pos> inBlockPos_;
   std::optional<BlockState> inBlockState_;
   std::optional<ItemStack> firedFromWeapon_;
+  ItemStack pickupItemStack_;
   /// 已穿透过的实体 ID 集合，防止带有穿透附魔的箭矢在连续游戏刻中重复伤害同一目标。
   phmap::flat_hash_set<int> piercingIgnoreIds_;
 };
@@ -177,6 +185,9 @@ public:
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   int duration = 200;
+
+protected:
+  ItemStack defaultPickupItem() const override;
 };
 
 /// 投掷出的三叉戟（`minecraft:trident`），保留忠诚等级与附魔光效标志，并覆写水中阻力以在水中畅行；
@@ -204,6 +215,7 @@ protected:
   double waterInertia() const override { return 0.99; }
   bool canHitEntity(const Entity &target) const override;
   bool shouldDespawnOnLife() const override;
+  ItemStack defaultPickupItem() const override;
   bool tryPickup(ServerPlayer &player) override;
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;

@@ -439,6 +439,7 @@ public:
 protected:
   AttributeMap attributes_;
   phmap::flat_hash_map<MobEffectId, MobEffectInstance> activeEffects_;
+  std::uint64_t effectsModCount_ = 0;
   std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
       equipment_{};
   std::int8_t cachedLivingFlags_ = 0;

@@ -527,6 +527,7 @@ void Drowned::performRangedAttack(World &world, LivingEntity &target, float) {
       mainHand.is(Items::TRIDENT) ? mainHand : ItemStack(Items::TRIDENT, 1);
   auto trident = std::make_shared<ThrownTrident>();
   trident->setOwner(this);
+  trident->setPickupItemStack(tridentItem);
   trident->setFiredFromWeapon(tridentItem);
   trident->setPos(position.x, position.y + eyeHeight() - 0.1, position.z);
   trident->oldPosition = trident->position;

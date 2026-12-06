@@ -286,13 +286,21 @@ void applyPotionEffects(World &world, LivingEntity &target,
     if (effect.effect == MobEffectId::InstantHealth ||
         effect.effect == MobEffectId::InstantDamage) {
       const bool isHarm = (effect.effect == MobEffectId::InstantDamage);
+      // Matches Java int shift semantics (5-bit masked distance) without C++ UB
+      // for custom potion amplifiers up to 255.
+      const std::uint32_t shift =
+          static_cast<std::uint32_t>(effect.amplifier) & 31u;
       if (isHarm == inverted) {
+        const std::int32_t base =
+            static_cast<std::int32_t>(std::uint32_t{4} << shift);
         const int amount = static_cast<int>(
-            durationScale * static_cast<double>(4 << effect.amplifier) + 0.5);
+            durationScale * static_cast<double>(base) + 0.5);
         target.heal(static_cast<float>(std::max(amount, 0)));
       } else {
+        const std::int32_t base =
+            static_cast<std::int32_t>(std::uint32_t{6} << shift);
         const int amount = static_cast<int>(
-            durationScale * static_cast<double>(6 << effect.amplifier) + 0.5);
+            durationScale * static_cast<double>(base) + 0.5);
         if (amount > 0) {
           target.hurtServer(
               world,

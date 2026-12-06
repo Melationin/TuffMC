@@ -53,6 +53,10 @@ void World::unregisterSubEntity(Entity &subEntity) {
 
 std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
                                                int fixedId) {
+  // Matches ServerLevel.addEntity (ServerLevel.java:983-989): reject null or
+  // already-removed entities before assigning IDs, UUIDs, or section entries.
+  if (!entity || entity->isRemoved())
+    return nullptr;
   entity->syncDataFields();
   if (fixedId > 0) {
     entity->id = fixedId;

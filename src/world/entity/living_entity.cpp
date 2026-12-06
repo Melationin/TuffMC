@@ -81,7 +81,8 @@ bool shouldApplyPeriodicEffect(MobEffectId id, int duration, int amplifier) {
   default:
     return false;
   }
-  const int interval = baseInterval >> std::max(0, amplifier);
+  const int interval =
+      baseInterval >> (static_cast<std::uint32_t>(std::max(0, amplifier)) & 31u);
   return interval <= 0 || (duration % interval) == 0;
 }
 
@@ -442,8 +443,13 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   if (def.instantaneous && !instance.isInfiniteDuration() &&
       instance.duration <= 1) {
     if (instance.effect == MobEffectId::InstantHealth) {
-      if (!isInvertedHealAndHarm())
-        heal(static_cast<float>(std::max(4 << instance.amplifier, 0)));
+      if (!isInvertedHealAndHarm()) {
+        const std::uint32_t shift =
+            static_cast<std::uint32_t>(instance.amplifier) & 31u;
+        const std::int32_t amount =
+            static_cast<std::int32_t>(std::uint32_t{4} << shift);
+        heal(static_cast<float>(std::max(amount, 0)));
+      }
     } else if (instance.effect == MobEffectId::Saturation) {
       if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
         sp->foodData.add(instance.amplifier + 1,
@@ -459,6 +465,7 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
     auto [insertedIt, inserted] =
         activeEffects_.emplace(id, std::move(instance));
     (void)inserted;
+    ++effectsModCount_;
     addMobEffectAttributeModifiers(id, attributes_, amp);
     refreshDirtyAttributes();
     if (id == MobEffectId::Absorption) {
@@ -493,6 +500,7 @@ bool LivingEntity::removeEffect(MobEffectId id) {
   if (it == activeEffects_.end())
     return false;
   activeEffects_.erase(it);
+  ++effectsModCount_;
   removeMobEffectAttributeModifiers(id, attributes_);
   refreshDirtyAttributes();
   updateEffectFlags();
@@ -511,6 +519,7 @@ bool LivingEntity::removeAllEffects() {
     removeMobEffectAttributeModifiers(id, attributes_);
   }
   activeEffects_.clear();
+  ++effectsModCount_;
   refreshDirtyAttributes();
   updateEffectFlags();
   if (onMobEffectRemoved) {
@@ -1404,11 +1413,32 @@ void LivingEntity::die(World &world, const DamageSource &source) {
 }
 
 void LivingEntity::tickEffects(World &world) {
-  std::vector<MobEffectId> expired;
-  std::vector<MobEffectId> forceRemoved;
+  // Matches LivingEntity.tickEffects (LivingEntity.java:839-856):
+  // callbacks such as Wither -> Totem of Undying -> removeAllEffects() can
+  // structurally mutate activeEffects_ mid-tick. Track structural mutations via
+  // effectsModCount_ and stop the pass cleanly (equivalent to Java catching
+  // ConcurrentModificationException) so neither dangling references nor
+  // freshly added effects are touched on the same tick.
+  std::vector<MobEffectId> keys;
+  keys.reserve(activeEffects_.size());
+  for (const auto &[id, _] : activeEffects_)
+    keys.push_back(id);
+
   std::vector<MobEffectInstance> pendingAddEffects;
-  for (auto &[id, inst] : activeEffects_) {
-    if (shouldApplyPeriodicEffect(id, inst.duration, inst.amplifier)) {
+  std::uint64_t expectedMod = effectsModCount_;
+
+  for (MobEffectId id : keys) {
+    if (effectsModCount_ != expectedMod)
+      break;
+    auto it = activeEffects_.find(id);
+    if (it == activeEffects_.end())
+      continue;
+
+    const int duration = it->second.duration;
+    const int amplifier = it->second.amplifier;
+    bool keepEffect = true;
+
+    if (shouldApplyPeriodicEffect(id, duration, amplifier)) {
       if (id == MobEffectId::Regeneration) {
         if (health() < maxHealth())
           heal(1.0f);
@@ -1420,25 +1450,34 @@ void LivingEntity::tickEffects(World &world) {
       } else if (id == MobEffectId::Hunger) {
         if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
           sp->foodData.addExhaustion(0.005f *
-                                     static_cast<float>(inst.amplifier + 1));
+                                     static_cast<float>(amplifier + 1));
         }
       } else if (id == MobEffectId::Saturation) {
         if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
-          sp->foodData.add(inst.amplifier + 1,
-                           2.0f * static_cast<float>(inst.amplifier + 1));
+          sp->foodData.add(amplifier + 1,
+                           2.0f * static_cast<float>(amplifier + 1));
         }
       } else if (id == MobEffectId::Absorption) {
         if (absorptionAmount_ <= 0.0f)
-          forceRemoved.push_back(id);
+          keepEffect = false;
       } else if (id == MobEffectId::InstantHealth) {
-        if (!isInvertedHealAndHarm())
-          heal(static_cast<float>(std::max(4 << inst.amplifier, 0)));
+        if (!isInvertedHealAndHarm()) {
+          const std::uint32_t shift = static_cast<std::uint32_t>(amplifier) & 31u;
+          const std::int32_t amount =
+              static_cast<std::int32_t>(std::uint32_t{4} << shift);
+          heal(static_cast<float>(std::max(amount, 0)));
+        }
       } else if (id == MobEffectId::InstantDamage) {
+        const std::uint32_t shift = static_cast<std::uint32_t>(amplifier) & 31u;
         if (isInvertedHealAndHarm()) {
-          heal(static_cast<float>(std::max(4 << inst.amplifier, 0)));
+          const std::int32_t amount =
+              static_cast<std::int32_t>(std::uint32_t{4} << shift);
+          heal(static_cast<float>(std::max(amount, 0)));
         } else {
+          const std::int32_t amount =
+              static_cast<std::int32_t>(std::uint32_t{6} << shift);
           hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
-                     static_cast<float>(std::max(6 << inst.amplifier, 0)));
+                     static_cast<float>(std::max(amount, 0)));
         }
       } else if (id == MobEffectId::BadOmen) {
         if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
@@ -1447,21 +1486,21 @@ void LivingEntity::tickEffects(World &world) {
             Raid *raid = world.getRaidAt(sp->blockPosition());
             if (!raid || raid->raidOmenLevel() < raid->getMaxRaidOmenLevel()) {
               pendingAddEffects.push_back(MobEffectInstance{
-                  MobEffectId::RaidOmen, 600, inst.amplifier});
+                  MobEffectId::RaidOmen, 600, amplifier});
               sp->setRaidOmenPosition(sp->blockPosition());
-              forceRemoved.push_back(id);
+              keepEffect = false;
             }
           }
         }
       } else if (id == MobEffectId::RaidOmen) {
         // RaidOmenMobEffect.shouldApplyEffectTickThisTick gates this branch on duration == 1.
-        if (inst.duration == 1) {
+        if (duration == 1) {
           if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
             if (!sp->isSpectator()) {
               if (const auto pos = sp->raidOmenPosition(); pos.has_value()) {
                 world.raids().createOrExtendRaid(world, *sp, *pos);
                 sp->clearRaidOmenPosition();
-                forceRemoved.push_back(id);
+                keepEffect = false;
               }
             }
           }
@@ -1470,50 +1509,48 @@ void LivingEntity::tickEffects(World &world) {
         // TODO: TrialOmen trial spawner trigger not modeled.
       }
     }
-    const int remaining = inst.tickDownDuration();
-    if (!inst.isInfiniteDuration() && remaining <= 0)
-      expired.push_back(id);
-  }
-  for (MobEffectId id : forceRemoved) {
-    if (std::find(expired.begin(), expired.end(), id) == expired.end())
-      expired.push_back(id);
-  }
-  std::vector<MobEffectId> restoredIds;
-  std::vector<MobEffectId> removedIds;
-  for (MobEffectId id : expired) {
-    auto it = activeEffects_.find(id);
+
+    if (effectsModCount_ != expectedMod)
+      break;
+
+    it = activeEffects_.find(id);
     if (it == activeEffects_.end())
       continue;
-    const bool forceErase =
-        std::find(forceRemoved.begin(), forceRemoved.end(), id) !=
-        forceRemoved.end();
-    if (!forceErase && it->second.hiddenEffect &&
-        it->second.hiddenEffect->hasRemainingDuration()) {
-      auto next = std::move(*it->second.hiddenEffect);
-      it->second = std::move(next);
-      removeMobEffectAttributeModifiers(id, attributes_);
-      addMobEffectAttributeModifiers(id, attributes_, it->second.amplifier);
-      restoredIds.push_back(id);
-    } else {
-      activeEffects_.erase(it);
-      removeMobEffectAttributeModifiers(id, attributes_);
-      removedIds.push_back(id);
+
+    const bool forceErase = !keepEffect;
+    bool expiredNow = false;
+    if (keepEffect) {
+      const int remaining = it->second.tickDownDuration();
+      if (!it->second.isInfiniteDuration() && remaining <= 0)
+        expiredNow = true;
     }
-  }
-  if (!expired.empty()) {
-    refreshDirtyAttributes();
-    updateEffectFlags();
-    if (onMobEffectAdded) {
-      for (MobEffectId id : restoredIds) {
-        if (const MobEffectInstance *cur = getEffect(id))
-          onMobEffectAdded(*cur);
+
+    if (forceErase || expiredNow) {
+      if (!forceErase && it->second.hiddenEffect &&
+          it->second.hiddenEffect->hasRemainingDuration()) {
+        auto next = std::move(*it->second.hiddenEffect);
+        it->second = std::move(next);
+        removeMobEffectAttributeModifiers(id, attributes_);
+        addMobEffectAttributeModifiers(id, attributes_, it->second.amplifier);
+        refreshDirtyAttributes();
+        updateEffectFlags();
+        if (onMobEffectAdded) {
+          if (const MobEffectInstance *cur = getEffect(id))
+            onMobEffectAdded(*cur);
+        }
+      } else {
+        activeEffects_.erase(it);
+        ++effectsModCount_;
+        expectedMod = effectsModCount_;
+        removeMobEffectAttributeModifiers(id, attributes_);
+        refreshDirtyAttributes();
+        updateEffectFlags();
+        if (onMobEffectRemoved)
+          onMobEffectRemoved(id);
       }
     }
-    if (onMobEffectRemoved) {
-      for (MobEffectId id : removedIds)
-        onMobEffectRemoved(id);
-    }
   }
+
   for (MobEffectInstance &next : pendingAddEffects) {
     addEffect(std::move(next), this);
   }
@@ -2439,11 +2476,13 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     for (const auto &[id, _] : activeEffects_)
       removeMobEffectAttributeModifiers(id, attributes_);
     activeEffects_.clear();
+    ++effectsModCount_;
     for (const nbt::Tag &entry : effs->asList()) {
       if (auto decoded = codec::NbtCodec<MobEffectInstance>::decode(entry)) {
         const MobEffectId eid = decoded.value().effect;
         const int amp = decoded.value().amplifier;
         activeEffects_.insert_or_assign(eid, std::move(decoded.value()));
+        ++effectsModCount_;
         if (!hasSavedAttributes)
           addMobEffectAttributeModifiers(eid, attributes_, amp);
       }

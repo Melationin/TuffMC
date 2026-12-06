@@ -1523,9 +1523,12 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
 
 std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
   if (ammo.is(Items::SPECTRAL_ARROW)) {
-    return std::make_shared<SpectralArrow>();
+    auto spectral = std::make_shared<SpectralArrow>();
+    spectral->setPickupItemStack(ammo);
+    return spectral;
   }
   auto arrow = std::make_shared<Arrow>();
+  arrow->setPickupItemStack(ammo);
   if (ammo.is(Items::TIPPED_ARROW) && ammo.components) {
     const bool hasPotionData = !ammo.components->potionId.empty() ||
                                ammo.components->potionCustomColor.has_value() ||

@@ -162,6 +162,7 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
   auto trident = std::make_shared<ThrownTrident>();
   if (params.player)
     trident->setOwner(params.player);
+  trident->setPickupItemStack(thrownWeapon);
   trident->setFiredFromWeapon(std::move(thrownWeapon));
   trident->setPos(params.eyePos);
   trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);

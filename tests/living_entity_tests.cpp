@@ -1,6 +1,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/item/potion.hpp"
 #include "tuff/core/shapes.hpp"
 
 #include <cassert>
@@ -491,6 +492,77 @@ void testFallDamageIncludesLandingTickDisplacement() {
   assert(runDrop(74.0, 40) == 13.0f);
 }
 
+void testBatch1CoreP0Regressions() {
+  // P0-1: Wither lethal tick triggering Totem of Undying calls removeAllEffects()
+  // mid-tickEffects() without dangling reference or ticking newly added effects.
+  {
+    World world;
+    setupFloor(world, defaultState("stone"), -2, 2, 63, -2, 2);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->setHealth(1.0f);
+    mob->setItemSlot(EquipmentSlot::OffHand,
+                     itemStack(Items::TOTEM_OF_UNDYING, 1));
+    mob->addEffect(MobEffectInstance{MobEffectId::Wither, 40, 1});
+    mob->addEffect(MobEffectInstance{MobEffectId::Speed, 40, 0});
+    world.addEntity(mob);
+    world.tick();
+    assert(mob->isAlive());
+    assert(mob->health() == 1.0f);
+    assert(!mob->hasEffect(MobEffectId::Wither));
+    assert(!mob->hasEffect(MobEffectId::Speed));
+    const auto *regen = mob->getEffect(MobEffectId::Regeneration);
+    const auto *absorb = mob->getEffect(MobEffectId::Absorption);
+    const auto *fireRes = mob->getEffect(MobEffectId::FireResistance);
+    assert(regen != nullptr && regen->duration == 900);
+    assert(absorb != nullptr && absorb->duration == 100);
+    assert(fireRes != nullptr && fireRes->duration == 800);
+  }
+
+  // P0-2: Adding an already-removed entity is rejected cleanly without leaking
+  // UUID or dangling section storage pointers.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const std::array<std::int32_t, 4> fixedUuid{9001, 9002, 9003, 9004};
+    auto dead = std::make_shared<LivingEntity>("minecraft:villager");
+    dead->uuid = fixedUuid;
+    dead->setPos({0.5, 64.0, 0.5});
+    dead->discard();
+    assert(world.addEntity(dead) == nullptr);
+    assert(!world.hasEntityUuid(fixedUuid));
+    // Reusing the same UUID on a live entity must succeed.
+    auto live = std::make_shared<LivingEntity>("minecraft:villager");
+    live->uuid = fixedUuid;
+    live->setPos({0.5, 64.0, 0.5});
+    assert(world.addEntity(live) != nullptr);
+    assert(world.hasEntityUuid(fixedUuid));
+  }
+
+  // P0-8: High effect amplifiers (>= 32, up to 255) mask shifts to 5 bits
+  // like Java without C++ undefined behavior.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->setHealth(10.0f);
+    world.addEntity(mob);
+    // Amplifier 32 masks to shift 0 -> 4 << 0 = 4 heal.
+    const MobEffectInstance heal32{MobEffectId::InstantHealth, 1, 32};
+    applyPotionEffects(world, *mob, std::span<const MobEffectInstance>(&heal32, 1),
+                       nullptr, nullptr, 1.0);
+    assert(mob->health() == 14.0f);
+    // Periodic effect with amplifier 32 (40 >> (32 & 31) = 40) must not UB.
+    mob->addEffect(MobEffectInstance{MobEffectId::Wither, 40, 32});
+    world.tick();
+    assert(mob->health() == 13.0f);
+    // InstantHealth via addEffect shortcut with amplifier 32 -> +4 heal.
+    mob->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 32});
+    assert(mob->health() == 17.0f);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -503,5 +575,6 @@ int main() {
   testHasLineOfSightFastPathParity();
   testContinuousUseBlockingAndAutoSpinAttack();
   testFallDamageIncludesLandingTickDisplacement();
+  testBatch1CoreP0Regressions();
   return 0;
 }

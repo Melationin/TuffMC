@@ -1,5 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -39,23 +41,42 @@ bool touchesWaterForConcrete(const World &world, Pos pos,
 
 void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
                              const nbt::Tag &blockData) {
-  if (!state.block().hasBlockEntity())
+  if (!state.block().hasBlockEntity() || !blockData.isCompound())
     return;
+  // Matches FallingBlockEntity.java:204-219: merge TileEntityData into the
+  // newly placed block entity's compound and reload with full components.
+  if (auto existing = world.getBlockEntity(pos)) {
+    nbt::Tag merged = saveBlockEntityWithId(*existing);
+    if (!merged.isCompound())
+      merged = nbt::Tag::makeCompound();
+    for (const auto &[k, v] : blockData.asCompound()) {
+      merged.put(k, v);
+    }
+    merged.put("x", nbt::Tag::makeInt(pos.x));
+    merged.put("y", nbt::Tag::makeInt(pos.y));
+    merged.put("z", nbt::Tag::makeInt(pos.z));
+    const auto &desc = blockEntityTypeDesc(state.block().blockEntityType());
+    if (!desc.id.empty() && !merged.get("id"))
+      merged.put("id", nbt::Tag::makeString(desc.id));
+    if (auto reloaded = loadBlockEntityFromNbt(merged, state)) {
+      world.setBlockEntity(std::move(reloaded));
+      world.notifyBlockEntityUpdate(pos);
+      return;
+    }
+  }
   if (auto container = world.containerEntity(pos)) {
     if (const auto *items = blockData.get("Items"); items && items->isList()) {
       for (const auto &entry : items->asList()) {
         const auto *slotTag = entry.get("Slot");
-        const auto *idTag = entry.get("id");
-        const auto *countTag = entry.get("count");
-        if (!countTag)
-          countTag = entry.get("Count");
-        if (!slotTag || !idTag)
+        if (!slotTag)
           continue;
         const int slot = static_cast<int>(slotTag->asNumber());
-        const int count =
-            countTag ? std::max(1, static_cast<int>(countTag->asNumber())) : 1;
-        if (slot >= 0 && slot < container->containerSize())
-          container->setItem(slot, itemStack(idTag->asString(), count));
+        if (slot < 0 || slot >= container->containerSize())
+          continue;
+        if (auto decoded = decodeItemStackNbt(entry);
+            decoded && !decoded->empty()) {
+          container->setItem(slot, std::move(*decoded));
+        }
       }
       container->setChanged(world);
     }

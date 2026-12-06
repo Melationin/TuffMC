@@ -1,4 +1,6 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -687,6 +689,159 @@ void testEntityOopHierarchyAndVirtualDispatch() {
   assert(glowPtr->isGlow());
   assert(glowPtr->frameItemId() == "minecraft:glow_item_frame");
 }
+
+void testBatch1PhysicsAndContainerP0Regressions() {
+  // P0-3 & P0-4: Hopper minecart failed insertion must NOT delete items from
+  // the source container, and merging must preserve distinct item components.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setBlock({2, 64, 2}, defaultState("rail").with("shape", "east_west"), 3);
+    world.setBlock({2, 66, 2}, defaultState("chest"), 3);
+    auto chest = world.containerEntity({2, 66, 2});
+    assert(chest != nullptr);
+    chest->setItem(0, itemStack(Items::DIRT, 5));
+
+    auto cart = std::make_shared<MinecartHopper>(world, Vec3{2.5, 64.0625, 2.5});
+    // Fill all 5 slots partially with cobblestone so cart is NOT full, yet
+    // cannot accept dirt from the chest above.
+    for (int i = 0; i < 5; ++i)
+      cart->setContainerItem(i, itemStack(Items::COBBLESTONE, 1));
+    world.addEntity(cart);
+
+    for (int t = 0; t < 5; ++t)
+      world.tick();
+    assert(chest->getItem(0).is(Items::DIRT) && chest->getItem(0).count == 5);
+
+    // P0-4: ContainerEntity::addItemToContainer must not merge items with
+    // different components (e.g. different custom names).
+    auto cart2 = std::make_shared<MinecartHopper>(world, Vec3{6.5, 64.0625, 2.5});
+    ItemComponentData nameA;
+    nameA.customName = "Alpha";
+    ItemComponentData nameB;
+    nameB.customName = "Beta";
+    ItemStack stackA = withItemComponents(itemStack(Items::DIRT, 1), std::move(nameA));
+    ItemStack stackB = withItemComponents(itemStack(Items::DIRT, 1), std::move(nameB));
+    cart2->setContainerItem(0, stackA);
+    ItemStack rem = cart2->addItemToContainer(world, stackB);
+    assert(rem.empty());
+    assert(cart2->getContainerItem(0).count == 1 &&
+           cart2->getContainerItem(0).components &&
+           cart2->getContainerItem(0).components->customName == "Alpha");
+    assert(cart2->getContainerItem(1).count == 1 &&
+           cart2->getContainerItem(1).components &&
+           cart2->getContainerItem(1).components->customName == "Beta");
+  }
+
+  // P0-5: Bow-fired arrow pickup must return an arrow, NEVER a copy of the bow.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    for (int x = -2; x <= 6; ++x)
+      for (int z = -2; z <= 2; ++z)
+        world.rawSetBlock({x, 63, z}, defaultState("stone"));
+
+    auto shooter =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Archer");
+    ItemStack received;
+    shooter->onItemPickup = [&](const ItemStack &s) {
+      received = s;
+      return s.count;
+    };
+    world.addEntity(shooter);
+
+    ItemComponentData bowComp;
+    bowComp.customName = "SuperBow";
+    ItemStack bow = withItemComponents(itemStack(Items::BOW, 1), std::move(bowComp));
+    ItemUseParams params;
+    params.player = shooter.get();
+    params.eyePos = {0.5, 65.62, 0.5};
+    params.pitch = 90.0f; // shoot straight down into floor
+    params.yaw = 0.0f;
+    params.findOrConsumeProjectile = [&](bool) -> std::optional<ItemStack> {
+      return itemStack(Items::ARROW, 1);
+    };
+    const ItemUseResult res =
+        releaseUsingItem(world, bow, params, 20);
+    assert(res.outcome == InteractionOutcome::Success);
+
+    std::shared_ptr<AbstractArrow> firedArrow;
+    for (const auto &e : world.entities) {
+      if (auto a = std::dynamic_pointer_cast<AbstractArrow>(e)) {
+        firedArrow = a;
+        break;
+      }
+    }
+    assert(firedArrow != nullptr);
+    firedArrow->setInGround(true);
+    firedArrow->shakeTime = 0;
+    firedArrow->playerTouch(world, *shooter);
+    assert(firedArrow->isRemoved());
+    assert(received.is(Items::ARROW));
+    assert(!received.is(Items::BOW));
+  }
+
+  // P0-6: FallingBlockEntity landing a container preserves TileEntityData item components.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.rawSetBlock({4, 63, 4}, defaultState("stone"));
+    auto fb = std::make_shared<FallingBlockEntity>(world, Vec3{4.5, 64.5, 4.5},
+                                                   defaultState("chest"));
+    ItemComponentData relicComp;
+    relicComp.customName = "Relic";
+    relicComp.enchantments["minecraft:sharpness"] = 5;
+    ItemStack relic =
+        withItemComponents(itemStack(Items::DIAMOND_SWORD, 1), std::move(relicComp));
+    nbt::Tag entry = encodeItemStackNbt(relic);
+    entry.put("Slot", nbt::Tag::makeByte(3));
+    nbt::Tag itemsList = nbt::Tag::makeList(10);
+    itemsList.asList().push_back(std::move(entry));
+    nbt::Tag tile = nbt::Tag::makeCompound();
+    tile.put("Items", std::move(itemsList));
+    fb->blockData = std::move(tile);
+    world.addEntity(fb);
+    for (int t = 0; t < 15 && !fb->isRemoved(); ++t)
+      world.tick();
+    assert(world.getBlock({4, 64, 4}).is(Blocks::CHEST));
+    auto landedChest = world.containerEntity({4, 64, 4});
+    assert(landedChest != nullptr);
+    const ItemStack &slot3 = landedChest->getItem(3);
+    assert(slot3.is(Items::DIAMOND_SWORD) && slot3.count == 1 &&
+           slot3.components && slot3.components->customName == "Relic" &&
+           slot3.enchantmentLevel("minecraft:sharpness") == 5);
+  }
+
+  // P0-7: Critical arrow at INT32_MAX base damage saturates without signed overflow UB.
+  {
+    struct CritDamageProbe final : LivingEntity {
+      CritDamageProbe() : LivingEntity("minecraft:villager") {}
+      bool hurtServer(World &, const DamageSource &, float amount) override {
+        ++hurtCalls;
+        lastDamage = amount;
+        return true;
+      }
+      int hurtCalls = 0;
+      float lastDamage = 0.0f;
+    };
+    World world;
+    world.loadChunk(0, 0);
+    auto target = std::make_shared<CritDamageProbe>();
+    target->setPos({2.0, 64.0, 0.5});
+    world.addEntity(target);
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos({0.5, 64.5, 0.5});
+    arrow->deltaMovement = {2.0, 0.0, 0.0};
+    arrow->setBaseDamage(2.147483647e9);
+    arrow->setCritArrow(true);
+    world.addEntity(arrow);
+    world.tick();
+    assert(target->hurtCalls == 1);
+    assert(target->lastDamage > 0.0f &&
+           target->lastDamage <=
+               static_cast<float>(std::numeric_limits<std::int32_t>::max()));
+  }
+}
 } // namespace
 
 int main() {
@@ -697,5 +852,6 @@ int main() {
   testEnderPearlChunkTicketIntegration();
   testPhase3VirtualHooksAndMinecartTntRailProtection();
   testEntityOopHierarchyAndVirtualDispatch();
+  testBatch1PhysicsAndContainerP0Regressions();
   return 0;
 }

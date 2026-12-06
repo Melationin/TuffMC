@@ -50,12 +50,15 @@ ItemStack ContainerEntity::addItemToContainer(World &world, ItemStack stack) {
   const int maxStack = std::max(1, stack.maxStackSize());
   for (int i = 0; i < size && stack.count > 0; ++i) {
     const ItemStack &cur = getContainerItem(i);
-    if (!cur.empty() && cur.isSameItem(stack) && cur.count < maxStack) {
-      const int move = std::min(stack.count, maxStack - cur.count);
-      ItemStack updated = cur;
-      updated.count += move;
-      setContainerItem(i, std::move(updated));
-      stack.count -= move;
+    if (!cur.empty() && cur.isSameItemSameComponents(stack)) {
+      const int slotLimit = std::max(1, std::min(maxStack, cur.maxStackSize()));
+      if (cur.count < slotLimit) {
+        const int move = std::min(stack.count, slotLimit - cur.count);
+        ItemStack updated = cur;
+        updated.count += move;
+        setContainerItem(i, std::move(updated));
+        stack.count -= move;
+      }
     }
   }
   for (int i = 0; i < size && stack.count > 0; ++i) {
