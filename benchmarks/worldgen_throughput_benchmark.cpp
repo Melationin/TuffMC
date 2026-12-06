@@ -205,7 +205,8 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
   if (threads > 0)
     config.threadCount = static_cast<std::size_t>(threads);
 
-  WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, config);
+  WorldGenScheduler scheduler(*generator, seed, nullptr,
+                              withLight ? world.get() : nullptr, config);
 
   const int side = 2 * viewDistance + 1;
   const std::size_t viewSquareCount =
@@ -253,8 +254,7 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
         if (item.ok) {
           const std::uint64_t key = packChunkKey(item.pos.x, item.pos.z);
           if (withLight) {
-            if (auto proto = scheduler.takeProtoChunk(item.pos))
-              (void)installProtoChunkIntoWorld(std::move(proto), *world);
+            (void)scheduler.generateAndInstallIntoWorld(item.pos, *world);
           }
           if (!withLight ||
               world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
@@ -338,8 +338,7 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
         pendingLightReady.erase(key);
         finishReady(key, item.pos.x);
       } else if (item.pos.x >= minKeepCx) {
-        if (auto proto = scheduler.takeProtoChunk(item.pos))
-          (void)installProtoChunkIntoWorld(std::move(proto), *world);
+        (void)scheduler.generateAndInstallIntoWorld(item.pos, *world);
         if (world->lightService()->isChunkSettled(item.pos.x, item.pos.z)) {
           pendingLightReady.erase(key);
           finishReady(key, item.pos.x);
@@ -787,7 +786,8 @@ int main(int argc, char **argv) {
         world->enableLighting(lightOptions);
       }
     }
-    WorldGenScheduler scheduler(*generator, seed, nullptr, nullptr, config);
+    WorldGenScheduler scheduler(*generator, seed, nullptr,
+                              withLight ? world.get() : nullptr, config);
 
     std::vector<ChunkBatchRequest> requests;
     requests.reserve(static_cast<std::size_t>(size) * size);
@@ -866,21 +866,13 @@ int main(int argc, char **argv) {
     std::fflush(stdout);
 
     if (world) {
-      // 取出所有 ProtoChunk；若启用了 --light，先统一提交给 LightService 并排空收敛。
-      std::vector<std::shared_ptr<ProtoChunk>> takenProtos;
-      takenProtos.reserve(requests.size());
-      for (const ChunkBatchRequest &request : requests) {
-        if (auto taken = scheduler.takeProtoChunk(request.pos))
-          takenProtos.push_back(std::shared_ptr<ProtoChunk>(std::move(taken)));
-      }
+      // WaitingLight 已经在 ensureStatusBatch 期间把全部区块并发提交进 LightService；
+      // 这里仅做尾部边界收敛排空（不重提交）。
       double lightFlushMs = 0.0;
       if (world->lightService() != nullptr) {
         const auto flushStart = std::chrono::steady_clock::now();
-        for (const std::shared_ptr<ProtoChunk> &proto : takenProtos) {
-          world->lightService()->submitChunk(
-              buildLightChunkInput(*proto, std::nullopt, proto));
-        }
         world->lightService()->flushAndWait();
+        world->drainLightPublications();
         lightFlushMs =
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - flushStart)
@@ -905,12 +897,17 @@ int main(int argc, char **argv) {
       std::size_t lightIncompleteBorder = 0;
       std::size_t installMismatch = 0;
       std::size_t installSamples = 0;
-      for (std::shared_ptr<ProtoChunk> &protoShared : takenProtos) {
+      for (const ChunkBatchRequest &request : requests) {
+        const ChunkTicketPos pos = request.pos;
+        auto baseShared = scheduler.findChunkShared(pos);
+        auto protoShared =
+            (baseShared && baseShared->isProtoChunk())
+                ? std::static_pointer_cast<ProtoChunk>(baseShared)
+                : nullptr;
         if (!protoShared)
           continue;
         ProtoChunk *proto = protoShared.get();
-        const ChunkTicketPos pos = proto->pos();
-        // 光照数据只存在于光照引擎里，统计/序列化前先按"存档时"的方式取一次。
+        // 光照数据只存在于光照引擎里，统计/序列化前先按"存档时"的方式取一次最新快照。
         if (world && world->lightService() != nullptr)
           refreshProtoChunkLight(*proto, *world->lightService());
         for (int s = 0; s < proto->sectionCount(); ++s) {
@@ -995,10 +992,8 @@ int main(int argc, char **argv) {
                 Pos{(proto->pos().x << 4) + lx, y, (proto->pos().z << 4) + lz},
                 proto->getBlockState(lx, y, lz).id()};
           }
-          auto ownedProto = std::make_unique<ProtoChunk>(std::move(*proto));
-          protoShared.reset();
           const auto t0 = std::chrono::steady_clock::now();
-          if (installProtoChunkIntoWorld(std::move(ownedProto), *world)) {
+          if (world->installGeneratedProtoChunk(protoShared)) {
             ++installed;
             for (const Sample &s : samples) {
               ++installSamples;
