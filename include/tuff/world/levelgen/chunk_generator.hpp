@@ -324,6 +324,10 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
 // 将到达 `Full` 的 `ProtoChunk` 零拷贝/紧凑写入运行态 `World` 并调度后处理流体刻。
 // 从光照引擎的最新快照刷新 ProtoChunk 的光照层（晋升/存档前调用）。
 // 光照的权威数据在光照引擎里可变地更新，ProtoChunk 里的层只是存档缓存。
+void applyLightSnapshotsToProtoChunk(ProtoChunk &proto,
+                                     const LightChunkSnapshot *blockSnap,
+                                     const LightChunkSnapshot *skySnap);
+
 void refreshProtoChunkLight(ProtoChunk &proto, LightService &lightService);
 
 bool installProtoChunkIntoWorld(std::shared_ptr<ProtoChunk> proto,

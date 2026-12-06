@@ -1,6 +1,7 @@
 #include "tuff/world/levelgen/worldgen_scheduler.hpp"
 
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/light/chunk_input.hpp"
 #include "tuff/world/light/service.hpp"
 #include "tuff/world/chunk/terrain_codec.hpp"
 
@@ -258,6 +259,11 @@ private:
   std::size_t count_ = 0;
 };
 
+struct WorldGenScheduler::CallbackGate {
+  std::shared_mutex rwMtx;
+  bool alive = true;
+};
+
 WorldGenScheduler::WorldGenScheduler(
     ChunkMap &chunkMap, ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore,
     WorldGenSchedulerConfig config)
@@ -266,7 +272,8 @@ WorldGenScheduler::WorldGenScheduler(
       tagBundle_(chunkMap_->world() ? chunkMap_->world()->tagBundlePtr() : vanillaTagBundle()),
       hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(chunkMap_->world() ? chunkMap_->world()->blockTagRevision() : 0),
-      readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
+      readyQueue_(std::make_unique<PriorityBucketQueue>()),
+      callbackGate_(std::make_shared<CallbackGate>()) { startWorkers(); }
 
 WorldGenScheduler::WorldGenScheduler(
     ChunkGenerator &generator, std::int64_t worldSeed, RawChunkStore *diskStore, World *residentWorld,
@@ -278,7 +285,8 @@ WorldGenScheduler::WorldGenScheduler(
       tagBundle_(residentWorld ? residentWorld->tagBundlePtr() : vanillaTagBundle()),
       hasCustomTagBundle_(tagBundle_ && tagBundle_->hasCustomAny),
       tagRevision_(residentWorld ? residentWorld->blockTagRevision() : 0),
-      readyQueue_(std::make_unique<PriorityBucketQueue>()) { startWorkers(); }
+      readyQueue_(std::make_unique<PriorityBucketQueue>()),
+      callbackGate_(std::make_shared<CallbackGate>()) { startWorkers(); }
 
 void WorldGenScheduler::setTagBundle(std::shared_ptr<const WorldTagBundle> tags) {
   std::lock_guard<std::mutex> lock(tagBundleMutex_);
@@ -319,6 +327,11 @@ void WorldGenScheduler::startWorkers() {
 }
 
 WorldGenScheduler::~WorldGenScheduler() {
+  // 先关闭回调闸门并等待任何正在光照线程里执行的 onLightStageDone 返回，防止析构竞态。
+  if (callbackGate_) {
+    std::unique_lock gateLock(callbackGate_->rwMtx);
+    callbackGate_->alive = false;
+  }
   { std::lock_guard<std::mutex> lock(queueMutex_); stop_ = true; }
   queueCv_.notify_all();
   for (std::thread &t : workers_) if (t.joinable()) t.join();
@@ -616,9 +629,15 @@ void WorldGenScheduler::cancelHolderWorklist(
       }
       if (gen->currentStage >= gen->effectiveTarget() &&
           (gen->execState == ChunkHolder::ExecState::Queued ||
-           gen->execState == ChunkHolder::ExecState::WaitingDeps)) {
-        if (gen->execState == ChunkHolder::ExecState::Queued) { ++gen->generationId; gen->clearPinnedDeps(); }
-        else {
+           gen->execState == ChunkHolder::ExecState::WaitingDeps ||
+           gen->execState == ChunkHolder::ExecState::WaitingLight)) {
+        // WaitingLight 取消时绝不推进 persistedStatus：ProtoChunk 停留在上一已完成阶段
+        // （InitializeLight，isLightCorrect == false），确保落盘绝不写出未完成的 Light 状态。
+        if (gen->execState == ChunkHolder::ExecState::Queued ||
+            gen->execState == ChunkHolder::ExecState::WaitingLight) {
+          ++gen->generationId;
+          gen->clearPinnedDeps();
+        } else {
           oldArmSeq = gen->armSeq; ++gen->armSeq;
           gen->arming = false;
           gen->pendingDeps.store(0, std::memory_order_release);
@@ -935,6 +954,71 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
 
     SpatialRegionGuard spatialGuard(*this);
     if (regionCount > 0 && !tryAcquireSpatial3x3OrDefer(holder, gen, regionHolders, regionCount, nextStage, spatialGuard)) return;
+
+    // 26.1 ThreadedLevelLightEngine.lightChunk 语义：Light 阶段把区块提交给唯一
+    // LightService 邮箱后立刻挂起为 WaitingLight 并释放当前 worker 线程。
+    // 挂起期间绝不推进 currentStage 或 proto->persistedStatus()（仍停在 InitializeLight），
+    // 若中途取消或卸载则安全回退到上一等级落盘。
+    if (nextEnum == ChunkStatusId::Light && chunkMap_ != nullptr &&
+        chunkMap_->world() != nullptr &&
+        chunkMap_->world()->lightService() != nullptr) {
+      auto centerShared = holder->chunkShared();
+      auto *proto = (centerShared && centerShared->isProtoChunk())
+                        ? static_cast<ProtoChunk *>(centerShared.get())
+                        : nullptr;
+      if (proto != nullptr) {
+        proto->flushDirtyHeightmaps();
+        std::optional<PersistedChunkLight> persistedOpt;
+        if (proto->isLightCorrect()) {
+          PersistedChunkLight persisted;
+          persisted.isLightOn = true;
+          for (int s = 0; s < proto->sectionCount(); ++s) {
+            const ProtoChunkSection &sec = proto->section(s);
+            if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
+              continue;
+            PersistedLightSection ls;
+            ls.sectionY = sec.sectionY();
+            ls.blockLight = sec.blockLight.copy();
+            ls.skyLight = sec.skyLight.copy();
+            persisted.sections.push_back(std::move(ls));
+          }
+          persistedOpt = std::move(persisted);
+        }
+        LightChunkInput lightInput =
+            buildLightChunkInput(*proto, std::move(persistedOpt));
+        spatialGuard.release();
+
+        std::uint32_t lightGenId = 0;
+        WaitOutcome earlyOut;
+        {
+          std::lock_guard<std::mutex> lock(gen.mtx);
+          if (gen.dependencyFailed || gen.currentStage >= gen.effectiveTarget()) {
+            earlyOut = resolveWaitingLocked(gen, 0);
+          } else {
+            gen.execState = ChunkHolder::ExecState::WaitingLight;
+            lightGenId = ++gen.generationId;
+          }
+        }
+        if (earlyOut.kind != WaitOutcome::Kind::None) {
+          dispatchWaitingOutcome(holder, earlyOut);
+          return;
+        }
+        LightService *light = chunkMap_->world()->lightService();
+        auto gate = callbackGate_;
+        light->enqueueChunkLight(
+            std::move(lightInput),
+            [this, gate = std::move(gate), holder, lightGenId](
+                LightService::LightCompletionResult res) mutable {
+              std::shared_lock gateLock(gate->rwMtx);
+              if (!gate->alive)
+                return;
+              onLightStageDone(holder, lightGenId, res.ok, std::move(res.block),
+                               std::move(res.sky));
+            });
+        return;
+      }
+    }
+
     try { runSingleStage(*holder, nextEnum, pyramid, loadingPath, spec.waitRadius, spec.writeRadius); }
     catch (const std::exception &error) { spatialGuard.release(); failHolder(error.what()); return; }
     spatialGuard.release(); // Release spatial lock after Features / InitializeLight.
@@ -961,6 +1045,100 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
     onHolderProgressedOrIdle(holder, nextStage, armedNs);
     if (needScheduleNext) armHoldersIterative({holder});
     return;
+  }
+}
+
+void WorldGenScheduler::onLightStageDone(
+    const std::shared_ptr<ChunkHolder> &holder, std::uint32_t lightGenId,
+    bool ok, std::shared_ptr<const LightChunkSnapshot> blockSnap,
+    std::shared_ptr<const LightChunkSnapshot> skySnap) {
+  auto &gen = holder->ensureGenState();
+  if (!ok) {
+    bool shouldFail = false;
+    {
+      std::lock_guard<std::mutex> lock(gen.mtx);
+      if (gen.execState != ChunkHolder::ExecState::WaitingLight ||
+          gen.generationId != lightGenId) {
+        return;
+      }
+      if (streamingShuttingDownAtomic_.load(std::memory_order_acquire)) {
+        gen.firstArmedNs = 0;
+        gen.clearPinnedDeps();
+        gen.execState = ChunkHolder::ExecState::Idle;
+        markInactiveLocked(gen);
+        return;
+      }
+      shouldFail = true;
+    }
+    if (shouldFail) {
+      auto w = recordStageFailure(*holder, "light stage aborted");
+      onHolderFailed(holder->pos(), "light stage aborted");
+      if (!w.empty())
+        notifyWaiters(w);
+    }
+    return;
+  }
+
+  auto proto = holder->protoShared();
+  constexpr std::uint8_t kLightStage =
+      static_cast<std::uint8_t>(ChunkStatusId::Light);
+  std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;
+  bool enqueueNext = false;
+  bool depFailed = false;
+  std::uint8_t distBucket = kMaxDistBucket;
+  bool residencyPath = false;
+  std::uint32_t nextGenId = 0;
+  std::uint64_t armedNs = 0;
+  {
+    std::lock_guard<std::mutex> lock(gen.mtx);
+    if (gen.execState != ChunkHolder::ExecState::WaitingLight ||
+        gen.generationId != lightGenId) {
+      // 已取消或被重装：绝不改写 ProtoChunk 状态，保持上一已完成等级。
+      return;
+    }
+    if (proto) {
+      applyLightSnapshotsToProtoChunk(*proto, blockSnap.get(), skySnap.get());
+      proto->setLightCorrect(true);
+      proto->setLitByCurrentLightService(true);
+      proto->setPersistedStatus(ChunkStatusId::Light);
+    }
+    stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
+    gen.currentStage = kLightStage;
+    waiters = std::move(gen.waitersByStage[kLightStage]);
+    gen.waitersByStage[kLightStage].clear();
+    gen.depTargetCounts[kLightStage] = 0;
+    gen.recomputeDependentTargetLocked();
+    gen.clearPinnedDeps();
+    if (gen.dependencyFailed) {
+      depFailed = true;
+    } else if (kLightStage < gen.effectiveTarget()) {
+      // 交回 worldgen 线程池继续执行后续阶段（Spawn/Full），避免在光照线程上做任何重活或磁盘 I/O。
+      gen.execState = ChunkHolder::ExecState::Queued;
+      nextGenId = ++gen.generationId;
+      distBucket = gen.distBucket;
+      residencyPath = gen.residencyPath;
+      enqueueNext = true;
+    } else {
+      armedNs = gen.firstArmedNs;
+      gen.firstArmedNs = 0;
+      gen.execState = ChunkHolder::ExecState::Idle;
+      markInactiveLocked(gen);
+    }
+  }
+  if (!waiters.empty())
+    notifyWaiters(waiters);
+  if (depFailed) {
+    auto w = recordStageFailure(*holder, "neighbor dependency stage failed");
+    onHolderFailed(holder->pos(), "neighbor dependency stage failed");
+    if (!w.empty())
+      notifyWaiters(w);
+    return;
+  }
+  if (enqueueNext) {
+    enqueueReady(holder, static_cast<std::uint8_t>(kLightStage + 1), distBucket,
+                 residencyPath, nextGenId);
+  } else {
+    onHolderProgressedOrIdle(holder, kLightStage, armedNs);
   }
 }
 
@@ -1452,6 +1630,14 @@ std::shared_ptr<ProtoChunk> WorldGenScheduler::takeProtoChunk(ChunkTicketPos pos
   if (!proto) return nullptr;
   holder->markEvicted(); holder->resetChunk();
   chunkMap_->eraseHolderIf(holder->key(), [&](ChunkHolder &h) { return &h == holder.get(); });
+  if (chunkMap_->world() != nullptr && chunkMap_->world()->lightService() != nullptr) {
+    if (proto->litByCurrentLightService() ||
+        (!chunkMap_->world()->isChunkLoaded(pos.x, pos.z) &&
+         chunkMap_->world()->lightService()->chunkEpoch(pos.x, pos.z) != 0)) {
+      chunkMap_->world()->lightService()->unloadChunk(pos.x, pos.z);
+    }
+    proto->setLitByCurrentLightService(false);
+  }
   return proto;
 }
 
@@ -1522,6 +1708,14 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
     if (canEvict) {
       const ChunkTicketPos pos = holder->pos();
       chunkMap_->eraseHolderIf(holder->key(), [&](ChunkHolder &h) { return &h == holder.get() && h.evicted() && h.heldKind() == HeldChunkKind::Empty; });
+      if (chunkMap_->world() != nullptr &&
+          chunkMap_->world()->lightService() != nullptr &&
+          !chunkMap_->world()->isChunkLoaded(pos.x, pos.z)) {
+        if ((proto && proto->litByCurrentLightService()) ||
+            chunkMap_->world()->lightService()->chunkEpoch(pos.x, pos.z) != 0) {
+          chunkMap_->world()->lightService()->unloadChunk(pos.x, pos.z);
+        }
+      }
       if (evictedOut != nullptr) evictedOut->push_back(pos);
       ++evicted;
     }

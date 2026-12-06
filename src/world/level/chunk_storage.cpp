@@ -1009,7 +1009,17 @@ bool World::installGeneratedProtoChunk(
 
   if (lightService_) {
     flushPendingLightCells();
-    if (auto input = makeLightChunkInput(pos.x, pos.z)) {
+    const std::uint64_t liveEpoch =
+        (chunk->isLightCorrect() && chunk->litByCurrentLightService())
+            ? lightService_->chunkEpoch(pos.x, pos.z)
+            : 0;
+    if (liveEpoch != 0) {
+      chunk->lightLifecycleEpoch = liveEpoch;
+      chunk->requiredLightGeneration = std::max(
+          chunk->requiredLightGeneration,
+          lightService_->chunkSubmittedGeneration(pos.x, pos.z));
+      chunk->persistedLight.reset();
+    } else if (auto input = makeLightChunkInput(pos.x, pos.z)) {
       const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
       if (seq > 0) {
         chunk->lightLifecycleEpoch = lightService_->chunkEpoch(pos.x, pos.z);
@@ -1236,7 +1246,17 @@ void World::loadChunk(int x, int z, bool registerLight) {
   if (lightService_) {
     flushPendingLightCells();
     if (registerLight) {
-      if (auto input = makeLightChunkInput(x, z)) {
+      const std::uint64_t liveEpoch =
+          (c.isLightCorrect() && c.litByCurrentLightService())
+              ? lightService_->chunkEpoch(x, z)
+              : 0;
+      if (liveEpoch != 0) {
+        c.lightLifecycleEpoch = liveEpoch;
+        c.requiredLightGeneration = std::max(
+            c.requiredLightGeneration,
+            lightService_->chunkSubmittedGeneration(x, z));
+        c.persistedLight.reset();
+      } else if (auto input = makeLightChunkInput(x, z)) {
         const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
         if (seq > 0) {
           c.lightLifecycleEpoch = lightService_->chunkEpoch(x, z);

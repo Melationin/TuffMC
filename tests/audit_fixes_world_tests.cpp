@@ -825,7 +825,8 @@ void testAudit14UnlitChunksAndMissingSections() {
   };
 
   for (bool saveOnlyOnUnload : {true, false}) {
-    // 2a) Unlit generated chunk persisted on close() before light settles.
+    // 2a) Online-generated chunk with paused LightService after optical edit
+    // is persisted cleanly on close() with isLightOn=false (never dropped or mis-marked).
     {
       auto store = std::make_shared<MemTerrainStore>();
       auto entityStore = std::make_shared<MemEntityStore>();
@@ -834,31 +835,32 @@ void testAudit14UnlitChunksAndMissingSections() {
       LightWorkerOptions opts;
       opts.batchWindowMs = 0;
       world.enableLighting(opts);
-      world.lightService()->pauseForTesting();
       WorldChunkManager manager(world, store, 2, 4, {}, entityStore, gen);
       manager.setGenerationThreadsForTest(1);
       manager.setSaveOnlyOnUnload(saveOnlyOnUnload);
       manager.setForced({0, 0}, true);
       require(waitUntil(manager, world,
                         [&] { return world.isChunkLoaded(0, 0); }),
-              "unlit generated chunk installs while LightService is paused");
+              "generated chunk installs via WaitingLight");
+      world.lightService()->pauseForTesting();
+      require(manager.setBlock({8, 1, 8}, Blocks::GLOWSTONE.defaultState()),
+              "optical edit queued while LightService is paused");
       const auto st = manager.managedStatus({0, 0});
       require(st && (!st->light || st->light->pending || !st->light->complete),
-              "generated chunk light is not yet complete when paused");
+              "edited chunk light is pending while LightService is paused");
       const auto shutdown = manager.close();
       require(shutdown.complete && shutdown.unsavedChunks.empty(),
-              "close() cleanly saves unlit generated chunk");
+              "close() cleanly saves chunk with pending light");
       const auto saved = store->payload({0, 0});
       require(saved.has_value(),
-              "close() wrote unlit generated chunk instead of dropping it (saveOnlyOnUnload=" +
+              "close() wrote chunk instead of dropping it (saveOnlyOnUnload=" +
                   std::to_string(saveOnlyOnUnload) + ")");
       const terrain::DecodedChunk decoded = terrain::decodeChunkNbt(*saved);
       require(decoded.status == terrain::DecodeStatus::Ok && !decoded.isLightOn,
-              "saved unlit chunk on close() carries isLightOn=false");
+              "saved unlit/dirty-light chunk on close() carries isLightOn=false");
     }
 
-    // 2b) Unlit generated chunk persisted on eviction (evictLoaded / applyTicketUpdate)
-    // before light settles.
+    // 2b) Same invariant on eviction (evictLoaded / applyTicketUpdate) before light settles.
     {
       auto store = std::make_shared<MemTerrainStore>();
       auto entityStore = std::make_shared<MemEntityStore>();
@@ -867,28 +869,30 @@ void testAudit14UnlitChunksAndMissingSections() {
       LightWorkerOptions opts;
       opts.batchWindowMs = 0;
       world.enableLighting(opts);
-      world.lightService()->pauseForTesting();
       WorldChunkManager manager(world, store, 2, 4, {}, entityStore, gen);
       manager.setGenerationThreadsForTest(1);
       manager.setSaveOnlyOnUnload(saveOnlyOnUnload);
       manager.setForced({0, 0}, true);
       require(waitUntil(manager, world,
                         [&] { return world.isChunkLoaded(0, 0); }),
-              "unlit generated chunk installs for eviction test");
+              "generated chunk installs for eviction test");
+      world.lightService()->pauseForTesting();
+      require(manager.setBlock({8, 1, 8}, Blocks::GLOWSTONE.defaultState()),
+              "optical edit queued before eviction");
       manager.setForced({0, 0}, false);
       require(waitUntil(manager, world,
                         [&] {
                           manager.serverTick(true, true);
                           return !world.isChunkLoaded(0, 0);
                         }),
-              "unlit generated chunk evicts after dropping ticket");
+              "chunk with pending light evicts after dropping ticket");
       const auto saved = store->payload({0, 0});
       require(saved.has_value(),
-              "eviction wrote unlit generated chunk before unloading (saveOnlyOnUnload=" +
+              "eviction wrote chunk before unloading (saveOnlyOnUnload=" +
                   std::to_string(saveOnlyOnUnload) + ")");
       const terrain::DecodedChunk decoded = terrain::decodeChunkNbt(*saved);
       require(decoded.status == terrain::DecodeStatus::Ok && !decoded.isLightOn,
-              "evicted unlit generated chunk saved with isLightOn=false");
+              "evicted chunk with pending light saved with isLightOn=false");
       require(manager.close().complete, "eviction test manager closes");
     }
   }

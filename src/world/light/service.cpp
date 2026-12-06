@@ -54,8 +54,6 @@ LightService::Impl::Impl(int minSection, int sectionCount,
       std::make_unique<GrowableSpscRing<GeometryInput>>(geometryCapacity);
   resultQueue = std::make_unique<GrowableSpscRing<LayerResult>>(
       std::max<std::size_t>(2, options.resultQueueBytes / sizeof(LayerResult)));
-  controlQueue = std::make_unique<GrowableSpscRing<PendingChunk>>(
-      std::max<std::size_t>(2, options.maxQueuedCommands));
   opticalTable = defaultLightOpticalTable();
   refreshScratchMetrics();
   worker = std::thread([this] { run(); });
@@ -72,57 +70,89 @@ LightService::Impl::Impl(int minSection, int sectionCount,
 
 LightService::Impl::~Impl() { close(); }
 
-bool LightService::Impl::enqueueControl(PendingChunk state, bool immediate) {
-  if (!controlQueue->push(std::move(state))) {
-    ++statsRejected;
-    return false;
-  }
+void LightService::Impl::enqueueControlLocked(PendingChunk state,
+                                              bool immediate) {
+  controlQueue.push_back(std::move(state));
   ++statsSubmitted;
   if (immediate) {
     immediateBatchRequested.store(true, std::memory_order_release);
-    if (options.batchWindowMs > 0) {
-      std::lock_guard lock(mutex);
+    if (options.batchWindowMs > 0)
       wake.notify_all();
-    }
   }
   signalWorkerLocked(true);
-  return true;
 }
 
 std::uint64_t LightService::Impl::submitChunk(LightChunkInput input) {
+  return enqueueChunkLight(std::move(input), {});
+}
+
+std::uint64_t
+LightService::Impl::enqueueChunkLight(LightChunkInput input,
+                                      LightCompletionCallback onComplete) {
   if (!validInput(input)) {
     ++statsRejected;
-    return 0;
-  }
-  if (!accepting) {
-    ++statsRejected;
+    if (onComplete)
+      onComplete(LightCompletionResult{});
     return 0;
   }
   const auto key = chunkKey(input.chunkX, input.chunkZ);
-  auto activeIt = versions.find(key);
-  const bool newLifetime =
-      activeIt == versions.end() || activeIt->second.inactive ||
-      activeIt->second.requestRevision == 0;
-  auto &active = activeIt != versions.end() ? activeIt->second : versions[key];
-  if (newLifetime) {
-    active.epoch = ++nextLifecycleEpoch;
-    active.requestRevision = 0;
-    latestBlock.erase(key);
-    latestSky.erase(key);
+  bool accepted = false;
+  std::uint64_t generation = 0;
+  {
+    // 严格锁序：latestMutex -> mutex。
+    std::unique_lock llock(latestMutex);
+    std::lock_guard lock(mutex);
+    if (!accepting) {
+      ++statsRejected;
+    } else {
+      auto activeIt = versions.find(key);
+      const bool newLifetime =
+          activeIt == versions.end() || activeIt->second.inactive ||
+          activeIt->second.requestRevision == 0;
+      auto &active =
+          activeIt != versions.end() ? activeIt->second : versions[key];
+      if (newLifetime) {
+        active.epoch = ++nextLifecycleEpoch;
+        active.requestRevision = 0;
+        latestBlock.erase(key);
+        latestSky.erase(key);
+      }
+      generation = nextRequestGeneration();
+      ++active.requestRevision;
+      active.submittedGeneration = generation;
+      active.inactive = false;
+      PendingChunk state;
+      state.key = key;
+      state.generation = generation;
+      state.inputSequence = generation;
+      state.lifecycleEpoch = active.epoch;
+      state.revision = active.requestRevision;
+      state.load = std::make_unique<LightChunkInput>(std::move(input));
+      if (onComplete) {
+        completionWaiters[key].push_back(
+            CompletionWaiter{key, active.epoch, generation,
+                             std::move(onComplete)});
+      }
+      enqueueControlLocked(std::move(state), /*immediate=*/static_cast<bool>(
+          completionWaiters.contains(key)));
+      accepted = true;
+    }
   }
-  const auto generation = nextRequestGeneration();
-  ++active.requestRevision;
-  active.submittedGeneration = generation;
-  active.inactive = false;
-  mainVersions[key] = active;
-  PendingChunk state;
-  state.key = key;
-  state.generation = generation;
-  state.inputSequence = generation;
-  state.lifecycleEpoch = active.epoch;
-  state.revision = active.requestRevision;
-  state.load = std::make_unique<LightChunkInput>(std::move(input));
-  return enqueueControl(std::move(state)) ? generation : 0;
+  if (!accepted && onComplete)
+    onComplete(LightCompletionResult{});
+  return accepted ? generation : 0;
+}
+
+std::future<LightService::LightCompletionResult>
+LightService::Impl::lightChunkAsync(LightChunkInput input) {
+  auto promise = std::make_shared<std::promise<LightCompletionResult>>();
+  auto future = promise->get_future();
+  (void)enqueueChunkLight(
+      std::move(input),
+      [promise = std::move(promise)](LightCompletionResult result) mutable {
+        promise->set_value(std::move(result));
+      });
+  return future;
 }
 
 std::uint64_t LightService::Impl::nextRequestGeneration() {
@@ -130,10 +160,20 @@ std::uint64_t LightService::Impl::nextRequestGeneration() {
 }
 
 std::uint64_t LightService::Impl::chunkEpoch(int chunkX, int chunkZ) const {
+  std::lock_guard lock(mutex);
   const auto it = versions.find(chunkKey(chunkX, chunkZ));
   if (it == versions.end() || it->second.inactive)
     return 0;
   return it->second.epoch;
+}
+
+std::uint64_t
+LightService::Impl::chunkSubmittedGeneration(int chunkX, int chunkZ) const {
+  std::lock_guard lock(mutex);
+  const auto it = versions.find(chunkKey(chunkX, chunkZ));
+  if (it == versions.end() || it->second.inactive)
+    return 0;
+  return it->second.submittedGeneration;
 }
 
 void LightService::Impl::loadGeometry(std::uint64_t key, LightChunkInput &input,
@@ -459,35 +499,51 @@ bool LightService::Impl::applyOwnedCellLocked(std::uint64_t sequence,
 
 bool LightService::Impl::unloadChunk(int chunkX, int chunkZ) {
   const auto key = chunkKey(chunkX, chunkZ);
-  const auto active = versions.find(key);
-  if (!accepting || active == versions.end() || active->second.inactive) {
-    ++statsRejected;
-    return false;
-  }
-  const auto generation = nextRequestGeneration();
-  const std::uint64_t unloadEpoch = ++nextLifecycleEpoch;
-  latestBlock.erase(key);
-  latestSky.erase(key);
-  versions.erase(active);
-  mainVersions.erase(key);
-  auto shrinkMainMap = [](auto &m) {
-    if (m.empty()) {
-      if (m.bucket_count() > 64)
-        m.rehash(0);
-    } else if (m.bucket_count() > 256 && m.bucket_count() > m.size() * 8) {
-      m.rehash(m.size() * 2);
+  std::vector<CompletionWaiter> cancelledWaiters;
+  {
+    // 严格锁序：latestMutex -> mutex。
+    std::unique_lock llock(latestMutex);
+    std::lock_guard lock(mutex);
+    const auto active = versions.find(key);
+    if (!accepting || active == versions.end() || active->second.inactive) {
+      ++statsRejected;
+      return false;
     }
-  };
-  shrinkMainMap(latestBlock);
-  shrinkMainMap(latestSky);
-  shrinkMainMap(versions);
-  shrinkMainMap(mainVersions);
-  PendingChunk state;
-  state.key = key;
-  state.generation = generation;
-  state.lifecycleEpoch = unloadEpoch;
-  state.unload = true;
-  return enqueueControl(std::move(state));
+    const auto generation = nextRequestGeneration();
+    const std::uint64_t unloadEpoch = ++nextLifecycleEpoch;
+    latestBlock.erase(key);
+    latestSky.erase(key);
+    versions.erase(active);
+    if (auto cwIt = completionWaiters.find(key);
+        cwIt != completionWaiters.end()) {
+      cancelledWaiters = std::move(cwIt->second);
+      completionWaiters.erase(cwIt);
+    }
+    auto shrinkMap = [](auto &m) {
+      if (m.empty()) {
+        if (m.bucket_count() > 64)
+          m.rehash(0);
+      } else if (m.bucket_count() > 256 && m.bucket_count() > m.size() * 8) {
+        m.rehash(m.size() * 2);
+      }
+    };
+    shrinkMap(latestBlock);
+    shrinkMap(latestSky);
+    shrinkMap(versions);
+    shrinkMap(completionWaiters);
+    PendingChunk state;
+    state.key = key;
+    state.generation = generation;
+    state.lifecycleEpoch = unloadEpoch;
+    state.unload = true;
+    enqueueControlLocked(std::move(state));
+  }
+  for (auto &w : cancelledWaiters) {
+    if (w.callback)
+      w.callback(LightCompletionResult{false, w.epoch, w.targetGeneration,
+                                       nullptr, nullptr});
+  }
+  return true;
 }
 
 void LightService::Impl::mergeChangedSections(
@@ -545,47 +601,52 @@ void LightService::Impl::drainPublished() {
   if (coalesced.empty())
     return;
 
-  const bool hasCallback = static_cast<bool>(publishCallback);
   std::vector<std::shared_ptr<const LightChunkSnapshot>> callbacks;
   std::function<void(std::shared_ptr<const LightChunkSnapshot>)> callback;
-  if (hasCallback)
+  {
+    // 严格锁序：drainMutex -> latestMutex -> mutex。
+    std::unique_lock llock(latestMutex);
+    std::lock_guard lock(mutex);
     callback = publishCallback;
-  for (LayerResult &item : coalesced) {
-    if (!item.snapshot) {
-      ++statsStale;
-      continue;
-    }
-    const auto active = mainVersions.find(item.key);
-    if (active == mainVersions.end() || active->second.inactive ||
-        active->second.epoch != item.snapshot->lifecycleEpoch) {
-      ++statsStale;
-      continue;
-    }
-    auto &latestForLayer =
-        item.layer == LightLayer::Block ? latestBlock : latestSky;
-    const auto current = latestForLayer.find(item.key);
-    if (current != latestForLayer.end() &&
-        current->second->revision > item.snapshot->revision) {
-      ++statsStale;
-      continue;
-    }
-    latestForLayer[item.key] = item.snapshot;
-    for (const auto &change : item.snapshot->changedSections) {
-      statsReceivedBlockSections.fetch_add(change.block ? 1 : 0,
+    const bool hasCallback = static_cast<bool>(callback);
+    for (LayerResult &item : coalesced) {
+      if (!item.snapshot) {
+        ++statsStale;
+        continue;
+      }
+      const auto active = versions.find(item.key);
+      if (active == versions.end() || active->second.inactive ||
+          active->second.epoch != item.snapshot->lifecycleEpoch) {
+        ++statsStale;
+        continue;
+      }
+      auto &latestForLayer =
+          item.layer == LightLayer::Block ? latestBlock : latestSky;
+      const auto current = latestForLayer.find(item.key);
+      if (current != latestForLayer.end() &&
+          current->second->revision > item.snapshot->revision) {
+        ++statsStale;
+        continue;
+      }
+      latestForLayer[item.key] = item.snapshot;
+      for (const auto &change : item.snapshot->changedSections) {
+        statsReceivedBlockSections.fetch_add(change.block ? 1 : 0,
+                                             std::memory_order_relaxed);
+        statsReceivedSkySections.fetch_add(change.sky ? 1 : 0,
                                            std::memory_order_relaxed);
-      statsReceivedSkySections.fetch_add(change.sky ? 1 : 0,
-                                         std::memory_order_relaxed);
+      }
+      if (hasCallback)
+        callbacks.push_back(std::move(item.snapshot));
     }
-    if (hasCallback)
-      callbacks.push_back(std::move(item.snapshot));
   }
-  if (hasCallback)
+  if (callback)
     for (const auto &snapshot : callbacks)
       callback(snapshot);
 }
 
 std::shared_ptr<const LightChunkSnapshot>
 LightService::Impl::latestLayerChunk(LightLayer layer, int x, int z) const {
+  std::shared_lock llock(latestMutex);
   const auto &source = layer == LightLayer::Block ? latestBlock : latestSky;
   const auto found = source.find(chunkKey(x, z));
   return found == source.end() ? nullptr : found->second;
@@ -786,6 +847,7 @@ std::size_t LightService::Impl::scratchTaskQueueBytesForTesting() const noexcept
 
 LightService::MemoryBreakdown
 LightService::Impl::memoryBreakdownForTesting() const {
+  std::shared_lock llock(latestMutex);
   std::lock_guard lock(mutex);
   LightService::MemoryBreakdown out;
   out.latestBlockChunks = latestBlock.size();
@@ -864,7 +926,7 @@ LightService::Impl::memoryBreakdownForTesting() const {
   };
   out.mapOverheadBytes =
       mapBytes(directChunks) + mapBytes(versions) + mapBytes(workerVersions) +
-      mapBytes(mainVersions) + mapBytes(latestBlock) + mapBytes(latestSky) +
+      mapBytes(latestBlock) + mapBytes(latestSky) +
       mapBytes(lastReadyBlock) + mapBytes(lastReadySky) +
       mapBytes(protocolBaseBlock) + mapBytes(protocolBaseSky) +
       mapBytes(batchMetaCache_) + mapBytes(processedGeneration) +
@@ -895,6 +957,9 @@ LightService::ChunkStatus LightService::Impl::chunkStatus(int chunkX,
                                                           int chunkZ) const {
   ChunkStatus status;
   const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  // 严格锁序：latestMutex -> mutex。
+  std::shared_lock llock(latestMutex);
+  std::lock_guard lock(mutex);
   const auto active = versions.find(key);
   if (active == versions.end() || active->second.inactive)
     return status;
@@ -935,13 +1000,10 @@ LightService::ChunkStatus LightService::Impl::chunkStatus(int chunkX,
       (options.hasSkyLight &&
        status.publishedSkyGeneration < status.submittedGeneration);
   bool workerPending = false;
-  {
-    std::lock_guard lock(mutex);
-    status.needsUpdate = needsUpdate.contains(key);
-    if (!missingGeneration)
-      workerPending = pending.contains(key) || !resultQueue->empty() || busy ||
-                      !orderedInputEmptyLocked();
-  }
+  status.needsUpdate = needsUpdate.contains(key);
+  if (!missingGeneration)
+    workerPending = pending.contains(key) || !resultQueue->empty() || busy ||
+                    !orderedInputEmptyLocked();
   status.pending = missingGeneration || workerPending || status.needsUpdate;
   status.complete =
       !status.pending && status.blockComplete && status.skyComplete;
@@ -1014,9 +1076,23 @@ void LightService::Impl::close() {
   }
   if (selected.joinable())
     selected.join();
-  std::lock_guard lock(mutex);
-  compactRequested.store(false, std::memory_order_relaxed);
-  compactLease.release();
+  std::vector<CompletionWaiter> leftover;
+  {
+    std::lock_guard lock(mutex);
+    compactRequested.store(false, std::memory_order_relaxed);
+    compactLease.release();
+    for (auto &[k, list] : completionWaiters) {
+      (void)k;
+      for (auto &w : list)
+        leftover.push_back(std::move(w));
+    }
+    completionWaiters.clear();
+  }
+  for (auto &w : leftover) {
+    if (w.callback)
+      w.callback(LightCompletionResult{false, w.epoch, w.targetGeneration,
+                                       nullptr, nullptr});
+  }
 }
 
 bool LightService::Impl::validSection(int sectionY) const {
@@ -1086,7 +1162,7 @@ std::uint64_t LightService::Impl::reportBlockCells(
 bool LightService::Impl::ringEmpty() const { return inputQueue->empty(); }
 
 bool LightService::Impl::orderedInputEmptyLocked() const {
-  return controlQueue->empty() && ringEmpty();
+  return controlQueue.empty() && ringEmpty();
 }
 
 void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
@@ -1117,11 +1193,12 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
 
 void LightService::Impl::drainCellChangesLocked() {
   const std::size_t initialGeometry = inputQueue->size();
-  const std::size_t initialControls = controlQueue->size();
+  const std::size_t initialControls = controlQueue.size();
   const std::size_t maximum = initialGeometry + initialControls;
   for (std::size_t round = 0; round < maximum; ++round) {
     const GeometryInput *geometry = inputQueue->front();
-    const PendingChunk *control = controlQueue->front();
+    const PendingChunk *control =
+        controlQueue.empty() ? nullptr : &controlQueue.front();
     if (!geometry && !control)
       break;
     bool takeControl =
@@ -1132,9 +1209,8 @@ void LightService::Impl::drainCellChangesLocked() {
         takeControl = false;
     }
     if (takeControl) {
-      PendingChunk state;
-      if (!controlQueue->pop(state))
-        break;
+      PendingChunk state = std::move(controlQueue.front());
+      controlQueue.pop_front();
       applyOrderedControlLocked(std::move(state));
       noteHighWaterLocked();
     } else {
@@ -1152,7 +1228,7 @@ void LightService::Impl::notePendingLocked() {
 }
 
 std::size_t LightService::Impl::pendingChunkCountLocked() const {
-  return pending.size() + controlQueue->size() + busyChunks;
+  return pending.size() + controlQueue.size() + busyChunks;
 }
 
 void LightService::Impl::noteHighWaterLocked() {
@@ -1412,8 +1488,68 @@ void LightService::Impl::run() {
       pauseAfterBatch = false;
       paused = true;
     }
+    // 收集本批已收敛（或已卸载/失效）的异步算光完成回调，在锁外执行避免任何锁序冲突。
+    std::vector<std::pair<LightCompletionCallback, LightCompletionResult>>
+        readyCallbacks;
+    if (!completionWaiters.empty()) {
+      for (const PendingChunk &command : batch) {
+        auto cwIt = completionWaiters.find(command.key);
+        if (cwIt == completionWaiters.end())
+          continue;
+        auto &list = cwIt->second;
+        const auto verIt = workerVersions.find(command.key);
+        const bool activeNow =
+            verIt != workerVersions.end() && !verIt->second.inactive;
+        const auto procIt = processedGeneration.find(command.key);
+        const std::uint64_t procGen =
+            procIt != processedGeneration.end() ? procIt->second : 0;
+        const auto blkIt = lastReadyBlock.find(command.key);
+        const auto skyIt = lastReadySky.find(command.key);
+        const std::shared_ptr<const LightChunkSnapshot> blkSnap =
+            blkIt != lastReadyBlock.end() ? blkIt->second : nullptr;
+        const std::shared_ptr<const LightChunkSnapshot> skySnap =
+            skyIt != lastReadySky.end() ? skyIt->second : nullptr;
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+          CompletionWaiter &w = list[i];
+          if (!activeNow || w.epoch != verIt->second.epoch) {
+            if (w.callback) {
+              readyCallbacks.emplace_back(
+                  std::move(w.callback),
+                  LightCompletionResult{false, w.epoch, w.targetGeneration,
+                                        nullptr, nullptr});
+            }
+          } else if (procGen >= w.targetGeneration) {
+            if (w.callback) {
+              readyCallbacks.emplace_back(
+                  std::move(w.callback),
+                  LightCompletionResult{error.empty(), w.epoch,
+                                        w.targetGeneration, blkSnap, skySnap});
+            }
+          } else {
+            if (keep != i)
+              list[keep] = std::move(w);
+            ++keep;
+          }
+        }
+        if (keep == 0)
+          completionWaiters.erase(cwIt);
+        else
+          list.resize(keep);
+      }
+    }
     idle.notify_all();
     batchDone.notify_all();
+    if (!readyCallbacks.empty()) {
+      lock.unlock();
+      for (auto &[cb, res] : readyCallbacks) {
+        try {
+          cb(std::move(res));
+        } catch (...) {
+        }
+      }
+      lock.lock();
+    }
     if (closing && pending.empty() && orderedInputEmptyLocked())
       break;
   }
@@ -2074,8 +2210,24 @@ std::uint64_t LightService::submitChunk(LightChunkInput input) {
   return impl_->submitChunk(std::move(input));
 }
 
+std::uint64_t
+LightService::enqueueChunkLight(LightChunkInput input,
+                                LightCompletionCallback onComplete) {
+  return impl_->enqueueChunkLight(std::move(input), std::move(onComplete));
+}
+
+std::future<LightService::LightCompletionResult>
+LightService::lightChunkAsync(LightChunkInput input) {
+  return impl_->lightChunkAsync(std::move(input));
+}
+
 std::uint64_t LightService::chunkEpoch(int chunkX, int chunkZ) const {
   return impl_->chunkEpoch(chunkX, chunkZ);
+}
+
+std::uint64_t
+LightService::chunkSubmittedGeneration(int chunkX, int chunkZ) const {
+  return impl_->chunkSubmittedGeneration(chunkX, chunkZ);
 }
 
 std::uint64_t LightService::reportBlockCell(LightCellUpdate update) {

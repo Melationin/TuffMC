@@ -8,10 +8,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -38,7 +41,11 @@ public:
   bool skyLightEnabled() const noexcept { return options.hasSkyLight; }
 
   std::uint64_t submitChunk(LightChunkInput input);
+  std::uint64_t enqueueChunkLight(LightChunkInput input,
+                                  LightCompletionCallback onComplete);
+  std::future<LightCompletionResult> lightChunkAsync(LightChunkInput input);
   std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
+  std::uint64_t chunkSubmittedGeneration(int chunkX, int chunkZ) const;
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
   bool unloadChunk(int chunkX, int chunkZ);
@@ -109,8 +116,15 @@ private:
     bool inactive = false;
   };
 
-  bool enqueueControl(light_internal::PendingChunk state,
-                      bool immediate = false);
+  struct CompletionWaiter {
+    std::uint64_t key = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t targetGeneration = 0;
+    LightCompletionCallback callback;
+  };
+
+  void enqueueControlLocked(light_internal::PendingChunk state,
+                            bool immediate = false);
   std::uint64_t nextRequestGeneration();
   const LightOpticalClass &opticalClass(std::uint16_t id) const {
     return (*opticalTable)[static_cast<std::uint8_t>(id)];
@@ -225,8 +239,9 @@ private:
   int blockSectionCount;
   LightWorkerOptions options;
   mutable std::mutex mutex;
-  // 生成管线有多个线程会调用 drainPublished()，结果队列是单消费者，必须串行化。
+  // 锁序：drainMutex -> latestMutex -> mutex（严格单向，杜绝死锁）。
   std::mutex drainMutex;
+  mutable std::shared_mutex latestMutex;
   std::condition_variable wake;
   std::condition_variable idle;
   std::condition_variable batchDone;
@@ -244,24 +259,24 @@ private:
   std::unique_ptr<
       light_internal::GrowableSpscRing<light_internal::GeometryInput>>
       inputQueue;
-  std::unique_ptr<
-      light_internal::GrowableSpscRing<light_internal::PendingChunk>>
-      controlQueue;
+  // MPSC 控制邮箱（受 `mutex` 保护）：主线程与世界生成 worker 共用同一入口，
+  // 保证加载、卸载与生成期算光在单一光照线程内按因果顺序串行消费。
+  std::deque<light_internal::PendingChunk> controlQueue;
+  // 生成期/异步算光完成回调表（按区块键索引，受 `mutex` 保护；回调一律在锁外执行）。
+  phmap::flat_hash_map<std::uint64_t, std::vector<CompletionWaiter>,
+                       light_internal::UInt64Hash>
+      completionWaiters;
   std::unique_ptr<light_internal::GrowableSpscRing<light_internal::LayerResult>>
       resultQueue;
-  // 仅主线程访问的全局严格单调、永不复用的生命周期代次（首次加载与每次卸载均递增）。
+  // 严格单调、永不复用的生命周期代次（受 `mutex` 保护，首次加载与每次卸载均递增）。
   std::uint64_t nextLifecycleEpoch = 0;
   light_internal::FlatMap<std::uint64_t, ChunkVersion,
                           light_internal::UInt64Hash>
       versions;
-  // 由工作线程随 SPSC 控制流同步维护的区块生命周期视图。
+  // 由工作线程随控制流同步维护的区块生命周期视图。
   light_internal::FlatMap<std::uint64_t, ChunkVersion,
                           light_internal::UInt64Hash>
       workerVersions;
-  // 仅主线程访问的生命周期视图，供 `drainPublished()` 校验发布结果；工作线程永不触碰它，因此结果消费无需等待输入合并。
-  light_internal::FlatMap<std::uint64_t, ChunkVersion,
-                          light_internal::UInt64Hash>
-      mainVersions;
   light_internal::FlatMap<std::uint64_t, light_internal::SkyColumnSources,
                           light_internal::UInt64Hash>
       skyColumnSources;

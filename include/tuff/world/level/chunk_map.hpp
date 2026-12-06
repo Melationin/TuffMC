@@ -103,6 +103,7 @@ public:
     WaitingDeps = 1,
     Queued = 2,
     Running = 3,
+    WaitingLight = 4,
   };
 
   struct GenTaskState {

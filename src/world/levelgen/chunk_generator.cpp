@@ -854,14 +854,9 @@ bool ChunkGenerationPipeline::generateAndInstallIntoWorld(ChunkTicketPos pos,
 }
 
 
-void refreshProtoChunkLight(ProtoChunk &proto, LightService &lightService) {
-  lightService.drainPublished();
-  const auto blockSnap = lightService.latestLayerChunk(
-      LightLayer::Block, proto.pos().x, proto.pos().z);
-  const auto skySnap = lightService.latestLayerChunk(
-      LightLayer::Sky, proto.pos().x, proto.pos().z);
-  // 引擎还没算完这个区块：保留 ProtoChunk 里已有的（可能是存档读入的）光照，
-  // 绝不能用一个空快照把它抹掉。
+void applyLightSnapshotsToProtoChunk(ProtoChunk &proto,
+                                     const LightChunkSnapshot *blockSnap,
+                                     const LightChunkSnapshot *skySnap) {
   if (!blockSnap && !skySnap)
     return;
   for (int s = 0; s < proto.sectionCount(); ++s) {
@@ -874,6 +869,17 @@ void refreshProtoChunkLight(ProtoChunk &proto, LightService &lightService) {
       copySnapshotLayerToOptional(skySnap->section(secY), LightLayer::Sky,
                                   sec.skyLight);
   }
+}
+
+void refreshProtoChunkLight(ProtoChunk &proto, LightService &lightService) {
+  lightService.drainPublished();
+  const auto blockSnap = lightService.latestLayerChunk(
+      LightLayer::Block, proto.pos().x, proto.pos().z);
+  const auto skySnap = lightService.latestLayerChunk(
+      LightLayer::Sky, proto.pos().x, proto.pos().z);
+  // 引擎还没算完这个区块：保留 ProtoChunk 里已有的（可能是存档读入的）光照，
+  // 绝不能用一个空快照把它抹掉。
+  applyLightSnapshotsToProtoChunk(proto, blockSnap.get(), skySnap.get());
 }
 
 bool installProtoChunkIntoWorld(std::shared_ptr<ProtoChunk> protoPtr,

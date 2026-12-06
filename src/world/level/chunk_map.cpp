@@ -204,6 +204,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->loaded = true;
   worldChunk->inhabitedTime = proto->inhabitedTime();
   worldChunk->setLightCorrect(proto->isLightCorrect());
+  worldChunk->setLitByCurrentLightService(proto->litByCurrentLightService());
 
   const int count = worldChunk->sectionCount();
   const int protoSections = proto->sectionCount();
@@ -299,7 +300,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
         worldgen::cloneChunkStructureDataRaw(proto->structureStartsRaw()));
   }
 
-  if (proto->isLightCorrect()) {
+  if (proto->isLightCorrect() && !proto->litByCurrentLightService()) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;
     for (int i = 0; i < protoSections; ++i) {

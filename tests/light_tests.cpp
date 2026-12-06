@@ -3149,6 +3149,56 @@ void sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet() {
               std::to_string(snapD ? blockLightAt(snapD, 0, 20, 16) : -1) + ")");
 }
 
+void mpscEnqueueLightCallbackAndFuture() {
+  LightWorkerOptions options;
+  options.batchWindowMs = 0;
+  LightService service(0, 2, options);
+
+  // 1) 4 concurrent producer threads submit distinct chunks via lightChunkAsync() (std::future).
+  constexpr int kThreads = 4;
+  constexpr int kPerThread = 6;
+  std::vector<std::thread> producers;
+  std::atomic<int> passed{0};
+  for (int t = 0; t < kThreads; ++t) {
+    producers.emplace_back([&, t]() {
+      for (int i = 0; i < kPerThread; ++i) {
+        const int cx = t * 10 + i;
+        auto fixture = makeFixtureChunk(cx, 0, 0, 2);
+        setCell(*fixture, 0, {4, 4, 4},
+                Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+        auto fut = service.lightChunkAsync(inputFor(fixture));
+        const auto res = fut.get();
+        if (res.ok && res.lifecycleEpoch != 0 && res.block && res.sky &&
+            blockLightAt(res.block, cx * 16 + 4, 4, 4) == 15) {
+          passed.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (std::thread &th : producers)
+    th.join();
+  require(passed.load() == kThreads * kPerThread,
+          "all concurrent MPSC lightChunkAsync futures completed with exact light");
+
+  // 2) Unloading while paused resolves pending future with ok == false immediately (never hangs).
+  service.pauseForTesting();
+  auto pausedChunk = makeFixtureChunk(99, 0, 0, 2);
+  auto futUnload = service.lightChunkAsync(inputFor(pausedChunk));
+  require(service.unloadChunk(99, 0), "unload cancels pending waiter");
+  const auto statusUnload = futUnload.wait_for(std::chrono::seconds(2));
+  require(statusUnload == std::future_status::ready && !futUnload.get().ok,
+          "unloaded pending lightChunkAsync resolves ok=false immediately");
+
+  // 3) Closing while paused resolves remaining futures with ok == false (never hangs).
+  auto closingChunk = makeFixtureChunk(100, 0, 0, 2);
+  auto futClose = service.lightChunkAsync(inputFor(closingChunk));
+  service.close();
+  const auto statusClose = futClose.wait_for(std::chrono::seconds(2));
+  require(statusClose == std::future_status::ready,
+          "close resolves pending lightChunkAsync without hanging");
+  (void)futClose.get();
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3195,6 +3245,7 @@ int main(int argc, char **argv) {
     runTest(persistedChunkPropagatedFromNeighborPropagatesToNextPersistedNeighbor);
     runTest(explicitReusedEpochRejectsStalePreviousLifecycleSnapshots);
     runTest(sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet);
+    runTest(mpscEnqueueLightCallbackAndFuture);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

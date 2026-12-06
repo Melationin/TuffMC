@@ -352,6 +352,14 @@ public:
 
   bool isLightCorrect() const noexcept { return lightCorrect_; }
   void setLightCorrect(bool correct) noexcept { lightCorrect_ = correct; }
+  // 标记本区块是否已由当前 `World::lightService()` 在生成期 `Light` 阶段算光登记；
+  // 晋升为 `WorldChunk` 时直接复用同一槽位登记，无需重复提交或重定基。
+  bool litByCurrentLightService() const noexcept {
+    return litByCurrentLightService_;
+  }
+  void setLitByCurrentLightService(bool lit) noexcept {
+    litByCurrentLightService_ = lit;
+  }
 
   BlockState getBlock(int x, int y, int z) const noexcept {
     if (isOutsideBuildHeight(y))
@@ -430,6 +438,7 @@ protected:
   int minY_ = -64;
   int height_ = 384;
   bool lightCorrect_ = false;
+  bool litByCurrentLightService_ = false;
   BiomeId defaultBiome_ = kDefaultBiomeId;
   OpaqueUniquePtr structureData_{nullptr, +[](void *) {}};
   std::shared_ptr<const void> blendingData_;

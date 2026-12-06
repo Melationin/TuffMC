@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -111,11 +112,29 @@ public:
   // 返回用于直读模式 `World` 区块段转换的不可变 `stateId -> opticalClass` 查找表；在服务启动工作线程前即已构建完毕。
   std::shared_ptr<const LightOpticalTable> opticalTable() const;
   bool skyLightEnabled() const noexcept;
-  // 提交区块加载或重载输入；有效更新会按区块合并，不会因队列容量受限而拒收，仅在服务正在关闭或输入非法时返回 0。
+  // 生成期/异步光照完成载荷：由光照工作线程在 `POST_UPDATE` 完成后传给回调或 `std::future`。
+  struct LightCompletionResult {
+    bool ok = false;
+    std::uint64_t lifecycleEpoch = 0;
+    std::uint64_t generation = 0;
+    std::shared_ptr<const LightChunkSnapshot> block;
+    std::shared_ptr<const LightChunkSnapshot> sky;
+  };
+  using LightCompletionCallback = std::function<void(LightCompletionResult)>;
+
+  // 提交区块加载或重载输入（MPSC 线程安全，可从主线程或世界生成 worker 调用）；
   // 首次加载（或卸载后重载）时由服务自动分配严格单调且永不复用的 `lifecycleEpoch`。
   std::uint64_t submitChunk(LightChunkInput input);
-  // 返回主线程侧当前已加载区块的 `lifecycleEpoch`（未加载时返回 0，无锁查询）。
+  // 提交区块光照任务并注册完成回调（等价 26.1 `ThreadedLevelLightEngine.lightChunk`）：
+  // 线程安全 MPSC 入队，不阻塞调用线程；当该次提交在光照线程完成传播（或因卸载/关闭中止）时调用 `onComplete`。
+  std::uint64_t enqueueChunkLight(LightChunkInput input,
+                                  LightCompletionCallback onComplete);
+  // 基于 `enqueueChunkLight` 的 `std::future` 包装，便于同步调用方与测试等待单区块算光完成。
+  std::future<LightCompletionResult> lightChunkAsync(LightChunkInput input);
+  // 返回当前已加载区块的 `lifecycleEpoch`（未加载时返回 0，线程安全）。
   std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
+  // 返回当前已加载区块最近一次提交的请求序号（未加载时返回 0，线程安全）。
+  std::uint64_t chunkSubmittedGeneration(int chunkX, int chunkZ) const;
   // 热路径上的无锁方块单元变更投递入口，记录内仅含坐标与原始状态 ID，工作线程负责一切光学解析；环形缓冲区满时会自动扩容并合并到待处理工作中而不会静默丢弃。返回分配的单调请求序号（被拒绝时返回 0）。
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);

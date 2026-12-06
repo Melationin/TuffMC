@@ -233,7 +233,14 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     }
     chunk.setStructureStartsRaw(worldgen::cloneChunkStructureDataRaw(
         loaded.generatedProto->structureStartsRaw()));
-    if (loaded.isLightOn && !chunk.persistedLight.has_value()) {
+    chunk.setLightCorrect(proto.isLightCorrect());
+    const bool alreadyInLiveLight =
+        proto.isLightCorrect() && proto.litByCurrentLightService() &&
+        world_.lightService() != nullptr &&
+        world_.lightService()->chunkEpoch(position.x, position.z) != 0;
+    chunk.setLitByCurrentLightService(alreadyInLiveLight);
+    if (loaded.isLightOn && !alreadyInLiveLight &&
+        !chunk.persistedLight.has_value()) {
       PersistedChunkLight persisted;
       persisted.isLightOn = true;
       for (int i = 0; i < protoCount; ++i) {
@@ -595,7 +602,8 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     treePassengers.clear();
   }
 
-  if (loaded.isLightOn && !chunk.persistedLight.has_value()) {
+  if (loaded.isLightOn && !chunk.litByCurrentLightService() &&
+      !chunk.persistedLight.has_value()) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;
     const int minLightSec = (world_.minY() >> 4) - 1;

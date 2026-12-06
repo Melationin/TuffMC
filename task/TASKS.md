@@ -1310,3 +1310,28 @@
   - 编译通过：`tuff_server`、`tuff_player_roam_benchmark` 及 10 个定向测试可执行文件。
   - 定向 CTest：**10/10 通过（30.87 s）**——`light`、`light_protocol`、`world_chunk_manager`、`chunk_generation`、`worldgen_scheduler`、`worldgen_g0`、`worldgen_spawn_stage`、`audit_fixes_world`、`batch3_features`、`batch3_pipeline_gens`。
 - **兼容性边界**：属于 C++ 定向回归验证（10/10），未运行全量 172 项 CTest 及真实 26.1 服务端差分测试。
+
+
+---
+
+### 2026-12-06 — 单邮箱 `LightService` + `ChunkHolder` 统一几何视图 + `WorldGenScheduler::WaitingLight` 回调/`future` 架构
+
+- **范围**：对齐 Minecraft Java Edition 26.1 `ThreadedLevelLightEngine` 设计，将 `LightService` 控制入口升级为线程安全 MPSC 单邮箱并提供完成回调与 `std::future` 接口，在 `WorldGenScheduler` 引入非阻塞 `ChunkHolder::ExecState::WaitingLight` 挂起态（取消/落盘严格回退至 `InitializeLight`、`isLightOn=0`），并复用 `ChunkMap::directReadSection` 统一几何视图实现 `ProtoChunk -> WorldChunk` 零重算晋升。
+- **源码依据**：对照只读 26.1 源码 `net/minecraft/server/level/ThreadedLevelLightEngine.java` 与 `ChunkStatusTasks.java`（单一串行光照执行器 + `CompletableFuture<ChunkAccess>` 回调完成，挂起期间不推进持久状态）。
+- **改动文件（15 个文件，+827 / -159 行，其中生产代码净增约 400 行、新增测试 260 行）**：
+  1. **MPSC `LightService` 控制邮箱 + 回调 / `std::future`**：
+     - `include/tuff/world/light/service.hpp`、`src/world/light/service_impl.hpp`、`src/world/light/service.cpp`：将控制队列改为受 `mutex` 保护的 MPSC `std::deque<PendingChunk>`（高频 `reportBlockCell` 保持无锁 SPSC），确立严格锁序 `drainMutex -> latestMutex -> mutex` 并移除冗余 `mainVersions`；新增 `LightCompletionResult`、`enqueueChunkLight(input, callback)`、`lightChunkAsync(input)`（`std::future` 包装）与 `chunkSubmittedGeneration()`；在工作线程完成批传播后于锁外触发回调，卸载或关闭时立即以 `ok=false` 结算防挂死。
+  2. **`WaitingLight` 非阻塞挂起、严格回退与零重算晋升**：
+     - `include/tuff/world/level/chunk_map.hpp`、`include/tuff/world/chunk/chunk_section.hpp`、`include/tuff/world/levelgen/{chunk_generator,worldgen_scheduler}.hpp`、`src/world/levelgen/{chunk_generator,worldgen_scheduler}.cpp`：新增 `ExecState::WaitingLight`、`BaseChunk::litByCurrentLightService_`（利用现有对齐空隙，0 字节增量）、`applyLightSnapshotsToProtoChunk()` 与 `CallbackGate` 析构安全闸门；`Light` 阶段提交 `LightService` 后立刻释放生成 worker 线程，挂起期间**绝不推进** `currentStage` 或 `proto->persistedStatus()`（停留在 `InitializeLight`、`isLightCorrect=false`），取消/关闭时经 `cancelHolderWorklist()` 递增 `generationId`、释放 3×3 钉住依赖并回退到 `Idle`，确保落盘绝不写出未完成的 `Light` 状态；回调成功时回填光照层、置 `isLightCorrect=true` 并推回 `readyQueue_` 由生成线程继续 `Spawn -> Full`；缓冲 `ProtoChunk` 淘汰或 `takeProtoChunk` 时主动 `unloadChunk`。
+     - `src/world/level/chunk_map.cpp`、`src/world/level/chunk_storage.cpp`、`src/world/level/chunk_manager/residency_persistence.cpp`：晋升 `WorldChunk` 时直接复用同一 `ChunkHolder` 槽位与活 `LightService` `lifecycleEpoch`（零重复提交、零重定基）。
+  3. **新增与适配测试**：
+     - `tests/light_tests.cpp`：新增 `mpscEnqueueLightCallbackAndFuture`（4 线程并发 `lightChunkAsync` + 暂停卸载/关闭不挂死）。
+     - `tests/worldgen_scheduler_tests.cpp`：新增 `testWaitingLightLiveNeighborAndCancelRollback`（验证 `WaitingLight` 直接读到相邻活 `WorldChunk` 荧石的跨区块光 `14` + 零重算晋升同 `lifecycleEpoch` + 暂停态取消落盘严格回退 `InitializeLight` / `isLightOn=0` 后重载收敛）。
+     - `tests/audit_fixes_world_tests.cpp`：适配 `WaitingLight` 语义，在安装后暂停光照并触发光学编辑以验证 `close()` 与驱逐均正确写回 `isLightOn=0`。
+- **构建、测试与基准结果**：
+  - 编译通过：`tuff_server`、`tuff_player_roam_benchmark` 及 10 个定向测试可执行文件全部零错误链接。
+  - 定向 CTest：**10/10 全部通过（30.81 s）**——`light`、`light_protocol`、`world_chunk_manager`、`chunk_generation`、`worldgen_scheduler`、`worldgen_g0`、`worldgen_spawn_stage`、`audit_fixes_world`、`batch3_features`、`batch3_pipeline_gens`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：
+    - 预生成 `15,125` 块（`unique=13,325`）耗时 **`20.95 s`**（较前版 `22.28 s` 更快），关服读盘校验 **`verified_light_on=257/257（100%）`**，`close_ok=1 unsaved=0`；
+    - 稳态 `4_leg3_fwd_settle`（6,250 活跃块）：`je_alloc = 528.1 MB`、`RSS = 635.5 MB`、`HWM = 1088.5 MB`（低于前版 `1113.8 MB`），`Buffer ProtoChunk = 0.0 MB`，3 趟漫游 `29.2 s`，`light_q = 118,210,077`，全卸载 `world_chunks = 0 holders = 0`，全析构 `11_after_reg_del = 15.6 MB`。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 定向回归测试（10/10）+ 预生成漫游压测**，未运行全量 172 项 CTest 及真实 26.1 服务端差分测试。

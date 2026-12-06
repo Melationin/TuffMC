@@ -193,6 +193,10 @@ private:
                     bool isFinalize = false);
   void executeHolder(const std::shared_ptr<ChunkHolder> &holder,
                      std::uint32_t expectedGenId);
+  void onLightStageDone(const std::shared_ptr<ChunkHolder> &holder,
+                        std::uint32_t lightGenId, bool ok,
+                        std::shared_ptr<const LightChunkSnapshot> blockSnap,
+                        std::shared_ptr<const LightChunkSnapshot> skySnap);
   void runSingleStage(ChunkHolder &holder, ChunkStatusId nextStage,
                       const ChunkPyramid &pyramid, bool loadingPath,
                       int waitRadius, std::uint8_t writeRadius);
@@ -306,6 +310,8 @@ private:
   std::atomic<std::uint64_t> targetLatencyMaxUs_{0};
   std::array<std::atomic<std::uint64_t>, 32> targetLatencyHistUs_{};
 
+  struct CallbackGate;
+  std::shared_ptr<CallbackGate> callbackGate_;
   std::vector<std::thread> workers_;
 };
 

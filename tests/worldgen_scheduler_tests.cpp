@@ -1377,6 +1377,183 @@ void testConcurrentFeaturesInitializeLightHeightmapParity(
   }
 }
 
+void testWaitingLightLiveNeighborAndCancelRollback() {
+  // Minimal flat-stone generator at y=60 so air above y=61 is easy to inspect.
+  class FlatRoofGen final : public ChunkGenerator {
+  public:
+    int minY() const noexcept override { return -64; }
+    int height() const noexcept override { return 384; }
+    void fillFromNoise(WorldGenRegion &, ProtoChunk &chunk,
+                       std::int64_t) override {
+      const int bx = chunk.pos().x << 4;
+      const int bz = chunk.pos().z << 4;
+      const BlockState stone = Blocks::STONE.defaultState();
+      for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+          chunk.setBlockState(bx + x, 60, bz + z, stone, 0);
+          // Solid stone roof at y=70 so y=65 is dark (sky=0) and block light is cleanly isolated.
+          chunk.setBlockState(bx + x, 70, bz + z, stone, 0);
+        }
+      }
+    }
+  };
+
+  // Part A: Single-mailbox WaitingLight sees live WorldChunk neighbor light & promotes zero-recompute.
+  {
+    World world(-64, 320);
+    LightWorkerOptions lopts;
+    lopts.batchWindowMs = 0;
+    lopts.deferUntilNeighborsReady = false;
+    world.enableLighting(lopts);
+
+    // Pre-load live WorldChunk (1, 0) with a solid roof at y=70 and a live GLOWSTONE on its west face (16, 65, 8).
+    world.loadChunk(1, 0);
+    for (int z = 0; z < 16; ++z)
+      for (int x = 0; x < 16; ++x)
+        world.setBlock({16 + x, 70, z}, Blocks::STONE.defaultState());
+    world.setBlock({16, 65, 8}, Blocks::GLOWSTONE.defaultState());
+    assert(world.lightService()->flushAndWait(std::chrono::seconds(5)));
+    world.drainLightPublications();
+
+    FlatRoofGen gen;
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 2;
+    WorldGenScheduler sched(gen, 424242LL, nullptr, &world, cfg);
+    BaseChunk &done = sched.ensureStatus({0, 0}, ChunkStatusId::Full);
+    assert(done.isProtoChunk());
+    auto &proto = static_cast<ProtoChunk &>(done);
+    assert(proto.persistedStatus() == ChunkStatusId::Full);
+    assert(proto.isLightCorrect());
+    assert(proto.litByCurrentLightService());
+
+    // Read proto's blockLight at (15, 65, 8): must receive 14 from live WorldChunk (1, 0)'s glowstone at (16, 65, 8)!
+    const int secIdx = (65 >> 4) - proto.minSectionY();
+    const auto &blk = proto.section(secIdx).blockLight;
+    assert(blk.has_value());
+    const std::size_t idx = lightIndex(15, 65 & 15, 8);
+    const int lightAtBorder =
+        static_cast<int>(((*blk)[idx >> 1] >> ((idx & 1u) * 4u)) & 15u);
+    assert(lightAtBorder == 14);
+
+    // Promoting in place reuses the exact same LightService lifecycleEpoch without recomputing.
+    const std::uint64_t genEpoch = world.lightService()->chunkEpoch(0, 0);
+    assert(genEpoch != 0);
+    assert(sched.generateAndInstallIntoWorld({0, 0}, world));
+    assert(world.chunkLightEpochForTest(0, 0) == genEpoch);
+  }
+
+  // Part B: Cancelling a chunk parked in WaitingLight rolls back to InitializeLight
+  // (never persisted as Light, isLightOn=0 on disk), then cleanly resumes when reloaded.
+  {
+    struct MemStore final : RawChunkStore {
+      StoreReadResult readChunk(const ChunkTicketPos &p) override {
+        std::lock_guard lock(mtx);
+        auto it = data.find(p);
+        if (it == data.end())
+          return {StoreReadStatus::Missing, {}, "missing", {}};
+        return {StoreReadStatus::Found, it->second, {}, {}};
+      }
+      StoreWriteResult writeChunk(const ChunkTicketPos &p,
+                                  std::span<const std::uint8_t> bytes,
+                                  int) override {
+        std::lock_guard lock(mtx);
+        data[p].assign(bytes.begin(), bytes.end());
+        return {true, false, {}};
+      }
+      void writeChunkAsync(const ChunkTicketPos &p,
+                           std::vector<std::uint8_t> bytes, int ts) override {
+        (void)writeChunk(p, bytes, ts);
+      }
+      std::mutex mtx;
+      phmap::flat_hash_map<ChunkTicketPos, std::vector<std::uint8_t>,
+                           ChunkTicketPosHash>
+          data;
+    };
+
+    MemStore store;
+    World world(-64, 320);
+    LightWorkerOptions lopts;
+    lopts.batchWindowMs = 0;
+    lopts.deferUntilNeighborsReady = false;
+    world.enableLighting(lopts);
+    world.lightService()->pauseForTesting();
+
+    FlatRoofGen gen;
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 2;
+    WorldGenScheduler sched(gen, 515151LL, &store, &world, cfg);
+    sched.submitDemand(DemandRequest{{0, 0}, ChunkStatusId::Full, true, false, 1, 0});
+
+    // Wait until (0, 0) reaches WaitingLight while LightService is paused.
+    bool enteredWaitingLight = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (auto holder = world.chunkMap().findHolder(ChunkTicketPos{0, 0})) {
+        if (auto *gs = holder->genState()) {
+          std::lock_guard gl(gs->mtx);
+          if (gs->execState == ChunkHolder::ExecState::WaitingLight) {
+            enteredWaitingLight = true;
+            break;
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(enteredWaitingLight);
+
+    // While in WaitingLight, persistedStatus MUST still be InitializeLight and isLightCorrect == false.
+    {
+      BaseChunk *c = sched.findChunk({0, 0});
+      assert(c != nullptr && c->isProtoChunk());
+      auto *p = static_cast<ProtoChunk *>(c);
+      assert(p->persistedStatus() == ChunkStatusId::InitializeLight);
+      assert(!p->isLightCorrect());
+    }
+
+    // Cancel demand while in WaitingLight -> cleanly returns to Idle at InitializeLight.
+    sched.cancelDemand({0, 0}, true);
+    const auto cancelDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool becameIdle = false;
+    while (std::chrono::steady_clock::now() < cancelDeadline) {
+      if (auto holder = world.chunkMap().findHolder(ChunkTicketPos{0, 0})) {
+        if (auto *gs = holder->genState()) {
+          std::lock_guard gl(gs->mtx);
+          if (gs->execState == ChunkHolder::ExecState::Idle && !gs->isActive) {
+            becameIdle = true;
+            break;
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(becameIdle);
+
+    // Force eviction to disk: persisted chunk MUST be at InitializeLight with isLightOn == false!
+    const ChunkTicketPos farAway{100, 100};
+    const std::size_t evicted =
+        sched.evictIdleOutsideRadius(std::span<const ChunkTicketPos>(&farAway, 1), 0);
+    assert(evicted >= 1);
+    const StoreReadResult stored = store.readChunk({0, 0});
+    assert(stored.status == StoreReadStatus::Found);
+    std::string decodeErr;
+    auto decoded = decodeProtoChunkNbt(stored.nbt, -64, 384, decodeErr);
+    assert(decoded.has_value());
+    assert(decoded->persistedStatus() == ChunkStatusId::InitializeLight);
+    assert(!decoded->isLightCorrect());
+
+    // Resume LightService (stale callback safely ignored) and verify clean reload to Full with light.
+    world.lightService()->resumeForTesting();
+    assert(world.lightService()->flushAndWait(std::chrono::seconds(5)));
+    BaseChunk &resumed = sched.ensureStatus({0, 0}, ChunkStatusId::Full);
+    assert(resumed.isProtoChunk());
+    assert(static_cast<ProtoChunk &>(resumed).persistedStatus() ==
+           ChunkStatusId::Full);
+    assert(resumed.isLightCorrect());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1399,6 +1576,7 @@ int main(int argc, char **argv) {
   testArmHoldersCancelRearmNoDeadlock();
   testHeightmapAccuracySingleThreadFeaturesToFull(reg);
   testConcurrentFeaturesInitializeLightHeightmapParity(reg);
+  testWaitingLightLiveNeighborAndCancelRollback();
 
   std::cout << "worldgen_scheduler_tests passed\n";
   return 0;
