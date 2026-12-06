@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace tuff {
@@ -139,7 +140,7 @@ void ExperienceOrb::tick(World &world) {
     deltaMovement = {deltaMovement.x * 0.99,
                      std::min(deltaMovement.y + 5.0e-4, 0.06),
                      deltaMovement.z * 0.99};
-  } else if (world.noCollision(this, boundingBox())) {
+  } else if (!isNoGravity() && world.noCollision(this, boundingBox())) {
     deltaMovement.y -= 0.03;
   }
   if (isInLava()) {
@@ -192,16 +193,19 @@ int repairPlayerItems(World &world, ServerPlayer &player, int amount) {
   const EquipmentSlot pickedSlot = candidates[static_cast<std::size_t>(
       world.random.nextInt(static_cast<int>(candidates.size())))];
   ItemStack piece = player.getItemBySlot(pickedSlot);
-  const int maxRepair = amount * 2;
-  const int repair = std::min(maxRepair, piece.damageValue());
+  if (amount <= 0)
+    return 0;
+  const int toRepairFromXp = amount * 2;
+  const int repair = std::min(toRepairFromXp, piece.damageValue());
+  ItemComponentData data =
+      piece.components ? *piece.components : ItemComponentData{};
+  data.damage = std::max(0, piece.damageValue() - repair);
+  piece = withItemComponents(std::move(piece), std::move(data));
+  player.setItemSlot(pickedSlot, std::move(piece));
   if (repair > 0) {
-    ItemComponentData data =
-        piece.components ? *piece.components : ItemComponentData{};
-    data.damage = std::max(0, piece.damageValue() - repair);
-    piece = withItemComponents(std::move(piece), std::move(data));
-    player.setItemSlot(pickedSlot, std::move(piece));
-    const int consumedXp = (repair + 1) / 2;
-    const int remaining = std::max(0, amount - consumedXp);
+    const int remaining =
+        amount - static_cast<int>(static_cast<std::int64_t>(repair) * amount /
+                                  toRepairFromXp);
     if (remaining > 0)
       return repairPlayerItems(world, player, remaining);
   }

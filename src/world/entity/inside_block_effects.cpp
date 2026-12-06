@@ -274,7 +274,11 @@ void applyFluidEntityInside(const FluidState &fs, Entity &entity,
   if (fs.isEmpty())
     return;
   if (fluidHasTag(fs.getType(), FluidTag::Lava)) {
+    // Matches LavaFluid.entityInside (LavaFluid.java:117-121).
+    collector.apply(InsideBlockEffectType::ClearFreeze);
     collector.apply(InsideBlockEffectType::LavaIgnite);
+    collector.runAfter(InsideBlockEffectType::LavaIgnite,
+                       [](Entity &e, World &w) { e.lavaHurt(w); });
   } else if (fluidHasTag(fs.getType(), FluidTag::Water)) {
     entity.resetFallDistance();
     collector.apply(InsideBlockEffectType::Extinguish);
@@ -606,6 +610,8 @@ void Entity::applyEffectsFromBlocksList(
     }
   }
   insideEffectCollector_.applyAndClear(*this, world);
+  if (isInRain(world))
+    clearFire();
   const bool wasIgnitedThisTick = remainingFireTicks > prevFireTicks;
   if (!isOnFire() && !wasIgnitedThisTick)
     remainingFireTicks = -getFireImmuneTicks();

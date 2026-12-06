@@ -107,15 +107,17 @@ void testBreezeAndWindCharge() {
   arrow->shoot(world, 0.0, 0.0, -1.0, 1.5f, 0.0f);
   world.addEntity(arrow);
 
-  bool sawDeflectedToBreeze = false;
+  bool sawDeflected = false;
   for (int i = 0; i < 10; ++i) {
     world.tick();
-    if (arrow->getOwner(world) == breeze.get() && arrow->deltaMovement.z > 0.0) {
-      sawDeflectedToBreeze = true;
+    // Passive deflection (Breeze) reverses velocity while preserving original
+    // owner per Projectile.deflect (Projectile.java:250).
+    if (arrow->getOwner(world) == shooter.get() && arrow->deltaMovement.z > 0.0) {
+      sawDeflected = true;
       break;
     }
   }
-  W1B_CHECK(sawDeflectedToBreeze);
+  W1B_CHECK(sawDeflected);
   W1B_CHECK(breeze->health() == 30.0f);
   arrow->discard();
 
@@ -165,13 +167,13 @@ void testBreezeAndWindCharge() {
       std::dynamic_pointer_cast<Mob>(createMob(world, "minecraft:cow"));
   W1B_CHECK(targetMob != nullptr);
   targetMob->setNoAi(true);
-  targetMob->setPos(-8.5, 64.0, 0.5);
+  targetMob->setPos(-7.5, 64.0, 0.5);
   targetMob->onGround = true;
   world.addEntity(targetMob);
   const float targetHpBefore = targetMob->health();
 
   auto burstCharge = std::make_shared<BreezeWindCharge>();
-  burstCharge->setPos(-8.5, 64.2, -1.5);
+  burstCharge->setPos(-7.5, 64.2, -1.5);
   burstCharge->shoot(world, 0.0, 0.0, 1.0, 1.5f, 0.0f);
   world.addEntity(burstCharge);
 

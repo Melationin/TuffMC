@@ -27,7 +27,10 @@ public:
                                      bool &unsupported,
                                      std::string &error) override;
   void setOwner(const LivingEntity *owner);
-  void setOwnerUuid(std::optional<EntityUuid> id) { ownerUuid_ = id; }
+  void setOwnerUuid(std::optional<EntityUuid> id) {
+    ownerId_ = 0;
+    ownerUuid_ = id;
+  }
   const std::optional<EntityUuid> &ownerUuid() const noexcept {
     return ownerUuid_;
   }

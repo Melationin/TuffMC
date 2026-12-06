@@ -174,6 +174,8 @@ std::string damageKindMsgId(const DamageSource &source,
     return "inWall";
   case DamageKind::OutOfBorder:
     return "outsideBorder";
+  case DamageKind::FellOutOfWorld:
+    return "outOfWorld";
   case DamageKind::Wither:
     return "wither";
   case DamageKind::GenericKill:

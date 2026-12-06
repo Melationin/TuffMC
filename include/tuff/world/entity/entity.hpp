@@ -61,6 +61,7 @@ enum class DamageKind {
   EnderPearl,
   InWall,
   OutOfBorder,
+  FellOutOfWorld,
   Wither,
   GenericKill,
   LightningBolt,
@@ -491,6 +492,13 @@ public:
            !tagBundle().hasTag(typeName(),
                                EntityTypeTag::FreezeImmuneEntityTypes);
   }
+  float getPercentFrozen() const {
+    const int ticksToFreeze = ticksRequiredToFreeze();
+    if (ticksToFreeze <= 0)
+      return 0.0f;
+    return static_cast<float>(std::min(ticksFrozen(), ticksToFreeze)) /
+           static_cast<float>(ticksToFreeze);
+  }
   bool isFullyFrozen() const {
     return ticksFrozen() >= ticksRequiredToFreeze();
   }
@@ -580,6 +588,7 @@ public:
 
   void baseTick(World &world);
   void checkBelowWorld(World &world);
+  virtual void onBelowWorld(World &world);
   virtual int dimensionChangingDelay() const;
   // 26.1 Portal.getPortalTransitionTime / NetherPortalBlock.getPortalTransitionTime:
   // non-player entities transfer immediately (0); ServerPlayer overrides from World game rules.
@@ -628,6 +637,10 @@ public:
   void applyEffectsFromBlocksForLastMovements(World &world);
   bool isInWater(World &world) const;
   bool isInLava(World &world) const;
+  bool isInRain(const World &world) const;
+  bool isInWaterOrRain(const World &world) const {
+    return isInWater() || isInRain(world);
+  }
   double fluidHeight(World &world, bool lava) const;
   bool isInWater() const { return fluidInteraction_.isInFluid(false); }
   bool isInLava() const { return fluidInteraction_.isInFluid(true); }
@@ -663,6 +676,9 @@ public:
   virtual bool couldAcceptPassenger() const { return true; }
   bool isPassenger() const { return hasVehicle_ && !vehicle_.expired(); }
   bool isVehicle() const noexcept { return hasPassengers_; }
+  virtual bool dismountsUnderwater() const {
+    return tagBundle().hasTag(typeName(), EntityTypeTag::DismountsUnderwater);
+  }
   std::shared_ptr<Entity> getVehicle() const { return vehicle_.lock(); }
   std::vector<std::shared_ptr<Entity>> getPassengers() const;
   std::shared_ptr<Entity> getFirstPassenger() const;

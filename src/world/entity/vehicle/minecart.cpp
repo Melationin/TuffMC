@@ -3,16 +3,87 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <numbers>
 #include <utility>
 
 namespace tuff {
+namespace {
+
+double dotVec(Vec3 a, Vec3 b) noexcept {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vec3 normalizeVanilla(Vec3 v) noexcept {
+  const double len = v.length();
+  return len < static_cast<double>(1.0e-5f) ? Vec3{} : v * (1.0 / len);
+}
+
+Vec3 projectedOn(Vec3 v, Vec3 onto) noexcept {
+  const double lenSqr = onto.lengthSqr();
+  if (lenSqr == 0.0)
+    return onto;
+  return onto * (dotVec(v, onto) / lenSqr);
+}
+
+bool isDescendingRail(Vec3 movement, RailShape shape) noexcept {
+  switch (shape) {
+  case RailShape::AscendingEast:
+    return movement.x < 0.0;
+  case RailShape::AscendingWest:
+    return movement.x > 0.0;
+  case RailShape::AscendingNorth:
+    return movement.z > 0.0;
+  case RailShape::AscendingSouth:
+    return movement.z < 0.0;
+  default:
+    return false;
+  }
+}
+
+bool isWaterMobForMinecartPickup(const Entity &entity) noexcept {
+  const MobCategory cat = entity.type().category;
+  return cat == MobCategory::WaterCreature ||
+         cat == MobCategory::WaterAmbient ||
+         cat == MobCategory::UndergroundWaterCreature;
+}
+
+bool isEligibleForMinecartPickup(const Entity &entity) noexcept {
+  if (!entity.isLiving() || !entity.isAlive() || entity.isSpectator())
+    return false;
+  if (entity.isPlayer() || entity.isMinecart())
+    return false;
+  if (entity.typeName() == "minecraft:iron_golem")
+    return false;
+  if (entity.isPassenger() || entity.isVehicle())
+    return false;
+  if (isWaterMobForMinecartPickup(entity))
+    return false;
+  return true;
+}
+
+bool damageSourceIgnitesTnt(const DamageSource &source) {
+  if (source.directEntity != nullptr) {
+    if (dynamic_cast<const Projectile *>(source.directEntity) != nullptr)
+      return source.directEntity->isOnFire();
+  }
+  return source.isFire || source.isExplosion ||
+         source.kind == DamageKind::Fire ||
+         source.kind == DamageKind::Lava ||
+         source.kind == DamageKind::HotFloor ||
+         source.kind == DamageKind::Explosion;
+}
+
+} // namespace
 Minecart::Minecart(World &world, Vec3 pos, std::string typeName)
     : VehicleEntity(std::move(typeName)) {
   blocksBuilding = true;
@@ -52,41 +123,55 @@ Vec3 Minecart::getPassengerAttachmentPoint(const Entity &,
 }
 bool Minecart::ignoreExplosion(World &) const { return false; }
 void Minecart::push(Entity &entity) {
+  if (entity.noPhysics || noPhysics || hasPassenger(entity))
+    return;
   double xa = entity.position.x - position.x;
   double za = entity.position.z - position.z;
   double dd = xa * xa + za * za;
-  if (dd >= 1.0e-4f) {
+  if (dd >= static_cast<double>(1.0e-4f)) {
     dd = std::sqrt(dd);
     xa /= dd;
     za /= dd;
     double pow = 1.0 / dd;
-    if (pow > 1)
-      pow = 1;
-    xa *= pow * 0.1f * 0.5;
-    za *= pow * 0.1f * 0.5;
+    if (pow > 1.0)
+      pow = 1.0;
+    xa *= pow * static_cast<double>(0.1f) * 0.5;
+    za *= pow * static_cast<double>(0.1f) * 0.5;
     if (auto *other = dynamic_cast<Minecart *>(&entity)) {
-      double xo = other->position.x - position.x;
-      double zo = other->position.z - position.z;
-      Vec3 dir{xo, 0, zo};
-      dir = dir.normalize();
-      Vec3 facing{std::cos(yaw * std::numbers::pi / 180.0), 0,
-                  std::sin(yaw * std::numbers::pi / 180.0)};
-      facing = facing.normalize();
-      double dotValue =
-          std::abs(dir.x * facing.x + dir.z * facing.z);
-      if (dotValue >= 0.8) {
-        Vec3 movement = deltaMovement;
-        Vec3 entityMovement = other->deltaMovement;
-        double xdd = (entityMovement.x + movement.x) / 2.0;
-        double zdd = (entityMovement.z + movement.z) / 2.0;
-        deltaMovement = movement.multiply(0.2, 1.0, 0.2);
-        push(xdd - xa, 0, zdd - za);
-        other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
-        other->push(xdd + xa, 0, zdd + za);
+      const bool experimental =
+          lastWorld_ != nullptr && lastWorld_->minecartImprovements;
+      const double xo =
+          experimental ? deltaMovement.x : (other->position.x - position.x);
+      const double zo =
+          experimental ? deltaMovement.z : (other->position.z - position.z);
+      const Vec3 dir = normalizeVanilla({xo, 0.0, zo});
+      const Vec3 facing = normalizeVanilla(
+          {std::cos(yaw * std::numbers::pi / 180.0), 0.0,
+           std::sin(yaw * std::numbers::pi / 180.0)});
+      const double dotValue = std::abs(dotVec(dir, facing));
+      if (!(dotValue < static_cast<double>(0.8f)) || experimental) {
+        const Vec3 movement = deltaMovement;
+        const Vec3 entityMovement = other->deltaMovement;
+        if (other->isFurnace() && !isFurnace()) {
+          deltaMovement = movement.multiply(0.2, 1.0, 0.2);
+          push(entityMovement.x - xa, 0.0, entityMovement.z - za);
+          other->deltaMovement = entityMovement.multiply(0.95, 1.0, 0.95);
+        } else if (!other->isFurnace() && isFurnace()) {
+          other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
+          other->push(movement.x + xa, 0.0, movement.z + za);
+          deltaMovement = movement.multiply(0.95, 1.0, 0.95);
+        } else {
+          const double xdd = (entityMovement.x + movement.x) / 2.0;
+          const double zdd = (entityMovement.z + movement.z) / 2.0;
+          deltaMovement = movement.multiply(0.2, 1.0, 0.2);
+          push(xdd - xa, 0.0, zdd - za);
+          other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
+          other->push(xdd + xa, 0.0, zdd + za);
+        }
       }
     } else {
-      push(-xa, 0, -za);
-      entity.push(xa / 4.0, 0, za / 4.0);
+      push(-xa, 0.0, -za);
+      entity.push(xa / 4.0, 0.0, za / 4.0);
     }
   }
 }
@@ -94,19 +179,36 @@ Pos Minecart::currentBlockPosOrRailBelow(World &world) const {
   int xt = static_cast<int>(std::floor(position.x));
   int yt = static_cast<int>(std::floor(position.y));
   int zt = static_cast<int>(std::floor(position.z));
-  if (isRailBlock(world.getBlock({xt, yt - 1, zt})))
+  if (world.minecartImprovements) {
+    const double y = position.y - 0.1 - static_cast<double>(1.0e-5f);
+    const int yCheck = static_cast<int>(std::floor(y));
+    if (isRailBlock(world.getBlock({xt, yCheck, zt})))
+      yt = yCheck;
+  } else if (isRailBlock(world.getBlock({xt, yt - 1, zt}))) {
     --yt;
+  }
   return {xt, yt, zt};
 }
 double Minecart::maxSpeed(World &world) const {
+  if (world.minecartImprovements) {
+    // TODO: wire GameRules.MAX_MINECART_SPEED (default 8, range 1..1000) into
+    // WorldGameRules when experimental gamerules are added.
+    constexpr double kDefaultMaxMinecartSpeed = 8.0;
+    return kDefaultMaxMinecartSpeed * (isInWater(world) ? 0.5 : 1.0) / 20.0;
+  }
   return isInWater(world) ? 0.2 : 0.4;
 }
-Vec3 Minecart::naturalSlowdown(World &world, Vec3 movement) const {
-  double factor = 0.96;
+Vec3 Minecart::naturalSlowdown(World &world, Vec3 movement) {
+  const double factor =
+      isVehicle() ? 0.997 : (world.minecartImprovements ? 0.975 : 0.96);
   Vec3 result = movement.multiply(factor, 0.0, factor);
   if (isInWater(world))
-    result = result * 0.95;
+    result = result * static_cast<double>(0.95f);
   return result;
+}
+void Minecart::applyMinecartGravity(World &world) {
+  if (!isNoGravity())
+    deltaMovement.y -= isInWater(world) ? 0.005 : 0.04;
 }
 void Minecart::tick(World &world) {
   tickHurtDecay();
@@ -126,81 +228,416 @@ void Minecart::tick(World &world) {
   firstTick = false;
 }
 
-void Minecart::makeStepAlongTrack(World &, Pos, RailShape, double &left) {
-  left = 0.0;
+void Minecart::makeStepAlongTrack(World &world, Pos pos, RailShape shape,
+                                  double &left) {
+  if (world.minecartImprovements)
+    left = stepAlongTrackNew(world, pos, shape, left);
+  else
+    left = 0.0;
+}
+
+void Minecart::setNewBehaviorRotation(float yRot, float xRot) {
+  const double yRotDiff = std::abs(static_cast<double>(yRot - yaw));
+  if (yRotDiff >= 175.0 && yRotDiff <= 185.0) {
+    flipped = !flipped;
+    yRot -= 180.0f;
+    xRot *= -1.0f;
+  }
+  xRot = std::clamp(xRot, -45.0f, 45.0f);
+  pitch = std::fmod(xRot, 360.0f);
+  yaw = std::fmod(yRot, 360.0f);
+}
+
+void Minecart::adjustToRails(World &, Pos targetBlockPos,
+                             const BlockState &currentState) {
+  if (!isRailBlock(currentState))
+    return;
+  const RailShape shape = railShapeOf(currentState);
+  const auto exits = railExits(shape);
+  const Vec3 exit0{static_cast<double>(exits.first.x) * 0.5,
+                   static_cast<double>(exits.first.y) * 0.5,
+                   static_cast<double>(exits.first.z) * 0.5};
+  const Vec3 exit1{static_cast<double>(exits.second.x) * 0.5,
+                   static_cast<double>(exits.second.y) * 0.5,
+                   static_cast<double>(exits.second.z) * 0.5};
+  Vec3 horizontalOutDirection{exit0.x, 0.0, exit0.z};
+  Vec3 horizontalInDirection{exit1.x, 0.0, exit1.z};
+  if ((deltaMovement.length() > static_cast<double>(1.0e-5f) &&
+       dotVec(deltaMovement, horizontalOutDirection) <
+           dotVec(deltaMovement, horizontalInDirection)) ||
+      isDescendingRail(horizontalInDirection, shape)) {
+    std::swap(horizontalOutDirection, horizontalInDirection);
+  }
+  float yRot =
+      180.0f -
+      static_cast<float>(
+          std::atan2(horizontalOutDirection.z, horizontalOutDirection.x) *
+          180.0 / std::numbers::pi);
+  yRot += flipped ? 180.0f : 0.0f;
+
+  const Vec3 previousPosition = position;
+  const Vec3 bottomCenter{static_cast<double>(targetBlockPos.x) + 0.5,
+                          static_cast<double>(targetBlockPos.y),
+                          static_cast<double>(targetBlockPos.z) + 0.5};
+  const bool inCorner = exit0.x != exit1.x && exit0.z != exit1.z;
+  Vec3 targetPosition;
+  if (inCorner) {
+    const Vec3 from0to1 = exit1 - exit0;
+    const Vec3 from0toPos = previousPosition - bottomCenter - exit0;
+    const double denom = dotVec(from0to1, from0to1);
+    const Vec3 travelVectorFrom0 =
+        denom > 0.0 ? from0to1 * (dotVec(from0to1, from0toPos) / denom)
+                    : Vec3{};
+    targetPosition = bottomCenter + exit0 + travelVectorFrom0;
+    yRot = 180.0f -
+           static_cast<float>(
+               std::atan2(travelVectorFrom0.z, travelVectorFrom0.x) * 180.0 /
+               std::numbers::pi);
+    yRot += flipped ? 180.0f : 0.0f;
+  } else {
+    const bool zSnap = (exit0.x - exit1.x) != 0.0;
+    const bool xSnap = (exit0.z - exit1.z) != 0.0;
+    targetPosition = {xSnap ? (static_cast<double>(targetBlockPos.x) + 0.5)
+                            : previousPosition.x,
+                      static_cast<double>(targetBlockPos.y),
+                      zSnap ? (static_cast<double>(targetBlockPos.z) + 0.5)
+                            : previousPosition.z};
+  }
+  setPos(targetPosition);
+  float xRot = 0.0f;
+  const bool inHill = exit0.y != exit1.y;
+  if (inHill) {
+    const Vec3 inPosition = bottomCenter + horizontalInDirection;
+    const double horizontalDistanceFromIn = (inPosition - position).length();
+    setPos(position + Vec3{0.0, horizontalDistanceFromIn + 0.1, 0.0});
+    xRot = flipped ? 45.0f : -45.0f;
+  } else {
+    setPos(position + Vec3{0.0, 0.1, 0.0});
+  }
+  setNewBehaviorRotation(yRot, xRot);
+}
+
+bool Minecart::pickupEntitiesNew(World &world, const Aabb &hitbox) {
+  if (!isRideable() || isVehicle())
+    return false;
+  std::vector<Entity *> candidates;
+  const std::uint8_t mask =
+      static_cast<std::uint8_t>(EntitySectionFlag::Pushable);
+  world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
+    if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
+        entity.isPushable()) {
+      candidates.push_back(&entity);
+    }
+  });
+  for (Entity *entity : candidates) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if (!isVehicle() && isEligibleForMinecartPickup(*entity)) {
+      if (entity->startRiding(*this))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool Minecart::pushEntitiesNew(World &world, const Aabb &hitbox) {
+  bool pushed = false;
+  std::vector<Entity *> candidates;
+  if (isRideable()) {
+    const std::uint8_t mask =
+        static_cast<std::uint8_t>(EntitySectionFlag::Pushable) |
+        static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
+    world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
+      if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
+          entity.isPushable()) {
+        candidates.push_back(&entity);
+      }
+    });
+    for (Entity *entity : candidates) {
+      if (!entity || entity->isRemoved())
+        continue;
+      if (entity->isPlayer() || entity->typeName() == "minecraft:iron_golem" ||
+          entity->isMinecart() || isVehicle() || entity->isPassenger() ||
+          !isEligibleForMinecartPickup(*entity)) {
+        entity->push(*this);
+        pushed = true;
+      }
+    }
+  } else {
+    const std::uint8_t mask =
+        static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
+    world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
+      if (&entity != this && !entity.isRemoved() && !hasPassenger(entity) &&
+          entity.isPushable() && entity.isMinecart()) {
+        candidates.push_back(&entity);
+      }
+    });
+    for (Entity *entity : candidates) {
+      if (!entity || entity->isRemoved())
+        continue;
+      entity->push(*this);
+      pushed = true;
+    }
+  }
+  return pushed;
+}
+
+bool Minecart::pushAndPickupEntitiesNew(World &world) {
+  const bool pickedUp =
+      pickupEntitiesNew(world, boundingBox().inflate(0.2, 0.0, 0.2));
+  if (!horizontalCollision && !verticalCollision)
+    return false;
+  const bool pushed =
+      pushEntitiesNew(world, boundingBox().inflate(1.0e-7));
+  return pickedUp && !pushed;
+}
+
+double Minecart::stepAlongTrackNew(World &world, Pos pos, RailShape shape,
+                                   double movementLeft) {
+  if (movementLeft < static_cast<double>(1.0e-5f))
+    return 0.0;
+  const Vec3 oldPos = position;
+  const auto exits = railExits(shape);
+  const Pos exit0 = exits.first;
+  const Pos exit1 = exits.second;
+  Vec3 movement{deltaMovement.x, 0.0, deltaMovement.z};
+  if (movement.length() < static_cast<double>(1.0e-5f)) {
+    deltaMovement = {};
+    return 0.0;
+  }
+  const bool inHill = exit0.y != exit1.y;
+  const Vec3 horizontalInDirection{static_cast<double>(exit1.x) * 0.5, 0.0,
+                                   static_cast<double>(exit1.z) * 0.5};
+  Vec3 horizontalOutDirection{static_cast<double>(exit0.x) * 0.5, 0.0,
+                              static_cast<double>(exit0.z) * 0.5};
+  if (dotVec(movement, horizontalOutDirection) <
+      dotVec(movement, horizontalInDirection)) {
+    horizontalOutDirection = horizontalInDirection;
+  }
+  const Vec3 bottomCenter{static_cast<double>(pos.x) + 0.5,
+                          static_cast<double>(pos.y),
+                          static_cast<double>(pos.z) + 0.5};
+  Vec3 outPosition =
+      bottomCenter + horizontalOutDirection + Vec3{0.0, 0.1, 0.0} +
+      normalizeVanilla(horizontalOutDirection) * static_cast<double>(1.0e-5f);
+  if (inHill && !isDescendingRail(movement, shape))
+    outPosition.y += 1.0;
+
+  const Vec3 towardsOut = normalizeVanilla(outPosition - position);
+  const double towardsOutHoriz = towardsOut.horizontalDistance();
+  if (towardsOutHoriz > 1.0e-9)
+    movement = towardsOut * (movement.length() / towardsOutHoriz);
+
+  Vec3 newPosition =
+      oldPos + normalizeVanilla(movement) *
+                   (movementLeft * (inHill ? std::numbers::sqrt2 : 1.0));
+  if ((outPosition - oldPos).lengthSqr() <=
+      (newPosition - oldPos).lengthSqr()) {
+    movementLeft = (outPosition - newPosition).horizontalDistance();
+    newPosition = outPosition;
+  } else {
+    movementLeft = 0.0;
+  }
+
+  const Vec3 delta = newPosition - oldPos;
+  const Vec3 toPosition = position + delta;
+  move(world, MoverType::Self, delta);
+  if (pushAndPickupEntitiesNew(world))
+    move(world, MoverType::Self, toPosition - position);
+
+  const Pos newBlockPos{static_cast<int>(std::floor(newPosition.x)),
+                        static_cast<int>(std::floor(newPosition.y)),
+                        static_cast<int>(std::floor(newPosition.z))};
+  const BlockState newBlockState = world.getBlock(newBlockPos);
+  if (inHill) {
+    if (isRailBlock(newBlockState)) {
+      const RailShape newRailShape = railShapeOf(newBlockState);
+      if (deltaMovement.lengthSqr() < 0.005 &&
+          railShapeIsSlope(newRailShape) &&
+          isDescendingRail(deltaMovement, shape) &&
+          !isDescendingRail(deltaMovement, newRailShape)) {
+        deltaMovement = {};
+        return 0.0;
+      }
+    }
+    const Vec3 outHoriz{outPosition.x, 0.0, outPosition.z};
+    const Vec3 posHoriz{position.x, 0.0, position.z};
+    const double horizontalDistanceFromOut = (outHoriz - posHoriz).length();
+    const double projectYPos =
+        outPosition.y + (isDescendingRail(movement, shape)
+                             ? horizontalDistanceFromOut
+                             : -horizontalDistanceFromOut);
+    if (position.y < projectYPos)
+      setPos(position.x, projectYPos, position.z);
+  }
+
+  if ((position - oldPos).length() < static_cast<double>(1.0e-5f) &&
+      (newPosition - oldPos).length() > static_cast<double>(1.0e-5f)) {
+    deltaMovement = {};
+    return 0.0;
+  }
+  deltaMovement = movement;
+  return movementLeft;
 }
 
 void Minecart::tickNewBehavior(World &world) {
-  deltaMovement.y -= isInWater(world) ? 0.005 : 0.04;
-  constexpr double kExperimentalMaxSpeed = 1.0;
-  int stepsLeft = 8;
-  double movementLeft = deltaMovement.horizontalDistance();
-  do {
-    const Pos railPosBlock = currentBlockPosOrRailBelow(world);
-    const BlockState state = world.getBlock(railPosBlock);
-    onRails = isRailBlock(state);
-    if (!onRails) {
-      comeOffTrack(world);
-      break;
+  const Pos initPos = currentBlockPosOrRailBelow(world);
+  const BlockState initState = world.getBlock(initPos);
+  if (firstTick) {
+    onRails = isRailBlock(initState);
+    adjustToRails(world, initPos, initState);
+  }
+  applyMinecartGravity(world);
+
+  struct TrackIteration {
+    double movementLeft = 0.0;
+    bool firstIteration = true;
+    bool hasGainedSlopeSpeed = false;
+    bool hasHalted = false;
+    bool hasBoosted = false;
+    bool shouldIterate() const {
+      return firstIteration || movementLeft > static_cast<double>(1.0e-5f);
     }
-    fallDistance = 0.0;
-    if (state.is(Blocks::ACTIVATOR_RAIL))
-      activateMinecart(world, railPosBlock, poweredOf(state));
-    const RailShape shape = railShapeOf(state);
-    Vec3 vel = {deltaMovement.x, 0.0, deltaMovement.z};
-    if (state.is(Blocks::POWERED_RAIL)) {
-      if (poweredOf(state)) {
-        const double h = vel.horizontalDistance();
-        if (h > 0.01)
-          vel += Vec3{vel.x / h * 0.06, 0.0, vel.z / h * 0.06};
-        else {
+  };
+
+  int guard = 0;
+  for (TrackIteration iter; iter.shouldIterate() && isAlive() && guard < 256;
+       iter.firstIteration = false, ++guard) {
+    const Vec3 initialStepDeltaMovement = deltaMovement;
+    const Pos currentPos = currentBlockPosOrRailBelow(world);
+    const BlockState currentState = world.getBlock(currentPos);
+    const bool nowOnRails = isRailBlock(currentState);
+    if (onRails != nowOnRails) {
+      onRails = nowOnRails;
+      adjustToRails(world, currentPos, currentState);
+    }
+    if (nowOnRails) {
+      resetFallDistance();
+      setOldPosAndRot();
+      if (currentState.is(Blocks::ACTIVATOR_RAIL))
+        activateMinecart(world, currentPos, poweredOf(currentState));
+      const RailShape shape = railShapeOf(currentState);
+      Vec3 newDelta{initialStepDeltaMovement.x, 0.0,
+                    initialStepDeltaMovement.z};
+      // 1. Slope speed
+      if (!iter.hasGainedSlopeSpeed) {
+        double slideSpeed =
+            std::max(0.0078125, newDelta.horizontalDistance() * 0.02);
+        if (isInWater(world))
+          slideSpeed *= 0.2;
+        Vec3 sloped = newDelta;
+        switch (shape) {
+        case RailShape::AscendingEast:
+          sloped.x -= slideSpeed;
+          break;
+        case RailShape::AscendingWest:
+          sloped.x += slideSpeed;
+          break;
+        case RailShape::AscendingNorth:
+          sloped.z += slideSpeed;
+          break;
+        case RailShape::AscendingSouth:
+          sloped.z -= slideSpeed;
+          break;
+        default:
+          break;
+        }
+        if (sloped.horizontalDistanceSqr() != newDelta.horizontalDistanceSqr()) {
+          iter.hasGainedSlopeSpeed = true;
+          newDelta = sloped;
+        }
+      }
+      // 2. Halt track
+      if (!iter.hasHalted && currentState.is(Blocks::POWERED_RAIL) &&
+          !poweredOf(currentState)) {
+        const Vec3 halted =
+            newDelta.length() < 0.03 ? Vec3{} : newDelta * 0.5;
+        if (halted.horizontalDistanceSqr() != newDelta.horizontalDistanceSqr()) {
+          iter.hasHalted = true;
+          newDelta = halted;
+        }
+      }
+      // 3. Natural slowdown + maxSpeed (first iteration only)
+      if (iter.firstIteration) {
+        newDelta = naturalSlowdown(world, newDelta);
+        if (newDelta.lengthSqr() > 0.0) {
+          const double speed = std::min(newDelta.length(), maxSpeed(world));
+          newDelta = normalizeVanilla(newDelta) * speed;
+        }
+      }
+      // 4. Boost track
+      if (!iter.hasBoosted && currentState.is(Blocks::POWERED_RAIL) &&
+          poweredOf(currentState)) {
+        Vec3 boosted = newDelta;
+        if (newDelta.length() > 0.01) {
+          boosted = normalizeVanilla(newDelta) * (newDelta.length() + 0.06);
+        } else {
+          Vec3 powerDir{};
           if (shape == RailShape::EastWest) {
             if (isRedstoneConductor(
-                    world.getBlock(railPosBlock.relative(Direction::West))))
-              vel.x = 0.02;
+                    world.getBlock(currentPos.relative(Direction::West))))
+              powerDir = {1.0, 0.0, 0.0};
             else if (isRedstoneConductor(
-                         world.getBlock(railPosBlock.relative(Direction::East))))
-              vel.x = -0.02;
+                         world.getBlock(currentPos.relative(Direction::East))))
+              powerDir = {-1.0, 0.0, 0.0};
           } else if (shape == RailShape::NorthSouth) {
             if (isRedstoneConductor(
-                    world.getBlock(railPosBlock.relative(Direction::North))))
-              vel.z = 0.02;
+                    world.getBlock(currentPos.relative(Direction::North))))
+              powerDir = {0.0, 0.0, 1.0};
             else if (isRedstoneConductor(world.getBlock(
-                         railPosBlock.relative(Direction::South))))
-              vel.z = -0.02;
+                         currentPos.relative(Direction::South))))
+              powerDir = {0.0, 0.0, -1.0};
           }
+          if (powerDir.lengthSqr() > 0.0)
+            boosted = powerDir * (newDelta.length() + 0.2);
         }
+        if (boosted.horizontalDistanceSqr() != newDelta.horizontalDistanceSqr()) {
+          iter.hasBoosted = true;
+          newDelta = boosted;
+        }
+      }
+
+      if (iter.firstIteration) {
+        iter.movementLeft = newDelta.horizontalDistance();
       } else {
-        const double h = vel.horizontalDistance();
-        vel = h < 0.03 ? Vec3{} : vel * 0.5;
+        iter.movementLeft += newDelta.horizontalDistance() -
+                             initialStepDeltaMovement.horizontalDistance();
+      }
+      deltaMovement = newDelta;
+      makeStepAlongTrack(world, currentPos, shape, iter.movementLeft);
+    } else {
+      comeOffTrack(world);
+      iter.movementLeft = 0.0;
+    }
+
+    const Vec3 stepDelta = position - oldPosition;
+    const double stepLength = stepDelta.length();
+    if (stepLength > static_cast<double>(1.0e-5f)) {
+      if (stepDelta.horizontalDistanceSqr() > static_cast<double>(1.0e-5f)) {
+        float yRot =
+            180.0f - static_cast<float>(std::atan2(stepDelta.z, stepDelta.x) *
+                                        180.0 / std::numbers::pi);
+        float xRot =
+            (onGround && !onRails)
+                ? 0.0f
+                : (90.0f -
+                   static_cast<float>(
+                       std::atan2(stepDelta.horizontalDistance(), stepDelta.y) *
+                       180.0 / std::numbers::pi));
+        yRot += flipped ? 180.0f : 0.0f;
+        xRot *= flipped ? -1.0f : 1.0f;
+        setNewBehaviorRotation(yRot, xRot);
+      } else if (!onRails && onGround) {
+        pitch = 0.0f;
       }
     }
-    vel = naturalSlowdown(world, vel);
-    const double speed = vel.horizontalDistance();
-    if (speed > kExperimentalMaxSpeed)
-      vel = vel * (kExperimentalMaxSpeed / speed);
-    deltaMovement = {vel.x, deltaMovement.y, vel.z};
-
-    const double stepDist = std::min(vel.horizontalDistance(), 0.5);
-    if (stepDist > 1.0e-7) {
-      const Vec3 unit{vel.x / std::max(1.0e-9, vel.horizontalDistance()), 0.0,
-                      vel.z / std::max(1.0e-9, vel.horizontalDistance())};
-      move(world, MoverType::Self, unit * stepDist);
-      movementLeft -= stepDist;
-      const Pos curRail = currentBlockPosOrRailBelow(world);
-      if (auto snapped = railPos(world, position.x, curRail.y, position.z))
-        setPos(position.x, snapped->y, position.z);
-      double tmpLeft = movementLeft;
-      makeStepAlongTrack(world, curRail, shape, tmpLeft);
-    } else {
-      break;
+    if (stepLength > static_cast<double>(1.0e-5f) || iter.firstIteration) {
+      applyEffectsFromBlocks(world);
     }
-  } while (movementLeft > 1.0e-5 && --stepsLeft > 0 && isAlive());
-  applyEffectsFromBlocks(world);
-  pushAndPickupEntities(world);
+  }
 }
 void Minecart::tickOldBehavior(World &world) {
-  deltaMovement.y -= isInWater(world) ? 0.005 : 0.04;
+  applyMinecartGravity(world);
   Pos railPos = currentBlockPosOrRailBelow(world);
   auto state = world.getBlock(railPos);
   onRails = isRailBlock(state);
@@ -237,7 +674,15 @@ void Minecart::comeOffTrack(World &world) {
                    clamp(movement.z, -max, max)};
   if (onGround)
     deltaMovement = deltaMovement * 0.5;
-  move(world, deltaMovement);
+  if (world.minecartImprovements) {
+    const Vec3 delta = deltaMovement;
+    const Vec3 toPosition = position + delta;
+    move(world, delta);
+    if (pushAndPickupEntitiesNew(world))
+      move(world, toPosition - position);
+  } else {
+    move(world, deltaMovement);
+  }
   if (!onGround)
     deltaMovement = deltaMovement * 0.95;
 }
@@ -315,7 +760,7 @@ void Minecart::moveAlongTrack(World &world) {
   x = x0 + xD * progress;
   z = z0 + zD * progress;
   setPos(x, y, z);
-  double scale = 1.0;
+  double scale = isVehicle() ? 0.75 : 1.0;
   double max = maxSpeed(world);
   movement = deltaMovement;
   move(world, {clamp(scale * movement.x, -max, max), 0.0,
@@ -410,29 +855,55 @@ std::optional<Vec3> Minecart::railPos(World &world, double x, double y,
   return Vec3{x, y, z};
 }
 void Minecart::activateMinecart(World &, Pos, bool powered) {
-  if (powered && hurtTime == 0) {
-    hurtDir = -hurtDir;
-    hurtTime = 10;
-    damage = 50.0f;
+  if (!isRideable())
+    return;
+  if (powered) {
+    if (isVehicle())
+      ejectPassengers();
+    if (hurtTime == 0) {
+      hurtDir = -hurtDir;
+      hurtTime = 10;
+      damage = 50.0f;
+      hurtMarked = true;
+    }
   }
 }
 void Minecart::pushAndPickupEntities(World &world) {
-  Aabb hitbox = boundingBox().inflate(0.2f, 0.0, 0.2f);
-  if (deltaMovement.horizontalDistanceSqr() >= 0.01) {
+  const Aabb hitbox = boundingBox().inflate(0.2f, 0.0, 0.2f);
+  std::vector<Entity *> candidates;
+  if (isRideable() && deltaMovement.horizontalDistanceSqr() >= 0.01) {
     const std::uint8_t mask =
         static_cast<std::uint8_t>(EntitySectionFlag::Pushable) |
         static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
     world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
-      if (&entity != this && (entity.isMinecart() || entity.isPushable()))
-        entity.push(*this);
+      if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
+          entity.isPushable()) {
+        candidates.push_back(&entity);
+      }
     });
+    for (Entity *entity : candidates) {
+      if (!entity || entity->isRemoved())
+        continue;
+      if (!isVehicle() && isEligibleForMinecartPickup(*entity)) {
+        entity->startRiding(*this);
+      } else {
+        entity->push(*this);
+      }
+    }
   } else {
-    world.forEachEntityInFlags(
-        hitbox, static_cast<std::uint8_t>(EntitySectionFlag::Pushable),
-        [&](Entity &entity) {
-          if (&entity != this && entity.isPushable())
-            entity.push(*this);
-        });
+    const std::uint8_t mask =
+        static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
+    world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
+      if (&entity != this && !entity.isRemoved() && !hasPassenger(entity) &&
+          entity.isPushable() && entity.isMinecart()) {
+        candidates.push_back(&entity);
+      }
+    });
+    for (Entity *entity : candidates) {
+      if (!entity || entity->isRemoved())
+        continue;
+      entity->push(*this);
+    }
   }
 }
 
@@ -470,19 +941,23 @@ ItemStack AbstractMinecartContainer::removeContainerItem(int slot, int count) {
 
 void AbstractMinecartContainer::setContainerChanged(World &) {}
 
-Vec3 AbstractMinecartContainer::naturalSlowdown(World &world,
-                                                Vec3 movement) const {
-  int freeSlots = 0;
-  for (const auto &s : items_)
-    if (s.empty())
-      ++freeSlots;
-  const int size = std::max(1, static_cast<int>(items_.size()));
-  const double fillRatio = 1.0 - static_cast<double>(freeSlots) / size;
-  const double factor = 0.98 + (1.0 - fillRatio) * 0.01;
-  Vec3 result = movement.multiply(factor, 0.0, factor);
+bool AbstractMinecartContainer::hasPendingLootTable() const {
+  if (!extraNbt || !extraNbt->isCompound())
+    return false;
+  const nbt::Tag *lt = extraNbt->get("LootTable");
+  return lt && lt->isString() && !lt->asStringView().empty();
+}
+
+Vec3 AbstractMinecartContainer::naturalSlowdown(World &world, Vec3 movement) {
+  float keep = 0.98f;
+  if (!hasPendingLootTable()) {
+    const int emptiness = 15 - comparatorSignal();
+    keep += static_cast<float>(emptiness) * 0.001f;
+  }
   if (isInWater(world))
-    result = result * 0.95;
-  return result;
+    keep *= 0.95f;
+  return movement.multiply(static_cast<double>(keep), 0.0,
+                           static_cast<double>(keep));
 }
 
 void AbstractMinecartContainer::onDestroyDrop(World &world) {
@@ -504,8 +979,9 @@ void MinecartHopper::activateMinecart(World &, Pos, bool powered) {
   enabled = !powered;
 }
 
-void MinecartHopper::makeStepAlongTrack(World &world, Pos, RailShape,
-                                        double &) {
+void MinecartHopper::makeStepAlongTrack(World &world, Pos pos, RailShape shape,
+                                        double &movementLeft) {
+  Minecart::makeStepAlongTrack(world, pos, shape, movementLeft);
   tryConsumeItems(world);
 }
 
@@ -574,10 +1050,19 @@ void MinecartTNT::primeFuse() {
   fuse = 80;
 }
 
-void MinecartTNT::primeFuse(World &world) {
+void MinecartTNT::primeFuse(World &world) { primeFuse(world, nullptr); }
+
+void MinecartTNT::primeFuse(World &world, const DamageSource *source) {
   if (!world.rules.tntExplodes)
     return;
   fuse = 80;
+  if (source != nullptr && !hasIgnitionSource_) {
+    hasIgnitionSource_ = true;
+    if (source->causingEntity != nullptr)
+      ignitionCausingEntity_ = source->causingEntity->weak_from_this();
+    else
+      ignitionCausingEntity_.reset();
+  }
   world.broadcastEntityEvent(*this, EntityEvent::EatGrass);
   if (!isSilent()) {
     world.playSound("minecraft:entity.tnt.primed", SoundSource::Blocks, position,
@@ -587,10 +1072,11 @@ void MinecartTNT::primeFuse(World &world) {
 
 void MinecartTNT::activateMinecart(World &world, Pos, bool powered) {
   if (powered && fuse < 0)
-    primeFuse(world);
+    primeFuse(world, nullptr);
 }
 
-void MinecartTNT::explode(World &world, double speedSqr) {
+void MinecartTNT::explode(World &world, double speedSqr,
+                          const DamageSource *overrideSource) {
   if (!world.rules.tntExplodes) {
     if (isPrimed())
       discard();
@@ -601,11 +1087,20 @@ void MinecartTNT::explode(World &world, double speedSqr) {
       explosionPowerBase +
       explosionSpeedFactor *
           static_cast<float>(world.random.nextDouble() * 1.5 * clampedSpeed);
-  // 源码对照 `MinecartTNT.java:171-189`：仅当已点燃（`isPrimed()` 即 `fuse > -1`）时保护铁轨及其下方支撑方块；
+  std::optional<DamageSource> storedSource;
+  const DamageSource *effectiveSource = overrideSource;
+  if (!effectiveSource && hasIgnitionSource_) {
+    auto causing = ignitionCausingEntity_.lock();
+    storedSource = DamageSource::fromKind(
+        DamageKind::Explosion,
+        (causing && !causing->isRemoved()) ? causing.get() : nullptr, this);
+    effectiveSource = &*storedSource;
+  }
+  // 源码对照 `MinecartTNT.java:103-123, 171-189`：仅当已点燃（`isPrimed()` 即 `fuse > -1`）时保护铁轨及其下方支撑方块；
   // 未点燃的高速碰撞/摔落瞬爆不会置 `fuse = 0`，因此会正常炸毁铁轨。
-  discard();
-  world.explode(this, position, power, false, nullptr,
+  world.explode(this, position, power, false, effectiveSource,
                 ExplosionInteraction::Tnt);
+  discard();
 }
 
 float MinecartTNT::getBlockExplosionResistance(const World &world, Pos pos,
@@ -650,15 +1145,46 @@ void MinecartTNT::tick(World &world) {
   }
 }
 
-bool MinecartTNT::hurt(World &world, DamageKind kind, float amount) {
-  if (kind == DamageKind::Fire || kind == DamageKind::Lava) {
-    if (fuse < 0)
-      fuse = world.random.nextInt(20) + world.random.nextInt(20);
-  } else if (kind == DamageKind::Explosion) {
-    explode(world, deltaMovement.horizontalDistanceSqr());
-    return true;
+bool MinecartTNT::hurtServer(World &world, const DamageSource &source,
+                             float amount) {
+  if (auto *arrow = dynamic_cast<AbstractArrow *>(source.directEntity);
+      arrow && arrow->isOnFire()) {
+    const DamageSource explosionSource =
+        DamageSource::fromKind(DamageKind::Explosion, source.causingEntity, this);
+    explode(world, arrow->deltaMovement.lengthSqr(), &explosionSource);
   }
-  return Minecart::hurt(world, kind, amount);
+  if (isRemoved())
+    return true;
+  if (invulnerable && !source.bypassesInvulnerability &&
+      !source.isCreativePlayer)
+    return false;
+  hurtDir = -hurtDir;
+  hurtTime = 10;
+  hurtMarked = true;
+  damage += amount * 10.0f;
+  world.gameEvent(GameEventId::EntityDamage, position,
+                  GameEventContext::of(source.causingEntity));
+  const bool creativePlayer = source.isCreativePlayer;
+  const bool ignites = damageSourceIgnitesTnt(source);
+  if ((creativePlayer || !(damage > 40.0f)) && !ignites) {
+    if (creativePlayer)
+      discard();
+  } else {
+    const double speedSqr = deltaMovement.horizontalDistanceSqr();
+    if (!ignites && !(speedSqr >= static_cast<double>(0.01f))) {
+      ejectPassengers();
+      onDestroyDrop(world);
+      discard();
+    } else if (fuse < 0) {
+      primeFuse(world, &source);
+      fuse = world.random.nextInt(20) + world.random.nextInt(20);
+    }
+  }
+  return true;
+}
+
+bool MinecartTNT::hurt(World &world, DamageKind kind, float amount) {
+  return hurtServer(world, DamageSource::fromKind(kind), amount);
 }
 
 bool MinecartTNT::causeFallDamage(World &world, double fallDist, float,
@@ -694,9 +1220,14 @@ double MinecartFurnace::maxSpeed(World &world) const {
                           : Minecart::maxSpeed(world) * 0.5;
 }
 
-Vec3 MinecartFurnace::naturalSlowdown(World &world, Vec3 movement) const {
+Vec3 MinecartFurnace::naturalSlowdown(World &world, Vec3 movement) {
   Vec3 next;
   if (pushForce.lengthSqr() > 1.0e-7) {
+    if (pushForce.horizontalDistanceSqr() > 1.0e-4 &&
+        movement.horizontalDistanceSqr() > 0.001) {
+      pushForce =
+          normalizeVanilla(projectedOn(pushForce, movement)) * pushForce.length();
+    }
     next = movement.multiply(0.8, 0.0, 0.8) + pushForce;
     if (isInWater(world))
       next = next * 0.1;
@@ -721,6 +1252,8 @@ bool MinecartFurnace::addFuel(Vec3 interactingPos, const std::string &itemId) {
 }
 
 bool Minecart::interact(World &, ServerPlayer &player) {
+  if (!isRideable() || isVehicle())
+    return false;
   return player.startRiding(*this);
 }
 

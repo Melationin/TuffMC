@@ -1717,17 +1717,27 @@ bool Axolotl::hurtServer(World &world, const DamageSource &source,
   return Animal::hurtServer(world, source, damage);
 }
 
-void Axolotl::aiStep(World &world) {
-  if (isAlive() && !(isInWater() || world.isRainingAt(blockPosition()))) {
-    const int nextAir = airSupply() - 1;
-    setAirSupply(nextAir);
-    if (nextAir <= kDrowningDamageIntervalStop) {
-      setAirSupply(0);
-      hurt(world, DamageKind::Drown, 2.0f);
+void Axolotl::tick(World &world) {
+  // Matches Axolotl.java:183-188 & 255-265: capture air supply before
+  // LivingEntity::baseTick (which refills air on land) and apply dry-out only
+  // when AI is active.
+  const int preTickAirSupply = airSupply();
+  Animal::tick(world);
+  if (!isRemoved() && !isNoAi()) {
+    if (isAlive() && !(isInWater() || world.isRainingAt(blockPosition()))) {
+      const int nextAir = preTickAirSupply - 1;
+      setAirSupply(nextAir);
+      if (nextAir <= kDrowningDamageIntervalStop) {
+        setAirSupply(0);
+        hurt(world, DamageKind::Drown, 2.0f);
+      }
+    } else if (isAlive()) {
+      setAirSupply(kTotalAirSupply);
     }
-  } else if (isAlive()) {
-    setAirSupply(kTotalAirSupply);
   }
+}
+
+void Axolotl::aiStep(World &world) {
   if (playDeadTicks_ > 0) {
     --playDeadTicks_;
     if (playDeadTicks_ == 0)

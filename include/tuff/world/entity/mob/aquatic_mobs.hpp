@@ -385,6 +385,7 @@ public:
   bool interact(World &world, ServerPlayer &player) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
+  void tick(World &world) override;
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
 

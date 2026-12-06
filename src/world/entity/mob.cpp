@@ -7,7 +7,9 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -472,6 +474,166 @@ void Mob::tick(World &world) {
   if (isAlive() && !isNoAi()) {
     ensureAiInitialized();
     bodyRotationControl_->clientTick();
+  }
+}
+
+namespace {
+
+bool isHumanoidArmorSlot(EquipmentSlot slot) noexcept {
+  return slot == EquipmentSlot::Head || slot == EquipmentSlot::Chest ||
+         slot == EquipmentSlot::Legs || slot == EquipmentSlot::Feet;
+}
+
+std::optional<EquipmentSlot> resolveMobEquipSlot(const ItemStack &stack) {
+  const Item *item = stack.item();
+  if (!item)
+    return std::nullopt;
+  switch (item->equipSlot()) {
+  case EquipSlotKind::Head:
+    return EquipmentSlot::Head;
+  case EquipSlotKind::Chest:
+    return EquipmentSlot::Chest;
+  case EquipSlotKind::Legs:
+    return EquipmentSlot::Legs;
+  case EquipSlotKind::Feet:
+    return EquipmentSlot::Feet;
+  case EquipSlotKind::OffHand:
+    return EquipmentSlot::OffHand;
+  case EquipSlotKind::Body:
+  case EquipSlotKind::Saddle:
+    return std::nullopt;
+  case EquipSlotKind::MainHand:
+  case EquipSlotKind::None:
+    return EquipmentSlot::MainHand;
+  }
+  return EquipmentSlot::MainHand;
+}
+
+bool canReplaceEqualEquipment(const ItemStack &newItem,
+                              const ItemStack &current) {
+  const std::size_t newEnchCount =
+      newItem.components ? newItem.components->enchantments.size() : 0u;
+  const std::size_t curEnchCount =
+      current.components ? current.components->enchantments.size() : 0u;
+  if (newEnchCount != curEnchCount)
+    return newEnchCount > curEnchCount;
+  const int newDmg = newItem.damageValue();
+  const int curDmg = current.damageValue();
+  if (newDmg != curDmg)
+    return newDmg < curDmg;
+  const bool newHasName =
+      newItem.components && newItem.components->customName.has_value();
+  const bool curHasName =
+      current.components && current.components->customName.has_value();
+  return newHasName && !curHasName;
+}
+
+bool canReplaceCurrentEquipment(const ItemStack &newItem,
+                                const ItemStack &current,
+                                EquipmentSlot slot) {
+  if (current.empty())
+    return true;
+  if (isHumanoidArmorSlot(slot)) {
+    if (current.enchantmentLevel("minecraft:binding_curse") > 0)
+      return false;
+    const float newDef = itemArmorValue(newItem);
+    const float oldDef = itemArmorValue(current);
+    if (newDef != oldDef)
+      return newDef > oldDef;
+    const float newTough = itemArmorToughness(newItem);
+    const float oldTough = itemArmorToughness(current);
+    if (newTough != oldTough)
+      return newTough > oldTough;
+    return canReplaceEqualEquipment(newItem, current);
+  }
+  if (slot == EquipmentSlot::MainHand) {
+    const float newAtk = itemAttackDamageBonus(newItem);
+    const float oldAtk = itemAttackDamageBonus(current);
+    if (newAtk != oldAtk)
+      return newAtk > oldAtk;
+    return canReplaceEqualEquipment(newItem, current);
+  }
+  return false;
+}
+
+} // namespace
+
+void Mob::setItemSlotAndDropWhenKilled(EquipmentSlot slot, ItemStack stack) {
+  setItemSlot(slot, std::move(stack));
+  setGuaranteedDrop(slot);
+  persistenceRequired = true;
+}
+
+ItemStack Mob::equipItemIfPossibleDefault(World &world,
+                                          const ItemStack &stack) {
+  // Matches Mob.equipItemIfPossible (Mob.java:540-566).
+  if (stack.empty())
+    return {};
+  const auto slotOpt = resolveMobEquipSlot(stack);
+  if (!slotOpt.has_value())
+    return {};
+  EquipmentSlot slot = *slotOpt;
+  ItemStack current = getItemBySlot(slot);
+  bool canReplace = canReplaceCurrentEquipment(stack, current, slot);
+  if (isHumanoidArmorSlot(slot) && !canReplace) {
+    slot = EquipmentSlot::MainHand;
+    current = getItemBySlot(slot);
+    canReplace = current.empty();
+  }
+  if (!canReplace || !canHoldItem(stack))
+    return {};
+  const float dc = dropChance(slot);
+  if (!current.empty() &&
+      std::max(world.random.nextFloat() - 0.1f, 0.0f) < dc) {
+    spawnAtLocation(world, current);
+  }
+  ItemStack toEquip = stack;
+  if (isHumanoidArmorSlot(slot) || slot == EquipmentSlot::Body ||
+      slot == EquipmentSlot::Saddle) {
+    toEquip.count = 1;
+  }
+  setItemSlotAndDropWhenKilled(slot, toEquip);
+  return toEquip;
+}
+
+void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
+  // Matches Mob.pickUpItem (Mob.java:527-538).
+  const ItemStack equipped = equipItemIfPossibleDefault(world, itemEntity.item);
+  if (!equipped.empty()) {
+    if (world.observers().entityTakenObserver)
+      world.observers().entityTakenObserver(id, itemEntity.id, equipped.count);
+    itemEntity.item.count -= equipped.count;
+    if (itemEntity.item.count <= 0)
+      itemEntity.discard();
+    else
+      itemEntity.syncDataFields();
+  }
+}
+
+void Mob::aiStep(World &world) {
+  LivingEntity::aiStep(world);
+  // Matches Mob.aiStep looting stage (Mob.java:469-482).
+  // Subclasses with their own dedicated pickup loops after calling base
+  // aiStep() (Piglin, PiglinBrute, Villager, Allay, Fox, Pillager) handle
+  // pickup themselves so base Mob::aiStep does not steal items first.
+  const std::string_view mobId = typeName();
+  const bool usesCustomPickupLoop =
+      mobId == "minecraft:piglin" || mobId == "minecraft:piglin_brute" ||
+      mobId == "minecraft:villager" || mobId == "minecraft:allay" ||
+      mobId == "minecraft:fox" || mobId == "minecraft:pillager";
+  if (!usesCustomPickupLoop && isAlive() && canPickUpLoot() &&
+      world.rules.mobGriefing) {
+    const Aabb searchBox = boundingBox().inflate(1.0, 0.0, 1.0);
+    for (Entity *e : world.entitiesIn(searchBox)) {
+      if (!e || e->isRemoved() || !e->isItemEntity())
+        continue;
+      auto *itemEnt = static_cast<ItemEntity *>(e);
+      if (itemEnt->item.empty() || itemEnt->pickupDelay != 0)
+        continue;
+      if (wantsToPickUpItem(world, itemEnt->item)) {
+        pickUpItem(world, *itemEnt);
+      }
+    }
   }
 }
 

@@ -563,6 +563,308 @@ void testBatch1CoreP0Regressions() {
   }
 }
 
+void testTopic2EntityCombatEffectsAndRidingP1Fixes() {
+  // 1. A-P1-1: Entity flush against a bottom slab steps up instead of stalling.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 4, 63, -2, 2);
+    world.setBlock(Pos{1, 64, 0},
+                   Blocks::STONE_SLAB.defaultState().with("type", "bottom"), 18);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    // Villager width = 0.6 -> halfWidth = 0.3, so x = 0.7 puts maxX flush at 1.0.
+    mob->setPos({0.7, 64.0, 0.5});
+    mob->onGround = true;
+    world.addEntity(mob);
+    assert(!world.isStepUpFullyBlocked(mob->boundingBox(), mob->maxUpStep(),
+                                       Vec3{0.0, 0.0, 0.0}));
+    mob->move(world, MoverType::Self, {0.2, 0.0, 0.0});
+    assert(mob->position.x > 0.85);
+    assert(std::abs(mob->position.y - 64.5) < 1e-4);
+  }
+
+  // 2. A-P1-4: Client-driven landing accumulates descent and dispatches block fallOn (honey 0.2x).
+  {
+    World world;
+    setupFloor(world, Blocks::HONEY_BLOCK.defaultState(), -2, 2, 63, -2, 2);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 74.0, 0.5}, "HoneyFaller");
+    player->creative = false;
+    world.addEntity(player);
+    player->applyClientMovement(world, {0.5, 65.0, 0.5}, 0.0f, 0.0f, false);
+    player->applyClientMovement(world, {0.5, 64.0, 0.5}, 0.0f, 0.0f, true);
+    assert(player->fallDistance == 0.0);
+    // 10.0 fall distance -> (10 - 3) * 0.2 = 1.4 -> floor = 1 damage.
+    assert(std::abs(player->health() - 19.0f) < 1e-4f);
+  }
+
+  // 3. A-P1-5: Eye immersion uses exact eyeY without -0.11111111 bias.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.setBlock(Pos{0, 64, 0}, Blocks::WATER.defaultState(), 18);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    // Water surface is 64 + 8/9 (~64.8889). Just above surface -> eyes NOT in water.
+    mob->setPos({0.5, 64.90 - mob->eyeHeight(), 0.5});
+    world.addEntity(mob);
+    mob->updateFluidInteraction(world);
+    assert(!mob->isEyeInWater());
+    // Below surface -> eyes in water.
+    mob->setPos({0.5, 64.80 - mob->eyeHeight(), 0.5});
+    mob->updateFluidInteraction(world);
+    assert(mob->isEyeInWater());
+  }
+
+  // 4. A-P1-8: Void deals 4.0 FellOutOfWorld damage to LivingEntity, discards non-living Entity.
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    auto living = std::make_shared<LivingEntity>("minecraft:villager");
+    living->setPos({0.5, -130.0, 0.5});
+    living->setHealth(20.0f);
+    living->setInvulnerable(true);
+    world.addEntity(living);
+    living->checkBelowWorld(world);
+    assert(!living->isRemoved());
+    assert(std::abs(living->health() - 16.0f) < 1e-4f);
+
+    auto item = std::make_shared<ItemEntity>(
+        world, Vec3{0.5, -130.0, 0.5}, itemStack(Items::APPLE, 1), Vec3{});
+    world.addEntity(item);
+    item->checkBelowWorld(world);
+    assert(item->isRemoved());
+  }
+
+  // 5. A-P1-12/13/14/15: Invulnerable:1b, Magic+Resistance, projectile KB, shield headRot & defender KB.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    auto victim = std::make_shared<LivingEntity>("minecraft:villager");
+    victim->setPos({0.5, 64.0, 0.5});
+    victim->onGround = true;
+    victim->setHealth(20.0f);
+    victim->setInvulnerable(true);
+    world.addEntity(victim);
+
+    auto survival =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 2.5}, "Surv");
+    survival->creative = false;
+    auto creative =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 2.5}, "Crea");
+    creative->creative = true;
+    world.addEntity(survival);
+    world.addEntity(creative);
+
+    assert(!victim->hurtServer(
+        world,
+        DamageSource::fromKind(DamageKind::PlayerAttack, survival.get(),
+                               survival.get()),
+        5.0f));
+    assert(victim->health() == 20.0f);
+
+    assert(victim->hurtServer(
+        world,
+        DamageSource::fromKind(DamageKind::PlayerAttack, creative.get(),
+                               creative.get()),
+        5.0f));
+    assert(std::abs(victim->health() - 15.0f) < 1e-4f);
+
+    // Magic damage is mitigated by Resistance (amp 1 = 40% reduction).
+    victim->setInvulnerable(false);
+    victim->invulnerableTime = 0;
+    victim->setHealth(20.0f);
+    assert(victim->addEffect(MobEffectInstance{MobEffectId::Resistance, 100, 1}));
+    assert(victim->hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
+                              10.0f));
+    assert(std::abs(victim->health() - 14.0f) < 1e-4f);
+    victim->removeAllEffects();
+
+    // Projectile knockback follows horizontal projectile velocity, not impact offset.
+    victim->invulnerableTime = 0;
+    victim->deltaMovement = {};
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos({0.5, 65.0, 1.5});
+    arrow->setDeltaMovement(1.0, 0.0, 0.0);
+    world.addEntity(arrow);
+    assert(victim->hurtServer(
+        world, DamageSource::fromKind(DamageKind::Projectile, nullptr, arrow.get()),
+        2.0f));
+    assert(victim->deltaMovement.x > 0.3);
+    assert(std::abs(victim->deltaMovement.z) < 1e-6);
+
+    // Shield blocking uses yHeadRot and applies knockback to defender, not attacker.
+    auto defender =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "HeadShield");
+    defender->creative = false;
+    defender->onGround = true;
+    defender->yaw = 180.0f;         // body facing -Z
+    defender->setYHeadRot(0.0f);    // head facing +Z
+    const ItemStack shield = itemStack(Items::SHIELD, 1);
+    defender->setItemSlot(EquipmentSlot::OffHand, shield);
+    defender->startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+    world.addEntity(defender);
+    for (int i = 0; i < 5; ++i)
+      world.tick();
+    assert(defender->isBlocking());
+
+    auto attacker = std::make_shared<LivingEntity>("minecraft:villager");
+    attacker->setPos({0.5, 64.0, 2.5}); // in front of head (+Z)
+    attacker->onGround = true;
+    attacker->deltaMovement = {};
+    world.addEntity(attacker);
+    defender->deltaMovement = {};
+    const bool hurt = defender->hurtServer(
+        world,
+        DamageSource::fromKind(DamageKind::MobAttack, attacker.get(),
+                               attacker.get()),
+        6.0f);
+    assert(!hurt);
+    assert(defender->health() == defender->maxHealth());
+    assert(std::abs(attacker->deltaMovement.z) < 1e-6);
+  }
+
+  // 6. A-P1-16/17: Infinite Regen/Wither use tickCount; undead InstantHealth/InstantDamage inversion.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto regenMob = std::make_shared<LivingEntity>("minecraft:villager");
+    regenMob->setPos({0.5, 64.0, 0.5});
+    regenMob->setHealth(10.0f);
+    world.addEntity(regenMob);
+    assert(regenMob->addEffect(MobEffectInstance{
+        MobEffectId::Regeneration, MobEffectInstance::kInfiniteDuration, 0}));
+    for (int i = 0; i < 50; ++i)
+      world.tick();
+    assert(std::abs(regenMob->health() - 11.0f) < 1e-4f);
+    assert(regenMob->hasEffect(MobEffectId::Regeneration));
+
+    auto witherMob = std::make_shared<LivingEntity>("minecraft:villager");
+    witherMob->setPos({1.5, 64.0, 0.5});
+    witherMob->setHealth(20.0f);
+    world.addEntity(witherMob);
+    assert(witherMob->addEffect(MobEffectInstance{
+        MobEffectId::Wither, MobEffectInstance::kInfiniteDuration, 0}));
+    for (int i = 0; i < 40; ++i)
+      world.tick();
+    assert(witherMob->health() < 20.0f);
+    assert(witherMob->hasEffect(MobEffectId::Wither));
+
+    auto zombie = createMob(world, "minecraft:zombie");
+    assert(zombie != nullptr && zombie->isInvertedHealAndHarm());
+    zombie->setPos({-0.5, 64.0, 0.5});
+    zombie->setNoAi(true);
+    zombie->setHealth(10.0f);
+    world.addEntity(zombie);
+    assert(zombie->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 0}));
+    assert(std::abs(zombie->health() - 4.0f) < 1e-4f);
+    assert(zombie->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0}));
+    assert(std::abs(zombie->health() - 8.0f) < 1e-4f);
+
+    // Pre-world InstantDamage (lastWorld_ == nullptr) is enqueued and applied on first tick.
+    auto preMob = createMob(world, "minecraft:villager");
+    assert(preMob != nullptr);
+    preMob->setPos({-1.5, 64.0, 0.5});
+    preMob->setNoAi(true);
+    preMob->setHealth(10.0f);
+    assert(preMob->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0}));
+    assert(preMob->health() == 10.0f);
+    world.addEntity(preMob);
+    world.tick();
+    assert(std::abs(preMob->health() - 4.0f) < 1e-4f);
+    assert(!preMob->hasEffect(MobEffectId::InstantDamage));
+  }
+
+  // 7. A-P1-9/10/27: Lava 4-dmg + ignite thaw + frost speed modifier + underwater air refill.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    world.setBlock(Pos{0, 64, 0}, Blocks::LAVA.defaultState(), 18);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->setHealth(20.0f);
+    mob->setTicksFrozen(100);
+    world.addEntity(mob);
+    world.tick();
+    assert(mob->ticksFrozen() == 0);
+    assert(mob->remainingFireTicks > 0);
+    assert(std::abs(mob->health() - 16.0f) < 1e-4f);
+
+    // Direct igniteForTicks clears freeze.
+    mob->setTicksFrozen(90);
+    mob->igniteForTicks(40);
+    assert(mob->ticksFrozen() == 0);
+
+    // Frost modifier slows movement speed when supported and frozen.
+    auto frosted = std::make_shared<LivingEntity>("minecraft:villager");
+    frosted->setPos({2.5, 64.0, 0.5});
+    frosted->onGround = true;
+    world.addEntity(frosted);
+    const double baseSpeed = frosted->attributeValue(AttributeId::MovementSpeed);
+    frosted->setTicksFrozen(100);
+    world.tick();
+    assert(frosted->attributeValue(AttributeId::MovementSpeed) < baseSpeed);
+
+    // Underwater air refills with Water Breathing.
+    for (int y = 64; y <= 66; ++y)
+      world.setBlock(Pos{-2, y, 0}, Blocks::WATER.defaultState(), 18);
+    auto diver = std::make_shared<LivingEntity>("minecraft:villager");
+    diver->setPos({-1.5, 64.0, 0.5});
+    diver->setAirSupply(100);
+    diver->addEffect(MobEffectInstance{MobEffectId::WaterBreathing, 200, 0});
+    world.addEntity(diver);
+    world.tick();
+    assert(diver->airSupply() == 104);
+  }
+
+  // 8. B-P1-32/34, A-P1-7/31: NoAI travel gate, leash drop on mount, underwater dismount, occupied minecart.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    auto floatingMob = createMob(world, "minecraft:zombie");
+    assert(floatingMob != nullptr);
+    floatingMob->setPos({0.5, 70.0, 0.5});
+    floatingMob->setNoAi(true);
+    world.addEntity(floatingMob);
+    for (int i = 0; i < 10; ++i)
+      world.tick();
+    assert(std::abs(floatingMob->position.y - 70.0) < 1e-6);
+
+    // Mob startRiding drops leash.
+    auto cow = createMob(world, "minecraft:cow");
+    auto holder =
+        std::make_shared<ServerPlayer>(world, Vec3{1.5, 64.0, 0.5}, "Leasher");
+    auto cart = std::make_shared<Minecart>(world, Vec3{2.5, 64.0, 0.5});
+    cow->setPos({1.5, 64.0, 0.5});
+    world.addEntity(holder);
+    world.addEntity(cow);
+    world.addEntity(cart);
+    cow->setLeashedTo(*holder);
+    assert(cow->hasLeash());
+    assert(cow->startRiding(*cart, true));
+    assert(!cow->hasLeash() && !cow->isLeashed());
+
+    // Occupied plain minecart snapshots cleanly through general entity codec.
+    const auto snap = world.snapshotChunkItemEntities(0, 0);
+    assert(!snap.hasUnsupported);
+
+    // Underwater dismount when vehicle has DismountsUnderwater tag.
+    for (int y = 64; y <= 67; ++y)
+      world.setBlock(Pos{-2, y, 0}, Blocks::WATER.defaultState(), 18);
+    auto horse = createMob(world, "minecraft:horse");
+    auto rider = createMob(world, "minecraft:villager");
+    assert(horse != nullptr && rider != nullptr);
+    assert(horse->dismountsUnderwater());
+    horse->setNoAi(true);
+    rider->setNoAi(true);
+    horse->setPos({-1.5, 64.0, 0.5});
+    rider->setPos({-1.5, 64.0, 0.5});
+    world.addEntity(horse);
+    world.addEntity(rider);
+    assert(rider->startRiding(*horse, true));
+    world.tick();
+    assert(!rider->isPassenger());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -576,5 +878,6 @@ int main() {
   testContinuousUseBlockingAndAutoSpinAttack();
   testFallDamageIncludesLandingTickDisplacement();
   testBatch1CoreP0Regressions();
+  testTopic2EntityCombatEffectsAndRidingP1Fixes();
   return 0;
 }

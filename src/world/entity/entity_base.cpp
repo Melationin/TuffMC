@@ -291,8 +291,11 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
       const Pos onPos = getOnPosLegacy(world);
       const BlockState onState = world.getBlock(onPos);
       onState.block().fallOn(world, onPos, onState, *this, fallDistance);
+      const BlockState hitState = mainSupportingBlockPos.has_value()
+                                      ? world.getBlock(*mainSupportingBlockPos)
+                                      : onState;
       world.gameEvent(GameEventId::HitGround, position,
-                      GameEventContext::of(this, onState));
+                      GameEventContext::of(this, hitState));
     }
     resetFallDistance();
   }
@@ -323,12 +326,15 @@ void Entity::setPos(double x, double y, double z) {
   }
 }
 void Entity::kill(World &) { discard(); }
+void Entity::onBelowWorld(World &) { discard(); }
 void Entity::checkBelowWorld(World &world) {
   if (position.y < world.minY() - 64.0)
-    discard();
+    onBelowWorld(world);
 }
 void Entity::push(const Vec3 &value) { push(value.x, value.y, value.z); }
 void Entity::push(Entity &entity) {
+  if (isPassengerOfSameVehicle(entity))
+    return;
   if (!entity.noPhysics && !noPhysics) {
     double xa = entity.position.x - position.x;
     double za = entity.position.z - position.z;
@@ -342,9 +348,9 @@ void Entity::push(Entity &entity) {
         pow = 1;
       xa *= pow * 0.05f;
       za *= pow * 0.05f;
-      if (isPushable())
+      if (!isVehicle() && isPushable())
         push(-xa, 0, -za);
-      if (entity.isPushable())
+      if (!entity.isVehicle() && entity.isPushable())
         entity.push(xa, 0, za);
     }
   }
@@ -352,6 +358,7 @@ void Entity::push(Entity &entity) {
 void Entity::igniteForTicks(int ticks) {
   if (remainingFireTicks < ticks)
     remainingFireTicks = ticks;
+  clearFreeze();
 }
 void Entity::igniteForSeconds(float seconds) {
   igniteForTicks(static_cast<int>(std::floor(seconds * 20.0f)));
@@ -722,7 +729,18 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
       (xCollision || zCollision)) {
     const Aabb groundedBox =
         onGroundAfterCollision ? box.move(0.0, movementStep.y, 0.0) : box;
-    if (!world.isStepUpFullyBlocked(groundedBox, maxStep, movementStep)) {
+    // Only use the fast full-wall rejection shortcut when every collided
+    // horizontal axis still has a nonzero resolved component and there are no
+    // entity/piston colliders; otherwise fall back to the exact Java 26.1
+    // candidate step-up search (Entity.java:1099-1119) so entities flush
+    // against a slab step up cleanly.
+    const bool canUseStepUpShortcut =
+        entityColliders.empty() && !world.hasMovingPistons() &&
+        (!xCollision || movementStep.x != 0.0) &&
+        (!zCollision || movementStep.z != 0.0) &&
+        (movementStep.x != 0.0 || movementStep.z != 0.0);
+    if (!canUseStepUpShortcut ||
+        !world.isStepUpFullyBlocked(groundedBox, maxStep, movementStep)) {
       auto &colliders = movementColliders_;
       Aabb stepUpBox =
           groundedBox.expandTowards({movement.x, maxStep, movement.z});
@@ -1007,7 +1025,7 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
 
   const double entityY = entity.boundingBox().minY;
   const int eyeBlockX = static_cast<int>(std::floor(entity.position.x));
-  const double eyeY = entity.position.y + entity.eyeHeight() - 0.11111111;
+  const double eyeY = entity.position.y + entity.eyeHeight();
   const int eyeBlockZ = static_cast<int>(std::floor(entity.position.z));
 
   const auto processCell = [&](int x, int y, int z, BlockState::Id stateId) {
@@ -1143,6 +1161,13 @@ bool Entity::isInWater(World &world) const {
 bool Entity::isInLava(World &world) const {
   return fluidHeight(world, true) > 0.0;
 }
+bool Entity::isInRain(const World &world) const {
+  if (!world.isRaining())
+    return false;
+  const Pos pos = blockPosition();
+  return world.isRainingAt(pos) ||
+         world.isRainingAt(Pos{pos.x, floorToInt(boundingBox().maxY), pos.z});
+}
 void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
   if (!stack.empty())
     world.spawnItemAt(position, stack);
@@ -1194,6 +1219,16 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
   hasVehicle_ = true;
   syncSectionPushState();
   vehicle.addPassenger(*this);
+  // 26.1 Mob.startRiding (Mob.java:1280-1286): drop leash when a mob mounts.
+  if (auto *mob = dynamic_cast<Mob *>(this);
+      mob && (mob->isLeashed() || hasLeash())) {
+    if (World *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr()) {
+      dropLeash(*w);
+    } else {
+      leashData_.reset();
+      mob->setLeashed(false);
+    }
+  }
   return true;
 }
 void Entity::removeVehicle() {

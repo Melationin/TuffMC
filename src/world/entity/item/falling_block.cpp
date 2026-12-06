@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -25,7 +26,7 @@ BlockState solidifiedConcreteState(const BlockState &powder) {
   return BlockState(name);
 }
 
-bool touchesWaterForConcrete(const World &world, Pos pos,
+bool touchesWaterForConcrete(World &world, Pos pos,
                              const BlockState &replaced) {
   if (entity_internal::isWaterFluidState(fluidStateOf(replaced)))
     return true;
@@ -33,8 +34,10 @@ bool touchesWaterForConcrete(const World &world, Pos pos,
                       Direction::West, Direction::East}) {
     const Pos nPos = pos.relative(d);
     const BlockState nState = world.getBlock(nPos);
-    if (entity_internal::isWaterFluidState(fluidStateOf(nState)))
+    if (entity_internal::isWaterFluidState(fluidStateOf(nState)) &&
+        !faceSturdy(world, nPos, nState, opposite(d))) {
       return true;
+    }
   }
   return false;
 }
@@ -170,7 +173,8 @@ void FallingBlockEntity::tick(World &world) {
   }
   handlePortal(world);
   ++time;
-  deltaMovement.y -= 0.04;
+  if (!isNoGravity())
+    deltaMovement.y -= 0.04;
   move(world, deltaMovement);
   applyEffectsFromBlocks(world);
   if (isRemoved())

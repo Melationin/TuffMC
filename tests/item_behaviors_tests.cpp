@@ -628,8 +628,10 @@ void testShieldBlockingAndAxeDisable() {
   CHECK(player->ticksUsingItem() >= 5);
   CHECK(player->isBlocking());
 
-  // Frontal melee attack blocked, shield takes 1 + floor(6) = 7 damage, attacker knocked back
+  // Frontal melee attack blocked, shield takes 1 + floor(6) = 7 damage,
+  // defender knocked back per LivingEntity.blockedByItem (LivingEntity.java:1364-1366).
   cap.clear();
+  player->setDeltaMovement(0.0, 0.0, 0.0);
   zombie->setDeltaMovement(0.0, 0.0, 0.0);
   const bool frontalBlocked = !player->hurtServer(
       world, DamageSource::fromKind(DamageKind::MobAttack, zombie.get(), zombie.get()),
@@ -637,7 +639,7 @@ void testShieldBlockingAndAxeDisable() {
   CHECK(frontalBlocked);
   CHECK(player->health() == player->maxHealth());
   CHECK(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 7);
-  CHECK(zombie->deltaMovement.z > 0.1);
+  CHECK(player->deltaMovement.z < -0.1);
   CHECK(cap.findSound("minecraft:item.shield.block") != nullptr);
 
   // Frontal projectile attack blocked, shield takes 1 + floor(4) = 5 more damage
@@ -882,7 +884,7 @@ void testTridentRiptideLoyaltyAndChanneling() {
 
     auto player = makePlayer(world, {4.5, 64.0, 2.5}, false);
     player->yaw = 0.0f;
-    player->pitch = 0.0f;
+    player->pitch = 5.0f;
 
     auto cow = createMob(world, "minecraft:cow");
     CHECK(cow != nullptr);
@@ -899,7 +901,7 @@ void testTridentRiptideLoyaltyAndChanneling() {
     ItemUseParams up;
     up.eyePos = player->eyePosition();
     up.yaw = 0.0f;
-    up.pitch = 0.0f;
+    up.pitch = 5.0f;
     up.player = player.get();
     CHECK(useItemInAir(world, chTrident, up).outcome ==
           InteractionOutcome::Consume);

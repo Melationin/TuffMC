@@ -568,9 +568,11 @@ void testEndGatewayNbtAndCooldownAndTeleports() {
     endW.addEntity(pearl);
     const int pearlId = pearl->id;
 
-    worlds.tick(); // pearl applyEffectsFromBlocks enters gateway
+    // Matches ThrowableProjectile.java:61-62: applyEffectsFromBlocks runs before
+    // super.tick() (handlePortal), so the pearl enters the gateway and teleports
+    // to exact exit with yaw=0, pitch=0, zero vel on the very same tick.
+    worlds.tick();
     assert(gw->isCoolingDown());
-    worlds.tick(); // pearl handlePortal teleports pearl to exact exit with yaw=0, pitch=0, zero vel!
     assert(pearl->id == pearlId);
     assert(std::abs(pearl->position.x - 200.5) < 1e-6);
     assert(std::abs(pearl->position.z - 300.5) < 1e-6);

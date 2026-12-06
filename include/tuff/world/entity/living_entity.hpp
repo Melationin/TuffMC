@@ -243,7 +243,10 @@ public:
   virtual bool isSensitiveToWater() const { return false; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBreatheUnderwater() const { return false; }
-  virtual bool isInvertedHealAndHarm() const { return false; }
+  virtual bool isInvertedHealAndHarm() const {
+    return tagBundle().hasTag(typeName(),
+                              EntityTypeTag::InvertedHealingAndHarm);
+  }
   virtual float getSecondsToDisableBlocking() const { return 0.0f; }
   virtual float getWaterSlowDown() const { return 0.8f; }
   virtual double getFluidJumpThreshold() const {
@@ -252,6 +255,7 @@ public:
 
   void tick(World &world) override;
   void baseTick(World &world);
+  void onBelowWorld(World &world) override;
   virtual void aiStep(World &world);
   virtual void serverAiStep(World &world) { (void)world; }
   virtual void travel(World &world, Vec3 input);
@@ -267,6 +271,7 @@ public:
   virtual void knockback(World &world, double power, double xd, double zd);
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
+  void checkFallDamage(World &world, double ya, bool onGroundNow) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -382,6 +387,8 @@ protected:
 
   void tickEffects(World &world);
   void updateEffectFlags();
+  void removeFrost();
+  void tryAddFrost(World &world);
   /// 消费 `AttributeMap` 中变脏的属性 ID 并触发生物状态联动（如最大血量下降时钳位当前生命值）。
   void refreshDirtyAttributes();
   int calculateFallDamage(double distance, float damageMultiplier) const;

@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -1210,6 +1211,328 @@ void clipTraversal() {
   require(hits > 2000 && hits < 18000,
           "clip fixture produces a mix of hits and misses");
 }
+
+void noGravityPhysicsEntities() {
+  World world;
+  world.loadChunk(0, 0);
+  auto item = std::make_shared<ItemEntity>(
+      world, Vec3{2.5, 70.0, 2.5}, itemStack("minecraft:stone", 1), Vec3{0, 0, 0});
+  item->setNoGravity(true);
+  auto tnt = std::make_shared<PrimedTnt>(world, Vec3{4.5, 70.0, 2.5}, Vec3{0, 0, 0});
+  tnt->setNoGravity(true);
+  tnt->fuse = 40;
+  auto falling = std::make_shared<FallingBlockEntity>(
+      world, Vec3{6.5, 70.0, 2.5}, defaultState("sand"));
+  falling->setNoGravity(true);
+  falling->setDeltaMovement(0, 0, 0);
+  auto orb = std::make_shared<ExperienceOrb>(world, Vec3{8.5, 70.0, 2.5}, 5);
+  orb->setNoGravity(true);
+  orb->setDeltaMovement(0, 0, 0);
+
+  world.addEntity(item);
+  world.addEntity(tnt);
+  world.addEntity(falling);
+  world.addEntity(orb);
+  run(world, 5);
+
+  require(close(item->position.y, 70.0) && close(item->deltaMovement.y, 0.0),
+          "NoGravity ItemEntity does not accelerate downward");
+  require(close(tnt->position.y, 70.0) && close(tnt->deltaMovement.y, 0.0),
+          "NoGravity PrimedTnt does not accelerate downward");
+  require(close(falling->position.y, 70.0) && close(falling->deltaMovement.y, 0.0),
+          "NoGravity FallingBlockEntity does not accelerate downward");
+  require(close(orb->position.y, 70.0) && close(orb->deltaMovement.y, 0.0),
+          "NoGravity ExperienceOrb does not accelerate downward");
+
+  // Disabling NoGravity restores normal downward acceleration.
+  item->setNoGravity(false);
+  tnt->setNoGravity(false);
+  falling->setNoGravity(false);
+  orb->setNoGravity(false);
+  world.tick();
+  require(item->position.y < 70.0 && tnt->position.y < 70.0 &&
+              falling->position.y < 70.0 && orb->position.y < 70.0,
+          "clearing NoGravity resumes normal gravity");
+}
+
+void itemMergeOwnerBoundaryAndResistance() {
+  // 1) Owner boundary on item merging (ItemEntity.java:224-233).
+  auto world = floorWorld();
+  const EntityUuid ownerA{1, 2, 3, 4};
+  const EntityUuid ownerB{5, 6, 7, 8};
+  auto pubItem = std::make_shared<ItemEntity>(
+      world, Vec3{0.5, 64.0, 0.5}, itemStack("minecraft:stone", 2), Vec3{0, 0, 0});
+  auto ownedA1 = std::make_shared<ItemEntity>(
+      world, Vec3{0.6, 64.0, 0.5}, itemStack("minecraft:stone", 2), Vec3{0, 0, 0});
+  ownedA1->setTarget(ownerA);
+  auto ownedB = std::make_shared<ItemEntity>(
+      world, Vec3{0.7, 64.0, 0.5}, itemStack("minecraft:stone", 2), Vec3{0, 0, 0});
+  ownedB->setTarget(ownerB);
+  pubItem->pickupDelay = ownedA1->pickupDelay = ownedB->pickupDelay = 0;
+  world.addEntity(pubItem);
+  world.addEntity(ownedA1);
+  world.addEntity(ownedB);
+  run(world, 40);
+  require(!pubItem->isRemoved() && !ownedA1->isRemoved() && !ownedB->isRemoved(),
+          "items with distinct owners (or public vs owned) do not merge");
+
+  auto ownedA2 = std::make_shared<ItemEntity>(
+      world, Vec3{0.62, 64.0, 0.5}, itemStack("minecraft:stone", 3), Vec3{0, 0, 0});
+  ownedA2->setTarget(ownerA);
+  ownedA2->pickupDelay = 0;
+  world.addEntity(ownedA2);
+  run(world, 40);
+  const int totalA = (ownedA1->isRemoved() ? 0 : ownedA1->item.count) +
+                     (ownedA2->isRemoved() ? 0 : ownedA2->item.count);
+  require((ownedA1->isRemoved() != ownedA2->isRemoved()) && totalA == 5,
+          "items with identical owner merge cleanly");
+
+  // 2) Damage resistance & invulnerability & mobGriefing (ItemEntity.java:279-297).
+  auto dmgWorld = floorWorld();
+  auto star = std::make_shared<ItemEntity>(
+      dmgWorld, Vec3{1.0, 64.0, 0.5}, itemStack("minecraft:nether_star", 1),
+      Vec3{0, 0, 0});
+  dmgWorld.addEntity(star);
+  auto tnt = std::make_shared<PrimedTnt>(dmgWorld, Vec3{0.5, 64.0, 0.5}, Vec3{0, 0, 0});
+  tnt->fuse = 1;
+  dmgWorld.addEntity(tnt);
+  dmgWorld.tick();
+  require(!star->isRemoved() && star->health == 5,
+          "Nether Star ItemEntity is immune to TNT explosions");
+
+  auto invulnItem = std::make_shared<ItemEntity>(
+      dmgWorld, Vec3{2.0, 64.0, 0.5}, itemStack("minecraft:stone", 1), Vec3{0, 0, 0});
+  invulnItem->setInvulnerable(true);
+  require(!invulnItem->hurt(dmgWorld, DamageKind::Explosion, 10.0f) &&
+              !invulnItem->isRemoved(),
+          "invulnerable ItemEntity resists normal damage");
+  require(invulnItem->hurt(dmgWorld, DamageKind::GenericKill, 10.0f) &&
+              invulnItem->isRemoved(),
+          "GenericKill bypasses ItemEntity invulnerability");
+
+  auto fireResItem = std::make_shared<ItemEntity>(
+      dmgWorld, Vec3{2.0, 64.0, 0.5}, itemStack("minecraft:netherite_ingot", 1),
+      Vec3{0, 0, 0});
+  require(!fireResItem->hurt(dmgWorld, DamageKind::Fire, 5.0f) &&
+              !fireResItem->hurt(dmgWorld, DamageKind::Lava, 5.0f) &&
+              !fireResItem->isRemoved(),
+          "fire-resistant item resists fire and lava");
+  require(fireResItem->hurt(dmgWorld, DamageKind::Explosion, 5.0f) &&
+              fireResItem->isRemoved(),
+          "fire-resistant item is still damaged by explosions");
+
+  auto mobVictim = std::make_shared<ItemEntity>(
+      dmgWorld, Vec3{2.0, 64.0, 0.5}, itemStack("minecraft:stone", 1), Vec3{0, 0, 0});
+  auto zombie = createMob(dmgWorld, "minecraft:zombie");
+  require(zombie != nullptr, "zombie created for mobGriefing test");
+  const DamageSource mobExplosion =
+      DamageSource::fromKind(DamageKind::Explosion, zombie.get(), zombie.get());
+  dmgWorld.rules.mobGriefing = false;
+  require(!mobVictim->hurtServer(dmgWorld, mobExplosion, 10.0f) &&
+              !mobVictim->isRemoved(),
+          "mob-caused item damage respects mobGriefing=false");
+  dmgWorld.rules.mobGriefing = true;
+  require(mobVictim->hurtServer(dmgWorld, mobExplosion, 10.0f) &&
+              mobVictim->isRemoved(),
+          "mob-caused item damage applies when mobGriefing=true");
+}
+
+void primedTntFluidInteractionAndOwnerRoundTrip() {
+  // 1) Flowing water pushes PrimedTnt while fuse > 0 (PrimedTnt.java:108-119).
+  auto world = floorWorld();
+  for (int x = -1; x <= 4; ++x) {
+    world.rawSetBlock({x, 63, 0}, defaultState("smooth_stone"));
+    world.rawSetBlock({x, 64, -1}, defaultState("smooth_stone"));
+    world.rawSetBlock({x, 64, 1}, defaultState("smooth_stone"));
+  }
+  world.rawSetBlock({-1, 64, 0}, defaultState("smooth_stone"));
+  world.rawSetBlock({0, 64, 0}, defaultState("water").with("level", "0"));
+  world.rawSetBlock({1, 64, 0}, defaultState("water").with("level", "1"));
+  world.rawSetBlock({2, 64, 0}, defaultState("water").with("level", "2"));
+  world.rawSetBlock({3, 64, 0}, defaultState("water").with("level", "3"));
+
+  auto tnt = std::make_shared<PrimedTnt>(world, Vec3{1.5, 64.0, 0.5}, Vec3{0, 0, 0});
+  tnt->fuse = 20;
+  world.addEntity(tnt);
+  run(world, 10);
+  require(!tnt->isRemoved() && tnt->position.x > 1.55,
+          "PrimedTnt updates fluid interaction and is pushed by flowing water");
+
+  // 2) PrimedTnt owner UUID persistence via general NBT codec & chunk codec.
+  World nbtWorld;
+  nbtWorld.loadChunk(0, 0);
+  auto ownerMob = createMob(nbtWorld, "minecraft:zombie");
+  ownerMob->setPos(2.5, 64.0, 2.5);
+  ownerMob->uuid = {11, 22, 33, 44};
+  nbtWorld.addEntity(ownerMob);
+
+  auto ownedTnt = std::make_shared<PrimedTnt>(
+      nbtWorld, Vec3{3.5, 64.0, 3.5}, Vec3{0, 0, 0});
+  ownedTnt->uuid = {55, 66, 77, 88};
+  ownedTnt->fuse = 35;
+  ownedTnt->setOwner(ownerMob.get());
+  std::string err;
+  nbt::Tag tag = entity_codec::encodeEntityNbt(*ownedTnt, err);
+  require(!tag.isEnd() && err.empty(), "PrimedTnt encodes with owner");
+  require(tag.get("owner") != nullptr && tag.get("owner")->isIntArray() &&
+              tag.get("owner")->asInts().size() == 4,
+          "PrimedTnt NBT writes owner IntArray[4]");
+  const auto decoded = entity_codec::decodeEntityNbt(nbtWorld, tag);
+  require(decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity,
+          "PrimedTnt decodes with owner");
+  auto *restoredTnt = dynamic_cast<PrimedTnt *>(decoded.entity.get());
+  require(restoredTnt != nullptr && restoredTnt->fuse == 35 &&
+              restoredTnt->ownerUuid() == std::optional<EntityUuid>{ownerMob->uuid} &&
+              restoredTnt->getOwner(nbtWorld) == ownerMob.get(),
+          "PrimedTnt restores owner UUID and resolves owner entity");
+
+  // 3) Chunk codec routes occupied minecraft:minecart via GeneralEntityData.
+  auto cart = std::make_shared<Minecart>(nbtWorld, Vec3{4.5, 64.0, 4.5});
+  cart->uuid = {91, 92, 93, 94};
+  auto rider = createMob(nbtWorld, "minecraft:zombie");
+  rider->setPos(4.5, 64.0, 4.5);
+  rider->uuid = {95, 96, 97, 98};
+  require(rider->startRiding(*cart, true, false), "zombie rides minecart");
+  nbt::RootTag chunkRoot = entity_codec::emptyEntityRoot(0, 0);
+  nbt::Tag cartTag = entity_codec::encodeEntityNbt(*cart, err);
+  require(!cartTag.isEnd() && err.empty(), "occupied minecart encodes");
+  chunkRoot.value.asCompound()["Entities"].asList().push_back(cartTag);
+  const auto chunkDecoded =
+      entity_codec::decodeEntityChunk(entity_codec::encodeEntityChunk(chunkRoot));
+  require(chunkDecoded.status == entity_codec::DecodeStatus::Ok &&
+              chunkDecoded.records.size() == 1 &&
+              std::holds_alternative<entity_codec::GeneralEntityData>(
+                  chunkDecoded.records[0].payload),
+          "occupied minecart decodes as GeneralEntityData in entity chunk");
+}
+
+void fallingConcretePowderSturdyFace() {
+  // ConcretePowderBlock.java:54-74: adjacent waterlogged block with a sturdy
+  // face toward the powder must NOT harden it; an open face DOES harden it.
+  auto world = floorWorld();
+  // Waterlogged bottom slab above (0,64,0): its DOWN face is sturdy.
+  world.rawSetBlock({0, 65, 0}, defaultState("oak_slab")
+                                    .with("type", "bottom")
+                                    .with("waterlogged", "true"));
+  auto powderBlocked = std::make_shared<FallingBlockEntity>(
+      world, Vec3{0.5, 64.05, 0.5}, defaultState("white_concrete_powder"));
+  powderBlocked->setDeltaMovement(0, -0.1, 0);
+  world.addEntity(powderBlocked);
+  run(world, 3);
+  require(world.getBlock({0, 64, 0}).is(Blocks::WHITE_CONCRETE_POWDER),
+          "concrete powder does not harden through a sturdy waterlogged face");
+
+  // Waterlogged top slab above (2,64,0): its DOWN face is open (not sturdy).
+  world.rawSetBlock({2, 65, 0}, defaultState("oak_slab")
+                                    .with("type", "top")
+                                    .with("waterlogged", "true"));
+  auto powderExposed = std::make_shared<FallingBlockEntity>(
+      world, Vec3{2.5, 64.05, 0.5}, defaultState("white_concrete_powder"));
+  powderExposed->setDeltaMovement(0, -0.1, 0);
+  world.addEntity(powderExposed);
+  run(world, 3);
+  require(world.getBlock({2, 64, 0}).is(Blocks::WHITE_CONCRETE),
+          "concrete powder hardens when touching an open waterlogged face");
+}
+
+void experienceOrbMendingOddDurability() {
+  auto world = floorWorld();
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "P");
+  world.addEntity(player);
+
+  // 1 durability missing + 1 XP orb -> repairs 1 durability AND grants 1 XP.
+  ItemStack sword = withItemDamage(
+      withItemEnchantment(itemStack("minecraft:diamond_sword", 1),
+                          "minecraft:mending", 1),
+      1);
+  player->setItemSlot(EquipmentSlot::MainHand, sword);
+  auto orb1 = std::make_shared<ExperienceOrb>(world, Vec3{0.5, 64.0, 0.5}, 1);
+  orb1->playerTouch(world, *player);
+  require(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 0,
+          "1 XP orb repairs 1 missing durability via Mending");
+  require(player->totalExperience == 1,
+          "Mending leaves 1 - 1*1/2 = 1 remaining XP for odd final point");
+
+  // 3 durability missing + 5 XP orb -> repairs 3 durability, leaves 5 - 3*5/10 = 4 XP.
+  player->takeXpDelay = 0;
+  player->totalExperience = 0;
+  ItemStack pick = withItemDamage(
+      withItemEnchantment(itemStack("minecraft:diamond_pickaxe", 1),
+                          "minecraft:mending", 1),
+      3);
+  player->setItemSlot(EquipmentSlot::MainHand, pick);
+  auto orb5 = std::make_shared<ExperienceOrb>(world, Vec3{0.5, 64.0, 0.5}, 5);
+  orb5->playerTouch(world, *player);
+  require(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 0,
+          "5 XP orb repairs 3 missing durability via Mending");
+  require(player->totalExperience == 4,
+          "Mending integer formula yields 4 remaining XP for 3 damage / 5 XP");
+}
+
+void mobCanPickUpLootEquip() {
+  auto world = floorWorld();
+  auto zombie = createMob(world, "minecraft:zombie");
+  require(zombie != nullptr, "createMob(zombie) succeeds");
+  zombie->setPos(0.5, 64.0, 0.5);
+  zombie->setCanPickUpLoot(true);
+  world.addEntity(zombie);
+
+  auto swordDrop = std::make_shared<ItemEntity>(
+      world, Vec3{0.8, 64.0, 0.5}, itemStack("minecraft:iron_sword", 1),
+      Vec3{0, 0, 0});
+  swordDrop->pickupDelay = 0;
+  world.addEntity(swordDrop);
+
+  // Respect mobGriefing=false.
+  world.rules.mobGriefing = false;
+  world.tick();
+  require(zombie->getItemBySlot(EquipmentSlot::MainHand).empty() &&
+              !swordDrop->isRemoved(),
+          "Mob does not pick up loot when mobGriefing is false");
+
+  // With mobGriefing=true, equips sword and sets guaranteed drop + persistence.
+  world.rules.mobGriefing = true;
+  world.tick();
+  require(zombie->getItemBySlot(EquipmentSlot::MainHand).id() ==
+              "minecraft:iron_sword",
+          "CanPickUpLoot mob equips dropped sword into MainHand");
+  require(swordDrop->isRemoved(), "picked up sword ItemEntity is discarded");
+  require(zombie->dropChance(EquipmentSlot::MainHand) == 2.0f &&
+              zombie->isPersistenceRequired(),
+          "picked up item sets guaranteed drop chance and persistenceRequired");
+
+  // A stronger sword replaces the equipped iron sword.
+  auto diamondDrop = std::make_shared<ItemEntity>(
+      world, Vec3{0.8, 64.0, 0.5}, itemStack("minecraft:diamond_sword", 1),
+      Vec3{0, 0, 0});
+  diamondDrop->pickupDelay = 0;
+  world.addEntity(diamondDrop);
+  world.tick();
+  require(zombie->getItemBySlot(EquipmentSlot::MainHand).id() ==
+              "minecraft:diamond_sword" &&
+              diamondDrop->isRemoved(),
+          "CanPickUpLoot mob upgrades to higher-damage sword");
+}
+
+void generalEntityCodecMotionNormalization() {
+  World world;
+  world.loadChunk(0, 0);
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("id", nbt::Tag::makeString("minecraft:zombie"));
+  tag.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(4.5),
+                                        nbt::Tag::makeDouble(64.0),
+                                        nbt::Tag::makeDouble(4.5)}));
+  tag.put("Motion", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(15.0),
+                                           nbt::Tag::makeDouble(-11.0),
+                                           nbt::Tag::makeDouble(2.5)}));
+  const auto decoded = entity_codec::decodeEntityNbt(world, tag);
+  require(decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity,
+          "general entity NBT decodes with oversized Motion");
+  require(close(decoded.entity->deltaMovement.x, 0.0) &&
+              close(decoded.entity->deltaMovement.y, 0.0) &&
+              close(decoded.entity->deltaMovement.z, 2.5),
+          "general entity NBT zeros Motion components with |v| > 10.0");
+}
 } // namespace
 
 int main() {
@@ -1255,6 +1578,13 @@ int main() {
     entityHeightBoundaries();
     storageEntityImport();
     clipTraversal();
+    noGravityPhysicsEntities();
+    itemMergeOwnerBoundaryAndResistance();
+    primedTntFluidInteractionAndOwnerRoundTrip();
+    fallingConcretePowderSturdyFace();
+    experienceOrbMendingOddDurability();
+    mobCanPickUpLootEquip();
+    generalEntityCodecMotionNormalization();
     std::cout << "entity tests passed\n";
     return 0;
   } catch (const std::exception &e) {

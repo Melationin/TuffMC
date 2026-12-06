@@ -38,6 +38,7 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void onDeflection(bool byAttack) override;
   virtual double getInertia() const { return 0.95; }
   virtual double getLiquidInertia() const { return 0.8; }
 

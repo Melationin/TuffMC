@@ -621,6 +621,11 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     if (entity->isPassenger())
       continue;
     if (const auto *tnt = dynamic_cast<const PrimedTnt *>(entity)) {
+      if (tnt->ownerUuid().has_value() || hasCustomGeneralBase(*tnt)) {
+        if (!encodeGeneral(*tnt, "tnt"))
+          return result;
+        continue;
+      }
       if (tnt->uuid == entity_codec::EntityUuid{} || tnt->usedPortal ||
           tnt->blockState.id() != defaultState("tnt").id() ||
           !std::isfinite(tnt->explosionPower) || tnt->explosionPower < 0.0f ||
@@ -644,7 +649,9 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       continue;
     }
     if (const auto *minecart = dynamic_cast<const Minecart *>(entity)) {
-      if (minecart->typeName() != "minecraft:minecart") {
+      if (minecart->typeName() != "minecraft:minecart" ||
+          minecart->customDisplayBlock.has_value() ||
+          minecart->displayOffset != 6 || hasCustomGeneralBase(*minecart)) {
         if (!encodeGeneral(*minecart, "minecart"))
           return result;
         continue;
@@ -652,13 +659,6 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       if (minecart->uuid == entity_codec::EntityUuid{}) {
         result.hasUnsupported = true;
         result.detail = "minecart has no persistable UUID";
-        return result;
-      }
-      if (minecart->customDisplayBlock.has_value() ||
-          minecart->displayOffset != 6 ||
-          hasCustomGeneralBase(*minecart)) {
-        result.hasUnsupported = true;
-        result.detail = "minecart has unsupported custom display or passengers";
         return result;
       }
       entity_codec::MinecartEntityData record;
@@ -1329,7 +1329,8 @@ bool World::isStepUpFullyBlocked(const Aabb &groundedBox, float maxStep,
     return true;
   };
 
-  if (std::abs(movementStep.x) > 1.0)
+  if ((movementStep.x == 0.0 && movementStep.z == 0.0) ||
+      std::abs(movementStep.x) > 1.0 || std::abs(movementStep.z) > 1.0)
     return false;
   const int zMin = floorToInt(groundedBox.minZ + EPS);
   const int zMax = floorToInt(groundedBox.maxZ - EPS);
@@ -1832,7 +1833,14 @@ std::optional<EntityHitResult> World::clipEntity(
       continue;
     if (filter && !filter(*candidate))
       continue;
-    const Aabb bb = candidate->boundingBox().inflate(0.3);
+    // Matches ProjectileUtil.computeMargin (ProjectileUtil.java:156-175).
+    const double margin =
+        source != nullptr
+            ? static_cast<double>(std::clamp(
+                  static_cast<float>(source->tickCount - 2) / 20.0f, 0.0f,
+                  0.3f))
+            : 0.3;
+    const Aabb bb = candidate->boundingBox().inflate(margin);
     if (bb.contains(from)) {
       return EntityHitResult{candidate, from};
     }

@@ -215,17 +215,16 @@ void testTrialChambersEffects() {
 
     // Check Weaving cobweb movement multiplier in tick (0.5 vs 0.25 horizontal speed).
     World cw;
+    cw.setSeed(42);
     prepareFlatFloor(cw);
     cw.rawSetBlock({0, 64, 0}, Blocks::COBWEB.defaultState());
     cw.rawSetBlock({6, 64, 0}, Blocks::COBWEB.defaultState());
     auto weaver = std::make_shared<Zombie>("minecraft:zombie");
     weaver->setPos({0.5, 64.0, 0.5});
-    weaver->setNoAi(true);
     weaver->addEffect(MobEffectInstance{MobEffectId::Weaving, 200, 0});
     cw.addEntity(weaver);
     auto plain = std::make_shared<Zombie>("minecraft:zombie");
     plain->setPos({6.5, 64.0, 0.5});
-    plain->setNoAi(true);
     cw.addEntity(plain);
     cw.tick(); // applyEffectsFromBlocks sets stuckSpeedMultiplier_ for next move
     const double weaverX0 = weaver->position.x;

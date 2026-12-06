@@ -37,7 +37,8 @@ public:
   }
   using Entity::push;
   void push(Entity &entity) override;
-  bool isRideable() const { return true; }
+  virtual bool isRideable() const { return true; }
+  virtual bool isFurnace() const { return false; }
   float getBlockSpeedFactor(World &world) const override;
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
@@ -58,7 +59,7 @@ public:
 
 protected:
   virtual double maxSpeed(World &world) const;
-  virtual Vec3 naturalSlowdown(World &world, Vec3 movement) const;
+  virtual Vec3 naturalSlowdown(World &world, Vec3 movement);
   virtual void activateMinecart(World &world, Pos pos, bool powered);
   virtual void makeStepAlongTrack(World &world, Pos pos, RailShape shape,
                                   double &movementLeft);
@@ -66,8 +67,17 @@ protected:
   std::string dropItemId() const override { return "minecraft:minecart"; }
 
 private:
+  void applyMinecartGravity(World &world);
   void tickOldBehavior(World &world);
   void tickNewBehavior(World &world);
+  void adjustToRails(World &world, Pos targetBlockPos,
+                     const BlockState &currentState);
+  void setNewBehaviorRotation(float yRot, float xRot);
+  double stepAlongTrackNew(World &world, Pos pos, RailShape shape,
+                           double movementLeft);
+  bool pushAndPickupEntitiesNew(World &world);
+  bool pickupEntitiesNew(World &world, const Aabb &hitbox);
+  bool pushEntitiesNew(World &world, const Aabb &hitbox);
   void moveAlongTrack(World &world);
   void comeOffTrack(World &world);
   void pushAndPickupEntities(World &world);
@@ -91,8 +101,11 @@ public:
                                      bool &unsupported,
                                      std::string &error) override;
 
+  bool isRideable() const override { return false; }
+  bool hasPendingLootTable() const;
+
 protected:
-  Vec3 naturalSlowdown(World &world, Vec3 movement) const override;
+  Vec3 naturalSlowdown(World &world, Vec3 movement) override;
   void onDestroyDrop(World &world) override;
   std::vector<ItemStack> items_;
 };
@@ -115,6 +128,7 @@ class MinecartHopper final : public AbstractMinecartContainer {
 public:
   MinecartHopper(World &world, Vec3 pos);
   void tick(World &world) override;
+  bool isRideable() const override { return false; }
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
@@ -147,7 +161,10 @@ class MinecartTNT final : public Minecart {
 public:
   MinecartTNT(World &world, Vec3 pos);
   void tick(World &world) override;
+  bool isRideable() const override { return false; }
   bool hurt(World &world, DamageKind kind, float amount) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float amount) override;
   bool causeFallDamage(World &world, double fallDistance,
                        float damageMultiplier, DamageKind kind) override;
   float getBlockExplosionResistance(const World &world, Pos pos,
@@ -163,6 +180,7 @@ public:
                                      std::string &error) override;
   void primeFuse();
   void primeFuse(World &world);
+  void primeFuse(World &world, const DamageSource *source);
   bool isPrimed() const noexcept { return fuse > -1; }
 
   int fuse = -1;
@@ -177,7 +195,10 @@ protected:
   std::string dropItemId() const override { return "minecraft:tnt_minecart"; }
 
 private:
-  void explode(World &world, double speedSqr);
+  void explode(World &world, double speedSqr,
+               const DamageSource *overrideSource = nullptr);
+  std::weak_ptr<Entity> ignitionCausingEntity_;
+  bool hasIgnitionSource_ = false;
 };
 
 /// 动力矿车（`minecraft:furnace_minecart`），消耗燃料（`fuel`）并沿 `pushForce` 方向持续推动列车。
@@ -186,6 +207,8 @@ public:
   static constexpr std::uint8_t kDataFuelId = 13;
 
   MinecartFurnace(World &world, Vec3 pos);
+  bool isRideable() const override { return false; }
+  bool isFurnace() const override { return true; }
   void tick(World &world) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
@@ -200,7 +223,7 @@ public:
 
 protected:
   double maxSpeed(World &world) const override;
-  Vec3 naturalSlowdown(World &world, Vec3 movement) const override;
+  Vec3 naturalSlowdown(World &world, Vec3 movement) override;
   BlockState defaultDisplayBlock() const override {
     return defaultState("furnace");
   }
@@ -228,6 +251,7 @@ public:
   std::int64_t lastExecution = -1;
 
   bool performCommand(World &world);
+  bool isRideable() const override { return false; }
   bool interact(World &, ServerPlayer &) override { return false; }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
@@ -275,6 +299,7 @@ public:
   std::string entityId() const;
 
   void tick(World &world) override;
+  bool isRideable() const override { return false; }
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   bool readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,

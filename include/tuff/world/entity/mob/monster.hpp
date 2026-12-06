@@ -28,6 +28,7 @@ public:
   explicit Zombie(std::string_view typeId);
 
   void aiStep(World &world) override;
+  bool isInvertedHealAndHarm() const override { return true; }
   virtual bool isSunSensitive() const;
   void setAge(int newAge) override;
   EntityDimensions getDimensions(Pose pose) const override;

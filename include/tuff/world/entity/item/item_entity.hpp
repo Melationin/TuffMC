@@ -21,6 +21,8 @@ public:
   void tick(World &world) override;
   bool fireImmune() const override;
   bool hurt(World &world, DamageKind kind, float damage) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
   void playerTouch(World &world, ServerPlayer &player) override;
   void setThrower(const Entity *e) {
     thrower = e ? std::optional<EntityUuid>{e->uuid} : std::nullopt;

@@ -5,7 +5,9 @@
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <cassert>
@@ -1616,6 +1618,8 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
   buildStoneFloor(world, 1, 0);
   world.setDifficulty(Difficulty::Normal);
   world.rules.spawnMobs = false;
+  // Disable entity cramming: NoAI mobs skip travel() in 26.1 and remain stacked.
+  world.rules.maxEntityCramming = 0;
 
   // Spawn 80 Creepers + 2 Cats + 1 Ocelot interleaved in section (0, 4, 0)
   // to exercise >64 overflow BitPlanes, per-type insertion order, move across
@@ -1775,6 +1779,436 @@ void testPerTypeSectionIndexAndAvoidEntityGoal() {
   assert(std::sqrt(creeper->distanceToSqr(*cat)) > startDist + 1.0);
 }
 
+void testVehicleNoGravityParity() {
+  World world;
+  world.loadChunk(0, 0);
+
+  auto cartOld = std::make_shared<Minecart>(world, Vec3{4.5, 70.0, 4.5});
+  cartOld->setNoGravity(true);
+  world.addEntity(cartOld);
+
+  auto boat = std::make_shared<Boat>(world, Vec3{8.5, 70.0, 4.5});
+  boat->setNoGravity(true);
+  world.addEntity(boat);
+
+  for (int t = 0; t < 5; ++t)
+    world.tick();
+  assert(std::abs(cartOld->deltaMovement.y) < 1e-12);
+  assert(std::abs(cartOld->position.y - 70.0) < 1e-12);
+  assert(std::abs(boat->deltaMovement.y) < 1e-12);
+  assert(std::abs(boat->position.y - 70.0) < 1e-12);
+
+  world.minecartImprovements = true;
+  auto cartNew = std::make_shared<Minecart>(world, Vec3{12.5, 70.0, 4.5});
+  cartNew->setNoGravity(true);
+  world.addEntity(cartNew);
+  for (int t = 0; t < 5; ++t)
+    world.tick();
+  assert(std::abs(cartNew->deltaMovement.y) < 1e-12);
+  assert(std::abs(cartNew->position.y - 70.0) < 1e-12);
+}
+
+void testMinecartOccupiedAndContainerSlowdownParity() {
+  // 1. Occupied minecart 0.75 step + 0.997 drag matching golden_entities_26_1.json
+  //    riding_mount_dismount (t=1: x=0.65, vx=0.1994; t=5: x=1.24551348, vx=0.19701795).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    buildStoneFloor(world, 1, 0);
+    const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+    for (int x = 0; x <= 18; ++x)
+      world.setBlock({x, 64, 0}, ewRail, 0);
+
+    auto cart = std::make_shared<Minecart>(world, Vec3{0.5, 64.0625, 0.5});
+    cart->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cart);
+
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(0.5, 64.0, 2.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+    assert(villager->startRiding(*cart, true));
+
+    world.tick();
+    assert(std::abs(cart->position.x - 0.65) < 1e-9);
+    assert(std::abs(cart->position.y - 64.0625) < 1e-9);
+    assert(std::abs(cart->deltaMovement.x - 0.1994) < 1e-9);
+
+    for (int t = 2; t <= 5; ++t)
+      world.tick();
+    assert(std::abs(cart->position.x - 1.24551347976215) < 1e-7);
+    assert(std::abs(cart->deltaMovement.x - 0.19701794608095144) < 1e-7);
+  }
+
+  // 2. Chest minecart comparator-based slowdown (0.98F + (15 - signal) * 0.001F),
+  //    plus pending LootTable guard (0.98F regardless of empty slots).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+    for (int x = 1; x <= 10; ++x) {
+      world.setBlock({x, 64, 4}, ewRail, 0);
+      world.setBlock({x, 64, 8}, ewRail, 0);
+      world.setBlock({x, 64, 12}, ewRail, 0);
+    }
+
+    auto emptyChest =
+        std::make_shared<MinecartChest>(world, Vec3{2.5, 64.0625, 4.5});
+    emptyChest->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(emptyChest);
+
+    auto fullChest =
+        std::make_shared<MinecartChest>(world, Vec3{2.5, 64.0625, 8.5});
+    for (int slot = 0; slot < fullChest->containerSize(); ++slot)
+      fullChest->setContainerItem(slot, itemStack("minecraft:stone", 64));
+    fullChest->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(fullChest);
+
+    auto lootChest =
+        std::make_shared<MinecartChest>(world, Vec3{2.5, 64.0625, 12.5});
+    lootChest->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    lootChest->extraNbt->put(
+        "LootTable", nbt::Tag::makeString("minecraft:chests/abandoned_mineshaft"));
+    lootChest->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(lootChest);
+
+    world.tick();
+    assert(std::abs(emptyChest->deltaMovement.x -
+                    0.2 * static_cast<double>(0.995f)) < 1e-7);
+    assert(std::abs(fullChest->deltaMovement.x -
+                    0.2 * static_cast<double>(0.98f)) < 1e-7);
+    assert(std::abs(lootChest->deltaMovement.x -
+                    0.2 * static_cast<double>(0.98f)) < 1e-7);
+  }
+}
+
+void testMinecartExperimentalMovementParity() {
+  World world;
+  world.minecartImprovements = true;
+  buildStoneFloor(world, 0, 0);
+  const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+  const BlockState nsRail = defaultState("rail").with("shape", "north_south");
+
+  for (int x = 1; x <= 12; ++x) {
+    world.setBlock({x, 64, 2}, ewRail, 0);
+    world.setBlock({x, 64, 5}, ewRail, 0);
+    world.setBlock({x, 64, 8}, ewRail, 0);
+  }
+
+  // Max speed cap: default 8 blocks/sec -> 0.4 blocks/tick (not 1.0).
+  auto fastCart = std::make_shared<Minecart>(world, Vec3{2.5, 64.1, 2.5});
+  fastCart->setDeltaMovement(0.8, 0.0, 0.0);
+  world.addEntity(fastCart);
+
+  // Empty experimental slowdown: 0.975.
+  auto emptyCart = std::make_shared<Minecart>(world, Vec3{2.5, 64.1, 5.5});
+  emptyCart->setDeltaMovement(0.2, 0.0, 0.0);
+  world.addEntity(emptyCart);
+
+  // Occupied experimental slowdown: 0.997.
+  auto occupiedCart = std::make_shared<Minecart>(world, Vec3{2.5, 64.1, 8.5});
+  occupiedCart->setDeltaMovement(0.2, 0.0, 0.0);
+  world.addEntity(occupiedCart);
+  auto rider = createMob(world, "minecraft:villager");
+  assert(rider != nullptr);
+  rider->setPos(2.5, 64.0, 8.5);
+  rider->setNoAi(true);
+  world.addEntity(rider);
+  assert(rider->startRiding(*occupiedCart, true));
+
+  // Curved rail turn with multi-rail step carryover.
+  world.setBlock({2, 64, 12}, ewRail, 0);
+  world.setBlock({3, 64, 12}, defaultState("rail").with("shape", "south_west"),
+                 0);
+  world.setBlock({3, 64, 13}, nsRail, 0);
+  world.setBlock({3, 64, 14}, nsRail, 0);
+  auto turnCart = std::make_shared<Minecart>(world, Vec3{2.8, 64.1, 12.5});
+  turnCart->setDeltaMovement(0.35, 0.0, 0.0);
+  world.addEntity(turnCart);
+
+  // Slope launch from rest on ascending_west rail (backed by stone at {7,64,12}).
+  world.rawSetBlock({7, 64, 12}, defaultState("stone"));
+  world.rawSetBlock({8, 64, 12},
+                    defaultState("rail").with("shape", "ascending_west"));
+  world.rawSetBlock({9, 64, 12}, ewRail);
+  auto slopeCart = std::make_shared<Minecart>(world, Vec3{8.5, 64.6, 12.5});
+  world.addEntity(slopeCart);
+
+  world.tick();
+  assert(std::abs(fastCart->deltaMovement.x - 0.4) < 1e-6);
+  assert(std::abs(fastCart->position.x - 2.9) < 1e-4);
+  assert(std::abs(emptyCart->deltaMovement.x - 0.195) < 1e-6);
+  assert(std::abs(occupiedCart->deltaMovement.x - 0.1994) < 1e-6);
+  assert(turnCart->deltaMovement.z > 0.1);
+  assert(slopeCart->deltaMovement.x > 0.005);
+}
+
+void testMinecartActivatorEjectionAutoBoardingFurnaceAndTnt() {
+  // 1. Powered activator rail ejects villager from plain Minecart even when hurtTime > 0.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({4, 63, 4}, defaultState("redstone_block"), 3);
+    world.setBlock({4, 64, 4},
+                   defaultState("activator_rail")
+                       .with("shape", "east_west")
+                       .with("powered", "true"),
+                   3);
+    auto cart = std::make_shared<Minecart>(world, Vec3{4.5, 64.0625, 4.5});
+    cart->hurtTime = 5;
+    world.addEntity(cart);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(4.5, 64.0, 4.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+    assert(villager->startRiding(*cart, true));
+
+    world.tick();
+    assert(!cart->isVehicle());
+    assert(!villager->isPassenger());
+  }
+
+  // 2. Empty moving rideable Minecart auto-boards villager, excludes IronGolem and water mobs.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+    for (int x = 2; x <= 10; ++x) {
+      world.setBlock({x, 64, 4}, ewRail, 0);
+      world.setBlock({x, 64, 8}, ewRail, 0);
+      world.setBlock({x, 64, 12}, ewRail, 0);
+    }
+
+    auto cartV = std::make_shared<Minecart>(world, Vec3{3.5, 64.0625, 4.5});
+    cartV->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cartV);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(3.7, 64.0, 4.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+
+    auto cartG = std::make_shared<Minecart>(world, Vec3{3.5, 64.0625, 8.5});
+    cartG->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cartG);
+    auto golem = createMob(world, "minecraft:iron_golem");
+    assert(golem != nullptr);
+    golem->setPos(3.7, 64.0, 8.5);
+    golem->setNoAi(true);
+    world.addEntity(golem);
+
+    auto cartC = std::make_shared<Minecart>(world, Vec3{3.5, 64.0625, 12.5});
+    cartC->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cartC);
+    auto cod = createMob(world, "minecraft:cod");
+    assert(cod != nullptr);
+    cod->setPos(3.7, 64.0, 12.5);
+    cod->setNoAi(true);
+    world.addEntity(cod);
+
+    world.tick();
+    assert(villager->isPassenger());
+    assert(villager->getVehicle().get() == cartV.get());
+    assert(!golem->isPassenger());
+    assert(!cod->isPassenger());
+  }
+
+  // 3. Furnace minecart collision priority (* 0.95) and pushForce projection.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto furnace =
+        std::make_shared<MinecartFurnace>(world, Vec3{5.0, 64.0625, 4.5});
+    furnace->yaw = 0.0f;
+    furnace->setDeltaMovement(0.2, 0.0, 0.0);
+    auto normal = std::make_shared<Minecart>(world, Vec3{5.5, 64.0625, 4.5});
+    normal->yaw = 0.0f;
+    normal->setDeltaMovement(0.0, 0.0, 0.0);
+    world.addEntity(furnace);
+    world.addEntity(normal);
+
+    furnace->push(*normal);
+    assert(std::abs(furnace->deltaMovement.x - 0.19) < 1e-9);
+    assert(normal->deltaMovement.x > 0.15);
+
+    // Turning curve rotates stored pushForce onto current track motion.
+    world.setBlock({8, 64, 8},
+                   defaultState("rail").with("shape", "south_west"), 0);
+    auto turning =
+        std::make_shared<MinecartFurnace>(world, Vec3{8.4, 64.0625, 8.5});
+    turning->fuel = 200;
+    turning->pushForce = {0.2, 0.0, 0.0};
+    turning->setDeltaMovement(0.15, 0.0, 0.15);
+    world.addEntity(turning);
+    world.tick();
+    assert(turning->pushForce.z > 0.05);
+  }
+
+  // 4. TNT minecart hurtServer: explosion primes short fuse when unprimed;
+  //    burning arrow explodes immediately using arrow speed.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto tntByBlast =
+        std::make_shared<MinecartTNT>(world, Vec3{4.5, 64.0, 4.5});
+    world.addEntity(tntByBlast);
+    assert(!tntByBlast->isPrimed());
+    assert(tntByBlast->hurtServer(
+        world, DamageSource::fromKind(DamageKind::Explosion), 6.0f));
+    assert(!tntByBlast->isRemoved());
+    assert(tntByBlast->isPrimed());
+    assert(tntByBlast->fuse >= 0 && tntByBlast->fuse < 40);
+
+    auto tntByArrow =
+        std::make_shared<MinecartTNT>(world, Vec3{10.5, 64.0, 4.5});
+    world.addEntity(tntByArrow);
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos(10.0, 64.5, 4.5);
+    arrow->setDeltaMovement(2.0, 0.0, 0.0);
+    arrow->igniteForTicks(100);
+    world.addEntity(arrow);
+
+    const std::uint64_t blastsBefore =
+        world.diagnostics().explosionStats.explosions;
+    const DamageSource arrowSrc =
+        DamageSource::fromKind(DamageKind::Projectile, nullptr, arrow.get());
+    assert(tntByArrow->hurtServer(world, arrowSrc, 2.0f));
+    assert(tntByArrow->isRemoved());
+    assert(world.diagnostics().explosionStats.explosions == blastsBefore + 1);
+  }
+}
+
+void testBoatBuoyancyFrictionBubbleColumnPaddlesAndBoarding() {
+  // 1. Multi-block land friction averaging across ice (0.98) and stone (0.6).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    for (int z = 3; z <= 5; ++z) {
+      world.setBlock({4, 63, z}, defaultState("ice"), 0);
+      world.setBlock({5, 63, z}, defaultState("stone"), 0);
+    }
+    auto boat = std::make_shared<Boat>(world, Vec3{5.0, 64.0, 4.5});
+    boat->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(boat);
+    world.tick();
+    assert(boat->status() == AbstractBoat::Status::OnLand);
+    const double expectedVx = 0.2 * static_cast<double>((0.98f + 0.6f) * 0.5f);
+    assert(std::abs(boat->deltaMovement.x - expectedVx) < 1e-5);
+  }
+
+  // 2. 60-tick magma bubble column ejects passengers and pulls down on expiry,
+  //    and leaving the column resets bubbleTime to 0.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const BlockState magma = defaultState("magma_block");
+    const BlockState dragBubble =
+        Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
+                                                  std::uint8_t{1});
+    for (int x = 2; x <= 6; ++x)
+      for (int z = 2; z <= 6; ++z) {
+        world.setBlock({x, 63, z}, magma, 0);
+        world.setBlock({x, 64, z}, dragBubble, 0);
+      }
+
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.5, 4.5});
+    world.addEntity(boat);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(4.5, 64.5, 4.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+    assert(villager->startRiding(*boat, true));
+
+    world.tick();
+    assert(boat->bubbleTime == 59);
+    assert(villager->isPassenger());
+
+    for (int t = 2; t <= 59; ++t)
+      world.tick();
+    assert(boat->bubbleTime == 1);
+    assert(villager->isPassenger());
+
+    world.tick();
+    assert(boat->bubbleTime == 0);
+    assert(!boat->isVehicle());
+    assert(!villager->isPassenger());
+    assert(boat->deltaMovement.y < -0.5);
+
+    // Leaving bubble column clears active bubbleTime timer.
+    for (int x = 9; x <= 13; ++x)
+      for (int z = 2; z <= 6; ++z)
+        world.setBlock({x, 64, z}, defaultState("water"), 0);
+    auto resetBoat = std::make_shared<Boat>(world, Vec3{4.5, 64.5, 4.5});
+    world.addEntity(resetBoat);
+    for (int t = 0; t < 10; ++t)
+      world.tick();
+    assert(resetBoat->bubbleTime == 50);
+    resetBoat->setPos(11.5, 64.5, 4.5);
+    world.tick();
+    assert(resetBoat->bubbleTime == 0);
+  }
+
+  // 3. Upward soul-sand bubble column launches empty boat with +0.6 on tick 60.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const BlockState soulSand = defaultState("soul_sand");
+    const BlockState upBubble =
+        Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
+                                                  std::uint8_t{0});
+    for (int x = 2; x <= 6; ++x)
+      for (int z = 2; z <= 6; ++z) {
+        world.setBlock({x, 63, z}, soulSand, 0);
+        world.setBlock({x, 64, z}, upBubble, 0);
+      }
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.5, 4.5});
+    world.addEntity(boat);
+    for (int t = 0; t < 60; ++t)
+      world.tick();
+    assert(boat->bubbleTime == 0);
+    assert(std::abs(boat->deltaMovement.y - 0.6) < 1e-5);
+  }
+
+  // 4. Boat preserves player paddle state across ticks and auto-boards empty boat collisions.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    for (int x = 1; x <= 5; ++x)
+      for (int z = 1; z <= 5; ++z)
+        world.setBlock({x, 64, z}, defaultState("water"), 0);
+
+    auto boat = std::make_shared<Boat>(world, Vec3{3.5, 64.5, 3.5});
+    world.addEntity(boat);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{3.5, 64.5, 3.5},
+                                                 "BoatRower");
+    world.addEntity(player);
+    assert(player->startRiding(*boat, true));
+    boat->setPaddleState(true, false);
+    for (int t = 0; t < 3; ++t)
+      world.tick();
+    assert(boat->paddleLeft && !boat->paddleRight);
+
+    player->stopRiding();
+    world.tick();
+    assert(!boat->paddleLeft && !boat->paddleRight);
+
+    // Empty boat on land auto-boards nearby eligible villager.
+    auto landBoat = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 10.5});
+    world.addEntity(landBoat);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(10.9, 64.0, 10.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+    world.tick();
+    assert(villager->isPassenger());
+    assert(villager->getVehicle().get() == landBoat.get());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1803,5 +2237,10 @@ int main() {
   testNoCollisionSingleCellFastPathParity();
   testItemEntityVanilla261Parity();
   testPerTypeSectionIndexAndAvoidEntityGoal();
+  testVehicleNoGravityParity();
+  testMinecartOccupiedAndContainerSlowdownParity();
+  testMinecartExperimentalMovementParity();
+  testMinecartActivatorEjectionAutoBoardingFurnaceAndTnt();
+  testBoatBuoyancyFrictionBubbleColumnPaddlesAndBoarding();
   return 0;
 }

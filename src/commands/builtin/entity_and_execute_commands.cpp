@@ -429,8 +429,10 @@ DamageKind mapDamageKind(std::string_view id) noexcept {
     return DamageKind::SweetBerryBush;
   if (id == "minecraft:in_wall")
     return DamageKind::InWall;
-  if (id == "minecraft:outside_border" || id == "minecraft:out_of_world")
+  if (id == "minecraft:outside_border")
     return DamageKind::OutOfBorder;
+  if (id == "minecraft:out_of_world")
+    return DamageKind::FellOutOfWorld;
   if (id == "minecraft:wither")
     return DamageKind::Wither;
   if (id == "minecraft:generic_kill")

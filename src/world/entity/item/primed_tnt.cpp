@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
@@ -60,7 +61,8 @@ LivingEntity *PrimedTnt::getOwner(World &world) const {
 
 void PrimedTnt::tick(World &world) {
   handlePortal(world);
-  deltaMovement.y -= 0.04;
+  if (!isNoGravity())
+    deltaMovement.y -= 0.04;
   move(world, deltaMovement);
   applyEffectsFromBlocks(world);
   deltaMovement = deltaMovement * 0.98;
@@ -77,6 +79,8 @@ void PrimedTnt::tick(World &world) {
       world.explode(this,
                     {position.x, position.y + type().height * 0.0625, position.z},
                     explosionPower, false, nullptr, ExplosionInteraction::Tnt);
+  } else {
+    updateFluidInteraction(world);
   }
 }
 
@@ -85,6 +89,11 @@ void PrimedTnt::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "fuse", intTag(2, fuse));
   addTag(compound, "block_state", encodeBlockStateTag(blockState));
   addTag(compound, "explosion_power", realTag(5, explosionPower));
+  if (ownerUuid_.has_value()) {
+    addTag(compound, "owner",
+           makeIntArray({(*ownerUuid_)[0], (*ownerUuid_)[1], (*ownerUuid_)[2],
+                         (*ownerUuid_)[3]}));
+  }
 }
 
 void PrimedTnt::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -97,7 +106,15 @@ void PrimedTnt::readAdditionalSaveData(const nbt::Tag &compound) {
       blockState = parsed;
   }
   if (auto power = realField(compound, "explosion_power"))
-    explosionPower = static_cast<float>(*power);
+    explosionPower = std::clamp(static_cast<float>(*power), 0.0f, 128.0f);
+  ownerId_ = 0;
+  ownerUuid_.reset();
+  if (const nbt::Tag *ow = field(compound, "owner")) {
+    if (ow->isIntArray() && ow->asInts().size() == 4) {
+      const auto &ints = ow->asInts();
+      ownerUuid_ = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
+    }
+  }
 }
 
 bool PrimedTnt::readAdditionalSaveDataChecked(World &world,
@@ -111,6 +128,13 @@ bool PrimedTnt::readAdditionalSaveDataChecked(World &world,
     if (!decodeBlockStateTag(*bs, parsed)) {
       unsupported = true;
       error = "unsupported tnt block_state";
+      return false;
+    }
+  }
+  if (const nbt::Tag *ow = field(compound, "owner")) {
+    if (!ow->isIntArray() || ow->asInts().size() != 4) {
+      unsupported = false;
+      error = "primed tnt owner must be IntArray[4]";
       return false;
     }
   }

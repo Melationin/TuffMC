@@ -42,18 +42,20 @@ public:
 
 protected:
   ThrownPotion(std::string_view typeId, ItemStack stack);
+  double getDefaultGravity() const override { return 0.05; }
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
-  virtual void onHitPotion(World &world, Entity *directHit);
+  virtual void onHitPotion(World &world, Entity *directHit, Vec3 hitLocation);
 
   std::vector<MobEffectInstance> effects_;
   bool isWater_ = false;
 
 private:
-  void applySplash(World &world, Entity *directHit, bool applyWater,
-                   bool applyEffects);
+  void onHitAsWater(World &world);
+  void applySplash(World &world, Vec3 hitLocation);
   void applyFromItemComponents();
   void dowseFire(World &world, Pos pos);
+  void finishPotionImpact(World &world, Entity *directHit, Vec3 hitLocation);
 };
 
 /// 滞留药水投掷物实体（`minecraft:lingering_potion`），命中后生成区域效果云 `AreaEffectCloud`。
@@ -63,7 +65,7 @@ public:
   explicit ThrownLingeringPotion(ItemStack stack);
 
 protected:
-  void onHitPotion(World &world, Entity *directHit) override;
+  void onHitPotion(World &world, Entity *directHit, Vec3 hitLocation) override;
 };
 
 } // namespace tuff

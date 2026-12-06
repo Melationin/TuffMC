@@ -134,6 +134,7 @@ bool damageBypassesShield(const DamageSource &source) {
   case DamageKind::EnderPearl:
   case DamageKind::InWall:
   case DamageKind::OutOfBorder:
+  case DamageKind::FellOutOfWorld:
   case DamageKind::Wither:
   case DamageKind::GenericKill:
   case DamageKind::LightningBolt:
@@ -165,6 +166,10 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   src.causingEntity = causing;
   src.directEntity = direct ? direct : causing;
   src.sourcePosition = pos;
+  if (causing != nullptr && causing->isPlayer() &&
+      static_cast<const ServerPlayer *>(causing)->creative) {
+    src.isCreativePlayer = true;
+  }
   switch (kind) {
   case DamageKind::Fire:
     src.isFire = true;
@@ -195,8 +200,8 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.isFire = true;
     break;
   case DamageKind::Magic:
+    // Matches DamageTypeTagsProvider.java:55-58: magic bypasses armor, not Resistance.
     src.bypassesArmor = true;
-    src.bypassesResistance = true;
     break;
   case DamageKind::Fall:
   case DamageKind::EnderPearl:
@@ -230,6 +235,15 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   case DamageKind::Wither:
     src.bypassesArmor = true;
     src.noKnockback = true;
+    break;
+  case DamageKind::FellOutOfWorld:
+    // Matches DamageTypeTagsProvider.java:36,55,57,113 + LivingEntity.java:2142-2145.
+    src.bypassesArmor = true;
+    src.bypassesInvulnerability = true;
+    src.bypassesEffects = true;
+    src.bypassesResistance = true;
+    src.noKnockback = true;
+    src.alwaysKillsArmorStands = true;
     break;
   case DamageKind::OutOfBorder:
   case DamageKind::GenericKill:
@@ -442,21 +456,33 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   const MobEffectDef &def = mobEffectDef(instance.effect);
   if (def.instantaneous && !instance.isInfiniteDuration() &&
       instance.duration <= 1) {
-    if (instance.effect == MobEffectId::InstantHealth) {
-      if (!isInvertedHealAndHarm()) {
-        const std::uint32_t shift =
-            static_cast<std::uint32_t>(instance.amplifier) & 31u;
+    if (instance.effect == MobEffectId::InstantHealth ||
+        instance.effect == MobEffectId::InstantDamage) {
+      const bool isHarm = (instance.effect == MobEffectId::InstantDamage);
+      const std::uint32_t shift =
+          static_cast<std::uint32_t>(instance.amplifier) & 31u;
+      if (isHarm == isInvertedHealAndHarm()) {
         const std::int32_t amount =
             static_cast<std::int32_t>(std::uint32_t{4} << shift);
         heal(static_cast<float>(std::max(amount, 0)));
+        return true;
       }
+      if (lastWorld_ != nullptr) {
+        const std::int32_t amount =
+            static_cast<std::int32_t>(std::uint32_t{6} << shift);
+        hurtServer(*lastWorld_, DamageSource::fromKind(DamageKind::Magic),
+                   static_cast<float>(std::max(amount, 0)));
+        return true;
+      }
+      // No World* attached yet: fall through to enqueue duration-1 effect so
+      // the first tickEffects(world) applies it instead of silently dropping.
     } else if (instance.effect == MobEffectId::Saturation) {
       if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
         sp->foodData.add(instance.amplifier + 1,
                          2.0f * static_cast<float>(instance.amplifier + 1));
       }
+      return true;
     }
-    return true;
   }
   auto it = activeEffects_.find(instance.effect);
   if (it == activeEffects_.end()) {
@@ -1105,6 +1131,39 @@ void LivingEntity::postPiercingAttack(World &world, EquipmentSlot slot) {
   (void)slot;
 }
 
+void LivingEntity::onBelowWorld(World &world) {
+  hurtServer(world, DamageSource::fromKind(DamageKind::FellOutOfWorld), 4.0f);
+}
+
+void LivingEntity::checkFallDamage(World &world, double ya, bool onGroundNow) {
+  if (!isInWater()) {
+    updateFluidInteraction(world);
+  }
+  Entity::checkFallDamage(world, ya, onGroundNow);
+  if (onGroundNow) {
+    lastClimbablePos_.reset();
+  }
+}
+
+void LivingEntity::removeFrost() {
+  if (auto *speed = attributes_.getInstance(AttributeId::MovementSpeed)) {
+    speed->removeModifier("minecraft:powder_snow");
+  }
+}
+
+void LivingEntity::tryAddFrost(World &world) {
+  if (!world.getBlock(getOnPosLegacy(world)).isAir()) {
+    if (ticksFrozen() > 0) {
+      if (auto *speed = attributes_.getInstance(AttributeId::MovementSpeed)) {
+        const float slowAmount = -0.05f * getPercentFrozen();
+        speed->addOrUpdateTransientModifier(AttributeModifier{
+            "minecraft:powder_snow", static_cast<double>(slowAmount),
+            AttributeOp::AddValue, false});
+      }
+    }
+  }
+}
+
 void LivingEntity::baseTick(World &world) {
   lastWorld_ = &world;
   if (firstTick_) {
@@ -1126,10 +1185,16 @@ void LivingEntity::baseTick(World &world) {
     const bool inBubbleColumn =
         world.getBlock(eyeBlock).is(Blocks::BUBBLE_COLUMN);
     if (isEyeInWater() && !inBubbleColumn) {
+      const bool playerInvulnerable =
+          isPlayer() &&
+          (static_cast<const ServerPlayer *>(this)->creative ||
+           static_cast<const ServerPlayer *>(this)->spectator);
+      const bool hasWaterBreathing =
+          hasEffect(MobEffectId::WaterBreathing) ||
+          hasEffect(MobEffectId::ConduitPower) ||
+          hasEffect(MobEffectId::BreathOfTheNautilus);
       const bool canDrown =
-          !canBreatheUnderwater() && !hasEffect(MobEffectId::WaterBreathing) &&
-          !hasEffect(MobEffectId::ConduitPower) &&
-          !hasEffect(MobEffectId::BreathOfTheNautilus);
+          !canBreatheUnderwater() && !hasWaterBreathing && !playerInvulnerable;
       if (canDrown) {
         const double oxygenBonus = attributes_.getValue(AttributeId::OxygenBonus);
         int supply = airSupply();
@@ -1142,6 +1207,19 @@ void LivingEntity::baseTick(World &world) {
           setAirSupply(0);
           world.broadcastEntityEvent(*this, EntityEvent::DrownParticles);
           hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 2.0f);
+        }
+      } else if (airSupply() < maxAirSupply() &&
+                 (!hasEffect(MobEffectId::BreathOfTheNautilus) ||
+                  hasEffect(MobEffectId::WaterBreathing) ||
+                  hasEffect(MobEffectId::ConduitPower))) {
+        // Matches LivingEntity.java:447-449 + MobEffectUtil.java:47-49.
+        setAirSupply(std::min(airSupply() + 4, maxAirSupply()));
+      }
+      // Matches LivingEntity.java:451-453.
+      if (isPassenger()) {
+        if (auto vehicle = getVehicle();
+            vehicle && vehicle->dismountsUnderwater()) {
+          stopRiding();
         }
       }
     } else if (airSupply() < maxAirSupply()) {
@@ -1436,9 +1514,12 @@ void LivingEntity::tickEffects(World &world) {
 
     const int duration = it->second.duration;
     const int amplifier = it->second.amplifier;
+    // Matches MobEffectInstance.java:228: infinite effects use target.tickCount.
+    const int tickDuration =
+        it->second.isInfiniteDuration() ? tickCount : duration;
     bool keepEffect = true;
 
-    if (shouldApplyPeriodicEffect(id, duration, amplifier)) {
+    if (shouldApplyPeriodicEffect(id, tickDuration, amplifier)) {
       if (id == MobEffectId::Regeneration) {
         if (health() < maxHealth())
           heal(1.0f);
@@ -1460,16 +1541,12 @@ void LivingEntity::tickEffects(World &world) {
       } else if (id == MobEffectId::Absorption) {
         if (absorptionAmount_ <= 0.0f)
           keepEffect = false;
-      } else if (id == MobEffectId::InstantHealth) {
-        if (!isInvertedHealAndHarm()) {
-          const std::uint32_t shift = static_cast<std::uint32_t>(amplifier) & 31u;
-          const std::int32_t amount =
-              static_cast<std::int32_t>(std::uint32_t{4} << shift);
-          heal(static_cast<float>(std::max(amount, 0)));
-        }
-      } else if (id == MobEffectId::InstantDamage) {
+      } else if (id == MobEffectId::InstantHealth ||
+                 id == MobEffectId::InstantDamage) {
+        // Matches HealOrHarmMobEffect.java:17-24.
+        const bool isHarm = (id == MobEffectId::InstantDamage);
         const std::uint32_t shift = static_cast<std::uint32_t>(amplifier) & 31u;
-        if (isInvertedHealAndHarm()) {
+        if (isHarm == isInvertedHealAndHarm()) {
           const std::int32_t amount =
               static_cast<std::int32_t>(std::uint32_t{4} << shift);
           heal(static_cast<float>(std::max(amount, 0)));
@@ -1493,8 +1570,8 @@ void LivingEntity::tickEffects(World &world) {
           }
         }
       } else if (id == MobEffectId::RaidOmen) {
-        // RaidOmenMobEffect.shouldApplyEffectTickThisTick gates this branch on duration == 1.
-        if (duration == 1) {
+        // RaidOmenMobEffect.shouldApplyEffectTickThisTick gates this branch on tickDuration == 1.
+        if (tickDuration == 1) {
           if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
             if (!sp->isSpectator()) {
               if (const auto pos = sp->raidOmenPosition(); pos.has_value()) {
@@ -1627,13 +1704,16 @@ void LivingEntity::aiStep(World &world) {
   const Aabb beforeTravelBox = boundingBox();
   if (isPassenger()) {
     // Wait for vehicle positioning in World::tick.
-  } else {
+  } else if (isEffectiveAi()) {
+    // Matches LivingEntity.java:3057-3061: NoAI mobs skip travel().
     travel(world, travelInput);
   }
 
   applyEffectsFromBlocks(world);
   if (!isInPowderSnow || !canFreeze())
     setTicksFrozen(std::max(0, ticksFrozen() - 2));
+  removeFrost();
+  tryAddFrost(world);
   if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
     hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
   if (autoSpinAttackTicks_ > 0) {
@@ -1965,8 +2045,9 @@ void LivingEntity::doPush(Entity &other) {
 }
 
 void LivingEntity::blockedByItem(World &world, LivingEntity &defender) {
-  knockback(world, 0.5, defender.position.x - position.x,
-            defender.position.z - position.z);
+  // Matches LivingEntity.java:1364-1366: knockback applies to defender.
+  defender.knockback(world, 0.5, defender.position.x - position.x,
+                     defender.position.z - position.z);
 }
 
 bool LivingEntity::hurt(World &world, DamageKind kind, float amount) {
@@ -1981,11 +2062,23 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     return false;
   if (lastWorld_ == nullptr)
     lastWorld_ = &world;
+  // Matches Entity.isInvulnerableToBase (Entity.java:2951-2956) and
+  // LivingEntity.hurtServer (LivingEntity.java:1166-1172).
+  const bool creativeAttacker =
+      source.isCreativePlayer ||
+      (source.causingEntity != nullptr && source.causingEntity->isPlayer() &&
+       static_cast<const ServerPlayer *>(source.causingEntity)->creative);
+  if (isRemoved() ||
+      (isInvulnerable() && !source.bypassesInvulnerability &&
+       !creativeAttacker) ||
+      (source.isFire && fireImmune()) ||
+      (source.isFall &&
+       tagBundle().hasTag(typeName(), EntityTypeTag::FallDamageImmune))) {
+    return false;
+  }
   if (isDeadOrDying())
     return false;
   if (source.isFire && hasEffect(MobEffectId::FireResistance))
-    return false;
-  if (source.isFire && fireImmune())
     return false;
 
   if (isSleeping())
@@ -2022,7 +2115,8 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
         const double dz = srcPos->z - position.z;
         const double horizLen = std::hypot(dx, dz);
         if (horizLen > 1.0e-7) {
-          const double rad = static_cast<double>(yaw) * (kPi / 180.0);
+          // Matches LivingEntity.java:1305: shield blocking uses yHeadRot.
+          const double rad = static_cast<double>(getYHeadRot()) * (kPi / 180.0);
           const double lookX = -std::sin(rad);
           const double lookZ = std::cos(rad);
           const double dot = (dx / horizLen) * lookX + (dz / horizLen) * lookZ;
@@ -2128,7 +2222,15 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     if (!source.noKnockback) {
       double xd = 0.0;
       double zd = 0.0;
-      if (source.sourcePosition.has_value()) {
+      // Matches LivingEntity.java:1234-1241 + Projectile.java:380-384.
+      const auto *projectile =
+          dynamic_cast<const Projectile *>(source.directEntity);
+      if (projectile &&
+          (projectile->deltaMovement.x != 0.0 ||
+           projectile->deltaMovement.z != 0.0)) {
+        xd = -projectile->deltaMovement.x;
+        zd = -projectile->deltaMovement.z;
+      } else if (source.sourcePosition.has_value()) {
         xd = source.sourcePosition->x - position.x;
         zd = source.sourcePosition->z - position.z;
       } else if (source.directEntity) {

@@ -417,14 +417,33 @@ void testAudit6ExplosionReentrancy() {
   world.setBlock(innerOnly, dirt, 3);
   world.setBlock(deepInnerOnly, dirt, 3);
 
-  auto cart1 = std::make_shared<MinecartTNT>(world, Vec3{4.0, 64.5, 0.5});
-  cart1->explosionPowerBase = 2.5f;
-  cart1->explosionSpeedFactor = 0.0f;
-  auto cart2 = std::make_shared<MinecartTNT>(world, Vec3{8.5, 64.5, 0.5});
-  cart2->explosionPowerBase = 2.0f;
-  cart2->explosionSpeedFactor = 0.0f;
-  world.addEntity(cart1);
-  world.addEntity(cart2);
+  // Local test-only entity that explodes synchronously when hurt by an
+  // explosion, exercising 3-level nested World::explode() re-entrancy (Vanilla
+  // 26.1 MinecartTNT primes a fuse on explosion damage rather than exploding
+  // synchronously).
+  struct ReentrantExplodingEntity final : Minecart {
+    float radius = 2.0f;
+    ReentrantExplodingEntity(World &w, Vec3 pos, float r)
+        : Minecart(w, pos, "minecraft:minecart"), radius(r) {}
+    bool hurtServer(World &w, const DamageSource &, float) override {
+      if (isRemoved())
+        return false;
+      discard();
+      w.explode(this, position, radius, false, nullptr,
+                ExplosionInteraction::Tnt);
+      return true;
+    }
+    bool hurt(World &w, DamageKind kind, float amount) override {
+      return hurtServer(w, DamageSource::fromKind(kind), amount);
+    }
+  };
+
+  auto trigger1 = std::make_shared<ReentrantExplodingEntity>(
+      world, Vec3{4.0, 64.5, 0.5}, 2.5f);
+  auto trigger2 = std::make_shared<ReentrantExplodingEntity>(
+      world, Vec3{8.5, 64.5, 0.5}, 2.0f);
+  world.addEntity(trigger1);
+  world.addEntity(trigger2);
 
   const ExplosionResult outerRes = world.explode(
       nullptr, Vec3{0.5, 64.5, 0.5}, 2.0f, false, nullptr,
@@ -437,9 +456,9 @@ void testAudit6ExplosionReentrancy() {
   require(world.getBlock(midOuter).isAir(),
           "midOuter block {-1, 64, 1} must be destroyed by outer explosion");
   require(world.getBlock(innerOnly).isAir(),
-          "innerOnly block {4, 64, 2} must be destroyed by inner MinecartTNT explosion");
+          "innerOnly block {4, 64, 2} must be destroyed by inner nested explosion");
   require(world.getBlock(deepInnerOnly).isAir(),
-          "deepInnerOnly block {9, 64, 0} must be destroyed by 2nd nested MinecartTNT explosion");
+          "deepInnerOnly block {9, 64, 0} must be destroyed by 2nd nested explosion");
 }
 
 void testAudit7MinecartsAndItemComponentsPersistence(

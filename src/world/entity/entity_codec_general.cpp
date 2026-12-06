@@ -470,6 +470,19 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     out.detail = "entity invalid Motion";
     return out;
   }
+  // Matches Entity.load (Entity.java:2064-2070) and entity_codec.cpp:119-127:
+  // clamp loaded position and zero oversized/non-finite motion components.
+  constexpr double kMaxHorizontalPosition = 3.0000512E7;
+  constexpr double kMaxVerticalPosition = 2.0E7;
+  pos.x = std::clamp(pos.x, -kMaxHorizontalPosition, kMaxHorizontalPosition);
+  pos.y = std::clamp(pos.y, -kMaxVerticalPosition, kMaxVerticalPosition);
+  pos.z = std::clamp(pos.z, -kMaxHorizontalPosition, kMaxHorizontalPosition);
+  const auto normalizeMotion = [](double v) -> double {
+    return (!std::isfinite(v) || std::abs(v) > 10.0) ? 0.0 : v;
+  };
+  motion.x = normalizeMotion(motion.x);
+  motion.y = normalizeMotion(motion.y);
+  motion.z = normalizeMotion(motion.z);
   float yaw = 0.0f;
   float pitch = 0.0f;
   if (!readRot2List(tag, "Rotation", yaw, pitch)) {

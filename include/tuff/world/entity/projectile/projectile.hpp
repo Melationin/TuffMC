@@ -22,6 +22,7 @@ public:
   void setOwner(const Entity *owner);
   void setOwnerUuid(const std::array<std::int32_t, 4> &id) { ownerUuid_ = id; }
   Entity *getOwner(World &world) const;
+  Entity *getEffectSource(World &world);
   int ownerId() const noexcept { return ownerId_; }
   const std::array<std::int32_t, 4> &ownerUuid() const noexcept {
     return ownerUuid_;
@@ -34,6 +35,8 @@ public:
   void shootFromRotation(World &world, float pitch, float yaw, float roll,
                          float velocity, float inaccuracy);
   void tick(World &world) override;
+  void onAboveBubbleColumn(World &world, bool dragDown, Pos pos) override;
+  void onInsideBubbleColumn(World &world, bool dragDown) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   /// 命中标靶方块时输出的红石脉冲时长：普通投掷物为 8 刻，箭矢类覆写为 20 刻（对齐原版 `TargetBlock`）。
@@ -46,8 +49,12 @@ public:
   virtual bool deflect(World &world, ProjectileDeflection deflection,
                        Entity *deflectingEntity, bool byAttack = false);
   bool tryDeflectEntityHit(World &world, const EntityHitResult &hit);
+  ProjectileDeflection hitTargetOrDeflectSelf(World &world,
+                                              const EntityHitResult &hit);
 
 protected:
+  void checkLeftOwner(World &world);
+  virtual void onDeflection(bool byAttack) { (void)byAttack; }
   void updateRotation();
   virtual bool canHitEntity(const Entity &target) const;
   virtual void onHitBlock(World &world, const BlockHitResult &hit);
@@ -81,6 +88,8 @@ public:
   explicit AbstractArrow(std::string typeName = "minecraft:arrow");
 
   void tick(World &world) override;
+  void onAboveBubbleColumn(World &world, bool dragDown, Pos pos) override;
+  void onInsideBubbleColumn(World &world, bool dragDown) override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::None;
   }
@@ -142,9 +151,9 @@ protected:
   virtual double waterInertia() const { return 0.6; }
 
 private:
-  /// 检查所嵌入的方块是否已被破坏或状态变化，若是则触发 `startFalling()` 重新受重力下落。
+  /// 检查所嵌入的方块是否已被破坏或无碰撞支撑，若是则触发 `startFalling()` 重新受重力下落。
   bool shouldFall(const World &world) const;
-  void startFalling();
+  void startFalling(World &world);
 
   bool inGround_ = false;
   bool crit_ = false;
@@ -152,6 +161,7 @@ private:
   int inGroundTime_ = 0;
   int life_ = 0;
   double baseDamage_ = 2.0;
+  bool lastHitRejected_ = false;
   std::optional<Pos> inBlockPos_;
   std::optional<BlockState> inBlockState_;
   std::optional<ItemStack> firedFromWeapon_;
@@ -187,6 +197,7 @@ public:
   int duration = 200;
 
 protected:
+  void doPostHurtEffects(World &world, LivingEntity &target) override;
   ItemStack defaultPickupItem() const override;
 };
 
@@ -238,6 +249,13 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
   ItemStack item;
+
+protected:
+  virtual double getDefaultGravity() const { return 0.03; }
+
+private:
+  void handleFirstTickBubbleColumn(World &world);
+  void applyInertia(World &world);
 };
 
 /// 雪球（`minecraft:snowball`），命中实体造成 0 点投掷物击退/受击响应并销毁。
@@ -258,39 +276,45 @@ public:
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
+
+private:
+  void hatchAndDiscard(World &world, Vec3 hitPos);
 };
 
 /// 投掷出的末影珍珠（`minecraft:ender_pearl`），命中时将发射者传送至落点，
-/// 并通过 `ticketTimer_` / 上次区块坐标在跨越区块或每隔 40 刻时通知 `World::enderPearlTicketObserver` 续期加载票。
+/// 并通过 `ticketTimer_` / 上次区块坐标在跨越区块或每隔 39 刻时通知 `World::enderPearlTicketObserver` 续期加载票。
 class ThrownEnderpearl final : public ThrowableItemProjectile {
 public:
   ThrownEnderpearl();
   void tick(World &world) override;
+  void onAboveBubbleColumn(World &world, bool dragDown, Pos pos) override;
+  void onInsideBubbleColumn(World &world, bool dragDown) override;
 
 protected:
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
-  void teleportOwnerOnHit(World &world, Vec3 destination);
-  /// 距离下次续期末影珍珠区块加载票的剩余刻数，跨区块时会立即归零重发。
+  void teleportOwnerOnHit(World &world);
+  /// 距离下次续期末影珍珠区块加载票的剩余刻数，跨区块时会立即重发。
   std::int64_t ticketTimer_ = 0;
   int lastTicketChunkX_ = 0;
   int lastTicketChunkZ_ = 0;
   bool hasTicketChunk_ = false;
 };
 
-/// 附魔之瓶（`minecraft:experience_bottle`），碰撞方块或实体后碎裂并随机生成经验球。
+/// 附魔之瓶（`minecraft:experience_bottle`），重力 0.07，碰撞方块或实体后碎裂并按原版面额拆分生成经验球。
 class ThrownExperienceBottle final : public ThrowableItemProjectile {
 public:
   ThrownExperienceBottle();
 
 protected:
+  double getDefaultGravity() const override { return 0.07; }
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
-  void shatter(World &world);
+  void shatter(World &world, Vec3 hitLocation, Vec3 roughDirection);
 };
 
 /// 风弹抽象基类（`AbstractWindCharge`），对应原版 26.1 `AbstractWindCharge.java`：
@@ -382,6 +406,8 @@ public:
               int lureSpeed = 0);
 
   void tick(World &world) override;
+  void onAboveBubbleColumn(World &world, bool dragDown, Pos pos) override;
+  void onInsideBubbleColumn(World &world, bool dragDown) override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::None;
   }

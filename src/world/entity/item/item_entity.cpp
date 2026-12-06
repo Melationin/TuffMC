@@ -4,6 +4,7 @@
 #include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -57,19 +58,74 @@ bool ItemEntity::isMergable() const {
          item.count < item.maxStackSize();
 }
 
-bool ItemEntity::fireImmune() const {
-  if (const Item *it = item.item(); it && it->fireResistant())
-    return true;
-  return Entity::fireImmune();
-}
-
-bool ItemEntity::dampensVibrations() const {
-  if (item.empty())
-    return false;
-  return itemHasTag(item.id(), "minecraft:dampens_vibrations").value_or(false);
-}
-
 namespace {
+
+bool damageSourceMatchesResistanceTag(const DamageSource &source,
+                                      std::string_view rawTag) {
+  if (!rawTag.empty() && rawTag.front() == '#')
+    rawTag.remove_prefix(1);
+  constexpr std::string_view kPrefix = "minecraft:";
+  if (rawTag.starts_with(kPrefix))
+    rawTag.remove_prefix(kPrefix.size());
+  if (rawTag == "is_fire")
+    return source.isFire || source.kind == DamageKind::Fire ||
+           source.kind == DamageKind::Lava ||
+           source.kind == DamageKind::HotFloor;
+  if (rawTag == "is_explosion")
+    return source.isExplosion || source.kind == DamageKind::Explosion;
+  if (rawTag == "is_lightning")
+    return source.isLightning || source.kind == DamageKind::LightningBolt;
+  if (rawTag == "is_projectile")
+    return source.isProjectile || source.kind == DamageKind::Projectile;
+  if (rawTag == "is_fall")
+    return source.isFall || source.kind == DamageKind::Fall ||
+           source.kind == DamageKind::EnderPearl;
+  if (rawTag == "is_freezing")
+    return source.isFreezing || source.kind == DamageKind::Freeze;
+  if (rawTag == "bypasses_invulnerability")
+    return source.bypassesInvulnerability;
+  return false;
+}
+
+// Matches ItemStack.canBeHurtBy (ItemStack.java:1105-1108) and built-in
+// DataComponents.DAMAGE_RESISTANT defaults (fireResistant items & Items.NETHER_STAR).
+bool itemStackCanBeHurtBy(const ItemStack &stack, const DamageSource &source) {
+  if (stack.empty())
+    return false;
+  if (stack.components) {
+    if (stack.components->isComponentRemoved("minecraft:damage_resistant"))
+      return true;
+    const auto it =
+        stack.components->extraComponents.find("minecraft:damage_resistant");
+    if (it != stack.components->extraComponents.end() &&
+        it->second.isCompound()) {
+      if (const nbt::Tag *types = it->second.get("types")) {
+        if (types->isString())
+          return !damageSourceMatchesResistanceTag(source,
+                                                   types->asStringView());
+        if (types->isList()) {
+          for (const nbt::Tag &entry : types->asList()) {
+            if (entry.isString() &&
+                damageSourceMatchesResistanceTag(source, entry.asStringView()))
+              return false;
+          }
+          return true;
+        }
+      }
+      return true;
+    }
+  }
+  const Item *it = stack.item();
+  if (!it)
+    return true;
+  if (it->fireResistant() &&
+      damageSourceMatchesResistanceTag(source, "is_fire"))
+    return false;
+  if (it == &Items::NETHER_STAR &&
+      damageSourceMatchesResistanceTag(source, "is_explosion"))
+    return false;
+  return true;
+}
 
 void onContainerDestroyed(World &world, Vec3 pos,
                           const std::vector<ItemStack> &contents) {
@@ -82,12 +138,49 @@ void onContainerDestroyed(World &world, Vec3 pos,
 
 } // namespace
 
+bool ItemEntity::fireImmune() const {
+  if (!item.empty() &&
+      !itemStackCanBeHurtBy(item, DamageSource::fromKind(DamageKind::Fire)))
+    return true;
+  return Entity::fireImmune();
+}
+
+bool ItemEntity::dampensVibrations() const {
+  if (item.empty())
+    return false;
+  return itemHasTag(item.id(), "minecraft:dampens_vibrations").value_or(false);
+}
+
 bool ItemEntity::hurt(World &world, DamageKind kind, float damage) {
+  return hurtServer(world, DamageSource::fromKind(kind), damage);
+}
+
+bool ItemEntity::hurtServer(World &world, const DamageSource &source,
+                            float damage) {
+  // Matches ItemEntity.hurtServer (ItemEntity.java:279-297) and
+  // Entity.isInvulnerableToBase (Entity.java:2951-2956).
   if (isRemoved() || item.empty())
     return false;
-  if ((kind == DamageKind::Fire || kind == DamageKind::Lava) && fireImmune())
+  if (isInvulnerable() && !source.bypassesInvulnerability &&
+      !source.isCreativePlayer) {
     return false;
+  }
+  if ((source.isFire || source.kind == DamageKind::Fire ||
+       source.kind == DamageKind::Lava ||
+       source.kind == DamageKind::HotFloor) &&
+      fireImmune()) {
+    return false;
+  }
+  if (!world.rules.mobGriefing && source.causingEntity != nullptr &&
+      dynamic_cast<const Mob *>(source.causingEntity) != nullptr) {
+    return false;
+  }
+  if (!itemStackCanBeHurtBy(item, source))
+    return false;
+  hurtMarked = true;
   health = static_cast<int>(health - damage);
+  world.gameEvent(GameEventId::EntityDamage, position,
+                  GameEventContext::of(source.causingEntity));
   if (health <= 0) {
     if (item.components) {
       const bool isBlockItem =
@@ -112,6 +205,8 @@ bool ItemEntity::hurt(World &world, DamageKind kind, float damage) {
 }
 
 void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
+  if (owner != other.owner)
+    return;
   if (other.isMergable() && item.isSameItemSameComponents(other.item) &&
       item.count + other.item.count <= other.item.maxStackSize()) {
     ItemEntity *to;
@@ -190,7 +285,7 @@ void ItemEntity::tick(World &world) {
     setFluidMovement(0.99);
   else if (isInLava(world) && fluidHeight(world, true) > 0.1)
     setFluidMovement(0.95);
-  else
+  else if (!isNoGravity())
     deltaMovement.y -= 0.04;
   if (isRemoved())
     return;

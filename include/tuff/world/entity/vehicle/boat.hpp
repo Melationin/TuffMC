@@ -3,6 +3,7 @@
 /// @brief 定义船只与竹筏实体体系（`AbstractBoat`、`Boat`、`ChestBoat`、`Raft`、`ChestRaft`）。
 
 #include "tuff/world/entity/vehicle/vehicle.hpp"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,8 +36,17 @@ public:
   bool isPickable() const override { return !isRemoved(); }
   bool isPushable() const override { return true; }
   bool canBeCollidedWith() const override { return true; }
+  using Entity::push;
+  void push(Entity &entity) override;
+  void checkFallDamage(World &world, double ya, bool onGroundNow) override;
+  void onAboveBubbleColumn(World &world, bool dragDown, Pos pos) override;
+  void onInsideBubbleColumn(World &world, bool dragDown) override;
   bool canAddPassenger(const Entity &) const override {
-    return passengers_.size() < static_cast<std::size_t>(maxPassengers());
+    return passengers_.size() < static_cast<std::size_t>(maxPassengers()) &&
+           !isEyeInWater();
+  }
+  bool hasEnoughSpaceFor(const Entity &entity) const {
+    return entity.dimensions().width < dimensions().width;
   }
   std::shared_ptr<Entity> getControllingPassenger() const override;
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
@@ -60,11 +70,14 @@ protected:
   std::string dropItemId() const override { return dropItemId_; }
 
 private:
-  Status computeStatus(World &world) const;
+  Status computeStatus(World &world);
+  std::optional<Status> isUnderwater(World &world) const;
+  bool checkInWater(World &world);
   double getWaterLevelAbove(World &world) const;
   float getGroundFriction(World &world) const;
   void floatBoat(World &world);
   void controlBoat();
+  void tickBubbleColumn();
 
   std::string dropItemId_;
   Status status_ = Status::InAir;
@@ -73,6 +86,9 @@ private:
   float landFriction_ = 0.0f;
   float deltaRotation_ = 0.0f;
   float outOfControlTicks_ = 0.0f;
+  double lastYd_ = 0.0;
+  bool isAboveBubbleColumn_ = false;
+  bool bubbleColumnDirectionIsDown_ = false;
 };
 
 /// 普通木船（`minecraft:oak_boat` 等木质变体），最多容纳 2 名乘客。

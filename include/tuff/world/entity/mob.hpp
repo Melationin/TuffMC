@@ -316,6 +316,7 @@ public:
   bool canBreatheUnderwater() const override;
   void spawnAnim(World &world);
   void tick(World &world) override;
+  void aiStep(World &world) override;
   void serverAiStep(World &world) override;
   virtual void customServerAiStep(World &world) { (void)world; }
   virtual void ate(World &world) { (void)world; }
@@ -442,6 +443,20 @@ public:
   void setDropChance(EquipmentSlot slot, float chance) noexcept {
     dropChances_[static_cast<std::size_t>(slot)] = chance;
   }
+  void setGuaranteedDrop(EquipmentSlot slot) noexcept {
+    setDropChance(slot, 2.0f);
+  }
+  void setItemSlotAndDropWhenKilled(EquipmentSlot slot, ItemStack stack);
+  virtual bool canHoldItem(const ItemStack &stack) const {
+    (void)stack;
+    return true;
+  }
+  virtual bool wantsToPickUpItem(World &world, const ItemStack &stack) const {
+    (void)world;
+    return canHoldItem(stack);
+  }
+  virtual void pickUpItem(World &world, ItemEntity &itemEntity);
+  ItemStack equipItemIfPossibleDefault(World &world, const ItemStack &stack);
   int getBaseExperienceReward(World &world) const override;
   bool isWithinHome(Pos pos) const noexcept;
   bool isWithinHome(Vec3 pos) const noexcept;

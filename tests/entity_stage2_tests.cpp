@@ -1,6 +1,8 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -220,7 +222,8 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
     world.tick();
   assert(!poweredOf(world.getBlock({6, 64, 6})));
 
-  // ThrownEnderpearl invokes enderPearlTicketObserver and teleports owner on hit.
+  // ThrownEnderpearl invokes enderPearlTicketObserver (for ServerPlayer owner),
+  // teleports owner to pre-tick oldPosition, and deals 5.0 EnderPearl damage.
   int ticketCalls = 0;
   int lastTicketCx = -999;
   world.observers().enderPearlTicketObserver = [&](int cx, int cz) -> std::int64_t {
@@ -229,8 +232,9 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
     lastTicketCx = cx;
     return 40;
   };
-  auto owner = std::make_shared<LivingProbeEntity>();
-  owner->setPos(0.5, 64.0, 8.5);
+  auto owner =
+      std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 8.5}, "PearlThrower");
+  owner->creative = false;
   world.addEntity(owner);
 
   world.setBlock({10, 65, 8}, defaultState("stone"), 3);
@@ -244,9 +248,18 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
   assert(ticketCalls >= 1);
   assert(lastTicketCx == 0);
   assert(pearl->isRemoved());
-  assert(owner->position.x > 8.5);
-  assert(owner->hurtCalls >= 1);
-  assert(owner->lastKind == DamageKind::EnderPearl);
+  assert(owner->position.x > 8.5 && owner->position.x < 10.0);
+  assert(std::abs(owner->health() - 15.0f) < 1e-4f);
+
+  // Ownerless pearl does NOT register chunk tickets.
+  ticketCalls = 0;
+  auto orphanPearl = std::make_shared<ThrownEnderpearl>();
+  orphanPearl->setPos(2.5, 70.0, 8.5);
+  orphanPearl->deltaMovement = {0.1, 0.0, 0.0};
+  world.addEntity(orphanPearl);
+  world.tick();
+  assert(ticketCalls == 0);
+  orphanPearl->discard();
 
   // WindCharge toggles non-iron door/lever on impact.
   world.setBlock({12, 65, 2}, defaultState("stone"), 3);
@@ -392,8 +405,9 @@ void testEnderPearlChunkTicketIntegration() {
   }
   assert(world.observers().entityTickPositionReady(Pos{2, 70, 2}));
 
-  auto owner = std::make_shared<LivingProbeEntity>();
-  owner->setPos(0.5, 64.0, 0.5);
+  auto owner =
+      std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "TicketOwner");
+  owner->creative = false;
   world.addEntity(owner);
 
   auto pearl = std::make_shared<ThrownEnderpearl>();
@@ -842,6 +856,433 @@ void testBatch1PhysicsAndContainerP0Regressions() {
                static_cast<float>(std::numeric_limits<std::int32_t>::max()));
   }
 }
+
+void testProjectiles26_1ParityP1() {
+  // 1. B-P1-1: Snowball pre-sweep gravity + inertia exact 26.1 golden match at t=1.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto sb = std::make_shared<Snowball>();
+    sb->setPos(0.5, 100.0, 0.5);
+    sb->setDeltaMovement(0.6, 0.3, -0.2);
+    world.addEntity(sb);
+    world.tick();
+    assert(std::abs(sb->position.x - 1.094) < 1e-5);
+    assert(std::abs(sb->position.y - 100.2673) < 1e-5);
+    assert(std::abs(sb->position.z - 0.302) < 1e-5);
+    assert(std::abs(sb->deltaMovement.x - 0.594) < 1e-5);
+    assert(std::abs(sb->deltaMovement.y - 0.2673) < 1e-5);
+    assert(std::abs(sb->deltaMovement.z - (-0.198)) < 1e-5);
+
+    auto noGravSb = std::make_shared<Snowball>();
+    noGravSb->setNoGravity(true);
+    noGravSb->setPos(0.5, 100.0, 0.5);
+    noGravSb->setDeltaMovement(0.0, 0.3, 0.0);
+    world.addEntity(noGravSb);
+    world.tick();
+    assert(std::abs(noGravSb->deltaMovement.y - 0.297) < 1e-5);
+  }
+
+  // 2. B-P1-13: SpectralArrow applies Glowing with configured duration.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto victim = createMob(world, "minecraft:zombie");
+    assert(victim != nullptr);
+    victim->setNoAi(true);
+    victim->setPos({3.0, 64.0, 0.5});
+    world.addEntity(victim);
+
+    auto spec = std::make_shared<SpectralArrow>();
+    spec->duration = 160;
+    spec->setPos({1.5, 65.0, 0.5});
+    spec->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(spec);
+    world.tick();
+    assert(victim->hasEffect(MobEffectId::Glowing));
+    assert(victim->getEffect(MobEffectId::Glowing)->duration == 160);
+    assert(victim->isGlowing());
+  }
+
+  // 3. B-P1-15: Snowball deals 3.0 damage to Blaze and 0.0 to non-Blaze;
+  // ThrownEgg hatches baby chickens.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto blaze = createMob(world, "minecraft:blaze");
+    assert(blaze != nullptr);
+    blaze->setNoAi(true);
+    blaze->setPos({3.0, 64.0, 0.5});
+    world.addEntity(blaze);
+    const float blazeHp0 = blaze->health();
+
+    auto sbBlaze = std::make_shared<Snowball>();
+    sbBlaze->setPos({1.5, 65.0, 0.5});
+    sbBlaze->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(sbBlaze);
+    world.tick();
+    assert(sbBlaze->isRemoved());
+    assert(std::abs((blazeHp0 - blaze->health()) - 3.0f) < 1e-4f);
+
+    auto zombie = createMob(world, "minecraft:zombie");
+    assert(zombie != nullptr);
+    zombie->setNoAi(true);
+    zombie->setPos({3.0, 64.0, 4.5});
+    world.addEntity(zombie);
+    const float zombieHp0 = zombie->health();
+
+    auto sbZombie = std::make_shared<Snowball>();
+    sbZombie->setPos({1.5, 65.0, 4.5});
+    sbZombie->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(sbZombie);
+    world.tick();
+    assert(sbZombie->isRemoved());
+    assert(std::abs(zombie->health() - zombieHp0) < 1e-4f);
+
+    // ThrownEgg hatches at least one baby chicken across 64 throws.
+    world.setSeed(12345);
+    int babyChickens = 0;
+    for (int i = 0; i < 64; ++i) {
+      auto egg = std::make_shared<ThrownEgg>();
+      egg->setPos({6.5, 64.3, 6.5});
+      egg->setDeltaMovement(0.0, -1.0, 0.0);
+      world.addEntity(egg);
+      world.tick();
+      assert(egg->isRemoved());
+    }
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:chicken") {
+        auto *mob = dynamic_cast<Mob *>(e.get());
+        assert(mob != nullptr && mob->isBaby() &&
+               mob->getAge() <= Mob::kBabyStartAge + 64);
+        ++babyChickens;
+      }
+    }
+    assert(babyChickens >= 1);
+  }
+
+  // 4. B-P1-16: ThrownExperienceBottle uses 0.07 gravity & splits XP orbs into
+  // vanilla denominations.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto xpAir = std::make_shared<ThrownExperienceBottle>();
+    xpAir->setPos(0.5, 100.0, 0.5);
+    xpAir->setDeltaMovement(0.0, 0.0, 0.0);
+    world.addEntity(xpAir);
+    world.tick();
+    assert(std::abs(xpAir->deltaMovement.y - (-0.07 * 0.99)) < 1e-5);
+    assert(std::abs(xpAir->position.y - (100.0 - 0.07 * 0.99)) < 1e-5);
+
+    world.setSeed(99);
+    int splitMultiOrbBottles = 0;
+    for (int i = 0; i < 16; ++i) {
+      World sw;
+      sw.loadChunk(0, 0);
+      buildFloor(sw, 63);
+      sw.setSeed(100 + i);
+      auto bottle = std::make_shared<ThrownExperienceBottle>();
+      bottle->setPos(4.5, 64.3, 4.5);
+      bottle->setDeltaMovement(0.0, -1.0, 0.0);
+      sw.addEntity(bottle);
+      sw.tick();
+      assert(bottle->isRemoved());
+      int orbCount = 0;
+      int totalXp = 0;
+      for (const auto &e : sw.entities) {
+        if (auto *orb = dynamic_cast<ExperienceOrb *>(e.get())) {
+          assert(orb->xpValue == 1 || orb->xpValue == 3 || orb->xpValue == 7);
+          orbCount += orb->count;
+          totalXp += orb->xpValue * orb->count;
+        }
+      }
+      assert(totalXp >= 3 && totalXp <= 11);
+      if (orbCount >= 2)
+        ++splitMultiOrbBottles;
+    }
+    assert(splitMultiOrbBottles >= 1);
+  }
+
+  // 5. B-P1-10/11/12: Water arrow damage reflects 0.6x submerged speed;
+  // Piercing I arrow damages 2 targets and survives to embed in wall behind;
+  // rejected hit bounces instead of discarding; inBlockState NBT & state-only
+  // change keeps arrow embedded.
+  {
+    struct DamageRecordProbe final : LivingEntity {
+      DamageRecordProbe() : LivingEntity("minecraft:villager") {}
+      bool hurtServer(World &, const DamageSource &, float amount) override {
+        if (reject)
+          return false;
+        ++hurtCalls;
+        lastDamage = amount;
+        return true;
+      }
+      bool reject = false;
+      int hurtCalls = 0;
+      float lastDamage = 0.0f;
+    };
+
+    // Water inertia before hit: speed 2.0 * 0.6 * baseDamage 2.0 = 2.4 -> ceil = 3.
+    {
+      World world;
+      world.loadChunk(0, 0);
+      buildFloor(world, 63);
+      for (int x = 0; x <= 6; ++x)
+        world.setBlock({x, 65, 2}, defaultState("water"), 3);
+      auto probe = std::make_shared<DamageRecordProbe>();
+      probe->setPos({3.0, 64.5, 2.5});
+      world.addEntity(probe);
+
+      auto arrow = std::make_shared<Arrow>();
+      arrow->setPos({1.5, 65.5, 2.5});
+      arrow->setDeltaMovement(2.0, 0.0, 0.0);
+      arrow->setBaseDamage(2.0);
+      world.addEntity(arrow);
+      world.tick();
+      assert(probe->hurtCalls == 1);
+      assert(std::abs(probe->lastDamage - 3.0f) < 1e-4f);
+    }
+
+    // Piercing I damages two targets and stays alive to embed in wall behind.
+    {
+      World world;
+      world.loadChunk(0, 0);
+      buildFloor(world, 63);
+      world.setBlock({6, 65, 2}, defaultState("stone"), 3);
+      auto t1 = std::make_shared<DamageRecordProbe>();
+      auto t2 = std::make_shared<DamageRecordProbe>();
+      t1->setPos({2.5, 64.5, 2.5});
+      t2->setPos({4.5, 64.5, 2.5});
+      world.addEntity(t1);
+      world.addEntity(t2);
+
+      auto arrow = std::make_shared<Arrow>();
+      arrow->setPierceLevel(1);
+      arrow->setNoGravity(true);
+      arrow->setPos({1.0, 65.5, 2.5});
+      arrow->setDeltaMovement(6.0, 0.0, 0.0);
+      world.addEntity(arrow);
+      world.tick();
+      assert(t1->hurtCalls == 1);
+      assert(t2->hurtCalls == 1);
+      assert(!arrow->isRemoved());
+      assert(arrow->isInGround());
+
+      // State-only change (redstone_lamp lit) keeps arrow embedded; breaking
+      // block releases it.
+      world.setBlock({6, 65, 2}, defaultState("redstone_lamp"), 3);
+      auto lampArrow = std::make_shared<Arrow>();
+      lampArrow->setPos({5.2, 65.5, 2.5});
+      lampArrow->setDeltaMovement(1.5, 0.0, 0.0);
+      world.addEntity(lampArrow);
+      world.tick();
+      assert(lampArrow->isInGround());
+      world.setBlock({6, 65, 2},
+                     defaultState("redstone_lamp").with("lit", "true"), 3);
+      world.tick();
+      assert(lampArrow->isInGround());
+
+      // inBlockState NBT round-trip.
+      nbt::Tag tag = nbt::Tag::makeCompound();
+      lampArrow->addAdditionalSaveData(tag);
+      assert(tag.get("inBlockState") != nullptr);
+      Arrow restored;
+      restored.setPos(lampArrow->position);
+      restored.readAdditionalSaveData(tag);
+      assert(restored.isInGround());
+
+      // Breaking support block causes arrow to fall out.
+      world.setBlock({6, 65, 2}, defaultState("air"), 3);
+      world.tick();
+      assert(!lampArrow->isInGround());
+    }
+
+    // Rejected hit bounces arrow back (~-0.1x) instead of discarding.
+    {
+      World world;
+      world.loadChunk(0, 0);
+      buildFloor(world, 63);
+      auto blocker = std::make_shared<DamageRecordProbe>();
+      blocker->reject = true;
+      blocker->setPos({3.0, 64.5, 2.5});
+      world.addEntity(blocker);
+
+      auto arrow = std::make_shared<Arrow>();
+      arrow->setPos({1.5, 65.5, 2.5});
+      arrow->setDeltaMovement(2.0, 0.0, 0.0);
+      world.addEntity(arrow);
+      world.tick();
+      assert(!arrow->isRemoved());
+      assert(arrow->deltaMovement.x < 0.0);
+    }
+  }
+
+  // 6. B-P1-14: ThrownTrident Loyalty waits until inGroundTime > 4 and
+  // Channeling does not strike on rejected entity hit.
+  {
+    struct RejectProbe final : LivingEntity {
+      RejectProbe() : LivingEntity("minecraft:villager") {}
+      bool hurtServer(World &, const DamageSource &, float) override {
+        return false;
+      }
+    };
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setWeatherParameters(0, 6000, true, true);
+    world.prepareWeather();
+
+    auto owner =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Triton");
+    owner->creative = false;
+    world.addEntity(owner);
+
+    // Loyalty delay check: embedded trident stays physical for first 4 ground ticks.
+    world.setBlock({4, 65, 0}, defaultState("stone"), 3);
+    auto loyTrident = std::make_shared<ThrownTrident>();
+    loyTrident->setOwner(owner.get());
+    loyTrident->loyalty = 3;
+    loyTrident->setPos({2.8, 65.5, 0.5});
+    loyTrident->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(loyTrident);
+    world.tick(); // embeds -> inGround=true, inGroundTime=0
+    assert(loyTrident->isInGround() && !loyTrident->noPhysics);
+    for (int t = 0; t < 4; ++t) {
+      world.tick(); // inGroundTime becomes 1, 2, 3, 4 -> still not returning
+      assert(!loyTrident->noPhysics);
+    }
+    world.tick(); // inGroundTime becomes 5 (checked at start of next tick)
+    world.tick(); // inGroundTime > 4 -> dealtDamage=true -> noPhysics=true
+    assert(loyTrident->noPhysics || loyTrident->isRemoved());
+
+    // Channeling rejected hit spawns no LightningBolt.
+    auto rejectTarget = std::make_shared<RejectProbe>();
+    rejectTarget->setPos({8.5, 64.0, 8.5});
+    world.addEntity(rejectTarget);
+    auto chTrident = std::make_shared<ThrownTrident>();
+    chTrident->setOwner(owner.get());
+    chTrident->setFiredFromWeapon(withItemEnchantment(
+        itemStack(Items::TRIDENT, 1), "minecraft:channeling", 1));
+    chTrident->setPos({7.0, 65.0, 8.5});
+    chTrident->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(chTrident);
+    world.tick();
+    bool foundBolt = false;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<LightningBolt *>(e.get()))
+        foundBolt = true;
+    }
+    assert(!foundBolt);
+  }
+
+  // 7. B-P1-18/19: Water splash rehydrates Axolotl (+1800 clamped to max),
+  // deals Magic damage to water-sensitive mob, and emits GameEvent::BlockChange
+  // when dousing campfire; splash potion enforces 20-tick cutoff.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    int blockChangeEvents = 0;
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &) {
+          if (id == GameEventId::BlockChange)
+            ++blockChangeEvents;
+        };
+
+    world.setBlock({4, 64, 4}, defaultState("campfire").with("lit", "true"), 3);
+    auto axolotl = createMob(world, "minecraft:axolotl");
+    assert(axolotl != nullptr);
+    axolotl->setPos({5.5, 64.0, 4.5});
+    axolotl->setAirSupply(1000);
+    world.addEntity(axolotl);
+
+    auto waterSplash = std::make_shared<ThrownPotion>(
+        makePotionStack("minecraft:splash_potion", "water", 1));
+    waterSplash->setPos({4.5, 65.1, 4.5});
+    waterSplash->setDeltaMovement(0.0, -1.0, 0.0);
+    world.addEntity(waterSplash);
+    world.tick();
+    assert(waterSplash->isRemoved());
+    assert(world.getBlock({4, 64, 4}).getView("lit") == "false");
+    assert(blockChangeEvents >= 1);
+    assert(axolotl->airSupply() >= 2799 && axolotl->airSupply() <= 2800);
+  }
+
+  // 8. B-P1-20: Passive Breeze deflection preserves owner, halves fireball
+  // acceleration, and deflects ShulkerBullet.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto breeze = createMob(world, "minecraft:breeze");
+    assert(breeze != nullptr);
+    breeze->setNoAi(true);
+    breeze->setPos({6.5, 64.0, 4.5});
+    world.addEntity(breeze);
+
+    auto ghast = createMob(world, "minecraft:ghast");
+    assert(ghast != nullptr);
+    ghast->setNoAi(true);
+    ghast->setPos({0.5, 70.0, 4.5});
+    world.addEntity(ghast);
+
+    auto fb = std::make_shared<LargeFireball>(1);
+    fb->setOwner(ghast.get());
+    fb->setPos({4.5, 65.0, 4.5});
+    fb->assignDirectionalMovement({1.0, 0.0, 0.0}, 0.2);
+    fb->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(fb);
+    world.tick();
+    assert(!fb->isRemoved());
+    assert(fb->deltaMovement.x < 0.0);
+    assert(fb->getOwner(world) == ghast.get());
+    assert(std::abs(fb->accelerationPower() - 0.1) < 1e-6);
+
+    auto bullet = std::make_shared<ShulkerBullet>();
+    bullet->setOwner(ghast.get());
+    bullet->setPos({4.5, 65.0, 4.5});
+    bullet->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(bullet);
+    const float breezeHpBefore = breeze->health();
+    world.tick();
+    assert(!bullet->isRemoved());
+    assert(bullet->deltaMovement.x < 0.0);
+    assert(bullet->getOwner(world) == ghast.get());
+    assert(breeze->health() == breezeHpBefore);
+    assert(!breeze->hasEffect(MobEffectId::Levitation));
+  }
+
+  // 9. B-P1-21: WindCharge moves to entity contact point BEFORE exploding.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    // Lever near tick start (x=2) vs lever at target entity (x=7).
+    world.setBlock({2, 64, 4},
+                   defaultState("lever").with("face", "floor").with("facing", "north"),
+                   3);
+    world.setBlock({7, 64, 4},
+                   defaultState("lever").with("face", "floor").with("facing", "north"),
+                   3);
+    auto target = createMob(world, "minecraft:zombie");
+    assert(target != nullptr);
+    target->setNoAi(true);
+    target->setPos({7.5, 64.0, 4.5});
+    world.addEntity(target);
+
+    auto wc = std::make_shared<WindCharge>();
+    wc->setPos({2.5, 64.5, 4.5});
+    wc->setDeltaMovement(6.0, 0.0, 0.0);
+    world.addEntity(wc);
+    world.tick();
+    assert(wc->isRemoved());
+    assert(poweredOf(world.getBlock({7, 64, 4})));
+    assert(!poweredOf(world.getBlock({2, 64, 4})));
+  }
+}
 } // namespace
 
 int main() {
@@ -853,5 +1294,6 @@ int main() {
   testPhase3VirtualHooksAndMinecartTntRailProtection();
   testEntityOopHierarchyAndVirtualDispatch();
   testBatch1PhysicsAndContainerP0Regressions();
+  testProjectiles26_1ParityP1();
   return 0;
 }

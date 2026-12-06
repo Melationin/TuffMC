@@ -10,22 +10,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numbers>
 #include <utility>
 
 namespace tuff {
 namespace {
 
 constexpr double kMaxDistanceFromLoadedChunks = 200.0;
-
-Vec3 entityLookVector(const Entity &entity) {
-  constexpr double kDegToRad = std::numbers::pi / 180.0;
-  const double pitchRad = static_cast<double>(entity.pitch) * kDegToRad;
-  const double yawRad = static_cast<double>(-entity.yaw) * kDegToRad;
-  const double cosPitch = std::cos(pitchRad);
-  return Vec3{std::sin(yawRad) * cosPitch, -std::sin(pitchRad),
-              std::cos(yawRad) * cosPitch};
-}
 
 bool isTooFarFromLoadedChunks(const World &world, Vec3 pos) {
   const Pos blockPos{static_cast<int>(std::floor(pos.x)),
@@ -86,7 +76,6 @@ void AbstractHurtingProjectile::assignDirectionalMovement(
 bool AbstractHurtingProjectile::hurtServer(World &world,
                                            const DamageSource &source,
                                            float damage) {
-  (void)world;
   (void)damage;
   if (!isDeflectable() || isRemoved()) {
     return false;
@@ -96,14 +85,18 @@ bool AbstractHurtingProjectile::hurtServer(World &world,
   if (attacker == nullptr) {
     return false;
   }
-  const Vec3 look = entityLookVector(*attacker);
-  const double lenSqr = look.lengthSqr();
-  setDeltaMovement(lenSqr > 1.0e-12 ? look.normalize() : Vec3{0.0, 0.0, 1.0});
-  ++motionRevision;
-  accelerationPower_ = kInitialAccelerationPower;
-  setOwner(attacker);
-  leftOwner_ = false;
-  return true;
+  return deflect(world, ProjectileDeflection::AimDeflect, attacker, true);
+}
+
+void AbstractHurtingProjectile::onDeflection(bool byAttack) {
+  Projectile::onDeflection(byAttack);
+  // Matches AbstractHurtingProjectile.java:180-188: active attack resets
+  // acceleration to 0.1; passive deflection halves accelerationPower.
+  if (byAttack) {
+    accelerationPower_ = kInitialAccelerationPower;
+  } else {
+    accelerationPower_ *= 0.5;
+  }
 }
 
 void AbstractHurtingProjectile::tick(World &world) {
@@ -154,8 +147,7 @@ void AbstractHurtingProjectile::tick(World &world) {
   }
 
   if (entityHit.has_value()) {
-    if (!tryDeflectEntityHit(world, *entityHit))
-      onHitEntity(world, *entityHit);
+    hitTargetOrDeflectSelf(world, *entityHit);
   } else if (blockHit.hit) {
     onHitBlock(world, blockHit);
   }

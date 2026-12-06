@@ -252,7 +252,7 @@ void ShulkerBullet::tick(World &world) {
 
   if (isAlive()) {
     if (entityHit.has_value()) {
-      onHitEntity(world, *entityHit);
+      hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
       onHitBlock(world, blockHit);
     }

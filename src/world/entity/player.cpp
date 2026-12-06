@@ -286,8 +286,10 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
     return DamageKind::SweetBerryBush;
   if (id == "minecraft:in_wall")
     return DamageKind::InWall;
-  if (id == "minecraft:outside_border" || id == "minecraft:out_of_world")
+  if (id == "minecraft:outside_border")
     return DamageKind::OutOfBorder;
+  if (id == "minecraft:out_of_world")
+    return DamageKind::FellOutOfWorld;
   if (id == "minecraft:wither")
     return DamageKind::Wither;
   if (id == "minecraft:generic_kill")
@@ -1445,6 +1447,7 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
+  setYHeadRot(newYaw);
   onGround = onGroundNow;
   if (isPassenger()) {
     return;
@@ -1464,19 +1467,22 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
        !canGlideWithChest())) {
     stopFallFlying(world);
   }
-  if (creative || spectator || flying || isInWater(world) || isInLava(world) ||
-      onClimbable(world) || hasEffect(MobEffectId::SlowFalling)) {
+  if (!isInWater()) {
+    updateFluidInteraction(world);
+  }
+  if (creative || spectator || flying || isInWater() || isInLava() ||
+      onClimbable(world) || hasEffect(MobEffectId::SlowFalling) ||
+      hasEffect(MobEffectId::Levitation)) {
     resetFallDistance();
+    if (onGroundNow)
+      lastClimbablePos_.reset();
   } else {
-    if (!onGroundNow && dy < 0.0) {
-      fallDistance += -dy;
-    }
-    if (onGroundNow) {
-      if (fallDistance > 0.0) {
-        causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
-      }
+    // Matches ServerGamePacketListenerImpl.java:1155-1161 + LivingEntity.java:363-394
+    // + Entity.java:1468-1495: accumulate landing tick descent, dispatch block fallOn,
+    // and clear fallDistance on landing or upward movement.
+    checkFallDamage(world, dy, onGroundNow);
+    if (dy > 0.0)
       resetFallDistance();
-    }
   }
   updatePlayerPose(world);
   if (!isRemoved()) {
@@ -1598,6 +1604,8 @@ void ServerPlayer::tick(World &world) {
   }
   if (!isInPowderSnow || !canFreeze())
     setTicksFrozen(std::max(0, ticksFrozen() - 2));
+  removeFrost();
+  tryAddFrost(world);
   if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
     hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
   if (!isSpectator() && world.runsNormally())
