@@ -500,15 +500,19 @@ ExplosionResult World::explode(
     destroyMode = rules.tntExplosionDropDecay ? DestroyMode::DestroyWithDecay
                                               : DestroyMode::Destroy;
     break;
+  case ExplosionInteraction::Trigger:
+    destroyMode = DestroyMode::Keep;
+    break;
   }
 
   ExplosionResult result;
   // ServerExplosion.calculateExplodedPositions.
   // TODO: generic block-entity explosion hooks.
+  LivingEntity *const indirectSource = indirectExplosionSource(*this, source);
   const DamageSource effectiveDamageSource =
       damageSource ? *damageSource
                    : DamageSource::fromKind(DamageKind::Explosion,
-                                            indirectExplosionSource(*this, source),
+                                            indirectSource,
                                             source, center);
   if (!explosionWorkspace_)
     explosionWorkspace_.reset(new ExplosionWorkspace());
@@ -728,8 +732,11 @@ ExplosionResult World::explode(
         if (distSqr > maxDistSqrGuard)
           continue;
         const double dist = std::sqrt(distSqr) / doubleRadius;
-        if (dist > 1.0 || entity->ignoreExplosion(*this))
+        if (dist > 1.0 ||
+            entity->ignoreExplosion(*this, effectiveInteraction,
+                                    indirectSource)) {
           continue;
+        }
         Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
                           ? entity->position
                           : entity->eyePosition();
@@ -752,10 +759,17 @@ ExplosionResult World::explode(
         }
         const Vec3 knockback = direction * knockbackPower;
         entity->push(knockback);
-        if (const auto *sp = dynamic_cast<const ServerPlayer *>(entity)) {
+        if (hasTag(entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
+          if (auto *proj = dynamic_cast<Projectile *>(entity)) {
+            if (effectiveDamageSource.causingEntity != nullptr)
+              proj->setOwner(effectiveDamageSource.causingEntity);
+          }
+        } else if (const auto *sp =
+                       dynamic_cast<const ServerPlayer *>(entity)) {
           if (!sp->isSpectator() && (!sp->creative || !sp->flying))
             result.hitPlayers.push_back({sp->id, knockback});
         }
+        entity->onExplosionHit(*this, source);
       }
     }
   }
@@ -912,6 +926,12 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
 
     // 2. ServerExplosion.hurtEntities (ServerExplosion.java:171-211) BEFORE
     //    interacting with blocks so block triggers cannot change exposure.
+    LivingEntity *const indirectSource = indirectExplosionSource(*this, source);
+    Entity *redirectOwner = indirectSource;
+    if (!redirectOwner) {
+      if (auto *srcProj = dynamic_cast<Projectile *>(source))
+        redirectOwner = srcProj->getOwner(*this);
+    }
     if (radius >= 1.0e-5f) {
       const double doubleRadius = static_cast<double>(radius) * 2.0;
       const double maxDistSqrGuard =
@@ -924,7 +944,8 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
                       std::floor(center.z + doubleRadius + 1.0) + 1.0};
       for (Entity *entity : entitiesIn(area)) {
         if (!entity || entity == source || entity->isRemoved() ||
-            entity->ignoreExplosion(*this)) {
+            entity->ignoreExplosion(*this, ExplosionInteraction::Trigger,
+                                    indirectSource)) {
           continue;
         }
         const double distSqr = entity->distanceToSqr(center);
@@ -937,8 +958,6 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         // SimpleExplosionDamageCalculator.getKnockbackMultiplier (SimpleExplosionDamageCalculator.java:49-52)
         const double effectiveMultiplier =
             (sp && sp->flying) ? 0.0 : static_cast<double>(knockbackMultiplier);
-        if (effectiveMultiplier == 0.0)
-          continue;
         const Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
                                 ? entity->position
                                 : entity->eyePosition();
@@ -948,7 +967,9 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         else
           dir = dir.normalize();
         const double exposure =
-            seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
+            effectiveMultiplier == 0.0
+                ? 0.0
+                : seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
         double knockbackPower = (1.0 - dist) * exposure * effectiveMultiplier;
         if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
           const double res = std::clamp(
@@ -958,29 +979,43 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         }
         const Vec3 knockback = dir * knockbackPower;
         entity->push(knockback);
-        if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying))
+        if (hasTag(entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
+          if (auto *proj = dynamic_cast<Projectile *>(entity)) {
+            if (redirectOwner != nullptr)
+              proj->setOwner(redirectOwner);
+          }
+        } else if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying)) {
           result.hitPlayers.push_back({sp->id, knockback});
+        }
+        entity->onExplosionHit(*this, source);
       }
     }
   }
 
   // 3. ServerExplosion.interactWithBlocks (ServerExplosion.java:213-224) AFTER
-  //    entity knockback.
+  //    entity knockback. Respect ServerExplosion.canTriggerBlocks
+  //    (ServerExplosion.java:298-304) for breeze wind charges when !mobGriefing.
   std::sort(toBlow.begin(), toBlow.end());
   toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
-  for (std::size_t i = toBlow.size(); i > 1; --i) {
-    const int swapTo = random.nextInt(static_cast<int>(i));
-    std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
-  }
-  result.blockCount = static_cast<int>(toBlow.size());
-  ExplosionHitContext triggerCtx;
-  triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
-  triggerCtx.sourceEntity = source;
-  for (const Pos pos : toBlow) {
-    const BlockState state = getBlock(pos);
-    if (state.isAir())
-      continue;
-    state.block().onExplosionHit(*this, pos, state, triggerCtx);
+  const bool canTrigger =
+      !(source != nullptr &&
+        source->typeName() == "minecraft:breeze_wind_charge" &&
+        !rules.mobGriefing);
+  if (canTrigger) {
+    for (std::size_t i = toBlow.size(); i > 1; --i) {
+      const int swapTo = random.nextInt(static_cast<int>(i));
+      std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+    }
+    result.blockCount = static_cast<int>(toBlow.size());
+    ExplosionHitContext triggerCtx;
+    triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
+    triggerCtx.sourceEntity = source;
+    for (const Pos pos : toBlow) {
+      const BlockState state = getBlock(pos);
+      if (state.isAir())
+        continue;
+      state.block().onExplosionHit(*this, pos, state, triggerCtx);
+    }
   }
 
   lastExplosionResult_ = result;

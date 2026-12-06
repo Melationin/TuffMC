@@ -114,6 +114,8 @@ std::string damageKindMsgId(const DamageSource &source,
   switch (source.kind) {
   case DamageKind::Fire:
     return "inFire";
+  case DamageKind::OnFire:
+    return "onFire";
   case DamageKind::Lava:
     return "lava";
   case DamageKind::HotFloor:
@@ -150,6 +152,8 @@ std::string damageKindMsgId(const DamageSource &source,
   case DamageKind::Fall:
   case DamageKind::EnderPearl:
     return "fall";
+  case DamageKind::FlyIntoWall:
+    return "flyIntoWall";
   case DamageKind::Attack:
     if (source.causingEntity)
       return source.causingEntity->isPlayer() ? "player" : "mob";
@@ -4164,6 +4168,8 @@ void Session::performRespawn() {
   }
 
   const std::uint8_t dataToKeep = world_->rules.keepInventory ? 1 : 0;
+  if (world_ && playerEntity_->isDeadOrDying())
+    playerEntity_->triggerWindChargedOnKilled(*world_);
   if (ticketTransfer && targetWorld != world_)
     ticketTransfer(spawnPos);
   playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);

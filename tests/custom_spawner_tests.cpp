@@ -570,6 +570,7 @@ void testPhantom() {
   // (d) 入睡归零 timeSinceRest。
   {
     World world(-64, 320);
+    world.setDayTime(14000);
     prepareArea(world, 0, 1, 0, 1, 69, Blocks::GRASS_BLOCK);
     auto player = spawnPlayer(world, {8.5, 70.0, 8.5});
     world.rawSetBlock(Pos{8, 70, 7}, Blocks::RED_BED.defaultState());

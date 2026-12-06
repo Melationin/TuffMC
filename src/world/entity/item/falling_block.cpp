@@ -3,6 +3,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -52,16 +53,22 @@ void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
     nbt::Tag merged = saveBlockEntityWithId(*existing);
     if (!merged.isCompound())
       merged = nbt::Tag::makeCompound();
+    const auto &existingDesc = blockEntityTypeDesc(existing->type);
+    const auto &stateDesc = blockEntityTypeDesc(state.block().blockEntityType());
+    const std::string_view forcedId =
+        !existingDesc.id.empty() ? existingDesc.id : stateDesc.id;
     for (const auto &[k, v] : blockData.asCompound()) {
       merged.put(k, v);
     }
+    // Always preserve the placed block entity's identity and coordinates so
+    // TileEntityData.id cannot replace the placed block entity type.
     merged.put("x", nbt::Tag::makeInt(pos.x));
     merged.put("y", nbt::Tag::makeInt(pos.y));
     merged.put("z", nbt::Tag::makeInt(pos.z));
-    const auto &desc = blockEntityTypeDesc(state.block().blockEntityType());
-    if (!desc.id.empty() && !merged.get("id"))
-      merged.put("id", nbt::Tag::makeString(desc.id));
-    if (auto reloaded = loadBlockEntityFromNbt(merged, state)) {
+    if (!forcedId.empty())
+      merged.put("id", nbt::Tag::makeString(forcedId));
+    if (auto reloaded = loadBlockEntityFromNbt(merged, state);
+        reloaded && reloaded->type == existing->type) {
       world.setBlockEntity(std::move(reloaded));
       world.notifyBlockEntityUpdate(pos);
       return;
@@ -117,6 +124,10 @@ FallingBlockEntity *FallingBlockEntity::fall(World &world, Pos pos,
     entity->setHurtsEntities(2.0f, 40);
   } else if (fallen.is(Blocks::POINTED_DRIPSTONE)) {
     entity->setHurtsEntities(6.0f, 40);
+  } else if (fallen.is(Blocks::SUSPICIOUS_SAND) ||
+             fallen.is(Blocks::SUSPICIOUS_GRAVEL)) {
+    // Matches BrushableBlock.tick (BrushableBlock.java:88-91).
+    entity->cancelDrop = true;
   }
   world.setBlock(pos,
                  entity_internal::isWaterFluidState(fluidStateOf(state))
@@ -187,7 +198,9 @@ void FallingBlockEntity::tick(World &world) {
       isConcrete &&
       entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));
   if (isConcrete && deltaMovement.lengthSqr() > 1.0) {
-    const auto hit = world.clipBlock(oldPosition, position, true);
+    // Matches FallingBlockEntity.java:166-173: combined COLLIDER + SOURCE_ONLY clip
+    // so an earlier dry solid collider wins over a later water source.
+    const auto hit = world.clipBlockAndSourceFluid(oldPosition, position);
     if (hit.hit &&
         entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(hit.pos)))) {
       pos = hit.pos;
@@ -205,6 +218,31 @@ void FallingBlockEntity::tick(World &world) {
     auto current = world.getBlock(pos);
     deltaMovement = deltaMovement.multiply(0.7, -0.5, 0.7);
     if (!current.is(Blocks::MOVING_PISTON)) {
+      const auto callOnBrokenAfterFall = [&]() {
+        // Matches FallingBlockEntity.callOnBrokenAfterFall (FallingBlockEntity.java:245-249),
+        // AnvilBlock.onBrokenAfterFall (AnvilBlock.java:92-97),
+        // PointedDripstoneBlock.onBrokenAfterFall (PointedDripstoneBlock.java:284-289),
+        // and BrushableBlock.onBrokenAfterFall (BrushableBlock.java:94-99).
+        if (isAnvilBlock(blockState)) {
+          if (!isSilent())
+            world.levelEvent(1029, pos, 0);
+        } else if (blockState.is(Blocks::POINTED_DRIPSTONE)) {
+          if (!isSilent())
+            world.levelEvent(1045, pos, 0);
+        } else if (blockState.is(Blocks::SUSPICIOUS_SAND) ||
+                   blockState.is(Blocks::SUSPICIOUS_GRAVEL)) {
+          const Aabb box = boundingBox();
+          const Vec3 center{(box.minX + box.maxX) * 0.5,
+                            (box.minY + box.maxY) * 0.5,
+                            (box.minZ + box.maxZ) * 0.5};
+          const Pos centerPos{static_cast<int>(std::floor(center.x)),
+                              static_cast<int>(std::floor(center.y)),
+                              static_cast<int>(std::floor(center.z))};
+          world.levelEventBlockState(2001, centerPos, blockState);
+          world.gameEvent(GameEventId::BlockDestroy, center,
+                          GameEventContext::of(this, blockState));
+        }
+      };
       if (!cancelDrop) {
         bool mayReplace = isReplaceable(current);
         bool wouldContinueFalling =
@@ -223,16 +261,12 @@ void FallingBlockEntity::tick(World &world) {
           if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
             finalState = solidifiedConcreteState(finalState);
           }
-          const auto callOnBrokenAfterFall = [&]() {
-            // Matches FallingBlockEntity.callOnBrokenAfterFall (FallingBlockEntity.java:245-249)
-            // and AnvilBlock.onBrokenAfterFall (AnvilBlock.java:92-97).
-            if (isAnvilBlock(blockState) && !isSilent()) {
-              world.levelEvent(1029, pos, 0);
-            }
-          };
           if (world.setBlock(pos, finalState, 3)) {
-            if (isAnvilBlock(finalState))
+            if (isAnvilBlock(finalState)) {
               world.log.push_back({"anvil_land", pos, finalState.name()});
+              if (!isSilent())
+                world.levelEvent(1031, pos, 0);
+            }
             if (blockData.has_value())
               restoreFallingBlockData(world, pos, finalState, *blockData);
             if (world.observers().fallingBlockLandObserver)
@@ -246,8 +280,7 @@ void FallingBlockEntity::tick(World &world) {
         } else {
           discard();
           if (dropItem && world.rules.entityDrops) {
-            if (isAnvilBlock(blockState) && !isSilent())
-              world.levelEvent(1029, pos, 0);
+            callOnBrokenAfterFall();
             spawnAtLocation(world, itemStack(blockItem(blockState), 1));
           }
         }
@@ -255,8 +288,7 @@ void FallingBlockEntity::tick(World &world) {
         if (isAnvilBlock(blockState))
           world.log.push_back({"anvil_broken", pos, blockState.name()});
         discard();
-        if (isAnvilBlock(blockState) && !isSilent())
-          world.levelEvent(1029, pos, 0);
+        callOnBrokenAfterFall();
       }
     }
   }

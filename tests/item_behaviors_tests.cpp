@@ -1094,7 +1094,9 @@ void testElytraGlidingAndFireworks() {
   // Free-flight firework via fireworkRocketUseOn + explosion AoE damage on expiry
   auto bystander = createMob(world, "minecraft:zombie");
   CHECK(bystander != nullptr);
-  bystander->setPos({10.5, 65.5, 10.5});
+  bystander->setPos({10.5, 66.0, 10.5});
+  bystander->setNoGravity(true);
+  bystander->setNoAi(true);
   world.addEntity(bystander);
 
   FireworksData fw;

@@ -122,6 +122,7 @@ public:
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
   bool isPushedByFluid() const override { return !flying; }
+  bool isAffectedByFluids() const override { return !flying; }
   bool canBeSeenAsEnemy() const override {
     return !creative && LivingEntity::canBeSeenAsEnemy();
   }
@@ -156,6 +157,9 @@ public:
   void syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
                                 int selected);
   void tick(World &world) override;
+  void travel(World &world, Vec3 input) override;
+  void jumpFromGround(World &world) override;
+  void onExplosionHit(World &world, const Entity *directSource) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   bool canHarmPlayer(const World &world, const ServerPlayer &attacker) const noexcept;
@@ -202,6 +206,7 @@ public:
   void postPiercingAttack(
       World &world, EquipmentSlot slot = EquipmentSlot::MainHand) override;
   Vec3 knownSpeed() const override;
+  Vec3 knownMovement() const;
   bool canUseGameMasterBlocks() const noexcept {
     return creative && permissionLevel >= 2;
   }

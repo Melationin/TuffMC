@@ -1,4 +1,5 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/entity/piston.hpp"
@@ -8,6 +9,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -1267,7 +1269,9 @@ void testStationaryInsideBlockEffectsAndGetOnPosParity() {
   webProbe->applyEffectsFromBlocks(world, {8.5, 64.0, 2.5}, {8.5, 64.0, 2.5});
   assert(webProbe->fallDistance == 0.0);
 
-  // 5. Stationary in water -> extinguishes fire and resets fall distance.
+  // 5. Stationary in water -> applyEffectsFromBlocks extinguishes fire only
+  //    (WaterFluid.java:87-90), while updateFluidInteraction resets fallDistance
+  //    (Entity.java:1569-1570).
   world.setBlock({10, 64, 2}, defaultState("water"), 0);
   auto waterProbe = std::make_shared<StepProbeEntity>();
   waterProbe->setPos(10.5, 64.0, 2.5);
@@ -1276,6 +1280,8 @@ void testStationaryInsideBlockEffectsAndGetOnPosParity() {
   world.addEntity(waterProbe);
   waterProbe->applyEffectsFromBlocks(world, {10.5, 64.0, 2.5}, {10.5, 64.0, 2.5});
   assert(waterProbe->remainingFireTicks <= 0);
+  assert(waterProbe->fallDistance == 4.0);
+  waterProbe->updateFluidInteraction(world);
   assert(waterProbe->fallDistance == 0.0);
 
   // 6. Stationary on oak_pressure_plate -> powers plate.
@@ -2627,6 +2633,513 @@ void testTrackAWindBurstExplosionExposureAndCodecPassengerSkip() {
   }
 }
 
+class ExplosionHookProbeEntity final : public Entity {
+public:
+  ExplosionHookProbeEntity() : Entity("minecraft:armor_stand") {}
+  bool ignoreTrigger = false;
+  bool ignoreMob = false;
+  mutable int ignoreCalls = 0;
+  mutable ExplosionInteraction lastInteraction = ExplosionInteraction::None;
+  mutable const Entity *lastIndirectSource = nullptr;
+  int explosionHitCalls = 0;
+  const Entity *lastDirectSource = nullptr;
+
+  bool ignoreExplosion(World &world, ExplosionInteraction interaction,
+                       const Entity *indirectSource) const override {
+    (void)world;
+    ++ignoreCalls;
+    lastInteraction = interaction;
+    lastIndirectSource = indirectSource;
+    if (ignoreTrigger && interaction == ExplosionInteraction::Trigger)
+      return true;
+    if (ignoreMob && interaction == ExplosionInteraction::Mob)
+      return true;
+    return false;
+  }
+
+  void onExplosionHit(World &world, const Entity *directSource) override {
+    (void)world;
+    ++explosionHitCalls;
+    lastDirectSource = directSource;
+  }
+
+  void tick(World &world) override { (void)world; }
+};
+
+void testBatch1Worker3TrackABAuditFixes() {
+  // 1. Duplicate World::addEntity rejects already-registered / duplicate-UUID
+  //    entities BEFORE mutating entity->id or tickList_ (prevents UAF).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto zombie = createMob(world, "minecraft:zombie");
+    assert(zombie != nullptr);
+    zombie->setPos(4.5, 64.0, 4.5);
+    assert(world.addEntity(zombie) == zombie);
+    const int origId = zombie->id;
+    assert(origId > 0);
+    assert(world.entitySectionManager().tickList().contains(origId));
+
+    // Re-adding same live shared_ptr returns nullptr and preserves id/tickList_.
+    assert(world.addEntity(zombie) == nullptr);
+    assert(zombie->id == origId);
+    assert(world.entities.size() == 1u);
+    assert(world.entitySectionManager().tickList().contains(origId));
+
+    // Adding a second entity with duplicate UUID returns nullptr without mutating either.
+    auto dup = createMob(world, "minecraft:zombie");
+    assert(dup != nullptr);
+    dup->uuid = zombie->uuid;
+    dup->setPos(5.5, 64.0, 5.5);
+    assert(world.addEntity(dup) == nullptr);
+    assert(dup->id == 0);
+    assert(zombie->id == origId);
+    assert(world.entities.size() == 1u);
+
+    // Discarding and ticking sweeps cleanly without leaving dangling tickList_ entry.
+    zombie->discard();
+    assert(!world.entitySectionManager().tickList().contains(origId));
+    world.tickEntities();
+    assert(world.entities.empty());
+  }
+
+  // 2. Contextual block collision shapes (PowderSnow) across axis collision,
+  //    step-up box collection, findSupportingBlock, and noCollision(entity, box).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({4, 64, 4}, Blocks::POWDER_SNOW.defaultState(), 0);
+
+    auto zombie = createMob(world, "minecraft:zombie");
+    assert(zombie != nullptr);
+    zombie->setPos(4.5, 65.0, 4.5);
+    world.addEntity(zombie);
+
+    const Aabb supportProbe =
+        zombie->boundingBox().move(0.0, -0.05, 0.0);
+    // Barefoot zombie sinks through powder snow.
+    assert(std::abs(world.collideBlocksOnAxis(1, zombie->boundingBox(), -0.2,
+                                              zombie.get()) -
+                    (-0.2)) < 1.0e-9);
+    assert(!world.findSupportingBlock(*zombie, supportProbe).has_value());
+    assert(world.noCollision(zombie.get(), supportProbe));
+
+    // Leather boots let the zombie stand on top of powder snow.
+    zombie->setItemSlot(EquipmentSlot::Feet,
+                        itemStack("minecraft:leather_boots", 1));
+    assert(std::abs(world.collideBlocksOnAxis(1, zombie->boundingBox(), -0.2,
+                                              zombie.get())) < 1.0e-9);
+    const auto support = world.findSupportingBlock(*zombie, supportProbe);
+    assert((support.has_value() && *support == Pos{4, 64, 4}));
+    std::vector<ShapeBox> boxes;
+    world.collectCollisionBoxes(supportProbe, boxes, zombie.get());
+    assert(!boxes.empty());
+    assert(!world.noCollision(zombie.get(), supportProbe));
+
+    // Descending (shift key) lets even leather-booted entities sink into powder snow.
+    zombie->setShiftKeyDown(true);
+    assert(std::abs(world.collideBlocksOnAxis(1, zombie->boundingBox(), -0.2,
+                                              zombie.get()) -
+                    (-0.2)) < 1.0e-9);
+    assert(world.noCollision(zombie.get(), supportProbe));
+  }
+
+  // 3. Hidden sections invisible to spatial queries & non-player passenger rideTick.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    buildStoneFloor(world, 2, 0);
+    auto hiddenMob = createMob(world, "minecraft:zombie");
+    assert(hiddenMob != nullptr);
+    hiddenMob->setPos(36.5, 64.0, 4.5); // chunk (2, 0)
+    world.addEntity(hiddenMob);
+
+    world.entitySectionManager().updateChunkVisibility(
+        2, 0, EntitySectionVisibility::Hidden);
+    const Aabb queryBox = hiddenMob->boundingBox().inflate(1.0);
+    assert(world.entitiesIn(queryBox).empty());
+    int flagHits = 0;
+    world.forEachEntityInFlags(
+        queryBox, static_cast<std::uint8_t>(EntitySectionFlag::Pushable),
+        [&](Entity &) { ++flagHits; });
+    assert(flagHits == 0);
+    int typeHits = 0;
+    const std::array<std::uint16_t, 1> zTypes = {
+        static_cast<std::uint16_t>(hiddenMob->type().protocolId)};
+    world.forEachEntityOfTypes(queryBox, zTypes, [&](Entity &) { ++typeHits; });
+    assert(typeHits == 0);
+
+    // Push fast path also skips hidden self section.
+    auto hiddenMob2 = createMob(world, "minecraft:zombie");
+    assert(hiddenMob2 != nullptr);
+    hiddenMob2->setPos(36.7, 64.0, 4.5);
+    world.addEntity(hiddenMob2);
+    double accX = 0.0, accZ = 0.0;
+    bool anyPush = false;
+    world.pushLivingEntities(*hiddenMob, hiddenMob->boundingBox(), true, true,
+                             false, hiddenMob.get(), hiddenMob->position.x,
+                             hiddenMob->position.z, accX, accZ, anyPush);
+    assert(!anyPush);
+
+    // Tracked visibility restores spatial query accessibility.
+    world.entitySectionManager().updateChunkVisibility(
+        2, 0, EntitySectionVisibility::Tracked);
+    assert(world.entitiesIn(queryBox).size() == 2u);
+
+    // Non-player passenger gated on tickList membership rather than extra
+    // position-readiness check (ServerLevel.java:826-841).
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5});
+    world.addEntity(boat);
+    auto rider = createMob(world, "minecraft:zombie");
+    assert(rider != nullptr);
+    rider->setPos(4.5, 64.0, 4.5);
+    world.addEntity(rider);
+    assert(rider->startRiding(*boat, true));
+    world.entitySectionManager().updateChunkVisibility(
+        0, 0, EntitySectionVisibility::Ticking);
+    world.entitySectionManager().updateChunkVisibility(
+        1, 0, EntitySectionVisibility::Ticking);
+    world.observers().entityTickPositionReady = [](Pos p) {
+      return (p.x >> 4) == 0 && (p.z >> 4) == 0;
+    };
+    // Place passenger in chunk (1, 0) while still in tickList_ and riding live boat in (0, 0).
+    rider->setPos(20.5, 64.0, 4.5);
+    assert(world.entitySectionManager().tickList().contains(rider->id));
+    const int riderTicksBefore = rider->tickCount;
+    world.tickEntities();
+    assert(rider->tickCount == riderTicksBefore + 1);
+  }
+
+  // 4. Climbing exclusion from push/cramming & virtual vehicle push (Boat/Minecart).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({5, 64, 4}, defaultState("stone"), 0);
+    world.setBlock({5, 64, 5},
+                   Blocks::LADDER.defaultState().with("facing", "south"), 0);
+    world.rules.maxEntityCramming = 1;
+
+    auto climber = createMob(world, "minecraft:zombie");
+    auto stander = createMob(world, "minecraft:zombie");
+    assert(climber != nullptr && stander != nullptr);
+    climber->setPos(5.5, 64.0, 5.5);
+    stander->setPos(6.05, 64.0, 5.5);
+    world.addEntity(climber);
+    world.addEntity(stander);
+    assert(climber->onClimbable(world));
+    assert(!stander->onClimbable(world));
+
+    double accX = 0.0, accZ = 0.0;
+    bool anyPush = false;
+    world.pushLivingEntities(*stander, stander->boundingBox(), true, true,
+                             false, stander.get(), stander->position.x,
+                             stander->position.z, accX, accZ, anyPush);
+    assert(!anyPush);
+    assert(climber->deltaMovement.lengthSqr() == 0.0);
+
+    // Virtual Boat::push hull-height gate: mob with minY > boat.minY is not pushed.
+    World boatWorld;
+    buildStoneFloor(boatWorld, 0, 0);
+    auto boat = std::make_shared<Boat>(boatWorld, Vec3{6.0, 64.0, 6.0});
+    boatWorld.addEntity(boat);
+    auto aboveMob = createMob(boatWorld, "minecraft:zombie");
+    assert(aboveMob != nullptr);
+    aboveMob->setPos(6.3, 64.25, 6.0); // overlaps boat vertically, minY > boat.minY
+    boatWorld.addEntity(aboveMob);
+    double bAccX = 0.0, bAccZ = 0.0;
+    bool bAny = false;
+    boatWorld.pushLivingEntities(*aboveMob, aboveMob->boundingBox(), true, true,
+                                 false, aboveMob.get(), aboveMob->position.x,
+                                 aboveMob->position.z, bAccX, bAccZ, bAny);
+    assert(!bAny);
+    assert(boat->deltaMovement.lengthSqr() == 0.0);
+    assert(aboveMob->deltaMovement.lengthSqr() == 0.0);
+
+    // Virtual Minecart::push asymmetric physics: minecart gets 4x impulse of mob.
+    World cartWorld;
+    buildStoneFloor(cartWorld, 0, 0);
+    auto cart = std::make_shared<Minecart>(cartWorld, Vec3{6.0, 64.0, 6.0});
+    cartWorld.addEntity(cart);
+    auto sideMob = createMob(cartWorld, "minecraft:zombie");
+    assert(sideMob != nullptr);
+    sideMob->setPos(6.4, 64.0, 6.0);
+    cartWorld.addEntity(sideMob);
+    double cAccX = 0.0, cAccZ = 0.0;
+    bool cAny = false;
+    cartWorld.pushLivingEntities(*sideMob, sideMob->boundingBox(), true, true,
+                                 false, sideMob.get(), sideMob->position.x,
+                                 sideMob->position.z, cAccX, cAccZ, cAny);
+    assert(!cAny); // Minecart::push applies directly to sideMob->deltaMovement
+    assert(cart->deltaMovement.x < -1.0e-4);
+    assert(sideMob->deltaMovement.x > 1.0e-4);
+    assert(std::abs(std::abs(cart->deltaMovement.x) -
+                    4.0 * std::abs(sideMob->deltaMovement.x)) < 1.0e-9);
+  }
+
+  // 5. Explosion ignoreExplosion(world, interaction, indirectSource), redirectable
+  //    projectile ownership transfer, and onExplosionHit callback.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 2.5}, "P");
+    world.addEntity(player);
+    auto windCharge = std::make_shared<WindCharge>();
+    windCharge->setPos(5.5, 65.0, 5.5);
+    windCharge->setOwner(player.get());
+    world.addEntity(windCharge);
+
+    auto ignoredProbe = std::make_shared<ExplosionHookProbeEntity>();
+    ignoredProbe->ignoreTrigger = true;
+    ignoredProbe->setPos(6.5, 65.0, 5.5);
+    world.addEntity(ignoredProbe);
+
+    auto hitProbe = std::make_shared<ExplosionHookProbeEntity>();
+    hitProbe->setPos(4.5, 65.0, 5.5);
+    world.addEntity(hitProbe);
+
+    auto fireball = std::make_shared<LargeFireball>();
+    fireball->setPos(5.5, 65.0, 6.5);
+    world.addEntity(fireball);
+    assert(fireball->getOwner(world) == nullptr);
+
+    world.explodeTriggerBlock(windCharge.get(), {5.5, 65.0, 5.5}, 2.0f, 1.22f);
+    assert(ignoredProbe->ignoreCalls == 1);
+    assert(ignoredProbe->lastInteraction == ExplosionInteraction::Trigger);
+    assert(ignoredProbe->lastIndirectSource == player.get());
+    assert(ignoredProbe->explosionHitCalls == 0);
+    assert(ignoredProbe->deltaMovement.lengthSqr() == 0.0);
+
+    assert(hitProbe->explosionHitCalls == 1);
+    assert(hitProbe->lastDirectSource == windCharge.get());
+    assert(hitProbe->deltaMovement.lengthSqr() > 0.0);
+    assert(fireball->getOwner(world) == player.get());
+
+    // Normal explode forwards ExplosionInteraction::Mob and indirectSource.
+    auto mob = createMob(world, "minecraft:creeper");
+    assert(mob != nullptr);
+    mob->setPos(8.5, 65.0, 5.5);
+    world.addEntity(mob);
+    auto mobProbe = std::make_shared<ExplosionHookProbeEntity>();
+    mobProbe->ignoreMob = true;
+    mobProbe->setPos(9.5, 65.0, 5.5);
+    world.addEntity(mobProbe);
+    world.explode(mob.get(), {8.5, 65.0, 5.5}, 2.0f, false, nullptr,
+                  ExplosionInteraction::Mob);
+    assert(mobProbe->lastInteraction == ExplosionInteraction::Mob);
+    assert(mobProbe->lastIndirectSource == mob.get());
+    assert(mobProbe->explosionHitCalls == 0);
+  }
+
+  // 6. World::clipEntity uses entry-face clipping (AABB.clip): starting inside
+  //    the box and moving out returns std::nullopt; entering from outside hits.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto target = createMob(world, "minecraft:zombie");
+    assert(target != nullptr);
+    target->setPos(5.5, 64.0, 5.5);
+    world.addEntity(target);
+
+    const Aabb search{2.0, 63.0, 2.0, 9.0, 67.0, 9.0};
+    // Segment starting strictly inside target box moving outward -> no hit.
+    const auto outHit = world.clipEntity(nullptr, {5.5, 64.8, 5.5},
+                                         {8.0, 64.8, 5.5}, search);
+    assert(!outHit.has_value());
+    // Segment starting outside target box entering it -> hits entry face.
+    const auto inHit = world.clipEntity(nullptr, {3.0, 64.8, 5.5},
+                                        {8.0, 64.8, 5.5}, search);
+    assert(inHit.has_value());
+    assert(inHit->entity == target.get());
+    assert(inHit->location.x < 5.5);
+  }
+
+  // 7. World::clipBlockIncludingBorder and World::clipBlockAndSourceFluid.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(20.0); // [-10, 10]
+
+    // Ray crossing out of border with no blocks hits clamped border wall.
+    const BlockHitResult borderHit = world.clipBlockIncludingBorder(
+        {5.0, 65.5, 0.5}, {15.0, 65.5, 0.5}, false, nullptr);
+    assert(borderHit.hit);
+    assert(borderHit.direction == Direction::East);
+    assert(borderHit.location.x <= 10.0 && borderHit.location.x > 9.99);
+
+    // Block inside border is hit before border.
+    world.setBlock({8, 65, 0}, defaultState("stone"), 0);
+    const BlockHitResult nearBlock = world.clipBlockIncludingBorder(
+        {5.0, 65.5, 0.5}, {15.0, 65.5, 0.5}, false, nullptr);
+    assert((nearBlock.hit && nearBlock.pos == Pos{8, 65, 0}));
+
+    // Block beyond border is superseded by border hit.
+    world.setBlock({8, 65, 0}, airState(), 0);
+    world.setBlock({12, 65, 0}, defaultState("stone"), 0);
+    const BlockHitResult farBlock = world.clipBlockIncludingBorder(
+        {5.0, 65.5, 0.5}, {15.0, 65.5, 0.5}, false, nullptr);
+    assert(farBlock.hit && farBlock.location.x <= 10.0);
+
+    // clipBlockAndSourceFluid tests both block collision and source fluid shapes.
+    world.setBlock({4, 65, 4}, Blocks::WATER.defaultState(), 0);
+    const BlockHitResult fluidHit = world.clipBlockAndSourceFluid(
+        {4.5, 67.5, 4.5}, {4.5, 64.5, 4.5});
+    assert((fluidHit.hit && fluidHit.pos == Pos{4, 65, 4}));
+
+    world.setBlock({4, 66, 4}, defaultState("stone"), 0);
+    const BlockHitResult solidFirst = world.clipBlockAndSourceFluid(
+        {4.5, 67.5, 4.5}, {4.5, 64.5, 4.5});
+    assert((solidFirst.hit && solidFirst.pos == Pos{4, 66, 4}));
+  }
+
+  // 8. Player TNT ignition via flint_and_steel propagates owner to PrimedTnt.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.setBlock({4, 64, 4}, Blocks::TNT.defaultState(), 0);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 2.5}, "Ign");
+    world.addEntity(player);
+
+    ItemStack flint = itemStack("minecraft:flint_and_steel", 1);
+    ItemUseOnParams params;
+    params.clickedPos = {4, 64, 4};
+    params.clickedFace = Direction::Up;
+    params.player = player.get();
+    assert(flint.item() != nullptr);
+    const ItemUseResult useRes = flint.item()->useOn(world, flint, params);
+    assert(useRes.outcome == InteractionOutcome::Success);
+    assert(world.getBlock({4, 64, 4}).isAir());
+    PrimedTnt *primed = nullptr;
+    for (const auto &ent : world.entities) {
+      if (auto *t = dynamic_cast<PrimedTnt *>(ent.get()))
+        primed = t;
+    }
+    assert(primed != nullptr);
+    assert(primed->getOwner(world) == player.get());
+  }
+
+  // 9. Codec symmetry (occupied minecart with custom DisplayState/DisplayOffset,
+  //    ownerless named TNT), wrong-type Passengers diagnostic propagation, and
+  //    list-form text component CustomName.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+
+    // Occupied minecart with custom DisplayState & DisplayOffset.
+    auto cart = std::make_shared<Minecart>(world, Vec3{4.5, 64.0, 4.5});
+    cart->customDisplayBlock = defaultState("redstone_block");
+    cart->displayOffset = 12;
+    world.addEntity(cart);
+    auto rider = createMob(world, "minecraft:zombie");
+    assert(rider != nullptr);
+    rider->setPos(4.5, 64.0, 4.5);
+    world.addEntity(rider);
+    assert(rider->startRiding(*cart, true));
+
+    // Ownerless named + glowing + tagged PrimedTnt.
+    auto tnt = std::make_shared<PrimedTnt>(world, Vec3{6.5, 64.0, 4.5});
+    tnt->setCustomName(std::string("BoomBox"));
+    tnt->setGlowingTag(true);
+    tnt->setInvulnerable(true);
+    tnt->commandTags.insert("special_tnt");
+    world.addEntity(tnt);
+
+    const auto snap = world.snapshotChunkItemEntities(0, 0);
+    assert(!snap.hasUnsupported);
+    assert(snap.records.size() == 2u);
+    nbt::RootTag chunkRoot = entity_codec::emptyEntityRoot(0, 0);
+    std::string patchErr;
+    assert(entity_codec::patchEntitySequence(chunkRoot, snap.records, patchErr));
+    const auto decodedChunk =
+        entity_codec::decodeEntityChunk(entity_codec::encodeEntityChunk(chunkRoot));
+    assert(decodedChunk.status == entity_codec::DecodeStatus::Ok);
+    assert(decodedChunk.records.size() == 2u);
+    for (const auto &rec : decodedChunk.records) {
+      assert(std::holds_alternative<entity_codec::GeneralEntityData>(rec.payload));
+    }
+
+    World restoreWorld;
+    buildStoneFloor(restoreWorld, 0, 0);
+    bool restoredCart = false;
+    bool restoredTnt = false;
+    for (const auto &rec : decodedChunk.records) {
+      const auto &gen = std::get<entity_codec::GeneralEntityData>(rec.payload);
+      const auto mat = entity_codec::decodeEntityNbt(restoreWorld, gen.tag);
+      assert(mat.status == entity_codec::DecodeStatus::Ok && mat.entity);
+      if (auto *mc = dynamic_cast<Minecart *>(mat.entity.get())) {
+        assert(mc->customDisplayBlock == defaultState("redstone_block"));
+        assert(mc->displayOffset == 12);
+        assert(mc->getPassengers().size() == 1u);
+        restoredCart = true;
+      } else if (auto *pt = dynamic_cast<PrimedTnt *>(mat.entity.get())) {
+        assert(pt->customName() == std::optional<std::string>("BoomBox"));
+        assert(pt->hasGlowingTag());
+        assert(pt->isInvulnerable());
+        assert(pt->commandTags.contains("special_tnt"));
+        restoredTnt = true;
+      }
+    }
+    assert(restoredCart && restoredTnt);
+
+    // Wrong-type Passengers (TAG_String) treated as empty with non-fatal
+    // diagnostic propagated through decodeGeneralEntityChunk.
+    nbt::RootTag badPassRoot = entity_codec::emptyEntityRoot(0, 0);
+    nbt::Tag boatTag = nbt::Tag::makeCompound();
+    boatTag.put("id", nbt::Tag::makeString("minecraft:oak_boat"));
+    boatTag.put("UUID", nbt::Tag::makeIntArray({71, 72, 73, 74}));
+    boatTag.put("Pos", nbt::Tag::makeList(
+                           6, {nbt::Tag::makeDouble(4.5),
+                               nbt::Tag::makeDouble(64.0),
+                               nbt::Tag::makeDouble(4.5)}));
+    boatTag.put("Motion", nbt::Tag::makeList(
+                              6, {nbt::Tag::makeDouble(0.0),
+                                  nbt::Tag::makeDouble(0.0),
+                                  nbt::Tag::makeDouble(0.0)}));
+    boatTag.put("Rotation", nbt::Tag::makeList(
+                                5, {nbt::Tag::makeFloat(0.0f),
+                                    nbt::Tag::makeFloat(0.0f)}));
+    boatTag.put("Passengers", nbt::Tag::makeString("not_a_list"));
+    badPassRoot.value.get("Entities")->asList().push_back(std::move(boatTag));
+    const auto genChunk = entity_codec::decodeGeneralEntityChunk(
+        restoreWorld, nbt::writeRoot(badPassRoot));
+    assert(genChunk.status == entity_codec::DecodeStatus::Ok);
+    assert(genChunk.roots.size() == 1u);
+    assert(genChunk.roots[0]->typeName() == "minecraft:oak_boat");
+    assert(genChunk.roots[0]->getPassengers().empty());
+    assert(!genChunk.detail.empty());
+
+    // List-form text components (ComponentSerialization.java:74-81).
+    const nbt::Tag emptyList = nbt::Tag::makeList(8);
+    assert(!DataFixer::textComponentTagToString(emptyList).has_value());
+    const nbt::Tag plainList = nbt::Tag::makeList(
+        8, {nbt::Tag::makeString("Big "), nbt::Tag::makeString("Boss")});
+    assert(DataFixer::textComponentTagToString(plainList) ==
+           std::optional<std::string>("Big Boss"));
+    nbt::Tag namedMobTag = nbt::Tag::makeCompound();
+    namedMobTag.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    namedMobTag.put("UUID", nbt::Tag::makeIntArray({81, 82, 83, 84}));
+    namedMobTag.put("Pos", nbt::Tag::makeList(
+                               6, {nbt::Tag::makeDouble(4.5),
+                                   nbt::Tag::makeDouble(64.0),
+                                   nbt::Tag::makeDouble(4.5)}));
+    namedMobTag.put("Motion", nbt::Tag::makeList(
+                                  6, {nbt::Tag::makeDouble(0.0),
+                                      nbt::Tag::makeDouble(0.0),
+                                      nbt::Tag::makeDouble(0.0)}));
+    namedMobTag.put("Rotation", nbt::Tag::makeList(
+                                    5, {nbt::Tag::makeFloat(0.0f),
+                                        nbt::Tag::makeFloat(0.0f)}));
+    namedMobTag.put("CustomName", plainList);
+    const auto namedMob =
+        entity_codec::decodeEntityNbt(restoreWorld, namedMobTag);
+    assert(namedMob.status == entity_codec::DecodeStatus::Ok && namedMob.entity);
+    assert(namedMob.entity->customName() ==
+           std::optional<std::string>("Big Boss"));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2663,5 +3176,6 @@ int main() {
   testTrackAStepUpWorldBorderAndFallResetClip();
   testTrackACrammingTeamRulesAndSectionVisibility();
   testTrackAWindBurstExplosionExposureAndCodecPassengerSkip();
+  testBatch1Worker3TrackABAuditFixes();
   return 0;
 }

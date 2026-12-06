@@ -16,6 +16,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -331,13 +332,13 @@ void testBoatsItemFramesEndCrystalAndXpOrbs() {
   assert(crystal->isRemoved());
   assert(world.diagnostics().explosionStats.explosions == explosionsBefore + 1);
 
-  // ExperienceOrb merges nearby compatible orbs cleanly.
+  // ExperienceOrb merges nearby compatible orbs cleanly (modulo-40 bucket).
   auto orb1 = std::make_shared<ExperienceOrb>(world, Vec3{10.5, 64.0, 10.5}, 5);
   auto orb2 = std::make_shared<ExperienceOrb>(world, Vec3{10.6, 64.0, 10.5}, 5);
   orb1->deltaMovement = {};
   orb2->deltaMovement = {};
-  world.addEntity(orb1);
-  world.addEntity(orb2);
+  world.addEntityWithId(orb1, 100);
+  world.addEntityWithId(orb2, 140);
   for (int i = 0; i < 45; ++i)
     world.tick();
   assert(orb1->isRemoved() || orb2->isRemoved());
@@ -1632,6 +1633,563 @@ void testTrackBP1P2PhysicsProjectileVehicleParity() {
     assert(std::abs(boatDismount.y - 64.0) < 1e-6);
   }
 }
+
+void testBatch1Worker4TrackBReauditParity() {
+  // 1. N-P0-1: Saturating splash & cloud duration scaling avoids int overflow UB.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto target = createMob(world, "minecraft:zombie");
+    assert(target != nullptr);
+    target->setNoAi(true);
+    target->setPos({4.5, 64.0, 4.5});
+    world.addEntity(target);
+
+    ItemComponentData splashComp;
+    splashComp.potionCustomEffects.push_back(
+        MobEffectInstance{MobEffectId::Speed, 1200, 0});
+    splashComp.extraComponents["minecraft:potion_duration_scale"] =
+        nbt::Tag::makeFloat(2000000.0f);
+    ItemStack splashStack = withItemComponents(
+        itemStack(Items::SPLASH_POTION, 1), std::move(splashComp));
+    auto splash = std::make_shared<ThrownPotion>(std::move(splashStack));
+    splash->setPos({4.5, 64.3, 4.5});
+    splash->setDeltaMovement(0.0, -1.0, 0.0);
+    world.addEntity(splash);
+    world.tick();
+    assert(splash->isRemoved());
+    const MobEffectInstance *spd = target->getEffect(MobEffectId::Speed);
+    assert(spd != nullptr);
+    assert(spd->duration >= std::numeric_limits<int>::max() - 1);
+
+    auto cloudTarget = createMob(world, "minecraft:zombie");
+    assert(cloudTarget != nullptr);
+    cloudTarget->setNoAi(true);
+    cloudTarget->setPos({10.5, 64.0, 4.5});
+    world.addEntity(cloudTarget);
+    auto cloud = std::make_shared<AreaEffectCloud>(Vec3{10.5, 64.0, 4.5});
+    cloud->setWaitTime(0);
+    cloud->setDuration(100);
+    cloud->setPotionDurationScale(2000000.0f);
+    cloud->addEffect(MobEffectInstance{MobEffectId::Speed, 1200, 0});
+    world.addEntity(cloud);
+    for (int t = 0; t < 6; ++t)
+      world.tick();
+    const MobEffectInstance *cloudSpd =
+        cloudTarget->getEffect(MobEffectId::Speed);
+    assert(cloudSpd != nullptr);
+    assert(cloudSpd->duration >= std::numeric_limits<int>::max() - 5);
+  }
+
+  // 2. N-P0-2: FallingBlock TileEntityData.id must NOT replace placed BlockEntity type.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    auto fb = std::make_shared<FallingBlockEntity>(world, Vec3{4.5, 64.5, 4.5},
+                                                   defaultState("chest"));
+    ItemStack sword = itemStack(Items::IRON_SWORD, 1);
+    nbt::Tag entry = encodeItemStackNbt(sword);
+    entry.put("Slot", nbt::Tag::makeByte(2));
+    nbt::Tag itemsList = nbt::Tag::makeList(10);
+    itemsList.asList().push_back(std::move(entry));
+    nbt::Tag tile = nbt::Tag::makeCompound();
+    tile.put("id", nbt::Tag::makeString("minecraft:barrel"));
+    tile.put("x", nbt::Tag::makeInt(999));
+    tile.put("y", nbt::Tag::makeInt(999));
+    tile.put("z", nbt::Tag::makeInt(999));
+    tile.put("Items", std::move(itemsList));
+    fb->blockData = std::move(tile);
+    world.addEntity(fb);
+    for (int t = 0; t < 15 && !fb->isRemoved(); ++t)
+      world.tick();
+    assert(fb->isRemoved());
+    assert(world.getBlock({4, 64, 4}).is(Blocks::CHEST));
+    auto be = world.getBlockEntity({4, 64, 4});
+    assert(be != nullptr && be->type == BlockEntityType::Chest);
+    assert(be->pos == (Pos{4, 64, 4}));
+    auto container = world.containerEntity({4, 64, 4});
+    assert(container != nullptr &&
+           container->getItem(2).is(Items::IRON_SWORD));
+  }
+
+  // 3. B-P1-8: ExperienceOrb follow cache, half-eye aim, mod-40 pre-move merge,
+  // saved-Y bounce, and OnFire immunity.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    // 3a. Modulo-40 pre-move merge on tickCount % 20 == 1.
+    auto orbA = std::make_shared<ExperienceOrb>(world, Vec3{2.5, 64.0, 2.5}, 7);
+    auto orbNonMatch =
+        std::make_shared<ExperienceOrb>(world, Vec3{2.5, 64.0, 2.5}, 7);
+    auto orbMatch =
+        std::make_shared<ExperienceOrb>(world, Vec3{2.5, 64.0, 2.5}, 7);
+    orbA->deltaMovement = {};
+    orbNonMatch->deltaMovement = {};
+    orbMatch->deltaMovement = {};
+    world.addEntityWithId(orbA, 300);
+    world.addEntityWithId(orbNonMatch, 301);
+    world.addEntityWithId(orbMatch, 340);
+    world.tick(); // tickCount becomes 1 -> 1 % 20 == 1
+    assert(!orbNonMatch->isRemoved());
+    assert(orbA->isRemoved() || orbMatch->isRemoved());
+    assert((orbA->isRemoved() ? orbMatch->count : orbA->count) == 2);
+    assert(!orbNonMatch->hurt(world, DamageKind::OnFire, 5.0f));
+    orbA->discard();
+    orbNonMatch->discard();
+    orbMatch->discard();
+
+    // 3b. Half-eye aim & cached follow player (does not switch to closer player
+    // while cached player remains within 8 blocks).
+    auto playerA =
+        std::make_shared<ServerPlayer>(world, Vec3{8.5, 64.0, 4.5}, "PlayerA");
+    world.addEntity(playerA);
+    const double halfEyeY = playerA->position.y + playerA->eyeHeight() / 2.0;
+    auto aimOrb = std::make_shared<ExperienceOrb>(
+        world, Vec3{4.5, halfEyeY, 4.5}, 5);
+    aimOrb->setNoGravity(true);
+    aimOrb->deltaMovement = {};
+    world.addEntity(aimOrb);
+    aimOrb->tick(world);
+    assert(aimOrb->deltaMovement.x > 0.0);
+    assert(std::abs(aimOrb->deltaMovement.y) < 1e-6);
+
+    // Add closer PlayerB in the -X direction; orb keeps following cached PlayerA.
+    auto playerB =
+        std::make_shared<ServerPlayer>(world, Vec3{3.0, 64.0, 4.5}, "PlayerB");
+    world.addEntity(playerB);
+    aimOrb->deltaMovement = {};
+    aimOrb->tick(world);
+    assert(aimOrb->deltaMovement.x > 0.0);
+
+    // Move PlayerA outside 8-block radius -> orb switches to PlayerB (-X).
+    const Vec3 oldPlayerAPos = playerA->position;
+    playerA->setPos({25.0, 64.0, 4.5});
+    world.synchronizeEntityAfterMove(*playerA, oldPlayerAPos);
+    aimOrb->deltaMovement = {};
+    aimOrb->tick(world);
+    assert(aimOrb->deltaMovement.x < 0.0);
+
+    // 3c. Saved-Y bounce: falling orb bounces with -oldYd * 0.4 on landing.
+    auto bounceOrb =
+        std::make_shared<ExperienceOrb>(world, Vec3{12.5, 64.1, 12.5}, 5);
+    bounceOrb->deltaMovement = {0.0, -0.5, 0.0};
+    world.addEntity(bounceOrb);
+    bounceOrb->tick(world);
+    // Gravity (-0.03) applied before move -> oldYd = -0.53 -> bounce = +0.212.
+    assert(bounceOrb->verticalCollisionBelow);
+    assert(std::abs(bounceOrb->deltaMovement.y - (0.53 * 0.4)) < 1e-5);
+  }
+
+  // 4. B-P1-33: Mob::doHurtTarget weapon attack bonus, full knockback + 0.6x
+  // attacker slowdown, and Mace smash effects.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    auto attacker = createMob(world, "minecraft:zombie");
+    auto victim = createMob(world, "minecraft:zombie");
+    assert(attacker != nullptr && victim != nullptr);
+    attacker->setNoAi(true);
+    victim->setNoAi(true);
+    attacker->setPos({4.5, 64.0, 4.5});
+    victim->setPos({4.5, 64.0, 6.0});
+    attacker->yaw = 0.0f; // facing +Z
+    attacker->deltaMovement = {1.0, 0.0, 1.0};
+    victim->deltaMovement = {};
+    victim->onGround = true;
+    ItemStack kbSword = withItemEnchantment(itemStack(Items::IRON_SWORD, 1),
+                                            "minecraft:knockback", 1);
+    attacker->setItemSlot(EquipmentSlot::MainHand, std::move(kbSword));
+    world.addEntity(attacker);
+    world.addEntity(victim);
+
+    const float hpBefore = victim->health();
+    assert(attacker->doHurtTarget(world, *victim));
+    // Zombie base attack (3) + iron_sword bonus (6) = 9, minus zombie 2 armor
+    // (~0.92x -> ~8.28 damage, strictly > 5 compared to old bare-hand 3 dmg).
+    assert((hpBefore - victim->health()) > 6.0f);
+    // Attacker horizontal speed scaled by 0.6 on extra knockback.
+    assert(std::abs(attacker->deltaMovement.x - 0.6) < 1e-6);
+    assert(std::abs(attacker->deltaMovement.z - 0.6) < 1e-6);
+    // Full knockback (1.0, not 0.5) pushes victim strongly along +Z.
+    assert(victim->deltaMovement.z > 0.9);
+
+    // Mace smash from Mob::doHurtTarget triggers MaceSmash bonus & AoE wave.
+    int smashEvents = 0;
+    world.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+      if (ev.type == LevelEvents::PARTICLES_SMASH_ATTACK)
+        ++smashEvents;
+    };
+    auto maceMob = createMob(world, "minecraft:zombie");
+    auto maceVictim = createMob(world, "minecraft:iron_golem");
+    auto bystander = createMob(world, "minecraft:zombie");
+    assert(maceMob != nullptr && maceVictim != nullptr && bystander != nullptr);
+    maceMob->setNoAi(true);
+    maceVictim->setNoAi(true);
+    bystander->setNoAi(true);
+    maceMob->setPos({10.5, 66.0, 10.5});
+    maceVictim->setPos({10.5, 64.0, 10.5});
+    bystander->setPos({12.0, 64.0, 10.5});
+    maceVictim->onGround = true;
+    maceMob->fallDistance = 4.0;
+    maceMob->deltaMovement = {0.0, -0.5, 0.0};
+    maceMob->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::MACE, 1));
+    world.addEntity(maceMob);
+    world.addEntity(maceVictim);
+    world.addEntity(bystander);
+    const float golemHp0 = maceVictim->health();
+    assert(maceMob->doHurtTarget(world, *maceVictim));
+    // Base (3) + Mace (5) + 4-block fall smash (14) = 22 damage.
+    assert((golemHp0 - maceVictim->health()) >= 20.0f);
+    assert(maceMob->deltaMovement.y >= 0.01);
+    assert(smashEvents >= 1);
+    assert(bystander->deltaMovement.x > 0.1 && bystander->deltaMovement.y > 0.5);
+  }
+
+  // 5. B-P1-31 & B-P1-32: Mob negative pickupDelay, 5-tick boat Jump flag
+  // disable/re-enable, and NoAI player-controlled mount travel.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    // 5a. Negative pickupDelay (-1) is picked up by Mob::aiStep.
+    auto looter = createMob(world, "minecraft:zombie");
+    assert(looter != nullptr);
+    looter->setNoAi(true);
+    looter->setCanPickUpLoot(true);
+    looter->setPos({2.5, 64.0, 2.5});
+    world.addEntity(looter);
+    auto negItem = std::make_shared<ItemEntity>(
+        world, Vec3{2.5, 64.0, 2.5}, itemStack(Items::IRON_SWORD, 1), Vec3{},
+        RestoreFromStorageTag{});
+    negItem->pickupDelay = -1;
+    world.addEntity(negItem);
+    world.tick();
+    assert(negItem->isRemoved());
+    assert(looter->getItemBySlot(EquipmentSlot::MainHand).is(Items::IRON_SWORD));
+
+    // 5b. 5-tick control flags: mob riding a Boat disables Goal::Flag::Jump.
+    auto boat = std::make_shared<Boat>(world, Vec3{6.5, 64.0, 6.5});
+    auto passengerMob = createMob(world, "minecraft:zombie");
+    assert(passengerMob != nullptr);
+    passengerMob->setNoAi(true);
+    passengerMob->setPos({6.5, 64.0, 6.5});
+    world.addEntity(boat);
+    world.addEntity(passengerMob);
+    assert(passengerMob->startRiding(*boat, true));
+    for (int t = 0; t < 5; ++t)
+      world.tick();
+    assert((passengerMob->goalSelector().disabledFlags() &
+            static_cast<Goal::GoalFlags>(Goal::Flag::Jump)) != 0);
+    assert((passengerMob->goalSelector().disabledFlags() &
+            static_cast<Goal::GoalFlags>(Goal::Flag::Move)) == 0);
+    passengerMob->stopRiding();
+    for (int t = 0; t < 5; ++t)
+      world.tick();
+    assert((passengerMob->goalSelector().disabledFlags() &
+            static_cast<Goal::GoalFlags>(Goal::Flag::Jump)) == 0);
+
+    // 5c. NoAI saddled horse controlled by a player passenger still executes travel.
+    auto horse = std::make_shared<Horse>();
+    horse->setTamed(true);
+    horse->setItemSlot(EquipmentSlot::Saddle, itemStack(Items::SADDLE, 1));
+    horse->setNoAi(true);
+    horse->setPos({10.5, 64.0, 10.5});
+    horse->onGround = true;
+    horse->yaw = 0.0f; // +Z forward
+    horse->setSpeed(0.25f);
+    auto rider =
+        std::make_shared<ServerPlayer>(world, Vec3{10.5, 64.0, 10.5}, "Jockey");
+    world.addEntity(horse);
+    world.addEntity(rider);
+    assert(rider->startRiding(*horse, true));
+    assert(horse->getControllingPassenger().get() == rider.get());
+    rider->zza = 1.0f;
+    const double startZ = horse->position.z;
+    world.tick();
+    assert(horse->position.z > startZ + 0.01);
+  }
+
+  // 6. B-P1-4: ItemEntity explicit damage type resistance & wind-burst ignoreExplosion.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    ItemComponentData cactusResComp;
+    nbt::Tag dr = nbt::Tag::makeCompound();
+    dr.put("types", nbt::Tag::makeString("minecraft:cactus"));
+    cactusResComp.extraComponents["minecraft:damage_resistant"] = std::move(dr);
+    ItemStack cactusResStack = withItemComponents(
+        itemStack(Items::PAPER, 1), std::move(cactusResComp));
+    auto itemEnt = std::make_shared<ItemEntity>(
+        world, Vec3{4.5, 64.0, 4.5}, std::move(cactusResStack), Vec3{},
+        RestoreFromStorageTag{});
+    world.addEntity(itemEnt);
+    assert(!itemEnt->hurt(world, DamageKind::Cactus, 10.0f));
+    assert(!itemEnt->isRemoved());
+    assert(itemEnt->hurt(world, DamageKind::Lava, 10.0f));
+    assert(itemEnt->isRemoved());
+
+    ItemComponentData fireResComp;
+    nbt::Tag drFire = nbt::Tag::makeCompound();
+    drFire.put("types", nbt::Tag::makeString("#minecraft:is_fire"));
+    fireResComp.extraComponents["minecraft:damage_resistant"] =
+        std::move(drFire);
+    auto fireItem = std::make_shared<ItemEntity>(
+        world, Vec3{5.5, 64.0, 4.5},
+        withItemComponents(itemStack(Items::PAPER, 1), std::move(fireResComp)),
+        Vec3{}, RestoreFromStorageTag{});
+    world.addEntity(fireItem);
+    assert(!fireItem->hurt(world, DamageKind::OnFire, 10.0f));
+    assert(!fireItem->isRemoved());
+
+    auto wc = std::make_shared<WindCharge>();
+    assert(fireItem->ignoreExplosion(world, ExplosionInteraction::Trigger,
+                                     nullptr));
+    assert(fireItem->ignoreExplosion(world, ExplosionInteraction::None,
+                                     wc.get()));
+    // Live wind-burst trigger explosion does not push ItemEntity.
+    fireItem->deltaMovement = {};
+    world.explodeTriggerBlock(wc.get(), Vec3{5.0, 64.0, 4.5}, 2.0f, 1.22f);
+    assert(fireItem->deltaMovement.lengthSqr() < 1e-12);
+    world.rules.mobGriefing = false;
+    assert(fireItem->ignoreExplosion(world, ExplosionInteraction::Mob, nullptr));
+    assert(!fireItem->ignoreExplosion(world, ExplosionInteraction::Tnt, nullptr));
+  }
+
+  // 7. B-P1-7 & N-P2-1: FallingBlockEntity clipBlockAndSourceFluid, anvil 1031,
+  // dripstone 1045, and brushable 2001 + BlockDestroy + drop suppression.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    std::vector<LevelEventBroadcast> levelEvents;
+    int blockDestroyGameEvents = 0;
+    world.observers().levelEventObserver =
+        [&](const LevelEventBroadcast &ev) { levelEvents.push_back(ev); };
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &) {
+          if (id == GameEventId::BlockDestroy)
+            ++blockDestroyGameEvents;
+        };
+
+    // 7a. Fast concrete powder sweep passing dry stone at y=67 BEFORE water
+    // source at y=65: combined collider/source-fluid clip hits stone first so
+    // it must NOT solidify into the water source behind the solid wall.
+    world.setBlock({2, 65, 2}, defaultState("water"), 3);
+    world.setBlock({2, 67, 2}, defaultState("stone"), 3);
+    auto powder = std::make_shared<FallingBlockEntity>(
+        world, Vec3{2.5, 69.5, 2.5}, defaultState("red_concrete_powder"));
+    powder->noPhysics = true;
+    powder->deltaMovement = {0.0, -5.0, 0.0};
+    world.addEntity(powder);
+    world.tick();
+    assert(!powder->isRemoved());
+    assert(world.getBlock({2, 65, 2}).is(Blocks::WATER));
+    powder->discard();
+
+    // 7b. Normal non-silent anvil landing emits 1031; silent anvil does not.
+    levelEvents.clear();
+    auto anvil = std::make_shared<FallingBlockEntity>(
+        world, Vec3{4.5, 64.5, 4.5}, defaultState("anvil"));
+    world.addEntity(anvil);
+    for (int t = 0; t < 15 && !anvil->isRemoved(); ++t)
+      world.tick();
+    assert(anvil->isRemoved());
+    assert(world.getBlock({4, 64, 4}).is(Blocks::ANVIL));
+    bool got1031 = false;
+    for (const auto &ev : levelEvents)
+      if (ev.type == LevelEvents::SOUND_ANVIL_LAND)
+        got1031 = true;
+    assert(got1031);
+
+    levelEvents.clear();
+    auto silentAnvil = std::make_shared<FallingBlockEntity>(
+        world, Vec3{5.5, 64.5, 4.5}, defaultState("anvil"));
+    silentAnvil->setSilent(true);
+    world.addEntity(silentAnvil);
+    for (int t = 0; t < 15 && !silentAnvil->isRemoved(); ++t)
+      world.tick();
+    for (const auto &ev : levelEvents)
+      assert(ev.type != LevelEvents::SOUND_ANVIL_LAND);
+
+    // 7c. Pointed dripstone breaking emits 1045.
+    levelEvents.clear();
+    world.setBlock({7, 64, 4}, defaultState("torch"), 3);
+    auto drip = std::make_shared<FallingBlockEntity>(
+        world, Vec3{7.5, 64.5, 4.5}, defaultState("pointed_dripstone"));
+    drip->dropItem = true;
+    world.addEntity(drip);
+    for (int t = 0; t < 15 && !drip->isRemoved(); ++t)
+      world.tick();
+    assert(drip->isRemoved());
+    bool got1045 = false;
+    for (const auto &ev : levelEvents)
+      if (ev.type == LevelEvents::SOUND_POINTED_DRIPSTONE_LAND)
+        got1045 = true;
+    assert(got1045);
+
+    // 7d. Brushable block (suspicious_sand) disables drop, breaks on landing,
+    // emits 2001 + GameEvent::BlockDestroy, and drops no item.
+    levelEvents.clear();
+    blockDestroyGameEvents = 0;
+    world.setBlock({9, 66, 4}, Blocks::SUSPICIOUS_SAND.defaultState(), 3);
+    auto *brushFb = FallingBlockEntity::fall(
+        world, {9, 66, 4}, Blocks::SUSPICIOUS_SAND.defaultState());
+    assert(brushFb != nullptr && brushFb->cancelDrop);
+    std::shared_ptr<Entity> brushKeepAlive = brushFb->shared_from_this();
+    const std::size_t itemsBefore = [&]() {
+      std::size_t n = 0;
+      for (const auto &e : world.entities)
+        if (e && !e->isRemoved() && e->isItemEntity())
+          ++n;
+      return n;
+    }();
+    for (int t = 0; t < 20 && !brushKeepAlive->isRemoved(); ++t)
+      world.tick();
+    assert(brushKeepAlive->isRemoved());
+    assert(world.getBlock({9, 64, 4}).isAir());
+    bool got2001 = false;
+    for (const auto &ev : levelEvents)
+      if (ev.type == LevelEvents::PARTICLES_DESTROY_BLOCK)
+        got2001 = true;
+    assert(got2001);
+    assert(blockDestroyGameEvents >= 1);
+    std::size_t itemsAfter = 0;
+    for (const auto &e : world.entities)
+      if (e && !e->isRemoved() && e->isItemEntity())
+        ++itemsAfter;
+    assert(itemsAfter == itemsBefore);
+  }
+
+  // 8. N-P1-6: PrimedTnt with usedPortal=true protects NETHER_PORTAL with 0 resistance.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    // Frame the Z-axis nether portal with obsidian so neighbor shape updates
+    // from nearby destroyed blocks do not collapse the portal.
+    world.rawSetBlock({5, 63, 5}, Blocks::OBSIDIAN.defaultState());
+    world.rawSetBlock({5, 65, 5}, Blocks::OBSIDIAN.defaultState());
+    world.rawSetBlock({5, 64, 4}, Blocks::OBSIDIAN.defaultState());
+    world.rawSetBlock({5, 64, 6}, Blocks::OBSIDIAN.defaultState());
+    world.rawSetBlock({5, 64, 5},
+                      Blocks::NETHER_PORTAL.defaultState().with("axis", "z"));
+    world.rawSetBlock({6, 64, 5}, Blocks::DIRT.defaultState());
+    auto portalTnt =
+        std::make_shared<PrimedTnt>(world, Vec3{4.5, 64.0, 5.5}, Vec3{});
+    portalTnt->fuse = 1;
+    portalTnt->usedPortal = true;
+    world.addEntity(portalTnt);
+    world.tick();
+    assert(portalTnt->isRemoved());
+    assert(world.getBlock({5, 64, 5}).is(Blocks::NETHER_PORTAL));
+    assert(world.getBlock({6, 64, 5}).isAir());
+
+    // Without usedPortal, NETHER_PORTAL is destroyed normally.
+    auto normalTnt =
+        std::make_shared<PrimedTnt>(world, Vec3{4.5, 64.0, 5.5}, Vec3{});
+    normalTnt->fuse = 1;
+    normalTnt->usedPortal = false;
+    world.addEntity(normalTnt);
+    world.tick();
+    assert(world.getBlock({5, 64, 5}).isAir());
+  }
+
+  // 9. B-P1-19, B-P2-4, N-P1-9, N-P2-2: ThrownPotion & potion.cpp fixes.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    // 9a. B-P1-19: Radial horizontal knockback direction away from impact.
+    auto waterPot = std::make_shared<ThrownPotion>(
+        makePotionStack("minecraft:splash_potion", "water", 1));
+    waterPot->setPos({4.0, 64.0, 4.0});
+    auto blaze = createMob(world, "minecraft:blaze");
+    assert(blaze != nullptr);
+    blaze->setPos({6.0, 64.0, 7.0});
+    const auto kbDir = waterPot->calculateHorizontalHurtKnockbackDirection(
+        *blaze, DamageSource::fromKind(DamageKind::Magic, nullptr, waterPot.get()));
+    assert(kbDir.has_value());
+    assert(std::abs(kbDir->first - 2.0) < 1e-6);
+    assert(std::abs(kbDir->second - 3.0) < 1e-6);
+
+    // 9b. N-P2-2: 2007 vs 2002 uses base potion's instant flag, not custom effects.
+    std::vector<int> splashEventTypes;
+    world.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+      if (ev.type == LevelEvents::PARTICLES_SPELL_POTION_SPLASH ||
+          ev.type == LevelEvents::PARTICLES_INSTANT_POTION_SPLASH) {
+        splashEventTypes.push_back(ev.type);
+      }
+    };
+    ItemComponentData customInstantComp;
+    customInstantComp.potionId = "minecraft:swiftness";
+    customInstantComp.potionCustomEffects.push_back(
+        MobEffectInstance{MobEffectId::InstantDamage, 1, 0});
+    auto customInstantPot = std::make_shared<ThrownPotion>(withItemComponents(
+        itemStack(Items::SPLASH_POTION, 1), std::move(customInstantComp)));
+    customInstantPot->setPos({4.5, 64.3, 4.5});
+    customInstantPot->setDeltaMovement(0.0, -1.0, 0.0);
+    world.addEntity(customInstantPot);
+    world.tick();
+    assert(!splashEventTypes.empty());
+    assert(splashEventTypes.back() ==
+           LevelEvents::PARTICLES_SPELL_POTION_SPLASH);
+
+    auto baseInstantPot = std::make_shared<ThrownPotion>(
+        makePotionStack("minecraft:splash_potion", "healing", 1));
+    baseInstantPot->setPos({6.5, 64.3, 4.5});
+    baseInstantPot->setDeltaMovement(0.0, -1.0, 0.0);
+    world.addEntity(baseInstantPot);
+    world.tick();
+    assert(splashEventTypes.back() ==
+           LevelEvents::PARTICLES_INSTANT_POTION_SPLASH);
+
+    // 9c. B-P2-4: Removed minecraft:potion_duration_scale leaves cloud at 1.0f.
+    ItemStack removedScaleLingering = withRemovedItemComponent(
+        makePotionStack("minecraft:lingering_potion", "swiftness", 1),
+        "minecraft:potion_duration_scale");
+    auto ling = std::make_shared<ThrownLingeringPotion>(
+        std::move(removedScaleLingering));
+    ling->setPos({10.5, 64.3, 10.5});
+    ling->setDeltaMovement(0.0, -1.0, 0.0);
+    world.addEntity(ling);
+    world.tick();
+    assert(ling->isRemoved());
+    AreaEffectCloud *spawnedCloud = nullptr;
+    for (const auto &e : world.entities) {
+      if (auto *c = dynamic_cast<AreaEffectCloud *>(e.get())) {
+        spawnedCloud = c;
+      }
+    }
+    assert(spawnedCloud != nullptr);
+    assert(std::abs(spawnedCloud->potionDurationScale() - 1.0f) < 1e-6f);
+
+    // 9d. N-P1-9: Zero instant damage (amplifier 31) wakes sleeping target.
+    world.setBlock({12, 64, 12},
+                   defaultState("red_bed").with("part", "head"), 3);
+    auto sleeper = createMob(world, "minecraft:villager");
+    assert(sleeper != nullptr);
+    sleeper->setNoAi(true);
+    world.addEntity(sleeper);
+    sleeper->startSleeping(world, {12, 64, 12});
+    assert(sleeper->isSleeping());
+    const float sleeperHp = sleeper->health();
+    const std::array<MobEffectInstance, 1> zeroHarm{
+        MobEffectInstance{MobEffectId::InstantDamage, 1, 31}};
+    applyPotionEffects(world, *sleeper, zeroHarm, nullptr, nullptr, 1.0);
+    assert(!sleeper->isSleeping());
+    assert(std::abs(sleeper->health() - sleeperHp) < 1e-6f);
+  }
+}
 } // namespace
 
 int main() {
@@ -1645,5 +2203,6 @@ int main() {
   testBatch1PhysicsAndContainerP0Regressions();
   testProjectiles26_1ParityP1();
   testTrackBP1P2PhysicsProjectileVehicleParity();
+  testBatch1Worker4TrackBReauditParity();
   return 0;
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace tuff {
 namespace {
@@ -125,13 +126,24 @@ std::vector<MobEffectInstance> AreaEffectCloud::collectScaledEffects() const {
   std::vector<MobEffectInstance> raw = collectPotionEffects(tmp);
   std::vector<MobEffectInstance> scaled;
   scaled.reserve(raw.size());
+  constexpr double kMaxInt =
+      static_cast<double>(std::numeric_limits<int>::max());
   for (const MobEffectInstance &eff : raw) {
-    if (mobEffectDef(eff.effect).instantaneous || eff.isInfiniteDuration()) {
+    if (mobEffectDef(eff.effect).instantaneous || eff.isInfiniteDuration() ||
+        eff.duration == 0) {
       scaled.push_back(eff);
     } else {
-      const int dur = std::max(
-          1, static_cast<int>(std::round(static_cast<float>(eff.duration) *
-                                         potionDurationScale_)));
+      // Matches MobEffectInstance.withScaledDuration (MobEffectInstance.java:190-198)
+      // with Java-compatible saturating int conversion (no float-to-int UB).
+      const double v = std::floor(static_cast<double>(eff.duration) *
+                                  static_cast<double>(potionDurationScale_));
+      int dur = 1;
+      if (std::isnan(v) || v <= 1.0)
+        dur = 1;
+      else if (v >= kMaxInt)
+        dur = std::numeric_limits<int>::max();
+      else
+        dur = static_cast<int>(v);
       scaled.emplace_back(eff.effect, dur, eff.amplifier, eff.ambient,
                           eff.visible, eff.showIcon);
     }

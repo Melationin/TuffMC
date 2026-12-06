@@ -54,6 +54,31 @@ bool isSupportedGeneralMinecartId(std::string_view id) {
          id == "minecraft:command_block_minecart";
 }
 
+bool hasExtendedGeneralBaseFields(const nbt::Tag &entry) {
+  if (entry.contains("CustomName") || entry.contains("CustomNameVisible") ||
+      entry.contains("NoGravity") || entry.contains("Silent") ||
+      entry.contains("Glowing") || entry.contains("Invisible") ||
+      entry.contains("HasVisualFire") || entry.contains("TicksFrozen") ||
+      entry.contains("Tags")) {
+    return true;
+  }
+  if (const nbt::Tag *passengers = field(entry, "Passengers");
+      passengers && passengers->isList() && !passengers->asList().empty() &&
+      passengers->listElementType() == 10) {
+    return true;
+  }
+  if (const nbt::Tag *invulnerable = field(entry, "Invulnerable");
+      invulnerable && invulnerable->isByte() && invulnerable->asNumber() != 0) {
+    return true;
+  }
+  if (const nbt::Tag *portalCooldown = field(entry, "PortalCooldown");
+      portalCooldown && portalCooldown->isInt() &&
+      portalCooldown->asNumber() != 0) {
+    return true;
+  }
+  return false;
+}
+
 bool isItemGeneralRecord(const nbt::Tag &entry) {
   const nbt::Tag *id = required(entry, "id", 8);
   if (!id || id->asStringView() != "minecraft:item")
@@ -66,38 +91,28 @@ bool isItemGeneralRecord(const nbt::Tag &entry) {
       return true;
     }
   }
-  return entry.contains("CustomName") || entry.contains("CustomNameVisible") ||
-         entry.contains("NoGravity") || entry.contains("Silent") ||
-         entry.contains("Glowing") || entry.contains("Invisible") ||
-         entry.contains("HasVisualFire") || entry.contains("TicksFrozen") ||
-         entry.contains("Tags") || entry.contains("Passengers");
+  return hasExtendedGeneralBaseFields(entry);
 }
 
-bool isOccupiedMinecartGeneralRecord(const nbt::Tag &entry) {
+bool isMinecartGeneralRecord(const nbt::Tag &entry) {
   const nbt::Tag *id = required(entry, "id", 8);
   if (!id || id->asStringView() != "minecraft:minecart")
     return false;
-  const nbt::Tag *passengers = field(entry, "Passengers");
-  if (!passengers || !passengers->isList() || passengers->asList().empty() ||
-      passengers->listElementType() != 10) {
-    return false;
-  }
-  if (field(entry, "DisplayState"))
-    return false;
-  if (const nbt::Tag *displayOffset = field(entry, "DisplayOffset");
-      displayOffset &&
-      (!displayOffset->isInt() || displayOffset->asNumber() != 6)) {
-    return false;
-  }
-  return true;
+  // Occupied minecarts (non-empty compound Passengers) — including those with
+  // custom DisplayState/DisplayOffset — and minecarts with extended base fields
+  // route symmetrically through GeneralEntityData, while unoccupied custom
+  // DisplayState/DisplayOffset minecarts still reject in decodeMinecart.
+  return hasExtendedGeneralBaseFields(entry);
 }
 
-bool isOwnedTntGeneralRecord(const nbt::Tag &entry) {
+bool isTntGeneralRecord(const nbt::Tag &entry) {
   const nbt::Tag *id = required(entry, "id", 8);
   if (!id || id->asStringView() != "minecraft:tnt")
     return false;
   const nbt::Tag *owner = field(entry, "owner");
-  return owner && owner->isIntArray() && owner->asInts().size() == 4;
+  if (owner && owner->isIntArray() && owner->asInts().size() == 4)
+    return true;
+  return hasExtendedGeneralBaseFields(entry);
 }
 
 bool finiteFloatList(const nbt::Tag *tag, std::size_t size,
@@ -786,7 +801,7 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
     const nbt::Tag *id = required(entry, "id", 8);
     std::string error;
     if (id && id->asStringView() == "minecraft:tnt" &&
-        !isOwnedTntGeneralRecord(entry)) {
+        !isTntGeneralRecord(entry)) {
       TntEntityData entity;
       if (!decodeTnt(entry, result.chunkX, result.chunkZ, entity, error)) {
         result.status = DecodeStatus::Unsupported;
@@ -802,7 +817,7 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       continue;
     }
     if (id && id->asStringView() == "minecraft:minecart" &&
-        !isOccupiedMinecartGeneralRecord(entry)) {
+        !isMinecartGeneralRecord(entry)) {
       MinecartEntityData entity;
       if (!decodeMinecart(entry, result.chunkX, result.chunkZ, entity,
                            error)) {
@@ -837,8 +852,8 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
     if (id && (isSupportedMobType(id->asStringView()) ||
                isSupportedGeneralMinecartId(id->asStringView()) ||
                isItemGeneralRecord(entry) ||
-               isOccupiedMinecartGeneralRecord(entry) ||
-               isOwnedTntGeneralRecord(entry))) {
+               isMinecartGeneralRecord(entry) ||
+               isTntGeneralRecord(entry))) {
       // S-1 + Audit #7：受支持生物、4 种功能矿车与带组件/扩展状态的掉落物保留完整实体标签，
       // 后台线程只做「UUID/坐标/类型」这类与实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
       // 因此未知字段或非法组件会在安装阶段显式失败，而不是在后台被静默丢弃。

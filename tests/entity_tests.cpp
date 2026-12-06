@@ -224,7 +224,10 @@ void itemRegistryAndDrops() {
 }
 void itemFluids() {
   World water;
-  water.loadChunk(0, 0);
+  // Load 1-block horizontal halo around (0, 62, 0) (EntityFluidInteraction.java:42).
+  for (int cx = -1; cx <= 0; ++cx)
+    for (int cz = -1; cz <= 0; ++cz)
+      water.loadChunk(cx, cz);
   water.rawSetBlock({0, 62, 0}, defaultState("water"));
   auto wet = std::make_shared<ItemEntity>(
       water, Vec3{0.5, 62.5, 0.5}, itemStack("minecraft:white_carpet", 1),
@@ -233,7 +236,9 @@ void itemFluids() {
   water.tick();
   require(wet->isInWater(water), "item detects water");
   World lava;
-  lava.loadChunk(0, 0);
+  for (int cx = -1; cx <= 0; ++cx)
+    for (int cz = -1; cz <= 0; ++cz)
+      lava.loadChunk(cx, cz);
   lava.rawSetBlock({0, 61, 0}, defaultState("smooth_stone"));
   lava.rawSetBlock({0, 62, 0}, defaultState("lava"));
   auto hot = std::make_shared<ItemEntity>(
@@ -1844,6 +1849,176 @@ void hitGroundSupportingStateAndMountDismountVibrations() {
   jumper->stopRiding();
   require(events.empty(), "dismounting during unload emits no EntityDismount");
 }
+
+void airborneSubEpsNoFalseLanding() {
+  auto world = floorWorld();
+  auto zombie = createMob(world, "minecraft:zombie");
+  // Airborne half a block above stone floor at y=63 (floor is inside the
+  // padded all-air probe box, but does NOT intersect the swept AABB).
+  zombie->setPos(0.5, 64.5, 0.5);
+  zombie->onGround = false;
+  zombie->fallDistance = 6.0;
+  world.addEntity(zombie);
+
+  zombie->move(world, MoverType::Self, {0.0, -1.0e-8, 0.0});
+  require(!zombie->verticalCollision && !zombie->verticalCollisionBelow &&
+              !zombie->onGround,
+          "sub-EPS downward move in empty swept space must not falsely land");
+  require(zombie->fallDistance >= 6.0,
+          "sub-EPS airborne move preserves fallDistance without landing");
+  require(close(zombie->position.y, 64.5 - 1.0e-8, 1.0e-12),
+          "sub-EPS airborne move preserves exact Y displacement");
+
+  // Even 5e-8 above the floor (still strictly above top=64.0 after -1e-8),
+  // tryCollideSupportingBlockY and resolveAxis must not falsely clip to 0.
+  zombie->setPos(0.5, 64.0 + 5.0e-8, 0.5);
+  zombie->onGround = false;
+  zombie->move(world, MoverType::Self, {0.0, -1.0e-8, 0.0});
+  require(!zombie->verticalCollision && !zombie->verticalCollisionBelow &&
+              !zombie->onGround,
+          "sub-EPS move stopping strictly above floor top must stay airborne");
+
+  // Positive control: flush on stone floor at y=64.0 DOES collide on -1e-8.
+  zombie->setPos(0.5, 64.0, 0.5);
+  zombie->onGround = false;
+  zombie->move(world, MoverType::Self, {0.0, -1.0e-8, 0.0});
+  require(zombie->verticalCollision && zombie->verticalCollisionBelow &&
+              zombie->onGround,
+          "sub-EPS downward move flush on solid floor still lands");
+}
+
+void fluidUnloadedHorizontalHaloSkipsUpdate() {
+  World world;
+  world.loadChunk(0, 0);
+  world.rawSetBlock({0, 64, 5}, defaultState("water"));
+  world.rawSetBlock({4, 64, 5}, defaultState("water"));
+  world.rawSetBlock({15, 64, 5}, defaultState("water"));
+
+  // Interior block (4, 64, 5): 1-block halo lies wholly inside loaded chunk (0, 0).
+  auto probe = std::make_shared<ItemEntity>(
+      world, Vec3{4.5, 64.0, 5.5}, itemStack("minecraft:stone", 1),
+      Vec3{0.0, 0.0, 0.0});
+  world.addEntity(probe);
+  require(probe->updateFluidInteraction(world) && probe->isInWater(),
+          "interior water updates normally when only chunk (0,0) is loaded");
+
+  // West edge (0, 64, 5): box lies strictly inside chunk (0,0), but 1-block
+  // horizontal halo reaches unloaded chunk (-1, 0) -> must return early.
+  probe->setPos(0.5, 64.0, 5.5);
+  require(!probe->updateFluidInteraction(world) && !probe->isInWater() &&
+              close(probe->fluidHeight(false), 0.0),
+          "water at west chunk border skips update while (-1,0) halo is unloaded");
+
+  // Loading (-1, 0) completes the 1-block halo for (0, 64, 5).
+  world.loadChunk(-1, 0);
+  require(probe->updateFluidInteraction(world) && probe->isInWater() &&
+              probe->fluidHeight(false) > 0.5,
+          "water at west chunk border updates once (-1,0) halo chunk is loaded");
+
+  // East edge (15, 64, 5): halo reaches unloaded chunk (1, 0) -> must skip.
+  probe->setPos(15.5, 64.0, 5.5);
+  require(!probe->updateFluidInteraction(world) && !probe->isInWater() &&
+              close(probe->fluidHeight(false), 0.0),
+          "water at east chunk border skips update while (1,0) halo is unloaded");
+
+  world.loadChunk(1, 0);
+  require(probe->updateFluidInteraction(world) && probe->isInWater() &&
+              probe->fluidHeight(false) > 0.5,
+          "water at east chunk border updates once (1,0) halo chunk is loaded");
+}
+
+void hitGroundReportsPostFallOnAirWhenSupportingBlockBroken() {
+  auto world = floorWorld();
+  world.rules.mobGriefing = true;
+  world.setBlock({0, 63, 0}, defaultState("sand"), 0);
+  world.setBlock({0, 64, 0}, defaultState("turtle_egg").with("eggs", "1"), 0);
+
+  struct CapturedHitGround {
+    Entity *source = nullptr;
+    std::optional<BlockState> state;
+  };
+  std::vector<CapturedHitGround> hitGroundEvents;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                            const GameEventContext &ctx) {
+    if (id == GameEventId::HitGround)
+      hitGroundEvents.push_back({ctx.sourceEntity, ctx.affectedState});
+  };
+
+  auto pig = createMob(world, "minecraft:pig");
+  require(pig != nullptr, "pig created for turtle egg HitGround test");
+  world.addEntity(pig);
+
+  bool brokeEgg = false;
+  for (int attempt = 0; attempt < 64 && !brokeEgg; ++attempt) {
+    hitGroundEvents.clear();
+    pig->setPos(0.5, 65.5, 0.5);
+    pig->onGround = false;
+    pig->mainSupportingBlockPos.reset();
+    pig->fallDistance = 2.0;
+    pig->move(world, MoverType::Self, {0.0, -1.5, 0.0});
+    if (world.getBlock({0, 64, 0}).isAir()) {
+      brokeEgg = true;
+      require(pig->mainSupportingBlockPos == std::optional<Pos>{Pos{0, 64, 0}},
+              "landing on turtle_egg records (0,64,0) as mainSupportingBlockPos");
+      require(!hitGroundEvents.empty() &&
+                  hitGroundEvents.back().source == pig.get() &&
+                  hitGroundEvents.back().state.has_value() &&
+                  hitGroundEvents.back().state->isAir(),
+              "HitGround reports post-fallOn air state after final turtle egg breaks");
+    }
+  }
+  require(brokeEgg, "pig landing on final turtle egg breaks it within 64 tries");
+}
+
+void sweptWaterInsideBlockDoesNotResetFallDistance() {
+  auto world = floorWorld();
+  world.setBlock({2, 64, 0}, defaultState("water"), 0);
+
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos(2.4, 64.0, 0.5);
+  zombie->oldPosition = {1.6, 64.0, 0.5};
+  zombie->fallDistance = 9.0;
+  zombie->igniteForTicks(100);
+  world.addEntity(zombie);
+
+  zombie->applyEffectsFromBlocks(world, {1.6, 64.0, 0.5}, {2.4, 64.0, 0.5});
+  require(zombie->remainingFireTicks <= 0 && !zombie->isOnFire(),
+          "swept water inside-fluid effect still extinguishes fire");
+  require(close(zombie->fallDistance, 9.0),
+          "swept water inside-fluid effect does NOT reset fallDistance");
+}
+
+void baseTickPeriodicFireUsesOnFireDamageKind() {
+  struct DamageKindProbe final : public Entity {
+    std::vector<std::pair<DamageKind, float>> hits;
+    explicit DamageKindProbe() : Entity("minecraft:pig") {}
+    void tick(World &) override {}
+    bool hurt(World &, DamageKind kind, float amount) override {
+      hits.emplace_back(kind, amount);
+      return true;
+    }
+  };
+
+  auto world = floorWorld();
+  auto probe = std::make_shared<DamageKindProbe>();
+  probe->setPos(0.5, 64.0, 0.5);
+  world.addEntity(probe);
+
+  // Periodic burning in Entity::baseTick (remainingFireTicks % 20 == 0, not in lava)
+  // must use DamageKind::OnFire (Entity.java:553-555).
+  probe->igniteForTicks(40);
+  probe->baseTick(world);
+  require(probe->hits.size() == 1 && probe->hits[0].first == DamageKind::OnFire &&
+              close(probe->hits[0].second, 1.0),
+          "Entity::baseTick periodic burning deals DamageKind::OnFire");
+
+  // Direct fire block contact still deals DamageKind::Fire (BaseFireBlock.java).
+  probe->hits.clear();
+  probe->applyFireBlockEffect(world, 1.0f);
+  require(probe->hits.size() == 1 && probe->hits[0].first == DamageKind::Fire &&
+              close(probe->hits[0].second, 1.0),
+          "applyFireBlockEffect still deals DamageKind::Fire");
+}
 } // namespace
 
 int main() {
@@ -1904,6 +2079,11 @@ int main() {
     insideBlockAxisOrderAndCustomShape();
     smallVerticalCollisionAndNonAuthoritativeGround();
     hitGroundSupportingStateAndMountDismountVibrations();
+    airborneSubEpsNoFalseLanding();
+    fluidUnloadedHorizontalHaloSkipsUpdate();
+    hitGroundReportsPostFallOnAirWhenSupportingBlockBroken();
+    sweptWaterInsideBlockDoesNotResetFallDistance();
+    baseTickPeriodicFireUsesOnFireDamageKind();
     std::cout << "entity tests passed\n";
     return 0;
   } catch (const std::exception &e) {

@@ -23,6 +23,8 @@ public:
   bool hurt(World &world, DamageKind kind, float damage) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
+  bool ignoreExplosion(World &world, ExplosionInteraction interaction,
+                       const Entity *indirectSource) const override;
   void playerTouch(World &world, ServerPlayer &player) override;
   void setThrower(const Entity *e) {
     thrower = e ? std::optional<EntityUuid>{e->uuid} : std::nullopt;

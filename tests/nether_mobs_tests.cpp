@@ -365,7 +365,8 @@ void testGhastBehavior() {
   // Deflect the LargeFireball back into the Ghast (player facing -X, yaw = +90).
   player->yaw = 90.0f;
   player->pitch = 0.0f;
-  shotFireball->setPos(ghast->position.x + 1.0, ghast->position.y + 2.0,
+  // Place fireball just outside the 4-wide Ghast's +X face so entry-face AABB.clip hits.
+  shotFireball->setPos(ghast->position.x + 2.5, ghast->position.y + 2.0,
                        ghast->position.z);
   N1_CHECK(shotFireball->hurtServer(
       world, DamageSource::fromKind(DamageKind::PlayerAttack, player.get(),

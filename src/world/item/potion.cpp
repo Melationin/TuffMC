@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -160,6 +162,20 @@ std::string canonicalPotionId(std::string_view name) {
   return std::string("minecraft:") + std::string(name);
 }
 
+int saturateDoubleToInt(double value) noexcept {
+  if (std::isnan(value))
+    return 0;
+  constexpr double kMinInt =
+      static_cast<double>(std::numeric_limits<int>::min());
+  constexpr double kMaxInt =
+      static_cast<double>(std::numeric_limits<int>::max());
+  if (value <= kMinInt)
+    return std::numeric_limits<int>::min();
+  if (value >= kMaxInt)
+    return std::numeric_limits<int>::max();
+  return static_cast<int>(value);
+}
+
 } // namespace
 
 std::span<const PotionDef> allPotions() {
@@ -293,29 +309,32 @@ void applyPotionEffects(World &world, LivingEntity &target,
       if (isHarm == inverted) {
         const std::int32_t base =
             static_cast<std::int32_t>(std::uint32_t{4} << shift);
-        const int amount = static_cast<int>(
+        const int amount = saturateDoubleToInt(
             durationScale * static_cast<double>(base) + 0.5);
         target.heal(static_cast<float>(std::max(amount, 0)));
       } else {
         const std::int32_t base =
             static_cast<std::int32_t>(std::uint32_t{6} << shift);
-        const int amount = static_cast<int>(
+        const int amount = saturateDoubleToInt(
             durationScale * static_cast<double>(base) + 0.5);
-        if (amount > 0) {
-          target.hurtServer(
-              world,
-              DamageSource::fromKind(DamageKind::Magic, causing, source),
-              static_cast<float>(amount));
-        }
+        // Matches HealOrHarmMobEffect.java:40-45 & LivingEntity.java:1166-1185:
+        // always invoke hurtServer even when amount == 0 (e.g. amplifier 31) so
+        // sleeping targets still wake up.
+        target.hurtServer(
+            world,
+            DamageSource::fromKind(DamageKind::Magic, causing, source),
+            static_cast<float>(amount));
       }
     } else if (mobEffectDef(effect.effect).instantaneous) {
       target.addEffect(effect, causing);
     } else {
       const int scaledDuration =
-          effect.isInfiniteDuration()
-              ? MobEffectInstance::kInfiniteDuration
-              : static_cast<int>(
-                    durationScale * static_cast<double>(effect.duration) + 0.5);
+          (effect.isInfiniteDuration() || effect.duration == 0)
+              ? effect.duration
+              : std::max(0, saturateDoubleToInt(
+                                durationScale *
+                                    static_cast<double>(effect.duration) +
+                                0.5));
       const int minDuration = (durationScale < 1.0) ? 20 : 0;
       if (effect.isInfiniteDuration() || scaledDuration > minDuration) {
         MobEffectInstance scaled(effect.effect, scaledDuration,

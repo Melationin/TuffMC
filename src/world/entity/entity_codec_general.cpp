@@ -554,7 +554,8 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       ent->setCustomName(std::move(*text));
     } else {
       out.status = DecodeStatus::Corrupt;
-      out.detail = "entity CustomName must be TAG_String or text component compound";
+      out.detail =
+          "entity CustomName must be TAG_String, text component compound, or non-empty list";
       return out;
     }
   }
@@ -574,29 +575,36 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
 
   if (const nbt::Tag *passengers = field(tag, "Passengers")) {
     if (!passengers->isList()) {
-      out.status = DecodeStatus::Corrupt;
-      out.detail = "entity Passengers must be TAG_List";
-      out.entity.reset();
-      out.entities.clear();
-      return out;
-    }
-    for (const nbt::Tag &pTag : passengers->asList()) {
-      DecodedGeneralEntity child =
-          decodeEntityRecursive(world, pTag, depth + 1);
-      if (child.status != DecodeStatus::Ok || !child.entity) {
-        // Matches EntityType.loadPassengersRecursive (EntityType.java:1467-1477):
-        // skip only the failing/unrecognized passenger subtree and retain the
-        // valid root vehicle and valid sibling passengers.
+      // Matches ValueInput.childrenList / EntityType.loadPassengersRecursive:
+      // treat a wrong-type Passengers field as empty with a non-fatal
+      // diagnostic instead of rejecting the valid root entity.
+      if (!out.detail.empty())
+        out.detail += "; ";
+      out.detail += "ignored non-list Passengers field";
+    } else {
+      for (const nbt::Tag &pTag : passengers->asList()) {
+        DecodedGeneralEntity child =
+            decodeEntityRecursive(world, pTag, depth + 1);
+        if (child.status != DecodeStatus::Ok || !child.entity) {
+          // Matches EntityType.loadPassengersRecursive (EntityType.java:1467-1477):
+          // skip only the failing/unrecognized passenger subtree and retain the
+          // valid root vehicle and valid sibling passengers.
+          if (!child.detail.empty()) {
+            if (!out.detail.empty())
+              out.detail += "; ";
+            out.detail += "skipped passenger: " + child.detail;
+          }
+          continue;
+        }
         if (!child.detail.empty()) {
           if (!out.detail.empty())
             out.detail += "; ";
-          out.detail += "skipped passenger: " + child.detail;
+          out.detail += child.detail;
         }
-        continue;
+        child.entity->startRiding(*ent, true, false);
+        for (auto &owned : child.entities)
+          out.entities.push_back(std::move(owned));
       }
-      child.entity->startRiding(*ent, true, false);
-      for (auto &owned : child.entities)
-        out.entities.push_back(std::move(owned));
     }
   }
 
@@ -659,6 +667,11 @@ decodeGeneralEntityChunk(World &world, std::span<const std::uint8_t> bytes) {
       result.roots.clear();
       result.entities.clear();
       return result;
+    }
+    if (!decoded.detail.empty()) {
+      if (!result.detail.empty())
+        result.detail += "; ";
+      result.detail += decoded.detail;
     }
     result.roots.push_back(std::move(decoded.entity));
     for (auto &owned : decoded.entities)

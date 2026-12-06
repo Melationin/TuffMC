@@ -74,11 +74,25 @@ void PrimedTnt::tick(World &world) {
   --fuse;
   if (fuse <= 0) {
     discard();
-    if (world.rules.tntExplodes)
+    if (world.rules.tntExplodes) {
+      // Matches PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR (PrimedTnt.java:41-53, 123-136).
+      static constexpr ExplosionDamageCalculator kUsedPortalDamageCalculator{
+          nullptr,
+          [](void *, const World &, Pos, const BlockState &state,
+             const FluidState &,
+             std::optional<float> defaultResistance) -> std::optional<float> {
+            return state.is(Blocks::NETHER_PORTAL) ? std::nullopt
+                                                   : defaultResistance;
+          },
+          [](void *, const World &, Pos, const BlockState &state,
+             float) -> bool { return !state.is(Blocks::NETHER_PORTAL); },
+      };
       // Entity.getY(0.0625) scales by the TNT's bounding-box height.
-      world.explode(this,
-                    {position.x, position.y + type().height * 0.0625, position.z},
-                    explosionPower, false, nullptr, ExplosionInteraction::Tnt);
+      world.explode(
+          this, {position.x, position.y + type().height * 0.0625, position.z},
+          explosionPower, false, nullptr, ExplosionInteraction::Tnt,
+          usedPortal ? &kUsedPortalDamageCalculator : nullptr);
+    }
   } else {
     updateFluidInteraction(world);
   }

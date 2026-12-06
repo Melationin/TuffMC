@@ -105,7 +105,8 @@ void ExperienceOrb::syncDataFields() {
 }
 
 bool ExperienceOrb::hurt(World &, DamageKind kind, float amount) {
-  if (kind == DamageKind::Fire || kind == DamageKind::Lava)
+  if (kind == DamageKind::Fire || kind == DamageKind::OnFire ||
+      kind == DamageKind::Lava)
     return false;
   health -= static_cast<int>(amount);
   if (health <= 0)
@@ -121,42 +122,83 @@ void ExperienceOrb::mergeOrb(ExperienceOrb &other) {
   other.discard();
 }
 
-void ExperienceOrb::scanForEntities(World &world) {
+void ExperienceOrb::scanForMerges(World &world) {
+  // Matches ExperienceOrb.scanForMerges + canMerge (ExperienceOrb.java:181-187, 217-229).
   const Aabb box = boundingBox().inflate(0.5);
   for (Entity *e : world.entitiesIn(box)) {
     if (auto *orb = dynamic_cast<ExperienceOrb *>(e)) {
-      if (orb != this && !orb->isRemoved() && orb->xpValue == xpValue &&
-          orb->id > id) {
+      if (orb != this && !orb->isRemoved() && ((orb->id - id) % 40 == 0) &&
+          orb->xpValue == xpValue) {
         mergeOrb(*orb);
       }
     }
   }
 }
 
+void ExperienceOrb::followNearbyPlayer(World &world) {
+  // Matches ExperienceOrb.followNearbyPlayer (ExperienceOrb.java:154-174).
+  auto locked = followingPlayer_.lock();
+  if (!locked || locked->isRemoved() || locked->isSpectator() ||
+      locked->isDeadOrDying() || locked->distanceToSqr(*this) > 64.0 ||
+      (locked->lastWorldPtr() != nullptr && locked->lastWorldPtr() != &world)) {
+    Entity *nearest = world.getNearestPlayer(*this, 8.0);
+    auto *sp = dynamic_cast<ServerPlayer *>(nearest);
+    if (sp && !sp->isRemoved() && !sp->isSpectator() && !sp->isDeadOrDying()) {
+      if (auto shared = std::dynamic_pointer_cast<ServerPlayer>(
+              sp->weak_from_this().lock())) {
+        followingPlayer_ = shared;
+        locked = std::move(shared);
+      } else {
+        followingPlayer_.reset();
+        locked.reset();
+      }
+    } else {
+      followingPlayer_.reset();
+      locked.reset();
+    }
+  }
+
+  if (locked) {
+    const Vec3 diff{locked->position.x - position.x,
+                    locked->position.y + locked->eyeHeight() / 2.0 - position.y,
+                    locked->position.z - position.z};
+    const double d = diff.length();
+    if (d > 1.0e-7) {
+      const double power = 1.0 - d / 8.0;
+      deltaMovement += (diff * (1.0 / d)) * (power * power * 0.1);
+    }
+  }
+}
+
 void ExperienceOrb::tick(World &world) {
+  // Matches ExperienceOrb.tick (ExperienceOrb.java:104-152).
   baseTick(world);
   updateFluidInteraction(world);
+  const bool colliding = !world.noCollision(this, boundingBox());
+  const double gravity = isNoGravity() ? 0.0 : 0.03;
   if (isEyeInWater()) {
     deltaMovement = {deltaMovement.x * 0.99,
                      std::min(deltaMovement.y + 5.0e-4, 0.06),
                      deltaMovement.z * 0.99};
-  } else if (!isNoGravity() && world.noCollision(this, boundingBox())) {
-    deltaMovement.y -= 0.03;
+  } else if (!colliding && gravity > 0.0) {
+    deltaMovement.y -= gravity;
   }
-  if (isInLava()) {
+  if (world.getBlock(blockPosition()).is(Blocks::LAVA) || isInLava()) {
     deltaMovement = {
         (world.random.nextFloat() - world.random.nextFloat()) * 0.2, 0.2,
         (world.random.nextFloat() - world.random.nextFloat()) * 0.2};
   }
-  Entity *nearestPlayer = world.getNearestPlayer(*this, 8.0);
-  if (nearestPlayer) {
-    const Vec3 diff = nearestPlayer->eyePosition() - position;
-    const double d = diff.length();
-    if (d > 1.0e-7) {
-      const double factor = 1.0 - d / 8.0;
-      deltaMovement += (diff * (1.0 / d)) * (factor * factor * 0.1);
+  if (tickCount % 20 == 1)
+    scanForMerges(world);
+  followNearbyPlayer(world);
+  if (followingPlayer_.expired() && colliding) {
+    if (!world.noCollision(this, boundingBox().move(deltaMovement))) {
+      moveTowardsClosestSpace(
+          world, position.x, (boundingBox().minY + boundingBox().maxY) / 2.0,
+          position.z);
     }
   }
+  const double oldYd = deltaMovement.y;
   move(world, MoverType::Self, deltaMovement);
   applyEffectsFromBlocks(world);
   float friction = 0.98f;
@@ -164,11 +206,10 @@ void ExperienceOrb::tick(World &world) {
     const Pos below = getBlockPosBelowThatAffectsMyMovement(world);
     friction = world.getBlock(below).block().metadata().friction * 0.98f;
   }
-  deltaMovement = deltaMovement.multiply(friction, 0.98, friction);
-  if (onGround)
-    deltaMovement.y *= -0.9;
-  if (tickCount % 20 == 0)
-    scanForEntities(world);
+  deltaMovement = deltaMovement * static_cast<double>(friction);
+  if (verticalCollisionBelow && oldYd < -gravity) {
+    deltaMovement = {deltaMovement.x, -oldYd * 0.4, deltaMovement.z};
+  }
   ++age;
   if (age >= 6000)
     discard();

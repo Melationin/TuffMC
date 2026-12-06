@@ -192,6 +192,7 @@ void testPistonPushAndRidingDetectorRail() {
 
 void testBedSleepSkipsNight() {
   World world;
+  world.setDayTime(14000);
   loadFlatArea(world);
   world.setBlock({3, 64, 3},
                  defaultState("red_bed").with("part", "head"), 3);

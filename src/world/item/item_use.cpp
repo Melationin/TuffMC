@@ -467,10 +467,13 @@ ItemUseResult flameUseOn(World &world, const Item &, ItemStack &stack,
     return result;
   }
   if (clickedState.is(Blocks::TNT)) {
-    world.primeTntBlock(pos);
-    spend();
-    result.outcome = InteractionOutcome::Success;
-    result.updatedBlocks.push_back(pos);
+    if (world.primeTntBlock(pos, params.player)) {
+      spend();
+      result.outcome = InteractionOutcome::Success;
+      result.updatedBlocks.push_back(pos);
+      return result;
+    }
+    result.outcome = InteractionOutcome::Pass;
     return result;
   }
   const Pos rel = pos.relative(params.clickedFace);

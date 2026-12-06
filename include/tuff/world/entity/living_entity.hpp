@@ -242,7 +242,7 @@ public:
   virtual void indicateDamage(World &world, double xd, double zd);
   float hurtDir() const noexcept { return hurtDir_; }
 
-  bool isAffectedByFluids() const { return true; }
+  virtual bool isAffectedByFluids() const { return true; }
   virtual bool isSensitiveToWater() const { return false; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBreatheUnderwater() const { return false; }
@@ -346,6 +346,7 @@ public:
   ItemEntity *drop(World &world, const ItemStack &stack, bool randomly = false,
                    bool thrownFromHand = false);
 
+  void triggerWindChargedOnKilled(World &world);
   virtual void die(World &world, const DamageSource &source);
 
 protected:
@@ -414,7 +415,7 @@ protected:
                                   double newMoveHorLength);
   void jumpOutOfFluid(World &world, double oldY);
   float getJumpPower(World &world, float multiplier = 1.0f) const;
-  void jumpFromGround(World &world);
+  virtual void jumpFromGround(World &world);
   void jumpInLiquid(bool isWater);
   void dismountVehicle(World &world, Entity &vehicle);
   void setLivingFlag(std::int8_t flag, bool value);
@@ -448,7 +449,12 @@ public:
   void setIgnoreFallDamageFromCurrentImpulse(bool value,
                                              Vec3 impactPos = {}) noexcept {
     ignoreFallDamageFromCurrentImpulse_ = value;
-    currentImpulseImpactPos_ = impactPos;
+    if (value) {
+      applyPostImpulseGraceTime(40);
+      currentImpulseImpactPos_ = impactPos;
+    } else {
+      currentImpulseContextResetGraceTime_ = 0;
+    }
   }
   const Vec3 &currentImpulseImpactPos() const noexcept {
     return currentImpulseImpactPos_;

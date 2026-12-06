@@ -265,15 +265,15 @@ void testSkeletonRangedMeleeVariantsWolfAvoidAndSunburn() {
     shadeWorld.setSeed(405);
     shadeWorld.setSkyDarken(0);
     fillFloor(shadeWorld, Blocks::STONE.defaultState(), -16, 16, 63, -16, 16);
-    for (int x = 4; x <= 12; ++x) {
-      for (int z = -8; z <= 8; ++z) {
+    for (int x = 2; x <= 12; ++x) {
+      for (int z = -10; z <= 10; ++z) {
         shadeWorld.setBlock(Pos{x, 66, z}, Blocks::STONE.defaultState(), 18);
       }
     }
     enableAndSyncLight(shadeWorld);
 
     auto fleeSkel = createMob(shadeWorld, "minecraft:skeleton");
-    fleeSkel->setPos({0.5, 64.0, 0.5});
+    fleeSkel->setPos({1.5, 64.0, 0.5});
     fleeSkel->onGround = true;
     fleeSkel->setPersistenceRequired();
     fleeSkel->igniteForSeconds(20.0f);

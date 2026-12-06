@@ -519,6 +519,8 @@ private:
 
   /// `Ocelot.checkSpawnObstruction` 委派（避免改写 `tamable_and_pets.hpp`）。
   bool checkOcelotSpawnObstruction(World &world) const;
+  /// 对应 `Mob.updateControlFlags`（`Mob.java:355-361`），每 5 刻更新目标选择控制标志。
+  void updateMobControlFlags();
 
   const MobTypeSpec *mobSpec_ = nullptr;
   EntitySpawnReason spawnReason_ = EntitySpawnReason::Natural;

@@ -560,8 +560,9 @@ void testBatch1CoreP0Regressions() {
     mob->addEffect(MobEffectInstance{MobEffectId::Wither, 40, 32});
     world.tick();
     assert(mob->health() == 13.0f);
-    // InstantHealth via addEffect shortcut with amplifier 32 -> +4 heal.
+    // InstantHealth via addEffect with amplifier 32 -> +4 heal on next tick.
     mob->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 32});
+    world.tick();
     assert(mob->health() == 17.0f);
   }
 }
@@ -751,6 +752,8 @@ void testTopic2EntityCombatEffectsAndRidingP1Fixes() {
     assert(witherMob->health() < 20.0f);
     assert(witherMob->hasEffect(MobEffectId::Wither));
 
+    for (int x = -2; x <= 1; ++x)
+      world.setBlock(Pos{x, 68, 0}, Blocks::STONE.defaultState(), 18);
     auto zombie = createMob(world, "minecraft:zombie");
     assert(zombie != nullptr && zombie->isInvertedHealAndHarm());
     zombie->setPos({-0.5, 64.0, 0.5});
@@ -758,8 +761,10 @@ void testTopic2EntityCombatEffectsAndRidingP1Fixes() {
     zombie->setHealth(10.0f);
     world.addEntity(zombie);
     assert(zombie->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 0}));
+    world.tick();
     assert(std::abs(zombie->health() - 4.0f) < 1e-4f);
     assert(zombie->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 0}));
+    world.tick();
     assert(std::abs(zombie->health() - 8.0f) < 1e-4f);
 
     // Pre-world InstantDamage (lastWorld_ == nullptr) is enqueued and applied on first tick.
@@ -1145,17 +1150,19 @@ void testTrackABRemainingP1AndP2ParityFixes() {
     world.addEntity(sideZombie);
     world.addEntity(sideCow);
 
-    // Moving faster than speed * 2.5 gates off sweep attack.
-    player->setDeltaMovement({0.5, 0.0, 0.0});
+    // Moving faster than speed * 2.5 via client movement gates off sweep attack.
+    player->applyClientMovement(world, {1.0, 64.0, 0.5}, 0.0f, 0.0f, true);
     player->attackStrengthTicker = 100;
     assert(player->attack(world, *primary));
     assert(sideZombie->health() == sideZombie->maxHealth());
     assert(sideCow->health() == sideCow->maxHealth());
 
-    // Stationary sweep hits both, and Smite V applies to undead sideZombie but not sideCow.
+    // Stationary client movement allows sweep (even if server deltaMovement is
+    // non-zero), and Smite V applies to undead sideZombie but not sideCow.
     primary->invulnerableTime = 0;
     primary->setHealth(primary->maxHealth());
-    player->setDeltaMovement({});
+    player->applyClientMovement(world, {1.0, 64.0, 0.5}, 0.0f, 0.0f, true);
+    player->setDeltaMovement({0.5, 0.0, 0.0});
     player->attackStrengthTicker = 100;
     assert(player->attack(world, *primary));
     const float zombieLost = sideZombie->maxHealth() - sideZombie->health();
@@ -1179,6 +1186,7 @@ void testTrackABRemainingP1AndP2ParityFixes() {
   {
     World world;
     setupFloor(world, Blocks::STONE.defaultState(), -2, 6, 63, -2, 6);
+    world.setDayTime(14000);
     const Pos bedPos{2, 64, 2};
     world.setBlock(bedPos, Blocks::RED_BED.defaultState().with("part", "head"),
                    18);
@@ -1317,6 +1325,462 @@ void testTrackABRemainingP1AndP2ParityFixes() {
   }
 }
 
+void testBatch1Worker2AuditParityFixes() {
+  // 1. N-P0-3: Shield durability wear saturates cleanly on 2^31f damage (no UB).
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    for (int initialDmg : {0, 25}) {
+      auto defender = std::make_shared<ServerPlayer>(
+          world, Vec3{0.5, 64.0, 0.5}, "ShieldSat");
+      defender->creative = false;
+      defender->setYHeadRot(0.0f); // facing +Z
+      ItemStack shield = itemStack(Items::SHIELD, 1);
+      if (initialDmg > 0)
+        shield = withItemDamage(std::move(shield), initialDmg);
+      defender->setItemSlot(EquipmentSlot::OffHand, shield);
+      defender->startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+      world.addEntity(defender);
+      for (int i = 0; i < 5; ++i)
+        world.tick();
+      assert(defender->isBlocking());
+
+      DamageSource huge = DamageSource::fromKind(DamageKind::MobAttack);
+      huge.sourcePosition = Vec3{0.5, 64.0, 2.5};
+      const bool hurt = defender->hurtServer(world, huge, 2147483648.0f);
+      assert(!hurt);
+      assert(defender->health() == defender->maxHealth());
+      assert(defender->getItemBySlot(EquipmentSlot::OffHand).empty());
+      assert(!defender->isUsingItem());
+    }
+  }
+
+  // 2. A-P1-13 PARTIAL: Vertical 90-degree shield boundary & custom BlocksAttacks component.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+
+    // 2a. Purely vertical hit (dx = 0, dz = 0 -> angle = 90 deg) IS blocked by default 90 deg shield.
+    auto defender = std::make_shared<ServerPlayer>(
+        world, Vec3{0.5, 64.0, 0.5}, "VerticalShield");
+    defender->creative = false;
+    defender->setYHeadRot(0.0f);
+    ItemStack shield = itemStack(Items::SHIELD, 1);
+    defender->setItemSlot(EquipmentSlot::OffHand, shield);
+    defender->startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+    world.addEntity(defender);
+    for (int i = 0; i < 5; ++i)
+      world.tick();
+    DamageSource overhead = DamageSource::fromKind(DamageKind::MobAttack);
+    overhead.sourcePosition = Vec3{0.5, 68.0, 0.5};
+    assert(!defender->hurtServer(world, overhead, 6.0f));
+    assert(defender->health() == defender->maxHealth());
+
+    // 2b. Custom minecraft:blocks_attacks: 0s delay, 60-deg angle, partial MobAttack reduction,
+    //     bypassed_by PlayerAttack, custom item_damage (threshold 5, base 2, factor 0.5).
+    ItemStack customShield = itemStack(Items::SHIELD, 1);
+    auto comps = std::make_shared<ItemComponentData>();
+    nbt::Tag ba = nbt::Tag::makeCompound();
+    ba.put("block_delay_seconds", nbt::Tag::makeFloat(0.0f));
+    ba.put("bypassed_by", nbt::Tag::makeString("minecraft:player_attack"));
+    nbt::Tag reds = nbt::Tag::makeList(10);
+    nbt::Tag r0 = nbt::Tag::makeCompound();
+    r0.put("horizontal_blocking_angle", nbt::Tag::makeFloat(60.0f));
+    r0.put("type", nbt::Tag::makeString("minecraft:mob_attack"));
+    r0.put("base", nbt::Tag::makeFloat(2.0f));
+    r0.put("factor", nbt::Tag::makeFloat(0.5f));
+    reds.asList().push_back(std::move(r0));
+    ba.put("damage_reductions", std::move(reds));
+    nbt::Tag idf = nbt::Tag::makeCompound();
+    idf.put("threshold", nbt::Tag::makeFloat(5.0f));
+    idf.put("base", nbt::Tag::makeFloat(2.0f));
+    idf.put("factor", nbt::Tag::makeFloat(0.5f));
+    ba.put("item_damage", std::move(idf));
+    comps->extraComponents.emplace("minecraft:blocks_attacks", std::move(ba));
+    customShield.components = std::move(comps);
+
+    auto customDef = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 0.5}, "CustomShield");
+    customDef->creative = false;
+    customDef->setYHeadRot(0.0f); // +Z
+    customDef->setItemSlot(EquipmentSlot::OffHand, customShield);
+    customDef->startUsingItem(EquipmentSlot::OffHand, customShield, 72000);
+    world.addEntity(customDef);
+    // 0s block delay -> blocking immediately without ticking 5 ticks!
+    assert(customDef->isBlocking());
+
+    // Vertical 90-deg hit exceeds 60-deg custom angle -> NOT blocked.
+    DamageSource vertCustom = DamageSource::fromKind(DamageKind::MobAttack);
+    vertCustom.sourcePosition = Vec3{2.5, 68.0, 0.5};
+    assert(customDef->hurtServer(world, vertCustom, 4.0f));
+    assert(std::abs(customDef->health() - 16.0f) < 1e-4f);
+
+    // Front hit of 10 MobAttack -> blocks 2 + 0.5*10 = 7, takes 3 dmg; item wear = floor(2 + 0.5*7) = 5.
+    customDef->invulnerableTime = 0;
+    customDef->setHealth(20.0f);
+    DamageSource frontMob = DamageSource::fromKind(DamageKind::MobAttack);
+    frontMob.sourcePosition = Vec3{2.5, 64.0, 2.5};
+    assert(customDef->hurtServer(world, frontMob, 10.0f));
+    assert(std::abs(customDef->health() - 17.0f) < 1e-4f);
+    assert(customDef->getItemBySlot(EquipmentSlot::OffHand).damageValue() == 5);
+
+    // PlayerAttack is in bypassed_by -> takes full damage (0 blocked).
+    customDef->invulnerableTime = 0;
+    customDef->setHealth(20.0f);
+    DamageSource frontPlayer = DamageSource::fromKind(DamageKind::PlayerAttack);
+    frontPlayer.sourcePosition = Vec3{2.5, 64.0, 2.5};
+    assert(customDef->hurtServer(world, frontPlayer, 6.0f));
+    assert(std::abs(customDef->health() - 14.0f) < 1e-4f);
+  }
+
+  // 3. A-P1-19: Starvation Easy/Normal/Hard/Peaceful floors + bypassesEffects.
+  {
+    const auto runStarveStep = [](Difficulty diff, float startHp,
+                                  bool withResistance) -> float {
+      World world;
+      setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+      world.setDifficulty(diff);
+      world.rules.naturalHealthRegeneration = false;
+      auto p = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5},
+                                              "Starver");
+      p->creative = false;
+      p->setHealth(startHp);
+      p->foodData.foodLevel = 0;
+      p->foodData.saturationLevel = 0.0f;
+      p->foodData.tickTimer = 79;
+      if (withResistance) {
+        p->addEffect(MobEffectInstance{MobEffectId::Resistance, 200, 4});
+      }
+      world.addEntity(p);
+      p->tick(world);
+      return p->health();
+    };
+    assert(std::abs(runStarveStep(Difficulty::Easy, 11.0f, true) - 10.0f) <
+           1e-4f);
+    assert(std::abs(runStarveStep(Difficulty::Easy, 10.0f, false) - 10.0f) <
+           1e-4f);
+    assert(std::abs(runStarveStep(Difficulty::Normal, 2.0f, true) - 1.0f) <
+           1e-4f);
+    assert(std::abs(runStarveStep(Difficulty::Normal, 1.0f, false) - 1.0f) <
+           1e-4f);
+    assert(std::abs(runStarveStep(Difficulty::Hard, 1.0f, true) - 0.0f) <
+           1e-4f);
+    assert(std::abs(runStarveStep(Difficulty::Peaceful, 15.0f, false) - 15.0f) <
+           1e-4f);
+    const DamageSource starveSrc = DamageSource::fromKind(DamageKind::Starve);
+    assert(starveSrc.bypassesArmor && starveSrc.bypassesEffects &&
+           starveSrc.noKnockback && starveSrc.foodExhaustion == 0.0f);
+  }
+
+  // 4. A-P1-24: Respawn sets invulnerableTime=0 and clears freeze on die & respawn.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto p = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Resp");
+    p->creative = false;
+    world.addEntity(p);
+    p->setTicksFrozen(120);
+    p->die(world, DamageSource::fromKind(DamageKind::Generic));
+    assert(p->ticksFrozen() == 0);
+
+    p->setTicksFrozen(95);
+    p->invulnerableTime = 20;
+    p->resetForRespawn({1.5, 64.0, 1.5}, 0.0f, 0.0f);
+    assert(p->invulnerableTime == 0);
+    assert(p->ticksFrozen() == 0);
+  }
+
+  // 5. Track A New P1: Magic has noKnockback=true while still mitigated by Resistance.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->onGround = true;
+    mob->deltaMovement = {};
+    world.addEntity(mob);
+    DamageSource magic = DamageSource::fromKind(DamageKind::Magic);
+    magic.sourcePosition = Vec3{0.5, 64.0, 2.5};
+    assert(magic.noKnockback && magic.bypassesArmor && !magic.bypassesResistance);
+    assert(mob->hurtServer(world, magic, 4.0f));
+    assert(mob->deltaMovement.lengthSqr() < 1e-12);
+    assert(std::abs(mob->health() - 16.0f) < 1e-4f);
+  }
+
+  // 6. A-P1-20 PARTIAL & Track A New P2: OnFire exhaustion=0 & jump exhaustion.
+  {
+    const DamageSource onFire = DamageSource::fromKind(DamageKind::OnFire);
+    const DamageSource inFire = DamageSource::fromKind(DamageKind::Fire);
+    assert(onFire.isFire && onFire.bypassesArmor && onFire.noKnockback &&
+           onFire.foodExhaustion == 0.0f);
+    assert(inFire.isFire && std::abs(inFire.foodExhaustion - 0.1f) < 1e-6f);
+
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto p = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Jumper");
+    p->creative = false;
+    p->onGround = true;
+    world.addEntity(p);
+    p->foodData.exhaustionLevel = 0.0f;
+    p->setSprinting(false);
+    p->applyClientMovement(world, {0.5, 64.42, 0.5}, 0.0f, 0.0f, false);
+    assert(std::abs(p->foodData.exhaustionLevel - 0.05f) < 1e-5f);
+    assert(p->deltaMovement.lengthSqr() < 1e-12);
+
+    p->applyClientMovement(world, {0.5, 64.0, 0.5}, 0.0f, 0.0f, true);
+    p->foodData.exhaustionLevel = 0.0f;
+    p->setSprinting(true);
+    p->applyClientMovement(world, {0.5, 64.42, 0.5}, 0.0f, 0.0f, false);
+    assert(std::abs(p->foodData.exhaustionLevel - 0.2f) < 1e-5f);
+  }
+
+  // 7. A-P1-3 PARTIAL & A-P1-4 PARTIAL: Unloaded-neighbor guard & fast-fall probe.
+  {
+    // 7a. Unloaded neighbor chunk suppresses landing checkFallDamage.
+    World unloadedW;
+    unloadedW.loadChunk(0, 0); // (-1, 0) is unloaded!
+    for (int lx = 0; lx < 16; ++lx)
+      for (int lz = 0; lz < 16; ++lz)
+        unloadedW.setBlock(Pos{lx, 63, lz}, Blocks::STONE.defaultState(), 18);
+    auto edgePlayer = std::make_shared<ServerPlayer>(
+        unloadedW, Vec3{0.5, 75.0, 8.5}, "EdgeFall");
+    edgePlayer->creative = false;
+    unloadedW.addEntity(edgePlayer);
+    edgePlayer->fallDistance = 12.0;
+    edgePlayer->applyClientMovement(unloadedW, {0.5, 64.0, 8.5}, 0.0f, 0.0f,
+                                    true);
+    assert(edgePlayer->health() == edgePlayer->maxHealth());
+
+    // 7b. Fast-fall probe through cobweb resets fallDistance before landing check.
+    World probeW;
+    setupFloor(probeW, Blocks::STONE.defaultState(), -2, 6, 63, -2, 6);
+    probeW.setBlock(Pos{2, 64, 2}, Blocks::STONE.defaultState(), 18);
+    probeW.setBlock(Pos{2, 66, 2}, Blocks::COBWEB.defaultState(), 18);
+    auto fastFaller = std::make_shared<ServerPlayer>(
+        probeW, Vec3{2.5, 67.5, 2.5}, "FastFall");
+    fastFaller->creative = false;
+    probeW.addEntity(fastFaller);
+    fastFaller->fallDistance = 14.0;
+    // Drop 2.5 blocks through cobweb at y=66 onto stone at y=64: probe resets
+    // 14.0 -> 0.0, landing adds 2.5 <= 3 -> 0 damage.
+    fastFaller->applyClientMovement(probeW, {2.5, 65.0, 2.5}, 0.0f, 0.0f, true);
+    assert(fastFaller->health() == fastFaller->maxHealth());
+  }
+
+  // 8. A-P1-14 PARTIAL: Virtual calculateHorizontalHurtKnockbackDirection (including (0, 0)).
+  {
+    class CustomKbEntity : public Entity {
+    public:
+      std::pair<double, double> dir;
+      explicit CustomKbEntity(std::pair<double, double> d)
+          : Entity("minecraft:arrow"), dir(d) {}
+      void tick(World &) override {}
+      std::optional<std::pair<double, double>>
+      calculateHorizontalHurtKnockbackDirection(
+          const LivingEntity &, const DamageSource &) const override {
+        return dir;
+      }
+    };
+
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    auto victim = std::make_shared<LivingEntity>("minecraft:villager");
+    victim->setPos({0.5, 64.0, 0.5});
+    victim->onGround = true;
+    world.addEntity(victim);
+
+    // Non-zero custom push vector (+1, 0) pushes victim +X regardless of entity position.
+    auto pushEast = std::make_shared<CustomKbEntity>(std::pair<double, double>{1.0, 0.0});
+    pushEast->setPos({0.5, 65.0, 10.5});
+    victim->deltaMovement = {};
+    assert(victim->hurtServer(
+        world, DamageSource::fromKind(DamageKind::Projectile, nullptr, pushEast.get()),
+        1.0f));
+    assert(victim->deltaMovement.x > 0.3 && std::abs(victim->deltaMovement.z) < 1e-6);
+
+    // Zero horizontal vector (0, 0) honors random-direction branch rather than +Z impact offset.
+    auto verticalHit = std::make_shared<CustomKbEntity>(std::pair<double, double>{0.0, 0.0});
+    verticalHit->setPos({0.5, 68.0, 10.5}); // Pure +Z offset if fallback were wrongly used.
+    bool sawNonZeroX = false;
+    for (int i = 0; i < 8; ++i) {
+      victim->invulnerableTime = 0;
+      victim->setHealth(20.0f);
+      victim->deltaMovement = {};
+      assert(victim->hurtServer(
+          world,
+          DamageSource::fromKind(DamageKind::Projectile, nullptr, verticalHit.get()),
+          1.0f));
+      if (std::abs(victim->deltaMovement.x) > 1e-4)
+        sawNonZeroX = true;
+    }
+    assert(sawNonZeroX);
+  }
+
+  // 9. A-P1-17 PARTIAL, A-P2-5 PARTIAL & Track A New P2:
+  //    Expired duration-0 Wither, deferred instant effect merging, negative wrapped harm.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+
+    // 9a. Duration-0 Wither expires without dealing a spurious damage tick.
+    auto mob = std::make_shared<LivingEntity>("minecraft:villager");
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->setHealth(20.0f);
+    world.addEntity(mob);
+    assert(mob->addEffect(MobEffectInstance{MobEffectId::Wither, 0, 0}));
+    world.tick();
+    assert(mob->health() == 20.0f);
+    assert(!mob->hasEffect(MobEffectId::Wither));
+
+    // 9b. InstantHealth via addEffect defers to tickEffects and merges higher amplifier.
+    mob->setHealth(5.0f);
+    assert(mob->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 0}));
+    assert(mob->health() == 5.0f);
+    assert(mob->hasEffect(MobEffectId::InstantHealth));
+    assert(mob->addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 1}));
+    assert(mob->health() == 5.0f);
+    world.tick();
+    assert(std::abs(mob->health() - 13.0f) < 1e-4f); // 4 << 1 = 8 heal
+    assert(!mob->hasEffect(MobEffectId::InstantHealth));
+
+    // 9c. Wrapped negative InstantDamage (amp 29: 6 << 29 == -1073741824) still
+    //     enters ServerPlayer::hurtServer (amount != 0.0f) and sets hurt feedback.
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 0.5}, "WrapHarm");
+    player->creative = false;
+    player->setHealth(20.0f);
+    player->invulnerableTime = 0;
+    player->hurtTime = 0;
+    world.addEntity(player);
+    assert(player->addEffect(MobEffectInstance{MobEffectId::InstantDamage, 1, 29}));
+    world.tick();
+    assert(player->health() == 20.0f);
+    assert(player->invulnerableTime > 0);
+    assert(player->hurtTime > 0);
+  }
+
+  // 10. A-P1-18 PARTIAL: FlyIntoWall damage kind & ServerPlayer::travel ability flight.
+  {
+    const DamageSource wall = DamageSource::fromKind(DamageKind::FlyIntoWall);
+    assert(wall.bypassesArmor && wall.noKnockback && wall.foodExhaustion == 0.0f);
+
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.setBlock(Pos{0, 64, 0}, Blocks::WATER.defaultState(), 18);
+    world.setBlock(Pos{0, 65, 0}, Blocks::WATER.defaultState(), 18);
+    auto flyer = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.5, 0.5}, "Flyer");
+    flyer->flying = true;
+    world.addEntity(flyer);
+    flyer->updateFluidInteraction(world);
+    assert(flyer->isInWater());
+    assert(!flyer->isAffectedByFluids());
+    flyer->setDeltaMovement({0.0, 0.5, 0.0});
+    flyer->travel(world, {});
+    // Player.travel restores deltaMovement.y = oldY * 0.6 (0.3) without fluid/gravity drag.
+    assert(std::abs(flyer->deltaMovement.y - 0.3) < 1e-6);
+  }
+
+  // 11. A-P1-21 PARTIAL: Main-hand item-use completion resets attackStrengthTicker on same tick.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto eater = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Eater");
+    eater->creative = false;
+    eater->foodData.foodLevel = 10;
+    ItemStack apple = itemStack(Items::APPLE, 1);
+    eater->setItemSlot(EquipmentSlot::MainHand, apple);
+    world.addEntity(eater);
+    eater->tick(world);
+    eater->attackStrengthTicker = 40;
+    eater->startUsingItem(EquipmentSlot::MainHand, apple, 1);
+    eater->tick(world);
+    // Eating the last apple empties MainHand inside updatingUsingItem -> reset on same tick!
+    assert(eater->getItemBySlot(EquipmentSlot::MainHand).empty());
+    assert(eater->attackStrengthTicker == 0);
+  }
+
+  // 12. A-P1-23 PARTIAL: Daylight WHEN_DARK sleep validation.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 6, 63, -2, 6);
+    const Pos bedPos{2, 64, 2};
+    world.setBlock(bedPos, Blocks::RED_BED.defaultState().with("part", "head"), 18);
+
+    auto sleeper = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 2.5}, "DaySleep");
+    world.addEntity(sleeper);
+
+    // Clear noon (dayTime=6000, skyDarken=0) rejects sleepInBedAt and wakes sleeper on tick.
+    world.setDayTime(6000);
+    assert(!sleeper->sleepInBedAt(world, bedPos));
+    sleeper->startSleeping(world, bedPos);
+    assert(sleeper->isSleeping());
+    sleeper->tick(world);
+    assert(!sleeper->isSleeping());
+
+    // Night (dayTime=14000) allows sleeping and stays sleeping across tick.
+    world.setDayTime(14000);
+    assert(sleeper->sleepInBedAt(world, bedPos));
+    sleeper->tick(world);
+    assert(sleeper->isSleeping());
+    sleeper->stopSleeping(world);
+
+    // Daytime thunderstorm also allows sleeping.
+    world.setDayTime(6000);
+    world.setWeatherParameters(0, 6000, true, true);
+    world.prepareWeather();
+    assert(world.isThundering());
+    assert(sleeper->sleepInBedAt(world, bedPos));
+    sleeper->tick(world);
+    assert(sleeper->isSleeping());
+  }
+
+  // 13. Track A New P1: ServerPlayer::onExplosionHit wind charge & WindCharged on KILLED (20 ticks).
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "WindJump");
+    player->creative = false;
+    world.addEntity(player);
+
+    auto wc = createEntityById(world, "minecraft:wind_charge", {0.5, 64.0, 0.5});
+    assert(wc != nullptr);
+    player->onExplosionHit(world, wc.get());
+    assert(player->isIgnoringFallDamageFromCurrentImpulse());
+    assert(std::abs(player->currentImpulseImpactPos().y - 64.0) < 1e-6);
+    // Landing back at y=64.0 negates fall damage.
+    assert(!player->causeFallDamage(world, 10.0, 1.0f, DamageKind::Fall));
+    assert(player->health() == player->maxHealth());
+
+    // Non-wind-charge explosion clears ignoreFallDamageFromCurrentImpulse.
+    player->onExplosionHit(world, wc.get());
+    assert(player->isIgnoringFallDamageFromCurrentImpulse());
+    auto tnt = createEntityById(world, "minecraft:tnt", {0.5, 64.0, 0.5});
+    player->onExplosionHit(world, tnt.get());
+    assert(!player->isIgnoringFallDamageFromCurrentImpulse());
+
+    // WindCharged burst triggers at deathTime == 20 (KILLED removal), NOT immediately in die().
+    auto bystander = createMob(world, "minecraft:zombie");
+    auto winded = createMob(world, "minecraft:zombie");
+    assert(bystander && winded);
+    bystander->setNoAi(true);
+    winded->setNoAi(true);
+    bystander->setPos({2.5, 64.0, 0.5});
+    winded->setPos({0.5, 64.0, 0.5});
+    bystander->deltaMovement = {};
+    world.addEntity(bystander);
+    world.addEntity(winded);
+    assert(winded->addEffect(MobEffectInstance{MobEffectId::WindCharged, 100, 0}));
+    assert(winded->hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),
+                              100.0f));
+    assert(winded->isDeadOrDying());
+    assert(bystander->deltaMovement.lengthSqr() < 1e-12); // Not immediately in die()!
+    for (int t = 0; t < 20; ++t)
+      world.tick();
+    assert(winded->isRemoved());
+    assert(bystander->deltaMovement.x > 0.0 || bystander->deltaMovement.y > 0.0);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1332,5 +1796,6 @@ int main() {
   testBatch1CoreP0Regressions();
   testTopic2EntityCombatEffectsAndRidingP1Fixes();
   testTrackABRemainingP1AndP2ParityFixes();
+  testBatch1Worker2AuditParityFixes();
   return 0;
 }

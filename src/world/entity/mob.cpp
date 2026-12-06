@@ -2,6 +2,7 @@
 #include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/vehicle/boat.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include "tuff/core/hash.hpp"
@@ -471,10 +472,28 @@ void Mob::setSpeed(float value) noexcept {
 void Mob::tick(World &world) {
   cachedDifficulty_ = world.difficulty;
   LivingEntity::tick(world);
+  // Matches Mob.tick (Mob.java:348-353): refresh mount/controller goal control
+  // flags every 5 ticks. Ravager manages its own control flags in aiStep.
+  if (tickCount % 5 == 0 && typeName() != "minecraft:ravager") {
+    updateMobControlFlags();
+  }
   if (isAlive() && !isNoAi()) {
     ensureAiInitialized();
     bodyRotationControl_->clientTick();
   }
+}
+
+void Mob::updateMobControlFlags() {
+  // Matches Mob.updateControlFlags (Mob.java:355-361).
+  const auto controller = getControllingPassenger();
+  const bool noController =
+      dynamic_cast<const Mob *>(controller.get()) == nullptr;
+  const auto vehicle = getVehicle();
+  const bool notInBoat =
+      dynamic_cast<const AbstractBoat *>(vehicle.get()) == nullptr;
+  goalSelector_.setControlFlag(Goal::Flag::Move, noController);
+  goalSelector_.setControlFlag(Goal::Flag::Jump, noController && notInBoat);
+  goalSelector_.setControlFlag(Goal::Flag::Look, noController);
 }
 
 namespace {
@@ -612,6 +631,21 @@ void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
 
 void Mob::aiStep(World &world) {
   LivingEntity::aiStep(world);
+  // Matches LivingEntity.aiStep (LivingEntity.java:3057-3061): when controlled
+  // by a living player passenger, execute ridden travel even if NoAI skipped
+  // the ordinary isEffectiveAi() travel branch in LivingEntity::aiStep.
+  if (isNoAi() && !isPassenger() && isAlive()) {
+    if (auto controller = getControllingPassenger();
+        controller && controller->isPlayer()) {
+      const auto *player = static_cast<const ServerPlayer *>(controller.get());
+      const Vec3 riddenInput{
+          static_cast<double>(player->xxa != 0.0f ? player->xxa : xxa),
+          static_cast<double>(player->yya != 0.0f ? player->yya : yya),
+          static_cast<double>(player->zza != 0.0f ? player->zza : zza)};
+      travel(world, riddenInput);
+      applyEffectsFromBlocks(world);
+    }
+  }
   // Matches Mob.aiStep looting stage (Mob.java:469-482).
   // Subclasses with their own dedicated pickup loops after calling base
   // aiStep() (Piglin, PiglinBrute, Villager, Allay, Fox, Pillager) handle
@@ -628,7 +662,8 @@ void Mob::aiStep(World &world) {
       if (!e || e->isRemoved() || !e->isItemEntity())
         continue;
       auto *itemEnt = static_cast<ItemEntity *>(e);
-      if (itemEnt->item.empty() || itemEnt->pickupDelay != 0)
+      // Matches !entity.hasPickUpDelay() (ItemEntity.java:406-408): pickupDelay <= 0.
+      if (itemEnt->item.empty() || itemEnt->pickupDelay > 0)
         continue;
       if (wantsToPickUpItem(world, itemEnt->item)) {
         pickUpItem(world, *itemEnt);
@@ -1056,7 +1091,155 @@ bool Mob::canAttack(const LivingEntity &target) const {
   return LivingEntity::canAttack(target);
 }
 
+namespace {
+
+std::optional<DamageKind> mobWeaponDamageKind(const ItemStack &weapon) {
+  if (weapon.empty() || !weapon.components ||
+      itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
+    return std::nullopt;
+  }
+  const nbt::Tag *tag = nullptr;
+  if (auto it = weapon.components->extraComponents.find("minecraft:damage_type");
+      it != weapon.components->extraComponents.end()) {
+    tag = &it->second;
+  } else if (auto it2 = weapon.components->extraComponents.find("damage_type");
+             it2 != weapon.components->extraComponents.end()) {
+    tag = &it2->second;
+  }
+  if (!tag || !tag->isString())
+    return std::nullopt;
+  const std::string id = canonicalName(std::string(tag->asStringView()));
+  if (id == "minecraft:in_fire" || id == "minecraft:campfire")
+    return DamageKind::Fire;
+  if (id == "minecraft:on_fire")
+    return DamageKind::OnFire;
+  if (id == "minecraft:lava")
+    return DamageKind::Lava;
+  if (id == "minecraft:hot_floor")
+    return DamageKind::HotFloor;
+  if (id == "minecraft:explosion" || id == "minecraft:player_explosion" ||
+      id == "minecraft:bad_respawn_point" || id == "minecraft:fireworks")
+    return DamageKind::Explosion;
+  if (id == "minecraft:falling_block")
+    return DamageKind::FallingBlock;
+  if (id == "minecraft:falling_anvil")
+    return DamageKind::Anvil;
+  if (id == "minecraft:falling_stalactite")
+    return DamageKind::FallingStalactite;
+  if (id == "minecraft:arrow" || id == "minecraft:trident" ||
+      id == "minecraft:mob_projectile" || id == "minecraft:spit" ||
+      id == "minecraft:wind_charge" || id == "minecraft:fireball" ||
+      id == "minecraft:unattributed_fireball" || id == "minecraft:wither_skull" ||
+      id == "minecraft:thrown")
+    return DamageKind::Projectile;
+  if (id == "minecraft:magic" || id == "minecraft:indirect_magic" ||
+      id == "minecraft:dragon_breath" || id == "minecraft:sonic_boom")
+    return DamageKind::Magic;
+  if (id == "minecraft:fall" || id == "minecraft:stalagmite")
+    return DamageKind::Fall;
+  if (id == "minecraft:fly_into_wall")
+    return DamageKind::FlyIntoWall;
+  if (id == "minecraft:ender_pearl")
+    return DamageKind::EnderPearl;
+  if (id == "minecraft:mace_smash")
+    return DamageKind::MaceSmash;
+  if (id == "minecraft:player_attack" || id == "minecraft:spear")
+    return DamageKind::PlayerAttack;
+  if (id == "minecraft:mob_attack" || id == "minecraft:mob_attack_no_aggro" ||
+      id == "minecraft:sting")
+    return DamageKind::MobAttack;
+  if (id == "minecraft:cramming")
+    return DamageKind::Cramming;
+  if (id == "minecraft:drown" || id == "minecraft:dry_out")
+    return DamageKind::Drown;
+  if (id == "minecraft:freeze")
+    return DamageKind::Freeze;
+  if (id == "minecraft:starve")
+    return DamageKind::Starve;
+  if (id == "minecraft:cactus")
+    return DamageKind::Cactus;
+  if (id == "minecraft:sweet_berry_bush")
+    return DamageKind::SweetBerryBush;
+  if (id == "minecraft:in_wall")
+    return DamageKind::InWall;
+  if (id == "minecraft:outside_border")
+    return DamageKind::OutOfBorder;
+  if (id == "minecraft:out_of_world")
+    return DamageKind::FellOutOfWorld;
+  if (id == "minecraft:wither")
+    return DamageKind::Wither;
+  if (id == "minecraft:generic_kill")
+    return DamageKind::GenericKill;
+  if (id == "minecraft:lightning_bolt")
+    return DamageKind::LightningBolt;
+  if (id == "minecraft:thorns")
+    return DamageKind::Thorns;
+  return DamageKind::Generic;
+}
+
+void applyMobMaceSmashEffects(World &world, Mob &attacker,
+                              LivingEntity &victim, double smashFallDist) {
+  // Matches MaceItem.hurtEnemy (MaceItem.java:52-74, 116-148).
+  if (attacker.deltaMovement.y < 0.01) {
+    attacker.deltaMovement.y = 0.01;
+    attacker.hurtMarked = true;
+    ++attacker.motionRevision;
+  }
+  const Vec3 impactPos =
+      (attacker.isIgnoringFallDamageFromCurrentImpulse() &&
+       attacker.currentImpulseImpactPos().y <= attacker.position.y)
+          ? attacker.currentImpulseImpactPos()
+          : attacker.position;
+  attacker.setIgnoreFallDamageFromCurrentImpulse(true, impactPos);
+  if (victim.onGround) {
+    const std::string_view sound = smashFallDist > 5.0
+                                       ? "minecraft:item.mace.smash_ground_heavy"
+                                       : "minecraft:item.mace.smash_ground";
+    world.playSound(sound, SoundSource::Hostile, attacker.position, 1.0f, 1.0f);
+  } else {
+    world.playSound("minecraft:item.mace.smash_air", SoundSource::Hostile,
+                    attacker.position, 1.0f, 1.0f);
+  }
+  world.levelEvent(LevelEvents::PARTICLES_SMASH_ATTACK, victim.getOnPos(world),
+                   750);
+  const Aabb waveBox = victim.boundingBox().inflate(3.5, 3.5, 3.5);
+  for (Entity *nearby : world.entitiesIn(waveBox)) {
+    if (!nearby || nearby == &attacker || nearby == &victim ||
+        nearby->isRemoved() || !nearby->isLiving() || !nearby->isAlive() ||
+        nearby->isSpectator() || attacker.isAlliedTo(*nearby)) {
+      continue;
+    }
+    if (const auto *as = dynamic_cast<const ArmorStand *>(nearby);
+        as && as->isMarker()) {
+      continue;
+    }
+    if (const auto *sp = dynamic_cast<const ServerPlayer *>(nearby);
+        sp && sp->creative && sp->flying) {
+      continue;
+    }
+    if (victim.distanceToSqr(*nearby) > 3.5 * 3.5)
+      continue;
+    auto *livingNearby = static_cast<LivingEntity *>(nearby);
+    const Vec3 direction = livingNearby->position - victim.position;
+    const double dirLen = direction.length();
+    const double kbResist =
+        livingNearby->attributeValue(AttributeId::KnockbackResistance);
+    const double power = (3.5 - dirLen) * 0.7 *
+                         (smashFallDist > 5.0 ? 2.0 : 1.0) * (1.0 - kbResist);
+    if (power > 0.0) {
+      const Vec3 unit =
+          (dirLen > 1.0e-7) ? (direction * (1.0 / dirLen)) : Vec3{};
+      livingNearby->push(unit.x * power, 0.7, unit.z * power);
+      livingNearby->hurtMarked = true;
+    }
+  }
+}
+
+} // namespace
+
 bool Mob::doHurtTarget(World &world, Entity &target) {
+  // Matches Mob.doHurtTarget (Mob.java:1367-1388) and
+  // LivingEntity.causeExtraKnockback (LivingEntity.java:2680-2685).
   if (target.isRemoved())
     return false;
   if (const World *targetWorld = target.lastWorldPtr();
@@ -1068,12 +1251,40 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
     return false;
   }
   const ItemStack &weapon = getItemBySlot(EquipmentSlot::MainHand);
+  const bool isMace =
+      weapon.item() != nullptr &&
+      weapon.item()->behavior() == ItemBehaviorKind::Mace;
+  const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
+  const double smashFallDist = fallDistance;
+
+  const DamageKind attackKind =
+      mobWeaponDamageKind(weapon).value_or(
+          isMaceSmash ? DamageKind::MaceSmash : DamageKind::MobAttack);
   const DamageSource damageSource =
-      DamageSource::fromKind(DamageKind::MobAttack, this, this);
+      DamageSource::fromKind(attackKind, this, this);
+
   const float baseDmg =
-      static_cast<float>(attributeValue(AttributeId::AttackDamage));
-  const float dmg =
+      static_cast<float>(attributeValue(AttributeId::AttackDamage)) +
+      itemAttackDamageBonus(weapon);
+  float dmg =
       EnchantmentHelper::modifyDamage(weapon, target, damageSource, baseDmg);
+  if (isMaceSmash) {
+    double smashBonus = 0.0;
+    if (smashFallDist <= 3.0) {
+      smashBonus = 4.0 * smashFallDist;
+    } else if (smashFallDist <= 8.0) {
+      smashBonus = 12.0 + 2.0 * (smashFallDist - 3.0);
+    } else {
+      smashBonus = 22.0 + (smashFallDist - 8.0);
+    }
+    smashBonus += static_cast<double>(EnchantmentHelper::modifyFallBasedDamage(
+        weapon, target, damageSource, smashFallDist, 0.0f));
+    dmg += static_cast<float>(smashBonus);
+  }
+
+  // Note: LivingEntity::hurtServer already dispatches
+  // EnchantmentHelper::doPostAttackEffects (Fire Aspect / Thorns / etc.), so
+  // we do not re-invoke it here.
   const bool wasHurt = target.hurtServer(world, damageSource, dmg);
   if (wasHurt) {
     const float baseKb =
@@ -1083,12 +1294,20 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
     if (knockbackPower > 0.0f) {
       if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
         const double rad = static_cast<double>(yaw) * (std::numbers::pi / 180.0);
-        livingTarget->knockback(world,
-                                static_cast<double>(knockbackPower) * 0.5,
+        livingTarget->knockback(world, static_cast<double>(knockbackPower),
                                 std::sin(rad), -std::cos(rad));
+        deltaMovement.x *= 0.6;
+        deltaMovement.z *= 0.6;
+        ++motionRevision;
+      }
+    }
+    if (auto *livingTarget = dynamic_cast<LivingEntity *>(&target)) {
+      if (isMaceSmash) {
+        applyMobMaceSmashEffects(world, *this, *livingTarget, smashFallDist);
       }
     }
   }
+  postPiercingAttack(world, EquipmentSlot::MainHand);
   return wasHurt;
 }
 

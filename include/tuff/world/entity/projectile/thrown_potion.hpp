@@ -23,6 +23,9 @@ public:
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
+  std::optional<std::pair<double, double>>
+  calculateHorizontalHurtKnockbackDirection(
+      const LivingEntity &victim, const DamageSource &source) const override;
 
   const std::vector<MobEffectInstance> &effects() const noexcept {
     return effects_;

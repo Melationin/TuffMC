@@ -40,6 +40,7 @@ std::array<std::int32_t, 4> generateEntityUuid();
 enum class DamageKind {
   Generic,
   Fire,
+  OnFire,
   Lava,
   HotFloor,
   Explosion,
@@ -49,6 +50,7 @@ enum class DamageKind {
   Projectile,
   Magic,
   Fall,
+  FlyIntoWall,
   Attack,
   PlayerAttack,
   MobAttack,
@@ -214,6 +216,23 @@ public:
                                float damageMultiplier, DamageKind kind);
   virtual void checkFallDamage(World &world, double ya, bool onGroundNow);
   virtual bool ignoreExplosion(World &world) const;
+  virtual bool ignoreExplosion(World &world, ExplosionInteraction interaction,
+                               const Entity *indirectSource) const {
+    (void)interaction;
+    (void)indirectSource;
+    return ignoreExplosion(world);
+  }
+  virtual std::optional<std::pair<double, double>>
+  calculateHorizontalHurtKnockbackDirection(const LivingEntity &victim,
+                                            const DamageSource &source) const {
+    (void)victim;
+    (void)source;
+    return std::nullopt;
+  }
+  virtual void onExplosionHit(World &world, const Entity *directSource) {
+    (void)world;
+    (void)directSource;
+  }
   virtual ProjectileDeflection deflection(const Projectile &projectile) const {
     (void)projectile;
     return tagBundle().hasTag(typeName(), EntityTypeTag::DeflectsProjectiles)

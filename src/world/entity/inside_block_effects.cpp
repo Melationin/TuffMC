@@ -320,7 +320,7 @@ bool collidedWithEntityInsideShape(World &world, Pos pos,
   return false;
 }
 
-void applyFluidEntityInside(const FluidState &fs, Entity &entity,
+void applyFluidEntityInside(const FluidState &fs,
                             InsideBlockEffectApplier &collector) {
   if (fs.isEmpty())
     return;
@@ -331,7 +331,9 @@ void applyFluidEntityInside(const FluidState &fs, Entity &entity,
     collector.runAfter(InsideBlockEffectType::LavaIgnite,
                        [](Entity &e, World &w) { e.lavaHurt(w); });
   } else if (fluidHasTag(fs.getType(), FluidTag::Water)) {
-    entity.resetFallDistance();
+    // Matches WaterFluid.entityInside (WaterFluid.java:87-90): only queues
+    // Extinguish; fallDistance is cleared by updateFluidInteraction and the
+    // fast-fall clipFallDamageResetting probe.
     collector.apply(InsideBlockEffectType::Extinguish);
   }
 }
@@ -447,7 +449,7 @@ int Entity::checkInsideBlocksSegment(
           }
           if (insideFluid) {
             collector.advanceStep(iteration);
-            applyFluidEntityInside(fs, *this, collector);
+            applyFluidEntityInside(fs, collector);
           }
         }
         return true;
@@ -514,7 +516,7 @@ void Entity::applyEffectsFromBlocksList(
         }
         if (insideFluid) {
           insideEffectCollector_.advanceStep(0);
-          applyFluidEntityInside(fs, *this, insideEffectCollector_);
+          applyFluidEntityInside(fs, insideEffectCollector_);
         }
       };
 

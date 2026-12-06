@@ -278,7 +278,8 @@ void testWitherBossAndSkull() {
   BW_CHECK(!skulls.empty());
   auto skull = std::dynamic_pointer_cast<WitherSkull>(skulls.back());
   BW_CHECK(skull != nullptr && !skull->isDangerous());
-  skull->setPos(strongMob->position + Vec3{-0.5, 1.0, 0.0});
+  // Place skull just outside the 1.4-wide IronGolem's -X face for entry-face AABB.clip.
+  skull->setPos(strongMob->position + Vec3{-1.0, 1.0, 0.0});
   skull->deltaMovement = Vec3{0.5, 0.0, 0.0};
   for (int i = 0; i < 4 && !skull->isRemoved(); ++i)
     skull->tick(world);

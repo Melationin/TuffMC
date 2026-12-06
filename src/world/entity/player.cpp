@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -229,9 +230,11 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
   if (!tag || !tag->isString())
     return std::nullopt;
   const std::string id = canonicalName(std::string(tag->asStringView()));
-  if (id == "minecraft:in_fire" || id == "minecraft:on_fire" ||
-      id == "minecraft:campfire") {
+  if (id == "minecraft:in_fire" || id == "minecraft:campfire") {
     return DamageKind::Fire;
+  }
+  if (id == "minecraft:on_fire") {
+    return DamageKind::OnFire;
   }
   if (id == "minecraft:lava")
     return DamageKind::Lava;
@@ -258,9 +261,11 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
       id == "minecraft:dragon_breath" || id == "minecraft:sonic_boom") {
     return DamageKind::Magic;
   }
-  if (id == "minecraft:fall" || id == "minecraft:stalagmite" ||
-      id == "minecraft:fly_into_wall") {
+  if (id == "minecraft:fall" || id == "minecraft:stalagmite") {
     return DamageKind::Fall;
+  }
+  if (id == "minecraft:fly_into_wall") {
+    return DamageKind::FlyIntoWall;
   }
   if (id == "minecraft:ender_pearl")
     return DamageKind::EnderPearl;
@@ -363,12 +368,39 @@ bool dimensionAllowsSleeping(const World &world) noexcept {
       dim.bedRule.canSleep == BedRuleCondition::Never) {
     return false;
   }
-  if (dim.bedRule.canSleep == BedRuleCondition::WhenDark && dim.hasFixedTime) {
-    return false;
+  if (dim.bedRule.canSleep == BedRuleCondition::WhenDark) {
+    if (dim.hasFixedTime)
+      return false;
+    // Matches BedRule.Rule.WHEN_DARK -> Level.isDarkOutside()
+    // (BedRule.java:51-56, Level.java:388-394), plus time-of-day check so
+    // non-skylight dimensions with night dayTime also resolve accurately.
+    if (world.skyDarken >= 4 || world.isThundering())
+      return true;
+    const std::int64_t tod = ((world.dayTime() % 24000) + 24000) % 24000;
+    return world.isRaining() ? (tod >= 12010 && tod <= 23991)
+                             : (tod >= 12542 && tod <= 23459);
   }
-  // TODO: gate BedRuleCondition::WhenDark on world.skyDarken >= 4 once legacy
-  // standalone-World sleep tests (e.g. player_entity_tests) set night time.
   return true;
+}
+
+bool touchingUnloadedChunk(const World &world, const Aabb &box) noexcept {
+  // Matches Entity.touchingUnloadedChunk (Entity.java:3605-3612).
+  const Aabb inflated = box.inflate(1.0);
+  const int x0 = static_cast<int>(std::floor(inflated.minX));
+  const int x1 = static_cast<int>(std::ceil(inflated.maxX));
+  const int z0 = static_cast<int>(std::floor(inflated.minZ));
+  const int z1 = static_cast<int>(std::ceil(inflated.maxZ));
+  const int cx0 = x0 >> 4;
+  const int cx1 = x1 >> 4;
+  const int cz0 = z0 >> 4;
+  const int cz1 = z1 >> 4;
+  for (int cx = cx0; cx <= cx1; ++cx) {
+    for (int cz = cz0; cz <= cz1; ++cz) {
+      if (!world.isChunkLoaded(cx, cz))
+        return true;
+    }
+  }
+  return false;
 }
 
 } // namespace
@@ -417,12 +449,18 @@ void PlayerFoodData::tick(World &world, ServerPlayer &player, bool naturalRegen,
   } else if (foodLevel <= 0) {
     ++tickTimer;
     if (tickTimer >= 80) {
-      if (player.health() > 10.0f || hardDifficulty ||
-          (player.health() > 1.0f && !peaceful)) {
-        DamageSource src;
-        src.kind = DamageKind::Starve;
-        src.bypassesArmor = true;
-        player.hurtServer(world, src, 1.0f);
+      const Difficulty difficulty =
+          peaceful ? Difficulty::Peaceful
+                   : (hardDifficulty ? Difficulty::Hard : world.difficulty);
+      // Matches FoodData.tick (FoodData.java:60-67): Easy stops at 10.0f,
+      // Normal stops at 1.0f, Hard starves to death, Peaceful does not starve.
+      const bool canStarve =
+          (difficulty == Difficulty::Hard && player.health() > 0.0f) ||
+          (difficulty == Difficulty::Normal && player.health() > 1.0f) ||
+          (difficulty == Difficulty::Easy && player.health() > 10.0f);
+      if (canStarve) {
+        player.hurtServer(world, DamageSource::fromKind(DamageKind::Starve),
+                          1.0f);
       }
       tickTimer = 0;
     }
@@ -618,7 +656,7 @@ void ServerPlayer::stopSleeping() {
 }
 
 bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
-  if (!isAlive() || isSpectator())
+  if (!isAlive() || isSpectator() || !dimensionAllowsSleeping(world))
     return false;
   const BlockState state = world.getBlock(bedPos);
   if (!isBedBlock(state))
@@ -839,6 +877,19 @@ bool ServerPlayer::isWithinEntityInteractionRange(const Aabb &box,
 Vec3 ServerPlayer::knownSpeed() const {
   if (deltaMovement.lengthSqr() > 1.0e-9)
     return deltaMovement;
+  return lastClientMovement_;
+}
+
+Vec3 ServerPlayer::knownMovement() const {
+  // Matches ServerPlayer.getKnownMovement (ServerPlayer.java:2168-2171).
+  if (const auto vehicle = getVehicle();
+      vehicle && vehicle->getControllingPassenger().get() != this) {
+    if (const auto *livingVehicle =
+            dynamic_cast<const LivingEntity *>(vehicle.get())) {
+      return livingVehicle->knownSpeed();
+    }
+    return vehicle->deltaMovement;
+  }
   return lastClientMovement_;
 }
 
@@ -1112,8 +1163,9 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     baseDamage *= 1.5f;
 
   const float totalDamage = baseDamage + magicBoost;
-  // Matches Player.isSweepAttack (Player.java:1031-1041).
-  const double approximateSpeedSq = knownSpeed().horizontalDistanceSqr();
+  // Matches Player.isSweepAttack (Player.java:1031-1041) +
+  // ServerPlayer.getKnownMovement (ServerPlayer.java:2168-2171).
+  const double approximateSpeedSq = knownMovement().horizontalDistanceSqr();
   const double maxSpeedForSweepAttack = static_cast<double>(speed()) * 2.5;
   const bool isSwordWeapon =
       !weapon.empty() && weapon.item() &&
@@ -1207,7 +1259,7 @@ bool ServerPlayer::canGlideWithChest() const {
 }
 
 bool ServerPlayer::tryToStartFallFlying(World &world) {
-  if (onGround || isFallFlying() || isInWater(world) ||
+  if (onGround || flying || isFallFlying() || isInWater(world) ||
       hasEffect(MobEffectId::Levitation) || !canGlideWithChest()) {
     return false;
   }
@@ -1238,6 +1290,7 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
   foodData = PlayerFoodData{};
   removeAllEffects();
   clearFire();
+  clearFreeze();
   resetFallDistance();
   setPortalCooldown(0);
   clearPortalProcess();
@@ -1245,7 +1298,9 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
   setSprinting(false);
   setSharedFlag(kFlagFallFlying, false);
   stopSleeping();
-  invulnerableTime = 60;
+  // Matches ServerPlayer/PlayerList respawn (ServerPlayer.java:926-935,
+  // PlayerList.java:388-396): LivingEntity::invulnerableTime resets to 0.
+  invulnerableTime = 0;
   hurtTime = 0;
   hurtDuration = 0;
   lastHurt = 0.0f;
@@ -1351,7 +1406,7 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
         !world.rules.fallDamage)
       return false;
     if ((source.isFire || source.kind == DamageKind::Fire ||
-         source.kind == DamageKind::Lava) &&
+         source.kind == DamageKind::OnFire || source.kind == DamageKind::Lava) &&
         source.kind != DamageKind::LightningBolt && !world.rules.fireDamage)
       return false;
     if ((source.isFreezing || source.kind == DamageKind::Freeze) &&
@@ -1465,6 +1520,7 @@ void ServerPlayer::die(World &world, const DamageSource &source) {
     return;
   LivingEntity::die(world, source);
   clearFire();
+  clearFreeze();
   stopFallFlying(world);
   setSprinting(false);
   if (isSleeping())
@@ -1530,10 +1586,54 @@ void ServerPlayer::touchNearbyEntities(World &world) {
   }
 }
 
+void ServerPlayer::jumpFromGround(World &world) {
+  // Matches ServerPlayer.jumpFromGround (ServerPlayer.java:1524-1532).
+  LivingEntity::jumpFromGround(world);
+  causeFoodExhaustion(isSprinting() ? 0.2f : 0.05f);
+}
+
+void ServerPlayer::onExplosionHit(World &world, const Entity *directSource) {
+  // Matches ServerPlayer.onExplosionHit (ServerPlayer.java:1287-1291).
+  LivingEntity::onExplosionHit(world, directSource);
+  const bool isWindCharge =
+      directSource != nullptr &&
+      directSource->typeName() == "minecraft:wind_charge";
+  setIgnoreFallDamageFromCurrentImpulse(isWindCharge, position);
+}
+
+void ServerPlayer::travel(World &world, Vec3 input) {
+  // Matches Player.travel (Player.java:1366-1387): ability flight skips fluid
+  // travel via isAffectedByFluids() and preserves vertical velocity * 0.6.
+  if (isPassenger()) {
+    LivingEntity::travel(world, input);
+    return;
+  }
+  if (isSwimming()) {
+    const double lookAngleY = getLookAngle().y;
+    const double multiplier = lookAngleY < -0.2 ? 0.085 : 0.06;
+    const Pos abovePos{
+        static_cast<int>(std::floor(position.x)),
+        static_cast<int>(std::floor(position.y + 1.0 - 0.1)),
+        static_cast<int>(std::floor(position.z))};
+    if (lookAngleY <= 0.0 || jumping ||
+        !blockStateHasFluid(world.getBlock(abovePos).id())) {
+      deltaMovement.y += (lookAngleY - deltaMovement.y) * multiplier;
+    }
+  }
+  if (flying) {
+    const double originalMovementY = deltaMovement.y;
+    LivingEntity::travel(world, input);
+    deltaMovement.y = originalMovementY * 0.6;
+  } else {
+    LivingEntity::travel(world, input);
+  }
+}
+
 void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
                                        float newPitch, bool onGroundNow) {
   const Vec3 prev = position;
   const double dy = pos.y - prev.y;
+  const bool wasOnGround = onGround;
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
@@ -1542,13 +1642,31 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   if (isPassenger()) {
     return;
   }
+  // Matches ServerGamePacketListenerImpl.handleMovePlayer (1113-1116) +
+  // ServerPlayer.jumpFromGround (1524-1532): accepted jump transition charges
+  // jump exhaustion without injecting synthetic server deltaMovement.
+  if (wasOnGround && !onGroundNow && dy > 0.0 && !flying && !spectator) {
+    causeFoodExhaustion(isSprinting() ? 0.2f : 0.05f);
+  }
   setPos(pos);
   world.synchronizeEntityAfterMove(*this, prev);
   const Vec3 clientDelta = pos - prev;
   lastClientMovement_ = clientDelta;
   clientMovedThisTick_ = true;
+  // Matches Entity.move fast-fall probe (Entity.java:756-764): moving >= 1
+  // block while falling resets fallDistance if the swept ray hits water or a
+  // fall-damage-resetting block (cobweb, climbable, powder snow, etc.).
+  const double moveLenSq = clientDelta.lengthSqr();
+  if (fallDistance != 0.0 && moveLenSq >= 1.0) {
+    const double moveLen = std::sqrt(moveLenSq);
+    const double checkDist = std::min(moveLen, 8.0);
+    const Vec3 checkTo = prev + clientDelta * (checkDist / moveLen);
+    if (world.clipFallDamageResetting(prev, checkTo, this).hit) {
+      resetFallDistance();
+    }
+  }
   // Matches ServerGamePacketListenerImpl.java:1155-1172 +
-  // Entity.doCheckFallDamage (Entity.java:1468-1495) +
+  // Entity.doCheckFallDamage (Entity.java:1468-1495, 3605-3612) +
   // LivingEntity.checkFallDamage (LivingEntity.java:363-394).
   setOnGroundWithMovement(world, onGroundNow, clientDelta);
   if (isFallFlying() &&
@@ -1566,7 +1684,9 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
     if (onGroundNow)
       lastClimbablePos_.reset();
   } else {
-    checkFallDamage(world, dy, onGroundNow);
+    if (!touchingUnloadedChunk(world, boundingBox())) {
+      checkFallDamage(world, dy, onGroundNow);
+    }
     if (dy > 0.0)
       resetFallDistance();
   }
@@ -1597,16 +1717,6 @@ Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
 
 void ServerPlayer::tick(World &world) {
   syncCreativeBlockRangeAttribute(attributes_, creative);
-  ++attackStrengthTicker;
-  // Matches Player.tick (Player.java:268-275): swapping main-hand item type
-  // resets the attack charge ticker.
-  const ItemStack &mainHandItem = getItemBySlot(EquipmentSlot::MainHand);
-  if (lastItemInMainHand_ != mainHandItem) {
-    if (!lastItemInMainHand_.isSameItem(mainHandItem)) {
-      resetAttackStrengthTicker();
-    }
-    lastItemInMainHand_ = mainHandItem;
-  }
   if (invulnerableTime > 0)
     --invulnerableTime;
   if (takeXpDelay > 0)
@@ -1616,6 +1726,19 @@ void ServerPlayer::tick(World &world) {
 
   baseTick(world);
   updatingUsingItem(world);
+  // Matches Player.tick (Player.java:258-275): increment attackStrengthTicker
+  // and compare/reset lastItemInMainHand_ AFTER baseTick/updatingUsingItem so
+  // item-use completion replacing or emptying main hand resets on the same tick.
+  ++attackStrengthTicker;
+  const ItemStack &mainHandItem = getItemBySlot(EquipmentSlot::MainHand);
+  if (lastItemInMainHand_ != mainHandItem) {
+    if (!lastItemInMainHand_.isSameItem(mainHandItem)) {
+      resetAttackStrengthTicker();
+    }
+    lastItemInMainHand_ = mainHandItem;
+  }
+  if (currentImpulseContextResetGraceTime_ > 0)
+    --currentImpulseContextResetGraceTime_;
   if (!isAlive())
     return;
   if (isSprinting() &&

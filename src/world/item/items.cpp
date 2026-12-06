@@ -751,6 +751,8 @@ bool itemPrototypeHasComponent(const Item &it, std::string_view componentId) {
     return it.glider();
   if (key == "minecraft:blocks_attacks")
     return it.blocksAttacks();
+  if (key == "minecraft:potion_duration_scale")
+    return &it == &Items::LINGERING_POTION;
   if (key == "minecraft:enchantable")
     return it.enchantableValue() > 0;
   if (key == "minecraft:damage_resistant")

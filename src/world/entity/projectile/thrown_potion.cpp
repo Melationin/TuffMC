@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -31,7 +32,20 @@ double aabbDistanceToSqr(const Aabb &a, const Aabb &b) noexcept {
   return dx * dx + dy * dy + dz * dz;
 }
 
-float readPotionDurationScale(const ItemStack &stack, float fallback) noexcept {
+int saturatePositiveInt(double value) noexcept {
+  if (std::isnan(value) || value <= 0.0)
+    return 0;
+  constexpr double kMaxInt =
+      static_cast<double>(std::numeric_limits<int>::max());
+  if (value >= kMaxInt)
+    return std::numeric_limits<int>::max();
+  return static_cast<int>(value);
+}
+
+float readPotionDurationScale(const ItemStack &stack, float fallback,
+                              float removedFallback) noexcept {
+  if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
+    return removedFallback;
   if (!stack.components)
     return fallback;
   const auto it =
@@ -103,6 +117,14 @@ void ThrownPotion::tick(World &world) {
   ThrowableItemProjectile::tick(world);
 }
 
+std::optional<std::pair<double, double>>
+ThrownPotion::calculateHorizontalHurtKnockbackDirection(
+    const LivingEntity &victim, const DamageSource &) const {
+  // Matches AbstractThrownPotion.java:126-131: radial knockback away from impact.
+  return std::pair<double, double>{victim.position.x - position.x,
+                                   victim.position.z - position.z};
+}
+
 void ThrownPotion::dowseFire(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
   if (world.hasTag(state, BlockTag::Fire)) {
@@ -169,7 +191,7 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
   if (effects_.empty())
     return;
 
-  const float durationScale = readPotionDurationScale(item, 1.0f);
+  const float durationScale = readPotionDurationScale(item, 1.0f, 1.0f);
   const Aabb potionAabb = boundingBox().move(hitLocation - position);
   const Aabb effectAabb = potionAabb.inflate(4.0, 2.0, 4.0);
   const std::vector<Entity *> candidates = world.entitiesIn(effectAabb);
@@ -222,11 +244,11 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
                            owner, scale);
       } else {
         const int duration =
-            eff.isInfiniteDuration()
-                ? MobEffectInstance::kInfiniteDuration
-                : static_cast<int>(scale * static_cast<double>(eff.duration) *
-                                       static_cast<double>(durationScale) +
-                                   0.5);
+            (eff.isInfiniteDuration() || eff.duration == 0)
+                ? eff.duration
+                : saturatePositiveInt(scale * static_cast<double>(eff.duration) *
+                                          static_cast<double>(durationScale) +
+                                      0.5);
         // ThrownSplashPotion.java:66: !newEffect.endsWithin(20)
         if (eff.isInfiniteDuration() || duration > 20) {
           MobEffectInstance scaled(eff.effect, duration, eff.amplifier,
@@ -256,7 +278,7 @@ void ThrownLingeringPotion::onHitPotion(World &world, Entity *, Vec3) {
   cloud->setWaitTime(10);
   cloud->setRadiusPerTick(-cloud->radius() /
                           static_cast<float>(cloud->duration()));
-  cloud->setPotionDurationScale(readPotionDurationScale(item, 0.25f));
+  cloud->setPotionDurationScale(readPotionDurationScale(item, 0.25f, 1.0f));
   if (!collectPotionEffects(item).empty()) {
     cloud->setPotionContents(item);
   } else {
@@ -280,11 +302,17 @@ void ThrownPotion::finishPotionImpact(World &world, Entity *directHit,
   } else if (!effects_.empty()) {
     onHitPotion(world, directHit, hitLocation);
   }
+  // Matches AbstractThrownPotion.java:84-85: 2007 vs 2002 is selected solely
+  // from the registered base potion's instant-effect flag, not custom effects.
   bool hasInstant = false;
-  for (const MobEffectInstance &eff : effects_) {
-    if (mobEffectDef(eff.effect).instantaneous) {
-      hasInstant = true;
-      break;
+  if (item.components && !item.components->potionId.empty()) {
+    if (const PotionDef *basePotion = potionByName(item.components->potionId)) {
+      for (const MobEffectInstance &eff : basePotion->effects) {
+        if (mobEffectDef(eff.effect).instantaneous) {
+          hasInstant = true;
+          break;
+        }
+      }
     }
   }
   world.levelEvent(hasInstant ? 2007 : 2002, blockPosition(),

@@ -60,6 +60,18 @@ inline std::uint64_t entityColumnKey(int chunkX, int chunkZ) noexcept {
          static_cast<std::uint32_t>(chunkZ);
 }
 
+// 对应原版 `net.minecraft.world.level.entity.Visibility`：
+// 区块在实体管理层面的可见性与刻活跃等级（HIDDEN / TRACKED / TICKING）。
+enum class EntitySectionVisibility : std::uint8_t {
+  Hidden = 0,
+  Tracked = 1,
+  Ticking = 2,
+};
+
+inline bool isEntitySectionAccessible(EntitySectionVisibility v) noexcept {
+  return v != EntitySectionVisibility::Hidden;
+}
+
 // 实体区段位平面分类标记：用于在 `EntitySectionBucket` 中按类别在位运算层面快速筛选实体。
 enum class EntitySectionFlag : std::uint8_t {
   Active = 1 << 0,
@@ -216,6 +228,12 @@ struct EntitySectionBucket {
   // 活跃非墓碑实体数。
   std::size_t liveCount() const noexcept { return active.count; }
   bool empty() const noexcept { return active.empty(); }
+  bool isAccessible() const noexcept {
+    return isEntitySectionAccessible(visibility);
+  }
+  bool isTicking() const noexcept {
+    return visibility == EntitySectionVisibility::Ticking;
+  }
   std::size_t wordCount() const noexcept {
     return (entities.size() + 63u) >> 6u;
   }
@@ -284,6 +302,7 @@ struct EntitySectionBucket {
   BitPlane minecart;
   BitPlane item;
   BitPlane simplePushTarget;
+  EntitySectionVisibility visibility = EntitySectionVisibility::Ticking;
 };
 
 // 对应原版 `net.minecraft.world.level.entity.EntityTickList`：
@@ -410,6 +429,13 @@ public:
   void removeSection(std::uint64_t sectionKey);
   void setFlag(EntitySectionBucket &bucket, std::size_t idx,
                EntitySectionFlag flag, bool value) noexcept;
+  void setChunkVisibility(int chunkX, int chunkZ,
+                          EntitySectionVisibility visibility);
+  bool clearChunkVisibility(int chunkX, int chunkZ);
+  bool hasExplicitChunkVisibility(int chunkX, int chunkZ) const noexcept;
+  EntitySectionVisibility chunkVisibility(int chunkX,
+                                          int chunkZ) const noexcept;
+  bool isChunkTicking(int chunkX, int chunkZ) const noexcept;
   // 周期性维护入口：压缩含槽位墓碑或类型墓碑的区段并按需收缩高水位容量。
   bool compactPeriodic();
   void detachAllEntities(class EntitySectionManager *owner) noexcept;
@@ -529,7 +555,7 @@ private:
                                   : static_cast<int>(r) - 64;
           const auto secIt = self.sections_.find(sectionPosKey(x, y, z));
           if (secIt == self.sections_.end() || !secIt->second ||
-              secIt->second->empty())
+              secIt->second->empty() || !secIt->second->isAccessible())
             continue;
           if constexpr (std::is_same_v<std::invoke_result_t<F &, BucketRef>,
                                        bool>) {
@@ -591,7 +617,7 @@ private:
           continue;
         const auto secIt = self.sections_.find(key);
         if (secIt == self.sections_.end() || !secIt->second ||
-            secIt->second->empty())
+            secIt->second->empty() || !secIt->second->isAccessible())
           continue;
         if constexpr (std::is_same_v<std::invoke_result_t<F &, BucketRef>,
                                      bool>) {
@@ -615,14 +641,8 @@ private:
   std::size_t totalPushables_ = 0;
   std::array<std::uint32_t, EntitySectionBucket::kMaxIndexedTypeId>
       totalByType_{};
-};
-
-// 对应原版 `net.minecraft.world.level.entity.Visibility`：
-// 区块在实体管理层面的可见性与刻活跃等级（HIDDEN / TRACKED / TICKING）。
-enum class EntitySectionVisibility : std::uint8_t {
-  Hidden = 0,
-  Tracked = 1,
-  Ticking = 2,
+  phmap::flat_hash_map<std::uint64_t, EntitySectionVisibility, ChunkKeyHash>
+      chunkVisibility_;
 };
 
 // 对应原版 `PersistentEntitySectionManager` 及其 `EntityInLevelCallback`：
@@ -693,8 +713,6 @@ private:
   phmap::flat_hash_set<std::array<std::int32_t, 4>, EntityUuidHash> knownUuids_;
   phmap::flat_hash_map<std::uint64_t, std::size_t, ChunkKeyHash>
       entityCountsByChunk_;
-  phmap::flat_hash_map<std::uint64_t, EntitySectionVisibility, ChunkKeyHash>
-      chunkVisibility_;
   bool pendingEntitySweep_ = false;
 };
 

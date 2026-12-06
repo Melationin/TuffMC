@@ -60,30 +60,133 @@ bool ItemEntity::isMergable() const {
 
 namespace {
 
-bool damageSourceMatchesResistanceTag(const DamageSource &source,
-                                      std::string_view rawTag) {
-  if (!rawTag.empty() && rawTag.front() == '#')
-    rawTag.remove_prefix(1);
+bool damageSourceMatchesResistanceEntry(const DamageSource &source,
+                                        std::string_view rawEntry) {
+  const bool isTag = !rawEntry.empty() && rawEntry.front() == '#';
+  if (isTag)
+    rawEntry.remove_prefix(1);
   constexpr std::string_view kPrefix = "minecraft:";
-  if (rawTag.starts_with(kPrefix))
-    rawTag.remove_prefix(kPrefix.size());
-  if (rawTag == "is_fire")
+  if (rawEntry.starts_with(kPrefix))
+    rawEntry.remove_prefix(kPrefix.size());
+
+  // Damage type tags (DamageTypeTagsProvider.java).
+  if (rawEntry == "is_fire")
     return source.isFire || source.kind == DamageKind::Fire ||
+           source.kind == DamageKind::OnFire ||
            source.kind == DamageKind::Lava ||
            source.kind == DamageKind::HotFloor;
-  if (rawTag == "is_explosion")
+  if (rawEntry == "is_explosion")
     return source.isExplosion || source.kind == DamageKind::Explosion;
-  if (rawTag == "is_lightning")
+  if (rawEntry == "is_lightning")
     return source.isLightning || source.kind == DamageKind::LightningBolt;
-  if (rawTag == "is_projectile")
+  if (rawEntry == "is_projectile")
     return source.isProjectile || source.kind == DamageKind::Projectile;
-  if (rawTag == "is_fall")
+  if (rawEntry == "is_fall")
     return source.isFall || source.kind == DamageKind::Fall ||
            source.kind == DamageKind::EnderPearl;
-  if (rawTag == "is_freezing")
+  if (rawEntry == "is_freezing")
     return source.isFreezing || source.kind == DamageKind::Freeze;
-  if (rawTag == "bypasses_invulnerability")
+  if (rawEntry == "is_drowning")
+    return source.kind == DamageKind::Drown;
+  if (rawEntry == "bypasses_armor")
+    return source.bypassesArmor;
+  if (rawEntry == "bypasses_invulnerability")
     return source.bypassesInvulnerability;
+  if (rawEntry == "bypasses_effects")
+    return source.bypassesEffects;
+  if (rawEntry == "bypasses_resistance")
+    return source.bypassesResistance;
+  if (rawEntry == "bypasses_enchantments")
+    return source.bypassesEnchantments;
+  if (rawEntry == "bypasses_cooldown")
+    return source.bypassesCooldown;
+  if (rawEntry == "no_knockback")
+    return source.noKnockback;
+  if (rawEntry == "no_impact")
+    return source.noImpact;
+  if (rawEntry == "damages_helmet")
+    return source.damagesHelmet;
+  if (rawEntry == "is_player_attack")
+    return source.kind == DamageKind::PlayerAttack;
+  if (rawEntry == "burn_from_stepping")
+    return source.kind == DamageKind::HotFloor;
+  if (rawEntry == "always_kills_armor_stands")
+    return source.alwaysKillsArmorStands;
+  if (rawEntry == "can_break_armor_stand")
+    return source.canBreakArmorStand;
+  if (rawEntry == "always_hurts_ender_dragons")
+    return source.alwaysHurtsEnderDragons;
+  if (isTag)
+    return false;
+
+  // Explicit DamageType registry IDs (DamageTypes.java / DamageResistant.java:14-24).
+  if (rawEntry == "in_fire" || rawEntry == "campfire")
+    return source.kind == DamageKind::Fire;
+  if (rawEntry == "on_fire")
+    return source.kind == DamageKind::OnFire;
+  if (rawEntry == "lava")
+    return source.kind == DamageKind::Lava;
+  if (rawEntry == "hot_floor")
+    return source.kind == DamageKind::HotFloor;
+  if (rawEntry == "explosion" || rawEntry == "player_explosion" ||
+      rawEntry == "bad_respawn_point" || rawEntry == "fireworks")
+    return source.isExplosion || source.kind == DamageKind::Explosion;
+  if (rawEntry == "lightning_bolt")
+    return source.isLightning || source.kind == DamageKind::LightningBolt;
+  if (rawEntry == "cactus")
+    return source.kind == DamageKind::Cactus;
+  if (rawEntry == "sweet_berry_bush")
+    return source.kind == DamageKind::SweetBerryBush;
+  if (rawEntry == "falling_block")
+    return source.kind == DamageKind::FallingBlock;
+  if (rawEntry == "falling_anvil")
+    return source.kind == DamageKind::Anvil;
+  if (rawEntry == "falling_stalactite")
+    return source.kind == DamageKind::FallingStalactite;
+  if (rawEntry == "arrow" || rawEntry == "trident" ||
+      rawEntry == "mob_projectile" || rawEntry == "spit" ||
+      rawEntry == "wind_charge" || rawEntry == "fireball" ||
+      rawEntry == "unattributed_fireball" || rawEntry == "wither_skull" ||
+      rawEntry == "thrown")
+    return source.isProjectile || source.kind == DamageKind::Projectile;
+  if (rawEntry == "magic" || rawEntry == "indirect_magic" ||
+      rawEntry == "dragon_breath" || rawEntry == "sonic_boom")
+    return source.kind == DamageKind::Magic;
+  if (rawEntry == "fall" || rawEntry == "stalagmite")
+    return source.kind == DamageKind::Fall;
+  if (rawEntry == "fly_into_wall")
+    return source.kind == DamageKind::FlyIntoWall;
+  if (rawEntry == "ender_pearl")
+    return source.kind == DamageKind::EnderPearl;
+  if (rawEntry == "player_attack" || rawEntry == "spear")
+    return source.kind == DamageKind::PlayerAttack;
+  if (rawEntry == "mob_attack" || rawEntry == "mob_attack_no_aggro" ||
+      rawEntry == "sting")
+    return source.kind == DamageKind::MobAttack;
+  if (rawEntry == "mace_smash")
+    return source.kind == DamageKind::MaceSmash;
+  if (rawEntry == "cramming")
+    return source.kind == DamageKind::Cramming;
+  if (rawEntry == "drown" || rawEntry == "dry_out")
+    return source.kind == DamageKind::Drown;
+  if (rawEntry == "freeze")
+    return source.isFreezing || source.kind == DamageKind::Freeze;
+  if (rawEntry == "starve")
+    return source.kind == DamageKind::Starve;
+  if (rawEntry == "in_wall")
+    return source.kind == DamageKind::InWall;
+  if (rawEntry == "outside_border")
+    return source.kind == DamageKind::OutOfBorder;
+  if (rawEntry == "out_of_world")
+    return source.kind == DamageKind::FellOutOfWorld;
+  if (rawEntry == "wither")
+    return source.kind == DamageKind::Wither;
+  if (rawEntry == "generic")
+    return source.kind == DamageKind::Generic;
+  if (rawEntry == "generic_kill")
+    return source.kind == DamageKind::GenericKill;
+  if (rawEntry == "thorns")
+    return source.kind == DamageKind::Thorns;
   return false;
 }
 
@@ -101,12 +204,13 @@ bool itemStackCanBeHurtBy(const ItemStack &stack, const DamageSource &source) {
         it->second.isCompound()) {
       if (const nbt::Tag *types = it->second.get("types")) {
         if (types->isString())
-          return !damageSourceMatchesResistanceTag(source,
-                                                   types->asStringView());
+          return !damageSourceMatchesResistanceEntry(source,
+                                                     types->asStringView());
         if (types->isList()) {
           for (const nbt::Tag &entry : types->asList()) {
             if (entry.isString() &&
-                damageSourceMatchesResistanceTag(source, entry.asStringView()))
+                damageSourceMatchesResistanceEntry(source,
+                                                   entry.asStringView()))
               return false;
           }
           return true;
@@ -119,10 +223,10 @@ bool itemStackCanBeHurtBy(const ItemStack &stack, const DamageSource &source) {
   if (!it)
     return true;
   if (it->fireResistant() &&
-      damageSourceMatchesResistanceTag(source, "is_fire"))
+      damageSourceMatchesResistanceEntry(source, "#minecraft:is_fire"))
     return false;
   if (it == &Items::NETHER_STAR &&
-      damageSourceMatchesResistanceTag(source, "is_explosion"))
+      damageSourceMatchesResistanceEntry(source, "#minecraft:is_explosion"))
     return false;
   return true;
 }
@@ -166,7 +270,7 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
     return false;
   }
   if ((source.isFire || source.kind == DamageKind::Fire ||
-       source.kind == DamageKind::Lava ||
+       source.kind == DamageKind::OnFire || source.kind == DamageKind::Lava ||
        source.kind == DamageKind::HotFloor) &&
       fireImmune()) {
     return false;
@@ -202,6 +306,28 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
     discard();
   }
   return true;
+}
+
+bool ItemEntity::ignoreExplosion(World &world, ExplosionInteraction interaction,
+                                 const Entity *indirectSource) const {
+  // Matches ItemEntity.ignoreExplosion (ItemEntity.java:299-302) and
+  // ServerExplosion.shouldAffectBlocklikeEntities (ServerExplosion.java:306-311):
+  // wind bursts (ExplosionInteraction::Trigger) never push items, and when
+  // mobGriefing is disabled non-destructive interactions (None / Mob) also
+  // ignore items.
+  if (interaction == ExplosionInteraction::Trigger)
+    return true;
+  if (indirectSource != nullptr &&
+      (indirectSource->typeName() == "minecraft:wind_charge" ||
+       indirectSource->typeName() == "minecraft:breeze_wind_charge")) {
+    return true;
+  }
+  const bool affectsBlocklike = interaction == ExplosionInteraction::Block ||
+                                interaction == ExplosionInteraction::Tnt;
+  if (!world.rules.mobGriefing && !affectsBlocklike) {
+    return true;
+  }
+  return Entity::ignoreExplosion(world);
 }
 
 void ItemEntity::tryToMerge(World &world, ItemEntity &other) {

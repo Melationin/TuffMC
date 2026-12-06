@@ -291,12 +291,12 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
       const Pos onPos = getOnPosLegacy(world);
       const BlockState onState = world.getBlock(onPos);
       onState.block().fallOn(world, onPos, onState, *this, fallDistance);
-      BlockState hitState = onState;
-      if (mainSupportingBlockPos.has_value()) {
-        const BlockState supportState = world.getBlock(*mainSupportingBlockPos);
-        if (!supportState.isAir())
-          hitState = supportState;
-      }
+      // Matches Entity.java:1485-1490: sample mainSupportingBlockPos AFTER
+      // fallOn so destroyed supporting blocks (e.g. final turtle egg -> air)
+      // report their live post-callback state instead of pre-callback onState.
+      const BlockState hitState = mainSupportingBlockPos.has_value()
+                                      ? world.getBlock(*mainSupportingBlockPos)
+                                      : onState;
       world.gameEvent(GameEventId::HitGround, position,
                       GameEventContext::of(this, hitState));
     }
@@ -483,7 +483,7 @@ void Entity::baseTick(World &world) {
       clearFire();
     else {
       if (remainingFireTicks % 20 == 0 && !isInLava())
-        hurt(world, DamageKind::Fire, 1.0f);
+        hurt(world, DamageKind::OnFire, 1.0f);
       --remainingFireTicks;
     }
   }
@@ -670,13 +670,16 @@ std::vector<float> collectCandidateStepUpHeights(
 }
 } // namespace
 Vec3 Entity::collide(World &world, Vec3 movement) {
+  if (movement.x == 0.0 && movement.y == 0.0 && movement.z == 0.0)
+    return movement;
   const Aabb box = boundingBox();
   const double mx = movement.x;
   double my = movement.y;
   const double mz = movement.z;
 
-  if (my < 0.0) {
-    if (auto clippedY = world.tryCollideSupportingBlockY(box, my)) {
+  if (my < 0.0 &&
+      box.minY + my < static_cast<double>(floorToInt(box.minY - EPS) + 1)) {
+    if (auto clippedY = world.tryCollideSupportingBlockY(box, my, this)) {
       if (*clippedY == 0.0) {
         my = 0.0;
         if (mx == 0.0 && mz == 0.0)
@@ -703,6 +706,18 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
       return {mx, my, mz};
   }
 
+  // Matches Entity.java:1179-1182 (collideWithShapes): when no collider
+  // intersects the swept AABB, return movement untouched so sub-EPS
+  // displacements are not zeroed into false collisions or landings.
+  const bool hasSubEpsAxis =
+      (mx != 0.0 && std::abs(mx) < EPS) ||
+      (my != 0.0 && std::abs(my) < EPS) ||
+      (mz != 0.0 && std::abs(mz) < EPS);
+  if (hasSubEpsAxis && entityColliders.empty() &&
+      !world.hasBlockCollision(swept, this)) {
+    return {mx, my, mz};
+  }
+
   auto resolveAxis = [&](int axis, const Aabb &curBox, double dist) -> double {
     if (dist == 0.0)
       return 0.0;
@@ -710,7 +725,7 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
       dist = collideAxis(axis, curBox, entityColliders, dist);
     if (std::abs(dist) < EPS)
       return 0.0;
-    return world.collideBlocksOnAxis(axis, curBox, dist);
+    return world.collideBlocksOnAxis(axis, curBox, dist, this);
   };
 
   Vec3 movementStep;
@@ -745,13 +760,13 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
         (!zCollision || movementStep.z != 0.0) &&
         (movementStep.x != 0.0 || movementStep.z != 0.0);
     if (!canUseStepUpShortcut ||
-        !world.isStepUpFullyBlocked(groundedBox, maxStep, movementStep)) {
+        !world.isStepUpFullyBlocked(groundedBox, maxStep, movementStep, this)) {
       auto &colliders = movementColliders_;
       Aabb stepUpBox =
           groundedBox.expandTowards({movement.x, maxStep, movement.z});
       if (!onGroundAfterCollision)
         stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
-      world.collectCollisionBoxes(stepUpBox, colliders);
+      world.collectCollisionBoxes(stepUpBox, colliders, this);
       if (entityColliderCount > 0) {
         colliders.insert(
             colliders.end(), entityColliders.begin(),
@@ -1020,6 +1035,10 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
   const int cz0 = blockToSection(z0);
   const int cx1 = blockToSection(x1);
   const int cz1 = blockToSection(z1);
+  const int haloCx0 = blockToSection(x0 - 1);
+  const int haloCz0 = blockToSection(z0 - 1);
+  const int haloCx1 = blockToSection(x1 + 1);
+  const int haloCz1 = blockToSection(z1 + 1);
   const int minY = world.minY();
   const int maxY = world.maxY();
   const int cy0 = std::max(y0, minY);
@@ -1029,16 +1048,43 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
   const int sy0 = (cy0 - minY) >> 4;
   const int sy1 = (cy1 - minY) >> 4;
 
+  // Matches EntityFluidInteraction.hasFluidAndLoaded (26.1
+  // EntityFluidInteraction.java:42, 91-119): every chunk intersecting the
+  // 1-block horizontal halo [x0 - 1 .. x1 + 1] x [z0 - 1 .. z1 + 1] must be
+  // loaded before scanning, including single-chunk boxes touching a border.
   const WorldChunk *chunk00 = nullptr;
-  if (!world.isLoaded(Pos{x0, cy0, z0}, chunk00))
-    return;
-  const WorldChunk *chunk11 = chunk00;
-  if (cx0 == cx1 && cz0 == cz1) {
-    if (sy0 == sy1 &&
-        !chunk00->sections[static_cast<std::size_t>(sy0)].hasFluid())
+  bool anyFluidInBox = false;
+  if (haloCx0 == haloCx1 && haloCz0 == haloCz1) {
+    if (!world.isLoaded(Pos{x0, cy0, z0}, chunk00))
+      return;
+    for (int sy = sy0; sy <= sy1; ++sy) {
+      if (chunk00->sections[static_cast<std::size_t>(sy)].hasFluid()) {
+        anyFluidInBox = true;
+        break;
+      }
+    }
+    if (!anyFluidInBox)
       return;
   } else {
-    if (!world.isLoaded(Pos{x1, cy0, z1}, chunk11))
+    for (int cz = haloCz0; cz <= haloCz1; ++cz) {
+      for (int cx = haloCx0; cx <= haloCx1; ++cx) {
+        const WorldChunk *chunk = nullptr;
+        if (!world.isLoaded(Pos{cx * 16, cy0, cz * 16}, chunk))
+          return;
+        if (cx == cx0 && cz == cz0)
+          chunk00 = chunk;
+        if (!anyFluidInBox && cx >= cx0 && cx <= cx1 && cz >= cz0 &&
+            cz <= cz1) {
+          for (int sy = sy0; sy <= sy1; ++sy) {
+            if (chunk->sections[static_cast<std::size_t>(sy)].hasFluid()) {
+              anyFluidInBox = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!anyFluidInBox)
       return;
   }
 
@@ -1093,19 +1139,17 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
   }
 
   for (int cx = cx0; cx <= cx1; ++cx) {
-    const int bx0 = std::max(x0, cx << 4);
-    const int bx1 = std::min(x1, (cx << 4) + 15);
+    const int bx0 = std::max(x0, cx * 16);
+    const int bx1 = std::min(x1, cx * 16 + 15);
     for (int cz = cz0; cz <= cz1; ++cz) {
       const WorldChunk *chunk = nullptr;
       if (cx == cx0 && cz == cz0) {
         chunk = chunk00;
-      } else if (cx == cx1 && cz == cz1) {
-        chunk = chunk11;
-      } else if (!world.isLoaded(Pos{cx << 4, cy0, cz << 4}, chunk)) {
+      } else if (!world.isLoaded(Pos{cx * 16, cy0, cz * 16}, chunk)) {
         continue;
       }
-      const int bz0 = std::max(z0, cz << 4);
-      const int bz1 = std::min(z1, (cz << 4) + 15);
+      const int bz0 = std::max(z0, cz * 16);
+      const int bz1 = std::min(z1, cz * 16 + 15);
       for (int sy = sy0; sy <= sy1; ++sy) {
         const BlockSection &sec = chunk->sections[static_cast<std::size_t>(sy)];
         if (!sec.hasFluid())

@@ -2741,12 +2741,75 @@ void appendNbtAsJson(const nbt::Tag &tag, std::string &out) {
   }
 }
 
+bool isValidTextComponentTag(const nbt::Tag &tag, int depth) {
+  if (depth > 32)
+    return false;
+  if (tag.isString() || tag.isCompound())
+    return true;
+  if (tag.isList()) {
+    const auto &list = tag.asList();
+    if (list.empty())
+      return false;
+    for (const auto &el : list) {
+      if (!isValidTextComponentTag(el, depth + 1))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool tryCollapsePlainTextComponent(const nbt::Tag &tag, std::string &out,
+                                   int depth) {
+  if (depth > 32)
+    return false;
+  if (tag.isString()) {
+    out.append(tag.asStringView());
+    return true;
+  }
+  if (tag.isCompound()) {
+    const auto &comp = tag.asCompound();
+    if (comp.size() == 1) {
+      if (const nbt::Tag *t = tag.get("text"); t && t->isString()) {
+        out.append(t->asStringView());
+        return true;
+      }
+    }
+    return false;
+  }
+  if (tag.isList()) {
+    const auto &list = tag.asList();
+    if (list.empty())
+      return false;
+    for (const auto &el : list) {
+      if (!tryCollapsePlainTextComponent(el, out, depth + 1))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 std::optional<std::string>
 DataFixer::textComponentTagToString(const nbt::Tag &tag) {
   if (tag.isString())
     return tag.asString();
+  if (tag.isList()) {
+    // Matches ComponentSerialization.createFromList (ComponentSerialization.java:74-82, 105):
+    // reject empty lists and non-component elements; collapse pure plain-text
+    // component lists into their concatenated string, or serialize structured
+    // lists as JSON array text components.
+    if (!isValidTextComponentTag(tag, 0))
+      return std::nullopt;
+    std::string plain;
+    if (tryCollapsePlainTextComponent(tag, plain, 0))
+      return plain;
+    std::string json;
+    appendNbtAsJson(tag, json);
+    return json;
+  }
   if (!tag.isCompound())
     return std::nullopt;
   const auto &comp = tag.asCompound();

@@ -120,12 +120,14 @@ bool damageBypassesShield(const DamageSource &source) {
   }
   switch (source.kind) {
   case DamageKind::Fire:
+  case DamageKind::OnFire:
   case DamageKind::Lava:
   case DamageKind::HotFloor:
   case DamageKind::Anvil:
   case DamageKind::FallingStalactite:
   case DamageKind::Magic:
   case DamageKind::Fall:
+  case DamageKind::FlyIntoWall:
   case DamageKind::Cramming:
   case DamageKind::Drown:
   case DamageKind::Freeze:
@@ -143,6 +145,371 @@ bool damageBypassesShield(const DamageSource &source) {
   default:
     return false;
   }
+}
+
+const nbt::Tag *findBlocksAttacksTag(const ItemStack &stack) noexcept {
+  if (stack.empty() || !stack.components ||
+      itemIsComponentRemoved(stack, "minecraft:blocks_attacks")) {
+    return nullptr;
+  }
+  for (const auto &[key, val] : stack.components->extraComponents) {
+    if ((key == "minecraft:blocks_attacks" || key == "blocks_attacks") &&
+        val.isCompound()) {
+      return &val;
+    }
+  }
+  return nullptr;
+}
+
+std::optional<float> readTagFloat(const nbt::Tag &compound,
+                                  std::string_view key) noexcept {
+  const nbt::Tag *f = compound.get(key);
+  if (!f || !f->isNumeric())
+    return std::nullopt;
+  return f->isInteger() ? static_cast<float>(f->asNumber())
+                        : static_cast<float>(f->asReal());
+}
+
+std::optional<int> blocksAttacksDelayTicks(const ItemStack &stack) noexcept {
+  if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:blocks_attacks"))
+    return std::nullopt;
+  if (const nbt::Tag *ba = findBlocksAttacksTag(stack)) {
+    const float delaySeconds =
+        std::max(0.0f, readTagFloat(*ba, "block_delay_seconds").value_or(0.0f));
+    return static_cast<int>(std::lround(delaySeconds * 20.0f));
+  }
+  if (stack.item() && stack.item()->blocksAttacks()) {
+    // Vanilla Items.SHIELD default: block_delay_seconds = 0.25f -> 5 ticks.
+    return 5;
+  }
+  return std::nullopt;
+}
+
+std::string normalizeNamespacedId(std::string_view raw) {
+  if (raw.empty())
+    return {};
+  if (raw.find(':') != std::string_view::npos)
+    return std::string(raw);
+  std::string out;
+  out.reserve(10 + raw.size());
+  out.append("minecraft:");
+  out.append(raw);
+  return out;
+}
+
+void parseDamageTypeHolderSet(const nbt::Tag &tag,
+                              std::vector<std::string> &out) {
+  auto pushOne = [&](std::string_view sv) {
+    if (sv.empty())
+      return;
+    if (sv.front() == '#') {
+      out.push_back("#" + normalizeNamespacedId(sv.substr(1)));
+    } else {
+      out.push_back(normalizeNamespacedId(sv));
+    }
+  };
+  if (tag.isString()) {
+    pushOne(tag.asStringView());
+  } else if (tag.isList()) {
+    for (const nbt::Tag &elem : tag.asList()) {
+      if (elem.isString())
+        pushOne(elem.asStringView());
+    }
+  }
+}
+
+std::string readOptionalSoundField(const nbt::Tag &compound,
+                                   std::string_view key) {
+  const nbt::Tag *f = compound.get(key);
+  if (!f)
+    return {};
+  if (f->isString())
+    return normalizeNamespacedId(f->asStringView());
+  if (f->isCompound()) {
+    if (const nbt::Tag *sid = f->get("sound_id"); sid && sid->isString())
+      return normalizeNamespacedId(sid->asStringView());
+  }
+  return {};
+}
+
+bool damageSourceMatchesEntry(const DamageSource &source,
+                              std::string_view entry) {
+  if (entry.empty())
+    return false;
+  if (entry.front() == '#') {
+    const std::string_view tag = entry.substr(1);
+    if (tag == "minecraft:bypasses_shield")
+      return damageBypassesShield(source);
+    if (tag == "minecraft:bypasses_armor")
+      return source.bypassesArmor;
+    if (tag == "minecraft:bypasses_invulnerability")
+      return source.bypassesInvulnerability;
+    if (tag == "minecraft:bypasses_effects")
+      return source.bypassesEffects;
+    if (tag == "minecraft:bypasses_resistance")
+      return source.bypassesResistance;
+    if (tag == "minecraft:bypasses_enchantments")
+      return source.bypassesEnchantments;
+    if (tag == "minecraft:is_fire")
+      return source.isFire;
+    if (tag == "minecraft:is_projectile")
+      return source.isProjectile;
+    if (tag == "minecraft:is_explosion")
+      return source.isExplosion;
+    if (tag == "minecraft:is_fall")
+      return source.isFall;
+    if (tag == "minecraft:is_freezing")
+      return source.isFreezing;
+    if (tag == "minecraft:is_lightning")
+      return source.isLightning;
+    if (tag == "minecraft:is_drowning")
+      return source.kind == DamageKind::Drown;
+    if (tag == "minecraft:is_player_attack") {
+      return source.kind == DamageKind::PlayerAttack ||
+             source.kind == DamageKind::MaceSmash ||
+             (source.kind == DamageKind::Attack && source.causingEntity &&
+              source.causingEntity->isPlayer());
+    }
+    if (tag == "minecraft:no_knockback")
+      return source.noKnockback;
+    if (tag == "minecraft:no_impact")
+      return source.noImpact;
+    if (tag == "minecraft:damages_helmet")
+      return source.damagesHelmet;
+    return false;
+  }
+
+  switch (source.kind) {
+  case DamageKind::Fire:
+    return entry == "minecraft:in_fire" || entry == "minecraft:campfire";
+  case DamageKind::OnFire:
+    return entry == "minecraft:on_fire";
+  case DamageKind::Lava:
+    return entry == "minecraft:lava";
+  case DamageKind::HotFloor:
+    return entry == "minecraft:hot_floor";
+  case DamageKind::Explosion:
+    return entry == "minecraft:explosion" ||
+           entry == "minecraft:player_explosion" ||
+           entry == "minecraft:bad_respawn_point" ||
+           entry == "minecraft:fireworks";
+  case DamageKind::FallingBlock:
+    return entry == "minecraft:falling_block";
+  case DamageKind::Anvil:
+    return entry == "minecraft:falling_anvil";
+  case DamageKind::FallingStalactite:
+    return entry == "minecraft:falling_stalactite";
+  case DamageKind::Projectile:
+    if (source.directEntity) {
+      const std::string_view tid = source.directEntity->typeName();
+      if (tid == "minecraft:arrow" || tid == "minecraft:spectral_arrow")
+        return entry == "minecraft:arrow";
+      if (tid == "minecraft:trident")
+        return entry == "minecraft:trident";
+      if (tid == "minecraft:wind_charge" || tid == "minecraft:breeze_wind_charge")
+        return entry == "minecraft:wind_charge";
+      if (tid == "minecraft:fireball" || tid == "minecraft:small_fireball")
+        return entry == "minecraft:fireball" ||
+               entry == "minecraft:unattributed_fireball";
+      if (tid == "minecraft:wither_skull")
+        return entry == "minecraft:wither_skull";
+      if (tid == "minecraft:firework_rocket")
+        return entry == "minecraft:fireworks";
+    }
+    return entry == "minecraft:thrown" || entry == "minecraft:mob_projectile" ||
+           entry == "minecraft:arrow" || entry == "minecraft:trident";
+  case DamageKind::Magic:
+    return entry == "minecraft:magic" || entry == "minecraft:indirect_magic";
+  case DamageKind::Fall:
+    return entry == "minecraft:fall" || entry == "minecraft:stalagmite";
+  case DamageKind::FlyIntoWall:
+    return entry == "minecraft:fly_into_wall";
+  case DamageKind::EnderPearl:
+    return entry == "minecraft:ender_pearl";
+  case DamageKind::Attack:
+    return entry == "minecraft:mob_attack" || entry == "minecraft:player_attack";
+  case DamageKind::PlayerAttack:
+    return entry == "minecraft:player_attack";
+  case DamageKind::MobAttack:
+    return entry == "minecraft:mob_attack" ||
+           entry == "minecraft:mob_attack_no_aggro";
+  case DamageKind::MaceSmash:
+    return entry == "minecraft:mace_smash";
+  case DamageKind::Thorns:
+    return entry == "minecraft:thorns";
+  case DamageKind::Cramming:
+    return entry == "minecraft:cramming";
+  case DamageKind::Drown:
+    return entry == "minecraft:drown";
+  case DamageKind::InWall:
+    return entry == "minecraft:in_wall";
+  case DamageKind::Freeze:
+    return entry == "minecraft:freeze";
+  case DamageKind::Starve:
+    return entry == "minecraft:starve";
+  case DamageKind::Wither:
+    return entry == "minecraft:wither";
+  case DamageKind::FellOutOfWorld:
+    return entry == "minecraft:out_of_world";
+  case DamageKind::OutOfBorder:
+    return entry == "minecraft:outside_border";
+  case DamageKind::GenericKill:
+    return entry == "minecraft:generic_kill";
+  case DamageKind::Cactus:
+    return entry == "minecraft:cactus";
+  case DamageKind::SweetBerryBush:
+    return entry == "minecraft:sweet_berry_bush";
+  case DamageKind::LightningBolt:
+    return entry == "minecraft:lightning_bolt";
+  case DamageKind::Generic:
+    return entry == "minecraft:generic";
+  }
+  return false;
+}
+
+bool damageSourceMatchesSet(const DamageSource &source,
+                            const std::vector<std::string> &entries) {
+  for (const std::string &e : entries) {
+    if (damageSourceMatchesEntry(source, e))
+      return true;
+  }
+  return false;
+}
+
+struct ResolvedBlocksAttacks {
+  struct DamageReduction {
+    float horizontalBlockingAngle = 90.0f;
+    bool hasTypeFilter = false;
+    std::vector<std::string> typeFilter;
+    float base = 0.0f;
+    float factor = 1.0f;
+  };
+
+  int blockDelayTicks = 5;
+  float disableCooldownScale = 1.0f;
+  std::vector<DamageReduction> damageReductions;
+  float itemDamageThreshold = 3.0f;
+  float itemDamageBase = 1.0f;
+  float itemDamageFactor = 1.0f;
+  bool hasBypassedBy = false;
+  std::vector<std::string> bypassedBy;
+  std::string blockSound;
+  std::string disableSound;
+
+  bool isBypassed(const DamageSource &source) const {
+    return hasBypassedBy && damageSourceMatchesSet(source, bypassedBy);
+  }
+
+  float resolveBlockedDamage(const DamageSource &source, float dealtDamage,
+                             double angle) const {
+    float blocked = 0.0f;
+    for (const DamageReduction &red : damageReductions) {
+      // Matches BlocksAttacks.DamageReduction.resolve (BlocksAttacks.java:147-153).
+      const double maxAngle = static_cast<double>(
+          static_cast<float>(kPi / 180.0) * red.horizontalBlockingAngle);
+      if (angle > maxAngle)
+        continue;
+      if (red.hasTypeFilter && !damageSourceMatchesSet(source, red.typeFilter))
+        continue;
+      const float part =
+          std::clamp(red.base + red.factor * dealtDamage, 0.0f, dealtDamage);
+      blocked += part;
+    }
+    return std::clamp(blocked, 0.0f, dealtDamage);
+  }
+
+  int computeItemDamage(float blockedDamage) const noexcept {
+    // Matches BlocksAttacks.ItemDamageFunction.apply (BlocksAttacks.java:177-179)
+    // and Java Mth.floor (Mth.java:61-63) with saturation to [0, INT32_MAX]
+    // before narrowing to int so saturated damage (e.g. 2^31f) cannot cause UB.
+    if (!(blockedDamage >= itemDamageThreshold))
+      return 0;
+    const double raw = std::floor(static_cast<double>(itemDamageBase) +
+                                  static_cast<double>(itemDamageFactor) *
+                                      static_cast<double>(blockedDamage));
+    if (std::isnan(raw) || raw <= 0.0)
+      return 0;
+    constexpr double kMaxInt =
+        static_cast<double>(std::numeric_limits<int>::max());
+    if (raw >= kMaxInt)
+      return std::numeric_limits<int>::max();
+    return static_cast<int>(raw);
+  }
+};
+
+std::optional<ResolvedBlocksAttacks>
+resolveBlocksAttacks(const ItemStack &stack) {
+  if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:blocks_attacks"))
+    return std::nullopt;
+  if (const nbt::Tag *baTag = findBlocksAttacksTag(stack)) {
+    ResolvedBlocksAttacks out;
+    const float delaySeconds =
+        std::max(0.0f, readTagFloat(*baTag, "block_delay_seconds").value_or(0.0f));
+    out.blockDelayTicks = static_cast<int>(std::lround(delaySeconds * 20.0f));
+    out.disableCooldownScale = std::max(
+        0.0f, readTagFloat(*baTag, "disable_cooldown_scale").value_or(1.0f));
+
+    if (const nbt::Tag *reds = baTag->get("damage_reductions");
+        reds && reds->isList()) {
+      for (const nbt::Tag &elem : reds->asList()) {
+        if (!elem.isCompound())
+          continue;
+        ResolvedBlocksAttacks::DamageReduction red;
+        red.horizontalBlockingAngle =
+            readTagFloat(elem, "horizontal_blocking_angle").value_or(90.0f);
+        red.base = readTagFloat(elem, "base").value_or(0.0f);
+        red.factor = readTagFloat(elem, "factor").value_or(0.0f);
+        if (const nbt::Tag *typeTag = elem.get("type")) {
+          red.hasTypeFilter = true;
+          parseDamageTypeHolderSet(*typeTag, red.typeFilter);
+        }
+        out.damageReductions.push_back(std::move(red));
+      }
+    } else {
+      // BlocksAttacks.CODEC default: single 90-degree full-damage reduction.
+      out.damageReductions.push_back(
+          ResolvedBlocksAttacks::DamageReduction{90.0f, false, {}, 0.0f, 1.0f});
+    }
+
+    if (const nbt::Tag *idTag = baTag->get("item_damage");
+        idTag && idTag->isCompound()) {
+      out.itemDamageThreshold =
+          std::max(0.0f, readTagFloat(*idTag, "threshold").value_or(1.0f));
+      out.itemDamageBase = readTagFloat(*idTag, "base").value_or(0.0f);
+      out.itemDamageFactor = readTagFloat(*idTag, "factor").value_or(1.0f);
+    } else {
+      // BlocksAttacks.ItemDamageFunction.DEFAULT (BlocksAttacks.java:175).
+      out.itemDamageThreshold = 1.0f;
+      out.itemDamageBase = 0.0f;
+      out.itemDamageFactor = 1.0f;
+    }
+
+    if (const nbt::Tag *bypTag = baTag->get("bypassed_by")) {
+      out.hasBypassedBy = true;
+      parseDamageTypeHolderSet(*bypTag, out.bypassedBy);
+    }
+    out.blockSound = readOptionalSoundField(*baTag, "block_sound");
+    out.disableSound = readOptionalSoundField(*baTag, "disabled_sound");
+    return out;
+  }
+
+  if (stack.item() && stack.item()->blocksAttacks()) {
+    // Matches vanilla Items.SHIELD (Items.java:1906-1917).
+    ResolvedBlocksAttacks out;
+    out.blockDelayTicks = 5;
+    out.disableCooldownScale = 1.0f;
+    out.damageReductions.push_back(
+        ResolvedBlocksAttacks::DamageReduction{90.0f, false, {}, 0.0f, 1.0f});
+    out.itemDamageThreshold = 3.0f;
+    out.itemDamageBase = 1.0f;
+    out.itemDamageFactor = 1.0f;
+    out.hasBypassedBy = true;
+    out.bypassedBy.push_back("#minecraft:bypasses_shield");
+    out.blockSound = "minecraft:item.shield.block";
+    out.disableSound = "minecraft:item.shield.break";
+    return out;
+  }
+  return std::nullopt;
 }
 
 } // namespace
@@ -177,6 +544,13 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.bypassesArmor = true;
     src.foodExhaustion = 0.1f;
     break;
+  case DamageKind::OnFire:
+    // Matches DamageTypes.java:63 + DamageTypeTagsProvider.java:21,63,102.
+    src.isFire = true;
+    src.bypassesArmor = true;
+    src.noKnockback = true;
+    src.foodExhaustion = 0.0f;
+    break;
   case DamageKind::Lava:
   case DamageKind::HotFloor:
     src.isFire = true;
@@ -207,14 +581,22 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Magic:
-    // Matches DamageTypeTagsProvider.java:55-58: magic bypasses armor, not Resistance.
+    // Matches DamageTypeTagsProvider.java:34,55-58,95-116: magic bypasses armor
+    // and deals no knockback, but is still mitigated by Resistance.
     src.bypassesArmor = true;
+    src.noKnockback = true;
     break;
   case DamageKind::Fall:
   case DamageKind::EnderPearl:
     src.isFall = true;
     src.bypassesArmor = true;
     src.noKnockback = true;
+    break;
+  case DamageKind::FlyIntoWall:
+    // Matches DamageTypes.java:76-79 + DamageTypeTagsProvider.java:25,112.
+    src.bypassesArmor = true;
+    src.noKnockback = true;
+    src.foodExhaustion = 0.0f;
     break;
   case DamageKind::Attack:
   case DamageKind::PlayerAttack:
@@ -238,8 +620,12 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.noKnockback = true;
     break;
   case DamageKind::Starve:
+    // Matches DamageTypeTagsProvider.java:29,56,108: starve bypasses armor and
+    // effects (Resistance/Protection), has no knockback, and 0.0 exhaustion.
     src.bypassesArmor = true;
+    src.bypassesEffects = true;
     src.noKnockback = true;
+    src.foodExhaustion = 0.0f;
     break;
   case DamageKind::Wither:
     src.bypassesArmor = true;
@@ -359,8 +745,10 @@ void LivingEntity::stopUsingItem() {
 }
 
 bool LivingEntity::isBlocking() const noexcept {
-  return isUsingItem() && useItem_.item() && useItem_.item()->blocksAttacks() &&
-         ticksUsingItem() >= 5;
+  if (!isUsingItem())
+    return false;
+  const std::optional<int> delayTicks = blocksAttacksDelayTicks(useItem_);
+  return delayTicks.has_value() && ticksUsingItem() >= *delayTicks;
 }
 
 void LivingEntity::startAutoSpinAttack(int ticks, float dmg, ItemStack weapon) {
@@ -472,36 +860,18 @@ bool LivingEntity::addEffect(MobEffectInstance instance, Entity *source) {
   (void)source;
   if (!canBeAffected(instance.effect))
     return false;
-  const MobEffectDef &def = mobEffectDef(instance.effect);
-  if (def.instantaneous && !instance.isInfiniteDuration() &&
-      instance.duration <= 1) {
-    if (instance.effect == MobEffectId::InstantHealth ||
-        instance.effect == MobEffectId::InstantDamage) {
-      const bool isHarm = (instance.effect == MobEffectId::InstantDamage);
-      const std::uint32_t shift =
-          static_cast<std::uint32_t>(instance.amplifier) & 31u;
-      if (isHarm == isInvertedHealAndHarm()) {
-        const std::int32_t amount =
-            static_cast<std::int32_t>(std::uint32_t{4} << shift);
-        heal(static_cast<float>(std::max(amount, 0)));
-        return true;
-      }
-      if (lastWorld_ != nullptr) {
-        const std::int32_t amount =
-            static_cast<std::int32_t>(std::uint32_t{6} << shift);
-        hurtServer(*lastWorld_, DamageSource::fromKind(DamageKind::Magic),
-                   static_cast<float>(std::max(amount, 0)));
-        return true;
-      }
-      // No World* attached yet: fall through to enqueue duration-1 effect so
-      // the first tickEffects(world) applies it instead of silently dropping.
-    } else if (instance.effect == MobEffectId::Saturation) {
-      if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
-        sp->foodData.add(instance.amplifier + 1,
-                         2.0f * static_cast<float>(instance.amplifier + 1));
-      }
-      return true;
+  // Matches LivingEntity.addEffect (LivingEntity.java:1003-1022): InstantHealth
+  // and InstantDamage are stored in activeEffects_ so they merge via update()
+  // and execute on the next tickEffects(world) pass.
+  // TODO: Saturation still applies immediately when duration <= 1 because
+  // tests/potion_tests.cpp:137-139 asserts immediate feeding without ticking.
+  if (instance.effect == MobEffectId::Saturation &&
+      !instance.isInfiniteDuration() && instance.duration <= 1) {
+    if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
+      sp->foodData.add(instance.amplifier + 1,
+                       2.0f * static_cast<float>(instance.amplifier + 1));
     }
+    return true;
   }
   auto it = activeEffects_.find(instance.effect);
   if (it == activeEffects_.end()) {
@@ -1363,9 +1733,23 @@ void LivingEntity::baseTick(World &world) {
   yBodyRotO = yBodyRot;
 }
 
+void LivingEntity::triggerWindChargedOnKilled(World &world) {
+  // Matches LivingEntity.remove(KILLED) -> triggerOnDeathMobEffects ->
+  // WindChargedMobEffect.onMobRemoved (LivingEntity.java:566-572, 708-731;
+  // WindChargedMobEffect.java:18-40).
+  if (!hasEffect(MobEffectId::WindCharged))
+    return;
+  removeEffect(MobEffectId::WindCharged);
+  const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
+  world.explodeTriggerBlock(
+      this, {position.x, position.y + dimensions().height * 0.5, position.z},
+      gustStrength);
+}
+
 void LivingEntity::tickDeath(World &world) {
   ++deathTime;
   if (deathTime >= 20 && !isRemoved()) {
+    triggerWindChargedOnKilled(world);
     world.broadcastEntityEvent(*this, EntityEvent::Poof);
     discard();
   }
@@ -1584,13 +1968,6 @@ void LivingEntity::die(World &world, const DamageSource &source) {
       for (const Pos &p : placed)
         world.setBlock(p, Blocks::COBWEB.defaultState());
     }
-    if (hasEffect(MobEffectId::WindCharged)) {
-      const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
-      world.explodeTriggerBlock(
-          this,
-          {position.x, position.y + dimensions().height * 0.5, position.z},
-          gustStrength);
-    }
     world.broadcastEntityEvent(*this, EntityEvent::Death);
   }
   setPose(Pose::Dying);
@@ -1617,6 +1994,21 @@ void LivingEntity::tickEffects(World &world) {
     auto it = activeEffects_.find(id);
     if (it == activeEffects_.end())
       continue;
+
+    // Matches MobEffectInstance.tickServer (MobEffectInstance.java:224-226):
+    // finite instances with duration <= 0 expire immediately without executing
+    // periodic effects.
+    if (!it->second.hasRemainingDuration()) {
+      activeEffects_.erase(it);
+      ++effectsModCount_;
+      expectedMod = effectsModCount_;
+      removeMobEffectAttributeModifiers(id, attributes_);
+      refreshDirtyAttributes();
+      updateEffectFlags();
+      if (onMobEffectRemoved)
+        onMobEffectRemoved(id);
+      continue;
+    }
 
     const int duration = it->second.duration;
     const int amplifier = it->second.amplifier;
@@ -1659,8 +2051,12 @@ void LivingEntity::tickEffects(World &world) {
         } else {
           const std::int32_t amount =
               static_cast<std::int32_t>(std::uint32_t{6} << shift);
+          // Matches HealOrHarmMobEffect.java:21 + Player.java:690-704 +
+          // LivingEntity.java:1174-1184: pass signed wrapped int32 amount
+          // without pre-clamping to 0 so ServerPlayer's `amount == 0.0f` gate
+          // does not reject wrapped negative values before LivingEntity clamps.
           hurtServer(world, DamageSource::fromKind(DamageKind::Magic),
-                     static_cast<float>(std::max(amount, 0)));
+                     static_cast<float>(amount));
         }
       } else if (id == MobEffectId::BadOmen) {
         if (auto *sp = dynamic_cast<ServerPlayer *>(this)) {
@@ -2033,7 +2429,7 @@ void LivingEntity::jumpOutOfFluid(World &world, double oldY) {
 }
 
 void LivingEntity::travel(World &world, Vec3 input) {
-  if (isInWater() || isInLava())
+  if (isAffectedByFluids() && (isInWater() || isInLava()))
     travelInFluid(world, input);
   else if (isFallFlying())
     travelFallFlying(world, input);
@@ -2099,13 +2495,7 @@ void LivingEntity::handleFallFlyingCollisions(World &world,
     const double diff = moveHorLength - newMoveHorLength;
     const float dmg = static_cast<float>(diff * 10.0 - 3.0);
     if (dmg > 0.0f) {
-      DamageSource src = DamageSource::fromKind(DamageKind::Generic);
-      // TODO: add dedicated DamageKind::FlyIntoWall in entity.hpp for distinct
-      // death.attack.flyIntoWall messaging.
-      src.bypassesArmor = true;
-      src.noKnockback = true;
-      src.foodExhaustion = 0.0f;
-      hurtServer(world, src, dmg);
+      hurtServer(world, DamageSource::fromKind(DamageKind::FlyIntoWall), dmg);
     }
   }
 }
@@ -2283,50 +2673,61 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   float blocked = applyItemBlocking(world, source, damage);
-  if (blocked <= 0.0f && isBlocking() && damage > 0.0f &&
-      !damageBypassesShield(source)) {
-    bool pierced = false;
-    if (source.isProjectile && source.directEntity) {
-      if (const auto *arrow =
-              dynamic_cast<const AbstractArrow *>(source.directEntity);
-          arrow && arrow->pierceLevel() > 0) {
-        pierced = true;
+  if (blocked <= 0.0f && isBlocking() && damage > 0.0f) {
+    const std::optional<ResolvedBlocksAttacks> ba =
+        resolveBlocksAttacks(useItem_);
+    if (ba.has_value() && !ba->isBypassed(source)) {
+      bool pierced = false;
+      if (source.isProjectile && source.directEntity) {
+        if (const auto *arrow =
+                dynamic_cast<const AbstractArrow *>(source.directEntity);
+            arrow && arrow->pierceLevel() > 0) {
+          pierced = true;
+        }
       }
-    }
-    if (!pierced) {
-      std::optional<Vec3> srcPos = source.sourcePosition;
-      if (!srcPos && source.directEntity)
-        srcPos = source.directEntity->position;
-      else if (!srcPos && source.causingEntity)
-        srcPos = source.causingEntity->position;
+      if (!pierced) {
+        std::optional<Vec3> srcPos = source.sourcePosition;
+        if (!srcPos && source.directEntity)
+          srcPos = source.directEntity->position;
+        else if (!srcPos && source.causingEntity)
+          srcPos = source.causingEntity->position;
 
-      bool inFrontArc = false;
-      if (srcPos.has_value()) {
-        const double dx = srcPos->x - position.x;
-        const double dz = srcPos->z - position.z;
-        const double horizLen = std::hypot(dx, dz);
-        if (horizLen > 1.0e-7) {
-          // Matches LivingEntity.java:1305: shield blocking uses yHeadRot.
+        // Matches LivingEntity.applyItemBlocking (LivingEntity.java:1302-1311):
+        // horizontal offset of zero length normalizes to (0, 0) -> dot = 0 ->
+        // angle = PI / 2 (90 deg), which is <= default 90 deg blocking angle.
+        double angle = static_cast<double>(static_cast<float>(kPi));
+        if (srcPos.has_value()) {
+          const double dx = srcPos->x - position.x;
+          const double dz = srcPos->z - position.z;
+          const double horizLen = std::hypot(dx, dz);
+          double vx = 0.0;
+          double vz = 0.0;
+          if (horizLen >= 1.0e-5) {
+            vx = dx / horizLen;
+            vz = dz / horizLen;
+          }
           const double rad = static_cast<double>(getYHeadRot()) * (kPi / 180.0);
           const double lookX = -std::sin(rad);
           const double lookZ = std::cos(rad);
-          const double dot = (dx / horizLen) * lookX + (dz / horizLen) * lookZ;
-          inFrontArc = (dot > 0.0);
+          const double dot = std::clamp(vx * lookX + vz * lookZ, -1.0, 1.0);
+          angle = std::acos(dot);
         }
-      }
 
-      if (inFrontArc) {
-        blocked = damage;
-        auto *sp = dynamic_cast<ServerPlayer *>(this);
-        const bool creative = sp ? sp->creative : false;
-        const int itemDmg = (damage >= 3.0f)
-                                ? (1 + static_cast<int>(std::floor(damage)))
-                                : 0;
-        bool broken = false;
-        if (itemDmg > 0) {
+        blocked = ba->resolveBlockedDamage(source, damage, angle);
+        if (blocked > 0.0f) {
+          auto *sp = dynamic_cast<ServerPlayer *>(this);
+          const bool creative = sp ? sp->creative : false;
+          const int itemDmg = ba->computeItemDamage(blocked);
+          bool broken = false;
           ItemStack shield = getItemBySlot(usedItemHand_);
-          if (!shield.empty()) {
-            broken = shield.hurtAndBreak(itemDmg, creative, &world.random);
+          if (itemDmg > 0 && !shield.empty()) {
+            const int safeItemDmg =
+                shield.isDamageableItem()
+                    ? std::min(itemDmg,
+                               std::numeric_limits<int>::max() -
+                                   std::max(0, shield.damageValue()))
+                    : itemDmg;
+            broken = shield.hurtAndBreak(safeItemDmg, creative, &world.random);
             setItemSlot(usedItemHand_, shield);
             if (broken) {
               broadcastBreakEvent(world, usedItemHand_);
@@ -2335,35 +2736,46 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
               useItem_ = shield;
             }
           }
-        }
-        world.playSound(broken ? "minecraft:item.shield.break"
-                               : "minecraft:item.shield.block",
-                        SoundSource::Players, position, broken ? 0.8f : 1.0f,
-                        0.8f + world.random.nextFloat() * 0.4f);
+          const std::string &soundId =
+              broken ? (!ba->disableSound.empty() ? ba->disableSound
+                                                  : ba->blockSound)
+                     : ba->blockSound;
+          if (!soundId.empty()) {
+            world.playSound(soundId, SoundSource::Players, position,
+                            broken ? 0.8f : 1.0f,
+                            0.8f + world.random.nextFloat() * 0.4f);
+          }
 
-        if (!source.isProjectile && source.directEntity &&
-            source.directEntity->isLiving()) {
-          auto *attacker = static_cast<LivingEntity *>(source.directEntity);
-          attacker->blockedByItem(world, *this);
-          const ItemStack &weapon =
-              attacker->getItemBySlot(EquipmentSlot::MainHand);
-          const float disableSeconds = attacker->getSecondsToDisableBlocking();
-          const bool disablesShield =
-              disableSeconds > 0.0f ||
-              (!weapon.empty() && weapon.item() &&
-               itemHasTag(*weapon.item(), "minecraft:axes").value_or(false));
-          if (disablesShield) {
+          if (!source.isProjectile && source.directEntity &&
+              source.directEntity->isLiving()) {
+            auto *attacker = static_cast<LivingEntity *>(source.directEntity);
+            attacker->blockedByItem(world, *this);
+            const ItemStack &weapon =
+                attacker->getItemBySlot(EquipmentSlot::MainHand);
+            const float disableSeconds = attacker->getSecondsToDisableBlocking();
+            const bool isAxe =
+                !weapon.empty() && weapon.item() &&
+                itemHasTag(*weapon.item(), "minecraft:axes").value_or(false);
+            const float baseDisableSeconds =
+                disableSeconds > 0.0f ? disableSeconds : (isAxe ? 5.0f : 0.0f);
+            const float scaledDisableSeconds =
+                baseDisableSeconds * ba->disableCooldownScale;
             const int cooldownTicks =
-                disableSeconds > 0.0f
-                    ? static_cast<int>(std::ceil(disableSeconds * 20.0f))
-                    : 100;
-            if (sp)
-              sp->cooldowns.addCooldown("minecraft:shield", cooldownTicks);
-            stopUsingItem();
-            if (!broken) {
-              world.playSound("minecraft:item.shield.break",
-                              SoundSource::Players, position, 0.8f,
-                              0.8f + world.random.nextFloat() * 0.4f);
+                scaledDisableSeconds > 0.0f
+                    ? static_cast<int>(std::lround(scaledDisableSeconds * 20.0f))
+                    : 0;
+            if (cooldownTicks > 0) {
+              if (sp) {
+                if (!shield.empty())
+                  sp->cooldowns.addCooldown(shield, cooldownTicks);
+                else
+                  sp->cooldowns.addCooldown("minecraft:shield", cooldownTicks);
+              }
+              stopUsingItem();
+              if (!broken && !ba->disableSound.empty()) {
+                world.playSound(ba->disableSound, SoundSource::Players, position,
+                                0.8f, 0.8f + world.random.nextFloat() * 0.4f);
+              }
             }
           }
         }
@@ -2413,12 +2825,22 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     if (!source.noKnockback) {
       double xd = 0.0;
       double zd = 0.0;
-      // Matches LivingEntity.java:1234-1241 + Projectile.java:380-384.
-      const auto *projectile =
-          dynamic_cast<const Projectile *>(source.directEntity);
-      if (projectile &&
-          (projectile->deltaMovement.x != 0.0 ||
-           projectile->deltaMovement.z != 0.0)) {
+      // Matches LivingEntity.java:1234-1241 + Projectile.java:380-384 +
+      // FireworkRocketEntity.java:318-322: honor virtual knockback direction
+      // directly even when (0, 0) so purely vertical projectiles fall into
+      // LivingEntity::knockback's random-direction branch instead of impact
+      // position offset.
+      if (const auto kbDir =
+              source.directEntity
+                  ? source.directEntity
+                        ->calculateHorizontalHurtKnockbackDirection(*this,
+                                                                    source)
+                  : std::nullopt;
+          kbDir.has_value()) {
+        xd = -kbDir->first;
+        zd = -kbDir->second;
+      } else if (const auto *projectile =
+                     dynamic_cast<const Projectile *>(source.directEntity)) {
         xd = -projectile->deltaMovement.x;
         zd = -projectile->deltaMovement.z;
       } else if (source.sourcePosition.has_value()) {

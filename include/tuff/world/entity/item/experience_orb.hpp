@@ -19,6 +19,10 @@ public:
   MovementEmission getMovementEmission() const override {
     return MovementEmission::None;
   }
+  double getBlockPosBelowOffset() const override { return 0.999999; }
+  Pos getBlockPosBelowThatAffectsMyMovement(World &world) const override {
+    return getOnPos(world, 0.999999f);
+  }
   void doWaterSplashEffect(World &) override {}
   bool hurt(World &world, DamageKind kind, float damage) override;
   void playerTouch(World &world, ServerPlayer &player) override;
@@ -32,8 +36,11 @@ public:
   int count = 1;
 
 private:
-  void scanForEntities(World &world);
+  void scanForMerges(World &world);
+  void followNearbyPlayer(World &world);
   void mergeOrb(ExperienceOrb &other);
+
+  std::weak_ptr<ServerPlayer> followingPlayer_;
 };
 
 } // namespace tuff

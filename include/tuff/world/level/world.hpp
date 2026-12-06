@@ -32,6 +32,7 @@ class GameEventDispatcher;
 enum class GameEventId : std::uint8_t;
 struct GameEventContext;
 struct LightChunkInput;
+class LivingEntity;
 class LootTableRegistry;
 struct NeighborUpdater;
 class PeriodicCleanupManager;
@@ -97,6 +98,7 @@ enum class ExplosionInteraction : std::uint8_t {
   Block,
   Mob,
   Tnt,
+  Trigger,
 };
 
 struct ExplosionHitPlayer {
@@ -665,20 +667,25 @@ public:
   std::vector<VoxelShape> blockCollisions(const Aabb &box);
   // 与 `blockCollisions` 查询等价，但直接将世界空间包围盒写入 `out`，
   // 避免在高频物理路径中为每个格子构造临时 `VoxelShape` 向量（原版 `BlockCollisions` 迭代器开销）。
-  void collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out);
+  void collectCollisionBoxes(const Aabb &box, std::vector<ShapeBox> &out,
+                             const Entity *source = nullptr);
   // 与 `collectCollisionBoxes` 几何等价的零分配早退判定：命中第一个相交碰撞盒即返回 true。
-  bool hasBlockCollision(const Aabb &box) const;
+  bool hasBlockCollision(const Aabb &box,
+                         const Entity *source = nullptr) const;
   // 实体向下运动时的快速地面支撑检查：先直接探测脚下中心格是否为整格实体方块，
   // 若已贴合顶面则立即返回 `0.0`，使地面行走/静止实体跳过完整的体素碰撞盒收集。
-  std::optional<double> tryCollideSupportingBlockY(const Aabb &box,
-                                                   double movementY) const;
+  std::optional<double>
+  tryCollideSupportingBlockY(const Aabb &box, double movementY,
+                             const Entity *source = nullptr) const;
   // 按单轴滑移碰撞裁剪移动距离：直接沿目标轴步进扫掠网格与移动活塞，
   // 随碰随缩窄步长区间，从而省去预先物化整个包围盒内所有碰撞体素向量的分配与遍历开销。
-  double collideBlocksOnAxis(int axis, const Aabb &box, double distance) const;
+  double collideBlocksOnAxis(int axis, const Aabb &box, double distance,
+                             const Entity *source = nullptr) const;
   // 自动上台阶（step-up）的快速拒止预检：检查水平移动前方覆盖的整数格子柱是否全为整格阻挡，
   // 若已被整墙完全挡死，则提前放弃昂贵的台阶候选高度收集与二次轴向重算。
   bool isStepUpFullyBlocked(const Aabb &groundedBox, float maxStep,
-                            Vec3 movementStep) const;
+                            Vec3 movementStep,
+                            const Entity *source = nullptr) const;
   // 单遍 `LivingEntity` 挤压（cramming）统计与双向推挤计算：
   // 借助 `EntitySectionBucket` 的 `active & pushable` 位平面交集在单次区段扫描中同时统计拥挤实体数
   // 并将互推冲量累加到自身（`selfAccX`/`selfAccZ`）与非载具邻居，避免先收集列表再逐个推挤的二次遍历与堆分配。
@@ -705,6 +712,10 @@ public:
   bool noCollision(const Entity *source, const Aabb &box);
   bool clip(Vec3 from, Vec3 to);
   BlockHitResult clipBlock(Vec3 from, Vec3 to, bool fluidsOnly = false);
+  BlockHitResult clipBlockIncludingBorder(Vec3 from, Vec3 to,
+                                          bool fluidsOnly = false,
+                                          const Entity *entity = nullptr);
+  BlockHitResult clipBlockAndSourceFluid(Vec3 from, Vec3 to);
   BlockHitResult clipFallDamageResetting(Vec3 from, Vec3 to,
                                          const Entity *entity) const;
   std::optional<EntityHitResult>
@@ -740,7 +751,7 @@ public:
   void spawnFallingBlock(Vec3 pos, const BlockState &state);
   void spawnMinecart(Vec3 pos);
   // 对应 `TntBlock.prime` 后接 `Level.removeBlock(pos, false)`。
-  bool primeTntBlock(Pos pos);
+  bool primeTntBlock(Pos pos, LivingEntity *igniter = nullptr);
   // 对应原版 `ServerExplosion`：包含 TNT 威力、伤害计算、火焰生成、方块破坏与来源伤害归因。
   // `source` 与 `damageSource` 均可为空；未显式传入 `damageSource` 时按 `Explosion.getDefaultDamageSource` 推导直接/间接来源实体。
   ExplosionResult explode(
@@ -1222,8 +1233,8 @@ private:
   void markSectionDirtyForCompaction(Chunk &chunk, std::uint64_t key, int si);
   void flushPendingLightCells();
   template <class OnHit>
-  bool visitBlockCollisions(const Aabb &box, double shrinkEps,
-                            OnHit &&onHit) const;
+  bool visitBlockCollisions(const Aabb &box, double shrinkEps, OnHit &&onHit,
+                            const Entity *source = nullptr) const;
 
   friend class ChunkMap;
   friend class WorldChunkManager;

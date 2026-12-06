@@ -236,20 +236,30 @@ void testTrialChambersEffects() {
           "weaving retains higher speed inside cobweb than plain mob");
   }
 
-  // 3) WindCharged emits burst explosion pushing nearby entity on death.
+  // 3) WindCharged emits burst explosion pushing nearby entity on KILLED removal
+  //    (20-tick death animation completion per LivingEntity.java:566-572, 708-731).
   {
     World w;
     prepareFlatFloor(w);
     auto victim = std::make_shared<Zombie>("minecraft:zombie");
+    victim->setNoAi(true);
     victim->setPos({2.5, 64.0, 0.5});
     w.addEntity(victim);
     auto winded = std::make_shared<Zombie>("minecraft:zombie");
+    winded->setNoAi(true);
     winded->setPos({0.5, 64.0, 0.5});
     winded->addEffect(MobEffectInstance{MobEffectId::WindCharged, 100, 0});
     w.addEntity(winded);
+    winded->setHealth(0.0f);
     winded->die(w, DamageSource::fromKind(DamageKind::Generic));
-    check(victim->deltaMovement.x > 0.0 || victim->deltaMovement.y > 0.0,
-          "wind_charged burst pushes nearby entity on death");
+    double maxVictimSpeedSq = 0.0;
+    for (int t = 0; t < 20; ++t) {
+      w.tick();
+      maxVictimSpeedSq =
+          std::max(maxVictimSpeedSq, victim->deltaMovement.lengthSqr());
+    }
+    check(maxVictimSpeedSq > 0.01,
+          "wind_charged burst pushes nearby entity on KILLED removal");
   }
 
   // 4) Infested has 10% chance per hit to spawn 1..2 silverfish.

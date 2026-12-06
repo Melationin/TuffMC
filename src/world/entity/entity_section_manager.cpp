@@ -464,11 +464,13 @@ EntitySectionStorage::getOrCreateSection(std::uint64_t key) {
   auto [it, inserted] = sections_.try_emplace(key);
   if (inserted || !it->second) {
     it->second = std::make_unique<EntitySectionBucket>();
-    sectionIds_.insert(key);
+    const int sx = sectionKeyX(key);
     const int sy = sectionKeyY(key);
+    const int sz = sectionKeyZ(key);
+    it->second->visibility = chunkVisibility(sx, sz);
+    sectionIds_.insert(key);
     if (sy >= kMinMaskSectionY && sy <= kMaxMaskSectionY) {
-      const std::uint64_t colKey =
-          entityColumnKey(sectionKeyX(key), sectionKeyZ(key));
+      const std::uint64_t colKey = entityColumnKey(sx, sz);
       columnYMask_[colKey] |=
           (std::uint64_t{1} << static_cast<unsigned>(sy - kMinMaskSectionY));
     } else {
@@ -598,6 +600,89 @@ void EntitySectionStorage::setFlag(EntitySectionBucket &bucket, std::size_t idx,
   }
 }
 
+void EntitySectionStorage::setChunkVisibility(
+    int chunkX, int chunkZ, EntitySectionVisibility visibility) {
+  chunkVisibility_[entityColumnKey(chunkX, chunkZ)] = visibility;
+  if (sections_.empty())
+    return;
+  if (outOfRangeYCount_ == 0u) {
+    const auto colIt = columnYMask_.find(entityColumnKey(chunkX, chunkZ));
+    if (colIt == columnYMask_.end())
+      return;
+    std::uint64_t bits = std::rotr(colIt->second, 32);
+    while (bits != 0ull) {
+      const unsigned r = static_cast<unsigned>(std::countr_zero(bits));
+      bits &= (bits - 1ull);
+      const int y = (r < 32u) ? static_cast<int>(r) : static_cast<int>(r) - 64;
+      const auto secIt = sections_.find(sectionPosKey(chunkX, y, chunkZ));
+      if (secIt != sections_.end() && secIt->second)
+        secIt->second->visibility = visibility;
+    }
+    return;
+  }
+  const std::uint64_t lowest = sectionPosKey(chunkX, 0, chunkZ);
+  const std::uint64_t highest = sectionPosKey(chunkX, -1, chunkZ);
+  for (auto it = sectionIds_.lower_bound(lowest);
+       it != sectionIds_.end() && *it <= highest; ++it) {
+    const auto secIt = sections_.find(*it);
+    if (secIt != sections_.end() && secIt->second)
+      secIt->second->visibility = visibility;
+  }
+}
+
+bool EntitySectionStorage::clearChunkVisibility(int chunkX, int chunkZ) {
+  if (chunkVisibility_.erase(entityColumnKey(chunkX, chunkZ)) == 0u)
+    return false;
+  if (sections_.empty())
+    return true;
+  if (outOfRangeYCount_ == 0u) {
+    const auto colIt = columnYMask_.find(entityColumnKey(chunkX, chunkZ));
+    if (colIt != columnYMask_.end()) {
+      std::uint64_t bits = std::rotr(colIt->second, 32);
+      while (bits != 0ull) {
+        const unsigned r = static_cast<unsigned>(std::countr_zero(bits));
+        bits &= (bits - 1ull);
+        const int y =
+            (r < 32u) ? static_cast<int>(r) : static_cast<int>(r) - 64;
+        const auto secIt = sections_.find(sectionPosKey(chunkX, y, chunkZ));
+        if (secIt != sections_.end() && secIt->second)
+          secIt->second->visibility = EntitySectionVisibility::Ticking;
+      }
+    }
+    return true;
+  }
+  const std::uint64_t lowest = sectionPosKey(chunkX, 0, chunkZ);
+  const std::uint64_t highest = sectionPosKey(chunkX, -1, chunkZ);
+  for (auto it = sectionIds_.lower_bound(lowest);
+       it != sectionIds_.end() && *it <= highest; ++it) {
+    const auto secIt = sections_.find(*it);
+    if (secIt != sections_.end() && secIt->second)
+      secIt->second->visibility = EntitySectionVisibility::Ticking;
+  }
+  return true;
+}
+
+bool EntitySectionStorage::hasExplicitChunkVisibility(
+    int chunkX, int chunkZ) const noexcept {
+  return chunkVisibility_.contains(entityColumnKey(chunkX, chunkZ));
+}
+
+EntitySectionVisibility
+EntitySectionStorage::chunkVisibility(int chunkX, int chunkZ) const noexcept {
+  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
+  if (it != chunkVisibility_.end())
+    return it->second;
+  return EntitySectionVisibility::Ticking;
+}
+
+bool EntitySectionStorage::isChunkTicking(int chunkX,
+                                          int chunkZ) const noexcept {
+  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
+  if (it != chunkVisibility_.end())
+    return it->second == EntitySectionVisibility::Ticking;
+  return true;
+}
+
 bool EntitySectionStorage::compactPeriodic() {
   bool compactedAny = false;
   for (auto &[key, bucketPtr] : sections_) {
@@ -647,23 +732,17 @@ EntitySectionManager::~EntitySectionManager() {
 
 bool EntitySectionManager::hasExplicitChunkVisibility(int chunkX,
                                                       int chunkZ) const noexcept {
-  return chunkVisibility_.contains(entityColumnKey(chunkX, chunkZ));
+  return storage_.hasExplicitChunkVisibility(chunkX, chunkZ);
 }
 
 EntitySectionVisibility
 EntitySectionManager::chunkVisibility(int chunkX, int chunkZ) const noexcept {
-  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
-  if (it != chunkVisibility_.end())
-    return it->second;
-  return EntitySectionVisibility::Ticking;
+  return storage_.chunkVisibility(chunkX, chunkZ);
 }
 
 bool EntitySectionManager::isChunkTickingForList(int chunkX,
                                                  int chunkZ) const noexcept {
-  const auto it = chunkVisibility_.find(entityColumnKey(chunkX, chunkZ));
-  if (it != chunkVisibility_.end())
-    return it->second == EntitySectionVisibility::Ticking;
-  return true;
+  return storage_.isChunkTicking(chunkX, chunkZ);
 }
 
 void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
@@ -690,13 +769,13 @@ void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
 
 void EntitySectionManager::updateChunkVisibility(
     int chunkX, int chunkZ, EntitySectionVisibility visibility) {
-  chunkVisibility_[entityColumnKey(chunkX, chunkZ)] = visibility;
+  storage_.setChunkVisibility(chunkX, chunkZ, visibility);
   syncChunkEntitiesTicking(chunkX, chunkZ,
                            visibility == EntitySectionVisibility::Ticking);
 }
 
 void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
-  if (chunkVisibility_.erase(entityColumnKey(chunkX, chunkZ)) > 0u) {
+  if (storage_.clearChunkVisibility(chunkX, chunkZ)) {
     syncChunkEntitiesTicking(chunkX, chunkZ, true);
   }
 }
