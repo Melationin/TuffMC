@@ -1,0 +1,1125 @@
+{
+  "end_game_time": 464,
+  "jar_sha1": "3872a7f07a1a595e651aef8b058dfc2bb3772f46",
+  "scenario_count": 17,
+  "scenarios": {
+    "block_update_order_pistons": {
+      "origin": [
+        2,
+        115,
+        2
+      ],
+      "result": {
+        "pair1_south": "minecraft:piston[extended=false]",
+        "pair1_west": "minecraft:piston[extended=true]",
+        "pair2_east": "minecraft:piston[extended=true]",
+        "pair2_north": "minecraft:piston[extended=false]",
+        "pair3_down": "minecraft:piston[extended=true]",
+        "pair3_north": "minecraft:piston[extended=false]"
+      }
+    },
+    "comparator_modes_and_fullness": {
+      "compare_10_vs_12": {
+        "out": 0,
+        "signal": 0
+      },
+      "compare_10_vs_6": {
+        "out": 10,
+        "rear": 10,
+        "side": 6,
+        "signal": 10
+      },
+      "container_fullness": {
+        "empty_0": 0,
+        "shovel_1": 1,
+        "shovel_2": 2,
+        "stone_1": 1,
+        "stone_124": 2,
+        "stone_full_1728": 15,
+        "stone_half_864": 8
+      },
+      "delay_ticks": [
+        {
+          "out_power": 0,
+          "t": 1
+        },
+        {
+          "out_power": 10,
+          "t": 2
+        },
+        {
+          "out_power": 10,
+          "t": 3
+        },
+        {
+          "out_power": 10,
+          "t": 4
+        }
+      ],
+      "origin": [
+        18,
+        100,
+        34
+      ],
+      "subtract_10_vs_12": {
+        "out": 0,
+        "side": 12,
+        "signal": 0
+      },
+      "subtract_10_vs_6": {
+        "out": 4,
+        "signal": 4
+      }
+    },
+    "copper_bulb_toggle_and_comparator": {
+      "fall1_t3": {
+        "bulb": "minecraft:copper_bulb[lit=true,powered=false]",
+        "comp_signal": 15,
+        "dust_power": 15
+      },
+      "fall2_t3": {
+        "bulb": "minecraft:copper_bulb[lit=false,powered=false]",
+        "comp_signal": 0,
+        "dust_power": 0
+      },
+      "origin": [
+        34,
+        100,
+        50
+      ],
+      "rise1_t0": "minecraft:copper_bulb[lit=true,powered=true]",
+      "rise1_t3": {
+        "bulb": "minecraft:copper_bulb[lit=true,powered=true]",
+        "comp_signal": 15,
+        "dust_power": 15
+      },
+      "rise2_t3": {
+        "bulb": "minecraft:copper_bulb[lit=false,powered=true]",
+        "comp_signal": 0,
+        "dust_power": 0
+      }
+    },
+    "dispenser_buckets_water_lava": {
+      "after_pickup": {
+        "blocks": {
+          "lava_basin": "minecraft:air",
+          "water_basin": "minecraft:air"
+        },
+        "lava_disp": [
+          {
+            "count": 1,
+            "id": "minecraft:lava_bucket",
+            "slot": 0
+          }
+        ],
+        "water_disp": [
+          {
+            "count": 1,
+            "id": "minecraft:water_bucket",
+            "slot": 0
+          }
+        ]
+      },
+      "after_place": {
+        "blocks": {
+          "lava_basin": "minecraft:lava[level=0]",
+          "water_basin": "minecraft:water[level=0]"
+        },
+        "lava_disp": [
+          {
+            "count": 1,
+            "id": "minecraft:bucket",
+            "slot": 0
+          }
+        ],
+        "water_disp": [
+          {
+            "count": 1,
+            "id": "minecraft:bucket",
+            "slot": 0
+          }
+        ]
+      },
+      "origin": [
+        2,
+        100,
+        50
+      ]
+    },
+    "dispenser_flint_tnt_bonemeal": {
+      "bonemeal_max_age_pulse2": {
+        "bonemeal_disp": [
+          {
+            "count": 2,
+            "id": "minecraft:bone_meal",
+            "slot": 0
+          }
+        ],
+        "wheat": "minecraft:wheat[age=7]"
+      },
+      "origin": [
+        18,
+        100,
+        50
+      ],
+      "pulse1": {
+        "blocks": {
+          "fire_target": "minecraft:fire",
+          "tnt_block_target": "minecraft:air",
+          "wheat": "minecraft:wheat[age=7]"
+        },
+        "bonemeal_disp": [
+          {
+            "count": 2,
+            "id": "minecraft:bone_meal",
+            "slot": 0
+          }
+        ],
+        "flint_fire_items": [
+          {
+            "count": 1,
+            "damage": 1,
+            "id": "minecraft:flint_and_steel",
+            "slot": 0
+          }
+        ],
+        "flint_primed_tnt_count": 1,
+        "flint_tnt_items": [
+          {
+            "count": 1,
+            "damage": 1,
+            "id": "minecraft:flint_and_steel",
+            "slot": 0
+          }
+        ],
+        "item_primed_tnt_count": 1,
+        "tnt_item_disp": []
+      }
+    },
+    "dust_and_diagonal_cut": {
+      "decay_16": [
+        15,
+        14,
+        13,
+        12,
+        11,
+        10,
+        9,
+        8,
+        7,
+        6,
+        5,
+        4,
+        3,
+        2,
+        1,
+        0
+      ],
+      "diagonal_cut_stone": 0,
+      "diagonal_glass": 14,
+      "diagonal_open": 14,
+      "origin": [
+        50,
+        100,
+        18
+      ]
+    },
+    "hopper_locked_and_vertical_double": {
+      "locked_after_20": {
+        "east": [],
+        "hopper_state": "minecraft:hopper[enabled=false]",
+        "top": [
+          {
+            "count": 4,
+            "id": "minecraft:gold_ingot",
+            "slot": 0
+          }
+        ]
+      },
+      "origin": [
+        50,
+        100,
+        34
+      ],
+      "unlocked_after_40": {
+        "east": [
+          {
+            "count": 4,
+            "id": "minecraft:gold_ingot",
+            "slot": 0
+          }
+        ],
+        "hopper": [],
+        "hopper_state": "minecraft:hopper[enabled=true]",
+        "top": []
+      },
+      "vertical_double_after_50": {
+        "bottom_chest": [
+          {
+            "count": 4,
+            "id": "minecraft:iron_ingot",
+            "slot": 0
+          }
+        ],
+        "lower_hopper": [],
+        "side_chest": [],
+        "top_chest": [],
+        "upper_hopper": []
+      }
+    },
+    "hopper_push_pull_cooldown": {
+      "origin": [
+        34,
+        100,
+        34
+      ],
+      "timeline": [
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 1,
+          "top": [
+            {
+              "count": 4,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 2,
+          "top": [
+            {
+              "count": 4,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 3,
+          "top": [
+            {
+              "count": 4,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 8,
+          "top": [
+            {
+              "count": 4,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            },
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 1
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 9,
+          "top": [
+            {
+              "count": 3,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            },
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 1
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 10,
+          "top": [
+            {
+              "count": 3,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            },
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 1
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 16,
+          "top": [
+            {
+              "count": 3,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            },
+            {
+              "count": 2,
+              "id": "minecraft:diamond",
+              "slot": 1
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 17,
+          "top": [
+            {
+              "count": 2,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        },
+        {
+          "east": [
+            {
+              "count": 1,
+              "id": "minecraft:emerald",
+              "slot": 0
+            },
+            {
+              "count": 3,
+              "id": "minecraft:diamond",
+              "slot": 1
+            }
+          ],
+          "hopper": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ],
+          "t": 25,
+          "top": [
+            {
+              "count": 1,
+              "id": "minecraft:diamond",
+              "slot": 0
+            }
+          ]
+        }
+      ]
+    },
+    "observer_chain_and_facing": {
+      "chain_4": [
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 1
+        },
+        {
+          "powered": [
+            1,
+            0,
+            0,
+            0
+          ],
+          "t": 2
+        },
+        {
+          "powered": [
+            1,
+            0,
+            0,
+            0
+          ],
+          "t": 3
+        },
+        {
+          "powered": [
+            0,
+            1,
+            0,
+            0
+          ],
+          "t": 4
+        },
+        {
+          "powered": [
+            0,
+            1,
+            0,
+            0
+          ],
+          "t": 5
+        },
+        {
+          "powered": [
+            0,
+            0,
+            1,
+            0
+          ],
+          "t": 6
+        },
+        {
+          "powered": [
+            0,
+            0,
+            1,
+            0
+          ],
+          "t": 7
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "t": 8
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "t": 9
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 10
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 11
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 12
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 13
+        },
+        {
+          "powered": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "t": 14
+        }
+      ],
+      "facing_pair": [
+        {
+          "a": 0,
+          "b": 0,
+          "t": 1
+        },
+        {
+          "a": 1,
+          "b": 1,
+          "t": 2
+        },
+        {
+          "a": 1,
+          "b": 1,
+          "t": 3
+        },
+        {
+          "a": 0,
+          "b": 0,
+          "t": 4
+        },
+        {
+          "a": 0,
+          "b": 0,
+          "t": 5
+        },
+        {
+          "a": 0,
+          "b": 1,
+          "t": 6
+        },
+        {
+          "a": 0,
+          "b": 1,
+          "t": 7
+        },
+        {
+          "a": 1,
+          "b": 0,
+          "t": 8
+        },
+        {
+          "a": 1,
+          "b": 0,
+          "t": 9
+        },
+        {
+          "a": 0,
+          "b": 0,
+          "t": 10
+        }
+      ],
+      "origin": [
+        34,
+        100,
+        18
+      ]
+    },
+    "piston_immovable_blocks": {
+      "origin": [
+        34,
+        100,
+        2
+      ],
+      "result": {
+        "chest_block": "minecraft:chest",
+        "chest_piston": "minecraft:piston[extended=false]",
+        "ext_piston_pusher": "minecraft:piston[extended=false]",
+        "ext_piston_target": "minecraft:piston[extended=true]",
+        "obsidian_block": "minecraft:obsidian",
+        "obsidian_piston": "minecraft:piston[extended=false]",
+        "stone_obs_piston": "minecraft:piston[extended=false]",
+        "stone_obs_stone": "minecraft:stone"
+      }
+    },
+    "piston_push_limit_12_vs_13": {
+      "origin": [
+        17,
+        100,
+        2
+      ],
+      "result": {
+        "p12_base": "minecraft:piston[extended=true]",
+        "p12_pos1": "minecraft:piston_head",
+        "p12_pos12": "minecraft:stone",
+        "p12_pos13": "minecraft:stone",
+        "p13_base": "minecraft:piston[extended=false]",
+        "p13_pos1": "minecraft:stone",
+        "p13_pos13": "minecraft:stone",
+        "p13_pos14": "minecraft:air"
+      }
+    },
+    "quasi_connectivity_dropper_dispenser_bud": {
+      "after_bud_t3": {
+        "blocks": {
+          "basin": "minecraft:air",
+          "dispenser": "minecraft:dispenser[triggered=true]",
+          "dropper": "minecraft:dropper[triggered=true]"
+        },
+        "chest_items": []
+      },
+      "after_bud_t4": {
+        "blocks": {
+          "basin": "minecraft:water[level=0]",
+          "dispenser": "minecraft:dispenser[triggered=true]",
+          "dropper": "minecraft:dropper[triggered=true]"
+        },
+        "chest_items": [
+          {
+            "count": 1,
+            "id": "minecraft:stone",
+            "slot": 0
+          }
+        ],
+        "dispenser_items": [
+          {
+            "count": 1,
+            "id": "minecraft:bucket",
+            "slot": 0
+          }
+        ],
+        "dropper_items": [
+          {
+            "count": 1,
+            "id": "minecraft:stone",
+            "slot": 0
+          }
+        ]
+      },
+      "before_bud": {
+        "blocks": {
+          "basin": "minecraft:air",
+          "dispenser": "minecraft:dispenser[triggered=false]",
+          "dropper": "minecraft:dropper[triggered=false]"
+        },
+        "chest_items": []
+      },
+      "origin": [
+        18,
+        100,
+        18
+      ]
+    },
+    "quasi_connectivity_piston_bud": {
+      "after_bud_extend": {
+        "piston": "minecraft:piston[extended=true]",
+        "pos1": "minecraft:piston_head",
+        "pos2": "minecraft:stone"
+      },
+      "after_retract_bud": {
+        "piston": "minecraft:piston[extended=false]",
+        "pos1": "minecraft:air"
+      },
+      "before_bud": {
+        "piston": "minecraft:piston[extended=false]",
+        "stone_x1": "minecraft:stone"
+      },
+      "before_retract_bud": {
+        "piston": "minecraft:piston[extended=true]"
+      },
+      "origin": [
+        2,
+        100,
+        18
+      ]
+    },
+    "redstone_torch_burnout": {
+      "origin": [
+        50,
+        100,
+        50
+      ],
+      "ticks": [
+        {
+          "lit": 1,
+          "t": 1
+        },
+        {
+          "lit": 0,
+          "t": 2
+        },
+        {
+          "lit": 0,
+          "t": 3
+        },
+        {
+          "lit": 1,
+          "t": 4
+        },
+        {
+          "lit": 1,
+          "t": 5
+        },
+        {
+          "lit": 0,
+          "t": 6
+        },
+        {
+          "lit": 0,
+          "t": 7
+        },
+        {
+          "lit": 1,
+          "t": 8
+        },
+        {
+          "lit": 1,
+          "t": 9
+        },
+        {
+          "lit": 0,
+          "t": 10
+        },
+        {
+          "lit": 0,
+          "t": 11
+        },
+        {
+          "lit": 1,
+          "t": 12
+        },
+        {
+          "lit": 1,
+          "t": 13
+        },
+        {
+          "lit": 0,
+          "t": 14
+        },
+        {
+          "lit": 0,
+          "t": 15
+        },
+        {
+          "lit": 1,
+          "t": 16
+        },
+        {
+          "lit": 1,
+          "t": 17
+        },
+        {
+          "lit": 0,
+          "t": 18
+        },
+        {
+          "lit": 0,
+          "t": 19
+        },
+        {
+          "lit": 1,
+          "t": 20
+        },
+        {
+          "lit": 1,
+          "t": 21
+        },
+        {
+          "lit": 0,
+          "t": 22
+        },
+        {
+          "lit": 0,
+          "t": 23
+        },
+        {
+          "lit": 1,
+          "t": 24
+        },
+        {
+          "lit": 1,
+          "t": 25
+        },
+        {
+          "lit": 0,
+          "t": 26
+        },
+        {
+          "lit": 0,
+          "t": 27
+        },
+        {
+          "lit": 1,
+          "t": 28
+        },
+        {
+          "lit": 1,
+          "t": 29
+        },
+        {
+          "lit": 0,
+          "t": 30
+        },
+        {
+          "lit": 0,
+          "t": 31
+        },
+        {
+          "lit": 0,
+          "t": 32
+        },
+        {
+          "lit": 0,
+          "t": 33
+        },
+        {
+          "lit": 0,
+          "t": 34
+        },
+        {
+          "lit": 0,
+          "t": 35
+        },
+        {
+          "lit": 0,
+          "t": 36
+        },
+        {
+          "lit": 0,
+          "t": 37
+        },
+        {
+          "lit": 0,
+          "t": 38
+        },
+        {
+          "lit": 0,
+          "t": 39
+        },
+        {
+          "lit": 0,
+          "t": 40
+        },
+        {
+          "lit": 0,
+          "t": 41
+        },
+        {
+          "lit": 0,
+          "t": 42
+        },
+        {
+          "lit": 0,
+          "t": 43
+        },
+        {
+          "lit": 0,
+          "t": 44
+        },
+        {
+          "lit": 0,
+          "t": 45
+        }
+      ]
+    },
+    "repeater_timing_and_lock": {
+      "lock_while_off": "minecraft:repeater[locked=true,powered=false]",
+      "lock_while_on_holds": "minecraft:repeater[locked=true,powered=true]",
+      "origin": [
+        2,
+        100,
+        34
+      ],
+      "pulse_delay3_ticks": [
+        {
+          "powered": 0,
+          "t": 1
+        },
+        {
+          "powered": 0,
+          "t": 2
+        },
+        {
+          "powered": 0,
+          "t": 3
+        },
+        {
+          "powered": 0,
+          "t": 4
+        },
+        {
+          "powered": 0,
+          "t": 5
+        },
+        {
+          "powered": 1,
+          "t": 6
+        },
+        {
+          "powered": 1,
+          "t": 7
+        },
+        {
+          "powered": 1,
+          "t": 8
+        },
+        {
+          "powered": 1,
+          "t": 9
+        },
+        {
+          "powered": 1,
+          "t": 10
+        },
+        {
+          "powered": 1,
+          "t": 11
+        },
+        {
+          "powered": 0,
+          "t": 12
+        },
+        {
+          "powered": 0,
+          "t": 13
+        },
+        {
+          "powered": 0,
+          "t": 14
+        },
+        {
+          "powered": 0,
+          "t": 15
+        }
+      ],
+      "side_wire_does_not_lock": "minecraft:repeater[locked=false]",
+      "unlocked_turns_on": "minecraft:repeater[locked=false,powered=true]"
+    },
+    "slime_honey_block_chains": {
+      "extended": {
+        "adj_honey_x1": "minecraft:honey_block",
+        "adj_honey_x2": "minecraft:air",
+        "adj_iron_x1": "minecraft:air",
+        "adj_iron_x2": "minecraft:iron_block",
+        "emerald_x2": "minecraft:emerald_block",
+        "gold_x2": "minecraft:gold_block",
+        "honey_chain_x2": "minecraft:honey_block",
+        "slime0_x2": "minecraft:slime_block",
+        "slime1_x2": "minecraft:slime_block"
+      },
+      "origin": [
+        50,
+        100,
+        2
+      ],
+      "retracted": {
+        "adj_honey_x1": "minecraft:honey_block",
+        "emerald_x1": "minecraft:emerald_block",
+        "emerald_x2": "minecraft:air",
+        "gold_x1": "minecraft:gold_block",
+        "gold_x2": "minecraft:air",
+        "honey_chain_x1": "minecraft:honey_block",
+        "slime0_x1": "minecraft:slime_block",
+        "slime1_x1": "minecraft:slime_block"
+      }
+    },
+    "sticky_piston_1tick_spit_regrab": {
+      "after_regrab": {
+        "piston": "minecraft:sticky_piston[extended=false]",
+        "pos1": "minecraft:stone",
+        "pos2": "minecraft:air"
+      },
+      "after_spit": {
+        "piston": "minecraft:sticky_piston[extended=false]",
+        "pos1": "minecraft:air",
+        "pos2": "minecraft:stone"
+      },
+      "origin": [
+        2,
+        100,
+        2
+      ]
+    }
+  },
+  "start_game_time": 41,
+  "version": "26.1"
+}

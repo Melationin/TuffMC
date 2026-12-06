@@ -1,0 +1,2367 @@
+{
+  "schema": 1,
+  "minecraft_version": "26.1",
+  "data_version": 4786,
+  "fixture_mca": "fixture_world_26_1_r.0.0.mca",
+  "fixture_mca_bytes": 32768,
+  "fixture_mca_sha256": "ae540cb0db8495e9e95f3159cfb60d17670f134fafe99a443ccdf1c9fc70f5a9",
+  "fixture_chunks": [
+    [
+      0,
+      0
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      2,
+      0
+    ],
+    [
+      3,
+      0
+    ],
+    [
+      4,
+      0
+    ],
+    [
+      5,
+      0
+    ]
+  ],
+  "world_clocks_dat": {
+    "data": {
+      "minecraft:overworld": {
+        "total_ticks": 6006
+      },
+      "minecraft:the_end": {
+        "total_ticks": 47986
+      }
+    },
+    "DataVersion": 4786
+  },
+  "level_dat_time": 33,
+  "commands": {
+    "gamerule": [
+      {
+        "command": "gamerule advance_time",
+        "result": 1,
+        "messages": [
+          "Gamerule advance_time is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule random_tick_speed",
+        "result": 3,
+        "messages": [
+          "Gamerule random_tick_speed is currently set to: 3"
+        ]
+      },
+      {
+        "command": "gamerule spawn_mobs",
+        "result": 1,
+        "messages": [
+          "Gamerule spawn_mobs is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule keep_inventory",
+        "result": 0,
+        "messages": [
+          "Gamerule keep_inventory is currently set to: false"
+        ]
+      },
+      {
+        "command": "gamerule players_nether_portal_default_delay",
+        "result": 80,
+        "messages": [
+          "Gamerule players_nether_portal_default_delay is currently set to: 80"
+        ]
+      },
+      {
+        "command": "gamerule players_nether_portal_creative_delay",
+        "result": 0,
+        "messages": [
+          "Gamerule players_nether_portal_creative_delay is currently set to: 0"
+        ]
+      },
+      {
+        "command": "gamerule water_source_conversion",
+        "result": 1,
+        "messages": [
+          "Gamerule water_source_conversion is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule lava_source_conversion",
+        "result": 0,
+        "messages": [
+          "Gamerule lava_source_conversion is currently set to: false"
+        ]
+      },
+      {
+        "command": "gamerule mob_griefing",
+        "result": 1,
+        "messages": [
+          "Gamerule mob_griefing is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule block_drops",
+        "result": 1,
+        "messages": [
+          "Gamerule block_drops is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule mob_drops",
+        "result": 1,
+        "messages": [
+          "Gamerule mob_drops is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule advance_time false",
+        "result": 0,
+        "messages": [
+          "Gamerule advance_time is now set to: false"
+        ]
+      },
+      {
+        "command": "gamerule advance_time",
+        "result": 0,
+        "messages": [
+          "Gamerule advance_time is currently set to: false"
+        ]
+      },
+      {
+        "command": "gamerule advance_time true",
+        "result": 1,
+        "messages": [
+          "Gamerule advance_time is now set to: true"
+        ]
+      },
+      {
+        "command": "gamerule random_tick_speed 7",
+        "result": 7,
+        "messages": [
+          "Gamerule random_tick_speed is now set to: 7"
+        ]
+      },
+      {
+        "command": "gamerule random_tick_speed",
+        "result": 7,
+        "messages": [
+          "Gamerule random_tick_speed is currently set to: 7"
+        ]
+      },
+      {
+        "command": "gamerule random_tick_speed 0",
+        "result": 0,
+        "messages": [
+          "Gamerule random_tick_speed is now set to: 0"
+        ]
+      },
+      {
+        "command": "gamerule keep_inventory true",
+        "result": 1,
+        "messages": [
+          "Gamerule keep_inventory is now set to: true"
+        ]
+      },
+      {
+        "command": "gamerule keep_inventory",
+        "result": 1,
+        "messages": [
+          "Gamerule keep_inventory is currently set to: true"
+        ]
+      },
+      {
+        "command": "gamerule keep_inventory false",
+        "result": 0,
+        "messages": [
+          "Gamerule keep_inventory is now set to: false"
+        ]
+      },
+      {
+        "command": "gamerule spawn_mobs false",
+        "result": 0,
+        "messages": [
+          "Gamerule spawn_mobs is now set to: false"
+        ]
+      },
+      {
+        "command": "gamerule spawn_mobs",
+        "result": 0,
+        "messages": [
+          "Gamerule spawn_mobs is currently set to: false"
+        ]
+      },
+      {
+        "command": "gamerule players_nether_portal_default_delay 15",
+        "result": 15,
+        "messages": [
+          "Gamerule players_nether_portal_default_delay is now set to: 15"
+        ]
+      },
+      {
+        "command": "gamerule players_nether_portal_default_delay",
+        "result": 15,
+        "messages": [
+          "Gamerule players_nether_portal_default_delay is currently set to: 15"
+        ]
+      },
+      {
+        "command": "gamerule players_nether_portal_default_delay 80",
+        "result": 80,
+        "messages": [
+          "Gamerule players_nether_portal_default_delay is now set to: 80"
+        ]
+      }
+    ],
+    "time": [
+      {
+        "command": "time set 0",
+        "result": 0,
+        "messages": [
+          "Set minecraft:overworld to 0 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 0,
+        "messages": [
+          "Clock minecraft:overworld is at 0 tick(s)"
+        ]
+      },
+      {
+        "command": "time set 1000",
+        "result": 1000,
+        "messages": [
+          "Set minecraft:overworld to 1000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 1000,
+        "messages": [
+          "Clock minecraft:overworld is at 1000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query minecraft:day",
+        "result": 1000,
+        "messages": [
+          "Timeline minecraft:day is at 1000 tick(s)"
+        ]
+      },
+      {
+        "command": "time add 500",
+        "result": 1500,
+        "messages": [
+          "Set minecraft:overworld to 1500 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 1500,
+        "messages": [
+          "Clock minecraft:overworld is at 1500 tick(s)"
+        ]
+      },
+      {
+        "command": "time query minecraft:day",
+        "result": 1500,
+        "messages": [
+          "Timeline minecraft:day is at 1500 tick(s)"
+        ]
+      },
+      {
+        "command": "time set 0.5t",
+        "result": 1,
+        "messages": [
+          "Set minecraft:overworld to 1 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 1,
+        "messages": [
+          "Clock minecraft:overworld is at 1 tick(s)"
+        ]
+      },
+      {
+        "command": "time set 1d",
+        "result": 24000,
+        "messages": [
+          "Set minecraft:overworld to 24000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 24000,
+        "messages": [
+          "Clock minecraft:overworld is at 24000 tick(s)"
+        ]
+      },
+      {
+        "command": "time add 2.5s",
+        "result": 24050,
+        "messages": [
+          "Set minecraft:overworld to 24050 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 24050,
+        "messages": [
+          "Clock minecraft:overworld is at 24050 tick(s)"
+        ]
+      },
+      {
+        "command": "time set day",
+        "result": 25000,
+        "messages": [
+          "Set minecraft:overworld to time marker minecraft:day"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 25000,
+        "messages": [
+          "Clock minecraft:overworld is at 25000 tick(s)"
+        ]
+      },
+      {
+        "command": "time set noon",
+        "result": 30000,
+        "messages": [
+          "Set minecraft:overworld to time marker minecraft:noon"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 30000,
+        "messages": [
+          "Clock minecraft:overworld is at 30000 tick(s)"
+        ]
+      },
+      {
+        "command": "time set night",
+        "result": 37000,
+        "messages": [
+          "Set minecraft:overworld to time marker minecraft:night"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 37000,
+        "messages": [
+          "Clock minecraft:overworld is at 37000 tick(s)"
+        ]
+      },
+      {
+        "command": "time set midnight",
+        "result": 42000,
+        "messages": [
+          "Set minecraft:overworld to time marker minecraft:midnight"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 42000,
+        "messages": [
+          "Clock minecraft:overworld is at 42000 tick(s)"
+        ]
+      },
+      {
+        "command": "time add 24000",
+        "result": 66000,
+        "messages": [
+          "Set minecraft:overworld to 66000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 66000,
+        "messages": [
+          "Clock minecraft:overworld is at 66000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query minecraft:day",
+        "result": 18000,
+        "messages": [
+          "Timeline minecraft:day is at 18000 tick(s)"
+        ]
+      },
+      {
+        "command": "time add -500",
+        "result": 65500,
+        "messages": [
+          "Set minecraft:overworld to 65500 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 65500,
+        "messages": [
+          "Clock minecraft:overworld is at 65500 tick(s)"
+        ]
+      },
+      {
+        "command": "time pause",
+        "result": 1,
+        "messages": [
+          "Paused clock minecraft:overworld"
+        ]
+      },
+      {
+        "command": "time resume",
+        "result": 1,
+        "messages": [
+          "Resumed clock minecraft:overworld"
+        ]
+      },
+      {
+        "command": "time rate 2.5",
+        "result": 1,
+        "messages": [
+          "Clock minecraft:overworld will now advance at 2.5x normal rate"
+        ]
+      },
+      {
+        "command": "time rate 1.0",
+        "result": 1,
+        "messages": [
+          "Clock minecraft:overworld will now advance at 1.0x normal rate"
+        ]
+      },
+      {
+        "command": "time of minecraft:the_end set 2d",
+        "result": 48000,
+        "messages": [
+          "Set minecraft:the_end to 48000 tick(s)"
+        ]
+      },
+      {
+        "command": "time of minecraft:the_end add -1s",
+        "result": 47980,
+        "messages": [
+          "Set minecraft:the_end to 47980 tick(s)"
+        ]
+      },
+      {
+        "command": "time of minecraft:the_end query time",
+        "result": 47980,
+        "messages": [
+          "Clock minecraft:the_end is at 47980 tick(s)"
+        ]
+      },
+      {
+        "command": "time of minecraft:overworld query time",
+        "result": 65500,
+        "messages": [
+          "Clock minecraft:overworld is at 65500 tick(s)"
+        ]
+      },
+      {
+        "command": "time set 6000",
+        "result": 6000,
+        "messages": [
+          "Set minecraft:overworld to 6000 tick(s)"
+        ]
+      },
+      {
+        "command": "time query time",
+        "result": 6000,
+        "messages": [
+          "Clock minecraft:overworld is at 6000 tick(s)"
+        ]
+      }
+    ],
+    "gametime_probe": {
+      "command": "time query gametime",
+      "result": 27,
+      "messages": [
+        "The game time is 27 tick(s)"
+      ]
+    },
+    "scoreboard": [
+      {
+        "command": "scoreboard objectives add pts dummy \"Points\"",
+        "result": 2,
+        "messages": [
+          "Created new objective [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players set Alice pts 10",
+        "result": 10,
+        "messages": [
+          "Set [Points] for Alice to 10"
+        ]
+      },
+      {
+        "command": "scoreboard players set Bob pts 4",
+        "result": 4,
+        "messages": [
+          "Set [Points] for Bob to 4"
+        ]
+      },
+      {
+        "command": "scoreboard players add Alice pts 5",
+        "result": 15,
+        "messages": [
+          "Added 5 to [Points] for Alice (now 15)"
+        ]
+      },
+      {
+        "command": "scoreboard players remove Bob pts 1",
+        "result": 3,
+        "messages": [
+          "Removed 1 from [Points] for Bob (now 3)"
+        ]
+      },
+      {
+        "command": "scoreboard players get Alice pts",
+        "result": 15,
+        "messages": [
+          "Alice has 15 [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players get Bob pts",
+        "result": 3,
+        "messages": [
+          "Bob has 3 [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players operation Alice pts += Bob pts",
+        "result": 18,
+        "messages": [
+          "Set [Points] for Alice to 18"
+        ]
+      },
+      {
+        "command": "scoreboard players operation Alice pts -= Bob pts",
+        "result": 15,
+        "messages": [
+          "Set [Points] for Alice to 15"
+        ]
+      },
+      {
+        "command": "scoreboard players operation Alice pts *= Bob pts",
+        "result": 45,
+        "messages": [
+          "Set [Points] for Alice to 45"
+        ]
+      },
+      {
+        "command": "scoreboard players operation Alice pts /= Bob pts",
+        "result": 15,
+        "messages": [
+          "Set [Points] for Alice to 15"
+        ]
+      },
+      {
+        "command": "scoreboard players set Neg pts -7",
+        "result": -7,
+        "messages": [
+          "Set [Points] for Neg to -7"
+        ]
+      },
+      {
+        "command": "scoreboard players set Pos pts 3",
+        "result": 3,
+        "messages": [
+          "Set [Points] for Pos to 3"
+        ]
+      },
+      {
+        "command": "scoreboard players operation Neg pts /= Pos pts",
+        "result": -3,
+        "messages": [
+          "Set [Points] for Neg to -3"
+        ]
+      },
+      {
+        "command": "scoreboard players set NegMod pts -7",
+        "result": -7,
+        "messages": [
+          "Set [Points] for NegMod to -7"
+        ]
+      },
+      {
+        "command": "scoreboard players operation NegMod pts %= Pos pts",
+        "result": 2,
+        "messages": [
+          "Set [Points] for NegMod to 2"
+        ]
+      },
+      {
+        "command": "scoreboard players set MinA pts 20",
+        "result": 20,
+        "messages": [
+          "Set [Points] for MinA to 20"
+        ]
+      },
+      {
+        "command": "scoreboard players set MinB pts 8",
+        "result": 8,
+        "messages": [
+          "Set [Points] for MinB to 8"
+        ]
+      },
+      {
+        "command": "scoreboard players operation MinA pts < MinB pts",
+        "result": 8,
+        "messages": [
+          "Set [Points] for MinA to 8"
+        ]
+      },
+      {
+        "command": "scoreboard players operation MinA pts > Alice pts",
+        "result": 15,
+        "messages": [
+          "Set [Points] for MinA to 15"
+        ]
+      },
+      {
+        "command": "scoreboard players operation MinA pts >< MinB pts",
+        "result": 8,
+        "messages": [
+          "Set [Points] for MinA to 8"
+        ]
+      },
+      {
+        "command": "scoreboard players get MinA pts",
+        "result": 8,
+        "messages": [
+          "MinA has 8 [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players get MinB pts",
+        "result": 15,
+        "messages": [
+          "MinB has 15 [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players operation MinB pts = Alice pts",
+        "result": 15,
+        "messages": [
+          "Set [Points] for MinB to 15"
+        ]
+      },
+      {
+        "command": "scoreboard players get MinB pts",
+        "result": 15,
+        "messages": [
+          "MinB has 15 [Points]"
+        ]
+      },
+      {
+        "command": "scoreboard players reset Neg pts",
+        "result": 1,
+        "messages": [
+          "Reset [Points] for Neg"
+        ]
+      }
+    ],
+    "fill": {
+      "steps": [
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:air",
+          "result": 0,
+          "messages": [
+            "No blocks were filled"
+          ]
+        },
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:stone replace",
+          "result": 27,
+          "messages": [
+            "Successfully filled 27 block(s)"
+          ]
+        },
+        {
+          "command": "setblock 17 101 1 minecraft:gold_block",
+          "result": 1,
+          "messages": [
+            "Changed the block at 17, 101, 1"
+          ]
+        },
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:glass outline",
+          "result": 26,
+          "messages": [
+            "Successfully filled 26 block(s)"
+          ]
+        },
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:oak_planks hollow",
+          "result": 27,
+          "messages": [
+            "Successfully filled 27 block(s)"
+          ]
+        },
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:emerald_block keep",
+          "result": 1,
+          "messages": [
+            "Successfully filled 1 block(s)"
+          ]
+        },
+        {
+          "command": "fill 16 100 0 18 102 2 minecraft:iron_block replace minecraft:oak_planks",
+          "result": 26,
+          "messages": [
+            "Successfully filled 26 block(s)"
+          ]
+        }
+      ],
+      "final_blocks": {
+        "16,100,0": "minecraft:iron_block",
+        "17,101,1": "minecraft:emerald_block",
+        "18,102,2": "minecraft:iron_block",
+        "16,101,1": "minecraft:iron_block"
+      }
+    },
+    "clone": {
+      "steps": [
+        {
+          "command": "fill 20 100 0 30 102 6 minecraft:air",
+          "result": 0,
+          "messages": [
+            "No blocks were filled"
+          ]
+        },
+        {
+          "command": "setblock 20 100 0 minecraft:granite",
+          "result": 1,
+          "messages": [
+            "Changed the block at 20, 100, 0"
+          ]
+        },
+        {
+          "command": "setblock 21 100 1 minecraft:diorite",
+          "result": 1,
+          "messages": [
+            "Changed the block at 21, 100, 1"
+          ]
+        },
+        {
+          "command": "setblock 22 101 2 minecraft:andesite",
+          "result": 1,
+          "messages": [
+            "Changed the block at 22, 101, 2"
+          ]
+        },
+        {
+          "command": "setblock 24 100 1 minecraft:glass",
+          "result": 1,
+          "messages": [
+            "Changed the block at 24, 100, 1"
+          ]
+        },
+        {
+          "command": "clone 20 100 0 22 101 2 24 100 0 masked",
+          "result": 3,
+          "messages": [
+            "Successfully cloned 3 block(s)"
+          ]
+        },
+        {
+          "command": "clone 20 100 0 22 101 2 28 100 0 filtered minecraft:granite normal",
+          "result": 1,
+          "messages": [
+            "Successfully cloned 1 block(s)"
+          ]
+        },
+        {
+          "command": "clone 20 100 0 22 101 2 21 100 0 replace force",
+          "result": 18,
+          "messages": [
+            "Successfully cloned 18 block(s)"
+          ]
+        },
+        {
+          "command": "clone 21 100 0 23 101 2 24 100 4 replace move",
+          "result": 18,
+          "messages": [
+            "Successfully cloned 18 block(s)"
+          ]
+        }
+      ],
+      "final_blocks": {
+        "20,100,0": "minecraft:granite",
+        "21,100,0": "minecraft:air",
+        "22,100,1": "minecraft:air",
+        "23,101,2": "minecraft:air",
+        "24,100,0": "minecraft:granite",
+        "24,100,1": "minecraft:glass",
+        "25,100,1": "minecraft:diorite",
+        "26,101,2": "minecraft:andesite",
+        "28,100,0": "minecraft:granite",
+        "29,100,1": "minecraft:air",
+        "24,100,4": "minecraft:granite",
+        "25,100,5": "minecraft:diorite",
+        "26,101,6": "minecraft:andesite"
+      }
+    },
+    "execute": {
+      "steps": [
+        {
+          "command": "execute if block 16 105 8 minecraft:diamond_block run scoreboard players set ex_if_b_t pts 11",
+          "result": 11,
+          "messages": [
+            "Set [Points] for ex_if_b_t to 11"
+          ]
+        },
+        {
+          "command": "execute if block 16 105 8 minecraft:stone run scoreboard players set ex_if_b_f pts 22",
+          "result": -999999,
+          "messages": []
+        },
+        {
+          "command": "execute unless block 17 105 8 minecraft:stone run scoreboard players set ex_un_b_t pts 33",
+          "result": 33,
+          "messages": [
+            "Set [Points] for ex_un_b_t to 33"
+          ]
+        },
+        {
+          "command": "execute unless block 16 105 8 minecraft:diamond_block run scoreboard players set ex_un_b_f pts 44",
+          "result": -999999,
+          "messages": []
+        },
+        {
+          "command": "execute if score Alice pts > Bob pts run scoreboard players set ex_if_s_t pts 55",
+          "result": 55,
+          "messages": [
+            "Set [Points] for ex_if_s_t to 55"
+          ]
+        },
+        {
+          "command": "execute if score Alice pts matches 10..20 run scoreboard players set ex_if_m_t pts 66",
+          "result": 66,
+          "messages": [
+            "Set [Points] for ex_if_m_t to 66"
+          ]
+        },
+        {
+          "command": "execute unless score Bob pts matches 1..5 run scoreboard players set ex_un_s_f pts 77",
+          "result": -999999,
+          "messages": []
+        },
+        {
+          "command": "execute store result score ex_sr pts run scoreboard players get Alice pts",
+          "result": 15,
+          "messages": [
+            "Alice has 15 [Points]"
+          ]
+        },
+        {
+          "command": "execute store success score ex_ss_t pts if block 16 105 8 minecraft:diamond_block",
+          "result": 1,
+          "messages": [
+            "Test passed"
+          ]
+        },
+        {
+          "command": "execute store success score ex_ss_f pts if block 16 105 8 minecraft:stone",
+          "result": 0,
+          "messages": [
+            "Test failed"
+          ]
+        },
+        {
+          "command": "execute positioned 18 105 8 run setblock ~ ~ ~ minecraft:gold_block",
+          "result": 1,
+          "messages": [
+            "Changed the block at 18, 105, 8"
+          ]
+        },
+        {
+          "command": "execute positioned 18 105 8 if block ~ ~ ~ minecraft:gold_block run scoreboard players set ex_pos pts 88",
+          "result": 88,
+          "messages": [
+            "Set [Points] for ex_pos to 88"
+          ]
+        },
+        {
+          "command": "execute as @e[type=minecraft:armor_stand,tag=diff_exec] at @s run setblock ~ ~-1 ~ minecraft:lapis_block",
+          "result": 1,
+          "messages": [
+            "Changed the block at 16, 105, 10",
+            "Changed the block at 18, 105, 10"
+          ]
+        },
+        {
+          "command": "execute store result score ex_as_cnt pts if entity @e[type=minecraft:armor_stand,tag=diff_exec]",
+          "result": 2,
+          "messages": [
+            "Test passed. Count: 2"
+          ]
+        }
+      ],
+      "scores": {
+        "ex_if_b_t": 11,
+        "ex_if_b_f": null,
+        "ex_un_b_t": 33,
+        "ex_un_b_f": null,
+        "ex_if_s_t": 55,
+        "ex_if_m_t": 66,
+        "ex_un_s_f": null,
+        "ex_sr": 15,
+        "ex_ss_t": 1,
+        "ex_ss_f": 0,
+        "ex_pos": 88,
+        "ex_as_cnt": 2
+      },
+      "final_blocks": {
+        "16,105,8": "minecraft:diamond_block",
+        "18,105,8": "minecraft:gold_block",
+        "16,105,10": "minecraft:lapis_block",
+        "18,105,10": "minecraft:lapis_block"
+      }
+    },
+    "data": [
+      {
+        "command": "data merge storage diff:test {a:10,nested:{x:3,y:7},arr:[1,2,3]}",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data get storage diff:test a",
+        "result": 10,
+        "messages": [
+          "Storage diff:test has the following contents: 10"
+        ]
+      },
+      {
+        "command": "data get storage diff:test nested.x",
+        "result": 3,
+        "messages": [
+          "Storage diff:test has the following contents: 3"
+        ]
+      },
+      {
+        "command": "data get storage diff:test nested.x 2.0",
+        "result": 6,
+        "messages": [
+          "nested.x in storage diff:test after scale factor of 2.00 is 6"
+        ]
+      },
+      {
+        "command": "data get storage diff:test arr[1]",
+        "result": 2,
+        "messages": [
+          "Storage diff:test has the following contents: 2"
+        ]
+      },
+      {
+        "command": "data modify storage diff:test arr append value 4",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data modify storage diff:test arr prepend value 0",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data modify storage diff:test arr insert 2 value 99",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data get storage diff:test arr[2]",
+        "result": 99,
+        "messages": [
+          "Storage diff:test has the following contents: 99"
+        ]
+      },
+      {
+        "command": "data modify storage diff:test copied set from storage diff:test arr[2]",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data get storage diff:test copied",
+        "result": 99,
+        "messages": [
+          "Storage diff:test has the following contents: 99"
+        ]
+      },
+      {
+        "command": "data remove storage diff:test arr[2]",
+        "result": 1,
+        "messages": [
+          "Modified storage diff:test"
+        ]
+      },
+      {
+        "command": "data get storage diff:test arr[2]",
+        "result": 2,
+        "messages": [
+          "Storage diff:test has the following contents: 2"
+        ]
+      },
+      {
+        "command": "data get block 20 105 8 Items[0].count",
+        "result": 10,
+        "messages": [
+          "20, 105, 8 has the following block data: 10"
+        ]
+      },
+      {
+        "command": "data modify block 20 105 8 Items[0].count set value 27",
+        "result": 1,
+        "messages": [
+          "Modified block data of 20, 105, 8"
+        ]
+      },
+      {
+        "command": "data get block 20 105 8 Items[0].count",
+        "result": 27,
+        "messages": [
+          "20, 105, 8 has the following block data: 27"
+        ]
+      },
+      {
+        "command": "data merge block 20 105 8 {CustomName:\"DiffChest\"}",
+        "result": 1,
+        "messages": [
+          "Modified block data of 20, 105, 8"
+        ]
+      },
+      {
+        "command": "data get block 20 105 8 Items[0].count",
+        "result": 27,
+        "messages": [
+          "20, 105, 8 has the following block data: 27"
+        ]
+      }
+    ]
+  },
+  "anvil_chunk_0_0": {
+    "data_version": 4786,
+    "status": "minecraft:full",
+    "is_light_on": true,
+    "blocks": {
+      "2,65,2": "minecraft:chest[facing=north,type=single,waterlogged=false]",
+      "4,65,2": "minecraft:furnace[facing=north,lit=true]",
+      "6,65,2": "minecraft:hopper[enabled=true,facing=east]",
+      "7,65,5": "minecraft:barrel[facing=up,open=false]",
+      "8,65,5": "minecraft:comparator[facing=west,mode=compare,powered=true]",
+      "10,65,2": "minecraft:torch",
+      "14,65,2": "minecraft:glowstone",
+      "1,65,8": "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+      "2,65,8": "minecraft:oak_slab[type=top,waterlogged=false]",
+      "3,65,8": "minecraft:tinted_glass",
+      "4,65,8": "minecraft:piston[extended=false,facing=up]",
+      "11,65,10": "minecraft:redstone_block",
+      "12,65,10": "minecraft:repeater[delay=4,facing=west,locked=false,powered=false]",
+      "5,72,5": "minecraft:stone",
+      "5,64,5": "minecraft:stone"
+    },
+    "block_entities": [
+      {
+        "components": {},
+        "keepPacked": 0,
+        "x": 2,
+        "y": 65,
+        "Items": [
+          {
+            "count": 5,
+            "Slot": 0,
+            "id": "minecraft:diamond"
+          },
+          {
+            "count": 12,
+            "Slot": 4,
+            "id": "minecraft:iron_ingot"
+          },
+          {
+            "count": 64,
+            "Slot": 26,
+            "id": "minecraft:redstone"
+          }
+        ],
+        "z": 2,
+        "id": "minecraft:chest"
+      },
+      {
+        "lit_total_time": 1600,
+        "components": {},
+        "keepPacked": 0,
+        "cooking_time_spent": 6,
+        "x": 4,
+        "y": 65,
+        "cooking_total_time": 200,
+        "Items": [
+          {
+            "count": 4,
+            "Slot": 0,
+            "id": "minecraft:raw_iron"
+          },
+          {
+            "count": 1,
+            "Slot": 1,
+            "id": "minecraft:coal"
+          },
+          {
+            "count": 1,
+            "Slot": 2,
+            "id": "minecraft:iron_ingot"
+          }
+        ],
+        "z": 2,
+        "id": "minecraft:furnace",
+        "lit_time_remaining": 1595,
+        "RecipesUsed": {}
+      },
+      {
+        "components": {},
+        "TransferCooldown": 6,
+        "keepPacked": 0,
+        "x": 6,
+        "y": 65,
+        "Items": [
+          {
+            "count": 3,
+            "Slot": 0,
+            "id": "minecraft:gold_ingot"
+          },
+          {
+            "count": 2,
+            "Slot": 2,
+            "id": "minecraft:emerald"
+          }
+        ],
+        "z": 2,
+        "id": "minecraft:hopper"
+      },
+      {
+        "components": {},
+        "keepPacked": 0,
+        "x": 7,
+        "y": 65,
+        "Items": [
+          {
+            "count": 64,
+            "Slot": 0,
+            "id": "minecraft:diamond"
+          },
+          {
+            "count": 64,
+            "Slot": 1,
+            "id": "minecraft:diamond"
+          },
+          {
+            "count": 64,
+            "Slot": 2,
+            "id": "minecraft:diamond"
+          }
+        ],
+        "z": 5,
+        "id": "minecraft:barrel"
+      },
+      {
+        "components": {},
+        "keepPacked": 0,
+        "x": 8,
+        "y": 65,
+        "z": 5,
+        "id": "minecraft:comparator",
+        "OutputSignal": 2
+      }
+    ],
+    "block_ticks": [
+      {
+        "p": -1,
+        "t": 8,
+        "x": 12,
+        "i": "minecraft:repeater",
+        "y": 65,
+        "z": 10
+      }
+    ]
+  },
+  "lighting": {
+    "cross_chunk_roof_and_glowstone": [
+      {
+        "pos": [
+          34,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 8,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          35,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 9,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          36,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 10,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          37,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 13
+      },
+      {
+        "pos": [
+          38,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          39,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 11
+      },
+      {
+        "pos": [
+          40,
+          75,
+          8
+        ],
+        "block": "minecraft:torch",
+        "block_light": 14,
+        "sky_light": 10
+      },
+      {
+        "pos": [
+          41,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          42,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          43,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          44,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          45,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          46,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          75,
+          8
+        ],
+        "block": "minecraft:glowstone",
+        "block_light": 15,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          48,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          49,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          50,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          51,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          52,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 10,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          53,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 9,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          54,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 8,
+        "sky_light": 10
+      },
+      {
+        "pos": [
+          55,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 7,
+        "sky_light": 11
+      },
+      {
+        "pos": [
+          56,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 6,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          57,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 5,
+        "sky_light": 13
+      },
+      {
+        "pos": [
+          58,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 4,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          59,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 3,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          60,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 2,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          61,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 1,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          48,
+          71,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 10,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          72,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          73,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          74,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          75,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          76,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          77,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          78,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          79,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 10,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          48,
+          80,
+          8
+        ],
+        "block": "minecraft:stone",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          48,
+          81,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          48,
+          82,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          47,
+          71,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          72,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          73,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          74,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          75,
+          8
+        ],
+        "block": "minecraft:glowstone",
+        "block_light": 15,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          47,
+          76,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          77,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          78,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          79,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          47,
+          80,
+          8
+        ],
+        "block": "minecraft:stone",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          47,
+          81,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          47,
+          82,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      }
+    ],
+    "slab_and_stair_occlusion": [
+      {
+        "pos": [
+          67,
+          77,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          67,
+          76,
+          4
+        ],
+        "block": "minecraft:oak_slab[type=bottom,waterlogged=false]",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          67,
+          75,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          67,
+          74,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          73,
+          77,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          73,
+          76,
+          4
+        ],
+        "block": "minecraft:oak_slab[type=top,waterlogged=false]",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          73,
+          75,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          73,
+          74,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          66,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          67,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          68,
+          72,
+          10
+        ],
+        "block": "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          69,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          70,
+          72,
+          10
+        ],
+        "block": "minecraft:glowstone",
+        "block_light": 15,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          71,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          72,
+          72,
+          10
+        ],
+        "block": "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+        "block_light": 13,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          73,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          74,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      }
+    ],
+    "tinted_glass_and_water": [
+      {
+        "pos": [
+          82,
+          72,
+          4
+        ],
+        "block": "minecraft:torch",
+        "block_light": 14,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          82,
+          73,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          82,
+          74,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          82,
+          75,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          82,
+          76,
+          4
+        ],
+        "block": "minecraft:tinted_glass",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          82,
+          77,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          82,
+          78,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          87,
+          71,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 8
+      },
+      {
+        "pos": [
+          87,
+          72,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          87,
+          73,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 10
+      },
+      {
+        "pos": [
+          87,
+          74,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 11
+      },
+      {
+        "pos": [
+          87,
+          75,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          87,
+          76,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 13
+      },
+      {
+        "pos": [
+          87,
+          77,
+          4
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 0,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          87,
+          78,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          87,
+          79,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          72,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          73,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          74,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          75,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          76,
+          4
+        ],
+        "block": "minecraft:glass",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          77,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          92,
+          78,
+          4
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          83,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          84,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          85,
+          72,
+          10
+        ],
+        "block": "minecraft:tinted_glass",
+        "block_light": 0,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          86,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          87,
+          72,
+          10
+        ],
+        "block": "minecraft:glowstone",
+        "block_light": 15,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          88,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          89,
+          72,
+          10
+        ],
+        "block": "minecraft:water[level=0]",
+        "block_light": 13,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          90,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          91,
+          72,
+          10
+        ],
+        "block": "minecraft:glass",
+        "block_light": 11,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          92,
+          72,
+          10
+        ],
+        "block": "minecraft:air",
+        "block_light": 10,
+        "sky_light": 0
+      }
+    ],
+    "anvil_interop_light": [
+      {
+        "pos": [
+          2,
+          65,
+          2
+        ],
+        "block": "minecraft:chest[facing=north,type=single,waterlogged=false]",
+        "block_light": 11,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          10,
+          65,
+          2
+        ],
+        "block": "minecraft:torch",
+        "block_light": 14,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          11,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          12,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 12
+      },
+      {
+        "pos": [
+          14,
+          65,
+          2
+        ],
+        "block": "minecraft:glowstone",
+        "block_light": 15,
+        "sky_light": 0
+      },
+      {
+        "pos": [
+          15,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 14,
+        "sky_light": 13
+      },
+      {
+        "pos": [
+          16,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 13,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          17,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 12,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          18,
+          65,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 11,
+        "sky_light": 14
+      },
+      {
+        "pos": [
+          5,
+          71,
+          5
+        ],
+        "block": "minecraft:air",
+        "block_light": 3,
+        "sky_light": 9
+      },
+      {
+        "pos": [
+          5,
+          73,
+          5
+        ],
+        "block": "minecraft:air",
+        "block_light": 0,
+        "sky_light": 15
+      },
+      {
+        "pos": [
+          8,
+          66,
+          8
+        ],
+        "block": "minecraft:air",
+        "block_light": 5,
+        "sky_light": 7
+      },
+      {
+        "pos": [
+          16,
+          71,
+          2
+        ],
+        "block": "minecraft:air",
+        "block_light": 7,
+        "sky_light": 14
+      }
+    ]
+  }
+}

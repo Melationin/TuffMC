@@ -1,0 +1,1239 @@
+{
+  "schema_version": 1,
+  "minecraft_version": "26.1",
+  "captured_utc": "2026-12-05T22:47:32Z",
+  "source": "real vanilla 26.1 Java server (server.jar)",
+  "scenario_count": 19,
+  "scenarios": {
+    "item_trajectory": {
+      "description": "Item entity free-fall trajectory in open air over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          80.0,
+          0.5
+        ],
+        "motion": [
+          0.2,
+          0.3,
+          -0.1
+        ],
+        "item": "minecraft:stone",
+        "count": 1
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.7,
+            80.26,
+            0.4
+          ],
+          "motion": [
+            0.1960000038146973,
+            0.2548,
+            -0.09800000190734864
+          ],
+          "on_ground": false,
+          "Age": 1
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            1.4607920686438605,
+            80.8569499616,
+            0.019603965678069685
+          ],
+          "motion": [
+            0.1807841769527772,
+            0.08286100076799999,
+            -0.0903920884763886
+          ],
+          "on_ground": false,
+          "Age": 5
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            2.329272085406543,
+            80.6707728217072,
+            -0.4146360427032717
+          ],
+          "motion": [
+            0.16341459318246526,
+            -0.11341545643414405,
+            -0.08170729659123263
+          ],
+          "on_ground": false,
+          "Age": 10
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            3.823920853690294,
+            77.56029919167432,
+            -1.161960426845147
+          ],
+          "motion": [
+            0.13352164632495314,
+            -0.45120598383348626,
+            -0.06676082316247657
+          ],
+          "on_ground": false,
+          "Age": 20
+        }
+      ]
+    },
+    "tnt_trajectory": {
+      "description": "Primed TNT motion and fuse countdown over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          80.0,
+          0.5
+        ],
+        "motion": [
+          0.15,
+          0.2,
+          0.0
+        ],
+        "fuse": 80
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.65,
+            80.16,
+            0.5
+          ],
+          "motion": [
+            0.147,
+            0.1568,
+            0.0
+          ],
+          "on_ground": false,
+          "fuse": 79
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            1.220594024,
+            80.3765539456,
+            0.5
+          ],
+          "motion": [
+            0.13558811952,
+            -0.007531078912000024,
+            0.0
+          ],
+          "on_ground": false,
+          "fuse": 75
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            1.8719539483433982,
+            79.75613685614493,
+            0.5
+          ],
+          "motion": [
+            0.12256092103313201,
+            -0.1951227371228987,
+            0.0
+          ],
+          "on_ground": false,
+          "fuse": 70
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            2.9929402118367907,
+            75.8983390504498,
+            0.5
+          ],
+          "motion": [
+            0.10014119576326415,
+            -0.5179667810089957,
+            0.0
+          ],
+          "on_ground": false,
+          "fuse": 60
+        }
+      ]
+    },
+    "falling_block_solid": {
+      "description": "Falling sand block from y=70 landing on solid stone floor at y=63",
+      "initial": {
+        "pos": [
+          0.5,
+          70.0,
+          0.5
+        ],
+        "block": "minecraft:sand",
+        "time": 1
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.5,
+            69.96,
+            0.5
+          ],
+          "motion": [
+            0.0,
+            -0.0392,
+            0.0
+          ],
+          "on_ground": false,
+          "Time": 2
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            0.5,
+            69.4157619136,
+            0.5
+          ],
+          "motion": [
+            0.0,
+            -0.18831523827199997,
+            0.0
+          ],
+          "on_ground": false,
+          "Time": 6
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            0.5,
+            67.9268649250204,
+            0.5
+          ],
+          "motion": [
+            0.0,
+            -0.358537298500408,
+            0.0
+          ],
+          "on_ground": false,
+          "Time": 11
+        },
+        {
+          "tick": 20,
+          "exists": false
+        }
+      ],
+      "final_block_is_sand": true,
+      "dropped_item_count": 0
+    },
+    "falling_block_torch": {
+      "description": "Falling sand block onto a torch breaks into dropped sand item",
+      "initial": {
+        "pos": [
+          0.5,
+          67.0,
+          0.5
+        ],
+        "target_block": "minecraft:torch"
+      },
+      "falling_block_exists": false,
+      "torch_preserved": true,
+      "above_is_air": true,
+      "dropped_item_count": 1,
+      "dropped_item_id": "minecraft:sand",
+      "dropped_item_stack_count": 1
+    },
+    "falling_block_slab": {
+      "description": "Falling sand block onto bottom stone slab breaks into dropped sand item",
+      "initial": {
+        "pos": [
+          0.5,
+          67.0,
+          0.5
+        ],
+        "target_block": "minecraft:stone_slab[type=bottom]"
+      },
+      "falling_block_exists": false,
+      "slab_preserved": true,
+      "above_is_air": true,
+      "dropped_item_count": 1,
+      "dropped_item_id": "minecraft:sand",
+      "dropped_item_stack_count": 1
+    },
+    "arrow_trajectory": {
+      "description": "Arrow trajectory in open air (gravity -0.05, drag 0.99) over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          100.0,
+          0.5
+        ],
+        "motion": [
+          0.8,
+          0.4,
+          0.0
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            1.3,
+            100.4,
+            0.5
+          ],
+          "motion": [
+            0.7920000076293946,
+            0.3460000038146973,
+            0.0
+          ],
+          "on_ground": false,
+          "inGround": 0
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            4.42079608277948,
+            101.46537308666892,
+            0.5
+          ],
+          "motion": [
+            0.7607920765638305,
+            0.13534628310819774,
+            0.0
+          ],
+          "on_ground": false,
+          "inGround": 0
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            8.149434324780898,
+            101.6336796027348,
+            0.5
+          ],
+          "motion": [
+            0.7235057297028817,
+            -0.11633678044736526,
+            0.0
+          ],
+          "on_ground": false,
+          "inGround": 0
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            15.067446278486992,
+            98.33025384109342,
+            0.5
+          ],
+          "motion": [
+            0.654325676141124,
+            -0.5833025543348748,
+            0.0
+          ],
+          "on_ground": false,
+          "inGround": 0
+        }
+      ]
+    },
+    "snowball_trajectory": {
+      "description": "Snowball trajectory in open air (gravity -0.03, drag 0.99) over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          100.0,
+          0.5
+        ],
+        "motion": [
+          0.6,
+          0.3,
+          -0.2
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            1.0940000057220458,
+            100.26730000257493,
+            0.3019999980926513
+          ],
+          "motion": [
+            0.5940000057220459,
+            0.26730000257492065,
+            -0.19800000190734865
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            3.4111911195074835,
+            101.01599117784163,
+            -0.47039703983582787
+          ],
+          "motion": [
+            0.5705940574228727,
+            0.13973747273606224,
+            -0.19019801914095763
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            6.179705040862833,
+            101.2543909454156,
+            -1.3932350136209448
+          ],
+          "motion": [
+            0.542629297277161,
+            -0.012670603404561125,
+            -0.18087643242572043
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            11.316328965971085,
+            99.5489872203537,
+            -3.1054429886570287
+          ],
+          "motion": [
+            0.49074425710584285,
+            -0.29544431974563273,
+            -0.163581419035281
+          ],
+          "on_ground": false
+        }
+      ]
+    },
+    "ender_pearl_trajectory": {
+      "description": "Ender pearl trajectory in open air (gravity -0.03, drag 0.99) over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          100.0,
+          0.5
+        ],
+        "motion": [
+          0.6,
+          0.3,
+          0.2
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            1.0940000057220458,
+            100.26730000257493,
+            0.6980000019073487
+          ],
+          "motion": [
+            0.5940000057220459,
+            0.26730000257492065,
+            0.19800000190734865
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            3.4111911195074835,
+            101.01599117784163,
+            1.4703970398358277
+          ],
+          "motion": [
+            0.5705940574228727,
+            0.13973747273606224,
+            0.19019801914095763
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            6.179705040862833,
+            101.2543909454156,
+            2.393235013620945
+          ],
+          "motion": [
+            0.542629297277161,
+            -0.012670603404561125,
+            0.18087643242572043
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            11.316328965971085,
+            99.5489872203537,
+            4.105442988657029
+          ],
+          "motion": [
+            0.49074425710584285,
+            -0.29544431974563273,
+            0.163581419035281
+          ],
+          "on_ground": false
+        }
+      ]
+    },
+    "minecart_flat_rail": {
+      "description": "Minecart coasting on flat east-west rail over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          64.0625,
+          0.5
+        ],
+        "motion": [
+          0.3,
+          0.0,
+          0.0
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.8,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.288,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            1.8847047679999998,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.24461180927999993,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            3.0137552300637416,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.19944979079745023,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            4.684981745904441,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.13260073016382226,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        }
+      ]
+    },
+    "minecart_powered_rail": {
+      "description": "Minecart accelerating on powered rail over ticks 1, 5, 10, 20",
+      "initial": {
+        "pos": [
+          0.5,
+          64.0625,
+          0.5
+        ],
+        "motion": [
+          0.05,
+          0.0,
+          0.0
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.55,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.108,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            1.3072602879999997,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.31770958847999997,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            3.1899710814207998,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.5359926778123234,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            7.189971081420802,
+            64.0625,
+            0.5
+          ],
+          "motion": [
+            0.8590964708748583,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        }
+      ]
+    },
+    "minecart_slope_rail": {
+      "description": "Minecart rolling from rest down an ascending_west slope rail toward +X",
+      "initial": {
+        "pos": [
+          0.5,
+          66.0625,
+          0.5
+        ],
+        "motion": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "exists": true,
+          "pos": [
+            0.5078125,
+            66.5546875,
+            0.5
+          ],
+          "motion": [
+            0.007890625,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 5,
+          "exists": true,
+          "pos": [
+            0.6187617657031255,
+            66.44373823429687,
+            0.5
+          ],
+          "motion": [
+            0.04025011765703131,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 10,
+          "exists": true,
+          "pos": [
+            0.9428395832278553,
+            66.11966041677215,
+            0.5
+          ],
+          "motion": [
+            0.08255339583227832,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        },
+        {
+          "tick": 20,
+          "exists": true,
+          "pos": [
+            2.249370339644255,
+            64.81312966035574,
+            0.5
+          ],
+          "motion": [
+            0.17374370339644266,
+            0.0,
+            0.0
+          ],
+          "on_ground": false
+        }
+      ]
+    },
+    "combat_armor_and_magic": {
+      "description": "CombatRules armor/toughness absorption and magic bypass",
+      "cases": {
+        "diamond_full_10_physical": {
+          "initial_health": 20.0,
+          "damage": 10.0,
+          "damage_type": "minecraft:player_attack",
+          "health_after": 17.0
+        },
+        "iron_partial_8_physical": {
+          "initial_health": 20.0,
+          "damage": 8.0,
+          "damage_type": "minecraft:player_attack",
+          "health_after": 14.24
+        },
+        "diamond_full_6_magic": {
+          "initial_health": 20.0,
+          "damage": 6.0,
+          "damage_type": "minecraft:magic",
+          "health_after": 14.0
+        }
+      }
+    },
+    "combat_enchantments": {
+      "description": "Protection IV and Feather Falling IV enchantment damage reduction",
+      "cases": {
+        "diamond_chest_prot4_10_physical": {
+          "initial_health": 20.0,
+          "damage": 10.0,
+          "damage_type": "minecraft:player_attack",
+          "health_after": 12.943999
+        },
+        "diamond_boots_ff4_10_fall": {
+          "initial_health": 20.0,
+          "damage": 10.0,
+          "damage_type": "minecraft:fall",
+          "health_after": 14.8
+        },
+        "diamond_full_prot4_12_physical": {
+          "initial_health": 20.0,
+          "damage": 12.0,
+          "damage_type": "minecraft:player_attack",
+          "health_after": 18.6176
+        }
+      }
+    },
+    "combat_resistance_absorption_invuln": {
+      "description": "Resistance effect, Absorption hearts, and invulnerability hurt-time window",
+      "cases": {
+        "resistance_amp1_10_generic": {
+          "initial_health": 20.0,
+          "damage": 10.0,
+          "health_after": 14.0
+        },
+        "absorption_amp0_6_generic": {
+          "initial_health": 20.0,
+          "absorption_before": 4.0,
+          "damage": 6.0,
+          "health_after": 18.0,
+          "absorption_after": 0.0
+        },
+        "invulnerability_window": {
+          "initial_health": 20.0,
+          "after_hit1_6": {
+            "health": 14.0,
+            "hurt_time": 10
+          },
+          "hurt_time_after_2_ticks": 8,
+          "after_hit2_weaker_4": {
+            "health": 14.0
+          },
+          "after_hit3_stronger_9": {
+            "health": 11.0
+          },
+          "after_12_ticks_hit4_4": {
+            "health": 7.0
+          }
+        }
+      }
+    },
+    "combat_fall_damage": {
+      "description": "Gravity fall inside 1x1 shaft onto y=64 stone floor testing safe fall distance 3 and fall damage formula",
+      "cases": {
+        "drop_3_blocks": {
+          "start_y": 67.0,
+          "floor_y": 64.0,
+          "steps": 25,
+          "feather_falling_4": false,
+          "final_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "on_ground": true,
+          "health_after": 20.0
+        },
+        "drop_5_blocks": {
+          "start_y": 69.0,
+          "floor_y": 64.0,
+          "steps": 30,
+          "feather_falling_4": false,
+          "final_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "on_ground": true,
+          "health_after": 18.0
+        },
+        "drop_10_blocks": {
+          "start_y": 74.0,
+          "floor_y": 64.0,
+          "steps": 40,
+          "feather_falling_4": false,
+          "final_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "on_ground": true,
+          "health_after": 13.0
+        },
+        "drop_10_feather_falling4": {
+          "start_y": 74.0,
+          "floor_y": 64.0,
+          "steps": 40,
+          "feather_falling_4": true,
+          "final_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "on_ground": true,
+          "health_after": 16.36
+        }
+      }
+    },
+    "status_effects_ticking": {
+      "description": "Poison (stops at 1 HP), Wither (kills & removes), and Regeneration ticking",
+      "cases": {
+        "poison_amp1_stops_at_1hp": {
+          "initial_health": 5.0,
+          "duration_ticks": 200,
+          "amplifier": 1,
+          "samples": [
+            {
+              "tick": 1,
+              "exists": true,
+              "health": 5.0
+            },
+            {
+              "tick": 12,
+              "exists": true,
+              "health": 4.0
+            },
+            {
+              "tick": 24,
+              "exists": true,
+              "health": 3.0
+            },
+            {
+              "tick": 36,
+              "exists": true,
+              "health": 2.0
+            },
+            {
+              "tick": 48,
+              "exists": true,
+              "health": 1.0
+            },
+            {
+              "tick": 60,
+              "exists": true,
+              "health": 1.0
+            },
+            {
+              "tick": 80,
+              "exists": true,
+              "health": 1.0
+            },
+            {
+              "tick": 100,
+              "exists": true,
+              "health": 1.0
+            }
+          ]
+        },
+        "wither_amp1_kills": {
+          "initial_health": 4.0,
+          "duration_ticks": 200,
+          "amplifier": 1,
+          "samples": [
+            {
+              "tick": 1,
+              "exists": true,
+              "health": 3.0,
+              "death_time": 0
+            },
+            {
+              "tick": 20,
+              "exists": true,
+              "health": 3.0,
+              "death_time": 0
+            },
+            {
+              "tick": 40,
+              "exists": true,
+              "health": 2.0,
+              "death_time": 0
+            },
+            {
+              "tick": 60,
+              "exists": true,
+              "health": 1.0,
+              "death_time": 0
+            },
+            {
+              "tick": 80,
+              "exists": false,
+              "health": null,
+              "death_time": null
+            },
+            {
+              "tick": 100,
+              "exists": false,
+              "health": null,
+              "death_time": null
+            },
+            {
+              "tick": 120,
+              "exists": false,
+              "health": null,
+              "death_time": null
+            }
+          ]
+        },
+        "regeneration_amp1": {
+          "initial_health": 10.0,
+          "duration_ticks": 200,
+          "amplifier": 1,
+          "samples": [
+            {
+              "tick": 1,
+              "health": 11.0
+            },
+            {
+              "tick": 25,
+              "health": 11.0
+            },
+            {
+              "tick": 50,
+              "health": 12.0
+            },
+            {
+              "tick": 75,
+              "health": 13.0
+            },
+            {
+              "tick": 80,
+              "health": 14.0
+            }
+          ]
+        }
+      }
+    },
+    "instant_effects_normal_vs_undead": {
+      "description": "Instant Health and Instant Damage on normal vs undead mobs",
+      "cases": {
+        "normal_villager": {
+          "entity_type": "minecraft:villager",
+          "initial_health": 10.0,
+          "after_instant_health_amp0": 14.0,
+          "after_instant_damage_amp0": 8.0
+        },
+        "undead_husk": {
+          "entity_type": "minecraft:husk",
+          "initial_health": 10.0,
+          "after_instant_health_amp0": 4.0,
+          "after_instant_damage_amp0": 8.0
+        },
+        "undead_zombie": {
+          "entity_type": "minecraft:zombie",
+          "initial_health": 10.0,
+          "after_instant_health_amp0": 4.0,
+          "after_instant_damage_amp0": 8.0
+        }
+      }
+    },
+    "riding_mount_dismount": {
+      "description": "Villager mounting moving minecart on flat rail and dismounting via /ride",
+      "initial": {
+        "vehicle_pos": [
+          0.5,
+          64.0625,
+          0.5
+        ],
+        "vehicle_motion": [
+          0.2,
+          0.0,
+          0.0
+        ],
+        "rider_start_pos": [
+          0.5,
+          64.0,
+          2.5
+        ]
+      },
+      "mounted_samples": [
+        {
+          "tick": 0,
+          "vehicle_pos": [
+            0.5,
+            64.0625,
+            0.5
+          ],
+          "vehicle_motion": [
+            0.2,
+            0.0,
+            0.0
+          ],
+          "rider_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "has_passengers": true
+        },
+        {
+          "tick": 1,
+          "vehicle_pos": [
+            0.65,
+            64.0625,
+            0.5
+          ],
+          "vehicle_motion": [
+            0.19940000000000002,
+            0.0,
+            0.0
+          ],
+          "rider_pos": [
+            0.65,
+            64.0625,
+            0.5
+          ],
+          "has_passengers": true
+        },
+        {
+          "tick": 5,
+          "vehicle_pos": [
+            1.24551347976215,
+            64.0625,
+            0.5
+          ],
+          "vehicle_motion": [
+            0.19701794608095144,
+            0.0,
+            0.0
+          ],
+          "rider_pos": [
+            1.24551347976215,
+            64.0625,
+            0.5
+          ],
+          "has_passengers": true
+        },
+        {
+          "tick": 10,
+          "vehicle_pos": [
+            1.9799111525541588,
+            64.0625,
+            0.5
+          ],
+          "vehicle_motion": [
+            0.19408035538978344,
+            0.0,
+            0.0
+          ],
+          "rider_pos": [
+            1.9799111525541588,
+            64.0625,
+            0.5
+          ],
+          "has_passengers": true
+        }
+      ],
+      "after_dismount_tick_1": {
+        "vehicle_pos": [
+          2.1739915079439425,
+          64.0625,
+          0.5
+        ],
+        "rider_pos": [
+          1.5,
+          64.0,
+          1.5
+        ],
+        "has_passengers": false
+      }
+    },
+    "item_entity_merge": {
+      "description": "Nearby matching item entities (0.4 blocks apart) merge into 8; distant (2.5 blocks apart) do not merge",
+      "initial": {
+        "close_a": {
+          "pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "item": "minecraft:diamond",
+          "count": 3
+        },
+        "close_b": {
+          "pos": [
+            0.9,
+            64.0,
+            0.5
+          ],
+          "item": "minecraft:diamond",
+          "count": 5
+        },
+        "far_a": {
+          "pos": [
+            5.5,
+            64.0,
+            0.5
+          ],
+          "item": "minecraft:emerald",
+          "count": 2
+        },
+        "far_b": {
+          "pos": [
+            8.0,
+            64.0,
+            0.5
+          ],
+          "item": "minecraft:emerald",
+          "count": 4
+        }
+      },
+      "samples": [
+        {
+          "tick": 1,
+          "close_entity_count": 2,
+          "close_first_stack_count": 3,
+          "close_first_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "far_entity_count": 2
+        },
+        {
+          "tick": 5,
+          "close_entity_count": 2,
+          "close_first_stack_count": 3,
+          "close_first_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "far_entity_count": 2
+        },
+        {
+          "tick": 20,
+          "close_entity_count": 2,
+          "close_first_stack_count": 3,
+          "close_first_pos": [
+            0.5,
+            64.0,
+            0.5
+          ],
+          "far_entity_count": 2
+        },
+        {
+          "tick": 40,
+          "close_entity_count": 1,
+          "close_first_stack_count": 8,
+          "close_first_pos": [
+            0.9,
+            64.0,
+            0.5
+          ],
+          "far_entity_count": 2
+        },
+        {
+          "tick": 45,
+          "close_entity_count": 1,
+          "close_first_stack_count": 8,
+          "close_first_pos": [
+            0.9,
+            64.0,
+            0.5
+          ],
+          "far_entity_count": 2
+        }
+      ]
+    }
+  }
+}
