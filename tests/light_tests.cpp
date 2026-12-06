@@ -3368,23 +3368,39 @@ void mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety() {
   {
     LightWorkerOptions opts;
     opts.batchWindowMs = 0;
+    std::promise<bool> done;
+    std::promise<void> releaseCallback;
+    auto fut = done.get_future();
+    auto release = releaseCallback.get_future();
     auto svc = std::make_unique<LightService>(0, 1, opts);
     auto c = makeFixtureChunk(0, 0, 0, 1);
-    std::promise<bool> done;
-    auto fut = done.get_future();
+    auto next = inputFor(c);
     require(svc->enqueueChunkLight(
                 inputFor(c),
-                [&](LightService::LightCompletionResult res) {
-                  svc->close();
-                  done.set_value(res.ok);
+                [&, service = svc.get()](LightService::LightCompletionResult res) {
+                  const auto gen = service->submitChunk(std::move(next));
+                  const bool flushed = service->flushAndWait(std::chrono::seconds(1));
+                  const bool waited = service->waitForChunk(0, 0, gen, std::chrono::seconds(1));
+                  service->close();
+                  done.set_value(res.ok && gen != 0 && !flushed && !waited);
+                  release.wait();
                 }) != 0,
             "enqueue callback that calls close()");
-    require(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
-                fut.get(),
-            "close() from worker completion callback completed without std::terminate");
-    // Give detached worker loop a moment to exit before destroying svc.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    svc.reset();
+    const bool callbackClosed =
+        fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    std::promise<void> destroyed;
+    auto destruction = destroyed.get_future();
+    std::jthread owner([svc = std::move(svc), &destroyed]() mutable {
+      svc.reset();
+      destroyed.set_value();
+    });
+    const bool joinedCallback =
+        destruction.wait_for(std::chrono::milliseconds(100)) ==
+        std::future_status::timeout;
+    releaseCallback.set_value();
+    owner.join();
+    require(callbackClosed && fut.get() && joinedCallback,
+            "worker waits return false and owner destruction joins the callback");
   }
 
   // 6) Concurrent SPSC reportBlockCell + MPSC submitChunk linearization stress (P1-3).
@@ -3396,14 +3412,17 @@ void mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety() {
     require(svc.submitChunk(inputFor(c0)) != 0, "initial (0,0) loaded");
     require(svc.waitIdleForTesting(), "initial (0,0) settled");
 
-    std::atomic<bool> stopMpsc{false};
-    std::thread mpscProducer([&]() {
-      int n = 1;
-      while (!stopMpsc.load(std::memory_order_acquire) && n <= 40) {
-        auto other = makeFixtureChunk(n, 0, 0, 2);
-        (void)svc.submitChunk(inputFor(other));
-        ++n;
-      }
+    svc.pauseForTesting();
+    auto reload = inputFor(c0);
+    reload.persistedLight.emplace().isLightOn = true;
+    std::promise<void> editsQueued;
+    auto edited = editsQueued.get_future();
+    std::uint64_t reloadGen = 0;
+    std::jthread mpscProducer([&]() {
+      for (int i = 0; i < 40; ++i)
+        (void)svc.submitChunk(reload);
+      edited.wait();
+      reloadGen = svc.submitChunk(reload);
     });
     const BlockState lamp =
         Blocks::REDSTONE_LAMP.defaultState().with("lit", "true");
@@ -3411,14 +3430,15 @@ void mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety() {
     for (int i = 0; i < 60; ++i) {
       const BlockState state = (i % 2 == 0) ? lamp : air;
       setCell(*c0, 0, {4, 4, 4}, state);
-      require(svc.reportBlockCell({4, 4, 4, state.id()}) != 0,
-              "concurrent reportBlockCell accepted");
+      (void)svc.reportBlockCell({4, 4, 4, state.id()});
     }
     setCell(*c0, 0, {4, 4, 4}, lamp);
-    require(svc.reportBlockCell({4, 4, 4, lamp.id()}) != 0,
-            "final lamp edit accepted");
-    stopMpsc.store(true, std::memory_order_release);
+    const auto editGen = svc.reportBlockCell({4, 4, 4, lamp.id()});
+    editsQueued.set_value();
     mpscProducer.join();
+    require(editGen != 0 && reloadGen > editGen,
+            "same-coordinate persisted reload queued after final lamp edit");
+    svc.resumeForTesting();
     require(svc.flushAndWait(std::chrono::seconds(5)),
             "concurrent SPSC+MPSC flushed");
     svc.drainPublished();

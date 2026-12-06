@@ -120,6 +120,8 @@ private:
     std::uint64_t submittedGeneration = 0;
     // 由原先独立的 `inactive` 集合合并而来：原先每次方块变更上报都要额外做一次哈希查找来探测是否已卸载。
     bool inactive = false;
+    std::uint64_t persistedBlockRevision = 0;
+    std::uint64_t persistedSkyRevision = 0;
   };
 
   struct CompletionWaiter {
@@ -132,8 +134,7 @@ private:
   bool unloadChunkInternal(int chunkX, int chunkZ,
                            std::optional<std::uint64_t> expectedEpoch,
                            std::uint64_t expectedMaxGeneration = 0);
-  bool hasPendingForChunkLocked(std::uint64_t key,
-                                bool includeCardinalNeighbors) const;
+  bool hasPendingForChunkLocked(std::uint64_t key) const;
   void enqueueControlLocked(light_internal::PendingChunk state,
                             bool immediate = false);
   std::uint64_t nextRequestGeneration();
@@ -347,6 +348,7 @@ private:
   std::uint64_t nextSkyLayerRevision = 0;
   std::function<void(std::shared_ptr<const LightChunkSnapshot>)> publishCallback;
   std::thread worker;
+  std::thread::id workerId;
   bool accepting = true;
   std::atomic<bool> closing{false};
   bool busy = false;

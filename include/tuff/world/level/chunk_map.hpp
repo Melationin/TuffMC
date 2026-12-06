@@ -146,6 +146,7 @@ public:
     std::uint32_t armSeq = 0;
     std::uint32_t satisfiedDeps = 0;
     std::uint64_t firstArmedNs = 0;
+    std::uint64_t activeResidencyEpoch = 0;
     std::uint64_t pendingLightServiceId = 0;
     std::uint64_t pendingLightEpoch = 0;
     std::uint64_t pendingLightGen = 0;

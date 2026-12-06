@@ -254,7 +254,7 @@ FlyRunResult runFlySpeedTrial(const WorldgenRegistries &registries,
           sky->generation < wc->requiredLightGeneration)
         return false;
     }
-    return true;
+    return world->lightService()->workerError().empty();
   };
 
   {

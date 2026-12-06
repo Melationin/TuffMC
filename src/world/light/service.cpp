@@ -135,6 +135,8 @@ LightService::Impl::enqueueChunkLight(LightChunkInput input,
       assignedEpoch = active.epoch;
       ++active.requestRevision;
       active.inactive = false;
+      active.persistedBlockRevision = 0;
+      active.persistedSkyRevision = 0;
       PendingChunk state;
       state.key = key;
       state.lifecycleEpoch = active.epoch;
@@ -820,6 +822,8 @@ std::string LightService::Impl::workerError() const {
 
 bool LightService::Impl::flushAndWait(std::chrono::milliseconds timeout) {
   std::unique_lock lock(mutex);
+  if (workerId == std::this_thread::get_id())
+    return false;
   const bool wasFlushRequested = flushRequested;
   flushRequested = true;
   signalWorkerLocked(true);
@@ -841,10 +845,12 @@ bool LightService::Impl::flushAndWait(std::chrono::milliseconds timeout) {
 bool LightService::Impl::waitForChunk(int chunkX, int chunkZ,
                                       std::uint64_t generation,
                                       std::chrono::milliseconds timeout) {
+  std::unique_lock lock(mutex);
+  if (workerId == std::this_thread::get_id())
+    return false;
   if (generation == 0)
     return true;
   const std::uint64_t key = chunkKey(chunkX, chunkZ);
-  std::unique_lock lock(mutex);
   const bool wasFlushRequested = flushRequested;
   // 跳过 30ms 合批窗口，让本区块的工作尽快进入传播。
   flushRequested = true;
@@ -1014,19 +1020,13 @@ bool LightService::Impl::requestTaskQueueCompact(
   return true;
 }
 
-bool LightService::Impl::hasPendingForChunkLocked(
-    std::uint64_t key, bool includeCardinalNeighbors) const {
-  if (pending.contains(key) || needsUpdate.contains(key) ||
-      busyKeys.contains(key) || queuedControlCounts.contains(key) ||
-      !ringEmpty()) {
+bool LightService::Impl::hasPendingForChunkLocked(std::uint64_t key) const {
+  if (busyKeys.contains(key) || !ringEmpty())
     return true;
-  }
-  if (includeCardinalNeighbors) {
-    const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
-    const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
-    static constexpr std::pair<int, int> kCardinals[4] = {
-        {0, -1}, {0, 1}, {-1, 0}, {1, 0}};
-    for (const auto &[dx, dz] : kCardinals) {
+  const int chunkX = static_cast<int>(static_cast<std::int32_t>(key >> 32));
+  const int chunkZ = static_cast<int>(static_cast<std::uint32_t>(key));
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dz = -1; dz <= 1; ++dz) {
       const std::uint64_t nKey = chunkKey(chunkX + dx, chunkZ + dz);
       if (pending.contains(nKey) || needsUpdate.contains(nKey) ||
           queuedControlCounts.contains(nKey)) {
@@ -1050,7 +1050,7 @@ LightService::Impl::evictionSnapshotForEpoch(
       active->second.epoch != expectedEpoch) {
     return out;
   }
-  if (hasPendingForChunkLocked(key, /*includeCardinalNeighbors=*/true))
+  if (hasPendingForChunkLocked(key))
     return out;
   const auto procIt = processedGeneration.find(key);
   if (procIt == processedGeneration.end() ||
@@ -1119,6 +1119,8 @@ LightService::ChunkStatus LightService::Impl::chunkStatus(int chunkX,
   status.loaded = true;
   status.lifecycleEpoch = active->second.epoch;
   status.submittedGeneration = active->second.submittedGeneration;
+  status.persistedBlockRevision = active->second.persistedBlockRevision;
+  status.persistedSkyRevision = active->second.persistedSkyRevision;
 
   const auto bIt = latestBlock.find(key);
   if (bIt != latestBlock.end() && bIt->second &&
@@ -1165,13 +1167,12 @@ LightService::ChunkStatus LightService::Impl::chunkStatus(int chunkX,
   bool workerPending = false;
   status.needsUpdate = needsUpdate.contains(key);
   if (!missingGeneration) {
-    workerPending = undrainedPublication ||
-                    hasPendingForChunkLocked(key,
-                                             /*includeCardinalNeighbors=*/true);
+    workerPending = undrainedPublication || hasPendingForChunkLocked(key);
   }
   status.pending = missingGeneration || workerPending || status.needsUpdate;
   status.complete =
-      !status.pending && status.blockComplete && status.skyComplete;
+      !status.pending && status.blockComplete && status.skyComplete &&
+      error.empty();
   return status;
 }
 
@@ -1228,23 +1229,25 @@ bool LightService::Impl::processChunkBatchForTesting(int chunkX, int chunkZ) {
 }
 
 void LightService::Impl::close() {
-  acceptingCells.store(false, std::memory_order_release);
   std::thread selected;
   {
     std::lock_guard lock(mutex);
     if (!accepting && !worker.joinable())
       return;
-    accepting = false;
-    closing = true;
+    {
+      std::lock_guard seqLock(sequenceMutex);
+      acceptingCells.store(false, std::memory_order_release);
+      accepting = false;
+      closing = true;
+    }
     signalWorkerLocked(true);
+    idle.notify_all();
+    if (workerId == std::this_thread::get_id())
+      return;
     selected = std::move(worker);
   }
-  if (selected.joinable()) {
-    if (selected.get_id() == std::this_thread::get_id())
-      selected.detach();
-    else
-      selected.join();
-  }
+  if (selected.joinable())
+    selected.join();
   std::vector<CompletionWaiter> leftover;
   {
     std::lock_guard lock(mutex);
@@ -1350,7 +1353,12 @@ void LightService::Impl::applyOrderedControlLocked(PendingChunk control) {
                                    control.generation, false};
   }
   if (control.load || control.unload) {
-    pending[control.key] = std::move(control);
+    auto &state = pending[control.key];
+    if (control.load && control.load->persistedLight &&
+        state.lifecycleEpoch == control.lifecycleEpoch) {
+      control.ownedCells = std::move(state.ownedCells);
+    }
+    state = std::move(control);
     return;
   }
   auto inserted = pending.try_emplace(control.key, PendingChunk{});
@@ -1456,6 +1464,7 @@ void LightService::Impl::awaitWork(std::unique_lock<std::mutex> &lock) {
 void LightService::Impl::run() {
   const double workerCpuStart = currentThreadCpuMs();
   std::unique_lock lock(mutex);
+  workerId = std::this_thread::get_id();
   for (;;) {
     awaitWork(lock);
     if (closing && pending.empty() && orderedInputEmptyLocked())
@@ -1605,6 +1614,8 @@ void LightService::Impl::run() {
       const auto ver = versions.find(k);
       if (ver != versions.end() && !ver->second.inactive &&
           snap && ver->second.epoch == snap->lifecycleEpoch) {
+        if (persistedLightChunks.contains(k))
+          ver->second.persistedBlockRevision = snap->revision;
         settledBlock[k] = std::move(snap);
       }
     }
@@ -1613,6 +1624,8 @@ void LightService::Impl::run() {
       const auto ver = versions.find(k);
       if (ver != versions.end() && !ver->second.inactive &&
           snap && ver->second.epoch == snap->lifecycleEpoch) {
+        if (persistedLightChunks.contains(k))
+          ver->second.persistedSkyRevision = snap->revision;
         settledSky[k] = std::move(snap);
       }
     }
@@ -1719,6 +1732,9 @@ void LightService::Impl::run() {
         if (cwIt == completionWaiters.end())
           continue;
         auto &list = cwIt->second;
+        const auto latestVerIt = versions.find(command.key);
+        const bool latestActive =
+            latestVerIt != versions.end() && !latestVerIt->second.inactive;
         const auto verIt = workerVersions.find(command.key);
         const bool activeNow =
             verIt != workerVersions.end() && !verIt->second.inactive;
@@ -1734,14 +1750,15 @@ void LightService::Impl::run() {
         std::size_t keep = 0;
         for (std::size_t i = 0; i < list.size(); ++i) {
           CompletionWaiter &w = list[i];
-          if (!activeNow || w.epoch != verIt->second.epoch) {
+          if (!latestActive || w.epoch != latestVerIt->second.epoch) {
             if (w.callback) {
               readyCallbacks.emplace_back(
                   std::move(w.callback),
                   LightCompletionResult{false, false, w.epoch,
                                         w.targetGeneration, nullptr, nullptr});
             }
-          } else if (procGen >= w.targetGeneration) {
+          } else if (activeNow && w.epoch == verIt->second.epoch &&
+                     procGen >= w.targetGeneration) {
             if (w.callback) {
               const bool blkMatched =
                   blkSnap && blkSnap->lifecycleEpoch == w.epoch &&
@@ -1790,6 +1807,7 @@ void LightService::Impl::run() {
   }
   compactRequested.store(false, std::memory_order_relaxed);
   compactLease.release();
+  workerId = {};
 }
 
 PreparedBatch
@@ -1877,6 +1895,7 @@ LightService::Impl::prepareBatch(std::vector<PendingChunk> &batch) {
       const bool usePersisted =
           command.load->persistedLight &&
           command.load->persistedLight->isLightOn &&
+          command.ownedCells.empty() &&
           (!sameEpoch || !blockShell);
       if (usePersisted) {
         auto &skyShell = lastReadySky[key];

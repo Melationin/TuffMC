@@ -1707,7 +1707,9 @@ void testWaitingLightLiveNeighborAndCancelRollback() {
     BaseChunk &probeChunk = sched2.ensureStatus({5, 5}, ChunkStatusId::Full);
     assert(probeChunk.isProtoChunk());
     assert(!probeChunk.isLightCorrect());
-    assert(!probeChunk.hasLitLightIdentity());
+    assert(probeChunk.hasLitLightIdentity());
+    assert(sched2.evictIdleOutsideRadius({}, 0) >= 1);
+    assert(world2.lightService()->chunkEpoch(5, 5) == 0);
   }
 
   // Part E (P0-2/P1-1/P1-2): Cancel+rearm while paused in WaitingLight + disableLighting() safety.

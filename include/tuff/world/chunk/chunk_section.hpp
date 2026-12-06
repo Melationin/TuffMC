@@ -358,17 +358,21 @@ public:
     return litLightServiceId_;
   }
   std::uint64_t litLightEpoch() const noexcept { return litLightEpoch_; }
+  std::uint64_t litLightGen() const noexcept { return litLightGen_; }
   bool hasLitLightIdentity() const noexcept {
     return litLightServiceId_ != 0 && litLightEpoch_ != 0;
   }
   void setLitLightIdentity(std::uint64_t serviceId,
-                           std::uint64_t epoch) noexcept {
+                           std::uint64_t epoch,
+                           std::uint64_t generation = 0) noexcept {
     litLightServiceId_ = serviceId;
     litLightEpoch_ = epoch;
+    litLightGen_ = generation;
   }
   void clearLitLightIdentity() noexcept {
     litLightServiceId_ = 0;
     litLightEpoch_ = 0;
+    litLightGen_ = 0;
   }
 
   BlockState getBlock(int x, int y, int z) const noexcept {
@@ -450,6 +454,7 @@ protected:
   bool lightCorrect_ = false;
   std::uint64_t litLightServiceId_ = 0;
   std::uint64_t litLightEpoch_ = 0;
+  std::uint64_t litLightGen_ = 0;
   BiomeId defaultBiome_ = kDefaultBiomeId;
   OpaqueUniquePtr structureData_{nullptr, +[](void *) {}};
   std::shared_ptr<const void> blendingData_;

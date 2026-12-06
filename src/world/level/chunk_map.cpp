@@ -205,7 +205,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->inhabitedTime = proto->inhabitedTime();
   worldChunk->setLightCorrect(proto->isLightCorrect());
   worldChunk->setLitLightIdentity(proto->litLightServiceId(),
-                                  proto->litLightEpoch());
+                                  proto->litLightEpoch(), proto->litLightGen());
 
   const int count = worldChunk->sectionCount();
   const int protoSections = proto->sectionCount();

@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -176,7 +177,8 @@ private:
   bool armExplicitTarget(const std::shared_ptr<ChunkHolder> &holder,
                          std::uint8_t distBucket, std::uint8_t targetStatus,
                          bool residency, bool registerBatchTarget,
-                         std::vector<std::shared_ptr<ChunkHolder>> &workStack);
+                         std::vector<std::shared_ptr<ChunkHolder>> &workStack,
+                         std::uint64_t residencyEpoch = 0);
   void unregisterPinnedDeps(
       const ChunkHolder *waiter, std::uint32_t armSeq,
       std::vector<ChunkHolder::GenTaskState::PinnedDep> &pinned,
@@ -196,7 +198,8 @@ private:
   void onLightStageDone(const std::shared_ptr<ChunkHolder> &holder,
                         const ProtoChunk *expectedProto,
                         std::uint32_t lightGenId, std::uint64_t serviceId,
-                        std::uint64_t lifecycleEpoch, bool ok, bool complete,
+                         std::uint64_t lifecycleEpoch, std::uint64_t lightGen,
+                         bool ok, bool complete,
                         std::shared_ptr<const LightChunkSnapshot> blockSnap,
                         std::shared_ptr<const LightChunkSnapshot> skySnap);
   void runSingleStage(ChunkHolder &holder, ChunkStatusId nextStage,
@@ -231,8 +234,8 @@ private:
   void onHolderProgressedOrIdle(const std::shared_ptr<ChunkHolder> &holder,
                                 std::uint8_t reachedStage,
                                 std::uint64_t armedNs = 0);
-  void onHolderFailed(ChunkTicketPos pos, const std::string &detail,
-                      std::uint64_t onlyIfEpoch = 0);
+  void onHolderFailed(ChunkTicketPos pos, std::string_view detail,
+                      std::optional<std::uint64_t> onlyIfEpoch = std::nullopt);
   void finalizeResidencyHolder(const std::shared_ptr<ChunkHolder> &holder);
   void wakeSpatialWaiters(std::vector<ChunkHolder::SpatialWaiter> &woken);
   void refreshTagBundleFromWorld();

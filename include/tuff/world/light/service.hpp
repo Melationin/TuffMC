@@ -189,6 +189,8 @@ public:
     std::uint64_t publishedSkyGeneration = 0;
     // 第 0..3 位分别对应 -Z、+Z、-X、+X 方向邻居缺失或未加载。
     std::uint8_t unloadedNeighborMask = 0;
+    std::uint64_t persistedBlockRevision = 0;
+    std::uint64_t persistedSkyRevision = 0;
   };
   ChunkStatus chunkStatus(int chunkX, int chunkZ) const;
   // 立即打破合批等待窗口并阻塞等待工作线程处理完所有已提交任务（`timeout == 0` 表示无限等待）。

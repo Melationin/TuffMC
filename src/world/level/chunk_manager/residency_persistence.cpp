@@ -242,7 +242,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         liveLight->chunkEpoch(position.x, position.z) == proto.litLightEpoch();
     if (alreadyInLiveLight)
       chunk.setLitLightIdentity(proto.litLightServiceId(),
-                                proto.litLightEpoch());
+                                proto.litLightEpoch(), proto.litLightGen());
     else
       chunk.clearLitLightIdentity();
     if (loaded.isLightOn && !alreadyInLiveLight &&
@@ -949,7 +949,10 @@ void WorldChunkManager::processLightSaveCompletions() {
 
     const std::uint64_t blockRev = blockSnap->revision;
     const std::uint64_t skyRev = skySnap ? skySnap->revision : 0;
-    if (chunk.initialLightComplete && !chunk.initialLightBaselineRecorded) {
+    const bool firstBaseline =
+        chunk.initialLightComplete && !chunk.initialLightBaselineRecorded;
+    if (firstBaseline && blockRev == lstatus.persistedBlockRevision &&
+        skyRev == lstatus.persistedSkyRevision) {
       chunk.savedBlockLightRevision = blockRev;
       chunk.savedSkyLightRevision = skyRev;
       chunk.initialLightBaselineRecorded = true;
@@ -957,7 +960,7 @@ void WorldChunkManager::processLightSaveCompletions() {
       pendingLightSave_.erase(position);
       continue;
     }
-    if (chunk.needsLightSave ||
+    if (firstBaseline || chunk.needsLightSave ||
         blockRev != chunk.savedBlockLightRevision ||
         skyRev != chunk.savedSkyLightRevision) {
       chunk.initialLightComplete = true;

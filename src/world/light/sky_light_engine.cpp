@@ -592,17 +592,21 @@ std::vector<std::uint64_t> SkyLightPropagator::expandNeighborEligibility(
     const int dZ = static_cast<int>(static_cast<std::uint32_t>(dKey));
     if (useMask) {
       const std::uint64_t dMask = chunkBlockNonEmptyMask(dKey);
-      if (dMask == 0)
-        continue;
-      const std::uint64_t addedEligible =
-          ((dMask << 1) | dMask | (dMask >> 1)) & allLightMask;
       for (int dx = -1; dx <= 1; ++dx) {
         for (int dz = -1; dz <= 1; ++dz) {
-          if (dx == 0 && dz == 0)
-            continue;
           const std::uint64_t nKey = chunkKey(dX + dx, dZ + dz);
           if (removed.contains(nKey) || alreadyScoped.contains(nKey))
             continue;
+          std::uint64_t blockMask = dMask;
+          if (nKey == dKey) {
+            for (int sx = -1; sx <= 1; ++sx)
+              for (int sz = -1; sz <= 1; ++sz)
+                blockMask |= chunkBlockNonEmptyMask(chunkKey(dX + sx, dZ + sz));
+          }
+          if (blockMask == 0)
+            continue;
+          const std::uint64_t addedEligible =
+              ((blockMask << 1) | blockMask | (blockMask >> 1)) & allLightMask;
           const LightChunkSnapshot *nSnap = stateFor(nKey);
           if (!nSnap)
             continue;
@@ -647,8 +651,6 @@ std::vector<std::uint64_t> SkyLightPropagator::expandNeighborEligibility(
     // Fallback for > 62 block sections.
     for (int dx = -1; dx <= 1; ++dx) {
       for (int dz = -1; dz <= 1; ++dz) {
-        if (dx == 0 && dz == 0)
-          continue;
         const int nX = dX + dx;
         const int nZ = dZ + dz;
         const std::uint64_t nKey = chunkKey(nX, nZ);
@@ -657,11 +659,15 @@ std::vector<std::uint64_t> SkyLightPropagator::expandNeighborEligibility(
         const LightChunkSnapshot *nSnap = stateFor(nKey);
         if (!nSnap)
           continue;
+        const int sourceRadius = nKey == dKey ? 1 : 0;
         bool addedAny = false;
         for (int y = minLightY; y < minLightY + lightCount; ++y) {
-          if (!blockSectionNonEmpty(dX, y - 1, dZ) &&
-              !blockSectionNonEmpty(dX, y, dZ) &&
-              !blockSectionNonEmpty(dX, y + 1, dZ))
+          bool eligible = false;
+          for (int sx = -sourceRadius; sx <= sourceRadius && !eligible; ++sx)
+            for (int sz = -sourceRadius; sz <= sourceRadius && !eligible; ++sz)
+              for (int sy = -1; sy <= 1 && !eligible; ++sy)
+                eligible = blockSectionNonEmpty(dX + sx, y + sy, dZ + sz);
+          if (!eligible)
             continue;
           const auto *sec = nSnap->section(y);
           if (sec &&

@@ -1364,4 +1364,27 @@
   - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install --repeat 3`：中位 **`795.65 lit_cps`**（峰值 `835.63`），`light_flush_ms=1.4~1.6 ms`，严格校验 `light_correct=1024/1024`、`install_mismatch=0/6144`、`no_light_chunks=0`。
   - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：预生成 `15,125` 块耗时 `21.36 s`，`verified_light_on=257/257`，峰值 `HWM=1071.0 MB`，稳态 `je_alloc=529.4 MB`、`RSS=652.5 MB`，`close_ok=1 unsaved=0 world_chunks=0 holders=0`。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（172/172 CTest）+ 吞吐/漫游压测**；未运行真实 26.1 服务端差分测试与 TSAN。
+- **Commit**：`eccde19`
+
+---
+
+### 2026-12-06 — Codex 复审收敛修复（`codex_light_refactor_reaudit.md` 全部 2 P0 + 9 P1 + 2 P2 + waiter 跨批竞态）
+
+- **范围**：在独立最小沙箱内由 Codex（`gpt-6.2-sol`，`high`）完成针对 `eccde19` 复审报告全部 13 项残余/新引入问题的最小外科手术式修复（13 文件净增 +42 行），人工逐行复核并补充 2 处细节修复（`onHolderFailed` buffer-only 失败回收 + `LightService::Impl::run()` `completionWaiters` 跨 `unload->reload` 批次误杀未来 epoch waiter）。
+- **改动文件（13 个代码/测试文件 + `task/TASKS.md`）**：
+  - `include/tuff/world/light/service.hpp`、`src/world/light/service_impl.hpp`、`src/world/light/service.cpp`：
+    - `close()` 检测到工作线程自身调用时绝不 `detach()`（在 `sequenceMutex` 下置 `acceptingCells=false; accepting=false; closing=true` 并唤醒退出，留给所有者线程正常 `join()`），彻底消除析构 UAF；`flushAndWait()`/`waitForChunk()` 同线程调用直接返回 `false` 防止自阻塞。
+    - `hasPendingForChunkLocked()` 邻居检测扩至 3×3（覆盖对角桥接传播）；`chunkStatus()` 增加 `error.empty()` 及持久化基线修订字段（`persistedBlockRevision`/`persistedSkyRevision`）；`applyOrderedControlLocked()` / `prepareBatch()` 同 epoch 持久化重载保留未应用 `ownedCells` 并禁走持久化捷径。
+    - `run()` 校验 `completionWaiters` 改以实时 `versions` 判失效、以 `workerVersions` 判完成，修复前批 `unload(epoch=2)` 误杀已在 `controlQueue` 中等待的未来 `load(epoch=3)` waiter。
+  - `src/world/light/sky_light_engine.cpp`：`expandNeighborEligibility()` 增加 `nKey == dKey` 分支，同步扩展晚到持久化块自身因已加载 3×3 邻区非空方块而新获资格的天空光段。
+  - `include/tuff/world/chunk/chunk_section.hpp`、`include/tuff/world/level/chunk_map.hpp`、`src/world/level/chunk_map.cpp`、`src/world/level/chunk_manager/residency_persistence.cpp`：`BaseChunk` 增记 `litLightGen_` 供条件卸载传 `expectedMaxGeneration`；`processLightSaveCompletions()` 首次基线仅在修订匹配 `persisted*Revision` 时静默记基线，否则标脏补存。
+  - `include/tuff/world/levelgen/worldgen_scheduler.hpp`、`src/world/levelgen/worldgen_scheduler.cpp`：`takeProtoChunk()` 拒绝 `Running` 或 `generationUserCount() != 0`，`runSingleStage()` 持 `gen.mtx` 拷贝 `stagePinnedDeps` 副本再遍历；`GenTaskState` 记录 `activeResidencyEpoch` 供 `onHolderFailed` 精确过滤；`recordStageFailureLocked()` 先完成全部无分配状态清理再在 `try/catch` 中写 `lastError_`，`onLightStageDone()` 整体纳入 `try/catch`；`complete=false` 保留 `litLightIdentity` 防逐出漏卸载；`evictIdleOutsideRadius()` 在原服务已关闭或更换时保守置 `isLightCorrect=false`。
+  - `tests/light_tests.cpp`、`tests/worldgen_scheduler_tests.cpp`、`benchmarks/worldgen_throughput_benchmark.cpp`：补齐同坐标 SPSC+MPSC 重叠测试、同步 `owner.join()` 回调自关闭测试、`future_light_probe` 逐出零孤儿校验与飞行基准 `workerError().empty()` 检查。
+- **构建、测试与基准结果**：
+  - 全部 166 个 CTest 目标、`tuff_server` 及 3 个基准零错误编译链接；`worldgen_scheduler` 与 `chunk_generation` 各连跑 5 轮 5/5 通过。
+  - 完整 CTest：**172/172 全部通过（25.66 s）**。
+  - `tuff_block_light_benchmark 500`：`mean_pair_ms=0.0682`，`error=none`。
+  - `worldgen_throughput_benchmark assets/worldgen26_1 --size 32 --light --install --repeat 3`：中位 **`816.48 lit_cps`**（峰值 `817.13`），`light_flush_ms=1.3~1.9 ms`，`light_correct=1024/1024`，`install_mismatch=0/6144`，`no_light_chunks=0`。
+  - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：预生成 `15,125` 块耗时 **`19.61 s`**，`verified_light_on=257/257`，3 趟漫游 `25.1 s`，稳态 `je_alloc=529.9 MB`、`RSS=650.3 MB`、`HWM=1083.4 MB`，`close_ok=1 unsaved=0 world_chunks=0 holders=0`。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（172/172 CTest）+ 吞吐/漫游压测**；未运行真实 26.1 服务端差分测试与 TSAN。
 - **Commit**：见本次提交 hash。
