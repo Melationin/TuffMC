@@ -112,7 +112,10 @@ public:
   std::shared_ptr<const LightOpticalTable> opticalTable() const;
   bool skyLightEnabled() const noexcept;
   // 提交区块加载或重载输入；有效更新会按区块合并，不会因队列容量受限而拒收，仅在服务正在关闭或输入非法时返回 0。
+  // 首次加载（或卸载后重载）时由服务自动分配严格单调且永不复用的 `lifecycleEpoch`。
   std::uint64_t submitChunk(LightChunkInput input);
+  // 返回主线程侧当前已加载区块的 `lifecycleEpoch`（未加载时返回 0，无锁查询）。
+  std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
   // 热路径上的无锁方块单元变更投递入口，记录内仅含坐标与原始状态 ID，工作线程负责一切光学解析；环形缓冲区满时会自动扩容并合并到待处理工作中而不会静默丢弃。返回分配的单调请求序号（被拒绝时返回 0）。
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);

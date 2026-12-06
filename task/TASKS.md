@@ -1295,3 +1295,18 @@
 - **兼容性边界与明确没做**：
   - 本次验证属于 **26.1 源码对照 + C++ 定向回归测试（17/17）+ 预生成漫游压测**，未运行全量 172 项 CTest，亦未运行真实 26.1 服务端差分测试。
   - 当前阶段仅为删减清理，尚未在 `WorldGenScheduler` 的 `InitializeLight`/`Light` 阶段接入对齐 26.1 `ThreadedLevelLightEngine` 的异步 `future`/回调等待机制（因此 `SPAWN` 阶段当前仍使用垂直天空柱估算；完整生成期单邮箱光照等待留待下一步重构）。
+
+
+---
+
+### 2026-12-06 — 合并光照生命周期代次（移除 `BaseChunk::loadEpoch/lightEpoch` 与 `LightService::internalLifecycleId`）
+
+- **范围**：把原本叠加在 `BaseChunk`、`World`、`WorldChunkManager` 与 `LightService` 四处的多层光照代次收敛为由 `LightService` 独占分配的单一严格单调、永不复用的 `lifecycleEpoch`。
+- **改动文件（18 个文件，+93 / -190 行）**：
+  - `include/tuff/world/light/{snapshot,chunk_input,service}.hpp`、`src/world/light/{chunk_input,common,service_impl,service}.{hpp,cpp}`：删除 `LightChunkInput::lifecycleEpoch` 与全部内部 `internalLifecycleId` / `pendingInternalLifecycleId` / `nextInternalLifecycleId` 字段；`LightService::submitChunk()` 对每次新加载严格递增 `nextLifecycleEpoch`，并暴露无锁主线程查询 `LightService::chunkEpoch(x, z)`。
+  - `include/tuff/world/chunk/chunk_section.hpp`、`include/tuff/world/level/{chunk_map,world,world_chunk_manager}.hpp`、`src/world/level/{chunk_map,chunk_storage}.cpp`、`src/world/level/chunk_manager/{lifecycle,residency_persistence}.cpp`、`src/world/levelgen/worldgen_scheduler.cpp`：删除 `BaseChunk::loadEpoch`、`BaseChunk::lightEpoch`（每个 `ProtoChunk`/`WorldChunk` 省 16 字节）、`World::loadChunk` 的 `lightEpoch` 参数、`World::chunkLoadEpochForTest` 与 `WorldChunkManager::nextLightLifecycleEpoch_`；`WorldChunk::lightLifecycleEpoch` 改为在 `submitChunk()` 后直接同步 `lightService_->chunkEpoch()`。
+  - `tests/{light,chunk_generation}_tests.cpp`：适配服务独占单调 `lifecycleEpoch` 与控制器 `lifecycleStatus()->epoch` 断言。
+- **构建与测试**：
+  - 编译通过：`tuff_server`、`tuff_player_roam_benchmark` 及 10 个定向测试可执行文件。
+  - 定向 CTest：**10/10 通过（30.87 s）**——`light`、`light_protocol`、`world_chunk_manager`、`chunk_generation`、`worldgen_scheduler`、`worldgen_g0`、`worldgen_spawn_stage`、`audit_fixes_world`、`batch3_features`、`batch3_pipeline_gens`。
+- **兼容性边界**：属于 C++ 定向回归验证（10/10），未运行全量 172 项 CTest 及真实 26.1 服务端差分测试。

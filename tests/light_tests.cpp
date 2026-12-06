@@ -908,18 +908,15 @@ void ownedCellLifecycleRejectsReloadStaleWork() {
   options.cellQueueCapacity = 8;
   LightService service(-1, 1, options);
   auto first = emptyChunkFixture(2, 0, -1, 1);
-  first.lifecycleEpoch = 7;
   require(service.submitChunk(std::move(first)) != 0,
           "first owned lifecycle loads");
   service.resumeForTesting();
-  (void)settledChunk(service, 2, 0);
+  const auto firstEpoch = settledChunk(service, 2, 0)->lifecycleEpoch;
   service.pauseForTesting();
   reportOwnedCell(service, 2, 0, {1, -15, 1},
-                  Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"),
-                  false, 7);
+                  Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
   require(service.unloadChunk(2, 0), "owned lifecycle unloads");
   auto second = emptyChunkFixture(2, 0, -1, 1);
-  second.lifecycleEpoch = 8;
   require(service.submitChunk(std::move(second)) != 0,
           "same coordinates load a new owned lifecycle");
   service.resumeForTesting();
@@ -928,7 +925,7 @@ void ownedCellLifecycleRejectsReloadStaleWork() {
   auto reloaded = service.latestLayerChunk(LightLayer::Block, 2, 0);
   const auto reloadedOpt =
       service.opticalPropertiesForTesting(2 * 16 + 1, -15, 1);
-  require(reloaded && reloaded->lifecycleEpoch == 8 && reloadedOpt &&
+  require(reloaded && reloaded->lifecycleEpoch > firstEpoch && reloadedOpt &&
               reloadedOpt->emission == 0,
           "an old-lifetime cell cannot enter the reloaded chunk: epoch=" +
               std::to_string(reloaded ? reloaded->lifecycleEpoch : 0) +
@@ -944,16 +941,13 @@ void authoritativeRefreshOutranksQueuedCells() {
   options.cellQueueCapacity = 8;
   LightService service(-1, 1, options);
   auto initial = emptyChunkFixture(4, 0, -1, 1);
-  initial.lifecycleEpoch = 3;
   require(service.submitChunk(std::move(initial)) != 0,
           "refresh fixture loads its first generation");
   (void)settledChunk(service, 4, 0);
   service.pauseForTesting();
   reportOwnedCell(service, 4, 0, {1, -15, 1},
-                  Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"),
-                  false, 3);
+                  Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
   auto refreshed = emptyChunkFixture(4, 0, -1, 1);
-  refreshed.lifecycleEpoch = 3;
   require(service.submitChunk(std::move(refreshed)) != 0,
           "same-generation authoritative refresh is accepted");
   service.resumeForTesting();
@@ -1258,17 +1252,19 @@ void skyLightPropagation() {
               refresh.submitChunk(emptyChunkFixture(0, 0, 0, 1)) != 0,
           "same-epoch sky refresh loader accepts adjacent roof/open chunks");
   auto roofedWest = settledChunk(refresh, -1, 0);
+  auto initialEast = refresh.latestLayerChunk(LightLayer::Sky, 0, 0);
   require(skyLightAt(roofedWest, -1, 7, 8) == 14,
           "open east chunk lights the roofed west boundary before refresh");
-  const auto epoch = roofedWest->lifecycleEpoch;
+  const auto westEpoch = roofedWest->lifecycleEpoch;
+  const auto eastEpoch = initialEast->lifecycleEpoch;
   require(refresh.submitChunk(skyRoofChunk(0, 0)) != 0,
           "same-epoch authoritative east snapshot adds a roof");
   auto refreshedEast = settledChunk(refresh, 0, 0);
   refresh.drainPublished();
   auto refreshedWest = refresh.latestLayerChunk(LightLayer::Sky, -1, 0);
-  require(refreshedEast->lifecycleEpoch == epoch && refreshedWest &&
-              refreshedWest->lifecycleEpoch == epoch,
-          "authoritative sky refresh keeps the loading epoch");
+  require(refreshedEast->lifecycleEpoch == eastEpoch && refreshedWest &&
+              refreshedWest->lifecycleEpoch == westEpoch,
+          "authoritative sky refresh keeps each chunk's loading epoch");
   require(skyLightAt(refreshedWest, -1, 7, 8) == 0,
           "same-epoch roof refresh removes stale cross-boundary sky light");
   require(refresh.submitChunk(emptyChunkFixture(0, 0, 0, 1)) != 0,
@@ -2998,69 +2994,67 @@ void explicitReusedEpochRejectsStalePreviousLifecycleSnapshots() {
   options.batchWindowMs = 0;
   LightService service(0, 2, options);
 
-  // Lifecycle 1: chunk (6,0) with a bright lamp and explicit epoch 7.
+  // Lifecycle 1: chunk (6,0) with a bright lamp gets a service-assigned monotonic epoch.
   auto brightChunk = makeFixtureChunk(6, 0, 0, 2);
   setCell(*brightChunk, 0, {8, 8, 8},
           Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
-  LightChunkInput first = inputFor(brightChunk);
-  first.lifecycleEpoch = 7;
-  require(service.submitChunk(std::move(first)) != 0,
-          "submit bright lifecycle 1 with explicit epoch 7");
+  require(service.submitChunk(inputFor(brightChunk)) != 0,
+          "submit bright lifecycle 1");
+  const std::uint64_t epoch1 = service.chunkEpoch(6, 0);
+  require(epoch1 != 0, "lifecycle 1 assigned non-zero epoch");
   // Wait for worker to finish and push bright snapshot into resultQueue,
   // intentionally WITHOUT calling drainPublished().
   require(service.flushAndWait(std::chrono::seconds(2)),
           "bright lifecycle 1 publishes into resultQueue");
 
-  // Pause worker, unload (6,0), and immediately reload an EMPTY dark chunk
-  // reusing the EXACT SAME explicit epoch 7.
+  // Pause worker, unload (6,0), and immediately reload an EMPTY dark chunk:
+  // LightService assigns a strictly larger monotonic epoch automatically.
   service.pauseForTesting();
   require(service.unloadChunk(6, 0), "unload lifecycle 1");
   auto darkChunk = makeFixtureChunk(6, 0, 0, 2);
-  LightChunkInput second = inputFor(darkChunk);
-  second.lifecycleEpoch = 7;
-  require(service.submitChunk(std::move(second)) != 0,
-          "submit dark lifecycle 2 reusing explicit epoch 7");
+  require(service.submitChunk(inputFor(darkChunk)) != 0,
+          "submit dark lifecycle 2");
+  const std::uint64_t epoch2 = service.chunkEpoch(6, 0);
+  require(epoch2 > epoch1, "reloaded lifecycle gets strictly larger epoch");
 
-  // Drain now: the undrained bright snapshot from lifecycle 1 (also epoch 7!)
-  // must be rejected as stale via internalLifecycleId, never admitted!
+  // Drain now: the undrained bright snapshot from lifecycle 1 must be rejected as stale!
   const std::uint64_t staleBefore = service.stats().stalePublications;
   service.drainPublished();
   require(service.latestLayerChunk(LightLayer::Block, 6, 0) == nullptr,
-          "stale snapshot from previous lifecycle with reused epoch 7 must not be admitted");
+          "stale snapshot from previous lifecycle must not be admitted");
   require(service.stats().stalePublications > staleBefore,
-          "reused-epoch stale snapshot increments stalePublications");
+          "stale snapshot increments stalePublications");
 
-  // Now let lifecycle 2 run and publish, verifying it publishes dark light at epoch 7.
+  // Now let lifecycle 2 run and publish, verifying it publishes dark light at epoch2.
   service.resumeForTesting();
   require(service.flushAndWait(std::chrono::seconds(2)),
           "dark lifecycle 2 flushes cleanly");
   service.drainPublished();
   const auto snap2 = service.latestLayerChunk(LightLayer::Block, 6, 0);
-  require(snap2 && snap2->lifecycleEpoch == 7 &&
+  require(snap2 && snap2->lifecycleEpoch == epoch2 &&
               blockLightAt(snap2, 6 * 16 + 8, 8, 8) == 0,
-          "lifecycle 2 with reused epoch 7 publishes clean dark snapshot");
+          "lifecycle 2 publishes clean dark snapshot");
 
   // Also verify simultaneous undrained snapshots (old + new both in resultQueue
-  // before drainPublished) do not coalesce across internalLifecycleId.
+  // before drainPublished) do not coalesce across reload lifecycles.
   auto brightAgain = makeFixtureChunk(7, 0, 0, 2);
   setCell(*brightAgain, 0, {4, 4, 4},
           Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
-  LightChunkInput l1 = inputFor(brightAgain);
-  l1.lifecycleEpoch = 7;
-  require(service.submitChunk(std::move(l1)) != 0, "submit (7,0) bright epoch 7");
+  require(service.submitChunk(inputFor(brightAgain)) != 0, "submit (7,0) bright");
+  const std::uint64_t e7a = service.chunkEpoch(7, 0);
   require(service.flushAndWait(std::chrono::seconds(2)), "publish (7,0) bright");
   require(service.unloadChunk(7, 0), "unload (7,0) bright");
   auto darkAgain = makeFixtureChunk(7, 0, 0, 2);
-  LightChunkInput l2 = inputFor(darkAgain);
-  l2.lifecycleEpoch = 7;
-  require(service.submitChunk(std::move(l2)) != 0, "submit (7,0) dark epoch 7");
+  require(service.submitChunk(inputFor(darkAgain)) != 0, "submit (7,0) dark");
+  const std::uint64_t e7b = service.chunkEpoch(7, 0);
+  require(e7b > e7a, "(7,0) reload gets strictly larger epoch");
   require(service.flushAndWait(std::chrono::seconds(2)), "publish (7,0) dark");
   service.drainPublished();
   const auto snap7 = service.latestLayerChunk(LightLayer::Block, 7, 0);
-  require(snap7 && snap7->lifecycleEpoch == 7 &&
+  require(snap7 && snap7->lifecycleEpoch == e7b &&
               blockLightAt(snap7, 7 * 16 + 4, 4, 4) == 0 &&
               snap7->deltaBaseRevision == 0,
-          "reused epoch 7 starts a fresh protocol baseline without stale delta coalescing");
+          "reloaded chunk starts a fresh protocol baseline without stale delta coalescing");
 }
 
 void sameBatchPersistedNeighborReseedsWhenPersistedChunkLeavesPersistedSet() {

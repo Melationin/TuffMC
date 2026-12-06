@@ -12,7 +12,6 @@ LightChunkInput buildLightChunkInput(
   LightChunkInput input;
   input.chunkX = chunk.pos().x;
   input.chunkZ = chunk.pos().z;
-  input.lifecycleEpoch = chunk.lightEpoch;
   input.minBlockSectionY = chunk.minSectionY();
   input.blockSectionCount = chunk.sectionCount();
   if (input.blockSectionCount < 0 || input.blockSectionCount > kSectionCapacity)

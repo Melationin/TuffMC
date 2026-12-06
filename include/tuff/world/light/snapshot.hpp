@@ -374,8 +374,6 @@ struct PersistedChunkLight {
 struct LightChunkInput {
   int chunkX = 0;
   int chunkZ = 0;
-  // 可选的 `World` 侧生命周期令牌。独立使用 `LightService` 时保持为 0；由 `World` 传入时会在每次卸载/重载后递增，确保旧生命周期内滞留队列的方块变更不会被误应用到新加载的同名区块上。
-  std::uint64_t lifecycleEpoch = 0;
   int minBlockSectionY = 0;
   int blockSectionCount = 0;
   // 非空时工作线程直接读这个区块的区段，句柄同时保活；

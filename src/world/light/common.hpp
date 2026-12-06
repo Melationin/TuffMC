@@ -40,11 +40,8 @@ struct DirectChunkMeta {
   int chunkX = 0;
   int chunkZ = 0;
   std::uint64_t lifecycleEpoch = 0;
-  // 非空时直接读这个区块对象（生成期的 `ProtoChunk`，安装后换成 `World` 直读）。
-  // 句柄同时负责保活：登记期间对象不会被销毁，安装或卸载时由控制命令替换。
+  // 非空时直接读这个区块对象（独立单测/基准句柄）；为空时经 World 直读回调取几何。
   std::shared_ptr<const BaseChunk> chunk;
-  // 服务内部单调不可复用的生命周期令牌（独立于外部可复用的 lifecycleEpoch）。
-  std::uint64_t internalLifecycleId = 0;
 };
 
 // 线程 CPU 亲和性设置结果，记录实际生效的掩码与平台错误码。
@@ -284,7 +281,6 @@ struct PendingChunk {
   std::uint64_t generation = 0;
   std::uint64_t inputSequence = 0;
   std::uint64_t lifecycleEpoch = 0;
-  std::uint64_t internalLifecycleId = 0;
   std::uint64_t revision = 0;
   std::unique_ptr<LightChunkInput> load;
   bool unload = false;
@@ -306,7 +302,6 @@ inline void mutableLayerSnapshot(std::shared_ptr<LightChunkSnapshot> &slot) {
 struct WorkingChunk {
   std::uint64_t key = 0;
   std::uint64_t lifecycleEpoch = 0;
-  std::uint64_t internalLifecycleId = 0;
   int chunkX = 0;
   int chunkZ = 0;
   std::shared_ptr<LightChunkSnapshot> snapshot;
@@ -349,12 +344,10 @@ struct LayerOutcome {
 struct ProtocolBaseMeta {
   bool hasBase = false;
   std::uint64_t epoch = 0;
-  std::uint64_t internalLifecycleId = 0;
   std::uint64_t revision = 0;
   int minBlockSectionY = 0;
   int blockSectionCount = 0;
   std::uint64_t pendingEpoch = 0;
-  std::uint64_t pendingInternalLifecycleId = 0;
   std::vector<int> pendingDirty;
 };
 
@@ -363,7 +356,6 @@ struct LayerResult {
   LightLayer layer = LightLayer::Block;
   std::uint64_t key = 0;
   std::shared_ptr<LightChunkSnapshot> snapshot;
-  std::uint64_t internalLifecycleId = 0;
 };
 
 // 增亮 BFS 任务，记录目标坐标、源亮度、允许传播方向掩码及是否来自空段/自发光（直射天空光）。

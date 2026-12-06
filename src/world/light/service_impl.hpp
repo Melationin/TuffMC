@@ -38,6 +38,7 @@ public:
   bool skyLightEnabled() const noexcept { return options.hasSkyLight; }
 
   std::uint64_t submitChunk(LightChunkInput input);
+  std::uint64_t chunkEpoch(int chunkX, int chunkZ) const;
   std::uint64_t reportBlockCell(LightCellUpdate update);
   std::uint64_t reportBlockCells(std::span<const LightCellUpdate> updates);
   bool unloadChunk(int chunkX, int chunkZ);
@@ -82,12 +83,11 @@ private:
     bool emptyChanged = false;
   };
 
-  // `drainPublished()` 合并同批次多次发布结果时的去重键（按层、区块键、外部代次与内部生命周期令牌区分）。
+  // `drainPublished()` 合并同批次多次发布结果时的去重键（按层、区块键与单调生命周期代次区分）。
   struct DrainResultKey {
     LightLayer layer = LightLayer::Block;
     std::uint64_t key = 0;
     std::uint64_t epoch = 0;
-    std::uint64_t internalLifecycleId = 0;
     bool operator==(const DrainResultKey &) const = default;
   };
 
@@ -95,8 +95,6 @@ private:
     std::size_t operator()(const DrainResultKey &value) const noexcept {
       std::uint64_t h = value.key * 0x9e3779b97f4a7c15ULL;
       h ^= (value.epoch + 0x517cc1b727220a95ULL) + (h << 6) + (h >> 2);
-      h ^= (value.internalLifecycleId + 0x94d049bb133111ebULL) + (h << 6) +
-           (h >> 2);
       h ^= static_cast<std::uint64_t>(value.layer) * 0xbf58476d1ce4e5b9ULL;
       return static_cast<std::size_t>(h ^ (h >> 30));
     }
@@ -109,9 +107,6 @@ private:
     std::uint64_t submittedGeneration = 0;
     // 由原先独立的 `inactive` 集合合并而来：原先每次方块变更上报都要额外做一次哈希查找来探测是否已卸载。
     bool inactive = false;
-    // 严格单调不可复用的内部生命周期令牌：即使调用方卸载后重用显式 external epoch，
-    // 也能绝对隔离前后两次生命周期的快照与协议基线。
-    std::uint64_t internalLifecycleId = 0;
   };
 
   bool enqueueControl(light_internal::PendingChunk state,
@@ -124,7 +119,7 @@ private:
     return opticalTable->classForState(stateId);
   }
   void loadGeometry(std::uint64_t key, LightChunkInput &input,
-                    std::uint64_t internalLifecycleId);
+                    std::uint64_t lifecycleEpoch);
   std::optional<LightSectionView> readDirectSection(std::uint64_t key,
                                                     int sectionY) const;
   struct SectionMetaSummary {
@@ -198,7 +193,7 @@ private:
   void publishChunkLayerSnapshot(
       LightLayer layer, std::uint64_t key,
       std::shared_ptr<LightChunkSnapshot> &view, std::uint64_t generation,
-      std::uint64_t batchRevision, std::uint64_t internalLifecycleId,
+      std::uint64_t batchRevision,
       bool blockComplete, bool skyComplete, bool propagationComplete,
       bool protocolReady, std::uint32_t unsupportedCells,
       const std::vector<int> &dirtySections,
@@ -254,11 +249,8 @@ private:
       controlQueue;
   std::unique_ptr<light_internal::GrowableSpscRing<light_internal::LayerResult>>
       resultQueue;
-  // 仅主线程访问的全局单调生命周期代次：初始代次为 1，每次卸载推进代次，
-  // 确保卸载清理历史坐标后重入仍获得严格递增的 epoch，且同批初载区块保持一致起始代次。
-  std::uint64_t nextLifecycleEpoch = 1;
-  // 严格单调且永不复用的内部生命周期令牌（不接受外部覆盖）。
-  std::uint64_t nextInternalLifecycleId = 0;
+  // 仅主线程访问的全局严格单调、永不复用的生命周期代次（首次加载与每次卸载均递增）。
+  std::uint64_t nextLifecycleEpoch = 0;
   light_internal::FlatMap<std::uint64_t, ChunkVersion,
                           light_internal::UInt64Hash>
       versions;

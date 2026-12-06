@@ -174,17 +174,12 @@ public:
 
   // ~registerLight=false~ 只建立区块节点、不向光照引擎提交登记，用于“生成后再
   // 统一登记”的晋升路径（此时方块还没导入，提交进去的会是空几何）。
-  // `lightEpoch` 非 0 时沿用调用方提供的加载/光照生命周期（ProtoChunk 晋升路径），
-  // 否则按新的加载生命周期递增。
-  void loadChunk(int x, int z, bool registerLight = true,
-                 std::uint64_t lightEpoch = 0);
+  void loadChunk(int x, int z, bool registerLight = true);
   // 从 `ProtoChunk` 就地/零拷贝晋升安装为运行态 `WorldChunk`，同步后处理流体刻与 POI。
   bool installGeneratedProtoChunk(std::shared_ptr<worldgen::ProtoChunk> protoPtr);
   void unloadChunk(int x, int z);
   bool isChunkLoaded(int x, int z) const;
-  // 测试可见：区块当前的加载生命周期与光照生命周期代次。
-  // 受管安装必须让两者等于生成/读取请求的代次（Proto -> World 不换代）。
-  std::uint64_t chunkLoadEpochForTest(int x, int z) const;
+  // 测试可见：区块当前在 `LightService` 中登记的单调光照生命周期代次。
   std::uint64_t chunkLightEpochForTest(int x, int z) const;
   // 测试可见：光照请求序号。
   std::uint64_t chunkRequiredLightGenerationForTest(int x, int z) const;

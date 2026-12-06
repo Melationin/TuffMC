@@ -202,10 +202,6 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   worldChunk->initialize(pos_, minY, maxY - minY);
   worldChunk->setDefaultBiome(std::string(proto->defaultBiome()));
   worldChunk->loaded = true;
-  worldChunk->loadEpoch = proto->loadEpoch;
-  worldChunk->lightEpoch = proto->lightEpoch;
-  worldChunk->lightLifecycleEpoch =
-      proto->lightEpoch != 0 ? proto->lightEpoch : 1;
   worldChunk->inhabitedTime = proto->inhabitedTime();
   worldChunk->setLightCorrect(proto->isLightCorrect());
 

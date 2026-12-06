@@ -733,11 +733,6 @@ const World::Chunk *World::chunkAtCached(int x, int z) const {
   slot.valid = true;
   return (found && found->loaded && !found->isInvalidated()) ? found : nullptr;
 }
-std::uint64_t World::chunkLoadEpochForTest(int x, int z) const {
-  const Chunk *chunk = chunkAt(x, z);
-  return chunk ? chunk->loadEpoch : 0;
-}
-
 std::uint64_t World::chunkLightEpochForTest(int x, int z) const {
   const Chunk *chunk = chunkAt(x, z);
   return chunk ? chunk->lightLifecycleEpoch : 0;
@@ -774,7 +769,6 @@ bool World::installManagedChunk(
   chunk->loaded = false;
   chunk->randomTickIndex = Chunk::kInvalidRandomTickIndex;
   chunk->initialize({x, z}, minY_, maxY_ - minY_);
-  const std::uint64_t loadEpoch = chunk->lightEpoch;
   chunk->refreshPersistedLightIndex(minY_ >> 4, sectionCount());
   chunkMap_->installWorldChunk(x, z, chunk);
   try {
@@ -857,7 +851,7 @@ bool World::installManagedChunk(
       }
     }
     // 唯一光照入口：所有区块都在进入 World 时由 loadChunk 统一登记进 LightService。
-    loadChunk(x, z, /*registerLight=*/true, loadEpoch);
+    loadChunk(x, z, /*registerLight=*/true);
     if (poiStorage_) {
       poiStorage_->removeChunk(x, z);
       if (decodedPoi.has_value())
@@ -1017,9 +1011,11 @@ bool World::installGeneratedProtoChunk(
     flushPendingLightCells();
     if (auto input = makeLightChunkInput(pos.x, pos.z)) {
       const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
-      if (seq > 0)
+      if (seq > 0) {
+        chunk->lightLifecycleEpoch = lightService_->chunkEpoch(pos.x, pos.z);
         chunk->requiredLightGeneration =
             std::max(chunk->requiredLightGeneration, seq);
+      }
       chunk->persistedLight.reset();
     }
     if (observers_->lightChunkLifecycleObserver)
@@ -1200,8 +1196,7 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   return true;
 }
 
-void World::loadChunk(int x, int z, bool registerLight,
-                      std::uint64_t lightEpoch) {
+void World::loadChunk(int x, int z, bool registerLight) {
   const auto key = chunkKey(x, z);
   // 已经常驻：节点、高度图、刻容器、光照登记、生命周期代次全部就位，重复调用
   // 不该有任何副作用（尤其不该再向光照引擎提交一次）。
@@ -1224,16 +1219,6 @@ void World::loadChunk(int x, int z, bool registerLight,
   const bool wasLoaded = c.loaded;
   c.loaded = true;
   chunkMap_->registerWorldIndex(key, &c);
-  if (!wasLoaded && registerLight) {
-    if (lightEpoch != 0)
-      c.lightLifecycleEpoch = lightEpoch;
-    else
-      ++c.lightLifecycleEpoch;
-  }
-  if (lightEpoch != 0) {
-    c.loadEpoch = lightEpoch;
-    c.lightEpoch = lightEpoch;
-  }
   if (c.randomTickingSectionMask != 0)
     addRandomTickingChunk(c, key);
   if (!c.heightmaps.initialized())
@@ -1253,8 +1238,10 @@ void World::loadChunk(int x, int z, bool registerLight,
     if (registerLight) {
       if (auto input = makeLightChunkInput(x, z)) {
         const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
-        if (seq > 0)
+        if (seq > 0) {
+          c.lightLifecycleEpoch = lightService_->chunkEpoch(x, z);
           c.requiredLightGeneration = std::max(c.requiredLightGeneration, seq);
+        }
         c.persistedLight.reset();
       }
     }
@@ -1287,7 +1274,6 @@ std::unique_ptr<LightChunkInput> World::makeLightChunkInput(int x, int z) const 
   auto input = std::make_unique<LightChunkInput>();
   input->chunkX = x;
   input->chunkZ = z;
-  input->lifecycleEpoch = chunk->lightLifecycleEpoch;
   input->minBlockSectionY = minY_ >> 4;
   input->blockSectionCount = sectionCount();
   input->persistedLight = chunk->persistedLight;
@@ -1376,9 +1362,11 @@ void World::reloadChunkLight(int x, int z) {
     return;
   if (auto input = makeLightChunkInput(x, z)) {
     const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
-    if (seq > 0)
+    if (seq > 0) {
+      chunk->lightLifecycleEpoch = lightService_->chunkEpoch(x, z);
       chunk->requiredLightGeneration =
           std::max(chunk->requiredLightGeneration, seq);
+    }
     chunk->persistedLight.reset();
   }
 }
@@ -1442,9 +1430,11 @@ void World::refreshLightSnapshots() {
     if (auto input = makeLightChunkInput(chunkX, chunkZ)) {
       const std::uint64_t seq = lightService_->submitChunk(std::move(*input));
       if (Chunk *c = chunkAt(chunkX, chunkZ)) {
-        if (seq > 0)
+        if (seq > 0) {
+          c->lightLifecycleEpoch = lightService_->chunkEpoch(chunkX, chunkZ);
           c->requiredLightGeneration =
               std::max(c->requiredLightGeneration, seq);
+        }
         c->persistedLight.reset();
       }
     }

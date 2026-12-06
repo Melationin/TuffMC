@@ -595,12 +595,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     treePassengers.clear();
   }
 
-  // 加载生命周期由 ChunkLifecycleController 分配；Proto -> World 晋升时保持不变。
-  const std::uint64_t loadEpoch =
-      loaded.epoch != 0 ? loaded.epoch : ++nextLightLifecycleEpoch_;
-  chunk.loadEpoch = loadEpoch;
-  chunk.lightEpoch = loadEpoch;
-  chunk.lightLifecycleEpoch = loadEpoch;
   if (loaded.isLightOn && !chunk.persistedLight.has_value()) {
     PersistedChunkLight persisted;
     persisted.isLightOn = true;

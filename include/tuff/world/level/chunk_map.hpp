@@ -70,9 +70,8 @@ struct WorldChunk : public BaseChunk {
   bool hasPendingLightCell = false;
   std::uint64_t randomTickingSectionMask = 0;
   std::uint32_t randomTickIndex = kInvalidRandomTickIndex;
-  // 当前已加载生命周期的 `LightService` 代数令牌；同一地址重载区块会递增它，
-  // 从而安全丢弃队列中旧生命周期的单元更新。
-  std::uint64_t lightLifecycleEpoch = 1;
+  // 当前已加载生命周期由 `LightService` 分配的严格单调代次（未启用光照时为 0）。
+  std::uint64_t lightLifecycleEpoch = 0;
   // 主线程在该区块上执行光学方块写入后产生的最新 `LightService` 序列号。
   std::uint64_t requiredLightGeneration = 0;
   // 被写入且持有动态存储的区段脏位掩码，由周期性清理任务分批调用 BlockSection::compact()。

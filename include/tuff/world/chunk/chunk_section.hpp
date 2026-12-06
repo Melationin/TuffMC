@@ -437,9 +437,6 @@ protected:
 public:
   std::array<BlockSection, kSectionCapacity> sections;
   std::array<BiomePalettedContainer, kSectionCapacity> biomeSections;
-  // 由 ChunkLifecycleController 分配的加载生命周期；Proto -> World 晋升时保持不变。
-  std::uint64_t loadEpoch = 0;
-  std::uint64_t lightEpoch = 0;
   // 指向所属 ChunkHolder 的数据护栏锁（非空时区段扩容加写锁、并发直读加共享锁）。
   std::shared_mutex *resizeMutex = nullptr;
 };

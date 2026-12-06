@@ -12,7 +12,6 @@ namespace tuff {
 
 // 从统一区块基类构建 LightService 提交载荷：只登记元数据（绝不复制几何），
 // 工作线程通过 `chunkHandle` 或 `World` 直读回调按区段取实时数据。
-// 调用方负责设置 lifecycleEpoch。
 LightChunkInput buildLightChunkInput(
     const BaseChunk &chunk, std::optional<PersistedChunkLight> persistedLight = std::nullopt,
     std::shared_ptr<const BaseChunk> chunkHandle = {});

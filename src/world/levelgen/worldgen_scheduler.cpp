@@ -1415,7 +1415,6 @@ void WorldGenScheduler::finalizeResidencyHolder(const std::shared_ptr<ChunkHolde
   std::shared_ptr<void> holderPin(holder.get(), [h = holder](void *) { h->generationRefCount.fetch_sub(1, std::memory_order_acq_rel); });
   nbt::RootTag root;
   try {
-    proto->loadEpoch = proto->lightEpoch = epoch;
     if (config_.encodeResidencyRoot)
       root = encodeProtoChunkToNbt(*proto, gameTime);
   }

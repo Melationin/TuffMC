@@ -1600,10 +1600,6 @@ void WorldChunkManager::processCompletedGeneration() {
           "generation scheduler did not retain the generated chunk");
       continue;
     }
-    // 加载生命周期跨 Proto -> World 保持不变。
-    item.proto->loadEpoch = item.epoch;
-    item.proto->lightEpoch = item.epoch;
-
     LifecycleLoadedChunk loaded;
     loaded.position = item.pos;
     loaded.epoch = item.epoch;

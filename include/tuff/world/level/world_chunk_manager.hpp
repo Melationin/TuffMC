@@ -415,9 +415,6 @@ private:
   std::unique_ptr<ChunkLifecycleController> controller_;
   phmap::flat_hash_map<ChunkTicketPos, ManagedChunk, ChunkTicketPosHash>
       managed_;
-  // 由驻留代际共享的单调生命周期令牌。不按坐标保留历史标记；失败的安装仅在
-  // 本地消耗一个令牌，不会创建账本条目。
-  std::uint64_t nextLightLifecycleEpoch_ = 1;
   phmap::flat_hash_map<ChunkTicketPos, ChunkTickReadiness, ChunkTicketPosHash>
       readiness_;
   phmap::flat_hash_map<ChunkTicketPos, std::string, ChunkTicketPosHash> errors_;
