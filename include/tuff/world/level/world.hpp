@@ -695,6 +695,9 @@ public:
                          const Entity *selfRoot, double sx, double sz,
                          double &selfAccX, double &selfAccZ,
                          bool &anySelfPush);
+  // Matches EntitySelector.pushableBy (EntitySelector.java:27-52):
+  // checks spectator, isPushable(), and scoreboard team collision rules.
+  bool isEntityPushableBy(const Entity &pusher, const Entity &candidate) const;
   std::vector<ShapeBox> getEntityCollisions(const Entity *source,
                                             const Aabb &box) const;
   void collectEntityCollisions(const Entity *source, const Aabb &box,

@@ -1337,6 +1337,8 @@ constexpr IntRuleSpec kIntRuleSpecs[] = {
      std::numeric_limits<int>::max()},
     {"minecraft:respawn_radius", "spawnRadius", &WorldGameRules::respawnRadius,
      0, std::numeric_limits<int>::max()},
+    {"minecraft:max_minecart_speed", "minecartMaxSpeed",
+     &WorldGameRules::maxMinecartSpeed, 1, 1000},
 };
 
 } // namespace

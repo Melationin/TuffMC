@@ -121,6 +121,7 @@ public:
   }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
+  bool isClientAuthoritative() const override { return true; }
   bool isPushedByFluid() const override { return !flying; }
   bool isAffectedByFluids() const override { return !flying; }
   bool canBeSeenAsEnemy() const override {

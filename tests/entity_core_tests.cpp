@@ -2,6 +2,7 @@
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
@@ -13,6 +14,7 @@
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <cassert>
@@ -1979,7 +1981,7 @@ void testMinecartActivatorEjectionAutoBoardingFurnaceAndTnt() {
     assert(!villager->isPassenger());
   }
 
-  // 2. Empty moving rideable Minecart auto-boards villager, excludes IronGolem and water mobs.
+  // 2. Empty moving rideable Minecart auto-boards villager and cod, excludes IronGolem.
   {
     World world;
     buildStoneFloor(world, 0, 0);
@@ -2021,7 +2023,8 @@ void testMinecartActivatorEjectionAutoBoardingFurnaceAndTnt() {
     assert(villager->isPassenger());
     assert(villager->getVehicle().get() == cartV.get());
     assert(!golem->isPassenger());
-    assert(!cod->isPassenger());
+    assert(cod->isPassenger());
+    assert(cod->getVehicle().get() == cartC.get());
   }
 
   // 3. Furnace minecart collision priority (* 0.95) and pushForce projection.
@@ -3140,6 +3143,530 @@ void testBatch1Worker3TrackABAuditFixes() {
   }
 }
 
+void testBatch2Worker2VehicleAuditFixes() {
+  // 1. A-P1-7 & B-P2-5: Dismount pose application (minecart + boat) and
+  //    minecart above-vehicle ceiling fallback.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const BlockState topSlab =
+        defaultState("stone_slab").with("type", "top");
+
+    // 1a. Minecart side dismount into 1.5-block headroom applies Pose::Crouching.
+    world.setBlock({4, 64, 4}, defaultState("rail").with("shape", "east_west"),
+                   0);
+    for (int ox = -1; ox <= 1; ++ox) {
+      for (int oz = -1; oz <= 1; ++oz) {
+        if (ox == 0 && oz == 0)
+          continue;
+        world.setBlock({4 + ox, 65, 4 + oz}, topSlab, 0);
+        world.setBlock({4 + ox, 66, 4 + oz}, defaultState("stone"), 0);
+      }
+    }
+    auto cart = std::make_shared<Minecart>(world, Vec3{4.5, 64.0625, 4.5});
+    cart->yaw = 0.0f;
+    world.addEntity(cart);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0625, 4.5},
+                                                 "DismountCart");
+    world.addEntity(player);
+    assert(player->pose() == Pose::Standing);
+    const Vec3 sideLoc = cart->getDismountLocationForPassenger(world, *player);
+    assert(std::abs(sideLoc.y - 64.0) < 1e-6);
+    assert(player->pose() == Pose::Crouching);
+
+    // 1b. Minecart ceiling fallback when all side offsets are blocked:
+    //     cart maxY = 64.7625; ceiling at y = 66.0 leaves 1.2375 blocks ->
+    //     only Pose::Swimming (0.6) fits.
+    for (int ox = -1; ox <= 1; ++ox) {
+      for (int oz = -1; oz <= 1; ++oz) {
+        if (ox == 0 && oz == 0)
+          continue;
+        world.setBlock({4 + ox, 64, 4 + oz}, defaultState("stone"), 0);
+        world.setBlock({4 + ox, 65, 4 + oz}, defaultState("stone"), 0);
+        world.setBlock({4 + ox, 66, 4 + oz}, defaultState("stone"), 0);
+      }
+    }
+    world.setBlock({4, 66, 4}, defaultState("stone"), 0);
+    player->setPose(Pose::Standing);
+    const Vec3 ceilingLoc =
+        cart->getDismountLocationForPassenger(world, *player);
+    assert(std::abs(ceilingLoc.x - 4.5) < 1e-6 &&
+           std::abs(ceilingLoc.z - 4.5) < 1e-6 &&
+           std::abs(ceilingLoc.y - cart->boundingBox().maxY) < 1e-6);
+    assert(player->pose() == Pose::Swimming);
+
+    // Higher ceiling (top slab at y = 66 -> ceiling y = 66.5, clearance 1.7375)
+    // selects Pose::Crouching (1.5) over Standing (1.8).
+    world.setBlock({4, 66, 4}, topSlab, 0);
+    player->setPose(Pose::Standing);
+    (void)cart->getDismountLocationForPassenger(world, *player);
+    assert(player->pose() == Pose::Crouching);
+
+    // 1c. Boat shore dismount into 1.5-block headroom applies Pose::Crouching.
+    world.setBlock({10, 63, 10}, defaultState("water"), 0);
+    world.setBlock({10, 64, 11}, defaultState("air"), 0);
+    world.setBlock({10, 65, 11}, topSlab, 0);
+    world.setBlock({10, 64, 12}, defaultState("air"), 0);
+    world.setBlock({10, 65, 12}, topSlab, 0);
+    auto boat = std::make_shared<Boat>(world, Vec3{10.5, 63.8, 10.9});
+    world.addEntity(boat);
+    player->setPose(Pose::Standing);
+    player->yaw = 0.0f; // +Z onto shore
+    const Vec3 boatLoc = boat->getDismountLocationForPassenger(world, *player);
+    assert(boatLoc.z > 11.0);
+    assert(player->pose() == Pose::Crouching);
+  }
+
+  // 2. B-P1-22: NewMinecartBehavior maxMinecartSpeed gamerule & first-iteration
+  //    player rider input before powered-rail halt brake.
+  {
+    World world;
+    world.minecartImprovements = true;
+    world.rules.maxMinecartSpeed = 40; // 40 / 20 = 2.0 blocks/tick
+    buildStoneFloor(world, 0, 0);
+    buildStoneFloor(world, 1, 0);
+    const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+    for (int x = 2; x <= 20; ++x)
+      world.setBlock({x, 64, 4}, ewRail, 0);
+
+    auto fastCart = std::make_shared<Minecart>(world, Vec3{3.5, 64.1, 4.5});
+    fastCart->setDeltaMovement(1.5, 0.0, 0.0);
+    world.addEntity(fastCart);
+    world.tick();
+    assert(fastCart->deltaMovement.x > 1.0 && fastCart->deltaMovement.x <= 2.0);
+
+    // Lower maxMinecartSpeed to 4 (0.2 blocks/tick) -> clamps speed to <= 0.2.
+    world.rules.maxMinecartSpeed = 4;
+    world.tick();
+    assert(fastCart->deltaMovement.x <= 0.200001);
+
+    // Rider input on first iteration skips unpowered powered_rail halt brake.
+    const BlockState unpoweredRail =
+        defaultState("powered_rail")
+            .with("shape", "east_west")
+            .with("powered", "false");
+    for (int x = 2; x <= 10; ++x)
+      world.setBlock({x, 64, 8}, unpoweredRail, 0);
+    world.rules.maxMinecartSpeed = 8;
+
+    auto riddenCart = std::make_shared<Minecart>(world, Vec3{4.5, 64.1, 8.5});
+    world.addEntity(riddenCart);
+    auto rider = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.1, 8.5},
+                                                "CartDriver");
+    world.addEntity(rider);
+    assert(rider->startRiding(*riddenCart, true));
+    riddenCart->pendingRiderInput = {1.0, 0.0, 0.0};
+    world.tick();
+    assert(riddenCart->deltaMovement.x > 0.0005);
+
+    // Clearing rider input lets the unpowered powered_rail halt the cart to 0.
+    riddenCart->pendingRiderInput = {};
+    world.tick();
+    assert(riddenCart->deltaMovement.horizontalDistanceSqr() == 0.0);
+  }
+
+  // 3. B-P1-24: Minecart boards cod under NewMinecartBehavior too and honors
+  //    scoreboard TeamCollisionRule::Never in both old & new behaviors.
+  for (bool experimental : {false, true}) {
+    World world;
+    world.minecartImprovements = experimental;
+    buildStoneFloor(world, 0, 0);
+    const BlockState ewRail = defaultState("rail").with("shape", "east_west");
+    for (int x = 2; x <= 10; ++x) {
+      world.setBlock({x, 64, 4}, ewRail, 0);
+      world.setBlock({x, 64, 8}, ewRail, 0);
+    }
+
+    PlayerTeam *noCollide = world.scoreboard().addPlayerTeam("no_cart_board");
+    assert(noCollide != nullptr);
+    noCollide->collisionRule = TeamCollisionRule::Never;
+
+    auto cartCod = std::make_shared<Minecart>(world, Vec3{3.5, 64.1, 4.5});
+    cartCod->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cartCod);
+    auto cod = createMob(world, "minecraft:cod");
+    assert(cod != nullptr);
+    cod->setPos(3.7, 64.0, 4.5);
+    cod->setNoAi(true);
+    world.addEntity(cod);
+
+    auto cartTeam = std::make_shared<Minecart>(world, Vec3{3.5, 64.1, 8.5});
+    cartTeam->setDeltaMovement(0.2, 0.0, 0.0);
+    world.addEntity(cartTeam);
+    auto teamMob = createMob(world, "minecraft:villager");
+    assert(teamMob != nullptr);
+    teamMob->setPos(3.7, 64.0, 8.5);
+    teamMob->setNoAi(true);
+    world.addEntity(teamMob);
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*teamMob),
+                                              "no_cart_board"));
+
+    world.tick();
+    assert(cod->isPassenger() && cod->getVehicle().get() == cartCod.get());
+    assert(!teamMob->isPassenger());
+  }
+
+  // 4. B-P1-26: MinecartTNT retains ignition DamageSource & causingEntity
+  //    through the live fuse even after the causing entity is removed.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto tntCart = std::make_shared<MinecartTNT>(world, Vec3{4.5, 64.0, 4.5});
+    world.addEntity(tntCart);
+
+    auto igniter = createMob(world, "minecraft:skeleton");
+    assert(igniter != nullptr);
+    igniter->setPos(8.5, 64.0, 4.5);
+    igniter->setNoAi(true);
+    world.addEntity(igniter);
+    const Entity *igniterRaw = igniter.get();
+
+    const DamageSource fireSrc =
+        DamageSource::fromKind(DamageKind::Fire, igniter.get(), igniter.get());
+    assert(tntCart->hurtServer(world, fireSrc, 2.0f));
+    assert(tntCart->isPrimed());
+    assert(tntCart->ignitionSource() != nullptr);
+    assert(tntCart->ignitionSource()->causingEntity == igniterRaw);
+
+    // NBT save must NOT persist ignitionSource (matches MinecartTNT.java:192-210).
+    nbt::Tag saved = nbt::Tag::makeCompound();
+    tntCart->addAdditionalSaveData(saved);
+    assert(saved.get("ignitionSource") == nullptr &&
+           saved.get("IgnitionSource") == nullptr);
+
+    // Discard igniter and drop caller reference so only MinecartTNT keeps it alive.
+    igniter->discard();
+    igniter.reset();
+    world.tick(); // purges discarded igniter from World
+
+    auto victim =
+        std::make_shared<ServerPlayer>(world, Vec3{5.0, 64.0, 4.5}, "Victim");
+    victim->creative = false;
+    victim->setHealth(1.0f);
+    const Entity *observedKiller = nullptr;
+    victim->onDied = [&](const DamageSource &src) {
+      observedKiller = src.causingEntity;
+    };
+    world.addEntity(victim);
+
+    tntCart->fuse = 1;
+    world.tick(); // decrements 1 -> 0
+    world.tick(); // fuse == 0 -> explodes
+    assert(tntCart->isRemoved());
+    assert(observedKiller == igniterRaw);
+  }
+
+  // 5. B-P1-27: MinecartSpawner failed decode resets delay without fallback
+  //    entity, and SpawnData.equipment equips spawned mobs.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    world.difficulty = Difficulty::Normal;
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{6.5, 64.0, 4.5},
+                                                 "SpawnerWatcher");
+    world.addEntity(player);
+
+    // 5a. Corrupt entity payload resets delay and spawns nothing.
+    auto badSpawner =
+        std::make_shared<MinecartSpawnerEntity>(world, Vec3{4.5, 64.0, 4.5});
+    badSpawner->spawnDelay = 0;
+    badSpawner->minSpawnDelay = 120;
+    badSpawner->maxSpawnDelay = 120;
+    badSpawner->spawnCount = 1;
+    nbt::Tag badEntity = nbt::Tag::makeCompound();
+    badEntity.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    badEntity.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(4.5),
+                                                nbt::Tag::makeDouble(65.0),
+                                                nbt::Tag::makeDouble(4.5)}));
+    badEntity.put("UUID", nbt::Tag::makeIntArray({1, 2})); // corrupt IntArray[2]
+    nbt::Tag badRules = nbt::Tag::makeCompound();
+    badRules.put("block_light_limit",
+                 nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                        nbt::Tag::makeInt(15)}));
+    badRules.put("sky_light_limit",
+                 nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                        nbt::Tag::makeInt(15)}));
+    nbt::Tag badData = nbt::Tag::makeCompound();
+    badData.put("entity", std::move(badEntity));
+    badData.put("custom_spawn_rules", std::move(badRules));
+    badSpawner->spawnData = std::move(badData);
+    world.addEntity(badSpawner);
+
+    const std::size_t countBefore = world.entities.size();
+    world.tick();
+    assert(badSpawner->spawnDelay == 120);
+    assert(world.entities.size() == countBefore);
+    badSpawner->discard();
+    world.tick();
+
+    // 5b. SpawnData.equipment applies loot table items and slot_drop_chances.
+    auto equipLootReg = std::make_shared<LootTableRegistry>();
+    std::string lootErr;
+    const bool loadedLoot = equipLootReg->loadSingleJson(
+        "minecraft:test/spawner_cart_equip",
+        R"({
+          "pools": [
+            { "rolls": 1, "entries": [{ "type": "minecraft:item", "name": "minecraft:iron_sword" }] },
+            { "rolls": 1, "entries": [{ "type": "minecraft:item", "name": "minecraft:iron_helmet" }] }
+          ]
+        })",
+        lootErr);
+    assert(loadedLoot);
+    world.setLootTables(equipLootReg);
+
+    auto eqSpawner =
+        std::make_shared<MinecartSpawnerEntity>(world, Vec3{4.5, 64.0, 4.5});
+    eqSpawner->spawnDelay = 0;
+    eqSpawner->minSpawnDelay = 200;
+    eqSpawner->maxSpawnDelay = 200;
+    eqSpawner->spawnCount = 1;
+    nbt::Tag eqEntity = nbt::Tag::makeCompound();
+    eqEntity.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    eqEntity.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(4.5),
+                                               nbt::Tag::makeDouble(65.0),
+                                               nbt::Tag::makeDouble(4.5)}));
+    nbt::Tag eqRules = nbt::Tag::makeCompound();
+    eqRules.put("block_light_limit",
+                nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                       nbt::Tag::makeInt(15)}));
+    eqRules.put("sky_light_limit",
+                nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                       nbt::Tag::makeInt(15)}));
+    nbt::Tag chances = nbt::Tag::makeCompound();
+    chances.put("mainhand", nbt::Tag::makeFloat(0.5f));
+    chances.put("head", nbt::Tag::makeFloat(1.0f));
+    nbt::Tag eqTable = nbt::Tag::makeCompound();
+    eqTable.put("loot_table",
+                nbt::Tag::makeString("minecraft:test/spawner_cart_equip"));
+    eqTable.put("slot_drop_chances", std::move(chances));
+    nbt::Tag eqData = nbt::Tag::makeCompound();
+    eqData.put("entity", std::move(eqEntity));
+    eqData.put("custom_spawn_rules", std::move(eqRules));
+    eqData.put("equipment", std::move(eqTable));
+    eqSpawner->spawnData = std::move(eqData);
+    world.addEntity(eqSpawner);
+
+    world.tick();
+    Mob *spawnedZombie = nullptr;
+    for (const auto &ent : world.entities) {
+      if (ent && ent->typeName() == "minecraft:zombie") {
+        spawnedZombie = dynamic_cast<Mob *>(ent.get());
+        break;
+      }
+    }
+    assert(spawnedZombie != nullptr);
+    assert(spawnedZombie->getItemBySlot(EquipmentSlot::MainHand)
+               .is(Items::IRON_SWORD));
+    assert(spawnedZombie->getItemBySlot(EquipmentSlot::Head)
+               .is(Items::IRON_HELMET));
+    assert(std::abs(spawnedZombie->dropChance(EquipmentSlot::MainHand) - 0.5f) <
+           1e-5f);
+    assert(std::abs(spawnedZombie->dropChance(EquipmentSlot::Head) - 1.0f) <
+           1e-5f);
+  }
+
+  // 6. B-P1-30: AbstractBoat local authority & team-aware collision boarding.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto playerBoat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5});
+    world.addEntity(playerBoat);
+    auto driver = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5},
+                                                 "BoatCaptain");
+    world.addEntity(driver);
+    assert(driver->startRiding(*playerBoat, true));
+    assert(!playerBoat->isLocalInstanceAuthoritative());
+    playerBoat->setDeltaMovement(0.3, 0.0, 0.0);
+    playerBoat->inputUp = true;
+    playerBoat->setPaddleState(true, false);
+    const Vec3 beforePos = playerBoat->position;
+    world.tick();
+    assert(std::abs(playerBoat->position.x - beforePos.x) < 1e-9);
+    assert(playerBoat->deltaMovement.lengthSqr() == 0.0);
+    assert(playerBoat->paddleLeft && !playerBoat->paddleRight);
+
+    // Empty boat IS locally authoritative and moves server-side.
+    auto emptyBoat = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 4.5});
+    world.addEntity(emptyBoat);
+    assert(emptyBoat->isLocalInstanceAuthoritative());
+    emptyBoat->setDeltaMovement(0.25, 0.0, 0.0);
+    world.tick();
+    assert(emptyBoat->position.x > 10.55);
+
+    // TeamCollisionRule::Never prevents boat auto-boarding.
+    PlayerTeam *noBoatTeam = world.scoreboard().addPlayerTeam("no_boat_board");
+    assert(noBoatTeam != nullptr);
+    noBoatTeam->collisionRule = TeamCollisionRule::Never;
+    auto boardBoat = std::make_shared<Boat>(world, Vec3{10.5, 64.0, 10.5});
+    world.addEntity(boardBoat);
+    auto villager = createMob(world, "minecraft:villager");
+    assert(villager != nullptr);
+    villager->setPos(10.8, 64.0, 10.5);
+    villager->setNoAi(true);
+    world.addEntity(villager);
+    assert(world.scoreboard().addPlayerToTeam(entityScoreboardName(*villager),
+                                              "no_boat_board"));
+    world.tick();
+    assert(!villager->isPassenger());
+
+    assert(world.scoreboard().removePlayerFromTeam(
+        entityScoreboardName(*villager)));
+    world.tick();
+    assert(villager->isPassenger() &&
+           villager->getVehicle().get() == boardBoat.get());
+  }
+
+  // 7. N-P1-7: MinecartHopper sided extraction through Direction::Down
+  //    (furnace extracts slot 2 output & slot 1 buckets only, never slot 0 input;
+  //     preserves value-copy rollback when cart is full).
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    const Pos furnacePos{4, 65, 4};
+    world.setBlock(furnacePos, defaultState("furnace"), 3);
+    auto furnace = furnaceEntityAt(world, furnacePos);
+    assert(furnace != nullptr);
+    furnace->setItem(0, itemStack("minecraft:diamond", 4));
+    furnace->setItem(1, itemStack("minecraft:coal", 4));
+    furnace->setItem(2, itemStack("minecraft:iron_ingot", 1));
+
+    auto hopperCart =
+        std::make_shared<MinecartHopper>(world, Vec3{4.5, 64.0, 4.5});
+    world.addEntity(hopperCart);
+
+    // Tick 1: extracts output slot 2 (iron_ingot).
+    world.tick();
+    assert(hopperCart->getContainerItem(0).is(Items::IRON_INGOT));
+    assert(furnace->getItem(2).empty());
+    assert(furnace->getItem(0).count == 4);
+    assert(furnace->getItem(1).count == 4);
+
+    // Tick 2: slot 2 empty, slot 1 is coal (not bucket), slot 0 is raw input ->
+    // extracts NOTHING.
+    world.tick();
+    assert(furnace->getItem(0).count == 4);
+    assert(furnace->getItem(1).count == 4);
+    assert(hopperCart->getContainerItem(1).empty());
+
+    // Put empty bucket in fuel slot 1 -> Tick 3 extracts it.
+    furnace->setItem(1, itemStack("minecraft:bucket", 1));
+    world.tick();
+    assert(furnace->getItem(1).empty());
+    assert(hopperCart->getContainerItem(1).is(Items::BUCKET));
+
+    // Full hopper cart rolls back cleanly on remainder.
+    for (int s = 0; s < hopperCart->containerSize(); ++s) {
+      hopperCart->setContainerItem(s, itemStack("minecraft:stone", 64));
+    }
+    furnace->setItem(2, itemStack("minecraft:iron_ingot", 2));
+    world.tick();
+    assert(furnace->getItem(2).is(Items::IRON_INGOT) &&
+           furnace->getItem(2).count == 2);
+  }
+
+  // 8. N-P1-8: VehicleEntity::ignoreExplosion guards both Minecart & Boat when
+  //    indirectSource is a Mob and mobGriefing == false.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto creeper = createMob(world, "minecraft:creeper");
+    assert(creeper != nullptr);
+    creeper->setPos(4.5, 64.0, 4.5);
+    creeper->setNoAi(true);
+    world.addEntity(creeper);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{10.5, 64.0, 4.5},
+                                                 "Blaster");
+    world.addEntity(player);
+
+    auto cart = std::make_shared<Minecart>(world, Vec3{5.0, 64.0, 4.5});
+    auto boat = std::make_shared<Boat>(world, Vec3{4.0, 64.0, 4.5});
+    world.addEntity(cart);
+    world.addEntity(boat);
+
+    world.rules.mobGriefing = false;
+    assert(cart->ignoreExplosion(world, ExplosionInteraction::Mob,
+                                 creeper.get()));
+    assert(boat->ignoreExplosion(world, ExplosionInteraction::Mob,
+                                 creeper.get()));
+    assert(!cart->ignoreExplosion(world, ExplosionInteraction::Tnt,
+                                  player.get()));
+    assert(!boat->ignoreExplosion(world, ExplosionInteraction::Tnt, nullptr));
+
+    world.explode(creeper.get(), {4.5, 64.0, 4.5}, 3.0f, false, nullptr,
+                  ExplosionInteraction::Mob);
+    assert(!cart->isRemoved() && cart->damage == 0.0f);
+    assert(!boat->isRemoved() && boat->damage == 0.0f);
+
+    world.rules.mobGriefing = true;
+    assert(!cart->ignoreExplosion(world, ExplosionInteraction::Mob,
+                                  creeper.get()));
+    assert(!boat->ignoreExplosion(world, ExplosionInteraction::Mob,
+                                  creeper.get()));
+  }
+
+  // 9. N-P2-3: AbstractBoat rider positioning & +-105 deg yaw clamping +
+  //    2-passenger animal orientation + CAN_TURN_IN_BOATS exemption.
+  {
+    World world;
+    buildStoneFloor(world, 0, 0);
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5});
+    boat->yaw = 0.0f;
+    world.addEntity(boat);
+
+    auto rider = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5},
+                                                "ClampedRider");
+    world.addEntity(rider);
+    assert(rider->startRiding(*boat, true));
+    rider->yaw = 160.0f;
+    rider->oldYaw = 160.0f;
+    boat->onPassengerTurned(*rider);
+    assert(std::abs(rider->yaw - 105.0f) < 1e-4f);
+    assert(std::abs(rider->oldYaw - 105.0f) < 1e-4f);
+    assert(std::abs(rider->yBodyRot - 0.0f) < 1e-4f);
+    assert(std::abs(rider->getYHeadRot() - 105.0f) < 1e-4f);
+
+    rider->yaw = -150.0f;
+    rider->oldYaw = -150.0f;
+    boat->positionRider(*rider);
+    assert(std::abs(rider->yaw - (-105.0f)) < 1e-4f);
+    assert(std::abs(rider->getYHeadRot() - (-105.0f)) < 1e-4f);
+    rider->stopRiding();
+
+    // Two Animals in Boat get +90 (even id) or +270 (odd id) body/head offset.
+    auto pig = createMob(world, "minecraft:pig");
+    auto cow = createMob(world, "minecraft:cow");
+    assert(pig != nullptr && cow != nullptr);
+    pig->setNoAi(true);
+    cow->setNoAi(true);
+    world.addEntity(pig);
+    world.addEntity(cow);
+    assert(pig->startRiding(*boat, true));
+    assert(cow->startRiding(*boat, true));
+    pig->yaw = 0.0f;
+    cow->yaw = 0.0f;
+    boat->positionRider(*pig);
+    boat->positionRider(*cow);
+    const float expectedPigOffset = (pig->id % 2 == 0) ? 90.0f : 270.0f;
+    const float expectedCowOffset = (cow->id % 2 == 0) ? 90.0f : 270.0f;
+    assert(std::abs(pig->yBodyRot - expectedPigOffset) < 1e-4f);
+    assert(std::abs(pig->getYHeadRot() - expectedPigOffset) < 1e-4f);
+    assert(std::abs(cow->yBodyRot - expectedCowOffset) < 1e-4f);
+    assert(std::abs(cow->getYHeadRot() - expectedCowOffset) < 1e-4f);
+    boat->ejectPassengers();
+
+    // Entity in EntityTypeTag::CanTurnInBoats (breeze) is NOT clamped.
+    auto breeze = createMob(world, "minecraft:breeze");
+    assert(breeze != nullptr);
+    breeze->setNoAi(true);
+    world.addEntity(breeze);
+    assert(breeze->startRiding(*boat, true));
+    breeze->yaw = 170.0f;
+    boat->positionRider(*breeze);
+    assert(std::abs(breeze->yaw - 170.0f) < 1e-4f);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -3177,5 +3704,6 @@ int main() {
   testTrackACrammingTeamRulesAndSectionVisibility();
   testTrackAWindBurstExplosionExposureAndCodecPassengerSkip();
   testBatch1Worker3TrackABAuditFixes();
+  testBatch2Worker2VehicleAuditFixes();
   return 0;
 }

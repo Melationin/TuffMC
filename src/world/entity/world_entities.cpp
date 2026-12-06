@@ -470,6 +470,40 @@ bool World::visitEntitiesOfTypes(const Aabb &box,
       });
   return completed;
 }
+bool World::isEntityPushableBy(const Entity &pusher,
+                               const Entity &candidate) const {
+  if (candidate.isRemoved() || candidate.isSpectator() ||
+      !candidate.isPushable()) {
+    return false;
+  }
+  const bool hasTeams =
+      scoreboard_ != nullptr && !scoreboard_->listPlayerTeams().empty();
+  if (!hasTeams)
+    return true;
+  const PlayerTeam *ownTeam =
+      scoreboard_->getPlayersTeam(entityScoreboardName(pusher));
+  const TeamCollisionRule ownRule =
+      ownTeam != nullptr ? ownTeam->collisionRule : TeamCollisionRule::Always;
+  if (ownRule == TeamCollisionRule::Never)
+    return false;
+  const PlayerTeam *theirTeam =
+      scoreboard_->getPlayersTeam(entityScoreboardName(candidate));
+  const TeamCollisionRule theirRule =
+      theirTeam != nullptr ? theirTeam->collisionRule
+                           : TeamCollisionRule::Always;
+  if (theirRule == TeamCollisionRule::Never)
+    return false;
+  const bool sameTeam =
+      ownTeam != nullptr && theirTeam != nullptr && ownTeam == theirTeam;
+  if ((ownRule == TeamCollisionRule::PushOwnTeam ||
+       theirRule == TeamCollisionRule::PushOwnTeam) &&
+      sameTeam) {
+    return false;
+  }
+  return (ownRule != TeamCollisionRule::PushOtherTeams &&
+          theirRule != TeamCollisionRule::PushOtherTeams) ||
+         sameTeam;
+}
 int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                               bool selfCanReceivePush, bool selfPassenger,
                               const Entity *selfRoot, double sx, double sz,

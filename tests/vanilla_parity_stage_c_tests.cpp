@@ -600,24 +600,26 @@ void testTickFreezeScope() {
   player->creative = false;
   w.addEntity(player);
 
-  auto boat = std::make_shared<Boat>(w, Vec3{4.5, 64.0, 4.5},
-                                     "minecraft:oak_boat", "minecraft:oak_boat");
-  boat->setDeltaMovement({0.25, 0.0, 0.0});
-  w.addEntity(boat);
+  // Minecart is server-authoritative even with a ServerPlayer passenger (unlike
+  // AbstractBoat, whose controlling ServerPlayer is client-authoritative per
+  // AbstractBoat.java:231-251 / Entity.java:3518-3530).
+  auto cart = std::make_shared<Minecart>(w, Vec3{4.5, 64.0, 4.5});
+  cart->setDeltaMovement({0.25, 0.0, 0.0});
+  w.addEntity(cart);
 
   auto passenger =
       std::make_shared<ServerPlayer>(w, Vec3{4.5, 64.0, 4.5}, "Rider");
   passenger->creative = false;
   w.addEntity(passenger);
-  require(passenger->startRiding(*boat, true), "rider mounts boat");
+  require(passenger->startRiding(*cart, true), "rider mounts minecart");
 
   const std::int64_t timeBefore = w.gameTime();
   const int cowTicksBefore = cow->tickCount;
   const Vec3 cowPosBefore = cow->position;
   const int playerTicksBefore = player->tickCount;
-  const int boatTicksBefore = boat->tickCount;
+  const int cartTicksBefore = cart->tickCount;
   const int riderTicksBefore = passenger->tickCount;
-  const double boatXBefore = boat->position.x;
+  const double cartXBefore = cart->position.x;
 
   // Freeze world for 5 ticks
   for (int i = 0; i < 5; ++i)
@@ -631,8 +633,8 @@ void testTickFreezeScope() {
           "non-player un-ridden mob stays frozen");
   require(player->tickCount == playerTicksBefore + 5,
           "ServerPlayer still ticks normally during tick freeze");
-  require(boat->tickCount == boatTicksBefore + 5 &&
-              boat->position.x > boatXBefore,
+  require(cart->tickCount == cartTicksBefore + 5 &&
+              cart->position.x > cartXBefore,
           "vehicle carrying a ServerPlayer still ticks and moves during tick freeze");
   require(passenger->tickCount == riderTicksBefore + 5,
           "riding ServerPlayer still ticks during tick freeze");

@@ -5,12 +5,14 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/item/potion.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -53,6 +55,138 @@ void triggerWoodenButtonFromArrow(World &world, Pos pos,
     world.updateNeighborsAt(pos, next.name());
   }
   world.scheduleTick(pos, state.block(), duration);
+}
+
+template <typename Pred>
+bool anyInVehicleTree(const Entity &root, const Pred &pred) {
+  if (pred(root))
+    return true;
+  for (const auto &passenger : root.getPassengers()) {
+    if (passenger && anyInVehicleTree(*passenger, pred))
+      return true;
+  }
+  return false;
+}
+
+// Matches AABB.clip (AABB.java:293-398): tests only entry faces along (0, 1).
+std::optional<Vec3> clipAabbEntryFace(const Aabb &bb, Vec3 from, Vec3 to) {
+  double scale = 1.0;
+  bool hit = false;
+  const double dx = to.x - from.x;
+  const double dy = to.y - from.y;
+  const double dz = to.z - from.z;
+  auto clipPoint = [&](double da, double db, double dc, double plane,
+                       double minB, double maxB, double minC, double maxC,
+                       double fromA, double fromB, double fromC) {
+    const double s = (plane - fromA) / da;
+    const double pb = fromB + s * db;
+    const double pc = fromC + s * dc;
+    if (0.0 < s && s < scale && minB - 1.0e-7 < pb && pb < maxB + 1.0e-7 &&
+        minC - 1.0e-7 < pc && pc < maxC + 1.0e-7) {
+      scale = s;
+      hit = true;
+    }
+  };
+  if (dx > 1.0e-7) {
+    clipPoint(dx, dy, dz, bb.minX, bb.minY, bb.maxY, bb.minZ, bb.maxZ, from.x,
+              from.y, from.z);
+  } else if (dx < -1.0e-7) {
+    clipPoint(dx, dy, dz, bb.maxX, bb.minY, bb.maxY, bb.minZ, bb.maxZ, from.x,
+              from.y, from.z);
+  }
+  if (dy > 1.0e-7) {
+    clipPoint(dy, dz, dx, bb.minY, bb.minZ, bb.maxZ, bb.minX, bb.maxX, from.y,
+              from.z, from.x);
+  } else if (dy < -1.0e-7) {
+    clipPoint(dy, dz, dx, bb.maxY, bb.minZ, bb.maxZ, bb.minX, bb.maxX, from.y,
+              from.z, from.x);
+  }
+  if (dz > 1.0e-7) {
+    clipPoint(dz, dx, dy, bb.minZ, bb.minX, bb.maxX, bb.minY, bb.maxY, from.z,
+              from.x, from.y);
+  } else if (dz < -1.0e-7) {
+    clipPoint(dz, dx, dy, bb.maxZ, bb.minX, bb.maxX, bb.minY, bb.maxY, from.z,
+              from.x, from.y);
+  }
+  if (!hit)
+    return std::nullopt;
+  return Vec3{from.x + scale * dx, from.y + scale * dy, from.z + scale * dz};
+}
+
+bool hasPotionContentsData(const ItemStack &stack) noexcept {
+  if (stack.empty() ||
+      itemIsComponentRemoved(stack, "minecraft:potion_contents") ||
+      !stack.components) {
+    return false;
+  }
+  return !stack.components->potionId.empty() ||
+         stack.components->potionCustomColor.has_value() ||
+         !stack.components->potionCustomEffects.empty() ||
+         stack.components->potionCustomName.has_value();
+}
+
+MobEffectInstance scaleArrowEffectDuration(const MobEffectInstance &eff,
+                                           float scale) noexcept {
+  MobEffectInstance scaled = eff;
+  if (!eff.isInfiniteDuration() && eff.duration != 0) {
+    const double raw =
+        static_cast<double>(eff.duration) * static_cast<double>(scale);
+    if (!std::isfinite(raw) || raw <= 0.0) {
+      scaled.duration = 1;
+    } else if (raw >= static_cast<double>(std::numeric_limits<int>::max())) {
+      scaled.duration = std::numeric_limits<int>::max();
+    } else {
+      scaled.duration = std::max(1, static_cast<int>(std::floor(raw)));
+    }
+  }
+  return scaled;
+}
+
+bool mobEffectInstancesEqual(const MobEffectInstance &a,
+                             const MobEffectInstance &b) noexcept {
+  return a.effect == b.effect && a.duration == b.duration &&
+         a.amplifier == b.amplifier && a.ambient == b.ambient &&
+         a.visible == b.visible && a.showIcon == b.showIcon;
+}
+
+std::optional<std::string> chickenVariantFromEggStack(const ItemStack &stack) {
+  if (stack.empty() ||
+      itemIsComponentRemoved(stack, "minecraft:chicken/variant")) {
+    return std::nullopt;
+  }
+  if (stack.components) {
+    const auto it =
+        stack.components->extraComponents.find("minecraft:chicken/variant");
+    if (it != stack.components->extraComponents.end()) {
+      if (it->second.isString()) {
+        std::string v(it->second.asStringView());
+        if (!v.empty()) {
+          if (v.find(':') == std::string::npos)
+            v.insert(0, "minecraft:");
+          return v;
+        }
+      } else if (it->second.isInteger()) {
+        switch (it->second.asNumber()) {
+        case 0:
+          return std::string("minecraft:cold");
+        case 1:
+          return std::string("minecraft:temperate");
+        case 2:
+          return std::string("minecraft:warm");
+        default:
+          break;
+        }
+      }
+    }
+  }
+  const std::string_view id = stack.id();
+  if (id == "minecraft:brown_egg")
+    return std::string("minecraft:warm");
+  if (id == "minecraft:blue_egg")
+    return std::string("minecraft:cold");
+  if (id == "minecraft:egg")
+    return std::string("minecraft:temperate");
+  return std::nullopt;
 }
 } // namespace
 
@@ -145,12 +279,31 @@ void Projectile::updateRotation() {
   }
 }
 
+std::optional<std::pair<double, double>>
+Projectile::calculateHorizontalHurtKnockbackDirection(
+    const LivingEntity &, const DamageSource &) const {
+  // Matches Projectile.java:380-384: always return (deltaMovement.x, deltaMovement.z),
+  // preserving (0, 0) on vertical shots so LivingEntity::hurtServer takes the
+  // near-zero random-direction branch instead of falling back to impact offset.
+  return std::pair<double, double>{deltaMovement.x, deltaMovement.z};
+}
+
 bool Projectile::canHitEntity(const Entity &target) const {
   if (target.isRemoved() || !target.isPickable())
     return false;
-  if (!leftOwner_ && ownerId_ != 0 &&
-      (target.id == ownerId_ || target.hasIndirectPassenger(*this)))
-    return false;
+  if (!leftOwner_ &&
+      (ownerId_ != 0 || ownerUuid_ != std::array<std::int32_t, 4>{})) {
+    // Matches Projectile.java:317-324: reject any target sharing the owner's
+    // root vehicle tree until the projectile has left the vehicle tree.
+    const Entity &root = target.getRootVehicle();
+    const bool sameVehicleTree = anyInVehicleTree(root, [&](const Entity &e) {
+      return (ownerId_ != 0 && e.id == ownerId_) ||
+             (ownerUuid_ != std::array<std::int32_t, 4>{} &&
+              e.uuid == ownerUuid_);
+    });
+    if (sameVehicleTree)
+      return false;
+  }
   return true;
 }
 
@@ -160,9 +313,16 @@ void Projectile::checkLeftOwner(World &world) {
     if (!owner) {
       leftOwner_ = true;
     } else {
+      // Matches Projectile.java:122-130: test the projectile's swept expanded
+      // box against every pickable entity in owner.getRootVehicle()'s passenger tree.
       const Aabb check =
           boundingBox().expandTowards(deltaMovement).inflate(1.0);
-      leftOwner_ = !owner->boundingBox().intersects(check);
+      const Entity &root = owner->getRootVehicle();
+      const bool intersectsTree =
+          anyInVehicleTree(root, [&](const Entity &entity) {
+            return entity.isPickable() && entity.boundingBox().intersects(check);
+          });
+      leftOwner_ = !intersectsTree;
     }
     leftOwnerChecked_ = true;
   }
@@ -196,7 +356,8 @@ void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
       world.hasTag(hit.entity->typeName(),
                    EntityTypeTag::RedirectableProjectile)) {
     if (auto *proj = dynamic_cast<Projectile *>(hit.entity)) {
-      proj->deflect(world, ProjectileDeflection::AimDeflect, getOwner(world),
+      Entity *myOwner = getOwner(world);
+      proj->deflect(world, ProjectileDeflection::AimDeflect, myOwner, myOwner,
                     true);
     }
   }
@@ -205,7 +366,8 @@ void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
 }
 
 bool Projectile::deflect(World &world, ProjectileDeflection deflection,
-                         Entity *deflectingEntity, bool byAttack) {
+                         const Entity *deflectingEntity, const Entity *newOwner,
+                         bool byAttack) {
   if (deflection == ProjectileDeflection::None)
     return false;
   if (deflectingEntity &&
@@ -247,10 +409,11 @@ bool Projectile::deflect(World &world, ProjectileDeflection deflection,
   case ProjectileDeflection::None:
     return false;
   }
-  // Matches Projectile.java:248-281: passive deflection (!byAttack) preserves
-  // existing owner; active attack deflection (byAttack) transfers ownership.
-  if (byAttack && deflectingEntity) {
-    setOwner(deflectingEntity);
+  // Matches Projectile.java:272-282: active deflection (byAttack) always
+  // assigns setOwner(newOwner) (including nullptr to clear prior shooter);
+  // passive deflection (!byAttack) preserves existing ownership.
+  if (byAttack) {
+    setOwner(newOwner);
     leftOwner_ = false;
   }
   onDeflection(byAttack);
@@ -265,7 +428,7 @@ bool Projectile::tryDeflectEntityHit(World &world,
   if (defl == ProjectileDeflection::None)
     return false;
   if (hit.entity->id != lastDeflectedById_ &&
-      deflect(world, defl, hit.entity, false)) {
+      deflect(world, defl, hit.entity, getOwner(world), false)) {
     lastDeflectedById_ = hit.entity->id;
   }
   return true;
@@ -277,7 +440,7 @@ Projectile::hitTargetOrDeflectSelf(World &world, const EntityHitResult &hit) {
     const ProjectileDeflection defl = hit.entity->deflection(*this);
     if (defl != ProjectileDeflection::None) {
       if (hit.entity->id != lastDeflectedById_ &&
-          deflect(world, defl, hit.entity, false)) {
+          deflect(world, defl, hit.entity, getOwner(world), false)) {
         lastDeflectedById_ = hit.entity->id;
       }
       return defl;
@@ -285,6 +448,33 @@ Projectile::hitTargetOrDeflectSelf(World &world, const EntityHitResult &hit) {
   }
   onHitEntity(world, hit);
   return ProjectileDeflection::None;
+}
+
+ProjectileDeflection
+Projectile::hitTargetOrDeflectSelf(World &world, const BlockHitResult &hit,
+                                   bool isWorldBorderHit) {
+  // Matches Projectile.java:256-265 & AbstractArrow.java:749-750.
+  if (shouldBounceOnWorldBorder() && isWorldBorderHit) {
+    constexpr ProjectileDeflection defl = ProjectileDeflection::Reverse;
+    if (deflect(world, defl, nullptr, getOwner(world), false)) {
+      setDeltaMovement(deltaMovement * 0.2);
+      return defl;
+    }
+  }
+  onHitBlock(world, hit);
+  return ProjectileDeflection::None;
+}
+
+bool Projectile::isWorldBorderClipHit(World &world, Vec3 from, Vec3 to,
+                                      const BlockHitResult &hit) {
+  if (!hit.hit)
+    return false;
+  const WorldBorder &border = world.worldBorder();
+  if (!border.isWithinBounds(from) || border.isWithinBounds(to))
+    return false;
+  const BlockHitResult blockOnly = world.clipBlock(from, to, false);
+  const Vec3 rawEnd = blockOnly.hit ? blockOnly.location : to;
+  return !border.isWithinBounds(rawEnd);
 }
 
 AbstractArrow::AbstractArrow(std::string typeName)
@@ -379,8 +569,8 @@ void AbstractArrow::doKnockback(World &, LivingEntity &mob,
   // gate the entire mob.push(x, 0.1, z) call on resistance-adjusted horizontal
   // movement having lengthSqr() > 0.0 so knockback-immune targets get no lift.
   int knockback = 0;
-  if (firedFromWeapon_ && !firedFromWeapon_->empty()) {
-    knockback += firedFromWeapon_->enchantmentLevel("minecraft:punch");
+  if (const ItemStack *weapon = weaponItem()) {
+    knockback += weapon->enchantmentLevel("minecraft:punch");
   }
   if (knockback <= 0)
     return;
@@ -398,6 +588,57 @@ void AbstractArrow::doKnockback(World &, LivingEntity &mob,
   }
 }
 
+bool AbstractArrow::canHitEntity(const Entity &target) const {
+  return Projectile::canHitEntity(target) &&
+         !piercingIgnoreIds_.contains(target.id);
+}
+
+std::vector<EntityHitResult>
+AbstractArrow::findHitEntities(World &world, Vec3 from, Vec3 to) const {
+  // Matches AbstractArrow.findHitEntities + ProjectileUtil.getManyEntityHitResult
+  // (AbstractArrow.java:588-592, ProjectileUtil.java:190-243).
+  std::vector<EntityHitResult> collector;
+  const double margin = static_cast<double>(
+      std::clamp(static_cast<float>(tickCount - 2) / 20.0f, 0.0f, 0.3f));
+  const Aabb searchArea = boundingBox().expandTowards(to - from).inflate(1.0);
+  for (Entity *entity : world.entitiesIn(searchArea)) {
+    if (!entity || entity == this || entity->isRemoved())
+      continue;
+    if (!canHitEntity(*entity))
+      continue;
+    const Aabb entityBB = entity->boundingBox();
+    if (auto exactHit = clipAabbEntryFace(entityBB, from, to)) {
+      collector.push_back(EntityHitResult{entity, *exactHit});
+    } else if (margin > 0.0) {
+      if (auto outsideHit =
+              clipAabbEntryFace(entityBB.inflate(margin), from, to)) {
+        Vec3 towardsTarget = entityBB.getCenter();
+        const BlockHitResult wall = world.clipBlockIncludingBorder(
+            *outsideHit, towardsTarget, false, this);
+        if (wall.hit)
+          towardsTarget = wall.location;
+        if (auto surfaceHit =
+                clipAabbEntryFace(entityBB, *outsideHit, towardsTarget)) {
+          collector.push_back(EntityHitResult{entity, *surfaceHit});
+        }
+      }
+    }
+  }
+  return collector;
+}
+
+ProjectileDeflection AbstractArrow::hitTargetsOrDeflectSelf(
+    World &world, const std::vector<EntityHitResult> &hits) {
+  // Matches AbstractArrow.hitTargetsOrDeflectSelf (AbstractArrow.java:310-319).
+  for (const EntityHitResult &e : hits) {
+    const ProjectileDeflection defl = hitTargetOrDeflectSelf(world, e);
+    if (!isAlive() || defl != ProjectileDeflection::None) {
+      return defl;
+    }
+  }
+  return ProjectileDeflection::None;
+}
+
 void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
   if (!hit.entity || hit.entity->isRemoved())
     return;
@@ -408,9 +649,9 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
   const DamageSource src =
       DamageSource::fromKind(DamageKind::Projectile, owner ? owner : this, this);
   double arrowDamage = baseDamage_;
-  if (firedFromWeapon_ && !firedFromWeapon_->empty()) {
+  if (const ItemStack *weapon = weaponItem()) {
     arrowDamage = EnchantmentHelper::modifyDamage(
-        *firedFromWeapon_, *hit.entity, src, static_cast<float>(arrowDamage));
+        *weapon, *hit.entity, src, static_cast<float>(arrowDamage));
   }
   const float speed = static_cast<float>(std::sqrt(deltaMovement.lengthSqr()));
   std::int64_t dmg = static_cast<std::int64_t>(
@@ -455,11 +696,10 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
     // Matches AbstractArrow.java:500-511: restore fire timer, reverse/slow
     // arrow via passive deflection + 0.2x scale (net -0.1x), only discarding
     // if nearly stationary.
-    lastHitRejected_ = true;
     hit.entity->remainingFireTicks = prevFireTicks;
     if (prevFireTicks <= 0)
       hit.entity->setSharedFlagOnFire(false);
-    deflect(world, ProjectileDeflection::Reverse, hit.entity, false);
+    deflect(world, ProjectileDeflection::Reverse, hit.entity, owner, false);
     setDeltaMovement(deltaMovement * 0.2);
     if (deltaMovement.lengthSqr() < 1.0e-7) {
       if (pickup == Pickup::Allowed) {
@@ -546,35 +786,51 @@ void AbstractArrow::tick(World &world) {
   }
 
   checkLeftOwner(world);
+  bool portalHandledInStep = false;
   if (physicsEnabled) {
+    const Vec3 rawEnd = originalPosition + movement;
     const BlockHitResult blockHit =
-        world.clipBlock(originalPosition, originalPosition + movement, false);
-    const Vec3 blockEnd =
-        blockHit.hit ? blockHit.location : (originalPosition + movement);
+        world.clipBlockIncludingBorder(originalPosition, rawEnd, false, this);
+    const bool borderHit =
+        isWorldBorderClipHit(world, originalPosition, rawEnd, blockHit);
+    const Vec3 blockEnd = blockHit.hit ? blockHit.location : rawEnd;
+    // Matches AbstractArrow.stepMoveAndHit (AbstractArrow.java:280-308).
     while (isAlive()) {
       const Vec3 initialPos = position;
-      const Aabb sweepBox =
-          boundingBox().expandTowards(blockEnd - initialPos).inflate(1.0);
-      auto entityHit = world.clipEntity(
-          this, initialPos, blockEnd, sweepBox, [&](const Entity &e) {
-            return canHitEntity(e) && !piercingIgnoreIds_.contains(e.id);
+      std::vector<EntityHitResult> entitiesHit =
+          findHitEntities(world, initialPos, blockEnd);
+      std::stable_sort(
+          entitiesHit.begin(), entitiesHit.end(),
+          [&](const EntityHitResult &a, const EntityHitResult &b) {
+            return (a.entity->position - initialPos).lengthSqr() <
+                   (b.entity->position - initialPos).lengthSqr();
           });
       const Vec3 nextLocation =
-          entityHit.has_value() ? entityHit->location : blockEnd;
+          !entitiesHit.empty() ? entitiesHit.front().location : blockEnd;
       setPos(nextLocation);
       applyEffectsFromBlocks(world, initialPos, nextLocation);
-      if (!entityHit.has_value()) {
+      bool portalQueued = false;
+      if (portalProcess().active && portalProcess().insidePortalThisTick) {
+        portalHandledInStep = true;
+        const bool wasOnCooldown = isOnPortalCooldown();
+        handlePortal(world);
+        if (!wasOnCooldown && isOnPortalCooldown()) {
+          portalQueued = true;
+        }
+      }
+      if (!isAlive() || portalQueued) {
+        break;
+      }
+      if (entitiesHit.empty()) {
         if (isAlive() && blockHit.hit) {
-          onHitBlock(world, blockHit);
+          hitTargetOrDeflectSelf(world, blockHit, borderHit);
         }
         break;
       }
       if (isAlive() && !noPhysics) {
-        lastHitRejected_ = false;
         const ProjectileDeflection defl =
-            hitTargetOrDeflectSelf(world, *entityHit);
-        if (pierceLevel_ > 0 && defl == ProjectileDeflection::None &&
-            !lastHitRejected_) {
+            hitTargetsOrDeflectSelf(world, entitiesHit);
+        if (pierceLevel_ > 0 && defl == ProjectileDeflection::None) {
           continue;
         }
         break;
@@ -594,21 +850,102 @@ void AbstractArrow::tick(World &world) {
       deltaMovement.y -= 0.05;
   }
 
+  const int savedPortalCooldown = portalCooldown;
   Projectile::tick(world);
+  if (portalHandledInStep) {
+    portalCooldown = savedPortalCooldown;
+  }
 }
 
 Arrow::Arrow() : AbstractArrow("minecraft:arrow") {
   entityData_.define(kDataEffectColorId, EntityDataSerializer::Int, -1);
 }
 
+float Arrow::potionDurationScale() const noexcept {
+  // Matches Arrow.getPotionDurationScale (Arrow.java:44-46) +
+  // Items.TIPPED_ARROW default component (Items.java:1891: 0.125F).
+  const ItemStack &stack = pickupItemStack();
+  if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
+    return 1.0f;
+  if (stack.components) {
+    const auto it = stack.components->extraComponents.find(
+        "minecraft:potion_duration_scale");
+    if (it != stack.components->extraComponents.end() &&
+        it->second.isNumeric()) {
+      const double v = it->second.isInteger()
+                           ? static_cast<double>(it->second.asNumber())
+                           : it->second.asReal();
+      if (std::isfinite(v) && v >= 0.0)
+        return static_cast<float>(v);
+    }
+  }
+  return stack.is(Items::TIPPED_ARROW) ? 0.125f : 1.0f;
+}
+
+void Arrow::refreshPotionStateFromPickupStack(bool recordMirror) {
+  const ItemStack &stack = pickupItemStack();
+  if (hasPotionContentsData(stack)) {
+    effectColor = potionContentsColor(stack);
+  } else {
+    effectColor = -1;
+  }
+  entityData_.set(kDataEffectColorId, effectColor);
+
+  customEffects.clear();
+  if (hasPotionContentsData(stack)) {
+    const float scale = potionDurationScale();
+    for (const MobEffectInstance &eff : collectPotionEffects(stack)) {
+      customEffects.push_back(scaleArrowEffectDuration(eff, scale));
+    }
+  }
+  if (recordMirror) {
+    mirroredFromPickup_ = customEffects;
+  } else {
+    mirroredFromPickup_.clear();
+  }
+}
+
+void Arrow::setPickupItemStack(ItemStack item) {
+  AbstractArrow::setPickupItemStack(std::move(item));
+  refreshPotionStateFromPickupStack(true);
+}
+
+void Arrow::addEffect(MobEffectInstance effect) {
+  // Deduplicate legacy callers (e.g., createArrowForAmmo in item_use.cpp) that
+  // call setPickupItemStack(tippedAmmo) and then immediately push the already-
+  // scaled effects via addEffect(...).
+  if (!mirroredFromPickup_.empty() &&
+      mobEffectInstancesEqual(mirroredFromPickup_.front(), effect)) {
+    mirroredFromPickup_.erase(mirroredFromPickup_.begin());
+    return;
+  }
+  mirroredFromPickup_.clear();
+
+  ItemStack updated = pickupItemStack();
+  ItemComponentData comp =
+      updated.components ? *updated.components : ItemComponentData{};
+  if (updated.empty() || updated.is(Items::ARROW)) {
+    updated = itemStack(Items::TIPPED_ARROW, 1);
+    if (comp.extraComponents.find("minecraft:potion_duration_scale") ==
+        comp.extraComponents.end()) {
+      comp.extraComponents["minecraft:potion_duration_scale"] =
+          nbt::Tag::makeFloat(1.0f);
+    }
+  }
+  std::erase(comp.removedComponents, "minecraft:potion_contents");
+  comp.potionCustomEffects.push_back(std::move(effect));
+  updated = withItemComponents(std::move(updated), std::move(comp));
+  AbstractArrow::setPickupItemStack(std::move(updated));
+  refreshPotionStateFromPickupStack(false);
+}
+
 void Arrow::tick(World &world) {
   AbstractArrow::tick(world);
-  const bool hasPotionData = effectColor != -1 || !customEffects.empty();
+  const bool hasPotionData =
+      hasPotionContentsData(pickupItemStack()) || effectColor != -1;
   if (isInGround() && inGroundTime() >= 600 && hasPotionData) {
     world.broadcastEntityEvent(*this, EntityEvent::ArrowTippedParticles);
-    effectColor = -1;
-    customEffects.clear();
-    syncDataFields();
+    setPickupItemStack(defaultPickupItem());
   }
 }
 
@@ -618,9 +955,14 @@ void Arrow::syncDataFields() {
 }
 
 void Arrow::doPostHurtEffects(World &world, LivingEntity &target) {
-  Entity *owner = getOwner(world);
-  for (const MobEffectInstance &effect : customEffects) {
-    target.addEffect(effect, owner);
+  AbstractArrow::doPostHurtEffects(world, target);
+  if (!hasPotionContentsData(pickupItemStack()))
+    return;
+  Entity *effectSource = getEffectSource(world);
+  const float scale = potionDurationScale();
+  for (const MobEffectInstance &effect :
+       collectPotionEffects(pickupItemStack())) {
+    target.addEffect(scaleArrowEffectDuration(effect, scale), effectSource);
   }
 }
 
@@ -685,8 +1027,49 @@ void ThrownTrident::syncDataFields() {
   entityData_.set(kDataFoilId, foil);
 }
 
+const ItemStack *ThrownTrident::weaponItem() const noexcept {
+  // Matches ThrownTrident.getWeaponItem (ThrownTrident.java:166-169):
+  // pickupItemStack_ is authoritative (fallback to firedFromWeapon_ only when
+  // pickupItemStack_ was never populated by legacy callers).
+  if (!pickupItemStack().empty())
+    return &pickupItemStack();
+  return AbstractArrow::weaponItem();
+}
+
+void ThrownTrident::refreshTridentEnchantState() {
+  const ItemStack *src = weaponItem();
+  if (src && !src->empty()) {
+    loyalty = static_cast<std::uint8_t>(
+        std::clamp(src->enchantmentLevel("minecraft:loyalty"), 0, 127));
+    foil = src->components && !src->components->enchantments.empty();
+  } else {
+    loyalty = 0;
+    foil = false;
+  }
+  syncDataFields();
+}
+
+void ThrownTrident::setPickupItemStack(ItemStack item) {
+  AbstractArrow::setPickupItemStack(std::move(item));
+  refreshTridentEnchantState();
+}
+
 bool ThrownTrident::canHitEntity(const Entity &target) const {
   return !dealtDamage_ && Projectile::canHitEntity(target);
+}
+
+std::vector<EntityHitResult>
+ThrownTrident::findHitEntities(World &world, Vec3 from, Vec3 to) const {
+  // Matches ThrownTrident.findHitEntities (ThrownTrident.java:108-118).
+  if (dealtDamage_)
+    return {};
+  const Aabb searchArea = boundingBox().expandTowards(to - from).inflate(1.0);
+  if (auto hit = world.clipEntity(
+          this, from, to, searchArea,
+          [&](const Entity &e) { return canHitEntity(e); })) {
+    return {*hit};
+  }
+  return {};
 }
 
 bool ThrownTrident::shouldDespawnOnLife() const {
@@ -804,8 +1187,8 @@ void ThrownTrident::tryTriggerChanneling(World &world, Pos targetPos,
       (!world.isThundering() && !world.weather().thundering)) {
     return;
   }
-  if (!firedFromWeapon() ||
-      firedFromWeapon()->enchantmentLevel("minecraft:channeling") <= 0) {
+  const ItemStack *weapon = weaponItem();
+  if (!weapon || weapon->enchantmentLevel("minecraft:channeling") <= 0) {
     return;
   }
   const bool canSee =
@@ -849,9 +1232,8 @@ void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
   Entity *owner = getOwner(world);
   const DamageSource src = DamageSource::fromKind(
       DamageKind::Projectile, owner ? owner : this, this);
-  if (firedFromWeapon() && !firedFromWeapon()->empty()) {
-    dmg = EnchantmentHelper::modifyDamage(*firedFromWeapon(), *hit.entity, src,
-                                          dmg);
+  if (const ItemStack *weapon = weaponItem()) {
+    dmg = EnchantmentHelper::modifyDamage(*weapon, *hit.entity, src, dmg);
   }
   dealtDamage_ = true;
   const Pos targetPos = hit.entity->blockPosition();
@@ -864,7 +1246,7 @@ void ThrownTrident::onHitEntity(World &world, const EntityHitResult &hit) {
       doPostHurtEffects(world, *living);
     }
   }
-  deflect(world, ProjectileDeflection::Reverse, hit.entity, false);
+  deflect(world, ProjectileDeflection::Reverse, hit.entity, owner, false);
   setDeltaMovement(deltaMovement.x * 0.02, deltaMovement.y * 0.2,
                    deltaMovement.z * 0.02);
   world.playSound("minecraft:item.trident.hit", SoundSource::Players, position,
@@ -927,8 +1309,12 @@ void ThrowableItemProjectile::tick(World &world) {
   applyInertia(world);
 
   const Vec3 currentPos = position;
-  Vec3 nextPos = currentPos + deltaMovement;
-  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  const Vec3 rawNextPos = currentPos + deltaMovement;
+  Vec3 nextPos = rawNextPos;
+  const BlockHitResult blockHit =
+      world.clipBlockIncludingBorder(currentPos, rawNextPos, false, this);
+  const bool borderHit =
+      isWorldBorderClipHit(world, currentPos, rawNextPos, blockHit);
   if (blockHit.hit)
     nextPos = blockHit.location;
   const Aabb searchBox =
@@ -952,7 +1338,7 @@ void ThrowableItemProjectile::tick(World &world) {
     if (entityHit.has_value()) {
       hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
-      onHitBlock(world, blockHit);
+      hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   }
 }
@@ -983,19 +1369,47 @@ ThrownEgg::ThrownEgg()
     : ThrowableItemProjectile("minecraft:egg", itemStack("minecraft:egg", 1)) {}
 
 void ThrownEgg::hatchAndDiscard(World &world, Vec3 hitPos) {
-  // Matches ThrownEgg.java:65-90.
+  // Matches ThrownEgg.java:65-92: resolve chicken variant from item/component,
+  // nudge from zero-sized dimensions and require a collision-free fit (breaking
+  // out of the hatch loop if the chick cannot fit).
   if (world.random.nextInt(8) == 0) {
     int count = 1;
     if (world.random.nextInt(32) == 0) {
       count = 4;
     }
+    const std::optional<std::string> variant = chickenVariantFromEggStack(item);
     for (int i = 0; i < count; ++i) {
       auto chick = createEntityById(world, "minecraft:chicken", hitPos);
       if (auto *mob = dynamic_cast<Mob *>(chick.get())) {
         mob->setSpawnReason(EntitySpawnReason::Triggered);
         mob->setAge(Mob::kBabyStartAge);
+        mob->setPos(hitPos);
         mob->yaw = yaw;
         mob->pitch = 0.0f;
+        if (variant.has_value()) {
+          if (!mob->extraNbt || !mob->extraNbt->isCompound()) {
+            mob->extraNbt =
+                std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+          }
+          mob->extraNbt->put("variant", nbt::Tag::makeString(*variant));
+        }
+        // Matches ThrownEgg.java:80-84 (`fudgePositionAfterSizeChange(ZERO_SIZED_DIMENSIONS)`):
+        // nudge out of a hit surface when space allows, otherwise abort hatching.
+        const EntityDimensions newDim = mob->getDimensions(mob->pose());
+        const Aabb allowed = Aabb::ofSize(
+            hitPos, static_cast<double>(newDim.width) + 1.0e-6,
+            static_cast<double>(newDim.height) + 1.0e-6,
+            static_cast<double>(newDim.width) + 1.0e-6);
+        auto freePos = world.findFreePosition(
+            mob, allowed, hitPos, newDim.width, newDim.height, newDim.width);
+        if (!freePos.has_value()) {
+          break;
+        }
+        mob->setPos(*freePos +
+                    Vec3{0.0, -static_cast<double>(newDim.height) * 0.5, 0.0});
+        if (!world.noCollision(mob, mob->boundingBox())) {
+          break;
+        }
         mob->setOldPosAndRot();
         world.addEntity(std::move(chick));
       }
@@ -1042,12 +1456,14 @@ void FishingHook::onInsideBubbleColumn(World &world, bool dragDown) {
 }
 
 void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
-  // Matches ThrownEnderpearl.java:95-144: teleport owner to pre-tick
-  // oldPosition, roll 5% Endermite + apply 5.0f EnderPearl fall damage for
-  // ServerPlayer owners.
+  // Matches ThrownEnderpearl.java:95-144 & ServerPlayer.java:1083-1102:
+  // dismount riding owner, teleport to pre-tick oldPosition while preserving
+  // relative momentum (Relative.DELTA + Vec3.ZERO), reset fall distance and
+  // current impulse context, roll 5% Endermite, and apply 5.0f EnderPearl fall
+  // damage for ServerPlayer owners.
   if (Entity *owner = getOwner(world);
       owner && !owner->isRemoved() && owner->isAlive()) {
-    const auto *living = dynamic_cast<const LivingEntity *>(owner);
+    auto *living = dynamic_cast<LivingEntity *>(owner);
     if (!living || !living->isSleeping()) {
       const Vec3 teleportPos = oldPosition;
       const Vec3 prev = owner->position;
@@ -1069,22 +1485,33 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
         if (isOnPortalCooldown()) {
           player->setPortalCooldown();
         }
+        if (player->isPassenger()) {
+          player->stopRiding();
+        }
         player->setPos(teleportPos);
-        player->setDeltaMovement(0.0, 0.0, 0.0);
         player->resetFallDistance();
+        player->resetCurrentImpulseContext();
         player->hurtServer(
             world, DamageSource::fromKind(DamageKind::EnderPearl, nullptr, this),
             5.0f);
         world.synchronizeEntityAfterMove(*player, prev);
       } else {
+        if (owner->isPassenger()) {
+          owner->stopRiding();
+        }
         owner->setPos(teleportPos);
         owner->resetFallDistance();
+        if (living) {
+          living->resetCurrentImpulseContext();
+        }
         world.synchronizeEntityAfterMove(*owner, prev);
       }
       world.playSound("minecraft:entity.player.teleport", SoundSource::Players,
                       teleportPos, 1.0f, 1.0f);
     }
   }
+  ticketTimer_ = 0;
+  hasTicketChunk_ = false;
   discard();
 }
 
@@ -1262,8 +1689,12 @@ void AbstractWindCharge::tick(World &world) {
   // move to resolved hit location and apply swept block effects BEFORE
   // dispatching entity/block hit so entity impacts explode at the contact point.
   const Vec3 currentPos = position;
-  Vec3 nextPos = currentPos + deltaMovement;
-  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  const Vec3 rawNextPos = currentPos + deltaMovement;
+  Vec3 nextPos = rawNextPos;
+  const BlockHitResult blockHit =
+      world.clipBlockIncludingBorder(currentPos, rawNextPos, false, this);
+  const bool borderHit =
+      isWorldBorderClipHit(world, currentPos, rawNextPos, blockHit);
   if (blockHit.hit)
     nextPos = blockHit.location;
   const Aabb searchBox =
@@ -1287,7 +1718,7 @@ void AbstractWindCharge::tick(World &world) {
     if (entityHit.has_value()) {
       hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
-      onHitBlock(world, blockHit);
+      hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   }
 }
@@ -1301,11 +1732,12 @@ void WindCharge::tick(World &world) {
 }
 
 bool WindCharge::deflect(World &world, ProjectileDeflection deflection,
-                         Entity *deflectingEntity, bool byAttack) {
+                         const Entity *deflectingEntity, const Entity *newOwner,
+                         bool byAttack) {
   if (noDeflectTicks_ > 0)
     return false;
   return AbstractWindCharge::deflect(world, deflection, deflectingEntity,
-                                     byAttack);
+                                     newOwner, byAttack);
 }
 
 void WindCharge::explodeAt(World &world, Vec3 pos) {
@@ -1358,6 +1790,8 @@ void AbstractArrow::addAdditionalSaveData(nbt::Tag &compound) const {
     addTag(compound, "inBlockState", encodeBlockStateTag(*inBlockState_));
   if (!pickupItemStack_.empty())
     addTag(compound, "item", encodeItemStackTag(pickupItemStack_));
+  if (firedFromWeapon_.has_value() && !firedFromWeapon_->empty())
+    addTag(compound, "weapon", encodeItemStackTag(*firedFromWeapon_));
 }
 
 void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -1387,6 +1821,17 @@ void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
     if (auto decoded = decodeItemStackNbt(*itemTag);
         decoded && !decoded->empty()) {
       setPickupItemStack(std::move(*decoded));
+    } else {
+      setPickupItemStack(defaultPickupItem());
+    }
+  } else {
+    setPickupItemStack(defaultPickupItem());
+  }
+  firedFromWeapon_.reset();
+  if (const nbt::Tag *weaponTag = field(compound, "weapon")) {
+    if (auto decoded = decodeItemStackNbt(*weaponTag);
+        decoded && !decoded->empty()) {
+      firedFromWeapon_ = std::move(*decoded);
     }
   }
 }
@@ -1429,12 +1874,9 @@ void ThrownTrident::readAdditionalSaveData(const nbt::Tag &compound) {
   AbstractArrow::readAdditionalSaveData(compound);
   if (auto dd = entity_nbt::integerField(compound, "DealtDamage"))
     dealtDamage_ = (*dd != 0);
-  if (firedFromWeapon() && !firedFromWeapon()->empty()) {
-    loyalty = static_cast<std::uint8_t>(std::clamp(
-        firedFromWeapon()->enchantmentLevel("minecraft:loyalty"), 0, 127));
-    foil = firedFromWeapon()->components &&
-           !firedFromWeapon()->components->enchantments.empty();
-  }
+  // Matches ThrownTrident.java:194-198: derive Loyalty & foil from
+  // pickupItemStack_ (via weaponItem()), not firedFromWeapon_.
+  refreshTridentEnchantState();
 }
 
 // ============================================================================
@@ -1929,8 +2371,12 @@ void FishingHook::tick(World &world) {
     }
 
     const Vec3 cur = position;
-    Vec3 next = cur + deltaMovement;
-    const BlockHitResult blockHit = world.clipBlock(cur, next, false);
+    const Vec3 rawNext = cur + deltaMovement;
+    Vec3 next = rawNext;
+    const BlockHitResult blockHit =
+        world.clipBlockIncludingBorder(cur, rawNext, false, this);
+    const bool borderHit =
+        isWorldBorderClipHit(world, cur, rawNext, blockHit);
     if (blockHit.hit)
       next = blockHit.location;
     const Aabb searchBox = boundingBox().expandTowards(next - cur).inflate(1.0);
@@ -1938,9 +2384,9 @@ void FishingHook::tick(World &world) {
         world.clipEntity(this, cur, next, searchBox,
                          [&](const Entity &e) { return canHitEntity(e); });
     if (entityHit.has_value()) {
-      onHitEntity(world, *entityHit);
+      hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
-      onHitBlock(world, blockHit);
+      hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   } else if (currentState == State::HookedInEntity) {
     if (hookedInEntityId.has_value()) {
@@ -2149,6 +2595,10 @@ void FireworkRocketEntity::dealExplosionDamage(World &world) {
       static_cast<float>(item.components->fireworks->explosions.size()) * 2.0f;
   DamageSource src = DamageSource::fromKind(DamageKind::Explosion,
                                             getOwner(world), this, position);
+  // Matches DamageTypeTagsProvider.java:81,95-99: DamageTypes.FIREWORKS is
+  // IS_EXPLOSION but NOT in NO_KNOCKBACK, so FireworkRocketEntity's radial
+  // calculateHorizontalHurtKnockbackDirection applies knockback.
+  src.noKnockback = false;
   src.canBreakArmorStand = true;
 
   if (attachedToEntityId.has_value()) {
@@ -2201,10 +2651,20 @@ void FireworkRocketEntity::explode(World &world) {
   discard();
 }
 
+std::optional<std::pair<double, double>>
+FireworkRocketEntity::calculateHorizontalHurtKnockbackDirection(
+    const LivingEntity &victim, const DamageSource &) const {
+  // Matches FireworkRocketEntity.java:318-322: radial horizontal push away from
+  // the firework position.
+  return std::pair<double, double>{victim.position.x - position.x,
+                                   victim.position.z - position.z};
+}
+
 void FireworkRocketEntity::tick(World &world) {
   Projectile::tick(world);
   std::optional<EntityHitResult> entityHit;
   BlockHitResult blockHit;
+  bool borderHit = false;
 
   if (attachedToEntityId.has_value()) {
     Entity *raw = findWorldEntityById(world, *attachedToEntityId);
@@ -2229,7 +2689,8 @@ void FireworkRocketEntity::tick(World &world) {
     }
     const Vec3 cur = position;
     const Vec3 next = cur + deltaMovement;
-    blockHit = world.clipBlock(cur, next, false);
+    blockHit = world.clipBlockIncludingBorder(cur, next, false, this);
+    borderHit = isWorldBorderClipHit(world, cur, next, blockHit);
     const Vec3 clipEnd = blockHit.hit ? blockHit.location : next;
     const Aabb searchBox =
         boundingBox().expandTowards(clipEnd - cur).inflate(1.0);
@@ -2245,7 +2706,8 @@ void FireworkRocketEntity::tick(World &world) {
     const Vec3 movement = deltaMovement;
     const Vec3 cur = position;
     const Vec3 next = cur + movement;
-    blockHit = world.clipBlock(cur, next, false);
+    blockHit = world.clipBlockIncludingBorder(cur, next, false, this);
+    borderHit = isWorldBorderClipHit(world, cur, next, blockHit);
     const Vec3 clipEnd = blockHit.hit ? blockHit.location : next;
     const Aabb searchBox =
         boundingBox().expandTowards(clipEnd - cur).inflate(1.0);
@@ -2259,9 +2721,9 @@ void FireworkRocketEntity::tick(World &world) {
 
   if (!noPhysics && isAlive()) {
     if (entityHit.has_value()) {
-      onHitEntity(world, *entityHit);
+      hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
-      onHitBlock(world, blockHit);
+      hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   }
   if (isRemoved())
@@ -2450,9 +2912,13 @@ void LlamaSpitEntity::tick(World &world) {
   Projectile::tick(world);
   const Vec3 movement = deltaMovement;
   const Vec3 currentPos = position;
-  Vec3 nextPos = currentPos + movement;
+  const Vec3 rawNextPos = currentPos + movement;
+  Vec3 nextPos = rawNextPos;
 
-  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  const BlockHitResult blockHit =
+      world.clipBlockIncludingBorder(currentPos, rawNextPos, false, this);
+  const bool borderHit =
+      isWorldBorderClipHit(world, currentPos, rawNextPos, blockHit);
   if (blockHit.hit)
     nextPos = blockHit.location;
   const Aabb searchBox =
@@ -2469,7 +2935,7 @@ void LlamaSpitEntity::tick(World &world) {
     }
     onHitEntity(world, *entityHit);
   } else if (blockHit.hit) {
-    onHitBlock(world, blockHit);
+    hitTargetOrDeflectSelf(world, blockHit, borderHit);
   }
 
   if (isRemoved())

@@ -236,8 +236,12 @@ void ShulkerBullet::tick(World &world) {
   }
 
   const Vec3 currentPos = position;
-  Vec3 nextPos = currentPos + deltaMovement;
-  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  const Vec3 rawNextPos = currentPos + deltaMovement;
+  Vec3 nextPos = rawNextPos;
+  const BlockHitResult blockHit =
+      world.clipBlockIncludingBorder(currentPos, rawNextPos, false, this);
+  const bool borderHit =
+      isWorldBorderClipHit(world, currentPos, rawNextPos, blockHit);
   if (blockHit.hit) {
     nextPos = blockHit.location;
   }
@@ -249,12 +253,20 @@ void ShulkerBullet::tick(World &world) {
 
   setPos(currentPos + deltaMovement);
   applyEffectsFromBlocks(world, currentPos, position);
+  bool portalQueued = false;
+  if (portalProcess().active && portalProcess().insidePortalThisTick) {
+    const bool wasOnCooldown = isOnPortalCooldown();
+    handlePortal(world);
+    if (!wasOnCooldown && isOnPortalCooldown()) {
+      portalQueued = true;
+    }
+  }
 
-  if (isAlive()) {
+  if (isAlive() && !portalQueued) {
     if (entityHit.has_value()) {
       hitTargetOrDeflectSelf(world, *entityHit);
     } else if (blockHit.hit) {
-      onHitBlock(world, blockHit);
+      hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   }
 

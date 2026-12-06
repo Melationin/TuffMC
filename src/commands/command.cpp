@@ -1894,6 +1894,8 @@ void registerGameRuleCommand(Dispatcher &dispatcher) {
              std::numeric_limits<int>::max(), 65536, {"65536", "0"});
   addIntRule("respawn_radius", &WorldGameRules::respawnRadius, 0,
              std::numeric_limits<int>::max(), 10, {"10", "0"});
+  addIntRule("max_minecart_speed", &WorldGameRules::maxMinecartSpeed, 1, 1000,
+             8, {"8", "20"});
 
   dispatcher.registerCommand(std::move(rule));
 }

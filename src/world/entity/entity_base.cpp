@@ -1333,7 +1333,7 @@ void Entity::removeVehicle() {
 }
 void Entity::stopRiding() { removeVehicle(); }
 Vec3 Entity::getDismountLocationForPassenger(
-    World &world, const LivingEntity &passenger) const {
+    World &world, LivingEntity &passenger) const {
   (void)world;
   (void)passenger;
   return {position.x, boundingBox().maxY, position.z};

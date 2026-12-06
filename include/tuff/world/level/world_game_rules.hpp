@@ -95,6 +95,8 @@ struct WorldGameRules {
   bool showAdvancementMessages = true;
   bool showDeathMessages = true;
   bool spectatorsGenerateChunks = true;
+  // 26.1 GameRules.MAX_MINECART_SPEED (`minecraft:max_minecart_speed`, default 8, [1, 1000]).
+  int maxMinecartSpeed = 8;
 };
 
 } // namespace tuff

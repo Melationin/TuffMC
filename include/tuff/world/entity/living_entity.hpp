@@ -456,6 +456,11 @@ public:
       currentImpulseContextResetGraceTime_ = 0;
     }
   }
+  void resetCurrentImpulseContext() noexcept {
+    ignoreFallDamageFromCurrentImpulse_ = false;
+    currentImpulseContextResetGraceTime_ = 0;
+    currentImpulseImpactPos_ = {};
+  }
   const Vec3 &currentImpulseImpactPos() const noexcept {
     return currentImpulseImpactPos_;
   }

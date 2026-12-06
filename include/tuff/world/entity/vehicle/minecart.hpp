@@ -3,6 +3,7 @@
 /// @brief 定义矿车实体体系（`Minecart`、`AbstractMinecartContainer`、`MinecartChest`、`MinecartHopper`、`MinecartTNT`、`MinecartFurnace`）。
 
 #include "tuff/world/entity/vehicle/vehicle.hpp"
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,7 +23,6 @@ public:
     return MovementEmission::Events;
   }
   bool isOnRails() const override { return onRails; }
-  bool ignoreExplosion(World &world) const override;
   bool isPushable() const override { return true; }
   bool isPickable() const override { return !isRemoved(); }
   bool canBeCollidedWith() const override { return true; }
@@ -43,8 +43,8 @@ public:
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
                                    float scale) const override;
-  Vec3 getDismountLocationForPassenger(
-      World &world, const LivingEntity &passenger) const override;
+  Vec3 getDismountLocationForPassenger(World &world,
+                                       LivingEntity &passenger) const override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -56,6 +56,7 @@ public:
   bool flipped = false;
   bool firstTick = true;
   double rotationOffset = 0;
+  Vec3 pendingRiderInput{};
   std::optional<BlockState> customDisplayBlock;
   int displayOffset = 6;
 
@@ -162,6 +163,7 @@ private:
 class MinecartTNT final : public Minecart {
 public:
   MinecartTNT(World &world, Vec3 pos);
+  ~MinecartTNT() override;
   void tick(World &world) override;
   bool isRideable() const override { return false; }
   bool hurt(World &world, DamageKind kind, float amount) override;
@@ -184,6 +186,9 @@ public:
   void primeFuse(World &world);
   void primeFuse(World &world, const DamageSource *source);
   bool isPrimed() const noexcept { return fuse > -1; }
+  const DamageSource *ignitionSource() const noexcept {
+    return ignitionSource_.get();
+  }
 
   int fuse = -1;
   float explosionPowerBase = 4.0f;
@@ -199,8 +204,8 @@ protected:
 private:
   void explode(World &world, double speedSqr,
                const DamageSource *overrideSource = nullptr);
-  std::weak_ptr<Entity> ignitionCausingEntity_;
-  bool hasIgnitionSource_ = false;
+  std::unique_ptr<DamageSource> ignitionSource_;
+  std::shared_ptr<Entity> ignitionCausingEntity_;
 };
 
 /// 动力矿车（`minecraft:furnace_minecart`），消耗燃料（`fuel`）并沿 `pushForce` 方向持续推动列车。

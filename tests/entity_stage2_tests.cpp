@@ -5,6 +5,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/core/nbt.hpp"
@@ -2190,6 +2191,561 @@ void testBatch1Worker4TrackBReauditParity() {
     assert(std::abs(sleeper->health() - sleeperHp) < 1e-6f);
   }
 }
+
+void testBatch2Worker1ProjectileReauditParity() {
+  // 1. A-P1-14: Projectile returns (deltaMovement.x, deltaMovement.z) even
+  // when (0, 0) on vertical shots; FireworkRocketEntity returns radial vector
+  // (victim - rocket).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    auto victim = createMob(world, "minecraft:villager");
+    assert(victim != nullptr);
+    victim->setNoAi(true);
+    victim->setPos({4.5, 64.0, 4.5});
+    victim->onGround = true;
+    world.addEntity(victim);
+
+    // Vertical arrow returns (0, 0) rather than nullopt.
+    auto vertArrow = std::make_shared<Arrow>();
+    vertArrow->setPos({4.5, 68.0, 4.5});
+    vertArrow->setDeltaMovement(0.0, -2.0, 0.0);
+    const DamageSource arrowSrc =
+        DamageSource::fromKind(DamageKind::Projectile, nullptr, vertArrow.get());
+    const auto vertKb =
+        vertArrow->calculateHorizontalHurtKnockbackDirection(*victim, arrowSrc);
+    assert(vertKb.has_value());
+    assert(std::abs(vertKb->first) < 1e-9 && std::abs(vertKb->second) < 1e-9);
+
+    // Horizontal arrow flying +X pushes victim +X even when arrow sits at +X of victim.
+    auto horizArrow = std::make_shared<Arrow>();
+    horizArrow->setPos({5.5, 65.0, 4.5});
+    horizArrow->setDeltaMovement(2.0, 0.0, 0.0);
+    victim->deltaMovement = {};
+    const DamageSource hSrc = DamageSource::fromKind(
+        DamageKind::Projectile, nullptr, horizArrow.get());
+    assert(victim->hurtServer(world, hSrc, 1.0f));
+    assert(victim->deltaMovement.x > 0.1);
+
+    // FireworkRocketEntity flying +X but exploding at +X of victim pushes victim -X (radial).
+    ItemComponentData fwComp;
+    fwComp.fireworks.emplace();
+    fwComp.fireworks->flightDuration = 1;
+    fwComp.fireworks->explosions.emplace_back();
+    ItemStack fwStack =
+        withItemComponents(itemStack(Items::FIREWORK_ROCKET, 1), std::move(fwComp));
+    auto fw = std::make_shared<FireworkRocketEntity>(
+        world, Vec3{6.5, 64.5, 4.5}, std::move(fwStack));
+    fw->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(fw);
+    const auto fwKb =
+        fw->calculateHorizontalHurtKnockbackDirection(*victim, hSrc);
+    assert(fwKb.has_value());
+    assert(fwKb->first < -1.5 && std::abs(fwKb->second) < 1e-6);
+    victim->invulnerableTime = 0;
+    victim->hurtTime = 0;
+    victim->deltaMovement = {};
+    fw->explode(world);
+    assert(victim->deltaMovement.x < -0.1);
+  }
+
+  // 2. B-P1-10: AbstractArrow processes portal at segment boundary BEFORE hit
+  // dispatch, preventing hits on targets/blocks behind the portal and keeping
+  // portalCooldown == 2 on the transfer tick.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setBlock({3, 65, 2}, Blocks::NETHER_PORTAL.defaultState(), 3);
+    world.setBlock({6, 65, 2}, defaultState("stone"), 3);
+
+    auto behindMob = createMob(world, "minecraft:villager");
+    assert(behindMob != nullptr);
+    behindMob->setNoAi(true);
+    behindMob->setPos({4.5, 64.0, 2.5});
+    world.addEntity(behindMob);
+    const float hpBefore = behindMob->health();
+
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setNoGravity(true);
+    arrow->setPos({1.5, 65.5, 2.5});
+    arrow->setDeltaMovement(5.0, 0.0, 0.0);
+    world.addEntity(arrow);
+
+    world.tick();
+    auto pending = world.takePendingPortalTransfers();
+    assert(pending.size() == 1 && pending[0].entity.get() == arrow.get());
+    assert(arrow->portalCooldown == 2);
+    assert(!arrow->isInGround());
+    assert(std::abs(behindMob->health() - hpBefore) < 1e-6f);
+  }
+
+  // 3. B-P1-12: AbstractArrow piercing collects & sorts hits by distanceToSqr
+  // to entity.position, and continues past rejected targets to subsequent
+  // entities and the wall behind.
+  {
+    struct OrderProbe final : LivingEntity {
+      OrderProbe(std::vector<int> *log, int tagVal, bool rejectHit)
+          : LivingEntity("minecraft:villager"), hitLog(log), tag(tagVal),
+            reject(rejectHit) {}
+      bool hurtServer(World &, const DamageSource &, float) override {
+        hitLog->push_back(tag);
+        return !reject;
+      }
+      std::vector<int> *hitLog = nullptr;
+      int tag = 0;
+      bool reject = false;
+    };
+
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setBlock({7, 65, 2}, defaultState("stone"), 3);
+
+    std::vector<int> hitOrder;
+    // Add FAR target first to prove sorting does not rely on world entity order.
+    auto farTarget = std::make_shared<OrderProbe>(&hitOrder, 2, false);
+    auto nearRejected = std::make_shared<OrderProbe>(&hitOrder, 1, true);
+    farTarget->setPos({5.0, 64.5, 2.5});
+    nearRejected->setPos({2.5, 64.5, 2.5});
+    world.addEntity(farTarget);
+    world.addEntity(nearRejected);
+
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPierceLevel(1);
+    arrow->setNoGravity(true);
+    arrow->setPos({1.0, 65.5, 2.5});
+    arrow->setDeltaMovement(7.0, 0.0, 0.0);
+    world.addEntity(arrow);
+    world.tick();
+
+    assert(hitOrder.size() == 2);
+    assert(hitOrder[0] == 1 && hitOrder[1] == 2);
+    assert(!arrow->isRemoved());
+    assert(arrow->isInGround());
+  }
+
+  // 4. B-P1-14: ThrownTrident derives Loyalty & Channeling from pickupItemStack_
+  // (including after NBT load with only "item" and no "weapon" tag).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setWeatherParameters(0, 6000, true, true);
+    world.prepareWeather();
+
+    auto owner =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 2.5}, "Neptune");
+    owner->creative = false;
+    world.addEntity(owner);
+
+    ItemStack enchTrident = withItemEnchantment(
+        withItemEnchantment(itemStack(Items::TRIDENT, 1), "minecraft:loyalty", 3),
+        "minecraft:channeling", 1);
+    ThrownTrident srcTrident;
+    srcTrident.setOwner(owner.get());
+    srcTrident.setPickupItemStack(enchTrident);
+    assert(!srcTrident.firedFromWeapon().has_value());
+    nbt::Tag saved = nbt::Tag::makeCompound();
+    srcTrident.addAdditionalSaveData(saved);
+    assert(saved.get("item") != nullptr);
+    assert(saved.get("weapon") == nullptr);
+
+    auto loaded = std::make_shared<ThrownTrident>();
+    loaded->readAdditionalSaveData(saved);
+    assert(loaded->loyalty == 3);
+    assert(loaded->foil);
+    assert(loaded->entityData().get<std::int8_t>(ThrownTrident::kDataLoyaltyId) ==
+           3);
+    assert(!loaded->firedFromWeapon().has_value());
+
+    // Entity hit triggers Channeling lightning & Loyalty return from pickupItemStack_.
+    auto target = createMob(world, "minecraft:cow");
+    assert(target != nullptr);
+    target->setNoAi(true);
+    target->setPos({5.5, 64.0, 2.5});
+    world.addEntity(target);
+
+    loaded->setPos({4.0, 65.0, 2.5});
+    loaded->setDeltaMovement(2.5, 0.0, 0.0);
+    world.addEntity(loaded);
+    world.tick();
+
+    int bolts = 0;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<LightningBolt *>(e.get()))
+        ++bolts;
+    }
+    assert(bolts == 1);
+    world.tick();
+    assert(loaded->noPhysics || loaded->isRemoved());
+
+    // Lightning-rod hit also triggers Channeling from NBT-loaded pickupItemStack_.
+    world.setBlock({10, 64, 6}, Blocks::LIGHTNING_ROD.defaultState(), 3);
+    auto rodLoaded = std::make_shared<ThrownTrident>();
+    rodLoaded->readAdditionalSaveData(saved);
+    rodLoaded->setPos({10.5, 65.5, 5.2});
+    rodLoaded->setDeltaMovement(0.0, -0.6, 0.8);
+    world.addEntity(rodLoaded);
+    for (int t = 0; t < 4; ++t)
+      world.tick();
+    int boltsAfterRod = 0;
+    for (const auto &e : world.entities) {
+      if (dynamic_cast<LightningBolt *>(e.get()))
+        ++boltsAfterRod;
+    }
+    assert(boltsAfterRod >= 2);
+  }
+
+  // 5. B-P1-15: ThrownEgg copies chicken variant (brown->warm, blue->cold,
+  // explicit component) and aborts hatching when baby chicken cannot fit.
+  {
+    auto testEggVariant = [](ItemStack stack, std::string_view expectedVariant) {
+      World world;
+      world.setSeed(26101);
+      world.loadChunk(0, 0);
+      buildFloor(world, 63);
+      int hatched = 0;
+      for (int i = 0; i < 64; ++i) {
+        auto egg = std::make_shared<ThrownEgg>();
+        egg->item = stack;
+        egg->setPos({4.5, 64.2, 4.5});
+        egg->setDeltaMovement(0.0, -1.0, 0.0);
+        world.addEntity(egg);
+        world.tick();
+      }
+      for (const auto &e : world.entities) {
+        if (e && !e->isRemoved() && e->typeName() == "minecraft:chicken") {
+          ++hatched;
+          assert(e->extraNbt && e->extraNbt->isCompound());
+          const nbt::Tag *v = e->extraNbt->get("variant");
+          assert(v != nullptr && v->isString() &&
+                 v->asStringView() == expectedVariant);
+        }
+      }
+      assert(hatched >= 1);
+    };
+
+    testEggVariant(itemStack("minecraft:brown_egg", 1), "minecraft:warm");
+    testEggVariant(itemStack("minecraft:blue_egg", 1), "minecraft:cold");
+    ItemComponentData explicitComp;
+    explicitComp.extraComponents["minecraft:chicken/variant"] =
+        nbt::Tag::makeString("minecraft:cold");
+    testEggVariant(
+        withItemComponents(itemStack("minecraft:egg", 1), std::move(explicitComp)),
+        "minecraft:cold");
+
+    // Fully enclosed stone blocks leave no room for a baby chicken -> 0 hatched.
+    World tightWorld;
+    tightWorld.setSeed(26102);
+    tightWorld.loadChunk(0, 0);
+    for (int x = 3; x <= 5; ++x)
+      for (int y = 63; y <= 66; ++y)
+        for (int z = 3; z <= 5; ++z)
+          tightWorld.setBlock({x, y, z}, defaultState("stone"), 3);
+    for (int i = 0; i < 64; ++i) {
+      auto egg = std::make_shared<ThrownEgg>();
+      egg->setPos({4.5, 64.5, 4.5});
+      egg->setDeltaMovement(0.0, -0.5, 0.0);
+      tightWorld.addEntity(egg);
+      tightWorld.tick();
+    }
+    int tightChicks = 0;
+    for (const auto &e : tightWorld.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:chicken")
+        ++tightChicks;
+    }
+    assert(tightChicks == 0);
+  }
+
+  // 6. B-P1-17: ThrownEnderpearl dismounts riding owner, preserves velocity,
+  // resets fallDistance & current impulse context, and applies 5.0 EnderPearl dmg.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.setBlock({10, 65, 4}, defaultState("stone"), 3);
+
+    auto boat = std::make_shared<Boat>(world, Vec3{2.5, 64.0, 4.5});
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 4.5}, "Blinker");
+    player->creative = false;
+    world.addEntity(boat);
+    world.addEntity(player);
+    assert(player->startRiding(*boat, true));
+    player->setDeltaMovement(0.75, 0.25, -0.5);
+    player->fallDistance = 12.0;
+    player->setIgnoreFallDamageFromCurrentImpulse(true, Vec3{2.5, 64.0, 4.5});
+
+    auto pearl = std::make_shared<ThrownEnderpearl>();
+    pearl->setOwner(player.get());
+    pearl->setNoGravity(true);
+    pearl->setPos({8.5, 65.5, 4.5});
+    pearl->oldPosition = {8.5, 65.5, 4.5};
+    pearl->setDeltaMovement(2.0, 0.0, 0.0);
+    world.addEntity(pearl);
+    pearl->tick(world);
+
+    assert(pearl->isRemoved());
+    assert(!player->isPassenger());
+    assert(std::abs(player->deltaMovement.x - 0.75) < 1e-6);
+    assert(std::abs(player->deltaMovement.y - 0.25) < 1e-6);
+    assert(std::abs(player->deltaMovement.z - (-0.5)) < 1e-6);
+    assert(player->fallDistance == 0.0);
+    assert(!player->isIgnoringFallDamageFromCurrentImpulse());
+    assert(player->currentImpulseImpactPos().lengthSqr() < 1e-12);
+    assert(std::abs(player->health() - 15.0f) < 1e-4f);
+  }
+
+  // 7. B-P1-20: Active deflection assigns explicit newOwner (including nullptr
+  // clearing previous owner), while passive deflection preserves owner.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    auto ghast = createMob(world, "minecraft:ghast");
+    assert(ghast != nullptr);
+    ghast->setNoAi(true);
+    ghast->setPos({0.5, 70.0, 4.5});
+    world.addEntity(ghast);
+
+    auto fb = std::make_shared<LargeFireball>(1);
+    fb->setOwner(ghast.get());
+    fb->setPos({6.0, 65.0, 4.5});
+    fb->assignDirectionalMovement({-1.0, 0.0, 0.0}, 0.2);
+    world.addEntity(fb);
+    assert(fb->getOwner(world) == ghast.get());
+
+    // Ownerless snowball redirects fireball -> clears Ghast owner to nullptr.
+    auto snowball = std::make_shared<Snowball>();
+    snowball->setNoGravity(true);
+    snowball->setPos({4.0, 65.5, 4.5});
+    snowball->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(snowball);
+    snowball->tick(world);
+    assert(fb->getOwner(world) == nullptr);
+    assert(std::abs(fb->accelerationPower() - 0.1) < 1e-6);
+
+    // Explicit deflector != newOwner: aims along player look while setting owner=nullptr.
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 4.5}, "Aim");
+    player->yaw = -90.0f; // +X
+    player->pitch = 0.0f;
+    world.addEntity(player);
+    fb->setOwner(ghast.get());
+    assert(fb->deflect(world, ProjectileDeflection::AimDeflect, player.get(),
+                       nullptr, true));
+    assert(fb->deltaMovement.x > 0.5);
+    assert(fb->getOwner(world) == nullptr);
+
+    // Passive deflection keeps previous owner.
+    fb->setOwner(ghast.get());
+    assert(fb->deflect(world, ProjectileDeflection::Reverse, player.get(),
+                       nullptr, false));
+    assert(fb->getOwner(world) == ghast.get());
+  }
+
+  // 8. N-P1-1: AbstractArrow persists "weapon" independently of "item" in NBT.
+  {
+    Arrow src;
+    src.setPickupItemStack(itemStack(Items::ARROW, 1));
+    src.setFiredFromWeapon(
+        withItemEnchantment(itemStack(Items::BOW, 1), "minecraft:power", 5));
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    src.addAdditionalSaveData(tag);
+    assert(tag.get("item") != nullptr);
+    assert(tag.get("weapon") != nullptr);
+
+    Arrow restored;
+    restored.readAdditionalSaveData(tag);
+    assert(restored.pickupItemStack().is(Items::ARROW));
+    assert(restored.firedFromWeapon().has_value());
+    assert(restored.firedFromWeapon()->is(Items::BOW));
+    assert(restored.firedFromWeapon()->enchantmentLevel("minecraft:power") == 5);
+  }
+
+  // 9. N-P1-2: Tipped Arrow derives effects, color, duration scale, and decay
+  // from pickupItemStack_.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    // 9a. Custom potion_duration_scale = 0.5f via NBT round-trip.
+    ItemStack basePoison =
+        makePotionStack("minecraft:tipped_arrow", "poison", 1);
+    ItemComponentData scaledComp = *basePoison.components;
+    scaledComp.extraComponents["minecraft:potion_duration_scale"] =
+        nbt::Tag::makeFloat(0.5f);
+    ItemStack halfPoison =
+        withItemComponents(itemStack(Items::TIPPED_ARROW, 1), std::move(scaledComp));
+
+    Arrow src;
+    src.setPickupItemStack(halfPoison);
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    src.addAdditionalSaveData(tag);
+
+    auto loaded = std::make_shared<Arrow>();
+    loaded->readAdditionalSaveData(tag);
+    assert(loaded->effectColor == potionContentsColor(halfPoison));
+    assert(loaded->entityData().get<std::int32_t>(Arrow::kDataEffectColorId) ==
+           loaded->effectColor);
+
+    auto victim = createMob(world, "minecraft:villager");
+    assert(victim != nullptr);
+    victim->setNoAi(true);
+    victim->setPos({5.0, 64.0, 4.5});
+    world.addEntity(victim);
+
+    loaded->setNoGravity(true);
+    loaded->setPos({3.0, 65.0, 4.5});
+    loaded->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(loaded);
+    world.tick();
+    const MobEffectInstance *pois = victim->getEffect(MobEffectId::Poison);
+    assert(pois != nullptr);
+    // minecraft:poison is 900 ticks; 900 * 0.5 = 450 ticks (allowing 1 tick elapsed).
+    assert(pois->duration >= 449 && pois->duration <= 450);
+
+    // 9b. addEffect promotes plain arrow to tipped_arrow and survives NBT round-trip.
+    Arrow strayArrow;
+    strayArrow.addEffect(MobEffectInstance{MobEffectId::Slowness, 600, 0});
+    assert(strayArrow.pickupItemStack().is(Items::TIPPED_ARROW));
+    assert(strayArrow.effectColor != -1);
+    nbt::Tag strayTag = nbt::Tag::makeCompound();
+    strayArrow.addAdditionalSaveData(strayTag);
+    auto restoredStray = std::make_shared<Arrow>();
+    restoredStray->readAdditionalSaveData(strayTag);
+    assert(restoredStray->effectColor == strayArrow.effectColor);
+    assert(std::abs(restoredStray->potionDurationScale() - 1.0f) < 1e-6f);
+
+    // 9c. Decay after inGroundTime >= 600 replaces pickupItemStack_ with plain ARROW.
+    auto decayArrow = std::make_shared<Arrow>();
+    decayArrow->setPickupItemStack(
+        makePotionStack("minecraft:tipped_arrow", "swiftness", 1));
+    assert(decayArrow->pickupItemStack().is(Items::TIPPED_ARROW));
+    assert(decayArrow->effectColor != -1);
+    decayArrow->setPos({8.5, 64.05, 8.5});
+    decayArrow->setDeltaMovement(0.0, -0.5, 0.0);
+    world.addEntity(decayArrow);
+    for (int t = 0; t < 610; ++t)
+      decayArrow->tick(world);
+    assert(decayArrow->pickupItemStack().is(Items::ARROW));
+    assert(decayArrow->effectColor == -1);
+    assert(decayArrow->entityData().get<std::int32_t>(
+               Arrow::kDataEffectColorId) == -1);
+  }
+
+  // 10. N-P1-3: Projectile checkLeftOwner & canHitEntity respect owner's entire
+  // root vehicle tree (boat + owner + co-passenger).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5});
+    auto shooter =
+        std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "Rower");
+    auto coPassenger = createMob(world, "minecraft:villager");
+    assert(coPassenger != nullptr);
+    coPassenger->setNoAi(true);
+    coPassenger->setPos({4.5, 64.0, 4.5});
+    world.addEntity(boat);
+    world.addEntity(shooter);
+    world.addEntity(coPassenger);
+    assert(shooter->startRiding(*boat, true));
+    assert(coPassenger->startRiding(*boat, true));
+    const float coHpBefore = coPassenger->health();
+
+    // Shoot arrow inside the boat/co-passenger footprint: must NOT hit boat or
+    // co-passenger while !leftOwner.
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setOwner(shooter.get());
+    arrow->setNoGravity(true);
+    arrow->setPos({4.0, 64.5, 4.5});
+    arrow->setDeltaMovement(0.8, 0.0, 0.0);
+    world.addEntity(arrow);
+    arrow->tick(world);
+    assert(!arrow->hasLeftOwner());
+    assert(!arrow->isRemoved());
+    assert(std::abs(coPassenger->health() - coHpBefore) < 1e-6f);
+
+    // Move arrow well clear of the entire vehicle tree -> leftOwner becomes true.
+    arrow->setPos({12.0, 65.0, 4.5});
+    arrow->setDeltaMovement(0.1, 0.0, 0.0);
+    arrow->tick(world);
+    assert(arrow->hasLeftOwner());
+  }
+
+  // 11. N-P1-4: Projectiles clip against world border; arrows passively bounce
+  // on border hit instead of embedding or escaping.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    buildFloor(world, 63);
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(10.0); // bounds [-5, 5) x [-5, 5)
+
+    auto shooter =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Border");
+    world.addEntity(shooter);
+
+    // Arrow bounces passively off the +X border at x=5.0, preserving owner.
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setOwner(shooter.get());
+    arrow->setNoGravity(true);
+    arrow->setPos({4.0, 65.5, 0.5});
+    arrow->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(arrow);
+    arrow->tick(world);
+    assert(!arrow->isRemoved());
+    assert(!arrow->isInGround());
+    assert(arrow->deltaMovement.x < 0.0);
+    assert(arrow->getOwner(world) == shooter.get());
+    assert(arrow->position.x <= 5.0);
+
+    // Snowball shatters at world border instead of flying past x=5.0.
+    auto sb = std::make_shared<Snowball>();
+    sb->setNoGravity(true);
+    sb->setPos({4.0, 65.5, 1.5});
+    sb->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(sb);
+    sb->tick(world);
+    assert(sb->isRemoved());
+    assert(sb->position.x <= 5.0);
+
+    // LargeFireball explodes & discards at world border.
+    auto fb = std::make_shared<LargeFireball>(1);
+    fb->setPos({4.0, 66.5, 2.5});
+    fb->assignDirectionalMovement({1.0, 0.0, 0.0}, 0.1);
+    fb->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(fb);
+    fb->tick(world);
+    assert(fb->isRemoved());
+    assert(fb->position.x <= 5.0);
+
+    // WindCharge bursts & discards at world border.
+    auto wc = std::make_shared<WindCharge>();
+    wc->setPos({4.0, 65.5, 3.5});
+    wc->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(wc);
+    wc->tick(world);
+    assert(wc->isRemoved());
+    assert(wc->position.x <= 5.0);
+
+    // ShulkerBullet destroys at world border.
+    auto bullet = std::make_shared<ShulkerBullet>();
+    bullet->setNoGravity(true);
+    bullet->setPos({4.0, 65.5, -1.5});
+    bullet->setDeltaMovement(3.0, 0.0, 0.0);
+    world.addEntity(bullet);
+    bullet->tick(world);
+    assert(bullet->isRemoved());
+  }
+}
 } // namespace
 
 int main() {
@@ -2204,5 +2760,6 @@ int main() {
   testProjectiles26_1ParityP1();
   testTrackBP1P2PhysicsProjectileVehicleParity();
   testBatch1Worker4TrackBReauditParity();
+  testBatch2Worker1ProjectileReauditParity();
   return 0;
 }

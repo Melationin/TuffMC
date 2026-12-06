@@ -77,15 +77,17 @@ bool AbstractHurtingProjectile::hurtServer(World &world,
                                            const DamageSource &source,
                                            float damage) {
   (void)damage;
-  if (!isDeflectable() || isRemoved()) {
+  if (!isDeflectable() || isRemoved() ||
+      source.kind == DamageKind::Projectile) {
     return false;
   }
-  Entity *attacker =
+  Entity *deflector =
       source.causingEntity ? source.causingEntity : source.directEntity;
-  if (attacker == nullptr) {
+  if (deflector == nullptr) {
     return false;
   }
-  return deflect(world, ProjectileDeflection::AimDeflect, attacker, true);
+  return deflect(world, ProjectileDeflection::AimDeflect, deflector,
+                 source.causingEntity, true);
 }
 
 void AbstractHurtingProjectile::onDeflection(bool byAttack) {
@@ -117,8 +119,12 @@ void AbstractHurtingProjectile::tick(World &world) {
   setDeltaMovement((movement + dir * accelerationPower_) * inertia);
 
   const Vec3 currentPos = position;
-  Vec3 nextPos = currentPos + deltaMovement;
-  const BlockHitResult blockHit = world.clipBlock(currentPos, nextPos, false);
+  const Vec3 rawNextPos = currentPos + deltaMovement;
+  Vec3 nextPos = rawNextPos;
+  const BlockHitResult blockHit =
+      world.clipBlockIncludingBorder(currentPos, rawNextPos, false, this);
+  const bool borderHit =
+      isWorldBorderClipHit(world, currentPos, rawNextPos, blockHit);
   if (blockHit.hit) {
     nextPos = blockHit.location;
   }
@@ -149,7 +155,7 @@ void AbstractHurtingProjectile::tick(World &world) {
   if (entityHit.has_value()) {
     hitTargetOrDeflectSelf(world, *entityHit);
   } else if (blockHit.hit) {
-    onHitBlock(world, blockHit);
+    hitTargetOrDeflectSelf(world, blockHit, borderHit);
   }
 }
 

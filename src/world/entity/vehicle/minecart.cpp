@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
@@ -55,23 +56,17 @@ bool isDescendingRail(Vec3 movement, RailShape shape) noexcept {
   }
 }
 
-bool isWaterMobForMinecartPickup(const Entity &entity) noexcept {
-  const MobCategory cat = entity.type().category;
-  return cat == MobCategory::WaterCreature ||
-         cat == MobCategory::WaterAmbient ||
-         cat == MobCategory::UndergroundWaterCreature;
-}
-
 bool isEligibleForMinecartPickup(const Entity &entity) noexcept {
-  if (!entity.isLiving() || !entity.isAlive() || entity.isSpectator())
+  // Matches OldMinecartBehavior.java:372-377 & NewMinecartBehavior.java:515-520:
+  // excludes Player, IronGolem, AbstractMinecart, and existing passengers;
+  // does NOT exclude pushable water mobs (e.g. cod).
+  if (!entity.isAlive() || entity.isSpectator())
     return false;
   if (entity.isPlayer() || entity.isMinecart())
     return false;
   if (entity.typeName() == "minecraft:iron_golem")
     return false;
-  if (entity.isPassenger() || entity.isVehicle())
-    return false;
-  if (isWaterMobForMinecartPickup(entity))
+  if (entity.isPassenger())
     return false;
   return true;
 }
@@ -140,6 +135,44 @@ double minecartVoxelShapeMaxYBlocks(const VoxelShape &shape) noexcept {
   return maxY;
 }
 
+double minecartVoxelShapeMinYBlocks(const VoxelShape &shape) noexcept {
+  double minY = std::numeric_limits<double>::infinity();
+  for (const ShapeBox &box : shape)
+    minY = std::min(minY, box.y0 / 16.0);
+  return minY;
+}
+
+// Matches DismountHelper.findCeilingFrom (DismountHelper.java:63-78).
+double minecartFindCeilingFrom(World &world, Pos startPos, int blocks) {
+  for (int y = 0; y < blocks; ++y) {
+    const Pos cursor{startPos.x, startPos.y + y, startPos.z};
+    if (!world.isLoaded(cursor))
+      continue;
+    const VoxelShape shape =
+        collisionShape(world, cursor, world.getBlock(cursor));
+    if (!shape.empty()) {
+      return static_cast<double>(startPos.y + y) +
+             minecartVoxelShapeMinYBlocks(shape);
+    }
+  }
+  return std::numeric_limits<double>::infinity();
+}
+
+bool canMinecartHopperTakeThroughDown(const ContainerBlockEntity &src,
+                                      const ItemStack &stack, int slot) {
+  if (AbstractFurnaceBlockEntity::matchesType(src.type)) {
+    if (slot == 1)
+      return stack.is(Items::WATER_BUCKET) || stack.is(Items::BUCKET);
+    return slot == 2;
+  }
+  if (src.type == BlockEntityType::BrewingStand) {
+    if (slot < 0 || slot > 3)
+      return false;
+    return slot == 3 ? stack.is(Items::GLASS_BOTTLE) : true;
+  }
+  return true;
+}
+
 double minecartDismountBlockFloorHeight(World &world, Pos pos) {
   const VoxelShape blockShape = minecartDismountNonClimbableShape(world, pos);
   if (!blockShape.empty())
@@ -194,8 +227,8 @@ Vec3 Minecart::getPassengerAttachmentPoint(const Entity &passenger,
   return {0.0, static_cast<double>(0.1875f) * static_cast<double>(scale), 0.0};
 }
 
-Vec3 Minecart::getDismountLocationForPassenger(
-    World &world, const LivingEntity &passenger) const {
+Vec3 Minecart::getDismountLocationForPassenger(World &world,
+                                               LivingEntity &passenger) const {
   // Matches AbstractMinecart.getDismountLocationForPassenger (AbstractMinecart.java:57-59, 186-237)
   // with OldMinecartBehavior.getMotionDirection (OldMinecartBehavior.java:395-397) and
   // MinecartBehavior.getMotionDirection (MinecartBehavior.java:90-92).
@@ -258,15 +291,34 @@ Vec3 Minecart::getDismountLocationForPassenger(
               location.z + dismountAreaReach};
           if (!world.hasBlockCollision(dismountBox) &&
               world.worldBorder().isWithinBounds(dismountBox)) {
+            passenger.setPose(pose);
             return location;
           }
         }
       }
     }
   }
+
+  // Matches AbstractMinecart.java:220-235 above-vehicle ceiling fallback.
+  const double vehicleTop = boundingBox().maxY;
+  const Pos ceilingStart{vehicleBlockPos.x,
+                         static_cast<int>(std::floor(vehicleTop)),
+                         vehicleBlockPos.z};
+  for (std::size_t pi = 0; pi < poseCount; ++pi) {
+    const Pose pose = poses[pi];
+    const double poseHeight =
+        static_cast<double>(passenger.getDimensions(pose).height);
+    const int blockCoverageY = static_cast<int>(std::ceil(
+        vehicleTop - static_cast<double>(ceilingStart.y) + poseHeight));
+    const double ceilingAboveVehicle =
+        minecartFindCeilingFrom(world, ceilingStart, blockCoverageY);
+    if (vehicleTop + poseHeight <= ceilingAboveVehicle) {
+      passenger.setPose(pose);
+      break;
+    }
+  }
   return Entity::getDismountLocationForPassenger(world, passenger);
 }
-bool Minecart::ignoreExplosion(World &) const { return false; }
 void Minecart::push(Entity &entity) {
   if (entity.noPhysics || noPhysics || hasPassenger(entity))
     return;
@@ -336,10 +388,11 @@ Pos Minecart::currentBlockPosOrRailBelow(World &world) const {
 }
 double Minecart::maxSpeed(World &world) const {
   if (world.minecartImprovements) {
-    // TODO: wire GameRules.MAX_MINECART_SPEED (default 8, range 1..1000) into
-    // WorldGameRules when experimental gamerules are added.
-    constexpr double kDefaultMaxMinecartSpeed = 8.0;
-    return kDefaultMaxMinecartSpeed * (isInWater(world) ? 0.5 : 1.0) / 20.0;
+    // Matches NewMinecartBehavior.getMaxSpeed (NewMinecartBehavior.java:480-482)
+    // and GameRules.MAX_MINECART_SPEED (default 8, range [1, 1000]).
+    const int maxSpeedRule = std::clamp(world.rules.maxMinecartSpeed, 1, 1000);
+    return static_cast<double>(maxSpeedRule) * (isInWater(world) ? 0.5 : 1.0) /
+           20.0;
   }
   return isInWater(world) ? 0.2 : 0.4;
 }
@@ -469,8 +522,7 @@ bool Minecart::pickupEntitiesNew(World &world, const Aabb &hitbox) {
   const std::uint8_t mask =
       static_cast<std::uint8_t>(EntitySectionFlag::Pushable);
   world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
-    if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
-        entity.isPushable()) {
+    if (&entity != this && world.isEntityPushableBy(*this, entity)) {
       candidates.push_back(&entity);
     }
   });
@@ -493,8 +545,7 @@ bool Minecart::pushEntitiesNew(World &world, const Aabb &hitbox) {
         static_cast<std::uint8_t>(EntitySectionFlag::Pushable) |
         static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
     world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
-      if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
-          entity.isPushable()) {
+      if (&entity != this && world.isEntityPushableBy(*this, entity)) {
         candidates.push_back(&entity);
       }
     });
@@ -502,8 +553,7 @@ bool Minecart::pushEntitiesNew(World &world, const Aabb &hitbox) {
       if (!entity || entity->isRemoved())
         continue;
       if (entity->isPlayer() || entity->typeName() == "minecraft:iron_golem" ||
-          entity->isMinecart() || isVehicle() || entity->isPassenger() ||
-          !isEligibleForMinecartPickup(*entity)) {
+          entity->isMinecart() || isVehicle() || entity->isPassenger()) {
         entity->push(*this);
         pushed = true;
       }
@@ -692,7 +742,36 @@ void Minecart::tickNewBehavior(World &world) {
           newDelta = sloped;
         }
       }
-      // 2. Halt track
+      // 2. Player rider input (first iteration only, before halt track;
+      //    matches NewMinecartBehavior.java:316-322, 365-380).
+      if (iter.firstIteration) {
+        Vec3 playerInputMovement = newDelta;
+        if (auto firstPass = getFirstPassenger();
+            firstPass && firstPass->isPlayer()) {
+          if (const auto *player =
+                  dynamic_cast<const ServerPlayer *>(firstPass.get())) {
+            Vec3 moveIntent = pendingRiderInput;
+            if (moveIntent.lengthSqr() <= 0.0) {
+              moveIntent = player->knownSpeed();
+            }
+            if (moveIntent.lengthSqr() > 0.0) {
+              const Vec3 riderMovement = normalizeVanilla(moveIntent);
+              const double ownDist = newDelta.horizontalDistanceSqr();
+              if (riderMovement.lengthSqr() > 0.0 && ownDist < 0.01) {
+                const Vec3 horizDir =
+                    normalizeVanilla({riderMovement.x, 0.0, riderMovement.z});
+                playerInputMovement = newDelta + horizDir * 0.001;
+              }
+            }
+          }
+        }
+        if (playerInputMovement.horizontalDistanceSqr() !=
+            newDelta.horizontalDistanceSqr()) {
+          iter.hasHalted = true;
+          newDelta = playerInputMovement;
+        }
+      }
+      // 3. Halt track
       if (!iter.hasHalted && currentState.is(Blocks::POWERED_RAIL) &&
           !poweredOf(currentState)) {
         const Vec3 halted =
@@ -702,7 +781,7 @@ void Minecart::tickNewBehavior(World &world) {
           newDelta = halted;
         }
       }
-      // 3. Natural slowdown + maxSpeed (first iteration only)
+      // 4. Natural slowdown + maxSpeed (first iteration only)
       if (iter.firstIteration) {
         newDelta = naturalSlowdown(world, newDelta);
         if (newDelta.lengthSqr() > 0.0) {
@@ -1021,8 +1100,7 @@ void Minecart::pushAndPickupEntities(World &world) {
         static_cast<std::uint8_t>(EntitySectionFlag::Pushable) |
         static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
     world.forEachEntityInFlags(hitbox, mask, [&](Entity &entity) {
-      if (&entity != this && !entity.isRemoved() && !entity.isSpectator() &&
-          entity.isPushable()) {
+      if (&entity != this && world.isEntityPushableBy(*this, entity)) {
         candidates.push_back(&entity);
       }
     });
@@ -1149,18 +1227,48 @@ bool MinecartHopper::suckInItems(World &world) {
   const Pos abovePos{static_cast<int>(std::floor(position.x)),
                      static_cast<int>(std::floor(position.y + 1.0 + 0.5)),
                      static_cast<int>(std::floor(position.z))};
-  if (auto container = world.containerEntity(abovePos)) {
-    for (int i = 0; i < container->containerSize(); ++i) {
-      const ItemStack original = container->getItem(i);
-      if (original.empty())
-        continue;
-      ItemStack single = container->removeItem(i, 1);
+  if (ResolvedContainerView src = resolveContainerView(world, abovePos, true);
+      src.valid()) {
+    auto tryTakeSlot = [&](int slot) -> bool {
+      const int firstSize = src.first->containerSize();
+      ContainerBlockEntity &be = slot < firstSize ? *src.first : *src.second;
+      const int localSlot = slot < firstSize ? slot : slot - firstSize;
+      const ItemStack original = be.getItem(localSlot);
+      if (original.empty() ||
+          !canMinecartHopperTakeThroughDown(be, original, localSlot)) {
+        return false;
+      }
+      ItemStack single = be.removeItem(localSlot, 1);
       ItemStack rem = addItemToContainer(world, single);
       if (rem.empty()) {
-        container->setChanged(world);
+        be.setChanged(world);
         return true;
       }
-      container->setItem(i, original);
+      be.setItem(localSlot, original);
+      return false;
+    };
+    if (src.first && !src.second &&
+        AbstractFurnaceBlockEntity::matchesType(src.first->type)) {
+      static constexpr std::array<int, 2> kFurnaceSlotsForDown{2, 1};
+      for (int slot : kFurnaceSlotsForDown) {
+        if (tryTakeSlot(slot))
+          return true;
+      }
+      return false;
+    }
+    if (src.first && !src.second &&
+        src.first->type == BlockEntityType::BrewingStand) {
+      static constexpr std::array<int, 4> kBrewingSlotsForDown{0, 1, 2, 3};
+      for (int slot : kBrewingSlotsForDown) {
+        if (tryTakeSlot(slot))
+          return true;
+      }
+      return false;
+    }
+    const int size = src.size();
+    for (int i = 0; i < size; ++i) {
+      if (tryTakeSlot(i))
+        return true;
     }
     return false;
   }
@@ -1191,6 +1299,8 @@ bool MinecartHopper::suckInItems(World &world) {
 MinecartTNT::MinecartTNT(World &world, Vec3 pos)
     : Minecart(world, pos, "minecraft:tnt_minecart") {}
 
+MinecartTNT::~MinecartTNT() = default;
+
 void MinecartTNT::primeFuse() {
   fuse = 80;
 }
@@ -1201,12 +1311,17 @@ void MinecartTNT::primeFuse(World &world, const DamageSource *source) {
   if (!world.rules.tntExplodes)
     return;
   fuse = 80;
-  if (source != nullptr && !hasIgnitionSource_) {
-    hasIgnitionSource_ = true;
-    if (source->causingEntity != nullptr)
-      ignitionCausingEntity_ = source->causingEntity->weak_from_this();
-    else
+  // Matches MinecartTNT.primeFuse (MinecartTNT.java:155-157): retain the full
+  // ignition DamageSource and keep the causing entity alive through the fuse.
+  if (source != nullptr && !ignitionSource_) {
+    ignitionSource_ = std::make_unique<DamageSource>(
+        DamageSource::fromKind(DamageKind::Explosion, source->causingEntity,
+                               this));
+    if (source->causingEntity != nullptr && source->causingEntity != this) {
+      ignitionCausingEntity_ = source->causingEntity->weak_from_this().lock();
+    } else {
       ignitionCausingEntity_.reset();
+    }
   }
   world.broadcastEntityEvent(*this, EntityEvent::EatGrass);
   if (!isSilent()) {
@@ -1232,19 +1347,14 @@ void MinecartTNT::explode(World &world, double speedSqr,
       explosionPowerBase +
       explosionSpeedFactor *
           static_cast<float>(world.random.nextDouble() * 1.5 * clampedSpeed);
-  std::optional<DamageSource> storedSource;
-  const DamageSource *effectiveSource = overrideSource;
-  if (!effectiveSource && hasIgnitionSource_) {
-    auto causing = ignitionCausingEntity_.lock();
-    storedSource = DamageSource::fromKind(
-        DamageKind::Explosion,
-        (causing && !causing->isRemoved()) ? causing.get() : nullptr, this);
-    effectiveSource = &*storedSource;
-  }
+  const DamageSource *effectiveSource =
+      overrideSource ? overrideSource : ignitionSource_.get();
   // 源码对照 `MinecartTNT.java:103-123, 171-189`：仅当已点燃（`isPrimed()` 即 `fuse > -1`）时保护铁轨及其下方支撑方块；
   // 未点燃的高速碰撞/摔落瞬爆不会置 `fuse = 0`，因此会正常炸毁铁轨。
   world.explode(this, position, power, false, effectiveSource,
                 ExplosionInteraction::Tnt);
+  ignitionSource_.reset();
+  ignitionCausingEntity_.reset();
   discard();
 }
 
@@ -2061,6 +2171,130 @@ parseMinecartCustomSpawnRules(const nbt::Tag &spawnData) {
                                   skyRange->first, skyRange->second};
 }
 
+std::optional<EquipmentSlot>
+parseMinecartSpawnerEquipSlotName(std::string_view name) noexcept {
+  if (name == "mainhand")
+    return EquipmentSlot::MainHand;
+  if (name == "offhand")
+    return EquipmentSlot::OffHand;
+  if (name == "feet")
+    return EquipmentSlot::Feet;
+  if (name == "legs")
+    return EquipmentSlot::Legs;
+  if (name == "chest")
+    return EquipmentSlot::Chest;
+  if (name == "head")
+    return EquipmentSlot::Head;
+  if (name == "body")
+    return EquipmentSlot::Body;
+  if (name == "saddle")
+    return EquipmentSlot::Saddle;
+  return std::nullopt;
+}
+
+std::optional<EquipmentSlot>
+minecartSpawnerEquipSlotFromKind(EquipSlotKind kind) noexcept {
+  switch (kind) {
+  case EquipSlotKind::MainHand:
+    return EquipmentSlot::MainHand;
+  case EquipSlotKind::OffHand:
+    return EquipmentSlot::OffHand;
+  case EquipSlotKind::Feet:
+    return EquipmentSlot::Feet;
+  case EquipSlotKind::Legs:
+    return EquipmentSlot::Legs;
+  case EquipSlotKind::Chest:
+    return EquipmentSlot::Chest;
+  case EquipSlotKind::Head:
+    return EquipmentSlot::Head;
+  case EquipSlotKind::Body:
+    return EquipmentSlot::Body;
+  case EquipSlotKind::Saddle:
+    return EquipmentSlot::Saddle;
+  default:
+    return std::nullopt;
+  }
+}
+
+void applyMinecartSpawnerEquipment(World &world, Mob &mob,
+                                   const nbt::Tag &spawnData) {
+  // Matches SpawnData.equipment + Mob.equip + EquipmentUser.equip
+  // (SpawnData.java:22, EquipmentTable.java:13-45, EquipmentUser.java:21-70).
+  if (!spawnData.isCompound())
+    return;
+  const nbt::Tag *equipTag = spawnData.get("equipment");
+  if (!equipTag || !equipTag->isCompound())
+    return;
+  const nbt::Tag *lootTableTag = equipTag->get("loot_table");
+  if (!lootTableTag || !lootTableTag->isString() ||
+      lootTableTag->asStringView().empty()) {
+    return;
+  }
+  const LootTable *table =
+      world.lootTables().find(lootTableTag->asStringView());
+  if (!table)
+    return;
+
+  std::array<std::optional<float>,
+             static_cast<std::size_t>(EquipmentSlot::Count)>
+      dropChances{};
+  if (const nbt::Tag *chancesTag = equipTag->get("slot_drop_chances")) {
+    if (chancesTag->isNumeric()) {
+      const float chance = static_cast<float>(
+          chancesTag->isInteger() ? static_cast<double>(chancesTag->asNumber())
+                                  : chancesTag->asReal());
+      dropChances.fill(chance);
+    } else if (chancesTag->isCompound()) {
+      for (const auto &[key, val] : chancesTag->asCompound()) {
+        if (!val.isNumeric())
+          continue;
+        const auto slotOpt = parseMinecartSpawnerEquipSlotName(key);
+        if (!slotOpt)
+          continue;
+        const float chance = static_cast<float>(
+            val.isInteger() ? static_cast<double>(val.asNumber())
+                            : val.asReal());
+        dropChances[static_cast<std::size_t>(*slotOpt)] = chance;
+      }
+    }
+  }
+
+  LootParams params;
+  params.world = &world;
+  params.origin = mob.position;
+  params.thisEntity = &mob;
+  const std::vector<ItemStack> possibleEquipment =
+      table->getRandomItems(params, 0);
+  std::array<bool, static_cast<std::size_t>(EquipmentSlot::Count)> inserted{};
+  for (ItemStack toEquip : possibleEquipment) {
+    if (toEquip.empty())
+      continue;
+    std::optional<EquipmentSlot> resolved;
+    const EquipSlotKind eqKind =
+        toEquip.item() ? toEquip.item()->equipSlot() : EquipSlotKind::None;
+    if (eqKind != EquipSlotKind::None) {
+      if (const auto mapped = minecartSpawnerEquipSlotFromKind(eqKind)) {
+        if (!inserted[static_cast<std::size_t>(*mapped)])
+          resolved = *mapped;
+      }
+    } else if (!inserted[static_cast<std::size_t>(EquipmentSlot::MainHand)]) {
+      resolved = EquipmentSlot::MainHand;
+    }
+    if (!resolved)
+      continue;
+    const EquipmentSlot slot = *resolved;
+    if (slot != EquipmentSlot::MainHand && slot != EquipmentSlot::OffHand &&
+        toEquip.count > 1) {
+      toEquip.count = 1;
+    }
+    mob.setItemSlot(slot, std::move(toEquip));
+    if (const auto &chance = dropChances[static_cast<std::size_t>(slot)]) {
+      mob.setDropChance(slot, *chance);
+    }
+    inserted[static_cast<std::size_t>(slot)] = true;
+  }
+}
+
 } // namespace
 
 MinecartSpawnerEntity::MinecartSpawnerEntity(World &world, Vec3 pos)
@@ -2212,11 +2446,15 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
         entityTag.put("id", nbt::Tag::makeString(entId));
       injectMissingMinecartSpawnerPositions(entityTag, spawnPos);
       auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
-      if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity)
+      if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity) {
         spawned = std::move(decoded.entity);
+      } else {
+        // Matches BaseSpawner.java:130-137: failed entity decode resets delay
+        // and returns without falling back to an unconfigured default entity.
+        resetDelay(world);
+        return;
+      }
     }
-    if (!spawned)
-      spawned = createEntityById(world, entId, spawnPos);
     if (!spawned) {
       resetDelay(world);
       return;
@@ -2257,6 +2495,7 @@ void MinecartSpawnerEntity::tickSpawner(World &world) {
       if (hasNoConfig) {
         mob->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Spawner);
       }
+      applyMinecartSpawnerEquipment(world, *mob, *spawnData);
     }
 
     if (!world.addEntity(spawned)) {

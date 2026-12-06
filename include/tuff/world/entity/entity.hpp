@@ -686,7 +686,8 @@ public:
 
   // 骑乘与载具树接口（对应原版 `Entity.java:2322-2472`）。
   void rideTick(World &world);
-  void positionRider(Entity &passenger);
+  virtual void positionRider(Entity &passenger);
+  virtual void onPassengerTurned(Entity &passenger) { (void)passenger; }
   virtual Vec3 getVehicleAttachmentPoint(const Entity &vehicle) const;
   virtual Vec3 getPassengerRidingPosition(const Entity &passenger) const;
   virtual Vec3 getPassengerAttachmentPoint(const Entity &passenger,
@@ -696,7 +697,7 @@ public:
                            bool sendEvent = true);
   virtual void stopRiding();
   virtual Vec3 getDismountLocationForPassenger(World &world,
-                                               const LivingEntity &passenger) const;
+                                               LivingEntity &passenger) const;
   void removeVehicle();
   void ejectPassengers();
   void unRide();
@@ -719,6 +720,9 @@ public:
   virtual std::shared_ptr<Entity> getControllingPassenger() const {
     return {};
   }
+  // 26.1 Entity.isClientAuthoritative / isLocalInstanceAuthoritative (Entity.java:3518-3530).
+  virtual bool isClientAuthoritative() const;
+  bool isLocalInstanceAuthoritative() const;
   Entity &getRootVehicle();
   const Entity &getRootVehicle() const;
   bool hasPassenger(const Entity &e) const;
@@ -802,8 +806,6 @@ protected:
   /// 当姿态或尺度变化导致碰撞箱变大时，尝试将实体挤出卡住的方块空间。
   bool fudgePositionAfterSizeChange(World &world,
                                     const EntityDimensions &previous);
-  bool isClientAuthoritative() const;
-  bool isLocalInstanceAuthoritative() const;
   bool removed_ = false;
   bool unloading_ = false;
   bool firstTick_ = true;

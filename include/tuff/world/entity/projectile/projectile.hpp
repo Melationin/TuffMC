@@ -43,19 +43,39 @@ public:
   virtual int targetBlockPulseTicks() const { return 8; }
   /// 对齐 26.1 `Projectile.getDimensionChangingDelay()`（`Projectile.java:386-389`）：弹射物传送门冷却为 2 刻。
   int dimensionChangingDelay() const override { return 2; }
+  /// 对齐 26.1 `Projectile.calculateHorizontalHurtKnockbackDirection`（`Projectile.java:380-384`）：
+  /// 始终返回当前水平速度 `(dx, dz)`（垂直入射时返回 `(0, 0)`，由 `LivingEntity::hurtServer` 走随机方向分支）。
+  std::optional<std::pair<double, double>>
+  calculateHorizontalHurtKnockbackDirection(
+      const LivingEntity &victim, const DamageSource &source) const override;
   bool isPickable() const override {
     return !isRemoved() &&
            tagBundle().hasTag(typeName(),
                               EntityTypeTag::RedirectableProjectile);
   }
+  /// 对齐 26.1 `Projectile.deflect`（`Projectile.java:272-282`）：
+  /// 显式传递 `newOwner`（独立于瞄准/偏转者 `deflectingEntity`）；主动偏转（`byAttack == true`）
+  /// 始终写入 `setOwner(newOwner)`（含 `nullptr` 清空旧发射者），被动偏转保持原发射者不变。
   virtual bool deflect(World &world, ProjectileDeflection deflection,
-                       Entity *deflectingEntity, bool byAttack = false);
+                       const Entity *deflectingEntity, const Entity *newOwner,
+                       bool byAttack);
+  bool deflect(World &world, ProjectileDeflection deflection,
+               Entity *deflectingEntity, bool byAttack = false) {
+    return deflect(world, deflection, deflectingEntity,
+                   byAttack ? deflectingEntity : getOwner(world), byAttack);
+  }
   bool tryDeflectEntityHit(World &world, const EntityHitResult &hit);
   ProjectileDeflection hitTargetOrDeflectSelf(World &world,
                                               const EntityHitResult &hit);
+  ProjectileDeflection hitTargetOrDeflectSelf(World &world,
+                                              const BlockHitResult &hit,
+                                              bool isWorldBorderHit = false);
+  static bool isWorldBorderClipHit(World &world, Vec3 from, Vec3 to,
+                                   const BlockHitResult &hit);
 
 protected:
   void checkLeftOwner(World &world);
+  virtual bool shouldBounceOnWorldBorder() const { return false; }
   virtual void onDeflection(bool byAttack) { (void)byAttack; }
   void updateRotation();
   virtual bool canHitEntity(const Entity &target) const;
@@ -126,7 +146,14 @@ public:
   const std::optional<ItemStack> &firedFromWeapon() const noexcept {
     return firedFromWeapon_;
   }
-  void setPickupItemStack(ItemStack item) {
+  /// 对齐 26.1 `AbstractArrow.getWeaponItem()`：普通箭矢返回发射武器 `firedFromWeapon_`，
+  /// `ThrownTrident` 覆写为返回自身 `pickupItemStack_`。
+  virtual const ItemStack *weaponItem() const noexcept {
+    return (firedFromWeapon_ && !firedFromWeapon_->empty())
+               ? &(*firedFromWeapon_)
+               : nullptr;
+  }
+  virtual void setPickupItemStack(ItemStack item) {
     pickupItemStack_ = std::move(item);
     if (!pickupItemStack_.empty())
       pickupItemStack_.count = 1;
@@ -137,6 +164,13 @@ public:
   int shakeTime = 0;
 
 protected:
+  bool shouldBounceOnWorldBorder() const override { return true; }
+  bool canHitEntity(const Entity &target) const override;
+  virtual std::vector<EntityHitResult>
+  findHitEntities(World &world, Vec3 from, Vec3 to) const;
+  ProjectileDeflection
+  hitTargetsOrDeflectSelf(World &world,
+                          const std::vector<EntityHitResult> &hits);
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
   virtual ItemStack defaultPickupItem() const;
@@ -163,7 +197,6 @@ private:
   int inGroundTime_ = 0;
   int life_ = 0;
   double baseDamage_ = 2.0;
-  bool lastHitRejected_ = false;
   std::optional<Pos> inBlockPos_;
   std::optional<BlockState> inBlockState_;
   std::optional<ItemStack> firedFromWeapon_;
@@ -172,7 +205,8 @@ private:
   phmap::flat_hash_set<int> piercingIgnoreIds_;
 };
 
-/// 普通箭与药水箭（`minecraft:arrow`），通过 `effectColor` 区分药水粒子颜色（-1 表示无药水）。
+/// 普通箭与药水箭（`minecraft:arrow`），以 `pickupItemStack_` 的 `potion_contents` 为单一真源，
+/// 同步计算药水粒子颜色（`kDataEffectColorId`）、时长缩放与插地 600 刻退化。
 class Arrow final : public AbstractArrow {
 public:
   static constexpr std::uint8_t kDataEffectColorId = 11;
@@ -180,14 +214,18 @@ public:
   Arrow();
   void tick(World &world) override;
   void syncDataFields() override;
-  void addEffect(MobEffectInstance effect) {
-    customEffects.push_back(std::move(effect));
-  }
+  void setPickupItemStack(ItemStack item) override;
+  void addEffect(MobEffectInstance effect);
+  float potionDurationScale() const noexcept;
   int effectColor = -1;
   std::vector<MobEffectInstance> customEffects;
 
 protected:
   void doPostHurtEffects(World &world, LivingEntity &target) override;
+
+private:
+  void refreshPotionStateFromPickupStack(bool recordMirror);
+  std::vector<MobEffectInstance> mirroredFromPickup_;
 };
 
 /// 光灵箭（`minecraft:spectral_arrow`），命中目标后施加发光效果（默认持续 `duration` = 200 刻）。
@@ -213,6 +251,8 @@ public:
   ThrownTrident();
   void tick(World &world) override;
   void syncDataFields() override;
+  void setPickupItemStack(ItemStack item) override;
+  const ItemStack *weaponItem() const noexcept override;
   void playerTouch(World &world, ServerPlayer &player) override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -227,6 +267,8 @@ public:
 protected:
   double waterInertia() const override { return 0.99; }
   bool canHitEntity(const Entity &target) const override;
+  std::vector<EntityHitResult>
+  findHitEntities(World &world, Vec3 from, Vec3 to) const override;
   bool shouldDespawnOnLife() const override;
   ItemStack defaultPickupItem() const override;
   bool tryPickup(ServerPlayer &player) override;
@@ -234,6 +276,7 @@ protected:
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
+  void refreshTridentEnchantState();
   void tryTriggerChanneling(World &world, Pos targetPos, bool isLightningRodBlock);
   bool dealtDamage_ = false;
 };
@@ -341,8 +384,10 @@ class WindCharge final : public AbstractWindCharge {
 public:
   WindCharge();
   void tick(World &world) override;
+  using AbstractWindCharge::deflect;
   bool deflect(World &world, ProjectileDeflection deflection,
-               Entity *deflectingEntity, bool byAttack = false) override;
+               const Entity *deflectingEntity, const Entity *newOwner,
+               bool byAttack) override;
 
 protected:
   void explodeAt(World &world, Vec3 pos) override;
@@ -464,6 +509,9 @@ public:
   FireworkRocketEntity(World &world, ItemStack stack, LivingEntity &attached);
 
   void tick(World &world) override;
+  std::optional<std::pair<double, double>>
+  calculateHorizontalHurtKnockbackDirection(
+      const LivingEntity &victim, const DamageSource &source) const override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/ageable_mob.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -171,6 +172,14 @@ bool VehicleEntity::hurt(World &world, DamageKind, float amount) {
   return true;
 }
 
+bool VehicleEntity::ignoreExplosion(World &world, ExplosionInteraction,
+                                    const Entity *indirectSource) const {
+  // Matches VehicleEntity.ignoreExplosion (VehicleEntity.java:64-67).
+  return indirectSource != nullptr &&
+         dynamic_cast<const Mob *>(indirectSource) != nullptr &&
+         !world.rules.mobGriefing;
+}
+
 AbstractBoat::AbstractBoat(World &world, Vec3 pos, std::string typeName,
                            std::string dropItem)
     : VehicleEntity(std::move(typeName)), dropItemId_(std::move(dropItem)) {
@@ -224,6 +233,42 @@ std::shared_ptr<Entity> AbstractBoat::getControllingPassenger() const {
   return nullptr;
 }
 
+void AbstractBoat::clampRotation(Entity &passenger) const {
+  // Matches AbstractBoat.clampRotation (AbstractBoat.java:661-668).
+  if (auto *living = dynamic_cast<LivingEntity *>(&passenger)) {
+    living->yBodyRot = yaw;
+  }
+  const float delta = wrapDegrees(static_cast<double>(passenger.yaw - yaw));
+  const float targetDelta = std::clamp(delta, -105.0f, 105.0f);
+  passenger.oldYaw += targetDelta - delta;
+  passenger.yaw += targetDelta - delta;
+  passenger.setYHeadRot(passenger.yaw);
+}
+
+void AbstractBoat::positionRider(Entity &passenger) {
+  // Matches AbstractBoat.positionRider (AbstractBoat.java:614-627).
+  Entity::positionRider(passenger);
+  if (!passenger.tagBundle().hasTag(passenger.typeName(),
+                                    EntityTypeTag::CanTurnInBoats)) {
+    passenger.yaw += deltaRotation_;
+    passenger.setYHeadRot(passenger.getYHeadRot() + deltaRotation_);
+    clampRotation(passenger);
+    if (auto *animal = dynamic_cast<Animal *>(&passenger);
+        animal != nullptr &&
+        static_cast<int>(passengers_.size()) == maxPassengers()) {
+      const int rotationOffset = (passenger.id % 2 == 0) ? 90 : 270;
+      animal->yBodyRot += static_cast<float>(rotationOffset);
+      passenger.setYHeadRot(passenger.getYHeadRot() +
+                            static_cast<float>(rotationOffset));
+    }
+  }
+}
+
+void AbstractBoat::onPassengerTurned(Entity &passenger) {
+  // Matches AbstractBoat.onPassengerTurned (AbstractBoat.java:670-673).
+  clampRotation(passenger);
+}
+
 Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
                                                EntityDimensions dims,
                                                float scale) const {
@@ -251,7 +296,7 @@ Vec3 AbstractBoat::getPassengerAttachmentPoint(const Entity &passenger,
 }
 
 Vec3 AbstractBoat::getDismountLocationForPassenger(
-    World &world, const LivingEntity &passenger) const {
+    World &world, LivingEntity &passenger) const {
   // Matches AbstractBoat.getDismountLocationForPassenger (AbstractBoat.java:629-659).
   const Vec3 direction = boatHorizontalEscapeVector(
       static_cast<double>(dimensions().width) * std::numbers::sqrt2,
@@ -293,6 +338,7 @@ Vec3 AbstractBoat::getDismountLocationForPassenger(
                        target.z + halfW};
         if (!world.hasBlockCollision(box) &&
             world.worldBorder().isWithinBounds(box)) {
+          passenger.setPose(playerPoses[pi]);
           return target;
         }
       }
@@ -608,15 +654,23 @@ void AbstractBoat::tick(World &world) {
     ejectPassengers();
   tickHurtDecay();
   baseTick(world);
-  const auto firstPassenger = getFirstPassenger();
-  if (!firstPassenger || !firstPassenger->isPlayer()) {
-    setPaddleState(false, false);
+  // Matches AbstractBoat.tick (AbstractBoat.java:233-247): only run buoyancy,
+  // control, and server-side movement when locally authoritative; when
+  // controlled by a client-authoritative ServerPlayer, zero deltaMovement and
+  // keep server paddle packets intact.
+  if (isLocalInstanceAuthoritative()) {
+    const auto firstPassenger = getFirstPassenger();
+    if (!firstPassenger || !firstPassenger->isPlayer()) {
+      setPaddleState(false, false);
+    }
+    floatBoat(world);
+    if (inputLeft || inputRight || inputUp || inputDown) {
+      controlBoat();
+    }
+    move(world, MoverType::Self, deltaMovement);
+  } else {
+    deltaMovement = {};
   }
-  floatBoat(world);
-  if (inputLeft || inputRight || inputUp || inputDown) {
-    controlBoat();
-  }
-  move(world, MoverType::Self, deltaMovement);
   applyEffectsFromBlocks(world);
   tickBubbleColumn();
 
@@ -625,8 +679,7 @@ void AbstractBoat::tick(World &world) {
   world.forEachEntityInFlags(
       check, static_cast<std::uint8_t>(EntitySectionFlag::Pushable),
       [&](Entity &other) {
-        if (&other != this && !other.isRemoved() && !other.isSpectator() &&
-            other.isPushable()) {
+        if (&other != this && world.isEntityPushableBy(*this, other)) {
           nearby.push_back(&other);
         }
       });

@@ -51,11 +51,13 @@ public:
   std::optional<Aabb>
   getFluidInteractionBoxForPassenger(const Entity &passenger) const override;
   std::shared_ptr<Entity> getControllingPassenger() const override;
+  void positionRider(Entity &passenger) override;
+  void onPassengerTurned(Entity &passenger) override;
   Vec3 getPassengerAttachmentPoint(const Entity &passenger,
                                    EntityDimensions dims,
                                    float scale) const override;
-  Vec3 getDismountLocationForPassenger(
-      World &world, const LivingEntity &passenger) const override;
+  Vec3 getDismountLocationForPassenger(World &world,
+                                       LivingEntity &passenger) const override;
   void setPaddleState(bool left, bool right);
   Status status() const noexcept { return status_; }
 
@@ -77,6 +79,7 @@ protected:
     return static_cast<double>(dims.height / 3.0f);
   }
   std::string dropItemId() const override { return dropItemId_; }
+  void clampRotation(Entity &passenger) const;
 
 private:
   Status computeStatus(World &world);
