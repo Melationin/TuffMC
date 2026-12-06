@@ -1637,6 +1637,52 @@ void testWorldBlockAndAudioVisualCommands() {
   world.observers().blockUpdateObserver = {};
   world.observers().blockEventObserver = {};
 
+  // BlockInput.place parity (BlockInput.java:68-119):
+  // 1) non-strict /setblock runs Block.updateFromNeighbourShapes (oak_fence auto-connects)
+  require(run("setblock 12 64 4 minecraft:stone") == 1,
+          "place anchor stone for fence shape check");
+  require(run("setblock 11 64 4 minecraft:oak_fence") == 1 &&
+              world.getBlock({11, 64, 4}).is(Blocks::OAK_FENCE) &&
+              world.getBlock({11, 64, 4}).getView("east") == "true",
+          "/setblock runs updateFromNeighbourShapes so oak_fence connects east");
+  // 2) overwriteWithDefinedProperties restores explicitly written properties
+  require(run("setblock 11 64 4 minecraft:oak_fence[east=false]") == 1 &&
+              world.getBlock({11, 64, 4}).getView("east") == "false",
+          "/setblock overwrites shape-updated properties with explicitly specified ones");
+  // 3) air fallback: mid-air torch shape update yields air, so /setblock keeps torch
+  require(run("setblock 11 68 4 minecraft:torch") == 1 &&
+              world.getBlock({11, 68, 4}).is(Blocks::TORCH),
+          "/setblock falls back to original state when updateFromNeighbourShapes returns air");
+  // 4) strict sets UPDATE_KNOWN_SHAPE (16), skipping updateFromNeighbourShapes
+  require(run("setblock 11 66 4 minecraft:observer[facing=east,powered=false] strict") == 1 &&
+              !world.hasScheduledTick({11, 66, 4}, Blocks::OBSERVER),
+          "/setblock strict skips updateFromNeighbourShapes on observer");
+  // 5) non-strict /setblock facing observer pair matches Vanilla 26.1 10-tick waveform
+  require(run("setblock 12 66 6 minecraft:observer[facing=east,powered=false]") == 1 &&
+              run("setblock 13 66 6 minecraft:observer[facing=west,powered=false]") == 1,
+          "/setblock places two facing observers");
+  require(world.hasScheduledTick({12, 66, 6}, Blocks::OBSERVER) &&
+              world.hasScheduledTick({13, 66, 6}, Blocks::OBSERVER),
+          "/setblock triggers updateFromNeighbourShapes tick on both observers");
+  const std::array<std::pair<int, int>, 10> expectedFacingTicks{{
+      {0, 0}, {1, 1}, {1, 1}, {0, 0}, {0, 0},
+      {0, 1}, {0, 1}, {1, 0}, {1, 0}, {0, 0},
+  }};
+  for (std::size_t i = 0; i < expectedFacingTicks.size(); ++i) {
+    world.tick();
+    const int a =
+        world.getBlock({12, 66, 6}).getView("powered") == "true" ? 1 : 0;
+    const int b =
+        world.getBlock({13, 66, 6}).getView("powered") == "true" ? 1 : 0;
+    const std::string msg =
+        "/setblock facing observers match Vanilla 26.1 at t=" +
+        std::to_string(i + 1) + " (got a=" + std::to_string(a) +
+        " b=" + std::to_string(b) + ")";
+    require(a == expectedFacingTicks[i].first &&
+                b == expectedFacingTicks[i].second,
+            msg.c_str());
+  }
+
   // --- 2. /fill ---
   // Clear a 3x3x3 region to air first, then test outline, hollow, filter, keep, destroy, >32768 cap
   require(run("fill 0 70 0 2 72 2 minecraft:stone replace") == 27,

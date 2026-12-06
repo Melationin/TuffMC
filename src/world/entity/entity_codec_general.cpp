@@ -362,9 +362,14 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
   addTag(tag, "UUID",
          makeIntArray({entity.uuid[0], entity.uuid[1], entity.uuid[2],
                        entity.uuid[3]}));
+  // Matches Entity.saveWithoutId (Entity.java:1990-1994):
+  // passengers serialize X/Z from their vehicle and Y from themselves.
+  Vec3 savedPos = entity.position;
+  if (const auto veh = entity.getVehicle()) {
+    savedPos = {veh->position.x, entity.position.y, veh->position.z};
+  }
   addTag(tag, "Pos",
-         makeRealList<3>(
-             {entity.position.x, entity.position.y, entity.position.z}, 6));
+         makeRealList<3>({savedPos.x, savedPos.y, savedPos.z}, 6));
   addTag(tag, "Motion",
          makeRealList<3>({entity.deltaMovement.x, entity.deltaMovement.y,
                           entity.deltaMovement.z},

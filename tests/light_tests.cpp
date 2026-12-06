@@ -3037,8 +3037,11 @@ void explicitReusedEpochRejectsStalePreviousLifecycleSnapshots() {
 
   // Also verify simultaneous undrained snapshots (old + new both in resultQueue
   // before drainPublished) do not coalesce across reload lifecycles.
+  // Place the lamp at local x=15 (16 blocks east of loaded neighbor (6,0)'s
+  // x=111 boundary) so cross-chunk light retained on (6,0) after a separate
+  // unload batch cannot spill back into (7,0) on reload.
   auto brightAgain = makeFixtureChunk(7, 0, 0, 2);
-  setCell(*brightAgain, 0, {4, 4, 4},
+  setCell(*brightAgain, 0, {15, 4, 4},
           Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
   require(service.submitChunk(inputFor(brightAgain)) != 0, "submit (7,0) bright");
   const std::uint64_t e7a = service.chunkEpoch(7, 0);
@@ -3051,9 +3054,12 @@ void explicitReusedEpochRejectsStalePreviousLifecycleSnapshots() {
   require(service.flushAndWait(std::chrono::seconds(2)), "publish (7,0) dark");
   service.drainPublished();
   const auto snap7 = service.latestLayerChunk(LightLayer::Block, 7, 0);
-  require(snap7 && snap7->lifecycleEpoch == e7b &&
-              blockLightAt(snap7, 7 * 16 + 4, 4, 4) == 0 &&
-              snap7->deltaBaseRevision == 0,
+  require(snap7 != nullptr, "reloaded chunk publishes a snapshot");
+  require(snap7->lifecycleEpoch == e7b,
+          "reloaded chunk snapshot carries new lifecycle epoch");
+  require(blockLightAt(snap7, 7 * 16 + 15, 4, 4) == 0,
+          "reloaded dark chunk clears old block light at lamp cell");
+  require(snap7->deltaBaseRevision == 0,
           "reloaded chunk starts a fresh protocol baseline without stale delta coalescing");
 }
 

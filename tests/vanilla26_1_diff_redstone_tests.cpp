@@ -9,6 +9,8 @@
 // server.
 
 #include "picojson.h"
+#include "tuff/commands/builtin_commands.hpp"
+#include "tuff/commands/command.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
@@ -578,12 +580,28 @@ void runObserverChainAndFacing(DiffRunner &dr, const picojson::object &sc) {
     }
   }
 
-  w.setBlock({ox, oy, oz + 4},
-             defaultState("observer").with("facing", "east").with("powered", "false"),
-             3);
-  w.setBlock({ox + 1, oy, oz + 4},
-             defaultState("observer").with("facing", "west").with("powered", "false"),
-             3);
+  // Sub-case B: captured via `/setblock` (BlockInput.place runs
+  // Block.updateFromNeighbourShapes before setBlock, scheduling both observers
+  // at t=2 and flipping their subTickOrder at t=4).
+  command::Dispatcher dispatcher;
+  command::registerSetBlockCommand(dispatcher);
+  command::Context cmdCtx;
+  cmdCtx.world = &w;
+  cmdCtx.dispatcher = &dispatcher;
+  command::Source cmdSrc;
+  cmdSrc.permissionLevel = 4;
+  cmdSrc.name = "Server";
+  cmdSrc.world = &w;
+  auto runSetBlock = [&](int x, int y, int z, const char *spec) {
+    cmdSrc.messages.clear();
+    cmdSrc.hadFailure = false;
+    const std::string cmd = "setblock " + std::to_string(x) + " " +
+                            std::to_string(y) + " " + std::to_string(z) + " " +
+                            spec;
+    dispatcher.run(cmd, cmdSrc, cmdCtx);
+  };
+  runSetBlock(ox, oy, oz + 4, "minecraft:observer[facing=east,powered=false]");
+  runSetBlock(ox + 1, oy, oz + 4, "minecraft:observer[facing=west,powered=false]");
   const auto &pair = asArr(field(sc, "facing_pair"), "facing_pair");
   for (const auto &entry : pair) {
     const auto &o = asObj(entry, "pair_entry");

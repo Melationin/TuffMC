@@ -467,6 +467,30 @@ void testContinuousUseBlockingAndAutoSpinAttack() {
   assert(target->health() == 12.0f);
 }
 
+void testFallDamageIncludesLandingTickDisplacement() {
+  // Matches Entity.checkFallDamage (Entity.java:1477-1495): the landing tick's
+  // downward displacement ya < 0 is accumulated before fallOn/resetFallDistance.
+  auto runDrop = [](double startY, int ticks) -> float {
+    World world;
+    world.loadChunk(0, 0);
+    for (int x = -1; x <= 1; ++x)
+      for (int z = -1; z <= 1; ++z)
+        world.rawSetBlock({x, 63, z}, defaultState("stone"));
+    auto ent = std::make_shared<LivingEntity>("minecraft:villager");
+    ent->setPos({0.5, startY, 0.5});
+    ent->setHealth(20.0f);
+    world.addEntity(ent);
+    for (int i = 0; i < ticks; ++i)
+      world.tick();
+    assert(ent->onGround);
+    assert(std::abs(ent->position.y - 64.0) < 1e-3);
+    return ent->health();
+  };
+  assert(runDrop(67.0, 25) == 20.0f);
+  assert(runDrop(69.0, 30) == 18.0f);
+  assert(runDrop(74.0, 40) == 13.0f);
+}
+
 } // namespace
 
 int main() {
@@ -478,5 +502,6 @@ int main() {
   testIsInWallAndSuffocation();
   testHasLineOfSightFastPathParity();
   testContinuousUseBlockingAndAutoSpinAttack();
+  testFallDamageIncludesLandingTickDisplacement();
   return 0;
 }

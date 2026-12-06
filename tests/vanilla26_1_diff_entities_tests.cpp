@@ -1,5 +1,6 @@
 #include "picojson.h"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
@@ -866,7 +867,9 @@ void runStatusEffectsTicking(DiffRunner &r, const picojson::object &sc) {
       }
       const std::string pfx = "effect_wither@t" + std::to_string(cur);
       const bool expExists = getBool(s, "exists");
-      r.expectTrue(pfx + ".exists", (!v->isRemoved()) == expExists,
+      // Vanilla capture queries `execute if entity @e[tag=s16b,limit=1]`, and
+      // `@e` implicitly filters by `Entity::isAlive` (EntitySelectorParser.java:263).
+      r.expectTrue(pfx + ".exists", v->isAlive() == expExists,
                    "wither existence mismatch");
       if (expExists) {
         r.expectNear(pfx + ".health", getNum(s, "health"),
@@ -1001,11 +1004,29 @@ void runRidingMountDismount(DiffRunner &r, const picojson::object &sc) {
                  "vehicle passenger flag mismatch");
     r.expectTrue(pfx + ".rider_is_passenger", rider->isPassenger(),
                  "rider should remain mounted");
-    // Rider X/Z tracks vehicle X/Z strictly
-    r.expectNear(pfx + ".rider_tracks_vehicle_x", cart->position.x,
-                 rider->position.x, 1e-4);
-    r.expectNear(pfx + ".rider_tracks_vehicle_z", cart->position.z,
-                 rider->position.z, 1e-4);
+    // Vanilla capture reads rider_pos via `/data get entity ... Pos`
+    // (Entity.saveWithoutId writes vehicle X/Z + passenger Y at t=0 before the
+    // first rideTick(), then live position tracks vehicle X/Z on t>=1).
+    if (cur == 0) {
+      std::string err;
+      const nbt::Tag encoded = entity_codec::encodeEntityNbt(*rider, err);
+      const nbt::Tag *posTag = encoded.isCompound() ? encoded.get("Pos") : nullptr;
+      const Vec3 savedPos =
+          (posTag && posTag->isList() && posTag->asList().size() == 3)
+              ? Vec3{posTag->asList()[0].asReal(),
+                     posTag->asList()[1].asReal(),
+                     posTag->asList()[2].asReal()}
+              : rider->position;
+      r.expectNear(pfx + ".rider_tracks_vehicle_x", cart->position.x,
+                   savedPos.x, 1e-4);
+      r.expectNear(pfx + ".rider_tracks_vehicle_z", cart->position.z,
+                   savedPos.z, 1e-4);
+    } else {
+      r.expectNear(pfx + ".rider_tracks_vehicle_x", cart->position.x,
+                   rider->position.x, 1e-4);
+      r.expectNear(pfx + ".rider_tracks_vehicle_z", cart->position.z,
+                   rider->position.z, 1e-4);
+    }
 
     if (cur > 0) {
       r.checkOrKnownDiffVec3(

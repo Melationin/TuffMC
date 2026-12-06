@@ -280,6 +280,12 @@ bool Entity::causeFallDamage(World &, double, float, DamageKind) {
   return false;
 }
 void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
+  // Matches Entity.checkFallDamage (Entity.java:1477-1495):
+  // accumulate the current tick's downward travel before checking onGround,
+  // so the landing tick's vertical displacement is included in fallDistance.
+  if (!isInWater() && ya < 0.0) {
+    fallDistance -= static_cast<double>(static_cast<float>(ya));
+  }
   if (onGroundNow) {
     if (fallDistance > 0.0) {
       const Pos onPos = getOnPosLegacy(world);
@@ -289,8 +295,6 @@ void Entity::checkFallDamage(World &world, double ya, bool onGroundNow) {
                       GameEventContext::of(this, onState));
     }
     resetFallDistance();
-  } else if (ya < 0.0) {
-    fallDistance -= ya;
   }
 }
 bool Entity::ignoreExplosion(World &) const { return false; }

@@ -856,6 +856,24 @@ void testVirtualSaveDataAndEntityFactory() {
     require(out && out->displayOffset == 12 && out->flipped && !out->firstTick &&
                 out->customDisplayBlock == defaultState("redstone_block"),
             "Minecart virtual save data round-trip");
+
+    // Entity.saveWithoutId (Entity.java:1990-1994): passenger serializes
+    // (vehicle.x, passenger.y, vehicle.z) even before first rideTick().
+    auto passenger = createEntityById(world, "minecraft:villager",
+                                      Vec3{4.5, 64.0, 6.5}, true);
+    require(passenger && passenger->startRiding(*cart, true, false),
+            "villager mounts minecart for Pos serialization check");
+    std::string perr;
+    const nbt::Tag pTag = encodeEntityNbt(*passenger, perr);
+    require(pTag.isCompound() && perr.empty(),
+            "encodeEntityNbt passenger succeeds: " + perr);
+    const nbt::Tag *posTag = pTag.get("Pos");
+    require(posTag && posTag->isList() && posTag->asList().size() == 3 &&
+                std::abs(posTag->asList()[0].asReal() - 4.5) < 1e-6 &&
+                std::abs(posTag->asList()[1].asReal() - 64.0) < 1e-6 &&
+                std::abs(posTag->asList()[2].asReal() - 4.5) < 1e-6,
+            "passenger Pos NBT uses vehicle X/Z and passenger Y");
+    passenger->stopRiding();
   }
   {
     auto hopper = std::make_shared<MinecartHopper>(world, Vec3{4.5, 64.0, 5.5});

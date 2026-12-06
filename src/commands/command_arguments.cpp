@@ -2124,17 +2124,38 @@ ServerPlayer *EntitySelector::findSinglePlayer(const Context &ctx,
 // ---------------------------------------------------------------------------
 
 bool BlockStateInput::place(World &world, Pos pos, int flags) const {
-  if (!world.setBlock(pos, state, flags))
+  // Matches BlockInput.place (BlockInput.java:68-78):
+  // when UPDATE_KNOWN_SHAPE (16) is not set, run updateFromNeighbourShapes,
+  // fall back to the original state if the shape update turned it into air,
+  // then re-apply any properties explicitly specified in the command input.
+  BlockState placedState =
+      (flags & 16) != 0 ? state : world.updateFromNeighbourShapes(pos, state);
+  if (placedState.isAir())
+    placedState = state;
+  if (placedState != state) {
+    for (const std::string &propName : specifiedProperties) {
+      const Property *prop =
+          placedState.block().stateDefinition().find(propName);
+      if (!prop)
+        continue;
+      const std::string_view val = state.getView(propName);
+      std::uint32_t valueIndex = 0;
+      if (!val.empty() && prop->indexOf(val, valueIndex))
+        placedState = placedState.with(propName, val);
+    }
+  }
+  if (!world.setBlock(pos, placedState, flags))
     return false;
-  if (nbt && state.block().hasBlockEntity()) {
+  if (nbt && placedState.block().hasBlockEntity()) {
     nbt::Tag full = nbt->isCompound() ? *nbt : nbt::Tag::makeCompound();
     full.put("x", nbt::Tag::makeInt(pos.x));
     full.put("y", nbt::Tag::makeInt(pos.y));
     full.put("z", nbt::Tag::makeInt(pos.z));
-    const auto &desc = blockEntityTypeDesc(state.block().blockEntityType());
+    const auto &desc =
+        blockEntityTypeDesc(placedState.block().blockEntityType());
     if (!desc.id.empty() && !full.get("id"))
       full.put("id", nbt::Tag::makeString(desc.id));
-    if (auto be = loadBlockEntityFromNbt(full, state))
+    if (auto be = loadBlockEntityFromNbt(full, placedState))
       world.setBlockEntity(std::move(be));
   }
   return true;
