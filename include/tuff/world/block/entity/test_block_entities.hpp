@@ -61,10 +61,14 @@ struct TestBlockEntity final : BlockEntity {
   TestBlockMode getMode() const noexcept { return mode; }
   // `setMode`：写回 BE，并同步方块状态 `mode` 属性（`Block.setValue`）。
   void setMode(World &world, Pos pos, TestBlockMode nextMode);
-  // `trigger`：START 置 powered、通知邻居并排 1 刻；LOG/FAIL/ACCEPT 记录 triggered。
+  // `trigger`：START 置 powered、通知邻居、查询当刻计划队列并输出非空白消息（不自排 1 刻复位）；
+  // LOG 输出非空白消息并记录 triggered；FAIL/ACCEPT 仅记录 triggered。
   void trigger(World &world, Pos pos);
-  // `reset`：清除 triggered；START 还清除 powered 并通知邻居（由 TEST_BLOCK.tick 调用）。
+  // `reset`：清除 triggered；START 还清除 powered 并通知邻居（可由外部或 TEST_BLOCK.tick 调用）。
   void reset(World &world, Pos pos);
+  // `log`：message 非空白时按 26.1 `TestBlockEntity.log` 格式输出日志。
+  void log(Pos pos) const;
+  void log() const { log(pos); }
 
   bool hasTriggered() const noexcept { return triggered; }
   bool isPowered() const noexcept { return powered; }

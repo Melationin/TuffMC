@@ -142,6 +142,22 @@ void testDaylightDetectorPlacementAndTick() {
   tickDaylightDetector(world, pos);
   assert(propertyValue(world.getBlock(pos), PropertyKind::Power, 0) == 0);
   world.setSkyDarken(0);
+
+  // S3D-P1-32：26.1 OVERWORLD_DAY SUN_ANGLE 使用 symmetricCubicBezier(0.362, 0.241)
+  // 缓动；在 12000 刻（日落）与 0 刻（日出），线性角给出 power=5，缓动角给出 power=7。
+  world.setGameTime(80);
+  world.setDayTime(12000);
+  tickDaylightDetector(world, pos);
+  const int sunsetPower = static_cast<int>(
+      propertyValue(world.getBlock(pos), PropertyKind::Power, 0));
+  assert(sunsetPower == 7);
+
+  world.setGameTime(100);
+  world.setDayTime(0);
+  tickDaylightDetector(world, pos);
+  const int sunrisePower = static_cast<int>(
+      propertyValue(world.getBlock(pos), PropertyKind::Power, 0));
+  assert(sunrisePower == 7);
 }
 
 void testDaylightDetectorInvertedToggle() {

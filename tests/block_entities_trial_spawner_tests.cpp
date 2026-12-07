@@ -2,14 +2,20 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -375,7 +381,7 @@ void testFullStateMachine() {
   spawner->normalConfig.ticksBetweenSpawn = 1;
   spawner->normalConfig.totalMobs = 2;
   spawner->normalConfig.simultaneousMobs = 2;
-  spawner->targetCooldownLength = 5;
+  spawner->targetCooldownLength = 120;
   spawner->requiredPlayerRange = 14;
 
   // INACTIVE -> WAITING_FOR_PLAYERS（已配置生物）。
@@ -400,28 +406,34 @@ void testFullStateMachine() {
   assert(countMobs(world, "minecraft:zombie") == 2);
   assert(spawner->currentMobs.size() == 2);
 
-  // 杀死全部已生成生物 -> ACTIVE 检测到 finish -> WAITING_FOR_REWARD_EJECTION。
+  // 杀死全部已生成生物 -> ACTIVE 检测到 finish -> WAITING_FOR_REWARD_EJECTION，
+  // 冷却截止时间锚定到 encounter 完成时刻 + targetCooldownLength（S3D-P1-18）。
   discardMobs(world, "minecraft:zombie");
   tickOnce(world, pos, *spawner);
+  const std::int64_t encounterEnd = world.gameTime();
   assert(spawner->currentMobs.empty());
   assert(stateAt(world, pos) ==
          TrialSpawnerState::WaitingForRewardEjection);
+  assert(spawner->cooldownEndsAt == encounterEnd + 120);
 
-  // 等待 40 刻 -> EJECTING_REWARD。
-  for (int i = 0;
-       i < 45 && stateAt(world, pos) !=
-                     TrialSpawnerState::EjectingReward;
-       ++i) {
+  // 等待 40 刻 -> EJECTING_REWARD（+39 刻仍等待，+40 刻开闸门）。
+  for (int i = 0; i < 39; ++i) {
     tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::WaitingForRewardEjection);
   }
+  tickOnce(world, pos, *spawner);
+  assert(world.gameTime() == encounterEnd + 40);
   assert(stateAt(world, pos) == TrialSpawnerState::EjectingReward);
 
-  // 弹射 1 个奖励物品到刷怪笼上方（缺省战利品数据缺失时回退到 trial_key）。
+  // 26.1 节奏：按原始锚点 30 刻整数倍弹射，首次在 +60 刻（+59 刻尚未弹射）。
+  for (int i = 0; i < 19; ++i) {
+    tickOnce(world, pos, *spawner);
+    assert(spawner->registeredPlayers.size() == 1);
+  }
   tickOnce(world, pos, *spawner);
+  assert(world.gameTime() == encounterEnd + 60);
   assert(spawner->registeredPlayers.empty());
   // 奖励物品必须真的作为 ItemEntity 生成在刷怪笼上方 `pos + (0.5, 1.1, 0.5)`。
-  // "掉落物是 bread 还是 trial_key" 取决于战利品表是否载入，这里只断言
-  // "有一件非空物品被弹射到正确高度"。
   bool ejected = false;
   for (const auto &entity : world.entities) {
     if (!entity || entity->isRemoved() || !entity->isItemEntity())
@@ -434,18 +446,23 @@ void testFullStateMachine() {
   }
   assert(ejected);
 
-  // 再等 20 刻 -> COOLDOWN；冷却 5 刻后清 ominous、重置并回到 WAITING。
-  for (int i = 0;
-       i < 25 && stateAt(world, pos) != TrialSpawnerState::Cooldown; ++i) {
+  // +90 刻关闸门转入 COOLDOWN，且 cooldownEndsAt 仍保持原锚点 encounterEnd + 120。
+  for (int i = 0; i < 29; ++i) {
     tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::EjectingReward);
   }
+  tickOnce(world, pos, *spawner);
+  assert(world.gameTime() == encounterEnd + 90);
   assert(stateAt(world, pos) == TrialSpawnerState::Cooldown);
-  for (int i = 0;
-       i < 10 &&
-       stateAt(world, pos) != TrialSpawnerState::WaitingForPlayers;
-       ++i) {
+  assert(spawner->cooldownEndsAt == encounterEnd + 120);
+
+  // +119 刻仍在 COOLDOWN，+120 刻结束冷却并回到 WAITING_FOR_PLAYERS。
+  for (int i = 0; i < 29; ++i) {
     tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::Cooldown);
   }
+  tickOnce(world, pos, *spawner);
+  assert(world.gameTime() == encounterEnd + 120);
   assert(stateAt(world, pos) == TrialSpawnerState::WaitingForPlayers);
   assert(!spawner->ominous);
   assert(spawner->totalMobsSpawned == 0);
@@ -504,6 +521,258 @@ void testNotSkeletonType() {
                              scratch));
 }
 
+// 6. Track 3-D P1 回归：S3D-P1-15/16/17/19/20。
+void testTrialSpawnerP1Fixes() {
+  // S3D-P1-15: Trial Spawner 应用 SpawnData.equipment 与 slot_drop_chances。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:trial_equip",
+        R"({"type":"minecraft:equipment","pools":[
+          {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_chestplate"}]},
+          {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_axe"}]}
+        ]})",
+        err));
+
+    World world;
+    world.setLootTables(registry);
+    clearArea(world);
+    const Pos pos{8, 64, 8};
+    auto spawner = placeTrialSpawner(world, pos);
+    nbt::Tag sd = spawnDataTag("minecraft:zombie");
+    nbt::Tag eq = nbt::Tag::makeCompound();
+    eq.put("loot_table", nbt::Tag::makeString("test:trial_equip"));
+    eq.put("slot_drop_chances", nbt::Tag::makeFloat(0.0f));
+    sd.put("equipment", std::move(eq));
+    spawner->spawnData = std::move(sd);
+    spawner->normalConfig.spawnRange = 1;
+    spawner->normalConfig.ticksBetweenSpawn = 1;
+    spawner->normalConfig.totalMobs = 1;
+    spawner->normalConfig.simultaneousMobs = 1;
+    auto player = spawnSurvivalPlayer(world, Vec3{8.5, 64.0, 9.5});
+    assert(player != nullptr);
+    for (int i = 0; i < 120 && spawner->totalMobsSpawned < 1; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(spawner->totalMobsSpawned == 1);
+    bool equipped = false;
+    for (const auto &e : world.entities) {
+      if (auto *mob = dynamic_cast<Mob *>(e.get());
+          mob && mob->typeName() == "minecraft:zombie") {
+        assert(mob->getItemBySlot(EquipmentSlot::Chest)
+                   .is(Items::DIAMOND_CHESTPLATE));
+        assert(mob->getItemBySlot(EquipmentSlot::MainHand).is(Items::IRON_AXE));
+        assert(std::fabs(mob->dropChance(EquipmentSlot::Chest) - 0.0f) < 1e-5f);
+        assert(std::fabs(mob->dropChance(EquipmentSlot::MainHand) - 0.0f) <
+               1e-5f);
+        equipped = true;
+      }
+    }
+    assert(equipped);
+  }
+
+  // S3D-P1-16: 每次成功生成后重抽 spawn_potentials，且转入 ominous 清空旧 normal 缓存。
+  {
+    World world;
+    clearArea(world);
+    world.random.setSeed(42);
+    const Pos pos{8, 64, 8};
+    auto spawner = placeTrialSpawner(world, pos);
+    nbt::Tag potentials = nbt::Tag::makeList(10);
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("weight", nbt::Tag::makeInt(1));
+      e.put("data", spawnDataTag("minecraft:zombie"));
+      potentials.asList().push_back(std::move(e));
+    }
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("weight", nbt::Tag::makeInt(1));
+      e.put("data", spawnDataTag("minecraft:skeleton"));
+      potentials.asList().push_back(std::move(e));
+    }
+    spawner->normalConfig.spawnPotentials = std::move(potentials);
+    spawner->normalConfig.spawnRange = 2;
+    spawner->normalConfig.ticksBetweenSpawn = 1;
+    spawner->normalConfig.totalMobs = 16;
+    spawner->normalConfig.simultaneousMobs = 16;
+
+    auto player = spawnSurvivalPlayer(world, Vec3{8.5, 64.0, 9.5});
+    assert(player != nullptr);
+    for (int i = 0; i < 200 && spawner->totalMobsSpawned < 12; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(spawner->totalMobsSpawned >= 12);
+    assert(countMobs(world, "minecraft:zombie") > 0);
+    assert(countMobs(world, "minecraft:skeleton") > 0);
+
+    // 转入 ominous 时若 ominousConfig 自带 spawn_potentials，必须清掉旧 spawnData。
+    nbt::Tag ominousPotentials = nbt::Tag::makeList(10);
+    {
+      nbt::Tag e = nbt::Tag::makeCompound();
+      e.put("weight", nbt::Tag::makeInt(1));
+      e.put("data", spawnDataTag("minecraft:husk"));
+      ominousPotentials.asList().push_back(std::move(e));
+    }
+    spawner->ominousConfig.spawnPotentials = std::move(ominousPotentials);
+    spawner->ominousConfig.spawnRange = 2;
+    spawner->ominousConfig.ticksBetweenSpawn = 1;
+    spawner->ominousConfig.totalMobs = 4;
+    spawner->ominousConfig.simultaneousMobs = 4;
+    spawner->spawnData = spawnDataTag("minecraft:zombie");
+    assert(player->addEffect(MobEffectInstance(MobEffectId::TrialOmen, 600, 0)));
+    for (int i = 0; i < 25 && !spawner->ominous; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(spawner->ominous);
+    assert(!spawner->spawnData.has_value());
+    for (int i = 0; i < 80 && spawner->totalMobsSpawned < 1; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(countMobs(world, "minecraft:husk") >= 1);
+  }
+
+  // S3D-P1-17: 严格方块距离谓词；首次检测需视线，已激活后墙后附近玩家也计入参与者。
+  {
+    World world;
+    clearArea(world);
+    const Pos pos{8, 64, 8};
+    auto spawner = placeTrialSpawner(world, pos);
+    spawner->overrideEntityToSpawn("minecraft:zombie");
+    spawner->requiredPlayerRange = 6;
+
+    // 筑起实体石墙把 x=12 的玩家挡在视线之外。
+    for (int y = 63; y <= 67; ++y)
+      for (int z = 6; z <= 10; ++z)
+        world.rawSetBlock(Pos{10, y, z}, Blocks::STONE.defaultState());
+
+    auto behindWall = spawnSurvivalPlayer(world, Vec3{12.5, 64.0, 8.5});
+    // 精确等于 requiredPlayerRange（dx=6）的玩家按严格 closerThan(<) 不应被检测。
+    auto edgePlayer = spawnSurvivalPlayer(world, Vec3{2.5, 64.0, 8.5});
+    assert(behindWall && edgePlayer);
+
+    for (int i = 0; i < 25; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::WaitingForPlayers);
+    assert(spawner->registeredPlayers.empty());
+
+    // 放入视线内玩家 -> 激活并登记；下一个扫描周期墙后玩家也被登记。
+    auto visible = spawnSurvivalPlayer(world, Vec3{8.5, 64.0, 9.5});
+    assert(visible != nullptr);
+    for (int i = 0; i < 25 && stateAt(world, pos) != TrialSpawnerState::Active;
+         ++i) {
+      tickOnce(world, pos, *spawner);
+    }
+    assert(stateAt(world, pos) == TrialSpawnerState::Active);
+    assert(spawner->registeredPlayers.size() == 1);
+
+    for (int i = 0; i < 25 && spawner->registeredPlayers.size() < 2; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(spawner->registeredPlayers.size() == 2);
+  }
+
+  // S3D-P1-19: 冷却中的普通试炼刷怪笼遇到不祥之兆玩家可直接转入 ACTIVE；
+  // 已为 ominous 的冷却刷怪笼不得提前重启。
+  {
+    World world;
+    clearArea(world);
+    const Pos pos{8, 64, 8};
+    auto spawner = placeTrialSpawner(world, pos);
+    spawner->overrideEntityToSpawn("minecraft:zombie");
+    world.rawSetBlock(
+        pos, Blocks::TRIAL_SPAWNER.defaultState().with(
+                 PropertyKind::TrialSpawnerState,
+                 static_cast<std::uint8_t>(TrialSpawnerState::Cooldown)));
+    spawner->cachedState = world.getBlock(pos);
+    spawner->cooldownEndsAt = 5000;
+
+    auto player = spawnSurvivalPlayer(world, Vec3{8.5, 64.0, 9.5});
+    assert(player != nullptr);
+    for (int i = 0; i < 25; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::Cooldown);
+
+    assert(player->addEffect(MobEffectInstance(MobEffectId::BadOmen, 200, 0)));
+    for (int i = 0; i < 25 && stateAt(world, pos) != TrialSpawnerState::Active;
+         ++i) {
+      tickOnce(world, pos, *spawner);
+    }
+    assert(stateAt(world, pos) == TrialSpawnerState::Active);
+    assert(spawner->ominous);
+    assert(player->hasEffect(MobEffectId::TrialOmen));
+
+    // 已是 ominous 的冷却态不得因 TrialOmen 重启。
+    world.rawSetBlock(
+        pos, Blocks::TRIAL_SPAWNER.defaultState()
+                 .with(PropertyKind::TrialSpawnerState,
+                       static_cast<std::uint8_t>(TrialSpawnerState::Cooldown))
+                 .with(PropertyKind::Ominous, std::uint8_t{1}));
+    spawner->cachedState = world.getBlock(pos);
+    spawner->registeredPlayers.clear();
+    spawner->cooldownEndsAt = world.gameTime() + 5000;
+    for (int i = 0; i < 25; ++i)
+      tickOnce(world, pos, *spawner);
+    assert(stateAt(world, pos) == TrialSpawnerState::Cooldown);
+    assert(spawner->registeredPlayers.empty());
+  }
+
+  // S3D-P1-20: 活跃的不祥试炼刷怪笼按配置表在玩家/生物上方生成 OminousItemSpawnerEntity。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:ominous_hazard",
+        R"({"type":"minecraft:empty","pools":[
+          {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:arrow"}]}
+        ]})",
+        err));
+
+    World world;
+    world.setLootTables(registry);
+    clearArea(world);
+    const Pos pos{8, 64, 8};
+    auto spawner = placeTrialSpawner(world, pos);
+    spawner->overrideEntityToSpawn("minecraft:zombie");
+    spawner->ominousConfig.itemsToDropWhenOminous = "test:ominous_hazard";
+    spawner->ominousConfig.ticksBetweenSpawn = 1000;
+    world.rawSetBlock(
+        pos, Blocks::TRIAL_SPAWNER.defaultState()
+                 .with(PropertyKind::TrialSpawnerState,
+                       static_cast<std::uint8_t>(TrialSpawnerState::Active))
+                 .with(PropertyKind::Ominous, std::uint8_t{1}));
+    spawner->cachedState = world.getBlock(pos);
+    spawner->ominous = true;
+    spawner->nextMobSpawnsAt = 10000;
+    spawner->cooldownEndsAt = 0;
+
+    auto player = spawnSurvivalPlayer(world, Vec3{8.5, 64.0, 9.5});
+    assert(player != nullptr);
+    spawner->registeredPlayers.push_back(player->uuid);
+    auto trackedMob = createMob(world, "minecraft:zombie");
+    assert(trackedMob != nullptr);
+    trackedMob->setPos(Vec3{9.5, 64.0, 8.5});
+    world.addEntity(trackedMob);
+    spawner->currentMobs.push_back(trackedMob->uuid);
+
+    int spawnBeginSounds = 0;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      if (s.soundId == "minecraft:block.trial_spawner.spawn_item_begin")
+        ++spawnBeginSounds;
+    };
+
+    tickOnce(world, pos, *spawner);
+    int ominousSpawners = 0;
+    for (const auto &e : world.entities) {
+      if (auto *ois = dynamic_cast<OminousItemSpawnerEntity *>(e.get());
+          ois && !ois->isRemoved()) {
+        assert(ois->item().is(Items::ARROW));
+        ++ominousSpawners;
+      }
+    }
+    assert(ominousSpawners == 1);
+    assert(spawnBeginSounds == 1);
+    assert(spawner->cooldownEndsAt ==
+           world.gameTime() + TrialSpawnerConfig::kTicksBetweenItemSpawners);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -512,6 +781,7 @@ int main() {
   testFullStateMachine();
   testOminousFlow();
   testNotSkeletonType();
+  testTrialSpawnerP1Fixes();
   std::cout << "block_entities_trial_spawner_tests passed\n";
   return 0;
 }

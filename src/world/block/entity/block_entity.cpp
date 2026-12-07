@@ -948,6 +948,11 @@ bool decoratedPotBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
   return true;
 }
 
+void lecternOnAttach(World &world, BlockEntity &be) {
+  static_cast<LecternBlockEntity &>(be).resolveBookInWorld(world, be.pos,
+                                                           nullptr);
+}
+
 // Batch 5「存储型」方块实体描述表条目工厂。
 //
 // 要点：
@@ -1236,7 +1241,8 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     kLecternNbtFields, &storage_detail::createLectern,
                     &storage_detail::lecternSave, &storage_detail::lecternLoad,
                     &storage_detail::lecternPreRemove,
-                    &storage_detail::lecternAnalogOutput),
+                    &storage_detail::lecternAnalogOutput, nullptr, false,
+                    nullptr, nullptr, &lecternOnAttach),
     // 32
     makeStorageDesc(BlockEntityType::Bell, "minecraft:bell", kBellNbtFields,
                     &storage_detail::createBell, &storage_detail::bellSave,

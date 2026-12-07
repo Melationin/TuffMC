@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -84,6 +86,14 @@ void markChanged(World &world, Pos pos, BlockEntityType type) {
   world.notifyBlockEntityUpdate(pos);
 }
 
+bool isBlankMessage(std::string_view text) noexcept {
+  for (unsigned char ch : text) {
+    if (!std::isspace(ch))
+      return false;
+  }
+  return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -151,10 +161,14 @@ void TestBlockEntity::trigger(World &world, Pos blockPos) {
     const BlockState state = world.getBlock(blockPos);
     const BlockRef source(state.block());
     world.updateNeighborsAt(blockPos, source);
-    // Java 在 GameTest runner 里由外部排刻；这里按 `TestBlock.tick` 的语义
-    // 排 1 刻，tick 会调用 reset() 把 powered 归零。
-    world.scheduleTick(blockPos, source, 1);
+    // 严格对齐 26.1 `TestBlockEntity.trigger`（TestBlockEntity.java:95-102）：
+    // 只调用 `willTickThisTick` 查询当刻计划队列，不额外排 1 刻复位；START
+    // 保持 powered 输出直至外部调用 `reset()` 或显式排入的 `TestBlock.tick` 执行。
+    (void)world.willTickThisTick(blockPos, source);
+    log(blockPos);
   } else {
+    if (mode == TestBlockMode::Log)
+      log(blockPos);
     triggered = true;
   }
 }
@@ -165,6 +179,14 @@ void TestBlockEntity::reset(World &world, Pos blockPos) {
     powered = false;
     const BlockState state = world.getBlock(blockPos);
     world.updateNeighborsAt(blockPos, BlockRef(state.block()));
+  }
+}
+
+void TestBlockEntity::log(Pos blockPos) const {
+  if (!isBlankMessage(message)) {
+    std::clog << "Test " << testBlockModeName(mode)
+              << " (at BlockPos{x=" << blockPos.x << ", y=" << blockPos.y
+              << ", z=" << blockPos.z << "}): " << message << '\n';
   }
 }
 

@@ -279,12 +279,22 @@ void testSpawnBindAndTearDown() {
   assert(*bound->getHomePos() == heartPos);
   assert(!bound->isRemoved());
 
-  // 原木消失 -> tick 把心打回 uprooted 并拆除守护者。
+  // 原木消失但守护者仍存活：对应 26.1 `updateCreakingState`（!hasRequiredLogs && creakingInfo == null），
+  // 不应提前拆除活体守护者，也不应进入 uprooted。
   world.setBlock(heartPos.relative(Direction::Down), airState(), 18);
   world.setBlock(heartPos.relative(Direction::Up), airState(), 18);
   tickHeart(world, heartPos, 30);
+  assert(heart->creakingUuid.has_value());
+  assert(!bound->isRemoved());
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") == "awake");
+
+  // 进入白天后守护者按常规规则消散，随后缺少原木且无绑定时才转入 uprooted。
+  world.setDayTime(6000);
+  tickHeart(world, heartPos, 60);
   assert(!heart->creakingUuid.has_value());
   assert(bound->isRemoved());
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") ==
+         "uprooted");
 }
 
 void testPreRemoveTearsDownProtector() {
@@ -319,7 +329,7 @@ bool hasResinNear(const World &world, Pos center, int radius) {
   return false;
 }
 
-void testHurtSpreadsResinOnlyWhenNatural() {
+void testHurtSpreadsResinForNaturalAndPlayerPlaced() {
   // natural=true：喷树脂。
   {
     World world;
@@ -340,7 +350,7 @@ void testHurtSpreadsResinOnlyWhenNatural() {
     assert(heart->emitter == CreakingHeartBlockEntity::kHurtCallTotalTicks);
   }
 
-  // natural=false：不喷树脂。
+  // S3D-P1-25：natural=false（玩家放置的醒着的心）同样可喷树脂（natural 只限制破坏经验）。
   {
     World world;
     world.setSeed(4242);
@@ -356,9 +366,79 @@ void testHurtSpreadsResinOnlyWhenNatural() {
     heart->creakingUuid = creaking->uuid;
 
     storage_detail::creakingHeartHurt(world, heartPos, *heart);
-    assert(!hasResinNear(world, heartPos, 3));
-    assert(heart->emitter == 0);
+    assert(hasResinNear(world, heartPos, 3));
+    assert(heart->emitter == CreakingHeartBlockEntity::kHurtCallTotalTicks);
   }
+}
+
+void testCreativePlayerAndStrictOriginRadius() {
+  // S3D-P1-26：创造模式玩家在整数原点 < 32 内触发生成；精确距离 32.0 不触发。
+  {
+    World world;
+    world.setSeed(888);
+    world.difficulty = Difficulty::Normal;
+    world.rules.spawnMobs = true;
+    world.rules.spawnMonsters = true;
+    fillFloor(world, -20, 40, 63, -20, 20);
+    world.setDayTime(18000);
+    const Pos heartPos{0, 65, 0};
+    world.setBlock(heartPos.relative(Direction::Down),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    world.setBlock(heartPos.relative(Direction::Up),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    auto heart = placeHeart(world, heartPos, true, "awake");
+
+    // 精确距离 32.0（到 (0,65,0) 距离平方 == 1024.0，但到中心 (0.5,65.5,0.5) 更近）不应触发。
+    auto edgePlayer = std::make_shared<ServerPlayer>(
+        world, Vec3{32.0, 65.0, 0.0}, "EdgeCreative");
+    edgePlayer->creative = true;
+    world.addEntity(edgePlayer);
+    tickHeart(world, heartPos, 60);
+    assert(!heart->creakingUuid.has_value());
+
+    // 旁观者即使在 5 格内也不应触发。
+    auto specPlayer = std::make_shared<ServerPlayer>(
+        world, Vec3{5.0, 65.0, 0.0}, "Spec");
+    specPlayer->creative = false;
+    specPlayer->setSpectator(true);
+    world.addEntity(specPlayer);
+    tickHeart(world, heartPos, 60);
+    assert(!heart->creakingUuid.has_value());
+
+    // 创造模式玩家移到 < 32 内 -> 触发生成。
+    edgePlayer->setPos(Vec3{10.0, 65.0, 0.0});
+    for (int i = 0; i < 200 && !heart->creakingUuid; ++i)
+      tickHeart(world, heartPos);
+    assert(heart->creakingUuid.has_value());
+  }
+}
+
+void testDaytimeThunderDoesNotWakeHeart() {
+  // S3D-P1-27：白天雷暴不会激活 CREAKING_ACTIVE，心保持 dormant。
+  World world;
+  world.setSeed(999);
+  world.rules.spawnMobs = false;
+  fillFloor(world, -4, 4, 63, -4, 4);
+  const Pos heartPos{0, 65, 0};
+  world.setBlock(heartPos.relative(Direction::Down),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  world.setBlock(heartPos.relative(Direction::Up),
+                 Blocks::PALE_OAK_LOG.defaultState(), 18);
+  auto heart = placeHeart(world, heartPos, true, "dormant");
+
+  world.setDayTime(6000);
+  world.weather().raining = true;
+  world.weather().thundering = true;
+  world.weather().rainLevel = 1.0f;
+  world.weather().thunderLevel = 1.0f;
+  assert(!heart->isCreakingActive(world));
+  tickHeart(world, heartPos, 35);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") == "dormant");
+
+  world.setDayTime(12600);
+  assert(heart->isCreakingActive(world));
+  tickHeart(world, heartPos, 35);
+  assert(world.getBlock(heartPos).getView("creaking_heart_state") == "awake");
 }
 
 // ===========================================================================
@@ -431,7 +511,9 @@ int main() {
   testLogAlignmentTransitions();
   testSpawnBindAndTearDown();
   testPreRemoveTearsDownProtector();
-  testHurtSpreadsResinOnlyWhenNatural();
+  testHurtSpreadsResinForNaturalAndPlayerPlaced();
+  testCreativePlayerAndStrictOriginRadius();
+  testDaytimeThunderDoesNotWakeHeart();
   testAnalogOutputByDistance();
   testRegistryPromotion();
   std::cout << "block_entities_creaking_heart_tests passed\n";

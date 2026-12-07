@@ -528,6 +528,7 @@ void testBeaconMenuWire(const ProtocolData &data) {
   joinPlayer(session, data, "BeaconTester");
   session.setGameMode(1);
   setCreativeSlot(session, data, 36, itemStack(Items::EMERALD, 1));
+  setCreativeSlot(session, data, 37, itemStack(Items::EMERALD, 1));
   session.setGameMode(0);
   (void)drainPackets(session);
 
@@ -546,23 +547,25 @@ void testBeaconMenuWire(const ProtocolData &data) {
   require(content && content->slots.size() == 1 + 36,
           "beacon has 1 payment + 36 inventory slots");
 
-  // 把快捷栏翡翠放到付款槽（menu slot 28 = 1 + 27 + 0）。
+  // 把快捷栏第 1 颗翡翠放到付款槽（menu slot 28 = 1 + 27 + 0）。
   sendContainerClick(session, data, cid, 28, 0, 0);
   sendContainerClick(session, data, cid, 0, 0, 0);
   (void)drainPackets(session);
 
-  // 非法效果（invisibility 不在 VALID_EFFECTS）被拒绝，付款物保留。
+  // 26.1 BeaconMenu.updateEffects：付款槽非空时总是调用 setDataValue（由
+  // BeaconBlockEntity.filterEffect 把非法效果过滤为 null）并扣减 1 个付款物。
   sendSetBeaconPacket(session, data, mobEffectRegistryId(MobEffectId::Invisibility),
                       std::nullopt);
-  (void)drainPackets(session);
-  require(!beacon->primaryPower, "invalid effect rejected");
-  // 付款物仍在付款槽：取出再放回即可观察（原版被拒绝时不发送内容包）。
-  sendContainerClick(session, data, cid, 0, 0, 0);
-  sendContainerClick(session, data, cid, 0, 0, 0);
   pkts = drainPackets(session);
+  require(!beacon->primaryPower, "invalid effect filtered to empty");
   content = lastContainerContent(pkts, data, cid);
-  require(content && content->slots[0].is(Items::EMERALD),
-          "invalid effect keeps payment");
+  require(content && content->slots[0].empty(),
+          "payment consumed even when filterEffect clears invalid effect");
+
+  // 把第 2 颗翡翠放到付款槽（menu slot 29 = 1 + 27 + 1）。
+  sendContainerClick(session, data, cid, 29, 0, 0);
+  sendContainerClick(session, data, cid, 0, 0, 0);
+  (void)drainPackets(session);
 
   // 合法：speed + regeneration（level 4）。
   sendSetBeaconPacket(session, data, mobEffectRegistryId(MobEffectId::Speed),
@@ -588,6 +591,110 @@ void testBeaconMenuWire(const ProtocolData &data) {
   (void)drainPackets(session);
 }
 
+// S3D-P1-4：对齐 26.1 BeaconMenu.updateEffects（BeaconMenu.java:150-157）：
+// 服务端不按金字塔等级拒绝 VALID_EFFECTS 或次级效果；等级相关的次级效果/增幅
+// 判定留在 BeaconBlockEntity.applyEffects 中。
+void testBeaconMenuNoServerTierRestriction(const ProtocolData &data) {
+  // PaymentSlot.mayPlace 标签校验。
+  require(BeaconMenu::isPaymentItem(itemStack(Items::EMERALD, 1)),
+          "emerald is beacon payment");
+  require(BeaconMenu::isPaymentItem(itemStack(Items::DIAMOND, 1)),
+          "diamond is beacon payment");
+  require(BeaconMenu::isPaymentItem(itemStack(Items::GOLD_INGOT, 1)),
+          "gold ingot is beacon payment");
+  require(BeaconMenu::isPaymentItem(itemStack(Items::IRON_INGOT, 1)),
+          "iron ingot is beacon payment");
+  require(BeaconMenu::isPaymentItem(itemStack(Items::NETHERITE_INGOT, 1)),
+          "netherite ingot is beacon payment");
+  require(!BeaconMenu::isPaymentItem(itemStack(Items::STONE, 1)),
+          "stone is not beacon payment");
+  require(!BeaconMenu::isPaymentItem(ItemStack{}),
+          "empty stack is not beacon payment");
+
+  World world;
+  buildChunkFloor(world);
+  const Pos pos{4, 64, 4};
+  setIronLayer(world, 63, 1); // 仅 1 层金字塔（levels == 1）
+  world.primeHeightmaps(0, 0);
+  world.setGameTime(0);
+  auto beacon = makeBeacon(world, pos);
+  tickBeacon(world, beacon, pos);
+  require(beacon->levels == 1 && beacon->hasBeam(),
+          "1-layer pyramid computes level 1 with beam");
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 5.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 7302;
+  opts.spawnPlayerEntity = true;
+  opts.viewDistance = 4;
+  Session session(world, data, opts);
+  joinPlayer(session, data, "TierTester");
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 36, itemStack(Items::IRON_INGOT, 1));
+  setCreativeSlot(session, data, 37, itemStack(Items::GOLD_INGOT, 1));
+  session.setGameMode(0);
+  (void)drainPackets(session);
+
+  sendUseItemOn(session, data, pos);
+  const int cid = session.openContainerId();
+  require(cid > 0, "tier test beacon menu opened");
+  (void)drainPackets(session);
+
+  // 无付款物时忽略 set_beacon。
+  sendSetBeaconPacket(session, data, mobEffectRegistryId(MobEffectId::Strength),
+                      mobEffectRegistryId(MobEffectId::Regeneration));
+  (void)drainPackets(session);
+  require(!beacon->primaryPower && !beacon->secondaryPower,
+          "empty payment slot ignores set_beacon");
+
+  // 放入铁锭，在 level 1 信标上选择 Strength（tier 3）+ Regeneration（tier 4 次级）。
+  sendContainerClick(session, data, cid, 28, 0, 0);
+  sendContainerClick(session, data, cid, 0, 0, 0);
+  (void)drainPackets(session);
+
+  sendSetBeaconPacket(session, data, mobEffectRegistryId(MobEffectId::Strength),
+                      mobEffectRegistryId(MobEffectId::Regeneration));
+  auto pkts = drainPackets(session);
+  require(beacon->primaryPower == MobEffectId::Strength,
+          "level-1 beacon accepts Strength from BeaconMenu");
+  require(beacon->secondaryPower == MobEffectId::Regeneration,
+          "level-1 beacon accepts secondary Regeneration from BeaconMenu");
+  auto content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].empty(),
+          "payment item consumed on level-1 selection");
+  const auto props = collectContainerData(pkts, data, cid);
+  require(props.at(1) == BeaconMenu::encodeEffect(MobEffectId::Strength),
+          "container data 1 reflects Strength");
+  require(props.at(2) == BeaconMenu::encodeEffect(MobEffectId::Regeneration),
+          "container data 2 reflects Regeneration");
+
+  // 信标刻仍按等级决定施加哪些效果：level 1 施加主效果 Strength(amp 0)，
+  // 不施加次级效果 Regeneration。
+  auto receiver = addPlayer(world, {6, 64, 4}, "Receiver");
+  world.setGameTime(80);
+  tickBeacon(world, beacon, pos);
+  const MobEffectInstance *strength = receiver->getEffect(MobEffectId::Strength);
+  require(strength && strength->amplifier == 0,
+          "level-1 beacon tick applies stored primary Strength at amp 0");
+  require(!receiver->getEffect(MobEffectId::Regeneration),
+          "level-1 beacon tick withholds secondary Regeneration below level 4");
+
+  // 放入金锭并发送不在 VALID_EFFECTS 的效果：filterEffect 清空既有效果并扣减付款物。
+  sendContainerClick(session, data, cid, 29, 0, 0);
+  sendContainerClick(session, data, cid, 0, 0, 0);
+  (void)drainPackets(session);
+
+  sendSetBeaconPacket(session, data, mobEffectRegistryId(MobEffectId::Invisibility),
+                      mobEffectRegistryId(MobEffectId::NightVision));
+  pkts = drainPackets(session);
+  require(!beacon->primaryPower && !beacon->secondaryPower,
+          "filterEffect clears previous effects when invalid IDs are submitted");
+  content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].empty(),
+          "payment consumed after filterEffect clears effects");
+}
+
 void testSkeletonRemoval() {
   assert(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::Beacon));
   assert(blockEntityTypeDesc(BlockEntityType::Beacon).clientSynced());
@@ -606,6 +713,7 @@ int main(int argc, char **argv) {
   testEffectBroadcast();
   testEffectBroadcastPrimarySecondary();
   testBeaconMenuWire(data);
+  testBeaconMenuNoServerTierRestriction(data);
   testSkeletonRemoval();
   std::cout << "block_entities_beacon_tests passed!\n";
   return 0;

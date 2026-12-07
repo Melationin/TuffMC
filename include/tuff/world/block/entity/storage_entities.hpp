@@ -30,8 +30,10 @@ class CopperGolem;
 class Creaking;
 class Entity;
 class LivingEntity;
+class Projectile;
 class ServerPlayer;
 class World;
+struct BlockHitResult;
 struct BlockUseContext;
 
 // ---------------------------------------------------------------------------
@@ -98,8 +100,14 @@ struct SignTextData {
   void reset();
   static SignTextData fromTag(const nbt::Tag &tag);
   nbt::Tag toTag() const;
-  // 用一组纯文本行覆盖（对应 `SignBlockEntity.setMessages` 的纯文本分支）。
+  // 用一组纯文本行覆盖（保留每行既有样式；对应 `SignBlockEntity.setMessages`）。
   void setLiteralMessages(const std::array<std::string, kLines> &lines);
+  // 对应 `SignBlockEntity.setMessages`：保留既有行样式并按过滤设置写入 raw/filtered 变体。
+  void updateMessages(const std::array<std::string, kLines> &rawLines,
+                      const std::array<std::string, kLines> &filteredLines,
+                      bool textFilteringEnabled = false);
+  // 对应 `SignText.hasAnyClickCommands`：该面是否含可执行点击事件。
+  bool hasAnyClickCommands(bool filtered = false) const;
 };
 
 struct SignBlockEntity final : BlockEntity {
@@ -234,7 +242,8 @@ struct CampfireBlockEntity final : BlockEntity {
 
   // 对应 `CampfireBlockEntity.placeFood`：匹配 `RecipeKind::CampfireCooking`
   // 并将 1 个物品放入首个空槽位。
-  bool placeFood(World &world, Pos pos, ItemStack &stack, bool creative);
+  bool placeFood(World &world, Pos pos, ItemStack &stack, bool creative,
+                 Entity *sourceEntity = nullptr);
 
   // 对应 `CampfireBlockEntity.cookTick`：点燃状态下推进烹饪进度并在完成时掉落产物。
   bool cookTick(World &world, Pos pos, const BlockState &state);
@@ -272,6 +281,10 @@ struct BeehiveBlockEntity final : BlockEntity {
 
   // 对应 `CampfireBlock.isSmokeyPos(level, pos)`：下方 5 格内有未遮挡的点燃营火。
   static bool isSedated(const World &world, Pos pos);
+  // 对应 `BeehiveBlockEntity.isFireNearby`：3x3x3 范围内存在 `FireBlock`（`minecraft:fire`）。
+  static bool isFireNearby(const World &world, Pos pos);
+  // 对应 `BeehiveBlockEntity.setChanged`：若 3x3x3 内存在 `FireBlock` 则紧急疏散，再标脏。
+  void setChanged(World &world, Pos pos);
 
   bool addOccupant(World &world, Pos pos, Entity &beeEntity, bool hasNectar);
   bool releaseOccupant(
@@ -281,7 +294,7 @@ struct BeehiveBlockEntity final : BlockEntity {
   std::vector<std::shared_ptr<Entity>>
   emptyAllLivingFromHive(World &world, Pos pos, const BlockState &state,
                          LivingEntity *attacker, BeeReleaseStatus status);
-  void angerNearbyBees(World &world, Pos pos, LivingEntity *attacker);
+  void angerNearbyBees(World &world, Pos pos, LivingEntity *attacker = nullptr);
 };
 
 // ---------------------------------------------------------------------------
@@ -309,6 +322,12 @@ struct LecternBlockEntity final : BlockEntity {
   bool setPage(World &world, Pos pos, int newPage);
   // 对应 `setBook`：写入书本并把 page 归零、重算 pageCount。
   void setBook(const ItemStack &stack);
+  // 对应 `LecternBlockEntity.setBook(ItemStack, Player)`：在世界可用时先解析成书组件并标脏。
+  void setBook(World &world, Pos pos, const ItemStack &stack,
+               Entity *resolutionContext = nullptr);
+  // 对应带世界上下文的 `resolveBook`（用于放入与带世界加载/挂载）。
+  void resolveBookInWorld(World &world, Pos pos,
+                          Entity *resolutionContext = nullptr);
   // 对应 `getRedstoneSignal()`：`floor(pageProgress * 14) + (hasBook ? 1 : 0)`。
   int getRedstoneSignal() const;
 };
@@ -317,6 +336,20 @@ struct LecternBlockEntity final : BlockEntity {
 // 8. JukeboxBlockEntity（`JukeboxBlockEntity.java`）
 // `RecordItem`(ItemStack, 仅当非空) + `ticks_since_song_started`(Long, 仅当有歌)。
 // ---------------------------------------------------------------------------
+// 对应 26.1 `JukeboxSong` 注册表项（支持内置 21 首与数据包/自定义注册表扩展）。
+struct JukeboxSongDefinition {
+  std::string id;
+  float lengthInSeconds = 0.0f;
+  int comparatorOutput = 0;
+  int registryId = -1;
+};
+
+void registerCustomJukeboxSong(JukeboxSongDefinition song);
+void clearCustomJukeboxSongs();
+std::optional<JukeboxSongDefinition>
+findJukeboxSongDefinition(std::string_view id);
+std::string jukeboxSongIdForStack(const World &world, const ItemStack &stack);
+
 struct JukeboxBlockEntity final : BlockEntity {
   JukeboxBlockEntity() : BlockEntity(BlockEntityType::Jukebox) {}
   explicit JukeboxBlockEntity(Pos pos, BlockState cachedState = {})
@@ -778,13 +811,13 @@ struct EndPortalBlockEntity final : BlockEntity {
 // 与 `BaseSpawner.delay` 的 `setNextSpawnData` 等价。
 // ---------------------------------------------------------------------------
 struct SpawnerBlockEntity final : BlockEntity {
-  static constexpr std::int16_t kDefaultSpawnDelay = 20;
-  static constexpr std::int16_t kDefaultMinSpawnDelay = 200;
-  static constexpr std::int16_t kDefaultMaxSpawnDelay = 800;
-  static constexpr std::int16_t kDefaultSpawnCount = 4;
-  static constexpr std::int16_t kDefaultMaxNearbyEntities = 6;
-  static constexpr std::int16_t kDefaultRequiredPlayerRange = 16;
-  static constexpr std::int16_t kDefaultSpawnRange = 4;
+  static constexpr std::int32_t kDefaultSpawnDelay = 20;
+  static constexpr std::int32_t kDefaultMinSpawnDelay = 200;
+  static constexpr std::int32_t kDefaultMaxSpawnDelay = 800;
+  static constexpr std::int32_t kDefaultSpawnCount = 4;
+  static constexpr std::int32_t kDefaultMaxNearbyEntities = 6;
+  static constexpr std::int32_t kDefaultRequiredPlayerRange = 16;
+  static constexpr std::int32_t kDefaultSpawnRange = 4;
   // `BaseSpawner.EVENT_SPAWN`：delay() 广播的 BlockEvent id。
   static constexpr int kEventSpawn = 1;
 
@@ -796,14 +829,15 @@ struct SpawnerBlockEntity final : BlockEntity {
     return t == BlockEntityType::MobSpawner;
   }
 
-  // 原版是 `int`，但写盘/读盘都是 TAG_Short；用 int16_t 保证"读入 -> 写回"恒等。
-  std::int16_t spawnDelay = kDefaultSpawnDelay;
-  std::int16_t minSpawnDelay = kDefaultMinSpawnDelay;
-  std::int16_t maxSpawnDelay = kDefaultMaxSpawnDelay;
-  std::int16_t spawnCount = kDefaultSpawnCount;
-  std::int16_t maxNearbyEntities = kDefaultMaxNearbyEntities;
-  std::int16_t requiredPlayerRange = kDefaultRequiredPlayerRange;
-  std::int16_t spawnRange = kDefaultSpawnRange;
+  // 对齐 `BaseSpawner.java:43-56`：运行期 7 个配置/计时字段均为 32 位 `int`，
+  // 仅在 NBT 写盘（与 `Delay` 读盘）边界按 `TAG_Short` 窄化。
+  std::int32_t spawnDelay = kDefaultSpawnDelay;
+  std::int32_t minSpawnDelay = kDefaultMinSpawnDelay;
+  std::int32_t maxSpawnDelay = kDefaultMaxSpawnDelay;
+  std::int32_t spawnCount = kDefaultSpawnCount;
+  std::int32_t maxNearbyEntities = kDefaultMaxNearbyEntities;
+  std::int32_t requiredPlayerRange = kDefaultRequiredPlayerRange;
+  std::int32_t spawnRange = kDefaultSpawnRange;
 
   // `SpawnData`：`{entity: {id: ...}, custom_spawn_rules: {...}, equipment: {...}}`。
   // 按原始 Tag 保存，未建模的子标签同样无损往返。
@@ -868,7 +902,7 @@ struct CreakingHeartBlockEntity final : BlockEntity {
   bool hasRequiredLogs(const World &world, Pos pos,
                        const BlockState &state) const;
   // 对应 26.1 `EnvironmentAttributes.CREAKING_ACTIVE`：自然地表维度夜间
-  //（12600 <= dayTime % 24000 < 23401）或雷暴。
+  //（12600 <= dayTime % 24000 < 23401）。
   bool isCreakingActive(const World &world) const;
   // 按 UUID 找活体守护者；找不到且超过 30 刻宽限期则清空绑定。
   Creaking *liveProtector(World &world);
@@ -992,9 +1026,13 @@ struct TrialSpawnerBlockEntity final : BlockEntity {
   static constexpr int kPlayerScanInterval = 20;
   static constexpr int kTrialOmenPerBadOmenLevel = 18000;
   static constexpr int kDelayBeforeEjectAfterKillingLastMob = 40;
-  // 任务口径要求弹射节奏为 20 刻（26.1 Java 的 TIME_BETWEEN_EACH_EJECTION
-  // 为 floor(30.0f)；这里按验收口径取 20，并在实现处保持二者一致的调用点）。
-  static constexpr int kTimeBetweenEachEjection = 20;
+  // 26.1 `TrialSpawnerState.TIME_BETWEEN_EACH_EJECTION = Mth.floor(30.0F)`。
+  static constexpr int kTimeBetweenEachEjection = 30;
+
+  struct DispensingItemEntry {
+    ItemStack item;
+    int weight = 1;
+  };
 
   TrialSpawnerBlockEntity() : BlockEntity(BlockEntityType::TrialSpawner) {}
   explicit TrialSpawnerBlockEntity(Pos pos, BlockState cachedState = {})
@@ -1023,6 +1061,9 @@ struct TrialSpawnerBlockEntity final : BlockEntity {
 
   // 运行时状态（不入 NBT；每刻从方块状态 `ominous` 属性同步）。
   bool ominous = false;
+  // 对应 `TrialSpawnerStateData.dispensing`（瞬态缓存，不落盘）。
+  bool dispensingLoaded = false;
+  std::vector<DispensingItemEntry> dispensing;
 
   const TrialSpawnerConfig &activeConfig() const {
     return ominous ? ominousConfig : normalConfig;
@@ -1130,7 +1171,10 @@ struct VaultServerData {
 };
 
 struct VaultBlockEntity final : BlockEntity {
-  static constexpr int kUnlockingDelayTicks = 20;
+  // 对齐 `VaultBlockEntity.Server.UNLOCKING_DELAY_TICKS`（14）与
+  // `VaultState.DELAY_BEFORE_FIRST_EJECTION_TICKS` / `DELAY_BETWEEN_EJECTIONS_TICKS`（20）。
+  static constexpr int kUnlockingDelayTicks = 14;
+  static constexpr int kDelayBeforeFirstEjectionTicks = 20;
   static constexpr int kDelayBetweenEjectionsTicks = 20;
   static constexpr int kUpdateConnectedPlayersTickRate = 20;
 
@@ -1227,6 +1271,8 @@ struct StructureBlockEntity final : BlockEntity {
   // `StructureBlockEntity.placeStructureIfSameSize`：仅在 LOAD 模式且模板尺寸与
   // 当前 `structureSize` 一致时放置；尺寸不一致时仅更新 size/author 作为准备步骤。
   bool placeStructureIfSameSize(World &world, Pos pos);
+  // `StructureBlockEntity.unloadStructure`：从运行时缓存中驱逐当前命名模板。
+  void unloadStructure(World &world);
 };
 
 static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
@@ -1442,18 +1488,37 @@ std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
                                                              Pos pos);
 std::shared_ptr<JigsawBlockEntity> jigsawEntityAt(const World &world, Pos pos);
 
-// 敲响钟（对应 `BellBlock.attemptToRing`）。
+// 敲响钟（对应 `BellBlock.isProperHit` / `attemptToRing` / `onHit` / `onProjectileHit`）。
+bool bellIsProperHit(const BlockState &state, Direction clickedFace,
+                     double clickY);
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
-                       std::optional<Direction> direction);
+                       std::optional<Direction> direction,
+                       Entity *ringingEntity = nullptr);
+bool bellOnHit(World &world, const BlockState &state, const BlockHitResult &hit,
+               Entity *player = nullptr, bool requireHitFromCorrectSide = true);
+bool bellOnProjectileHit(World &world, const BlockState &state,
+                         const BlockHitResult &hit, Projectile &projectile);
 
 // 更新末影箱开启计数并发送 BlockEvent(1, openCount)。
 void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
                                int delta);
 
-// 告示牌编辑权限、正反面朝向与纯文本校验（SignBlock / SignBlockEntity）。
+// 告示牌编辑权限、正反面朝向、纯文本校验与点击事件执行（SignBlock / SignBlockEntity）。
+bool signIsFacingFront(Pos pos, const BlockState &state, Vec3 playerPos);
 bool signIsFacingFront(const BlockState &state, float playerYaw);
 bool signHasEditableText(const SignBlockEntity &sign, bool isFront);
 bool signCanPlayerEdit(const SignBlockEntity &sign, const Entity *player);
+bool signHasClickCommands(const SignBlockEntity &sign, bool isFront,
+                          bool filtered = false);
+bool signExecuteClickCommandsIfPresent(World &world, SignBlockEntity &sign,
+                                       Entity *player, Pos pos, bool isFront,
+                                       bool filtered = false);
+
+// 展示架与蜂箱显式手部交互入口（供会话层在副手/主手歧义场景精确传入 `isOffHand`）。
+bool shelfUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                        const BlockUseContext &ctx, bool isOffHand);
+bool beehiveUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                          const BlockUseContext &ctx, bool isOffHand);
 
 // 讲台书本状态重置与翻页红石 2-tick 脉冲（LecternBlock.resetBookState / signalPageChange）。
 bool lecternResetBookState(World &world, Pos pos, const BlockState &state,

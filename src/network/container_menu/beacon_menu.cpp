@@ -5,6 +5,8 @@
 namespace tuff::net {
 
 bool BeaconMenu::isPaymentItem(const ItemStack &stack) {
+  if (stack.empty())
+    return false;
   const Item *item = stack.item();
   if (!item)
     return false;
@@ -14,39 +16,18 @@ bool BeaconMenu::isPaymentItem(const ItemStack &stack) {
 bool BeaconMenu::updateEffects(std::optional<MobEffectId> primary,
                                std::optional<MobEffectId> secondary,
                                BeaconBlockEntity &beacon, World &world) {
-  // `if (this.paymentSlot.hasItem())`
+  // 严格对齐 26.1 `BeaconMenu.updateEffects`（BeaconMenu.java:150-157）：
+  // 只要付款槽非空，就依次写入 data 1/2（交由 `BeaconBlockEntity::setDataValue`
+  // / `filterEffect` 按 `VALID_EFFECTS` 过滤）、扣减 1 个付款物并标记变更。
+  // 服务端不在菜单层附加金字塔等级门槛，等级相关的次级效果与增幅逻辑保留在
+  // `BeaconBlockEntity` 刻的 `applyEffects` 中。
   if (!hasPayment())
     return false;
-  const int levels = beacon.levels;
-  // `BeaconBlockEntity.VALID_EFFECTS` + 等级门槛：primary 只能来自
-  // BEACON_EFFECTS[0..levels-1]，secondary 只在 4 级时可选。
-  auto tier = [](MobEffectId effect) noexcept {
-    switch (effect) {
-    case MobEffectId::Speed:
-    case MobEffectId::Haste:
-      return 0;
-    case MobEffectId::Resistance:
-    case MobEffectId::JumpBoost:
-      return 1;
-    case MobEffectId::Strength:
-      return 2;
-    case MobEffectId::Regeneration:
-      return 3;
-    default:
-      return 99;
-    }
-  };
-  if (primary) {
-    if (!BeaconBlockEntity::isValidEffect(*primary) || tier(*primary) >= levels)
-      return false;
-  }
-  if (secondary) {
-    if (levels < BeaconBlockEntity::kMaxLevels ||
-        !BeaconBlockEntity::isValidEffect(*secondary))
-      return false;
-  }
   beacon.setDataValue(kDataPrimary, encodeEffect(primary), &world);
   beacon.setDataValue(kDataSecondary, encodeEffect(secondary), &world);
+  data[kDataLevels] = beacon.dataValue(kDataLevels);
+  data[kDataPrimary] = beacon.dataValue(kDataPrimary);
+  data[kDataSecondary] = beacon.dataValue(kDataSecondary);
   // `this.paymentSlot.remove(1)`；PaymentSlot 最大堆叠为 1。
   if (payment.count > 0)
     --payment.count;

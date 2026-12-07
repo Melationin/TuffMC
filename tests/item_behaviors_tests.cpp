@@ -944,7 +944,7 @@ void testSignApplicatorEditLock() {
   world.setBlock(pos, state, 3);
   auto sign = world.getBlockEntity<SignBlockEntity>(pos);
   CHECK(sign != nullptr);
-  auto &signText = sign->text(signIsFacingFront(state, player->yaw));
+  auto &signText = sign->text(signIsFacingFront(pos, state, player->position));
   signText.setLiteralMessages({"Text", "", "", ""});
   auto other = makePlayer(world, {5.5, 64.0, 5.5});
   BlockUseContext ctx;
@@ -3133,8 +3133,333 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     world.setBlock(vaultPos, Blocks::AIR.defaultState(), 3);
   }
 
+  // 14. S3D-P1-1/2/3: Position-based sign editor, click-command guard, style preservation.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(1);
+    selectHotbar(0);
+    player->setInventoryItem(0, {});
+    player->setInventoryItem(40, {});
+    const Vec3 savedPos = player->position;
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    const int signUpdateId = data.packet("play", "serverbound", "sign_update");
+    const int openSignEditorId =
+        data.packet("play", "clientbound", "open_sign_editor");
+
+    auto sendSignUse = [&](Pos pos, int seq) {
+      net::Writer use;
+      use.varInt(0);
+      use.position(pos);
+      use.varInt(static_cast<int>(Direction::Up));
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.bool_(false);
+      use.bool_(false);
+      use.varInt(seq);
+      session.receive(net::frame(useItemOnId, use.data));
+    };
+
+    const Pos signPos{5, 64, 5};
+    world.setBlock(
+        signPos, Blocks::OAK_SIGN.defaultState().with("rotation", "0"), 3);
+    auto sign = world.getBlockEntity<SignBlockEntity>(signPos);
+    CHECK(sign != nullptr);
+
+    // Standing north of a rotation=0 (+Z facing) sign opens the BACK side even with yaw=0.
+    player->setPos({5.5, 64.0, 4.0});
+    player->yaw = 0.0f;
+    (void)drainPackets(session);
+    sendSignUse(signPos, 49);
+    std::optional<bool> openedFront;
+    for (const auto &pkt : drainPackets(session)) {
+      if (pkt.id == openSignEditorId) {
+        net::Reader r(pkt.payload);
+        CHECK(r.position() == signPos);
+        openedFront = r.bool_();
+        CHECK(r.empty());
+      }
+    }
+    CHECK(openedFront.has_value() && !*openedFront);
+    sign->playerWhoMayEdit.reset();
+
+    // Standing south of the same sign opens the FRONT side.
+    player->setPos({5.5, 64.0, 7.0});
+    (void)drainPackets(session);
+    sendSignUse(signPos, 50);
+    openedFront.reset();
+    for (const auto &pkt : drainPackets(session)) {
+      if (pkt.id == openSignEditorId) {
+        net::Reader r(pkt.payload);
+        CHECK(r.position() == signPos);
+        openedFront = r.bool_();
+        CHECK(r.empty());
+      }
+    }
+    CHECK(openedFront.has_value() && *openedFront);
+
+    // S3D-P1-3: sign_update preserves existing line style & hover_event while updating text.
+    nbt::Tag styledLine = nbt::Tag::makeCompound();
+    styledLine.put("text", nbt::Tag::makeString("Old"));
+    styledLine.put("color", nbt::Tag::makeString("gold"));
+    styledLine.put("bold", nbt::Tag::makeByte(1));
+    nbt::Tag hover = nbt::Tag::makeCompound();
+    hover.put("action", nbt::Tag::makeString("show_text"));
+    hover.put("value", nbt::Tag::makeString("tip"));
+    styledLine.put("hover_event", hover);
+    sign->frontText.messages[0] = styledLine;
+    sign->frontText.filteredMessages[0] = styledLine;
+
+    net::Writer upd;
+    upd.position(signPos);
+    upd.bool_(true);
+    upd.string("\xC2\xA7" "aUpdated");
+    upd.string("Line2");
+    upd.string("");
+    upd.string("");
+    session.receive(net::frame(signUpdateId, upd.data));
+    CHECK(!sign->playerWhoMayEdit.has_value());
+    const nbt::Tag &updatedLine = sign->frontText.messages[0];
+    CHECK(updatedLine.isCompound());
+    CHECK(updatedLine.get("text") &&
+          updatedLine.get("text")->asStringView() == "Updated");
+    CHECK(updatedLine.get("color") &&
+          updatedLine.get("color")->asStringView() == "gold");
+    CHECK(updatedLine.get("bold") && updatedLine.get("bold")->asNumber() == 1);
+    CHECK(updatedLine.get("hover_event") &&
+          *updatedLine.get("hover_event") == hover);
+    CHECK(sign->frontText.filteredMessages[0] == updatedLine);
+
+    // S3D-P1-2: Unwaxed sign with click command executes command instead of opening editor.
+    world.scoreboard().addObjective("sign_clicks", "dummy", "Clicks");
+    nbt::Tag cmdLine = nbt::Tag::makeCompound();
+    cmdLine.put("text", nbt::Tag::makeString("Run"));
+    nbt::Tag click = nbt::Tag::makeCompound();
+    click.put("action", nbt::Tag::makeString("run_command"));
+    click.put("command",
+              nbt::Tag::makeString("scoreboard players set SignBtn sign_clicks 7"));
+    cmdLine.put("click_event", std::move(click));
+    sign->frontText.messages[0] = cmdLine;
+    sign->frontText.filteredMessages[0] = cmdLine;
+    (void)drainPackets(session);
+    sendSignUse(signPos, 51);
+    bool openedEditorOnCmdSign = false;
+    for (const auto &pkt : drainPackets(session)) {
+      if (pkt.id == openSignEditorId)
+        openedEditorOnCmdSign = true;
+    }
+    CHECK(!openedEditorOnCmdSign);
+    CHECK(!sign->playerWhoMayEdit.has_value());
+    const Score *clickScore =
+        world.scoreboard().getPlayerScoreInfo("SignBtn", "sign_clicks");
+    CHECK(clickScore != nullptr && clickScore->value == 7);
+
+    player->setPos(savedPos);
+    world.setBlock(signPos, Blocks::AIR.defaultState(), 3);
+  }
+
+  // 15. S3D-P1-10/30: Session-level shelf hand routing & offhand beehive interactions.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(0);
+    selectHotbar(0);
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    auto sendHandUse = [&](int hand, Pos pos, Direction face, float hx, float hy,
+                           float hz, int seq) {
+      net::Writer use;
+      use.varInt(hand);
+      use.position(pos);
+      use.varInt(static_cast<int>(face));
+      use.f32(hx);
+      use.f32(hy);
+      use.f32(hz);
+      use.bool_(false);
+      use.bool_(false);
+      use.varInt(seq);
+      session.receive(net::frame(useItemOnId, use.data));
+    };
+
+    // Offhand shelf interaction is rejected even when main & offhand hold identical items.
+    const Pos shelfPos{5, 64, 5};
+    world.setBlock(shelfPos,
+                   Blocks::OAK_SHELF.defaultState().with("facing", "north"), 3);
+    auto shelf = shelfEntityAt(world, shelfPos);
+    CHECK(shelf != nullptr);
+    player->setInventoryItem(0, itemStack(Items::IRON_INGOT, 16));
+    player->setInventoryItem(40, itemStack(Items::IRON_INGOT, 16));
+    sendHandUse(1, shelfPos, Direction::North, 0.85f, 0.5f, 0.0f, 52);
+    CHECK(shelf->items[0].empty());
+    CHECK(session.inventory()[40].is(Items::IRON_INGOT) &&
+          session.inventory()[40].count == 16);
+
+    // Main-hand unpowered shelf swaps full stack into selected hotbar slot without double-deduct.
+    sendHandUse(0, shelfPos, Direction::North, 0.85f, 0.5f, 0.0f, 53);
+    CHECK(shelf->items[0].is(Items::IRON_INGOT) && shelf->items[0].count == 16);
+    CHECK(session.inventory()[0].empty());
+    player->setInventoryItem(0, itemStack(Items::DIAMOND, 5));
+    sendHandUse(0, shelfPos, Direction::North, 0.85f, 0.5f, 0.0f, 54);
+    CHECK(shelf->items[0].is(Items::DIAMOND) && shelf->items[0].count == 5);
+    CHECK(session.inventory()[0].is(Items::IRON_INGOT) &&
+          session.inventory()[0].count == 16);
+    world.setBlock(shelfPos, Blocks::AIR.defaultState(), 3);
+
+    // Offhand beehive shear durability & last glass bottle replacement.
+    const Pos hivePos{5, 64, 5};
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("honey_level", "5"), 3);
+    player->setInventoryItem(0, itemStack(Items::STICK, 1));
+    player->setInventoryItem(40, itemStack(Items::SHEARS, 1));
+    sendHandUse(1, hivePos, Direction::North, 0.5f, 0.5f, 0.0f, 55);
+    CHECK(propertyValue(world.getBlock(hivePos), PropertyKind::HoneyLevel, 0) == 0);
+    CHECK(session.inventory()[40].is(Items::SHEARS) &&
+          session.inventory()[40].damageValue() == 1);
+    CHECK(player->getInventoryItem(40).is(Items::SHEARS) &&
+          player->getInventoryItem(40).damageValue() == 1);
+    CHECK(session.inventory()[0].is(Items::STICK));
+
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("honey_level", "5"), 3);
+    player->setInventoryItem(40, itemStack(Items::GLASS_BOTTLE, 1));
+    sendHandUse(1, hivePos, Direction::North, 0.5f, 0.5f, 0.0f, 56);
+    CHECK(propertyValue(world.getBlock(hivePos), PropertyKind::HoneyLevel, 0) == 0);
+    CHECK(session.inventory()[40].is(Items::HONEY_BOTTLE) &&
+          session.inventory()[40].count == 1);
+    CHECK(player->getInventoryItem(40).is(Items::HONEY_BOTTLE) &&
+          player->getInventoryItem(40).count == 1);
+    CHECK(session.inventory()[0].is(Items::STICK));
+
+    world.setBlock(hivePos, Blocks::AIR.defaultState(), 3);
+    player->setInventoryItem(0, {});
+    player->setInventoryItem(40, {});
+  }
+
 }
 #endif
+
+void testStorageIntegrationHooks() {
+  // S3D-P1-6: Bell onProjectileHit enforces proper hit & forwards projectile owner.
+  {
+    World world;
+    loadFloor(world);
+    auto player = makePlayer(world, {4.5, 64.0, 6.5});
+    const Pos bellPos{4, 64, 4};
+    const BlockState floorNorth = Blocks::BELL.defaultState()
+                                      .with("attachment", "floor")
+                                      .with("facing", "north");
+    world.setBlock(bellPos, floorNorth, 3);
+    auto bell = bellEntityAt(world, bellPos);
+    CHECK(bell != nullptr);
+
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setOwner(player.get());
+    world.addEntity(arrow);
+
+    const Entity *ringSource = nullptr;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                              const GameEventContext &gctx) {
+      if (id == GameEventId::BlockChange)
+        ringSource = gctx.sourceEntity;
+    };
+
+    world.log.clear();
+    BlockHitResult topHit{true, bellPos, Direction::Up, Vec3{4.5, 65.0, 4.5},
+                          false};
+    Blocks::BELL.onProjectileHit(world, floorNorth, topHit, *arrow);
+    CHECK(!bell->shaking);
+    CHECK(ringSource == nullptr);
+    CHECK(world.log.empty());
+
+    BlockHitResult sideHit{true, bellPos, Direction::South, Vec3{4.5, 64.5, 5.0},
+                           false};
+    Blocks::BELL.onProjectileHit(world, floorNorth, sideHit, *arrow);
+    CHECK(bell->shaking && bell->clickDirection == Direction::South);
+    CHECK(ringSource == player.get());
+    CHECK(!world.log.empty() && world.log.back().kind == "bell_ring");
+    world.observers().gameEventObserver = nullptr;
+  }
+
+  // S3D-P1-7: Lectern onAttach resolves deserialized written-book components.
+  {
+    World world;
+    loadFloor(world);
+    world.scoreboard().addObjective("pts", "dummy", "Points");
+    world.scoreboard().setScore("Scholar", "pts", 99);
+    const Pos lecternPos{6, 64, 4};
+    const BlockState lecternState =
+        Blocks::LECTERN.defaultState().with("has_book", "true");
+    world.setBlock(lecternPos, lecternState, 3);
+
+    WrittenBookContent wb;
+    wb.title = "Chronicle";
+    wb.author = "Scholar";
+    wb.resolved = false;
+    wb.pages = {""};
+    nbt::Tag page0 = nbt::Tag::makeCompound();
+    nbt::Tag scoreTag = nbt::Tag::makeCompound();
+    scoreTag.put("name", nbt::Tag::makeString("Scholar"));
+    scoreTag.put("objective", nbt::Tag::makeString("pts"));
+    page0.put("score", std::move(scoreTag));
+    wb.rawPageTags = {page0};
+    const ItemStack unresolvedBook =
+        withItemWrittenBook(itemStack(Items::WRITTEN_BOOK, 1), wb);
+
+    nbt::Tag beTag = nbt::Tag::makeCompound();
+    beTag.put("id", nbt::Tag::makeString("minecraft:lectern"));
+    beTag.put("x", nbt::Tag::makeInt(lecternPos.x));
+    beTag.put("y", nbt::Tag::makeInt(lecternPos.y));
+    beTag.put("z", nbt::Tag::makeInt(lecternPos.z));
+    beTag.put("Book", encodeItemStackNbt(unresolvedBook, true));
+    beTag.put("Page", nbt::Tag::makeInt(0));
+
+    auto loaded = loadBlockEntityFromNbt(beTag, lecternState);
+    CHECK(loaded != nullptr);
+    world.setBlockEntity(loaded);
+    auto lectern = lecternEntityAt(world, lecternPos);
+    CHECK(lectern != nullptr && lectern->book.components &&
+          lectern->book.components->writtenBookContent);
+    const auto &resolved = *lectern->book.components->writtenBookContent;
+    CHECK(resolved.resolved);
+    CHECK(resolved.pages.size() == 1 && resolved.pages[0] == "99");
+  }
+
+  // S3D-P1-8: Hopper rejects music disc with removed minecraft:jukebox_playable
+  // and accepts custom registered jukebox songs.
+  {
+    World world;
+    loadFloor(world);
+    const Pos jukePos{8, 64, 4};
+    const Pos hopperPos{8, 65, 4};
+    world.setBlock(jukePos, Blocks::JUKEBOX.defaultState(), 3);
+    world.setBlock(hopperPos,
+                   Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    auto jukebox = jukeboxEntityAt(world, jukePos);
+    auto hopper = hopperEntityAt(world, hopperPos);
+    CHECK(jukebox != nullptr && hopper != nullptr);
+
+    ItemStack stripped = withRemovedItemComponent(
+        itemStack(Items::MUSIC_DISC_13, 1), "minecraft:jukebox_playable");
+    hopper->setItem(0, stripped);
+    for (int i = 0; i < 10; ++i)
+      world.tick();
+    CHECK(jukebox->item.empty());
+    CHECK(!jukebox->isPlaying());
+    CHECK(hopper->getItem(0).is(Items::MUSIC_DISC_13));
+
+    registerCustomJukeboxSong({"test:hopper_tune", 10.0f, 7, 77});
+    ItemComponentData customComp;
+    customComp.extraComponents["minecraft:jukebox_playable"] =
+        nbt::Tag::makeString("test:hopper_tune");
+    hopper->setItem(
+        0, withItemComponents(itemStack(Items::STICK, 1), std::move(customComp)));
+    hopper->setChanged(world);
+    for (int i = 0; i < 10; ++i)
+      world.tick();
+    CHECK(jukebox->item.is(Items::STICK));
+    CHECK(jukebox->isPlaying());
+    CHECK(jukebox->getComparatorOutput() == 7);
+    clearCustomJukeboxSongs();
+  }
+}
 
 } // namespace
 
@@ -3161,6 +3486,7 @@ int main(int argc, char **argv) {
   testEffectiveItemUseComponents();
   testWaterBucketsAndEntityPlacement();
   testBooksMapsAndLodestoneCompass();
+  testStorageIntegrationHooks();
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2 && std::filesystem::exists(argv[1])) {
     testProtocolBlockFallbackSwingAndInventory(argv[1]);

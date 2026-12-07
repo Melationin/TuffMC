@@ -789,6 +789,9 @@ void testStorageDecorative10(const ProtocolData &data) {
     btCtx.heldItem = &bottle;
     btCtx.sourceEntity = player.get();
     btCtx.creative = false;
+    btCtx.selectedHotbarSlot = 0;
+    btCtx.getHotbarSlot = [&](int) { return bottle; };
+    btCtx.setHotbarSlot = [&](int, ItemStack next) { bottle = std::move(next); };
     bool consumeBottle = false;
     btCtx.consumeHeldItem = &consumeBottle;
     btCtx.giveItem = [&](const ItemStack &s) {
@@ -797,8 +800,11 @@ void testStorageDecorative10(const ProtocolData &data) {
     };
     require(Blocks::BEE_NEST.useItemOn(w, nestPos, w.getBlock(nestPos), btCtx),
             "Bee nest bottle harvest succeeds");
-    require(consumeBottle && gotHoney.is(Items::HONEY_BOTTLE),
-            "Bottle harvest gives honey_bottle");
+    // Vanilla 26.1 BeehiveBlock.useItemOn: count==1 glass_bottle is replaced
+    // in-place in the interacting hand with honey_bottle (no extra giveItem).
+    require(!consumeBottle && bottle.is(Items::HONEY_BOTTLE) &&
+                bottle.count == 1,
+            "Bottle harvest replaces single glass_bottle with honey_bottle");
     require(w.getBlock(nestPos).getView("honey_level") == "0",
             "Bee nest honey_level reset to 0");
     require(beeMad->isAngry(), "Harvest without campfire angers nearby bee");
@@ -1135,12 +1141,20 @@ void testOperatorTestSpawner10(const ProtocolData &data) {
     rootBe->target = "test:conn";
     rootBe->finalState = "minecraft:iron_block";
     require(rootBe->generate(w, rootPos, 2, false),
-            "JigsawBlockEntity::generate resolves JSON pool + aligns connector");
-    require(w.getBlock(rootPos).is(Blocks::IRON_BLOCK),
-            "Root jigsaw replaced with final_state");
-    require(w.getBlock({9, 64, 8}).is(Blocks::STONE) &&
-                w.getBlock({10, 64, 8}).is(Blocks::EMERALD_BLOCK),
-            "Aligned rotated jigsaw piece placed (connector + emerald_block)");
+            "JigsawBlockEntity::generate resolves JSON pool + aligns anchor");
+    // Vanilla 26.1 JigsawPlacement.generateJigsaw: keepJigsaws=false replaces
+    // generated pieces' jigsaws only, leaving the operator's jigsaw intact,
+    // and chooses a random rotation anchored at rootPos.relative(front).
+    require(w.getBlock(rootPos).is(Blocks::JIGSAW),
+            "Operator jigsaw remains intact when keepJigsaws=false");
+    const Pos anchorPos{9, 64, 8};
+    const bool emeraldAdjacent =
+        w.getBlock(anchorPos.relative(Direction::North)).is(Blocks::EMERALD_BLOCK) ||
+        w.getBlock(anchorPos.relative(Direction::South)).is(Blocks::EMERALD_BLOCK) ||
+        w.getBlock(anchorPos.relative(Direction::East)).is(Blocks::EMERALD_BLOCK) ||
+        w.getBlock(anchorPos.relative(Direction::West)).is(Blocks::EMERALD_BLOCK);
+    require(w.getBlock(anchorPos).is(Blocks::STONE) && emeraldAdjacent,
+            "Generated jigsaw piece placed at anchor (final_state + emerald_block)");
   }
 
   // 4c. spawner & trial_spawner (SpawnPlacements + custom_spawn_rules + LOS)

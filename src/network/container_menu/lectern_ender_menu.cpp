@@ -789,7 +789,10 @@ void Session::tryOpenSignEditorAfterUse(Pos pos, const BlockState &state) {
       playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
   if (!mayBuild || !signCanPlayerEdit(*sign, playerEntity_.get()))
     return;
-  const bool isFront = signIsFacingFront(state, yaw_);
+  const Vec3 playerPos = playerEntity_ ? playerEntity_->position : position_;
+  const bool isFront = signIsFacingFront(pos, state, playerPos);
+  if (signHasClickCommands(*sign, isFront))
+    return;
   if (!signHasEditableText(*sign, isFront))
     return;
   if (playerEntity_)
@@ -834,7 +837,7 @@ void Session::handleSignUpdatePacket(Reader &in) {
     cleaned[i] = stripMinecraftFormatting(rawLines[i]);
 
   sign->playerWhoMayEdit.reset();
-  sign->text(isFrontText).setLiteralMessages(cleaned);
+  sign->text(isFrontText).updateMessages(cleaned, cleaned, false);
   storageSetChanged(*world_, pos, sign->type);
 }
 

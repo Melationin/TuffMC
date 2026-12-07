@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -245,14 +246,13 @@ void testGenerate() {
   be->target = "test:target";
   be->joint = JigsawJointType::Aligned;
 
-  // pool 为空 / minecraft:empty / levels <= 0：不生成。
+  // pool 为空 / minecraft:empty / levels < 0：不生成（levels == 0 在 Java 允许放置起始件）。
   require(!be->generate(world, pos, 3, true), "empty pool returns false");
   be->pool = "";
   require(!be->generate(world, pos, 3, true), "blank pool returns false");
   be->pool = "test:missing";
   require(!be->generate(world, pos, 3, true), "missing template returns false");
   be->pool = "test:pool";
-  require(!be->generate(world, pos, 0, true), "levels 0 returns false");
   require(!be->generate(world, pos, -2, true), "negative levels returns false");
 
   SavedStructureTemplate tpl;
@@ -261,6 +261,11 @@ void testGenerate() {
   tpl.blocks.push_back({Pos{1, 0, 0}, Blocks::GLASS.defaultState()});
   tpl.blocks.push_back({Pos{0, 1, 0}, Blocks::STRUCTURE_VOID.defaultState()});
   world.savedStructureTemplates["test:pool"] = tpl;
+
+  // levels == 0 也放置起始模板。
+  require(be->generate(world, pos, 0, true), "levels 0 places start template");
+  require(world.getBlock(Pos{0, 64, -1}).is(Blocks::STONE),
+          "levels 0 placed stone in front");
 
   // keepJigsaws = true：模板放在 front（north = -Z），jigsaw 方块保留。
   be->finalState = "minecraft:diamond_block";
@@ -275,12 +280,12 @@ void testGenerate() {
   auto stillThere = jigsawEntityAt(world, pos);
   require(stillThere != nullptr, "keepJigsaws keeps block entity");
 
-  // keepJigsaws = false：jigsaw 方块替换成 final_state。
-  require(be->generate(world, pos, 2, false), "generate with replacement");
-  require(world.getBlock(pos).is(Blocks::DIAMOND_BLOCK),
-          "final_state replaces jigsaw block");
-  require(jigsawEntityAt(world, pos) == nullptr,
-          "replacement removes jigsaw block entity");
+  // S3D-P1-38: keepJigsaws = false 仅替换生成模板件内的 jigsaw，不替换操作者自身的 jigsaw 方块。
+  require(be->generate(world, pos, 2, false), "generate with keepJigsaws=false");
+  require(world.getBlock(pos).is(Blocks::JIGSAW),
+          "operator jigsaw block is preserved even when keepJigsaws=false");
+  require(jigsawEntityAt(world, pos) != nullptr,
+          "operator jigsaw block entity is preserved");
 
   // 垂直 front（up_north）在 +Y 方向放置。
   const Pos upPos{10, 64, 0};
@@ -482,10 +487,10 @@ void testSessionHandlers(const ProtocolData &data) {
   (void)drainPackets(session);
   require(world.getBlock(Pos{4, 64, 4}).is(Blocks::STONE),
           "handler places template in front");
-  require(world.getBlock(pos).is(Blocks::GOLD_BLOCK),
-          "handler replaces jigsaw with final_state");
-  require(jigsawEntityAt(world, pos) == nullptr,
-          "handler removed jigsaw entity");
+  require(world.getBlock(pos).is(Blocks::JIGSAW),
+          "handler preserves operator jigsaw block");
+  require(jigsawEntityAt(world, pos) != nullptr,
+          "handler keeps operator jigsaw entity");
 
   // 权限不足：两个包都被忽略。
   World otherWorld;
@@ -523,6 +528,176 @@ void testSessionHandlers(const ProtocolData &data) {
           "low permission keeps jigsaw block");
 }
 
+// ---------------------------------------------------------------------------
+// 5. S3D-P1-38: 模板池按名称锚定起始件、支持 maxDepth==0、仅替换生成件内 jigsaw。
+// ---------------------------------------------------------------------------
+void testJigsawP1PoolGeneration() {
+  const std::filesystem::path tempRoot =
+      std::filesystem::temp_directory_path() / "tuff_jigsaw_p1_tests";
+  std::error_code ec;
+  std::filesystem::remove_all(tempRoot, ec);
+  const auto poolDir =
+      tempRoot / "data" / "test" / "worldgen" / "template_pool";
+  const auto structDir = tempRoot / "data" / "test" / "structure";
+  std::filesystem::create_directories(poolDir, ec);
+  std::filesystem::create_directories(structDir, ec);
+
+  {
+    std::ofstream out(poolDir / "start.json");
+    out << R"({
+      "fallback": "minecraft:empty",
+      "elements": [{
+        "weight": 1,
+        "element": {
+          "element_type": "minecraft:single_pool_element",
+          "location": "test:root_piece",
+          "processors": "minecraft:empty",
+          "projection": "rigid"
+        }
+      }]
+    })";
+  }
+  {
+    std::ofstream out(poolDir / "child.json");
+    out << R"({
+      "fallback": "minecraft:empty",
+      "elements": [{
+        "weight": 1,
+        "element": {
+          "element_type": "minecraft:single_pool_element",
+          "location": "test:child_piece",
+          "processors": "minecraft:empty",
+          "projection": "rigid"
+        }
+      }]
+    })";
+  }
+
+  // 构建 1x1x2 起始件：
+  // (0,0,0): north_up jigsaw, name="test:anchor", final_state="minecraft:stone", pool="minecraft:empty"
+  // (0,0,1): south_up jigsaw, name="test:out", target="test:in", pool="test:child", final_state="minecraft:gold_block"
+  {
+    World gen;
+    setStructureStorageRoot(gen, tempRoot);
+    gen.loadChunk(0, 0);
+    auto a = placeJigsaw(gen, {0, 64, 0}, "north_up");
+    a->name = "test:anchor";
+    a->finalState = "minecraft:stone";
+    a->pool = "minecraft:empty";
+    auto b = placeJigsaw(gen, {0, 64, 1}, "south_up");
+    b->name = "test:out";
+    b->target = "test:in";
+    b->pool = "test:child";
+    b->finalState = "minecraft:gold_block";
+    b->joint = JigsawJointType::Aligned;
+
+    StructureSaveOptions sOpts;
+    sOpts.name = "test:root_piece";
+    sOpts.origin = {0, 64, 0};
+    sOpts.size = {1, 1, 2};
+    sOpts.writeToDisk = true;
+    require(saveWorldStructureTemplate(gen, sOpts), "save root_piece");
+    std::filesystem::copy_file(
+        tempRoot / "generated" / "test" / "structures" / "root_piece.nbt",
+        structDir / "root_piece.nbt",
+        std::filesystem::copy_options::overwrite_existing, ec);
+    setStructureStorageRoot(gen, std::nullopt);
+  }
+  // 构建 1x1x2 子件：
+  // (0,0,0): north_up jigsaw, name="test:in", final_state="minecraft:emerald_block", pool="minecraft:empty"
+  // (0,0,1): minecraft:diamond_block
+  {
+    World gen;
+    setStructureStorageRoot(gen, tempRoot);
+    gen.loadChunk(0, 0);
+    auto c = placeJigsaw(gen, {0, 64, 0}, "north_up");
+    c->name = "test:in";
+    c->finalState = "minecraft:emerald_block";
+    c->pool = "minecraft:empty";
+    c->joint = JigsawJointType::Aligned;
+    gen.setBlock({0, 64, 1}, Blocks::DIAMOND_BLOCK.defaultState(), 2);
+
+    StructureSaveOptions sOpts;
+    sOpts.name = "test:child_piece";
+    sOpts.origin = {0, 64, 0};
+    sOpts.size = {1, 1, 2};
+    sOpts.writeToDisk = true;
+    require(saveWorldStructureTemplate(gen, sOpts), "save child_piece");
+    std::filesystem::copy_file(
+        tempRoot / "generated" / "test" / "structures" / "child_piece.nbt",
+        structDir / "child_piece.nbt",
+        std::filesystem::copy_options::overwrite_existing, ec);
+    setStructureStorageRoot(gen, std::nullopt);
+  }
+
+  // 1) levels == 0，操作者朝向 up_north（与起始锚点 north_up 并不反向）：
+  // 仍按名称锚定到 pos.relative(Up)，不展开子件，且不替换操作者方块自身。
+  {
+    World w;
+    loadArea(w);
+    setJigsawTemplatePoolRoot(w, tempRoot);
+    const Pos opPos{4, 64, 4};
+    auto op = placeJigsaw(w, opPos, "up_north");
+    op->pool = "test:start";
+    op->target = "test:anchor";
+    op->finalState = "minecraft:iron_block";
+    require(op->generate(w, opPos, 0, false),
+            "levels=0 places start piece anchored by target name");
+    require(w.getBlock(opPos).is(Blocks::JIGSAW),
+            "operator jigsaw is never replaced by keepJigsaws=false");
+    require(w.getBlock(Pos{4, 65, 4}).is(Blocks::STONE),
+            "anchor jigsaw inside root piece placed at pos.relative(front) and replaced with final_state");
+    bool foundGold = false;
+    bool foundDiamond = false;
+    for (int x = 0; x <= 8; ++x)
+      for (int z = 0; z <= 8; ++z) {
+        if (w.getBlock({x, 65, z}).is(Blocks::GOLD_BLOCK))
+          foundGold = true;
+        if (w.getBlock({x, 65, z}).is(Blocks::DIAMOND_BLOCK))
+          foundDiamond = true;
+      }
+    require(foundGold, "root piece second block replaced with final_state gold_block");
+    require(!foundDiamond, "levels=0 does not expand child pool");
+    setJigsawTemplatePoolRoot(w, std::nullopt);
+  }
+
+  // 2) levels == 1，keepJigsaws == false：展开子件，所有模板内 jigsaw 替换为 final_state，操作者保持不变。
+  {
+    World w;
+    loadArea(w);
+    setJigsawTemplatePoolRoot(w, tempRoot);
+    const Pos opPos{4, 64, 4};
+    auto op = placeJigsaw(w, opPos, "up_north");
+    op->pool = "test:start";
+    op->target = "test:anchor";
+    op->finalState = "minecraft:iron_block";
+    require(op->generate(w, opPos, 1, false),
+            "levels=1 expands child piece from start piece");
+    require(w.getBlock(opPos).is(Blocks::JIGSAW),
+            "operator jigsaw preserved at levels=1");
+    require(w.getBlock(Pos{4, 65, 4}).is(Blocks::STONE),
+            "root anchor replaced with stone");
+    bool foundGold = false;
+    bool foundEmerald = false;
+    bool foundDiamond = false;
+    for (int x = 0; x <= 10; ++x)
+      for (int z = 0; z <= 10; ++z) {
+        const BlockState st = w.getBlock({x, 65, z});
+        if (st.is(Blocks::GOLD_BLOCK))
+          foundGold = true;
+        if (st.is(Blocks::EMERALD_BLOCK))
+          foundEmerald = true;
+        if (st.is(Blocks::DIAMOND_BLOCK))
+          foundDiamond = true;
+      }
+    require(foundGold && foundEmerald && foundDiamond,
+            "child piece attached and all generated jigsaws replaced with final_state");
+    setJigsawTemplatePoolRoot(w, std::nullopt);
+  }
+
+  std::filesystem::remove_all(tempRoot, ec);
+}
+
 void testSkeletonRemoval() {
   require(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::Jigsaw),
           "jigsaw no longer skeleton");
@@ -544,6 +719,7 @@ void testSkeletonRemoval() {
 int main(int argc, char **argv) {
   testNbtRoundTrip();
   testGenerate();
+  testJigsawP1PoolGeneration();
   testSkeletonRemoval();
   if (argc >= 2) {
     const ProtocolData data{std::filesystem::path(argv[1])};

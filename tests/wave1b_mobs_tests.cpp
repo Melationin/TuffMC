@@ -316,14 +316,15 @@ void testCreaking() {
     W1B_CHECK(c2->getHomePos().has_value() && *c2->getHomePos() == heartPos);
   }
 
-  // Missing / uprooted heart triggers immediate tearDown -> entity removed
-  // (CreakingHeartBlockEntity.removeProtector(null)).
+  // Vanilla 26.1 CreakingHeartBlockEntity.updateCreakingState (S3D-P1-24):
+  // removing log support while a bound Creaking is alive retains the protector;
+  // breaking the heart block itself triggers immediate tearDown -> removed.
   world.setBlock(heartPos.relative(Direction::Up), BlockState{}, 18);
-  world.setBlock(
-      heartPos,
-      Blocks::CREAKING_HEART.defaultState().with("creaking_heart_state",
-                                               "uprooted"),
-      18);
+  for (int i = 0; i < 30; ++i)
+    world.tick();
+  W1B_CHECK(!creaking->isRemoved());
+
+  world.setBlock(heartPos, Blocks::AIR.defaultState(), 3);
   for (int i = 0; i < 60 && !creaking->isRemoved(); ++i) {
     world.tick();
   }

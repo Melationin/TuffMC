@@ -5,6 +5,7 @@
 //   * net/minecraft/world/level/block/StructureBlock.java
 //   * net/minecraft/world/level/block/state/properties/StructureMode.java
 //   * net/minecraft/network/protocol/game/ServerboundSetStructureBlockPacket.java
+#include "tuff/core/nbt.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/structure_block_packet.hpp"
 #include "tuff/network/wire.hpp"
@@ -14,11 +15,13 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -261,14 +264,39 @@ void testDetectSize() {
   require(be->structurePos == Pos{-2, 1, -2}, "detected offset");
   require(be->structureSize == Pos{5, 2, 5}, "detected size");
 
-  // 只有一个角落时失败（Java 只在没有第二个角落时用自身补齐，但这里按任务要求
-  // 至少需要两个匹配角落）。
+  // S3D-P1-35: 标准单角布局（SAVE 自身作为第二角点）与全高度垂直扫描（跨度 > 80）。
   auto another = placeStructureBlock(world, {0, 64, 0}, StructureMode::Save);
   another->structureName = "test:single";
-  auto only = placeStructureBlock(world, {10, 64, 10}, StructureMode::Corner);
-  only->structureName = "test:single";
+  auto onlyFlat = placeStructureBlock(world, {10, 64, 10}, StructureMode::Corner);
+  onlyFlat->structureName = "test:single";
+  // 同高度 deltaY == 0 <= 1 仍应拒绝。
   require(!another->detectSize(world, {0, 64, 0}),
-          "detectSize requires two corners");
+          "single corner on same Y plane has deltaY <= 1");
+  world.setBlock({10, 64, 10}, Blocks::AIR.defaultState(), 2);
+
+  auto only3d = placeStructureBlock(world, {6, 68, 5}, StructureMode::Corner);
+  only3d->structureName = "test:single";
+  require(another->detectSize(world, {0, 64, 0}),
+          "standard one-corner layout uses SAVE position as second corner");
+  require(another->structurePos == Pos{1, 1, 1}, "one-corner detected offset");
+  require(another->structureSize == Pos{5, 3, 4}, "one-corner detected size");
+  world.setBlock({6, 68, 5}, Blocks::AIR.defaultState(), 2);
+
+  // 垂直距离 104 格（> 80）仍在世界构建高度内，必须被扫描到。
+  auto deepCorner =
+      placeStructureBlock(world, {4, -40, 4}, StructureMode::Corner);
+  deepCorner->structureName = "test:single";
+  require(another->detectSize(world, {0, 64, 0}),
+          "detectSize scans full build height beyond +-80 vertically");
+  require(another->structurePos == Pos{1, -103, 1},
+          "full-height detected offset");
+  require(another->structureSize == Pos{3, 103, 3},
+          "full-height detected size");
+  world.setBlock({4, -40, 4}, Blocks::AIR.defaultState(), 2);
+
+  // 0 个匹配角落时失败。
+  require(!another->detectSize(world, {0, 64, 0}),
+          "detectSize fails with zero matching corners");
 
   // 非 SAVE 模式直接失败。
   auto loadBe = placeStructureBlock(world, {20, 64, 0}, StructureMode::Load);
@@ -793,6 +821,176 @@ void testPlaceStructureSameSizeAndPlacementPasses() {
   }
 }
 
+void testStructureP1Fixes() {
+  const std::filesystem::path tempRoot =
+      std::filesystem::temp_directory_path() / "tuff_structure_p1_tests";
+  std::error_code ec;
+  std::filesystem::remove_all(tempRoot, ec);
+  std::filesystem::create_directories(tempRoot, ec);
+
+  // S3D-P1-36: CORNER 模式红石上升沿调用 unloadStructure 驱逐全部运行时缓存。
+  {
+    World world;
+    loadArea(world);
+    setStructureStorageRoot(world, tempRoot);
+
+    const Pos savePos{0, 64, 0};
+    auto saver = placeStructureBlock(world, savePos, StructureMode::Save);
+    saver->structureName = "test:evict_tpl";
+    saver->structurePos = {1, 0, 1};
+    saver->structureSize = {1, 1, 1};
+    world.setBlock(Pos{1, 64, 1}, Blocks::STONE.defaultState(), 2);
+    require(saver->saveStructure(world, savePos, true),
+            "save initial template to cache and disk");
+
+    // 外部覆盖磁盘上的 .nbt 为 GOLD_BLOCK（模拟数据包/外部模板更新）。
+    {
+      World writer;
+      loadArea(writer);
+      setStructureStorageRoot(writer, tempRoot);
+      writer.setBlock(Pos{1, 64, 1}, Blocks::GOLD_BLOCK.defaultState(), 2);
+      StructureSaveOptions sOpts;
+      sOpts.name = "test:evict_tpl";
+      sOpts.origin = {1, 64, 1};
+      sOpts.size = {1, 1, 1};
+      sOpts.writeToDisk = true;
+      require(saveWorldStructureTemplate(writer, sOpts),
+              "overwrite disk template with gold_block");
+      setStructureStorageRoot(writer, std::nullopt);
+    }
+
+    // 未卸载前，world 仍命中旧内存缓存（STONE）。
+    const Pos loadPos{4, 64, 0};
+    auto loader = placeStructureBlock(world, loadPos, StructureMode::Load);
+    loader->structureName = "test:evict_tpl";
+    loader->structurePos = {0, 0, 2};
+    require(loader->loadStructure(world, loadPos, true),
+            "cached load before corner trigger");
+    require(world.getBlock(Pos{4, 64, 2}).is(Blocks::STONE),
+            "stale cached template placed before CORNER unload");
+
+    // 激活同名 CORNER 结构方块：必须驱逐内存缓存。
+    const Pos cornerPos{8, 64, 0};
+    auto corner = placeStructureBlock(world, cornerPos, StructureMode::Corner);
+    corner->structureName = "test:evict_tpl";
+    world.rawSetBlock(cornerPos.relative(Direction::Up),
+                      Blocks::REDSTONE_BLOCK.defaultState());
+    Blocks::STRUCTURE_BLOCK.neighborChanged(
+        world, cornerPos, world.getBlock(cornerPos),
+        BlockRef(Blocks::REDSTONE_BLOCK), false);
+    require(corner->powered, "CORNER rising edge sets powered");
+    require(world.savedStructureTemplates.find("test:evict_tpl") ==
+                world.savedStructureTemplates.end(),
+            "CORNER rising edge evicts savedStructureTemplates cache");
+
+    // 再次加载应直接从磁盘读取新的 GOLD_BLOCK 模板。
+    require(loader->loadStructure(world, loadPos, true),
+            "reload from disk after CORNER eviction");
+    require(world.getBlock(Pos{4, 64, 2}).is(Blocks::GOLD_BLOCK),
+            "reloaded template reflects updated disk .nbt");
+    setStructureStorageRoot(world, std::nullopt);
+  }
+
+  // S3D-P1-37: 多调色板模板保留全部变体并按 Java StructurePlaceSettings.getRandomPalette 选择。
+  {
+    nbt::Tag root = nbt::Tag::makeCompound();
+    {
+      std::vector<nbt::Tag> sz{nbt::Tag::makeInt(1), nbt::Tag::makeInt(1),
+                               nbt::Tag::makeInt(1)};
+      root.put("size", nbt::Tag::makeList(3, std::move(sz)));
+    }
+    auto makeSingleStatePalette = [](std::string_view blockName) {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("Name", nbt::Tag::makeString(blockName));
+      std::vector<nbt::Tag> list;
+      list.push_back(std::move(entry));
+      return nbt::Tag::makeList(10, std::move(list));
+    };
+    {
+      std::vector<nbt::Tag> palettes;
+      palettes.push_back(makeSingleStatePalette("minecraft:stone"));
+      palettes.push_back(makeSingleStatePalette("minecraft:gold_block"));
+      palettes.push_back(makeSingleStatePalette("minecraft:diamond_block"));
+      root.put("palettes", nbt::Tag::makeList(9, std::move(palettes)));
+    }
+    {
+      nbt::Tag blk = nbt::Tag::makeCompound();
+      blk.put("pos", nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                            nbt::Tag::makeInt(0),
+                                            nbt::Tag::makeInt(0)}));
+      blk.put("state", nbt::Tag::makeInt(0));
+      std::vector<nbt::Tag> blocks;
+      blocks.push_back(std::move(blk));
+      root.put("blocks", nbt::Tag::makeList(10, std::move(blocks)));
+    }
+    root.put("entities", nbt::Tag::makeList(0));
+    root.put("DataVersion", nbt::Tag::makeInt(4786));
+
+    const auto nbtPath = resolveStructureNbtPath(tempRoot, "test:multi_pal");
+    require(nbtPath.has_value(), "resolve multi_pal path");
+    std::filesystem::create_directories(nbtPath->parent_path(), ec);
+    const std::vector<std::uint8_t> raw =
+        nbt::writeRoot(nbt::RootTag{"", std::move(root)});
+    const std::vector<std::uint8_t> gz = nbt::compress(raw, 31);
+    {
+      std::ofstream out(*nbtPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(gz.data()),
+                static_cast<std::streamsize>(gz.size()));
+      require(out.good(), "wrote multi-palette structure .nbt");
+    }
+
+    World world;
+    loadArea(world);
+    setStructureStorageRoot(world, tempRoot);
+
+    std::array<bool, 3> seenPalette{false, false, false};
+    const std::array<const Block *, 3> expectedBlocks{
+        &Blocks::STONE, &Blocks::GOLD_BLOCK, &Blocks::DIAMOND_BLOCK};
+    for (int x = 0; x < 16; ++x) {
+      const Pos origin{x, 64, 5};
+      StructureLoadOptions lOpts;
+      lOpts.name = "test:multi_pal";
+      lOpts.origin = origin;
+      lOpts.integrity = 1.0F;
+      require(loadWorldStructureTemplate(world, lOpts),
+              "place multi-palette template at origin");
+      worldgen::LegacyRandomSource expectedRng(
+          worldgen::positionalSeedHash(origin.x, origin.y, origin.z));
+      const int expectedIdx = expectedRng.nextInt(3);
+      require(world.getBlock(origin).is(
+                  *expectedBlocks[static_cast<std::size_t>(expectedIdx)]),
+              "placed block matches Java positional palette selection");
+      seenPalette[static_cast<std::size_t>(expectedIdx)] = true;
+    }
+    require(seenPalette[0] && seenPalette[1] && seenPalette[2],
+            "all three palettes selected across origins (not stuck on palette 0)");
+
+    // integrity < 1.0F 时使用 createRandom(seed) 选择调色板。
+    for (std::int64_t seed = 1; seed <= 20; ++seed) {
+      worldgen::LegacyRandomSource expectedRng(seed);
+      const int expectedIdx = expectedRng.nextInt(3);
+      if (expectedIdx == 0)
+        continue;
+      const Pos origin{2, 64, 10};
+      world.setBlock(origin, Blocks::AIR.defaultState(), 2);
+      StructureLoadOptions lOpts;
+      lOpts.name = "test:multi_pal";
+      lOpts.origin = origin;
+      lOpts.integrity = 0.999999F;
+      lOpts.seed = seed;
+      require(loadWorldStructureTemplate(world, lOpts),
+              "place multi-palette template with integrity < 1.0F");
+      require(world.getBlock(origin).is(
+                  *expectedBlocks[static_cast<std::size_t>(expectedIdx)]),
+              "integrity < 1.0F selects palette from seeded random");
+      break;
+    }
+    setStructureStorageRoot(world, std::nullopt);
+  }
+
+  std::filesystem::remove_all(tempRoot, ec);
+}
+
 void testSkeletonRemoval() {
   require(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::StructureBlock),
           "structure block no longer skeleton");
@@ -814,6 +1012,7 @@ int main(int argc, char **argv) {
   testSaveAndLoad();
   testRedstoneTrigger();
   testPlaceStructureSameSizeAndPlacementPasses();
+  testStructureP1Fixes();
   testPacketWire();
   testSkeletonRemoval();
   if (argc >= 2) {

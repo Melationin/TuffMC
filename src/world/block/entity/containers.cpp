@@ -482,41 +482,6 @@ bool addItemFromWorldEntity(World &world, ContainerBlockEntity &dest,
   return false;
 }
 
-int jukeboxSongRegistryId(std::string_view songId) noexcept {
-  struct Entry {
-    std::string_view id;
-    int registryId;
-  };
-  static constexpr std::array<Entry, 21> kSongs{{
-      {"minecraft:13", 1},
-      {"minecraft:cat", 4},
-      {"minecraft:blocks", 3},
-      {"minecraft:chirp", 5},
-      {"minecraft:far", 8},
-      {"minecraft:mall", 10},
-      {"minecraft:mellohi", 11},
-      {"minecraft:stal", 16},
-      {"minecraft:strad", 17},
-      {"minecraft:ward", 20},
-      {"minecraft:11", 0},
-      {"minecraft:wait", 19},
-      {"minecraft:pigstep", 13},
-      {"minecraft:otherside", 12},
-      {"minecraft:5", 2},
-      {"minecraft:relic", 15},
-      {"minecraft:precipice", 14},
-      {"minecraft:creator", 6},
-      {"minecraft:creator_music_box", 7},
-      {"minecraft:tears", 18},
-      {"minecraft:lava_chicken", 9},
-  }};
-  for (const auto &entry : kSongs) {
-    if (entry.id == songId)
-      return entry.registryId;
-  }
-  return -1;
-}
-
 struct StorageContainerAdapter {
   enum class Kind : std::uint8_t {
     None = 0,
@@ -585,13 +550,13 @@ struct StorageContainerAdapter {
     return effectiveMaxStack(stack);
   }
 
-  bool canPlaceItem(int slot, const ItemStack &stack) const {
+  bool canPlaceItem(const World &world, int slot, const ItemStack &stack) const {
     if (slot < 0 || slot >= size() || stack.empty())
       return false;
     switch (kind) {
     case Kind::Jukebox:
       return getItem(slot).empty() &&
-             !JukeboxBlockEntity::songIdOf(stack).empty();
+             !jukeboxSongIdForStack(world, stack).empty();
     case Kind::DecoratedPot: {
       const ItemStack &cur = getItem(slot);
       return cur.empty() || stacksCanMerge(cur, stack);
@@ -658,12 +623,14 @@ struct StorageContainerAdapter {
         world.setBlock(pos, updated, 2);
       }
       if (inserted) {
-        const std::string songId = JukeboxBlockEntity::songIdOf(jukebox.item);
-        if (!songId.empty()) {
+        const std::string songId = jukeboxSongIdForStack(world, jukebox.item);
+        const auto song =
+            songId.empty() ? std::nullopt : findJukeboxSongDefinition(songId);
+        if (song) {
           jukebox.playSong();
-          const int regId = jukeboxSongRegistryId(songId);
-          if (regId >= 0) {
-            world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos, regId);
+          if (song->registryId >= 0) {
+            world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
+                             song->registryId);
           }
         } else {
           jukebox.stopSong();
@@ -761,7 +728,7 @@ bool insertSingleIntoStorage(World &world, StorageContainerAdapter &dest,
   dest.unpackIfNeeded(world);
   const int size = dest.size();
   for (int i = 0; i < size; ++i) {
-    if (!dest.canPlaceItem(i, single))
+    if (!dest.canPlaceItem(world, i, single))
       continue;
     const ItemStack &existing = dest.getItem(i);
     if (existing.empty()) {

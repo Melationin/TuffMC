@@ -1660,10 +1660,18 @@ std::optional<PortalTransitionResult> computeEndPortalTransition(
     if (entity.isPlayer())
       spawnPos.y -= 1.0;
 
+    // 26.1 EndPortalBlock.java:89-96 + Relative.java:23 + PositionMoveRotation.java:40-63:
+    // yRot = Direction.WEST.toYRot() (90°), xRot = 0° with relatives =
+    // Relative.union(Relative.DELTA, Set.of(Relative.X_ROT)).
+    // Relative.DELTA contains {DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA}, so
+    // PositionMoveRotation.calculateAbsolute rotates deltaMovement by
+    // diffXRot = source.xRot - clamp(source.xRot, -90, 90) and
+    // diffYRot = source.yRot - 90° = -yawDelta.
     constexpr float kWestYaw = 90.0f;
     const float yawDelta = kWestYaw - entity.yaw;
     const Vec3 exitVelocity =
-        rotateDeltaMovementForPortal(entity.deltaMovement, yawDelta, 0.0f);
+        rotateDeltaMovementForPortal(entity.deltaMovement, yawDelta,
+                                     entity.pitch);
     return PortalTransitionResult{
         "minecraft:the_end",
         spawnPos,
@@ -1777,10 +1785,14 @@ std::optional<PortalTransitionResult> computeEndPortalTransition(
   if (!targetWorld->isLoaded(spawnBlock))
     return std::nullopt;
   const Vec3 spawnPos = adjustWorldSpawnPos(*targetWorld, spawnBlock, false);
+  // 26.1 EndPortalBlock.java:98-106: non-player exiting End uses
+  // Relative.union(Relative.DELTA, Relative.ROTATION) with respawnData yaw/pitch (0, 0).
+  const Vec3 exitVelocity =
+      rotateDeltaMovementForPortal(entity.deltaMovement, 0.0f, entity.pitch);
   return PortalTransitionResult{
       targetWorld->dimensionId(),
       spawnPos,
-      entity.deltaMovement,
+      exitVelocity,
       0.0f,
       spawnBlock,
       false,

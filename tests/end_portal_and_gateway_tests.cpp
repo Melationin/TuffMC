@@ -730,6 +730,117 @@ void testCustomDimensionNetherPortalScaling() {
   assert(shutdown.complete);
 }
 
+void testEndPortalVelocityRotationAndExitSemantics() {
+  // 26.1 EndPortalBlock.java:89-110 + Relative.java:23 + PositionMoveRotation.java:40-63:
+  // Entering the End uses relatives = Relative.union(Relative.DELTA, Set.of(Relative.X_ROT))
+  // where Relative.DELTA = {DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA}, yRot = 90° (WEST), xRot = 0°.
+  ServerWorldSet worlds = makeOverworldAndEndWorlds();
+  World &ow = *worlds.levels()[0]->world;
+  World &endW = *worlds.levels()[1]->world;
+  buildFloor(ow, 0, 10, 63, 0, 10, Blocks::STONE.defaultState());
+  ow.setWorldSpawn({5, 64, 5});
+
+  auto findWorld = [&](std::string_view id) -> World * {
+    if (id == "minecraft:overworld")
+      return &ow;
+    if (id == "minecraft:the_end")
+      return &endW;
+    return nullptr;
+  };
+
+  // 1. Facing South (yaw=0) moving South (+Z): turning West (yaw=90) rotates
+  // velocity by diffYRot = -90° so forward momentum now points West (-X).
+  {
+    auto mob = std::make_shared<Villager>();
+    mob->setNoAi(true);
+    mob->setPos(5.5, 64.0, 5.5);
+    mob->yaw = 0.0f;
+    mob->pitch = 15.0f;
+    mob->deltaMovement = Vec3{0.0, 0.25, 1.0};
+    ow.addEntity(mob);
+
+    const auto transition = computeEndPortalTransition(
+        ow, *mob, Pos{5, 64, 5}, findWorld);
+    assert(transition.has_value());
+    assert(transition->absoluteYaw == 90.0f);
+    assert(!transition->absolutePitch.has_value());
+    assert(std::abs(transition->deltaMovement.x - (-1.0)) < 1e-6);
+    assert(std::abs(transition->deltaMovement.y - 0.25) < 1e-6);
+    assert(std::abs(transition->deltaMovement.z - 0.0) < 1e-6);
+
+    assert(teleportEntityThroughPortal(ow, mob, Pos{5, 64, 5}, findWorld, {},
+                                       {}, {}, PortalKind::EndPortal));
+    assert(std::abs(mob->yaw - 90.0f) < 1e-4f);
+    assert(std::abs(mob->pitch - 15.0f) < 1e-4f);
+    assert(std::abs(mob->deltaMovement.x - (-1.0)) < 1e-6);
+    assert(std::abs(mob->deltaMovement.y - 0.25) < 1e-6);
+    assert(std::abs(mob->deltaMovement.z - 0.0) < 1e-6);
+  }
+
+  // 2. Already facing West (yaw=90): diffYRot=0 -> velocity unchanged.
+  {
+    auto mob = std::make_shared<Villager>();
+    mob->setNoAi(true);
+    mob->setPos(5.5, 64.0, 5.5);
+    mob->yaw = 90.0f;
+    mob->pitch = -10.0f;
+    mob->deltaMovement = Vec3{0.3, -0.2, 0.7};
+
+    const auto transition = computeEndPortalTransition(
+        ow, *mob, Pos{5, 64, 5}, findWorld);
+    assert(transition.has_value());
+    assert(std::abs(transition->deltaMovement.x - 0.3) < 1e-6);
+    assert(std::abs(transition->deltaMovement.y - (-0.2)) < 1e-6);
+    assert(std::abs(transition->deltaMovement.z - 0.7) < 1e-6);
+  }
+
+  // 3. Unclamped pitch (120°) rotates deltaMovement by diffXRot = +30° around X.
+  {
+    auto mob = std::make_shared<Villager>();
+    mob->setNoAi(true);
+    mob->setPos(5.5, 64.0, 5.5);
+    mob->yaw = 90.0f;
+    mob->pitch = 120.0f;
+    mob->deltaMovement = Vec3{0.0, 1.0, 0.0};
+
+    const auto transition = computeEndPortalTransition(
+        ow, *mob, Pos{5, 64, 5}, findWorld);
+    assert(transition.has_value());
+    const double expectedCos = std::cos(30.0 * 3.14159265358979323846 / 180.0);
+    const double expectedSin = std::sin(30.0 * 3.14159265358979323846 / 180.0);
+    assert(std::abs(transition->deltaMovement.x - 0.0) < 1e-5);
+    assert(std::abs(transition->deltaMovement.y - expectedCos) < 1e-5);
+    assert(std::abs(transition->deltaMovement.z - (-expectedSin)) < 1e-5);
+  }
+
+  // 4. Exiting End: non-player preserves velocity & rotation; player zeroes velocity.
+  {
+    auto mob = std::make_shared<Villager>();
+    mob->setNoAi(true);
+    mob->setPos(0.5, 64.0, 0.5);
+    mob->yaw = 35.0f;
+    mob->pitch = -20.0f;
+    mob->deltaMovement = Vec3{0.4, -0.1, -0.6};
+    const auto mobExit = computeEndPortalTransition(
+        endW, *mob, Pos{0, 64, 0}, findWorld);
+    assert(mobExit.has_value());
+    assert(!mobExit->absoluteYaw.has_value());
+    assert(!mobExit->absolutePitch.has_value());
+    assert(std::abs(mobExit->deltaMovement.x - 0.4) < 1e-6);
+    assert(std::abs(mobExit->deltaMovement.y - (-0.1)) < 1e-6);
+    assert(std::abs(mobExit->deltaMovement.z - (-0.6)) < 1e-6);
+
+    auto player = std::make_shared<ServerPlayer>(endW, Vec3{0.5, 64.0, 0.5}, "ExitVel");
+    player->deltaMovement = Vec3{0.4, -0.1, -0.6};
+    const auto playerExit = computeEndPortalTransition(
+        endW, *player, Pos{0, 64, 0}, findWorld);
+    assert(playerExit.has_value());
+    assert(std::abs(playerExit->deltaMovement.x) < 1e-6);
+    assert(std::abs(playerExit->deltaMovement.y) < 1e-6);
+    assert(std::abs(playerExit->deltaMovement.z) < 1e-6);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -737,6 +848,7 @@ int main() {
   testEndPortalPlatformGenerationAndDropBlocks();
   testEndPortalColdEndChunkLoaderAndCustomDimension();
   testEndPortalExitingEndToRespawnAndWorldSpawn();
+  testEndPortalVelocityRotationAndExitSemantics();
   testEndGatewayNbtAndCooldownAndTeleports();
   testCustomDimensionNetherPortalScaling();
   std::cout << "All end_portal_and_gateway tests passed.\n";

@@ -626,8 +626,8 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::BELL) {
     e.onProjectileHit = [](World &w, const BlockState &s,
                            const BlockHitResult &hit, Projectile &proj) {
-      (void)bellAttemptToRing(w, hit.pos, s, hit.direction);
-      w.log.push_back({"bell_ring", hit.pos, proj.typeName()});
+      if (bellOnProjectileHit(w, s, hit, proj))
+        w.log.push_back({"bell_ring", hit.pos, proj.typeName()});
     };
   } else if (&block == &Blocks::CHORUS_FLOWER) {
     e.onProjectileHit = &chorusFlowerProjectileHit;

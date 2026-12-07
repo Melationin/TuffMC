@@ -6,7 +6,10 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -380,7 +383,7 @@ void testStateMachineAndEjection() {
   assert(vault->serverData.rewardedPlayers.size() == 2);
 }
 
-// 4. Ominous vault：普通钥匙被拒，ominous 钥匙可用。
+// 4. Ominous vault：使用显式配置的 ominous_trial_key，且 ominous=true 不得覆盖显式配置的普通钥匙（S3D-P1-22）。
 void testOminousKey() {
   World world;
   clearArea(world);
@@ -389,6 +392,7 @@ void testOminousKey() {
       PropertyKind::Ominous, static_cast<std::uint8_t>(1));
   auto vault = placeVault(world, pos, ominous);
   assert(vault != nullptr);
+  vault->config.keyItem = itemStack("minecraft:ominous_trial_key", 1);
 
   auto player = spawnSurvivalPlayer(world, Vec3{5.5, 64.0, 4.5}, "Ominous");
   for (int i = 0; i < 5 && stateAt(world, pos) != VaultState::Active; ++i)
@@ -419,6 +423,174 @@ void testOminousKey() {
   assert(ominousConsume);
   assert(stateAt(world, pos) == VaultState::Unlocking);
   assert(vault->serverData.rewardedPlayers.size() == 1);
+
+  // S3D-P1-22: ominous=true 但显式配置带自定义组件的普通 trial_key，不得被替换或剥离组件。
+  const Pos pos2{8, 64, 4};
+  auto customOminous = placeVault(world, pos2, ominous);
+  ItemComponentData comp;
+  comp.customName = "SpecialKey";
+  customOminous->config.keyItem =
+      withItemComponents(itemStack("minecraft:trial_key", 1), comp);
+  for (int i = 0; i < 5 && stateAt(world, pos2) != VaultState::Active; ++i)
+    tickVault(world, pos2);
+  assert(stateAt(world, pos2) == VaultState::Active);
+
+  // ominous_trial_key 与无组件的普通 trial_key 均应被拒。
+  ItemStack wrongOminous = itemStack("minecraft:ominous_trial_key", 1);
+  ominousCtx.heldItem = &wrongOminous;
+  ominousConsume = false;
+  assert(Blocks::VAULT.useItemOn(world, pos2, world.getBlock(pos2), ominousCtx));
+  assert(!ominousConsume);
+  assert(stateAt(world, pos2) == VaultState::Active);
+
+  ItemStack plainTrial = itemStack("minecraft:trial_key", 1);
+  normalCtx.heldItem = &plainTrial;
+  normalConsume = false;
+  assert(Blocks::VAULT.useItemOn(world, pos2, world.getBlock(pos2), normalCtx));
+  assert(!normalConsume);
+  assert(stateAt(world, pos2) == VaultState::Active);
+
+  // 携带匹配组件的 trial_key 应被接受并解锁。
+  ItemStack matchingKey =
+      withItemComponents(itemStack("minecraft:trial_key", 1), comp);
+  normalCtx.heldItem = &matchingKey;
+  normalConsume = false;
+  assert(Blocks::VAULT.useItemOn(world, pos2, world.getBlock(pos2), normalCtx));
+  assert(normalConsume);
+  assert(stateAt(world, pos2) == VaultState::Unlocking);
+}
+
+// 5. Track 3-D P1 回归：S3D-P1-21（LUCK + TOOL 传入战利品上下文）与 S3D-P1-23（14/20 节奏与开闸音效时机）。
+void testVaultP1Fixes() {
+  // S3D-P1-21: 传入玩家 Luck 属性与原始插入钥匙（TOOL）。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:vault_luck_tool",
+        R"({"type":"minecraft:vault","pools":[{
+          "rolls":1,
+          "conditions":[{"condition":"minecraft:match_tool","predicate":{"items":"minecraft:trial_key"}}],
+          "entries":[
+            {"type":"minecraft:item","name":"minecraft:emerald","weight":0,"quality":100},
+            {"type":"minecraft:item","name":"minecraft:stick","weight":1,"quality":-100}
+          ]
+        }]})",
+        err));
+
+    World world;
+    world.setLootTables(registry);
+    clearArea(world);
+    const Pos pos{4, 64, 4};
+    auto vault = placeVault(
+        world, pos,
+        Blocks::VAULT.defaultState().with(
+            PropertyKind::VaultState,
+            static_cast<std::uint8_t>(VaultState::Active)));
+    vault->config.lootTable = "test:vault_luck_tool";
+    vault->config.keyItem = itemStack("minecraft:trial_key", 1);
+
+    auto player = spawnSurvivalPlayer(world, Vec3{5.5, 64.0, 4.5}, "Lucky");
+    player->attributes().ensure(AttributeId::Luck).setBaseValue(10.0);
+
+    ItemStack key = itemStack("minecraft:trial_key", 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &key;
+    ctx.creative = false;
+    ctx.sourceEntity = player.get();
+    bool consume = false;
+    ctx.consumeHeldItem = &consume;
+    assert(Blocks::VAULT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(consume);
+    assert(stateAt(world, pos) == VaultState::Unlocking);
+    assert(vault->serverData.itemsToEject.size() == 1);
+    assert(vault->serverData.itemsToEject[0].is(Items::EMERALD));
+  }
+
+  // S3D-P1-23: +14 刻进入 Ejecting（仅此时播放一次 open_shutter），+34 刻首次弹射。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:vault_cadence",
+        R"({"type":"minecraft:vault","pools":[{
+          "rolls":2,
+          "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]
+        }]})",
+        err));
+
+    World world;
+    world.setLootTables(registry);
+    clearArea(world);
+    world.setGameTime(100);
+    const Pos pos{6, 64, 6};
+    auto vault = placeVault(
+        world, pos,
+        Blocks::VAULT.defaultState().with(
+            PropertyKind::VaultState,
+            static_cast<std::uint8_t>(VaultState::Active)));
+    vault->config.lootTable = "test:vault_cadence";
+
+    auto player = spawnSurvivalPlayer(world, Vec3{7.5, 64.0, 6.5}, "Cadence");
+    int insertSounds = 0;
+    int openShutterSounds = 0;
+    std::int64_t openShutterTick = -1;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      if (s.soundId == "minecraft:block.vault.insert_item")
+        ++insertSounds;
+      if (s.soundId == "minecraft:block.vault.open_shutter") {
+        ++openShutterSounds;
+        openShutterTick = world.gameTime();
+      }
+    };
+
+    ItemStack key = itemStack("minecraft:trial_key", 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &key;
+    ctx.creative = false;
+    ctx.sourceEntity = player.get();
+    assert(Blocks::VAULT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(stateAt(world, pos) == VaultState::Unlocking);
+    assert(vault->serverData.stateUpdatingResumesAt == 114);
+    assert(insertSounds == 1);
+    assert(openShutterSounds == 0);
+
+    // +1..+13 刻仍在 Unlocking。
+    for (int i = 0; i < 13; ++i) {
+      tickVault(world, pos);
+      assert(stateAt(world, pos) == VaultState::Unlocking);
+      assert(openShutterSounds == 0);
+      assert(countItemEntities(world) == 0);
+    }
+
+    // +14 刻转入 Ejecting 并恰好播放一次 open_shutter，下一次弹射排在 +34 刻。
+    tickVault(world, pos);
+    assert(world.gameTime() == 114);
+    assert(stateAt(world, pos) == VaultState::Ejecting);
+    assert(openShutterSounds == 1);
+    assert(openShutterTick == 114);
+    assert(vault->serverData.stateUpdatingResumesAt == 134);
+    assert(countItemEntities(world) == 0);
+
+    // +15..+33 刻尚未弹射。
+    for (int i = 0; i < 19; ++i) {
+      tickVault(world, pos);
+      assert(countItemEntities(world) == 0);
+    }
+
+    // +34 刻首次弹射 1 件物品，+54 刻弹射第 2 件。
+    tickVault(world, pos);
+    assert(world.gameTime() == 134);
+    assert(countItemEntities(world) == 1);
+    assert(openShutterSounds == 1);
+    for (int i = 0; i < 19; ++i) {
+      tickVault(world, pos);
+      assert(countItemEntities(world) == 1);
+    }
+    tickVault(world, pos);
+    assert(world.gameTime() == 154);
+    assert(countItemEntities(world) == 2);
+  }
 }
 
 // 5. 不再是骨架 / 非多态 / 状态名映射。
@@ -447,6 +619,7 @@ int main() {
   testNbtRoundTrip();
   testStateMachineAndEjection();
   testOminousKey();
+  testVaultP1Fixes();
   testRegistryFacts();
   std::cout << "block_entities_vault tests passed\n";
   return 0;

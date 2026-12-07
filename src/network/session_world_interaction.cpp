@@ -950,7 +950,24 @@ void Session::useItemOn(Reader &in) {
       }
       return rem.empty();
     };
-    const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
+    const BlockEntityType oldBeType = old.block().blockEntityType();
+    bool usedItemOn = false;
+    if (oldBeType == BlockEntityType::Shelf) {
+      usedItemOn =
+          shelfUseItemOnHand(*world_, clicked, old, useCtx, hand == 1);
+    } else if (oldBeType == BlockEntityType::Beehive) {
+      if (hand == 1 && playerEntity_)
+        syncHeldEquipment();
+      usedItemOn =
+          beehiveUseItemOnHand(*world_, clicked, old, useCtx, hand == 1);
+      if (usedItemOn && hand == 1 && playerEntity_) {
+        const ItemStack afterOffhand = playerEntity_->getInventoryItem(40);
+        if (afterOffhand != inventory_[40])
+          setSlot(40, afterOffhand);
+      }
+    } else {
+      usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
+    }
     if (usedItemOn &&
         (consumeHeld || consumeCount > 0 || old.is(Blocks::COMPOSTER)) &&
         !creativeMode && !held.empty()) {
@@ -963,7 +980,6 @@ void Session::useItemOn(Reader &in) {
     const bool mayBuildHere =
         playerEntity_ ? playerEntity_->mayBuild
                       : (gameMode_ == 0 || gameMode_ == 1);
-    const BlockEntityType oldBeType = old.block().blockEntityType();
     // The legacy block callbacks only report consumption. Translate the
     // explicit PASS cases before applying the default block fallback.
     InteractionOutcome blockItemOutcome = InteractionOutcome::TryWithEmptyHand;
@@ -1006,7 +1022,11 @@ void Session::useItemOn(Reader &in) {
     if (callUseWithoutItem && SignBlockEntity::matchesType(oldBeType)) {
       signBeforeUse = world_->getBlockEntity<SignBlockEntity>(clicked);
       if (signBeforeUse && !signBeforeUse->isWaxed && !mayBuildHere) {
-        callUseWithoutItem = false;
+        const Vec3 playerPos =
+            playerEntity_ ? playerEntity_->position : position_;
+        const bool isFront = signIsFacingFront(clicked, old, playerPos);
+        if (!signHasClickCommands(*signBeforeUse, isFront))
+          callUseWithoutItem = false;
       }
     }
     const bool usedWithoutItem =

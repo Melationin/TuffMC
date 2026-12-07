@@ -1,5 +1,8 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 
+#include "tuff/commands/builtin_commands.hpp"
+#include "tuff/commands/command.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/core/json.hpp"
 #include "tuff/core/codec.hpp"
 #include "tuff/core/shapes.hpp"
@@ -9,18 +12,22 @@
 #include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
+#include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -35,11 +42,13 @@
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "storage_entities_detail.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -123,51 +132,102 @@ std::string dyeColorNameFromItem(std::string_view itemId) {
 // 逐条抄自 JukeboxSongs.java:54-74 的 register(..., lengthInSeconds, comparatorOutput)。
 struct JukeboxSongInfo {
   std::string_view id;
-  int lengthInSeconds;
+  float lengthInSeconds;
   int comparatorOutput;
   int registryId;
 };
 constexpr std::array<JukeboxSongInfo, 21> kJukeboxSongs{{
-    {"minecraft:13", 178, 1, 1},
-    {"minecraft:cat", 185, 2, 4},
-    {"minecraft:blocks", 345, 3, 3},
-    {"minecraft:chirp", 185, 4, 5},
-    {"minecraft:far", 174, 5, 8},
-    {"minecraft:mall", 197, 6, 10},
-    {"minecraft:mellohi", 96, 7, 11},
-    {"minecraft:stal", 150, 8, 16},
-    {"minecraft:strad", 188, 9, 17},
-    {"minecraft:ward", 251, 10, 20},
-    {"minecraft:11", 71, 11, 0},
-    {"minecraft:wait", 238, 12, 19},
-    {"minecraft:pigstep", 149, 13, 13},
-    {"minecraft:otherside", 195, 14, 12},
-    {"minecraft:5", 178, 15, 2},
-    {"minecraft:relic", 218, 14, 15},
-    {"minecraft:precipice", 299, 13, 14},
-    {"minecraft:creator", 176, 12, 6},
-    {"minecraft:creator_music_box", 73, 11, 7},
-    {"minecraft:tears", 175, 10, 18},
-    {"minecraft:lava_chicken", 134, 9, 9},
+    {"minecraft:13", 178.0f, 1, 1},
+    {"minecraft:cat", 185.0f, 2, 4},
+    {"minecraft:blocks", 345.0f, 3, 3},
+    {"minecraft:chirp", 185.0f, 4, 5},
+    {"minecraft:far", 174.0f, 5, 8},
+    {"minecraft:mall", 197.0f, 6, 10},
+    {"minecraft:mellohi", 96.0f, 7, 11},
+    {"minecraft:stal", 150.0f, 8, 16},
+    {"minecraft:strad", 188.0f, 9, 17},
+    {"minecraft:ward", 251.0f, 10, 20},
+    {"minecraft:11", 71.0f, 11, 0},
+    {"minecraft:wait", 238.0f, 12, 19},
+    {"minecraft:pigstep", 149.0f, 13, 13},
+    {"minecraft:otherside", 195.0f, 14, 12},
+    {"minecraft:5", 178.0f, 15, 2},
+    {"minecraft:relic", 218.0f, 14, 15},
+    {"minecraft:precipice", 299.0f, 13, 14},
+    {"minecraft:creator", 176.0f, 12, 6},
+    {"minecraft:creator_music_box", 73.0f, 11, 7},
+    {"minecraft:tears", 175.0f, 10, 18},
+    {"minecraft:lava_chicken", 134.0f, 9, 9},
 }};
 
-const JukeboxSongInfo *findJukeboxSong(std::string_view id) {
-  for (const JukeboxSongInfo &song : kJukeboxSongs) {
-    if (song.id == id)
-      return &song;
-  }
-  return nullptr;
+std::mutex &customJukeboxSongMutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::unordered_map<std::string, JukeboxSongDefinition> &customJukeboxSongs() {
+  static std::unordered_map<std::string, JukeboxSongDefinition> map;
+  return map;
 }
 
 // `JukeboxSong.lengthInTicks()` = Mth.ceil(lengthInSeconds * 20.0F)。
-int jukeboxLengthInTicks(const JukeboxSongInfo &song) {
-  return static_cast<int>(
-      std::ceil(static_cast<float>(song.lengthInSeconds) * 20.0f));
+int jukeboxLengthInTicks(const JukeboxSongDefinition &song) {
+  return static_cast<int>(std::ceil(song.lengthInSeconds * 20.0f));
 }
 
 // `JukeboxSong.hasFinished(ticks)` = ticks >= lengthInTicks() + 20。
-int jukeboxSongEndTicks(const JukeboxSongInfo &song) {
+int jukeboxSongEndTicks(const JukeboxSongDefinition &song) {
   return jukeboxLengthInTicks(song) + 20;
+}
+
+// 对应 `Style.Serializer.MAP_CODEC`（26.1）的样式键集合（含旧版兼容键名）。
+constexpr std::array<std::string_view, 13> kComponentStyleKeys{
+    "color",        "shadow_color", "bold",          "italic",
+    "underlined",   "strikethrough", "obfuscated",   "click_event",
+    "hover_event",  "insertion",    "font",          "clickEvent",
+    "hoverEvent",
+};
+
+nbt::Tag applySignLineStyle(const nbt::Tag &existingLine,
+                            const std::string &newText) {
+  if (!existingLine.isCompound())
+    return nbt::Tag::makeString(newText);
+  bool hasStyle = false;
+  for (std::string_view key : kComponentStyleKeys) {
+    if (existingLine.get(key) != nullptr) {
+      hasStyle = true;
+      break;
+    }
+  }
+  if (!hasStyle)
+    return nbt::Tag::makeString(newText);
+  nbt::Tag styled = nbt::Tag::makeCompound();
+  nbt_util::putTag(styled, "text", nbt::Tag::makeString(newText));
+  for (std::string_view key : kComponentStyleKeys) {
+    if (const nbt::Tag *val = existingLine.get(key))
+      nbt_util::putTag(styled, std::string(key), *val);
+  }
+  return styled;
+}
+
+const nbt::Tag *signLineClickEvent(const nbt::Tag &line) {
+  if (!line.isCompound())
+    return nullptr;
+  if (const nbt::Tag *ce = line.get("click_event"); ce && ce->isCompound())
+    return ce;
+  if (const nbt::Tag *ce = line.get("clickEvent"); ce && ce->isCompound())
+    return ce;
+  return nullptr;
+}
+
+// 对应 `SignText.hasAnyClickCommands` / `SignBlockEntity.executeClickCommandsIfPresent`
+// 的点击动作分类。
+bool clickEventIsExecutable(const nbt::Tag &clickEvent) {
+  const auto action = nbt_util::getString(clickEvent, "action");
+  if (!action)
+    return false;
+  return *action == "run_command" || *action == "show_dialog" ||
+         *action == "custom";
 }
 
 constexpr std::array<PropertyKind, 6> kBookshelfSlotProps{
@@ -404,15 +464,41 @@ nbt::Tag SignTextData::toTag() const {
   return out;
 }
 
-void SignTextData::setLiteralMessages(
-    const std::array<std::string, kLines> &lines) {
+void SignTextData::updateMessages(
+    const std::array<std::string, kLines> &rawLines,
+    const std::array<std::string, kLines> &filteredLines,
+    bool textFilteringEnabled) {
   rawFallback.reset();
   present = true;
   for (int i = 0; i < kLines; ++i) {
-    nbt::Tag tag = nbt::Tag::makeString(lines[static_cast<std::size_t>(i)]);
-    messages[static_cast<std::size_t>(i)] = tag;
-    filteredMessages[static_cast<std::size_t>(i)] = std::move(tag);
+    const std::size_t idx = static_cast<std::size_t>(i);
+    const nbt::Tag existing =
+        textFilteringEnabled ? filteredMessages[idx] : messages[idx];
+    if (textFilteringEnabled) {
+      nbt::Tag updated = applySignLineStyle(existing, filteredLines[idx]);
+      messages[idx] = updated;
+      filteredMessages[idx] = std::move(updated);
+    } else {
+      messages[idx] = applySignLineStyle(existing, rawLines[idx]);
+      filteredMessages[idx] = applySignLineStyle(existing, filteredLines[idx]);
+    }
   }
+}
+
+void SignTextData::setLiteralMessages(
+    const std::array<std::string, kLines> &lines) {
+  updateMessages(lines, lines, false);
+}
+
+bool SignTextData::hasAnyClickCommands(bool filtered) const {
+  const auto &lines = filtered ? filteredMessages : messages;
+  for (const nbt::Tag &line : lines) {
+    if (const nbt::Tag *ce = signLineClickEvent(line);
+        ce && clickEventIsExecutable(*ce)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool SignBlockEntity::setWaxed(bool waxed) {
@@ -467,7 +553,7 @@ bool CampfireBlockEntity::cooldownTick() {
 }
 
 bool CampfireBlockEntity::placeFood(World &world, Pos pos, ItemStack &stack,
-                                    bool creative) {
+                                    bool creative, Entity *sourceEntity) {
   if (stack.empty())
     return false;
   for (int slot = 0; slot < kSlots; ++slot) {
@@ -489,7 +575,7 @@ bool CampfireBlockEntity::placeFood(World &world, Pos pos, ItemStack &stack,
         stack = {};
     }
     world.gameEvent(GameEventId::BlockChange, pos,
-                    GameEventContext::of(world.getBlock(pos)));
+                    GameEventContext::of(sourceEntity, world.getBlock(pos)));
     storageSetChanged(world, pos, BlockEntityType::Campfire);
     return true;
   }
@@ -624,22 +710,142 @@ LoadedSpawnerEntity loadSpawnedEntity(World &world,
       rawEntity->asCompound().size() == 1 &&
       rawEntity->get("id") != nullptr && rawEntity->get("id")->isString();
 
-  if (rawEntity != nullptr) {
-    nbt::Tag entityTag = *rawEntity;
-    if (!entityTag.get("id") && !entityId.empty())
-      nbt_util::putTag(entityTag, "id", nbt_util::strTag(entityId));
-    injectMissingEntityPositions(entityTag, spawnPos);
-    auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
-    if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity) {
-      out.entity = std::move(decoded.entity);
-      out.owned = std::move(decoded.entities);
-      return out;
+  if (rawEntity == nullptr)
+    return out;
+
+  nbt::Tag entityTag = *rawEntity;
+  if (!entityTag.get("id") && !entityId.empty())
+    nbt_util::putTag(entityTag, "id", nbt_util::strTag(entityId));
+  injectMissingEntityPositions(entityTag, spawnPos);
+  auto decoded = entity_codec::decodeEntityNbt(world, entityTag);
+  if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity) {
+    out.entity = std::move(decoded.entity);
+    out.owned = std::move(decoded.entities);
+  }
+  return out;
+}
+
+// 对应 `EquipmentTable.CODEC` + `Mob.equip(EquipmentTable)` + `EquipmentUser.equip`。
+void applySpawnDataEquipment(World &world, Mob &mob,
+                             const nbt::Tag &spawnData) {
+  if (!spawnData.isCompound())
+    return;
+  const nbt::Tag *equipmentTag = spawnData.get("equipment");
+  if (!equipmentTag || !equipmentTag->isCompound())
+    return;
+  const nbt::Tag *lootTableTag = equipmentTag->get("loot_table");
+  if (!lootTableTag || !lootTableTag->isString() ||
+      lootTableTag->asStringView().empty()) {
+    return;
+  }
+  std::string tableId(lootTableTag->asStringView());
+  const LootTable *table = world.lootTables().find(tableId);
+  if (!table && tableId.find(':') == std::string::npos)
+    table = world.lootTables().find("minecraft:" + tableId);
+  if (!table)
+    return;
+
+  std::array<std::optional<float>,
+             static_cast<std::size_t>(EquipmentSlot::Count)>
+      dropChances{};
+  if (const nbt::Tag *chancesTag = equipmentTag->get("slot_drop_chances")) {
+    if (chancesTag->isNumeric()) {
+      const float value = chancesTag->isInteger()
+                              ? static_cast<float>(chancesTag->asNumber())
+                              : static_cast<float>(chancesTag->asReal());
+      dropChances.fill(value);
+    } else if (chancesTag->isCompound()) {
+      auto parseSlot = [](std::string_view name) -> std::optional<EquipmentSlot> {
+        if (name == "mainhand")
+          return EquipmentSlot::MainHand;
+        if (name == "offhand")
+          return EquipmentSlot::OffHand;
+        if (name == "feet")
+          return EquipmentSlot::Feet;
+        if (name == "legs")
+          return EquipmentSlot::Legs;
+        if (name == "chest")
+          return EquipmentSlot::Chest;
+        if (name == "head")
+          return EquipmentSlot::Head;
+        if (name == "body")
+          return EquipmentSlot::Body;
+        if (name == "saddle")
+          return EquipmentSlot::Saddle;
+        return std::nullopt;
+      };
+      for (const auto &[slotName, valTag] : chancesTag->asCompound()) {
+        if (!valTag.isNumeric())
+          continue;
+        if (const auto slot = parseSlot(slotName)) {
+          const float value = valTag.isInteger()
+                                  ? static_cast<float>(valTag.asNumber())
+                                  : static_cast<float>(valTag.asReal());
+          dropChances[static_cast<std::size_t>(*slot)] = value;
+        }
+      }
     }
   }
-  out.entity = createEntityById(world, entityId, spawnPos);
-  if (out.entity)
-    out.owned.push_back(out.entity);
-  return out;
+
+  LootParams params;
+  params.world = &world;
+  params.origin = mob.position;
+  params.thisEntity = &mob;
+  std::vector<ItemStack> possibleEquipment = table->getRandomItems(params);
+  std::array<bool, static_cast<std::size_t>(EquipmentSlot::Count)> inserted{};
+  for (ItemStack &toEquip : possibleEquipment) {
+    if (toEquip.empty())
+      continue;
+    std::optional<EquipmentSlot> targetSlot;
+    const EquipSlotKind kind = itemEquipmentSlot(toEquip);
+    if (kind != EquipSlotKind::None) {
+      EquipmentSlot mapped = EquipmentSlot::MainHand;
+      switch (kind) {
+      case EquipSlotKind::MainHand:
+        mapped = EquipmentSlot::MainHand;
+        break;
+      case EquipSlotKind::OffHand:
+        mapped = EquipmentSlot::OffHand;
+        break;
+      case EquipSlotKind::Feet:
+        mapped = EquipmentSlot::Feet;
+        break;
+      case EquipSlotKind::Legs:
+        mapped = EquipmentSlot::Legs;
+        break;
+      case EquipSlotKind::Chest:
+        mapped = EquipmentSlot::Chest;
+        break;
+      case EquipSlotKind::Head:
+        mapped = EquipmentSlot::Head;
+        break;
+      case EquipSlotKind::Body:
+        mapped = EquipmentSlot::Body;
+        break;
+      case EquipSlotKind::Saddle:
+        mapped = EquipmentSlot::Saddle;
+        break;
+      case EquipSlotKind::None:
+        break;
+      }
+      if (!inserted[static_cast<std::size_t>(mapped)])
+        targetSlot = mapped;
+    } else if (!inserted[static_cast<std::size_t>(EquipmentSlot::MainHand)]) {
+      targetSlot = EquipmentSlot::MainHand;
+    }
+    if (!targetSlot)
+      continue;
+    ItemStack equipped = toEquip;
+    if (*targetSlot != EquipmentSlot::MainHand &&
+        *targetSlot != EquipmentSlot::OffHand && equipped.count > 1) {
+      equipped.count = 1;
+    }
+    mob.setItemSlot(*targetSlot, std::move(equipped));
+    const std::size_t slotIdx = static_cast<std::size_t>(*targetSlot);
+    if (dropChances[slotIdx].has_value())
+      mob.setDropChance(*targetSlot, *dropChances[slotIdx]);
+    inserted[slotIdx] = true;
+  }
 }
 
 bool isLitCampfireBlock(const World &world, const BlockState &state) {
@@ -649,23 +855,10 @@ bool isLitCampfireBlock(const World &world, const BlockState &state) {
       .value_or(state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE));
 }
 
-bool isHiveFireOrLavaBlock(const World &world, const BlockState &state) {
-  return world.hasBlockTag(state, "minecraft:fire")
-             .value_or(state.is(Blocks::FIRE) || state.is(Blocks::SOUL_FIRE)) ||
-         state.is(Blocks::LAVA);
-}
-
-bool isBeehiveNearFireOrLava(const World &world, Pos pos) {
-  for (int dx = -1; dx <= 1; ++dx) {
-    for (int dy = -1; dy <= 1; ++dy) {
-      for (int dz = -1; dz <= 1; ++dz) {
-        const Pos checkPos{pos.x + dx, pos.y + dy, pos.z + dz};
-        if (isHiveFireOrLavaBlock(world, world.getBlock(checkPos)))
-          return true;
-      }
-    }
-  }
-  return false;
+// 对应 `BeehiveBlockEntity.isFireNearby` / `BeehiveBlock.updateShape`：
+// Java 明确判定 `getBlock() instanceof FireBlock`（仅普通火，不含灵魂火与熔岩）。
+bool isHiveFireBlock(const BlockState &state) {
+  return state.is(Blocks::FIRE);
 }
 
 bool isCreativeOrSpectatorPlayer(const Entity *entity) {
@@ -727,6 +920,27 @@ bool BeehiveBlockEntity::isSedated(const World &world, Pos pos) {
     }
   }
   return false;
+}
+
+bool BeehiveBlockEntity::isFireNearby(const World &world, Pos pos) {
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        const Pos checkPos{pos.x + dx, pos.y + dy, pos.z + dz};
+        if (isHiveFireBlock(world.getBlock(checkPos)))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+void BeehiveBlockEntity::setChanged(World &world, Pos pos) {
+  if (isFireNearby(world, pos) && !bees.empty()) {
+    emptyAllLivingFromHive(world, pos, world.getBlock(pos), nullptr,
+                           BeeReleaseStatus::Emergency);
+  }
+  storageSetChanged(world, pos, BlockEntityType::Beehive);
 }
 
 bool BeehiveBlockEntity::addOccupant(World &world, Pos pos, Entity &beeEntity,
@@ -903,7 +1117,7 @@ std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
     BeeReleaseStatus status) {
   std::vector<std::shared_ptr<Entity>> released;
   for (auto it = bees.begin(); it != bees.end();) {
-    if (releaseOccupant(world, pos, world.getBlock(pos), *it, status, &released)) {
+    if (releaseOccupant(world, pos, state, *it, status, &released)) {
       it = bees.erase(it);
     } else {
       ++it;
@@ -912,35 +1126,37 @@ std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
   if (!released.empty()) {
     storageSetChanged(world, pos, BlockEntityType::Beehive);
   }
-  if (attacker && !isCreativeOrSpectatorPlayer(attacker) &&
-      !isSedated(world, pos)) {
+  if (attacker) {
+    const bool sedated = isSedated(world, pos);
+    const bool attackable = !isCreativeOrSpectatorPlayer(attacker);
     for (const auto &ent : released) {
-      if (ent && ent->typeName() == "minecraft:bee")
-        angerEntityViaNbtAndTarget(world, *ent, *attacker);
+      if (!ent || ent->typeName() != "minecraft:bee")
+        continue;
+      if (attacker->distanceToSqr(*ent) <= 16.0) {
+        if (!sedated) {
+          if (attackable)
+            angerEntityViaNbtAndTarget(world, *ent, *attacker);
+        } else if (auto *bee = dynamic_cast<Bee *>(ent.get())) {
+          bee->setStayOutOfHiveCountdown(400);
+        }
+      }
     }
   }
-  (void)state;
   return released;
 }
 
 void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
-                                         LivingEntity *attacker) {
-  if (attacker && isCreativeOrSpectatorPlayer(attacker))
-    return;
+                                         LivingEntity *) {
   const Aabb area{pos.x - 8.0, pos.y - 6.0, pos.z - 8.0,
                   pos.x + 9.0, pos.y + 7.0, pos.z + 9.0};
   const std::vector<Entity *> nearby = world.entitiesIn(area);
   std::vector<LivingEntity *> targets;
-  if (attacker) {
-    targets.push_back(attacker);
-  } else {
-    for (Entity *e : nearby) {
-      if (!e || e->isRemoved())
-        continue;
-      if (auto *player = dynamic_cast<ServerPlayer *>(e)) {
-        if (!player->creative && !player->spectator && player->isAlive())
-          targets.push_back(player);
-      }
+  for (Entity *e : nearby) {
+    if (!e || e->isRemoved())
+      continue;
+    if (auto *player = dynamic_cast<ServerPlayer *>(e)) {
+      if (!player->creative && !player->spectator && player->isAlive())
+        targets.push_back(player);
     }
   }
   if (targets.empty())
@@ -1016,9 +1232,203 @@ bool LecternBlockEntity::setPage(World &world, Pos pos, int newPage) {
   return true;
 }
 
+namespace {
+
+std::optional<std::vector<Entity *>>
+lecternBookSelector(std::string_view pattern, const command::Context &context,
+                    const command::Source &source) {
+  command::StringReader reader(pattern);
+  const auto selector = command::parseEntitySelector(reader, false, false);
+  if (!selector || reader.canRead())
+    return std::nullopt;
+  return selector->findEntities(context, source);
+}
+
+nbt::Tag lecternBookEntityName(const Entity &entity) {
+  nbt::Tag name = nbt::Tag::makeCompound();
+  if (entity.customName()) {
+    name.put("text", nbt::Tag::makeString(*entity.customName()));
+  } else if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity)) {
+    name.put("text", nbt::Tag::makeString(player->username));
+  } else {
+    std::string key = "entity." + entity.typeName();
+    std::replace(key.begin(), key.end(), ':', '.');
+    name.put("translate", nbt::Tag::makeString(key));
+  }
+  return name;
+}
+
+// 对应 `WrittenBookContent.resolvePage` + `ComponentUtils.resolve`：
+// 解析 `selector` 与 `score` 动态组件，递归处理 `extra`/`with`/`""`。
+// TODO: `nbt` 文本组件解析尚未在指令上下文中建模，当前保持原样。
+bool resolveLecternBookComponent(nbt::Tag &tag, const command::Context &context,
+                                 const command::Source &source, int depth = 0) {
+  if (depth > 100)
+    return true;
+  if (tag.isList()) {
+    for (nbt::Tag &entry : tag.asList()) {
+      if (!resolveLecternBookComponent(entry, context, source, depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (!tag.isCompound())
+    return true;
+  for (std::string_view key : {"extra", "with", ""}) {
+    if (nbt::Tag *child = tag.get(key);
+        child &&
+        !resolveLecternBookComponent(*child, context, source, depth + 1)) {
+      return false;
+    }
+  }
+  if (auto pattern = nbt_util::getString(tag, "selector")) {
+    const auto entities = lecternBookSelector(*pattern, context, source);
+    if (!entities)
+      return false;
+    nbt::Tag separator = nbt::Tag::makeString(", ");
+    if (const nbt::Tag *custom = tag.get("separator")) {
+      separator = *custom;
+      if (!resolveLecternBookComponent(separator, context, source, depth + 1))
+        return false;
+    }
+    tag.erase("selector");
+    tag.erase("separator");
+    tag.erase("type");
+    if (entities->size() == 1) {
+      const nbt::Tag name = lecternBookEntityName(*entities->front());
+      for (const auto &[key, value] : name.asCompound())
+        tag.put(key, value);
+      return true;
+    }
+    tag.put("text", nbt::Tag::makeString(""));
+    if (entities->empty())
+      return true;
+
+    nbt::Tag extra = nbt::Tag::makeList(10);
+    auto &parts = extra.asList();
+    for (const Entity *entity : *entities) {
+      if (!parts.empty()) {
+        nbt::Tag part = nbt::Tag::makeCompound();
+        part.put("", separator);
+        parts.push_back(std::move(part));
+      }
+      parts.push_back(lecternBookEntityName(*entity));
+    }
+    if (const nbt::Tag *siblings = tag.get("extra");
+        siblings && siblings->isList()) {
+      for (const nbt::Tag &sibling : siblings->asList()) {
+        if (sibling.isCompound()) {
+          parts.push_back(sibling);
+        } else {
+          nbt::Tag part = nbt::Tag::makeCompound();
+          part.put("", sibling);
+          parts.push_back(std::move(part));
+        }
+      }
+    }
+    tag.put("extra", std::move(extra));
+  } else if (const nbt::Tag *score = tag.get("score")) {
+    const auto name = nbt_util::getString(*score, "name");
+    const auto objective = nbt_util::getString(*score, "objective");
+    if (!name || !objective || !context.scoreboard)
+      return false;
+    std::string holder(*name);
+    if (name->starts_with('@')) {
+      const auto entities = lecternBookSelector(*name, context, source);
+      if (!entities || entities->size() > 1)
+        return false;
+      if (!entities->empty())
+        holder = entityScoreboardName(*entities->front());
+    } else if (*name == "*") {
+      if (!source.entity)
+        return false;
+      holder = entityScoreboardName(*source.entity);
+    }
+    const Score *value =
+        context.scoreboard->getPlayerScoreInfo(holder, *objective);
+    tag.erase("score");
+    tag.erase("type");
+    tag.put("text",
+            nbt::Tag::makeString(value ? std::to_string(value->value) : ""));
+  }
+  return true;
+}
+
+ItemStack resolveWrittenBookForLectern(World &world, Pos pos, ItemStack stack,
+                                       Entity *resolutionContext) {
+  if (stack.empty() || !stack.components)
+    return stack;
+  command::Context context;
+  context.world = &world;
+  context.scoreboard = &world.scoreboard();
+  context.gameRules = &world.rules;
+  context.dataPacks = &world.dataPacks();
+
+  command::Source source;
+  source.world = &world;
+  source.entity = resolutionContext;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(resolutionContext)) {
+    source.name = player->username;
+  } else if (resolutionContext && resolutionContext->customName()) {
+    source.name = *resolutionContext->customName();
+  } else {
+    source.name = "Lectern";
+  }
+  source.position = Vec3{static_cast<double>(pos.x) + 0.5,
+                         static_cast<double>(pos.y) + 0.5,
+                         static_cast<double>(pos.z) + 0.5};
+  source.yaw = 0.0f;
+  source.pitch = 0.0f;
+  source.permissionLevel = 2; // LevelBasedPermissionSet.GAMEMASTER
+  source.silent = true;
+
+  if (stack.components->writtenBookContent &&
+      !stack.components->writtenBookContent->resolved) {
+    WrittenBookContent content = *stack.components->writtenBookContent;
+    const auto resolveList = [&](std::vector<std::optional<nbt::Tag>> &pages,
+                                 bool raw) {
+      for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (!pages[i])
+          continue;
+        nbt::Tag page = *pages[i];
+        if (resolveLecternBookComponent(page, context, source)) {
+          if (raw && i < content.pages.size())
+            content.pages[i] = detail::itemTextComponentPlainText(page);
+          pages[i] = std::move(page);
+        }
+      }
+    };
+    resolveList(content.rawPageTags, true);
+    resolveList(content.filteredPageTags, false);
+    content.resolved = true;
+    return withItemWrittenBook(std::move(stack), std::move(content));
+  }
+  return stack;
+}
+
+} // namespace
+
 void LecternBlockEntity::setBook(const ItemStack &stack) {
   book = stack;
   page = 0;
+}
+
+void LecternBlockEntity::setBook(World &world, Pos pos, const ItemStack &stack,
+                                 Entity *resolutionContext) {
+  book = resolveWrittenBookForLectern(world, pos, stack, resolutionContext);
+  page = 0;
+  storageSetChanged(world, pos, BlockEntityType::Lectern);
+}
+
+void LecternBlockEntity::resolveBookInWorld(World &world, Pos pos,
+                                            Entity *resolutionContext) {
+  if (book.empty() || !book.components ||
+      !book.components->writtenBookContent ||
+      book.components->writtenBookContent->resolved) {
+    return;
+  }
+  book = resolveWrittenBookForLectern(world, pos, std::move(book),
+                                      resolutionContext);
 }
 
 int LecternBlockEntity::getRedstoneSignal() const {
@@ -1035,8 +1445,45 @@ int LecternBlockEntity::getRedstoneSignal() const {
 }
 
 // ===========================================================================
-// JukeboxBlockEntity
+// JukeboxBlockEntity & JukeboxSong registry
 // ===========================================================================
+void registerCustomJukeboxSong(JukeboxSongDefinition song) {
+  if (song.id.empty())
+    return;
+  song.id = canonicalName(std::move(song.id));
+  std::lock_guard<std::mutex> lock(customJukeboxSongMutex());
+  customJukeboxSongs()[song.id] = std::move(song);
+}
+
+void clearCustomJukeboxSongs() {
+  std::lock_guard<std::mutex> lock(customJukeboxSongMutex());
+  customJukeboxSongs().clear();
+}
+
+std::optional<JukeboxSongDefinition>
+findJukeboxSongDefinition(std::string_view id) {
+  if (id.empty())
+    return std::nullopt;
+  const std::string normalized = canonicalName(std::string(id));
+  {
+    std::lock_guard<std::mutex> lock(customJukeboxSongMutex());
+    const auto &custom = customJukeboxSongs();
+    if (auto it = custom.find(normalized); it != custom.end())
+      return it->second;
+  }
+  for (const JukeboxSongInfo &song : kJukeboxSongs) {
+    if (song.id == normalized) {
+      return JukeboxSongDefinition{std::string(song.id), song.lengthInSeconds,
+                                   song.comparatorOutput, song.registryId};
+    }
+  }
+  return std::nullopt;
+}
+
+std::string jukeboxSongIdForStack(const World &, const ItemStack &stack) {
+  return JukeboxBlockEntity::songIdOf(stack);
+}
+
 std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
   if (stack.empty() ||
       itemIsComponentRemoved(stack, "minecraft:jukebox_playable"))
@@ -1045,13 +1492,18 @@ std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
     const auto &extra = stack.components->extraComponents;
     if (auto it = extra.find("minecraft:jukebox_playable"); it != extra.end()) {
       // `JukeboxSong.CODEC` 是 `RegistryFixedCodec`：写盘直接是资源位置字符串。
-      if (it->second.isString())
-        return it->second.asString();
-      // 兼容 `{song: "..."}` 形态。
-      if (const nbt::Tag *song = it->second.get("song");
-          song && song->isString())
-        return song->asString();
-      return {};
+      std::string rawId;
+      if (it->second.isString()) {
+        rawId = it->second.asString();
+      } else if (const nbt::Tag *song = it->second.get("song");
+                 song && song->isString()) {
+        // 兼容 `{song: "..."}` 形态。
+        rawId = song->asString();
+      }
+      if (rawId.empty())
+        return {};
+      const std::string normalized = canonicalName(std::move(rawId));
+      return findJukeboxSongDefinition(normalized) ? normalized : std::string{};
     }
   }
   // TODO: use the item prototype registry once it models jukebox_playable.
@@ -1060,7 +1512,7 @@ std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
   if (itemId.starts_with(kDiscPrefix)) {
     const std::string candidate =
         "minecraft:" + std::string(itemId.substr(kDiscPrefix.size()));
-    if (findJukeboxSong(candidate) != nullptr)
+    if (findJukeboxSongDefinition(candidate))
       return candidate;
   }
   return {};
@@ -1074,7 +1526,8 @@ bool JukeboxBlockEntity::isPlaying() const {
 
 void JukeboxBlockEntity::playSong() {
   // JukeboxSongPlayer.play：this.song = song; this.ticksSinceSongStarted = 0L;
-  songActive = !songIdOf(item).empty();
+  const std::string id = songIdOf(item);
+  songActive = !id.empty() && findJukeboxSongDefinition(id).has_value();
   ticksSinceSongStarted = 0;
 }
 
@@ -1083,7 +1536,7 @@ int JukeboxBlockEntity::getComparatorOutput() const {
   const std::string id = songIdOf(item);
   if (id.empty())
     return 0;
-  const JukeboxSongInfo *song = findJukeboxSong(id);
+  const auto song = findJukeboxSongDefinition(id);
   return song ? song->comparatorOutput : 0;
 }
 
@@ -1092,7 +1545,7 @@ bool JukeboxBlockEntity::tickSong() {
   if (!songActive)
     return false;
   const std::string id = songIdOf(item);
-  const JukeboxSongInfo *song = id.empty() ? nullptr : findJukeboxSong(id);
+  const auto song = id.empty() ? std::nullopt : findJukeboxSongDefinition(id);
   if (!song) {
     // 唱片被换掉/移除而歌还没停：原版 setTheItem 会 stop，这里同样收尾。
     stopSong();
@@ -1598,7 +2051,7 @@ void jukeboxLoad(BlockEntity &be, const nbt::Tag &in) {
       ticks && ticks->isInteger()) {
     const std::int64_t value = ticks->asNumber();
     const std::string id = JukeboxBlockEntity::songIdOf(jukebox.item);
-    const JukeboxSongInfo *song = id.empty() ? nullptr : findJukeboxSong(id);
+    const auto song = id.empty() ? std::nullopt : findJukeboxSongDefinition(id);
     // `setSongWithoutPlaying` 只在 `!hasFinished(ticks)` 时记录。
     if (song && value >= 0 &&
         value < static_cast<std::int64_t>(jukeboxSongEndTicks(*song))) {
@@ -1881,17 +2334,27 @@ void endPortalLoad(BlockEntity &, const nbt::Tag &) {}
 // SpawnPotentials 只在"读入时存在且非空"时写回，避免为空状态凭空造键。
 void spawnerSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &spawner = static_cast<const SpawnerBlockEntity &>(be);
-  nbt_util::putTag(out, "Delay", nbt::Tag::makeShort(spawner.spawnDelay));
-  nbt_util::putTag(out, "MinSpawnDelay",
-                   nbt::Tag::makeShort(spawner.minSpawnDelay));
-  nbt_util::putTag(out, "MaxSpawnDelay",
-                   nbt::Tag::makeShort(spawner.maxSpawnDelay));
-  nbt_util::putTag(out, "SpawnCount", nbt::Tag::makeShort(spawner.spawnCount));
+  nbt_util::putTag(
+      out, "Delay",
+      nbt::Tag::makeShort(static_cast<std::int16_t>(spawner.spawnDelay)));
+  nbt_util::putTag(
+      out, "MinSpawnDelay",
+      nbt::Tag::makeShort(static_cast<std::int16_t>(spawner.minSpawnDelay)));
+  nbt_util::putTag(
+      out, "MaxSpawnDelay",
+      nbt::Tag::makeShort(static_cast<std::int16_t>(spawner.maxSpawnDelay)));
+  nbt_util::putTag(
+      out, "SpawnCount",
+      nbt::Tag::makeShort(static_cast<std::int16_t>(spawner.spawnCount)));
   nbt_util::putTag(out, "MaxNearbyEntities",
-                   nbt::Tag::makeShort(spawner.maxNearbyEntities));
+                   nbt::Tag::makeShort(
+                       static_cast<std::int16_t>(spawner.maxNearbyEntities)));
   nbt_util::putTag(out, "RequiredPlayerRange",
-                   nbt::Tag::makeShort(spawner.requiredPlayerRange));
-  nbt_util::putTag(out, "SpawnRange", nbt::Tag::makeShort(spawner.spawnRange));
+                   nbt::Tag::makeShort(
+                       static_cast<std::int16_t>(spawner.requiredPlayerRange)));
+  nbt_util::putTag(
+      out, "SpawnRange",
+      nbt::Tag::makeShort(static_cast<std::int16_t>(spawner.spawnRange)));
   // `output.storeNullable("SpawnData", ...)`：只有存在才写。
   if (spawner.spawnData.has_value() && !spawner.spawnData->isEnd() &&
       !(spawner.spawnData->isCompound() &&
@@ -2550,6 +3013,8 @@ void trialSpawnerLoad(BlockEntity &be, const nbt::Tag &in) {
       "required_player_range",
       TrialSpawnerBlockEntity::kDefaultPlayerScanRange);
   spawner.ominous = false;
+  spawner.dispensingLoaded = false;
+  spawner.dispensing.clear();
 }
 
 bool trialSpawnerBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
@@ -2573,12 +3038,18 @@ void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
   auto readShort = [&in](std::string_view key, std::int16_t fallback) {
     const nbt::Tag *tag = in.get(std::string(key));
     if (!tag || !tag->isInteger())
-      return fallback;
-    return static_cast<std::int16_t>(tag->asNumber());
+      return static_cast<std::int32_t>(fallback);
+    return static_cast<std::int32_t>(static_cast<std::int16_t>(tag->asNumber()));
   };
-  // `input.getShortOr("Delay", (short)20)`：读入的是 short 的位模式，
-  // 因此 -1（表示"立刻重排"）必须原样保留。
-  spawner.spawnDelay = readShort("Delay", SpawnerBlockEntity::kDefaultSpawnDelay);
+  auto readInt = [&in](std::string_view key, std::int32_t fallback) {
+    const nbt::Tag *tag = in.get(std::string(key));
+    if (!tag || !tag->isInteger())
+      return fallback;
+    return static_cast<std::int32_t>(tag->asNumber());
+  };
+  // 对齐 `BaseSpawner.load`：仅 `Delay` 使用 `getShortOr`，其余 6 个配置字段使用 `getIntOr`。
+  spawner.spawnDelay = readShort(
+      "Delay", static_cast<std::int16_t>(SpawnerBlockEntity::kDefaultSpawnDelay));
   spawner.spawnData.reset();
   if (const nbt::Tag *data = in.get("SpawnData"); data && !data->isEnd())
     spawner.spawnData = *data;
@@ -2589,18 +3060,17 @@ void spawnerLoad(BlockEntity &be, const nbt::Tag &in) {
     spawner.spawnPotentials = *potentials;
   }
   spawner.minSpawnDelay =
-      readShort("MinSpawnDelay", SpawnerBlockEntity::kDefaultMinSpawnDelay);
+      readInt("MinSpawnDelay", SpawnerBlockEntity::kDefaultMinSpawnDelay);
   spawner.maxSpawnDelay =
-      readShort("MaxSpawnDelay", SpawnerBlockEntity::kDefaultMaxSpawnDelay);
+      readInt("MaxSpawnDelay", SpawnerBlockEntity::kDefaultMaxSpawnDelay);
   spawner.spawnCount =
-      readShort("SpawnCount", SpawnerBlockEntity::kDefaultSpawnCount);
-  spawner.maxNearbyEntities =
-      readShort("MaxNearbyEntities",
-                SpawnerBlockEntity::kDefaultMaxNearbyEntities);
-  spawner.requiredPlayerRange = readShort(
+      readInt("SpawnCount", SpawnerBlockEntity::kDefaultSpawnCount);
+  spawner.maxNearbyEntities = readInt(
+      "MaxNearbyEntities", SpawnerBlockEntity::kDefaultMaxNearbyEntities);
+  spawner.requiredPlayerRange = readInt(
       "RequiredPlayerRange", SpawnerBlockEntity::kDefaultRequiredPlayerRange);
   spawner.spawnRange =
-      readShort("SpawnRange", SpawnerBlockEntity::kDefaultSpawnRange);
+      readInt("SpawnRange", SpawnerBlockEntity::kDefaultSpawnRange);
 }
 
 
@@ -2729,6 +3199,55 @@ bool EnchantingTableBlockEntity::hasCustomName() const {
   return customName && tagHasText(*customName);
 }
 
+namespace {
+
+// 对应 26.1 `EasingType.symmetricCubicBezier(0.362F, 0.241F)`（`EasingType.java:56-96`）。
+float applySymmetricCubicBezier(float x1, float y1, float x) noexcept {
+  const float x2 = 1.0f - x1;
+  const float y2 = 1.0f - y1;
+  const float xa = 3.0f * x1 - 3.0f * x2 + 1.0f;
+  const float xb = -6.0f * x1 + 3.0f * x2;
+  const float xc = 3.0f * x1;
+  const float ya = 3.0f * y1 - 3.0f * y2 + 1.0f;
+  const float yb = -6.0f * y1 + 3.0f * y2;
+  const float yc = 3.0f * y1;
+  float t = x;
+  for (int i = 0; i < 4; ++i) {
+    const float gradient = (3.0f * xa * t + 2.0f * xb) * t + xc;
+    if (gradient < 1.0e-5f)
+      break;
+    const float error = (((xa * t + xb) * t + xc) * t) - x;
+    t -= error / gradient;
+  }
+  return ((ya * t + yb) * t + yc) * t;
+}
+
+// 对应 26.1 `Timelines.OVERWORLD_DAY` 的 `EnvironmentAttributes.SUN_ANGLE` 采样（度）。
+float overworldSunAngleDegrees(const World &world) noexcept {
+  if (world.dimension().hasFixedTime)
+    return 0.0f;
+  const std::int64_t dayTicks = ((world.dayTime() % 24000) + 24000) % 24000;
+  // KeyframeTrackSampler：segment [-18000, 6000] 与 [6000, 30000]，两端值 0.0F -> 360.0F。
+  const std::int64_t elapsed =
+      dayTicks >= 6000 ? (dayTicks - 6000) : (dayTicks + 18000);
+  if (elapsed <= 0)
+    return 0.0f;
+  const float alpha = static_cast<float>(elapsed) / 24000.0f;
+  const float easedAlpha = applySymmetricCubicBezier(0.362f, 0.241f, alpha);
+  return easedAlpha * 360.0f;
+}
+
+// 对应 26.1 `Mth.cos(double)`（`Mth.java:53-55`）：65536 点查找表语义。
+float javaMthCos(double radians) noexcept {
+  const std::int64_t raw =
+      static_cast<std::int64_t>(radians * 10430.378350470453 + 16384.0);
+  const int index = static_cast<int>(raw & 65535LL);
+  return static_cast<float>(
+      std::sin(static_cast<double>(index) / 10430.378350470453));
+}
+
+} // namespace
+
 // ===========================================================================
 // DaylightDetectorBlock.tickEntity / updateSignalStrength
 // ===========================================================================
@@ -2736,11 +3255,6 @@ void daylightDetectorUpdateSignalStrength(World &world, Pos pos,
                                           const BlockState &state) {
   // `int target = level.getEffectiveSkyBrightness(pos);`
   // = `getBrightness(LightLayer.SKY, pos) - getSkyDarken()`。
-  // 26.1 的 `getSkyDarken()` 由 `EnvironmentAttributes.SKY_LIGHT_LEVEL` 派生
-  // （`(int)(15 - skyLightLevel)`），本仓库由 `World::updateSkyBrightness()`
-  // 按时间/雨/雷把结果写进 `World::skyDarken`，因此这里直接读它。
-  // 没有已发布光照数据时退回既有的 C++ 约定（与 Batch 5 之前
-  // `daylightDetectorUseWithoutItem` 的处理一致）：看得见天空即视为天空光 15。
   const int sky = world.skyBrightness(pos).value_or(
       (world.canSeeSky(pos) ||
        (lightPropertiesOf(state).dampening == 0 &&
@@ -2749,24 +3263,21 @@ void daylightDetectorUpdateSignalStrength(World &world, Pos pos,
           : 0);
   int target = sky - world.skyDarken;
 
-  // `float sunAngle = ...SUN_ANGLE... * (PI / 180.0)`
-  // 26.1 的 `Timelines.OVERWORLD_DAY` 只给 SUN_ANGLE 两个关键帧
-  // （6000 刻 = 360°，下一个 6000 刻 = 0°），即 `sunAngle = 360° * (1 - frac((t - 6000) / 24000))`。
-  // `cos` 关于 360° 对称，因此等价于 `2π * frac(t / 24000 - 0.25)`。
-  const std::int64_t dayTicks = ((world.dayTime() % 24000) + 24000) % 24000;
-  double dayFraction = static_cast<double>(dayTicks) / 24000.0 - 0.25;
-  dayFraction -= std::floor(dayFraction);
-  double sunAngle = dayFraction * 2.0 * std::numbers::pi;
+  // `float sunAngle = level.environmentAttributes().getValue(EnvironmentAttributes.SUN_ANGLE, pos) * (float)(Math.PI / 180.0);`
+  constexpr float kPi = static_cast<float>(std::numbers::pi);
+  constexpr float kTwoPi = static_cast<float>(std::numbers::pi * 2.0);
+  constexpr float kDegToRad = static_cast<float>(std::numbers::pi / 180.0);
+  float sunAngle = overworldSunAngleDegrees(world) * kDegToRad;
 
   const bool isInverted = propertyValue(state, PropertyKind::Inverted, 0) != 0;
   if (isInverted) {
     target = 15 - target;
   } else if (target > 0) {
-    const double offset =
-        sunAngle < std::numbers::pi ? 0.0 : std::numbers::pi * 2.0;
-    sunAngle += (offset - sunAngle) * 0.2;
+    const float offset = sunAngle < kPi ? 0.0f : kTwoPi;
+    sunAngle += (offset - sunAngle) * 0.2f;
+    // Java `Math.round(float)` = `floor(val + 0.5f)`。
     target = static_cast<int>(
-        std::lround(static_cast<double>(target) * std::cos(sunAngle)));
+        std::floor(static_cast<float>(target) * javaMthCos(sunAngle) + 0.5f));
   }
 
   target = std::clamp(target, 0, 15);
@@ -2899,7 +3410,8 @@ void EndGatewayBlockEntity::triggerCooldown(World &world, Pos pos,
 }
 
 bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
-                       std::optional<Direction> direction) {
+                       std::optional<Direction> direction,
+                       Entity *ringingEntity) {
   auto bell = bellEntityAt(world, pos);
   if (!bell)
     return false;
@@ -2907,8 +3419,27 @@ bool bellAttemptToRing(World &world, Pos pos, const BlockState &state,
   bell->onHit(world, pos, state, dir);
   world.playSound("minecraft:block.bell.use", SoundSource::Blocks, pos, 2.0f,
                   1.0f);
-  world.gameEvent(GameEventId::BlockChange, pos);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ringingEntity));
   return true;
+}
+
+bool bellOnHit(World &world, const BlockState &state, const BlockHitResult &hit,
+               Entity *player, bool requireHitFromCorrectSide) {
+  const double clickY = hit.location.y - static_cast<double>(hit.pos.y);
+  const bool properHit =
+      !requireHitFromCorrectSide ||
+      bellIsProperHit(state, hit.direction, clickY);
+  if (!properHit)
+    return false;
+  (void)bellAttemptToRing(world, hit.pos, state, hit.direction, player);
+  return true;
+}
+
+bool bellOnProjectileHit(World &world, const BlockState &state,
+                         const BlockHitResult &hit, Projectile &projectile) {
+  auto *playerOwner = dynamic_cast<ServerPlayer *>(projectile.getOwner(world));
+  return bellOnHit(world, state, hit, playerOwner, true);
 }
 
 void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &,
@@ -3157,40 +3688,22 @@ void campfirePreRemove(World &world, Pos pos, const BlockState &,
   }
 }
 
-// `JukeboxBlockEntity.preRemoveSideEffects`：`popOutTheItem()`
+// `JukeboxBlockEntity.preRemoveSideEffects` + `setRemoved`：
+// `popOutTheItem()` 掉落唱片，`setRemoved()` 无条件派发 `JUKEBOX_STOP_PLAY` 与 1011。
 void jukeboxPreRemove(World &world, Pos pos, const BlockState &state,
                       BlockEntity &be, bool dropItems) {
   auto &jukebox = static_cast<JukeboxBlockEntity &>(be);
-  const bool wasPlaying = jukebox.isPlaying();
-  if (!dropItems) {
-    jukebox.item = {};
-    jukebox.stopSong();
-    if (wasPlaying) {
-      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
-                      GameEventContext::of(state));
-      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
-    }
-    return;
-  }
-  if (jukebox.item.empty()) {
-    jukebox.stopSong();
-    if (wasPlaying) {
-      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
-                      GameEventContext::of(state));
-      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
-    }
-    return;
-  }
-  const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
   const ItemStack popped = jukebox.item;
   jukebox.item = {};
   jukebox.stopSong();
-  if (wasPlaying) {
-    world.gameEvent(GameEventId::JukeboxStopPlay, pos,
-                    GameEventContext::of(state));
-    world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+  if (dropItems && !popped.empty()) {
+    const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
+    world.spawnItemAt(dropPos, popped);
   }
-  world.spawnItemAt(dropPos, popped);
+  // 对应 `JukeboxBlockEntity.setRemoved`：无论先前是否仍在播放，均无条件发出停播事件。
+  world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                  GameEventContext::of(state));
+  world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
 }
 
 // `LecternBlockEntity.preRemoveSideEffects`：有书时把书从 y+1 处按朝向偏移抛出。
@@ -3331,43 +3844,38 @@ void campfireTickServer(World &world, Pos pos, const BlockState &state,
 void beehiveTickServer(World &world, Pos pos, const BlockState &state,
                        BlockEntity &be) {
   auto &hive = static_cast<BeehiveBlockEntity &>(be);
-  if (isBeehiveNearFireOrLava(world, pos) && !hive.bees.empty()) {
-    hive.emptyAllLivingFromHive(world, pos, state, nullptr,
-                                BeeReleaseStatus::Emergency);
-  } else {
-    bool changed = false;
-    for (auto it = hive.bees.begin(); it != hive.bees.end();) {
-      nbt::Tag &occ = *it;
-      if (!occ.isCompound()) {
-        it = hive.bees.erase(it);
+  bool changed = false;
+  for (auto it = hive.bees.begin(); it != hive.bees.end();) {
+    nbt::Tag &occ = *it;
+    if (!occ.isCompound()) {
+      it = hive.bees.erase(it);
+      changed = true;
+      continue;
+    }
+    int ticksInHive =
+        static_cast<int>(nbt_util::getInt(occ, "ticks_in_hive").value_or(0));
+    const int minTicksInHive = static_cast<int>(
+        nbt_util::getInt(occ, "min_ticks_in_hive").value_or(600));
+    ++ticksInHive;
+    nbt_util::putTag(occ, "ticks_in_hive", nbt_util::intTag(3, ticksInHive));
+    if (ticksInHive >= minTicksInHive) {
+      const nbt::Tag *entityData = occ.get("entity_data");
+      const bool hasNectar =
+          entityData && nbt_util::getBool(*entityData, "HasNectar").value_or(false);
+      const BeeReleaseStatus releaseStatus =
+          hasNectar ? BeeReleaseStatus::HoneyDelivered
+                    : BeeReleaseStatus::BeeReleased;
+      // 对应 `BeehiveBlockEntity.tickOccupants`：循环内始终传递刻初捕获的 `state`。
+      if (hive.releaseOccupant(world, pos, state, occ, releaseStatus)) {
         changed = true;
+        it = hive.bees.erase(it);
         continue;
       }
-      int ticksInHive =
-          static_cast<int>(nbt_util::getInt(occ, "ticks_in_hive").value_or(0));
-      const int minTicksInHive = static_cast<int>(
-          nbt_util::getInt(occ, "min_ticks_in_hive").value_or(600));
-      ++ticksInHive;
-      nbt_util::putTag(occ, "ticks_in_hive", nbt_util::intTag(3, ticksInHive));
-      if (ticksInHive >= minTicksInHive) {
-        const nbt::Tag *entityData = occ.get("entity_data");
-        const bool hasNectar =
-            entityData && nbt_util::getBool(*entityData, "HasNectar").value_or(false);
-        const BeeReleaseStatus releaseStatus =
-            hasNectar ? BeeReleaseStatus::HoneyDelivered
-                      : BeeReleaseStatus::BeeReleased;
-        if (hive.releaseOccupant(world, pos, world.getBlock(pos), occ,
-                                 releaseStatus)) {
-          changed = true;
-          it = hive.bees.erase(it);
-          continue;
-        }
-      }
-      ++it;
     }
-    if (changed)
-      storageSetChanged(world, pos, BlockEntityType::Beehive);
+    ++it;
   }
+  if (changed)
+    storageSetChanged(world, pos, BlockEntityType::Beehive);
   if (!hive.bees.empty() && world.random.nextDouble() < 0.005) {
     world.playSound(
         "minecraft:block.beehive.work", SoundSource::Blocks,
@@ -3710,9 +4218,9 @@ void spawnerDelay(World &world, Pos pos, const BlockState &state,
   if (spawner.maxSpawnDelay <= spawner.minSpawnDelay) {
     spawner.spawnDelay = spawner.minSpawnDelay;
   } else {
-    spawner.spawnDelay = static_cast<std::int16_t>(
+    spawner.spawnDelay =
         spawner.minSpawnDelay +
-        world.random.nextInt(spawner.maxSpawnDelay - spawner.minSpawnDelay));
+        world.random.nextInt(spawner.maxSpawnDelay - spawner.minSpawnDelay);
   }
   if (spawner.spawnPotentials.has_value() &&
       spawner.spawnPotentials->isList() &&
@@ -3813,28 +4321,36 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
     return;
   }
 
-  // `getOrCreateNextSpawnData(level, random, pos)`
-  if (!spawner.spawnData.has_value() && spawner.spawnPotentials.has_value() &&
-      spawner.spawnPotentials->isList() &&
-      !spawner.spawnPotentials->asList().empty()) {
-    if (const nbt::Tag *picked =
-            pickSpawnPotential(world, *spawner.spawnPotentials))
+  // `getOrCreateNextSpawnData(level, random, pos)`：缺失时优先从
+  // `SpawnPotentials` 抽取，否则物化默认空 `SpawnData`（`{entity: {}}`）。
+  if (!spawner.spawnData.has_value()) {
+    const nbt::Tag *picked = nullptr;
+    if (spawner.spawnPotentials.has_value() &&
+        spawner.spawnPotentials->isList() &&
+        !spawner.spawnPotentials->asList().empty()) {
+      picked = pickSpawnPotential(world, *spawner.spawnPotentials);
+    }
+    if (picked != nullptr) {
       spawner.spawnData = *picked;
+    } else {
+      nbt::Tag emptySpawnData = nbt::Tag::makeCompound();
+      emptySpawnData.put("entity", nbt::Tag::makeCompound());
+      spawner.spawnData = std::move(emptySpawnData);
+    }
+    world.notifyBlockEntityUpdate(pos);
   }
 
   bool didSpawn = false;
   for (int count = 0; count < spawner.spawnCount; ++count) {
-    if (!spawner.spawnData)
-      break;
     const std::string entityId = entityIdOfSpawnData(spawner.spawnData);
-    if (entityId.empty()) {
+    const EntityType *et = entityId.empty() ? nullptr : entityType(entityId);
+    if (entityId.empty() || (et == nullptr && !canCreateEntityById(entityId))) {
       // `entityType.isEmpty()` -> `this.delay(level, pos); return;`
       spawnerDelay(world, pos, state, spawner);
       return;
     }
     const Vec3 spawnPos =
         spawnerCandidatePos(world, pos, *spawner.spawnData, spawner.spawnRange);
-    const EntityType *et = entityType(entityId);
     if (et != nullptr) {
       if (!world.noCollision(
               worldgen::spawnAabb(*et, spawnPos.x, spawnPos.y, spawnPos.z)))
@@ -3871,8 +4387,10 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
     // `EntityType.loadEntityRecursive(input, level, SPAWNER, ...)`
     auto loaded = loadSpawnedEntity(world, *spawner.spawnData, entityId, spawnPos);
     auto entity = std::move(loaded.entity);
-    if (!entity)
-      continue;
+    if (!entity) {
+      spawnerDelay(world, pos, state, spawner);
+      return;
+    }
     entity->setPos(spawnPos);
     entity->oldPosition = spawnPos;
     entity->yaw = world.random.nextFloat() * 360.0f;
@@ -3911,6 +4429,7 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
         mob->finalizeSpawn(world, SpawnGroupData{},
                            EntitySpawnReason::Spawner);
       }
+      applySpawnDataEquipment(world, *mob, *spawner.spawnData);
     }
 
     // `level.tryAddFreshEntityWithPassengers(entity)` + levelEvent(2004) +
@@ -3969,14 +4488,36 @@ ServerPlayer *playerByUuid(World &world,
   return nullptr;
 }
 
-bool trialPlayerInRange(const Entity *entity, const Vec3 &center,
-                        double range) {
+// 对应 `PlayerDetector.NO_CREATIVE_PLAYERS`：严格方块坐标距离
+// `p.blockPosition().closerThan(pos, requiredPlayerRange)` + 非创造/旁观。
+bool trialPlayerInRange(const Entity *entity, Pos spawnerPos, double range) {
   const auto *player = dynamic_cast<const ServerPlayer *>(entity);
   if (!player || !player->isAlive() || player->isRemoved())
     return false;
   if (player->creative || player->spectator)
     return false;
-  return player->distanceToSqr(center) <= range * range;
+  const Pos playerPos = player->blockPosition();
+  const double dx = static_cast<double>(playerPos.x - spawnerPos.x);
+  const double dy = static_cast<double>(playerPos.y - spawnerPos.y);
+  const double dz = static_cast<double>(playerPos.z - spawnerPos.z);
+  return dx * dx + dy * dy + dz * dz < range * range;
+}
+
+std::vector<std::array<std::int32_t, 4>>
+detectTrialPlayers(World &world, Pos pos, double range,
+                   bool requireLineOfSight) {
+  const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+  std::vector<std::array<std::int32_t, 4>> out;
+  for (Entity *entity : world.players()) {
+    if (!trialPlayerInRange(entity, pos, range))
+      continue;
+    if (requireLineOfSight &&
+        !spawnerInLineOfSight(world, center, entity->eyePosition())) {
+      continue;
+    }
+    out.push_back(entity->uuid);
+  }
+  return out;
 }
 
 void resetTrialSpawnerStatistics(TrialSpawnerBlockEntity &spawner) {
@@ -4044,27 +4585,27 @@ void applyTrialSpawnerOminous(World &world, Pos pos, BlockState &state,
       world.gameTime() + TrialSpawnerConfig::kTicksBetweenItemSpawners;
   spawner.cachedState = state;
   storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
+  world.notifyBlockEntityUpdate(pos);
 }
 
-// `TrialSpawnerStateData.tryDetectPlayers`（含 `PlayerDetector.inLineOfSight` 裁剪）。
+// `TrialSpawnerStateData.tryDetectPlayers`（分离可见玩家扫描与后续无视线参与者扫描）。
 void tryDetectTrialPlayers(World &world, Pos pos, BlockState &state,
                            TrialSpawnerBlockEntity &spawner) {
   if ((blockPosAsLong(pos) + world.gameTime()) % 20 != 0)
     return;
-  const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-  const double range = static_cast<double>(spawner.requiredPlayerRange);
-  std::vector<std::array<std::int32_t, 4>> detected;
-  for (Entity *entity : world.players()) {
-    if (trialPlayerInRange(entity, center, range) &&
-        spawnerInLineOfSight(world, center, entity->eyePosition())) {
-      detected.push_back(entity->uuid);
-    }
-  }
+  const TrialSpawnerState currentState = trialSpawnerStateOf(state);
+  if (currentState == TrialSpawnerState::Cooldown && spawner.ominous)
+    return;
 
-  if (!spawner.ominous && !detected.empty()) {
+  const double range = static_cast<double>(spawner.requiredPlayerRange);
+  const auto inLineOfSightPlayers =
+      detectTrialPlayers(world, pos, range, /*requireLineOfSight=*/true);
+
+  bool becameOminous = false;
+  if (!spawner.ominous && !inLineOfSightPlayers.empty()) {
     ServerPlayer *trialOmenPlayer = nullptr;
     ServerPlayer *badOmenPlayer = nullptr;
-    for (const auto &uuid : detected) {
+    for (const auto &uuid : inLineOfSightPlayers) {
       ServerPlayer *player = playerByUuid(world, uuid);
       if (!player)
         continue;
@@ -4075,7 +4616,8 @@ void tryDetectTrialPlayers(World &world, Pos pos, BlockState &state,
       if (player->hasEffect(MobEffectId::BadOmen))
         badOmenPlayer = player;
     }
-    if (trialOmenPlayer || badOmenPlayer) {
+    if (ServerPlayer *ominousPlayer =
+            trialOmenPlayer ? trialOmenPlayer : badOmenPlayer) {
       if (!trialOmenPlayer && badOmenPlayer) {
         // `transformBadOmenIntoTrialOmen`：duration = 18000 * (amp + 1)。
         const MobEffectInstance *badOmen =
@@ -4086,31 +4628,48 @@ void tryDetectTrialPlayers(World &world, Pos pos, BlockState &state,
             MobEffectId::TrialOmen,
             TrialSpawnerBlockEntity::kTrialOmenPerBadOmenLevel * amplifier));
       }
+      const Vec3 eyePos = ominousPlayer->eyePosition();
+      const Pos eyeBlockPos{static_cast<int>(std::floor(eyePos.x)),
+                            static_cast<int>(std::floor(eyePos.y)),
+                            static_cast<int>(std::floor(eyePos.z))};
+      world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_BECOME_OMINOUS,
+                       eyeBlockPos, 0);
       applyTrialSpawnerOminous(world, pos, state, spawner);
+      becameOminous = true;
     }
   }
 
-  bool added = false;
-  for (const auto &uuid : detected) {
-    const bool known =
-        std::find(spawner.registeredPlayers.begin(),
-                  spawner.registeredPlayers.end(),
-                  uuid) != spawner.registeredPlayers.end();
-    if (!known) {
-      spawner.registeredPlayers.push_back(uuid);
-      added = true;
+  if (currentState != TrialSpawnerState::Cooldown || becameOminous) {
+    const bool isSearchingForFirstPlayer = spawner.registeredPlayers.empty();
+    const auto foundPlayers =
+        isSearchingForFirstPlayer
+            ? inLineOfSightPlayers
+            : detectTrialPlayers(world, pos, range,
+                                 /*requireLineOfSight=*/false);
+    bool added = false;
+    for (const auto &uuid : foundPlayers) {
+      const bool known =
+          std::find(spawner.registeredPlayers.begin(),
+                    spawner.registeredPlayers.end(),
+                    uuid) != spawner.registeredPlayers.end();
+      if (!known) {
+        spawner.registeredPlayers.push_back(uuid);
+        added = true;
+      }
     }
-  }
-  if (added) {
-    spawner.nextMobSpawnsAt =
-        std::max(world.gameTime() +
-                     TrialSpawnerBlockEntity::kDetectPlayerSpawnBuffer,
-                 spawner.nextMobSpawnsAt);
-    world.levelEvent(spawner.ominous
-                         ? LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER_OMINOUS
-                         : LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER,
-                     pos,
-                     static_cast<int>(spawner.registeredPlayers.size()));
+    if (added) {
+      spawner.nextMobSpawnsAt =
+          std::max(world.gameTime() +
+                       TrialSpawnerBlockEntity::kDetectPlayerSpawnBuffer,
+                   spawner.nextMobSpawnsAt);
+      if (!becameOminous) {
+        world.levelEvent(
+            spawner.ominous
+                ? LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER_OMINOUS
+                : LevelEvents::PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER,
+            pos, static_cast<int>(spawner.registeredPlayers.size()));
+      }
+    }
   }
 }
 
@@ -4184,6 +4743,7 @@ spawnTrialSpawnerMob(World &world, Pos pos,
                          EntitySpawnReason::TrialSpawner);
     }
     mob->setPersistenceRequired();
+    applySpawnDataEquipment(world, *mob, *spawner.spawnData);
   }
   if (!tryAddFreshEntityWithPassengers(world, entity))
     return std::nullopt;
@@ -4243,6 +4803,166 @@ pickTrialSpawnerLootTable(World &world,
   return entries.front().id;
 }
 
+// 对应 `TrialSpawnerStateData.getDispensingItems` + `lowResolutionPosition`。
+const std::vector<TrialSpawnerBlockEntity::DispensingItemEntry> &
+getTrialDispensingItems(World &world, const TrialSpawnerConfig &config,
+                        Pos pos, TrialSpawnerBlockEntity &spawner) {
+  static const std::vector<TrialSpawnerBlockEntity::DispensingItemEntry> kEmpty;
+  if (spawner.dispensingLoaded)
+    return spawner.dispensing;
+  const LootTable *table = world.lootTables().find(config.itemsToDropWhenOminous);
+  if (!table &&
+      config.itemsToDropWhenOminous.find(':') == std::string::npos) {
+    table = world.lootTables().find("minecraft:" + config.itemsToDropWhenOminous);
+  }
+  if (!table)
+    return kEmpty;
+  const Pos lowRes{
+      static_cast<int>(std::floor(static_cast<float>(pos.x) / 30.0f)),
+      static_cast<int>(std::floor(static_cast<float>(pos.y) / 20.0f)),
+      static_cast<int>(std::floor(static_cast<float>(pos.z) / 30.0f))};
+  const std::int64_t seed =
+      static_cast<std::int64_t>(world.seed) + blockPosAsLong(lowRes);
+  LootParams params;
+  params.world = &world;
+  std::vector<ItemStack> lootDrops = table->getRandomItems(params, seed);
+  lootDrops.erase(std::remove_if(lootDrops.begin(), lootDrops.end(),
+                                 [](const ItemStack &s) { return s.empty(); }),
+                  lootDrops.end());
+  if (lootDrops.empty())
+    return kEmpty;
+  spawner.dispensing.clear();
+  spawner.dispensing.reserve(lootDrops.size());
+  for (const ItemStack &drop : lootDrops) {
+    ItemStack single = drop;
+    single.count = 1;
+    spawner.dispensing.push_back(
+        {std::move(single), std::max(drop.count, 1)});
+  }
+  spawner.dispensingLoaded = true;
+  return spawner.dispensing;
+}
+
+ItemStack pickTrialDispensingItem(
+    World &world,
+    const std::vector<TrialSpawnerBlockEntity::DispensingItemEntry> &entries) {
+  if (entries.empty())
+    return {};
+  int totalWeight = 0;
+  for (const auto &entry : entries)
+    totalWeight += std::max(entry.weight, 0);
+  if (totalWeight <= 0)
+    return {};
+  int roll = world.random.nextInt(totalWeight);
+  for (const auto &entry : entries) {
+    const int weight = std::max(entry.weight, 0);
+    if (roll < weight)
+      return entry.item;
+    roll -= weight;
+  }
+  return entries.front().item;
+}
+
+// 对应 `TrialSpawnerState.calculatePositionAbove`。
+std::optional<Vec3> calculateOminousItemPosAbove(const Entity &entity,
+                                                 World &world) {
+  const Vec3 entityPos = entity.position;
+  const Aabb bb = entity.boundingBox();
+  const double entityHeight = std::max(0.0, bb.maxY - bb.minY);
+  const Vec3 trySpawnPos{
+      entityPos.x,
+      entityPos.y + entityHeight + 2.0 +
+          static_cast<double>(world.random.nextInt(4)),
+      entityPos.z};
+  const BlockHitResult hit = world.clipBlock(entityPos, trySpawnPos, false);
+  const Pos hitPos =
+      hit.hit ? hit.pos
+              : Pos{static_cast<int>(std::floor(trySpawnPos.x)),
+                    static_cast<int>(std::floor(trySpawnPos.y)),
+                    static_cast<int>(std::floor(trySpawnPos.z))};
+  const Vec3 down{static_cast<double>(hitPos.x) + 0.5,
+                  static_cast<double>(hitPos.y) - 0.5,
+                  static_cast<double>(hitPos.z) + 0.5};
+  const Pos blockPosDown{hitPos.x, hitPos.y - 1, hitPos.z};
+  if (!collisionShape(world, blockPosDown, world.getBlock(blockPosDown))
+           .empty()) {
+    return std::nullopt;
+  }
+  return down;
+}
+
+// 对应 `TrialSpawnerState.spawnOminousOminousItemSpawner` +
+// `calculatePositionToSpawnSpawner` + `selectEntityToSpawnItemAbove`。
+void spawnOminousItemSpawner(World &world, Pos spawnerPos,
+                             TrialSpawnerBlockEntity &spawner) {
+  const auto &dispensingItems =
+      getTrialDispensingItems(world, spawner.activeConfig(), spawnerPos,
+                              spawner);
+  const ItemStack itemToDispense =
+      pickTrialDispensingItem(world, dispensingItems);
+  if (itemToDispense.empty())
+    return;
+  if (world.gameTime() < spawner.cooldownEndsAt)
+    return;
+
+  const Vec3 center{spawnerPos.x + 0.5, spawnerPos.y + 0.5,
+                    spawnerPos.z + 0.5};
+  const double rangeSq = static_cast<double>(spawner.requiredPlayerRange) *
+                         static_cast<double>(spawner.requiredPlayerRange);
+  std::vector<Entity *> nearbyPlayers;
+  for (const auto &uuid : spawner.registeredPlayers) {
+    ServerPlayer *player = playerByUuid(world, uuid);
+    if (!player || player->creative || player->spectator ||
+        !player->isAlive() || player->isRemoved()) {
+      continue;
+    }
+    if (player->distanceToSqr(center) <= rangeSq)
+      nearbyPlayers.push_back(player);
+  }
+  if (nearbyPlayers.empty())
+    return;
+
+  std::vector<Entity *> nearbyMobs;
+  for (const auto &uuid : spawner.currentMobs) {
+    Entity *mob = findEntityByUuid(world, uuid);
+    if (!mob || !mob->isAlive() || mob->isRemoved())
+      continue;
+    if (mob->distanceToSqr(center) <= rangeSq)
+      nearbyMobs.push_back(mob);
+  }
+
+  const auto &eligibleEntities =
+      (world.random.nextInt(2) != 0) ? nearbyMobs : nearbyPlayers;
+  if (eligibleEntities.empty())
+    return;
+  const Entity *target =
+      eligibleEntities.size() == 1
+          ? eligibleEntities.front()
+          : eligibleEntities[static_cast<std::size_t>(
+                world.random.nextInt(
+                    static_cast<int>(eligibleEntities.size())))];
+  if (!target)
+    return;
+
+  const auto spawnPos = calculateOminousItemPosAbove(*target, world);
+  if (!spawnPos)
+    return;
+
+  auto itemSpawner = OminousItemSpawnerEntity::create(world, itemToDispense);
+  itemSpawner->setPos(*spawnPos);
+  itemSpawner->oldPosition = *spawnPos;
+  world.addEntity(itemSpawner);
+  const float pitch =
+      (world.random.nextFloat() - world.random.nextFloat()) * 0.2f + 1.0f;
+  const Pos soundPos{static_cast<int>(std::floor(spawnPos->x)),
+                     static_cast<int>(std::floor(spawnPos->y)),
+                     static_cast<int>(std::floor(spawnPos->z))};
+  world.playSound("minecraft:block.trial_spawner.spawn_item_begin",
+                  SoundSource::Blocks, soundPos, 1.0f, pitch);
+  spawner.cooldownEndsAt =
+      world.gameTime() + TrialSpawnerConfig::kTicksBetweenItemSpawners;
+}
+
 TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
                                         BlockState &state,
                                         TrialSpawnerBlockEntity &spawner) {
@@ -4272,49 +4992,75 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
     }
     if (!spawner.hasMobToSpawn())
       return TrialSpawnerState::Inactive;
-    tryDetectTrialPlayers(world, pos, state, spawner);
     const int additionalPlayers =
         std::max(0, static_cast<int>(spawner.registeredPlayers.size()) - 1);
+    tryDetectTrialPlayers(world, pos, state, spawner);
+    if (spawner.ominous)
+      spawnOminousItemSpawner(world, pos, spawner);
+
     const auto &config = spawner.activeConfig();
     const int totalMobs = config.calculateTargetTotalMobs(additionalPlayers);
     const int simultaneousMobs =
         config.calculateTargetSimultaneousMobs(additionalPlayers);
-    if (spawner.totalMobsSpawned >= totalMobs &&
-        spawner.currentMobs.empty()) {
-      spawner.cooldownEndsAt =
-          world.gameTime() +
-          TrialSpawnerBlockEntity::kDelayBeforeEjectAfterKillingLastMob;
-      spawner.totalMobsSpawned = 0;
-      spawner.nextMobSpawnsAt = 0;
-      return TrialSpawnerState::WaitingForRewardEjection;
-    }
-    if (world.gameTime() >= spawner.nextMobSpawnsAt &&
-        static_cast<int>(spawner.currentMobs.size()) < simultaneousMobs &&
-        spawner.totalMobsSpawned < totalMobs) {
+    if (spawner.totalMobsSpawned >= totalMobs) {
+      if (spawner.currentMobs.empty()) {
+        // 对齐 `TrialSpawnerState.java:94-97`：以遭遇结束时刻锚定唯一冷却截止点。
+        spawner.cooldownEndsAt =
+            world.gameTime() + spawner.targetCooldownLength;
+        spawner.totalMobsSpawned = 0;
+        spawner.nextMobSpawnsAt = 0;
+        return TrialSpawnerState::WaitingForRewardEjection;
+      }
+    } else if (world.gameTime() >= spawner.nextMobSpawnsAt &&
+               static_cast<int>(spawner.currentMobs.size()) <
+                   simultaneousMobs) {
       if (auto uuid = spawnTrialSpawnerMob(world, pos, spawner)) {
         spawner.currentMobs.push_back(*uuid);
         ++spawner.totalMobsSpawned;
         spawner.nextMobSpawnsAt =
             world.gameTime() + config.ticksBetweenSpawn;
+        // 对齐 `TrialSpawnerState.java:104-107`：每次成功生成后重抽下一条加权实体配置。
+        if (config.spawnPotentials && config.spawnPotentials->isList() &&
+            !config.spawnPotentials->asList().empty()) {
+          if (const nbt::Tag *picked =
+                  pickWeightedData(world, *config.spawnPotentials)) {
+            spawner.spawnData = *picked;
+            storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
+            world.notifyBlockEntityUpdate(pos);
+          }
+        }
       }
     }
     return current;
   }
-  case TrialSpawnerState::WaitingForRewardEjection:
-    if (world.gameTime() >= spawner.cooldownEndsAt) {
-      spawner.cooldownEndsAt = world.gameTime();
-      spawner.ejectingLootTable = pickTrialSpawnerLootTable(world, spawner);
+  case TrialSpawnerState::WaitingForRewardEjection: {
+    // `isReadyToOpenShutter(serverLevel, 40.0F, targetCooldownLength)`
+    const std::int64_t cooldownStartedAt =
+        spawner.cooldownEndsAt - spawner.targetCooldownLength;
+    if (static_cast<float>(world.gameTime()) >=
+        static_cast<float>(cooldownStartedAt) +
+            static_cast<float>(
+                TrialSpawnerBlockEntity::kDelayBeforeEjectAfterKillingLastMob)) {
+      world.playSound("minecraft:block.trial_spawner.open_shutter",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
       return TrialSpawnerState::EjectingReward;
     }
     return current;
+  }
   case TrialSpawnerState::EjectingReward: {
-    if (world.gameTime() < spawner.cooldownEndsAt)
+    // `isReadyToEjectItems(serverLevel, TIME_BETWEEN_EACH_EJECTION, targetCooldownLength)`
+    const std::int64_t cooldownStartedAt =
+        spawner.cooldownEndsAt - spawner.targetCooldownLength;
+    if (std::fmod(
+            static_cast<float>(world.gameTime() - cooldownStartedAt),
+            static_cast<float>(
+                TrialSpawnerBlockEntity::kTimeBetweenEachEjection)) != 0.0f) {
       return current;
+    }
     if (spawner.registeredPlayers.empty()) {
+      world.playSound("minecraft:block.trial_spawner.close_shutter",
+                      SoundSource::Blocks, pos, 1.0f, 1.0f);
       spawner.ejectingLootTable.reset();
-      spawner.totalMobsSpawned = 0;
-      spawner.cooldownEndsAt =
-          world.gameTime() + spawner.targetCooldownLength;
       return TrialSpawnerState::Cooldown;
     }
     if (!spawner.ejectingLootTable)
@@ -4323,11 +5069,16 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
       ejectTrialSpawnerReward(world, pos, spawner,
                               *spawner.ejectingLootTable);
     spawner.registeredPlayers.erase(spawner.registeredPlayers.begin());
-    spawner.cooldownEndsAt =
-        world.gameTime() + TrialSpawnerBlockEntity::kTimeBetweenEachEjection;
     return current;
   }
-  case TrialSpawnerState::Cooldown:
+  case TrialSpawnerState::Cooldown: {
+    // 对齐 `TrialSpawnerState.java:139-151`：普通冷却期间继续节流检测不祥之兆并可直接转入 ACTIVE。
+    tryDetectTrialPlayers(world, pos, state, spawner);
+    if (!spawner.registeredPlayers.empty()) {
+      spawner.totalMobsSpawned = 0;
+      spawner.nextMobSpawnsAt = 0;
+      return TrialSpawnerState::Active;
+    }
     if (world.gameTime() >= spawner.cooldownEndsAt) {
       if (spawner.ominous) {
         BlockState updated = state.with(PropertyKind::Ominous,
@@ -4344,6 +5095,7 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
       return TrialSpawnerState::WaitingForPlayers;
     }
     return current;
+  }
   }
   return current;
 }
@@ -4463,7 +5215,8 @@ const LootTable *vaultLootTable(World &world, std::string_view id) {
 
 std::vector<ItemStack> vaultRollLoot(World &world, Pos pos,
                                      std::string_view tableId,
-                                     const ServerPlayer *player) {
+                                     const ServerPlayer *player,
+                                     const ItemStack *tool = nullptr) {
   std::vector<ItemStack> loot;
   const LootTable *table = vaultLootTable(world, tableId);
   if (!table)
@@ -4471,8 +5224,12 @@ std::vector<ItemStack> vaultRollLoot(World &world, Pos pos,
   LootParams params;
   params.world = &world;
   params.origin = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-  if (player)
+  if (player) {
     params.thisEntity = const_cast<ServerPlayer *>(player);
+    params.luck = static_cast<float>(player->attributeValue(AttributeId::Luck));
+  }
+  if (tool)
+    params.tool = tool;
   loot = table->getRandomItems(params);
   loot.erase(std::remove_if(loot.begin(), loot.end(),
                             [](const ItemStack &stack) {
@@ -4814,13 +5571,9 @@ float VaultServerData::ejectionProgress() const {
 }
 
 // --- VaultBlockEntity -----------------------------------------------------
-ItemStack VaultBlockEntity::effectiveKeyItem(bool ominous) const {
-  if (config.keyItem.empty())
-    return ItemStack{};
-  // 26.1 的缺省 config 只给 `trial_key`；ominous vault 用 `ominous_trial_key`
-  // 作为同义缺省钥匙。显式配置了其它钥匙时保持原样。
-  if (ominous && config.keyItem.is(Items::TRIAL_KEY))
-    return ItemStack{&Items::OMINOUS_TRIAL_KEY, config.keyItem.count};
+ItemStack VaultBlockEntity::effectiveKeyItem(bool /*ominous*/) const {
+  // 对齐 `VaultBlockEntity.Server.isValidToInsert`：始终直接比较 `config.keyItem`，
+  // 不因方块状态 `ominous=true` 静默替换或丢弃组件。
   return config.keyItem;
 }
 
@@ -4894,7 +5647,8 @@ void commandBlockSave(const BlockEntity &be, nbt::Tag &out) {
 int commandBlockAnalogOutput(World &, Pos, const BlockState &,
                              const BlockEntity &be) {
   const auto &cmd = static_cast<const CommandBlockEntity &>(be);
-  return std::min(cmd.successCount, 15);
+  // 对齐 `CommandBlock.getAnalogOutputSignal`：直接返回未截断的 `successCount`。
+  return cmd.successCount;
 }
 
 void commandBlockLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -4959,7 +5713,8 @@ void vaultTickServer(World &world, Pos pos, const BlockState &state,
     }
     case VaultState::Unlocking:
       vault.serverData.stateUpdatingResumesAt =
-          world.gameTime() + VaultBlockEntity::kUnlockingDelayTicks;
+          world.gameTime() +
+          VaultBlockEntity::kDelayBeforeFirstEjectionTicks;
       serverDirty = true;
       next = VaultState::Ejecting;
       break;
@@ -5022,8 +5777,7 @@ bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!player)
     return false;
 
-  const bool ominous = vaultBoolProperty(state, "ominous");
-  const ItemStack key = vault->effectiveKeyItem(ominous);
+  const ItemStack &key = vault->config.keyItem;
   // `canEjectReward`：空钥匙的 config 直接不处理。
   if (key.empty())
     return false;
@@ -5040,7 +5794,7 @@ bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
   }
 
   std::vector<ItemStack> items = vaultRollLoot(
-      world, pos, vault->config.lootTable, player);
+      world, pos, vault->config.lootTable, player, held);
   // 对应 `VaultBlockEntity.Server.tryInsertKey`：空结果不扣钥匙、不解锁、不记名。
   if (items.empty())
     return true;
@@ -5069,10 +5823,9 @@ bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
                                       VaultState::Unlocking));
   world.setBlock(pos, updated, 3);
   vault->cachedState = updated;
-  // `UNLOCKING.onEnter` 播放 insert_item；任务口径同时要求播开闸门音效
-  //（原版在 EJECTING.onEnter 才播 open_shutter，这里提前一拍，保持可观测）。
+  // 对齐 `VaultState.UNLOCKING.onEnter`：仅播放 `insert_item`；
+  // `open_shutter` 仅在 +14 刻进入 `EJECTING` 回调时播放一次。
   vaultPlaySound(world, pos, "minecraft:block.vault.insert_item");
-  vaultPlaySound(world, pos, "minecraft:block.vault.open_shutter");
   storageSetChanged(world, pos, BlockEntityType::Vault);
   world.notifyBlockEntityUpdate(pos);
   return true;
@@ -5355,16 +6108,10 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
                   world.random.nextInt(
                       CreakingHeartBlockEntity::kUpdateTicksVariance);
 
-  // 对应 `updateCreakingState`：没有合格原木就崩解（并拆掉已绑定的 Creaking），
-  // 否则按环境属性在 awake / dormant 之间切换。
+  // 对应 `CreakingHeartBlockEntity.updateCreakingState`：
+  // 只有既缺少合格原木、又没有守护者引用时才转入 uprooted；已绑定的守护者按常规规则自行存活/消散。
   BlockState updatedState = state;
-  if (!heart->hasRequiredLogs(world, pos, state)) {
-    if (heart->creakingUuid) {
-      if (auto *creaking = heart->liveProtector(world))
-        creaking->tearDown(world);
-      heart->creakingUuid.reset();
-      storageSetChanged(world, pos, BlockEntityType::CreakingHeart);
-    }
+  if (!heart->hasRequiredLogs(world, pos, state) && !heart->creakingUuid) {
     updatedState = state.with("creaking_heart_state", "uprooted");
   } else {
     updatedState = state.with("creaking_heart_state",
@@ -5380,23 +6127,26 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
   if (!heart->creakingUuid) {
     if (updatedState.getView("creaking_heart_state") != "awake")
       return;
-    // `serverLevel.isSpawningMonsters()` + `getNearestPlayer(..., 32, false)`。
+    // `serverLevel.isSpawningMonsters()` + `level.getNearestPlayer(pos.getX(), pos.getY(), pos.getZ(), 32.0, false)`：
+    // 不排除创造模式玩家（仅排除旁观者），且以整数方块坐标为原点、严格 `< 32.0 * 32.0`。
     if (!world.rules.spawnMobs || !world.rules.spawnMonsters ||
         world.difficulty == Difficulty::Peaceful) {
       return;
     }
     bool playerNearby = false;
-    const Vec3 heartCenter{pos.x + 0.5, static_cast<double>(pos.y) + 0.5,
-                           pos.z + 0.5};
+    const Vec3 heartOrigin{static_cast<double>(pos.x),
+                           static_cast<double>(pos.y),
+                           static_cast<double>(pos.z)};
+    const double maxDistSqr =
+        static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange) *
+        static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange);
     for (const auto &entity : world.entities) {
       if (!entity || entity->isRemoved() || entity->isSpectator())
         continue;
       const auto *player = dynamic_cast<ServerPlayer *>(entity.get());
-      if (!player || player->creative)
+      if (!player)
         continue;
-      if (player->distanceToSqr(heartCenter) <=
-          static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange) *
-              CreakingHeartBlockEntity::kPlayerDetectionRange) {
+      if (player->distanceToSqr(heartOrigin) < maxDistSqr) {
         playerNearby = true;
         break;
       }
@@ -5456,13 +6206,10 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
   BlockState heartState = world.getBlock(pos);
   if (!heartState.is(Blocks::CREAKING_HEART))
     heartState = heart.cachedState;
-  // 只有 `natural=true` 的天然心才会喷树脂（人为放置的心只做受击反馈）。
-  if (heartState.getView("natural", "false") != "true")
-    return;
   auto *creaking = resolveBoundCreaking(world, *heart.creakingUuid);
   if (!creaking)
     return;
-  // `if (this.emitter <= 0)`：脉冲期间不能再次喷树脂。
+  // `if (this.emitter <= 0)`：脉冲期间不能再次喷树脂（不再限制 natural 属性）。
   if (heart.emitter > 0 || heart.hurtCooldown > 0)
     return;
   emitCreakingTrailParticles(world, pos, *creaking, 20, false);
@@ -5487,10 +6234,11 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart) {
 }
 
 bool isCreakingHeartWorldActive(const World &world) {
-  if (!world.dimension().hasSkyLight || world.dimension().hasCeiling)
+  // 26.1 `Timelines.OVERWORLD_DAY` 的 `CREAKING_ACTIVE` 轨道（12600..23400）；
+  // `WeatherAttributes.THUNDER` 不修改 `CREAKING_ACTIVE`。
+  if (!world.dimension().hasSkyLight || world.dimension().hasCeiling ||
+      world.dimension().hasFixedTime)
     return false;
-  if (world.isThundering())
-    return true;
   std::int64_t dayTicks = world.dayTime() % 24000;
   if (dayTicks < 0)
     dayTicks += 24000;
@@ -6053,16 +6801,7 @@ bool CreakingHeartBlockEntity::hasRequiredLogs(const World &world, Pos pos,
 }
 
 bool CreakingHeartBlockEntity::isCreakingActive(const World &world) const {
-  // 对应 26.1 `EnvironmentAttributes.CREAKING_ACTIVE` 的主世界时间线
-  // + 雷暴修正：自然地表维度夜间 12600..23400 或雷暴时为 true。
-  if (!world.dimension().hasSkyLight || world.dimension().hasCeiling)
-    return false;
-  if (world.isThundering())
-    return true;
-  std::int64_t dayTicks = world.dayTime() % 24000;
-  if (dayTicks < 0)
-    dayTicks += 24000;
-  return dayTicks >= 12600 && dayTicks < 23401;
+  return storage_detail::isCreakingHeartWorldActive(world);
 }
 
 Creaking *CreakingHeartBlockEntity::liveProtector(World &world) {
@@ -6106,50 +6845,174 @@ const ItemStack *heldOf(const BlockUseContext &ctx) {
   return (ctx.heldItem && !ctx.heldItem->empty()) ? ctx.heldItem : nullptr;
 }
 
-// `SignBlock.getYRotationDegrees`：
-//   StandingSignBlock → rotation(0..15) * 22.5F
-//   WallSignBlock     → facing.toYRot() + 180.0F
-// `SignBlockEntity.isFacingFrontText` 依赖它判定玩家看到的是正面还是背面。
+// `SignBlock.getYRotationDegrees`（26.1）：
+//   StandingSignBlock / CeilingHangingSignBlock → rotation(0..15) * 22.5F
+//   WallSignBlock / WallHangingSignBlock        → facing.toYRot()
 float signYRotation(const BlockState &state) {
   if (state.hasProperty("rotation")) {
     return static_cast<float>(propertyValue(state, PropertyKind::Rotation, 0)) *
            22.5f;
   }
-  float yRot = 0.0f;
   switch (directionOf(state, Direction::North)) {
   case Direction::South:
-    yRot = 0.0f;
-    break;
+    return 0.0f;
   case Direction::West:
-    yRot = 90.0f;
-    break;
+    return 90.0f;
   case Direction::North:
-    yRot = 180.0f;
-    break;
+    return 180.0f;
   case Direction::East:
-    yRot = 270.0f;
-    break;
+    return 270.0f;
   default:
-    yRot = 0.0f;
-    break;
+    return 0.0f;
   }
-  return yRot + 180.0f;
 }
 
-// `Mth.degreesDifferenceAbs(signYRot, playerYRot) <= 90.0F`
-bool signPlayerSeesFront(const BlockState &state, const BlockUseContext &ctx) {
+// `SignBlock.getSignHitboxCenterPosition`（26.1）：
+//   WallSignBlock：SHAPES = rotateHorizontal(boxZ(16, 4.5, 12.5, 14, 16)) 的包围盒中心；
+//   StandingSignBlock / CeilingHangingSignBlock / WallHangingSignBlock：(0.5, 0.5, 0.5)。
+Vec3 signHitboxCenterPosition(const BlockState &state) {
+  if (!state.hasProperty("rotation") &&
+      state.block().blockEntityType() == BlockEntityType::Sign) {
+    constexpr double kWallY = 8.5 / 16.0;
+    switch (directionOf(state, Direction::North)) {
+    case Direction::North:
+      return Vec3{0.5, kWallY, 15.0 / 16.0};
+    case Direction::South:
+      return Vec3{0.5, kWallY, 1.0 / 16.0};
+    case Direction::West:
+      return Vec3{15.0 / 16.0, kWallY, 0.5};
+    case Direction::East:
+      return Vec3{1.0 / 16.0, kWallY, 0.5};
+    default:
+      break;
+    }
+  }
+  return Vec3{0.5, 0.5, 0.5};
+}
+
+// `SignBlockEntity.isFacingFrontText`：有玩家实体时按位置相对命中盒中心判定；
+// 无实体单测上下文退回旧版朝向角接口。
+bool signPlayerSeesFront(Pos pos, const BlockState &state,
+                         const BlockUseContext &ctx) {
+  if (ctx.sourceEntity)
+    return signIsFacingFront(pos, state, ctx.sourceEntity->position);
   return signIsFacingFront(state, ctx.playerYaw);
+}
+
+bool inferUseContextOffHand(const BlockUseContext &ctx) {
+  const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+  if (!player)
+    return false;
+  if (ctx.heldItem == &player->inventory[40])
+    return true;
+  if (ctx.heldItem && !ctx.heldItem->empty()) {
+    const ItemStack &off = player->inventory[40];
+    const int mainSlot = std::clamp(ctx.selectedHotbarSlot, 0, 8);
+    const ItemStack &main =
+        player->inventory[static_cast<std::size_t>(mainSlot)];
+    if (!off.empty() && *ctx.heldItem == off && *ctx.heldItem != main)
+      return true;
+  }
+  return false;
 }
 
 } // namespace
 
-bool signIsFacingFront(const BlockState &state, float playerYaw) {
-  float delta = playerYaw - signYRotation(state);
+bool signIsFacingFront(Pos pos, const BlockState &state, Vec3 playerPos) {
+  const Vec3 offset = signHitboxCenterPosition(state);
+  const double xd = playerPos.x - (static_cast<double>(pos.x) + offset.x);
+  const double zd = playerPos.z - (static_cast<double>(pos.z) + offset.z);
+  const float signYRot = signYRotation(state);
+  const float playerYRot =
+      static_cast<float>(std::atan2(zd, xd) * 180.0 / std::numbers::pi) - 90.0f;
+  float delta = playerYRot - signYRot;
   while (delta <= -180.0f)
     delta += 360.0f;
   while (delta > 180.0f)
     delta -= 360.0f;
   return std::fabs(delta) <= 90.0f;
+}
+
+bool signIsFacingFront(const BlockState &state, float playerYaw) {
+  // 旧版兼容重载（仅在无玩家坐标的调用路径保留）：墙牌正面法线与玩家视线反向，差 180°。
+  const float baseYRot =
+      state.hasProperty("rotation") ? signYRotation(state)
+                                    : (signYRotation(state) + 180.0f);
+  float delta = playerYaw - baseYRot;
+  while (delta <= -180.0f)
+    delta += 360.0f;
+  while (delta > 180.0f)
+    delta -= 360.0f;
+  return std::fabs(delta) <= 90.0f;
+}
+
+bool signHasClickCommands(const SignBlockEntity &sign, bool isFront,
+                          bool filtered) {
+  return sign.text(isFront).hasAnyClickCommands(filtered);
+}
+
+bool signExecuteClickCommandsIfPresent(World &world, SignBlockEntity &sign,
+                                       Entity *player, Pos pos, bool isFront,
+                                       bool filtered) {
+  static const command::Dispatcher *const kSignDispatcher = []() {
+    auto *d = new command::Dispatcher();
+    command::registerVanillaCommands(*d);
+    return d;
+  }();
+
+  const SignTextData &text = sign.text(isFront);
+  const auto &lines = filtered ? text.filteredMessages : text.messages;
+  bool hasAnyClickCommand = false;
+  for (const nbt::Tag &line : lines) {
+    const nbt::Tag *ce = signLineClickEvent(line);
+    if (!ce)
+      continue;
+    const auto action = nbt_util::getString(*ce, "action");
+    if (!action)
+      continue;
+    if (*action == "run_command") {
+      std::optional<std::string_view> cmd = nbt_util::getString(*ce, "command");
+      if (!cmd)
+        cmd = nbt_util::getString(*ce, "value");
+      if (cmd && !cmd->empty()) {
+        std::string_view body =
+            (!cmd->empty() && cmd->front() == '/') ? cmd->substr(1) : *cmd;
+        command::Context context;
+        context.world = &world;
+        context.scoreboard = &world.scoreboard();
+        context.gameRules = &world.rules;
+        context.dataPacks = &world.dataPacks();
+        context.dispatcher = kSignDispatcher;
+        // TODO: 跨维度传送/全服聊天等服务端回调需从服务器层注入到 World 命令上下文。
+        command::Source source;
+        source.world = &world;
+        source.entity = player;
+        if (const auto *sp = dynamic_cast<const ServerPlayer *>(player)) {
+          source.name = sp->username;
+        } else if (player && player->customName()) {
+          source.name = *player->customName();
+        } else {
+          source.name = "Sign";
+        }
+        source.position = Vec3{static_cast<double>(pos.x) + 0.5,
+                               static_cast<double>(pos.y) + 0.5,
+                               static_cast<double>(pos.z) + 0.5};
+        source.yaw = 0.0f;
+        source.pitch = 0.0f;
+        source.permissionLevel = 2; // LevelBasedPermissionSet.GAMEMASTER
+        source.silent = true;
+        (void)kSignDispatcher->run(body, source, context);
+        hasAnyClickCommand = true;
+      }
+    } else if (*action == "show_dialog") {
+      // TODO: 接入 ServerPlayer.openDialog 对话框协议派发。
+      hasAnyClickCommand = true;
+    } else if (*action == "custom") {
+      // TODO: 接入 MinecraftServer.handleCustomClickAction 自定义点击回调。
+      hasAnyClickCommand = true;
+    }
+  }
+  return hasAnyClickCommand;
 }
 
 bool signHasEditableText(const SignBlockEntity &sign, bool isFront) {
@@ -6216,7 +7079,7 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
       player && !player->mayBuild)
     return false;
 
-  const bool isFront = signPlayerSeesFront(state, ctx);
+  const bool isFront = signPlayerSeesFront(pos, state, ctx);
   // `SignApplicator.canApplyToSign` 默认实现要求该面至少有一行文字。
   // 蜜脾覆写了 `tryApplyToSign` 但不覆写 `canApplyToSign`，所以**同样**要求有文字。
   if (!sign->text(isFront).hasMessage())
@@ -6266,6 +7129,8 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
                     1.0f);
   }
   storageSetChanged(world, pos, sign->type);
+  (void)signExecuteClickCommandsIfPresent(world, *sign, ctx.sourceEntity, pos,
+                                          isFront);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
@@ -6273,14 +7138,16 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
-// `SignBlock.useWithoutItem`：蜡封的告示牌拒绝编辑；未蜡封时进入编辑。
+// `SignBlock.useWithoutItem`：先执行该面点击事件；蜡封播失败音；若未执行点击命令再进入编辑。
 bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
                         const BlockUseContext &ctx) {
   auto sign = signEntityAt(world, pos);
   if (!sign)
     return false;
   clearInvalidSignEditor(world, pos, *sign);
-  const bool isFront = signPlayerSeesFront(state, ctx);
+  const bool isFront = signPlayerSeesFront(pos, state, ctx);
+  const bool executedClickCommand = signExecuteClickCommandsIfPresent(
+      world, *sign, ctx.sourceEntity, pos, isFront);
   if (sign->isWaxed) {
     world.playSound(sign->type == BlockEntityType::HangingSign
                         ? "minecraft:block.hanging_sign.waxed_interact_fail"
@@ -6288,6 +7155,11 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
                     SoundSource::Blocks, pos, 1.0f, 1.0f);
     return true;
   }
+  if (executedClickCommand)
+    return true;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+      player && !player->mayBuild)
+    return false;
   // `hasEditableText`：4 行必须全是空文本或纯文本 Component。
   if (!signHasEditableText(*sign, isFront))
     return false;
@@ -6299,6 +7171,49 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // -------------------------------------------------------------------------
 // `JukeboxBlock.useItemOn` / `useWithoutItem`
 // -------------------------------------------------------------------------
+// 对应 `JukeboxBlockEntity.notifyItemChangedInJukebox` + `setTheItem`：
+// 统一维护 HAS_RECORD、状态上下文 BLOCK_CHANGE 与播/停事件。
+void jukeboxSetItem(World &world, Pos pos, const BlockState &state,
+                    JukeboxBlockEntity &jukebox, ItemStack newItem) {
+  const bool wasPlaying = jukebox.isPlaying();
+  jukebox.item = std::move(newItem);
+  const bool itemWasInserted = !jukebox.item.empty();
+  const std::string songId =
+      itemWasInserted ? JukeboxBlockEntity::songIdOf(jukebox.item)
+                      : std::string{};
+  const auto song =
+      songId.empty() ? std::nullopt : findJukeboxSongDefinition(songId);
+
+  BlockState updatedState = state;
+  if (world.getBlock(pos) == state) {
+    updatedState = state.with(PropertyKind::HasRecord,
+                              static_cast<std::uint8_t>(itemWasInserted ? 1 : 0));
+    world.setBlock(pos, updatedState, 2);
+    jukebox.cachedState = updatedState;
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(updatedState));
+  }
+
+  if (itemWasInserted && song) {
+    jukebox.playSong();
+    if (song->registryId >= 0) {
+      world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
+                       song->registryId);
+    }
+    world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
+    storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  } else {
+    jukebox.stopSong();
+    if (wasPlaying) {
+      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                      GameEventContext::of(updatedState));
+      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+      world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
+      storageSetChanged(world, pos, BlockEntityType::Jukebox);
+    }
+  }
+}
+
 bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
                       const BlockUseContext &ctx) {
   auto jukebox = jukeboxEntityAt(world, pos);
@@ -6309,24 +7224,15 @@ bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
   const ItemStack *held = heldOf(ctx);
   if (!held)
     return false;
-  // `JukeboxPlayable.tryInsertIntoJukebox`：物品必须带 `JUKEBOX_PLAYABLE` 组件。
-  const std::string songId = JukeboxBlockEntity::songIdOf(*held);
+  // `JukeboxPlayable.tryInsertIntoJukebox`：物品必须带有效 `JUKEBOX_PLAYABLE` 组件。
+  const std::string songId = jukeboxSongIdForStack(world, *held);
   if (songId.empty())
     return false;
-  // `jukebox.setTheItem(inserted)`：插入后立即播放（`jukeboxSongPlayer.play`）。
   ItemStack inserted = *held;
   inserted.count = 1;
-  jukebox->item = inserted;
-  // setTheItem -> jukeboxSongPlayer.play(level, song)（song != null 即开始播放）。
-  jukebox->playSong();
-  if (const JukeboxSongInfo *song = findJukeboxSong(songId)) {
-    world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
-                     song->registryId);
-  }
-  // `notifyItemChangedInJukebox(true)`：`setBlock(.., HAS_RECORD=true, 2)`
-  world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{1}), 2);
-  world.updateNeighborsAt(pos, BlockRef(state.block()));
-  storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  // `jukebox.setTheItem(inserted)`：先发状态上下文 `BLOCK_CHANGE` 并开播，
+  // 再按 `JukeboxPlayable.tryInsertIntoJukebox` 发玩家上下文 `BLOCK_CHANGE`。
+  jukeboxSetItem(world, pos, state, *jukebox, std::move(inserted));
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
@@ -6342,20 +7248,11 @@ bool jukeboxUseWithoutItem(World &world, Pos pos, const BlockState &state,
   if (propertyValue(state, PropertyKind::HasRecord, 0) == 0 ||
       jukebox->item.empty())
     return false;
-  // `popOutTheItem()`：从 `Vec3.atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5)` 弹出。
+  // `popOutTheItem()`：`removeTheItem()` -> `setTheItem(EMPTY)` -> 弹出掉落物 -> `onSongChanged()`。
   const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
   const ItemStack popped = jukebox->item;
-  const bool wasPlaying = jukebox->isPlaying();
-  jukebox->item = {};
-  jukebox->stopSong();
-  if (wasPlaying) {
-    world.gameEvent(GameEventId::JukeboxStopPlay, pos,
-                    GameEventContext::of(state));
-    world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
-  }
+  jukeboxSetItem(world, pos, state, *jukebox, ItemStack{});
   world.spawnItemAt(dropPos, popped);
-  world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{0}), 2);
-  // `onSongChanged()`：`updateNeighborsAt(pos, block)`
   world.updateNeighborsAt(pos, BlockRef(state.block()));
   storageSetChanged(world, pos, BlockEntityType::Jukebox);
   return true;
@@ -6410,14 +7307,13 @@ bool lecternUseItemOn(World &world, Pos pos, const BlockState &state,
   // `itemStack.is(ItemTags.LECTERN_BOOKS)`
   if (!itemHasTag(*held->item(), "minecraft:lectern_books").value_or(false))
     return false;
-  // `placeBook`：`lectern.setBook(book.consumeAndReturn(1, sourceEntity))`
+  // `placeBook`：`lectern.setBook(book.consumeAndReturn(1, sourceEntity), sourceEntity)`
   ItemStack book = *held;
   book.count = 1;
-  lectern->setBook(book);
+  lectern->setBook(world, pos, book, ctx.sourceEntity);
   lecternResetBookState(world, pos, state, ctx.sourceEntity, true);
   world.playSound("minecraft:item.book.put", SoundSource::Blocks, pos, 1.0f,
                   1.0f);
-  storageSetChanged(world, pos, BlockEntityType::Lectern);
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
   return true;
@@ -6430,6 +7326,7 @@ bool lecternUseWithoutItem(World &world, Pos pos, const BlockState &state,
     return false;
   if (propertyValue(state, PropertyKind::HasBook, 0) == 0)
     return true; // 原版返回 CONSUME（消耗交互但不做事）。
+  lectern->resolveBookInWorld(world, pos, nullptr);
   if (ctx.openContainer)
     ctx.openContainer(ctx.userData, pos, state);
   return true;
@@ -6542,7 +7439,9 @@ bool chiseledBookshelfUseItemOn(World &world, Pos pos, const BlockState &state,
   const int slot = hitSlotOf(ctx, state, 2, 3);
   if (slot < 0 || slot >= ChiseledBookShelfBlockEntity::kSlots)
     return false;
-  if (!shelf->items[static_cast<std::size_t>(slot)].empty())
+  // 对应 `ChiseledBookShelfBlock.useItemOn`：按方块状态 `SLOT_OCCUPIED_PROPERTIES` 门控。
+  if (propertyValue(state, kBookshelfSlotProps[static_cast<std::size_t>(slot)],
+                    0) != 0)
     return false;
   // `addBook`：`bookshelfBlock.setItem(slot, itemStack.consumeAndReturn(1, player))`
   ItemStack book = *held;
@@ -6569,7 +7468,9 @@ bool chiseledBookshelfUseWithoutItem(World &world, Pos pos,
   const int slot = hitSlotOf(ctx, state, 2, 3);
   if (slot < 0 || slot >= ChiseledBookShelfBlockEntity::kSlots)
     return false;
-  if (shelf->items[static_cast<std::size_t>(slot)].empty())
+  // 对应 `ChiseledBookShelfBlock.useWithoutItem`：按方块状态 `SLOT_OCCUPIED_PROPERTIES` 门控。
+  if (propertyValue(state, kBookshelfSlotProps[static_cast<std::size_t>(slot)],
+                    0) == 0)
     return true; // 原版返回 CONSUME。
   const ItemStack retrieved = shelf->items[static_cast<std::size_t>(slot)];
   const bool enchanted = retrieved.is(Items::ENCHANTED_BOOK);
@@ -6894,17 +7795,67 @@ BlockState shelfUpdateShape(World &world, Pos pos, const BlockState &state,
   return state;
 }
 
-bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
-                    const BlockUseContext &ctx) {
+bool shelfItemEmitsInteractVibration(const ItemStack &stack) {
+  if (stack.empty() || !stack.components)
+    return true;
+  const auto &extra = stack.components->extraComponents;
+  if (auto it = extra.find("minecraft:use_effects");
+      it != extra.end() && it->second.isCompound()) {
+    return nbt_util::getBool(it->second, "interact_vibrations").value_or(true);
+  }
+  return true;
+}
+
+// 对应 `Container.getMaxStackSize(ItemStack)`（`Container.java:35-41`）：
+// 默认上限 99，按 `min(99, itemStack.maxStackSize())` 截断。
+ItemStack clampShelfStack(ItemStack stack) {
+  if (stack.empty())
+    return {};
+  const int limit = std::min(99, std::max(1, stack.maxStackSize()));
+  if (stack.count > limit)
+    stack.count = limit;
+  return stack;
+}
+
+// 对应 `ShelfBlockEntity.setChanged(@Nullable Holder.Reference<GameEvent> event)`。
+void shelfSetChanged(World &world, Pos pos, std::optional<GameEventId> event) {
+  storageSetChanged(world, pos, BlockEntityType::Shelf);
+  if (event) {
+    world.gameEvent(*event, pos, GameEventContext::of(world.getBlock(pos)));
+  }
+}
+
+} // namespace
+
+bool shelfUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                        const BlockUseContext &ctx, bool isOffHand) {
   auto shelf = shelfEntityAt(world, pos);
-  if (!shelf)
+  if (!shelf || isOffHand)
     return false;
   // `ShelfBlock.getRows() == 1, getColumns() == 3`
   const int slot = hitSlotOf(ctx, state, 1, 3);
   if (slot < 0 || slot >= ShelfBlockEntity::kSlots)
     return false;
+  auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity);
+  const auto getHotbar = [&](int hotbarIdx) -> ItemStack {
+    if (ctx.getHotbarSlot)
+      return ctx.getHotbarSlot(hotbarIdx);
+    if (player && hotbarIdx >= 0 && hotbarIdx <= 8)
+      return player->getInventoryItem(hotbarIdx);
+    return {};
+  };
+  const auto setHotbar = [&](int hotbarIdx, ItemStack stack) {
+    if (ctx.setHotbarSlot) {
+      ctx.setHotbarSlot(hotbarIdx, std::move(stack));
+    } else if (player && hotbarIdx >= 0 && hotbarIdx <= 8) {
+      player->setInventoryItem(hotbarIdx, std::move(stack));
+    }
+  };
+  const bool hasHotbarAccess =
+      (ctx.getHotbarSlot && ctx.setHotbarSlot) || player != nullptr;
+
   if (propertyValue(state, PropertyKind::Powered, 0) != 0) {
-    if (!ctx.getHotbarSlot || !ctx.setHotbarSlot)
+    if (!hasHotbarAccess)
       return true;
     const std::vector<Pos> connectedBlocks = getAllShelvesConnectedTo(world, pos);
     if (connectedBlocks.empty())
@@ -6913,63 +7864,82 @@ bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
     const int connectedCount = static_cast<int>(connectedBlocks.size());
     for (int shelfPartIndex = 0; shelfPartIndex < connectedCount;
          ++shelfPartIndex) {
-      const Pos partPos = connectedBlocks[static_cast<std::size_t>(shelfPartIndex)];
+      const Pos partPos =
+          connectedBlocks[static_cast<std::size_t>(shelfPartIndex)];
       auto shelfPart = shelfEntityAt(world, partPos);
       if (!shelfPart)
         continue;
-      bool partChanged = false;
       for (int s = 0; s < ShelfBlockEntity::kSlots; ++s) {
         const int inventorySlot =
             9 - (connectedCount - shelfPartIndex) * ShelfBlockEntity::kSlots + s;
         if (inventorySlot < 0 || inventorySlot >= 9)
           continue;
-        ItemStack hotbarStack = ctx.getHotbarSlot(inventorySlot);
+        ItemStack hotbarStack = getHotbar(inventorySlot);
         ItemStack &shelfStack = shelfPart->items[static_cast<std::size_t>(s)];
-        if (!hotbarStack.empty() || !shelfStack.empty()) {
-          ItemStack removedShelfItem = std::move(shelfStack);
-          shelfStack = std::move(hotbarStack);
-          ctx.setHotbarSlot(inventorySlot, std::move(removedShelfItem));
+        ItemStack removedShelfItem = std::move(shelfStack);
+        shelfStack = clampShelfStack(hotbarStack);
+        if (!hotbarStack.empty() || !removedShelfItem.empty()) {
+          setHotbar(inventorySlot, std::move(removedShelfItem));
           anySwapped = true;
-          partChanged = true;
         }
       }
-      if (partChanged) {
-        storageSetChanged(world, partPos, BlockEntityType::Shelf);
-      }
+      // 对应 `ShelfBlock.swapHotbar`：`shelfPart.setChanged(GameEvent.ENTITY_INTERACT)`
+      shelfSetChanged(world, partPos, GameEventId::EntityInteract);
     }
     if (anySwapped) {
       world.playSound("minecraft:block.shelf.multi_swap", SoundSource::Blocks,
                       pos, 1.0f, 1.0f);
-      world.gameEvent(GameEventId::ItemInteractFinish, pos,
-                      GameEventContext::of(ctx.sourceEntity, state));
     }
     return true;
   }
-  // `swapSingleItem`：命中格与手持物品互换，被换下的物品进玩家背包（这里散落到世界）。
-  ItemStack &slotStack = shelf->items[static_cast<std::size_t>(slot)];
-  const ItemStack previous = slotStack;
+
+  // `ShelfBlock.swapSingleItem`（未通电）：整组按容器堆叠上限写入展示架，
+  // 换出的物品放回当前选中快捷栏槽位；创造模式对空展示架格保留原手持堆叠副本。
   const ItemStack *held = heldOf(ctx);
-  slotStack = held ? *held : ItemStack{};
-  if (!slotStack.empty())
-    slotStack.count = 1; // `getMaxStackSize() == 1`。
-  if (!previous.empty())
-    world.spawnItem(pos, previous);
-  storageSetChanged(world, pos, BlockEntityType::Shelf);
-  world.gameEvent(GameEventId::ItemInteractFinish, pos,
-                  GameEventContext::of(state));
-  if (held != nullptr && ctx.consumeHeldItem)
-    *ctx.consumeHeldItem = true;
-  const bool hadPrevious = !previous.empty();
-  const bool hasHeld = held != nullptr && !held->empty();
-  if (hadPrevious) {
-    world.playSound(hasHeld ? "minecraft:block.shelf.single_swap"
-                            : "minecraft:block.shelf.take_item",
-                    SoundSource::Blocks, pos, 1.0f, 1.0f);
-  } else if (hasHeld) {
-    world.playSound("minecraft:block.shelf.place_item", SoundSource::Blocks,
-                    pos, 1.0f, 1.0f);
+  const ItemStack heldStack = held ? *held : ItemStack{};
+  ItemStack &slotStack = shelf->items[static_cast<std::size_t>(slot)];
+  ItemStack removedItem = std::move(slotStack);
+  slotStack = clampShelfStack(heldStack);
+  const ItemStack newInventoryItem =
+      (ctx.creative && removedItem.empty()) ? heldStack : removedItem;
+
+  const int selectedSlot =
+      (ctx.selectedHotbarSlot >= 0 && ctx.selectedHotbarSlot <= 8)
+          ? ctx.selectedHotbarSlot
+          : (player ? std::clamp(player->selectedSlot, 0, 8) : 0);
+  if (ctx.setHotbarSlot) {
+    ctx.setHotbarSlot(selectedSlot, newInventoryItem);
+  } else if (player) {
+    player->setInventoryItem(selectedSlot, newInventoryItem);
+  } else if (!newInventoryItem.empty() && ctx.giveItem) {
+    (void)ctx.giveItem(newInventoryItem);
   }
+
+  shelfSetChanged(
+      world, pos,
+      shelfItemEmitsInteractVibration(newInventoryItem)
+          ? std::optional<GameEventId>(GameEventId::ItemInteractFinish)
+          : std::nullopt);
+
+  const bool itemRemoved = !removedItem.empty();
+  if (itemRemoved) {
+    world.playSound(heldStack.empty() ? "minecraft:block.shelf.take_item"
+                                      : "minecraft:block.shelf.single_swap",
+                    SoundSource::Blocks, pos, 1.0f, 1.0f);
+    return true;
+  }
+  if (heldStack.empty())
+    return false;
+  world.playSound("minecraft:block.shelf.place_item", SoundSource::Blocks, pos,
+                  1.0f, 1.0f);
   return true;
+}
+
+namespace {
+
+bool shelfUseItemOn(World &world, Pos pos, const BlockState &state,
+                    const BlockUseContext &ctx) {
+  return shelfUseItemOnHand(world, pos, state, ctx, inferUseContextOffHand(ctx));
 }
 
 // -------------------------------------------------------------------------
@@ -7051,6 +8021,10 @@ bool enderChestUseWithoutItem(World &world, Pos pos, const BlockState &state,
     return true;
   if (ctx.openContainer)
     ctx.openContainer(ctx.userData, pos, state);
+  // 对应 `EnderChestBlock.useWithoutItem`：`PiglinAi.angerNearbyPiglins(serverLevel, player, true)`。
+  if (auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity)) {
+    PiglinAi::angerNearbyPiglins(world, *player, true);
+  }
   return true;
 }
 
@@ -7162,6 +8136,8 @@ BlockState bellUpdateShape(World &world, Pos pos, const BlockState &state,
   return state;
 }
 
+} // namespace
+
 bool bellIsProperHit(const BlockState &state, Direction clickedFace,
                      double clickY) {
   if (clickedFace == Direction::Up || clickedFace == Direction::Down ||
@@ -7183,11 +8159,14 @@ bool bellIsProperHit(const BlockState &state, Direction clickedFace,
   return false;
 }
 
+namespace {
+
 bool bellUseWithoutItem(World &world, Pos pos, const BlockState &state,
                         const BlockUseContext &ctx) {
   if (!bellIsProperHit(state, ctx.clickedFace, ctx.hitY))
     return false;
-  return bellAttemptToRing(world, pos, state, ctx.clickedFace);
+  return bellAttemptToRing(world, pos, state, ctx.clickedFace,
+                           ctx.sourceEntity);
 }
 
 // -------------------------------------------------------------------------
@@ -7261,7 +8240,7 @@ bool campfireUseItemOn(World &world, Pos pos, const BlockState &,
   if (!defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking, *held))
     return false;
   ItemStack stack = *held;
-  if (campfire->placeFood(world, pos, stack, ctx.creative)) {
+  if (campfire->placeFood(world, pos, stack, ctx.creative, ctx.sourceEntity)) {
     if (!ctx.creative && ctx.consumeHeldItem)
       *ctx.consumeHeldItem = true;
     return true;
@@ -7273,8 +8252,38 @@ bool campfireUseItemOn(World &world, Pos pos, const BlockState &,
 // -------------------------------------------------------------------------
 // `BeehiveBlock`：取蜜/剪蜜脾交互与火邻接驱散
 // -------------------------------------------------------------------------
-bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
-                      const BlockUseContext &ctx) {
+void beehiveDropHoneycomb(World &world, Pos pos, const BlockState &state,
+                          const ItemStack &tool, Entity *sourceEntity) {
+  if (const LootTable *table =
+          world.lootTables().find("minecraft:harvest/beehive")) {
+    LootParams params;
+    params.world = &world;
+    params.origin = Vec3{static_cast<double>(pos.x) + 0.5,
+                         static_cast<double>(pos.y) + 0.5,
+                         static_cast<double>(pos.z) + 0.5};
+    params.blockState = state;
+    params.blockEntity = world.getBlockEntity(pos).get();
+    params.interactingEntity = sourceEntity;
+    params.thisEntity = sourceEntity;
+    params.tool = &tool;
+    if (const auto *player = dynamic_cast<const ServerPlayer *>(sourceEntity)) {
+      params.luck = static_cast<float>(
+          player->attributes().getValue(AttributeId::Luck));
+    }
+    for (const ItemStack &drop : table->getRandomItems(params)) {
+      if (!drop.empty())
+        world.spawnItem(pos, drop);
+    }
+  } else if (world.lootTables().empty()) {
+    // 离线单测未加载 `assets/loot26_1/` 时的原版默认等价回退（3 个蜜脾）。
+    world.spawnItem(pos, itemStack(Items::HONEYCOMB, 3));
+  }
+}
+
+} // namespace
+
+bool beehiveUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                          const BlockUseContext &ctx, bool isOffHand) {
   const int honeyLevel = propertyValue(state, PropertyKind::HoneyLevel, 0);
   if (honeyLevel < 5)
     return false;
@@ -7282,17 +8291,45 @@ bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!held || !held->item())
     return false;
 
+  auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity);
+  const int mainSlot =
+      (ctx.selectedHotbarSlot >= 0 && ctx.selectedHotbarSlot <= 8)
+          ? ctx.selectedHotbarSlot
+          : (player ? std::clamp(player->selectedSlot, 0, 8) : 0);
+  const bool canMutateHand =
+      isOffHand ? (player != nullptr)
+                : ((ctx.getHotbarSlot && ctx.setHotbarSlot) ||
+                   player != nullptr);
+  const auto readHand = [&]() -> ItemStack {
+    if (isOffHand)
+      return player ? player->getInventoryItem(40) : ItemStack{};
+    if (ctx.getHotbarSlot)
+      return ctx.getHotbarSlot(mainSlot);
+    return player ? player->getInventoryItem(mainSlot) : ItemStack{};
+  };
+  const auto writeHand = [&](ItemStack next) {
+    if (isOffHand) {
+      if (player)
+        player->setInventoryItem(40, std::move(next));
+      return;
+    }
+    if (ctx.setHotbarSlot) {
+      ctx.setHotbarSlot(mainSlot, std::move(next));
+    } else if (player) {
+      player->setInventoryItem(mainSlot, std::move(next));
+    }
+  };
+
   bool hiveEmptied = false;
   if (held->is(Items::SHEARS)) {
-    world.spawnItem(pos, itemStack(Items::HONEYCOMB, 3));
+    beehiveDropHoneycomb(world, pos, state, *held, ctx.sourceEntity);
     world.playSound("minecraft:block.beehive.shear", SoundSource::Blocks, pos,
                     1.0f, 1.0f);
-    if (!ctx.creative && ctx.getHotbarSlot && ctx.setHotbarSlot &&
-        ctx.selectedHotbarSlot >= 0 && ctx.selectedHotbarSlot <= 8) {
-      ItemStack shears = ctx.getHotbarSlot(ctx.selectedHotbarSlot);
+    if (!ctx.creative && canMutateHand) {
+      ItemStack shears = readHand();
       if (!shears.empty() && shears.is(Items::SHEARS)) {
         shears.hurtAndBreak(1, false, &world.random);
-        ctx.setHotbarSlot(ctx.selectedHotbarSlot, std::move(shears));
+        writeHand(std::move(shears));
       }
     }
     world.gameEvent(GameEventId::Shear, pos,
@@ -7300,11 +8337,27 @@ bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
     hiveEmptied = true;
   } else if (held->is(Items::GLASS_BOTTLE)) {
     const ItemStack honeyBottle = itemStack(Items::HONEY_BOTTLE, 1);
-    if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
-      world.spawnItem(pos, honeyBottle);
+    if (canMutateHand) {
+      ItemStack bottleStack = readHand();
+      if (bottleStack.empty() || !bottleStack.is(Items::GLASS_BOTTLE))
+        bottleStack = *held;
+      --bottleStack.count;
+      if (bottleStack.count <= 0) {
+        // 对应 `BeehiveBlock.useItemOn`：`itemStack.isEmpty()` 时直接把当前交互手槽位替换为蜂蜜瓶。
+        writeHand(honeyBottle);
+      } else {
+        writeHand(std::move(bottleStack));
+        if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
+          world.spawnItem(pos, honeyBottle);
+        }
+      }
+    } else {
+      if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
+        world.spawnItem(pos, honeyBottle);
+      }
+      if (ctx.consumeHeldItem)
+        *ctx.consumeHeldItem = true;
     }
-    if (ctx.consumeHeldItem)
-      *ctx.consumeHeldItem = true;
     world.playSound("minecraft:item.bottle.fill", SoundSource::Blocks, pos,
                     1.0f, 1.0f);
     world.gameEvent(GameEventId::FluidPickup, pos,
@@ -7322,7 +8375,7 @@ bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
     if (auto hive = beehiveEntityAt(world, pos)) {
       auto *attacker = dynamic_cast<LivingEntity *>(ctx.sourceEntity);
       if (!hive->isEmpty()) {
-        hive->angerNearbyBees(world, pos, attacker);
+        hive->angerNearbyBees(world, pos, nullptr);
       }
       hive->emptyAllLivingFromHive(world, pos, resetState, attacker,
                                    BeeReleaseStatus::Emergency);
@@ -7331,16 +8384,23 @@ bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
+namespace {
+
+bool beehiveUseItemOn(World &world, Pos pos, const BlockState &state,
+                      const BlockUseContext &ctx) {
+  return beehiveUseItemOnHand(world, pos, state, ctx,
+                              inferUseContextOffHand(ctx));
+}
+
 BlockState beehiveUpdateShape(World &world, Pos pos, const BlockState &state,
                               Direction, Pos neighborPos,
-                              const BlockState &neighbor) {
-  if (isHiveFireOrLavaBlock(world, neighbor)) {
+                              const BlockState &) {
+  if (isHiveFireBlock(world.getBlock(neighborPos))) {
     if (auto hive = beehiveEntityAt(world, pos)) {
       hive->emptyAllLivingFromHive(world, pos, state, nullptr,
                                    BeeReleaseStatus::Emergency);
     }
   }
-  (void)neighborPos;
   return state;
 }
 
@@ -7586,15 +8646,10 @@ bool CommandBlockEntity::markConditionMet(World &world, Pos worldPos) {
 }
 
 bool CommandBlockEntity::performCommand(World &world) {
-  // 26.1 ServerLevel.isCommandBlockEnabled() 对应 command_blocks_work。
-  if (!world.rules.commandBlocksWork) {
-    successCount = 0;
-    return false;
-  }
-  // BaseCommandBlock.performCommand 的同刻去重。
+  // BaseCommandBlock.performCommand 的同刻去重（先于命令方块开关判断）。
   if (world.gameTime() == lastExecution)
     return false;
-  // 原版彩蛋：命令文本恰为 "Searge"（忽略大小写）。
+  // 原版彩蛋：命令文本恰为 "Searge"（忽略大小写），不依赖 command_blocks_work。
   {
     constexpr std::string_view kSearge = "Searge";
     bool isSearge = command.size() == kSearge.size();
@@ -7614,9 +8669,10 @@ bool CommandBlockEntity::performCommand(World &world) {
     }
   }
   successCount = 0;
-  if (!command.empty()) {
-    if (trackOutput)
-      lastOutput.reset();
+  // 对齐 `BaseCommandBlock.performCommand`：仅常规命令分派受 `command_blocks_work` 门控，
+  // 关闭时仍清零 `successCount`、更新 `lastExecution` 并返回 true 以继续遍历后续链式方块。
+  if (world.rules.commandBlocksWork && !command.empty()) {
+    lastOutput.reset();
     if (world.commandBlockExecutor) {
       CommandBlockExecution out;
       const Vec3 center{pos.x + 0.5,
@@ -7959,7 +9015,7 @@ void structureBlockNeighborChanged(World &world, Pos pos,
   const bool shouldTrigger = world.hasNeighborSignal(pos);
   if (shouldTrigger && !be->powered) {
     be->powered = true;
-    // StructureBlock.trigger：SAVE / LOAD 在上升沿执行，CORNER / DATA 无操作。
+    // StructureBlock.trigger：SAVE / LOAD / CORNER 在上升沿分别执行保存、放置、卸载缓存。
     switch (be->mode) {
     case StructureMode::Save:
       (void)be->saveStructure(world, pos, false);
@@ -7968,6 +9024,8 @@ void structureBlockNeighborChanged(World &world, Pos pos,
       (void)be->loadStructure(world, pos, true);
       break;
     case StructureMode::Corner:
+      be->unloadStructure(world);
+      break;
     case StructureMode::Data:
       break;
     }
@@ -7998,64 +9056,77 @@ StructureBlockEntity::StructureBlockEntity(Pos pos, BlockState cachedState)
 }
 
 bool StructureBlockEntity::detectSize(World &world, Pos blockPos) {
-  // if (this.mode != StructureMode.SAVE) return false;
+  // 对齐 `StructureBlockEntity.detectSize` / `getRelatedCorners` /
+  // `calculateEnclosingBoundingBox`：水平扫描 ±80，垂直扫描整个构建高度
+  // `[world.minY(), world.maxY() - 1]`；仅找到 1 个同名 CORNER 时把 SAVE 自身作为第二角点。
   if (mode != StructureMode::Save)
     return false;
+  if (structureName.empty())
+    return false;
   const int range = kScanCornerBlocksRange;
-  const int minY = std::max(world.minY(), blockPos.y - range);
-  const int maxY = std::min(world.maxY() - 1, blockPos.y + range);
+  const int minX = blockPos.x - range;
+  const int maxX = blockPos.x + range;
+  const int minY = world.minY();
+  const int maxY = world.maxY() - 1;
+  const int minZ = blockPos.z - range;
+  const int maxZ = blockPos.z + range;
+
   bool found = false;
   int count = 0;
   Pos minCorner{};
   Pos maxCorner{};
-  for (int x = blockPos.x - range; x <= blockPos.x + range; ++x) {
-    for (int z = blockPos.z - range; z <= blockPos.z + range; ++z) {
-      for (int y = minY; y <= maxY; ++y) {
-        const Pos p{x, y, z};
-        const BlockState state = world.getBlock(p);
-        if (!state.is(Blocks::STRUCTURE_BLOCK))
-          continue;
-        const auto corner = structureBlockEntityAt(world, p);
-        if (!corner || corner->mode != StructureMode::Corner)
-          continue;
-        // Java 用 Objects.equals(this.structureName, input.structureName)：
-        // 空名字的保存方块不会匹配任何角落。
-        if (structureName.empty() ||
-            corner->structureName != structureName)
-          continue;
-        if (!found) {
-          minCorner = maxCorner = p;
-          found = true;
-        } else {
-          minCorner.x = std::min(minCorner.x, p.x);
-          minCorner.y = std::min(minCorner.y, p.y);
-          minCorner.z = std::min(minCorner.z, p.z);
-          maxCorner.x = std::max(maxCorner.x, p.x);
-          maxCorner.y = std::max(maxCorner.y, p.y);
-          maxCorner.z = std::max(maxCorner.z, p.z);
-        }
-        ++count;
-      }
+  const int minChunkX = minX >> 4;
+  const int maxChunkX = maxX >> 4;
+  const int minChunkZ = minZ >> 4;
+  const int maxChunkZ = maxZ >> 4;
+  for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
+    for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
+      world.forEachBlockEntityInChunk(
+          cx, cz, [&](const Pos &p, const std::shared_ptr<BlockEntity> &be) {
+            if (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY ||
+                p.z < minZ || p.z > maxZ) {
+              return;
+            }
+            if (!world.getBlock(p).is(Blocks::STRUCTURE_BLOCK))
+              return;
+            const auto *corner = blockEntityCast<StructureBlockEntity>(be.get());
+            if (!corner || corner->mode != StructureMode::Corner)
+              return;
+            if (corner->structureName != structureName)
+              return;
+            if (!found) {
+              minCorner = maxCorner = p;
+              found = true;
+            } else {
+              minCorner.x = std::min(minCorner.x, p.x);
+              minCorner.y = std::min(minCorner.y, p.y);
+              minCorner.z = std::min(minCorner.z, p.z);
+              maxCorner.x = std::max(maxCorner.x, p.x);
+              maxCorner.y = std::max(maxCorner.y, p.y);
+              maxCorner.z = std::max(maxCorner.z, p.z);
+            }
+            ++count;
+          });
     }
   }
-  if (!found || count < 2)
+  if (!found)
     return false;
+  if (count == 1) {
+    minCorner.x = std::min(minCorner.x, blockPos.x);
+    minCorner.y = std::min(minCorner.y, blockPos.y);
+    minCorner.z = std::min(minCorner.z, blockPos.z);
+    maxCorner.x = std::max(maxCorner.x, blockPos.x);
+    maxCorner.y = std::max(maxCorner.y, blockPos.y);
+    maxCorner.z = std::max(maxCorner.z, blockPos.z);
+  }
   const int deltaX = maxCorner.x - minCorner.x;
   const int deltaY = maxCorner.y - minCorner.y;
   const int deltaZ = maxCorner.z - minCorner.z;
   if (deltaX <= 1 || deltaY <= 1 || deltaZ <= 1)
     return false;
-  structurePos = {
-      clampStructureInt(minCorner.x - blockPos.x + 1, -kMaxOffsetPerAxis,
-                        kMaxOffsetPerAxis),
-      clampStructureInt(minCorner.y - blockPos.y + 1, -kMaxOffsetPerAxis,
-                        kMaxOffsetPerAxis),
-      clampStructureInt(minCorner.z - blockPos.z + 1, -kMaxOffsetPerAxis,
-                        kMaxOffsetPerAxis)};
-  structureSize = {
-      std::min(deltaX - 1, kMaxSizePerAxis),
-      std::min(deltaY - 1, kMaxSizePerAxis),
-      std::min(deltaZ - 1, kMaxSizePerAxis)};
+  structurePos = {minCorner.x - blockPos.x + 1, minCorner.y - blockPos.y + 1,
+                  minCorner.z - blockPos.z + 1};
+  structureSize = {deltaX - 1, deltaY - 1, deltaZ - 1};
   storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
   world.notifyBlockEntityUpdate(blockPos);
   return true;
@@ -8135,11 +9206,17 @@ struct RichStructureEntity {
 struct RichStructureTemplate {
   Pos size{};
   std::string author;
-  std::vector<RichStructureBlock> blocks;
+  // 对齐 `StructureTemplate.palettes`：保留全部调色板变体。
+  std::vector<std::vector<RichStructureBlock>> palettes;
   std::vector<RichStructureEntity> entities;
   std::size_t compatBlockCount = 0;
   BlockState compatFirstState;
   BlockState compatLastState;
+
+  const std::vector<RichStructureBlock> &primaryBlocks() const noexcept {
+    static const std::vector<RichStructureBlock> kEmpty;
+    return palettes.empty() ? kEmpty : palettes.front();
+  }
 };
 
 std::mutex gStructureIoMutex;
@@ -8196,10 +9273,11 @@ nbt::RootTag encodeStructureTemplateNbt(
   nbt::Tag root = nbt::Tag::makeCompound();
   std::vector<BlockState> paletteStates;
   std::unordered_map<BlockState::Id, int> paletteIndexById;
+  const auto &primary = rich.primaryBlocks();
   std::vector<nbt::Tag> blockEntries;
-  blockEntries.reserve(rich.blocks.size());
+  blockEntries.reserve(primary.size());
 
-  for (const RichStructureBlock &b : rich.blocks) {
+  for (const RichStructureBlock &b : primary) {
     if (isIgnoredStructureBlock(b.state, ignoreBlocks))
       continue;
     auto [it, inserted] =
@@ -8291,46 +9369,62 @@ decodeStructureTemplateNbt(const nbt::Tag &rootVal) {
                static_cast<int>(sz[1].asNumber()),
                static_cast<int>(sz[2].asNumber())};
 
-  const nbt::Tag *paletteTag = rootVal.get("palette");
-  if (!paletteTag || !paletteTag->isList()) {
-    if (const nbt::Tag *palettesTag = rootVal.get("palettes");
-        palettesTag && palettesTag->isList() && !palettesTag->asList().empty() &&
-        palettesTag->asList().front().isList()) {
-      paletteTag = &palettesTag->asList().front();
+  std::vector<std::vector<BlockState>> rawPalettes;
+  if (const nbt::Tag *palettesTag = rootVal.get("palettes");
+      palettesTag && palettesTag->isList()) {
+    rawPalettes.reserve(palettesTag->asList().size());
+    for (const nbt::Tag &pListTag : palettesTag->asList()) {
+      std::vector<BlockState> pal;
+      if (pListTag.isList()) {
+        pal.reserve(pListTag.asList().size());
+        for (const nbt::Tag &entry : pListTag.asList())
+          pal.push_back(decodeStructurePaletteState(entry));
+      }
+      rawPalettes.push_back(std::move(pal));
     }
-  }
-  std::vector<BlockState> palette;
-  if (paletteTag && paletteTag->isList()) {
-    palette.reserve(paletteTag->asList().size());
-    for (const nbt::Tag &entry : paletteTag->asList())
-      palette.push_back(decodeStructurePaletteState(entry));
+  } else {
+    std::vector<BlockState> pal;
+    if (const nbt::Tag *paletteTag = rootVal.get("palette");
+        paletteTag && paletteTag->isList()) {
+      pal.reserve(paletteTag->asList().size());
+      for (const nbt::Tag &entry : paletteTag->asList())
+        pal.push_back(decodeStructurePaletteState(entry));
+    }
+    rawPalettes.push_back(std::move(pal));
   }
 
-  if (const nbt::Tag *blocksTag = rootVal.get("blocks");
-      blocksTag && blocksTag->isList()) {
-    rich.blocks.reserve(blocksTag->asList().size());
-    for (const nbt::Tag &bTag : blocksTag->asList()) {
-      if (!bTag.isCompound())
-        continue;
-      const nbt::Tag *posTag = bTag.get("pos");
-      const nbt::Tag *stateIdxTag = bTag.get("state");
-      if (!posTag || !posTag->isList() || posTag->asList().size() < 3 ||
-          !stateIdxTag || !stateIdxTag->isInteger()) {
-        continue;
+  const nbt::Tag *blocksTag = rootVal.get("blocks");
+  rich.palettes.reserve(rawPalettes.size());
+  for (const auto &palette : rawPalettes) {
+    std::vector<RichStructureBlock> paletteBlocks;
+    if (blocksTag && blocksTag->isList()) {
+      paletteBlocks.reserve(blocksTag->asList().size());
+      for (const nbt::Tag &bTag : blocksTag->asList()) {
+        if (!bTag.isCompound())
+          continue;
+        const nbt::Tag *posTag = bTag.get("pos");
+        const nbt::Tag *stateIdxTag = bTag.get("state");
+        if (!posTag || !posTag->isList() || posTag->asList().size() < 3 ||
+            !stateIdxTag || !stateIdxTag->isInteger()) {
+          continue;
+        }
+        const auto idx = static_cast<std::size_t>(stateIdxTag->asNumber());
+        if (idx >= palette.size())
+          continue;
+        const auto &p = posTag->asList();
+        RichStructureBlock blk;
+        blk.pos = {static_cast<int>(p[0].asNumber()),
+                   static_cast<int>(p[1].asNumber()),
+                   static_cast<int>(p[2].asNumber())};
+        blk.state = palette[idx];
+        if (const nbt::Tag *beTag = bTag.get("nbt");
+            beTag && beTag->isCompound()) {
+          blk.nbt = *beTag;
+        }
+        paletteBlocks.push_back(std::move(blk));
       }
-      const auto idx = static_cast<std::size_t>(stateIdxTag->asNumber());
-      if (idx >= palette.size())
-        continue;
-      const auto &p = posTag->asList();
-      RichStructureBlock blk;
-      blk.pos = {static_cast<int>(p[0].asNumber()),
-                 static_cast<int>(p[1].asNumber()),
-                 static_cast<int>(p[2].asNumber())};
-      blk.state = palette[idx];
-      if (const nbt::Tag *beTag = bTag.get("nbt"); beTag && beTag->isCompound())
-        blk.nbt = *beTag;
-      rich.blocks.push_back(std::move(blk));
     }
+    rich.palettes.push_back(std::move(paletteBlocks));
   }
 
   if (const nbt::Tag *entitiesTag = rootVal.get("entities");
@@ -8535,10 +9629,13 @@ RichStructureTemplate convertWorldgenTemplate(
     const worldgen::StructureTemplate &wgTpl) {
   RichStructureTemplate out;
   out.size = wgTpl.size;
-  if (!wgTpl.palettes.empty()) {
-    out.blocks.reserve(wgTpl.palettes[0].blocks.size());
-    for (const auto &b : wgTpl.palettes[0].blocks)
-      out.blocks.push_back(RichStructureBlock{b.pos, b.state, b.nbt});
+  out.palettes.reserve(wgTpl.palettes.size());
+  for (const auto &wgPal : wgTpl.palettes) {
+    std::vector<RichStructureBlock> blocks;
+    blocks.reserve(wgPal.blocks.size());
+    for (const auto &b : wgPal.blocks)
+      blocks.push_back(RichStructureBlock{b.pos, b.state, b.nbt});
+    out.palettes.push_back(std::move(blocks));
   }
   out.entities.reserve(wgTpl.entities.size());
   for (const auto &e : wgTpl.entities)
@@ -8551,10 +9648,38 @@ convertCompatTemplate(const SavedStructureTemplate &compat) {
   RichStructureTemplate out;
   out.size = compat.size;
   out.author = compat.author;
-  out.blocks.reserve(compat.blocks.size());
+  std::vector<RichStructureBlock> blocks;
+  blocks.reserve(compat.blocks.size());
   for (const SavedStructureBlock &b : compat.blocks)
-    out.blocks.push_back(RichStructureBlock{b.pos, b.state, std::nullopt});
+    blocks.push_back(RichStructureBlock{b.pos, b.state, std::nullopt});
+  out.palettes.push_back(std::move(blocks));
   return out;
+}
+
+std::int64_t createStructurePlacementSeed(std::int64_t seed) noexcept {
+  if (seed != 0)
+    return seed;
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// 对应 `StructurePlaceSettings.getRandomPalette(palettes, pos)`：
+// 存在显式随机源时取该源，否则用 `RandomSource.create(Mth.getSeed(pos))`。
+const std::vector<RichStructureBlock> &
+selectRichPalette(const RichStructureTemplate &rich, Pos origin,
+                  worldgen::LegacyRandomSource *explicitRandom) {
+  static const std::vector<RichStructureBlock> kEmpty;
+  if (rich.palettes.empty())
+    return kEmpty;
+  if (rich.palettes.size() == 1)
+    return rich.palettes.front();
+  const int count = static_cast<int>(rich.palettes.size());
+  if (explicitRandom != nullptr)
+    return rich.palettes[static_cast<std::size_t>(explicitRandom->nextInt(count))];
+  worldgen::LegacyRandomSource posRandom(
+      worldgen::positionalSeedHash(origin.x, origin.y, origin.z));
+  return rich.palettes[static_cast<std::size_t>(posRandom.nextInt(count))];
 }
 
 } // namespace
@@ -8631,7 +9756,8 @@ bool saveWorldStructureTemplate(World &world,
   const std::size_t volume = static_cast<std::size_t>(rich.size.x) *
                              static_cast<std::size_t>(rich.size.y) *
                              static_cast<std::size_t>(rich.size.z);
-  rich.blocks.reserve(volume);
+  auto &richBlocks = rich.palettes.emplace_back();
+  richBlocks.reserve(volume);
   compat.blocks.reserve(volume);
 
   for (int y = 0; y < rich.size.y; ++y) {
@@ -8659,7 +9785,7 @@ bool saveWorldStructureTemplate(World &world,
           }
         }
         compat.blocks.push_back(SavedStructureBlock{Pos{x, y, z}, state});
-        rich.blocks.push_back(
+        richBlocks.push_back(
             RichStructureBlock{Pos{x, y, z}, state, std::move(beTag)});
       }
     }
@@ -8766,12 +9892,24 @@ bool loadWorldStructureTemplate(World &world,
   if (!opts.placeBlocks)
     return true;
 
+  if (rich->palettes.empty())
+    return false;
+
+  // 对齐 `StructureBlockEntity.placeStructure` + `StructurePlaceSettings.getRandomPalette`：
+  // 仅当 `integrity < 1.0F` 时构造显式随机源 `createRandom(seed)` 并同时驱动调色板抽取与
+  // `BlockRotProcessor`；否则使用 `Mth.getSeed(origin)` 选择调色板。
+  std::optional<worldgen::LegacyRandomSource> settingsRandom;
+  if (opts.integrity < 1.0F)
+    settingsRandom.emplace(createStructurePlacementSeed(opts.seed));
+  const auto &selectedBlocks = selectRichPalette(
+      *rich, opts.origin, settingsRandom ? &*settingsRandom : nullptr);
+
   struct PlacedStructureBlock {
     Pos pos;
     bool hasNbt = false;
   };
   std::vector<PlacedStructureBlock> placed;
-  placed.reserve(rich->blocks.size());
+  placed.reserve(selectedBlocks.size());
   int minX = std::numeric_limits<int>::max();
   int minY = std::numeric_limits<int>::max();
   int minZ = std::numeric_limits<int>::max();
@@ -8779,11 +9917,10 @@ bool loadWorldStructureTemplate(World &world,
   int maxY = std::numeric_limits<int>::min();
   int maxZ = std::numeric_limits<int>::min();
 
-  Random random(opts.seed);
-  for (const RichStructureBlock &saved : rich->blocks) {
+  for (const RichStructureBlock &saved : selectedBlocks) {
     if (saved.state.is(Blocks::STRUCTURE_VOID))
       continue;
-    if (opts.integrity < 1.0F && random.nextFloat() > opts.integrity)
+    if (opts.integrity < 1.0F && settingsRandom->nextFloat() > opts.integrity)
       continue;
     const Pos transformed =
         opts.centeredRotation
@@ -8971,6 +10108,27 @@ bool StructureBlockEntity::placeStructureIfSameSize(World &world,
   structureSize = probedSize;
   storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
   return false;
+}
+
+void StructureBlockEntity::unloadStructure(World &world) {
+  if (structureName.empty())
+    return;
+  std::vector<std::string> keys;
+  keys.push_back(structureName);
+  if (const auto parsed = parseStrictResourceId(structureName)) {
+    const std::string full = parsed->ns + ":" + parsed->path;
+    if (full != structureName)
+      keys.push_back(full);
+    if (parsed->ns == "minecraft" && parsed->path != structureName)
+      keys.push_back(parsed->path);
+  }
+  for (const std::string &key : keys)
+    world.savedStructureTemplates.erase(key);
+  std::lock_guard<std::mutex> lock(gStructureIoMutex);
+  if (auto wit = gRichStructures.find(&world); wit != gRichStructures.end()) {
+    for (const std::string &key : keys)
+      wit->second.erase(key);
+  }
 }
 
 std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,
@@ -9254,204 +10412,384 @@ PieceBounds computeRotatedPieceBounds(Pos anchor, Pos size, Rotation rot) {
 
 bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
                                  bool keepJigsaws) {
-  if (levels <= 0 || pool.empty() || pool == kEmptyId)
+  if (levels < 0 || pool.empty() || pool == kEmptyId)
     return false;
 
+  const BlockState liveState = world.getBlock(pos);
+  const BlockState &opState =
+      liveState.is(Blocks::JIGSAW) ? liveState : cachedState;
+  const Pos startPosition = pos.relative(frontFacing(opState));
+
   if (auto startPool = resolveWorldTemplatePool(world, pool)) {
-    struct PendingJigsaw {
-      Pos worldPos{};
-      BlockState state;
-      std::string target;
-      JigsawJointType joint = JigsawJointType::Rollable;
-      std::string poolId;
+    // 对齐 `JigsawBlockEntity.generate` -> `JigsawPlacement.generateJigsaw` ->
+    // `JigsawPlacement.addPieces`：
+    // 1. 允许 `levels == 0`（仍放置根拼图件）；
+    // 2. 从起始池随机抽取单个元素与旋转，按 `name == this.target` 锚定到
+    //    `pos.relative(front)`（不把操作者拼图方块当作外向连接器做方向/joint 匹配）；
+    // 3. `keepJigsaws == false` 仅替换生成模板件内部的拼图方块，绝不替换操作者方块自身。
+    struct GeneratedPiece {
+      Pos origin{};
+      Rotation rotation = Rotation::None;
+      RichStructureTemplate tpl;
+      PieceBounds box{};
+      std::vector<PieceBounds> insideChildrenBoxes;
+    };
+    struct PendingPiece {
+      std::size_t pieceIdx = 0;
       int depth = 0;
-    };
-    struct PlacedJigsaw {
-      Pos worldPos{};
-      std::string finalState;
+      int placementPriority = 0;
     };
 
-    const PieceBounds maxBox{pos.x - 128, pos.y - 128, pos.z - 128,
-                             pos.x + 128, pos.y + 128, pos.z + 128};
-    std::vector<PieceBounds> placedBoxes;
-    std::vector<PlacedJigsaw> placedJigsaws;
-    std::vector<PendingJigsaw> queue;
-    queue.push_back({pos, cachedState, target, joint, pool, 0});
-
-    bool placedRoot = false;
-    for (std::size_t qIdx = 0; qIdx < queue.size(); ++qIdx) {
-      const PendingJigsaw cur = queue[qIdx];
-      if (cur.depth >= levels || cur.poolId.empty() || cur.poolId == kEmptyId)
-        continue;
-
-      auto curPool = (cur.poolId == pool && qIdx == 0)
-                         ? startPool
-                         : resolveWorldTemplatePool(world, cur.poolId);
-      if (!curPool)
-        continue;
-
-      std::vector<std::string> candidateLocs;
-      auto appendPoolLocations = [&](const worldgen::StructureTemplatePool &p) {
-        std::vector<std::pair<int, std::string>> weighted;
-        for (const auto &we : p.elements) {
-          std::vector<std::string> locs;
-          collectElementLocations(we.element, locs);
-          for (const auto &l : locs)
-            weighted.emplace_back((std::max)(1, we.weight), l);
-        }
-        while (!weighted.empty()) {
-          int total = 0;
-          for (const auto &[w, _] : weighted)
-            total += w;
-          int pick = world.random.nextInt(total);
-          std::size_t chosen = 0;
-          for (std::size_t i = 0; i < weighted.size(); ++i) {
-            pick -= weighted[i].first;
-            if (pick < 0) {
-              chosen = i;
-              break;
-            }
-          }
-          candidateLocs.push_back(std::move(weighted[chosen].second));
-          weighted.erase(weighted.begin() + static_cast<std::ptrdiff_t>(chosen));
-        }
-      };
-      appendPoolLocations(*curPool);
-      if (!curPool->fallback.empty() && curPool->fallback != kEmptyId) {
-        if (auto fbPool = resolveWorldTemplatePool(world, curPool->fallback))
-          appendPoolLocations(*fbPool);
+    auto shuffledJigsawsOf = [&](const RichStructureTemplate &tpl, Pos origin) {
+      std::vector<RichStructureBlock> jigsaws;
+      for (const RichStructureBlock &blk :
+           selectRichPalette(tpl, origin, nullptr)) {
+        if (blk.state.is(Blocks::JIGSAW) && blk.nbt && blk.nbt->isCompound())
+          jigsaws.push_back(blk);
       }
-
-      Direction curFront = Direction::North, curTop = Direction::Up;
-      jigsawOrientationOf(cur.state, curFront, curTop);
-      const Pos targetWorldPos = cur.worldPos.relative(curFront);
-
-      std::array<Rotation, 4> rotations = {
-          Rotation::None, Rotation::Clockwise90, Rotation::Clockwise180,
-          Rotation::Counterclockwise90};
-      for (int i = 3; i > 0; --i) {
-        const int j = world.random.nextInt(i + 1);
-        std::swap(rotations[static_cast<std::size_t>(i)],
-                  rotations[static_cast<std::size_t>(j)]);
+      for (std::size_t i = jigsaws.size(); i > 1; --i) {
+        const std::size_t j = static_cast<std::size_t>(
+            world.random.nextInt(static_cast<int>(i)));
+        std::swap(jigsaws[i - 1], jigsaws[j]);
       }
+      std::stable_sort(
+          jigsaws.begin(), jigsaws.end(),
+          [](const RichStructureBlock &a, const RichStructureBlock &b) {
+            const int pa = static_cast<int>(
+                nbt_util::getInt(*a.nbt, "selection_priority").value_or(0));
+            const int pb = static_cast<int>(
+                nbt_util::getInt(*b.nbt, "selection_priority").value_or(0));
+            return pa > pb;
+          });
+      return jigsaws;
+    };
 
-      bool attached = false;
-      for (const std::string &loc : candidateLocs) {
-        auto rich = resolvePoolElementTemplate(world, loc);
-        if (!rich || rich->blocks.empty())
-          continue;
+    // 1. 随机选择中心旋转与起始池元素（`Rotation.getRandom` + `centerPool.getRandomTemplate`）。
+    constexpr std::array<Rotation, 4> kAllRotations = {
+        Rotation::None, Rotation::Clockwise90, Rotation::Clockwise180,
+        Rotation::Counterclockwise90};
+    const Rotation centerRotation =
+        kAllRotations[static_cast<std::size_t>(world.random.nextInt(4))];
 
-        for (Rotation rot : rotations) {
-          const StructureRotation srot = toStructRotation(rot);
-          for (const RichStructureBlock &blk : rich->blocks) {
-            if (!blk.state.is(Blocks::JIGSAW) || !blk.nbt)
-              continue;
-            const BlockState tgtState =
-                blockTransformApply(blk.state, Mirror::None, rot);
-            const std::string_view tgtName =
-                nbt_util::getString(*blk.nbt, "name").value_or(kEmptyId);
-            if (!jigsawJointMatches(cur.state, cur.joint, cur.target, tgtState,
-                                    tgtName)) {
-              continue;
-            }
-            const Pos tgtLocalPos =
-                structureTransformPos(blk.pos, StructureMirror::None, srot);
-            const Pos anchor{targetWorldPos.x - tgtLocalPos.x,
-                             targetWorldPos.y - tgtLocalPos.y,
-                             targetWorldPos.z - tgtLocalPos.z};
-            const PieceBounds pieceBox =
-                computeRotatedPieceBounds(anchor, rich->size, rot);
-            if (pieceBox.minX < maxBox.minX || pieceBox.maxX > maxBox.maxX ||
-                pieceBox.minY < maxBox.minY || pieceBox.maxY > maxBox.maxY ||
-                pieceBox.minZ < maxBox.minZ || pieceBox.maxZ > maxBox.maxZ) {
-              continue;
-            }
-            bool collides = false;
-            for (const PieceBounds &existing : placedBoxes) {
-              if (pieceBox.intersects(existing)) {
-                collides = true;
-                break;
-              }
-            }
-            if (collides)
-              continue;
+    int startTotalWeight = 0;
+    for (const auto &we : startPool->elements)
+      startTotalWeight += (std::max)(1, we.weight);
+    if (startTotalWeight <= 0)
+      return false;
+    int startPick = world.random.nextInt(startTotalWeight);
+    const worldgen::StructurePoolElement *centerElement = nullptr;
+    for (const auto &we : startPool->elements) {
+      startPick -= (std::max)(1, we.weight);
+      if (startPick < 0) {
+        centerElement = &we.element;
+        break;
+      }
+    }
+    if (!centerElement ||
+        centerElement->kind == worldgen::StructurePoolElement::Kind::Empty) {
+      return false;
+    }
+    std::vector<std::string> centerLocs;
+    collectElementLocations(*centerElement, centerLocs);
+    if (centerLocs.empty())
+      return false;
+    auto centerTpl = resolvePoolElementTemplate(world, centerLocs.front());
+    if (!centerTpl || centerTpl->palettes.empty())
+      return false;
 
-            placedBoxes.push_back(pieceBox);
-            for (const RichStructureBlock &pb : rich->blocks) {
-              if (pb.state.is(Blocks::STRUCTURE_VOID))
+    // 2. `getRandomNamedJigsaw`：仅按名称 `target` 在起始件内寻找锚点拼图方块。
+    const auto centerJigsaws = shuffledJigsawsOf(*centerTpl, startPosition);
+    const RichStructureBlock *anchorBlk = nullptr;
+    for (const RichStructureBlock &blk : centerJigsaws) {
+      const std::string_view jName =
+          nbt_util::getString(*blk.nbt, "name").value_or(kEmptyId);
+      if (jName == target) {
+        anchorBlk = &blk;
+        break;
+      }
+    }
+    if (!anchorBlk)
+      return false;
+
+    const StructureRotation centerSRot = toStructRotation(centerRotation);
+    const Pos localAnchor = structureTransformPos(
+        anchorBlk->pos, StructureMirror::None, centerSRot);
+    const Pos adjustedPos{startPosition.x - localAnchor.x,
+                          startPosition.y - localAnchor.y,
+                          startPosition.z - localAnchor.z};
+    const PieceBounds centerBox =
+        computeRotatedPieceBounds(adjustedPos, centerTpl->size, centerRotation);
+
+    std::vector<GeneratedPiece> pieces;
+    pieces.push_back(GeneratedPiece{adjustedPos, centerRotation,
+                                    std::move(*centerTpl), centerBox, {}});
+
+    // 3. `maxDepth > 0` 时按正常拼图展开规则扩展子件。
+    if (levels > 0) {
+      const int centerX = (centerBox.minX + centerBox.maxX) / 2;
+      const int centerY = adjustedPos.y + localAnchor.y;
+      const int centerZ = (centerBox.minZ + centerBox.maxZ) / 2;
+      const PieceBounds maxBox{
+          centerX - 128, (std::max)(centerY - 128, world.minY()), centerZ - 128,
+          centerX + 128, (std::min)(centerY + 128, world.maxY() - 1),
+          centerZ + 128};
+
+      std::vector<PendingPiece> worklist;
+      worklist.push_back({0, 0, 0});
+
+      auto appendPoolElements =
+          [&](const worldgen::StructureTemplatePool &p,
+              std::vector<std::optional<std::string>> &out) {
+            std::vector<std::pair<int, std::optional<std::string>>> weighted;
+            for (const auto &we : p.elements) {
+              if (we.element.kind ==
+                  worldgen::StructurePoolElement::Kind::Empty) {
+                weighted.emplace_back((std::max)(1, we.weight), std::nullopt);
                 continue;
-              const Pos pLocal =
-                  structureTransformPos(pb.pos, StructureMirror::None, srot);
-              const Pos dstPos{anchor.x + pLocal.x, anchor.y + pLocal.y,
-                               anchor.z + pLocal.z};
-              const BlockState pState =
-                  blockTransformApply(pb.state, Mirror::None, rot);
-              world.setBlock(dstPos, pState, 2);
-              if (pb.nbt && pb.nbt->isCompound())
-                placeBlockEntityFromStructureNbt(world, dstPos, pState, *pb.nbt);
-
-              if (pState.is(Blocks::JIGSAW) && pb.nbt) {
-                const std::string pFinal(
-                    nbt_util::getString(*pb.nbt, "final_state")
-                        .value_or(kDefaultFinalState));
-                placedJigsaws.push_back({dstPos, pFinal});
-                if (!(dstPos == targetWorldPos) && cur.depth + 1 < levels) {
-                  const std::string_view cPool =
-                      nbt_util::getString(*pb.nbt, "pool").value_or(kEmptyId);
-                  if (!cPool.empty() && cPool != kEmptyId) {
-                    const std::string cTarget(
-                        nbt_util::getString(*pb.nbt, "target")
-                            .value_or(kEmptyId));
-                    const JigsawJointType cFallback = defaultJointType(pState);
-                    const auto cJointName =
-                        nbt_util::getString(*pb.nbt, "joint");
-                    const JigsawJointType cJoint =
-                        cJointName
-                            ? jigsawJointTypeFromName(*cJointName, cFallback)
-                            : cFallback;
-                    queue.push_back({dstPos, pState, cTarget, cJoint,
-                                     std::string(cPool), cur.depth + 1});
-                  }
+              }
+              std::vector<std::string> locs;
+              collectElementLocations(we.element, locs);
+              for (const auto &l : locs)
+                weighted.emplace_back((std::max)(1, we.weight), l);
+            }
+            while (!weighted.empty()) {
+              int total = 0;
+              for (const auto &[w, _] : weighted)
+                total += w;
+              int pick = world.random.nextInt(total);
+              std::size_t chosen = 0;
+              for (std::size_t i = 0; i < weighted.size(); ++i) {
+                pick -= weighted[i].first;
+                if (pick < 0) {
+                  chosen = i;
+                  break;
                 }
               }
+              out.push_back(std::move(weighted[chosen].second));
+              weighted.erase(weighted.begin() +
+                             static_cast<std::ptrdiff_t>(chosen));
             }
-            for (const RichStructureEntity &pe : rich->entities) {
-              spawnEntityFromStructureEntry(world, anchor, rich->size, pe,
-                                            StructureMirror::None, srot, false);
-            }
-            if (qIdx == 0)
-              placedRoot = true;
-            attached = true;
-            break;
+          };
+
+      while (!worklist.empty()) {
+        // 按 `placementPriority` 降序、同优先级 FIFO 弹出（对应 `SequencedPriorityIterator`）。
+        std::size_t bestIdx = 0;
+        for (std::size_t i = 1; i < worklist.size(); ++i) {
+          if (worklist[i].placementPriority >
+              worklist[bestIdx].placementPriority) {
+            bestIdx = i;
           }
-          if (attached)
-            break;
         }
-        if (attached)
-          break;
+        const PendingPiece cur = worklist[bestIdx];
+        worklist.erase(worklist.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+
+        const Pos srcOrigin = pieces[cur.pieceIdx].origin;
+        const Rotation srcRot = pieces[cur.pieceIdx].rotation;
+        const StructureRotation srcSRot = toStructRotation(srcRot);
+        const PieceBounds srcBox = pieces[cur.pieceIdx].box;
+        const auto srcJigsaws =
+            shuffledJigsawsOf(pieces[cur.pieceIdx].tpl, srcOrigin);
+
+        for (const RichStructureBlock &srcBlk : srcJigsaws) {
+          const std::string srcPoolId(
+              nbt_util::getString(*srcBlk.nbt, "pool").value_or(kEmptyId));
+          if (srcPoolId.empty() || srcPoolId == kEmptyId)
+            continue;
+          auto tgtPool = resolveWorldTemplatePool(world, srcPoolId);
+          if (!tgtPool)
+            continue;
+
+          const BlockState srcState =
+              blockTransformApply(srcBlk.state, Mirror::None, srcRot);
+          const Pos srcLocal = structureTransformPos(
+              srcBlk.pos, StructureMirror::None, srcSRot);
+          const Pos srcWorldPos{srcOrigin.x + srcLocal.x,
+                                srcOrigin.y + srcLocal.y,
+                                srcOrigin.z + srcLocal.z};
+          const Pos targetWorldPos =
+              srcWorldPos.relative(frontFacing(srcState));
+          const std::string srcTarget(
+              nbt_util::getString(*srcBlk.nbt, "target").value_or(kEmptyId));
+          const JigsawJointType srcFallback = defaultJointType(srcState);
+          const auto srcJointName = nbt_util::getString(*srcBlk.nbt, "joint");
+          const JigsawJointType srcJoint =
+              srcJointName ? jigsawJointTypeFromName(*srcJointName, srcFallback)
+                           : srcFallback;
+          const int srcPlacementPriority = static_cast<int>(
+              nbt_util::getInt(*srcBlk.nbt, "placement_priority").value_or(0));
+
+          const bool attachInsideSource =
+              targetWorldPos.x >= srcBox.minX &&
+              targetWorldPos.x <= srcBox.maxX &&
+              targetWorldPos.y >= srcBox.minY &&
+              targetWorldPos.y <= srcBox.maxY &&
+              targetWorldPos.z >= srcBox.minZ &&
+              targetWorldPos.z <= srcBox.maxZ;
+
+          std::vector<std::optional<std::string>> candidates;
+          if (cur.depth != levels)
+            appendPoolElements(*tgtPool, candidates);
+          if (!tgtPool->fallback.empty() && tgtPool->fallback != kEmptyId) {
+            if (auto fbPool = resolveWorldTemplatePool(world, tgtPool->fallback))
+              appendPoolElements(*fbPool, candidates);
+          }
+
+          std::array<Rotation, 4> rotations = kAllRotations;
+          for (int i = 3; i > 0; --i) {
+            const int j = world.random.nextInt(i + 1);
+            std::swap(rotations[static_cast<std::size_t>(i)],
+                      rotations[static_cast<std::size_t>(j)]);
+          }
+
+          bool attached = false;
+          for (const auto &maybeLoc : candidates) {
+            if (!maybeLoc.has_value())
+              break; // EmptyPoolElement 终止该连接器尝试。
+            auto rich = resolvePoolElementTemplate(world, *maybeLoc);
+            if (!rich || rich->palettes.empty())
+              continue;
+
+            for (Rotation rot : rotations) {
+              const StructureRotation srot = toStructRotation(rot);
+              const auto tgtJigsaws = shuffledJigsawsOf(*rich, {0, 0, 0});
+              for (const RichStructureBlock &blk : tgtJigsaws) {
+                const BlockState tgtState =
+                    blockTransformApply(blk.state, Mirror::None, rot);
+                const std::string_view tgtName =
+                    nbt_util::getString(*blk.nbt, "name").value_or(kEmptyId);
+                if (!jigsawJointMatches(srcState, srcJoint, srcTarget, tgtState,
+                                        tgtName)) {
+                  continue;
+                }
+                const Pos tgtLocalPos = structureTransformPos(
+                    blk.pos, StructureMirror::None, srot);
+                const Pos anchor{targetWorldPos.x - tgtLocalPos.x,
+                                 targetWorldPos.y - tgtLocalPos.y,
+                                 targetWorldPos.z - tgtLocalPos.z};
+                const PieceBounds pieceBox =
+                    computeRotatedPieceBounds(anchor, rich->size, rot);
+
+                bool fits = true;
+                if (attachInsideSource) {
+                  if (pieceBox.minX < srcBox.minX ||
+                      pieceBox.maxX > srcBox.maxX ||
+                      pieceBox.minY < srcBox.minY ||
+                      pieceBox.maxY > srcBox.maxY ||
+                      pieceBox.minZ < srcBox.minZ ||
+                      pieceBox.maxZ > srcBox.maxZ) {
+                    fits = false;
+                  }
+                  for (const PieceBounds &existing :
+                       pieces[cur.pieceIdx].insideChildrenBoxes) {
+                    if (pieceBox.intersects(existing)) {
+                      fits = false;
+                      break;
+                    }
+                  }
+                } else {
+                  if (pieceBox.minX < maxBox.minX ||
+                      pieceBox.maxX > maxBox.maxX ||
+                      pieceBox.minY < maxBox.minY ||
+                      pieceBox.maxY > maxBox.maxY ||
+                      pieceBox.minZ < maxBox.minZ ||
+                      pieceBox.maxZ > maxBox.maxZ) {
+                    fits = false;
+                  }
+                  for (const GeneratedPiece &existing : pieces) {
+                    if (pieceBox.intersects(existing.box)) {
+                      fits = false;
+                      break;
+                    }
+                  }
+                }
+                if (!fits)
+                  continue;
+
+                if (attachInsideSource)
+                  pieces[cur.pieceIdx].insideChildrenBoxes.push_back(pieceBox);
+                const std::size_t newIdx = pieces.size();
+                pieces.push_back(GeneratedPiece{anchor, rot, std::move(*rich),
+                                                pieceBox, {}});
+                if (cur.depth + 1 <= levels) {
+                  worklist.push_back(
+                      {newIdx, cur.depth + 1, srcPlacementPriority});
+                }
+                attached = true;
+                break;
+              }
+              if (attached)
+                break;
+            }
+            if (attached)
+              break;
+          }
+        }
       }
     }
 
-    if (!placedRoot)
-      return false;
-    if (!keepJigsaws) {
-      world.setBlock(pos, blockStateFromString(finalState), 2);
-      for (const PlacedJigsaw &pj : placedJigsaws)
-        world.setBlock(pj.worldPos, blockStateFromString(pj.finalState), 2);
+    // 4. 放置全部生成件；`keepJigsaws == false` 仅作用于模板件内部的拼图方块。
+    for (const GeneratedPiece &piece : pieces) {
+      const StructureRotation srot = toStructRotation(piece.rotation);
+      const auto &paletteBlocks =
+          selectRichPalette(piece.tpl, piece.origin, nullptr);
+      for (const RichStructureBlock &pb : paletteBlocks) {
+        if (pb.state.is(Blocks::STRUCTURE_VOID))
+          continue;
+        const Pos pLocal = structureTransformPos(
+            pb.pos, StructureMirror::None, srot);
+        const Pos dstPos{piece.origin.x + pLocal.x, piece.origin.y + pLocal.y,
+                         piece.origin.z + pLocal.z};
+        const BlockState pState =
+            blockTransformApply(pb.state, Mirror::None, piece.rotation);
+        if (!keepJigsaws && pState.is(Blocks::JIGSAW)) {
+          const std::string pFinal =
+              (pb.nbt && pb.nbt->isCompound())
+                  ? std::string(nbt_util::getString(*pb.nbt, "final_state")
+                                    .value_or(kDefaultFinalState))
+                  : std::string(kDefaultFinalState);
+          world.setBlock(dstPos, blockStateFromString(pFinal), 2);
+          continue;
+        }
+        world.setBlock(dstPos, pState, 2);
+        if (pb.nbt && pb.nbt->isCompound())
+          placeBlockEntityFromStructureNbt(world, dstPos, pState, *pb.nbt);
+      }
+      for (const RichStructureEntity &pe : piece.tpl.entities) {
+        spawnEntityFromStructureEntry(world, piece.origin, piece.tpl.size, pe,
+                                      StructureMirror::None, srot, false);
+      }
     }
     return true;
   }
 
-  // 回退路径：pool 未命中模板池 JSON / WorldgenRegistries 时，与直接模板名放置兼容。
-  const Direction front = frontFacing(cachedState);
+  // 回退路径：pool 未命中模板池 JSON / WorldgenRegistries 时，与直接模板名放置兼容；
+  // 同样允许 `levels == 0`，且 `keepJigsaws == false` 仅替换模板内部拼图方块而不替换操作者方块。
   StructureLoadOptions opts;
   opts.name = pool;
-  opts.origin = pos.relative(front);
+  opts.origin = startPosition;
   opts.setBlockFlags = 2;
+  Pos placedSize{};
+  opts.outSize = &placedSize;
   if (!loadWorldStructureTemplate(world, opts))
     return false;
-  if (!keepJigsaws)
-    world.setBlock(pos, blockStateFromString(finalState), 2);
+  if (!keepJigsaws) {
+    for (int y = 0; y < placedSize.y; ++y) {
+      for (int z = 0; z < placedSize.z; ++z) {
+        for (int x = 0; x < placedSize.x; ++x) {
+          const Pos dstPos{startPosition.x + x, startPosition.y + y,
+                           startPosition.z + z};
+          if (dstPos == pos)
+            continue;
+          if (!world.getBlock(dstPos).is(Blocks::JIGSAW))
+            continue;
+          std::string pFinal(kDefaultFinalState);
+          if (auto jb = jigsawEntityAt(world, dstPos))
+            pFinal = jb->finalState;
+          world.setBlock(dstPos, blockStateFromString(pFinal), 2);
+        }
+      }
+    }
+  }
   return true;
 }
 

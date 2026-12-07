@@ -13,6 +13,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_game_rules.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -487,6 +488,100 @@ void testSessionHandler(const ProtocolData &data) {
           "handler mode matches block type");
 }
 
+void testCommandBlockP1Fixes() {
+  // S3D-P1-39: command_blocks_work=false 时不中断链式遍历，清理下游成功计数并记录 lastExecution；
+  // 同刻去重仍返回 false 并中止链；"Searge" 仍按原版返回 1。
+  {
+    World world;
+    command::Dispatcher dispatcher = makeDispatcher();
+    gDispatcher = &dispatcher;
+    gExecutorCalls = 0;
+    world.commandBlockExecutor = &testExecutor;
+    world.loadChunk(0, 0);
+
+    const Pos p0{0, 70, 0};
+    const Pos p1{1, 70, 0};
+    const Pos p2{2, 70, 0};
+    const Pos p3{3, 70, 0};
+    world.setBlock(
+        p0, Blocks::COMMAND_BLOCK.defaultState().with("facing", "east"), 3);
+    world.setBlock(
+        p1, Blocks::CHAIN_COMMAND_BLOCK.defaultState().with("facing", "east"),
+        3);
+    world.setBlock(p2,
+                   Blocks::CHAIN_COMMAND_BLOCK.defaultState()
+                       .with("facing", "east")
+                       .with("conditional", "true"),
+                   3);
+    world.setBlock(
+        p3, Blocks::CHAIN_COMMAND_BLOCK.defaultState().with("facing", "east"),
+        3);
+
+    auto b0 = commandBlockEntityAt(world, p0);
+    auto b1 = commandBlockEntityAt(world, p1);
+    auto b2 = commandBlockEntityAt(world, p2);
+    auto b3 = commandBlockEntityAt(world, p3);
+    require(b0 && b1 && b2 && b3, "p1-39 chain entities ensured");
+    b0->command = "testcmd";
+    b0->conditionMet = true;
+    b0->successCount = 3;
+    b1->command = "testcmd";
+    b1->automatic = true;
+    b1->successCount = 5;
+    b2->command = "testcmd";
+    b2->automatic = true;
+    b2->successCount = 9;
+    b3->command = "Searge";
+    b3->automatic = true;
+    b3->successCount = 0;
+
+    WorldGameRules rules;
+    rules.commandBlocksWork = false;
+    world.applyGameRules(rules);
+    world.setGameTime(50);
+
+    const int beforeCalls = gExecutorCalls;
+    Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+    require(gExecutorCalls == beforeCalls,
+            "disabled command_blocks_work suppresses normal command dispatch");
+    require(b0->successCount == 0 && b0->lastExecution == 50,
+            "impulse clears successCount and records lastExecution when disabled");
+    require(b1->successCount == 0 && b1->lastExecution == 50,
+            "unconditional chain continues traversal and clears successCount");
+    require(!b2->conditionMet && b2->successCount == 0,
+            "conditional chain observes cleared predecessor and clears successCount");
+    require(b3->successCount == 1 && b3->lastOutput &&
+                b3->lastOutput->asStringView() == "#itzlipofutzli",
+            "Searge literal still succeeds along chain even when disabled");
+
+    // 同刻去重仍返回 false 并中止链式遍历（b1 已在 tick 50 执行过，不再到达 b3）。
+    b0->lastExecution = 49;
+    b3->successCount = 7;
+    b3->command = "testcmd";
+    Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+    require(b3->successCount == 7,
+            "same-tick deduplication returns false and stops chain traversal");
+  }
+
+  // S3D-P1-40: CommandBlock.getAnalogOutputSignal 返回未截断的原始 successCount。
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos pos{4, 70, 4};
+    world.setBlock(pos, Blocks::COMMAND_BLOCK.defaultState(), 3);
+    auto be = commandBlockEntityAt(world, pos);
+    require(be != nullptr, "p1-40 command block created");
+    be->successCount = 42;
+    require(Blocks::COMMAND_BLOCK.getAnalogOutputSignal(
+                world, pos, world.getBlock(pos), Direction::Up) == 42,
+            "command block analog output is unclamped (42, not 15)");
+    be->successCount = 250;
+    require(Blocks::COMMAND_BLOCK.getAnalogOutputSignal(
+                world, pos, world.getBlock(pos), Direction::North) == 250,
+            "command block analog output preserves large successCount (250)");
+  }
+}
+
 void testSkeletonRemoval() {
   require(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::CommandBlock),
           "command block no longer skeleton");
@@ -512,6 +607,7 @@ int main(int argc, char **argv) {
   testImpulseRisingEdge();
   testChainPropagation();
   testRepeatingAutomatic();
+  testCommandBlockP1Fixes();
   testPacketWire();
   testSkeletonRemoval();
   if (argc >= 2) {

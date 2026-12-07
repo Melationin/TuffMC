@@ -966,6 +966,181 @@ void testRiderTreeUuidPreflight() {
   }
 }
 
+void testSpawnerP1Fixes() {
+  // S3D-P1-13: 运行期 32 位整数字段 + Delay 读 short / 其余 6 字段读 int / 写盘全 TAG_Short。
+  {
+    World world;
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    tag.put("id", nbt::Tag::makeString("minecraft:mob_spawner"));
+    tag.put("x", nbt::Tag::makeInt(8));
+    tag.put("y", nbt::Tag::makeInt(64));
+    tag.put("z", nbt::Tag::makeInt(8));
+    tag.put("Delay", nbt::Tag::makeInt(40000));
+    tag.put("MinSpawnDelay", nbt::Tag::makeInt(40000));
+    tag.put("MaxSpawnDelay", nbt::Tag::makeInt(40001));
+    tag.put("SpawnCount", nbt::Tag::makeInt(40000));
+    tag.put("MaxNearbyEntities", nbt::Tag::makeInt(40000));
+    tag.put("RequiredPlayerRange", nbt::Tag::makeInt(40000));
+    tag.put("SpawnRange", nbt::Tag::makeInt(40000));
+
+    auto loaded = blockEntityCast<SpawnerBlockEntity>(
+        loadBlockEntityFromNbt(tag, Blocks::SPAWNER.defaultState()));
+    assert(loaded != nullptr);
+    assert(loaded->spawnDelay == static_cast<std::int16_t>(40000));
+    assert(loaded->minSpawnDelay == 40000);
+    assert(loaded->maxSpawnDelay == 40001);
+    assert(loaded->spawnCount == 40000);
+    assert(loaded->maxNearbyEntities == 40000);
+    assert(loaded->requiredPlayerRange == 40000);
+    assert(loaded->spawnRange == 40000);
+
+    // 触发 spawnerDelay：必须保持正 32 位值 40000，不得溢出为负数。
+    const Pos pos{8, 64, 8};
+    world.rawSetBlock(pos, Blocks::SPAWNER.defaultState());
+    loaded->spawnDelay = -1;
+    world.setBlockEntity(loaded);
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "P13");
+    assert(player != nullptr);
+    blockEntityTypeDesc(BlockEntityType::MobSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *loaded);
+    assert(loaded->spawnDelay == 39999); // -1 -> delay() sets 40000, then >0 decrements to 39999.
+
+    const nbt::Tag saved = saveBlockEntityWithId(*loaded);
+    for (std::string_view key :
+         {"Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount",
+          "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange"}) {
+      const nbt::Tag *f = field(saved, key);
+      assert(f != nullptr && f->type() == 2); // TAG_Short
+    }
+  }
+
+  // S3D-P1-14: 缺失 SpawnData 物化默认项；未知实体 ID 与损坏 NBT 均立即走 spawnerDelay 且不替补实体。
+  {
+    const auto &desc = blockEntityTypeDesc(BlockEntityType::MobSpawner);
+    // 1) 空 SpawnData 物化并立刻重排延迟。
+    {
+      World world;
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      spawner->spawnDelay = 0;
+      spawner->minSpawnDelay = 220;
+      spawner->maxSpawnDelay = 220;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "P14a");
+      assert(player != nullptr);
+      desc.tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(spawner->spawnData.has_value());
+      assert(spawner->spawnDelay == 220);
+    }
+    // 2) 未知实体 ID 立即走 spawnerDelay。
+    {
+      World world;
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      spawner->setEntityId("test:unknown_mob");
+      spawner->spawnDelay = 0;
+      spawner->minSpawnDelay = 150;
+      spawner->maxSpawnDelay = 150;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "P14b");
+      assert(player != nullptr);
+      desc.tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(spawner->spawnDelay == 150);
+    }
+    // 3) 损坏实体 NBT 不得替补默认实体，且立即走 spawnerDelay。
+    {
+      World world;
+      for (int x = 0; x < 16; ++x)
+        for (int z = 0; z < 16; ++z) {
+          world.loadChunk(x >> 4, z >> 4);
+          for (int y = 60; y <= 68; ++y)
+            world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+        }
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      nbt::Tag ent = nbt::Tag::makeCompound();
+      ent.put("id", nbt::Tag::makeString("minecraft:zombie"));
+      ent.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(8.5),
+                                            nbt::Tag::makeDouble(65.0),
+                                            nbt::Tag::makeDouble(8.5)}));
+      // 非法长度的 Rotation 列表导致 decodeEntityNbt 失败。
+      ent.put("Rotation", nbt::Tag::makeList(5, {nbt::Tag::makeFloat(0.0f)}));
+      nbt::Tag sd = nbt::Tag::makeCompound();
+      sd.put("entity", std::move(ent));
+      spawner->spawnData = std::move(sd);
+      spawner->spawnDelay = 0;
+      spawner->minSpawnDelay = 175;
+      spawner->maxSpawnDelay = 175;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "P14c");
+      assert(player != nullptr);
+      desc.tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(countMobs(world, "minecraft:zombie") == 0);
+      assert(spawner->spawnDelay == 175);
+    }
+  }
+
+  // S3D-P1-15: Monster Spawner 解析并应用 SpawnData.equipment（含按槽位 map 与统一 float）。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:spawner_equip",
+        R"({"type":"minecraft:equipment","pools":[
+          {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_helmet"}]},
+          {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_sword"}]}
+        ]})",
+        err));
+
+    World world;
+    world.setLootTables(registry);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    const Pos pos{8, 64, 8};
+    auto spawner = placeSpawner(world, pos);
+    nbt::Tag ent = nbt::Tag::makeCompound();
+    ent.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    ent.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(8.5),
+                                          nbt::Tag::makeDouble(65.0),
+                                          nbt::Tag::makeDouble(8.5)}));
+    nbt::Tag chances = nbt::Tag::makeCompound();
+    chances.put("head", nbt::Tag::makeFloat(0.75f));
+    chances.put("mainhand", nbt::Tag::makeFloat(0.25f));
+    nbt::Tag eq = nbt::Tag::makeCompound();
+    eq.put("loot_table", nbt::Tag::makeString("test:spawner_equip"));
+    eq.put("slot_drop_chances", std::move(chances));
+    nbt::Tag sd = nbt::Tag::makeCompound();
+    sd.put("entity", std::move(ent));
+    sd.put("equipment", std::move(eq));
+    spawner->spawnData = std::move(sd);
+    spawner->spawnDelay = 0;
+    spawner->spawnCount = 1;
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "P15");
+    assert(player != nullptr);
+    blockEntityTypeDesc(BlockEntityType::MobSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *spawner);
+    bool checked = false;
+    for (const auto &e : world.entities) {
+      if (auto *mob = dynamic_cast<Mob *>(e.get());
+          mob && mob->typeName() == "minecraft:zombie") {
+        assert(mob->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET));
+        assert(mob->getItemBySlot(EquipmentSlot::MainHand).is(Items::IRON_SWORD));
+        assert(std::fabs(mob->dropChance(EquipmentSlot::Head) - 0.75f) < 1e-5f);
+        assert(std::fabs(mob->dropChance(EquipmentSlot::MainHand) - 0.25f) < 1e-5f);
+        checked = true;
+      }
+    }
+    assert(checked);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -983,6 +1158,7 @@ int main() {
   testTrialSpawnerP0Fixes();
   testBeehiveExplosionAndLecternOrder();
   testRiderTreeUuidPreflight();
+  testSpawnerP1Fixes();
   std::cout << "block_entities_spawner_tests passed\n";
   return 0;
 }

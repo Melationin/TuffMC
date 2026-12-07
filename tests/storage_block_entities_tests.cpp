@@ -4,6 +4,7 @@
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
@@ -12,6 +13,8 @@
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -1270,7 +1273,7 @@ void testShelfBehaviour() {
     assert(again->items[2].id() == "minecraft:flower_pot");
   }
 
-  // --- 交互：单格交换（未通电） ---
+  // --- 交互：单格整组交换（未通电，S3D-P1-10） ---
   {
     World world;
     world.loadChunk(0, 0);
@@ -1280,36 +1283,41 @@ void testShelfBehaviour() {
     auto shelf = world.getBlockEntity<ShelfBlockEntity>(pos);
     assert(shelf != nullptr);
 
-    ItemStack held = itemStack("minecraft:stick", 8);
+    std::array<ItemStack, 9> hotbar{};
+    hotbar[0] = itemStack("minecraft:stick", 8);
     BlockUseContext ctx;
+    ctx.creative = false;
     ctx.clickedFace = Direction::South;
     ctx.hitX = 0.1; // column 0, row 0 → slot 0
     ctx.hitY = 0.5;
-    ctx.heldItem = &held;
+    ctx.selectedHotbarSlot = 0;
+    ctx.heldItem = &hotbar[0];
+    ctx.getHotbarSlot = [&](int s) { return hotbar[static_cast<std::size_t>(s)]; };
+    ctx.setHotbarSlot = [&](int s, ItemStack st) {
+      hotbar[static_cast<std::size_t>(s)] = std::move(st);
+    };
     assert(world.getBlock(pos).block().useItemOn(world, pos,
                                                  world.getBlock(pos), ctx));
     assert(shelf->items[0].id() == "minecraft:stick");
-    // `getMaxStackSize() == 1`：只放 1 个。
-    assert(shelf->items[0].count == 1);
+    assert(shelf->items[0].count == 8);
+    assert(hotbar[0].empty());
 
-    // 再交换：原来的木棍被丢出，换上新的物品。
-    ItemStack held2 = itemStack("minecraft:apple", 1);
-    BlockUseContext ctx2;
-    ctx2.clickedFace = Direction::South;
-    ctx2.hitX = 0.1;
-    ctx2.hitY = 0.5;
-    ctx2.heldItem = &held2;
+    // 再交换：整组木棍回到选中快捷栏槽位（不掉到世界），苹果进入展示架。
+    hotbar[0] = itemStack("minecraft:apple", 3);
+    ctx.heldItem = &hotbar[0];
     const std::size_t before = world.log.size();
     assert(world.getBlock(pos).block().useItemOn(world, pos,
-                                                 world.getBlock(pos), ctx2));
-    assert(shelf->items[0].id() == "minecraft:apple");
+                                                 world.getBlock(pos), ctx));
+    assert(shelf->items[0].id() == "minecraft:apple" &&
+           shelf->items[0].count == 3);
+    assert(hotbar[0].id() == "minecraft:stick" && hotbar[0].count == 8);
     bool droppedStick = false;
     for (std::size_t i = before; i < world.log.size(); ++i) {
       if (world.log[i].kind == "entity_spawn" &&
           world.log[i].detail == "minecraft:item:minecraft:stick")
         droppedStick = true;
     }
-    assert(droppedStick);
+    assert(!droppedStick);
   }
 
   // --- 通电但未提供快捷栏回调时：返回 true 且不修改书架内容 ---
@@ -1732,29 +1740,38 @@ void testStorageUseItemOnConsumptionFlags() {
     assert(!consumed);
   }
 
-  // Shelf: 持物交换消耗；空手取物不消耗；通电 TODO 路径不消耗。
+  // Shelf: 直接经选中快捷栏槽位整组互换，不走 consumeHeldItem 通用扣 1。
   {
     const Pos pos{11, 65, 1};
     world.setBlock(pos, Blocks::OAK_SHELF.defaultState().with("facing", "south"),
                    3);
-    ItemStack stick = itemStack(Items::STICK, 4);
+    ItemStack selected = itemStack(Items::STICK, 4);
     bool consumed = false;
     BlockUseContext ctx;
+    ctx.creative = false;
     ctx.clickedFace = Direction::South;
     ctx.hitX = 0.1;
     ctx.hitY = 0.5;
-    ctx.heldItem = &stick;
+    ctx.selectedHotbarSlot = 0;
+    ctx.heldItem = &selected;
     ctx.consumeHeldItem = &consumed;
+    ctx.getHotbarSlot = [&](int s) { return s == 0 ? selected : ItemStack{}; };
+    ctx.setHotbarSlot = [&](int s, ItemStack st) {
+      if (s == 0)
+        selected = std::move(st);
+    };
     assert(world.getBlock(pos).block().useItemOn(world, pos,
                                                   world.getBlock(pos), ctx));
-    assert(consumed);
+    assert(!consumed);
+    assert(selected.empty());
 
-    // 空手点击取下：consumeHeldItem 保持 false。
+    // 空手点击取下：整组回到选中快捷栏槽位，consumeHeldItem 保持 false。
     ctx.heldItem = nullptr;
     consumed = false;
     assert(world.getBlock(pos).block().useItemOn(world, pos,
                                                   world.getBlock(pos), ctx));
     assert(!consumed);
+    assert(selected.is(Items::STICK) && selected.count == 4);
 
     // 通电状态且未提供快捷栏回调：返回 true 且不消耗手持物品。
     world.setBlock(pos,
@@ -1762,7 +1779,9 @@ void testStorageUseItemOnConsumptionFlags() {
                        .with("facing", "south")
                        .with(PropertyKind::Powered, std::uint8_t{1}),
                    3);
-    ctx.heldItem = &stick;
+    ctx.getHotbarSlot = {};
+    ctx.setHotbarSlot = {};
+    ctx.heldItem = &selected;
     consumed = false;
     assert(world.getBlock(pos).block().useItemOn(world, pos,
                                                   world.getBlock(pos), ctx));
@@ -2018,9 +2037,10 @@ void testBlockEventDispatchAndAllBlockEntities() {
            1);
     assert(rsBell->shaking && rsBell->clickDirection == Direction::East);
 
-    // Projectile hit rings bell via hit.direction.
+    // Projectile hit rings bell via hit.direction on a valid face/height.
     const Pos projBellPos{12, 64, 12};
-    world.setBlock(projBellPos, Blocks::BELL.defaultState(), 3);
+    world.setBlock(projBellPos,
+                   Blocks::BELL.defaultState().with("facing", "west"), 3);
     auto projBell = bellEntityAt(world, projBellPos);
     assert(projBell != nullptr);
     Arrow arrow;
@@ -2530,9 +2550,8 @@ void testBeeAndBeehiveLifecycle() {
     world.tick();
     assert(hive->occupantCount() == 1);
 
-    // 周围有火时在 beehiveTickServer 中以 Emergency 释放。
-    world.rawSetBlock(Pos{11, 64, 10}, Blocks::FIRE.defaultState());
-    world.tick();
+    // 邻接普通火经 beehiveUpdateShape 立即以 Emergency 释放（S3D-P1-28）。
+    world.setBlock(Pos{11, 64, 10}, Blocks::FIRE.defaultState(), 3);
     assert(hive->occupantCount() == 0);
   }
 
@@ -2779,9 +2798,14 @@ void testShelfSideChainAndHotbarSwap() {
            be1->items[2].count == 9);
     assert(std::find(sounds.begin(), sounds.end(),
                      "minecraft:block.shelf.multi_swap") != sounds.end());
-    assert(!gameEvents.empty() &&
-           gameEvents.back().first == GameEventId::ItemInteractFinish &&
-           gameEvents.back().second == s2);
+    // S3D-P1-11：每个参与的通电展示架在各自位置发出 EntityInteract（而非单个 ItemInteractFinish）。
+    assert(gameEvents.size() == 3);
+    assert(gameEvents[0].first == GameEventId::EntityInteract &&
+           gameEvents[0].second == s3);
+    assert(gameEvents[1].first == GameEventId::EntityInteract &&
+           gameEvents[1].second == s2);
+    assert(gameEvents[2].first == GameEventId::EntityInteract &&
+           gameEvents[2].second == s1);
   }
 
   // 3) 1 连通电展示架仅交换 6..8；2 连通电展示架仅交换 3..8。
@@ -2810,8 +2834,9 @@ void testShelfSideChainAndHotbarSwap() {
     assert(hotbar[8].id() == "minecraft:gold_ingot");
     assert(std::find(sounds.begin(), sounds.end(),
                      "minecraft:block.shelf.multi_swap") != sounds.end());
-    assert(!gameEvents.empty() &&
-           gameEvents.back().first == GameEventId::ItemInteractFinish);
+    assert(gameEvents.size() == 1 &&
+           gameEvents[0].first == GameEventId::EntityInteract &&
+           gameEvents[0].second == singlePos);
   }
   {
     const Pos pairA{12, 64, 20};
@@ -2846,8 +2871,11 @@ void testShelfSideChainAndHotbarSwap() {
     assert(hotbar[8].id() == "minecraft:carrot");
     assert(std::find(sounds.begin(), sounds.end(),
                      "minecraft:block.shelf.multi_swap") != sounds.end());
-    assert(!gameEvents.empty() &&
-           gameEvents.back().first == GameEventId::ItemInteractFinish);
+    assert(gameEvents.size() == 2 &&
+           gameEvents[0].first == GameEventId::EntityInteract &&
+           gameEvents[0].second == pairB &&
+           gameEvents[1].first == GameEventId::EntityInteract &&
+           gameEvents[1].second == pairA);
   }
 
   // 4) 红石断电：中间展示架断电后自身复位 unconnected 并断开左右邻居。
@@ -3029,6 +3057,565 @@ void testStorageBlockEntityClientSync() {
   }
 }
 
+// ===========================================================================
+// 18. Track 3-D Batch 2B P1 回归断言（Sign/Campfire/Bell/Lectern/Jukebox/
+//     Shelf/ChiseledBookshelf/Beehive/EnderChest）
+// ===========================================================================
+void testTrack3DParityFixes() {
+  // --- S3D-P1-1 / S3D-P1-2 / S3D-P1-3：告示牌点击命令、位置正反面判定与样式保留编辑 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.scoreboard().addObjective("sign_hits", "dummy", "SignHits");
+
+    const Pos wallPos{5, 65, 5};
+    const BlockState wallSouth =
+        Blocks::OAK_WALL_SIGN.defaultState().with("facing", "south");
+    world.setBlock(wallPos, wallSouth, 3);
+    auto sign = signEntityAt(world, wallPos);
+    assert(sign != nullptr);
+
+    // S3D-P1-2：面向南的墙牌位于北侧贴墙（hitbox 中心 z = 5 + 1/16 = 5.0625）。
+    // 玩家站在南侧 (5.5, 65, 6.0) 即使相机斜看 (yaw=90)，位置相对中心仍面向正面。
+    assert(signIsFacingFront(wallPos, wallSouth, Vec3{5.5, 65.0, 6.0}));
+    assert(!signIsFacingFront(wallPos, wallSouth, Vec3{5.5, 65.0, 4.5}));
+    // 站在同一格内、但位于墙牌贴面南侧 (5.5, 65, 5.2) 仍为正面（依赖 hitbox 偏移 1/16）。
+    assert(signIsFacingFront(wallPos, wallSouth, Vec3{5.5, 65.0, 5.2}));
+
+    // 挂牌（CeilingHangingSign & WallHangingSign）
+    const Pos hangPos{7, 66, 5};
+    const BlockState wallHangSouth =
+        Blocks::OAK_WALL_HANGING_SIGN.defaultState().with("facing", "south");
+    assert(signIsFacingFront(hangPos, wallHangSouth, Vec3{7.5, 66.0, 7.0}));
+    assert(!signIsFacingFront(hangPos, wallHangSouth, Vec3{7.5, 66.0, 4.0}));
+
+    // S3D-P1-3：编辑带样式与 click_event 的告示牌行，保留样式并分离 raw / filtered。
+    nbt::Tag styledLine = nbt::Tag::makeCompound();
+    styledLine.put("text", nbt::Tag::makeString("Click me"));
+    styledLine.put("color", nbt::Tag::makeString("gold"));
+    styledLine.put("bold", nbt::Tag::makeByte(1));
+    nbt::Tag clickEvt = nbt::Tag::makeCompound();
+    clickEvt.put("action", nbt::Tag::makeString("run_command"));
+    clickEvt.put("command",
+                 nbt::Tag::makeString("/scoreboard players add @s sign_hits 1"));
+    styledLine.put("click_event", std::move(clickEvt));
+    sign->frontText.messages[0] = styledLine;
+    sign->frontText.filteredMessages[0] = styledLine;
+    sign->frontText.updateMessages({"EditedRaw", "", "", ""},
+                                   {"EditedFilt", "", "", ""}, false);
+    assert(sign->frontText.messages[0].isCompound());
+    assert(sign->frontText.messages[0].get("text")->asStringView() ==
+           "EditedRaw");
+    assert(sign->frontText.messages[0].get("color")->asStringView() == "gold");
+    assert(sign->frontText.messages[0].get("bold")->asNumber() == 1);
+    assert(sign->frontText.messages[0].get("click_event") != nullptr);
+    assert(sign->frontText.filteredMessages[0].get("text")->asStringView() ==
+           "EditedFilt");
+    assert(sign->frontText.filteredDiffers());
+    assert(signHasClickCommands(*sign, true));
+
+    // S3D-P1-1：useItemOn 涂敷成功执行点击命令，useWithoutItem（未蜡封/已蜡封）均执行点击命令。
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{5.5, 65.0, 6.5}, "SignClicker");
+    player->yaw = 90.0f; // 斜看，验证使用位置判定仍命中正面！
+    player->creative = false;
+    world.addEntity(player);
+
+    ItemStack dye = itemStack(Items::RED_DYE, 1);
+    BlockUseContext ctx;
+    ctx.sourceEntity = player.get();
+    ctx.playerYaw = player->yaw;
+    ctx.heldItem = &dye;
+    assert(Blocks::OAK_WALL_SIGN.useItemOn(world, wallPos, wallSouth, ctx));
+    assert(sign->frontText.color == "red");
+    const Score *s1 =
+        world.scoreboard().getPlayerScoreInfo("SignClicker", "sign_hits");
+    assert(s1 != nullptr && s1->value == 1);
+
+    // 涂蜡并再次点击（useWithoutItem）：即使已蜡封也执行点击命令并播放失败音。
+    sign->setWaxed(true);
+    ctx.heldItem = nullptr;
+    assert(
+        Blocks::OAK_WALL_SIGN.useWithoutItem(world, wallPos, wallSouth, ctx));
+    const Score *s2 =
+        world.scoreboard().getPlayerScoreInfo("SignClicker", "sign_hits");
+    assert(s2 != nullptr && s2->value == 2);
+  }
+
+  // --- S3D-P1-5：营火 placeFood 保留游戏事件来源实体 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos campPos{2, 64, 2};
+    world.setBlock(campPos, Blocks::CAMPFIRE.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 3.5}, "Chef");
+    player->creative = false;
+    world.addEntity(player);
+
+    const Entity *capturedSource = nullptr;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                              const GameEventContext &gctx) {
+      if (id == GameEventId::BlockChange)
+        capturedSource = gctx.sourceEntity;
+    };
+    ItemStack beef = itemStack(Items::BEEF, 1);
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &beef;
+    ctx.sourceEntity = player.get();
+    assert(Blocks::CAMPFIRE.useItemOn(world, campPos, world.getBlock(campPos),
+                                      ctx));
+    assert(capturedSource == player.get());
+    world.observers().gameEventObserver = nullptr;
+  }
+
+  // --- S3D-P1-6：钟的弹射物命中校验 isProperHit 且转发玩家来源 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos bellPos{4, 64, 2};
+    const BlockState floorNorth = Blocks::BELL.defaultState()
+                                      .with("attachment", "floor")
+                                      .with("facing", "north");
+    world.setBlock(bellPos, floorNorth, 3);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{4.5, 64.0, 5.5}, "BellArcher");
+    world.addEntity(player);
+
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setOwner(player.get());
+    world.addEntity(arrow);
+
+    const Entity *ringSource = nullptr;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                              const GameEventContext &gctx) {
+      if (id == GameEventId::BlockChange)
+        ringSource = gctx.sourceEntity;
+    };
+
+    // 顶面射击 -> 非法命中，不应敲响。
+    BlockHitResult topHit{true, bellPos, Direction::Up, Vec3{4.5, 65.0, 2.5},
+                          false};
+    assert(!bellOnProjectileHit(world, floorNorth, topHit, *arrow));
+    assert(ringSource == nullptr);
+
+    // 高度 > 0.8124 -> 非法命中，不应敲响。
+    BlockHitResult highHit{true, bellPos, Direction::North,
+                           Vec3{4.5, 64.9, 2.0}, false};
+    assert(!bellOnProjectileHit(world, floorNorth, highHit, *arrow));
+    assert(ringSource == nullptr);
+
+    // 垂直于 floor 附着轴的侧面 -> 非法命中。
+    BlockHitResult sideHit{true, bellPos, Direction::East,
+                           Vec3{5.0, 64.5, 2.5}, false};
+    assert(!bellOnProjectileHit(world, floorNorth, sideHit, *arrow));
+    assert(ringSource == nullptr);
+
+    // 正确轴且高度 <= 0.8124 -> 敲响且 BLOCK_CHANGE 携带玩家拥有者。
+    BlockHitResult goodHit{true, bellPos, Direction::South,
+                           Vec3{4.5, 64.5, 3.0}, false};
+    assert(bellOnProjectileHit(world, floorNorth, goodHit, *arrow));
+    assert(ringSource == player.get());
+    world.observers().gameEventObserver = nullptr;
+  }
+
+  // --- S3D-P1-7：讲台解析成书 selector / score 组件 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.scoreboard().addObjective("gold", "dummy", "Gold");
+    world.scoreboard().setScore("Scholar", "gold", 42);
+    const Pos lecternPos{6, 64, 2};
+    world.setBlock(lecternPos, Blocks::LECTERN.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{6.5, 64.0, 3.5}, "Scholar");
+    world.addEntity(player);
+
+    WrittenBookContent wb;
+    wb.title = "Notes";
+    wb.author = "Scholar";
+    wb.resolved = false;
+    wb.pages = {"", ""};
+    nbt::Tag p0 = nbt::Tag::makeCompound();
+    p0.put("selector", nbt::Tag::makeString("@s"));
+    nbt::Tag p1 = nbt::Tag::makeCompound();
+    nbt::Tag sc = nbt::Tag::makeCompound();
+    sc.put("name", nbt::Tag::makeString("*"));
+    sc.put("objective", nbt::Tag::makeString("gold"));
+    p1.put("score", std::move(sc));
+    wb.rawPageTags = {p0, p1};
+    ItemStack book = withItemWrittenBook(itemStack(Items::WRITTEN_BOOK, 1), wb);
+
+    BlockUseContext ctx;
+    ctx.heldItem = &book;
+    ctx.sourceEntity = player.get();
+    assert(Blocks::LECTERN.useItemOn(world, lecternPos,
+                                     world.getBlock(lecternPos), ctx));
+    auto lectern = lecternEntityAt(world, lecternPos);
+    assert(lectern != nullptr && lectern->book.components &&
+           lectern->book.components->writtenBookContent);
+    const auto &resolved = *lectern->book.components->writtenBookContent;
+    assert(resolved.resolved);
+    assert(resolved.pages.size() == 2);
+    assert(resolved.pages[0] == "Scholar");
+    assert(resolved.pages[1] == "42");
+  }
+
+  // --- S3D-P1-8 / S3D-P1-9：唱片机组件移除、自定义歌曲注册与振动事件 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos jukePos{8, 64, 2};
+    world.setBlock(jukePos, Blocks::JUKEBOX.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{8.5, 64.0, 3.5}, "DJ");
+    world.addEntity(player);
+
+    // 移除 `minecraft:jukebox_playable` 后，即使是 music_disc_cat 也不可播放。
+    ItemStack strippedDisc = itemStack(Items::MUSIC_DISC_CAT, 1);
+    auto strippedComp = std::make_shared<ItemComponentData>();
+    strippedComp->markComponentRemoved("minecraft:jukebox_playable");
+    strippedDisc.components = strippedComp;
+    assert(JukeboxBlockEntity::songIdOf(strippedDisc).empty());
+    assert(jukeboxSongIdForStack(world, strippedDisc).empty());
+    {
+      BlockUseContext ctx;
+      ctx.heldItem = &strippedDisc;
+      ctx.sourceEntity = player.get();
+      assert(!Blocks::JUKEBOX.useItemOn(world, jukePos, world.getBlock(jukePos),
+                                        ctx));
+    }
+
+    // 自定义注册歌曲：浮点时长 + 自定义比较器输出。
+    registerCustomJukeboxSong(
+        JukeboxSongDefinition{"custom:test_song", 1.5f, 11, 99});
+    ItemStack customDisc = makeDisc("minecraft:stick", "custom:test_song");
+    assert(jukeboxSongIdForStack(world, customDisc) == "custom:test_song");
+
+    std::vector<std::pair<GameEventId, const Entity *>> events;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                              const GameEventContext &gctx) {
+      events.emplace_back(id, gctx.sourceEntity);
+    };
+    {
+      BlockUseContext ctx;
+      ctx.heldItem = &customDisc;
+      ctx.sourceEntity = player.get();
+      assert(Blocks::JUKEBOX.useItemOn(world, jukePos, world.getBlock(jukePos),
+                                       ctx));
+    }
+    auto juke = jukeboxEntityAt(world, jukePos);
+    assert(juke != nullptr && juke->getComparatorOutput() == 11);
+    // S3D-P1-9：手动插入同时发出状态上下文 BLOCK_CHANGE（sourceEntity==nullptr）与玩家上下文 BLOCK_CHANGE。
+    bool sawStateChange = false;
+    bool sawPlayerChange = false;
+    for (const auto &[id, src] : events) {
+      if (id == GameEventId::BlockChange && src == nullptr)
+        sawStateChange = true;
+      if (id == GameEventId::BlockChange && src == player.get())
+        sawPlayerChange = true;
+    }
+    assert(sawStateChange && sawPlayerChange);
+
+    // 播放结束（ceil(1.5*20)+20 = 50 刻）后再拆掉唱片机，仍无条件发出 JukeboxStopPlay。
+    juke->ticksSinceSongStarted = 50;
+    assert(juke->tickSong());
+    assert(!juke->isPlaying());
+    events.clear();
+    world.setBlock(jukePos, airState(), 3);
+    bool sawUnconditionalStop = false;
+    for (const auto &ev : events) {
+      if (ev.first == GameEventId::JukeboxStopPlay)
+        sawUnconditionalStop = true;
+    }
+    assert(sawUnconditionalStop);
+
+    // 手动弹出时发出状态上下文 BLOCK_CHANGE。
+    world.setBlock(jukePos, Blocks::JUKEBOX.defaultState(), 3);
+    {
+      ItemStack catDisc = itemStack(Items::MUSIC_DISC_CAT, 1);
+      BlockUseContext ctx;
+      ctx.heldItem = &catDisc;
+      ctx.sourceEntity = player.get();
+      assert(Blocks::JUKEBOX.useItemOn(world, jukePos, world.getBlock(jukePos),
+                                       ctx));
+    }
+    events.clear();
+    {
+      BlockUseContext ctx;
+      ctx.sourceEntity = player.get();
+      assert(Blocks::JUKEBOX.useWithoutItem(
+          world, jukePos, world.getBlock(jukePos), ctx));
+    }
+    bool sawEjectBlockChange = false;
+    for (const auto &[id, src] : events) {
+      if (id == GameEventId::BlockChange && src == nullptr)
+        sawEjectBlockChange = true;
+    }
+    assert(sawEjectBlockChange);
+
+    world.observers().gameEventObserver = nullptr;
+    clearCustomJukeboxSongs();
+  }
+
+  // --- S3D-P1-10：展示架拒绝副手 + 创造模式空槽保留副本 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos shelfPos{10, 64, 2};
+    const BlockState st =
+        Blocks::OAK_SHELF.defaultState().with("facing", "south");
+    world.setBlock(shelfPos, st, 3);
+    auto shelf = shelfEntityAt(world, shelfPos);
+    assert(shelf != nullptr);
+
+    ItemStack selected = itemStack(Items::DIAMOND, 12);
+    BlockUseContext ctx;
+    ctx.creative = true;
+    ctx.clickedFace = Direction::South;
+    ctx.hitX = 0.1;
+    ctx.hitY = 0.5;
+    ctx.selectedHotbarSlot = 0;
+    ctx.heldItem = &selected;
+    ctx.getHotbarSlot = [&](int s) { return s == 0 ? selected : ItemStack{}; };
+    ctx.setHotbarSlot = [&](int s, ItemStack stack) {
+      if (s == 0)
+        selected = std::move(stack);
+    };
+
+    // 副手被拒绝。
+    assert(!shelfUseItemOnHand(world, shelfPos, st, ctx, true));
+    assert(shelf->items[0].empty());
+
+    // 创造模式放进空槽：展示架得到整组 12 个，快捷栏保留副本 12 个。
+    assert(shelfUseItemOnHand(world, shelfPos, st, ctx, false));
+    assert(shelf->items[0].is(Items::DIAMOND) && shelf->items[0].count == 12);
+    assert(selected.is(Items::DIAMOND) && selected.count == 12);
+  }
+
+  // --- S3D-P1-12：雕纹书架按 SLOT_OCCUPIED_PROPERTIES 门控 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos pos{12, 64, 2};
+    // 槽 0 在方块状态里标记 occupied=true，但 BE 槽为空 -> 拒绝插入。
+    const BlockState desyncOccupied =
+        Blocks::CHISELED_BOOKSHELF.defaultState()
+            .with("facing", "south")
+            .with(PropertyKind::Slot0Occupied, std::uint8_t{1});
+    world.setBlock(pos, desyncOccupied, 3);
+    ItemStack book = itemStack(Items::BOOK, 1);
+    BlockUseContext ctx;
+    ctx.clickedFace = Direction::South;
+    ctx.hitX = 0.1;
+    ctx.hitY = 0.9; // row 0, col 0 -> slot 0
+    ctx.heldItem = &book;
+    assert(!Blocks::CHISELED_BOOKSHELF.useItemOn(world, pos, desyncOccupied,
+                                                 ctx));
+
+    // 槽 0 在方块状态里标记 occupied=false，但 BE 槽非空 -> useWithoutItem 不取出，useItemOn 允许写入。
+    const BlockState desyncEmpty =
+        Blocks::CHISELED_BOOKSHELF.defaultState()
+            .with("facing", "south")
+            .with(PropertyKind::Slot0Occupied, std::uint8_t{0});
+    world.setBlock(pos, desyncEmpty, 3);
+    auto shelf = chiseledBookshelfEntityAt(world, pos);
+    assert(shelf != nullptr);
+    shelf->items[0] = itemStack(Items::ENCHANTED_BOOK, 1);
+    ctx.heldItem = nullptr;
+    assert(Blocks::CHISELED_BOOKSHELF.useWithoutItem(world, pos, desyncEmpty,
+                                                     ctx));
+    assert(shelf->items[0].is(Items::ENCHANTED_BOOK)); // 未被取出
+    ctx.heldItem = &book;
+    assert(Blocks::CHISELED_BOOKSHELF.useItemOn(world, pos, desyncEmpty, ctx));
+    assert(shelf->items[0].is(Items::BOOK));
+    assert(propertyValue(world.getBlock(pos), PropertyKind::Slot0Occupied, 0) ==
+           1);
+  }
+
+  // --- S3D-P1-28 / 29 / 30 / 31：蜂箱火焰/熔岩、同刻蜜量、战利品表与副手采集、4 格激怒距离 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDayTime(6000);
+    world.weather().raining = false;
+    world.weather().clearWeatherTime = 20000;
+
+    // S3D-P1-28：SOUL_FIRE 与 LAVA 不疏散；对角普通火不在 serverTick 疏散，在 setChanged 疏散。
+    const Pos hivePos{2, 65, 10};
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto hive = beehiveEntityAt(world, hivePos);
+    assert(hive != nullptr);
+    auto b1 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{2.5, 65.5, 11.5}));
+    assert(hive->addOccupant(world, hivePos, *b1, false));
+    world.setBlock(Pos{3, 65, 10}, Blocks::SOUL_FIRE.defaultState(), 3);
+    world.setBlock(Pos{1, 65, 10}, Blocks::LAVA.defaultState(), 3);
+    world.tick();
+    assert(hive->occupantCount() == 1);
+    assert(!BeehiveBlockEntity::isFireNearby(world, hivePos));
+
+    // 对角普通火：不触发相邻 updateShape，且 serverTick 不扫描 -> 蜜蜂留在巢内，直到 setChanged。
+    world.rawSetBlock(Pos{3, 66, 11}, Blocks::FIRE.defaultState());
+    world.tick();
+    assert(hive->occupantCount() == 1);
+    assert(BeehiveBlockEntity::isFireNearby(world, hivePos));
+    hive->setChanged(world, hivePos);
+    assert(hive->occupantCount() == 0);
+    world.rawSetBlock(Pos{3, 66, 11}, airState());
+    world.rawSetBlock(Pos{3, 65, 10}, airState());
+    world.rawSetBlock(Pos{1, 65, 10}, airState());
+
+    // S3D-P1-29：同一刻 2 只采蜜蜂出巢均使用刻初捕获的 honey_level=0，不累加到 2。
+    const Pos multiHivePos{6, 65, 10};
+    world.setSeed(1); // 固定种子避免命中 1% 额外 +2 概率
+    world.setBlock(multiHivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto multiHive = beehiveEntityAt(world, multiHivePos);
+    assert(multiHive != nullptr);
+    auto nb1 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{6.5, 65.5, 11.5}));
+    auto nb2 = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{6.5, 65.5, 11.5}));
+    nb1->setHasNectar(true);
+    nb2->setHasNectar(true);
+    assert(multiHive->addOccupant(world, multiHivePos, *nb1, true));
+    assert(multiHive->addOccupant(world, multiHivePos, *nb2, true));
+    nbt_util::putTag(multiHive->bees[0], "ticks_in_hive",
+                     nbt_util::intTag(3, 2399));
+    nbt_util::putTag(multiHive->bees[1], "ticks_in_hive",
+                     nbt_util::intTag(3, 2399));
+    world.tick();
+    assert(multiHive->occupantCount() == 0);
+    assert(propertyValue(world.getBlock(multiHivePos), PropertyKind::HoneyLevel,
+                         0) == 1);
+
+    // S3D-P1-30：minecraft:harvest/beehive 战利品表 + 副手剪刀耗耐久 + 最后一个玻璃瓶原地替换。
+    std::string lootErr;
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    const bool loaded = lootReg->loadSingleJson(
+        "minecraft:harvest/beehive",
+        R"({"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","functions":[{"function":"minecraft:set_count","count":2}]}]}]})",
+        lootErr);
+    assert(loaded);
+    world.setLootTables(lootReg);
+
+    const Pos lootHivePos{10, 66, 10};
+    world.setBlock(Pos{10, 64, 10},
+                   Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit,
+                                                        std::uint8_t{1}),
+                   3);
+    world.setBlock(lootHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    auto harvester = std::make_shared<ServerPlayer>(
+        world, Vec3{10.5, 66.0, 12.0}, "Harvester");
+    harvester->creative = false;
+    harvester->setInventoryItem(0, itemStack(Items::STICK, 1));
+    harvester->setInventoryItem(40, itemStack(Items::SHEARS, 1));
+    world.addEntity(harvester);
+
+    BlockUseContext shearCtx;
+    shearCtx.creative = false;
+    shearCtx.sourceEntity = harvester.get();
+    shearCtx.selectedHotbarSlot = 0;
+    shearCtx.heldItem = &harvester->inventory[40];
+    assert(beehiveUseItemOnHand(world, lootHivePos, world.getBlock(lootHivePos),
+                                shearCtx, true));
+    // 副手剪刀消耗 1 点耐久，主手不变；掉落来自自定义 harvest/beehive 表的 2 颗钻石。
+    assert(harvester->getInventoryItem(40).damageValue() == 1);
+    assert(harvester->getInventoryItem(0).is(Items::STICK));
+    bool droppedCustomLoot = false;
+    for (const auto &e : world.entities) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+          ie && !ie->isRemoved() && ie->item.is(Items::DIAMOND) &&
+          ie->item.count == 2) {
+        droppedCustomLoot = true;
+      }
+    }
+    assert(droppedCustomLoot);
+
+    // 副手仅剩 1 个玻璃瓶：原地替换为蜂蜜瓶，不触发 giveItem。
+    world.setBlock(lootHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    harvester->setInventoryItem(40, itemStack(Items::GLASS_BOTTLE, 1));
+    bool giveCalled = false;
+    BlockUseContext bottleCtx;
+    bottleCtx.creative = false;
+    bottleCtx.sourceEntity = harvester.get();
+    bottleCtx.heldItem = &harvester->inventory[40];
+    bottleCtx.giveItem = [&](const ItemStack &) {
+      giveCalled = true;
+      return true;
+    };
+    assert(beehiveUseItemOnHand(world, lootHivePos, world.getBlock(lootHivePos),
+                                bottleCtx, true));
+    assert(!giveCalled);
+    assert(harvester->getInventoryItem(40).is(Items::HONEY_BOTTLE) &&
+           harvester->getInventoryItem(40).count == 1);
+
+    // S3D-P1-31：emptyAllLivingFromHive 强制 <= 4 格（sqr <= 16.0）距离判定。
+    const Pos distHivePos{14, 65, 10};
+    world.setBlock(distHivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto distHive = beehiveEntityAt(world, distHivePos);
+    assert(distHive != nullptr);
+    auto farBee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{14.5, 65.5, 11.5}));
+    assert(distHive->addOccupant(world, distHivePos, *farBee, false));
+    auto farPlayer = std::make_shared<ServerPlayer>(
+        world, Vec3{14.5, 65.0, 20.0}, "FarPlayer");
+    farPlayer->creative = false;
+    world.addEntity(farPlayer);
+    auto releasedFar = distHive->emptyAllLivingFromHive(
+        world, distHivePos, world.getBlock(distHivePos), farPlayer.get(),
+        BeeReleaseStatus::Emergency);
+    assert(releasedFar.size() == 1);
+    auto *releasedFarBee = dynamic_cast<Bee *>(releasedFar[0].get());
+    assert(releasedFarBee != nullptr && !releasedFarBee->isAngry());
+  }
+
+  // --- S3D-P1-34：打开末影箱激怒附近可见成年猪灵 ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.difficulty = Difficulty::Normal;
+    const Pos ecPos{4, 64, 14};
+    world.setBlock(ecPos, Blocks::ENDER_CHEST.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{4.5, 64.0, 15.5}, "EnderThief");
+    player->creative = false;
+    world.addEntity(player);
+
+    auto piglin = std::make_shared<Piglin>();
+    piglin->setPos(Vec3{6.5, 64.0, 15.5});
+    world.addEntity(piglin);
+
+    // 上方被导电方块遮挡时打不开 -> 不激怒猪灵。
+    world.setBlock(ecPos.relative(Direction::Up), Blocks::STONE.defaultState(),
+                   3);
+    BlockUseContext ctx;
+    ctx.sourceEntity = player.get();
+    ctx.creative = false;
+    assert(Blocks::ENDER_CHEST.useWithoutItem(
+        world, ecPos, world.getBlock(ecPos), ctx));
+    assert(!piglin->brain().hasMemoryValue(MemoryModuleType::AngryAt));
+
+    // 移除上方方块 -> 成功打开末影箱并激怒猪灵。
+    world.setBlock(ecPos.relative(Direction::Up), airState(), 3);
+    assert(Blocks::ENDER_CHEST.useWithoutItem(
+        world, ecPos, world.getBlock(ecPos), ctx));
+    assert(piglin->brain().hasMemoryValue(MemoryModuleType::AngryAt));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -3055,6 +3642,7 @@ int main() {
   testBeeAndBeehiveLifecycle();
   testShelfSideChainAndHotbarSwap();
   testStorageBlockEntityClientSync();
+  testTrack3DParityFixes();
   std::cout << "storage_block_entities_tests passed!\n";
   return 0;
 }

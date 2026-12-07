@@ -26,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -197,8 +198,21 @@ void testTestBlockNbt() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. TestBlock 行为：START 触发 -> powered -> 1 刻 reset；LOG/FAIL/ACCEPT。
+// 2. TestBlock 行为：START 保持 powered 直至 reset/外部排刻；START/LOG 输出非空白日志。
 // ---------------------------------------------------------------------------
+struct ClogCapture {
+  std::ostringstream buffer;
+  std::streambuf *previous = nullptr;
+  ClogCapture() : previous(std::clog.rdbuf(buffer.rdbuf())) {}
+  ~ClogCapture() { std::clog.rdbuf(previous); }
+  std::string take() {
+    std::string out = buffer.str();
+    buffer.str("");
+    buffer.clear();
+    return out;
+  }
+};
+
 void testTestBlockBehaviour() {
   World world;
   loadArea(world);
@@ -211,47 +225,101 @@ void testTestBlockBehaviour() {
   require(block.signalBehaviours().getSignal != nullptr,
           "test block binds getSignal");
 
-  be->trigger(world, pos);
-  require(be->isPowered(), "START trigger powers");
-  require(!be->hasTriggered(), "START does not set triggered");
-  require(world.hasScheduledTick(pos, BlockRef(block)),
-          "START schedules a 1-tick block tick");
-  require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 15,
-          "powered START emits signal 15");
+  // S3D-P1-41：START 触发保持 powered，不自排 1 刻复位，且输出非空白消息。
+  {
+    ClogCapture logs;
+    be->setMessage("booting test");
+    be->trigger(world, pos);
+    require(be->isPowered(), "START trigger powers");
+    require(!be->hasTriggered(), "START does not set triggered");
+    require(!world.hasScheduledTick(pos, BlockRef(block)),
+            "START must not schedule its own 1-tick reset");
+    require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 15,
+            "powered START emits signal 15");
+    require(logs.take() ==
+                "Test start (at BlockPos{x=0, y=64, z=0}): booting test\n",
+            "START trigger logs nonblank message");
 
-  // 1 刻后 TestBlock.tick -> reset()。
-  world.tick();
-  require(!be->isPowered(), "tick reset clears powered");
-  require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 0,
-          "reset clears signal");
+    // 多次世界刻推进后 START 依然保持 powered。
+    world.tick();
+    world.tick();
+    world.tick();
+    require(be->isPowered(), "START remains powered across ticks without reset");
+    require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 15,
+            "START keeps emitting signal 15 until reset");
 
-  // 非 START 模式不发信号。
-  for (TestBlockMode mode :
-       {TestBlockMode::Log, TestBlockMode::Fail, TestBlockMode::Accept}) {
-    const Pos p{10 + static_cast<int>(mode), 64, 0};
-    auto other = placeTestBlock(world, p, mode);
-    other->trigger(world, p);
-    require(other->hasTriggered(), "non-START trigger sets triggered");
-    require(!other->isPowered(), "non-START trigger does not power");
-    require(block.getSignal(world, p, world.getBlock(p), Direction::Up) == 0,
-            "non-START mode emits no signal");
-    other->reset(world, p);
-    require(!other->hasTriggered(), "reset clears triggered");
+    // 显式 reset() 才把 powered 归零。
+    be->reset(world, pos);
+    require(!be->isPowered(), "explicit reset clears powered");
+    require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 0,
+            "reset clears signal");
+
+    // 空白消息不写日志；外部显式排入 TestBlock.tick 仍会调用 reset()。
+    be->setMessage("   \t\n ");
+    be->trigger(world, pos);
+    require(logs.take().empty(), "START with blank message logs nothing");
+    require(be->isPowered(), "START re-triggers");
+    world.scheduleTick(pos, BlockRef(block), 1);
+    world.tick();
+    require(!be->isPowered(), "externally scheduled TestBlock.tick resets START");
+    require(block.getSignal(world, pos, world.getBlock(pos), Direction::Up) == 0,
+            "externally scheduled TestBlock.tick clears signal");
   }
 
-  // neighborChanged：非 START 模式的上升沿触发，下降沿清 powered。
-  const Pos logPos{20, 64, 0};
-  auto logBe = placeTestBlock(world, logPos, TestBlockMode::Log);
-  world.rawSetBlock(logPos.relative(Direction::Up),
-                    Blocks::REDSTONE_BLOCK.defaultState());
-  block.neighborChanged(world, logPos, world.getBlock(logPos), BlockRef(block),
-                        false);
-  require(logBe->hasTriggered() && logBe->isPowered(),
-          "rising edge triggers LOG and powers");
-  world.rawSetBlock(logPos.relative(Direction::Up), Blocks::AIR.defaultState());
-  block.neighborChanged(world, logPos, world.getBlock(logPos), BlockRef(block),
-                        false);
-  require(!logBe->isPowered(), "falling edge clears powered");
+  // 非 START 模式不发信号；仅 LOG 输出非空白消息，FAIL/ACCEPT 不写日志。
+  {
+    ClogCapture logs;
+    for (TestBlockMode mode :
+         {TestBlockMode::Log, TestBlockMode::Fail, TestBlockMode::Accept}) {
+      const Pos p{10 + static_cast<int>(mode), 64, 0};
+      auto other = placeTestBlock(world, p, mode);
+      other->setMessage("mode msg");
+      other->trigger(world, p);
+      require(other->hasTriggered(), "non-START trigger sets triggered");
+      require(!other->isPowered(), "non-START trigger does not power");
+      require(block.getSignal(world, p, world.getBlock(p), Direction::Up) == 0,
+              "non-START mode emits no signal");
+      const std::string emitted = logs.take();
+      if (mode == TestBlockMode::Log) {
+        require(emitted ==
+                    "Test log (at BlockPos{x=11, y=64, z=0}): mode msg\n",
+                "LOG trigger logs nonblank message");
+      } else {
+        require(emitted.empty(), "FAIL/ACCEPT trigger does not log");
+      }
+      other->reset(world, p);
+      require(!other->hasTriggered(), "reset clears triggered");
+    }
+  }
+
+  // neighborChanged：非 START 模式的上升沿触发（LOG 输出非空白日志），下降沿清 powered。
+  {
+    ClogCapture logs;
+    const Pos logPos{20, 64, 0};
+    auto logBe = placeTestBlock(world, logPos, TestBlockMode::Log);
+    logBe->setMessage("checkpoint 1");
+    world.rawSetBlock(logPos.relative(Direction::Up),
+                      Blocks::REDSTONE_BLOCK.defaultState());
+    block.neighborChanged(world, logPos, world.getBlock(logPos), BlockRef(block),
+                          false);
+    require(logBe->hasTriggered() && logBe->isPowered(),
+            "rising edge triggers LOG and powers");
+    require(logs.take() ==
+                "Test log (at BlockPos{x=20, y=64, z=0}): checkpoint 1\n",
+            "redstone rising edge on LOG logs nonblank message");
+    world.rawSetBlock(logPos.relative(Direction::Up), Blocks::AIR.defaultState());
+    block.neighborChanged(world, logPos, world.getBlock(logPos), BlockRef(block),
+                          false);
+    require(!logBe->isPowered(), "falling edge clears powered");
+
+    // 空白 LOG 消息在上升沿不输出日志。
+    logBe->setMessage("   ");
+    world.rawSetBlock(logPos.relative(Direction::Up),
+                      Blocks::REDSTONE_BLOCK.defaultState());
+    block.neighborChanged(world, logPos, world.getBlock(logPos), BlockRef(block),
+                          false);
+    require(logs.take().empty(), "blank LOG message logs nothing");
+  }
 
   // setMode 同步方块状态与 BE。
   auto startBe = placeTestBlock(world, {30, 64, 0}, TestBlockMode::Start);
