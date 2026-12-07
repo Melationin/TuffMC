@@ -1692,30 +1692,34 @@ ItemStack DispenserBlockEntity::insertItem(World &world,
   if (stack.empty())
     return {};
   ItemStack remaining = stack;
-  const int maxS = effectiveMaxStack(remaining);
+  const int maxS = maxStackSize(remaining);
+  bool changed = false;
+  // Matches DispenserBlockEntity.insertItem (DispenserBlockEntity.java:48-70):
+  // single ascending pass over slots 0..8, filling the first empty slot or
+  // merging into a matching stack encountered in slot order.
   for (int i = 0; i < containerSize() && !remaining.empty(); ++i) {
     ItemStack &slot = items[static_cast<std::size_t>(i)];
-    if (!slot.empty() && slot.isSameItemSameComponents(remaining) &&
-        slot.count < maxS) {
-      const int add = std::min(remaining.count, maxS - slot.count);
-      slot.count += add;
-      remaining.count -= add;
-      markMutated();
+    if (slot.empty() || slot.isSameItemSameComponents(remaining)) {
+      const int currentCount = slot.empty() ? 0 : slot.count;
+      const int transferCount = std::min(remaining.count, maxS - currentCount);
+      if (transferCount > 0) {
+        if (slot.empty()) {
+          slot = remaining;
+          slot.count = transferCount;
+        } else {
+          slot.count += transferCount;
+        }
+        remaining.count -= transferCount;
+        if (remaining.count <= 0)
+          remaining = {};
+        markMutated();
+        changed = true;
+      }
     }
   }
-  for (int i = 0; i < containerSize() && !remaining.empty(); ++i) {
-    ItemStack &slot = items[static_cast<std::size_t>(i)];
-    if (slot.empty()) {
-      const int add = std::min(remaining.count, maxS);
-      slot = remaining;
-      slot.count = add;
-      remaining.count -= add;
-      markMutated();
-    }
-  }
-  if (remaining.count != stack.count)
+  if (changed)
     setChanged(world);
-  return remaining.count > 0 ? remaining : ItemStack{};
+  return remaining;
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,11 +2209,18 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
     if (!ignoreBeingBlocked && isChestBlocked(world, pos))
       return {};
     const std::string_view type = state.getView("type", "single");
-    if (type != "single") {
+    if (type == "left" || type == "right") {
       const Pos partnerPos = chestConnectedBlockPos(pos, state);
       const BlockState partnerState = world.getBlock(partnerPos);
+      // Matches DoubleBlockCombiner.combineWithNeigbour (DoubleBlockCombiner.java:30-56):
+      // partner half must be the complementary half (left <-> right), not merely != single.
+      const std::string_view partnerType =
+          partnerState.getView("type", "single");
+      const std::string_view expectedPartnerType =
+          (type == "left") ? std::string_view{"right"}
+                           : std::string_view{"left"};
       if (canChestsConnect(world, state, partnerState) &&
-          partnerState.getView("type", "single") != "single" &&
+          partnerType == expectedPartnerType &&
           partnerState.getView("facing") == state.getView("facing")) {
         if (!ignoreBeingBlocked && isChestBlocked(world, partnerPos))
           return {};
@@ -2981,9 +2992,15 @@ ItemStack dispenseBoat(const DispenseSource &source, const Item &item,
   if (!canPlaceBoat)
     return defaultDispenseItemBehavior(source, item, std::move(stack));
   const Pos step = Pos{}.relative(source.facing);
-  const Vec3 boatPos{source.pos.x + 0.5 + step.x * 1.125,
+  // Matches BoatDispenseItemBehavior.execute (BoatDispenseItemBehavior.java:24-45):
+  // horizontal offset uses 0.5625 + EntityType.getWidth() / 2.0 (1.375 -> 1.25),
+  // while vertical offset remains independent at step.y * 1.125 + yOffset.
+  const EntityType *type = entityType(std::string(item.spawnEntityType()));
+  const double boatWidth = type ? static_cast<double>(type->width) : 1.375;
+  const double justOutsideDispenser = 0.5625 + boatWidth / 2.0;
+  const Vec3 boatPos{source.pos.x + 0.5 + step.x * justOutsideDispenser,
                      source.pos.y + 0.5 + step.y * 1.125 + yOffset,
-                     source.pos.z + 0.5 + step.z * 1.125};
+                     source.pos.z + 0.5 + step.z * justOutsideDispenser};
   auto boat = createEntityById(source.world, item.spawnEntityType(), boatPos);
   if (!boat)
     return defaultDispenseItemBehavior(source, item, std::move(stack));
@@ -3924,16 +3941,34 @@ bool canSpawnWitherBase(World &world, Pos topPos) {
   return false;
 }
 
+// Matches RotationSegment.convertToSegment(Direction) /
+// SegmentedAnglePrecision(4).fromDirection(Direction):
+// vertical -> 0; horizontal -> Direction.get2DDataValue() << 2
+// (South=0 -> 0, West=1 -> 4, North=2 -> 8, East=3 -> 12).
+constexpr int rotationSegmentFromDirection(Direction direction) noexcept {
+  switch (direction) {
+  case Direction::South:
+    return 0;
+  case Direction::West:
+    return 4;
+  case Direction::North:
+    return 8;
+  case Direction::East:
+    return 12;
+  case Direction::Down:
+  case Direction::Up:
+    return 0;
+  }
+  return 0;
+}
+
 ItemStack dispenseWitherSkull(const DispenseSource &source, const Item &item,
                               ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
   if (source.world.isLoaded(target) &&
       isAirState(source.world.getBlock(target)) &&
       canSpawnWitherBase(source.world, target)) {
-    const int rot =
-        (source.facing == Direction::North || source.facing == Direction::South)
-            ? 0
-            : 4;
+    const int rot = rotationSegmentFromDirection(source.facing);
     source.world.setBlock(target,
                           Blocks::WITHER_SKELETON_SKULL.defaultState().with(
                               "rotation", std::to_string(rot)),

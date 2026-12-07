@@ -160,7 +160,9 @@ std::optional<BlockState>
 sculkVeinGetStateForPlacement(World &world, const Block &,
                               const BlockPlaceContext &ctx) {
   const BlockState oldState = world.getBlock(ctx.targetPos);
-  for (Direction dir : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  // Matches MultifaceBlock.getStateForPlacement (MultifaceBlock.java:184-192)
+  // + BlockPlaceContext.getNearestLookingDirections (BlockPlaceContext.java:69-88).
+  for (Direction dir : orderedPlacementDirections(ctx)) {
     if (oldState.is(Blocks::SCULK_VEIN) && sculkVeinHasFace(oldState, dir))
       continue;
     if (!sculkVeinCanAttachTo(world, ctx.targetPos, dir))

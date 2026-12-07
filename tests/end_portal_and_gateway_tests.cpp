@@ -664,6 +664,48 @@ void testEndGatewayNbtAndCooldownAndTeleports() {
     const ChunkShutdownResult shutdown = endMgr.close();
     assert(shutdown.complete);
   }
+
+  // 5. S3D-P2-6: Gateway at (0, *, 0) preserves the zero direction vector per
+  // Vec3.normalize() (Vec3.java:84-86) instead of substituting (+1, 0, 0).
+  {
+    World endW(0, 256);
+    endW.setDimension(endDimensionType(), "minecraft:the_end");
+    for (int cx = -1; cx <= 1; ++cx)
+      for (int cz = -1; cz <= 1; ++cz)
+        endW.loadChunk(cx, cz);
+    for (int cx = 63; cx <= 65; ++cx)
+      for (int cz = -1; cz <= 1; ++cz)
+        endW.loadChunk(cx, cz);
+
+    // Place valid end stone in chunk (0, 0) AND at x=1024 so the old (+1,0,0)
+    // fallback would have resolved to (1024, 70, 0).
+    endW.setBlock({4, 60, 4}, Blocks::END_STONE.defaultState(), 2);
+    endW.setBlock({1024, 60, 0}, Blocks::END_STONE.defaultState(), 2);
+
+    const Pos gwPos{0, 75, 0};
+    endW.setBlock(gwPos, Blocks::END_GATEWAY.defaultState(), 3);
+    auto gw = endGatewayEntityAt(endW, gwPos);
+    assert(gw != nullptr);
+    assert(!gw->exitPortal.has_value());
+
+    auto mob = std::make_shared<Villager>();
+    mob->setNoAi(true);
+    mob->setPos(0.5, 75.4, 0.5);
+    endW.addEntity(mob);
+
+    auto findWorld = [&](std::string_view id) -> World * {
+      return id == "minecraft:the_end" ? &endW : nullptr;
+    };
+    assert(teleportEntityThroughPortal(endW, mob, gwPos, findWorld, {}, {}, {},
+                                       PortalKind::EndGateway));
+    assert(gw->exitPortal.has_value());
+    assert(*gw->exitPortal == (Pos{4, 70, 4}));
+    assert(endW.getBlock({4, 70, 4}).is(Blocks::END_GATEWAY));
+    assert(endW.getBlock({1024, 70, 0}).isAir());
+    auto returnGw = endGatewayEntityAt(endW, *gw->exitPortal);
+    assert(returnGw != nullptr);
+    assert(returnGw->exitPortal == gwPos);
+  }
 }
 
 void testCustomDimensionNetherPortalScaling() {

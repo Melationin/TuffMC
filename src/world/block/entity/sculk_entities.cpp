@@ -11,6 +11,7 @@
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
@@ -34,12 +35,15 @@ constexpr std::array<Direction, 6> kAllDirections{
     Direction::Down, Direction::Up, Direction::North,
     Direction::South, Direction::West, Direction::East};
 
+// Matches SculkSpreader.ChargeCursor.NON_CORNER_NEIGHBOURS
+// (SculkSpreader.java:189-195, BlockPos.betweenClosed at BlockPos.java:406-428):
+// X varies fastest, then Y, then Z, filtering out (0,0,0) and corners.
 constexpr std::array<Pos, 18> kNonCornerNeighbourOffsets = [] {
   std::array<Pos, 18> out{};
   std::size_t idx = 0;
-  for (int x = -1; x <= 1; ++x) {
+  for (int z = -1; z <= 1; ++z) {
     for (int y = -1; y <= 1; ++y) {
-      for (int z = -1; z <= 1; ++z) {
+      for (int x = -1; x <= 1; ++x) {
         if ((x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0))
           out[idx++] = Pos{x, y, z};
       }
@@ -1088,6 +1092,10 @@ bool trySummonWarden(World &world, Pos start) {
     const int dx = world.random.nextInt(kSpawnRangeXZ * 2 + 1) - kSpawnRangeXZ;
     const int dz = world.random.nextInt(kSpawnRangeXZ * 2 + 1) - kSpawnRangeXZ;
     Pos searchPos{start.x + dx, start.y + kSpawnRangeY, start.z + dz};
+    // Matches SpawnUtil.trySpawnMob (SpawnUtil.java:37-39): check world border
+    // bounds on the sampled column before scanning downward for a floor.
+    if (!world.worldBorder().isWithinBounds(searchPos))
+      continue;
     Pos abovePos = searchPos;
     BlockState aboveState = world.getBlock(abovePos);
     bool foundFloor = false;

@@ -8,10 +8,13 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -946,6 +949,169 @@ void testPhase3GameEventEmittersCoverage() {
   assert(hasEvent(GameEventId::BlockChange));
 }
 
+void testS3Batch3SculkParityFixes() {
+  // S3A-P2-1: trySummonWarden checks worldBorder().isWithinBounds(colPos)
+  // before scanning downward for a floor.
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    world.setDifficulty(Difficulty::Normal);
+    world.random.setSeed(42);
+    for (int x = -8; x <= 8; ++x)
+      for (int z = -8; z <= 8; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+
+    const Pos shPos{0, 64, 0};
+    world.setBlock(shPos,
+                   Blocks::SCULK_SHRIEKER.defaultState()
+                       .with("can_summon", "true")
+                       .with("shrieking", "true"),
+                   3);
+    auto be = world.getBlockEntity<SculkShriekerBlockEntity>(shPos);
+    assert(be != nullptr);
+
+    auto countWardens = [&]() {
+      int n = 0;
+      for (const auto &e : world.entities) {
+        if (e && !e->isRemoved() && e->typeName() == "minecraft:warden")
+          ++n;
+      }
+      return n;
+    };
+
+    // Shift world border away so all sampled columns around {0,64,0} are out of bounds.
+    world.worldBorder().setCenter(100.0, 100.0);
+    world.worldBorder().setSize(10.0);
+    be->warningLevel = 4;
+    be->tryRespond(world);
+    assert(countWardens() == 0);
+
+    // Center border back over {0,64,0}: Warden summoning succeeds.
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(100.0);
+    be->warningLevel = 4;
+    be->tryRespond(world);
+    const int afterSpawn = countWardens();
+    assert(afterSpawn == 1);
+    (void)afterSpawn;
+  }
+
+  // S3A-P2-2: WardenSpawnTracker::tryWarn suppresses warnings for any
+  // non-removed Warden in range, including dying Wardens (!isAlive()).
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5});
+    player->id = world.nextEntityId++;
+    world.addEntity(player);
+
+    auto warden = std::make_shared<Warden>();
+    warden->id = world.nextEntityId++;
+    warden->setPos(4.5, 64.0, 0.5);
+    world.addEntity(warden);
+
+    warden->setHealth(0.0f);
+    assert(!warden->isAlive() && !warden->isRemoved());
+    assert(!WardenSpawnTracker::tryWarn(world, Pos{0, 64, 0}, *player)
+                .has_value());
+
+    warden->discard();
+    assert(warden->isRemoved());
+    const auto warned =
+        WardenSpawnTracker::tryWarn(world, Pos{0, 64, 0}, *player);
+    assert(warned.has_value() && *warned == 1);
+    (void)warned;
+  }
+
+  // S3A-P2-3: sculkVeinGetStateForPlacement uses orderedPlacementDirections(ctx),
+  // promoting opposite(clickedFace) when placing in an adjacent cell.
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    const Pos target{4, 64, 4};
+    const Pos eastWall{5, 64, 4};
+    const Pos southWall{4, 64, 5};
+    world.rawSetBlock(eastWall, Blocks::STONE.defaultState());
+    world.rawSetBlock(southWall, Blocks::STONE.defaultState());
+
+    BlockPlaceContext ctx;
+    ctx.clickedPos = eastWall;
+    ctx.targetPos = target;
+    ctx.clickedFace = Direction::West;
+    ctx.horizontalFacing = Direction::South;
+    ctx.playerYaw = 0.0f; // looks South first in raw lookingDirections
+    ctx.playerPitch = 0.0f;
+    const auto placed = Blocks::SCULK_VEIN.getStateForPlacement(world, ctx);
+    assert(placed.has_value());
+    assert(placed->getView("east") == "true");
+    assert(placed->getView("south") == "false");
+
+    // Replacing existing vein in the same cell uses raw look order (South).
+    world.setBlock(target, *placed, 3);
+    ctx.clickedPos = target;
+    ctx.targetPos = target;
+    ctx.replacingClickedOnBlock = true;
+    const auto added = Blocks::SCULK_VEIN.getStateForPlacement(world, ctx);
+    assert(added.has_value());
+    assert(added->getView("east") == "true");
+    assert(added->getView("south") == "true");
+    (void)added;
+  }
+
+  // S3A-P2-5: SculkSpreader kNonCornerNeighbourOffsets matches Java's
+  // BlockPos.betweenClosed(-1,-1,-1, 1,1,1) order (X fastest, then Y, then Z).
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    const Pos origin{4, 64, 4};
+    world.rawSetBlock(origin, Blocks::STONE.defaultState());
+    for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                        Direction::South, Direction::West, Direction::East}) {
+      world.rawSetBlock(origin.relative(d), Blocks::SCULK.defaultState());
+    }
+
+    std::array<Pos, 18> javaOffsets{};
+    {
+      std::size_t idx = 0;
+      for (int index = 0; index < 27; ++index) {
+        const int x = (index % 3) - 1;
+        const int slice = index / 3;
+        const int y = (slice % 3) - 1;
+        const int z = (slice / 3) - 1;
+        if ((x == 0 || y == 0 || z == 0) && !(x == 0 && y == 0 && z == 0))
+          javaOffsets[idx++] = Pos{x, y, z};
+      }
+    }
+
+    for (std::int64_t seed = 1; seed <= 20; ++seed) {
+      SculkSpreader spreader = SculkSpreader::createWorldGenSpreader();
+      SculkChargeCursor cursor(origin, 10);
+      cursor.decayDelay = 1;
+      cursor.updateDelay = 0;
+      spreader.addCursor(cursor);
+
+      Random actualRng(seed);
+      spreader.updateCursors(world, origin, actualRng, /*spreadVeins=*/false);
+      assert(spreader.cursors.size() == 1);
+
+      Random expectedRng(seed);
+      auto shuffled = javaOffsets;
+      for (std::size_t i = shuffled.size(); i > 1; --i) {
+        const int pick = expectedRng.nextInt(static_cast<int>(i));
+        std::swap(shuffled[i - 1], shuffled[static_cast<std::size_t>(pick)]);
+      }
+      Pos expectedPos = origin;
+      for (const Pos &off : shuffled) {
+        if (std::abs(off.x) + std::abs(off.y) + std::abs(off.z) == 1)
+          expectedPos =
+              Pos{origin.x + off.x, origin.y + off.y, origin.z + off.z};
+      }
+      assert(spreader.cursors[0].pos == expectedPos);
+      (void)expectedPos;
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -958,5 +1124,6 @@ int main() {
   testPlayerLeverChainToSculkShrieker();
   testMobHurtAndDieTriggersCatalystAndSpreader();
   testPhase3GameEventEmittersCoverage();
+  testS3Batch3SculkParityFixes();
   return 0;
 }

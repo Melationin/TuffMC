@@ -2364,6 +2364,201 @@ void testS3CP1ContainerAndDispenserParityFixes() {
   }
 }
 
+void testS3CP2ContainerAndDispenserParityFixes() {
+  // 1. S3C-P2-1: Double chest resolution requires complementary halves (left <-> right),
+  // matching DoubleBlockCombiner.combineWithNeigbour (DoubleBlockCombiner.java:30-56).
+  {
+    World w;
+    setupPlatform(w);
+
+    const BlockState leftNorth = Blocks::CHEST.defaultState()
+                                     .with("facing", "north")
+                                     .with("type", "left");
+    const BlockState rightNorth = Blocks::CHEST.defaultState()
+                                      .with("facing", "north")
+                                      .with("type", "right");
+
+    // Two adjacent LEFT halves facing north: {4,64,4} points East to {5,64,4},
+    // which is also LEFT -> must NOT combine into a double chest.
+    w.rawSetBlock({4, 64, 4}, leftNorth);
+    ensureContainerBlockEntity(w, {4, 64, 4}, leftNorth);
+    w.rawSetBlock({5, 64, 4}, leftNorth);
+    ensureContainerBlockEntity(w, {5, 64, 4}, leftNorth);
+    const ResolvedContainerView leftLeft =
+        resolveContainerView(w, {4, 64, 4}, false);
+    assert(leftLeft.valid() && leftLeft.size() == 27);
+    assert(leftLeft.first->pos == (Pos{4, 64, 4}) && leftLeft.second == nullptr);
+
+    // Two adjacent RIGHT halves facing north: {9,64,4} points West to {8,64,4},
+    // which is also RIGHT -> must NOT combine into a double chest.
+    w.rawSetBlock({8, 64, 4}, rightNorth);
+    ensureContainerBlockEntity(w, {8, 64, 4}, rightNorth);
+    w.rawSetBlock({9, 64, 4}, rightNorth);
+    ensureContainerBlockEntity(w, {9, 64, 4}, rightNorth);
+    const ResolvedContainerView rightRight =
+        resolveContainerView(w, {9, 64, 4}, false);
+    assert(rightRight.valid() && rightRight.size() == 27);
+    assert(rightRight.first->pos == (Pos{9, 64, 4}) &&
+           rightRight.second == nullptr);
+
+    // Complementary LEFT + RIGHT pair combines cleanly (RIGHT is first, LEFT is second).
+    w.rawSetBlock({5, 64, 4}, rightNorth);
+    const ResolvedContainerView validDouble =
+        resolveContainerView(w, {4, 64, 4}, false);
+    assert(validDouble.valid() && validDouble.size() == 54);
+    assert(validDouble.first->pos == (Pos{5, 64, 4}) &&
+           validDouble.second->pos == (Pos{4, 64, 4}));
+  }
+
+  // 2. S3C-P2-2: DispenserBlockEntity::insertItem uses ONE ascending slot pass
+  // (0..8), filling an earlier empty slot even if a matching stack appears later.
+  {
+    World w;
+    setupPlatform(w);
+
+    const Pos dispPos{12, 64, 4};
+    w.setBlock(dispPos,
+               Blocks::DISPENSER.defaultState().with("facing", "north"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+
+    // Slot 0 empty, slot 1 has 2 glass bottles -> inserting 1 puts it in slot 0.
+    disp->setItem(1, itemStack(Items::GLASS_BOTTLE, 2));
+    const ItemStack rem1 = disp->insertItem(w, itemStack(Items::GLASS_BOTTLE, 1));
+    assert(rem1.empty());
+    assert(disp->getItem(0).is(Items::GLASS_BOTTLE) && disp->getItem(0).count == 1);
+    assert(disp->getItem(1).is(Items::GLASS_BOTTLE) && disp->getItem(1).count == 2);
+
+    // Slot 0 has 63, slot 1 empty, slot 2 has 1 -> inserting 5 tops off slot 0 to 64
+    // and places remaining 4 in slot 1 (leaving slot 2 untouched).
+    disp->setItem(0, itemStack(Items::GLASS_BOTTLE, 63));
+    disp->setItem(1, {});
+    disp->setItem(2, itemStack(Items::GLASS_BOTTLE, 1));
+    const ItemStack rem2 = disp->insertItem(w, itemStack(Items::GLASS_BOTTLE, 5));
+    assert(rem2.empty());
+    assert(disp->getItem(0).count == 64);
+    assert(disp->getItem(1).is(Items::GLASS_BOTTLE) && disp->getItem(1).count == 4);
+    assert(disp->getItem(2).is(Items::GLASS_BOTTLE) && disp->getItem(2).count == 1);
+  }
+
+  // 3. S3C-P2-3: dispenseWitherSkull rotation matches RotationSegment.convertToSegment(dir)
+  // (South->0, West->4, North->8, East->12, Down->0).
+  {
+    World w;
+    setupPlatform(w);
+    Random rng(42);
+
+    const Pos target{20, 66, 20};
+    // Soul sand T-shape below target (does not spawn Wither with only 1 skull).
+    w.setBlock({19, 65, 20}, Blocks::SOUL_SAND.defaultState(), 3);
+    w.setBlock({20, 65, 20}, Blocks::SOUL_SAND.defaultState(), 3);
+    w.setBlock({21, 65, 20}, Blocks::SOUL_SAND.defaultState(), 3);
+    w.setBlock({20, 64, 20}, Blocks::SOUL_SAND.defaultState(), 3);
+    w.setBlock({19, 64, 20}, airState(), 3);
+    w.setBlock({21, 64, 20}, airState(), 3);
+
+    struct WitherRotCase {
+      Pos dispPos;
+      const char *facing;
+      const char *expectedRotation;
+    };
+    const std::array<WitherRotCase, 5> cases{{
+        {{20, 66, 19}, "south", "0"},
+        {{21, 66, 20}, "west", "4"},
+        {{20, 66, 21}, "north", "8"},
+        {{19, 66, 20}, "east", "12"},
+        {{20, 67, 20}, "down", "0"},
+    }};
+    for (const auto &c : cases) {
+      w.setBlock(target, airState(), 3);
+      w.setBlock(c.dispPos,
+                 Blocks::DISPENSER.defaultState().with("facing", c.facing), 3);
+      auto disp = dispenserEntityAt(w, c.dispPos);
+      assert(disp != nullptr);
+      disp->setItem(0, itemStack(Items::WITHER_SKELETON_SKULL, 1));
+      dispenserTick(w, c.dispPos, w.getBlock(c.dispPos), rng);
+      const BlockState placed = w.getBlock(target);
+      assert(placed.is(Blocks::WITHER_SKELETON_SKULL));
+      assert(placed.getView("rotation") == c.expectedRotation);
+      w.setBlock(c.dispPos, airState(), 3);
+      w.setBlock(target, airState(), 3);
+    }
+  }
+
+  // 4. S3C-P2-4: dispenseBoat uses horizontal offset 0.5625 + width/2.0 = 1.25
+  // from EntityType width (1.375) while keeping vertical offset independent (1.125).
+  {
+    World w;
+    setupPlatform(w);
+    Random rng(77);
+
+    auto clearEntities = [&]() {
+      for (auto &e : w.entities)
+        e->discard();
+    };
+    auto findEntityPos = [&](std::string_view typeId) -> Vec3 {
+      for (const auto &e : w.entities) {
+        if (e && !e->isRemoved() && e->typeName() == typeId)
+          return e->position;
+      }
+      assert(false && "expected dispensed boat entity");
+      return {};
+    };
+
+    // East into water: x = 30.5 + 1.25 = 31.75, y = 64.5 + 1.0 = 65.5, z = 10.5.
+    const Pos eastDisp{30, 64, 10};
+    w.setBlock(eastDisp,
+               Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    w.setBlock({32, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({31, 64, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({31, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({31, 64, 10}, Blocks::WATER.defaultState(), 3);
+    clearEntities();
+    dispenserEntityAt(w, eastDisp)->setItem(0, itemStack(Items::OAK_BOAT, 1));
+    dispenserTick(w, eastDisp, w.getBlock(eastDisp), rng);
+    const Vec3 eastPos = findEntityPos("minecraft:oak_boat");
+    assert(std::abs(eastPos.x - 31.75) < 1e-6);
+    assert(std::abs(eastPos.y - 65.5) < 1e-6);
+    assert(std::abs(eastPos.z - 10.5) < 1e-6);
+
+    // South into air above water: x = 35.5, y = 65.5 + 0.0 = 65.5, z = 10.5 + 1.25 = 11.75.
+    const Pos southDisp{35, 65, 10};
+    w.setBlock(southDisp,
+               Blocks::DISPENSER.defaultState().with("facing", "south"), 3);
+    w.setBlock({34, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({36, 64, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({35, 64, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({35, 64, 12}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({35, 64, 11}, Blocks::WATER.defaultState(), 3);
+    w.setBlock({35, 65, 11}, airState(), 3);
+    clearEntities();
+    dispenserEntityAt(w, southDisp)
+        ->setItem(0, itemStack(Items::OAK_CHEST_BOAT, 1));
+    dispenserTick(w, southDisp, w.getBlock(southDisp), rng);
+    const Vec3 southPos = findEntityPos("minecraft:oak_chest_boat");
+    assert(std::abs(southPos.x - 35.5) < 1e-6);
+    assert(std::abs(southPos.y - 65.5) < 1e-6);
+    assert(std::abs(southPos.z - 11.75) < 1e-6);
+
+    // Up into water: x = 40.5, y = 64.5 + 1.125 + 1.0 = 66.625, z = 10.5.
+    const Pos upDisp{40, 64, 10};
+    w.setBlock(upDisp, Blocks::DISPENSER.defaultState().with("facing", "up"),
+               3);
+    w.setBlock({39, 65, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({41, 65, 10}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({40, 65, 9}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({40, 65, 11}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock({40, 65, 10}, Blocks::WATER.defaultState(), 3);
+    clearEntities();
+    dispenserEntityAt(w, upDisp)->setItem(0, itemStack(Items::OAK_BOAT, 1));
+    dispenserTick(w, upDisp, w.getBlock(upDisp), rng);
+    const Vec3 upPos = findEntityPos("minecraft:oak_boat");
+    assert(std::abs(upPos.x - 40.5) < 1e-6);
+    assert(std::abs(upPos.y - 66.625) < 1e-6);
+    assert(std::abs(upPos.z - 10.5) < 1e-6);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2382,6 +2577,7 @@ int main() {
   testContainerAndShulkerBoxBlockEvents();
   testS3CP0ContainerAndDispenserParityFixes();
   testS3CP1ContainerAndDispenserParityFixes();
+  testS3CP2ContainerAndDispenserParityFixes();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

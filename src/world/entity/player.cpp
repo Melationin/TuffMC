@@ -1928,8 +1928,11 @@ std::optional<int> WardenSpawnTracker::tryWarn(World &world, Pos pos,
                                                ServerPlayer &triggerPlayer) {
   const Vec3 origin{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
   const Aabb areaToCheck = Aabb::ofSize(origin, 48.0, 48.0, 48.0);
+  // Matches WardenSpawnTracker.hasNearbyWarden (WardenSpawnTracker.java:95-98)
+  // via Level.getEntitiesOfClass(Warden.class, areaToCheck) which uses
+  // EntitySelector.NO_SPECTATORS and includes dying (non-removed) Wardens.
   for (Entity *entity : world.entitiesIn(areaToCheck)) {
-    if (entity && !entity->isRemoved() && entity->isAlive() &&
+    if (entity && !entity->isRemoved() &&
         entity->typeName() == "minecraft:warden") {
       return std::nullopt;
     }

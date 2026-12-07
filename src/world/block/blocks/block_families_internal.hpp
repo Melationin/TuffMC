@@ -224,13 +224,14 @@ inline bool alwaysValidBonemealTarget(const World &, Pos, const BlockState &) {
 }
 
 // `GrowingPlantBodyBlock.getHeadPos`（`GrowingPlantBodyBlock.java:92-94`）：
-// `BlockUtil.getTopConnectedBlock`，沿 `growthDir` 找 `headBlock`。
+// `BlockUtil.getTopConnectedBlock`（`BlockUtil.java:125-136`），沿 `growthDir` 找 `headBlock`。
 inline std::optional<Pos> growingPlantHeadPos(const World &world, Pos pos,
                                               const Block &bodyBlock,
                                               const Block &headBlock,
                                               Direction growthDir) {
+  const int maxSteps = std::max(0, world.maxY() - world.minY());
   Pos cur = pos;
-  for (int i = 0; i < 384; ++i) {
+  for (int i = 0; i < maxSteps; ++i) {
     const Pos next = cur.relative(growthDir);
     if (!isInsideWorldY(world, next.y))
       return std::nullopt;

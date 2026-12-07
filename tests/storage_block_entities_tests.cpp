@@ -1383,7 +1383,7 @@ void testBrushableBehaviour() {
     assert(!brushable->hitDirection.has_value());
   }
 
-  // --- item + hit_direction（LEGACY_ID_CODEC，TAG_Byte） ---
+  // --- S3D-P2-5：item 持久化，瞬态 hit_direction 不写入普通存档（仅进 updateTag 与 loadAdditional） ---
   {
     auto brushable =
         std::make_shared<BrushableBlockEntity>(Pos{2, 64, 2}, sandState);
@@ -1391,14 +1391,34 @@ void testBrushableBehaviour() {
     brushable->hitDirection = Direction::East;
     const nbt::Tag saved = saveBlockEntityWithId(*brushable);
     assert(saved.get("item") != nullptr);
-    assert(saved.get("hit_direction")->type() == 1);
-    assert(saved.get("hit_direction")->asNumber() ==
-           static_cast<std::int8_t>(Direction::East));
+    assert(saved.get("hit_direction") == nullptr);
     auto again = reload<BrushableBlockEntity>(*brushable, sandState);
     assert(again);
     assert(again->item.id() == "minecraft:archer_pottery_sherd");
-    assert(again->hitDirection.has_value());
-    assert(*again->hitDirection == Direction::East);
+    assert(!again->hitDirection.has_value());
+
+    // 客户端同步 updateTag 保留 hit_direction（TAG_Byte）与 item。
+    nbt::Tag updateTag = nbt::Tag::makeCompound();
+    assert(blockEntityTypeDesc(BlockEntityType::BrushableBlock)
+               .buildUpdateTag(*brushable, updateTag));
+    assert(updateTag.get("item") != nullptr);
+    assert(updateTag.get("hit_direction") != nullptr);
+    assert(updateTag.get("hit_direction")->type() == 1);
+    assert(updateTag.get("hit_direction")->asNumber() ==
+           static_cast<std::int8_t>(Direction::East));
+
+    // loadAdditional 仍可从同步/旧存档标签读回 hit_direction，再次普通保存时不回写也不泄漏进 extraNbt。
+    nbt::Tag withHitDir = saved;
+    withHitDir.put(
+        "hit_direction",
+        nbt::Tag::makeByte(static_cast<std::int8_t>(Direction::East)));
+    auto loadedSync = blockEntityCast<BrushableBlockEntity>(
+        loadBlockEntityFromNbt(withHitDir, sandState));
+    assert(loadedSync);
+    assert(loadedSync->hitDirection.has_value() &&
+           *loadedSync->hitDirection == Direction::East);
+    const nbt::Tag resaved = saveBlockEntityWithId(*loadedSync);
+    assert(resaved.get("hit_direction") == nullptr);
   }
 
   // --- 战利品表优先于 item ---
@@ -2265,8 +2285,15 @@ void testCampfireCookingLifecycle() {
   synced.clear();
   world.tick(); // 第 600 tick 完成烹饪
   assert(cookCampfire->items[0].empty());
-  assert(cookCampfire->cookingProgress[0] == 0);
-  assert(cookCampfire->cookingTime[0] == 0);
+  // S3D-P2-3：对应 CampfireBlockEntity.cookTick（CampfireBlockEntity.java:62-76），
+  // 烹饪完成仅清空物品槽，保留 cookingProgress 与 cookingTime。
+  assert(cookCampfire->cookingProgress[0] == 600);
+  assert(cookCampfire->cookingTime[0] == 600);
+  {
+    const nbt::Tag savedAfterCook = saveBlockEntityWithId(*cookCampfire);
+    assert(savedAfterCook.get("CookingTimes")->asInts()[0] == 600);
+    assert(savedAfterCook.get("CookingTotalTimes")->asInts()[0] == 600);
+  }
 
   bool foundCookedBeef = false;
   for (const auto &ent : world.entities) {
@@ -2293,6 +2320,25 @@ void testCampfireCookingLifecycle() {
       hadSyncAtCook = true;
   }
   assert(hadSyncAtCook);
+
+  // S3D-P2-3：熄灭后 cooldownTick 继续递减空槽残留的 cookingProgress；再次 placeFood 时重置为 0。
+  world.setBlock(
+      cookPos,
+      Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{0}),
+      3);
+  world.tick();
+  assert(cookCampfire->cookingProgress[0] == 598);
+  assert(cookCampfire->cookingTime[0] == 600);
+  world.setBlock(
+      cookPos,
+      Blocks::CAMPFIRE.defaultState().with(PropertyKind::Lit, std::uint8_t{1}),
+      3);
+  {
+    ItemStack beef2 = itemStack("minecraft:beef", 1);
+    assert(cookCampfire->placeFood(world, cookPos, beef2, false));
+    assert(cookCampfire->cookingProgress[0] == 0);
+    assert(cookCampfire->cookingTime[0] == 600);
+  }
 
   // 熄灭营火通过 world.tick() 运行 cooldownTick（每 tick -2）。
   const Pos unlitPos{6, 64, 6};
@@ -2476,7 +2522,7 @@ void testBeeAndBeehiveLifecycle() {
     assert(!b4->isRemoved());
     assert(capHive->occupantCount() == 3);
 
-    // 独立蜂巢：晴朗白天达到 min_ticks_in_hive (2400) 后自动释放并增加 honey_level。
+    // 独立蜂巢：晴朗白天按 `ticksInHive++ > minTicksInHive`（2400）在第 2402 刻自动释放并增加 honey_level。
     const Pos relHivePos{12, 64, 12};
     world.setBlock(relHivePos,
                    Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
@@ -2489,13 +2535,17 @@ void testBeeAndBeehiveLifecycle() {
     assert(relHive->addOccupant(world, relHivePos, *nectarBee, true));
     assert(relHive->occupantCount() == 1);
 
-    for (int t = 0; t < 2399; ++t) {
+    for (int t = 0; t < 2400; ++t) {
       world.tick();
     }
     assert(relHive->occupantCount() == 1);
+    assert(relHive->bees[0].get("ticks_in_hive")->asNumber() == 2400);
+    world.tick(); // 第 2401 tick：2400 > 2400 为假，递增为 2401 仍不出巢
+    assert(relHive->occupantCount() == 1);
+    assert(relHive->bees[0].get("ticks_in_hive")->asNumber() == 2401);
 
     sounds.clear();
-    world.tick(); // 第 2400 tick
+    world.tick(); // 第 2402 tick：2401 > 2400 为真，递增为 2402 后释放
     assert(relHive->occupantCount() == 0);
     const int honey = propertyValue(world.getBlock(relHivePos),
                                     PropertyKind::HoneyLevel, 0);
@@ -2534,7 +2584,7 @@ void testBeeAndBeehiveLifecycle() {
         createEntityById(world, "minecraft:bee", Vec3{10.5, 64.5, 11.5}));
     bee->setHasNectar(true);
     assert(hive->addOccupant(world, hivePos, *bee, true));
-    nbt_util::putTag(hive->bees[0], "ticks_in_hive", nbt_util::intTag(3, 2400));
+    nbt_util::putTag(hive->bees[0], "ticks_in_hive", nbt_util::intTag(3, 2401));
 
     // 下雨阻止释放。
     world.setDayTime(6000);
@@ -3468,6 +3518,39 @@ void testTrack3DParityFixes() {
     world.rawSetBlock(Pos{3, 65, 10}, airState());
     world.rawSetBlock(Pos{1, 65, 10}, airState());
 
+    // S3D-P2-4 / S3B-P2-4：无花蜜占格（min_ticks_in_hive=600）从 0 开始在第 602 刻释放（而非第 600 刻）。
+    {
+      World minWorld;
+      minWorld.loadChunk(0, 0);
+      minWorld.rules.spawnMobs = false;
+      minWorld.setDayTime(6000);
+      minWorld.weather().raining = false;
+      minWorld.weather().clearWeatherTime = 20000;
+      const Pos minHivePos{4, 65, 10};
+      minWorld.setBlock(
+          minHivePos, Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+      auto minHive = beehiveEntityAt(minWorld, minHivePos);
+      assert(minHive != nullptr);
+      auto plainBee = std::dynamic_pointer_cast<Bee>(
+          createEntityById(minWorld, "minecraft:bee", Vec3{4.5, 65.5, 11.5}));
+      assert(minHive->addOccupant(minWorld, minHivePos, *plainBee, false));
+      for (int t = 0; t < 600; ++t)
+        minWorld.tick();
+      assert(minHive->occupantCount() == 1);
+      assert(minHive->bees[0].get("ticks_in_hive")->asNumber() == 600);
+      minWorld.tick(); // tick 601: 600 > 600 false -> stored 601
+      assert(minHive->occupantCount() == 1);
+      assert(minHive->bees[0].get("ticks_in_hive")->asNumber() == 601);
+      // 先测出入口被阻挡时第 602 刻仍递增并保存为 602，然后打开阻挡立刻释放。
+      minWorld.setBlock(Pos{4, 65, 11}, Blocks::STONE.defaultState(), 3);
+      minWorld.tick(); // tick 602: 601 > 600 true -> stored 602，但前方被阻挡
+      assert(minHive->occupantCount() == 1);
+      assert(minHive->bees[0].get("ticks_in_hive")->asNumber() == 602);
+      minWorld.setBlock(Pos{4, 65, 11}, airState(), 3);
+      minWorld.tick();
+      assert(minHive->occupantCount() == 0);
+    }
+
     // S3D-P1-29：同一刻 2 只采蜜蜂出巢均使用刻初捕获的 honey_level=0，不累加到 2。
     const Pos multiHivePos{6, 65, 10};
     world.setSeed(1); // 固定种子避免命中 1% 额外 +2 概率
@@ -3484,9 +3567,9 @@ void testTrack3DParityFixes() {
     assert(multiHive->addOccupant(world, multiHivePos, *nb1, true));
     assert(multiHive->addOccupant(world, multiHivePos, *nb2, true));
     nbt_util::putTag(multiHive->bees[0], "ticks_in_hive",
-                     nbt_util::intTag(3, 2399));
+                     nbt_util::intTag(3, 2401));
     nbt_util::putTag(multiHive->bees[1], "ticks_in_hive",
-                     nbt_util::intTag(3, 2399));
+                     nbt_util::intTag(3, 2401));
     world.tick();
     assert(multiHive->occupantCount() == 0);
     assert(propertyValue(world.getBlock(multiHivePos), PropertyKind::HoneyLevel,
@@ -3560,6 +3643,64 @@ void testTrack3DParityFixes() {
     assert(!giveCalled);
     assert(harvester->getInventoryItem(40).is(Items::HONEY_BOTTLE) &&
            harvester->getInventoryItem(40).count == 1);
+
+    // S3B-P2-6：多瓶玻璃瓶（count > 1）时先尝试插入玩家背包，满背包时掉落蜂蜜瓶而非失败。
+    world.setBlock(lootHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    for (int slot = 0; slot <= 35; ++slot)
+      harvester->setInventoryItem(slot, {});
+    harvester->setInventoryItem(0, itemStack(Items::GLASS_BOTTLE, 2));
+    {
+      BlockUseContext multiBottleCtx;
+      multiBottleCtx.creative = false;
+      multiBottleCtx.sourceEntity = harvester.get();
+      multiBottleCtx.selectedHotbarSlot = 0;
+      multiBottleCtx.heldItem = &harvester->inventory[0];
+      assert(beehiveUseItemOnHand(world, lootHivePos,
+                                  world.getBlock(lootHivePos), multiBottleCtx,
+                                  false));
+      assert(harvester->getInventoryItem(0).is(Items::GLASS_BOTTLE) &&
+             harvester->getInventoryItem(0).count == 1);
+      assert(harvester->getInventoryItem(1).is(Items::HONEY_BOTTLE) &&
+             harvester->getInventoryItem(1).count == 1);
+    }
+
+    // 背包全部占满 + count == 2：手里剩 1 个玻璃瓶，蜂蜜瓶掉落到世界。
+    world.setBlock(lootHivePos,
+                   Blocks::BEEHIVE.defaultState()
+                       .with("facing", "south")
+                       .with(PropertyKind::HoneyLevel, std::uint8_t{5}),
+                   3);
+    for (int slot = 0; slot <= 35; ++slot)
+      harvester->setInventoryItem(slot, itemStack(Items::STICK, 1));
+    harvester->setInventoryItem(0, itemStack(Items::GLASS_BOTTLE, 2));
+    auto countDroppedHoney = [&]() {
+      int n = 0;
+      for (const auto &e : world.entities) {
+        if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+            ie && !ie->isRemoved() && ie->item.is(Items::HONEY_BOTTLE)) {
+          n += ie->item.count;
+        }
+      }
+      return n;
+    };
+    const int droppedHoneyBefore = countDroppedHoney();
+    {
+      BlockUseContext fullInvCtx;
+      fullInvCtx.creative = false;
+      fullInvCtx.sourceEntity = harvester.get();
+      fullInvCtx.selectedHotbarSlot = 0;
+      fullInvCtx.heldItem = &harvester->inventory[0];
+      assert(beehiveUseItemOnHand(world, lootHivePos,
+                                  world.getBlock(lootHivePos), fullInvCtx,
+                                  false));
+      assert(harvester->getInventoryItem(0).is(Items::GLASS_BOTTLE) &&
+             harvester->getInventoryItem(0).count == 1);
+      assert(countDroppedHoney() == droppedHoneyBefore + 1);
+    }
 
     // S3D-P1-31：emptyAllLivingFromHive 强制 <= 4 格（sqr <= 16.0）距离判定。
     const Pos distHivePos{14, 65, 10};

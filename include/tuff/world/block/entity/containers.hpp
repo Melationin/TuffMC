@@ -200,7 +200,7 @@ struct DispenserBlockEntity final : ContainerBlockEntity {
 
   // 对应原版 DispenserBlockEntity.getRandomSlot：先解包战利品表，再使用 World::random 蓄水池抽样选取非空槽。
   int getRandomSlot(World &world);
-  // 对应原版 DispenserBlockEntity.insertItem：优先合并进已有堆叠，其次放入首个空槽；返回剩余物品。
+  // 对应原版 DispenserBlockEntity.insertItem：按槽位 0..8 单趟遍历，遇到空槽或相同堆叠即填入/合并；返回剩余物品。
   ItemStack insertItem(World &world, const ItemStack &stack);
 };
 

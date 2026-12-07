@@ -2093,13 +2093,121 @@ std::optional<Pos> findEndPortalFrontTopLeft(const World &world, Pos origin) {
   return std::nullopt;
 }
 
+void subtractShapeBox(std::vector<ShapeBox> &boxes, const ShapeBox &cut) {
+  constexpr double kEps = 1.0e-7;
+  std::vector<ShapeBox> next;
+  next.reserve(boxes.size());
+  for (ShapeBox a : boxes) {
+    if (a.x1 <= cut.x0 + kEps || a.x0 >= cut.x1 - kEps ||
+        a.y1 <= cut.y0 + kEps || a.y0 >= cut.y1 - kEps ||
+        a.z1 <= cut.z0 + kEps || a.z0 >= cut.z1 - kEps) {
+      next.push_back(a);
+      continue;
+    }
+    if (a.x0 < cut.x0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, cut.x0, a.y1, a.z1});
+      a.x0 = cut.x0;
+    }
+    if (a.x1 > cut.x1 + kEps) {
+      next.push_back({cut.x1, a.y0, a.z0, a.x1, a.y1, a.z1});
+      a.x1 = cut.x1;
+    }
+    if (a.y0 < cut.y0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, a.x1, cut.y0, a.z1});
+      a.y0 = cut.y0;
+    }
+    if (a.y1 > cut.y1 + kEps) {
+      next.push_back({a.x0, cut.y1, a.z0, a.x1, a.y1, a.z1});
+      a.y1 = cut.y1;
+    }
+    if (a.z0 < cut.z0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, a.x1, a.y1, cut.z0});
+      a.z0 = cut.z0;
+    }
+    if (a.z1 > cut.z1 + kEps) {
+      next.push_back({a.x0, a.y0, cut.z1, a.x1, a.y1, a.z1});
+    }
+  }
+  boxes = std::move(next);
+}
+
+// Matches Block.pushEntitiesUp (Block.java:153-165):
+// computes offsetShape = (newShape \ oldShape) moved to pos, then displaces
+// colliding non-spectator entities upward by 1.0 + collideY(bb.move(0,1,0), -1.0).
+void pushEntitiesUp(const BlockState &oldState, const BlockState &newState,
+                    World &world, Pos pos) {
+  const VoxelShape oldShape = collisionShape(world, pos, oldState);
+  const VoxelShape newShape = collisionShape(world, pos, newState);
+  if (newShape.empty())
+    return;
+
+  std::vector<ShapeBox> diff(newShape.begin(), newShape.end());
+  for (const ShapeBox &cut : oldShape)
+    subtractShapeBox(diff, cut);
+  if (diff.empty())
+    return;
+
+  std::vector<Aabb> offsetBoxes;
+  offsetBoxes.reserve(diff.size());
+  Aabb bounds{};
+  bool first = true;
+  for (const ShapeBox &b : diff) {
+    const Aabb wb{static_cast<double>(pos.x) + b.x0 / 16.0,
+                  static_cast<double>(pos.y) + b.y0 / 16.0,
+                  static_cast<double>(pos.z) + b.z0 / 16.0,
+                  static_cast<double>(pos.x) + b.x1 / 16.0,
+                  static_cast<double>(pos.y) + b.y1 / 16.0,
+                  static_cast<double>(pos.z) + b.z1 / 16.0};
+    offsetBoxes.push_back(wb);
+    if (first) {
+      bounds = wb;
+      first = false;
+    } else {
+      bounds.minX = std::min(bounds.minX, wb.minX);
+      bounds.minY = std::min(bounds.minY, wb.minY);
+      bounds.minZ = std::min(bounds.minZ, wb.minZ);
+      bounds.maxX = std::max(bounds.maxX, wb.maxX);
+      bounds.maxY = std::max(bounds.maxY, wb.maxY);
+      bounds.maxZ = std::max(bounds.maxZ, wb.maxZ);
+    }
+  }
+
+  constexpr double kEps = 1.0e-7;
+  for (Entity *entity : world.entitiesIn(bounds)) {
+    if (!entity || entity->isRemoved() || entity->isSpectator())
+      continue;
+    const Aabb entityBox = entity->boundingBox();
+    if (!entityBox.intersects(bounds))
+      continue;
+    const Aabb moving = entityBox.move(0.0, 1.0, 0.0);
+    double offset = -1.0;
+    for (const Aabb &box : offsetBoxes) {
+      if (moving.maxX - kEps > box.minX && moving.minX + kEps < box.maxX &&
+          moving.maxZ - kEps > box.minZ && moving.minZ + kEps < box.maxZ &&
+          box.maxY <= moving.minY + kEps) {
+        const double newDist = box.maxY - moving.minY;
+        if (newDist <= kEps)
+          offset = std::max(offset, newDist);
+      }
+    }
+    const double dy = 1.0 + offset;
+    if (dy != 0.0) {
+      const Vec3 prev = entity->position;
+      entity->setPos(prev.x, prev.y + dy, prev.z);
+      world.synchronizeEntityAfterMove(*entity, prev);
+    }
+  }
+}
+
 bool endPortalFrameUseItemOn(World &world, Pos pos, const BlockState &state,
                              const BlockUseContext &ctx) {
   if (!ctx.heldItem || ctx.heldItem->id() != "minecraft:ender_eye")
     return false;
   if (state.getView("eye") == "true")
     return false;
-  world.setBlock(pos, state.with("eye", "true"), 2);
+  const BlockState newState = state.with("eye", "true");
+  pushEntitiesUp(state, newState, world, pos);
+  world.setBlock(pos, newState, 2);
   world.updateNeighbourForOutputSignal(pos, Blocks::END_PORTAL_FRAME);
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;

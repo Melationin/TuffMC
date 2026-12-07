@@ -203,7 +203,9 @@ std::optional<BlockState>
 cocoaGetStateForPlacement(World &world, const Block &block,
                           const BlockPlaceContext &ctx) {
   const BlockState base = block.defaultState();
-  for (Direction dir : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  // Matches CocoaBlock.getStateForPlacement (CocoaBlock.java:72-89) +
+  // BlockPlaceContext.getNearestLookingDirections (BlockPlaceContext.java:69-88).
+  for (Direction dir : detail::orderedPlacementDirections(ctx)) {
     if (dir != Direction::Up && dir != Direction::Down) {
       const BlockState candidate = base.with("facing", directionName(dir));
       if (cocoaCanSurvive(world, ctx.targetPos, candidate))

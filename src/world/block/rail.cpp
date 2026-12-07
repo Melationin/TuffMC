@@ -559,7 +559,9 @@ void railAffectNeighborsAfterRemoval(World &world, Pos pos,
 }
 void railScheduledTick(World &world, Pos pos, const BlockState &state,
                        Random &) {
-  if (state.is(Blocks::DETECTOR_RAIL))
+  // Matches DetectorRailBlock.tick (DetectorRailBlock.java:62-66):
+  // only recheck when currently powered so stale ticks cannot power an unpowered rail.
+  if (state.is(Blocks::DETECTOR_RAIL) && poweredOf(state))
     detectorCheckPressed(world, pos, state);
 }
 int railSignal(const BlockState &state) {

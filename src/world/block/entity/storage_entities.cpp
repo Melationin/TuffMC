@@ -594,7 +594,7 @@ bool CampfireBlockEntity::cookTick(World &world, Pos pos,
       continue;
     anyProgressed = true;
     int &progress = cookingProgress[static_cast<std::size_t>(slot)];
-    int &total = cookingTime[static_cast<std::size_t>(slot)];
+    const int total = cookingTime[static_cast<std::size_t>(slot)];
     ++progress;
     if (progress >= total) {
       const CookingRecipe *recipe =
@@ -602,9 +602,10 @@ bool CampfireBlockEntity::cookTick(World &world, Pos pos,
                                                slotStack);
       ItemStack result = recipe ? recipe->result : slotStack;
       world.spawnItemAt(Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, result);
+      // 对应 `CampfireBlockEntity.cookTick`（CampfireBlockEntity.java:62-76）：
+      // 仅清空物品槽，保留 `cookingProgress` / `cookingTime`（由 `placeFood` 重置，
+      // 熄灭时由 `cooldownTick` 递减）。
       slotStack = {};
-      progress = 0;
-      total = 0;
       anyFinished = true;
       world.gameEvent(GameEventId::BlockChange, pos,
                       GameEventContext::of(state));
@@ -2163,15 +2164,11 @@ void shelfLoad(BlockEntity &be, const nbt::Tag &in) {
 // --- Brushable -----------------------------------------------------------
 void brushableSave(const BlockEntity &be, nbt::Tag &out) {
   const auto &brushable = static_cast<const BrushableBlockEntity &>(be);
-  // `if (!trySaveLootTable(output) && !item.isEmpty()) output.store("item", ...)`
+  // 对应 `BrushableBlockEntity.saveAdditional`（BrushableBlockEntity.java:220-226）：
+  // 仅持久化战利品表或 `item`；瞬态 `hit_direction` 仅通过 `getUpdateTag`（`brushableBuildUpdateTag`）
+  // 同步给客户端，不写入普通存档。
   if (!brushable.trySaveLootTable(out) && !brushable.item.empty())
     nbt_util::putTag(out, "item", encodeItem(brushable.item));
-  // `hit_direction`：Direction.LEGACY_ID_CODEC，TAG_Byte（0..5）。
-  if (brushable.hitDirection) {
-    nbt_util::putTag(
-        out, "hit_direction",
-        nbt_util::intTag(1, static_cast<std::int8_t>(*brushable.hitDirection)));
-  }
 }
 
 void brushableLoad(BlockEntity &be, const nbt::Tag &in) {
@@ -3856,9 +3853,11 @@ void beehiveTickServer(World &world, Pos pos, const BlockState &state,
         static_cast<int>(nbt_util::getInt(occ, "ticks_in_hive").value_or(0));
     const int minTicksInHive = static_cast<int>(
         nbt_util::getInt(occ, "min_ticks_in_hive").value_or(600));
-    ++ticksInHive;
+    // 对应 `BeehiveBlockEntity.BeeData.tick()`（BeehiveBlockEntity.java:347-349）：
+    // `return this.ticksInHive++ > this.occupant.minTicksInHive;`
+    const bool readyToRelease = ticksInHive++ > minTicksInHive;
     nbt_util::putTag(occ, "ticks_in_hive", nbt_util::intTag(3, ticksInHive));
-    if (ticksInHive >= minTicksInHive) {
+    if (readyToRelease) {
       const nbt::Tag *entityData = occ.get("entity_data");
       const bool hasNectar =
           entityData && nbt_util::getBool(*entityData, "HasNectar").value_or(false);
@@ -6387,7 +6386,7 @@ int beaconUpdateBase(const World &world, int x, int y, int z) {
   return levels;
 }
 
-// applyEffects
+// applyEffects（BeaconBlockEntity.java:240-268）
 void beaconApplyEffects(World &world, Pos pos, int levels,
                         std::optional<MobEffectId> primaryPower,
                         std::optional<MobEffectId> secondaryPower) {
@@ -6397,31 +6396,30 @@ void beaconApplyEffects(World &world, Pos pos, int levels,
   const int durationTicks = (9 + levels * 2) * 20;
   const int baseAmp =
       (levels >= 4 && primaryPower == secondaryPower) ? 1 : 0;
-  const auto worldHeight =
+  const double worldHeight =
       static_cast<double>(world.maxY() - world.minY());
-  // new AABB(worldPosition).inflate(range).expandTowards(0, height, 0)
-  const double minX = pos.x - range;
-  const double maxX = pos.x + 1 + range;
-  const double minY = pos.y - range;
-  const double maxY = pos.y + 1 + range + worldHeight;
-  const double minZ = pos.z - range;
-  const double maxZ = pos.z + 1 + range;
-  auto inRange = [&](const Vec3 &p) {
-    return p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY &&
-           p.z >= minZ && p.z <= maxZ;
-  };
+  // `new AABB(worldPosition).inflate(range).expandTowards(0.0, level.getHeight(), 0.0)`
+  const Aabb bb = Aabb{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                       static_cast<double>(pos.z),
+                       static_cast<double>(pos.x + 1),
+                       static_cast<double>(pos.y + 1),
+                       static_cast<double>(pos.z + 1)}
+                      .inflate(range)
+                      .expandTowards(Vec3{0.0, worldHeight, 0.0});
+  std::vector<ServerPlayer *> players;
   for (Entity *entity : world.players()) {
     auto *player = dynamic_cast<ServerPlayer *>(entity);
-    if (!player || player->isRemoved() || !inRange(player->position))
+    if (!player || player->isRemoved() || player->isSpectator() ||
+        !player->boundingBox().intersects(bb))
       continue;
+    players.push_back(player);
+  }
+  for (ServerPlayer *player : players) {
     player->addEffect(MobEffectInstance(*primaryPower, durationTicks, baseAmp,
                                         true, true));
   }
   if (levels >= 4 && primaryPower != secondaryPower && secondaryPower) {
-    for (Entity *entity : world.players()) {
-      auto *player = dynamic_cast<ServerPlayer *>(entity);
-      if (!player || player->isRemoved() || !inRange(player->position))
-        continue;
+    for (ServerPlayer *player : players) {
       player->addEffect(
           MobEffectInstance(*secondaryPower, durationTicks, 0, true, true));
     }
@@ -6724,16 +6722,11 @@ void conduitTickServer(World &world, Pos pos, const BlockState &,
     conduit.isHunting =
         conduit.effectBlocks.size() >=
         static_cast<std::size_t>(ConduitBlockEntity::kMinKillSize);
+    // 对应 `ConduitBlockEntity.serverTick`（ConduitBlockEntity.java:106-109）：
+    // 仅在 `active` 时应用效果并更新/清空 `destroyTarget`；失活时不清空已存目标 UUID。
     if (active) {
       conduitApplyEffects(world, pos, conduit.effectBlocks);
       conduitUpdateAndAttackTarget(world, pos, conduit, conduit.isHunting);
-    } else {
-      // 对应 `updateDestroyTarget(null, ..., false)`：未激活时清空绑定，
-      // 同时在目标变化时广播方块实体更新。
-      if (conduit.targetUuid) {
-        conduit.targetUuid.reset();
-        world.notifyBlockEntityUpdate(pos);
-      }
     }
   }
 
@@ -8337,6 +8330,38 @@ bool beehiveUseItemOnHand(World &world, Pos pos, const BlockState &state,
     hiveEmptied = true;
   } else if (held->is(Items::GLASS_BOTTLE)) {
     const ItemStack honeyBottle = itemStack(Items::HONEY_BOTTLE, 1);
+    auto giveOrDropHoney = [&](const ItemStack &stack) {
+      if (ctx.giveItem) {
+        if (ctx.giveItem(stack))
+          return;
+      } else if (player) {
+        for (int i = 0; i <= 35; ++i) {
+          const ItemStack &slot = player->getInventoryItem(i);
+          if (!slot.empty() && slot.isSameItemSameComponents(stack) &&
+              slot.count + stack.count <= slot.maxStackSize()) {
+            ItemStack merged = slot;
+            merged.count += stack.count;
+            player->setInventoryItem(i, std::move(merged));
+            return;
+          }
+        }
+        for (int i = 0; i <= 35; ++i) {
+          if (player->getInventoryItem(i).empty()) {
+            player->setInventoryItem(i, stack);
+            return;
+          }
+        }
+      }
+      if (player) {
+        world.spawnItemAt(
+            Vec3{player->position.x,
+                 player->position.y + player->eyeHeight() - 0.3,
+                 player->position.z},
+            stack);
+      } else {
+        world.spawnItem(pos, stack);
+      }
+    };
     if (canMutateHand) {
       ItemStack bottleStack = readHand();
       if (bottleStack.empty() || !bottleStack.is(Items::GLASS_BOTTLE))
@@ -8347,14 +8372,10 @@ bool beehiveUseItemOnHand(World &world, Pos pos, const BlockState &state,
         writeHand(honeyBottle);
       } else {
         writeHand(std::move(bottleStack));
-        if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
-          world.spawnItem(pos, honeyBottle);
-        }
+        giveOrDropHoney(honeyBottle);
       }
     } else {
-      if (!ctx.giveItem || !ctx.giveItem(honeyBottle)) {
-        world.spawnItem(pos, honeyBottle);
-      }
+      giveOrDropHoney(honeyBottle);
       if (ctx.consumeHeldItem)
         *ctx.consumeHeldItem = true;
     }

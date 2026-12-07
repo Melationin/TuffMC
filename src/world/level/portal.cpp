@@ -990,8 +990,12 @@ Vec3 findExitPortalXZPosTentative(World &world, WorldChunkManager *chunkManager,
   const double gx = static_cast<double>(endGatewayPos.x);
   const double gz = static_cast<double>(endGatewayPos.z);
   const double len = std::sqrt(gx * gx + gz * gz);
-  const Vec3 dir =
-      len > 1.0e-4 ? Vec3{gx / len, 0.0, gz / len} : Vec3{1.0, 0.0, 0.0};
+  // Matches Vec3.normalize() (Vec3.java:84-86) and
+  // TheEndGatewayBlockEntity.findExitPortalXZPosTentative: zero-length
+  // horizontal vector preserves (0, 0, 0) instead of substituting (+1, 0, 0).
+  const Vec3 dir = len < static_cast<double>(1.0e-5f)
+                       ? Vec3{0.0, 0.0, 0.0}
+                       : Vec3{gx / len, 0.0, gz / len};
   Vec3 tentative = dir * 1024.0;
 
   for (int chunkLimit = 16; chunkLimit-- > 0;) {

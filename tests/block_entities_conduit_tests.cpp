@@ -391,6 +391,56 @@ void testHuntingAttack() {
   assert(zombie->health() == before - 4.0f);
 }
 
+// S3D-P2-2：对应 `ConduitBlockEntity.serverTick`（ConduitBlockEntity.java:93-110,199-209）：
+// 潮涌核心失活（!active）时不清空已存 `targetUuid`；仅在仍激活但不再狩猎（16 <= frame < 42）
+// 时经 `updateAndAttackTarget(..., false)` 清空。
+void testInactivePreservesTargetUuid() {
+  World world;
+  world.setSeed(17);
+  world.rules.spawnMobs = false;
+  const Pos pos{4, 64, 4};
+  placeConduit(world, pos, 42);
+  auto zombie =
+      spawnZombie(world, Vec3{pos.x + 3.5, static_cast<double>(pos.y), pos.z + 0.5});
+  setBlockRaw(world, Pos{pos.x + 3, pos.y, pos.z}, Blocks::WATER.defaultState());
+  setBlockRaw(world, Pos{pos.x + 3, pos.y + 1, pos.z},
+              Blocks::WATER.defaultState());
+
+  world.setGameTime(0);
+  tickConduit(world, pos);
+  auto conduit = conduitEntityAt(world, pos);
+  assert(conduit != nullptr);
+  assert(conduit->isActive && conduit->isHunting);
+  assert(conduit->targetUuid.has_value() && *conduit->targetUuid == zombie->uuid);
+  const float hpAfterFirstHit = zombie->health();
+  assert(hpAfterFirstHit == 16.0f);
+
+  // 破坏 3x3x3 水体使潮涌核心失活：targetUuid 必须保留且不再攻击。
+  setBlockRaw(world, Pos{pos.x - 1, pos.y + 1, pos.z}, Blocks::STONE.defaultState());
+  world.setGameTime(40);
+  tickConduit(world, pos);
+  assert(!conduit->isActive);
+  assert(!conduit->isHunting);
+  assert(conduit->targetUuid.has_value() && *conduit->targetUuid == zombie->uuid);
+  assert(zombie->health() == hpAfterFirstHit);
+
+  // 恢复水体但拆除部分框架至 16 块（active=true, isHunting=false）：
+  // updateAndAttackTarget(..., false) 应清空 targetUuid。
+  setBlockRaw(world, Pos{pos.x - 1, pos.y + 1, pos.z}, Blocks::WATER.defaultState());
+  const std::vector<Pos> offsets = ringOffsets();
+  for (int i = 16; i < 42; ++i) {
+    const Pos o = offsets[static_cast<std::size_t>(i)];
+    setBlockRaw(world, Pos{pos.x + o.x, pos.y + o.y, pos.z + o.z},
+                Blocks::WATER.defaultState());
+  }
+  world.setGameTime(80);
+  tickConduit(world, pos);
+  assert(conduit->isActive);
+  assert(!conduit->isHunting);
+  assert(!conduit->targetUuid.has_value());
+  assert(zombie->health() == hpAfterFirstHit);
+}
+
 // ===========================================================================
 // 5. 类型识别
 // ===========================================================================
@@ -424,6 +474,7 @@ int main() {
   testWaterCubeRequirement();
   testFrameCountsAndEffects();
   testHuntingAttack();
+  testInactivePreservesTargetUuid();
   testTypeIdentity();
   std::cout << "block_entities_conduit_tests: all assertions passed\n";
   return 0;

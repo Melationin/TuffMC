@@ -468,6 +468,36 @@ void testLeavesAndSnowDrops() {
   }
 }
 
+void testFireSpreadDistanceParity() {
+  // S3B-P2-1: anyPlayerCloseEnoughForFireSpread measures distance to integer
+  // block coordinates (pos.x, pos.y, pos.z) matching Java new Vec3(BlockPos),
+  // without a +0.5 center offset.
+  World w;
+  w.loadChunk(0, 0);
+  w.rules.fireSpreadRadiusAroundPlayer = 10;
+
+  auto player =
+      std::make_shared<ServerPlayer>(w, Vec3{0.0, 64.0, 0.0}, "FireDistTester");
+  w.addEntity(player);
+
+  require(!w.anyPlayerCloseEnoughForFireSpread(Pos{10, 64, 0}),
+          "S3B-P2-1: exact radius on +X is outside strict < radius");
+  require(!w.anyPlayerCloseEnoughForFireSpread(Pos{-10, 64, 0}),
+          "S3B-P2-1: exact radius on -X uses integer coords (no +0.5 shift)");
+
+  player->setPos(-0.8, 64.0, 0.0);
+  require(w.anyPlayerCloseEnoughForFireSpread(Pos{9, 64, 0}),
+          "S3B-P2-1: player within radius of integer block corner can spread fire");
+
+  player->discard();
+  w.fireSpreadPlayerPositions.push_back({0.0, 64.0, 0.0});
+  require(!w.anyPlayerCloseEnoughForFireSpread(Pos{-10, 64, 0}),
+          "S3B-P2-1: fireSpreadPlayerPositions uses integer coords");
+  w.fireSpreadPlayerPositions.front() = {-0.8, 64.0, 0.0};
+  require(w.anyPlayerCloseEnoughForFireSpread(Pos{9, 64, 0}),
+          "S3B-P2-1: fireSpreadPlayerPositions accepts within integer radius");
+}
+
 } // namespace
 
 int main() {
@@ -476,6 +506,7 @@ int main() {
   testTreeGrowerAndBonemeal();
   testChorusFlowerRandomTick();
   testLeavesAndSnowDrops();
+  testFireSpreadDistanceParity();
   std::cout << "fire_and_growth_tests passed\n";
   return 0;
 }

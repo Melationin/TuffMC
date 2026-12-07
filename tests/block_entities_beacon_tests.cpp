@@ -508,6 +508,47 @@ void testEffectBroadcastPrimarySecondary() {
   assert(!lowPlayer->getEffect(MobEffectId::Regeneration));
 }
 
+// S3D-P2-1：信标效果查询使用 `new AABB(pos).inflate(range).expandTowards(0, height, 0)`
+// 并按玩家包围盒相交判定（含 `NO_SPECTATORS`），而非仅检查脚部坐标。
+void testEffectBroadcastAabbIntersection() {
+  World world;
+  buildChunkFloor(world);
+  const Pos pos{4, 64, 4};
+  setIronLayer(world, 63, 1); // levels == 1, range == 20 -> AABB [-16, 44, -16] .. [25, 469, 25]
+  world.primeHeightmaps(0, 0);
+  world.setGameTime(0);
+  auto beacon = makeBeacon(world, pos);
+  beacon->primaryPower = MobEffectId::Speed;
+
+  auto spawnAt = [&](Vec3 p, const char *name) {
+    auto player = std::make_shared<ServerPlayer>(world, p, name);
+    world.addEntity(player);
+    return player;
+  };
+  // 脚部 X=25.2 > maxX=25.0，但包围盒 [24.9, 25.5] 与信标 AABB 相交。
+  auto edgeX = spawnAt(Vec3{25.2, 64.0, 4.5}, "EdgeX");
+  // 脚部 Y=43.0 < minY=44.0，但包围盒 [43.0, 44.8] 与信标 AABB 相交。
+  auto edgeY = spawnAt(Vec3{4.5, 43.0, 4.5}, "EdgeY");
+  // 包围盒 [25.0, 25.6] 仅贴边（AABB.intersects 严格不等），不相交；
+  // 玩家宽度为 float(0.6f)，精确半宽为 double(0.6f) * 0.5。
+  const double exactTouchingX = 25.0 + static_cast<double>(0.6f) * 0.5;
+  auto touchingX = spawnAt(Vec3{exactTouchingX, 64.0, 4.5}, "TouchingX");
+  // 旁观者在范围内也不受 `getEntitiesOfClass(Player.class, bb)` 影响。
+  auto spectator = spawnAt(Vec3{6.5, 64.0, 4.5}, "Spectator");
+  spectator->setSpectator(true);
+
+  tickBeacon(world, beacon, pos);
+  require(beacon->levels == 1, "aabb test beacon is level 1");
+  require(edgeX->hasEffect(MobEffectId::Speed),
+          "player intersecting beacon AABB horizontally receives effect");
+  require(edgeY->hasEffect(MobEffectId::Speed),
+          "player intersecting beacon AABB vertically below minY receives effect");
+  require(!touchingX->hasEffect(MobEffectId::Speed),
+          "player only touching AABB boundary does not intersect");
+  require(!spectator->hasEffect(MobEffectId::Speed),
+          "spectator player is excluded from beacon effects");
+}
+
 // ===========================================================================
 // 4. BeaconMenu 协议流
 // ===========================================================================
@@ -712,6 +753,7 @@ int main(int argc, char **argv) {
   testBeamObstruction();
   testEffectBroadcast();
   testEffectBroadcastPrimarySecondary();
+  testEffectBroadcastAabbIntersection();
   testBeaconMenuWire(data);
   testBeaconMenuNoServerTierRestriction(data);
   testSkeletonRemoval();

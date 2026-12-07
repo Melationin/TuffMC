@@ -1120,6 +1120,41 @@ void testS3Batch2AParityFixes() {
   }
 }
 
+void testS3Batch3ParityFixes() {
+  // S3A-P2-4: DetectorRailBlock.tick only runs checkPressed when powered=true,
+  // so a stale scheduled tick cannot power an unpowered detector rail.
+  {
+    World w;
+    setupFloor(w);
+    const Pos railPos{4, 64, 10};
+    w.rawSetBlock(railPos, Blocks::DETECTOR_RAIL.defaultState()
+                               .with("shape", "north_south")
+                               .with("powered", "false"));
+    auto cart = std::make_shared<Minecart>(w, Vec3{4.5, 64.0625, 10.5});
+    w.addEntity(cart);
+
+    Blocks::DETECTOR_RAIL.tick(w, railPos, w.getBlock(railPos), w.random);
+    require(!poweredOf(w.getBlock(railPos)),
+            "S3A-P2-4: stale detector rail tick must not power unpowered rail");
+    require(!w.hasScheduledTick(railPos, Blocks::DETECTOR_RAIL),
+            "S3A-P2-4: stale detector rail tick must not reschedule while unpowered");
+
+    w.rawSetBlock(railPos, Blocks::DETECTOR_RAIL.defaultState()
+                               .with("shape", "north_south")
+                               .with("powered", "true"));
+    Blocks::DETECTOR_RAIL.tick(w, railPos, w.getBlock(railPos), w.random);
+    require(poweredOf(w.getBlock(railPos)),
+            "S3A-P2-4: powered detector rail with cart stays powered on tick");
+    require(w.hasScheduledTick(railPos, Blocks::DETECTOR_RAIL),
+            "S3A-P2-4: powered detector rail with cart reschedules tick");
+
+    cart->discard();
+    Blocks::DETECTOR_RAIL.tick(w, railPos, w.getBlock(railPos), w.random);
+    require(!poweredOf(w.getBlock(railPos)),
+            "S3A-P2-4: powered detector rail without cart releases on tick");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1133,6 +1168,7 @@ int main() {
   testRailTJunctionSignalSources();
   testS3Batch1ParityFixes();
   testS3Batch2AParityFixes();
+  testS3Batch3ParityFixes();
   std::cout << "redstone_components_tests passed\n";
   return 0;
 }

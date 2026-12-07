@@ -1183,19 +1183,11 @@ bool tryBoneMealGrowingPlant(World &world, Pos pos, const BlockState &state,
                              bool netherVines) {
   Pos headPos = pos;
   if (state.is(bodyBlock)) {
-    while (true) {
-      const Pos nextPos = headPos.relative(growthDir);
-      if (!detail::isInsideWorldY(world, nextPos.y))
-        return false;
-      const BlockState nextState = world.getBlock(nextPos);
-      if (nextState.is(headBlock)) {
-        headPos = nextPos;
-        break;
-      }
-      if (!nextState.is(bodyBlock))
-        return false;
-      headPos = nextPos;
-    }
+    const auto foundHead = detail::growingPlantHeadPos(world, pos, bodyBlock,
+                                                       headBlock, growthDir);
+    if (!foundHead)
+      return false;
+    headPos = *foundHead;
   }
   const BlockState headState = world.getBlock(headPos);
   if (!headState.is(headBlock))

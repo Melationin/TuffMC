@@ -1091,6 +1091,60 @@ void testS3P1EnvSpecialParity() {
   std::printf("  [PASS] testS3P1EnvSpecialParity\n");
 }
 
+void testS3P2EnvSpecialParity() {
+  // S3B-P2-3: Filling an EndPortalFrame calls Block.pushEntitiesUp before
+  // writing eye=true, lifting non-spectator entities overlapping the added eye
+  // collision volume [4..12, 13..16, 4..12] to pos.y + 1.0 while leaving
+  // spectators and rim-only entities untouched.
+  {
+    World world = makeLoadedWorld(4, 6, 4, 6);
+    const Pos framePos{80, 64, 80};
+    world.setBlock(framePos,
+                   Blocks::END_PORTAL_FRAME.defaultState()
+                       .with("facing", "north")
+                       .with("eye", "false"),
+                   3);
+
+    const double emptyTopY = static_cast<double>(framePos.y) + 13.0 / 16.0;
+    const double fullTopY = static_cast<double>(framePos.y) + 1.0;
+
+    auto pigCenter = std::make_shared<Pig>();
+    pigCenter->setPos(framePos.x + 0.5, emptyTopY, framePos.z + 0.5);
+    world.addEntity(pigCenter);
+
+    auto spectator = std::make_shared<ServerPlayer>(
+        world, Vec3{framePos.x + 0.5, emptyTopY, framePos.z + 0.5}, "Spec");
+    spectator->spectator = true;
+    world.addEntity(spectator);
+
+    // ItemEntity width is 0.25 -> centered at +0.10 spans [-0.025, 0.225],
+    // strictly outside the eye X/Z footprint [0.25, 0.75].
+    auto rimItem = std::make_shared<ItemEntity>(
+        world, Vec3{framePos.x + 0.1, emptyTopY, framePos.z + 0.1},
+        itemStack("minecraft:stone", 1), Vec3{});
+    world.addEntity(rimItem);
+
+    ItemStack eye = itemStack("minecraft:ender_eye", 1);
+    bool consumeHeld = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &eye;
+    ctx.consumeHeldItem = &consumeHeld;
+
+    const bool used = Blocks::END_PORTAL_FRAME.useItemOn(
+        world, framePos, world.getBlock(framePos), ctx);
+    assert(used);
+    assert(world.getBlock(framePos).getView("eye") == "true");
+    assert(std::abs(pigCenter->position.y - fullTopY) < 1.0e-6);
+    assert(std::abs(spectator->position.y - emptyTopY) < 1.0e-6);
+    assert(std::abs(rimItem->position.y - emptyTopY) < 1.0e-6);
+    (void)used;
+    (void)fullTopY;
+  }
+
+  std::printf("  [PASS] testS3P2EnvSpecialParity\n");
+}
+
 } // namespace
 
 int main() {
@@ -1102,6 +1156,7 @@ int main() {
   testPortalAnchorAndDragonEgg();
   testMiscSpecialBlocks();
   testS3P1EnvSpecialParity();
+  testS3P2EnvSpecialParity();
   std::printf("All blocks_clear_env_special_tests passed.\n");
   return 0;
 }

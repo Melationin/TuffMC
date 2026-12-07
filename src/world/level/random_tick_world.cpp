@@ -421,9 +421,12 @@ bool World::anyPlayerCloseEnoughForFireSpread(Pos pos) const {
   const double radius =
       static_cast<double>(rules.fireSpreadRadiusAroundPlayer);
   const double maxDistSq = radius * radius;
-  const double tx = static_cast<double>(pos.x) + 0.5;
-  const double ty = static_cast<double>(pos.y) + 0.5;
-  const double tz = static_cast<double>(pos.z) + 0.5;
+  // Matches ServerLevel.canSpreadFireAround -> ChunkMap.anyPlayerCloseEnoughTo
+  // (ChunkMap.java:962-972, Vec3.java:76-78): distance is measured to new Vec3(pos),
+  // i.e., the integer block coordinates without a +0.5 center offset.
+  const double tx = static_cast<double>(pos.x);
+  const double ty = static_cast<double>(pos.y);
+  const double tz = static_cast<double>(pos.z);
   for (const Vec3 &playerPos : fireSpreadPlayerPositions) {
     const double dx = playerPos.x - tx;
     const double dy = playerPos.y - ty;

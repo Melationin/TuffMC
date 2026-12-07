@@ -1409,6 +1409,69 @@ void testS3BP1FloraAndWorldParity() {
   }
 }
 
+void testS3Batch3FloraParity() {
+  // S3B-P2-2: CocoaBlock.getStateForPlacement uses orderedPlacementDirections(ctx),
+  // promoting opposite(clickedFace) over raw player look direction.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos target{6, 65, 17};
+    const Pos southLog{6, 65, 18};
+    const Pos eastLog{7, 65, 17};
+    world.rawSetBlock(southLog, Blocks::JUNGLE_LOG.defaultState());
+    world.rawSetBlock(eastLog, Blocks::JUNGLE_LOG.defaultState());
+
+    BlockPlaceContext ctx;
+    ctx.clickedPos = eastLog;
+    ctx.targetPos = target;
+    ctx.clickedFace = Direction::West;
+    ctx.horizontalFacing = Direction::South;
+    ctx.playerYaw = 0.0f; // raw look order puts South first
+    ctx.playerPitch = 0.0f;
+    const auto placed = Blocks::COCOA.getStateForPlacement(world, ctx);
+    require(placed.has_value() && placed->getView("facing") == "east",
+            "S3B-P2-2: cocoa placement promotes opposite(clickedFace) over look direction");
+  }
+
+  // S3B-P2-5: growingPlantHeadPos uses dimension build height instead of a
+  // hardcoded 384-step cap and respects world.minY()..world.maxY().
+  {
+    auto verifyFullHeightVine = [](int minY, int maxY) {
+      World w(minY, maxY);
+      w.loadChunk(0, 0);
+      const int x = 4, z = 4;
+      w.rawSetBlock({x, minY, z}, Blocks::STONE.defaultState());
+      for (int y = minY + 1; y <= maxY - 3; ++y) {
+        w.rawSetBlock({x, y, z}, Blocks::TWISTING_VINES_PLANT.defaultState());
+      }
+      const Pos headPos{x, maxY - 2, z};
+      const Pos topPos{x, maxY - 1, z};
+      w.rawSetBlock(headPos,
+                    Blocks::TWISTING_VINES.defaultState().with("age", "0"));
+      w.rawSetBlock(topPos, Blocks::AIR.defaultState());
+
+      const Pos bottomBody{x, minY + 1, z};
+      require(Blocks::TWISTING_VINES_PLANT.isValidBonemealTarget(
+                  w, bottomBody, w.getBlock(bottomBody)),
+              "S3B-P2-5: twisting vine body reaches head across full build height");
+      require(Blocks::TWISTING_VINES_PLANT.performBonemeal(
+                  w, bottomBody, w.getBlock(bottomBody)),
+              "S3B-P2-5: bonemeal from bottom body grows head to maxY - 1");
+      require(w.getBlock(topPos).is(Blocks::TWISTING_VINES),
+              "S3B-P2-5: head reaches top buildable block");
+      require(!Blocks::TWISTING_VINES_PLANT.isValidBonemealTarget(
+                  w, bottomBody, w.getBlock(bottomBody)),
+              "S3B-P2-5: bonemeal stops at world maxY boundary");
+    };
+
+    verifyFullHeightVine(-64, 320);
+    verifyFullHeightVine(0, 128);
+    if constexpr (kMaxWorldHeight > 384) {
+      verifyFullHeightVine(0, kMaxWorldHeight);
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1421,6 +1484,7 @@ int main() {
   testGroup6AquaticAndGrowingPlants();
   testVanillaParityUpdateOrders();
   testS3BP1FloraAndWorldParity();
+  testS3Batch3FloraParity();
   std::cout << "blocks_clear_flora tests passed\n";
   return 0;
 }
