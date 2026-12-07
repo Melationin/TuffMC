@@ -1,8 +1,12 @@
 #include "tuff/core/nbt.hpp"
+#include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <array>
 #include <cassert>
@@ -404,6 +408,24 @@ void testWirePatchNormalization(const Registry &registry) {
   assert(!hashedStackMatches(registry, hashItemStack(registry, stone), decoded));
   assert(!roundTrip(withItemComponents(itemStack(Items::TIPPED_ARROW, 1), emptyPotion))
               .components);
+
+  for (int id : {42, 49, 51, 54, 76}) {
+    const auto name = dataComponentNameById(id);
+    auto rawStack = nbt::Tag::makeCompound();
+    rawStack.put("id", nbt::Tag::makeString("minecraft:stick"));
+    rawStack.put("count", nbt::Tag::makeInt(1));
+    auto rawComponents = nbt::Tag::makeCompound();
+    rawComponents.put(std::string(name),
+                      id == 49 ? nbt::Tag::makeList(10) : nbt::Tag::makeCompound());
+    rawStack.put("components", std::move(rawComponents));
+    const auto stack = decodeItemStackNbt(rawStack);
+    assert(stack && stack->components);
+    assert(stack->components->explicitEmptyComponents.contains(name));
+    const auto hashed = hashItemStack(registry, *stack);
+    assert(hashed.components.addedComponents.at(id) ==
+           (id == 49 ? hash_ops::list({}) : hash_ops::map({})));
+    assert(itemHasComponent(roundTrip(*stack), name));
+  }
 
   for (const auto &[name, id] : std::array<std::pair<std::string_view, int>, 3>{{
            {"minecraft:tipped_arrow", 52},
@@ -1194,6 +1216,41 @@ void testCollectionBounds(const Registry &registry) {
 }
 
 void testDirectHolders(const Registry &registry) {
+  auto inlineSound = nbt::Tag::makeCompound();
+  inlineSound.put("sound_id", nbt::Tag::makeString("tuff:custom_horn"));
+  inlineSound.put("range", nbt::Tag::makeFloat(96.0f));
+  auto description = nbt::Tag::makeCompound();
+  description.put("translate", nbt::Tag::makeString("tuff.instrument.horn"));
+  description.put("color", nbt::Tag::makeString("gold"));
+  constexpr std::string_view registeredSound = "minecraft:item.shield.block";
+  for (const auto &sound :
+       std::array{nbt::Tag::makeString(registeredSound), inlineSound}) {
+    auto instrument = nbt::Tag::makeCompound();
+    instrument.put("sound_event", sound);
+    instrument.put("use_duration", nbt::Tag::makeFloat(2.5f));
+    instrument.put("range", nbt::Tag::makeFloat(128.0f));
+    instrument.put("description", description);
+    roundTripExtra(registry, "minecraft:goat_horn", "minecraft:instrument",
+                   instrument, 61);
+
+    ItemComponentData components;
+    components.extraComponents.emplace("minecraft:instrument", instrument);
+    std::vector<std::pair<int, Writer>> encoded;
+    encodeItemComponents(registry, components, encoded);
+    assert(encoded.size() == 1 && encoded.front().first == 61);
+    Reader reader(encoded.front().second.data);
+    assert(reader.varInt() == 0);
+    if (sound.isCompound()) {
+      assert(reader.varInt() == 0 && reader.string() == "tuff:custom_horn");
+      assert(reader.bool_() && reader.f32() == 96.0f);
+    } else {
+      const int soundId = registry.soundEventId(registeredSound);
+      assert(soundId >= 0 && reader.varInt() == soundId + 1);
+    }
+    assert(reader.f32() == 2.5f && reader.f32() == 128.0f);
+    assert(hashItemComponents(registry, components).addedComponents.contains(61));
+  }
+
   nbt::Tag directMaterial = nbt::Tag::makeCompound();
   directMaterial.put("asset_name", nbt::Tag::makeString("tuff_alloy"));
   nbt::Tag overrides = nbt::Tag::makeCompound();
@@ -1641,6 +1698,119 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
   }
 }
 
+void testCraftingTableAndAnvilResults(const ProtocolData &data) {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos table{4, 64, 4};
+  const Pos anvil{5, 64, 4};
+  for (const Pos pos : {table, anvil})
+    world.setBlock(pos.relative(Direction::Down), Blocks::STONE.defaultState(), 3);
+  world.setBlock(table, Blocks::CRAFTING_TABLE.defaultState(), 3);
+  world.setBlock(anvil, Blocks::ANVIL.defaultState(), 3);
+
+  ServerOptions options;
+  options.spawn = {4.5, 64.0, 5.5};
+  options.chunks = {{0, 0}};
+  options.spawnPlayerEntity = true;
+  Session session(world, data, options);
+  const auto send = [&](int packet, const Writer &payload) {
+    session.receive(frame(packet, payload.data));
+    (void)session.takeOutput();
+  };
+  const auto play = [&](std::string_view packet, const Writer &payload) {
+    send(data.packet("play", "serverbound", packet), payload);
+  };
+
+  Writer handshake;
+  handshake.varInt(775);
+  handshake.string("localhost");
+  handshake.i16(25565);
+  handshake.varInt(2);
+  send(0, handshake);
+  Writer login;
+  login.string("StationResults");
+  login.raw(Uuid{});
+  send(0, login);
+  send(3, {});
+  Writer packs;
+  packs.varInt(0);
+  send(7, packs);
+  send(3, {});
+  assert(session.phase() == Phase::Play && session.playerEntity());
+  Writer teleport;
+  teleport.varInt(1);
+  play("accept_teleportation", teleport);
+  session.setGameMode(0);
+  auto &player = *session.playerEntity();
+
+  const auto open = [&](Pos pos, int sequence) {
+    Writer out;
+    out.varInt(0);
+    out.position(pos);
+    out.varInt(static_cast<int>(Direction::Up));
+    out.f32(0.5f);
+    out.f32(0.5f);
+    out.f32(0.5f);
+    out.bool_(false);
+    out.bool_(false);
+    out.varInt(sequence);
+    play("use_item_on", out);
+    assert(session.openContainerId() > 0);
+  };
+  const auto click = [&](std::int16_t slot, int mode = 0) {
+    Writer out;
+    out.varInt(session.openContainerId());
+    out.varInt(1);
+    out.i16(slot);
+    out.u8(0);
+    out.varInt(mode);
+    out.varInt(0);
+    out.bool_(false);
+    play("container_click", out);
+  };
+
+  player.setInventoryItem(9, itemStack(Items::OAK_LOG, 2));
+  open(table, 1);
+  click(10);
+  click(1);
+  for (int slot = 0; slot < 36; ++slot)
+    player.setInventoryItem(slot, itemStack(Items::STONE, 64));
+  player.setInventoryItem(0, itemStack(Items::OAK_PLANKS, 63));
+  click(0, 1);
+  assert(session.inventory()[0].count == 64);
+  click(0, 1); // With no room, the remaining log stays in the grid.
+  int droppedPlanks = 0;
+  for (const auto &entity : world.entities) {
+    const auto *drop = dynamic_cast<const ItemEntity *>(entity.get());
+    if (drop && drop->item.is(Items::OAK_PLANKS))
+      droppedPlanks += drop->item.count;
+  }
+  assert(droppedPlanks == 3);
+  player.setInventoryItem(9, {});
+  Writer close;
+  close.varInt(session.openContainerId());
+  play("container_close", close);
+  assert(session.inventory()[9].is(Items::OAK_LOG) &&
+         session.inventory()[9].count == 1);
+
+  player.experienceLevel = 10;
+  player.setInventoryItem(9, withItemDamage(itemStack(Items::IRON_PICKAXE), 20));
+  player.setInventoryItem(10, itemStack(Items::ENCHANTED_BOOK));
+  open(anvil, 2);
+  click(3);
+  click(0);
+  click(4);
+  click(1);
+  Writer name;
+  name.string("Workshop Pickaxe");
+  play("rename_item", name);
+  click(2);
+  const auto &result = session.carriedItem();
+  assert(result.is(Items::IRON_PICKAXE) && result.damageValue() == 20);
+  assert(result.components && result.components->customName == "Workshop Pickaxe");
+  assert(player.experienceLevel == 9);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1661,6 +1831,7 @@ int main(int argc, char **argv) {
   testDirectHolders(registry);
   testNestedDepthBudget(registry);
   testComponentRemovalPatchSemantics(registry);
+  testCraftingTableAndAnvilResults(ProtocolData(assets));
 
   std::cout << "batch4_item_wire_components_test passed (110/110 components + patches)\n";
   return 0;

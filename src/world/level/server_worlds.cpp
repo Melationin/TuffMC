@@ -257,7 +257,11 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
 
   if (!set.blockTagPacks_.empty()) {
     auto lootReg = std::make_shared<LootTableRegistry>();
-    if (!lootReg->load(discoverDefaultLootDirectory(), set.blockTagPacks_)) {
+    const bool loaded =
+        lootReg->load(discoverDefaultLootDirectory(), set.blockTagPacks_);
+    for (const auto &error : lootReg->diagnostics().errors)
+      std::cerr << "Loot resource: " << error << '\n';
+    if (!loaded) {
       std::string msg = "cannot load loot table packs";
       if (!lootReg->diagnostics().errors.empty())
         msg += ": " + lootReg->diagnostics().errors.front();

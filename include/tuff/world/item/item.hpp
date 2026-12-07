@@ -7,6 +7,7 @@
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/core/nbt.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -234,6 +235,11 @@ struct ItemMetadata {
   std::uint32_t toolRuleOffset = 0;
   std::uint16_t toolRuleCount = 0;
 };
+
+inline constexpr std::size_t kBookEditMaxPages = 100;
+inline constexpr std::size_t kBookEditMaxPageLength = 1024;
+inline constexpr std::size_t kBookEditMaxTitleLength = 32;
+bool bookEditTextFits(std::string_view text, std::size_t maxCodeUnits);
 
 // 成书内容组件（对应 26.1 `WrittenBookContent`）。
 struct WrittenBookContent {

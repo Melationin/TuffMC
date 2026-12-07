@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 #include <zlib.h>
 
 namespace tuff {
@@ -503,9 +504,13 @@ bool parseNumberProviderJson(JsonVal v, NumberProvider &out,
     }
     const std::string objective = scoreNode.asString();
     float scale = 1.0f;
-    if (const JsonVal scaleNode = v["scale"]) {
-      if (const auto sd = scaleNode.tryDouble())
-        scale = static_cast<float>(*sd);
+    if (const JsonVal scaleNode = v["scale"]; scaleNode.isNumber()) {
+      const auto sd = scaleNode.tryDouble();
+      if (!sd) {
+        error = "score number provider 'scale' must be a finite number";
+        return false;
+      }
+      scale = static_cast<float>(*sd);
     }
     auto parseEntityTargetStr = [](std::string_view name)
         -> std::optional<NumberProvider::ScoreTarget> {
@@ -852,7 +857,7 @@ bool parseLevelBasedValueJson(JsonVal v, LevelBasedValueIR &out,
   return false;
 }
 
-nbt::Tag jsonToNbtTag(JsonVal v);
+std::optional<nbt::Tag> jsonToNbtTag(JsonVal v);
 
 std::string jsonScalarToString(JsonVal v) {
   if (v.isString())
@@ -1337,8 +1342,13 @@ bool parseEntityPredicateJson(JsonVal v, EntityPredicateIR &out,
         return false;
       }
       for (const auto [ck, cv] : val.entries()) {
-        out.exactComponents.emplace_back(normalizeId(ck),
-                                         parseEntityComponentValueJson(cv));
+        auto component = parseEntityComponentValueJson(cv);
+        if (!cv.isNull() && !component.nbtValue) {
+          error = "entity component '" + std::string(ck) +
+                  "' contains a non-finite number";
+          return false;
+        }
+        out.exactComponents.emplace_back(normalizeId(ck), std::move(component));
       }
     } else {
       out.hasUnsupported = true;
@@ -1691,7 +1701,12 @@ bool parseConditionJson(JsonVal v, LootConditionNode &out,
       return false;
     }
     out.attributeId = normalizeId(attrNode.asStringView());
-    out.attributeValue = jsonToNbtTag(valNode);
+    auto attribute = jsonToNbtTag(valNode);
+    if (!attribute) {
+      error = "environment attribute value contains a non-finite number";
+      return false;
+    }
+    out.attributeValue = std::move(*attribute);
     break;
   }
   case LootConditionNode::Kind::WeatherCheck: {
@@ -1814,21 +1829,30 @@ bool parseEnchantOptions(JsonVal obj, LootFunctionNode &out,
   return true;
 }
 
-nbt::Tag jsonToNbtTag(JsonVal v) {
+std::optional<nbt::Tag> jsonToNbtTag(JsonVal v) {
   if (v.isBool())
     return nbt::Tag::makeByte(v.asBool() ? 1 : 0);
   if (v.isNumber()) {
-    if (const auto integer = parseJsonInt32(v))
-      return nbt::Tag::makeInt(*integer);
-    return nbt::Tag::makeDouble(v.asDouble());
+    if (const auto integer = parseJsonInt64(v)) {
+      if (std::in_range<std::int32_t>(*integer))
+        return nbt::Tag::makeInt(static_cast<std::int32_t>(*integer));
+      return nbt::Tag::makeLong(*integer);
+    }
+    if (const auto number = v.tryDouble())
+      return nbt::Tag::makeDouble(*number);
+    return std::nullopt;
   }
   if (v.isString())
     return nbt::Tag::makeString(v.asString());
   if (v.isArray()) {
     std::vector<nbt::Tag> items;
     items.reserve(v.size());
-    for (const JsonVal elem : v.items())
-      items.push_back(jsonToNbtTag(elem));
+    for (const JsonVal elem : v.items()) {
+      auto item = jsonToNbtTag(elem);
+      if (!item)
+        return std::nullopt;
+      items.push_back(std::move(*item));
+    }
     return loot_detail::makeNbtList(std::move(items));
   }
   if (v.isObject()) {
@@ -1836,7 +1860,10 @@ nbt::Tag jsonToNbtTag(JsonVal v) {
     for (const auto [k, val] : v.entries()) {
       if (val.isNull())
         continue;
-      t.put(std::string(k), jsonToNbtTag(val));
+      auto field = jsonToNbtTag(val);
+      if (!field)
+        return std::nullopt;
+      t.put(std::string(k), std::move(*field));
     }
     return t;
   }
@@ -2156,7 +2183,12 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
           out.nameTarget == LootFunctionNode::NameTarget::ItemName
               ? "minecraft:item_name"
               : "minecraft:custom_name";
-      out.componentsToSet.emplace_back(component, jsonToNbtTag(name));
+      auto value = jsonToNbtTag(name);
+      if (!value) {
+        error = "set_name 'name' contains a non-finite number";
+        return false;
+      }
+      out.componentsToSet.emplace_back(component, std::move(*value));
     }
     if (!parseTextResolutionTarget(v["entity"], out, error))
       return false;
@@ -2200,7 +2232,12 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
             return false;
           }
         }
-        out.componentsToSet.emplace_back(std::move(id), jsonToNbtTag(val));
+        auto value = jsonToNbtTag(val);
+        if (!value) {
+          error = "component '" + id + "' contains a non-finite number";
+          return false;
+        }
+        out.componentsToSet.emplace_back(std::move(id), std::move(*value));
       }
     }
     break;
@@ -2234,7 +2271,12 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
         error = "set_lore 'lore' entries must be text components";
         return false;
       }
-      lines.push_back(jsonToNbtTag(line));
+      auto value = jsonToNbtTag(line);
+      if (!value) {
+        error = "set_lore 'lore' entry contains a non-finite number";
+        return false;
+      }
+      lines.push_back(std::move(*value));
     }
     out.componentsToSet.emplace_back("minecraft:lore",
                                      loot_detail::makeNbtList(std::move(lines)));
@@ -2370,7 +2412,12 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
       }
       out.customDataTag = std::move(*parsed);
     } else if (tagNode.isObject()) {
-      out.customDataTag = jsonToNbtTag(tagNode);
+      auto tag = jsonToNbtTag(tagNode);
+      if (!tag) {
+        error = "set_custom_data 'tag' contains a non-finite number";
+        return false;
+      }
+      out.customDataTag = std::move(*tag);
     } else {
       error = "set_custom_data 'tag' must be string or object";
       return false;
@@ -2596,40 +2643,10 @@ bool parseLootTableValue(JsonVal root, std::string_view id, LootTable &out,
   return true;
 }
 
-bool hasOnlyFiniteNumbers(JsonVal v) noexcept {
-  if (v.isNumber())
-    return v.tryDouble().has_value();
-  if (v.isArray()) {
-    for (const JsonVal elem : v.items()) {
-      if (!hasOnlyFiniteNumbers(elem))
-        return false;
-    }
-  } else if (v.isObject()) {
-    for (const auto [k, val] : v.entries()) {
-      (void)k;
-      if (!hasOnlyFiniteNumbers(val))
-        return false;
-    }
-  }
-  return true;
-}
-
-JsonDoc parseJsonRootStrict(std::string_view jsonText, std::string &error) {
-  error.clear();
-  JsonDoc doc = JsonDoc::parse(jsonText, &error, /*exactNumbers=*/true);
-  if (!doc)
-    return {};
-  if (!hasOnlyFiniteNumbers(doc.root())) {
-    error = "JSON number must be finite";
-    return {};
-  }
-  return doc;
-}
-
 bool parseLootTableJson(std::string_view jsonText, std::string_view id,
                         LootTable &out, LootTableRegistry::Diagnostics &diag,
                         std::string &error) {
-  const JsonDoc doc = parseJsonRootStrict(jsonText, error);
+  const JsonDoc doc = JsonDoc::parse(jsonText, &error, /*exactNumbers=*/true);
   if (!doc)
     return false;
   return parseLootTableValue(doc.root(), id, out, diag, error);
@@ -2638,7 +2655,7 @@ bool parseLootTableJson(std::string_view jsonText, std::string_view id,
 bool parsePredicateValueJson(std::string_view jsonText, LootConditionNode &out,
                              LootTableRegistry::Diagnostics &diag,
                              std::string &error) {
-  const JsonDoc doc = parseJsonRootStrict(jsonText, error);
+  const JsonDoc doc = JsonDoc::parse(jsonText, &error, /*exactNumbers=*/true);
   if (!doc)
     return false;
   const JsonVal root = doc.root();
@@ -2721,7 +2738,7 @@ bool parseItemModifierValueJson(std::string_view jsonText,
                                 std::vector<LootFunctionNode> &out,
                                 LootTableRegistry::Diagnostics &diag,
                                 std::string &error) {
-  const JsonDoc doc = parseJsonRootStrict(jsonText, error);
+  const JsonDoc doc = JsonDoc::parse(jsonText, &error, /*exactNumbers=*/true);
   if (!doc)
     return false;
   const JsonVal root = doc.root();
@@ -2858,19 +2875,20 @@ bool LootTableRegistry::load(
       instrumentDefinitions[id].push_back({holder});
     }
   }
+  struct LootTableResource {
+    std::filesystem::path file;
+    std::string json;
+    std::string origin;
+  };
+  std::map<std::string, LootTableResource> lootResources;
   std::map<std::string, std::string, std::less<>> packRecipes;
   auto loadPackResource = [&](LootResourceKind kind, const std::string &id,
                               const std::string &json, const std::string &origin) {
     std::string error;
     switch (kind) {
-    case LootResourceKind::LootTable: {
-      LootTable table;
-      if (parseLootTableJson(json, id, table, diagnostics_, error)) {
-        tables_[id] = std::move(table);
-        return;
-      }
-      break;
-    }
+    case LootResourceKind::LootTable:
+      lootResources[id] = {{}, json, origin};
+      return;
     case LootResourceKind::Predicate: {
       LootConditionNode condition;
       if (parsePredicateValueJson(json, condition, diagnostics_, error)) {
@@ -2938,21 +2956,7 @@ bool LootTableRegistry::load(
                                       path.string());
         continue;
       }
-      try {
-        const std::string jsonText = readTextFile(path);
-        LootTable table;
-        std::string err;
-        if (!parseLootTableJson(jsonText, id, table, diagnostics_, err)) {
-          ++diagnostics_.parseErrors;
-          diagnostics_.errors.push_back(id + " (" + path.string() + "): " +
-                                        err);
-          continue;
-        }
-        tables_[id] = std::move(table);
-      } catch (const std::exception &e) {
-        ++diagnostics_.parseErrors;
-        diagnostics_.errors.push_back(id + ": " + e.what());
-      }
+      lootResources[id] = {path, {}, path.string()};
     }
   }
 
@@ -3008,7 +3012,10 @@ bool LootTableRegistry::load(
                                             filePath.string());
               continue;
             }
-            loadPackResource(kind, id, readTextFile(filePath), filePath.string());
+            if (kind == LootResourceKind::LootTable)
+              lootResources[id] = {filePath, {}, filePath.string()};
+            else
+              loadPackResource(kind, id, readTextFile(filePath), filePath.string());
           }
         }
       }
@@ -3033,7 +3040,8 @@ bool LootTableRegistry::load(
     auto smelting = std::make_shared<PackSmelting>();
     for (const auto &[id, json] : packRecipes) {
       overriddenRecipes_.insert(id);
-      const JsonDoc document = JsonDoc::parse(json);
+      const JsonDoc document =
+          JsonDoc::parse(json, nullptr, /*exactNumbers=*/true);
       const JsonVal type = document.root()["type"];
       if (!type.isString() || normalizeId(type.asStringView()) != "minecraft:smelting")
         continue;
@@ -3046,7 +3054,8 @@ bool LootTableRegistry::load(
       CookingRecipe recipe = recipes.cookingRecipes().back();
       const JsonVal result = document.root()["result"];
       if (result.isObject() && result["components"]) {
-        const auto stack = decodeItemStackNbt(jsonToNbtTag(result));
+        const auto encoded = jsonToNbtTag(result);
+        const auto stack = encoded ? decodeItemStackNbt(*encoded) : std::nullopt;
         if (!stack || stack->empty() || stack->count > stack->maxStackSize() ||
             (stack->maxDamage() > 0 && stack->maxStackSize() > 1)) {
           ++diagnostics_.parseErrors;
@@ -3060,9 +3069,29 @@ bool LootTableRegistry::load(
     packSmelting_ = std::move(smelting);
   }
 
+  // ResourceManager selects the highest-priority table by ID before the
+  // loot codec runs. A failed decode leaves that ID absent from the registry.
+  const bool otherResourcesLoaded = diagnostics_.parseErrors == 0;
+  for (auto &[id, resource] : lootResources) {
+    std::string error;
+    try {
+      const std::string json = resource.file.empty() ? std::move(resource.json)
+                                                     : readTextFile(resource.file);
+      LootTable table;
+      if (parseLootTableJson(json, id, table, diagnostics_, error)) {
+        tables_.emplace(id, std::move(table));
+        continue;
+      }
+    } catch (const std::exception &e) {
+      error = e.what();
+    }
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(id + " (" + resource.origin + "): " + error);
+  }
+
   resolveAllReferences();
   diagnostics_.tablesLoaded = tables_.size();
-  return diagnostics_.parseErrors == 0;
+  return otherResourcesLoaded;
 }
 
 const CookingRecipe *LootTableRegistry::matchLootSmelting(
@@ -3074,8 +3103,13 @@ const CookingRecipe *LootTableRegistry::matchLootSmelting(
     return vanilla.matchCooking(RecipeKind::Smelting, stack);
 
   const CookingRecipe *match = nullptr;
+  const auto identifierOrder = [](std::string_view id) {
+    const auto colon = id.find(':');
+    return std::pair{id.substr(colon + 1), id.substr(0, colon)};
+  };
   auto consider = [&](const CookingRecipe &recipe) {
-    if (recipe.kind != RecipeKind::Smelting || (match && match->id <= recipe.id))
+    if (recipe.kind != RecipeKind::Smelting ||
+        (match && identifierOrder(match->id) <= identifierOrder(recipe.id)))
       return;
     const auto &ingredient = recipe.ingredient;
     const auto inTag = [&](const std::string &tag) {

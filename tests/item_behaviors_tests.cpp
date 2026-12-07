@@ -7,6 +7,7 @@
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
@@ -20,10 +21,14 @@
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #ifdef TUFF_HAVE_PROTOCOL
 #include "tuff/network/session.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -246,21 +252,32 @@ void testSpawnEggsAndMobBuckets() {
   auto *spawnedCod = dynamic_cast<Cod *>(world.entities.back().get());
   CHECK(spawnedCod != nullptr);
 
-  // interactLivingEntity on adult Pig spawns baby Pig
-  auto adultPig = std::dynamic_pointer_cast<Pig>(createMob(world, "minecraft:pig"));
-  CHECK(adultPig != nullptr);
-  adultPig->setPos({6.5, 64.0, 10.5});
-  world.addEntity(adultPig);
-  ItemStack pigEgg = withItemCustomName(itemStack(Items::PIG_SPAWN_EGG, 1), "Piglet");
-  const std::size_t beforeBaby = world.entities.size();
-  const auto babyRes = interactItemOnLivingEntity(
-      world, pigEgg, *player, *adultPig, false);
-  CHECK(babyRes.outcome == InteractionOutcome::Success);
-  CHECK(pigEgg.empty());
-  CHECK(world.entities.size() == beforeBaby + 1);
-  auto *babyPig = dynamic_cast<Pig *>(world.entities.back().get());
-  CHECK(babyPig != nullptr && babyPig->isBaby());
-  CHECK(babyPig->customName() && *babyPig->customName() == "Piglet");
+  for (const auto &[eggItem, type] : {
+           std::pair{&Items::PIG_SPAWN_EGG, "minecraft:pig"},
+           std::pair{&Items::COW_SPAWN_EGG, "minecraft:cow"}}) {
+    auto adult = createMob(world, type);
+    CHECK(adult && !adult->isBaby());
+    adult->setPos({6.5, 64.0, 10.5});
+    world.addEntity(adult);
+    ItemComponentData eggComponents;
+    eggComponents.customName = "Baby";
+    nbt::Tag entityData = nbt::Tag::makeCompound();
+    entityData.put("id", nbt::Tag::makeString(type));
+    entityData.put("Age", nbt::Tag::makeInt(0));
+    eggComponents.extraComponents.emplace("minecraft:entity_data", std::move(entityData));
+    nbt::Tag customData = nbt::Tag::makeCompound();
+    customData.put("calf_test", nbt::Tag::makeByte(1));
+    eggComponents.extraComponents.emplace("minecraft:custom_data", customData);
+    ItemStack egg = withItemComponents(itemStack(*eggItem), std::move(eggComponents));
+    const std::size_t before = world.entities.size();
+    CHECK(interactItemOnLivingEntity(world, egg, *player, *adult).consumesAction());
+    CHECK(egg.empty() && world.entities.size() == before + 1);
+    auto *baby = dynamic_cast<Mob *>(world.entities.back().get());
+    CHECK(baby && baby->typeName() == type && baby->isBaby());
+    CHECK(baby->customName() == "Baby");
+    CHECK(baby->extraNbt && baby->extraNbt->get("data") &&
+          nbt_util::tagsEqual(*baby->extraNbt->get("data"), customData));
+  }
 
   // MobBucketItem placing water + Cod(fromBucket == true) + bucket remainder
   world.setBlock({8, 63, 10}, Blocks::STONE.defaultState(), 3);
@@ -488,6 +505,18 @@ void testBowCrossbowTridentAndArmorSwap() {
   CHECK(chest.empty());
   CHECK(player->getItemBySlot(EquipmentSlot::Chest).id() ==
         "minecraft:golden_chestplate");
+
+  ItemComponentData afterShot;
+  afterShot.extraComponents.emplace("minecraft:use_remainder",
+                                     nbt::Tag::makeString("minecraft:diamond"));
+  bow = withItemComponents(itemStack(Items::BOW), std::move(afterShot));
+  bow = withItemDamage(bow, bow.maxDamage() - 1);
+  bow = withItemUseCooldown(std::move(bow), 0.5f, "minecraft:test_bow");
+  CHECK(!releaseUsingItem(world, bow, up, 0).consumesAction());
+  CHECK(bow.is(Items::BOW) && !player->cooldowns.isOnCooldown("minecraft:test_bow"));
+  CHECK(releaseUsingItem(world, bow, up, 20).consumesAction());
+  CHECK(bow == itemStack(Items::DIAMOND));
+  CHECK(player->cooldowns.remainingTicks("minecraft:test_bow") == 10);
 }
 
 void testItemUseArithmeticBounds() {
@@ -646,6 +675,7 @@ void testSpecialFoodsAndTotemOfUndying() {
 struct RecordedGameEvent {
   GameEventId id = GameEventId::Step;
   Vec3 pos{};
+  Entity *source = nullptr;
 };
 
 struct WorldEventCapture {
@@ -658,8 +688,8 @@ struct WorldEventCapture {
       sounds.push_back(s);
     };
     world.observers().gameEventObserver = [this](GameEventId id, Vec3 pos,
-                                                 const GameEventContext &) {
-      gameEvents.push_back({id, pos});
+                                                 const GameEventContext &ctx) {
+      gameEvents.push_back({id, pos, ctx.sourceEntity});
     };
     world.observers().levelEventObserver = [this](const LevelEventBroadcast &e) {
       levelEvents.push_back(e);
@@ -832,6 +862,40 @@ void testEntityItemFeedbackAndBoatGuard() {
   CHECK(useItemInAir(world, boat, air).consumesAction() && boat.empty());
 }
 
+void testBottleAndJukeboxVibrations() {
+  World world;
+  loadFloor(world, 0, 0, 0, 0);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5});
+  WorldEventCapture capture;
+  capture.attach(world);
+  const auto sawEvent = [&](GameEventId id, Pos pos) {
+    const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    return std::ranges::any_of(capture.gameEvents, [&](const auto &event) {
+      return event.id == id && event.source == player.get() &&
+             (event.pos - center).lengthSqr() == 0;
+    });
+  };
+  const Pos water{5, 64, 4};
+  world.setBlock(water, Blocks::WATER.defaultState(), 3);
+  ItemUseParams air;
+  air.player = player.get();
+  air.eyePos = {5.5, 66.0, 4.5};
+  air.pitch = 90.0f;
+  ItemStack bottle = itemStack(Items::GLASS_BOTTLE);
+  CHECK(useItemInAir(world, bottle, air).consumesAction());
+  CHECK(bottle.is(Items::POTION) && sawEvent(GameEventId::FluidPickup, water));
+
+  const Pos jukebox{6, 64, 4};
+  const BlockState state = Blocks::JUKEBOX.defaultState();
+  world.setBlock(jukebox, state, 3);
+  const ItemStack disc = itemStack(Items::MUSIC_DISC_13);
+  BlockUseContext ctx;
+  ctx.sourceEntity = player.get();
+  ctx.heldItem = &disc;
+  CHECK(state.block().useItemOn(world, jukebox, state, ctx));
+  CHECK(sawEvent(GameEventId::BlockChange, jukebox));
+}
+
 void testLaunchSounds() {
   World world;
   loadFloor(world);
@@ -882,8 +946,7 @@ void testSignApplicatorEditLock() {
   CHECK(sign != nullptr);
   auto &signText = sign->text(signIsFacingFront(state, player->yaw));
   signText.setLiteralMessages({"Text", "", "", ""});
-  auto other = player->uuid;
-  other[0] ^= 1;
+  auto other = makePlayer(world, {5.5, 64.0, 5.5});
   BlockUseContext ctx;
   ctx.sourceEntity = player.get();
   ctx.playerYaw = player->yaw;
@@ -895,12 +958,22 @@ void testSignApplicatorEditLock() {
     ctx.consumeHeldItem = &consume;
     const bool wasGlowing = signText.hasGlowingText;
     const auto oldColor = signText.color;
-    sign->playerWhoMayEdit = other;
+    sign->playerWhoMayEdit = other->uuid;
     CHECK(!state.block().useItemOn(world, pos, state, ctx) && !consume);
     CHECK(!sign->isWaxed && signText.hasGlowingText == wasGlowing &&
           signText.color == oldColor);
-    sign->playerWhoMayEdit = player->uuid;
+    if (item == &Items::RED_DYE) {
+      other->setPos({30.5, 64.0, 5.5});
+    } else if (item == &Items::HONEYCOMB) {
+      other->discard();
+    } else {
+      sign->playerWhoMayEdit = player->uuid;
+    }
     CHECK(state.block().useItemOn(world, pos, state, ctx) && consume);
+    if (item == &Items::RED_DYE) {
+      CHECK(!sign->playerWhoMayEdit);
+      other->setPos({5.5, 64.0, 5.5});
+    }
   }
   CHECK(sign->isWaxed);
 }
@@ -1557,6 +1630,8 @@ void testBrushArchaeologyAndReset() {
   tickParams.player = player.get();
   tickParams.creative = false;
   tickParams.pitch = 27.0f;
+  bool stopped = false;
+  tickParams.stopUsing = [&] { stopped = true; };
 
   bool sawDusted0 = world.getBlock(sandPos).getView("dusted") == "0";
   bool sawDusted1 = false;
@@ -1584,7 +1659,11 @@ void testBrushArchaeologyAndReset() {
   CHECK(sawDusted2);
   CHECK(sawDusted3);
   CHECK(world.getBlock(sandPos).is(Blocks::SAND));
-  CHECK(brush.damageValue() == 1);
+  CHECK(brush.damageValue() == 1 && !stopped);
+  tickParams.eyePos.x = 8.5;
+  world.setBlock({8, 64, 4}, Blocks::STONE.defaultState(), 3);
+  onUseTickItem(world, brush, tickParams, 96);
+  CHECK(brush.damageValue() == 1 && !stopped);
 
   bool spawnedDiamond = false;
   for (std::size_t i = beforeDrop; i < world.entities.size(); ++i) {
@@ -1611,9 +1690,8 @@ void testBrushArchaeologyAndReset() {
   CHECK(be2->brushCount == 3);
   CHECK(world.getBlock(resetPos).getView("dusted") == "2");
 
-  bool stopped = false;
-  tickParams.stopUsing = [&] { stopped = true; };
   tickParams.yaw = 180.0f;
+  tickParams.pitch = 0.0f;
   onUseTickItem(world, brush, tickParams, 170);
   CHECK(stopped);
   CHECK(be2->brushCount == 3);
@@ -1967,6 +2045,57 @@ void testBooksMapsAndLodestoneCompass() {
     CHECK(useItemInAir(world, book, up).outcome == InteractionOutcome::Success);
     CHECK(book.components->writtenBookContent->resolved);
   }
+  {
+    const std::string han = "\xE6\xB1\x89";
+    const std::string emoji = "\xF0\x9F\x98\x80";
+    const auto repeat = [](const std::string &glyph, int count) {
+      std::string text;
+      for (int i = 0; i < count; ++i)
+        text += glyph;
+      return text;
+    };
+    for (const auto &[glyph, titleUnits, pageUnits] : {
+             std::tuple{han, 32, 1024}, std::tuple{emoji, 16, 512}}) {
+      const auto title = repeat(glyph, titleUnits);
+      const auto page = repeat(glyph, pageUnits);
+      CHECK(bookEditTextFits(title, kBookEditMaxTitleLength));
+      CHECK(!bookEditTextFits(title + glyph, kBookEditMaxTitleLength));
+      CHECK(bookEditTextFits(page, kBookEditMaxPageLength));
+      CHECK(!bookEditTextFits(page + glyph, kBookEditMaxPageLength));
+      ItemStack book = itemStack(Items::WRITABLE_BOOK);
+      CHECK(editBookItem(book, {page, page + glyph}, title, "Tester"));
+      const auto &content = *book.components->writtenBookContent;
+      CHECK(content.title == title && content.pages.size() == 2);
+      CHECK(content.pages[0] == page && content.pages[1] == page);
+    }
+
+    World world;
+    loadFloor(world, 0, 0, 0, 0);
+    auto player = makePlayer(world, {4.5, 64.0, 4.5});
+    CHECK(world.scoreboard().addObjective("points", "dummy", "Points") != nullptr);
+    CHECK(world.scoreboard().setScore(player->username, "points", 42) != nullptr);
+    nbt::Tag selector = nbt::Tag::makeCompound();
+    selector.put("selector", nbt::Tag::makeString("@s"));
+    selector.put("bold", nbt::Tag::makeByte(1));
+    nbt::Tag score = nbt::Tag::makeCompound();
+    score.put("name", nbt::Tag::makeString("@s"));
+    score.put("objective", nbt::Tag::makeString("points"));
+    nbt::Tag scoreComponent = nbt::Tag::makeCompound();
+    scoreComponent.put("score", std::move(score));
+    WrittenBookContent content{"Read", "Author", 0, {"@s", ""}};
+    content.rawPageTags = {selector, scoreComponent};
+    content.filteredPageTags = {scoreComponent, selector};
+    auto book = withItemWrittenBook(itemStack(Items::WRITTEN_BOOK), std::move(content));
+    ItemUseParams use;
+    use.player = player.get();
+    CHECK(useItemInAir(world, book, use).consumesAction());
+    const auto &opened = *book.components->writtenBookContent;
+    CHECK(opened.resolved && opened.pages[0] == player->username && opened.pages[1] == "42");
+    CHECK(opened.rawPageTags[0]->contains("bold") &&
+          !opened.rawPageTags[0]->contains("selector"));
+    CHECK(detail::itemTextComponentPlainText(*opened.filteredPageTags[0]) == "42");
+    CHECK(detail::itemTextComponentPlainText(*opened.filteredPageTags[1]) == player->username);
+  }
 
   // 2. Maps & Lodestone Compass
   {
@@ -2213,6 +2342,33 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
   const int useItemId = data.packet("play", "serverbound", "use_item");
   const int playerActionId = data.packet("play", "serverbound", "player_action");
   const int interactId = data.packet("play", "serverbound", "interact");
+  const auto setCreativeItem = [&](int menuSlot, const ItemStack &stack) {
+    net::Writer packet;
+    packet.i16(static_cast<std::int16_t>(menuSlot));
+    if (stack.empty()) {
+      packet.varInt(0);
+    } else {
+      packet.varInt(stack.count);
+      packet.varInt(data.registry.itemId(stack.item()));
+      std::vector<std::pair<int, net::Writer>> encoded;
+      if (stack.components)
+        net::encodeItemComponents(data.registry, *stack.components, encoded);
+      packet.varInt(static_cast<int>(encoded.size()));
+      packet.varInt(0);
+      for (const auto &[compId, payload] : encoded) {
+        packet.varInt(compId);
+        packet.varInt(static_cast<int>(payload.data.size()));
+        packet.raw(payload.data);
+      }
+    }
+    session.receive(net::frame(creativeSlotId, packet.data));
+  };
+  const auto selectHotbar = [&](int index) {
+    net::Writer packet;
+    packet.i16(static_cast<std::int16_t>(index));
+    session.receive(net::frame(
+        data.packet("play", "serverbound", "set_carried_item"), packet.data));
+  };
 
   // 1. creativeSlot + stack round-trip with POTION_CONTENTS (ID 51) & CUSTOM_NAME (ID 6)
   {
@@ -2333,6 +2489,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     use.f32(0.0f);
     use.f32(0.0f);
     session.receive(net::frame(useItemId, use.data));
+    selectHotbar(0);
 
     for (int t = 0; t < 20; ++t)
       world.tick();
@@ -2350,6 +2507,24 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(shot != nullptr && shot->isCritArrow());
     CHECK(session.inventory()[40].count == 3);
     CHECK(session.inventory()[0].damageValue() == 1);
+
+    session.setGameMode(1);
+    setCreativeItem(45, itemStack(Items::BOW));
+    setCreativeItem(36, itemStack(Items::ARROW, 2));
+    session.setGameMode(0);
+    net::Writer offhand;
+    offhand.varInt(1);
+    offhand.varInt(2);
+    offhand.f32(0.0f);
+    offhand.f32(0.0f);
+    session.receive(net::frame(useItemId, offhand.data));
+    selectHotbar(1);
+    selectHotbar(0);
+    for (int t = 0; t < 20; ++t)
+      world.tick();
+    session.receive(net::frame(playerActionId, rel.data));
+    CHECK(session.inventory()[40].damageValue() == 1);
+    CHECK(session.inventory()[0].count == 1);
   }
 
   // 4. playerInteract with DyeItem on Sheep
@@ -2605,6 +2780,148 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(drop->item.components->customName == "Keep");
     CHECK(drop->item.components->containerItems.size() > 4);
     CHECK(drop->item.components->containerItems[4] == itemStack(Items::DIAMOND, 2));
+
+    auto loot = std::make_shared<LootTableRegistry>();
+    std::string error;
+    CHECK(loot->loadSingleJson("test:shulker",
+        R"({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]})",
+        error));
+    world.setLootTables(loot);
+    for (bool pendingLoot : {false, true}) {
+      world.setBlock(target, Blocks::RED_SHULKER_BOX.defaultState(), 3);
+      box = blockEntityCast<ShulkerBoxBlockEntity>(world.getBlockEntity(target));
+      CHECK(box != nullptr);
+      box->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      box->extraNbt->put("CustomName", nbt::Tag::makeString("Named"));
+      if (pendingLoot)
+        box->setLootTable("test:shulker", 1);
+      const std::size_t entitiesBefore = world.entities.size();
+      breakBlock(pendingLoot ? 28 : 27);
+      CHECK(world.getBlock(target).isAir());
+      CHECK(world.entities.size() == entitiesBefore + (pendingLoot ? 1 : 0));
+      if (pendingLoot) {
+        const auto *lootDrop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
+        CHECK(lootDrop && lootDrop->item.is(Items::RED_SHULKER_BOX));
+        const auto &patch = *lootDrop->item.components;
+        CHECK(patch.customName == "Named");
+        CHECK(std::ranges::any_of(patch.containerItems, [](const ItemStack &stack) {
+          return stack == itemStack(Items::EMERALD);
+        }));
+        CHECK(!itemHasComponent(lootDrop->item, "minecraft:container_loot"));
+      }
+    }
+
+    setCreativeItem(36, itemStack(Items::SHEARS));
+    session.setGameMode(0);
+    world.setBlock(target, Blocks::TORCH.defaultState(), 3);
+    breakBlock(29);
+    CHECK(world.getBlock(target).isAir());
+    CHECK(session.inventory()[0].damageValue() == 1);
+    world.setBlock(target, Blocks::FIRE.defaultState(), 3);
+    breakBlock(30);
+    CHECK(world.getBlock(target).isAir());
+    CHECK(session.inventory()[0].damageValue() == 1);
+  }
+
+  // 8. A sign opened through the session releases its editor on a block-entity tick.
+  {
+    session.setGameMode(1);
+    setCreativeItem(36, {});
+    const Pos pos{5, 64, 5};
+    world.setBlock(pos, Blocks::OAK_SIGN.defaultState(), 3);
+    auto sign = world.getBlockEntity<SignBlockEntity>(pos);
+    CHECK(sign != nullptr);
+    net::Writer use;
+    use.varInt(0);
+    use.position(pos);
+    use.varInt(static_cast<int>(Direction::Up));
+    use.f32(0.5f);
+    use.f32(0.5f);
+    use.f32(0.5f);
+    use.bool_(false);
+    use.bool_(false);
+    use.varInt(31);
+    session.receive(net::frame(
+        data.packet("play", "serverbound", "use_item_on"), use.data));
+    auto player = session.playerEntity();
+    CHECK(sign->playerWhoMayEdit == player->uuid);
+    const Vec3 previousPos = player->position;
+    player->setPos({30.5, 64.0, 5.5});
+    world.tickGenericBlockEntities();
+    CHECK(!sign->playerWhoMayEdit);
+    player->setPos(previousPos);
+  }
+
+  // 9. Creative slot retains an inline instrument for use and disk encoding.
+  {
+    ItemComponentData patch;
+    nbt::Tag instrument = nbt::Tag::makeCompound();
+    instrument.put("sound_event", nbt::Tag::makeString("minecraft:item.goat_horn.sound.1"));
+    instrument.put("use_duration", nbt::Tag::makeFloat(0.5f));
+    instrument.put("range", nbt::Tag::makeFloat(32.0f));
+    instrument.put("description", nbt::Tag::makeString("Inline horn"));
+    patch.extraComponents.emplace("minecraft:instrument", instrument);
+    setCreativeItem(43, withItemComponents(itemStack(Items::GOAT_HORN), std::move(patch)));
+    const auto &horn = session.inventory()[7];
+    CHECK(horn.is(Items::GOAT_HORN));
+    const nbt::Tag encoded = encodeItemStackNbt(horn);
+    const auto *components = encoded.get("components");
+    CHECK(components && components->get("minecraft:instrument"));
+    CHECK(nbt_util::tagsEqual(*components->get("minecraft:instrument"), instrument));
+  }
+
+  // 10. A rejected mount-slot insertion moves the selected bundle entry to the front.
+  {
+    auto horse = std::dynamic_pointer_cast<AbstractHorse>(createMob(world, "minecraft:horse"));
+    CHECK(horse != nullptr);
+    auto player = session.playerEntity();
+    horse->setPos(player->position);
+    horse->setTamed(true);
+    world.addEntity(horse);
+    CHECK(player->startRiding(*horse, true));
+    setCreativeItem(36, withItemBundleContents(itemStack(Items::BUNDLE),
+        {itemStack(Items::EMERALD), itemStack(Items::DIAMOND, 2)}));
+    (void)drainPackets(session);
+    net::Writer open;
+    open.varInt(player->id);
+    open.varInt(5);
+    open.varInt(0);
+    session.receive(net::frame(
+        data.packet("play", "serverbound", "player_command"), open.data));
+    int menuId = -1;
+    for (const auto &packet : drainPackets(session)) {
+      if (packet.id == data.packet("play", "clientbound", "mount_screen_open")) {
+        net::Reader payload(packet.payload);
+        menuId = payload.varInt();
+      }
+    }
+    CHECK(menuId > 0);
+    constexpr int hotbarSlot = 2 + 27;
+    net::Writer select;
+    select.varInt(hotbarSlot);
+    select.varInt(1);
+    session.receive(net::frame(
+        data.packet("play", "serverbound", "bundle_item_selected"), select.data));
+    const auto click = [&](int slot, int button, int action) {
+      net::Writer packet;
+      packet.varInt(menuId);
+      packet.varInt(1);
+      packet.i16(static_cast<std::int16_t>(slot));
+      packet.u8(static_cast<std::uint8_t>(button));
+      packet.varInt(action);
+      packet.varInt(0);
+      packet.bool_(false);
+      session.receive(net::frame(
+          data.packet("play", "serverbound", "container_click"), packet.data));
+    };
+    click(hotbarSlot, 2, 3); // Creative clone retains the selected entry.
+    CHECK(session.carriedItem().is(Items::BUNDLE));
+    click(0, 1, 0);
+    CHECK(horse->getItemBySlot(EquipmentSlot::Saddle).empty());
+    const auto &bundle = session.carriedItem();
+    CHECK(bundle.components && bundle.components->bundleContents.size() == 2);
+    CHECK(bundle.components->bundleContents[0] == itemStack(Items::DIAMOND, 2));
+    CHECK(bundle.components->bundleContents[1] == itemStack(Items::EMERALD));
   }
 
 }
@@ -2622,6 +2939,7 @@ int main(int argc, char **argv) {
   testSpecialFoodsAndTotemOfUndying();
   testBlockItemFeedback();
   testEntityItemFeedbackAndBoatGuard();
+  testBottleAndJukeboxVibrations();
   testLaunchSounds();
   testSignApplicatorEditLock();
   testShieldBlockingAndAxeDisable();

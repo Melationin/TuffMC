@@ -25,6 +25,7 @@
 #include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
@@ -2420,6 +2421,11 @@ bool validLootComponentValue(std::string_view key, const nbt::Tag &value) {
     return integerIn(1, maxInt);
   if (key == "minecraft:damage" || key == "minecraft:repair_cost")
     return integerIn(0, maxInt);
+  if (key == "minecraft:enchantable") {
+    const auto *enchantability = value.get("value");
+    return enchantability && enchantability->isInteger() &&
+           enchantability->asNumber() > 0 && enchantability->asNumber() <= maxInt;
+  }
   if (key == "minecraft:custom_name" || key == "minecraft:item_name")
     return DataFixer::textComponentTagToString(value).has_value();
   if (key == "minecraft:enchantments" || key == "minecraft:stored_enchantments") {
@@ -2593,7 +2599,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         return stack;
       const float addition =
           static_cast<float>(level) * fn.numberValue.getFloat(context);
-      int nextCount = wrapAdd32(stack.count, javaMathRound(addition));
+      int nextCount =
+          wrapAdd32(stack.empty() ? 0 : stack.count, javaMathRound(addition));
       if (fn.limit > 0 && nextCount > fn.limit)
         nextCount = fn.limit;
       stack.count = nextCount;
@@ -2921,11 +2928,15 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       for (const LootEntry &entry : *fn.contentEntries)
         (void)expandEntry(entry, context, emit);
     }
+    if (fn.contentsComponent == "minecraft:bundle_contents") {
+      stack = withItemBundleContents(std::move(stack), {});
+      for (auto &item : generated)
+        bundleTryInsert(stack, item);
+      return stack;
+    }
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    if (fn.contentsComponent == "minecraft:bundle_contents") {
-      data.bundleContents = std::move(generated);
-    } else if (fn.contentsComponent == "minecraft:charged_projectiles") {
+    if (fn.contentsComponent == "minecraft:charged_projectiles") {
       data.chargedProjectiles = std::move(generated);
     } else {
       data.containerItems = std::move(generated);
@@ -3131,14 +3142,20 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
   params.thisEntity = options.breaker;
   if (options.explosionRadius.has_value())
     params.explosionRadius = options.explosionRadius;
+  struct ShulkerDropContext {
+    World &world;
+    ShulkerBoxBlockEntity *box = nullptr;
+  } shulkerDrops{*this};
   if (const auto *shulker = blockEntityCast<ShulkerBoxBlockEntity>(be);
       state.block().isShulkerBox() && shulker) {
-    params.dynamicDropUserData = const_cast<ShulkerBoxBlockEntity *>(shulker);
+    shulkerDrops.box = const_cast<ShulkerBoxBlockEntity *>(shulker);
+    params.dynamicDropUserData = &shulkerDrops;
     params.dynamicDropCallback = [](void *data, std::string_view location,
                                     LootStackSink &sink) {
       if (location == "minecraft:contents") {
-        const auto &box = *static_cast<const ShulkerBoxBlockEntity *>(data);
-        for (const auto &item : box.items)
+        auto &drop = *static_cast<ShulkerDropContext *>(data);
+        drop.box->unpackLootTable(drop.world);
+        for (const auto &item : drop.box->items)
           sink(item);
       }
     };

@@ -482,6 +482,86 @@ void testOffensiveAndThornsAndUnbreaking() {
   assert(armorDamageSum > 220 && armorDamageSum < 350);
 }
 
+void testFrostWalkerLocationChanges() {
+  World world;
+  setupFlatFloor(world, Blocks::STONE.defaultState(), -3, 3, 62, -3, 3);
+  ServerPlayer player(world, {0.5, 64.0, 0.5}, "FrostWalker");
+  player.onGround = true;
+  const auto boots =
+      withItemEnchantment(itemStack(Items::DIAMOND_BOOTS), "frost_walker", 1);
+  player.setItemSlot(EquipmentSlot::Feet, boots);
+  const Pos water{1, 63, 0};
+  const auto setWater = [&] {
+    world.setBlock(water, Blocks::WATER.defaultState(), 3);
+  };
+  setWater();
+  player.updateLocationEnchantments(world);
+  assert(world.getBlock(water).is(Blocks::FROSTED_ICE));
+
+  setWater();
+  player.setItemSlot(EquipmentSlot::Feet, boots);
+  player.updateLocationEnchantments(world);
+  assert(world.getBlock(water).is(Blocks::WATER));
+
+  player.setItemSlot(EquipmentSlot::Feet, withItemDamage(boots, 1));
+  player.updateLocationEnchantments(world);
+  assert(world.getBlock(water).is(Blocks::FROSTED_ICE));
+
+  setWater();
+  player.setPos({0.5, 64.0, 1.5});
+  player.updateLocationEnchantments(world);
+  assert(world.getBlock(water).is(Blocks::FROSTED_ICE));
+}
+
+void testEffectiveWeaponDisablesShield() {
+  const auto axe = itemStack(Items::IRON_AXE);
+  const auto withWeapon = [](ItemStack stack, float seconds) {
+    auto weapon = nbt::Tag::makeCompound();
+    weapon.put("disable_blocking_for_seconds", nbt::Tag::makeFloat(seconds));
+    ItemComponentData components;
+    components.extraComponents.emplace("minecraft:weapon", std::move(weapon));
+    return withItemComponents(stack, std::move(components));
+  };
+  auto blocking = nbt::Tag::makeCompound();
+  blocking.put("block_delay_seconds", nbt::Tag::makeFloat(0.0f));
+  ItemComponentData components;
+  components.extraComponents.emplace("minecraft:blocks_attacks",
+                                      std::move(blocking));
+  const auto shield = withItemComponents(itemStack(Items::SHIELD), components);
+  struct Case {
+    ItemStack weapon;
+    int cooldown;
+    bool usingOffhand = false;
+  };
+  for (const auto &[weapon, cooldown, usingOffhand] :
+       std::array{Case{axe, 100},
+                  Case{withWeapon(axe, 0.0f), 0},
+                  Case{withRemovedItemComponent(axe, "weapon"), 0},
+                  Case{withWeapon(itemStack(Items::IRON_SWORD), 1.5f), 30},
+                  Case{axe, 0, true}}) {
+    World world;
+    ServerPlayer defender(world, {0.5, 64.0, 0.5}, "Defender");
+    defender.creative = false;
+    defender.setItemSlot(EquipmentSlot::OffHand, shield);
+    defender.startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+    assert(defender.isBlocking());
+    defender.setYHeadRot(0.0f);
+
+    LivingEntity attacker("minecraft:villager");
+    attacker.setPos({0.5, 64.0, 2.5});
+    attacker.setItemSlot(EquipmentSlot::MainHand, weapon);
+    if (usingOffhand) {
+      attacker.setItemSlot(EquipmentSlot::OffHand, axe);
+      attacker.startUsingItem(EquipmentSlot::OffHand, axe, 72000);
+    }
+    const auto source =
+        DamageSource::fromKind(DamageKind::MobAttack, &attacker, &attacker);
+    assert(!defender.hurtServer(world, source, 6.0f));
+    assert(defender.cooldowns.remainingTicks("minecraft:shield") == cooldown);
+    assert(defender.isUsingItem() == (cooldown == 0));
+  }
+}
+
 void testMendingRespirationFrostSoulSneakAndVanishing() {
   World world;
   setupFlatFloor(world, Blocks::STONE.defaultState(), -6, 6, 62, -6, 6);
@@ -739,6 +819,8 @@ int main() {
   testProtectionBurningBlastAndFalling();
   testOffensiveAndThornsAndUnbreaking();
   testMendingRespirationFrostSoulSneakAndVanishing();
+  testFrostWalkerLocationChanges();
+  testEffectiveWeaponDisablesShield();
   testBowCrossbowTridentEnchantments();
   testWindBurstFollowsMaceSmashMotion();
   std::cout << "enchantment tests passed\n";

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iostream>
 #include <stdexcept>
 #include <vector>
 
@@ -232,30 +233,33 @@ RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
   if (!seqsTag || !seqsTag->isCompound())
     throw nbt::Error("missing or invalid random_sequences.sequences");
 
+  // SavedDataStorage accepts the partial result of the sequence map codec.
   for (const auto &[rawKey, entry] : seqsTag->asCompound()) {
-    if (!entry.isCompound())
-      throw nbt::Error("invalid random sequence entry: " + rawKey);
     const nbt::Tag *sourceTag = entry.get("source");
-    if (!sourceTag)
-      throw nbt::Error("missing random sequence source: " + rawKey);
+    const auto invalidSource = [&] {
+      std::clog << "Invalid random_sequences source for '" << rawKey << "'\n";
+    };
     std::int64_t seedLo = 0;
     std::int64_t seedHi = 0;
-    if (sourceTag->isLongArray()) {
+    if (sourceTag && sourceTag->isLongArray()) {
       const auto &longs = sourceTag->asLongs();
-      if (longs.size() != 2)
-        throw nbt::Error("random sequence source must have 2 longs: " + rawKey);
+      if (longs.size() != 2) {
+        invalidSource();
+        continue;
+      }
       seedLo = longs[0];
       seedHi = longs[1];
-    } else if (sourceTag->isList()) {
+    } else if (sourceTag && sourceTag->isList()) {
       const auto &list = sourceTag->asList();
       if (list.size() != 2 || !list[0].isLong() || !list[1].isLong()) {
-        throw nbt::Error("random sequence source list must have 2 longs: " +
-                         rawKey);
+        invalidSource();
+        continue;
       }
       seedLo = list[0].asNumber();
       seedHi = list[1].asNumber();
     } else {
-      throw nbt::Error("invalid random sequence source tag type: " + rawKey);
+      invalidSource();
+      continue;
     }
     out.sequences_.emplace(
         normalizeKey(rawKey),

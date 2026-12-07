@@ -14,6 +14,7 @@
 #include "tuff/world/item/potion.hpp"
 #include <cassert>
 #include <iostream>
+#include <limits>
 
 using namespace tuff;
 
@@ -1419,6 +1420,22 @@ void testFurnaceBlastFurnaceAndSmoker() {
   assert(sawBucket && sawCookedBeef);
 }
 
+void testFurnaceRecipeCountWraps() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{6, 64, 6};
+  world.setBlock(pos, Blocks::FURNACE.defaultState(), 3);
+  auto furnace = furnaceEntityAt(world, pos);
+  assert(furnace);
+  furnace->setItem(0, itemStack("minecraft:raw_iron"));
+  furnace->setItem(1, itemStack(Items::COAL));
+  auto &uses = furnace->recipesUsed["minecraft:iron_ingot_from_smelting_raw_iron"];
+  uses = std::numeric_limits<int>::max();
+  tickN(world, furnace->cookingTotalTime);
+  assert(furnace->getItem(2).is(Items::IRON_INGOT));
+  assert(uses == std::numeric_limits<int>::min());
+}
+
 void testContainerAndShulkerBoxBlockEvents() {
   World w;
   setupPlatform(w);
@@ -1529,6 +1546,7 @@ int main() {
   testContainerLootTableLazyUnpackAndPersistence();
   testBrewingStandSidedHoppers();
   testFurnaceBlastFurnaceAndSmoker();
+  testFurnaceRecipeCountWraps();
   testContainerAndShulkerBoxBlockEvents();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;

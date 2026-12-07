@@ -849,48 +849,6 @@ void decodeTrimWire(Reader &cr, const Registry &registry, ItemComponentData &out
   out.extraComponents["minecraft:trim"] = std::move(trim);
 }
 
-// ---- 61: instrument --------------------------------------------------------
-void encodeInstrumentWire(const Registry &registry, const ItemComponentData &c,
-                          std::vector<std::pair<int, Writer>> &out) {
-  if (!c.instrumentId || c.instrumentId->empty())
-    return;
-  const int regId = registry.instrumentId(*c.instrumentId);
-  if (regId < 0)
-    return;
-  Writer w;
-  w.varInt(regId + 1);
-  out.emplace_back(61, std::move(w));
-}
-void decodeInstrumentWire(Reader &cr, const Registry &registry,
-                          ItemComponentData &out, bool &hasUnsupported, int) {
-  const int idPlusOne = cr.varInt();
-  if (idPlusOne > 0) {
-    std::string name = registry.instrumentName(idPlusOne - 1);
-    if (name.empty()) {
-      hasUnsupported = true;
-      return;
-    }
-    out.instrumentId = std::move(name);
-    return;
-  }
-  if (idPlusOne == 0) {
-    // DIRECT Instrument: Holder<SoundEvent> + float useDuration + float range + Component description.
-    const int soundPlusOne = cr.varInt();
-    if (soundPlusOne == 0) {
-      (void)cr.string();
-      if (cr.bool_())
-        (void)cr.f32();
-    }
-    (void)cr.f32();
-    (void)cr.f32();
-    std::string desc;
-    (void)readTextComponentString(cr, desc);
-    hasUnsupported = true;
-    return;
-  }
-  hasUnsupported = true;
-}
-
 // ---- 67: lodestone_tracker -------------------------------------------------
 void encodeLodestoneTrackerWire(const Registry &, const ItemComponentData &c,
                                 std::vector<std::pair<int, Writer>> &out) {
@@ -4000,6 +3958,71 @@ bool readHolderSoundEvent(Reader &cr, nbt::Tag &out, bool &hasUnsupported) {
   }
   hasUnsupported = true;
   return false;
+}
+
+// ---- 61: instrument --------------------------------------------------------
+void encodeInstrumentWire(const Registry &registry, const ItemComponentData &c,
+                          std::vector<std::pair<int, Writer>> &out) {
+  Writer w;
+  if (const auto it = c.extraComponents.find("minecraft:instrument");
+      it != c.extraComponents.end() && it->second.isCompound()) {
+    const nbt::Tag &instrument = it->second;
+    const auto *sound = instrument.get("sound_event");
+    const auto duration = getFloatField(instrument, "use_duration");
+    const auto range = getFloatField(instrument, "range");
+    const auto *description = instrument.get("description");
+    if (!sound || !duration || !range || !description ||
+        !std::isfinite(*duration) || !std::isfinite(*range))
+      return;
+    w.varInt(0);
+    if (!writeHolderSoundEvent(w, registry, *sound))
+      return;
+    w.f32(*duration);
+    w.f32(*range);
+    writeWireNbtTag(w, *description);
+  } else {
+    if (!c.instrumentId || c.instrumentId->empty())
+      return;
+    const int id = registry.instrumentId(*c.instrumentId);
+    if (id < 0)
+      return;
+    w.varInt(id + 1);
+  }
+  out.emplace_back(61, std::move(w));
+}
+
+void decodeInstrumentWire(Reader &cr, const Registry &registry,
+                          ItemComponentData &out, bool &hasUnsupported, int) {
+  const int idPlusOne = cr.varInt();
+  if (idPlusOne != 0) {
+    if (idPlusOne > 0) {
+      std::string name = registry.instrumentName(idPlusOne - 1);
+      if (!name.empty()) {
+        out.instrumentId = std::move(name);
+        return;
+      }
+    }
+    hasUnsupported = true;
+    return;
+  }
+
+  nbt::Tag sound;
+  if (!readHolderSoundEvent(cr, sound, hasUnsupported))
+    return;
+  const float duration = cr.f32();
+  const float range = cr.f32();
+  nbt::Tag description;
+  if (!std::isfinite(duration) || !std::isfinite(range) ||
+      !readWireTextComponentTag(cr, description)) {
+    hasUnsupported = true;
+    return;
+  }
+  nbt::Tag instrument = nbt_util::compoundTag();
+  nbt_util::putTag(instrument, "sound_event", std::move(sound));
+  nbt_util::putTag(instrument, "use_duration", nbt_util::floatTag(duration));
+  nbt_util::putTag(instrument, "range", nbt_util::floatTag(range));
+  nbt_util::putTag(instrument, "description", std::move(description));
+  out.extraComponents["minecraft:instrument"] = std::move(instrument);
 }
 
 // ---- HolderSet<T> ----------------------------------------------------------
@@ -7506,18 +7529,19 @@ void encodeItemComponentsAtDepth(const Registry &registry,
   // 26.1 DataComponentType 数字 ID 的序列化顺序由 kComponentWireTable 固定（协议 ID 升序）。
   for (const ComponentWireCodecEntry &entry : kComponentWireTable) {
     const int id = entry.protocolId;
-    if (c.isComponentRemoved(dataComponentNameById(id)))
+    const auto name = dataComponentNameById(id);
+    if (c.isComponentRemoved(name))
       continue;
     const auto before = encoded.size();
     if (entry.encodeAtDepth)
       entry.encodeAtDepth(registry, c, encoded, depth);
     else
       entry.encode(registry, c, encoded);
-    if (encoded.size() != before || c.extraComponents.empty() ||
-        !emptyComponentTagType(id))
+    if (encoded.size() != before || !emptyComponentTagType(id))
       continue;
-    const auto it = c.extraComponents.find(std::string(dataComponentNameById(id)));
-    if (it != c.extraComponents.end() && isExplicitEmptyComponent(id, it->second)) {
+    const auto it = c.extraComponents.find(std::string(name));
+    if (c.explicitEmptyComponents.contains(name) ||
+        (it != c.extraComponents.end() && isExplicitEmptyComponent(id, it->second))) {
       Writer w;
       if (id == 51) {
         w.bool_(false);
@@ -8183,7 +8207,45 @@ std::optional<std::int32_t> hashTrimPattern(const nbt::Tag &tag) {
   });
 }
 
+std::optional<std::int32_t> hashDirectInstrument(const nbt::Tag &tag) {
+  const auto *sound = tag.get("sound_event");
+  const auto duration = getFloatField(tag, "use_duration");
+  const auto range = getFloatField(tag, "range");
+  const auto *description = tag.get("description");
+  if (!sound || !duration || !range || !description)
+    return std::nullopt;
+  std::int32_t soundHash;
+  if (sound->isString()) {
+    soundHash = hash_ops::stringVal(canonicalIdStr(sound->asStringView()));
+  } else {
+    const auto id = nbt_util::getString(*sound, "sound_id");
+    if (!id)
+      return std::nullopt;
+    HashEntries soundFields;
+    addHash(soundFields, "sound_id", hash_ops::stringVal(canonicalIdStr(*id)));
+    if (const auto fixedRange = getFloatField(*sound, "range"))
+      addHash(soundFields, "range", hash_ops::floatVal(*fixedRange));
+    soundHash = hash_ops::map(std::move(soundFields));
+  }
+  return hash_ops::map({
+      {hash_ops::stringVal("sound_event"), soundHash},
+      {hash_ops::stringVal("use_duration"), hash_ops::floatVal(*duration)},
+      {hash_ops::stringVal("range"), hash_ops::floatVal(*range)},
+      {hash_ops::stringVal("description"), hashTextComponent(*description)},
+  });
+}
+
+std::int32_t hashEmptyComponent(int id) {
+  if (emptyComponentTagType(id) == 9)
+    return hash_ops::list({});
+  return hash_ops::map({});
+}
+
 std::optional<std::int32_t> hashExtraComponent(int id, const nbt::Tag &tag) {
+  if (id == 61)
+    return hashDirectInstrument(tag);
+  if (isExplicitEmptyComponent(id, tag))
+    return hashEmptyComponent(id);
   if (id == 62)
     return hashTrimMaterial(tag);
   // These fields use typed DynamicOps calls. NbtOps stores Codec.BOOL as
@@ -8792,6 +8854,13 @@ HashedPatchMap hashComponentPatch(const Registry &registry,
       continue;
     if (const auto h = hashExtraComponent(*cid, tag))
       out.addedComponents[*cid] = *h;
+  }
+  for (const auto &name : c.explicitEmptyComponents) {
+    const auto id = dataComponentIdByName(name);
+    if (id && emptyComponentTagType(*id) &&
+        (!item || !hasEmptyWirePrototype(*item, *id))) {
+      out.addedComponents.try_emplace(*id, hashEmptyComponent(*id));
+    }
   }
   for (int id : wireRemovalIds(c, nullptr))
     out.addedComponents.erase(id);

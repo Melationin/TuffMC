@@ -83,9 +83,11 @@ int Random::nextInt(int bound) {
   return value;
 }
 std::int64_t Random::nextLong() {
-  std::int64_t high = static_cast<std::int32_t>(next(32));
-  std::int64_t low = static_cast<std::int32_t>(next(32));
-  return (high << 32) + low;
+  const auto high = static_cast<std::int32_t>(next(32));
+  const auto low = static_cast<std::int32_t>(next(32));
+  return static_cast<std::int64_t>(
+      (static_cast<std::uint64_t>(high) << 32) +
+      static_cast<std::uint64_t>(static_cast<std::int64_t>(low)));
 }
 float Random::nextFloat() { return next(24) / static_cast<float>(1 << 24); }
 double Random::nextDouble() {

@@ -19,7 +19,6 @@ struct ExplosionWorkspace {
     std::uint32_t generation = 0;
     float resistance = 0.0f;
     std::uint32_t stateId = 0;
-    bool air = true;
     bool fluid = false;
     bool hasResistance = false;
     bool loaded = false;
@@ -97,7 +96,6 @@ struct Explosion2BitCache {
   int x0 = 0, y0 = 0, z0 = 0;
   bool valid = false;
   bool allLoaded = true;
-  bool anyNonAir = false;
   bool anyCollidable = false;
   std::array<std::uint64_t, kSide * kSide> rows{};
 
@@ -145,7 +143,6 @@ struct Explosion2BitCache {
             const std::uint8_t k = classifyBlock2Bit(sec->singleValue());
             if (k == 0)
               continue;
-            anyNonAir = true;
             if ((k & 2u) != 0u)
               anyCollidable = true;
             std::uint64_t rowBits = 0;
@@ -169,7 +166,6 @@ struct Explosion2BitCache {
                   const std::uint8_t k = classifyBlock2Bit(
                       st->stateAt(static_cast<std::size_t>(rowOff | lx)));
                   if (k != 0) {
-                    anyNonAir = true;
                     if ((k & 2u) != 0u)
                       anyCollidable = true;
                     rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
@@ -194,7 +190,6 @@ struct Explosion2BitCache {
           }
           if (!secNonAir)
             continue;
-          anyNonAir = true;
           for (int ly = ly0; ly <= ly1; ++ly) {
             const int ry = (by + ly - y0) * kSide;
             const int yOff = ly << 8;
@@ -592,17 +587,7 @@ ExplosionResult World::explode(
       grid2b.build(sectionCache, center, minY_, maxY_);
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
-    const bool blockBoxAllAir =
-        !disableExplosionGrid && damageCalculator == nullptr && !fire &&
-        ((grid2bPtr && !grid2bPtr->anyNonAir) ||
-         sectionCache.isAllAirInBox(
-             floorToInt(center.x - blockReach),
-             floorToInt(center.y - blockReach),
-             floorToInt(center.z - blockReach),
-             floorToInt(center.x + blockReach),
-             floorToInt(center.y + blockReach),
-             floorToInt(center.z + blockReach)));
-    if (blockBoxAllAir || radius <= 0.0f) {
+    if (radius <= 0.0f) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
     } else {
@@ -613,14 +598,13 @@ ExplosionResult World::explode(
         double remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
         double xp = center.x, yp = center.y, zp = center.z;
         // A 0.3 step usually stays inside the same block. Reuse the previous
-        // block's resistance and air flags instead of probing the cache again
+        // block's resistance instead of probing the cache again
         // (lithium's prevX/prevY/prevZ shortcut).
         int prevX = std::numeric_limits<int>::min();
         int prevY = std::numeric_limits<int>::min();
         int prevZ = std::numeric_limits<int>::min();
         float prevResistance = 0.0f;
         std::uint32_t prevStateId = airState().id();
-        bool prevAir = true;
         bool prevHasResistance = false;
         while (remainingPower > 0) {
           const int blockX = floorToInt(xp);
@@ -637,7 +621,6 @@ ExplosionResult World::explode(
               prevZ = blockZ;
               prevResistance = 0.0f;
               prevStateId = airState().id();
-              prevAir = true;
               prevHasResistance = false;
             } else {
               const Pos pos{blockX, blockY, blockZ};
@@ -680,7 +663,6 @@ ExplosionResult World::explode(
                 }
                 cached.key = key;
                 cached.generation = generation;
-                cached.air = state.isAir();
                 cached.fluid = fluid;
                 cached.hasResistance = effectiveRes.has_value();
                 cached.stateId = state.id();
@@ -696,16 +678,13 @@ ExplosionResult World::explode(
               prevZ = blockZ;
               prevResistance = cached.resistance;
               prevStateId = cached.stateId;
-              prevAir = cached.air;
               prevHasResistance = cached.hasResistance;
             }
           }
           if (prevHasResistance)
             remainingPower -= prevResistance;
-          // Lithium "skip air": when fire == false, air positions are never
-          // destroyed by interactWithBlocks. When fire == true, air positions must
-          // enter toBlow so createFire can ignite above solid-render blocks.
-          if (!sameBlock && remainingPower > 0 && (!prevAir || fire) &&
+          // ServerExplosion includes air in the candidate set and shuffle.
+          if (!sameBlock && remainingPower > 0 &&
               (!damageCalculator || !damageCalculator->shouldBlockExplode ||
                damageCalculator->shouldBlockExplode(
                    damageCalculator->userData, *this,
@@ -796,8 +775,6 @@ ExplosionResult World::explode(
       const int swapTo = random.nextInt(static_cast<int>(i));
       std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
     }
-    stats.destroyed += toBlow.size();
-    result.blockCount = static_cast<int>(toBlow.size());
     ExplosionBlockDrops drops{indirectSource, {}};
     ExplosionHitContext destroyCtx;
     destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
@@ -807,12 +784,11 @@ ExplosionResult World::explode(
     destroyCtx.dropUserData = &drops;
     destroyCtx.onDrop = &collectExplosionBlockDrop;
     for (const auto pos : toBlow) {
-      if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
-          grid2b.get(pos.x, pos.y, pos.z) == 0u)
-        continue;
       const auto state = getBlock(pos);
       if (state.isAir())
         continue;
+      ++stats.destroyed;
+      ++result.blockCount;
       state.block().onExplosionHit(*this, pos, state, destroyCtx);
     }
     for (const auto &entry : drops.stacks)
@@ -896,7 +872,6 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         int prevX = std::numeric_limits<int>::min();
         int prevY = std::numeric_limits<int>::min();
         int prevZ = std::numeric_limits<int>::min();
-        bool prevAir = true;
         bool prevImmune = false;
         while (remainingPower > 0.0f) {
           const int blockX = floorToInt(xp);
@@ -920,13 +895,12 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
             prevX = blockX;
             prevY = blockY;
             prevZ = blockZ;
-            prevAir = state.isAir();
             prevImmune =
-                !prevAir && hasTag(state, BlockTag::BlocksWindChargeExplosions);
+                !state.isAir() && hasTag(state, BlockTag::BlocksWindChargeExplosions);
           }
           if (prevImmune)
             remainingPower -= kImmuneResistanceLoss;
-          if (!sameBlock && remainingPower > 0.0f && !prevAir)
+          if (!sameBlock && remainingPower > 0.0f)
             toBlow.push_back(Pos{blockX, blockY, blockZ});
           xp += step.x;
           yp += step.y;
@@ -1012,7 +986,6 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
       const int swapTo = random.nextInt(static_cast<int>(i));
       std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
     }
-    result.blockCount = static_cast<int>(toBlow.size());
     ExplosionHitContext triggerCtx;
     triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
     triggerCtx.sourceEntity = source;
@@ -1020,6 +993,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
       const BlockState state = getBlock(pos);
       if (state.isAir())
         continue;
+      ++result.blockCount;
       state.block().onExplosionHit(*this, pos, state, triggerCtx);
     }
   }

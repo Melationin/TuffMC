@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -245,10 +246,13 @@ bool LootContext::hasVisitedTable(const LootTable *table) const noexcept {
 }
 
 bool LootContext::pushVisitedTable(const LootTable *table) {
-  if (!table ||
-      inlineVisitedCount_ + overflowVisited_.size() >= kMaxLootTableNestingDepth ||
-      hasVisitedTable(table))
+  if (!table || hasVisitedTable(table))
     return false;
+  if (inlineVisitedCount_ + overflowVisited_.size() >= kMaxLootTableNestingDepth) {
+    std::clog << "Loot table nesting limit (" << kMaxLootTableNestingDepth
+              << ") reached while evaluating '" << table->id << "'\n";
+    return false;
+  }
   if (inlineVisitedCount_ < kInlineVisitedCapacity) {
     inlineVisited_[inlineVisitedCount_++] = table;
   } else {

@@ -857,6 +857,19 @@ void testItemPrototypePatches() {
   assert(components);
   const auto *encodedInstrument = components->get("minecraft:instrument");
   assert(encodedInstrument && nbt_util::tagsEqual(*encodedInstrument, instrument));
+  assert(codec::decodeNbt<ItemStack>(reencoded).value() == inlineHorn);
+  ItemComponentData mixedHorn = *inlineHorn.components;
+  mixedHorn.instrumentId = "minecraft:seek_goat_horn";
+  const auto normalizedHorn =
+      withItemComponents(itemStack(Items::GOAT_HORN), std::move(mixedHorn));
+  assert(normalizedHorn == inlineHorn);
+
+  const auto rocket = itemStack(Items::FIREWORK_ROCKET);
+  assert(withItemFireworks(rocket, FireworksData{1, {}}) == rocket);
+  const auto zeroFlight = withItemFireworks(rocket, FireworksData{0, {}});
+  assert(zeroFlight != rocket);
+  assert(codec::decodeNbt<ItemStack>(codec::encodeNbt(zeroFlight)).value() ==
+         zeroFlight);
 }
 
 // ---- 1.4 Phase 3：15 个已建模组件的 NBT 描述表整体往返 ----

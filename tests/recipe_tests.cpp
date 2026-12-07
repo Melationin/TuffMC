@@ -1,6 +1,7 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/world.hpp"
@@ -9,8 +10,11 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -245,6 +249,7 @@ void testCraftingRepairCustomDurability() {
 
 void testFurnaceExperiencePayout() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
+  const Vec3 dropPos{0.5, 64.0, 0.5};
   const auto checkPayout = [&](std::string_view ingredient, int count,
                               int expectedXp) {
     const auto *recipe =
@@ -255,23 +260,76 @@ void testFurnaceExperiencePayout() {
     AbstractFurnaceBlockEntity furnace(BlockEntityType::Furnace, Pos{0, 64, 0});
     furnace.recipesUsed[recipe->id] = count;
     Random expected = world.random;
-    (void)expected.nextFloat(); // Orb yaw
-    for (int i = 0; i < 3; ++i)
-      (void)expected.nextDouble(); // Orb movement
-    awardFurnaceXpAndClear(world, furnace, Vec3{0.5, 64.0, 0.5});
-    assert(world.random.nextInt() == expected.nextInt());
+    awardFurnaceXpAndClear(world, furnace, dropPos);
     assert(furnace.recipesUsed.empty());
-    assert(world.entities.size() == 1);
-    const auto *orb =
-        dynamic_cast<const ExperienceOrb *>(world.entities.front().get());
-    assert(orb && orb->xpValue == expectedXp);
+    std::map<int, int> denominations;
+    std::int64_t total = 0;
+    for (const auto &entity : world.entities) {
+      const auto *orb = dynamic_cast<const ExperienceOrb *>(entity.get());
+      assert(orb);
+      denominations[orb->xpValue] += orb->count;
+      total += std::int64_t{orb->xpValue} * orb->count;
+    }
+    assert(total == expectedXp);
+    for (int remaining = expectedXp; remaining > 0;) {
+      const int value = ExperienceOrb::getExperienceValue(remaining);
+      const int orbs = remaining / value;
+      assert(denominations.at(value) == orbs);
+      denominations.erase(value);
+      remaining %= value;
+    }
+    assert(denominations.empty());
+    if (expectedXp == 1) {
+      (void)expected.nextInt(40); // Merge check for the single orb.
+      (void)expected.nextFloat(); // Orb yaw.
+      for (int i = 0; i < 3; ++i)
+        (void)expected.nextDouble(); // Orb movement.
+      assert(world.random.nextInt() == expected.nextInt());
+    }
   };
 
   checkPayout("minecraft:coal_ore", 10, 1);
+  checkPayout("minecraft:coal_ore", 40, 4);
   // Converting the amount to float first drops two crafts at this magnitude.
   checkPayout("minecraft:raw_iron", 33'554'434, 23'488'102);
   checkPayout("minecraft:ancient_debris", std::numeric_limits<int>::max(),
               std::numeric_limits<int>::max());
+
+  World world;
+  world.loadChunk(0, 0);
+  auto mergeTarget = std::make_shared<ExperienceOrb>(world, dropPos, 3);
+  Random expected = world.random;
+  assert(world.addEntityWithId(mergeTarget, 40 + expected.nextInt(40)));
+  mergeTarget->age = 20;
+  AbstractFurnaceBlockEntity furnace(BlockEntityType::Furnace, Pos{0, 64, 0});
+  const auto *coal =
+      reg.matchCooking(RecipeKind::Smelting, itemStack("minecraft:coal_ore"));
+  assert(coal);
+  furnace.recipesUsed[coal->id] = 40;
+  awardFurnaceXpAndClear(world, furnace, dropPos);
+  assert(mergeTarget->count == 2 && mergeTarget->age == 0);
+  assert(world.entities.size() == 2);
+  const auto *remainder =
+      dynamic_cast<const ExperienceOrb *>(world.entities.back().get());
+  assert(remainder && remainder->xpValue == 1 && remainder->count == 1);
+}
+
+void testFireworkRocketLifetime() {
+  const auto rocket = itemStack(Items::FIREWORK_ROCKET);
+  for (const auto &[stack, baseLifetime] :
+       std::array{std::pair{rocket, 20},
+                  std::pair{withRemovedItemComponent(rocket, "fireworks"), 10},
+                  std::pair{withItemFireworks(rocket, FireworksData{0, {}}), 10},
+                  std::pair{withItemFireworks(rocket, FireworksData{3, {}}), 40}}) {
+    World world;
+    Random expected = world.random;
+    for (int i = 0; i < 4; ++i)
+      (void)expected.nextDouble();
+    const int first = expected.nextInt(6);
+    const int second = expected.nextInt(7);
+    const FireworkRocketEntity entity(world, Vec3{}, stack);
+    assert(entity.lifetime == baseLifetime + first + second);
+  }
 }
 
 void testResultTemplateComponents() {
@@ -974,6 +1032,7 @@ int main() {
   testCraftingGridAndShapelessBounds();
   testCraftingRepairCustomDurability();
   testFurnaceExperiencePayout();
+  testFireworkRocketLifetime();
   testResultTemplateComponents();
   testMapCloningAndTransmuteInputPrecedence();
   testRemaindersTransmuteImbueAndRepairSpecial();

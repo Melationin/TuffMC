@@ -86,6 +86,18 @@ std::optional<double> parseFiniteDoubleToken(std::string_view token) noexcept {
   double val = 0.0;
   const char *end = token.data() + token.size();
   const auto res = std::from_chars(token.data(), end, val);
+  // from_chars can leave val untouched for both underflow and overflow.
+  // The raw yyjson token is null-terminated and its reader rounds underflow
+  // to signed zero while rejecting overflow with the default read flags.
+  if (res.ptr == end && res.ec == std::errc::result_out_of_range) {
+    yyjson_val number{};
+    if (yyjson_read_number(token.data(), &number, 0, nullptr, nullptr) == end &&
+        yyjson_is_real(&number)) {
+      const double rounded = yyjson_get_real(&number);
+      if (std::isfinite(rounded))
+        return rounded;
+    }
+  }
   if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(val))
     return std::nullopt;
   return val;
@@ -216,7 +228,10 @@ std::optional<double> JsonVal::tryDouble() const noexcept {
 std::int64_t JsonVal::asInt64(std::int64_t fallback) const noexcept {
   if (const auto v = tryInt64())
     return *v;
-  if (const auto d = tryDouble())
+  // tryInt64() already accepts the exact lower endpoint. A raw number that
+  // reaches it only via double rounding can be below INT64_MIN.
+  if (const auto d = tryDouble(); d && std::isfinite(*d) &&
+      *d > -0x1p63 && *d < 0x1p63)
     return static_cast<std::int64_t>(*d);
   return fallback;
 }
@@ -224,7 +239,9 @@ std::int64_t JsonVal::asInt64(std::int64_t fallback) const noexcept {
 int JsonVal::asInt(int fallback) const noexcept {
   if (const auto v = tryInt32())
     return *v;
-  if (const auto d = tryDouble())
+  if (const auto d = tryDouble(); d && std::isfinite(*d) &&
+      *d >= std::numeric_limits<int>::min() &&
+      *d <= std::numeric_limits<int>::max())
     return static_cast<int>(*d);
   return fallback;
 }

@@ -6,6 +6,31 @@
 #include <span>
 
 namespace tuff::net {
+namespace {
+
+void consumeCraftingIngredients(std::span<ItemStack> grid,
+                                const CraftingRecipeMatch &match,
+                                const auto &returnRemainder) {
+  auto remainders = RecipeRegistry::remainingItemsForCrafting(grid, match);
+  for (std::size_t i = 0; i < grid.size(); ++i) {
+    auto &ingredient = grid[i];
+    if (!ingredient.empty() && --ingredient.count <= 0)
+      ingredient = {};
+    if (i >= remainders.size() || remainders[i].empty())
+      continue;
+    auto &remainder = remainders[i];
+    if (ingredient.empty()) {
+      ingredient = std::move(remainder);
+    } else if (ingredient.isSameItemSameComponents(remainder) &&
+               ingredient.count + remainder.count <= ingredient.maxStackSize()) {
+      ingredient.count += remainder.count;
+    } else {
+      returnRemainder(std::move(remainder));
+    }
+  }
+}
+
+} // namespace
 
 void Session::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
@@ -74,26 +99,9 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
     return std::nullopt;
   if (world_ && match->result.is(Items::FILLED_MAP))
     applyMapPostProcessing(*world_, match->result);
-  std::vector<ItemStack> rems =
-      RecipeRegistry::remainingItemsForCrafting(grid, *match);
-  for (std::size_t i = 0; i < grid.size(); ++i) {
-    if (!grid[i].empty()) {
-      --grid[i].count;
-      if (grid[i].count <= 0)
-        grid[i] = {};
-    }
-    if (i < rems.size() && !rems[i].empty()) {
-      if (grid[i].empty()) {
-        grid[i] = std::move(rems[i]);
-      } else if (grid[i].isSameItemSameComponents(rems[i]) &&
-                 grid[i].count + rems[i].count <=
-                     menuSlotMaxStack(ctx, static_cast<int>(i) + 1, grid[i])) {
-        grid[i].count += rems[i].count;
-      } else {
-        returnItemToInventory(std::move(rems[i]));
-      }
-    }
-  }
+  consumeCraftingIngredients(
+      grid, *match,
+      [&](ItemStack stack) { returnItemToInventory(std::move(stack)); });
   if (ctx.isCraftingMenu)
     ctx.containerMutated = true;
   updateCraftingOutput();
@@ -183,23 +191,38 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
                                           ItemStack &moving) {
   if (slotNum == 0) {
     std::optional<ItemStack> expected;
+    std::span<ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
     while (canTakeFromMenuSlot(ctx, 0)) {
-      const ItemStack preview = getMenuSlot(ctx, 0);
+      auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
+      if (!match || match->result.empty())
+        break;
+      const ItemStack &preview = match->result;
       if (expected && !preview.isSameItemSameComponents(*expected))
         break;
       if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
-                                   ctx.totalSlots) < preview.count) {
+                                   ctx.totalSlots) == 0) {
         break;
       }
-      auto crafted = performOneCraft(ctx);
-      if (!crafted)
+      ItemStack crafted = preview;
+      if (crafted.is(Items::FILLED_MAP))
+        applyMapPostProcessing(*world_, crafted);
+      insertMenuRange(ctx, crafted, ctx.externalCount, ctx.totalSlots,
+                      /*reverse=*/true);
+      if (crafted.count == preview.count)
         break;
       if (!expected)
         expected = preview;
-      insertMenuRange(ctx, *crafted, ctx.externalCount, ctx.totalSlots,
-                      /*reverse=*/true);
-      if (!crafted->empty())
-        returnItemToInventory(std::move(*crafted));
+      consumeCraftingIngredients(
+          grid, *match,
+          [&](ItemStack stack) { returnItemToInventory(std::move(stack)); });
+      ctx.containerMutated = true;
+      updateCraftingOutput();
+      if (!crafted.empty()) {
+        if (playerEntity_)
+          playerEntity_->drop(*world_, crafted, false, false);
+        else
+          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, crafted);
+      }
     }
     return;
   }

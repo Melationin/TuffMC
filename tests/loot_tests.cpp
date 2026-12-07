@@ -1,3 +1,4 @@
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
@@ -38,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -231,6 +233,31 @@ void testLootContextOwnershipAndNumericBoundaries() {
 void testCheckedLootJsonIntegers() {
   LootTableRegistry registry;
   std::string error;
+  for (const bool exact : {false, true}) {
+    const auto doc = JsonDoc::parse(
+        "[2147483648.0,-2147483649.0,9223372036854775808.0,"
+        "-9223372036854777856.0,-9223372036854775808.0,1.75]", &error, exact);
+    assert(doc);
+    const auto values = doc.root();
+    for (const std::size_t i : {0u, 1u})
+      assert(values.at(i).asInt(91) == 91);
+    for (const std::size_t i : {2u, 3u})
+      assert(values.at(i).asInt64(91) == 91);
+    assert(values.at(4).asInt64(91) == std::numeric_limits<std::int64_t>::min());
+    assert(values.at(5).asInt(91) == 1 && values.at(5).asInt64(91) == 1);
+  }
+  const auto belowMin = JsonDoc::parse("-9223372036854775809", &error, true);
+  assert(belowMin && belowMin.root().asInt64(91) == 91);
+  const auto exponents = JsonDoc::parse("[1e-400,-1e-400,1e309,-1e309]", &error, true);
+  assert(exponents && exponents.root().at(0).tryDouble() == 0.0);
+  assert(std::signbit(exponents.root().at(1).asDouble(1.0)));
+  assert(!exponents.root().at(2).tryDouble() && !exponents.root().at(3).tryDouble());
+  const std::string deepUnused = R"({"pools":[{"rolls":1e-400,"entries":[]}],"unused":)" +
+                                 std::string(32000, '[') + "1e309,1e-400" +
+                                 std::string(32000, ']') + "}";
+  assert(registry.loadSingleJson("test:unused", deepUnused, error));
+  assert(!registry.loadSingleJson("test:overflow_rolls",
+      R"({"pools":[{"rolls":1e309,"entries":[]}]})", error));
   assert(registry.loadSingleJson("test:weights", R"({"pools":[{"rolls":1,
     "entries":[{"type":"minecraft:empty","weight":2147483647,"quality":-2147483648}]}]})",
                                  error));
@@ -376,6 +403,9 @@ void testLootArithmeticAndLocationBoundaries() {
   fn.numberValue = maxNumber;
   fn.limit = 64;
   assert(applyLootFunction(fn, itemStack("minecraft:stone", 1), killerCtx).empty());
+  fn.numberValue = NumberProvider::constant(2);
+  stone.count = -3;
+  assert(applyLootFunction(fn, stone, killerCtx).count == 2);
 
   LootContext locationCtx(
       LootParams{.world = &world, .origin = Vec3{1.5, 64.0, -0.5}},
@@ -425,7 +455,12 @@ void testAcyclicLootTableNestingLimit() {
     }
   }
   LootContext ctx(LootParams{}, LootRng(worldgen::LegacyRandomSource(0)));
-  assert(chain.front()->getRandomItems(ctx).empty());
+  chain.back()->id = "test:too_deep";
+  std::ostringstream diagnostics;
+  auto *previous = std::clog.rdbuf(diagnostics.rdbuf());
+  const auto drops = chain.front()->getRandomItems(ctx);
+  std::clog.rdbuf(previous);
+  assert(drops.empty() && diagnostics.str().find("test:too_deep") != std::string::npos);
   assert(!ctx.hasVisitedTable(chain.front().get()));
   assert(ctx.cycleCount() == 0);
   assert(chain[1]->getRandomItems(ctx).size() == 1);
@@ -1278,11 +1313,9 @@ void testDataPackOverlay() {
   TempDir tmp;
   const auto packLow = tmp.path / "pack_low";
   const auto packHigh = tmp.path / "pack_high";
-  writeTextFile(packLow / "data" / "minecraft" / "loot_table" / "gameplay" /
-                    "piglin_bartering.json",
-                R"({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:apple"}]}]})");
-  writeTextFile(packHigh / "data" / "minecraft" / "loot_table" / "gameplay" /
-                    "piglin_bartering.json",
+  const auto barterFile = "data/minecraft/loot_table/gameplay/piglin_bartering.json";
+  writeTextFile(packLow / barterFile, R"({"pools":false})");
+  writeTextFile(packHigh / barterFile,
                 R"({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:golden_apple"}]}]})");
   writeTextFile(packLow / "data" / "custom" / "loot_table" / "gift.json",
                 R"({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:cookie"}]}]})");
@@ -1301,6 +1334,17 @@ void testDataPackOverlay() {
 
   const auto customItems = reg.find("custom:gift")->getRandomItems(ctx);
   assert(customItems.size() == 1 && customItems[0].id() == "minecraft:cookie");
+
+  writeTextFile(packLow / barterFile, R"({"pools":[]})");
+  writeTextFile(packHigh / barterFile, R"({"pools":false})");
+  const auto worldPath = tmp.path / "world";
+  assert(ensureWorldDirectory(worldPath, 26100));
+  auto worlds = ServerWorldSet::open(worldPath,
+      {.withChunkManagers = false, .extraBlockTagPacks = packs});
+  const auto &active = worlds.overworld()->world->lootTables();
+  assert(!active.find("minecraft:gameplay/piglin_bartering") && active.find("custom:gift"));
+  assert(active.diagnostics().parseErrors == 1 &&
+         active.diagnostics().errors.front().find("pack_high") != std::string::npos);
 }
 
 void testRandomSequencesAndPersistence() {
@@ -1349,6 +1393,15 @@ void testRandomSequencesAndPersistence() {
   assert(!reloaded.dirty());
   assert(reloadedRng.nextLong() == expectedRng.nextLong());
   assert(reloadedRng.nextInt(469) == expectedRng.nextInt(469));
+  auto damaged = reloaded.toNbt();
+  auto *saved = damaged.value.get("data")->get("sequences");
+  saved->put("test:malformed", nbt::Tag::makeCompound())
+      .put("source", nbt::Tag::makeLongArray({1}));
+  saved_data::writeGzipNbtAtomic(savePath, damaged);
+  auto recovered = RandomSequences::load(savePath);
+  assert(recovered.size() == 1 && !recovered.find("test:malformed"));
+  assert(recovered.get("minecraft:gameplay/piglin_bartering", worldSeed).nextLong() ==
+         reloadedRng.nextLong());
   reloaded.clearDirty();
   reloadedRng.consumeCount(1);
   assert(reloaded.dirty());
@@ -2107,10 +2160,14 @@ void testActiveBlockLootAndRecipes() {
     "entries":[{"type":"minecraft:tag","name":"test:drops","expand":false,
     "functions":[{"function":"minecraft:set_count","count":{"type":"minecraft:uniform","min":4,"max":7}},
                  {"function":"minecraft:furnace_smelt"}]}]}]})");
-  writeTextFile(tmp.path / "data/test/recipe/smelt.json", R"({
+  writeTextFile(tmp.path / "data/test/recipe/a.json", R"({
     "type":"minecraft:smelting","ingredient":"minecraft:blackstone",
     "result":{"id":"minecraft:blaze_powder","count":2,"components":{
       "minecraft:custom_name":"Recipe result","minecraft:max_stack_size":6}}})");
+  for (const auto *path : {"data/alpha/recipe/z.json", "data/zulu/recipe/a.json"}) {
+    writeTextFile(tmp.path / path, R"({"type":"minecraft:smelting",
+      "ingredient":"minecraft:blackstone","result":{"id":"minecraft:coal"}})");
+  }
 
   World world;
   auto registry = std::make_shared<LootTableRegistry>();
@@ -2183,6 +2240,12 @@ void testLootModifierRegressions() {
   LootRng rng(&random);
   for (int i = 0; i < 16; ++i)
     assert(rng.nextBoolean() == java.nextBoolean());
+  // The first two 32-bit draws are both INT32_MIN for this seed.
+  constexpr std::int64_t wrapSeed = 247775869193412LL;
+  constexpr std::int64_t wrappedLong = 9223372034707292160LL;
+  random.setSeed(wrapSeed);
+  LootRng legacy{worldgen::LegacyRandomSource(wrapSeed)};
+  assert(rng.nextLong() == wrappedLong && legacy.nextLong() == wrappedLong);
 
   LootContext ctx(LootParams{.explosionRadius = std::numeric_limits<float>::infinity(),
                              .additionalCostComponentAllowed = true},
@@ -2202,6 +2265,22 @@ void testLootModifierRegressions() {
          itemIsComponentRemoved(patched, "minecraft:damage"));
   assert(apply(tool, R"({"function":"minecraft:set_components","components":{
     "minecraft:max_stack_size":4,"minecraft:enchantments":{}}})") == tool);
+  for (const auto *value : {"0", "-1"}) {
+    const std::string modifier = R"({"function":"minecraft:set_components","components":{
+      "minecraft:enchantable":{"value":)" + std::string(value) + "}}}";
+    assert(apply(tool, modifier) == tool);
+  }
+  const auto seededChest = apply(itemStack(Items::CHEST, 1), R"({
+    "function":"minecraft:set_components","components":{"minecraft:container_loot":{
+      "loot_table":"test:seeded","seed":9007199254740993}}})");
+  assert(seededChest.components);
+  const auto *seed = seededChest.components->extraComponents
+                         .at("minecraft:container_loot").get("seed");
+  assert(seed && seed->isLong() && seed->asNumber() == 9007199254740993LL);
+  std::vector<LootFunctionNode> invalidPatch;
+  assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_components",
+    "components":{"minecraft:container_loot":{"loot_table":"test:seeded","seed":1e309}}})",
+    invalidPatch, error));
   for (const std::string_view first : {
            R"({"function":"minecraft:set_count","count":0})",
            R"({"function":"minecraft:limit_count","limit":0})",
@@ -2238,11 +2317,38 @@ void testLootModifierRegressions() {
   const auto &contents = chest.components->containerItems;
   assert(contents.size() == 1 && contents.front().is(Items::STONE) &&
          contents.front().count == 3);
+
+  auto bundle = withItemBundleContents(itemStack("minecraft:bundle", 1),
+                                      {itemStack(Items::DIAMOND, 1)});
+  bundle = apply(bundle, R"({"function":"minecraft:set_contents",
+    "component":"minecraft:bundle_contents","entries":[
+      {"type":"minecraft:item","name":"minecraft:shulker_box"},
+      {"type":"minecraft:item","name":"minecraft:stone"},
+      {"type":"minecraft:item","name":"minecraft:cookie"},
+      {"type":"minecraft:item","name":"minecraft:stone","functions":[
+        {"function":"minecraft:set_count","count":64}]},
+      {"type":"minecraft:item","name":"minecraft:apple"}]})");
+  const auto &bundled = bundle.components->bundleContents;
+  assert(bundled.size() == 2 && bundled[0].is(Items::STONE) &&
+         bundled[0].count == 63 && bundled[1].id() == "minecraft:cookie");
 }
 
 void testExplosionCallbacksAndFillRandom() {
   World world;
   world.loadChunk(0, 0);
+  for (const bool trigger : {false, true}) {
+    world.random.setSeed(3);
+    Random expected(3);
+    for (int i = 0; i < 16 * 16 * 16 - 14 * 14 * 14; ++i)
+      (void)expected.nextFloat();
+    // The rays cross the eight air cells touching this integer corner.
+    for (int size = 8; size > 1; --size)
+      (void)expected.nextInt(size);
+    const Vec3 corner{8.0, 64.0, 8.0};
+    const auto result = trigger ? world.explodeTriggerBlock(nullptr, corner, 0.5f, 1.0f)
+                                : world.explode(nullptr, corner, 0.5f, false);
+    assert(result.blockCount == 0 && world.random.nextInt() == expected.nextInt());
+  }
   const Pos pos{3, 64, 3};
   const auto ore = Blocks::DIAMOND_ORE.defaultState();
   auto player = std::make_shared<ServerPlayer>(world, Vec3{}, "Miner");
@@ -2267,6 +2373,18 @@ void testExplosionCallbacksAndFillRandom() {
     assert(sawExperience); // The indirect player's XP precedes the loot callback.
     state.sawDrop = true;
   };
+  const auto tntBlock = Blocks::TNT.defaultState();
+  world.setBlock(pos, tntBlock, 3);
+  world.random.setSeed(3);
+  Random expectedTnt(3);
+  (void)expectedTnt.nextDouble();
+  const int expectedFuse = expectedTnt.nextInt(20) + 10;
+  tntBlock.block().onExplosionHit(world, pos, tntBlock, hit);
+  const auto *chained = dynamic_cast<PrimedTnt *>(world.entities.back().get());
+  assert(chained && chained->getOwner(world) == player.get() && chained->fuse == expectedFuse);
+  assert(world.getBlock(pos).isAir() && world.random.nextInt() == expectedTnt.nextInt());
+  hit.sourceEntity = world.entities.back().get();
+  world.setBlock(pos, ore, 3);
   ore.block().onExplosionHit(world, pos, ore, hit);
   assert(observed.sawDrop && world.getBlock(pos).isAir());
 
@@ -2545,6 +2663,13 @@ void testLootBatch3DynamicDropsXpAndInstrumentTags() {
       pos, Blocks::SHULKER_BOX.defaultState(), boxOptions);
   assert(contents.size() == 1 && contents[0].is(Items::DIAMOND) &&
          contents[0].count == 3);
+  assert(registry->loadSingleJson("test:pending_box", R"({"pools":[{"rolls":1,
+    "entries":[{"type":"minecraft:item","name":"minecraft:apple"}]}]})", error));
+  shulker.setItem(2, {});
+  shulker.setLootTable(std::string("test:pending_box"), 7);
+  const auto unpacked = world.evaluateBlockLoot(
+      pos, Blocks::SHULKER_BOX.defaultState(), boxOptions);
+  assert(unpacked.size() == 1 && unpacked[0].id() == "minecraft:apple" && !shulker.lootTable);
 
   world.rules.blockDrops = false;
   for (const auto *block : {&Blocks::IRON_ORE, &Blocks::SCULK}) {

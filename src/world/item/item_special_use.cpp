@@ -1,5 +1,7 @@
 #include "tuff/world/item/item_special_use.hpp"
 
+#include "tuff/commands/command.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -9,6 +11,7 @@
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,9 +24,6 @@ namespace {
 
 constexpr int kSpyglassUseDurationTicks = 1200;
 constexpr int kBrushUseDurationTicks = 200;
-constexpr std::size_t kBookMaxPages = 100;
-constexpr std::size_t kBookMaxPageLength = 1024;
-constexpr std::size_t kBookMaxTitleLength = 32;
 
 EquipmentSlot inferUsedHand(const ServerPlayer &player, const ItemStack &stack) {
   if (player.getItemBySlot(EquipmentSlot::OffHand) == stack &&
@@ -52,18 +52,141 @@ void giveOrDropItem(World &world, const ItemUseParams &params,
   world.spawnItemAt(dropPos, given);
 }
 
-std::string clampBookPageLength(std::string_view page) {
-  if (page.size() <= kBookMaxPageLength)
-    return std::string(page);
-  std::size_t cut = kBookMaxPageLength;
-  while (cut > 0 &&
-         (static_cast<unsigned char>(page[cut]) & 0xC0u) == 0x80u) {
-    --cut;
+std::size_t bookTextPrefix(std::string_view text, std::size_t unitsLeft) {
+  std::size_t offset = 0;
+  while (offset < text.size() && unitsLeft > 0) {
+    const auto lead = static_cast<unsigned char>(text[offset]);
+    const std::size_t expected = lead >= 0xF0u && lead <= 0xF4u ? 4
+        : lead >= 0xE0u && lead <= 0xEFu ? 3
+        : lead >= 0xC2u && lead <= 0xDFu ? 2 : 1;
+    std::size_t width = 1;
+    while (width < expected && width < text.size() - offset &&
+           (static_cast<unsigned char>(text[offset + width]) & 0xC0u) == 0x80u)
+      ++width;
+    const std::size_t units = width == 4 ? 2 : 1;
+    if (units > unitsLeft)
+      break;
+    unitsLeft -= units;
+    offset += width;
   }
-  return std::string(page.substr(0, cut));
+  return offset;
+}
+
+std::optional<std::vector<Entity *>>
+bookSelector(std::string_view pattern, const command::Context &context,
+             const command::Source &source) {
+  command::StringReader reader(pattern);
+  const auto selector = command::parseEntitySelector(reader, false, false);
+  if (!selector || reader.canRead())
+    return std::nullopt;
+  return selector->findEntities(context, source);
+}
+
+nbt::Tag bookEntityName(const Entity &entity) {
+  nbt::Tag name = nbt::Tag::makeCompound();
+  if (entity.customName()) {
+    name.put("text", nbt::Tag::makeString(*entity.customName()));
+  } else if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity)) {
+    name.put("text", nbt::Tag::makeString(player->username));
+  } else {
+    std::string key = "entity." + entity.typeName();
+    std::replace(key.begin(), key.end(), ':', '.');
+    name.put("translate", nbt::Tag::makeString(key));
+  }
+  return name;
+}
+
+bool resolveBookComponent(nbt::Tag &tag, const command::Context &context,
+                          const command::Source &source, int depth = 0) {
+  if (depth > 100)
+    return true;
+  if (tag.isList()) {
+    for (nbt::Tag &entry : tag.asList()) {
+      if (!resolveBookComponent(entry, context, source, depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (!tag.isCompound())
+    return true;
+  for (std::string_view key : {"extra", "with", ""}) {
+    if (nbt::Tag *child = tag.get(key);
+        child && !resolveBookComponent(*child, context, source, depth + 1))
+      return false;
+  }
+  if (auto pattern = nbt_util::getString(tag, "selector")) {
+    const auto entities = bookSelector(*pattern, context, source);
+    if (!entities)
+      return false;
+    nbt::Tag separator = nbt::Tag::makeString(", ");
+    if (const nbt::Tag *custom = tag.get("separator")) {
+      separator = *custom;
+      if (!resolveBookComponent(separator, context, source, depth + 1))
+        return false;
+    }
+    tag.erase("selector");
+    tag.erase("separator");
+    tag.erase("type");
+    if (entities->size() == 1) {
+      const nbt::Tag name = bookEntityName(*entities->front());
+      for (const auto &[key, value] : name.asCompound())
+        tag.put(key, value);
+      return true;
+    }
+    tag.put("text", nbt::Tag::makeString(""));
+    if (entities->empty())
+      return true;
+
+    nbt::Tag extra = nbt::Tag::makeList(10);
+    auto &parts = extra.asList();
+    for (const Entity *entity : *entities) {
+      if (!parts.empty()) {
+        nbt::Tag part = nbt::Tag::makeCompound();
+        part.put("", separator);
+        parts.push_back(std::move(part));
+      }
+      parts.push_back(bookEntityName(*entity));
+    }
+    if (const nbt::Tag *siblings = tag.get("extra"); siblings && siblings->isList()) {
+      for (const nbt::Tag &sibling : siblings->asList()) {
+        if (sibling.isCompound()) {
+          parts.push_back(sibling);
+        } else {
+          nbt::Tag part = nbt::Tag::makeCompound();
+          part.put("", sibling);
+          parts.push_back(std::move(part));
+        }
+      }
+    }
+    tag.put("extra", std::move(extra));
+  } else if (const nbt::Tag *score = tag.get("score")) {
+    const auto name = nbt_util::getString(*score, "name");
+    const auto objective = nbt_util::getString(*score, "objective");
+    if (!name || !objective)
+      return false;
+    std::string holder(*name);
+    if (name->starts_with('@')) {
+      const auto entities = bookSelector(*name, context, source);
+      if (!entities || entities->size() > 1)
+        return false;
+      if (!entities->empty())
+        holder = entityScoreboardName(*entities->front());
+    } else if (*name == "*") {
+      holder = entityScoreboardName(*source.entity);
+    }
+    const Score *value = context.scoreboard->getPlayerScoreInfo(holder, *objective);
+    tag.erase("score");
+    tag.erase("type");
+    tag.put("text", nbt::Tag::makeString(value ? std::to_string(value->value) : ""));
+  }
+  return true;
 }
 
 } // namespace
+
+bool bookEditTextFits(std::string_view text, std::size_t maxCodeUnits) {
+  return bookTextPrefix(text, maxCodeUnits) == text.size();
+}
 
 // ---------------------------------------------------------------------------
 // 望远镜（SpyglassItem）
@@ -192,7 +315,7 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
     else if (params.player)
       params.player->stopUsingItem();
   };
-  if (remainingUseTicks <= 0 || remainingUseTicks > kBrushUseDurationTicks) {
+  if (remainingUseTicks < 0 || remainingUseTicks > kBrushUseDurationTicks) {
     stop();
     return;
   }
@@ -216,12 +339,6 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
   }
   const Pos targetPos = hit.pos;
   const Direction targetFace = hit.direction;
-  const auto brushable = brushableEntityAt(world, targetPos);
-  if (!brushable) {
-    stop();
-    return;
-  }
-
   const int elapsed = kBrushUseDurationTicks - remainingUseTicks + 1;
   if (elapsed % 10 != 5)
     return;
@@ -234,6 +351,9 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
     brushSound = "minecraft:item.brush.brushing.gravel";
   world.playSound(brushSound, SoundSource::Blocks, targetPos, 1.0f, 1.0f);
 
+  const auto brushable = brushableEntityAt(world, targetPos);
+  if (!brushable)
+    return;
   const bool completed =
       params.player
           ? brushable->brush(world, targetPos, *params.player, targetFace, stack)
@@ -248,7 +368,6 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
       params.player->broadcastBreakEvent(world, hand);
     if (livingTick)
       params.player->setItemSlot(hand, stack);
-    stop();
   }
 }
 
@@ -296,11 +415,39 @@ ItemUseResult writableBookUse(World &, const Item &, ItemStack &,
   return {InteractionOutcome::Success, {}, {}};
 }
 
-ItemUseResult writtenBookUse(World &, const Item &, ItemStack &stack,
-                             const ItemUseParams &) {
+ItemUseResult writtenBookUse(World &world, const Item &, ItemStack &stack,
+                             const ItemUseParams &params) {
   if (stack.components && stack.components->writtenBookContent &&
       !stack.components->writtenBookContent->resolved) {
     WrittenBookContent content = *stack.components->writtenBookContent;
+    if (params.player) {
+      command::Context context;
+      context.world = &world;
+      context.scoreboard = &world.scoreboard();
+      command::Source source;
+      source.world = &world;
+      source.entity = params.player;
+      source.name = params.player->username;
+      source.position = params.player->position;
+      source.yaw = params.player->yaw;
+      source.pitch = params.player->pitch;
+      source.permissionLevel = params.player->permissionLevel;
+      const auto resolve = [&](std::vector<std::optional<nbt::Tag>> &pages,
+                               bool raw) {
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+          if (!pages[i])
+            continue;
+          nbt::Tag page = *pages[i];
+          if (resolveBookComponent(page, context, source)) {
+            if (raw && i < content.pages.size())
+              content.pages[i] = detail::itemTextComponentPlainText(page);
+            pages[i] = std::move(page);
+          }
+        }
+      };
+      resolve(content.rawPageTags, true);
+      resolve(content.filteredPageTags, false);
+    }
     content.resolved = true;
     stack = withItemWrittenBook(std::move(stack), std::move(content));
   }
@@ -314,13 +461,13 @@ bool editBookItem(ItemStack &stack, const std::vector<std::string> &pages,
     return false;
 
   std::vector<std::string> sanitizedPages;
-  const std::size_t pageCount = std::min(pages.size(), kBookMaxPages);
+  const std::size_t pageCount = std::min(pages.size(), kBookEditMaxPages);
   sanitizedPages.reserve(pageCount);
   for (std::size_t i = 0; i < pageCount; ++i)
-    sanitizedPages.push_back(clampBookPageLength(pages[i]));
+    sanitizedPages.push_back(pages[i].substr(
+        0, bookTextPrefix(pages[i], kBookEditMaxPageLength)));
 
-  if (title.has_value() && !title->empty() &&
-      title->size() <= kBookMaxTitleLength) {
+  if (title && bookEditTextFits(*title, kBookEditMaxTitleLength)) {
     ItemComponentData comp =
         stack.components ? *stack.components : ItemComponentData{};
     comp.writableBookPages.clear();

@@ -358,10 +358,12 @@ void normalizeComponentPatchForItem(ItemComponentData &data, const Item *item) {
   }
   if (data.instrumentId) {
     const auto *value = prototypeComponent(*item, "minecraft:instrument");
-    if (value && value->isString() && value->asStringView() == *data.instrumentId)
+    const auto direct = data.extraComponents.find("minecraft:instrument");
+    if ((direct != data.extraComponents.end() && direct->second.isCompound()) ||
+        (value && value->isString() && value->asStringView() == *data.instrumentId))
       data.instrumentId.reset();
   }
-  if (data.fireworks == FireworksData{} && item == &Items::FIREWORK_ROCKET)
+  if (item == &Items::FIREWORK_ROCKET && data.fireworks == FireworksData{1, {}})
     data.fireworks.reset();
   if (data.useCooldown && item->useCooldownSeconds() > 0.0f &&
       *data.useCooldown == UseCooldownData{item->useCooldownSeconds(), {}}) {

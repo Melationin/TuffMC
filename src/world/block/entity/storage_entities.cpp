@@ -22,6 +22,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/recipe.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/spawning/natural_spawner.hpp"
@@ -6081,6 +6082,23 @@ bool signCanPlayerEdit(const SignBlockEntity &sign, const Entity *player) {
 
 namespace {
 
+void clearInvalidSignEditor(World &world, Pos pos, SignBlockEntity &sign) {
+  if (!sign.playerWhoMayEdit)
+    return;
+  if (const auto *editor =
+          storage_detail::playerByUuid(world, *sign.playerWhoMayEdit);
+      editor && !editor->isRemoved()) {
+    const Vec3 eye = editor->eyePosition();
+    const double dx = std::max({pos.x - eye.x, eye.x - (pos.x + 1.0), 0.0});
+    const double dy = std::max({pos.y - eye.y, eye.y - (pos.y + 1.0), 0.0});
+    const double dz = std::max({pos.z - eye.z, eye.z - (pos.z + 1.0), 0.0});
+    const double range = editor->blockInteractionRange() + 4.0;
+    if (dx * dx + dy * dy + dz * dz < range * range)
+      return;
+  }
+  sign.playerWhoMayEdit.reset();
+}
+
 // `SignBlock.useItemOn`：蜜脾 / 染料 / 发光墨囊 / 墨囊。
 // `SignApplicator` 的四个实现（HoneycombItem / DyeItem / GlowInkSacItem / InkSacItem）
 // 在这里按物品 id 分派——它们都只改 `SignText` 或 `isWaxed`，没有别的状态。
@@ -6099,6 +6117,7 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   const std::string dyeColor = dyeColorNameFromItem(id);
   if (!isHoneycomb && !isGlowInk && !isInk && dyeColor.empty())
     return false;
+  clearInvalidSignEditor(world, pos, *sign);
   if (sign->isWaxed || !signCanPlayerEdit(*sign, ctx.sourceEntity))
     return false;
   if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
@@ -6168,6 +6187,7 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
   auto sign = signEntityAt(world, pos);
   if (!sign)
     return false;
+  clearInvalidSignEditor(world, pos, *sign);
   const bool isFront = signPlayerSeesFront(state, ctx);
   if (sign->isWaxed) {
     world.playSound(sign->type == BlockEntityType::HangingSign
@@ -6215,6 +6235,8 @@ bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
   world.setBlock(pos, state.with(PropertyKind::HasRecord, std::uint8_t{1}), 2);
   world.updateNeighborsAt(pos, BlockRef(state.block()));
   storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  world.gameEvent(GameEventId::BlockChange, pos,
+                  GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
     *ctx.consumeHeldItem = true;
   return true;
@@ -9281,6 +9303,27 @@ bool jigsawBuildUpdateTag(const BlockEntity &be, nbt::Tag &out) {
 }
 
 } // namespace storage_detail
+
+// Editor reservations are transient and start when the session opens a sign.
+void trackSignEditor(World &world, const std::shared_ptr<SignBlockEntity> &sign) {
+  if (!sign->playerWhoMayEdit)
+    return;
+  auto &manager = world.blockEntityTickers();
+  const auto matches = [&sign](const GenericBlockEntityTicker &ticker) {
+    return ticker.entity.lock() == sign;
+  };
+  if (std::ranges::any_of(manager.genericBlockEntityTickers, matches) ||
+      std::ranges::any_of(manager.pendingGenericBlockEntityTickers_, matches))
+    return;
+  auto &tickers = manager.tickingGenericBlockEntities_
+                      ? manager.pendingGenericBlockEntityTickers_
+                      : manager.genericBlockEntityTickers;
+  tickers.push_back({sign, sign->pos,
+                     [](World &level, Pos pos, const BlockState &, BlockEntity &be) {
+                       clearInvalidSignEditor(level, pos,
+                                              static_cast<SignBlockEntity &>(be));
+                     }});
+}
 
 // ===========================================================================
 // 注册期绑定：把上面这些回调挂到 Block 行为表

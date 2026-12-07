@@ -185,8 +185,16 @@ StackDecodeResult decodeStackTemplate(const nbt::Tag &tag) {
   const nbt::Tag *count = nbt_util::getField(tag, "count");
   if (!count)
     count = nbt_util::getField(tag, "Count");
-  return decodeModernStack(id->asStringView(), count,
-                           nbt_util::getField(tag, "components"));
+  auto decoded = decodeModernStack(id->asStringView(), count,
+                                   nbt_util::getField(tag, "components"));
+  if (decoded) {
+    const ItemStack &stack = decoded.value();
+    const int limit = stack.maxStackSize();
+    if (stack.count > limit ||
+        (limit > 1 && itemHasComponent(stack, "minecraft:max_damage")))
+      return StackDecodeResult::ok(ItemStack{});
+  }
+  return decoded;
 }
 
 ComponentDecodeError decodeStackList(const nbt::Tag &listTag,
@@ -200,7 +208,8 @@ ComponentDecodeError decodeStackList(const nbt::Tag &listTag,
     auto decoded = decodeStackTemplate(unwrapListElement(entry));
     if (!decoded)
       return decoded.error();
-    stacks.push_back(std::move(decoded).value());
+    if (!decoded.value().empty())
+      stacks.push_back(std::move(decoded).value());
   }
   out = std::move(stacks);
   return std::nullopt;
@@ -816,7 +825,10 @@ void decodeWrittenBookNbt(const nbt::Tag &val, ItemComponentData &out) {
 }
 
 void encodeInstrumentNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.instrumentId && !c.instrumentId->empty())
+  const auto direct = c.extraComponents.find("minecraft:instrument");
+  if (direct != c.extraComponents.end() && direct->second.isCompound())
+    nbt_util::putTag(compOut, "minecraft:instrument", direct->second);
+  else if (c.instrumentId && !c.instrumentId->empty())
     nbt_util::putTag(compOut, "minecraft:instrument",
                      nbt_util::strTag(*c.instrumentId));
 }
@@ -1165,6 +1177,14 @@ nbt::Tag encodeItemStackNbt(const ItemStack &stack, bool modernLowercase) {
 
 std::optional<ItemStack> decodeItemStackNbt(const nbt::Tag &tag) {
   return codec::NbtCodec<ItemStack>::decode(tag).toOptional();
+}
+
+std::optional<ItemStack> decodeItemStackTemplateNbt(const nbt::Tag &tag) {
+  return decodeStackTemplate(tag).toOptional();
+}
+
+std::string detail::itemTextComponentPlainText(const nbt::Tag &tag) {
+  return plainText(tag);
 }
 
 } // namespace tuff

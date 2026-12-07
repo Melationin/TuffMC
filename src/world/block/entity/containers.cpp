@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <utility>
@@ -1825,7 +1826,8 @@ void tickContainerBlockEntities(World &world) {
                 // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
                 // cookingTimer is already 0 and cookingTotalTime already set above.
                 furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
-                ++furnace->recipesUsed[recipe->id];
+                int &used = furnace->recipesUsed[recipe->id];
+                used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
                 changed = true;
               }
             } else {
@@ -3883,10 +3885,8 @@ void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
     }
     const int cx = static_cast<int>(std::floor(dropPos.x)) >> 4;
     const int cz = static_cast<int>(std::floor(dropPos.z)) >> 4;
-    if (xpReward > 0 && world.isChunkLoaded(cx, cz)) {
-      world.addEntity(
-          std::make_shared<ExperienceOrb>(world, dropPos, xpReward));
-    }
+    if (xpReward > 0 && world.isChunkLoaded(cx, cz))
+      ExperienceOrb::award(world, dropPos, xpReward);
   }
   furnace.recipesUsed.clear();
 }

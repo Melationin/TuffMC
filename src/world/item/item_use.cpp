@@ -125,7 +125,7 @@ void applyAfterUseComponents(World &world, ItemStack &stack,
       !itemIsComponentRemoved(before, "minecraft:use_remainder")) {
     ItemStack remainder;
     if (const auto *component = itemComponentOverride(before, "minecraft:use_remainder")) {
-      remainder = decodeItemStackNbt(*component).value_or(ItemStack{});
+      remainder = decodeItemStackTemplateNbt(*component).value_or(ItemStack{});
     } else {
       remainder = itemStack(before.item()->useRemainderItem());
     }
@@ -398,14 +398,24 @@ bool growCrop(World &world, Pos pos) {
   return true;
 }
 
-std::shared_ptr<Entity> configurePlacedEntity(World &world,
-                                               std::shared_ptr<Entity> entity,
-                                             const ItemStack &stack,
-                                             const ServerPlayer *player) {
+void applyEntityItemComponents(Entity &entity, const ItemStack &stack) {
   if (stack.components && stack.components->customName &&
       !itemIsComponentRemoved(stack, "minecraft:custom_name")) {
-    entity->setCustomName(*stack.components->customName);
+    entity.setCustomName(*stack.components->customName);
   }
+  if (const auto *data = itemComponentOverride(stack, "minecraft:custom_data");
+      data && data->isCompound() && !data->asCompound().empty()) {
+    if (!entity.extraNbt)
+      entity.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    entity.extraNbt->put("data", *data);
+  }
+}
+
+std::shared_ptr<Entity> configurePlacedEntity(World &world,
+                                             std::shared_ptr<Entity> entity,
+                                             const ItemStack &stack,
+                                             const ServerPlayer *player) {
+  applyEntityItemComponents(*entity, stack);
   const nbt::Tag *data = itemComponentOverride(stack, "minecraft:entity_data");
   if (!data || !data->isCompound())
     return entity;
@@ -969,7 +979,7 @@ ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
     return result;
   boat = configurePlacedEntity(world, std::move(boat), stack, params.player);
   boat->yaw = params.yaw;
-  if (!world.noCollision(boat->boundingBox())) {
+  if (!world.noCollision(boat.get(), boat->boundingBox())) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
@@ -1079,6 +1089,8 @@ ItemUseResult bottleUse(World &world, const Item &, ItemStack &stack,
   const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
   if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()) || !fs.isSource())
     return result;
+  world.gameEvent(GameEventId::FluidPickup, hit.pos,
+                  GameEventContext::of(params.player));
   createFilledResult(world, stack, makePotionStack("minecraft:potion", "minecraft:water"),
                      params.player, params.creative, params.creativeGiveItem);
   result.outcome = InteractionOutcome::Success;
@@ -1371,7 +1383,7 @@ ItemUseResult spawnEggUse(World &world, const Item &, ItemStack &stack,
 }
 
 ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &,
-                                           ItemStack &stack, ServerPlayer &player,
+                                           ItemStack &stack, ServerPlayer &,
                                            LivingEntity &target,
                                            bool creative, bool) {
   ItemUseResult result;
@@ -1385,11 +1397,8 @@ ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &,
   }
   std::shared_ptr<Mob> mob;
   if (auto *animal = dynamic_cast<Animal *>(&target)) {
-    if (auto *ageableTarget = dynamic_cast<AgeableMob *>(&target)) {
-      mob = animal->getBreedOffspring(world, *ageableTarget);
-    }
-  }
-  if (!mob) {
+    mob = animal->getBreedOffspring(world, *animal);
+  } else {
     mob = std::dynamic_pointer_cast<Mob>(
         createEntityById(world, typeId, target.position));
   }
@@ -1397,14 +1406,11 @@ ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &,
     return result;
   mob->setPos(target.position);
   mob->oldPosition = target.position;
-  if (auto *ageable = dynamic_cast<AgeableMob *>(mob.get())) {
-    ageable->setBaby(true);
-  } else {
-    mob->setBaby(true);
-  }
+  mob->setBaby(true);
   if (!mob->isBaby())
     return result;
-  world.addEntity(configurePlacedEntity(world, std::move(mob), stack, &player));
+  applyEntityItemComponents(*mob, stack);
+  world.addEntity(std::move(mob));
   shrinkOne(stack, creative);
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -2698,7 +2704,12 @@ ItemUseResult Item::releaseUsing(World &world, ItemStack &stack,
                                  int useTicks) const {
   if (!behaviours_.releaseUsing)
     return {};
-  return behaviours_.releaseUsing(world, *this, stack, params, useTicks);
+  const ItemStack before = stack;
+  ItemUseResult result =
+      behaviours_.releaseUsing(world, *this, stack, params, useTicks);
+  if (result.consumesAction())
+    applyAfterUseComponents(world, stack, before, params.player, params.creative);
+  return result;
 }
 
 void Item::onUseTick(World &world, ItemStack &stack, const ItemUseParams &params,

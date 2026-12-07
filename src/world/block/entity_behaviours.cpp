@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
 
 namespace tuff {
@@ -274,10 +275,14 @@ void tntExplosionHit(World &world, Pos pos, const BlockState &,
     return;
   world.setBlock(pos, airState(), 3);
   if (world.rules.tntExplodes) {
-    constexpr int fuse = 80;
-    const int randomized = world.random.nextInt(fuse / 4) + fuse / 8;
-    world.spawnPrimedTnt({pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5},
-                         randomized);
+    const auto *owner = explosionBlockIndirectSource(world, ctx);
+    auto primed = std::make_shared<PrimedTnt>(
+        world, Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
+    primed->setOwner(owner);
+    const int fuse = primed->fuse;
+    primed->fuse = world.random.nextInt(fuse / 4) + fuse / 8;
+    world.addEntity(std::move(primed));
+    world.log.push_back({"entity_spawn", pos, "minecraft:tnt"});
   }
 }
 

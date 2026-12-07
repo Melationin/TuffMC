@@ -463,6 +463,7 @@ ItemStack computeCrafterPreview(const ResolvedContainerView &view) {
   const auto *crafter = blockEntityCast<CrafterBlockEntity>(view.first.get());
   if (!crafter)
     return {};
+  // TODO: Pass the session world through both preview callers for map extending.
   auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items);
   return (match && !match->result.empty()) ? match->result : ItemStack{};
 }
@@ -1219,9 +1220,8 @@ void Session::updateAnvilResult() {
   openContainer_->anvilRepairItemCountCost = 0;
 
   if (!addition.empty()) {
-    const bool usingBook = itemHasComponent(addition, "minecraft:stored_enchantments") &&
-                           addition.components &&
-                           !addition.components->storedEnchantments.empty();
+    const bool usingBook =
+        itemHasComponent(addition, "minecraft:stored_enchantments");
     if (result.isDamageableItem() && input.isValidRepairItem(addition)) {
       const int maxDmg = result.maxDamage();
       int repairAmount = std::min(result.damageValue(), maxDmg / 4);

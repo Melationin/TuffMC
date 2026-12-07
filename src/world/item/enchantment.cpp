@@ -890,7 +890,8 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
   const int frostWalkerLvl =
       entity.getItemBySlot(EquipmentSlot::Feet)
           .enchantmentLevel("minecraft:frost_walker");
-  if (frostWalkerLvl > 0 && entity.onGround && !entity.isPassenger()) {
+  if (blockPosChanged && frostWalkerLvl > 0 && entity.onGround &&
+      !entity.isPassenger()) {
     const int radius = std::min(16, 2 + frostWalkerLvl);
     const Pos center{static_cast<int>(std::floor(entity.position.x)),
                      static_cast<int>(std::floor(entity.position.y)),

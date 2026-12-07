@@ -2507,15 +2507,18 @@ void FireworkRocketEntity::initFromStack(World &world, const ItemStack &stack) {
   item = stack.empty() ? itemStack(Items::FIREWORK_ROCKET, 1) : stack;
   item.count = 1;
   int flightCount = 1;
-  if (item.components && item.components->fireworks) {
-    flightCount += static_cast<int>(item.components->fireworks->flightDuration);
+  if (!itemIsComponentRemoved(item, "minecraft:fireworks")) {
+    if (item.components && item.components->fireworks)
+      flightCount += item.components->fireworks->flightDuration;
+    else if (item.is(Items::FIREWORK_ROCKET))
+      flightCount += FireworksData{}.flightDuration;
   }
   auto tri = [&]() {
     return (world.random.nextDouble() - world.random.nextDouble()) * 0.002297;
   };
   setDeltaMovement(tri(), 0.05, tri());
-  lifetime = 10 * flightCount + world.random.nextInt(6) +
-             world.random.nextInt(7);
+  lifetime = 10 * flightCount + world.random.nextInt(6);
+  lifetime += world.random.nextInt(7);
   syncDataFields();
 }
 

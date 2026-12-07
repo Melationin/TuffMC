@@ -18,6 +18,10 @@
 #include <charconv>
 #include <limits>
 
+namespace tuff {
+void trackSignEditor(World &world, const std::shared_ptr<SignBlockEntity> &sign);
+}
+
 namespace tuff::net {
 namespace {
 
@@ -229,42 +233,34 @@ bool stackHasEnchantmentTag(const ItemStack &stack, std::string_view tag) {
 }
 
 void dropCreativeShulkerBox(World &world, Pos pos, const BlockState &state,
-                            const ShulkerBoxBlockEntity &box) {
+                            ShulkerBoxBlockEntity &box) {
+  box.unpackLootTable(world);
+  const bool hasItems = std::any_of(box.items.begin(), box.items.end(),
+                                    [](const ItemStack &item) { return !item.empty(); });
+  if (!hasItems)
+    return;
   const auto *extra = box.extraNbt.get();
   const nbt::Tag *components = extra ? extra->get("components") : nullptr;
   const nbt::Tag *name = extra ? extra->get("CustomName") : nullptr;
-  const bool hasItems = std::any_of(box.items.begin(), box.items.end(),
-                                    [](const ItemStack &item) { return !item.empty(); });
-  if (!hasItems && !box.lootTable && !name &&
-      !(components && (components->get("minecraft:custom_name") ||
-                       components->get("minecraft:container_loot") ||
-                       components->get("minecraft:container"))))
-    return;
   ItemStack item = itemStack(state.block().name());
   if (item.empty())
     return;
 
   nbt::Tag patch = components && components->isCompound()
                        ? *components : nbt::Tag::makeCompound();
+  patch.erase("minecraft:container_loot");
+  patch.erase("minecraft:container");
+  patch.erase("!minecraft:container");
   if (name)
     patch.put("minecraft:custom_name", *name);
   if (box.lockKey)
     patch.put("minecraft:lock", *box.lockKey);
-  if (box.lootTable) {
-    nbt::Tag loot = nbt::Tag::makeCompound();
-    loot.put("loot_table", nbt::Tag::makeString(*box.lootTable));
-    if (box.lootTableSeed != 0)
-      loot.put("seed", nbt::Tag::makeLong(box.lootTableSeed));
-    patch.put("minecraft:container_loot", std::move(loot));
-  }
   nbt::Tag encoded = encodeItemStackNbt(item);
   encoded.put("components", std::move(patch));
   item = decodeItemStackNbt(encoded).value_or(std::move(item));
-  if (hasItems) {
-    ItemComponentData data = item.components ? *item.components : ItemComponentData{};
-    data.containerItems = box.items;
-    item = withItemComponents(std::move(item), std::move(data));
-  }
+  ItemComponentData data = item.components ? *item.components : ItemComponentData{};
+  data.containerItems = box.items;
+  item = withItemComponents(std::move(item), std::move(data));
   world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, item);
 }
 
@@ -530,7 +526,10 @@ bool Session::tryDestroyBlock(Pos targetPos) {
         hive->angerNearbyBees(*world_, targetPos, playerEntity_.get());
       }
     }
-    if (old.block().metadata().hardness != 0.0f && tool.damagePerBlock > 0 &&
+    const bool wearsTool =
+        held.is(Items::SHEARS) ? !world_->hasTag(destroyState, BlockTag::Fire)
+                              : old.block().metadata().hardness != 0.0f;
+    if (wearsTool && tool.damagePerBlock > 0 &&
         held.isDamageableItem()) {
       ItemStack damaged = held;
       const bool broken =
@@ -954,9 +953,7 @@ void Session::useItemOn(Reader &in) {
     std::shared_ptr<SignBlockEntity> signBeforeUse;
     if (callUseWithoutItem && SignBlockEntity::matchesType(oldBeType)) {
       signBeforeUse = world_->getBlockEntity<SignBlockEntity>(clicked);
-      if (signBeforeUse && !signBeforeUse->isWaxed &&
-          (!mayBuildHere ||
-           !signCanPlayerEdit(*signBeforeUse, playerEntity_.get()))) {
+      if (signBeforeUse && !signBeforeUse->isWaxed && !mayBuildHere) {
         callUseWithoutItem = false;
       }
     }
@@ -966,6 +963,7 @@ void Session::useItemOn(Reader &in) {
     blockConsumed = usedItemOn || usedWithoutItem;
     if (usedWithoutItem && signBeforeUse && !signBeforeUse->isWaxed) {
       tryOpenSignEditorAfterUse(clicked, old);
+      trackSignEditor(*world_, signBeforeUse);
     }
   }
   const Item *heldItemDef = held.empty() ? nullptr : held.item();
@@ -1066,6 +1064,7 @@ void Session::useItemOn(Reader &in) {
               if (auto sign = world_->getBlockEntity<SignBlockEntity>(target)) {
                 if (playerEntity_)
                   sign->playerWhoMayEdit = playerEntity_->uuid;
+                trackSignEditor(*world_, sign);
                 sendSignEditorPacket(target, true);
               }
             }

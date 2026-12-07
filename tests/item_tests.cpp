@@ -478,6 +478,11 @@ void testItemBehavioursDispatchTable() {
     const bool isChest = dynamic_cast<ChestBoat *>(ent) != nullptr;
     const bool isPlain = dynamic_cast<Boat *>(ent) != nullptr;
     assert(isChest == expectChest && isPlain != expectChest);
+    ItemStack overlapping = itemStack(*boatItem);
+    assert(boatItem->use(world, overlapping, airParams).outcome ==
+           InteractionOutcome::Fail);
+    assert(overlapping.count == 1 && world.entities.back().get() == ent);
+    ent->discard();
   }
 
   // Bucket empty/fill (WaterBucket -> Bucket -> WaterBucket -> LavaBucket)
@@ -831,6 +836,7 @@ void testNestedItemTemplates() {
   const nbt::Tag diamond = nbt::Tag::makeString("minecraft:diamond");
   nbt::Tag nestedComponents = nbt::Tag::makeCompound();
   nestedComponents.put("minecraft:custom_name", nbt::Tag::makeString("Wand"));
+  nestedComponents.put("minecraft:max_stack_size", nbt::Tag::makeInt(99));
   nbt::Tag stack =
       stackTagWithComponents("minecraft:stick", std::move(nestedComponents));
   stack.put("count", nbt::Tag::makeInt(99));
@@ -867,7 +873,8 @@ void testNestedItemTemplates() {
                                    ? data.bundleContents
                                    : data.chargedProjectiles);
     assert(items.size() == 2 && items[0] == itemStack(Items::DIAMOND, 1));
-    assert(items[1] == withItemCustomName(itemStack(Items::STICK, 99), "Wand"));
+    assert(items[1].is(Items::STICK) && items[1].count == 99 &&
+           items[1].maxStackSize() == 99 && items[1].components->customName == "Wand");
     if (!isContainer) {
       nbt::Tag strings = nbt::Tag::makeList(8);
       strings.asList().push_back(diamond);
@@ -899,6 +906,21 @@ void testNestedItemTemplates() {
     wrongCountType.put("count", nbt::Tag::makeString("2"));
     assert(replaceLast(std::move(wrongCountType)).code() ==
            codec::CodecErrorCode::InvalidType);
+    for (int maxStackSize : {1, 2}) {
+      nbt::Tag sword = encodeItemStackNbt(itemStack(Items::DIAMOND_SWORD, 2));
+      nbt::Tag patch = nbt::Tag::makeCompound();
+      patch.put("minecraft:max_stack_size", nbt::Tag::makeInt(maxStackSize));
+      sword.put("components", std::move(patch));
+      const auto materialized = replaceLast(std::move(sword));
+      assert(materialized && materialized.value().components);
+      const auto &c = *materialized.value().components;
+      const auto &entries = isContainer ? c.containerItems
+          : std::string_view(key) == "minecraft:bundle_contents"
+                  ? c.bundleContents : c.chargedProjectiles;
+      assert(entries.front() == itemStack(Items::DIAMOND));
+      assert(isContainer ? entries.size() == 2 && entries[1].empty()
+                         : entries.size() == 1);
+    }
   }
 }
 

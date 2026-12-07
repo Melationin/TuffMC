@@ -28,6 +28,7 @@
 
 namespace tuff::net {
 namespace {
+constexpr int kCursorBundleSelection = -1;
 
 bool shapeBoxOverlapsAabb(const ShapeBox &b, const Aabb &a) noexcept {
   return b.x1 > a.minX && b.x0 < a.maxX && b.y1 > a.minY && b.y0 < a.maxY &&
@@ -2106,8 +2107,9 @@ void Session::play(int id, Reader &in) {
       throw ProtocolError("invalid held slot");
     if (playerEntity_)
       playerEntity_->resetAttackStrengthTicker();
+    if (slot != selectedSlot_ && activeUse_ && activeUse_->handSlot != 40)
+      cancelActiveUse();
     selectedSlot_ = slot;
-    cancelActiveUse();
     syncHeldEquipment();
   } else if (is("set_creative_mode_slot"))
     creativeSlot(in);
@@ -2429,22 +2431,35 @@ void Session::play(int id, Reader &in) {
     if (slotId < 0 || slotId >= activeMenuSlotCount())
       return;
     const ItemStack targetSlot = activeMenuSlotItem(slotId);
-    if (selectedItemIndex < 0 || !isBundleItem(targetSlot))
+    const auto selected = bundleSelectedItems_.find(slotId);
+    if (selectedItemIndex < 0 || !isBundleItem(targetSlot) ||
+        !targetSlot.components ||
+        static_cast<std::size_t>(selectedItemIndex) >=
+            targetSlot.components->bundleContents.size() ||
+        (selected != bundleSelectedItems_.end() &&
+         selected->second == selectedItemIndex)) {
       bundleSelectedItems_.erase(slotId);
-    else
+    } else {
       bundleSelectedItems_[slotId] = selectedItemIndex;
+    }
   } else if (is("edit_book")) {
     const int slot = in.varInt();
     const int pageCount = in.varInt();
-    if (pageCount < 0 || pageCount > 200)
+    if (pageCount < 0 || pageCount > static_cast<int>(kBookEditMaxPages))
       throw ProtocolError("invalid edit_book page count");
     std::vector<std::string> pages;
     pages.reserve(static_cast<std::size_t>(pageCount));
+    const auto readBookText = [&](std::size_t maxCodeUnits) {
+      std::string value = in.string(maxCodeUnits * 3);
+      if (!bookEditTextFits(value, maxCodeUnits))
+        throw ProtocolError("edit_book text too long");
+      return value;
+    };
     for (int i = 0; i < pageCount; ++i)
-      pages.push_back(in.string(1024 * 3));
+      pages.push_back(readBookText(kBookEditMaxPageLength));
     std::optional<std::string> title;
     if (in.bool_())
-      title = in.string(32 * 3);
+      title = readBookText(kBookEditMaxTitleLength);
     if (!in.empty())
       throw ProtocolError("invalid edit_book");
     if ((slot >= 0 && slot <= 8) || slot == 40) {
@@ -3509,27 +3524,27 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     const bool mayModify = !isMount || slotNum >= 2 || creativeMode ||
                            !EnchantmentHelper::hasBindingCurse(slotStack);
     if (buttonNum == 1 && cursorBundle && slotStack.empty()) {
-      ItemStack updated = carriedItem_;
-      ItemStack extracted = bundleRemoveOne(updated);
+      const auto cursorSelection = bundleSelectedItems_.find(kCursorBundleSelection);
+      const int cursorIndex = cursorSelection == bundleSelectedItems_.end()
+                                  ? -1 : cursorSelection->second;
+      ItemStack extracted = bundleRemoveOne(carriedItem_, cursorIndex);
+      bundleSelectedItems_.erase(kCursorBundleSelection);
       if (!extracted.empty() && canPlace(slotNum, extracted)) {
-        const int limit = slotMaxStack(slotNum, extracted);
-        if (extracted.count > limit) {
-          ItemStack excess = extracted;
-          excess.count -= limit;
-          extracted.count = limit;
-          bundleTryInsert(updated, excess);
-          if (!excess.empty())
-            break;
-        }
-        carriedItem_ = std::move(updated);
-        setSlotVal(slotNum, std::move(extracted));
+        ItemStack placed = extracted;
+        placed.count = std::min(extracted.count, slotMaxStack(slotNum, extracted));
+        extracted.count -= placed.count;
+        setSlotVal(slotNum, std::move(placed));
       }
+      if (!extracted.empty())
+        bundleTryInsert(carriedItem_, extracted);
       break;
     }
     if (buttonNum == 0 && cursorBundle && !slotStack.empty()) {
       if (mayModify) {
-        if (bundleTryInsert(carriedItem_, slotStack) > 0)
+        if (bundleTryInsert(carriedItem_, slotStack) > 0) {
           setSlotVal(slotNum, std::move(slotStack));
+          bundleSelectedItems_.erase(kCursorBundleSelection);
+        }
       }
       bundleSelectedItems_.erase(slotNum);
       break;
@@ -3566,6 +3581,12 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
           carriedItem_.count -= put;
           if (carriedItem_.count <= 0)
             carriedItem_ = {};
+          if (cursorBundle && carriedItem_.empty() &&
+              bundleSelectedItems_.contains(kCursorBundleSelection)) {
+            const int carriedIndex = bundleSelectedItems_.at(kCursorBundleSelection);
+            bundleSelectedItems_.erase(kCursorBundleSelection);
+            bundleSelectedItems_[slotNum] = carriedIndex;
+          }
           setSlotVal(slotNum, std::move(placed));
         }
       } else if (canPlace(slotNum, carriedItem_) &&
@@ -3607,6 +3628,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
         } else if (carriedItem_.count <= slotMaxStack(slotNum, carriedItem_)) {
           setSlotVal(slotNum, carriedItem_);
           carriedItem_ = slotStack;
+          bundleSelectedItems_.erase(kCursorBundleSelection);
         }
       }
     }
@@ -3660,6 +3682,9 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     }
     ItemStack s = getSlot(slotNum);
     if (!s.empty()) {
+      const auto selected = bundleSelectedItems_.find(slotNum);
+      if (isBundleItem(s) && selected != bundleSelectedItems_.end())
+        bundleSelectedItems_[kCursorBundleSelection] = selected->second;
       s.count = s.maxStackSize();
       carriedItem_ = std::move(s);
     }
@@ -3771,6 +3796,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
 
+  if (!isBundleItem(carriedItem_))
+    bundleSelectedItems_.erase(kCursorBundleSelection);
   syncHeldEquipment();
 
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;

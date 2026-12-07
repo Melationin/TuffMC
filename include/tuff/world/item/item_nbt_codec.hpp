@@ -15,6 +15,7 @@
 #include "tuff/world/item/item_stack.hpp"
 
 #include <optional>
+#include <string>
 
 namespace tuff {
 
@@ -27,6 +28,12 @@ struct ItemStackNbtOptions {
 /// 兼容旧入口：内部直接转发到 `codec::NbtCodec<ItemStack>`。
 nbt::Tag encodeItemStackNbt(const ItemStack &stack, bool modernLowercase = true);
 std::optional<ItemStack> decodeItemStackNbt(const nbt::Tag &tag);
+/// Materializes a 26.1 ItemStackTemplate. An invalid effective stack is empty.
+std::optional<ItemStack> decodeItemStackTemplateNbt(const nbt::Tag &tag);
+
+namespace detail {
+std::string itemTextComponentPlainText(const nbt::Tag &tag);
+}
 
 namespace codec {
 

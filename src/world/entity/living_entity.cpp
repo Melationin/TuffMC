@@ -5,7 +5,6 @@
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/item/enchantment.hpp"
-#include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/raid.hpp"
@@ -21,6 +20,10 @@
 #include <numbers>
 
 namespace tuff {
+namespace detail {
+const nbt::Tag &itemPrototypeData();
+}
+
 namespace {
 
 constexpr double kDrowningDamageIntervalStop = -20.0;
@@ -171,6 +174,24 @@ std::optional<float> readTagFloat(const nbt::Tag &compound,
     return std::nullopt;
   return f->isInteger() ? static_cast<float>(f->asNumber())
                         : static_cast<float>(f->asReal());
+}
+
+float weaponDisableBlockingSeconds(const ItemStack &stack) {
+  constexpr std::string_view component = "minecraft:weapon";
+  constexpr std::string_view field = "disable_blocking_for_seconds";
+  if (stack.empty() || itemIsComponentRemoved(stack, component))
+    return 0.0f;
+  if (stack.components) {
+    const auto &patch = stack.components->extraComponents;
+    if (const auto it = patch.find(std::string(component)); it != patch.end())
+      return readTagFloat(it->second, field).value_or(0.0f);
+  }
+  const auto &prototypes = detail::itemPrototypeData();
+  const auto *itemPatch = prototypes.get("items")->get(stack.id());
+  const auto *weapon = itemPatch ? itemPatch->get(component) : nullptr;
+  if (!weapon)
+    weapon = prototypes.get("common")->get(component);
+  return weapon ? readTagFloat(*weapon, field).value_or(0.0f) : 0.0f;
 }
 
 int javaRoundToInt(float value) noexcept {
@@ -1033,8 +1054,14 @@ const ItemStack &LivingEntity::getItemBySlot(EquipmentSlot slot) const {
 }
 
 void LivingEntity::setItemSlot(EquipmentSlot slot, ItemStack stack) {
-  equipment_[static_cast<std::size_t>(slot)] = std::move(stack);
-  const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
+  ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
+  if (slot == EquipmentSlot::Feet &&
+      stack.enchantmentLevel("minecraft:frost_walker") > 0 &&
+      stack != stored) {
+    // Refresh the location effect on the next tick after a boot change.
+    lastPos_.reset();
+  }
+  stored = std::move(stack);
   if (const std::string_view modId = armorSlotModifierId(slot);
       !modId.empty()) {
     const auto updateAttr = [&](AttributeId attrId, float value) {
@@ -2871,14 +2898,19 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
             attacker->blockedByItem(world, *this);
             const ItemStack &weapon =
                 attacker->getItemBySlot(EquipmentSlot::MainHand);
-            const float disableSeconds = attacker->getSecondsToDisableBlocking();
-            const bool isAxe =
-                !weapon.empty() && weapon.item() &&
-                itemHasTag(*weapon.item(), "minecraft:axes").value_or(false);
-            const float baseDisableSeconds =
-                disableSeconds > 0.0f ? disableSeconds : (isAxe ? 5.0f : 0.0f);
+            float disableSeconds = attacker->getSecondsToDisableBlocking();
+            // The use stack is stored by value. Check its hand and contents
+            // to mirror Java's active-item identity check.
+            if (disableSeconds <= 0.0f && !attacker->isSpectator() &&
+                !(attacker->isPlayer() && attacker->isAutoSpinAttack() &&
+                  !attacker->autoSpinAttackItemStack_.empty()) &&
+                (!attacker->isUsingItem() ||
+                 (attacker->usedItemHand_ == EquipmentSlot::MainHand &&
+                  attacker->useItem_.isSameItemSameComponents(weapon)))) {
+              disableSeconds = weaponDisableBlockingSeconds(weapon);
+            }
             const float scaledDisableSeconds =
-                baseDisableSeconds * ba->disableCooldownScale;
+                disableSeconds * ba->disableCooldownScale;
             const int cooldownTicks =
                 scaledDisableSeconds > 0.0f
                     ? javaRoundToInt(scaledDisableSeconds * 20.0f)
