@@ -718,8 +718,12 @@ void testUseCooldownOnUseOn(const ProtocolData &data) {
     require(first.outcome == InteractionOutcome::Success &&
                 world.getBlock({4, 64, 4}).is(Blocks::STRIPPED_OAK_LOG),
             "first axe useOn strips oak log");
+    // Java ItemStack.useOn does NOT apply use_cooldown (only use / finishUsing do).
+    require(!player->isItemOnCooldown(axe),
+            "axe does not enter cooldown after useOn");
+    applyItemUseCooldown(axe, player.get());
     require(player->isItemOnCooldown(axe),
-            "axe entered 20-tick cooldown after useOn");
+            "axe enters 20-tick cooldown when use_cooldown is applied");
 
     params.clickedPos = {5, 64, 4};
     const ItemUseResult second = useItemOnBlock(world, axe, params);
@@ -756,19 +760,23 @@ void testUseCooldownOnUseOn(const ProtocolData &data) {
     Session session(world, data, opts);
     joinPlayer(session, data, "CooldownPlayer");
 
-    ItemStack axeA = withItemUseCooldown(itemStack(Items::IRON_AXE, 1), 0.5f,
-                                         "minecraft:shared_strip");
+    ItemStack snowball = withItemUseCooldown(itemStack(Items::SNOWBALL, 2), 0.5f,
+                                             "minecraft:shared_strip");
     ItemStack axeB = withItemUseCooldown(itemStack(Items::DIAMOND_AXE, 1), 0.5f,
                                          "minecraft:shared_strip");
-    setCreativeSlot(session, data, 36, axeA);
+    setCreativeSlot(session, data, 36, snowball);
     setCreativeSlot(session, data, 37, axeB);
     session.setGameMode(0);
     (void)drainPackets(session);
 
     const int cooldownPktId = data.packet("play", "clientbound", "cooldown");
-    sendUseItemOn(session, data, {4, 64, 4}, Direction::Up, 0, 1);
-    require(world.getBlock({4, 64, 4}).is(Blocks::STRIPPED_OAK_LOG),
-            "session useItemOn strips first log");
+    Writer useAir;
+    useAir.varInt(0); // main hand
+    useAir.varInt(1); // sequence
+    useAir.f32(0.0f);
+    useAir.f32(0.0f);
+    session.receive(
+        frame(data.packet("play", "serverbound", "use_item"), useAir.data));
     bool sawCooldownPkt = false;
     for (const auto &p : drainPackets(session)) {
       if (p.id == cooldownPktId) {

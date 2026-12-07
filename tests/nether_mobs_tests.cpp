@@ -1126,6 +1126,7 @@ void testPillagerChargedProjectiles() {
   load.findOrConsumeProjectile = [](bool) {
     return std::optional<ItemStack>{ItemStack(Items::SPECTRAL_ARROW, 1)};
   };
+  onUseTickItem(world, crossbow, load, 72000 - 25);
   N1_CHECK(releaseUsingItem(world, crossbow, load, 25).consumesAction());
   pillager->setItemSlot(EquipmentSlot::OffHand, crossbow);
   pillager->performRangedAttack(world, *target, 1.0f);

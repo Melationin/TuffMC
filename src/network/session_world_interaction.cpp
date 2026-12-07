@@ -1,5 +1,6 @@
 #include "network/session_internal.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
@@ -15,6 +16,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 
 #include <charconv>
+#include <limits>
 
 namespace tuff::net {
 namespace {
@@ -226,6 +228,46 @@ bool stackHasEnchantmentTag(const ItemStack &stack, std::string_view tag) {
   return false;
 }
 
+void dropCreativeShulkerBox(World &world, Pos pos, const BlockState &state,
+                            const ShulkerBoxBlockEntity &box) {
+  const auto *extra = box.extraNbt.get();
+  const nbt::Tag *components = extra ? extra->get("components") : nullptr;
+  const nbt::Tag *name = extra ? extra->get("CustomName") : nullptr;
+  const bool hasItems = std::any_of(box.items.begin(), box.items.end(),
+                                    [](const ItemStack &item) { return !item.empty(); });
+  if (!hasItems && !box.lootTable && !name &&
+      !(components && (components->get("minecraft:custom_name") ||
+                       components->get("minecraft:container_loot") ||
+                       components->get("minecraft:container"))))
+    return;
+  ItemStack item = itemStack(state.block().name());
+  if (item.empty())
+    return;
+
+  nbt::Tag patch = components && components->isCompound()
+                       ? *components : nbt::Tag::makeCompound();
+  if (name)
+    patch.put("minecraft:custom_name", *name);
+  if (box.lockKey)
+    patch.put("minecraft:lock", *box.lockKey);
+  if (box.lootTable) {
+    nbt::Tag loot = nbt::Tag::makeCompound();
+    loot.put("loot_table", nbt::Tag::makeString(*box.lootTable));
+    if (box.lootTableSeed != 0)
+      loot.put("seed", nbt::Tag::makeLong(box.lootTableSeed));
+    patch.put("minecraft:container_loot", std::move(loot));
+  }
+  nbt::Tag encoded = encodeItemStackNbt(item);
+  encoded.put("components", std::move(patch));
+  item = decodeItemStackNbt(encoded).value_or(std::move(item));
+  if (hasItems) {
+    ItemComponentData data = item.components ? *item.components : ItemComponentData{};
+    data.containerItems = box.items;
+    item = withItemComponents(std::move(item), std::move(data));
+  }
+  world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, item);
+}
+
 } // namespace
 
 void Session::acknowledge(int sequence) {
@@ -251,8 +293,18 @@ void Session::creativeSlot(Reader &in) {
     bool hasUnsupportedComponent = false;
     decodeComponentPatch(in, data_.registry, true, compData,
                          hasUnsupportedComponent);
+    const bool removedEggData =
+        item.item() && item.item()->behavior() == ItemBehaviorKind::SpawnEgg &&
+        compData.isComponentRemoved("minecraft:entity_data");
     if (!compData.empty())
       item = withItemComponents(std::move(item), std::move(compData));
+    // Spawn egg prototypes still store their entity type in ItemMetadata.
+    // Preserve the wire removal while that default lives outside the patch codec.
+    if (removedEggData) {
+      ItemComponentData patch = item.components ? *item.components : ItemComponentData{};
+      patch.markComponentRemoved("minecraft:entity_data");
+      item.components = std::make_shared<ItemComponentData>(std::move(patch));
+    }
     const Item *itemDef = item.item();
     if (hasUnsupportedComponent || !itemDef ||
         !isCreativeItemSupported(*itemDef)) {
@@ -303,7 +355,11 @@ std::optional<ItemStack> Session::findOrConsumeArrow(bool consume) {
   };
   if (auto found = checkSlot(40))
     return found;
+  if (auto found = checkSlot(selectedSlot_))
+    return found;
   for (int i = 0; i <= 35; ++i) {
+    if (i == selectedSlot_)
+      continue;
     if (auto found = checkSlot(i))
       return found;
   }
@@ -420,8 +476,16 @@ bool Session::tryDestroyBlock(Pos targetPos) {
   }
 
   const BlockState old = world_->getBlock(targetPos);
+  const ItemToolUse tool = itemToolUse(mainHand);
+  if (creative && !tool.canDestroyInCreative)
+    return false;
   const auto capturedBe =
-      nonCreativePlay ? world_->getBlockEntity(targetPos) : nullptr;
+      (nonCreativePlay || old.block().isShulkerBox())
+          ? world_->getBlockEntity(targetPos) : nullptr;
+  if (creative) {
+    if (const auto shulker = blockEntityCast<ShulkerBoxBlockEntity>(capturedBe))
+      dropCreativeShulkerBox(*world_, targetPos, old, *shulker);
+  }
   const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
   BlockState destroyState = old;
   if (nonCreativePlay && old.is(Blocks::DECORATED_POT) && !held.empty() &&
@@ -466,30 +530,17 @@ bool Session::tryDestroyBlock(Pos targetPos) {
         hive->angerNearbyBees(*world_, targetPos, playerEntity_.get());
       }
     }
-    if (old.block().metadata().hardness > 0.0f && !held.empty() &&
-        held.item() && held.item()->isDamageable()) {
-      const ItemBehaviorKind bk = held.item()->behavior();
-      int toolDamage = 0;
-      if (bk == ItemBehaviorKind::Pickaxe || bk == ItemBehaviorKind::Axe ||
-          bk == ItemBehaviorKind::Shovel || bk == ItemBehaviorKind::Hoe ||
-          bk == ItemBehaviorKind::Shears) {
-        toolDamage = 1;
-      } else if (bk == ItemBehaviorKind::Sword ||
-                 bk == ItemBehaviorKind::Spear) {
-        toolDamage = 2;
-      }
-      if (toolDamage > 0) {
-        ItemStack damaged = held;
-        const bool broken =
-            damaged.hurtAndBreak(toolDamage, false, &world_->random);
-        if (!inventory_[selectedSlot_].empty())
-          setSlot(selectedSlot_, std::move(damaged));
-        else if (playerEntity_)
-          playerEntity_->setItemSlot(EquipmentSlot::MainHand,
-                                     std::move(damaged));
-        if (broken && playerEntity_)
-          playerEntity_->broadcastBreakEvent(*world_, EquipmentSlot::MainHand);
-      }
+    if (old.block().metadata().hardness != 0.0f && tool.damagePerBlock > 0 &&
+        held.isDamageableItem()) {
+      ItemStack damaged = held;
+      const bool broken =
+          damaged.hurtAndBreak(tool.damagePerBlock, false, &world_->random);
+      if (!inventory_[selectedSlot_].empty())
+        setSlot(selectedSlot_, std::move(damaged));
+      else if (playerEntity_)
+        playerEntity_->setItemSlot(EquipmentSlot::MainHand, std::move(damaged));
+      if (broken && playerEntity_)
+        playerEntity_->broadcastBreakEvent(*world_, EquipmentSlot::MainHand);
     }
     if (isGuardedByPiglins(*world_, old)) {
       PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, false);
@@ -619,8 +670,10 @@ void Session::playerAction(Reader &in) {
           active.handSlot < static_cast<int>(inventory_.size())) {
         ItemStack held = inventory_[active.handSlot];
         if (!held.empty() && held.id() == active.itemId) {
-          const int useTicks = static_cast<int>(
-              std::max<std::int64_t>(0, world_->gameTime() - active.startTick));
+          const std::int64_t currentTick = active.useDurationTicks == 0
+                                               ? world_->gameTime() : connectionTicks_;
+          const int useTicks = static_cast<int>(std::clamp<std::int64_t>(
+              currentTick - active.startTick, 0, std::numeric_limits<int>::max()));
           ItemUseParams params;
           params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
           params.yaw = yaw_;
@@ -723,7 +776,10 @@ void Session::useItemOn(Reader &in) {
     params.creative = creativeMode;
     params.secondaryActive = sneaking_;
     params.mainHand = (hand == 0);
+    params.offhandBlocksAttacks =
+        itemHasComponent(inventory_[40], "minecraft:blocks_attacks");
     params.player = playerEntity_.get();
+    params.callerTicksUse = true;
     ItemStack updatedHeld = held;
     const ItemUseResult res = useItemOnBlock(*world_, updatedHeld, params);
     if (res.outcome == InteractionOutcome::Fail)
@@ -735,16 +791,9 @@ void Session::useItemOn(Reader &in) {
     }
     for (Pos p : res.updatedBlocks)
       sendBlockUpdate(p);
-    if (res.outcome == InteractionOutcome::Consume && held.item() &&
-        held.item()->behavior() == ItemBehaviorKind::Brush) {
-      activeUse_ = ActiveItemUse{handSlot,
-                                 world_->gameTime(),
-                                 std::string(held.id()),
-                                 200,
-                                 false,
-                                 usePos,
-                                 face,
-                                 true};
+    if (res.useDurationTicks > 0 && !activeUse_) {
+      activeUse_ = ActiveItemUse{handSlot, connectionTicks_, std::string(held.id()),
+                                 res.useDurationTicks, false};
       setLivingUseFlags(true, hand == 1);
     }
     return true;
@@ -759,7 +808,12 @@ void Session::useItemOn(Reader &in) {
       !held.empty() && held.item() &&
       held.item()->behavior() == ItemBehaviorKind::Brush &&
       old.block().blockEntityType() == BlockEntityType::BrushableBlock;
-  if (canInteract(clicked) && !suppressBlockUse && !bypassBrushableBlockUse) {
+  const bool useEggOnSpawner = held.item() &&
+      held.item()->behavior() == ItemBehaviorKind::SpawnEgg &&
+      (old.block().blockEntityType() == BlockEntityType::MobSpawner ||
+       old.block().blockEntityType() == BlockEntityType::TrialSpawner);
+  if (canInteract(clicked) && !suppressBlockUse && !bypassBrushableBlockUse &&
+      !useEggOnSpawner) {
     bool consumeHeld = false;
     BlockUseContext useCtx;
     useCtx.playerHorizontalFacing = horizontal(yaw_);
@@ -1099,8 +1153,6 @@ void Session::useItemOn(Reader &in) {
               cont->setChanged(*world_);
             }
           }
-          if (playerEntity_)
-            applyItemUseCooldown(held, playerEntity_.get());
           if (!creativeMode) {
             ItemStack nextHeld = held;
             --nextHeld.count;
@@ -1132,34 +1184,9 @@ void Session::useItem(Reader &in) {
   pitch_ = pitch;
   const int handSlot = hand ? 40 : selectedSlot_;
   const auto held = inventory_[handSlot];
-  if (!held.empty() && !teleportPending_) {
+  if (!held.empty() && !teleportPending_ &&
+      (!playerEntity_ || !playerEntity_->spectator)) {
     const Item *heldDef = held.item();
-    const bool isTimedConsumable = itemIsConsumable(held);
-    if (isTimedConsumable) {
-      const bool onCooldown =
-          playerEntity_ && playerEntity_->isItemOnCooldown(held);
-      const bool creativeMode = !playerEntity_ || playerEntity_->creative;
-      const bool hasFood = itemIsFood(held);
-      // Vanilla Consumable.canConsume (Consumable.java:95-98):
-      // when DataComponents.FOOD is present, require needsFood || canAlwaysEat || creative;
-      // when DataComponents.FOOD is absent (potion, milk, or !minecraft:food), always consumable.
-      const bool needsFoodOrAlways =
-          !hasFood || !playerEntity_ || creativeMode ||
-          itemCanAlwaysEat(held) || playerEntity_->foodData.needsFood();
-      if (!onCooldown && needsFoodOrAlways) {
-        const float consumeSec = itemConsumeSeconds(held);
-        const int useTicks =
-            (consumeSec > 0.0f)
-                ? static_cast<int>(std::lround(consumeSec * 20.0f))
-                : 32;
-        activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
-                                   std::string(held.id()), useTicks, true};
-        setLivingUseFlags(true, hand == 1);
-      }
-      acknowledge(sequence);
-      return;
-    }
-
     ItemUseParams params;
     params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
     params.yaw = yaw_;
@@ -1167,8 +1194,9 @@ void Session::useItem(Reader &in) {
     params.creative = !playerEntity_ || playerEntity_->creative;
     params.sneaking = sneaking_;
     params.mainHand = (hand == 0);
-    params.reach = 5.0;
+    params.reach = playerEntity_ ? playerEntity_->blockInteractionRange() : 5.0;
     params.player = playerEntity_.get();
+    params.callerTicksUse = true;
     params.canVisitBlock = [&](Pos p) {
       return world_->isLoaded(p) && hasChunk(p);
     };
@@ -1188,14 +1216,9 @@ void Session::useItem(Reader &in) {
           filled.components->mapId) {
         createdMapId = filled.components->mapId;
       }
-      bool present = filled.is(Items::FILLED_MAP)
-                         ? inventory_[40].isSameItemSameComponents(filled)
-                         : inventory_[40].isSameItem(filled);
-      for (int i = 0; i <= 35 && !present; ++i) {
-        present = filled.is(Items::FILLED_MAP)
-                      ? inventory_[i].isSameItemSameComponents(filled)
-                      : inventory_[i].isSameItem(filled);
-      }
+      bool present = inventory_[40].isSameItemSameComponents(filled);
+      for (int i = 0; i <= 35 && !present; ++i)
+        present = inventory_[i].isSameItemSameComponents(filled);
       if (!present) {
         for (int i = 0; i <= 35; ++i) {
           if (inventory_[i].empty()) {
@@ -1207,29 +1230,6 @@ void Session::useItem(Reader &in) {
     };
     params.findOrConsumeProjectile = [&](bool consume) {
       return findOrConsumeArrow(consume);
-    };
-    params.swapEquipment = [&](EquipSlotKind kind, const ItemStack &newItem)
-        -> std::optional<ItemStack> {
-      int invSlot = -1;
-      switch (kind) {
-      case EquipSlotKind::Feet:
-        invSlot = 36;
-        break;
-      case EquipSlotKind::Legs:
-        invSlot = 37;
-        break;
-      case EquipSlotKind::Chest:
-        invSlot = 38;
-        break;
-      case EquipSlotKind::Head:
-        invSlot = 39;
-        break;
-      default:
-        return std::nullopt;
-      }
-      ItemStack old = inventory_[invSlot];
-      setSlot(invSlot, newItem);
-      return old;
     };
     ItemStack updated = held;
     const ItemUseResult res = useItemInAir(*world_, updated, params);
@@ -1265,31 +1265,15 @@ void Session::useItem(Reader &in) {
           }
         }
       }
-      if (res.outcome == InteractionOutcome::Consume && heldDef) {
-        const ItemBehaviorKind bk = heldDef->behavior();
-        int durationTicks = 0;
-        bool shouldActivate = false;
-        if (bk == ItemBehaviorKind::Bow || bk == ItemBehaviorKind::Trident ||
-            (bk == ItemBehaviorKind::Crossbow &&
-             (!held.components ||
-              held.components->chargedProjectiles.empty()))) {
-          shouldActivate = true;
-        } else if (bk == ItemBehaviorKind::Shield) {
-          shouldActivate = true;
-          durationTicks = 72000;
-        } else if (bk == ItemBehaviorKind::Spyglass) {
-          shouldActivate = true;
-          durationTicks = 1200;
-        } else if (bk == ItemBehaviorKind::Instrument) {
-          shouldActivate = true;
-          durationTicks = 140;
-        }
-        if (shouldActivate) {
-          activeUse_ = ActiveItemUse{handSlot, world_->gameTime(),
-                                     std::string(held.id()), durationTicks,
-                                     false};
-          setLivingUseFlags(true, hand == 1);
-        }
+      const auto kind = heldDef->behavior();
+      const bool chargeAndRelease = res.outcome == InteractionOutcome::Consume &&
+          (kind == ItemBehaviorKind::Bow || kind == ItemBehaviorKind::Trident);
+      if (!activeUse_ && (res.useDurationTicks > 0 || chargeAndRelease)) {
+        const bool consumable = !heldDef->behaviours().use && itemIsConsumable(held);
+        const auto startTick = chargeAndRelease ? world_->gameTime() : connectionTicks_;
+        activeUse_ = ActiveItemUse{handSlot, startTick, std::string(held.id()),
+                                   res.useDurationTicks, consumable};
+        setLivingUseFlags(true, hand == 1);
       }
     }
     if (playerEntity_ && !playerEntity_->isRemoved() &&

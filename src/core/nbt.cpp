@@ -709,6 +709,102 @@ template <typename IntT> struct BigEndianArrayIter {
 
 } // namespace
 
+namespace {
+
+std::size_t modifiedUtf8Start(std::string_view bytes) {
+  // Other bytes can be copied as-is, including UTF-8 from older TuffMC saves.
+  for (std::size_t i = bytes.find_first_of("\xc0\xed");
+       i != std::string_view::npos; i = bytes.find_first_of("\xc0\xed", i + 1)) {
+    if (static_cast<uint8_t>(bytes[i]) == 0xc0 ||
+        (i + 1 < bytes.size() && static_cast<uint8_t>(bytes[i + 1]) >= 0xa0 &&
+         static_cast<uint8_t>(bytes[i + 1]) <= 0xbf))
+      return i;
+  }
+  return std::string_view::npos;
+}
+
+std::string decodeModifiedUtf8(std::string_view bytes, std::size_t first) {
+  std::string text(bytes.substr(0, first));
+  text.reserve(bytes.size());
+  const auto byteAt = [&](std::size_t i) {
+    return static_cast<uint8_t>(bytes[i]);
+  };
+  const auto isContinuation = [](uint8_t byte) { return (byte & 0xc0) == 0x80; };
+  const auto isSurrogate = [&](std::size_t i) {
+    return byteAt(i) == 0xed && i + 1 < bytes.size() &&
+           byteAt(i + 1) >= 0xa0 && byteAt(i + 1) <= 0xbf;
+  };
+  for (std::size_t i = first; i < bytes.size();) {
+    if (byteAt(i) == 0xc0) {
+      if (bytes.size() - i < 2 || byteAt(i + 1) != 0x80)
+        throw Error("invalid Modified UTF-8 in NBT string");
+      text.push_back('\0');
+      i += 2;
+    } else if (isSurrogate(i)) {
+      if (bytes.size() - i < 6 || byteAt(i + 1) >= 0xb0 ||
+          !isContinuation(byteAt(i + 2)) || byteAt(i + 3) != 0xed ||
+          byteAt(i + 4) < 0xb0 || byteAt(i + 4) > 0xbf ||
+          !isContinuation(byteAt(i + 5)))
+        throw Error("unpaired surrogate in NBT string");
+      const uint32_t high = ((byteAt(i + 1) & 0x0f) << 6) | (byteAt(i + 2) & 0x3f);
+      const uint32_t low = ((byteAt(i + 4) & 0x0f) << 6) | (byteAt(i + 5) & 0x3f);
+      const uint32_t cp = 0x10000 + (high << 10) + low;
+      text.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+      text.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+      text.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+      text.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+      i += 6;
+    } else {
+      text.push_back(bytes[i++]);
+    }
+  }
+  return text;
+}
+
+std::string encodeModifiedUtf8(std::string_view text, std::size_t first) {
+  std::string bytes(text.substr(0, first));
+  bytes.reserve(text.size());
+  const auto appendSurrogate = [&](uint32_t unit) {
+    bytes.push_back(static_cast<char>(0xe0 | (unit >> 12)));
+    bytes.push_back(static_cast<char>(0x80 | ((unit >> 6) & 0x3f)));
+    bytes.push_back(static_cast<char>(0x80 | (unit & 0x3f)));
+  };
+  for (std::size_t i = first; i < text.size();) {
+    const auto lead = static_cast<uint8_t>(text[i]);
+    if (lead == 0) {
+      bytes.append("\xc0\x80", 2);
+      ++i;
+    } else if (lead >= 0xf0) {
+      if (lead > 0xf4 || text.size() - i < 4)
+        throw Error("invalid UTF-8 in NBT string");
+      uint32_t cp = lead & 0x07;
+      for (std::size_t j = 1; j < 4; ++j) {
+        const auto next = static_cast<uint8_t>(text[i + j]);
+        if ((next & 0xc0) != 0x80)
+          throw Error("invalid UTF-8 in NBT string");
+        cp = (cp << 6) | (next & 0x3f);
+      }
+      if (cp < 0x10000 || cp > 0x10ffff)
+        throw Error("invalid UTF-8 in NBT string");
+      cp -= 0x10000;
+      appendSurrogate(0xd800 | (cp >> 10));
+      appendSurrogate(0xdc00 | (cp & 0x3ff));
+      i += 4;
+    } else {
+      bytes.push_back(text[i++]);
+    }
+  }
+  return bytes;
+}
+
+std::string readUtf8(std::string_view bytes) {
+  const auto first = modifiedUtf8Start(bytes);
+  return first == std::string_view::npos ? std::string(bytes)
+                                         : decodeModifiedUtf8(bytes, first);
+}
+
+} // namespace
+
 struct Reader {
   std::span<const uint8_t> d;
   NbtArena *arena = nullptr;
@@ -764,7 +860,7 @@ struct Reader {
     return sv;
   }
 
-  std::string str() { return std::string(strView()); }
+  std::string str() { return readUtf8(strView()); }
 
   size_t count(size_t width = 1) {
     auto n = static_cast<int32_t>(readBe32());
@@ -812,8 +908,13 @@ struct Reader {
       return;
     }
     case 8: {
-      const auto sv = strView();
-      std::construct_at(&out.payload_.text, sv);
+      const auto bytes = strView();
+      const auto first = modifiedUtf8Start(bytes);
+      if (first == std::string_view::npos)
+        std::construct_at(&out.payload_.text, bytes);
+      else
+        std::construct_at(&out.payload_.text,
+                          std::string_view(decodeModifiedUtf8(bytes, first)));
       out.type_ = 8;
       return;
     }
@@ -851,14 +952,14 @@ struct Reader {
           break;
         if (e > 12)
           throw Error("invalid NBT tag type");
-        const std::string_view nameSv = strView();
+        std::string name = str();
         const std::size_t curCount = buf.size() - base;
         if (!localIndex) {
           for (std::size_t i = base; i < buf.size(); ++i) {
-            if (buf[i].first == nameSv)
+            if (buf[i].first == name)
               throw Error("duplicate NBT key");
           }
-        } else if (localIndex->contains(nameSv)) {
+        } else if (localIndex->contains(name)) {
           throw Error("duplicate NBT key");
         }
 
@@ -866,9 +967,9 @@ struct Reader {
           // 嵌套容器可能递归向 `scratch` 压栈触发扩容，先在局部 `Tag` 完成解析再压入。
           Tag child;
           payloadInto(e, depth + 1, child);
-          buf.emplace_back(std::string(nameSv), std::move(child));
+          buf.emplace_back(std::move(name), std::move(child));
         } else {
-          buf.emplace_back(std::string(nameSv), Tag{});
+          buf.emplace_back(std::move(name), Tag{});
           payloadInto(e, depth + 1, buf.back().second);
         }
 
@@ -1024,6 +1125,19 @@ public:
   }
 
   void putStr(std::string_view value) {
+    if (value.size() > std::numeric_limits<std::uint16_t>::max())
+      throw Error("NBT string too long");
+    const auto first = std::find_if(value.begin(), value.end(), [](char byte) {
+      return byte == '\0' || static_cast<uint8_t>(byte) >= 0xf0;
+    });
+    if (first == value.end())
+      putEncodedStr(value);
+    else
+      putEncodedStr(encodeModifiedUtf8(
+          value, static_cast<std::size_t>(first - value.begin())));
+  }
+
+  void putEncodedStr(std::string_view value) {
     const std::size_t n = value.size();
     if (n > std::numeric_limits<std::uint16_t>::max())
       throw Error("NBT string too long");
@@ -1298,8 +1412,13 @@ struct NetworkAnyReader {
       p += count;
       return Tag::makeByteArray(std::move(bytes));
     }
-    case 8:
-      return Tag::makeString(readStrView());
+    case 8: {
+      const auto bytes = readStrView();
+      const auto first = modifiedUtf8Start(bytes);
+      return first == std::string_view::npos
+                 ? Tag::makeString(bytes)
+                 : Tag::makeString(decodeModifiedUtf8(bytes, first));
+    }
     case 9: {
       const uint8_t elemType = readU8();
       const auto n = static_cast<int32_t>(readBe32());
@@ -1326,10 +1445,10 @@ struct NetworkAnyReader {
           break;
         if (entryType > 12)
           throw Error("invalid NBT tag type");
-        const std::string_view key = readStrView();
+        std::string key = readUtf8(readStrView());
         account(sizeof(Compound::value_type));
         Tag value = readPayload(entryType, depth + 1, true);
-        compound.put(std::string(key), std::move(value));
+        compound.put(std::move(key), std::move(value));
       }
       return compound;
     }

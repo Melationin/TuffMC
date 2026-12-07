@@ -1,6 +1,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
@@ -16,12 +17,15 @@
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/chunk_map.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/loot/number_provider.hpp"
 #include "tuff/world/loot/random_sequences.hpp"
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -29,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -239,13 +244,15 @@ void testCheckedLootJsonIntegers() {
   }
 
   LootConditionNode condition;
-  assert(parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+  assert(parseLootPredicateJson(R"({"condition":"minecraft:time_check","clock":"minecraft:overworld",
     "period":9223372036854775807,"value":2147483647})", condition, error));
   assert(condition.timePeriod == std::numeric_limits<std::int64_t>::max());
-  assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+  assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check","clock":"minecraft:overworld",
     "period":9223372036854775808,"value":0})", condition, error));
   assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check",
-    "value":2147483648})", condition, error));
+    "value":0})", condition, error));
+  assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+    "clock":"minecraft:overworld","value":2147483648})", condition, error));
   assert(!parseLootPredicateJson(R"({"condition":"minecraft:location_check",
     "offsetX":-2147483649})", condition, error));
 
@@ -2025,12 +2032,17 @@ void testLt5TailFunctionsAndContainerFill() {
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
         if (st.id() == "minecraft:goat_horn") {
-          assert(st.components != nullptr);
-          auto it =
-              st.components->extraComponents.find("minecraft:instrument");
-          assert(it != st.components->extraComponents.end() &&
-                 it->second.type() == 8);
-          const std::string_view inst = it->second.asStringView();
+          std::string_view inst = "minecraft:ponder_goat_horn";
+          if (st.components) {
+            if (st.components->instrumentId) {
+              inst = *st.components->instrumentId;
+            } else if (auto it = st.components->extraComponents.find(
+                           "minecraft:instrument");
+                       it != st.components->extraComponents.end() &&
+                       it->second.type() == 8) {
+              inst = it->second.asStringView();
+            }
+          }
           assert(inst == "minecraft:ponder_goat_horn" ||
                  inst == "minecraft:sing_goat_horn" ||
                  inst == "minecraft:seek_goat_horn" ||
@@ -2075,6 +2087,292 @@ void testLt5TailFunctionsAndContainerFill() {
   }
 }
 
+void testActiveBlockLootAndRecipes() {
+  TempDir tmp;
+  writeTextFile(tmp.path / "data/test/tags/item/tools.json",
+                R"({"values":["minecraft:diamond_pickaxe"]})");
+  writeTextFile(tmp.path / "data/test/tags/item/drops.json",
+                R"({"values":["minecraft:blackstone"]})");
+  writeTextFile(tmp.path / "data/minecraft/loot_table/blocks/stone.json", R"({
+    "random_sequence":"test:stone","pools":[{"rolls":1,
+    "conditions":[{"condition":"minecraft:match_tool","predicate":{"items":"#test:tools"}}],
+    "entries":[{"type":"minecraft:tag","name":"test:drops","expand":false,
+    "functions":[{"function":"minecraft:set_count","count":{"type":"minecraft:uniform","min":4,"max":7}},
+                 {"function":"minecraft:furnace_smelt"}]}]}]})");
+  writeTextFile(tmp.path / "data/test/recipe/smelt.json", R"({
+    "type":"minecraft:smelting","ingredient":"minecraft:blackstone",
+    "result":{"id":"minecraft:blaze_powder","count":2,"components":{
+      "minecraft:custom_name":"Recipe result","minecraft:max_stack_size":6}}})");
+
+  World world;
+  auto registry = std::make_shared<LootTableRegistry>();
+  const std::array packs{tmp.path};
+  assert(registry->load({}, packs));
+  (void)world.reloadTags({tmp.path});
+  assert(world.hasItemTag("minecraft:diamond_pickaxe", "test:tools").value_or(false));
+  world.setLootTables(registry);
+  const ItemStack tool = itemStack(Items::DIAMOND_PICKAXE, 1);
+  BlockLootOptions options;
+  options.tool = &tool;
+  const auto stone = Blocks::STONE.defaultState();
+  const Pos pos{3, 64, 3};
+  const auto drops = world.getBlockDrops(pos, stone, options);
+  assert(drops.size() == 1 && drops.front().id() == "minecraft:blaze_powder");
+  assert(drops.front().count == 6 &&
+         drops.front().components->customName == "Recipe result");
+
+  const auto key = std::string_view("test:stone");
+  auto expected = RandomSequence::createSequence(world.randomSequenceSeed(), key);
+  (void)expected.nextInt(4);
+  world.rules.blockDrops = false;
+  world.dropBlockLoot(pos, stone, options);
+  (void)expected.nextInt(4);
+  const auto *sequence = world.randomSequences().find(key);
+  assert(sequence && sequence->random().engine().seedLo() == expected.engine().seedLo());
+  assert(sequence->random().engine().seedHi() == expected.engine().seedHi());
+  assert(world.getBlockDrops(pos, stone, {}).empty());
+  for (const auto &entry : world.log)
+    assert(entry.kind != "entity_spawn");
+}
+
+void testCorruptSequencesAndServerClockLoot() {
+  TempDir tmp;
+  assert(ensureWorldDirectory(tmp.path, 26100));
+  const auto file = randomSequencesPath(tmp.path);
+  writeTextFile(file, "corrupt random sequence data");
+  auto server = ServerWorldSet::open(tmp.path, {.withChunkManagers = false});
+  assert(server.randomSequences().empty() && !server.randomSequences().dirty());
+  server.saveMetadataAndTickets();
+  std::ifstream in(file, std::ios::binary);
+  const std::string saved(std::istreambuf_iterator<char>(in), {});
+  assert(saved == "corrupt random sequence data");
+
+  World &world = *server.overworld()->world;
+  world.setDayTime(93);
+  server.metadata().worldClocks.ensureClock("test:alternate", {.totalTicks = -13});
+  LootContext context(LootParams{.world = &world}, LootRng(&world.random));
+  LootConditionNode condition;
+  std::string error;
+  assert(parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+    "clock":"test:alternate","period":-5,"value":-3})", condition, error));
+  assert(evaluateLootCondition(condition, context));
+  condition.clockId = "test:missing";
+  assert(!evaluateLootCondition(condition, context));
+  condition.clockId = "test:alternate";
+  condition.timePeriod = 0;
+  bool rejected = false;
+  try {
+    (void)evaluateLootCondition(condition, context);
+  } catch (const std::domain_error &) {
+    rejected = true;
+  }
+  assert(rejected);
+}
+
+void testLootModifierRegressions() {
+  Random random(3);
+  worldgen::LegacyRandomSource java(3);
+  LootRng rng(&random);
+  for (int i = 0; i < 16; ++i)
+    assert(rng.nextBoolean() == java.nextBoolean());
+
+  LootContext ctx(LootParams{.explosionRadius = std::numeric_limits<float>::infinity(),
+                             .additionalCostComponentAllowed = true},
+                  LootRng(&random));
+  std::string error;
+  auto apply = [&](const ItemStack &stack, std::string_view json) {
+    std::vector<LootFunctionNode> functions;
+    assert(parseLootItemModifierJson(json, functions, error));
+    return applyLootFunctions(functions, stack, ctx);
+  };
+  ItemStack tool = withItemDamage(itemStack(Items::DIAMOND_PICKAXE, 1), 4);
+  tool = withItemEnchantment(tool, "minecraft:fortune", 3);
+  const auto patched = apply(tool, R"({"function":"minecraft:set_components","components":{
+    "minecraft:enchantments":{"minecraft:silk_touch":1},"!minecraft:damage":{}}})");
+  assert(patched.enchantmentLevel("fortune") == 0 &&
+         patched.enchantmentLevel("silk_touch") == 1 &&
+         itemIsComponentRemoved(patched, "minecraft:damage"));
+  assert(apply(tool, R"({"function":"minecraft:set_components","components":{
+    "minecraft:max_stack_size":4,"minecraft:enchantments":{}}})") == tool);
+  for (const std::string_view first : {
+           R"({"function":"minecraft:set_count","count":0})",
+           R"({"function":"minecraft:limit_count","limit":0})",
+           R"({"function":"minecraft:explosion_decay"})"}) {
+    const auto restored = apply(tool, "[" + std::string(first) +
+        R"(,{"function":"minecraft:set_count","count":1}])");
+    assert(restored == tool);
+  }
+
+  const auto stew = apply(itemStack(Items::SUSPICIOUS_STEW, 1), R"({
+    "function":"minecraft:set_stew_effect",
+    "effects":[{"type":"minecraft:saturation","duration":7}]})");
+  const auto &effects = stew.components->extraComponents.at("minecraft:suspicious_stew_effects");
+  assert(effects.asList().front().get("duration")->asNumber() == 7);
+
+  const auto book = withItemCustomName(itemStack(Items::BOOK, 4), "Unenchanted");
+  assert(apply(book, R"({"function":"minecraft:enchant_randomly","options":[]})") == book);
+  const auto enchanted = apply(book, R"({"function":"minecraft:enchant_with_levels",
+    "levels":12,"options":[],"include_additional_cost_component":true})");
+  assert(enchanted.is(Items::ENCHANTED_BOOK) && enchanted.count == 1);
+  assert(!enchanted.components->customName && enchanted.components->storedEnchantments.empty());
+  assert(enchanted.components->extraComponents.at("minecraft:additional_trade_cost")
+             .asNumber() == 12);
+
+  random.setSeed(0);
+  const auto chest = apply(itemStack(Items::CHEST, 1), R"({
+    "function":"minecraft:set_contents","component":"minecraft:container","entries":[
+      {"type":"minecraft:item","name":"minecraft:stone","weight":0,
+       "functions":[{"function":"minecraft:set_count",
+          "count":{"type":"minecraft:uniform","min":2,"max":3}}]},
+      {"type":"minecraft:item","name":"minecraft:diamond",
+       "conditions":[{"condition":"minecraft:random_chance","chance":0.8}]}
+    ]})");
+  const auto &contents = chest.components->containerItems;
+  assert(contents.size() == 1 && contents.front().is(Items::STONE) &&
+         contents.front().count == 3);
+}
+
+void testExplosionCallbacksAndFillRandom() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{3, 64, 3};
+  const auto ore = Blocks::DIAMOND_ORE.defaultState();
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{}, "Miner");
+  world.addEntity(player);
+  auto tnt = std::make_shared<PrimedTnt>(world, Vec3{});
+  tnt->setOwner(player.get());
+  world.setBlock(pos, ore, 3);
+
+  struct ObservedDrops {
+    const World &world;
+    bool sawDrop = false;
+  } observed{world};
+  ExplosionHitContext hit;
+  hit.sourceEntity = tnt.get();
+  hit.dropUserData = &observed;
+  hit.onDrop = [](void *data, Pos, const ItemStack &stack) {
+    auto &state = *static_cast<ObservedDrops *>(data);
+    assert(stack.is(Items::DIAMOND));
+    bool sawExperience = false;
+    for (const auto &entity : state.world.entities)
+      sawExperience |= entity->typeName() == "minecraft:experience_orb";
+    assert(sawExperience); // The indirect player's XP precedes the loot callback.
+    state.sawDrop = true;
+  };
+  ore.block().onExplosionHit(world, pos, ore, hit);
+  assert(observed.sawDrop && world.getBlock(pos).isAir());
+
+  const auto infested = Blocks::INFESTED_STONE.defaultState();
+  world.rules.mobDrops = false;
+  const auto before = world.entities.size();
+  world.spawnAfterBreak(pos, infested, nullptr, false);
+  assert(world.entities.size() == before + 1 &&
+         world.entities.back()->typeName() == "minecraft:silverfish");
+  world.rules.blockDrops = false;
+  world.spawnAfterBreak(pos, infested, nullptr, true);
+  assert(world.entities.size() == before + 1);
+
+  world.setBlock(pos, Blocks::CHEST.defaultState(), 3);
+  auto chest = chestEntityAt(world, pos);
+  assert(chest);
+  for (int i = 2; i < chest->containerSize(); ++i)
+    chest->setItem(i, itemStack(Items::STONE, 1));
+  LootTableRegistry registry;
+  std::string error;
+  assert(registry.loadSingleJson("test:split", R"({"pools":[{"rolls":1,
+    "entries":[{"type":"minecraft:item","name":"minecraft:diamond",
+    "functions":[{"function":"minecraft:set_count","count":2}]}]}]})", error));
+  Random actual(3);
+  Random expected(3);
+  (void)expected.nextInt(2); // shuffle the two slots
+  (void)expected.nextInt(2); // shuffle the two resulting stacks
+  registry.find("test:split")->fill(*chest, LootParams{.legacyRandom = &actual});
+  assert(chest->getItem(0).is(Items::DIAMOND) &&
+         chest->getItem(1).is(Items::DIAMOND));
+  assert(actual.nextInt() == expected.nextInt());
+}
+
+void testLootDamageTagsAndSkullName() {
+  Random random(3);
+  std::string error;
+  LootConditionNode condition;
+  assert(parseLootPredicateJson(R"({"condition":"minecraft:damage_source_properties",
+    "predicate":{"tags":[{"id":"minecraft:is_fire","expected":true}]}})",
+    condition, error));
+  for (const auto &[kind, isFire] : {std::pair{DamageKind::LightningBolt, false},
+                                    std::pair{DamageKind::OnFire, true},
+                                    std::pair{DamageKind::Lava, true}}) {
+    const auto source = DamageSource::fromKind(kind);
+    LootContext ctx(LootParams{.origin = Vec3{}, .damageSource = &source},
+                    LootRng(&random));
+    assert(evaluateLootCondition(condition, ctx) == isFire);
+  }
+
+  SkullBlockEntity skull;
+  nbt::Tag name = nbt::Tag::makeCompound();
+  name.put("text", nbt::Tag::makeString("Keeper"));
+  name.put("color", nbt::Tag::makeString("gold"));
+  skull.customName = name;
+  LootContext ctx(LootParams{.blockEntity = &skull}, LootRng(&random));
+  for (const std::string_view json : {
+      R"({"function":"minecraft:copy_components","source":"block_entity","include":["minecraft:custom_name"]})",
+      R"({"function":"minecraft:copy_name","source":"block_entity"})"}) {
+    std::vector<LootFunctionNode> functions;
+    assert(parseLootItemModifierJson(json, functions, error));
+    const auto head = applyLootFunctions(functions, itemStack(Items::PLAYER_HEAD, 1), ctx);
+    assert(head.components->customNameTag == name);
+  }
+}
+
+void testExplorationMapClaimsAndStorageComponents() {
+  World world;
+  world.loadChunk(0, 0);
+  auto *chunk = world.chunkMap().findWorldChunk(0, 0);
+  assert(chunk);
+  auto &start = worldgen::chunkStructureData(*chunk).starts["minecraft:buried_treasure"];
+  start.pieces.emplace_back();
+  LootFunctionNode fn;
+  fn.kind = LootFunctionNode::Kind::ExplorationMap;
+  const auto base = withItemCustomName(itemStack(Items::MAP, 4), "Blank");
+  LootContext noOrigin(LootParams{.world = &world}, LootRng(&world.random));
+  assert(applyLootFunction(fn, base, noOrigin) == base && start.references == 0);
+  LootContext ctx(LootParams{.world = &world, .origin = Vec3{0, 64, 0}},
+                  LootRng(&world.random));
+  const auto filled = applyLootFunction(fn, base, ctx);
+  assert(filled.is(Items::FILLED_MAP) && filled.count == 1);
+  assert(!filled.components->customName && start.references == 1);
+  assert(applyLootFunction(fn, base, ctx) == base);
+
+  std::string error;
+  std::vector<LootFunctionNode> functions;
+  assert(parseLootItemModifierJson(R"({"function":"minecraft:set_components",
+    "components":{"!minecraft:jukebox_playable":{}}})", functions, error));
+  const auto disc = itemStack("minecraft:music_disc_13");
+  assert(!JukeboxBlockEntity::songIdOf(disc).empty());
+  const auto removed = applyLootFunctions(functions, disc, ctx);
+  assert(JukeboxBlockEntity::songIdOf(removed).empty());
+
+  const Pos pos{3, 64, 3};
+  const auto spawnerState = Blocks::SPAWNER.defaultState();
+  world.setBlock(pos, spawnerState, 3);
+  const auto spawner = spawnerEntityAt(world, pos);
+  assert(spawner);
+  assert(parseLootItemModifierJson(R"({"function":"minecraft:set_components",
+    "components":{"minecraft:entity_data":{"id":"minecraft:skeleton"}}})",
+    functions, error));
+  const auto egg = applyLootFunctions(functions, itemStack("minecraft:pig_spawn_egg"), ctx);
+  BlockUseContext use;
+  use.heldItem = &egg;
+  assert(spawnerState.block().useItemOn(world, pos, spawnerState, use));
+  assert(spawner->entityId() == "minecraft:skeleton");
+  assert(parseLootItemModifierJson(R"({"function":"minecraft:set_components",
+    "components":{"!minecraft:entity_data":{}}})", functions, error));
+  const auto removedEgg = applyLootFunctions(functions, egg, ctx);
+  use.heldItem = &removedEgg;
+  assert(!spawnerState.block().useItemOn(world, pos, spawnerState, use));
+  assert(spawner->entityId() == "minecraft:skeleton");
+}
+
 } // namespace
 
 int main() {
@@ -2096,6 +2394,12 @@ int main() {
   testLt3BlockDropsIntegration();
   testLt4EntityDropsAndShearingIntegration();
   testLt5TailFunctionsAndContainerFill();
+  testActiveBlockLootAndRecipes();
+  testCorruptSequencesAndServerClockLoot();
+  testLootModifierRegressions();
+  testExplosionCallbacksAndFillRandom();
+  testLootDamageTagsAndSkullName();
+  testExplorationMapClaimsAndStorageComponents();
   std::cout << "loot_tests ok\n";
   return 0;
 }

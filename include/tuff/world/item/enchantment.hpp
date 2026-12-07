@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -49,7 +50,7 @@ enum class EnchantmentSlotMask : std::uint8_t {
   Body = 1u << 6,
   Saddle = 1u << 7,
   Hand = MainHand | OffHand,
-  Armor = Feet | Legs | Chest | Head,
+  Armor = Feet | Legs | Chest | Head | Body,
   Any = 0xFFu,
 };
 
@@ -134,6 +135,9 @@ float modifyArmorEffectiveness(const ItemStack &weapon, float armorFraction);
 
 /// 按武器上的 `knockback` 增加击退强度。
 float modifyKnockback(const ItemStack &weapon, float baseKnockback);
+float modifyKnockback(const ItemStack &weapon, float baseKnockback,
+                      const DamageSource &source);
+const ItemStack *damageSourceWeapon(const DamageSource &source);
 
 /// 读取物品上 `fire_aspect` 附加的引燃秒数（`4 * level`）。
 float getFireAspectSeconds(const ItemStack &weapon);
@@ -147,6 +151,9 @@ void doPostAttackEffects(World &world, LivingEntity &victim,
 
 /// 按 26.1 `Unbreaking` 公式折算待扣除耐久点数（0 表示全部免伤）。
 int processDurabilityChange(const ItemStack &stack, int amount, Random *random);
+
+bool isEnchantable(const ItemStack &stack);
+bool canStoreEnchantments(const ItemStack &stack);
 
 /// 计算附魔台指定槽位 `slot`（0..2）与有效书架数 `bookcases`（0..15）对应的等级需求。
 int getEnchantmentCost(Random &random, int slot, int bookcases,
@@ -164,6 +171,13 @@ selectEnchantment(Random &random, const ItemStack &stack, int enchantmentCost,
 std::vector<EnchantmentInstance>
 selectEnchantment(LootRng &random, const ItemStack &stack, int enchantmentCost,
                   const std::function<bool(const EnchantmentSpec &)> &filter = {});
+std::vector<EnchantmentInstance>
+selectEnchantment(LootRng &random, const ItemStack &stack, int enchantmentCost,
+                  std::span<const EnchantmentSpec *const> orderedCandidates);
+// Preserve calls that passed {} as the unfiltered selection.
+std::vector<EnchantmentInstance>
+selectEnchantment(LootRng &random, const ItemStack &stack, int enchantmentCost,
+                  std::initializer_list<const EnchantmentSpec *> candidates);
 
 /// 使用 `selectEnchantment` 结果直接为物品（含 `book` -> `enchanted_book` 转换）附加附魔。
 ItemStack
@@ -172,6 +186,12 @@ enchantItem(Random &random, ItemStack stack, int enchantmentCost,
 ItemStack
 enchantItem(LootRng &random, ItemStack stack, int enchantmentCost,
             const std::function<bool(const EnchantmentSpec &)> &filter = {});
+ItemStack
+enchantItem(LootRng &random, ItemStack stack, int enchantmentCost,
+            std::span<const EnchantmentSpec *const> orderedCandidates);
+ItemStack
+enchantItem(LootRng &random, ItemStack stack, int enchantmentCost,
+            std::initializer_list<const EnchantmentSpec *> candidates);
 
 /// 统计附魔台周围 5×2×5 环带内的有效书架数量（无阻挡方块，上限 15）。
 int countEnchantingTableBookshelves(const World &world, Pos tablePos);

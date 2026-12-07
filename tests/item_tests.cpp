@@ -1,4 +1,6 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/item_use.hpp"
@@ -8,6 +10,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -590,6 +593,140 @@ nbt::Tag stackTagWithComponents(std::string_view id, nbt::Tag components) {
   return stack;
 }
 
+void testEffectiveMiningTool() {
+  const auto stone = Blocks::STONE.defaultState();
+  const auto ore = Blocks::IRON_ORE.defaultState();
+  const auto dirt = Blocks::DIRT.defaultState();
+  const auto pick = itemStack(Items::DIAMOND_PICKAXE);
+  assert(pick.destroySpeed(stone) == 8.0f && pick.isCorrectToolForDrops(stone));
+  assert(effectiveToolDamagePerBlock(pick) == 1);
+
+  for (const Item *item : {&Items::DIAMOND_PICKAXE, &Items::MACE, &Items::TRIDENT}) {
+    const auto stack = itemStack(*item);
+    assert(itemHasComponent(stack, "tool"));
+    if (item != &Items::DIAMOND_PICKAXE) {
+      assert(!canDestroyBlocksInCreative(stack));
+      assert(effectiveToolDamagePerBlock(stack) == 2);
+    }
+    const auto removed = withRemovedItemComponent(stack, "tool");
+    assert(!itemHasComponent(removed, "tool"));
+    assert(removed.destroySpeed(stone) == 1.0f);
+    assert(!removed.isCorrectToolForDrops(stone));
+    assert(effectiveToolDamagePerBlock(removed) == 0);
+    assert(canDestroyBlocksInCreative(removed));
+  }
+
+  auto denyDrops = nbt::Tag::makeCompound();
+  denyDrops.put("blocks", nbt::Tag::makeList(
+      8, {nbt_util::strTag("stone"), nbt_util::strTag("minecraft:dirt")}));
+  denyDrops.put("correct_for_drops", nbt_util::byteTag(0));
+  auto mine = nbt::Tag::makeCompound();
+  mine.put("blocks", nbt_util::strTag("#minecraft:mineable/pickaxe"));
+  mine.put("speed", nbt_util::floatTag(12.5f));
+  mine.put("correct_for_drops", nbt_util::byteTag(1));
+  auto tool = nbt::Tag::makeCompound();
+  tool.put("rules", nbt::Tag::makeList(10, {std::move(denyDrops), std::move(mine)}));
+  tool.put("default_mining_speed", nbt_util::floatTag(2.5f));
+  tool.put("damage_per_block", nbt::Tag::makeInt(3));
+  tool.put("can_destroy_blocks_in_creative", nbt_util::byteTag(0));
+
+  ItemComponentData data;
+  data.extraComponents.emplace("minecraft:tool", std::move(tool));
+  const auto custom = withItemComponents(pick, std::move(data));
+  assert(custom.destroySpeed(stone) == 12.5f);
+  assert(!custom.isCorrectToolForDrops(stone));
+  assert(custom.isCorrectToolForDrops(ore));
+  assert(custom.destroySpeed(dirt) == 2.5f);
+  assert(effectiveToolDamagePerBlock(custom) == 3);
+  assert(!canDestroyBlocksInCreative(custom));
+}
+
+void testEffectiveMeleeWear() {
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  auto player = std::make_shared<ServerPlayer>(
+      world, Vec3{4.5, 64.0, 4.5}, "WeaponTester");
+  player->creative = false;
+  world.addEntity(player);
+  auto target = std::make_shared<LivingEntity>("minecraft:zombie");
+  target->setPos(5.5, 64.0, 4.5);
+  world.addEntity(target);
+
+  const auto attackWith = [&](const ItemStack &stack, bool landed, int wear) {
+    player->setItemSlot(EquipmentSlot::MainHand, stack);
+    player->attackStrengthTicker = 100;
+    target->invulnerableTime = 0;
+    target->setHealth(target->maxHealth());
+    target->setInvulnerable(!landed);
+    const bool hit = player->attack(world, *target);
+    assert(hit == landed);
+    assert(player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == wear);
+  };
+  for (const Item *item : {&Items::MACE, &Items::TRIDENT}) {
+    const auto stack = itemStack(*item);
+    attackWith(stack, true, 1);
+    attackWith(withRemovedItemComponent(stack, "weapon"), true, 0);
+  }
+  for (int wear : {0, 3}) {
+    ItemComponentData data;
+    auto weapon = nbt::Tag::makeCompound();
+    weapon.put("item_damage_per_attack", nbt::Tag::makeInt(wear));
+    data.extraComponents.emplace("minecraft:weapon", std::move(weapon));
+    const auto stack = withItemComponents(itemStack(Items::MACE), std::move(data));
+    attackWith(stack, true, wear);
+    attackWith(stack, false, 0);
+  }
+}
+
+void testBundleExactWeightsAndClicks() {
+  const auto sizedStack = [](int count, int limit) {
+    ItemComponentData data;
+    data.maxStackSize = limit;
+    return withItemComponents(itemStack(Items::COBBLESTONE, count), std::move(data));
+  };
+  auto bundle = itemStack(Items::BUNDLE);
+  auto large = sizedStack(99, 99);
+  assert(bundleTryInsert(bundle, large) == 99);
+  assert(large.empty() && bundleOccupancy(bundle) == kBundleMaxWeight);
+
+  bundle = itemStack(Items::BUNDLE);
+  auto cobble = itemStack(Items::COBBLESTONE);
+  auto explicitDefault = sizedStack(1, 64);
+  assert(bundleTryInsert(bundle, cobble) == 1);
+  assert(bundleTryInsert(bundle, explicitDefault) == 1);
+  assert(bundleRemoveOne(bundle).count == 2);
+
+  bundle = itemStack(Items::BUNDLE);
+  auto oneThird = sizedStack(1, 3);
+  auto twentyThirds = sizedStack(23, 23);
+  assert(bundleTryInsert(bundle, oneThird) == 1);
+  assert(bundleTryInsert(bundle, twentyThirds) == 15 && twentyThirds.count == 8);
+
+  // A non-bundle item with contents weighs 1/16 + 1/99. A stripped
+  // bundle weighs 1, owing to its max stack size.
+  auto nested = withItemBundleContents(itemStack(Items::STICK), {sizedStack(1, 99)});
+  bundle = itemStack(Items::BUNDLE);
+  assert(bundleTryInsert(bundle, nested) == 1);
+  large = sizedStack(99, 99);
+  assert(bundleTryInsert(bundle, large) == 91 && large.count == 8);
+  auto stripped = withRemovedItemComponent(itemStack(Items::BUNDLE), "bundle_contents");
+  assert(!isBundleItem(stripped));
+  assert(bundleItemWeight(stripped) == kBundleMaxWeight);
+  assert(bundleTryInsert(stripped, large) == 0);
+
+  auto occupied = itemStack(Items::STONE, 2);
+  auto carried = itemStack(Items::BUNDLE);
+  assert(!bundleHandleSlotClick(carried, occupied, true));
+  assert(occupied.count == 2 && bundleOccupancy(carried) == 0);
+  assert(!bundleHandleSlotClick(stripped, occupied, false));
+  assert(bundleHandleSlotClick(carried, occupied, false) && occupied.empty());
+  assert(!bundleHandleSlotClick(carried, occupied, false));
+  assert(bundleHandleSlotClick(carried, occupied, true) && occupied.count == 2);
+  assert(!bundleHandleSlotClick(occupied, carried, true));
+  assert(bundleHandleSlotClick(occupied, carried, false) && occupied.empty());
+  assert(bundleHandleSlotClick(occupied, carried, true) && occupied.count == 2);
+}
+
 void testDamageLimitsAndPresence() {
   constexpr int maxDamage = std::numeric_limits<int>::max();
   ItemComponentData data;
@@ -953,6 +1090,9 @@ int main() {
   testItemUseOnAndInAir();
   testItemBehavioursDispatchTable();
   testItemStackPointerAndAirNormalization();
+  testEffectiveMiningTool();
+  testEffectiveMeleeWear();
+  testBundleExactWeightsAndClicks();
   testDamageLimitsAndPresence();
   testNestedItemTemplates();
   testRichNamesAndFilterableBooks();

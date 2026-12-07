@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <limits>
 #include <utility>
 
 namespace tuff {
@@ -79,7 +80,7 @@ ItemUseResult spyglassUse(World &world, const Item &, ItemStack &stack,
                   1.0f, 1.0f);
   world.gameEvent(GameEventId::ItemInteractStart, pos,
                   GameEventContext::of(params.player));
-  return {InteractionOutcome::Consume, {}, {}};
+  return {InteractionOutcome::Consume, {}, {}, kSpyglassUseDurationTicks};
 }
 
 ItemUseResult spyglassReleaseUsing(World &world, const Item &, ItemStack &,
@@ -117,31 +118,56 @@ const GoatHornDef *findGoatHornDef(std::string_view instrumentId) {
 
 ItemUseResult goatHornUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
-  if (params.player &&
-      params.player->cooldowns.isOnCooldown("minecraft:goat_horn")) {
+  if (itemIsComponentRemoved(stack, "minecraft:instrument"))
     return {InteractionOutcome::Fail, {}, {}};
+
+  std::string_view id = "minecraft:ponder_goat_horn";
+  GoatHornDef inlineDef{};
+  const GoatHornDef *def = nullptr;
+  if (stack.components) {
+    if (stack.components->instrumentId)
+      id = *stack.components->instrumentId;
+    if (const auto it = stack.components->extraComponents.find("minecraft:instrument");
+        it != stack.components->extraComponents.end()) {
+      if (it->second.isString()) {
+        id = it->second.asStringView();
+      } else {
+        const auto *sound = it->second.get("sound_event");
+        const auto seconds = nbt_util::getReal(it->second, "use_duration");
+        const auto range = nbt_util::getReal(it->second, "range");
+        if (!sound || !seconds || !range || !std::isfinite(*seconds) ||
+            !std::isfinite(*range) || *seconds <= 0 || *range <= 0)
+          return {InteractionOutcome::Fail, {}, {}};
+        const auto soundId = sound->isString()
+                                 ? sound->asStringView()
+                                 : nbt_util::getString(*sound, "sound_id").value_or("");
+        if (soundId.empty())
+          return {InteractionOutcome::Fail, {}, {}};
+        const auto ticks = static_cast<int>(std::min(
+            static_cast<double>(static_cast<float>(*seconds) * 20.0f),
+            static_cast<double>(std::numeric_limits<int>::max())));
+        inlineDef = {id, soundId, ticks, static_cast<float>(*range)};
+        def = &inlineDef;
+      }
+    }
   }
-  const std::string_view instrumentId =
-      (stack.components && stack.components->instrumentId &&
-       !stack.components->instrumentId->empty())
-          ? std::string_view(*stack.components->instrumentId)
-          : std::string_view("minecraft:ponder_goat_horn");
-  const GoatHornDef *def = findGoatHornDef(instrumentId);
+  if (!def)
+    def = findGoatHornDef(id);
   if (!def)
     return {InteractionOutcome::Fail, {}, {}};
 
   const Vec3 pos = params.player ? params.player->position : params.eyePos;
-  const float volume = def->range / 16.0f;
-  world.playSound(def->soundEvent, SoundSource::Records, pos, volume, 1.0f);
+  if (params.player) {
+    params.player->startUsingItem(
+        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand,
+        stack, def->useDurationTicks);
+    if (def->useDurationTicks > 0)
+      params.player->cooldowns.addCooldown(stack, def->useDurationTicks);
+  }
+  world.playSound(def->soundEvent, SoundSource::Records, pos, def->range / 16.0f, 1.0f);
   world.gameEvent(GameEventId::InstrumentPlay, pos,
                   GameEventContext::of(params.player));
-  if (params.player) {
-    params.player->cooldowns.addCooldown("minecraft:goat_horn",
-                                         def->useDurationTicks);
-    params.player->startUsingItem(inferUsedHand(*params.player, stack), stack,
-                                  def->useDurationTicks);
-  }
-  return {InteractionOutcome::Consume, {}, {}};
+  return {InteractionOutcome::Consume, {}, {}, def->useDurationTicks};
 }
 
 // ---------------------------------------------------------------------------
@@ -150,48 +176,53 @@ ItemUseResult goatHornUse(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult brushUseOn(World &, const Item &, ItemStack &stack,
                          const ItemUseOnParams &params) {
-  if (params.player) {
+  if (params.player && !params.callerTicksUse) {
     const EquipmentSlot hand =
         params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
     params.player->startUsingItem(hand, stack, kBrushUseDurationTicks);
   }
-  return {InteractionOutcome::Consume, {}, {}};
+  return {InteractionOutcome::Consume, {}, {}, kBrushUseDurationTicks};
 }
 
 void brushOnUseTick(World &world, const Item &, ItemStack &stack,
                     const ItemUseParams &params, int remainingUseTicks) {
-  if (remainingUseTicks < 0 || remainingUseTicks > kBrushUseDurationTicks) {
-    if (params.player)
+  const auto stop = [&]() {
+    if (params.stopUsing)
+      params.stopUsing();
+    else if (params.player)
       params.player->stopUsingItem();
+  };
+  if (remainingUseTicks <= 0 || remainingUseTicks > kBrushUseDurationTicks) {
+    stop();
     return;
   }
 
-  Pos targetPos{};
-  Direction targetFace = Direction::Up;
-  bool hasHit = false;
-  if (params.hasTargetBlock) {
-    targetPos = params.targetBlockPos;
-    targetFace = params.targetBlockFace;
-    hasHit = true;
-  } else {
-    const Vec3 from = params.eyePos;
-    const Vec3 to =
-        from + viewVectorFromAngles(params.yaw, params.pitch) * params.reach;
-    const BlockHitResult hit = world.clipBlock(from, to, false);
-    if (hit.hit && (!params.canVisitBlock || params.canVisitBlock(hit.pos))) {
-      targetPos = hit.pos;
-      targetFace = hit.direction;
-      hasHit = true;
-    }
+  const Vec3 from = params.eyePos;
+  const double reach = params.player ? params.player->blockInteractionRange()
+                                     : params.reach;
+  const Vec3 view = viewVectorFromAngles(params.yaw, params.pitch) * reach;
+  const BlockHitResult hit = world.clipBlock(from, from + view, false);
+  if (!hit.hit || (params.canVisitBlock && !params.canVisitBlock(hit.pos)) ||
+      (params.canInteract && !params.canInteract(hit.pos))) {
+    stop();
+    return;
   }
-
-  if (!hasHit) {
-    if (params.player)
-      params.player->stopUsingItem();
+  if (params.player &&
+      world.clipEntity(params.player, from, hit.location,
+                       params.player->boundingBox().expandTowards(view).inflate(1.0),
+                       [](const Entity &entity) { return entity.isPickable(); })) {
+    stop();
+    return;
+  }
+  const Pos targetPos = hit.pos;
+  const Direction targetFace = hit.direction;
+  const auto brushable = brushableEntityAt(world, targetPos);
+  if (!brushable) {
+    stop();
     return;
   }
 
-  const int elapsed = kBrushUseDurationTicks - remainingUseTicks;
+  const int elapsed = kBrushUseDurationTicks - remainingUseTicks + 1;
   if (elapsed % 10 != 5)
     return;
 
@@ -203,19 +234,21 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
     brushSound = "minecraft:item.brush.brushing.gravel";
   world.playSound(brushSound, SoundSource::Blocks, targetPos, 1.0f, 1.0f);
 
-  if (auto brushable = brushableEntityAt(world, targetPos)) {
-    const bool completed =
-        params.player
-            ? brushable->brush(world, targetPos, *params.player, targetFace,
-                               stack)
-            : brushable->brush(world, targetPos, nullptr, targetFace, stack);
-    if (completed) {
-      if (stack.hurtAndBreak(1, params.creative, &world.random) && params.player) {
-        params.player->broadcastBreakEvent(
-            world,
-            params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand);
-      }
-    }
+  const bool completed =
+      params.player
+          ? brushable->brush(world, targetPos, *params.player, targetFace, stack)
+          : brushable->brush(world, targetPos, nullptr, targetFace, stack);
+  if (completed) {
+    const bool livingTick = params.player && &stack == &params.player->useItem();
+    const EquipmentSlot hand = (livingTick ? params.player->isUsingOffHand()
+                                           : !params.mainHand)
+                                   ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
+    const bool broken = stack.hurtAndBreak(1, params.creative, &world.random);
+    if (params.player && broken)
+      params.player->broadcastBreakEvent(world, hand);
+    if (livingTick)
+      params.player->setItemSlot(hand, stack);
+    stop();
   }
 }
 
@@ -223,24 +256,35 @@ void brushOnUseTick(World &world, const Item &, ItemStack &stack,
 // 收纳袋（BundleItem）
 // ---------------------------------------------------------------------------
 
-ItemUseResult bundleUse(World &world, const Item &, ItemStack &stack,
+ItemUseResult bundleUse(World &, const Item &, ItemStack &stack,
                         const ItemUseParams &params) {
-  std::vector<ItemStack> dropped = bundleDropAll(stack);
-  if (dropped.empty())
-    return {InteractionOutcome::Fail, {}, {}};
-
-  const Vec3 dropPos = params.player ? params.player->position : params.eyePos;
-  for (const ItemStack &entry : dropped)
-    world.spawnItemAt(dropPos, entry);
-
-  const float pitch = 0.8f + world.random.nextFloat() * 0.4f;
-  world.playSound("minecraft:item.bundle.drop_contents", SoundSource::Players,
-                  dropPos, 0.8f, pitch);
-  if (params.player) {
-    world.gameEvent(GameEventId::ItemInteractFinish, dropPos,
-                    GameEventContext::of(params.player));
+  if (params.player && !params.callerTicksUse) {
+    params.player->startUsingItem(
+        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand,
+        stack, kBundleUseTicks);
   }
-  return {InteractionOutcome::Success, {}, {}};
+  return {InteractionOutcome::Success, {}, {}, kBundleUseTicks};
+}
+
+void bundleOnUseTick(World &world, const Item &, ItemStack &stack,
+                     const ItemUseParams &params, int remainingUseTicks) {
+  if (!params.player || remainingUseTicks <= 0 ||
+      (remainingUseTicks != kBundleUseTicks &&
+       (remainingUseTicks >= kBundleUseTicks - 10 || remainingUseTicks % 2 != 0)) ||
+      !itemHasComponent(stack, "minecraft:bundle_contents"))
+    return;
+
+  ItemStack dropped = bundleRemoveOne(stack, params.bundleSelectedIndex);
+  if (dropped.empty())
+    return;
+  if (&stack == &params.player->useItem()) {
+    const auto hand = params.player->isUsingOffHand() ? EquipmentSlot::OffHand
+                                                     : EquipmentSlot::MainHand;
+    params.player->setItemSlot(hand, stack);
+  }
+  world.spawnItemAt(params.player->eyePosition() - Vec3{0.0, 0.3, 0.0}, dropped);
+  world.playSound("minecraft:item.bundle.drop_contents", SoundSource::Players,
+                  params.player->position, 0.8f, 0.8f + world.random.nextFloat() * 0.4f);
 }
 
 // ---------------------------------------------------------------------------

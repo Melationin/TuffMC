@@ -3745,7 +3745,7 @@ void crafterTick(World &world, Pos pos, const BlockState &state, Random &) {
   auto crafter = crafterEntityAt(world, pos);
   if (!crafter)
     return;
-  auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items);
+  auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items, &world);
   if (!match || match->result.empty()) {
     world.levelEvent(LevelEvents::SOUND_CRAFTER_FAIL, pos, 0);
     return;

@@ -565,15 +565,15 @@ void AbstractArrow::onHitBlock(World &world, const BlockHitResult &hit) {
 }
 
 void AbstractArrow::doKnockback(World &, LivingEntity &mob,
-                                const DamageSource &) {
+                                const DamageSource &source) {
   // Matches AbstractArrow.doKnockback (AbstractArrow.java:514-525):
   // gate the entire mob.push(x, 0.1, z) call on resistance-adjusted horizontal
   // movement having lengthSqr() > 0.0 so knockback-immune targets get no lift.
-  int knockback = 0;
-  if (const ItemStack *weapon = weaponItem()) {
-    knockback += weapon->enchantmentLevel("minecraft:punch");
-  }
-  if (knockback <= 0)
+  const ItemStack *weapon = EnchantmentHelper::damageSourceWeapon(source);
+  const float knockback = weapon
+                              ? EnchantmentHelper::modifyKnockback(*weapon, 0.0f, source)
+                              : 0.0f;
+  if (knockback <= 0.0f)
     return;
   const double resistance = std::max(
       0.0, 1.0 - mob.attributeValue(AttributeId::KnockbackResistance));

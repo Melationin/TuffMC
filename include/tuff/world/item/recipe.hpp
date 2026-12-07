@@ -10,6 +10,7 @@
 /// FireworkStarRecipe,FireworkStarFadeRecipe,MapExtendingRecipe,
 /// ShieldDecorationRecipe}`。
 
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/entity/entity_data.hpp"
 
 #include <cstddef>
@@ -22,6 +23,8 @@
 #include <vector>
 
 namespace tuff {
+
+class World;
 
 enum class RecipeKind : std::uint8_t {
   CraftingShaped = 0,
@@ -92,6 +95,8 @@ struct CraftingRecipe {
   RecipeIngredient twinkleIngredient;
   std::map<std::string, RecipeIngredient> fireworkShapes;
   ItemStack result;
+  // Keep explicit empty values and removals for templates applied to a source.
+  nbt::Tag resultPatch;
 };
 
 struct CookingRecipe {
@@ -117,6 +122,7 @@ struct SmithingRecipe {
   std::optional<RecipeIngredient> additionIngredient;
   ItemStack result;
   std::string pattern; // Used by SmithingTrim
+  nbt::Tag resultPatch;
 };
 
 struct CraftingRecipeMatch {
@@ -151,7 +157,8 @@ public:
 
   std::optional<CraftingRecipeMatch>
   matchCrafting(int gridWidth, int gridHeight,
-                std::span<const ItemStack> slots) const;
+                std::span<const ItemStack> slots,
+                const World *world = nullptr) const;
 
   const CookingRecipe *matchCooking(RecipeKind kind,
                                     const ItemStack &input) const;

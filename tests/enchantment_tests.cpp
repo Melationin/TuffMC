@@ -14,6 +14,7 @@
 #include "tuff/world/loot/loot_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -169,6 +170,108 @@ void testLootEnchantItemAtMaximumLevel() {
   assert(enchanted.is(Items::ENCHANTED_BOOK) && enchanted.components);
   const auto &enchantments = enchanted.components->storedEnchantments;
   assert(enchantments.size() == 1 && enchantments.at("minecraft:sharpness") == 1);
+}
+
+void testEffectiveEnchantingComponents() {
+  using namespace EnchantmentHelper;
+  const auto sword = itemStack(Items::DIAMOND_SWORD);
+  Random random(12345);
+  LootRng lootRandom(&random);
+  const auto sharpness = [](const EnchantmentSpec &spec) {
+    return spec.id == "minecraft:sharpness";
+  };
+  const int cost = std::numeric_limits<int>::max();
+
+  assert(isEnchantable(sword) && canStoreEnchantments(sword));
+  const auto noEnchantable = withRemovedItemComponent(sword, "enchantable");
+  assert(!isEnchantable(noEnchantable));
+  assert(getEnchantmentCost(random, 2, 15, noEnchantable) == 0);
+  assert(selectEnchantment(lootRandom, noEnchantable, cost, sharpness).empty());
+
+  const auto noEnchantments = withRemovedItemComponent(sword, "enchantments");
+  assert(!isEnchantable(noEnchantments) && !canStoreEnchantments(noEnchantments));
+  assert(getEnchantmentCost(random, 2, 15, noEnchantments) > 0);
+  assert(enchantItem(lootRandom, noEnchantments, cost, sharpness) == noEnchantments);
+  assert(!canStoreEnchantments(
+      withRemovedItemComponent(itemStack(Items::ENCHANTED_BOOK), "stored_enchantments")));
+
+  ItemComponentData custom;
+  auto enchantable = nbt_util::compoundTag();
+  enchantable.put("value", nbt_util::int32Tag(cost));
+  custom.extraComponents["minecraft:enchantable"] = std::move(enchantable);
+  const auto stick = withItemComponents(itemStack(Items::STICK), custom);
+  assert(isEnchantable(stick) && getEnchantmentCost(random, 2, 15, stick) > 0);
+  const auto book = itemStack(Items::BOOK);
+  const auto customBook = withItemComponents(book, std::move(custom));
+  random.setSeed(12345);
+  assert(!selectEnchantment(lootRandom, book, 1, sharpness).empty());
+  random.setSeed(12345);
+  assert(selectEnchantment(lootRandom, customBook, 1, sharpness).empty());
+
+  const auto sharpV = withItemEnchantment(sword, "sharpness", 5);
+  assert(enchantItem(lootRandom, sharpV, cost, sharpness) == sharpV);
+}
+
+void testOrderedCandidatesAndFreshBook() {
+  using namespace EnchantmentHelper;
+  const auto book = withItemCustomName(itemStack(Items::BOOK, 12), "Ordinary");
+  const auto *sharpness = findEnchantmentSpec("sharpness");
+  const auto *protection = findEnchantmentSpec("protection");
+  assert(sharpness && protection && sharpness->weight == protection->weight);
+  const int cost = std::numeric_limits<int>::max();
+  std::array candidates{sharpness, protection};
+  Random random(12345);
+  LootRng lootRandom(&random);
+  const auto first = selectEnchantment(lootRandom, book, cost, candidates);
+  std::ranges::reverse(candidates);
+  random.setSeed(12345);
+  const auto reversed = selectEnchantment(lootRandom, book, cost, candidates);
+  assert(!first.empty() && !reversed.empty() &&
+         first.front().spec != reversed.front().spec);
+
+  const auto result = enchantItem(lootRandom, book, cost,
+                                  std::span<const EnchantmentSpec *const>(&sharpness, 1));
+  assert(result.is(Items::ENCHANTED_BOOK) && result.count == 1 &&
+         !itemHasComponent(result, "custom_name"));
+  assert(result.components->storedEnchantments.at("minecraft:sharpness") == 1);
+  const auto empty = enchantItem(lootRandom, book, cost,
+                                 std::span<const EnchantmentSpec *const>{});
+  assert(empty.is(Items::ENCHANTED_BOOK) && empty.count == 1 &&
+         !hasAnyEnchantments(empty));
+  assert(hasAnyEnchantments(enchantItem(lootRandom, book, cost, {})));
+}
+
+void testDefensiveSlotGroupsAndProjectileBreach() {
+  World world;
+  Pig victim;
+  const auto protection = withItemEnchantment(itemStack(Items::SADDLE), "protection", 4);
+  for (const auto slot : {EquipmentSlot::MainHand, EquipmentSlot::Body,
+                          EquipmentSlot::Saddle}) {
+    victim.setItemSlot(slot, protection);
+  }
+  const auto generic = DamageSource::fromKind(DamageKind::Generic);
+  assert(EnchantmentHelper::getDamageProtection(victim, generic) == 4.0f);
+  victim.setItemSlot(EquipmentSlot::Body, {});
+  assert(EnchantmentHelper::getDamageProtection(victim, generic) == 0.0f);
+  assert(EnchantmentHelper::getEnchantmentLevel(victim, "protection") == 0);
+
+  Zombie attacker("minecraft:zombie");
+  const auto thorns = withItemEnchantment(itemStack(Items::IRON_SWORD), "thorns", 7);
+  victim.setItemSlot(EquipmentSlot::OffHand, thorns);
+  const auto melee = DamageSource::fromKind(DamageKind::MobAttack, &attacker);
+  const float health = attacker.health();
+  EnchantmentHelper::doPostAttackEffects(world, victim, melee);
+  assert(attacker.health() < health);
+  assert(victim.getItemBySlot(EquipmentSlot::OffHand).damageValue() == 2);
+  victim.setItemSlot(EquipmentSlot::OffHand, {});
+
+  Arrow arrow;
+  arrow.setFiredFromWeapon(withItemEnchantment(itemStack(Items::BOW), "breach", 2));
+  const auto hit = DamageSource::fromKind(DamageKind::Projectile, &attacker, &arrow);
+  victim.attributes().setBaseValue(AttributeId::Armor, 10.0);
+  const float before = victim.health();
+  assert(victim.hurtServer(world, hit, 5.0f));
+  assert(std::abs(victim.health() - (before - 5.0f)) < 1e-4f);
 }
 
 void testProtectionBurningBlastAndFalling() {
@@ -452,6 +555,7 @@ void testBowCrossbowTridentEnchantments() {
             withItemEnchantment(itemStack("minecraft:bow"), "minecraft:power", 5),
             "minecraft:flame", 1),
         "minecraft:punch", 2);
+    bow = withItemEnchantment(std::move(bow), "minecraft:knockback", 2);
     const auto bowRes = releaseUsingItem(world, bow, params, 20);
     assert(bowRes.outcome == InteractionOutcome::Success);
     assert(!world.entities.empty());
@@ -469,7 +573,7 @@ void testBowCrossbowTridentEnchantments() {
     firedArrow->setDeltaMovement(0.0, 0.0, 1.0);
     world.addEntity(pig);
     firedArrow->tick(world);
-    assert(pig->health() < 45.0f && pig->deltaMovement.z > 0.5);
+    assert(pig->health() < 45.0f && pig->deltaMovement.z > 2.0);
   }
 
   // Crossbow: Quick Charge III (10 ticks), Multishot (3 arrows), Piercing II (pierceLevel == 2).
@@ -487,8 +591,11 @@ void testBowCrossbowTridentEnchantments() {
         ++consumeCalls;
       return itemStack("minecraft:arrow", 1);
     };
+    onUseTickItem(world, xbow, xParams, 72000 - 9);
     assert(releaseUsingItem(world, xbow, xParams, 9).outcome ==
            InteractionOutcome::Pass);
+    assert(consumeCalls == 0);
+    onUseTickItem(world, xbow, xParams, 72000 - 10);
     assert(releaseUsingItem(world, xbow, xParams, 10).outcome ==
            InteractionOutcome::Success);
     assert(consumeCalls == 1);
@@ -534,6 +641,9 @@ int main() {
   testRegistryAndCompatibility();
   testBookshelfCountingAndEnchantItem();
   testLootEnchantItemAtMaximumLevel();
+  testEffectiveEnchantingComponents();
+  testOrderedCandidatesAndFreshBook();
+  testDefensiveSlotGroupsAndProjectileBreach();
   testProtectionBurningBlastAndFalling();
   testOffensiveAndThornsAndUnbreaking();
   testMendingRespirationFrostSoulSneakAndVanishing();

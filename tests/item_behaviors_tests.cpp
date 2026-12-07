@@ -1,6 +1,10 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -430,8 +434,11 @@ void testBowCrossbowTridentAndArmorSwap() {
   // CrossbowItem: <25t does not charge; 25t charges; use fires 3.15 speed
   ItemStack crossbow = itemStack(Items::CROSSBOW, 1);
   CHECK(useItemInAir(world, crossbow, up).outcome == InteractionOutcome::Consume);
-  CHECK(releaseUsingItem(world, crossbow, up, 24).outcome ==
+  onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 24);
+  CHECK(releaseUsingItem(world, crossbow, up, 25).outcome ==
         InteractionOutcome::Pass);
+  CHECK(arrows.count == 3);
+  onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 25);
   CHECK(releaseUsingItem(world, crossbow, up, 25).outcome ==
         InteractionOutcome::Success);
   CHECK(arrows.count == 2);
@@ -443,6 +450,14 @@ void testBowCrossbowTridentAndArmorSwap() {
   auto *cbArrow = dynamic_cast<Arrow *>(world.entities.back().get());
   CHECK(cbArrow != nullptr && cbArrow->isCritArrow());
   CHECK(std::abs(cbArrow->deltaMovement.length() - 3.15) < 0.15);
+
+  player->setItemSlot(EquipmentSlot::OffHand, itemStack(Items::FIREWORK_ROCKET, 2));
+  CHECK(useItemInAir(world, crossbow, up).useDurationTicks == kCrossbowUseTicks);
+  onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 25);
+  onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 26);
+  CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
+  CHECK(crossbow.components->chargedProjectiles.front().is(Items::FIREWORK_ROCKET));
+  CHECK(player->getItemBySlot(EquipmentSlot::OffHand).count == 1 && arrows.count == 2);
 
   // TridentItem: <10t pass, >=10t throw ThrownTrident
   ItemStack trident = itemStack(Items::TRIDENT, 1);
@@ -485,6 +500,7 @@ void testItemUseArithmeticBounds() {
   ItemStack crossbow = withItemEnchantment(
       itemStack(Items::CROSSBOW, 1), "minecraft:quick_charge",
       std::numeric_limits<int>::max());
+  onUseTickItem(world, crossbow, params, kCrossbowUseTicks);
   CHECK(releaseUsingItem(world, crossbow, params, 0).outcome ==
         InteractionOutcome::Success);
   CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
@@ -1161,7 +1177,13 @@ void testElytraGlidingAndFireworks() {
   up.player = player.get();
   up.creative = false;
 
+  auto leashed = createMob(world, "minecraft:cow");
+  CHECK(leashed != nullptr);
+  leashed->setPos({5.5, 110.0, 4.5});
+  world.addEntity(leashed);
+  leashed->setLeashedTo(*player);
   CHECK(useItemInAir(world, rocket, up).outcome == InteractionOutcome::Success);
+  CHECK(!leashed->isLeashed());
   CHECK(rocket.count == 1);
   CHECK(cap.findSound("minecraft:entity.firework_rocket.launch") != nullptr);
   auto *attachedRocket =
@@ -1318,9 +1340,7 @@ void testBrushArchaeologyAndReset() {
   tickParams.eyePos = player->eyePosition();
   tickParams.player = player.get();
   tickParams.creative = false;
-  tickParams.hasTargetBlock = true;
-  tickParams.targetBlockPos = sandPos;
-  tickParams.targetBlockFace = Direction::Up;
+  tickParams.pitch = 27.0f;
 
   bool sawDusted0 = world.getBlock(sandPos).getView("dusted") == "0";
   bool sawDusted1 = false;
@@ -1366,7 +1386,7 @@ void testBrushArchaeologyAndReset() {
       std::make_shared<BrushableBlockEntity>(resetPos, world.getBlock(resetPos));
   be2->item = itemStack(Items::EMERALD, 1);
   world.setBlockEntity(be2);
-  tickParams.targetBlockPos = resetPos;
+  tickParams.eyePos.x = resetPos.x + 0.5;
   for (int t = 0; t < 30; ++t) {
     onUseTickItem(world, brush, tickParams, 200 - t);
     world.tick();
@@ -1374,6 +1394,13 @@ void testBrushArchaeologyAndReset() {
   CHECK(world.getBlock(resetPos).is(Blocks::SUSPICIOUS_SAND));
   CHECK(be2->brushCount == 3);
   CHECK(world.getBlock(resetPos).getView("dusted") == "2");
+
+  bool stopped = false;
+  tickParams.stopUsing = [&] { stopped = true; };
+  tickParams.yaw = 180.0f;
+  onUseTickItem(world, brush, tickParams, 170);
+  CHECK(stopped);
+  CHECK(be2->brushCount == 3);
 
   for (int t = 0; t < 60; ++t)
     world.tick();
@@ -1484,6 +1511,19 @@ void testBundleMechanics() {
   const std::size_t beforeDrop = world.entities.size();
   CHECK(useItemInAir(world, dropBundle, up).outcome ==
         InteractionOutcome::Success);
+  CHECK(bundleOccupancy(dropBundle) == 6);
+  CHECK(player->isUsingItem());
+  CHECK(world.entities.size() == beforeDrop);
+  up.bundleSelectedIndex = 1;
+  onUseTickItem(world, dropBundle, up, kBundleUseTicks);
+  CHECK(bundleOccupancy(dropBundle) == 2);
+  const auto *firstDrop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
+  CHECK(firstDrop && firstDrop->item.is(Items::GOLD_INGOT));
+  up.bundleSelectedIndex = -1;
+  for (int ticks = 199; ticks >= 189; --ticks)
+    onUseTickItem(world, dropBundle, up, ticks);
+  CHECK(bundleOccupancy(dropBundle) == 2);
+  onUseTickItem(world, dropBundle, up, 188);
   CHECK(bundleOccupancy(dropBundle) == 0);
   CHECK(cap.findSound("minecraft:item.bundle.drop_contents") != nullptr);
   int droppedStacks = 0;
@@ -1492,6 +1532,197 @@ void testBundleMechanics() {
       ++droppedStacks;
   }
   CHECK(droppedStacks == 2);
+  player->stopUsingItem();
+  CHECK(useItemInAir(world, dropBundle, up).useDurationTicks == kBundleUseTicks);
+  CHECK(player->isUsingItem());
+}
+
+ItemStack patchComponent(ItemStack stack, std::string id, nbt::Tag value) {
+  ItemComponentData components = stack.components ? *stack.components : ItemComponentData{};
+  components.extraComponents.insert_or_assign(std::move(id), std::move(value));
+  return withItemComponents(std::move(stack), std::move(components));
+}
+
+void testEffectiveItemUseComponents() {
+  World world;
+  loadFloor(world, 0, 0, 0, 0);
+  WorldEventCapture capture;
+  capture.attach(world);
+  auto player = makePlayer(world, {4.5, 64, 4.5});
+  ItemUseParams air;
+  air.player = player.get();
+  air.eyePos = player->eyePosition();
+  air.callerTicksUse = true;
+
+  const ItemStack sword = itemStack(Items::IRON_SWORD);
+  CHECK(!itemToolUse(sword).canDestroyInCreative && itemToolUse(sword).damagePerBlock == 2);
+  const auto noTool = itemToolUse(withRemovedItemComponent(sword, "minecraft:tool"));
+  CHECK(noTool.canDestroyInCreative && noTool.damagePerBlock == 0);
+  nbt::Tag tool = nbt::Tag::makeCompound();
+  tool.put("damage_per_block", nbt::Tag::makeInt(5));
+  ItemStack customTool = patchComponent(sword, "minecraft:tool", std::move(tool));
+  CHECK(itemToolUse(customTool).canDestroyInCreative && itemToolUse(customTool).damagePerBlock == 5);
+
+  air.mainHand = false;
+  ItemStack shield = withRemovedItemComponent(itemStack(Items::SHIELD), "minecraft:blocks_attacks");
+  CHECK(useItemInAir(world, shield, air).outcome == InteractionOutcome::Pass);
+  ItemStack blocker = patchComponent(itemStack(Items::STICK), "minecraft:blocks_attacks",
+                                    nbt::Tag::makeCompound());
+  CHECK(useItemInAir(world, blocker, air).useDurationTicks == 72000);
+  CHECK(player->isUsingOffHand());
+  player->stopUsingItem();
+  air.mainHand = true;
+
+  nbt::Tag equippable = nbt::Tag::makeCompound();
+  equippable.put("slot", nbt::Tag::makeString("head"));
+  const ItemStack hat = patchComponent(itemStack(Items::STICK), "minecraft:equippable", equippable);
+  ItemStack held = hat;
+  player->setItemSlot(EquipmentSlot::Head, hat);
+  CHECK(useItemInAir(world, held, air).outcome == InteractionOutcome::Fail);
+  player->setItemSlot(EquipmentSlot::Head,
+      withItemEnchantment(itemStack(Items::IRON_HELMET), "minecraft:binding_curse", 1));
+  CHECK(useItemInAir(world, held, air).outcome == InteractionOutcome::Fail);
+  player->setItemSlot(EquipmentSlot::Head, {});
+  CHECK(useItemInAir(world, held, air).consumesAction());
+  CHECK(held.empty() && player->getItemBySlot(EquipmentSlot::Head) == hat);
+
+  nbt::Tag consumable = nbt::Tag::makeCompound();
+  consumable.put("animation", nbt::Tag::makeString("drink"));
+  nbt::Tag effect = nbt::Tag::makeCompound();
+  effect.put("type", nbt::Tag::makeString("minecraft:apply_effects"));
+  effect.put("effects", nbt::Tag::makeList(
+      10, {codec::NbtCodec<MobEffectInstance>::encode(
+               MobEffectInstance{MobEffectId::Speed, 60, 0})}));
+  consumable.put("on_consume_effects", nbt::Tag::makeList(10, {std::move(effect)}));
+  for (const auto &[seconds, ticks] : {std::pair{0.0f, 0}, std::pair{0.129f, 2}}) {
+    consumable.put("consume_seconds", nbt::Tag::makeFloat(seconds));
+    held = patchComponent(itemStack(Items::GOLDEN_APPLE), "minecraft:consumable", consumable);
+    held = patchComponent(std::move(held), "minecraft:use_remainder",
+                          encodeItemStackNbt(withItemCustomName(itemStack(Items::BOWL, 2), "Cup")));
+    held = withItemUseCooldown(std::move(held), 1.25f, "minecraft:test_drink");
+    const auto result = useItemInAir(world, held, air);
+    CHECK(result.consumesAction() && result.useDurationTicks == ticks);
+    if (ticks > 0) {
+      CHECK(held.is(Items::GOLDEN_APPLE));
+      CHECK(!player->cooldowns.isOnCooldown("minecraft:test_drink"));
+      CHECK(finishUsingItem(world, held, air).consumesAction());
+    }
+    CHECK(held.is(Items::BOWL) && held.count == 2 && held.components->customName == "Cup");
+    CHECK(!player->hasEffect(MobEffectId::Absorption));
+    CHECK(player->hasEffect(MobEffectId::Speed));
+    CHECK(player->cooldowns.remainingTicks("minecraft:test_drink") == 25);
+    for (int i = 0; i < 25; ++i)
+      player->cooldowns.tick();
+  }
+  CHECK(capture.countGameEvents(GameEventId::Drink) == 2);
+
+  held = withRemovedItemComponent(itemStack(Items::OMINOUS_BOTTLE),
+                                 "minecraft:ominous_bottle_amplifier");
+  CHECK(finishUsingItem(world, held, air).consumesAction());
+  CHECK(!player->hasEffect(MobEffectId::BadOmen));
+
+  ItemStack pearl = withRemovedItemComponent(itemStack(Items::ENDER_PEARL),
+                                            "minecraft:use_cooldown");
+  CHECK(useItemInAir(world, pearl, air).consumesAction());
+  CHECK(!player->cooldowns.isOnCooldown("minecraft:ender_pearl"));
+
+  nbt::Tag instrument = nbt::Tag::makeCompound();
+  instrument.put("sound_event", nbt::Tag::makeString("minecraft:item.goat_horn.sound.1"));
+  instrument.put("use_duration", nbt::Tag::makeFloat(0.64f));
+  instrument.put("range", nbt::Tag::makeFloat(32.0f));
+  ItemStack horn = patchComponent(itemStack(Items::GOAT_HORN), "minecraft:instrument",
+                                  std::move(instrument));
+  ItemStack silentHorn = withRemovedItemComponent(horn, "minecraft:instrument");
+  CHECK(useItemInAir(world, silentHorn, air).outcome == InteractionOutcome::Fail);
+  CHECK(useItemInAir(world, horn, air).useDurationTicks == 12);
+  CHECK(player->cooldowns.remainingTicks("minecraft:goat_horn") == 12);
+  const auto *sound = capture.findSound("minecraft:item.goat_horn.sound.1");
+  CHECK(sound && sound->volume == 2.0f);
+}
+
+void testWaterBucketsAndEntityPlacement() {
+  World world(netherDimensionType());
+  loadFloor(world, 0, 0, 0, 0);
+  auto player = makePlayer(world, {4.5, 64, 4.5});
+  ItemUseParams air;
+  air.player = player.get();
+  air.eyePos = player->eyePosition();
+  air.pitch = 90.0f;
+  const Pos aboveFloor{4, 64, 4};
+  for (const auto *item : {&Items::WATER_BUCKET, &Items::COD_BUCKET}) {
+    ItemStack bucket = itemStack(*item);
+    CHECK(useItemInAir(world, bucket, air).consumesAction());
+    CHECK(bucket.is(Items::BUCKET));
+    CHECK(world.getBlock(aboveFloor).isAir());
+  }
+  CHECK(world.entities.back()->typeName() == "minecraft:cod");
+
+  ItemUseOnParams on;
+  on.clickedPos = {6, 64, 6};
+  on.player = player.get();
+  world.setBlock(on.clickedPos, Blocks::DIRT.defaultState(), 3);
+  ItemStack water = withItemUseCooldown(makePotionStack("minecraft:potion", "water"), 2.0f);
+  on.clickedFace = Direction::Down;
+  CHECK(useItemOnBlock(world, water, on).outcome == InteractionOutcome::Pass);
+  on.clickedFace = Direction::Up;
+  CHECK(useItemOnBlock(world, water, on).consumesAction());
+  CHECK(water.is(Items::GLASS_BOTTLE) && world.getBlock(on.clickedPos).is(Blocks::MUD));
+  CHECK(!player->cooldowns.isOnCooldown("minecraft:potion"));
+
+  ItemStack painting = patchComponent(itemStack(Items::PAINTING), "minecraft:painting/variant",
+                                      nbt::Tag::makeString("minecraft:aztec"));
+  CHECK(useItemOnBlock(world, painting, on).outcome == InteractionOutcome::Fail);
+  on.clickedFace = Direction::North;
+  CHECK(useItemOnBlock(world, painting, on).consumesAction());
+  const auto *placed = dynamic_cast<const PaintingEntity *>(world.entities.back().get());
+  CHECK(painting.empty() && placed && placed->variant() == "minecraft:aztec");
+
+  nbt::Tag entityData = nbt::Tag::makeCompound();
+  entityData.put("id", nbt::Tag::makeString("minecraft:armor_stand"));
+  entityData.put("ShowArms", nbt::Tag::makeByte(1));
+  ItemStack stand = patchComponent(withItemCustomName(itemStack(Items::ARMOR_STAND), "Stand"),
+                                   "minecraft:entity_data", std::move(entityData));
+  on.clickedPos = {9, 63, 9};
+  on.clickedFace = Direction::Up;
+  CHECK(useItemOnBlock(world, stand, on).consumesAction());
+  const auto *placedStand = dynamic_cast<const ArmorStand *>(world.entities.back().get());
+  CHECK(placedStand && placedStand->customName() == "Stand" && placedStand->showArms());
+
+  entityData = nbt::Tag::makeCompound();
+  entityData.put("id", nbt::Tag::makeString("minecraft:pig"));
+  ItemStack egg = patchComponent(itemStack(Items::COW_SPAWN_EGG), "minecraft:entity_data", entityData);
+  ItemStack removed = egg;
+  auto removedData = std::make_shared<ItemComponentData>(*egg.components);
+  removedData->markComponentRemoved("minecraft:entity_data");
+  removed.components = std::move(removedData);
+  on.clickedPos = {10, 63, 9};
+  CHECK(useItemOnBlock(world, removed, on).outcome == InteractionOutcome::Fail);
+  CHECK(useItemOnBlock(world, egg, on).consumesAction());
+  CHECK(world.entities.back()->typeName() == "minecraft:pig");
+
+  ItemStack shears = itemStack(Items::SHEARS);
+  on.mainHand = false;
+  on.clickedPos = {12, 64, 9};
+  world.rawSetBlock(on.clickedPos.relative(Direction::Up), Blocks::STONE.defaultState());
+  for (const Block *head : {&Blocks::KELP, &Blocks::WEEPING_VINES,
+                           &Blocks::TWISTING_VINES, &Blocks::CAVE_VINES}) {
+    world.rawSetBlock(on.clickedPos, head->defaultState().with("age", "10"));
+    const int oldDamage = shears.damageValue();
+    CHECK(useItemOnBlock(world, shears, on).consumesAction());
+    CHECK(world.getBlock(on.clickedPos).getView("age") == "25");
+    CHECK(useItemOnBlock(world, shears, on).outcome == InteractionOutcome::Pass);
+    CHECK(shears.damageValue() == oldDamage + 1);
+  }
+
+  auto dragon = createEntityById(world, "minecraft:ender_dragon", {14, 100, 14});
+  CHECK(dragon != nullptr);
+  world.addEntity(dragon);
+  auto cloud = std::make_shared<AreaEffectCloud>(player->position);
+  cloud->setOwner(dragon.get());
+  world.addEntity(cloud);
+  ItemStack glass = itemStack(Items::GLASS_BOTTLE);
+  CHECK(useItemInAir(world, glass, air).consumesAction());
+  CHECK(glass.is(Items::DRAGON_BREATH) && cloud->radius() == 2.5f);
 }
 
 void testBooksMapsAndLodestoneCompass() {
@@ -2037,6 +2268,46 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(session.playerEntity()->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 1);
     session.playerEntity()->creative = true;
   }
+
+  // 7. Creative mining honors the effective tool and preserves shulker contents.
+  {
+    const Pos target{5, 64, 5};
+    auto breakBlock = [&](int sequence) {
+      net::Writer action;
+      action.varInt(0);
+      action.position(target);
+      action.u8(static_cast<std::uint8_t>(Direction::Up));
+      action.varInt(sequence);
+      session.receive(net::frame(playerActionId, action.data));
+    };
+    auto player = session.playerEntity();
+    session.setGameMode(1);
+    world.setBlock(target, Blocks::STONE.defaultState(), 3);
+    ItemStack sword = itemStack(Items::IRON_SWORD);
+    player->setItemSlot(EquipmentSlot::MainHand, sword);
+    breakBlock(24);
+    CHECK(world.getBlock(target).is(Blocks::STONE));
+    player->setItemSlot(EquipmentSlot::MainHand,
+                        withRemovedItemComponent(sword, "minecraft:tool"));
+    breakBlock(25);
+    CHECK(world.getBlock(target).isAir());
+
+    world.setBlock(target, Blocks::RED_SHULKER_BOX.defaultState(), 3);
+    auto box = blockEntityCast<ShulkerBoxBlockEntity>(world.getBlockEntity(target));
+    CHECK(box != nullptr);
+    box->items[4] = itemStack(Items::DIAMOND, 2);
+    box->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    box->extraNbt->put("CustomName", nbt::Tag::makeString("Keep"));
+    const std::size_t before = world.entities.size();
+    breakBlock(26);
+    CHECK(world.getBlock(target).isAir() && world.entities.size() == before + 1);
+    const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    CHECK(drop && drop->item.is(Items::RED_SHULKER_BOX) && drop->item.components);
+    CHECK(drop->item.components->customName == "Keep");
+    CHECK(drop->item.components->containerItems.size() > 4);
+    CHECK(drop->item.components->containerItems[4] == itemStack(Items::DIAMOND, 2));
+  }
+
 }
 #endif
 
@@ -2057,6 +2328,8 @@ int main(int argc, char **argv) {
   testSpyglassAndGoatHorn();
   testBrushArchaeologyAndReset();
   testBundleMechanics();
+  testEffectiveItemUseComponents();
+  testWaterBucketsAndEntityPlacement();
   testBooksMapsAndLodestoneCompass();
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2 && std::filesystem::exists(argv[1])) {

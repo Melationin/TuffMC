@@ -197,7 +197,7 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
         itemStack(Items::PAPER, 1), itemStack(Items::PAPER, 1),
         itemStack(Items::PAPER, 1),
     };
-    const auto match = reg.matchCrafting(3, 3, grid);
+    const auto match = reg.matchCrafting(3, 3, grid, &world);
     require(match.has_value() &&
                 match->kind == RecipeKind::CraftingSpecialMapExtending,
             "fresh filled map with typed mapId matches map extending");

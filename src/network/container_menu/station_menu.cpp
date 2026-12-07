@@ -167,7 +167,7 @@ int calculateIncreasedRepairCost(int baseCost) {
 const std::map<std::string, int> &
 enchantmentsForCrafting(const ItemStack &st) {
   static const std::map<std::string, int> kEmpty;
-  if (st.empty() || !st.components)
+  if (!EnchantmentHelper::canStoreEnchantments(st) || !st.components)
     return kEmpty;
   return st.is(Items::ENCHANTED_BOOK) ? st.components->storedEnchantments
                                       : st.components->enchantments;
@@ -574,14 +574,7 @@ void Session::updateEnchantmentMenuSlots() {
   costs = {0, 0, 0};
   clues = {-1, -1, -1};
   levels = {-1, -1, -1};
-  const Item *itemDef = target.item();
-  const bool enchantable =
-      !target.empty() && target.count == 1 && itemDef &&
-      itemDef->enchantableValue() > 0 &&
-      (!target.components || (target.components->enchantments.empty() &&
-                              target.components->storedEnchantments.empty())) &&
-      !target.is(Items::ENCHANTED_BOOK);
-  if (enchantable) {
+  if (target.count == 1 && EnchantmentHelper::isEnchantable(target)) {
     const int bookcases =
         EnchantmentHelper::countEnchantingTableBookshelves(*world_,
                                                           openContainer_->pos);
@@ -704,7 +697,8 @@ void Session::containerButtonClick(Reader &in) {
   const int cost =
       openContainer_->enchantCosts[static_cast<std::size_t>(buttonId)];
   const int playerLevels = playerEntity_ ? playerEntity_->experienceLevel : 0;
-  if (cost <= 0 || target.empty() || target.count != 1)
+  if (cost <= 0 || target.count != 1 ||
+      !EnchantmentHelper::isEnchantable(target))
     return;
   if (!creativeMode && (playerLevels < enchantmentCost || playerLevels < cost))
     return;
@@ -741,13 +735,13 @@ void Session::containerButtonClick(Reader &in) {
           : std::move(target);
   ItemComponentData nextData =
       enchanted.components ? *enchanted.components : ItemComponentData{};
-  for (const auto &inst : chosen) {
-    if (!inst.spec)
-      continue;
-    if (isBook)
-      nextData.storedEnchantments[std::string(inst.spec->id)] = inst.level;
-    else
-      nextData.enchantments[std::string(inst.spec->id)] = inst.level;
+  if (EnchantmentHelper::canStoreEnchantments(enchanted)) {
+    auto &enchantments = enchanted.is(Items::ENCHANTED_BOOK)
+                             ? nextData.storedEnchantments : nextData.enchantments;
+    for (const auto &inst : chosen) {
+      auto &level = enchantments[std::string(inst.spec->id)];
+      level = std::max(level, inst.level);
+    }
   }
   target = withItemComponents(std::move(enchanted), std::move(nextData));
 
@@ -1203,7 +1197,7 @@ void Session::updateAnvilResult() {
   int price = 0;
   std::int64_t tax = 0;
   int namingCost = 0;
-  if (input.empty()) {
+  if (!EnchantmentHelper::canStoreEnchantments(input)) {
     openContainer_->stationSlots[2] = {};
     openContainer_->anvilCost = 0;
     return;
@@ -1219,7 +1213,8 @@ void Session::updateAnvilResult() {
   openContainer_->anvilRepairItemCountCost = 0;
 
   if (!addition.empty()) {
-    const bool usingBook = addition.components &&
+    const bool usingBook = itemHasComponent(addition, "minecraft:stored_enchantments") &&
+                           addition.components &&
                            !addition.components->storedEnchantments.empty();
     if (result.isDamageableItem() && input.isValidRepairItem(addition)) {
       const int maxDmg = result.maxDamage();

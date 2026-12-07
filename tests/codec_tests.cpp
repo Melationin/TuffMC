@@ -14,6 +14,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -631,21 +632,6 @@ void testItemStackNbtCodec() {
   assert(codec::decodeNbt<ItemStack>(emptyId).code() ==
          codec::CodecErrorCode::InvalidValue);
 
-  // --- 既有语义：count <= 0 得到空栈；未知 id 得到空栈 ---
-  nbt::Tag zeroCount = nbt_util::compoundTag();
-  nbt_util::putTag(zeroCount, "id", nbt_util::strTag("minecraft:stone"));
-  nbt_util::putTag(zeroCount, "count", nbt_util::int32Tag(0));
-  const auto zeroDecoded = codec::decodeNbt<ItemStack>(zeroCount);
-  assert(zeroDecoded.hasValue());
-  assert(zeroDecoded.value().empty());
-
-  nbt::Tag unknownId = nbt_util::compoundTag();
-  nbt_util::putTag(unknownId, "id", nbt_util::strTag("minecraft:no_such_item"));
-  nbt_util::putTag(unknownId, "count", nbt_util::int32Tag(1));
-  const auto unknownDecoded = codec::decodeNbt<ItemStack>(unknownId);
-  assert(unknownDecoded.hasValue());
-  assert(unknownDecoded.value().empty());
-
   // 默认 count 缺省为 1。
   nbt::Tag noCount = nbt_util::compoundTag();
   nbt_util::putTag(noCount, "id", nbt_util::strTag("minecraft:stone"));
@@ -733,6 +719,144 @@ void testItemStackNbtCodec() {
   assert(lenientPotion.value().components->potionCustomEffects.size() == 1);
   assert(lenientPotion.value().components->potionCustomEffects[0].hiddenEffect ==
          nullptr);
+}
+
+void testModernItemStackEnvelope() {
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("id", nbt_util::strTag("minecraft:stone"));
+  using codec::CodecErrorCode;
+  for (int count : {-1, 0, 100}) {
+    tag.put("count", nbt::Tag::makeInt(count));
+    assert(codec::decodeNbt<ItemStack>(tag).code() == CodecErrorCode::InvalidValue);
+  }
+  tag.put("count", nbt::Tag::makeInt(99));
+  assert(codec::decodeNbt<ItemStack>(tag).value().count == 99);
+  tag.put("count", nbt_util::strTag("1"));
+  assert(codec::decodeNbt<ItemStack>(tag).code() == CodecErrorCode::InvalidType);
+  tag.erase("count");
+  tag.put("components", nbt::Tag::makeList());
+  assert(codec::decodeNbt<ItemStack>(tag).code() == CodecErrorCode::InvalidType);
+  tag.erase("components");
+  for (const char *id : {"minecraft:no_such_item", "minecraft:air"}) {
+    tag.put("id", nbt_util::strTag(id));
+    assert(codec::decodeNbt<ItemStack>(tag).code() == CodecErrorCode::InvalidValue);
+  }
+  tag.put("tag", nbt::Tag::makeCompound());
+  tag.put("Count", nbt_util::byteTag(1));
+  assert(codec::decodeNbt<ItemStack>(tag).value().empty());
+  tag.put("id", nbt_util::strTag("minecraft:stone"));
+  tag.put("Count", nbt_util::byteTag(100));
+  assert(codec::decodeNbt<ItemStack>(tag).value().count == 100);
+}
+
+void testItemPrototypePatches() {
+  const auto decode = [](std::string_view item, nbt::Tag components) {
+    auto stack = nbt::Tag::makeCompound();
+    stack.put("id", nbt_util::strTag(item));
+    stack.put("components", std::move(components));
+    return codec::decodeNbt<ItemStack>(stack).value();
+  };
+  auto defaults = nbt::Tag::makeCompound();
+  defaults.put("minecraft:max_stack_size", nbt::Tag::makeInt(64));
+  defaults.put("minecraft:rarity", nbt_util::strTag("common"));
+  defaults.put("minecraft:repair_cost", nbt::Tag::makeInt(0));
+  defaults.put("minecraft:enchantments", nbt::Tag::makeCompound());
+  auto name = nbt::Tag::makeCompound();
+  name.put("translate", nbt_util::strTag("block.minecraft.cobblestone"));
+  defaults.put("minecraft:item_name", std::move(name));
+  const auto cobble = itemStack(Items::COBBLESTONE);
+  const auto normalized = decode(cobble.id(), std::move(defaults));
+  assert(cobble.isSameItemSameComponents(normalized));
+  assert(!codec::encodeNbt(normalized).contains("components"));
+
+  // ItemStack exposes its patch publicly, so comparisons and saving must also
+  // handle patches attached without passing through the normalizing setter.
+  auto raw = cobble;
+  auto rawData = std::make_shared<ItemComponentData>();
+  rawData->maxStackSize = 64;
+  rawData->extraComponents.emplace("minecraft:rarity", nbt_util::strTag("common"));
+  raw.components = std::move(rawData);
+  assert(raw.isSameItemSameComponents(cobble));
+  assert(!codec::encodeNbt(raw).contains("components"));
+
+  auto maceDefaults = nbt::Tag::makeCompound();
+  auto tool = nbt::Tag::makeCompound();
+  tool.put("rules", nbt::Tag::makeList(10));
+  tool.put("default_mining_speed", nbt_util::floatTag(1.0f));
+  tool.put("damage_per_block", nbt::Tag::makeInt(2));
+  tool.put("can_destroy_blocks_in_creative", nbt_util::byteTag(0));
+  maceDefaults.put("minecraft:tool", std::move(tool));
+  auto weapon = nbt::Tag::makeCompound();
+  weapon.put("item_damage_per_attack", nbt::Tag::makeInt(1));
+  maceDefaults.put("minecraft:weapon", std::move(weapon));
+  assert(decode("mace", std::move(maceDefaults)) == itemStack(Items::MACE));
+
+  auto zero = nbt::Tag::makeCompound();
+  zero.put("minecraft:ominous_bottle_amplifier", nbt::Tag::makeInt(0));
+  assert(decode("ominous_bottle", zero) == itemStack(Items::OMINOUS_BOTTLE));
+  assert(itemHasComponent(decode("stone", std::move(zero)),
+                          "ominous_bottle_amplifier"));
+
+  const std::pair<std::string_view, std::string_view> removals[] = {
+      {"white_shulker_box", "container"}, {"oak_shelf", "container"},
+      {"bee_nest", "bees"}, {"beehive", "block_state"},
+      {"music_disc_13", "jukebox_playable"}, {"tipped_arrow", "potion_duration_scale"},
+      {"lingering_potion", "potion_duration_scale"}, {"bundle", "bundle_contents"},
+      {"crossbow", "charged_projectiles"}, {"goat_horn", "instrument"},
+      {"saddle", "equippable"}, {"milk_bucket", "consumable"},
+      {"shield", "blocks_attacks"}, {"mace", "tool"}, {"trident", "weapon"},
+      {"diamond_pickaxe", "enchantable"}, {"stick", "enchantments"},
+      {"enchanted_book", "stored_enchantments"}, {"diamond", "provides_trim_material"},
+  };
+  for (const auto &[item, component] : removals) {
+    const auto plain = itemStack(item);
+    const std::string removed = "!minecraft:" + std::string(component);
+    auto patch = nbt::Tag::makeCompound();
+    patch.put(removed, nbt::Tag::makeCompound());
+    const auto stripped = decode(plain.id(), std::move(patch));
+    assert(itemHasComponent(plain, component));
+    assert(itemIsComponentRemoved(stripped, component));
+    assert(!itemHasComponent(stripped, component));
+    assert(!plain.isSameItemSameComponents(stripped));
+    const auto tag = codec::encodeNbt(stripped);
+    assert(tag.get("components") && tag.get("components")->contains(removed));
+  }
+
+  const auto checkEmpty = [&](std::string_view key, nbt::Tag value,
+                              std::string_view prototypeItem) {
+    auto patch = nbt::Tag::makeCompound();
+    patch.put(std::string(key), std::move(value));
+    const auto explicitEmpty = decode("stone", patch);
+    assert(itemHasComponent(explicitEmpty, key));
+    assert(!explicitEmpty.isSameItemSameComponents(itemStack(Items::STONE)));
+    const auto encoded = codec::encodeNbt(explicitEmpty);
+    assert(encoded.get("components") && encoded.get("components")->contains(key));
+    assert(codec::decodeNbt<ItemStack>(encoded).value() == explicitEmpty);
+    const auto defaultEmpty = decode(prototypeItem, std::move(patch));
+    assert(defaultEmpty.isSameItemSameComponents(itemStack(prototypeItem)));
+    assert(!codec::encodeNbt(defaultEmpty).contains("components"));
+  };
+  checkEmpty("minecraft:potion_contents", nbt::Tag::makeCompound(), "potion");
+  checkEmpty("minecraft:stored_enchantments", nbt::Tag::makeCompound(), "enchanted_book");
+  checkEmpty("minecraft:bundle_contents", nbt::Tag::makeList(), "bundle");
+  checkEmpty("minecraft:charged_projectiles", nbt::Tag::makeList(), "crossbow");
+  checkEmpty("minecraft:container", nbt::Tag::makeList(), "shulker_box");
+
+  auto hornPatch = nbt::Tag::makeCompound();
+  hornPatch.put("minecraft:instrument", nbt_util::strTag("ponder_goat_horn"));
+  assert(decode("goat_horn", hornPatch) == itemStack(Items::GOAT_HORN));
+  auto instrument = nbt::Tag::makeCompound();
+  instrument.put("sound_event", nbt_util::strTag("minecraft:item.goat_horn.sound.0"));
+  instrument.put("range", nbt_util::floatTag(128.0f));
+  instrument.put("use_duration", nbt_util::floatTag(7.0f));
+  instrument.put("description", nbt_util::strTag("Custom instrument"));
+  hornPatch.put("minecraft:instrument", instrument);
+  const auto inlineHorn = decode("goat_horn", std::move(hornPatch));
+  const auto reencoded = codec::encodeNbt(inlineHorn);
+  const auto *components = reencoded.get("components");
+  assert(components);
+  const auto *encodedInstrument = components->get("minecraft:instrument");
+  assert(encodedInstrument && nbt_util::tagsEqual(*encodedInstrument, instrument));
 }
 
 // ---- 1.4 Phase 3：15 个已建模组件的 NBT 描述表整体往返 ----
@@ -1925,6 +2049,8 @@ int main() {
   testNbtUtilAccessors();
   testNbtCodableContract();
   testItemStackNbtCodec();
+  testModernItemStackEnvelope();
+  testItemPrototypePatches();
   testAllComponentsNbtRoundTrip();
   testComponentNbtTypeMismatchFallsBackToExtra();
   testLegacyNestedEnchantmentLevels();

@@ -250,6 +250,100 @@ void testFurnaceExperiencePayout() {
               std::numeric_limits<int>::max());
 }
 
+void testResultTemplateComponents() {
+  RecipeRegistry reg;
+  std::string error;
+  assert(reg.loadSingleJson("stew", R"({
+    "type":"crafting_shapeless","ingredients":["bowl"],
+    "result":{"id":"suspicious_stew","components":{
+      "suspicious_stew_effects":[{"id":"minecraft:night_vision","duration":100}]
+    }}
+  })", error));
+  const std::array stewGrid{itemStack("bowl")};
+  const auto stew = reg.matchCrafting(1, 1, stewGrid);
+  assert(stew && stew->result.components);
+  const auto &effects = stew->result.components->extraComponents
+                            .at("minecraft:suspicious_stew_effects").asList();
+  assert(effects.size() == 1 && nbt_util::getInt(effects.front(), "duration") == 100);
+
+  assert(reg.loadSingleJson("transform", R"({
+    "type":"smithing_transform","base":"diamond_sword",
+    "result":{"id":"netherite_sword","components":{
+      "damage":10, "enchantments":{}, "!custom_name":{},
+      "custom_data":{"from_template":true}
+    }}
+  })", error));
+  auto base = withItemCustomName(itemStack("diamond_sword"), "Original");
+  base = withItemDamage(base, 25);
+  base = withItemEnchantment(base, "sharpness", 3);
+  auto baseComponents = *base.components;
+  baseComponents.repairCost = 7;
+  base = withItemComponents(base, std::move(baseComponents));
+  const auto transform = reg.matchSmithing({}, base, {});
+  assert(transform && transform->result.damageValue() == 10);
+  assert(transform->result.enchantmentLevel("sharpness") == 0);
+  assert(!itemHasComponent(transform->result, "custom_name"));
+  assert(transform->result.components->repairCost == 7);
+  assert(transform->result.components->extraComponents.contains("minecraft:custom_data"));
+
+  assert(reg.loadSingleJson("imbue", R"({
+    "type":"crafting_imbue","source":"lingering_potion","material":"arrow",
+    "result":{"id":"tipped_arrow","count":8,"components":{
+      "custom_name":"Infused", "potion_contents":"minecraft:poison"
+    }}
+  })", error));
+  std::array<ItemStack, 9> arrows;
+  arrows.fill(itemStack("arrow"));
+  ItemComponentData potion;
+  potion.potionId = "minecraft:strong_healing";
+  arrows[4] = withItemComponents(itemStack("lingering_potion"), std::move(potion));
+  auto imbue = reg.matchCrafting(3, 3, arrows);
+  assert(imbue && imbue->result.components->customName == "Infused" &&
+         imbue->result.components->potionId == "minecraft:strong_healing");
+  arrows[4] = withRemovedItemComponent(arrows[4], "minecraft:potion_contents");
+  imbue = reg.matchCrafting(3, 3, arrows);
+  assert(imbue && !itemHasComponent(imbue->result, "minecraft:potion_contents"));
+
+  assert(reg.loadSingleJson("oversized_result", R"({
+    "type":"crafting_shapeless","ingredients":["stick"],
+    "result":{"id":"paper","count":2,"components":{"max_stack_size":1}}
+  })", error));
+  const std::array stickGrid{itemStack("stick")};
+  assert(!reg.matchCrafting(1, 1, stickGrid));
+}
+
+void testMapCloningAndTransmuteInputPrecedence() {
+  const auto &vanilla = defaultRecipeRegistry();
+  const auto map = withItemMapId(itemStack("filled_map"), 42);
+  std::array inputs{itemStack("map", 8), map};
+  const auto clone = vanilla.matchCrafting(2, 1, inputs);
+  assert(clone && clone->result.count == 2 &&
+         clone->result.isSameItemSameComponents(map));
+  inputs[1] = withItemMapId(map, 43);
+  const auto nextClone = vanilla.matchCrafting(2, 1, inputs);
+  assert(nextClone && nextClone->result.components->mapId == 43);
+  auto patch = *map.components;
+  patch.maxStackSize = 1;
+  inputs[1] = withItemComponents(map, std::move(patch));
+  assert(!vanilla.matchCrafting(2, 1, inputs));
+
+  for (const bool changeComponents : {false, true}) {
+    RecipeRegistry reg;
+    std::string error;
+    const std::string result = changeComponents
+        ? R"({"id":"filled_map","components":{"map_id":43}})"
+        : R"("filled_map")";
+    assert(reg.loadSingleJson("same_item", R"({
+      "type":"crafting_transmute","input":"filled_map",
+      "material":["filled_map","map"],"result":)" + result + "}", error));
+    inputs = {map, itemStack("map")};
+    const auto match = reg.matchCrafting(2, 1, inputs);
+    assert(match.has_value() == changeComponents);
+    inputs[1] = map;
+    assert(!reg.matchCrafting(2, 1, inputs));
+  }
+}
+
 void testRemaindersTransmuteImbueAndRepairSpecial() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
 
@@ -478,6 +572,40 @@ void testStonecuttingAndSmithing() {
         m2->result.components->extraComponents.at("minecraft:trim");
     assert(nbt_util::getString(trim2, "material") == "minecraft:diamond");
     assert(nbt_util::getString(trim2, "pattern") == "minecraft:silence");
+  }
+}
+
+void testEffectiveTrimMaterial() {
+  const auto &vanilla = defaultRecipeRegistry();
+  const auto pattern = itemStack("bolt_armor_trim_smithing_template");
+  const auto base = itemStack("diamond_chestplate");
+  RecipeRegistry reg;
+  std::string error;
+  const std::array input{itemStack("stick")};
+  for (const std::string_view patch : {
+           R"("!provides_trim_material":{})",
+           R"("provides_trim_material":"diamond")",
+           R"("provides_trim_material":{"asset_name":"test","description":"Test"})"}) {
+    reg = RecipeRegistry{};
+    assert(reg.loadSingleJson("material", R"({"type":"crafting_shapeless",
+      "ingredients":["stick"],"result":{"id":"emerald","components":{)"
+      + std::string(patch) + "}}}", error));
+    const auto addition = reg.matchCrafting(1, 1, input);
+    assert(addition);
+    const auto trimmed = vanilla.matchSmithing(pattern, base, addition->result);
+    if (patch.starts_with(R"("!)")) {
+      assert(!trimmed);
+      continue;
+    }
+    assert(trimmed && trimmed->result.components);
+    const auto &trim = trimmed->result.components->extraComponents.at("minecraft:trim");
+    const auto *material = nbt_util::getField(trim, "material");
+    assert(material);
+    if (material->isString())
+      assert(material->asStringView() == "minecraft:diamond");
+    else
+      assert(nbt_util::getString(*material, "asset_name") == "test");
+    assert(!vanilla.matchSmithing(pattern, trimmed->result, addition->result));
   }
 }
 
@@ -746,26 +874,29 @@ void testFireworksAndMapExtending() {
 
   // MapExtending
   {
-    ItemStack map = itemStack("minecraft:filled_map", 1);
-    ItemComponentData mComp;
-    mComp.mapId = 17;
-    nbt::Tag cdata = nbt_util::compoundTag();
-    nbt_util::putTag(cdata, "scale", nbt_util::int32Tag(1));
-    mComp.extraComponents["minecraft:custom_data"] = cdata;
-    map = withItemComponents(map, std::move(mComp));
+    World world;
+    std::array<ItemStack, 9> mapGrid;
+    mapGrid.fill(itemStack("paper"));
+    mapGrid[4] = withItemMapId(itemStack("filled_map"), 17);
+    assert(!reg.matchCrafting(3, 3, mapGrid));
+    assert(!reg.matchCrafting(3, 3, mapGrid, &world));
 
-    std::array<ItemStack, 9> mapGrid{
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-        map,
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-        itemStack("minecraft:paper", 1),
-    };
-    auto m = reg.matchCrafting(3, 3, mapGrid);
+    MapItemSavedData data;
+    data.scale = 4;
+    world.setMapData(17, data);
+    assert(!reg.matchCrafting(3, 3, mapGrid, &world));
+    data.scale = 1;
+    for (const auto type : std::array<std::uint8_t, 4>{8, 9, 27, 34}) {
+      data.decorations = {{type, 0, 0, 0, std::nullopt}};
+      world.setMapData(17, data);
+      assert(!reg.matchCrafting(3, 3, mapGrid, &world));
+    }
+
+    // A locked map with a non-exploration decoration can still be extended.
+    data.locked = true;
+    data.decorations = {{26, 0, 0, 0, std::nullopt}};
+    world.setMapData(17, data);
+    auto m = reg.matchCrafting(3, 3, mapGrid, &world);
     assert(m && m->kind == RecipeKind::CraftingSpecialMapExtending);
     assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
     assert(m->result.components);
@@ -773,23 +904,11 @@ void testFireworksAndMapExtending() {
     const auto &mExtra = m->result.components->extraComponents;
     assert(mExtra.at("minecraft:map_post_processing").asNumber() == 1);
 
-    // Negative: scale >= 4 rejected
-    ItemStack maxScale = map;
-    ItemComponentData maxComp = *maxScale.components;
-    nbt_util::putTag(maxComp.extraComponents["minecraft:custom_data"], "scale",
-                     nbt_util::int32Tag(4));
-    maxScale = withItemComponents(maxScale, std::move(maxComp));
-    mapGrid[4] = maxScale;
-    assert(!reg.matchCrafting(3, 3, mapGrid));
-
-    // Negative: locked map rejected
-    ItemStack lockedMap = map;
-    ItemComponentData lockComp = *lockedMap.components;
-    nbt_util::putTag(lockComp.extraComponents["minecraft:custom_data"],
-                     "locked", nbt_util::byteTag(1));
-    lockedMap = withItemComponents(lockedMap, std::move(lockComp));
-    mapGrid[4] = lockedMap;
-    assert(!reg.matchCrafting(3, 3, mapGrid));
+    applyMapPostProcessing(world, m->result);
+    assert(!itemHasComponent(m->result, "minecraft:map_post_processing"));
+    const int scaledId = *m->result.components->mapId;
+    assert(scaledId != 17 && world.getMapData(17)->scale == 1);
+    assert(world.getMapData(scaledId) && world.getMapData(scaledId)->scale == 2);
   }
 }
 
@@ -802,9 +921,12 @@ int main() {
   testCraftingGridAndShapelessBounds();
   testCraftingRepairCustomDurability();
   testFurnaceExperiencePayout();
+  testResultTemplateComponents();
+  testMapCloningAndTransmuteInputPrecedence();
   testRemaindersTransmuteImbueAndRepairSpecial();
   testCookingLookups();
   testStonecuttingAndSmithing();
+  testEffectiveTrimMaterial();
   testCraftingDyeAndDecoratedPot();
   testBannerBookAndShieldSpecials();
   testFireworksAndMapExtending();

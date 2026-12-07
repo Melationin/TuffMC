@@ -3070,12 +3070,9 @@ float LivingEntity::getDamageAfterArmorAbsorb(const DamageSource &source,
     const float realArmor = std::clamp(totalArmor - damage / toughnessTerm,
                                        totalArmor * 0.2f, 20.0f);
     float armorFraction = realArmor / 25.0f;
-    if (source.causingEntity && source.directEntity == source.causingEntity &&
-        source.causingEntity->isLiving()) {
-      const auto *attacker =
-          static_cast<const LivingEntity *>(source.causingEntity);
+    if (const ItemStack *weapon = EnchantmentHelper::damageSourceWeapon(source)) {
       armorFraction = EnchantmentHelper::modifyArmorEffectiveness(
-          attacker->getItemBySlot(EquipmentSlot::MainHand), armorFraction);
+          *weapon, armorFraction);
     }
     damage *= (1.0f - armorFraction);
   }

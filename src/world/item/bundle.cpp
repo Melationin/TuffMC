@@ -1,13 +1,12 @@
 #include "tuff/world/item/bundle.hpp"
 
 #include "tuff/core/tag_registry.hpp"
-#include "tuff/world/block/block.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
 #include <utility>
 
 namespace tuff {
@@ -15,43 +14,103 @@ namespace {
 
 constexpr int kMaxBundleRecursionDepth = 16;
 
-int bundleOccupancyImpl(const ItemStack &bundle, int depth);
+// A common denominator for 1/16 and every supported stack size (1..99).
+// Five base-2^32 limbs store lcm(1, ..., 99) in portable C++20.
+using Weight = std::array<std::uint32_t, 5>;
+constexpr Weight kFullWeight{0xcc, 0xe3c7d6c0, 0xf418730e, 0xd656fd0b,
+                             0x0ed388c0};
+constexpr Weight kOverflowWeight{0xffffffff, 0xffffffff, 0xffffffff,
+                                 0xffffffff, 0xffffffff};
 
-int bundleItemWeightImpl(const ItemStack &stack, int depth) {
-  if (stack.empty())
-    return 0;
-  if (isBundleItem(stack) ||
-      (stack.components && !stack.components->bundleContents.empty())) {
-    return kBundleNestingWeight + bundleOccupancyImpl(stack, depth + 1);
+constexpr Weight fractionOfBundle(std::uint32_t denominator) {
+  Weight weight = kFullWeight;
+  std::uint64_t remainder = 0;
+  for (auto &limb : weight) {
+    const auto dividend = (remainder << 32) + limb;
+    limb = static_cast<std::uint32_t>(dividend / denominator);
+    remainder = dividend % denominator;
   }
-  if (stack.components) {
+  return weight;
+}
+
+Weight scaledWeight(Weight weight, std::uint32_t count) {
+  std::uint64_t carry = 0;
+  for (auto it = weight.rbegin(); it != weight.rend(); ++it) {
+    const auto product = static_cast<std::uint64_t>(*it) * count + carry;
+    *it = static_cast<std::uint32_t>(product);
+    carry = product >> 32;
+  }
+  return carry ? kOverflowWeight : weight;
+}
+
+Weight addWeight(Weight lhs, const Weight &rhs) {
+  std::uint64_t carry = 0;
+  for (std::size_t i = lhs.size(); i-- > 0;) {
+    const auto sum = static_cast<std::uint64_t>(lhs[i]) + rhs[i] + carry;
+    lhs[i] = static_cast<std::uint32_t>(sum);
+    carry = sum >> 32;
+  }
+  return carry ? kOverflowWeight : lhs;
+}
+
+bool hasBundleContents(const ItemStack &stack) {
+  return itemHasComponent(stack, "minecraft:bundle_contents");
+}
+
+Weight bundleOccupancyImpl(const ItemStack &bundle, int depth);
+
+Weight bundleItemWeightImpl(const ItemStack &stack, int depth) {
+  if (stack.empty())
+    return {};
+  if (hasBundleContents(stack)) {
+    return addWeight(fractionOfBundle(16),
+                     bundleOccupancyImpl(stack, depth + 1));
+  }
+  if (stack.components && !itemIsComponentRemoved(stack, "minecraft:bees")) {
     if (const auto it = stack.components->extraComponents.find("minecraft:bees");
         it != stack.components->extraComponents.end() && it->second.isList() &&
         !it->second.asList().empty()) {
-      return kBundleMaxWeight;
+      return kFullWeight;
     }
   }
-  const int maxStack = std::max(1, stack.maxStackSize());
-  return std::max(1, kBundleMaxWeight / maxStack);
+  return fractionOfBundle(
+      static_cast<std::uint32_t>(std::clamp(stack.maxStackSize(), 1, 99)));
 }
 
-int bundleOccupancyImpl(const ItemStack &bundle, int depth) {
-  if (bundle.empty() || !bundle.components ||
-      bundle.components->bundleContents.empty()) {
-    return 0;
-  }
+Weight bundleOccupancyImpl(const ItemStack &bundle, int depth) {
+  if (!bundle.components || bundle.components->bundleContents.empty())
+    return {};
+  // A deeper chain already consumes a full bundle in nesting weight alone.
   if (depth >= kMaxBundleRecursionDepth)
-    return kBundleMaxWeight;
-  std::int64_t total = 0;
+    return kFullWeight;
+  Weight total{};
   for (const ItemStack &inner : bundle.components->bundleContents) {
-    if (inner.empty())
-      continue;
-    const std::int64_t unitWeight = bundleItemWeightImpl(inner, depth);
-    total += unitWeight * static_cast<std::int64_t>(inner.count);
-    if (total >= kBundleMaxWeight)
-      return kBundleMaxWeight;
+    if (!inner.empty()) {
+      total = addWeight(total,
+                        scaledWeight(bundleItemWeightImpl(inner, depth),
+                                     static_cast<std::uint32_t>(inner.count)));
+    }
   }
-  return static_cast<int>(total);
+  return total;
+}
+
+int unitsThatFit(const Weight &capacity, const Weight &occupied,
+                 const Weight &unit, int limit) {
+  int low = 0;
+  while (low < limit) {
+    const int mid = low + (limit - low + 1) / 2;
+    if (addWeight(occupied, scaledWeight(unit, static_cast<std::uint32_t>(mid))) <=
+        capacity)
+      low = mid;
+    else
+      limit = mid - 1;
+  }
+  return low;
+}
+
+int weightInDisplayUnits(const Weight &weight) {
+  return unitsThatFit(weight, {}, fractionOfBundle(kBundleMaxWeight),
+                      kBundleMaxWeight);
 }
 
 bool isShulkerBoxItem(const ItemStack &item) {
@@ -61,7 +120,7 @@ bool isShulkerBoxItem(const ItemStack &item) {
 
 int findMatchingStackIndex(const std::vector<ItemStack> &contents,
                            const ItemStack &toAdd) {
-  if (toAdd.maxStackSize() <= 1)
+  if (toAdd.maxStackSize() <= 1 || toAdd.isDamaged())
     return -1;
   for (std::size_t i = 0; i < contents.size(); ++i) {
     if (contents[i].isSameItemSameComponents(toAdd))
@@ -74,15 +133,22 @@ int findMatchingStackIndex(const std::vector<ItemStack> &contents,
 
 bool isBundleItem(const ItemStack &stack) {
   return !stack.empty() && stack.item() != nullptr &&
-         stack.item()->behavior() == ItemBehaviorKind::Bundle;
+         stack.item()->behavior() == ItemBehaviorKind::Bundle &&
+         hasBundleContents(stack);
 }
 
 int bundleItemWeight(const ItemStack &stack) {
-  return bundleItemWeightImpl(stack, 0);
+  if (stack.empty())
+    return 0;
+  if (hasBundleContents(stack))
+    return kBundleNestingWeight + bundleOccupancy(stack);
+  return weightInDisplayUnits(bundleItemWeightImpl(stack, 0));
 }
 
 int bundleOccupancy(const ItemStack &bundle) {
-  return bundleOccupancyImpl(bundle, 0);
+  return hasBundleContents(bundle)
+             ? weightInDisplayUnits(bundleOccupancyImpl(bundle, 0))
+             : 0;
 }
 
 bool bundleCanInsertItem(const ItemStack &item) {
@@ -90,17 +156,14 @@ bool bundleCanInsertItem(const ItemStack &item) {
 }
 
 int bundleTryInsert(ItemStack &bundle, ItemStack &inserted) {
-  if (&bundle == &inserted || !isBundleItem(bundle) ||
+  if (&bundle == &inserted || !hasBundleContents(bundle) ||
       !bundleCanInsertItem(inserted)) {
     return 0;
   }
-  const int itemWeight = bundleItemWeight(inserted);
-  if (itemWeight <= 0)
-    return 0;
-  const int remainingWeight =
-      std::max(0, kBundleMaxWeight - bundleOccupancy(bundle));
-  const int maxAdd = remainingWeight / itemWeight;
-  const int amountToAdd = std::min(inserted.count, maxAdd);
+  const int amountToAdd = unitsThatFit(
+      kFullWeight, bundleOccupancyImpl(bundle, 0),
+      bundleItemWeightImpl(inserted, 0),
+      std::min(inserted.count, 99));
   if (amountToAdd <= 0)
     return 0;
 
@@ -129,7 +192,7 @@ int bundleTryInsert(ItemStack &bundle, ItemStack &inserted) {
 }
 
 ItemStack bundleRemoveOne(ItemStack &bundle, int selectedIndex) {
-  if (!isBundleItem(bundle) || !bundle.components ||
+  if (!hasBundleContents(bundle) || !bundle.components ||
       bundle.components->bundleContents.empty()) {
     return {};
   }
@@ -146,7 +209,7 @@ ItemStack bundleRemoveOne(ItemStack &bundle, int selectedIndex) {
 }
 
 std::vector<ItemStack> bundleDropAll(ItemStack &bundle) {
-  if (!isBundleItem(bundle) || !bundle.components ||
+  if (!hasBundleContents(bundle) || !bundle.components ||
       bundle.components->bundleContents.empty()) {
     return {};
   }
@@ -157,36 +220,27 @@ std::vector<ItemStack> bundleDropAll(ItemStack &bundle) {
 
 bool bundleHandleSlotClick(ItemStack &carried, ItemStack &slotStack,
                            bool rightClick, int selectedIndex) {
-  // 1. Carried item is a bundle (`BundleItem.overrideStackedOnOther`).
   if (isBundleItem(carried)) {
-    if (!slotStack.empty()) {
+    if (!rightClick && !slotStack.empty()) {
       (void)bundleTryInsert(carried, slotStack);
       return true;
     }
-    if (rightClick) {
-      ItemStack removed = bundleRemoveOne(carried, selectedIndex);
-      if (!removed.empty())
-        slotStack = std::move(removed);
+    if (rightClick && slotStack.empty()) {
+      slotStack = bundleRemoveOne(carried, selectedIndex);
       return true;
     }
-    return false;
   }
 
-  // 2. Slot item is a bundle (`BundleItem.overrideOtherStackedOnMe`).
   if (isBundleItem(slotStack)) {
     if (!rightClick && !carried.empty()) {
       (void)bundleTryInsert(slotStack, carried);
       return true;
     }
     if (rightClick && carried.empty()) {
-      ItemStack removed = bundleRemoveOne(slotStack, selectedIndex);
-      if (!removed.empty())
-        carried = std::move(removed);
+      carried = bundleRemoveOne(slotStack, selectedIndex);
       return true;
     }
-    return false;
   }
-
   return false;
 }
 

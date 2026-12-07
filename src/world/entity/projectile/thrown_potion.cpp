@@ -42,24 +42,6 @@ int saturatePositiveInt(double value) noexcept {
   return static_cast<int>(value);
 }
 
-float readPotionDurationScale(const ItemStack &stack, float fallback,
-                              float removedFallback) noexcept {
-  if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
-    return removedFallback;
-  if (!stack.components)
-    return fallback;
-  const auto it =
-      stack.components->extraComponents.find("minecraft:potion_duration_scale");
-  if (it == stack.components->extraComponents.end() || !it->second.isNumeric())
-    return fallback;
-  const double v = it->second.isInteger()
-                       ? static_cast<double>(it->second.asNumber())
-                       : it->second.asReal();
-  if (!std::isfinite(v) || v < 0.0)
-    return fallback;
-  return static_cast<float>(v);
-}
-
 } // namespace
 
 ThrownPotion::ThrownPotion(std::string_view typeId, ItemStack stack)
@@ -192,7 +174,7 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
   if (effects_.empty())
     return;
 
-  const float durationScale = readPotionDurationScale(item, 1.0f, 1.0f);
+  const float durationScale = potionDurationScale(item);
   const Aabb potionAabb = boundingBox().move(hitLocation - position);
   const Aabb effectAabb = potionAabb.inflate(4.0, 2.0, 4.0);
   const std::vector<Entity *> candidates = world.entitiesIn(effectAabb);
@@ -203,22 +185,6 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
       std::clamp(static_cast<float>(tickCount - 2) / 20.0f, 0.0f, 0.3f);
   Entity *owner = getOwner(world);
   Entity *effectSource = getEffectSource(world);
-
-  // Deduplicate exact (effect, duration, amplifier) entries in case both
-  // item components and manual addEffect() populated the same effect.
-  std::vector<MobEffectInstance> uniqueEffects;
-  uniqueEffects.reserve(effects_.size());
-  for (const MobEffectInstance &eff : effects_) {
-    const bool dup = std::any_of(
-        uniqueEffects.begin(), uniqueEffects.end(),
-        [&](const MobEffectInstance &prev) {
-          return prev.effect == eff.effect && prev.duration == eff.duration &&
-                 prev.amplifier == eff.amplifier;
-        });
-    if (!dup) {
-      uniqueEffects.push_back(eff);
-    }
-  }
 
   for (Entity *candidate : candidates) {
     if (!candidate || candidate->isRemoved())
@@ -236,7 +202,7 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
     if (scale <= 0.0)
       continue;
 
-    for (const MobEffectInstance &eff : uniqueEffects) {
+    for (const MobEffectInstance &eff : effects_) {
       if (eff.effect == MobEffectId::InstantHealth ||
           eff.effect == MobEffectId::InstantDamage ||
           mobEffectDef(eff.effect).instantaneous) {
@@ -253,7 +219,7 @@ void ThrownPotion::applySplash(World &world, Vec3 hitLocation) {
         // ThrownSplashPotion.java:66: !newEffect.endsWithin(20)
         if (eff.isInfiniteDuration() || duration > 20) {
           MobEffectInstance scaled(eff.effect, duration, eff.amplifier,
-                                   eff.ambient, eff.visible, eff.showIcon);
+                                   eff.ambient, eff.visible, eff.visible);
           living->addEffect(std::move(scaled), effectSource);
         }
       }
@@ -279,7 +245,7 @@ void ThrownLingeringPotion::onHitPotion(World &world, Entity *, Vec3) {
   cloud->setWaitTime(10);
   cloud->setRadiusPerTick(-cloud->radius() /
                           static_cast<float>(cloud->duration()));
-  cloud->setPotionDurationScale(readPotionDurationScale(item, 0.25f, 1.0f));
+  cloud->setPotionDurationScale(potionDurationScale(item, 0.25f));
   if (!collectPotionEffects(item).empty()) {
     cloud->setPotionContents(item);
   } else {

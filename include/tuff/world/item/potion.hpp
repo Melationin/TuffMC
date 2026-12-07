@@ -52,6 +52,10 @@ std::int32_t potionContentsColor(const ItemStack &stack);
 /// 判定物品是否仅包含纯水瓶/水溅药水效果（无自定义效果且 `potionId` 为 `minecraft:water`）。
 bool potionIsWaterOnly(const ItemStack &stack);
 
+float potionDurationScale(const ItemStack &stack, float defaultScale = 1.0f);
+void applyDrinkingPotionEffects(World &world, LivingEntity &drinker,
+                               const ItemStack &stack);
+
 /// 将一组药水效果应用到生物实体（处理瞬发治疗/伤害的亡灵反转、时长缩放与 `addEffect`）。
 void applyPotionEffects(World &world, LivingEntity &target,
                         std::span<const MobEffectInstance> effects,

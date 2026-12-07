@@ -5,6 +5,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <numbers>
+#include <utility>
 
 namespace tuff {
 namespace {
@@ -82,9 +84,38 @@ constexpr std::array<EquipmentSlot, 8> kAllEquipmentSlots{
     EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head,
     EquipmentSlot::Body,     EquipmentSlot::Saddle};
 
-constexpr std::array<EquipmentSlot, 6> kArmorSlots{
+constexpr std::array<EquipmentSlot, 5> kArmorSlots{
     EquipmentSlot::Feet,  EquipmentSlot::Legs, EquipmentSlot::Chest,
-    EquipmentSlot::Head,  EquipmentSlot::Body, EquipmentSlot::Saddle};
+    EquipmentSlot::Head,  EquipmentSlot::Body};
+
+constexpr auto kVanillaCandidates = [] {
+  std::array<const EnchantmentSpec *, kVanillaEnchantments.size()> candidates{};
+  for (std::size_t i = 0; i < candidates.size(); ++i)
+    candidates[i] = &kVanillaEnchantments[i];
+  return candidates;
+}();
+
+constexpr std::string_view kEnchantments = "minecraft:enchantments";
+constexpr std::string_view kStoredEnchantments = "minecraft:stored_enchantments";
+
+std::string_view enchantmentComponentFor(const ItemStack &stack) {
+  return stack.is(Items::ENCHANTED_BOOK) ? kStoredEnchantments : kEnchantments;
+}
+
+int enchantableValue(const ItemStack &stack) {
+  if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:enchantable"))
+    return 0;
+  if (stack.components) {
+    const auto &extra = stack.components->extraComponents;
+    if (const auto it = extra.find("minecraft:enchantable"); it != extra.end()) {
+      const auto value = nbt_util::getInt(it->second, "value").value_or(0);
+      return value > 0 && value <= std::numeric_limits<int>::max()
+                 ? static_cast<int>(value)
+                 : 0;
+    }
+  }
+  return stack.item()->enchantableValue();
+}
 
 int javaMathRound(float value) noexcept {
   if (std::isnan(value))
@@ -260,7 +291,7 @@ float getDamageProtection(const LivingEntity &victim,
   float total = 0.0f;
   for (EquipmentSlot slot : kArmorSlots) {
     const ItemStack &piece = victim.getItemBySlot(slot);
-    if (piece.empty() || !piece.components)
+    if (!itemHasComponent(piece, kEnchantments) || !piece.components)
       continue;
     for (const auto &[id, lvl] : piece.components->enchantments) {
       if (lvl <= 0)
@@ -338,6 +369,27 @@ float modifyKnockback(const ItemStack &weapon, float baseKnockback) {
   return baseKnockback + static_cast<float>(kb);
 }
 
+float modifyKnockback(const ItemStack &weapon, float baseKnockback,
+                      const DamageSource &source) {
+  float result = modifyKnockback(weapon, baseKnockback);
+  if (const auto *direct = source.directEntity;
+      direct && direct->tagBundle().hasTag(direct->typeName(),
+                                          EntityTypeTag::Arrows)) {
+    result += static_cast<float>(weapon.enchantmentLevel("minecraft:punch"));
+  }
+  return result;
+}
+
+const ItemStack *damageSourceWeapon(const DamageSource &source) {
+  if (const auto *projectile =
+          dynamic_cast<const AbstractArrow *>(source.directEntity))
+    return projectile->weaponItem();
+  if (const auto *attacker =
+          dynamic_cast<const LivingEntity *>(source.directEntity))
+    return &attacker->getItemBySlot(EquipmentSlot::MainHand);
+  return nullptr;
+}
+
 float getFireAspectSeconds(const ItemStack &weapon) {
   if (weapon.empty())
     return 0.0f;
@@ -356,9 +408,9 @@ float getSweepingDamageRatio(const ItemStack &weapon) {
 
 void doPostAttackEffects(World &world, LivingEntity &victim,
                          const DamageSource &source) {
-  // Thorns reflection on armor pieces (guarded against Thorns -> Thorns loops).
+  // Thorns uses ANY, including both hands and the saddle slot.
   if (source.causingEntity && source.kind != DamageKind::Thorns) {
-    for (EquipmentSlot slot : kArmorSlots) {
+    for (EquipmentSlot slot : kAllEquipmentSlots) {
       ItemStack piece = victim.getItemBySlot(slot);
       const int thornsLvl = piece.enchantmentLevel("minecraft:thorns");
       if (thornsLvl <= 0)
@@ -453,10 +505,18 @@ int processDurabilityChange(const ItemStack &stack, int amount,
   return remaining;
 }
 
+bool isEnchantable(const ItemStack &stack) {
+  return enchantableValue(stack) > 0 && itemHasComponent(stack, kEnchantments) &&
+         (!stack.components || stack.components->enchantments.empty());
+}
+
+bool canStoreEnchantments(const ItemStack &stack) {
+  return itemHasComponent(stack, enchantmentComponentFor(stack));
+}
+
 int getEnchantmentCost(Random &random, int slot, int bookcases,
                        const ItemStack &stack) {
-  const Item *itemDef = stack.item();
-  if (stack.empty() || !itemDef || itemDef->enchantableValue() <= 0)
+  if (enchantableValue(stack) <= 0)
     return 0;
   if (bookcases > 15)
     bookcases = 15;
@@ -469,22 +529,23 @@ int getEnchantmentCost(Random &random, int slot, int bookcases,
   return std::max(selected, bookcases * 2);
 }
 
-std::vector<EnchantmentInstance> getAvailableEnchantmentResults(
+static std::vector<EnchantmentInstance> availableEnchantmentResults(
     int enchantmentValue, const ItemStack &stack,
+    std::span<const EnchantmentSpec *const> orderedCandidates,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
   std::vector<EnchantmentInstance> results;
   if (stack.empty())
     return results;
   const bool isBook = stack.is(Items::BOOK);
-  for (const auto &spec : kVanillaEnchantments) {
-    if (filter && !filter(spec))
+  for (const auto *spec : orderedCandidates) {
+    if (!spec || (filter && !filter(*spec)))
       continue;
-    if (!isBook && !enchantmentCanApplyToItem(spec, stack, true))
+    if (!isBook && !enchantmentCanApplyToItem(*spec, stack, true))
       continue;
-    for (int lvl = spec.maxLevel; lvl >= 1; --lvl) {
-      if (enchantmentValue >= spec.minCost(lvl) &&
-          enchantmentValue <= spec.maxCost(lvl)) {
-        results.push_back(EnchantmentInstance{&spec, lvl});
+    for (int lvl = spec->maxLevel; lvl >= 1; --lvl) {
+      if (enchantmentValue >= spec->minCost(lvl) &&
+          enchantmentValue <= spec->maxCost(lvl)) {
+        results.push_back(EnchantmentInstance{spec, lvl});
         break;
       }
     }
@@ -492,17 +553,24 @@ std::vector<EnchantmentInstance> getAvailableEnchantmentResults(
   return results;
 }
 
+std::vector<EnchantmentInstance> getAvailableEnchantmentResults(
+    int enchantmentValue, const ItemStack &stack,
+    const std::function<bool(const EnchantmentSpec &)> &filter) {
+  return availableEnchantmentResults(enchantmentValue, stack,
+                                     kVanillaCandidates, filter);
+}
+
 template <class Rng>
 std::vector<EnchantmentInstance> selectEnchantmentImpl(
     Rng &random, const ItemStack &stack, int enchantmentCost,
-    const std::function<bool(const EnchantmentSpec &)> &filter) {
+    std::span<const EnchantmentSpec *const> orderedCandidates,
+    const std::function<bool(const EnchantmentSpec &)> &filter = {}) {
   std::vector<EnchantmentInstance> results;
-  const Item *itemDef = stack.item();
-  const int enchantableValue = itemDef ? itemDef->enchantableValue() : 0;
-  if (stack.empty() || enchantableValue <= 0)
+  const int value = enchantableValue(stack);
+  if (value <= 0)
     return results;
 
-  const int bonusBound = enchantableValue / 4 + 1;
+  const int bonusBound = value / 4 + 1;
   const auto firstBonus = random.nextInt(bonusBound);
   const auto secondBonus = random.nextInt(bonusBound);
   enchantmentCost = static_cast<std::int32_t>(
@@ -515,7 +583,8 @@ std::vector<EnchantmentInstance> selectEnchantmentImpl(
                        static_cast<float>(enchantmentCost) * randomSpan));
 
   std::vector<EnchantmentInstance> available =
-      getAvailableEnchantmentResults(enchantmentCost, stack, filter);
+      availableEnchantmentResults(enchantmentCost, stack, orderedCandidates,
+                                  filter);
   auto pickWeighted = [&]() -> std::optional<EnchantmentInstance> {
     int totalWeight = 0;
     for (const auto &inst : available)
@@ -558,53 +627,85 @@ std::vector<EnchantmentInstance> selectEnchantmentImpl(
 template <class Rng>
 ItemStack enchantItemImpl(
     Rng &random, ItemStack stack, int enchantmentCost,
-    const std::function<bool(const EnchantmentSpec &)> &filter) {
+    std::span<const EnchantmentSpec *const> orderedCandidates,
+    const std::function<bool(const EnchantmentSpec &)> &filter = {}) {
   if (stack.empty())
     return stack;
   const std::vector<EnchantmentInstance> enchants =
-      selectEnchantmentImpl(random, stack, enchantmentCost, filter);
-  const bool isBook = stack.is(Items::BOOK);
-  if (isBook) {
-    ItemComponentData preserved =
-        stack.components ? *stack.components : ItemComponentData{};
-    stack = withItemComponents(
-        itemStack("minecraft:enchanted_book", stack.count),
-        std::move(preserved));
-  }
+      selectEnchantmentImpl(random, stack, enchantmentCost, orderedCandidates,
+                            filter);
+  if (stack.is(Items::BOOK))
+    stack = itemStack(Items::ENCHANTED_BOOK);
+  if (enchants.empty() || !canStoreEnchantments(stack))
+    return stack;
+  ItemComponentData data =
+      stack.components ? *stack.components : ItemComponentData{};
+  auto &targetMap = stack.is(Items::ENCHANTED_BOOK)
+                        ? data.storedEnchantments : data.enchantments;
   for (const auto &inst : enchants) {
-    if (!inst.spec)
-      continue;
-    ItemComponentData data =
-        stack.components ? *stack.components : ItemComponentData{};
-    auto &targetMap = isBook ? data.storedEnchantments : data.enchantments;
-    targetMap[std::string(inst.spec->id)] = inst.level;
-    stack = withItemComponents(std::move(stack), std::move(data));
+    auto &level = targetMap[std::string(inst.spec->id)];
+    level = std::max(level, inst.level);
   }
-  return stack;
+  return withItemComponents(std::move(stack), std::move(data));
 }
 
 std::vector<EnchantmentInstance> selectEnchantment(
     Random &random, const ItemStack &stack, int enchantmentCost,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
-  return selectEnchantmentImpl(random, stack, enchantmentCost, filter);
+  return selectEnchantmentImpl(random, stack, enchantmentCost,
+                               kVanillaCandidates, filter);
 }
 
 std::vector<EnchantmentInstance> selectEnchantment(
     LootRng &random, const ItemStack &stack, int enchantmentCost,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
-  return selectEnchantmentImpl(random, stack, enchantmentCost, filter);
+  return selectEnchantmentImpl(random, stack, enchantmentCost,
+                               kVanillaCandidates, filter);
+}
+
+std::vector<EnchantmentInstance> selectEnchantment(
+    LootRng &random, const ItemStack &stack, int enchantmentCost,
+    std::span<const EnchantmentSpec *const> orderedCandidates) {
+  return selectEnchantmentImpl(random, stack, enchantmentCost, orderedCandidates);
+}
+
+std::vector<EnchantmentInstance> selectEnchantment(
+    LootRng &random, const ItemStack &stack, int enchantmentCost,
+    std::initializer_list<const EnchantmentSpec *> candidates) {
+  if (candidates.size() == 0)
+    return selectEnchantment(random, stack, enchantmentCost);
+  return selectEnchantment(random, stack, enchantmentCost,
+                           std::span{candidates.begin(), candidates.size()});
 }
 
 ItemStack enchantItem(
     Random &random, ItemStack stack, int enchantmentCost,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
-  return enchantItemImpl(random, std::move(stack), enchantmentCost, filter);
+  return enchantItemImpl(random, std::move(stack), enchantmentCost,
+                          kVanillaCandidates, filter);
 }
 
 ItemStack enchantItem(
     LootRng &random, ItemStack stack, int enchantmentCost,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
-  return enchantItemImpl(random, std::move(stack), enchantmentCost, filter);
+  return enchantItemImpl(random, std::move(stack), enchantmentCost,
+                          kVanillaCandidates, filter);
+}
+
+ItemStack enchantItem(
+    LootRng &random, ItemStack stack, int enchantmentCost,
+    std::span<const EnchantmentSpec *const> orderedCandidates) {
+  return enchantItemImpl(random, std::move(stack), enchantmentCost,
+                          orderedCandidates);
+}
+
+ItemStack enchantItem(
+    LootRng &random, ItemStack stack, int enchantmentCost,
+    std::initializer_list<const EnchantmentSpec *> candidates) {
+  if (candidates.size() == 0)
+    return enchantItem(random, std::move(stack), enchantmentCost);
+  return enchantItem(random, std::move(stack), enchantmentCost,
+                     std::span{candidates.begin(), candidates.size()});
 }
 
 int countEnchantingTableBookshelves(const World &world, Pos tablePos) {
@@ -644,15 +745,11 @@ bool shouldVanishOnDeath(const ItemStack &stack) {
 bool hasAnyEnchantments(const ItemStack &stack) {
   if (stack.empty() || !stack.components)
     return false;
-  for (const auto &[_, lvl] : stack.components->enchantments) {
-    if (lvl > 0)
-      return true;
-  }
-  for (const auto &[_, lvl] : stack.components->storedEnchantments) {
-    if (lvl > 0)
-      return true;
-  }
-  return false;
+  const auto hasLevel = [](const auto &entry) { return entry.second > 0; };
+  return (itemHasComponent(stack, kEnchantments) &&
+          std::ranges::any_of(stack.components->enchantments, hasLevel)) ||
+         (itemHasComponent(stack, kStoredEnchantments) &&
+          std::ranges::any_of(stack.components->storedEnchantments, hasLevel));
 }
 
 void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {

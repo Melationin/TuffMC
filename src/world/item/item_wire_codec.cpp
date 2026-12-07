@@ -1,13 +1,18 @@
 #include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/item/potion.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 
 namespace tuff::net {
 namespace {
@@ -21,37 +26,73 @@ std::string canonicalIdStr(std::string_view id) {
 }
 
 
-void writeWireTextComponent(Writer &out, const std::string &text) {
-  if (text.size() > std::numeric_limits<std::uint16_t>::max())
-    throw ProtocolError("NBT string too long");
-  out.u8(8);
-  out.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(text.size())));
-  out.raw({reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
+void writeWireNbtTag(Writer &w, const nbt::Tag &tag);
+bool readWireTextComponentTag(Reader &cr, nbt::Tag &out);
+
+void writeWireTextComponent(Writer &out, std::string_view text,
+                            const nbt::Tag *rich = nullptr) {
+  if (rich) {
+    writeWireNbtTag(out, *rich);
+  } else {
+    writeWireNbtTag(out, nbt::Tag::makeString(text));
+  }
 }
 
-bool readTextComponentString(Reader &cr, std::string &out) {
-  std::size_t consumed = 0;
-  nbt::Tag tag;
-  try {
-    tag = nbt::readNetworkAny(cr.data.subspan(cr.pos), &consumed);
-  } catch (const nbt::Error &) {
-    return false;
-  } catch (const std::bad_alloc &) {
-    return false;
+const nbt::Tag &unwrapNbtListEntry(const nbt::Tag &entry) {
+  if (entry.isCompound() && entry.asCompound().size() == 1) {
+    if (const auto *inner = entry.get(""))
+      return *inner;
   }
-  cr.pos += consumed;
+  return entry;
+}
+
+void appendPlainText(const nbt::Tag &tag, std::string &out, int depth = 0) {
+  if (depth >= 64)
+    return;
   if (tag.isString()) {
-    out = tag.asString();
-    return true;
-  }
-  if (tag.isCompound()) {
-    const nbt::Tag *textTag = tag.get("text");
-    if (textTag && textTag->isString() && tag.asCompound().size() == 1) {
-      out = textTag->asString();
-      return true;
+    out.append(tag.asStringView());
+  } else if (tag.isList()) {
+    for (const nbt::Tag &entry : tag.asList())
+      appendPlainText(unwrapNbtListEntry(entry), out, depth + 1);
+  } else if (tag.isCompound()) {
+    for (std::string_view key : {"text", "fallback", "translate", "selector",
+                                 "keybind", "nbt"}) {
+      if (const auto text = nbt_util::getString(tag, key)) {
+        out.append(*text);
+        break;
+      }
     }
+    if (const auto *extra = tag.get("extra"); extra && extra->isList())
+      appendPlainText(*extra, out, depth + 1);
   }
-  return false;
+}
+
+bool readTextComponentString(Reader &cr, std::string &out,
+                             std::optional<nbt::Tag> *rich = nullptr) {
+  nbt::Tag tag;
+  if (!readWireTextComponentTag(cr, tag))
+    return false;
+  appendPlainText(tag, out);
+  if (rich) {
+    if (tag.isString())
+      rich->reset();
+    else
+      rich->emplace(std::move(tag));
+  }
+  return true;
+}
+
+template <typename T>
+const T *optionalPageAt(const std::vector<std::optional<T>> &pages, std::size_t i) {
+  return i < pages.size() && pages[i] ? &*pages[i] : nullptr;
+}
+
+void writeFilteredString(Writer &w, std::string_view raw,
+                         const std::string *filtered) {
+  w.string(raw);
+  w.bool_(filtered != nullptr);
+  if (filtered)
+    w.string(*filtered);
 }
 
 void writeMobEffectDetails(Writer &w, const MobEffectInstance &eff) {
@@ -135,7 +176,7 @@ void decodeMaxDamageWire(Reader &cr, const Registry &, ItemComponentData &out,
 // ---- 3: damage -------------------------------------------------------------
 void encodeDamageWire(const Registry &, const ItemComponentData &c,
                       std::vector<std::pair<int, Writer>> &out) {
-  if (c.damage <= 0)
+  if (c.damage <= 0 && !c.hasExplicitDamage)
     return;
   Writer w;
   w.varInt(c.damage);
@@ -144,6 +185,7 @@ void encodeDamageWire(const Registry &, const ItemComponentData &c,
 void decodeDamageWire(Reader &cr, const Registry &, ItemComponentData &out,
                       bool &, int) {
   out.damage = std::max(0, cr.varInt());
+  out.hasExplicitDamage = out.damage == 0;
 }
 
 // ---- 4: unbreakable --------------------------------------------------------
@@ -161,16 +203,17 @@ void decodeUnbreakableWire(Reader &, const Registry &, ItemComponentData &out,
 // ---- 6: custom_name --------------------------------------------------------
 void encodeCustomNameWire(const Registry &, const ItemComponentData &c,
                           std::vector<std::pair<int, Writer>> &out) {
-  if (!c.customName || c.customName->empty())
+  if (!c.customName && !c.customNameTag)
     return;
   Writer w;
-  writeWireTextComponent(w, *c.customName);
+  writeWireTextComponent(w, c.customName ? std::string_view(*c.customName) : "",
+                         c.customNameTag ? &*c.customNameTag : nullptr);
   out.emplace_back(6, std::move(w));
 }
 void decodeCustomNameWire(Reader &cr, const Registry &, ItemComponentData &out,
                           bool &hasUnsupported, int) {
   std::string text;
-  if (readTextComponentString(cr, text))
+  if (readTextComponentString(cr, text, &out.customNameTag))
     out.customName = std::move(text);
   else
     hasUnsupported = true;
@@ -179,16 +222,17 @@ void decodeCustomNameWire(Reader &cr, const Registry &, ItemComponentData &out,
 // ---- 9: item_name ----------------------------------------------------------
 void encodeItemNameWire(const Registry &, const ItemComponentData &c,
                         std::vector<std::pair<int, Writer>> &out) {
-  if (!c.itemName || c.itemName->empty())
+  if (!c.itemName && !c.itemNameTag)
     return;
   Writer w;
-  writeWireTextComponent(w, *c.itemName);
+  writeWireTextComponent(w, c.itemName ? std::string_view(*c.itemName) : "",
+                         c.itemNameTag ? &*c.itemNameTag : nullptr);
   out.emplace_back(9, std::move(w));
 }
 void decodeItemNameWire(Reader &cr, const Registry &, ItemComponentData &out,
                         bool &hasUnsupported, int) {
   std::string text;
-  if (readTextComponentString(cr, text))
+  if (readTextComponentString(cr, text, &out.itemNameTag))
     out.itemName = std::move(text);
   else
     hasUnsupported = true;
@@ -245,6 +289,8 @@ void encodeEnchantmentsWire(const Registry &registry, const ItemComponentData &c
 void decodeEnchantmentsWire(Reader &cr, const Registry &registry,
                             ItemComponentData &out, bool &hasUnsupported, int) {
   decodeEnchantmentMap(cr, registry, out.enchantments, hasUnsupported);
+  if (!hasUnsupported && out.enchantments.empty())
+    out.extraComponents["minecraft:enchantments"] = nbt::Tag::makeCompound();
 }
 
 // ---- 19: repair_cost -------------------------------------------------------
@@ -301,6 +347,8 @@ void decodeStoredEnchantmentsWire(Reader &cr, const Registry &registry,
                                   ItemComponentData &out, bool &hasUnsupported,
                                   int) {
   decodeEnchantmentMap(cr, registry, out.storedEnchantments, hasUnsupported);
+  if (!hasUnsupported && out.storedEnchantments.empty())
+    out.extraComponents["minecraft:stored_enchantments"] = nbt::Tag::makeCompound();
 }
 
 // ---- 44: dyed_color --------------------------------------------------------
@@ -365,6 +413,10 @@ void decodeMapPostProcessingWire(Reader &cr, const Registry &,
 }
 
 // ---- 49 / 50: charged_projectiles / bundle_contents ------------------------
+void writeStackComponentPatch(Writer &out, const Registry &registry,
+                              const ItemStack &stack);
+void attachWirePatch(ItemStack &stack, ItemComponentData data);
+
 void writeNestedStackList(const Registry &registry,
                           const std::vector<ItemStack> &stacks, int compId,
                           std::vector<std::pair<int, Writer>> &out) {
@@ -382,12 +434,7 @@ void writeNestedStackList(const Registry &registry,
   for (const ItemStack *entry : nonEmpty) {
     w.varInt(registry.itemId(entry->item()));
     w.varInt(entry->count);
-    if (entry->components) {
-      writeComponentPatch(w, registry, *entry->components);
-    } else {
-      w.varInt(0);
-      w.varInt(0);
-    }
+    writeStackComponentPatch(w, registry, *entry);
   }
   out.emplace_back(compId, std::move(w));
 }
@@ -405,8 +452,7 @@ void readNestedComponents(Reader &cr, const Registry &registry,
   decodeComponentPatchImpl(cr, registry, false, subComp, subUnsup, depth + 1);
   if (subUnsup)
     hasUnsupported = true;
-  if (!subComp.empty())
-    sub = withItemComponents(std::move(sub), std::move(subComp));
+  attachWirePatch(sub, std::move(subComp));
 }
 
 /// 读取「物品数字 ID + 数量 >0」并构造子物品栈；越界返回 false 并标记不支持。
@@ -450,6 +496,8 @@ void decodeChargedProjectilesWire(Reader &cr, const Registry &registry,
                                   int depth) {
   decodeNestedStackList(cr, registry, out.chargedProjectiles, hasUnsupported,
                         depth, 64);
+  if (!hasUnsupported && out.chargedProjectiles.empty())
+    out.extraComponents["minecraft:charged_projectiles"] = nbt::Tag::makeList();
 }
 
 void encodeBundleContentsWire(const Registry &registry,
@@ -463,6 +511,8 @@ void decodeBundleContentsWire(Reader &cr, const Registry &registry,
                               int depth) {
   decodeNestedStackList(cr, registry, out.bundleContents, hasUnsupported, depth,
                         256);
+  if (!hasUnsupported && out.bundleContents.empty())
+    out.extraComponents["minecraft:bundle_contents"] = nbt::Tag::makeList();
 }
 
 // ---- 51: potion_contents ---------------------------------------------------
@@ -531,20 +581,24 @@ void decodePotionContentsWire(Reader &cr, const Registry &,
   const bool hasCustomName = cr.bool_();
   if (hasCustomName)
     out.potionCustomName = cr.string();
+  if (!hasPotion && !hasCustomColor && customEffectCount == 0 && !hasCustomName)
+    out.extraComponents["minecraft:potion_contents"] = nbt::Tag::makeCompound();
 }
 
 // ---- 54: writable_book_content ---------------------------------------------
 void encodeWritableBookWire(const Registry &, const ItemComponentData &c,
                             std::vector<std::pair<int, Writer>> &out) {
-  if (c.writableBookPages.empty())
+  const std::size_t limit = std::min<std::size_t>(
+      100, std::max(c.writableBookPages.size(), c.writableBookFilteredPages.size()));
+  if (limit == 0)
     return;
   Writer w;
-  const std::size_t limit =
-      std::min<std::size_t>(c.writableBookPages.size(), 100);
   w.varInt(static_cast<int>(limit));
   for (std::size_t i = 0; i < limit; ++i) {
-    w.string(c.writableBookPages[i]);
-    w.bool_(false);
+    const std::string_view raw = i < c.writableBookPages.size()
+                                     ? std::string_view(c.writableBookPages[i])
+                                     : std::string_view{};
+    writeFilteredString(w, raw, optionalPageAt(c.writableBookFilteredPages, i));
   }
   out.emplace_back(54, std::move(w));
 }
@@ -556,11 +610,15 @@ void decodeWritableBookWire(Reader &cr, const Registry &,
     return;
   }
   for (int i = 0; i < n; ++i) {
-    std::string raw = cr.string(1024 * 3);
-    if (cr.bool_())
-      (void)cr.string(1024 * 3);
-    out.writableBookPages.push_back(std::move(raw));
+    out.writableBookPages.push_back(cr.string(1024 * 3));
+    if (cr.bool_()) {
+      if (out.writableBookFilteredPages.empty())
+        out.writableBookFilteredPages.resize(static_cast<std::size_t>(n));
+      out.writableBookFilteredPages[static_cast<std::size_t>(i)] = cr.string(1024 * 3);
+    }
   }
+  if (n == 0)
+    out.extraComponents["minecraft:writable_book_content"] = nbt::Tag::makeCompound();
 }
 
 // ---- 55: written_book_content ----------------------------------------------
@@ -570,14 +628,20 @@ void encodeWrittenBookWire(const Registry &, const ItemComponentData &c,
     return;
   const WrittenBookContent &wb = *c.writtenBookContent;
   Writer w;
-  w.string(wb.title);
-  w.bool_(false);
+  writeFilteredString(w, wb.title, wb.filteredTitle ? &*wb.filteredTitle : nullptr);
   w.string(wb.author);
   w.varInt(std::clamp(wb.generation, 0, 3));
-  w.varInt(static_cast<int>(wb.pages.size()));
-  for (const std::string &page : wb.pages) {
-    writeWireTextComponent(w, page);
-    w.bool_(false);
+  const auto pageCount = std::max(
+      {wb.pages.size(), wb.rawPageTags.size(), wb.filteredPageTags.size()});
+  w.varInt(static_cast<int>(pageCount));
+  for (std::size_t i = 0; i < pageCount; ++i) {
+    const std::string_view raw = i < wb.pages.size() ? std::string_view(wb.pages[i])
+                                                    : std::string_view{};
+    writeWireTextComponent(w, raw, optionalPageAt(wb.rawPageTags, i));
+    const nbt::Tag *filtered = optionalPageAt(wb.filteredPageTags, i);
+    w.bool_(filtered != nullptr);
+    if (filtered)
+      writeWireNbtTag(w, *filtered);
   }
   w.bool_(wb.resolved);
   out.emplace_back(55, std::move(w));
@@ -587,7 +651,7 @@ void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
   WrittenBookContent wb;
   wb.title = cr.string(32 * 3);
   if (cr.bool_())
-    (void)cr.string(32 * 3);
+    wb.filteredTitle = cr.string(32 * 3);
   wb.author = cr.string();
   wb.generation = cr.varInt();
   if (wb.generation < 0 || wb.generation > 3) {
@@ -602,16 +666,25 @@ void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
   wb.pages.reserve(static_cast<std::size_t>(pageCount));
   for (int i = 0; i < pageCount; ++i) {
     std::string page;
-    if (!readTextComponentString(cr, page)) {
+    std::optional<nbt::Tag> raw;
+    if (!readTextComponentString(cr, page, &raw)) {
       hasUnsupported = true;
       return;
     }
+    if (raw) {
+      if (wb.rawPageTags.empty())
+        wb.rawPageTags.resize(static_cast<std::size_t>(pageCount));
+      wb.rawPageTags[static_cast<std::size_t>(i)] = std::move(raw);
+    }
     if (cr.bool_()) {
-      std::string filtered;
-      if (!readTextComponentString(cr, filtered)) {
+      nbt::Tag filtered;
+      if (!readWireTextComponentTag(cr, filtered)) {
         hasUnsupported = true;
         return;
       }
+      if (wb.filteredPageTags.empty())
+        wb.filteredPageTags.resize(static_cast<std::size_t>(pageCount));
+      wb.filteredPageTags[static_cast<std::size_t>(i)] = std::move(filtered);
     }
     wb.pages.push_back(std::move(page));
   }
@@ -932,12 +1005,7 @@ void encodeContainerWire(const Registry &registry, const ItemComponentData &c,
     w.bool_(true);
     w.varInt(registry.itemId(sub.item()));
     w.varInt(sub.count);
-    if (sub.components) {
-      writeComponentPatch(w, registry, *sub.components);
-    } else {
-      w.varInt(0);
-      w.varInt(0);
-    }
+    writeStackComponentPatch(w, registry, sub);
   }
   out.emplace_back(75, std::move(w));
 }
@@ -950,6 +1018,8 @@ void decodeContainerWire(Reader &cr, const Registry &registry,
     return;
   }
   out.containerItems.resize(static_cast<std::size_t>(n));
+  if (n == 0)
+    out.extraComponents["minecraft:container"] = nbt::Tag::makeList();
   for (int j = 0; j < n; ++j) {
     if (!cr.bool_())
       continue;
@@ -981,6 +1051,8 @@ void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
     hasUnsupported = true;
     return;
   }
+  if (n == 0)
+    out.extraComponents["minecraft:block_state"] = nbt::Tag::makeCompound();
   for (int j = 0; j < n; ++j) {
     std::string k = cr.string();
     std::string v = cr.string();
@@ -3422,8 +3494,11 @@ std::optional<float> getFloatField(const nbt::Tag &compound,
 }
 
 void writeWireNbtTag(Writer &w, const nbt::Tag &tag) {
-  const Bytes bytes = nbt::writeNetworkAny(tag);
-  w.raw(bytes);
+  try {
+    w.raw(nbt::writeNetworkAny(tag));
+  } catch (const nbt::Error &error) {
+    throw ProtocolError(error.what());
+  }
 }
 
 void writeWireNbtCompound(Writer &w, const nbt::Tag &tag) {
@@ -4344,13 +4419,6 @@ bool encodeSingleExactComponentTag(const Registry &registry,
     return false;
   outCid = *cid;
 
-  // 26.1 非 networkSynchronized 组件若出现在精确谓词中，通过 NBT 载荷编码。
-  if (*cid == 0 || *cid == 22 || *cid == 47 || *cid == 57 || *cid == 66 ||
-      *cid == 78 || *cid == 79) {
-    writeWireNbtTag(outPayload, val);
-    return true;
-  }
-
   nbt::Tag fakeStack = nbt_util::compoundTag();
   nbt_util::putTag(fakeStack, "id", nbt_util::strTag("minecraft:stone"));
   nbt_util::putTag(fakeStack, "count", nbt_util::int32Tag(1));
@@ -4402,16 +4470,6 @@ bool decodeSingleExactComponentTag(Reader &cr, const Registry &registry,
   if (cname.empty()) {
     hasUnsupported = true;
     return false;
-  }
-  if (cid == 0 || cid == 22 || cid == 47 || cid == 57 || cid == 66 ||
-      cid == 78 || cid == 79) {
-    nbt::Tag val;
-    if (!readWireNbtTag(cr, val)) {
-      hasUnsupported = true;
-      return false;
-    }
-    nbt_util::putTag(exactCompound, std::string(cname), std::move(val));
-    return true;
   }
   ItemComponentData tmp;
   if (!decodeSingleWireComponent(cid, cr, registry, tmp, hasUnsupported,
@@ -5149,12 +5207,7 @@ void encodeUseRemainderWire(const Registry &registry,
   Writer w;
   w.varInt(registry.itemId(sub.item()));
   w.varInt(sub.count);
-  if (sub.components) {
-    writeComponentPatch(w, registry, *sub.components);
-  } else {
-    w.varInt(0);
-    w.varInt(0);
-  }
+  writeStackComponentPatch(w, registry, sub);
   out.emplace_back(25, std::move(w));
 }
 void decodeUseRemainderWire(Reader &cr, const Registry &registry,
@@ -7069,8 +7122,67 @@ void decodeShulkerColorWire(Reader &cr, const Registry &,
                   hasUnsupported);
 }
 
-/// 全部 103 个网络同步 DataComponents 的 Wire 描述表（按协议 775 数值 ID 升序）。
-constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
+std::optional<nbt::Tag> parseCustomDataString(const nbt::Tag &tag) {
+  command::StringReader reader(tag.asStringView());
+  reader.skipWhitespace();
+  auto compound = command::parseSnbtCompound(reader);
+  reader.skipWhitespace();
+  return reader.canRead() ? std::nullopt : std::move(compound);
+}
+
+template <int Id, std::uint8_t Type = 10>
+void encodeNbtComponentWire(const Registry &, const ItemComponentData &c,
+                             std::vector<std::pair<int, Writer>> &out) {
+  const auto it = c.extraComponents.find(std::string(dataComponentNameById(Id)));
+  if (it == c.extraComponents.end())
+    return;
+  const nbt::Tag *value = &it->second;
+  std::optional<nbt::Tag> canonical;
+  if constexpr (Id == 0) {
+    if (value->isString()) {
+      canonical = parseCustomDataString(*value);
+      if (!canonical)
+        return;
+      value = &*canonical;
+    }
+  }
+  if (value->type() != Type)
+    return;
+  Writer w;
+  if constexpr (Id == 22)
+    writeWireNbtTag(w, nbt::Tag::makeCompound());
+  else
+    writeWireNbtTag(w, *value);
+  out.emplace_back(Id, std::move(w));
+}
+
+template <int Id, std::uint8_t Type = 10>
+void decodeNbtComponentWire(Reader &cr, const Registry &, ItemComponentData &out,
+                             bool &hasUnsupported, int) {
+  nbt::Tag tag;
+  if (!readWireNbtTag(cr, tag)) {
+    hasUnsupported = true;
+    return;
+  }
+  if constexpr (Id == 0) {
+    if (tag.isString()) {
+      if (auto compound = parseCustomDataString(tag))
+        tag = std::move(*compound);
+    }
+  }
+  if (tag.type() != Type) {
+    hasUnsupported = true;
+    return;
+  }
+  if constexpr (Id == 22)
+    tag = nbt::Tag::makeCompound();
+  out.extraComponents[std::string(dataComponentNameById(Id))] = std::move(tag);
+}
+
+// DataComponentType.Builder falls back to a registry-aware NBT codec when
+// no explicit stream codec is registered (0, 22, 47, 57, 66, 78, 79).
+constexpr std::array<ComponentWireCodecEntry, 110> kComponentWireTable{{
+    {0, encodeNbtComponentWire<0>, decodeNbtComponentWire<0>},
     {1, encodeMaxStackSizeWire, decodeMaxStackSizeWire},
     {2, encodeMaxDamageWire, decodeMaxDamageWire},
     {3, encodeDamageWire, decodeDamageWire},
@@ -7092,6 +7204,7 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {19, encodeRepairCostWire, decodeRepairCostWire},
     {20, encodeCreativeSlotLockWire, decodeCreativeSlotLockWire},
     {21, encodeEnchantmentGlintOverrideWire, decodeEnchantmentGlintOverrideWire},
+    {22, encodeNbtComponentWire<22>, decodeNbtComponentWire<22>},
     {23, encodeFoodWire, decodeFoodWire},
     {24, encodeConsumableWire, decodeConsumableWire},
     {25, encodeUseRemainderWire, decodeUseRemainderWire},
@@ -7116,6 +7229,7 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {44, encodeDyedColorWire, decodeDyedColorWire},
     {45, encodeMapColorWire, decodeMapColorWire},
     {46, encodeMapIdWire, decodeMapIdWire},
+    {47, encodeNbtComponentWire<47>, decodeNbtComponentWire<47>},
     {48, encodeMapPostProcessingWire, decodeMapPostProcessingWire},
     {49, encodeChargedProjectilesWire, decodeChargedProjectilesWire},
     {50, encodeBundleContentsWire, decodeBundleContentsWire},
@@ -7125,6 +7239,7 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {54, encodeWritableBookWire, decodeWritableBookWire},
     {55, encodeWrittenBookWire, decodeWrittenBookWire},
     {56, encodeTrimWire, decodeTrimWire},
+    {57, encodeNbtComponentWire<57>, decodeNbtComponentWire<57>},
     {58, encodeEntityDataWire, decodeEntityDataWire},
     {59, encodeBucketEntityDataWire, decodeBucketEntityDataWire},
     {60, encodeBlockEntityDataWire, decodeBlockEntityDataWire},
@@ -7133,6 +7248,7 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {63, encodeOminousBottleAmplifierWire, decodeOminousBottleAmplifierWire},
     {64, encodeJukeboxPlayableWire, decodeJukeboxPlayableWire},
     {65, encodeProvidesBannerPatternsWire, decodeProvidesBannerPatternsWire},
+    {66, encodeNbtComponentWire<66, 9>, decodeNbtComponentWire<66, 9>},
     {67, encodeLodestoneTrackerWire, decodeLodestoneTrackerWire},
     {68, encodeFireworkExplosionWire, decodeFireworkExplosionWire},
     {69, encodeFireworksWire, decodeFireworksWire},
@@ -7144,6 +7260,8 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {75, encodeContainerWire, decodeContainerWire},
     {76, encodeBlockStateWire, decodeBlockStateWire},
     {77, encodeBeesWire, decodeBeesWire},
+    {78, encodeNbtComponentWire<78>, decodeNbtComponentWire<78>},
+    {79, encodeNbtComponentWire<79>, decodeNbtComponentWire<79>},
     {80, encodeBreakSoundWire, decodeBreakSoundWire},
     {81, encodeVillagerVariantWire, decodeVillagerVariantWire},
     {82, encodeWolfVariantWire, decodeWolfVariantWire},
@@ -7176,8 +7294,8 @@ constexpr std::array<ComponentWireCodecEntry, 103> kComponentWireTable{{
     {109, encodeShulkerColorWire, decodeShulkerColorWire},
 }};
 
-constexpr std::array<int, 103> kComponentWireIds = [] {
-  std::array<int, 103> ids{};
+constexpr auto kComponentWireIds = [] {
+  std::array<int, kComponentWireTable.size()> ids{};
   for (std::size_t i = 0; i < kComponentWireTable.size(); ++i)
     ids[i] = kComponentWireTable[i].protocolId;
   return ids;
@@ -7255,14 +7373,137 @@ bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
   return true;
 }
 
+bool hasWirePrototypeComponent(const Item &item, int id) {
+  // Item-specific prototypes from Items.java that the core lookup omits.
+  if (id == 52 && &item == &Items::TIPPED_ARROW)
+    return true;
+  const std::string_view name = item.shortName();
+  if (id == 64)
+    return name.starts_with("music_disc_");
+  if (id == 75) {
+    return name == "shulker_box" || name.ends_with("_shulker_box") ||
+           name.ends_with("_shelf") || name == "chiseled_bookshelf" ||
+           name == "decorated_pot" || name == "chest" ||
+           name == "trapped_chest" || name == "furnace" || name == "hopper" ||
+           name == "dispenser" || name == "dropper" || name == "crafter" ||
+           name == "brewing_stand" || name == "barrel" || name == "smoker" ||
+           name == "blast_furnace" || name == "campfire" || name == "soul_campfire";
+  }
+  return itemPrototypeHasComponent(item, dataComponentNameById(id));
+}
+
+std::uint8_t emptyComponentTagType(int id) {
+  switch (id) {
+  case 13:
+  case 42:
+  case 51:
+  case 54:
+  case 76:
+    return 10;
+  case 49:
+  case 50:
+  case 75:
+    return 9;
+  default:
+    return 0;
+  }
+}
+
+bool isExplicitEmptyComponent(int id, const nbt::Tag &tag) {
+  const auto type = emptyComponentTagType(id);
+  return (type == 10 && tag.isCompound() && tag.asCompound().empty()) ||
+         (type == 9 && tag.isList() && tag.asList().empty());
+}
+
+bool hasEmptyWirePrototype(const Item &item, int id) {
+  switch (id) {
+  case 13:
+  case 42:
+  case 49:
+  case 50:
+  case 51:
+  case 54:
+  case 75:
+    return hasWirePrototypeComponent(item, id);
+  default:
+    return false;
+  }
+}
+
+bool matchesWirePrototype(const Item &item, int id, const nbt::Tag &value) {
+  if (id == 18 && value.isCompound()) {
+    const auto *hidden = value.get("hidden_components");
+    return !nbt_util::getBool(value, "hide_tooltip").value_or(false) &&
+           (!hidden || (hidden->isList() && hidden->asList().empty()));
+  }
+  if (id == 52) {
+    const auto scale = tagAsFloat(value);
+    return (&item == &Items::TIPPED_ARROW && scale == 0.125f) ||
+           (&item == &Items::LINGERING_POTION && scale == 0.25f);
+  }
+  return false;
+}
+
+std::vector<int> wireRemovalIds(const ItemComponentData &components,
+                                 const Item *item) {
+  std::vector<int> ids;
+  ids.reserve(components.removedComponents.size());
+  for (const auto &name : components.removedComponents) {
+    if (const auto id = dataComponentIdByName(name);
+        id && (!item || hasWirePrototypeComponent(*item, *id)))
+      ids.push_back(*id);
+  }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
+void attachWirePatch(ItemStack &stack, ItemComponentData data) {
+  if (stack.empty() || data.empty())
+    return;
+  const Item &item = *stack.item();
+  std::erase_if(data.removedComponents, [&](const std::string &name) {
+    const auto id = dataComponentIdByName(name);
+    return !id || !hasWirePrototypeComponent(item, *id);
+  });
+  std::erase_if(data.extraComponents, [&](const auto &entry) {
+    const auto id = dataComponentIdByName(entry.first);
+    return id && (matchesWirePrototype(item, *id, entry.second) ||
+                  (isExplicitEmptyComponent(*id, entry.second) &&
+                   hasEmptyWirePrototype(item, *id)));
+  });
+  if (data.damage == 0 && item.maxDamage() > 0)
+    data.hasExplicitDamage = false;
+  if (!data.empty())
+    stack.components = std::make_shared<ItemComponentData>(std::move(data));
+}
+
 } // namespace
 
 void encodeItemComponents(const Registry &registry,
                           const ItemComponentData &c,
                           std::vector<std::pair<int, Writer>> &encoded) {
   // 26.1 DataComponentType 数字 ID 的序列化顺序由 kComponentWireTable 固定（协议 ID 升序）。
-  for (const ComponentWireCodecEntry &entry : kComponentWireTable)
+  for (const ComponentWireCodecEntry &entry : kComponentWireTable) {
+    const auto before = encoded.size();
     entry.encode(registry, c, encoded);
+    const int id = entry.protocolId;
+    if (encoded.size() != before || c.extraComponents.empty() ||
+        !emptyComponentTagType(id))
+      continue;
+    const auto it = c.extraComponents.find(std::string(dataComponentNameById(id)));
+    if (it != c.extraComponents.end() && isExplicitEmptyComponent(id, it->second)) {
+      Writer w;
+      if (id == 51) {
+        w.bool_(false);
+        w.bool_(false);
+      }
+      w.varInt(0);
+      if (id == 51)
+        w.bool_(false);
+      encoded.emplace_back(id, std::move(w));
+    }
+  }
   if (!c.removedComponents.empty() && !encoded.empty()) {
     std::erase_if(encoded, [&](const auto &entry) {
       const std::string_view name = dataComponentNameById(entry.first);
@@ -7291,25 +7532,28 @@ void writeExactComponents(Writer &out, const Registry &registry,
   }
 }
 
-void writeComponentPatch(Writer &out, const Registry &registry,
-                         const ItemComponentData &c) {
+namespace {
+
+void writeComponentPatchForItem(Writer &out, const Registry &registry,
+                                const ItemComponentData &c, const Item *item) {
   std::vector<std::pair<int, Writer>> encoded;
   encodeItemComponents(registry, c, encoded);
-  std::vector<int> removedIds;
-  if (!c.removedComponents.empty()) {
-    removedIds.reserve(c.removedComponents.size());
-    for (const std::string &name : c.removedComponents) {
-      if (const auto cid = dataComponentIdByName(name))
-        removedIds.push_back(*cid);
-    }
-    std::sort(removedIds.begin(), removedIds.end());
-    removedIds.erase(std::unique(removedIds.begin(), removedIds.end()),
-                     removedIds.end());
-  }
-  if (!removedIds.empty() && !encoded.empty()) {
+  const auto removedIds = wireRemovalIds(c, item);
+  if (item) {
     std::erase_if(encoded, [&](const auto &entry) {
-      return std::binary_search(removedIds.begin(), removedIds.end(),
-                                entry.first);
+      const int id = entry.first;
+      if (id == 3)
+        return c.damage == 0 && item->maxDamage() > 0;
+      if (id == 18 || id == 52) {
+        const auto it = c.extraComponents.find(std::string(dataComponentNameById(id)));
+        if (it != c.extraComponents.end() && matchesWirePrototype(*item, id, it->second))
+          return true;
+      }
+      const auto &bytes = entry.second.data;
+      const std::size_t emptySize = id == 51 ? 4 : 1;
+      return bytes.size() == emptySize &&
+             std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0; }) &&
+             hasEmptyWirePrototype(*item, id);
     });
   }
   out.varInt(static_cast<int>(encoded.size()));
@@ -7322,6 +7566,23 @@ void writeComponentPatch(Writer &out, const Registry &registry,
     out.varInt(cid);
 }
 
+void writeStackComponentPatch(Writer &out, const Registry &registry,
+                              const ItemStack &stack) {
+  if (stack.components) {
+    writeComponentPatchForItem(out, registry, *stack.components, stack.item());
+  } else {
+    out.varInt(0);
+    out.varInt(0);
+  }
+}
+
+} // namespace
+
+void writeComponentPatch(Writer &out, const Registry &registry,
+                         const ItemComponentData &c) {
+  writeComponentPatchForItem(out, registry, c, nullptr);
+}
+
 void writeItemStack(Writer &out, const Registry &registry,
                     const ItemStack &item) {
   if (item.empty()) {
@@ -7330,29 +7591,7 @@ void writeItemStack(Writer &out, const Registry &registry,
   }
   out.varInt(item.count);
   out.varInt(registry.itemId(item.item()));
-  if (item.components) {
-    if (!item.components->removedComponents.empty() && item.item()) {
-      bool hasRedundant = false;
-      for (const std::string &rem : item.components->removedComponents) {
-        if (!itemPrototypeHasComponent(*item.item(), rem)) {
-          hasRedundant = true;
-          break;
-        }
-      }
-      if (hasRedundant) {
-        ItemComponentData normalized = *item.components;
-        std::erase_if(normalized.removedComponents, [&](const std::string &rem) {
-          return !itemPrototypeHasComponent(*item.item(), rem);
-        });
-        writeComponentPatch(out, registry, normalized);
-        return;
-      }
-    }
-    writeComponentPatch(out, registry, *item.components);
-  } else {
-    out.varInt(0);
-    out.varInt(0);
-  }
+  writeStackComponentPatch(out, registry, item);
 }
 
 bool decodeComponentPatch(Reader &in, const Registry &registry, bool delimited,
@@ -7383,8 +7622,7 @@ ItemStack readItemStack(Reader &in, const Registry &registry) {
   // 返回 false 表示载荷无法完整解析（未知组件/越界），此时读取位置已不可信。
   if (!decodeComponentPatch(in, registry, /*delimited=*/false, compData))
     throw ProtocolError("unsupported item components");
-  if (!compData.empty())
-    item = withItemComponents(std::move(item), std::move(compData));
+  attachWirePatch(item, std::move(compData));
   return item;
 }
 
@@ -7698,6 +7936,9 @@ std::int32_t hashMobEffectInstance(const MobEffectInstance &eff) {
   return hashMobEffectDetailsMapEntries(eff, entries);
 }
 
+HashedPatchMap hashComponentPatch(const Registry &registry,
+                                  const ItemComponentData &c, const Item *item);
+
 std::int32_t hashItemStackTemplate(const Registry &registry,
                                    const ItemStack &sub) {
   std::vector<std::pair<std::int32_t, std::int32_t>> entries;
@@ -7710,14 +7951,7 @@ std::int32_t hashItemStackTemplate(const Registry &registry,
                          hash_ops::intVal(sub.count));
   }
   if (sub.components) {
-    HashedPatchMap subPatch =
-        hashItemComponents(registry, *sub.components);
-    if (sub.item() && !subPatch.removedComponents.empty()) {
-      std::erase_if(subPatch.removedComponents, [&](int cid) {
-        const std::string_view cname = dataComponentNameById(cid);
-        return cname.empty() || !itemPrototypeHasComponent(*sub.item(), cname);
-      });
-    }
+    const auto subPatch = hashComponentPatch(registry, *sub.components, sub.item());
     if (!subPatch.addedComponents.empty() ||
         !subPatch.removedComponents.empty()) {
       std::vector<std::pair<std::int32_t, std::int32_t>> compEntries;
@@ -7772,7 +8006,7 @@ std::optional<std::int32_t> hashNbtTag(const nbt::Tag &tag, int depth = 0) {
     const auto &items = tag.asList();
     elems.reserve(items.size());
     for (const auto &el : items) {
-      auto h = hashNbtTag(el, depth + 1);
+      auto h = hashNbtTag(unwrapNbtListEntry(el), depth + 1);
       if (!h)
         return std::nullopt;
       elems.push_back(*h);
@@ -7796,6 +8030,218 @@ std::optional<std::int32_t> hashNbtTag(const nbt::Tag &tag, int depth = 0) {
   default:
     return std::nullopt;
   }
+}
+
+using HashEntries = std::vector<std::pair<std::int32_t, std::int32_t>>;
+
+void addHash(HashEntries &entries, std::string_view field, std::int32_t value) {
+  entries.emplace_back(hash_ops::stringVal(field), value);
+}
+
+std::int32_t hashTextComponent(const nbt::Tag &tag, int depth = 0,
+                               std::span<const std::int32_t> siblings = {});
+
+std::int32_t hashTextList(const nbt::Tag &tag, int depth) {
+  std::vector<std::int32_t> items;
+  for (const auto &entry : tag.asList())
+    items.push_back(hashTextComponent(unwrapNbtListEntry(entry), depth + 1));
+  return hash_ops::list(items);
+}
+
+std::int32_t hashTextComponent(const nbt::Tag &tag, int depth,
+                               std::span<const std::int32_t> siblings) {
+  if (depth > nbt::kMaxDepth)
+    return hash_ops::empty();
+  if (tag.isString()) {
+    const auto text = hash_ops::stringVal(tag.asStringView());
+    if (siblings.empty())
+      return text;
+    return hash_ops::map({{hash_ops::stringVal("text"), text},
+                          {hash_ops::stringVal("extra"), hash_ops::list(siblings)}});
+  }
+  if (tag.isList() && !tag.asList().empty()) {
+    const auto &list = tag.asList();
+    std::vector<std::int32_t> extra;
+    extra.reserve(list.size() - 1 + siblings.size());
+    for (std::size_t i = 1; i < list.size(); ++i)
+      extra.push_back(hashTextComponent(unwrapNbtListEntry(list[i]), depth + 1));
+    extra.insert(extra.end(), siblings.begin(), siblings.end());
+    return hashTextComponent(unwrapNbtListEntry(list.front()), depth + 1, extra);
+  }
+  if (!tag.isCompound())
+    return hashNbtTag(tag).value_or(hash_ops::empty());
+  HashEntries fields;
+  for (const auto &[key, value] : tag.asCompound()) {
+    if (key == "type")
+      continue; // The persistent component codec emits the inferred form.
+    if (key == "bold" || key == "italic" || key == "underlined" ||
+        key == "strikethrough" || key == "obfuscated") {
+      addHash(fields, key, hash_ops::boolean(value.asNumber() != 0));
+    } else if (key == "extra" && !siblings.empty()) {
+      continue;
+    } else if ((key == "extra" || key == "with") && value.isList()) {
+      if (!value.asList().empty())
+        addHash(fields, key, hashTextList(value, depth));
+    } else if (key == "separator") {
+      addHash(fields, key, hashTextComponent(value, depth + 1));
+    } else if (const auto hash = hashNbtTag(value, depth + 1)) {
+      addHash(fields, key, *hash);
+    }
+  }
+  if (!siblings.empty()) {
+    const auto *existing = tag.get("extra");
+    std::vector<std::int32_t> extra;
+    if (existing && existing->isList()) {
+      for (const auto &entry : existing->asList())
+        extra.push_back(hashTextComponent(unwrapNbtListEntry(entry), depth + 1));
+    }
+    extra.insert(extra.end(), siblings.begin(), siblings.end());
+    addHash(fields, "extra", hash_ops::list(extra));
+  }
+  if (fields.size() == 1) {
+    if (const auto text = nbt_util::getString(tag, "text"))
+      return hash_ops::stringVal(*text);
+  }
+  return hash_ops::map(std::move(fields));
+}
+
+std::int32_t hashFilterable(std::int32_t raw,
+                            std::optional<std::int32_t> filtered = std::nullopt) {
+  HashEntries fields{{hash_ops::stringVal("raw"), raw}};
+  if (filtered)
+    addHash(fields, "filtered", *filtered);
+  return hash_ops::map(std::move(fields));
+}
+
+std::optional<std::int32_t> hashExtraComponent(int id, const nbt::Tag &tag) {
+  // These fields use typed DynamicOps calls. NbtOps stores Codec.BOOL as
+  // TAG_Byte, which hashes differently when converted as an arbitrary tag.
+  if (id == 21)
+    return hash_ops::boolean(tag.asNumber() != 0);
+  if (id == 7 || id == 52)
+    return hash_ops::floatVal(tagAsFloat(tag).value_or(0.0f));
+  if (id == 45 || id == 63)
+    return hash_ops::intVal(static_cast<std::int32_t>(tag.asNumber()));
+  if (id == 22 || id == 34)
+    return hash_ops::map({});
+  if (id == 0 && tag.isString()) {
+    const auto compound = parseCustomDataString(tag);
+    return compound ? hashNbtTag(*compound) : std::nullopt;
+  }
+  if (id == 11 && tag.isList())
+    return hashTextList(tag, 0);
+  if (id == 47 && tag.isCompound()) {
+    HashEntries markers;
+    for (const auto &[name, marker] : tag.asCompound()) {
+      const auto type = nbt_util::getString(marker, "type");
+      const auto x = nbt_util::getReal(marker, "x");
+      const auto z = nbt_util::getReal(marker, "z");
+      const auto rotation = getFloatField(marker, "rotation");
+      if (!type || !x || !z || !rotation)
+        return std::nullopt;
+      HashEntries fields;
+      addHash(fields, "type", hash_ops::stringVal(canonicalIdStr(*type)));
+      addHash(fields, "x", hash_ops::doubleVal(*x));
+      addHash(fields, "z", hash_ops::doubleVal(*z));
+      addHash(fields, "rotation", hash_ops::floatVal(*rotation));
+      addHash(markers, name, hash_ops::map(std::move(fields)));
+    }
+    return hash_ops::map(std::move(markers));
+  }
+  if (id == 57 && tag.isCompound()) {
+    HashEntries entries;
+    for (const auto &[block, property] : tag.asCompound())
+      addHash(entries, canonicalIdStr(block), hash_ops::stringVal(property.asStringView()));
+    return hash_ops::map(std::move(entries));
+  }
+  if (id == 66 && tag.isList()) {
+    std::vector<std::int32_t> recipes;
+    for (const auto &recipe : tag.asList())
+      recipes.push_back(hash_ops::stringVal(canonicalIdStr(recipe.asStringView())));
+    return hash_ops::list(recipes);
+  }
+  if ((id == 10 || id == 35 || id == 64 || id == 71 || id == 80) && tag.isString())
+    return hash_ops::stringVal(canonicalIdStr(tag.asStringView()));
+  if ((id == 5 || id == 17 || id == 18 || id == 23 || id == 29 || id == 79) &&
+      tag.isCompound()) {
+    HashEntries fields;
+    const auto addBool = [&](std::string_view key, bool fallback) {
+      const bool value = nbt_util::getBool(tag, key).value_or(fallback);
+      if (value != fallback)
+        addHash(fields, key, hash_ops::boolean(value));
+    };
+    const auto addFloat = [&](std::string_view key, float fallback) {
+      const float value = getFloatField(tag, key).value_or(fallback);
+      if (value != fallback)
+        addHash(fields, key, hash_ops::floatVal(value));
+    };
+    switch (id) {
+    case 5:
+      addBool("can_sprint", false);
+      addBool("interact_vibrations", true);
+      addFloat("speed_multiplier", 0.2f);
+      break;
+    case 17:
+      for (std::string_view key : {"floats", "flags", "strings", "colors"}) {
+        const auto *list = tag.get(key);
+        if (!list || !list->isList() || list->asList().empty())
+          continue;
+        std::vector<std::int32_t> values;
+        for (const auto &value : list->asList()) {
+          if (key == "flags")
+            values.push_back(hash_ops::boolean(value.asNumber() != 0));
+          else if (key == "floats")
+            values.push_back(hash_ops::floatVal(tagAsFloat(value).value_or(0.0f)));
+          else if (key == "colors")
+            values.push_back(hash_ops::intVal(static_cast<std::int32_t>(value.asNumber())));
+          else
+            values.push_back(hash_ops::stringVal(value.asStringView()));
+        }
+        addHash(fields, key, hash_ops::list(values));
+      }
+      break;
+    case 18:
+      addBool("hide_tooltip", false);
+      if (const auto *hidden = tag.get("hidden_components"); hidden && hidden->isList()) {
+        std::array<bool, kComponentWireTable.size()> seen{};
+        std::vector<std::int32_t> names;
+        for (const auto &value : hidden->asList()) {
+          const auto cid = dataComponentIdByName(value.asStringView());
+          if (cid && !seen[*cid]) {
+            seen[*cid] = true;
+            names.push_back(hash_ops::stringVal(dataComponentNameById(*cid)));
+          }
+        }
+        if (!names.empty())
+          addHash(fields, "hidden_components", hash_ops::list(names));
+      }
+      break;
+    case 23:
+      if (const auto n = nbt_util::getInt(tag, "nutrition"))
+        addHash(fields, "nutrition", hash_ops::intVal(static_cast<std::int32_t>(*n)));
+      if (const auto saturation = getFloatField(tag, "saturation"))
+        addHash(fields, "saturation", hash_ops::floatVal(*saturation));
+      addBool("can_always_eat", false);
+      break;
+    case 29:
+      if (const auto damage = nbt_util::getInt(tag, "item_damage_per_attack");
+          damage && *damage != 1)
+        addHash(fields, "item_damage_per_attack",
+                hash_ops::intVal(static_cast<std::int32_t>(*damage)));
+      addFloat("disable_blocking_for_seconds", 0.0f);
+      break;
+    case 79:
+      if (const auto lootTable = nbt_util::getString(tag, "loot_table"))
+        addHash(fields, "loot_table", hash_ops::stringVal(canonicalIdStr(*lootTable)));
+      if (const auto seed = nbt_util::getInt(tag, "seed"); seed && *seed != 0)
+        addHash(fields, "seed", hash_ops::longVal(*seed));
+      break;
+    }
+    return hash_ops::map(std::move(fields));
+  }
+  // TODO: Model the remaining structured persistent codecs explicitly where
+  // their typed encoding differs from the stored NBT (for example equippable).
+  return hashNbtTag(tag);
 }
 
 } // namespace
@@ -7992,20 +8438,26 @@ HashedStack readHashedStack(Reader &in) {
   return out;
 }
 
-HashedPatchMap hashItemComponents(const Registry &registry,
-                                  const ItemComponentData &c) {
+namespace {
+
+HashedPatchMap hashComponentPatch(const Registry &registry,
+                                  const ItemComponentData &c, const Item *item) {
   HashedPatchMap out;
   if (c.maxStackSize)
     out.addedComponents[1] = hash_ops::intVal(*c.maxStackSize);
   if (c.maxDamage)
     out.addedComponents[2] = hash_ops::intVal(*c.maxDamage);
-  if (c.damage > 0)
+  if (c.damage > 0 || (c.hasExplicitDamage && (!item || item->maxDamage() <= 0)))
     out.addedComponents[3] = hash_ops::intVal(c.damage);
   if (c.unbreakable)
     out.addedComponents[4] = hash_ops::map({});
-  if (c.customName)
+  if (c.customNameTag)
+    out.addedComponents[6] = hashTextComponent(*c.customNameTag);
+  else if (c.customName)
     out.addedComponents[6] = hash_ops::stringVal(*c.customName);
-  if (c.itemName)
+  if (c.itemNameTag)
+    out.addedComponents[9] = hashTextComponent(*c.itemNameTag);
+  else if (c.itemName)
     out.addedComponents[9] = hash_ops::stringVal(*c.itemName);
   auto addEnchants = [&](const std::map<std::string, int> &src, int cid) {
     if (src.empty())
@@ -8088,16 +8540,20 @@ HashedPatchMap hashItemComponents(const Registry &registry,
       out.addedComponents[51] = hash_ops::map(std::move(entries));
     }
   }
-  if (!c.writableBookPages.empty()) {
+  const std::size_t writablePageCount = std::min<std::size_t>(
+      100, std::max(c.writableBookPages.size(), c.writableBookFilteredPages.size()));
+  if (writablePageCount > 0) {
     std::vector<std::pair<std::int32_t, std::int32_t>> entries;
     std::vector<std::int32_t> pageHashes;
-    const std::size_t limit =
-        std::min<std::size_t>(c.writableBookPages.size(), 100);
-    pageHashes.reserve(limit);
-    for (std::size_t i = 0; i < limit; ++i) {
-      pageHashes.push_back(hash_ops::map(
-          {{hash_ops::stringVal("raw"),
-            hash_ops::stringVal(c.writableBookPages[i])}}));
+    pageHashes.reserve(writablePageCount);
+    for (std::size_t i = 0; i < writablePageCount; ++i) {
+      const std::string_view raw = i < c.writableBookPages.size()
+                                       ? std::string_view(c.writableBookPages[i])
+                                       : std::string_view{};
+      const auto *filtered = optionalPageAt(c.writableBookFilteredPages, i);
+      pageHashes.push_back(hashFilterable(
+          hash_ops::stringVal(raw),
+          filtered ? std::optional{hash_ops::stringVal(*filtered)} : std::nullopt));
     }
     entries.emplace_back(hash_ops::stringVal("pages"),
                          hash_ops::list(pageHashes));
@@ -8108,20 +8564,30 @@ HashedPatchMap hashItemComponents(const Registry &registry,
     std::vector<std::pair<std::int32_t, std::int32_t>> entries;
     entries.emplace_back(
         hash_ops::stringVal("title"),
-        hash_ops::map({{hash_ops::stringVal("raw"),
-                        hash_ops::stringVal(wb.title)}}));
+        hashFilterable(hash_ops::stringVal(wb.title),
+                       wb.filteredTitle
+                           ? std::optional{hash_ops::stringVal(*wb.filteredTitle)}
+                           : std::nullopt));
     entries.emplace_back(hash_ops::stringVal("author"),
                          hash_ops::stringVal(wb.author));
     if (wb.generation != 0) {
       entries.emplace_back(hash_ops::stringVal("generation"),
                            hash_ops::intVal(wb.generation));
     }
-    if (!wb.pages.empty()) {
+    const auto pageCount = std::max(
+        {wb.pages.size(), wb.rawPageTags.size(), wb.filteredPageTags.size()});
+    if (pageCount > 0) {
       std::vector<std::int32_t> pageHashes;
-      pageHashes.reserve(wb.pages.size());
-      for (const auto &page : wb.pages) {
-        pageHashes.push_back(hash_ops::map(
-            {{hash_ops::stringVal("raw"), hash_ops::stringVal(page)}}));
+      pageHashes.reserve(pageCount);
+      for (std::size_t i = 0; i < pageCount; ++i) {
+        const auto *raw = optionalPageAt(wb.rawPageTags, i);
+        const auto *filtered = optionalPageAt(wb.filteredPageTags, i);
+        const std::string_view plain = i < wb.pages.size()
+                                           ? std::string_view(wb.pages[i])
+                                           : std::string_view{};
+        pageHashes.push_back(hashFilterable(
+            raw ? hashTextComponent(*raw) : hash_ops::stringVal(plain),
+            filtered ? std::optional{hashTextComponent(*filtered)} : std::nullopt));
       }
       entries.emplace_back(hash_ops::stringVal("pages"),
                            hash_ops::list(pageHashes));
@@ -8210,8 +8676,7 @@ HashedPatchMap hashItemComponents(const Registry &registry,
           {hash_ops::stringVal("color"), hash_ops::stringVal(*col)},
       }));
     }
-    if (!layers.empty())
-      out.addedComponents[72] = hash_ops::list(layers);
+    out.addedComponents[72] = hash_ops::list(layers);
   }
   if (!c.containerItems.empty()) {
     std::vector<std::int32_t> slotHashes;
@@ -8237,32 +8702,28 @@ HashedPatchMap hashItemComponents(const Registry &registry,
     out.addedComponents[76] = hash_ops::map(std::move(entries));
   }
   for (const auto &[name, tag] : c.extraComponents) {
-    if (name == "minecraft:trim" || name == "minecraft:banner_patterns" ||
-        name == "minecraft:map_post_processing" ||
-        name == "minecraft:creative_slot_lock" ||
-        name == "minecraft:additional_trade_cost") {
-      continue;
-    }
     const auto cid = dataComponentIdByName(name);
-    if (!cid || out.addedComponents.contains(*cid))
+    if (!cid || *cid == 56 || !isItemComponentPersistent(name) ||
+        out.addedComponents.contains(*cid))
       continue;
-    if (const auto h = hashNbtTag(tag))
+    if (item && (matchesWirePrototype(*item, *cid, tag) ||
+                 (isExplicitEmptyComponent(*cid, tag) &&
+                  hasEmptyWirePrototype(*item, *cid))))
+      continue;
+    if (const auto h = hashExtraComponent(*cid, tag))
       out.addedComponents[*cid] = *h;
   }
-  if (!c.removedComponents.empty()) {
-    out.removedComponents.reserve(c.removedComponents.size());
-    for (const std::string &name : c.removedComponents) {
-      if (const auto cid = dataComponentIdByName(name)) {
-        out.addedComponents.erase(*cid);
-        out.removedComponents.push_back(*cid);
-      }
-    }
-    std::sort(out.removedComponents.begin(), out.removedComponents.end());
-    out.removedComponents.erase(
-        std::unique(out.removedComponents.begin(), out.removedComponents.end()),
-        out.removedComponents.end());
-  }
+  for (int id : wireRemovalIds(c, nullptr))
+    out.addedComponents.erase(id);
+  out.removedComponents = wireRemovalIds(c, item);
   return out;
+}
+
+} // namespace
+
+HashedPatchMap hashItemComponents(const Registry &registry,
+                                  const ItemComponentData &c) {
+  return hashComponentPatch(registry, c, nullptr);
 }
 
 HashedStack hashItemStack(const Registry &registry, const ItemStack &item) {
@@ -8272,15 +8733,8 @@ HashedStack hashItemStack(const Registry &registry, const ItemStack &item) {
   out.present = true;
   out.itemId = registry.itemId(item.item());
   out.count = item.count;
-  if (item.components) {
-    out.components = hashItemComponents(registry, *item.components);
-    if (item.item() && !out.components.removedComponents.empty()) {
-      std::erase_if(out.components.removedComponents, [&](int cid) {
-        const std::string_view cname = dataComponentNameById(cid);
-        return cname.empty() || !itemPrototypeHasComponent(*item.item(), cname);
-      });
-    }
-  }
+  if (item.components)
+    out.components = hashComponentPatch(registry, *item.components, item.item());
   return out;
 }
 
@@ -8292,27 +8746,11 @@ bool hashedStackMatches(const Registry &registry, const HashedStack &hashed,
     return false;
   if (hashed.itemId != registry.itemId(authoritative.item()))
     return false;
-  HashedPatchMap authPatch =
-      authoritative.components
-          ? hashItemComponents(registry, *authoritative.components)
-          : HashedPatchMap{};
-  if (authoritative.item() && !authPatch.removedComponents.empty()) {
-    std::erase_if(authPatch.removedComponents, [&](int cid) {
-      const std::string_view cname = dataComponentNameById(cid);
-      return cname.empty() ||
-             !itemPrototypeHasComponent(*authoritative.item(), cname);
-    });
-  }
-  if (authoritative.item() && !hashed.components.removedComponents.empty()) {
-    HashedPatchMap clientPatch = hashed.components;
-    std::erase_if(clientPatch.removedComponents, [&](int cid) {
-      const std::string_view cname = dataComponentNameById(cid);
-      return cname.empty() ||
-             !itemPrototypeHasComponent(*authoritative.item(), cname);
-    });
-    return clientPatch == authPatch;
-  }
-  return hashed.components == authPatch;
+  return hashed.components ==
+         (authoritative.components
+              ? hashComponentPatch(registry, *authoritative.components,
+                                   authoritative.item())
+              : HashedPatchMap{});
 }
 
 void skipHashedStack(Reader &in) { (void)readHashedStack(in); }

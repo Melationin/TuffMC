@@ -24,6 +24,7 @@
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <span>
 #include <stdexcept>
 
 namespace tuff {
@@ -147,15 +148,53 @@ ServerWorldSet &ServerWorldSet::operator=(ServerWorldSet &&other) noexcept {
   return *this;
 }
 
+namespace {
+
+struct ServerWorldClockBinding {
+  std::weak_ptr<ServerWorldSet *> server;
+  World *world;
+  void (ServerWorldSet::*nightSkipped)(World &);
+
+  void operator()() const {
+    if (const auto owner = server.lock(); owner && *owner)
+      ((**owner).*nightSkipped)(*world);
+  }
+};
+
+ServerWorldSet *lootServer(const World &world) {
+  const auto *binding =
+      world.observers().nightSkippedObserver.target<ServerWorldClockBinding>();
+  if (!binding)
+    return nullptr;
+  const auto owner = binding->server.lock();
+  return owner ? *owner : nullptr;
+}
+
+} // namespace
+
+std::optional<std::int64_t> lootClockTicks(const World &world,
+                                           std::string_view clockId) {
+  if (const auto *server = lootServer(world)) {
+    if (const auto *clock = server->metadata().worldClocks.findClock(clockId))
+      return clock->totalTicks;
+    return std::nullopt;
+  }
+  return world.dayTime();
+}
+
+void loadLootStructureChunk(World &world, ChunkTicketPos position,
+                            bool allowGenerate) {
+  if (auto *server = lootServer(world)) {
+    if (auto *level = server->find(world.dimensionId());
+        level && level->world.get() == &world && level->chunkManager)
+      level->chunkManager->ensureChunksLoadedSync(std::span{&position, 1},
+                                                  allowGenerate);
+  }
+}
+
 void ServerWorldSet::bindNightSkippedObserver(World &world) {
-  World *wp = &world;
-  std::weak_ptr<ServerWorldSet *> weakSelf = selfHandle_;
-  world.observers().nightSkippedObserver = [weakSelf, wp]() {
-    auto locked = weakSelf.lock();
-    if (!locked || !*locked)
-      return;
-    (*locked)->handleNightSkipped(*wp);
-  };
+  world.observers().nightSkippedObserver =
+      ServerWorldClockBinding{selfHandle_, &world, &ServerWorldSet::handleNightSkipped};
 }
 
 void ServerWorldSet::bindNightSkippedObservers() {
@@ -200,8 +239,12 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   ServerWorldSet set;
   set.worldDir_ = worldDir;
   set.metadata_ = loadWorldMetadata(worldDir);
-  set.randomSequences_ = std::make_shared<RandomSequences>(
-      RandomSequences::load(randomSequencesPath(worldDir)));
+  const auto sequencesPath = randomSequencesPath(worldDir);
+  try {
+    *set.randomSequences_ = RandomSequences::load(sequencesPath);
+  } catch (const std::exception &e) {
+    std::cerr << "Cannot load " << sequencesPath << ": " << e.what() << '\n';
+  }
   set.packSelection_ =
       selectWorldDataPacks(worldDir, set.metadata_.levelRoot);
   set.blockTagPacks_ = set.packSelection_.paths;

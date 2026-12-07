@@ -79,6 +79,8 @@ bool isComponentWireSupported(int protocolId) noexcept;
 
 void writeHashedStack(Writer &out, const HashedStack &stack);
 HashedStack readHashedStack(Reader &in);
+/// Hash a patch using persistent component codec values. The stack overload
+/// also applies item prototype defaults to the patch.
 HashedPatchMap hashItemComponents(const Registry &registry,
                                   const ItemComponentData &components);
 HashedStack hashItemStack(const Registry &registry, const ItemStack &item);

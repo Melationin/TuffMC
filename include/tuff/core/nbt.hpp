@@ -671,6 +671,7 @@ struct RootTag {
 inline constexpr int kMaxDepth = 512;
 inline constexpr std::size_t kDefaultNetworkQuotaBytes = 2 * 1024 * 1024;
 
+// 内存中的字符串使用 UTF-8，二进制 NBT 的名称和字符串值使用 Java Modified UTF-8。
 // 从完整字节流解析带根名称的 NBT 复合文档，并校验无尾部残留字节。
 RootTag parseRoot(std::span<const uint8_t> data);
 // parseRoot 的便捷封装：直接提取根复合标签的值，适用于不关心根名称的场景。

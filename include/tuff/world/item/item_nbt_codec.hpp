@@ -41,7 +41,8 @@ struct NbtCodec<MobEffectInstance> {
 
 /// 物品堆叠的 NBT 编解码：`id` + `count`/`Count` + `components` 复合标签。
 /// Nested item templates accept a string ID or a compound with a count in 1..99.
-/// An invalid nested template fails the stack decode.
+/// Modern stacks require a registered non-air item and compound components.
+/// An omitted modern count defaults to 1. Legacy Count keeps its import behavior.
 template <>
 struct NbtCodec<ItemStack> {
   static nbt::Tag encode(const ItemStack &stack);

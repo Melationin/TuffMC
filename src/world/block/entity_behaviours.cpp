@@ -6,6 +6,7 @@
 #include "tuff/world/block/rail.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/level/world.hpp"
 
@@ -14,6 +15,10 @@
 #include <string>
 
 namespace tuff {
+
+LivingEntity *explosionBlockIndirectSource(World &world,
+                                           const ExplosionHitContext &ctx);
+
 namespace {
 
 // ---- entityInside ----
@@ -228,18 +233,30 @@ void pointedDripstoneProjectileHit(World &world, const BlockState &state,
   }
 }
 
+} // namespace
+
 // ---- onExplosionHit ----
 void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
                              const ExplosionHitContext &ctx) {
-  if (ctx.onDrop && world.rules.blockDrops) {
-    BlockLootOptions opts;
-    opts.breaker = ctx.sourceEntity;
-    opts.explosionRadius = ctx.explosionRadius;
-    for (const auto &drop : world.evaluateBlockLoot(pos, state, opts))
+  if (state.isAir() || ctx.interaction != ExplosionBlockInteraction::Destroy)
+    return;
+  BlockLootOptions opts;
+  const auto blockEntity =
+      state.block().hasBlockEntity() ? world.getBlockEntity(pos) : nullptr;
+  opts.blockEntity = blockEntity.get();
+  opts.breaker = ctx.sourceEntity;
+  opts.explosionRadius = ctx.explosionRadius;
+  const auto *indirectSource = explosionBlockIndirectSource(world, ctx);
+  world.spawnAfterBreak(pos, state, nullptr,
+                        dynamic_cast<const ServerPlayer *>(indirectSource) != nullptr);
+  for (const auto &drop : world.getBlockDrops(pos, state, opts)) {
+    if (ctx.onDrop)
       ctx.onDrop(ctx.dropUserData, pos, drop);
   }
   world.setBlock(pos, airState(), 3);
 }
+
+namespace {
 
 template <auto TriggerFn>
 void triggerOrDestroyExplosionHit(World &world, Pos pos, const BlockState &state,

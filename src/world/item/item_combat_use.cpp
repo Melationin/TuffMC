@@ -50,13 +50,14 @@ void shrinkOne(ItemStack &stack, bool creative) {
 
 ItemUseResult shieldUse(World &, const Item &, ItemStack &stack,
                         const ItemUseParams &params) {
-  ItemUseResult result;
+  if (!itemHasComponent(stack, "minecraft:blocks_attacks"))
+    return {};
   if (params.player) {
-    const EquipmentSlot hand = resolveUsedHand(*params.player, stack);
+    const EquipmentSlot hand =
+        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
     params.player->startUsingItem(hand, stack, 72000);
   }
-  result.outcome = InteractionOutcome::Consume;
-  return result;
+  return {InteractionOutcome::Consume, {}, {}, 72000};
 }
 
 ItemUseResult tridentUseWithRiptide(World &world, const Item &,
@@ -239,6 +240,19 @@ ItemUseResult fireworkRocketUse(World &world, const Item &, ItemStack &stack,
   if (!params.player || !params.player->isFallFlying())
     return result;
 
+  bool droppedLeash = false;
+  for (Entity *entity : world.entitiesIn(Aabb::ofSize(params.player->boundingBox().getCenter(),
+                                     32.0, 32.0, 32.0))) {
+    if (!entity->isRemoved() && entity->getLeashHolder().get() == params.player) {
+      entity->dropLeash(world);
+      droppedLeash = true;
+    }
+  }
+  if (droppedLeash) {
+    world.gameEvent(GameEventId::Shear, params.player->position);
+    world.playSound("minecraft:item.lead.break", SoundSource::Neutral,
+                    params.player->position, 1.0f, 1.0f);
+  }
   auto rocket =
       std::make_shared<FireworkRocketEntity>(world, stack, *params.player);
   rocket->markLaunchSoundPlayed();

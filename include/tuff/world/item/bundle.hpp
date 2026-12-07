@@ -14,11 +14,11 @@ inline constexpr int kBundleMaxWeight = 64;
 /// 嵌套收纳袋自身额外占用的基础重量（对应 26.1 `BUNDLE_IN_BUNDLE_WEIGHT = 1/16 = 4/64`）。
 inline constexpr int kBundleNestingWeight = 4;
 
-/// 判定物品堆叠是否为收纳袋（覆盖 `minecraft:bundle` 及全部 16 种染色收纳袋）。
+/// True for bundle items with an effective bundle_contents component.
 bool isBundleItem(const ItemStack &stack);
 
 /// 返回单个该物品（`count == 1`）在收纳袋中占用的重量（单位：1/64）。
-/// 嵌套收纳袋为 `4 + bundleOccupancy(stack)`，普通物品为 `64 / std::max(1, maxStackSize)`。
+/// Display units are rounded down. Insertion uses exact fractional weights.
 int bundleItemWeight(const ItemStack &stack);
 
 /// 返回收纳袋当前已占用的总重量（单位：1/64）。
@@ -41,6 +41,7 @@ std::vector<ItemStack> bundleDropAll(ItemStack &bundle);
 
 /// 处理容器界面的收纳袋槽位点击（对应 `BundleItem.overrideStackedOnOther` 与
 /// `BundleItem.overrideOtherStackedOnMe`）；返回 `true` 表示事件已消费。
+/// Primary inserts from the other stack. Secondary extracts to an empty stack.
 bool bundleHandleSlotClick(ItemStack &carried, ItemStack &slotStack,
                            bool rightClick, int selectedIndex = -1);
 

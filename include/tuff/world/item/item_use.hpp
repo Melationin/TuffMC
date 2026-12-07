@@ -34,6 +34,7 @@ struct ItemUseOnParams {
   bool mainHand = true;
   bool offhandBlocksAttacks = false;
   ServerPlayer *player = nullptr;
+  bool callerTicksUse = false; // The caller advances this use each tick.
 };
 
 // 封装手持物品在空中/非指定方块上右键使用的玩家状态与射线参数。
@@ -57,6 +58,9 @@ struct ItemUseParams {
   std::function<std::optional<ItemStack>(EquipSlotKind, const ItemStack &)>
       swapEquipment;
   // 可选目标方块坐标与朝向（供 BrushItem::onUseTick 等持续使用行为读取玩家指向方块）。
+  bool callerTicksUse = false; // The caller advances this use each tick.
+  int bundleSelectedIndex = -1;
+  std::function<void()> stopUsing;
   Pos targetBlockPos{};
   Direction targetBlockFace = Direction::Up;
   bool hasTargetBlock = false;
@@ -67,6 +71,7 @@ struct ItemUseResult {
   InteractionOutcome outcome = InteractionOutcome::Pass;
   std::vector<Pos> updatedBlocks;
   std::optional<Pos> placedPos;
+  int useDurationTicks = 0;
 
   // 对应原版 InteractionResult.consumesAction()：Success 与 Consume 均视为已消费本次输入。
   bool consumesAction() const noexcept {
@@ -88,6 +93,21 @@ BlockState applyItemBlockStateComponent(const ItemStack &stack,
 
 /// 若目标位置为受支持的铁轨方块，则在该铁轨上生成对应变种的矿车实体。
 bool placeMinecartOnRail(World &world, Pos railPos, std::string_view itemId);
+
+struct ItemToolUse {
+  int damagePerBlock = 0;
+  bool canDestroyInCreative = true;
+};
+
+ItemToolUse itemToolUse(const ItemStack &stack);
+EquipSlotKind itemEquipmentSlot(const ItemStack &stack);
+bool itemCanEquipOn(const ItemStack &stack, const Entity &entity,
+                    const World &world);
+
+inline constexpr int kBundleUseTicks = 200;
+void bundleOnUseTick(World &world, const Item &, ItemStack &stack,
+                     const ItemUseParams &params, int remainingUseTicks);
+inline constexpr int kCrossbowUseTicks = 72000;
 
 /// 将染料物品 ID（如 `"minecraft:red_dye"` 或 `"red_dye"`）映射为原版 26.1 `DyeColor` 序号（0=white..15=black）。
 std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId);

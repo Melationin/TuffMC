@@ -5,6 +5,8 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/recipe.hpp"
+#include "tuff/world/level/world.hpp"
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
@@ -19,6 +21,11 @@
 #include <zlib.h>
 
 namespace tuff {
+
+struct LootTableRegistry::PackSmelting {
+  std::vector<CookingRecipe> recipes;
+};
+
 namespace {
 
 std::optional<std::int64_t> parseJsonInt64(JsonVal value) noexcept {
@@ -87,6 +94,7 @@ enum class LootResourceKind : std::uint8_t {
   LootTable = 0,
   Predicate = 1,
   ItemModifier = 2,
+  Recipe = 3,
 };
 
 struct LootPackResource {
@@ -116,11 +124,12 @@ resourceLootPackId(std::string_view path) {
   constexpr std::string_view suffix = ".json";
   if (!path.starts_with(prefix) || !path.ends_with(suffix))
     return std::nullopt;
-  static constexpr std::array<std::pair<std::string_view, LootResourceKind>, 3>
+  static constexpr std::array<std::pair<std::string_view, LootResourceKind>, 4>
       kMarkers{{
           {"/loot_table/", LootResourceKind::LootTable},
           {"/predicate/", LootResourceKind::Predicate},
           {"/item_modifier/", LootResourceKind::ItemModifier},
+          {"/recipe/", LootResourceKind::Recipe},
       }};
   for (const auto &[marker, kind] : kMarkers) {
     const auto split = path.find(marker, prefix.size());
@@ -1642,8 +1651,13 @@ bool parseConditionJson(JsonVal v, LootConditionNode &out,
     break;
   }
   case LootConditionNode::Kind::TimeCheck: {
-    if (const JsonVal cNode = v["clock"]; cNode.isString())
-      out.clockId = normalizeId(cNode.asStringView());
+    const JsonVal clock = v["clock"];
+    if (clock.isString())
+      out.clockId = clock.asString();
+    if (!clock.isString() || !isValidIdentifier(out.clockId)) {
+      error = "time_check requires a valid 'clock' identifier";
+      return false;
+    }
     if (!parseOptionalJsonInteger<parseJsonInt64>(v, "period", out.timePeriod,
                                                  error))
       return false;
@@ -1725,6 +1739,7 @@ bool parseConditionsArray(JsonVal obj, std::vector<LootConditionNode> &out,
 bool parseEnchantOptions(JsonVal obj, LootFunctionNode &out,
                          std::string &error) {
   if (const JsonVal optNode = obj["options"]) {
+    out.hasEnchantOptions = true;
     if (!parseHolderSetJson(optNode, out.optionTag, out.optionIds, error))
       return false;
   }
@@ -2764,7 +2779,46 @@ bool LootTableRegistry::load(
   tables_.clear();
   predicates_.clear();
   itemModifiers_.clear();
+  packSmelting_.reset();
+  overriddenRecipes_.clear();
   diagnostics_ = {};
+
+  std::map<std::string, std::string, std::less<>> packRecipes;
+  auto loadPackResource = [&](LootResourceKind kind, const std::string &id,
+                              const std::string &json, const std::string &origin) {
+    std::string error;
+    switch (kind) {
+    case LootResourceKind::LootTable: {
+      LootTable table;
+      if (parseLootTableJson(json, id, table, diagnostics_, error)) {
+        tables_[id] = std::move(table);
+        return;
+      }
+      break;
+    }
+    case LootResourceKind::Predicate: {
+      LootConditionNode condition;
+      if (parsePredicateValueJson(json, condition, diagnostics_, error)) {
+        predicates_[id] = std::move(condition);
+        return;
+      }
+      break;
+    }
+    case LootResourceKind::ItemModifier: {
+      std::vector<LootFunctionNode> functions;
+      if (parseItemModifierValueJson(json, functions, diagnostics_, error)) {
+        itemModifiers_[id] = std::move(functions);
+        return;
+      }
+      break;
+    }
+    case LootResourceKind::Recipe:
+      packRecipes[id] = json;
+      return;
+    }
+    ++diagnostics_.parseErrors;
+    diagnostics_.errors.push_back(origin + ": " + error);
+  };
 
   if (!defaultLootDir.empty()) {
     if (!std::filesystem::is_directory(defaultLootDir)) {
@@ -2815,34 +2869,8 @@ bool LootTableRegistry::load(
   for (const auto &pack : dataPacks) {
     try {
       if (std::filesystem::is_regular_file(pack)) {
-        for (const auto &res : readZipLootPack(pack)) {
-          std::string err;
-          if (res.kind == LootResourceKind::LootTable) {
-            LootTable table;
-            if (!parseLootTableJson(res.data, res.id, table, diagnostics_, err)) {
-              ++diagnostics_.parseErrors;
-              diagnostics_.errors.push_back(res.origin + ": " + err);
-              continue;
-            }
-            tables_[res.id] = std::move(table);
-          } else if (res.kind == LootResourceKind::Predicate) {
-            LootConditionNode cond;
-            if (!parsePredicateValueJson(res.data, cond, diagnostics_, err)) {
-              ++diagnostics_.parseErrors;
-              diagnostics_.errors.push_back(res.origin + ": " + err);
-              continue;
-            }
-            predicates_[res.id] = std::move(cond);
-          } else {
-            std::vector<LootFunctionNode> fns;
-            if (!parseItemModifierValueJson(res.data, fns, diagnostics_, err)) {
-              ++diagnostics_.parseErrors;
-              diagnostics_.errors.push_back(res.origin + ": " + err);
-              continue;
-            }
-            itemModifiers_[res.id] = std::move(fns);
-          }
-        }
+        for (const auto &res : readZipLootPack(pack))
+          loadPackResource(res.kind, res.id, res.data, res.origin);
         continue;
       }
       if (!std::filesystem::is_directory(pack)) {
@@ -2858,11 +2886,12 @@ bool LootTableRegistry::load(
         if (!nsEntry.is_directory())
           continue;
         const std::string ns = nsEntry.path().filename().string();
-        static constexpr std::array<std::pair<const char *, LootResourceKind>, 3>
+        static constexpr std::array<std::pair<const char *, LootResourceKind>, 4>
             kDirs{{
                 {"loot_table", LootResourceKind::LootTable},
                 {"predicate", LootResourceKind::Predicate},
                 {"item_modifier", LootResourceKind::ItemModifier},
+                {"recipe", LootResourceKind::Recipe},
             }};
         for (const auto &[subDir, kind] : kDirs) {
           const auto base = nsEntry.path() / subDir;
@@ -2887,33 +2916,7 @@ bool LootTableRegistry::load(
                                             filePath.string());
               continue;
             }
-            const std::string jsonText = readTextFile(filePath);
-            std::string err;
-            if (kind == LootResourceKind::LootTable) {
-              LootTable table;
-              if (!parseLootTableJson(jsonText, id, table, diagnostics_, err)) {
-                ++diagnostics_.parseErrors;
-                diagnostics_.errors.push_back(filePath.string() + ": " + err);
-                continue;
-              }
-              tables_[id] = std::move(table);
-            } else if (kind == LootResourceKind::Predicate) {
-              LootConditionNode cond;
-              if (!parsePredicateValueJson(jsonText, cond, diagnostics_, err)) {
-                ++diagnostics_.parseErrors;
-                diagnostics_.errors.push_back(filePath.string() + ": " + err);
-                continue;
-              }
-              predicates_[id] = std::move(cond);
-            } else {
-              std::vector<LootFunctionNode> fns;
-              if (!parseItemModifierValueJson(jsonText, fns, diagnostics_, err)) {
-                ++diagnostics_.parseErrors;
-                diagnostics_.errors.push_back(filePath.string() + ": " + err);
-                continue;
-              }
-              itemModifiers_[id] = std::move(fns);
-            }
+            loadPackResource(kind, id, readTextFile(filePath), filePath.string());
           }
         }
       }
@@ -2924,9 +2927,73 @@ bool LootTableRegistry::load(
     }
   }
 
+  if (!packRecipes.empty()) {
+    RecipeRegistry recipes;
+    auto smelting = std::make_shared<PackSmelting>();
+    for (const auto &[id, json] : packRecipes) {
+      overriddenRecipes_.insert(id);
+      const JsonDoc document = JsonDoc::parse(json);
+      const JsonVal type = document.root()["type"];
+      if (!type.isString() || normalizeId(type.asStringView()) != "minecraft:smelting")
+        continue;
+      std::string error;
+      if (!recipes.loadSingleJson(id, json, error)) {
+        ++diagnostics_.parseErrors;
+        diagnostics_.errors.push_back(id + ": " + error);
+        continue;
+      }
+      CookingRecipe recipe = recipes.cookingRecipes().back();
+      const JsonVal result = document.root()["result"];
+      if (result.isObject() && result["components"]) {
+        const auto stack = decodeItemStackNbt(jsonToNbtTag(result));
+        if (!stack || stack->empty() || stack->count > stack->maxStackSize() ||
+            (stack->maxDamage() > 0 && stack->maxStackSize() > 1)) {
+          ++diagnostics_.parseErrors;
+          diagnostics_.errors.push_back(id + ": invalid smelting result stack");
+          continue;
+        }
+        recipe.result = *stack;
+      }
+      smelting->recipes.push_back(std::move(recipe));
+    }
+    packSmelting_ = std::move(smelting);
+  }
+
   resolveAllReferences();
   diagnostics_.tablesLoaded = tables_.size();
   return diagnostics_.parseErrors == 0;
+}
+
+const CookingRecipe *LootTableRegistry::matchLootSmelting(
+    const ItemStack &stack, const World *world) const {
+  if (stack.empty())
+    return nullptr;
+  const auto &vanilla = defaultRecipeRegistry();
+  if (!world && !packSmelting_)
+    return vanilla.matchCooking(RecipeKind::Smelting, stack);
+
+  const CookingRecipe *match = nullptr;
+  auto consider = [&](const CookingRecipe &recipe) {
+    if (recipe.kind != RecipeKind::Smelting || (match && match->id <= recipe.id))
+      return;
+    const auto &ingredient = recipe.ingredient;
+    const auto inTag = [&](const std::string &tag) {
+      return (world ? world->hasItemTag(stack.id(), tag)
+                    : itemHasTag(stack.id(), tag)).value_or(false);
+    };
+    if (std::ranges::find(ingredient.itemIds, stack.id()) != ingredient.itemIds.end() ||
+        std::ranges::any_of(ingredient.tagIds, inTag))
+      match = &recipe;
+  };
+  if (packSmelting_) {
+    for (const auto &recipe : packSmelting_->recipes)
+      consider(recipe);
+  }
+  for (const auto &recipe : vanilla.cookingRecipes()) {
+    if (!overriddenRecipes_.contains(recipe.id))
+      consider(recipe);
+  }
+  return match;
 }
 
 const LootTable *LootTableRegistry::find(std::string_view id) const {

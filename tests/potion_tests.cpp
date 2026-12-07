@@ -375,6 +375,77 @@ void testAreaEffectCloudAndTippedArrow() {
         "tipped_arrow sets effectColor and 1/8 duration");
 }
 
+void testDrinkingPotionScaleAndAttribution() {
+  struct Drinker : ServerPlayer {
+    using ServerPlayer::ServerPlayer;
+    DamageSource received;
+    float amount = 0.0f;
+    bool hurtServer(World &, const DamageSource &source, float damage) override {
+      received = source;
+      amount = damage;
+      return true;
+    }
+  };
+
+  World world;
+  prepareFlatFloor(world);
+  auto player = std::make_shared<Drinker>(world, Vec3{0.5, 64.0, 0.5}, "p");
+  world.addEntity(player);
+  ItemUseParams params;
+  params.player = player.get();
+  for (const auto &[scale, expected] :
+       {std::pair{0.0f, 1}, std::pair{0.5f, 50}, std::pair{1.0f, 101}}) {
+    ItemComponentData components;
+    components.potionId = "minecraft:harming";
+    components.potionCustomEffects.emplace_back(MobEffectId::Speed, 101, 0);
+    components.potionCustomEffects.emplace_back(MobEffectId::NightVision, -1, 0);
+    components.extraComponents.emplace("minecraft:potion_duration_scale",
+                                        nbt::Tag::makeFloat(scale));
+    ItemStack potion = withItemComponents(itemStack(Items::POTION), std::move(components));
+    if (scale == 1.0f)
+      potion = withRemovedItemComponent(std::move(potion), "minecraft:potion_duration_scale");
+    check(finishUsingItem(world, potion, params).consumesAction(), "finished potion use");
+    check(potion.is(Items::GLASS_BOTTLE), "drinking returns a bottle");
+    const auto *speed = player->getEffect(MobEffectId::Speed);
+    const auto *vision = player->getEffect(MobEffectId::NightVision);
+    check(speed && speed->duration == expected, "drinking floors and clamps finite duration");
+    check(vision && vision->isInfiniteDuration(), "drinking keeps infinite duration");
+    check(player->amount == 6.0f && player->received.causingEntity == player.get() &&
+              player->received.directEntity == player.get(),
+          "drinking applies full instant damage attributed to the drinker");
+  }
+}
+
+void testSplashPreservesDuplicatesAndDerivesIcons() {
+  struct Splash : ThrownPotion {
+    using ThrownPotion::ThrownPotion;
+    using ThrownPotion::onHitPotion;
+  };
+
+  World world;
+  prepareFlatFloor(world);
+  const Vec3 feet{0.5, 64.0, 0.5};
+  auto target = std::make_shared<ServerPlayer>(world, feet, "target");
+  target->setHealth(5.0f);
+  world.addEntity(target);
+
+  ItemComponentData components;
+  components.potionId = "minecraft:healing";
+  components.potionCustomEffects = {
+      potionByName("healing")->effects.front(),
+      {MobEffectId::Speed, 200, 0, false, false, true},
+      {MobEffectId::Strength, 200, 0, false, true, false},
+  };
+  Splash splash(withItemComponents(itemStack(Items::SPLASH_POTION), std::move(components)));
+  splash.setPos(feet);
+  splash.onHitPotion(world, target.get(), feet);
+  check(target->health() == 13.0f, "identical base and custom instant effects both apply");
+  const auto *speed = target->getEffect(MobEffectId::Speed);
+  const auto *strength = target->getEffect(MobEffectId::Strength);
+  check(speed && !speed->showIcon && strength && strength->showIcon,
+        "splash derives icon visibility from effect visibility");
+}
+
 void testPotionBrewingAndBrewingStand() {
   check(Blocks::BREWING_STAND.supported(), "BREWING_STAND marked supported");
 
@@ -463,6 +534,8 @@ int main() {
   testHungerSaturationAbsorptionAndFlags();
   testTrialChambersEffects();
   testAreaEffectCloudAndTippedArrow();
+  testDrinkingPotionScaleAndAttribution();
+  testSplashPreservesDuplicatesAndDerivesIcons();
   testPotionBrewingAndBrewingStand();
   std::cout << "potion tests passed\n";
   return 0;

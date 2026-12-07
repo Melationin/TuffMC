@@ -4,6 +4,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table.hpp"
 
 #include <memory>
 
@@ -469,7 +470,23 @@ ExplosionInteraction inferExplosionInteraction(const Entity *source) {
   }
   return ExplosionInteraction::Block;
 }
+struct ExplosionBlockDrops {
+  LivingEntity *indirectSource;
+  std::vector<ExplosionStack> stacks;
+};
+
+void collectExplosionBlockDrop(void *data, Pos pos, const ItemStack &stack) {
+  addExplosionStack(static_cast<ExplosionBlockDrops *>(data)->stacks, stack, pos);
+}
+
 } // namespace
+
+LivingEntity *explosionBlockIndirectSource(World &world,
+                                           const ExplosionHitContext &ctx) {
+  if (ctx.onDrop == &collectExplosionBlockDrop)
+    return static_cast<ExplosionBlockDrops *>(ctx.dropUserData)->indirectSource;
+  return indirectExplosionSource(world, ctx.sourceEntity);
+}
 
 ExplosionResult World::explode(
     Entity *source, Vec3 center, float radius, bool fire,
@@ -781,16 +798,14 @@ ExplosionResult World::explode(
     }
     stats.destroyed += toBlow.size();
     result.blockCount = static_cast<int>(toBlow.size());
-    std::vector<ExplosionStack> stacks;
+    ExplosionBlockDrops drops{indirectSource, {}};
     ExplosionHitContext destroyCtx;
     destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
     if (destroyMode == DestroyMode::DestroyWithDecay)
       destroyCtx.explosionRadius = radius;
     destroyCtx.sourceEntity = source;
-    destroyCtx.dropUserData = &stacks;
-    destroyCtx.onDrop = [](void *ud, Pos p, const ItemStack &drop) {
-      addExplosionStack(*static_cast<std::vector<ExplosionStack> *>(ud), drop, p);
-    };
+    destroyCtx.dropUserData = &drops;
+    destroyCtx.onDrop = &collectExplosionBlockDrop;
     for (const auto pos : toBlow) {
       if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
           grid2b.get(pos.x, pos.y, pos.z) == 0u)
@@ -800,8 +815,8 @@ ExplosionResult World::explode(
         continue;
       state.block().onExplosionHit(*this, pos, state, destroyCtx);
     }
-    for (const auto &entry : stacks)
-      spawnItem(entry.pos, entry.stack);
+    for (const auto &entry : drops.stacks)
+      popLootBlockResource(*this, entry.pos, entry.stack, rules.blockDrops);
   }
   if (fire) {
     for (const Pos pos : toBlow) {

@@ -126,6 +126,7 @@ struct LootParams {
   /// `World::randomSequences()` 或 `World::random` 自动派生。
   Random *legacyRandom = nullptr;
   worldgen::RandomSource *randomSource = nullptr;
+  bool additionalCostComponentAllowed = false;
 
   void addDynamicDrops(std::string_view location, LootStackSink &sink) const {
     if (dynamicDropCallback)
@@ -220,5 +221,10 @@ private:
   std::size_t unsupportedConditionCount_ = 0;
   std::size_t unsupportedFunctionCount_ = 0;
 };
+
+// Standalone worlds use their local day time. A server with no matching clock
+// returns nullopt.
+std::optional<std::int64_t> lootClockTicks(const World &world,
+                                           std::string_view clockId);
 
 } // namespace tuff

@@ -3,7 +3,9 @@
 #include "tuff/core/json.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -161,22 +164,38 @@ constexpr std::array<TrimMaterialMapping, 11> kVanillaTrimMaterials{{
     {"minecraft:resin_brick", "minecraft:resin"},
 }};
 
-std::optional<std::string> trimMaterialForStack(const ItemStack &stack) {
+constexpr std::string_view kTrimMaterialComponent =
+    "minecraft:provides_trim_material";
+
+std::optional<nbt::Tag> trimMaterialHolder(const nbt::Tag &tag) {
+  if (tag.isString() && !tag.asStringView().empty())
+    return nbt_util::strTag(normalizeId(tag.asStringView()));
+  if (tag.isCompound() && nbt_util::getString(tag, "asset_name") &&
+      nbt_util::getField(tag, "description"))
+    return tag;
+  return std::nullopt;
+}
+
+const TrimMaterialMapping *prototypeTrimMaterial(const ItemStack &stack) {
+  const auto it = std::ranges::find(kVanillaTrimMaterials, stack.id(),
+                                    &TrimMaterialMapping::itemId);
+  return it == kVanillaTrimMaterials.end() ? nullptr : &*it;
+}
+
+std::optional<nbt::Tag> trimMaterialForStack(const ItemStack &stack) {
   if (stack.empty())
+    return std::nullopt;
+  // TODO: Shared item prototype lookup must recognize this component so
+  // non-recipe codecs retain explicit removals on vanilla trim materials.
+  if (itemIsComponentRemoved(stack, kTrimMaterialComponent))
     return std::nullopt;
   if (stack.components) {
     const auto &extra = stack.components->extraComponents;
-    if (auto it = extra.find("minecraft:provides_trim_material");
-        it != extra.end() && it->second.isString() &&
-        !it->second.asStringView().empty()) {
-      return normalizeId(it->second.asStringView());
-    }
+    if (auto it = extra.find("minecraft:provides_trim_material"); it != extra.end())
+      return trimMaterialHolder(it->second);
   }
-  const std::string_view id = stack.id();
-  for (const auto &entry : kVanillaTrimMaterials) {
-    if (entry.itemId == id)
-      return std::string(entry.materialId);
-  }
+  if (const auto *entry = prototypeTrimMaterial(stack))
+    return nbt_util::strTag(std::string(entry->materialId));
   return std::nullopt;
 }
 
@@ -272,50 +291,71 @@ nbt::Tag stringListTag(std::span<const std::string> vals) {
   return nbt::Tag::makeList(8, std::move(items));
 }
 
+bool isValidRecipeResult(const ItemStack &stack) {
+  const int maxStackSize = stack.maxStackSize();
+  if (stack.empty() || stack.count > maxStackSize ||
+      (maxStackSize > 1 && itemHasComponent(stack, "minecraft:max_damage"))) {
+    return false;
+  }
+  if (!stack.components)
+    return true;
+  const auto fits = [](const ItemStack &item) {
+    return item.empty() || item.count <= item.maxStackSize();
+  };
+  const auto &comp = *stack.components;
+  return std::ranges::all_of(comp.containerItems, fits) &&
+         std::ranges::all_of(comp.bundleContents, fits) &&
+         std::ranges::all_of(comp.chargedProjectiles, fits);
+}
+
+codec::CodecResult<ItemStack> decodeRecipeStack(const nbt::Tag &tag) {
+  auto result = codec::NbtCodec<ItemStack>::decode(tag);
+  if (result && prototypeTrimMaterial(result.value())) {
+    const auto *patch = nbt_util::getField(tag, "components");
+    if (patch && patch->contains("!minecraft:provides_trim_material")) {
+      auto &stack = result.value();
+      auto components = std::make_shared<ItemComponentData>(
+          stack.components ? *stack.components : ItemComponentData{});
+      components->markComponentRemoved(kTrimMaterialComponent);
+      stack.components = std::move(components);
+    }
+  }
+  return result;
+}
+
 ItemStack copyWithOriginalComponents(const ItemStack &resultTemplate,
+                                     const nbt::Tag &templatePatch,
                                      const ItemStack &source,
                                      int extraCount = 0) {
   ItemStack out = resultTemplate;
-  out.count = resultTemplate.count + extraCount;
-  if (source.components)
-    out.components = source.components;
-  return out;
+  out.count += extraCount;
+  if (source.components) {
+    if (!templatePatch.isCompound() || templatePatch.asCompound().empty()) {
+      out.components = source.components;
+    } else {
+      const auto sourceTag = encodeItemStackNbt(source);
+      const auto *sourcePatch = nbt_util::getField(sourceTag, "components");
+      auto patch = sourcePatch ? *sourcePatch : nbt_util::compoundTag();
+      if (itemIsComponentRemoved(source, kTrimMaterialComponent))
+        patch.put("!minecraft:provides_trim_material", nbt_util::compoundTag());
+      for (const auto &[key, value] : templatePatch.asCompound()) {
+        if (key.starts_with('!'))
+          patch.erase(std::string_view(key).substr(1));
+        else
+          patch.erase("!" + key);
+        patch.put(key, value);
+      }
+      auto tag = encodeItemStackNbt(itemStack(out.item(), out.count));
+      tag.put("components", std::move(patch));
+      out = decodeRecipeStack(tag).toOptional().value_or(ItemStack{});
+    }
+  }
+  return isValidRecipeResult(out) ? std::move(out) : ItemStack{};
 }
 
 bool matchOptionalIngredient(const std::optional<RecipeIngredient> &ing,
                              const ItemStack &slot) {
   return ing ? ing->matches(slot) : slot.empty();
-}
-
-bool isMapLocked(const ItemStack &mapStack) {
-  if (!mapStack.components)
-    return false;
-  const auto &extra = mapStack.components->extraComponents;
-  if (auto it = extra.find("minecraft:map_post_processing"); it != extra.end()) {
-    if (it->second.isInteger() && it->second.asNumber() == 0)
-      return true;
-    if (it->second.isString() &&
-        stripMinecraftPrefix(it->second.asStringView()) == "lock")
-      return true;
-  }
-  if (auto it = extra.find("minecraft:custom_data");
-      it != extra.end() && it->second.isCompound()) {
-    if (nbt_util::getBool(it->second, "locked").value_or(false))
-      return true;
-  }
-  return false;
-}
-
-int mapScaleOf(const ItemStack &mapStack) {
-  if (!mapStack.components)
-    return 0;
-  const auto &extra = mapStack.components->extraComponents;
-  if (auto it = extra.find("minecraft:custom_data");
-      it != extra.end() && it->second.isCompound()) {
-    if (auto s = nbt_util::getInt(it->second, "scale"))
-      return static_cast<int>(*s);
-  }
-  return 0;
 }
 
 const std::string *findFireworkShape(const CraftingRecipe &rec,
@@ -370,7 +410,60 @@ bool parseBoundedInteger(JsonVal node, int min, int max, int &out) {
   return true;
 }
 
-bool parseResultNode(JsonVal node, ItemStack &out, std::string &err) {
+std::optional<nbt::Tag> recipeJsonToNbt(JsonVal node) {
+  if (node.isString())
+    return nbt_util::strTag(node.asString());
+  if (node.isBool())
+    return nbt::Tag::makeByte(node.asBool() ? 1 : 0);
+  if (node.isInt()) {
+    if (const auto value = node.tryInt32())
+      return nbt_util::int32Tag(*value);
+    if (const auto value = node.tryInt64())
+      return nbt::Tag::makeLong(*value);
+    return std::nullopt;
+  }
+  if (const auto value = node.tryDouble())
+    return nbt::Tag::makeDouble(*value);
+  if (node.isObject()) {
+    auto compound = nbt_util::compoundTag();
+    for (const auto [key, child] : node.entries()) {
+      auto value = recipeJsonToNbt(child);
+      if (!value)
+        return std::nullopt;
+      compound.put(std::string(key), std::move(*value));
+    }
+    return compound;
+  }
+  if (node.isArray()) {
+    std::vector<nbt::Tag> values;
+    values.reserve(node.size());
+    for (const JsonVal child : node.items()) {
+      auto value = recipeJsonToNbt(child);
+      if (!value)
+        return std::nullopt;
+      values.push_back(std::move(*value));
+    }
+    const auto type = values.empty() ? std::uint8_t{0} : values.front().type();
+    if (std::ranges::all_of(values, [type](const nbt::Tag &value) {
+          return value.type() == type;
+        })) {
+      return nbt::Tag::makeList(type, std::move(values));
+    }
+    // NbtOps represents heterogeneous lists as compounds with wrapped values.
+    for (auto &value : values) {
+      if (!value.isCompound() || value.contains("")) {
+        auto wrapped = nbt_util::compoundTag();
+        wrapped.put("", std::move(value));
+        value = std::move(wrapped);
+      }
+    }
+    return nbt::Tag::makeList(10, std::move(values));
+  }
+  return std::nullopt;
+}
+
+bool parseResultNode(JsonVal node, ItemStack &out, std::string &err,
+                     nbt::Tag *resultPatch = nullptr) {
   if (node.isString()) {
     const std::string id = normalizeId(node.asStringView());
     out = itemStack(id, 1);
@@ -402,6 +495,36 @@ bool parseResultNode(JsonVal node, ItemStack &out, std::string &err) {
     return false;
   }
   out = itemStack(id, count);
+  if (const JsonVal components = node["components"]) {
+    if (!components.isObject()) {
+      err = "result components must be an object";
+      return false;
+    }
+    auto patch = nbt_util::compoundTag();
+    for (const auto [rawKey, value] : components.entries()) {
+      const bool removed = rawKey.starts_with('!');
+      const std::string key = normalizeId(removed ? rawKey.substr(1) : rawKey);
+      auto tag = recipeJsonToNbt(value);
+      if (key.empty() || !tag || (removed && !tag->isCompound()) ||
+          patch.contains(key) || patch.contains("!" + key)) {
+        err = "invalid result component: " + std::string(rawKey);
+        return false;
+      }
+      patch.put(removed ? "!" + key : key, std::move(*tag));
+    }
+    auto stackTag = encodeItemStackNbt(out);
+    stackTag.put("components", patch);
+    auto decoded = decodeRecipeStack(stackTag);
+    if (!decoded) {
+      err = decoded.error().message;
+      return false;
+    }
+    out = std::move(decoded).value();
+    if (resultPatch && !patch.asCompound().empty())
+      *resultPatch = std::move(patch);
+  }
+  if (out.empty())
+    err = "result item must be non-empty: " + id;
   return !out.empty();
 }
 
@@ -588,10 +711,14 @@ tryMatchCraftingDye(const CraftingRecipe &rec,
   }
   if (!target || dyeColors.empty())
     return std::nullopt;
-  ItemStack out = copyWithOriginalComponents(rec.result, *target);
+  ItemStack out = copyWithOriginalComponents(rec.result, rec.resultPatch, *target);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  comp.dyedColor = applyDyesRgb(comp.dyedColor, dyeColors);
+  std::optional<std::uint32_t> currentColor;
+  if (target->components && itemHasComponent(*target, "minecraft:dyed_color"))
+    currentColor = target->components->dyedColor;
+  comp.dyedColor = applyDyesRgb(currentColor, dyeColors);
+  comp.unmarkComponentRemoved("minecraft:dyed_color");
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -611,6 +738,10 @@ tryMatchDecoratedPot(const CraftingRecipe &rec, int gridWidth, int gridHeight,
   ItemStack out = rec.result;
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
+  if (rec.resultPatch.contains("minecraft:pot_decorations") ||
+      rec.resultPatch.contains("!minecraft:pot_decorations")) {
+    return out;
+  }
   const std::array<std::string, 4> sherds{
       std::string(back.id()),
       std::string(left.id()),
@@ -654,7 +785,7 @@ tryMatchBannerDuplicate(const CraftingRecipe &rec,
   }
   if (!source || !target)
     return std::nullopt;
-  return copyWithOriginalComponents(rec.result, *source);
+  return copyWithOriginalComponents(rec.result, rec.resultPatch, *source);
 }
 
 std::optional<ItemStack>
@@ -684,16 +815,19 @@ tryMatchBookCloning(const CraftingRecipe &rec,
   }
   if (!source || materialCount <= 0)
     return std::nullopt;
-  ItemStack out =
-      copyWithOriginalComponents(rec.result, *source, materialCount - 1);
+  ItemStack out = copyWithOriginalComponents(rec.result, rec.resultPatch,
+                                             *source, materialCount - 1);
+  if (out.empty() || !source->components)
+    return std::nullopt;
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  if (comp.writtenBookContent) {
+  const auto &original = *source->components;
+  if (original.writtenBookContent) {
+    comp.writtenBookContent = original.writtenBookContent;
     comp.writtenBookContent->generation = sourceGen + 1;
-    comp.extraComponents.erase("minecraft:written_book_content");
-  } else if (auto it =
-                 comp.extraComponents.find("minecraft:written_book_content");
-             it != comp.extraComponents.end() && it->second.isCompound()) {
+  } else if (const auto it =
+                 original.extraComponents.find("minecraft:written_book_content");
+             it != original.extraComponents.end() && it->second.isCompound()) {
     WrittenBookContent wb;
     if (const nbt::Tag *titleTag = nbt_util::getField(it->second, "title")) {
       if (auto title = extractFilterableText(*titleTag))
@@ -711,10 +845,11 @@ tryMatchBookCloning(const CraftingRecipe &rec,
     }
     wb.resolved = nbt_util::getBool(it->second, "resolved").value_or(false);
     comp.writtenBookContent = std::move(wb);
-    comp.extraComponents.erase(it);
   } else {
     return std::nullopt;
   }
+  comp.unmarkComponentRemoved("minecraft:written_book_content");
+  comp.extraComponents.erase("minecraft:written_book_content");
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -754,6 +889,10 @@ tryMatchFireworkRocket(const CraftingRecipe &rec,
   if (!hasShell || fuelCount < 1)
     return std::nullopt;
   ItemStack out = rec.result;
+  if (rec.resultPatch.contains("minecraft:fireworks") ||
+      rec.resultPatch.contains("!minecraft:fireworks")) {
+    return out;
+  }
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
   FireworksData fw;
@@ -806,6 +945,8 @@ tryMatchFireworkStar(const CraftingRecipe &rec,
   if (!hasFuel || colors.empty())
     return std::nullopt;
   ItemStack out = rec.result;
+  if (!isValidRecipeResult(out))
+    return std::nullopt;
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
   FireworkExplosionData exp;
@@ -814,6 +955,7 @@ tryMatchFireworkStar(const CraftingRecipe &rec,
   exp.hasTrail = hasTrail;
   exp.hasTwinkle = hasTwinkle;
   comp.fireworkExplosion = std::move(exp);
+  comp.unmarkComponentRemoved("minecraft:firework_explosion");
   comp.extraComponents.erase("minecraft:firework_explosion");
   return withItemComponents(std::move(out), std::move(comp));
 }
@@ -843,7 +985,7 @@ tryMatchFireworkStarFade(const CraftingRecipe &rec,
   }
   if (!target || fadeColors.empty())
     return std::nullopt;
-  ItemStack out = copyWithOriginalComponents(rec.result, *target);
+  ItemStack out = copyWithOriginalComponents(rec.result, rec.resultPatch, *target);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
   FireworkExplosionData exp;
@@ -857,13 +999,16 @@ tryMatchFireworkStarFade(const CraftingRecipe &rec,
   }
   exp.fadeColors = std::move(fadeColors);
   comp.fireworkExplosion = std::move(exp);
+  comp.unmarkComponentRemoved("minecraft:firework_explosion");
   return withItemComponents(std::move(out), std::move(comp));
 }
 
 std::optional<ItemStack>
 tryMatchMapExtending(const CraftingRecipe &rec, int gridWidth, int gridHeight,
-                     int ingCount, std::span<const ItemStack> slots) {
-  if (gridWidth != 3 || gridHeight != 3 || ingCount != 9)
+                     int ingCount, std::span<const ItemStack> slots,
+                     const World *world) {
+  // TODO: Pass the world through the core crafter's recipe lookup.
+  if (!world || gridWidth != 3 || gridHeight != 3 || ingCount != 9)
     return std::nullopt;
   const ItemStack &center = slots[4];
   if (!rec.imbueSource.matches(center))
@@ -872,29 +1017,36 @@ tryMatchMapExtending(const CraftingRecipe &rec, int gridWidth, int gridHeight,
     if (i != 4 && !rec.imbueMaterial.matches(slots[static_cast<std::size_t>(i)]))
       return std::nullopt;
   }
-  std::optional<int> mapId;
-  if (center.components) {
-    if (center.components->mapId) {
-      mapId = center.components->mapId;
-    } else if (auto it =
-                   center.components->extraComponents.find("minecraft:map_id");
-               it != center.components->extraComponents.end() &&
-               it->second.isInteger()) {
+
+  const auto source = std::ranges::find_if(slots, [](const ItemStack &stack) {
+    return itemHasComponent(stack, "minecraft:map_id");
+  });
+  if (source == slots.end() || !source->components)
+    return std::nullopt;
+  auto mapId = source->components->mapId;
+  if (!mapId) {
+    const auto &extra = source->components->extraComponents;
+    if (const auto it = extra.find("minecraft:map_id");
+        it != extra.end() && it->second.isInteger()) {
       mapId = static_cast<int>(it->second.asNumber());
     }
   }
-  if (!mapId) {
+  const auto *data = mapId ? world->getMapData(*mapId) : nullptr;
+  // MapDecorationTypes.java marks mansion, monument and village through
+  // trial chambers as exploration elements. IDs match the 26.1 map registry.
+  if (!data || data->scale >= 4 ||
+      std::ranges::any_of(data->decorations, [](const auto &decoration) {
+        const auto type = decoration.type;
+        return type == 8 || type == 9 || (type >= 27 && type <= 34);
+      })) {
     return std::nullopt;
   }
-  if (isMapLocked(center) || mapScaleOf(center) >= 4)
+  ItemStack out = copyWithOriginalComponents(rec.result, rec.resultPatch, *source);
+  if (out.empty())
     return std::nullopt;
-  ItemStack out = copyWithOriginalComponents(rec.result, center);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
-  comp.mapId = *mapId;
-  comp.extraComponents.erase("minecraft:map_id");
-  comp.extraComponents["minecraft:map_post_processing"] =
-      nbt_util::int32Tag(1);
+  comp.extraComponents["minecraft:map_post_processing"] = nbt_util::int32Tag(1);
   return withItemComponents(std::move(out), std::move(comp));
 }
 
@@ -925,22 +1077,22 @@ tryMatchShieldDecoration(const CraftingRecipe &rec,
   }
   if (!banner || !target || !bannerColor)
     return std::nullopt;
-  ItemStack out = copyWithOriginalComponents(rec.result, *target);
+  ItemStack out = copyWithOriginalComponents(rec.result, rec.resultPatch, *target);
   ItemComponentData comp =
       out.components ? *out.components : ItemComponentData{};
   comp.extraComponents["minecraft:base_color"] =
       nbt_util::strTag(std::string(bannerColor->name));
-  if (banner->components) {
+  comp.unmarkComponentRemoved("minecraft:base_color");
+  comp.unmarkComponentRemoved("minecraft:banner_patterns");
+  comp.extraComponents.erase("minecraft:banner_patterns");
+  if (itemIsComponentRemoved(*banner, "minecraft:banner_patterns")) {
+    comp.markComponentRemoved("minecraft:banner_patterns");
+  } else if (banner->components) {
     const auto &bExtra = banner->components->extraComponents;
     if (auto it = bExtra.find("minecraft:banner_patterns");
-        it != bExtra.end() && it->second.isList() &&
-        !it->second.asList().empty()) {
+        it != bExtra.end() && it->second.isList()) {
       comp.extraComponents["minecraft:banner_patterns"] = it->second;
-    } else {
-      comp.extraComponents.erase("minecraft:banner_patterns");
     }
-  } else {
-    comp.extraComponents.erase("minecraft:banner_patterns");
   }
   return withItemComponents(std::move(out), std::move(comp));
 }
@@ -1052,7 +1204,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
         }
       }
     }
-    if (!parseResultNode(resVal, rec.result, outError)) {
+    if (!parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1090,7 +1242,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
       rec.shapelessIngredients.push_back(std::move(ing));
     }
     rec.ingredientCount = static_cast<int>(rec.shapelessIngredients.size());
-    if (!parseResultNode(resVal, rec.result, outError)) {
+    if (!parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1115,7 +1267,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingTransmute;
     if (!parseIngredientNode(inVal, rec.transmuteInput, outError) ||
         !parseIngredientNode(matVal, rec.transmuteMaterial, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1153,7 +1305,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingImbue;
     if (!parseIngredientNode(srcVal, rec.imbueSource, outError) ||
         !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1187,7 +1339,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingDye;
     if (!parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
         !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1211,7 +1363,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
         !parseIngredientNode(leftVal, rec.potLeft, outError) ||
         !parseIngredientNode(rightVal, rec.potRight, outError) ||
         !parseIngredientNode(frontVal, rec.potFront, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1228,7 +1380,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialBannerDuplicate;
     if (!parseIngredientNode(banVal, rec.bannerIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1247,7 +1399,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingSpecialBookCloning;
     if (!parseIngredientNode(srcVal, rec.imbueSource, outError) ||
         !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     if (const JsonVal genVal = root["allowed_generations"]) {
@@ -1276,7 +1428,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     if (!parseIngredientNode(shellVal, rec.shellIngredient, outError) ||
         !parseIngredientNode(fuelVal, rec.fuelIngredient, outError) ||
         !parseIngredientNode(starVal, rec.starIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1310,7 +1462,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
         !parseIngredientNode(twinkleVal, rec.twinkleIngredient, outError) ||
         !parseIngredientNode(fuelVal, rec.fuelIngredient, outError) ||
         !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1329,7 +1481,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingSpecialFireworkStarFade;
     if (!parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
         !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1348,7 +1500,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingSpecialMapExtending;
     if (!parseIngredientNode(mapVal, rec.imbueSource, outError) ||
         !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1367,7 +1519,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::CraftingSpecialShieldDecoration;
     if (!parseIngredientNode(banVal, rec.bannerIngredient, outError) ||
         !parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1442,7 +1594,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.id = normId;
     rec.kind = RecipeKind::SmithingTransform;
     if (!parseIngredientNode(baseVal, rec.baseIngredient, outError) ||
-        !parseResultNode(resVal, rec.result, outError)) {
+        !parseResultNode(resVal, rec.result, outError, &rec.resultPatch)) {
       return failParse(outError);
     }
     if (const JsonVal tmplVal = root["template"]) {
@@ -1532,7 +1684,8 @@ bool RecipeRegistry::load(const std::filesystem::path &dir) {
 
 std::optional<CraftingRecipeMatch>
 RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
-                              std::span<const ItemStack> slots) const {
+                              std::span<const ItemStack> slots,
+                              const World *world) const {
   if (gridWidth <= 0 || gridHeight <= 0 || gridWidth > 3 || gridHeight > 3)
     return std::nullopt;
   const auto gridSize = static_cast<std::size_t>(gridWidth * gridHeight);
@@ -1566,13 +1719,19 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
   const std::span<const ItemStack> activeSlots = slots.first(gridSize);
 
   for (const CraftingRecipe &rec : craftingRecipes_) {
+    const auto match = [&rec](ItemStack result)
+        -> std::optional<CraftingRecipeMatch> {
+      if (!isValidRecipeResult(result))
+        return std::nullopt;
+      return CraftingRecipeMatch{rec.id, std::move(result), false, rec.kind};
+    };
     switch (rec.kind) {
     case RecipeKind::CraftingShaped: {
       if (ingCount != rec.ingredientCount)
         break;
       if (matchShapedGrid(rec, subW, subH, minX, minY, gridWidth, slots, false) ||
           matchShapedGrid(rec, subW, subH, minX, minY, gridWidth, slots, true)) {
-        return CraftingRecipeMatch{rec.id, rec.result, false, rec.kind};
+        return match(rec.result);
       }
       break;
     }
@@ -1581,7 +1740,7 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
           nonEmpty.size() > std::numeric_limits<std::uint16_t>::digits)
         break;
       if (matchShapelessRecursive(rec.shapelessIngredients, 0, nonEmpty, 0))
-        return CraftingRecipeMatch{rec.id, rec.result, false, rec.kind};
+        return match(rec.result);
       break;
     }
     case RecipeKind::CraftingTransmute: {
@@ -1593,7 +1752,11 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
       int matMatches = 0;
       bool valid = true;
       for (const ItemStack *s : nonEmpty) {
-        if (!matchedInput && rec.transmuteInput.matches(*s)) {
+        if (rec.transmuteInput.matches(*s)) {
+          if (matchedInput) {
+            valid = false;
+            break;
+          }
           matchedInput = s;
         } else if (rec.transmuteMaterial.matches(*s)) {
           ++matMatches;
@@ -1603,12 +1766,12 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
         }
       }
       if (valid && matchedInput && matMatches >= rec.minMaterialCount &&
-          matMatches <= rec.maxMaterialCount &&
-          !matchedInput->isSameItem(rec.result)) {
+          matMatches <= rec.maxMaterialCount) {
         ItemStack out = copyWithOriginalComponents(
-            rec.result, *matchedInput,
+            rec.result, rec.resultPatch, *matchedInput,
             rec.addMaterialCountToResult ? matMatches : 0);
-        return CraftingRecipeMatch{rec.id, std::move(out), false, rec.kind};
+        if (out.count != 1 || !out.isSameItemSameComponents(*matchedInput))
+          return match(std::move(out));
       }
       break;
     }
@@ -1626,16 +1789,31 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
           }
           if (outerOk) {
             ItemStack out = rec.result;
-            if (center.components) {
-              ItemComponentData comp;
-              comp.potionId = center.components->potionId;
-              comp.potionCustomColor = center.components->potionCustomColor;
-              comp.potionCustomEffects = center.components->potionCustomEffects;
-              comp.potionCustomName = center.components->potionCustomName;
-              if (!comp.empty())
-                out = withItemComponents(std::move(out), std::move(comp));
+            if (!isValidRecipeResult(out))
+              return std::nullopt;
+            constexpr auto potionContents = "minecraft:potion_contents";
+            if (!itemHasComponent(center, potionContents))
+              return match(withRemovedItemComponent(std::move(out), potionContents));
+
+            ItemComponentData comp =
+                out.components ? *out.components : ItemComponentData{};
+            const ItemComponentData emptySource;
+            const auto &source = center.components ? *center.components : emptySource;
+            comp.potionId = source.potionId;
+            comp.potionCustomColor = source.potionCustomColor;
+            comp.potionCustomEffects = source.potionCustomEffects;
+            comp.potionCustomName = source.potionCustomName;
+            comp.unmarkComponentRemoved(potionContents);
+            comp.extraComponents.erase(potionContents);
+            if (const auto it = source.extraComponents.find(potionContents);
+                it != source.extraComponents.end()) {
+              comp.extraComponents.emplace(potionContents, it->second);
+            } else if (comp.potionId.empty() && !comp.potionCustomColor &&
+                       comp.potionCustomEffects.empty() && !comp.potionCustomName &&
+                       !itemPrototypeHasComponent(*out.item(), potionContents)) {
+              comp.extraComponents.emplace(potionContents, nbt_util::compoundTag());
             }
-            return CraftingRecipeMatch{rec.id, std::move(out), false, rec.kind};
+            return match(withItemComponents(std::move(out), std::move(comp)));
           }
         }
       }
@@ -1643,43 +1821,43 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
     }
     case RecipeKind::CraftingDye:
       if (auto out = tryMatchCraftingDye(rec, nonEmpty))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingDecoratedPot:
       if (auto out = tryMatchDecoratedPot(rec, gridWidth, gridHeight, ingCount,
                                           activeSlots)) {
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       }
       break;
     case RecipeKind::CraftingSpecialBannerDuplicate:
       if (auto out = tryMatchBannerDuplicate(rec, nonEmpty))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialBookCloning:
       if (auto out = tryMatchBookCloning(rec, nonEmpty))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialFireworkRocket:
       if (auto out = tryMatchFireworkRocket(rec, activeSlots, ingCount))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialFireworkStar:
       if (auto out = tryMatchFireworkStar(rec, activeSlots, ingCount))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialFireworkStarFade:
       if (auto out = tryMatchFireworkStarFade(rec, activeSlots, ingCount))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialMapExtending:
       if (auto out = tryMatchMapExtending(rec, gridWidth, gridHeight, ingCount,
-                                          activeSlots)) {
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+                                         activeSlots, world)) {
+        return match(std::move(*out));
       }
       break;
     case RecipeKind::CraftingSpecialShieldDecoration:
       if (auto out = tryMatchShieldDecoration(rec, nonEmpty))
-        return CraftingRecipeMatch{rec.id, std::move(*out), false, rec.kind};
+        return match(std::move(*out));
       break;
     default:
       break;
@@ -1687,7 +1865,8 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
   }
 
   if (hasRepairItemRecipe_) {
-    if (auto repaired = tryRepairItem(nonEmpty)) {
+    if (auto repaired = tryRepairItem(nonEmpty);
+        repaired && isValidRecipeResult(*repaired)) {
       return CraftingRecipeMatch{"minecraft:repair_item", std::move(*repaired),
                                  true, RecipeKind::CraftingRepairItem};
     }
@@ -1701,7 +1880,7 @@ const CookingRecipe *RecipeRegistry::matchCooking(RecipeKind kind,
     return nullptr;
   for (const CookingRecipe &rec : cookingRecipes_) {
     if (rec.kind == kind && rec.ingredient.matches(input))
-      return &rec;
+      return isValidRecipeResult(rec.result) ? &rec : nullptr;
   }
   return nullptr;
 }
@@ -1712,7 +1891,7 @@ RecipeRegistry::matchStonecutting(const ItemStack &input) const {
   if (input.empty())
     return matches;
   for (const StonecutterRecipe &rec : stonecutterRecipes_) {
-    if (rec.ingredient.matches(input))
+    if (rec.ingredient.matches(input) && isValidRecipeResult(rec.result))
       matches.push_back(&rec);
   }
   return matches;
@@ -1731,20 +1910,23 @@ RecipeRegistry::matchSmithing(const ItemStack &templateSlot,
       continue;
     }
     if (rec.kind == RecipeKind::SmithingTransform) {
-      ItemStack out = copyWithOriginalComponents(rec.result, baseSlot);
+      ItemStack out =
+          copyWithOriginalComponents(rec.result, rec.resultPatch, baseSlot);
+      if (out.empty())
+        return std::nullopt;
       return SmithingRecipeMatch{rec.id, rec.kind, std::move(out)};
     }
     if (rec.kind == RecipeKind::SmithingTrim) {
       const auto material = trimMaterialForStack(additionSlot);
       if (!material)
         continue;
-      if (baseSlot.components) {
+      if (itemHasComponent(baseSlot, "minecraft:trim") && baseSlot.components) {
         const auto &extra = baseSlot.components->extraComponents;
         if (auto it = extra.find("minecraft:trim");
             it != extra.end() && it->second.isCompound()) {
-          const auto curMat = nbt_util::getString(it->second, "material");
+          const auto *curMat = nbt_util::getField(it->second, "material");
           const auto curPat = nbt_util::getString(it->second, "pattern");
-          if (curMat && curPat && normalizeId(*curMat) == *material &&
+          if (curMat && trimMaterialHolder(*curMat) == material && curPat &&
               normalizeId(*curPat) == rec.pattern) {
             continue;
           }
@@ -1755,10 +1937,13 @@ RecipeRegistry::matchSmithing(const ItemStack &templateSlot,
       ItemComponentData comp =
           out.components ? *out.components : ItemComponentData{};
       nbt::Tag trimTag = nbt_util::compoundTag();
-      nbt_util::putTag(trimTag, "material", nbt_util::strTag(*material));
+      nbt_util::putTag(trimTag, "material", *material);
       nbt_util::putTag(trimTag, "pattern", nbt_util::strTag(rec.pattern));
       comp.extraComponents["minecraft:trim"] = std::move(trimTag);
+      comp.unmarkComponentRemoved("minecraft:trim");
       out = withItemComponents(std::move(out), std::move(comp));
+      if (!isValidRecipeResult(out))
+        return std::nullopt;
       return SmithingRecipeMatch{rec.id, rec.kind, std::move(out)};
     }
   }

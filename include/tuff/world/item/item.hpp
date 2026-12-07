@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -319,6 +320,8 @@ struct ItemComponentData {
   std::optional<nbt::Tag> customNameTag;
   std::optional<nbt::Tag> itemNameTag;
   bool hasExplicitDamage = false;
+  // These modeled fields use empty containers for both absent and empty.
+  std::set<std::string, std::less<>> explicitEmptyComponents;
 
   bool isComponentRemoved(std::string_view componentId) const noexcept;
   void markComponentRemoved(std::string_view componentId);
@@ -336,7 +339,8 @@ struct ItemComponentData {
            writableBookFilteredPages.empty() && !writtenBookContent &&
            !instrumentId && !lodestoneTracker &&
            !fireworkExplosion && !fireworks && !useCooldown &&
-           extraComponents.empty() && removedComponents.empty();
+           extraComponents.empty() && removedComponents.empty() &&
+           explicitEmptyComponents.empty();
   }
   bool operator==(const ItemComponentData &other) const;
 };
@@ -449,6 +453,9 @@ float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
                        const WorldTagBundle *tags = nullptr);
 bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state,
                                const WorldTagBundle *tags = nullptr);
+int effectiveToolDamagePerBlock(const ItemStack &stack);
+bool canDestroyBlocksInCreative(const ItemStack &stack);
+int effectiveWeaponDamagePerAttack(const ItemStack &stack);
 std::vector<ItemStack> blockDropsForTool(const BlockState &state,
                                          const ItemStack &tool);
 

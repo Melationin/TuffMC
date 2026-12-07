@@ -398,15 +398,12 @@ void testServerTickSpawning() {
     assert(disabledSpawner->spawnDelay == 0);
     assert(countMobs(disabled, "minecraft:zombie") == 0);
     // 刷怪蛋也被拒绝（`SpawnEggItem.useOn` 的 FAIL 分支）。
+    ItemStack pigEgg = itemStack("minecraft:pig_spawn_egg", 1);
+    BlockUseContext eggCtx;
+    eggCtx.heldItem = &pigEgg;
+    eggCtx.creative = false;
     assert(!Blocks::SPAWNER.useItemOn(disabled, pos, disabled.getBlock(pos),
-                                      [&] {
-                                        ItemStack egg =
-                                            itemStack("minecraft:pig_spawn_egg", 1);
-                                        BlockUseContext eggCtx;
-                                        eggCtx.heldItem = &egg;
-                                        eggCtx.creative = false;
-                                        return eggCtx;
-                                      }()));
+                                      eggCtx));
   }
 
   // 旁观者不算「附近有玩家」。

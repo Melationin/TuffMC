@@ -3381,10 +3381,15 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       return true;
     if (isMount) {
       if (menuSlot == 0)
-        return st.is(Items::SADDLE) ||
-               (st.item() && st.item()->equipSlot() == EquipSlotKind::Saddle);
+        return itemEquipmentSlot(st) == EquipSlotKind::Saddle &&
+               itemCanEquipOn(st, *horse, *world_);
       if (menuSlot == 1)
-        return st.item() && st.item()->equipSlot() == EquipSlotKind::Body;
+        return itemEquipmentSlot(st) == EquipSlotKind::Body &&
+               (horse->typeName() == "minecraft:llama" ||
+                horse->typeName() == "minecraft:trader_llama" ||
+                world_->hasEntityTypeTag(horse->typeName(), "minecraft:can_wear_horse_armor")
+                    .value_or(false)) &&
+               itemCanEquipOn(st, *horse, *world_);
     }
     return true;
   };
@@ -3489,17 +3494,57 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     if (!hasSlot(slotNum))
       break;
     ItemStack slotStack = getSlot(slotNum);
-    if ((buttonNum == 0 || buttonNum == 1) &&
-        (isBundleItem(carriedItem_) || isBundleItem(slotStack))) {
-      const auto selIt = bundleSelectedItems_.find(slotNum);
-      const int sel = (selIt != bundleSelectedItems_.end()) ? selIt->second : -1;
-      if (bundleHandleSlotClick(carriedItem_, slotStack, buttonNum == 1, sel)) {
-        setSlotVal(slotNum, slotStack);
-        if (buttonNum == 1)
-          bundleSelectedItems_.erase(slotNum);
-        break;
+    const bool cursorBundle = isBundleItem(carriedItem_) &&
+        itemHasComponent(carriedItem_, "minecraft:bundle_contents");
+    const bool slotBundle = isBundleItem(slotStack) &&
+        itemHasComponent(slotStack, "minecraft:bundle_contents");
+    const auto selected = bundleSelectedItems_.find(slotNum);
+    const int index = selected == bundleSelectedItems_.end() ? -1 : selected->second;
+    const bool mayModify = !isMount || slotNum >= 2 || creativeMode ||
+                           !EnchantmentHelper::hasBindingCurse(slotStack);
+    if (buttonNum == 1 && cursorBundle && slotStack.empty()) {
+      ItemStack updated = carriedItem_;
+      ItemStack extracted = bundleRemoveOne(updated);
+      if (!extracted.empty() && canPlace(slotNum, extracted)) {
+        const int limit = slotMaxStack(slotNum, extracted);
+        if (extracted.count > limit) {
+          ItemStack excess = extracted;
+          excess.count -= limit;
+          extracted.count = limit;
+          bundleTryInsert(updated, excess);
+          if (!excess.empty())
+            break;
+        }
+        carriedItem_ = std::move(updated);
+        setSlotVal(slotNum, std::move(extracted));
       }
+      break;
     }
+    if (buttonNum == 0 && cursorBundle && !slotStack.empty()) {
+      if (mayModify) {
+        if (bundleTryInsert(carriedItem_, slotStack) > 0)
+          setSlotVal(slotNum, std::move(slotStack));
+      }
+      bundleSelectedItems_.erase(slotNum);
+      break;
+    }
+    if (buttonNum == 0 && slotBundle && !carriedItem_.empty()) {
+      if (mayModify && bundleTryInsert(slotStack, carriedItem_) > 0)
+        setSlotVal(slotNum, std::move(slotStack));
+      bundleSelectedItems_.erase(slotNum);
+      break;
+    }
+    if (buttonNum == 1 && slotBundle && carriedItem_.empty()) {
+      if (mayModify) {
+        carriedItem_ = bundleRemoveOne(slotStack, index);
+        if (!carriedItem_.empty())
+          setSlotVal(slotNum, std::move(slotStack));
+      }
+      bundleSelectedItems_.erase(slotNum);
+      break;
+    }
+    if (slotBundle)
+      bundleSelectedItems_.erase(slotNum);
     if (buttonNum == 0) {
       if (carriedItem_.empty()) {
         if (!slotStack.empty()) {
@@ -4259,7 +4304,7 @@ void Session::tick() {
         cancelActiveUse();
       } else {
         const std::int64_t elapsed64 = std::max<std::int64_t>(
-            0, world_->gameTime() - activeUse_->startTick);
+            0, connectionTicks_ - activeUse_->startTick);
         if (activeUse_->isConsumable) {
           if (elapsed64 >= activeUse_->useDurationTicks) {
             const ActiveItemUse active = *activeUse_;
@@ -4274,7 +4319,7 @@ void Session::tick() {
             params.reach = 5.0;
             params.player = playerEntity_.get();
             ItemStack updated = held;
-            const ItemUseResult res = useItemInAir(*world_, updated, params);
+            const ItemUseResult res = finishUsingItem(*world_, updated, params);
             if (res.consumesAction()) {
               if (updated != held)
                 setSlot(active.handSlot, std::move(updated));
@@ -4302,22 +4347,42 @@ void Session::tick() {
             return world_->isLoaded(p) && hasChunk(p);
           };
           params.canInteract = [&](Pos p) { return canInteract(p); };
-          params.targetBlockPos = activeUse_->targetBlockPos;
-          params.targetBlockFace = activeUse_->targetBlockFace;
-          params.hasTargetBlock = activeUse_->hasTargetBlock;
-
-          if (heldDef && heldDef->behavior() == ItemBehaviorKind::Brush) {
-            const int remainingTicks = std::max(
-                0, activeUse_->useDurationTicks - static_cast<int>(elapsed64));
+          const auto kind = heldDef->behavior();
+          if (kind == ItemBehaviorKind::Brush || kind == ItemBehaviorKind::Bundle ||
+              kind == ItemBehaviorKind::Crossbow) {
+            const int handSlot = activeUse_->handSlot;
+            const std::int64_t useTick = kind == ItemBehaviorKind::Crossbow
+                                            ? elapsed64
+                                            : std::max<std::int64_t>(0, elapsed64 - 1);
+            const int remainingTicks = static_cast<int>(std::max<std::int64_t>(
+                0, activeUse_->useDurationTicks - useTick));
+            params.eyePos = playerEntity_->eyePosition();
+            params.reach = playerEntity_->blockInteractionRange();
+            params.stopUsing = [this]() { cancelActiveUse(); };
+            params.findOrConsumeProjectile = [&](bool consume) {
+              return findOrConsumeArrow(consume);
+            };
+            int bundleMenuSlot = -1;
+            if (kind == ItemBehaviorKind::Bundle &&
+                (!openContainer_ || handSlot != 40)) {
+              bundleMenuSlot = openContainer_
+                                   ? activeMenuSlotCount() - 9 + handSlot
+                                   : (handSlot == 40 ? 45 : 36 + handSlot);
+              if (const auto selected = bundleSelectedItems_.find(bundleMenuSlot);
+                  selected != bundleSelectedItems_.end())
+                params.bundleSelectedIndex = selected->second;
+            }
             ItemStack updated = held;
             onUseTickItem(*world_, updated, params, remainingTicks);
-            if (updated != held)
-              setSlot(activeUse_->handSlot, std::move(updated));
-            if (activeUse_ && !playerEntity_->isUsingItem())
-              setLivingUseFlags(true, activeUse_->handSlot == 40);
+            if (updated != held) {
+              if (bundleMenuSlot >= 0)
+                bundleSelectedItems_.erase(bundleMenuSlot);
+              setSlot(handSlot, std::move(updated));
+            }
           }
 
-          if (activeUse_ && activeUse_->useDurationTicks > 0 &&
+          if (activeUse_ && kind != ItemBehaviorKind::Crossbow &&
+              activeUse_->useDurationTicks > 0 &&
               elapsed64 >= activeUse_->useDurationTicks) {
             const ActiveItemUse active = *activeUse_;
             const bool alreadyStoppedInWorldTick = !playerEntity_->isUsingItem();

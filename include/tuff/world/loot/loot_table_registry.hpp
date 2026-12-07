@@ -11,12 +11,16 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace tuff {
+
+struct CookingRecipe;
 
 /// 26.1 战利品表注册表：加载期一次性解析 JSON 为紧凑 IR，运行期零 JSON 解析。
 class LootTableRegistry {
@@ -50,6 +54,8 @@ public:
                                   std::string &outError);
 
   const LootTable *find(std::string_view id) const;
+  const CookingRecipe *matchLootSmelting(const ItemStack &stack,
+                                          const World *world) const;
   const LootConditionNode *findPredicate(std::string_view id) const;
   const std::vector<LootFunctionNode> *
   findItemModifier(std::string_view id) const;
@@ -76,6 +82,9 @@ private:
   phmap::flat_hash_map<std::string, std::vector<LootFunctionNode>,
                        AnkerlStringHash, std::equal_to<>>
       itemModifiers_;
+  struct PackSmelting;
+  std::shared_ptr<const PackSmelting> packSmelting_;
+  std::set<std::string, std::less<>> overriddenRecipes_;
   Diagnostics diagnostics_;
 };
 

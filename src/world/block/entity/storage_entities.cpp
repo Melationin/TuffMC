@@ -57,6 +57,11 @@
 #include <vector>
 
 namespace tuff {
+
+LivingEntity *explosionBlockIndirectSource(World &world,
+                                           const ExplosionHitContext &ctx);
+void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
+                             const ExplosionHitContext &ctx);
 namespace {
 
 // ItemStack.CODEC 的 MAP_CODEC（id + count + components）由 item_nbt_codec 提供。
@@ -1007,7 +1012,8 @@ int LecternBlockEntity::getRedstoneSignal() const {
 // JukeboxBlockEntity
 // ===========================================================================
 std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
-  if (stack.empty())
+  if (stack.empty() ||
+      itemIsComponentRemoved(stack, "minecraft:jukebox_playable"))
     return {};
   if (stack.components) {
     const auto &extra = stack.components->extraComponents;
@@ -1022,6 +1028,7 @@ std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
       return {};
     }
   }
+  // TODO: use the item prototype registry once it models jukebox_playable.
   constexpr std::string_view kDiscPrefix = "minecraft:music_disc_";
   const std::string_view itemId = stack.id();
   if (itemId.starts_with(kDiscPrefix)) {
@@ -5445,8 +5452,7 @@ void creakingHeartPlayerWillDestroy(World &world, Pos pos,
                                     const BlockState &state, bool creative) {
   if (auto be = world.getBlockEntity<CreakingHeartBlockEntity>(pos)) {
     creakingHeartPreRemove(world, pos, state, *be, false);
-    if (!creative && state.getView("natural", "false") == "true" &&
-        world.rules.blockDrops) {
+    if (!creative && state.getView("natural", "false") == "true") {
       popBlockExperience(world, pos, 20 + world.random.nextInt(5));
     }
   }
@@ -5457,27 +5463,17 @@ void creakingHeartOnExplosionHit(World &world, Pos pos, const BlockState &state,
   if (ctx.interaction == ExplosionBlockInteraction::Destroy) {
     if (auto be = world.getBlockEntity<CreakingHeartBlockEntity>(pos)) {
       creakingHeartPreRemove(world, pos, state, *be, false);
-      if (auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity)) {
+      if (const auto *player = dynamic_cast<const ServerPlayer *>(
+              explosionBlockIndirectSource(world, ctx))) {
         if (!player->creative && !player->isSpectator() &&
-            state.getView("natural", "false") == "true" &&
-            world.rules.blockDrops) {
+            state.getView("natural", "false") == "true") {
           popBlockExperience(world, pos, 20 + world.random.nextInt(5));
         }
       }
     }
-    if (ctx.onDrop && world.rules.blockDrops) {
-      BlockLootOptions opts;
-      opts.breaker = ctx.sourceEntity;
-      opts.explosionRadius = ctx.explosionRadius;
-      const auto be = world.getBlockEntity(pos);
-      opts.blockEntity = be.get();
-      for (const auto &drop : world.evaluateBlockLoot(pos, state, opts))
-        ctx.onDrop(ctx.dropUserData, pos, drop);
-    }
-    world.setBlock(pos, airState(), 3);
+    defaultExplosionDestroy(world, pos, state, ctx);
   }
 }
-
 
 // ===========================================================================
 // BeaconBlockEntity.tick（服务端）
@@ -7266,21 +7262,11 @@ BlockState beehiveUpdateShape(World &world, Pos pos, const BlockState &state,
 
 void beehiveOnExplosionHit(World &world, Pos pos, const BlockState &state,
                            const ExplosionHitContext &ctx) {
-  if (auto hive = beehiveEntityAt(world, pos)) {
+  auto hive = beehiveEntityAt(world, pos);
+  defaultExplosionDestroy(world, pos, state, ctx);
+  if (hive) {
     hive->angerNearbyBees(world, pos,
                           dynamic_cast<LivingEntity *>(ctx.sourceEntity));
-  }
-  if (ctx.interaction == ExplosionBlockInteraction::Destroy) {
-    if (ctx.onDrop && world.rules.blockDrops) {
-      BlockLootOptions opts;
-      opts.breaker = ctx.sourceEntity;
-      opts.explosionRadius = ctx.explosionRadius;
-      const auto be = world.getBlockEntity(pos);
-      opts.blockEntity = be.get();
-      for (const auto &drop : world.evaluateBlockLoot(pos, state, opts))
-        ctx.onDrop(ctx.dropUserData, pos, drop);
-    }
-    world.setBlock(pos, airState(), 3);
   }
 }
 
@@ -7288,15 +7274,30 @@ void beehiveOnExplosionHit(World &world, Pos pos, const BlockState &state,
 
 // `SpawnEggItem.useOn` 的刷怪笼分支（`level.getBlockEntity(pos) instanceof Spawner`）：
 // 把 `SpawnData.entity.id` 换成刷怪蛋的实体类型，非创造模式消耗 1 个，并标脏。
+std::string spawnerEggEntityType(const ItemStack &stack) {
+  if (stack.empty() || stack.item()->spawnEntityType().empty() ||
+      itemIsComponentRemoved(stack, "minecraft:entity_data"))
+    return {};
+  if (stack.components) {
+    const auto it = stack.components->extraComponents.find("minecraft:entity_data");
+    if (it != stack.components->extraComponents.end()) {
+      const auto id = nbt_util::getString(it->second, "id");
+      if (!id || id->empty())
+        return {};
+      const std::string typeId = canonicalName(std::string(*id));
+      return findEntityTypeIndex(typeId) ? typeId : std::string{};
+    }
+  }
+  return std::string(stack.item()->spawnEntityType());
+}
+
 bool spawnerUseItemOn(World &world, Pos pos, const BlockState &,
                       const BlockUseContext &ctx) {
   auto spawner = spawnerEntityAt(world, pos);
   if (!spawner)
     return false;
   const ItemStack *held = heldOf(ctx);
-  if (!held || !held->item())
-    return false;
-  const std::string_view typeId = held->item()->spawnEntityType();
+  const std::string typeId = held ? spawnerEggEntityType(*held) : std::string{};
   if (typeId.empty())
     return false;
   // `SpawnEggItem.useOn`：`!serverLevel.isSpawnerBlockEnabled()` 时直接 FAIL，
@@ -7320,9 +7321,7 @@ bool trialSpawnerUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!spawner)
     return false;
   const ItemStack *held = heldOf(ctx);
-  if (!held || !held->item())
-    return false;
-  const std::string_view typeId = held->item()->spawnEntityType();
+  const std::string typeId = held ? spawnerEggEntityType(*held) : std::string{};
   if (typeId.empty())
     return false;
   // `SpawnEggItem.useOn`：`!serverLevel.isSpawnerBlockEnabled()` 时 FAIL。

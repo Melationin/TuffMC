@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/decoration/display_entities.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
@@ -16,6 +17,10 @@
 namespace tuff {
 
 namespace {
+
+bool appliesMeleeWear(const Entity &target) {
+  return target.isLiving() || dynamic_cast<const EnderDragonPart *>(&target);
+}
 
 void syncCreativeBlockRangeAttribute(AttributeMap &attributes, bool creative) {
   auto &blockAttr = attributes.ensure(AttributeId::BlockInteractionRange);
@@ -988,10 +993,10 @@ bool ServerPlayer::stabAttack(World &world, EquipmentSlot slot, Entity &target,
   if (!wasHurt && !dealsKnockback && !dismounted)
     return false;
 
-  if (weaponItem.item() && weaponItem.item()->weaponDamagePerAttack() > 0 &&
-      !creative) {
+  if (const int wear = effectiveWeaponDamagePerAttack(weaponItem);
+      wear > 0 && !creative && appliesMeleeWear(target)) {
     const bool broken = weaponItem.hurtAndBreak(
-        weaponItem.item()->weaponDamagePerAttack(), false, &world.random);
+        wear, false, &world.random);
     setItemSlot(slot, weaponItem);
     if (broken)
       broadcastBreakEvent(world, slot);
@@ -1241,10 +1246,10 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     causeFoodExhaustion(0.1f);
   }
 
-  if (weapon.item() && weapon.item()->weaponDamagePerAttack() > 0 &&
-      !creative) {
+  if (const int wear = effectiveWeaponDamagePerAttack(weapon);
+      wasHurt && wear > 0 && !creative && appliesMeleeWear(target)) {
     const bool broken = weapon.hurtAndBreak(
-        weapon.item()->weaponDamagePerAttack(), false, &world.random);
+        wear, false, &world.random);
     setItemSlot(EquipmentSlot::MainHand, std::move(weapon));
     if (broken)
       broadcastBreakEvent(world, EquipmentSlot::MainHand);

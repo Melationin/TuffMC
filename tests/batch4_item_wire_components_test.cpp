@@ -8,7 +8,10 @@
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -23,6 +26,10 @@ namespace {
 void roundTripWireAndNbt(const Registry &registry, const ItemStack &original,
                          int expectedComponentId = -1) {
   assert(!original.empty());
+  if (!original.components) {
+    std::cerr << "FAIL: original.components is null for expectedComponentId="
+              << expectedComponentId << "\n";
+  }
   assert(original.components != nullptr);
 
   if (expectedComponentId >= 0) {
@@ -100,8 +107,9 @@ void roundTripExtra(const Registry &registry, std::string_view itemName,
                       compId);
 }
 
-void testAll103Registered() {
-  static constexpr std::array<std::string_view, 103> kExpectedNetworkSynced{{
+void testAll110Registered() {
+  static constexpr std::array<std::string_view, 110> kExpectedComponents{{
+      "minecraft:custom_data",
       "minecraft:max_stack_size",
       "minecraft:max_damage",
       "minecraft:damage",
@@ -123,6 +131,7 @@ void testAll103Registered() {
       "minecraft:repair_cost",
       "minecraft:creative_slot_lock",
       "minecraft:enchantment_glint_override",
+      "minecraft:intangible_projectile",
       "minecraft:food",
       "minecraft:consumable",
       "minecraft:use_remainder",
@@ -147,6 +156,7 @@ void testAll103Registered() {
       "minecraft:dyed_color",
       "minecraft:map_color",
       "minecraft:map_id",
+      "minecraft:map_decorations",
       "minecraft:map_post_processing",
       "minecraft:charged_projectiles",
       "minecraft:bundle_contents",
@@ -156,6 +166,7 @@ void testAll103Registered() {
       "minecraft:writable_book_content",
       "minecraft:written_book_content",
       "minecraft:trim",
+      "minecraft:debug_stick_state",
       "minecraft:entity_data",
       "minecraft:bucket_entity_data",
       "minecraft:block_entity_data",
@@ -164,6 +175,7 @@ void testAll103Registered() {
       "minecraft:ominous_bottle_amplifier",
       "minecraft:jukebox_playable",
       "minecraft:provides_banner_patterns",
+      "minecraft:recipes",
       "minecraft:lodestone_tracker",
       "minecraft:firework_explosion",
       "minecraft:fireworks",
@@ -175,6 +187,8 @@ void testAll103Registered() {
       "minecraft:container",
       "minecraft:block_state",
       "minecraft:bees",
+      "minecraft:lock",
+      "minecraft:container_loot",
       "minecraft:break_sound",
       "minecraft:villager/variant",
       "minecraft:wolf/variant",
@@ -208,35 +222,203 @@ void testAll103Registered() {
   }};
 
   const auto ids = registeredComponentWireIds();
-  assert(ids.size() == 103);
+  assert(ids.size() == kExpectedComponents.size());
 
   std::set<int> expectedIds;
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (i > 0)
       assert(ids[i - 1] < ids[i]);
   }
-  for (std::string_view name : kExpectedNetworkSynced) {
+  for (std::string_view name : kExpectedComponents) {
     const auto cid = dataComponentIdByName(name);
     assert(cid.has_value());
     assert(isComponentWireSupported(*cid));
     expectedIds.insert(*cid);
   }
-  assert(expectedIds.size() == 103);
+  assert(expectedIds.size() == kExpectedComponents.size());
   for (int id : ids)
     assert(expectedIds.contains(id));
+}
 
-  for (std::string_view nonSynced : {
-           "minecraft:custom_data",
-           "minecraft:intangible_projectile",
-           "minecraft:map_decorations",
-           "minecraft:debug_stick_state",
-           "minecraft:recipes",
-           "minecraft:lock",
-           "minecraft:container_loot",
-       }) {
-    const auto cid = dataComponentIdByName(nonSynced);
-    assert(cid.has_value());
-    assert(!isComponentWireSupported(*cid));
+void testNbtBackedComponents(const Registry &registry) {
+  using nbt::Tag;
+  Tag custom = Tag::makeCompound();
+  custom.put("enabled", Tag::makeByte(1));
+  Tag decorations = Tag::makeCompound();
+  Tag marker = Tag::makeCompound();
+  marker.put("type", Tag::makeString("minecraft:player"));
+  marker.put("x", Tag::makeDouble(11.0));
+  marker.put("z", Tag::makeDouble(-5.0));
+  marker.put("rotation", Tag::makeFloat(90.0f));
+  decorations.put("marker", std::move(marker));
+  Tag debug = Tag::makeCompound();
+  debug.put("minecraft:oak_stairs", Tag::makeString("facing"));
+  Tag lock = Tag::makeCompound();
+  lock.put("items", Tag::makeString("minecraft:stone"));
+  Tag loot = Tag::makeCompound();
+  loot.put("loot_table", Tag::makeString("minecraft:chests/simple_dungeon"));
+  loot.put("seed", Tag::makeLong(5));
+  const std::array<std::pair<int, Tag>, 7> components{{
+      {0, std::move(custom)}, {22, Tag::makeCompound()},
+      {47, std::move(decorations)}, {57, std::move(debug)},
+      {66, Tag::makeList(8, {Tag::makeString("minecraft:crafting_table")})},
+      {78, std::move(lock)}, {79, std::move(loot)},
+  }};
+  Tag exact = Tag::makeCompound();
+  for (const auto &[id, value] : components) {
+    const auto name = dataComponentNameById(id);
+    roundTripExtra(registry, "minecraft:stone", name, value, id);
+    exact.put(std::string(name), value);
+  }
+  Tag predicate = Tag::makeCompound();
+  predicate.put("components", std::move(exact));
+  roundTripExtra(registry, "minecraft:stone", "minecraft:can_place_on",
+                 Tag::makeList(10, {std::move(predicate)}), 14);
+}
+
+void testModifiedUtf8(const Registry &registry) {
+  using nbt::Tag;
+  const std::string text("A\0\xe4\xb8\xad\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", 13);
+  const Bytes javaBytes{8, 0, 18, 'A', 0xc0, 0x80, 0xe4, 0xb8, 0xad,
+                        0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80,
+                        0xed, 0xaf, 0xbf, 0xed, 0xbf, 0xbf};
+  assert(nbt::writeNetworkAny(Tag::makeString(text)) == javaBytes);
+  assert(nbt::readNetworkAny(javaBytes).asString() == text);
+
+  Tag compound = Tag::makeCompound();
+  compound.put(text, Tag::makeString(text));
+  const auto compoundWire = nbt::writeNetworkAny(compound);
+  assert(nbt::readNetworkAny(compoundWire).get(text)->asString() == text);
+  const auto rootBytes = nbt::writeRoot({text, compound});
+  const auto root = nbt::parseRoot(rootBytes);
+  assert(root.name == text && root.value.get(text)->asString() == text);
+
+  // The 16-bit NBT length measures the encoded bytes.
+  bool tooLong = false;
+  try {
+    (void)nbt::writeNetworkAny(Tag::makeString(std::string(32768, '\0')));
+  } catch (const nbt::Error &) {
+    tooLong = true;
+  }
+  assert(tooLong);
+
+  ItemComponentData patch;
+  patch.customName = text;
+  std::vector<std::pair<int, Writer>> entries;
+  encodeItemComponents(registry, patch, entries);
+  assert(entries.size() == 1 && entries[0].first == 6);
+  assert(entries[0].second.data == javaBytes);
+  roundTripWireAndNbt(registry, withItemComponents(itemStack(Items::STONE, 1), patch), 6);
+
+  Writer protocolString;
+  protocolString.string(text);
+  assert(protocolString.data.front() == text.size());
+  assert(protocolString.data[2] == 0);
+  Reader reader(protocolString.data);
+  assert(reader.string() == text && reader.empty());
+}
+
+void testRichTextAndBooks(const Registry &registry) {
+  using nbt::Tag;
+  Tag styled = Tag::makeCompound();
+  styled.put("text", Tag::makeString("Colored"));
+  styled.put("color", Tag::makeString("red"));
+  styled.put("bold", Tag::makeByte(1));
+  ItemComponentData names;
+  names.customName = "Colored";
+  names.customNameTag = styled;
+  names.itemName = "Colored";
+  names.itemNameTag = styled;
+  roundTripWireAndNbt(registry, withItemComponents(itemStack(Items::STONE, 1), names), 9);
+
+  ItemComponentData draft;
+  draft.writableBookPages = {"plain", "raw", "last"};
+  draft.writableBookFilteredPages = {std::nullopt, "", std::nullopt};
+  roundTripWireAndNbt(registry, withItemComponents(itemStack(Items::WRITABLE_BOOK, 1), draft), 54);
+
+  WrittenBookContent book;
+  book.title = "Raw title";
+  book.filteredTitle = "Filtered title";
+  book.author = "Author";
+  book.pages = {"Colored", "plain", "end"};
+  book.rawPageTags = {styled, std::nullopt, std::nullopt};
+  book.filteredPageTags = {Tag::makeString("filtered"), styled, std::nullopt};
+  book.resolved = true;
+  roundTripWireAndNbt(registry, withItemWrittenBook(itemStack(Items::WRITTEN_BOOK, 1), book), 55);
+}
+
+void testCanonicalComponentHashes(const Registry &registry) {
+  ItemComponentData patch;
+  nbt::Tag tooltip = nbt::Tag::makeCompound();
+  tooltip.put("hide_tooltip", nbt::Tag::makeByte(1));
+  patch.extraComponents.emplace("minecraft:tooltip_display", tooltip);
+  const auto item = withItemComponents(itemStack(Items::STONE, 1), patch);
+  const auto hashed = hashItemStack(registry, item);
+  assert(hashed.components.addedComponents.at(18) == 0x00d5e0d2);
+  Writer encoded;
+  writeItemStack(encoded, registry, item);
+  Reader reader(encoded.data);
+  assert(hashedStackMatches(registry, hashed, readItemStack(reader, registry)));
+  assert(reader.empty());
+
+  tooltip.put("hide_tooltip", nbt::Tag::makeInt(1));
+  tooltip.put("hidden_components", nbt::Tag::makeList(8));
+  patch.extraComponents["minecraft:tooltip_display"] = std::move(tooltip);
+  assert(hashItemComponents(registry, patch).addedComponents.at(18) == 0x00d5e0d2);
+  patch.extraComponents["minecraft:enchantment_glint_override"] = nbt::Tag::makeByte(1);
+  assert(hashItemComponents(registry, patch).addedComponents.at(21) ==
+         hash_ops::boolean(true));
+
+  // Java hashes a component array as its first component with siblings.
+  patch.customNameTag = nbt::Tag::makeList(
+      8, {nbt::Tag::makeString("one"), nbt::Tag::makeString("two")});
+  const auto arrayHash = hashItemComponents(registry, patch).addedComponents.at(6);
+  auto expanded = nbt::Tag::makeCompound();
+  expanded.put("text", nbt::Tag::makeString("one"));
+  expanded.put("extra", nbt::Tag::makeList(8, {nbt::Tag::makeString("two")}));
+  patch.customNameTag = std::move(expanded);
+  assert(hashItemComponents(registry, patch).addedComponents.at(6) == arrayHash);
+}
+
+void testWirePatchNormalization(const Registry &registry) {
+  const auto roundTrip = [&](const ItemStack &stack) {
+    Writer output;
+    writeItemStack(output, registry, stack);
+    Reader reader(output.data);
+    auto decoded = readItemStack(reader, registry);
+    assert(reader.empty());
+    Writer reencoded;
+    writeItemStack(reencoded, registry, decoded);
+    assert(reencoded.data == output.data);
+    assert(hashedStackMatches(registry, hashItemStack(registry, stack), decoded));
+    return decoded;
+  };
+
+  ItemComponentData emptyPotion;
+  emptyPotion.extraComponents.emplace("minecraft:potion_contents", nbt::Tag::makeCompound());
+  const auto stone = itemStack(Items::STONE, 1);
+  const auto decoded = roundTrip(withItemComponents(stone, emptyPotion));
+  assert(itemHasComponent(decoded, "minecraft:potion_contents"));
+  assert(hashItemStack(registry, decoded).components.addedComponents.at(51) ==
+         hash_ops::map({}));
+  assert(!hashedStackMatches(registry, hashItemStack(registry, stone), decoded));
+  assert(!roundTrip(withItemComponents(itemStack(Items::TIPPED_ARROW, 1), emptyPotion))
+              .components);
+
+  for (const auto &[name, id] : std::array<std::pair<std::string_view, int>, 3>{{
+           {"minecraft:tipped_arrow", 52},
+           {"minecraft:red_shulker_box", 75},
+           {"minecraft:music_disc_cat", 64},
+       }}) {
+    ItemStack stack = itemStack(name, 1);
+    auto patch = std::make_shared<ItemComponentData>();
+    const auto componentName = dataComponentNameById(id);
+    patch->markComponentRemoved(componentName);
+    stack.components = std::move(patch);
+    const auto result = roundTrip(stack);
+    assert(itemIsComponentRemoved(result, componentName));
+    assert(hashItemStack(registry, result).components.removedComponents ==
+           std::vector<int>{id});
   }
 }
 
@@ -287,9 +469,11 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
                    std::move(loreMixed), 11);
   }
 
-  // 12: rarity
+  // 12: rarity (choose an item whose prototype rarity differs from r)
   for (std::string_view r : {"common", "uncommon", "rare", "epic"}) {
-    roundTripExtra(registry, "minecraft:nether_star", "minecraft:rarity",
+    const std::string_view host =
+        (r == "common") ? "minecraft:nether_star" : "minecraft:stone";
+    roundTripExtra(registry, host, "minecraft:rarity",
                    nbt::Tag::makeString(r), 12);
   }
 
@@ -501,7 +685,7 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
   {
     nbt::Tag dr1 = nbt::Tag::makeCompound();
     dr1.put("types", nbt::Tag::makeString("#minecraft:is_fire"));
-    roundTripExtra(registry, "minecraft:netherite_sword",
+    roundTripExtra(registry, "minecraft:diamond_sword",
                    "minecraft:damage_resistant", std::move(dr1), 27);
 
     nbt::Tag dr2 = nbt::Tag::makeCompound();
@@ -544,7 +728,7 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
     nbt::Tag wp = nbt::Tag::makeCompound();
     wp.put("item_damage_per_attack", nbt::Tag::makeInt(2));
     wp.put("disable_blocking_for_seconds", nbt::Tag::makeFloat(5.0f));
-    roundTripExtra(registry, "minecraft:diamond_axe", "minecraft:weapon",
+    roundTripExtra(registry, "minecraft:stick", "minecraft:weapon",
                    std::move(wp), 29);
   }
 
@@ -602,8 +786,8 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
                    std::move(rep), 33);
   }
 
-  // 34: glider
-  roundTripExtra(registry, "minecraft:elytra", "minecraft:glider",
+  // 34: glider (use non-glider item so prototype elision does not drop it)
+  roundTripExtra(registry, "minecraft:leather_chestplate", "minecraft:glider",
                  nbt::Tag::makeCompound(), 34);
 
   // 35: tooltip_style
@@ -691,9 +875,9 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
   roundTripExtra(registry, "minecraft:emerald",
                  "minecraft:additional_trade_cost", nbt::Tag::makeInt(5), 41);
 
-  // 43: dye
+  // 43: dye (use non-default color so prototype elision does not drop it)
   roundTripExtra(registry, "minecraft:red_dye", "minecraft:dye",
-                 nbt::Tag::makeString("red"), 43);
+                 nbt::Tag::makeString("blue"), 43);
 
   // 45: map_color
   roundTripExtra(registry, "minecraft:filled_map", "minecraft:map_color",
@@ -742,8 +926,8 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
                    "minecraft:block_entity_data", std::move(be), 60);
   }
 
-  // 62: provides_trim_material (registered AND direct)
-  roundTripExtra(registry, "minecraft:diamond",
+  // 62: provides_trim_material (registered AND direct; non-default material)
+  roundTripExtra(registry, "minecraft:stick",
                  "minecraft:provides_trim_material",
                  nbt::Tag::makeString("minecraft:diamond"), 62);
   {
@@ -761,8 +945,8 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
   roundTripExtra(registry, "minecraft:ominous_bottle",
                  "minecraft:ominous_bottle_amplifier", nbt::Tag::makeInt(4), 63);
 
-  // 64: jukebox_playable (registered AND direct)
-  roundTripExtra(registry, "minecraft:music_disc_cat",
+  // 64: jukebox_playable (registered AND direct; non-default song)
+  roundTripExtra(registry, "minecraft:stick",
                  "minecraft:jukebox_playable",
                  nbt::Tag::makeString("minecraft:cat"), 64);
   {
@@ -776,8 +960,8 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
                    "minecraft:jukebox_playable", std::move(directSong), 64);
   }
 
-  // 65: provides_banner_patterns
-  roundTripExtra(registry, "minecraft:flower_banner_pattern",
+  // 65: provides_banner_patterns (non-default item)
+  roundTripExtra(registry, "minecraft:stick",
                  "minecraft:provides_banner_patterns",
                  nbt::Tag::makeString("#minecraft:pattern_item/flower"), 65);
 
@@ -841,9 +1025,9 @@ void testAllRemaining77ComponentsRoundTrip(const Registry &registry) {
                    std::move(bees), 77);
   }
 
-  // 80: break_sound
+  // 80: break_sound (use non-default sound; every item defaults to entity.item.break)
   roundTripExtra(registry, "minecraft:egg", "minecraft:break_sound",
-                 nbt::Tag::makeString("minecraft:entity.item.break"), 80);
+                 nbt::Tag::makeString("minecraft:block.glass.break"), 80);
 
   // 81..109: ALL 29 mob/painting variant/collar/color components
   roundTripExtra(registry, "minecraft:villager_spawn_egg",
@@ -1303,11 +1487,16 @@ int main(int argc, char **argv) {
                : std::filesystem::path("assets/protocol775");
   const Registry registry(assets);
 
-  testAll103Registered();
+  testAll110Registered();
+  testNbtBackedComponents(registry);
+  testModifiedUtf8(registry);
+  testRichTextAndBooks(registry);
+  testCanonicalComponentHashes(registry);
+  testWirePatchNormalization(registry);
   testAllRemaining77ComponentsRoundTrip(registry);
   testInvalidPayloadsRejected(registry);
   testComponentRemovalPatchSemantics(registry);
 
-  std::cout << "batch4_item_wire_components_test passed (103/103 components + !removal)\n";
+  std::cout << "batch4_item_wire_components_test passed (110/110 components + patches)\n";
   return 0;
 }

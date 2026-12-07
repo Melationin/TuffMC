@@ -228,7 +228,7 @@ ItemStack makePotionStack(std::string_view itemId, std::string_view potionId,
 
 std::vector<MobEffectInstance> collectPotionEffects(const ItemStack &stack) {
   std::vector<MobEffectInstance> out;
-  if (!stack.components)
+  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return out;
   if (!stack.components->potionId.empty()) {
     if (const PotionDef *def = potionByName(stack.components->potionId)) {
@@ -271,7 +271,7 @@ potionContentsColorOptional(std::span<const MobEffectInstance> effects) {
 
 std::int32_t potionContentsColor(const ItemStack &stack) {
   constexpr std::int32_t kDefaultPotionColor = -13083194; // 0xFF385DC6
-  if (!stack.components)
+  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return kDefaultPotionColor;
   if (stack.components->potionCustomColor)
     return *stack.components->potionCustomColor;
@@ -280,12 +280,45 @@ std::int32_t potionContentsColor(const ItemStack &stack) {
 }
 
 bool potionIsWaterOnly(const ItemStack &stack) {
-  if (!stack.components)
+  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return false;
   if (!stack.components->potionCustomEffects.empty())
     return false;
   return stack.components->potionId == "minecraft:water" ||
          stack.components->potionId == "water";
+}
+
+float potionDurationScale(const ItemStack &stack, float defaultScale) {
+  if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
+    return 1.0f;
+  if (stack.components) {
+    const auto it =
+        stack.components->extraComponents.find("minecraft:potion_duration_scale");
+    if (it != stack.components->extraComponents.end() && it->second.isNumeric()) {
+      const float value = static_cast<float>(
+          it->second.isInteger() ? it->second.asNumber() : it->second.asReal());
+      if (std::isfinite(value) && value >= 0.0f)
+        return value;
+    }
+  }
+  return defaultScale;
+}
+
+void applyDrinkingPotionEffects(World &world, LivingEntity &drinker,
+                               const ItemStack &stack) {
+  const float scale = potionDurationScale(stack);
+  for (MobEffectInstance effect : collectPotionEffects(stack)) {
+    if (mobEffectDef(effect.effect).instantaneous) {
+      applyPotionEffects(world, drinker, std::span{&effect, 1}, &drinker,
+                         &drinker, 1.0);
+    } else {
+      if (!effect.isInfiniteDuration() && effect.duration != 0) {
+        effect.duration = std::max(
+            1, saturateDoubleToInt(static_cast<float>(effect.duration) * scale));
+      }
+      drinker.addEffect(std::move(effect));
+    }
+  }
 }
 
 void applyPotionEffects(World &world, LivingEntity &target,

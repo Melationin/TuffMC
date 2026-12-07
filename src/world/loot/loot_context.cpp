@@ -77,8 +77,9 @@ std::int64_t LootRng::nextLong() {
 bool LootRng::nextBoolean() {
   if (auto *p = std::get_if<worldgen::RandomSource *>(&storage_))
     return (*p)->nextBoolean();
+  // The sign bit is the same high LCG bit as BitRandomSource.next(1).
   if (auto *p = std::get_if<Random *>(&storage_))
-    return ((*p)->nextInt() & 1) != 0;
+    return (*p)->nextInt() < 0;
   if (auto *p =
           std::get_if<RandomSequences::DirtyMarkingRandomSource>(&storage_))
     return p->nextBoolean();

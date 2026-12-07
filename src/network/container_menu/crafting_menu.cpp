@@ -1,4 +1,5 @@
 #include "network/container_menu/menu_internal.hpp"
+#include "tuff/world/level/map_data.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -9,12 +10,12 @@ namespace tuff::net {
 void Session::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
     std::span<const ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
-    auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid);
+    auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
     openContainer_->craftingSlots[0] =
         match ? std::move(match->result) : ItemStack{};
     return;
   }
-  auto match = defaultRecipeRegistry().matchCrafting(2, 2, craftingGrid_);
+  auto match = defaultRecipeRegistry().matchCrafting(2, 2, craftingGrid_, world_);
   craftingOutput_ = match ? std::move(match->result) : ItemStack{};
 }
 
@@ -66,13 +67,15 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
       ctx.isCraftingMenu
           ? std::span<ItemStack>(openContainer_->craftingSlots.data() + 1, 9)
           : std::span<ItemStack>(craftingGrid_);
-  auto match = ctx.isCraftingMenu
-                   ? defaultRecipeRegistry().matchCrafting(3, 3, grid)
-                   : defaultRecipeRegistry().matchCrafting(2, 2, grid);
+  const int gridSize = ctx.isCraftingMenu ? 3 : 2;
+  auto match = defaultRecipeRegistry().matchCrafting(gridSize, gridSize, grid,
+                                                     world_);
   if (!match || match->result.empty())
     return std::nullopt;
+  if (world_ && match->result.is(Items::FILLED_MAP))
+    applyMapPostProcessing(*world_, match->result);
   std::vector<ItemStack> rems =
-      RecipeRegistry::remainingItemsForCrafting(grid, match->repairSpecial);
+      RecipeRegistry::remainingItemsForCrafting(grid, *match);
   for (std::size_t i = 0; i < grid.size(); ++i) {
     if (!grid[i].empty()) {
       --grid[i].count;
@@ -94,14 +97,15 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
   if (ctx.isCraftingMenu)
     ctx.containerMutated = true;
   updateCraftingOutput();
-  return match->result;
+  return std::move(match->result);
 }
 
 void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
   const ItemStack preview = getMenuSlot(ctx, 0);
   const bool canHold =
       carriedItem_.empty() ||
-      (carriedItem_.isSameItemSameComponents(preview) &&
+      (!itemHasComponent(preview, "minecraft:map_post_processing") &&
+       carriedItem_.isSameItemSameComponents(preview) &&
        carriedItem_.count + preview.count <= carriedItem_.maxStackSize());
   if ((buttonNum == 0 || buttonNum == 1) && canHold) {
     if (auto crafted = performOneCraft(ctx)) {
@@ -143,7 +147,7 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
       if (!crafted)
         break;
       if (!expected)
-        expected = *crafted;
+        expected = preview;
       insertMenuRange(ctx, *crafted, 9, 45, /*reverse=*/true);
       if (!crafted->empty())
         returnItemToInventory(std::move(*crafted));
@@ -191,7 +195,7 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
       if (!crafted)
         break;
       if (!expected)
-        expected = *crafted;
+        expected = preview;
       insertMenuRange(ctx, *crafted, ctx.externalCount, ctx.totalSlots,
                       /*reverse=*/true);
       if (!crafted->empty())

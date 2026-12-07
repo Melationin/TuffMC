@@ -3,6 +3,12 @@
 #include "tuff/world/item/item_special_use.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/bonemeal.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/copper_family.hpp"
@@ -49,6 +55,14 @@ ItemUseResult debugStickUseOn(World &world, const Item &item, ItemStack &stack,
 
 namespace {
 
+const nbt::Tag *itemComponentOverride(const ItemStack &stack,
+                                      std::string_view id) {
+  if (!stack.components || itemIsComponentRemoved(stack, id))
+    return nullptr;
+  const auto it = stack.components->extraComponents.find(std::string(id));
+  return it == stack.components->extraComponents.end() ? nullptr : &it->second;
+}
+
 BlockState copyMatchingProperties(const BlockState &from, const Block &to) {
   BlockState dst = to.defaultState();
   const auto props = from.properties();
@@ -69,6 +83,26 @@ void giveOrDropStack(World &world, ServerPlayer *player, ItemStack stack) {
   }
 }
 
+void createFilledResult(
+    World &world, ItemStack &stack, ItemStack filled, ServerPlayer *player,
+    bool creative, const std::function<void(const ItemStack &)> &creativeGive = {}) {
+  if (creative) {
+    if (creativeGive)
+      creativeGive(filled);
+    else if (player &&
+             !std::any_of(player->inventory.begin(), player->inventory.end(),
+                          [&](const ItemStack &item) {
+                            return item.isSameItemSameComponents(filled);
+                          }) &&
+             player->onItemPickup)
+      player->onItemPickup(filled);
+  } else if (--stack.count <= 0) {
+    stack = std::move(filled);
+  } else {
+    giveOrDropStack(world, player, std::move(filled));
+  }
+}
+
 template <typename Real>
 int useCooldownTicks(Real seconds) {
   if (!std::isfinite(seconds) || seconds <= 0)
@@ -78,6 +112,25 @@ int useCooldownTicks(Real seconds) {
     return maxTicks;
   const double ticks = static_cast<double>(seconds * Real{20});
   return static_cast<int>(std::min(ticks, static_cast<double>(maxTicks)));
+}
+
+void applyAfterUseComponents(World &world, ItemStack &stack,
+                             const ItemStack &before, ServerPlayer *player,
+                             bool creative) {
+  if (!creative && stack.count < before.count &&
+      !itemIsComponentRemoved(before, "minecraft:use_remainder")) {
+    ItemStack remainder;
+    if (const auto *component = itemComponentOverride(before, "minecraft:use_remainder")) {
+      remainder = decodeItemStackNbt(*component).value_or(ItemStack{});
+    } else {
+      remainder = itemStack(before.item()->useRemainderItem());
+    }
+    if (stack.empty())
+      stack = std::move(remainder);
+    else
+      giveOrDropStack(world, player, std::move(remainder));
+  }
+  applyItemUseCooldown(before, player);
 }
 
 void consumeOrGiveRemainder(World &world, ItemStack &stack, ServerPlayer *player,
@@ -341,12 +394,45 @@ bool growCrop(World &world, Pos pos) {
   return true;
 }
 
-void applyUseCooldown(const ItemStack &stack, ServerPlayer *player) {
-  applyItemUseCooldown(stack, player);
+std::shared_ptr<Entity> configurePlacedEntity(World &world,
+                                               std::shared_ptr<Entity> entity,
+                                             const ItemStack &stack,
+                                             const ServerPlayer *player) {
+  if (stack.components && stack.components->customName &&
+      !itemIsComponentRemoved(stack, "minecraft:custom_name")) {
+    entity->setCustomName(*stack.components->customName);
+  }
+  const nbt::Tag *data = itemComponentOverride(stack, "minecraft:entity_data");
+  if (!data || !data->isCompound())
+    return entity;
+  const auto id = nbt_util::getString(*data, "id");
+  const std::string_view type{entity->typeName()};
+  if (!id || (*id != type && (id->find(':') != std::string_view::npos ||
+                              type != "minecraft:" + std::string(*id))))
+    return entity;
+  if ((type == "minecraft:falling_block" ||
+       type == "minecraft:command_block_minecart" ||
+       type == "minecraft:spawner_minecart") &&
+      (!player || player->permissionLevel < 2))
+    return entity;
+
+  std::string error;
+  nbt::Tag merged = entity_codec::encodeEntityNbt(*entity, error);
+  if (!merged.isCompound())
+    return entity;
+  for (const auto &[key, value] : data->asCompound()) {
+    if (key != "id" && key != "UUID" && key != "Passengers")
+      merged.put(key, value);
+  }
+  auto decoded = entity_codec::decodeEntityNbt(world, merged);
+  if (decoded.entity)
+    return std::move(decoded.entity);
+  return entity;
 }
 
 bool placeMinecartEntityOnRail(World &world, Pos railPos,
-                               std::string_view entityTypeId) {
+                              std::string_view entityTypeId,
+                              const ItemStack &stack, const ServerPlayer *player) {
   if (entityTypeId.empty())
     return false;
   const BlockState state = world.getBlock(railPos);
@@ -358,7 +444,7 @@ bool placeMinecartEntityOnRail(World &world, Pos railPos,
   auto cart = createEntityById(world, entityTypeId, spawnPos);
   if (!cart)
     return false;
-  world.addEntity(std::move(cart));
+  world.addEntity(configurePlacedEntity(world, std::move(cart), stack, player));
   return true;
 }
 
@@ -570,7 +656,7 @@ ItemUseResult minecartUseOn(World &world, const Item &item, ItemStack &stack,
                             const ItemUseOnParams &params) {
   ItemUseResult result;
   if (!placeMinecartEntityOnRail(world, params.clickedPos,
-                                 item.spawnEntityType())) {
+                                 item.spawnEntityType(), stack, params.player)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
@@ -616,7 +702,8 @@ ItemUseResult armorStandUseOn(World &world, const Item &, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  auto stand = std::make_shared<ArmorStand>(world, spawnPos);
+  auto stand = configurePlacedEntity(
+      world, std::make_shared<ArmorStand>(world, spawnPos), stack, params.player);
   const float snapYaw =
       std::floor((wrapDegreesF(params.playerYaw - 180.0f) + 22.5f) / 45.0f) *
       45.0f;
@@ -645,18 +732,69 @@ ItemUseResult itemFrameUseOn(World &world, const Item &, ItemStack &stack,
     frame = std::make_shared<GlowItemFrame>(attachPos, params.clickedFace);
   else
     frame = std::make_shared<ItemFrame>(attachPos, params.clickedFace);
-  if (!frame->survives(world)) {
+  auto configured = std::dynamic_pointer_cast<ItemFrame>(
+      configurePlacedEntity(world, std::move(frame), stack, params.player));
+  if (!configured->survives(world)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  const Vec3 framePos = frame->position;
-  world.addEntity(std::move(frame));
+  const Vec3 framePos = configured->position;
+  world.addEntity(std::move(configured));
   world.gameEvent(GameEventId::EntityPlace, framePos,
                   GameEventContext::of(params.player));
   shrinkOne(stack, params.creative);
   result.outcome = InteractionOutcome::Success;
   result.placedPos = attachPos;
   return result;
+}
+
+ItemUseResult paintingUseOn(World &world, const Item &, ItemStack &stack,
+                            const ItemUseOnParams &params) {
+  const Pos target = params.clickedPos.relative(params.clickedFace);
+  if (params.clickedFace == Direction::Up || params.clickedFace == Direction::Down ||
+      !world.isLoaded(target))
+    return {InteractionOutcome::Fail, {}, {}};
+
+  auto painting = std::make_shared<PaintingEntity>(target, params.clickedFace);
+  std::vector<int> fitting;
+  int largestArea = 0;
+  const auto firstVariant = PaintingEntity::variantNameFromIndex(0);
+  for (int index = 0;; ++index) {
+    const auto name = PaintingEntity::variantNameFromIndex(index);
+    if (index != 0 && name == firstVariant)
+      break;
+    if (name == "minecraft:earth" || name == "minecraft:wind" ||
+        name == "minecraft:water" || name == "minecraft:fire")
+      continue;
+    painting->setVariantIndex(index);
+    const int area = painting->paintingWidth() * painting->paintingHeight();
+    if (area < largestArea || !painting->survives(world))
+      continue;
+    if (area > largestArea) {
+      fitting.clear();
+      largestArea = area;
+    }
+    fitting.push_back(index);
+  }
+  if (fitting.empty())
+    return {InteractionOutcome::Consume, {}, {}};
+  const int selected = world.random.nextInt(static_cast<int>(fitting.size()));
+  painting->setVariantIndex(fitting[static_cast<std::size_t>(selected)]);
+  if (const auto *variant = itemComponentOverride(stack, "minecraft:painting/variant");
+      variant && variant->isString())
+    painting->setVariant(variant->asStringView());
+  auto configured = std::dynamic_pointer_cast<PaintingEntity>(
+      configurePlacedEntity(world, std::move(painting), stack, params.player));
+  if (!configured->survives(world))
+    return {InteractionOutcome::Consume, {}, {}};
+
+  world.playSound("minecraft:entity.painting.place", SoundSource::Blocks,
+                  configured->position, 1.0f, 1.0f);
+  world.gameEvent(GameEventId::EntityPlace, configured->position,
+                  GameEventContext::of(params.player));
+  world.addEntity(std::move(configured));
+  shrinkOne(stack, params.creative);
+  return {InteractionOutcome::Success, {}, target};
 }
 
 ItemUseResult endCrystalUseOn(World &world, const Item &, ItemStack &stack,
@@ -738,6 +876,7 @@ ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
   auto boat = createEntityById(world, item.spawnEntityType(), hit.location);
   if (!boat)
     return result;
+  boat = configurePlacedEntity(world, std::move(boat), stack, params.player);
   boat->yaw = params.yaw;
   if (!world.noCollision(boat->boundingBox())) {
     result.outcome = InteractionOutcome::Fail;
@@ -797,7 +936,6 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
   proj->setPos(params.eyePos);
   proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, Power, 1.0f);
   world.addEntity(std::move(proj));
-  applyUseCooldown(stack, params.player);
   shrinkOne(stack, params.creative);
   ItemUseResult result;
   result.outcome = InteractionOutcome::Success;
@@ -807,6 +945,22 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
 ItemUseResult bottleUse(World &world, const Item &, ItemStack &stack,
                         const ItemUseParams &params) {
   ItemUseResult result;
+  if (params.player) {
+    for (Entity *entity : world.entitiesIn(params.player->boundingBox().inflate(2.0))) {
+      auto *cloud = dynamic_cast<AreaEffectCloud *>(entity);
+      Entity *owner = cloud && cloud->isAlive() ? cloud->owner(world) : nullptr;
+      if (!dynamic_cast<EnderDragon *>(owner))
+        continue;
+      cloud->setRadius(cloud->radius() - 0.5f);
+      world.playSound("minecraft:item.bottle.fill_dragonbreath", SoundSource::Neutral,
+                      params.player->position, 1.0f, 1.0f);
+      world.gameEvent(GameEventId::FluidPickup, params.player->position,
+                      GameEventContext::of(params.player));
+      createFilledResult(world, stack, itemStack(Items::DRAGON_BREATH),
+                         params.player, params.creative, params.creativeGiveItem);
+      return {InteractionOutcome::Success, {}, {}};
+    }
+  }
   const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
                              params.reach, FluidClipMode::SourceOnly,
                              params.canVisitBlock);
@@ -815,20 +969,8 @@ ItemUseResult bottleUse(World &world, const Item &, ItemStack &stack,
   const FluidState fs = fluidStateOf(world.getBlock(hit.pos));
   if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()) || !fs.isSource())
     return result;
-  ItemStack filled = itemStack("minecraft:potion", 1);
-  ItemComponentData comp;
-  comp.potionId = "minecraft:water";
-  filled = withItemComponents(std::move(filled), std::move(comp));
-  if (params.creative) {
-    if (params.creativeGiveItem)
-      params.creativeGiveItem(filled);
-  } else {
-    --stack.count;
-    if (stack.count <= 0)
-      stack = std::move(filled);
-    else
-      giveOrDropStack(world, params.player, std::move(filled));
-  }
+  createFilledResult(world, stack, makePotionStack("minecraft:potion", "minecraft:water"),
+                     params.player, params.creative, params.creativeGiveItem);
   result.outcome = InteractionOutcome::Success;
   return result;
 }
@@ -863,18 +1005,8 @@ ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
     return result;
   world.gameEvent(GameEventId::FluidPickup, hit.pos,
                   GameEventContext::of(params.player));
-  const ItemStack filled = itemStack(taken, 1);
-  if (params.creative) {
-    if (params.creativeGiveItem)
-      params.creativeGiveItem(filled);
-  } else {
-    --stack.count;
-    if (stack.count <= 0) {
-      stack = filled;
-    } else {
-      giveOrDropStack(world, params.player, filled);
-    }
-  }
+  createFilledResult(world, stack, itemStack(taken), params.player,
+                     params.creative, params.creativeGiveItem);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(hit.pos);
   return result;
@@ -905,6 +1037,21 @@ bool tryPlaceFluidBucket(World &world, const ItemUseParams &params,
         ((mayReplace || canContainer) && (!params.sneaking || !allowFallback));
     if (!canInside)
       return allowFallback && self(self, hit.pos.relative(hit.face), false);
+    if (isWater && world.dimension().waterEvaporates) {
+      const float first = world.random.nextFloat();
+      const float pitch = 2.6f + (first - world.random.nextFloat()) * 0.8f;
+      world.playSound("minecraft:block.fire.extinguish", SoundSource::Blocks,
+                      p, 0.5f, pitch);
+      for (int i = 0; i < 8; ++i) {
+        world.sendParticles("minecraft:large_smoke",
+                            {p.x + world.random.nextFloat(),
+                             p.y + world.random.nextFloat(),
+                             p.z + world.random.nextFloat()},
+                            1, {}, 0.0f);
+      }
+      outPlacedPos = p;
+      return true;
+    }
     if (isWater && s.block().isLiquidContainer() &&
         s.block().isWaterloggedHost()) {
       placeLiquid(world, p, s, fluidStateOf(Blocks::WATER.defaultState()));
@@ -925,7 +1072,7 @@ bool tryPlaceFluidBucket(World &world, const ItemUseParams &params,
     return ok;
   };
   const bool emptied = tryEmpty(tryEmpty, initialPos, true);
-  if (emptied) {
+  if (emptied && (!isWater || !world.dimension().waterEvaporates)) {
     world.gameEvent(GameEventId::FluidPlace, outPlacedPos,
                     GameEventContext::of(params.player));
   }
@@ -977,8 +1124,8 @@ double computeSpawnEggYOffset(World &world, Pos spawnPos, bool movedUp,
 }
 
 bool spawnMobFromEgg(World &world, std::string_view typeId,
-                     const ItemStack &stack, Vec3 spawnPos, bool creative,
-                     ItemStack &mutStack) {
+                     ItemStack &stack, Vec3 spawnPos, bool creative,
+                     ServerPlayer *player) {
   if (!canCreateEntityById(typeId))
     return false;
   if (const EntityType *et = entityType(std::string(typeId));
@@ -997,22 +1144,55 @@ bool spawnMobFromEgg(World &world, std::string_view typeId,
     living->yHeadRotO = randomYaw;
     living->yBodyRotO = randomYaw;
   }
-  if (stack.components && stack.components->customName &&
-      !stack.components->customName->empty()) {
-    entity->setCustomName(*stack.components->customName);
-  }
   if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
     mob->finalizeSpawn(world.random, 0.0f, {}, EntitySpawnReason::SpawnItemUse);
   }
-  world.addEntity(std::move(entity));
-  shrinkOne(mutStack, creative);
+  world.addEntity(configurePlacedEntity(world, std::move(entity), stack, player));
+  shrinkOne(stack, creative);
   return true;
 }
 
-ItemUseResult spawnEggUseOn(World &world, const Item &item, ItemStack &stack,
+std::string spawnEggEntityType(const ItemStack &stack) {
+  // TODO: Register ENTITY_DATA as a spawn egg prototype component so
+  // inventory NBT normalization also retains removals of this default.
+  if (itemIsComponentRemoved(stack, "minecraft:entity_data"))
+    return {};
+  if (const auto *data = itemComponentOverride(stack, "minecraft:entity_data")) {
+    if (const auto id = nbt_util::getString(*data, "id"); id && !id->empty())
+      return id->find(':') == std::string_view::npos
+                 ? "minecraft:" + std::string(*id) : std::string(*id);
+    return {};
+  }
+  return std::string(stack.item()->spawnEntityType());
+}
+
+ItemUseResult spawnEggUseOn(World &world, const Item &, ItemStack &stack,
                             const ItemUseOnParams &params) {
   ItemUseResult result;
-  const std::string_view typeId = item.spawnEntityType();
+  const std::string typeId = spawnEggEntityType(stack);
+  auto spawner = spawnerEntityAt(world, params.clickedPos);
+  auto trial = trialSpawnerEntityAt(world, params.clickedPos);
+  if (spawner || trial) {
+    if (typeId.empty() || !entityType(std::string(typeId)) ||
+        !world.rules.spawnerBlocksWork)
+      return {InteractionOutcome::Fail, {}, {}};
+    if (spawner) {
+      spawner->setEntityId(typeId);
+      storageSetChanged(world, params.clickedPos, BlockEntityType::MobSpawner);
+    } else {
+      trial->overrideEntityToSpawn(typeId);
+      const BlockState updated = world.getBlock(params.clickedPos).with(
+          PropertyKind::TrialSpawnerState,
+          static_cast<std::uint8_t>(TrialSpawnerState::WaitingForPlayers));
+      world.setBlock(params.clickedPos, updated, 3);
+      trial->cachedState = updated;
+      storageSetChanged(world, params.clickedPos, BlockEntityType::TrialSpawner);
+    }
+    world.gameEvent(GameEventId::BlockChange, params.clickedPos,
+                    GameEventContext::of(params.player));
+    shrinkOne(stack, params.creative);
+    return {InteractionOutcome::Success, {params.clickedPos}, {}};
+  }
   if (!canCreateEntityById(typeId)) {
     // TODO: unsupported mob type in SpawnEggItem::useOn.
     result.outcome = InteractionOutcome::Fail;
@@ -1035,7 +1215,7 @@ ItemUseResult spawnEggUseOn(World &world, const Item &item, ItemStack &stack,
   const double yOff = computeSpawnEggYOffset(world, target, movedUp, dims);
   const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y) + yOff,
                       target.z + 0.5};
-  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, stack)) {
+  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, params.player)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
@@ -1046,7 +1226,7 @@ ItemUseResult spawnEggUseOn(World &world, const Item &item, ItemStack &stack,
   return result;
 }
 
-ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
+ItemUseResult spawnEggUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
   ItemUseResult result;
   const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
@@ -1055,14 +1235,13 @@ ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
   if (!hit.hit)
     return result;
   const BlockState hitState = world.getBlock(hit.pos);
-  const FluidState fs = fluidStateOf(hitState);
-  if (fs.isEmpty() || !Fluids::water().isSame(fs.getType()))
+  if (!isLiquidBlock(hitState))
     return result;
   if (params.canInteract && !params.canInteract(hit.pos)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  const std::string_view typeId = item.spawnEntityType();
+  const std::string typeId = spawnEggEntityType(stack);
   if (!canCreateEntityById(typeId)) {
     // TODO: unsupported mob type in SpawnEggItem::use.
     result.outcome = InteractionOutcome::Fail;
@@ -1070,7 +1249,7 @@ ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
   }
   const Vec3 spawnPos{hit.pos.x + 0.5, static_cast<double>(hit.pos.y),
                       hit.pos.z + 0.5};
-  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, stack)) {
+  if (!spawnMobFromEgg(world, typeId, stack, spawnPos, params.creative, params.player)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
@@ -1081,12 +1260,12 @@ ItemUseResult spawnEggUse(World &world, const Item &item, ItemStack &stack,
   return result;
 }
 
-ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &item,
-                                           ItemStack &stack, ServerPlayer &,
+ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &,
+                                           ItemStack &stack, ServerPlayer &player,
                                            LivingEntity &target,
                                            bool creative) {
   ItemUseResult result;
-  const std::string_view typeId = item.spawnEntityType();
+  const std::string typeId = spawnEggEntityType(stack);
   if (target.typeName() != typeId || !canCreateEntityById(typeId))
     return result;
   const MobTypeSpec *spec = findMobTypeSpec(typeId);
@@ -1115,11 +1294,7 @@ ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &item,
   }
   if (!mob->isBaby())
     return result;
-  if (stack.components && stack.components->customName &&
-      !stack.components->customName->empty()) {
-    mob->setCustomName(*stack.components->customName);
-  }
-  world.addEntity(std::move(mob));
+  world.addEntity(configurePlacedEntity(world, std::move(mob), stack, &player));
   shrinkOne(stack, creative);
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -1348,8 +1523,9 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  world.playSound(emptySoundForMobBucket(item.name()), SoundSource::Neutral,
-                  placedPos, 1.0f, 1.0f);
+  if (!world.dimension().waterEvaporates)
+    world.playSound(emptySoundForMobBucket(item.name()), SoundSource::Neutral,
+                    placedPos, 1.0f, 1.0f);
   const std::string_view typeId = item.spawnEntityType();
   if (canCreateEntityById(typeId)) {
     const Vec3 spawnPos{placedPos.x + 0.5, static_cast<double>(placedPos.y),
@@ -1372,44 +1548,26 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
   return result;
 }
 
-ItemUseResult milkBucketUse(World &world, const Item &, ItemStack &stack,
-                            const ItemUseParams &params) {
-  ItemUseResult result;
-  if (!itemIsConsumable(stack))
-    return result;
-  if (params.player) {
-    params.player->removeAllEffects();
-    world.gameEvent(GameEventId::Drink, params.player->position,
-                    GameEventContext::of(params.player));
+ItemUseResult potionUseOn(World &world, const Item &, ItemStack &stack,
+                          const ItemUseOnParams &params) {
+  const Pos pos = params.clickedPos;
+  if (params.clickedFace == Direction::Down || !potionIsWaterOnly(stack) ||
+      !world.hasTag(world.getBlock(pos), BlockTag::ConvertableToMud))
+    return {};
+  world.playSound("minecraft:entity.generic.splash", SoundSource::Blocks,
+                  pos, 1.0f, 1.0f);
+  createFilledResult(world, stack, itemStack(Items::GLASS_BOTTLE),
+                     params.player, params.creative);
+  for (int i = 0; i < 5; ++i) {
+    const Vec3 particlePos{pos.x + world.random.nextDouble(), pos.y + 1.0,
+                           pos.z + world.random.nextDouble()};
+    world.sendParticles("minecraft:splash", particlePos, 1, {}, 1.0f);
   }
-  consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                         itemIsComponentRemoved(stack, "minecraft:use_remainder")
-                             ? std::string_view{}
-                             : std::string_view("minecraft:bucket"));
-  result.outcome = InteractionOutcome::Success;
-  return result;
-}
-
-ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
-                        const ItemUseParams &params) {
-  ItemUseResult result;
-  if (!itemIsConsumable(stack))
-    return result;
-  if (params.player) {
-    const std::vector<MobEffectInstance> effects = collectPotionEffects(stack);
-    if (!effects.empty()) {
-      applyPotionEffects(world, *params.player, effects, nullptr,
-                         params.player, 1.0);
-    }
-    world.gameEvent(GameEventId::Drink, params.player->position,
-                    GameEventContext::of(params.player));
-  }
-  consumeOrGiveRemainder(world, stack, params.player, params.creative,
-                         itemIsComponentRemoved(stack, "minecraft:use_remainder")
-                             ? std::string_view{}
-                             : std::string_view("minecraft:glass_bottle"));
-  result.outcome = InteractionOutcome::Success;
-  return result;
+  world.playSound("minecraft:item.bottle.empty", SoundSource::Blocks,
+                  pos, 1.0f, 1.0f);
+  world.gameEvent(GameEventId::FluidPlace, pos);
+  world.setBlock(pos, Blocks::MUD.defaultState(), 3);
+  return {InteractionOutcome::Success, {pos}, {}};
 }
 
 ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
@@ -1485,6 +1643,19 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
   ItemUseResult result;
   const Pos pos = params.clickedPos;
   const BlockState clickedState = world.getBlock(pos);
+  if (clickedState.is(Blocks::KELP) || clickedState.is(Blocks::WEEPING_VINES) ||
+      clickedState.is(Blocks::TWISTING_VINES) || clickedState.is(Blocks::CAVE_VINES)) {
+    if (clickedState.getView("age") == "25")
+      return result;
+    world.playSound("minecraft:block.growing_plant.crop", SoundSource::Blocks,
+                    pos, 1.0f, 1.0f);
+    const BlockState capped = clickedState.with("age", "25");
+    world.setBlock(pos, capped, 3);
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(params.player, capped));
+    hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
+    return {InteractionOutcome::Success, {pos}, {}};
+  }
   if (!clickedState.is(Blocks::PUMPKIN))
     return result;
   const Direction facing =
@@ -1674,6 +1845,28 @@ Vec3 crossbowShotDirection(float pitchDeg, float yawDeg, float angleDeg) {
           view.z * c + cross.z * s};
 }
 
+std::optional<ItemStack> crossbowAmmo(const ItemUseParams &params, bool consume) {
+  if (params.player) {
+    for (const auto hand : {EquipmentSlot::OffHand, EquipmentSlot::MainHand}) {
+      const ItemStack &held = params.player->getItemBySlot(hand);
+      if (!(held.is(Items::FIREWORK_ROCKET) || held.is(Items::ARROW) ||
+            held.is(Items::SPECTRAL_ARROW) || held.is(Items::TIPPED_ARROW)))
+        continue;
+      ItemStack projectile = held;
+      projectile.count = 1;
+      if (consume) {
+        ItemStack remainder = held;
+        shrinkOne(remainder, false);
+        params.player->setItemSlot(hand, std::move(remainder));
+      }
+      return projectile;
+    }
+  }
+  if (params.findOrConsumeProjectile)
+    return params.findOrConsumeProjectile(consume);
+  return std::nullopt;
+}
+
 ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
   ItemUseResult result;
@@ -1752,123 +1945,123 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
     result.outcome = InteractionOutcome::Consume;
     return result;
   }
-  if (params.creative || (params.findOrConsumeProjectile &&
-                          params.findOrConsumeProjectile(false).has_value())) {
+  if (params.creative || crossbowAmmo(params, false)) {
     result.outcome = InteractionOutcome::Consume;
+    result.useDurationTicks = kCrossbowUseTicks;
   } else {
     result.outcome = InteractionOutcome::Fail;
   }
   return result;
 }
 
-ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
-                                   const ItemUseParams &params, int useTicks) {
-  ItemUseResult result;
+std::int64_t crossbowChargeTicks(const ItemStack &stack) {
   constexpr int kDefaultCrossbowChargeTicks = 25;
   const int quickCharge = stack.enchantmentLevel("minecraft:quick_charge");
-  const std::int64_t chargeTicks = std::max<std::int64_t>(
+  return std::max<std::int64_t>(
       0, kDefaultCrossbowChargeTicks - 5 * static_cast<std::int64_t>(quickCharge));
-  if (useTicks < chargeTicks ||
-      (stack.components && !stack.components->chargedProjectiles.empty())) {
-    return result;
-  }
-  std::optional<ItemStack> ammo;
-  if (params.findOrConsumeProjectile) {
-    ammo = params.findOrConsumeProjectile(!params.creative);
-  }
+}
+
+void crossbowOnUseTick(World &world, const Item &, ItemStack &stack,
+                      const ItemUseParams &params, int remainingUseTicks) {
+  if (static_cast<std::int64_t>(kCrossbowUseTicks) - remainingUseTicks <
+          crossbowChargeTicks(stack) ||
+      (stack.components && !stack.components->chargedProjectiles.empty()))
+    return;
+  auto ammo = crossbowAmmo(params, !params.creative);
   if ((!ammo || ammo->empty()) && params.creative) {
     ammo = itemStack("minecraft:arrow", 1);
   }
   if (!ammo || ammo->empty())
-    return result;
+    return;
   ammo->count = 1;
   ItemComponentData comp =
       stack.components ? *stack.components : ItemComponentData{};
+  comp.unmarkComponentRemoved("minecraft:charged_projectiles");
   const int shotCount =
       stack.enchantmentLevel("minecraft:multishot") > 0 ? 3 : 1;
   for (int i = 0; i < shotCount; ++i) {
     comp.chargedProjectiles.push_back(*ammo);
   }
   stack = withItemComponents(std::move(stack), std::move(comp));
-  result.outcome = InteractionOutcome::Success;
-  return result;
+  world.playSound("minecraft:item.crossbow.loading_end", SoundSource::Players,
+                  params.player ? params.player->position : params.eyePos, 1.0f,
+                  1.0f / (world.random.nextFloat() * 0.5f + 1.0f) + 0.2f);
 }
 
-std::optional<EquipmentSlot> toHumanoidArmorSlot(EquipSlotKind kind) {
+ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
+                                   const ItemUseParams &, int useTicks) {
+  if (useTicks >= crossbowChargeTicks(stack) && stack.components &&
+      !stack.components->chargedProjectiles.empty())
+    return {InteractionOutcome::Success, {}, {}};
+  return {};
+}
+
+std::optional<EquipmentSlot> toEquipmentSlot(EquipSlotKind kind) {
   switch (kind) {
-  case EquipSlotKind::Feet:
-    return EquipmentSlot::Feet;
-  case EquipSlotKind::Legs:
-    return EquipmentSlot::Legs;
-  case EquipSlotKind::Chest:
-    return EquipmentSlot::Chest;
-  case EquipSlotKind::Head:
-    return EquipmentSlot::Head;
-  default:
-    return std::nullopt;
+  case EquipSlotKind::MainHand: return EquipmentSlot::MainHand;
+  case EquipSlotKind::OffHand: return EquipmentSlot::OffHand;
+  case EquipSlotKind::Feet: return EquipmentSlot::Feet;
+  case EquipSlotKind::Legs: return EquipmentSlot::Legs;
+  case EquipSlotKind::Chest: return EquipmentSlot::Chest;
+  case EquipSlotKind::Head: return EquipmentSlot::Head;
+  case EquipSlotKind::Body: return EquipmentSlot::Body;
+  case EquipSlotKind::Saddle: return EquipmentSlot::Saddle;
+  default: return std::nullopt;
   }
 }
 
-ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
+bool itemIsSwappable(const ItemStack &stack) {
+  if (!itemHasComponent(stack, "minecraft:equippable"))
+    return false;
+  if (const auto *component = itemComponentOverride(stack, "minecraft:equippable"))
+    return nbt_util::getBool(*component, "swappable").value_or(true);
+  return stack.item()->equipSwappable();
+}
+
+ItemUseResult equippableUse(World &world, const Item &, ItemStack &stack,
                             const ItemUseParams &params) {
-  ItemUseResult result;
-  const auto eqSlot = toHumanoidArmorSlot(item.equipSlot());
-  if (!eqSlot || stack.empty())
-    return result;
-  ItemStack singleItem = stack;
-  singleItem.count = 1;
+  const EquipSlotKind kind = itemEquipmentSlot(stack);
+  const auto slot = toEquipmentSlot(kind);
+  if (!slot || !params.player || !itemCanEquipOn(stack, *params.player, world))
+    return {};
 
+  ItemStack old = params.player->getItemBySlot(*slot);
+  if (old.isSameItemSameComponents(stack) ||
+      (!params.creative && EnchantmentHelper::hasBindingCurse(old)))
+    return {InteractionOutcome::Fail, {}, {}};
+
+  ItemStack single = stack;
+  single.count = 1;
   if (params.swapEquipment) {
-    const auto oldItem = params.swapEquipment(item.equipSlot(), singleItem);
-    if (!oldItem) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    if (stack.count <= 1) {
-      if (!oldItem->empty() || !params.creative)
-        stack = *oldItem;
-    } else {
-      if (!params.creative)
-        --stack.count;
-      giveOrDropStack(world, params.player, *oldItem);
-    }
-    result.outcome = InteractionOutcome::Success;
-    return result;
+    const auto swapped = params.swapEquipment(kind, single);
+    if (!swapped)
+      return {InteractionOutcome::Fail, {}, {}};
+    old = *swapped;
+  } else {
+    params.player->setItemSlot(*slot, std::move(single));
   }
-
-  if (params.player) {
-    ItemStack oldItem = params.player->getItemBySlot(*eqSlot);
-    if (singleItem.isSameItemSameComponents(oldItem)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    params.player->setItemSlot(*eqSlot, singleItem);
-    if (stack.count <= 1) {
-      if (!oldItem.empty() || !params.creative)
-        stack = std::move(oldItem);
-    } else {
-      if (!params.creative)
-        --stack.count;
-      giveOrDropStack(world, params.player, std::move(oldItem));
-    }
-    result.outcome = InteractionOutcome::Success;
-    return result;
+  if (stack.count == 1) {
+    if (!old.empty() || !params.creative)
+      stack = std::move(old);
+  } else {
+    shrinkOne(stack, params.creative);
+    giveOrDropStack(world, params.player, std::move(old));
   }
-  return result;
+  return {InteractionOutcome::Success, {}, {}};
 }
 
-void applyChorusFruitTeleport(World &world, ServerPlayer &player) {
+void applyChorusFruitTeleport(World &world, ServerPlayer &player, double diameter = 16.0) {
   if (player.isPassenger())
     player.stopRiding();
   for (int attempt = 0; attempt < 16; ++attempt) {
     const double xx =
-        player.position.x + (world.random.nextDouble() - 0.5) * 16.0;
+        player.position.x + (world.random.nextDouble() - 0.5) * diameter;
     const double yy = std::clamp(
-        player.position.y + static_cast<double>(world.random.nextInt(16) - 8),
+        player.position.y + (world.random.nextDouble() - 0.5) * diameter,
         static_cast<double>(world.minY()),
         static_cast<double>(world.maxY() - 1));
     const double zz =
-        player.position.z + (world.random.nextDouble() - 0.5) * 16.0;
+        player.position.z + (world.random.nextDouble() - 0.5) * diameter;
     Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
             static_cast<int>(std::floor(zz))};
     if (!world.isLoaded(pos))
@@ -1904,62 +2097,48 @@ void applyChorusFruitTeleport(World &world, ServerPlayer &player) {
   }
 }
 
+InteractionOutcome finishConsuming(World &world, ItemStack &stack,
+                                   ServerPlayer *player, bool creative);
+
 ItemUseResult foodItemUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
-  ItemUseResult result;
-  result.outcome =
-      consumeFoodItem(world, stack, params.player, params.creative);
-  return result;
-}
-
-ItemUseResult foodItemFinishUsing(World &world, const Item &, ItemStack &stack,
-                                  const ItemUseParams &params) {
-  ItemUseResult result;
-  result.outcome =
-      consumeFoodItem(world, stack, params.player, params.creative);
-  return result;
-}
-
-ItemUseResult milkBucketFinishUsing(World &world, const Item &item,
-                                    ItemStack &stack,
-                                    const ItemUseParams &params) {
-  return milkBucketUse(world, item, stack, params);
-}
-
-ItemUseResult potionFinishUsing(World &world, const Item &item, ItemStack &stack,
-                                const ItemUseParams &params) {
-  return potionUse(world, item, stack, params);
-}
-
-ItemUseResult ominousBottleUse(World &world, const Item &, ItemStack &stack,
-                               const ItemUseParams &params) {
-  ItemUseResult result;
   if (!itemIsConsumable(stack))
-    return result;
-  if (params.player) {
-    if (params.player->isItemOnCooldown(stack)) {
-      result.outcome = InteractionOutcome::Fail;
-      return result;
-    }
-    const EquipmentSlot hand =
-        params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
-    const float sec = itemConsumeSeconds(stack);
-    const int ticks =
-        (sec > 0.0f) ? static_cast<int>(std::lround(sec * 20.0f)) : 32;
-    params.player->startUsingItem(hand, stack, ticks);
-    result.outcome = InteractionOutcome::Consume;
-    return result;
-  }
-  result.outcome = consumeFoodItem(world, stack, nullptr, params.creative);
-  return result;
+    return {};
+  return {finishConsuming(world, stack, params.player, params.creative), {}, {}};
 }
 
-ItemUseResult ominousBottleFinishUsing(World &world, const Item &,
-                                       ItemStack &stack,
-                                       const ItemUseParams &params) {
+ItemUseResult consumableDefaultUse(World &world, const Item &item,
+                                   ItemStack &stack,
+                                   const ItemUseParams &params) {
+  if (!itemIsConsumable(stack))
+    return {};
+  if (params.callerTicksUse ||
+      itemComponentOverride(stack, "minecraft:consumable")) {
+    if (params.player && itemIsFood(stack) && !params.creative &&
+        !itemCanAlwaysEat(stack) && !params.player->foodData.needsFood()) {
+      return {InteractionOutcome::Fail, {}, {}};
+    }
+    const int ticks = useCooldownTicks(itemConsumeSeconds(stack));
+    if (ticks > 0)
+      return {InteractionOutcome::Consume, {}, {}, ticks};
+    return foodItemUse(world, item, stack, params);
+  }
+  if (&item == &Items::OMINOUS_BOTTLE && params.player) {
+    const int ticks = useCooldownTicks(itemConsumeSeconds(stack));
+    if (ticks > 0) {
+      const EquipmentSlot hand =
+          params.mainHand ? EquipmentSlot::MainHand : EquipmentSlot::OffHand;
+      params.player->startUsingItem(hand, stack, ticks);
+      return {InteractionOutcome::Consume, {}, {}, ticks};
+    }
+    return foodItemUse(world, item, stack, params);
+  }
   ItemUseResult result;
-  result.outcome =
-      consumeFoodItem(world, stack, params.player, params.creative);
+  result.outcome = consumeFoodItem(world, stack, params.player, params.creative);
+  if (result.consumesAction() &&
+      (&item == &Items::POTION || &item == &Items::MILK_BUCKET)) {
+    result.outcome = InteractionOutcome::Success;
+  }
   return result;
 }
 
@@ -2074,6 +2253,7 @@ void bindItemBehaviours(Item &item) {
   case ItemBehaviorKind::Crossbow:
     b.use = &crossbowUse;
     b.releaseUsing = &crossbowReleaseUsing;
+    b.onUseTick = &crossbowOnUseTick;
     break;
   case ItemBehaviorKind::Trident:
     b.use = &tridentUseWithRiptide;
@@ -2119,6 +2299,7 @@ void bindItemBehaviours(Item &item) {
     break;
   case ItemBehaviorKind::Bundle:
     b.use = &bundleUse;
+    b.onUseTick = &bundleOnUseTick;
     break;
   case ItemBehaviorKind::WritableBook:
     b.use = &writableBookUse;
@@ -2138,8 +2319,7 @@ void bindItemBehaviours(Item &item) {
   case ItemBehaviorKind::SplashPotion:
   case ItemBehaviorKind::LingeringPotion:
     if (&item == &Items::POTION) {
-      b.use = &potionUse;
-      b.finishUsing = &potionFinishUsing;
+      b.useOn = &potionUseOn;
     } else if (&item == &Items::SPLASH_POTION)
       b.use = &splashPotionUse;
     else if (&item == &Items::LINGERING_POTION)
@@ -2192,23 +2372,13 @@ void bindItemBehaviours(Item &item) {
   if (&item == &Items::LILY_PAD || &item == &Items::FROGSPAWN)
     b.use = &placeOnWaterBlockUse;
 
-  // items_registry.inc classifies MILK_BUCKET & OMINOUS_BOTTLE as ItemBehaviorKind::Item.
-  if (&item == &Items::MILK_BUCKET) {
-    b.use = &milkBucketUse;
-    b.finishUsing = &milkBucketFinishUsing;
-  } else if (&item == &Items::OMINOUS_BOTTLE) {
-    b.use = &ominousBottleUse;
-    b.finishUsing = &ominousBottleFinishUsing;
-  }
+  if (&item == &Items::PAINTING)
+    b.useOn = &paintingUseOn;
 
-  if (!b.use && item.equipSwappable() &&
-      toHumanoidArmorSlot(item.equipSlot()).has_value()) {
-    b.use = &equippableUse;
-  }
-
-  if (!b.use && item.isFood()) {
-    b.use = &foodItemUse;
-    b.finishUsing = &foodItemFinishUsing;
+  if (!b.use && (item.isFood() || &item == &Items::POTION ||
+                 &item == &Items::MILK_BUCKET || &item == &Items::OMINOUS_BOTTLE)) {
+    b.use = &consumableDefaultUse;
+    b.finishUsing = &foodItemUse;
   }
 }
 } // namespace detail
@@ -2216,7 +2386,8 @@ void bindItemBehaviours(Item &item) {
 bool placeMinecartOnRail(World &world, Pos railPos, std::string_view itemId) {
   const Item *item = itemByName(itemId);
   return item &&
-         placeMinecartEntityOnRail(world, railPos, item->spawnEntityType());
+         placeMinecartEntityOnRail(world, railPos, item->spawnEntityType(),
+                                   itemStack(*item), nullptr);
 }
 
 std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId) {
@@ -2247,8 +2418,82 @@ std::optional<std::uint8_t> dyeColorIdFromItemName(std::string_view itemId) {
   return std::nullopt;
 }
 
+ItemToolUse itemToolUse(const ItemStack &stack) {
+  if (!itemHasComponent(stack, "minecraft:tool"))
+    return {};
+  if (const auto *tool = itemComponentOverride(stack, "minecraft:tool")) {
+    return {static_cast<int>(std::clamp<std::int64_t>(
+                nbt_util::getInt(*tool, "damage_per_block").value_or(1), 0,
+                std::numeric_limits<int>::max())),
+            nbt_util::getBool(*tool, "can_destroy_blocks_in_creative").value_or(true)};
+  }
+  return {stack.item()->toolDamagePerBlock(), stack.item()->canDestroyInCreative()};
+}
+
+EquipSlotKind itemEquipmentSlot(const ItemStack &stack) {
+  if (!itemHasComponent(stack, "minecraft:equippable"))
+    return EquipSlotKind::None;
+  if (const auto *component = itemComponentOverride(stack, "minecraft:equippable")) {
+    const auto slot = nbt_util::getString(*component, "slot");
+    if (!slot)
+      return EquipSlotKind::None;
+    static constexpr std::array<std::string_view, 9> slots{
+        "", "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"};
+    const auto found = std::find(slots.begin(), slots.end(), *slot);
+    return found == slots.end()
+               ? EquipSlotKind::None
+               : static_cast<EquipSlotKind>(found - slots.begin());
+  }
+  return stack.item()->equipSlot();
+}
+
+bool itemCanEquipOn(const ItemStack &stack, const Entity &entity,
+                    const World &world) {
+  const auto *component = itemComponentOverride(stack, "minecraft:equippable");
+  if (!component) {
+    switch (itemEquipmentSlot(stack)) {
+    case EquipSlotKind::Saddle:
+      return world.hasEntityTypeTag(entity.typeName(), "minecraft:can_equip_saddle")
+          .value_or(false);
+    case EquipSlotKind::Body:
+      if (stack.is(Items::WOLF_ARMOR))
+        return entity.typeName() == "minecraft:wolf";
+      if (stack.id().ends_with("_horse_armor"))
+        return world.hasEntityTypeTag(entity.typeName(), "minecraft:can_wear_horse_armor")
+            .value_or(false);
+      if (stack.id().ends_with("_carpet"))
+        return entity.typeName() == "minecraft:llama" ||
+               entity.typeName() == "minecraft:trader_llama";
+      if (stack.id().ends_with("_harness"))
+        return world.hasEntityTypeTag(entity.typeName(), "minecraft:can_equip_harness")
+            .value_or(false);
+      return false;
+    case EquipSlotKind::None:
+      return false;
+    default:
+      return true;
+    }
+  }
+  const auto *entities = component->get("allowed_entities");
+  if (!entities)
+    return true;
+  const auto matches = [&](const nbt::Tag &entry) {
+    if (!entry.isString())
+      return false;
+    const auto id = entry.asStringView();
+    if (id.starts_with('#'))
+      return world.hasEntityTypeTag(entity.typeName(), id.substr(1)).value_or(false);
+    return id == entity.typeName() ||
+           (id.find(':') == std::string_view::npos &&
+            entity.typeName() == "minecraft:" + std::string(id));
+  };
+  if (entities->isList())
+    return std::any_of(entities->asList().begin(), entities->asList().end(), matches);
+  return matches(*entities);
+}
+
 void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player) {
-  if (!player || stack.empty())
+  if (!player || !itemHasComponent(stack, "minecraft:use_cooldown"))
     return;
   if (stack.components) {
     if (stack.components->useCooldown) {
@@ -2269,10 +2514,9 @@ void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player) {
   }
   if (const Item *item = stack.item();
       item && item->useCooldownSeconds() > 0.0f) {
-    const int ticks =
-        std::max(1, static_cast<int>(
-                        std::lround(item->useCooldownSeconds() * 20.0f)));
-    player->cooldowns.addCooldown(stack, ticks);
+    const int ticks = useCooldownTicks(item->useCooldownSeconds());
+    if (ticks > 0)
+      player->cooldowns.addCooldown(stack, ticks);
   }
 }
 
@@ -2285,17 +2529,7 @@ ItemUseResult Item::useOn(World &world, ItemStack &stack,
   }
   if (!behaviours_.useOn)
     return {};
-  const bool hasCooldown =
-      params.player &&
-      ((stack.components &&
-        (stack.components->useCooldown.has_value() ||
-         stack.components->extraComponents.contains("minecraft:use_cooldown"))) ||
-       meta_.useCooldownSeconds > 0.0f);
-  const ItemStack stackBeforeUse = hasCooldown ? stack : ItemStack{};
-  ItemUseResult result = behaviours_.useOn(world, *this, stack, params);
-  if (result.consumesAction() && params.player && hasCooldown)
-    applyItemUseCooldown(stackBeforeUse, params.player);
-  return result;
+  return behaviours_.useOn(world, *this, stack, params);
 }
 
 ItemUseResult Item::use(World &world, ItemStack &stack,
@@ -2305,9 +2539,24 @@ ItemUseResult Item::use(World &world, ItemStack &stack,
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  if (!behaviours_.use)
-    return {};
-  return behaviours_.use(world, *this, stack, params);
+  const ItemStack before = stack;
+  ItemUseResult result;
+  if (behaviours_.use && behaviours_.use != &consumableDefaultUse &&
+      behaviours_.use != &shieldUse) {
+    result = behaviours_.use(world, *this, stack, params);
+  } else if (itemIsConsumable(stack)) {
+    return consumableDefaultUse(world, *this, stack, params);
+  } else if (itemIsSwappable(stack)) {
+    result = equippableUse(world, *this, stack, params);
+  } else if (itemHasComponent(stack, "minecraft:blocks_attacks")) {
+    result = shieldUse(world, *this, stack, params);
+  }
+  if (result.consumesAction() && result.useDurationTicks == 0 &&
+      behavior() != ItemBehaviorKind::Bow && behavior() != ItemBehaviorKind::Crossbow &&
+      behavior() != ItemBehaviorKind::Trident && behavior() != ItemBehaviorKind::Spear) {
+    applyAfterUseComponents(world, stack, before, params.player, params.creative);
+  }
+  return result;
 }
 
 ItemUseResult Item::interactLivingEntity(World &world, ItemStack &stack,
@@ -2337,9 +2586,14 @@ void Item::onUseTick(World &world, ItemStack &stack, const ItemUseParams &params
 
 ItemUseResult Item::finishUsing(World &world, ItemStack &stack,
                                 const ItemUseParams &params) const {
-  if (!behaviours_.finishUsing)
-    return {};
-  return behaviours_.finishUsing(world, *this, stack, params);
+  if (!behaviours_.use && itemIsConsumable(stack))
+    return foodItemUse(world, *this, stack, params);
+  const ItemStack before = stack;
+  const ItemUseResult result = behaviours_.finishUsing
+                                   ? behaviours_.finishUsing(world, *this, stack, params)
+                                   : ItemUseResult{};
+  applyAfterUseComponents(world, stack, before, params.player, params.creative);
+  return result;
 }
 
 ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
@@ -2350,31 +2604,104 @@ ItemUseResult useItemOnBlock(World &world, ItemStack &stack,
   return item ? item->useOn(world, stack, params) : ItemUseResult{};
 }
 
-InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
-                                   ServerPlayer *player, bool creative) {
-  if (stack.empty())
-    return InteractionOutcome::Pass;
-  if (player && player->isItemOnCooldown(stack))
-    return InteractionOutcome::Fail;
-  const Item *item = stack.item();
-  if (!item)
-    return InteractionOutcome::Pass;
-  // Vanilla Item.finishUsingItem / Consumable: requires DataComponents.CONSUMABLE.
-  if (!itemIsConsumable(stack))
-    return InteractionOutcome::Pass;
+namespace {
 
-  // Vanilla FoodProperties.onConsume & Consumable.canConsume:
-  // DataComponents.FOOD controls hunger gating and nutrition/saturation gain;
-  // removing !minecraft:food leaves the item consumable (like a potion) without
-  // restoring hunger or saturation.
-  if (player && itemIsFood(stack)) {
-    if (!creative && !itemCanAlwaysEat(stack) && !player->foodData.needsFood())
-      return InteractionOutcome::Pass;
-    player->foodData.add(itemFoodNutrition(stack), itemFoodSaturation(stack));
+void applyCustomConsumeEffects(World &world, ServerPlayer &player,
+                               const nbt::Tag &component) {
+  const auto *effects = component.get("on_consume_effects");
+  if (!effects || !effects->isList())
+    return;
+  for (const auto &entry : effects->asList()) {
+    auto type = nbt_util::getString(entry, "type").value_or("");
+    if (type.starts_with("minecraft:"))
+      type.remove_prefix(10);
+    if (type == "apply_effects") {
+      const auto *list = entry.get("effects");
+      if (!list || !list->isList())
+        continue;
+      if (world.random.nextFloat() <
+          nbt_util::getReal(entry, "probability").value_or(1.0)) {
+        for (const auto &raw : list->asList()) {
+          if (auto effect = codec::NbtCodec<MobEffectInstance>::decode(raw))
+            player.addEffect(std::move(effect).value(), &player);
+        }
+      }
+    } else if (type == "remove_effects") {
+      const auto *list = entry.get("effects");
+      if (!list)
+        continue;
+      const auto removeEffect = [&](const nbt::Tag &id) {
+        if (id.isString()) {
+          if (const auto effect = mobEffectIdFromName(id.asStringView()))
+            player.removeEffect(*effect);
+        }
+      };
+      if (list->isList()) {
+        for (const auto &id : list->asList())
+          removeEffect(id);
+      } else {
+        removeEffect(*list);
+      }
+    } else if (type == "clear_all_effects") {
+      player.removeAllEffects();
+    } else if (type == "teleport_randomly") {
+      applyChorusFruitTeleport(
+          world, player, nbt_util::getReal(entry, "diameter").value_or(16.0));
+    } else if (type == "play_sound") {
+      const auto *sound = entry.get("sound");
+      if (sound) {
+        const auto id = sound->isString()
+                            ? sound->asStringView()
+                            : nbt_util::getString(*sound, "sound_id").value_or("");
+        if (!id.empty())
+          world.playSound(id, SoundSource::Players, player.position, 1.0f, 1.0f);
+      }
+    }
   }
+}
+
+InteractionOutcome finishConsuming(World &world, ItemStack &stack,
+                                   ServerPlayer *player, bool creative) {
+  const ItemStack before = stack;
+  const Item *item = stack.item();
+  if (player && itemIsFood(stack))
+    player->foodData.add(itemFoodNutrition(stack), itemFoodSaturation(stack));
+
   if (player) {
-    if (item == &Items::MILK_BUCKET) {
+    if (itemHasComponent(stack, "minecraft:potion_contents"))
+      applyDrinkingPotionEffects(world, *player, stack);
+    if (itemHasComponent(stack, "minecraft:ominous_bottle_amplifier")) {
+      const auto *component = itemComponentOverride(stack, "minecraft:ominous_bottle_amplifier");
+      const int amp = component && component->isInteger()
+                          ? static_cast<int>(std::clamp<std::int64_t>(component->asNumber(), 0, 4))
+                          : 0;
+      player->addEffect(
+          MobEffectInstance{MobEffectId::BadOmen, 120000, amp, false, false, true});
+    }
+    if (itemHasComponent(stack, "minecraft:suspicious_stew_effects")) {
+      if (const auto *effects = itemComponentOverride(stack, "minecraft:suspicious_stew_effects");
+          effects && effects->isList()) {
+        for (const auto &entry : effects->asList()) {
+          const auto id = nbt_util::getString(entry, "id");
+          if (!id)
+            continue;
+          if (const auto effect = mobEffectIdFromName(*id)) {
+            const int duration = static_cast<int>(
+                nbt_util::getInt(entry, "duration").value_or(160));
+            player->addEffect(MobEffectInstance{*effect, duration, 0}, player);
+          }
+        }
+      }
+    }
+
+    const auto *consumable = itemComponentOverride(stack, "minecraft:consumable");
+    if (consumable) {
+      applyCustomConsumeEffects(world, *player, *consumable);
+    } else if (item == &Items::MILK_BUCKET) {
       player->removeAllEffects();
+    } else if (item == &Items::OMINOUS_BOTTLE) {
+      world.playSound("minecraft:item.ominous_bottle.dispose",
+                      SoundSource::Players, player->position, 1.0f, 1.0f);
     } else if (item == &Items::GOLDEN_APPLE) {
       player->addEffect(MobEffectInstance{MobEffectId::Regeneration, 100, 1},
                         player);
@@ -2393,41 +2720,6 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
       applyChorusFruitTeleport(world, *player);
     } else if (item == &Items::HONEY_BOTTLE) {
       player->removeEffect(MobEffectId::Poison);
-    } else if (item == &Items::OMINOUS_BOTTLE) {
-      int amp = 0;
-      if (stack.components) {
-        if (auto it = stack.components->extraComponents.find(
-                "minecraft:ominous_bottle_amplifier");
-            it != stack.components->extraComponents.end() &&
-            it->second.isInteger()) {
-          amp = std::clamp(static_cast<int>(it->second.asNumber()), 0, 4);
-        }
-      }
-      player->addEffect(MobEffectInstance{MobEffectId::BadOmen, 120000, amp},
-                        player);
-      world.playSound("minecraft:item.ominous_bottle.dispose",
-                      SoundSource::Players, player->position, 1.0f, 1.0f);
-    } else if (item == &Items::SUSPICIOUS_STEW) {
-      if (stack.components) {
-        if (auto it = stack.components->extraComponents.find(
-                "minecraft:suspicious_stew_effects");
-            it != stack.components->extraComponents.end() &&
-            it->second.isList()) {
-          for (const nbt::Tag &entry : it->second.asList()) {
-            if (!entry.isCompound())
-              continue;
-            const auto idStr = nbt_util::getString(entry, "id");
-            if (!idStr)
-              continue;
-            const auto eid = mobEffectIdFromName(*idStr);
-            if (!eid)
-              continue;
-            const int dur = static_cast<int>(
-                nbt_util::getInt(entry, "duration").value_or(160));
-            player->addEffect(MobEffectInstance{*eid, dur, 0}, player);
-          }
-        }
-      }
     } else if (item == &Items::ROTTEN_FLESH) {
       if (world.random.nextFloat() < 0.8f) {
         player->addEffect(MobEffectInstance{MobEffectId::Hunger, 600, 0},
@@ -2451,37 +2743,34 @@ InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
                           player);
       }
     }
-    applyUseCooldown(stack, player);
-    const GameEventId foodEvent =
-        (item == &Items::MILK_BUCKET || item == &Items::HONEY_BOTTLE ||
-         item == &Items::OMINOUS_BOTTLE)
-            ? GameEventId::Drink
-            : GameEventId::Eat;
-    world.gameEvent(foodEvent, player->position, GameEventContext::of(player));
+    const bool drinks = consumable
+                            ? nbt_util::getString(*consumable, "animation") == "drink"
+                            : item->useAnim() == ItemUseAnim::Drink;
+    world.gameEvent(drinks ? GameEventId::Drink : GameEventId::Eat,
+                    player->position, GameEventContext::of(player));
   }
-  consumeOrGiveRemainder(
-      world, stack, player, creative,
-      itemIsComponentRemoved(stack, "minecraft:use_remainder")
-          ? std::string_view{}
-          : item->useRemainderItem());
+  shrinkOne(stack, creative);
+  applyAfterUseComponents(world, stack, before, player, creative);
   return InteractionOutcome::Consume;
+}
+
+} // namespace
+
+InteractionOutcome consumeFoodItem(World &world, ItemStack &stack,
+                                   ServerPlayer *player, bool creative) {
+  if (!itemIsConsumable(stack))
+    return InteractionOutcome::Pass;
+  if (player && player->isItemOnCooldown(stack))
+    return InteractionOutcome::Fail;
+  if (player && itemIsFood(stack) && !creative && !itemCanAlwaysEat(stack) &&
+      !player->foodData.needsFood())
+    return InteractionOutcome::Pass;
+  return finishConsuming(world, stack, player, creative);
 }
 
 ItemUseResult useItemInAir(World &world, ItemStack &stack,
                            const ItemUseParams &params) {
-  if (stack.empty())
-    return {};
-  const Item *item = stack.item();
-  if (!item)
-    return {};
-  if (item->behaviours().use)
-    return item->use(world, stack, params);
-  if (itemIsConsumable(stack)) {
-    ItemUseResult res;
-    res.outcome = consumeFoodItem(world, stack, params.player, params.creative);
-    return res;
-  }
-  return {};
+  return stack.empty() ? ItemUseResult{} : stack.item()->use(world, stack, params);
 }
 
 ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,

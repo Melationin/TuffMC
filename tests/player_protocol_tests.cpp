@@ -1374,6 +1374,19 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   if (auto be = brushableEntityAt(world, susPos)) {
     be->item = itemStack("minecraft:diamond", 1);
   }
+  // Aim player view directly at susPos so per-tick BrushItem raycast stays on target.
+  {
+    const Vec3 eye = sp->position + Vec3{0.0, 1.62, 0.0};
+    const Vec3 delta = Vec3{susPos.x + 0.5, susPos.y + 0.5, susPos.z + 0.5} - eye;
+    const double horiz = std::sqrt(delta.x * delta.x + delta.z * delta.z);
+    const float aimYaw = static_cast<float>(std::atan2(-delta.x, delta.z) * 180.0 / 3.14159265358979323846);
+    const float aimPitch = static_cast<float>(std::atan2(-delta.y, horiz) * 180.0 / 3.14159265358979323846);
+    Writer rot;
+    rot.f32(aimYaw);
+    rot.f32(aimPitch);
+    rot.u8(1); // onGround
+    session.receive(frame(data.packet("play", "serverbound", "move_player_rot"), rot.data));
+  }
   session.setGameMode(1);
   setCreativeSlotHelper(session, data, 36, "minecraft:brush", 1);
   session.setGameMode(0);

@@ -389,6 +389,7 @@ struct LootFunctionNode {
   std::vector<std::string> optionIds;
   bool onlyCompatible = true;
   bool includeAdditionalCostComponent = false;
+  bool hasEnchantOptions = false;
 
   // SetEnchantments
   std::vector<std::pair<std::string, NumberProvider>> enchantments;
@@ -592,5 +593,9 @@ std::optional<float> evaluateEnvironmentAttributeFloat(
 bool testEnvironmentAttributeValue(const World &world, std::optional<Pos> pos,
                                    std::string_view attributeId,
                                    const nbt::Tag &expected);
+
+// Block.popResource samples the spawn position even when emission is disabled.
+void popLootBlockResource(World &world, Pos pos, const ItemStack &stack,
+                          bool emit);
 
 } // namespace tuff

@@ -1469,20 +1469,14 @@ void Session::containerClick(Reader &in) {
   const int expectedStateId = isPlayerInv ? invStateId_ : openContainer_->stateId;
   const bool hasClientHashes =
       !changedSlots.empty() || clientCarried.present;
-  bool hashMismatch = (clientStateId != expectedStateId);
-  for (const auto &[changedSlotIdx, hashed] : changedSlots) {
-    if (changedSlotIdx < 0 || changedSlotIdx >= ctx.totalSlots ||
-        !hashedStackMatches(data_.registry, hashed,
-                            getMenuSlot(ctx, changedSlotIdx))) {
-      hashMismatch = true;
-      break;
-    }
-  }
-  if (!hashMismatch &&
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
-    hashMismatch = true;
-  }
-  const bool sendFullResync = !hasClientHashes || hashMismatch;
+  const bool sendFullResync =
+      !hasClientHashes || clientStateId != expectedStateId ||
+      !hashedStackMatches(data_.registry, clientCarried, carriedItem_) ||
+      std::any_of(changedSlots.begin(), changedSlots.end(), [&](const auto &entry) {
+        const auto &[slot, hashed] = entry;
+        return slot < 0 || slot >= ctx.totalSlots ||
+               !hashedStackMatches(data_.registry, hashed, getMenuSlot(ctx, slot));
+      });
 
   if (isPlayerInv) {
     if (sendFullResync) {

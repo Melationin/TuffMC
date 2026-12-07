@@ -86,7 +86,7 @@ int processBlockExperience(const ItemStack &tool, int amount) {
 void tryDropExperience(World &world, Pos pos, const ItemStack &tool,
                        ExperienceRange range) {
   const int span = range.maxInclusive - range.minInclusive + 1;
-  const int sampled = span <= 0
+  const int sampled = span <= 1
                           ? range.minInclusive
                           : world.random.nextInt(span) + range.minInclusive;
   const int experience = processBlockExperience(tool, sampled);
@@ -145,10 +145,16 @@ void sculkConstantFiveSpawnAfterBreak(World &world, Pos pos, const BlockState &,
 void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
                              const ItemStack &tool, bool dropExperience) {
   (void)dropExperience;
-  if (!world.rules.mobDrops)
+  if (!world.rules.blockDrops)
     return;
-  if (tool.enchantmentLevel("minecraft:silk_touch") > 0)
-    return;
+  if (tool.components &&
+      !tool.components->isComponentRemoved("minecraft:enchantments")) {
+    for (const auto &[id, level] : tool.components->enchantments) {
+      const auto *spec = findEnchantmentSpec(id);
+      if (level > 0 && spec && enchantmentInTag(*spec, "minecraft:prevents_infested_spawns"))
+        return;
+    }
+  }
   auto silverfish = std::make_shared<Silverfish>();
   silverfish->setPos(pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
   world.addEntity(std::move(silverfish));
@@ -158,7 +164,7 @@ void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
 
 // 对应 `ExperienceOrb.award`：按 `getExperienceValue` 的分档把总量拆成若干经验球。
 void popBlockExperience(World &world, Pos pos, int amount) {
-  if (amount <= 0)
+  if (!world.rules.blockDrops || amount <= 0)
     return;
   const Vec3 center{static_cast<double>(pos.x) + 0.5,
                     static_cast<double>(pos.y) + 0.5,

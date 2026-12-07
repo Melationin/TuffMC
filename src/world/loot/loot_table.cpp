@@ -27,9 +27,11 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/structure.hpp"
@@ -39,12 +41,19 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <initializer_list>
 #include <cmath>
 #include <limits>
 #include <set>
+#include <span>
+#include <stdexcept>
 #include <string_view>
 
 namespace tuff {
+
+void loadLootStructureChunk(World &world, ChunkTicketPos position,
+                            bool allowGenerate);
+
 namespace {
 
 using loot_detail::containingBlockPos;
@@ -70,152 +79,161 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
   return withItemComponents(std::move(stack), std::move(data));
 }
 
-// ---------------------------------------------------------------------------
-// Vanilla 26.1 DamageType Tags (`DamageTypeTagsProvider.java`)
-// ---------------------------------------------------------------------------
-bool damageSourceHasTag(const DamageSource &src, std::string_view tag) {
-  std::string_view clean = tag;
-  if (!clean.empty() && clean.front() == '#')
-    clean.remove_prefix(1);
-  if (clean == "minecraft:is_projectile" || clean == "is_projectile")
-    return src.isProjectile || src.kind == DamageKind::Projectile;
-  if (clean == "minecraft:is_lightning" || clean == "is_lightning")
-    return src.isLightning || src.kind == DamageKind::LightningBolt;
-  if (clean == "minecraft:is_explosion" || clean == "is_explosion")
-    return src.isExplosion || src.kind == DamageKind::Explosion;
-  if (clean == "minecraft:is_fire" || clean == "is_fire")
-    return src.isFire || src.kind == DamageKind::Fire ||
-           src.kind == DamageKind::Lava ||
-           src.kind == DamageKind::LightningBolt;
-  if (clean == "minecraft:is_fall" || clean == "is_fall")
-    return src.isFall || src.kind == DamageKind::Fall ||
-           src.kind == DamageKind::EnderPearl;
-  if (clean == "minecraft:is_drowning" || clean == "is_drowning")
-    return src.kind == DamageKind::Drown;
-  if (clean == "minecraft:is_freezing" || clean == "is_freezing")
-    return src.isFreezing || src.kind == DamageKind::Freeze;
-  if (clean == "minecraft:bypasses_armor" || clean == "bypasses_armor")
-    return src.bypassesArmor;
-  if (clean == "minecraft:bypasses_invulnerability" ||
-      clean == "bypasses_invulnerability")
-    return src.bypassesInvulnerability;
-  if (clean == "minecraft:bypasses_effects" || clean == "bypasses_effects")
-    return src.bypassesEffects;
-  if (clean == "minecraft:bypasses_resistance" ||
-      clean == "bypasses_resistance")
-    return src.bypassesResistance;
-  if (clean == "minecraft:bypasses_cooldown" || clean == "bypasses_cooldown")
-    return src.bypassesCooldown;
-  if (clean == "minecraft:no_knockback" || clean == "no_knockback")
-    return src.noKnockback;
-  if (clean == "minecraft:no_impact" || clean == "no_impact")
-    return src.noImpact;
-  if (clean == "minecraft:damages_helmet" || clean == "damages_helmet")
-    return src.damagesHelmet;
-  if (clean == "minecraft:is_player_attack" || clean == "is_player_attack")
-    return src.kind == DamageKind::PlayerAttack;
-  return false;
+// DamageKind groups several vanilla holders. Recover the type where the
+// direct entity distinguishes them. TODO: retain the exact damage-type holder
+// for sources that the core currently collapses into the same kind.
+std::string_view lootDamageType(const DamageSource &source) {
+  switch (source.kind) {
+  case DamageKind::Projectile: {
+    const std::string_view direct = source.directEntity
+                                        ? source.directEntity->typeName()
+                                        : std::string_view{};
+    if (direct == "minecraft:arrow" || direct == "minecraft:spectral_arrow")
+      return "arrow";
+    if (direct == "minecraft:trident")
+      return "trident";
+    if (direct == "minecraft:fireball" || direct == "minecraft:small_fireball")
+      return source.causingEntity ? "fireball" : "unattributed_fireball";
+    if (direct == "minecraft:wither_skull")
+      return "wither_skull";
+    if (direct == "minecraft:wind_charge" || direct == "minecraft:breeze_wind_charge")
+      return "wind_charge";
+    if (direct == "minecraft:snowball" || direct == "minecraft:egg" ||
+        direct == "minecraft:ender_pearl")
+      return "thrown";
+    return "mob_projectile";
+  }
+  case DamageKind::Explosion:
+    if (source.directEntity && source.directEntity->typeName() == "minecraft:firework_rocket")
+      return "fireworks";
+    return source.causingEntity && source.directEntity ? "player_explosion"
+                                                       : "explosion";
+  case DamageKind::Generic: return "generic";
+  case DamageKind::Fire: return "in_fire";
+  case DamageKind::OnFire: return "on_fire";
+  case DamageKind::Lava: return "lava";
+  case DamageKind::HotFloor: return "hot_floor";
+  case DamageKind::FallingBlock: return "falling_block";
+  case DamageKind::Anvil: return "falling_anvil";
+  case DamageKind::FallingStalactite: return "falling_stalactite";
+  case DamageKind::Magic: return "magic";
+  case DamageKind::IndirectMagic: return "indirect_magic";
+  case DamageKind::Fall: return "fall";
+  case DamageKind::FlyIntoWall: return "fly_into_wall";
+  case DamageKind::Attack: return "mob_attack";
+  case DamageKind::PlayerAttack: return "player_attack";
+  case DamageKind::MobAttack: return "mob_attack";
+  case DamageKind::Cramming: return "cramming";
+  case DamageKind::Drown: return "drown";
+  case DamageKind::Freeze: return "freeze";
+  case DamageKind::Starve: return "starve";
+  case DamageKind::Cactus: return "cactus";
+  case DamageKind::SweetBerryBush: return "sweet_berry_bush";
+  case DamageKind::EnderPearl: return "ender_pearl";
+  case DamageKind::InWall: return "in_wall";
+  case DamageKind::OutOfBorder: return "outside_border";
+  case DamageKind::FellOutOfWorld: return "fell_out_of_world";
+  case DamageKind::Wither: return "wither";
+  case DamageKind::GenericKill: return "generic_kill";
+  case DamageKind::LightningBolt: return "lightning_bolt";
+  case DamageKind::Thorns: return "thorns";
+  case DamageKind::MaceSmash: return "mace_smash";
+  case DamageKind::DryOut: return "dry_out";
+  case DamageKind::Sting: return "sting";
+  case DamageKind::SonicBoom: return "sonic_boom";
+  }
+  return {};
 }
 
-// ---------------------------------------------------------------------------
-// Vanilla 26.1 Smelting Map (`SmeltItemFunction` / `VanillaRecipeProvider.java`)
-// ---------------------------------------------------------------------------
-std::string_view smeltItemOutput(std::string_view inputId) {
-  struct SmeltPair {
-    std::string_view in;
-    std::string_view out;
+bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
+  if (tag.starts_with('#'))
+    tag.remove_prefix(1);
+  if (tag.starts_with("minecraft:"))
+    tag.remove_prefix(10);
+
+  // DamageTypeTagsProvider.java, with nested tags expanded.
+  struct DamageTag {
+    std::string_view id;
+    std::initializer_list<std::string_view> members;
   };
-  static constexpr std::array<SmeltPair, 63> kRecipes{{
-      // Foods (all 8 used by vanilla loot tables + kelp + chorus_fruit)
-      {"minecraft:beef", "minecraft:cooked_beef"},
-      {"minecraft:chicken", "minecraft:cooked_chicken"},
-      {"minecraft:cod", "minecraft:cooked_cod"},
-      {"minecraft:mutton", "minecraft:cooked_mutton"},
-      {"minecraft:porkchop", "minecraft:cooked_porkchop"},
-      {"minecraft:potato", "minecraft:baked_potato"},
-      {"minecraft:rabbit", "minecraft:cooked_rabbit"},
-      {"minecraft:salmon", "minecraft:cooked_salmon"},
-      {"minecraft:kelp", "minecraft:dried_kelp"},
-      {"minecraft:chorus_fruit", "minecraft:popped_chorus_fruit"},
-      // Ores & raw metals
-      {"minecraft:raw_iron", "minecraft:iron_ingot"},
-      {"minecraft:iron_ore", "minecraft:iron_ingot"},
-      {"minecraft:deepslate_iron_ore", "minecraft:iron_ingot"},
-      {"minecraft:raw_copper", "minecraft:copper_ingot"},
-      {"minecraft:copper_ore", "minecraft:copper_ingot"},
-      {"minecraft:deepslate_copper_ore", "minecraft:copper_ingot"},
-      {"minecraft:raw_gold", "minecraft:gold_ingot"},
-      {"minecraft:gold_ore", "minecraft:gold_ingot"},
-      {"minecraft:deepslate_gold_ore", "minecraft:gold_ingot"},
-      {"minecraft:nether_gold_ore", "minecraft:gold_ingot"},
-      {"minecraft:coal_ore", "minecraft:coal"},
-      {"minecraft:deepslate_coal_ore", "minecraft:coal"},
-      {"minecraft:diamond_ore", "minecraft:diamond"},
-      {"minecraft:deepslate_diamond_ore", "minecraft:diamond"},
-      {"minecraft:emerald_ore", "minecraft:emerald"},
-      {"minecraft:deepslate_emerald_ore", "minecraft:emerald"},
-      {"minecraft:lapis_ore", "minecraft:lapis_lazuli"},
-      {"minecraft:deepslate_lapis_ore", "minecraft:lapis_lazuli"},
-      {"minecraft:redstone_ore", "minecraft:redstone"},
-      {"minecraft:deepslate_redstone_ore", "minecraft:redstone"},
-      {"minecraft:nether_quartz_ore", "minecraft:quartz"},
-      {"minecraft:ancient_debris", "minecraft:netherite_scrap"},
-      // Blocks & misc
-      {"minecraft:clay_ball", "minecraft:brick"},
-      {"minecraft:clay", "minecraft:terracotta"},
-      {"minecraft:cobblestone", "minecraft:stone"},
-      {"minecraft:stone", "minecraft:smooth_stone"},
-      {"minecraft:sandstone", "minecraft:smooth_sandstone"},
-      {"minecraft:red_sandstone", "minecraft:smooth_red_sandstone"},
-      {"minecraft:quartz_block", "minecraft:smooth_quartz"},
-      {"minecraft:stone_bricks", "minecraft:cracked_stone_bricks"},
-      {"minecraft:netherrack", "minecraft:nether_brick"},
-      {"minecraft:resin_clump", "minecraft:resin_brick"},
-      {"minecraft:wet_sponge", "minecraft:sponge"},
-      {"minecraft:cobbled_deepslate", "minecraft:deepslate"},
-      {"minecraft:deepslate_bricks", "minecraft:cracked_deepslate_bricks"},
-      {"minecraft:deepslate_tiles", "minecraft:cracked_deepslate_tiles"},
-      {"minecraft:nether_bricks", "minecraft:cracked_nether_bricks"},
-      {"minecraft:polished_blackstone_bricks",
-       "minecraft:cracked_polished_blackstone_bricks"},
-      {"minecraft:cactus", "minecraft:green_dye"},
-      {"minecraft:sea_pickle", "minecraft:lime_dye"},
-      {"minecraft:sand", "minecraft:glass"},
-      {"minecraft:red_sand", "minecraft:glass"},
-      // Terracotta -> Glazed Terracotta
-      {"minecraft:white_terracotta", "minecraft:white_glazed_terracotta"},
-      {"minecraft:orange_terracotta", "minecraft:orange_glazed_terracotta"},
-      {"minecraft:magenta_terracotta", "minecraft:magenta_glazed_terracotta"},
-      {"minecraft:light_blue_terracotta",
-       "minecraft:light_blue_glazed_terracotta"},
-      {"minecraft:yellow_terracotta", "minecraft:yellow_glazed_terracotta"},
-      {"minecraft:lime_terracotta", "minecraft:lime_glazed_terracotta"},
-      {"minecraft:pink_terracotta", "minecraft:pink_glazed_terracotta"},
-      {"minecraft:gray_terracotta", "minecraft:gray_glazed_terracotta"},
-      {"minecraft:light_gray_terracotta",
-       "minecraft:light_gray_glazed_terracotta"},
-      {"minecraft:cyan_terracotta", "minecraft:cyan_glazed_terracotta"},
-      {"minecraft:purple_terracotta", "minecraft:purple_glazed_terracotta"},
-  }};
-  for (const auto &r : kRecipes) {
-    if (r.in == inputId)
-      return r.out;
+  static const DamageTag tags[] = {
+      {"damages_helmet", {"falling_anvil", "falling_block", "falling_stalactite"}},
+      {"bypasses_armor", {
+       "on_fire", "in_wall", "cramming", "drown", "fly_into_wall", "generic",
+       "wither", "dragon_breath", "starve", "fall", "ender_pearl", "freeze",
+       "stalagmite", "magic", "indirect_magic", "fell_out_of_world",
+       "generic_kill", "sonic_boom", "outside_border"}},
+      {"bypasses_shield", {
+       "on_fire", "in_wall", "cramming", "drown", "fly_into_wall", "generic",
+       "wither", "dragon_breath", "starve", "fall", "ender_pearl", "freeze",
+       "stalagmite", "magic", "indirect_magic", "fell_out_of_world",
+       "generic_kill", "sonic_boom", "outside_border", "cactus", "campfire",
+       "dry_out", "falling_anvil", "falling_stalactite", "hot_floor",
+       "in_fire", "lava", "lightning_bolt", "sweet_berry_bush"}},
+      {"bypasses_invulnerability", {"fell_out_of_world", "generic_kill"}},
+      {"bypasses_effects", {"starve"}},
+      {"bypasses_resistance", {"fell_out_of_world", "generic_kill"}},
+      {"bypasses_enchantments", {"sonic_boom"}},
+      {"is_fire", {
+       "in_fire", "campfire", "on_fire", "lava", "hot_floor",
+       "unattributed_fireball", "fireball"}},
+      {"is_projectile", {
+       "arrow", "trident", "mob_projectile", "unattributed_fireball",
+       "fireball", "wither_skull", "thrown", "wind_charge"}},
+      {"witch_resistant_to", {"magic", "indirect_magic", "sonic_boom", "thorns"}},
+      {"is_explosion", {
+       "fireworks", "explosion", "player_explosion", "bad_respawn_point"}},
+      {"is_fall", {"fall", "ender_pearl", "stalagmite"}},
+      {"is_drowning", {"drown"}},
+      {"is_freezing", {"freeze"}},
+      {"is_lightning", {"lightning_bolt"}},
+      {"no_anger", {"mob_attack_no_aggro"}},
+      {"no_impact", {"drown"}},
+      {"always_most_significant_fall", {"fell_out_of_world"}},
+      {"wither_immune_to", {"drown"}},
+      {"ignites_armor_stands", {"in_fire", "campfire"}},
+      {"burns_armor_stands", {"on_fire"}},
+      {"avoids_guardian_thorns", {
+       "magic", "thorns", "fireworks", "explosion", "player_explosion",
+       "bad_respawn_point"}},
+      {"always_triggers_silverfish", {"magic"}},
+      {"always_hurts_ender_dragons", {
+       "fireworks", "explosion", "player_explosion", "bad_respawn_point"}},
+      {"no_knockback", {
+       "explosion", "player_explosion", "bad_respawn_point", "in_fire",
+       "lightning_bolt", "on_fire", "lava", "hot_floor", "in_wall",
+       "cramming", "drown", "starve", "cactus", "fall", "ender_pearl",
+       "fly_into_wall", "fell_out_of_world", "generic", "magic", "wither",
+       "dragon_breath", "dry_out", "sweet_berry_bush", "freeze",
+       "stalagmite", "outside_border", "generic_kill", "campfire", "spear"}},
+      {"always_kills_armor_stands", {
+       "arrow", "trident", "fireball", "wither_skull", "wind_charge"}},
+      {"can_break_armor_stand", {
+       "player_explosion", "player_attack", "spear", "mace_smash"}},
+      {"bypasses_wolf_armor", {
+       "fell_out_of_world", "generic_kill", "cramming", "drown", "dry_out",
+       "freeze", "in_wall", "indirect_magic", "magic", "outside_border",
+       "starve", "thorns", "wither"}},
+      {"is_player_attack", {"player_attack", "spear", "mace_smash"}},
+      {"burn_from_stepping", {"campfire", "hot_floor"}},
+      {"panic_environmental_causes", {
+       "cactus", "freeze", "hot_floor", "in_fire", "lava", "lightning_bolt",
+       "on_fire"}},
+      {"panic_causes", {
+       "cactus", "freeze", "hot_floor", "in_fire", "lava", "lightning_bolt",
+       "on_fire", "arrow", "dragon_breath", "explosion", "fireball",
+       "fireworks", "indirect_magic", "magic", "mob_attack",
+       "mob_projectile", "player_explosion", "sonic_boom", "sting", "thrown",
+       "trident", "unattributed_fireball", "wind_charge", "wither",
+       "wither_skull", "player_attack", "spear", "mace_smash"}},
+      {"is_mace_smash", {"mace_smash"}},
+  };
+  const std::string_view type = lootDamageType(source);
+  for (const auto &[id, members] : tags) {
+    if (tag == id)
+      return std::find(members.begin(), members.end(), type) != members.end();
   }
-  if (inputId == "minecraft:blue_terracotta")
-    return "minecraft:blue_glazed_terracotta";
-  if (inputId == "minecraft:brown_terracotta")
-    return "minecraft:brown_glazed_terracotta";
-  if (inputId == "minecraft:green_terracotta")
-    return "minecraft:green_glazed_terracotta";
-  if (inputId == "minecraft:red_terracotta")
-    return "minecraft:red_glazed_terracotta";
-  if (inputId == "minecraft:black_terracotta")
-    return "minecraft:black_glazed_terracotta";
-  if (itemHasTag(inputId, "minecraft:logs_that_burn").value_or(false))
-    return "minecraft:charcoal";
-  if (itemHasTag(inputId, "minecraft:smelts_to_glass").value_or(false))
-    return "minecraft:glass";
-  return {};
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -322,13 +340,15 @@ bool matchEnchantmentList(const std::map<std::string, int> &enchMap,
   return false;
 }
 
-bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred) {
+bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred,
+                        const World *world) {
   if (pred.hasUnsupportedMatcher)
     return false;
 
   if (pred.itemTag.has_value()) {
     if (stack.empty() ||
-        !itemHasTag(stack.id(), *pred.itemTag).value_or(false)) {
+        !(world ? world->hasItemTag(stack.id(), *pred.itemTag)
+                : itemHasTag(stack.id(), *pred.itemTag)).value_or(false)) {
       return false;
     }
   } else if (!pred.itemIds.empty()) {
@@ -565,7 +585,7 @@ bool matchEntityPredicate(World *world, const std::optional<Vec3> &origin,
     const auto *living = static_cast<const LivingEntity *>(entity);
     for (const auto &[slot, itemPred] : pred.equipment) {
       if (!matchItemPredicate(living->getItemBySlot(toEquipmentSlot(slot)),
-                              itemPred)) {
+                              itemPred, world)) {
         return false;
       }
     }
@@ -1248,6 +1268,24 @@ bool shouldCopyComponent(const LootFunctionNode &fn,
   return false;
 }
 
+const nbt::Tag *blockEntityCustomName(const nbt::Tag &saved) {
+  if (const auto *name = saved.get("custom_name"))
+    return name;
+  if (const auto *name = saved.get("CustomName"))
+    return name;
+  if (const auto *components = saved.get("components"))
+    return components->get("minecraft:custom_name");
+  return nullptr;
+}
+
+void copyCustomName(ItemComponentData &data, const nbt::Tag &name) {
+  if (auto text = DataFixer::textComponentTagToString(name)) {
+    data.unmarkComponentRemoved("minecraft:custom_name");
+    data.customName = std::move(*text);
+    data.customNameTag = name.isString() ? std::nullopt : std::optional{name};
+  }
+}
+
 ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
                                         ItemStack stack,
                                         const BlockEntity &be) {
@@ -1267,14 +1305,8 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
   };
 
   if (shouldCopyComponent(fn, "minecraft:custom_name")) {
-    if (const nbt::Tag *cn = nbt.get("CustomName"); cn && cn->isString()) {
-      data.customName = cn->asString();
-    } else if (beComps && beComps->isCompound()) {
-      if (const nbt::Tag *cnComp = beComps->get("minecraft:custom_name");
-          cnComp && cnComp->isString()) {
-        data.customName = cnComp->asString();
-      }
-    }
+    if (const auto *name = blockEntityCustomName(nbt))
+      copyCustomName(data, *name);
   }
 
   if (shouldCopyComponent(fn, "minecraft:item_name") && beComps &&
@@ -1531,62 +1563,63 @@ void mergeNbtCompounds(nbt::Tag &dst, const nbt::Tag &src) {
   }
 }
 
+template <typename Output>
+void forEachLootTagItem(const LootEntry &entry, const World *world,
+                        const Output &output) {
+  if (world && !entry.tagName.empty()) {
+    const auto tags = world->tagBundlePtr();
+    const auto &entries = tags->items.entries();
+    if (const auto found = entries.find(entry.tagName); found != entries.end()) {
+      for (const auto &name : found->second) {
+        if (const Item *item = itemByName(name))
+          output(*item);
+      }
+    }
+  } else {
+    for (const Item *item : entry.resolvedTagItems) {
+      if (item)
+        output(*item);
+    }
+  }
+}
+
+template <typename Output>
 bool expandEntry(const LootEntry &entry, LootContext &context,
-                 std::vector<ExpandedChoice> &out, int &totalWeight) {
+                 const Output &output) {
   if (!evaluateLootConditions(entry.conditions, context))
     return false;
 
   switch (entry.type) {
-  case LootEntry::Type::Alternatives: {
+  case LootEntry::Type::Alternatives:
     for (const LootEntry &child : entry.children) {
-      if (expandEntry(child, context, out, totalWeight))
+      if (expandEntry(child, context, output))
         return true;
     }
     return false;
-  }
-  case LootEntry::Type::Group: {
+  case LootEntry::Type::Group:
     for (const LootEntry &child : entry.children)
-      (void)expandEntry(child, context, out, totalWeight);
+      (void)expandEntry(child, context, output);
     return true;
-  }
-  case LootEntry::Type::Sequence: {
+  case LootEntry::Type::Sequence:
     for (const LootEntry &child : entry.children) {
-      if (!expandEntry(child, context, out, totalWeight))
+      if (!expandEntry(child, context, output))
         return false;
     }
     return true;
-  }
-  case LootEntry::Type::Tag: {
+  case LootEntry::Type::Tag:
     if (entry.expand) {
-      const int w = entry.effectiveWeight(context.luck());
-      for (const Item *item : entry.resolvedTagItems) {
-        if (!item)
-          continue;
-        if (w > 0) {
-          out.push_back(ExpandedChoice{&entry, item, w});
-          totalWeight = wrapAdd32(totalWeight, w);
-        }
-      }
+      forEachLootTagItem(entry, context.world(), [&](const Item &item) {
+        output(ExpandedChoice{&entry, &item});
+      });
       return true;
     }
-    const int w = entry.effectiveWeight(context.luck());
-    if (w > 0) {
-      out.push_back(ExpandedChoice{&entry, nullptr, w});
-      totalWeight = wrapAdd32(totalWeight, w);
-    }
-    return true;
-  }
+    [[fallthrough]];
   case LootEntry::Type::Item:
   case LootEntry::Type::LootTable:
   case LootEntry::Type::Empty:
-  case LootEntry::Type::Dynamic: {
-    const int w = entry.effectiveWeight(context.luck());
-    if (w > 0) {
-      out.push_back(ExpandedChoice{&entry, nullptr, w});
-      totalWeight = wrapAdd32(totalWeight, w);
-    }
+  case LootEntry::Type::Dynamic:
+    output(ExpandedChoice{&entry});
     return true;
-  }
   }
   return false;
 }
@@ -1618,10 +1651,9 @@ void createEntryItemStacks(const ExpandedChoice &choice, LootContext &context,
   case LootEntry::Type::Empty:
     break;
   case LootEntry::Type::Tag: {
-    for (const Item *item : entry.resolvedTagItems) {
-      if (item)
-        sink(itemStack(*item, 1));
-    }
+    forEachLootTagItem(entry, context.world(), [&](const Item &item) {
+      sink(itemStack(item, 1));
+    });
     break;
   }
   case LootEntry::Type::Dynamic: {
@@ -1713,9 +1745,15 @@ void LootPool::addRandomItems(LootContext &context,
   for (int i = 0; i < rollCount; ++i) {
     validEntries.clear();
     int totalWeight = 0;
-    for (const LootEntry &entry : entries) {
-      (void)expandEntry(entry, context, validEntries, totalWeight);
-    }
+    auto collect = [&](ExpandedChoice choice) {
+      choice.weight = choice.entry->effectiveWeight(context.luck());
+      if (choice.weight > 0) {
+        totalWeight = wrapAdd32(totalWeight, choice.weight);
+        validEntries.push_back(choice);
+      }
+    };
+    for (const LootEntry &entry : entries)
+      (void)expandEntry(entry, context, collect);
     if (totalWeight <= 0 || validEntries.empty())
       continue;
     if (validEntries.size() == 1) {
@@ -1863,7 +1901,8 @@ void shuffleAndSplitContainerItems(std::vector<ItemStack> &result,
                  static_cast<int>(splittable.size()) >
              0 &&
          !splittable.empty()) {
-    const int pick = rng.nextInt(static_cast<std::int32_t>(splittable.size()));
+    const int pick = rng.nextIntBetweenInclusive(
+        0, static_cast<std::int32_t>(splittable.size() - 1));
     ItemStack chosen = std::move(splittable[static_cast<std::size_t>(pick)]);
     splittable.erase(splittable.begin() + pick);
 
@@ -1979,7 +2018,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
     if (!tool)
       return false;
     return !cond.itemPredicate.has_value() ||
-           matchItemPredicate(*tool, *cond.itemPredicate);
+           matchItemPredicate(*tool, *cond.itemPredicate, context.world());
   }
   case LootConditionNode::Kind::EntityProperties: {
     Entity *target = nullptr;
@@ -2108,9 +2147,16 @@ bool evaluateLootCondition(const LootConditionNode &cond,
     const World *w = context.world();
     if (!w)
       return false;
-    std::int64_t time = w->dayTime();
-    if (cond.timePeriod.has_value() && *cond.timePeriod > 0)
-      time %= *cond.timePeriod;
+    const auto ticks = lootClockTicks(*w, cond.clockId);
+    if (!ticks)
+      return false;
+    std::int64_t time = *ticks;
+    if (const auto period = cond.timePeriod) {
+      if (*period == 0)
+        throw std::domain_error("time_check period is zero");
+      // Java defines MIN_VALUE % -1 as zero.
+      time = *period == -1 ? 0 : time % *period;
+    }
     return cond.timeRange.test(context, static_cast<std::int32_t>(time));
   }
   case LootConditionNode::Kind::ValueCheck: {
@@ -2154,6 +2200,205 @@ bool evaluateLootConditions(const std::vector<LootConditionNode> &conditions,
   return true;
 }
 
+namespace {
+
+std::vector<const EnchantmentSpec *> lootEnchantmentOptions(
+    const LootFunctionNode &fn) {
+  std::vector<const EnchantmentSpec *> options;
+  if (!fn.optionTag && (fn.hasEnchantOptions || !fn.optionIds.empty())) {
+    for (const auto &id : fn.optionIds) {
+      if (const auto *spec = findEnchantmentSpec(id))
+        options.push_back(spec);
+    }
+    return options;
+  }
+  for (const auto &spec : allEnchantments()) {
+    if (!fn.optionTag || enchantmentInTag(spec, *fn.optionTag))
+      options.push_back(&spec);
+  }
+  return options;
+}
+
+bool lootEnchantmentSupports(const ItemStack &stack, std::string_view tag,
+                             const World *world) {
+  return (world ? world->hasItemTag(stack.id(), tag)
+                : itemHasTag(stack.id(), tag)).value_or(false);
+}
+
+// EnchantmentHelper.selectEnchantment, with candidates in holder-set order.
+std::vector<EnchantmentInstance> selectLootEnchantments(
+    LootRng &rng, const ItemStack &stack, int cost,
+    const std::vector<const EnchantmentSpec *> &options, const World *world) {
+  if (itemIsComponentRemoved(stack, "minecraft:enchantable"))
+    return {};
+  int enchantability = stack.item()->enchantableValue();
+  if (stack.components) {
+    const auto &extra = stack.components->extraComponents;
+    if (auto it = extra.find("minecraft:enchantable"); it != extra.end()) {
+      const nbt::Tag *value = it->second.get("value");
+      if (value && value->isInteger() && value->asNumber() > 0 &&
+          value->asNumber() <= std::numeric_limits<int>::max())
+        enchantability = static_cast<int>(value->asNumber());
+    }
+  }
+  if (enchantability <= 0)
+    return {};
+  const int bound = enchantability / 4 + 1;
+  const int firstBonus = rng.nextInt(bound);
+  const int secondBonus = rng.nextInt(bound);
+  cost = wrapAdd32(cost, 1 + firstBonus + secondBonus);
+  const float firstFloat = rng.nextFloat();
+  const float variation = (firstFloat + rng.nextFloat() - 1.0f) * 0.15f;
+  const float base = static_cast<float>(cost);
+  cost = std::max(1, javaMathRound(base + base * variation));
+
+  std::vector<EnchantmentInstance> candidates;
+  const bool book = stack.is(Items::BOOK);
+  for (const EnchantmentSpec *spec : options) {
+    const auto primaryTag = spec->primaryItemsTag.empty()
+                                ? spec->supportedItemsTag : spec->primaryItemsTag;
+    if (!book && !lootEnchantmentSupports(stack, primaryTag, world))
+      continue;
+    for (int level = spec->maxLevel; level >= 1; --level) {
+      if (cost >= spec->minCost(level) && cost <= spec->maxCost(level)) {
+        candidates.push_back({spec, level});
+        break;
+      }
+    }
+  }
+  std::vector<EnchantmentInstance> selected;
+  if (candidates.empty())
+    return selected;
+
+  auto selectOne = [&] {
+    int weight = 0;
+    for (const auto &candidate : candidates)
+      weight += candidate.spec->weight;
+    int pick = rng.nextInt(weight);
+    for (const auto &candidate : candidates) {
+      pick -= candidate.spec->weight;
+      if (pick < 0) {
+        selected.push_back(candidate);
+        return;
+      }
+    }
+  };
+
+  selectOne();
+  while (rng.nextInt(50) <= cost) {
+    const auto *last = selected.back().spec;
+    std::erase_if(candidates, [&](const EnchantmentInstance &candidate) {
+      return !enchantmentsAreCompatible(*last, *candidate.spec);
+    });
+    if (candidates.empty())
+      break;
+    selectOne();
+    cost /= 2;
+  }
+  return selected;
+}
+
+ItemStack addLootEnchantments(ItemStack stack,
+                              std::span<const EnchantmentInstance> selected,
+                              std::optional<int> additionalCost) {
+  if (stack.is(Items::BOOK))
+    stack = itemStack(Items::ENCHANTED_BOOK, 1);
+  ItemComponentData data =
+      stack.components ? *stack.components : ItemComponentData{};
+  if (!selected.empty()) {
+    const bool stored = stack.is(Items::ENCHANTED_BOOK);
+    data.unmarkComponentRemoved(stored ? "minecraft:stored_enchantments"
+                                       : "minecraft:enchantments");
+    auto &enchantments = stored ? data.storedEnchantments : data.enchantments;
+    for (const auto &chosen : selected) {
+      auto &level = enchantments[std::string(chosen.spec->id)];
+      level = std::max(level, chosen.level);
+    }
+  }
+  if (additionalCost) {
+    data.unmarkComponentRemoved("minecraft:additional_trade_cost");
+    data.extraComponents["minecraft:additional_trade_cost"] =
+        nbt::Tag::makeInt(*additionalCost);
+  }
+  return withItemComponents(std::move(stack), std::move(data));
+}
+
+bool validLootComponentValue(std::string_view key, const nbt::Tag &value) {
+  auto integerIn = [&](std::int64_t min, std::int64_t max) {
+    return value.isInteger() && value.asNumber() >= min && value.asNumber() <= max;
+  };
+  constexpr int maxInt = std::numeric_limits<std::int32_t>::max();
+  if (key == "minecraft:max_stack_size")
+    return integerIn(1, 99);
+  if (key == "minecraft:max_damage")
+    return integerIn(1, maxInt);
+  if (key == "minecraft:damage" || key == "minecraft:repair_cost")
+    return integerIn(0, maxInt);
+  if (key == "minecraft:custom_name" || key == "minecraft:item_name")
+    return DataFixer::textComponentTagToString(value).has_value();
+  if (key == "minecraft:enchantments" || key == "minecraft:stored_enchantments") {
+    if (!value.isCompound())
+      return false;
+    return std::ranges::all_of(value.asCompound(), [](const auto &entry) {
+      const auto &[id, level] = entry;
+      return findEnchantmentSpec(id) && level.isInteger() &&
+             level.asNumber() >= 0 && level.asNumber() <= 255;
+    });
+  }
+  return true;
+}
+
+ItemStack applyLootComponentPatch(const LootFunctionNode &fn, ItemStack stack) {
+  if (stack.empty() || (fn.componentsToSet.empty() && fn.componentsToRemove.empty()))
+    return stack;
+
+  // Decode the replacement patch as a unit, using the same typed component
+  // representations as a saved stack. The original remains available for rollback.
+  nbt::Tag encoded = encodeItemStackNbt(stack);
+  nbt::Tag patch = encoded.get("components") ? *encoded.get("components")
+                                             : nbt::Tag::makeCompound();
+  std::vector<std::string> removals;
+  if (stack.components)
+    removals = stack.components->removedComponents;
+  for (const auto &id : fn.componentsToRemove) {
+    patch.erase(id);
+    removals.push_back(id);
+  }
+  for (const auto &[id, value] : fn.componentsToSet) {
+    if (!validLootComponentValue(id, value))
+      return stack;
+    patch.erase("!" + id);
+    std::erase(removals, id);
+    patch.put(id, value);
+  }
+  encoded.put("components", std::move(patch));
+  auto updated = decodeItemStackNbt(encoded);
+  if (!updated || updated->empty())
+    return stack;
+  if (!removals.empty()) {
+    ItemComponentData data =
+        updated->components ? *updated->components : ItemComponentData{};
+    for (const auto &id : removals)
+      data.markComponentRemoved(id);
+    updated->components = std::make_shared<ItemComponentData>(std::move(data));
+  }
+
+  if (updated->count > updated->maxStackSize() ||
+      (updated->maxDamage() > 0 && updated->maxStackSize() > 1))
+    return stack;
+  if (updated->components) {
+    const auto oversized = [](const ItemStack &item) {
+      return !item.empty() && item.count > item.maxStackSize();
+    };
+    if (std::ranges::any_of(updated->components->containerItems, oversized) ||
+        std::ranges::any_of(updated->components->bundleContents, oversized))
+      return stack;
+  }
+  return std::move(*updated);
+}
+
+} // namespace
+
 ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
                             LootContext &context) {
   if (!evaluateLootConditions(fn.conditions, context))
@@ -2161,10 +2406,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
 
   switch (fn.kind) {
   case LootFunctionNode::Kind::SetCount: {
-    const int base = fn.add ? stack.count : 0;
+    const int base = fn.add && !stack.empty() ? stack.count : 0;
     const int newCount = wrapAdd32(base, fn.numberValue.getInt(context));
-    if (newCount <= 0)
-      return ItemStack{};
     stack.count = newCount;
     return stack;
   }
@@ -2179,46 +2422,24 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::EnchantRandomly: {
     if (stack.empty())
       return stack;
-    const bool targetIsBook = stack.is(Items::BOOK);
-    const bool checkCompat = !targetIsBook && fn.onlyCompatible;
-
-    std::array<const EnchantmentSpec *, 43> compatible{};
-    std::size_t compatibleCount = 0;
-    auto consider = [&](const EnchantmentSpec &spec) {
-      if (!checkCompat ||
-          itemHasTag(stack.id(), spec.supportedItemsTag).value_or(false)) {
-        if (compatibleCount < compatible.size())
-          compatible[compatibleCount++] = &spec;
-      }
-    };
-
-    if (fn.optionTag.has_value()) {
-      for (const auto &spec : allEnchantments()) {
-        if (enchantmentInTag(spec, *fn.optionTag))
-          consider(spec);
-      }
-    } else if (!fn.optionIds.empty()) {
-      for (const std::string &id : fn.optionIds) {
-        if (const EnchantmentSpec *spec = findEnchantmentSpec(id))
-          consider(*spec);
-      }
-    } else {
-      for (const auto &spec : allEnchantments())
-        consider(spec);
+    auto options = lootEnchantmentOptions(fn);
+    if (!stack.is(Items::BOOK) && fn.onlyCompatible) {
+      std::erase_if(options, [&](const EnchantmentSpec *spec) {
+        return !lootEnchantmentSupports(stack, spec->supportedItemsTag, context.world());
+      });
     }
-
-    if (compatibleCount == 0)
+    if (options.empty())
       return stack;
-
-    const EnchantmentSpec *chosen =
-        compatible[static_cast<std::size_t>(context.random().nextInt(
-            static_cast<std::int32_t>(compatibleCount)))];
-    const int level =
-        context.random().nextIntBetweenInclusive(1, chosen->maxLevel);
-    if (targetIsBook) {
-      stack = itemStack("minecraft:enchanted_book", stack.count);
-    }
-    return applyEnchantmentToStack(std::move(stack), chosen->id, level);
+    auto &rng = context.random();
+    const auto *spec = options[static_cast<std::size_t>(
+        rng.nextInt(static_cast<int>(options.size())))];
+    const int level = rng.nextIntBetweenInclusive(1, spec->maxLevel);
+    std::optional<int> cost;
+    if (fn.includeAdditionalCostComponent &&
+        context.params().additionalCostComponentAllowed)
+      cost = 2 + rng.nextInt(5 + level * 10) + 3 * level;
+    const EnchantmentInstance enchantment{spec, level};
+    return addLootEnchantments(std::move(stack), std::span{&enchantment, 1}, cost);
   }
   case LootFunctionNode::Kind::SetEnchantments: {
     if (stack.empty())
@@ -2273,8 +2494,6 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         if (context.random().nextFloat() <= probability)
           ++resultCount;
       }
-      if (resultCount <= 0)
-        return ItemStack{};
       stack.count = resultCount;
     }
     return stack;
@@ -2291,8 +2510,6 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       int nextCount = wrapAdd32(stack.count, javaMathRound(addition));
       if (fn.limit > 0 && nextCount > fn.limit)
         nextCount = fn.limit;
-      if (nextCount <= 0)
-        return ItemStack{};
       stack.count = nextCount;
     }
     return stack;
@@ -2338,18 +2555,13 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     if (stack.empty())
       return stack;
     const int levels = fn.numberValue.getInt(context);
-    auto filter = [&](const EnchantmentSpec &spec) -> bool {
-      if (fn.optionTag.has_value())
-        return enchantmentInTag(spec, *fn.optionTag);
-      if (!fn.optionIds.empty()) {
-        const std::string idStr(spec.id);
-        return std::find(fn.optionIds.begin(), fn.optionIds.end(), idStr) !=
-               fn.optionIds.end();
-      }
-      return true;
-    };
-    return EnchantmentHelper::enchantItem(context.random(), std::move(stack),
-                                          levels, filter);
+    const auto selected = selectLootEnchantments(
+        context.random(), stack, levels, lootEnchantmentOptions(fn), context.world());
+    std::optional<int> cost;
+    if (fn.includeAdditionalCostComponent && levels > 0 &&
+        context.params().additionalCostComponentAllowed)
+      cost = levels;
+    return addLootEnchantments(std::move(stack), selected, cost);
   }
   case LootFunctionNode::Kind::ApplyBonus: {
     const ItemStack *tool = context.params().tool;
@@ -2379,8 +2591,6 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         break;
       }
       }
-      if (newCount <= 0)
-        return ItemStack{};
       stack.count = newCount;
     }
     return stack;
@@ -2388,15 +2598,18 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::FurnaceSmelt: {
     if (stack.empty())
       return stack;
-    const std::string_view smeltedId = smeltItemOutput(stack.id());
-    if (smeltedId.empty())
+    const World *world = context.world();
+    const LootTableRegistry *registry = world ? &world->lootTables()
+                                               : context.registry();
+    const CookingRecipe *recipe =
+        registry ? registry->matchLootSmelting(stack, world)
+                 : defaultRecipeRegistry().matchCooking(RecipeKind::Smelting, stack);
+    if (!recipe || recipe->result.empty())
       return stack;
-    ItemStack result = itemStack(std::string(smeltedId), 1);
-    const int maxSz = std::max(1, result.maxStackSize());
-    const int rawCount = fn.useInputCount ? stack.count : 1;
-    result.count = std::min(rawCount, maxSz);
-    if (stack.components && !stack.components->empty())
-      result.components = stack.components;
+    ItemStack result = recipe->result;
+    result.count = std::min(
+        wrapMul32(fn.useInputCount ? stack.count : 1, result.count),
+        result.maxStackSize());
     return result;
   }
   case LootFunctionNode::Kind::CopyState: {
@@ -2412,9 +2625,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::LimitCount: {
-    const int newCount = fn.limitRange.clamp(context, stack.count);
-    if (newCount <= 0)
-      return ItemStack{};
+    const int newCount = fn.limitRange.clamp(context, stack.empty() ? 0 : stack.count);
     stack.count = newCount;
     return stack;
   }
@@ -2426,8 +2637,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
             static_cast<std::int32_t>(fn.stewEffects.size())));
     const auto &chosen = fn.stewEffects[idx];
     int duration = chosen.duration.getInt(context);
-    if (chosen.effectId != "minecraft:instant_health" &&
-        chosen.effectId != "minecraft:instant_damage") {
+    const auto effect = mobEffectIdFromName(chosen.effectId);
+    if (!effect || !mobEffectDef(*effect).instantaneous) {
       duration = wrapMul32(duration, 20);
     }
     ItemComponentData data =
@@ -2448,10 +2659,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::ExplorationMap: {
     if (!stack.is(Items::MAP))
       return stack;
-    if (!context.params().origin.has_value() && !context.world())
+    if (!context.params().origin)
       return stack;
-    const Pos originPos = containingBlockPos(
-        context.params().origin.value_or(Vec3{0.0, 64.0, 0.0}));
+    const Pos originPos = containingBlockPos(*context.params().origin);
     if (World *world = context.world()) {
       auto found = findNearestMapStructure(
           *world, fn.mapDestination, originPos, fn.mapSearchRadius,
@@ -2463,9 +2673,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
           static_cast<std::uint8_t>(std::clamp(fn.mapZoom, 0, 4)),
           fn.mapDecoration);
     }
-    ItemComponentData data =
-        stack.components ? *stack.components : ItemComponentData{};
-    ItemStack result = itemStack("minecraft:filled_map", stack.count);
+    // Standalone loot evaluation keeps its synthetic map result for fixtures.
+    ItemComponentData data;
+    ItemStack result = itemStack(Items::FILLED_MAP, 1);
     data.mapId = 0;
 
     nbt::Tag decEntry = nbt::Tag::makeCompound();
@@ -2538,101 +2748,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         nbt::Tag::makeString(candidates[pick]);
     return withItemComponents(std::move(stack), std::move(data));
   }
-  case LootFunctionNode::Kind::SetComponents: {
-    if (stack.empty())
-      return stack;
-    ItemComponentData data =
-        stack.components ? *stack.components : ItemComponentData{};
-    for (const std::string &rem : fn.componentsToRemove) {
-      if (rem == "minecraft:custom_name")
-        data.customName.reset();
-      else if (rem == "minecraft:item_name")
-        data.itemName.reset();
-      else if (rem == "minecraft:damage")
-        data.damage = 0;
-      else if (rem == "minecraft:max_damage")
-        data.maxDamage.reset();
-      else if (rem == "minecraft:max_stack_size")
-        data.maxStackSize.reset();
-      else if (rem == "minecraft:unbreakable")
-        data.unbreakable = false;
-      else if (rem == "minecraft:repair_cost")
-        data.repairCost.reset();
-      else if (rem == "minecraft:dyed_color")
-        data.dyedColor.reset();
-      else if (rem == "minecraft:potion_contents")
-        data.potionId.clear();
-      else if (rem == "minecraft:enchantments")
-        data.enchantments.clear();
-      else if (rem == "minecraft:stored_enchantments")
-        data.storedEnchantments.clear();
-      else
-        data.extraComponents.erase(rem);
-    }
-    for (const auto &[key, val] : fn.componentsToSet) {
-      if (key == "minecraft:custom_name") {
-        if (val.isString())
-          data.customName = val.asString();
-        else if (val.isCompound()) {
-          if (const nbt::Tag *t = val.get("text"); t && t->isString())
-            data.customName = t->asString();
-          else if (const nbt::Tag *tr = val.get("translate");
-                   tr && tr->isString())
-            data.customName = tr->asString();
-        }
-      } else if (key == "minecraft:item_name") {
-        if (val.isString())
-          data.itemName = val.asString();
-        else if (val.isCompound()) {
-          if (const nbt::Tag *t = val.get("text"); t && t->isString())
-            data.itemName = t->asString();
-          else if (const nbt::Tag *tr = val.get("translate");
-                   tr && tr->isString())
-            data.itemName = tr->asString();
-        }
-      } else if (key == "minecraft:damage" && val.isInteger()) {
-        data.damage = std::max(0, static_cast<int>(val.asNumber()));
-      } else if (key == "minecraft:max_damage" && val.isInteger()) {
-        data.maxDamage = std::max(1, static_cast<int>(val.asNumber()));
-      } else if (key == "minecraft:max_stack_size" && val.isInteger()) {
-        data.maxStackSize = std::clamp(static_cast<int>(val.asNumber()), 1, 99);
-      } else if (key == "minecraft:unbreakable") {
-        data.unbreakable = true;
-      } else if (key == "minecraft:repair_cost" && val.isInteger()) {
-        data.repairCost = std::max(0, static_cast<int>(val.asNumber()));
-      } else if (key == "minecraft:dyed_color") {
-        if (val.isInteger())
-          data.dyedColor = static_cast<std::uint32_t>(val.asNumber());
-        else if (val.isCompound()) {
-          if (const nbt::Tag *rgb = val.get("rgb"); rgb && rgb->isInteger())
-            data.dyedColor = static_cast<std::uint32_t>(rgb->asNumber());
-        }
-      } else if (key == "minecraft:potion_contents") {
-        if (val.isString())
-          data.potionId = canonicalName(val.asString());
-        else if (val.isCompound()) {
-          if (const nbt::Tag *p = val.get("potion"); p && p->isString())
-            data.potionId = canonicalName(p->asString());
-        }
-      } else if ((key == "minecraft:enchantments" ||
-                  key == "minecraft:stored_enchantments") &&
-                 val.isCompound()) {
-        const nbt::Tag *levels = val.get("levels");
-        const nbt::Tag &src =
-            (levels && levels->isCompound()) ? *levels : val;
-        auto &dst = (key == "minecraft:stored_enchantments")
-                        ? data.storedEnchantments
-                        : data.enchantments;
-        for (const auto &[ek, ev] : src.asCompound()) {
-          if (ev.isInteger() && ev.asNumber() > 0)
-            dst[canonicalName(ek)] = static_cast<int>(ev.asNumber());
-        }
-      } else {
-        data.extraComponents[key] = val;
-      }
-    }
-    return withItemComponents(std::move(stack), std::move(data));
-  }
+  case LootFunctionNode::Kind::SetComponents:
+    return applyLootComponentPatch(fn, std::move(stack));
   case LootFunctionNode::Kind::SetItem: {
     if (stack.empty())
       return stack;
@@ -2651,14 +2768,11 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     if (fn.copySource == LootFunctionNode::CopySource::BlockEntity) {
       if (const BlockEntity *be = context.params().blockEntity) {
         const nbt::Tag beTag = saveBlockEntityWithId(*be);
-        if (const nbt::Tag *cn = beTag.get("CustomName"); cn && cn->isString()) {
-          copiedName = cn->asString();
-        } else if (const nbt::Tag *comps = beTag.get("components");
-                   comps && comps->isCompound()) {
-          if (const nbt::Tag *cnComp = comps->get("minecraft:custom_name");
-              cnComp && cnComp->isString()) {
-            copiedName = cnComp->asString();
-          }
+        if (const auto *name = blockEntityCustomName(beTag)) {
+          ItemComponentData data =
+              stack.components ? *stack.components : ItemComponentData{};
+          copyCustomName(data, *name);
+          return withItemComponents(std::move(stack), std::move(data));
         }
       }
     } else if (fn.copySource == LootFunctionNode::CopySource::Tool) {
@@ -2759,12 +2873,11 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     if (fn.contentEntries) {
       LootStackSink collectSink{&generated, &emitCollectVector};
       LootStackSink splitSink{&collectSink, &emitSplitterCallback};
-      std::vector<ExpandedChoice> choices;
-      int totalWeight = 0;
-      for (const LootEntry &entry : *fn.contentEntries)
-        (void)expandEntry(entry, context, choices, totalWeight);
-      for (const ExpandedChoice &choice : choices)
+      const auto emit = [&](const ExpandedChoice &choice) {
         createEntryItemStacks(choice, context, splitSink);
+      };
+      for (const LootEntry &entry : *fn.contentEntries)
+        (void)expandEntry(entry, context, emit);
     }
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
@@ -2939,7 +3052,7 @@ const LootTable *findBlockLootTable(std::string_view blockName,
 
 std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state,
                                                const BlockLootOptions &options) {
-  const LootTable *table = findBlockLootTable(state.name());
+  const LootTable *table = findBlockLootTable(state.name(), lootTables());
   if (!table)
     return {};
 
@@ -3012,19 +3125,27 @@ std::vector<ItemStack> World::getBlockDrops(Pos pos, const BlockState &state,
 // `gameRule blockDrops` 门控，因此这里在入口处统一检查。
 void World::spawnAfterBreak(Pos pos, const BlockState &state,
                             const ItemStack *tool, bool dropExperience) {
-  if (!rules.blockDrops)
-    return;
   ItemStack emptyTool;
   state.block().spawnAfterBreak(*this, pos, state,
                                 tool ? *tool : emptyTool, dropExperience);
 }
 
+void popLootBlockResource(World &world, Pos pos, const ItemStack &stack,
+                          bool emit) {
+  if (emit) {
+    world.spawnItem(pos, stack);
+  } else {
+    // Block.popResource samples the position before checking BLOCK_DROPS.
+    for (int axis = 0; axis < 3; ++axis)
+      (void)world.random.nextDouble();
+  }
+}
+
 void World::dropBlockLoot(Pos pos, const BlockState &state,
                           const BlockLootOptions &options) {
-  if (options.checkGameRule && !rules.blockDrops)
-    return;
   for (const auto &drop : getBlockDrops(pos, state, options)) {
-    spawnItem(pos, drop);
+    popLootBlockResource(*this, pos, drop,
+                         !options.checkGameRule || rules.blockDrops);
   }
   // 对应 `Block.dropResources` 里的 `state.spawnAfterBreak(..., true)`。
   spawnAfterBreak(pos, state, options.tool, true);
@@ -3038,12 +3159,16 @@ std::string normalizeLootResId(std::string_view id) {
   return std::string(id);
 }
 
-std::vector<std::string> expandStructureTagOrIdLocal(std::string_view query) {
+std::vector<std::string> expandStructureTagOrIdLocal(const World &world,
+                                                     std::string_view query) {
   if (query.empty())
     return {};
   if (query.front() != '#')
     return {normalizeLootResId(query)};
   const std::string tag = normalizeLootResId(query.substr(1));
+  const auto &entries = world.tagBundle().structures.entries();
+  if (const auto found = entries.find(tag); found != entries.end())
+    return found->second;
   if (tag == "minecraft:village") {
     return {"minecraft:village_plains", "minecraft:village_desert",
             "minecraft:village_savanna", "minecraft:village_snowy",
@@ -3095,32 +3220,64 @@ std::vector<std::string> expandStructureTagOrIdLocal(std::string_view query) {
   return {};
 }
 
-bool isKnownExploredStructure(const World &world, ChunkTicketPos cpos,
-                              const std::string &id,
-                              bool skipKnownStructures) {
-  if (!skipKnownStructures)
+bool claimMapStructure(World &world, worldgen::StructureStart &start) {
+  if (!start.isValid() || start.references >= 1)
     return false;
-  const WorldChunk *wc = world.chunkMap().findWorldChunk(cpos.x, cpos.z);
-  if (!wc || !wc->loaded)
-    return false;
-  const auto *sdata = worldgen::findChunkStructureData(*wc);
-  if (!sdata)
-    return false;
-  auto it = sdata->starts.find(id);
-  return it != sdata->starts.end() && it->second.references >= 8;
+  ++start.references;
+  // Notify the chunk manager so direct-encode chunks save the changed start.
+  // TODO: The patch-based terrain writer cannot persist structure mutations.
+  if (world.observers().tickMutationObserver) {
+    world.observers().tickMutationObserver(
+        {wrapMul32(start.chunkPos.x, 16), world.minY(),
+         wrapMul32(start.chunkPos.z, 16)});
+  }
+  return true;
 }
 
 std::optional<std::string> pickSetStructureForMap(
-    const World &world, const worldgen::StructureSetDefinition &set,
+    World &world, const worldgen::StructureSetDefinition &set,
     const std::set<std::string, std::less<>> &wanted,
     const worldgen::NoiseBasedChunkGenerator &nbg, worldgen::RandomState &rs,
     const worldgen::ChunkGeneratorStructureState &structState,
     std::int64_t worldSeed, ChunkTicketPos chunkPos, bool skipKnownStructures) {
+  auto findResident = [&]() -> WorldChunk * {
+    auto *chunk = world.chunkMap().findWorldChunk(chunkPos.x, chunkPos.z);
+    return chunk && chunk->loaded ? chunk : nullptr;
+  };
+  auto findOrClaim = [&](WorldChunk &chunk) -> std::optional<std::string> {
+    if (!worldgen::findChunkStructureData(chunk))
+      return std::nullopt;
+    auto &starts = worldgen::chunkStructureData(chunk).starts;
+    for (const auto &candidate : set.structures) {
+      if (!wanted.contains(candidate.structureId))
+        continue;
+      const auto found = starts.find(candidate.structureId);
+      if (found != starts.end() && found->second.isValid() &&
+          (!skipKnownStructures || claimMapStructure(world, found->second)))
+        return candidate.structureId;
+    }
+    return std::nullopt;
+  };
+  if (auto *chunk = findResident())
+    return findOrClaim(*chunk);
+  loadLootStructureChunk(world, chunkPos, false);
+  if (auto *chunk = findResident())
+    return findOrClaim(*chunk);
+
+  auto acceptGenerated = [&](const std::string &id) -> std::optional<std::string> {
+    if (!skipKnownStructures)
+      return id;
+    loadLootStructureChunk(world, chunkPos, true);
+    if (auto *chunk = findResident())
+      return findOrClaim(*chunk);
+    // A detached generator cannot provide a resident start to claim.
+    return std::nullopt;
+  };
+
   const auto &regs = world.spawnRegistries ? *world.spawnRegistries
                                            : nbg.registries();
   auto tryStructure = [&](const std::string &id) -> std::optional<std::string> {
-    if (!wanted.contains(id) ||
-        isKnownExploredStructure(world, chunkPos, id, skipKnownStructures)) {
+    if (!wanted.contains(id)) {
       return std::nullopt;
     }
     const auto *def = regs.findStructure(id);
@@ -3130,7 +3287,7 @@ std::optional<std::string> pickSetStructureForMap(
         *def, nbg, rs, structState, worldSeed, chunkPos, nbg.minY(),
         nbg.height());
     if (start && start->isValid())
-      return id;
+      return acceptGenerated(id);
     return std::nullopt;
   };
   if (set.structures.size() == 1)
@@ -3162,10 +3319,8 @@ std::optional<std::string> pickSetStructureForMap(
           *def, nbg, rs, structState, worldSeed, chunkPos, nbg.minY(),
           nbg.height());
       if (start && start->isValid()) {
-        if (wanted.contains(selected.structureId) &&
-            !isKnownExploredStructure(world, chunkPos, selected.structureId,
-                                      skipKnownStructures)) {
-          return selected.structureId;
+        if (wanted.contains(selected.structureId)) {
+          return acceptGenerated(selected.structureId);
         }
         return std::nullopt;
       }
@@ -3243,12 +3398,14 @@ std::optional<Pos> findNearestMapStructure(World &world,
                                            Pos origin, int searchRadiusChunks,
                                            bool skipKnownStructures) {
   const std::vector<std::string> expanded =
-      expandStructureTagOrIdLocal(structureTagOrId);
+      expandStructureTagOrIdLocal(world, structureTagOrId);
   if (expanded.empty())
     return std::nullopt;
 
   if (const auto *nbg = dynamic_cast<const worldgen::NoiseBasedChunkGenerator *>(
           world.chunkGenerator)) {
+    if (!nbg->generateStructuresEnabled())
+      return std::nullopt;
     const worldgen::WorldgenRegistries &regs =
         world.spawnRegistries ? *world.spawnRegistries : nbg->registries();
     std::set<std::string, std::less<>> wanted;
@@ -3284,78 +3441,82 @@ std::optional<Pos> findNearestMapStructure(World &world,
       }
     }
 
-    bool hasNearest = false;
+    std::optional<Pos> bestPos;
     double bestDistSqr = std::numeric_limits<double>::max();
-    Pos bestPos{};
-
-    auto recordCandidate = [&](Pos p) {
+    auto distanceSquared = [&](Pos p) {
       const double dx = static_cast<double>(p.x) - origin.x;
+      const double dy = static_cast<double>(p.y) - origin.y;
       const double dz = static_cast<double>(p.z) - origin.z;
-      const double d2 = dx * dx + dz * dz;
-      if (!hasNearest || d2 < bestDistSqr) {
-        hasNearest = true;
+      return dx * dx + dy * dy + dz * dz;
+    };
+    auto recordCandidate = [&](Pos p) {
+      const double d2 = distanceSquared(p);
+      if (d2 < bestDistSqr) {
         bestDistSqr = d2;
         bestPos = p;
       }
+    };
+    auto hasStart = [&](const worldgen::StructureSetDefinition &set,
+                        ChunkTicketPos chunkPos) {
+      return pickSetStructureForMap(world, set, wanted, *nbg, rs, structState,
+                                   worldSeed, chunkPos, skipKnownStructures)
+          .has_value();
     };
 
     for (const auto *set : ringSets) {
       const auto *positions = structState.getRingPositionsFor(*set);
       if (!positions)
         continue;
-      for (const ChunkTicketPos &cpos : *positions) {
-        const Pos candidatePos = set->placement.getLocatePos(cpos);
-        const double dx = static_cast<double>(candidatePos.x) - origin.x;
-        const double dz = static_cast<double>(candidatePos.z) - origin.z;
-        if (hasNearest && (dx * dx + dz * dz) >= bestDistSqr)
-          continue;
-        if (pickSetStructureForMap(world, *set, wanted, *nbg, rs, structState,
-                                   worldSeed, cpos, skipKnownStructures)) {
-          recordCandidate(candidatePos);
+      double bestRingDist = std::numeric_limits<double>::max();
+      std::optional<Pos> bestRingPos;
+      for (const ChunkTicketPos &chunkPos : *positions) {
+        const Pos center{wrapAdd32(wrapMul32(chunkPos.x, 16), 8), 32,
+                         wrapAdd32(wrapMul32(chunkPos.z, 16), 8)};
+        const double d2 = distanceSquared(center);
+        if (d2 < bestRingDist && hasStart(*set, chunkPos)) {
+          bestRingDist = d2;
+          bestRingPos = set->placement.getLocatePos(chunkPos);
         }
       }
+      if (bestRingPos)
+        recordCandidate(*bestRingPos);
     }
 
+    auto findSpreadStart = [&](const worldgen::StructureSetDefinition &set,
+                               std::int64_t radius) -> std::optional<Pos> {
+      const int spacing = std::max(1, set.placement.spacing);
+      for (std::int64_t x = -radius; x <= radius; ++x) {
+        for (std::int64_t z = -radius; z <= radius; ++z) {
+          if (std::abs(x) != radius && std::abs(z) != radius)
+            continue;
+          const int sectorX = wrapAdd32(
+              origin.x >> 4, wrapMul32(spacing, static_cast<std::int32_t>(x)));
+          const int sectorZ = wrapAdd32(
+              origin.z >> 4, wrapMul32(spacing, static_cast<std::int32_t>(z)));
+          const auto chunkPos =
+              set.placement.getPotentialStructureChunk(worldSeed, sectorX, sectorZ);
+          if (structState.isStructureChunk(set, chunkPos.x, chunkPos.z) &&
+              hasStart(set, chunkPos)) {
+            return set.placement.getLocatePos(chunkPos);
+          }
+        }
+      }
+      return std::nullopt;
+    };
     if (!spreadSets.empty()) {
-      const int chunkOriginX = origin.x >> 4;
-      const int chunkOriginZ = origin.z >> 4;
-      const int maxRadius = std::max(0, searchRadiusChunks);
-      for (std::int64_t radius = 0; radius <= maxRadius; ++radius) {
+      for (std::int64_t radius = 0; radius <= searchRadiusChunks; ++radius) {
         bool foundInRadius = false;
         for (const auto *set : spreadSets) {
-          const int spacing = std::max(1, set->placement.spacing);
-          for (std::int64_t x = -radius; x <= radius; ++x) {
-            const bool xEdge = (x == -radius || x == radius);
-            for (std::int64_t z = -radius; z <= radius; ++z) {
-              const bool zEdge = (z == -radius || z == radius);
-              if (!xEdge && !zEdge)
-                continue;
-              const int sectorX = wrapAdd32(
-                  chunkOriginX, wrapMul32(spacing, static_cast<std::int32_t>(x)));
-              const int sectorZ = wrapAdd32(
-                  chunkOriginZ, wrapMul32(spacing, static_cast<std::int32_t>(z)));
-              const ChunkTicketPos cpos =
-                  set->placement.getPotentialStructureChunk(worldSeed, sectorX,
-                                                            sectorZ);
-              if (!structState.isStructureChunk(*set, cpos.x, cpos.z))
-                continue;
-              if (pickSetStructureForMap(world, *set, wanted, *nbg, rs,
-                                         structState, worldSeed, cpos,
-                                         skipKnownStructures)) {
-                foundInRadius = true;
-                recordCandidate(set->placement.getLocatePos(cpos));
-              }
-            }
+          if (const auto candidate = findSpreadStart(*set, radius)) {
+            recordCandidate(*candidate);
+            foundInRadius = true;
           }
         }
         if (foundInRadius)
           break;
       }
     }
-
-    if (hasNearest)
-      return bestPos;
-    return std::nullopt;
+    return bestPos;
   }
 
   // Fallback when no ChunkGenerator is mounted (standalone worlds/tests):
@@ -3366,18 +3527,18 @@ std::optional<Pos> findNearestMapStructure(World &world,
   bool hasNearest = false;
   double bestDistSqr = std::numeric_limits<double>::max();
   Pos bestPos{};
+  worldgen::StructureStart *bestStart = nullptr;
   for (const auto &[_, chunk] : world.chunkMap().worldIndex()) {
     if (!chunk || !chunk->loaded)
       continue;
-    const auto *sdata = worldgen::findChunkStructureData(*chunk);
-    if (!sdata)
+    if (!worldgen::findChunkStructureData(*chunk))
       continue;
-    for (const auto &[structId, start] : sdata->starts) {
+    for (auto &[structId, start] : worldgen::chunkStructureData(*chunk).starts) {
       if (!start.isValid() || !wanted.contains(structId))
         continue;
-      if (skipKnownStructures && start.references >= 8)
+      if (skipKnownStructures && start.references >= 1)
         continue;
-      if (searchRadiusChunks > 0) {
+      if (searchRadiusChunks >= 0) {
         const auto cdx = std::abs(static_cast<std::int64_t>(start.chunkPos.x) -
                                   originChunkX);
         const auto cdz = std::abs(static_cast<std::int64_t>(start.chunkPos.z) -
@@ -3393,13 +3554,16 @@ std::optional<Pos> findNearestMapStructure(World &world,
         hasNearest = true;
         bestDistSqr = d2;
         bestPos = p;
+        bestStart = &start;
       }
     }
   }
-  return hasNearest ? std::optional<Pos>(bestPos) : std::nullopt;
+  if (!bestStart || (skipKnownStructures && !claimMapStructure(world, *bestStart)))
+    return std::nullopt;
+  return bestPos;
 }
 
-ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPos,
+ItemStack createExplorationMapItem(World &world, ItemStack, Pos targetPos,
                                    std::uint8_t zoom,
                                    std::string_view decorationTypeId) {
   const MapDecSpec dec = resolveMapDecorationSpec(decorationTypeId);
@@ -3418,12 +3582,9 @@ ItemStack createExplorationMapItem(World &world, ItemStack baseMap, Pos targetPo
 
   const int mapId = world.allocateMapId(std::move(saved));
 
-  ItemComponentData data =
-      baseMap.components ? *baseMap.components : ItemComponentData{};
-  ItemStack result =
-      itemStack("minecraft:filled_map", std::max(1, baseMap.count));
+  ItemComponentData data;
+  ItemStack result = itemStack(Items::FILLED_MAP, 1);
   data.mapId = mapId;
-  data.extraComponents.erase("minecraft:map_id");
 
   nbt::Tag decEntry = nbt::Tag::makeCompound();
   decEntry.put("type", nbt::Tag::makeString(dec.id));
