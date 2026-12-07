@@ -22,6 +22,7 @@
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -210,15 +211,7 @@ public:
     mob_.navigation().moveTo(world, b->position.x, b->position.y, b->position.z,
                              1.15);
     if (mob_.distanceToSqr(*b) < 2.0) {
-      Raid *raid = mob_.currentRaid();
-      if (raid) {
-        if (auto self = std::dynamic_pointer_cast<Raider>(
-                mob_.weak_from_this().lock())) {
-          raid->setLeader(mob_.wave(), self);
-          mob_.setPatrolLeader(true);
-          b->discard();
-        }
-      }
+      mob_.pickUpItem(world, *b);
     }
   }
 
@@ -889,8 +882,8 @@ public:
       if (!ent || ent->isRemoved())
         continue;
       if (auto s = std::dynamic_pointer_cast<Sheep>(ent)) {
-        if (s->isAlive() && s->color() == 11 &&
-            area.intersects(s->boundingBox())) {
+        if (s->color() == 11 && area.intersects(s->boundingBox()) &&
+            wololoTargeting_.test(world, &evoker_, *s)) {
           blues.push_back(std::move(s));
         }
       }
@@ -927,6 +920,8 @@ protected:
 
 private:
   Evoker &evoker_;
+  TargetingConditions wololoTargeting_ =
+      TargetingConditions::forNonCombat().setRange(16.0);
 };
 
 // ---------------------------------------------------------------------------
@@ -1458,6 +1453,39 @@ void Raider::die(World &world, const DamageSource &source) {
   PatrollingMonster::die(world, source);
 }
 
+void Raider::pickUpItem(World &world, ItemEntity &itemEntity) {
+  if (!pickUpBanner(world, itemEntity))
+    PatrollingMonster::pickUpItem(world, itemEntity);
+}
+
+bool Raider::pickUpBanner(World &world, ItemEntity &banner) {
+  const auto raid = currentRaidShared();
+  if (!raid || !raid->isActive() || !canBeLeader() || banner.isRemoved() ||
+      !Raid::isOminousBanner(banner.item)) {
+    return false;
+  }
+  if (const auto leader = raid->getLeader(wave_); leader && leader->isAlive())
+    return false;
+  auto self = std::dynamic_pointer_cast<Raider>(weak_from_this().lock());
+  if (!self)
+    return false;
+
+  constexpr auto slot = EquipmentSlot::Head;
+  const ItemStack &current = getItemBySlot(slot);
+  if (!current.empty() &&
+      std::max(world.random.nextFloat() - 0.1f, 0.0f) < dropChance(slot)) {
+    spawnAtLocation(world, current);
+  }
+  const ItemStack stack = banner.item;
+  if (world.observers().entityTakenObserver)
+    world.observers().entityTakenObserver(id, banner.id, stack.count);
+  banner.discard();
+  raid->setLeader(wave_, self);
+  setItemSlot(slot, stack);
+  setPatrolLeader(true);
+  return true;
+}
+
 void Raider::dropCustomDeathLoot(World &world, const DamageSource &source,
                                  bool killedByPlayer) {
   if (isPatrolLeader() && dropChance(EquipmentSlot::Head) > 1.0f) {
@@ -1728,18 +1756,16 @@ SpawnGroupData Pillager::finalizeSpawn(World &world, SpawnGroupData groupData,
 
 void Pillager::applyRaidBuffs(World &world, int wave, bool always) {
   (void)always;
-  ItemStack crossbow(Items::CROSSBOW, 1);
   if (Raid *raid = currentRaid();
       raid && world.random.nextFloat() <= raid->getEnchantOdds()) {
     if (wave > Raid::getNumGroups(Difficulty::Normal)) {
-      crossbow =
-          makeEnchantedItem(Items::CROSSBOW, "minecraft:quick_charge", 2);
+      setItemSlot(EquipmentSlot::MainHand,
+                  makeEnchantedItem(Items::CROSSBOW, "minecraft:quick_charge", 2));
     } else if (wave > Raid::getNumGroups(Difficulty::Easy)) {
-      crossbow =
-          makeEnchantedItem(Items::CROSSBOW, "minecraft:quick_charge", 1);
+      setItemSlot(EquipmentSlot::MainHand,
+                  makeEnchantedItem(Items::CROSSBOW, "minecraft:quick_charge", 1));
     }
   }
-  setItemSlot(EquipmentSlot::MainHand, std::move(crossbow));
 }
 
 void Pillager::syncDataFields() {
@@ -2203,13 +2229,16 @@ void Ravager::blockedByItem(World &world, LivingEntity &defender) {
     return;
   if (world.random.nextDouble() < 0.5) {
     stunnedTick_ = kStunDuration;
+    if (!isSilent()) {
+      world.playEntitySound("minecraft:entity.ravager.stunned",
+                            SoundSource::Hostile, *this);
+    }
     world.broadcastEntityEvent(*this, EntityEvent::RavagerStunned);
-    const double dx = position.x - defender.position.x;
-    const double dz = position.z - defender.position.z;
-    defender.knockback(world, 0.4, dx, dz);
+    defender.push(*this);
   } else {
     strongKnockback(defender);
   }
+  defender.hurtMarked = true;
 }
 
 void Ravager::strongKnockback(Entity &entity) {

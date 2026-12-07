@@ -30,7 +30,7 @@ public:
   explicit AbstractHorse(std::string_view typeId);
   ~AbstractHorse() override = default;
 
-  bool isTamed() const;
+  virtual bool isTamed() const;
   void setTamed(bool value);
   bool isBred() const;
   void setBred(bool value);
@@ -111,6 +111,7 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  virtual int chestInventorySize() const { return kChestInventorySize; }
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
   std::vector<ItemStack> inventory_;
@@ -326,6 +327,7 @@ public:
   void executeDashJump(float amount);
 
   bool canAddPassenger(const Entity &passenger) const override;
+  bool isTamed() const override { return true; }
   bool isFood(const ItemStack &stack) const override;
   bool canMate(const Animal &partner) const override;
   std::shared_ptr<AgeableMob>
@@ -343,6 +345,7 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  bool handleEating(World &world, ServerPlayer &player);
   int dashCooldown_ = 0;
 };
 
@@ -395,6 +398,7 @@ public:
 
 protected:
   void registerGoals() override;
+  int chestInventorySize() const override;
   virtual std::shared_ptr<Llama> makeNewLlama();
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 

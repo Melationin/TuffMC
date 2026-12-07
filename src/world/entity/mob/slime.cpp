@@ -220,6 +220,30 @@ int Slime::getJumpDelay(World &world) const {
 
 void Slime::tick(World &world) { Mob::tick(world); }
 
+void Slime::push(Entity &other) {
+  Mob::push(other);
+  if (auto *golem = dynamic_cast<IronGolem *>(&other);
+      golem && isDealsDamage()) {
+    if (World *world = lastWorldPtr())
+      dealDamage(*world, *golem);
+  }
+}
+
+void Slime::pushEntities(World &world) {
+  Mob::pushEntities(world);
+  if (!isDealsDamage() || !isPushable() || noPhysics)
+    return;
+  // The ordinary living-entity push path batches impulses without calling
+  // Entity::push(Entity &) on the slime.
+  for (Entity *other : world.entitiesIn(boundingBox())) {
+    if (auto *golem = dynamic_cast<IronGolem *>(other);
+        golem && golem->isPushable() && !golem->noPhysics &&
+        world.isEntityPushableBy(*golem, *this)) {
+      dealDamage(world, *golem);
+    }
+  }
+}
+
 void Slime::playerTouch(World &world, ServerPlayer &player) {
   if (isDealsDamage()) {
     dealDamage(world, player);

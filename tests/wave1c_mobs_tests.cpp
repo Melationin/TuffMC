@@ -490,6 +490,7 @@ void testHappyGhast() {
   // Rain fast-heals every 20 ticks.
   hg->setHealth(15.0f);
   world.weather().raining = true;
+  world.weather().rainLevel = 1.0f;
   for (int i = 0; i < 20; ++i)
     world.tick();
   W1C_CHECK(hg->health() >= 16.0f);

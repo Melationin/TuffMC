@@ -11,7 +11,7 @@
 #include "tuff/world/light/service.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
-#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/world_gen_region.hpp"
 #include "tuff/world/level/spawning/mobs_at.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
@@ -168,6 +168,14 @@ std::size_t spawnMobsForChunkGeneration(
     WorldGenRegion &region, const WorldgenRegistries *registries,
     const BiomeSpawnSettings &settings, ChunkTicketPos chunkPos,
     RandomSource &random, bool spawnMobs) {
+  return spawnMobsForChunkGeneration(region, registries, settings, chunkPos,
+                                    random, spawnMobs, {});
+}
+
+std::size_t spawnMobsForChunkGeneration(
+    WorldGenRegion &region, const WorldgenRegistries *registries,
+    const BiomeSpawnSettings &settings, ChunkTicketPos chunkPos,
+    RandomSource &random, bool spawnMobs, const WorldGenRegionBorder &border) {
   // 源码对照 `NaturalSpawner.java:369-449`。
   const std::vector<MobSpawnerData> &entries =
       settings.spawns(MobCategory::Creature);
@@ -179,23 +187,15 @@ std::size_t spawnMobsForChunkGeneration(
 
   const int xo = chunkPos.x * 16;
   const int zo = chunkPos.z * 16;
-  // 26.1 的刷怪谓词读取 `level.getRandom()`（WorldGenRegion 区块级独立随机源），
-  // 绝不能从循环参数 `random` 消费 nextLong()（否则会整体偏移动物群落生成随机流）。
-  // TODO: WorldGenRegion / SpawnContext 尚不携带 NoiseGeneratorSettings::legacyRandomSource
-  // （chunk_generator.hpp 超出当前修改范围）；接通后按该标志切换 Legacy/Xoroshiro。
-  constexpr bool useLegacyRandomSource = false;
-  Random ruleRandom = [&]() {
-    if (useLegacyRandomSource) {
-      auto regionFactory = LegacyRandomSource(region.seed()).forkPositional();
-      auto regionRng =
-          regionFactory.fromHashOf("minecraft:worldgen_region_random");
-      return Random(regionRng.forkPositional().at(xo, 0, zo).nextLong());
-    }
-    auto regionFactory = XoroshiroRandomSource(region.seed()).forkPositional();
-    auto regionRng =
-        regionFactory.fromHashOf("minecraft:worldgen_region_random");
-    return Random(regionRng.forkPositional().at(xo, 0, zo).nextLong());
-  }();
+  const auto center = region.centerPos();
+  const auto worldFactory = XoroshiroRandomSource(region.seed()).forkPositional();
+  const auto regionFactory =
+      worldFactory.fromHashOf("minecraft:worldgen_region_random")
+          .forkPositional();
+  auto regionRandom = regionFactory.at(center.x * 16, 0, center.z * 16);
+  // Mob::finalizeSpawn currently takes the legacy Random type.
+  auto finalizationSeed = regionRandom;
+  Random finalizationRandom(finalizationSeed.nextLong());
   std::size_t spawned = 0;
 
   while (random.nextFloat() < settings.creatureSpawnProbability) {
@@ -227,7 +227,8 @@ std::size_t spawnMobsForChunkGeneration(
       bool success = false;
       for (int attempt = 0; !success && attempt < 4; ++attempt) {
         const Pos pos = region.getTopNonCollidingPos(*type, x, z);
-        if (type->canSummon && isSpawnPositionOkInRegion(region, pos, *type)) {
+        if (type->canSummon &&
+            isSpawnPositionOkInRegion(region, pos, *type, border)) {
           const float width = type->width;
           const double fx = clampSpawnCoordinate(x, xo, width);
           const double fz = clampSpawnCoordinate(z, zo, width);
@@ -239,7 +240,7 @@ std::size_t spawnMobsForChunkGeneration(
           if (!region.noCollision(spawnBox) ||
               !spawnCheckSpawnRulesInRegion(
                   *type, region, registries,
-                  EntitySpawnReason::ChunkGeneration, anchor, ruleRandom)) {
+                  EntitySpawnReason::ChunkGeneration, anchor, regionRandom)) {
             continue;
           }
 
@@ -261,7 +262,7 @@ std::size_t spawnMobsForChunkGeneration(
                 DifficultyInstance::create(Difficulty::Normal, 0, 0, 0.0f)
                     .getSpecialMultiplier();
             groupData = mob->finalizeSpawn(
-                ruleRandom, specialMultiplier, groupData,
+                finalizationRandom, specialMultiplier, groupData,
                 EntitySpawnReason::ChunkGeneration);
             // 生成期实体必须先有可持久化 UUID：主线程安装时 `addEntity` 只对
             // 全零 UUID 重新分配，而 `decodeEntityNbt` 会保留标签里的值。

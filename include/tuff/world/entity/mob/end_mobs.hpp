@@ -37,6 +37,7 @@ public:
   void setAttachFace(Direction face);
   int getRawPeekAmount() const;
   void setRawPeekAmount(int amount);
+  void setPeekAmount(World &world, int amount);
   bool isClosed() const { return getRawPeekAmount() == 0; }
   float getClientPeekAmount(float partialTick = 1.0f) const noexcept;
   std::uint8_t getColor() const;

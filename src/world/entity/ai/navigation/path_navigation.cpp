@@ -353,7 +353,7 @@ void PathNavigation::trimPath(World &world) {
     return;
   }
   for (int i = 0; i < path_->getNodeCount(); ++i) {
-    const Node &node = path_->getNode(i);
+    const Node node = path_->getNode(i);
     const Node *nextNode =
         i + 1 < path_->getNodeCount() ? &path_->getNode(i + 1) : nullptr;
     const BlockState state = world.getBlock(Pos{node.x, node.y, node.z});

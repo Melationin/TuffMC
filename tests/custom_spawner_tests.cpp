@@ -2,7 +2,7 @@
 // 口径遵循 docs/spawn/mob_spawning_testing_plan.md 第 1 节：
 //   * 硬不变量（规则门控、难度/光照/时间阈值、数量区间）用确定性断言；
 //   * 随机行为（1/5 概率、5% 幼体、1% 骷髅骑士、0.25% 鸡骑士）用大样本统计收敛；
-//   * 不锁随机序列，不伪造原版逐随机步等价。
+//   * 针对独立随机流和明确的抽样顺序使用固定种子的回归断言。
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/spawning/custom_spawners.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -284,6 +284,7 @@ void testWanderingTrader() {
     world.rules.spawnPatrols = false;
     world.rules.spawnPhantoms = false;
     auto &spawner = world.customSpawners().wanderingTrader;
+    spawner = WanderingTraderSpawner(0);
     require(spawner.tickDelay() == 1200 && spawner.spawnDelay() == 24000 &&
                 spawner.spawnChance() == 25,
             "trader spawner must start at 1200/24000/25");
@@ -344,15 +345,19 @@ void testWanderingTrader() {
     World world(-64, 320);
     world.setDifficulty(Difficulty::Normal);
     spawnPlayer(world, {8.5, 100.0, 8.5});
-    auto &spawner = world.customSpawners().wanderingTrader;
-    for (int i = 0; i < 300; ++i) {
-      spawner.setTickDelayForTesting(1);
-      spawner.setSpawnDelayForTesting(1200);
-      spawner.setSpawnChanceForTesting(100);
-      world.tickCustomSpawners(false);
-    }
-    require(world.customSpawners().stats.traderSkippedNoPosition > 0,
+    WanderingTraderSpawner spawner(3);
+    spawner.setTickDelayForTesting(1);
+    spawner.setSpawnDelayForTesting(1200);
+    spawner.setSpawnChanceForTesting(100);
+    CustomSpawnerStats stats;
+    world.random.setSeed(25);
+    Random expected(25);
+    (void)expected.nextInt(1);
+    spawner.tick(world, false, stats);
+    require(stats.traderSkippedNoPosition == 1,
             "failed position search must be counted");
+    require(world.random.nextInt() == expected.nextInt(),
+            "only player selection may use world RNG on a failed probe");
     require(countMobs(world, "minecraft:wandering_trader") == 0,
             "no valid position must never produce a trader");
   }
@@ -500,10 +505,22 @@ void testPhantom() {
     require(countMobs(world, "minecraft:phantom") == 0,
             "TIME_SINCE_REST <= 72000 must spawn 0 phantoms");
 
-    std::vector<int> groupSizes;
-    std::uint64_t lastSpawned = 0;
-    std::uint64_t lastGroups = 0;
     player->timeSinceRest = 1000000;
+    world.random.setSeed(1);
+    auto &phantomSpawner = world.customSpawners().phantom;
+    auto &spawnerStats = world.customSpawners().stats;
+    phantomSpawner.setNextTickForTesting(0);
+    phantomSpawner.tick(world, true, spawnerStats);
+    const auto seededGroup = mobsOfType(world, "minecraft:phantom");
+    require(!seededGroup.empty(), "seeded phantom attempt must spawn a group");
+    for (Mob *phantom : seededGroup) {
+      require(phantom->blockPosition() == Pos{34, 93, 27},
+              "phantom must draw Y before X and Z");
+    }
+
+    std::vector<int> groupSizes;
+    std::uint64_t lastSpawned = spawnerStats.phantomSpawned;
+    std::uint64_t lastGroups = spawnerStats.phantomGroupSpawned;
     for (int i = 0; i < 400; ++i) {
       world.customSpawners().phantom.setNextTickForTesting(0);
       world.tickCustomSpawners(true);
@@ -629,6 +646,23 @@ void testCatAndSiege() {
     world.rules.spawnPatrols = false;
     world.rules.spawnPhantoms = false;
     world.rules.spawnWanderingTraders = false;
+    std::vector<std::shared_ptr<Mob>> catsAtUpperEdge;
+    for (int i = 0; i < 5; ++i) {
+      auto cat = createMob(world, "minecraft:cat");
+      require(cat != nullptr, "cat cap fixture requires a cat");
+      cat->setPos(24.5, 78.5, 24.5);
+      world.addEntity(cat);
+      catsAtUpperEdge.push_back(std::move(cat));
+    }
+    for (int i = 0; i < 50; ++i) {
+      world.customSpawners().cat.setNextTickForTesting(1);
+      world.tickCustomSpawners(true);
+    }
+    require(world.customSpawners().stats.catVillageRejected > 0 &&
+                world.customSpawners().stats.catSpawned == 0,
+            "cats in the uppermost block of the inflated AABB count toward the cap");
+    for (const auto &cat : catsAtUpperEdge)
+      cat->discard();
     for (int i = 0; i < 50; ++i) {
       world.customSpawners().cat.setNextTickForTesting(1);
       world.tickCustomSpawners(true);

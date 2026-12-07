@@ -54,10 +54,13 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  // Golden dandelions use the same cooldown for AgeableMob and Tadpole.
+  static constexpr int kAgeLockCooldownTicks = 40;
+
   void growIntoFrog(World &world);
 
   int tadpoleAge_ = 0;
-  int ageLockParticleTimer_ = 0;
+  int ageLockCooldown_ = 0;
 };
 
 /// 26.1 鹦鹉螺抽象基类（`AbstractNautilus`），对应原版 `AbstractNautilus.java`：

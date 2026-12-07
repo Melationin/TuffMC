@@ -91,6 +91,8 @@ public:
   static std::string_view woolItemNameForColor(std::uint8_t colorId);
 
   using Animal::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
   SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
                                SpawnGroupData groupData,
                                EntitySpawnReason reason) override;
@@ -116,8 +118,13 @@ private:
 /// 支持空中缓降（`deltaMovement.y *= 0.6`）、免疫摔落伤害、周期下蛋与种子繁殖。
 class Chicken final : public Animal {
 public:
+  static constexpr std::uint8_t kDataVariantId = 18;
+  enum class Variant : int { Cold = 0, Temperate = 1, Warm = 2 };
+
   explicit Chicken(std::string_view typeId = "minecraft:chicken");
 
+  Variant variant() const;
+  void setVariant(Variant variant);
   void aiStep(World &world) override;
   bool isFlapping() const override { return flyDist > nextFlap; }
   void onFlap(World &world) override {
@@ -141,9 +148,9 @@ public:
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;
   using Animal::finalizeSpawn;
-  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
-                               SpawnGroupData groupData,
+  SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
                                EntitySpawnReason reason) override;
+  void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
@@ -159,7 +166,7 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
-  int eggTime_ = 6000;
+  int eggTime_;
   bool isChickenJockey_ = false;
 };
 

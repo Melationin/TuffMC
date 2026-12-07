@@ -12,6 +12,48 @@
 namespace tuff {
 namespace {
 
+enum class FarmAnimalClimate { Temperate, Warm, Cold };
+
+FarmAnimalClimate farmAnimalClimate(const World &world, Pos pos) {
+  const auto biome = world.getBiome(pos);
+  if (world.hasTag(biome, BiomeTag::SpawnsWarmVariantFarmAnimals))
+    return FarmAnimalClimate::Warm;
+  if (world.hasTag(biome, BiomeTag::SpawnsColdVariantFarmAnimals))
+    return FarmAnimalClimate::Cold;
+  return FarmAnimalClimate::Temperate;
+}
+
+std::uint8_t rollSheepColor(Random &random, FarmAnimalClimate climate) {
+  // Each row holds the three 5% colors, the 3% color and the common color.
+  constexpr std::uint8_t colors[][5] = {
+      {15, 7, 8, 12, 0},  // Temperate
+      {7, 8, 0, 15, 12},  // Warm
+      {8, 7, 0, 12, 15},  // Cold
+  };
+  const auto &palette = colors[static_cast<int>(climate)];
+  const int roll = random.nextInt(100);
+  if (roll < 15)
+    return palette[roll / 5];
+  if (roll < 18)
+    return palette[3];
+  return random.nextInt(500) == 499 ? 6 : palette[4]; // pink
+}
+
+constexpr std::array<std::string_view, 3> kChickenVariantNames{
+    "minecraft:cold", "minecraft:temperate", "minecraft:warm"};
+
+Chicken::Variant readChickenVariant(const nbt::Tag &compound) {
+  const auto *tag = entity_nbt::field(compound, "variant");
+  if (tag && tag->isString()) {
+    const auto &name = tag->asString();
+    if (name == "minecraft:cold" || name == "cold")
+      return Chicken::Variant::Cold;
+    if (name == "minecraft:warm" || name == "warm")
+      return Chicken::Variant::Warm;
+  }
+  return Chicken::Variant::Temperate;
+}
+
 constexpr std::array<std::string_view, 16> kWoolItemNames{
     "minecraft:white_wool",      "minecraft:orange_wool",
     "minecraft:magenta_wool",    "minecraft:light_blue_wool",
@@ -390,18 +432,7 @@ void Sheep::setSheared(bool sheared) {
 }
 
 std::uint8_t Sheep::getRandomSheepColor(Random &random) {
-  const int roll = random.nextInt(100);
-  if (roll < 5)
-    return 15; // black
-  if (roll < 10)
-    return 7;  // gray
-  if (roll < 15)
-    return 8;  // light_gray
-  if (roll < 18)
-    return 12; // brown
-  if (random.nextInt(500) == 0)
-    return 6;  // pink
-  return 0;    // white
+  return rollSheepColor(random, FarmAnimalClimate::Temperate);
 }
 
 std::string_view Sheep::woolItemNameForColor(std::uint8_t colorId) {
@@ -413,6 +444,15 @@ SpawnGroupData Sheep::finalizeSpawn(Random &random, float specialMultiplier,
                                     EntitySpawnReason reason) {
   setColor(getRandomSheepColor(random));
   return Animal::finalizeSpawn(random, specialMultiplier, groupData, reason);
+}
+
+SpawnGroupData Sheep::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                    EntitySpawnReason reason) {
+  const Pos pos = blockPosition();
+  setColor(rollSheepColor(world.random, farmAnimalClimate(world, pos)));
+  return Animal::finalizeSpawn(
+      world.random, world.currentDifficultyAt(pos).getSpecialMultiplier(),
+      groupData, reason);
 }
 
 bool Sheep::isFood(const ItemStack &stack) const {
@@ -534,8 +574,25 @@ void Sheep::readAdditionalSaveData(const nbt::Tag &compound) {
 // Chicken
 // ===========================================================================
 
-Chicken::Chicken(std::string_view typeId) : Animal(typeId) {
+Chicken::Chicken(std::string_view typeId)
+    : Animal(typeId), eggTime_(6000 + getRandom().nextInt(6000)) {
+  entityData_.define(kDataVariantId, EntityDataSerializer::ChickenVariant,
+                     static_cast<int>(Variant::Temperate));
   setPathfindingMalus(PathType::WATER, 0.0f);
+}
+
+Chicken::Variant Chicken::variant() const {
+  // Thrown eggs write the inherited variant into the chick's extra NBT.
+  return extraNbt ? readChickenVariant(*extraNbt) : Variant::Temperate;
+}
+
+void Chicken::setVariant(Variant variant) {
+  const int id = static_cast<int>(variant);
+  if (!extraNbt || !extraNbt->isCompound())
+    extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  extraNbt->put("variant",
+                nbt::Tag::makeString(std::string(kChickenVariantNames[id])));
+  entityData_.set(kDataVariantId, id);
 }
 
 void Chicken::registerGoals() {
@@ -561,8 +618,9 @@ void Chicken::aiStep(World &world) {
     deltaMovement.y *= 0.6;
   }
   if (isAlive() && !isBaby() && !isChickenJockey_ && --eggTime_ <= 0) {
-    spawnAtLocation(world, itemStack("minecraft:egg", 1));
-    eggTime_ = world.random.nextInt(6000) + 6000;
+    constexpr std::array eggs{&Items::BLUE_EGG, &Items::EGG, &Items::BROWN_EGG};
+    spawnAtLocation(world, ItemStack(*eggs[static_cast<int>(variant())]));
+    eggTime_ = 6000 + getRandom().nextInt(6000);
   }
 }
 
@@ -580,24 +638,41 @@ int Chicken::getBaseExperienceReward(World &world) const {
 
 std::shared_ptr<AgeableMob>
 Chicken::getBreedOffspring(World &world, const AgeableMob &partner) {
-  (void)partner;
   auto offspring =
-      std::dynamic_pointer_cast<AgeableMob>(createMob(world, "minecraft:chicken"));
+      std::dynamic_pointer_cast<Chicken>(createMob(world, "minecraft:chicken"));
   if (offspring) {
+    const auto *other = dynamic_cast<const Chicken *>(&partner);
+    offspring->setVariant(other && getRandom().nextInt(2) == 0
+                              ? other->variant()
+                              : variant());
     offspring->setSpawnReason(EntitySpawnReason::Breeding);
   }
   return offspring;
 }
 
-SpawnGroupData Chicken::finalizeSpawn(Random &random, float specialMultiplier,
-                                      SpawnGroupData groupData,
+SpawnGroupData Chicken::finalizeSpawn(World &world, SpawnGroupData groupData,
                                       EntitySpawnReason reason) {
-  eggTime_ = random.nextInt(6000) + 6000;
-  return Animal::finalizeSpawn(random, specialMultiplier, groupData, reason);
+  switch (farmAnimalClimate(world, blockPosition())) {
+  case FarmAnimalClimate::Warm:
+    setVariant(Variant::Warm);
+    break;
+  case FarmAnimalClimate::Cold:
+    setVariant(Variant::Cold);
+    break;
+  case FarmAnimalClimate::Temperate:
+    setVariant(Variant::Temperate);
+    break;
+  }
+  return Animal::finalizeSpawn(world, groupData, reason);
+}
+
+void Chicken::syncDataFields() {
+  Animal::syncDataFields();
+  entityData_.set(kDataVariantId, static_cast<int>(variant()));
 }
 
 bool Chicken::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "EggLayTime" || name == "IsChickenJockey" ||
+  return name == "EggLayTime" || name == "IsChickenJockey" || name == "variant" ||
          Animal::isAllowedAdditionalSaveField(name);
 }
 
@@ -606,9 +681,12 @@ void Chicken::addAdditionalSaveData(nbt::Tag &compound) const {
   entity_nbt::addTag(compound, "IsChickenJockey",
                      entity_nbt::intTag(1, isChickenJockey_ ? 1 : 0));
   entity_nbt::addTag(compound, "EggLayTime", entity_nbt::intTag(3, eggTime_));
+  const auto name = kChickenVariantNames[static_cast<int>(variant())];
+  entity_nbt::addTag(compound, "variant", nbt::Tag::makeString(std::string(name)));
 }
 
 void Chicken::readAdditionalSaveData(const nbt::Tag &compound) {
+  setVariant(readChickenVariant(compound));
   if (auto j = entity_nbt::integerField(compound, "IsChickenJockey"))
     isChickenJockey_ = (*j != 0);
   if (auto e = entity_nbt::integerField(compound, "EggLayTime"))

@@ -2,12 +2,14 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -515,14 +517,16 @@ Pos Sniffer::headBlock() const {
 }
 
 bool Sniffer::canDigAt(World &world, Pos pos) const {
-  const BlockState st = world.getBlock(pos);
-  if (!world.hasTag(st, BlockTag::SnifferDiggableBlock))
+  if (!world.worldBorder().isWithinBounds(pos) ||
+      !world.hasTag(world.getBlock(pos), BlockTag::SnifferDiggableBlock))
     return false;
   for (const Pos &explored : exploredPositions_) {
     if (explored == pos)
       return false;
   }
-  return true;
+  auto &nav = const_cast<PathNavigation &>(navigation());
+  const auto path = nav.createPath(world, pos, 1);
+  return path && path->canReach();
 }
 
 bool Sniffer::canDig(World &world) const {
@@ -545,9 +549,6 @@ std::optional<Pos> Sniffer::calculateDigPosition(World &world) const {
         return candidate;
     }
   }
-  const Pos ahead = headBlock().relative(Direction::Down);
-  if (canDigAt(world, ahead))
-    return ahead;
   return std::nullopt;
 }
 

@@ -211,6 +211,7 @@ public:
 
 protected:
   void registerGoals() override;
+  void blockedByItem(World &world, LivingEntity &defender) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
@@ -271,6 +272,7 @@ public:
 
 protected:
   void registerGoals() override {}
+  void blockedByItem(World &world, LivingEntity &defender) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:

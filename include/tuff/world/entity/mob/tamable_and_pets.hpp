@@ -275,6 +275,8 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 };
 
+class TemptGoal;
+
 /// 豹猫实体（`minecraft:ocelot`），对应原版 26.1 `Ocelot.java`。
 class Ocelot final : public Animal {
 public:
@@ -301,6 +303,9 @@ public:
 protected:
   void registerGoals() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  TemptGoal *temptGoal_ = nullptr;
 };
 
 class Rabbit;
@@ -387,6 +392,7 @@ private:
   bool wasOnGround_ = false;
   int jumpDelayTicks_ = 0;
   int moreCarrotTicks_ = 0;
+  bool evilGoalsInstalled_ = false;
 };
 
 } // namespace tuff

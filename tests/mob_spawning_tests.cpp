@@ -1,18 +1,22 @@
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
+#include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
 #include "tuff/world/entity/npc/merchant_offers.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/entity/mob_category.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/level/spawning/custom_spawners.hpp"
 #include "tuff/world/level/spawning/mobs_at.hpp"
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
-#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/world_gen_region.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
 
@@ -1535,10 +1539,10 @@ void testTraderLlamaUsesGroundPlacement() {
   World world;
   world.rules.spawnWanderingTraders = true;
   spawnPlayer(world, {0.5, 64.0, 0.5});
-  // Seed 2 selects (-5, -27) for the trader. This is the only supported column.
-  world.loadChunk(-1, -2);
-  world.setBlock({-5, 63, -27}, Blocks::STONE.defaultState());
-  worldgen_ns::WanderingTraderSpawner spawner;
+  // The trader's seed selects (-8, 5) for its first position probe.
+  world.loadChunk(-1, 0);
+  world.setBlock({-8, 63, 5}, Blocks::STONE.defaultState());
+  worldgen_ns::WanderingTraderSpawner spawner(22);
   spawner.setTickDelayForTesting(1);
   spawner.setSpawnDelayForTesting(1);
   spawner.setSpawnChanceForTesting(100);
@@ -1547,16 +1551,20 @@ void testTraderLlamaUsesGroundPlacement() {
   spawner.tick(world, false, stats);
   require(stats.traderSuccesses == 1,
           "trader must spawn on the supported column");
+  require(stats.traderLlamasSpawned > 0, "fixture must spawn a trader llama");
   for (const auto &entity : world.entities) {
     if (entity->typeName() == "minecraft:trader_llama") {
-      require(entity->blockPosition() == Pos{-5, 64, -27},
+      require(entity->blockPosition() == Pos{-8, 64, 5},
               "trader llama must use the trader's heightmap and ground check");
     }
   }
 }
 
 void testOcelotGenerationObstruction() {
-  const auto spawn = [](const Block &floor, int floorY) {
+  const auto spawn = [](const Block &floor, int floorY,
+                        const worldgen_ns::WorldGenRegionBorder &border,
+                        std::int64_t regionSeed = 0,
+                        std::int64_t decorationSeed = 240722931411572LL) {
     worldgen_ns::BiomeSpawnSettings settings;
     settings.creatureSpawnProbability = 0.5f;
     settings.spawners[mobCategoryIndex(MobCategory::Creature)] = {
@@ -1572,17 +1580,96 @@ void testOcelotGenerationObstruction() {
       for (int z = 0; z < 16; ++z)
         chunk.setBlockState(x, floorY, z, floor.defaultState(), 0);
     }
-    worldgen_ns::WorldGenRegion region(step, chunk, std::move(cache), radius, 0);
-    worldgen_ns::LegacyRandomSource random(240722931411572LL);
+    worldgen_ns::WorldGenRegion region(step, chunk, std::move(cache), radius,
+                                       regionSeed);
+    worldgen_ns::LegacyRandomSource random(decorationSeed);
     return worldgen_ns::spawnMobsForChunkGeneration(
-        region, nullptr, settings, ChunkTicketPos{0, 0}, random, true);
+        region, nullptr, settings, ChunkTicketPos{0, 0}, random, true, border);
   };
-  require(spawn(Blocks::GRASS_BLOCK, 62) > 0,
+  require(spawn(Blocks::GRASS_BLOCK, 62, {}) > 0,
           "ocelot generation accepts grass at sea level");
-  require(spawn(Blocks::GRASS_BLOCK, 61) == 0,
+  require(spawn(Blocks::GRASS_BLOCK, 61, {}) == 0,
           "ocelot generation rejects grass below sea level");
-  require(spawn(Blocks::STONE, 62) == 0,
+  require(spawn(Blocks::STONE, 62, {}) == 0,
           "ocelot generation rejects bright stone at sea level");
+  // Seed 30 produces four zeros on the positional stream's nextInt(3).
+  // Decoration seed 4096 starts exactly one pack if all attempts fail.
+  require(spawn(Blocks::GRASS_BLOCK, 62, {}, 30, 4096) == 0,
+          "ocelot placement uses the positional stream for all four attempts");
+
+  WorldBorder border;
+  border.setCenter(100.0, 100.0);
+  border.setSize(20.0);
+  const worldgen_ns::WorldGenRegionBorder snapshot(border);
+  border.setCenter(0.0, 0.0);
+  require(snapshot.isWithinBounds({90, 64, 90}) &&
+              !snapshot.isWithinBounds({110, 64, 90}),
+          "generation border snapshot keeps its original half-open bounds");
+  require(spawn(Blocks::GRASS_BLOCK, 62, snapshot) == 0,
+          "generation placement rejects a chunk outside the border snapshot");
+}
+
+void testMobBucketRestoration() {
+  for (const bool dispense : {false, true}) {
+    World world;
+    world.loadChunk(0, 0);
+    world.setBlock({8, 63, 8}, Blocks::STONE.defaultState());
+    const auto makeBucket = [&](const Item &item, int age) {
+      auto tag = nbt::Tag::makeCompound();
+      tag.put("Health", nbt::Tag::makeFloat(3.0f));
+      tag.put("Age", nbt::Tag::makeInt(age));
+      tag.put("AgeLocked", nbt::Tag::makeByte(1));
+      ItemComponentData data;
+      data.extraComponents.emplace("minecraft:bucket_entity_data",
+                                   std::move(tag));
+      if (&item == &Items::AXOLOTL_BUCKET) {
+        data.extraComponents.emplace("minecraft:axolotl/variant",
+                                     nbt::Tag::makeString("blue"));
+      }
+      return withItemComponents(itemStack(item, 1), std::move(data));
+    };
+    const Pos dispenserPos{7, 64, 8};
+    const BlockState dispenserState =
+        Blocks::DISPENSER.defaultState().with("facing", "east");
+    DispenserBlockEntity dispenser(dispenserPos);
+    ServerPlayer player(world, Vec3{8.5, 66.0, 8.5});
+    const auto release = [&](const Item &item, int age) {
+      ItemStack bucket = makeBucket(item, age);
+      if (dispense) {
+        const DispenseSource source{world, dispenserPos, dispenserState,
+                                    Direction::East, dispenser, 0};
+        bucket = lookupDispenseBehavior(&item)(source, item, std::move(bucket));
+      } else {
+        ItemUseParams params;
+        params.eyePos = {8.5, 66.0, 8.5};
+        params.pitch = 90.0f;
+        params.reach = 5.0;
+        params.player = &player;
+        require(useItemInAir(world, bucket, params).consumesAction(),
+                "using a mob bucket must release its inhabitant");
+      }
+      require(bucket.is(Items::BUCKET), "mob release returns an empty bucket");
+      world.setBlock({8, 64, 8}, Blocks::AIR.defaultState());
+    };
+
+    release(Items::AXOLOTL_BUCKET, -128);
+    release(Items::TADPOLE_BUCKET, 5000);
+    const Axolotl *axolotl = nullptr;
+    const Tadpole *tadpole = nullptr;
+    for (const auto &entity : world.entities) {
+      if (const auto *released = dynamic_cast<const Axolotl *>(entity.get()))
+        axolotl = released;
+      if (const auto *released = dynamic_cast<const Tadpole *>(entity.get()))
+        tadpole = released;
+    }
+    require(axolotl && axolotl->fromBucket() && axolotl->getAge() == -128 &&
+                axolotl->isAgeLocked() && axolotl->health() == 3.0f &&
+                axolotl->variant() == Axolotl::Variant::Blue,
+            "axolotl release restores age, age lock, health and variant");
+    require(tadpole && tadpole->tadpoleAge() == 5000 &&
+                tadpole->isAgeLocked() && tadpole->health() == 3.0f,
+            "tadpole release restores age, age lock and health");
+  }
 }
 
 void testSpawningP1Regressions() {
@@ -1591,6 +1678,7 @@ void testSpawningP1Regressions() {
   testCatNeighboringChunksAndSiegeReset();
   testTraderLlamaUsesGroundPlacement();
   testOcelotGenerationObstruction();
+  testMobBucketRestoration();
 }
 
 } // namespace

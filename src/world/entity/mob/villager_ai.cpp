@@ -201,15 +201,10 @@ public:
     for (const auto &sp : living) {
       allWeak.emplace_back(sp);
     }
-    if (allWeak.empty()) {
-      b->eraseMemory(MemoryModuleType::NearestLivingEntities);
-      b->eraseMemory(MemoryModuleType::NearestVisibleLivingEntities);
-    } else {
-      auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
-      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
-      b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
-                   std::move(visible));
-    }
+    auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
+    b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
+    b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
+                 std::move(visible));
   }
 };
 
@@ -627,7 +622,7 @@ protected:
                       brain_->hasMemoryValue(MemoryModuleType::NearestHostile));
   }
 
-  void start(World &world, LivingEntity &body, std::int64_t timestamp) override {
+  void start(World &world, LivingEntity &body, std::int64_t) override {
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return;
@@ -642,7 +637,6 @@ protected:
       brain_->eraseMemory(MemoryModuleType::InteractTarget);
     }
     brain_->setActiveActivityIfPossible(Activity::Panic);
-    villager->spawnGolemIfNeeded(world, timestamp, Villager::kGolemNeededPanic);
   }
 
   void tick(World &world, LivingEntity &body, std::int64_t timestamp) override {
@@ -1940,16 +1934,16 @@ public:
                  350, 350) {}
 
 protected:
-  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
     auto *villager = dynamic_cast<Villager *>(&body);
-    return villager && isBreedingPossible(*villager);
+    return villager && breedingPartner(world, *villager) != nullptr;
   }
 
-  bool canStillUse(World &, LivingEntity &body,
+  bool canStillUse(World &world, LivingEntity &body,
                    std::int64_t timestamp) override {
     auto *villager = dynamic_cast<Villager *>(&body);
     return villager && timestamp <= birthTimestamp_ &&
-           isBreedingPossible(*villager);
+           breedingPartner(world, *villager) != nullptr;
   }
 
   void start(World &world, LivingEntity &body, std::int64_t timestamp) override {
@@ -1969,10 +1963,9 @@ protected:
 
   void tick(World &world, LivingEntity &body, std::int64_t timestamp) override {
     auto *villager = dynamic_cast<Villager *>(&body);
-    if (!villager || !brain_)
+    if (!villager)
       return;
-    auto target =
-        getVillagerFromMemory(*brain_, MemoryModuleType::BreedTarget);
+    auto target = breedingPartner(world, *villager);
     if (!target || villager->distanceToSqr(*target) > 5.0)
       return;
     lockGazeAndWalkToEachOther(*villager, *target, Villager::kSpeedModifier);
@@ -1993,13 +1986,18 @@ protected:
   }
 
 private:
-  bool isBreedingPossible(const Villager &self) const {
+  std::shared_ptr<Villager> breedingPartner(World &world,
+                                            const Villager &self) const {
     if (!brain_ || self.isBaby() || !self.canBreed())
-      return false;
+      return nullptr;
     const auto target =
         getVillagerFromMemory(*brain_, MemoryModuleType::BreedTarget);
-    return target && !target->isBaby() && target->isAlive() &&
-           target->canBreed();
+    const auto visible = brain_->nearestVisibleLivingEntities();
+    if (!target || !target->isAlive() || !target->canBreed() || !visible ||
+        !visible->contains(world, self, *target)) {
+      return nullptr;
+    }
+    return target;
   }
 
   void tryToGiveBirth(World &world, Villager &self, Villager &target) {

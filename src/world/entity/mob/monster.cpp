@@ -8,6 +8,7 @@
 #include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
@@ -16,6 +17,7 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -24,6 +26,11 @@
 namespace tuff {
 
 namespace mob_conversion {
+
+bool piglinsZombifyAt(const World &world, Pos /*pos*/) {
+  // TuffMC exposes PIGLINS_ZOMBIFY as a dimension attribute.
+  return EnvironmentAttributes::piglinsZombify(world.dimension());
+}
 
 void copyCommonState(const Mob &from, Mob &to, bool preserveCanPickUpLoot) {
   to.setAbsorptionAmount(from.absorptionAmount());
@@ -177,6 +184,15 @@ float Monster::getWalkTargetValue(World &world, Pos pos) const {
 
 bool Monster::shouldDropLoot(const World &world) const {
   return world.rules.mobDrops;
+}
+
+bool Monster::isInvulnerableToDamage(const DamageSource &source) const {
+  DamageSource adjusted = source;
+  if (const auto *player =
+          dynamic_cast<const ServerPlayer *>(source.causingEntity)) {
+    adjusted.isCreativePlayer |= player->creative;
+  }
+  return decoration::isInvulnerableToBase(*this, adjusted);
 }
 
 void Monster::registerGoals() {
@@ -446,6 +462,32 @@ SpawnGroupData Spider::finalizeSpawn(World &world, SpawnGroupData groupData,
       skeleton->startRiding(*this, false, false);
     }
   }
+  // Spider packs reserve negative groupSize values. Ageable and zombie
+  // group data use nonnegative sizes. -1 is a spider pack without an effect.
+  constexpr int kNoEffect = -1;
+  constexpr int kFirstEffect = -2;
+  constexpr std::array effects{MobEffectId::Speed, MobEffectId::Speed,
+                               MobEffectId::Strength, MobEffectId::Regeneration,
+                               MobEffectId::Invisibility};
+  constexpr int kLastEffect =
+      kFirstEffect - static_cast<int>(effects.size()) + 1;
+  if (!result.provided) {
+    result.provided = true;
+    result.groupSize = kNoEffect;
+    if (world.difficulty == Difficulty::Hard) {
+      const float specialMultiplier =
+          world.currentDifficultyAt(blockPosition()).getSpecialMultiplier();
+      if (world.random.nextFloat() < 0.1f * specialMultiplier) {
+        result.groupSize =
+            kFirstEffect - world.random.nextInt(static_cast<int>(effects.size()));
+      }
+    }
+  }
+  if (!result.isZombieGroup && result.groupSize >= kLastEffect &&
+      result.groupSize <= kFirstEffect) {
+    const auto index = static_cast<std::size_t>(kFirstEffect - result.groupSize);
+    addEffect(MobEffectInstance{effects[index], -1, 0});
+  }
   return result;
 }
 
@@ -508,6 +550,14 @@ void Creeper::tick(World &world) {
       setSwellDir(1);
     }
     const int swellDir = getSwellDir();
+    if (swell_ == 0 && swellDir > 0) {
+      if (!isSilent()) {
+        world.playEntitySound("minecraft:entity.creeper.primed",
+                              SoundSource::Hostile, *this, 1.0f, 0.5f);
+      }
+      world.gameEvent(GameEventId::PrimeFuse, position,
+                      GameEventContext::of(this));
+    }
     swell_ += swellDir;
     if (swell_ < 0) {
       swell_ = 0;
@@ -1221,6 +1271,8 @@ void Silverfish::notifyHurtForFriends() {
 
 bool Silverfish::hurtServer(World &world, const DamageSource &source,
                             float damage) {
+  if (isInvulnerableToDamage(source))
+    return false;
   if (source.causingEntity != nullptr || source.kind == DamageKind::Magic) {
     notifyHurtForFriends();
   }

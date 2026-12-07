@@ -165,14 +165,12 @@ public:
   }
 
   void start(World &world) override {
-    (void)world;
     attackTime_ = 20;
-    shulker_.setRawPeekAmount(100);
+    shulker_.setPeekAmount(world, 100);
   }
 
   void stop(World &world) override {
-    (void)world;
-    shulker_.setRawPeekAmount(0);
+    shulker_.setPeekAmount(world, 0);
   }
 
   bool requiresUpdateEveryTick() const override { return true; }
@@ -222,13 +220,12 @@ public:
 
   void start(World &world) override {
     peekTime_ = adjustedTickDelay(20 * (1 + world.random.nextInt(3)));
-    shulker_.setRawPeekAmount(30);
+    shulker_.setPeekAmount(world, 30);
   }
 
   void stop(World &world) override {
-    (void)world;
     if (shulker_.getTarget() == nullptr) {
-      shulker_.setRawPeekAmount(0);
+      shulker_.setPeekAmount(world, 0);
     }
   }
 
@@ -345,6 +342,23 @@ void Shulker::setRawPeekAmount(int amount) {
   const int clamped = std::clamp(amount, 0, 100);
   updateCoveredArmorModifier(clamped);
   entityData_.set(kDataPeekId, static_cast<std::int8_t>(clamped));
+}
+
+void Shulker::setPeekAmount(World &world, int amount) {
+  const int clamped = std::clamp(amount, 0, 100);
+  if (clamped == getRawPeekAmount())
+    return;
+
+  setRawPeekAmount(clamped);
+  const bool closed = clamped == 0;
+  if (!isSilent()) {
+    world.playEntitySound(closed ? "minecraft:entity.shulker.close"
+                                 : "minecraft:entity.shulker.open",
+                          SoundSource::Hostile, *this);
+  }
+  world.gameEvent(closed ? GameEventId::ContainerClose
+                         : GameEventId::ContainerOpen,
+                  position, GameEventContext::of(this));
 }
 
 float Shulker::getClientPeekAmount(float partialTick) const noexcept {
@@ -490,12 +504,18 @@ bool Shulker::teleportSomewhere(World &world) {
           unRide();
           setAttachFace(*attachDir);
           const Vec3 prevPos = position;
+          if (!isSilent()) {
+            world.playSound("minecraft:entity.shulker.teleport",
+                            SoundSource::Hostile, prevPos);
+          }
           Entity::setPos(static_cast<double>(target.x) + 0.5,
                          static_cast<double>(target.y),
                          static_cast<double>(target.z) + 0.5);
           lastAttachBlockPos_ = blockPosition();
           hasLastAttachBlockPos_ = true;
           world.synchronizeEntityAfterMove(*this, prevPos);
+          world.gameEvent(GameEventId::Teleport, current,
+                          GameEventContext::of(this));
           setRawPeekAmount(0);
           setTarget(nullptr);
           return true;

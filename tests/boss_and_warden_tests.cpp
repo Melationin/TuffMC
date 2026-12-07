@@ -9,8 +9,11 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -539,12 +542,116 @@ void testWardenAndShrieker() {
   BW_CHECK(w2->angerManagement().getAngerFor(*player) > 0);
 }
 
+void testWitherRejectsDamageBeforeRetaliation() {
+  World world;
+  WitherBoss wither;
+  wither.setPos({0.5, 64.0, 0.5});
+  wither.setHealth(wither.maxHealth() * 0.5f);
+  wither.setInvulnerable(true);
+  BW_CHECK(!wither.hurtServer(world, DamageSource::fromKind(DamageKind::Attack),
+                             4.0f));
+  BW_CHECK(wither.destroyBlocksTick() == 0);
+  wither.setInvulnerable(false);
+
+  WindCharge windCharge;
+  BreezeWindCharge breezeCharge;
+  BW_CHECK(!wither.hurtServer(
+      world, DamageSource::fromKind(DamageKind::Projectile, nullptr, &windCharge),
+      4.0f));
+  BW_CHECK(wither.destroyBlocksTick() == 0);
+  BW_CHECK(wither.hurtServer(
+      world,
+      DamageSource::fromKind(DamageKind::Projectile, nullptr, &breezeCharge),
+      4.0f));
+  BW_CHECK(wither.destroyBlocksTick() == 20);
+}
+
+void testShulkerPeekAndTeleportEvents() {
+  World world;
+  world.setSeed(8913);
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+  auto shulker = std::make_shared<Shulker>();
+  shulker->setPos({0.5, 64.0, 0.5});
+  world.addEntity(shulker);
+  std::vector<GameEventId> events;
+  std::optional<Vec3> teleportEventPos;
+  std::optional<Vec3> teleportSoundPos;
+  world.observers().gameEventObserver =
+      [&](GameEventId event, Vec3 pos, const GameEventContext &ctx) {
+        if (ctx.sourceEntity != shulker.get())
+          return;
+        events.push_back(event);
+        if (event == GameEventId::Teleport)
+          teleportEventPos = pos;
+      };
+  world.observers().soundObserver = [&](const SoundBroadcast &sound) {
+    if (sound.soundId == "minecraft:entity.shulker.teleport")
+      teleportSoundPos = sound.pos;
+  };
+  shulker->setPeekAmount(world, 30);
+  shulker->setPeekAmount(world, 30);
+  shulker->setPeekAmount(world, 0);
+  BW_CHECK((events == std::vector{GameEventId::ContainerOpen,
+                                  GameEventId::ContainerClose}));
+
+  shulker->setPeekAmount(world, 100);
+  events.clear();
+  const Pos previousBlock = shulker->blockPosition();
+  const Vec3 previousPosition = shulker->position;
+  bool teleported = false;
+  for (int i = 0; i < 100 && !teleported; ++i)
+    teleported = shulker->teleportSomewhere(world);
+  BW_CHECK(teleported && shulker->isClosed());
+  BW_CHECK(events == std::vector{GameEventId::Teleport});
+  const Vec3 previousCenter{previousBlock.x + 0.5, previousBlock.y + 0.5,
+                            previousBlock.z + 0.5};
+  BW_CHECK(teleportEventPos &&
+           (*teleportEventPos - previousCenter).lengthSqr() == 0.0);
+  BW_CHECK(teleportSoundPos &&
+           (*teleportSoundPos - previousPosition).lengthSqr() == 0.0);
+}
+
+void testWardenBorderAndAlliedDarkness() {
+  World world;
+  loadArea(world, -8, 8, -8, 8);
+  world.worldBorder().setSize(8.0);
+  auto warden = std::make_shared<Warden>();
+  warden->setPos({0.5, 64.0, 0.5});
+  world.addEntity(warden);
+
+  const Pos outside{5, 64, 0};
+  const Pos inside{3, 64, 0};
+  BW_CHECK(!world.worldBorder().isWithinBounds(outside));
+  world.gameEvent(GameEventId::Step, outside);
+  BW_CHECK(!warden->vibrationData().selectionStrategy.currentVibrationData);
+  world.gameEvent(GameEventId::Step, inside);
+  BW_CHECK(warden->vibrationData().selectionStrategy.currentVibrationData.has_value());
+
+  auto ally = std::make_shared<ServerPlayer>(world, Vec3{1.5, 64.0, 0.5}, "Ally");
+  auto other =
+      std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 0.5}, "Other");
+  ally->creative = other->creative = false;
+  world.addEntity(ally);
+  world.addEntity(other);
+  auto &scoreboard = world.scoreboard();
+  BW_CHECK(scoreboard.addPlayerTeam("allies") != nullptr);
+  BW_CHECK(scoreboard.addPlayerToTeam(
+      PlayerDataStorage::formatUuid(warden->uuid), "allies"));
+  BW_CHECK(scoreboard.addPlayerToTeam(ally->username, "allies"));
+  Warden::applyDarknessAround(world, warden->position, warden.get(), 20);
+  BW_CHECK(!ally->hasEffect(MobEffectId::Darkness));
+  BW_CHECK(other->hasEffect(MobEffectId::Darkness));
+}
+
 } // namespace
 
 int main() {
   testElderGuardian();
   testWitherBossAndSkull();
   testWardenAndShrieker();
+  testWitherRejectsDamageBeforeRetaliation();
+  testShulkerPeekAndTeleportEvents();
+  testWardenBorderAndAlliedDarkness();
   std::cout << "boss_and_warden_tests: all tests passed!\n";
   return 0;
 }

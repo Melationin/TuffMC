@@ -281,8 +281,9 @@ public:
           break;
         }
       }
-      if (!hasOtherEntity) {
-        world.setBlock(pos, updated, 3);
+      if (!hasOtherEntity && world.setBlock(pos, updated, 3)) {
+        world.gameEvent(GameEventId::BlockPlace, pos,
+                        GameEventContext::of(&enderman_, updated));
         enderman_.setCarriedBlock(std::nullopt);
       }
     }
@@ -326,8 +327,9 @@ public:
                   static_cast<double>(zt) + 0.5};
     const BlockHitResult hit = world.clipBlock(from, to, false);
     const bool reachable = (hit.hit && hit.pos == pos) || !hit.hit;
-    if (reachable) {
-      world.removeBlock(pos, false);
+    if (reachable && world.removeBlock(pos, false)) {
+      world.gameEvent(GameEventId::BlockDestroy, pos,
+                      GameEventContext::of(&enderman_, state));
       enderman_.setCarriedBlock(state.block().defaultState());
     }
   }
@@ -394,7 +396,8 @@ void AbstractSkeleton::reassessWeaponGoal(World *world) {
       goalSelector().removeGoal(bowGoal_);
     bowGoal_ = nullptr;
   }
-  if (getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW)) {
+  if (getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW) ||
+      getItemBySlot(EquipmentSlot::OffHand).is(Items::BOW)) {
     const Difficulty diff = world ? world->difficulty : cachedDifficulty();
     const int interval = diff == Difficulty::Hard ? getHardAttackInterval()
                                                   : getAttackInterval();
@@ -411,8 +414,9 @@ void AbstractSkeleton::reassessWeaponGoal(World *world) {
 
 void AbstractSkeleton::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   Monster::setItemSlot(slot, std::move(stack));
-  if (slot == EquipmentSlot::MainHand && isAiInitialized()) {
-    reassessWeaponGoal(nullptr);
+  if ((slot == EquipmentSlot::MainHand || slot == EquipmentSlot::OffHand) &&
+      isAiInitialized()) {
+    reassessWeaponGoal(lastWorldPtr());
   }
 }
 

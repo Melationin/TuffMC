@@ -1,9 +1,13 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
@@ -1124,11 +1128,218 @@ void testEggBreedingAndStatueFailure() {
   O2_CHECK(world.getBlock(obstruction).is(Blocks::STONE));
 }
 
+void testAnimalBreedingPersistenceAndBoatGrowth() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  auto player = spawnPlayer(world, {0.5, 64.0, 0.5});
+  auto cow = std::make_shared<Cow>();
+  world.addEntity(cow);
+  cow->setInLove(world, player.get());
+  std::string error;
+  const auto saved = entity_codec::encodeEntityNbt(*cow, error);
+  const auto *loveCause = saved.get("LoveCause");
+  O2_CHECK(loveCause && loveCause->isIntArray() &&
+           loveCause->asInts() == std::vector<std::int32_t>(
+                                      player->uuid.begin(), player->uuid.end()));
+  const auto loaded = entity_codec::decodeEntityNbt(world, saved);
+  const auto *restored = dynamic_cast<const Cow *>(loaded.entity.get());
+  O2_CHECK(restored && restored->isInLove());
+  const auto resaved = entity_codec::encodeEntityNbt(*restored, error);
+  const auto *restoredCause = resaved.get("LoveCause");
+  O2_CHECK(restoredCause && restoredCause->isIntArray() &&
+           restoredCause->asInts() == loveCause->asInts());
+
+  auto boat = std::make_shared<Boat>(world, Vec3{0.5, 64.0, 0.5});
+  world.addEntity(boat);
+  auto camel = std::make_shared<Camel>();
+  world.addEntity(camel);
+  camel->setAge(-1);
+  O2_CHECK(boat->hasEnoughSpaceFor(*camel) && camel->startRiding(*boat, true));
+  camel->setAge(0);
+  O2_CHECK(!boat->hasEnoughSpaceFor(*camel) && !camel->isPassenger());
+  cow->setAge(-1);
+  O2_CHECK(cow->startRiding(*boat, true));
+  cow->setAge(0);
+  O2_CHECK(cow->isPassenger());
+}
+
+void testFarmAnimalVariants() {
+  World world;
+  const auto checkSheepColor = [&](std::string_view biome, int expected) {
+    world.setSectionBiomes(0, 4, 0, makeUniformSectionBiomes(biome));
+    world.random.setSeed(0); // Select the common color without the pink roll.
+    Sheep sheep;
+    sheep.setPos({8.5, 72.0, 8.5});
+    sheep.finalizeSpawn(world, EntitySpawnReason::Natural);
+    O2_CHECK(sheep.color() == expected);
+  };
+  checkSheepColor("minecraft:plains", 0);
+  checkSheepColor("minecraft:desert", 12);
+  checkSheepColor("minecraft:snowy_plains", 15);
+
+  Chicken first;
+  Chicken second;
+  O2_CHECK(first.eggTime() >= 6000 && first.eggTime() < 12000);
+  O2_CHECK(second.eggTime() >= 6000 && second.eggTime() < 12000);
+  O2_CHECK(first.eggTime() != 6000 || second.eggTime() != 6000);
+  first.setVariant(Chicken::Variant::Warm);
+  second.setVariant(Chicken::Variant::Warm);
+  auto child = std::dynamic_pointer_cast<Chicken>(
+      first.getBreedOffspring(world, second));
+  O2_CHECK(child && child->variant() == Chicken::Variant::Warm);
+  world.addEntity(child);
+  child->setPos({8.5, 72.0, 8.5});
+  auto saved = nbt::Tag::makeCompound();
+  child->addAdditionalSaveData(saved);
+  Chicken restored;
+  restored.readAdditionalSaveData(saved);
+  O2_CHECK(restored.variant() == Chicken::Variant::Warm);
+
+  const auto checkEgg = [&](Chicken::Variant variant, const Item &item) {
+    child->setVariant(variant);
+    child->setEggTime(1);
+    child->setNoAi(true);
+    child->aiStep(world);
+    const auto *egg = dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    O2_CHECK(egg && egg->item.is(item));
+  };
+  checkEgg(Chicken::Variant::Warm, Items::BROWN_EGG);
+  checkEgg(Chicken::Variant::Cold, Items::BLUE_EGG);
+  checkEgg(Chicken::Variant::Temperate, Items::EGG);
+}
+
+void testCamelFeedingAndLlamaCapacity() {
+  World world;
+  auto player = spawnPlayer(world, {0.5, 64.0, 0.5});
+  const auto hand = EquipmentSlot::MainHand;
+  player->setItemSlot(hand, ItemStack(Items::CACTUS, 3));
+  Camel camel;
+  camel.setHealth(camel.maxHealth() - 4.0f);
+  O2_CHECK(camel.interact(world, *player) && camel.isInLove());
+  O2_CHECK(camel.health() == camel.maxHealth() - 2.0f &&
+           player->getItemBySlot(hand).count == 2);
+  Camel baby;
+  baby.setAge(-1000);
+  baby.setHealth(baby.maxHealth() - 4.0f);
+  O2_CHECK(baby.interact(world, *player) && baby.getAge() == -800);
+  O2_CHECK(baby.health() == baby.maxHealth() - 2.0f &&
+           player->getItemBySlot(hand).count == 1);
+  camel.setHealth(camel.maxHealth());
+  O2_CHECK(!camel.interact(world, *player) && player->getItemBySlot(hand).count == 1);
+
+  Llama llama;
+  llama.setStrength(10);
+  llama.setChest(true);
+  O2_CHECK(llama.strength() == 5 && llama.chestInventory().size() == 15);
+  llama.chestInventory()[2] = ItemStack(Items::APPLE, 2);
+  llama.chestInventory()[3] = ItemStack(Items::CARROT, 1);
+  auto saved = nbt::Tag::makeCompound();
+  llama.addAdditionalSaveData(saved);
+  saved.put("Strength", nbt::Tag::makeInt(0));
+  Llama restored;
+  restored.readAdditionalSaveData(saved);
+  O2_CHECK(restored.strength() == 1 && restored.chestInventory().size() == 3);
+  O2_CHECK(restored.chestInventory()[2].is(Items::APPLE));
+  restored.setStrength(2);
+  O2_CHECK(restored.chestInventory().size() == 6 &&
+           restored.chestInventory()[3].empty());
+}
+
+void testOcelotTrustAndEvilRabbitGoals() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+  auto player = spawnPlayer(world, {3.5, 64.0, 0.5});
+  const auto hand = EquipmentSlot::MainHand;
+  player->setItemSlot(hand, ItemStack(Items::COD, 2));
+  auto ocelot = std::make_shared<Ocelot>();
+  ocelot->setPos({0.5, 64.0, 0.5});
+  ocelot->setAge(6000); // Block breeding while testing the trust interaction.
+  world.addEntity(ocelot);
+  player->setPos({2.5, 64.0, 0.5});
+  O2_CHECK(!ocelot->interact(world, *player));
+  O2_CHECK(player->getItemBySlot(hand).count == 2);
+  player->setPos({3.5, 64.0, 0.5});
+  ocelot->goalSelector().tick(world);
+  O2_CHECK(!ocelot->interact(world, *player));
+  player->setPos({2.5, 64.0, 0.5});
+  O2_CHECK(ocelot->interact(world, *player));
+  O2_CHECK(player->getItemBySlot(hand).count == 1);
+
+  Rabbit rabbit;
+  rabbit.setRabbitVariant(Rabbit::kVariantEvil);
+  O2_CHECK(rabbit.customName() && *rabbit.customName() == "The Killer Bunny");
+  int meleeGoals = 0;
+  for (const auto &goal : rabbit.goalSelector().availableGoals()) {
+    if (dynamic_cast<const MeleeAttackGoal *>(goal->getGoal())) {
+      O2_CHECK(goal->getPriority() == 4);
+      ++meleeGoals;
+    }
+  }
+  O2_CHECK(meleeGoals == 1);
+  int targetGoals = 0;
+  rabbit.setCustomName(std::string("Lucky"));
+  rabbit.setRabbitVariant(Rabbit::kVariantEvil);
+  for (const auto &goal : rabbit.targetSelector().availableGoals()) {
+    if (dynamic_cast<const NearestAttackableTargetGoal *>(goal->getGoal()))
+      ++targetGoals;
+  }
+  O2_CHECK(targetGoals == 2 && *rabbit.customName() == "Lucky");
+}
+
+void testTraderDrinksAndStriderLavaGoal() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+  auto trader = std::make_shared<WanderingTrader>();
+  trader->setPos({0.5, 64.0, 0.5});
+  world.addEntity(trader);
+  world.setSkyDarken(3);
+  trader->tick(world);
+  O2_CHECK(!trader->isUsingItem());
+  world.setSkyDarken(4);
+  for (int i = 0; i < 4; ++i)
+    trader->tick(world);
+  O2_CHECK(trader->useItem().is(Items::POTION) && !trader->isInvisible());
+  for (int i = 0; i < 36; ++i)
+    trader->tick(world);
+  O2_CHECK(trader->isInvisible() && !trader->isUsingItem());
+  trader->addEffect(MobEffectInstance{MobEffectId::Regeneration, 100, 0});
+  world.setSkyDarken(3);
+  for (int i = 0; i < 4; ++i)
+    trader->tick(world);
+  O2_CHECK(trader->useItem().is(Items::MILK_BUCKET));
+  for (int i = 0; i < 36; ++i)
+    trader->tick(world);
+  O2_CHECK(!trader->isInvisible() && !trader->hasEffect(MobEffectId::Regeneration));
+  O2_CHECK(trader->getItemBySlot(EquipmentSlot::MainHand).empty());
+
+  Strider strider;
+  strider.setPos({0.5, 64.0, 0.5});
+  strider.onGround = true;
+  const Pos lava{3, 64, 0};
+  world.setBlock(lava, Blocks::LAVA.defaultState(), 18);
+  Goal *seekLava = nullptr;
+  for (const auto &goal : strider.goalSelector().availableGoals()) {
+    if (goal->getPriority() == 4)
+      seekLava = goal->getGoal();
+  }
+  O2_CHECK(seekLava && seekLava->canUse(world));
+  seekLava->start(world);
+  O2_CHECK(strider.navigation().getTargetPos() == lava &&
+           seekLava->canContinueToUse(world));
+  world.setBlock(lava.relative(Direction::Up), Blocks::STONE.defaultState(), 18);
+  O2_CHECK(!seekLava->canContinueToUse(world));
+}
+
 void testAuditRegressions() {
   testAgeLockAndAngerDeadline();
   testVillagerSensorMemoriesAndTradeCost();
   testFoodArmorAndAquaticBuckets();
   testEggBreedingAndStatueFailure();
+  testAnimalBreedingPersistenceAndBoatGrowth();
+  testFarmAnimalVariants();
+  testCamelFeedingAndLlamaCapacity();
+  testOcelotTrustAndEvilRabbitGoals();
+  testTraderDrinksAndStriderLavaGoal();
 }
 
 } // namespace

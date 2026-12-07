@@ -279,16 +279,13 @@ public:
     }
 
     if (currentPath_.has_value() && currentPath_->isDone()) {
-      const double xTarget = target->position.x + target->deltaMovement.x * 20.0;
-      const double zTarget = target->position.z + target->deltaMovement.z * 20.0;
-      const double yDiff = target->position.y - dragon_.position.y;
+      const double xTarget = target->position.x;
+      const double zTarget = target->position.z;
       const double horizDist =
           std::hypot(xTarget - dragon_.position.x, zTarget - dragon_.position.z);
-      const double heightOffset = std::min(0.4 + horizDist / 80.0 - 1.0, 10.0);
-      if (std::abs(yDiff) < 3.0 || heightOffset > 0.0) {
-        targetLocation_ =
-            Vec3{xTarget, target->position.y + heightOffset, zTarget};
-      }
+      const double heightOffset = std::min(0.4f + horizDist / 80.0 - 1.0, 10.0);
+      targetLocation_ =
+          Vec3{xTarget, target->position.y + heightOffset, zTarget};
     }
 
     const double distToTarget =
@@ -1129,7 +1126,7 @@ bool EnderDragon::checkWalls(World &world, const Aabb &bb) {
           if (world.rules.mobGriefing &&
               !world.hasBlockTag(state, "minecraft:dragon_immune")
                    .value_or(false)) {
-            if (world.setBlock(pos, Blocks::AIR.defaultState(), 3))
+            if (world.removeBlock(pos, false))
               destroyedBlock = true;
           } else {
             hitWall = true;

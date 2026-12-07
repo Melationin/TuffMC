@@ -115,6 +115,7 @@ public:
   int variantId() const;
   void setVariantId(int variantId);
 
+  bool isFlying() const noexcept { return !onGround; }
   bool isBaby() const noexcept override { return false; }
   bool isFood(const ItemStack &stack) const override {
     (void)stack;

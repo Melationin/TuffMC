@@ -289,7 +289,8 @@ Projectile::calculateHorizontalHurtKnockbackDirection(
 }
 
 bool Projectile::canHitEntity(const Entity &target) const {
-  if (target.isRemoved() || !target.isPickable())
+  if (target.isRemoved() || !target.isPickable() ||
+      dynamic_cast<const InteractionEntity *>(&target) != nullptr)
     return false;
   if (!leftOwner_ &&
       (ownerId_ != 0 || ownerUuid_ != std::array<std::int32_t, 4>{})) {

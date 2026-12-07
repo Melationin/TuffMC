@@ -279,13 +279,6 @@ std::uint32_t rollDyedLeatherColor(Random &random) {
          static_cast<std::uint32_t>(avgB & 0xFF);
 }
 
-bool enchantmentCompatible(const EnchantmentSpec &spec,
-                           const ItemStack &item) noexcept {
-  if (spec.treasure || !enchantmentInTag(spec, "#minecraft:tradeable"))
-    return false;
-  return enchantmentCanApplyToItem(spec, item, false);
-}
-
 std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
                                               Random &random, World *world,
                                               Pos villagerPos) {
@@ -323,25 +316,10 @@ std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
     break;
   }
 
-  case TradeKind::EnchantedEquipment: {
-    // 对齐 EnchantWithLevelsFunction(Uniform(5, 19), includeAdditionalCostComponent=true)
-    const int enchantmentCost = 5 + random.nextInt(15);
-    offer.baseCostA.count =
-        std::clamp(def.countA + enchantmentCost, 1, 64);
-    std::vector<const EnchantmentSpec *> compat;
-    for (const auto &spec : allEnchantments()) {
-      if (enchantmentCompatible(spec, offer.result))
-        compat.push_back(&spec);
-    }
-    if (!compat.empty()) {
-      const auto *picked = compat[static_cast<std::size_t>(
-          random.nextInt(static_cast<int>(compat.size())))];
-      const int level = 1 + random.nextInt(picked->maxLevel);
-      offer.result = withItemEnchantment(std::move(offer.result),
-                                         std::string(picked->id), level);
-    }
+  case TradeKind::EnchantedEquipment:
+    if (!enchantTradeEquipment(offer, random))
+      return std::nullopt;
     break;
-  }
 
   case TradeKind::DyedLeather: {
     ItemComponentData data;
@@ -909,6 +887,19 @@ bool itemMatchesCost(const ItemStack &cost, const ItemStack &input) {
   return itemMatchesCostImpl(cost, input);
 }
 
+bool enchantTradeEquipment(MerchantOffer &offer, Random &random) {
+  const int level = 5 + random.nextInt(15);
+  ItemStack enchanted = EnchantmentHelper::enchantItem(
+      random, offer.result, level, [](const EnchantmentSpec &spec) {
+        return enchantmentInTag(spec, "#minecraft:on_traded_equipment");
+      });
+  if (!enchanted.components || enchanted.components->enchantments.empty())
+    return false;
+  offer.result = std::move(enchanted);
+  offer.baseCostA.count = std::clamp(offer.baseCostA.count + level, 1, 64);
+  return true;
+}
+
 ItemStack MerchantOffer::getCostA() const {
   if (baseCostA.empty())
     return {};
@@ -1013,8 +1004,7 @@ std::optional<MerchantOffer> MerchantOffer::load(const nbt::Tag &compound) {
     offer.specialPriceDiff = static_cast<int>(*v);
   if (const auto v = intField(compound, "demand"))
     offer.demand = static_cast<int>(*v);
-  if (const auto v = floatField(compound, "priceMultiplier"))
-    offer.priceMultiplier = *v;
+  offer.priceMultiplier = floatField(compound, "priceMultiplier").value_or(0.0f);
   offer.xp = static_cast<int>(intField(compound, "xp").value_or(1));
   return offer;
 }

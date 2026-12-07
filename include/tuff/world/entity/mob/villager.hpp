@@ -181,6 +181,8 @@ public:
   void updateSpecialPrices(const ServerPlayer &player);
   void resetSpecialPrices();
   void setTradingPlayer(std::shared_ptr<ServerPlayer> player) override;
+  void notifyTrade(World &world, MerchantOffer &offer,
+                   ServerPlayer *player = nullptr) override;
   void onReputationEventFrom(ReputationEventType type, const Entity &source);
 
   // 食物、繁殖与农夫拾取
@@ -251,12 +253,13 @@ private:
   bool shouldIncreaseLevel() const;
   void increaseMerchantCareer(World &world);
   void maybeDecayGossip(World &world);
+  void applyReputationEvent(ReputationEventType type, const EntityUuid &source);
   void tellWitnessesThatIWasMurdered(World &world, const Entity &murderer);
 
   Brain brain_;
   int updateMerchantTimer_ = 0;
   bool increaseProfessionLevelOnUpdate_ = false;
-  std::weak_ptr<ServerPlayer> lastTradedPlayer_;
+  std::optional<EntityUuid> lastTradedPlayer_;
   int foodLevel_ = 0;
   GossipContainer gossips_;
   std::int64_t lastGossipTime_ = 0;

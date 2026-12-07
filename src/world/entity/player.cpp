@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
@@ -1076,6 +1077,8 @@ bool ServerPlayer::attack(World &world, Entity &target) {
     if (!otherPlayer->canHarmPlayer(world, *this))
       return false;
   }
+  if (auto *interaction = dynamic_cast<InteractionEntity *>(&target))
+    return interaction->attackByPlayer(world, *this);
 
   ItemStack weapon = getItemBySlot(EquipmentSlot::MainHand);
   const ResolvedPiercingWeapon piercing = resolvePiercingWeapon(weapon);

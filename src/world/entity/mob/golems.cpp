@@ -15,6 +15,7 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -188,8 +189,29 @@ bool IronGolem::doHurtTarget(World &world, Entity &target) {
   return hurt;
 }
 
+IronGolem::Crackiness IronGolem::crackiness() const {
+  const float fraction = health() / maxHealth();
+  if (fraction < 0.25f)
+    return Crackiness::High;
+  if (fraction < 0.5f)
+    return Crackiness::Medium;
+  if (fraction < 0.75f)
+    return Crackiness::Low;
+  return Crackiness::None;
+}
+
+bool IronGolem::hurtServer(World &world, const DamageSource &source,
+                          float amount) {
+  const Crackiness previous = crackiness();
+  const bool wasHurt = PathfinderMob::hurtServer(world, source, amount);
+  if (wasHurt && crackiness() > previous && !isSilent()) {
+    world.playSound("minecraft:entity.iron_golem.damage", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+  }
+  return wasHurt;
+}
+
 bool IronGolem::interact(World &world, ServerPlayer &player) {
-  (void)world;
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (held.empty() || !held.is(Items::IRON_INGOT)) {
     return false;
@@ -198,6 +220,12 @@ bool IronGolem::interact(World &world, ServerPlayer &player) {
   heal(kIronIngotHealAmount);
   if (health() == healthBefore) {
     return false;
+  }
+  const float pitch =
+      1.0f + (world.random.nextFloat() - world.random.nextFloat()) * 0.2f;
+  if (!isSilent()) {
+    world.playSound("minecraft:entity.iron_golem.repair", SoundSource::Neutral,
+                    position, 1.0f, pitch);
   }
   if (!player.creative) {
     ItemStack updated = held;
@@ -292,8 +320,9 @@ void SnowGolem::aiStep(World &world) {
         position.z + static_cast<double>((i / 2 % 2 * 2 - 1) * 0.25f)));
     const Pos snowPos{xx, yy, zz};
     if (world.isLoaded(snowPos) && world.getBlock(snowPos).isAir() &&
-        canSnowLayerSurvive(world, snowPos)) {
-      world.setBlock(snowPos, snow, 3);
+        canSnowLayerSurvive(world, snowPos) && world.setBlock(snowPos, snow, 3)) {
+      world.gameEvent(GameEventId::BlockPlace, snowPos,
+                      GameEventContext::of(this, snow));
     }
   }
 }
@@ -321,6 +350,7 @@ bool SnowGolem::interact(World &world, ServerPlayer &player) {
           world.spawnItemAt(position + Vec3{0.0, eyeHeight(), 0.0}, drop);
         });
     setPumpkin(false);
+    world.gameEvent(GameEventId::Shear, position, GameEventContext::of(&player));
     ItemStack updated = held;
     if (updated.hurtAndBreak(1, player.creative, &world.random)) {
       player.broadcastBreakEvent(world, EquipmentSlot::MainHand);

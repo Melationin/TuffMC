@@ -1115,7 +1115,7 @@ void testMerchantOfferNbtCodec() {
   assert(minimalDecoded.value().rewardExp);    // 缺省 rewardExp 为 true
   assert(minimalDecoded.value().specialPriceDiff == 0);
   assert(minimalDecoded.value().demand == 0);
-  assert(minimalDecoded.value().priceMultiplier == 0.05f);
+  assert(minimalDecoded.value().priceMultiplier == 0.0f);
   assert(minimalDecoded.value().xp == 1);
 
   // 没有 costB 时编码不得凭空写出 `buyB`。

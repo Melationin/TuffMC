@@ -95,7 +95,7 @@ struct MerchantOffer {
   bool rewardExp = true;
   int specialPriceDiff = 0;
   int demand = 0;
-  float priceMultiplier = 0.05f;
+  float priceMultiplier = 0.0f;
   int xp = 1;
 
   ItemStack getCostA() const;
@@ -118,6 +118,8 @@ struct MerchantOffer {
   nbt::Tag save() const;
   static std::optional<MerchantOffer> load(const nbt::Tag &compound);
 };
+
+bool enchantTradeEquipment(MerchantOffer &offer, Random &random);
 
 namespace codec {
 

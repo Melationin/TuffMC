@@ -359,6 +359,7 @@ bool AbstractChestedHorse::hasChest() const {
 
 void AbstractChestedHorse::setChest(bool chest) {
   entityData_.set(kDataHasChestId, chest);
+  inventory_.resize(chestInventorySize());
   if (!chest) {
     for (auto &slot : inventory_)
       slot = ItemStack{};
@@ -422,6 +423,7 @@ void AbstractChestedHorse::readAdditionalSaveData(const nbt::Tag &compound) {
       entity_nbt::integerField(compound, "ChestedHorse").value_or(0) != 0;
   setChest(chested);
   if (chested) {
+    std::fill(inventory_.begin(), inventory_.end(), ItemStack{});
     if (const nbt::Tag *list = entity_nbt::field(compound, "Items");
         list && list->isList()) {
       for (const nbt::Tag &entry : list->asList()) {
@@ -910,6 +912,25 @@ std::shared_ptr<AgeableMob> Camel::getBreedOffspring(World &,
   return baby;
 }
 
+bool Camel::handleEating(World &world, ServerPlayer &player) {
+  const bool canHeal = health() < maxHealth();
+  const bool canBreed = isTamed() && getAge() == 0 && canFallInLove();
+  const bool canGrow = canAgeUp();
+  if (canHeal)
+    heal(2.0f);
+  if (canBreed)
+    setInLove(world, &player);
+  if (canGrow)
+    ageUp(10, false);
+  if (!canHeal && !canBreed && !canGrow)
+    return false;
+  if (!isSilent()) {
+    world.playEntitySound("minecraft:entity.camel.eat", SoundSource::Neutral,
+                          *this, 1.0f, 1.0f);
+  }
+  return true;
+}
+
 bool Camel::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (!held.empty() && held.is(Items::SADDLE) && !isSaddled() && !isBaby()) {
@@ -920,18 +941,11 @@ bool Camel::interact(World &world, ServerPlayer &player) {
     return true;
   }
   if (!held.empty() && isFood(held)) {
-    if (health() < maxHealth()) {
+    if (handleEating(world, player)) {
       consumeOne(player, held);
-      heal(2.0f);
-      world.playEntitySound("minecraft:entity.camel.eat", SoundSource::Neutral,
-                            *this, 1.0f, 1.0f);
       return true;
     }
-    if (!isBaby() && canFallInLove()) {
-      consumeOne(player, held);
-      setInLove(world, &player);
-      return true;
-    }
+    return false;
   }
   if (passengers_.size() < 2 && !isBaby() && !player.isShiftKeyDown()) {
     doPlayerRide(player);
@@ -986,12 +1000,18 @@ bool Camel::isAllowedAdditionalSaveField(std::string_view name) const {
 Llama::Llama(std::string_view typeId) : AbstractChestedHorse(typeId) {
   entityData_.define(kDataStrengthId, EntityDataSerializer::Int, 1);
   entityData_.define(kDataVariantId, EntityDataSerializer::Int, 0);
+  inventory_.clear();
 }
 
 int Llama::strength() const { return entityData_.get<int>(kDataStrengthId); }
 
 void Llama::setStrength(int strength) {
   entityData_.set(kDataStrengthId, std::clamp(strength, 1, kMaxStrength));
+  inventory_.resize(chestInventorySize());
+}
+
+int Llama::chestInventorySize() const {
+  return hasChest() ? 3 * strength() : 0;
 }
 
 Llama::Variant Llama::variant() const {

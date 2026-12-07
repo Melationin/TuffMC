@@ -95,6 +95,8 @@ public:
   bool canAttack(World &world, const LivingEntity &target) const override;
   bool canAttack(const LivingEntity &target) const override;
   bool doHurtTarget(World &world, Entity &target) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float amount) override;
   bool interact(World &world, ServerPlayer &player) override;
   void onAddedToWorld(World &world) override;
   void aiStep(World &world) override;
@@ -110,6 +112,10 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  enum class Crackiness { None, Low, Medium, High };
+
+  Crackiness crackiness() const;
+
   NeutralMobState anger_;
   int attackAnimationTick_ = 0;
   int offerFlowerTick_ = 0;

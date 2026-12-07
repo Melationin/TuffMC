@@ -15,7 +15,7 @@ bool isEmptyMemoryCollection(const MemoryValue &value) noexcept {
   }
   if (const auto *visible =
           std::get_if<std::shared_ptr<NearestVisibleLivingEntities>>(&value)) {
-    return !(*visible) || (*visible)->empty();
+    return !*visible;
   }
   return false;
 }
@@ -157,9 +157,9 @@ bool Behavior::tryStart(World &world, LivingEntity &body, Brain &brain,
   brain_ = &brain;
   if (hasRequiredMemories(brain) && checkExtraStartConditions(world, body)) {
     status_ = Status::Running;
-    const int span = maxDuration_ + 1 - minDuration_;
-    const int duration =
-        minDuration_ + (span > 1 ? world.random.nextInt(span) : 0);
+    const int span = static_cast<int>(
+        static_cast<std::int64_t>(maxDuration_) - minDuration_ + 1);
+    const int duration = minDuration_ + world.random.nextInt(span);
     endTimestamp_ = timestamp + duration;
     start(world, body, timestamp);
     return true;
@@ -307,11 +307,19 @@ bool Brain::checkMemory(MemoryModuleType type, MemoryStatus status) const {
   return false;
 }
 
+void Brain::addSensor(std::unique_ptr<Sensor> sensor) {
+  addSensor(std::move(sensor), nullptr);
+}
+
 void Brain::addSensor(std::unique_ptr<Sensor> sensor, Random *random) {
   if (!sensor)
     return;
-  if (random != nullptr)
+  if (random) {
     sensor->randomlyDelayStart(*random);
+  } else {
+    static thread_local Random fallbackRandom;
+    sensor->randomlyDelayStart(fallbackRandom);
+  }
   sensor->attachBrain(this);
   for (MemoryModuleType required : sensor->requiredMemories())
     registerMemory(required);

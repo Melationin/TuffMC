@@ -102,12 +102,11 @@ struct CustomSpawnerStats {
 
 // 对应 26.1 WanderingTraderSpawner：tickDelay 1200 / spawnDelay 24000 /
 // spawnChance 25（上限 75、每次 +25、成功后回落到 25）。
-//
-// 与原版的已知差异：原版持有一个独立的 RandomSource；本实现共用 World::random
-// （随机分布等价、序列不同，测试不锁随机序列）。spawn() 的 1/10 gate 与
-// findSpawnPositionNear 的 10 次尝试逐条照搬。
 class WanderingTraderSpawner {
 public:
+  WanderingTraderSpawner();
+  explicit WanderingTraderSpawner(std::int64_t seed) : random_(seed) {}
+
   void tick(World &world, bool spawnEnemies, CustomSpawnerStats &stats);
 
   int tickDelay() const noexcept { return tickDelay_; }
@@ -144,6 +143,7 @@ public:
 
 private:
   bool spawn(World &world, CustomSpawnerStats &stats);
+  Random random_;
   int tickDelay_ = 1200;
   int spawnDelay_ = 24000;
   int spawnChance_ = 25;

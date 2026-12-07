@@ -1317,7 +1317,7 @@ bool Warden::canTargetEntity(const Entity *entity) const {
   return true;
 }
 
-void Warden::applyDarknessAround(World &world, Vec3 position, Entity *,
+void Warden::applyDarknessAround(World &world, Vec3 position, Entity *source,
                                  int darknessRadius) {
   const double radiusSq = static_cast<double>(darknessRadius) *
                           static_cast<double>(darknessRadius);
@@ -1328,13 +1328,17 @@ void Warden::applyDarknessAround(World &world, Vec3 position, Entity *,
     auto *player = dynamic_cast<ServerPlayer *>(&e);
     if (!player || player->creative || player->spectator || !player->isAlive())
       return true;
+    if (source && (source->isAlliedTo(*player) ||
+                   areOnSameScoreboardTeam(world, *source, *player))) {
+      return true;
+    }
     if ((player->position - position).lengthSqr() >= radiusSq)
       return true;
     const MobEffectInstance *existing =
         player->getEffect(MobEffectId::Darkness);
     if (!existing || existing->amplifier < darkness.amplifier ||
         (!existing->isInfiniteDuration() && existing->duration < 200)) {
-      player->addEffect(darkness);
+      player->addEffect(darkness, source);
     }
     return true;
   });
@@ -1349,13 +1353,14 @@ VibrationUserCallbacks Warden::makeVibrationUser() {
     return self->eyePosition();
   };
   user.listenableTag = GameEventTag::WardenCanListen;
-  user.canReceiveVibration = [](World &, Pos, GameEventId,
+  user.canReceiveVibration = [](World &world, Pos eventPos, GameEventId,
                                 const GameEventContext &ctx,
                                 void *raw) -> bool {
     auto *self = static_cast<const Warden *>(raw);
     if (self->isNoAi() || self->isDeadOrDying() ||
         self->brain_.hasMemoryValue(MemoryModuleType::VibrationCooldown) ||
-        self->isDiggingOrEmerging()) {
+        self->isDiggingOrEmerging() ||
+        !world.worldBorder().isWithinBounds(eventPos)) {
       return false;
     }
     if (ctx.sourceEntity && ctx.sourceEntity->isLiving() &&

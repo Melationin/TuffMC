@@ -23,6 +23,58 @@ namespace {
 constexpr float kRadToDegF = 180.0f / std::numbers::pi_v<float>;
 constexpr double kDegToRad = std::numbers::pi / 180.0;
 
+void throwHoglinTarget(World &world, const LivingEntity &attacker,
+                       LivingEntity &target) {
+  const double knockback =
+      attacker.attributeValue(AttributeId::AttackKnockback) -
+      target.attributeValue(AttributeId::KnockbackResistance);
+  if (knockback <= 0.0)
+    return;
+
+  // HoglinBase passes the integer angle directly to Vec3.yRot (radians).
+  const int angle = world.random.nextInt(21) - 10;
+  const double horizontalScale =
+      knockback * (world.random.nextFloat() * 0.5f + 0.2f);
+  const Vec3 direction{target.position.x - attacker.position.x, 0.0,
+                       target.position.z - attacker.position.z};
+  const double distance = direction.length();
+  const Vec3 horizontal =
+      distance < 1.0e-5f
+          ? Vec3{}
+          : Vec3{direction.x / distance, 0.0, direction.z / distance} *
+                horizontalScale;
+  // Sample the same angles as Mth's 65,536-entry sine table.
+  constexpr int kSamples = 65536;
+  constexpr double kSampleAngle = 2.0 * std::numbers::pi / kSamples;
+  const auto sample = [angle](int phase) {
+    const int index =
+        static_cast<int>(angle / kSampleAngle + phase) & (kSamples - 1);
+    return static_cast<float>(std::sin(index * kSampleAngle));
+  };
+  const float cos = sample(kSamples / 4);
+  const float sin = sample(0);
+  const double vertical = knockback * world.random.nextFloat() * 0.5;
+  target.push(horizontal.x * cos + horizontal.z * sin, vertical,
+              horizontal.z * cos - horizontal.x * sin);
+  target.hurtMarked = true;
+}
+
+bool hurtAndThrowHoglinTarget(World &world, LivingEntity &attacker,
+                             LivingEntity &target) {
+  float damage =
+      static_cast<float>(attacker.attributeValue(AttributeId::AttackDamage));
+  if (!attacker.isBaby() && static_cast<int>(damage) > 0) {
+    damage = damage * 0.5f +
+             static_cast<float>(world.random.nextInt(static_cast<int>(damage)));
+  }
+  const auto source =
+      DamageSource::fromKind(DamageKind::MobAttack, &attacker, &attacker);
+  const bool hurt = target.hurtServer(world, source, damage);
+  if (hurt && !attacker.isBaby())
+    throwHoglinTarget(world, attacker, target);
+  return hurt;
+}
+
 // ===========================================================================
 // Blaze Goals & MoveTowardsRestrictionGoal
 // ===========================================================================
@@ -389,7 +441,7 @@ public:
       --chargeTime_;
     }
 
-    ghast_.setCharging(chargeTime_ >= 10);
+    ghast_.setCharging(chargeTime_ > 10);
   }
 
 private:
@@ -897,7 +949,7 @@ void Hoglin::setImmuneToZombification(bool immune) {
 
 bool Hoglin::isConverting(World &world) const {
   return !isImmuneToZombification() && !isNoAi() &&
-         EnvironmentAttributes::piglinsZombify(world.dimension());
+         mob_conversion::piglinsZombifyAt(world, blockPosition());
 }
 
 bool Hoglin::canAttack(World &world, const LivingEntity &target) const {
@@ -1021,39 +1073,12 @@ bool Hoglin::doHurtTarget(World &world, Entity &target) {
   }
   attackAnimationRemainingTicks_ = 10;
   world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
+  return hurtAndThrowHoglinTarget(world, *this, *living);
+}
 
-  const float attackDamage =
-      static_cast<float>(attributeValue(AttributeId::AttackDamage));
-  const float actualDamage =
-      (!isBaby() && static_cast<int>(attackDamage) > 0)
-          ? (attackDamage / 2.0f +
-             static_cast<float>(
-                 world.random.nextInt(static_cast<int>(attackDamage))))
-          : attackDamage;
-  const DamageSource src =
-      DamageSource::fromKind(DamageKind::MobAttack, this, this);
-  const bool wasHurt = living->hurtServer(world, src, actualDamage);
-  if (wasHurt && !isBaby()) {
-    const double kbPower = attributeValue(AttributeId::AttackKnockback);
-    const double kbResist =
-        living->attributeValue(AttributeId::KnockbackResistance);
-    const double effectiveKb = kbPower - kbResist;
-    if (effectiveKb > 0.0) {
-      Vec3 horiz{living->position.x - position.x, 0.0,
-                 living->position.z - position.z};
-      if (horiz.lengthSqr() < 1.0e-7) {
-        horiz = Vec3{1.0, 0.0, 0.0};
-      }
-      const double horizScale =
-          effectiveKb * (world.random.nextFloat() * 0.5 + 0.2);
-      const Vec3 pushVec = horiz.normalize() * horizScale;
-      const double vert =
-          effectiveKb * (0.2 + world.random.nextFloat() * 0.3);
-      living->push(pushVec.x, vert, pushVec.z);
-      living->hurtMarked = true;
-    }
-  }
-  return wasHurt;
+void Hoglin::blockedByItem(World &world, LivingEntity &defender) {
+  if (!isBaby())
+    throwHoglinTarget(world, *this, defender);
 }
 
 SpawnGroupData Hoglin::finalizeSpawn(Random &random, float specialMultiplier,
@@ -1483,37 +1508,12 @@ bool Zoglin::doHurtTarget(World &world, Entity &target) {
   world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
   world.playEntitySound("minecraft:entity.zoglin.attack", SoundSource::Hostile,
                         *this, 1.0f, 1.0f);
+  return hurtAndThrowHoglinTarget(world, *this, *living);
+}
 
-  const float attackDamage =
-      static_cast<float>(attributeValue(AttributeId::AttackDamage));
-  const float actualDamage =
-      (!isBaby() && static_cast<int>(attackDamage) > 0)
-          ? (attackDamage / 2.0f +
-             static_cast<float>(
-                 world.random.nextInt(static_cast<int>(attackDamage))))
-          : attackDamage;
-  const DamageSource src =
-      DamageSource::fromKind(DamageKind::MobAttack, this, this);
-  const bool wasHurt = living->hurtServer(world, src, actualDamage);
-  if (wasHurt && !isBaby()) {
-    const double kbPower = attributeValue(AttributeId::AttackKnockback);
-    const double kbResist =
-        living->attributeValue(AttributeId::KnockbackResistance);
-    const double effectiveKb = kbPower - kbResist;
-    if (effectiveKb > 0.0) {
-      Vec3 horiz{living->position.x - position.x, 0.0,
-                 living->position.z - position.z};
-      if (horiz.lengthSqr() < 1.0e-7)
-        horiz = Vec3{1.0, 0.0, 0.0};
-      const double horizScale =
-          effectiveKb * (world.random.nextFloat() * 0.5 + 0.2);
-      const Vec3 pushVec = horiz.normalize() * horizScale;
-      const double vert = effectiveKb * world.random.nextFloat() * 0.5;
-      living->push(pushVec.x, vert, pushVec.z);
-      living->hurtMarked = true;
-    }
-  }
-  return wasHurt;
+void Zoglin::blockedByItem(World &world, LivingEntity &defender) {
+  if (!isBaby())
+    throwHoglinTarget(world, *this, defender);
 }
 
 bool Zoglin::hurtServer(World &world, const DamageSource &source,
@@ -1521,7 +1521,10 @@ bool Zoglin::hurtServer(World &world, const DamageSource &source,
   const bool wasHurt = Monster::hurtServer(world, source, damage);
   if (wasHurt && source.causingEntity && source.causingEntity->isLiving()) {
     auto *attacker = static_cast<LivingEntity *>(source.causingEntity);
-    if (isZoglinAttackable(*this, *attacker)) {
+    const auto current =
+        getZoglinMemoryLiving(brain_, MemoryModuleType::AttackTarget);
+    if (isZoglinAttackable(*this, *attacker) &&
+        (!current || distanceToSqr(*attacker) <= distanceToSqr(*current) + 16.0)) {
       if (auto sp = std::dynamic_pointer_cast<LivingEntity>(
               attacker->weak_from_this().lock())) {
         brain_.setMemoryWithExpiry(MemoryModuleType::AttackTarget,

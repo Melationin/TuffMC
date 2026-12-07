@@ -87,9 +87,8 @@ void AbstractPiglin::setImmuneToZombification(bool immune) {
 }
 
 bool AbstractPiglin::isConverting(World &world) const {
-  const bool piglinSafe =
-      world.dimension().waterEvaporates || world.dimension().hasCeiling;
-  return !isImmuneToZombification() && !isNoAi() && !piglinSafe;
+  return !isImmuneToZombification() && !isNoAi() &&
+         mob_conversion::piglinsZombifyAt(world, blockPosition());
 }
 
 bool AbstractPiglin::isHoldingMeleeWeapon() const {
@@ -430,8 +429,13 @@ void Piglin::die(World &world, const DamageSource &source) {
     dropItemWithComponents(world, position, offHand);
     setItemSlot(EquipmentSlot::OffHand, ItemStack{});
   }
-  dropInventory(world);
   AbstractPiglin::die(world, source);
+}
+
+void Piglin::dropCustomDeathLoot(World &world, const DamageSource &source,
+                                bool killedByPlayer) {
+  AbstractPiglin::dropCustomDeathLoot(world, source, killedByPlayer);
+  dropInventory(world);
 }
 
 void Piglin::dropInventory(World &world) {

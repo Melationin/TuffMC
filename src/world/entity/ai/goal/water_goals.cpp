@@ -7,7 +7,6 @@
 #include "tuff/world/level/world.hpp"
 
 #include <cmath>
-#include <limits>
 #include <numbers>
 
 namespace tuff {
@@ -64,26 +63,7 @@ std::optional<Vec3> RandomSwimmingGoal::getPosition(World &world) {
          count++ < 10) {
     targetPos = DefaultRandomPos::getPos(world, mob_, 10, 7);
   }
-  if (targetPos.has_value() && isSwimmableWaterVec(world, *targetPos)) {
-    return targetPos;
-  }
-
-  // 若 `DefaultRandomPos` 因水体惩罚或局部地形未命中，回退到随机水下偏移采样。
-  const bool restrict = GoalUtils::mobRestricted(mob_, 10);
-  const std::optional<Vec3> fallback = RandomPos::generateRandomPos(
-      world, mob_, [&]() -> std::optional<Pos> {
-        const Pos dir = RandomPos::generateRandomDirection(world.random, 10, 7);
-        const Pos candidate = RandomPos::generateRandomPosTowardDirection(
-            mob_, 10.0, world.random, dir);
-        if (GoalUtils::isOutsideLimits(world, candidate) ||
-            GoalUtils::isRestricted(restrict, mob_, candidate) ||
-            GoalUtils::isNotStable(world, mob_.navigation(), candidate) ||
-            !isSwimmableWaterPos(world, candidate)) {
-          return std::nullopt;
-        }
-        return candidate;
-      });
-  return fallback.has_value() ? fallback : targetPos;
+  return targetPos;
 }
 
 // ===========================================================================
@@ -157,35 +137,20 @@ void BreathAirGoal::findAirPosition(World &world) {
   const int minZ = static_cast<int>(std::floor(mob_.position.z - 1.0));
   const int maxZ = static_cast<int>(std::floor(mob_.position.z + 1.0));
 
-  std::optional<Pos> destinationPos;
-  double bestDistSqr = std::numeric_limits<double>::max();
-  for (int y = minY; y <= maxY; ++y) {
-    for (int x = minX; x <= maxX; ++x) {
-      for (int z = minZ; z <= maxZ; ++z) {
-        const Pos probe{x, y, z};
-        if (givesAir(world, probe)) {
-          const double dx = static_cast<double>(x) + 0.5 - mob_.position.x;
-          const double dy = static_cast<double>(y) - mob_.position.y;
-          const double dz = static_cast<double>(z) + 0.5 - mob_.position.z;
-          const double dSqr = dx * dx + dy * dy + dz * dz;
-          if (dSqr < bestDistSqr) {
-            bestDistSqr = dSqr;
-            destinationPos = probe;
-          }
+  // BlockPos.betweenClosed advances X first, then Y, then Z.
+  for (int z = minZ; z <= maxZ; ++z) {
+    for (int y = minY; y <= maxY; ++y) {
+      for (int x = minX; x <= maxX; ++x) {
+        if (givesAir(world, Pos{x, y, z})) {
+          mob_.navigation().moveTo(world, x, y + 1, z, 1.0);
+          return;
         }
       }
     }
   }
 
-  if (!destinationPos.has_value()) {
-    destinationPos = Pos{static_cast<int>(std::floor(mob_.position.x)),
-                         static_cast<int>(std::floor(mob_.position.y + 8.0)),
-                         static_cast<int>(std::floor(mob_.position.z))};
-  }
-
-  mob_.navigation().moveTo(world, static_cast<double>(destinationPos->x),
-                           static_cast<double>(destinationPos->y + 1),
-                           static_cast<double>(destinationPos->z), 1.0);
+  const Pos mobPos = mob_.blockPosition();
+  mob_.navigation().moveTo(world, mobPos.x, maxY + 1, mobPos.z, 1.0);
 }
 
 bool BreathAirGoal::givesAir(const World &world, Pos pos) {

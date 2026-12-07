@@ -7,8 +7,10 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/sniffer.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
@@ -17,7 +19,10 @@
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -625,11 +630,33 @@ void testUpgraded6MobAis() {
     sp->setSwimming(true);
     sp->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::COD, 2));
     world.addEntity(sp);
+    auto otherSwimmer = std::make_shared<ServerPlayer>(world);
+    otherSwimmer->creative = false;
+    otherSwimmer->setPos(Vec3{10, 64, 14});
+    otherSwimmer->setSwimming(true);
+    world.addEntity(otherSwimmer);
+
+    dolphin->aiStep(world);
+    const auto *grace = sp->getEffect(MobEffectId::DolphinsGrace);
+    B5_CHECK(grace && grace->duration == 100);
+    B5_CHECK(!otherSwimmer->hasEffect(MobEffectId::DolphinsGrace));
+
+    sp->setPos(Vec3{10, 64, 22});
+    sp->removeEffect(MobEffectId::DolphinsGrace);
+    world.random.setSeed(1); // First nextInt(6) is nonzero.
+    dolphin->aiStep(world);
+    B5_CHECK(!sp->hasEffect(MobEffectId::DolphinsGrace));
+    world.random.setSeed(0); // First nextInt(6) is zero.
+    dolphin->aiStep(world);
+    B5_CHECK(sp->hasEffect(MobEffectId::DolphinsGrace));
+    B5_CHECK(!otherSwimmer->hasEffect(MobEffectId::DolphinsGrace));
+    sp->setSwimming(false);
+    dolphin->aiStep(world);
+    B5_CHECK(otherSwimmer->hasEffect(MobEffectId::DolphinsGrace));
+
     B5_CHECK(dolphin->interact(world, *sp));
     B5_CHECK(dolphin->gotFish());
     B5_CHECK(sp->getItemBySlot(EquipmentSlot::MainHand).count == 1);
-    dolphin->aiStep(world);
-    B5_CHECK(sp->hasEffect(MobEffectId::DolphinsGrace));
     dolphin->setMoistnessLevel(1);
     const float hpBefore = dolphin->health();
     dolphin->aiStep(world);
@@ -664,6 +691,7 @@ void testUpgraded6MobAis() {
     auto goat = std::dynamic_pointer_cast<Goat>(createMob(world, "minecraft:goat"));
     B5_CHECK(goat != nullptr);
     goat->setPos(Vec3{30, 64, 30});
+    goat->uuid = {1, 2, 3, 4};
     world.addEntity(goat);
     auto sp = std::make_shared<ServerPlayer>(world);
     sp->creative = false;
@@ -678,13 +706,36 @@ void testUpgraded6MobAis() {
     world.setBlock(Pos{31, 64, 30}, Blocks::STONE.defaultState());
     B5_CHECK(goat->ramBlock(world, Pos{31, 64, 30}));
     B5_CHECK(!goat->hasLeftHorn() || !goat->hasRightHorn());
-    bool foundHorn = false;
+    B5_CHECK(goat->dropHorn(world));
+    B5_CHECK(!goat->dropHorn(world));
+    int regularHorns = 0;
     for (Entity *e : world.entitiesIn(Aabb{28, 62, 28, 33, 67, 33})) {
       if (auto *ie = dynamic_cast<ItemEntity *>(e);
-          ie && ie->item.is(Items::GOAT_HORN))
-        foundHorn = true;
+          ie && ie->item.is(Items::GOAT_HORN)) {
+        ++regularHorns;
+        B5_CHECK(ie->item.components &&
+                 ie->item.components->instrumentId ==
+                     "minecraft:seek_goat_horn");
+      }
     }
-    B5_CHECK(foundHorn);
+    B5_CHECK(regularHorns == 2);
+
+    Goat screamingGoat;
+    screamingGoat.uuid = goat->uuid;
+    screamingGoat.setScreamingGoat(true);
+    screamingGoat.setPos(Vec3{36, 64, 30});
+    B5_CHECK(screamingGoat.dropHorn(world));
+    int screamingHorns = 0;
+    for (Entity *e : world.entitiesIn(Aabb{35, 63, 29, 37, 66, 31})) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e);
+          ie && ie->item.is(Items::GOAT_HORN)) {
+        ++screamingHorns;
+        B5_CHECK(ie->item.components &&
+                 ie->item.components->instrumentId ==
+                     "minecraft:yearn_goat_horn");
+      }
+    }
+    B5_CHECK(screamingHorns == 1);
   }
 
   // 5. Armadillo scared/rolled-up, damage reduction, scute_time shed, brush
@@ -717,6 +768,12 @@ void testUpgraded6MobAis() {
         ++scuteCount;
     }
     B5_CHECK(scuteCount >= 2);
+
+    const auto cactus = DamageSource::fromKind(DamageKind::Cactus);
+    B5_CHECK(!arm->hurtServer(world, cactus, 3.0f));
+    B5_CHECK(arm->isScared());
+    B5_CHECK(arm->hurtServer(world, cactus, 7.0f));
+    B5_CHECK(arm->state() == Armadillo::ArmadilloState::Idle);
   }
 
   // 6. Frog eating tiny Slime & tiny MagmaCube (variant froglights)
@@ -734,6 +791,14 @@ void testUpgraded6MobAis() {
     slime->setPos(Vec3{0.5, 64, -10});
     world.addEntity(slime);
     B5_CHECK(Frog::canEat(*slime));
+    // An edible custom slime with enough health survives one tongue attack.
+    slime->attributes().setBaseValue(AttributeId::MaxHealth, 30.0);
+    slime->setHealth(30.0f);
+    B5_CHECK(frog->eatEntity(world, *slime));
+    B5_CHECK(slime->isAlive() && slime->health() == 20.0f);
+
+    slime->invulnerableTime = 0;
+    slime->setSize(1, true);
     B5_CHECK(frog->eatEntity(world, *slime));
     B5_CHECK(slime->isRemoved());
 
@@ -762,12 +827,153 @@ void testUpgraded6MobAis() {
   }
 }
 
+void testParrotAndSniffer() {
+  World world;
+  buildFlatFloor(world, 63, -4, 4, -4, 4, Blocks::GRASS_BLOCK.defaultState());
+
+  ServerPlayer owner(world);
+  Parrot parrot;
+  parrot.tame(owner);
+  parrot.onGround = false;
+  B5_CHECK(!parrot.interact(world, owner));
+  B5_CHECK(!parrot.isOrderedToSit());
+  parrot.onGround = true;
+  B5_CHECK(parrot.interact(world, owner));
+  B5_CHECK(parrot.isOrderedToSit());
+
+  Sniffer sniffer;
+  sniffer.setPos(Vec3{0.5, 64.0, 0.5});
+  sniffer.onGround = true;
+  B5_CHECK(sniffer.canDig(world));
+  const Pos raisedDigSite{0, 70, 2};
+  B5_CHECK(world.setBlock(raisedDigSite, Blocks::GRASS_BLOCK.defaultState()));
+  B5_CHECK(!sniffer.canDigAt(world, raisedDigSite));
+
+  world.worldBorder().setSize(2.0);
+  B5_CHECK(!sniffer.canDig(world));
+  world.worldBorder().setCenter(50.0, 50.0);
+  B5_CHECK(!sniffer.calculateDigPosition(world));
+}
+
+void testAquaticInteractions() {
+  World world;
+  world.difficulty = Difficulty::Normal;
+  buildFlatFloor(world, 63, 0, 4, 0, 4, Blocks::STONE.defaultState());
+
+  ServerPlayer feeder(world);
+  feeder.creative = false;
+  feeder.setItemSlot(EquipmentSlot::MainHand,
+                     ItemStack(Items::GOLDEN_DANDELION, 2));
+  Tadpole tadpole;
+  tadpole.setNoAi(true);
+  tadpole.setTadpoleAge(&world, 100);
+  B5_CHECK(tadpole.interact(world, feeder));
+  B5_CHECK(tadpole.isAgeLocked() && tadpole.isPersistenceRequired());
+  B5_CHECK(tadpole.tadpoleAge() == 0);
+  B5_CHECK(!tadpole.interact(world, feeder));
+  for (int i = 0; i < 39; ++i)
+    tadpole.aiStep(world);
+  B5_CHECK(!tadpole.interact(world, feeder));
+  B5_CHECK(tadpole.isAgeLocked() && tadpole.tadpoleAge() == 0);
+  B5_CHECK(feeder.getItemBySlot(EquipmentSlot::MainHand).count == 1);
+  tadpole.aiStep(world);
+  B5_CHECK(tadpole.interact(world, feeder));
+  B5_CHECK(!tadpole.isAgeLocked());
+  B5_CHECK(feeder.getItemBySlot(EquipmentSlot::MainHand).empty());
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64, 2.5});
+  player->creative = false;
+  world.addEntity(player);
+  auto cod = createMob(world, "minecraft:cod");
+  cod->setPos(player->position);
+  world.addEntity(cod);
+  auto pig = createMob(world, "minecraft:pig");
+  pig->setPos(player->position);
+  world.addEntity(pig);
+  Pufferfish pufferfish;
+  pufferfish.setPos(player->position);
+  pufferfish.setNoAi(true);
+  pufferfish.setPuffState(Pufferfish::kStateFull);
+  pufferfish.aiStep(world);
+  B5_CHECK(pig->health() < pig->maxHealth() &&
+           pig->hasEffect(MobEffectId::Poison));
+  B5_CHECK(cod->health() == cod->maxHealth());
+  B5_CHECK(player->health() == player->maxHealth());
+  pufferfish.playerTouch(world, *player);
+  const auto *poison = player->getEffect(MobEffectId::Poison);
+  B5_CHECK(player->health() < player->maxHealth());
+  B5_CHECK(poison && poison->duration == 120);
+}
+
+void testGolemEventsAndSounds() {
+  World world;
+  buildFlatFloor(world, 63, 0, 4, 0, 4, Blocks::STONE.defaultState());
+  ServerPlayer player(world);
+  player.creative = false;
+  SnowGolem snowGolem;
+  snowGolem.setPos(Vec3{1.5, 64.0, 1.5});
+  snowGolem.setNoAi(true);
+  int snowPlacements = 0;
+  int shearEvents = 0;
+  world.observers().gameEventObserver =
+      [&](GameEventId event, Vec3 pos, const GameEventContext &context) {
+        if (event == GameEventId::BlockPlace) {
+          ++snowPlacements;
+          B5_CHECK(context.sourceEntity == &snowGolem);
+          B5_CHECK(context.affectedState &&
+                   context.affectedState->is(Blocks::SNOW));
+          B5_CHECK(pos.x == 1.5 && pos.y == 64.5 && pos.z == 1.5);
+          B5_CHECK(world.getBlock(Pos{1, 64, 1}).is(Blocks::SNOW));
+        } else if (event == GameEventId::Shear) {
+          ++shearEvents;
+          B5_CHECK(context.sourceEntity == &player);
+          B5_CHECK(!snowGolem.hasPumpkin());
+        }
+      };
+  snowGolem.aiStep(world);
+  snowGolem.aiStep(world);
+  B5_CHECK(snowPlacements == 1);
+  player.setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::SHEARS, 1));
+  B5_CHECK(snowGolem.interact(world, player));
+  B5_CHECK(!snowGolem.interact(world, player));
+  B5_CHECK(shearEvents == 1);
+
+  IronGolem ironGolem;
+  int damageSounds = 0;
+  int repairSounds = 0;
+  world.observers().soundObserver = [&](const SoundBroadcast &sound) {
+    if (sound.soundId == "minecraft:entity.iron_golem.damage")
+      ++damageSounds;
+    if (sound.soundId == "minecraft:entity.iron_golem.repair")
+      ++repairSounds;
+  };
+  player.setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::IRON_INGOT, 2));
+  B5_CHECK(!ironGolem.interact(world, player));
+  B5_CHECK(player.getItemBySlot(EquipmentSlot::MainHand).count == 2);
+  B5_CHECK(repairSounds == 0);
+
+  ironGolem.setHealth(80.0f);
+  const auto damage = DamageSource::fromKind(DamageKind::Generic);
+  B5_CHECK(ironGolem.hurtServer(world, damage, 5.0f));
+  B5_CHECK(damageSounds == 0);
+  B5_CHECK(ironGolem.hurtServer(world, damage, 6.0f));
+  B5_CHECK(!ironGolem.hurtServer(world, damage, 6.0f));
+  B5_CHECK(damageSounds == 1);
+  B5_CHECK(ironGolem.interact(world, player));
+  B5_CHECK(ironGolem.health() == 99.0f);
+  B5_CHECK(player.getItemBySlot(EquipmentSlot::MainHand).count == 1);
+  B5_CHECK(repairSounds == 1);
+}
+
 } // namespace
 
 int main() {
   testMissing12EntityTypes();
   testWired11Mobs();
   testUpgraded6MobAis();
+  testParrotAndSniffer();
+  testAquaticInteractions();
+  testGolemEventsAndSounds();
   if (gFailures != 0) {
     std::fprintf(stderr, "batch5_entities_mobs_test: %d failure(s)\n",
                  gFailures);

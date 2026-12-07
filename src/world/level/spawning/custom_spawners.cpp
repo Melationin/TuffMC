@@ -30,6 +30,7 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -130,12 +131,12 @@ bool hasEnoughSpace(World &world, Pos spawnPos) {
   return true;
 }
 
-bool findSpawnPositionNear(World &world, const EntityType &type, Pos reference,
-                           int radius, Pos &out) {
+bool findSpawnPositionNear(World &world, Random &random, const EntityType &type,
+                           Pos reference, int radius, Pos &out) {
   const HeightmapType heightmap = spawnHeightmapType(type);
   for (int attempt = 0; attempt < 10; ++attempt) {
-    const int x = reference.x + world.random.nextInt(radius * 2) - radius;
-    const int z = reference.z + world.random.nextInt(radius * 2) - radius;
+    const int x = reference.x + random.nextInt(radius * 2) - radius;
+    const int z = reference.z + random.nextInt(radius * 2) - radius;
     const Pos candidate{x, world.height(heightmap, x, z) + 1, z};
     if (isSpawnPositionOk(world, candidate, type)) {
       out = candidate;
@@ -146,12 +147,11 @@ bool findSpawnPositionNear(World &world, const EntityType &type, Pos reference,
 }
 
 int countCatsNear(World &world, Pos center, double horizontal, double vertical) {
-  const Aabb box{static_cast<double>(center.x) - horizontal - 0.5,
-                 static_cast<double>(center.y) - vertical,
-                 static_cast<double>(center.z) - horizontal - 0.5,
-                 static_cast<double>(center.x) + horizontal + 0.5,
-                 static_cast<double>(center.y) + vertical,
-                 static_cast<double>(center.z) + horizontal + 0.5};
+  const double x = center.x;
+  const double y = center.y;
+  const double z = center.z;
+  const Aabb blockBox{x, y, z, x + 1, y + 1, z + 1};
+  const Aabb box = blockBox.inflate(horizontal, vertical, horizontal);
   int count = 0;
   for (Entity *entity : world.entitiesIn(box)) {
     if (!entity || entity->isRemoved())
@@ -167,6 +167,9 @@ int countCatsNear(World &world, Pos center, double horizontal, double vertical) 
 // ===========================================================================
 // WanderingTraderSpawner
 // ===========================================================================
+WanderingTraderSpawner::WanderingTraderSpawner()
+    : WanderingTraderSpawner(std::random_device{}()) {}
+
 void WanderingTraderSpawner::tick(World &world, bool spawnEnemies,
                                   CustomSpawnerStats &stats) {
   (void)spawnEnemies; // 原版该 spawner 不读取 spawnEnemies
@@ -189,7 +192,7 @@ void WanderingTraderSpawner::tick(World &world, bool spawnEnemies,
   spawnChance_ = std::clamp(nextChance, 25, 75);
   dirty_ = true;
   ++stats.traderDelayAttempts;
-  if (world.random.nextInt(100) <= chanceToSpawn) {
+  if (random_.nextInt(100) <= chanceToSpawn) {
     if (spawn(world, stats)) {
       spawnChance_ = 25;
       dirty_ = true;
@@ -265,19 +268,14 @@ bool WanderingTraderSpawner::saveIfDirty(const std::filesystem::path &path) {
 }
 
 bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
-  const std::vector<Entity *> players = alivePlayers(world);
-  if (players.empty()) {
+  Entity *player = randomAlivePlayer(world);
+  if (player == nullptr) {
     // 原版 getRandomPlayer() == null 时 spawn() 返回 true（视为成功），
     // 因此 spawnDelay 仍会回落、chance 会被重置；这里如实计数但不生成实体。
     ++stats.traderSkippedNoPlayer;
     return true;
   }
-  Entity *player = randomAlivePlayer(world);
-  if (player == nullptr) {
-    ++stats.traderSkippedNoPlayer;
-    return true;
-  }
-  if (world.random.nextInt(10) != 0)
+  if (random_.nextInt(10) != 0)
     return false;
   ++stats.traderSpawnAttempts;
 
@@ -298,7 +296,8 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
   }
 
   Pos spawnPos{};
-  if (!findSpawnPositionNear(world, *traderType, reference, 48, spawnPos)) {
+  if (!findSpawnPositionNear(world, random_, *traderType, reference, 48,
+                             spawnPos)) {
     ++stats.traderSkippedNoPosition;
     return false;
   }
@@ -329,8 +328,8 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
 
   for (int i = 0; i < 2; ++i) {
     Pos llamaPos{};
-    if (!findSpawnPositionNear(world, *traderType, blockPositionOf(*trader), 4,
-                               llamaPos)) {
+    if (!findSpawnPositionNear(world, random_, *traderType,
+                               blockPositionOf(*trader), 4, llamaPos)) {
       continue;
     }
     std::shared_ptr<Mob> llama = createMob(world, "minecraft:trader_llama");
@@ -511,10 +510,10 @@ void PhantomSpawner::tick(World &world, bool spawnEnemies,
       ++stats.phantomTimeSinceRestRejected;
       continue;
     }
-    const Pos spawnPos{
-        playerPos.x - 10 + world.random.nextInt(21),
-        playerPos.y + 20 + world.random.nextInt(15),
-        playerPos.z - 10 + world.random.nextInt(21)};
+    const int y = playerPos.y + 20 + world.random.nextInt(15);
+    const int x = playerPos.x - 10 + world.random.nextInt(21);
+    const int z = playerPos.z - 10 + world.random.nextInt(21);
+    const Pos spawnPos{x, y, z};
     const BlockState state = world.getBlock(spawnPos);
     const FluidState fluid = spawnFluidStateAt(world, spawnPos);
     if (!isValidEmptySpawnBlock(world, spawnPos, state, fluid, *phantomType)) {

@@ -1829,12 +1829,19 @@ void Session::playerInteract(Reader &in) {
           return false;
         }
       };
+      auto interactWithHand = [&](Entity &targetRef, bool offhand) -> bool {
+        if (auto *frame = dynamic_cast<ItemFrame *>(&targetRef))
+          return frame->interact(*world_, *playerEntity_, offhand);
+        if (auto *knot = dynamic_cast<LeashFenceKnotEntity *>(&targetRef))
+          return knot->interact(*world_, *playerEntity_, offhand);
+        return offhand ? false : targetRef.interact(*world_, *playerEntity_);
+      };
       if (hand == 0) {
         const ItemStack beforeMainHand =
             playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
         entityHandled = tryInteractAt(*ptr);
         if (!entityHandled)
-          entityHandled = ptr->interact(*world_, *playerEntity_);
+          entityHandled = interactWithHand(*ptr, false);
         const ItemStack &afterMainHand =
             playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
         if (afterMainHand != beforeMainHand)
@@ -1843,6 +1850,8 @@ void Session::playerInteract(Reader &in) {
         const ItemStack beforeOffHand =
             playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
         entityHandled = tryInteractAt(*ptr);
+        if (!entityHandled)
+          entityHandled = interactWithHand(*ptr, true);
         const ItemStack &afterOffHand =
             playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
         if (afterOffHand != beforeOffHand)

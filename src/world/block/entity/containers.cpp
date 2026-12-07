@@ -39,6 +39,8 @@
 
 namespace tuff {
 
+void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack);
+
 void recordHopperContainerWatcher(
     const HopperBlockEntity *hopper,
     const std::shared_ptr<ContainerBlockEntity> &container);
@@ -2645,8 +2647,6 @@ ItemStack dispenseMobBucket(const DispenseSource &source, const Item &item,
       const float yaw = directionToYaw(source.facing);
       entity->yaw = yaw;
       entity->oldYaw = yaw;
-      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get()))
-        fish->setFromBucket(true);
       if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
         mob->yBodyRot = yaw;
         mob->yBodyRotO = yaw;
@@ -2656,8 +2656,7 @@ ItemStack dispenseMobBucket(const DispenseSource &source, const Item &item,
         mob->finalizeSpawn(source.world, SpawnGroupData{},
                            EntitySpawnReason::Bucket);
       }
-      if (stack.components && stack.components->customName)
-        entity->setCustomName(stack.components->customName);
+      restoreMobBucketData(source.world, *entity, stack);
       source.world.addEntity(std::move(entity));
     }
   }

@@ -368,15 +368,10 @@ public:
     for (const auto &sp : living) {
       allWeak.emplace_back(sp);
     }
-    if (allWeak.empty()) {
-      b->eraseMemory(MemoryModuleType::NearestLivingEntities);
-      b->eraseMemory(MemoryModuleType::NearestVisibleLivingEntities);
-    } else {
-      auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
-      b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
-      b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
-                   std::move(visible));
-    }
+    auto visible = std::make_shared<NearestVisibleLivingEntities>(allWeak);
+    b->setMemory(MemoryModuleType::NearestLivingEntities, std::move(allWeak));
+    b->setMemory(MemoryModuleType::NearestVisibleLivingEntities,
+                 std::move(visible));
   }
 };
 
@@ -2082,6 +2077,10 @@ void PiglinAi::setAngerTarget(World &world, AbstractPiglin &body,
   Brain &b = body.brain();
   b.eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
   b.setMemoryWithExpiry(MemoryModuleType::AngryAt, target.uuid, kAngerDuration);
+  if (target.isPlayer() && world.rules.universalAnger) {
+    b.setMemoryWithExpiry(MemoryModuleType::UniversalAnger, true,
+                          kAngerDuration);
+  }
   if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
           target.weak_from_this().lock())) {
     b.setMemory(MemoryModuleType::AttackTarget, std::weak_ptr<Entity>(shared));
@@ -2131,7 +2130,16 @@ void PiglinAi::angerNearbyPiglins(World &world, ServerPlayer &player,
     if (onlyIfCanSee && !piglin->hasLineOfSight(world, player))
       continue;
     piglin->ensureAiInitialized();
-    setAngerTarget(world, *piglin, player);
+    auto nearest = world.rules.universalAnger
+                       ? getPlayerFromMemory(
+                             piglin->brain(),
+                             MemoryModuleType::NearestVisibleAttackablePlayer)
+                       : nullptr;
+    if (nearest && isValidAttackableEntity(world, *piglin, *nearest)) {
+      setAngerTarget(world, *piglin, *nearest);
+    } else {
+      setAngerTarget(world, *piglin, player);
+    }
     updateActivity(*piglin);
   }
 }

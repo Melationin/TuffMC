@@ -154,10 +154,11 @@ bool Tadpole::interact(World &world, ServerPlayer &player) {
                         Vec3{0.25, 0.25, 0.25}, 0.0f);
     return true;
   }
-  if (held.is(Items::GOLDEN_DANDELION) && ageLockParticleTimer_ == 0) {
+  if (held.is(Items::GOLDEN_DANDELION) && ageLockCooldown_ == 0 &&
+      !world.hasTag(typeName(), EntityTypeTag::CannotBeAgeLocked)) {
     setAgeLocked(!isAgeLocked());
-    tadpoleAge_ = 0;
-    ageLockParticleTimer_ = 40;
+    setTadpoleAge(&world, 0);
+    ageLockCooldown_ = kAgeLockCooldownTicks;
     if (isAgeLocked())
       setPersistenceRequired();
     consumePlayerHeldItem(player, held);
@@ -185,8 +186,8 @@ bool Tadpole::interact(World &world, ServerPlayer &player) {
 
 void Tadpole::aiStep(World &world) {
   WaterAnimal::aiStep(world);
-  if (ageLockParticleTimer_ > 0)
-    --ageLockParticleTimer_;
+  if (ageLockCooldown_ > 0)
+    --ageLockCooldown_;
   if (!isAgeLocked() && isAlive()) {
     setTadpoleAge(&world, tadpoleAge_ + 1);
   }
@@ -670,11 +671,6 @@ bool Frog::eatEntity(World &world, LivingEntity &target) {
   const std::string targetType = target.typeName();
   const Vec3 dropPos = target.position;
   (void)doHurtTarget(world, target);
-  if (target.isAlive() && !target.isRemoved()) {
-    const DamageSource src =
-        DamageSource::fromKind(DamageKind::MobAttack, this, this);
-    (void)target.hurtServer(world, src, target.health() + 10.0f);
-  }
   if (!target.isAlive()) {
     target.discard();
     if (world.rules.mobDrops) {

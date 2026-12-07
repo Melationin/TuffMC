@@ -134,6 +134,8 @@ public:
 protected:
   void registerGoals() override;
   void finishConversion(World &world) override;
+  void dropCustomDeathLoot(World &world, const DamageSource &source,
+                           bool killedByPlayer) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:

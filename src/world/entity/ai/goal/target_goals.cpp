@@ -37,7 +37,7 @@ bool TargetingConditions::test(World &world, Mob *targeter,
     }
     if (range > 0.0) {
       const double modifier =
-          (testInvisible && target.isInvisible()) ? 0.1 : 1.0;
+          testInvisible ? target.getVisibilityPercent(targeter) : 1.0;
       const double visibilityDistance =
           std::max(range * modifier, kMinVisibilityDistanceForInvisibleTarget);
       const double distSqr = targeter->distanceToSqr(target);

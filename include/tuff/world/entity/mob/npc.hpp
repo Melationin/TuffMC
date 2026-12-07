@@ -13,6 +13,7 @@ public:
   explicit WanderingTrader(std::string_view typeId = "minecraft:wandering_trader");
 
   void tick(World &world) override;
+  void completeUsingItem(World &world) override;
   bool removeWhenFarAway(double distSqr) const override;
   bool interact(World &world, ServerPlayer &player) override;
   void updateTrades(World &world) override;
@@ -26,6 +27,7 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void registerGoals() override;
   void rewardTradeXp(World &world, const MerchantOffer &offer,
                      ServerPlayer *player) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;

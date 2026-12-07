@@ -7,6 +7,7 @@
 namespace tuff {
 
 namespace mob_conversion {
+bool piglinsZombifyAt(const World &world, Pos pos);
 void copyCommonState(const Mob &from, Mob &to, bool preserveCanPickUpLoot);
 void copyTeam(World &world, const Mob &from, const Mob &to);
 void removeTeamMembership(World &world, const Mob &mob);
@@ -27,6 +28,7 @@ public:
 
 protected:
   void registerGoals() override;
+  bool isInvulnerableToDamage(const DamageSource &source) const;
   static bool areOnSameScoreboardTeam(const World &world, const Entity &a,
                                       const Entity &b);
 };

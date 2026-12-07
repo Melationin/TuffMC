@@ -134,6 +134,7 @@ public:
   bool hasRaid(const World &world) const;
   bool hasActiveRaid() const;
   bool isCaptain() const;
+  void pickUpItem(World &world, ItemEntity &itemEntity) override;
 
   bool isCelebrating() const {
     return entityData_.get<bool>(kDataCelebratingId);
@@ -176,6 +177,9 @@ protected:
   bool canJoinRaid_ = false;
   int ticksOutsideRaid_ = 0;
   bool diedInsideRaid_ = false;
+
+private:
+  bool pickUpBanner(World &world, ItemEntity &banner);
 };
 
 /// 灾厄村民抽象基类（`AbstractIllager.java`）：手臂姿态、`#minecraft:illager_friends` 同盟与禁攻幼年村民。

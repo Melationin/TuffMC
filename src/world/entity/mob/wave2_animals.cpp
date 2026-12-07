@@ -19,6 +19,7 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <limits>
@@ -148,6 +149,74 @@ private:
   }
 
   Dolphin &dolphin_;
+};
+
+class DolphinSwimWithPlayerGoal final : public Goal {
+public:
+  explicit DolphinSwimWithPlayerGoal(Dolphin &dolphin) : dolphin_(dolphin) {
+    setFlags(static_cast<GoalFlags>(Flag::Move) |
+             static_cast<GoalFlags>(Flag::Look));
+  }
+
+  bool canUse(World &world) override {
+    ServerPlayer *nearest = nullptr;
+    double nearestDistanceSq = 0.0;
+    for (Entity *entity : world.players()) {
+      auto *player = dynamic_cast<ServerPlayer *>(entity);
+      if (!player || !player->canBeSeenByAnyone())
+        continue;
+      const double range =
+          std::max(10.0 * player->getVisibilityPercent(&dolphin_), 2.0);
+      const double distanceSq = dolphin_.distanceToSqr(*player);
+      if (distanceSq <= range * range &&
+          (!nearest || distanceSq < nearestDistanceSq)) {
+        nearest = player;
+        nearestDistanceSq = distanceSq;
+      }
+    }
+    if (!nearest || !nearest->isSwimming() ||
+        dolphin_.getTarget().get() == nearest)
+      return false;
+    player_ =
+        std::static_pointer_cast<ServerPlayer>(nearest->weak_from_this().lock());
+    return !player_.expired();
+  }
+
+  bool canContinueToUse(World &) override {
+    const auto player = player_.lock();
+    return player && player->isAlive() && player->isSwimming() &&
+           dolphin_.distanceToSqr(*player) < 256.0;
+  }
+
+  void start(World &) override {
+    if (const auto player = player_.lock())
+      player->addEffect({MobEffectId::DolphinsGrace, 100}, &dolphin_);
+  }
+
+  void stop(World &) override {
+    player_.reset();
+    dolphin_.navigation().stop();
+  }
+
+  void tick(World &world) override {
+    const auto player = player_.lock();
+    if (!player)
+      return;
+    dolphin_.lookControl().setLookAt(
+        *player, static_cast<float>(dolphin_.getMaxHeadYRot() + 20),
+        static_cast<float>(dolphin_.getMaxHeadXRot()));
+    if (dolphin_.distanceToSqr(*player) < 6.25)
+      dolphin_.navigation().stop();
+    else
+      dolphin_.navigation().moveTo(world, *player, 4.0);
+
+    if (player->isSwimming() && world.random.nextInt(6) == 0)
+      player->addEffect({MobEffectId::DolphinsGrace, 100}, &dolphin_);
+  }
+
+private:
+  Dolphin &dolphin_;
+  std::weak_ptr<ServerPlayer> player_;
 };
 
 class PandaBreedGoal final : public BreedGoal {
@@ -461,6 +530,7 @@ void Dolphin::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<TryFindWaterGoal>(*this));
   goalSelector().addGoal(
       1, std::make_unique<DolphinSwimToTreasureGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<DolphinSwimWithPlayerGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
 }
@@ -497,17 +567,6 @@ void Dolphin::aiStep(World &world) {
     setMoistnessLevel(nextMoistness);
     if (nextMoistness <= 0) {
       hurt(world, DamageKind::Drown, 1.0f);
-    }
-  }
-  if (isAlive()) {
-    constexpr double kRangeSq = 100.0;
-    for (Entity *e : world.players()) {
-      auto *sp = dynamic_cast<ServerPlayer *>(e);
-      if (!sp || !sp->isAlive() || sp->spectator)
-        continue;
-      if (sp->isSwimming() && distanceToSqr(*sp) <= kRangeSq) {
-        sp->addEffect(MobEffectInstance(MobEffectId::DolphinsGrace, 100, 0));
-      }
     }
   }
 }
@@ -824,7 +883,7 @@ bool Parrot::interact(World &world, ServerPlayer &player) {
     }
     return true;
   }
-  if (isTame() && isOwnedBy(player)) {
+  if (!isFlying() && isTame() && isOwnedBy(player)) {
     setOrderedToSit(!isOrderedToSit());
     return true;
   }
@@ -899,8 +958,20 @@ bool Goat::dropHorn(World &world) {
     slotToRemove =
         world.random.nextInt(2) == 0 ? kDataHasLeftHornId : kDataHasRightHornId;
   entityData_.set(slotToRemove, false);
-  auto horn = std::make_shared<ItemEntity>(world, position,
-                                           ItemStack(Items::GOAT_HORN, 1));
+
+  static constexpr std::array regularHorns{
+      "minecraft:ponder_goat_horn", "minecraft:sing_goat_horn",
+      "minecraft:seek_goat_horn", "minecraft:feel_goat_horn"};
+  static constexpr std::array screamingHorns{
+      "minecraft:admire_goat_horn", "minecraft:call_goat_horn",
+      "minecraft:yearn_goat_horn", "minecraft:dream_goat_horn"};
+  const auto &instruments = isScreamingGoat() ? screamingHorns : regularHorns;
+  // Java UUID.hashCode() XORs the four 32-bit parts of the UUID.
+  Random hornRandom(uuid[0] ^ uuid[1] ^ uuid[2] ^ uuid[3]);
+  auto stack = withItemInstrument(
+      ItemStack(Items::GOAT_HORN, 1),
+      instruments[hornRandom.nextInt(static_cast<int>(instruments.size()))]);
+  auto horn = std::make_shared<ItemEntity>(world, position, std::move(stack));
   horn->deltaMovement = Vec3{(world.random.nextDouble() - 0.5) * 0.4,
                              0.3 + world.random.nextDouble() * 0.4,
                              (world.random.nextDouble() - 0.5) * 0.4};
@@ -1126,11 +1197,14 @@ bool Armadillo::hurtServer(World &world, const DamageSource &source,
     amount = (amount - 1.0f) / 2.0f;
   }
   const bool hurtOk = Animal::hurtServer(world, source, amount);
-  if (hurtOk && !isNoAi() && !isDeadOrDying() &&
-      source.causingEntity != nullptr && source.causingEntity->isLiving()) {
-    scaredTicks_ = 80;
-    if (!isInWater() && !isLeashed() && !isPassenger()) {
-      rollUp(world);
+  if (hurtOk && !isNoAi() && !isDeadOrDying()) {
+    if (source.causingEntity != nullptr && source.causingEntity->isLiving()) {
+      scaredTicks_ = 80;
+      if (!isInWater() && !isLeashed() && !isPassenger()) {
+        rollUp(world);
+      }
+    } else if (source.isPanicEnvironmentalCause()) {
+      rollOut(world);
     }
   }
   return hurtOk;

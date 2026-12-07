@@ -481,7 +481,8 @@ public:
   bool isMemoryValue(MemoryModuleType type, const MemoryValue &value) const;
   bool checkMemory(MemoryModuleType type, MemoryStatus status) const;
 
-  void addSensor(std::unique_ptr<Sensor> sensor, Random *random = nullptr);
+  void addSensor(std::unique_ptr<Sensor> sensor);
+  void addSensor(std::unique_ptr<Sensor> sensor, Random *random);
   const std::vector<std::unique_ptr<Sensor>> &sensors() const noexcept {
     return sensors_;
   }

@@ -1166,7 +1166,15 @@ std::string_view emptySoundForMobBucket(std::string_view itemId) {
   return "minecraft:item.bucket.empty_fish";
 }
 
-void applyMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
+} // namespace
+
+void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
+  auto *axolotl = dynamic_cast<Axolotl *>(&entity);
+  if (axolotl)
+    axolotl->setFromBucket(true);
+  if (auto *fish = dynamic_cast<AbstractFish *>(&entity))
+    fish->setFromBucket(true);
+
   if (stack.components && stack.components->customName &&
       !stack.components->customName->empty()) {
     entity.setCustomName(*stack.components->customName);
@@ -1199,18 +1207,46 @@ void applyMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
     if (auto v = boolField("Invulnerable"))
       entity.setInvulnerable(*v);
     if (auto *tadpole = dynamic_cast<Tadpole *>(&entity)) {
-      if (const nbt::Tag *age = tag.get("Age"); age && age->isNumeric())
-        tadpole->setTadpoleAge(&world, static_cast<int>(age->asNumber()));
       if (auto v = boolField("AgeLocked"))
         tadpole->setAgeLocked(*v);
+      if (const nbt::Tag *age = tag.get("Age"); age && age->isNumeric())
+        tadpole->setTadpoleAge(&world, static_cast<int>(age->asNumber()));
     } else if (auto *mob = dynamic_cast<Mob *>(&entity)) {
       if (const nbt::Tag *age = tag.get("Age"); age && age->isNumeric())
         mob->setAge(static_cast<int>(age->asNumber()));
+    }
+    if (axolotl) {
+      if (auto v = boolField("AgeLocked"))
+        axolotl->setAgeLocked(*v);
+      if (const nbt::Tag *variant = tag.get("Variant");
+          variant && variant->isNumeric()) {
+        axolotl->setVariant(static_cast<Axolotl::Variant>(
+            std::clamp(variant->asNumber(), std::int64_t{0}, std::int64_t{4})));
+      }
     }
     if (auto *fish = dynamic_cast<TropicalFish *>(&entity)) {
       if (const nbt::Tag *variant = tag.get("BucketVariantTag");
           variant && variant->isNumeric()) {
         fish->setPackedVariant(static_cast<int>(variant->asNumber()));
+      }
+    }
+  }
+
+  if (axolotl) {
+    if (const auto it = extra.find("minecraft:axolotl/variant");
+        it != extra.end()) {
+      constexpr std::array<std::string_view, 5> variants{
+          "lucy", "wild", "gold", "cyan", "blue"};
+      if (it->second.isString()) {
+        const auto match = std::find(variants.begin(), variants.end(),
+                                     it->second.asStringView());
+        if (match != variants.end())
+          axolotl->setVariant(static_cast<Axolotl::Variant>(
+              match - variants.begin()));
+      } else if (it->second.isInteger()) {
+        const auto variant = it->second.asNumber();
+        if (variant >= 0 && variant < static_cast<std::int64_t>(variants.size()))
+          axolotl->setVariant(static_cast<Axolotl::Variant>(variant));
       }
     }
   }
@@ -1279,6 +1315,8 @@ void applyMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
   }
 }
 
+namespace {
+
 ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
                            const ItemUseParams &params) {
   ItemUseResult result;
@@ -1298,10 +1336,7 @@ ItemUseResult mobBucketUse(World &world, const Item &item, ItemStack &stack,
         mob->setPersistenceRequired();
         mob->finalizeSpawn(world.random, 0.0f, {}, EntitySpawnReason::Bucket);
       }
-      applyMobBucketData(world, *entity, stack);
-      if (auto *fish = dynamic_cast<AbstractFish *>(entity.get())) {
-        fish->setFromBucket(true);
-      }
+      restoreMobBucketData(world, *entity, stack);
       world.addEntity(std::move(entity));
     }
   }

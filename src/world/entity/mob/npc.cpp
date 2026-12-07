@@ -1,7 +1,7 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/ai/goal/goal.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/player.hpp"
-#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/world.hpp"
@@ -9,10 +9,48 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace tuff {
 namespace {
+
+class TraderDrinkGoal final : public Goal {
+public:
+  TraderDrinkGoal(WanderingTrader &trader, ItemStack drink,
+                  bool requiresInvisibility, std::string_view finishSound)
+      : trader_(trader), drink_(std::move(drink)),
+        requiresInvisibility_(requiresInvisibility), finishSound_(finishSound) {}
+
+  bool canUse(World &world) override {
+    const bool bright = world.skyDarken < 4;
+    return !world.dimension().hasFixedTime && !trader_.isUsingItem() &&
+           bright == requiresInvisibility_ &&
+           trader_.isInvisible() == requiresInvisibility_;
+  }
+
+  bool canContinueToUse(World &) override { return trader_.isUsingItem(); }
+
+  void start(World &) override {
+    trader_.setItemSlot(EquipmentSlot::MainHand, drink_);
+    trader_.startUsingItem(EquipmentSlot::MainHand, drink_, 32);
+  }
+
+  void stop(World &world) override {
+    trader_.setItemSlot(EquipmentSlot::MainHand, {});
+    if (!trader_.isSilent()) {
+      const float pitch = 0.9f + trader_.getRandom().nextFloat() * 0.2f;
+      world.playEntitySound(finishSound_, SoundSource::Neutral, trader_, 1.0f,
+                            pitch);
+    }
+  }
+
+private:
+  WanderingTrader &trader_;
+  ItemStack drink_;
+  bool requiresInvisibility_;
+  std::string_view finishSound_;
+};
 
 enum class WanderingTradeKind : std::uint8_t {
   Fixed = 0,
@@ -143,8 +181,8 @@ constexpr std::array<WanderingTradeDef, 14> kExtraCommonTrades{{
     {"minecraft:emerald", 1, "minecraft:name_tag", 1, 5, 0.05f},
 }};
 
-MerchantOffer buildWanderingOffer(const WanderingTradeDef &def,
-                                  Random &random) {
+std::optional<MerchantOffer> buildWanderingOffer(const WanderingTradeDef &def,
+                                                  Random &random) {
   MerchantOffer offer;
   offer.maxUses = def.maxUses;
   offer.xp = 1;
@@ -158,28 +196,13 @@ MerchantOffer buildWanderingOffer(const WanderingTradeDef &def,
     offer.baseCostA = itemStack(std::string(def.costId), def.costCount);
     offer.result = makePotionStack(
         "minecraft:potion", "minecraft:long_invisibility", def.resultCount);
-  } else if (def.kind == WanderingTradeKind::EnchantedIronPickaxe) {
-    const int enchantmentCost = 5 + random.nextInt(15);
-    offer.baseCostA = itemStack(std::string(def.costId),
-                                std::clamp(def.costCount + enchantmentCost, 1, 64));
-    offer.result = itemStack(std::string(def.resultId), def.resultCount);
-    std::vector<const EnchantmentSpec *> compat;
-    for (const auto &spec : allEnchantments()) {
-      if (!spec.treasure && enchantmentInTag(spec, "#minecraft:tradeable") &&
-          enchantmentCanApplyToItem(spec, offer.result, false)) {
-        compat.push_back(&spec);
-      }
-    }
-    if (!compat.empty()) {
-      const auto *picked = compat[static_cast<std::size_t>(
-          random.nextInt(static_cast<int>(compat.size())))];
-      const int level = 1 + random.nextInt(picked->maxLevel);
-      offer.result = withItemEnchantment(std::move(offer.result),
-                                         std::string(picked->id), level);
-    }
   } else {
     offer.baseCostA = itemStack(std::string(def.costId), def.costCount);
     offer.result = itemStack(std::string(def.resultId), def.resultCount);
+  }
+  if (def.kind == WanderingTradeKind::EnchantedIronPickaxe &&
+      !enchantTradeEquipment(offer, random)) {
+    return std::nullopt;
   }
   return offer;
 }
@@ -189,15 +212,14 @@ void pickDistinctOffers(std::span<const WanderingTradeDef> pool, int count,
   std::vector<std::size_t> indices(pool.size());
   for (std::size_t i = 0; i < pool.size(); ++i)
     indices[i] = i;
-  const int toPick = std::min(count, static_cast<int>(indices.size()));
-  for (int i = 0; i < toPick; ++i) {
-    const std::size_t swapIdx =
-        static_cast<std::size_t>(i) +
-        static_cast<std::size_t>(
-            random.nextInt(static_cast<int>(indices.size()) - i));
-    std::swap(indices[static_cast<std::size_t>(i)], indices[swapIdx]);
-    offers.offers.push_back(
-        buildWanderingOffer(pool[indices[static_cast<std::size_t>(i)]], random));
+  for (std::size_t i = 0; i < indices.size() && count > 0; ++i) {
+    const int remaining = static_cast<int>(indices.size() - i);
+    const auto swapIdx = i + static_cast<std::size_t>(random.nextInt(remaining));
+    std::swap(indices[i], indices[swapIdx]);
+    if (auto offer = buildWanderingOffer(pool[indices[i]], random)) {
+      offers.offers.push_back(std::move(*offer));
+      --count;
+    }
   }
 }
 
@@ -205,6 +227,29 @@ void pickDistinctOffers(std::span<const WanderingTradeDef> pool, int count,
 
 WanderingTrader::WanderingTrader(std::string_view typeId)
     : AbstractVillager(typeId) {}
+
+void WanderingTrader::registerGoals() {
+  AbstractVillager::registerGoals();
+  goalSelector().addGoal(
+      0, std::make_unique<TraderDrinkGoal>(
+             *this, makePotionStack("minecraft:potion", "minecraft:invisibility"),
+             false, "minecraft:entity.wandering_trader.disappeared"));
+  goalSelector().addGoal(
+      0, std::make_unique<TraderDrinkGoal>(
+             *this, ItemStack(Items::MILK_BUCKET), true,
+             "minecraft:entity.wandering_trader.reappeared"));
+}
+
+void WanderingTrader::completeUsingItem(World &world) {
+  if (isUsingItem()) {
+    if (useItem().is(Items::MILK_BUCKET)) {
+      removeAllEffects();
+    } else if (useItem().is(Items::POTION)) {
+      applyPotionEffects(world, *this, collectPotionEffects(useItem()), this);
+    }
+  }
+  AbstractVillager::completeUsingItem(world);
+}
 
 void WanderingTrader::tick(World &world) {
   if (despawnDelay > 0 && !isTrading()) {

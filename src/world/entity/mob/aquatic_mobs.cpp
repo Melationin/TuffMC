@@ -1119,11 +1119,9 @@ void Pufferfish::aiStep(World &world) {
   if (isAlive() && getPuffState() > 0) {
     const Aabb box = boundingBox().inflate(0.3);
     for (Entity *e : world.entitiesIn(box)) {
-      if (!e || e == this || e->isRemoved() || !e->isLiving() || !e->isAlive())
-        continue;
-      auto *living = static_cast<LivingEntity *>(e);
-      if (isScaryForPufferfish(*this, *living)) {
-        touch(world, *living);
+      if (auto *mob = dynamic_cast<Mob *>(e);
+          mob && isScaryForPufferfish(*this, *mob)) {
+        touch(world, *mob);
       }
     }
   }

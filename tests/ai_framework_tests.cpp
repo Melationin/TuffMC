@@ -1,4 +1,5 @@
 #include "tuff/world/entity/ai/brain/brain.hpp"
+#include "tuff/world/entity/ai/brain/villager_schedule.hpp"
 #include "tuff/world/entity/ai/control/body_rotation_control.hpp"
 #include "tuff/world/entity/ai/control/jump_control.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
@@ -12,15 +13,19 @@
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/goal/water_goals.hpp"
 #include "tuff/world/entity/ai/gossip/gossip_container.hpp"
+#include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/ai/pathfinder/binary_heap.hpp"
 #include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
 #include "tuff/world/entity/ai/sensing/sensing.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
@@ -396,11 +401,11 @@ void testBrain() {
   auto posVal = brain.getMemoryAs<Pos>(MemoryModuleType::WalkTarget);
   AI_CHECK(posVal.has_value() && *posVal == (Pos{1, 64, 2}));
 
-  // Sensor cadence: scanRate = 3 fires on tick 1 (timeToTick 0->-1<=0 -> reset 3),
-  // then skips ticks 2 and 3, fires again on tick 4.
+  // Seed 0 starts this sensor on tick 1. It then fires every 3 ticks.
   auto sensorPtr = std::make_unique<PulseSensor>(3);
   auto *sensor = sensorPtr.get();
-  brain.addSensor(std::move(sensorPtr));
+  Random immediate(0);
+  brain.addSensor(std::move(sensorPtr), &immediate);
   AI_CHECK(brain.isMemoryRegistered(MemoryModuleType::NearestVisiblePlayer));
 
   auto coreBehaviorPtr = std::make_unique<CountingBehavior>(
@@ -485,6 +490,78 @@ void testBrain() {
 
   brain.stopAll(world, *mob);
   AI_CHECK(brain.runningBehaviorCount() == 0);
+}
+
+void testBrainRandomAndVisibilitySnapshot() {
+  World world;
+  world.loadChunk(0, 0);
+  auto body = createMob("minecraft:villager");
+  auto zombie = createMob("minecraft:zombie");
+  auto baby = createMob("minecraft:villager");
+  AI_CHECK(body && zombie && baby);
+  body->setPos(4.5, 64.0, 4.5);
+  zombie->setPos(6.5, 64.0, 4.5);
+  baby->setPos(7.5, 64.0, 4.5);
+  baby->setBaby(true);
+  world.addEntity(body);
+  world.addEntity(zombie);
+  world.addEntity(baby);
+
+  Brain brain;
+  auto sensor = std::make_unique<PulseSensor>(3);
+  auto *pulse = sensor.get();
+  Random seed(3);
+  brain.addSensor(std::move(sensor), &seed);
+  AI_CHECK(pulse->timeToTick() == 2);
+  pulse->tick(world, *body);
+  AI_CHECK(pulse->ticksFired == 0);
+  pulse->tick(world, *body);
+  AI_CHECK(pulse->ticksFired == 1);
+
+  bool staggered = false;
+  for (int i = 0; i < 4; ++i) {
+    auto fallback = std::make_unique<PulseSensor>(64);
+    auto *registered = fallback.get();
+    brain.addSensor(std::move(fallback));
+    AI_CHECK(registered->timeToTick() >= 0 && registered->timeToTick() < 64);
+    staggered = staggered || registered->timeToTick() > 1;
+  }
+  AI_CHECK(staggered);
+
+  CountingBehavior behavior({}, 12, 12);
+  Random expected(81);
+  world.random.setSeed(81);
+  (void)expected.nextInt(1);
+  AI_CHECK(behavior.tryStart(world, *body, brain, 0));
+  AI_CHECK(world.random.nextInt() == expected.nextInt());
+
+  constexpr auto visibleMemory = MemoryModuleType::NearestVisibleLivingEntities;
+  constexpr auto hostileMemory = MemoryModuleType::NearestHostile;
+  constexpr auto babiesMemory = MemoryModuleType::VisibleVillagerBabies;
+  brain.addSensor(std::make_unique<VillagerHostilesSensor>(1));
+  brain.addSensor(std::make_unique<VillagerBabiesSensor>(1));
+  brain.tick(world, *body);
+  AI_CHECK(!brain.hasMemoryValue(hostileMemory));
+  AI_CHECK(!brain.hasMemoryValue(babiesMemory));
+
+  auto empty = NearestVisibleLivingEntities::emptyInstance();
+  brain.setMemory(visibleMemory, empty);
+  AI_CHECK(brain.hasMemoryValue(visibleMemory));
+  AI_CHECK(brain.nearestVisibleLivingEntities() == empty);
+  brain.setMemoryWithExpiry(visibleMemory, empty, 2);
+  AI_CHECK(brain.getTimeUntilExpiry(visibleMemory) == 2);
+  brain.tick(world, *body);
+  AI_CHECK(!brain.hasMemoryValue(hostileMemory));
+  AI_CHECK(!brain.hasMemoryValue(babiesMemory));
+
+  brain.setMemory(visibleMemory, std::make_shared<NearestVisibleLivingEntities>(
+      std::vector<std::weak_ptr<Entity>>{zombie, baby}));
+  brain.tick(world, *body);
+  const auto hostile = brain.getMemoryAs<std::weak_ptr<Entity>>(hostileMemory);
+  const auto babies =
+      brain.getMemoryAs<std::vector<std::weak_ptr<Entity>>>(babiesMemory);
+  AI_CHECK(hostile && hostile->lock() == zombie);
+  AI_CHECK(babies && babies->size() == 1 && babies->front().lock() == baby);
 }
 
 class CallbackBehavior final : public Behavior {
@@ -929,6 +1006,63 @@ void testLiveTemptRange() {
   AI_CHECK(!goal.canUse(world));
 }
 
+void testPanicDamageAndTargetVisibility() {
+  World world;
+  world.loadChunk(0, 0);
+  auto cow = std::dynamic_pointer_cast<PathfinderMob>(createMob("minecraft:cow"));
+  auto zombie = createMob("minecraft:zombie");
+  AI_CHECK(cow && zombie);
+  cow->setPos(5.5, 64.0, 5.5);
+  world.setBlock({6, 64, 5}, Blocks::WATER.defaultState());
+  world.setGameTime(100);
+  cow->igniteForTicks(100);
+  PanicGoal panic(*cow, 1.0);
+  AI_CHECK(!panic.canUse(world));
+  cow->recordLastDamageSource(world, DamageSource::fromKind(DamageKind::Generic));
+  AI_CHECK(!panic.canUse(world));
+  cow->recordLastDamageSource(world, DamageSource::fromKind(DamageKind::OnFire));
+  AI_CHECK(panic.canUse(world));
+  world.setGameTime(140);
+  AI_CHECK(panic.canUse(world));
+  world.setGameTime(141);
+  AI_CHECK(!panic.canUse(world));
+
+  zombie->setPos(1.5, 64.0, 1.5);
+  ServerPlayer player(world, Vec3{10.5, 64.0, 1.5});
+  auto condition = TargetingConditions::forNonCombat();
+  condition.setRange(10.0).ignoreLineOfSight();
+  AI_CHECK(condition.test(world, zombie.get(), player));
+  player.setPose(Pose::Crouching);
+  AI_CHECK(!condition.test(world, zombie.get(), player));
+  player.setPose(Pose::Standing);
+  player.setItemSlot(EquipmentSlot::Head, itemStack(Items::ZOMBIE_HEAD, 1));
+  AI_CHECK(!condition.test(world, zombie.get(), player));
+  player.setPos(4.5, 64.0, 1.5);
+  player.setInvisible(true);
+  AI_CHECK(!condition.test(world, zombie.get(), player));
+  player.setItemSlot(EquipmentSlot::Head, itemStack(Items::IRON_HELMET, 1));
+  player.setItemSlot(EquipmentSlot::Chest, itemStack(Items::IRON_CHESTPLATE, 1));
+  AI_CHECK(condition.test(world, zombie.get(), player));
+}
+
+void testInteractionEntityAttack() {
+  class TestProjectile : public Projectile {
+  public:
+    TestProjectile() : Projectile("minecraft:snowball") {}
+    using Projectile::canHitEntity;
+  };
+  World world;
+  world.setGameTime(37);
+  ServerPlayer player(world, Vec3{4.5, 64.0, 4.5});
+  InteractionEntity interaction;
+  interaction.setPos(5.5, 64.0, 4.5);
+  (void)player.attack(world, interaction);
+  AI_CHECK(interaction.attackRecord().has_value());
+  AI_CHECK(interaction.attackRecord()->player == player.uuid);
+  AI_CHECK(interaction.attackRecord()->timestamp == 37);
+  AI_CHECK(!TestProjectile().canHitEntity(interaction));
+}
+
 class BowTestMob final : public Mob, public RangedAttackMob {
 public:
   BowTestMob() : Mob("minecraft:zombie") {}
@@ -991,6 +1125,82 @@ void testTryFindWaterOrder() {
   AI_CHECK(mob->moveControl().getWantedZ() == 3.0);
 }
 
+void testBreathAirAndSwimmingSearch() {
+  class RecordingNavigation : public GroundPathNavigation {
+  public:
+    using GroundPathNavigation::GroundPathNavigation;
+    std::unique_ptr<Path> createPath(World &, Pos pos, int) override {
+      requested = pos;
+      return nullptr;
+    }
+    Pos requested{};
+  };
+  class TestSwimmer : public PathfinderMob {
+  public:
+    TestSwimmer() : PathfinderMob("minecraft:cod") {}
+  protected:
+    std::unique_ptr<PathNavigation> createNavigation() override {
+      return std::make_unique<RecordingNavigation>(*this);
+    }
+  };
+  class SwimmingGoal : public RandomSwimmingGoal {
+  public:
+    using RandomSwimmingGoal::RandomSwimmingGoal;
+    using RandomSwimmingGoal::getPosition;
+  };
+
+  World world;
+  world.loadChunk(0, 0);
+  TestSwimmer mob;
+  mob.setPos(5.5, 64.0, 5.5);
+  BreathAirGoal air(mob);
+  air.start(world);
+  const auto &navigation =
+      static_cast<const RecordingNavigation &>(mob.navigation());
+  AI_CHECK(navigation.requested == (Pos{4, 65, 4}));
+
+  world.random.setSeed(31);
+  auto expected = DefaultRandomPos::getPos(world, mob, 10, 7);
+  for (int i = 0; i < 10 && expected; ++i)
+    expected = DefaultRandomPos::getPos(world, mob, 10, 7);
+  const int next = world.random.nextInt();
+  world.random.setSeed(31);
+  const auto found = SwimmingGoal(mob, 1.0).getPosition(world);
+  AI_CHECK(found.has_value() == expected.has_value());
+  if (found && expected)
+    AI_CHECK((*found - *expected).lengthSqr() == 0.0);
+  AI_CHECK(world.random.nextInt() == next);
+}
+
+void testClimberAndCauldronNavigation() {
+  World world;
+  world.loadChunk(0, 0);
+  auto mob = createMob("minecraft:zombie");
+  AI_CHECK(mob != nullptr);
+  mob->onGround = false;
+  mob->setPos(3.25, 64.5, 2.5);
+  WallClimberNavigation climber(*mob);
+  (void)climber.createPath(world, Pos{2, 64, 2}, 0);
+  climber.tick(world);
+  AI_CHECK(mob->moveControl().hasWanted());
+  mob->moveControl().setWait();
+  mob->setPos(2.5, 70.5, 2.5);
+  climber.tick(world);
+  mob->setPos(3.25, 64.5, 2.5);
+  climber.tick(world);
+  AI_CHECK(!mob->moveControl().hasWanted());
+
+  world.setBlock({2, 64, 2}, Blocks::CAULDRON.defaultState());
+  GroundPathNavigation ground(*mob);
+  const Node cauldron(2, 64, 2);
+  Node next(3, 65, 2);
+  next.type = PathType::WALKABLE;
+  AI_CHECK(ground.moveTo(world, std::make_unique<Path>(
+      std::vector<Node>{cauldron, next}, next.asBlockPos(), true), 1.0));
+  AI_CHECK(ground.getPath()->getNode(0).y == 65);
+  AI_CHECK(ground.getPath()->getNode(1).type == PathType::WALKABLE);
+}
+
 void testSwimWaypointsAndWaterloggedStairs() {
   World world;
   world.loadChunk(0, 0);
@@ -1034,6 +1244,7 @@ int main() {
   testBodyRotationControl();
   testSensing();
   testBrain();
+  testBrainRandomAndVisibilitySnapshot();
   testBrainReentrantChanges();
   testGoalSelectorReentrantChanges();
   testBinaryHeapStaleIndex();
@@ -1043,9 +1254,13 @@ int main() {
   testLeashKnotDetachesAllMobs();
   testMeleeAttackCooldown();
   testTargetAcquisitionAndRetaliation();
+  testPanicDamageAndTargetVisibility();
+  testInteractionEntityAttack();
   testLiveTemptRange();
   testOffhandBowDrawAndRelease();
   testTryFindWaterOrder();
+  testBreathAirAndSwimmingSearch();
+  testClimberAndCauldronNavigation();
   testSwimWaypointsAndWaterloggedStairs();
   return 0;
 }

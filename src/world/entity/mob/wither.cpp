@@ -484,7 +484,7 @@ void WitherBoss::performRangedAttack(World &world, int head, double tx,
 
 bool WitherBoss::hurtServer(World &world, const DamageSource &source,
                             float damage) {
-  if (source.kind == DamageKind::Drown ||
+  if (isInvulnerableToDamage(source) || source.kind == DamageKind::Drown ||
       dynamic_cast<const WitherBoss *>(source.causingEntity) != nullptr) {
     return false;
   }
@@ -493,8 +493,8 @@ bool WitherBoss::hurtServer(World &world, const DamageSource &source,
   }
   if (isPowered()) {
     if (dynamic_cast<const AbstractArrow *>(source.directEntity) != nullptr ||
-        dynamic_cast<const AbstractWindCharge *>(source.directEntity) !=
-            nullptr) {
+        (source.directEntity &&
+         source.directEntity->typeName() == "minecraft:wind_charge")) {
       return false;
     }
   }

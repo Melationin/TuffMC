@@ -11,10 +11,13 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -642,6 +645,151 @@ void testOminousBottleAndRaiderHierarchy() {
             badOmen->duration == 120000);
 }
 
+void testRaidBannerPickupAndUnbuffedCrossbow() {
+  World world;
+  loadArea(world, -2, 2, -2, 2);
+  auto raid = std::make_shared<Raid>(Pos{0, 64, 0}, Difficulty::Normal);
+  auto pillager = std::make_shared<Pillager>();
+  pillager->setPos({0.5, 64.0, 0.5});
+  pillager->setCurrentRaid(raid);
+  pillager->setWave(1);
+  world.addEntity(pillager);
+
+  ItemComponentData loaded;
+  loaded.chargedProjectiles.push_back(ItemStack(Items::ARROW, 1));
+  const ItemStack crossbow =
+      withItemComponents(ItemStack(Items::CROSSBOW, 1), std::move(loaded));
+  pillager->setItemSlot(EquipmentSlot::MainHand, crossbow);
+  pillager->applyRaidBuffs(world, 1, false);
+  IAR_CHECK(pillager->getItemBySlot(EquipmentSlot::MainHand).components ==
+            crossbow.components);
+  world.setSeed(1);
+  pillager->applyRaidBuffs(world, 6, false);
+  IAR_CHECK(pillager->getItemBySlot(EquipmentSlot::MainHand).components ==
+            crossbow.components);
+
+  pillager->setItemSlot(EquipmentSlot::Head, ItemStack(Items::IRON_HELMET, 1));
+  pillager->setGuaranteedDrop(EquipmentSlot::Head);
+  auto banner = std::make_shared<ItemEntity>(
+      world, pillager->position, Raid::getOminousBannerInstance());
+  world.addEntity(banner);
+  pillager->pickUpItem(world, *banner);
+  IAR_CHECK(banner->isRemoved() && raid->getLeader(1) == pillager);
+  IAR_CHECK(pillager->isCaptain());
+  const auto items = findByType(world, "minecraft:item");
+  IAR_CHECK(std::any_of(items.begin(), items.end(), [](const auto &item) {
+    return static_cast<const ItemEntity &>(*item).item.is(Items::IRON_HELMET);
+  }));
+}
+
+void testRavagerShieldRecoil() {
+  World world;
+  world.setSeed(9481);
+  Ravager ravager;
+  ravager.setPos({0.5, 64.0, 0.5});
+  auto defender = makeSurvivalPlayer(world, {2.5, 64.0, 0.5});
+  int stuns = 0;
+  world.observers().soundEntityObserver = [&](const EntitySoundBroadcast &sound) {
+    if (sound.soundId == "minecraft:entity.ravager.stunned")
+      ++stuns;
+  };
+  for (int i = 0; i < 100 && ravager.stunnedTick() == 0; ++i) {
+    defender->setDeltaMovement({});
+    defender->hurtMarked = false;
+    ravager.blockedByItem(world, *defender);
+    IAR_CHECK(defender->hurtMarked);
+  }
+  IAR_CHECK(ravager.stunnedTick() == Ravager::kStunDuration && stuns == 1);
+  IAR_CHECK(ravager.deltaMovement.x < 0.0);
+  IAR_CHECK(defender->deltaMovement.x > 0.0 && defender->deltaMovement.y == 0.0);
+}
+
+Goal &getGoalWithPriority(GoalSelector &selector, int priority) {
+  const auto &goals = selector.availableGoals();
+  const auto it = std::find_if(goals.begin(), goals.end(), [&](const auto &goal) {
+    return goal->getPriority() == priority;
+  });
+  IAR_CHECK(it != goals.end());
+  return *(*it)->getGoal();
+}
+
+void testWololoTargetingConditions() {
+  World world;
+  loadArea(world, -16, 16, -16, 16);
+  auto evoker = std::make_shared<Evoker>();
+  evoker->setPos({0.5, 64.0, 0.5});
+  world.addEntity(evoker);
+
+  auto spawnBlueSheep = [&](Vec3 pos) {
+    auto sheep = std::make_shared<Sheep>();
+    sheep->setColor(11);
+    sheep->setPos(pos);
+    world.addEntity(sheep);
+    return sheep;
+  };
+  spawnBlueSheep({12.5, 64.0, 12.5}); // Inside the scan box, outside the radius.
+  spawnBlueSheep({4.5, 64.0, 0.5});
+  for (int y = 64; y <= 66; ++y)
+    world.setBlock(Pos{2, y, 0}, Blocks::STONE.defaultState(), 18);
+  auto &wololo = getGoalWithPriority(evoker->goalSelector(), 6);
+  IAR_CHECK(!wololo.canUse(world));
+
+  auto visible = spawnBlueSheep({0.5, 64.0, 4.5});
+  IAR_CHECK(wololo.canUse(world));
+  IAR_CHECK(evoker->wololoTarget() == visible.get());
+}
+
+void testWitchHeldPotionAndHealCooldown() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -6, 6, 63, -6, 6);
+  auto witch = std::make_shared<Witch>();
+  witch->setPos({0.5, 64.0, 0.5});
+  world.addEntity(witch);
+  int drinks = 0;
+  world.observers().gameEventObserver =
+      [&](GameEventId event, Vec3, const GameEventContext &ctx) {
+        if (event == GameEventId::Drink && ctx.sourceEntity == witch.get())
+          ++drinks;
+      };
+  ItemComponentData potion;
+  potion.potionId = "minecraft:swiftness";
+  potion.extraComponents["minecraft:potion_duration_scale"] =
+      nbt::Tag::makeFloat(0.5f);
+  witch->setItemSlot(EquipmentSlot::MainHand,
+                    withItemComponents(ItemStack(Items::POTION, 1),
+                                       std::move(potion)));
+  witch->setUsingItem(true);
+  witch->aiStep(world);
+  const auto *speed = witch->getEffect(MobEffectId::Speed);
+  IAR_CHECK(speed && speed->duration == 1800);
+  IAR_CHECK(witch->getItemBySlot(EquipmentSlot::MainHand).empty());
+  IAR_CHECK(!witch->isDrinkingPotion() && drinks == 1);
+
+  auto raid = std::make_shared<Raid>(Pos{0, 64, 0}, Difficulty::Normal);
+  witch->setCurrentRaid(raid);
+  auto raider = std::make_shared<Pillager>();
+  raider->setPos({3.5, 64.0, 0.5});
+  world.addEntity(raider);
+  auto player = makeSurvivalPlayer(world, {0.5, 64.0, 3.5});
+  world.addEntity(player);
+  auto &healRaider = getGoalWithPriority(witch->targetSelector(), 2);
+  auto &attackPlayer = getGoalWithPriority(witch->targetSelector(), 3);
+  const auto canAcquire = [&](Goal &goal) {
+    for (int i = 0; i < 100; ++i) {
+      if (goal.canUse(world))
+        return true;
+    }
+    return false;
+  };
+  IAR_CHECK(canAcquire(healRaider));
+  healRaider.start(world);
+  healRaider.stop(world);
+  for (const auto &goal : witch->targetSelector().availableGoals())
+    IAR_CHECK(!canAcquire(*goal->getGoal()));
+  world.setGameTime(world.gameTime() + 200);
+  IAR_CHECK(canAcquire(attackPlayer));
+}
+
 } // namespace
 
 int main() {
@@ -652,6 +800,10 @@ int main() {
   testIllusionerAndRavager();
   testRaidLifecycleAndPersistence();
   testOminousBottleAndRaiderHierarchy();
+  testRaidBannerPickupAndUnbuffedCrossbow();
+  testRavagerShieldRecoil();
+  testWololoTargetingConditions();
+  testWitchHeldPotionAndHealCooldown();
   std::cout << "illagers_and_raid_tests: all tests passed!\n";
   return 0;
 }

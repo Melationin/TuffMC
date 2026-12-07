@@ -2,7 +2,6 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/level/world.hpp"
 
-#include <algorithm>
 #include <cmath>
 
 namespace tuff {
@@ -45,23 +44,19 @@ void WallClimberNavigation::tick(World &world) {
 
   const Pos target = *pathToPosition_;
   const double bbWidth = static_cast<double>(mob_.dimensions().width);
-  const double horizRadius = std::max(bbWidth, 1.0);
+  const double widthSqr = bbWidth * bbWidth;
   const double dx = static_cast<double>(target.x) + 0.5 - mob_.position.x;
   const double dy = static_cast<double>(target.y) + 0.5 - mob_.position.y;
   const double dz = static_cast<double>(target.z) + 0.5 - mob_.position.z;
   const double horizDistSqr = dx * dx + dz * dz;
-  const double horizRadiusSqr = horizRadius * horizRadius;
-  const double floorMobY = std::floor(mob_.position.y) + 0.5 - mob_.position.y;
-
-  const bool withinTarget =
-      horizDistSqr < horizRadiusSqr &&
-      (std::abs(mob_.position.y - static_cast<double>(target.y)) <= bbWidth ||
-       (horizDistSqr + dy * dy) < horizRadiusSqr);
-  const bool aboveAndHorizontallyClose =
+  const double projectedDy =
+      std::floor(mob_.position.y) + 0.5 - mob_.position.y;
+  const bool withinTarget = horizDistSqr + dy * dy < widthSqr;
+  const bool withinProjectedTarget =
       mob_.position.y > static_cast<double>(target.y) &&
-      (horizDistSqr + floorMobY * floorMobY) < horizRadiusSqr;
+      horizDistSqr + projectedDy * projectedDy < widthSqr;
 
-  if (!withinTarget && !aboveAndHorizontallyClose) {
+  if (!withinTarget && !withinProjectedTarget) {
     mob_.moveControl().setWantedPosition(static_cast<double>(target.x),
                                          static_cast<double>(target.y),
                                          static_cast<double>(target.z),

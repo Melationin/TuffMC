@@ -5,10 +5,13 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/thrown_potion.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <vector>
@@ -288,7 +291,10 @@ public:
         if (e && !e->isRemoved() && e->isAlive() &&
             e->typeName() == "minecraft:cat") {
           foundCat = true;
-          break;
+          if (!e->isSilent()) {
+            world.playEntitySound("minecraft:entity.cat.hiss",
+                                  SoundSource::Neutral, *e);
+          }
         }
       }
       isScaredOfCat_ = foundCat;
@@ -314,6 +320,10 @@ public:
     if (phantom_.boundingBox().inflate(0.2).intersects(target->boundingBox())) {
       phantom_.doHurtTarget(world, *target);
       phantom_.setAttackPhase(Phantom::AttackPhase::Circle);
+      if (!phantom_.isSilent()) {
+        world.levelEvent(LevelEvents::SOUND_PHANTOM_BITE,
+                         phantom_.blockPosition(), 0);
+      }
     } else if (phantom_.horizontalCollision || phantom_.hurtTime > 0) {
       phantom_.setAttackPhase(Phantom::AttackPhase::Circle);
     }
@@ -697,7 +707,7 @@ namespace {
 
 class NearestHealableRaiderGoal final : public NearestAttackableTargetGoal {
 public:
-  explicit NearestHealableRaiderGoal(Witch &witch)
+  NearestHealableRaiderGoal(Witch &witch, std::int64_t &cooldownUntilTick)
       : NearestAttackableTargetGoal(
             witch, TargetClass::Living, 500, true, false,
             [&witch](const LivingEntity &e, World &) {
@@ -705,7 +715,7 @@ public:
                      dynamic_cast<const Raider *>(&e) != nullptr &&
                      e.typeName() != "minecraft:witch";
             }),
-        witch_(witch) {}
+        witch_(witch), cooldownUntilTick_(cooldownUntilTick) {}
 
   bool canUse(World &world) override {
     if (world.gameTime() < cooldownUntilTick_ || !witch_.hasActiveRaid())
@@ -723,8 +733,39 @@ public:
 
 private:
   Witch &witch_;
-  std::int64_t cooldownUntilTick_ = 0;
+  std::int64_t &cooldownUntilTick_;
 };
+
+class WitchAttackPlayerGoal final : public NearestAttackableTargetGoal {
+public:
+  WitchAttackPlayerGoal(Witch &witch, const std::int64_t &cooldownUntilTick)
+      : NearestAttackableTargetGoal(witch, TargetClass::Player, true),
+        cooldownUntilTick_(cooldownUntilTick) {}
+
+  bool canUse(World &world) override {
+    return world.gameTime() >= cooldownUntilTick_ &&
+           NearestAttackableTargetGoal::canUse(world);
+  }
+
+private:
+  const std::int64_t &cooldownUntilTick_;
+};
+
+float witchPotionDurationScale(const ItemStack &stack) {
+  constexpr std::string_view key = "minecraft:potion_duration_scale";
+  if (!stack.components || itemIsComponentRemoved(stack, key))
+    return 1.0f;
+  const auto &extra = stack.components->extraComponents;
+  const auto it = extra.find(std::string(key));
+  if (it == extra.end() || !it->second.isNumeric())
+    return 1.0f;
+  const double scale = it->second.isInteger()
+                           ? static_cast<double>(it->second.asNumber())
+                           : it->second.asReal();
+  return scale >= 0.0 && scale <= std::numeric_limits<float>::max()
+             ? static_cast<float>(scale)
+             : 1.0f;
+}
 
 } // namespace
 
@@ -741,6 +782,8 @@ SpawnGroupData Witch::finalizeSpawn(World &world, SpawnGroupData groupData,
 
 void Witch::registerGoals() {
   Raider::registerGoals();
+  // Replace the generic monster targets so player acquisition uses the heal cooldown.
+  targetSelector().clear();
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<RangedAttackGoal>(*this, *this, 1.0, 60, 10.0f));
@@ -750,10 +793,11 @@ void Witch::registerGoals() {
   goalSelector().addGoal(3, std::make_unique<RandomLookAroundGoal>(*this));
   targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
   targetSelector().addGoal(
-      2, std::make_unique<NearestHealableRaiderGoal>(*this));
+      2, std::make_unique<NearestHealableRaiderGoal>(*this,
+                                                    healCooldownUntilTick_));
   targetSelector().addGoal(
-      3, std::make_unique<NearestAttackableTargetGoal>(
-             *this, NearestAttackableTargetGoal::TargetClass::Player, true));
+      3, std::make_unique<WitchAttackPlayerGoal>(*this,
+                                                healCooldownUntilTick_));
 }
 
 void Witch::syncDataFields() {
@@ -764,31 +808,26 @@ void Witch::syncDataFields() {
 void Witch::aiStep(World &world) {
   if (isAlive()) {
     if (isUsingItem()) {
-      if (usingTime_ > 0) {
-        --usingTime_;
-      }
-      if (usingTime_ == 0) {
+      if (usingTime_-- <= 0) {
+        usingTime_ = 0;
         setUsingItem(false);
+        const ItemStack held = getItemBySlot(EquipmentSlot::MainHand);
         setItemSlot(EquipmentSlot::MainHand, ItemStack{});
-        switch (pendingPotion_) {
-        case SelfPotionKind::WaterBreathing:
-          addEffect(MobEffectInstance{MobEffectId::WaterBreathing, 3600, 0},
-                    this);
-          break;
-        case SelfPotionKind::FireResistance:
-          addEffect(MobEffectInstance{MobEffectId::FireResistance, 3600, 0},
-                    this);
-          break;
-        case SelfPotionKind::Healing:
-          addEffect(MobEffectInstance{MobEffectId::InstantHealth, 1, 0}, this);
-          break;
-        case SelfPotionKind::Swiftness:
-          addEffect(MobEffectInstance{MobEffectId::Speed, 3600, 0}, this);
-          break;
-        case SelfPotionKind::None:
-          break;
+        if (held.is(Items::POTION) &&
+            !itemIsComponentRemoved(held, "minecraft:potion_contents")) {
+          const float scale = witchPotionDurationScale(held);
+          for (MobEffectInstance effect : collectPotionEffects(held)) {
+            if (!effect.isInfiniteDuration() && effect.duration != 0) {
+              const double scaled = static_cast<float>(effect.duration) * scale;
+              effect.duration = static_cast<int>(std::clamp(
+                  scaled, 1.0,
+                  static_cast<double>(std::numeric_limits<int>::max())));
+            }
+            addEffect(std::move(effect));
+          }
         }
-        pendingPotion_ = SelfPotionKind::None;
+        world.gameEvent(GameEventId::Drink, position,
+                        GameEventContext::of(this));
         if (auto *speedAttr =
                 attributes_.getInstance(AttributeId::MovementSpeed)) {
           speedAttr->removeModifier(kSpeedModifierDrinkingId);
@@ -796,38 +835,29 @@ void Witch::aiStep(World &world) {
         }
       }
     } else {
-      SelfPotionKind chosen = SelfPotionKind::None;
-      std::string potionId;
+      std::string_view potionId;
       const auto currentTarget = getTarget();
       const bool recentFireDamage =
           lastDamageWasFire_ && (tickCount - lastFireDamageTick_ <= 40);
 
       if (world.random.nextFloat() < 0.15f && isEyeInWater() &&
           !hasEffect(MobEffectId::WaterBreathing)) {
-        chosen = SelfPotionKind::WaterBreathing;
         potionId = "minecraft:water_breathing";
       } else if (world.random.nextFloat() < 0.15f &&
                  (isOnFire() || recentFireDamage) &&
                  !hasEffect(MobEffectId::FireResistance)) {
-        chosen = SelfPotionKind::FireResistance;
         potionId = "minecraft:fire_resistance";
       } else if (world.random.nextFloat() < 0.05f && health() < maxHealth()) {
-        chosen = SelfPotionKind::Healing;
         potionId = "minecraft:healing";
       } else if (world.random.nextFloat() < 0.5f && currentTarget != nullptr &&
                  !hasEffect(MobEffectId::Speed) &&
                  currentTarget->distanceToSqr(*this) > 121.0) {
-        chosen = SelfPotionKind::Swiftness;
         potionId = "minecraft:swiftness";
       }
 
-      if (chosen != SelfPotionKind::None) {
-        ItemComponentData comp;
-        comp.potionId = std::move(potionId);
+      if (!potionId.empty()) {
         setItemSlot(EquipmentSlot::MainHand,
-                    withItemComponents(itemStack("minecraft:potion", 1),
-                                       std::move(comp)));
-        pendingPotion_ = chosen;
+                    makePotionStack("minecraft:potion", potionId));
         usingTime_ = 26;
         setUsingItem(true);
 

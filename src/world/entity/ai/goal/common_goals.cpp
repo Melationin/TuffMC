@@ -45,9 +45,17 @@ PanicGoal::PanicGoal(PathfinderMob &mob, double speedModifier)
 }
 
 bool PanicGoal::canUse(World &world) {
-  if (!shouldPanic()) {
-    return false;
-  }
+  const DamageSource *source = mob_.getLastDamageSource(world);
+  return source && source->isPanicCause() && shouldPanic() &&
+         findRandomPosition(world);
+}
+
+bool PanicGoal::shouldPanic() const {
+  // The virtual hook lets specialized goals narrow the damage-based trigger.
+  return true;
+}
+
+bool PanicGoal::findRandomPosition(World &world) {
   if (mob_.isOnFire()) {
     if (const auto waterPos = lookForWater(world, 5)) {
       posX_ = static_cast<double>(waterPos->x);
@@ -56,14 +64,6 @@ bool PanicGoal::canUse(World &world) {
       return true;
     }
   }
-  return findRandomPosition(world);
-}
-
-bool PanicGoal::shouldPanic() const {
-  return mob_.lastHurtByMob() != nullptr || mob_.isOnFire();
-}
-
-bool PanicGoal::findRandomPosition(World &world) {
   const auto pos = DefaultRandomPos::getPos(world, mob_, 5, 4);
   if (!pos.has_value()) {
     return false;

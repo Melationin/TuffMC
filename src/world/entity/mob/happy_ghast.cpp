@@ -348,9 +348,15 @@ bool HappyGhast::scanPlayerAboveGhast(const World &world) const {
 void HappyGhast::continuousHeal(const World &world) {
   if (!isAlive() || health() >= maxHealth())
     return;
+  constexpr float kCloudBottom = 192.33f;
+  constexpr float kCloudTop = kCloudBottom + 4.0f;
+  const auto &dimensionId = world.dimension().id;
+  const bool inClouds =
+      (dimensionId == "minecraft:overworld" ||
+       dimensionId == "minecraft:overworld_caves") &&
+      boundingBox().maxY >= kCloudBottom && position.y <= kCloudTop;
   const bool fastHeal =
-      world.weather().raining || world.weather().thundering ||
-      (position.y >= 192.0 && position.y <= 196.0);
+      inClouds || world.precipitationAt(blockPosition()) != Precipitation::None;
   const int interval = fastHeal ? kFastHealingTicks : kSlowHealingTicks;
   if (tickCount > 0 && tickCount % interval == 0)
     heal(1.0f);

@@ -4,7 +4,9 @@
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -12,6 +14,8 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace tuff {
 
@@ -24,9 +28,17 @@ void AgeableMob::setAge(int newAge) {
   const bool wasBaby = isBaby();
   age = newAge;
   const bool nowBaby = isBaby();
-  if (wasBaby != nowBaby)
-    refreshDimensions();
   entityData_.set(kDataBabyId, nowBaby);
+  if (wasBaby != nowBaby) {
+    refreshDimensions();
+    if (!nowBaby) {
+      const auto vehicle = getVehicle();
+      if (const auto *boat = dynamic_cast<const AbstractBoat *>(vehicle.get());
+          boat && !boat->hasEnoughSpaceFor(*this)) {
+        stopRiding();
+      }
+    }
+  }
 }
 
 EntityDimensions AgeableMob::getDimensions(Pose pose) const {
@@ -305,6 +317,82 @@ public:
   }
 };
 
+class StriderGoToLavaGoal final : public Goal {
+public:
+  explicit StriderGoToLavaGoal(Strider &strider) : strider_(strider) {
+    setFlags(Flag::Move | Flag::Jump);
+  }
+
+  bool canUse(World &world) override {
+    if (strider_.isInLava())
+      return false;
+    if (searchCooldown_ > 0) {
+      --searchCooldown_;
+      return false;
+    }
+    searchCooldown_ = adjustedTickDelay(200 + strider_.getRandom().nextInt(200));
+
+    const Pos origin = strider_.blockPosition();
+    std::vector<Pos> candidates;
+    for (int dy = -3; dy <= 1; ++dy) {
+      for (int dx = -7; dx <= 7; ++dx) {
+        for (int dz = -7; dz <= 7; ++dz) {
+          const Pos pos{origin.x + dx, origin.y + dy, origin.z + dz};
+          if (strider_.isWithinHome(pos) && isValidTarget(world, pos))
+            candidates.push_back(pos);
+        }
+      }
+    }
+    path_ = strider_.navigation().createPath(world, candidates, 0);
+    if (!path_ || !path_->canReach())
+      return false;
+    target_ = path_->getTarget();
+    return true;
+  }
+
+  bool canContinueToUse(World &world) override {
+    return !strider_.isInLava() && isValidTarget(world, target_);
+  }
+
+  void start(World &world) override {
+    travelTicks_ = 0;
+    strider_.navigation().moveTo(world, std::move(path_), 1.0);
+  }
+
+  void stop(World &) override { strider_.navigation().stop(); }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    if (++travelTicks_ % 20 == 0) {
+      auto path = strider_.navigation().createPath(world, target_, 0);
+      if (path && path->canReach())
+        strider_.navigation().moveTo(world, std::move(path), 1.0);
+    }
+  }
+
+private:
+  static bool isValidTarget(World &world, Pos pos) {
+    if (!world.getBlock(pos).is(Blocks::LAVA))
+      return false;
+    const Pos abovePos = pos.relative(Direction::Up);
+    const PathType above =
+        WalkNodeEvaluator::getPathTypeFromState(world, abovePos);
+    if (above == PathType::TRAPDOOR) {
+      const BlockState state = world.getBlock(abovePos);
+      return state.block().isTrapdoor() && openOf(state);
+    }
+    return above == PathType::OPEN || above == PathType::DOOR_OPEN ||
+           above == PathType::RAIL;
+  }
+
+  Strider &strider_;
+  Pos target_{};
+  std::unique_ptr<Path> path_;
+  int searchCooldown_ = 0;
+  int travelTicks_ = 0;
+};
+
 } // namespace
 
 Strider::Strider(std::string_view typeId) : Animal(typeId) {
@@ -331,7 +419,8 @@ void Strider::registerGoals() {
       });
   temptGoal_ = tempt.get();
   goalSelector().addGoal(3, std::move(tempt));
-  goalSelector().addGoal(4, std::make_unique<FollowParentGoal>(*this, 1.1));
+  goalSelector().addGoal(4, std::make_unique<StriderGoToLavaGoal>(*this));
+  goalSelector().addGoal(5, std::make_unique<FollowParentGoal>(*this, 1.0));
   goalSelector().addGoal(7, std::make_unique<RandomStrollGoal>(*this, 1.0, 60));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(9, std::make_unique<RandomLookAroundGoal>(*this));

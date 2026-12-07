@@ -703,6 +703,40 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
   return src;
 }
 
+bool DamageSource::isPanicEnvironmentalCause() const noexcept {
+  switch (kind) {
+  case DamageKind::Cactus:
+  case DamageKind::Freeze:
+  case DamageKind::HotFloor:
+  case DamageKind::Fire:
+  case DamageKind::Lava:
+  case DamageKind::LightningBolt:
+  case DamageKind::OnFire:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool DamageSource::isPanicCause() const noexcept {
+  if (isPanicEnvironmentalCause() || isExplosion || isProjectile || isLightning)
+    return true;
+  switch (kind) {
+  case DamageKind::Attack:
+  case DamageKind::PlayerAttack:
+  case DamageKind::MobAttack:
+  case DamageKind::MaceSmash:
+  case DamageKind::Magic:
+  case DamageKind::IndirectMagic:
+  case DamageKind::SonicBoom:
+  case DamageKind::Sting:
+  case DamageKind::Wither:
+    return true;
+  default:
+    return false;
+  }
+}
+
 float CombatRules::getDamageAfterAbsorb(float damage, float totalArmor,
                                         float armorToughness) {
   const float toughnessTerm = 2.0f + armorToughness / 4.0f;
@@ -1122,6 +1156,55 @@ void LivingEntity::updateLocationEnchantments(World &world) {
   if (changed)
     lastPos_ = cur;
   EnchantmentHelper::runLocationChangedEffects(world, *this, changed);
+}
+
+double LivingEntity::getVisibilityPercent(const Entity *lookingEntity) const {
+  double visibility = 1.0;
+  if (isDiscrete())
+    visibility *= 0.8;
+  if (isInvisible()) {
+    int equippedArmor = 0;
+    for (EquipmentSlot slot : {EquipmentSlot::Feet, EquipmentSlot::Legs,
+                               EquipmentSlot::Chest, EquipmentSlot::Head}) {
+      if (!getItemBySlot(slot).empty())
+        ++equippedArmor;
+    }
+    float cover = static_cast<float>(equippedArmor) / 4.0f;
+    if (cover < 0.1f)
+      cover = 0.1f;
+    visibility *= 0.7 * static_cast<double>(cover);
+  }
+  if (lookingEntity != nullptr) {
+    const ItemStack &head = getItemBySlot(EquipmentSlot::Head);
+    if (!head.empty()) {
+      const std::string_view targetType = lookingEntity->typeName();
+      if ((targetType == "minecraft:skeleton" &&
+           head.is(Items::SKELETON_SKULL)) ||
+          (targetType == "minecraft:zombie" && head.is(Items::ZOMBIE_HEAD)) ||
+          ((targetType == "minecraft:piglin" ||
+            targetType == "minecraft:piglin_brute") &&
+           head.is(Items::PIGLIN_HEAD)) ||
+          (targetType == "minecraft:creeper" && head.is(Items::CREEPER_HEAD))) {
+        visibility *= 0.5;
+      }
+    }
+  }
+  return visibility;
+}
+
+const DamageSource *
+LivingEntity::getLastDamageSource(const World &world) const noexcept {
+  if (!lastDamageSource_.has_value())
+    return nullptr;
+  if (world.gameTime() - lastDamageStamp_ > 40)
+    return nullptr;
+  return &(*lastDamageSource_);
+}
+
+void LivingEntity::recordLastDamageSource(const World &world,
+                                          const DamageSource &source) {
+  lastDamageSource_ = source;
+  lastDamageStamp_ = world.gameTime();
 }
 
 int LivingEntity::armorValue() const {
@@ -2938,12 +3021,16 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     }
   }
 
+  const bool damaged = !wasBlocked || damage > 0.0f;
+  if (damaged)
+    recordLastDamageSource(world, source);
+
   if (isDeadOrDying()) {
     if (!checkTotemDeathProtection(*this, world, source))
       die(world, source);
   }
 
-  return !wasBlocked || damage > 0.0f;
+  return damaged;
 }
 
 void LivingEntity::doHurtEquipment(const DamageSource &source, float damage,

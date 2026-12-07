@@ -8,7 +8,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/core/shapes.hpp"
-#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/world_gen_region.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 
@@ -460,10 +460,7 @@ spawnPlacementTypeFromName(std::string_view name) noexcept {
 }
 
 bool isWithinWorldBorder(Pos pos) noexcept {
-  // 26.1 WorldBorder 默认中心 (0,0)、尺寸 59999968 -> min = -29999984，max = +29999984，
-  // isWithinBounds 使用左闭右开区间。
-  constexpr int kHalf = 29999984;
-  return pos.x >= -kHalf && pos.x < kHalf && pos.z >= -kHalf && pos.z < kHalf;
+  return worldgen::WorldGenRegionBorder{}.isWithinBounds(pos);
 }
 
 FluidState spawnFluidStateAt(World &world, Pos pos) {
@@ -756,27 +753,29 @@ bool isValidEmptySpawnBlockInRegion(const WorldGenRegion &region, Pos pos,
 
 bool isSpawnPositionOkInRegion(const WorldGenRegion &region, Pos pos,
                                const EntityType &type) {
-  // 与 World 版本逐分支同构，只把数据源换成区域读取。
+  return isSpawnPositionOkInRegion(region, pos, type, {});
+}
+
+bool isSpawnPositionOkInRegion(const WorldGenRegion &region, Pos pos,
+                               const EntityType &type,
+                               const worldgen::WorldGenRegionBorder &border) {
   const SpawnPlacementType placement =
       SpawnPlacements::instance().placementType(type);
   if (placement == SpawnPlacementType::NoRestrictions)
     return true;
+  if (!border.isWithinBounds(pos))
+    return false;
   if (placement == SpawnPlacementType::InWater) {
-    if (!isWithinWorldBorder(pos))
-      return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
     return fluidHasTag(spawnRegionFluidState(region, pos).getType(),
                        FluidTag::Water) &&
            !isRedstoneConductor(region.getBlock(above));
   }
   if (placement == SpawnPlacementType::InLava) {
-    return isWithinWorldBorder(pos) &&
-           fluidHasTag(spawnRegionFluidState(region, pos).getType(),
+    return fluidHasTag(spawnRegionFluidState(region, pos).getType(),
                        FluidTag::Lava);
   }
   if (placement == SpawnPlacementType::OnGround) {
-    if (!isWithinWorldBorder(pos))
-      return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
     const Pos below{pos.x, pos.y - 1, pos.z};
     const BlockState belowState = region.getBlock(below);
@@ -1232,11 +1231,13 @@ bool SpawnPlacements::checkSpawnRules(const EntityType &type, World &world,
   return checkSpawnRules(type, world, nullptr, reason, pos, world.random);
 }
 
-bool SpawnPlacements::checkSpawnRulesInRegion(
-    const EntityType &type, const worldgen::WorldGenRegion &region,
+namespace {
+
+template <typename Rng>
+bool checkRegionSpawnRules(
+    const SpawnPlacementEntry *entry, const worldgen::WorldGenRegion &region,
     const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
-    Pos pos, Random &random) const {
-  const SpawnPlacementEntry *entry = find(type.name);
+    Pos pos, Rng &random) {
   // 原版 `SpawnPlacements.checkSpawnRules` 的 `data == null` 分支返回 true。
   if (entry == nullptr)
     return true;
@@ -1286,6 +1287,24 @@ bool SpawnPlacements::checkSpawnRulesInRegion(
     return random.nextInt(3) != 0;
   }
   return false;
+}
+
+} // namespace
+
+bool SpawnPlacements::checkSpawnRulesInRegion(
+    const EntityType &type, const worldgen::WorldGenRegion &region,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, Random &random) const {
+  return checkRegionSpawnRules(find(type), region, registries, reason,
+                               pos, random);
+}
+
+bool spawnCheckSpawnRulesInRegion(
+    const EntityType &type, const WorldGenRegion &region,
+    const worldgen::WorldgenRegistries *registries, EntitySpawnReason reason,
+    Pos pos, worldgen::RandomSource &random) {
+  return checkRegionSpawnRules(SpawnPlacements::instance().find(type),
+                               region, registries, reason, pos, random);
 }
 
 bool spawnCheckSpawnRules(const EntityType &type, World &world,

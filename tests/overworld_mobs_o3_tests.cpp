@@ -388,6 +388,9 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
     auto player = spawnPlayer(world, {2.0, 64.0, 0.5}, false, "OcelotFriend");
     player->setItemSlot(EquipmentSlot::MainHand,
                         itemStack("minecraft:salmon", 64));
+    // 26.1 Ocelot.mobInteract requires active TemptGoal and distanceToSqr < 9.
+    world.tick();
+    world.tick();
     for (int i = 0; i < 64 && !ocelot->isTrusting(); ++i) {
       ocelot->interact(world, *player);
     }

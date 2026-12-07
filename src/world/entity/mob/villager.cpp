@@ -23,12 +23,6 @@ namespace {
 
 constexpr std::int64_t kTicksPerDay = 24000;
 
-std::int64_t floorDayIndex(std::int64_t dayTime) noexcept {
-  if (dayTime >= 0)
-    return dayTime / kTicksPerDay;
-  return (dayTime - kTicksPerDay + 1) / kTicksPerDay;
-}
-
 bool isLegacyIronGolemForbiddenFloor(const BlockState &state) {
   const Block &b = state.block();
   return &b == &Blocks::COBWEB || &b == &Blocks::CACTUS ||
@@ -192,10 +186,12 @@ bool AbstractVillager::executeTrade(World &world, std::size_t offerIndex,
   if (offerIndex >= allOffers.offers.size())
     return false;
   MerchantOffer &offer = allOffers.offers[offerIndex];
-  if (offer.isOutOfStock() || !offer.satisfiedBy(slotA, slotB))
+  if (offer.isOutOfStock())
     return false;
-  if (!offer.take(slotA, slotB))
+  if (!offer.take(slotA, slotB) &&
+      (offer.costB.empty() || !offer.take(slotB, slotA))) {
     return false;
+  }
   outResult = offer.assemble();
   notifyTrade(world, offer, player);
   return true;
@@ -558,8 +554,8 @@ bool Villager::shouldRestock(World &world) {
   const std::int64_t halfDayPassedTime = lastRestockGameTime_ + 12000;
   const std::int64_t gameTime = world.gameTime();
   bool isNewDay = gameTime > halfDayPassedTime;
-  const std::int64_t currentDay = floorDayIndex(world.dayTime());
-  if (lastRestockCheckDay_ >= 0 && currentDay > lastRestockCheckDay_) {
+  const std::int64_t currentDay = world.dayTime() / kTicksPerDay;
+  if (lastRestockCheckDay_ > 0 && currentDay > lastRestockCheckDay_) {
     isNewDay = true;
   }
   lastRestockCheckDay_ = currentDay;
@@ -650,25 +646,22 @@ void Villager::increaseMerchantCareer(World &world) {
   updateTrades(world);
 }
 
+void Villager::notifyTrade(World &world, MerchantOffer &offer,
+                           ServerPlayer *player) {
+  if (player) {
+    lastTradedPlayer_ = player->uuid;
+  } else if (const auto trader = getTradingPlayer()) {
+    lastTradedPlayer_ = trader->uuid;
+  } else {
+    lastTradedPlayer_.reset();
+  }
+  AbstractVillager::notifyTrade(world, offer, player);
+}
+
 void Villager::rewardTradeXp(World &world, const MerchantOffer &offer,
-                             ServerPlayer *player) {
+                             ServerPlayer *) {
   int popXp = 3 + world.random.nextInt(4);
   villagerXp_ += offer.xp;
-
-  ServerPlayer *effectivePlayer = player;
-  if (effectivePlayer != nullptr) {
-    if (auto sp = std::dynamic_pointer_cast<ServerPlayer>(
-            effectivePlayer->weak_from_this().lock())) {
-      lastTradedPlayer_ = sp;
-    }
-  } else if (auto tp = getTradingPlayer()) {
-    lastTradedPlayer_ = tp;
-    effectivePlayer = tp.get();
-  }
-
-  if (effectivePlayer != nullptr) {
-    onReputationEventFrom(ReputationEventType::Trade, *effectivePlayer);
-  }
 
   if (shouldIncreaseLevel()) {
     updateMerchantTimer_ = 40;
@@ -685,24 +678,29 @@ void Villager::rewardTradeXp(World &world, const MerchantOffer &offer,
 
 void Villager::onReputationEventFrom(ReputationEventType type,
                                      const Entity &source) {
-  if (source.uuid == EntityUuid{})
+  applyReputationEvent(type, source.uuid);
+}
+
+void Villager::applyReputationEvent(ReputationEventType type,
+                                   const EntityUuid &source) {
+  if (source == EntityUuid{})
     return;
   switch (type) {
   case ReputationEventType::ZombieVillagerCured:
-    gossips_.add(source.uuid, GossipType::MajorPositive, 20);
-    gossips_.add(source.uuid, GossipType::MinorPositive, 25);
+    gossips_.add(source, GossipType::MajorPositive, 20);
+    gossips_.add(source, GossipType::MinorPositive, 25);
     break;
   case ReputationEventType::Trade:
-    gossips_.add(source.uuid, GossipType::Trading, 2);
+    gossips_.add(source, GossipType::Trading, 2);
     break;
   case ReputationEventType::VillagerHurt:
-    gossips_.add(source.uuid, GossipType::MinorNegative, 25);
+    gossips_.add(source, GossipType::MinorNegative, 25);
     break;
   case ReputationEventType::VillagerKilled:
-    gossips_.add(source.uuid, GossipType::MajorNegative, 25);
+    gossips_.add(source, GossipType::MajorNegative, 25);
     break;
   case ReputationEventType::GolemKilled:
-    gossips_.add(source.uuid, GossipType::MinorNegative, 25);
+    gossips_.add(source, GossipType::MinorNegative, 25);
     break;
   }
 }
@@ -1020,11 +1018,9 @@ void Villager::customServerAiStep(World &world) {
     }
   }
 
-  if (auto tradedPlayer = lastTradedPlayer_.lock()) {
-    if (!tradedPlayer->isRemoved()) {
-      world.broadcastEntityEvent(*this, EntityEvent::VillagerHappy);
-    }
-    lastTradedPlayer_.reset();
+  if (auto tradedPlayer = std::exchange(lastTradedPlayer_, std::nullopt)) {
+    applyReputationEvent(ReputationEventType::Trade, *tradedPlayer);
+    world.broadcastEntityEvent(*this, EntityEvent::VillagerHappy);
   }
 
   if (!isNoAi() && world.random.nextInt(100) == 0) {

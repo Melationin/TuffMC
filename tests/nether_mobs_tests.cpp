@@ -10,6 +10,7 @@
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
@@ -340,6 +341,23 @@ void testGhastBehavior() {
 
   auto player = spawnPlayer(world, {20.5, 72.0, 0.5});
   player->uuid = {21, 22, 23, 24};
+
+  ghast->setTarget(player);
+  const auto &goals = ghast->goalSelector().availableGoals();
+  auto fireballGoal = std::find_if(goals.begin(), goals.end(), [](const auto &g) {
+    return g->getPriority() == 7 && g->getFlags() == 0 &&
+           g->requiresUpdateEveryTick();
+  });
+  N1_CHECK(fireballGoal != goals.end());
+  auto &shoot = *(*fireballGoal)->getGoal();
+  shoot.start(world);
+  for (int t = 0; t < 10; ++t)
+    shoot.tick(world);
+  N1_CHECK(!ghast->isCharging());
+  shoot.tick(world);
+  N1_CHECK(ghast->isCharging());
+  shoot.stop(world);
+  ghast->setTarget(nullptr);
 
   bool sawCharging = false;
   std::shared_ptr<LargeFireball> shotFireball;
@@ -843,8 +861,15 @@ void testCreeperCloudAndSlimeSplit() {
   creeper->setMaxSwell(1);
   creeper->ignite();
   world.addEntity(creeper);
+  int primeEvents = 0;
+  world.observers().gameEventObserver =
+      [&](GameEventId event, Vec3, const GameEventContext &ctx) {
+        if (event == GameEventId::PrimeFuse && ctx.sourceEntity == creeper.get())
+          ++primeEvents;
+      };
   creeper->tick(world);
   N1_CHECK(creeper->isRemoved());
+  N1_CHECK(primeEvents == 1);
   const AreaEffectCloud *cloud = nullptr;
   for (const auto &entity : world.entities) {
     if (const auto *candidate = dynamic_cast<const AreaEffectCloud *>(entity.get()))
@@ -885,6 +910,119 @@ void testCreeperCloudAndSlimeSplit() {
     N1_CHECK(child->commandTags.contains("inherited"));
   }
   N1_CHECK(children >= 2 && children <= 4);
+}
+
+void testOffhandBowAndSlimeContact() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+  auto skeleton = std::make_shared<Skeleton>();
+  world.addEntity(skeleton);
+  const auto hasBowGoal = [&] {
+    const auto &goals = skeleton->goalSelector().availableGoals();
+    return std::any_of(goals.begin(), goals.end(), [](const auto &goal) {
+      return dynamic_cast<const RangedBowAttackGoal *>(goal->getGoal()) != nullptr;
+    });
+  };
+  skeleton->setItemSlot(EquipmentSlot::MainHand, {});
+  N1_CHECK(!hasBowGoal());
+  skeleton->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::BOW, 1));
+  N1_CHECK(hasBowGoal());
+  skeleton->setItemSlot(EquipmentSlot::OffHand, {});
+  N1_CHECK(!hasBowGoal());
+
+  auto slime = std::make_shared<Slime>();
+  auto golem = std::make_shared<IronGolem>();
+  slime->setPos({0.5, 64.0, 0.5});
+  golem->setPos({1.0, 64.0, 0.5});
+  world.addEntity(slime);
+  world.addEntity(golem);
+  const float health = golem->health();
+  slime->setSize(1, true);
+  slime->push(*golem);
+  N1_CHECK(golem->health() == health);
+  slime->setSize(2, true);
+  slime->push(*golem);
+  N1_CHECK(golem->health() < health);
+}
+
+void testSpiderPackSharesInfiniteEffect() {
+  World world;
+  world.setDifficulty(Difficulty::Hard);
+  world.setDayTime(151200);
+  world.setSeed(8735);
+  loadArea(world, -2, 2, -2, 2);
+  for (int attempt = 0; attempt < 400; ++attempt) {
+    auto first = std::make_shared<Spider>();
+    first->setPos({0.5, 64.0, 0.5});
+    const SpawnGroupData group =
+        first->finalizeSpawn(world, {}, EntitySpawnReason::Natural);
+    for (const auto effect : {MobEffectId::Speed, MobEffectId::Strength,
+                               MobEffectId::Regeneration, MobEffectId::Invisibility}) {
+      const auto *firstEffect = first->getEffect(effect);
+      if (!firstEffect)
+        continue;
+      auto second = std::make_shared<Spider>();
+      second->setPos({1.5, 64.0, 0.5});
+      second->finalizeSpawn(world, group, EntitySpawnReason::Natural);
+      const auto *shared = second->getEffect(effect);
+      N1_CHECK(firstEffect->isInfiniteDuration());
+      N1_CHECK(shared && shared->isInfiniteDuration());
+      return;
+    }
+  }
+  N1_CHECK(false);
+}
+
+void testPiglinAngerAndLootRules() {
+  DimensionTypeSpec dimension = netherDimensionType();
+  dimension.piglinsZombify = true;
+  World world(dimension.minY, dimension.maxY());
+  world.setDimension(dimension, "minecraft:the_nether");
+  fillFloor(world, Blocks::NETHERRACK.defaultState(), -8, 8, 63, -8, 8);
+  auto piglin = std::make_shared<Piglin>();
+  piglin->setPos({0.5, 64.0, 0.5});
+  world.addEntity(piglin);
+  Hoglin hoglin;
+  N1_CHECK(piglin->isConverting(world) && hoglin.isConverting(world));
+
+  auto opener = spawnPlayer(world, {8.5, 64.0, 0.5}, false, "Opener");
+  auto nearest = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "Nearest");
+  piglin->ensureAiInitialized();
+  piglin->brain().setMemory(MemoryModuleType::NearestVisibleAttackablePlayer,
+                            std::weak_ptr<Entity>(nearest));
+  world.rules.universalAnger = true;
+  PiglinAi::angerNearbyPiglins(world, *opener, false);
+  N1_CHECK(piglin->brain().hasMemoryValue(MemoryModuleType::UniversalAnger));
+  N1_CHECK(piglin->getAttackTargetFromBrain() == nearest);
+
+  world.rules.mobDrops = false;
+  N1_CHECK(piglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
+  piglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(countItems(world, "minecraft:gold_nugget") == 0);
+
+  auto droppingPiglin = std::make_shared<Piglin>();
+  droppingPiglin->setPos({4.5, 64.0, 0.5});
+  world.addEntity(droppingPiglin);
+  N1_CHECK(droppingPiglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
+  world.rules.mobDrops = true;
+  droppingPiglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(countItems(world, "minecraft:gold_nugget") == 3);
+}
+
+void testZoglinRetainsNearbyTarget() {
+  World world;
+  auto zoglin = std::make_shared<Zoglin>();
+  zoglin->setPos({0.5, 64.0, 0.5});
+  world.addEntity(zoglin);
+  auto nearby = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "Nearby");
+  auto farther = spawnPlayer(world, {6.5, 64.0, 0.5}, false, "Farther");
+  zoglin->brain().setMemory(MemoryModuleType::AttackTarget,
+                            std::weak_ptr<Entity>(nearby));
+  N1_CHECK(zoglin->hurtServer(
+      world, DamageSource::fromKind(DamageKind::PlayerAttack, farther.get()), 1.0f));
+  const auto target = zoglin->brain().getMemoryAs<std::weak_ptr<Entity>>(
+      MemoryModuleType::AttackTarget);
+  N1_CHECK(target && target->lock() == nearby);
 }
 
 void testPiglinBarterAndNetherConversions() {
@@ -1123,6 +1261,10 @@ void testWardenTargetingAngerAndSonicBoom() {
 void testHostileAuditRegressions() {
   testHostileConversions();
   testCreeperCloudAndSlimeSplit();
+  testOffhandBowAndSlimeContact();
+  testSpiderPackSharesInfiniteEffect();
+  testPiglinAngerAndLootRules();
+  testZoglinRetainsNearbyTarget();
   testPiglinBarterAndNetherConversions();
   testWallShulkerAndDragonWings();
   testPillagerChargedProjectiles();

@@ -56,6 +56,10 @@ struct DamageSource {
 
   /// 对应 26.1 `DamageSource.scalesWithDifficulty()`。
   bool scalesWithDifficulty() const noexcept;
+  /// 对应 26.1 `#minecraft:panic_environmental_causes`。
+  bool isPanicEnvironmentalCause() const noexcept;
+  /// 对应 26.1 `#minecraft:panic_causes`。
+  bool isPanicCause() const noexcept;
 
 /// 按 `DamageKind` 构造默认标志完备的 `DamageSource`，避免调用方遗漏原版穿透规则（如窒息/虚空无视护甲）。
   static DamageSource fromKind(DamageKind kind, Entity *causing = nullptr,
@@ -205,6 +209,11 @@ public:
   float speed() const noexcept { return speed_; }
 
   bool hasLineOfSight(World &world, const Entity &target) const;
+  /// 对应 26.1 `LivingEntity.getVisibilityPercent(Entity)`（潜行、隐身护甲覆盖、头颅伪装）。
+  virtual double getVisibilityPercent(const Entity *lookingEntity) const;
+  /// 对应 26.1 `LivingEntity.getLastDamageSource()`（40 刻有效窗口）。
+  const DamageSource *getLastDamageSource(const World &world) const noexcept;
+  void recordLastDamageSource(const World &world, const DamageSource &source);
   bool canBeSeenByAnyone() const { return !isSpectator() && isAlive(); }
   virtual bool canBeSeenAsEnemy() const {
     return canBeSeenByAnyone();
@@ -492,6 +501,8 @@ protected:
   std::weak_ptr<Entity> lastHurtByPlayer_;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
+  std::optional<DamageSource> lastDamageSource_;
+  std::int64_t lastDamageStamp_ = -1;
   float hurtDir_ = 0.0f;
   bool dead_ = false;
   bool deathEffectsTriggered_ = false;

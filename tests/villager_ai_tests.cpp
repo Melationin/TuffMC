@@ -1,5 +1,6 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -207,6 +208,48 @@ void testMerchantOffersAndTrades() {
   require(loaded.offers.size() == 1 && loaded.offers[0].uses == 1 &&
               loaded.offers[0].demand == 5,
           "MerchantOffers NBT roundtrip failed");
+
+  auto legacy = offer.save();
+  legacy.erase("priceMultiplier");
+  legacy.erase("specialPrice");
+  const auto legacyOffer = MerchantOffer::load(legacy);
+  require(legacyOffer && legacyOffer->priceMultiplier == 0.0f &&
+              legacyOffer->getCostA().count == 10,
+          "offers without priceMultiplier must ignore demand");
+
+  auto &twoCosts = villager->mutableOffers().offers[0];
+  twoCosts.costB = ItemStack(Items::BOOK, 3);
+  slotA = ItemStack(Items::BOOK, 4);
+  slotB = ItemStack(Items::EMERALD, 19);
+  require(!villager->executeTrade(world, 0, slotA, slotB, out) &&
+              slotA.count == 4 && slotB.count == 19 && twoCosts.uses == 1,
+          "unmatched reversed payment must leave both slots and uses intact");
+  slotB.count = 25;
+  require(villager->executeTrade(world, 0, slotA, slotB, out) &&
+              slotA.count == 1 && slotB.count == 5 && twoCosts.uses == 2 &&
+              villager->getVillagerXp() == 10,
+          "reversed payment must consume each cost from its matching slot");
+
+  Random reference(122);
+  Random tradeRandom(122);
+  const int enchantingLevel = 5 + reference.nextInt(15);
+  MerchantOffer equipment;
+  equipment.baseCostA = ItemStack(Items::EMERALD);
+  equipment.result = ItemStack(Items::IRON_PICKAXE);
+  const auto expected = EnchantmentHelper::enchantItem(
+      reference, equipment.result, enchantingLevel,
+      [](const EnchantmentSpec &spec) {
+        return enchantmentInTag(spec, "#minecraft:on_traded_equipment");
+      });
+  require(enchantTradeEquipment(equipment, tradeRandom) && expected.components &&
+              equipment.result.components &&
+              equipment.result.components->enchantments ==
+                  expected.components->enchantments &&
+              equipment.baseCostA.count == 1 + enchantingLevel,
+          "enchanted trade must use sampled levels for modifiers and price");
+  equipment.result = ItemStack(Items::POTATO);
+  require(!enchantTradeEquipment(equipment, tradeRandom),
+          "equipment offers must be rejected when enchanting adds nothing");
   std::cout << "test 2 (MerchantOffers & VillagerTrades) ok\n";
 }
 
@@ -248,6 +291,10 @@ void testScheduleAndSensors() {
     zombie->oldPosition = zombie->position;
     world.addEntity(zombie);
 
+    std::vector<std::weak_ptr<Entity>> visibleList{zombie};
+    v->brain().setMemory(
+        MemoryModuleType::NearestVisibleLivingEntities,
+        std::make_shared<NearestVisibleLivingEntities>(visibleList));
     VillagerHostilesSensor hostilesSensor(1);
     hostilesSensor.attachBrain(&v->brain());
     hostilesSensor.doTick(world, *v);
@@ -435,6 +482,63 @@ void testWorkRestockAndSleep() {
 // ===========================================================================
 // 6. Breeding & Food Sharing
 // ===========================================================================
+void testRestockDayRollover() {
+  World world(-64, 320);
+  Villager villager;
+  MerchantOffer offer;
+  offer.baseCostA = ItemStack(Items::EMERALD);
+  offer.result = ItemStack(Items::BREAD);
+  offer.uses = 1;
+  villager.setOffers(MerchantOffers{{offer}});
+
+  world.setDayTime(23999);
+  require(villager.shouldRestock(world), "day zero must allow the first restock");
+  villager.restock(world);
+  world.setGameTime(2401);
+  villager.mutableOffers().offers[0].uses = 1;
+  require(villager.shouldRestock(world), "day zero must allow the second restock");
+  villager.restock(world);
+  villager.mutableOffers().offers[0].uses = 1;
+  world.setDayTime(24000);
+  require(!villager.shouldRestock(world) && villager.numberOfRestocksToday() == 2,
+          "the rollover from day zero must preserve the restock count");
+  world.setDayTime(48000);
+  require(villager.shouldRestock(world) && villager.numberOfRestocksToday() == 0,
+          "the rollover from a positive day index must reset restocks");
+}
+
+void testCourtshipRequiresVisiblePartner() {
+  World world(-64, 320);
+  buildFloor(world);
+  world.setDayTime(1000);
+  auto parent = spawnVillager(world, {8.25, 64.0, 8.5});
+  auto partner = spawnVillager(world, {10.25, 64.0, 8.5});
+  parent->setFoodLevel(12);
+  partner->setFoodLevel(12);
+  parent->refreshBrain(world);
+
+  auto &brain = parent->brain();
+  const auto refreshVisibility = [&] {
+    brain.setMemory(MemoryModuleType::NearestVisibleLivingEntities,
+                    std::make_shared<NearestVisibleLivingEntities>(
+                        std::vector<std::weak_ptr<Entity>>{partner}));
+  };
+  brain.setMemory(MemoryModuleType::BreedTarget, std::weak_ptr<Entity>{partner});
+  refreshVisibility();
+  parent->customServerAiStep(world);
+  require(brain.hasMemoryValue(MemoryModuleType::BreedTarget),
+          "villagers must court a visible partner");
+
+  world.setBlock(Pos{9, 64, 8}, Blocks::STONE.defaultState(), 3);
+  world.setBlock(Pos{9, 65, 8}, Blocks::STONE.defaultState(), 3);
+  world.setGameTime(1);
+  refreshVisibility();
+  parent->customServerAiStep(world);
+  require(!brain.hasMemoryValue(MemoryModuleType::BreedTarget) &&
+              parent->foodLevel() == 12 && partner->foodLevel() == 12,
+          "courtship must end when the visibility memory loses the partner");
+}
+
 void testBreedingAndFoodSharing() {
   // 6a. Without unclaimed Home bed, willing villagers do NOT breed.
   {
@@ -532,6 +636,7 @@ void testIronGolemSummoning() {
     World world(-64, 320);
     buildFloor(world);
     world.setDayTime(1000);
+    world.setGameTime(70);
 
     std::vector<std::shared_ptr<Villager>> villagers;
     for (int i = 0; i < 3; ++i) {
@@ -546,7 +651,13 @@ void testIronGolemSummoning() {
     zombie->setNoAi(true);
     world.addEntity(zombie);
 
-    tickWorld(world, 30);
+    tickWorld(world, 29);
+    require(std::none_of(world.entities.begin(), world.entities.end(),
+                         [](const auto &entity) {
+                           return dynamic_cast<IronGolem *>(entity.get()) != nullptr;
+                         }),
+            "panic must wait until the next 100-tick boundary to summon");
+    tickWorld(world, 1);
 
     int golemCount = 0;
     for (const auto &e : world.entities) {
@@ -629,11 +740,21 @@ void testTradingLevelUpAndReputation() {
   require(v->executeTrade(world, 0, slotA, slotB, out, player.get()),
           "trade must succeed");
   require(v->getVillagerXp() == 10, "villager xp must increment to 10");
+  require(v->getPlayerReputation(player->uuid) == 0,
+          "trade gossip must wait until the next AI step");
+  v->mutableOffers().offers[0].xp = 0;
+  slotA = ItemStack(Items::ROTTEN_FLESH, 32);
+  require(v->executeTrade(world, 0, slotA, slotB, out, player.get()) &&
+              v->offers().offers[0].uses == 2,
+          "each transaction must update uses before gossip");
+  tickWorld(world, 1);
   require(v->getPlayerReputation(player->uuid) == 2,
-          "trade must add +2 Trading reputation");
+          "one AI step must add +2 Trading reputation for the last trader");
 
-  // Wait 40 ticks for level-up timer + Regeneration
-  tickWorld(world, 45);
+  // Finish the level-up timer and verify that trade gossip runs only once.
+  tickWorld(world, 44);
+  require(v->getPlayerReputation(player->uuid) == 2,
+          "later AI steps must not repeat trade gossip");
   require(v->villagerLevel() == 2,
           "villager must level up from 1 to 2 after reaching 10 xp");
   require(v->offers().offers.size() > 1,
@@ -1220,6 +1341,8 @@ int main() {
     testScheduleAndSensors();
     testPoiBindingProfessionAndLocking();
     testWorkRestockAndSleep();
+    testRestockDayRollover();
+    testCourtshipRequiresVisiblePartner();
     testBreedingAndFoodSharing();
     testIronGolemSummoning();
     testTradingLevelUpAndReputation();

@@ -1444,10 +1444,10 @@ Ocelot::Ocelot(std::string_view typeId) : Animal(typeId) {
 
 void Ocelot::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
-  goalSelector().addGoal(
-      3, std::make_unique<OcelotTemptGoal>(
-             *this, 0.6, [this](const ItemStack &s) { return isFood(s); },
-             true));
+  auto tempt = std::make_unique<OcelotTemptGoal>(
+      *this, 0.6, [this](const ItemStack &s) { return isFood(s); }, true);
+  temptGoal_ = tempt.get();
+  goalSelector().addGoal(3, std::move(tempt));
   goalSelector().addGoal(
       4, std::make_unique<OcelotAvoidEntityGoal>(*this, 16.0f, 0.8, 1.33));
   goalSelector().addGoal(7, std::make_unique<LeapAtTargetGoal>(*this, 0.3f));
@@ -1515,7 +1515,8 @@ bool Ocelot::isFood(const ItemStack &stack) const {
 
 bool Ocelot::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!isTrusting() && isFood(held)) {
+  if (!isTrusting() && isFood(held) && temptGoal_ && temptGoal_->isRunning() &&
+      distanceToSqr(player) < 9.0) {
     consumeOneHeldItem(player, held);
     if (world.random.nextInt(3) == 0) {
       setTrusting(true);
@@ -1655,6 +1656,24 @@ void Rabbit::setRabbitVariant(int variant) {
       atk.addTransientModifier(AttributeModifier{
           std::string(kEvilModifierId), 5.0, AttributeOp::AddValue, false});
     }
+    if (!evilGoalsInstalled_) {
+      goalSelector().addGoal(
+          4, std::make_unique<MeleeAttackGoal>(*this, 1.4, true));
+      targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+      using TargetClass = NearestAttackableTargetGoal::TargetClass;
+      targetSelector().addGoal(2, std::make_unique<NearestAttackableTargetGoal>(
+                                      *this, TargetClass::Player, true));
+      targetSelector().addGoal(
+          2, std::make_unique<NearestAttackableTargetGoal>(
+                 *this, TargetClass::Living,
+                 NearestAttackableTargetGoal::kDefaultRandomInterval, true,
+                 false, [](const LivingEntity &target, World &) {
+                   return dynamic_cast<const Wolf *>(&target) != nullptr;
+                 }));
+      evilGoalsInstalled_ = true;
+    }
+    if (!customName())
+      setCustomName(std::string("The Killer Bunny"));
     refreshDirtyAttributes();
   } else {
     attributes_.ensure(AttributeId::AttackDamage).removeModifier(kEvilModifierId);

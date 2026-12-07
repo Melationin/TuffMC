@@ -184,16 +184,8 @@ protected:
                                   float damage) override;
 
 private:
-  enum class SelfPotionKind : std::uint8_t {
-    None = 0,
-    WaterBreathing,
-    FireResistance,
-    Healing,
-    Swiftness,
-  };
-
   int usingTime_ = 0;
-  SelfPotionKind pendingPotion_ = SelfPotionKind::None;
+  std::int64_t healCooldownUntilTick_ = 0;
   bool lastDamageWasFire_ = false;
   int lastFireDamageTick_ = -1000;
 };
