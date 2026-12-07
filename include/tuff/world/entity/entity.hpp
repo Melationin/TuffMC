@@ -49,6 +49,7 @@ enum class DamageKind {
   FallingStalactite,
   Projectile,
   Magic,
+  IndirectMagic,
   Fall,
   FlyIntoWall,
   Attack,

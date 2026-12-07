@@ -29,6 +29,7 @@ public:
                             const Mob &mob) override;
   PathType getPathType(PathfindingContext &context, int x, int y,
                        int z) override;
+  using NodeEvaluator::getPathType;
 
   bool allowBreaching() const noexcept { return allowBreaching_; }
 
@@ -39,6 +40,8 @@ protected:
 
 private:
   static bool hasMalus(const Node *node) noexcept;
+  PathType classifyPathType(PathfindingContext &context, int x, int y,
+                           int z) const;
 
   bool allowBreaching_ = false;
   FlatHashMap<std::uint64_t, PathType> pathTypesByPosCache_;

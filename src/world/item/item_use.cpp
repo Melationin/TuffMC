@@ -1340,7 +1340,7 @@ ItemUseResult potionUse(World &world, const Item &, ItemStack &stack,
   if (params.player) {
     const std::vector<MobEffectInstance> effects = collectPotionEffects(stack);
     if (!effects.empty()) {
-      applyPotionEffects(world, *params.player, effects, params.player,
+      applyPotionEffects(world, *params.player, effects, nullptr,
                          params.player, 1.0);
     }
     world.gameEvent(GameEventId::Drink, params.player->position,
@@ -1532,26 +1532,6 @@ std::shared_ptr<AbstractArrow> createArrowForAmmo(const ItemStack &ammo) {
   }
   auto arrow = std::make_shared<Arrow>();
   arrow->setPickupItemStack(ammo);
-  if (ammo.is(Items::TIPPED_ARROW) && ammo.components) {
-    const bool hasPotionData = !ammo.components->potionId.empty() ||
-                               ammo.components->potionCustomColor.has_value() ||
-                               !ammo.components->potionCustomEffects.empty() ||
-                               ammo.components->potionCustomName.has_value();
-    if (hasPotionData) {
-      arrow->effectColor = potionContentsColor(ammo);
-      const std::vector<MobEffectInstance> effects = collectPotionEffects(ammo);
-      for (const MobEffectInstance &eff : effects) {
-        if (mobEffectDef(eff.effect).instantaneous || eff.isInfiniteDuration()) {
-          arrow->addEffect(eff);
-        } else {
-          arrow->addEffect(MobEffectInstance{
-              eff.effect, std::max(1, eff.duration / 8), eff.amplifier,
-              eff.ambient, eff.visible, eff.showIcon});
-        }
-      }
-      arrow->syncDataFields();
-    }
-  }
   return arrow;
 }
 

@@ -19,12 +19,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace tuff::spawning_detail {
+int nextIntForSpawn(Random &random, int bound);
+} // namespace tuff::spawning_detail
 
 namespace tuff::worldgen {
 namespace {
@@ -44,6 +49,15 @@ double clampSpawnCoordinate(int value, int origin, double width) {
 
 int floorToBlock(double value) {
   return static_cast<int>(std::floor(value));
+}
+
+int spawnPackSizeSpan(const MobSpawnerData &data) {
+  const std::int64_t span = static_cast<std::int64_t>(data.maxCount) -
+                            static_cast<std::int64_t>(data.minCount) + 1;
+  // Java's SpawnerData codec requires a positive minimum.
+  if (data.minCount <= 0 || span <= 0)
+    return 0;
+  return static_cast<int>(span);
 }
 
 // 生成 worker 上的诊断输出：实体层/生成层没有日志框架，又不能把失败静默吞掉。
@@ -181,9 +195,10 @@ std::size_t spawnMobsForChunkGeneration(
       continue;
     }
 
-    const int minCount = data.minCount;
-    const int maxCount = data.maxCount;
-    const int count = minCount + random.nextInt(1 + maxCount - minCount);
+    const int span = spawnPackSizeSpan(data);
+    if (span == 0)
+      continue;
+    const int count = data.minCount + random.nextInt(span);
     int x = xo + random.nextInt(16);
     int z = zo + random.nextInt(16);
     const int startX = x;
@@ -889,12 +904,13 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
             getRandomSpawnMobAt(world, registries, category, pos, existingCache);
         if (!nextSpawnData.has_value())
           break;
+        const int span = spawnPackSizeSpan(*nextSpawnData);
+        if (span == 0)
+          break;
         currentSpawnData = *nextSpawnData;
         justPickedAtThisPos = true;
-        // 对应 max = minCount + nextInt(1 + maxCount - minCount)。
         max = currentSpawnData->minCount +
-              world.random.nextInt(1 + currentSpawnData->maxCount -
-                                   currentSpawnData->minCount);
+              spawning_detail::nextIntForSpawn(world.random, span);
       }
       const EntityType *type = entityType(currentSpawnData->entityType);
       if (type == nullptr) {

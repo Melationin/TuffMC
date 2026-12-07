@@ -336,7 +336,7 @@ Vec3 AbstractBoat::getDismountLocationForPassenger(
                        target.x + halfW,
                        target.y + static_cast<double>(pDims.height),
                        target.z + halfW};
-        if (!world.hasBlockCollision(box) &&
+        if (!world.hasBlockCollision(box, &passenger) &&
             world.worldBorder().isWithinBounds(box)) {
           passenger.setPose(playerPoses[pi]);
           return target;

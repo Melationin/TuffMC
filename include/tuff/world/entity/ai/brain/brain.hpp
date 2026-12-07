@@ -13,6 +13,7 @@
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -498,7 +499,7 @@ public:
                    std::unique_ptr<Behavior> behavior);
 
   void removeAllBehaviors();
-  std::vector<Behavior *> getRunningBehaviors();
+  std::vector<std::shared_ptr<Behavior>> getRunningBehaviors() const;
   std::size_t runningBehaviorCount() const noexcept;
   bool isBrainDead() const noexcept;
 
@@ -509,6 +510,29 @@ public:
   void stopAll(World &world, LivingEntity &body);
 
 private:
+  struct AddBehavior {
+    Activity activity;
+    int priority;
+    std::unique_ptr<Behavior> behavior;
+  };
+
+  struct AddActivity {
+    Activity activity;
+    std::vector<std::pair<int, std::unique_ptr<Behavior>>> behaviors;
+    std::vector<std::pair<MemoryModuleType, MemoryStatus>> conditions;
+    std::vector<MemoryModuleType> memoriesToEraseWhenStopped;
+  };
+
+  struct ClearBehaviors {};
+  using BehaviorChange = std::variant<AddBehavior, AddActivity, ClearBehaviors>;
+
+  template <class Callback> void dispatchBehaviors(Callback &&callback);
+  void changeBehaviors(BehaviorChange change);
+  void applyBehaviorChange(AddBehavior change);
+  void applyBehaviorChange(AddActivity change);
+  void applyBehaviorChange(ClearBehaviors);
+  void registerBehavior(Activity activity, int priority,
+                        std::unique_ptr<Behavior> behavior);
   void forgetOutdatedMemories();
   void tickSensors(World &world, LivingEntity &body);
   void startEachNonRunningBehavior(World &world, LivingEntity &body);
@@ -518,11 +542,13 @@ private:
   bool activityRequirementsAreMet(Activity activity) const;
 
   using ActivityBehaviorMap =
-      phmap::flat_hash_map<Activity, std::vector<std::unique_ptr<Behavior>>>;
+      phmap::flat_hash_map<Activity, std::vector<std::shared_ptr<Behavior>>>;
 
   phmap::flat_hash_map<MemoryModuleType, ExpirableValue> memories_;
   std::vector<std::unique_ptr<Sensor>> sensors_;
   std::map<int, ActivityBehaviorMap> availableBehaviorsByPriority_;
+  std::deque<BehaviorChange> pendingBehaviorChanges_;
+  std::size_t dispatchDepth_ = 0;
   phmap::flat_hash_map<Activity,
                        std::vector<std::pair<MemoryModuleType, MemoryStatus>>>
       activityRequirements_;

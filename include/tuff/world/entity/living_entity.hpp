@@ -346,7 +346,8 @@ public:
   ItemEntity *drop(World &world, const ItemStack &stack, bool randomly = false,
                    bool thrownFromHand = false);
 
-  void triggerWindChargedOnKilled(World &world);
+  using Entity::fudgePositionAfterSizeChange;
+  void triggerOnDeathMobEffects(World &world);
   virtual void die(World &world, const DamageSource &source);
 
 protected:
@@ -493,6 +494,7 @@ protected:
   int lastHurtByMobTimestamp_ = 0;
   float hurtDir_ = 0.0f;
   bool dead_ = false;
+  bool deathEffectsTriggered_ = false;
   bool experienceConsumed_ = false;
   phmap::flat_hash_map<int, std::int64_t> recentKineticEnemies_;
   int currentImpulseContextResetGraceTime_ = 0;

@@ -1,6 +1,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/item/enchantment.hpp"
@@ -9,6 +10,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -1465,7 +1467,7 @@ void testBatch1Worker2AuditParityFixes() {
            1e-4f);
     assert(std::abs(runStarveStep(Difficulty::Hard, 1.0f, true) - 0.0f) <
            1e-4f);
-    assert(std::abs(runStarveStep(Difficulty::Peaceful, 15.0f, false) - 15.0f) <
+    assert(std::abs(runStarveStep(Difficulty::Peaceful, 15.0f, false) - 14.0f) <
            1e-4f);
     const DamageSource starveSrc = DamageSource::fromKind(DamageKind::Starve);
     assert(starveSrc.bypassesArmor && starveSrc.bypassesEffects &&
@@ -1781,6 +1783,288 @@ void testBatch1Worker2AuditParityFixes() {
   }
 }
 
+void testMinecartTntRetainsOnlySharedCausers() {
+  class ExplosionTarget final : public LivingEntity {
+  public:
+    ExplosionTarget() : LivingEntity("minecraft:zombie") {}
+    bool hurtServer(World &, const DamageSource &source, float) override {
+      sawExplosion = source.isExplosion;
+      correctCauser = source.causingEntity == expectedCauser;
+      return true;
+    }
+    const Entity *expectedCauser = nullptr;
+    bool sawExplosion = false;
+    bool correctCauser = false;
+  };
+
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -3, 3, 63, -3, 3);
+  auto target = std::make_shared<ExplosionTarget>();
+  target->setPos({2.5, 64.0, 0.5});
+  world.addEntity(target);
+
+  LivingEntity borrowed("minecraft:zombie");
+  auto cart = std::make_shared<MinecartTNT>(world, Vec3{0.5, 64.0, 0.5});
+  world.addEntity(cart);
+  const auto borrowedSource =
+      DamageSource::fromKind(DamageKind::MobAttack, &borrowed);
+  cart->primeFuse(world, &borrowedSource);
+  cart->fuse = 0;
+  cart->tick(world);
+  assert(target->sawExplosion && target->correctCauser);
+
+  auto owned = std::make_shared<LivingEntity>("minecraft:zombie");
+  std::weak_ptr<LivingEntity> weakCauser = owned;
+  target->expectedCauser = owned.get();
+  const auto ownedSource =
+      DamageSource::fromKind(DamageKind::MobAttack, owned.get());
+  cart = std::make_shared<MinecartTNT>(world, Vec3{0.5, 64.0, 0.5});
+  world.addEntity(cart);
+  cart->primeFuse(world, &ownedSource);
+  owned.reset();
+  assert(!weakCauser.expired());
+  target->sawExplosion = false;
+  cart->fuse = 0;
+  cart->tick(world);
+  assert(target->sawExplosion && target->correctCauser);
+  assert(weakCauser.expired());
+}
+
+void testIndirectMagicPotionKnockback() {
+  World world;
+  auto potion = std::make_shared<ThrownPotion>();
+  potion->setPos({0.5, 64.0, 0.5});
+  potion->setDeltaMovement(0.0, 0.0, 1.0);
+  LivingEntity victim("minecraft:villager");
+  victim.setPos({2.5, 64.0, 1.5});
+  victim.attributes().ensure(AttributeId::Armor).setBaseValue(20.0);
+
+  const auto magic =
+      DamageSource::fromKind(DamageKind::Magic, nullptr, potion.get());
+  const auto indirect =
+      DamageSource::fromKind(DamageKind::IndirectMagic, nullptr, potion.get());
+  assert(magic.bypassesArmor && magic.noKnockback);
+  assert(indirect.bypassesArmor && !indirect.noKnockback);
+  assert(victim.hurtServer(world, magic, 2.0f));
+  assert(victim.health() == 18.0f && victim.deltaMovement.lengthSqr() == 0.0);
+
+  victim.invulnerableTime = 0;
+  const MobEffectInstance harm{MobEffectId::InstantDamage, 1, 0};
+  applyPotionEffects(world, victim, std::span{&harm, 1}, potion.get(), nullptr,
+                     1.0);
+  assert(victim.health() == 12.0f);
+  assert(victim.deltaMovement.x > victim.deltaMovement.z);
+  assert(victim.deltaMovement.z > 0.0);
+}
+
+void testPlayerDeathEffectsFireOnce() {
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -3, 3, 63, -3, 3);
+  const Vec3 spawn{0.5, 64.0, 0.5};
+  auto player = std::make_shared<ServerPlayer>(world, spawn, "WindEffects");
+  player->creative = false;
+  world.addEntity(player);
+  int bursts = 0;
+  world.observers().explosionObserver = [&](Vec3, float, int) { ++bursts; };
+
+  const auto killPlayer = [&] {
+    assert(player->addEffect({MobEffectId::WindCharged, 100, 0}));
+    assert(player->hurtServer(
+        world, DamageSource::fromKind(DamageKind::GenericKill), 100.0f));
+  };
+  killPlayer();
+  for (int i = 0; i < 19; ++i)
+    player->tick(world);
+  assert(player->deathTime == 19 && bursts == 0);
+  player->tick(world);
+  assert(player->deathTime == 20 && bursts == 1 && !player->isRemoved());
+  player->tick(world);
+  player->triggerOnDeathMobEffects(world);
+  assert(bursts == 1);
+
+  player->resetForRespawn(spawn, 0.0f, 0.0f);
+  killPlayer();
+  player->triggerOnDeathMobEffects(world);
+  assert(player->deathTime < 20 && bursts == 2);
+  for (int i = 0; i < 20; ++i)
+    player->tick(world);
+  assert(bursts == 2);
+}
+
+void testBlocksAttacksSaturationAndWear() {
+  class Blocker final : public LivingEntity {
+  public:
+    Blocker() : LivingEntity("minecraft:zombie") {}
+    void setRemainingUseTicks(int ticks) { useItemRemainingTicks_ = ticks; }
+    float getSecondsToDisableBlocking() const override { return 5.0f; }
+  };
+  const auto makeShield = [](float delay, float cooldownScale) {
+    ItemStack shield = itemStack(Items::SHIELD, 1);
+    auto components = std::make_shared<ItemComponentData>();
+    nbt::Tag blocking = nbt::Tag::makeCompound();
+    blocking.put("block_delay_seconds", nbt::Tag::makeFloat(delay));
+    blocking.put("disable_cooldown_scale", nbt::Tag::makeFloat(cooldownScale));
+    components->extraComponents.emplace("minecraft:blocks_attacks",
+                                        std::move(blocking));
+    shield.components = std::move(components);
+    return shield;
+  };
+  constexpr int maxTicks = std::numeric_limits<std::int32_t>::max();
+  World world;
+  Blocker mob;
+  const ItemStack delayed = makeShield(150'000'000.0f, 1.0f);
+  mob.setItemSlot(EquipmentSlot::OffHand, delayed);
+  mob.startUsingItem(EquipmentSlot::OffHand, delayed, maxTicks);
+  mob.setRemainingUseTicks(1);
+  assert(!mob.isBlocking());
+  mob.setRemainingUseTicks(0);
+  assert(mob.isBlocking());
+
+  const ItemStack shield = makeShield(0.0f, 150'000'000.0f);
+  mob.setItemSlot(EquipmentSlot::OffHand, shield);
+  mob.startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+  const auto front = DamageSource::fromKind(DamageKind::MobAttack, nullptr,
+                                           nullptr, Vec3{0.0, 0.0, 1.0});
+  assert(!mob.hurtServer(world, front, 6.0f));
+  assert(mob.getItemBySlot(EquipmentSlot::OffHand).damageValue() == 0);
+
+  ServerPlayer player(world, Vec3{0.0, 64.0, 0.0}, "Cooldown");
+  player.creative = false;
+  player.setItemSlot(EquipmentSlot::OffHand, shield);
+  player.startUsingItem(EquipmentSlot::OffHand, shield, 72000);
+  player.cooldowns.tick();
+  mob.setPos({0.0, 64.0, 1.0});
+  const auto attack = DamageSource::fromKind(DamageKind::MobAttack, &mob);
+  assert(!player.hurtServer(world, attack, 6.0f));
+  assert(player.cooldowns.remainingTicks("minecraft:shield") == maxTicks);
+  player.cooldowns.tick();
+  assert(player.cooldowns.remainingTicks("minecraft:shield") == maxTicks - 1);
+}
+
+void testPeacefulStarvationFloor() {
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  world.setDifficulty(Difficulty::Peaceful);
+  world.rules.naturalHealthRegeneration = false;
+  ServerPlayer player(world, Vec3{0.5, 64.0, 0.5}, "PeacefulFloor");
+  player.creative = false;
+  player.setHealth(11.0f);
+  player.foodData.foodLevel = 0;
+  player.foodData.saturationLevel = 0.0f;
+  assert(player.addEffect({MobEffectId::Resistance, 200, 4}));
+  player.foodData.tickTimer = 79;
+  player.tick(world);
+  assert(player.health() == 10.0f);
+  for (int i = 0; i < 80; ++i)
+    player.tick(world);
+  assert(player.health() == 10.0f);
+}
+
+void testCrammingRollAndClimbablePushExclusion() {
+  class PushTester final : public LivingEntity {
+  public:
+    PushTester() : LivingEntity("minecraft:zombie") {}
+    using LivingEntity::pushEntities;
+  };
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  world.rules.maxEntityCramming = 1;
+  auto pusher = std::make_shared<PushTester>();
+  auto candidate = std::make_shared<LivingEntity>("minecraft:zombie");
+  pusher->setPos({0.9, 64.0, 0.5});
+  candidate->setPos({1.1, 64.0, 0.5});
+  world.addEntity(pusher);
+  world.addEntity(candidate);
+
+  world.setBlock({1, 64, 0}, Blocks::LADDER.defaultState(), 18);
+  assert(!world.isEntityPushableBy(*pusher, *candidate));
+  pusher->pushEntities(world);
+  assert(candidate->deltaMovement.lengthSqr() == 0.0);
+  world.setBlock({1, 64, 0}, Blocks::AIR.defaultState(), 18);
+  assert(world.isEntityPushableBy(*pusher, *candidate));
+
+  std::int64_t hitSeed = 0, missSeed = 0;
+  while (Random(hitSeed).nextInt(4) != 0)
+    ++hitSeed;
+  while (Random(missSeed).nextInt(4) == 0)
+    ++missSeed;
+  world.random.setSeed(hitSeed);
+  pusher->getRandom().setSeed(missSeed);
+  const float health = pusher->health();
+  pusher->pushEntities(world);
+  assert(pusher->health() == health);
+  assert(candidate->deltaMovement.lengthSqr() > 0.0);
+  assert(world.random.nextInt(4) == 0);
+
+  pusher->getRandom().setSeed(hitSeed);
+  pusher->pushEntities(world);
+  assert(pusher->health() == health - 6.0f);
+}
+
+void testOwnerlessTntCustomNbtChunkRoundTrip() {
+  World world;
+  world.loadChunk(0, 0);
+  auto tnt = std::make_shared<PrimedTnt>(world, Vec3{0.5, 64.0, 0.5});
+  tnt->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+  nbt::Tag data = nbt::Tag::makeCompound();
+  data.put("value", nbt::Tag::makeInt(42));
+  tnt->extraNbt->put("data", std::move(data));
+  world.addEntity(tnt);
+
+  const auto snapshot = world.snapshotChunkItemEntities(0, 0);
+  assert(!snapshot.hasUnsupported && snapshot.records.size() == 1);
+  std::string error;
+  auto root = entity_codec::emptyEntityRoot(0, 0);
+  assert(entity_codec::patchEntitySequence(root, snapshot.records, error));
+  const auto decoded =
+      entity_codec::decodeEntityChunk(entity_codec::encodeEntityChunk(root));
+  assert(decoded.status == entity_codec::DecodeStatus::Ok);
+  assert(decoded.records.size() == 1);
+  const auto &record =
+      std::get<entity_codec::GeneralEntityData>(decoded.records[0].payload);
+  const auto *restored = record.tag.get("data");
+  assert(restored && restored->get("value"));
+  assert(restored->get("value")->asNumber() == 42);
+}
+
+void testArrowImpactAfterPortalWithoutDestination() {
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -2, 4, 63, -2, 2);
+  world.setBlock({2, 65, 0}, Blocks::STONE.defaultState(), 18);
+  Arrow arrow;
+  arrow.setPos({0.5, 65.5, 0.5});
+  arrow.setDeltaMovement(2.0, 0.0, 0.0);
+  arrow.setAsInsidePortal({1, 65, 0}, PortalKind::NetherPortal);
+
+  // This arrow has no world entity ID, so handling the portal can set a
+  // cooldown but cannot enqueue a transfer.
+  arrow.tick(world);
+  assert(arrow.isOnPortalCooldown());
+  assert(arrow.isInGround());
+  assert(world.takePendingPortalTransfers().empty());
+}
+
+void testResolvedFallProbeAndImpulseDistance() {
+  World world;
+  setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  world.setBlock({0, 64, 0}, Blocks::STONE.defaultState(), 18);
+  world.setBlock({0, 66, 0}, Blocks::COBWEB.defaultState(), 18);
+  ServerPlayer player(world, Vec3{0.5, 67.5, 0.5}, "ResolvedFall");
+  player.creative = false;
+  player.fallDistance = 8.0;
+  // The accepted endpoint lies beyond the cobweb, while the collision-resolved
+  // movement stops just above it.
+  player.applyClientMovement(world, {0.5, 65.0, 0.5}, 0.0f, 0.0f, true,
+                             Vec3{0.0, -0.25, 0.0});
+  assert(player.health() < player.maxHealth());
+
+  player.invulnerableTime = 0;
+  player.setHealth(player.maxHealth());
+  player.setIgnoreFallDamageFromCurrentImpulse(true, {0.5, 70.5, 0.5});
+  assert(player.causeFallDamage(world, 15.0, 1.0f, DamageKind::Fall));
+  assert(player.health() == player.maxHealth() - 2.0f);
+}
+
 } // namespace
 
 int main() {
@@ -1797,5 +2081,14 @@ int main() {
   testTopic2EntityCombatEffectsAndRidingP1Fixes();
   testTrackABRemainingP1AndP2ParityFixes();
   testBatch1Worker2AuditParityFixes();
+  testMinecartTntRetainsOnlySharedCausers();
+  testIndirectMagicPotionKnockback();
+  testPlayerDeathEffectsFireOnce();
+  testBlocksAttacksSaturationAndWear();
+  testPeacefulStarvationFloor();
+  testCrammingRollAndClimbablePushExclusion();
+  testOwnerlessTntCustomNbtChunkRoundTrip();
+  testArrowImpactAfterPortalWithoutDestination();
+  testResolvedFallProbeAndImpulseDistance();
   return 0;
 }

@@ -2,16 +2,26 @@
 #include "tuff/world/entity/ai/control/body_rotation_control.hpp"
 #include "tuff/world/entity/ai/control/jump_control.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/goal.hpp"
 #include "tuff/world/entity/ai/goal/goal_selector.hpp"
+#include "tuff/world/entity/ai/gossip/gossip_container.hpp"
+#include "tuff/world/entity/ai/pathfinder/binary_heap.hpp"
+#include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
 #include "tuff/world/entity/ai/sensing/sensing.hpp"
+#include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -469,6 +479,384 @@ void testBrain() {
   AI_CHECK(brain.runningBehaviorCount() == 0);
 }
 
+class CallbackBehavior final : public Behavior {
+public:
+  CallbackBehavior() : Behavior({}, 100) {}
+
+  std::function<void()> onStart;
+  std::function<void()> onTick;
+  std::function<void()> onStop;
+
+protected:
+  bool canStillUse(World &, LivingEntity &, std::int64_t) override {
+    return true;
+  }
+  void start(World &, LivingEntity &, std::int64_t) override {
+    if (onStart)
+      onStart();
+  }
+  void tick(World &, LivingEntity &, std::int64_t) override {
+    if (onTick)
+      onTick();
+  }
+  void stop(World &, LivingEntity &, std::int64_t) override {
+    if (onStop)
+      onStop();
+  }
+};
+
+void testBrainReentrantChanges() {
+  World world;
+  auto mob = createMob("minecraft:zombie");
+  AI_CHECK(mob != nullptr);
+  Brain brain;
+  int siblingTicks = 0;
+  int replacementStarts = 0;
+  int replacementStops = 0;
+  int lastStops = 0;
+
+  auto first = std::make_unique<CallbackBehavior>();
+  first->onStart = [&] {
+    auto addedDuringStart = std::make_unique<CallbackBehavior>();
+    addedDuringStart->onStart = [] { AI_CHECK(false); };
+    brain.addBehavior(Activity::Core, 0, std::move(addedDuringStart));
+  };
+  first->onTick = [&] {
+    brain.removeAllBehaviors();
+    AI_CHECK(brain.runningBehaviorCount() == 2);
+    auto replacement = std::make_unique<CallbackBehavior>();
+    replacement->onStart = [&] { ++replacementStarts; };
+    replacement->onStop = [&] {
+      ++replacementStops;
+      brain.removeAllBehaviors();
+    };
+    auto last = std::make_unique<CallbackBehavior>();
+    last->onStop = [&] { ++lastStops; };
+    std::vector<std::pair<int, std::unique_ptr<Behavior>>> behaviors;
+    behaviors.emplace_back(0, std::move(replacement));
+    behaviors.emplace_back(1, std::move(last));
+    brain.addActivity(Activity::Core, std::move(behaviors));
+  };
+  auto sibling = std::make_unique<CallbackBehavior>();
+  sibling->onTick = [&] { ++siblingTicks; };
+  brain.addBehavior(Activity::Core, 0, std::move(first));
+  brain.addBehavior(Activity::Core, 1, std::move(sibling));
+
+  brain.tick(world, *mob);
+  AI_CHECK(siblingTicks == 1 && replacementStarts == 0);
+  AI_CHECK(brain.runningBehaviorCount() == 0);
+  brain.tick(world, *mob);
+  AI_CHECK(siblingTicks == 1 && replacementStarts == 1);
+  brain.stopAll(world, *mob);
+  AI_CHECK(replacementStops == 1 && lastStops == 1);
+  AI_CHECK(brain.runningBehaviorCount() == 0);
+}
+
+class CallbackGoal final : public RecordingGoal {
+public:
+  using RecordingGoal::RecordingGoal;
+
+  std::function<void()> onUse;
+  std::function<void()> onStart;
+  std::function<void()> onTick;
+  std::function<void(World &)> onStop;
+
+  bool canUse(World &world) override {
+    if (onUse)
+      onUse();
+    return RecordingGoal::canUse(world);
+  }
+  void start(World &world) override {
+    RecordingGoal::start(world);
+    if (onStart)
+      onStart();
+  }
+  void tick(World &world) override {
+    RecordingGoal::tick(world);
+    if (onTick)
+      onTick();
+  }
+  void stop(World &world) override {
+    RecordingGoal::stop(world);
+    if (onStop)
+      onStop(world);
+  }
+};
+
+void testGoalSelectorReentrantChanges() {
+  World world;
+  GoalSelector selector;
+  int selfTicks = 0;
+  int selfStops = 0;
+  int replacementStops = 0;
+  auto goal = std::make_unique<CallbackGoal>(Goal::Flag::Move);
+  auto *self = goal.get();
+  goal->onUse = [&] { selector.removeGoal(self); };
+  goal->onStart = [&] {
+    auto temporary = std::make_unique<RecordingGoal>(Goal::Flag::Look);
+    const Goal *temporaryGoal = temporary.get();
+    selector.addGoal(0, std::move(temporary));
+    selector.removeAllGoals([&](const Goal &candidate) {
+      return &candidate == temporaryGoal;
+    });
+  };
+  goal->onTick = [&] {
+    ++selfTicks;
+    selector.removeGoal(self, world);
+  };
+  goal->onStop = [&](World &stoppedIn) {
+    AI_CHECK(&stoppedIn == &world);
+    ++selfStops;
+    auto replacement =
+        std::make_unique<CallbackGoal>(Goal::Flag::Move, true, true);
+    replacement->onStop = [&replacementStops](World &) { ++replacementStops; };
+    selector.addGoal(10, std::move(replacement));
+  };
+  selector.addGoal(0, std::move(goal));
+
+  selector.tick(world);
+  AI_CHECK(selfTicks == 1 && selfStops == 1);
+  AI_CHECK(selector.availableGoals().size() == 1);
+  AI_CHECK(!selector.hasRunningGoalWithFlag(Goal::Flag::Move));
+  selector.tick(world);
+  AI_CHECK(selector.hasRunningGoalWithFlag(Goal::Flag::Move));
+  selector.removeGoal(selector.availableGoals().front()->getGoal());
+  AI_CHECK(selector.availableGoals().empty() && replacementStops == 1);
+
+  auto standalone = std::make_unique<CallbackGoal>(Goal::Flag::Move, true, true);
+  auto *standaloneGoal = standalone.get();
+  standalone->onStop = [&replacementStops](World &) { ++replacementStops; };
+  selector.addGoal(0, std::move(standalone));
+  selector.tick(world);
+  standaloneGoal->onTick = [&] {
+    selector.removeAllGoals([](const Goal &) { return true; });
+  };
+  selector.tickRunningGoals(world, false);
+  AI_CHECK(selector.availableGoals().empty() && replacementStops == 2);
+
+  GoalSelector unticked;
+  auto first = std::make_unique<CallbackGoal>(Goal::Flag::Move);
+  auto second = std::make_unique<CallbackGoal>(Goal::Flag::Look);
+  const Goal *firstGoal = first.get();
+  const Goal *secondGoal = second.get();
+  first->onStop = [&](World &) { unticked.removeGoal(secondGoal); };
+  second->onStop = [&](World &stoppedIn) {
+    AI_CHECK(&stoppedIn == &world);
+    ++replacementStops;
+  };
+  unticked.addGoal(0, std::move(first));
+  unticked.addGoal(0, std::move(second));
+  for (const auto &wrapper : unticked.availableGoals())
+    wrapper->start(world);
+  unticked.removeGoal(firstGoal, world);
+  AI_CHECK(unticked.availableGoals().empty() && replacementStops == 3);
+}
+
+void testBinaryHeapStaleIndex() {
+  BinaryHeap heap;
+  Node stale;
+  stale.f = 3.0f;
+  heap.insert(&stale);
+  heap.clear();
+  AI_CHECK(!heap.inOpenSet(&stale));
+  heap.changeCost(&stale, 1.0f);
+  heap.remove(&stale);
+
+  Node current;
+  current.f = 5.0f;
+  heap.insert(&current);
+  AI_CHECK(!heap.inOpenSet(&stale) && heap.inOpenSet(&current));
+  heap.changeCost(&stale, 0.0f);
+  heap.remove(&stale);
+  AI_CHECK(stale.f == 3.0f && current.f == 5.0f);
+  AI_CHECK(heap.size() == 1 && heap.pop() == &current);
+
+  auto released = std::make_unique<Node>();
+  heap.insert(released.get());
+  released.reset();
+  heap.clear();
+  AI_CHECK(heap.isEmpty());
+}
+
+void testStandaloneSwimPathType() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos water{1, 64, 1};
+  const Pos surface = water.relative(Direction::Up);
+  world.setBlock(water, Blocks::WATER.defaultState());
+  world.setBlock(surface, Blocks::WATER.defaultState());
+  auto mob = createMob("minecraft:zombie");
+  AI_CHECK(mob != nullptr);
+  SwimNodeEvaluator swim;
+  NodeEvaluator &evaluator = swim;
+
+  AI_CHECK(swim.getStart() == nullptr);
+  AI_CHECK(evaluator.getPathType(world, *mob, water) == PathType::WATER);
+  AI_CHECK(evaluator.getPathType(world, *mob, surface.relative(Direction::Up)) ==
+           PathType::BREACH);
+  swim.prepare(world, *mob);
+  swim.done();
+  AI_CHECK(swim.getStart() == nullptr);
+  AI_CHECK(swim.getPathType(world, *mob, water) == PathType::WATER);
+}
+
+void testLargeGossipValues() {
+  const EntityUuid target{1, 2, 3, 4};
+  constexpr auto maxValue = std::numeric_limits<std::int32_t>::max();
+  auto saved = nbt::Tag::makeList(10);
+  const auto append = [&](GossipType type, std::int32_t value) {
+    auto entry = nbt::Tag::makeCompound();
+    entry.put("Target", nbt::Tag::makeIntArray({1, 2, 3, 4}));
+    entry.put("Type", nbt::Tag::makeString(gossipTypeName(type)));
+    entry.put("Value", nbt::Tag::makeInt(value));
+    saved.asList().push_back(std::move(entry));
+  };
+  append(GossipType::Trading, maxValue);
+  append(GossipType::MajorPositive, maxValue);
+
+  GossipContainer gossip;
+  gossip.load(saved);
+  AI_CHECK(gossip.getReputation(target) == -6);
+  AI_CHECK(gossip.getCountForType(GossipType::MajorPositive, [](double value) {
+    return value == maxValue - 4;
+  }) == 1);
+
+  Random random(123);
+  GossipContainer recipient;
+  recipient.transferFrom(gossip, random, 1);
+  AI_CHECK(recipient.empty());
+  gossip.add(target, GossipType::MajorPositive, 1);
+  AI_CHECK(gossip.getReputation(target) == maxValue);
+  recipient.transferFrom(gossip, random, 1);
+  AI_CHECK(recipient.getReputation(target) == maxValue - 20);
+  gossip.remove(target, GossipType::Trading,
+                std::numeric_limits<std::int32_t>::min());
+  AI_CHECK(gossip.empty());
+
+  constexpr std::int32_t largeRange = 1'500'000'000;
+  saved.asList().clear();
+  append(GossipType::Trading, largeRange);
+  gossip.load(saved);
+  recipient.clear();
+  Random rejectingRandom(0);
+  recipient.transferFrom(gossip, rejectingRandom, 1);
+  AI_CHECK(recipient.getReputation(target) == largeRange - 20);
+}
+
+int countDroppedItems(const World &world, std::string_view itemId) {
+  int count = 0;
+  for (const auto &entity : world.entities) {
+    if (const auto *drop = dynamic_cast<const ItemEntity *>(entity.get());
+        drop && !drop->isRemoved() && drop->item.is(itemId)) {
+      count += drop->item.count;
+    }
+  }
+  return count;
+}
+
+void testItemFrameSupportDrops() {
+  const auto checkDrops = [](bool glow, bool entityDrops, float dropChance) {
+    World world;
+    world.loadChunk(0, 0);
+    world.rules.entityDrops = entityDrops;
+    const Pos attach{1, 64, 1};
+    const Pos support = attach.relative(Direction::West);
+    world.setBlock(support, Blocks::STONE.defaultState());
+    std::shared_ptr<ItemFrame> frame;
+    if (glow)
+      frame = std::make_shared<GlowItemFrame>(attach, Direction::East);
+    else
+      frame = std::make_shared<ItemFrame>(attach, Direction::East);
+    frame->dropChance = dropChance;
+    world.addEntity(frame);
+    frame->setFramedItem(world, itemStack(Items::LEAD, 1));
+    AI_CHECK(frame->survives(world));
+    world.setBlock(support, Blocks::AIR.defaultState());
+
+    for (int tick = 0; tick < 220; ++tick)
+      frame->tick(world);
+    AI_CHECK(frame->isRemoved() && frame->framedItem().empty());
+    AI_CHECK(countDroppedItems(world, frame->frameItemId()) ==
+             static_cast<int>(entityDrops));
+    AI_CHECK(countDroppedItems(world, "minecraft:lead") ==
+             static_cast<int>(entityDrops && dropChance == 1.0f));
+  };
+  checkDrops(false, true, 1.0f);
+  checkDrops(true, true, 1.0f);
+  checkDrops(false, true, 0.0f);
+  checkDrops(true, false, 1.0f);
+}
+
+void testLeashKnotDetachesAllMobs() {
+  World world;
+  world.loadChunk(0, 0);
+  world.rules.entityDrops = true;
+  auto knot = LeashFenceKnotEntity::createKnot(world, Pos{1, 64, 1});
+  auto first = createMob("minecraft:cow");
+  auto second = createMob("minecraft:cow");
+  AI_CHECK(first && second);
+  first->setPos({1.5, 64.0, 1.5});
+  second->setPos({2.5, 64.0, 1.5});
+  world.addEntity(first);
+  world.addEntity(second);
+  first->setLeashedTo(*knot);
+  second->setLeashHolderUuid(knot->uuid);
+  world.entities.shrink_to_fit();
+
+  AI_CHECK(knot->hurt(world, DamageKind::Generic, 1.0f));
+  AI_CHECK(knot->isRemoved());
+  AI_CHECK(!first->isLeashed() && !first->hasLeash() && !second->isLeashed());
+  AI_CHECK(countDroppedItems(world, "minecraft:lead") == 2);
+}
+
+class CountingMeleeGoal final : public MeleeAttackGoal {
+public:
+  using MeleeAttackGoal::MeleeAttackGoal;
+  using MeleeAttackGoal::getAttackInterval;
+  using MeleeAttackGoal::getTicksUntilNextAttack;
+
+  int pathDelay() const noexcept { return ticksUntilNextPathRecalculation_; }
+  int attacks = 0;
+
+protected:
+  void checkAndPerformAttack(World &world, LivingEntity &target) override {
+    if (canPerformAttack(world, target)) {
+      resetAttackCooldown();
+      ++attacks;
+    }
+  }
+};
+
+void testMeleeAttackCooldown() {
+  World world;
+  world.loadChunk(0, 0);
+  auto attacker =
+      std::dynamic_pointer_cast<PathfinderMob>(createMob("minecraft:zombie"));
+  auto target = createMob("minecraft:cow");
+  AI_CHECK(attacker && target);
+  attacker->setPos({1.5, 64.0, 1.5});
+  target->setPos({2.0, 64.0, 1.5});
+  world.addEntity(attacker);
+  world.addEntity(target);
+  attacker->setTarget(target);
+
+  CountingMeleeGoal goal(*attacker, 1.0, true);
+  goal.start(world);
+  Random expectedRandom = world.random;
+  const int basePathDelay = 4 + expectedRandom.nextInt(7);
+  goal.tick(world);
+  AI_CHECK(goal.pathDelay() == basePathDelay ||
+           goal.pathDelay() == basePathDelay + 15);
+  AI_CHECK(goal.getAttackInterval() == 20);
+  AI_CHECK(goal.attacks == 1 && goal.getTicksUntilNextAttack() == 20);
+  for (int tick = 1; tick < 20; ++tick) {
+    goal.tick(world);
+    AI_CHECK(goal.attacks == 1);
+  }
+  goal.tick(world);
+  AI_CHECK(goal.attacks == 2);
+}
+
 } // namespace
 
 int main() {
@@ -478,5 +866,13 @@ int main() {
   testBodyRotationControl();
   testSensing();
   testBrain();
+  testBrainReentrantChanges();
+  testGoalSelectorReentrantChanges();
+  testBinaryHeapStaleIndex();
+  testStandaloneSwimPathType();
+  testLargeGossipValues();
+  testItemFrameSupportDrops();
+  testLeashKnotDetachesAllMobs();
+  testMeleeAttackCooldown();
   return 0;
 }

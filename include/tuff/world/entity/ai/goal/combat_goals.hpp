@@ -35,16 +35,16 @@ public:
 
 protected:
   virtual void checkAndPerformAttack(World &world, LivingEntity &target);
-  void resetAttackCooldown() noexcept {
-    ticksUntilNextAttack_ = adjustedTickDelay(kAttackInterval);
+  void resetAttackCooldown() {
+    ticksUntilNextAttack_ = getAttackInterval();
   }
   bool isTimeToAttack() const noexcept { return ticksUntilNextAttack_ <= 0; }
   bool canPerformAttack(World &world, const LivingEntity &target);
   int getTicksUntilNextAttack() const noexcept {
     return ticksUntilNextAttack_;
   }
-  int getAttackInterval() const noexcept {
-    return adjustedTickDelay(kAttackInterval);
+  int getAttackInterval() const {
+    return effectiveTickDelay(kAttackInterval);
   }
 
   PathfinderMob &mob_;

@@ -7,6 +7,8 @@
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 namespace tuff {
@@ -31,14 +33,46 @@ bool startContainsPos(const worldgen::StructureStart &start, Pos pos,
   return start.calculateBoundingBox().isInside(pos.x, pos.y, pos.z);
 }
 
+std::optional<int>
+validatedTotalWeight(const std::vector<worldgen::MobSpawnerData> &entries) {
+  std::int64_t total = 0;
+  for (const worldgen::MobSpawnerData &entry : entries) {
+    if (entry.weight < 0)
+      return std::nullopt;
+    total += entry.weight;
+    if (total > std::numeric_limits<std::int32_t>::max())
+      return std::nullopt;
+  }
+  return static_cast<int>(total);
+}
+
 } // namespace
+
+namespace spawning_detail {
+
+int nextIntForSpawn(Random &random, int bound) {
+  if ((bound & (bound - 1)) == 0)
+    return random.nextInt(bound);
+
+  // A full-width draw advances the same LCG step as Java's next(31).
+  int bits;
+  int value;
+  do {
+    bits = static_cast<int>(static_cast<std::uint32_t>(random.nextInt()) >> 1);
+    value = bits % bound;
+  } while (static_cast<std::int64_t>(bits) - value + (bound - 1) >
+           std::numeric_limits<std::int32_t>::max());
+  return value;
+}
+
+} // namespace spawning_detail
 
 WeightedSpawnList::WeightedSpawnList(std::vector<worldgen::MobSpawnerData> entries)
     : entries_(std::move(entries)) {
-  // WeightedList 构造器：totalWeight = WeightedRandom.getTotalWeight(items, Weighted::weight)，
-  // 权重为 0 的条目仍保留在 items 里，但总权重为 0 时整表视为空。
-  for (const worldgen::MobSpawnerData &entry : entries_)
-    totalWeight_ += entry.weight;
+  if (const auto total = validatedTotalWeight(entries_))
+    totalWeight_ = *total;
+  else
+    entries_.clear();
 }
 
 const WeightedSpawnList &WeightedSpawnList::empty() {
@@ -97,17 +131,17 @@ bool isInNetherFortressBoundsCached(World &world, Pos pos, MobCategory category,
 std::optional<worldgen::MobSpawnerData>
 weightedSpawnListGetRandom(const std::vector<worldgen::MobSpawnerData> &entries,
                            Random &random) {
-  int totalWeight = 0;
-  for (const worldgen::MobSpawnerData &entry : entries)
-    totalWeight += entry.weight;
-  return sampleWeighted(entries, totalWeight,
-                        [&random](int bound) { return random.nextInt(bound); });
+  const int totalWeight = validatedTotalWeight(entries).value_or(0);
+  return sampleWeighted(entries, totalWeight, [&random](int bound) {
+    return spawning_detail::nextIntForSpawn(random, bound);
+  });
 }
 
 std::optional<worldgen::MobSpawnerData>
 WeightedSpawnList::getRandom(Random &random) const {
-  return sampleWeighted(entries_, totalWeight_,
-                        [&random](int bound) { return random.nextInt(bound); });
+  return sampleWeighted(entries_, totalWeight_, [&random](int bound) {
+    return spawning_detail::nextIntForSpawn(random, bound);
+  });
 }
 
 std::optional<worldgen::MobSpawnerData>

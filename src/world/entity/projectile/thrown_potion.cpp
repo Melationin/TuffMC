@@ -162,7 +162,8 @@ void ThrownPotion::onHitAsWater(World &world) {
       if (distSqr < kSplashRangeSq) {
         if (living->isSensitiveToWater()) {
           living->hurtServer(
-              world, DamageSource::fromKind(DamageKind::Magic, owner, this),
+              world,
+              DamageSource::fromKind(DamageKind::IndirectMagic, owner, this),
               1.0f);
         }
         if (living->isOnFire() && living->isAlive()) {

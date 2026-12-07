@@ -200,7 +200,7 @@ void FallingBlockEntity::tick(World &world) {
   if (isConcrete && deltaMovement.lengthSqr() > 1.0) {
     // Matches FallingBlockEntity.java:166-173: combined COLLIDER + SOURCE_ONLY clip
     // so an earlier dry solid collider wins over a later water source.
-    const auto hit = world.clipBlockAndSourceFluid(oldPosition, position);
+    const auto hit = world.clipBlockAndSourceFluid(oldPosition, position, this);
     if (hit.hit &&
         entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(hit.pos)))) {
       pos = hit.pos;

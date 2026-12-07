@@ -604,7 +604,6 @@ ExplosionResult World::explode(
         float prevResistance = 0.0f;
         std::uint32_t prevStateId = airState().id();
         bool prevAir = true;
-        bool prevFluid = false;
         bool prevHasResistance = false;
         while (remainingPower > 0) {
           const int blockX = floorToInt(xp);
@@ -622,7 +621,6 @@ ExplosionResult World::explode(
               prevResistance = 0.0f;
               prevStateId = airState().id();
               prevAir = true;
-              prevFluid = false;
               prevHasResistance = false;
             } else {
               const Pos pos{blockX, blockY, blockZ};
@@ -682,7 +680,6 @@ ExplosionResult World::explode(
               prevResistance = cached.resistance;
               prevStateId = cached.stateId;
               prevAir = cached.air;
-              prevFluid = cached.fluid;
               prevHasResistance = cached.hasResistance;
             }
           }
@@ -927,11 +924,6 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
     // 2. ServerExplosion.hurtEntities (ServerExplosion.java:171-211) BEFORE
     //    interacting with blocks so block triggers cannot change exposure.
     LivingEntity *const indirectSource = indirectExplosionSource(*this, source);
-    Entity *redirectOwner = indirectSource;
-    if (!redirectOwner) {
-      if (auto *srcProj = dynamic_cast<Projectile *>(source))
-        redirectOwner = srcProj->getOwner(*this);
-    }
     if (radius >= 1.0e-5f) {
       const double doubleRadius = static_cast<double>(radius) * 2.0;
       const double maxDistSqrGuard =
@@ -981,8 +973,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         entity->push(knockback);
         if (hasTag(entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
           if (auto *proj = dynamic_cast<Projectile *>(entity)) {
-            if (redirectOwner != nullptr)
-              proj->setOwner(redirectOwner);
+            proj->setOwner(indirectSource);
           }
         } else if (sp && !sp->isSpectator() && (!sp->creative || !sp->flying)) {
           result.hitPlayers.push_back({sp->id, knockback});

@@ -106,11 +106,11 @@ struct MerchantOffer {
   bool isOutOfStock() const noexcept { return uses >= maxUses; }
   void setToOutOfStock() noexcept { uses = maxUses; }
   bool needsRestock() const noexcept { return uses > 0; }
-  void increaseUses() noexcept { ++uses; }
+  void increaseUses() noexcept;
   void resetUses() noexcept { uses = 0; }
-  void updateDemand() noexcept { demand = demand + uses - (maxUses - uses); }
+  void updateDemand() noexcept;
   void resetSpecialPriceDiff() noexcept { specialPriceDiff = 0; }
-  void addToSpecialPriceDiff(int delta) noexcept { specialPriceDiff += delta; }
+  void addToSpecialPriceDiff(int delta) noexcept;
 
   bool satisfiedBy(const ItemStack &a, const ItemStack &b) const;
   bool take(ItemStack &a, ItemStack &b) const;

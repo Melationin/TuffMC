@@ -10,6 +10,10 @@
 #include <random>
 
 namespace tuff {
+namespace entity_codec {
+bool isTntGeneralRecord(const nbt::Tag &entry);
+}
+
 std::array<std::int32_t, 4> generateEntityUuid() {
   static thread_local std::mt19937_64 generator([] {
     std::random_device device;
@@ -190,6 +194,15 @@ void World::queuePortalTransfer(const Entity &entity, Pos entryPos,
                                 PortalKind kind) {
   if (entity.id > 0)
     pendingPortalTransferIds_.push_back({entity.id, entryPos, kind});
+}
+bool World::hasPendingPortalTransfer(int entityId) const noexcept {
+  if (entityId <= 0)
+    return false;
+  for (const auto &entry : pendingPortalTransferIds_) {
+    if (entry.entityId == entityId)
+      return true;
+  }
+  return false;
 }
 std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   std::vector<PendingPortalTransfer> out;
@@ -470,10 +483,18 @@ bool World::visitEntitiesOfTypes(const Aabb &box,
       });
   return completed;
 }
+namespace {
+bool isClimbingForPush(World &world, const Entity &entity) {
+  const auto *living = dynamic_cast<const LivingEntity *>(&entity);
+  return living && const_cast<LivingEntity *>(living)->onClimbable(world);
+}
+} // namespace
+
 bool World::isEntityPushableBy(const Entity &pusher,
                                const Entity &candidate) const {
   if (candidate.isRemoved() || candidate.isSpectator() ||
-      !candidate.isPushable()) {
+      !candidate.isPushable() ||
+      isClimbingForPush(const_cast<World &>(*this), candidate)) {
     return false;
   }
   const bool hasTeams =
@@ -592,10 +613,8 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
         // Matches LivingEntity.isPushable (LivingEntity.java:3295-3298):
         // living entities currently climbing a ladder/vine/scaffolding are not
         // pushable and do not count toward maxEntityCramming.
-        if (auto *otherLiving = dynamic_cast<LivingEntity *>(other)) {
-          if (!otherLiving->isPushable() || otherLiving->onClimbable(*this))
-            continue;
-        }
+        if (!other->isPushable() || isClimbingForPush(*this, *other))
+          continue;
         if (!isTeamPushAllowed(*other))
           continue;
         if (stackCount < kStackCandidates)
@@ -771,12 +790,12 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
            (e.extraNbt && e.extraNbt->isCompound() &&
             !e.extraNbt->asCompound().empty());
   };
-  const auto encodeGeneral =
-      [&](const Entity &e, const char *label) -> bool {
+  const auto makeGeneralRecord = [&](const Entity &e, const char *label)
+      -> std::optional<entity_codec::GeneralEntityData> {
     if (e.uuid == entity_codec::EntityUuid{}) {
       result.hasUnsupported = true;
       result.detail = std::string(label) + " has no persistable UUID";
-      return false;
+      return std::nullopt;
     }
     std::string error;
     nbt::Tag tag = entity_codec::encodeEntityNbt(e, error);
@@ -784,13 +803,19 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.hasUnsupported = true;
       result.detail =
           std::string(label) + " is not safely encodable: " + error;
-      return false;
+      return std::nullopt;
     }
     entity_codec::GeneralEntityData record;
     record.uuid = e.uuid;
     record.pos = {e.position.x, e.position.y, e.position.z};
     record.tag = std::move(tag);
-    result.records.emplace_back(std::move(record));
+    return record;
+  };
+  const auto encodeGeneral = [&](const Entity &e, const char *label) {
+    auto record = makeGeneralRecord(e, label);
+    if (!record)
+      return false;
+    result.records.emplace_back(std::move(*record));
     return true;
   };
   const auto entities =
@@ -803,9 +828,13 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       continue;
     if (const auto *tnt = dynamic_cast<const PrimedTnt *>(entity)) {
       if (tnt->ownerUuid().has_value() || hasCustomGeneralBase(*tnt)) {
-        if (!encodeGeneral(*tnt, "tnt"))
+        auto record = makeGeneralRecord(*tnt, "tnt");
+        if (!record)
           return result;
-        continue;
+        if (entity_codec::isTntGeneralRecord(record->tag)) {
+          result.records.emplace_back(std::move(*record));
+          continue;
+        }
       }
       if (tnt->uuid == entity_codec::EntityUuid{} || tnt->usedPortal ||
           tnt->airSupply() != 300 ||
@@ -2329,7 +2358,8 @@ BlockHitResult World::clipBlockIncludingBorder(Vec3 from, Vec3 to,
   return hitResult;
 }
 
-BlockHitResult World::clipBlockAndSourceFluid(Vec3 from, Vec3 to) {
+BlockHitResult World::clipBlockAndSourceFluid(Vec3 from, Vec3 to,
+                                              const Entity *entity) {
   // Matches BlockGetter.clip (BlockGetter.java:65-82) with
   // ClipContext.Block.COLLIDER + ClipContext.Fluid.SOURCE_ONLY
   // (FallingBlockEntity.java:162-173): test both block collision shape and
@@ -2345,6 +2375,8 @@ BlockHitResult World::clipBlockAndSourceFluid(Vec3 from, Vec3 to) {
   const double toX = to.x + rawX * 1.0e-7;
   const double toY = to.y + rawY * 1.0e-7;
   const double toZ = to.z + rawZ * 1.0e-7;
+  const CollisionContext ctx =
+      entity ? CollisionContext::of(entity) : CollisionContext::empty();
 
   const auto hits = [&](int x, int y, int z) -> std::optional<BlockHitResult> {
     ++diag.clipCells;
@@ -2352,8 +2384,12 @@ BlockHitResult World::clipBlockAndSourceFluid(Vec3 from, Vec3 to) {
     const BlockState state = getBlock(p);
     std::optional<BoxHitInfo> bestBlock;
     if (!state.isAir()) {
-      VoxelShape moving;
-      const VoxelShape &shape = shapeAt(*this, p, state, moving);
+      VoxelShape dynamicShape;
+      const VoxelShape &shape =
+          isContextualCollisionBlock(state)
+              ? (dynamicShape = collisionShape(*this, p, state, ctx),
+                 dynamicShape)
+              : shapeAt(*this, p, state, dynamicShape);
       for (const auto &b : shape) {
         if (auto info =
                 clipSegmentBox(from, to, b.x0 / 16.0 + x, b.y0 / 16.0 + y,

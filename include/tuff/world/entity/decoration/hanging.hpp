@@ -21,6 +21,7 @@ public:
 
 protected:
   virtual Aabb calculateBoundingBox(Pos pos, Direction direction) const;
+  virtual void dropItem(World &world);
   void recalculateBoundingBox();
 
   Pos attachPos_{};
@@ -44,6 +45,7 @@ public:
                                      bool &unsupported,
                                      std::string &error) override;
   bool isPickable() const override { return true; }
+  bool survives(World &world) const override;
   bool interact(World &world, ServerPlayer &player) override;
   bool interact(World &world, ServerPlayer &player, bool offhand);
   bool hurt(World &world, DamageKind kind, float damage) override;
@@ -64,8 +66,10 @@ public:
 protected:
   ItemFrame(std::string typeName, Pos attachPos, Direction direction);
   Aabb calculateBoundingBox(Pos pos, Direction direction) const override;
+  void dropItem(World &world) override;
 
 private:
+  void dropFrameItems(World &world, bool includeFrame);
   ItemStack framedItem_;
   int rotation_ = 0;
 };

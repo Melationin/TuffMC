@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <numbers>
@@ -173,13 +174,17 @@ void WanderingTraderSpawner::tick(World &world, bool spawnEnemies,
   if (--tickDelay_ > 0)
     return;
   tickDelay_ = 1200;
-  spawnDelay_ -= 1200;
+  // SavedData accepts the full Java int range. Wrap before testing or clamping.
+  spawnDelay_ =
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(spawnDelay_) - 1200u);
   dirty_ = true;
   if (spawnDelay_ > 0)
     return;
   spawnDelay_ = 24000;
   const int chanceToSpawn = spawnChance_;
-  spawnChance_ = std::clamp(spawnChance_ + 25, 25, 75);
+  const auto nextChance =
+      static_cast<std::int32_t>(static_cast<std::uint32_t>(chanceToSpawn) + 25u);
+  spawnChance_ = std::clamp(nextChance, 25, 75);
   dirty_ = true;
   ++stats.traderDelayAttempts;
   if (world.random.nextInt(100) <= chanceToSpawn) {

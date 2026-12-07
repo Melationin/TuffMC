@@ -139,11 +139,10 @@ void ExperienceOrb::followNearbyPlayer(World &world) {
   // Matches ExperienceOrb.followNearbyPlayer (ExperienceOrb.java:154-174).
   auto locked = followingPlayer_.lock();
   if (!locked || locked->isRemoved() || locked->isSpectator() ||
-      locked->isDeadOrDying() || locked->distanceToSqr(*this) > 64.0 ||
-      (locked->lastWorldPtr() != nullptr && locked->lastWorldPtr() != &world)) {
+      locked->distanceToSqr(*this) > 64.0) {
     Entity *nearest = world.getNearestPlayer(*this, 8.0);
     auto *sp = dynamic_cast<ServerPlayer *>(nearest);
-    if (sp && !sp->isRemoved() && !sp->isSpectator() && !sp->isDeadOrDying()) {
+    if (sp && sp->isAlive() && !sp->isSpectator()) {
       if (auto shared = std::dynamic_pointer_cast<ServerPlayer>(
               sp->weak_from_this().lock())) {
         followingPlayer_ = shared;

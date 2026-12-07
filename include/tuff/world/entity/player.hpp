@@ -56,8 +56,8 @@ public:
   std::function<void(std::string_view itemId, int ticks)> onCooldownChanged;
 
 private:
-  int tickCount_ = 0;
-  phmap::flat_hash_map<std::string, int, AnkerlStringHash, std::equal_to<>>
+  std::int64_t tickCount_ = 0;
+  phmap::flat_hash_map<std::string, std::int64_t, AnkerlStringHash, std::equal_to<>>
       endTicks_;
 };
 
@@ -228,7 +228,8 @@ public:
 
   /// 根据客户端权威移动数据包更新位置与朝向，并沿移动轨迹执行踩踏方块、方块内效果与实体拾取检查。
   void applyClientMovement(World &world, Vec3 pos, float newYaw, float newPitch,
-                           bool onGroundNow);
+                           bool onGroundNow,
+                           std::optional<Vec3> resolvedMovement = std::nullopt);
 
   /// 以只读方式按玩家碰撞箱与当前位置计算位移 `delta` 的碰撞解析结果，不修改实体位置或速度。
   Vec3 resolveMoveCollision(World &world, Vec3 delta);

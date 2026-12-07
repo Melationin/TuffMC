@@ -6,10 +6,11 @@
 
 #include "tuff/world/entity/ai/goal/goal.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <deque>
 #include <memory>
+#include <variant>
 #include <vector>
 
 namespace tuff {
@@ -27,16 +28,13 @@ public:
   void removeGoal(const Goal *goal, World &world);
 
   template <class Predicate> void removeAllGoals(Predicate &&predicate) {
-    auto it = std::remove_if(
-        availableGoals_.begin(), availableGoals_.end(),
-        [&](const std::unique_ptr<WrappedGoal> &wrapped) {
-          if (wrapped && predicate(*wrapped->getGoal())) {
-            releaseLockedFlagsFor(wrapped.get());
-            return true;
-          }
-          return false;
-        });
-    availableGoals_.erase(it, availableGoals_.end());
+    // Evaluate the predicate while its captures are still alive.
+    dispatch([&] {
+      for (Goal *goal : goalsAfterPendingChanges()) {
+        if (predicate(*goal))
+          removeGoal(goal);
+      }
+    });
   }
 
   void clear();
@@ -59,6 +57,40 @@ public:
   bool hasRunningGoalWithFlag(Goal::Flag flag) const noexcept;
 
 private:
+  struct Removal {
+    const Goal *goal; // Null means clear the selector.
+    World *world;
+  };
+  using GoalChange = std::variant<std::unique_ptr<WrappedGoal>, Removal>;
+
+  template <class Callback>
+  void dispatch(Callback &&callback, World *world = nullptr) {
+    World *previousWorld = dispatchWorld_;
+    if (world)
+      dispatchWorld_ = world;
+    ++dispatchDepth_;
+    try {
+      callback();
+      if (dispatchDepth_ == 1)
+        applyPendingChanges();
+    } catch (...) {
+      dispatchWorld_ = previousWorld;
+      if (--dispatchDepth_ == 0)
+        pendingChanges_.clear();
+      throw;
+    }
+    --dispatchDepth_;
+    dispatchWorld_ = previousWorld;
+  }
+
+  World *removalWorld() const noexcept {
+    return dispatchWorld_ ? dispatchWorld_ : lastTickWorld_;
+  }
+  void queueRemoval(const Goal *goal, World *world);
+  void applyPendingChanges();
+  std::vector<Goal *> goalsAfterPendingChanges() const;
+  void tickGoals(World &world);
+
   static constexpr std::array<Goal::Flag, kFlagCount> kAllFlags{
       Goal::Flag::Move, Goal::Flag::Look, Goal::Flag::Jump, Goal::Flag::Target};
 
@@ -71,6 +103,10 @@ private:
 
   std::array<WrappedGoal *, kFlagCount> lockedFlags_{};
   std::vector<std::unique_ptr<WrappedGoal>> availableGoals_;
+  std::deque<GoalChange> pendingChanges_;
+  std::size_t dispatchDepth_ = 0;
+  World *dispatchWorld_ = nullptr;
+  World *lastTickWorld_ = nullptr;
   GoalFlags disabledFlags_ = 0;
 };
 

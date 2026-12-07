@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 
 namespace tuff {
@@ -305,8 +306,9 @@ void Slime::addAdditionalSaveData(nbt::Tag &compound) const {
 }
 
 void Slime::readAdditionalSaveData(const nbt::Tag &compound) {
-  if (auto sz = entity_nbt::integerField(compound, "Size"))
-    setSize(static_cast<int>(*sz) + 1, false);
+  if (const auto rawSize = entity_nbt::integerField(compound, "Size"))
+    setSize(static_cast<std::int32_t>(static_cast<std::uint32_t>(*rawSize) + 1u),
+            false);
   Mob::readAdditionalSaveData(compound);
 }
 

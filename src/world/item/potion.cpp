@@ -322,7 +322,9 @@ void applyPotionEffects(World &world, LivingEntity &target,
         // sleeping targets still wake up.
         target.hurtServer(
             world,
-            DamageSource::fromKind(DamageKind::Magic, causing, source),
+            source ? DamageSource::fromKind(DamageKind::IndirectMagic,
+                                            indirectSource, source)
+                   : DamageSource::fromKind(DamageKind::Magic),
             static_cast<float>(amount));
       }
     } else if (mobEffectDef(effect.effect).instantaneous) {

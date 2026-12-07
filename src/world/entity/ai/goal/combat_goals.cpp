@@ -119,7 +119,7 @@ void MeleeAttackGoal::tick(World &world) {
       ticksUntilNextPathRecalculation_ += 15;
     }
     ticksUntilNextPathRecalculation_ =
-        adjustedTickDelay(ticksUntilNextPathRecalculation_);
+        effectiveTickDelay(ticksUntilNextPathRecalculation_);
   }
 
   ticksUntilNextAttack_ = std::max(ticksUntilNextAttack_ - 1, 0);

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
+#include <vector>
 
 namespace tuff {
 namespace {
@@ -86,10 +88,14 @@ void HangingEntity::tick(World &world) {
     checkInterval_ = 0;
     if (!isRemoved() && !survives(world)) {
       discard();
-      if (world.rules.entityDrops)
-        spawnAtLocation(world, itemStack(typeName(), 1));
+      dropItem(world);
     }
   }
+}
+
+void HangingEntity::dropItem(World &world) {
+  if (world.rules.entityDrops)
+    spawnAtLocation(world, itemStack(typeName(), 1));
 }
 
 void HangingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -153,6 +159,10 @@ GlowItemFrame::GlowItemFrame(Pos attachPos, Direction direction)
 
 Aabb ItemFrame::calculateBoundingBox(Pos pos, Direction direction) const {
   return hangingWallBox(pos, direction);
+}
+
+bool ItemFrame::survives(World &world) const {
+  return fixed || HangingEntity::survives(world);
 }
 
 void ItemFrame::syncDataFields() {
@@ -234,26 +244,31 @@ bool ItemFrame::interact(World &world, ServerPlayer &player, bool offhand) {
 }
 
 bool ItemFrame::hurt(World &world, DamageKind kind, float) {
-  if (fixed)
+  if (fixed || isRemoved())
     return false;
   if (kind != DamageKind::Explosion && !framedItem_.empty()) {
-    if (world.rules.entityDrops)
-      spawnAtLocation(world, framedItem_);
-    setFramedItem(world, {});
+    dropFrameItems(world, false);
     setRotation(world, 0);
-    return true;
-  }
-  if (!isRemoved()) {
+  } else {
     discard();
-    if (world.rules.entityDrops) {
-      if (!framedItem_.empty())
-        spawnAtLocation(world, framedItem_);
-      spawnAtLocation(world, itemStack(std::string(frameItemId()), 1));
-    }
-    world.updateNeighbourForOutputSignal(attachPos_,
-                                         world.getBlock(attachPos_).block());
+    dropItem(world);
   }
   return true;
+}
+
+void ItemFrame::dropItem(World &world) {
+  dropFrameItems(world, true);
+}
+
+void ItemFrame::dropFrameItems(World &world, bool includeFrame) {
+  ItemStack displayed = std::move(framedItem_);
+  setFramedItem(world, {});
+  if (!world.rules.entityDrops)
+    return;
+  if (includeFrame)
+    spawnAtLocation(world, itemStack(std::string(frameItemId()), 1));
+  if (!displayed.empty() && world.random.nextFloat() < dropChance)
+    spawnAtLocation(world, displayed);
 }
 
 void ItemFrame::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -631,18 +646,26 @@ bool LeashFenceKnotEntity::survives(World &world) const {
 }
 
 void LeashFenceKnotEntity::detachAllLeashes(World &world, bool dropLeads) {
-  for (const auto &ent : world.entities) {
-    if (!ent || ent->isRemoved())
+  const auto attachedToKnot = [this](const Entity &entity) {
+    if (entity.isRemoved())
+      return false;
+    if (const auto holder = entity.getLeashHolder())
+      return holder.get() == this;
+    const auto *mob = dynamic_cast<const Mob *>(&entity);
+    return mob && mob->isLeashed() && mob->leashHolderUuid() == uuid;
+  };
+
+  std::vector<std::shared_ptr<Entity>> attached;
+  for (const auto &entity : world.entities) {
+    if (entity && attachedToKnot(*entity))
+      attached.push_back(entity);
+  }
+  for (const auto &entity : attached) {
+    if (!attachedToKnot(*entity))
       continue;
-    auto *mob = dynamic_cast<Mob *>(ent.get());
-    if (!mob || !mob->isLeashed())
-      continue;
-    if (mob->leashHolderUuid() == uuid) {
-      mob->setLeashed(false);
-      if (dropLeads && world.rules.entityDrops) {
-        mob->spawnAtLocation(world, itemStack(Items::LEAD, 1));
-      }
-    }
+    entity->removeLeash(world);
+    if (dropLeads && world.rules.entityDrops)
+      entity->spawnAtLocation(world, itemStack(Items::LEAD, 1));
   }
 }
 

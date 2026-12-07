@@ -257,8 +257,10 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
       id == "minecraft:thrown") {
     return DamageKind::Projectile;
   }
-  if (id == "minecraft:magic" || id == "minecraft:indirect_magic" ||
-      id == "minecraft:dragon_breath" || id == "minecraft:sonic_boom") {
+  if (id == "minecraft:indirect_magic")
+    return DamageKind::IndirectMagic;
+  if (id == "minecraft:magic" || id == "minecraft:dragon_breath" ||
+      id == "minecraft:sonic_boom") {
     return DamageKind::Magic;
   }
   if (id == "minecraft:fall" || id == "minecraft:stalagmite") {
@@ -452,12 +454,10 @@ void PlayerFoodData::tick(World &world, ServerPlayer &player, bool naturalRegen,
       const Difficulty difficulty =
           peaceful ? Difficulty::Peaceful
                    : (hardDifficulty ? Difficulty::Hard : world.difficulty);
-      // Matches FoodData.tick (FoodData.java:60-67): Easy stops at 10.0f,
-      // Normal stops at 1.0f, Hard starves to death, Peaceful does not starve.
+      // Matches FoodData.tick (FoodData.java:60-67).
       const bool canStarve =
-          (difficulty == Difficulty::Hard && player.health() > 0.0f) ||
-          (difficulty == Difficulty::Normal && player.health() > 1.0f) ||
-          (difficulty == Difficulty::Easy && player.health() > 10.0f);
+          player.health() > 10.0f || difficulty == Difficulty::Hard ||
+          (player.health() > 1.0f && difficulty == Difficulty::Normal);
       if (canStarve) {
         player.hurtServer(world, DamageSource::fromKind(DamageKind::Starve),
                           1.0f);
@@ -525,7 +525,7 @@ int ItemCooldowns::remainingTicks(std::string_view itemId) const {
   const auto it = endTicks_.find(itemId);
   if (it == endTicks_.end() || it->second <= tickCount_)
     return 0;
-  return it->second - tickCount_;
+  return static_cast<int>(it->second - tickCount_);
 }
 
 void ItemCooldowns::addCooldown(std::string itemId, int ticks) {
@@ -1284,6 +1284,7 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
                                    float newPitch) {
   dead_ = false;
   deathTime = 0;
+  deathEffectsTriggered_ = false;
   fallFlyTicks = 0;
   setHealth(maxHealth());
   setAbsorptionAmount(0.0f);
@@ -1529,9 +1530,9 @@ void ServerPlayer::die(World &world, const DamageSource &source) {
     onDied(source);
 }
 
-void ServerPlayer::tickDeath(World &) {
-  if (deathTime < 20)
-    ++deathTime;
+void ServerPlayer::tickDeath(World &world) {
+  if (deathTime < 20 && ++deathTime == 20)
+    triggerOnDeathMobEffects(world);
 }
 
 void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
@@ -1630,7 +1631,8 @@ void ServerPlayer::travel(World &world, Vec3 input) {
 }
 
 void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
-                                       float newPitch, bool onGroundNow) {
+                                       float newPitch, bool onGroundNow,
+                                       std::optional<Vec3> resolvedMovement) {
   const Vec3 prev = position;
   const double dy = pos.y - prev.y;
   const bool wasOnGround = onGround;
@@ -1656,11 +1658,12 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   // Matches Entity.move fast-fall probe (Entity.java:756-764): moving >= 1
   // block while falling resets fallDistance if the swept ray hits water or a
   // fall-damage-resetting block (cobweb, climbable, powder snow, etc.).
-  const double moveLenSq = clientDelta.lengthSqr();
+  const Vec3 fallProbeMovement = resolvedMovement.value_or(clientDelta);
+  const double moveLenSq = fallProbeMovement.lengthSqr();
   if (fallDistance != 0.0 && moveLenSq >= 1.0) {
     const double moveLen = std::sqrt(moveLenSq);
     const double checkDist = std::min(moveLen, 8.0);
-    const Vec3 checkTo = prev + clientDelta * (checkDist / moveLen);
+    const Vec3 checkTo = prev + fallProbeMovement * (checkDist / moveLen);
     if (world.clipFallDamageResetting(prev, checkTo, this).hit) {
       resetFallDistance();
     }

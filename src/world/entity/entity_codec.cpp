@@ -59,7 +59,7 @@ bool hasExtendedGeneralBaseFields(const nbt::Tag &entry) {
       entry.contains("NoGravity") || entry.contains("Silent") ||
       entry.contains("Glowing") || entry.contains("Invisible") ||
       entry.contains("HasVisualFire") || entry.contains("TicksFrozen") ||
-      entry.contains("Tags")) {
+      entry.contains("Tags") || entry.contains("data")) {
     return true;
   }
   if (const nbt::Tag *passengers = field(entry, "Passengers");
@@ -105,14 +105,12 @@ bool isMinecartGeneralRecord(const nbt::Tag &entry) {
   return hasExtendedGeneralBaseFields(entry);
 }
 
-bool isTntGeneralRecord(const nbt::Tag &entry) {
-  const nbt::Tag *id = required(entry, "id", 8);
-  if (!id || id->asStringView() != "minecraft:tnt")
-    return false;
-  const nbt::Tag *owner = field(entry, "owner");
-  if (owner && owner->isIntArray() && owner->asInts().size() == 4)
-    return true;
-  return hasExtendedGeneralBaseFields(entry);
+bool isSpecializedTntField(std::string_view name) {
+  static constexpr auto fields = std::to_array<std::string_view>({
+      "id", "UUID", "Pos", "Motion", "Rotation", "OnGround", "Fire",
+      "fall_distance", "Air", "PortalCooldown", "Invulnerable",
+      "fuse", "block_state", "explosion_power"});
+  return std::find(fields.begin(), fields.end(), name) != fields.end();
 }
 
 bool finiteFloatList(const nbt::Tag *tag, std::size_t size,
@@ -344,15 +342,9 @@ bool decodeTnt(const nbt::Tag &entity, std::int32_t chunkX,
     error = "unsupported or missing entity id";
     return false;
   }
-  // Entity base fields plus PrimedTnt's four persisted fields. "owner" and
-  // payloads are deliberately absent: they cannot be restored faithfully.
-  static const std::set<std::string> allowed{
-      "id", "UUID", "Pos", "Motion", "Rotation", "OnGround", "Fire",
-      "fall_distance", "Air", "PortalCooldown", "Invulnerable",
-      "fuse", "block_state", "explosion_power"};
   for (const auto &[name, value] : entity.asCompound()) {
     (void)value;
-    if (!allowed.contains(name)) {
+    if (!isSpecializedTntField(name)) {
       error = "unsupported primed tnt field: " + name;
       return false;
     }
@@ -740,6 +732,10 @@ nbt::Tag stringTag(std::string_view value) {
 
 } // namespace
 
+bool isTntGeneralRecord(const nbt::Tag &entry) {
+  return hasExtendedGeneralBaseFields(entry) || entry.contains("owner");
+}
+
 DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
   DecodedEntityChunk result;
   try {
@@ -800,8 +796,9 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
   for (const nbt::Tag &entry : entities->asList()) {
     const nbt::Tag *id = required(entry, "id", 8);
     std::string error;
-    if (id && id->asStringView() == "minecraft:tnt" &&
-        !isTntGeneralRecord(entry)) {
+    const bool isTnt = id && id->asStringView() == "minecraft:tnt";
+    const bool tntGeneralRecord = isTnt && isTntGeneralRecord(entry);
+    if (isTnt && !tntGeneralRecord) {
       TntEntityData entity;
       if (!decodeTnt(entry, result.chunkX, result.chunkZ, entity, error)) {
         result.status = DecodeStatus::Unsupported;
@@ -853,7 +850,7 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
                isSupportedGeneralMinecartId(id->asStringView()) ||
                isItemGeneralRecord(entry) ||
                isMinecartGeneralRecord(entry) ||
-               isTntGeneralRecord(entry))) {
+               tntGeneralRecord)) {
       // S-1 + Audit #7：受支持生物、4 种功能矿车与带组件/扩展状态的掉落物保留完整实体标签，
       // 后台线程只做「UUID/坐标/类型」这类与实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
       // 因此未知字段或非法组件会在安装阶段显式失败，而不是在后台被静默丢弃。

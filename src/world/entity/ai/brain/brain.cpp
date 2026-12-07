@@ -364,28 +364,70 @@ void Brain::addActivity(
     std::vector<std::pair<int, std::unique_ptr<Behavior>>> behaviors,
     std::vector<std::pair<MemoryModuleType, MemoryStatus>> conditions,
     std::vector<MemoryModuleType> memoriesToEraseWhenStopped) {
-  activityRequirements_[activity] = std::move(conditions);
-  if (!memoriesToEraseWhenStopped.empty()) {
-    activityMemoriesToEraseWhenStopped_[activity] =
-        std::move(memoriesToEraseWhenStopped);
-  }
-
-  for (auto &[priority, behavior] : behaviors) {
-    if (!behavior)
-      continue;
-    behavior->attachBrain(this);
-    for (MemoryModuleType requiredMemory : behavior->getRequiredMemories())
-      registerMemory(requiredMemory);
-    availableBehaviorsByPriority_[priority][activity].push_back(
-        std::move(behavior));
-  }
+  changeBehaviors(AddActivity{activity, std::move(behaviors),
+                              std::move(conditions),
+                              std::move(memoriesToEraseWhenStopped)});
 }
 
 void Brain::addBehavior(Activity activity, int priority,
-                        std::unique_ptr<Behavior> behavior) {
+                         std::unique_ptr<Behavior> behavior) {
+  if (behavior)
+    changeBehaviors(AddBehavior{activity, priority, std::move(behavior)});
+}
+
+void Brain::removeAllBehaviors() { changeBehaviors(ClearBehaviors{}); }
+
+template <class Callback>
+void Brain::dispatchBehaviors(Callback &&callback) {
+  ++dispatchDepth_;
+  try {
+    callback();
+    if (dispatchDepth_ == 1) {
+      while (!pendingBehaviorChanges_.empty()) {
+        auto change = std::move(pendingBehaviorChanges_.front());
+        pendingBehaviorChanges_.pop_front();
+        std::visit([this](auto &entry) { applyBehaviorChange(std::move(entry)); },
+                   change);
+      }
+    }
+  } catch (...) {
+    if (--dispatchDepth_ == 0)
+      pendingBehaviorChanges_.clear();
+    throw;
+  }
+  --dispatchDepth_;
+}
+
+void Brain::changeBehaviors(BehaviorChange change) {
+  pendingBehaviorChanges_.push_back(std::move(change));
+  if (dispatchDepth_ == 0)
+    dispatchBehaviors([] {});
+}
+
+void Brain::applyBehaviorChange(AddActivity change) {
+  activityRequirements_[change.activity] = std::move(change.conditions);
+  if (!change.memoriesToEraseWhenStopped.empty()) {
+    activityMemoriesToEraseWhenStopped_[change.activity] =
+        std::move(change.memoriesToEraseWhenStopped);
+  }
+  for (auto &[priority, behavior] : change.behaviors)
+    registerBehavior(change.activity, priority, std::move(behavior));
+}
+
+void Brain::applyBehaviorChange(AddBehavior change) {
+  activityRequirements_.try_emplace(change.activity);
+  registerBehavior(change.activity, change.priority, std::move(change.behavior));
+}
+
+void Brain::applyBehaviorChange(ClearBehaviors) {
+  decltype(availableBehaviorsByPriority_) removed;
+  removed.swap(availableBehaviorsByPriority_);
+}
+
+void Brain::registerBehavior(Activity activity, int priority,
+                             std::unique_ptr<Behavior> behavior) {
   if (!behavior)
     return;
-  activityRequirements_.try_emplace(activity);
   behavior->attachBrain(this);
   for (MemoryModuleType requiredMemory : behavior->getRequiredMemories())
     registerMemory(requiredMemory);
@@ -393,17 +435,15 @@ void Brain::addBehavior(Activity activity, int priority,
       std::move(behavior));
 }
 
-void Brain::removeAllBehaviors() { availableBehaviorsByPriority_.clear(); }
-
-std::vector<Behavior *> Brain::getRunningBehaviors() {
-  std::vector<Behavior *> running;
-  for (auto &[priority, byActivity] : availableBehaviorsByPriority_) {
+std::vector<std::shared_ptr<Behavior>> Brain::getRunningBehaviors() const {
+  std::vector<std::shared_ptr<Behavior>> running;
+  for (const auto &[priority, byActivity] : availableBehaviorsByPriority_) {
     (void)priority;
-    for (auto &[activity, behaviors] : byActivity) {
+    for (const auto &[activity, behaviors] : byActivity) {
       (void)activity;
       for (const auto &behavior : behaviors) {
         if (behavior && behavior->getStatus() == Behavior::Status::Running)
-          running.push_back(behavior.get());
+          running.push_back(behavior);
       }
     }
   }
@@ -439,9 +479,12 @@ void Brain::tick(World &world, LivingEntity &body) {
 
 void Brain::stopAll(World &world, LivingEntity &body) {
   const std::int64_t timestamp = world.gameTime();
-  for (Behavior *behavior : getRunningBehaviors()) {
-    behavior->doStop(world, body, *this, timestamp);
-  }
+  dispatchBehaviors([&] {
+    for (const auto &behavior : getRunningBehaviors()) {
+      if (behavior->getStatus() == Behavior::Status::Running)
+        behavior->doStop(world, body, *this, timestamp);
+    }
+  });
 }
 
 void Brain::forgetOutdatedMemories() {
@@ -462,24 +505,29 @@ void Brain::tickSensors(World &world, LivingEntity &body) {
 
 void Brain::startEachNonRunningBehavior(World &world, LivingEntity &body) {
   const std::int64_t time = world.gameTime();
-  for (auto &[priority, byActivity] : availableBehaviorsByPriority_) {
-    (void)priority;
-    for (auto &[activity, behaviors] : byActivity) {
-      if (!activeActivities_.contains(activity))
-        continue;
-      for (const auto &behavior : behaviors) {
-        if (behavior && behavior->getStatus() == Behavior::Status::Stopped)
-          behavior->tryStart(world, body, *this, time);
+  dispatchBehaviors([&] {
+    for (const auto &[priority, byActivity] : availableBehaviorsByPriority_) {
+      (void)priority;
+      for (const auto &[activity, behaviors] : byActivity) {
+        if (!activeActivities_.contains(activity))
+          continue;
+        for (const auto &behavior : behaviors) {
+          if (behavior && behavior->getStatus() == Behavior::Status::Stopped)
+            behavior->tryStart(world, body, *this, time);
+        }
       }
     }
-  }
+  });
 }
 
 void Brain::tickEachRunningBehavior(World &world, LivingEntity &body) {
   const std::int64_t timestamp = world.gameTime();
-  for (Behavior *behavior : getRunningBehaviors()) {
-    behavior->tickOrStop(world, body, *this, timestamp);
-  }
+  dispatchBehaviors([&] {
+    for (const auto &behavior : getRunningBehaviors()) {
+      if (behavior->getStatus() == Behavior::Status::Running)
+        behavior->tickOrStop(world, body, *this, timestamp);
+    }
+  });
 }
 
 void Brain::setActiveActivity(Activity activity) {

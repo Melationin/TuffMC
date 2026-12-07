@@ -204,8 +204,9 @@ protected:
 private:
   void explode(World &world, double speedSqr,
                const DamageSource *overrideSource = nullptr);
-  std::unique_ptr<DamageSource> ignitionSource_;
+  // Owns the causing entity referenced by ignitionSource_.
   std::shared_ptr<Entity> ignitionCausingEntity_;
+  std::unique_ptr<DamageSource> ignitionSource_;
 };
 
 /// 动力矿车（`minecraft:furnace_minecart`），消耗燃料（`fuel`）并沿 `pushForce` 方向持续推动列车。

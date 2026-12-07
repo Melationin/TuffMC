@@ -147,8 +147,9 @@ std::string damageKindMsgId(const DamageSource &source,
     }
     return "thrown";
   case DamageKind::Magic:
-    return (source.causingEntity != source.directEntity) ? "indirectMagic"
-                                                         : "magic";
+    return "magic";
+  case DamageKind::IndirectMagic:
+    return "indirectMagic";
   case DamageKind::Fall:
   case DamageKind::EnderPearl:
     return "fall";
@@ -1996,6 +1997,7 @@ void Session::play(int id, Reader &in) {
       return;
     }
 
+    std::optional<Vec3> resolvedMovement;
     if (hasPos) {
       if (world_->worldBorder().isWithinBounds(startPos) &&
           !world_->worldBorder().isWithinBounds(pos)) {
@@ -2028,6 +2030,7 @@ void Session::play(int id, Reader &in) {
         const Aabb oldBox = playerEntity_->boundingBox();
         const Vec3 resolved =
             playerEntity_->resolveMoveCollision(*world_, delta);
+        resolvedMovement = resolved;
         const double rx = delta.x - resolved.x;
         double ry = delta.y - resolved.y;
         // Match vanilla ServerGamePacketListenerImpl.handleMovePlayer (1124-1126):
@@ -2057,7 +2060,7 @@ void Session::play(int id, Reader &in) {
     yaw_ = wrappedYaw;
     pitch_ = clampedPitch;
     playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
-                                       onGroundNow);
+                                       onGroundNow, resolvedMovement);
     playerEntity_->horizontalCollision = horizontalCollisionNow;
     clientIsFloating_ =
         moveDelta.y >= -0.03125 && !standsOnSomething &&
@@ -4169,7 +4172,7 @@ void Session::performRespawn() {
 
   const std::uint8_t dataToKeep = world_->rules.keepInventory ? 1 : 0;
   if (world_ && playerEntity_->isDeadOrDying())
-    playerEntity_->triggerWindChargedOnKilled(*world_);
+    playerEntity_->triggerOnDeathMobEffects(*world_);
   if (ticketTransfer && targetWorld != world_)
     ticketTransfer(spawnPos);
   playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);

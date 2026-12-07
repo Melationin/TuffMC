@@ -649,7 +649,10 @@ void testHoglinBehavior() {
     }
     N1_CHECK(babyTarget->health() == babyTargetHp0);
 
-    // Crimson fungus breeding.
+    // Crimson fungus breeding (disable earlier survival test players so adult
+    // hoglins don't aggro onto them instead of breeding).
+    player->creative = true;
+    babyTarget->creative = true;
     auto h1Mob = createMob(world, "minecraft:hoglin");
     auto h2Mob = createMob(world, "minecraft:hoglin");
     auto *h1 = dynamic_cast<Hoglin *>(h1Mob.get());

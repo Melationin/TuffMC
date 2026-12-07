@@ -42,9 +42,15 @@ Node *BinaryHeap::pop() {
   return popped;
 }
 
+bool BinaryHeap::inOpenSet(const Node *node) const noexcept {
+  if (node == nullptr || node->heapIdx < 0)
+    return false;
+  const auto idx = static_cast<std::size_t>(node->heapIdx);
+  return idx < heap_.size() && heap_[idx] == node;
+}
+
 void BinaryHeap::remove(Node *node) {
-  if (node == nullptr || node->heapIdx < 0 ||
-      node->heapIdx >= static_cast<int>(heap_.size())) {
+  if (!inOpenSet(node)) {
     return;
   }
   const int idx = node->heapIdx;
@@ -63,7 +69,7 @@ void BinaryHeap::remove(Node *node) {
 }
 
 void BinaryHeap::changeCost(Node *node, float newCost) {
-  if (node == nullptr || node->heapIdx < 0) {
+  if (!inOpenSet(node)) {
     return;
   }
   const float oldCost = node->f;

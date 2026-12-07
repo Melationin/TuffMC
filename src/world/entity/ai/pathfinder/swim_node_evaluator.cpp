@@ -79,6 +79,8 @@ void SwimNodeEvaluator::done() {
 }
 
 Node *SwimNodeEvaluator::getStart() {
+  if (!mob_)
+    return nullptr;
   const Aabb bb = mob_->boundingBox();
   return getNode(static_cast<int>(std::floor(bb.minX)),
                  static_cast<int>(std::floor(bb.minY + 0.5)),
@@ -159,13 +161,17 @@ PathType SwimNodeEvaluator::getCachedBlockType(int x, int y, int z) {
 }
 
 PathType SwimNodeEvaluator::getPathType(PathfindingContext &context, int x,
-                                        int y, int z) {
-  return getPathTypeOfMob(context, x, y, z, *mob_);
+                                       int y, int z) {
+  return classifyPathType(context, x, y, z);
 }
 
 PathType SwimNodeEvaluator::getPathTypeOfMob(PathfindingContext &context, int x,
-                                             int y, int z, const Mob &mob) {
-  (void)mob;
+                                            int y, int z, const Mob &) {
+  return classifyPathType(context, x, y, z);
+}
+
+PathType SwimNodeEvaluator::classifyPathType(PathfindingContext &context, int x,
+                                            int y, int z) const {
   Pos probe{x, y, z};
 
   for (int xx = x; xx < x + entityWidth_; ++xx) {

@@ -14,11 +14,13 @@ public:
   BinaryHeap() { heap_.reserve(128); }
 
   Node *insert(Node *node);
+  // PathFinder's evaluator can already have destroyed the pointed-to nodes.
   void clear() noexcept { heap_.clear(); }
   Node *peek() const;
   Node *pop();
   void remove(Node *node);
   void changeCost(Node *node, float newCost);
+  bool inOpenSet(const Node *node) const noexcept;
 
   int size() const noexcept { return static_cast<int>(heap_.size()); }
   bool isEmpty() const noexcept { return heap_.empty(); }

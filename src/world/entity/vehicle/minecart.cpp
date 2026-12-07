@@ -143,13 +143,15 @@ double minecartVoxelShapeMinYBlocks(const VoxelShape &shape) noexcept {
 }
 
 // Matches DismountHelper.findCeilingFrom (DismountHelper.java:63-78).
-double minecartFindCeilingFrom(World &world, Pos startPos, int blocks) {
+double minecartFindCeilingFrom(World &world, Pos startPos, int blocks,
+                               const LivingEntity &passenger) {
+  const auto context = CollisionContext::of(&passenger);
   for (int y = 0; y < blocks; ++y) {
     const Pos cursor{startPos.x, startPos.y + y, startPos.z};
     if (!world.isLoaded(cursor))
       continue;
     const VoxelShape shape =
-        collisionShape(world, cursor, world.getBlock(cursor));
+        collisionShape(world, cursor, world.getBlock(cursor), context);
     if (!shape.empty()) {
       return static_cast<double>(startPos.y + y) +
              minecartVoxelShapeMinYBlocks(shape);
@@ -289,7 +291,7 @@ Vec3 Minecart::getDismountLocationForPassenger(World &world,
               location.x + dismountAreaReach,
               location.y + static_cast<double>(pDims.height),
               location.z + dismountAreaReach};
-          if (!world.hasBlockCollision(dismountBox) &&
+          if (!world.hasBlockCollision(dismountBox, &passenger) &&
               world.worldBorder().isWithinBounds(dismountBox)) {
             passenger.setPose(pose);
             return location;
@@ -311,7 +313,7 @@ Vec3 Minecart::getDismountLocationForPassenger(World &world,
     const int blockCoverageY = static_cast<int>(std::ceil(
         vehicleTop - static_cast<double>(ceilingStart.y) + poseHeight));
     const double ceilingAboveVehicle =
-        minecartFindCeilingFrom(world, ceilingStart, blockCoverageY);
+        minecartFindCeilingFrom(world, ceilingStart, blockCoverageY, passenger);
     if (vehicleTop + poseHeight <= ceilingAboveVehicle) {
       passenger.setPose(pose);
       break;
@@ -1314,14 +1316,14 @@ void MinecartTNT::primeFuse(World &world, const DamageSource *source) {
   // Matches MinecartTNT.primeFuse (MinecartTNT.java:155-157): retain the full
   // ignition DamageSource and keep the causing entity alive through the fuse.
   if (source != nullptr && !ignitionSource_) {
-    ignitionSource_ = std::make_unique<DamageSource>(
-        DamageSource::fromKind(DamageKind::Explosion, source->causingEntity,
-                               this));
+    // The cart itself is already recorded as the direct entity.
     if (source->causingEntity != nullptr && source->causingEntity != this) {
       ignitionCausingEntity_ = source->causingEntity->weak_from_this().lock();
     } else {
       ignitionCausingEntity_.reset();
     }
+    ignitionSource_ = std::make_unique<DamageSource>(DamageSource::fromKind(
+        DamageKind::Explosion, ignitionCausingEntity_.get(), this));
   }
   world.broadcastEntityEvent(*this, EntityEvent::EatGrass);
   if (!isSilent()) {

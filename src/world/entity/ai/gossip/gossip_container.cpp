@@ -3,7 +3,10 @@
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <bit>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace tuff {
@@ -32,6 +35,26 @@ struct GossipEntry {
   GossipType type = GossipType::MajorNegative;
   int value = 0;
 };
+
+std::uint32_t weightedGossip(int value, int weight) noexcept {
+  return static_cast<std::uint32_t>(value) * static_cast<std::uint32_t>(weight);
+}
+
+int chooseTransferSlot(Random &random, int rangesEnd) {
+  const auto bound = static_cast<std::uint32_t>(rangesEnd);
+  if (std::has_single_bit(bound))
+    return random.nextInt(rangesEnd);
+
+  // Request the same 31 random bits as nextInt(bound), with an unsigned
+  // rejection limit so large bounds cannot overflow the signed rejection test.
+  constexpr std::uint32_t sampleCount = std::uint32_t{1} << 31;
+  const auto limit = sampleCount - sampleCount % bound;
+  std::uint32_t bits;
+  do {
+    bits = static_cast<std::uint32_t>(random.nextInt()) >> 1;
+  } while (bits >= limit);
+  return static_cast<int>(bits % bound);
+}
 
 } // namespace
 
@@ -63,16 +86,16 @@ bool GossipContainer::EntityGossips::isEmpty() const noexcept {
 
 int GossipContainer::EntityGossips::weightedValue(
     const std::function<bool(GossipType)> &filter) const {
-  int sum = 0;
+  std::uint32_t sum = 0;
   for (std::size_t i = 0; i < kGossipTypeCount; ++i) {
     const int val = values[i];
     if (val == 0)
       continue;
     const auto type = static_cast<GossipType>(i);
     if (!filter || filter(type))
-      sum += val * kGossipTypeSpecs[i].weight;
+      sum += weightedGossip(val, kGossipTypeSpecs[i].weight);
   }
-  return sum;
+  return static_cast<std::int32_t>(sum);
 }
 
 void GossipContainer::EntityGossips::decay() {
@@ -104,7 +127,8 @@ void GossipContainer::add(const EntityUuid &target, GossipType type,
   if (oldVal == 0) {
     eg.values[idx] = amount;
   } else {
-    const int sum = oldVal + amount;
+    const auto sum = static_cast<std::int32_t>(
+        static_cast<std::uint32_t>(oldVal) + static_cast<std::uint32_t>(amount));
     const int maxVal = kGossipTypeSpecs[idx].max;
     eg.values[idx] = (sum > maxVal) ? std::max(maxVal, oldVal) : sum;
   }
@@ -115,7 +139,8 @@ void GossipContainer::add(const EntityUuid &target, GossipType type,
 
 void GossipContainer::remove(const EntityUuid &target, GossipType type,
                              int amount) {
-  add(target, type, -amount);
+  add(target, type, static_cast<std::int32_t>(
+                        std::uint32_t{0} - static_cast<std::uint32_t>(amount)));
 }
 
 void GossipContainer::remove(const EntityUuid &target, GossipType type) {
@@ -163,14 +188,16 @@ int GossipContainer::getCountForType(
     return 0;
   const std::size_t idx = gossipIndex(type);
   const int weight = kGossipTypeSpecs[idx].weight;
-  int count = 0;
+  std::size_t count = 0;
   for (const auto &[uuid, eg] : gossips_) {
     (void)uuid;
-    const double weighted = static_cast<double>(eg.values[idx] * weight);
+    const auto weighted =
+        static_cast<std::int32_t>(weightedGossip(eg.values[idx], weight));
     if (predicate(weighted))
       ++count;
   }
-  return count;
+  return static_cast<int>(
+      std::min(count, static_cast<std::size_t>(std::numeric_limits<int>::max())));
 }
 
 void GossipContainer::transferFrom(const GossipContainer &source, Random &random,
@@ -194,7 +221,13 @@ void GossipContainer::transferFrom(const GossipContainer &source, Random &random
   int rangesEnd = 0;
   for (std::size_t i = 0; i < entries.size(); ++i) {
     const auto &spec = gossipTypeSpec(entries[i].type);
-    rangesEnd += std::abs(entries[i].value * spec.weight);
+    const auto weighted =
+        static_cast<std::int32_t>(weightedGossip(entries[i].value, spec.weight));
+    const auto magnitude = std::abs(static_cast<std::int64_t>(weighted));
+    // Wrapped cumulative ranges would no longer be sorted or usable by nextInt.
+    if (magnitude > std::numeric_limits<std::int32_t>::max() - rangesEnd)
+      return;
+    rangesEnd += static_cast<int>(magnitude);
     ranges[i] = rangesEnd - 1;
   }
   if (rangesEnd <= 0)
@@ -202,7 +235,7 @@ void GossipContainer::transferFrom(const GossipContainer &source, Random &random
 
   std::vector<bool> selected(entries.size(), false);
   for (int i = 0; i < maxCount; ++i) {
-    const int choice = random.nextInt(rangesEnd);
+    const int choice = chooseTransferSlot(random, rangesEnd);
     const auto it = std::lower_bound(ranges.begin(), ranges.end(), choice);
     const std::size_t idx =
         static_cast<std::size_t>(std::distance(ranges.begin(), it));
@@ -269,15 +302,17 @@ void GossipContainer::load(const nbt::Tag &listTag) {
       continue;
     if (!typeTag || !typeTag->isString())
       continue;
-    if (!valTag || !valTag->isInteger() || valTag->asNumber() <= 0)
+    if (!valTag || !valTag->isInteger())
+      continue;
+    const auto value = valTag->asNumber();
+    if (value <= 0 || value > std::numeric_limits<std::int32_t>::max())
       continue;
     const auto gossipType = gossipTypeFromName(typeTag->asStringView());
     if (!gossipType)
       continue;
     const auto &ints = targetTag->asInts();
     EntityUuid uuid{ints[0], ints[1], ints[2], ints[3]};
-    gossips_[uuid].values[gossipIndex(*gossipType)] =
-        static_cast<int>(valTag->asNumber());
+    gossips_[uuid].values[gossipIndex(*gossipType)] = static_cast<int>(value);
   }
 }
 

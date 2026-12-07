@@ -809,16 +809,14 @@ void AbstractArrow::tick(World &world) {
           !entitiesHit.empty() ? entitiesHit.front().location : blockEnd;
       setPos(nextLocation);
       applyEffectsFromBlocks(world, initialPos, nextLocation);
-      bool portalQueued = false;
       if (portalProcess().active && portalProcess().insidePortalThisTick) {
         portalHandledInStep = true;
-        const bool wasOnCooldown = isOnPortalCooldown();
         handlePortal(world);
-        if (!wasOnCooldown && isOnPortalCooldown()) {
-          portalQueued = true;
-        }
       }
-      if (!isAlive() || portalQueued) {
+      // Portal requests are queued before destination validation. Break only
+      // when the entity was actually removed or queued for transfer; a mere
+      // cooldown update without a transfer keeps collisions eligible.
+      if (isRemoved() || world.hasPendingPortalTransfer(id)) {
         break;
       }
       if (entitiesHit.empty()) {
@@ -911,9 +909,7 @@ void Arrow::setPickupItemStack(ItemStack item) {
 }
 
 void Arrow::addEffect(MobEffectInstance effect) {
-  // Deduplicate legacy callers (e.g., createArrowForAmmo in item_use.cpp) that
-  // call setPickupItemStack(tippedAmmo) and then immediately push the already-
-  // scaled effects via addEffect(...).
+  // Deduplicate callers replaying scaled effects already in the pickup stack.
   if (!mirroredFromPickup_.empty() &&
       mobEffectInstancesEqual(mirroredFromPickup_.front(), effect)) {
     mirroredFromPickup_.erase(mirroredFromPickup_.begin());
@@ -1393,21 +1389,9 @@ void ThrownEgg::hatchAndDiscard(World &world, Vec3 hitPos) {
           }
           mob->extraNbt->put("variant", nbt::Tag::makeString(*variant));
         }
-        // Matches ThrownEgg.java:80-84 (`fudgePositionAfterSizeChange(ZERO_SIZED_DIMENSIONS)`):
-        // nudge out of a hit surface when space allows, otherwise abort hatching.
-        const EntityDimensions newDim = mob->getDimensions(mob->pose());
-        const Aabb allowed = Aabb::ofSize(
-            hitPos, static_cast<double>(newDim.width) + 1.0e-6,
-            static_cast<double>(newDim.height) + 1.0e-6,
-            static_cast<double>(newDim.width) + 1.0e-6);
-        auto freePos = world.findFreePosition(
-            mob, allowed, hitPos, newDim.width, newDim.height, newDim.width);
-        if (!freePos.has_value()) {
-          break;
-        }
-        mob->setPos(*freePos +
-                    Vec3{0.0, -static_cast<double>(newDim.height) * 0.5, 0.0});
-        if (!world.noCollision(mob, mob->boundingBox())) {
+        // The size-change helper searches block shapes and includes the
+        // vertical fallback used by ThrownEgg.java:80-84.
+        if (!mob->fudgePositionAfterSizeChange(world, {0.0f, 0.0f, 0.0f, true})) {
           break;
         }
         mob->setOldPosAndRot();

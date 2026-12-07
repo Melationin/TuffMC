@@ -2,9 +2,17 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/npc/merchant_offers.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/entity/mob_category.hpp"
 #include "tuff/core/nbt.hpp"
+#include "tuff/world/level/spawning/custom_spawners.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
+#include "tuff/world/level/spawning/natural_spawner.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
@@ -15,11 +23,13 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef TUFF_HAVE_PROTOCOL
@@ -1226,6 +1236,8 @@ void testAquaticAndFluidCheckSpawnObstruction() {
           "water mob must still fail checkSpawnObstruction when blocked by entity");
 }
 
+void testSignedOverflowRegressions();
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1262,6 +1274,7 @@ int main(int argc, char **argv) {
 #else
     std::cout << "mob_spawning protocol_skipped=1" << std::endl;
 #endif
+    testSignedOverflowRegressions();
     std::cout << "mob spawning tests passed\n";
     return 0;
   } catch (const std::exception &error) {
@@ -1269,3 +1282,152 @@ int main(int argc, char **argv) {
     return 1;
   }
 }
+
+namespace {
+
+constexpr auto kIntMin = std::numeric_limits<std::int32_t>::min();
+constexpr auto kIntMax = std::numeric_limits<std::int32_t>::max();
+
+void testExtremeSlimeChunkSeed() {
+  constexpr auto seed = std::numeric_limits<std::int64_t>::max();
+  // Java's seedSlimeChunk polynomial and nextInt(10) give 0, 6 and 0.
+  require(isSlimeChunk(seed, 16, 16) && !isSlimeChunk(seed, 1, 1) &&
+              isSlimeChunk(seed, 123456, -50000),
+          "Long.MAX_VALUE slime chunks must match Java's mixed seed rolls");
+  require(isSlimeChunk(248349960517927LL, 0, 0),
+          "a slime chunk roll must reject the first sample when it is out of range");
+}
+
+void testExtremeSpawnPackSize() {
+  worldgen_ns::BiomeSpawnSettings settings;
+  settings.creatureSpawnProbability = 0.5f;
+  settings.spawners[mobCategoryIndex(MobCategory::Creature)] = {
+      {"minecraft:cow", 1, kIntMax, 1}};
+
+  const auto &step = worldgen_ns::ChunkPyramid::generationPyramid().getStepTo(
+      worldgen_ns::ChunkStatusId::Spawn);
+  const int radius = step.directDependencies().getRadius();
+  const auto stride = static_cast<std::size_t>(2 * radius + 1);
+  worldgen_ns::ProtoChunk chunk(ChunkTicketPos{0, 0}, -64, 384);
+  std::vector<BaseChunk *> cache(stride * stride, nullptr);
+  cache[cache.size() / 2] = &chunk;
+  for (int x = 0; x < 16; ++x) {
+    for (int z = 0; z < 16; ++z)
+      chunk.setBlockState(x, 63, z, Blocks::GRASS_BLOCK.defaultState(), 0);
+  }
+  worldgen_ns::WorldGenRegion region(step, chunk, std::move(cache), radius, 0);
+  // The legacy RNG selects one pack of one cow from the full positive range.
+  worldgen_ns::LegacyRandomSource random(240722931411572LL);
+  require(worldgen_ns::spawnMobsForChunkGeneration(
+              region, nullptr, settings, ChunkTicketPos{0, 0}, random, true) ==
+              1,
+          "chunk generation must sample a pack whose maxCount is INT32_MAX");
+}
+
+void testExtremeSpawnWeights() {
+  const auto requireRejected = [](
+      const std::vector<worldgen_ns::MobSpawnerData> &entries) {
+    const WeightedSpawnList list(entries);
+    Random runtimeRandom(0);
+    worldgen_ns::LegacyRandomSource generationRandom(0);
+    require(list.isEmpty() && !list.getRandom(runtimeRandom) &&
+                !list.getRandom(generationRandom) &&
+                !weightedSpawnListGetRandom(entries, runtimeRandom),
+            "all weighted spawn samplers must reject invalid weights");
+  };
+  requireRejected({{"minecraft:cow", 1, 1, kIntMax},
+                   {"minecraft:pig", 1, 1, 1}});
+  requireRejected({{"minecraft:cow", 1, 1, 5},
+                   {"minecraft:pig", 1, 1, -1}});
+
+  const std::vector<worldgen_ns::MobSpawnerData> entries{
+      {"minecraft:cow", 1, 1, 1000000000},
+      {"minecraft:pig", 1, 1, 500000000}};
+  Random random(0);
+  const auto selected = weightedSpawnListGetRandom(entries, random);
+  // Java rejects the first two draws for this bound.
+  require(selected && selected->entityType == "minecraft:cow" &&
+              random.nextInt() == -1690734402,
+          "a valid large weight total must preserve Java's rejection sampling");
+}
+
+void testExtremeWanderingTraderData() {
+  World world(-64, 320);
+  world.rules.spawnWanderingTraders = true;
+  spawnPlayer(world, {8.5, 64.0, 8.5});
+  const auto check = [&](int delay, int chance, int expectedDelay,
+                         int expectedChance, std::uint64_t expectedAttempts) {
+    nbt::Tag saved = nbt::Tag::makeCompound();
+    saved.put("spawn_delay", nbt::Tag::makeInt(delay));
+    saved.put("spawn_chance", nbt::Tag::makeInt(chance));
+    worldgen_ns::WanderingTraderSpawner spawner;
+    spawner.loadNbt(saved);
+    spawner.setTickDelayForTesting(1);
+    worldgen_ns::CustomSpawnerStats stats;
+    world.random.setSeed(0);
+    spawner.tick(world, false, stats);
+    require(spawner.spawnDelay() == expectedDelay &&
+                spawner.spawnChance() == expectedChance &&
+                stats.traderDelayAttempts == expectedAttempts,
+            "trader timers and chance must wrap before applying Java's bounds");
+  };
+  check(kIntMin, kIntMax, kIntMax - 1199, kIntMax, 0);
+  check(kIntMax, kIntMin, kIntMax - 1200, kIntMin, 0);
+  check(1, kIntMax, 24000, 25, 1);
+  check(1, kIntMin, 24000, 25, 1);
+}
+
+void testExtremeMerchantOffer() {
+  MerchantOffer saved;
+  saved.baseCostA = itemStack("minecraft:emerald", 2);
+  saved.result = itemStack("minecraft:bread", 1);
+  saved.uses = kIntMax;
+  saved.maxUses = kIntMin;
+  saved.demand = kIntMax;
+  saved.specialPriceDiff = kIntMax;
+  saved.priceMultiplier = 1.0f;
+  auto offer = MerchantOffer::load(saved.save());
+  require(offer && offer->getCostA().count == 1,
+          "the final merchant price must wrap before clamping");
+  offer->resetSpecialPriceDiff();
+  require(offer->getCostA().count == 2,
+          "the integer demand product must wrap before float multiplication");
+  offer->updateDemand();
+  require(offer->demand == -3, "restocking must wrap the Java demand update");
+
+  offer->specialPriceDiff = kIntMax;
+  offer->addToSpecialPriceDiff(1);
+  offer->increaseUses();
+  require(offer->specialPriceDiff == kIntMin && offer->uses == kIntMin,
+          "merchant use and special price counters must wrap");
+
+  offer->demand = 1;
+  offer->specialPriceDiff = -kIntMax + 8;
+  offer->priceMultiplier = std::numeric_limits<float>::max();
+  require(offer->getCostA().count == 10,
+          "an infinite demand bonus must saturate to INT32_MAX");
+  offer->resetSpecialPriceDiff();
+  offer->priceMultiplier = std::numeric_limits<float>::quiet_NaN();
+  require(offer->getCostA().count == 2, "a NaN demand bonus must become zero");
+}
+
+void testExtremeSlimeSize() {
+  Slime slime;
+  slime.setSize(4, true);
+  nbt::Tag tag = nbt::Tag::makeCompound();
+  tag.put("Size", nbt::Tag::makeInt(kIntMax));
+  slime.readAdditionalSaveData(tag);
+  require(slime.entityData().get<int>(Mob::kDataSizeId) == 1,
+          "a saved slime Size of INT32_MAX must wrap and clamp to size 1");
+}
+
+void testSignedOverflowRegressions() {
+  testExtremeSlimeChunkSeed();
+  testExtremeSpawnPackSize();
+  testExtremeSpawnWeights();
+  testExtremeWanderingTraderData();
+  testExtremeMerchantOffer();
+  testExtremeSlimeSize();
+}
+
+} // namespace

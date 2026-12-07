@@ -1,5 +1,8 @@
 #include "tuff/world/entity/ai/goal/goal_selector.hpp"
 
+#include <algorithm>
+#include <utility>
+
 namespace tuff {
 
 void GoalSelector::addGoal(int priority, std::unique_ptr<Goal> goal) {
@@ -9,46 +12,77 @@ void GoalSelector::addGoal(int priority, std::unique_ptr<Goal> goal) {
     if (existing && existing->getGoal() == goal.get())
       return;
   }
-  availableGoals_.push_back(
-      std::make_unique<WrappedGoal>(priority, std::move(goal)));
+  auto wrapped = std::make_unique<WrappedGoal>(priority, std::move(goal));
+  if (dispatchDepth_ != 0)
+    pendingChanges_.emplace_back(std::move(wrapped));
+  else
+    availableGoals_.push_back(std::move(wrapped));
 }
 
 void GoalSelector::removeGoal(const Goal *goal) {
-  if (!goal)
-    return;
-  auto it = std::remove_if(
-      availableGoals_.begin(), availableGoals_.end(),
-      [&](const std::unique_ptr<WrappedGoal> &wrapped) {
-        if (wrapped && wrapped->getGoal() == goal) {
-          releaseLockedFlagsFor(wrapped.get());
-          return true;
-        }
-        return false;
-      });
-  availableGoals_.erase(it, availableGoals_.end());
+  if (goal)
+    queueRemoval(goal, removalWorld());
 }
 
 void GoalSelector::removeGoal(const Goal *goal, World &world) {
-  if (!goal)
-    return;
-  for (const auto &wrapped : availableGoals_) {
-    if (wrapped && wrapped->getGoal() == goal && wrapped->isRunning())
-      wrapped->stop(world);
-  }
-  removeGoal(goal);
+  if (goal)
+    queueRemoval(goal, &world);
 }
 
-void GoalSelector::clear() {
-  lockedFlags_.fill(nullptr);
-  availableGoals_.clear();
+void GoalSelector::clear() { queueRemoval(nullptr, removalWorld()); }
+
+void GoalSelector::clear(World &world) { queueRemoval(nullptr, &world); }
+
+void GoalSelector::queueRemoval(const Goal *goal, World *world) {
+  pendingChanges_.emplace_back(Removal{goal, world});
+  if (dispatchDepth_ == 0)
+    dispatch([] {});
 }
 
-void GoalSelector::clear(World &world) {
-  for (const auto &wrapped : availableGoals_) {
-    if (wrapped && wrapped->isRunning())
-      wrapped->stop(world);
+void GoalSelector::applyPendingChanges() {
+  // Keep removed goals alive until queued pointer comparisons have finished.
+  std::vector<std::unique_ptr<WrappedGoal>> removedGoals;
+  while (!pendingChanges_.empty()) {
+    auto change = std::move(pendingChanges_.front());
+    pendingChanges_.pop_front();
+    if (auto *addition = std::get_if<std::unique_ptr<WrappedGoal>>(&change)) {
+      availableGoals_.push_back(std::move(*addition));
+    } else {
+      const auto [target, world] = std::get<Removal>(change);
+      for (auto it = availableGoals_.begin(); it != availableGoals_.end();) {
+        if (target && (*it)->getGoal() != target) {
+          ++it;
+          continue;
+        }
+        removedGoals.push_back(std::move(*it));
+        WrappedGoal &removed = *removedGoals.back();
+        it = availableGoals_.erase(it);
+        releaseLockedFlagsFor(&removed);
+        if (world && removed.isRunning())
+          dispatch([&] { removed.stop(*world); }, world);
+      }
+    }
+    if (pendingChanges_.empty())
+      removedGoals.clear();
   }
-  clear();
+}
+
+std::vector<Goal *> GoalSelector::goalsAfterPendingChanges() const {
+  std::vector<Goal *> goals;
+  goals.reserve(availableGoals_.size());
+  for (const auto &wrapped : availableGoals_)
+    goals.push_back(wrapped->getGoal());
+  for (const auto &change : pendingChanges_) {
+    if (const auto *addition =
+            std::get_if<std::unique_ptr<WrappedGoal>>(&change)) {
+      goals.push_back((*addition)->getGoal());
+    } else if (const auto *target = std::get<Removal>(change).goal) {
+      std::erase(goals, target);
+    } else {
+      goals.clear();
+    }
+  }
+  return goals;
 }
 
 void GoalSelector::disableControlFlag(Goal::Flag flag) noexcept {
@@ -93,6 +127,12 @@ void GoalSelector::releaseLockedFlagsFor(const WrappedGoal *target) noexcept {
 }
 
 void GoalSelector::tick(World &world) {
+  if (dispatchDepth_ == 0)
+    lastTickWorld_ = &world;
+  dispatch([&] { tickGoals(world); }, &world);
+}
+
+void GoalSelector::tickGoals(World &world) {
   // 阶段 1（goalCleanup）：停止被禁用或不再满足继续条件的目标，并释放失效锁。
   for (const auto &goal : availableGoals_) {
     if (goal->isRunning() &&
@@ -130,10 +170,16 @@ void GoalSelector::tick(World &world) {
 }
 
 void GoalSelector::tickRunningGoals(World &world, bool tickAll) {
-  for (const auto &goal : availableGoals_) {
-    if (goal->isRunning() && (tickAll || goal->requiresUpdateEveryTick()))
-      goal->tick(world);
-  }
+  if (dispatchDepth_ == 0)
+    lastTickWorld_ = &world;
+  dispatch(
+      [&] {
+        for (const auto &goal : availableGoals_) {
+          if (goal->isRunning() && (tickAll || goal->requiresUpdateEveryTick()))
+            goal->tick(world);
+        }
+      },
+      &world);
 }
 
 std::size_t GoalSelector::runningGoalCount() const noexcept {

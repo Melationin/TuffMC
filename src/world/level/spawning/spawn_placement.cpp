@@ -9,6 +9,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/random_source.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -856,22 +857,18 @@ bool checkAnimalSpawnRules(const EntityType &, World &world,
 }
 
 bool isSlimeChunk(std::int64_t worldSeed, int chunkX, int chunkZ) {
-  // 26.1 WorldgenRandom.seedSlimeChunk(x, z, seed, 987234911L)：
-  //   seed + x*x*4987142 + x*5947611 + z*z*4392871L + z*389711 ^ salt
-  // Java 的 ^ 优先级低于 +，因此整体为 (seed + t1 + t2 + t3 + t4) ^ salt；
-  // 其中 t1/t2/t4 是 int 运算（按 32 位回绕），t3 因 4392871L 而提升为 long。
-  const auto wrap32 = [](std::uint32_t v) {
-    return static_cast<std::int64_t>(static_cast<std::int32_t>(v));
+  // Sign-extend each Java int result before the long operations.
+  const auto widen = [](std::uint32_t value) {
+    return static_cast<std::uint64_t>(static_cast<std::int32_t>(value));
   };
   const std::uint32_t x = static_cast<std::uint32_t>(chunkX);
   const std::uint32_t z = static_cast<std::uint32_t>(chunkZ);
-  const std::int64_t t1 = wrap32(x * x * 4987142u);
-  const std::int64_t t2 = wrap32(x * 5947611u);
-  const std::int64_t t3 = wrap32(z * z) * 4392871LL;
-  const std::int64_t t4 = wrap32(z * 389711u);
-  const std::int64_t mixed =
-      (worldSeed + t1 + t2 + t3 + t4) ^ static_cast<std::int64_t>(987234911LL);
-  Random random(mixed);
+  const std::uint64_t mixed =
+      (static_cast<std::uint64_t>(worldSeed) + widen(x * x * 0x4c1906u) +
+       widen(x * 0x5ac0dbu) + widen(z * z) * 0x4307a7ULL +
+       widen(z * 0x5f24fu)) ^
+      0x3ad8025fULL;
+  worldgen::LegacyRandomSource random(static_cast<std::int64_t>(mixed));
   return random.nextInt(10) == 0;
 }
 

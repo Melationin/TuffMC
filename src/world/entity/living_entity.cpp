@@ -126,6 +126,7 @@ bool damageBypassesShield(const DamageSource &source) {
   case DamageKind::Anvil:
   case DamageKind::FallingStalactite:
   case DamageKind::Magic:
+  case DamageKind::IndirectMagic:
   case DamageKind::Fall:
   case DamageKind::FlyIntoWall:
   case DamageKind::Cramming:
@@ -170,13 +171,23 @@ std::optional<float> readTagFloat(const nbt::Tag &compound,
                         : static_cast<float>(f->asReal());
 }
 
+int javaRoundToInt(float value) noexcept {
+  if (std::isnan(value))
+    return 0;
+  constexpr auto min = std::numeric_limits<std::int32_t>::min();
+  constexpr auto max = std::numeric_limits<std::int32_t>::max();
+  const double rounded = std::floor(static_cast<double>(value) + 0.5);
+  return static_cast<int>(std::clamp(rounded, static_cast<double>(min),
+                                    static_cast<double>(max)));
+}
+
 std::optional<int> blocksAttacksDelayTicks(const ItemStack &stack) noexcept {
   if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:blocks_attacks"))
     return std::nullopt;
   if (const nbt::Tag *ba = findBlocksAttacksTag(stack)) {
     const float delaySeconds =
         std::max(0.0f, readTagFloat(*ba, "block_delay_seconds").value_or(0.0f));
-    return static_cast<int>(std::lround(delaySeconds * 20.0f));
+    return javaRoundToInt(delaySeconds * 20.0f);
   }
   if (stack.item() && stack.item()->blocksAttacks()) {
     // Vanilla Items.SHIELD default: block_delay_seconds = 0.25f -> 5 ticks.
@@ -319,7 +330,9 @@ bool damageSourceMatchesEntry(const DamageSource &source,
     return entry == "minecraft:thrown" || entry == "minecraft:mob_projectile" ||
            entry == "minecraft:arrow" || entry == "minecraft:trident";
   case DamageKind::Magic:
-    return entry == "minecraft:magic" || entry == "minecraft:indirect_magic";
+    return entry == "minecraft:magic";
+  case DamageKind::IndirectMagic:
+    return entry == "minecraft:indirect_magic";
   case DamageKind::Fall:
     return entry == "minecraft:fall" || entry == "minecraft:stalagmite";
   case DamageKind::FlyIntoWall:
@@ -445,7 +458,7 @@ resolveBlocksAttacks(const ItemStack &stack) {
     ResolvedBlocksAttacks out;
     const float delaySeconds =
         std::max(0.0f, readTagFloat(*baTag, "block_delay_seconds").value_or(0.0f));
-    out.blockDelayTicks = static_cast<int>(std::lround(delaySeconds * 20.0f));
+    out.blockDelayTicks = javaRoundToInt(delaySeconds * 20.0f);
     out.disableCooldownScale = std::max(
         0.0f, readTagFloat(*baTag, "disable_cooldown_scale").value_or(1.0f));
 
@@ -585,6 +598,9 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     // and deals no knockback, but is still mitigated by Resistance.
     src.bypassesArmor = true;
     src.noKnockback = true;
+    break;
+  case DamageKind::IndirectMagic:
+    src.bypassesArmor = true;
     break;
   case DamageKind::Fall:
   case DamageKind::EnderPearl:
@@ -1733,23 +1749,26 @@ void LivingEntity::baseTick(World &world) {
   yBodyRotO = yBodyRot;
 }
 
-void LivingEntity::triggerWindChargedOnKilled(World &world) {
+void LivingEntity::triggerOnDeathMobEffects(World &world) {
+  if (deathEffectsTriggered_)
+    return;
+  deathEffectsTriggered_ = true;
   // Matches LivingEntity.remove(KILLED) -> triggerOnDeathMobEffects ->
   // WindChargedMobEffect.onMobRemoved (LivingEntity.java:566-572, 708-731;
   // WindChargedMobEffect.java:18-40).
-  if (!hasEffect(MobEffectId::WindCharged))
-    return;
-  removeEffect(MobEffectId::WindCharged);
-  const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
-  world.explodeTriggerBlock(
-      this, {position.x, position.y + dimensions().height * 0.5, position.z},
-      gustStrength);
+  if (hasEffect(MobEffectId::WindCharged)) {
+    const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
+    world.explodeTriggerBlock(
+        this, {position.x, position.y + dimensions().height * 0.5, position.z},
+        gustStrength);
+  }
+  removeAllEffects();
 }
 
 void LivingEntity::tickDeath(World &world) {
   ++deathTime;
   if (deathTime >= 20 && !isRemoved()) {
-    triggerWindChargedOnKilled(world);
+    triggerOnDeathMobEffects(world);
     world.broadcastEntityEvent(*this, EntityEvent::Poof);
     discard();
   }
@@ -2591,14 +2610,9 @@ void LivingEntity::pushEntities(World &world) {
   double selfAccX = 0.0;
   double selfAccZ = 0.0;
   bool anySelfPush = false;
-  const int crammingCount = world.pushLivingEntities(
+  world.pushLivingEntities(
       *this, boundingBox(), applyPush, selfCanReceivePush, selfPassenger,
       selfRoot, position.x, position.z, selfAccX, selfAccZ, anySelfPush);
-  const int maxCramming = world.rules.maxEntityCramming;
-  if (maxCramming >= 1 && crammingCount > maxCramming - 1 &&
-      world.random.nextInt(4) == 0) {
-    hurtServer(world, DamageSource::fromKind(DamageKind::Cramming), 6.0f);
-  }
   if (anySelfPush && !isVehicle() && isPushable())
     push(selfAccX, 0.0, selfAccZ);
 }
@@ -2717,9 +2731,9 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
         if (blocked > 0.0f) {
           auto *sp = dynamic_cast<ServerPlayer *>(this);
           const bool creative = sp ? sp->creative : false;
-          const int itemDmg = ba->computeItemDamage(blocked);
           bool broken = false;
           ItemStack shield = getItemBySlot(usedItemHand_);
+          const int itemDmg = isPlayer() ? ba->computeItemDamage(blocked) : 0;
           if (itemDmg > 0 && !shield.empty()) {
             const int safeItemDmg =
                 shield.isDamageableItem()
@@ -2762,7 +2776,7 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
                 baseDisableSeconds * ba->disableCooldownScale;
             const int cooldownTicks =
                 scaledDisableSeconds > 0.0f
-                    ? static_cast<int>(std::lround(scaledDisableSeconds * 20.0f))
+                    ? javaRoundToInt(scaledDisableSeconds * 20.0f)
                     : 0;
             if (cooldownTicks > 0) {
               if (sp) {
@@ -3027,15 +3041,16 @@ int LivingEntity::calculateFallDamage(double distance,
 
 bool LivingEntity::causeFallDamage(World &world, double distance,
                                    float damageMultiplier, DamageKind kind) {
-  if (ignoreFallDamageFromCurrentImpulse_ &&
-      position.y >= currentImpulseImpactPos_.y - 1.0e-5) {
-    ignoreFallDamageFromCurrentImpulse_ = false;
-    return false;
+  if (ignoreFallDamageFromCurrentImpulse_) {
+    distance = std::min(distance, currentImpulseImpactPos_.y - position.y);
+    if (distance <= 0.0 || currentImpulseContextResetGraceTime_ <= 0)
+      resetCurrentImpulseContext();
   }
   const bool damaged =
       Entity::causeFallDamage(world, distance, damageMultiplier, kind);
   const int dmg = calculateFallDamage(distance, damageMultiplier);
   if (dmg > 0) {
+    resetCurrentImpulseContext();
     hurtServer(world, DamageSource::fromKind(kind), static_cast<float>(dmg));
     return true;
   }

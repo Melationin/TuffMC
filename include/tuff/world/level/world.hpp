@@ -562,6 +562,7 @@ public:
   };
   void queuePortalTransfer(const Entity &entity, Pos entryPos,
                            PortalKind kind = PortalKind::NetherPortal);
+  bool hasPendingPortalTransfer(int entityId) const noexcept;
   std::vector<PendingPortalTransfer> takePendingPortalTransfers();
   // === S-0：玩家视图与候选刷怪区块枚举 ===
   // 对应 `ServerLevel.players()`：世界里全部服务端玩家实体（含旁观者）。
@@ -718,7 +719,8 @@ public:
   BlockHitResult clipBlockIncludingBorder(Vec3 from, Vec3 to,
                                           bool fluidsOnly = false,
                                           const Entity *entity = nullptr);
-  BlockHitResult clipBlockAndSourceFluid(Vec3 from, Vec3 to);
+  BlockHitResult clipBlockAndSourceFluid(Vec3 from, Vec3 to,
+                                         const Entity *entity = nullptr);
   BlockHitResult clipFallDamageResetting(Vec3 from, Vec3 to,
                                          const Entity *entity) const;
   std::optional<EntityHitResult>

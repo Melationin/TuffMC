@@ -8,11 +8,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace tuff {
 namespace {
+
+std::int32_t javaFloorToInt(float value) {
+  if (std::isnan(value))
+    return 0;
+  // Double represents both signed int bounds exactly.
+  constexpr double min = std::numeric_limits<std::int32_t>::min();
+  constexpr double max = std::numeric_limits<std::int32_t>::max();
+  return static_cast<std::int32_t>(
+      std::clamp(std::floor(static_cast<double>(value)), min, max));
+}
 
 constexpr std::array<std::string_view, kVillagerTypeCount> kVillagerTypeNames{{
     "minecraft:desert",
@@ -888,14 +900,34 @@ ItemStack MerchantOffer::getCostA() const {
   if (baseCostA.empty())
     return {};
   const int basePrice = baseCostA.count;
+  const auto basePriceBits = static_cast<std::uint32_t>(basePrice);
+  const auto scaledDemand = static_cast<std::int32_t>(
+      basePriceBits * static_cast<std::uint32_t>(demand));
   const int demandDiff = std::max(
-      0, static_cast<int>(std::floor(static_cast<float>(basePrice * demand) *
-                                     priceMultiplier)));
+      0, javaFloorToInt(static_cast<float>(scaledDemand) * priceMultiplier));
+  const auto adjustedPrice = static_cast<std::int32_t>(
+      basePriceBits + static_cast<std::uint32_t>(demandDiff) +
+      static_cast<std::uint32_t>(specialPriceDiff));
   ItemStack copy = baseCostA;
-  copy.count =
-      std::clamp(basePrice + demandDiff + specialPriceDiff, 1,
-                 std::max(1, baseCostA.maxStackSize()));
+  copy.count = std::clamp(adjustedPrice, 1, std::max(1, baseCostA.maxStackSize()));
   return copy;
+}
+
+void MerchantOffer::increaseUses() noexcept {
+  uses = static_cast<std::int32_t>(static_cast<std::uint32_t>(uses) + 1u);
+}
+
+void MerchantOffer::updateDemand() noexcept {
+  const auto usesBits = static_cast<std::uint32_t>(uses);
+  const auto remainingUses = static_cast<std::uint32_t>(maxUses) - usesBits;
+  demand = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(demand) + usesBits - remainingUses);
+}
+
+void MerchantOffer::addToSpecialPriceDiff(int delta) noexcept {
+  specialPriceDiff = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(specialPriceDiff) +
+      static_cast<std::uint32_t>(delta));
 }
 
 bool MerchantOffer::satisfiedBy(const ItemStack &a, const ItemStack &b) const {
