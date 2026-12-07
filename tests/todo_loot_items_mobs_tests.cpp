@@ -38,8 +38,6 @@
 #include "tuff/world/loot/number_provider.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
-#include "picojson.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

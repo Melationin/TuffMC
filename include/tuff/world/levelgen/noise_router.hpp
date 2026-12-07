@@ -5,6 +5,7 @@
 // 之所以将资产加载与 `RandomState` 绑定分离，是因为数据包定义的噪声路由图在服务端启动后只读共享，
 // 而不同世界种子（及不同维度）各自独立派生 `NormalNoise`、`BlendedNoise` 与 `EndIslands` 实例。
 
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/levelgen/carver.hpp"
@@ -26,13 +27,9 @@
 #include <string>
 #include <string_view>
 
-namespace picojson {
-class value;
-}
-
 namespace tuff::worldgen {
 
-BlockState parseBlockStateJson(const picojson::value &v, std::string_view ctx);
+BlockState parseBlockStateJson(JsonVal v, std::string_view ctx);
 
 struct SurfaceRuleNode;
 using SurfaceRuleSourcePtr = std::shared_ptr<const SurfaceRuleNode>;

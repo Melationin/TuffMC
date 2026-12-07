@@ -1,4 +1,4 @@
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/block.hpp"
@@ -1567,35 +1567,35 @@ auto makeConditionalTerminal(const Node &execRoot, bool expected,
   };
 }
 
-picojson::value nbtTagToJsonValue(const nbt::Tag &tag) {
+JsonMutVal nbtTagToJsonValue(JsonMutDoc &doc, const nbt::Tag &tag) {
   switch (tag.type()) {
   case 1: // Byte (boolean/byte)
     if (tag.asNumber() == 0 || tag.asNumber() == 1)
-      return picojson::value(tag.asNumber() != 0);
-    return picojson::value(static_cast<double>(tag.asNumber()));
+      return doc.makeBool(tag.asNumber() != 0);
+    return doc.makeInt(tag.asNumber());
   case 2: // Short
   case 3: // Int
   case 4: // Long
-    return picojson::value(static_cast<double>(tag.asNumber()));
+    return doc.makeInt(tag.asNumber());
   case 5: // Float
   case 6: // Double
-    return picojson::value(tag.asReal());
+    return doc.makeDouble(tag.asReal());
   case 8: // String
-    return picojson::value(tag.asString());
+    return doc.makeString(tag.asStringView());
   case 9: { // List
-    picojson::array arr;
+    JsonMutVal arr = doc.makeArray();
     for (const nbt::Tag &el : tag.asList())
-      arr.push_back(nbtTagToJsonValue(el));
-    return picojson::value(std::move(arr));
+      arr.push(nbtTagToJsonValue(doc, el));
+    return arr;
   }
   case 10: { // Compound
-    picojson::object obj;
+    JsonMutVal obj = doc.makeObject();
     for (const auto &[k, v] : tag.asCompound())
-      obj.emplace(k, nbtTagToJsonValue(v));
-    return picojson::value(std::move(obj));
+      obj.put(k, nbtTagToJsonValue(doc, v));
+    return obj;
   }
   default:
-    return picojson::value();
+    return doc.makeNull();
   }
 }
 
@@ -1614,7 +1614,8 @@ bool resolveItemModifierFns(World &world, std::string_view rawSpec,
     StringReader sr(trimmed);
     CommandSyntaxError snbtErr;
     if (auto tag = parseSnbtTag(sr, &snbtErr); tag && !sr.canRead()) {
-      const std::string json = nbtTagToJsonValue(*tag).serialize();
+      JsonMutDoc jsonDoc;
+      const std::string json = nbtTagToJsonValue(jsonDoc, *tag).serialize();
       if (parseLootItemModifierJson(json, outFns, parseErr))
         return true;
     }
@@ -1773,7 +1774,9 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
     std::string parseErr;
     const std::string_view raw = cc.rawInput("predicate");
     if (!parseLootPredicateJson(raw, pred, parseErr)) {
-      const std::string json = nbtTagToJsonValue(cc.getNbt("predicate")).serialize();
+      JsonMutDoc jsonDoc;
+      const std::string json =
+          nbtTagToJsonValue(jsonDoc, cc.getNbt("predicate")).serialize();
       if (!parseLootPredicateJson(json, pred, parseErr))
         return false;
     }

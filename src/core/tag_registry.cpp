@@ -3,7 +3,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/engine_types.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include <zlib.h>
 
 #include <algorithm>
@@ -341,57 +341,46 @@ std::string_view TagLoader::canonicalizeElementKey(std::string_view raw,
 
 bool TagLoader::parseTagJson(const std::string &source, bool &replace,
                              std::vector<Entry> &entries, std::string &error) {
-  picojson::value root;
   error.clear();
-  auto end = picojson::parse(root, source.begin(), source.end(), &error);
-  if (!error.empty())
+  const JsonDoc doc = JsonDoc::parse(source, &error);
+  if (!doc)
     return false;
-  while (end != source.end() &&
-         (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r'))
-    ++end;
-  if (end != source.end()) {
-    error = "trailing JSON content";
-    return false;
-  }
-  if (!root.is<picojson::object>()) {
+  const JsonVal root = doc.root();
+  if (!root.isObject()) {
     error = "expected object";
     return false;
   }
-  const auto &object = root.get<picojson::object>();
-  auto it = object.find("replace");
   replace = false;
-  if (it != object.end()) {
-    if (!it->second.is<bool>()) {
+  if (const JsonVal rep = root["replace"]) {
+    if (!rep.isBool()) {
       error = "replace must be boolean";
       return false;
     }
-    replace = it->second.get<bool>();
+    replace = rep.asBool();
   }
-  it = object.find("values");
-  if (it == object.end() || !it->second.is<picojson::array>()) {
+  const JsonVal values = root["values"];
+  if (!values.isArray()) {
     error = "values must be an array";
     return false;
   }
-  for (const auto &value : it->second.get<picojson::array>()) {
+  for (const JsonVal value : values.items()) {
     std::string id;
     bool required = true;
-    if (value.is<std::string>()) {
-      id = value.get<std::string>();
-    } else if (value.is<picojson::object>()) {
-      const auto &item = value.get<picojson::object>();
-      const auto idIt = item.find("id");
-      if (idIt == item.end() || !idIt->second.is<std::string>()) {
+    if (value.isString()) {
+      id = value.asString();
+    } else if (value.isObject()) {
+      const JsonVal idVal = value["id"];
+      if (!idVal.isString()) {
         error = "entry id must be a string";
         return false;
       }
-      id = idIt->second.get<std::string>();
-      const auto req = item.find("required");
-      if (req != item.end()) {
-        if (!req->second.is<bool>()) {
+      id = idVal.asString();
+      if (const JsonVal req = value["required"]) {
+        if (!req.isBool()) {
           error = "entry required must be boolean";
           return false;
         }
-        required = req->second.get<bool>();
+        required = req.asBool();
       }
     } else {
       error = "entry must be a string or object";

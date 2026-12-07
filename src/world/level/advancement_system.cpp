@@ -1,6 +1,6 @@
 #include "tuff/world/level/advancement_system.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
@@ -146,21 +146,20 @@ void writeUtf8Atomic(const std::filesystem::path &path,
 // JSON <-> NBT / Predicate parsing helpers
 // ---------------------------------------------------------------------------
 
-nbt::Tag jsonToNbtTag(const picojson::value &v) {
-  if (v.is<std::string>())
-    return nbt::Tag::makeString(v.get<std::string>());
-  if (v.is<bool>())
-    return nbt::Tag::makeByte(static_cast<std::int8_t>(v.get<bool>() ? 1 : 0));
-  if (v.is<double>()) {
-    const double d = v.get<double>();
-    if (std::floor(d) == d && d >= -2147483648.0 && d <= 2147483647.0)
-      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
-    return nbt::Tag::makeDouble(d);
+nbt::Tag jsonToNbtTag(JsonVal v) {
+  if (v.isString())
+    return nbt::Tag::makeString(v.asString());
+  if (v.isBool())
+    return nbt::Tag::makeByte(static_cast<std::int8_t>(v.asBool() ? 1 : 0));
+  if (v.isNumber()) {
+    if (const auto iv = v.tryInt32())
+      return nbt::Tag::makeInt(*iv);
+    return nbt::Tag::makeDouble(v.asDouble());
   }
-  if (v.is<picojson::array>()) {
+  if (v.isArray()) {
     std::vector<nbt::Tag> list;
     std::uint8_t elemType = 0;
-    for (const auto &el : v.get<picojson::array>()) {
+    for (JsonVal el : v.items()) {
       nbt::Tag converted = jsonToNbtTag(el);
       if (elemType == 0)
         elemType = converted.type();
@@ -168,207 +167,190 @@ nbt::Tag jsonToNbtTag(const picojson::value &v) {
     }
     return nbt::Tag::makeList(elemType, std::move(list));
   }
-  if (v.is<picojson::object>()) {
+  if (v.isObject()) {
     nbt::Tag comp = nbt::Tag::makeCompound();
-    for (const auto &[k, val] : v.get<picojson::object>())
-      comp.put(k, jsonToNbtTag(val));
+    for (auto [k, val] : v.entries())
+      comp.put(std::string(k), jsonToNbtTag(val));
     return comp;
   }
   return nbt::Tag();
 }
 
-void parseTextComponentJson(const picojson::value &v, std::string &outText,
+void parseTextComponentJson(JsonVal v, std::string &outText,
                             bool &outIsTranslation, nbt::Tag &outNbt) {
   outNbt = jsonToNbtTag(v);
-  if (v.is<std::string>()) {
-    outText = v.get<std::string>();
+  if (v.isString()) {
+    outText = v.asString();
     outIsTranslation = false;
     return;
   }
-  if (v.is<picojson::object>()) {
-    const auto &obj = v.get<picojson::object>();
-    if (auto it = obj.find("translate");
-        it != obj.end() && it->second.is<std::string>()) {
-      outText = it->second.get<std::string>();
+  if (v.isObject()) {
+    if (JsonVal tr = v["translate"]; tr.isString()) {
+      outText = tr.asString();
       outIsTranslation = true;
       return;
     }
-    if (auto it = obj.find("text");
-        it != obj.end() && it->second.is<std::string>()) {
-      outText = it->second.get<std::string>();
+    if (JsonVal tx = v["text"]; tx.isString()) {
+      outText = tx.asString();
       outIsTranslation = false;
       return;
     }
   }
 }
 
-IntBounds parseIntBounds(const picojson::value &v) {
+IntBounds parseIntBounds(JsonVal v) {
   IntBounds b;
-  if (v.is<double>()) {
-    const int exact = static_cast<int>(v.get<double>());
+  if (v.isNumber()) {
+    const int exact = v.asInt();
     b.min = exact;
     b.max = exact;
-  } else if (v.is<picojson::object>()) {
-    const auto &obj = v.get<picojson::object>();
-    if (auto it = obj.find("min"); it != obj.end() && it->second.is<double>())
-      b.min = static_cast<int>(it->second.get<double>());
-    if (auto it = obj.find("max"); it != obj.end() && it->second.is<double>())
-      b.max = static_cast<int>(it->second.get<double>());
+  } else if (v.isObject()) {
+    if (JsonVal mn = v["min"]; mn.isNumber())
+      b.min = mn.asInt();
+    if (JsonVal mx = v["max"]; mx.isNumber())
+      b.max = mx.asInt();
   }
   return b;
 }
 
-DoubleBounds parseDoubleBounds(const picojson::value &v) {
+DoubleBounds parseDoubleBounds(JsonVal v) {
   DoubleBounds b;
-  if (v.is<double>()) {
-    const double exact = v.get<double>();
+  if (v.isNumber()) {
+    const double exact = v.asDouble();
     b.min = exact;
     b.max = exact;
-  } else if (v.is<picojson::object>()) {
-    const auto &obj = v.get<picojson::object>();
-    if (auto it = obj.find("min"); it != obj.end() && it->second.is<double>())
-      b.min = it->second.get<double>();
-    if (auto it = obj.find("max"); it != obj.end() && it->second.is<double>())
-      b.max = it->second.get<double>();
+  } else if (v.isObject()) {
+    if (JsonVal mn = v["min"]; mn.isNumber())
+      b.min = mn.asDouble();
+    if (JsonVal mx = v["max"]; mx.isNumber())
+      b.max = mx.asDouble();
   }
   return b;
 }
 
-void parseStringOrListIds(const picojson::value &v,
+void parseStringOrListIds(JsonVal v,
                           std::vector<std::string> &outItems,
                           std::optional<std::string> *outTag = nullptr) {
-  if (v.is<std::string>()) {
-    const std::string &s = v.get<std::string>();
+  if (v.isString()) {
+    const std::string_view s = v.asStringView();
     if (!s.empty() && s.front() == '#' && outTag != nullptr)
       *outTag = stripNamespaceOrNormalizeTag(s);
     else
       outItems.push_back(normalizeId(s));
-  } else if (v.is<picojson::array>()) {
-    for (const auto &el : v.get<picojson::array>()) {
-      if (el.is<std::string>())
-        outItems.push_back(normalizeId(el.get<std::string>()));
+  } else if (v.isArray()) {
+    for (JsonVal el : v.items()) {
+      if (el.isString())
+        outItems.push_back(normalizeId(el.asStringView()));
     }
   }
 }
 
-AdvItemPredicate parseItemPredicate(const picojson::value &v) {
+AdvItemPredicate parseItemPredicate(JsonVal v) {
   AdvItemPredicate p;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("items"); it != obj.end())
-    parseStringOrListIds(it->second, p.items, &p.tag);
-  if (auto it = obj.find("tag"); it != obj.end() && it->second.is<std::string>())
-    p.tag = stripNamespaceOrNormalizeTag(it->second.get<std::string>());
-  if (auto it = obj.find("count"); it != obj.end())
-    p.count = parseIntBounds(it->second);
-  if (auto it = obj.find("potion");
-      it != obj.end() && it->second.is<std::string>())
-    p.potion = normalizeId(it->second.get<std::string>());
+  if (JsonVal items = v["items"]; items)
+    parseStringOrListIds(items, p.items, &p.tag);
+  if (JsonVal tag = v["tag"]; tag.isString())
+    p.tag = stripNamespaceOrNormalizeTag(tag.asStringView());
+  if (JsonVal count = v["count"]; count)
+    p.count = parseIntBounds(count);
+  if (JsonVal potion = v["potion"]; potion.isString())
+    p.potion = normalizeId(potion.asStringView());
   return p;
 }
 
-AdvBlockPredicate parseBlockPredicate(const picojson::value &v) {
+AdvBlockPredicate parseBlockPredicate(JsonVal v) {
   AdvBlockPredicate p;
-  if (v.is<std::string>()) {
-    p.blocks.push_back(normalizeId(v.get<std::string>()));
+  if (v.isString()) {
+    p.blocks.push_back(normalizeId(v.asStringView()));
     return p;
   }
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("blocks"); it != obj.end())
-    parseStringOrListIds(it->second, p.blocks, &p.tag);
-  if (auto it = obj.find("tag"); it != obj.end() && it->second.is<std::string>())
-    p.tag = stripNamespaceOrNormalizeTag(it->second.get<std::string>());
-  if (auto it = obj.find("state"); it != obj.end() && it->second.is<picojson::object>()) {
-    for (const auto &[k, val] : it->second.get<picojson::object>()) {
-      if (val.is<std::string>())
-        p.stateProperties.emplace(k, val.get<std::string>());
-      else if (val.is<bool>())
-        p.stateProperties.emplace(k, val.get<bool>() ? "true" : "false");
-      else if (val.is<double>())
-        p.stateProperties.emplace(
-            k, std::to_string(static_cast<int>(val.get<double>())));
+  if (JsonVal blocks = v["blocks"]; blocks)
+    parseStringOrListIds(blocks, p.blocks, &p.tag);
+  if (JsonVal tag = v["tag"]; tag.isString())
+    p.tag = stripNamespaceOrNormalizeTag(tag.asStringView());
+  if (JsonVal state = v["state"]; state.isObject()) {
+    for (auto [k, val] : state.entries()) {
+      if (val.isString())
+        p.stateProperties.emplace(std::string(k), val.asString());
+      else if (val.isBool())
+        p.stateProperties.emplace(std::string(k), val.asBool() ? "true" : "false");
+      else if (val.isNumber())
+        p.stateProperties.emplace(std::string(k), std::to_string(val.asInt()));
     }
   }
   return p;
 }
 
-AdvEntityPredicate parseEntityPredicateDirect(const picojson::value &v) {
+AdvEntityPredicate parseEntityPredicateDirect(JsonVal v) {
   AdvEntityPredicate p;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("type"); it != obj.end())
-    parseStringOrListIds(it->second, p.types, &p.typeTag);
+  if (JsonVal type = v["type"]; type)
+    parseStringOrListIds(type, p.types, &p.typeTag);
   return p;
 }
 
 std::optional<AdvEntityPredicate>
-parseContextAwareEntity(const picojson::value &v) {
-  if (v.is<picojson::object>())
+parseContextAwareEntity(JsonVal v) {
+  if (v.isObject())
     return parseEntityPredicateDirect(v);
-  if (v.is<picojson::array>()) {
-    for (const auto &entry : v.get<picojson::array>()) {
-      if (!entry.is<picojson::object>())
+  if (v.isArray()) {
+    for (JsonVal entry : v.items()) {
+      if (!entry.isObject())
         continue;
-      const auto &obj = entry.get<picojson::object>();
-      if (auto pred = obj.find("predicate"); pred != obj.end())
-        return parseEntityPredicateDirect(pred->second);
+      if (JsonVal pred = entry["predicate"]; pred)
+        return parseEntityPredicateDirect(pred);
     }
     return AdvEntityPredicate{};
   }
   return std::nullopt;
 }
 
-AdvLocationPredicate parseLocationPredicateObj(const picojson::value &v) {
+AdvLocationPredicate parseLocationPredicateObj(JsonVal v) {
   AdvLocationPredicate p;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("dimension");
-      it != obj.end() && it->second.is<std::string>())
-    p.dimension = normalizeId(it->second.get<std::string>());
-  if (auto it = obj.find("biomes"); it != obj.end())
-    parseStringOrListIds(it->second, p.biomes);
-  if (auto it = obj.find("structures"); it != obj.end())
-    parseStringOrListIds(it->second, p.structures);
-  if (auto it = obj.find("position");
-      it != obj.end() && it->second.is<picojson::object>()) {
-    const auto &posObj = it->second.get<picojson::object>();
-    if (auto xi = posObj.find("x"); xi != posObj.end())
-      p.x = parseDoubleBounds(xi->second);
-    if (auto yi = posObj.find("y"); yi != posObj.end())
-      p.y = parseDoubleBounds(yi->second);
-    if (auto zi = posObj.find("z"); zi != posObj.end())
-      p.z = parseDoubleBounds(zi->second);
+  if (JsonVal dim = v["dimension"]; dim.isString())
+    p.dimension = normalizeId(dim.asStringView());
+  if (JsonVal biomes = v["biomes"]; biomes)
+    parseStringOrListIds(biomes, p.biomes);
+  if (JsonVal structures = v["structures"]; structures)
+    parseStringOrListIds(structures, p.structures);
+  if (JsonVal posObj = v["position"]; posObj.isObject()) {
+    if (JsonVal xi = posObj["x"]; xi)
+      p.x = parseDoubleBounds(xi);
+    if (JsonVal yi = posObj["y"]; yi)
+      p.y = parseDoubleBounds(yi);
+    if (JsonVal zi = posObj["z"]; zi)
+      p.z = parseDoubleBounds(zi);
   }
-  if (auto it = obj.find("block"); it != obj.end())
-    p.block = parseBlockPredicate(it->second);
+  if (JsonVal block = v["block"]; block)
+    p.block = parseBlockPredicate(block);
   return p;
 }
 
 std::optional<AdvLocationPredicate>
-parseContextAwareLocation(const picojson::value &v) {
-  if (v.is<picojson::object>()) {
-    const auto &obj = v.get<picojson::object>();
-    if (auto it = obj.find("location"); it != obj.end())
-      return parseLocationPredicateObj(it->second);
+parseContextAwareLocation(JsonVal v) {
+  if (v.isObject()) {
+    if (JsonVal loc = v["location"]; loc)
+      return parseLocationPredicateObj(loc);
     return parseLocationPredicateObj(v);
   }
-  if (v.is<picojson::array>()) {
+  if (v.isArray()) {
     AdvLocationPredicate merged;
     bool hasAny = false;
-    for (const auto &entry : v.get<picojson::array>()) {
-      if (!entry.is<picojson::object>())
+    for (JsonVal entry : v.items()) {
+      if (!entry.isObject())
         continue;
-      const auto &obj = entry.get<picojson::object>();
-      if (auto pred = obj.find("predicate"); pred != obj.end()) {
-        merged = parseLocationPredicateObj(pred->second);
+      if (JsonVal pred = entry["predicate"]; pred) {
+        merged = parseLocationPredicateObj(pred);
         hasAny = true;
-      } else if (auto it = obj.find("block"); it != obj.end()) {
-        merged.block = parseBlockPredicate(it->second);
+      } else if (JsonVal blk = entry["block"]; blk) {
+        merged.block = parseBlockPredicate(blk);
         hasAny = true;
       }
     }
@@ -378,126 +360,111 @@ parseContextAwareLocation(const picojson::value &v) {
   return std::nullopt;
 }
 
-AdvDamageSourcePredicate parseDamageSourcePredicate(const picojson::value &v) {
+AdvDamageSourcePredicate parseDamageSourcePredicate(JsonVal v) {
   AdvDamageSourcePredicate p;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("tags"); it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &entry : it->second.get<picojson::array>()) {
-      if (!entry.is<picojson::object>())
+  if (JsonVal tags = v["tags"]; tags.isArray()) {
+    for (JsonVal entry : tags.items()) {
+      if (!entry.isObject())
         continue;
-      const auto &tobj = entry.get<picojson::object>();
-      auto idIt = tobj.find("id");
-      auto expIt = tobj.find("expected");
-      const bool expected =
-          (expIt != tobj.end() && expIt->second.is<bool>())
-              ? expIt->second.get<bool>()
-              : true;
-      if (expected && idIt != tobj.end() && idIt->second.is<std::string>())
-        p.tags.push_back(stripNamespaceOrNormalizeTag(idIt->second.get<std::string>()));
+      JsonVal idVal = entry["id"];
+      JsonVal expVal = entry["expected"];
+      const bool expected = expVal.isBool() ? expVal.asBool() : true;
+      if (expected && idVal.isString())
+        p.tags.push_back(stripNamespaceOrNormalizeTag(idVal.asStringView()));
     }
   }
-  if (auto it = obj.find("direct_entity"); it != obj.end())
-    p.directEntity = parseEntityPredicateDirect(it->second);
-  if (auto it = obj.find("source_entity"); it != obj.end())
-    p.sourceEntity = parseEntityPredicateDirect(it->second);
+  if (JsonVal de = v["direct_entity"]; de)
+    p.directEntity = parseEntityPredicateDirect(de);
+  if (JsonVal se = v["source_entity"]; se)
+    p.sourceEntity = parseEntityPredicateDirect(se);
   return p;
 }
 
-AdvDistancePredicate parseDistancePredicate(const picojson::value &v) {
+AdvDistancePredicate parseDistancePredicate(JsonVal v) {
   AdvDistancePredicate p;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return p;
-  const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("horizontal"); it != obj.end())
-    p.horizontal = parseDoubleBounds(it->second);
-  if (auto it = obj.find("vertical"); it != obj.end())
-    p.vertical = parseDoubleBounds(it->second);
-  if (auto it = obj.find("absolute"); it != obj.end())
-    p.absolute = parseDoubleBounds(it->second);
+  if (JsonVal h = v["horizontal"]; h)
+    p.horizontal = parseDoubleBounds(h);
+  if (JsonVal ve = v["vertical"]; ve)
+    p.vertical = parseDoubleBounds(ve);
+  if (JsonVal a = v["absolute"]; a)
+    p.absolute = parseDoubleBounds(a);
   return p;
 }
 
-CriterionConditions parseConditions(CriteriaTriggerId trigger,
-                                    const picojson::value &v) {
+CriterionConditions parseConditions(CriteriaTriggerId trigger, JsonVal v) {
   CriterionConditions c;
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return c;
-  const auto &obj = v.get<picojson::object>();
 
-  if (auto it = obj.find("items"); it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &el : it->second.get<picojson::array>())
+  if (JsonVal items = v["items"]; items.isArray()) {
+    for (JsonVal el : items.items())
       c.items.push_back(parseItemPredicate(el));
   }
-  if (auto it = obj.find("slots"); it != obj.end() && it->second.is<picojson::object>()) {
-    const auto &slots = it->second.get<picojson::object>();
-    if (auto ei = slots.find("empty"); ei != slots.end())
-      c.emptySlots = parseIntBounds(ei->second);
-    if (auto fi = slots.find("full"); fi != slots.end())
-      c.fullSlots = parseIntBounds(fi->second);
-    if (auto oi = slots.find("occupied"); oi != slots.end())
-      c.occupiedSlots = parseIntBounds(oi->second);
+  if (JsonVal slots = v["slots"]; slots.isObject()) {
+    if (JsonVal ei = slots["empty"]; ei)
+      c.emptySlots = parseIntBounds(ei);
+    if (JsonVal fi = slots["full"]; fi)
+      c.fullSlots = parseIntBounds(fi);
+    if (JsonVal oi = slots["occupied"]; oi)
+      c.occupiedSlots = parseIntBounds(oi);
   }
-  if (auto it = obj.find("item"); it != obj.end())
-    c.item = parseItemPredicate(it->second);
-  if (auto it = obj.find("levels"); it != obj.end())
-    c.levels = parseIntBounds(it->second);
-  if (auto it = obj.find("entity"); it != obj.end())
-    c.entity = parseContextAwareEntity(it->second);
-  if (auto it = obj.find("killing_blow"); it != obj.end())
-    c.killingBlow = parseDamageSourcePredicate(it->second);
-  if (auto it = obj.find("parent"); it != obj.end())
-    c.parent = parseContextAwareEntity(it->second);
-  if (auto it = obj.find("partner"); it != obj.end())
-    c.partner = parseContextAwareEntity(it->second);
-  if (auto it = obj.find("child"); it != obj.end())
-    c.child = parseContextAwareEntity(it->second);
-  if (auto it = obj.find("block"); it != obj.end())
-    c.block = parseBlockPredicate(it->second);
-  if (auto it = obj.find("location"); it != obj.end())
-    c.location = parseContextAwareLocation(it->second);
-  if (auto it = obj.find("player"); it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &entry : it->second.get<picojson::array>()) {
-      if (!entry.is<picojson::object>())
+  if (JsonVal item = v["item"]; item)
+    c.item = parseItemPredicate(item);
+  if (JsonVal levels = v["levels"]; levels)
+    c.levels = parseIntBounds(levels);
+  if (JsonVal entity = v["entity"]; entity)
+    c.entity = parseContextAwareEntity(entity);
+  if (JsonVal kb = v["killing_blow"]; kb)
+    c.killingBlow = parseDamageSourcePredicate(kb);
+  if (JsonVal parent = v["parent"]; parent)
+    c.parent = parseContextAwareEntity(parent);
+  if (JsonVal partner = v["partner"]; partner)
+    c.partner = parseContextAwareEntity(partner);
+  if (JsonVal child = v["child"]; child)
+    c.child = parseContextAwareEntity(child);
+  if (JsonVal block = v["block"]; block)
+    c.block = parseBlockPredicate(block);
+  if (JsonVal location = v["location"]; location)
+    c.location = parseContextAwareLocation(location);
+  if (JsonVal player = v["player"]; player.isArray()) {
+    for (JsonVal entry : player.items()) {
+      if (!entry.isObject())
         continue;
-      const auto &eobj = entry.get<picojson::object>();
-      if (auto cond = eobj.find("condition");
-          cond != eobj.end() && cond->second.is<std::string>()) {
-        const std::string condName = normalizeId(cond->second.get<std::string>());
+      if (JsonVal cond = entry["condition"]; cond.isString()) {
+        const std::string condName = normalizeId(cond.asStringView());
         if (condName == "minecraft:entity_properties") {
-          if (auto pred = eobj.find("predicate");
-              pred != eobj.end() && pred->second.is<picojson::object>()) {
-            const auto &pobj = pred->second.get<picojson::object>();
-            if (auto locIt = pobj.find("location"); locIt != pobj.end())
-              c.location = parseLocationPredicateObj(locIt->second);
+          if (JsonVal pred = entry["predicate"]; pred.isObject()) {
+            if (JsonVal locVal = pred["location"]; locVal)
+              c.location = parseLocationPredicateObj(locVal);
           }
         } else if (condName == "minecraft:location_check") {
-          if (auto pred = eobj.find("predicate"); pred != eobj.end())
-            c.location = parseLocationPredicateObj(pred->second);
+          if (JsonVal pred = entry["predicate"]; pred)
+            c.location = parseLocationPredicateObj(pred);
         }
       }
     }
-  } else if (auto it2 = obj.find("player");
-             it2 != obj.end() && it2->second.is<picojson::object>()) {
-    const auto &pobj = it2->second.get<picojson::object>();
-    if (auto locIt = pobj.find("location"); locIt != pobj.end())
-      c.location = parseLocationPredicateObj(locIt->second);
+  } else if (player.isObject()) {
+    if (JsonVal locVal = player["location"]; locVal)
+      c.location = parseLocationPredicateObj(locVal);
   }
-  if (auto it = obj.find("start_position"); it != obj.end())
-    c.startPosition = parseLocationPredicateObj(it->second);
-  if (auto it = obj.find("distance"); it != obj.end())
-    c.distance = parseDistancePredicate(it->second);
-  if (auto it = obj.find("from"); it != obj.end() && it->second.is<std::string>())
-    c.fromDimension = normalizeId(it->second.get<std::string>());
-  if (auto it = obj.find("to"); it != obj.end() && it->second.is<std::string>())
-    c.toDimension = normalizeId(it->second.get<std::string>());
-  if (auto it = obj.find("recipe"); it != obj.end() && it->second.is<std::string>())
-    c.recipeId = normalizeId(it->second.get<std::string>());
-  if (auto it = obj.find("potion"); it != obj.end() && it->second.is<std::string>())
-    c.potionId = normalizeId(it->second.get<std::string>());
-  if (auto it = obj.find("effects"); it != obj.end() && it->second.is<picojson::object>()) {
-    for (const auto &[k, val] : it->second.get<picojson::object>()) {
+  if (JsonVal sp = v["start_position"]; sp)
+    c.startPosition = parseLocationPredicateObj(sp);
+  if (JsonVal dist = v["distance"]; dist)
+    c.distance = parseDistancePredicate(dist);
+  if (JsonVal from = v["from"]; from.isString())
+    c.fromDimension = normalizeId(from.asStringView());
+  if (JsonVal to = v["to"]; to.isString())
+    c.toDimension = normalizeId(to.asStringView());
+  if (JsonVal recipe = v["recipe"]; recipe.isString())
+    c.recipeId = normalizeId(recipe.asStringView());
+  if (JsonVal potion = v["potion"]; potion.isString())
+    c.potionId = normalizeId(potion.asStringView());
+  if (JsonVal effects = v["effects"]; effects.isObject()) {
+    for (auto [k, val] : effects.entries()) {
       (void)val;
       c.effectIds.push_back(normalizeId(k));
     }
@@ -505,12 +472,11 @@ CriterionConditions parseConditions(CriteriaTriggerId trigger,
   if (trigger == CriteriaTriggerId::EntityKilledPlayer ||
       trigger == CriteriaTriggerId::PlayerKilledEntity) {
     // Also check "damage" -> "blocked" if present on EntityHurtPlayer-style rules.
-    if (auto it = obj.find("damage"); it != obj.end() && it->second.is<picojson::object>()) {
-      const auto &dobj = it->second.get<picojson::object>();
-      if (auto bIt = dobj.find("blocked"); bIt != dobj.end() && bIt->second.is<bool>()) {
+    if (JsonVal dmg = v["damage"]; dmg.isObject()) {
+      if (JsonVal blk = dmg["blocked"]; blk.isBool()) {
         if (!c.killingBlow)
           c.killingBlow = AdvDamageSourcePredicate{};
-        c.killingBlow->blocked = bIt->second.get<bool>();
+        c.killingBlow->blocked = blk.asBool();
       }
     }
   }
@@ -1133,61 +1099,53 @@ bool AdvancementRegistry::add(AdvancementDefinition def, std::string *outError) 
 bool AdvancementRegistry::loadSingleJson(std::string_view advancementId,
                                          std::string_view jsonText,
                                          std::string *outError) {
-  picojson::value root;
   std::string err;
-  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
-  if (!err.empty() || !root.is<picojson::object>()) {
+  JsonDoc doc = JsonDoc::parse(jsonText, &err);
+  if (!doc || !doc.root().isObject()) {
     if (outError)
       *outError = err.empty() ? "advancement JSON must be an object" : err;
     return false;
   }
-  const auto &obj = root.get<picojson::object>();
+  JsonVal obj = doc.root();
 
   AdvancementDefinition def;
   def.id = normalizeId(advancementId);
 
-  if (auto it = obj.find("parent"); it != obj.end() && it->second.is<std::string>())
-    def.parent = normalizeId(it->second.get<std::string>());
+  if (JsonVal parent = obj["parent"]; parent.isString())
+    def.parent = normalizeId(parent.asStringView());
 
-  if (auto it = obj.find("display"); it != obj.end() && it->second.is<picojson::object>()) {
-    const auto &dobj = it->second.get<picojson::object>();
+  if (JsonVal dobj = obj["display"]; dobj.isObject()) {
     AdvancementDisplay disp;
-    if (auto iconIt = dobj.find("icon"); iconIt != dobj.end()) {
-      if (iconIt->second.is<std::string>()) {
-        disp.iconItem = normalizeId(iconIt->second.get<std::string>());
-      } else if (iconIt->second.is<picojson::object>()) {
-        const auto &iobj = iconIt->second.get<picojson::object>();
-        if (auto idIt = iobj.find("id");
-            idIt != iobj.end() && idIt->second.is<std::string>()) {
-          disp.iconItem = normalizeId(idIt->second.get<std::string>());
+    if (JsonVal iconVal = dobj["icon"]; iconVal) {
+      if (iconVal.isString()) {
+        disp.iconItem = normalizeId(iconVal.asStringView());
+      } else if (iconVal.isObject()) {
+        if (JsonVal idVal = iconVal["id"]; idVal.isString()) {
+          disp.iconItem = normalizeId(idVal.asStringView());
         }
-        if (auto cntIt = iobj.find("count");
-            cntIt != iobj.end() && cntIt->second.is<double>()) {
-          disp.iconCount = std::max(1, static_cast<int>(cntIt->second.get<double>()));
+        if (JsonVal cntVal = iconVal["count"]; cntVal.isNumber()) {
+          disp.iconCount = std::max(1, cntVal.asInt());
         }
-        if (auto compIt = iobj.find("components");
-            compIt != iobj.end() && compIt->second.is<picojson::object>()) {
-          for (const auto &[ck, cv] : compIt->second.get<picojson::object>())
+        if (JsonVal compVal = iconVal["components"]; compVal.isObject()) {
+          for (auto [ck, cv] : compVal.entries())
             disp.iconComponents.emplace(normalizeId(ck), jsonToNbtTag(cv));
         }
       }
     }
-    if (auto tIt = dobj.find("title"); tIt != dobj.end()) {
-      parseTextComponentJson(tIt->second, disp.title, disp.titleIsTranslation,
+    if (JsonVal tVal = dobj["title"]; tVal) {
+      parseTextComponentJson(tVal, disp.title, disp.titleIsTranslation,
                              disp.titleComponent);
     }
-    if (auto descIt = dobj.find("description"); descIt != dobj.end()) {
-      parseTextComponentJson(descIt->second, disp.description,
+    if (JsonVal descVal = dobj["description"]; descVal) {
+      parseTextComponentJson(descVal, disp.description,
                              disp.descriptionIsTranslation,
                              disp.descriptionComponent);
     }
-    if (auto bgIt = dobj.find("background");
-        bgIt != dobj.end() && bgIt->second.is<std::string>()) {
-      disp.background = normalizeId(bgIt->second.get<std::string>());
+    if (JsonVal bgVal = dobj["background"]; bgVal.isString()) {
+      disp.background = normalizeId(bgVal.asStringView());
     }
-    if (auto frameIt = dobj.find("frame");
-        frameIt != dobj.end() && frameIt->second.is<std::string>()) {
-      const auto &f = frameIt->second.get<std::string>();
+    if (JsonVal frameVal = dobj["frame"]; frameVal.isString()) {
+      const std::string_view f = frameVal.asStringView();
       if (f == "challenge")
         disp.frame = AdvancementFrame::Challenge;
       else if (f == "goal")
@@ -1195,82 +1153,71 @@ bool AdvancementRegistry::loadSingleJson(std::string_view advancementId,
       else
         disp.frame = AdvancementFrame::Task;
     }
-    if (auto stIt = dobj.find("show_toast");
-        stIt != dobj.end() && stIt->second.is<bool>()) {
-      disp.showToast = stIt->second.get<bool>();
+    if (JsonVal stVal = dobj["show_toast"]; stVal.isBool()) {
+      disp.showToast = stVal.asBool();
     }
-    if (auto acIt = dobj.find("announce_to_chat");
-        acIt != dobj.end() && acIt->second.is<bool>()) {
-      disp.announceToChat = acIt->second.get<bool>();
+    if (JsonVal acVal = dobj["announce_to_chat"]; acVal.isBool()) {
+      disp.announceToChat = acVal.asBool();
     }
-    if (auto hidIt = dobj.find("hidden");
-        hidIt != dobj.end() && hidIt->second.is<bool>()) {
-      disp.hidden = hidIt->second.get<bool>();
+    if (JsonVal hidVal = dobj["hidden"]; hidVal.isBool()) {
+      disp.hidden = hidVal.asBool();
     }
     def.display = std::move(disp);
   }
 
-  if (auto it = obj.find("rewards"); it != obj.end() && it->second.is<picojson::object>()) {
-    const auto &robj = it->second.get<picojson::object>();
-    if (auto xpIt = robj.find("experience");
-        xpIt != robj.end() && xpIt->second.is<double>()) {
-      def.rewards.experience = static_cast<int>(xpIt->second.get<double>());
+  if (JsonVal robj = obj["rewards"]; robj.isObject()) {
+    if (JsonVal xpVal = robj["experience"]; xpVal.isNumber()) {
+      def.rewards.experience = xpVal.asInt();
     }
-    if (auto recIt = robj.find("recipes");
-        recIt != robj.end() && recIt->second.is<picojson::array>()) {
-      for (const auto &el : recIt->second.get<picojson::array>()) {
-        if (el.is<std::string>())
-          def.rewards.recipes.push_back(normalizeId(el.get<std::string>()));
+    if (JsonVal recVal = robj["recipes"]; recVal.isArray()) {
+      for (JsonVal el : recVal.items()) {
+        if (el.isString())
+          def.rewards.recipes.push_back(normalizeId(el.asStringView()));
       }
     }
-    if (auto lootIt = robj.find("loot");
-        lootIt != robj.end() && lootIt->second.is<picojson::array>()) {
-      for (const auto &el : lootIt->second.get<picojson::array>()) {
-        if (el.is<std::string>())
-          def.rewards.loot.push_back(normalizeId(el.get<std::string>()));
+    if (JsonVal lootVal = robj["loot"]; lootVal.isArray()) {
+      for (JsonVal el : lootVal.items()) {
+        if (el.isString())
+          def.rewards.loot.push_back(normalizeId(el.asStringView()));
       }
     }
-    if (auto fnIt = robj.find("function");
-        fnIt != robj.end() && fnIt->second.is<std::string>()) {
-      def.rewards.function = normalizeId(fnIt->second.get<std::string>());
+    if (JsonVal fnVal = robj["function"]; fnVal.isString()) {
+      def.rewards.function = normalizeId(fnVal.asStringView());
     }
   }
 
-  if (auto it = obj.find("criteria"); it != obj.end() && it->second.is<picojson::object>()) {
-    for (const auto &[cname, cval] : it->second.get<picojson::object>()) {
-      if (!cval.is<picojson::object>())
+  if (JsonVal critObj = obj["criteria"]; critObj.isObject()) {
+    for (auto [cname, cval] : critObj.entries()) {
+      if (!cval.isObject())
         continue;
-      const auto &cobj = cval.get<picojson::object>();
+      std::string cnameStr(cname);
       AdvancementCriterion crit;
-      crit.name = cname;
-      if (auto trigIt = cobj.find("trigger");
-          trigIt != cobj.end() && trigIt->second.is<std::string>()) {
-        crit.trigger = criteriaTriggerIdFromString(trigIt->second.get<std::string>());
+      crit.name = cnameStr;
+      if (JsonVal trigVal = cval["trigger"]; trigVal.isString()) {
+        crit.trigger = criteriaTriggerIdFromString(trigVal.asStringView());
       }
-      if (auto condIt = cobj.find("conditions"); condIt != cobj.end()) {
-        crit.conditions = parseConditions(crit.trigger, condIt->second);
+      if (JsonVal condVal = cval["conditions"]; condVal) {
+        crit.conditions = parseConditions(crit.trigger, condVal);
       }
-      def.criteria.emplace(cname, std::move(crit));
+      def.criteria.emplace(std::move(cnameStr), std::move(crit));
     }
   }
 
-  if (auto it = obj.find("requirements");
-      it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &clauseVal : it->second.get<picojson::array>()) {
-      if (!clauseVal.is<picojson::array>())
+  if (JsonVal reqsVal = obj["requirements"]; reqsVal.isArray()) {
+    for (JsonVal clauseVal : reqsVal.items()) {
+      if (!clauseVal.isArray())
         continue;
       std::vector<std::string> clause;
-      for (const auto &nameVal : clauseVal.get<picojson::array>()) {
-        if (nameVal.is<std::string>())
-          clause.push_back(nameVal.get<std::string>());
+      for (JsonVal nameVal : clauseVal.items()) {
+        if (nameVal.isString())
+          clause.push_back(nameVal.asString());
       }
       def.requirements.push_back(std::move(clause));
     }
   }
 
-  if (auto it = obj.find("sends_telemetry_event");
-      it != obj.end() && it->second.is<bool>()) {
-    def.sendsTelemetry = it->second.get<bool>();
+  if (JsonVal telVal = obj["sends_telemetry_event"]; telVal.isBool()) {
+    def.sendsTelemetry = telVal.asBool();
   }
 
   return add(std::move(def), outError);
@@ -2161,62 +2108,60 @@ PlayerAdvancements::advancementFilePath(const std::filesystem::path &worldDir,
 }
 
 std::string PlayerAdvancements::saveJson() const {
-  picojson::object rootObj;
+  JsonMutDoc doc;
+  JsonMutVal rootObj = doc.makeObject();
   for (const auto &[advId, prog] : progress_) {
     if (!prog.hasProgress())
       continue;
-    picojson::object critObj;
+    JsonMutVal critObj = doc.makeObject();
     for (const auto &[cname, crit] : prog.criteria) {
       if (crit.granted) {
-        critObj.emplace(cname,
-                        picojson::value(crit.obtainedIsoUtc.empty()
-                                            ? formatIso8601Utc(crit.obtainedEpochMillis)
-                                            : crit.obtainedIsoUtc));
+        critObj.putString(cname,
+                          crit.obtainedIsoUtc.empty()
+                              ? formatIso8601Utc(crit.obtainedEpochMillis)
+                              : crit.obtainedIsoUtc);
       }
     }
-    picojson::object advObj;
-    advObj.emplace("criteria", picojson::value(std::move(critObj)));
-    advObj.emplace("done", picojson::value(prog.done));
-    rootObj.emplace(advId, picojson::value(std::move(advObj)));
+    JsonMutVal advObj = doc.makeObject();
+    advObj.put("criteria", critObj);
+    advObj.putBool("done", prog.done);
+    rootObj.put(advId, advObj);
   }
-  rootObj.emplace("DataVersion",
-                  picojson::value(static_cast<double>(kDataVersion)));
-  return picojson::value(std::move(rootObj)).serialize(true);
+  rootObj.putInt("DataVersion", kDataVersion);
+  doc.setRoot(rootObj);
+  return doc.serialize(true);
 }
 
 bool PlayerAdvancements::loadJson(std::string_view jsonText,
                                   const AdvancementRegistry &registry,
                                   std::string *outError) {
-  picojson::value root;
   std::string err;
-  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
-  if (!err.empty() || !root.is<picojson::object>()) {
+  JsonDoc doc = JsonDoc::parse(jsonText, &err);
+  if (!doc || !doc.root().isObject()) {
     if (outError)
       *outError = err.empty() ? "player advancements JSON must be an object" : err;
     return false;
   }
 
   reset();
-  const auto &rootObj = root.get<picojson::object>();
-  for (const auto &[key, val] : rootObj) {
+  for (auto [key, val] : doc.root().entries()) {
     if (key == "DataVersion")
       continue;
-    if (!val.is<picojson::object>())
+    if (!val.isObject())
       continue;
     const AdvancementDefinition *def = registry.get(key);
     if (!def)
       continue;
     ensureInitialized(registry, *def);
     auto &prog = progress_[def->id];
-    const auto &advObj = val.get<picojson::object>();
-    if (auto critIt = advObj.find("criteria");
-        critIt != advObj.end() && critIt->second.is<picojson::object>()) {
-      for (const auto &[cname, tsVal] : critIt->second.get<picojson::object>()) {
-        if (!tsVal.is<std::string>() || !def->criteria.contains(cname))
+    if (JsonVal critObj = val["criteria"]; critObj.isObject()) {
+      for (auto [cname, tsVal] : critObj.entries()) {
+        std::string cnameStr(cname);
+        if (!tsVal.isString() || !def->criteria.contains(cnameStr))
           continue;
-        auto parsedMs = parseTimestampToEpochMillis(tsVal.get<std::string>());
+        auto parsedMs = parseTimestampToEpochMillis(tsVal.asStringView());
         const std::int64_t ms = parsedMs.value_or(0);
-        auto &cp = prog.criteria[cname];
+        auto &cp = prog.criteria[cnameStr];
         cp.granted = true;
         cp.obtainedEpochMillis = ms;
         cp.obtainedIsoUtc = formatIso8601Utc(ms);

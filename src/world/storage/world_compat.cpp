@@ -1,6 +1,6 @@
 #include "tuff/world/storage/world_compat.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/chunk/region.hpp"
@@ -408,85 +408,75 @@ std::string WorldCompatReport::formatText() const {
 }
 
 std::string WorldCompatReport::formatJson() const {
-  picojson::object root;
-  root.emplace("tier", picojson::value(std::string(compatTierName(tier))));
-  root.emplace("exit_code", picojson::value(static_cast<double>(exitCode())));
-  root.emplace("intent",
-               picojson::value(std::string(accessIntentName(intent))));
-  root.emplace("layout_kind",
-               picojson::value(std::string(layoutKindName(layoutKind))));
-  root.emplace("has_level_dat", picojson::value(hasLevelDat));
-  root.emplace("used_level_dat_old", picojson::value(usedLevelDatOld));
+  JsonMutDoc doc;
+  JsonMutVal root = doc.makeObject();
+  root.putString("tier", compatTierName(tier));
+  root.putInt("exit_code", exitCode());
+  root.putString("intent", accessIntentName(intent));
+  root.putString("layout_kind", layoutKindName(layoutKind));
+  root.putBool("has_level_dat", hasLevelDat);
+  root.putBool("used_level_dat_old", usedLevelDatOld);
   if (levelVersion.has_value()) {
-    root.emplace("level_version",
-                 picojson::value(static_cast<double>(*levelVersion)));
+    root.putInt("level_version", *levelVersion);
   } else {
-    root.emplace("level_version", picojson::value());
+    root.putNull("level_version");
   }
   if (dataVersion.has_value()) {
-    root.emplace("data_version",
-                 picojson::value(static_cast<double>(*dataVersion)));
+    root.putInt("data_version", *dataVersion);
   } else {
-    root.emplace("data_version", picojson::value());
+    root.putNull("data_version");
   }
   if (chunkDvMin.has_value()) {
-    root.emplace("chunk_dv_min",
-                 picojson::value(static_cast<double>(*chunkDvMin)));
+    root.putInt("chunk_dv_min", *chunkDvMin);
   } else {
-    root.emplace("chunk_dv_min", picojson::value());
+    root.putNull("chunk_dv_min");
   }
   if (chunkDvMax.has_value()) {
-    root.emplace("chunk_dv_max",
-                 picojson::value(static_cast<double>(*chunkDvMax)));
+    root.putInt("chunk_dv_max", *chunkDvMax);
   } else {
-    root.emplace("chunk_dv_max", picojson::value());
+    root.putNull("chunk_dv_max");
   }
-  root.emplace("sampled_chunks",
-               picojson::value(static_cast<double>(sampledChunks)));
-  root.emplace("total_region_files",
-               picojson::value(static_cast<double>(totalRegionFiles)));
-  root.emplace("corrupt_chunks",
-               picojson::value(static_cast<double>(corruptChunks)));
-  root.emplace("lock_conflict", picojson::value(lockConflict));
-  root.emplace("assets_valid", picojson::value(assetsValid));
-  root.emplace("disk_space_sufficient", picojson::value(diskSpaceSufficient));
+  root.putInt("sampled_chunks", static_cast<std::int64_t>(sampledChunks));
+  root.putInt("total_region_files",
+              static_cast<std::int64_t>(totalRegionFiles));
+  root.putInt("corrupt_chunks", static_cast<std::int64_t>(corruptChunks));
+  root.putBool("lock_conflict", lockConflict);
+  root.putBool("assets_valid", assetsValid);
+  root.putBool("disk_space_sufficient", diskSpaceSufficient);
 
-  picojson::array dimsArr;
+  JsonMutVal dimsArr = doc.makeArray();
   for (const auto &d : dimensions) {
-    picojson::object obj;
-    obj.emplace("id", picojson::value(d.id));
-    obj.emplace("type_id", picojson::value(d.typeId));
-    obj.emplace("modeled", picojson::value(d.modeled));
-    obj.emplace("region_files",
-                picojson::value(static_cast<double>(d.regionFiles)));
-    obj.emplace("sampled_chunks",
-                picojson::value(static_cast<double>(d.sampledChunks)));
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("id", d.id);
+    obj.putString("type_id", d.typeId);
+    obj.putBool("modeled", d.modeled);
+    obj.putInt("region_files", static_cast<std::int64_t>(d.regionFiles));
+    obj.putInt("sampled_chunks", static_cast<std::int64_t>(d.sampledChunks));
     if (d.chunkDvMin.has_value())
-      obj.emplace("chunk_dv_min",
-                  picojson::value(static_cast<double>(*d.chunkDvMin)));
+      obj.putInt("chunk_dv_min", *d.chunkDvMin);
     if (d.chunkDvMax.has_value())
-      obj.emplace("chunk_dv_max",
-                  picojson::value(static_cast<double>(*d.chunkDvMax)));
-    dimsArr.emplace_back(std::move(obj));
+      obj.putInt("chunk_dv_max", *d.chunkDvMax);
+    dimsArr.push(obj);
   }
-  root.emplace("dimensions", picojson::value(std::move(dimsArr)));
+  root.put("dimensions", dimsArr);
 
-  auto toJsonArray = [](const std::vector<std::string> &items) {
-    picojson::array arr;
+  auto toJsonArray = [&doc](const std::vector<std::string> &items) {
+    JsonMutVal arr = doc.makeArray();
     for (const auto &s : items)
-      arr.emplace_back(s);
-    return picojson::value(std::move(arr));
+      arr.pushString(s);
+    return arr;
   };
-  root.emplace("enabled_datapacks", toJsonArray(enabledDataPacks));
-  root.emplace("unknown_datapacks", toJsonArray(unknownDataPacks));
-  root.emplace("enabled_features", toJsonArray(enabledFeatures));
-  root.emplace("unknown_features", toJsonArray(unknownFeatures));
-  root.emplace("unmodeled_dimensions", toJsonArray(unmodeledDimensions));
-  root.emplace("reasons", toJsonArray(reasons));
-  root.emplace("warnings", toJsonArray(warnings));
-  root.emplace("evidence_paths", toJsonArray(evidencePaths));
+  root.put("enabled_datapacks", toJsonArray(enabledDataPacks));
+  root.put("unknown_datapacks", toJsonArray(unknownDataPacks));
+  root.put("enabled_features", toJsonArray(enabledFeatures));
+  root.put("unknown_features", toJsonArray(unknownFeatures));
+  root.put("unmodeled_dimensions", toJsonArray(unmodeledDimensions));
+  root.put("reasons", toJsonArray(reasons));
+  root.put("warnings", toJsonArray(warnings));
+  root.put("evidence_paths", toJsonArray(evidencePaths));
 
-  return picojson::value(std::move(root)).serialize(true);
+  doc.setRoot(root);
+  return doc.serialize(true);
 }
 
 WorldCompatReport assessWorld(const WorldLayout &layout,

@@ -15,7 +15,7 @@
 #include "tuff/world/storage/world_layout.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -306,13 +306,11 @@ void testWorldCompatReportGates(const std::filesystem::path &scratch) {
           "Tier A reports sampled chunk DV 4786");
   require(!repA.formatText().empty(), "formatText non-empty");
   {
-    picojson::value json;
     std::string err;
     const std::string rawJson = repA.formatJson();
-    picojson::parse(json, rawJson.begin(), rawJson.end(), &err);
-    require(err.empty() && json.is<picojson::object>() &&
-                json.get<picojson::object>().at("tier").get<std::string>() ==
-                    "A_ReadWrite",
+    JsonDoc doc = JsonDoc::parse(rawJson, &err);
+    require(doc && doc.root().isObject() &&
+                doc.root()["tier"].asStringView() == "A_ReadWrite",
             "formatJson produces valid JSON");
   }
 

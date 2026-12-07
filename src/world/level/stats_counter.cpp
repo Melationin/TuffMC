@@ -1,6 +1,6 @@
 #include "tuff/world/level/stats_counter.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/world/storage/world_layout.hpp"
 
 #include <algorithm>
@@ -331,49 +331,47 @@ ServerStatsCounter::statsFilePath(const std::filesystem::path &worldDir,
 }
 
 std::string ServerStatsCounter::saveJson() const {
-  picojson::object statsObj;
+  JsonMutDoc doc;
+  JsonMutVal statsObj = doc.makeObject();
   for (std::size_t i = 0; i < kStatCategoryCount; ++i) {
     if (stats_[i].empty())
       continue;
-    picojson::object catObj;
+    JsonMutVal catObj = doc.makeObject();
     for (const auto &[key, val] : stats_[i])
-      catObj.emplace(key, picojson::value(static_cast<double>(val)));
-    statsObj.emplace(std::string(kStatCategoryIds[i]),
-                     picojson::value(std::move(catObj)));
+      catObj.putInt(key, val);
+    statsObj.put(kStatCategoryIds[i], catObj);
   }
-  picojson::object rootObj;
-  rootObj.emplace("stats", picojson::value(std::move(statsObj)));
-  rootObj.emplace("DataVersion",
-                  picojson::value(static_cast<double>(kDataVersion)));
-  return picojson::value(std::move(rootObj)).serialize(true);
+  JsonMutVal rootObj = doc.makeObject();
+  rootObj.put("stats", statsObj);
+  rootObj.putInt("DataVersion", kDataVersion);
+  doc.setRoot(rootObj);
+  return doc.serialize(true);
 }
 
 bool ServerStatsCounter::loadJson(std::string_view jsonText,
                                   std::string *outError) {
-  picojson::value root;
   std::string err;
-  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
-  if (!err.empty() || !root.is<picojson::object>()) {
+  JsonDoc doc = JsonDoc::parse(jsonText, &err);
+  if (!doc || !doc.root().isObject()) {
     if (outError)
       *outError = err.empty() ? "stats JSON must be an object" : err;
     return false;
   }
   clear();
-  const auto &rootObj = root.get<picojson::object>();
-  auto statsIt = rootObj.find("stats");
-  if (statsIt == rootObj.end() || !statsIt->second.is<picojson::object>()) {
+  JsonVal statsVal = doc.root()["stats"];
+  if (!statsVal.isObject()) {
     return true;
   }
-  for (const auto &[catKey, catVal] : statsIt->second.get<picojson::object>()) {
+  for (auto [catKey, catVal] : statsVal.entries()) {
     const auto catOpt = statCategoryFromId(catKey);
-    if (!catOpt || !catVal.is<picojson::object>())
+    if (!catOpt || !catVal.isObject())
       continue;
     const auto idx = static_cast<std::size_t>(*catOpt);
-    for (const auto &[entryKey, entryVal] : catVal.get<picojson::object>()) {
-      if (!entryVal.is<double>())
+    for (auto [entryKey, entryVal] : catVal.entries()) {
+      if (!entryVal.isNumber())
         continue;
       stats_[idx][normalizeId(entryKey)] =
-          static_cast<std::int32_t>(entryVal.get<double>());
+          static_cast<std::int32_t>(entryVal.asInt64());
     }
   }
   return true;

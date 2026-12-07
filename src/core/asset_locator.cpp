@@ -1,6 +1,6 @@
 #include "tuff/core/asset_locator.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -193,21 +193,20 @@ AssetLocator::validateRoot(const std::filesystem::path &root,
   if (std::filesystem::is_regular_file(manifestPath, ec) && !ec) {
     res.hasManifest = true;
     const std::string text = readFileText(manifestPath);
-    picojson::value json;
     std::string parseErr;
-    picojson::parse(json, text.begin(), text.end(), &parseErr);
-    if (!parseErr.empty() || !json.is<picojson::object>()) {
+    const JsonDoc doc = JsonDoc::parse(text, &parseErr);
+    const JsonVal json = doc.root();
+    if (!doc || !json.isObject()) {
       res.errorMessage = "invalid " + std::string(kManifestFileName) + ": " +
                          (parseErr.empty() ? "expected JSON object" : parseErr);
       return res;
     }
-    const auto &obj = json.get<picojson::object>();
-    if (auto it = obj.find("version"); it != obj.end()) {
-      if (!it->second.is<std::string>()) {
+    if (const JsonVal ver = json["version"]) {
+      if (!ver.isString()) {
         res.errorMessage = "manifest 'version' must be a string";
         return res;
       }
-      res.version = it->second.get<std::string>();
+      res.version = ver.asString();
       if (res.version != kExpectedVersion) {
         res.errorMessage = "manifest version mismatch (expected " +
                            std::string(kExpectedVersion) + ", got '" +
@@ -215,12 +214,12 @@ AssetLocator::validateRoot(const std::filesystem::path &root,
         return res;
       }
     }
-    if (auto it = obj.find("data_version"); it != obj.end()) {
-      if (!it->second.is<double>()) {
+    if (const JsonVal dv = json["data_version"]) {
+      if (!dv.isNumber()) {
         res.errorMessage = "manifest 'data_version' must be a number";
         return res;
       }
-      res.dataVersion = static_cast<std::int32_t>(it->second.get<double>());
+      res.dataVersion = static_cast<std::int32_t>(dv.asDouble());
       if (res.dataVersion != kExpectedDataVersion) {
         res.errorMessage = "manifest data_version mismatch (expected " +
                            std::to_string(kExpectedDataVersion) + ", got " +
@@ -228,15 +227,15 @@ AssetLocator::validateRoot(const std::filesystem::path &root,
         return res;
       }
     }
-    if (auto it = obj.find("required"); it != obj.end()) {
-      if (!it->second.is<picojson::array>()) {
+    if (const JsonVal req = json["required"]) {
+      if (!req.isArray()) {
         res.errorMessage = "manifest 'required' must be an array";
         return res;
       }
       effectiveRequired.clear();
-      for (const auto &entry : it->second.get<picojson::array>()) {
-        if (entry.is<std::string>() && !entry.get<std::string>().empty())
-          effectiveRequired.push_back(entry.get<std::string>());
+      for (const JsonVal entry : req.items()) {
+        if (entry.isString() && !entry.asStringView().empty())
+          effectiveRequired.push_back(entry.asString());
       }
     }
   }

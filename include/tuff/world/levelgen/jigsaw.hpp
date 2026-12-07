@@ -3,6 +3,7 @@
 // 模板池（`template_pool/**/*.json`）与拼图展开器（`JigsawPlacement.java`）：
 // 从 `assets/worldgen26_1/` 实时解析并放置村庄、掠夺者前哨站、古代城市、试炼密室、古迹废墟等 Jigsaw 结构。
 
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/core/nbt.hpp"
@@ -21,10 +22,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace picojson {
-class value;
-}
 
 namespace tuff {
 struct WorldTagBundle;
@@ -141,10 +138,8 @@ private:
       cache_;
 };
 
-StructureProcessorList parseProcessorListJson(const picojson::value &v,
-                                              std::string_view id);
-StructureTemplatePool parseTemplatePoolJson(const picojson::value &v,
-                                            std::string_view id);
+StructureProcessorList parseProcessorListJson(JsonVal v, std::string_view id);
+StructureTemplatePool parseTemplatePoolJson(JsonVal v, std::string_view id);
 
 // 对齐 `JigsawStructure.findGenerationPoint` + `JigsawPlacement.addPieces` 生成拼图结构起始与子件列表。
 std::optional<StructureStart> generateJigsawStructureStart(

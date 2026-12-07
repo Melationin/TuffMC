@@ -1,4 +1,4 @@
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
@@ -108,47 +108,48 @@ struct TempDirGuard {
 // JSON / BlockState / Pos / Light helpers
 // ---------------------------------------------------------------------------
 
-const picojson::object &asObject(const picojson::value &v,
-                                 const char *context) {
-  if (!v.is<picojson::object>())
+JsonVal asObject(JsonVal v, const char *context) {
+  if (!v.isObject())
     throw std::runtime_error(std::string("expected JSON object for ") + context);
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::array &asArray(const picojson::value &v, const char *context) {
-  if (!v.is<picojson::array>())
+JsonVal asArray(JsonVal v, const char *context) {
+  if (!v.isArray())
     throw std::runtime_error(std::string("expected JSON array for ") + context);
-  return v.get<picojson::array>();
+  return v;
 }
 
-std::int64_t asInt64(const picojson::value &v, const char *context) {
-  if (!v.is<double>())
+std::int64_t asInt64(JsonVal v, const char *context) {
+  if (!v.isNumber())
     throw std::runtime_error(std::string("expected JSON number for ") + context);
-  return static_cast<std::int64_t>(std::llround(v.get<double>()));
+  if (auto iv = v.tryInt64())
+    return *iv;
+  return static_cast<std::int64_t>(std::llround(v.asDouble()));
 }
 
-std::string asString(const picojson::value &v, const char *context) {
-  if (!v.is<std::string>())
+std::string asString(JsonVal v, const char *context) {
+  if (!v.isString())
     throw std::runtime_error(std::string("expected JSON string for ") + context);
-  return v.get<std::string>();
+  return v.asString();
 }
 
-Pos parseCsvPos(const std::string &key) {
+Pos parseCsvPos(std::string_view key) {
   int x = 0, y = 0, z = 0;
   char c1 = 0, c2 = 0;
-  std::istringstream iss(key);
+  std::istringstream iss{std::string(key)};
   if (!(iss >> x >> c1 >> y >> c2 >> z) || c1 != ',' || c2 != ',')
-    throw std::runtime_error("invalid CSV pos: " + key);
+    throw std::runtime_error("invalid CSV pos: " + std::string(key));
   return Pos{x, y, z};
 }
 
-Pos parseArrayPos(const picojson::value &v) {
-  const auto &arr = asArray(v, "pos");
+Pos parseArrayPos(JsonVal v) {
+  JsonVal arr = asArray(v, "pos");
   if (arr.size() != 3)
     throw std::runtime_error("pos array must have 3 elements");
-  return Pos{static_cast<int>(asInt64(arr[0], "pos.x")),
-             static_cast<int>(asInt64(arr[1], "pos.y")),
-             static_cast<int>(asInt64(arr[2], "pos.z"))};
+  return Pos{static_cast<int>(asInt64(arr.at(0), "pos.x")),
+             static_cast<int>(asInt64(arr.at(1), "pos.y")),
+             static_cast<int>(asInt64(arr.at(2), "pos.z"))};
 }
 
 std::string posStr(Pos p) {
@@ -270,7 +271,7 @@ void fillHollowRaw(World &world, Pos a, Pos b, const BlockState &state) {
 // ---------------------------------------------------------------------------
 
 void runAnvilAndLoadedLightSuite(
-    const picojson::object &golden,
+    JsonVal golden,
     const std::filesystem::path &fixtureMcaPath,
     const std::optional<std::filesystem::path> &exportRoundtripPath,
     Reporter &rep) {
@@ -309,33 +310,33 @@ void runAnvilAndLoadedLightSuite(
                     "LightService reached idle after loading real 26.1 chunks");
 
     // 1A. Verify chunk (0,0) block states against vanilla 26.1 golden
-    const auto &anvilObj = asObject(golden.at("anvil_chunk_0_0"), "anvil_chunk_0_0");
-    const auto &blocksObj = asObject(anvilObj.at("blocks"), "anvil_chunk_0_0.blocks");
-    for (const auto &[coordKey, expectedVal] : blocksObj) {
+    JsonVal anvilObj = asObject(golden["anvil_chunk_0_0"], "anvil_chunk_0_0");
+    JsonVal blocksObj = asObject(anvilObj["blocks"], "anvil_chunk_0_0.blocks");
+    for (auto [coordKey, expectedVal] : blocksObj.entries()) {
       const Pos p = parseCsvPos(coordKey);
       const std::string expected = asString(expectedVal, "anvil block");
       const std::string actual = formatBlockState(world.getBlock(p));
-      rep.checkString("anvil.block[" + coordKey + "]", expected, actual);
+      rep.checkString("anvil.block[" + std::string(coordKey) + "]", expected, actual);
     }
 
     // 1B. Verify BlockEntities: Chest, Furnace, Hopper, Barrel, Comparator
-    const auto &beList = asArray(anvilObj.at("block_entities"), "block_entities");
-    for (const auto &beVal : beList) {
-      const auto &be = asObject(beVal, "block_entity");
-      const std::string id = asString(be.at("id"), "be.id");
-      const Pos pos{static_cast<int>(asInt64(be.at("x"), "be.x")),
-                    static_cast<int>(asInt64(be.at("y"), "be.y")),
-                    static_cast<int>(asInt64(be.at("z"), "be.z"))};
+    JsonVal beList = asArray(anvilObj["block_entities"], "block_entities");
+    for (JsonVal beVal : beList.items()) {
+      JsonVal be = asObject(beVal, "block_entity");
+      const std::string id = asString(be["id"], "be.id");
+      const Pos pos{static_cast<int>(asInt64(be["x"], "be.x")),
+                    static_cast<int>(asInt64(be["y"], "be.y")),
+                    static_cast<int>(asInt64(be["z"], "be.z"))};
 
       if (id == "minecraft:chest") {
         auto chest = world.getBlockEntity<ChestBlockEntity>(pos);
         rep.requireHard(chest != nullptr, "ChestBlockEntity loaded at " + posStr(pos));
         if (chest) {
-          for (const auto &itemVal : asArray(be.at("Items"), "chest.Items")) {
-            const auto &it = asObject(itemVal, "chest.item");
-            const int slot = static_cast<int>(asInt64(it.at("Slot"), "Slot"));
-            const int cnt = static_cast<int>(asInt64(it.at("count"), "count"));
-            const std::string itemId = asString(it.at("id"), "id");
+          for (JsonVal itemVal : asArray(be["Items"], "chest.Items").items()) {
+            JsonVal it = asObject(itemVal, "chest.item");
+            const int slot = static_cast<int>(asInt64(it["Slot"], "Slot"));
+            const int cnt = static_cast<int>(asInt64(it["count"], "count"));
+            const std::string itemId = asString(it["id"], "id");
             const ItemStack &got = chest->getItem(slot);
             rep.checkString("anvil.be.chest.slot" + std::to_string(slot) + ".id",
                             itemId, std::string(got.id()));
@@ -349,22 +350,22 @@ void runAnvilAndLoadedLightSuite(
                         "AbstractFurnaceBlockEntity loaded at " + posStr(pos));
         if (furnace) {
           rep.checkInt("anvil.be.furnace.lit_time_remaining",
-                       asInt64(be.at("lit_time_remaining"), "lit_time_remaining"),
+                       asInt64(be["lit_time_remaining"], "lit_time_remaining"),
                        furnace->litTimeRemaining);
           rep.checkInt("anvil.be.furnace.lit_total_time",
-                       asInt64(be.at("lit_total_time"), "lit_total_time"),
+                       asInt64(be["lit_total_time"], "lit_total_time"),
                        furnace->litTotalTime);
           rep.checkInt("anvil.be.furnace.cooking_time_spent",
-                       asInt64(be.at("cooking_time_spent"), "cooking_time_spent"),
+                       asInt64(be["cooking_time_spent"], "cooking_time_spent"),
                        furnace->cookingTimer);
           rep.checkInt("anvil.be.furnace.cooking_total_time",
-                       asInt64(be.at("cooking_total_time"), "cooking_total_time"),
+                       asInt64(be["cooking_total_time"], "cooking_total_time"),
                        furnace->cookingTotalTime);
-          for (const auto &itemVal : asArray(be.at("Items"), "furnace.Items")) {
-            const auto &it = asObject(itemVal, "furnace.item");
-            const int slot = static_cast<int>(asInt64(it.at("Slot"), "Slot"));
-            const int cnt = static_cast<int>(asInt64(it.at("count"), "count"));
-            const std::string itemId = asString(it.at("id"), "id");
+          for (JsonVal itemVal : asArray(be["Items"], "furnace.Items").items()) {
+            JsonVal it = asObject(itemVal, "furnace.item");
+            const int slot = static_cast<int>(asInt64(it["Slot"], "Slot"));
+            const int cnt = static_cast<int>(asInt64(it["count"], "count"));
+            const std::string itemId = asString(it["id"], "id");
             const ItemStack &got = furnace->getItem(slot);
             rep.checkString("anvil.be.furnace.slot" + std::to_string(slot) + ".id",
                             itemId, std::string(got.id()));
@@ -378,13 +379,13 @@ void runAnvilAndLoadedLightSuite(
                         "HopperBlockEntity loaded at " + posStr(pos));
         if (hopper) {
           rep.checkInt("anvil.be.hopper.TransferCooldown",
-                       asInt64(be.at("TransferCooldown"), "TransferCooldown"),
+                       asInt64(be["TransferCooldown"], "TransferCooldown"),
                        hopper->cooldownTime);
-          for (const auto &itemVal : asArray(be.at("Items"), "hopper.Items")) {
-            const auto &it = asObject(itemVal, "hopper.item");
-            const int slot = static_cast<int>(asInt64(it.at("Slot"), "Slot"));
-            const int cnt = static_cast<int>(asInt64(it.at("count"), "count"));
-            const std::string itemId = asString(it.at("id"), "id");
+          for (JsonVal itemVal : asArray(be["Items"], "hopper.Items").items()) {
+            JsonVal it = asObject(itemVal, "hopper.item");
+            const int slot = static_cast<int>(asInt64(it["Slot"], "Slot"));
+            const int cnt = static_cast<int>(asInt64(it["count"], "count"));
+            const std::string itemId = asString(it["id"], "id");
             const ItemStack &got = hopper->getItem(slot);
             rep.checkString("anvil.be.hopper.slot" + std::to_string(slot) + ".id",
                             itemId, std::string(got.id()));
@@ -397,11 +398,11 @@ void runAnvilAndLoadedLightSuite(
         rep.requireHard(barrel != nullptr,
                         "BarrelBlockEntity loaded at " + posStr(pos));
         if (barrel) {
-          for (const auto &itemVal : asArray(be.at("Items"), "barrel.Items")) {
-            const auto &it = asObject(itemVal, "barrel.item");
-            const int slot = static_cast<int>(asInt64(it.at("Slot"), "Slot"));
-            const int cnt = static_cast<int>(asInt64(it.at("count"), "count"));
-            const std::string itemId = asString(it.at("id"), "id");
+          for (JsonVal itemVal : asArray(be["Items"], "barrel.Items").items()) {
+            JsonVal it = asObject(itemVal, "barrel.item");
+            const int slot = static_cast<int>(asInt64(it["Slot"], "Slot"));
+            const int cnt = static_cast<int>(asInt64(it["count"], "count"));
+            const std::string itemId = asString(it["id"], "id");
             const ItemStack &got = barrel->getItem(slot);
             rep.checkString("anvil.be.barrel.slot" + std::to_string(slot) + ".id",
                             itemId, std::string(got.id()));
@@ -415,23 +416,23 @@ void runAnvilAndLoadedLightSuite(
                         "ComparatorBlockEntity loaded at " + posStr(pos));
         if (comp) {
           rep.checkInt("anvil.be.comparator.OutputSignal",
-                       asInt64(be.at("OutputSignal"), "OutputSignal"),
+                       asInt64(be["OutputSignal"], "OutputSignal"),
                        comp->outputSignal);
         }
       }
     }
 
     // 1C. Verify real 26.1 scheduled block ticks loaded from chunk (0,0)
-    const auto &expectedTicks = asArray(anvilObj.at("block_ticks"), "block_ticks");
+    JsonVal expectedTicks = asArray(anvilObj["block_ticks"], "block_ticks");
     const auto actualTicks = world.scheduledTicks();
-    for (const auto &tickVal : expectedTicks) {
-      const auto &tk = asObject(tickVal, "block_tick");
-      const Pos tp{static_cast<int>(asInt64(tk.at("x"), "tick.x")),
-                   static_cast<int>(asInt64(tk.at("y"), "tick.y")),
-                   static_cast<int>(asInt64(tk.at("z"), "tick.z"))};
-      const std::string expBlock = asString(tk.at("i"), "tick.i");
-      const std::int64_t expDelay = asInt64(tk.at("t"), "tick.t");
-      const std::int64_t expPrio = asInt64(tk.at("p"), "tick.p");
+    for (JsonVal tickVal : expectedTicks.items()) {
+      JsonVal tk = asObject(tickVal, "block_tick");
+      const Pos tp{static_cast<int>(asInt64(tk["x"], "tick.x")),
+                   static_cast<int>(asInt64(tk["y"], "tick.y")),
+                   static_cast<int>(asInt64(tk["z"], "tick.z"))};
+      const std::string expBlock = asString(tk["i"], "tick.i");
+      const std::int64_t expDelay = asInt64(tk["t"], "tick.t");
+      const std::int64_t expPrio = asInt64(tk["p"], "tick.p");
 
       const ScheduledTick *matched = nullptr;
       for (const auto &st : actualTicks) {
@@ -451,16 +452,16 @@ void runAnvilAndLoadedLightSuite(
     }
 
     // 1D. Verify ALL lighting rigs directly from the loaded real 26.1 .mca
-    const auto &lightingObj = asObject(golden.at("lighting"), "lighting");
-    for (const auto &[rigName, samplesVal] : lightingObj) {
-      for (const auto &sVal : asArray(samplesVal, "lighting.rig")) {
-        const auto &s = asObject(sVal, "light_sample");
-        const Pos p = parseArrayPos(s.at("pos"));
-        const int expBL = static_cast<int>(asInt64(s.at("block_light"), "bl"));
-        const int expSL = static_cast<int>(asInt64(s.at("sky_light"), "sl"));
-        rep.checkInt("mca_light." + rigName + ".BL[" + posStr(p) + "]", expBL,
+    JsonVal lightingObj = asObject(golden["lighting"], "lighting");
+    for (auto [rigName, samplesVal] : lightingObj.entries()) {
+      for (JsonVal sVal : asArray(samplesVal, "lighting.rig").items()) {
+        JsonVal s = asObject(sVal, "light_sample");
+        const Pos p = parseArrayPos(s["pos"]);
+        const int expBL = static_cast<int>(asInt64(s["block_light"], "bl"));
+        const int expSL = static_cast<int>(asInt64(s["sky_light"], "sl"));
+        rep.checkInt("mca_light." + std::string(rigName) + ".BL[" + posStr(p) + "]", expBL,
                      sampleLight(world, LightLayer::Block, p));
-        rep.checkInt("mca_light." + rigName + ".SL[" + posStr(p) + "]", expSL,
+        rep.checkInt("mca_light." + std::string(rigName) + ".SL[" + posStr(p) + "]", expSL,
                      sampleLight(world, LightLayer::Sky, p));
       }
     }
@@ -479,16 +480,16 @@ void runAnvilAndLoadedLightSuite(
     rep.requireHard(waitLightIdle(world),
                     "LightService idle after chunk (3,0) boundary reload");
 
-    for (const auto &sVal :
-         asArray(lightingObj.at("cross_chunk_roof_and_glowstone"), "rigA")) {
-      const auto &s = asObject(sVal, "rigA_sample");
-      const Pos p = parseArrayPos(s.at("pos"));
+    for (JsonVal sVal :
+         asArray(lightingObj["cross_chunk_roof_and_glowstone"], "rigA").items()) {
+      JsonVal s = asObject(sVal, "rigA_sample");
+      const Pos p = parseArrayPos(s["pos"]);
       if (p.x == 47 || p.x == 48) {
         rep.checkInt("mca_reload_boundary.BL[" + posStr(p) + "]",
-                     asInt64(s.at("block_light"), "bl"),
+                     asInt64(s["block_light"], "bl"),
                      sampleLight(world, LightLayer::Block, p));
         rep.checkInt("mca_reload_boundary.SL[" + posStr(p) + "]",
-                     asInt64(s.at("sky_light"), "sl"),
+                     asInt64(s["sky_light"], "sl"),
                      sampleLight(world, LightLayer::Sky, p));
       }
     }
@@ -606,8 +607,7 @@ void runAnvilAndLoadedLightSuite(
 // Suite 2B: Live From-Scratch Cross-Chunk Lighting Recomputation Parity
 // ---------------------------------------------------------------------------
 
-void runLiveLightingRecomputeSuite(const picojson::object &golden,
-                                   Reporter &rep) {
+void runLiveLightingRecomputeSuite(JsonVal golden, Reporter &rep) {
   World world(-64, 320);
   // Load target chunks (2,0)..(5,0) plus 1-chunk border so sky/block light
   // propagates identically to vanilla's surrounding flat world!
@@ -680,16 +680,16 @@ void runLiveLightingRecomputeSuite(const picojson::object &golden,
   rep.requireHard(waitLightIdle(world),
                   "live recompute LightService reached idle");
 
-  const auto &lightingObj = asObject(golden.at("lighting"), "lighting");
+  JsonVal lightingObj = asObject(golden["lighting"], "lighting");
   for (const std::string &rigName :
        std::vector<std::string>{"cross_chunk_roof_and_glowstone",
                                 "slab_and_stair_occlusion",
                                 "tinted_glass_and_water"}) {
-    for (const auto &sVal : asArray(lightingObj.at(rigName), "live_rig")) {
-      const auto &s = asObject(sVal, "live_sample");
-      const Pos p = parseArrayPos(s.at("pos"));
-      const int expBL = static_cast<int>(asInt64(s.at("block_light"), "bl"));
-      const int expSL = static_cast<int>(asInt64(s.at("sky_light"), "sl"));
+    for (JsonVal sVal : asArray(lightingObj[rigName], "live_rig").items()) {
+      JsonVal s = asObject(sVal, "live_sample");
+      const Pos p = parseArrayPos(s["pos"]);
+      const int expBL = static_cast<int>(asInt64(s["block_light"], "bl"));
+      const int expSL = static_cast<int>(asInt64(s["sky_light"], "sl"));
       rep.checkInt("live_light." + rigName + ".BL[" + posStr(p) + "]", expBL,
                    sampleLight(world, LightLayer::Block, p));
       rep.checkInt("live_light." + rigName + ".SL[" + posStr(p) + "]", expSL,
@@ -702,7 +702,7 @@ void runLiveLightingRecomputeSuite(const picojson::object &golden,
 // Suite 3: World Clocks & Core Commands Parity
 // ---------------------------------------------------------------------------
 
-void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
+void runCommandsAndClocksSuite(JsonVal golden, Reporter &rep) {
   Dispatcher dispatcher;
   registerVanillaCommands(dispatcher);
 
@@ -740,29 +740,29 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
   // so `scoreboard objectives add pts` returns the same total objective count (2).
   runCmd("scoreboard objectives add _ret dummy");
 
-  const auto &cmdsObj = asObject(golden.at("commands"), "commands");
+  JsonVal cmdsObj = asObject(golden["commands"], "commands");
 
   // 3A. /gamerule defaults & mutations
-  for (const auto &entryVal : asArray(cmdsObj.at("gamerule"), "gamerule")) {
-    const auto &entry = asObject(entryVal, "gamerule.entry");
-    const std::string cmd = asString(entry.at("command"), "cmd");
-    const std::int64_t expected = asInt64(entry.at("result"), "result");
+  for (JsonVal entryVal : asArray(cmdsObj["gamerule"], "gamerule").items()) {
+    JsonVal entry = asObject(entryVal, "gamerule.entry");
+    const std::string cmd = asString(entry["command"], "cmd");
+    const std::int64_t expected = asInt64(entry["result"], "result");
     const int actual = runCmd(cmd);
     rep.checkInt("cmd.gamerule[" + cmd + "]", expected, actual);
   }
 
   // 3B. /time & World Clocks
-  for (const auto &entryVal : asArray(cmdsObj.at("time"), "time")) {
-    const auto &entry = asObject(entryVal, "time.entry");
-    const std::string cmd = asString(entry.at("command"), "cmd");
-    const std::int64_t expected = asInt64(entry.at("result"), "result");
+  for (JsonVal entryVal : asArray(cmdsObj["time"], "time").items()) {
+    JsonVal entry = asObject(entryVal, "time.entry");
+    const std::string cmd = asString(entry["command"], "cmd");
+    const std::int64_t expected = asInt64(entry["result"], "result");
     const int actual = runCmd(cmd);
     rep.checkInt("cmd.time[" + cmd + "]", expected, actual);
   }
   {
-    const auto &gt = asObject(cmdsObj.at("gametime_probe"), "gametime_probe");
-    const std::string cmd = asString(gt.at("command"), "cmd");
-    const std::int64_t expected = asInt64(gt.at("result"), "result");
+    JsonVal gt = asObject(cmdsObj["gametime_probe"], "gametime_probe");
+    const std::string cmd = asString(gt["command"], "cmd");
+    const std::int64_t expected = asInt64(gt["result"], "result");
     rep.checkInt("cmd.time[" + cmd + "]", expected, runCmd(cmd));
   }
   // Verify WorldClocks tick progression matches vanilla 26.1 saved world_clocks.dat
@@ -770,14 +770,14 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
   {
     for (int i = 0; i < 6; ++i)
       clocks.tick(true, true);
-    const auto &clocksDat =
-        asObject(golden.at("world_clocks_dat"), "world_clocks_dat");
-    const auto &clocksData = asObject(clocksDat.at("data"), "world_clocks.data");
+    JsonVal clocksDat =
+        asObject(golden["world_clocks_dat"], "world_clocks_dat");
+    JsonVal clocksData = asObject(clocksDat["data"], "world_clocks.data");
     const std::int64_t expOw = asInt64(
-        asObject(clocksData.at("minecraft:overworld"), "ow").at("total_ticks"),
+        asObject(clocksData["minecraft:overworld"], "ow")["total_ticks"],
         "ow.total_ticks");
     const std::int64_t expEnd = asInt64(
-        asObject(clocksData.at("minecraft:the_end"), "end").at("total_ticks"),
+        asObject(clocksData["minecraft:the_end"], "end")["total_ticks"],
         "end.total_ticks");
     rep.checkInt("world_clocks.overworld.after_6_ticks", expOw,
                  clocks.state(BuiltinWorldClock::Overworld).totalTicks);
@@ -786,28 +786,28 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
   }
 
   // 3C. /scoreboard objectives, players & operations (incl. negative floorDiv/floorMod)
-  for (const auto &entryVal : asArray(cmdsObj.at("scoreboard"), "scoreboard")) {
-    const auto &entry = asObject(entryVal, "scoreboard.entry");
-    const std::string cmd = asString(entry.at("command"), "cmd");
-    const std::int64_t expected = asInt64(entry.at("result"), "result");
+  for (JsonVal entryVal : asArray(cmdsObj["scoreboard"], "scoreboard").items()) {
+    JsonVal entry = asObject(entryVal, "scoreboard.entry");
+    const std::string cmd = asString(entry["command"], "cmd");
+    const std::int64_t expected = asInt64(entry["result"], "result");
     const int actual = runCmd(cmd);
     rep.checkInt("cmd.scoreboard[" + cmd + "]", expected, actual);
   }
 
   // 3D. /fill (replace, outline, hollow, keep, filtered replace)
   {
-    const auto &fillObj = asObject(cmdsObj.at("fill"), "fill");
-    for (const auto &entryVal : asArray(fillObj.at("steps"), "fill.steps")) {
-      const auto &entry = asObject(entryVal, "fill.step");
-      const std::string cmd = asString(entry.at("command"), "cmd");
-      const std::int64_t expected = asInt64(entry.at("result"), "result");
+    JsonVal fillObj = asObject(cmdsObj["fill"], "fill");
+    for (JsonVal entryVal : asArray(fillObj["steps"], "fill.steps").items()) {
+      JsonVal entry = asObject(entryVal, "fill.step");
+      const std::string cmd = asString(entry["command"], "cmd");
+      const std::int64_t expected = asInt64(entry["result"], "result");
       const int actual = runCmd(cmd);
       rep.checkInt("cmd.fill[" + cmd + "]", expected, actual);
     }
-    for (const auto &[coordKey, expVal] :
-         asObject(fillObj.at("final_blocks"), "fill.final_blocks")) {
+    for (auto [coordKey, expVal] :
+         asObject(fillObj["final_blocks"], "fill.final_blocks").entries()) {
       const Pos p = parseCsvPos(coordKey);
-      rep.checkString("cmd.fill.block[" + coordKey + "]",
+      rep.checkString("cmd.fill.block[" + std::string(coordKey) + "]",
                       asString(expVal, "fill.blk"),
                       formatBlockState(world.getBlock(p)));
     }
@@ -815,18 +815,18 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
 
   // 3E. /clone (masked, filtered, replace force overlap, replace move)
   {
-    const auto &cloneObj = asObject(cmdsObj.at("clone"), "clone");
-    for (const auto &entryVal : asArray(cloneObj.at("steps"), "clone.steps")) {
-      const auto &entry = asObject(entryVal, "clone.step");
-      const std::string cmd = asString(entry.at("command"), "cmd");
-      const std::int64_t expected = asInt64(entry.at("result"), "result");
+    JsonVal cloneObj = asObject(cmdsObj["clone"], "clone");
+    for (JsonVal entryVal : asArray(cloneObj["steps"], "clone.steps").items()) {
+      JsonVal entry = asObject(entryVal, "clone.step");
+      const std::string cmd = asString(entry["command"], "cmd");
+      const std::int64_t expected = asInt64(entry["result"], "result");
       const int actual = runCmd(cmd);
       rep.checkInt("cmd.clone[" + cmd + "]", expected, actual);
     }
-    for (const auto &[coordKey, expVal] :
-         asObject(cloneObj.at("final_blocks"), "clone.final_blocks")) {
+    for (auto [coordKey, expVal] :
+         asObject(cloneObj["final_blocks"], "clone.final_blocks").entries()) {
       const Pos p = parseCsvPos(coordKey);
-      rep.checkString("cmd.clone.block[" + coordKey + "]",
+      rep.checkString("cmd.clone.block[" + std::string(coordKey) + "]",
                       asString(expVal, "clone.blk"),
                       formatBlockState(world.getBlock(p)));
     }
@@ -844,36 +844,36 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
     runCmd("summon minecraft:armor_stand 18.5 106.0 10.5 "
            "{NoGravity:1b,Tags:[\"diff_exec\"]}");
 
-    const auto &execObj = asObject(cmdsObj.at("execute"), "execute");
-    for (const auto &entryVal : asArray(execObj.at("steps"), "execute.steps")) {
-      const auto &entry = asObject(entryVal, "execute.step");
-      const std::string cmd = asString(entry.at("command"), "cmd");
-      const std::int64_t rawExpected = asInt64(entry.at("result"), "result");
+    JsonVal execObj = asObject(cmdsObj["execute"], "execute");
+    for (JsonVal entryVal : asArray(execObj["steps"], "execute.steps").items()) {
+      JsonVal entry = asObject(entryVal, "execute.step");
+      const std::string cmd = asString(entry["command"], "cmd");
+      const std::int64_t rawExpected = asInt64(entry["result"], "result");
       const int actual = runCmd(cmd);
       // In vanilla capture, -999999 marks an unexecuted conditional branch
       // where `execute store result` was not invoked; TuffMC returns 0.
       const std::int64_t expected = (rawExpected == -999999) ? 0 : rawExpected;
       rep.checkInt("cmd.execute[" + cmd + "]", expected, actual);
     }
-    for (const auto &[holder, expVal] :
-         asObject(execObj.at("scores"), "execute.scores")) {
+    for (auto [holder, expVal] :
+         asObject(execObj["scores"], "execute.scores").entries()) {
       const Score *info = world.scoreboard().getPlayerScoreInfo(holder, "pts");
-      if (expVal.is<picojson::null>()) {
-        rep.checkBool("cmd.execute.score_absent[" + holder + "]", true,
+      if (expVal.isNull()) {
+        rep.checkBool("cmd.execute.score_absent[" + std::string(holder) + "]", true,
                       info == nullptr);
       } else {
-        rep.checkBool("cmd.execute.score_present[" + holder + "]", true,
+        rep.checkBool("cmd.execute.score_present[" + std::string(holder) + "]", true,
                       info != nullptr);
         if (info) {
-          rep.checkInt("cmd.execute.score[" + holder + "]",
+          rep.checkInt("cmd.execute.score[" + std::string(holder) + "]",
                        asInt64(expVal, "score"), info->value);
         }
       }
     }
-    for (const auto &[coordKey, expVal] :
-         asObject(execObj.at("final_blocks"), "execute.final_blocks")) {
+    for (auto [coordKey, expVal] :
+         asObject(execObj["final_blocks"], "execute.final_blocks").entries()) {
       const Pos p = parseCsvPos(coordKey);
-      rep.checkString("cmd.execute.block[" + coordKey + "]",
+      rep.checkString("cmd.execute.block[" + std::string(coordKey) + "]",
                       asString(expVal, "execute.blk"),
                       formatBlockState(world.getBlock(p)));
     }
@@ -883,10 +883,10 @@ void runCommandsAndClocksSuite(const picojson::object &golden, Reporter &rep) {
   {
     runCmd("setblock 20 105 8 minecraft:chest[facing=north]");
     runCmd("item replace block 20 105 8 container.0 with minecraft:coal 10");
-    for (const auto &entryVal : asArray(cmdsObj.at("data"), "data")) {
-      const auto &entry = asObject(entryVal, "data.entry");
-      const std::string cmd = asString(entry.at("command"), "cmd");
-      const std::int64_t expected = asInt64(entry.at("result"), "result");
+    for (JsonVal entryVal : asArray(cmdsObj["data"], "data").items()) {
+      JsonVal entry = asObject(entryVal, "data.entry");
+      const std::string cmd = asString(entry["command"], "cmd");
+      const std::int64_t expected = asInt64(entry["result"], "result");
       const int actual = runCmd(cmd);
       rep.checkInt("cmd.data[" + cmd + "]", expected, actual);
     }
@@ -917,15 +917,15 @@ int main(int argc, char **argv) {
     }
     std::string raw((std::istreambuf_iterator<char>(in)),
                     std::istreambuf_iterator<char>());
-    picojson::value rootVal;
-    const std::string err = picojson::parse(rootVal, raw);
-    if (!err.empty()) {
+    std::string err;
+    JsonDoc rootDoc = JsonDoc::parse(raw, &err);
+    if (!rootDoc) {
       std::cerr << "Failed to parse golden JSON: " << err << '\n';
       return 1;
     }
-    const auto &golden = asObject(rootVal, "root");
+    JsonVal golden = asObject(rootDoc.root(), "root");
     const std::string fixtureName =
-        asString(golden.at("fixture_mca"), "fixture_mca");
+        asString(golden["fixture_mca"], "fixture_mca");
     const auto fixtureMcaPath = goldenPath.parent_path() / fixtureName;
     if (!std::filesystem::exists(fixtureMcaPath)) {
       std::cerr << "Missing real 26.1 fixture .mca: " << fixtureMcaPath << '\n';

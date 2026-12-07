@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/feature.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/level/chunk_map.hpp"
@@ -149,41 +149,40 @@ std::string normId(std::string_view id) {
   return "minecraft:" + std::string(id);
 }
 
-const picojson::object &asObj(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObj(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::value &req(const picojson::object &obj, const char *key,
-                           std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
+JsonVal req(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
     throw std::runtime_error("Missing '" + std::string(key) + "' in " +
                              std::string(ctx));
-  return it->second;
+  return val;
 }
 
-std::string asStr(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
-double asNum(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNum(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-int asInt(const picojson::value &v, std::string_view ctx) {
+int asInt(JsonVal v, std::string_view ctx) {
   return static_cast<int>(asNum(v, ctx));
 }
 
-bool asBool(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<bool>())
+bool asBool(JsonVal v, std::string_view ctx) {
+  if (!v.isBool())
     throw std::runtime_error("Expected bool in " + std::string(ctx));
-  return v.get<bool>();
+  return v.asBool();
 }
 
 const PerlinSimplexNoise &biomeInfoNoise() {
@@ -524,32 +523,30 @@ void placeMossyCarpetAt(WorldGenRegion &region, Pos pos, RandomSource &rng,
   }
 }
 
-Pos parseOffsetArray(const picojson::object &obj, std::string_view ctx) {
-  if (auto it = obj.find("offset");
-      it != obj.end() && it->second.is<picojson::array>()) {
-    const auto &arr = it->second.get<picojson::array>();
+Pos parseOffsetArray(JsonVal obj, std::string_view ctx) {
+  if (JsonVal arr = obj["offset"]; arr && arr.isArray()) {
     if (arr.size() >= 3) {
-      return Pos{asInt(arr[0], ctx), asInt(arr[1], ctx), asInt(arr[2], ctx)};
+      return Pos{asInt(arr.at(0), ctx), asInt(arr.at(1), ctx),
+                 asInt(arr.at(2), ctx)};
     }
   }
   return Pos{0, 0, 0};
 }
 
-std::vector<std::string> parseStringOrArrayIds(const picojson::value &v,
+std::vector<std::string> parseStringOrArrayIds(JsonVal v,
                                                std::string_view ctx) {
   std::vector<std::string> out;
-  if (v.is<std::string>()) {
-    out.push_back(normId(v.get<std::string>()));
-  } else if (v.is<picojson::array>()) {
-    for (const auto &el : v.get<picojson::array>())
+  if (v.isString()) {
+    out.push_back(normId(v.asStringView()));
+  } else if (v.isArray()) {
+    for (JsonVal el : v.items())
       out.push_back(normId(asStr(el, ctx)));
   }
   return out;
 }
 
-RulePredicate parseOreRulePredicate(const picojson::value &v,
-                                    std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+RulePredicate parseOreRulePredicate(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   RulePredicate pred;
   const std::string type =
       normId(asStr(req(obj, "predicate_type", ctx), ctx));
@@ -579,9 +576,8 @@ RulePredicate parseOreRulePredicate(const picojson::value &v,
   return pred;
 }
 
-BlockPredicate parseBlockPredicateJson(const picojson::value &v,
-                                       std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+BlockPredicate parseBlockPredicateJson(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   BlockPredicate pred;
   pred.offset = parseOffsetArray(obj, ctx);
   const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
@@ -589,11 +585,11 @@ BlockPredicate parseBlockPredicateJson(const picojson::value &v,
     pred.kind = BlockPredicate::Kind::AlwaysTrue;
   } else if (type == "minecraft:all_of") {
     pred.kind = BlockPredicate::Kind::AllOf;
-    for (const auto &c : req(obj, "predicates", ctx).get<picojson::array>())
+    for (JsonVal c : req(obj, "predicates", ctx).items())
       pred.children.push_back(parseBlockPredicateJson(c, ctx));
   } else if (type == "minecraft:any_of") {
     pred.kind = BlockPredicate::Kind::AnyOf;
-    for (const auto &c : req(obj, "predicates", ctx).get<picojson::array>())
+    for (JsonVal c : req(obj, "predicates", ctx).items())
       pred.children.push_back(parseBlockPredicateJson(c, ctx));
   } else if (type == "minecraft:not") {
     pred.kind = BlockPredicate::Kind::Not;
@@ -622,9 +618,8 @@ BlockPredicate parseBlockPredicateJson(const picojson::value &v,
     }
   } else if (type == "minecraft:has_sturdy_face") {
     pred.kind = BlockPredicate::Kind::HasSturdyFace;
-    if (auto it = obj.find("direction");
-        it != obj.end() && it->second.is<std::string>()) {
-      pred.direction = directionFromString(it->second.get<std::string>());
+    if (JsonVal dirVal = obj["direction"]; dirVal && dirVal.isString()) {
+      pred.direction = directionFromString(dirVal.asStringView());
     }
   } else if (type == "minecraft:solid") {
     pred.kind = BlockPredicate::Kind::Solid;
@@ -641,9 +636,9 @@ BlockPredicate parseBlockPredicateJson(const picojson::value &v,
   return pred;
 }
 
-BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
+BlockStateProvider parseBlockStateProviderJson(JsonVal v,
                                                std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+  const JsonVal obj = asObj(v, ctx);
   BlockStateProvider p;
   const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
   if (type == "minecraft:simple_state_provider") {
@@ -651,8 +646,8 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
     p.simpleState = parseBlockStateJson(req(obj, "state", ctx), ctx);
   } else if (type == "minecraft:weighted_state_provider") {
     p.kind = BlockStateProvider::Kind::Weighted;
-    for (const auto &el : req(obj, "entries", ctx).get<picojson::array>()) {
-      const auto &eo = asObj(el, ctx);
+    for (JsonVal el : req(obj, "entries", ctx).items()) {
+      const JsonVal eo = asObj(el, ctx);
       BlockStateProvider::WeightedEntry we;
       we.weight = asInt(req(eo, "weight", ctx), ctx);
       we.state = parseBlockStateJson(req(eo, "data", ctx), ctx);
@@ -660,14 +655,13 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
     }
   } else if (type == "minecraft:rule_based_state_provider") {
     p.kind = BlockStateProvider::Kind::RuleBased;
-    if (auto it = obj.find("fallback"); it != obj.end()) {
+    if (JsonVal fb = obj["fallback"]) {
       p.fallback = std::make_shared<BlockStateProvider>(
-          parseBlockStateProviderJson(it->second, ctx));
+          parseBlockStateProviderJson(fb, ctx));
     }
-    if (auto it = obj.find("rules");
-        it != obj.end() && it->second.is<picojson::array>()) {
-      for (const auto &r : it->second.get<picojson::array>()) {
-        const auto &ro = asObj(r, ctx);
+    if (JsonVal rules = obj["rules"]; rules && rules.isArray()) {
+      for (JsonVal r : rules.items()) {
+        const JsonVal ro = asObj(r, ctx);
         BlockStateProvider::RuleEntry re;
         re.ifTrue = parseBlockPredicateJson(req(ro, "if_true", ctx), ctx);
         re.thenProvider = std::make_shared<BlockStateProvider>(
@@ -681,11 +675,11 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
   } else if (type == "minecraft:noise_provider" ||
              type == "minecraft:noise_threshold_provider" ||
              type == "minecraft:dual_noise_provider") {
-    auto parseNoiseParams = [&](const picojson::value &nv) {
-      const auto &no = asObj(nv, ctx);
+    auto parseNoiseParams = [&](JsonVal nv) {
+      const JsonVal no = asObj(nv, ctx);
       NoiseParameters np;
       np.firstOctave = asInt(req(no, "firstOctave", ctx), ctx);
-      for (const auto &av : req(no, "amplitudes", ctx).get<picojson::array>())
+      for (JsonVal av : req(no, "amplitudes", ctx).items())
         np.amplitudes.push_back(asNum(av, ctx));
       return np;
     };
@@ -697,13 +691,13 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
     p.noiseSeed = static_cast<std::int64_t>(asNum(req(obj, "seed", ctx), ctx));
     p.scale = static_cast<double>(
         static_cast<float>(asNum(req(obj, "scale", ctx), ctx)));
-    if (auto it = obj.find("noise"); it != obj.end())
-      p.noiseParams = parseNoiseParams(it->second);
+    if (JsonVal nv = obj["noise"])
+      p.noiseParams = parseNoiseParams(nv);
     p.normalNoise = buildNormalNoise(p.noiseSeed, p.noiseParams);
 
     if (type == "minecraft:noise_provider") {
       p.kind = BlockStateProvider::Kind::Noise;
-      for (const auto &s : req(obj, "states", ctx).get<picojson::array>())
+      for (JsonVal s : req(obj, "states", ctx).items())
         p.states.push_back(parseBlockStateJson(s, ctx));
     } else if (type == "minecraft:noise_threshold_provider") {
       p.kind = BlockStateProvider::Kind::NoiseThreshold;
@@ -713,34 +707,32 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
           static_cast<float>(asNum(req(obj, "high_chance", ctx), ctx)));
       p.defaultStateVal =
           parseBlockStateJson(req(obj, "default_state", ctx), ctx);
-      for (const auto &s : req(obj, "high_states", ctx).get<picojson::array>())
+      for (JsonVal s : req(obj, "high_states", ctx).items())
         p.highStates.push_back(parseBlockStateJson(s, ctx));
-      for (const auto &s : req(obj, "low_states", ctx).get<picojson::array>())
+      for (JsonVal s : req(obj, "low_states", ctx).items())
         p.lowStates.push_back(parseBlockStateJson(s, ctx));
     } else {
       p.kind = BlockStateProvider::Kind::DualNoise;
-      for (const auto &s : req(obj, "states", ctx).get<picojson::array>())
+      for (JsonVal s : req(obj, "states", ctx).items())
         p.states.push_back(parseBlockStateJson(s, ctx));
-      if (auto it = obj.find("slow_scale"); it != obj.end()) {
-        p.slowScale = static_cast<double>(static_cast<float>(asNum(it->second, ctx)));
+      if (JsonVal ss = obj["slow_scale"]) {
+        p.slowScale = static_cast<double>(static_cast<float>(asNum(ss, ctx)));
       }
-      if (auto it = obj.find("slow_noise"); it != obj.end()) {
-        p.slowNoiseParams = parseNoiseParams(it->second);
+      if (JsonVal sn = obj["slow_noise"]) {
+        p.slowNoiseParams = parseNoiseParams(sn);
       }
       p.slowNormalNoise = buildNormalNoise(p.noiseSeed, p.slowNoiseParams);
-      if (auto it = obj.find("variety"); it != obj.end()) {
-        if (it->second.is<picojson::array>()) {
-          const auto &arr = it->second.get<picojson::array>();
-          if (arr.size() >= 2) {
-            p.varietyMin = asInt(arr[0], ctx);
-            p.varietyMax = asInt(arr[1], ctx);
+      if (JsonVal vv = obj["variety"]) {
+        if (vv.isArray()) {
+          if (vv.size() >= 2) {
+            p.varietyMin = asInt(vv.at(0), ctx);
+            p.varietyMax = asInt(vv.at(1), ctx);
           }
-        } else if (it->second.is<picojson::object>()) {
-          const auto &vo = it->second.get<picojson::object>();
-          p.varietyMin = asInt(req(vo, "min_inclusive", ctx), ctx);
-          p.varietyMax = asInt(req(vo, "max_inclusive", ctx), ctx);
-        } else if (it->second.is<double>()) {
-          p.varietyMin = p.varietyMax = asInt(it->second, ctx);
+        } else if (vv.isObject()) {
+          p.varietyMin = asInt(req(vv, "min_inclusive", ctx), ctx);
+          p.varietyMax = asInt(req(vv, "max_inclusive", ctx), ctx);
+        } else if (vv.isNumber()) {
+          p.varietyMin = p.varietyMax = asInt(vv, ctx);
         }
       }
     }
@@ -754,11 +746,10 @@ BlockStateProvider parseBlockStateProviderJson(const picojson::value &v,
   return p;
 }
 
-PlacedFeaturePtr parsePlacedRefOrInline(const picojson::value &v,
-                                        std::string_view ctx) {
-  if (v.is<std::string>()) {
+PlacedFeaturePtr parsePlacedRefOrInline(JsonVal v, std::string_view ctx) {
+  if (v.isString()) {
     auto pf = std::make_shared<PlacedFeature>();
-    pf->id = normId(v.get<std::string>());
+    pf->id = normId(v.asStringView());
     return pf;
   }
   auto pf = std::const_pointer_cast<PlacedFeature>(
@@ -769,9 +760,8 @@ PlacedFeaturePtr parsePlacedRefOrInline(const picojson::value &v,
   return pf;
 }
 
-PlacementModifier parsePlacementModifierJson(const picojson::value &v,
-                                             std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+PlacementModifier parsePlacementModifierJson(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   PlacementModifier m;
   const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
   if (type == "minecraft:biome") {
@@ -805,10 +795,10 @@ PlacementModifier parsePlacementModifierJson(const picojson::value &v,
     m.kind = PlacementModifier::Kind::SurfaceRelativeThresholdFilter;
     m.heightmap =
         parseHeightmapTypeStr(asStr(req(obj, "heightmap", ctx), ctx));
-    if (auto it = obj.find("min_inclusive"); it != obj.end())
-      m.minInclusive = asInt(it->second, ctx);
-    if (auto it = obj.find("max_inclusive"); it != obj.end())
-      m.maxInclusive = asInt(it->second, ctx);
+    if (JsonVal x = obj["min_inclusive"])
+      m.minInclusive = asInt(x, ctx);
+    if (JsonVal x = obj["max_inclusive"])
+      m.maxInclusive = asInt(x, ctx);
   } else if (type == "minecraft:block_predicate_filter") {
     m.kind = PlacementModifier::Kind::BlockPredicateFilter;
     m.predicate =
@@ -819,16 +809,16 @@ PlacementModifier parsePlacementModifierJson(const picojson::value &v,
         directionFromString(asStr(req(obj, "direction_of_search", ctx), ctx));
     m.targetCondition =
         parseBlockPredicateJson(req(obj, "target_condition", ctx), ctx);
-    if (auto it = obj.find("allowed_search_condition"); it != obj.end()) {
-      m.allowedSearchCondition = parseBlockPredicateJson(it->second, ctx);
+    if (JsonVal x = obj["allowed_search_condition"]) {
+      m.allowedSearchCondition = parseBlockPredicateJson(x, ctx);
     }
     m.maxSteps = asInt(req(obj, "max_steps", ctx), ctx);
   } else if (type == "minecraft:noise_based_count") {
     m.kind = PlacementModifier::Kind::NoiseBasedCount;
     m.noiseToCountRatio = asInt(req(obj, "noise_to_count_ratio", ctx), ctx);
     m.noiseFactor = asNum(req(obj, "noise_factor", ctx), ctx);
-    if (auto it = obj.find("noise_offset"); it != obj.end())
-      m.noiseOffset = asNum(it->second, ctx);
+    if (JsonVal x = obj["noise_offset"])
+      m.noiseOffset = asNum(x, ctx);
   } else if (type == "minecraft:noise_threshold_count") {
     m.kind = PlacementModifier::Kind::NoiseThresholdCount;
     m.noiseLevel = asNum(req(obj, "noise_level", ctx), ctx);
@@ -836,11 +826,10 @@ PlacementModifier parsePlacementModifierJson(const picojson::value &v,
     m.aboveNoise = asInt(req(obj, "above_noise", ctx), ctx);
   } else if (type == "minecraft:fixed_placement") {
     m.kind = PlacementModifier::Kind::FixedPlacement;
-    for (const auto &pv : req(obj, "positions", ctx).get<picojson::array>()) {
-      const auto &arr = pv.get<picojson::array>();
-      if (arr.size() >= 3) {
+    for (JsonVal pv : req(obj, "positions", ctx).items()) {
+      if (pv.isArray() && pv.size() >= 3) {
         m.fixedPositions.push_back(
-            Pos{asInt(arr[0], ctx), asInt(arr[1], ctx), asInt(arr[2], ctx)});
+            Pos{asInt(pv.at(0), ctx), asInt(pv.at(1), ctx), asInt(pv.at(2), ctx)});
       }
     }
   }
@@ -2560,20 +2549,18 @@ buildFeaturesPerStep(const WorldgenRegistries &registries,
   return steps;
 }
 
-PlacedFeaturePtr parsePlacedFeatureJson(const picojson::value &v,
-                                        std::string_view id) {
-  const auto &obj = asObj(v, id);
+PlacedFeaturePtr parsePlacedFeatureJson(JsonVal v, std::string_view id) {
+  const JsonVal obj = asObj(v, id);
   auto pf = std::make_shared<PlacedFeature>();
   pf->id = std::string(id);
-  const auto &fv = req(obj, "feature", id);
-  if (fv.is<std::string>()) {
-    pf->featureRefId = normId(fv.get<std::string>());
-  } else if (fv.is<picojson::object>()) {
+  const JsonVal fv = req(obj, "feature", id);
+  if (fv.isString()) {
+    pf->featureRefId = normId(fv.asStringView());
+  } else if (fv.isObject()) {
     pf->inlineFeature = parseConfiguredFeatureJson(fv, std::string(id) + "#inline");
   }
-  if (auto it = obj.find("placement");
-      it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &pv : it->second.get<picojson::array>()) {
+  if (JsonVal pl = obj["placement"]; pl && pl.isArray()) {
+    for (JsonVal pv : pl.items()) {
       pf->placement.push_back(parsePlacementModifierJson(pv, id));
     }
   }
@@ -2640,8 +2627,8 @@ parseFoliagePlacerKind(std::string_view id) noexcept {
 }
 
 static ConfiguredFeature::TreeDecoratorConfig
-parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
-  const auto &doObj = asObj(dv, id);
+parseTreeDecoratorJson(JsonVal dv, std::string_view id) {
+  const JsonVal doObj = asObj(dv, id);
   ConfiguredFeature::TreeDecoratorConfig dec;
   const std::string dt = normId(asStr(req(doObj, "type", id), id));
   if (dt == "minecraft:beehive") {
@@ -2650,12 +2637,12 @@ parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
         static_cast<float>(asNum(req(doObj, "probability", id), id));
   } else if (dt == "minecraft:place_on_ground") {
     dec.kind = ConfiguredFeature::TreeDecoratorConfig::Kind::PlaceOnGround;
-    if (auto it = doObj.find("tries"); it != doObj.end())
-      dec.tries = asInt(it->second, id);
-    if (auto it = doObj.find("radius"); it != doObj.end())
-      dec.radius = asInt(it->second, id);
-    if (auto it = doObj.find("height"); it != doObj.end())
-      dec.height = asInt(it->second, id);
+    if (JsonVal x = doObj["tries"])
+      dec.tries = asInt(x, id);
+    if (JsonVal x = doObj["radius"])
+      dec.radius = asInt(x, id);
+    if (JsonVal x = doObj["height"])
+      dec.height = asInt(x, id);
     dec.blockProvider =
         parseBlockStateProviderJson(req(doObj, "block_state_provider", id), id);
   } else if (dt == "minecraft:leave_vine") {
@@ -2678,7 +2665,7 @@ parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
         parseBlockStateProviderJson(req(doObj, "block_provider", id), id);
     dec.requiredEmptyBlocks =
         asInt(req(doObj, "required_empty_blocks", id), id);
-    for (const auto &d : req(doObj, "directions", id).get<picojson::array>())
+    for (JsonVal d : req(doObj, "directions", id).items())
       dec.directions.push_back(directionFromString(asStr(d, id)));
   } else if (dt == "minecraft:attached_to_logs") {
     dec.kind = ConfiguredFeature::TreeDecoratorConfig::Kind::AttachedToLogs;
@@ -2686,7 +2673,7 @@ parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
         static_cast<float>(asNum(req(doObj, "probability", id), id));
     dec.blockProvider =
         parseBlockStateProviderJson(req(doObj, "block_provider", id), id);
-    for (const auto &d : req(doObj, "directions", id).get<picojson::array>())
+    for (JsonVal d : req(doObj, "directions", id).items())
       dec.directions.push_back(directionFromString(asStr(d, id)));
   } else if (dt == "minecraft:pale_moss") {
     dec.kind = ConfiguredFeature::TreeDecoratorConfig::Kind::PaleMoss;
@@ -2708,14 +2695,13 @@ parseTreeDecoratorJson(const picojson::value &dv, std::string_view id) {
   return dec;
 }
 
-ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
+ConfiguredFeaturePtr parseConfiguredFeatureJson(JsonVal v,
                                                 std::string_view id) {
-  const auto &obj = asObj(v, id);
+  const JsonVal obj = asObj(v, id);
   auto cf = std::make_shared<ConfiguredFeature>();
   cf->id = std::string(id);
   cf->rawType = normId(asStr(req(obj, "type", id), id));
-  const auto &cfgVal = req(obj, "config", id);
-  const auto &cfg = asObj(cfgVal, id);
+  const JsonVal cfg = asObj(req(obj, "config", id), id);
 
   const std::string &t = cf->rawType;
   if (t == "minecraft:ore" || t == "minecraft:scattered_ore") {
@@ -2723,12 +2709,11 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
                    ? ConfiguredFeature::Kind::ScatteredOre
                    : ConfiguredFeature::Kind::Ore;
     cf->oreSize = asInt(req(cfg, "size", id), id);
-    if (auto it = cfg.find("discard_chance_on_air_exposure"); it != cfg.end()) {
-      cf->discardChanceOnAirExposure =
-          static_cast<float>(asNum(it->second, id));
+    if (JsonVal x = cfg["discard_chance_on_air_exposure"]) {
+      cf->discardChanceOnAirExposure = static_cast<float>(asNum(x, id));
     }
-    for (const auto &tv : req(cfg, "targets", id).get<picojson::array>()) {
-      const auto &to = asObj(tv, id);
+    for (JsonVal tv : req(cfg, "targets", id).items()) {
+      const JsonVal to = asObj(tv, id);
       ConfiguredFeature::OreTarget ot;
       ot.target = parseOreRulePredicate(req(to, "target", id), id);
       ot.state = parseBlockStateJson(req(to, "state", id), id);
@@ -2737,12 +2722,12 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
   } else if (t == "minecraft:spring_feature") {
     cf->kind = ConfiguredFeature::Kind::SpringFeature;
     cf->springState = parseBlockStateJson(req(cfg, "state", id), id);
-    if (auto it = cfg.find("requires_block_below"); it != cfg.end())
-      cf->requiresBlockBelow = asBool(it->second, id);
-    if (auto it = cfg.find("rock_count"); it != cfg.end())
-      cf->rockCount = asInt(it->second, id);
-    if (auto it = cfg.find("hole_count"); it != cfg.end())
-      cf->holeCount = asInt(it->second, id);
+    if (JsonVal x = cfg["requires_block_below"])
+      cf->requiresBlockBelow = asBool(x, id);
+    if (JsonVal x = cfg["rock_count"])
+      cf->rockCount = asInt(x, id);
+    if (JsonVal x = cfg["hole_count"])
+      cf->holeCount = asInt(x, id);
     cf->validBlocks = parseStringOrArrayIds(req(cfg, "valid_blocks", id), id);
     for (const auto &vb : cf->validBlocks) {
       if (const Block *b = findBlockByName(vb))
@@ -2752,20 +2737,20 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::Disk;
     cf->diskHalfHeight = asInt(req(cfg, "half_height", id), id);
     cf->diskRadius = parseIntProviderJson(req(cfg, "radius", id), id);
-    if (auto it = cfg.find("state_provider"); it != cfg.end())
-      cf->stateProvider = parseBlockStateProviderJson(it->second, id);
+    if (JsonVal x = cfg["state_provider"])
+      cf->stateProvider = parseBlockStateProviderJson(x, id);
     cf->targetPredicate =
         parseBlockPredicateJson(req(cfg, "target", id), id);
   } else if (t == "minecraft:simple_block") {
     cf->kind = ConfiguredFeature::Kind::SimpleBlock;
     cf->stateProvider =
         parseBlockStateProviderJson(req(cfg, "to_place", id), id);
-    if (auto it = cfg.find("schedule_tick"); it != cfg.end())
-      cf->scheduleTick = asBool(it->second, id);
+    if (JsonVal x = cfg["schedule_tick"])
+      cf->scheduleTick = asBool(x, id);
   } else if (t == "minecraft:random_selector") {
     cf->kind = ConfiguredFeature::Kind::RandomSelector;
-    for (const auto &fv : req(cfg, "features", id).get<picojson::array>()) {
-      const auto &fo = asObj(fv, id);
+    for (JsonVal fv : req(cfg, "features", id).items()) {
+      const JsonVal fo = asObj(fv, id);
       ConfiguredFeature::WeightedFeatureEntry w;
       w.chance = static_cast<float>(asNum(req(fo, "chance", id), id));
       w.feature = parsePlacedRefOrInline(req(fo, "feature", id), id);
@@ -2774,7 +2759,7 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->defaultFeature = parsePlacedRefOrInline(req(cfg, "default", id), id);
   } else if (t == "minecraft:simple_random_selector") {
     cf->kind = ConfiguredFeature::Kind::SimpleRandomSelector;
-    for (const auto &fv : req(cfg, "features", id).get<picojson::array>())
+    for (JsonVal fv : req(cfg, "features", id).items())
       cf->randomFeatures.push_back(parsePlacedRefOrInline(fv, id));
   } else if (t == "minecraft:random_boolean_selector") {
     cf->kind = ConfiguredFeature::Kind::RandomBooleanSelector;
@@ -2784,12 +2769,12 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
   } else if (t == "minecraft:block_column") {
     cf->kind = ConfiguredFeature::Kind::BlockColumn;
     cf->columnDir = directionFromString(asStr(req(cfg, "direction", id), id));
-    if (auto it = cfg.find("prioritize_tip"); it != cfg.end())
-      cf->prioritizeTip = asBool(it->second, id);
-    if (auto it = cfg.find("allowed_placement"); it != cfg.end())
-      cf->allowedPlacement = parseBlockPredicateJson(it->second, id);
-    for (const auto &lv : req(cfg, "layers", id).get<picojson::array>()) {
-      const auto &lo = asObj(lv, id);
+    if (JsonVal x = cfg["prioritize_tip"])
+      cf->prioritizeTip = asBool(x, id);
+    if (JsonVal x = cfg["allowed_placement"])
+      cf->allowedPlacement = parseBlockPredicateJson(x, id);
+    for (JsonVal lv : req(cfg, "layers", id).items()) {
+      const JsonVal lo = asObj(lv, id);
       ConfiguredFeature::ColumnLayer cl;
       cl.height = parseIntProviderJson(req(lo, "height", id), id);
       cl.provider = parseBlockStateProviderJson(req(lo, "provider", id), id);
@@ -2804,9 +2789,8 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = (t == "minecraft:waterlogged_vegetation_patch")
                    ? ConfiguredFeature::Kind::WaterloggedVegetationPatch
                    : ConfiguredFeature::Kind::VegetationPatch;
-    if (auto it = cfg.find("replaceable");
-        it != cfg.end() && it->second.is<std::string>()) {
-      std::string r = it->second.get<std::string>();
+    if (JsonVal rep = cfg["replaceable"]; rep && rep.isString()) {
+      std::string r = rep.asString();
       if (!r.empty() && r.front() == '#')
         r.erase(r.begin());
       cf->replaceableTag = normId(r);
@@ -2816,19 +2800,18 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         parseBlockStateProviderJson(req(cfg, "ground_state", id), id);
     cf->vegetationFeature =
         parsePlacedRefOrInline(req(cfg, "vegetation_feature", id), id);
-    if (auto it = cfg.find("vertical_range"); it != cfg.end())
-      cf->verticalRange = asInt(it->second, id);
+    if (JsonVal x = cfg["vertical_range"])
+      cf->verticalRange = asInt(x, id);
     cf->patchDepth = parseIntProviderJson(req(cfg, "depth", id), id);
     cf->xzRadius = parseIntProviderJson(req(cfg, "xz_radius", id), id);
-    if (auto it = cfg.find("extra_bottom_block_chance"); it != cfg.end())
-      cf->extraBottomBlockChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("extra_edge_column_chance"); it != cfg.end())
-      cf->extraEdgeColumnChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("vegetation_chance"); it != cfg.end())
-      cf->vegetationChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("surface");
-        it != cfg.end() && it->second.is<std::string>()) {
-      cf->surfaceCeiling = (it->second.get<std::string>() == "ceiling");
+    if (JsonVal x = cfg["extra_bottom_block_chance"])
+      cf->extraBottomBlockChance = static_cast<float>(asNum(x, id));
+    if (JsonVal x = cfg["extra_edge_column_chance"])
+      cf->extraEdgeColumnChance = static_cast<float>(asNum(x, id));
+    if (JsonVal x = cfg["vegetation_chance"])
+      cf->vegetationChance = static_cast<float>(asNum(x, id));
+    if (JsonVal surf = cfg["surface"]; surf && surf.isString()) {
+      cf->surfaceCeiling = (surf.asStringView() == "ceiling");
     }
   } else if (t == "minecraft:lake") {
     cf->kind = ConfiguredFeature::Kind::Lake;
@@ -2851,31 +2834,28 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::FreezeTopLayer;
   } else if (t == "minecraft:end_spike") {
     cf->kind = ConfiguredFeature::Kind::EndSpike;
-    if (auto it = cfg.find("crystal_invulnerable"); it != cfg.end())
-      cf->crystalInvulnerable = asBool(it->second, id);
-    if (auto it = cfg.find("crystal_beam_target");
-        it != cfg.end() && it->second.is<picojson::array>()) {
-      const auto &arr = it->second.get<picojson::array>();
+    if (JsonVal x = cfg["crystal_invulnerable"])
+      cf->crystalInvulnerable = asBool(x, id);
+    if (JsonVal arr = cfg["crystal_beam_target"]; arr && arr.isArray()) {
       if (arr.size() >= 3) {
-        cf->crystalBeamTarget =
-            Pos{asInt(arr[0], id), asInt(arr[1], id), asInt(arr[2], id)};
+        cf->crystalBeamTarget = Pos{asInt(arr.at(0), id), asInt(arr.at(1), id),
+                                    asInt(arr.at(2), id)};
       }
     }
-    if (auto it = cfg.find("spikes");
-        it != cfg.end() && it->second.is<picojson::array>()) {
-      for (const auto &sv : it->second.get<picojson::array>()) {
-        const auto &so = asObj(sv, id);
+    if (JsonVal spikes = cfg["spikes"]; spikes && spikes.isArray()) {
+      for (JsonVal sv : spikes.items()) {
+        const JsonVal so = asObj(sv, id);
         ConfiguredFeature::EndSpikeDef sd;
-        if (auto sit = so.find("centerX"); sit != so.end())
-          sd.centerX = asInt(sit->second, id);
-        if (auto sit = so.find("centerZ"); sit != so.end())
-          sd.centerZ = asInt(sit->second, id);
-        if (auto sit = so.find("radius"); sit != so.end())
-          sd.radius = asInt(sit->second, id);
-        if (auto sit = so.find("height"); sit != so.end())
-          sd.height = asInt(sit->second, id);
-        if (auto sit = so.find("guarded"); sit != so.end())
-          sd.guarded = asBool(sit->second, id);
+        if (JsonVal x = so["centerX"])
+          sd.centerX = asInt(x, id);
+        if (JsonVal x = so["centerZ"])
+          sd.centerZ = asInt(x, id);
+        if (JsonVal x = so["radius"])
+          sd.radius = asInt(x, id);
+        if (JsonVal x = so["height"])
+          sd.height = asInt(x, id);
+        if (JsonVal x = so["guarded"])
+          sd.guarded = asBool(x, id);
         cf->endSpikes.push_back(sd);
       }
     }
@@ -2887,38 +2867,38 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         parseBlockStateProviderJson(req(cfg, "trunk_provider", id), id);
     cf->tree.foliageProvider =
         parseBlockStateProviderJson(req(cfg, "foliage_provider", id), id);
-    if (auto it = cfg.find("dirt_provider"); it != cfg.end()) {
-      cf->tree.dirtProvider = parseBlockStateProviderJson(it->second, id);
+    if (JsonVal x = cfg["dirt_provider"]) {
+      cf->tree.dirtProvider = parseBlockStateProviderJson(x, id);
     } else {
       cf->tree.dirtProvider.kind = BlockStateProvider::Kind::Simple;
       cf->tree.dirtProvider.simpleState = Blocks::DIRT.defaultState();
     }
-    if (auto it = cfg.find("below_trunk_provider"); it != cfg.end()) {
+    if (JsonVal x = cfg["below_trunk_provider"]) {
       cf->tree.belowTrunkProvider = std::make_shared<BlockStateProvider>(
-          parseBlockStateProviderJson(it->second, id));
+          parseBlockStateProviderJson(x, id));
     }
-    if (auto it = cfg.find("ignore_vines"); it != cfg.end())
-      cf->tree.ignoreVines = asBool(it->second, id);
+    if (JsonVal x = cfg["ignore_vines"])
+      cf->tree.ignoreVines = asBool(x, id);
 
-    auto parseHolderSet = [&](const picojson::value &hv, std::string &outTag,
+    auto parseHolderSet = [&](JsonVal hv, std::string &outTag,
                               std::vector<std::string> &outIds) {
-      if (hv.is<std::string>()) {
-        std::string s = hv.get<std::string>();
+      if (hv.isString()) {
+        std::string s = hv.asString();
         if (!s.empty() && s.front() == '#') {
           s.erase(s.begin());
           outTag = normId(s);
         } else {
           outIds.push_back(normId(s));
         }
-      } else if (hv.is<picojson::array>()) {
-        for (const auto &el : hv.get<picojson::array>()) {
-          if (el.is<std::string>())
-            outIds.push_back(normId(el.get<std::string>()));
+      } else if (hv.isArray()) {
+        for (JsonVal el : hv.items()) {
+          if (el.isString())
+            outIds.push_back(normId(el.asStringView()));
         }
       }
     };
 
-    const auto &tp = asObj(req(cfg, "trunk_placer", id), id);
+    const JsonVal tp = asObj(req(cfg, "trunk_placer", id), id);
     const std::string tpType = normId(asStr(req(tp, "type", id), id));
     if (const auto kind = parseTrunkPlacerKind(tpType)) {
       cf->tree.trunkPlacer = *kind;
@@ -2929,33 +2909,33 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->tree.baseHeight = asInt(req(tp, "base_height", id), id);
     cf->tree.heightRandA = asInt(req(tp, "height_rand_a", id), id);
     cf->tree.heightRandB = asInt(req(tp, "height_rand_b", id), id);
-    if (auto it = tp.find("min_height_for_leaves"); it != tp.end())
-      cf->tree.minHeightForLeaves = asInt(it->second, id);
-    if (auto it = tp.find("bend_length"); it != tp.end())
-      cf->tree.bendLength = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("branch_count"); it != tp.end())
-      cf->tree.branchCount = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("branch_horizontal_length"); it != tp.end())
-      cf->tree.branchHorizontalLength = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("branch_start_offset_from_top"); it != tp.end()) {
-      const auto &bo = asObj(it->second, id);
+    if (JsonVal x = tp["min_height_for_leaves"])
+      cf->tree.minHeightForLeaves = asInt(x, id);
+    if (JsonVal x = tp["bend_length"])
+      cf->tree.bendLength = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["branch_count"])
+      cf->tree.branchCount = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["branch_horizontal_length"])
+      cf->tree.branchHorizontalLength = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["branch_start_offset_from_top"]) {
+      const JsonVal bo = asObj(x, id);
       cf->tree.branchStartMin = asInt(req(bo, "min_inclusive", id), id);
       cf->tree.branchStartMax = asInt(req(bo, "max_inclusive", id), id);
     }
-    if (auto it = tp.find("branch_end_offset_from_top"); it != tp.end())
-      cf->tree.branchEndOffset = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("extra_branch_steps"); it != tp.end())
-      cf->tree.extraBranchSteps = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("place_branch_per_log_probability"); it != tp.end())
-      cf->tree.placeBranchPerLogProbability = static_cast<float>(asNum(it->second, id));
-    if (auto it = tp.find("extra_branch_length"); it != tp.end())
-      cf->tree.extraBranchLength = parseIntProviderJson(it->second, id);
-    if (auto it = tp.find("can_grow_through"); it != tp.end()) {
-      parseHolderSet(it->second, cf->tree.trunkCanGrowThroughTag,
+    if (JsonVal x = tp["branch_end_offset_from_top"])
+      cf->tree.branchEndOffset = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["extra_branch_steps"])
+      cf->tree.extraBranchSteps = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["place_branch_per_log_probability"])
+      cf->tree.placeBranchPerLogProbability = static_cast<float>(asNum(x, id));
+    if (JsonVal x = tp["extra_branch_length"])
+      cf->tree.extraBranchLength = parseIntProviderJson(x, id);
+    if (JsonVal x = tp["can_grow_through"]) {
+      parseHolderSet(x, cf->tree.trunkCanGrowThroughTag,
                      cf->tree.trunkCanGrowThroughIds);
     }
 
-    const auto &fp = asObj(req(cfg, "foliage_placer", id), id);
+    const JsonVal fp = asObj(req(cfg, "foliage_placer", id), id);
     const std::string fpType = normId(asStr(req(fp, "type", id), id));
     if (const auto kind = parseFoliagePlacerKind(fpType)) {
       cf->tree.foliagePlacer = *kind;
@@ -2965,77 +2945,68 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     }
     cf->tree.foliageRadius = parseIntProviderJson(req(fp, "radius", id), id);
     cf->tree.foliageOffset = parseIntProviderJson(req(fp, "offset", id), id);
-    if (auto it = fp.find("height"); it != fp.end()) {
-      if (it->second.is<double>())
-        cf->tree.foliageHeight = asInt(it->second, id);
+    if (JsonVal x = fp["height"]) {
+      if (x.isNumber())
+        cf->tree.foliageHeight = asInt(x, id);
       else {
-        cf->tree.trunkHeightProvider = parseIntProviderJson(it->second, id);
-        cf->tree.cherryHeight = parseIntProviderJson(it->second, id);
+        cf->tree.trunkHeightProvider = parseIntProviderJson(x, id);
+        cf->tree.cherryHeight = parseIntProviderJson(x, id);
       }
     }
-    if (auto it = fp.find("trunk_height"); it != fp.end())
-      cf->tree.trunkHeightProvider = parseIntProviderJson(it->second, id);
-    if (auto it = fp.find("crown_height"); it != fp.end())
-      cf->tree.crownHeight = parseIntProviderJson(it->second, id);
-    if (auto it = fp.find("foliage_height"); it != fp.end())
-      cf->tree.trunkHeightProvider = parseIntProviderJson(it->second, id);
-    if (auto it = fp.find("leaf_placement_attempts"); it != fp.end())
-      cf->tree.leafPlacementAttempts = asInt(it->second, id);
-    if (auto it = fp.find("wide_bottom_layer_hole_chance"); it != fp.end())
-      cf->tree.wideBottomLayerHoleChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = fp.find("corner_hole_chance"); it != fp.end())
-      cf->tree.cornerHoleChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = fp.find("hanging_leaves_chance"); it != fp.end())
-      cf->tree.hangingLeavesChance = static_cast<float>(asNum(it->second, id));
-    if (auto it = fp.find("hanging_leaves_extension_chance"); it != fp.end())
-      cf->tree.hangingLeavesExtensionChance = static_cast<float>(asNum(it->second, id));
+    if (JsonVal x = fp["trunk_height"])
+      cf->tree.trunkHeightProvider = parseIntProviderJson(x, id);
+    if (JsonVal x = fp["crown_height"])
+      cf->tree.crownHeight = parseIntProviderJson(x, id);
+    if (JsonVal x = fp["foliage_height"])
+      cf->tree.trunkHeightProvider = parseIntProviderJson(x, id);
+    if (JsonVal x = fp["leaf_placement_attempts"])
+      cf->tree.leafPlacementAttempts = asInt(x, id);
+    if (JsonVal x = fp["wide_bottom_layer_hole_chance"])
+      cf->tree.wideBottomLayerHoleChance = static_cast<float>(asNum(x, id));
+    if (JsonVal x = fp["corner_hole_chance"])
+      cf->tree.cornerHoleChance = static_cast<float>(asNum(x, id));
+    if (JsonVal x = fp["hanging_leaves_chance"])
+      cf->tree.hangingLeavesChance = static_cast<float>(asNum(x, id));
+    if (JsonVal x = fp["hanging_leaves_extension_chance"])
+      cf->tree.hangingLeavesExtensionChance = static_cast<float>(asNum(x, id));
 
-    const auto &ms = asObj(req(cfg, "minimum_size", id), id);
-    if (auto it = ms.find("type");
-        it != ms.end() && it->second.is<std::string>() &&
-        normId(it->second.get<std::string>()) ==
-            "minecraft:three_layers_feature_size") {
+    const JsonVal ms = asObj(req(cfg, "minimum_size", id), id);
+    if (JsonVal mt = ms["type"];
+        mt && mt.isString() &&
+        normId(mt.asStringView()) == "minecraft:three_layers_feature_size") {
       cf->tree.isThreeLayersSize = true;
     }
-    if (auto it = ms.find("limit"); it != ms.end())
-      cf->tree.minSizeLimit = asInt(it->second, id);
-    if (auto it = ms.find("upper_limit"); it != ms.end())
-      cf->tree.upperSizeLimit = asInt(it->second, id);
-    if (auto it = ms.find("lower_size"); it != ms.end())
-      cf->tree.lowerSize = asInt(it->second, id);
-    if (auto it = ms.find("middle_size"); it != ms.end())
-      cf->tree.middleSize = asInt(it->second, id);
-    if (auto it = ms.find("upper_size"); it != ms.end())
-      cf->tree.upperSize = asInt(it->second, id);
-    if (auto it = ms.find("min_clipped_height");
-        it != ms.end() && it->second.is<double>()) {
-      cf->tree.minClippedHeight = asInt(it->second, id);
+    if (JsonVal x = ms["limit"])
+      cf->tree.minSizeLimit = asInt(x, id);
+    if (JsonVal x = ms["upper_limit"])
+      cf->tree.upperSizeLimit = asInt(x, id);
+    if (JsonVal x = ms["lower_size"])
+      cf->tree.lowerSize = asInt(x, id);
+    if (JsonVal x = ms["middle_size"])
+      cf->tree.middleSize = asInt(x, id);
+    if (JsonVal x = ms["upper_size"])
+      cf->tree.upperSize = asInt(x, id);
+    if (JsonVal x = ms["min_clipped_height"]; x && x.isNumber()) {
+      cf->tree.minClippedHeight = asInt(x, id);
     }
 
-    if (auto it = cfg.find("decorators");
-        it != cfg.end() && it->second.is<picojson::array>()) {
-      for (const auto &dv : it->second.get<picojson::array>())
+    if (JsonVal decs = cfg["decorators"]; decs && decs.isArray()) {
+      for (JsonVal dv : decs.items())
         cf->tree.decorators.push_back(parseTreeDecoratorJson(dv, id));
     }
 
-    if (auto it = cfg.find("root_placer");
-        it != cfg.end() && it->second.is<picojson::object>()) {
-      const auto &ro = it->second.get<picojson::object>();
+    if (JsonVal ro = cfg["root_placer"]; ro && ro.isObject()) {
       ConfiguredFeature::RootPlacerConfig rp;
       rp.trunkOffsetY = parseIntProviderJson(req(ro, "trunk_offset_y", id), id);
       rp.rootProvider =
           parseBlockStateProviderJson(req(ro, "root_provider", id), id);
-      if (auto ait = ro.find("above_root_placement");
-          ait != ro.end() && ait->second.is<picojson::object>()) {
-        const auto &ao = ait->second.get<picojson::object>();
+      if (JsonVal ao = ro["above_root_placement"]; ao && ao.isObject()) {
         rp.aboveRootProvider = parseBlockStateProviderJson(
             req(ao, "above_root_provider", id), id);
         rp.aboveRootPlacementChance = static_cast<float>(
             asNum(req(ao, "above_root_placement_chance", id), id));
       }
-      if (auto mit = ro.find("mangrove_root_placement");
-          mit != ro.end() && mit->second.is<picojson::object>()) {
-        const auto &mo = mit->second.get<picojson::object>();
+      if (JsonVal mo = ro["mangrove_root_placement"]; mo && mo.isObject()) {
         parseHolderSet(req(mo, "can_grow_through", id), rp.canGrowThroughTag,
                        rp.canGrowThroughIds);
         parseHolderSet(req(mo, "muddy_roots_in", id), rp.muddyRootsInTag,
@@ -3056,9 +3027,8 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->fallenTree.logLength = parseIntProviderJson(req(cfg, "log_length", id), id);
     auto parseDecs = [&](const char *key,
                          std::vector<ConfiguredFeature::TreeDecoratorConfig> &out) {
-      if (auto it = cfg.find(key);
-          it != cfg.end() && it->second.is<picojson::array>()) {
-        for (const auto &dv : it->second.get<picojson::array>()) {
+      if (JsonVal arr = cfg[key]; arr && arr.isArray()) {
+        for (JsonVal dv : arr.items()) {
           out.push_back(parseTreeDecoratorJson(dv, id));
         }
       }
@@ -3074,10 +3044,10 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         parseBlockStateProviderJson(req(cfg, "cap_provider", id), id);
     cf->hugeMushroom.stemProvider =
         parseBlockStateProviderJson(req(cfg, "stem_provider", id), id);
-    if (auto it = cfg.find("foliage_radius"); it != cfg.end())
-      cf->hugeMushroom.foliageRadius = asInt(it->second, id);
-    if (auto it = cfg.find("can_place_on"); it != cfg.end())
-      cf->hugeMushroom.canPlaceOn = parseBlockPredicateJson(it->second, id);
+    if (JsonVal x = cfg["foliage_radius"])
+      cf->hugeMushroom.foliageRadius = asInt(x, id);
+    if (JsonVal x = cfg["can_place_on"])
+      cf->hugeMushroom.canPlaceOn = parseBlockPredicateJson(x, id);
     else {
       cf->hugeMushroom.canPlaceOn.kind = BlockPredicate::Kind::AlwaysTrue;
     }
@@ -3091,10 +3061,10 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         parseBlockStateJson(req(cfg, "hat_state", id), id);
     cf->hugeFungus.decorState =
         parseBlockStateJson(req(cfg, "decor_state", id), id);
-    if (auto it = cfg.find("replaceable_blocks"); it != cfg.end())
-      cf->hugeFungus.replaceableBlocks = parseBlockPredicateJson(it->second, id);
-    if (auto it = cfg.find("planted"); it != cfg.end())
-      cf->hugeFungus.planted = asBool(it->second, id);
+    if (JsonVal x = cfg["replaceable_blocks"])
+      cf->hugeFungus.replaceableBlocks = parseBlockPredicateJson(x, id);
+    if (JsonVal x = cfg["planted"])
+      cf->hugeFungus.planted = asBool(x, id);
   } else if (t == "minecraft:seagrass") {
     cf->kind = ConfiguredFeature::Kind::Seagrass;
     cf->probability = static_cast<float>(asNum(req(cfg, "probability", id), id));
@@ -3126,18 +3096,18 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::CoralMushroom;
   } else if (t == "minecraft:pointed_dripstone") {
     cf->kind = ConfiguredFeature::Kind::PointedDripstone;
-    if (auto it = cfg.find("chance_of_taller_dripstone"); it != cfg.end())
+    if (JsonVal x = cfg["chance_of_taller_dripstone"])
       cf->pointedDripstone.chanceOfTallerDripstone =
-          static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("chance_of_directional_spread"); it != cfg.end())
+          static_cast<float>(asNum(x, id));
+    if (JsonVal x = cfg["chance_of_directional_spread"])
       cf->pointedDripstone.chanceOfDirectionalSpread =
-          static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("chance_of_spread_radius2"); it != cfg.end())
+          static_cast<float>(asNum(x, id));
+    if (JsonVal x = cfg["chance_of_spread_radius2"])
       cf->pointedDripstone.chanceOfSpreadRadius2 =
-          static_cast<float>(asNum(it->second, id));
-    if (auto it = cfg.find("chance_of_spread_radius3"); it != cfg.end())
+          static_cast<float>(asNum(x, id));
+    if (JsonVal x = cfg["chance_of_spread_radius3"])
       cf->pointedDripstone.chanceOfSpreadRadius3 =
-          static_cast<float>(asNum(it->second, id));
+          static_cast<float>(asNum(x, id));
   } else if (t == "minecraft:delta_feature") {
     cf->kind = ConfiguredFeature::Kind::DeltaFeature;
     cf->delta.contents = parseBlockStateJson(req(cfg, "contents", id), id);
@@ -3178,24 +3148,20 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
   } else if (t == "minecraft:end_gateway") {
     cf->kind = ConfiguredFeature::Kind::EndGateway;
     cf->endGateway.exact = asBool(req(cfg, "exact", id), id);
-    if (auto it = cfg.find("exit");
-        it != cfg.end() && it->second.is<picojson::array>()) {
-      const auto &arr = it->second.get<picojson::array>();
+    if (JsonVal arr = cfg["exit"]; arr && arr.isArray()) {
       if (arr.size() >= 3) {
-        cf->endGateway.exit =
-            Pos{asInt(arr[0], id), asInt(arr[1], id), asInt(arr[2], id)};
+        cf->endGateway.exit = Pos{asInt(arr.at(0), id), asInt(arr.at(1), id),
+                                  asInt(arr.at(2), id)};
       }
     }
   } else if (t == "minecraft:end_platform") {
     cf->kind = ConfiguredFeature::Kind::EndPlatform;
   } else if (t == "minecraft:fossil") {
     cf->kind = ConfiguredFeature::Kind::Fossil;
-    for (const auto &s :
-         req(cfg, "fossil_structures", id).get<picojson::array>()) {
+    for (JsonVal s : req(cfg, "fossil_structures", id).items()) {
       cf->fossil.fossilStructures.push_back(normId(asStr(s, id)));
     }
-    for (const auto &s :
-         req(cfg, "overlay_structures", id).get<picojson::array>()) {
+    for (JsonVal s : req(cfg, "overlay_structures", id).items()) {
       cf->fossil.overlayStructures.push_back(normId(asStr(s, id)));
     }
     cf->fossil.fossilProcessors =
@@ -3206,13 +3172,13 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         asInt(req(cfg, "max_empty_corners_allowed", id), id);
   } else if (t == "minecraft:geode") {
     cf->kind = ConfiguredFeature::Kind::Geode;
-    auto parseTagNoHash = [&](const picojson::value &tv) {
+    auto parseTagNoHash = [&](JsonVal tv) {
       std::string s = asStr(tv, id);
       if (!s.empty() && s.front() == '#')
         s.erase(s.begin());
       return normId(s);
     };
-    const auto &blocks = asObj(req(cfg, "blocks", id), id);
+    const JsonVal blocks = asObj(req(cfg, "blocks", id), id);
     cf->geode.fillingProvider =
         parseBlockStateProviderJson(req(blocks, "filling_provider", id), id);
     cf->geode.innerLayerProvider =
@@ -3223,8 +3189,7 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
         req(blocks, "middle_layer_provider", id), id);
     cf->geode.outerLayerProvider = parseBlockStateProviderJson(
         req(blocks, "outer_layer_provider", id), id);
-    for (const auto &pv :
-         req(blocks, "inner_placements", id).get<picojson::array>()) {
+    for (JsonVal pv : req(blocks, "inner_placements", id).items()) {
       cf->geode.innerPlacements.push_back(parseBlockStateJson(pv, id));
     }
     cf->geode.cannotReplaceTag =
@@ -3232,62 +3197,57 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->geode.invalidBlocksTag =
         parseTagNoHash(req(blocks, "invalid_blocks", id));
 
-    if (auto it = cfg.find("layers");
-        it != cfg.end() && it->second.is<picojson::object>()) {
-      const auto &lo = it->second.get<picojson::object>();
-      if (auto lit = lo.find("filling"); lit != lo.end())
-        cf->geode.filling = asNum(lit->second, id);
-      if (auto lit = lo.find("inner_layer"); lit != lo.end())
-        cf->geode.innerLayer = asNum(lit->second, id);
-      if (auto lit = lo.find("middle_layer"); lit != lo.end())
-        cf->geode.middleLayer = asNum(lit->second, id);
-      if (auto lit = lo.find("outer_layer"); lit != lo.end())
-        cf->geode.outerLayer = asNum(lit->second, id);
+    if (JsonVal lo = cfg["layers"]; lo && lo.isObject()) {
+      if (JsonVal x = lo["filling"])
+        cf->geode.filling = asNum(x, id);
+      if (JsonVal x = lo["inner_layer"])
+        cf->geode.innerLayer = asNum(x, id);
+      if (JsonVal x = lo["middle_layer"])
+        cf->geode.middleLayer = asNum(x, id);
+      if (JsonVal x = lo["outer_layer"])
+        cf->geode.outerLayer = asNum(x, id);
     }
-    if (auto it = cfg.find("crack");
-        it != cfg.end() && it->second.is<picojson::object>()) {
-      const auto &co = it->second.get<picojson::object>();
-      if (auto cit = co.find("generate_crack_chance"); cit != co.end())
-        cf->geode.generateCrackChance = asNum(cit->second, id);
-      if (auto cit = co.find("base_crack_size"); cit != co.end())
-        cf->geode.baseCrackSize = asNum(cit->second, id);
-      if (auto cit = co.find("crack_point_offset"); cit != co.end())
-        cf->geode.crackPointOffset = asInt(cit->second, id);
+    if (JsonVal co = cfg["crack"]; co && co.isObject()) {
+      if (JsonVal x = co["generate_crack_chance"])
+        cf->geode.generateCrackChance = asNum(x, id);
+      if (JsonVal x = co["base_crack_size"])
+        cf->geode.baseCrackSize = asNum(x, id);
+      if (JsonVal x = co["crack_point_offset"])
+        cf->geode.crackPointOffset = asInt(x, id);
     }
-    if (auto it = cfg.find("use_potential_placements_chance"); it != cfg.end())
-      cf->geode.usePotentialPlacementsChance = asNum(it->second, id);
-    if (auto it = cfg.find("use_alternate_layer0_chance"); it != cfg.end())
-      cf->geode.useAlternateLayer0Chance = asNum(it->second, id);
-    if (auto it = cfg.find("placements_require_layer0_alternate");
-        it != cfg.end())
-      cf->geode.placementsRequireLayer0Alternate = asBool(it->second, id);
-    if (auto it = cfg.find("outer_wall_distance"); it != cfg.end()) {
-      cf->geode.outerWallDistance = parseIntProviderJson(it->second, id);
+    if (JsonVal x = cfg["use_potential_placements_chance"])
+      cf->geode.usePotentialPlacementsChance = asNum(x, id);
+    if (JsonVal x = cfg["use_alternate_layer0_chance"])
+      cf->geode.useAlternateLayer0Chance = asNum(x, id);
+    if (JsonVal x = cfg["placements_require_layer0_alternate"])
+      cf->geode.placementsRequireLayer0Alternate = asBool(x, id);
+    if (JsonVal x = cfg["outer_wall_distance"]) {
+      cf->geode.outerWallDistance = parseIntProviderJson(x, id);
     } else {
       cf->geode.outerWallDistance.kind = IntProviderKind::Uniform;
       cf->geode.outerWallDistance.minInclusive = 4;
       cf->geode.outerWallDistance.maxInclusive = 5;
     }
-    if (auto it = cfg.find("distribution_points"); it != cfg.end()) {
-      cf->geode.distributionPoints = parseIntProviderJson(it->second, id);
+    if (JsonVal x = cfg["distribution_points"]) {
+      cf->geode.distributionPoints = parseIntProviderJson(x, id);
     } else {
       cf->geode.distributionPoints.kind = IntProviderKind::Uniform;
       cf->geode.distributionPoints.minInclusive = 3;
       cf->geode.distributionPoints.maxInclusive = 4;
     }
-    if (auto it = cfg.find("point_offset"); it != cfg.end()) {
-      cf->geode.pointOffset = parseIntProviderJson(it->second, id);
+    if (JsonVal x = cfg["point_offset"]) {
+      cf->geode.pointOffset = parseIntProviderJson(x, id);
     } else {
       cf->geode.pointOffset.kind = IntProviderKind::Uniform;
       cf->geode.pointOffset.minInclusive = 1;
       cf->geode.pointOffset.maxInclusive = 2;
     }
-    if (auto it = cfg.find("min_gen_offset"); it != cfg.end())
-      cf->geode.minGenOffset = asInt(it->second, id);
-    if (auto it = cfg.find("max_gen_offset"); it != cfg.end())
-      cf->geode.maxGenOffset = asInt(it->second, id);
-    if (auto it = cfg.find("noise_multiplier"); it != cfg.end())
-      cf->geode.noiseMultiplier = asNum(it->second, id);
+    if (JsonVal x = cfg["min_gen_offset"])
+      cf->geode.minGenOffset = asInt(x, id);
+    if (JsonVal x = cfg["max_gen_offset"])
+      cf->geode.maxGenOffset = asInt(x, id);
+    if (JsonVal x = cfg["noise_multiplier"])
+      cf->geode.noiseMultiplier = asNum(x, id);
     cf->geode.invalidBlocksThreshold =
         asInt(req(cfg, "invalid_blocks_threshold", id), id);
   } else if (t == "minecraft:iceberg") {
@@ -3297,8 +3257,8 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::Kelp;
   } else if (t == "minecraft:large_dripstone") {
     cf->kind = ConfiguredFeature::Kind::LargeDripstone;
-    if (auto it = cfg.find("floor_to_ceiling_search_range"); it != cfg.end())
-      cf->largeDripstone.floorToCeilingSearchRange = asInt(it->second, id);
+    if (JsonVal x = cfg["floor_to_ceiling_search_range"])
+      cf->largeDripstone.floorToCeilingSearchRange = asInt(x, id);
     cf->largeDripstone.columnRadius =
         parseIntProviderJson(req(cfg, "column_radius", id), id);
     cf->largeDripstone.heightScale =
@@ -3319,34 +3279,33 @@ ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
     cf->kind = ConfiguredFeature::Kind::MonsterRoom;
   } else if (t == "minecraft:multiface_growth") {
     cf->kind = ConfiguredFeature::Kind::MultifaceGrowth;
-    if (auto it = cfg.find("block"); it != cfg.end())
-      cf->multifaceGrowth.blockId = normId(asStr(it->second, id));
-    if (auto it = cfg.find("search_range"); it != cfg.end())
-      cf->multifaceGrowth.searchRange = asInt(it->second, id);
-    if (auto it = cfg.find("can_place_on_floor"); it != cfg.end())
-      cf->multifaceGrowth.canPlaceOnFloor = asBool(it->second, id);
-    if (auto it = cfg.find("can_place_on_ceiling"); it != cfg.end())
-      cf->multifaceGrowth.canPlaceOnCeiling = asBool(it->second, id);
-    if (auto it = cfg.find("can_place_on_wall"); it != cfg.end())
-      cf->multifaceGrowth.canPlaceOnWall = asBool(it->second, id);
-    if (auto it = cfg.find("chance_of_spreading"); it != cfg.end()) {
-      cf->multifaceGrowth.chanceOfSpreading =
-          static_cast<float>(asNum(it->second, id));
+    if (JsonVal x = cfg["block"])
+      cf->multifaceGrowth.blockId = normId(asStr(x, id));
+    if (JsonVal x = cfg["search_range"])
+      cf->multifaceGrowth.searchRange = asInt(x, id);
+    if (JsonVal x = cfg["can_place_on_floor"])
+      cf->multifaceGrowth.canPlaceOnFloor = asBool(x, id);
+    if (JsonVal x = cfg["can_place_on_ceiling"])
+      cf->multifaceGrowth.canPlaceOnCeiling = asBool(x, id);
+    if (JsonVal x = cfg["can_place_on_wall"])
+      cf->multifaceGrowth.canPlaceOnWall = asBool(x, id);
+    if (JsonVal x = cfg["chance_of_spreading"]) {
+      cf->multifaceGrowth.chanceOfSpreading = static_cast<float>(asNum(x, id));
     }
-    const auto &placedOn = req(cfg, "can_be_placed_on", id);
-    if (placedOn.is<std::string>()) {
-      std::string s = placedOn.get<std::string>();
+    const JsonVal placedOn = req(cfg, "can_be_placed_on", id);
+    if (placedOn.isString()) {
+      std::string s = placedOn.asString();
       if (!s.empty() && s.front() == '#') {
         s.erase(s.begin());
         cf->multifaceGrowth.canBePlacedOnTag = normId(s);
       } else {
         cf->multifaceGrowth.canBePlacedOnIds.push_back(normId(s));
       }
-    } else if (placedOn.is<picojson::array>()) {
-      for (const auto &el : placedOn.get<picojson::array>()) {
-        if (el.is<std::string>())
+    } else if (placedOn.isArray()) {
+      for (JsonVal el : placedOn.items()) {
+        if (el.isString())
           cf->multifaceGrowth.canBePlacedOnIds.push_back(
-              normId(el.get<std::string>()));
+              normId(el.asStringView()));
       }
     }
   } else if (t == "minecraft:root_system") {

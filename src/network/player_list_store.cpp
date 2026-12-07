@@ -1,6 +1,6 @@
 #include "tuff/network/player_list_store.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/network/session.hpp"
 
 #include <algorithm>
@@ -44,7 +44,7 @@ bool isExpired(const std::optional<std::chrono::system_clock::time_point> &exp,
   return exp.has_value() && *exp < now;
 }
 
-picojson::array readJsonArrayFile(const std::filesystem::path &path) {
+JsonDoc readJsonArrayFile(const std::filesystem::path &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     throw std::runtime_error("cannot open json list: " + path.string());
@@ -53,21 +53,21 @@ picojson::array readJsonArrayFile(const std::filesystem::path &path) {
   const std::string text = buf.str();
   if (text.empty())
     return {};
-  picojson::value root;
-  const std::string err = picojson::parse(root, text);
-  if (!err.empty()) {
+  std::string err;
+  JsonDoc doc = JsonDoc::parse(text, &err);
+  if (!doc) {
     throw std::runtime_error("invalid json in " + path.string() + ": " + err);
   }
-  if (root.is<picojson::null>())
+  if (doc.root().isNull())
     return {};
-  if (!root.is<picojson::array>()) {
+  if (!doc.root().isArray()) {
     throw std::runtime_error("expected JSON array in " + path.string());
   }
-  return root.get<picojson::array>();
+  return doc;
 }
 
 void writeJsonArrayAtomic(const std::filesystem::path &path,
-                          const picojson::array &arr) {
+                          const JsonMutDoc &doc) {
   if (path.empty())
     return;
   const auto parent = path.parent_path();
@@ -79,8 +79,7 @@ void writeJsonArrayAtomic(const std::filesystem::path &path,
                                ": " + ec.message());
     }
   }
-  const picojson::value root(arr);
-  const std::string json = root.serialize(true) + "\n";
+  const std::string json = doc.serialize(true) + "\n";
   const auto tmp = path.parent_path() / (path.filename().string() + ".tmp");
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -99,26 +98,25 @@ void writeJsonArrayAtomic(const std::filesystem::path &path,
   }
 }
 
-std::optional<std::string> jsonStringField(const picojson::object &obj,
-                                           const char *key) {
-  auto it = obj.find(key);
-  if (it == obj.end() || !it->second.is<std::string>())
+std::optional<std::string> jsonStringField(JsonVal obj, std::string_view key) {
+  JsonVal v = obj[key];
+  if (!v.isString())
     return std::nullopt;
-  return it->second.get<std::string>();
+  return v.asString();
 }
 
-std::optional<int> jsonIntField(const picojson::object &obj, const char *key) {
-  auto it = obj.find(key);
-  if (it == obj.end() || !it->second.is<double>())
+std::optional<int> jsonIntField(JsonVal obj, std::string_view key) {
+  JsonVal v = obj[key];
+  if (!v.isNumber())
     return std::nullopt;
-  return static_cast<int>(it->second.get<double>());
+  return v.asInt();
 }
 
-std::optional<bool> jsonBoolField(const picojson::object &obj, const char *key) {
-  auto it = obj.find(key);
-  if (it == obj.end() || !it->second.is<bool>())
+std::optional<bool> jsonBoolField(JsonVal obj, std::string_view key) {
+  JsonVal v = obj[key];
+  if (!v.isBool())
     return std::nullopt;
-  return it->second.get<bool>();
+  return v.asBool();
 }
 
 std::int64_t timegmPortable(std::tm *tmUtc) noexcept {
@@ -289,13 +287,12 @@ void PlayerListStore::loadOps(bool createMissing) {
       saveOps();
     return;
   }
-  const picojson::array arr = readJsonArrayFile(path);
-  for (const picojson::value &el : arr) {
-    if (!el.is<picojson::object>())
+  const JsonDoc doc = readJsonArrayFile(path);
+  for (JsonVal el : doc.root().items()) {
+    if (!el.isObject())
       continue;
-    const auto &obj = el.get<picojson::object>();
-    const auto rawUuid = jsonStringField(obj, "uuid");
-    const auto name = jsonStringField(obj, "name");
+    const auto rawUuid = jsonStringField(el, "uuid");
+    const auto name = jsonStringField(el, "name");
     if (!rawUuid || !name)
       continue;
     const auto normUuid = normalizeUuid(*rawUuid);
@@ -304,9 +301,9 @@ void PlayerListStore::loadOps(bool createMissing) {
     OpEntry entry;
     entry.uuid = *normUuid;
     entry.name = *name;
-    entry.level = std::clamp(jsonIntField(obj, "level").value_or(4), 0, 4);
+    entry.level = std::clamp(jsonIntField(el, "level").value_or(4), 0, 4);
     entry.bypassesPlayerLimit =
-        jsonBoolField(obj, "bypassesPlayerLimit").value_or(false);
+        jsonBoolField(el, "bypassesPlayerLimit").value_or(false);
     ops_.push_back(std::move(entry));
   }
 }
@@ -314,17 +311,18 @@ void PlayerListStore::loadOps(bool createMissing) {
 void PlayerListStore::saveOps() const {
   if (directory_.empty())
     return;
-  picojson::array arr;
-  arr.reserve(ops_.size());
+  JsonMutDoc doc;
+  JsonMutVal arr = doc.makeArray();
   for (const auto &entry : ops_) {
-    picojson::object obj;
-    obj["uuid"] = picojson::value(entry.uuid);
-    obj["name"] = picojson::value(entry.name);
-    obj["level"] = picojson::value(static_cast<double>(entry.level));
-    obj["bypassesPlayerLimit"] = picojson::value(entry.bypassesPlayerLimit);
-    arr.emplace_back(std::move(obj));
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("uuid", entry.uuid);
+    obj.putString("name", entry.name);
+    obj.putInt("level", entry.level);
+    obj.putBool("bypassesPlayerLimit", entry.bypassesPlayerLimit);
+    arr.push(obj);
   }
-  writeJsonArrayAtomic(opsPath(), arr);
+  doc.setRoot(arr);
+  writeJsonArrayAtomic(opsPath(), doc);
 }
 
 void PlayerListStore::loadWhitelist(bool createMissing) {
@@ -338,13 +336,12 @@ void PlayerListStore::loadWhitelist(bool createMissing) {
       saveWhitelist();
     return;
   }
-  const picojson::array arr = readJsonArrayFile(path);
-  for (const picojson::value &el : arr) {
-    if (!el.is<picojson::object>())
+  const JsonDoc doc = readJsonArrayFile(path);
+  for (JsonVal el : doc.root().items()) {
+    if (!el.isObject())
       continue;
-    const auto &obj = el.get<picojson::object>();
-    const auto rawUuid = jsonStringField(obj, "uuid");
-    const auto name = jsonStringField(obj, "name");
+    const auto rawUuid = jsonStringField(el, "uuid");
+    const auto name = jsonStringField(el, "name");
     if (!rawUuid || !name)
       continue;
     const auto normUuid = normalizeUuid(*rawUuid);
@@ -357,15 +354,16 @@ void PlayerListStore::loadWhitelist(bool createMissing) {
 void PlayerListStore::saveWhitelist() const {
   if (directory_.empty())
     return;
-  picojson::array arr;
-  arr.reserve(whitelist_.size());
+  JsonMutDoc doc;
+  JsonMutVal arr = doc.makeArray();
   for (const auto &entry : whitelist_) {
-    picojson::object obj;
-    obj["uuid"] = picojson::value(entry.uuid);
-    obj["name"] = picojson::value(entry.name);
-    arr.emplace_back(std::move(obj));
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("uuid", entry.uuid);
+    obj.putString("name", entry.name);
+    arr.push(obj);
   }
-  writeJsonArrayAtomic(whitelistPath(), arr);
+  doc.setRoot(arr);
+  writeJsonArrayAtomic(whitelistPath(), doc);
 }
 
 void PlayerListStore::loadBannedPlayers(bool createMissing) {
@@ -379,15 +377,14 @@ void PlayerListStore::loadBannedPlayers(bool createMissing) {
       saveBannedPlayers();
     return;
   }
-  const picojson::array arr = readJsonArrayFile(path);
+  const JsonDoc doc = readJsonArrayFile(path);
   const auto now = std::chrono::system_clock::now();
   bool removedExpired = false;
-  for (const picojson::value &el : arr) {
-    if (!el.is<picojson::object>())
+  for (JsonVal el : doc.root().items()) {
+    if (!el.isObject())
       continue;
-    const auto &obj = el.get<picojson::object>();
-    const auto rawUuid = jsonStringField(obj, "uuid");
-    const auto name = jsonStringField(obj, "name");
+    const auto rawUuid = jsonStringField(el, "uuid");
+    const auto name = jsonStringField(el, "name");
     if (!rawUuid || !name)
       continue;
     const auto normUuid = normalizeUuid(*rawUuid);
@@ -396,15 +393,15 @@ void PlayerListStore::loadBannedPlayers(bool createMissing) {
     PlayerBanEntry entry;
     entry.uuid = *normUuid;
     entry.name = *name;
-    if (auto createdStr = jsonStringField(obj, "created")) {
+    if (auto createdStr = jsonStringField(el, "created")) {
       entry.created = parseBanTimestamp(*createdStr).value_or(now);
     } else {
       entry.created = now;
     }
-    entry.source = jsonStringField(obj, "source").value_or("(Unknown)");
-    if (auto expStr = jsonStringField(obj, "expires"))
+    entry.source = jsonStringField(el, "source").value_or("(Unknown)");
+    if (auto expStr = jsonStringField(el, "expires"))
       entry.expires = parseBanTimestamp(*expStr);
-    entry.reason = jsonStringField(obj, "reason");
+    entry.reason = jsonStringField(el, "reason");
     if (isExpired(entry.expires, now)) {
       removedExpired = true;
       continue;
@@ -418,22 +415,22 @@ void PlayerListStore::loadBannedPlayers(bool createMissing) {
 void PlayerListStore::saveBannedPlayers() const {
   if (directory_.empty())
     return;
-  picojson::array arr;
-  arr.reserve(bannedPlayers_.size());
+  JsonMutDoc doc;
+  JsonMutVal arr = doc.makeArray();
   for (const auto &entry : bannedPlayers_) {
-    picojson::object obj;
-    obj["uuid"] = picojson::value(entry.uuid);
-    obj["name"] = picojson::value(entry.name);
-    obj["created"] = picojson::value(formatBanTimestamp(entry.created));
-    obj["source"] = picojson::value(entry.source);
-    obj["expires"] = picojson::value(
-        entry.expires ? formatBanTimestamp(*entry.expires)
-                      : std::string("forever"));
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("uuid", entry.uuid);
+    obj.putString("name", entry.name);
+    obj.putString("created", formatBanTimestamp(entry.created));
+    obj.putString("source", entry.source);
+    obj.putString("expires", entry.expires ? formatBanTimestamp(*entry.expires)
+                                           : std::string("forever"));
     if (entry.reason.has_value())
-      obj["reason"] = picojson::value(*entry.reason);
-    arr.emplace_back(std::move(obj));
+      obj.putString("reason", *entry.reason);
+    arr.push(obj);
   }
-  writeJsonArrayAtomic(bannedPlayersPath(), arr);
+  doc.setRoot(arr);
+  writeJsonArrayAtomic(bannedPlayersPath(), doc);
 }
 
 void PlayerListStore::loadBannedIps(bool createMissing) {
@@ -447,27 +444,26 @@ void PlayerListStore::loadBannedIps(bool createMissing) {
       saveBannedIps();
     return;
   }
-  const picojson::array arr = readJsonArrayFile(path);
+  const JsonDoc doc = readJsonArrayFile(path);
   const auto now = std::chrono::system_clock::now();
   bool removedExpired = false;
-  for (const picojson::value &el : arr) {
-    if (!el.is<picojson::object>())
+  for (JsonVal el : doc.root().items()) {
+    if (!el.isObject())
       continue;
-    const auto &obj = el.get<picojson::object>();
-    const auto rawIp = jsonStringField(obj, "ip");
+    const auto rawIp = jsonStringField(el, "ip");
     if (!rawIp || rawIp->empty())
       continue;
     IpBanEntry entry;
     entry.ip = normalizeIpAddress(*rawIp);
-    if (auto createdStr = jsonStringField(obj, "created")) {
+    if (auto createdStr = jsonStringField(el, "created")) {
       entry.created = parseBanTimestamp(*createdStr).value_or(now);
     } else {
       entry.created = now;
     }
-    entry.source = jsonStringField(obj, "source").value_or("(Unknown)");
-    if (auto expStr = jsonStringField(obj, "expires"))
+    entry.source = jsonStringField(el, "source").value_or("(Unknown)");
+    if (auto expStr = jsonStringField(el, "expires"))
       entry.expires = parseBanTimestamp(*expStr);
-    entry.reason = jsonStringField(obj, "reason");
+    entry.reason = jsonStringField(el, "reason");
     if (isExpired(entry.expires, now)) {
       removedExpired = true;
       continue;
@@ -481,21 +477,21 @@ void PlayerListStore::loadBannedIps(bool createMissing) {
 void PlayerListStore::saveBannedIps() const {
   if (directory_.empty())
     return;
-  picojson::array arr;
-  arr.reserve(bannedIps_.size());
+  JsonMutDoc doc;
+  JsonMutVal arr = doc.makeArray();
   for (const auto &entry : bannedIps_) {
-    picojson::object obj;
-    obj["ip"] = picojson::value(entry.ip);
-    obj["created"] = picojson::value(formatBanTimestamp(entry.created));
-    obj["source"] = picojson::value(entry.source);
-    obj["expires"] = picojson::value(
-        entry.expires ? formatBanTimestamp(*entry.expires)
-                      : std::string("forever"));
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("ip", entry.ip);
+    obj.putString("created", formatBanTimestamp(entry.created));
+    obj.putString("source", entry.source);
+    obj.putString("expires", entry.expires ? formatBanTimestamp(*entry.expires)
+                                           : std::string("forever"));
     if (entry.reason.has_value())
-      obj["reason"] = picojson::value(*entry.reason);
-    arr.emplace_back(std::move(obj));
+      obj.putString("reason", *entry.reason);
+    arr.push(obj);
   }
-  writeJsonArrayAtomic(bannedIpsPath(), arr);
+  doc.setRoot(arr);
+  writeJsonArrayAtomic(bannedIpsPath(), doc);
 }
 
 void PlayerListStore::pruneExpiredBans() {

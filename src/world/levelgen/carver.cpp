@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/carver.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/aquifer.hpp"
@@ -36,32 +36,30 @@ std::string stripHash(std::string_view s) {
   return normId(s);
 }
 
-const picojson::object &asObject(const picojson::value &v,
-                                 std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObject(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::value &req(const picojson::object &obj, const char *key,
-                           std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
+JsonVal req(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
     throw std::runtime_error("Missing '" + std::string(key) + "' in " +
                              std::string(ctx));
-  return it->second;
+  return val;
 }
 
-double asNum(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNum(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-std::string asStr(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
 int floorInt(double v) noexcept {
@@ -476,11 +474,10 @@ bool ConfiguredCarver::carve(
   return true;
 }
 
-ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,
-                                           std::string_view id) {
-  const auto &obj = asObject(v, id);
+ConfiguredCarver parseConfiguredCarverJson(JsonVal v, std::string_view id) {
+  const JsonVal obj = asObject(v, id);
   const std::string type = normId(asStr(req(obj, "type", id), id));
-  const auto &cfg = asObject(req(obj, "config", id), id);
+  const JsonVal cfg = asObject(req(obj, "config", id), id);
 
   ConfiguredCarver out;
   out.id = normId(id);
@@ -505,7 +502,7 @@ ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,
   if (out.kind == CarverKind::Canyon) {
     out.verticalRotation =
         parseFloatProviderJson(req(cfg, "vertical_rotation", id), id);
-    const auto &shape = asObject(req(cfg, "shape", id), id);
+    const JsonVal shape = asObject(req(cfg, "shape", id), id);
     out.canyonShape.distanceFactor =
         parseFloatProviderJson(req(shape, "distance_factor", id), id);
     out.canyonShape.thickness =

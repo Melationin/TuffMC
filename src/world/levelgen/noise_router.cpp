@@ -4,7 +4,7 @@
 #include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/levelgen/surface_rules.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -60,92 +60,87 @@ std::string readFileText(const std::filesystem::path &path) {
                      std::istreambuf_iterator<char>());
 }
 
-picojson::value parseJsonFile(const std::filesystem::path &path) {
+JsonDoc parseJsonFile(const std::filesystem::path &path) {
   const std::string text = readFileText(path);
-  picojson::value val;
-  const std::string err = picojson::parse(val, text);
-  if (!err.empty()) {
+  std::string err;
+  JsonDoc doc = JsonDoc::parse(text, &err);
+  if (!doc) {
     throw std::runtime_error("JSON parse error in " + path.string() + ": " +
                              err);
   }
+  return doc;
+}
+
+JsonVal requireField(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
+    throw std::runtime_error("Missing field '" + std::string(key) + "' in " +
+                             std::string(ctx));
   return val;
 }
 
-const picojson::value &requireField(const picojson::object &obj,
-                                    const char *key, std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
-    throw std::runtime_error("Missing field '" + std::string(key) + "' in " +
-                             std::string(ctx));
-  return it->second;
-}
-
-double asNumber(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNumber(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-int asInt(const picojson::value &v, std::string_view ctx) {
+int asInt(JsonVal v, std::string_view ctx) {
   return static_cast<int>(asNumber(v, ctx));
 }
 
-bool asBool(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<bool>())
+bool asBool(JsonVal v, std::string_view ctx) {
+  if (!v.isBool())
     throw std::runtime_error("Expected bool in " + std::string(ctx));
-  return v.get<bool>();
+  return v.asBool();
 }
 
-const std::string &asString(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asString(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
-const picojson::object &asObject(const picojson::value &v,
-                                 std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObject(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-NoiseParameters parseNoiseParameters(const picojson::value &v,
-                                     std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+NoiseParameters parseNoiseParameters(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
   NoiseParameters params;
   params.firstOctave = asInt(requireField(obj, "firstOctave", ctx), ctx);
-  const auto &ampsVal = requireField(obj, "amplitudes", ctx);
-  if (!ampsVal.is<picojson::array>())
+  const JsonVal ampsVal = requireField(obj, "amplitudes", ctx);
+  if (!ampsVal.isArray())
     throw std::runtime_error("Expected amplitudes array in " +
                              std::string(ctx));
-  for (const auto &el : ampsVal.get<picojson::array>())
+  for (JsonVal el : ampsVal.items())
     params.amplitudes.push_back(asNumber(el, ctx));
   return params;
 }
 
-ClimateParameter parseClimateParameter(const picojson::value &v,
-                                       std::string_view ctx) {
-  if (v.is<double>()) {
-    return ClimateParameter::point(static_cast<float>(v.get<double>()));
+ClimateParameter parseClimateParameter(JsonVal v, std::string_view ctx) {
+  if (v.isNumber()) {
+    return ClimateParameter::point(static_cast<float>(v.asDouble()));
   }
-  if (v.is<picojson::array>()) {
-    const auto &arr = v.get<picojson::array>();
-    if (arr.size() != 2)
+  if (v.isArray()) {
+    if (v.size() != 2)
       throw std::runtime_error("Expected 2-element climate interval in " +
                                std::string(ctx));
     return ClimateParameter::span(
-        static_cast<float>(asNumber(arr[0], ctx)),
-        static_cast<float>(asNumber(arr[1], ctx)));
+        static_cast<float>(asNumber(v.at(0), ctx)),
+        static_cast<float>(asNumber(v.at(1), ctx)));
   }
-  const auto &obj = asObject(v, ctx);
+  const JsonVal obj = asObject(v, ctx);
   return ClimateParameter::span(
       static_cast<float>(asNumber(requireField(obj, "min", ctx), ctx)),
       static_cast<float>(asNumber(requireField(obj, "max", ctx), ctx)));
 }
 
-ClimateParameterPoint parseClimateParameterPoint(const picojson::value &v,
+ClimateParameterPoint parseClimateParameterPoint(JsonVal v,
                                                  std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+  const JsonVal obj = asObject(v, ctx);
   return ClimateParameterPoint::make(
       parseClimateParameter(requireField(obj, "temperature", ctx), ctx),
       parseClimateParameter(requireField(obj, "humidity", ctx), ctx),
@@ -156,14 +151,13 @@ ClimateParameterPoint parseClimateParameterPoint(const picojson::value &v,
       static_cast<float>(asNumber(requireField(obj, "offset", ctx), ctx)));
 }
 
-BlockState parseBlockStateJsonImpl(const picojson::value &v, std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+BlockState parseBlockStateJsonImpl(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
   const std::string name =
       normalizeId(asString(requireField(obj, "Name", ctx), ctx));
   BlockState st(name);
-  if (auto it = obj.find("Properties");
-      it != obj.end() && it->second.is<picojson::object>()) {
-    for (const auto &[k, val] : it->second.get<picojson::object>()) {
+  if (JsonVal props = obj["Properties"]; props && props.isObject()) {
+    for (const auto &[k, val] : props.entries()) {
       if (k == "falling" && st.block().isLiquid() && !st.hasProperty(k))
         continue;
       st = st.with(k, asString(val, ctx));
@@ -172,29 +166,28 @@ BlockState parseBlockStateJsonImpl(const picojson::value &v, std::string_view ct
   return st;
 }
 
-VerticalAnchor parseVerticalAnchor(const picojson::value &v,
-                                   std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
-  if (auto it = obj.find("absolute"); it != obj.end())
-    return VerticalAnchor::absolute(asInt(it->second, ctx));
-  if (auto it = obj.find("above_bottom"); it != obj.end())
-    return VerticalAnchor::aboveBottom(asInt(it->second, ctx));
-  if (auto it = obj.find("below_top"); it != obj.end())
-    return VerticalAnchor::belowTop(asInt(it->second, ctx));
+VerticalAnchor parseVerticalAnchor(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
+  if (JsonVal x = obj["absolute"])
+    return VerticalAnchor::absolute(asInt(x, ctx));
+  if (JsonVal x = obj["above_bottom"])
+    return VerticalAnchor::aboveBottom(asInt(x, ctx));
+  if (JsonVal x = obj["below_top"])
+    return VerticalAnchor::belowTop(asInt(x, ctx));
   throw std::runtime_error("Unknown VerticalAnchor in " + std::string(ctx));
 }
 
-SurfaceConditionSourcePtr parseSurfaceCondition(const picojson::value &v,
+SurfaceConditionSourcePtr parseSurfaceCondition(JsonVal v,
                                                 std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+  const JsonVal obj = asObject(v, ctx);
   const std::string type =
       normalizeId(asString(requireField(obj, "type", ctx), ctx));
   if (type == "minecraft:biome") {
-    const auto &arrVal = requireField(obj, "biome_is", ctx);
-    if (!arrVal.is<picojson::array>())
+    const JsonVal arrVal = requireField(obj, "biome_is", ctx);
+    if (!arrVal.isArray())
       throw std::runtime_error("Expected biome_is array in " + std::string(ctx));
     std::vector<std::string> biomes;
-    for (const auto &el : arrVal.get<picojson::array>())
+    for (JsonVal el : arrVal.items())
       biomes.push_back(normalizeId(asString(el, ctx)));
     return surface_rules::biome(std::move(biomes));
   }
@@ -247,9 +240,8 @@ SurfaceConditionSourcePtr parseSurfaceCondition(const picojson::value &v,
                            "' in " + std::string(ctx));
 }
 
-SurfaceRuleSourcePtr parseSurfaceRule(const picojson::value &v,
-                                      std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+SurfaceRuleSourcePtr parseSurfaceRule(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
   const std::string type =
       normalizeId(asString(requireField(obj, "type", ctx), ctx));
   if (type == "minecraft:bandlands")
@@ -258,11 +250,11 @@ SurfaceRuleSourcePtr parseSurfaceRule(const picojson::value &v,
     return surface_rules::block(
         parseBlockStateJsonImpl(requireField(obj, "result_state", ctx), ctx));
   if (type == "minecraft:sequence") {
-    const auto &arrVal = requireField(obj, "sequence", ctx);
-    if (!arrVal.is<picojson::array>())
+    const JsonVal arrVal = requireField(obj, "sequence", ctx);
+    if (!arrVal.isArray())
       throw std::runtime_error("Expected sequence array in " + std::string(ctx));
     std::vector<SurfaceRuleSourcePtr> rules;
-    for (const auto &el : arrVal.get<picojson::array>())
+    for (JsonVal el : arrVal.items())
       rules.push_back(parseSurfaceRule(el, ctx));
     return surface_rules::sequence(std::move(rules));
   }
@@ -275,9 +267,8 @@ SurfaceRuleSourcePtr parseSurfaceRule(const picojson::value &v,
                            std::string(ctx));
 }
 
-MobSpawnerData parseMobSpawnerData(const picojson::value &v,
-                                   std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+MobSpawnerData parseMobSpawnerData(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
   MobSpawnerData data;
   data.entityType = normalizeId(asString(requireField(obj, "type", ctx), ctx));
   data.minCount = asInt(requireField(obj, "minCount", ctx), ctx);
@@ -299,42 +290,41 @@ MobSpawnerData parseMobSpawnerData(const picojson::value &v,
 }
 
 std::vector<MobSpawnerData>
-parseWeightedSpawnerList(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<picojson::array>())
+parseWeightedSpawnerList(JsonVal v, std::string_view ctx) {
+  if (!v.isArray())
     throw std::runtime_error("Expected spawner array in " + std::string(ctx));
   std::vector<MobSpawnerData> out;
-  for (const auto &el : v.get<picojson::array>())
+  for (JsonVal el : v.items())
     out.push_back(parseMobSpawnerData(el, ctx));
   return out;
 }
 
 // 26.1 `MobSpawnSettings.CODEC`：`spawners` 是 `Codec.simpleMap(MobCategory.CODEC, ...)`，
 // 因此键只接受 8 个类别的序列化名；未知类别在原版会直接解码失败，这里同样抛错而不是静默丢弃。
-BiomeSpawnSettings parseBiomeSpawnSettings(const picojson::value &v,
-                                           std::string_view ctx) {
+BiomeSpawnSettings parseBiomeSpawnSettings(JsonVal v, std::string_view ctx) {
   BiomeSpawnSettings settings;
-  const auto &obj = asObject(v, ctx);
+  const JsonVal obj = asObject(v, ctx);
   // `creature_spawn_probability` 是 `optionalFieldOf`（默认 0.1F）；
   // `spawners` / `spawn_costs` 是 `fieldOf`，缺失即解码失败，这里同样报错。
-  if (const auto it = obj.find("creature_spawn_probability"); it != obj.end()) {
-    settings.creatureSpawnProbability =
-        static_cast<float>(asNumber(it->second, ctx));
+  if (JsonVal x = obj["creature_spawn_probability"]) {
+    settings.creatureSpawnProbability = static_cast<float>(asNumber(x, ctx));
   }
-  const auto &spawnersObj =
+  const JsonVal spawnersObj =
       asObject(requireField(obj, "spawners", ctx), std::string(ctx) + ".spawners");
-  for (const auto &[rawCategory, list] : spawnersObj) {
+  for (const auto &[rawCategory, list] : spawnersObj.entries()) {
     const auto category = mobCategoryFromName(rawCategory);
     if (!category) {
-      throw std::runtime_error("Unknown mob category '" + rawCategory +
-                               "' in " + std::string(ctx));
+      throw std::runtime_error("Unknown mob category '" +
+                               std::string(rawCategory) + "' in " +
+                               std::string(ctx));
     }
     settings.spawners[mobCategoryIndex(*category)] = parseWeightedSpawnerList(
-        list, std::string(ctx) + ".spawners." + rawCategory);
+        list, std::string(ctx) + ".spawners." + std::string(rawCategory));
   }
-  const auto &spawnCostsObj = asObject(requireField(obj, "spawn_costs", ctx),
-                                       std::string(ctx) + ".spawn_costs");
-  for (const auto &[rawType, costValue] : spawnCostsObj) {
-    const auto &costObj = asObject(costValue, ctx);
+  const JsonVal spawnCostsObj = asObject(requireField(obj, "spawn_costs", ctx),
+                                         std::string(ctx) + ".spawn_costs");
+  for (const auto &[rawType, costValue] : spawnCostsObj.entries()) {
+    const JsonVal costObj = asObject(costValue, ctx);
     MobSpawnCost cost;
     cost.energyBudget =
         asNumber(requireField(costObj, "energy_budget", ctx), ctx);
@@ -345,26 +335,27 @@ BiomeSpawnSettings parseBiomeSpawnSettings(const picojson::value &v,
 }
 
 // 26.1 `StructureSpawnOverride.CODEC`：`bounding_box` 只接受 `piece` / `full`。
-StructureSpawnSettings parseStructureSpawnSettings(const picojson::value &v,
+StructureSpawnSettings parseStructureSpawnSettings(JsonVal v,
                                                    std::string_view ctx) {
   StructureSpawnSettings settings;
-  const auto &obj = asObject(v, ctx);
+  const JsonVal obj = asObject(v, ctx);
   // `Structure.StructureSettings.CODEC` 用 `fieldOf("spawn_overrides")`，缺失即解码失败；
   // 空对象 `{}` 表示「所有类别都无覆盖 -> 回退群系表」。
-  const auto &overridesObj = asObject(
+  const JsonVal overridesObj = asObject(
       requireField(obj, "spawn_overrides", ctx),
       std::string(ctx) + ".spawn_overrides");
-  for (const auto &[rawCategory, overrideValue] : overridesObj) {
+  for (const auto &[rawCategory, overrideValue] : overridesObj.entries()) {
     const auto category = mobCategoryFromName(rawCategory);
     if (!category) {
-      throw std::runtime_error("Unknown mob category '" + rawCategory +
-                               "' in " + std::string(ctx) +
-                               ".spawn_overrides");
+      throw std::runtime_error("Unknown mob category '" +
+                               std::string(rawCategory) + "' in " +
+                               std::string(ctx) + ".spawn_overrides");
     }
-    const std::string sub = std::string(ctx) + ".spawn_overrides." + rawCategory;
-    const auto &overrideObj = asObject(overrideValue, sub);
+    const std::string sub =
+        std::string(ctx) + ".spawn_overrides." + std::string(rawCategory);
+    const JsonVal overrideObj = asObject(overrideValue, sub);
     StructureSpawnOverride override;
-    const std::string &box =
+    const std::string box =
         asString(requireField(overrideObj, "bounding_box", sub), sub);
     if (box == "piece") {
       override.boundingBox = StructureSpawnBoundingBox::Piece;
@@ -381,18 +372,17 @@ StructureSpawnSettings parseStructureSpawnSettings(const picojson::value &v,
   return settings;
 }
 
-BiomeClimateProperties parseBiomeClimate(const picojson::value &v,
-                                         std::string_view ctx) {
-  const auto &obj = asObject(v, ctx);
+BiomeClimateProperties parseBiomeClimate(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObject(v, ctx);
   BiomeClimateProperties props;
-  if (auto it = obj.find("has_precipitation"); it != obj.end())
-    props.hasPrecipitation = asBool(it->second, ctx);
-  if (auto it = obj.find("temperature"); it != obj.end())
-    props.temperature = static_cast<float>(asNumber(it->second, ctx));
-  if (auto it = obj.find("downfall"); it != obj.end())
-    props.downfall = static_cast<float>(asNumber(it->second, ctx));
-  if (auto it = obj.find("temperature_modifier"); it != obj.end()) {
-    const std::string &mod = asString(it->second, ctx);
+  if (JsonVal x = obj["has_precipitation"])
+    props.hasPrecipitation = asBool(x, ctx);
+  if (JsonVal x = obj["temperature"])
+    props.temperature = static_cast<float>(asNumber(x, ctx));
+  if (JsonVal x = obj["downfall"])
+    props.downfall = static_cast<float>(asNumber(x, ctx));
+  if (JsonVal x = obj["temperature_modifier"]) {
+    const std::string mod = asString(x, ctx);
     if (mod == "frozen")
       props.temperatureModifier = BiomeTemperatureModifier::Frozen;
     else
@@ -404,7 +394,7 @@ BiomeClimateProperties parseBiomeClimate(const picojson::value &v,
 class DensityParser {
 public:
   DensityParser(
-      const std::map<std::string, picojson::value, std::less<>> &rawDensityJson,
+      const std::map<std::string, JsonDoc, std::less<>> &rawDensityJson,
       std::map<std::string, DensityNodePtr, std::less<>> &parsedDensity)
       : rawDensityJson_(rawDensityJson), parsedDensity_(parsedDensity) {}
 
@@ -417,18 +407,18 @@ public:
       throw std::runtime_error("Unknown density_function reference: " + id);
     if (!inStack_.emplace(id, true).second)
       throw std::runtime_error("Cycle in density_function reference: " + id);
-    DensityNodePtr node = parse(rawIt->second, id);
+    DensityNodePtr node = parse(rawIt->second.root(), id);
     inStack_.erase(id);
     parsedDensity_.emplace(id, node);
     return node;
   }
 
-  DensityNodePtr parse(const picojson::value &v, const std::string &ctx) {
-    if (v.is<double>())
-      return density_functions::constant(v.get<double>());
-    if (v.is<std::string>())
-      return resolveRef(v.get<std::string>());
-    const auto &obj = asObject(v, ctx);
+  DensityNodePtr parse(JsonVal v, const std::string &ctx) {
+    if (v.isNumber())
+      return density_functions::constant(v.asDouble());
+    if (v.isString())
+      return resolveRef(v.asStringView());
+    const JsonVal obj = asObject(v, ctx);
     const std::string type =
         normalizeId(asString(requireField(obj, "type", ctx), ctx));
 
@@ -608,24 +598,23 @@ public:
                              "' in " + ctx);
   }
 
-  CubicSplinePtr parseSpline(const picojson::value &v, const std::string &ctx) {
-    if (v.is<double>())
-      return CubicSpline::constant(static_cast<float>(v.get<double>()));
-    const auto &obj = asObject(v, ctx);
+  CubicSplinePtr parseSpline(JsonVal v, const std::string &ctx) {
+    if (v.isNumber())
+      return CubicSpline::constant(static_cast<float>(v.asDouble()));
+    const JsonVal obj = asObject(v, ctx);
     DensityNodePtr coord =
         parse(requireField(obj, "coordinate", ctx), ctx + ".coordinate");
-    const auto &ptsVal = requireField(obj, "points", ctx);
-    if (!ptsVal.is<picojson::array>())
+    const JsonVal ptsVal = requireField(obj, "points", ctx);
+    if (!ptsVal.isArray())
       throw std::runtime_error("Expected points array in spline " + ctx);
-    const auto &arr = ptsVal.get<picojson::array>();
     std::vector<float> locations;
     std::vector<CubicSplinePtr> values;
     std::vector<float> derivatives;
-    locations.reserve(arr.size());
-    values.reserve(arr.size());
-    derivatives.reserve(arr.size());
-    for (const auto &ptVal : arr) {
-      const auto &ptObj = asObject(ptVal, ctx + ".point");
+    locations.reserve(ptsVal.size());
+    values.reserve(ptsVal.size());
+    derivatives.reserve(ptsVal.size());
+    for (JsonVal ptVal : ptsVal.items()) {
+      const JsonVal ptObj = asObject(ptVal, ctx + ".point");
       locations.push_back(static_cast<float>(
           asNumber(requireField(ptObj, "location", ctx), ctx)));
       values.push_back(
@@ -638,7 +627,7 @@ public:
   }
 
 private:
-  const std::map<std::string, picojson::value, std::less<>> &rawDensityJson_;
+  const std::map<std::string, JsonDoc, std::less<>> &rawDensityJson_;
   std::map<std::string, DensityNodePtr, std::less<>> &parsedDensity_;
   std::map<std::string, bool, std::less<>> inStack_;
 };
@@ -652,7 +641,7 @@ std::string jsonStemId(const std::filesystem::path &baseDir,
 
 } // namespace
 
-BlockState parseBlockStateJson(const picojson::value &v, std::string_view ctx) {
+BlockState parseBlockStateJson(JsonVal v, std::string_view ctx) {
   return parseBlockStateJsonImpl(v, ctx);
 }
 
@@ -741,11 +730,12 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(noiseDir, entry.path());
-      reg.noises_.emplace(id, parseNoiseParameters(parseJsonFile(entry.path()), id));
+      const JsonDoc doc = parseJsonFile(entry.path());
+      reg.noises_.emplace(id, parseNoiseParameters(doc.root(), id));
     }
   }
 
-  std::map<std::string, picojson::value, std::less<>> rawDensity;
+  std::map<std::string, JsonDoc, std::less<>> rawDensity;
   const auto dfDir = worldgenDir / "density_function";
   if (std::filesystem::exists(dfDir)) {
     for (const auto &entry :
@@ -768,8 +758,8 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(carverDir, entry.path());
-      reg.carvers_.emplace(
-          id, parseConfiguredCarverJson(parseJsonFile(entry.path()), id));
+      const JsonDoc doc = parseJsonFile(entry.path());
+      reg.carvers_.emplace(id, parseConfiguredCarverJson(doc.root(), id));
     }
   }
 
@@ -780,32 +770,31 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(biomeDir, entry.path());
-      const picojson::value root = parseJsonFile(entry.path());
+      const JsonDoc doc = parseJsonFile(entry.path());
+      const JsonVal root = doc.root();
       reg.biomeClimates_.emplace(id, parseBiomeClimate(root, id));
       reg.biomeSpawns_.emplace(id, parseBiomeSpawnSettings(root, id));
 
       BiomeGenerationSettings bgi;
-      if (root.is<picojson::object>()) {
-        const auto &obj = root.get<picojson::object>();
-        if (auto it = obj.find("carvers"); it != obj.end()) {
-          if (it->second.is<std::string>()) {
-            bgi.carvers.push_back(normalizeId(it->second.get<std::string>()));
-          } else if (it->second.is<picojson::array>()) {
-            for (const auto &el : it->second.get<picojson::array>()) {
+      if (root.isObject()) {
+        if (JsonVal carversVal = root["carvers"]) {
+          if (carversVal.isString()) {
+            bgi.carvers.push_back(normalizeId(carversVal.asStringView()));
+          } else if (carversVal.isArray()) {
+            for (JsonVal el : carversVal.items()) {
               bgi.carvers.push_back(
                   normalizeId(asString(el, id + ".carvers")));
             }
           }
         }
-        if (auto it = obj.find("features");
-            it != obj.end() && it->second.is<picojson::array>()) {
-          const auto &steps = it->second.get<picojson::array>();
+        if (JsonVal steps = root["features"]; steps && steps.isArray()) {
           for (std::size_t s = 0;
                s < std::min<std::size_t>(steps.size(), bgi.features.size());
                ++s) {
-            if (!steps[s].is<picojson::array>())
+            const JsonVal stepArr = steps.at(s);
+            if (!stepArr.isArray())
               continue;
-            for (const auto &f : steps[s].get<picojson::array>()) {
+            for (JsonVal f : stepArr.items()) {
               bgi.features[s].push_back(
                   normalizeId(asString(f, id + ".features")));
             }
@@ -824,20 +813,17 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(biomeTagDir, entry.path());
-      const picojson::value root = parseJsonFile(entry.path());
+      const JsonDoc doc = parseJsonFile(entry.path());
+      const JsonVal root = doc.root();
       std::vector<std::string> entries;
-      if (root.is<picojson::object>()) {
-        const auto &obj = root.get<picojson::object>();
-        if (auto it = obj.find("values");
-            it != obj.end() && it->second.is<picojson::array>()) {
-          for (const auto &v : it->second.get<picojson::array>()) {
-            if (v.is<std::string>()) {
-              entries.push_back(v.get<std::string>());
-            } else if (v.is<picojson::object>()) {
-              const auto &vo = v.get<picojson::object>();
-              if (auto idIt = vo.find("id");
-                  idIt != vo.end() && idIt->second.is<std::string>()) {
-                entries.push_back(idIt->second.get<std::string>());
+      if (root.isObject()) {
+        if (JsonVal values = root["values"]; values && values.isArray()) {
+          for (JsonVal v : values.items()) {
+            if (v.isString()) {
+              entries.push_back(v.asString());
+            } else if (v.isObject()) {
+              if (JsonVal idVal = v["id"]; idVal && idVal.isString()) {
+                entries.push_back(idVal.asString());
               }
             }
           }
@@ -883,8 +869,8 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(nsDir, entry.path());
-      const picojson::value rootVal = parseJsonFile(entry.path());
-      const auto &obj = asObject(rootVal, id);
+      const JsonDoc doc = parseJsonFile(entry.path());
+      const JsonVal obj = asObject(doc.root(), id);
 
       NoiseGeneratorSettings s;
       s.id = id;
@@ -898,23 +884,23 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
           asBool(requireField(obj, "legacy_random_source", id), id);
       s.seaLevel = asInt(requireField(obj, "sea_level", id), id);
 
-      const auto &defBlock = asObject(requireField(obj, "default_block", id), id);
+      const JsonVal defBlock = asObject(requireField(obj, "default_block", id), id);
       s.defaultBlockName =
           normalizeId(asString(requireField(defBlock, "Name", id), id));
       s.defaultBlockState = parseBlockStateJson(requireField(obj, "default_block", id), id);
-      const auto &defFluid = asObject(requireField(obj, "default_fluid", id), id);
+      const JsonVal defFluid = asObject(requireField(obj, "default_fluid", id), id);
       s.defaultFluidName =
           normalizeId(asString(requireField(defFluid, "Name", id), id));
       s.defaultFluidState = parseBlockStateJson(requireField(obj, "default_fluid", id), id);
 
-      const auto &noiseCfg = asObject(requireField(obj, "noise", id), id);
+      const JsonVal noiseCfg = asObject(requireField(obj, "noise", id), id);
       s.minY = asInt(requireField(noiseCfg, "min_y", id), id);
       s.height = asInt(requireField(noiseCfg, "height", id), id);
       s.sizeHorizontal =
           asInt(requireField(noiseCfg, "size_horizontal", id), id);
       s.sizeVertical = asInt(requireField(noiseCfg, "size_vertical", id), id);
 
-      const auto &routerObj =
+      const JsonVal routerObj =
           asObject(requireField(obj, "noise_router", id), id);
       auto field = [&](const char *key) {
         return parser.parse(requireField(routerObj, key, id),
@@ -937,15 +923,14 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
           .veinRidged = field("vein_ridged"),
           .veinGap = field("vein_gap"),
       };
-      if (auto it = obj.find("spawn_target");
-          it != obj.end() && it->second.is<picojson::array>()) {
-        for (const auto &el : it->second.get<picojson::array>()) {
+      if (JsonVal st = obj["spawn_target"]; st && st.isArray()) {
+        for (JsonVal el : st.items()) {
           s.spawnTarget.push_back(
               parseClimateParameterPoint(el, id + ".spawn_target"));
         }
       }
-      if (auto it = obj.find("surface_rule"); it != obj.end()) {
-        s.surfaceRule = parseSurfaceRule(it->second, id + ".surface_rule");
+      if (JsonVal sr = obj["surface_rule"]) {
+        s.surfaceRule = parseSurfaceRule(sr, id + ".surface_rule");
       }
       reg.noiseSettings_.emplace(id, std::move(s));
     }
@@ -960,31 +945,29 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (!entry.is_regular_file() || entry.path().extension() != ".json")
         continue;
       const std::string id = jsonStemId(dir, entry.path());
-      onEntry(id, parseJsonFile(entry.path()));
+      const JsonDoc doc = parseJsonFile(entry.path());
+      onEntry(id, doc.root());
     }
   };
-  loadJsonDir("processor_list", [&](const std::string &id, const picojson::value &v) {
+  loadJsonDir("processor_list", [&](const std::string &id, JsonVal v) {
     reg.processorLists_.emplace(id, parseProcessorListJson(v, id));
   });
-  loadJsonDir("template_pool", [&](const std::string &id, const picojson::value &v) {
+  loadJsonDir("template_pool", [&](const std::string &id, JsonVal v) {
     reg.templatePools_.emplace(id, parseTemplatePoolJson(v, id));
   });
-  loadJsonDir("structure", [&](const std::string &id, const picojson::value &v) {
+  loadJsonDir("structure", [&](const std::string &id, JsonVal v) {
     reg.structures_.emplace(id, parseStructureDefinitionJson(v, id));
     reg.structureSpawns_.emplace(id, parseStructureSpawnSettings(v, id));
   });
-  loadJsonDir("structure_set", [&](const std::string &id, const picojson::value &v) {
+  loadJsonDir("structure_set", [&](const std::string &id, JsonVal v) {
     reg.structureSets_.emplace(id, parseStructureSetJson(v, id));
   });
-  loadJsonDir("configured_feature",
-              [&](const std::string &id, const picojson::value &v) {
-                reg.configuredFeatures_.emplace(
-                    id, parseConfiguredFeatureJson(v, id));
-              });
-  loadJsonDir("placed_feature",
-              [&](const std::string &id, const picojson::value &v) {
-                reg.placedFeatures_.emplace(id, parsePlacedFeatureJson(v, id));
-              });
+  loadJsonDir("configured_feature", [&](const std::string &id, JsonVal v) {
+    reg.configuredFeatures_.emplace(id, parseConfiguredFeatureJson(v, id));
+  });
+  loadJsonDir("placed_feature", [&](const std::string &id, JsonVal v) {
+    reg.placedFeatures_.emplace(id, parsePlacedFeatureJson(v, id));
+  });
   reg.templateCache_ = std::make_shared<StructureTemplateCache>(
       worldgenDir / "structure_nbt");
   reg.rebuildLookupIndices();

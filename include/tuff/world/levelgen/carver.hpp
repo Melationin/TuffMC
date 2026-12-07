@@ -5,6 +5,7 @@
 // 在 `ChunkStatus::CARVERS` 阶段遍历周边 17×17 个起点区块，按 `CarvingMask` 去重并在
 // 非下界洞穴中经由 `Aquifer::computeSubstance(..., 0.0)` 保留水体隔水屏障。
 
+#include "tuff/core/json.hpp"
 #include "tuff/world/level/chunk_lifecycle.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
@@ -13,10 +14,6 @@
 #include <functional>
 #include <string>
 #include <string_view>
-
-namespace picojson {
-class value;
-}
 
 namespace tuff {
 struct WorldTagBundle;
@@ -81,7 +78,6 @@ struct ConfiguredCarver {
              const WorldTagBundle *tags = nullptr) const;
 };
 
-ConfiguredCarver parseConfiguredCarverJson(const picojson::value &v,
-                                           std::string_view id);
+ConfiguredCarver parseConfiguredCarverJson(JsonVal v, std::string_view id);
 
 } // namespace tuff::worldgen

@@ -1,5 +1,5 @@
 #include "tuff/network/crypto.hpp"
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1212,48 +1212,40 @@ rsaDecryptPkcs1v15(const RsaKeyPair &keyPair,
 std::optional<AuthProfile> parseMojangHasJoinedJson(std::string_view jsonText) {
   if (jsonText.empty())
     return std::nullopt;
-  picojson::value root;
-  std::string err;
-  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
-  if (!err.empty() || !root.is<picojson::object>())
+  JsonDoc doc = JsonDoc::parse(jsonText);
+  if (!doc || !doc.root().isObject())
     return std::nullopt;
 
-  const auto &obj = root.get<picojson::object>();
-  const auto idIt = obj.find("id");
-  const auto nameIt = obj.find("name");
-  if (idIt == obj.end() || !idIt->second.is<std::string>() ||
-      nameIt == obj.end() || !nameIt->second.is<std::string>()) {
+  JsonVal obj = doc.root();
+  JsonVal idVal = obj["id"];
+  JsonVal nameVal = obj["name"];
+  if (!idVal.isString() || !nameVal.isString()) {
     return std::nullopt;
   }
 
   AuthProfile profile;
-  if (!parseHexUuid32(idIt->second.get<std::string>(), profile.uuid))
+  if (!parseHexUuid32(idVal.asStringView(), profile.uuid))
     return std::nullopt;
-  profile.name = nameIt->second.get<std::string>();
+  profile.name = nameVal.asString();
   if (!isValidUsername(profile.name))
     return std::nullopt;
 
-  if (const auto propsIt = obj.find("properties");
-      propsIt != obj.end() && propsIt->second.is<picojson::array>()) {
-    const auto &arr = propsIt->second.get<picojson::array>();
-    if (arr.size() > 16)
+  if (JsonVal propsVal = obj["properties"]; propsVal.isArray()) {
+    if (propsVal.size() > 16)
       return std::nullopt;
-    for (const auto &entry : arr) {
-      if (!entry.is<picojson::object>())
+    for (JsonVal entry : propsVal.items()) {
+      if (!entry.isObject())
         continue;
-      const auto &po = entry.get<picojson::object>();
-      const auto pn = po.find("name");
-      const auto pv = po.find("value");
-      if (pn == po.end() || !pn->second.is<std::string>() ||
-          pv == po.end() || !pv->second.is<std::string>()) {
+      JsonVal pn = entry["name"];
+      JsonVal pv = entry["value"];
+      if (!pn.isString() || !pv.isString()) {
         continue;
       }
       AuthProfileProperty prop;
-      prop.name = pn->second.get<std::string>();
-      prop.value = pv->second.get<std::string>();
-      if (const auto ps = po.find("signature");
-          ps != po.end() && ps->second.is<std::string>()) {
-        prop.signature = ps->second.get<std::string>();
+      prop.name = pn.asString();
+      prop.value = pv.asString();
+      if (JsonVal ps = entry["signature"]; ps.isString()) {
+        prop.signature = ps.asString();
       }
       profile.properties.push_back(std::move(prop));
     }

@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/jigsaw.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/block_transform.hpp"
@@ -44,34 +44,33 @@ std::string stripNamespace(std::string_view id) {
                                                      : id.substr(colon + 1));
 }
 
-const picojson::object &asObj(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObj(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::value &req(const picojson::object &obj, const char *key,
-                           std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
+JsonVal req(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
     throw std::runtime_error("Missing '" + std::string(key) + "' in " +
                              std::string(ctx));
-  return it->second;
+  return val;
 }
 
-std::string asStr(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
-double asNum(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNum(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-int asInt(const picojson::value &v, std::string_view ctx) {
+int asInt(JsonVal v, std::string_view ctx) {
   return static_cast<int>(asNum(v, ctx));
 }
 
@@ -133,9 +132,8 @@ template <class T> void javaShuffle(std::vector<T> &vec, RandomSource &rng) {
   }
 }
 
-RulePredicate parseRulePredicate(const picojson::value &v,
-                                 std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+RulePredicate parseRulePredicate(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   RulePredicate pred;
   const std::string type =
       normId(asStr(req(obj, "predicate_type", ctx), ctx));
@@ -167,23 +165,18 @@ RulePredicate parseRulePredicate(const picojson::value &v,
   return pred;
 }
 
-PosRulePredicate parsePosRulePredicate(const picojson::value &v,
-                                       std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+PosRulePredicate parsePosRulePredicate(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   PosRulePredicate pred;
   const std::string type =
       normId(asStr(req(obj, "predicate_type", ctx), ctx));
   auto readOptFloat = [&](const char *key, float defVal) {
-    auto it = obj.find(key);
-    return (it != obj.end() && it->second.is<double>())
-               ? static_cast<float>(it->second.get<double>())
-               : defVal;
+    JsonVal x = obj[key];
+    return (x && x.isNumber()) ? static_cast<float>(x.asDouble()) : defVal;
   };
   auto readOptInt = [&](const char *key, int defVal) {
-    auto it = obj.find(key);
-    return (it != obj.end() && it->second.is<double>())
-               ? static_cast<int>(it->second.get<double>())
-               : defVal;
+    JsonVal x = obj[key];
+    return (x && x.isNumber()) ? static_cast<int>(x.asDouble()) : defVal;
   };
   if (type == "minecraft:linear_pos") {
     pred.kind = PosRulePredicate::Kind::LinearPos;
@@ -197,8 +190,8 @@ PosRulePredicate parsePosRulePredicate(const picojson::value &v,
     pred.maxChance = readOptFloat("max_chance", 0.0f);
     pred.minDist = readOptInt("min_dist", 0);
     pred.maxDist = readOptInt("max_dist", 0);
-    if (auto it = obj.find("axis"); it != obj.end() && it->second.is<std::string>()) {
-      const std::string &ax = it->second.get<std::string>();
+    if (JsonVal axVal = obj["axis"]; axVal && axVal.isString()) {
+      const std::string_view ax = axVal.asStringView();
       if (ax == "x" || ax == "X")
         pred.axis = 0;
       else if (ax == "z" || ax == "Z")
@@ -212,11 +205,11 @@ PosRulePredicate parsePosRulePredicate(const picojson::value &v,
   return pred;
 }
 
-nbt::Tag jsonToNbtTag(const picojson::value &v) {
-  if (v.is<bool>())
-    return nbt::Tag::makeByte(v.get<bool>() ? 1 : 0);
-  if (v.is<double>()) {
-    const double d = v.get<double>();
+nbt::Tag jsonToNbtTag(JsonVal v) {
+  if (v.isBool())
+    return nbt::Tag::makeByte(v.asBool() ? 1 : 0);
+  if (v.isNumber()) {
+    const double d = v.asDouble();
     const double tr = std::trunc(d);
     if (d == tr && d >= static_cast<double>(std::numeric_limits<std::int32_t>::min()) &&
         d <= static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
@@ -224,31 +217,29 @@ nbt::Tag jsonToNbtTag(const picojson::value &v) {
     }
     return nbt::Tag::makeDouble(d);
   }
-  if (v.is<std::string>())
-    return nbt::Tag::makeString(v.get<std::string>());
-  if (v.is<picojson::array>()) {
-    const auto &arr = v.get<picojson::array>();
-    if (arr.empty())
+  if (v.isString())
+    return nbt::Tag::makeString(v.asString());
+  if (v.isArray()) {
+    if (v.empty())
       return nbt::Tag::makeList(0);
     std::vector<nbt::Tag> items;
-    items.reserve(arr.size());
-    for (const auto &e : arr)
+    items.reserve(v.size());
+    for (JsonVal e : v.items())
       items.push_back(jsonToNbtTag(e));
     const std::uint8_t elemType = items.front().type();
     return nbt::Tag::makeList(elemType, std::move(items));
   }
-  if (v.is<picojson::object>()) {
+  if (v.isObject()) {
     nbt::Tag c = nbt::Tag::makeCompound();
-    for (const auto &[k, val] : v.get<picojson::object>())
-      c.put(k, jsonToNbtTag(val));
+    for (const auto &[k, val] : v.entries())
+      c.put(std::string(k), jsonToNbtTag(val));
     return c;
   }
   return nbt::Tag::makeCompound();
 }
 
-BlockEntityModifier parseBlockEntityModifier(const picojson::value &v,
-                                             std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+BlockEntityModifier parseBlockEntityModifier(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   BlockEntityModifier mod;
   const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
   if (type == "minecraft:clear") {
@@ -258,53 +249,49 @@ BlockEntityModifier parseBlockEntityModifier(const picojson::value &v,
     mod.lootTable = normId(asStr(req(obj, "loot_table", ctx), ctx));
   } else if (type == "minecraft:append_static") {
     mod.kind = BlockEntityModifier::Kind::AppendStatic;
-    if (auto it = obj.find("data"); it != obj.end())
-      mod.staticData = jsonToNbtTag(it->second);
+    if (JsonVal dataVal = obj["data"])
+      mod.staticData = jsonToNbtTag(dataVal);
   } else {
     mod.kind = BlockEntityModifier::Kind::Passthrough;
   }
   return mod;
 }
 
-StructureProcessor parseSingleProcessor(const picojson::value &v,
-                                        std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+StructureProcessor parseSingleProcessor(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   StructureProcessor proc;
   const std::string type =
       normId(asStr(req(obj, "processor_type", ctx), ctx));
   if (type == "minecraft:rule") {
     proc.kind = StructureProcessor::Kind::Rule;
-    const auto &arr = req(obj, "rules", ctx).get<picojson::array>();
-    for (const auto &r : arr) {
-      const auto &ro = asObj(r, ctx);
+    for (JsonVal r : req(obj, "rules", ctx).items()) {
+      const JsonVal ro = asObj(r, ctx);
       ProcessorRule rule;
       rule.inputPredicate =
           parseRulePredicate(req(ro, "input_predicate", ctx), ctx);
       rule.locationPredicate =
           parseRulePredicate(req(ro, "location_predicate", ctx), ctx);
-      if (auto it = ro.find("position_predicate"); it != ro.end()) {
-        rule.positionPredicate = parsePosRulePredicate(it->second, ctx);
+      if (JsonVal pp = ro["position_predicate"]) {
+        rule.positionPredicate = parsePosRulePredicate(pp, ctx);
       }
       rule.outputState =
           parseBlockStateJson(req(ro, "output_state", ctx), ctx);
-      if (auto it = ro.find("block_entity_modifier"); it != ro.end()) {
-        rule.blockEntityModifier = parseBlockEntityModifier(it->second, ctx);
+      if (JsonVal bem = ro["block_entity_modifier"]) {
+        rule.blockEntityModifier = parseBlockEntityModifier(bem, ctx);
       }
       proc.rules.push_back(std::move(rule));
     }
   } else if (type == "minecraft:block_rot") {
     proc.kind = StructureProcessor::Kind::BlockRot;
-    if (auto it = obj.find("integrity"); it != obj.end())
-      proc.integrity = static_cast<float>(asNum(it->second, ctx));
-    if (auto it = obj.find("rottable_blocks");
-        it != obj.end() && it->second.is<std::string>()) {
-      proc.rotTag = it->second.get<std::string>();
+    if (JsonVal x = obj["integrity"])
+      proc.integrity = static_cast<float>(asNum(x, ctx));
+    if (JsonVal x = obj["rottable_blocks"]; x && x.isString()) {
+      proc.rotTag = x.asString();
     }
   } else if (type == "minecraft:protected_blocks") {
     proc.kind = StructureProcessor::Kind::ProtectedBlocks;
-    if (auto it = obj.find("value");
-        it != obj.end() && it->second.is<std::string>()) {
-      proc.protectedTag = it->second.get<std::string>();
+    if (JsonVal x = obj["value"]; x && x.isString()) {
+      proc.protectedTag = x.asString();
     }
   } else if (type == "minecraft:capped") {
     proc.kind = StructureProcessor::Kind::Capped;
@@ -320,21 +307,20 @@ StructureProcessor parseSingleProcessor(const picojson::value &v,
     proc.kind = StructureProcessor::Kind::LavaSubmerged;
   } else if (type == "minecraft:block_age") {
     proc.kind = StructureProcessor::Kind::BlockAge;
-    if (auto it = obj.find("mossiness"); it != obj.end())
-      proc.mossiness = static_cast<float>(asNum(it->second, ctx));
+    if (JsonVal x = obj["mossiness"])
+      proc.mossiness = static_cast<float>(asNum(x, ctx));
   } else {
     proc.kind = StructureProcessor::Kind::Nop;
   }
   return proc;
 }
 
-StructurePoolElement parsePoolElement(const picojson::value &v,
-                                      std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+StructurePoolElement parsePoolElement(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
   StructurePoolElement el;
   const std::string type = normId(asStr(req(obj, "element_type", ctx), ctx));
-  if (auto it = obj.find("projection"); it != obj.end() && it->second.is<std::string>()) {
-    el.projectionRigid = (it->second.get<std::string>() != "terrain_matching");
+  if (JsonVal x = obj["projection"]; x && x.isString()) {
+    el.projectionRigid = (x.asStringView() != "terrain_matching");
   }
   if (type == "minecraft:empty_pool_element") {
     el.kind = StructurePoolElement::Kind::Empty;
@@ -344,37 +330,35 @@ StructurePoolElement parsePoolElement(const picojson::value &v,
                   ? StructurePoolElement::Kind::LegacySingle
                   : StructurePoolElement::Kind::Single;
     el.location = normId(asStr(req(obj, "location", ctx), ctx));
-    if (auto it = obj.find("processors"); it != obj.end()) {
-      if (it->second.is<std::string>()) {
-        el.processorListId = normId(it->second.get<std::string>());
-      } else if (it->second.is<picojson::object>()) {
-        const auto pl = parseProcessorListJson(it->second, ctx);
+    if (JsonVal pv = obj["processors"]) {
+      if (pv.isString()) {
+        el.processorListId = normId(pv.asStringView());
+      } else if (pv.isObject()) {
+        const auto pl = parseProcessorListJson(pv, ctx);
         el.inlineProcessors = pl.processors;
-      } else if (it->second.is<picojson::array>()) {
-        for (const auto &p : it->second.get<picojson::array>())
+      } else if (pv.isArray()) {
+        for (JsonVal p : pv.items())
           el.inlineProcessors.push_back(parseSingleProcessor(p, ctx));
       }
     }
-    if (auto it = obj.find("override_liquid_settings");
-        it != obj.end() && it->second.is<std::string>()) {
-      if (it->second.get<std::string>() == "ignore_waterlogging")
+    if (JsonVal x = obj["override_liquid_settings"]; x && x.isString()) {
+      const std::string_view ls = x.asStringView();
+      if (ls == "ignore_waterlogging")
         el.overrideLiquidSettings = LiquidSettings::IgnoreWaterlogging;
-      else if (it->second.get<std::string>() == "apply_waterlogging")
+      else if (ls == "apply_waterlogging")
         el.overrideLiquidSettings = LiquidSettings::ApplyWaterlogging;
     }
   } else if (type == "minecraft:list_pool_element") {
     el.kind = StructurePoolElement::Kind::List;
-    if (auto it = obj.find("elements");
-        it != obj.end() && it->second.is<picojson::array>()) {
-      for (const auto &c : it->second.get<picojson::array>()) {
+    if (JsonVal elems = obj["elements"]; elems && elems.isArray()) {
+      for (JsonVal c : elems.items()) {
         el.children.push_back(parsePoolElement(c, ctx));
       }
     }
   } else if (type == "minecraft:feature_pool_element") {
     el.kind = StructurePoolElement::Kind::Feature;
-    if (auto it = obj.find("feature");
-        it != obj.end() && it->second.is<std::string>()) {
-      el.location = normId(it->second.get<std::string>());
+    if (JsonVal x = obj["feature"]; x && x.isString()) {
+      el.location = normId(x.asStringView());
     }
   }
   return el;
@@ -1366,33 +1350,28 @@ void BlockEntityModifier::apply(RandomSource &rng,
   }
 }
 
-StructureProcessorList parseProcessorListJson(const picojson::value &v,
-                                              std::string_view id) {
-  const auto &obj = asObj(v, id);
+StructureProcessorList parseProcessorListJson(JsonVal v, std::string_view id) {
+  const JsonVal obj = asObj(v, id);
   StructureProcessorList out;
   out.id = std::string(id);
-  if (auto it = obj.find("processors");
-      it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &p : it->second.get<picojson::array>()) {
+  if (JsonVal procs = obj["processors"]; procs && procs.isArray()) {
+    for (JsonVal p : procs.items()) {
       out.processors.push_back(parseSingleProcessor(p, id));
     }
   }
   return out;
 }
 
-StructureTemplatePool parseTemplatePoolJson(const picojson::value &v,
-                                            std::string_view id) {
-  const auto &obj = asObj(v, id);
+StructureTemplatePool parseTemplatePoolJson(JsonVal v, std::string_view id) {
+  const JsonVal obj = asObj(v, id);
   StructureTemplatePool out;
   out.id = std::string(id);
-  if (auto it = obj.find("fallback");
-      it != obj.end() && it->second.is<std::string>()) {
-    out.fallback = normId(it->second.get<std::string>());
+  if (JsonVal fb = obj["fallback"]; fb && fb.isString()) {
+    out.fallback = normId(fb.asStringView());
   }
-  if (auto it = obj.find("elements");
-      it != obj.end() && it->second.is<picojson::array>()) {
-    for (const auto &el : it->second.get<picojson::array>()) {
-      const auto &eo = asObj(el, id);
+  if (JsonVal elems = obj["elements"]; elems && elems.isArray()) {
+    for (JsonVal el : elems.items()) {
+      const JsonVal eo = asObj(el, id);
       StructureTemplatePool::WeightedElement we;
       we.weight = asInt(req(eo, "weight", id), id);
       we.element = parsePoolElement(req(eo, "element", id), id);

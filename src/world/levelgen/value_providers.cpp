@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/value_providers.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,35 +18,34 @@ std::string normalizeProviderId(std::string_view id) {
   return "minecraft:" + std::string(id);
 }
 
-const picojson::object &asObj(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObj(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected JSON object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::value &reqField(const picojson::object &obj, const char *key,
-                                std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
+JsonVal reqField(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
     throw std::runtime_error("Missing field '" + std::string(key) + "' in " +
                              std::string(ctx));
-  return it->second;
+  return val;
 }
 
-double asNum(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNum(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-int asInteger(const picojson::value &v, std::string_view ctx) {
+int asInteger(JsonVal v, std::string_view ctx) {
   return static_cast<int>(asNum(v, ctx));
 }
 
-std::string asStr(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
 const std::array<float, 65536> &sinTable() {
@@ -116,52 +115,49 @@ float FloatProvider::sample(RandomSource &rng) const {
   return min;
 }
 
-FloatProvider parseFloatProviderJson(const picojson::value &v,
-                                     std::string_view ctx) {
-  if (v.is<double>())
-    return FloatProvider::constant(static_cast<float>(v.get<double>()));
-  const auto &obj = asObj(v, ctx);
-  if (auto it = obj.find("value"); it != obj.end() && it->second.is<double>()) {
-    return FloatProvider::constant(
-        static_cast<float>(it->second.get<double>()));
+FloatProvider parseFloatProviderJson(JsonVal v, std::string_view ctx) {
+  if (v.isNumber())
+    return FloatProvider::constant(static_cast<float>(v.asDouble()));
+  const JsonVal obj = asObj(v, ctx);
+  if (JsonVal val = obj["value"]; val && val.isNumber()) {
+    return FloatProvider::constant(static_cast<float>(val.asDouble()));
   }
   const std::string type =
       normalizeProviderId(asStr(reqField(obj, "type", ctx), ctx));
-  const auto *body = &obj;
-  if (auto valIt = obj.find("value");
-      valIt != obj.end() && valIt->second.is<picojson::object>()) {
-    body = &valIt->second.get<picojson::object>();
+  JsonVal body = obj;
+  if (JsonVal val = obj["value"]; val && val.isObject()) {
+    body = val;
   }
   if (type == "minecraft:constant") {
     return FloatProvider::constant(
-        static_cast<float>(asNum(reqField(*body, "value", ctx), ctx)));
+        static_cast<float>(asNum(reqField(body, "value", ctx), ctx)));
   }
   if (type == "minecraft:uniform") {
     FloatProvider p;
     p.kind = FloatProviderKind::Uniform;
     p.min =
-        static_cast<float>(asNum(reqField(*body, "min_inclusive", ctx), ctx));
+        static_cast<float>(asNum(reqField(body, "min_inclusive", ctx), ctx));
     p.max =
-        static_cast<float>(asNum(reqField(*body, "max_exclusive", ctx), ctx));
+        static_cast<float>(asNum(reqField(body, "max_exclusive", ctx), ctx));
     return p;
   }
   if (type == "minecraft:trapezoid") {
     FloatProvider p;
     p.kind = FloatProviderKind::Trapezoid;
-    p.min = static_cast<float>(asNum(reqField(*body, "min", ctx), ctx));
-    p.max = static_cast<float>(asNum(reqField(*body, "max", ctx), ctx));
+    p.min = static_cast<float>(asNum(reqField(body, "min", ctx), ctx));
+    p.max = static_cast<float>(asNum(reqField(body, "max", ctx), ctx));
     p.plateau =
-        static_cast<float>(asNum(reqField(*body, "plateau", ctx), ctx));
+        static_cast<float>(asNum(reqField(body, "plateau", ctx), ctx));
     return p;
   }
   if (type == "minecraft:clamped_normal") {
     FloatProvider p;
     p.kind = FloatProviderKind::ClampedNormal;
-    p.mean = static_cast<float>(asNum(reqField(*body, "mean", ctx), ctx));
+    p.mean = static_cast<float>(asNum(reqField(body, "mean", ctx), ctx));
     p.deviation =
-        static_cast<float>(asNum(reqField(*body, "deviation", ctx), ctx));
-    p.min = static_cast<float>(asNum(reqField(*body, "min", ctx), ctx));
-    p.max = static_cast<float>(asNum(reqField(*body, "max", ctx), ctx));
+        static_cast<float>(asNum(reqField(body, "deviation", ctx), ctx));
+    p.min = static_cast<float>(asNum(reqField(body, "min", ctx), ctx));
+    p.max = static_cast<float>(asNum(reqField(body, "max", ctx), ctx));
     return p;
   }
   throw std::runtime_error("Unsupported FloatProvider '" + type + "' in " +
@@ -229,64 +225,60 @@ int IntProvider::sample(RandomSource &rng) const {
   return minInclusive;
 }
 
-IntProvider parseIntProviderJson(const picojson::value &v,
-                                 std::string_view ctx) {
-  if (v.is<double>())
+IntProvider parseIntProviderJson(JsonVal v, std::string_view ctx) {
+  if (v.isNumber())
     return IntProvider::constant(asInteger(v, ctx));
-  const auto &obj = asObj(v, ctx);
+  const JsonVal obj = asObj(v, ctx);
   const std::string type =
       normalizeProviderId(asStr(reqField(obj, "type", ctx), ctx));
-  const auto *body = &obj;
-  if (auto valIt = obj.find("value");
-      valIt != obj.end() && valIt->second.is<picojson::object>()) {
-    body = &valIt->second.get<picojson::object>();
+  JsonVal body = obj;
+  if (JsonVal val = obj["value"]; val && val.isObject()) {
+    body = val;
   }
   if (type == "minecraft:constant") {
-    return IntProvider::constant(
-        asInteger(reqField(*body, "value", ctx), ctx));
+    return IntProvider::constant(asInteger(reqField(body, "value", ctx), ctx));
   }
   if (type == "minecraft:uniform") {
     IntProvider p;
     p.kind = IntProviderKind::Uniform;
-    p.minInclusive = asInteger(reqField(*body, "min_inclusive", ctx), ctx);
-    p.maxInclusive = asInteger(reqField(*body, "max_inclusive", ctx), ctx);
+    p.minInclusive = asInteger(reqField(body, "min_inclusive", ctx), ctx);
+    p.maxInclusive = asInteger(reqField(body, "max_inclusive", ctx), ctx);
     return p;
   }
   if (type == "minecraft:biased_to_bottom") {
     IntProvider p;
     p.kind = IntProviderKind::BiasedToBottom;
-    p.minInclusive = asInteger(reqField(*body, "min_inclusive", ctx), ctx);
-    p.maxInclusive = asInteger(reqField(*body, "max_inclusive", ctx), ctx);
+    p.minInclusive = asInteger(reqField(body, "min_inclusive", ctx), ctx);
+    p.maxInclusive = asInteger(reqField(body, "max_inclusive", ctx), ctx);
     return p;
   }
   if (type == "minecraft:clamped") {
     IntProvider p;
     p.kind = IntProviderKind::Clamped;
-    p.minInclusive = asInteger(reqField(*body, "min_inclusive", ctx), ctx);
-    p.maxInclusive = asInteger(reqField(*body, "max_inclusive", ctx), ctx);
-    p.child.push_back(
-        parseIntProviderJson(reqField(*body, "source", ctx), ctx));
+    p.minInclusive = asInteger(reqField(body, "min_inclusive", ctx), ctx);
+    p.maxInclusive = asInteger(reqField(body, "max_inclusive", ctx), ctx);
+    p.child.push_back(parseIntProviderJson(reqField(body, "source", ctx), ctx));
     return p;
   }
   if (type == "minecraft:clamped_normal") {
     IntProvider p;
     p.kind = IntProviderKind::ClampedNormal;
-    p.mean = static_cast<float>(asNum(reqField(*body, "mean", ctx), ctx));
+    p.mean = static_cast<float>(asNum(reqField(body, "mean", ctx), ctx));
     p.deviation =
-        static_cast<float>(asNum(reqField(*body, "deviation", ctx), ctx));
-    p.minInclusive = asInteger(reqField(*body, "min_inclusive", ctx), ctx);
-    p.maxInclusive = asInteger(reqField(*body, "max_inclusive", ctx), ctx);
+        static_cast<float>(asNum(reqField(body, "deviation", ctx), ctx));
+    p.minInclusive = asInteger(reqField(body, "min_inclusive", ctx), ctx);
+    p.maxInclusive = asInteger(reqField(body, "max_inclusive", ctx), ctx);
     return p;
   }
   if (type == "minecraft:weighted_list") {
     IntProvider p;
     p.kind = IntProviderKind::WeightedList;
-    const auto &dist = reqField(*body, "distribution", ctx);
-    if (!dist.is<picojson::array>())
+    const JsonVal dist = reqField(body, "distribution", ctx);
+    if (!dist.isArray())
       throw std::runtime_error("Expected distribution array in " +
                                std::string(ctx));
-    for (const auto &el : dist.get<picojson::array>()) {
-      const auto &eo = asObj(el, ctx);
+    for (JsonVal el : dist.items()) {
+      const JsonVal eo = asObj(el, ctx);
       WeightedIntEntry we;
       we.weight = asInteger(reqField(eo, "weight", ctx), ctx);
       we.provider.push_back(
@@ -298,10 +290,10 @@ IntProvider parseIntProviderJson(const picojson::value &v,
   if (type == "minecraft:trapezoid") {
     IntProvider p;
     p.kind = IntProviderKind::Trapezoid;
-    p.minInclusive = asInteger(reqField(*body, "min", ctx), ctx);
-    p.maxInclusive = asInteger(reqField(*body, "max", ctx), ctx);
-    if (auto pit = body->find("plateau"); pit != body->end()) {
-      p.plateau = asInteger(pit->second, ctx);
+    p.minInclusive = asInteger(reqField(body, "min", ctx), ctx);
+    p.maxInclusive = asInteger(reqField(body, "max", ctx), ctx);
+    if (JsonVal pv = body["plateau"]) {
+      p.plateau = asInteger(pv, ctx);
     }
     return p;
   }
@@ -309,15 +301,14 @@ IntProvider parseIntProviderJson(const picojson::value &v,
                            std::string(ctx));
 }
 
-VerticalAnchor parseVerticalAnchorJson(const picojson::value &v,
-                                       std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
-  if (auto it = obj.find("absolute"); it != obj.end())
-    return VerticalAnchor::absolute(asInteger(it->second, ctx));
-  if (auto it = obj.find("above_bottom"); it != obj.end())
-    return VerticalAnchor::aboveBottom(asInteger(it->second, ctx));
-  if (auto it = obj.find("below_top"); it != obj.end())
-    return VerticalAnchor::belowTop(asInteger(it->second, ctx));
+VerticalAnchor parseVerticalAnchorJson(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
+  if (JsonVal x = obj["absolute"])
+    return VerticalAnchor::absolute(asInteger(x, ctx));
+  if (JsonVal x = obj["above_bottom"])
+    return VerticalAnchor::aboveBottom(asInteger(x, ctx));
+  if (JsonVal x = obj["below_top"])
+    return VerticalAnchor::belowTop(asInteger(x, ctx));
   throw std::runtime_error("Unknown VerticalAnchor in " + std::string(ctx));
 }
 
@@ -380,10 +371,9 @@ int HeightProvider::sample(RandomSource &rng,
   return min;
 }
 
-HeightProvider parseHeightProviderJson(const picojson::value &v,
-                                       std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
-  if (obj.find("type") == obj.end()) {
+HeightProvider parseHeightProviderJson(JsonVal v, std::string_view ctx) {
+  const JsonVal obj = asObj(v, ctx);
+  if (!obj["type"]) {
     // Implicit ConstantHeight shorthand as VerticalAnchor object.
     HeightProvider p;
     p.kind = HeightProviderKind::Constant;
@@ -413,8 +403,8 @@ HeightProvider parseHeightProviderJson(const picojson::value &v,
         parseVerticalAnchorJson(reqField(obj, "min_inclusive", ctx), ctx);
     p.maxInclusive =
         parseVerticalAnchorJson(reqField(obj, "max_inclusive", ctx), ctx);
-    if (auto it = obj.find("inner"); it != obj.end())
-      p.inner = asInteger(it->second, ctx);
+    if (JsonVal x = obj["inner"])
+      p.inner = asInteger(x, ctx);
     return p;
   }
   if (type == "minecraft:very_biased_to_bottom") {
@@ -424,8 +414,8 @@ HeightProvider parseHeightProviderJson(const picojson::value &v,
         parseVerticalAnchorJson(reqField(obj, "min_inclusive", ctx), ctx);
     p.maxInclusive =
         parseVerticalAnchorJson(reqField(obj, "max_inclusive", ctx), ctx);
-    if (auto it = obj.find("inner"); it != obj.end())
-      p.inner = asInteger(it->second, ctx);
+    if (JsonVal x = obj["inner"])
+      p.inner = asInteger(x, ctx);
     return p;
   }
   if (type == "minecraft:trapezoid") {
@@ -435,19 +425,19 @@ HeightProvider parseHeightProviderJson(const picojson::value &v,
         parseVerticalAnchorJson(reqField(obj, "min_inclusive", ctx), ctx);
     p.maxInclusive =
         parseVerticalAnchorJson(reqField(obj, "max_inclusive", ctx), ctx);
-    if (auto it = obj.find("plateau"); it != obj.end())
-      p.plateau = asInteger(it->second, ctx);
+    if (JsonVal x = obj["plateau"])
+      p.plateau = asInteger(x, ctx);
     return p;
   }
   if (type == "minecraft:weighted_list") {
     HeightProvider p;
     p.kind = HeightProviderKind::WeightedList;
-    const auto &dist = reqField(obj, "distribution", ctx);
-    if (!dist.is<picojson::array>())
+    const JsonVal dist = reqField(obj, "distribution", ctx);
+    if (!dist.isArray())
       throw std::runtime_error("Expected distribution array in " +
                                std::string(ctx));
-    for (const auto &el : dist.get<picojson::array>()) {
-      const auto &eo = asObj(el, ctx);
+    for (JsonVal el : dist.items()) {
+      const JsonVal eo = asObj(el, ctx);
       WeightedHeightEntry we;
       we.weight = asInteger(reqField(eo, "weight", ctx), ctx);
       we.provider.push_back(

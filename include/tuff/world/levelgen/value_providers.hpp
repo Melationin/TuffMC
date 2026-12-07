@@ -3,15 +3,12 @@
 // 与 65536 项正余弦查找表（`Mth::sin` / `Mth::cos`）：
 // 为 `Carvers`（洞穴/峡谷）与 `G-3`（特征放置修饰器、矿脉高度分布、结构起始高度）提供统一确定性采样。
 
+#include "tuff/core/json.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 
 #include <cstdint>
 #include <string_view>
 #include <vector>
-
-namespace picojson {
-class value;
-}
 
 namespace tuff::worldgen {
 
@@ -92,8 +89,7 @@ struct FloatProvider {
   float sample(RandomSource &rng) const;
 };
 
-FloatProvider parseFloatProviderJson(const picojson::value &v,
-                                     std::string_view ctx);
+FloatProvider parseFloatProviderJson(JsonVal v, std::string_view ctx);
 
 enum class IntProviderKind : std::uint8_t {
   Constant,
@@ -133,7 +129,7 @@ struct IntProvider {
   int sample(RandomSource &rng) const;
 };
 
-IntProvider parseIntProviderJson(const picojson::value &v, std::string_view ctx);
+IntProvider parseIntProviderJson(JsonVal v, std::string_view ctx);
 
 enum class HeightProviderKind : std::uint8_t {
   Constant,
@@ -170,10 +166,8 @@ struct HeightProvider {
   int sample(RandomSource &rng, const WorldGenerationContext &ctx) const;
 };
 
-HeightProvider parseHeightProviderJson(const picojson::value &v,
-                                       std::string_view ctx);
+HeightProvider parseHeightProviderJson(JsonVal v, std::string_view ctx);
 
-VerticalAnchor parseVerticalAnchorJson(const picojson::value &v,
-                                       std::string_view ctx);
+VerticalAnchor parseVerticalAnchorJson(JsonVal v, std::string_view ctx);
 
 } // namespace tuff::worldgen

@@ -8,7 +8,7 @@
 // scenarios on TuffMC `World`, asserting strict parity against the real 26.1
 // server.
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/block.hpp"
@@ -24,6 +24,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -66,50 +67,49 @@ std::string formatItems(const std::vector<ItemRecord> &items) {
   return os.str();
 }
 
-const picojson::object &asObj(const picojson::value &v, const char *ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObj(JsonVal v, const char *ctx) {
+  if (!v.isObject())
     throw std::runtime_error(std::string("Expected JSON object for ") + ctx);
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::array &asArr(const picojson::value &v, const char *ctx) {
-  if (!v.is<picojson::array>())
+JsonVal asArr(JsonVal v, const char *ctx) {
+  if (!v.isArray())
     throw std::runtime_error(std::string("Expected JSON array for ") + ctx);
-  return v.get<picojson::array>();
+  return v;
 }
 
-const picojson::value &field(const picojson::object &o, const std::string &k) {
-  auto it = o.find(k);
-  if (it == o.end())
-    throw std::runtime_error("Missing JSON key: " + k);
-  return it->second;
+JsonVal field(JsonVal o, std::string_view k) {
+  JsonVal v = o[k];
+  if (!v)
+    throw std::runtime_error("Missing JSON key: " + std::string(k));
+  return v;
 }
 
-int asInt(const picojson::value &v, const char *ctx) {
-  if (!v.is<double>())
+int asInt(JsonVal v, const char *ctx) {
+  if (!v.isNumber())
     throw std::runtime_error(std::string("Expected JSON int for ") + ctx);
-  return static_cast<int>(std::llround(v.get<double>()));
+  return static_cast<int>(std::llround(v.asDouble()));
 }
 
-std::string asStr(const picojson::value &v, const char *ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, const char *ctx) {
+  if (!v.isString())
     throw std::runtime_error(std::string("Expected JSON string for ") + ctx);
-  return v.get<std::string>();
+  return v.asString();
 }
 
-std::vector<ItemRecord> parseJsonItems(const picojson::value &v) {
-  const auto &arr = asArr(v, "items");
+std::vector<ItemRecord> parseJsonItems(JsonVal v) {
+  JsonVal arr = asArr(v, "items");
   std::vector<ItemRecord> out;
   out.reserve(arr.size());
-  for (const auto &el : arr) {
-    const auto &o = asObj(el, "item");
+  for (JsonVal el : arr.items()) {
+    JsonVal o = asObj(el, "item");
     ItemRecord r;
     r.slot = asInt(field(o, "slot"), "slot");
     r.id = asStr(field(o, "id"), "id");
     r.count = asInt(field(o, "count"), "count");
-    auto dit = o.find("damage");
-    if (dit != o.end() && dit->second.is<double>())
-      r.damage = static_cast<int>(std::llround(dit->second.get<double>()));
+    if (JsonVal d = o["damage"]; d.isNumber())
+      r.damage = static_cast<int>(std::llround(d.asDouble()));
     out.push_back(std::move(r));
   }
   std::sort(out.begin(), out.end(),
@@ -232,7 +232,7 @@ public:
   }
 
   void checkItems(const std::string &scenario, const std::string &label,
-                  const World &w, Pos pos, const picojson::value &expectedVal) {
+                  const World &w, Pos pos, JsonVal expectedVal) {
     auto exp = parseJsonItems(expectedVal);
     auto act = readContainerItems(w, pos);
     check(scenario, label, exp == act, formatItems(exp), formatItems(act));
@@ -304,11 +304,11 @@ BlockState wireNS() {
 // Scenarios 1 - 9
 // ---------------------------------------------------------------------------
 
-void runStickyPistonSpitRegrab(DiffRunner &dr, const picojson::object &sc) {
+void runStickyPistonSpitRegrab(DiffRunner &dr, JsonVal sc) {
   const std::string name = "sticky_piston_1tick_spit_regrab";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -344,11 +344,11 @@ void runStickyPistonSpitRegrab(DiffRunner &dr, const picojson::object &sc) {
                 asStr(field(regrab, "pos2"), "pos2"));
 }
 
-void runPistonPushLimit(DiffRunner &dr, const picojson::object &sc) {
+void runPistonPushLimit(DiffRunner &dr, JsonVal sc) {
   const std::string name = "piston_push_limit_12_vs_13";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -379,11 +379,11 @@ void runPistonPushLimit(DiffRunner &dr, const picojson::object &sc) {
   dr.checkBlock(name, "p13_pos14", w, {ox + 14, oy, oz + 4}, asStr(field(res, "p13_pos14"), ""));
 }
 
-void runPistonImmovable(DiffRunner &dr, const picojson::object &sc) {
+void runPistonImmovable(DiffRunner &dr, JsonVal sc) {
   const std::string name = "piston_immovable_blocks";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -419,11 +419,11 @@ void runPistonImmovable(DiffRunner &dr, const picojson::object &sc) {
   dr.checkBlock(name, "stone_obs_stone", w, {ox + 1, oy, oz + 10}, asStr(field(res, "stone_obs_stone"), ""));
 }
 
-void runSlimeHoneyChains(DiffRunner &dr, const picojson::object &sc) {
+void runSlimeHoneyChains(DiffRunner &dr, JsonVal sc) {
   const std::string name = "slime_honey_block_chains";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -468,11 +468,11 @@ void runSlimeHoneyChains(DiffRunner &dr, const picojson::object &sc) {
   dr.checkBlock(name, "ret.emerald_x2", w, {ox + 2, oy + 1, oz + 5}, asStr(field(ret, "emerald_x2"), ""));
 }
 
-void runQcPistonBud(DiffRunner &dr, const picojson::object &sc) {
+void runQcPistonBud(DiffRunner &dr, JsonVal sc) {
   const std::string name = "quasi_connectivity_piston_bud";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -503,11 +503,11 @@ void runQcPistonBud(DiffRunner &dr, const picojson::object &sc) {
   dr.checkBlock(name, "after_retract_bud.pos1", w, {ox + 1, oy, oz}, asStr(field(b4, "pos1"), ""));
 }
 
-void runQcDropperDispenserBud(DiffRunner &dr, const picojson::object &sc) {
+void runQcDropperDispenserBud(DiffRunner &dr, JsonVal sc) {
   const std::string name = "quasi_connectivity_dropper_dispenser_bud";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 1, oy - 1, oz - 1, ox + 5, oz + 7);
@@ -552,11 +552,11 @@ void runQcDropperDispenserBud(DiffRunner &dr, const picojson::object &sc) {
   dr.checkItems(name, "after_bud_t4.dispenser_items", w, {ox, oy, oz + 4}, field(t4, "dispenser_items"));
 }
 
-void runObserverChainAndFacing(DiffRunner &dr, const picojson::object &sc) {
+void runObserverChainAndFacing(DiffRunner &dr, JsonVal sc) {
   const std::string name = "observer_chain_and_facing";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -567,16 +567,16 @@ void runObserverChainAndFacing(DiffRunner &dr, const picojson::object &sc) {
   step(w, 16);
   w.setBlock({ox - 1, oy, oz}, defaultState("stone"), 3);
 
-  const auto &chain = asArr(field(sc, "chain_4"), "chain_4");
-  for (const auto &entry : chain) {
-    const auto &o = asObj(entry, "chain_entry");
+  JsonVal chain = asArr(field(sc, "chain_4"), "chain_4");
+  for (JsonVal entry : chain.items()) {
+    JsonVal o = asObj(entry, "chain_entry");
     int t = asInt(field(o, "t"), "t");
     step(w, 1);
-    const auto &expPow = asArr(field(o, "powered"), "powered");
+    JsonVal expPow = asArr(field(o, "powered"), "powered");
     for (int i = 0; i < 4; ++i) {
       int act = (w.getBlock({ox + i, oy, oz}).getView("powered") == "true") ? 1 : 0;
       dr.checkInt(name, "chain_4.t" + std::to_string(t) + ".o" + std::to_string(i),
-                  asInt(expPow[i], "p"), act);
+                  asInt(expPow.at(static_cast<std::size_t>(i)), "p"), act);
     }
   }
 
@@ -602,9 +602,9 @@ void runObserverChainAndFacing(DiffRunner &dr, const picojson::object &sc) {
   };
   runSetBlock(ox, oy, oz + 4, "minecraft:observer[facing=east,powered=false]");
   runSetBlock(ox + 1, oy, oz + 4, "minecraft:observer[facing=west,powered=false]");
-  const auto &pair = asArr(field(sc, "facing_pair"), "facing_pair");
-  for (const auto &entry : pair) {
-    const auto &o = asObj(entry, "pair_entry");
+  JsonVal pair = asArr(field(sc, "facing_pair"), "facing_pair");
+  for (JsonVal entry : pair.items()) {
+    JsonVal o = asObj(entry, "pair_entry");
     int t = asInt(field(o, "t"), "t");
     step(w, 1);
     int a = (w.getBlock({ox, oy, oz + 4}).getView("powered") == "true") ? 1 : 0;
@@ -614,11 +614,11 @@ void runObserverChainAndFacing(DiffRunner &dr, const picojson::object &sc) {
   }
 }
 
-void runDustAndDiagonalCut(DiffRunner &dr, const picojson::object &sc) {
+void runDustAndDiagonalCut(DiffRunner &dr, JsonVal sc) {
   const std::string name = "dust_and_diagonal_cut";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 2, oy - 1, oz - 1, ox + 17, oz + 6);
@@ -626,9 +626,10 @@ void runDustAndDiagonalCut(DiffRunner &dr, const picojson::object &sc) {
   for (int i = 0; i < 16; ++i)
     w.setBlock({ox + i, oy, oz}, wireEW(), 3);
   w.setBlock({ox - 1, oy, oz}, defaultState("redstone_block"), 3);
-  const auto &decay = asArr(field(sc, "decay_16"), "decay_16");
+  JsonVal decay = asArr(field(sc, "decay_16"), "decay_16");
   for (int i = 0; i < 16; ++i)
-    dr.checkInt(name, "decay_16.w" + std::to_string(i), asInt(decay[i], "p"),
+    dr.checkInt(name, "decay_16.w" + std::to_string(i),
+                asInt(decay.at(static_cast<std::size_t>(i)), "p"),
                 wirePower(w, {ox + i, oy, oz}));
 
   w.setBlock({ox + 1, oy, oz + 4}, defaultState("stone"), 3);
@@ -653,11 +654,11 @@ void runDustAndDiagonalCut(DiffRunner &dr, const picojson::object &sc) {
               wirePower(w, {ox + 1, oy + 1, oz + 4}));
 }
 
-void runRepeaterTimingAndLock(DiffRunner &dr, const picojson::object &sc) {
+void runRepeaterTimingAndLock(DiffRunner &dr, JsonVal sc) {
   const std::string name = "repeater_timing_and_lock";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 2, oy - 1, oz - 3, ox + 8, oz + 5);
@@ -671,9 +672,9 @@ void runRepeaterTimingAndLock(DiffRunner &dr, const picojson::object &sc) {
              3);
   w.setBlock({ox, oy, oz}, defaultState("redstone_block"), 3);
 
-  const auto &pulse = asArr(field(sc, "pulse_delay3_ticks"), "pulse_delay3_ticks");
-  for (const auto &entry : pulse) {
-    const auto &o = asObj(entry, "pulse_entry");
+  JsonVal pulse = asArr(field(sc, "pulse_delay3_ticks"), "pulse_delay3_ticks");
+  for (JsonVal entry : pulse.items()) {
+    JsonVal o = asObj(entry, "pulse_entry");
     int t = asInt(field(o, "t"), "t");
     step(w, 1);
     if (t == 2)
@@ -722,11 +723,11 @@ void runRepeaterTimingAndLock(DiffRunner &dr, const picojson::object &sc) {
 // Scenarios 10 - 17
 // ---------------------------------------------------------------------------
 
-void runComparatorModesAndFullness(DiffRunner &dr, const picojson::object &sc) {
+void runComparatorModesAndFullness(DiffRunner &dr, JsonVal sc) {
   const std::string name = "comparator_modes_and_fullness";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 7, oy - 1, oz - 2, ox + 12, oz + 16);
@@ -797,9 +798,9 @@ void runComparatorModesAndFullness(DiffRunner &dr, const picojson::object &sc) {
                  .with("powered", "false"),
              3);
   w.setBlock({ox + 2, oy, oz + 4}, wireEW(), 3);
-  const auto &delay = asArr(field(sc, "delay_ticks"), "delay_ticks");
-  for (const auto &entry : delay) {
-    const auto &o = asObj(entry, "delay_entry");
+  JsonVal delay = asArr(field(sc, "delay_ticks"), "delay_ticks");
+  for (JsonVal entry : delay.items()) {
+    JsonVal o = asObj(entry, "delay_entry");
     int t = asInt(field(o, "t"), "t");
     step(w, 1);
     dr.checkInt(name, "delay.t" + std::to_string(t),
@@ -868,11 +869,11 @@ void runComparatorModesAndFullness(DiffRunner &dr, const picojson::object &sc) {
               w.comparatorOutput({ox + 1, oy, oz + 4}));
 }
 
-void runHopperPushPullCooldown(DiffRunner &dr, const picojson::object &sc) {
+void runHopperPushPullCooldown(DiffRunner &dr, JsonVal sc) {
   const std::string name = "hopper_push_pull_cooldown";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -890,10 +891,10 @@ void runHopperPushPullCooldown(DiffRunner &dr, const picojson::object &sc) {
   hop->cooldownTime = 0;
   hop->setChanged(w);
 
-  const auto &tl = asArr(field(sc, "timeline"), "timeline");
+  JsonVal tl = asArr(field(sc, "timeline"), "timeline");
   int curT = 0;
-  for (const auto &entry : tl) {
-    const auto &o = asObj(entry, "tl_entry");
+  for (JsonVal entry : tl.items()) {
+    JsonVal o = asObj(entry, "tl_entry");
     int targetT = asInt(field(o, "t"), "t");
     step(w, targetT - curT);
     curT = targetT;
@@ -904,11 +905,11 @@ void runHopperPushPullCooldown(DiffRunner &dr, const picojson::object &sc) {
   }
 }
 
-void runHopperLockedAndVerticalDouble(DiffRunner &dr, const picojson::object &sc) {
+void runHopperLockedAndVerticalDouble(DiffRunner &dr, JsonVal sc) {
   const std::string name = "hopper_locked_and_vertical_double";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -963,11 +964,11 @@ void runHopperLockedAndVerticalDouble(DiffRunner &dr, const picojson::object &sc
   dr.checkItems(name, "vertical_double.bottom_chest", w, {ox, oy - 1, oz + 6}, field(vd, "bottom_chest"));
 }
 
-void runDispenserBuckets(DiffRunner &dr, const picojson::object &sc) {
+void runDispenserBuckets(DiffRunner &dr, JsonVal sc) {
   const std::string name = "dispenser_buckets_water_lava";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 1, oy - 1, oz - 2, ox + 4, oz + 7);
@@ -1014,11 +1015,11 @@ void runDispenserBuckets(DiffRunner &dr, const picojson::object &sc) {
   dr.checkItems(name, "after_pickup.lava_disp", w, {ox, oy, oz + 4}, field(pu, "lava_disp"));
 }
 
-void runDispenserFlintTntBonemeal(DiffRunner &dr, const picojson::object &sc) {
+void runDispenserFlintTntBonemeal(DiffRunner &dr, JsonVal sc) {
   const std::string name = "dispenser_flint_tnt_bonemeal";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 2, oy - 1, oz - 1, ox + 5, oz + 12);
@@ -1078,11 +1079,11 @@ void runDispenserFlintTntBonemeal(DiffRunner &dr, const picojson::object &sc) {
   dr.checkItems(name, "pulse2.bonemeal_disp", w, {ox, oy, oz + 9}, field(p2, "bonemeal_disp"));
 }
 
-void runCopperBulbToggle(DiffRunner &dr, const picojson::object &sc) {
+void runCopperBulbToggle(DiffRunner &dr, JsonVal sc) {
   const std::string name = "copper_bulb_toggle_and_comparator";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
   buildFloor(w, ox - 2, oy - 1, oz - 1, ox + 5, oz + 1);
@@ -1125,11 +1126,11 @@ void runCopperBulbToggle(DiffRunner &dr, const picojson::object &sc) {
   checkStage("fall2_t3");
 }
 
-void runRedstoneTorchBurnout(DiffRunner &dr, const picojson::object &sc) {
+void runRedstoneTorchBurnout(DiffRunner &dr, JsonVal sc) {
   const std::string name = "redstone_torch_burnout";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -1148,9 +1149,9 @@ void runRedstoneTorchBurnout(DiffRunner &dr, const picojson::object &sc) {
                  .with("west", "side"),
              3);
 
-  const auto &ticks = asArr(field(sc, "ticks"), "ticks");
-  for (const auto &entry : ticks) {
-    const auto &o = asObj(entry, "tick_entry");
+  JsonVal ticks = asArr(field(sc, "ticks"), "ticks");
+  for (JsonVal entry : ticks.items()) {
+    JsonVal o = asObj(entry, "tick_entry");
     int t = asInt(field(o, "t"), "t");
     step(w, 1);
     int act = (w.getBlock({ox, oy, oz}).getView("lit") == "true") ? 1 : 0;
@@ -1158,11 +1159,11 @@ void runRedstoneTorchBurnout(DiffRunner &dr, const picojson::object &sc) {
   }
 }
 
-void runBlockUpdateOrderPistons(DiffRunner &dr, const picojson::object &sc) {
+void runBlockUpdateOrderPistons(DiffRunner &dr, JsonVal sc) {
   const std::string name = "block_update_order_pistons";
-  const auto &orig = asArr(field(sc, "origin"), "origin");
-  int ox = asInt(orig[0], "ox"), oy = asInt(orig[1], "oy"),
-      oz = asInt(orig[2], "oz");
+  JsonVal orig = asArr(field(sc, "origin"), "origin");
+  int ox = asInt(orig.at(0), "ox"), oy = asInt(orig.at(1), "oy"),
+      oz = asInt(orig.at(2), "oz");
   World w;
   initWorld(w, ox, oz);
 
@@ -1200,14 +1201,16 @@ int main(int argc, char **argv) {
     std::cerr << "Failed to open golden oracle JSON: " << goldenPath << "\n";
     return 2;
   }
-  picojson::value rootVal;
-  std::string parseErr = picojson::parse(rootVal, in);
-  if (!parseErr.empty()) {
+  std::string raw((std::istreambuf_iterator<char>(in)),
+                  std::istreambuf_iterator<char>());
+  std::string parseErr;
+  JsonDoc rootDoc = JsonDoc::parse(raw, &parseErr);
+  if (!rootDoc) {
     std::cerr << "JSON parse error: " << parseErr << "\n";
     return 2;
   }
 
-  const auto &root = asObj(rootVal, "root");
+  JsonVal root = asObj(rootDoc.root(), "root");
   const std::string version = asStr(field(root, "version"), "version");
   if (version != "26.1") {
     std::cerr << "Unexpected golden version: " << version << "\n";

@@ -1,6 +1,6 @@
 #include "tuff/world/item/recipe.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -327,7 +327,7 @@ const std::string *findFireworkShape(const CraftingRecipe &rec,
   return nullptr;
 }
 
-bool parseIngredientNode(const picojson::value &node, RecipeIngredient &out,
+bool parseIngredientNode(JsonVal node, RecipeIngredient &out,
                          std::string &err) {
   auto addToken = [&](std::string_view token) -> bool {
     if (token.empty()) {
@@ -341,17 +341,16 @@ bool parseIngredientNode(const picojson::value &node, RecipeIngredient &out,
     }
     return true;
   };
-  if (node.is<std::string>()) {
-    return addToken(node.get<std::string>());
+  if (node.isString()) {
+    return addToken(node.asStringView());
   }
-  if (node.is<picojson::array>()) {
-    const auto &arr = node.get<picojson::array>();
-    if (arr.empty()) {
+  if (node.isArray()) {
+    if (node.empty()) {
       err = "empty ingredient array";
       return false;
     }
-    for (const auto &el : arr) {
-      if (!el.is<std::string>() || !addToken(el.get<std::string>())) {
+    for (const JsonVal el : node.items()) {
+      if (!el.isString() || !addToken(el.asStringView())) {
         if (err.empty())
           err = "invalid element in ingredient array";
         return false;
@@ -363,23 +362,17 @@ bool parseIngredientNode(const picojson::value &node, RecipeIngredient &out,
   return false;
 }
 
-bool parseBoundedInteger(const picojson::value &node, int min, int max,
-                        int &out) {
-  if (!node.is<double>())
+bool parseBoundedInteger(JsonVal node, int min, int max, int &out) {
+  const auto val = node.tryInt32();
+  if (!val || *val < min || *val > max)
     return false;
-  const double value = node.get<double>();
-  if (!std::isfinite(value) || value < min || value > max ||
-      std::trunc(value) != value) {
-    return false;
-  }
-  out = static_cast<int>(value);
+  out = *val;
   return true;
 }
 
-bool parseResultNode(const picojson::value &node, ItemStack &out,
-                     std::string &err) {
-  if (node.is<std::string>()) {
-    const std::string id = normalizeId(node.get<std::string>());
+bool parseResultNode(JsonVal node, ItemStack &out, std::string &err) {
+  if (node.isString()) {
+    const std::string id = normalizeId(node.asStringView());
     out = itemStack(id, 1);
     if (out.empty()) {
       err = "unknown result item: " + id;
@@ -387,24 +380,23 @@ bool parseResultNode(const picojson::value &node, ItemStack &out,
     }
     return true;
   }
-  if (!node.is<picojson::object>()) {
+  if (!node.isObject()) {
     err = "expected object or string for result";
     return false;
   }
-  const auto &obj = node.get<picojson::object>();
-  const auto idIt = obj.find("id");
-  if (idIt == obj.end() || !idIt->second.is<std::string>()) {
+  const JsonVal idVal = node["id"];
+  if (!idVal.isString()) {
     err = "result missing string id";
     return false;
   }
   int count = 1;
-  if (const auto countIt = obj.find("count"); countIt != obj.end()) {
-    if (!parseBoundedInteger(countIt->second, 1, 99, count)) {
+  if (const JsonVal countVal = node["count"]) {
+    if (!parseBoundedInteger(countVal, 1, 99, count)) {
       err = "result count must be an integer in [1, 99]";
       return false;
     }
   }
-  const std::string id = normalizeId(idIt->second.get<std::string>());
+  const std::string id = normalizeId(idVal.asStringView());
   if (!itemByName(id)) {
     err = "unknown result item: " + id;
     return false;
@@ -413,21 +405,20 @@ bool parseResultNode(const picojson::value &node, ItemStack &out,
   return !out.empty();
 }
 
-bool parseMaterialCount(const picojson::value &node, int &outMin, int &outMax) {
-  if (node.is<double>()) {
+bool parseMaterialCount(JsonVal node, int &outMin, int &outMax) {
+  if (node.isNumber()) {
     if (!parseBoundedInteger(node, 1, 8, outMin))
       return false;
     outMax = outMin;
     return true;
   }
-  if (!node.is<picojson::object>())
+  if (!node.isObject())
     return false;
-  const auto &obj = node.get<picojson::object>();
-  const auto minIt = obj.find("min");
-  const auto maxIt = obj.find("max");
-  return minIt != obj.end() && maxIt != obj.end() &&
-         parseBoundedInteger(minIt->second, 1, 8, outMin) &&
-         parseBoundedInteger(maxIt->second, 1, 8, outMax) && outMin <= outMax;
+  const JsonVal minVal = node["min"];
+  const JsonVal maxVal = node["max"];
+  return minVal && maxVal &&
+         parseBoundedInteger(minVal, 1, 8, outMin) &&
+         parseBoundedInteger(maxVal, 1, 8, outMax) && outMin <= outMax;
 }
 
 bool shrinkPattern(const std::vector<std::string> &rawLines,
@@ -976,57 +967,46 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
                                     std::string &outError) {
   outError.clear();
   ++diagnostics_.filesScanned;
-  picojson::value rootVal;
   std::string jsonErr;
-  const char *it = jsonText.data();
-  try {
-    picojson::parse(rootVal, it, it + jsonText.size(), &jsonErr);
-  } catch (const std::overflow_error &) {
-    ++diagnostics_.parseErrors;
-    outError = "JSON number overflow";
-    diagnostics_.errors.push_back(std::string(recipeId) + ": " + outError);
-    return false;
-  }
-  if (!jsonErr.empty() || !rootVal.is<picojson::object>()) {
+  const JsonDoc doc = JsonDoc::parse(jsonText, &jsonErr);
+  const JsonVal root = doc.root();
+  if (!doc || !root.isObject()) {
     ++diagnostics_.parseErrors;
     outError = jsonErr.empty() ? "recipe root is not a JSON object" : jsonErr;
     diagnostics_.errors.push_back(std::string(recipeId) + ": " + outError);
     return false;
   }
 
-  const auto &root = rootVal.get<picojson::object>();
-  const auto typeIt = root.find("type");
-  if (typeIt == root.end() || !typeIt->second.is<std::string>()) {
+  const JsonVal typeVal = root["type"];
+  if (!typeVal.isString()) {
     ++diagnostics_.parseErrors;
     outError = "recipe missing string type";
     diagnostics_.errors.push_back(std::string(recipeId) + ": " + outError);
     return false;
   }
-  const std::string type = normalizeId(typeIt->second.get<std::string>());
+  const std::string type = normalizeId(typeVal.asStringView());
   ++diagnostics_.typeCounts[type];
   const std::string normId = normalizeId(recipeId);
 
   if (type == "minecraft:crafting_shaped") {
-    const auto patIt = root.find("pattern");
-    const auto keyIt = root.find("key");
-    const auto resIt = root.find("result");
-    if (patIt == root.end() || !patIt->second.is<picojson::array>() ||
-        keyIt == root.end() || !keyIt->second.is<picojson::object>() ||
-        resIt == root.end()) {
+    const JsonVal patVal = root["pattern"];
+    const JsonVal keyVal = root["key"];
+    const JsonVal resVal = root["result"];
+    if (!patVal.isArray() || !keyVal.isObject() || !resVal) {
       ++diagnostics_.parseErrors;
       outError = "invalid crafting_shaped fields";
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
     }
     std::vector<std::string> lines;
-    for (const auto &rowVal : patIt->second.get<picojson::array>()) {
-      if (!rowVal.is<std::string>()) {
+    for (const JsonVal rowVal : patVal.items()) {
+      if (!rowVal.isString()) {
         ++diagnostics_.parseErrors;
         outError = "non-string pattern row";
         diagnostics_.errors.push_back(normId + ": " + outError);
         return false;
       }
-      lines.push_back(rowVal.get<std::string>());
+      lines.push_back(rowVal.asString());
     }
     std::vector<std::string> shrunk;
     if (!shrinkPattern(lines, shrunk, outError)) {
@@ -1035,7 +1015,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
       return false;
     }
     std::map<char, RecipeIngredient> keyMap;
-    for (const auto &[kStr, kVal] : keyIt->second.get<picojson::object>()) {
+    for (const auto [kStr, kVal] : keyVal.entries()) {
       if (kStr.size() != 1 || kStr[0] == ' ') {
         ++diagnostics_.parseErrors;
         outError = "invalid shaped key symbol";
@@ -1072,7 +1052,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
         }
       }
     }
-    if (!parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseResultNode(resVal, rec.result, outError)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1083,17 +1063,15 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_shapeless") {
-    const auto ingIt = root.find("ingredients");
-    const auto resIt = root.find("result");
-    if (ingIt == root.end() || !ingIt->second.is<picojson::array>() ||
-        resIt == root.end()) {
+    const JsonVal ingVal = root["ingredients"];
+    const JsonVal resVal = root["result"];
+    if (!ingVal.isArray() || !resVal) {
       ++diagnostics_.parseErrors;
       outError = "invalid crafting_shapeless fields";
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
     }
-    const auto &ingredients = ingIt->second.get<picojson::array>();
-    if (ingredients.empty() || ingredients.size() > kMaxShapelessIngredients) {
+    if (ingVal.empty() || ingVal.size() > kMaxShapelessIngredients) {
       ++diagnostics_.parseErrors;
       outError = "shapeless recipe must have 1 to 9 ingredients";
       diagnostics_.errors.push_back(normId + ": " + outError);
@@ -1102,7 +1080,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingShapeless;
-    for (const auto &el : ingredients) {
+    for (const JsonVal el : ingVal.items()) {
       RecipeIngredient ing;
       if (!parseIngredientNode(el, ing, outError)) {
         ++diagnostics_.parseErrors;
@@ -1112,7 +1090,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
       rec.shapelessIngredients.push_back(std::move(ing));
     }
     rec.ingredientCount = static_cast<int>(rec.shapelessIngredients.size());
-    if (!parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseResultNode(resVal, rec.result, outError)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1123,10 +1101,10 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_transmute") {
-    const auto inIt = root.find("input");
-    const auto matIt = root.find("material");
-    const auto resIt = root.find("result");
-    if (inIt == root.end() || matIt == root.end() || resIt == root.end()) {
+    const JsonVal inVal = root["input"];
+    const JsonVal matVal = root["material"];
+    const JsonVal resVal = root["result"];
+    if (!inVal || !matVal || !resVal) {
       ++diagnostics_.parseErrors;
       outError = "invalid crafting_transmute fields";
       diagnostics_.errors.push_back(normId + ": " + outError);
@@ -1135,15 +1113,15 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingTransmute;
-    if (!parseIngredientNode(inIt->second, rec.transmuteInput, outError) ||
-        !parseIngredientNode(matIt->second, rec.transmuteMaterial, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(inVal, rec.transmuteInput, outError) ||
+        !parseIngredientNode(matVal, rec.transmuteMaterial, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
     }
-    if (const auto mcIt = root.find("material_count"); mcIt != root.end()) {
-      if (!parseMaterialCount(mcIt->second, rec.minMaterialCount,
+    if (const JsonVal mcVal = root["material_count"]) {
+      if (!parseMaterialCount(mcVal, rec.minMaterialCount,
                               rec.maxMaterialCount)) {
         ++diagnostics_.parseErrors;
         outError = "invalid material_count";
@@ -1151,9 +1129,9 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
         return false;
       }
     }
-    if (const auto addIt = root.find("add_material_count_to_result");
-        addIt != root.end() && addIt->second.is<bool>()) {
-      rec.addMaterialCountToResult = addIt->second.get<bool>();
+    if (const JsonVal addVal = root["add_material_count_to_result"];
+        addVal.isBool()) {
+      rec.addMaterialCountToResult = addVal.asBool();
     }
     craftingRecipes_.push_back(std::move(rec));
     ++diagnostics_.loadedCount;
@@ -1161,10 +1139,10 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_imbue") {
-    const auto srcIt = root.find("source");
-    const auto matIt = root.find("material");
-    const auto resIt = root.find("result");
-    if (srcIt == root.end() || matIt == root.end() || resIt == root.end()) {
+    const JsonVal srcVal = root["source"];
+    const JsonVal matVal = root["material"];
+    const JsonVal resVal = root["result"];
+    if (!srcVal || !matVal || !resVal) {
       ++diagnostics_.parseErrors;
       outError = "invalid crafting_imbue fields";
       diagnostics_.errors.push_back(normId + ": " + outError);
@@ -1173,9 +1151,9 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingImbue;
-    if (!parseIngredientNode(srcIt->second, rec.imbueSource, outError) ||
-        !parseIngredientNode(matIt->second, rec.imbueMaterial, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(srcVal, rec.imbueSource, outError) ||
+        !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
@@ -1199,17 +1177,17 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_dye") {
-    const auto tgtIt = root.find("target");
-    const auto dyeIt = root.find("dye");
-    const auto resIt = root.find("result");
-    if (tgtIt == root.end() || dyeIt == root.end() || resIt == root.end())
+    const JsonVal tgtVal = root["target"];
+    const JsonVal dyeVal = root["dye"];
+    const JsonVal resVal = root["result"];
+    if (!tgtVal || !dyeVal || !resVal)
       return failParse("invalid crafting_dye fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingDye;
-    if (!parseIngredientNode(tgtIt->second, rec.targetIngredient, outError) ||
-        !parseIngredientNode(dyeIt->second, rec.dyeIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
+        !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1218,23 +1196,22 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_decorated_pot") {
-    const auto backIt = root.find("back");
-    const auto leftIt = root.find("left");
-    const auto rightIt = root.find("right");
-    const auto frontIt = root.find("front");
-    const auto resIt = root.find("result");
-    if (backIt == root.end() || leftIt == root.end() || rightIt == root.end() ||
-        frontIt == root.end() || resIt == root.end()) {
+    const JsonVal backVal = root["back"];
+    const JsonVal leftVal = root["left"];
+    const JsonVal rightVal = root["right"];
+    const JsonVal frontVal = root["front"];
+    const JsonVal resVal = root["result"];
+    if (!backVal || !leftVal || !rightVal || !frontVal || !resVal) {
       return failParse("invalid crafting_decorated_pot fields");
     }
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingDecoratedPot;
-    if (!parseIngredientNode(backIt->second, rec.potBack, outError) ||
-        !parseIngredientNode(leftIt->second, rec.potLeft, outError) ||
-        !parseIngredientNode(rightIt->second, rec.potRight, outError) ||
-        !parseIngredientNode(frontIt->second, rec.potFront, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(backVal, rec.potBack, outError) ||
+        !parseIngredientNode(leftVal, rec.potLeft, outError) ||
+        !parseIngredientNode(rightVal, rec.potRight, outError) ||
+        !parseIngredientNode(frontVal, rec.potFront, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1243,15 +1220,15 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_bannerduplicate") {
-    const auto banIt = root.find("banner");
-    const auto resIt = root.find("result");
-    if (banIt == root.end() || resIt == root.end())
+    const JsonVal banVal = root["banner"];
+    const JsonVal resVal = root["result"];
+    if (!banVal || !resVal)
       return failParse("invalid bannerduplicate fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialBannerDuplicate;
-    if (!parseIngredientNode(banIt->second, rec.bannerIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(banVal, rec.bannerIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1260,22 +1237,21 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_bookcloning") {
-    const auto srcIt = root.find("source");
-    const auto matIt = root.find("material");
-    const auto resIt = root.find("result");
-    if (srcIt == root.end() || matIt == root.end() || resIt == root.end())
+    const JsonVal srcVal = root["source"];
+    const JsonVal matVal = root["material"];
+    const JsonVal resVal = root["result"];
+    if (!srcVal || !matVal || !resVal)
       return failParse("invalid bookcloning fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialBookCloning;
-    if (!parseIngredientNode(srcIt->second, rec.imbueSource, outError) ||
-        !parseIngredientNode(matIt->second, rec.imbueMaterial, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(srcVal, rec.imbueSource, outError) ||
+        !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
-    if (const auto genIt = root.find("allowed_generations");
-        genIt != root.end()) {
-      if (!parseMaterialCount(genIt->second, rec.minAllowedGeneration,
+    if (const JsonVal genVal = root["allowed_generations"]) {
+      if (!parseMaterialCount(genVal, rec.minAllowedGeneration,
                               rec.maxAllowedGeneration) ||
           rec.minAllowedGeneration < 0 || rec.maxAllowedGeneration > 2) {
         return failParse("invalid allowed_generations");
@@ -1287,21 +1263,20 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_firework_rocket") {
-    const auto shellIt = root.find("shell");
-    const auto fuelIt = root.find("fuel");
-    const auto starIt = root.find("star");
-    const auto resIt = root.find("result");
-    if (shellIt == root.end() || fuelIt == root.end() ||
-        starIt == root.end() || resIt == root.end()) {
+    const JsonVal shellVal = root["shell"];
+    const JsonVal fuelVal = root["fuel"];
+    const JsonVal starVal = root["star"];
+    const JsonVal resVal = root["result"];
+    if (!shellVal || !fuelVal || !starVal || !resVal) {
       return failParse("invalid firework_rocket fields");
     }
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialFireworkRocket;
-    if (!parseIngredientNode(shellIt->second, rec.shellIngredient, outError) ||
-        !parseIngredientNode(fuelIt->second, rec.fuelIngredient, outError) ||
-        !parseIngredientNode(starIt->second, rec.starIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(shellVal, rec.shellIngredient, outError) ||
+        !parseIngredientNode(fuelVal, rec.fuelIngredient, outError) ||
+        !parseIngredientNode(starVal, rec.starIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1310,35 +1285,32 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_firework_star") {
-    const auto shapesIt = root.find("shapes");
-    const auto trailIt = root.find("trail");
-    const auto twinkleIt = root.find("twinkle");
-    const auto fuelIt = root.find("fuel");
-    const auto dyeIt = root.find("dye");
-    const auto resIt = root.find("result");
-    if (shapesIt == root.end() || !shapesIt->second.is<picojson::object>() ||
-        trailIt == root.end() || twinkleIt == root.end() ||
-        fuelIt == root.end() || dyeIt == root.end() || resIt == root.end()) {
+    const JsonVal shapesVal = root["shapes"];
+    const JsonVal trailVal = root["trail"];
+    const JsonVal twinkleVal = root["twinkle"];
+    const JsonVal fuelVal = root["fuel"];
+    const JsonVal dyeVal = root["dye"];
+    const JsonVal resVal = root["result"];
+    if (!shapesVal.isObject() || !trailVal || !twinkleVal || !fuelVal ||
+        !dyeVal || !resVal) {
       return failParse("invalid firework_star fields");
     }
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialFireworkStar;
-    for (const auto &[shapeName, shapeVal] :
-         shapesIt->second.get<picojson::object>()) {
+    for (const auto [shapeName, shapeVal] : shapesVal.entries()) {
       if (!isValidFireworkShape(shapeName))
-        return failParse("unknown firework shape: " + shapeName);
+        return failParse("unknown firework shape: " + std::string(shapeName));
       RecipeIngredient ing;
       if (!parseIngredientNode(shapeVal, ing, outError))
         return failParse(outError);
-      rec.fireworkShapes.emplace(shapeName, std::move(ing));
+      rec.fireworkShapes.emplace(std::string(shapeName), std::move(ing));
     }
-    if (!parseIngredientNode(trailIt->second, rec.trailIngredient, outError) ||
-        !parseIngredientNode(twinkleIt->second, rec.twinkleIngredient,
-                             outError) ||
-        !parseIngredientNode(fuelIt->second, rec.fuelIngredient, outError) ||
-        !parseIngredientNode(dyeIt->second, rec.dyeIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(trailVal, rec.trailIngredient, outError) ||
+        !parseIngredientNode(twinkleVal, rec.twinkleIngredient, outError) ||
+        !parseIngredientNode(fuelVal, rec.fuelIngredient, outError) ||
+        !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1347,17 +1319,17 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_firework_star_fade") {
-    const auto tgtIt = root.find("target");
-    const auto dyeIt = root.find("dye");
-    const auto resIt = root.find("result");
-    if (tgtIt == root.end() || dyeIt == root.end() || resIt == root.end())
+    const JsonVal tgtVal = root["target"];
+    const JsonVal dyeVal = root["dye"];
+    const JsonVal resVal = root["result"];
+    if (!tgtVal || !dyeVal || !resVal)
       return failParse("invalid firework_star_fade fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialFireworkStarFade;
-    if (!parseIngredientNode(tgtIt->second, rec.targetIngredient, outError) ||
-        !parseIngredientNode(dyeIt->second, rec.dyeIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
+        !parseIngredientNode(dyeVal, rec.dyeIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1366,17 +1338,17 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_mapextending") {
-    const auto mapIt = root.find("map");
-    const auto matIt = root.find("material");
-    const auto resIt = root.find("result");
-    if (mapIt == root.end() || matIt == root.end() || resIt == root.end())
+    const JsonVal mapVal = root["map"];
+    const JsonVal matVal = root["material"];
+    const JsonVal resVal = root["result"];
+    if (!mapVal || !matVal || !resVal)
       return failParse("invalid mapextending fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialMapExtending;
-    if (!parseIngredientNode(mapIt->second, rec.imbueSource, outError) ||
-        !parseIngredientNode(matIt->second, rec.imbueMaterial, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(mapVal, rec.imbueSource, outError) ||
+        !parseIngredientNode(matVal, rec.imbueMaterial, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1385,17 +1357,17 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:crafting_special_shielddecoration") {
-    const auto banIt = root.find("banner");
-    const auto tgtIt = root.find("target");
-    const auto resIt = root.find("result");
-    if (banIt == root.end() || tgtIt == root.end() || resIt == root.end())
+    const JsonVal banVal = root["banner"];
+    const JsonVal tgtVal = root["target"];
+    const JsonVal resVal = root["result"];
+    if (!banVal || !tgtVal || !resVal)
       return failParse("invalid shielddecoration fields");
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingSpecialShieldDecoration;
-    if (!parseIngredientNode(banIt->second, rec.bannerIngredient, outError) ||
-        !parseIngredientNode(tgtIt->second, rec.targetIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(banVal, rec.bannerIngredient, outError) ||
+        !parseIngredientNode(tgtVal, rec.targetIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     craftingRecipes_.push_back(std::move(rec));
@@ -1405,9 +1377,9 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
 
   if (type == "minecraft:smelting" || type == "minecraft:blasting" ||
       type == "minecraft:smoking" || type == "minecraft:campfire_cooking") {
-    const auto ingIt = root.find("ingredient");
-    const auto resIt = root.find("result");
-    if (ingIt == root.end() || resIt == root.end())
+    const JsonVal ingVal = root["ingredient"];
+    const JsonVal resVal = root["result"];
+    if (!ingVal || !resVal)
       return failParse("invalid cooking recipe fields");
     CookingRecipe rec;
     rec.id = normId;
@@ -1420,28 +1392,24 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     else
       rec.kind = RecipeKind::CampfireCooking;
     rec.cookingTime = (rec.kind == RecipeKind::Smelting) ? 200 : 100;
-    if (const auto expIt = root.find("experience"); expIt != root.end()) {
-      if (!expIt->second.is<double>())
-        return failParse("invalid experience");
-      const double experience = expIt->second.get<double>();
-      if (!std::isfinite(experience) || experience < 0 ||
-          experience > std::numeric_limits<float>::max()) {
+    if (const JsonVal expVal = root["experience"]) {
+      const auto experience = expVal.tryDouble();
+      if (!experience || *experience < 0 ||
+          *experience > std::numeric_limits<float>::max()) {
         return failParse("invalid experience");
       }
-      rec.experience = static_cast<float>(experience);
+      rec.experience = static_cast<float>(*experience);
     }
-    if (const auto timeIt = root.find("cookingtime"); timeIt != root.end()) {
-      if (!timeIt->second.is<double>())
-        return failParse("invalid cookingtime");
-      const double cookingTime = timeIt->second.get<double>();
-      if (!std::isfinite(cookingTime) || cookingTime < 0 ||
-          cookingTime > std::numeric_limits<int>::max()) {
+    if (const JsonVal timeVal = root["cookingtime"]) {
+      const auto cookingTime = timeVal.tryDouble();
+      if (!cookingTime || *cookingTime < 0 ||
+          *cookingTime > std::numeric_limits<int>::max()) {
         return failParse("invalid cookingtime");
       }
-      rec.cookingTime = std::max(1, static_cast<int>(cookingTime));
+      rec.cookingTime = std::max(1, static_cast<int>(*cookingTime));
     }
-    if (!parseIngredientNode(ingIt->second, rec.ingredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(ingVal, rec.ingredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     cookingRecipes_.push_back(std::move(rec));
@@ -1450,14 +1418,14 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:stonecutting") {
-    const auto ingIt = root.find("ingredient");
-    const auto resIt = root.find("result");
-    if (ingIt == root.end() || resIt == root.end())
+    const JsonVal ingVal = root["ingredient"];
+    const JsonVal resVal = root["result"];
+    if (!ingVal || !resVal)
       return failParse("invalid stonecutting fields");
     StonecutterRecipe rec;
     rec.id = normId;
-    if (!parseIngredientNode(ingIt->second, rec.ingredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(ingVal, rec.ingredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
     stonecutterRecipes_.push_back(std::move(rec));
@@ -1466,26 +1434,26 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:smithing_transform") {
-    const auto baseIt = root.find("base");
-    const auto resIt = root.find("result");
-    if (baseIt == root.end() || resIt == root.end())
+    const JsonVal baseVal = root["base"];
+    const JsonVal resVal = root["result"];
+    if (!baseVal || !resVal)
       return failParse("invalid smithing_transform fields");
     SmithingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::SmithingTransform;
-    if (!parseIngredientNode(baseIt->second, rec.baseIngredient, outError) ||
-        !parseResultNode(resIt->second, rec.result, outError)) {
+    if (!parseIngredientNode(baseVal, rec.baseIngredient, outError) ||
+        !parseResultNode(resVal, rec.result, outError)) {
       return failParse(outError);
     }
-    if (const auto tmplIt = root.find("template"); tmplIt != root.end()) {
+    if (const JsonVal tmplVal = root["template"]) {
       RecipeIngredient ing;
-      if (!parseIngredientNode(tmplIt->second, ing, outError))
+      if (!parseIngredientNode(tmplVal, ing, outError))
         return failParse(outError);
       rec.templateIngredient = std::move(ing);
     }
-    if (const auto addIt = root.find("addition"); addIt != root.end()) {
+    if (const JsonVal addVal = root["addition"]) {
       RecipeIngredient ing;
-      if (!parseIngredientNode(addIt->second, ing, outError))
+      if (!parseIngredientNode(addVal, ing, outError))
         return failParse(outError);
       rec.additionIngredient = std::move(ing);
     }
@@ -1495,13 +1463,11 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   }
 
   if (type == "minecraft:smithing_trim") {
-    const auto tmplIt = root.find("template");
-    const auto baseIt = root.find("base");
-    const auto addIt = root.find("addition");
-    const auto patIt = root.find("pattern");
-    if (tmplIt == root.end() || baseIt == root.end() ||
-        addIt == root.end() || patIt == root.end() ||
-        !patIt->second.is<std::string>()) {
+    const JsonVal tmplVal = root["template"];
+    const JsonVal baseVal = root["base"];
+    const JsonVal addVal = root["addition"];
+    const JsonVal patVal = root["pattern"];
+    if (!tmplVal || !baseVal || !addVal || !patVal.isString()) {
       return failParse("invalid smithing_trim fields");
     }
     SmithingRecipe rec;
@@ -1509,14 +1475,14 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     rec.kind = RecipeKind::SmithingTrim;
     RecipeIngredient tmplIng;
     RecipeIngredient addIng;
-    if (!parseIngredientNode(tmplIt->second, tmplIng, outError) ||
-        !parseIngredientNode(baseIt->second, rec.baseIngredient, outError) ||
-        !parseIngredientNode(addIt->second, addIng, outError)) {
+    if (!parseIngredientNode(tmplVal, tmplIng, outError) ||
+        !parseIngredientNode(baseVal, rec.baseIngredient, outError) ||
+        !parseIngredientNode(addVal, addIng, outError)) {
       return failParse(outError);
     }
     rec.templateIngredient = std::move(tmplIng);
     rec.additionIngredient = std::move(addIng);
-    rec.pattern = normalizeId(patIt->second.get<std::string>());
+    rec.pattern = normalizeId(patVal.asStringView());
     if (rec.pattern.empty())
       return failParse("empty smithing_trim pattern");
     smithingRecipes_.push_back(std::move(rec));

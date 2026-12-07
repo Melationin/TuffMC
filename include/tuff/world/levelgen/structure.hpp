@@ -5,6 +5,7 @@
 // `StructureStart`、`StructurePiece` 与 24×24×24 高斯核地形适应节点 `Beardifier`。
 // 全部结构与结构集参数均从游戏资源文件（`assets/worldgen26_1/structure*`）加载，不硬编码配置表。
 
+#include "tuff/core/json.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/level/chunk_lifecycle.hpp"
@@ -23,10 +24,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace picojson {
-class value;
-}
 
 namespace tuff {
 // 结构缓存挂在 BaseChunk::structureStartsRaw() 的不透明指针上；此处只前置声明，
@@ -623,9 +620,8 @@ private:
       ringPositions_;
 };
 
-StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
+StructureDefinition parseStructureDefinitionJson(JsonVal v,
                                                  std::string_view id);
-StructureSetDefinition parseStructureSetJson(const picojson::value &v,
-                                             std::string_view id);
+StructureSetDefinition parseStructureSetJson(JsonVal v, std::string_view id);
 
 } // namespace tuff::worldgen

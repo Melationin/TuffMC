@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/structure.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block_nbt_codec.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
@@ -37,41 +37,40 @@ std::string normId(std::string_view id) {
   return "minecraft:" + std::string(id);
 }
 
-const picojson::object &asObj(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<picojson::object>())
+JsonVal asObj(JsonVal v, std::string_view ctx) {
+  if (!v.isObject())
     throw std::runtime_error("Expected object in " + std::string(ctx));
-  return v.get<picojson::object>();
+  return v;
 }
 
-const picojson::value &req(const picojson::object &obj, const char *key,
-                           std::string_view ctx) {
-  auto it = obj.find(key);
-  if (it == obj.end())
+JsonVal req(JsonVal obj, const char *key, std::string_view ctx) {
+  JsonVal val = obj[key];
+  if (!val)
     throw std::runtime_error("Missing '" + std::string(key) + "' in " +
                              std::string(ctx));
-  return it->second;
+  return val;
 }
 
-double asNum(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<double>())
+double asNum(JsonVal v, std::string_view ctx) {
+  if (!v.isNumber())
     throw std::runtime_error("Expected number in " + std::string(ctx));
-  return v.get<double>();
+  return v.asDouble();
 }
 
-int asInt(const picojson::value &v, std::string_view ctx) {
+int asInt(JsonVal v, std::string_view ctx) {
   return static_cast<int>(asNum(v, ctx));
 }
 
-bool asBoolVal(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<bool>())
+bool asBoolVal(JsonVal v, std::string_view ctx) {
+  if (!v.isBool())
     throw std::runtime_error("Expected bool in " + std::string(ctx));
-  return v.get<bool>();
+  return v.asBool();
 }
 
-std::string asStr(const picojson::value &v, std::string_view ctx) {
-  if (!v.is<std::string>())
+std::string asStr(JsonVal v, std::string_view ctx) {
+  if (!v.isString())
     throw std::runtime_error("Expected string in " + std::string(ctx));
-  return v.get<std::string>();
+  return v.asString();
 }
 
 double fastInvSqrt(double x) noexcept {
@@ -135,9 +134,9 @@ int evaluateSpread(SpreadType type, RandomSource &rng, int limit) {
   return rng.nextInt(limit);
 }
 
-StructureDefinition::PoolAliasEntry parsePoolAlias(const picojson::value &v,
+StructureDefinition::PoolAliasEntry parsePoolAlias(JsonVal v,
                                                    std::string_view ctx) {
-  const auto &obj = asObj(v, ctx);
+  const JsonVal obj = asObj(v, ctx);
   const std::string type = normId(asStr(req(obj, "type", ctx), ctx));
   StructureDefinition::PoolAliasEntry out;
   if (type == "minecraft:direct") {
@@ -147,27 +146,27 @@ StructureDefinition::PoolAliasEntry parsePoolAlias(const picojson::value &v,
   } else if (type == "minecraft:random") {
     out.kind = StructureDefinition::PoolAliasEntry::Kind::Random;
     out.alias = normId(asStr(req(obj, "alias", ctx), ctx));
-    const auto &targets = req(obj, "targets", ctx);
-    if (!targets.is<picojson::array>())
+    const JsonVal targets = req(obj, "targets", ctx);
+    if (!targets.isArray())
       throw std::runtime_error("Expected targets array in " + std::string(ctx));
-    for (const auto &t : targets.get<picojson::array>()) {
-      const auto &to = asObj(t, ctx);
+    for (JsonVal t : targets.items()) {
+      const JsonVal to = asObj(t, ctx);
       out.weighted.push_back(
           {normId(asStr(req(to, "data", ctx), ctx)),
            asInt(req(to, "weight", ctx), ctx)});
     }
   } else if (type == "minecraft:random_group") {
     out.kind = StructureDefinition::PoolAliasEntry::Kind::RandomGroup;
-    const auto &groups = req(obj, "groups", ctx);
-    if (!groups.is<picojson::array>())
+    const JsonVal groups = req(obj, "groups", ctx);
+    if (!groups.isArray())
       throw std::runtime_error("Expected groups array in " + std::string(ctx));
-    for (const auto &g : groups.get<picojson::array>()) {
-      const auto &go = asObj(g, ctx);
+    for (JsonVal g : groups.items()) {
+      const JsonVal go = asObj(g, ctx);
       StructureDefinition::PoolAliasEntry::GroupEntry ge;
       ge.weight = asInt(req(go, "weight", ctx), ctx);
-      const auto &dataArr = req(go, "data", ctx);
-      if (dataArr.is<picojson::array>()) {
-        for (const auto &sub : dataArr.get<picojson::array>())
+      const JsonVal dataArr = req(go, "data", ctx);
+      if (dataArr.isArray()) {
+        for (JsonVal sub : dataArr.items())
           ge.entries.push_back(parsePoolAlias(sub, ctx));
       }
       out.groups.push_back(std::move(ge));
@@ -835,9 +834,9 @@ bool ChunkGeneratorStructureState::hasStructureChunkInRange(
   return false;
 }
 
-StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
+StructureDefinition parseStructureDefinitionJson(JsonVal v,
                                                  std::string_view id) {
-  const auto &obj = asObj(v, id);
+  const JsonVal obj = asObj(v, id);
   StructureDefinition def;
   def.id = normId(id);
   const std::string type = normId(asStr(req(obj, "type", id), id));
@@ -879,14 +878,14 @@ StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
                              std::string(id));
   }
 
-  const auto &biomesVal = req(obj, "biomes", id);
-  if (biomesVal.is<std::string>()) {
-    const std::string s = biomesVal.get<std::string>();
+  const JsonVal biomesVal = req(obj, "biomes", id);
+  if (biomesVal.isString()) {
+    const std::string s = biomesVal.asString();
     def.biomeSelectors.push_back(
         (!s.empty() && s.front() == '#') ? ("#" + normId(s.substr(1)))
                                          : normId(s));
-  } else if (biomesVal.is<picojson::array>()) {
-    for (const auto &el : biomesVal.get<picojson::array>()) {
+  } else if (biomesVal.isArray()) {
+    for (JsonVal el : biomesVal.items()) {
       const std::string s = asStr(el, id);
       def.biomeSelectors.push_back(
           (!s.empty() && s.front() == '#') ? ("#" + normId(s.substr(1)))
@@ -894,58 +893,54 @@ StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
     }
   }
   def.step = parseDecorationStep(asStr(req(obj, "step", id), id));
-  if (auto it = obj.find("terrain_adaptation"); it != obj.end())
-    def.terrainAdjustment = parseTerrainAdjustment(asStr(it->second, id));
+  if (JsonVal x = obj["terrain_adaptation"])
+    def.terrainAdjustment = parseTerrainAdjustment(asStr(x, id));
 
   if (def.type == StructureType::Jigsaw) {
     def.startPool = normId(asStr(req(obj, "start_pool", id), id));
-    if (auto it = obj.find("start_jigsaw_name"); it != obj.end())
-      def.startJigsawName = normId(asStr(it->second, id));
+    if (JsonVal x = obj["start_jigsaw_name"])
+      def.startJigsawName = normId(asStr(x, id));
     def.size = asInt(req(obj, "size", id), id);
     def.startHeight = parseHeightProviderJson(req(obj, "start_height", id), id);
     def.useExpansionHack =
         asBoolVal(req(obj, "use_expansion_hack", id), id);
-    if (auto it = obj.find("project_start_to_heightmap"); it != obj.end()) {
-      def.projectStartToHeightmap =
-          parseHeightmapTypeStr(asStr(it->second, id));
+    if (JsonVal x = obj["project_start_to_heightmap"]) {
+      def.projectStartToHeightmap = parseHeightmapTypeStr(asStr(x, id));
     }
-    if (auto it = obj.find("max_distance_from_center"); it != obj.end()) {
-      if (it->second.is<double>()) {
-        def.maxDistanceHorizontal = asInt(it->second, id);
+    if (JsonVal md = obj["max_distance_from_center"]) {
+      if (md.isNumber()) {
+        def.maxDistanceHorizontal = asInt(md, id);
         def.maxDistanceVertical = def.maxDistanceHorizontal;
-      } else if (it->second.is<picojson::object>()) {
-        const auto &md = it->second.get<picojson::object>();
+      } else if (md.isObject()) {
         def.maxDistanceHorizontal = asInt(req(md, "horizontal", id), id);
-        if (auto vit = md.find("vertical"); vit != md.end())
-          def.maxDistanceVertical = asInt(vit->second, id);
+        if (JsonVal vVal = md["vertical"])
+          def.maxDistanceVertical = asInt(vVal, id);
       }
     }
-    if (auto it = obj.find("dimension_padding"); it != obj.end()) {
-      if (it->second.is<double>()) {
-        def.dimensionPaddingBottom = asInt(it->second, id);
+    if (JsonVal dp = obj["dimension_padding"]) {
+      if (dp.isNumber()) {
+        def.dimensionPaddingBottom = asInt(dp, id);
         def.dimensionPaddingTop = def.dimensionPaddingBottom;
-      } else if (it->second.is<picojson::object>()) {
-        const auto &dp = it->second.get<picojson::object>();
-        if (auto bit = dp.find("bottom"); bit != dp.end())
-          def.dimensionPaddingBottom = asInt(bit->second, id);
-        if (auto tit = dp.find("top"); tit != dp.end())
-          def.dimensionPaddingTop = asInt(tit->second, id);
+      } else if (dp.isObject()) {
+        if (JsonVal bVal = dp["bottom"])
+          def.dimensionPaddingBottom = asInt(bVal, id);
+        if (JsonVal tVal = dp["top"])
+          def.dimensionPaddingTop = asInt(tVal, id);
       }
     }
-    if (auto it = obj.find("liquid_settings"); it != obj.end()) {
-      if (asStr(it->second, id) == "ignore_waterlogging")
+    if (JsonVal ls = obj["liquid_settings"]) {
+      if (asStr(ls, id) == "ignore_waterlogging")
         def.liquidSettings = LiquidSettings::IgnoreWaterlogging;
     }
-    if (auto it = obj.find("pool_aliases");
-        it != obj.end() && it->second.is<picojson::array>()) {
-      for (const auto &al : it->second.get<picojson::array>())
+    if (JsonVal pa = obj["pool_aliases"]; pa && pa.isArray()) {
+      for (JsonVal al : pa.items())
         def.poolAliases.push_back(parsePoolAlias(al, id));
     }
   } else if (def.type == StructureType::NetherFossil) {
     def.fossilHeight = parseHeightProviderJson(req(obj, "height", id), id);
   } else if (def.type == StructureType::Shipwreck) {
-    if (auto it = obj.find("is_beached"); it != obj.end())
-      def.isBeached = asBoolVal(it->second, id);
+    if (JsonVal x = obj["is_beached"])
+      def.isBeached = asBoolVal(x, id);
   } else if (def.type == StructureType::OceanRuin) {
     def.oceanRuinTemp = asStr(req(obj, "biome_temp", id), id);
     def.largeProbability =
@@ -953,13 +948,12 @@ StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
     def.clusterProbability =
         static_cast<float>(asNum(req(obj, "cluster_probability", id), id));
   } else if (def.type == StructureType::Mineshaft) {
-    if (auto it = obj.find("mineshaft_type"); it != obj.end())
-      def.mineshaftType = asStr(it->second, id);
+    if (JsonVal x = obj["mineshaft_type"])
+      def.mineshaftType = asStr(x, id);
   } else if (def.type == StructureType::RuinedPortal) {
-    if (auto it = obj.find("setups");
-        it != obj.end() && it->second.is<picojson::array>()) {
-      for (const auto &s : it->second.get<picojson::array>()) {
-        const auto &so = asObj(s, id);
+    if (JsonVal setups = obj["setups"]; setups && setups.isArray()) {
+      for (JsonVal s : setups.items()) {
+        const JsonVal so = asObj(s, id);
         StructureDefinition::RuinedPortalSetup rp;
         rp.placement = asStr(req(so, "placement", id), id);
         rp.airPocketProbability = static_cast<float>(
@@ -979,30 +973,29 @@ StructureDefinition parseStructureDefinitionJson(const picojson::value &v,
   return def;
 }
 
-StructureSetDefinition parseStructureSetJson(const picojson::value &v,
-                                             std::string_view id) {
-  const auto &obj = asObj(v, id);
+StructureSetDefinition parseStructureSetJson(JsonVal v, std::string_view id) {
+  const JsonVal obj = asObj(v, id);
   StructureSetDefinition out;
   out.id = normId(id);
 
-  const auto &arr = req(obj, "structures", id);
-  if (!arr.is<picojson::array>())
+  const JsonVal arr = req(obj, "structures", id);
+  if (!arr.isArray())
     throw std::runtime_error("Expected structures array in " + std::string(id));
-  for (const auto &el : arr.get<picojson::array>()) {
-    const auto &eo = asObj(el, id);
+  for (JsonVal el : arr.items()) {
+    const JsonVal eo = asObj(el, id);
     out.structures.push_back(
         {normId(asStr(req(eo, "structure", id), id)),
          asInt(req(eo, "weight", id), id)});
   }
 
-  const auto &p = asObj(req(obj, "placement", id), id);
+  const JsonVal p = asObj(req(obj, "placement", id), id);
   const std::string ptype = normId(asStr(req(p, "type", id), id));
-  if (auto it = p.find("salt"); it != p.end())
-    out.placement.salt = asInt(it->second, id);
-  if (auto it = p.find("frequency"); it != p.end())
-    out.placement.frequency = static_cast<float>(asNum(it->second, id));
-  if (auto it = p.find("frequency_reduction_method"); it != p.end()) {
-    const std::string m = asStr(it->second, id);
+  if (JsonVal x = p["salt"])
+    out.placement.salt = asInt(x, id);
+  if (JsonVal x = p["frequency"])
+    out.placement.frequency = static_cast<float>(asNum(x, id));
+  if (JsonVal x = p["frequency_reduction_method"]) {
+    const std::string m = asStr(x, id);
     if (m == "legacy_type_1")
       out.placement.frequencyReductionMethod =
           FrequencyReductionMethod::LegacyType1;
@@ -1016,17 +1009,13 @@ StructureSetDefinition parseStructureSetJson(const picojson::value &v,
       out.placement.frequencyReductionMethod =
           FrequencyReductionMethod::Default;
   }
-  if (auto it = p.find("locate_offset");
-      it != p.end() && it->second.is<picojson::array>()) {
-    const auto &a = it->second.get<picojson::array>();
+  if (JsonVal a = p["locate_offset"]; a && a.isArray()) {
     if (a.size() == 3) {
-      out.placement.locateOffset = Pos{asInt(a[0], id), asInt(a[1], id),
-                                       asInt(a[2], id)};
+      out.placement.locateOffset = Pos{asInt(a.at(0), id), asInt(a.at(1), id),
+                                       asInt(a.at(2), id)};
     }
   }
-  if (auto it = p.find("exclusion_zone");
-      it != p.end() && it->second.is<picojson::object>()) {
-    const auto &ez = it->second.get<picojson::object>();
+  if (JsonVal ez = p["exclusion_zone"]; ez && ez.isObject()) {
     out.placement.exclusionZone = ExclusionZoneConfig{
         normId(asStr(req(ez, "other_set", id), id)),
         asInt(req(ez, "chunk_count", id), id),
@@ -1037,10 +1026,10 @@ StructureSetDefinition parseStructureSetJson(const picojson::value &v,
     out.placement.kind = StructurePlacementKind::RandomSpread;
     out.placement.spacing = asInt(req(p, "spacing", id), id);
     out.placement.separation = asInt(req(p, "separation", id), id);
-    if (auto it = p.find("spread_type"); it != p.end()) {
+    if (JsonVal x = p["spread_type"]) {
       out.placement.spreadType =
-          asStr(it->second, id) == "triangular" ? SpreadType::Triangular
-                                                : SpreadType::Linear;
+          asStr(x, id) == "triangular" ? SpreadType::Triangular
+                                       : SpreadType::Linear;
     }
   } else if (ptype == "minecraft:concentric_rings") {
     out.placement.kind = StructurePlacementKind::ConcentricRings;

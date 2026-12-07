@@ -1,6 +1,6 @@
 #include "tuff/world/levelgen/feature.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/level/world.hpp"
@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -2042,11 +2043,13 @@ const ConfiguredFeature *resolveTreeConfiguredFeature(const World &world,
   std::ifstream in(jsonPath, std::ios::binary);
   if (!in.is_open())
     return nullptr;
-  picojson::value parsed;
-  const std::string err = picojson::parse(parsed, in);
-  if (!err.empty())
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  std::string err;
+  const JsonDoc parsed = JsonDoc::parse(text, &err);
+  if (!parsed || !err.empty())
     return nullptr;
-  ConfiguredFeaturePtr feat = parseConfiguredFeatureJson(parsed, id);
+  ConfiguredFeaturePtr feat = parseConfiguredFeatureJson(parsed.root(), id);
   const ConfiguredFeature *ptr = feat.get();
   cache.emplace(key, std::move(feat));
   return ptr;

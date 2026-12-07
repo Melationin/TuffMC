@@ -4,6 +4,7 @@
 // 所有放置修饰器与地物配置均从 `assets/worldgen26_1/{placed_feature,configured_feature}`
 // 实时解析加载，驱动 11 个装饰阶段（`applyBiomeDecoration`）逐区块生成矿物、泉水、植物、树木、黑曜石柱与冻顶。
 
+#include "tuff/core/json.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
@@ -22,10 +23,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace picojson {
-class value;
-}
 
 namespace tuff {
 class Random;
@@ -698,10 +695,8 @@ std::vector<StepFeatureData>
 buildFeaturesPerStep(const WorldgenRegistries &registries,
                      const std::vector<std::string> &possibleBiomes);
 
-PlacedFeaturePtr parsePlacedFeatureJson(const picojson::value &v,
-                                        std::string_view id);
-ConfiguredFeaturePtr parseConfiguredFeatureJson(const picojson::value &v,
-                                                std::string_view id);
+PlacedFeaturePtr parsePlacedFeatureJson(JsonVal v, std::string_view id);
+ConfiguredFeaturePtr parseConfiguredFeatureJson(JsonVal v, std::string_view id);
 
 namespace feature_detail {
 BlockState regionGetBlockState(const WorldGenRegion &region, int x, int y,

@@ -25,7 +25,7 @@
 #include "tuff/world/levelgen/structure.hpp"
 #include "tuff/world/levelgen/worldgen_scheduler.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -492,23 +492,19 @@ loadStructureTagFileEntries(const std::filesystem::path &path) {
     return std::nullopt;
   std::string jsonText((std::istreambuf_iterator<char>(in)),
                        std::istreambuf_iterator<char>());
-  picojson::value root;
-  const std::string err = picojson::parse(root, jsonText);
-  if (!err.empty() || !root.is<picojson::object>())
+  JsonDoc doc = JsonDoc::parse(jsonText);
+  if (!doc || !doc.root().isObject())
     return std::nullopt;
-  const auto &obj = root.get<picojson::object>();
-  const auto it = obj.find("values");
-  if (it == obj.end() || !it->second.is<picojson::array>())
+  JsonVal values = doc.root()["values"];
+  if (!values.isArray())
     return std::vector<std::string>{};
   std::vector<std::string> raw;
-  for (const auto &entry : it->second.get<picojson::array>()) {
-    if (entry.is<std::string>()) {
-      raw.push_back(entry.get<std::string>());
-    } else if (entry.is<picojson::object>()) {
-      const auto &eo = entry.get<picojson::object>();
-      if (auto idIt = eo.find("id");
-          idIt != eo.end() && idIt->second.is<std::string>()) {
-        raw.push_back(idIt->second.get<std::string>());
+  for (JsonVal entry : values.items()) {
+    if (entry.isString()) {
+      raw.push_back(entry.asString());
+    } else if (entry.isObject()) {
+      if (JsonVal idVal = entry["id"]; idVal.isString()) {
+        raw.push_back(idVal.asString());
       }
     }
   }

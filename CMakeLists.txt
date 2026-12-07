@@ -277,6 +277,7 @@ add_library(tuff_core
   src/world/block/redstone/consumers.cpp
   src/core/shapes.cpp
   src/core/nbt.cpp
+  src/core/json.cpp
   src/core/asset_locator.cpp
   src/world/level/saved_data.cpp
   src/world/level/player_data_storage.cpp
@@ -340,7 +341,8 @@ add_library(tuff_core
   src/commands/builtin/world_border_and_pack_commands.cpp
   src/commands/builtin/scoreboard_and_data_commands.cpp
   vendor/lz4/lz4.c
-  vendor/lz4/xxhash.c)
+  vendor/lz4/xxhash.c
+  vendor/yyjson/yyjson.c)
 set_source_files_properties(src/world/light/optical.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
 set_source_files_properties(src/world/block/blocks.cpp PROPERTIES
@@ -362,7 +364,11 @@ set_source_files_properties(
 set_source_files_properties(
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c
+  vendor/yyjson/yyjson.c
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(
+  vendor/yyjson/yyjson.c
+  PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
 set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
 target_include_directories(tuff_core PUBLIC include PRIVATE src)

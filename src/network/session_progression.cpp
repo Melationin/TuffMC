@@ -1,6 +1,6 @@
 #include "tuff/network/session_progression.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -58,15 +58,15 @@ std::string trimAscii(std::string_view sv) {
   return std::string(sv.substr(start, end - start));
 }
 
-bool parseIngredientSpec(const picojson::value &v, RecipeIngredient &outIng,
+bool parseIngredientSpec(JsonVal v, RecipeIngredient &outIng,
                          SlotDisplay &outDisplay,
                          RecipeIngredientWire &outWire) {
   outIng = RecipeIngredient{};
   outDisplay = SlotDisplay::empty();
   outWire = RecipeIngredientWire{};
 
-  if (v.is<std::string>()) {
-    const std::string &s = v.get<std::string>();
+  if (v.isString()) {
+    const std::string_view s = v.asStringView();
     if (s.empty())
       return false;
     if (s.front() == '#') {
@@ -83,27 +83,24 @@ bool parseIngredientSpec(const picojson::value &v, RecipeIngredient &outIng,
     return true;
   }
 
-  if (v.is<picojson::array>()) {
+  if (v.isArray()) {
     std::vector<SlotDisplay> children;
-    for (const auto &el : v.get<picojson::array>()) {
-      if (el.is<std::string>()) {
-        const std::string itemId = normalizeId(el.get<std::string>());
+    for (JsonVal el : v.items()) {
+      if (el.isString()) {
+        const std::string itemId = normalizeId(el.asStringView());
         if (!itemId.empty()) {
           outIng.itemIds.push_back(itemId);
           outWire.items.push_back(itemId);
           children.push_back(SlotDisplay::item(itemId));
         }
-      } else if (el.is<picojson::object>()) {
-        const auto &obj = el.get<picojson::object>();
-        if (auto it = obj.find("item");
-            it != obj.end() && it->second.is<std::string>()) {
-          const std::string itemId = normalizeId(it->second.get<std::string>());
+      } else if (el.isObject()) {
+        if (JsonVal itemVal = el["item"]; itemVal.isString()) {
+          const std::string itemId = normalizeId(itemVal.asStringView());
           outIng.itemIds.push_back(itemId);
           outWire.items.push_back(itemId);
           children.push_back(SlotDisplay::item(itemId));
-        } else if (auto tit = obj.find("tag");
-                   tit != obj.end() && tit->second.is<std::string>()) {
-          const std::string tagId = normalizeId(tit->second.get<std::string>());
+        } else if (JsonVal tagVal = el["tag"]; tagVal.isString()) {
+          const std::string tagId = normalizeId(tagVal.asStringView());
           outIng.tagIds.push_back(tagId);
           children.push_back(SlotDisplay::itemTag(tagId));
         }
@@ -121,19 +118,16 @@ bool parseIngredientSpec(const picojson::value &v, RecipeIngredient &outIng,
     return true;
   }
 
-  if (v.is<picojson::object>()) {
-    const auto &obj = v.get<picojson::object>();
-    if (auto it = obj.find("item");
-        it != obj.end() && it->second.is<std::string>()) {
-      const std::string itemId = normalizeId(it->second.get<std::string>());
+  if (v.isObject()) {
+    if (JsonVal itemVal = v["item"]; itemVal.isString()) {
+      const std::string itemId = normalizeId(itemVal.asStringView());
       outIng.itemIds.push_back(itemId);
       outDisplay = SlotDisplay::item(itemId);
       outWire.items.push_back(itemId);
       return true;
     }
-    if (auto it = obj.find("tag");
-        it != obj.end() && it->second.is<std::string>()) {
-      const std::string tagId = normalizeId(it->second.get<std::string>());
+    if (JsonVal tagVal = v["tag"]; tagVal.isString()) {
+      const std::string tagId = normalizeId(tagVal.asStringView());
       outIng.tagIds.push_back(tagId);
       outDisplay = SlotDisplay::itemTag(tagId);
       outWire.tag = tagId;
@@ -143,12 +137,12 @@ bool parseIngredientSpec(const picojson::value &v, RecipeIngredient &outIng,
   return false;
 }
 
-bool parseResultDisplay(const picojson::value &v, SlotDisplay &outDisplay,
+bool parseResultDisplay(JsonVal v, SlotDisplay &outDisplay,
                         ItemStack &outStack) {
   outDisplay = SlotDisplay::empty();
   outStack = ItemStack{};
-  if (v.is<std::string>()) {
-    const std::string itemId = normalizeId(v.get<std::string>());
+  if (v.isString()) {
+    const std::string itemId = normalizeId(v.asStringView());
     if (itemByName(itemId) != nullptr) {
       outStack = itemStack(itemId, 1);
       outDisplay = SlotDisplay::stack(outStack);
@@ -157,17 +151,15 @@ bool parseResultDisplay(const picojson::value &v, SlotDisplay &outDisplay,
     }
     return true;
   }
-  if (!v.is<picojson::object>())
+  if (!v.isObject())
     return false;
-  const auto &obj = v.get<picojson::object>();
-  auto idIt = obj.find("id");
-  if (idIt == obj.end() || !idIt->second.is<std::string>())
+  JsonVal idVal = v["id"];
+  if (!idVal.isString())
     return false;
-  const std::string itemId = normalizeId(idIt->second.get<std::string>());
+  const std::string itemId = normalizeId(idVal.asStringView());
   int count = 1;
-  if (auto cntIt = obj.find("count");
-      cntIt != obj.end() && cntIt->second.is<double>()) {
-    count = std::max(1, static_cast<int>(cntIt->second.get<double>()));
+  if (JsonVal cntVal = v["count"]; cntVal.isNumber()) {
+    count = std::max(1, cntVal.asInt());
   }
   if (itemByName(itemId) != nullptr) {
     outStack = itemStack(itemId, count);
@@ -286,67 +278,59 @@ void RecipeDisplayCatalog::clear() {
 bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
                                           std::string_view jsonText,
                                           std::string *outError) {
-  picojson::value root;
   std::string err;
-  picojson::parse(root, jsonText.begin(), jsonText.end(), &err);
-  if (!err.empty() || !root.is<picojson::object>()) {
+  JsonDoc doc = JsonDoc::parse(jsonText, &err);
+  if (!doc || !doc.root().isObject()) {
     if (outError)
       *outError = err.empty() ? "recipe JSON must be an object" : err;
     return false;
   }
-  const auto &obj = root.get<picojson::object>();
-  const auto typeIt = obj.find("type");
-  if (typeIt == obj.end() || !typeIt->second.is<std::string>()) {
+  JsonVal obj = doc.root();
+  JsonVal typeVal = obj["type"];
+  if (!typeVal.isString()) {
     if (outError)
       *outError = "missing recipe type";
     return false;
   }
-  const std::string type = normalizeId(typeIt->second.get<std::string>());
+  const std::string type = normalizeId(typeVal.asStringView());
   std::string category;
-  if (auto catIt = obj.find("category");
-      catIt != obj.end() && catIt->second.is<std::string>()) {
-    category = catIt->second.get<std::string>();
+  if (JsonVal catVal = obj["category"]; catVal.isString()) {
+    category = catVal.asString();
   }
 
   RecipeDisplayCatalogEntry entry;
   entry.recipeId = normalizeId(recipeId);
   entry.displayEntry.category = categoryFromStrings(type, category);
-  if (auto grpIt = obj.find("group");
-      grpIt != obj.end() && grpIt->second.is<std::string>()) {
-    entry.groupName = grpIt->second.get<std::string>();
+  if (JsonVal grpVal = obj["group"]; grpVal.isString()) {
+    entry.groupName = grpVal.asString();
   }
-  if (auto notifIt = obj.find("show_notification");
-      notifIt != obj.end() && notifIt->second.is<bool>()) {
-    entry.showNotification = notifIt->second.get<bool>();
+  if (JsonVal notifVal = obj["show_notification"]; notifVal.isBool()) {
+    entry.showNotification = notifVal.asBool();
   }
 
   std::vector<RecipeIngredientWire> requirements;
   auto &disp = entry.displayEntry.display;
 
   if (type == "minecraft:crafting_shaped") {
-    const auto patIt = obj.find("pattern");
-    const auto keyIt = obj.find("key");
-    const auto resIt = obj.find("result");
-    if (patIt == obj.end() || !patIt->second.is<picojson::array>() ||
-        keyIt == obj.end() || !keyIt->second.is<picojson::object>() ||
-        resIt == obj.end()) {
+    JsonVal patVal = obj["pattern"];
+    JsonVal keyVal = obj["key"];
+    JsonVal resVal = obj["result"];
+    if (!patVal.isArray() || !keyVal.isObject() || !resVal) {
       if (outError)
         *outError = "invalid crafting_shaped recipe";
       return false;
     }
-    const auto &patArr = patIt->second.get<picojson::array>();
-    const auto &keyObj = keyIt->second.get<picojson::object>();
-    if (patArr.empty() || patArr.size() > 3) {
+    if (patVal.empty() || patVal.size() > 3) {
       if (outError)
         *outError = "invalid shaped pattern height";
       return false;
     }
     int width = 0;
     std::vector<std::string> rows;
-    for (const auto &rowVal : patArr) {
-      if (!rowVal.is<std::string>())
+    for (JsonVal rowVal : patVal.items()) {
+      if (!rowVal.isString())
         return false;
-      rows.push_back(rowVal.get<std::string>());
+      rows.push_back(rowVal.asString());
       width = std::max(width, static_cast<int>(rows.back().size()));
     }
     const int height = static_cast<int>(rows.size());
@@ -365,7 +349,7 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     disp.ingredients.resize(static_cast<std::size_t>(width * height),
                             SlotDisplay::empty());
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
 
     for (int y = 0; y < height; ++y) {
@@ -377,13 +361,13 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
         const std::size_t idx = static_cast<std::size_t>(y * width + x);
         if (ch == ' ')
           continue;
-        const auto kIt = keyObj.find(std::string(1, ch));
-        if (kIt == keyObj.end())
+        JsonVal kVal = keyVal[std::string_view(&ch, 1)];
+        if (!kVal)
           return false;
         RecipeIngredient ing;
         SlotDisplay sdisp;
         RecipeIngredientWire wire;
-        if (!parseIngredientSpec(kIt->second, ing, sdisp, wire))
+        if (!parseIngredientSpec(kVal, ing, sdisp, wire))
           return false;
         entry.shapedSlots[idx] = std::move(ing);
         disp.ingredients[idx] = std::move(sdisp);
@@ -392,20 +376,19 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     }
     entry.displayEntry.craftingRequirements = std::move(requirements);
   } else if (type == "minecraft:crafting_shapeless") {
-    const auto ingIt = obj.find("ingredients");
-    const auto resIt = obj.find("result");
-    if (ingIt == obj.end() || !ingIt->second.is<picojson::array>() ||
-        resIt == obj.end()) {
+    JsonVal ingVal = obj["ingredients"];
+    JsonVal resVal = obj["result"];
+    if (!ingVal.isArray() || !resVal) {
       return false;
     }
     entry.isCrafting = true;
     entry.isShaped = false;
     disp.kind = RecipeDisplayKind::CraftingShapeless;
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
 
-    for (const auto &el : ingIt->second.get<picojson::array>()) {
+    for (JsonVal el : ingVal.items()) {
       RecipeIngredient ing;
       SlotDisplay sdisp;
       RecipeIngredientWire wire;
@@ -417,22 +400,22 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     }
     entry.displayEntry.craftingRequirements = std::move(requirements);
   } else if (type == "minecraft:crafting_transmute") {
-    const auto inIt = obj.find("input");
-    const auto matIt = obj.find("material");
-    const auto resIt = obj.find("result");
-    if (inIt == obj.end() || matIt == obj.end() || resIt == obj.end())
+    JsonVal inVal = obj["input"];
+    JsonVal matVal = obj["material"];
+    JsonVal resVal = obj["result"];
+    if (!inVal || !matVal || !resVal)
       return false;
     entry.isCrafting = true;
     entry.isShaped = false;
     disp.kind = RecipeDisplayKind::CraftingShapeless;
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
-    for (const auto *src : {&inIt->second, &matIt->second}) {
+    for (JsonVal src : {inVal, matVal}) {
       RecipeIngredient ing;
       SlotDisplay sdisp;
       RecipeIngredientWire wire;
-      if (!parseIngredientSpec(*src, ing, sdisp, wire))
+      if (!parseIngredientSpec(src, ing, sdisp, wire))
         return false;
       entry.shapelessIngredients.push_back(std::move(ing));
       disp.ingredients.push_back(std::move(sdisp));
@@ -440,16 +423,16 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     }
     entry.displayEntry.craftingRequirements = std::move(requirements);
   } else if (type == "minecraft:crafting_imbue") {
-    const auto srcIt = obj.find("source");
-    const auto matIt = obj.find("material");
-    const auto resIt = obj.find("result");
-    if (srcIt == obj.end() || matIt == obj.end() || resIt == obj.end())
+    JsonVal srcVal = obj["source"];
+    JsonVal matVal = obj["material"];
+    JsonVal resVal = obj["result"];
+    if (!srcVal || !matVal || !resVal)
       return false;
     RecipeIngredient srcIng, matIng;
     SlotDisplay srcDisp, matDisp;
     RecipeIngredientWire srcWire, matWire;
-    if (!parseIngredientSpec(srcIt->second, srcIng, srcDisp, srcWire) ||
-        !parseIngredientSpec(matIt->second, matIng, matDisp, matWire)) {
+    if (!parseIngredientSpec(srcVal, srcIng, srcDisp, srcWire) ||
+        !parseIngredientSpec(matVal, matIng, matDisp, matWire)) {
       return false;
     }
     entry.isCrafting = true;
@@ -461,7 +444,7 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     disp.width = 3;
     disp.height = 3;
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
     for (int i = 0; i < 9; ++i) {
       if (i == 4) {
@@ -478,15 +461,15 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
   } else if (type == "minecraft:smelting" || type == "minecraft:blasting" ||
              type == "minecraft:smoking" ||
              type == "minecraft:campfire_cooking") {
-    const auto ingIt = obj.find("ingredient");
-    const auto resIt = obj.find("result");
-    if (ingIt == obj.end() || resIt == obj.end())
+    JsonVal ingVal = obj["ingredient"];
+    JsonVal resVal = obj["result"];
+    if (!ingVal || !resVal)
       return false;
     RecipeIngredient ing;
     RecipeIngredientWire wire;
-    if (!parseIngredientSpec(ingIt->second, ing, disp.input, wire))
+    if (!parseIngredientSpec(ingVal, ing, disp.input, wire))
       return false;
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
     disp.kind = RecipeDisplayKind::Furnace;
     disp.fuel = SlotDisplay::anyFuel();
@@ -503,27 +486,24 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
       disp.craftingStation = SlotDisplay::item("minecraft:furnace");
       disp.duration = 200;
     }
-    if (auto timeIt = obj.find("cookingtime");
-        timeIt != obj.end() && timeIt->second.is<double>()) {
-      disp.duration =
-          std::max(1, static_cast<int>(timeIt->second.get<double>()));
+    if (JsonVal timeVal = obj["cookingtime"]; timeVal.isNumber()) {
+      disp.duration = std::max(1, timeVal.asInt());
     }
-    if (auto expIt = obj.find("experience");
-        expIt != obj.end() && expIt->second.is<double>()) {
-      disp.experience = static_cast<float>(expIt->second.get<double>());
+    if (JsonVal expVal = obj["experience"]; expVal.isNumber()) {
+      disp.experience = static_cast<float>(expVal.asDouble());
     }
     requirements.push_back(std::move(wire));
     entry.displayEntry.craftingRequirements = std::move(requirements);
   } else if (type == "minecraft:stonecutting") {
-    const auto ingIt = obj.find("ingredient");
-    const auto resIt = obj.find("result");
-    if (ingIt == obj.end() || resIt == obj.end())
+    JsonVal ingVal = obj["ingredient"];
+    JsonVal resVal = obj["result"];
+    if (!ingVal || !resVal)
       return false;
     RecipeIngredient ing;
     RecipeIngredientWire wire;
-    if (!parseIngredientSpec(ingIt->second, ing, disp.input, wire))
+    if (!parseIngredientSpec(ingVal, ing, disp.input, wire))
       return false;
-    if (!parseResultDisplay(resIt->second, disp.result, entry.resultStack))
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
       return false;
     disp.kind = RecipeDisplayKind::Stonecutter;
     disp.craftingStation = SlotDisplay::item("minecraft:stonecutter");
@@ -531,33 +511,31 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     entry.displayEntry.craftingRequirements = std::move(requirements);
   } else if (type == "minecraft:smithing_transform" ||
              type == "minecraft:smithing_trim") {
-    const auto baseIt = obj.find("base");
-    if (baseIt == obj.end())
+    JsonVal baseVal = obj["base"];
+    if (!baseVal)
       return false;
     RecipeIngredient baseIng;
     RecipeIngredientWire baseWire;
-    if (!parseIngredientSpec(baseIt->second, baseIng, disp.baseSlot, baseWire))
+    if (!parseIngredientSpec(baseVal, baseIng, disp.baseSlot, baseWire))
       return false;
     requirements.push_back(std::move(baseWire));
 
-    if (auto tmplIt = obj.find("template"); tmplIt != obj.end()) {
+    if (JsonVal tmplVal = obj["template"]; tmplVal) {
       RecipeIngredient tmplIng;
       RecipeIngredientWire tmplWire;
-      if (parseIngredientSpec(tmplIt->second, tmplIng, disp.templateSlot,
-                              tmplWire)) {
+      if (parseIngredientSpec(tmplVal, tmplIng, disp.templateSlot, tmplWire)) {
         requirements.push_back(std::move(tmplWire));
       }
     }
-    if (auto addIt = obj.find("addition"); addIt != obj.end()) {
+    if (JsonVal addVal = obj["addition"]; addVal) {
       RecipeIngredient addIng;
       RecipeIngredientWire addWire;
-      if (parseIngredientSpec(addIt->second, addIng, disp.additionSlot,
-                              addWire)) {
+      if (parseIngredientSpec(addVal, addIng, disp.additionSlot, addWire)) {
         requirements.push_back(std::move(addWire));
       }
     }
-    if (auto resIt = obj.find("result"); resIt != obj.end()) {
-      (void)parseResultDisplay(resIt->second, disp.result, entry.resultStack);
+    if (JsonVal resVal = obj["result"]; resVal) {
+      (void)parseResultDisplay(resVal, disp.result, entry.resultStack);
     } else {
       disp.result = disp.baseSlot;
     }

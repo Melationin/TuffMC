@@ -1,6 +1,6 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/codec.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_drops.hpp"
@@ -2076,7 +2076,7 @@ std::string normalizeResourceKey(std::string_view raw) {
   return std::string(raw);
 }
 
-nbt::Tag jsonToNbtValue(const picojson::value &v);
+nbt::Tag jsonToNbtValue(JsonVal v);
 
 nbt::Tag buildTrialSpawnData(std::string_view entityId,
                              std::optional<bool> isBaby = std::nullopt,
@@ -2206,35 +2206,32 @@ findBuiltInTrialSpawnerConfig(std::string_view rawId) {
   return std::nullopt;
 }
 
-nbt::Tag jsonToNbtValue(const picojson::value &v) {
-  if (v.is<bool>())
-    return nbt::Tag::makeByte(v.get<bool>() ? 1 : 0);
-  if (v.is<double>()) {
-    const double d = v.get<double>();
-    const double floored = std::floor(d);
-    if (d == floored && d >= -2147483648.0 && d <= 2147483647.0)
-      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
-    return nbt::Tag::makeFloat(static_cast<float>(d));
+nbt::Tag jsonToNbtValue(JsonVal v) {
+  if (v.isBool())
+    return nbt::Tag::makeByte(v.asBool() ? 1 : 0);
+  if (v.isNumber()) {
+    if (const auto i32 = v.tryInt32())
+      return nbt::Tag::makeInt(*i32);
+    return nbt::Tag::makeFloat(static_cast<float>(v.asDouble()));
   }
-  if (v.is<std::string>())
-    return nbt::Tag::makeString(v.get<std::string>());
-  if (v.is<picojson::array>()) {
-    const auto &arr = v.get<picojson::array>();
-    if (arr.empty())
+  if (v.isString())
+    return nbt::Tag::makeString(v.asString());
+  if (v.isArray()) {
+    if (v.empty())
       return nbt::Tag::makeList(0);
     std::vector<nbt::Tag> elems;
-    elems.reserve(arr.size());
-    for (const auto &el : arr)
+    elems.reserve(v.size());
+    for (const JsonVal el : v.items())
       elems.push_back(jsonToNbtValue(el));
     const std::uint8_t elemType = elems.front().type();
     nbt::Tag list = nbt::Tag::makeList(elemType);
     list.asList() = std::move(elems);
     return list;
   }
-  if (v.is<picojson::object>()) {
+  if (v.isObject()) {
     nbt::Tag comp = nbt::Tag::makeCompound();
-    for (const auto &[k, val] : v.get<picojson::object>())
-      comp.put(k, jsonToNbtValue(val));
+    for (const auto [k, val] : v.entries())
+      comp.put(std::string(k), jsonToNbtValue(val));
     return comp;
   }
   return nbt::Tag{};
@@ -2271,13 +2268,15 @@ resolveTrialSpawnerConfig(std::string_view configId) {
         *root / (std::string(rel) + ".json"),
     };
     for (const auto &candidate : candidates) {
-      std::ifstream in(candidate);
+      std::ifstream in(candidate, std::ios::binary);
       if (!in.is_open())
         continue;
-      picojson::value parsed;
-      const std::string err = picojson::parse(parsed, in);
-      if (err.empty() && parsed.is<picojson::object>()) {
-        return TrialSpawnerConfig::fromTag(jsonToNbtValue(parsed), looksOminous);
+      std::string jsonStr((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+      const JsonDoc doc = JsonDoc::parse(jsonStr);
+      if (doc && doc.root().isObject()) {
+        return TrialSpawnerConfig::fromTag(jsonToNbtValue(doc.root()),
+                                           looksOminous);
       }
     }
   }
@@ -8904,11 +8903,10 @@ resolveWorldTemplatePool(const World &world, std::string_view poolId) {
         continue;
       std::string jsonStr((std::istreambuf_iterator<char>(in)),
                           std::istreambuf_iterator<char>());
-      picojson::value v;
-      const std::string err = picojson::parse(v, jsonStr);
-      if (!err.empty())
+      const JsonDoc doc = JsonDoc::parse(jsonStr);
+      if (!doc)
         continue;
-      return worldgen::parseTemplatePoolJson(v, poolId);
+      return worldgen::parseTemplatePoolJson(doc.root(), poolId);
     }
   }
 

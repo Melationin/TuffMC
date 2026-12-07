@@ -1,4 +1,4 @@
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -575,11 +575,11 @@ void testProcessorsAndModifiers(const WorldgenRegistries &registries) {
         }
       ]
     })";
-    picojson::value val;
-    const std::string err = picojson::parse(val, poolJsonStr);
-    assert(err.empty());
+    std::string err;
+    const JsonDoc doc = JsonDoc::parse(poolJsonStr, &err);
+    assert(doc && err.empty());
     const StructureTemplatePool pool =
-        parseTemplatePoolJson(val, "tuff:test_inline_pool");
+        parseTemplatePoolJson(doc.root(), "tuff:test_inline_pool");
     assert(pool.elements.size() == 1);
     const auto &el = pool.elements[0].element;
     assert(el.kind == StructurePoolElement::Kind::Single);

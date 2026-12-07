@@ -1,6 +1,6 @@
 #include "tuff/server/logging.hpp"
 
-#include "picojson.h"
+#include "tuff/core/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -707,24 +707,22 @@ bool LangTranslator::loadFromJsonFile(const std::filesystem::path &enUsJsonPath,
 
 bool LangTranslator::loadFromJsonString(std::string_view jsonText,
                                         std::string *outError) {
-  picojson::value root;
   std::string err;
-  (void)picojson::parse(root, jsonText.data(), jsonText.data() + jsonText.size(),
-                        &err);
-  if (!err.empty()) {
+  JsonDoc doc = JsonDoc::parse(jsonText, &err);
+  if (!doc) {
     if (outError)
       *outError = "invalid lang JSON: " + err;
     return false;
   }
-  if (!root.is<picojson::object>()) {
+  JsonVal root = doc.root();
+  if (!root.isObject()) {
     if (outError)
       *outError = "expected JSON object at root of lang file";
     return false;
   }
-  const auto &obj = root.get<picojson::object>();
-  for (const auto &[key, val] : obj) {
-    if (val.is<std::string>())
-      table_[key] = val.get<std::string>();
+  for (auto [key, val] : root.entries()) {
+    if (val.isString())
+      table_[std::string(key)] = val.asString();
   }
   return true;
 }
