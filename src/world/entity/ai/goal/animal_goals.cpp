@@ -106,7 +106,6 @@ TemptGoal::TemptGoal(PathfinderMob &mob, double speedModifier,
   setFlags(Goal::Flag::Move | Goal::Flag::Look);
   targetingConditions_ =
       TargetingConditions::forNonCombat()
-          .setRange(kTemptRange)
           .ignoreLineOfSight()
           .setSelector([this](const LivingEntity &target, World &) {
             return shouldFollow(target);
@@ -126,10 +125,20 @@ bool TemptGoal::canUse(World &world) {
     --calmDown_;
     return false;
   }
+  const double temptRange =
+      mob_.attributes().hasAttribute(AttributeId::TemptRange)
+          ? mob_.attributeValue(AttributeId::TemptRange)
+          : kTemptRange;
+  targetingConditions_.setRange(temptRange);
+  const double searchRadius =
+      temptRange > 0.0
+          ? std::max(temptRange,
+                     TargetingConditions::kMinVisibilityDistanceForInvisibleTarget)
+          : -1.0;
   double bestDistSqr = std::numeric_limits<double>::max();
   std::shared_ptr<ServerPlayer> bestPlayer;
   world.forEachNonSpectatorPlayerInRadius(
-      mob_.position, TemptGoal::kTemptRange, [&](Entity &p) {
+      mob_.position, searchRadius, [&](Entity &p) {
         auto *sp = dynamic_cast<ServerPlayer *>(&p);
         if (!sp || sp->isRemoved() || !sp->isAlive() || sp->isSpectator()) {
           return;

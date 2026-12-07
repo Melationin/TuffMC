@@ -24,9 +24,11 @@ protected:
   Vec3 getTempMobPos(World &world) const override;
   double getGroundY(World &world, const Vec3 &target) const override;
   void followThePath(World &world) override;
+  bool canMoveDirectly(const Vec3 &startPos, const Vec3 &stopPos) const override;
 
 private:
   bool allowBreaching_ = false;
+  World *pathFollowingWorld_ = nullptr;
 };
 
 } // namespace tuff

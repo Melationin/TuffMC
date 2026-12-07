@@ -44,7 +44,9 @@ public:
   }
 
   int temper() const noexcept { return temper_; }
-  void setTemper(int value) noexcept { temper_ = value; }
+  virtual int maxTemper() const noexcept { return 100; }
+  bool canParent() const;
+  void setTemper(int value) noexcept;
   std::optional<std::array<std::int32_t, 4>> ownerUuid() const noexcept {
     return ownerUuid_;
   }
@@ -74,6 +76,9 @@ protected:
   bool getHorseFlag(std::int8_t bit) const;
   void setHorseFlag(std::int8_t bit, bool enabled);
   void doPlayerRide(ServerPlayer &player);
+  bool feedHorse(World &world, ServerPlayer &player, const ItemStack &held);
+  void inheritAttributes(World &world, const AgeableMob &partner,
+                         AbstractHorse &baby) const;
 
   int temper_ = 0;
   int eatingCounter_ = 0;
@@ -375,6 +380,7 @@ public:
   void performRangedAttack(World &world, LivingEntity &target,
                            float distanceFactor) override;
   bool isFood(const ItemStack &stack) const override;
+  int maxTemper() const noexcept override { return 30; }
   bool canMate(const Animal &partner) const override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;
@@ -419,7 +425,6 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
-  bool canDespawn() const;
   int despawnDelay_ = kDefaultDespawnDelay;
 };
 

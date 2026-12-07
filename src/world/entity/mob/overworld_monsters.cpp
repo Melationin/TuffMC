@@ -5,6 +5,7 @@
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/thrown_potion.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -506,9 +507,14 @@ void Skeleton::tick(World &world) {
   if (isAlive() && !isNoAi()) {
     if (isInPowderSnow) {
       if (isFreezeConverting()) {
-        if (--conversionTime_ < 0) {
-          conversionTime_ = -1;
-          setFreezeConverting(false);
+        if (conversionTime_ <= 0) {
+          if (mob_conversion::replace(world, *this, "minecraft:stray", true)) {
+            if (!isSilent())
+              world.levelEvent(1048, blockPosition());
+            return;
+          }
+        } else {
+          --conversionTime_;
         }
       } else if (++inPowderSnowTime_ >= 140) {
         conversionTime_ = 300;
@@ -804,14 +810,18 @@ void Enderman::customServerAiStep(World &world) {
 
 bool Enderman::hurtServer(World &world, const DamageSource &source,
                           float amount) {
-  if (isDeadOrDying())
+  if (isDeadOrDying() || (isInvulnerable() && !source.bypassesInvulnerability))
     return false;
-  if (source.kind == DamageKind::Projectile) {
+  const auto *potion = dynamic_cast<const ThrownPotion *>(source.directEntity);
+  if (source.isProjectile || source.kind == DamageKind::Projectile ||
+      potion != nullptr) {
+    const bool hurtWithWater = potion && potion->isWater() &&
+                               Monster::hurtServer(world, source, amount);
     for (int i = 0; i < 64; ++i) {
       if (teleport(world))
         return true;
     }
-    return false;
+    return hurtWithWater;
   }
   const bool result = Monster::hurtServer(world, source, amount);
   const bool causedByLiving =
@@ -824,7 +834,7 @@ bool Enderman::hurtServer(World &world, const DamageSource &source,
 
 bool Enderman::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "carriedBlockState" || name == "AngerTime" ||
-         name == "AngryAt" || name == "angry_at" ||
+         name == "AngryAt" || name == "anger_end_time" || name == "angry_at" ||
          Monster::isAllowedAdditionalSaveField(name);
 }
 

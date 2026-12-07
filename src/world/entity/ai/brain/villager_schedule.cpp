@@ -1,7 +1,7 @@
 #include "tuff/world/entity/ai/brain/villager_schedule.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -153,7 +153,8 @@ void VillagerHostilesSensor::doTick(World &world, LivingEntity &body) {
 GolemSensor::GolemSensor(int scanRate) : Sensor(scanRate) {}
 
 std::vector<MemoryModuleType> GolemSensor::requiredMemories() const {
-  return {MemoryModuleType::GolemDetectedRecently};
+  return {MemoryModuleType::NearestLivingEntities,
+          MemoryModuleType::GolemDetectedRecently};
 }
 
 void GolemSensor::golemDetected(Brain &brain) {
@@ -161,24 +162,24 @@ void GolemSensor::golemDetected(Brain &brain) {
                             kGolemDetectedTtl);
 }
 
-void GolemSensor::checkForNearbyGolem(World &world, LivingEntity &body,
-                                      Brain &brain) {
-  const Aabb box = body.boundingBox().inflate(
-      kSensorSearchRadius, kSensorSearchRadius, kSensorSearchRadius);
-  for (Entity *e : world.entitiesIn(box)) {
-    if (!e || e == &body || e->isRemoved() || !e->isAlive())
-      continue;
-    if (stripMinecraftNamespace(e->typeName()) == "iron_golem") {
+void GolemSensor::checkForNearbyGolem(Brain &brain) {
+  const auto nearby = brain.getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
+      MemoryModuleType::NearestLivingEntities);
+  if (!nearby)
+    return;
+  for (const auto &entry : *nearby) {
+    if (const auto entity = entry.lock();
+        entity && entity->isAlive() &&
+        entity->typeName() == "minecraft:iron_golem") {
       golemDetected(brain);
       return;
     }
   }
 }
 
-void GolemSensor::doTick(World &world, LivingEntity &body) {
-  if (!brain_)
-    return;
-  checkForNearbyGolem(world, body, *brain_);
+void GolemSensor::doTick(World &, LivingEntity &) {
+  if (brain_)
+    checkForNearbyGolem(*brain_);
 }
 
 // ===========================================================================
@@ -272,8 +273,8 @@ void SecondaryPoiSensor::doTick(World &world, LivingEntity &body) {
   }
 
   const Pos center = body.blockPosition();
-  std::optional<Pos> bestPos;
-  int bestDistSqr = std::numeric_limits<int>::max();
+  const auto *villager = dynamic_cast<const Villager *>(&body);
+  std::vector<BrainGlobalPos> matches;
 
   for (int dx = -kHorizontalRange; dx <= kHorizontalRange; ++dx) {
     for (int dy = -kVerticalRange; dy <= kVerticalRange; ++dy) {
@@ -282,21 +283,20 @@ void SecondaryPoiSensor::doTick(World &world, LivingEntity &body) {
         if (!world.isLoaded(pos))
           continue;
         const BlockState state = world.getBlock(pos);
-        const bool matches = isSecondaryPoi_ ? isSecondaryPoi_(state)
-                                             : state.is(Blocks::FARMLAND);
-        if (!matches)
-          continue;
-        const int distSqr = dx * dx + dy * dy + dz * dz;
-        if (distSqr < bestDistSqr) {
-          bestDistSqr = distSqr;
-          bestPos = pos;
-        }
+        const bool isMatch =
+            isSecondaryPoi_
+                ? isSecondaryPoi_(state)
+                : villager &&
+                      villager->profession() == VillagerProfessionId::Farmer &&
+                      state.is(Blocks::FARMLAND);
+        if (isMatch)
+          matches.push_back({world.dimensionId(), pos});
       }
     }
   }
 
-  if (bestPos.has_value()) {
-    b->setMemory(MemoryModuleType::SecondaryJobSite, *bestPos);
+  if (!matches.empty()) {
+    b->setMemory(MemoryModuleType::SecondaryJobSite, std::move(matches));
   } else {
     b->eraseMemory(MemoryModuleType::SecondaryJobSite);
   }

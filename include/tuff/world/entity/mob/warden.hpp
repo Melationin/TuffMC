@@ -79,8 +79,9 @@ public:
   static constexpr int kMaxAnger = 150;
 
   struct SuspectEntry {
-    std::weak_ptr<Entity> entity;
-    int entityId = 0;
+    // Keep the entity alive until the next anger tick can observe its removal.
+    std::shared_ptr<Entity> entity;
+    EntityUuid uuid{};
     int anger = 0;
   };
 

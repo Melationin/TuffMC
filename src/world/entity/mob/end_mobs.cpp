@@ -317,7 +317,12 @@ Direction Shulker::getAttachFace() const {
 
 void Shulker::setAttachFace(Direction face) {
   entityData_.set(kDataAttachFaceId, face);
-  syncPeekDimensions();
+}
+
+void Shulker::onSyncedDataUpdated(std::uint8_t id) {
+  PathfinderMob::onSyncedDataUpdated(id);
+  if (id == kDataAttachFaceId)
+    syncSectionBoundingBox();
 }
 
 int Shulker::getRawPeekAmount() const {
@@ -387,6 +392,8 @@ Aabb Shulker::getProgressDeltaAabb(float size, Direction direction,
                    -static_cast<double>(sz) * (1.0 + minMovement) * s);
   return contracted.move(position.x, position.y, position.z);
 }
+
+Aabb Shulker::boundingBox() const { return makeBoundingBox(position); }
 
 Aabb Shulker::makeBoundingBox(Vec3 pos) const {
   const float scale = static_cast<float>(attributeValue(AttributeId::Scale));
@@ -515,25 +522,13 @@ bool Shulker::updatePeekAmount() {
   return true;
 }
 
-void Shulker::syncPeekDimensions() {
-  const float scale = static_cast<float>(attributeValue(AttributeId::Scale));
-  const float physicalPeek = getPhysicalPeek(currentPeekAmount_);
-  const EntityDimensions base = getDimensions(pose());
-  dimensions_ = base;
-  if (getAttachFace() == Direction::Down) {
-    dimensions_.height = base.height + physicalPeek * scale;
-  }
-  reapplyPosition();
-}
-
 void Shulker::onPeekAmountChange(World &world) {
   const float scale = static_cast<float>(attributeValue(AttributeId::Scale));
   const float physicalPeek = getPhysicalPeek(currentPeekAmount_);
   const float physicalPeekOld = getPhysicalPeek(currentPeekAmountO_);
   const Direction direction = opposite(getAttachFace());
 
-  // 当附着于地面（`Direction::Down`）时，同步垂直碰撞箱高度以支撑上方实体。
-  syncPeekDimensions();
+  syncSectionBoundingBox();
 
   const float push = (physicalPeek - physicalPeekOld) * scale;
   if (push <= 0.0f)

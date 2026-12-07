@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace tuff {
 namespace {
@@ -75,6 +76,146 @@ bool readQuaternionTag(const nbt::Tag *tag, Quaternionf &out) {
   return false;
 }
 
+using MatrixColumns = std::array<Vec3, 3>;
+
+double dot(Vec3 a, Vec3 b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vec3 cross(Vec3 a, Vec3 b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z,
+          a.x * b.y - a.y * b.x};
+}
+
+Quaternionf rotationQuaternion(const MatrixColumns &columns) {
+  const auto &[x, y, z] = columns;
+  const double trace = x.x + y.y + z.z;
+  if (trace > 0.0) {
+    const double s = 2.0 * std::sqrt(1.0 + trace);
+    return {float((y.z - z.y) / s), float((z.x - x.z) / s),
+            float((x.y - y.x) / s), float(s * 0.25)};
+  }
+  if (x.x >= y.y && x.x >= z.z) {
+    const double s = 2.0 * std::sqrt(1.0 + x.x - y.y - z.z);
+    return {float(s * 0.25), float((y.x + x.y) / s),
+            float((z.x + x.z) / s), float((y.z - z.y) / s)};
+  }
+  if (y.y >= z.z) {
+    const double s = 2.0 * std::sqrt(1.0 + y.y - x.x - z.z);
+    return {float((y.x + x.y) / s), float(s * 0.25),
+            float((z.y + y.z) / s), float((z.x - x.z) / s)};
+  }
+  const double s = 2.0 * std::sqrt(1.0 + z.z - x.x - y.y);
+  return {float((z.x + x.z) / s), float((z.y + y.z) / s),
+          float(s * 0.25), float((x.y - y.x) / s)};
+}
+
+bool fitsFloat(double value) {
+  return std::abs(value) <= std::numeric_limits<float>::max();
+}
+
+bool decomposeAffineMatrix(const nbt::Tag &tag, DisplayTransformation &out) {
+  std::array<double, 16> matrix{};
+  const auto &list = tag.asList();
+  for (std::size_t i = 0; i < matrix.size(); ++i) {
+    const nbt::Tag &element = list[i];
+    if (!element.isFloat() && !element.isDouble() && !element.isInteger())
+      return false;
+    matrix[i] = element.isInteger() ? static_cast<double>(element.asNumber())
+                                    : element.asReal();
+    if (!fitsFloat(matrix[i]))
+      return false;
+  }
+  if (matrix[12] != 0.0 || matrix[13] != 0.0 || matrix[14] != 0.0 ||
+      matrix[15] == 0.0)
+    return false;
+
+  const double homogeneousScale = matrix[15];
+  for (double &value : matrix) {
+    value /= homogeneousScale;
+    if (!fitsFloat(value))
+      return false;
+  }
+  MatrixColumns leftScaled{{
+      {matrix[0], matrix[4], matrix[8]},
+      {matrix[1], matrix[5], matrix[9]},
+      {matrix[2], matrix[6], matrix[10]},
+  }};
+  MatrixColumns right{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  constexpr std::array<std::array<int, 2>, 3> pairs{{{0, 1}, {0, 2}, {1, 2}}};
+  constexpr double tolerance = 8.0 * std::numeric_limits<double>::epsilon();
+
+  // One-sided Jacobi SVD. Apply the same rotations to A and I so that
+  // leftScaled = A * right and the columns of leftScaled become orthogonal.
+  for (int sweep = 0; sweep < 24; ++sweep) {
+    bool rotated = false;
+    for (const auto &[p, q] : pairs) {
+      const Vec3 a = leftScaled[p];
+      const Vec3 b = leftScaled[q];
+      const double alpha = dot(a, a);
+      const double beta = dot(b, b);
+      const double gamma = dot(a, b);
+      if (std::abs(gamma) <= tolerance * std::sqrt(alpha) * std::sqrt(beta))
+        continue;
+      const double delta = beta - alpha;
+      const double divisor = delta + std::copysign(std::hypot(delta, 2.0 * gamma), delta);
+      const double t = 2.0 * gamma / divisor;
+      const double c = 1.0 / std::sqrt(1.0 + t * t);
+      const double s = t * c;
+      leftScaled[p] = a * c - b * s;
+      leftScaled[q] = a * s + b * c;
+      const Vec3 oldRight = right[p];
+      right[p] = oldRight * c - right[q] * s;
+      right[q] = oldRight * s + right[q] * c;
+      rotated = true;
+    }
+    if (!rotated)
+      break;
+  }
+
+  // Pivot near deficient rank. Swapping and negating one column preserves the
+  // right basis orientation.
+  const double len0 = leftScaled[0].length();
+  const double len1 = leftScaled[1].length();
+  const double len2 = leftScaled[2].length();
+  if (std::min(len0, len1) <= tolerance * std::max({len0, len1, len2})) {
+    for (const auto &[p, q] : pairs) {
+      if (dot(leftScaled[p], leftScaled[p]) < dot(leftScaled[q], leftScaled[q])) {
+        std::swap(leftScaled[p], leftScaled[q]);
+        std::swap(right[p], right[q]);
+        leftScaled[q] = leftScaled[q] * -1.0;
+        right[q] = right[q] * -1.0;
+      }
+    }
+  }
+  const double firstLength = leftScaled[0].length();
+  const Vec3 x = firstLength > 0.0 ? leftScaled[0] * (1.0 / firstLength)
+                                   : Vec3{1, 0, 0};
+  Vec3 y = leftScaled[1] - x * dot(x, leftScaled[1]);
+  if (y.length() <= tolerance * leftScaled[1].length()) {
+    const Vec3 axis = std::abs(x.x) < 0.75 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    y = axis - x * dot(x, axis);
+  }
+  y = y * (1.0 / y.length());
+  const Vec3 z = cross(x, y);
+  const double secondScale = dot(y, leftScaled[1]);
+  // Both quaternions describe proper rotations, so the last scale carries
+  // the determinant sign.
+  const double lastScale = dot(z, leftScaled[2]);
+  if (!fitsFloat(firstLength) || !fitsFloat(secondScale) || !fitsFloat(lastScale))
+    return false;
+
+  out.translation = {float(matrix[3]), float(matrix[7]), float(matrix[11])};
+  out.leftRotation = rotationQuaternion({x, y, z});
+  out.scale = {float(firstLength), float(secondScale), float(lastScale)};
+  out.rightRotation = rotationQuaternion({{
+      {right[0].x, right[1].x, right[2].x},
+      {right[0].y, right[1].y, right[2].y},
+      {right[0].z, right[1].z, right[2].z},
+  }});
+  return true;
+}
+
 bool readTransformationTag(const nbt::Tag *tag, DisplayTransformation &out) {
   if (!tag)
     return false;
@@ -99,25 +240,20 @@ bool readTransformationTag(const nbt::Tag *tag, DisplayTransformation &out) {
     out = parsed;
     return true;
   }
-  if (tag->isList() && tag->asList().size() == 16) {
-    const auto &m = tag->asList();
-    for (const nbt::Tag &elem : m) {
-      if ((!elem.isFloat() && !elem.isDouble()) || !std::isfinite(elem.asReal()))
-        return false;
+  return tag->isList() && tag->asList().size() == 16 &&
+         decomposeAffineMatrix(*tag, out);
+}
+
+bool componentNeedsResolution(const nbt::Tag &tag) {
+  if (tag.isCompound()) {
+    if (tag.get("selector") || tag.get("score") || tag.get("nbt"))
+      return true;
+    for (const auto &[name, child] : tag.asCompound()) {
+      if (componentNeedsResolution(child))
+        return true;
     }
-    DisplayTransformation parsed{};
-    parsed.translation = {static_cast<float>(m[3].asReal()),
-                          static_cast<float>(m[7].asReal()),
-                          static_cast<float>(m[11].asReal())};
-    const auto colLen = [&](int c) {
-      const double x = m[c].asReal();
-      const double y = m[4 + c].asReal();
-      const double z = m[8 + c].asReal();
-      return static_cast<float>(std::sqrt(x * x + y * y + z * z));
-    };
-    parsed.scale = {colLen(0), colLen(1), colLen(2)};
-    out = parsed;
-    return true;
+  } else if (tag.isList()) {
+    return std::ranges::any_of(tag.asList(), componentNeedsResolution);
   }
   return false;
 }
@@ -396,9 +532,6 @@ void DisplayEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "billboard", strTag(billboardName(billboard())));
   addTag(compound, "interpolation_duration",
          intTag(3, interpolationDuration()));
-  if (startInterpolation() != 0) {
-    addTag(compound, "start_interpolation", intTag(3, startInterpolation()));
-  }
   addTag(compound, "teleport_duration", intTag(3, teleportDuration()));
   addTag(compound, "view_range", realTag(5, viewRange()));
   addTag(compound, "shadow_radius", realTag(5, shadowRadius()));
@@ -450,7 +583,7 @@ void DisplayEntity::readAdditionalSaveData(const nbt::Tag &compound) {
       br && br->isCompound()) {
     const auto blk = integerField(*br, "block");
     const auto sky = integerField(*br, "sky");
-    if (blk && sky) {
+    if (blk && sky && *blk >= 0 && *blk <= 15 && *sky >= 0 && *sky <= 15) {
       setBrightness(DisplayBrightness{static_cast<int>(*blk),
                                       static_cast<int>(*sky)});
     } else {
@@ -628,6 +761,8 @@ std::string TextDisplayEntity::text() const {
 }
 
 void TextDisplayEntity::setText(std::string value) {
+  textComponent_.reset();
+  needsTextResolution_ = false;
   entityData_.set(kDataTextId, std::move(value));
 }
 
@@ -740,7 +875,7 @@ void TextDisplayEntity::syncDataFields() { DisplayEntity::syncDataFields(); }
 void TextDisplayEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
   DisplayEntity::addAdditionalSaveData(compound);
-  addTag(compound, "text", strTag(text()));
+  addTag(compound, "text", textComponent_ ? *textComponent_ : strTag(text()));
   addTag(compound, "line_width", intTag(3, lineWidth()));
   addTag(compound, "background", intTag(3, background()));
   addTag(compound, "text_opacity", intTag(1, textOpacity()));
@@ -778,15 +913,16 @@ void TextDisplayEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   }
   setStyleFlags(flags);
 
-  if (const nbt::Tag *txt = field(compound, "text")) {
-    if (auto parsed = DataFixer::textComponentTagToString(*txt)) {
-      setText(std::move(*parsed));
-    } else if (txt->isString()) {
-      setText(txt->asString());
+  if (const nbt::Tag *tag = field(compound, "text")) {
+    if (auto serialized = DataFixer::textComponentTagToString(*tag)) {
+      // The entity load hook has no command source for resolving dynamic text.
+      textComponent_ = *tag;
+      needsTextResolution_ = componentNeedsResolution(*tag);
+      entityData_.set(kDataTextId, std::move(*serialized));
+      return;
     }
-  } else {
-    setText("");
   }
+  setText("");
 }
 
 // ===========================================================================
@@ -834,14 +970,18 @@ void InteractionEntity::setResponse(bool value) {
 }
 
 void InteractionEntity::recordAttack(World &world, const Entity &attacker) {
-  attack_ = PlayerAction{attacker.uuid, world.gameTime()};
+  if (attacker.isPlayer())
+    attack_ = PlayerAction{attacker.uuid, world.gameTime()};
 }
 
-bool InteractionEntity::hurtServer(World &world, const DamageSource &source,
-                                   float) {
-  if (source.causingEntity && source.causingEntity->isPlayer()) {
-    recordAttack(world, *source.causingEntity);
-  }
+bool InteractionEntity::attackByPlayer(World &world, Entity &attacker) {
+  if (isRemoved() || !attacker.isPlayer())
+    return false;
+  recordAttack(world, attacker);
+  return response();
+}
+
+bool InteractionEntity::hurtServer(World &, const DamageSource &, float) {
   return false;
 }
 

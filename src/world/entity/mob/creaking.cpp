@@ -573,22 +573,9 @@ bool Creaking::playerIsStuckInYou() const {
 
 void Creaking::tick(World &world) {
   if (const auto hp = getHomePos()) {
-    const BlockState heartState = world.getBlock(*hp);
-    const bool validHeart =
-        heartState.is(Blocks::CREAKING_HEART) &&
-        heartState.getView("creaking_heart_state") != "uprooted" &&
-        (heartState.getView("creaking_heart_state") != "dormant" ||
-         persistenceRequired);
-    const Vec3 heartCenter{hp->x + 0.5, static_cast<double>(hp->y),
-                           hp->z + 0.5};
-    const bool withinHeartRange =
-        (position - heartCenter).lengthSqr() <= kHeartMaxDistanceSqr;
-    if (!validHeart || !withinHeartRange) {
-      if (!isTearingDown())
-        setTearingDown();
-      if (health() > 0.0f)
-        setHealth(0.0f);
-    }
+    const auto heart = creakingHeartEntityAt(world, *hp);
+    if (!heart || heart->creakingUuid != uuid)
+      setHealth(0.0f);
   }
   Monster::tick(world);
 }

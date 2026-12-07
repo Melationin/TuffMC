@@ -137,31 +137,11 @@ void AbstractPiglin::customServerAiStep(World &world) {
 }
 
 void AbstractPiglin::finishConversion(World &world) {
-  auto zombified =
-      std::make_shared<ZombifiedPiglin>("minecraft:zombified_piglin");
-  snapToMob(*zombified, position.x, position.y, position.z, yaw);
-  zombified->pitch = pitch;
-  zombified->oldPitch = oldPitch;
-  zombified->yBodyRot = yBodyRot;
-  zombified->yBodyRotO = yBodyRotO;
-  zombified->setBaby(isBaby());
-  zombified->setNoAi(isNoAi());
-  zombified->setLeftHanded(isLeftHanded());
-  zombified->persistenceRequired = persistenceRequired;
-  if (customName().has_value()) {
-    zombified->setCustomName(customName());
-    zombified->setCustomNameVisible(isCustomNameVisible());
+  if (auto zombified =
+          mob_conversion::replace(world, *this, "minecraft:zombified_piglin",
+                                  true)) {
+    zombified->addEffect(MobEffectInstance{MobEffectId::Nausea, 200, 0}, this);
   }
-  for (EquipmentSlot slot :
-       {EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
-        EquipmentSlot::Legs, EquipmentSlot::Chest, EquipmentSlot::Head}) {
-    const ItemStack &eq = getItemBySlot(slot);
-    if (!eq.empty())
-      zombified->setItemSlot(slot, eq);
-  }
-  zombified->addEffect(MobEffectInstance{MobEffectId::Nausea, 200, 0}, this);
-  world.addEntity(std::move(zombified));
-  discard();
 }
 
 void AbstractPiglin::syncDataFields() {
@@ -421,6 +401,12 @@ void Piglin::customServerAiStep(World &world) {
   AbstractPiglin::customServerAiStep(world);
 }
 
+void Piglin::finishConversion(World &world) {
+  PiglinAi::cancelAdmiring(world, *this);
+  dropInventory(world);
+  AbstractPiglin::finishConversion(world);
+}
+
 bool Piglin::interact(World &world, ServerPlayer &player) {
   ensureAiInitialized();
   return PiglinAi::mobInteract(world, *this, player);
@@ -444,13 +430,17 @@ void Piglin::die(World &world, const DamageSource &source) {
     dropItemWithComponents(world, position, offHand);
     setItemSlot(EquipmentSlot::OffHand, ItemStack{});
   }
+  dropInventory(world);
+  AbstractPiglin::die(world, source);
+}
+
+void Piglin::dropInventory(World &world) {
   for (ItemStack &slot : inventory_) {
     if (!slot.empty()) {
       dropItemWithComponents(world, position, slot);
       slot = ItemStack{};
     }
   }
-  AbstractPiglin::die(world, source);
 }
 
 void Piglin::performRangedAttack(World &world, LivingEntity &target,

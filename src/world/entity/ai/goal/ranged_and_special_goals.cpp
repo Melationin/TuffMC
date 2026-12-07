@@ -20,17 +20,7 @@ bool isBrightDaytimeWithSkyLight(const World &world) noexcept {
          world.skyDarken < 4;
 }
 
-void setLivingUsingFlag(Mob &mob, bool isUsing) {
-  auto flags =
-      mob.entityData().get<std::int8_t>(LivingEntity::kDataLivingFlagsId);
-  if (isUsing) {
-    flags = static_cast<std::int8_t>((flags | LivingEntity::kLivingFlagIsUsing) &
-                                     ~LivingEntity::kLivingFlagOffHand);
-  } else {
-    flags = static_cast<std::int8_t>(flags & ~LivingEntity::kLivingFlagIsUsing);
-  }
-  mob.entityData().set(LivingEntity::kDataLivingFlagsId, flags);
-}
+constexpr int kBowUseDuration = 72000;
 
 } // namespace
 
@@ -55,22 +45,8 @@ float RangedBowAttackGoal::getPowerForTime(int ticks) noexcept {
 }
 
 bool RangedBowAttackGoal::isHoldingBow() const {
-  return mob_.getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW);
-}
-
-void RangedBowAttackGoal::startUsingBow() {
-  usingItem_ = true;
-  usingItemTicks_ = 0;
-  setLivingUsingFlag(mob_, true);
-}
-
-void RangedBowAttackGoal::stopUsingBow() {
-  if (!usingItem_) {
-    return;
-  }
-  usingItem_ = false;
-  usingItemTicks_ = 0;
-  setLivingUsingFlag(mob_, false);
+  return mob_.getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW) ||
+         mob_.getItemBySlot(EquipmentSlot::OffHand).is(Items::BOW);
 }
 
 bool RangedBowAttackGoal::canUse(World &world) {
@@ -92,7 +68,7 @@ void RangedBowAttackGoal::stop(World &world) {
   mob_.setAggressive(false);
   seeTime_ = 0;
   attackTime_ = -1;
-  stopUsingBow();
+  mob_.stopUsingItem();
 }
 
 void RangedBowAttackGoal::tick(World &world) {
@@ -149,21 +125,27 @@ void RangedBowAttackGoal::tick(World &world) {
     mob_.lookControl().setLookAt(*target, 30.0f, 30.0f);
   }
 
-  if (usingItem_) {
-    ++usingItemTicks_;
+  if (mob_.isUsingItem()) {
     if (!hasLineOfSight && seeTime_ < -60) {
-      stopUsingBow();
+      mob_.stopUsingItem();
     } else if (hasLineOfSight) {
-      const int pullTime = usingItemTicks_;
+      const int pullTime = mob_.ticksUsingItem();
       if (pullTime >= 20) {
-        stopUsingBow();
+        mob_.stopUsingItem();
         attacker_.performRangedAttack(world, *target,
                                       getPowerForTime(pullTime));
         attackTime_ = attackIntervalMin_;
       }
     }
   } else if (--attackTime_ <= 0 && seeTime_ >= -60) {
-    startUsingBow();
+    const EquipmentSlot hand =
+        mob_.getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW)
+            ? EquipmentSlot::MainHand
+            : EquipmentSlot::OffHand;
+    const ItemStack &bow = mob_.getItemBySlot(hand);
+    if (bow.is(Items::BOW)) {
+      mob_.startUsingItem(hand, bow, kBowUseDuration);
+    }
   }
 }
 

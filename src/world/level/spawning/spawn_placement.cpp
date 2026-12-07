@@ -3,6 +3,7 @@
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -625,24 +626,25 @@ bool isValidEmptySpawnBlock(World &world, Pos pos, const BlockState &state,
 
 bool isSpawnPositionOk(World &world, Pos pos, const EntityType &type,
                        const LocalSectionCache<3, 2, 3> *cache) {
-  switch (SpawnPlacements::instance().placementType(type)) {
+  const SpawnPlacementType placement =
+      SpawnPlacements::instance().placementType(type);
+  if (placement != SpawnPlacementType::NoRestrictions &&
+      !world.worldBorder().isWithinBounds(pos)) {
+    return false;
+  }
+  switch (placement) {
   case SpawnPlacementType::NoRestrictions:
     return true;
   case SpawnPlacementType::InWater: {
-    if (!isWithinWorldBorder(pos))
-      return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
     return fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
                        FluidTag::Water) &&
            !isRedstoneConductor(readBlockCached(world, cache, above));
   }
   case SpawnPlacementType::InLava:
-    return isWithinWorldBorder(pos) &&
-           fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
+    return fluidHasTag(spawnFluidStateAtCached(world, cache, pos).getType(),
                        FluidTag::Lava);
   case SpawnPlacementType::OnGround: {
-    if (!isWithinWorldBorder(pos))
-      return false;
     const Pos above{pos.x, pos.y + 1, pos.z};
     const Pos below{pos.x, pos.y - 1, pos.z};
     const BlockState belowState = readBlockCached(world, cache, below);
@@ -957,7 +959,7 @@ SpawnPlacements::SpawnPlacements() {
             uncachedRuleThunk<ruleDrowned>);
   addCached("minecraft:elder_guardian", water, ruleGuardian,
             uncachedRuleThunk<ruleGuardian>);
-  addCached("minecraft:ender_dragon", none, ruleMobFallback,
+  addCached("minecraft:ender_dragon", ground, ruleMobFallback,
             uncachedRuleThunk<ruleMobFallback>);
   addCached("minecraft:enderman", ground, checkMonsterSpawnRulesImpl,
             checkMonsterSpawnRules);

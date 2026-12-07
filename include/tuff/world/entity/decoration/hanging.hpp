@@ -4,6 +4,10 @@
 
 namespace tuff {
 
+namespace decoration {
+bool isInvulnerableToBase(const Entity &entity, const DamageSource &source);
+}
+
 /// 悬挂类实体基类（如物品展示框、画等），依附于指定方块坐标与朝向并定期校验支撑是否仍有效。
 class HangingEntity : public Entity {
 public:
@@ -15,6 +19,7 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
   /// 检查依附方块面是否仍满足支撑条件（且自身不与其他悬挂实体重叠）。
   virtual bool survives(World &world) const;
+  Aabb boundingBox() const override { return wallBox_; }
   Direction attachDirection() const noexcept { return attachDirection_; }
   Pos attachPos() const noexcept { return attachPos_; }
   void tick(World &world) override;
@@ -22,12 +27,17 @@ public:
 protected:
   virtual Aabb calculateBoundingBox(Pos pos, Direction direction) const;
   virtual void dropItem(World &world);
+  bool canCoexist(World &world, const Aabb &box, bool allowSameType) const;
+  void setDirection(Direction direction);
   void recalculateBoundingBox();
 
   Pos attachPos_{};
   Direction attachDirection_ = Direction::South;
   /// 支撑性检查间隔计数器（原版每 100 刻校验一次 `survives`），避免每刻对所有悬挂装饰物做方块查询。
   int checkInterval_ = 0;
+
+private:
+  Aabb wallBox_{};
 };
 
 /// 物品展示框（`minecraft:item_frame`），
@@ -49,6 +59,8 @@ public:
   bool interact(World &world, ServerPlayer &player) override;
   bool interact(World &world, ServerPlayer &player, bool offhand);
   bool hurt(World &world, DamageKind kind, float damage) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float damage) override;
   void setFramedItem(World &world, ItemStack stack);
   void setRotation(World &world, int rot);
   void rotate(World &world);
@@ -69,7 +81,7 @@ protected:
   void dropItem(World &world) override;
 
 private:
-  void dropFrameItems(World &world, bool includeFrame);
+  void dropFrameItems(World &world, bool includeFrame, bool creative);
   ItemStack framedItem_;
   int rotation_ = 0;
 };
@@ -118,6 +130,7 @@ protected:
 
 private:
   int variantIndex_ = 0;
+  std::string variantId_;
 };
 
 /// 拴绳结实体（`minecraft:leash_knot`），对应原版 26.1 `LeashFenceKnotEntity.java`。
@@ -133,6 +146,8 @@ public:
 
   void tick(World &world) override;
   bool interact(World &world, ServerPlayer &player) override;
+  bool interact(World &world, ServerPlayer &player, bool offhand);
+  void notifyLeasheeRemoved(Entity &leashee) override;
   bool hurt(World &world, DamageKind kind, float damage) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
@@ -146,7 +161,7 @@ public:
                                                                Pos pos);
 
 private:
-  void detachAllLeashes(World &world, bool dropLeads);
+  bool detachAllLeashes(World &world, bool dropLeads);
 
   Pos attachPos_{};
   int checkInterval_ = 0;

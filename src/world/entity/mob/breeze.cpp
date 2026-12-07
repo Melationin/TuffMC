@@ -1,5 +1,6 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/ai/pathfinder/node_evaluator.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/level/world.hpp"
@@ -51,6 +52,72 @@ Vec3 randomPointBehindTarget(const LivingEntity &enemy, Random &random) {
   const double rad = static_cast<double>(viewAngle) * kDegToRadF;
   const Vec3 offset{-std::sin(rad) * r, 0.0, std::cos(rad) * r};
   return enemy.position + offset;
+}
+
+std::optional<Pos> snapJumpTargetToSurface(World &world, Vec3 target) {
+  auto surface = world.clipBlock(target, target + Vec3{0.0, -10.0, 0.0});
+  if (!surface.hit)
+    surface = world.clipBlock(target, target + Vec3{0.0, 10.0, 0.0});
+  if (!surface.hit)
+    return std::nullopt;
+  return surface.pos.relative(Direction::Up);
+}
+
+std::optional<Vec3> solveBreezeJump(World &world, const Breeze &breeze,
+                                   Vec3 destination) {
+  const Vec3 delta = destination - breeze.position;
+  const Vec3 horizontal{delta.x, 0.0, delta.z};
+  const double distance = horizontal.length() - 0.5;
+  const double gravity = breeze.attributeValue(AttributeId::Gravity);
+  if (distance <= 0.0 || gravity <= 0.0)
+    return std::nullopt;
+
+  const Vec3 direction = horizontal.normalize();
+  const auto dimensions = breeze.getDimensions(Pose::LongJumping);
+  const double step = std::min(dimensions.width, dimensions.height) * 0.9;
+  const double maximumVelocity =
+      0.058333334f * breeze.attributeValue(AttributeId::FollowRange);
+  std::array angles{40, 55, 60, 75, 80};
+  for (int i = static_cast<int>(angles.size()) - 1; i > 0; --i)
+    std::swap(angles[i], angles[world.random.nextInt(i + 1)]);
+
+  for (const int angle : angles) {
+    const double radians = static_cast<float>(angle) * kDegToRadF;
+    const double cosine = std::cos(radians);
+    const double denominator = distance * std::sin(2.0 * radians) -
+                               2.0 * delta.y * cosine * cosine;
+    if (denominator <= 0.0)
+      continue;
+    const double velocity =
+        std::sqrt(distance * distance * gravity / denominator);
+    if (velocity > maximumVelocity)
+      continue;
+    const double vx = velocity * cosine;
+    const double vy = velocity * std::sin(radians);
+    const double slope = std::tan(radians);
+    const double curvature = (slope * distance - delta.y) / (distance * distance);
+    const double endSlope = slope - 2.0 * curvature * distance;
+    const int samples = static_cast<int>(std::ceil(
+        distance * std::hypot(1.0, std::max(slope, std::abs(endSlope))) / step));
+    bool clear = true;
+    for (int i = 1; i <= samples; ++i) {
+      const double along = distance * i / samples;
+      const Vec3 point = breeze.position + direction * along +
+                         Vec3{0.0, along * (slope - curvature * along), 0.0};
+      if (!world.noCollision(&breeze,
+                             dimensions.makeBoundingBox(point).deflate(1.0e-6))) {
+        clear = false;
+        break;
+      }
+    }
+    if (clear) {
+      Vec3 result = (direction * vx + Vec3{0.0, vy, 0.0}) * 0.95f;
+      if (const auto *boost = breeze.getEffect(MobEffectId::JumpBoost))
+        result.y += result.normalize().y * 0.1 * (boost->amplifier + 1.0);
+      return result;
+    }
+  }
+  return std::nullopt;
 }
 
 // ===========================================================================
@@ -494,16 +561,21 @@ protected:
         return false;
     }
 
-    const Vec3 rawBehind = randomPointBehindTarget(*target, world.random);
-    const Pos snap{static_cast<int>(std::floor(rawBehind.x)),
-                   static_cast<int>(std::floor(rawBehind.y)),
-                   static_cast<int>(std::floor(rawBehind.z))};
-    if (!breezeHasLineOfSightToPoint(world, *breeze,
-                                     Vec3{snap.x + 0.5, static_cast<double>(snap.y) + 0.5,
-                                          snap.z + 0.5})) {
+    const auto landing = snapJumpTargetToSurface(
+        world, randomPointBehindTarget(*target, world.random));
+    if (!landing)
+      return false;
+    const auto surface = world.getBlock(landing->relative(Direction::Down));
+    if ((!breeze->fireImmune() && NodeEvaluator::isBurningBlock(world, surface)) ||
+        surface.is(Blocks::WITHER_ROSE) || surface.is(Blocks::SWEET_BERRY_BUSH) ||
+        surface.is(Blocks::CACTUS) || surface.is(Blocks::POWDER_SNOW))
+      return false;
+    const Vec3 center{landing->x + 0.5, landing->y + 0.5, landing->z + 0.5};
+    if (!breezeHasLineOfSightToPoint(world, *breeze, center) &&
+        !breezeHasLineOfSightToPoint(world, *breeze, center + Vec3{0, 4, 0})) {
       return false;
     }
-    brain_->setMemory(MemoryModuleType::BreezeJumpTarget, snap);
+    brain_->setMemory(MemoryModuleType::BreezeJumpTarget, *landing);
     return true;
   }
 
@@ -546,26 +618,13 @@ protected:
         breeze->pose() == Pose::Inhaling) {
       const auto targetPos =
           brain_->getMemoryAs<Pos>(MemoryModuleType::BreezeJumpTarget);
-      if (!targetPos) {
+      const auto velocity = targetPos ? solveBreezeJump(
+          world, *breeze, {targetPos->x + 0.5, static_cast<double>(targetPos->y),
+                           targetPos->z + 0.5}) : std::nullopt;
+      if (!velocity) {
         breeze->setPose(Pose::Standing);
         return;
       }
-      const Vec3 dest{targetPos->x + 0.5, static_cast<double>(targetPos->y),
-                      targetPos->z + 0.5};
-      Vec3 delta = dest - breeze->position;
-      const double horizDist =
-          std::sqrt(delta.x * delta.x + delta.z * delta.z);
-      const double maxVel =
-          0.058333334 * breeze->attributeValue(AttributeId::FollowRange);
-      const double speed =
-          std::min(maxVel, std::max(0.45, horizDist * 0.14));
-      Vec3 horiz = horizDist > 1.0e-5
-                       ? Vec3{delta.x / horizDist, 0.0, delta.z / horizDist}
-                       : Vec3{0.0, 0.0, 1.0};
-      const double angleRad = 55.0 * kDegToRadF;
-      const Vec3 vel{horiz.x * speed * std::cos(angleRad),
-                     speed * std::sin(angleRad) + 0.25,
-                     horiz.z * speed * std::cos(angleRad)};
       if (inWater)
         brain_->setMemory(MemoryModuleType::BreezeLeavingWater, true);
       world.playEntitySound("minecraft:entity.breeze.jump",
@@ -573,7 +632,7 @@ protected:
       breeze->setPose(Pose::LongJumping);
       breeze->yaw = breeze->yBodyRot;
       breeze->setDiscardFriction(true);
-      breeze->setDeltaMovement(vel);
+      breeze->setDeltaMovement(*velocity);
     } else if (breeze->pose() == Pose::LongJumping &&
                (breeze->onGround ||
                 (inWater &&

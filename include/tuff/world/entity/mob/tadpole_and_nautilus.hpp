@@ -118,9 +118,11 @@ public:
   ~Nautilus() override = default;
 
   int maxAirSupply() const override { return kNautilusAirSupply; }
-  void aiStep(World &world) override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner);
+
+protected:
+  void handleAirSupply(World &world, int preTickAirSupply) override;
 };
 
 /// 26.1 僵尸鹦鹉螺实体（`minecraft:zombie_nautilus`），对应原版 `ZombieNautilus.java`。
@@ -185,6 +187,11 @@ public:
   bool isBaby() const noexcept override { return false; }
   void setBaby(bool) override {}
   bool isFood(const ItemStack &stack) const override;
+  bool isPregnant() const noexcept { return pregnant_; }
+  bool canFallInLove() const noexcept override {
+    return !isPregnant() && Animal::canFallInLove();
+  }
+  void spawnChildFromBreeding(World &world, Animal &partner) override;
   void aiStep(World &world) override;
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
@@ -202,6 +209,9 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  void tryLaySpawn(World &world);
+  bool pregnant_ = false;
+  int nextShoreSearchTick_ = 0;
   int variantId_ = kVariantTemperate;
   int tongueTimer_ = 0;
   int eatCooldown_ = 0;

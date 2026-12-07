@@ -9,6 +9,7 @@
 #include "tuff/world/item/item_tags.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 
@@ -40,9 +41,11 @@ void AgeableMob::syncDataFields() {
 
 void AgeableMob::aiStep(World &world) {
   PathfinderMob::aiStep(world);
+  if (ageLockCooldown_ > 0)
+    --ageLockCooldown_;
   if (isAlive()) {
     int currentAge = getAge();
-    if (currentAge < 0) {
+    if (canAgeUp()) {
       setAge(currentAge + 1);
     } else if (currentAge > 0) {
       setAge(currentAge - 1);
@@ -51,16 +54,16 @@ void AgeableMob::aiStep(World &world) {
 }
 
 void AgeableMob::ageUp(int seconds, bool forced) {
-  int nextAge = getAge() + seconds * 20;
-  if (nextAge > 0) {
-    nextAge = 0;
-  }
-  // 26.1 AgeableMob.java:117 has `int delta = age - age` (= 0), keeping
-  // forcedAge at 0 so fed babies become immediately breedable at age 0.
-  const int delta = 0;
+  if (!canAgeUp())
+    return;
+  const int nextAge = static_cast<int>(
+      std::clamp(static_cast<std::int64_t>(getAge()) +
+                     static_cast<std::int64_t>(seconds) * 20,
+                 static_cast<std::int64_t>(std::numeric_limits<int>::min()),
+                 std::int64_t{0}));
+  // Java 26.1 adds a zero delta to ForcedAge.
   setAge(nextAge);
   if (forced) {
-    forcedAge_ += delta;
     if (forcedAgeTimer_ == 0) {
       forcedAgeTimer_ = 40;
     }
@@ -68,6 +71,31 @@ void AgeableMob::ageUp(int seconds, bool forced) {
   if (getAge() == 0) {
     setAge(forcedAge_);
   }
+}
+
+bool AgeableMob::interact(World &world, ServerPlayer &player) {
+  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  const auto type = typeName();
+  if (held.is(Items::GOLDEN_DANDELION) && isBaby() && ageLockCooldown_ == 0 &&
+      type != "minecraft:villager" && type != "minecraft:skeleton_horse" &&
+      type != "minecraft:zombie_horse") {
+    setAgeLocked(!isAgeLocked());
+    setAge(kBabyStartAge);
+    ageLockCooldown_ = 40;
+    if (isAgeLocked())
+      setPersistenceRequired();
+    if (!player.creative) {
+      ItemStack updated = held;
+      --updated.count;
+      player.setItemSlot(EquipmentSlot::MainHand,
+                         updated.count > 0 ? std::move(updated) : ItemStack{});
+    }
+    world.playSound(isAgeLocked() ? "minecraft:item.golden_dandelion.use"
+                                  : "minecraft:item.golden_dandelion.unuse",
+                    SoundSource::Players, position, 1.0f, 1.0f);
+    return true;
+  }
+  return PathfinderMob::interact(world, player);
 }
 
 int AgeableMob::getSpeedUpSecondsWhenFeeding(int ticksUntilAdult) {
@@ -91,14 +119,25 @@ SpawnGroupData AgeableMob::finalizeSpawn(Random &random,
 
 void AgeableMob::addAdditionalSaveData(nbt::Tag &compound) const {
   PathfinderMob::addAdditionalSaveData(compound);
-  if (age != 0)
-    entity_nbt::addTag(compound, "Age", entity_nbt::intTag(3, age));
+  entity_nbt::addTag(compound, "Age", entity_nbt::intTag(3, age));
+  entity_nbt::addTag(compound, "ForcedAge", entity_nbt::intTag(3, forcedAge_));
+  entity_nbt::addTag(compound, "AgeLocked",
+                     entity_nbt::intTag(1, isAgeLocked()));
 }
 
 void AgeableMob::readAdditionalSaveData(const nbt::Tag &compound) {
-  if (auto ag = entity_nbt::integerField(compound, "Age"))
-    setAge(static_cast<int>(*ag));
   PathfinderMob::readAdditionalSaveData(compound);
+  setAge(
+      static_cast<int>(entity_nbt::integerField(compound, "Age").value_or(0)));
+  forcedAge_ = static_cast<int>(
+      entity_nbt::integerField(compound, "ForcedAge").value_or(0));
+  setAgeLocked(entity_nbt::integerField(compound, "AgeLocked").value_or(0) !=
+               0);
+}
+
+bool AgeableMob::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "Age" || name == "AgeLocked" || name == "ForcedAge" ||
+         PathfinderMob::isAllowedAdditionalSaveField(name);
 }
 
 Animal::Animal(std::string_view typeId) : AgeableMob(typeId) {
@@ -145,10 +184,7 @@ void Animal::actuallyHurt(World &world, const DamageSource &source,
 
 void Animal::setInLove(World &world, const ServerPlayer *player) {
   inLove_ = 600;
-  if (player) {
-    loveCause_ = std::dynamic_pointer_cast<ServerPlayer>(
-        const_cast<ServerPlayer *>(player)->weak_from_this().lock());
-  }
+  loveCause_ = player ? std::optional<EntityUuid>{player->uuid} : std::nullopt;
   world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
 }
 
@@ -176,13 +212,27 @@ void Animal::spawnChildFromBreeding(World &world, Animal &partner) {
   }
   offspring->setBaby(true);
   snapToMob(*offspring, position.x, position.y, position.z, 0.0f);
+  finishBreeding(world, partner);
+  world.addEntity(std::move(offspring));
+}
+
+void Animal::finishBreeding(World &world, Animal &partner) {
   // TODO: award breeding stat/advancement & spawn ExperienceOrb.
   setAge(6000);
   partner.setAge(6000);
   resetLove();
   partner.resetLove();
   world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
-  world.addEntity(std::move(offspring));
+}
+
+void Animal::usePlayerItem(World &, ServerPlayer &player,
+                           const ItemStack &held) {
+  if (player.creative)
+    return;
+  ItemStack updated = held;
+  --updated.count;
+  player.setItemSlot(EquipmentSlot::MainHand,
+                     updated.count > 0 ? std::move(updated) : ItemStack{});
 }
 
 bool Animal::interact(World &world, ServerPlayer &player) {
@@ -190,25 +240,17 @@ bool Animal::interact(World &world, ServerPlayer &player) {
   if (isFood(held)) {
     const int currentAge = getAge();
     if (currentAge == 0 && canFallInLove()) {
-      if (!player.creative) {
-        ItemStack updated = held;
-        --updated.count;
-        player.setItemSlot(EquipmentSlot::MainHand,
-                           updated.count > 0 ? std::move(updated)
-                                             : ItemStack{});
-      }
+      usePlayerItem(world, player, held);
       setInLove(world, &player);
       return true;
     }
-    if (isBaby()) {
-      if (!player.creative) {
-        ItemStack updated = held;
-        --updated.count;
-        player.setItemSlot(EquipmentSlot::MainHand,
-                           updated.count > 0 ? std::move(updated)
-                                             : ItemStack{});
-      }
-      ageUp(getSpeedUpSecondsWhenFeeding(-currentAge), true);
+    if (canAgeUp()) {
+      usePlayerItem(world, player, held);
+      ageUp(getSpeedUpSecondsWhenFeeding(currentAge ==
+                                                 std::numeric_limits<int>::min()
+                                             ? std::numeric_limits<int>::max()
+                                             : -currentAge),
+            true);
       return true;
     }
   }
@@ -216,18 +258,31 @@ bool Animal::interact(World &world, ServerPlayer &player) {
 }
 
 bool Animal::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "InLove" || AgeableMob::isAllowedAdditionalSaveField(name);
+  return name == "InLove" || name == "LoveCause" ||
+         AgeableMob::isAllowedAdditionalSaveField(name);
 }
 
 void Animal::addAdditionalSaveData(nbt::Tag &compound) const {
   AgeableMob::addAdditionalSaveData(compound);
   if (inLove_ != 0)
     entity_nbt::addTag(compound, "InLove", entity_nbt::intTag(3, inLove_));
+  if (loveCause_) {
+    entity_nbt::addTag(
+        compound, "LoveCause",
+        entity_nbt::makeIntArray({(*loveCause_)[0], (*loveCause_)[1],
+                                  (*loveCause_)[2], (*loveCause_)[3]}));
+  }
 }
 
 void Animal::readAdditionalSaveData(const nbt::Tag &compound) {
-  if (auto love = entity_nbt::integerField(compound, "InLove"))
-    inLove_ = static_cast<int>(*love);
+  inLove_ = static_cast<int>(
+      entity_nbt::integerField(compound, "InLove").value_or(0));
+  loveCause_.reset();
+  if (const auto *cause = entity_nbt::field(compound, "LoveCause");
+      cause && cause->isIntArray() && cause->asInts().size() == 4) {
+    const auto &values = cause->asInts();
+    loveCause_ = EntityUuid{values[0], values[1], values[2], values[3]};
+  }
   AgeableMob::readAdditionalSaveData(compound);
 }
 

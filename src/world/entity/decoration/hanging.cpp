@@ -35,23 +35,47 @@ Vec3 dirStepVec(Direction direction) {
   return {};
 }
 
-Aabb hangingWallBox(Pos pos, Direction direction) {
+Aabb hangingWallBox(Pos pos, Direction direction, double size = 0.75) {
   const double offset = -0.46875;
   Vec3 center = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5} +
                 dirStepVec(direction) * offset;
   const double xs =
       (direction == Direction::West || direction == Direction::East) ? 0.0625
-                                                                     : 0.75;
+                                                                     : size;
   const double ys =
       (direction == Direction::Down || direction == Direction::Up) ? 0.0625
-                                                                   : 0.75;
+                                                                   : size;
   const double zs =
       (direction == Direction::North || direction == Direction::South) ? 0.0625
-                                                                       : 0.75;
+                                                                       : size;
   return Aabb::ofSize(center, xs, ys, zs);
 }
 
+float yawForDirection(Direction dir) noexcept {
+  switch (dir) {
+  case Direction::West:
+    return 90.0f;
+  case Direction::North:
+    return 180.0f;
+  case Direction::East:
+    return 270.0f;
+  default:
+    return 0.0f;
+  }
+}
+
 } // namespace
+
+bool decoration::isInvulnerableToBase(const Entity &entity,
+                                     const DamageSource &source) {
+  return entity.isRemoved() ||
+         (entity.isInvulnerable() && !source.bypassesInvulnerability &&
+          !source.isCreativePlayer) ||
+         (source.isFire && entity.fireImmune()) ||
+         (source.isFall &&
+          entity.tagBundle().hasTag(entity.typeName(),
+                                    EntityTypeTag::FallDamageImmune));
+}
 
 HangingEntity::HangingEntity(std::string typeName, Pos attachPos,
                              Direction direction)
@@ -64,6 +88,10 @@ HangingEntity::HangingEntity(std::string typeName, Pos attachPos,
 
 void HangingEntity::syncDataFields() {
   entityData_.set(kDataDirectionId, attachDirection_);
+  // Generic entity loading can restore Pos after the block attachment.
+  const Vec3 center = wallBox_.getCenter();
+  if (position.x != center.x || position.y != center.y || position.z != center.z)
+    setDirection(attachDirection_);
 }
 
 Aabb HangingEntity::calculateBoundingBox(Pos pos, Direction direction) const {
@@ -71,9 +99,31 @@ Aabb HangingEntity::calculateBoundingBox(Pos pos, Direction direction) const {
 }
 
 void HangingEntity::recalculateBoundingBox() {
-  const Aabb box = calculateBoundingBox(attachPos_, attachDirection_);
-  const Vec3 center = box.getCenter();
-  setPos(center.x, center.y - dimensions().height * 0.5, center.z);
+  wallBox_ = calculateBoundingBox(attachPos_, attachDirection_);
+  setPos(wallBox_.getCenter());
+  syncSectionBoundingBox();
+}
+
+void HangingEntity::setDirection(Direction direction) {
+  attachDirection_ = direction;
+  entityData_.set(kDataDirectionId, direction);
+  yaw = oldYaw = yawForDirection(direction);
+  pitch = oldPitch = direction == Direction::Up ? -90.0f
+                     : direction == Direction::Down ? 90.0f : 0.0f;
+  recalculateBoundingBox();
+}
+
+bool HangingEntity::canCoexist(World &world, const Aabb &box,
+                               bool allowSameType) const {
+  for (const Entity *other : world.entitiesIn(box)) {
+    const auto *hanging = dynamic_cast<const HangingEntity *>(other);
+    if (hanging && hanging != this && !hanging->isRemoved() &&
+        (hanging->attachDirection() == attachDirection_ ||
+         (!allowSameType && hanging->typeName() == typeName()))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool HangingEntity::survives(World &world) const {
@@ -113,10 +163,10 @@ void HangingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
       attachPos_ = {ints[0], ints[1], ints[2]};
     }
   }
-  if (auto f = integerField(compound, "Facing"))
-    attachDirection_ =
-        static_cast<Direction>(std::clamp<std::int64_t>(*f, 0, 5));
-  recalculateBoundingBox();
+  if (const auto f = integerField(compound, "Facing"); f && *f >= 0 && *f <= 5)
+    setDirection(static_cast<Direction>(*f));
+  else
+    setDirection(attachDirection_);
 }
 
 ItemFrame::ItemFrame(Pos attachPos, Direction direction)
@@ -126,43 +176,29 @@ ItemFrame::ItemFrame(std::string typeName, Pos attachPos, Direction direction)
     : HangingEntity(std::move(typeName), attachPos, direction) {
   entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, framedItem_);
   entityData_.define(kDataRotationId, EntityDataSerializer::Int, rotation_);
-  if (direction == Direction::North || direction == Direction::South ||
-      direction == Direction::East || direction == Direction::West) {
-    pitch = 0.0f;
-    switch (direction) {
-    case Direction::South:
-      yaw = 0.0f;
-      break;
-    case Direction::West:
-      yaw = 90.0f;
-      break;
-    case Direction::North:
-      yaw = 180.0f;
-      break;
-    case Direction::East:
-      yaw = 270.0f;
-      break;
-    default:
-      break;
-    }
-  } else {
-    pitch = direction == Direction::Up ? -90.0f : 90.0f;
-    yaw = 0.0f;
-  }
-  oldYaw = yaw;
-  oldPitch = pitch;
-  recalculateBoundingBox();
+  setDirection(direction);
 }
 
 GlowItemFrame::GlowItemFrame(Pos attachPos, Direction direction)
     : ItemFrame("minecraft:glow_item_frame", attachPos, direction) {}
 
 Aabb ItemFrame::calculateBoundingBox(Pos pos, Direction direction) const {
-  return hangingWallBox(pos, direction);
+  const bool hasMap = !framedItem_.empty() && framedItem_.components &&
+                      framedItem_.components->mapId.has_value();
+  return hangingWallBox(pos, direction, hasMap ? 1.0 : 0.75);
 }
 
 bool ItemFrame::survives(World &world) const {
-  return fixed || HangingEntity::survives(world);
+  if (fixed)
+    return true;
+  const Aabb popBox = hangingWallBox(attachPos_, attachDirection_);
+  if (world.hasBlockCollision(popBox, this))
+    return false;
+  const BlockState support =
+      world.getBlock(attachPos_.relative(opposite(attachDirection_)));
+  return (blocksMotion(support) ||
+          (attachDirection_ == Direction::Up && isDiodeBlock(support))) &&
+         canCoexist(world, popBox, true);
 }
 
 void ItemFrame::syncDataFields() {
@@ -176,6 +212,7 @@ void ItemFrame::setFramedItem(World &world, ItemStack stack) {
     stack.count = 1;
   framedItem_ = std::move(stack);
   entityData_.set(kDataItemId, framedItem_);
+  recalculateBoundingBox();
   world.updateNeighbourForOutputSignal(attachPos_,
                                        world.getBlock(attachPos_).block());
 }
@@ -243,31 +280,47 @@ bool ItemFrame::interact(World &world, ServerPlayer &player, bool offhand) {
   return true;
 }
 
-bool ItemFrame::hurt(World &world, DamageKind kind, float) {
-  if (fixed || isRemoved())
+bool ItemFrame::hurt(World &world, DamageKind kind, float damage) {
+  return hurtServer(world, DamageSource::fromKind(kind), damage);
+}
+
+bool ItemFrame::hurtServer(World &world, const DamageSource &source, float) {
+  if (decoration::isInvulnerableToBase(*this, source))
     return false;
-  if (kind != DamageKind::Explosion && !framedItem_.empty()) {
-    dropFrameItems(world, false);
-    setRotation(world, 0);
-  } else {
-    discard();
-    dropItem(world);
+
+  if (fixed && !source.bypassesInvulnerability && !source.isCreativePlayer)
+    return false;
+  if (!fixed && !source.isExplosion && !framedItem_.empty()) {
+    dropFrameItems(world, false, source.isCreativePlayer);
+    world.gameEvent(GameEventId::BlockChange, position,
+                    GameEventContext::of(source.causingEntity));
+    world.playSound(isGlow() ? "minecraft:entity.glow_item_frame.remove_item"
+                             : "minecraft:entity.item_frame.remove_item",
+                    SoundSource::Neutral, position, 1.0f, 1.0f);
+    return true;
   }
+  if (!world.rules.mobGriefing &&
+      dynamic_cast<const Mob *>(source.causingEntity))
+    return false;
+  kill(world);
+  dropFrameItems(world, true, source.isCreativePlayer);
   return true;
 }
 
 void ItemFrame::dropItem(World &world) {
-  dropFrameItems(world, true);
+  dropFrameItems(world, true, false);
 }
 
-void ItemFrame::dropFrameItems(World &world, bool includeFrame) {
+void ItemFrame::dropFrameItems(World &world, bool includeFrame, bool creative) {
+  if (fixed)
+    return;
   ItemStack displayed = std::move(framedItem_);
   setFramedItem(world, {});
-  if (!world.rules.entityDrops)
+  if (!world.rules.entityDrops || creative)
     return;
   if (includeFrame)
     spawnAtLocation(world, itemStack(std::string(frameItemId()), 1));
-  if (!displayed.empty() && world.random.nextFloat() < dropChance)
+  if (!displayed.empty() && getRandom().nextFloat() < dropChance)
     spawnAtLocation(world, displayed);
 }
 
@@ -277,30 +330,30 @@ void ItemFrame::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "ItemRotation", intTag(1, rotation_));
   addTag(compound, "ItemDropChance", realTag(5, dropChance));
   addTag(compound, "Fixed", intTag(1, fixed ? 1 : 0));
+  addTag(compound, "Invisible", intTag(1, isInvisible() ? 1 : 0));
   if (!framedItem_.empty())
     addTag(compound, "Item", encodeItemStackTag(framedItem_));
 }
 
 void ItemFrame::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
+  framedItem_ = {};
+  rotation_ = 0;
+  fixed = false;
+  setInvisible(false);
+  attachDirection_ = Direction::Down;
+
+  if (const nbt::Tag *it = field(compound, "Item");
+      it && decodeItemStackTag(*it, framedItem_)) {
+    framedItem_.count = 1;
+  }
+  if (const auto rot = integerField(compound, "ItemRotation"))
+    rotation_ = static_cast<int>((*rot % 8 + 8) % 8);
+  dropChance = static_cast<float>(realField(compound, "ItemDropChance").value_or(1.0));
+  fixed = integerField(compound, "Fixed").value_or(0) != 0;
+  setInvisible(integerField(compound, "Invisible").value_or(0) != 0);
   HangingEntity::readAdditionalSaveData(compound);
-  if (const nbt::Tag *it = field(compound, "Item")) {
-    ItemStack stack;
-    if (decodeItemStackTag(*it, stack)) {
-      if (!stack.empty())
-        stack.count = 1;
-      framedItem_ = std::move(stack);
-      entityData_.set(kDataItemId, framedItem_);
-    }
-  }
-  if (auto rot = integerField(compound, "ItemRotation")) {
-    rotation_ = ((static_cast<int>(*rot) % 8) + 8) % 8;
-    entityData_.set(kDataRotationId, rotation_);
-  }
-  if (auto dc = realField(compound, "ItemDropChance"))
-    dropChance = static_cast<float>(*dc);
-  if (auto fx = integerField(compound, "Fixed"))
-    fixed = *fx != 0;
+  syncDataFields();
 }
 
 bool ItemFrame::readAdditionalSaveDataChecked(World &world,
@@ -309,19 +362,8 @@ bool ItemFrame::readAdditionalSaveDataChecked(World &world,
                                               std::string &error) {
   (void)unsupported;
   (void)error;
-  using namespace entity_nbt;
-  HangingEntity::readAdditionalSaveData(compound);
-  if (const nbt::Tag *it = field(compound, "Item")) {
-    ItemStack stack;
-    if (decodeItemStackTag(*it, stack))
-      setFramedItem(world, std::move(stack));
-  }
-  if (auto rot = integerField(compound, "ItemRotation"))
-    setRotation(world, static_cast<int>(*rot));
-  if (auto dc = realField(compound, "ItemDropChance"))
-    dropChance = static_cast<float>(*dc);
-  if (auto fx = integerField(compound, "Fixed"))
-    fixed = *fx != 0;
+  (void)world;
+  readAdditionalSaveData(compound);
   return true;
 }
 
@@ -460,33 +502,16 @@ std::optional<Direction> directionFromFacingName(std::string_view name) noexcept
   return std::nullopt;
 }
 
-float yawForDirection(Direction dir) noexcept {
-  switch (dir) {
-  case Direction::South:
-    return 0.0f;
-  case Direction::West:
-    return 90.0f;
-  case Direction::North:
-    return 180.0f;
-  case Direction::East:
-    return 270.0f;
-  default:
-    return 0.0f;
-  }
-}
-
 } // namespace
 
 PaintingEntity::PaintingEntity(Pos attachPos, Direction direction,
                                std::string_view variant)
     : HangingEntity("minecraft:painting", attachPos,
-                    normalizeHorizontalDirection(direction)),
-      variantIndex_(variantIndexFromName(variant)) {
+                    normalizeHorizontalDirection(direction)) {
   entityData_.define(kDataPaintingVariantId,
                      EntityDataSerializer::PaintingVariant, variantIndex_);
-  yaw = yawForDirection(attachDirection_);
-  oldYaw = yaw;
-  recalculateBoundingBox();
+  setDirection(attachDirection_);
+  setVariant(variant);
 }
 
 int PaintingEntity::variantIndexFromName(std::string_view name) noexcept {
@@ -505,17 +530,28 @@ std::string_view PaintingEntity::variantNameFromIndex(int index) noexcept {
 }
 
 std::string_view PaintingEntity::variant() const noexcept {
-  return variantNameFromIndex(variantIndex_);
+  return variantId_;
 }
 
 void PaintingEntity::setVariant(std::string_view variantId) {
-  setVariantIndex(variantIndexFromName(variantId));
+  const int index = variantIndexFromName(variantId);
+  const auto builtinId = variantNameFromIndex(index);
+  if (canonicalName(std::string(variantId)) == builtinId) {
+    setVariantIndex(index);
+    return;
+  }
+  // The built-in table supplies fallback geometry and metadata for custom IDs.
+  variantId_ = variantId;
+  variantIndex_ = index;
+  entityData_.set(kDataPaintingVariantId, variantIndex_);
+  recalculateBoundingBox();
 }
 
 void PaintingEntity::setVariantIndex(int index) {
   if (index < 0 || index >= static_cast<int>(kPaintingVariants.size()))
     index = 0;
   variantIndex_ = index;
+  variantId_ = variantNameFromIndex(index);
   entityData_.set(kDataPaintingVariantId, variantIndex_);
   recalculateBoundingBox();
 }
@@ -547,8 +583,8 @@ Aabb PaintingEntity::calculateBoundingBox(Pos pos, Direction direction) const {
 }
 
 bool PaintingEntity::survives(World &world) const {
-  const Aabb box = calculateBoundingBox(attachPos_, attachDirection_);
-  if (!world.noCollision(box))
+  const Aabb box = boundingBox();
+  if (world.hasBlockCollision(box, this))
     return false;
 
   const Direction left = counterClockWise(attachDirection_);
@@ -569,13 +605,7 @@ bool PaintingEntity::survives(World &world) const {
     }
   }
 
-  for (const Entity *other : world.entitiesIn(box)) {
-    if (!other || other == this || other->isRemoved())
-      continue;
-    if (dynamic_cast<const HangingEntity *>(other) != nullptr)
-      return false;
-  }
-  return true;
+  return canCoexist(world, box, false);
 }
 
 bool PaintingEntity::hurt(World &world, DamageKind kind, float damage) {
@@ -610,25 +640,23 @@ void PaintingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
 
 void PaintingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
+  attachDirection_ = Direction::South;
   HangingEntity::readAdditionalSaveData(compound);
+  Direction direction = normalizeHorizontalDirection(attachDirection_);
   if (const nbt::Tag *f = field(compound, "facing")) {
     if (f->isInteger()) {
-      attachDirection_ = directionFromLegacy2D(static_cast<int>(f->asNumber()));
+      direction = directionFromLegacy2D(static_cast<int>(f->asNumber() % 4));
     } else if (f->isString()) {
       if (auto d = directionFromFacingName(f->asStringView()))
-        attachDirection_ = *d;
+        direction = *d;
     }
-  } else {
-    attachDirection_ = normalizeHorizontalDirection(attachDirection_);
   }
+  setDirection(direction);
   if (const nbt::Tag *v = field(compound, "variant"); v && v->isString()) {
     setVariant(v->asStringView());
   } else {
     setVariantIndex(0);
   }
-  yaw = yawForDirection(attachDirection_);
-  oldYaw = yaw;
-  recalculateBoundingBox();
 }
 
 // ===========================================================================
@@ -645,27 +673,55 @@ bool LeashFenceKnotEntity::survives(World &world) const {
   return world.hasTag(world.getBlock(attachPos_), BlockTag::Fences);
 }
 
-void LeashFenceKnotEntity::detachAllLeashes(World &world, bool dropLeads) {
-  const auto attachedToKnot = [this](const Entity &entity) {
-    if (entity.isRemoved())
-      return false;
-    if (const auto holder = entity.getLeashHolder())
-      return holder.get() == this;
-    const auto *mob = dynamic_cast<const Mob *>(&entity);
-    return mob && mob->isLeashed() && mob->leashHolderUuid() == uuid;
-  };
-
-  std::vector<std::shared_ptr<Entity>> attached;
-  for (const auto &entity : world.entities) {
-    if (entity && attachedToKnot(*entity))
-      attached.push_back(entity);
-  }
-  for (const auto &entity : attached) {
-    if (!attachedToKnot(*entity))
+bool LeashFenceKnotEntity::detachAllLeashes(World &world, bool dropLeads) {
+  const Aabb scanBox = Aabb::ofSize(boundingBox().getCenter(), 32, 32, 32);
+  std::vector<std::shared_ptr<Entity>> toDetach;
+  std::vector<std::shared_ptr<Mob>> legacyToDetach;
+  for (Entity *entity : world.entitiesIn(scanBox)) {
+    if (!entity || entity->isRemoved())
       continue;
-    entity->removeLeash(world);
-    if (dropLeads && world.rules.entityDrops)
-      entity->spawnAtLocation(world, itemStack(Items::LEAD, 1));
+    if (entity->getLeashHolder().get() == this) {
+      if (auto shared = entity->weak_from_this().lock())
+        toDetach.push_back(std::move(shared));
+      continue;
+    }
+    if (auto *mob = dynamic_cast<Mob *>(entity);
+        mob && mob->leashHolderUuid() == uuid) {
+      if (auto shared =
+              std::dynamic_pointer_cast<Mob>(mob->weak_from_this().lock()))
+        legacyToDetach.push_back(std::move(shared));
+    }
+  }
+  const bool shouldDrop = dropLeads && world.rules.entityDrops;
+  bool detached = false;
+  for (const auto &entity : toDetach) {
+    if (entity && !entity->isRemoved() &&
+        entity->getLeashHolder().get() == this) {
+      entity->dropLeash(world, true, shouldDrop);
+      detached = true;
+    }
+  }
+  for (const auto &mob : legacyToDetach) {
+    if (mob && !mob->isRemoved() && mob->leashHolderUuid() == uuid) {
+      mob->setLeashed(false);
+      mob->setLeashHolderUuid(std::nullopt);
+      if (shouldDrop)
+        mob->spawnAtLocation(world, ItemStack(Items::LEAD, 1));
+      detached = true;
+    }
+  }
+  return detached;
+}
+
+void LeashFenceKnotEntity::notifyLeasheeRemoved(Entity &) {
+  World *world = lastWorldPtr();
+  if (!world || isRemoved())
+    return;
+  const Aabb scanBox = Aabb::ofSize(boundingBox().getCenter(), 32, 32, 32);
+  if (std::ranges::none_of(world->entitiesIn(scanBox), [this](const Entity *entity) {
+        return !entity->isRemoved() && entity->getLeashHolder().get() == this;
+      })) {
+    discard();
   }
 }
 
@@ -683,51 +739,43 @@ void LeashFenceKnotEntity::tick(World &world) {
 }
 
 bool LeashFenceKnotEntity::interact(World &world, ServerPlayer &player) {
-  const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() && held.is(Items::SHEARS)) {
-    detachAllLeashes(world, world.rules.entityDrops && !player.creative);
-    world.playSound("minecraft:entity.leash_knot.break", SoundSource::Neutral,
+  return interact(world, player, false);
+}
+
+bool LeashFenceKnotEntity::interact(World &world, ServerPlayer &player,
+                                   bool offhand) {
+  if (isRemoved())
+    return false;
+  const EquipmentSlot handSlot =
+      offhand ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
+  ItemStack held = player.getItemBySlot(handSlot);
+  if (held.is(Items::SHEARS) && detachAllLeashes(world, !player.creative)) {
+    world.playSound("minecraft:item.shears.snip", SoundSource::Neutral,
                     position, 1.0f, 1.0f);
-    discard();
+    if (held.hurtAndBreak(1, player.creative, &world.random))
+      world.broadcastEntityEvent(player, entityEventForEquipmentBreak(handSlot));
+    player.setItemSlot(handSlot, std::move(held));
     return true;
   }
 
-  bool attachedMob = false;
-  for (const auto &ent : world.entities) {
-    if (!ent || ent->isRemoved())
-      continue;
-    auto *mob = dynamic_cast<Mob *>(ent.get());
-    if (!mob || !mob->isLeashed())
-      continue;
-    if (mob->leashHolderUuid() == player.uuid) {
-      mob->setLeashHolderUuid(uuid);
-      attachedMob = true;
-    }
-  }
-
-  bool transferred = false;
-  if (!attachedMob && !player.isShiftKeyDown()) {
-    for (const auto &ent : world.entities) {
-      if (!ent || ent->isRemoved())
-        continue;
-      auto *mob = dynamic_cast<Mob *>(ent.get());
-      if (!mob || !mob->isLeashed())
-        continue;
-      if (mob->leashHolderUuid() == uuid) {
-        mob->setLeashHolderUuid(player.uuid);
+  const auto transferLeashes = [&world](Entity &from, Entity &to) {
+    const Aabb scanBox = Aabb::ofSize(from.boundingBox().getCenter(), 32, 32, 32);
+    bool transferred = false;
+    for (Entity *entity : world.entitiesIn(scanBox)) {
+      if (!entity->isRemoved() && entity->getLeashHolder().get() == &from &&
+          entity->leashDistanceTo(to) <= 10.0 &&
+          entity->canHaveALeashAttachedTo(to)) {
+        entity->setLeashedTo(to);
         transferred = true;
       }
     }
-  }
+    return transferred;
+  };
+  if (!transferLeashes(player, *this) &&
+      (player.isShiftKeyDown() || !transferLeashes(*this, player)))
+    return Entity::interact(world, player);
 
-  if (!attachedMob && !transferred) {
-    detachAllLeashes(world, world.rules.entityDrops && !player.creative);
-    world.playSound("minecraft:entity.leash_knot.break", SoundSource::Neutral,
-                    position, 1.0f, 1.0f);
-    discard();
-    return true;
-  }
-
+  world.gameEvent(GameEventId::BlockAttach, position, GameEventContext::of(&player));
   world.playSound("minecraft:entity.leash_knot.place", SoundSource::Neutral,
                   position, 1.0f, 1.0f);
   return true;

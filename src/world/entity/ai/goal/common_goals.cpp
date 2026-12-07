@@ -1,10 +1,12 @@
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/world.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -206,56 +208,50 @@ bool LookAtPlayerGoal::canUse(World &world) {
   if (world.random.nextFloat() >= probability_) {
     return false;
   }
-  lookAt_.reset();
-  if (auto tgt = mob_.getTarget()) {
-    lookAt_ = tgt;
-  }
-
-  const double maxDistSqr =
-      static_cast<double>(lookDistance_) * static_cast<double>(lookDistance_);
+  const auto conditions =
+      TargetingConditions::forNonCombat().setRange(lookDistance_);
   const Vec3 eye = mob_.eyePosition();
+  double bestDistSqr = std::numeric_limits<double>::infinity();
+  std::shared_ptr<LivingEntity> best;
+  const auto consider = [&](Entity &entity) {
+    if (entity.isRemoved() || !entity.isLiving()) {
+      return;
+    }
+    auto &living = static_cast<LivingEntity &>(entity);
+    const double distSqr = (living.position - eye).lengthSqr();
+    if (distSqr < bestDistSqr && conditions.test(world, &mob_, living)) {
+      if (auto candidate = std::static_pointer_cast<LivingEntity>(
+              living.weak_from_this().lock())) {
+        bestDistSqr = distSqr;
+        best = std::move(candidate);
+      }
+    }
+  };
 
   if (targetPlayersOnly_) {
-    double bestDistSqr = maxDistSqr;
-    std::shared_ptr<LivingEntity> bestPlayer;
+    const double searchRadius =
+        lookDistance_ > 0.0f
+            ? std::max(static_cast<double>(lookDistance_),
+                       TargetingConditions::kMinVisibilityDistanceForInvisibleTarget)
+            : -1.0;
     world.forEachNonSpectatorPlayerInRadius(
-        eye, static_cast<double>(lookDistance_), [&](Entity &p) {
-          if (p.isRemoved() || !p.isAlive() || mob_.hasPassenger(p)) {
-            return;
-          }
-          const double dSqr = (p.position - eye).lengthSqr();
-          if (dSqr <= bestDistSqr) {
-            if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
-                    p.weak_from_this().lock())) {
-              bestDistSqr = dSqr;
-              bestPlayer = std::move(shared);
-            }
+        mob_.position, searchRadius, [&](Entity &player) {
+          if (!mob_.hasIndirectPassenger(player)) {
+            consider(player);
           }
         });
-    lookAt_ = bestPlayer;
   } else {
     const Aabb box =
         mob_.boundingBox().inflate(lookDistance_, 3.0, lookDistance_);
-    double bestDistSqr = maxDistSqr;
-    std::shared_ptr<LivingEntity> bestEntity;
-    for (Entity *e : world.entitiesIn(box)) {
-      if (!e || e == &mob_ || e->isRemoved() || !e->isLiving() ||
-          !e->isAlive() || e->isSpectator()) {
-        continue;
-      }
-      const double dSqr = (e->position - eye).lengthSqr();
-      if (dSqr <= bestDistSqr) {
-        if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
-                e->weak_from_this().lock())) {
-          bestDistSqr = dSqr;
-          bestEntity = std::move(shared);
-        }
+    for (Entity *entity : world.entitiesIn(box)) {
+      if (entity) {
+        consider(*entity);
       }
     }
-    lookAt_ = bestEntity;
   }
 
-  return !lookAt_.expired();
+  lookAt_ = best;
+  return best != nullptr;
 }
 
 bool LookAtPlayerGoal::canContinueToUse(World &world) {

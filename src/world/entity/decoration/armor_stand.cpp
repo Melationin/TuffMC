@@ -1,10 +1,13 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <cmath>
+#include <limits>
 
 namespace tuff {
 namespace {
@@ -13,20 +16,23 @@ nbt::Tag encodeRotations(const Rotations3f &r) {
   return entity_nbt::makeFloatList({r.x, r.y, r.z});
 }
 
-bool decodeRotations(const nbt::Tag *tag, Rotations3f &out) {
-  if (!tag)
-    return true;
-  if (!tag->isList() || tag->asList().size() != 3)
-    return false;
+Rotations3f decodeRotations(const nbt::Tag *tag, Rotations3f fallback) {
+  if (!tag || !tag->isList() || tag->asList().size() != 3)
+    return fallback;
   const auto &list = tag->asList();
   for (const nbt::Tag &e : list) {
-    if ((!e.isFloat() && !e.isDouble()) || !std::isfinite(e.asReal()))
-      return false;
+    if (!e.isFloat() && !e.isDouble() && !e.isInteger())
+      return fallback;
   }
-  out = {static_cast<float>(list[0].asReal()),
-         static_cast<float>(list[1].asReal()),
-         static_cast<float>(list[2].asReal())};
-  return true;
+  const auto normalize = [](const nbt::Tag &angle) {
+    const double value = angle.isInteger()
+                             ? static_cast<double>(angle.asNumber())
+                             : angle.asReal();
+    if (!(std::abs(value) <= std::numeric_limits<float>::max()))
+      return 0.0f;
+    return std::fmod(static_cast<float>(value), 360.0f);
+  };
+  return {normalize(list[0]), normalize(list[1]), normalize(list[2])};
 }
 
 } // namespace
@@ -128,6 +134,25 @@ EquipmentSlot
 ArmorStand::getEquipmentSlotForItem(const ItemStack &stack) const {
   if (stack.empty() || !stack.item())
     return EquipmentSlot::MainHand;
+  if (stack.components) {
+    constexpr std::string_view component = "minecraft:equippable";
+    if (stack.components->isComponentRemoved(component))
+      return EquipmentSlot::MainHand;
+    if (const auto it =
+            stack.components->extraComponents.find("minecraft:equippable");
+        it != stack.components->extraComponents.end()) {
+      const auto *slotTag = entity_nbt::field(it->second, "slot");
+      if (slotTag && slotTag->isString()) {
+        for (const auto &[slot, name] : entity_nbt::kEquipmentSlotNames) {
+          if (slotTag->asStringView() == name && slot != EquipmentSlot::Body &&
+              slot != EquipmentSlot::Saddle && !isDisabled(slot)) {
+            return slot;
+          }
+        }
+      }
+      return EquipmentSlot::MainHand;
+    }
+  }
   EquipmentSlot candidate = EquipmentSlot::MainHand;
   switch (stack.item()->metadata().equipSlot) {
   case EquipSlotKind::Head:
@@ -261,19 +286,29 @@ void ArmorStand::pushEntities(World &world) {
       });
 }
 
-void ArmorStand::causeDamage(World &world, const DamageSource &, float dmg) {
+void ArmorStand::causeDamage(World &world, const DamageSource &source,
+                             float dmg) {
   const float next = health() - dmg;
   if (next <= 0.5f) {
     brokenByAnything(world);
     kill(world);
   } else {
     setHealth(next);
+    world.gameEvent(GameEventId::EntityDamage, position,
+                    GameEventContext::of(source.causingEntity));
   }
 }
 
 void ArmorStand::brokenByPlayer(World &world) {
-  ItemStack drop = itemStack("minecraft:armor_stand", 1);
-  spawnAtLocation(world, drop);
+  if (world.rules.blockDrops) {
+    ItemStack drop = itemStack("minecraft:armor_stand", 1);
+    if (customName()) {
+      auto components = std::make_shared<ItemComponentData>();
+      components->customName = customName();
+      drop.components = std::move(components);
+    }
+    world.spawnItem(blockPosition(), drop);
+  }
   brokenByAnything(world);
 }
 
@@ -282,13 +317,12 @@ void ArmorStand::brokenByAnything(World &world) {
        {EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
         EquipmentSlot::Legs, EquipmentSlot::Chest, EquipmentSlot::Head,
         EquipmentSlot::Body, EquipmentSlot::Saddle}) {
-    const auto &stack = getItemBySlot(slot);
+    const ItemStack stack = getItemBySlot(slot);
     if (!stack.empty()) {
-      auto item = std::make_shared<ItemEntity>(
-          world, position + Vec3{0.0, 1.0, 0.0}, stack);
-      item->pickupDelay = 10;
-      world.addEntity(item);
       setItemSlot(slot, {});
+      if (world.rules.blockDrops &&
+          !EnchantmentHelper::shouldVanishOnDeath(stack))
+        world.spawnItem(blockPosition().relative(Direction::Up), stack);
     }
   }
 }
@@ -298,33 +332,40 @@ bool ArmorStand::hurtServer(World &world, const DamageSource &source,
   (void)amount;
   if (isRemoved())
     return false;
+  if (!world.rules.mobGriefing &&
+      dynamic_cast<const Mob *>(source.causingEntity))
+    return false;
   if (source.bypassesInvulnerability) {
     kill(world);
     return false;
   }
-  if (standInvisible || isMarker())
+  if (decoration::isInvulnerableToBase(*this, source) || standInvisible ||
+      isInvisible() || isMarker())
     return false;
   if (source.isExplosion) {
     brokenByAnything(world);
     kill(world);
     return false;
   }
-  if (source.kind == DamageKind::InWall)
-    return false;
-  if (source.isFire) {
-    if (source.kind == DamageKind::Lava) {
-      if (health() > 0.5f)
-        causeDamage(world, source, 4.0f);
-    } else if (isOnFire()) {
+  if (source.kind == DamageKind::Fire) {
+    if (isOnFire()) {
       causeDamage(world, source, 0.15f);
     } else {
       igniteForSeconds(5.0f);
     }
     return false;
   }
+  if (source.kind == DamageKind::OnFire && health() > 0.5f) {
+    causeDamage(world, source, 4.0f);
+    return false;
+  }
   const bool allowBreak = source.canBreakArmorStand;
   const bool alwaysKills = source.alwaysKillsArmorStands;
   if (!allowBreak && !alwaysKills)
+    return false;
+  if (const auto *player =
+          dynamic_cast<const ServerPlayer *>(source.causingEntity);
+      player && !player->mayBuild)
     return false;
   if (source.isCreativePlayer) {
     kill(world);
@@ -333,6 +374,8 @@ bool ArmorStand::hurtServer(World &world, const DamageSource &source,
   const std::int64_t time = world.gameTime();
   if (time - lastHit > 5 && !alwaysKills) {
     world.broadcastEntityEvent(*this, EntityEvent::ArmorstandWobble);
+    world.gameEvent(GameEventId::EntityDamage, position,
+                    GameEventContext::of(source.causingEntity));
     lastHit = time;
   } else {
     brokenByPlayer(world);
@@ -380,20 +423,14 @@ void ArmorStand::readAdditionalSaveData(const nbt::Tag &compound) {
     disabledSlots = static_cast<int>(*ds);
   if (auto inv = integerField(compound, "Invisible"))
     standInvisible = *inv != 0;
-  if (const nbt::Tag *poseTag = field(compound, "Pose")) {
-    Rotations3f r;
-    if (decodeRotations(field(*poseTag, "Head"), r))
-      setHeadPose(r);
-    if (decodeRotations(field(*poseTag, "Body"), r))
-      setBodyPose(r);
-    if (decodeRotations(field(*poseTag, "LeftArm"), r))
-      setLeftArmPose(r);
-    if (decodeRotations(field(*poseTag, "RightArm"), r))
-      setRightArmPose(r);
-    if (decodeRotations(field(*poseTag, "LeftLeg"), r))
-      setLeftLegPose(r);
-    if (decodeRotations(field(*poseTag, "RightLeg"), r))
-      setRightLegPose(r);
+  if (const nbt::Tag *poseTag = field(compound, "Pose");
+      poseTag && poseTag->isCompound()) {
+    setHeadPose(decodeRotations(field(*poseTag, "Head"), kDefaultHeadPose));
+    setBodyPose(decodeRotations(field(*poseTag, "Body"), kDefaultBodyPose));
+    setLeftArmPose(decodeRotations(field(*poseTag, "LeftArm"), kDefaultLeftArmPose));
+    setRightArmPose(decodeRotations(field(*poseTag, "RightArm"), kDefaultRightArmPose));
+    setLeftLegPose(decodeRotations(field(*poseTag, "LeftLeg"), kDefaultLeftLegPose));
+    setRightLegPose(decodeRotations(field(*poseTag, "RightLeg"), kDefaultRightLegPose));
   }
 }
 

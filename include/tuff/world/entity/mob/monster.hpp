@@ -6,6 +6,14 @@
 
 namespace tuff {
 
+namespace mob_conversion {
+void copyCommonState(const Mob &from, Mob &to, bool preserveCanPickUpLoot);
+void copyTeam(World &world, const Mob &from, const Mob &to);
+void removeTeamMembership(World &world, const Mob &mob);
+std::shared_ptr<Mob> replace(World &world, Mob &from, std::string_view type,
+                             bool preserveCanPickUpLoot);
+} // namespace mob_conversion
+
 /// 敌对怪物基类。
 // TODO: RangedBowAttackGoal (Skeleton/Bogged/Stray/Parched), CrossbowAttackGoal (Pillager),
 // Witch potion AI, Blaze fireball AI, Enderman teleport/stare AI, Spider wall-climbing
@@ -19,14 +27,19 @@ public:
 
 protected:
   void registerGoals() override;
+  static bool areOnSameScoreboardTeam(const World &world, const Entity &a,
+                                      const Entity &b);
 };
 
 /// 僵尸家族（`zombie`、`drowned`、`husk`、`zombie_villager`、`zombified_piglin`），
 /// 持有槽位 16 幼体同步字段、`IsBaby` 持久化与幼体鸡骑士生成逻辑。
 class Zombie : public Monster {
 public:
+  static constexpr std::uint8_t kDataDrownedConversionId = 18;
+
   explicit Zombie(std::string_view typeId);
 
+  void tick(World &world) override;
   void aiStep(World &world) override;
   bool isInvertedHealAndHarm() const override { return true; }
   virtual bool isSunSensitive() const;
@@ -45,6 +58,12 @@ public:
 
 protected:
   void registerGoals() override;
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  bool convertsInWater() const;
+  int inWaterTime_ = 0;
+  int drownedConversionTime_ = -1;
 };
 
 /// 溺尸（`minecraft:drowned`），对应 26.1 `Drowned.java`。
@@ -54,9 +73,11 @@ public:
   explicit Drowned(std::string_view typeId = "minecraft:drowned");
 
   bool checkSpawnObstruction(World &world) const override;
-  bool isPushedByFluid() const { return !isSwimming(); }
+  bool isPushedByFluid() const override { return !isSwimming(); }
   bool okTarget(const World &world, const LivingEntity *target) const;
   bool wantsToSwim() const;
+  bool isSearchingForLand() const noexcept { return searchingForLand_; }
+  void setSearchingForLand(bool value) noexcept { searchingForLand_ = value; }
   void updateSwimming();
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
@@ -70,6 +91,10 @@ public:
 protected:
   void registerGoals() override;
   std::unique_ptr<PathNavigation> createNavigation() override;
+  std::unique_ptr<MoveControl> createMoveControl() override;
+
+private:
+  bool searchingForLand_ = false;
 };
 
 /// 苦力怕实体（`minecraft:creeper`），持有蓄力膨胀状态、闪电充能/打火石引燃槽位与自爆逻辑。

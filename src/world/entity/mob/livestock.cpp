@@ -26,8 +26,8 @@ constexpr std::array<std::string_view, 16> kWoolItemNames{
 void giveCowFilledResult(World &world, ServerPlayer &player,
                          const ItemStack &held, ItemStack filled) {
   if (player.creative) {
-    if (player.onItemPickup)
-      (void)player.onItemPickup(filled);
+    if (!player.onItemPickup || player.onItemPickup(filled) == 0)
+      world.spawnItemAt(player.position, filled);
     return;
   }
   ItemStack updated = held;
@@ -39,9 +39,47 @@ void giveCowFilledResult(World &world, ServerPlayer &player,
     const int accepted =
         player.onItemPickup ? player.onItemPickup(filled) : 0;
     if (accepted <= 0)
-      world.spawnItemAt(player.position, std::string(filled.id()),
-                        filled.count);
+      world.spawnItemAt(player.position, filled);
   }
+}
+
+std::optional<nbt::Tag> flowerStewEffects(const ItemStack &flower) {
+  struct Effect {
+    std::string_view flower;
+    std::string_view id;
+    int ticks;
+  };
+  static constexpr Effect effects[] = {
+      {"minecraft:dandelion", "minecraft:saturation", 7},
+      {"minecraft:golden_dandelion", "minecraft:saturation", 7},
+      {"minecraft:blue_orchid", "minecraft:saturation", 7},
+      {"minecraft:poppy", "minecraft:night_vision", 100},
+      {"minecraft:torchflower", "minecraft:night_vision", 100},
+      {"minecraft:allium", "minecraft:fire_resistance", 60},
+      {"minecraft:azure_bluet", "minecraft:blindness", 220},
+      {"minecraft:open_eyeblossom", "minecraft:blindness", 220},
+      {"minecraft:closed_eyeblossom", "minecraft:nausea", 140},
+      {"minecraft:red_tulip", "minecraft:weakness", 140},
+      {"minecraft:orange_tulip", "minecraft:weakness", 140},
+      {"minecraft:white_tulip", "minecraft:weakness", 140},
+      {"minecraft:pink_tulip", "minecraft:weakness", 140},
+      {"minecraft:oxeye_daisy", "minecraft:regeneration", 140},
+      {"minecraft:cornflower", "minecraft:jump_boost", 100},
+      {"minecraft:wither_rose", "minecraft:wither", 140},
+      {"minecraft:lily_of_the_valley", "minecraft:poison", 220},
+  };
+  for (const auto &effect : effects) {
+    if (flower.id() == effect.flower) {
+      auto entry = nbt::Tag::makeCompound();
+      entity_nbt::addTag(entry, "id", entity_nbt::strTag(effect.id));
+      entity_nbt::addTag(entry, "duration",
+                         entity_nbt::intTag(3, effect.ticks));
+      auto list = nbt::Tag::makeList();
+      list.asList().push_back(std::move(entry));
+      return list;
+    }
+  }
+  return std::nullopt;
 }
 
 } // namespace
@@ -104,12 +142,6 @@ bool Cow::interact(World &world, ServerPlayer &player) {
   if (!isBaby() && !held.empty() && held.is(Items::BUCKET)) {
     giveCowFilledResult(world, player, held,
                         itemStack(Items::MILK_BUCKET, 1));
-    return true;
-  }
-  if (typeName() == "minecraft:mooshroom" && !isBaby() && !held.empty() &&
-      held.is(Items::BOWL)) {
-    giveCowFilledResult(world, player, held,
-                        itemStack(Items::MUSHROOM_STEW, 1));
     return true;
   }
   return Animal::interact(world, player);
@@ -225,6 +257,38 @@ void Mooshroom::shear(World &world, SoundSource source, const ItemStack &tool) {
 
 bool Mooshroom::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
+  if (!isBaby() && held.is(Items::BOWL)) {
+    const bool suspicious = stewEffects_.has_value();
+    ItemStack stew(suspicious ? Items::SUSPICIOUS_STEW : Items::MUSHROOM_STEW,
+                   1);
+    if (suspicious) {
+      ItemComponentData data;
+      data.extraComponents.emplace("minecraft:suspicious_stew_effects",
+                                   std::move(*stewEffects_));
+      stew = withItemComponents(std::move(stew), std::move(data));
+      stewEffects_.reset();
+    }
+    giveCowFilledResult(world, player, held, std::move(stew));
+    world.playEntitySound(suspicious
+                              ? "minecraft:entity.mooshroom.suspicious_milk"
+                              : "minecraft:entity.mooshroom.milk",
+                          SoundSource::Neutral, *this, 1.0f, 1.0f);
+    return true;
+  }
+  if (!isBaby() && variant() == Variant::Brown) {
+    if (auto effects = flowerStewEffects(held)) {
+      if (!stewEffects_) {
+        usePlayerItem(world, player, held);
+        stewEffects_ = std::move(effects);
+        world.playEntitySound("minecraft:entity.mooshroom.eat",
+                              SoundSource::Neutral, *this, 2.0f, 1.0f);
+      } else {
+        world.sendParticles("minecraft:smoke", position, 2,
+                            Vec3{0.25, 0.25, 0.25}, 0.0f);
+      }
+      return true;
+    }
+  }
   if (!held.empty() && held.is(Items::SHEARS) && readyForShearing()) {
     shear(world, SoundSource::Players, held);
     world.gameEvent(GameEventId::Shear, position,
@@ -267,10 +331,17 @@ void Mooshroom::syncDataFields() {
 void Mooshroom::addAdditionalSaveData(nbt::Tag &compound) const {
   Cow::addAdditionalSaveData(compound);
   entity_nbt::addTag(compound, "Type", entity_nbt::strTag(variantName()));
+  if (stewEffects_)
+    entity_nbt::addTag(compound, "stew_effects", *stewEffects_);
 }
 
 void Mooshroom::readAdditionalSaveData(const nbt::Tag &compound) {
   Cow::readAdditionalSaveData(compound);
+  stewEffects_.reset();
+  if (const auto *effects = entity_nbt::field(compound, "stew_effects");
+      effects && effects->isList()) {
+    stewEffects_ = *effects;
+  }
   if (const nbt::Tag *t = entity_nbt::field(compound, "Type");
       t && t->isString()) {
     setVariantName(t->asStringView());
@@ -280,7 +351,8 @@ void Mooshroom::readAdditionalSaveData(const nbt::Tag &compound) {
 }
 
 bool Mooshroom::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "Type" || Cow::isAllowedAdditionalSaveField(name);
+  return name == "Type" || name == "stew_effects" ||
+         Cow::isAllowedAdditionalSaveField(name);
 }
 
 // ===========================================================================

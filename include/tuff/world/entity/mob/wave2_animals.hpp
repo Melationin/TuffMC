@@ -22,6 +22,8 @@ public:
   static constexpr std::uint8_t kDataMoistnessLevelId = 19;
   static constexpr int kTotalMoistnessLevel = 2400;
 
+  bool canBreatheUnderwater() const override { return false; }
+  int maxAirSupply() const override { return 4800; }
   explicit Dolphin(std::string_view typeId = "minecraft:dolphin");
 
   bool gotFish() const;
@@ -41,7 +43,10 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void handleAirSupply(World &, int) override {}
   void registerGoals() override;
+  std::unique_ptr<PathNavigation> createNavigation() override;
+  std::unique_ptr<MoveControl> createMoveControl() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
@@ -177,7 +182,6 @@ private:
   int lowerHeadTick_ = 0;
   int ramCooldown_ = 600;
   int longJumpCooldown_ = 1200;
-  std::weak_ptr<LivingEntity> ramTarget_;
 };
 
 /// 犰狳实体（`minecraft:armadillo`），对应原版 26.1 `Armadillo.java` 与 `ArmadilloAi.java`。
@@ -343,6 +347,7 @@ public:
   getBreedOffspring(World &world, const AgeableMob &partner);
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
+  void onAddedToWorld(World &world) override;
   void aiStep(World &world) override;
 
   void addAdditionalSaveData(nbt::Tag &compound) const override;
@@ -377,6 +382,10 @@ public:
   bool isPushedByFluid() const { return false; }
   bool canBeLeashed() const noexcept { return false; }
   bool isFood(const ItemStack &stack) const override;
+  bool canFallInLove() const noexcept override {
+    return !hasEgg() && Animal::canFallInLove();
+  }
+  void spawnChildFromBreeding(World &world, Animal &partner) override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner);
 
@@ -393,7 +402,10 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  void tickEggLaying(World &world);
+
   Pos homePos_{0, 0, 0};
+  int nextBeachSearchTick_ = 0;
   int layEggCounter_ = 0;
   bool wasBaby_ = false;
   bool dropScutePending_ = false;

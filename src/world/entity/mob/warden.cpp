@@ -2,6 +2,7 @@
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -625,7 +626,7 @@ protected:
       return;
     if (auto target =
             getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget)) {
-      if (!isWardenTargetInWorld(world, *target) ||
+      if (isWardenTargetInWorld(world, *target) &&
           !warden->canTargetEntity(target.get()))
         warden->clearAnger(*target);
     }
@@ -740,7 +741,6 @@ protected:
       return;
     auto target = getLivingFromMemory(*brain_, MemoryModuleType::AttackTarget);
     if (target && !isWardenTargetInWorld(world, *target)) {
-      warden->clearAnger(*target);
       brain_->eraseMemory(MemoryModuleType::AttackTarget);
       warden->setTarget(nullptr);
       return;
@@ -769,11 +769,8 @@ protected:
         }
         world.playEntitySound("minecraft:entity.warden.sonic_boom",
                               SoundSource::Hostile, body, 3.0f, 1.0f);
-        DamageSource sonic =
-            DamageSource::fromKind(DamageKind::Magic, &body, &body);
-        sonic.bypassesArmor = true;
-        sonic.bypassesEnchantments = true;
-        sonic.bypassesResistance = false;
+        const DamageSource sonic =
+            DamageSource::fromKind(DamageKind::SonicBoom, &body, &body);
         if (target->hurtServer(world, sonic, 10.0f)) {
           const double kbRes =
               target->attributeValue(AttributeId::KnockbackResistance);
@@ -855,13 +852,28 @@ void AngerManagement::tick(World &world) {
   }
 
   for (auto it = suspects_.begin(); it != suspects_.end();) {
-    auto sp = it->entity.lock();
-    const bool valid = sp && !sp->isRemoved() && it->anger > 1 &&
-                       (!filter_ || filter_(*sp));
-    if (valid) {
+    const auto &suspect = *it->entity;
+    // Chunk unload and dimension transfer detach entities. Disconnect
+    // discards the live player after saving it.
+    const bool disconnected = suspect.isPlayer() && suspect.isRemoved() &&
+                              !static_cast<const LivingEntity &>(suspect)
+                                   .isDeadOrDying();
+    const bool detached = disconnected ||
+        (!suspect.isRemoved() && suspect.id > 0 &&
+         (suspect.lastWorldPtr() != &world || !world.hasEntityUuid(it->uuid)));
+    if (it->anger > 1 && !suspect.isRemoved() && !detached &&
+        (!filter_ || filter_(suspect))) {
       --it->anger;
       ++it;
     } else {
+      if (it->anger > 1 && detached) {
+        const auto saved = std::ranges::find(angerByUuid_, it->uuid,
+                                             &UuidAngerPair::first);
+        if (saved == angerByUuid_.end())
+          angerByUuid_.emplace_back(it->uuid, it->anger - 1);
+        else
+          saved->second = std::max(saved->second, it->anger - 1);
+      }
       it = suspects_.erase(it);
     }
   }
@@ -874,11 +886,12 @@ int AngerManagement::increaseAnger(const std::shared_ptr<Entity> &entity,
   if (!entity)
     return 0;
   for (auto &entry : suspects_) {
-    if (entry.entityId == entity->id) {
+    if (entry.uuid == entity->uuid) {
       entry.entity = entity;
       entry.anger = std::clamp(entry.anger + increment, 0, kMaxAnger);
+      const int total = entry.anger;
       sortAndUpdateHighestAnger();
-      return entry.anger;
+      return total;
     }
   }
 
@@ -892,16 +905,19 @@ int AngerManagement::increaseAnger(const std::shared_ptr<Entity> &entity,
   }
 
   const int total = std::clamp(serializedAnger + increment, 0, kMaxAnger);
-  suspects_.push_back(SuspectEntry{entity, entity->id, total});
+  suspects_.push_back(SuspectEntry{entity, entity->uuid, total});
   sortAndUpdateHighestAnger();
   return total;
 }
 
 void AngerManagement::clearAnger(const Entity &entity) {
   std::erase_if(suspects_,
-                [id = entity.id](const SuspectEntry &entry) {
-                  return entry.entityId == id;
+                [&entity](const SuspectEntry &entry) {
+                  return entry.uuid == entity.uuid;
                 });
+  std::erase_if(angerByUuid_, [&entity](const UuidAngerPair &entry) {
+    return entry.first == entity.uuid;
+  });
   sortAndUpdateHighestAnger();
 }
 
@@ -914,7 +930,7 @@ int AngerManagement::getActiveAnger(
 
 int AngerManagement::getAngerFor(const Entity &entity) const noexcept {
   for (const auto &entry : suspects_) {
-    if (entry.entityId == entity.id)
+    if (entry.uuid == entity.uuid)
       return entry.anger;
   }
   return 0;
@@ -949,7 +965,7 @@ void AngerManagement::convertFromUuids(World &world) {
     if (found) {
       bool merged = false;
       for (auto &s : suspects_) {
-        if (s.entityId == found->id) {
+        if (s.uuid == found->uuid) {
           s.entity = found;
           s.anger = std::clamp(std::max(s.anger, it->second), 0, kMaxAnger);
           merged = true;
@@ -957,7 +973,7 @@ void AngerManagement::convertFromUuids(World &world) {
         }
       }
       if (!merged)
-        suspects_.push_back(SuspectEntry{found, found->id, it->second});
+        suspects_.push_back(SuspectEntry{found, found->uuid, it->second});
       it = angerByUuid_.erase(it);
     } else {
       ++it;
@@ -969,16 +985,12 @@ void AngerManagement::convertFromUuids(World &world) {
 void AngerManagement::sortAndUpdateHighestAnger() {
   std::sort(suspects_.begin(), suspects_.end(),
             [](const SuspectEntry &a, const SuspectEntry &b) {
-              if (a.entityId == b.entityId)
-                return false;
               const bool angryA = angerLevelByAnger(a.anger) == AngerLevel::Angry;
               const bool angryB = angerLevelByAnger(b.anger) == AngerLevel::Angry;
               if (angryA != angryB)
                 return angryA;
-              const auto sa = a.entity.lock();
-              const auto sb = b.entity.lock();
-              const bool playerA = sa && sa->isPlayer();
-              const bool playerB = sb && sb->isPlayer();
+              const bool playerA = a.entity->isPlayer();
+              const bool playerB = b.entity->isPlayer();
               if (playerA != playerB)
                 return playerA;
               return a.anger > b.anger;
@@ -991,9 +1003,8 @@ void AngerManagement::sortAndUpdateHighestAnger() {
 
 std::shared_ptr<Entity> AngerManagement::getTopSuspect() const {
   for (const auto &entry : suspects_) {
-    auto sp = entry.entity.lock();
-    if (sp && !sp->isRemoved() && (!filter_ || filter_(*sp)))
-      return sp;
+    if (!entry.entity->isRemoved() && (!filter_ || filter_(*entry.entity)))
+      return entry.entity;
   }
   return nullptr;
 }
@@ -1003,14 +1014,13 @@ void AngerManagement::save(nbt::Tag &compound) const {
   nbt::Tag list = nbt::Tag::makeList(10);
   auto &items = list.asList();
   for (const auto &entry : suspects_) {
-    auto sp = entry.entity.lock();
-    if (!sp || entry.anger <= 0)
+    if (entry.anger <= 0)
       continue;
     nbt::Tag pairTag = nbt::Tag::makeCompound();
     entity_nbt::addTag(
         pairTag, "uuid",
         nbt::Tag::makeIntArray(std::vector<std::int32_t>(
-            sp->uuid.begin(), sp->uuid.end())));
+            entry.uuid.begin(), entry.uuid.end())));
     entity_nbt::addTag(pairTag, "anger", entity_nbt::intTag(3, entry.anger));
     items.push_back(std::move(pairTag));
   }
@@ -1239,7 +1249,8 @@ void Warden::playListeningSound(World &world) {
 
 void Warden::setAttackTarget(const std::shared_ptr<LivingEntity> &target) {
   brain_.eraseMemory(MemoryModuleType::RoarTarget);
-  if (target) {
+  const bool valid = canTargetEntity(target.get());
+  if (valid) {
     brain_.setMemory(MemoryModuleType::AttackTarget,
                      std::weak_ptr<Entity>(target));
   } else {
@@ -1248,7 +1259,7 @@ void Warden::setAttackTarget(const std::shared_ptr<LivingEntity> &target) {
   brain_.eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
   brain_.setMemoryWithExpiry(MemoryModuleType::SonicBoomCooldown, true,
                              kTimeToUseMeleeUntilSonicBoom);
-  setTarget(target);
+  setTarget(valid ? target : nullptr);
 }
 
 void Warden::setDigCooldown() {
@@ -1275,9 +1286,12 @@ void Warden::setDisturbanceLocation(const World &world, Pos position) {
 }
 
 bool Warden::canTargetEntity(const Entity *entity) const {
-  if (!entity || !entity->isLiving() || entity->isRemoved())
+  if (!entity || !entity->isLiving() || entity->isRemoved() ||
+      entity->isInvulnerable() || isAlliedTo(*entity))
     return false;
   if (lastWorld_ != nullptr) {
+    if (!lastWorld_->worldBorder().isWithinBounds(entity->boundingBox()))
+      return false;
     const World *targetWorld = entity->lastWorldPtr();
     if (targetWorld != nullptr && targetWorld != lastWorld_)
       return false;
@@ -1285,6 +1299,8 @@ bool Warden::canTargetEntity(const Entity *entity) const {
         !lastWorld_->hasEntityUuid(entity->uuid)) {
       return false;
     }
+    if (areOnSameScoreboardTeam(*lastWorld_, *this, *entity))
+      return false;
   }
   const auto *living = static_cast<const LivingEntity *>(entity);
   if (living->isDeadOrDying())

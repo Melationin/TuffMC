@@ -56,7 +56,7 @@ public:
   std::shared_ptr<LivingEntity> getAttackTargetFromBrain() const;
 
   void customServerAiStep(World &world) override;
-  void finishConversion(World &world);
+  virtual void finishConversion(World &world);
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -133,9 +133,12 @@ public:
 
 protected:
   void registerGoals() override;
+  void finishConversion(World &world) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  void dropInventory(World &world);
+
   Brain brain_;
   std::vector<ItemStack> inventory_;
   bool cannotHunt_ = false;

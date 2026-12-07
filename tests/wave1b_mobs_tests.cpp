@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -257,6 +258,9 @@ void testCreaking() {
   creaking->onGround = true;
   creaking->setTransient(heartPos);
   world.addEntity(creaking);
+  if (auto heartBe = creakingHeartEntityAt(world, heartPos)) {
+    heartBe->creakingUuid = creaking->uuid;
+  }
 
   // Survival player looking at Creaking within 12 blocks -> freezes + activates.
   auto player = std::make_shared<ServerPlayer>(world);
@@ -312,22 +316,38 @@ void testCreaking() {
     W1B_CHECK(c2->getHomePos().has_value() && *c2->getHomePos() == heartPos);
   }
 
-  // Missing / uprooted heart triggers 45-tick teardown -> entity removed.
-  // 同时移除上端原木，让 `hasRequiredLogs` 为假、心保持 uprooted。
+  // Missing / uprooted heart triggers immediate tearDown -> entity removed
+  // (CreakingHeartBlockEntity.removeProtector(null)).
   world.setBlock(heartPos.relative(Direction::Up), BlockState{}, 18);
   world.setBlock(
       heartPos,
       Blocks::CREAKING_HEART.defaultState().with("creaking_heart_state",
                                                "uprooted"),
       18);
-  bool sawTearingDown = false;
   for (int i = 0; i < 60 && !creaking->isRemoved(); ++i) {
     world.tick();
-    if (creaking->isTearingDown())
-      sawTearingDown = true;
   }
-  W1B_CHECK(sawTearingDown);
   W1B_CHECK(creaking->isRemoved());
+
+  // Heart-bound Creaking killed via setTearingDown() + setHealth(0) runs 45-tick
+  // twitch death before tearDown (Creaking.tickDeath / removeProtector(source)).
+  {
+    auto dying = std::make_shared<Creaking>();
+    dying->setPos(0.5, 64.0, 0.5);
+    dying->onGround = true;
+    dying->setTransient(heartPos);
+    world.addEntity(dying);
+    dying->setTearingDown();
+    dying->setHealth(0.0f);
+    bool sawTearingDown = false;
+    for (int i = 0; i < 60 && !dying->isRemoved(); ++i) {
+      world.tick();
+      if (dying->isTearingDown())
+        sawTearingDown = true;
+    }
+    W1B_CHECK(sawTearingDown);
+    W1B_CHECK(dying->isRemoved());
+  }
 
   // Non-heart-bound Creaking dies normally on 1 damage.
   auto unbound = std::make_shared<Creaking>();

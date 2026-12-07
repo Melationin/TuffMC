@@ -97,8 +97,8 @@ private:
   void duplicateAllay(World &world);
   void refreshListeners(World &world);
   VibrationUserCallbacks makeVibrationUser();
-  std::optional<Vec3> getItemDepositPosition(World &world,
-                                             Pos &outTargetBlock) const;
+  std::optional<Vec3> getItemDepositPosition(World &world, Pos &outTargetBlock);
+  std::optional<Pos> validLikedNoteblock(World &world);
 
   Brain brain_;
   ItemStack inventorySlot_;

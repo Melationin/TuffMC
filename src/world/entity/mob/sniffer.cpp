@@ -1,6 +1,7 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -155,17 +156,55 @@ protected:
   }
 };
 
+class SnifferMatingBehavior final : public Behavior {
+public:
+  explicit SnifferMatingBehavior(Sniffer &sniffer)
+      : Behavior({}, 100, 100), breed_(sniffer, 1.0) {}
+
+protected:
+  bool checkExtraStartConditions(World &world, LivingEntity &) override {
+    return breed_.canUse(world);
+  }
+
+  void start(World &world, LivingEntity &body, std::int64_t) override {
+    brain_->eraseMemory(MemoryModuleType::WalkTarget);
+    brain_->eraseMemory(MemoryModuleType::LookTarget);
+    brain_->setMemory(MemoryModuleType::BreedTarget, true);
+    static_cast<Sniffer &>(body).transitionTo(Sniffer::State::Idling);
+    breed_.start(world);
+  }
+
+  bool canStillUse(World &world, LivingEntity &, std::int64_t) override {
+    return breed_.canContinueToUse(world);
+  }
+
+  void tick(World &world, LivingEntity &, std::int64_t) override {
+    breed_.tick(world);
+  }
+
+  void stop(World &world, LivingEntity &, std::int64_t) override {
+    breed_.stop(world);
+    brain_->eraseMemory(MemoryModuleType::BreedTarget);
+  }
+
+private:
+  BreedGoal breed_;
+};
+
 class SnifferFollowTemptationBehavior final : public Behavior {
 public:
   SnifferFollowTemptationBehavior()
       : Behavior(
             {{MemoryModuleType::TemptingPlayer, MemoryStatus::ValuePresent},
-             {MemoryModuleType::TemptationCooldownTicks, MemoryStatus::ValueAbsent}},
+             {MemoryModuleType::TemptationCooldownTicks,
+              MemoryStatus::ValueAbsent},
+             {MemoryModuleType::BreedTarget, MemoryStatus::ValueAbsent}},
             40, 80) {}
 
 protected:
   bool canStillUse(World &, LivingEntity &, std::int64_t) override {
-    return brain_ && brain_->hasMemoryValue(MemoryModuleType::TemptingPlayer);
+    return brain_ && brain_->hasMemoryValue(MemoryModuleType::TemptingPlayer) &&
+           !brain_->hasMemoryValue(MemoryModuleType::BreedTarget);
   }
   void tick(World &, LivingEntity &, std::int64_t) override {
     if (!brain_)
@@ -192,12 +231,12 @@ protected:
 class SnifferSniffingBehavior final : public Behavior {
 public:
   SnifferSniffingBehavior()
-      : Behavior(
-            {{MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent},
-             {MemoryModuleType::SnifferSniffingTarget,
-              MemoryStatus::ValueAbsent},
-             {MemoryModuleType::SniffCooldown, MemoryStatus::ValueAbsent}},
-            40, 80) {}
+      : Behavior({{MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent},
+                  {MemoryModuleType::SnifferSniffingTarget,
+                   MemoryStatus::ValueAbsent},
+                  {MemoryModuleType::SniffCooldown, MemoryStatus::ValueAbsent},
+                  {MemoryModuleType::BreedTarget, MemoryStatus::ValueAbsent}},
+                 40, 80) {}
 
 protected:
   bool checkExtraStartConditions(World &, LivingEntity &body) override {
@@ -341,8 +380,8 @@ class SnifferRandomStrollBehavior final : public Behavior {
 public:
   SnifferRandomStrollBehavior()
       : Behavior({{MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent},
-                  {MemoryModuleType::SnifferDigging,
-                   MemoryStatus::ValueAbsent}},
+                  {MemoryModuleType::SnifferDigging, MemoryStatus::ValueAbsent},
+                  {MemoryModuleType::BreedTarget, MemoryStatus::ValueAbsent}},
                  10, 40) {}
 
 protected:
@@ -375,6 +414,7 @@ Sniffer::Sniffer(std::string_view typeId) : Animal(typeId) {
 }
 
 void Sniffer::initBrain() {
+  brain_.registerMemory(MemoryModuleType::BreedTarget);
   brain_.registerMemory(MemoryModuleType::TemptingPlayer);
   brain_.registerMemory(MemoryModuleType::TemptationCooldownTicks);
   brain_.registerMemory(MemoryModuleType::IsTempted);
@@ -393,7 +433,8 @@ void Sniffer::initBrain() {
   brain_.addActivity(Activity::Core, std::move(core));
 
   std::vector<std::pair<int, std::unique_ptr<Behavior>>> idle;
-  idle.emplace_back(0, std::make_unique<SnifferFollowTemptationBehavior>());
+  idle.emplace_back(0, std::make_unique<SnifferMatingBehavior>(*this));
+  idle.emplace_back(1, std::make_unique<SnifferFollowTemptationBehavior>());
   idle.emplace_back(1, std::make_unique<SnifferSniffingBehavior>());
   idle.emplace_back(2, std::make_unique<SnifferRandomStrollBehavior>());
   brain_.addActivity(
@@ -577,10 +618,7 @@ void Sniffer::spawnChildFromBreeding(World &world, Animal &partner) {
   world.addEntity(std::move(egg));
   world.playEntitySound("minecraft:entity.sniffer.egg_plop",
                         SoundSource::Neutral, *this, 1.0f, 0.5f);
-  resetLove();
-  partner.resetLove();
-  setAge(6000);
-  partner.setAge(6000);
+  finishBreeding(world, partner);
 }
 
 bool Sniffer::interact(World &world, ServerPlayer &player) {

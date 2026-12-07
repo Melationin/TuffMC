@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -370,10 +371,20 @@ EntityDimensions Villager::getDimensions(Pose pose) const {
   return AbstractVillager::getDimensions(pose);
 }
 
+std::optional<Pos> villagerPoiInWorld(const Brain &brain, MemoryModuleType slot,
+                                      const World &world) {
+  const auto poi = brain.getMemoryAs<BrainGlobalPos>(slot);
+  if (poi && poi->dimension == world.dimensionId())
+    return poi->pos;
+  return std::nullopt;
+}
+
 void Villager::releasePoi(World &world, MemoryModuleType slot) {
-  const auto posOpt = brain_.getMemoryAs<Pos>(slot);
-  if (!posOpt.has_value())
+  const auto posOpt = villagerPoiInWorld(brain_, slot, world);
+  if (!posOpt) {
+    brain_.eraseMemory(slot);
     return;
+  }
   const PoiPos p{posOpt->x, posOpt->y, posOpt->z};
   const PoiTypeId type = world.pois().getType(p);
   if (type != PoiTypeId::None) {
@@ -413,7 +424,8 @@ void Villager::releaseAllPois(World &world) {
 
 void Villager::validatePois(World &world) {
   if (brain_.isActive(Activity::Rest)) {
-    if (const auto homePos = brain_.getMemoryAs<Pos>(MemoryModuleType::Home);
+    if (const auto homePos =
+            villagerPoiInWorld(brain_, MemoryModuleType::Home, world);
         homePos && world.isLoaded(*homePos) &&
         closerToPoiCenter(*homePos, position, 16.0)) {
       const PoiPos p{homePos->x, homePos->y, homePos->z};
@@ -446,7 +458,8 @@ void Villager::validatePois(World &world) {
     }
   }
 
-  if (const auto jobPos = brain_.getMemoryAs<Pos>(MemoryModuleType::JobSite);
+  if (const auto jobPos =
+          villagerPoiInWorld(brain_, MemoryModuleType::JobSite, world);
       jobPos && world.isLoaded(*jobPos) &&
       closerToPoiCenter(*jobPos, position, 16.0)) {
     const PoiTypeId expected = poiForProfession(profession());
@@ -458,7 +471,7 @@ void Villager::validatePois(World &world) {
   }
 
   if (const auto potPos =
-          brain_.getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite);
+          villagerPoiInWorld(brain_, MemoryModuleType::PotentialJobSite, world);
       potPos && world.isLoaded(*potPos) &&
       closerToPoiCenter(*potPos, position, 16.0)) {
     const std::uint32_t mask = VillagerAi::acquirableJobSiteMask(profession());
@@ -470,7 +483,7 @@ void Villager::validatePois(World &world) {
 
   if (brain_.isActive(Activity::Meet)) {
     if (const auto meetPos =
-            brain_.getMemoryAs<Pos>(MemoryModuleType::MeetingPoint);
+            villagerPoiInWorld(brain_, MemoryModuleType::MeetingPoint, world);
         meetPos && world.isLoaded(*meetPos) &&
         closerToPoiCenter(*meetPos, position, 16.0)) {
       const PoiPos p{meetPos->x, meetPos->y, meetPos->z};
@@ -1055,6 +1068,24 @@ bool Villager::hurtServer(World &world, const DamageSource &source,
   if (isSleeping()) {
     stopSleeping(world);
   }
+  if (isAlive() && source.kind == DamageKind::LightningBolt &&
+      world.difficulty != Difficulty::Peaceful) {
+    if (auto witch = createMob(world, "minecraft:witch")) {
+      snapToMob(*witch, position.x, position.y, position.z, yaw);
+      witch->pitch = pitch;
+      witch->setNoAi(isNoAi());
+      witch->setCustomName(customName());
+      witch->setCustomNameVisible(isCustomNameVisible());
+      witch->finalizeSpawn(world, SpawnGroupData{},
+                           EntitySpawnReason::Conversion);
+      witch->setPersistenceRequired();
+      setTradingPlayer(nullptr);
+      releaseAllPois(world);
+      world.addEntity(std::move(witch));
+      discard();
+      return true;
+    }
+  }
   const bool wasHurt = AbstractVillager::hurtServer(world, source, amount);
   if (wasHurt && source.causingEntity != nullptr) {
     onReputationEventFrom(ReputationEventType::VillagerHurt,
@@ -1406,6 +1437,23 @@ std::shared_ptr<Villager> ZombieVillager::finishConversion(World &world) {
 
   villager->addEffect(MobEffectInstance{MobEffectId::Nausea, 200, 0}, this);
   world.addEntity(villager);
+  static constexpr std::array preservedSlots{
+      EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Feet,
+      EquipmentSlot::Legs,     EquipmentSlot::Chest,   EquipmentSlot::Head,
+      EquipmentSlot::Body,     EquipmentSlot::Saddle};
+  for (const auto slot : preservedSlots) {
+    const auto &stack = getItemBySlot(slot);
+    if (stack.empty())
+      continue;
+    if (EnchantmentHelper::hasBindingCurse(stack)) {
+      const ItemStack remaining = villager->addToInventory(stack);
+      if (!remaining.empty())
+        spawnAtLocation(world, remaining);
+    } else if (dropChance(slot) > 1.0f) {
+      spawnAtLocation(world, stack);
+    }
+    setItemSlot(slot, {});
+  }
   discard();
   return villager;
 }

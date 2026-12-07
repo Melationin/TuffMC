@@ -4,6 +4,10 @@
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/goal/water_goals.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
@@ -11,52 +15,199 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <limits>
 #include <memory>
 
 namespace tuff {
 namespace {
 
+Pos containingBlock(Vec3 pos) {
+  return {static_cast<int>(std::floor(pos.x)),
+          static_cast<int>(std::floor(pos.y)),
+          static_cast<int>(std::floor(pos.z))};
+}
+
+Vec3 blockCenter(Pos pos) { return {pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}; }
+
+std::optional<Pos> findDolphinTreasure(World &world, Pos here) {
+  constexpr int radius = 50;
+  std::optional<Pos> nearest;
+  double bestDistance = std::numeric_limits<double>::infinity();
+  for (int dx = -radius; dx <= radius; ++dx) {
+    for (int dz = -radius; dz <= radius; ++dz) {
+      const auto *chunk = world.chunkMap().findWorldChunk((here.x >> 4) + dx,
+                                                          (here.z >> 4) + dz);
+      const auto *structures =
+          chunk ? worldgen::findChunkStructureData(*chunk) : nullptr;
+      if (!structures)
+        continue;
+      for (const auto &[id, start] : structures->starts) {
+        const bool vanilla = id == "minecraft:shipwreck" ||
+                             id == "minecraft:shipwreck_beached" ||
+                             id == "minecraft:ocean_ruin_cold" ||
+                             id == "minecraft:ocean_ruin_warm";
+        if (!start.isValid() ||
+            !world.hasStructureTag(id, "minecraft:dolphin_located")
+                 .value_or(vanilla))
+          continue;
+        const auto bounds = start.calculateBoundingBox();
+        const Pos center{bounds.centerX(), bounds.centerY(), bounds.centerZ()};
+        const double x = static_cast<double>(center.x) - here.x;
+        const double z = static_cast<double>(center.z) - here.z;
+        const double distance = x * x + z * z;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          nearest = center;
+        }
+      }
+    }
+  }
+  return nearest;
+}
+
 class DolphinSwimToTreasureGoal final : public Goal {
 public:
-  explicit DolphinSwimToTreasureGoal(Dolphin &dolphin) : dolphin_(dolphin) {}
+  explicit DolphinSwimToTreasureGoal(Dolphin &dolphin) : dolphin_(dolphin) {
+    setFlags(static_cast<GoalFlags>(Flag::Move) |
+             static_cast<GoalFlags>(Flag::Look));
+  }
 
   bool canUse(World &) override {
     return dolphin_.gotFish() && dolphin_.airSupply() >= 100;
   }
 
   bool canContinueToUse(World &) override {
-    return !stuck_ && dolphin_.gotFish() && dolphin_.airSupply() >= 100 &&
-           dolphin_.treasurePos().has_value();
+    return dolphin_.gotFish() && dolphin_.airSupply() >= 100 && !arrived();
   }
 
+  bool isInterruptable() const override { return false; }
+
   void start(World &world) override {
-    stuck_ = false;
-    if (dolphin_.treasurePos().has_value()) {
-      dolphin_.triggerTreasureSearch(world);
-    } else {
-      stuck_ = true;
+    dolphin_.navigation().stop();
+    if (!dolphin_.treasurePos())
+      dolphin_.setTreasurePos(
+          findDolphinTreasure(world, dolphin_.blockPosition()));
+    if (!dolphin_.treasurePos() || arrived()) {
+      dolphin_.setGotFish(false);
+      return;
     }
+    dolphin_.triggerTreasureSearch(world);
   }
 
   void stop(World &) override {
-    if (stuck_ || !dolphin_.treasurePos().has_value()) {
+    if (arrived())
       dolphin_.setGotFish(false);
-    }
+    if (!dolphin_.gotFish())
+      dolphin_.setTreasurePos(std::nullopt);
+    dolphin_.navigation().stop();
   }
 
   void tick(World &world) override {
-    if (dolphin_.treasurePos().has_value() && world.random.nextInt(80) == 0) {
-      dolphin_.triggerTreasureSearch(world);
+    const auto treasure = dolphin_.treasurePos();
+    if (!dolphin_.gotFish() || !treasure ||
+        dolphin_.navigation().isInProgress())
+      return;
+    const Vec3 target = blockCenter(*treasure);
+    const auto tryWaypoint = [&](const Vec3 &waypoint) {
+      const Pos pos = containingBlock(waypoint);
+      if (!world.isLoaded(pos) || !world.getBlock(pos).is(Blocks::WATER))
+        return false;
+      auto path =
+          dolphin_.navigation().createPath(world, std::vector<Pos>{pos}, 0);
+      if (!path || !path->canReach())
+        return false;
+      dolphin_.lookControl().setLookAt(waypoint);
+      return dolphin_.navigation().moveTo(world, std::move(path), 1.3);
+    };
+    if ((target - dolphin_.position).lengthSqr() <= 16.0 * 16.0 &&
+        tryWaypoint(target))
+      return;
+    for (const int reach : {16, 8}) {
+      const auto next = DefaultRandomPos::getPosTowards(
+          world, dolphin_, reach, reach == 16 ? 1 : 5, target,
+          reach == 16 ? std::numbers::pi / 8 : std::numbers::pi / 2);
+      if (next && tryWaypoint(*next))
+        return;
     }
+    dolphin_.setGotFish(false);
   }
 
 private:
+  bool arrived() const {
+    const auto treasure = dolphin_.treasurePos();
+    if (!treasure)
+      return true;
+    const Vec3 delta = blockCenter(*treasure) - dolphin_.position;
+    return delta.x * delta.x + delta.z * delta.z < 16.0;
+  }
+
   Dolphin &dolphin_;
-  bool stuck_ = false;
+};
+
+class PandaBreedGoal final : public BreedGoal {
+public:
+  explicit PandaBreedGoal(Panda &panda)
+      : BreedGoal(panda, 1.0), panda_(panda) {}
+
+  bool canUse(World &world) override {
+    if (panda_.unhappyCounter() != 0 || !BreedGoal::canUse(world))
+      return false;
+    const Pos here = panda_.blockPosition();
+    int bamboo = 0;
+    for (int x = -7; x <= 7; ++x) {
+      for (int y = 0; y < 3; ++y) {
+        for (int z = -7; z <= 7; ++z) {
+          if (world.getBlock({here.x + x, here.y + y, here.z + z})
+                  .is(Blocks::BAMBOO) &&
+              ++bamboo >= 8) {
+            return true;
+          }
+        }
+      }
+    }
+    if (panda_.tickCount >= nextUnhappyTime_) {
+      panda_.setUnhappyCounter(32);
+      nextUnhappyTime_ = static_cast<std::int64_t>(panda_.tickCount) + 600;
+    }
+    return false;
+  }
+
+private:
+  Panda &panda_;
+  std::int64_t nextUnhappyTime_ = 0;
+};
+
+class PolarBearMeleeGoal final : public MeleeAttackGoal {
+public:
+  explicit PolarBearMeleeGoal(PolarBear &bear)
+      : MeleeAttackGoal(bear, 1.25, true), bear_(bear) {}
+
+  bool canUse(World &world) override {
+    return !bear_.isBaby() && MeleeAttackGoal::canUse(world);
+  }
+
+  bool canContinueToUse(World &world) override {
+    return !bear_.isBaby() && MeleeAttackGoal::canContinueToUse(world);
+  }
+
+private:
+  PolarBear &bear_;
+};
+
+class PolarBearPanicGoal final : public PanicGoal {
+public:
+  explicit PolarBearPanicGoal(PolarBear &bear) : PanicGoal(bear, 2.0) {}
+
+protected:
+  bool shouldPanic() const override {
+    return (mob_.isBaby() || mob_.isOnFire()) && PanicGoal::shouldPanic();
+  }
 };
 
 void consumeOnePlayerHandItem(ServerPlayer &player, const ItemStack &held) {
@@ -101,6 +252,163 @@ bool isGoatHornSnapBlock(const World &world, const BlockState &state) {
          state.is(Blocks::BIRCH_LOG) || state.is(Blocks::SPRUCE_LOG);
 }
 
+class GoatRamGoal final : public Goal {
+public:
+  explicit GoatRamGoal(Goat &goat) : goat_(goat) {
+    setFlags(static_cast<GoalFlags>(Flag::Move) |
+             static_cast<GoalFlags>(Flag::Look));
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  bool canUse(World &world) override {
+    if (goat_.ramCooldown() > 0 || goat_.isBaby() || goat_.isInLove() ||
+        goat_.isInWater() || !goat_.onGround)
+      return false;
+    std::shared_ptr<LivingEntity> nearest;
+    double nearestDistance = 16.0 * 16.0;
+    for (auto *entity :
+         world.entitiesIn(goat_.boundingBox().inflate(16.0, 4.0, 16.0))) {
+      auto *living = dynamic_cast<LivingEntity *>(entity);
+      if (!living || !eligible(world, *living))
+        continue;
+      const double dist = goat_.distanceToSqr(*living);
+      if (dist < nearestDistance) {
+        if (auto ptr = std::dynamic_pointer_cast<LivingEntity>(
+                living->weak_from_this().lock())) {
+          nearestDistance = dist;
+          nearest = std::move(ptr);
+        }
+      }
+    }
+    if (!nearest)
+      return false;
+
+    target_ = nearest;
+    targetBlock_ = nearest->blockPosition();
+    const Pos origin = goat_.blockPosition();
+    std::vector<Pos> starts;
+    if (origin.y == targetBlock_.y &&
+        (origin.x == targetBlock_.x || origin.z == targetBlock_.z) &&
+        nearestDistance >= 16.0 && nearestDistance <= 49.0) {
+      starts.push_back(origin);
+    }
+    static constexpr Direction directions[]{Direction::North, Direction::South,
+                                            Direction::West, Direction::East};
+    for (auto dir : directions) {
+      Pos pos = targetBlock_;
+      for (int distance = 1; distance <= 7; ++distance) {
+        pos = pos.relative(dir);
+        if (!world.isLoaded(pos) || !world.getBlock(pos).isAir() ||
+            world.getBlock(pos.relative(Direction::Down)).isAir()) {
+          break;
+        }
+        if (distance >= 4)
+          starts.push_back(pos);
+      }
+    }
+    if (starts.empty())
+      return false;
+    auto path = goat_.navigation().createPath(world, starts, 0);
+    if (!path || !path->canReach())
+      return false;
+    runup_ = path->getTarget();
+    approach_ = std::move(path);
+    return true;
+  }
+
+  void start(World &world) override {
+    ticks_ = 0;
+    charging_ = false;
+    goat_.navigation().moveTo(world, std::move(approach_), 1.25);
+  }
+
+  bool canContinueToUse(World &world) override {
+    if (ticks_ >= 160 || goat_.ramCooldown() > 0 || goat_.isBaby() ||
+        goat_.isInWater() || goat_.isInLove())
+      return false;
+    if (charging_)
+      return true;
+    const auto target = target_.lock();
+    return target && eligible(world, *target) &&
+           target->blockPosition() == targetBlock_;
+  }
+
+  void stop(World &world) override {
+    goat_.navigation().stop();
+    goat_.moveControl().setWait();
+    if (goat_.isLoweringHead())
+      goat_.endRam(world);
+    if (goat_.ramCooldown() <= 0)
+      goat_.setRamCooldown(goat_.isScreamingGoat() ? 100 : 600);
+    target_.reset();
+  }
+
+  void tick(World &world) override {
+    ++ticks_;
+    if (!charging_) {
+      if (goat_.blockPosition() != runup_)
+        return;
+      if (!goat_.isLoweringHead()) {
+        goat_.navigation().stop();
+        goat_.moveControl().setWait();
+        goat_.startRam(world);
+      }
+      if (const auto target = target_.lock())
+        goat_.lookControl().setLookAt(*target);
+      if (goat_.lowerHeadTick() < 20)
+        return;
+
+      const Vec3 from = blockCenter(runup_);
+      const Vec3 to = blockCenter(targetBlock_);
+      direction_ = Vec3{to.x - from.x, 0.0, to.z - from.z}.normalize();
+      destination_ = {to.x + direction_.x, static_cast<double>(targetBlock_.y),
+                      to.z + direction_.z};
+      charging_ = true;
+      world.playEntitySound(goat_.isScreamingGoat()
+                                ? "minecraft:entity.goat.screaming.prepare_ram"
+                                : "minecraft:entity.goat.prepare_ram",
+                            SoundSource::Neutral, goat_, 1.0f, 1.0f);
+    }
+    if (goat_.ramCooldown() > 0)
+      return;
+    for (auto *entity : world.entitiesIn(goat_.boundingBox().inflate(0.2))) {
+      auto *hit = dynamic_cast<LivingEntity *>(entity);
+      if (hit && eligible(world, *hit) && goat_.ramTarget(world, *hit))
+        return;
+    }
+    const Pos front = containingBlock(goat_.position + direction_);
+    if (goat_.ramBlock(world, front) ||
+        goat_.ramBlock(world, front.relative(Direction::Up)))
+      return;
+
+    const Vec3 remaining = destination_ - goat_.position;
+    if (remaining.x * direction_.x + remaining.z * direction_.z <= 0.25) {
+      goat_.setRamCooldown(goat_.isScreamingGoat() ? 100 : 600);
+      goat_.endRam(world);
+      return;
+    }
+    goat_.moveControl().setWantedPosition(destination_.x, destination_.y,
+                                          destination_.z, 3.0);
+  }
+
+private:
+  bool eligible(World &world, const LivingEntity &target) const {
+    return target.typeName() != goat_.typeName() && target.isAlive() &&
+           goat_.canAttack(world, target);
+  }
+
+  Goat &goat_;
+  std::weak_ptr<LivingEntity> target_;
+  std::unique_ptr<Path> approach_;
+  Pos runup_{};
+  Pos targetBlock_{};
+  Vec3 direction_{};
+  Vec3 destination_{};
+  bool charging_ = false;
+  int ticks_ = 0;
+};
+
 bool isTurtleSandBlock(const World &world, const BlockState &state) {
   if (world.hasBlockTag(state, "minecraft:sand").value_or(false))
     return true;
@@ -114,6 +422,7 @@ bool isTurtleSandBlock(const World &world, const BlockState &state) {
 // ===========================================================================
 
 Dolphin::Dolphin(std::string_view typeId) : AgeableWaterCreature(typeId) {
+  setAirSupply(maxAirSupply());
   entityData_.define(kDataGotFishId, EntityDataSerializer::Boolean, false);
   entityData_.define(kDataMoistnessLevelId, EntityDataSerializer::Int,
                      kTotalMoistnessLevel);
@@ -138,7 +447,18 @@ void Dolphin::triggerTreasureSearch(World &world) {
   world.broadcastEntityEvent(*this, EntityEvent::DolphinLookingForTreasure);
 }
 
+std::unique_ptr<PathNavigation> Dolphin::createNavigation() {
+  return std::make_unique<WaterBoundPathNavigation>(*this);
+}
+
+std::unique_ptr<MoveControl> Dolphin::createMoveControl() {
+  return std::make_unique<SmoothSwimmingMoveControl>(*this, 85, 10, 0.02f, 0.1f,
+                                                     true);
+}
+
 void Dolphin::registerGoals() {
+  goalSelector().addGoal(0, std::make_unique<BreathAirGoal>(*this));
+  goalSelector().addGoal(0, std::make_unique<TryFindWaterGoal>(*this));
   goalSelector().addGoal(
       1, std::make_unique<DolphinSwimToTreasureGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
@@ -147,13 +467,16 @@ void Dolphin::registerGoals() {
 
 bool Dolphin::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty() &&
+  if ((!isBaby() || canAgeUp()) && !held.empty() &&
       ((held.item() && held.item()->hasTag("minecraft:fishes")) ||
        held.is(Items::COD))) {
     world.playSound("minecraft:entity.dolphin.eat", SoundSource::Neutral,
                     position, 1.0f, 1.0f);
     if (isBaby()) {
-      ageUp(getSpeedUpSecondsWhenFeeding(-age), true);
+      const int remaining = age == std::numeric_limits<int>::min()
+                                ? std::numeric_limits<int>::max()
+                                : -age;
+      ageUp(getSpeedUpSecondsWhenFeeding(remaining), true);
     } else {
       setGotFish(true);
     }
@@ -307,6 +630,7 @@ void Fox::clearTrusted() {
 
 void Fox::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
   goalSelector().addGoal(
       11, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(12, std::make_unique<LookAtPlayerGoal>(*this, 24.0f));
@@ -372,11 +696,15 @@ bool Fox::isFood(const ItemStack &stack) const {
 
 std::shared_ptr<AgeableMob>
 Fox::getBreedOffspring(World &world, const AgeableMob &partner) {
-  (void)partner;
-  auto baby =
-      std::dynamic_pointer_cast<AgeableMob>(createMob(world, "minecraft:fox"));
-  if (baby)
+  auto baby = std::dynamic_pointer_cast<Fox>(createMob(world, "minecraft:fox"));
+  if (baby) {
     baby->setSpawnReason(EntitySpawnReason::Breeding);
+    if (loveCause_)
+      baby->addTrustedUuid(*loveCause_);
+    const auto *other = dynamic_cast<const Fox *>(&partner);
+    if (other && other->loveCause_ && other->loveCause_ != loveCause_)
+      baby->addTrustedUuid(*other->loveCause_);
+  }
   return baby;
 }
 
@@ -641,6 +969,7 @@ void Goat::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 2.0));
   goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(3, std::make_unique<GoatRamGoal>(*this));
   goalSelector().addGoal(
       4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
@@ -658,13 +987,6 @@ void Goat::aiStep(World &world) {
   if (longJumpCooldown_ > 0)
     --longJumpCooldown_;
   if (isAlive() && isEffectiveAi() && !isBaby()) {
-    if (ramCooldown_ <= 0 && isLoweringHead_ && lowerHeadTick_ >= 20) {
-      if (auto tgt = ramTarget_.lock(); tgt && tgt->isAlive()) {
-        if (boundingBox().inflate(0.5).intersects(tgt->boundingBox())) {
-          ramTarget(world, *tgt);
-        }
-      }
-    }
     if (longJumpCooldown_ <= 0 && onGround && !isInWater()) {
       longJumpCooldown_ = 400 + world.random.nextInt(800);
     }
@@ -1110,7 +1432,7 @@ void Panda::applyGeneAttributes() {
 
 void Panda::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
-  goalSelector().addGoal(1, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(1, std::make_unique<PandaBreedGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.2, true));
   goalSelector().addGoal(
       4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
@@ -1220,7 +1542,7 @@ void PolarBear::setStanding(bool standing) {
 }
 
 void PolarBear::startPersistentAngerTimer(World &world) {
-  anger_.startPersistentAngerTimer(world.random, 20 * 20, 39 * 20);
+  anger_.startPersistentAngerTimer(world, 20 * 20, 39 * 20);
 }
 
 std::shared_ptr<AgeableMob> PolarBear::getBreedOffspring(World &,
@@ -1233,10 +1555,30 @@ std::shared_ptr<AgeableMob> PolarBear::getBreedOffspring(World &,
 bool PolarBear::hurtServer(World &world, const DamageSource &source,
                            float amount) {
   const bool ok = Animal::hurtServer(world, source, amount);
-  if (ok && !isDeadOrDying()) {
-    if (auto *attacker = dynamic_cast<LivingEntity *>(source.causingEntity)) {
-      anger_.persistentAngerTarget = attacker->uuid;
-      startPersistentAngerTimer(world);
+  auto *attacker = dynamic_cast<LivingEntity *>(source.causingEntity);
+  if (!ok || !isAlive() || !attacker || !canAttack(world, *attacker))
+    return ok;
+
+  const auto target = std::dynamic_pointer_cast<LivingEntity>(
+      attacker->weak_from_this().lock());
+  const auto alert = [&](PolarBear &bear) {
+    bear.anger_.persistentAngerTarget = attacker->uuid;
+    bear.startPersistentAngerTimer(world);
+    bear.setTarget(target);
+  };
+  if (!isBaby()) {
+    alert(*this);
+    return ok;
+  }
+  anger_.stopBeingAngry(*this);
+  setLastHurtByMob(target);
+  const double range = attributeValue(AttributeId::FollowRange);
+  for (auto *entity :
+       world.entitiesIn(boundingBox().inflate(range, 10.0, range))) {
+    auto *adult = dynamic_cast<PolarBear *>(entity);
+    if (adult && adult->isAlive() && !adult->isBaby() && !adult->getTarget() &&
+        adult->canAttack(world, *attacker)) {
+      alert(*adult);
     }
   }
   return ok;
@@ -1244,19 +1586,31 @@ bool PolarBear::hurtServer(World &world, const DamageSource &source,
 
 void PolarBear::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
-  goalSelector().addGoal(1, std::make_unique<MeleeAttackGoal>(*this, 1.25, true));
-  goalSelector().addGoal(2, std::make_unique<PanicGoal>(*this, 2.0));
+  goalSelector().addGoal(1, std::make_unique<PolarBearMeleeGoal>(*this));
+  goalSelector().addGoal(0, std::make_unique<PolarBearPanicGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<RandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
 }
 
+void PolarBear::onAddedToWorld(World &world) {
+  Animal::onAddedToWorld(world);
+  anger_.resolveClock(world);
+}
+
 void PolarBear::aiStep(World &world) {
   Animal::aiStep(world);
-  anger_.updatePersistentAnger(*this, world, true);
+  if (!isBaby()) {
+    anger_.updatePersistentAnger(*this, world, true, 20 * 20, 39 * 20);
+  } else if (getTarget() || anger_.persistentAngerTarget) {
+    const auto attacker = lastHurtByMob();
+    anger_.stopBeingAngry(*this);
+    setLastHurtByMob(attacker);
+  }
 }
 
 bool PolarBear::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "AngerTime" || name == "AngryAt" ||
+         name == "anger_end_time" || name == "angry_at" ||
          Animal::isAllowedAdditionalSaveField(name);
 }
 
@@ -1290,9 +1644,9 @@ void Turtle::setLayingEgg(bool layingEgg) {
 }
 
 bool Turtle::isFood(const ItemStack &stack) const {
-  return (!stack.empty() && stack.item() &&
-          stack.item()->hasTag("minecraft:turtle_food")) ||
-         stack.is(Items::SEAGRASS);
+  return !hasEgg() && ((!stack.empty() && stack.item() &&
+                        stack.item()->hasTag("minecraft:turtle_food")) ||
+                       stack.is(Items::SEAGRASS));
 }
 
 std::shared_ptr<AgeableMob> Turtle::getBreedOffspring(World &,
@@ -1300,6 +1654,11 @@ std::shared_ptr<AgeableMob> Turtle::getBreedOffspring(World &,
   auto baby = std::make_shared<Turtle>();
   baby->setBaby(true);
   return baby;
+}
+
+void Turtle::spawnChildFromBreeding(World &world, Animal &partner) {
+  setHasEgg(true);
+  finishBreeding(world, partner);
 }
 
 SpawnGroupData Turtle::finalizeSpawn(World &world, SpawnGroupData groupData,
@@ -1323,27 +1682,69 @@ void Turtle::aiStep(World &world) {
   }
   wasBaby_ = isBaby();
 
-  if (isAlive() && !isBaby() && hasEgg()) {
-    const Pos here = blockPosition();
-    const Pos below{here.x, here.y - 1, here.z};
-    if (isTurtleSandBlock(world, world.getBlock(below))) {
-      if (!isLayingEgg()) {
-        setLayingEgg(true);
-      } else {
-        ++layEggCounter_;
-        if (layEggCounter_ > 200) {
-          const int count = 1 + world.random.nextInt(4);
-          BlockState eggState = Blocks::TURTLE_EGG.defaultState();
-          eggState = eggState.with(PropertyKind::Eggs, count);
-          world.setBlock(here, eggState);
-          world.gameEvent(GameEventId::BlockPlace, here,
-                          GameEventContext::of(this));
-          setHasEgg(false);
-          setLayingEgg(false);
-          setInLoveTime(0);
-        }
+  if (isAlive() && isEffectiveAi() && !isBaby() && hasEgg())
+    tickEggLaying(world);
+}
+
+void Turtle::tickEggLaying(World &world) {
+  const auto onHomeBeach = [&](Pos pos) {
+    return (blockCenter(pos) - blockCenter(homePos_)).lengthSqr() < 9.0 * 9.0;
+  };
+  const auto canLayAt = [&](Pos eggPos) {
+    return onHomeBeach(eggPos) && world.isLoaded(eggPos) &&
+           world.getBlock(eggPos).isAir() &&
+           isTurtleSandBlock(world,
+                             world.getBlock(eggPos.relative(Direction::Down)));
+  };
+
+  const Pos here = blockPosition();
+  if (!isInWater(world) && canLayAt(here)) {
+    if (!isLayingEgg())
+      setLayingEgg(true);
+    if (++layEggCounter_ > 200) {
+      const BlockState eggs = Blocks::TURTLE_EGG.defaultState().with(
+          PropertyKind::Eggs, 1 + world.random.nextInt(4));
+      if (world.setBlock(here, eggs, 3) &&
+          world.getBlock(here).is(Blocks::TURTLE_EGG)) {
+        world.playEntitySound("minecraft:entity.turtle.lay_egg",
+                              SoundSource::Blocks, *this, 0.3f,
+                              0.9f + world.random.nextFloat() * 0.2f);
+        world.gameEvent(GameEventId::BlockPlace, here,
+                        GameEventContext::of(this));
+        setHasEgg(false);
+        setInLoveTime(600);
+      }
+      setLayingEgg(false);
+    }
+    return;
+  }
+
+  setLayingEgg(false);
+  if (tickCount < nextBeachSearchTick_ || navigation().isInProgress())
+    return;
+  nextBeachSearchTick_ = tickCount + 40;
+  if (!onHomeBeach(here)) {
+    if (const auto target = DefaultRandomPos::getPosTowards(
+            world, *this, 16, 3, blockCenter(homePos_), std::numbers::pi / 2)) {
+      navigation().moveTo(world, target->x, target->y, target->z, 1.0);
+    }
+    return;
+  }
+
+  std::vector<Pos> beaches;
+  for (int x = -8; x <= 8; ++x) {
+    for (int y = -2; y <= 2; ++y) {
+      for (int z = -8; z <= 8; ++z) {
+        const Pos candidate{homePos_.x + x, here.y + y, homePos_.z + z};
+        if (canLayAt(candidate))
+          beaches.push_back(candidate);
       }
     }
+  }
+  if (!beaches.empty()) {
+    auto path = navigation().createPath(world, beaches, 0);
+    if (path && path->canReach())
+      navigation().moveTo(world, std::move(path), 1.0);
   }
 }
 

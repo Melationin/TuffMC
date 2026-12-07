@@ -69,6 +69,9 @@ public:
 
 protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
+
+private:
+  std::optional<nbt::Tag> stewEffects_;
 };
 
 /// 绵羊实体（`minecraft:sheep`），对应原版 26.1 `Sheep.java`。

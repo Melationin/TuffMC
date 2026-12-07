@@ -96,6 +96,7 @@ public:
   bool canAttack(const LivingEntity &target) const override;
   bool doHurtTarget(World &world, Entity &target) override;
   bool interact(World &world, ServerPlayer &player) override;
+  void onAddedToWorld(World &world) override;
   void aiStep(World &world) override;
   void offerFlower(World &world, bool offer);
 

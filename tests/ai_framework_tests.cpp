@@ -2,10 +2,17 @@
 #include "tuff/world/entity/ai/control/body_rotation_control.hpp"
 #include "tuff/world/entity/ai/control/jump_control.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/ai/control/move_control.hpp"
+#include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/goal.hpp"
 #include "tuff/world/entity/ai/goal/goal_selector.hpp"
+#include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
+#include "tuff/world/entity/ai/goal/water_goals.hpp"
 #include "tuff/world/entity/ai/gossip/gossip_container.hpp"
+#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/ai/pathfinder/binary_heap.hpp"
 #include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
 #include "tuff/world/entity/ai/sensing/sensing.hpp"
@@ -13,6 +20,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/pathfinder_mob.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
@@ -857,6 +865,166 @@ void testMeleeAttackCooldown() {
   AI_CHECK(goal.attacks == 2);
 }
 
+void testTargetAcquisitionAndRetaliation() {
+  World world;
+  world.loadChunk(0, 0);
+  auto mob = std::dynamic_pointer_cast<PathfinderMob>(createMob("minecraft:zombie"));
+  AI_CHECK(mob != nullptr);
+  mob->setPos(1.5, 64.0, 1.5);
+  world.addEntity(mob);
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{5.5, 64.0, 1.5});
+  player->creative = false;
+  world.addEntity(player);
+  auto cow = createMob("minecraft:cow");
+  AI_CHECK(cow != nullptr);
+  cow->setPos(6.5, 64.0, 1.5);
+  world.addEntity(cow);
+  const auto setWall = [&](const BlockState &state) {
+    for (int y = 64; y <= 66; ++y)
+      world.setBlock({3, y, 1}, state);
+    mob->sensing().tick();
+  };
+
+  NearestAttackableTargetGoal nearest(
+      *mob, NearestAttackableTargetGoal::TargetClass::Player, 0, false, false, {});
+  LookAtPlayerGoal lookAtPlayer(*mob, 8.0f, 1.0f);
+  LookAtPlayerGoal lookAtLiving(*mob, 8.0f, 1.0f, false, false);
+  setWall(Blocks::STONE.defaultState());
+  AI_CHECK(!nearest.canUse(world));
+  AI_CHECK(!lookAtPlayer.canUse(world));
+  AI_CHECK(!lookAtLiving.canUse(world));
+  setWall(Blocks::AIR.defaultState());
+  AI_CHECK(nearest.canUse(world));
+  AI_CHECK(lookAtPlayer.canUse(world));
+  AI_CHECK(lookAtLiving.canUse(world));
+  nearest.start(world);
+  setWall(Blocks::STONE.defaultState());
+  for (int tick = 0; tick < 65; ++tick)
+    AI_CHECK(nearest.canContinueToUse(world));
+
+  mob->tickCount = 1;
+  mob->setLastHurtByMob(player);
+  HurtByTargetGoal retaliate(*mob);
+  world.rules.universalAnger = true;
+  AI_CHECK(!retaliate.canUse(world));
+  world.rules.universalAnger = false;
+  AI_CHECK(retaliate.canUse(world));
+}
+
+void testLiveTemptRange() {
+  World world;
+  world.loadChunk(0, 0);
+  auto mob = std::dynamic_pointer_cast<PathfinderMob>(createMob("minecraft:cow"));
+  AI_CHECK(mob != nullptr);
+  mob->setPos(1.5, 64.0, 1.5);
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{14.5, 64.0, 1.5});
+  player->setItemSlot(EquipmentSlot::OffHand, itemStack(Items::WHEAT, 1));
+  world.addEntity(player);
+  TemptGoal goal(*mob, 1.0, [](const ItemStack &stack) {
+    return stack.is(Items::WHEAT);
+  }, false);
+  mob->attributes().setBaseValue(AttributeId::TemptRange, 14.0);
+  AI_CHECK(goal.canUse(world));
+  mob->attributes().setBaseValue(AttributeId::TemptRange, 12.0);
+  AI_CHECK(!goal.canUse(world));
+}
+
+class BowTestMob final : public Mob, public RangedAttackMob {
+public:
+  BowTestMob() : Mob("minecraft:zombie") {}
+  using LivingEntity::updatingUsingItem;
+
+  void performRangedAttack(World &, LivingEntity &, float power) override {
+    AI_CHECK(power == 1.0f);
+    AI_CHECK(!isUsingItem() && usedItemHand() == EquipmentSlot::OffHand);
+    ++shots;
+  }
+
+  int shots = 0;
+};
+
+void testOffhandBowDrawAndRelease() {
+  World world;
+  world.loadChunk(0, 0);
+  BowTestMob mob;
+  auto target = createMob("minecraft:cow");
+  AI_CHECK(target != nullptr);
+  mob.setPos(1.5, 64.0, 1.5);
+  target->setPos(5.5, 64.0, 1.5);
+  world.addEntity(target);
+  mob.setTarget(target);
+  mob.setItemSlot(EquipmentSlot::OffHand, itemStack(Items::BOW, 1));
+  RangedBowAttackGoal goal(mob, mob, 1.0, 20, 15.0f);
+  AI_CHECK(goal.canUse(world));
+  goal.start(world);
+  goal.tick(world);
+  AI_CHECK(mob.isUsingOffHand() && mob.useItem().is(Items::BOW));
+  for (int tick = 1; tick <= 20; ++tick) {
+    AI_CHECK(mob.shots == 0);
+    mob.updatingUsingItem(world);
+    goal.tick(world);
+  }
+  AI_CHECK(mob.shots == 1);
+}
+
+void testTryFindWaterOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  auto mob = std::dynamic_pointer_cast<PathfinderMob>(createMob("minecraft:cod"));
+  AI_CHECK(mob != nullptr);
+  mob->setPos(5.5, 64.5, 5.5);
+  mob->onGround = true;
+  world.setBlock({5, 65, 5}, Blocks::WATER.defaultState());
+  TryFindWaterGoal goal(*mob);
+  AI_CHECK(goal.getFlags() == 0 && goal.canUse(world));
+  goal.start(world);
+  AI_CHECK(!mob->moveControl().hasWanted());
+
+  world.setBlock({3, 64, 3}, Blocks::WATER.defaultState());
+  world.setBlock({4, 63, 3}, Blocks::WATER.defaultState());
+  world.setBlock({5, 63, 3}, Blocks::WATER.defaultState());
+  world.setBlock({5, 62, 4}, Blocks::WATER.defaultState());
+  goal.start(world);
+  AI_CHECK(mob->moveControl().hasWanted());
+  AI_CHECK(mob->moveControl().getWantedX() == 4.0);
+  AI_CHECK(mob->moveControl().getWantedY() == 63.0);
+  AI_CHECK(mob->moveControl().getWantedZ() == 3.0);
+}
+
+void testSwimWaypointsAndWaterloggedStairs() {
+  World world;
+  world.loadChunk(0, 0);
+  auto mob = createMob("minecraft:cod");
+  AI_CHECK(mob != nullptr);
+  mob->setPos(2.75, 64.0, 1.5);
+  WaterBoundPathNavigation navigation(*mob, true);
+  Node first(4, 64, 1);
+  first.type = PathType::WATER;
+  Node second(5, 64, 1);
+  second.type = PathType::WATER;
+  AI_CHECK(navigation.moveTo(std::make_unique<Path>(
+      std::vector<Node>{first, second}, second.asBlockPos(), true), 1.0));
+  const Pos obstruction{3, 64, 1};
+  world.setBlock(obstruction, Blocks::STONE.defaultState());
+  navigation.tick(world);
+  AI_CHECK(navigation.getPath()->getNextNodeIndex() == 0);
+  world.setBlock(obstruction, Blocks::WATER.defaultState());
+  navigation.tick(world);
+  AI_CHECK(navigation.getPath()->getNextNodeIndex() == 1);
+  mob->setPos(5.5, 64.8, 1.5);
+  navigation.tick(world);
+  AI_CHECK(navigation.isDone());
+
+  const Pos probe{7, 64, 1};
+  SwimNodeEvaluator swim;
+  world.setBlock(probe, Blocks::OAK_STAIRS.defaultState().with("waterlogged", "true"));
+  AI_CHECK(swim.getPathType(world, *mob, probe) == PathType::BLOCKED);
+  AI_CHECK(swim.getPathType(world, *mob, probe.relative(Direction::Up)) == PathType::BLOCKED);
+  world.setBlock(probe, Blocks::OAK_SLAB.defaultState().with("waterlogged", "true"));
+  AI_CHECK(swim.getPathType(world, *mob, probe) == PathType::WATER);
+  AI_CHECK(swim.getPathType(world, *mob, probe.relative(Direction::Up)) == PathType::BREACH);
+}
+
 } // namespace
 
 int main() {
@@ -874,5 +1042,10 @@ int main() {
   testItemFrameSupportDrops();
   testLeashKnotDetachesAllMobs();
   testMeleeAttackCooldown();
+  testTargetAcquisitionAndRetaliation();
+  testLiveTemptRange();
+  testOffhandBowDrawAndRelease();
+  testTryFindWaterOrder();
+  testSwimWaypointsAndWaterloggedStairs();
   return 0;
 }

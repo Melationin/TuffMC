@@ -5,9 +5,6 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/level/world.hpp"
 
-#include <algorithm>
-#include <cmath>
-
 namespace tuff {
 
 WaterBoundPathNavigation::WaterBoundPathNavigation(Mob &mob,
@@ -50,35 +47,17 @@ bool WaterBoundPathNavigation::isStableDestination(World &world,
 }
 
 void WaterBoundPathNavigation::followThePath(World &world) {
-  const Vec3 mobPos = getTempMobPos(world);
-  const float bbWidth = mob_.dimensions().width;
-  maxDistanceToWaypoint_ =
-      bbWidth > 0.75f ? bbWidth / 2.0f : 0.75f - bbWidth / 2.0f;
+  // The base navigation calls canMoveDirectly without passing its World.
+  pathFollowingWorld_ = &world;
+  PathNavigation::followThePath(world);
+  pathFollowingWorld_ = nullptr;
+}
 
-  const Pos currentNodePos = path_->getNextNodePos();
-  const double halfOffset = static_cast<int>(bbWidth + 1.0f) * 0.5;
-  const double xDistance =
-      std::abs(mob_.position.x - (static_cast<double>(currentNodePos.x) + halfOffset));
-  const double yDistance =
-      std::abs(mob_.position.y - static_cast<double>(currentNodePos.y));
-  const double zDistance =
-      std::abs(mob_.position.z - (static_cast<double>(currentNodePos.z) + halfOffset));
-
-  const double yThreshold = std::min(
-      1.0, std::max(static_cast<double>(maxDistanceToWaypoint_),
-                    static_cast<double>(mob_.dimensions().height) * 0.5));
-  const bool isCloseEnoughToCurrentNode =
-      xDistance < static_cast<double>(maxDistanceToWaypoint_) &&
-      zDistance < static_cast<double>(maxDistanceToWaypoint_) &&
-      yDistance < yThreshold;
-
-  if (isCloseEnoughToCurrentNode ||
-      (canCutCorner(path_->getNextNode().type) &&
-       shouldTargetNextNodeInDirection(mobPos))) {
-    path_->advance();
-  }
-
-  doStuckDetection(mobPos);
+bool WaterBoundPathNavigation::canMoveDirectly(const Vec3 &startPos,
+                                               const Vec3 &stopPos) const {
+  const Vec3 to{stopPos.x, stopPos.y + mob_.dimensions().height * 0.5,
+                stopPos.z};
+  return pathFollowingWorld_ && !pathFollowingWorld_->clip(startPos, to);
 }
 
 } // namespace tuff

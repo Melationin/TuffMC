@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -274,12 +275,20 @@ private:
   std::unique_ptr<phmap::flat_hash_map<int, bool>> overflowCache_;
 };
 
+/// 跨维度方块坐标记忆项，对应原版 26.1 `net.minecraft.core.GlobalPos`。
+struct BrainGlobalPos {
+  std::string dimension;
+  Pos pos{};
+  bool operator==(const BrainGlobalPos &) const = default;
+};
+
 /// 记忆值多态容器。
 using MemoryValue =
     std::variant<std::monostate, bool, int, std::int64_t, float, double, Pos,
                  Vec3, std::array<std::int32_t, 4>, std::weak_ptr<Entity>,
                  std::vector<std::weak_ptr<Entity>>,
-                 std::shared_ptr<NearestVisibleLivingEntities>>;
+                 std::shared_ptr<NearestVisibleLivingEntities>, BrainGlobalPos,
+                 std::vector<BrainGlobalPos>>;
 
 /// 带过期时间（TTL）的记忆槽位值，对应原版 `ExpirableValue` 与 `MemorySlot`。
 struct ExpirableValue {

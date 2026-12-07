@@ -69,7 +69,10 @@ enum class DamageKind {
   GenericKill,
   LightningBolt,
   Thorns,
-  MaceSmash
+  MaceSmash,
+  DryOut,
+  Sting,
+  SonicBoom
 };
 
 struct DamageSource;
@@ -544,7 +547,8 @@ public:
   }
 
   EntityDimensions dimensions() const noexcept { return dimensions_; }
-  Aabb boundingBox() const;
+  virtual Aabb boundingBox() const;
+  void syncSectionBoundingBox();
   Pos blockPosition() const noexcept {
     return Pos{static_cast<int>(std::floor(position.x)),
                static_cast<int>(std::floor(position.y)),
@@ -597,7 +601,7 @@ public:
   void resetFallDistance() { fallDistance = 0.0; }
   bool isRemoved() const { return removed_; }
   void discard();
-  void kill(World &world);
+  virtual void kill(World &world);
   virtual bool is(const Entity &other) const { return this == &other; }
   void setInvulnerable(bool value) noexcept { invulnerable = value; }
   bool isInvulnerable() const noexcept { return invulnerable; }

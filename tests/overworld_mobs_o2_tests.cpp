@@ -5,6 +5,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <cmath>
@@ -903,6 +904,10 @@ void testWitchAndThrownPotion() {
 
 } // namespace
 
+namespace {
+void testAuditRegressions();
+}
+
 int main() {
   testFishSchoolingFlopSuffocationAndNbt();
   testPufferfishPuffScalePoisonAndNbt();
@@ -911,6 +916,219 @@ int main() {
   testBatRoostingWakeSteeringAndNbt();
   testPhantomPhasesSunburnAndNbt();
   testWitchAndThrownPotion();
+  testAuditRegressions();
   std::cout << "All overworld_mobs_o2_tests passed!\n";
   return 0;
 }
+
+namespace {
+
+void testAgeLockAndAngerDeadline() {
+  World world;
+  ServerPlayer player(world);
+  Pig pig;
+  pig.setBaby(true);
+  pig.setNoAi(true);
+  const auto hand = EquipmentSlot::MainHand;
+  player.setItemSlot(hand, ItemStack(Items::GOLDEN_DANDELION, 2));
+  O2_CHECK(pig.interact(world, player));
+  O2_CHECK(pig.isAgeLocked() && pig.isPersistenceRequired());
+  O2_CHECK(!pig.interact(world, player));
+  const int lockedAge = pig.getAge();
+  for (int tick = 0; tick < 40; ++tick)
+    pig.aiStep(world);
+  O2_CHECK(pig.getAge() == lockedAge);
+  auto saved = nbt::Tag::makeCompound();
+  pig.addAdditionalSaveData(saved);
+  O2_CHECK(saved.get("ForcedAge") && saved.get("AgeLocked")->asNumber() == 1);
+  Pig restored;
+  restored.readAdditionalSaveData(saved);
+  O2_CHECK(restored.isAgeLocked() && restored.getAge() == lockedAge);
+  O2_CHECK(pig.interact(world, player) && !pig.isAgeLocked());
+
+  world.setGameTime(4'000'000'000LL);
+  NeutralMobState anger;
+  anger.setRemainingTime(&world, 60);
+  saved = nbt::Tag::makeCompound();
+  anger.addPersistentAngerSaveData(saved);
+  O2_CHECK(saved.get("anger_end_time")->asNumber() == 4'000'000'060LL);
+  world.setGameTime(4'000'000'061LL);
+  NeutralMobState reloaded;
+  reloaded.readPersistentAngerSaveData(&world, saved);
+  O2_CHECK(!reloaded.isAngry(world));
+}
+
+void testVillagerSensorMemoriesAndTradeCost() {
+  World world;
+  fillFloor(world, Blocks::FARMLAND.defaultState(), 0, 1, 63, 0, 0);
+  Villager villager;
+  villager.setPos({0.5, 64.0, 0.5});
+  villager.setProfession(VillagerProfessionId::Farmer);
+  Brain brain;
+  auto secondary = std::make_unique<SecondaryPoiSensor>();
+  auto *sensor = secondary.get();
+  brain.addSensor(std::move(secondary));
+  sensor->doTick(world, villager);
+  const auto sites = brain.getMemoryAs<std::vector<BrainGlobalPos>>(
+      MemoryModuleType::SecondaryJobSite);
+  O2_CHECK(sites && sites->size() == 2 &&
+           sites->front().dimension == world.dimensionId());
+  villager.setProfession(VillagerProfessionId::Librarian);
+  sensor->doTick(world, villager);
+  O2_CHECK(!brain.hasMemoryValue(MemoryModuleType::SecondaryJobSite));
+
+  auto golem = std::make_shared<IronGolem>();
+  brain.registerMemory(MemoryModuleType::GolemDetectedRecently);
+  brain.registerMemory(MemoryModuleType::NearestLivingEntities);
+  world.addEntity(golem);
+  GolemSensor::checkForNearbyGolem(brain);
+  O2_CHECK(!brain.hasMemoryValue(MemoryModuleType::GolemDetectedRecently));
+  brain.setMemory(MemoryModuleType::NearestLivingEntities,
+                  std::vector<std::weak_ptr<Entity>>{golem});
+  GolemSensor::checkForNearbyGolem(brain);
+  O2_CHECK(brain.hasMemoryValue(MemoryModuleType::GolemDetectedRecently));
+
+  const Pos home{2, 64, 0};
+  const PoiPos poi{home.x, home.y, home.z};
+  O2_CHECK(world.pois().add(poi, PoiTypeId::Home));
+  O2_CHECK(world.pois().acquireTicket(poi));
+  villager.brain().registerMemory(MemoryModuleType::Home);
+  villager.brain().setMemory(MemoryModuleType::Home,
+                             BrainGlobalPos{"minecraft:the_nether", home});
+  villager.releasePoi(world, MemoryModuleType::Home);
+  O2_CHECK(!world.pois().acquireTicket(poi));
+  villager.brain().setMemory(MemoryModuleType::Home,
+                             BrainGlobalPos{world.dimensionId(), home});
+  villager.releasePoi(world, MemoryModuleType::Home);
+  O2_CHECK(world.pois().acquireTicket(poi));
+
+  Allay allay;
+  allay.setPos({0.5, 64.0, 0.5});
+  const Pos firstNote{0, 64, 1};
+  const Pos secondNote{0, 64, 2};
+  world.setBlock(firstNote, Blocks::NOTE_BLOCK.defaultState(), 18);
+  world.setBlock(secondNote, Blocks::NOTE_BLOCK.defaultState(), 18);
+  allay.hearNoteblock(world, firstNote);
+  world.setBlock(firstNote, Blocks::AIR.defaultState(), 18);
+  allay.hearNoteblock(world, secondNote);
+  O2_CHECK(allay.brain().getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition) ==
+           secondNote);
+
+  ItemComponentData water;
+  water.potionId = "minecraft:water";
+  const ItemStack cost =
+      withItemComponents(itemStack("minecraft:potion"), water);
+  water.customName = "Named bottle";
+  O2_CHECK(itemMatchesCost(
+      cost, withItemComponents(itemStack("minecraft:potion"), water)));
+  water.potionId = "minecraft:awkward";
+  O2_CHECK(!itemMatchesCost(
+      cost, withItemComponents(itemStack("minecraft:potion"), water)));
+}
+
+void testFoodArmorAndAquaticBuckets() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  ServerPlayer player(world);
+  player.creative = false;
+  const auto hand = EquipmentSlot::MainHand;
+
+  Horse horse;
+  horse.setTamed(true);
+  horse.setHealth(horse.maxHealth());
+  player.setItemSlot(hand, ItemStack(Items::WHEAT, 1));
+  O2_CHECK(!horse.interact(world, player));
+  O2_CHECK(player.getItemBySlot(hand).is(Items::WHEAT));
+  player.setItemSlot(hand, ItemStack(Items::GOLDEN_CARROT, 1));
+  O2_CHECK(horse.interact(world, player) && horse.isInLove());
+
+  Mooshroom cow;
+  cow.setVariant(Mooshroom::Variant::Brown);
+  player.setItemSlot(hand, ItemStack(Items::POPPY, 1));
+  O2_CHECK(cow.interact(world, player));
+  auto saved = nbt::Tag::makeCompound();
+  cow.addAdditionalSaveData(saved);
+  Mooshroom restored;
+  restored.readAdditionalSaveData(saved);
+  player.setItemSlot(hand, ItemStack(Items::BOWL, 1));
+  O2_CHECK(restored.interact(world, player));
+  const auto &stew = player.getItemBySlot(hand);
+  O2_CHECK(stew.is(Items::SUSPICIOUS_STEW) && stew.components &&
+           stew.components->extraComponents.contains(
+               "minecraft:suspicious_stew_effects"));
+  player.setItemSlot(hand, ItemStack(Items::BOWL, 1));
+  O2_CHECK(restored.interact(world, player));
+  O2_CHECK(player.getItemBySlot(hand).is(Items::MUSHROOM_STEW));
+
+  Wolf wolf;
+  wolf.tame(player);
+  player.setItemSlot(hand, ItemStack(Items::WOLF_ARMOR, 1));
+  O2_CHECK(wolf.interact(world, player));
+  const float health = wolf.health();
+  O2_CHECK(wolf.hurtServer(world, DamageSource::fromKind(DamageKind::MobAttack),
+                           5.0f));
+  O2_CHECK(wolf.health() == health);
+  O2_CHECK(wolf.getItemBySlot(EquipmentSlot::Body).damageValue() == 5);
+
+  Salmon salmon;
+  salmon.setVariantId(2);
+  salmon.setHealth(1.0f);
+  salmon.setCustomName("Big fish");
+  player.setItemSlot(hand, ItemStack(Items::WATER_BUCKET, 1));
+  O2_CHECK(salmon.interact(world, player) && salmon.isRemoved());
+  ItemStack bucket = player.getItemBySlot(hand);
+  O2_CHECK(
+      bucket.is(Items::SALMON_BUCKET) && bucket.components &&
+      bucket.components->extraComponents.contains("minecraft:salmon/size"));
+  ItemUseParams params;
+  params.eyePos = {0.5, 66.0, 0.5};
+  params.pitch = 90.0f;
+  O2_CHECK(Items::SALMON_BUCKET.use(world, bucket, params).consumesAction());
+  const auto *released = dynamic_cast<Salmon *>(world.entities.back().get());
+  O2_CHECK(released && released->variantId() == 2 &&
+           released->health() == 1.0f);
+  O2_CHECK(released->customName() == std::optional<std::string>{"Big fish"});
+
+  Axolotl axolotl;
+  player.setItemSlot(hand, ItemStack(Items::TROPICAL_FISH_BUCKET, 1));
+  O2_CHECK(axolotl.interact(world, player) && axolotl.isInLove());
+  O2_CHECK(player.getItemBySlot(hand).is(Items::WATER_BUCKET));
+}
+
+void testEggBreedingAndStatueFailure() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+  Sniffer sniffer;
+  Sniffer mate;
+  Animal &parent = sniffer;
+  parent.spawnChildFromBreeding(world, mate);
+  const auto *egg = dynamic_cast<ItemEntity *>(world.entities.back().get());
+  O2_CHECK(egg && egg->item.is(Items::SNIFFER_EGG));
+  O2_CHECK(parent.getAge() == 6000 && mate.getAge() == 6000);
+
+  Frog frog;
+  Frog frogMate;
+  frog.spawnChildFromBreeding(world, frogMate);
+  O2_CHECK(frog.isPregnant() && world.entities.size() == 1);
+  Turtle turtle;
+  Turtle turtleMate;
+  turtle.spawnChildFromBreeding(world, turtleMate);
+  O2_CHECK(turtle.hasEgg() && !turtle.canFallInLove() &&
+           world.entities.size() == 1);
+
+  const Pos obstruction{0, 64, 0};
+  world.setBlock(obstruction, Blocks::STONE.defaultState(), 18);
+  CopperGolem copper;
+  copper.setPos({0.5, 64.0, 0.5});
+  O2_CHECK(!copper.turnToStatue(world) && copper.isAlive());
+  O2_CHECK(world.getBlock(obstruction).is(Blocks::STONE));
+}
+
+void testAuditRegressions() {
+  testAgeLockAndAngerDeadline();
+  testVillagerSensorMemoriesAndTradeCost();
+  testFoodArmorAndAquaticBuckets();
+  testEggBreedingAndStatueFailure();
+}
+
+} // namespace

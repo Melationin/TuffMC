@@ -1921,13 +1921,11 @@ bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player) {
     return false;
   if (isAdmiringDisabled(body) || isAdmiringItem(body))
     return false;
-  if (body.brain().hasMemoryValue(MemoryModuleType::AttackTarget) ||
-      body.brain().hasMemoryValue(MemoryModuleType::AngryAt)) {
-    return false;
-  }
-  if (!body.getItemBySlot(EquipmentSlot::OffHand).empty())
-    return false;
-  const ItemStack held = player.getItemBySlot(EquipmentSlot::MainHand);
+  const EquipmentSlot hand =
+      isPiglinBarterCurrency(player.getItemBySlot(EquipmentSlot::MainHand))
+          ? EquipmentSlot::MainHand
+          : EquipmentSlot::OffHand;
+  const ItemStack held = player.getItemBySlot(hand);
   if (!isPiglinBarterCurrency(held))
     return false;
 
@@ -1936,8 +1934,7 @@ bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player) {
   if (!player.creative) {
     ItemStack next = held;
     --next.count;
-    player.setItemSlot(EquipmentSlot::MainHand,
-                       next.count > 0 ? std::move(next) : ItemStack{});
+    player.setItemSlot(hand, next.count > 0 ? std::move(next) : ItemStack{});
   }
   holdInOffhand(world, body, taken);
   body.brain().setMemoryWithExpiry(MemoryModuleType::AdmiringItem, true,
@@ -2026,6 +2023,7 @@ void PiglinAi::cancelAdmiring(World &world, Piglin &body) {
     world.addEntity(std::move(drop));
     body.setItemSlot(EquipmentSlot::OffHand, ItemStack{});
   }
+  body.brain().eraseMemory(MemoryModuleType::AdmiringItem);
 }
 
 void PiglinAi::wasHurtBy(World &world, Piglin &body, LivingEntity &attacker) {

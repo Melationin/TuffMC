@@ -16,6 +16,7 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/poi.hpp"
@@ -505,6 +506,17 @@ protected:
 // Pillager Crossbow Goal
 // ---------------------------------------------------------------------------
 
+EquipmentSlot pillagerCrossbowHand(const Pillager &pillager) {
+  return pillager.getItemBySlot(EquipmentSlot::MainHand).is(Items::CROSSBOW)
+             ? EquipmentSlot::MainHand
+             : EquipmentSlot::OffHand;
+}
+
+bool isLoadedCrossbow(const ItemStack &stack) {
+  return stack.is(Items::CROSSBOW) && stack.components &&
+         !stack.components->chargedProjectiles.empty();
+}
+
 class PillagerCrossbowAttackGoal final : public Goal {
 public:
   PillagerCrossbowAttackGoal(Pillager &mob, double speedModifier,
@@ -517,7 +529,7 @@ public:
   bool canUse(World &) override {
     const auto target = mob_.getTarget();
     return target && target->isAlive() &&
-           mob_.getItemBySlot(EquipmentSlot::MainHand).is(Items::CROSSBOW);
+           mob_.getItemBySlot(pillagerCrossbowHand(mob_)).is(Items::CROSSBOW);
   }
 
   bool canContinueToUse(World &world) override {
@@ -561,19 +573,39 @@ public:
     }
     mob_.lookControl().setLookAt(*target, 30.0f, 30.0f);
 
+    const auto hand = pillagerCrossbowHand(mob_);
+    const auto &crossbow = mob_.getItemBySlot(hand);
     if (state_ == State::Uncharged) {
-      if (!outOfRange) {
+      if (isLoadedCrossbow(crossbow)) {
+        state_ = State::ReadyToAttack;
+      } else if (!outOfRange) {
         state_ = State::Charging;
         mob_.setChargingCrossbow(true);
-        const int qc = EnchantmentHelper::getEnchantmentLevel(
-            mob_, "minecraft:quick_charge");
-        chargeTicks_ = std::max(5, 25 - qc * 5);
+        chargingHand_ = hand;
+        const int level = std::clamp(
+            crossbow.enchantmentLevel("minecraft:quick_charge"), 0, 5);
+        chargeTime_ = std::max(1, 25 - level * 5);
+        chargeTicks_ = chargeTime_;
       }
     } else if (state_ == State::Charging) {
-      if (--chargeTicks_ <= 0) {
-        state_ = State::Charged;
+      if (chargingHand_ != hand) {
+        state_ = State::Uncharged;
         mob_.setChargingCrossbow(false);
-        attackDelay_ = 20 + world.random.nextInt(20);
+      } else if (--chargeTicks_ <= 0) {
+        ItemStack loaded = crossbow;
+        ItemUseParams params{};
+        params.findOrConsumeProjectile = [](bool) {
+          return std::optional<ItemStack>{ItemStack(Items::ARROW, 1)};
+        };
+        releaseUsingItem(world, loaded, params, chargeTime_);
+        mob_.setChargingCrossbow(false);
+        if (isLoadedCrossbow(loaded)) {
+          mob_.setItemSlot(hand, std::move(loaded));
+          state_ = State::Charged;
+          attackDelay_ = 20 + world.random.nextInt(20);
+        } else {
+          state_ = State::Uncharged;
+        }
       }
     } else if (state_ == State::Charged) {
       if (--attackDelay_ <= 0)
@@ -599,6 +631,8 @@ private:
   int seeTime_ = 0;
   int attackDelay_ = 0;
   int chargeTicks_ = 0;
+  int chargeTime_ = 0;
+  EquipmentSlot chargingHand_ = EquipmentSlot::MainHand;
   int updatePathDelay_ = 0;
 };
 
@@ -1591,7 +1625,7 @@ void Pillager::registerGoals() {
 AbstractIllager::IllagerArmPose Pillager::armPose() const {
   if (isChargingCrossbow())
     return IllagerArmPose::CrossbowCharge;
-  if (getItemBySlot(EquipmentSlot::MainHand).is(Items::CROSSBOW))
+  if (getItemBySlot(pillagerCrossbowHand(*this)).is(Items::CROSSBOW))
     return IllagerArmPose::CrossbowHold;
   return isAggressive() ? IllagerArmPose::Attacking : IllagerArmPose::Neutral;
 }
@@ -1609,29 +1643,85 @@ bool Pillager::addToInventory(const ItemStack &stack) {
 }
 
 void Pillager::performRangedAttack(World &world, LivingEntity &target,
-                                   float distanceFactor) {
-  (void)distanceFactor;
-  auto arrow = std::make_shared<Arrow>();
-  arrow->setOwner(this);
-  arrow->setPos(position.x, eyePosition().y - 0.1, position.z);
-  const double xd = target.position.x - position.x;
-  const double yd =
-      target.position.y + static_cast<double>(target.dimensions().height) / 3.0 -
-      arrow->position.y;
-  const double zd = target.position.z - position.z;
-  const double horiz = std::sqrt(xd * xd + zd * zd);
+                                   float) {
+  noActionTime = 0;
+  const auto hand = pillagerCrossbowHand(*this);
+  ItemStack crossbow = getItemBySlot(hand);
+  if (!isLoadedCrossbow(crossbow))
+    return;
+
+  ItemComponentData components = *crossbow.components;
+  auto projectiles = std::move(components.chargedProjectiles);
+  components.chargedProjectiles.clear();
+  crossbow = withItemComponents(std::move(crossbow), std::move(components));
+  const std::size_t count = projectiles.size();
+  const float spread = crossbow.enchantmentLevel("minecraft:multishot") > 0
+                           ? 10.0f : 0.0f;
+  const float step = count > 1 ? spread * 2.0f / static_cast<float>(count - 1)
+                               : 0.0f;
+  const float angleOffset = (count % 2 == 0) ? step * 0.5f : 0.0f;
+  const auto pierce = static_cast<std::uint8_t>(
+      std::clamp(crossbow.enchantmentLevel("minecraft:piercing"), 0, 255));
+  const double dx = target.position.x - position.x;
+  const double dz = target.position.z - position.z;
+  const double horizontalDistance = std::hypot(dx, dz);
   const float inaccuracy =
       static_cast<float>(14 - static_cast<int>(world.difficulty) * 4);
-  arrow->shoot(world, xd, yd + horiz * 0.2, zd, 1.6f, inaccuracy);
-  world.addEntity(std::move(arrow));
-  noActionTime = 0;
+  for (std::size_t i = 0; i < count && !crossbow.empty(); ++i) {
+    const auto &ammo = projectiles[i];
+    if (ammo.empty())
+      continue;
+    const bool rocket = ammo.is(Items::FIREWORK_ROCKET);
+    const Vec3 origin = eyePosition() - Vec3{0.0, rocket ? 0.15 : 0.1, 0.0};
+    const double dy = target.position.y + target.dimensions().height / 3.0 -
+                      origin.y + horizontalDistance * 0.2f;
+    const Vec3 aim = Vec3{dx, dy, dz}.normalize();
+    const Vec3 right = horizontalDistance > 1.0e-6
+                           ? Vec3{dz, 0.0, -dx}.normalize()
+                           : Vec3{std::cos(yaw * kDegToRad), 0.0,
+                                  std::sin(yaw * kDegToRad)};
+    const float sign = i % 2 == 0 ? 1.0f : -1.0f;
+    const double angle =
+        (angleOffset + sign * static_cast<float>((i + 1) / 2) * step) *
+        kDegToRad;
+    const Vec3 direction = aim * std::cos(angle) + right * std::sin(angle);
+    std::shared_ptr<Projectile> projectile;
+    if (rocket) {
+      projectile = std::make_shared<FireworkRocketEntity>(world, origin, ammo,
+                                                          this, true);
+    } else {
+      std::shared_ptr<AbstractArrow> arrow;
+      if (ammo.is(Items::SPECTRAL_ARROW))
+        arrow = std::make_shared<SpectralArrow>();
+      else
+        arrow = std::make_shared<Arrow>();
+      arrow->setPickupItemStack(ammo);
+      arrow->setFiredFromWeapon(crossbow);
+      arrow->setPierceLevel(pierce);
+      arrow->pickup = AbstractArrow::Pickup::Disallowed;
+      projectile = std::move(arrow);
+    }
+    projectile->setOwner(this);
+    projectile->setPos(origin);
+    projectile->shoot(world, direction.x, direction.y, direction.z, 1.6f,
+                      inaccuracy);
+    world.addEntity(std::move(projectile));
+    const float soundPitch = i == 0 ? 1.0f :
+        1.0f / (world.random.nextFloat() * 0.5f + 1.8f) +
+            (i % 2 == 1 ? 0.63f : 0.43f);
+    world.playEntitySound("minecraft:item.crossbow.shoot", SoundSource::Hostile,
+                          *this, 1.0f, soundPitch);
+    if (crossbow.hurtAndBreak(rocket ? 3 : 1, false, &world.random))
+      broadcastBreakEvent(world, hand);
+  }
+  setItemSlot(hand, std::move(crossbow));
 }
 
 SpawnGroupData Pillager::finalizeSpawn(World &world, SpawnGroupData groupData,
                                      EntitySpawnReason reason) {
   ItemStack crossbow(Items::CROSSBOW, 1);
   if (world.random.nextInt(300) == 0)
-    crossbow = makeEnchantedItem(Items::CROSSBOW, "minecraft:multishot", 1);
+    crossbow = makeEnchantedItem(Items::CROSSBOW, "minecraft:piercing", 1);
   setItemSlot(EquipmentSlot::MainHand, std::move(crossbow));
   return AbstractIllager::finalizeSpawn(world, groupData, reason);
 }

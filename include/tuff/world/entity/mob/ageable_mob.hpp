@@ -27,12 +27,18 @@ public:
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
+  bool interact(World &world, ServerPlayer &player) override;
+  bool isAgeLocked() const { return entityData_.get<bool>(kDataAgeLockedId); }
+  bool canAgeUp() const { return isBaby() && !isAgeLocked(); }
+  void setAgeLocked(bool locked) { entityData_.set(kDataAgeLockedId, locked); }
   void ageUp(int seconds, bool forced = false);
   static int getSpeedUpSecondsWhenFeeding(int ticksUntilAdult);
 
 protected:
+  bool isAllowedAdditionalSaveField(std::string_view name) const override;
   int forcedAge_ = 0;
   int forcedAgeTimer_ = 0;
+  int ageLockCooldown_ = 0;
 };
 
 /// 被动动物基类（`Creature` 分类），默认不因距离过远而自然清除。
@@ -61,16 +67,19 @@ public:
   virtual bool canMate(const Animal &other) const;
   virtual std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner);
-  void spawnChildFromBreeding(World &world, Animal &partner);
+  virtual void spawnChildFromBreeding(World &world, Animal &partner);
 
 protected:
   void registerGoals() override;
+  void finishBreeding(World &world, Animal &partner);
+  virtual void usePlayerItem(World &world, ServerPlayer &player,
+                             const ItemStack &held);
   void actuallyHurt(World &world, const DamageSource &source,
                     float damage) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
   int inLove_ = 0;
-  std::weak_ptr<ServerPlayer> loveCause_;
+  std::optional<EntityUuid> loveCause_;
 };
 
 /// 猫与豹猫子类（`minecraft:cat` / `minecraft:ocelot`），未驯服且存活超过 2400 刻后可按距离清除。

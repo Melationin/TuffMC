@@ -137,6 +137,11 @@ void IronGolem::doPush(Entity &other) {
   PathfinderMob::doPush(other);
 }
 
+void IronGolem::onAddedToWorld(World &world) {
+  PathfinderMob::onAddedToWorld(world);
+  anger_.resolveClock(world);
+}
+
 void IronGolem::aiStep(World &world) {
   PathfinderMob::aiStep(world);
   if (attackAnimationTick_ > 0) {
@@ -212,7 +217,8 @@ void IronGolem::syncDataFields() {
 
 bool IronGolem::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "PlayerCreated" || name == "AngerTime" || name == "AngryAt" ||
-         name == "angry_at" || PathfinderMob::isAllowedAdditionalSaveField(name);
+         name == "anger_end_time" || name == "angry_at" ||
+         PathfinderMob::isAllowedAdditionalSaveField(name);
 }
 
 void IronGolem::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -800,17 +806,23 @@ bool CopperGolem::turnToStatue(World &world) {
   const Pos pos = blockPosition();
   if (!world.isLoaded(pos))
     return false;
-  closeOpenedChest(world);
   const int pose = world.random.nextInt(4);
   const Direction facing = copperGolemHorizontalDirectionFromYRot(yaw);
   const BlockState statueState =
       Blocks::OXIDIZED_COPPER_GOLEM_STATUE.defaultState()
           .with(PropertyKind::CopperGolemPose, pose)
           .with("facing", directionName(facing));
-  world.setBlock(pos, statueState, 3);
-  if (auto be = world.getBlockEntity<CopperGolemStatueBlockEntity>(pos)) {
-    be->createStatue(*this);
+  const BlockState previous = world.getBlock(pos);
+  if (!isAirState(previous) || !world.setBlock(pos, statueState, 3))
+    return false;
+  auto be = world.getBlockEntity<CopperGolemStatueBlockEntity>(pos);
+  if (!be) {
+    if (world.getBlock(pos).is(Blocks::OXIDIZED_COPPER_GOLEM_STATUE))
+      world.setBlock(pos, previous, 3);
+    return false;
   }
+  be->createStatue(*this);
+  closeOpenedChest(world);
   dropPreservedEquipment(world);
   discard();
   world.playSound("minecraft:entity.copper_golem_become_statue",

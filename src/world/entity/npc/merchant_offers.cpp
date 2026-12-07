@@ -151,11 +151,24 @@ std::optional<float> floatField(const nbt::Tag &c, std::string_view key) {
 }
 
 bool itemMatchesCostImpl(const ItemStack &cost, const ItemStack &input) {
-  if (cost.empty() || input.empty())
+  if (cost.empty() || input.empty() || !cost.isSameItem(input))
     return false;
-  if (cost.hasNonEmptyComponents())
-    return cost.isSameItemSameComponents(input);
-  return cost.isSameItem(input);
+  if (!cost.hasNonEmptyComponents())
+    return true;
+
+  const nbt::Tag expectedStack = encodeItemStackNbt(cost);
+  const nbt::Tag actualStack = encodeItemStackNbt(input);
+  const auto *expected = expectedStack.get("components");
+  const auto *actual = actualStack.get("components");
+  if (!expected)
+    return true;
+  for (const auto &[id, value] : expected->asCompound()) {
+    const auto *actualValue =
+        actual ? actual->get(std::string_view{id}) : nullptr;
+    if (!actualValue || *actualValue != value)
+      return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -235,13 +235,12 @@ void Slime::dealDamage(World &world, LivingEntity &target) {
   }
 }
 
-void Slime::tickDeath(World &world) {
-  if (deathTime + 1 >= 20 && !isRemoved() && !didSplit_ && size > 1 &&
-      isDeadOrDying()) {
+void Slime::onRemovedFromWorld(World &world) {
+  if (!didSplit_ && size > 1 && isDeadOrDying()) {
     didSplit_ = true;
     splitOnDeath(world);
   }
-  Mob::tickDeath(world);
+  Mob::onRemovedFromWorld(world);
 }
 
 void Slime::splitOnDeath(World &world) {
@@ -249,16 +248,23 @@ void Slime::splitOnDeath(World &world) {
   const float xzOffset = width / 2.0f;
   const int halfSize = size / 2;
   const int count = 2 + world.random.nextInt(3);
+  if (auto rider = getFirstPassenger())
+    rider->stopRiding();
+  if (getLeashHolder())
+    dropLeash(world);
   for (int i = 0; i < count; ++i) {
     const float xd = (static_cast<float>(i % 2) - 0.5f) * xzOffset;
     const float zd = (static_cast<float>(i / 2) - 0.5f) * xzOffset;
     if (auto child = createMob(world, typeName())) {
+      mob_conversion::copyCommonState(*this, *child, false);
       child->setSize(halfSize, true);
       snapToMob(*child, position.x + xd, position.y + 0.5, position.z + zd,
                 world.random.nextFloat() * 360.0f);
-      world.addEntity(std::move(child));
+      world.addEntity(child);
+      mob_conversion::copyTeam(world, *this, *child);
     }
   }
+  mob_conversion::removeTeamMembership(world, *this);
 }
 
 void Slime::setSize(int newSize, bool updateHealth) {

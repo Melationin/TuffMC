@@ -368,6 +368,7 @@ void testPatrol() {
     World world(-64, 320);
     world.spawnRegistries = nullptr;
     world.setDifficulty(Difficulty::Normal);
+    world.setDayTime(125000); // Overworld day 5+ gate (PatrolSpawner.java)
     world.skyDarken = 0; // isBrightOutside
     prepareArea(world, -1, 8, -1, 8, 69, Blocks::STONE);
     spawnPlayer(world, {56.5, 70.0, 56.5});
@@ -391,6 +392,7 @@ void testPatrol() {
     World world(-64, 320);
     world.spawnRegistries = nullptr;
     world.setDifficulty(difficulty);
+    world.setDayTime(125000); // Overworld day 5+ gate (PatrolSpawner.java)
     world.skyDarken = 0;
     prepareArea(world, -1, 8, -1, 8, 69, Blocks::STONE);
     auto player = spawnPlayer(world, {56.5, 70.0, 56.5});
@@ -446,6 +448,7 @@ void testPatrol() {
     World world(-64, 320);
     world.spawnRegistries = nullptr;
     world.setDifficulty(Difficulty::Normal);
+    world.setDayTime(125000); // Overworld day 5+ gate (PatrolSpawner.java)
     world.skyDarken = 0;
     prepareArea(world, 0, 1, 0, 1, 69, Blocks::STONE);
     spawnPlayer(world, {12.5, 70.0, 12.5});

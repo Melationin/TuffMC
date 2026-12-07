@@ -981,8 +981,8 @@ EnderDragon::EnderDragon(std::string_view typeId)
       tail1_(std::make_unique<EnderDragonPart>(*this, "tail", 2.0f, 2.0f)),
       tail2_(std::make_unique<EnderDragonPart>(*this, "tail", 2.0f, 2.0f)),
       tail3_(std::make_unique<EnderDragonPart>(*this, "tail", 2.0f, 2.0f)),
-      wing1_(std::make_unique<EnderDragonPart>(*this, "wing", 4.0f, 4.0f)),
-      wing2_(std::make_unique<EnderDragonPart>(*this, "wing", 4.0f, 4.0f)),
+      wing1_(std::make_unique<EnderDragonPart>(*this, "wing", 4.0f, 2.0f)),
+      wing2_(std::make_unique<EnderDragonPart>(*this, "wing", 4.0f, 2.0f)),
       phaseManager_(*this) {
   subEntities_ = {head_.get(),  neck_.get(),  body_.get(),  tail1_.get(),
                   tail2_.get(), tail3_.get(), wing1_.get(), wing2_.get()};

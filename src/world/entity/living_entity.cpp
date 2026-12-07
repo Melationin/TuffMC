@@ -131,6 +131,8 @@ bool damageBypassesShield(const DamageSource &source) {
   case DamageKind::FlyIntoWall:
   case DamageKind::Cramming:
   case DamageKind::Drown:
+  case DamageKind::DryOut:
+  case DamageKind::SonicBoom:
   case DamageKind::Freeze:
   case DamageKind::Starve:
   case DamageKind::Cactus:
@@ -348,6 +350,12 @@ bool damageSourceMatchesEntry(const DamageSource &source,
            entry == "minecraft:mob_attack_no_aggro";
   case DamageKind::MaceSmash:
     return entry == "minecraft:mace_smash";
+  case DamageKind::Sting:
+    return entry == "minecraft:sting";
+  case DamageKind::DryOut:
+    return entry == "minecraft:dry_out";
+  case DamageKind::SonicBoom:
+    return entry == "minecraft:sonic_boom";
   case DamageKind::Thorns:
     return entry == "minecraft:thorns";
   case DamageKind::Cramming:
@@ -601,6 +609,20 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     break;
   case DamageKind::IndirectMagic:
     src.bypassesArmor = true;
+    break;
+  case DamageKind::DryOut:
+    src.bypassesArmor = true;
+    src.noKnockback = true;
+    src.foodExhaustion = 0.1f;
+    break;
+  case DamageKind::Sting:
+    src.foodExhaustion = 0.1f;
+    break;
+  case DamageKind::SonicBoom:
+    // Matches DamageTypeTagsProvider.java:34-58, DamageTypes.java:103-107.
+    src.bypassesArmor = true;
+    src.bypassesEnchantments = true;
+    src.scaling = DamageScaling::Always;
     break;
   case DamageKind::Fall:
   case DamageKind::EnderPearl:

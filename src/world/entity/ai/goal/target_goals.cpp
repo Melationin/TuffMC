@@ -160,7 +160,7 @@ bool HurtByTargetGoal::canUse(World &world) {
     return false;
   }
   if (lastHurt->typeName() == "minecraft:player" &&
-      !mob_.canAttack(world, *lastHurt)) {
+      world.rules.universalAnger) {
     return false;
   }
   const TargetingConditions hurtByTargeting =
@@ -197,9 +197,6 @@ NearestAttackableTargetGoal::NearestAttackableTargetGoal(
   targetConditions_ = TargetingConditions::forCombat()
                           .setRange(getFollowDistance())
                           .setSelector(std::move(selector));
-  if (!mustSee) {
-    targetConditions_.ignoreLineOfSight();
-  }
 }
 
 bool NearestAttackableTargetGoal::canUse(World &world) {

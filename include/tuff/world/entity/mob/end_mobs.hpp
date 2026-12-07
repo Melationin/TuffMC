@@ -51,11 +51,9 @@ public:
   int getMaxHeadXRot() const override { return 180; }
   int getMaxHeadYRot() const override { return 180; }
 
-  /// 根据当前探头量与附着面计算动态物理碰撞箱（向上延伸 1.0..1.5 格）。
-  // TODO: 待 `entity.hpp` 将 `Entity::boundingBox()` 改为虚函数后，直接覆写它以使
-  // 非 `Direction::Down` 附着方向在 `World::collectEntityCollisions` 中同样生效。
+  Aabb boundingBox() const override;
   Aabb makeBoundingBox(Vec3 pos) const;
-  Aabb getPhysicalAabb() const { return makeBoundingBox(position); }
+  Aabb getPhysicalAabb() const { return boundingBox(); }
   static float getPhysicalPeek(float amount) noexcept;
   static Aabb getProgressAabb(float size, Direction direction, float progressTo,
                               Vec3 position);
@@ -95,10 +93,10 @@ protected:
   std::unique_ptr<LookControl> createLookControl() override;
   std::unique_ptr<BodyRotationControl> createBodyControl() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
+  void onSyncedDataUpdated(std::uint8_t id) override;
 
 private:
   void updateCoveredArmorModifier(int peekAmount);
-  void syncPeekDimensions();
   bool isPositionBlocked(World &world, Pos target) const;
   void findNewAttachment(World &world);
   bool updatePeekAmount();

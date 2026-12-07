@@ -115,7 +115,7 @@ public:
   // --- 仇恨状态 (NeutralMob) ---
   bool isAngry() const noexcept { return anger_.isAngry(); }
   int remainingPersistentAngerTime() const noexcept {
-    return anger_.remainingPersistentAngerTime;
+    return anger_.remainingTime();
   }
   void setRemainingPersistentAngerTime(int ticks) noexcept;
   void startPersistentAngerTimer(World &world);
@@ -146,6 +146,7 @@ public:
 
   // --- 生命周期与交互 ---
   void tick(World &world) override;
+  void onAddedToWorld(World &world) override;
   void aiStep(World &world) override;
   void customServerAiStep(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,

@@ -102,10 +102,18 @@ void testPillager() {
   IAR_CHECK(pillager->getItemBySlot(EquipmentSlot::MainHand).is(Items::CROSSBOW));
   IAR_CHECK(pillager->isPatrolling());
 
-  // Crossbow ranged attack spawns Arrow.
+  // Crossbow ranged attack spawns Arrow (26.1 requires a loaded crossbow).
   auto target = makeSurvivalPlayer(world, Vec3{8.5, 64.0, 0.5});
   world.addEntity(pillager);
   world.addEntity(target);
+  {
+    ItemComponentData loaded;
+    loaded.chargedProjectiles.push_back(ItemStack(Items::ARROW, 1));
+    pillager->setItemSlot(
+        EquipmentSlot::MainHand,
+        withItemComponents(pillager->getItemBySlot(EquipmentSlot::MainHand),
+                           std::move(loaded)));
+  }
   pillager->performRangedAttack(world, *target, 1.0f);
   IAR_CHECK(!findByType(world, "minecraft:arrow").empty());
 

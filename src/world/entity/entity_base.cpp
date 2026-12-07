@@ -307,6 +307,12 @@ bool Entity::ignoreExplosion(World &) const { return false; }
 Aabb Entity::boundingBox() const {
   return dimensions_.makeBoundingBox(position);
 }
+void Entity::syncSectionBoundingBox() {
+  if (sectionBucket_ != nullptr &&
+      entitySectionIndex < sectionBucket_->boxes.size()) {
+    sectionBucket_->boxes[entitySectionIndex] = boundingBox();
+  }
+}
 double Entity::distanceToSqr(const Vec3 &to) const {
   Vec3 d = position - to;
   return d.lengthSqr();

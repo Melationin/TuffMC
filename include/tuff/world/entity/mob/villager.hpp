@@ -22,6 +22,9 @@
 
 namespace tuff {
 
+std::optional<Pos> villagerPoiInWorld(const Brain &brain, MemoryModuleType slot,
+                                      const World &world);
+
 class ServerPlayer;
 class Villager;
 

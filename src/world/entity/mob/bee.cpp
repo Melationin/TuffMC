@@ -1393,12 +1393,12 @@ void Bee::dropOffNectar() {
 }
 
 void Bee::setRemainingPersistentAngerTime(int ticks) noexcept {
-  anger_.remainingPersistentAngerTime = std::max(0, ticks);
+  anger_.setRemainingTime(lastWorld_, ticks);
   syncAngerEndTime(lastWorld_);
 }
 
 void Bee::startPersistentAngerTimer(World &world) {
-  anger_.startPersistentAngerTimer(world.random, 400, 780);
+  anger_.startPersistentAngerTimer(world, 400, 780);
   syncAngerEndTime(&world);
 }
 
@@ -1429,12 +1429,9 @@ bool Bee::isAngryAt(const LivingEntity &entity, const World &world) const {
 }
 
 void Bee::syncAngerEndTime(const World *world) {
-  const std::int64_t endTime =
-      anger_.isAngry()
-          ? (world != nullptr ? world->gameTime() : 0) +
-                static_cast<std::int64_t>(anger_.remainingPersistentAngerTime)
-          : std::int64_t{-1};
-  entityData_.set(kDataAngerEndTimeId, endTime);
+  if (world)
+    anger_.resolveClock(*world);
+  entityData_.set(kDataAngerEndTimeId, anger_.angerEndTime());
 }
 
 bool Bee::closerThan(Pos targetPos, int distance) const noexcept {
@@ -1662,6 +1659,7 @@ void Bee::updateRollAmount() {
 
 void Bee::tick(World &world) {
   lastWorld_ = &world;
+  syncAngerEndTime(&world);
   Animal::tick(world);
   if (hasNectar() && numCropsGrownSincePollination_ < kMaxCropsGrowable &&
       world.random.nextFloat() < 0.05f) {
@@ -1678,6 +1676,11 @@ void Bee::tick(World &world) {
     }
   }
   updateRollAmount();
+}
+
+void Bee::onAddedToWorld(World &world) {
+  Animal::onAddedToWorld(world);
+  syncAngerEndTime(&world);
 }
 
 void Bee::aiStep(World &world) {
@@ -1756,7 +1759,7 @@ bool Bee::hurtServer(World &world, const DamageSource &source, float amount) {
 
 bool Bee::doHurtTarget(World &world, Entity &target) {
   const DamageSource damageSource =
-      DamageSource::fromKind(DamageKind::MobAttack, this, this);
+      DamageSource::fromKind(DamageKind::Sting, this, this);
   const float dmg = static_cast<float>(
       static_cast<int>(attributeValue(AttributeId::AttackDamage)));
   const bool wasHurt = target.hurtServer(world, damageSource, dmg);
@@ -1903,13 +1906,6 @@ void Bee::readAdditionalSaveData(const nbt::Tag &compound) {
   }
 
   anger_.readPersistentAngerSaveData(nullptr, compound);
-  if (!field(compound, "AngerTime")) {
-    if (const auto endTime = integerField(compound, "anger_end_time")) {
-      if (*endTime > 0) {
-        anger_.remainingPersistentAngerTime = static_cast<int>(*endTime);
-      }
-    }
-  }
   syncAngerEndTime(lastWorld_);
   Animal::readAdditionalSaveData(compound);
 }

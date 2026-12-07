@@ -198,6 +198,7 @@ public:
   int getMaxHeadXRot() const override;
   bool requiresCustomPersistence() const override;
 
+  void onAddedToWorld(World &world) override;
   void tick(World &world) override;
   void aiStep(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
@@ -225,6 +226,8 @@ public:
 protected:
   void registerGoals() override;
   void applyTamingSideEffects() override;
+  void actuallyHurt(World &world, const DamageSource &source,
+                    float damage) override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:

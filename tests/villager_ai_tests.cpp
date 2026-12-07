@@ -271,6 +271,9 @@ void testScheduleAndSensors() {
     golem->oldPosition = golem->position;
     world.addEntity(golem);
 
+    v->brain().setMemory(MemoryModuleType::NearestLivingEntities,
+                         std::vector<std::weak_ptr<Entity>>{golem});
+
     GolemSensor golemSensor(1);
     golemSensor.attachBrain(&v->brain());
     golemSensor.doTick(world, *v);
@@ -367,8 +370,10 @@ void testWorkRestockAndSleep() {
   v->setProfession(VillagerProfessionId::Librarian);
   world.pois().acquireTicket({lecternPos.x, lecternPos.y, lecternPos.z});
   world.pois().acquireTicket({bedPos.x, bedPos.y, bedPos.z});
-  v->brain().setMemory(MemoryModuleType::JobSite, lecternPos);
-  v->brain().setMemory(MemoryModuleType::Home, bedPos);
+  v->brain().setMemory(MemoryModuleType::JobSite,
+                       BrainGlobalPos{world.dimensionId(), lecternPos});
+  v->brain().setMemory(MemoryModuleType::Home,
+                       BrainGlobalPos{world.dimensionId(), bedPos});
 
   MerchantOffers offers;
   MerchantOffer o;
@@ -472,8 +477,10 @@ void testBreedingAndFoodSharing() {
     p2->ensureAiInitialized();
     world.pois().acquireTicket({bed1.x, bed1.y, bed1.z});
     world.pois().acquireTicket({bed2.x, bed2.y, bed2.z});
-    p1->brain().setMemory(MemoryModuleType::Home, bed1);
-    p2->brain().setMemory(MemoryModuleType::Home, bed2);
+    p1->brain().setMemory(MemoryModuleType::Home,
+                          BrainGlobalPos{world.dimensionId(), bed1});
+    p2->brain().setMemory(MemoryModuleType::Home,
+                          BrainGlobalPos{world.dimensionId(), bed2});
     p1->setFoodLevel(12);
     p2->setFoodLevel(12);
 
@@ -578,7 +585,8 @@ void testIronGolemSummoning() {
     for (int i = 0; i < 5; ++i) {
       auto v = spawnVillager(world, {8.0 + (i % 3) * 0.6, 64.0, 9.5 + (i / 3) * 0.6});
       v->ensureAiInitialized();
-      v->brain().setMemory(MemoryModuleType::MeetingPoint, bellPos);
+      v->brain().setMemory(MemoryModuleType::MeetingPoint,
+                           BrainGlobalPos{world.dimensionId(), bellPos});
       v->brain().setMemory(MemoryModuleType::LastSlept, world.gameTime());
     }
 

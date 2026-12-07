@@ -73,11 +73,12 @@ int topSpawnY(World &world, int x, int z) {
 }
 
 bool chunksLoadedAround(World &world, int centerX, int centerZ, int radius) {
-  const int chunkX = centerX >> 4;
-  const int chunkZ = centerZ >> 4;
-  const int chunkRadius = radius >> 4;
-  for (int x = chunkX - chunkRadius; x <= chunkX + chunkRadius; ++x)
-    for (int z = chunkZ - chunkRadius; z <= chunkZ + chunkRadius; ++z)
+  const int minChunkX = (centerX - radius) >> 4;
+  const int maxChunkX = (centerX + radius) >> 4;
+  const int minChunkZ = (centerZ - radius) >> 4;
+  const int maxChunkZ = (centerZ + radius) >> 4;
+  for (int x = minChunkX; x <= maxChunkX; ++x)
+    for (int z = minChunkZ; z <= maxChunkZ; ++z)
       if (!world.isChunkLoaded(x, z))
         return false;
   return true;
@@ -131,10 +132,11 @@ bool hasEnoughSpace(World &world, Pos spawnPos) {
 
 bool findSpawnPositionNear(World &world, const EntityType &type, Pos reference,
                            int radius, Pos &out) {
+  const HeightmapType heightmap = spawnHeightmapType(type);
   for (int attempt = 0; attempt < 10; ++attempt) {
     const int x = reference.x + world.random.nextInt(radius * 2) - radius;
     const int z = reference.z + world.random.nextInt(radius * 2) - radius;
-    const Pos candidate{x, topSpawnY(world, x, z), z};
+    const Pos candidate{x, world.height(heightmap, x, z) + 1, z};
     if (isSpawnPositionOk(world, candidate, type)) {
       out = candidate;
       return true;
@@ -280,8 +282,7 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
   ++stats.traderSpawnAttempts;
 
   const EntityType *traderType = typeOrNull("minecraft:wandering_trader");
-  const EntityType *llamaType = typeOrNull("minecraft:trader_llama");
-  if (traderType == nullptr || llamaType == nullptr) {
+  if (traderType == nullptr) {
     // 类型注册表缺项属于构建错误，显式失败而不是静默。
     std::cerr << "tuff: custom spawner missing entity type for wandering "
                  "trader\n";
@@ -328,7 +329,7 @@ bool WanderingTraderSpawner::spawn(World &world, CustomSpawnerStats &stats) {
 
   for (int i = 0; i < 2; ++i) {
     Pos llamaPos{};
-    if (!findSpawnPositionNear(world, *llamaType, blockPositionOf(*trader), 4,
+    if (!findSpawnPositionNear(world, *traderType, blockPositionOf(*trader), 4,
                                llamaPos)) {
       continue;
     }
@@ -393,10 +394,12 @@ void PatrolSpawner::tick(World &world, bool spawnEnemies,
     return;
   }
   // TODO: 完整数据包 EnvironmentAttributes (CAN_PILLAGER_PATROL_SPAWN) 尚未接入；
-  // 当前按原版内建规则禁止下界/末地与 mushroom_fields 生物群系巡逻队生成。
+  // Timelines.EARLY_GAME enables patrols at Overworld clock tick 120000.
   if (!world.dimension().customSpawnersEnabled ||
       world.dimension().id == "minecraft:the_nether" ||
       world.dimension().id == "minecraft:the_end" ||
+      (world.dimension().defaultClock == "minecraft:overworld" &&
+       world.dayTime() < 120000) ||
       world.getBiome(spawnPos) == "minecraft:mushroom_fields") {
     ++stats.patrolBiomeRejected;
     return;
@@ -619,12 +622,12 @@ void CatSpawner::spawnCat(World &world, Pos pos, bool makePersistent,
 // ===========================================================================
 void VillageSiege::tick(World &world, bool spawnEnemies,
                         CustomSpawnerStats &stats) {
-  if (!spawnEnemies)
-    return;
-  ++stats.villageSiegeTicks;
-  ++stats.villageSiegeUnimplemented;
+  if (spawnEnemies) {
+    ++stats.villageSiegeTicks;
+    ++stats.villageSiegeUnimplemented;
+  }
 
-  if (!isBrightOutside(world)) {
+  if (spawnEnemies && !isBrightOutside(world)) {
     const std::int64_t dayTicks =
         ((world.dayTime() % 24000) + 24000) % 24000;
     if (!world.dimension().hasFixedTime && world.dimension().hasSkyLight &&

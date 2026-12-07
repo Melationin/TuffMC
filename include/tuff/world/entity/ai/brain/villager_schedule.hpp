@@ -45,8 +45,7 @@ public:
   void doTick(World &world, LivingEntity &body) override;
 
   static void golemDetected(Brain &brain);
-  static void checkForNearbyGolem(World &world, LivingEntity &body,
-                                  Brain &brain);
+  static void checkForNearbyGolem(Brain &brain);
 };
 
 /// 幼年村民感知器，对应原版 26.1 `VillagerBabiesSensor`。

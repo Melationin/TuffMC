@@ -8,6 +8,7 @@
 #include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
@@ -956,6 +957,12 @@ void Wolf::applyTamingSideEffects() {
   }
 }
 
+void Wolf::onAddedToWorld(World &world) {
+  TamableAnimal::onAddedToWorld(world);
+  anger_.resolveClock(world);
+  entityData_.set(kDataAngerEndTime, anger_.angerEndTime());
+}
+
 void Wolf::aiStep(World &world) {
   TamableAnimal::aiStep(world);
   if (isWet_ && !isShaking_ && !navigation().isInProgress() && onGround) {
@@ -965,12 +972,7 @@ void Wolf::aiStep(World &world) {
     world.broadcastEntityEvent(*this, EntityEvent::ShakeWetness);
   }
   anger_.updatePersistentAnger(*this, world, true);
-  entityData_.set(kDataAngerEndTime,
-                  anger_.isAngry()
-                      ? world.gameTime() +
-                            static_cast<std::int64_t>(
-                                anger_.remainingPersistentAngerTime)
-                      : std::int64_t{-1});
+  entityData_.set(kDataAngerEndTime, anger_.angerEndTime());
 }
 
 void Wolf::tick(World &world) {
@@ -1016,6 +1018,58 @@ bool Wolf::hurtServer(World &world, const DamageSource &source, float amount) {
   return TamableAnimal::hurtServer(world, source, amount);
 }
 
+void Wolf::actuallyHurt(World &world, const DamageSource &source,
+                        float damage) {
+  ItemStack armor = getItemBySlot(EquipmentSlot::Body);
+  bool bypass = source.bypassesInvulnerability;
+  switch (source.kind) {
+  case DamageKind::FellOutOfWorld:
+  case DamageKind::GenericKill:
+  case DamageKind::Cramming:
+  case DamageKind::Drown:
+  case DamageKind::DryOut:
+  case DamageKind::Freeze:
+  case DamageKind::InWall:
+  case DamageKind::IndirectMagic:
+  case DamageKind::Magic:
+  case DamageKind::OutOfBorder:
+  case DamageKind::Starve:
+  case DamageKind::Thorns:
+  case DamageKind::Wither:
+    bypass = true;
+    break;
+  default:
+    break;
+  }
+  if (!armor.is(Items::WOLF_ARMOR) || bypass) {
+    TamableAnimal::actuallyHurt(world, source, damage);
+    return;
+  }
+  if (damage > 0.0f) {
+    const int wear = static_cast<int>(
+        std::min(std::ceil(damage), static_cast<float>(armor.maxDamage())));
+    const auto crackiness = [](const ItemStack &stack) {
+      const float remaining =
+          1.0f - static_cast<float>(stack.damageValue()) /
+                     static_cast<float>(std::max(1, stack.maxDamage()));
+      if (stack.empty() || remaining >= 0.95f)
+        return 0;
+      if (remaining >= 0.69f)
+        return 1;
+      return remaining >= 0.32f ? 2 : 3;
+    };
+    const int before = crackiness(armor);
+    if (armor.hurtAndBreak(wear, false, &world.random))
+      world.broadcastEntityEvent(
+          *this, entityEventForEquipmentBreak(EquipmentSlot::Body));
+    if (crackiness(armor) != before) {
+      world.playEntitySound("minecraft:item.wolf_armor.crack",
+                            SoundSource::Neutral, *this, 1.0f, 1.0f);
+    }
+    setItemSlot(EquipmentSlot::Body, std::move(armor));
+  }
+}
+
 bool Wolf::isFood(const ItemStack &stack) const {
   if (stack.empty()) {
     return false;
@@ -1032,6 +1086,37 @@ bool Wolf::interact(World &world, ServerPlayer &player) {
       return true;
     }
     if (isOwnedBy(player)) {
+      const ItemStack armor = getItemBySlot(EquipmentSlot::Body);
+      if (!isBaby() && armor.empty() && held.is(Items::WOLF_ARMOR)) {
+        ItemStack equipped = held;
+        equipped.count = 1;
+        setItemSlot(EquipmentSlot::Body, std::move(equipped));
+        consumeOneHeldItem(player, held);
+        return true;
+      }
+      if (armor.is(Items::WOLF_ARMOR) && held.is(Items::SHEARS) &&
+          (player.creative || !EnchantmentHelper::hasBindingCurse(armor))) {
+        ItemStack shears = held;
+        if (shears.hurtAndBreak(1, player.creative, &world.random))
+          player.broadcastBreakEvent(world, EquipmentSlot::MainHand);
+        player.setItemSlot(EquipmentSlot::MainHand, std::move(shears));
+        setItemSlot(EquipmentSlot::Body, {});
+        spawnAtLocation(world, armor);
+        world.playEntitySound("minecraft:item.wolf_armor.unequip",
+                              SoundSource::Neutral, *this, 1.0f, 1.0f);
+        return true;
+      }
+      if (isInSittingPose() && armor.is(Items::WOLF_ARMOR) &&
+          armor.isDamaged() && held.is(Items::ARMADILLO_SCUTE)) {
+        setItemSlot(
+            EquipmentSlot::Body,
+            withItemDamage(armor, std::max(0, armor.damageValue() -
+                                                  armor.maxDamage() / 8)));
+        consumeOneHeldItem(player, held);
+        world.playEntitySound("minecraft:item.wolf_armor.repair",
+                              SoundSource::Neutral, *this, 1.0f, 1.0f);
+        return true;
+      }
       if (!held.empty()) {
         if (const auto dye = dyeColorIdFromItem(held.id());
             dye.has_value() && *dye != collarColor()) {
@@ -1050,7 +1135,7 @@ bool Wolf::interact(World &world, ServerPlayer &player) {
       }
       return parentResult;
     }
-  } else if (!held.empty() && held.is(Items::BONE) && !anger_.isAngry()) {
+  } else if (!held.empty() && held.is(Items::BONE) && !anger_.isAngry(world)) {
     consumeOneHeldItem(player, held);
     if (world.random.nextInt(3) == 0) {
       tame(player);
@@ -1125,7 +1210,7 @@ void Wolf::syncDataFields() {
 
 bool Wolf::isAllowedAdditionalSaveField(std::string_view name) const {
   return name == "CollarColor" || name == "AngerTime" || name == "AngryAt" ||
-         name == "angry_at" ||
+         name == "anger_end_time" || name == "angry_at" ||
          TamableAnimal::isAllowedAdditionalSaveField(name);
 }
 

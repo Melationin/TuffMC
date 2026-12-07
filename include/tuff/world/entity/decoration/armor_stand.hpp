@@ -114,12 +114,19 @@ private:
   void brokenByPlayer(World &world);
   void brokenByAnything(World &world);
 
-  Rotations3f headPose_{0.0f, 0.0f, 0.0f};
-  Rotations3f bodyPose_{0.0f, 0.0f, 0.0f};
-  Rotations3f leftArmPose_{-10.0f, 0.0f, -10.0f};
-  Rotations3f rightArmPose_{-15.0f, 0.0f, 10.0f};
-  Rotations3f leftLegPose_{-1.0f, 0.0f, -1.0f};
-  Rotations3f rightLegPose_{1.0f, 0.0f, 1.0f};
+  static constexpr Rotations3f kDefaultHeadPose{0.0f, 0.0f, 0.0f};
+  static constexpr Rotations3f kDefaultBodyPose{0.0f, 0.0f, 0.0f};
+  static constexpr Rotations3f kDefaultLeftArmPose{-10.0f, 0.0f, -10.0f};
+  static constexpr Rotations3f kDefaultRightArmPose{-15.0f, 0.0f, 10.0f};
+  static constexpr Rotations3f kDefaultLeftLegPose{-1.0f, 0.0f, -1.0f};
+  static constexpr Rotations3f kDefaultRightLegPose{1.0f, 0.0f, 1.0f};
+
+  Rotations3f headPose_ = kDefaultHeadPose;
+  Rotations3f bodyPose_ = kDefaultBodyPose;
+  Rotations3f leftArmPose_ = kDefaultLeftArmPose;
+  Rotations3f rightArmPose_ = kDefaultRightArmPose;
+  Rotations3f leftLegPose_ = kDefaultLeftLegPose;
+  Rotations3f rightLegPose_ = kDefaultRightLegPose;
 };
 
 } // namespace tuff

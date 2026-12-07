@@ -90,42 +90,36 @@ std::optional<Vec3> RandomSwimmingGoal::getPosition(World &world) {
 // TryFindWaterGoal
 // ===========================================================================
 
-TryFindWaterGoal::TryFindWaterGoal(PathfinderMob &mob) : mob_(mob) {
-  setFlags(Goal::Flag::Move);
-}
+TryFindWaterGoal::TryFindWaterGoal(PathfinderMob &mob) : mob_(mob) {}
 
 bool TryFindWaterGoal::canUse(World &world) {
-  return mob_.onGround && !mob_.isInWater() &&
+  return mob_.onGround &&
          !fluidHasTag(fluidStateOf(world.getBlock(mob_.blockPosition())).getType(),
                       FluidTag::Water);
 }
 
 void TryFindWaterGoal::start(World &world) {
-  const Pos center = mob_.blockPosition();
-  std::optional<Pos> bestWaterPos;
-  double bestDistSqr = std::numeric_limits<double>::max();
-
-  for (int dy = -2; dy <= 2; ++dy) {
-    for (int dx = -2; dx <= 2; ++dx) {
-      for (int dz = -2; dz <= 2; ++dz) {
-        const Pos probe{center.x + dx, center.y + dy, center.z + dz};
+  const Vec3 &position = mob_.position;
+  const int minX = static_cast<int>(std::floor(position.x - 2.0));
+  const int maxX = static_cast<int>(std::floor(position.x + 2.0));
+  const int minY = static_cast<int>(std::floor(position.y - 2.0));
+  const int maxY = mob_.blockPosition().y;
+  const int minZ = static_cast<int>(std::floor(position.z - 2.0));
+  const int maxZ = static_cast<int>(std::floor(position.z + 2.0));
+  // BlockPos.betweenClosed visits X first, then Y, then Z.
+  for (int z = minZ; z <= maxZ; ++z) {
+    for (int y = minY; y <= maxY; ++y) {
+      for (int x = minX; x <= maxX; ++x) {
+        const Pos probe{x, y, z};
         if (fluidHasTag(fluidStateOf(world.getBlock(probe)).getType(),
                         FluidTag::Water)) {
-          const double dSqr = static_cast<double>(dx * dx + dy * dy + dz * dz);
-          if (dSqr < bestDistSqr) {
-            bestDistSqr = dSqr;
-            bestWaterPos = probe;
-          }
+          mob_.moveControl().setWantedPosition(static_cast<double>(x),
+                                              static_cast<double>(y),
+                                              static_cast<double>(z), 1.0);
+          return;
         }
       }
     }
-  }
-
-  if (bestWaterPos.has_value()) {
-    mob_.moveControl().setWantedPosition(static_cast<double>(bestWaterPos->x),
-                                         static_cast<double>(bestWaterPos->y),
-                                         static_cast<double>(bestWaterPos->z),
-                                         1.0);
   }
 }
 

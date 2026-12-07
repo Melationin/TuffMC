@@ -401,6 +401,20 @@ private:
 // Hoglin Goals
 // ===========================================================================
 
+class ZombifiedPiglinHurtByTargetGoal final : public HurtByTargetGoal {
+public:
+  explicit ZombifiedPiglinHurtByTargetGoal(ZombifiedPiglin &piglin)
+      : HurtByTargetGoal(piglin), piglin_(piglin) {}
+
+  void start(World &world) override {
+    HurtByTargetGoal::start(world);
+    piglin_.alertOthers(world);
+  }
+
+private:
+  ZombifiedPiglin &piglin_;
+};
+
 class HoglinBabyPanicGoal final : public PanicGoal {
 public:
   HoglinBabyPanicGoal(Hoglin &hoglin, double speedModifier)
@@ -431,6 +445,45 @@ public:
 
 private:
   Hoglin &hoglin_;
+};
+
+class HoglinAvoidRepellentGoal final : public Goal {
+public:
+  explicit HoglinAvoidRepellentGoal(Hoglin &hoglin) : hoglin_(hoglin) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    const auto &repellent = hoglin_.nearestRepellent();
+    if (!repellent)
+      return false;
+    const Vec3 center{repellent->x + 0.5, repellent->y + 0.5,
+                      repellent->z + 0.5};
+    if ((hoglin_.position - center).lengthSqr() >= 64.0)
+      return false;
+    const auto away = LandRandomPos::getPosAway(world, hoglin_, 16, 7, center);
+    if (!away || (*away - center).lengthSqr() <=
+                     (hoglin_.position - center).lengthSqr())
+      return false;
+    destination_ = *away;
+    repellent_ = *repellent;
+    return true;
+  }
+
+  bool canContinueToUse(World &) override {
+    return hoglin_.nearestRepellent() == repellent_ &&
+           !hoglin_.navigation().isDone();
+  }
+
+  void start(World &world) override {
+    hoglin_.navigation().moveTo(world, destination_.x, destination_.y,
+                                destination_.z, 1.0);
+  }
+
+private:
+  Hoglin &hoglin_;
+  Vec3 destination_{};
+  Pos repellent_{};
 };
 
 } // namespace
@@ -672,7 +725,8 @@ void ZombifiedPiglin::registerGoals() {
       7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(
+      1, std::make_unique<ZombifiedPiglinHurtByTargetGoal>(*this));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
@@ -690,7 +744,7 @@ EntityDimensions ZombifiedPiglin::getDimensions(Pose pose) const {
 
 void ZombifiedPiglin::setTarget(std::shared_ptr<LivingEntity> target) {
   if (getTarget() == nullptr && target != nullptr) {
-    ticksUntilNextAlert_ = 0;
+    ticksUntilNextAlert_ = 80 + getRandom().nextInt(41);
   }
   Zombie::setTarget(std::move(target));
 }
@@ -701,21 +755,20 @@ void ZombifiedPiglin::alertOthers(World &world) {
     return;
   }
   const double followRange = attributeValue(AttributeId::FollowRange);
-  const Pos bp = blockPosition();
   const Aabb searchBox =
-      Aabb{static_cast<double>(bp.x),     static_cast<double>(bp.y),
-           static_cast<double>(bp.z),     static_cast<double>(bp.x + 1),
-           static_cast<double>(bp.y + 1), static_cast<double>(bp.z + 1)}
+      Aabb{position.x, position.y, position.z, position.x + 1.0,
+           position.y + 1.0, position.z + 1.0}
           .inflate(followRange, 10.0, followRange);
   for (Entity *e : world.entitiesIn(searchBox)) {
     auto *other = dynamic_cast<ZombifiedPiglin *>(e);
-    if (!other || other == this || other->isRemoved() || !other->isAlive()) {
+    if (!other || other == this || !other->isAlive() || other->isSpectator()) {
       continue;
     }
     if (other->getTarget() != nullptr) {
       continue;
     }
-    if (!sensing().hasLineOfSight(world, *other)) {
+    if (other->isAlliedTo(*target) ||
+        areOnSameScoreboardTeam(world, *other, *target)) {
       continue;
     }
     other->setTarget(target);
@@ -779,7 +832,8 @@ SpawnGroupData ZombifiedPiglin::finalizeSpawn(Random &random,
 }
 
 bool ZombifiedPiglin::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "AngerTime" || name == "AngryAt" || name == "angry_at" ||
+  return name == "AngerTime" || name == "AngryAt" ||
+         name == "anger_end_time" || name == "angry_at" ||
          Zombie::isAllowedAdditionalSaveField(name);
 }
 
@@ -809,6 +863,7 @@ Hoglin::Hoglin(std::string_view typeId) : Animal(typeId) {
 
 void Hoglin::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  goalSelector().addGoal(1, std::make_unique<HoglinAvoidRepellentGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<HoglinBabyPanicGoal>(*this, 1.2));
   goalSelector().addGoal(
       2, std::make_unique<HoglinAdultMeleeAttackGoal>(*this, 1.0, true));
@@ -843,6 +898,53 @@ void Hoglin::setImmuneToZombification(bool immune) {
 bool Hoglin::isConverting(World &world) const {
   return !isImmuneToZombification() && !isNoAi() &&
          EnvironmentAttributes::piglinsZombify(world.dimension());
+}
+
+bool Hoglin::canAttack(World &world, const LivingEntity &target) const {
+  return pacifiedTicks_ == 0 && Animal::canAttack(world, target);
+}
+
+bool Hoglin::canAttack(const LivingEntity &target) const {
+  return pacifiedTicks_ == 0 && Animal::canAttack(target);
+}
+
+void Hoglin::updateRepellent(World &world) {
+  if (repellentScanTicks_ == 0) {
+    repellentScanTicks_ = 20;
+    nearestRepellent_.reset();
+    int bestDistance = 8 + 8 + 4 + 1;
+    const Pos center = blockPosition();
+    for (int dy = -4; dy <= 4; ++dy) {
+      for (int dx = -8; dx <= 8; ++dx) {
+        for (int dz = -8; dz <= 8; ++dz) {
+          const int distance = std::abs(dx) + std::abs(dy) + std::abs(dz);
+          if (distance >= bestDistance)
+            continue;
+          const Pos pos{center.x + dx, center.y + dy, center.z + dz};
+          if (world.isLoaded(pos) &&
+              world.hasTag(world.getBlock(pos), BlockTag::HoglinRepellents)) {
+            nearestRepellent_ = pos;
+            bestDistance = distance;
+          }
+        }
+      }
+    }
+  }
+  --repellentScanTicks_;
+  if (pacifiedTicks_ > 0)
+    --pacifiedTicks_;
+  if (nearestRepellent_ && pacifiedTicks_ == 0)
+    pacifiedTicks_ = 200;
+  if (pacifiedTicks_ > 0 && getTarget()) {
+    setTarget(nullptr);
+    navigation().stop();
+  }
+}
+
+void Hoglin::tick(World &world) {
+  if (isAlive() && !isNoAi())
+    updateRepellent(world);
+  Animal::tick(world);
 }
 
 bool Hoglin::removeWhenFarAway(double distSqr) const {
@@ -898,26 +1000,13 @@ void Hoglin::customServerAiStep(World &world) {
   if (isConverting(world)) {
     ++timeInOverworld_;
     if (timeInOverworld_ > kConversionTime) {
-      auto zoglin = std::make_shared<Zoglin>("minecraft:zoglin");
-      snapToMob(*zoglin, position.x, position.y, position.z, yaw);
-      zoglin->pitch = pitch;
-      zoglin->oldPitch = oldPitch;
-      zoglin->yBodyRot = yBodyRot;
-      zoglin->yBodyRotO = yBodyRotO;
-      zoglin->setBaby(isBaby());
-      zoglin->setNoAi(isNoAi());
-      zoglin->setLeftHanded(isLeftHanded());
-      zoglin->persistenceRequired = persistenceRequired;
-      if (customName().has_value()) {
-        zoglin->setCustomName(customName());
-        zoglin->setCustomNameVisible(isCustomNameVisible());
-      }
-      zoglin->addEffect(MobEffectInstance(MobEffectId::Nausea, 200, 0));
       world.playEntitySound("minecraft:entity.hoglin.converted_to_zombified",
                             SoundSource::Hostile, *this, 1.0f, 1.0f);
-      world.addEntity(std::move(zoglin));
-      discard();
-      return;
+      if (auto zoglin =
+              mob_conversion::replace(world, *this, "minecraft:zoglin", false)) {
+        zoglin->addEffect(MobEffectInstance{MobEffectId::Nausea, 200, 0});
+        return;
+      }
     }
   } else {
     timeInOverworld_ = 0;

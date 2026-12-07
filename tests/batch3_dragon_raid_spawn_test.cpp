@@ -461,6 +461,7 @@ void testPatrolCoordsAndBiomeGuard() {
   {
     World world(-64, 320);
     world.setDifficulty(Difficulty::Normal);
+    world.setDayTime(125000); // Overworld day 5+ gate (PatrolSpawner.java)
     world.setSkyDarken(0);
     prepareFlatArea(world, -5, 5, -5, 5, 63, Blocks::GRASS_BLOCK,
                     "minecraft:plains");
@@ -492,6 +493,7 @@ void testPatrolCoordsAndBiomeGuard() {
   {
     World world(-64, 320);
     world.setDifficulty(Difficulty::Normal);
+    world.setDayTime(125000); // Overworld day 5+ gate (PatrolSpawner.java)
     world.setSkyDarken(0);
     prepareFlatArea(world, -5, 5, -5, 5, 63, Blocks::MYCELIUM,
                     "minecraft:mushroom_fields");

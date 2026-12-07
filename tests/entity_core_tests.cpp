@@ -11,6 +11,7 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -3667,6 +3668,290 @@ void testBatch2Worker2VehicleAuditFixes() {
   }
 }
 
+void testArmorStandDecorativeDamageAndPose() {
+  World world;
+  world.loadChunk(0, 0);
+  ServerPlayer player(world, {4.5, 64, 4.5}, "StandTester");
+  player.creative = false;
+  auto mob = createMob(world, "minecraft:pig");
+  assert(mob);
+  ArmorStand stand(world, {4.5, 64, 4.5});
+  auto hit = DamageSource::fromKind(DamageKind::PlayerAttack, &player, &player);
+  hit.alwaysKillsArmorStands = true;
+  stand.setInvulnerable(true);
+  assert(!stand.hurtServer(world, hit, 1.0f) && !stand.isRemoved());
+  stand.setInvulnerable(false);
+  player.mayBuild = false;
+  assert(!stand.hurtServer(world, hit, 1.0f) && !stand.isRemoved());
+  world.rules.mobGriefing = false;
+  auto blast = DamageSource::fromKind(DamageKind::Explosion, mob.get(), mob.get());
+  blast.bypassesInvulnerability = true;
+  assert(!stand.hurtServer(world, blast, 1.0f) && !stand.isRemoved());
+
+  auto components = std::make_shared<ItemComponentData>();
+  auto equippable = nbt::Tag::makeCompound();
+  equippable.put("slot", nbt::Tag::makeString("head"));
+  components->extraComponents.emplace("minecraft:equippable", equippable);
+  components->enchantments["minecraft:vanishing_curse"] = 1;
+  player.setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::STICK, 1, components));
+  assert(stand.interactAt(world, player, {}));
+  assert(stand.getItemBySlot(EquipmentSlot::Head).is(Items::STICK));
+
+  auto data = nbt::Tag::makeCompound();
+  auto pose = nbt::Tag::makeCompound();
+  pose.put("Head", nbt::Tag::makeList(5, {nbt::Tag::makeFloat(450),
+                                          nbt::Tag::makeFloat(-725),
+                                          nbt::Tag::makeFloat(0)}));
+  data.put("Pose", std::move(pose));
+  stand.setLeftArmPose({23, 45, 67});
+  stand.readAdditionalSaveData(data);
+  assert((stand.headPose() == Rotations3f{90, -5, 0}));
+  assert((stand.bodyPose() == Rotations3f{}));
+  assert((stand.leftArmPose() == Rotations3f{-10, 0, -10}));
+
+  stand.setItemSlot(EquipmentSlot::Head, ItemStack(Items::STICK, 1, components));
+  stand.setCustomName(std::string("Named Stand"));
+  player.mayBuild = true;
+  world.rules.entityDrops = false;
+  assert(stand.hurtServer(world, hit, 1.0f) && stand.isRemoved());
+  assert(world.entities.size() == 1);
+  const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.front().get());
+  assert(drop && drop->item.is("minecraft:armor_stand"));
+  assert(drop->item.components && drop->item.components->customName == "Named Stand");
+
+  ArmorStand noDrops(world, {5.5, 64, 4.5});
+  noDrops.setItemSlot(EquipmentSlot::Head, itemStack("stone"));
+  world.rules.blockDrops = false;
+  assert(noDrops.hurtServer(world, hit, 1.0f));
+  assert(world.entities.size() == 1);
+}
+
+void testHangingDecorationsAndLeashes() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos anchor{4, 64, 4};
+  auto frame = std::make_shared<GlowItemFrame>(anchor, Direction::South);
+  frame->fixed = true;
+  assert(frame->survives(world));
+  frame->fixed = false;
+  assert(!frame->survives(world));
+  world.setBlock({4, 64, 3}, defaultState("stone"), 0);
+  world.setBlock(anchor, defaultState("stone"), 0);
+  assert(!frame->survives(world));
+  world.setBlock(anchor, airState(), 0);
+  world.setBlock({4, 62, 4}, defaultState("stone"), 0);
+  world.setBlock({4, 63, 3}, defaultState("stone"), 0);
+  world.setBlock({4, 63, 4}, defaultState("repeater"), 0);
+  assert(ItemFrame(anchor, Direction::Up).survives(world));
+  world.setBlock({4, 64, 3}, defaultState("repeater"), 0);
+  assert(!frame->survives(world));
+  world.setBlock({4, 64, 3}, defaultState("stone"), 0);
+  world.addEntity(frame);
+  assert(frame->survives(world));
+  assert(!ItemFrame(anchor, Direction::South).survives(world));
+
+  auto map = std::make_shared<ItemComponentData>();
+  map->mapId = 3;
+  const Aabb edge{4.94, 64.4, 4.01, 4.98, 64.6, 4.05};
+  assert(world.entitiesIn(edge).empty());
+  frame->setFramedItem(world, ItemStack(Items::FILLED_MAP, 1, map));
+  assert(frame->boundingBox().maxX == 5.0);
+  assert(frame->boundingBox().maxZ == 4.0625);
+  assert(world.entitiesIn(edge) == std::vector<Entity *>{frame.get()});
+  frame->setRotation(world, 5);
+  frame->dropChance = 0;
+  frame->setInvulnerable(true);
+  assert(!frame->hurt(world, DamageKind::Generic, 1.0f));
+  frame->setInvulnerable(false);
+  assert(frame->hurt(world, DamageKind::Generic, 1.0f));
+  assert(!frame->isRemoved() && frame->framedItem().empty());
+  assert(world.entitiesIn(edge).empty() && world.entities.size() == 1);
+  frame->setFramedItem(world, itemStack("stick"));
+  assert(frame->getAnalogOutput() == 6);
+  frame->fixed = true;
+  frame->setInvisible(true);
+  frame->readAdditionalSaveData(nbt::Tag::makeCompound());
+  assert(!frame->fixed && !frame->isInvisible() && frame->framedItem().empty());
+  assert(frame->rotation() == 0 && frame->dropChance == 1.0f);
+  assert(frame->attachDirection() == Direction::Down);
+  frame->fixed = true;
+  assert(!frame->hurt(world, DamageKind::Generic, 1.0f));
+  assert(frame->hurt(world, DamageKind::GenericKill, 1.0f));
+  assert(frame->isRemoved() && world.entities.size() == 1);
+
+  ServerPlayer creative(world, {4.5, 64, 5.5}, "FrameTester");
+  creative.creative = true;
+  ItemFrame creativeFrame(anchor, Direction::South);
+  creativeFrame.setFramedItem(world, itemStack("stick"));
+  const auto creativeHit =
+      DamageSource::fromKind(DamageKind::PlayerAttack, &creative, &creative);
+  assert(creativeFrame.hurtServer(world, creativeHit, 1.0f));
+  assert(creativeFrame.framedItem().empty() && !creativeFrame.isRemoved());
+  assert(world.entities.size() == 1);
+  creativeFrame.setFramedItem(world, itemStack("stick"));
+  assert(creativeFrame.hurt(world, DamageKind::Explosion, 1.0f));
+  assert(creativeFrame.framedItem().empty() && creativeFrame.isRemoved());
+  assert(world.entities.size() == 3);
+
+  PaintingEntity painting(anchor, Direction::East, "minecraft:pointer");
+  const Aabb large = painting.boundingBox();
+  assert(large.maxY - large.minY == 4.0);
+  assert(large.maxZ - large.minZ == 4.0);
+  assert(large.maxX - large.minX == 0.0625);
+  painting.setVariant("test:custom");
+  auto paintingData = nbt::Tag::makeCompound();
+  painting.addAdditionalSaveData(paintingData);
+  painting.setVariant("minecraft:kebab");
+  painting.readAdditionalSaveData(paintingData);
+  assert(painting.variant() == "test:custom");
+  assert(painting.paintingWidth() == 1 && painting.paintingHeight() == 1);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64, 2.5}, "KnotTester");
+  player->creative = false;
+  world.addEntity(player);
+  auto knot = LeashFenceKnotEntity::createKnot(world, {2, 64, 2});
+  auto nearPig = createMob(world, "minecraft:pig");
+  auto farPig = createMob(world, "minecraft:pig");
+  nearPig->setPos(3.5, 64, 2.5);
+  farPig->setPos(13.5, 64, 2.5);
+  world.addEntity(nearPig);
+  world.addEntity(farPig);
+  nearPig->setLeashedTo(*player);
+  farPig->setLeashedTo(*player);
+  assert(knot->interact(world, *player));
+  assert(nearPig->getLeashHolder() == knot);
+  assert(farPig->getLeashHolder() == player);
+  player->setItemSlot(EquipmentSlot::OffHand, itemStack(Items::SHEARS));
+  assert(knot->interact(world, *player, true));
+  assert(player->getItemBySlot(EquipmentSlot::OffHand).damageValue() == 1);
+  assert(!nearPig->getLeashHolder() && knot->isRemoved());
+}
+
+void testEndCrystalDecorativeDamageAndReload() {
+  class DamageProbe final : public Entity {
+  public:
+    DamageProbe() : Entity("minecraft:pig") {}
+    void tick(World &) override {}
+    bool hurtServer(World &, const DamageSource &source, float) override {
+      causing = source.causingEntity;
+      direct = source.directEntity;
+      return true;
+    }
+    const Entity *causing = nullptr;
+    const Entity *direct = nullptr;
+  };
+
+  World world;
+  world.loadChunk(0, 0);
+  world.setDragonFight(std::make_unique<EndDragonFight>());
+  world.setBlock({8, 63, 8}, defaultState("soul_soil"), 0);
+  EndCrystal crystal(world, {8.5, 64, 8.5});
+  crystal.tick(world);
+  assert(world.getBlock({8, 64, 8}).is(Blocks::SOUL_FIRE));
+  crystal.setShowBottom(false);
+  crystal.setBeamTarget(Pos{3, 65, 3});
+  crystal.readAdditionalSaveData(nbt::Tag::makeCompound());
+  assert(crystal.showsBottom() && !crystal.getBeamTarget());
+  assert(crystal.entityData().get<bool>(EndCrystal::kDataShowBottomId));
+  assert(!crystal.entityData().get<std::optional<Pos>>(EndCrystal::kDataBeamTargetId));
+
+  auto probe = std::make_shared<DamageProbe>();
+  probe->setPos(10.5, 64, 8.5);
+  world.addEntity(probe);
+  ServerPlayer player(world, {8.5, 64, 7.5}, "CrystalTester");
+  player.creative = false;
+  crystal.setInvulnerable(true);
+  assert(!crystal.hurtServer(world, DamageSource::fromKind(DamageKind::PlayerAttack,
+                                                       &player, &player), 1.0f));
+  player.creative = true;
+  assert(crystal.hurtServer(world, DamageSource::fromKind(DamageKind::PlayerAttack,
+                                                        &player, &player), 1.0f));
+  assert(crystal.isRemoved() && probe->causing == &player && probe->direct == &crystal);
+
+  auto *fight = world.dragonFight();
+  fight->setDragonKilledFlag(true);
+  fight->setExitPortalLocation(Pos{8, 64, 8});
+  std::vector<std::shared_ptr<EndCrystal>> respawnCrystals;
+  for (const Vec3 pos : {Vec3{5.5, 65, 8.5}, Vec3{11.5, 65, 8.5},
+                         Vec3{8.5, 65, 5.5}, Vec3{8.5, 65, 11.5}}) {
+    auto next = std::make_shared<EndCrystal>(world, pos);
+    world.addEntity(next);
+    respawnCrystals.push_back(std::move(next));
+  }
+  fight->tryRespawn(world);
+  assert(fight->isRespawning());
+  Entity &respawnCrystal = *respawnCrystals.front();
+  respawnCrystal.kill(world);
+  assert(respawnCrystal.isRemoved() && !fight->isRespawning());
+}
+
+void testDisplayMatrixTextAndAttackInteraction() {
+  BlockDisplayEntity display;
+  auto data = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> matrix;
+  for (float value : {2.f, 1.f, 0.f, 3.f, 1.f, 2.f, 0.f, 4.f,
+                      0.f, 0.f, -1.f, 5.f, 0.f, 0.f, 0.f, 1.f})
+    matrix.push_back(nbt::Tag::makeFloat(value));
+  data.put("transformation", nbt::Tag::makeList(5, std::move(matrix)));
+  auto brightness = nbt::Tag::makeCompound();
+  brightness.put("block", nbt::Tag::makeInt(16));
+  brightness.put("sky", nbt::Tag::makeInt(7));
+  data.put("brightness", std::move(brightness));
+  data.put("start_interpolation", nbt::Tag::makeInt(3));
+  display.setBrightness(DisplayBrightness{6, 7});
+  display.readAdditionalSaveData(data);
+  const auto transform = display.transformation();
+  assert((transform.translation == Vector3f{3, 4, 5}));
+  assert(transform.scale.x * transform.scale.y * transform.scale.z < 0);
+  const auto rotate = [](Quaternionf q, Vec3 v) {
+    const Vec3 u{q.x, q.y, q.z};
+    const double dot = u.x * v.x + u.y * v.y + u.z * v.z;
+    const Vec3 cross{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z,
+                     u.x * v.y - u.y * v.x};
+    return v * (q.w * q.w - u.lengthSqr()) + u * (2 * dot) + cross * (2 * q.w);
+  };
+  const auto reconstruct = [&](Vec3 v) {
+    const Vec3 right = rotate(transform.rightRotation, v);
+    return rotate(transform.leftRotation, right.multiply(
+        transform.scale.x, transform.scale.y, transform.scale.z));
+  };
+  assert((reconstruct({1, 0, 0}) - Vec3{2, 1, 0}).length() < 1e-5);
+  assert((reconstruct({0, 1, 0}) - Vec3{1, 2, 0}).length() < 1e-5);
+  assert((reconstruct({0, 0, 1}) - Vec3{0, 0, -1}).length() < 1e-5);
+  assert(!display.brightness() && display.startInterpolation() == 3);
+  auto saved = nbt::Tag::makeCompound();
+  display.addAdditionalSaveData(saved);
+  assert(!saved.get("start_interpolation"));
+
+  TextDisplayEntity text;
+  auto component = nbt::Tag::makeCompound();
+  component.put("selector", nbt::Tag::makeString("@p"));
+  component.put("color", nbt::Tag::makeString("gold"));
+  data.put("text", component);
+  text.readAdditionalSaveData(data);
+  saved = nbt::Tag::makeCompound();
+  text.addAdditionalSaveData(saved);
+  assert(text.needsTextResolution() && saved.get("text") &&
+         *saved.get("text") == component);
+  text.setText("plain");
+  text.addAdditionalSaveData(saved);
+  assert(!text.needsTextResolution() && saved.get("text")->asStringView() == "plain");
+
+  World world;
+  world.setGameTime(80);
+  ServerPlayer player(world, {}, "InteractionTester");
+  StepProbeEntity projectile;
+  InteractionEntity interaction;
+  const auto source = DamageSource::fromKind(DamageKind::Projectile, &player, &projectile);
+  assert(!interaction.hurtServer(world, source, 1.0f));
+  assert(!interaction.attackRecord() && !interaction.canBeHitByProjectile());
+  assert(!interaction.attackByPlayer(world, player));
+  assert(interaction.attackRecord()->player == player.uuid);
+  assert(interaction.attackRecord()->timestamp == 80);
+  interaction.setResponse(true);
+  assert(interaction.attackByPlayer(world, player));
+}
+
 } // namespace
 
 int main() {
@@ -3705,5 +3990,9 @@ int main() {
   testTrackAWindBurstExplosionExposureAndCodecPassengerSkip();
   testBatch1Worker3TrackABAuditFixes();
   testBatch2Worker2VehicleAuditFixes();
+  testArmorStandDecorativeDamageAndPose();
+  testHangingDecorationsAndLeashes();
+  testEndCrystalDecorativeDamageAndReload();
+  testDisplayMatrixTextAndAttackInteraction();
   return 0;
 }

@@ -13,6 +13,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -641,9 +642,22 @@ bool isCreativeOrSpectatorPlayer(const Entity *entity) {
   return player && (player->creative || player->spectator);
 }
 
-void angerEntityViaNbtAndTarget(Entity &beeEntity, LivingEntity &attacker) {
+void angerEntityViaNbtAndTarget(World &world, Entity &beeEntity,
+                                LivingEntity &attacker) {
+  if (auto *bee = dynamic_cast<Bee *>(&beeEntity)) {
+    bee->setPersistentAngerTarget(&attacker);
+    bee->startPersistentAngerTimer(world);
+    return;
+  }
   nbt::Tag beeNbt = nbt::Tag::makeCompound();
   beeEntity.addAdditionalSaveData(beeNbt);
+  beeNbt.erase("anger_end_time");
+  beeNbt.erase("angry_at");
+  nbt_util::putTag(beeNbt, "anger_end_time",
+                   nbt_util::intTag(4, world.gameTime() + 400));
+  nbt_util::putTag(beeNbt, "angry_at",
+                   nbt::Tag::makeIntArray({attacker.uuid[0], attacker.uuid[1],
+                                           attacker.uuid[2], attacker.uuid[3]}));
   nbt_util::putTag(beeNbt, "AngerTime", nbt_util::intTag(3, 400));
   nbt_util::putTag(beeNbt, "AngryAt",
                    nbt::Tag::makeIntArray({attacker.uuid[0], attacker.uuid[1],
@@ -871,7 +885,7 @@ std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
       !isSedated(world, pos)) {
     for (const auto &ent : released) {
       if (ent && ent->typeName() == "minecraft:bee")
-        angerEntityViaNbtAndTarget(*ent, *attacker);
+        angerEntityViaNbtAndTarget(world, *ent, *attacker);
     }
   }
   (void)state;
@@ -909,7 +923,7 @@ void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
     LivingEntity *chosen =
         targets[static_cast<std::size_t>(
             world.random.nextInt(static_cast<int>(targets.size())))];
-    angerEntityViaNbtAndTarget(*e, *chosen);
+    angerEntityViaNbtAndTarget(world, *e, *chosen);
   }
 }
 

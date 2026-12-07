@@ -156,7 +156,7 @@ private:
   void maybeAlertOthers(World &world);
 
   NeutralMobState anger_;
-  int ticksUntilNextAlert_ = 0;
+  int ticksUntilNextAlert_ = 80;
 };
 
 /// 疣猪兽（`minecraft:hoglin`），对应原版 26.1 `Hoglin.java` 与 `HoglinBase.java`。
@@ -179,6 +179,11 @@ public:
     return attackAnimationRemainingTicks_;
   }
   bool isConverting(World &world) const;
+  const std::optional<Pos> &nearestRepellent() const noexcept {
+    return nearestRepellent_;
+  }
+  bool canAttack(World &world, const LivingEntity &target) const override;
+  bool canAttack(const LivingEntity &target) const override;
 
   bool removeWhenFarAway(double distSqr) const override;
   bool shouldDropExperience() const override { return true; }
@@ -191,6 +196,7 @@ public:
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;
   void setAge(int newAge) override;
+  void tick(World &world) override;
   void aiStep(World &world) override;
   void customServerAiStep(World &world) override;
   bool doHurtTarget(World &world, Entity &target) override;
@@ -209,7 +215,11 @@ protected:
 
 private:
   void updateAttackDamageForAge();
+  void updateRepellent(World &world);
 
+  std::optional<Pos> nearestRepellent_;
+  int repellentScanTicks_ = 0;
+  int pacifiedTicks_ = 0;
   int timeInOverworld_ = 0;
   bool cannotBeHunted_ = false;
   int attackAnimationRemainingTicks_ = 0;

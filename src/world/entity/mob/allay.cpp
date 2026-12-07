@@ -319,9 +319,8 @@ void Allay::setJukeboxPlaying(Pos jukebox, bool isPlaying) {
   }
 }
 
-void Allay::hearNoteblock(World &, Pos pos) {
-  const auto cur =
-      brain_.getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition);
+void Allay::hearNoteblock(World &world, Pos pos) {
+  const auto cur = validLikedNoteblock(world);
   if (!cur.has_value() || *cur == pos) {
     brain_.setMemory(MemoryModuleType::LikedNoteblockPosition, pos);
     brain_.setMemoryWithExpiry(MemoryModuleType::LikedNoteblockCooldownTicks,
@@ -330,23 +329,29 @@ void Allay::hearNoteblock(World &, Pos pos) {
   }
 }
 
+std::optional<Pos> Allay::validLikedNoteblock(World &world) {
+  const auto nb =
+      brain_.getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition);
+  if (!nb)
+    return std::nullopt;
+  const Vec3 center{nb->x + 0.5, nb->y + 0.5, nb->z + 0.5};
+  if (brain_.hasMemoryValue(MemoryModuleType::LikedNoteblockCooldownTicks) &&
+      world.isLoaded(*nb) && world.getBlock(*nb).is(Blocks::NOTE_BLOCK) &&
+      (center - position).lengthSqr() <=
+          kMaxNoteblockDistance * kMaxNoteblockDistance) {
+    return nb;
+  }
+  brain_.eraseMemory(MemoryModuleType::LikedNoteblockPosition);
+  brain_.eraseMemory(MemoryModuleType::LikedNoteblockCooldownTicks);
+  return std::nullopt;
+}
+
 std::optional<Vec3> Allay::getItemDepositPosition(World &world,
-                                                  Pos &outTargetBlock) const {
-  if (const auto nb =
-          brain_.getMemoryAs<Pos>(MemoryModuleType::LikedNoteblockPosition);
-      nb.has_value() &&
-      brain_.hasMemoryValue(MemoryModuleType::LikedNoteblockCooldownTicks)) {
-    const Pos bp = blockPosition();
-    const double dSq = static_cast<double>(nb->x - bp.x) * (nb->x - bp.x) +
-                       static_cast<double>(nb->y - bp.y) * (nb->y - bp.y) +
-                       static_cast<double>(nb->z - bp.z) * (nb->z - bp.z);
-    if (dSq <= static_cast<double>(kMaxNoteblockDistance) *
-                   kMaxNoteblockDistance &&
-        world.getBlock(*nb).is(Blocks::NOTE_BLOCK)) {
-      outTargetBlock = nb->relative(Direction::Up);
-      return Vec3{outTargetBlock.x + 0.5, outTargetBlock.y + 0.5,
-                  outTargetBlock.z + 0.5};
-    }
+                                                  Pos &outTargetBlock) {
+  if (const auto nb = validLikedNoteblock(world)) {
+    outTargetBlock = nb->relative(Direction::Up);
+    return Vec3{outTargetBlock.x + 0.5, outTargetBlock.y + 0.5,
+                outTargetBlock.z + 0.5};
   }
   const auto likedUuid = brain_.getMemoryAs<std::array<std::int32_t, 4>>(
       MemoryModuleType::LikedPlayer);
@@ -485,27 +490,13 @@ VibrationUserCallbacks Allay::makeVibrationUser() {
     return static_cast<const Allay *>(raw)->eyePosition();
   };
   user.listenableTag = GameEventTag::AllayCanListen;
-  user.canReceiveVibration = [](World &, Pos pos, GameEventId,
-                                const GameEventContext &,
-                                void *raw) -> bool {
+  user.canReceiveVibration = [](World &world, Pos pos, GameEventId,
+                                const GameEventContext &, void *raw) -> bool {
     auto *self = static_cast<Allay *>(raw);
     if (self->isNoAi() || self->isRemoved())
       return false;
-    if (const auto likedNb = self->brain_.getMemoryAs<Pos>(
-            MemoryModuleType::LikedNoteblockPosition);
-        likedNb.has_value()) {
-      const Pos bp = self->blockPosition();
-      const double dSq = static_cast<double>(likedNb->x - bp.x) *
-                             (likedNb->x - bp.x) +
-                         static_cast<double>(likedNb->y - bp.y) *
-                             (likedNb->y - bp.y) +
-                         static_cast<double>(likedNb->z - bp.z) *
-                             (likedNb->z - bp.z);
-      return dSq <= static_cast<double>(kMaxNoteblockDistance) *
-                        kMaxNoteblockDistance &&
-             *likedNb == pos;
-    }
-    return true;
+    const auto likedNb = self->validLikedNoteblock(world);
+    return !likedNb || *likedNb == pos;
   };
   user.onReceiveVibration = [](World &w, Pos pos, GameEventId event,
                                Entity *, Entity *, float, void *raw) {
@@ -641,6 +632,7 @@ void Allay::customServerAiStep(World &world) {
   brain_.tick(world, *this);
   static constexpr std::array<Activity, 1> kActivities{Activity::Idle};
   brain_.setActiveActivityToFirstValid(kActivities);
+  (void)validLikedNoteblock(world);
 
   if (!inventorySlot_.empty()) {
     Pos targetBlock{};

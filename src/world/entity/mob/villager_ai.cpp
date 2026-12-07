@@ -180,8 +180,7 @@ public:
     Brain *b = brain();
     if (!b)
       return;
-    const double followRange =
-        std::max(16.0, body.attributeValue(AttributeId::FollowRange));
+    const double followRange = body.attributeValue(AttributeId::FollowRange);
     const Aabb box =
         body.boundingBox().inflate(followRange, followRange, followRange);
     std::vector<std::shared_ptr<Entity>> living;
@@ -704,7 +703,8 @@ protected:
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return;
-    const auto jobPosOpt = brain_->getMemoryAs<Pos>(MemoryModuleType::JobSite);
+    const auto jobPosOpt =
+        villagerPoiInWorld(*brain_, MemoryModuleType::JobSite, world);
     const auto livingOpt =
         brain_->getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
             MemoryModuleType::NearestLivingEntities);
@@ -723,7 +723,7 @@ protected:
       if (!other || other == villager || !other->isAlive())
         continue;
       const auto otherJob =
-          other->brain().getMemoryAs<Pos>(MemoryModuleType::JobSite);
+          villagerPoiInWorld(other->brain(), MemoryModuleType::JobSite, world);
       if (!otherJob.has_value() || *otherJob != *jobPosOpt)
         continue;
       if (poiForProfession(other->profession()) != poiType)
@@ -938,7 +938,8 @@ protected:
     if (path && path->canReach()) {
       const Pos chosen = path->getTarget();
       if (world.pois().acquireTicket(PoiPos{chosen.x, chosen.y, chosen.z})) {
-        brain_->setMemory(targetSlot, chosen);
+        brain_->setMemory(targetSlot,
+                          BrainGlobalPos{world.dimensionId(), chosen});
         retryCache_.clear();
         if (kind_ == Kind::Home || kind_ == Kind::MeetingPoint) {
           world.broadcastEntityEvent(*villager, EntityEvent::VillagerHappy);
@@ -1010,12 +1011,12 @@ protected:
     return brain_ && brain_->hasMemoryValue(MemoryModuleType::PotentialJobSite);
   }
 
-  void tick(World &, LivingEntity &, std::int64_t) override {
+  void tick(World &world, LivingEntity &, std::int64_t) override {
     (void)speed_;
     if (!brain_)
       return;
-    if (const auto pot =
-            brain_->getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite)) {
+    if (const auto pot = villagerPoiInWorld(
+            *brain_, MemoryModuleType::PotentialJobSite, world)) {
       brain_->setMemory(MemoryModuleType::LookTarget, *pot);
       brain_->setMemory(MemoryModuleType::WalkTarget, *pot);
     }
@@ -1053,7 +1054,7 @@ protected:
     if (!villager || !brain_)
       return;
     const auto potOpt =
-        brain_->getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite);
+        villagerPoiInWorld(*brain_, MemoryModuleType::PotentialJobSite, world);
     const auto livingOpt =
         brain_->getMemoryAs<std::vector<std::weak_ptr<Entity>>>(
             MemoryModuleType::NearestLivingEntities);
@@ -1075,7 +1076,7 @@ protected:
       if (poiForProfession(other->profession()) != poiType)
         continue;
       const auto otherJob =
-          other->brain().getMemoryAs<Pos>(MemoryModuleType::JobSite);
+          villagerPoiInWorld(other->brain(), MemoryModuleType::JobSite, world);
       bool wantsIt = false;
       if (otherJob.has_value()) {
         wantsIt = (*otherJob == *potOpt);
@@ -1092,7 +1093,9 @@ protected:
         if (!otherJob.has_value()) {
           other->brain().setMemory(MemoryModuleType::LookTarget, *potOpt);
           other->brain().setMemory(MemoryModuleType::WalkTarget, *potOpt);
-          other->brain().setMemory(MemoryModuleType::PotentialJobSite, *potOpt);
+          other->brain().setMemory(
+              MemoryModuleType::PotentialJobSite,
+              BrainGlobalPos{world.dimensionId(), *potOpt});
         }
         return;
       }
@@ -1108,12 +1111,12 @@ public:
                  1, 1) {}
 
 protected:
-  bool checkExtraStartConditions(World &, LivingEntity &body) override {
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return false;
     const auto potOpt =
-        brain_->getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite);
+        villagerPoiInWorld(*brain_, MemoryModuleType::PotentialJobSite, world);
     if (!potOpt.has_value())
       return false;
     return closerToCenterThan(*potOpt, villager->position, 2.0) ||
@@ -1125,12 +1128,13 @@ protected:
     if (!villager || !brain_)
       return;
     const auto potOpt =
-        brain_->getMemoryAs<Pos>(MemoryModuleType::PotentialJobSite);
+        villagerPoiInWorld(*brain_, MemoryModuleType::PotentialJobSite, world);
     if (!potOpt.has_value())
       return;
     const Pos poiPos = *potOpt;
     brain_->eraseMemory(MemoryModuleType::PotentialJobSite);
-    brain_->setMemory(MemoryModuleType::JobSite, poiPos);
+    brain_->setMemory(MemoryModuleType::JobSite,
+                      BrainGlobalPos{world.dimensionId(), poiPos});
     world.broadcastEntityEvent(*villager, EntityEvent::VillagerHappy);
 
     if (villager->profession() != VillagerProfessionId::None)
@@ -1245,7 +1249,7 @@ protected:
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return;
-    const auto targetOpt = brain_->getMemoryAs<Pos>(memory_);
+    const auto targetOpt = villagerPoiInWorld(*brain_, memory_, world);
     if (!targetOpt.has_value())
       return;
     const Pos targetPos = *targetOpt;
@@ -1312,15 +1316,17 @@ protected:
     if (lastCheck_ >= 0 && world.gameTime() - lastCheck_ < 300)
       return false;
     lastCheck_ = world.gameTime();
-    const auto jobPos = brain_->getMemoryAs<Pos>(MemoryModuleType::JobSite);
+    const auto jobPos =
+        villagerPoiInWorld(*brain_, MemoryModuleType::JobSite, world);
     return jobPos.has_value() &&
            closerToCenterThan(*jobPos, body.position, 1.73);
   }
 
-  bool canStillUse(World &, LivingEntity &body, std::int64_t) override {
+  bool canStillUse(World &world, LivingEntity &body, std::int64_t) override {
     if (!brain_)
       return false;
-    const auto jobPos = brain_->getMemoryAs<Pos>(MemoryModuleType::JobSite);
+    const auto jobPos =
+        villagerPoiInWorld(*brain_, MemoryModuleType::JobSite, world);
     return jobPos.has_value() &&
            closerToCenterThan(*jobPos, body.position, 1.73);
   }
@@ -1330,7 +1336,8 @@ protected:
     if (!villager || !brain_)
       return;
     brain_->setMemory(MemoryModuleType::LastWorkedAtPoi, timestamp);
-    if (const auto jobPos = brain_->getMemoryAs<Pos>(MemoryModuleType::JobSite)) {
+    if (const auto jobPos =
+            villagerPoiInWorld(*brain_, MemoryModuleType::JobSite, world)) {
       brain_->setMemory(MemoryModuleType::LookTarget, *jobPos);
       if (villager->profession() == VillagerProfessionId::Farmer) {
         useComposter(world, *villager, *jobPos);
@@ -1432,7 +1439,12 @@ protected:
     if (!world.rules.mobGriefing)
       return false;
     auto *villager = dynamic_cast<Villager *>(&body);
-    if (!villager || villager->profession() != VillagerProfessionId::Farmer)
+    if (!villager || !brain_ ||
+        villager->profession() != VillagerProfessionId::Farmer)
+      return false;
+    const auto sites = brain_->getMemoryAs<std::vector<BrainGlobalPos>>(
+        MemoryModuleType::SecondaryJobSite);
+    if (!sites)
       return false;
     validFarmland_.clear();
     const Pos base = villager->blockPosition();
@@ -1440,7 +1452,13 @@ protected:
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dz = -1; dz <= 1; ++dz) {
           const Pos p{base.x + dx, base.y + dy, base.z + dz};
-          if (isValidPos(world, p, *villager)) {
+          const Pos farmland = p.relative(Direction::Down);
+          const auto matchesFarmland = [&](const BrainGlobalPos &site) {
+            return site.dimension == world.dimensionId() &&
+                   site.pos == farmland;
+          };
+          if (std::any_of(sites->begin(), sites->end(), matchesFarmland) &&
+              isValidPos(world, p, *villager)) {
             validFarmland_.push_back(p);
           }
         }
@@ -1573,7 +1591,8 @@ protected:
       return false;
     if (world.gameTime() <= nextOkStartTime_)
       return false;
-    const auto homeOpt = brain_->getMemoryAs<Pos>(MemoryModuleType::Home);
+    const auto homeOpt =
+        villagerPoiInWorld(*brain_, MemoryModuleType::Home, world);
     if (!homeOpt.has_value())
       return false;
     if (const auto lastWoken =
@@ -1592,7 +1611,8 @@ protected:
   bool canStillUse(World &world, LivingEntity &body, std::int64_t) override {
     if (!brain_ || !brain_->isActive(Activity::Rest))
       return false;
-    const auto homeOpt = brain_->getMemoryAs<Pos>(MemoryModuleType::Home);
+    const auto homeOpt =
+        villagerPoiInWorld(*brain_, MemoryModuleType::Home, world);
     if (!homeOpt.has_value())
       return false;
     const BlockState bed = world.getBlock(*homeOpt);
@@ -1605,7 +1625,8 @@ protected:
     auto *villager = dynamic_cast<Villager *>(&body);
     if (!villager || !brain_)
       return;
-    if (const auto homeOpt = brain_->getMemoryAs<Pos>(MemoryModuleType::Home)) {
+    if (const auto homeOpt =
+            villagerPoiInWorld(*brain_, MemoryModuleType::Home, world)) {
       villager->startSleeping(world, *homeOpt);
       brain_->eraseMemory(MemoryModuleType::WalkTarget);
       brain_->eraseMemory(MemoryModuleType::CantReachWalkTargetSince);
@@ -1647,7 +1668,7 @@ protected:
       return false;
     if (world.gameTime() < nextOkStartTime_)
       return false;
-    const auto poiPos = brain_->getMemoryAs<Pos>(poiMemory_);
+    const auto poiPos = villagerPoiInWorld(*brain_, poiMemory_, world);
     return poiPos.has_value() &&
            closerToCenterThan(*poiPos, body.position,
                               static_cast<double>(maxDist_));
@@ -1659,7 +1680,7 @@ protected:
     if (!mob || !brain_)
       return;
     nextOkStartTime_ = timestamp + 80 + world.random.nextInt(80);
-    const auto poiPos = brain_->getMemoryAs<Pos>(poiMemory_);
+    const auto poiPos = villagerPoiInWorld(*brain_, poiMemory_, world);
     if (!poiPos.has_value())
       return;
     const Vec3 center{static_cast<double>(poiPos->x) + 0.5,
@@ -1732,7 +1753,7 @@ protected:
       return false;
     if (mode_ == Mode::MeetGossip) {
       const auto meetPos =
-          brain_->getMemoryAs<Pos>(MemoryModuleType::MeetingPoint);
+          villagerPoiInWorld(*brain_, MemoryModuleType::MeetingPoint, world);
       if (!meetPos.has_value() ||
           !closerToCenterThan(*meetPos, villager->position, 8.0)) {
         return false;
@@ -2011,8 +2032,10 @@ private:
     child->setPos(self.position.x, self.position.y, self.position.z);
     child->oldPosition = child->position;
     child->ensureAiInitialized();
-    child->brain().setMemory(MemoryModuleType::Home,
-                             Pos{bedPoi->x, bedPoi->y, bedPoi->z});
+    child->brain().setMemory(
+        MemoryModuleType::Home,
+        BrainGlobalPos{world.dimensionId(),
+                       Pos{bedPoi->x, bedPoi->y, bedPoi->z}});
     child->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Breeding);
     world.addEntity(child);
     world.broadcastEntityEvent(*child, EntityEvent::LoveHearts);

@@ -2,6 +2,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
@@ -35,6 +36,52 @@ void consumeOne(ServerPlayer &player, const ItemStack &held) {
   player.setItemSlot(EquipmentSlot::MainHand,
                      next.count > 0 ? std::move(next) : ItemStack{});
 }
+
+class UntamedHorseRidingGoal final : public Goal {
+public:
+  explicit UntamedHorseRidingGoal(AbstractHorse &horse) : horse_(horse) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    const auto *zombieHorse = dynamic_cast<const ZombieHorse *>(&horse_);
+    if (horse_.isTamed() || !horse_.isVehicle() ||
+        (zombieHorse && zombieHorse->isMobControlled()))
+      return false;
+    destination_ = DefaultRandomPos::getPos(world, horse_, 5, 4);
+    return destination_.has_value();
+  }
+
+  void start(World &world) override {
+    const auto &pos = *destination_;
+    horse_.navigation().moveTo(world, pos.x, pos.y, pos.z, 1.2);
+  }
+
+  bool canContinueToUse(World &) override {
+    return !horse_.isTamed() && horse_.isVehicle() &&
+           horse_.navigation().isInProgress();
+  }
+
+  void tick(World &world) override {
+    if (world.random.nextInt(adjustedTickDelay(50)) != 0)
+      return;
+    const auto passenger = horse_.getFirstPassenger();
+    if (auto *player = dynamic_cast<ServerPlayer *>(passenger.get())) {
+      if (world.random.nextInt(horse_.maxTemper()) < horse_.temper()) {
+        horse_.tameWithName(*player);
+        return;
+      }
+      horse_.setTemper(horse_.temper() + 5);
+    }
+    horse_.ejectPassengers();
+    horse_.setStanding(20);
+    world.broadcastEntityEvent(horse_, EntityEvent::TamingFailed);
+  }
+
+private:
+  AbstractHorse &horse_;
+  std::optional<Vec3> destination_;
+};
 
 } // namespace
 
@@ -107,34 +154,119 @@ void AbstractHorse::doPlayerRide(ServerPlayer &player) {
   player.startRiding(*this);
 }
 
+void AbstractHorse::setTemper(int value) noexcept {
+  temper_ = std::clamp(value, 0, maxTemper());
+}
+
+bool AbstractHorse::canParent() const {
+  return isAlive() && !isVehicle() && !isPassenger() && isTamed() &&
+         getAge() == 0 && health() >= maxHealth() && isInLove();
+}
+
+bool AbstractHorse::feedHorse(World &world, ServerPlayer &player,
+                              const ItemStack &held) {
+  struct Food {
+    float healing = 0.0f;
+    int growthSeconds = 0;
+    int temper = 0;
+    bool breeding = false;
+  };
+  Food food;
+  if (dynamic_cast<const Llama *>(this)) {
+    if (held.is(Items::WHEAT))
+      food = {2.0f, 10, 3, false};
+    else if (held.is(Items::HAY_BLOCK))
+      food = {10.0f, 90, 6, true};
+  } else if (held.is(Items::WHEAT)) {
+    food = {2.0f, 20, 3, false};
+  } else if (held.is(Items::SUGAR)) {
+    food = {1.0f, 30, 3, false};
+  } else if (held.is(Items::HAY_BLOCK)) {
+    food = {20.0f, 180, 0, false};
+  } else if (held.is(Items::APPLE) || held.is(Items::CARROT)) {
+    food = {3.0f, 60, 3, false};
+  } else if (held.is(Items::RED_MUSHROOM)) {
+    food = {3.0f, 0, 3, false};
+  } else if (held.is(Items::GOLDEN_CARROT)) {
+    food = {4.0f, 60, 5, true};
+  } else if (held.is(Items::GOLDEN_APPLE) ||
+             held.is(Items::ENCHANTED_GOLDEN_APPLE)) {
+    food = {10.0f, 240, 10, true};
+  }
+
+  bool used = false;
+  if (food.breeding && isTamed() && getAge() == 0 && canFallInLove()) {
+    setInLove(world, &player);
+    used = true;
+  }
+  if (food.healing > 0.0f && health() < maxHealth()) {
+    heal(food.healing);
+    used = true;
+  }
+  if (food.growthSeconds > 0 && canAgeUp()) {
+    ageUp(food.growthSeconds);
+    used = true;
+  }
+  if (food.temper > 0 && (used || !isTamed()) && temper_ < maxTemper()) {
+    setTemper(temper_ + food.temper);
+    used = true;
+  }
+  if (used) {
+    consumeOne(player, held);
+    world.playEntitySound(dynamic_cast<const Llama *>(this)
+                              ? "minecraft:entity.llama.eat"
+                              : "minecraft:entity.horse.eat",
+                          SoundSource::Neutral, *this, 1.0f, 1.0f);
+  }
+  return used;
+}
+
 bool AbstractHorse::interact(World &world, ServerPlayer &player) {
-  if (isVehicle() || isBaby())
-    return Animal::interact(world, player);
+  if (isVehicle())
+    return AgeableMob::interact(world, player);
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
-  if (!held.empty()) {
-    if (isTamed() && held.is(Items::SADDLE) && !isSaddled()) {
-      setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
-      consumeOne(player, held);
-      world.playEntitySound("minecraft:entity.horse.saddle", SoundSource::Neutral,
-                            *this, 0.5f, 1.0f);
-      return true;
-    }
-    if (isFood(held)) {
-      consumeOne(player, held);
-      if (health() < maxHealth())
-        heal(2.0f);
-      if (!isTamed()) {
-        temper_ = std::min(100, temper_ + 5);
-        world.broadcastEntityEvent(*this, EntityEvent::TamingFailed);
-      }
-      return true;
-    }
+  if (isFood(held))
+    return feedHorse(world, player, held);
+  if (isBaby())
+    return AgeableMob::interact(world, player);
+  if (isTamed() && held.is(Items::SADDLE) && !isSaddled()) {
+    setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+    consumeOne(player, held);
+    world.playEntitySound("minecraft:entity.horse.saddle", SoundSource::Neutral,
+                          *this, 0.5f, 1.0f);
+    return true;
   }
   if (!player.isShiftKeyDown()) {
     doPlayerRide(player);
     return true;
   }
-  return Animal::interact(world, player);
+  return AgeableMob::interact(world, player);
+}
+
+void AbstractHorse::inheritAttributes(World &world, const AgeableMob &partner,
+                                      AbstractHorse &baby) const {
+  const auto inherit = [&](AttributeId id, double min, double max) {
+    const double a = std::clamp(attributes().getBaseValue(id), min, max);
+    const double b =
+        std::clamp(partner.attributes().getBaseValue(id), min, max);
+    const double range = std::abs(a - b) + 0.30 * (max - min);
+    const double quality =
+        (world.random.nextDouble() + world.random.nextDouble() +
+         world.random.nextDouble()) /
+            3.0 -
+        0.5;
+    double value = (a + b) / 2.0 + range * quality;
+    if (value > max)
+      value = max - (value - max);
+    else if (value < min)
+      value = min + (min - value);
+    baby.attributes().setBaseValue(id, value);
+  };
+  inherit(AttributeId::MaxHealth, 15.0, 30.0);
+  inherit(AttributeId::JumpStrength, 0.4f, 1.0);
+  inherit(AttributeId::MovementSpeed, 0.45f * 0.25, 1.35f * 0.25);
+  baby.refreshDirtyAttributes();
+  baby.setHealth(baby.maxHealth());
 }
 
 void AbstractHorse::registerGoals() {
@@ -149,6 +281,8 @@ void AbstractHorse::registerGoals() {
 void AbstractHorse::addBehaviourGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<PanicGoal>(*this, 1.2));
+  goalSelector().addGoal(1, std::make_unique<UntamedHorseRidingGoal>(*this));
+  goalSelector().addGoal(2, std::make_unique<BreedGoal>(*this, 1.0));
   std::function<bool(const ItemStack &)> pred = [](const ItemStack &s) {
     return itemTagged(s, "minecraft:horse_tempt_items");
   };
@@ -192,7 +326,8 @@ void AbstractHorse::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto b = entity_nbt::integerField(compound, "Bred"))
     setBred(*b != 0);
   if (auto t = entity_nbt::integerField(compound, "Temper"))
-    temper_ = static_cast<int>(*t);
+    setTemper(static_cast<int>(std::clamp(
+        *t, std::int64_t{0}, static_cast<std::int64_t>(maxTemper()))));
   if (auto tame = entity_nbt::integerField(compound, "Tame"))
     setTamed(*tame != 0);
   if (const nbt::Tag *ow = entity_nbt::field(compound, "Owner");
@@ -602,13 +737,14 @@ bool Horse::canMate(const Animal &partner) const {
       !dynamic_cast<const Donkey *>(&partner)) {
     return false;
   }
-  return isInLove() && !isBaby() && horse->isInLove() && !horse->isBaby();
+  return canParent() && horse->canParent();
 }
 
 std::shared_ptr<AgeableMob> Horse::getBreedOffspring(World &world,
                                                      const AgeableMob &partner) {
   if (dynamic_cast<const Donkey *>(&partner) != nullptr) {
     auto baby = std::make_shared<Mule>();
+    inheritAttributes(world, partner, *baby);
     baby->setBaby(true);
     return baby;
   }
@@ -634,6 +770,7 @@ std::shared_ptr<AgeableMob> Horse::getBreedOffspring(World &world,
     m = static_cast<Markings>(world.random.nextInt(5));
 
   baby->setVariantAndMarkings(v, m);
+  inheritAttributes(world, partner, *baby);
   return baby;
 }
 
@@ -678,16 +815,17 @@ bool Donkey::canMate(const Animal &partner) const {
       !dynamic_cast<const Horse *>(&partner)) {
     return false;
   }
-  return isInLove() && !isBaby() && horse->isInLove() && !horse->isBaby();
+  return canParent() && horse->canParent();
 }
 
 std::shared_ptr<AgeableMob>
-Donkey::getBreedOffspring(World &, const AgeableMob &partner) {
-  std::shared_ptr<AgeableMob> baby;
+Donkey::getBreedOffspring(World &world, const AgeableMob &partner) {
+  std::shared_ptr<AbstractHorse> baby;
   if (dynamic_cast<const Horse *>(&partner) != nullptr)
     baby = std::make_shared<Mule>();
   else
     baby = std::make_shared<Donkey>();
+  inheritAttributes(world, partner, *baby);
   baby->setBaby(true);
   return baby;
 }
@@ -762,8 +900,7 @@ bool Camel::canMate(const Animal &partner) const {
   if (&partner == this)
     return false;
   const auto *other = dynamic_cast<const Camel *>(&partner);
-  return other != nullptr && isInLove() && !isBaby() && other->isInLove() &&
-         !other->isBaby();
+  return other && canParent() && other->canParent();
 }
 
 std::shared_ptr<AgeableMob> Camel::getBreedOffspring(World &,
@@ -925,6 +1062,7 @@ std::shared_ptr<AgeableMob> Llama::getBreedOffspring(World &world,
   if (!baby)
     return nullptr;
   baby->setBaby(true);
+  inheritAttributes(world, partner, *baby);
   const auto *otherLlama = dynamic_cast<const Llama *>(&partner);
   int babyStrength = world.random.nextInt(
                          std::max(strength(), otherLlama ? otherLlama->strength() : 1)) +
@@ -997,18 +1135,25 @@ std::shared_ptr<Llama> TraderLlama::makeNewLlama() {
   return baby;
 }
 
-bool TraderLlama::canDespawn() const {
-  return !isTamed() && !isPersistenceRequired() && !isVehicle();
-}
-
 void TraderLlama::aiStep(World &world) {
   Llama::aiStep(world);
-  if (canDespawn()) {
+  if (!isAlive() || isTamed() || isPersistenceRequired() || isAgeLocked() ||
+      isVehicle()) {
+    return;
+  }
+  const auto holder = getLeashHolder();
+  const auto *trader = dynamic_cast<const WanderingTrader *>(holder.get());
+  if (!trader && (holder || hasLeash() || Mob::isLeashed()))
+    return;
+  if (trader) {
+    despawnDelay_ = std::max(1, trader->getDespawnDelay()) - 1;
+  } else if (despawnDelay_ > 0) {
     --despawnDelay_;
-    if (despawnDelay_ <= 0) {
-      setLeashed(false);
-      discard();
-    }
+  }
+  if (despawnDelay_ <= 0) {
+    removeLeash(world);
+    setLeashed(false);
+    discard();
   }
 }
 

@@ -5,6 +5,7 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace tuff {
 
@@ -38,27 +39,47 @@ void NeutralMobState::addPersistentAngerSaveData(nbt::Tag &compound) const {
   if (compound.isEnd()) {
     compound = nbt::Tag::makeCompound();
   }
-  addTag(compound, "AngerTime", intTag(3, remainingPersistentAngerTime));
+  const bool awaitingClock =
+      hasRelativeOverride() || pendingLegacyTicks_.has_value();
+  if (!awaitingClock)
+    addTag(compound, "anger_end_time", intTag(4, angerEndTime_));
+  if (awaitingClock || legacyTimerCaller_)
+    addTag(compound, "AngerTime", intTag(3, remainingTime()));
   if (persistentAngerTarget.has_value()) {
     const auto &u = *persistentAngerTarget;
-    addTag(compound, "AngryAt", makeIntArray({u[0], u[1], u[2], u[3]}));
+    auto uuid = makeIntArray({u[0], u[1], u[2], u[3]});
+    if (awaitingClock || legacyTimerCaller_)
+      addTag(compound, "AngryAt", uuid);
+    addTag(compound, "angry_at", std::move(uuid));
   }
 }
 
 void NeutralMobState::readPersistentAngerSaveData(World *world,
                                                   const nbt::Tag &compound) {
   using namespace entity_nbt;
-  remainingPersistentAngerTime = 0;
+  angerEndTime_ = -1;
+  lastGameTime_ = world ? world->gameTime() : 0;
+  remainingPersistentAngerTime = lastPublishedRemaining_ = 0;
+  pendingLegacyTicks_.reset();
+  legacyTimerCaller_ = false;
   persistentAngerTarget.reset();
   cachedAngerTarget_.reset();
 
-  if (const auto anger = integerField(compound, "AngerTime")) {
-    remainingPersistentAngerTime = static_cast<int>(*anger);
+  if (const auto deadline = integerField(compound, "anger_end_time")) {
+    angerEndTime_ = *deadline;
+  } else if (const auto ticks = integerField(compound, "AngerTime")) {
+    setRemainingTime(
+        world,
+        static_cast<int>(std::clamp(
+            *ticks, std::int64_t{0},
+            static_cast<std::int64_t>(std::numeric_limits<int>::max()))));
   }
-  const nbt::Tag *angryAt = field(compound, "AngryAt");
-  if (!angryAt) {
-    angryAt = field(compound, "angry_at");
-  }
+  if (world)
+    resolveClock(*world);
+  publishRemaining();
+  const nbt::Tag *angryAt = field(compound, "angry_at");
+  if (!angryAt)
+    angryAt = field(compound, "AngryAt");
   if (angryAt && angryAt->isIntArray() && angryAt->asInts().size() == 4) {
     const auto &ints = angryAt->asInts();
     persistentAngerTarget =
@@ -70,7 +91,9 @@ void NeutralMobState::readPersistentAngerSaveData(World *world,
 }
 
 void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
-                                            bool stayAngryIfTargetInRange) {
+                                            bool stayAngryIfTargetInRange,
+                                            int minTicks, int maxTicks) {
+  resolveClock(world);
   auto shouldForgiveDead = [&](const LivingEntity &dead) {
     return dead.isDeadOrDying() &&
            (dynamic_cast<const Mob *>(&dead) != nullptr ||
@@ -86,7 +109,7 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
   }
 
   auto target = mob.getTarget();
-  if (!target && persistentAngerTarget.has_value() && isAngry()) {
+  if (!target && persistentAngerTarget.has_value() && isAngry(world)) {
     auto resolved = cachedAngerTarget_.lock();
     if (!resolved || resolved->isRemoved() ||
         resolved->uuid != *persistentAngerTarget) {
@@ -134,18 +157,14 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
       cachedAngerTarget_ = target;
     }
     if (isNewTarget || stayAngryIfTargetInRange) {
-      startPersistentAngerTimer(world.random, 400, 780);
+      startPersistentAngerTimer(world, minTicks, maxTicks);
     }
   }
 
   const bool keepAngryForTarget =
       stayAngryIfTargetInRange && target != nullptr &&
       isValidPlayerTarget(*target, world);
-  if (remainingPersistentAngerTime > 0 && !keepAngryForTarget) {
-    --remainingPersistentAngerTime;
-  }
-
-  if (hadPersistentTarget && !isAngry() && !keepAngryForTarget) {
+  if (hadPersistentTarget && !isAngry(world) && !keepAngryForTarget) {
     stopBeingAngry(mob);
   }
 }
@@ -162,12 +181,12 @@ bool NeutralMobState::isAngryAt(const LivingEntity &entity,
     if (player->creative || player->spectator) {
       return false;
     }
-    if (world.rules.universalAnger && isAngry() &&
+    if (world.rules.universalAnger && isAngry(world) &&
         !persistentAngerTarget.has_value()) {
       return true;
     }
   }
-  return persistentAngerTarget.has_value() &&
+  return isAngry(world) && persistentAngerTarget.has_value() &&
          *persistentAngerTarget == entity.uuid;
 }
 
@@ -176,17 +195,78 @@ void NeutralMobState::stopBeingAngry(Mob &mob) {
   persistentAngerTarget.reset();
   cachedAngerTarget_.reset();
   mob.setTarget(nullptr);
-  remainingPersistentAngerTime = 0;
+  angerEndTime_ = -1;
+  pendingLegacyTicks_.reset();
+  remainingPersistentAngerTime = lastPublishedRemaining_ = 0;
+}
+
+bool NeutralMobState::isAngry(const World &world) const noexcept {
+  if (hasRelativeOverride())
+    return remainingPersistentAngerTime > 0;
+  return pendingLegacyTicks_.value_or(0) > 0 ||
+         (angerEndTime_ > 0 && angerEndTime_ > world.gameTime());
+}
+
+int NeutralMobState::remainingTime() const noexcept {
+  if (hasRelativeOverride())
+    return std::max(0, remainingPersistentAngerTime);
+  if (pendingLegacyTicks_)
+    return *pendingLegacyTicks_;
+  if (angerEndTime_ <= 0 || angerEndTime_ <= lastGameTime_)
+    return 0;
+  return static_cast<int>(
+      std::min(static_cast<std::uint64_t>(angerEndTime_) -
+                   static_cast<std::uint64_t>(lastGameTime_),
+               static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
+}
+
+void NeutralMobState::publishRemaining() noexcept {
+  remainingPersistentAngerTime = lastPublishedRemaining_ = remainingTime();
+}
+
+void NeutralMobState::setRemainingTime(const World *world, int ticks) {
+  remainingPersistentAngerTime = lastPublishedRemaining_ = 0;
+  angerEndTime_ = -1;
+  pendingLegacyTicks_.reset();
+  if (!world) {
+    if (ticks > 0)
+      pendingLegacyTicks_ = ticks;
+    publishRemaining();
+    return;
+  }
+  lastGameTime_ = world->gameTime();
+  if (ticks > 0) {
+    angerEndTime_ = std::min(lastGameTime_,
+                             std::numeric_limits<std::int64_t>::max() - ticks) +
+                    ticks;
+  }
+  publishRemaining();
+}
+
+void NeutralMobState::resolveClock(const World &world) {
+  lastGameTime_ = world.gameTime();
+  if (hasRelativeOverride() || pendingLegacyTicks_)
+    setRemainingTime(&world, remainingTime());
+  else
+    publishRemaining();
+}
+
+void NeutralMobState::startPersistentAngerTimer(World &world, int minTicks,
+                                                int maxTicks) {
+  const int duration =
+      maxTicks > minTicks
+          ? minTicks + world.random.nextInt(maxTicks - minTicks + 1)
+          : minTicks;
+  setRemainingTime(&world, duration);
 }
 
 void NeutralMobState::startPersistentAngerTimer(Random &random, int minTicks,
                                                 int maxTicks) {
-  if (maxTicks <= minTicks) {
-    remainingPersistentAngerTime = std::max(0, minTicks);
-    return;
-  }
-  remainingPersistentAngerTime =
-      minTicks + random.nextInt(maxTicks - minTicks + 1);
+  const int duration = maxTicks > minTicks
+                           ? minTicks + random.nextInt(maxTicks - minTicks + 1)
+                           : minTicks;
+  legacyTimerCaller_ = true;
+  setRemainingTime(nullptr, duration);
 }
 
 } // namespace tuff

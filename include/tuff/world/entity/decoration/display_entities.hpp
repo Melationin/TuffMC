@@ -191,6 +191,7 @@ public:
 
   std::string text() const;
   void setText(std::string value);
+  bool needsTextResolution() const noexcept { return needsTextResolution_; }
   int lineWidth() const;
   void setLineWidth(int value);
   int background() const;
@@ -215,6 +216,10 @@ public:
 
   static std::string_view alignmentName(TextDisplayAlign align) noexcept;
   static TextDisplayAlign alignmentFromName(std::string_view name) noexcept;
+
+private:
+  std::optional<nbt::Tag> textComponent_;
+  bool needsTextResolution_ = false;
 };
 
 /// 交互实体（`minecraft:interaction`），对应原版 26.1 `Interaction.java`。
@@ -240,6 +245,8 @@ public:
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
   bool interact(World &world, ServerPlayer &player) override;
+  bool attackByPlayer(World &world, Entity &attacker);
+  bool canBeHitByProjectile() const { return false; }
   void recordAttack(World &world, const Entity &attacker);
 
   float width() const;

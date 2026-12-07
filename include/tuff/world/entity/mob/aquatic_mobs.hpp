@@ -33,7 +33,6 @@ public:
   int getMaxSpawnClusterSize() const override { return 8; }
   virtual bool canRandomSwim() const { return true; }
 
-  void tick(World &world) override;
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
   bool interact(World &world, ServerPlayer &player) override;
@@ -46,7 +45,6 @@ protected:
   std::unique_ptr<PathNavigation> createNavigation() override;
   std::unique_ptr<MoveControl> createMoveControl() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
-  void handleAirSupply(World &world, int preTickAirSupply);
 };
 
 /// 群游鱼类抽象基类，对应原版 26.1 `AbstractSchoolingFish.java`。
@@ -208,7 +206,6 @@ public:
     return movementVector_.lengthSqr() > 1.0e-5;
   }
 
-  void tick(World &world) override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::Events;
   }
@@ -232,7 +229,6 @@ public:
 
 protected:
   void registerGoals() override;
-  void handleAirSupply(World &world, int preTickAirSupply);
   virtual void spawnInk(World &world);
 
 private:
@@ -366,7 +362,7 @@ public:
 
   int maxAirSupply() const override { return kTotalAirSupply; }
   bool canBreatheUnderwater() const override { return true; }
-  bool isPushedByFluid() const { return false; }
+  bool isPushedByFluid() const override { return false; }
   bool canBeSeenAsEnemy() const override {
     return !isPlayingDead() && Animal::canBeSeenAsEnemy();
   }
@@ -388,6 +384,8 @@ public:
   void tick(World &world) override;
   void aiStep(World &world) override;
   void travel(World &world, Vec3 input) override;
+  void serverAiStep(World &world) override;
+  bool doHurtTarget(World &world, Entity &target) override;
 
   using Animal::finalizeSpawn;
   SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
@@ -398,6 +396,8 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void usePlayerItem(World &world, ServerPlayer &player,
+                     const ItemStack &held) override;
   void registerGoals() override;
   std::unique_ptr<MoveControl> createMoveControl() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;

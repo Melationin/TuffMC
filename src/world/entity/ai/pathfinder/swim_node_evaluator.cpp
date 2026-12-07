@@ -53,13 +53,29 @@ constexpr int stepZ(Direction d) noexcept {
 
 /// 对应 26.1 `BlockStateBase.isPathfindable(PathComputationType.WATER)`。
 bool isPathfindableWater(const BlockState &state) {
-  const Block &block = state.block();
-  if (block.isDoor() || block.isMovingPiston()) {
+  if (state.is(Blocks::POWDER_SNOW)) {
+    return true;
+  }
+  if (!fluidHasTag(fluidStateOf(state).getType(), FluidTag::Water)) {
     return false;
   }
-  const FluidState fluid = fluidStateOf(state);
-  return fluidHasTag(fluid.getType(), FluidTag::Water) &&
-         stateCollisionKindId(state.id()) != BlockCollisionKind::FullCube;
+
+  // Water-pathfinding overrides on waterlogged blocks in Java 26.1.
+  const Block &block = state.block();
+  const std::string_view name = state.nameView();
+  return !(block.isStairs() || block.isDoor() || block.isFence() ||
+           block.isFenceGate() || block.isWall() || block.isChest() ||
+           block.isIronBars() || state.is(Blocks::ENDER_CHEST) ||
+           state.is(Blocks::DRIED_GHAST) || state.is(Blocks::SEA_PICKLE) ||
+           state.is(Blocks::CONDUIT) || state.is(Blocks::CAMPFIRE) ||
+           state.is(Blocks::SOUL_CAMPFIRE) || state.is(Blocks::SCULK_SENSOR) ||
+           state.is(Blocks::CALIBRATED_SCULK_SENSOR) ||
+           state.is(Blocks::LIGHTNING_ROD) || state.is(Blocks::POINTED_DRIPSTONE) ||
+           state.is(Blocks::DECORATED_POT) || state.is(Blocks::HEAVY_CORE) ||
+           state.is(Blocks::LANTERN) || name.ends_with("_lantern") ||
+           name.ends_with("_lightning_rod") || name.ends_with("_chain") ||
+           name.ends_with("_wall_hanging_sign") || name.ends_with("_bars") ||
+           name.ends_with("_pane"));
 }
 
 } // namespace

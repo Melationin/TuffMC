@@ -693,27 +693,6 @@ void AbstractFish::travel(World &world, Vec3 input) {
   WaterAnimal::travel(world, input);
 }
 
-void AbstractFish::handleAirSupply(World &world, int preTickAirSupply) {
-  if (isAlive() && !isInWater()) {
-    const int next = preTickAirSupply - 1;
-    setAirSupply(next);
-    if (next <= kDrowningDamageIntervalStop) {
-      setAirSupply(0);
-      hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 2.0f);
-    }
-  } else {
-    setAirSupply(maxAirSupply());
-  }
-}
-
-void AbstractFish::tick(World &world) {
-  const int preTickAirSupply = airSupply();
-  WaterAnimal::tick(world);
-  if (!isRemoved()) {
-    handleAirSupply(world, preTickAirSupply);
-  }
-}
-
 void AbstractFish::aiStep(World &world) {
   if (!isInWater() && onGround && verticalCollision) {
     addDeltaMovement(
@@ -741,26 +720,41 @@ bool AbstractFish::interact(World &world, ServerPlayer &player) {
     if (bucketId.empty())
       return WaterAnimal::interact(world, player);
 
-    ItemStack bucket = itemStack(std::string(bucketId), 1);
-    if (customName().has_value() && !customName()->empty())
-      bucket = withItemCustomName(std::move(bucket), *customName());
-    if (player.creative) {
-      if (player.onItemPickup)
-        (void)player.onItemPickup(bucket);
-    } else {
-      ItemStack updated = held;
-      --updated.count;
-      if (updated.count <= 0) {
-        player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
-      } else {
-        player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
-        const int accepted =
-            player.onItemPickup ? player.onItemPickup(bucket) : 0;
-        if (accepted <= 0)
-          world.spawnItemAt(player.position, std::string(bucket.id()),
-                            bucket.count);
-      }
+    ItemComponentData components;
+    if (const auto *salmon = dynamic_cast<const Salmon *>(this)) {
+      components.extraComponents.emplace(
+          "minecraft:salmon/size",
+          entity_nbt::strTag(salmonNameForVariant(salmon->variantId())));
+    } else if (const auto *tropical =
+                   dynamic_cast<const TropicalFish *>(this)) {
+      static constexpr std::string_view patterns[]{
+          "kob",     "sunstreak", "snooper", "dasher",
+          "brinely", "spotty",    "flopper", "stripey",
+          "glitter", "blockfish", "betty",   "clayfish"};
+      static constexpr std::string_view colors[]{
+          "white", "orange", "magenta",    "light_blue", "yellow", "lime",
+          "pink",  "gray",   "light_gray", "cyan",       "purple", "blue",
+          "brown", "green",  "red",        "black"};
+      const auto packed =
+          static_cast<std::uint32_t>(tropical->getPackedVariant());
+      const auto patternIndex = std::min((packed >> 8) & 0xffU, 5U);
+      components.extraComponents.emplace(
+          "minecraft:tropical_fish/pattern",
+          entity_nbt::strTag(patterns[(packed & 1U) * 6U + patternIndex]));
+      components.extraComponents.emplace(
+          "minecraft:tropical_fish/base_color",
+          entity_nbt::strTag(colors[(packed >> 16) & 0x0fU]));
+      components.extraComponents.emplace(
+          "minecraft:tropical_fish/pattern_color",
+          entity_nbt::strTag(colors[(packed >> 24) & 0x0fU]));
     }
+    auto bucket =
+        withItemComponents(itemStack(bucketId), std::move(components));
+    giveAquaticMobBucket(world, player,
+                         makeAquaticMobBucket(*this, std::move(bucket),
+                                              nbt::Tag::makeCompound()));
+    world.playEntitySound("minecraft:item.bucket.fill_fish",
+                          SoundSource::Neutral, *this, 1.0f, 1.0f);
     discard();
     return true;
   }
@@ -1173,27 +1167,6 @@ Squid::Squid(std::string_view typeId) : AgeableWaterCreature(typeId) {
 void Squid::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<SquidRandomMovementGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<SquidFleeGoal>(*this));
-}
-
-void Squid::handleAirSupply(World &world, int preTickAirSupply) {
-  if (isAlive() && !isInWater()) {
-    const int next = preTickAirSupply - 1;
-    setAirSupply(next);
-    if (next <= kDrowningDamageIntervalStop) {
-      setAirSupply(0);
-      hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 2.0f);
-    }
-  } else {
-    setAirSupply(maxAirSupply());
-  }
-}
-
-void Squid::tick(World &world) {
-  const int preTickAirSupply = airSupply();
-  AgeableWaterCreature::tick(world);
-  if (!isRemoved()) {
-    handleAirSupply(world, preTickAirSupply);
-  }
 }
 
 void Squid::aiStep(World &world) {
@@ -1676,24 +1649,22 @@ std::shared_ptr<AgeableMob> Axolotl::getBreedOffspring(World &world,
 bool Axolotl::interact(World &world, ServerPlayer &player) {
   const ItemStack &held = player.getItemBySlot(EquipmentSlot::MainHand);
   if (isAlive() && !held.empty() && held.is(Items::WATER_BUCKET)) {
-    setFromBucket(true);
-    ItemStack bucket(Items::AXOLOTL_BUCKET, 1);
-    if (!player.creative) {
-      ItemStack updated = held;
-      --updated.count;
-      if (updated.count <= 0) {
-        player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
-      } else {
-        player.setItemSlot(EquipmentSlot::MainHand, std::move(updated));
-        const int accepted =
-            player.onItemPickup ? player.onItemPickup(bucket) : 0;
-        if (accepted <= 0) {
-          world.spawnItemAt(player.position, "minecraft:axolotl_bucket", 1);
-        }
-      }
-    } else if (player.onItemPickup) {
-      (void)player.onItemPickup(bucket);
-    }
+    auto data = nbt::Tag::makeCompound();
+    entity_nbt::addTag(data, "Age", entity_nbt::intTag(3, getAge()));
+    entity_nbt::addTag(data, "AgeLocked", entity_nbt::intTag(1, isAgeLocked()));
+    static constexpr std::string_view variants[]{"lucy", "wild", "gold", "cyan",
+                                                 "blue"};
+    const int variantId = std::clamp(static_cast<int>(variant()), 0, 4);
+    entity_nbt::addTag(data, "Variant", entity_nbt::intTag(3, variantId));
+    ItemComponentData components;
+    components.extraComponents.emplace(
+        "minecraft:axolotl/variant",
+        entity_nbt::strTag(variants[static_cast<std::size_t>(variantId)]));
+    auto bucket = withItemComponents(ItemStack(Items::AXOLOTL_BUCKET, 1),
+                                     std::move(components));
+    giveAquaticMobBucket(
+        world, player,
+        makeAquaticMobBucket(*this, std::move(bucket), std::move(data)));
     world.playSound("minecraft:item.bucket.fill_axolotl", SoundSource::Neutral,
                     position, 1.0f, 1.0f);
     discard();
@@ -1702,19 +1673,52 @@ bool Axolotl::interact(World &world, ServerPlayer &player) {
   return Animal::interact(world, player);
 }
 
+void Axolotl::usePlayerItem(World &world, ServerPlayer &player,
+                            const ItemStack &held) {
+  if (!held.is(Items::TROPICAL_FISH_BUCKET)) {
+    Animal::usePlayerItem(world, player, held);
+  } else if (!player.creative) {
+    giveAquaticMobBucket(world, player, ItemStack(Items::WATER_BUCKET, 1));
+  }
+}
+
+void Axolotl::serverAiStep(World &world) {
+  if (isPlayingDead()) {
+    navigation().stop();
+    moveControl().setWait();
+    setTarget(nullptr);
+    setSpeed(0.0f);
+    xxa = yya = zza = 0.0f;
+    jumping = false;
+    return;
+  }
+  Animal::serverAiStep(world);
+}
+
+bool Axolotl::doHurtTarget(World &world, Entity &target) {
+  return !isPlayingDead() && Animal::doHurtTarget(world, target);
+}
+
 bool Axolotl::hurtServer(World &world, const DamageSource &source,
                          float damage) {
   const float currentHp = health();
-  if (!isNoAi() && world.random.nextInt(3) == 0 &&
-      (static_cast<float>(world.random.nextInt(3)) < damage ||
-       currentHp / maxHealth() < 0.5f) &&
-      damage < currentHp && isInWater() &&
+  const bool shouldPlayDead =
+      !isNoAi() && !isPlayingDead() && damage > 0.0f && damage < currentHp &&
+      isInWater(world) &&
       (source.causingEntity != nullptr || source.directEntity != nullptr) &&
-      !isPlayingDead()) {
+      world.random.nextInt(3) == 0 &&
+      (static_cast<float>(world.random.nextInt(3)) < damage ||
+       currentHp / maxHealth() < 0.5f);
+  const bool hurt = Animal::hurtServer(world, source, damage);
+  if (hurt && isAlive() && shouldPlayDead) {
     playDeadTicks_ = kTotalPlayDeadTime;
     setPlayingDead(true);
+    navigation().stop();
+    setTarget(nullptr);
+    addEffect(
+        MobEffectInstance{MobEffectId::Regeneration, kTotalPlayDeadTime, 0});
   }
-  return Animal::hurtServer(world, source, damage);
+  return hurt;
 }
 
 void Axolotl::tick(World &world) {
@@ -1738,7 +1742,10 @@ void Axolotl::tick(World &world) {
 }
 
 void Axolotl::aiStep(World &world) {
-  if (playDeadTicks_ > 0) {
+  if (isNoAi() || !isInWater(world)) {
+    playDeadTicks_ = 0;
+    setPlayingDead(false);
+  } else if (playDeadTicks_ > 0) {
     --playDeadTicks_;
     if (playDeadTicks_ == 0)
       setPlayingDead(false);
@@ -1747,6 +1754,8 @@ void Axolotl::aiStep(World &world) {
 }
 
 void Axolotl::travel(World &world, Vec3 input) {
+  if (isPlayingDead())
+    input = {};
   if (isEffectiveAi() && isInWater()) {
     moveRelative(static_cast<float>(attributeValue(AttributeId::MovementSpeed)) *
                      0.1f,

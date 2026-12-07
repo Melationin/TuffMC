@@ -1,4 +1,5 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -1237,6 +1238,7 @@ void testAquaticAndFluidCheckSpawnObstruction() {
 }
 
 void testSignedOverflowRegressions();
+void testSpawningP1Regressions();
 
 } // namespace
 
@@ -1275,6 +1277,7 @@ int main(int argc, char **argv) {
     std::cout << "mob_spawning protocol_skipped=1" << std::endl;
 #endif
     testSignedOverflowRegressions();
+    testSpawningP1Regressions();
     std::cout << "mob spawning tests passed\n";
     return 0;
   } catch (const std::exception &error) {
@@ -1428,6 +1431,166 @@ void testSignedOverflowRegressions() {
   testExtremeWanderingTraderData();
   testExtremeMerchantOffer();
   testExtremeSlimeSize();
+}
+
+void testActiveSpawnBorderAndDragonPlacement() {
+  World world;
+  world.loadChunk(2, 0);
+  world.loadChunk(3, 0);
+  const Pos inside{40, 64, 8};
+  const Pos outside{48, 64, 8};
+  for (const Pos pos : {inside, outside})
+    world.setBlock(pos.relative(Direction::Down), Blocks::STONE.defaultState());
+  world.worldBorder().setCenter(40.0, 8.0);
+  world.worldBorder().setSize(16.0);
+
+  const auto *dragon = entityType("minecraft:ender_dragon");
+  require(dragon && SpawnPlacements::instance().placementType(*dragon) ==
+                        SpawnPlacementType::OnGround,
+          "ender dragon must use ground placement");
+  require(isSpawnPositionOk(world, inside, *dragon),
+          "supported position inside the moved border should pass placement");
+  require(!isSpawnPositionOk(world, outside, *dragon),
+          "ground placement rejects the exclusive border edge");
+  require(!isSpawnPositionOk(world, inside.relative(Direction::Up), *dragon),
+          "dragon placement rejects unsupported air");
+  world.worldBorder().setSize(18.0);
+  require(isSpawnPositionOk(world, outside, *dragon),
+          "widening the border makes the adjacent block eligible");
+  require(worldgen_ns::canSpawnEntitiesInChunk(world, 2, 0) &&
+              !worldgen_ns::canSpawnEntitiesInChunk(world, 3, 0),
+          "natural spawning must check both corners against the active border");
+  require(!worldgen_ns::isRightDistanceToPlayerAndSpawnPoint(
+              world, 2, 0, outside, 625.0),
+          "a pack cannot drift into an out-of-border neighboring chunk");
+}
+
+void testPatrolClockAndNeighboringChunks() {
+  World world;
+  world.setDifficulty(Difficulty::Normal);
+  world.setSkyDarken(0);
+  spawnPlayer(world, {0.5, 64.0, 0.5});
+  // Seed 3 selects (37, -42), whose +/-10 block footprint crosses six chunks.
+  for (int x = 1; x <= 2; ++x) {
+    for (int z = -4; z <= -2; ++z) {
+      if (x != 1 || z != -4)
+        world.loadChunk(x, z);
+    }
+  }
+  world.setBlock({37, 63, -42}, Blocks::STONE.defaultState());
+  world.setGameTime(150000);
+  world.setDayTime(120000);
+  const auto attempt = [&] {
+    worldgen_ns::PatrolSpawner spawner;
+    worldgen_ns::CustomSpawnerStats stats;
+    world.random.setSeed(3);
+    spawner.tick(world, true, stats);
+    return stats;
+  };
+  require(attempt().patrolChunksRejected == 1,
+          "a missing diagonal patrol chunk prevents the attempt");
+  world.loadChunk(1, -4);
+  world.setDayTime(119999);
+  require(attempt().patrolPillagers == 0,
+          "the patrol gate uses the Overworld clock before tick 120000");
+  world.setDayTime(120000);
+  require(attempt().patrolPillagers > 0,
+          "patrols are allowed at Overworld clock tick 120000");
+}
+
+void testCatNeighboringChunksAndSiegeReset() {
+  World world;
+  spawnPlayer(world, {0.5, 64.0, 0.5});
+  // Seed 0 selects (12, -31). Leave one diagonally adjacent chunk unloaded.
+  world.loadChunk(0, -2);
+  world.loadChunk(0, -3);
+  world.loadChunk(1, -2);
+  const auto attempt = [&] {
+    worldgen_ns::CatSpawner spawner;
+    worldgen_ns::CustomSpawnerStats stats;
+    world.random.setSeed(0);
+    spawner.tick(world, false, stats);
+    return stats;
+  };
+  require(attempt().catChunksRejected == 1,
+          "cat spawns require their full chunk rectangle at negative Z");
+  world.loadChunk(1, -3);
+  require(attempt().catPlacementRejected == 1,
+          "with all chunks ready, a cat attempt proceeds to ground placement");
+
+  world.setSkyDarken(11);
+  world.setDayTime(18001);
+  worldgen_ns::VillageSiege siege;
+  worldgen_ns::CustomSpawnerStats stats;
+  siege.setSiegeStateForTesting(worldgen_ns::VillageSiege::State::SiegeTonight);
+  siege.setHasSetupSiegeForTesting(true);
+  siege.tick(world, false, stats);
+  siege.tick(world, true, stats);
+  require(siege.siegeState() == worldgen_ns::VillageSiege::State::SiegeDone &&
+              !siege.hasSetupSiege(),
+          "turning off enemy spawning clears the siege during the same night");
+}
+
+void testTraderLlamaUsesGroundPlacement() {
+  World world;
+  world.rules.spawnWanderingTraders = true;
+  spawnPlayer(world, {0.5, 64.0, 0.5});
+  // Seed 2 selects (-5, -27) for the trader. This is the only supported column.
+  world.loadChunk(-1, -2);
+  world.setBlock({-5, 63, -27}, Blocks::STONE.defaultState());
+  worldgen_ns::WanderingTraderSpawner spawner;
+  spawner.setTickDelayForTesting(1);
+  spawner.setSpawnDelayForTesting(1);
+  spawner.setSpawnChanceForTesting(100);
+  world.random.setSeed(2);
+  worldgen_ns::CustomSpawnerStats stats;
+  spawner.tick(world, false, stats);
+  require(stats.traderSuccesses == 1,
+          "trader must spawn on the supported column");
+  for (const auto &entity : world.entities) {
+    if (entity->typeName() == "minecraft:trader_llama") {
+      require(entity->blockPosition() == Pos{-5, 64, -27},
+              "trader llama must use the trader's heightmap and ground check");
+    }
+  }
+}
+
+void testOcelotGenerationObstruction() {
+  const auto spawn = [](const Block &floor, int floorY) {
+    worldgen_ns::BiomeSpawnSettings settings;
+    settings.creatureSpawnProbability = 0.5f;
+    settings.spawners[mobCategoryIndex(MobCategory::Creature)] = {
+        {"minecraft:ocelot", 1, 1, 1}};
+    const auto &step = worldgen_ns::ChunkPyramid::generationPyramid().getStepTo(
+        worldgen_ns::ChunkStatusId::Spawn);
+    const int radius = step.directDependencies().getRadius();
+    const auto stride = static_cast<std::size_t>(2 * radius + 1);
+    worldgen_ns::ProtoChunk chunk(ChunkTicketPos{0, 0}, -64, 384);
+    std::vector<BaseChunk *> cache(stride * stride, nullptr);
+    cache[cache.size() / 2] = &chunk;
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z)
+        chunk.setBlockState(x, floorY, z, floor.defaultState(), 0);
+    }
+    worldgen_ns::WorldGenRegion region(step, chunk, std::move(cache), radius, 0);
+    worldgen_ns::LegacyRandomSource random(240722931411572LL);
+    return worldgen_ns::spawnMobsForChunkGeneration(
+        region, nullptr, settings, ChunkTicketPos{0, 0}, random, true);
+  };
+  require(spawn(Blocks::GRASS_BLOCK, 62) > 0,
+          "ocelot generation accepts grass at sea level");
+  require(spawn(Blocks::GRASS_BLOCK, 61) == 0,
+          "ocelot generation rejects grass below sea level");
+  require(spawn(Blocks::STONE, 62) == 0,
+          "ocelot generation rejects bright stone at sea level");
+}
+
+void testSpawningP1Regressions() {
+  testActiveSpawnBorderAndDragonPlacement();
+  testPatrolClockAndNeighboringChunks();
+  testCatNeighboringChunksAndSiegeReset();
+  testTraderLlamaUsesGroundPlacement();
+  testOcelotGenerationObstruction();
 }
 
 } // namespace

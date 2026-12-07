@@ -19,6 +19,7 @@ public:
   bool hurt(World &world, DamageKind kind, float damage) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
+  void kill(World &world) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -31,6 +32,10 @@ public:
   std::optional<Pos> beamTarget;
   bool showBottom = true;
   int time = 0;
+
+private:
+  void onDestroyedBy(World &world, const DamageSource &source);
+  bool destructionNotified_ = false;
 };
 
 } // namespace tuff

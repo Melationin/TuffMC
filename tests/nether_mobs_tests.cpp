@@ -1,12 +1,18 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -738,6 +744,8 @@ void testHoglinBehavior() {
   }
 }
 
+void testHostileAuditRegressions();
+
 } // namespace
 
 int main() {
@@ -748,6 +756,379 @@ int main() {
   testZombifiedPiglinBehavior();
   testStriderBehavior();
   testHoglinBehavior();
+  testHostileAuditRegressions();
   std::cout << "nether_mobs_tests passed\n";
   return 0;
 }
+
+namespace {
+
+std::shared_ptr<Mob> findMob(World &world, std::string_view type) {
+  for (const auto &entity : world.entities) {
+    if (!entity->isRemoved() && entity->typeName() == type)
+      return std::dynamic_pointer_cast<Mob>(entity);
+  }
+  return nullptr;
+}
+
+int countItems(const World &world, std::string_view type) {
+  int count = 0;
+  for (const auto &entity : world.entities) {
+    const auto *item = dynamic_cast<const ItemEntity *>(entity.get());
+    if (item && !item->isRemoved() && item->item.id() == type)
+      count += item->item.count;
+  }
+  return count;
+}
+
+void testHostileConversions() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -6, 6, 63, -6, 6);
+
+  auto skeleton = std::make_shared<Skeleton>();
+  skeleton->setPos({0.5, 64.0, 0.5});
+  auto save = nbt::Tag::makeCompound();
+  save.asCompound().put("StrayConversionTime", nbt::Tag::makeInt(0));
+  skeleton->readAdditionalSaveData(save);
+  skeleton->setCustomName("Frost");
+  skeleton->setPersistenceRequired();
+  skeleton->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::BOW, 1));
+  skeleton->setGuaranteedDrop(EquipmentSlot::MainHand);
+  skeleton->setCanPickUpLoot(true);
+  world.addEntity(skeleton);
+  skeleton->isInPowderSnow = true;
+  skeleton->tick(world);
+  auto stray = findMob(world, "minecraft:stray");
+  N1_CHECK(skeleton->isRemoved() && stray);
+  N1_CHECK(stray->getItemBySlot(EquipmentSlot::MainHand).is(Items::BOW));
+  N1_CHECK(stray->dropChance(EquipmentSlot::MainHand) == 2.0f);
+  N1_CHECK(stray->canPickUpLoot() && stray->isPersistenceRequired());
+  N1_CHECK(stray->customName() == "Frost");
+
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos({3.5, 64.0, 3.5});
+  fillBox(world, Blocks::WATER.defaultState(), 2, 4, 64, 66, 2, 4);
+  save = nbt::Tag::makeCompound();
+  save.asCompound().put("InWaterTime", nbt::Tag::makeInt(599));
+  zombie->readAdditionalSaveData(save);
+  zombie->setCustomName("Sunken");
+  zombie->setPersistenceRequired();
+  zombie->setBaby(true);
+  zombie->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::SHIELD, 1));
+  world.addEntity(zombie);
+  zombie->updateFluidInteraction(world);
+  N1_CHECK(zombie->isEyeInWater());
+  zombie->tick(world);
+  save = nbt::Tag::makeCompound();
+  zombie->addAdditionalSaveData(save);
+  const auto *conversion = save.asCompound().get("DrownedConversionTime");
+  N1_CHECK(conversion && conversion->asNumber() == 300);
+  save.asCompound().put("DrownedConversionTime", nbt::Tag::makeInt(0));
+  zombie->readAdditionalSaveData(save);
+  zombie->tick(world);
+  auto drowned = findMob(world, "minecraft:drowned");
+  N1_CHECK(zombie->isRemoved() && drowned);
+  N1_CHECK(drowned->getItemBySlot(EquipmentSlot::OffHand).is(Items::SHIELD));
+  N1_CHECK(drowned->isBaby() && drowned->isPersistenceRequired());
+  N1_CHECK(drowned->customName() == "Sunken");
+}
+
+void testCreeperCloudAndSlimeSplit() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -6, 6, 63, -6, 6);
+  world.rules.mobGriefing = false;
+  auto creeper = std::make_shared<Creeper>();
+  creeper->setPos({0.5, 64.0, 0.5});
+  creeper->addEffect(MobEffectInstance{MobEffectId::Speed, 400, 1});
+  creeper->setMaxSwell(1);
+  creeper->ignite();
+  world.addEntity(creeper);
+  creeper->tick(world);
+  N1_CHECK(creeper->isRemoved());
+  const AreaEffectCloud *cloud = nullptr;
+  for (const auto &entity : world.entities) {
+    if (const auto *candidate = dynamic_cast<const AreaEffectCloud *>(entity.get()))
+      cloud = candidate;
+  }
+  N1_CHECK(cloud && cloud->radius() == 2.5f && cloud->waitTime() == 10);
+  N1_CHECK(cloud->duration() == 300 && cloud->potionDurationScale() == 0.25f);
+  const auto &effects = cloud->potionContentsData().potionCustomEffects;
+  N1_CHECK(effects.size() == 1 && effects.front().effect == MobEffectId::Speed);
+
+  auto live = std::make_shared<Slime>();
+  live->setSize(2, true);
+  world.addEntity(live);
+  live->discard();
+  N1_CHECK(!findMob(world, "minecraft:slime"));
+
+  auto magma = std::make_shared<MagmaCube>();
+  magma->setPos({3.5, 64.0, 3.5});
+  magma->setSize(4, true);
+  magma->setNoAi(true);
+  magma->setInvulnerable(true);
+  magma->setPersistenceRequired();
+  magma->setCustomName("Split");
+  magma->commandTags.insert("inherited");
+  magma->addEffect(MobEffectInstance{MobEffectId::Speed, 300});
+  world.addEntity(magma);
+  magma->setHealth(0.0f);
+  magma->discard();
+  int children = 0;
+  for (const auto &entity : world.entities) {
+    const auto *child = dynamic_cast<const MagmaCube *>(entity.get());
+    if (!child || child->isRemoved())
+      continue;
+    ++children;
+    N1_CHECK(child->size == 2 && child->customName() == "Split");
+    N1_CHECK(child->isNoAi() && child->isPersistenceRequired());
+    N1_CHECK(child->isInvulnerable() && child->hasEffect(MobEffectId::Speed));
+    N1_CHECK(child->commandTags.contains("inherited"));
+  }
+  N1_CHECK(children >= 2 && children <= 4);
+}
+
+void testPiglinBarterAndNetherConversions() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+  auto player = spawnPlayer(world, {-3.5, 64.0, 0.5});
+  auto piglin = std::make_shared<Piglin>();
+  piglin->setPos({0.5, 64.0, 0.5});
+  world.addEntity(piglin);
+  N1_CHECK(piglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 4)).empty());
+  piglin->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::ARROW, 1));
+  piglin->setItemSlot(EquipmentSlot::Body, ItemStack(Items::SADDLE, 1));
+  piglin->setGuaranteedDrop(EquipmentSlot::Body);
+  player->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::GOLD_INGOT, 2));
+  N1_CHECK(piglin->interact(world, *player));
+  N1_CHECK(player->getItemBySlot(EquipmentSlot::OffHand).count == 1);
+  N1_CHECK(countItems(world, "minecraft:arrow") == 1);
+  static_cast<AbstractPiglin &>(*piglin).finishConversion(world);
+  auto zombified = findMob(world, "minecraft:zombified_piglin");
+  N1_CHECK(piglin->isRemoved() && zombified);
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 1);
+  N1_CHECK(countItems(world, "minecraft:gold_nugget") == 4);
+  N1_CHECK(zombified->getItemBySlot(EquipmentSlot::OffHand).empty());
+  N1_CHECK(zombified->getItemBySlot(EquipmentSlot::Body).is(Items::SADDLE));
+  N1_CHECK(zombified->dropChance(EquipmentSlot::Body) == 2.0f);
+  N1_CHECK(zombified->canPickUpLoot());
+
+  auto hoglin = std::make_shared<Hoglin>();
+  hoglin->setPos({4.5, 64.0, 0.5});
+  hoglin->onGround = true;
+  hoglin->setCanPickUpLoot(true);
+  hoglin->setItemSlot(EquipmentSlot::Saddle, ItemStack(Items::SADDLE, 1));
+  hoglin->setDropChance(EquipmentSlot::Saddle, 0.75f);
+  world.addEntity(hoglin);
+  hoglin->setTarget(player);
+  const Pos fungus{5, 64, 0};
+  world.setBlock(fungus, Blocks::WARPED_FUNGUS.defaultState(), 18);
+  hoglin->tick(world);
+  N1_CHECK(hoglin->nearestRepellent() == fungus);
+  N1_CHECK(!hoglin->getTarget() && !hoglin->canAttack(world, *player));
+  hoglin->setTimeInOverworld(Hoglin::kConversionTime);
+  hoglin->customServerAiStep(world);
+  auto zoglin = findMob(world, "minecraft:zoglin");
+  N1_CHECK(hoglin->isRemoved() && zoglin);
+  N1_CHECK(zoglin->getItemBySlot(EquipmentSlot::Saddle).is(Items::SADDLE));
+  N1_CHECK(zoglin->dropChance(EquipmentSlot::Saddle) == 0.75f);
+  N1_CHECK(!zoglin->canPickUpLoot());
+}
+
+void testWallShulkerAndDragonWings() {
+  World world;
+  loadArea(world, 0, 3, 0, 1);
+  world.setBlock({0, 64, 0}, Blocks::STONE.defaultState(), 18);
+  auto shulker = std::make_shared<Shulker>();
+  shulker->setPos(1.5, 64.0, 0.5);
+  shulker->setAttachFace(Direction::West);
+  shulker->setNoAi(true);
+  world.addEntity(shulker);
+  const Aabb extension{2.5, 64.2, 0.2, 2.8, 64.8, 0.8};
+  const Entity &base = *shulker;
+  N1_CHECK(!base.boundingBox().intersects(extension));
+  shulker->setRawPeekAmount(100);
+  for (int i = 0; i < 20; ++i)
+    shulker->tick(world);
+  N1_CHECK(base.boundingBox().intersects(extension));
+  N1_CHECK(base.boundingBox().maxY - base.boundingBox().minY == 1.0);
+  const auto hits = world.entitiesIn(extension);
+  N1_CHECK(std::find(hits.begin(), hits.end(), shulker.get()) != hits.end());
+  shulker->setAttachFace(Direction::Up);
+  N1_CHECK(base.boundingBox().minY == 63.0);
+  N1_CHECK(!base.boundingBox().intersects(extension));
+
+  EnderDragon dragon;
+  int wings = 0;
+  for (const auto *part : dragon.subEntities()) {
+    if (part->partName() != "wing")
+      continue;
+    ++wings;
+    N1_CHECK(part->dimensions().width == 4.0f);
+    N1_CHECK(part->dimensions().height == 2.0f);
+  }
+  N1_CHECK(wings == 2);
+}
+
+void testPillagerChargedProjectiles() {
+  World world;
+  world.difficulty = Difficulty::Hard;
+  auto pillager = std::make_shared<Pillager>();
+  auto target = createMob(world, "minecraft:cow");
+  target->setPos({8.0, 0.0, 0.0});
+  world.addEntity(pillager);
+  world.addEntity(target);
+
+  ItemStack crossbow(Items::CROSSBOW, 1);
+  ItemComponentData components;
+  components.enchantments.emplace("minecraft:multishot", 1);
+  crossbow = withItemComponents(std::move(crossbow), std::move(components));
+  ItemUseParams load{};
+  load.findOrConsumeProjectile = [](bool) {
+    return std::optional<ItemStack>{ItemStack(Items::SPECTRAL_ARROW, 1)};
+  };
+  N1_CHECK(releaseUsingItem(world, crossbow, load, 25).consumesAction());
+  pillager->setItemSlot(EquipmentSlot::OffHand, crossbow);
+  pillager->performRangedAttack(world, *target, 1.0f);
+  std::vector<double> fan;
+  for (const auto &entity : world.entities) {
+    if (const auto *arrow = dynamic_cast<const SpectralArrow *>(entity.get()))
+      fan.push_back(arrow->deltaMovement.z);
+  }
+  N1_CHECK(fan.size() == 3);
+  N1_CHECK((fan[1] - fan[0]) * (fan[2] - fan[0]) < 0.0);
+  const auto &spent = pillager->getItemBySlot(EquipmentSlot::OffHand);
+  N1_CHECK(spent.components && spent.components->chargedProjectiles.empty());
+
+  ItemComponentData piercing;
+  piercing.enchantments.emplace("minecraft:piercing", 1);
+  piercing.chargedProjectiles.emplace_back(Items::ARROW, 1);
+  pillager->setItemSlot(EquipmentSlot::MainHand,
+                        withItemComponents(ItemStack(Items::CROSSBOW, 1),
+                                           std::move(piercing)));
+  pillager->performRangedAttack(world, *target, 1.0f);
+  const auto *arrow = dynamic_cast<const Arrow *>(world.entities.back().get());
+  N1_CHECK(arrow && arrow->pierceLevel() == 1);
+}
+
+void testDelayedZombifiedPiglinAlert() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -2, 2);
+  fillBox(world, Blocks::STONE.defaultState(), -2, -2, 64, 66, -2, 2);
+  auto caller = std::make_shared<ZombifiedPiglin>();
+  auto ally = std::make_shared<ZombifiedPiglin>();
+  caller->setPos({0.5, 64.0, 0.5});
+  ally->setPos({-4.5, 64.0, 0.5});
+  world.addEntity(caller);
+  world.addEntity(ally);
+  auto player = spawnPlayer(world, {4.5, 64.0, 0.5});
+  N1_CHECK(!caller->hasLineOfSight(world, *ally));
+  caller->setTarget(player);
+  for (int i = 0; i < 80; ++i)
+    caller->customServerAiStep(world);
+  N1_CHECK(!ally->getTarget());
+  for (int i = 80; i <= 120 && !ally->getTarget(); ++i)
+    caller->customServerAiStep(world);
+  N1_CHECK(ally->getTarget() == player);
+}
+
+void testEndermanCleanWaterDamage() {
+  World world;
+  auto enderman = std::make_shared<Enderman>();
+  enderman->setPos({0.5, 64.0, 0.5});
+  const float health = enderman->health();
+  ThrownPotion potion;
+  const auto damage = DamageSource::fromKind(DamageKind::Magic, nullptr, &potion);
+  N1_CHECK(!enderman->hurtServer(world, damage, 1.0f));
+  N1_CHECK(enderman->health() == health);
+  potion.setWater(true);
+  N1_CHECK(enderman->hurtServer(world, damage, 1.0f));
+  N1_CHECK(enderman->health() == health - 1.0f);
+}
+
+class SonicBoomTarget final : public Monster {
+public:
+  SonicBoomTarget() : Monster("minecraft:zombie") {}
+
+  bool hurtServer(World &, const DamageSource &source, float amount) override {
+    if (source.kind == DamageKind::SonicBoom) {
+      sonicDamage = amount;
+      sonicSource = source;
+    }
+    return true;
+  }
+
+  float sonicDamage = 0.0f;
+  DamageSource sonicSource;
+};
+
+void testWardenTargetingAngerAndSonicBoom() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -10, 10, 63, -10, 10);
+  world.worldBorder().setSize(32.0);
+  auto warden = std::make_shared<Warden>();
+  warden->setPos({0.5, 64.0, 0.5});
+  world.addEntity(warden);
+  auto target = std::make_shared<SonicBoomTarget>();
+  target->setPos({8.5, 64.0, 0.5});
+  world.addEntity(target);
+
+  target->setInvulnerable(true);
+  warden->increaseAngerAt(&world, target.get(), 50, false);
+  N1_CHECK(!warden->canTargetEntity(target.get()));
+  N1_CHECK(warden->angerManagement().getAngerFor(*target) == 0);
+  target->setInvulnerable(false);
+  world.worldBorder().setSize(8.0);
+  N1_CHECK(!warden->canTargetEntity(target.get()));
+  world.worldBorder().setSize(32.0);
+  auto &scoreboard = world.scoreboard();
+  N1_CHECK(scoreboard.addPlayerTeam("allies"));
+  const auto wardenName = PlayerDataStorage::formatUuid(warden->uuid);
+  const auto targetName = PlayerDataStorage::formatUuid(target->uuid);
+  N1_CHECK(scoreboard.addPlayerToTeam(wardenName, "allies"));
+  N1_CHECK(scoreboard.addPlayerToTeam(targetName, "allies"));
+  N1_CHECK(!warden->canTargetEntity(target.get()));
+  N1_CHECK(scoreboard.removePlayerFromTeam(targetName));
+  N1_CHECK(warden->canTargetEntity(target.get()));
+
+  auto &anger = warden->angerManagement();
+  warden->increaseAngerAt(&world, target.get(), 50, false);
+  const auto targetUuid = target->uuid;
+  N1_CHECK(world.detachEntityForDimensionTransfer(target));
+  target.reset();
+  anger.tick(world);
+  N1_CHECK(anger.suspects().empty() && anger.angerByUuid().size() == 1);
+  N1_CHECK(anger.angerByUuid().front() == AngerManagement::UuidAngerPair(targetUuid, 49));
+  anger.tick(world);
+  N1_CHECK(anger.angerByUuid().front().second == 48);
+  target = std::make_shared<SonicBoomTarget>();
+  target->uuid = targetUuid;
+  target->setPos({8.5, 64.0, 0.5});
+  world.addEntity(target);
+  anger.tick(world);
+  anger.tick(world);
+  N1_CHECK(anger.angerByUuid().empty() && anger.getAngerFor(*target) == 46);
+
+  warden->increaseAngerAt(&world, target.get(), 100, false);
+  warden->setAttackTarget(target);
+  warden->brain().eraseMemory(MemoryModuleType::SonicBoomCooldown);
+  for (int i = 0; i < 50 && target->sonicDamage == 0.0f; ++i)
+    warden->customServerAiStep(world);
+  N1_CHECK(target->sonicDamage == 10.0f);
+  N1_CHECK(target->sonicSource.causingEntity == warden.get());
+  N1_CHECK(target->sonicSource.scaling == DamageScaling::Always);
+  N1_CHECK(target->sonicSource.bypassesArmor);
+  N1_CHECK(target->sonicSource.bypassesEnchantments);
+}
+
+void testHostileAuditRegressions() {
+  testHostileConversions();
+  testCreeperCloudAndSlimeSplit();
+  testPiglinBarterAndNetherConversions();
+  testWallShulkerAndDragonWings();
+  testPillagerChargedProjectiles();
+  testDelayedZombifiedPiglinAlert();
+  testEndermanCleanWaterDamage();
+  testWardenTargetingAngerAndSonicBoom();
+}
+
+} // namespace

@@ -61,7 +61,7 @@ public:
   bool canMate(const Animal &partner) const override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner) override;
-  void spawnChildFromBreeding(World &world, Animal &partner);
+  void spawnChildFromBreeding(World &world, Animal &partner) override;
   bool interact(World &world, ServerPlayer &player) override;
   void die(World &world, const DamageSource &source) override;
   void tick(World &world) override;

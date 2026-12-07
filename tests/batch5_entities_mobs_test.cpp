@@ -288,12 +288,12 @@ void testMissing12EntityTypes() {
     auto pig = createMob(world, "minecraft:pig");
     B5_CHECK(pig != nullptr);
     pig->setPos(Vec3{13, 64, 12});
-    pig->setLeashed(true);
-    pig->setLeashHolderUuid(lk->uuid);
     world.addEntity(pig);
+    pig->setLeashedTo(*lk);
     auto player = std::make_shared<ServerPlayer>(world);
     player->uuid = EntityUuid{99, 88, 77, 66};
-    player->setShiftKeyDown(true);
+    player->creative = false;
+    player->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::SHEARS, 1));
     B5_CHECK(lk->interact(world, *player));
     B5_CHECK(!pig->isLeashed());
   }
@@ -409,6 +409,8 @@ void testWired11Mobs() {
              rt->markings() == Horse::Markings::WhiteDots);
     auto donkey =
         std::dynamic_pointer_cast<Donkey>(createMob(world, "minecraft:donkey"));
+    horse->setTamed(true);
+    donkey->setTamed(true);
     horse->setInLove(world, nullptr);
     donkey->setInLove(world, nullptr);
     B5_CHECK(horse->canMate(*donkey));
@@ -517,6 +519,7 @@ void testWired11Mobs() {
     });
     auto *bear = dynamic_cast<PolarBear *>(m.get());
     auto attacker = std::make_shared<ServerPlayer>(world);
+    attacker->creative = false;
     attacker->uuid = EntityUuid{7, 8, 9, 10};
     bear->hurtServer(world,
                      DamageSource::fromKind(DamageKind::PlayerAttack,

@@ -31,6 +31,7 @@ public:
   EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
   void tick(World &world) override;
+  void onRemovedFromWorld(World &world) override;
   void playerTouch(World &world, ServerPlayer &player) override;
   using Mob::finalizeSpawn;
   SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
@@ -51,7 +52,6 @@ public:
 protected:
   void registerGoals() override;
   std::unique_ptr<MoveControl> createMoveControl() override;
-  void tickDeath(World &world) override;
   void dealDamage(World &world, LivingEntity &target);
   void splitOnDeath(World &world);
 

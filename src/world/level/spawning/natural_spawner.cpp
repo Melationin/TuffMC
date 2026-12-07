@@ -2,8 +2,10 @@
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/light/service.hpp"
@@ -37,6 +39,21 @@ namespace {
 // S-3 诊断：缺少本区块光照数据的 SPAWN 次数（跨线程原子计数）。
 std::atomic<std::uint64_t> gSpawnWithoutLight{0};
 std::atomic<bool> gSpawnWithoutLightLogged{false};
+
+bool checkSpawnObstructionInRegion(const WorldGenRegion &region,
+                                   const Mob &mob) {
+  if (region.containsAnyLiquid(mob.boundingBox())) {
+    return false;
+  }
+  if (mob.typeName() == "minecraft:ocelot") {
+    const Pos pos = mob.blockPosition();
+    const BlockState below = region.getBlock(pos.relative(Direction::Down));
+    return pos.y >= region.seaLevel() &&
+           (below.is(Blocks::GRASS_BLOCK) ||
+            region.hasTag(below, BlockTag::Leaves));
+  }
+  return true;
+}
 
 // 26.1 `Mth.clamp((double)x, (double)xo + width, xo + 16.0 - width)`。
 // 之所以用 double：原版这里的边界是 `xo + width`（double 提升），夹紧后的 `fx/fz`
@@ -235,10 +252,8 @@ std::size_t spawnMobsForChunkGeneration(
                     random.nextFloat() * 360.0f);
           // 26.1：`mob.checkSpawnRules(level, CHUNK_GENERATION) &&
           // mob.checkSpawnObstruction(level)`。
-          // WorldGenRegion.getEntities() 恒空，因此 `isUnobstructed` 恒真，
-          // `checkSpawnObstruction` 只剩 `!containsAnyLiquid(boundingBox)`。
           if (pathfinderCheckSpawnRulesInRegion(region, anchor) &&
-              !region.containsAnyLiquid(mob->boundingBox())) {
+              checkSpawnObstructionInRegion(region, *mob)) {
             // TODO: WorldGenRegion 尚无 World difficulty / dayTime / moonBrightness
             // 快照（chunk_generator.hpp 超出当前修改范围）；暂以 Normal 初始难度
             // 计算 DifficultyInstance 局域乘数，不再硬编码 1.0f。
@@ -740,10 +755,9 @@ bool canSpawnEntitiesInChunk(World &world, int chunkX, int chunkZ) {
   const Pos anchor{chunkX * 16, world.minY(), chunkZ * 16};
   if (world.observers().entityTickPositionReady && !world.observers().entityTickPositionReady(anchor))
     return false;
-  // WorldBorder.isWithinBounds(ChunkPos)：本仓库只有内置默认边界，覆盖区块的两个角。
-  return isWithinWorldBorder(anchor) &&
-         isWithinWorldBorder(
-             Pos{chunkX * 16 + 15, world.maxY() - 1, chunkZ * 16 + 15});
+  const WorldBorder &border = world.worldBorder();
+  return border.isWithinBounds(anchor) &&
+         border.isWithinBounds(Pos{anchor.x + 15, anchor.y, anchor.z + 15});
 }
 
 bool isRightDistanceToPlayerAndSpawnPoint(World &world, int chunkX, int chunkZ,
@@ -1053,12 +1067,8 @@ void tuff::World::tickNaturalSpawning() {
       const_cast<WorldChunk *>(centerChunk)->inhabitedTime += timeDiff;
     }
     // 对应 tickSpawningChunk 的 canSpawnEntitiesInChunk（票据/边界门控）。
-    const Pos anchor{chunkX * 16, minY_, chunkZ * 16};
     if (!centerChunk ||
-        (observers().entityTickPositionReady && !observers().entityTickPositionReady(anchor)) ||
-        !isWithinWorldBorder(anchor) ||
-        !isWithinWorldBorder(
-            Pos{chunkX * 16 + 15, maxY_ - 1, chunkZ * 16 + 15})) {
+        !worldgen::canSpawnEntitiesInChunk(*this, chunkX, chunkZ)) {
       ++stats.skippedNotEntityTicking;
       continue;
     }

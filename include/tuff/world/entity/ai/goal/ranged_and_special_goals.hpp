@@ -53,9 +53,6 @@ protected:
   virtual bool isHoldingBow() const;
 
 private:
-  void startUsingBow();
-  void stopUsingBow();
-
   Mob &mob_;
   RangedAttackMob &attacker_;
   double speedModifier_ = 1.0;
@@ -66,8 +63,6 @@ private:
   bool strafingClockwise_ = false;
   bool strafingBackwards_ = false;
   int strafingTime_ = -1;
-  bool usingItem_ = false;
-  int usingItemTicks_ = 0;
 };
 
 /// 通用远程冷却攻击目标，对应原版 26.1 `RangedAttackGoal`。

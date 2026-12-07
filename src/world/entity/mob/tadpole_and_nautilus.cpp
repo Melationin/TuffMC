@@ -154,24 +154,27 @@ bool Tadpole::interact(World &world, ServerPlayer &player) {
                         Vec3{0.25, 0.25, 0.25}, 0.0f);
     return true;
   }
-  if (held.is(Items::GOLDEN_DANDELION)) {
+  if (held.is(Items::GOLDEN_DANDELION) && ageLockParticleTimer_ == 0) {
     setAgeLocked(!isAgeLocked());
     tadpoleAge_ = 0;
     ageLockParticleTimer_ = 40;
+    if (isAgeLocked())
+      setPersistenceRequired();
     consumePlayerHeldItem(player, held);
+    world.playEntitySound(isAgeLocked()
+                              ? "minecraft:item.golden_dandelion.use"
+                              : "minecraft:item.golden_dandelion.unuse",
+                          SoundSource::Players, *this, 1.0f, 1.0f);
     return true;
   }
   if (held.is(Items::WATER_BUCKET) && isAlive()) {
-    ItemStack bucket(Items::TADPOLE_BUCKET, 1);
-    consumePlayerHeldItem(player, held);
-    if (player.getItemBySlot(EquipmentSlot::MainHand).empty()) {
-      player.setItemSlot(EquipmentSlot::MainHand, std::move(bucket));
-    } else if (!player.onItemPickup || player.onItemPickup(bucket) == 0) {
-      auto drop = std::make_shared<ItemEntity>(world, player.position,
-                                               std::move(bucket));
-      drop->pickupDelay = 0;
-      world.addEntity(std::move(drop));
-    }
+    auto data = nbt::Tag::makeCompound();
+    entity_nbt::addTag(data, "Age", entity_nbt::intTag(3, tadpoleAge_));
+    entity_nbt::addTag(data, "AgeLocked", entity_nbt::intTag(1, isAgeLocked()));
+    giveAquaticMobBucket(
+        world, player,
+        makeAquaticMobBucket(*this, ItemStack(Items::TADPOLE_BUCKET, 1),
+                             std::move(data)));
     world.playEntitySound("minecraft:item.bucket.fill_tadpole",
                           SoundSource::Neutral, *this, 1.0f, 1.0f);
     discard();
@@ -409,18 +412,19 @@ Nautilus::Nautilus(std::string_view typeId) : AbstractNautilus(typeId) {
   setAirSupply(kNautilusAirSupply);
 }
 
-void Nautilus::aiStep(World &world) {
-  if (isAlive() && !(isInWater() || world.isRainingAt(blockPosition()))) {
-    const int nextAir = airSupply() - 1;
-    setAirSupply(nextAir);
-    if (nextAir <= -20) {
+void Nautilus::handleAirSupply(World &world, int preTickAirSupply) {
+  if (isNoAi())
+    return;
+  if (isAlive() && !isInWater()) {
+    if (preTickAirSupply <= -19) {
       setAirSupply(0);
-      hurt(world, DamageKind::Drown, 2.0f);
+      hurtServer(world, DamageSource::fromKind(DamageKind::DryOut), 2.0f);
+    } else {
+      setAirSupply(preTickAirSupply - 1);
     }
-  } else if (isAlive()) {
-    setAirSupply(kNautilusAirSupply);
+  } else {
+    setAirSupply(maxAirSupply());
   }
-  AbstractNautilus::aiStep(world);
 }
 
 std::shared_ptr<AgeableMob> Nautilus::getBreedOffspring(World &,
@@ -554,6 +558,72 @@ std::shared_ptr<AgeableMob> Frog::getBreedOffspring(World &world,
   return std::dynamic_pointer_cast<AgeableMob>(child);
 }
 
+void Frog::spawnChildFromBreeding(World &world, Animal &partner) {
+  pregnant_ = true;
+  finishBreeding(world, partner);
+}
+
+void Frog::tryLaySpawn(World &world) {
+  static constexpr Direction horizontal[]{Direction::North, Direction::South,
+                                          Direction::West, Direction::East};
+  const auto spawnPosition = [&](Pos shore) -> std::optional<Pos> {
+    if (!world.isLoaded(shore) || !world.getBlock(shore).isAir())
+      return std::nullopt;
+    const Pos support = shore.relative(Direction::Down);
+    if (world.getBlock(support).isAir() ||
+        world.getBlock(support).is(Blocks::WATER))
+      return std::nullopt;
+    for (auto direction : horizontal) {
+      const Pos water = support.relative(direction);
+      const Pos spawn = water.relative(Direction::Up);
+      if (!world.isLoaded(water) || !world.getBlock(spawn).isAir())
+        continue;
+      const auto state = world.getBlock(water);
+      if (!blocksMotion(state) &&
+          ((state.is(Blocks::WATER) && fluidStateOf(state).isSource()) ||
+           world.hasBlockTag(state, "minecraft:supports_frogspawn")
+               .value_or(false))) {
+        return spawn;
+      }
+    }
+    return std::nullopt;
+  };
+
+  const Pos here = blockPosition();
+  if (!isInWater(world) && onGround) {
+    if (const auto spawn = spawnPosition(here);
+        spawn && world.setBlock(*spawn, Blocks::FROGSPAWN.defaultState(), 3) &&
+        world.getBlock(*spawn).is(Blocks::FROGSPAWN)) {
+      world.gameEvent(GameEventId::BlockPlace, *spawn,
+                      GameEventContext::of(this));
+      world.playEntitySound("minecraft:entity.frog.lay_spawn",
+                            SoundSource::Blocks, *this, 1.0f, 1.0f);
+      pregnant_ = false;
+      navigation().stop();
+      return;
+    }
+  }
+
+  if (tickCount >= nextShoreSearchTick_ && !navigation().isInProgress()) {
+    nextShoreSearchTick_ = tickCount + 20;
+    std::vector<Pos> shores;
+    for (int x = -8; x <= 8; ++x) {
+      for (int y = -2; y <= 2; ++y) {
+        for (int z = -8; z <= 8; ++z) {
+          const Pos candidate{here.x + x, here.y + y, here.z + z};
+          if (spawnPosition(candidate))
+            shores.push_back(candidate);
+        }
+      }
+    }
+    if (!shores.empty()) {
+      auto path = navigation().createPath(world, shores, 0);
+      if (path && path->canReach())
+        navigation().moveTo(world, std::move(path), 1.0);
+    }
+  }
+}
+
 SpawnGroupData Frog::finalizeSpawn(World &world, SpawnGroupData groupData,
                                    EntitySpawnReason reason) {
   lastWorld_ = &world;
@@ -631,6 +701,14 @@ void Frog::aiStep(World &world) {
   Animal::aiStep(world);
   if (!isAlive() || !isEffectiveAi())
     return;
+  if (isPregnant()) {
+    tongueTarget_.reset();
+    eraseTongueTarget();
+    if (pose() == Pose::UsingTongue)
+      setPose(Pose::Standing);
+    tryLaySpawn(world);
+    return;
+  }
   if (eatCooldown_ > 0)
     --eatCooldown_;
 
@@ -715,10 +793,14 @@ void Frog::addAdditionalSaveData(nbt::Tag &compound) const {
   Animal::addAdditionalSaveData(compound);
   entity_nbt::addTag(compound, "variant",
                      entity_nbt::strTag(variantNameFromId(variantId_)));
+  if (isPregnant())
+    entity_nbt::addTag(compound, "is_pregnant", entity_nbt::intTag(1, 1));
 }
 
 void Frog::readAdditionalSaveData(const nbt::Tag &compound) {
   Animal::readAdditionalSaveData(compound);
+  pregnant_ =
+      entity_nbt::integerField(compound, "is_pregnant").value_or(0) != 0;
   if (const nbt::Tag *v = entity_nbt::field(compound, "variant");
       v && v->isString()) {
     setVariant(v->asStringView());
@@ -728,7 +810,8 @@ void Frog::readAdditionalSaveData(const nbt::Tag &compound) {
 }
 
 bool Frog::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "variant" || Animal::isAllowedAdditionalSaveField(name);
+  return name == "variant" || name == "is_pregnant" ||
+         Animal::isAllowedAdditionalSaveField(name);
 }
 
 } // namespace tuff

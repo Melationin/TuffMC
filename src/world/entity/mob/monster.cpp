@@ -1,19 +1,119 @@
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/core/shapes.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
-#include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
+#include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/entity/area_effect_cloud.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
+#include <numbers>
 
 namespace tuff {
+
+namespace mob_conversion {
+
+void copyCommonState(const Mob &from, Mob &to, bool preserveCanPickUpLoot) {
+  to.setAbsorptionAmount(from.absorptionAmount());
+  for (const auto &entry : from.activeEffects())
+    to.addEffect(entry.second);
+  to.setBaby(from.isBaby());
+  if (preserveCanPickUpLoot)
+    to.setCanPickUpLoot(from.canPickUpLoot());
+  to.setLeftHanded(from.isLeftHanded());
+  to.setNoAi(from.isNoAi());
+  if (from.isPersistenceRequired())
+    to.setPersistenceRequired();
+  to.setCustomName(from.customName());
+  to.setCustomNameVisible(from.isCustomNameVisible());
+  to.setSharedFlagOnFire(from.isOnFire());
+  to.setInvulnerable(from.isInvulnerable());
+  to.setNoGravity(from.isNoGravity());
+  to.setPortalCooldown(from.portalCooldown);
+  to.setSilent(from.isSilent());
+  to.commandTags = from.commandTags;
+  if (from.extraNbt) {
+    for (const auto name : {"Team", "CustomData"}) {
+      if (const auto *tag = entity_nbt::field(*from.extraNbt, name)) {
+        if (!to.extraNbt)
+          to.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+        entity_nbt::addTag(*to.extraNbt, name, *tag);
+      }
+    }
+  }
+}
+
+void copyTeam(World &world, const Mob &from, const Mob &to) {
+  auto &scoreboard = world.scoreboard();
+  if (const auto *team =
+          scoreboard.getPlayersTeam(PlayerDataStorage::formatUuid(from.uuid))) {
+    scoreboard.addPlayerToTeam(PlayerDataStorage::formatUuid(to.uuid),
+                               team->name);
+  }
+}
+
+void removeTeamMembership(World &world, const Mob &mob) {
+  world.scoreboard().removePlayerFromTeam(PlayerDataStorage::formatUuid(mob.uuid));
+}
+
+std::shared_ptr<Mob> replace(World &world, Mob &from, std::string_view type,
+                             bool preserveCanPickUpLoot) {
+  auto to = createMob(world, type);
+  if (!to)
+    return nullptr;
+
+  copyCommonState(from, *to, preserveCanPickUpLoot);
+  for (unsigned i = 0; i < static_cast<unsigned>(EquipmentSlot::Count); ++i) {
+    const auto slot = static_cast<EquipmentSlot>(i);
+    const auto &item = from.getItemBySlot(slot);
+    if (!item.empty()) {
+      to->setItemSlot(slot, item);
+      to->setDropChance(slot, from.dropChance(slot));
+      from.setItemSlot(slot, ItemStack{});
+    }
+  }
+  to->setPos(from.position);
+  to->oldPosition = from.position;
+  to->yaw = to->oldYaw = from.yaw;
+  to->pitch = to->oldPitch = from.pitch;
+  to->yBodyRot = to->yBodyRotO = from.yBodyRot;
+  to->setDeltaMovement(from.deltaMovement);
+  to->fallDistance = from.fallDistance;
+  to->onGround = from.onGround;
+  world.addEntity(to);
+  copyTeam(world, from, *to);
+  removeTeamMembership(world, from);
+  if (auto passenger = from.getFirstPassenger()) {
+    passenger->stopRiding();
+    passenger->boardingCooldown = 0;
+    passenger->startRiding(*to, false, false);
+  }
+  if (auto vehicle = from.getVehicle()) {
+    from.stopRiding();
+    to->startRiding(*vehicle, false, false);
+  }
+  if (auto holder = from.getLeashHolder()) {
+    from.removeLeash(world);
+    to->setLeashedTo(*holder);
+  }
+  from.discard();
+  return to;
+}
+
+} // namespace mob_conversion
+
 namespace {
 
 class SpiderAttackGoal final : public MeleeAttackGoal {
@@ -56,6 +156,18 @@ Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {
   xpReward_ = 5;
 }
 
+bool Monster::areOnSameScoreboardTeam(const World &world, const Entity &a,
+                                      const Entity &b) {
+  const auto teamMemberName = [](const Entity &entity) {
+    if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity))
+      return player->username;
+    return PlayerDataStorage::formatUuid(entity.uuid);
+  };
+  const auto &scoreboard = world.scoreboard();
+  const auto *team = scoreboard.getPlayersTeam(teamMemberName(a));
+  return team && scoreboard.getPlayersTeam(teamMemberName(b)) == team;
+}
+
 float Monster::getWalkTargetValue(World &world, Pos pos) const {
   const auto brightness = world.rawBrightness(pos);
   if (!brightness.has_value())
@@ -82,6 +194,8 @@ void Monster::registerGoals() {
 
 Zombie::Zombie(std::string_view typeId) : Monster(typeId) {
   entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
+  entityData_.define(kDataDrownedConversionId, EntityDataSerializer::Boolean,
+                     false);
 }
 
 void Zombie::registerGoals() {
@@ -195,12 +309,57 @@ void Zombie::addAdditionalSaveData(nbt::Tag &compound) const {
   Monster::addAdditionalSaveData(compound);
   entity_nbt::addTag(compound, "IsBaby",
                      entity_nbt::intTag(1, isBaby() ? 1 : 0));
+  entity_nbt::addTag(compound, "InWaterTime",
+                     entity_nbt::intTag(3, isInWater() ? inWaterTime_ : -1));
+  entity_nbt::addTag(compound, "DrownedConversionTime",
+                     entity_nbt::intTag(3, drownedConversionTime_));
 }
 
 void Zombie::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto baby = entity_nbt::integerField(compound, "IsBaby"))
     setBaby(*baby != 0);
   Monster::readAdditionalSaveData(compound);
+  inWaterTime_ = static_cast<int>(std::clamp<std::int64_t>(
+      entity_nbt::integerField(compound, "InWaterTime").value_or(0), -1, 600));
+  const auto conversionTime =
+      entity_nbt::integerField(compound, "DrownedConversionTime").value_or(-1);
+  drownedConversionTime_ = convertsInWater()
+      ? static_cast<int>(std::clamp<std::int64_t>(
+            conversionTime, -1, std::numeric_limits<int>::max()))
+      : -1;
+  entityData_.set(kDataDrownedConversionId, drownedConversionTime_ >= 0);
+}
+
+bool Zombie::isAllowedAdditionalSaveField(std::string_view name) const {
+  return name == "InWaterTime" || name == "DrownedConversionTime" ||
+         Monster::isAllowedAdditionalSaveField(name);
+}
+
+bool Zombie::convertsInWater() const {
+  return typeName() == "minecraft:zombie" || typeName() == "minecraft:husk";
+}
+
+void Zombie::tick(World &world) {
+  if (isAlive() && !isNoAi() && convertsInWater()) {
+    if (drownedConversionTime_ == 0) {
+      const bool husk = typeName() == "minecraft:husk";
+      if (mob_conversion::replace(world, *this,
+                                  husk ? "minecraft:zombie" : "minecraft:drowned",
+                                  true)) {
+        if (!isSilent())
+          world.levelEvent(husk ? 1041 : 1040, blockPosition());
+        return;
+      }
+    } else if (drownedConversionTime_ > 0) {
+      --drownedConversionTime_;
+    } else if (!isEyeInWater()) {
+      inWaterTime_ = -1;
+    } else if (++inWaterTime_ >= 600) {
+      drownedConversionTime_ = 300;
+      entityData_.set(kDataDrownedConversionId, true);
+    }
+  }
+  Monster::tick(world);
 }
 
 bool Zombie::isSunSensitive() const {
@@ -427,13 +586,278 @@ void Creeper::readAdditionalSaveData(const nbt::Tag &compound) {
 
 void Creeper::explodeCreeper(World &world) {
   const float mult = isPowered() ? 2.0f : 1.0f;
+  dead_ = true;
   world.explode(this, position,
                 static_cast<float>(explosionRadius_) * mult, false, nullptr,
                 ExplosionInteraction::Mob);
+  if (!activeEffects().empty()) {
+    auto cloud = std::make_shared<AreaEffectCloud>(position);
+    cloud->setRadius(2.5f);
+    cloud->setRadiusOnUse(-0.5f);
+    cloud->setWaitTime(10);
+    cloud->setDuration(300);
+    cloud->setPotionDurationScale(0.25f);
+    cloud->setRadiusPerTick(-cloud->radius() /
+                            static_cast<float>(cloud->duration()));
+    for (const auto &entry : activeEffects())
+      cloud->addEffect(entry.second);
+    world.addEntity(std::move(cloud));
+  }
+  triggerOnDeathMobEffects(world);
   discard();
 }
 
 namespace {
+
+bool isBrightOutside(const World &world) {
+  return !world.dimension().hasFixedTime && world.skyDarken < 4;
+}
+
+class DrownedNodeEvaluator final : public WalkNodeEvaluator {
+public:
+  Node *getStart() override {
+    if (!mob_->isInWater())
+      return WalkNodeEvaluator::getStart();
+    const Aabb box = mob_->boundingBox();
+    return getStartNode({static_cast<int>(std::floor(box.minX)),
+                         static_cast<int>(std::floor(box.minY + 0.5)),
+                         static_cast<int>(std::floor(box.minZ))});
+  }
+
+  Target getTarget(double x, double y, double z) override {
+    return getTargetNodeAt(x, y + 0.5, z);
+  }
+
+  int getNeighbors(std::array<Node *, 32> &neighbors, Node &pos) override {
+    int count = WalkNodeEvaluator::getNeighbors(neighbors, pos);
+    const auto current = getCachedPathType(pos.x, pos.y, pos.z);
+    const auto above = getCachedPathType(pos.x, pos.y + 1, pos.z);
+    const int jumpSize = getMobPathfindingMalus(above) >= 0.0f &&
+                                 current != PathType::STICKY_HONEY
+                             ? static_cast<int>(std::max(1.0f, mob_->maxUpStep()))
+                             : 0;
+    const double height = getFloorLevel({pos.x, pos.y, pos.z});
+    Node *up = findAcceptedNode(pos.x, pos.y + 1, pos.z,
+                                std::max(0, jumpSize - 1), height,
+                                Direction::Up, current);
+    Node *down = findAcceptedNode(pos.x, pos.y - 1, pos.z, jumpSize, height,
+                                  Direction::Down, current);
+    if (isNeighborValid(up, pos) && up->type == PathType::WATER)
+      neighbors[count++] = up;
+    if (current != PathType::TRAPDOOR && isNeighborValid(down, pos) &&
+        down->type == PathType::WATER)
+      neighbors[count++] = down;
+    return count;
+  }
+
+  PathType getPathType(PathfindingContext &context, int x, int y,
+                       int z) override {
+    if (context.getPathTypeFromState(x, y, z) != PathType::WATER)
+      return WalkNodeEvaluator::getPathType(context, x, y, z);
+    const Pos pos{x, y, z};
+    for (const Pos delta : {Pos{0, -1, 0}, Pos{0, 1, 0}, Pos{-1, 0, 0},
+                            Pos{1, 0, 0}, Pos{0, 0, -1}, Pos{0, 0, 1}}) {
+      if (context.getPathTypeFromState(pos.x + delta.x, pos.y + delta.y,
+                                       pos.z + delta.z) == PathType::BLOCKED)
+        return PathType::WATER_BORDER;
+    }
+    return PathType::WATER;
+  }
+
+protected:
+  bool isAmphibious() const noexcept override { return true; }
+};
+
+class DrownedNavigation final : public PathNavigation {
+public:
+  explicit DrownedNavigation(Drowned &drowned) : PathNavigation(drowned) {}
+  bool canNavigateGround() const noexcept override { return true; }
+  bool isStableDestination(World &world, Pos pos) const override {
+    return !world.getBlock({pos.x, pos.y - 1, pos.z}).isAir();
+  }
+
+protected:
+  std::unique_ptr<PathFinder> createPathFinder(int maxNodes) override {
+    auto evaluator = std::make_unique<DrownedNodeEvaluator>();
+    nodeEvaluator_ = evaluator.get();
+    return std::make_unique<PathFinder>(std::move(evaluator), maxNodes);
+  }
+
+  bool canUpdatePath() const override { return true; }
+  Vec3 getTempMobPos(World &) const override {
+    return mob_.position + Vec3{0.0, mob_.dimensions().height * 0.5, 0.0};
+  }
+  double getGroundY(World &, const Vec3 &target) const override {
+    return target.y;
+  }
+};
+
+class DrownedMoveControl final : public MoveControl {
+public:
+  explicit DrownedMoveControl(Drowned &drowned)
+      : MoveControl(drowned), drowned_(drowned) {}
+
+  void tick(World &world) override {
+    if (!drowned_.wantsToSwim() || !drowned_.isInWater()) {
+      if (!drowned_.onGround)
+        drowned_.deltaMovement.y -= 0.008;
+      MoveControl::tick(world);
+      return;
+    }
+    const auto target = drowned_.getTarget();
+    if (drowned_.isSearchingForLand() ||
+        (target && target->position.y > drowned_.position.y))
+      drowned_.deltaMovement.y += 0.002;
+    if (!hasWanted() || drowned_.navigation().isDone()) {
+      drowned_.setSpeed(0.0f);
+      return;
+    }
+
+    const Vec3 delta = Vec3{wantedX_, wantedY_, wantedZ_} - drowned_.position;
+    const float yaw = static_cast<float>(
+        std::atan2(delta.z, delta.x) * 180.0 / std::numbers::pi - 90.0);
+    drowned_.yaw = rotlerp(drowned_.yaw, yaw, 90.0f);
+    drowned_.yBodyRot = drowned_.yaw;
+    const float targetSpeed = static_cast<float>(
+        speedModifier_ * drowned_.attributeValue(AttributeId::MovementSpeed));
+    const float speed = std::lerp(drowned_.speed(), targetSpeed, 0.125f);
+    drowned_.setSpeed(speed);
+    drowned_.deltaMovement = drowned_.deltaMovement +
+        Vec3{speed * delta.x * 0.005, speed * delta.normalize().y * 0.1,
+             speed * delta.z * 0.005};
+  }
+
+private:
+  Drowned &drowned_;
+};
+
+class DrownedGoToWaterGoal final : public Goal {
+public:
+  explicit DrownedGoToWaterGoal(Drowned &drowned) : drowned_(drowned) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    if (!isBrightOutside(world) || drowned_.isInWater())
+      return false;
+    const Pos origin = drowned_.blockPosition();
+    for (int i = 0; i < 10; ++i) {
+      const Pos pos{origin.x + world.random.nextInt(20) - 10,
+                    origin.y + 2 - world.random.nextInt(8),
+                    origin.z + world.random.nextInt(20) - 10};
+      if (world.getBlock(pos).is(Blocks::WATER)) {
+        water_ = pos;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool canContinueToUse(World &) override {
+    return !drowned_.navigation().isDone();
+  }
+
+  void start(World &world) override {
+    drowned_.navigation().moveTo(world, water_.x + 0.5, water_.y,
+                                 water_.z + 0.5, 1.0);
+  }
+
+private:
+  Drowned &drowned_;
+  Pos water_{};
+};
+
+class DrownedGoToBeachGoal final : public Goal {
+public:
+  explicit DrownedGoToBeachGoal(Drowned &drowned) : drowned_(drowned) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    if (isBrightOutside(world) || !drowned_.isInWater() ||
+        drowned_.position.y < world.seaLevel - 3 ||
+        world.gameTime() < nextSearch_)
+      return false;
+    nextSearch_ = world.gameTime() + 20;
+    const Pos origin = drowned_.blockPosition();
+    for (int dy : {-1, 0, -2, 1}) {
+      for (int distance = 0; distance <= 8; ++distance) {
+        for (int dx = -distance; dx <= distance; ++dx) {
+          for (int dz = -distance; dz <= distance; ++dz) {
+            if (std::max(std::abs(dx), std::abs(dz)) != distance)
+              continue;
+            const Pos feet{origin.x + dx, origin.y + dy + 1, origin.z + dz};
+            const Pos support = feet.relative(Direction::Down);
+            if (!world.getBlock(feet).isAir() ||
+                !world.getBlock(feet.relative(Direction::Up)).isAir() ||
+                !faceSturdy(world, support, world.getBlock(support),
+                            Direction::Up, SupportType::Full))
+              continue;
+            auto path = drowned_.navigation().createPath(world, feet, 0);
+            if (path && path->canReach()) {
+              path_ = std::move(path);
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool canContinueToUse(World &) override {
+    return !drowned_.navigation().isDone();
+  }
+
+  void start(World &world) override {
+    drowned_.setSearchingForLand(false);
+    drowned_.navigation().moveTo(world, std::move(path_), 1.0);
+  }
+
+private:
+  Drowned &drowned_;
+  std::int64_t nextSearch_ = 0;
+  std::unique_ptr<Path> path_;
+};
+
+class DrownedSwimUpGoal final : public Goal {
+public:
+  explicit DrownedSwimUpGoal(Drowned &drowned) : drowned_(drowned) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    return !isBrightOutside(world) && drowned_.isInWater() &&
+           drowned_.position.y < world.seaLevel - 2;
+  }
+  bool canContinueToUse(World &world) override {
+    return !stuck_ && canUse(world);
+  }
+  void start(World &) override {
+    drowned_.setSearchingForLand(true);
+    stuck_ = false;
+  }
+  void stop(World &) override { drowned_.setSearchingForLand(false); }
+
+  void tick(World &world) override {
+    auto &nav = drowned_.navigation();
+    const auto destination = nav.getTargetPos();
+    if (!nav.isDone() && destination &&
+        (Vec3{destination->x + 0.5, destination->y + 0.5,
+              destination->z + 0.5} - drowned_.position).lengthSqr() >= 4.0)
+      return;
+    const auto next = DefaultRandomPos::getPosTowards(
+        world, drowned_, 4, 8,
+        {drowned_.position.x, static_cast<double>(world.seaLevel - 1),
+         drowned_.position.z},
+        std::numbers::pi / 2.0);
+    stuck_ = !next || !nav.moveTo(world, next->x, next->y, next->z, 1.0);
+  }
+
+private:
+  Drowned &drowned_;
+  bool stuck_ = false;
+};
 
 class DrownedTridentAttackGoal final : public RangedAttackGoal {
 public:
@@ -481,25 +905,33 @@ private:
 
 } // namespace
 
-Drowned::Drowned(std::string_view typeId) : Zombie(typeId) {}
+Drowned::Drowned(std::string_view typeId) : Zombie(typeId) {
+  setPathfindingMalus(PathType::WATER, 0.0f);
+  setPathfindingMalus(PathType::WALKABLE, 6.0f);
+  setPathfindingMalus(PathType::WATER_BORDER, 4.0f);
+}
 
 bool Drowned::checkSpawnObstruction(World &world) const {
   return isSpawnUnobstructed(world);
 }
 
 std::unique_ptr<PathNavigation> Drowned::createNavigation() {
-  return std::make_unique<WaterBoundPathNavigation>(*this, false);
+  return std::make_unique<DrownedNavigation>(*this);
+}
+
+std::unique_ptr<MoveControl> Drowned::createMoveControl() {
+  return std::make_unique<DrownedMoveControl>(*this);
 }
 
 bool Drowned::okTarget(const World &world, const LivingEntity *target) const {
   if (!target)
     return false;
-  return world.skyDarken >= 4 || target->isInWater();
+  return !isBrightOutside(world) || target->isInWater();
 }
 
 bool Drowned::wantsToSwim() const {
   auto target = getTarget();
-  return target != nullptr && target->isInWater();
+  return searchingForLand_ || (target && target->isInWater());
 }
 
 void Drowned::updateSwimming() {
@@ -562,8 +994,11 @@ SpawnGroupData Drowned::finalizeSpawn(World &world, SpawnGroupData groupData,
 }
 
 void Drowned::registerGoals() {
+  goalSelector().addGoal(1, std::make_unique<DrownedGoToWaterGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<DrownedTridentAttackGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<DrownedAttackGoal>(*this));
+  goalSelector().addGoal(5, std::make_unique<DrownedGoToBeachGoal>(*this));
+  goalSelector().addGoal(6, std::make_unique<DrownedSwimUpGoal>(*this));
   goalSelector().addGoal(7, std::make_unique<RandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
