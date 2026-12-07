@@ -6,6 +6,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
@@ -191,6 +192,10 @@ std::string damageKindMsgId(const DamageSource &source,
     return "lightningBolt";
   case DamageKind::Thorns:
     return "thorns";
+  case DamageKind::Sting:
+    return "sting";
+  case DamageKind::SonicBoom:
+    return "sonic_boom";
   case DamageKind::MaceSmash:
     return "mace_smash";
   case DamageKind::Generic:
@@ -224,6 +229,12 @@ buildDeathMessage(const DamageSource &source, const ServerPlayer &victim,
     return {base + ".player", {victimName, entityDisplayNameForDeath(*killer)}};
   }
   return {base, {victimName}};
+}
+
+int mountChestSlotCount(const AbstractChestedHorse *horse) {
+  return horse && horse->hasChest()
+             ? static_cast<int>(horse->chestInventory().size())
+             : 0;
 }
 
 } // namespace
@@ -1813,9 +1824,12 @@ void Session::playerInteract(Reader &in) {
   const int handSlot = hand ? 40 : selectedSlot_;
   for (const auto &ptr : world_->entities) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
-      if (!playerEntity_->isWithinEntityInteractionRange(*ptr, 3.0))
+      // Interactions can spawn entities and reallocate the world's vector.
+      const std::shared_ptr<Entity> target = ptr;
+      if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
         return;
       syncHeldEquipment();
+      auto *piglin = dynamic_cast<Piglin *>(target.get());
       bool entityHandled = false;
       auto tryInteractAt = [&](auto &targetRef) -> bool {
         if constexpr (requires {
@@ -1829,19 +1843,21 @@ void Session::playerInteract(Reader &in) {
           return false;
         }
       };
-      auto interactWithHand = [&](Entity &targetRef, bool offhand) -> bool {
-        if (auto *frame = dynamic_cast<ItemFrame *>(&targetRef))
+      auto interactWithHand = [&](bool offhand) -> bool {
+        if (auto *frame = dynamic_cast<ItemFrame *>(target.get()))
           return frame->interact(*world_, *playerEntity_, offhand);
-        if (auto *knot = dynamic_cast<LeashFenceKnotEntity *>(&targetRef))
+        if (auto *knot = dynamic_cast<LeashFenceKnotEntity *>(target.get()))
           return knot->interact(*world_, *playerEntity_, offhand);
-        return offhand ? false : targetRef.interact(*world_, *playerEntity_);
+        if (piglin)
+          return piglin->interact(*world_, *playerEntity_, offhand);
+        return offhand ? false : target->interact(*world_, *playerEntity_);
       };
       if (hand == 0) {
         const ItemStack beforeMainHand =
             playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-        entityHandled = tryInteractAt(*ptr);
+        entityHandled = tryInteractAt(*target);
         if (!entityHandled)
-          entityHandled = interactWithHand(*ptr, false);
+          entityHandled = interactWithHand(false);
         const ItemStack &afterMainHand =
             playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
         if (afterMainHand != beforeMainHand)
@@ -1849,16 +1865,16 @@ void Session::playerInteract(Reader &in) {
       } else {
         const ItemStack beforeOffHand =
             playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
-        entityHandled = tryInteractAt(*ptr);
+        entityHandled = tryInteractAt(*target);
         if (!entityHandled)
-          entityHandled = interactWithHand(*ptr, true);
+          entityHandled = interactWithHand(true);
         const ItemStack &afterOffHand =
             playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
         if (afterOffHand != beforeOffHand)
           setSlot(40, afterOffHand);
       }
       if (entityHandled) {
-        if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
+        if (auto *merchant = dynamic_cast<AbstractVillager *>(target.get());
             merchant &&
             merchant->getTradingPlayer().get() == playerEntity_.get()) {
           if (openContainer_ && openContainer_->isVehicleInventoryMenu)
@@ -1867,7 +1883,7 @@ void Session::playerInteract(Reader &in) {
         }
       } else {
         bool livingHandled = false;
-        if (auto *living = dynamic_cast<LivingEntity *>(ptr.get())) {
+        if (auto *living = dynamic_cast<LivingEntity *>(target.get())) {
           ItemStack held = inventory_[handSlot];
           if (!held.empty()) {
             const ItemUseResult res = interactItemOnLivingEntity(
@@ -1880,23 +1896,21 @@ void Session::playerInteract(Reader &in) {
             }
           }
         }
-        if (!livingHandled && hand == 1 && !inventory_[40].empty()) {
+        if (!livingHandled && !piglin && hand == 1 && !inventory_[40].empty()) {
           const ItemStack savedMain =
               playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
           const ItemStack offBefore = inventory_[40];
-          syncingPlayerEquipment_ = true;
+          const bool wasSyncing = std::exchange(syncingPlayerEquipment_, true);
           playerEntity_->setItemSlot(EquipmentSlot::MainHand, offBefore);
-          syncingPlayerEquipment_ = false;
-          const bool offHandled = ptr->interact(*world_, *playerEntity_);
+          const bool offHandled = target->interact(*world_, *playerEntity_);
           const ItemStack afterSwapMain =
               playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          syncingPlayerEquipment_ = true;
           playerEntity_->setItemSlot(EquipmentSlot::MainHand, savedMain);
-          syncingPlayerEquipment_ = false;
+          syncingPlayerEquipment_ = wasSyncing;
           if (afterSwapMain != offBefore)
             setSlot(40, afterSwapMain);
           if (offHandled) {
-            if (auto *merchant = dynamic_cast<AbstractVillager *>(ptr.get());
+            if (auto *merchant = dynamic_cast<AbstractVillager *>(target.get());
                 merchant &&
                 merchant->getTradingPlayer().get() == playerEntity_.get()) {
               if (openContainer_ && openContainer_->isVehicleInventoryMenu)
@@ -3112,8 +3126,7 @@ Entity *Session::findOpenVehicle() const {
       if (!horse)
         return nullptr;
       const auto *chested = dynamic_cast<const AbstractChestedHorse *>(horse);
-      const int expectedCols = (chested && chested->hasChest()) ? 5 : 0;
-      if (expectedCols != openContainer_->mountInventoryColumns)
+      if (2 + mountChestSlotCount(chested) != openContainer_->slotCount)
         return nullptr;
     } else if (!dynamic_cast<const ContainerEntity *>(e.get())) {
       return nullptr;
@@ -3139,22 +3152,22 @@ bool Session::openVehicleInventory() {
     const int cid = nextContainerId_;
     nextContainerId_ = (nextContainerId_ % 100) + 1;
     const auto *chested = dynamic_cast<const AbstractChestedHorse *>(horse);
-    const int cols = (chested && chested->hasChest()) ? 5 : 0;
+    const int chestSlots = mountChestSlotCount(chested);
 
     OpenContainer opened;
     opened.containerId = cid;
     opened.menuTypeId = -1;
-    opened.slotCount = 2 + cols * 3;
+    opened.slotCount = 2 + chestSlots;
     opened.stateId = 1;
     opened.isVehicleInventoryMenu = true;
     opened.isMountMenu = true;
     opened.vehicleEntityId = horse->id;
-    opened.mountInventoryColumns = cols;
+    opened.mountInventoryColumns = chestSlots / 3;
     openContainer_ = std::move(opened);
 
     Writer openOut;
     openOut.varInt(cid);
-    openOut.varInt(cols);
+    openOut.varInt(openContainer_->mountInventoryColumns);
     openOut.i32(horse->id);
     send("mount_screen_open", std::move(openOut));
     sendVehicleInventoryContent();
@@ -3335,8 +3348,18 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       return rel - 27;
     return -1;
   };
-  auto getSlot = [&](int menuSlot) -> ItemStack {
+  auto hasSlot = [&](int menuSlot) -> bool {
     if (menuSlot < 0 || menuSlot >= totalSlots)
+      return false;
+    if (isMount && menuSlot >= 2 && menuSlot < ext) {
+      const auto chestIdx = static_cast<std::size_t>(menuSlot - 2);
+      return chested && chested->hasChest() &&
+             chestIdx < chested->chestInventory().size();
+    }
+    return true;
+  };
+  auto getSlot = [&](int menuSlot) -> ItemStack {
+    if (!hasSlot(menuSlot))
       return {};
     if (menuSlot < ext) {
       if (isMount) {
@@ -3344,12 +3367,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
           return horse->getItemBySlot(EquipmentSlot::Saddle);
         if (menuSlot == 1)
           return horse->getItemBySlot(EquipmentSlot::Body);
-        const int idx = menuSlot - 2;
-        if (chested && idx >= 0 &&
-            idx < static_cast<int>(chested->chestInventory().size())) {
-          return chested->chestInventory()[static_cast<std::size_t>(idx)];
-        }
-        return {};
+        return chested->chestInventory()[static_cast<std::size_t>(menuSlot - 2)];
       }
       return ce ? ce->getContainerItem(menuSlot) : ItemStack{};
     }
@@ -3357,6 +3375,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     return pIdx >= 0 ? inventory_[static_cast<std::size_t>(pIdx)] : ItemStack{};
   };
   auto canPlace = [&](int menuSlot, const ItemStack &st) -> bool {
+    if (!hasSlot(menuSlot))
+      return false;
     if (st.empty())
       return true;
     if (isMount) {
@@ -3366,7 +3386,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       if (menuSlot == 1)
         return st.item() && st.item()->equipSlot() == EquipSlotKind::Body;
     }
-    return menuSlot >= 0 && menuSlot < totalSlots;
+    return true;
   };
   auto slotMaxStack = [&](int menuSlot, const ItemStack &st) -> int {
     if (isMount && (menuSlot == 0 || menuSlot == 1))
@@ -3374,7 +3394,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     return st.empty() ? 64 : std::max(1, st.maxStackSize());
   };
   auto setSlotVal = [&](int menuSlot, ItemStack val) {
-    if (menuSlot < 0 || menuSlot >= totalSlots)
+    if (!hasSlot(menuSlot))
       return;
     if (menuSlot < ext) {
       if (isMount) {
@@ -3383,12 +3403,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
         } else if (menuSlot == 1) {
           horse->setItemSlot(EquipmentSlot::Body, std::move(val));
         } else {
-          const int idx = menuSlot - 2;
-          if (chested && idx >= 0 &&
-              idx < static_cast<int>(chested->chestInventory().size())) {
-            chested->chestInventory()[static_cast<std::size_t>(idx)] =
-                std::move(val);
-          }
+          chested->chestInventory()[static_cast<std::size_t>(menuSlot - 2)] =
+              std::move(val);
         }
       } else if (ce) {
         ce->setContainerItem(menuSlot, std::move(val));
@@ -3426,8 +3442,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
           if (cur.count < limit) {
             const int add = std::min(moving.count, limit - cur.count);
             cur.count += add;
-            moving.count -= add;
             setSlotVal(s, std::move(cur));
+            moving.count -= add;
           }
         }
       }
@@ -3437,8 +3453,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
         const int put = std::min(moving.count, slotMaxStack(s, moving));
         ItemStack placed = moving;
         placed.count = put;
-        moving.count -= put;
         setSlotVal(s, std::move(placed));
+        moving.count -= put;
       }
     }
     if (moving.count <= 0)
@@ -3470,7 +3486,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       }
       break;
     }
-    if (slotNum < 0 || slotNum >= totalSlots)
+    if (!hasSlot(slotNum))
       break;
     ItemStack slotStack = getSlot(slotNum);
     if ((buttonNum == 0 || buttonNum == 1) &&
@@ -3546,7 +3562,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 1: { // QUICK_MOVE
-    if (slotNum < 0 || slotNum >= totalSlots)
+    if (!hasSlot(slotNum))
       break;
     ItemStack moving = getSlot(slotNum);
     if (moving.empty())
@@ -3568,7 +3584,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 2: { // SWAP
-    if (slotNum < 0 || slotNum >= totalSlots)
+    if (!hasSlot(slotNum))
       break;
     const int invIdx = (buttonNum >= 0 && buttonNum <= 8)
                            ? buttonNum
@@ -3588,8 +3604,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 3: { // CLONE
-    if (!creativeMode || slotNum < 0 || slotNum >= totalSlots ||
-        !carriedItem_.empty()) {
+    if (!creativeMode || !hasSlot(slotNum) || !carriedItem_.empty()) {
       break;
     }
     ItemStack s = getSlot(slotNum);
@@ -3600,7 +3615,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 4: { // THROW
-    if (slotNum < 0 || slotNum >= totalSlots || !carriedItem_.empty())
+    if (!hasSlot(slotNum) || !carriedItem_.empty())
       break;
     ItemStack s = getSlot(slotNum);
     if (!s.empty() &&
@@ -3623,8 +3638,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       qcMode = 1;
       qcEvent = (buttonNum >> 2) & 3;
       qcSlots.clear();
-    } else if (header == 1 && qcMode == 1 && slotNum >= 0 &&
-               slotNum < totalSlots) {
+    } else if (header == 1 && qcMode == 1 && hasSlot(slotNum)) {
       if (std::find(qcSlots.begin(), qcSlots.end(), slotNum) == qcSlots.end())
         qcSlots.push_back(slotNum);
     } else if (header == 2 && qcMode == 1) {
@@ -3676,7 +3690,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 6: { // PICKUP_ALL
-    if (carriedItem_.empty() || slotNum < 0 || slotNum >= totalSlots)
+    if (carriedItem_.empty() || !hasSlot(slotNum))
       break;
     const ItemStack clicked = getSlot(slotNum);
     if (!clicked.empty())
@@ -3711,7 +3725,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != openContainer_->stateId);
   for (const auto &[changedSlotIdx, hashed] : changedSlots) {
-    if (changedSlotIdx < 0 || changedSlotIdx >= totalSlots ||
+    if (!hasSlot(changedSlotIdx) ||
         !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
       hashMismatch = true;
       break;

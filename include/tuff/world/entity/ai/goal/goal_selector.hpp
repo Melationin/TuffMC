@@ -32,7 +32,7 @@ public:
     dispatch([&] {
       for (Goal *goal : goalsAfterPendingChanges()) {
         if (predicate(*goal))
-          removeGoal(goal);
+          queueRemoval(goal, {nullptr, {}});
       }
     });
   }
@@ -57,16 +57,20 @@ public:
   bool hasRunningGoalWithFlag(Goal::Flag flag) const noexcept;
 
 private:
+  struct WorldReference {
+    World *world;
+    std::weak_ptr<const bool> alive;
+  };
   struct Removal {
     const Goal *goal; // Null means clear the selector.
-    World *world;
+    WorldReference world;
   };
   using GoalChange = std::variant<std::unique_ptr<WrappedGoal>, Removal>;
 
   template <class Callback>
-  void dispatch(Callback &&callback, World *world = nullptr) {
-    World *previousWorld = dispatchWorld_;
-    if (world)
+  void dispatch(Callback &&callback, WorldReference world = {nullptr, {}}) {
+    const WorldReference previousWorld = dispatchWorld_;
+    if (world.world)
       dispatchWorld_ = world;
     ++dispatchDepth_;
     try {
@@ -83,10 +87,11 @@ private:
     dispatchWorld_ = previousWorld;
   }
 
-  World *removalWorld() const noexcept {
-    return dispatchWorld_ ? dispatchWorld_ : lastTickWorld_;
+  WorldReference removalWorld() const noexcept {
+    return dispatchWorld_.world ? dispatchWorld_
+                                : WorldReference{lastWorld_, lastWorldAlive_};
   }
-  void queueRemoval(const Goal *goal, World *world);
+  void queueRemoval(const Goal *goal, WorldReference world);
   void applyPendingChanges();
   std::vector<Goal *> goalsAfterPendingChanges() const;
   void tickGoals(World &world);
@@ -105,8 +110,9 @@ private:
   std::vector<std::unique_ptr<WrappedGoal>> availableGoals_;
   std::deque<GoalChange> pendingChanges_;
   std::size_t dispatchDepth_ = 0;
-  World *dispatchWorld_ = nullptr;
-  World *lastTickWorld_ = nullptr;
+  WorldReference dispatchWorld_{nullptr, {}};
+  World *lastWorld_ = nullptr;
+  std::weak_ptr<const bool> lastWorldAlive_;
   GoalFlags disabledFlags_ = 0;
 };
 

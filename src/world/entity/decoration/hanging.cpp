@@ -7,6 +7,7 @@
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/world_border.hpp"
 
 #include <algorithm>
 #include <array>
@@ -86,12 +87,19 @@ HangingEntity::HangingEntity(std::string typeName, Pos attachPos,
   recalculateBoundingBox();
 }
 
+void HangingEntity::setPos(double x, double y, double z) {
+  const Vec3 destination{x, y, z};
+  if ((destination - wallBox_.getCenter()).lengthSqr() > 1.0e-8) {
+    position = destination;
+    attachPos_ = blockPosition();
+    recalculateBoundingBox();
+  }
+}
+
 void HangingEntity::syncDataFields() {
   entityData_.set(kDataDirectionId, attachDirection_);
-  // Generic entity loading can restore Pos after the block attachment.
-  const Vec3 center = wallBox_.getCenter();
-  if (position.x != center.x || position.y != center.y || position.z != center.z)
-    setDirection(attachDirection_);
+  // Movement through Entity::setPos can leave the wall box at the old anchor.
+  setPos(position);
 }
 
 Aabb HangingEntity::calculateBoundingBox(Pos pos, Direction direction) const {
@@ -100,7 +108,7 @@ Aabb HangingEntity::calculateBoundingBox(Pos pos, Direction direction) const {
 
 void HangingEntity::recalculateBoundingBox() {
   wallBox_ = calculateBoundingBox(attachPos_, attachDirection_);
-  setPos(wallBox_.getCenter());
+  Entity::setPos(wallBox_.getCenter());
   syncSectionBoundingBox();
 }
 
@@ -192,12 +200,16 @@ bool ItemFrame::survives(World &world) const {
   if (fixed)
     return true;
   const Aabb popBox = hangingWallBox(attachPos_, attachDirection_);
-  if (world.hasBlockCollision(popBox, this))
+  if (world.hasBlockCollision(popBox, this) ||
+      !world.worldBorder().isWithinBounds(popBox))
     return false;
   const BlockState support =
       world.getBlock(attachPos_.relative(opposite(attachDirection_)));
-  return (blocksMotion(support) ||
-          (attachDirection_ == Direction::Up && isDiodeBlock(support))) &&
+  const bool horizontal =
+      attachDirection_ == Direction::North ||
+      attachDirection_ == Direction::South ||
+      attachDirection_ == Direction::West || attachDirection_ == Direction::East;
+  return (blocksMotion(support) || (horizontal && isDiodeBlock(support))) &&
          canCoexist(world, popBox, true);
 }
 

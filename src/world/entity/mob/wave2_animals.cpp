@@ -228,13 +228,11 @@ public:
     if (panda_.unhappyCounter() != 0 || !BreedGoal::canUse(world))
       return false;
     const Pos here = panda_.blockPosition();
-    int bamboo = 0;
     for (int x = -7; x <= 7; ++x) {
       for (int y = 0; y < 3; ++y) {
         for (int z = -7; z <= 7; ++z) {
           if (world.getBlock({here.x + x, here.y + y, here.z + z})
-                  .is(Blocks::BAMBOO) &&
-              ++bamboo >= 8) {
+                  .is(Blocks::BAMBOO)) {
             return true;
           }
         }
@@ -273,9 +271,12 @@ class PolarBearPanicGoal final : public PanicGoal {
 public:
   explicit PolarBearPanicGoal(PolarBear &bear) : PanicGoal(bear, 2.0) {}
 
-protected:
-  bool shouldPanic() const override {
-    return (mob_.isBaby() || mob_.isOnFire()) && PanicGoal::shouldPanic();
+  bool canUse(World &world) override {
+    if (mob_.isBaby())
+      return PanicGoal::canUse(world);
+    const auto *source = mob_.getLastDamageSource(world);
+    return source && source->isPanicEnvironmentalCause() &&
+           findRandomPosition(world);
   }
 };
 
@@ -758,11 +759,23 @@ Fox::getBreedOffspring(World &world, const AgeableMob &partner) {
   auto baby = std::dynamic_pointer_cast<Fox>(createMob(world, "minecraft:fox"));
   if (baby) {
     baby->setSpawnReason(EntitySpawnReason::Breeding);
-    if (loveCause_)
-      baby->addTrustedUuid(*loveCause_);
+    const auto players = world.players();
+    const auto trustFeeder = [&](const std::optional<EntityUuid> &feeder) {
+      if (!feeder)
+        return;
+      for (const Entity *entity : players) {
+        if (const auto *player = dynamic_cast<const ServerPlayer *>(entity);
+            player && player->uuid == *feeder && player->isAlive() &&
+            player->lastWorldPtr() == &world) {
+          baby->addTrustedUuid(player->uuid);
+          return;
+        }
+      }
+    };
+    trustFeeder(loveCause_);
     const auto *other = dynamic_cast<const Fox *>(&partner);
-    if (other && other->loveCause_ && other->loveCause_ != loveCause_)
-      baby->addTrustedUuid(*other->loveCause_);
+    if (other && other->loveCause_ != loveCause_)
+      trustFeeder(other->loveCause_);
   }
   return baby;
 }

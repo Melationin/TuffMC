@@ -492,7 +492,7 @@ bool Session::tryDestroyBlock(Pos targetPos) {
       }
     }
     if (isGuardedByPiglins(*world_, old)) {
-      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, false);
     }
   }
   return removed;

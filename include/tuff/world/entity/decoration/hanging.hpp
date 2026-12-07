@@ -14,6 +14,8 @@ public:
   static constexpr std::uint8_t kDataDirectionId = 8;
 
   HangingEntity(std::string typeName, Pos attachPos, Direction direction);
+  void setPos(double x, double y, double z);
+  void setPos(const Vec3 &pos) { setPos(pos.x, pos.y, pos.z); }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

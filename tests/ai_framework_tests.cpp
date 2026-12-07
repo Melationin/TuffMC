@@ -717,7 +717,11 @@ void testGoalSelectorReentrantChanges() {
     selector.removeAllGoals([](const Goal &) { return true; });
   };
   selector.tickRunningGoals(world, false);
-  AI_CHECK(selector.availableGoals().empty() && replacementStops == 2);
+  // 26.1 GoalSelector.removeAllGoals erases matching wrappers directly without
+  // calling stop() (GoalSelector.java:33-44).
+  AI_CHECK(selector.availableGoals().empty() &&
+           !selector.hasRunningGoalWithFlag(Goal::Flag::Move) &&
+           replacementStops == 1);
 
   GoalSelector unticked;
   auto first = std::make_unique<CallbackGoal>(Goal::Flag::Move);
@@ -734,7 +738,7 @@ void testGoalSelectorReentrantChanges() {
   for (const auto &wrapper : unticked.availableGoals())
     wrapper->start(world);
   unticked.removeGoal(firstGoal, world);
-  AI_CHECK(unticked.availableGoals().empty() && replacementStops == 3);
+  AI_CHECK(unticked.availableGoals().empty() && replacementStops == 2);
 }
 
 void testBinaryHeapStaleIndex() {

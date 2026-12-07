@@ -407,8 +407,12 @@ void Piglin::finishConversion(World &world) {
 }
 
 bool Piglin::interact(World &world, ServerPlayer &player) {
+  return interact(world, player, false);
+}
+
+bool Piglin::interact(World &world, ServerPlayer &player, bool offhand) {
   ensureAiInitialized();
-  return PiglinAi::mobInteract(world, *this, player);
+  return PiglinAi::mobInteract(world, *this, player, offhand);
 }
 
 bool Piglin::hurtServer(World &world, const DamageSource &source,

@@ -1,4 +1,5 @@
 #include "tuff/world/entity/ai/goal/goal_selector.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -26,15 +27,17 @@ void GoalSelector::removeGoal(const Goal *goal) {
 
 void GoalSelector::removeGoal(const Goal *goal, World &world) {
   if (goal)
-    queueRemoval(goal, &world);
+    queueRemoval(goal, {&world, world.aliveToken()});
 }
 
 void GoalSelector::clear() { queueRemoval(nullptr, removalWorld()); }
 
-void GoalSelector::clear(World &world) { queueRemoval(nullptr, &world); }
+void GoalSelector::clear(World &world) {
+  queueRemoval(nullptr, {&world, world.aliveToken()});
+}
 
-void GoalSelector::queueRemoval(const Goal *goal, World *world) {
-  pendingChanges_.emplace_back(Removal{goal, world});
+void GoalSelector::queueRemoval(const Goal *goal, WorldReference world) {
+  pendingChanges_.emplace_back(Removal{goal, std::move(world)});
   if (dispatchDepth_ == 0)
     dispatch([] {});
 }
@@ -48,7 +51,7 @@ void GoalSelector::applyPendingChanges() {
     if (auto *addition = std::get_if<std::unique_ptr<WrappedGoal>>(&change)) {
       availableGoals_.push_back(std::move(*addition));
     } else {
-      const auto [target, world] = std::get<Removal>(change);
+      const auto &[target, world] = std::get<Removal>(change);
       for (auto it = availableGoals_.begin(); it != availableGoals_.end();) {
         if (target && (*it)->getGoal() != target) {
           ++it;
@@ -58,8 +61,8 @@ void GoalSelector::applyPendingChanges() {
         WrappedGoal &removed = *removedGoals.back();
         it = availableGoals_.erase(it);
         releaseLockedFlagsFor(&removed);
-        if (world && removed.isRunning())
-          dispatch([&] { removed.stop(*world); }, world);
+        if (removed.isRunning() && !world.alive.expired())
+          dispatch([&] { removed.stop(*world.world); }, world);
       }
     }
     if (pendingChanges_.empty())
@@ -127,9 +130,12 @@ void GoalSelector::releaseLockedFlagsFor(const WrappedGoal *target) noexcept {
 }
 
 void GoalSelector::tick(World &world) {
-  if (dispatchDepth_ == 0)
-    lastTickWorld_ = &world;
-  dispatch([&] { tickGoals(world); }, &world);
+  const WorldReference currentWorld{&world, world.aliveToken()};
+  if (dispatchDepth_ == 0) {
+    lastWorld_ = currentWorld.world;
+    lastWorldAlive_ = currentWorld.alive;
+  }
+  dispatch([&] { tickGoals(world); }, currentWorld);
 }
 
 void GoalSelector::tickGoals(World &world) {
@@ -170,8 +176,11 @@ void GoalSelector::tickGoals(World &world) {
 }
 
 void GoalSelector::tickRunningGoals(World &world, bool tickAll) {
-  if (dispatchDepth_ == 0)
-    lastTickWorld_ = &world;
+  const WorldReference currentWorld{&world, world.aliveToken()};
+  if (dispatchDepth_ == 0) {
+    lastWorld_ = currentWorld.world;
+    lastWorldAlive_ = currentWorld.alive;
+  }
   dispatch(
       [&] {
         for (const auto &goal : availableGoals_) {
@@ -179,7 +188,7 @@ void GoalSelector::tickRunningGoals(World &world, bool tickAll) {
             goal->tick(world);
         }
       },
-      &world);
+      currentWorld);
 }
 
 std::size_t GoalSelector::runningGoalCount() const noexcept {

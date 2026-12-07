@@ -218,7 +218,16 @@ int Slime::getJumpDelay(World &world) const {
   return world.random.nextInt(20) + 10;
 }
 
-void Slime::tick(World &world) { Mob::tick(world); }
+void Slime::tick(World &world) {
+  // LivingEntity::tickDeath clears active effects before discarding the mob
+  // on its 20th death tick. Split while those effects can still be copied.
+  if (!didSplit_ && !isRemoved() && size > 1 && isDeadOrDying() &&
+      deathTime >= 19 && !activeEffects().empty()) {
+    didSplit_ = true;
+    splitOnDeath(world);
+  }
+  Mob::tick(world);
+}
 
 void Slime::push(Entity &other) {
   Mob::push(other);

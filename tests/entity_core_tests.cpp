@@ -3742,9 +3742,9 @@ void testHangingDecorationsAndLeashes() {
   world.setBlock({4, 62, 4}, defaultState("stone"), 0);
   world.setBlock({4, 63, 3}, defaultState("stone"), 0);
   world.setBlock({4, 63, 4}, defaultState("repeater"), 0);
-  assert(ItemFrame(anchor, Direction::Up).survives(world));
+  assert(!ItemFrame(anchor, Direction::Up).survives(world));
   world.setBlock({4, 64, 3}, defaultState("repeater"), 0);
-  assert(!frame->survives(world));
+  assert(frame->survives(world));
   world.setBlock({4, 64, 3}, defaultState("stone"), 0);
   world.addEntity(frame);
   assert(frame->survives(world));

@@ -1911,15 +1911,14 @@ bool PiglinAi::wantsToPickup(const Piglin &body, const ItemStack &stack) {
   return isNotHoldingLovedItemInOffHand(body) && hasSpace;
 }
 
-bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player) {
+bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player,
+                           bool offhand) {
   if (!body.isAlive() || body.isNoAi() || !body.isAdult())
     return false;
   if (isAdmiringDisabled(body) || isAdmiringItem(body))
     return false;
   const EquipmentSlot hand =
-      isPiglinBarterCurrency(player.getItemBySlot(EquipmentSlot::MainHand))
-          ? EquipmentSlot::MainHand
-          : EquipmentSlot::OffHand;
+      offhand ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
   const ItemStack held = player.getItemBySlot(hand);
   if (!isPiglinBarterCurrency(held))
     return false;

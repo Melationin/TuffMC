@@ -961,6 +961,13 @@ bool Hoglin::canAttack(const LivingEntity &target) const {
 }
 
 void Hoglin::updateRepellent(World &world) {
+  // The world advances tickCount before this runs, so an attack between
+  // Hoglin ticks is recorded against the previous tick.
+  if (pacifiedTicks_ > 0 && tickCount - lastHurtByMobTimestamp() <= 1 &&
+      lastHurtByMob()) {
+    pacifiedTicks_ = 0;
+    repellentScanTicks_ = 0;
+  }
   if (repellentScanTicks_ == 0) {
     repellentScanTicks_ = 20;
     nearestRepellent_.reset();

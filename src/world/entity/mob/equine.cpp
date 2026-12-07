@@ -1068,8 +1068,7 @@ bool Llama::canMate(const Animal &partner) const {
   if (&partner == this)
     return false;
   const auto *other = dynamic_cast<const Llama *>(&partner);
-  return other != nullptr && isInLove() && !isBaby() && other->isInLove() &&
-         !other->isBaby();
+  return other && canParent() && other->canParent();
 }
 
 std::shared_ptr<Llama> Llama::makeNewLlama() {
@@ -1157,10 +1156,12 @@ std::shared_ptr<Llama> TraderLlama::makeNewLlama() {
 
 void TraderLlama::aiStep(World &world) {
   Llama::aiStep(world);
-  if (!isAlive() || isTamed() || isPersistenceRequired() || isAgeLocked() ||
-      isVehicle()) {
+  if (!isAlive() || isTamed() || isPersistenceRequired() || isAgeLocked()) {
     return;
   }
+  const auto passengers = getPassengers();
+  if (passengers.size() == 1 && passengers.front()->isPlayer())
+    return;
   const auto holder = getLeashHolder();
   const auto *trader = dynamic_cast<const WanderingTrader *>(holder.get());
   if (!trader && (holder || hasLeash() || Mob::isLeashed()))

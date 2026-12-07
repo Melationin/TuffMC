@@ -116,6 +116,7 @@ public:
   void aiStep(World &world) override;
   void customServerAiStep(World &world) override;
   bool interact(World &world, ServerPlayer &player) override;
+  bool interact(World &world, ServerPlayer &player, bool offhand);
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
   void die(World &world, const DamageSource &source) override;
@@ -209,7 +210,8 @@ struct PiglinAi {
   static bool isZombified(const Entity &entity);
   static bool wantsToPickup(const Piglin &body, const ItemStack &stack);
 
-  static bool mobInteract(World &world, Piglin &body, ServerPlayer &player);
+  static bool mobInteract(World &world, Piglin &body, ServerPlayer &player,
+                          bool offhand);
   static void pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity);
   static void stopHoldingOffHandItem(World &world, Piglin &body,
                                      bool barteringEnabled);

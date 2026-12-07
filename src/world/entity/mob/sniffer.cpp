@@ -158,10 +158,48 @@ protected:
   }
 };
 
+class SnifferBreedGoal final : public BreedGoal {
+public:
+  explicit SnifferBreedGoal(Sniffer &sniffer) : BreedGoal(sniffer, 1.0) {}
+
+  bool canUse(World &world) override {
+    if (!animal_.isInLove())
+      return false;
+    partner_.reset();
+    const auto targeting =
+        TargetingConditions::forNonCombat().setRange(8.0).ignoreLineOfSight();
+    double closestDistance = 8.0 * 8.0 + 1.0;
+    for (Entity *entity : world.entitiesIn(animal_.boundingBox().inflate(8.0))) {
+      auto *candidate = dynamic_cast<Sniffer *>(entity);
+      if (!candidate || !candidate->isAlive() || candidate->isPanicking() ||
+          !animal_.canMate(*candidate) ||
+          !targeting.test(world, &animal_, *candidate)) {
+        continue;
+      }
+      const double distance = animal_.distanceToSqr(*candidate);
+      if (distance < closestDistance &&
+          animal_.hasLineOfSight(world, *candidate)) {
+        if (auto partner = std::dynamic_pointer_cast<Sniffer>(
+                candidate->weak_from_this().lock())) {
+          partner_ = partner;
+          closestDistance = distance;
+        }
+      }
+    }
+    return !partner_.expired();
+  }
+
+  bool canContinueToUse(World &world) override {
+    const auto partner = partner_.lock();
+    return partner && BreedGoal::canContinueToUse(world) &&
+           animal_.canMate(*partner) && animal_.hasLineOfSight(world, *partner);
+  }
+};
+
 class SnifferMatingBehavior final : public Behavior {
 public:
   explicit SnifferMatingBehavior(Sniffer &sniffer)
-      : Behavior({}, 100, 100), breed_(sniffer, 1.0) {}
+      : Behavior({}, 100, 100), breed_(sniffer) {}
 
 protected:
   bool checkExtraStartConditions(World &world, LivingEntity &) override {
@@ -190,7 +228,7 @@ protected:
   }
 
 private:
-  BreedGoal breed_;
+  SnifferBreedGoal breed_;
 };
 
 class SnifferFollowTemptationBehavior final : public Behavior {

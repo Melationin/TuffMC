@@ -1037,7 +1037,9 @@ void testPiglinBarterAndNetherConversions() {
   piglin->setItemSlot(EquipmentSlot::Body, ItemStack(Items::SADDLE, 1));
   piglin->setGuaranteedDrop(EquipmentSlot::Body);
   player->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::GOLD_INGOT, 2));
-  N1_CHECK(piglin->interact(world, *player));
+  // 26.1 PiglinAi.mobInteract only inspects the interacting hand.
+  N1_CHECK(!piglin->interact(world, *player, false));
+  N1_CHECK(piglin->interact(world, *player, true));
   N1_CHECK(player->getItemBySlot(EquipmentSlot::OffHand).count == 1);
   N1_CHECK(countItems(world, "minecraft:arrow") == 1);
   static_cast<AbstractPiglin &>(*piglin).finishConversion(world);

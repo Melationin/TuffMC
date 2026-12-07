@@ -1065,6 +1065,8 @@ bool Villager::hurtServer(World &world, const DamageSource &source,
     stopSleeping(world);
   }
   if (isAlive() && source.kind == DamageKind::LightningBolt &&
+      source.directEntity &&
+      source.directEntity->typeName() == "minecraft:lightning_bolt" &&
       world.difficulty != Difficulty::Peaceful) {
     if (auto witch = createMob(world, "minecraft:witch")) {
       snapToMob(*witch, position.x, position.y, position.z, yaw);

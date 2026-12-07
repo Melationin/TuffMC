@@ -14,6 +14,7 @@
 #include "tuff/world/level/world_game_rules.hpp"
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -166,6 +167,7 @@ public:
   ~World();
   World(World &&) noexcept;
   World &operator=(World &&) noexcept;
+  std::weak_ptr<const bool> aliveToken() const noexcept { return aliveToken_; }
   World(const World &) = delete;
   World &operator=(const World &) = delete;
   ChunkMap &chunkMap() noexcept { return *chunkMap_; }
@@ -1329,5 +1331,6 @@ private:
   bool hadPlayersForEmptyTime_ = false;
   std::vector<std::pair<const void *, AdminBroadcastCallback>>
       adminBroadcastListeners_;
+  std::shared_ptr<const bool> aliveToken_ = std::make_shared<bool>(true);
 };
 } // namespace tuff

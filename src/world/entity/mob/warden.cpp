@@ -596,11 +596,7 @@ protected:
 };
 
 bool isWardenTargetInWorld(const World &world, const Entity &target) noexcept {
-  if (target.isRemoved())
-    return false;
-  if (const World *tw = target.lastWorldPtr(); tw != nullptr)
-    return tw == &world;
-  return target.id <= 0 || world.hasEntityUuid(target.uuid);
+  return !target.isRemoved() && target.lastWorldPtr() == &world;
 }
 
 class StopAttackingIfTargetInvalidBehavior final : public Behavior {
@@ -852,17 +848,9 @@ void AngerManagement::tick(World &world) {
   }
 
   for (auto it = suspects_.begin(); it != suspects_.end();) {
-    const auto &suspect = *it->entity;
-    // Chunk unload and dimension transfer detach entities. Disconnect
-    // discards the live player after saving it.
-    const bool disconnected = suspect.isPlayer() && suspect.isRemoved() &&
-                              !static_cast<const LivingEntity &>(suspect)
-                                   .isDeadOrDying();
-    const bool detached = disconnected ||
-        (!suspect.isRemoved() && suspect.id > 0 &&
-         (suspect.lastWorldPtr() != &world || !world.hasEntityUuid(it->uuid)));
-    if (it->anger > 1 && !suspect.isRemoved() && !detached &&
-        (!filter_ || filter_(suspect))) {
+    const auto suspect = it->entity.lock();
+    const bool detached = !suspect || !isWardenTargetInWorld(world, *suspect);
+    if (it->anger > 1 && !detached && (!filter_ || filter_(*suspect))) {
       --it->anger;
       ++it;
     } else {
@@ -929,8 +917,10 @@ int AngerManagement::getActiveAnger(
 }
 
 int AngerManagement::getAngerFor(const Entity &entity) const noexcept {
+  if (entity.isRemoved() || entity.lastWorldPtr() == nullptr)
+    return 0;
   for (const auto &entry : suspects_) {
-    if (entry.uuid == entity.uuid)
+    if (entry.entity.lock().get() == &entity)
       return entry.anger;
   }
   return 0;
@@ -949,14 +939,14 @@ void AngerManagement::convertFromUuids(World &world) {
   for (auto it = angerByUuid_.begin(); it != angerByUuid_.end();) {
     std::shared_ptr<Entity> found;
     for (const auto &e : world.entities) {
-      if (e && !e->isRemoved() && e->uuid == it->first) {
+      if (e && e->uuid == it->first && isWardenTargetInWorld(world, *e)) {
         found = e;
         break;
       }
     }
     if (!found) {
       for (Entity *p : world.players()) {
-        if (p && !p->isRemoved() && p->uuid == it->first) {
+        if (p && p->uuid == it->first && isWardenTargetInWorld(world, *p)) {
           found = p->weak_from_this().lock();
           break;
         }
@@ -989,8 +979,10 @@ void AngerManagement::sortAndUpdateHighestAnger() {
               const bool angryB = angerLevelByAnger(b.anger) == AngerLevel::Angry;
               if (angryA != angryB)
                 return angryA;
-              const bool playerA = a.entity->isPlayer();
-              const bool playerB = b.entity->isPlayer();
+              const auto entityA = a.entity.lock();
+              const auto entityB = b.entity.lock();
+              const bool playerA = entityA && entityA->isPlayer();
+              const bool playerB = entityB && entityB->isPlayer();
               if (playerA != playerB)
                 return playerA;
               return a.anger > b.anger;
@@ -1003,8 +995,11 @@ void AngerManagement::sortAndUpdateHighestAnger() {
 
 std::shared_ptr<Entity> AngerManagement::getTopSuspect() const {
   for (const auto &entry : suspects_) {
-    if (!entry.entity->isRemoved() && (!filter_ || filter_(*entry.entity)))
-      return entry.entity;
+    if (auto entity = entry.entity.lock();
+        entity && !entity->isRemoved() && entity->lastWorldPtr() &&
+        (!filter_ || filter_(*entity))) {
+      return entity;
+    }
   }
   return nullptr;
 }
@@ -1289,18 +1284,11 @@ bool Warden::canTargetEntity(const Entity *entity) const {
   if (!entity || !entity->isLiving() || entity->isRemoved() ||
       entity->isInvulnerable() || isAlliedTo(*entity))
     return false;
-  if (lastWorld_ != nullptr) {
-    if (!lastWorld_->worldBorder().isWithinBounds(entity->boundingBox()))
-      return false;
-    const World *targetWorld = entity->lastWorldPtr();
-    if (targetWorld != nullptr && targetWorld != lastWorld_)
-      return false;
-    if (targetWorld == nullptr && entity->id > 0 &&
-        !lastWorld_->hasEntityUuid(entity->uuid)) {
-      return false;
-    }
-    if (areOnSameScoreboardTeam(*lastWorld_, *this, *entity))
-      return false;
+  const World *targetWorld = entity->lastWorldPtr();
+  if (!targetWorld || (lastWorld_ && targetWorld != lastWorld_) ||
+      !targetWorld->worldBorder().isWithinBounds(entity->boundingBox()) ||
+      areOnSameScoreboardTeam(*targetWorld, *this, *entity)) {
+    return false;
   }
   const auto *living = static_cast<const LivingEntity *>(entity);
   if (living->isDeadOrDying())

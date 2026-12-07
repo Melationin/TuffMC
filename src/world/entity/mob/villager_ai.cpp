@@ -1433,12 +1433,7 @@ protected:
     if (!world.rules.mobGriefing)
       return false;
     auto *villager = dynamic_cast<Villager *>(&body);
-    if (!villager || !brain_ ||
-        villager->profession() != VillagerProfessionId::Farmer)
-      return false;
-    const auto sites = brain_->getMemoryAs<std::vector<BrainGlobalPos>>(
-        MemoryModuleType::SecondaryJobSite);
-    if (!sites)
+    if (!villager || villager->profession() != VillagerProfessionId::Farmer)
       return false;
     validFarmland_.clear();
     const Pos base = villager->blockPosition();
@@ -1446,13 +1441,7 @@ protected:
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dz = -1; dz <= 1; ++dz) {
           const Pos p{base.x + dx, base.y + dy, base.z + dz};
-          const Pos farmland = p.relative(Direction::Down);
-          const auto matchesFarmland = [&](const BrainGlobalPos &site) {
-            return site.dimension == world.dimensionId() &&
-                   site.pos == farmland;
-          };
-          if (std::any_of(sites->begin(), sites->end(), matchesFarmland) &&
-              isValidPos(world, p, *villager)) {
+          if (isValidPos(world, p, *villager)) {
             validFarmland_.push_back(p);
           }
         }

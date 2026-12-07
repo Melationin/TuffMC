@@ -858,7 +858,7 @@ void Witch::aiStep(World &world) {
       if (!potionId.empty()) {
         setItemSlot(EquipmentSlot::MainHand,
                     makePotionStack("minecraft:potion", potionId));
-        usingTime_ = 26;
+        usingTime_ = 32;
         setUsingItem(true);
 
         AttributeInstance &speedAttr =
@@ -895,7 +895,9 @@ float Witch::getDamageAfterMagicAbsorb(const DamageSource &source,
   if (source.causingEntity == this) {
     damage = 0.0f;
   }
-  if (source.kind == DamageKind::Magic) {
+  if (source.kind == DamageKind::Magic ||
+      source.kind == DamageKind::IndirectMagic ||
+      source.kind == DamageKind::SonicBoom || source.kind == DamageKind::Thorns) {
     damage *= 0.15f;
   }
   return damage;
