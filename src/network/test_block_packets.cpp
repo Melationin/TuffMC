@@ -209,10 +209,13 @@ void Session::handleTestInstanceBlockActionPacket(Reader &in) {
     }
     // QUERY 用模板尺寸回答；INIT 的 size 为空（对照 Java）。
     if (packet.action == TestInstanceBlockAction::Query && packet.data.test) {
-      const auto it =
-          world_->savedStructureTemplates.find(*packet.data.test);
-      if (it != world_->savedStructureTemplates.end())
-        status.size = it->second.size;
+      Pos probedSize{};
+      StructureLoadOptions probeOpts;
+      probeOpts.name = *packet.data.test;
+      probeOpts.placeBlocks = false;
+      probeOpts.outSize = &probedSize;
+      if (loadWorldStructureTemplate(*world_, probeOpts))
+        status.size = probedSize;
     }
     Writer out;
     writeClientboundTestInstanceBlockStatus(out, status);

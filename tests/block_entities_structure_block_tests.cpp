@@ -10,7 +10,9 @@
 #include "tuff/network/wire.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <array>
@@ -205,7 +207,8 @@ void testNbtRoundTrip() {
               StructureMode::Data,
           "empty state defaults DATA");
   const nbt::Tag emptyFirst = saveBlockEntityWithId(*empty);
-  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, airState());
+  auto emptyLoaded =
+      loadBlockEntityFromNbt(emptyFirst, Blocks::STRUCTURE_BLOCK.defaultState());
   const nbt::Tag emptySecond = saveBlockEntityWithId(*emptyLoaded);
   require(nbtEqual(emptyFirst, emptySecond), "empty state byte identity");
   require(emptyFirst.get("name")->asStringView().empty(), "empty name");
@@ -611,6 +614,42 @@ void testSessionHandler(const ProtocolData &data) {
               world.savedStructureTemplates.end(),
           "handler executes SAVE_AREA");
 
+  // S3D-P0-12: LOAD_AREA 首次尺寸不一致时只更新 size/author 作为准备步骤，
+  // 不覆盖目标方块；第二次尺寸一致时才执行放置。
+  const Pos loadOrigin{8, 64, 6};
+  world.setBlock(loadOrigin, Blocks::DIAMOND_BLOCK.defaultState(), 2);
+  ServerboundSetStructureBlockPacket loadPacket = packet;
+  loadPacket.updateType = StructureUpdateType::LoadArea;
+  loadPacket.mode = StructureMode::Load;
+  loadPacket.offset = {4, 0, 1};
+  loadPacket.size = {0, 0, 0};
+  loadPacket.integrity = 1.0F;
+  {
+    Writer loadOut;
+    writeServerboundSetStructureBlockPacket(loadOut, loadPacket);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_structure_block"),
+              loadOut.data));
+    (void)drainPackets(session);
+  }
+  auto prepared = structureBlockEntityAt(world, pos);
+  require(prepared != nullptr && prepared->structureSize == Pos{2, 1, 2},
+          "LOAD_AREA preparation updates size");
+  require(world.getBlock(loadOrigin).is(Blocks::DIAMOND_BLOCK),
+          "LOAD_AREA preparation click must not overwrite destination blocks");
+
+  loadPacket.size = {2, 1, 2};
+  {
+    Writer loadOut;
+    writeServerboundSetStructureBlockPacket(loadOut, loadPacket);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_structure_block"),
+              loadOut.data));
+    (void)drainPackets(session);
+  }
+  require(world.getBlock(loadOrigin).is(Blocks::STONE),
+          "LOAD_AREA places structure once size matches");
+
   // 权限不足时忽略。
   World otherWorld;
   otherWorld.loadChunk(0, 0);
@@ -630,6 +669,128 @@ void testSessionHandler(const ProtocolData &data) {
   auto untouched = structureBlockEntityAt(otherWorld, pos);
   require(untouched->structureName == "test:untouched",
           "low permission leaves entity untouched");
+}
+
+void testPlaceStructureSameSizeAndPlacementPasses() {
+  // S3D-P0-12: placeStructureIfSameSize 门控 LOAD 模式与尺寸匹配。
+  {
+    World world;
+    loadArea(world);
+    const Pos savePos{0, 64, 0};
+    auto saver = placeStructureBlock(world, savePos, StructureMode::Save);
+    saver->structureName = "test:samesize";
+    saver->author = "Builder";
+    saver->structurePos = {1, 0, 1};
+    saver->structureSize = {2, 1, 1};
+    world.setBlock(Pos{1, 64, 1}, Blocks::STONE.defaultState(), 2);
+    world.setBlock(Pos{2, 64, 1}, Blocks::GOLD_BLOCK.defaultState(), 2);
+    require(saver->saveStructure(world, savePos), "save samesize template");
+
+    const Pos loadPos{0, 64, 5};
+    auto loader = placeStructureBlock(world, loadPos, StructureMode::Save);
+    loader->structureName = "test:samesize";
+    loader->structurePos = {1, 0, 1};
+    loader->structureSize = {2, 1, 1};
+    world.setBlock(Pos{1, 64, 6}, Blocks::EMERALD_BLOCK.defaultState(), 2);
+    require(!loader->placeStructureIfSameSize(world, loadPos),
+            "non-LOAD mode rejected");
+    require(world.getBlock(Pos{1, 64, 6}).is(Blocks::EMERALD_BLOCK),
+            "non-LOAD mode leaves blocks untouched");
+
+    loader->mode = StructureMode::Load;
+    loader->structureSize = {1, 1, 1};
+    loader->author = "OldAuthor";
+    require(!loader->placeStructureIfSameSize(world, loadPos),
+            "size mismatch prepares without placing");
+    require(loader->structureSize == Pos{2, 1, 1},
+            "preparation updates structureSize");
+    require(loader->author == "Builder", "preparation updates author");
+    require(world.getBlock(Pos{1, 64, 6}).is(Blocks::EMERALD_BLOCK),
+            "size mismatch leaves destination untouched");
+
+    require(loader->placeStructureIfSameSize(world, loadPos),
+            "matching size places structure");
+    require(world.getBlock(Pos{1, 64, 6}).is(Blocks::STONE),
+            "placed stone on second click");
+    require(world.getBlock(Pos{2, 64, 6}).is(Blocks::GOLD_BLOCK),
+            "placed gold on second click");
+  }
+
+  // S3D-P0-13: 覆盖已有容器时不撒落原容器内容且正确载入模板 NBT；
+  // 非 strict 放置完成后执行边缘形状与邻居更新。
+  {
+    World world;
+    loadArea(world);
+    const Pos srcPos{1, 64, 1};
+    world.setBlock(srcPos, Blocks::CHEST.defaultState(), 2);
+    auto srcChest = world.getBlockEntity<ChestBlockEntity>(srcPos);
+    require(srcChest != nullptr, "source chest created");
+    srcChest->setItem(0, itemStack("minecraft:emerald", 3));
+
+    const Pos savePos{0, 64, 0};
+    auto saver = placeStructureBlock(world, savePos, StructureMode::Save);
+    saver->structureName = "test:chest_tpl";
+    saver->structurePos = {1, 0, 1};
+    saver->structureSize = {1, 1, 1};
+    require(saver->saveStructure(world, savePos, false), "save chest template");
+
+    // 目标位置放同状态箱子并塞入钻石；覆盖时不得掉出钻石，且箱内应换成绿宝石。
+    const Pos dstPos{5, 64, 5};
+    world.setBlock(dstPos, Blocks::CHEST.defaultState(), 2);
+    auto dstChest = world.getBlockEntity<ChestBlockEntity>(dstPos);
+    require(dstChest != nullptr, "dest chest created");
+    dstChest->setItem(0, itemStack("minecraft:diamond", 5));
+
+    const Pos loadPos{4, 64, 4};
+    auto loader = placeStructureBlock(world, loadPos, StructureMode::Load);
+    loader->structureName = "test:chest_tpl";
+    loader->structurePos = {1, 0, 1};
+    loader->structureSize = {1, 1, 1};
+    require(loader->loadStructure(world, loadPos, true),
+            "load chest template over existing chest");
+
+    int droppedItems = 0;
+    for (const auto &ent : world.entities) {
+      if (ent && !ent->isRemoved() && ent->isItemEntity())
+        ++droppedItems;
+    }
+    require(droppedItems == 0,
+            "barrier(820) pre-clear must suppress previous container drops");
+    auto replacedChest = world.getBlockEntity<ChestBlockEntity>(dstPos);
+    require(replacedChest != nullptr, "replaced chest exists");
+    require(replacedChest->getItem(0).is(Items::EMERALD) &&
+                replacedChest->getItem(0).count == 3,
+            "replaced chest receives saved template NBT");
+
+    // 非 strict 放置完成后执行边缘形状更新：放置单格栅栏紧邻石头时应自动连接。
+    const Pos fenceSrc{1, 64, 3};
+    world.setBlock(fenceSrc, Blocks::OAK_FENCE.defaultState(), 2);
+    saver->structureName = "test:fence_tpl";
+    saver->structurePos = {1, 0, 3};
+    saver->structureSize = {1, 1, 1};
+    require(saver->saveStructure(world, savePos, false), "save fence template");
+
+    const Pos fenceDst{10, 64, 5};
+    world.setBlock(fenceDst.relative(Direction::East),
+                   Blocks::STONE.defaultState(), 2);
+    loader->structureName = "test:fence_tpl";
+    loader->structurePos = {6, 0, 1};
+    loader->strict = false;
+    require(loader->loadStructure(world, loadPos, true),
+            "non-strict fence load");
+    require(world.getBlock(fenceDst).getView("east", "false") == "true",
+            "non-strict load runs edge/neighbor shape updates");
+
+    // strict=true 跳过最终形状更新。
+    const Pos strictFenceDst{10, 64, 8};
+    world.setBlock(strictFenceDst.relative(Direction::East),
+                   Blocks::STONE.defaultState(), 2);
+    loader->structurePos = {6, 0, 4};
+    loader->strict = true;
+    require(loader->loadStructure(world, loadPos, true), "strict fence load");
+    require(world.getBlock(strictFenceDst).getView("east", "false") == "false",
+            "strict load skips final shape updates");
+  }
 }
 
 void testSkeletonRemoval() {
@@ -652,6 +813,7 @@ int main(int argc, char **argv) {
   testDetectSize();
   testSaveAndLoad();
   testRedstoneTrigger();
+  testPlaceStructureSameSizeAndPlacementPasses();
   testPacketWire();
   testSkeletonRemoval();
   if (argc >= 2) {

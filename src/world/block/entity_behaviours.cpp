@@ -23,17 +23,17 @@ LivingEntity *explosionBlockIndirectSource(World &world,
 namespace {
 
 // ---- entityInside ----
-void lavaEntityInside(World &world, Pos, const BlockState &, Entity &entity,
-                      InsideBlockEffectApplier &collector, bool) {
-  collector.apply(InsideBlockEffectType::LavaIgnite);
-  entity.lavaHurt(world);
-}
-
+// 对应 `BaseFireBlock.entityInside`（`BaseFireBlock.java:132-139`）：
+// 清除冰冻、点火、随后在 `FireIgnite` 之后结算火焰伤害；岩浆方块本身不挂
+// `entityInside`，统一由 `LavaFluid.entityInside` 按真实流体高度触发。
 template <int Damage>
-void fireEntityInside(World &world, Pos, const BlockState &, Entity &entity,
+void fireEntityInside(World &, Pos, const BlockState &, Entity &,
                       InsideBlockEffectApplier &collector, bool) {
+  collector.apply(InsideBlockEffectType::ClearFreeze);
   collector.apply(InsideBlockEffectType::FireIgnite);
-  entity.applyFireBlockEffect(world, static_cast<float>(Damage));
+  collector.runAfter(InsideBlockEffectType::FireIgnite, [](Entity &e, World &w) {
+    e.hurt(w, DamageKind::Fire, static_cast<float>(Damage));
+  });
 }
 
 template <int Damage>
@@ -203,12 +203,34 @@ void targetProjectileHit(World &world, const BlockState &state,
     targetHit(world, hit.pos, state, power, projectile.targetBlockPulseTicks());
 }
 
-void decoratedPotProjectileHit(World &world, const BlockState &,
+void decoratedPotProjectileHit(World &world, const BlockState &state,
                                const BlockHitResult &hit,
                                Projectile &projectile) {
-  world.setBlock(hit.pos, airState(), 3);
-  for (int i = 0; i < 4; ++i)
-    world.spawnItem(hit.pos, "minecraft:brick", 1);
+  Entity *owner = projectile.getOwner(world);
+  bool canBreak = false;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(owner)) {
+    canBreak = player->mayBuild;
+  } else if (owner != nullptr) {
+    canBreak = world.rules.mobGriefing;
+  } else {
+    canBreak = true;
+  }
+  if (!canBreak)
+    return;
+  const BlockState crackedState =
+      state.with(PropertyKind::Cracked, std::uint8_t{1});
+  world.setBlock(hit.pos, crackedState, 260);
+  const auto pot = world.getBlockEntity<DecoratedPotBlockEntity>(hit.pos);
+  BlockLootOptions opts;
+  opts.breaker = &projectile;
+  opts.blockEntity = pot.get();
+  world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, hit.pos,
+                             crackedState);
+  world.dropBlockLoot(hit.pos, crackedState, opts);
+  if (world.removeBlock(hit.pos, false)) {
+    world.gameEvent(GameEventId::BlockDestroy, hit.pos,
+                    GameEventContext::of(&projectile, crackedState));
+  }
   world.log.push_back(
       {"decorated_pot_shattered", hit.pos, projectile.typeName()});
 }
@@ -371,9 +393,7 @@ void bindEntityBlockBehaviours(Block &block) {
   auto &e = block.entityBehaviours_;
 
   // entityInside
-  if (&block == &Blocks::LAVA) {
-    e.entityInside = &lavaEntityInside;
-  } else if (&block == &Blocks::FIRE) {
+  if (&block == &Blocks::FIRE) {
     e.entityInside = &fireEntityInside<1>;
   } else if (&block == &Blocks::SOUL_FIRE) {
     e.entityInside = &fireEntityInside<2>;

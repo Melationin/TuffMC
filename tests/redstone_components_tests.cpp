@@ -1,12 +1,22 @@
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/core/shapes.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace tuff;
 
@@ -575,6 +585,275 @@ void testRailTJunctionSignalSources() {
   }
 }
 
+std::uint32_t javaPosHashForTest(Pos p) noexcept {
+  const std::uint32_t h = (static_cast<std::uint32_t>(p.y) +
+                           static_cast<std::uint32_t>(p.z) * 31u) *
+                              31u +
+                          static_cast<std::uint32_t>(p.x);
+  return h ^ (h >> 16);
+}
+
+void testS3Batch1ParityFixes() {
+  // S3A-P0-4: 64-bit sub-tick order across INT32_MAX must not wrap negative.
+  {
+    World w;
+    setupFloor(w);
+    const std::int64_t olderOrder =
+        static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max());
+    const std::int64_t newerOrder = olderOrder + 1;
+    w.scheduleTick(ScheduledTick{{1, 64, 1}, Blocks::STONE, 5, 0, olderOrder});
+    w.scheduleTick(ScheduledTick{{2, 64, 1}, Blocks::STONE, 5, 0, newerOrder});
+    const auto ticks = w.scheduledTicks();
+    require(ticks.size() == 2, "two ticks scheduled across INT32_MAX");
+    require(ticks[0].order == olderOrder && ticks[1].order == newerOrder,
+            "64-bit sub-tick order preserved without 32-bit sign wrap");
+  }
+
+  // S3A-P0-5 / S3C-P0-3: Unified registration-ordered block entity tick pass
+  // (Campfire registered before Hopper pops cooked item before Hopper sucks it).
+  {
+    auto runCampfireHopper = [](bool campfireFirst) -> bool {
+      World w;
+      setupFloor(w);
+      const Pos hopperPos{4, 64, 4};
+      const Pos campfirePos{4, 65, 4};
+      if (campfireFirst) {
+        w.setBlock(campfirePos,
+                   Blocks::CAMPFIRE.defaultState().with("lit", "true"), 3);
+        w.setBlock(hopperPos,
+                   Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+      } else {
+        w.setBlock(hopperPos,
+                   Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+        w.setBlock(campfirePos,
+                   Blocks::CAMPFIRE.defaultState().with("lit", "true"), 3);
+      }
+      auto cf = w.getBlockEntity<CampfireBlockEntity>(campfirePos);
+      auto hop = w.getBlockEntity<HopperBlockEntity>(hopperPos);
+      require(cf != nullptr && hop != nullptr, "campfire and hopper created");
+      cf->items[0] = itemStack("minecraft:beef", 1);
+      cf->cookingTime[0] = 600;
+      cf->cookingProgress[0] = 599;
+      hop->cooldownTime = 0;
+      w.tick();
+      return !hop->isEmpty();
+    };
+    require(runCampfireHopper(true),
+            "campfire registered before hopper cooks before hopper sucks on same tick");
+    require(!runCampfireHopper(false),
+            "hopper registered before campfire ticks before campfire finishes cooking");
+  }
+
+  // S3A-P0-6: Redstone wire notifies the 7-position batch in Java HashSet order.
+  {
+    World w;
+    setupFloor(w);
+    const Pos wirePos{4, 64, 4};
+    placeWire(w, wirePos);
+    w.rawSetBlock({3, 64, 4}, Blocks::REDSTONE_BLOCK.defaultState());
+    w.traceUpdates = true;
+    w.log.clear();
+    w.neighborChanged(wirePos, Blocks::REDSTONE_BLOCK);
+
+    std::array<Pos, 7> expected{
+        wirePos,
+        wirePos.relative(Direction::Down),
+        wirePos.relative(Direction::Up),
+        wirePos.relative(Direction::North),
+        wirePos.relative(Direction::South),
+        wirePos.relative(Direction::West),
+        wirePos.relative(Direction::East),
+    };
+    std::stable_sort(expected.begin(), expected.end(), [](Pos a, Pos b) {
+      return (javaPosHashForTest(a) & 15u) < (javaPosHashForTest(b) & 15u);
+    });
+    // The first neighbor notification emitted by each center's updateNeighborsAt
+    // is center.relative(West), so check the West-offset of each expected center
+    // in order within the 7*6 wire-sourced neighbor notifications.
+    std::vector<Pos> centers;
+    int seen = 0;
+    for (const auto &entry : w.log) {
+      if (entry.kind == "neighbor" && entry.detail == "minecraft:redstone_wire") {
+        // Every Multi update visits West, East, Down, Up, North, South (6 entries).
+        if (centers.size() < 7) {
+          if (seen == 0) {
+            centers.push_back(entry.pos.relative(Direction::East));
+          }
+          seen = (seen + 1) % 6;
+        }
+      }
+    }
+    require(centers.size() == 7, "wire emitted 7 neighbor-center batches");
+    for (std::size_t i = 0; i < 7; ++i) {
+      require(centers[i] == expected[i],
+              "wire notification center order matches Java HashSet<BlockPos>");
+    }
+  }
+
+  // S3A-P0-7: Piston clears & shape-updates vacated cells in Java HashMap order.
+  {
+    World w;
+    setupFloor(w);
+    // Raise assembly above floor (y=66..67). Slime at {4,66,13..15} pushes Stone
+    // at {4,67,14} (Java HashMap bucket 15) and {4,67,15} (bucket 0). Observers
+    // at {3,67,14..15} face East toward the non-sticky Stone cells so they stay
+    // put and schedule ticks in exact vacated-cell shape-update order.
+    w.rawSetBlock({2, 66, 13}, Blocks::REDSTONE_BLOCK.defaultState());
+    w.rawSetBlock({3, 66, 13},
+                  Blocks::PISTON.defaultState().with("facing", "east"));
+    w.rawSetBlock({4, 66, 13}, Blocks::SLIME_BLOCK.defaultState());
+    w.rawSetBlock({4, 66, 14}, Blocks::SLIME_BLOCK.defaultState());
+    w.rawSetBlock({4, 66, 15}, Blocks::SLIME_BLOCK.defaultState());
+    const Pos v14{4, 67, 14};
+    const Pos v15{4, 67, 15};
+    w.rawSetBlock(v14, Blocks::STONE.defaultState());
+    w.rawSetBlock(v15, Blocks::STONE.defaultState());
+    w.rawSetBlock({3, 67, 14},
+                  Blocks::OBSERVER.defaultState().with("facing", "east"));
+    w.rawSetBlock({3, 67, 15},
+                  Blocks::OBSERVER.defaultState().with("facing", "east"));
+    w.blockEvent({3, 66, 13}, Blocks::PISTON, 0,
+                 static_cast<int>(Direction::East));
+    w.tick();
+
+    const auto ticks = w.scheduledTicks();
+    int idx14 = -1, idx15 = -1;
+    for (int i = 0; i < static_cast<int>(ticks.size()); ++i) {
+      if (ticks[static_cast<std::size_t>(i)].pos == Pos{3, 67, 14})
+        idx14 = i;
+      if (ticks[static_cast<std::size_t>(i)].pos == Pos{3, 67, 15})
+        idx15 = i;
+    }
+    require(idx14 >= 0 && idx15 >= 0,
+            "both observers scheduled ticks on vacated cells");
+    require((javaPosHashForTest(v15) & 15u) < (javaPosHashForTest(v14) & 15u),
+            "test fixture verifies reversed HashMap bucket order (0 < 15)");
+    require(idx15 < idx14,
+            "vacated-cell shape updates follow Java HashMap bucket order");
+  }
+
+  // S3A-P0-8: PistonStructureResolver puts only the struck half of tall_seagrass
+  // in toDestroy; upper half collapses via updateShape and restores water.
+  {
+    World w;
+    setupFloor(w);
+    const Pos pistonPos{2, 64, 2};
+    const Pos low{3, 64, 2};
+    const Pos high{3, 65, 2};
+    w.rawSetBlock(pistonPos,
+                  Blocks::PISTON.defaultState().with("facing", "east"));
+    w.rawSetBlock(low, Blocks::TALL_SEAGRASS.defaultState().with("half", "lower"));
+    w.rawSetBlock(high, Blocks::TALL_SEAGRASS.defaultState().with("half", "upper"));
+    PistonStructureResolver r(w, pistonPos, Direction::East, true);
+    require(r.resolve(), "piston resolves into tall_seagrass lower half");
+    require(r.toDestroy().size() == 1 && r.toDestroy()[0] == low,
+            "only struck tall_seagrass half enters toDestroy");
+
+    w.setBlock({1, 64, 2}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    stepTicks(w, 4);
+    require(w.getBlock(high).is(Blocks::WATER),
+            "upper tall_seagrass collapses via updateShape and restores water");
+  }
+
+  // S3A-P0-9: World::isHandlingTick() is true during scheduled functions.
+  {
+    World w;
+    setupFloor(w);
+    bool seenHandlingTick = false;
+    w.observers().functionExecutor = [&](World &world, std::string_view, bool) {
+      seenHandlingTick = world.isHandlingTick();
+      return 1;
+    };
+    w.scheduledFunctions.push_back(ScheduledFunction{"test:fn", 1, 1, false});
+    w.tick();
+    require(seenHandlingTick,
+            "handlingTick_ is true while scheduled functions execute");
+    require(!w.isHandlingTick(),
+            "handlingTick_ is cleared after World::tick()");
+  }
+
+  // S3A-P0-10: Same-type rail rewrite still invokes affectNeighborsAfterRemoval.
+  {
+    World w;
+    setupFloor(w);
+    const Pos railPos{5, 64, 5};
+    w.rawSetBlock(
+        railPos,
+        Blocks::RAIL.defaultState().with("shape", "ascending_east"));
+    w.traceUpdates = true;
+    w.log.clear();
+    w.setBlock(railPos,
+               Blocks::RAIL.defaultState().with("shape", "east_west"), 3);
+    bool notifiedAbove = false;
+    for (const auto &entry : w.log) {
+      if (entry.kind == "neighbor" &&
+          entry.pos == railPos.relative(Direction::Up).relative(Direction::West) &&
+          entry.detail == "minecraft:rail") {
+        notifiedAbove = true;
+        break;
+      }
+    }
+    require(notifiedAbove,
+            "same-type ascending->flat rail rewrite runs railAffectNeighborsAfterRemoval");
+  }
+
+  // S3A-P0-11: Sparse random tick tests exact sampled coordinate (not ordinal).
+  {
+    auto decayTickForPos = [](Pos grassPos) -> int {
+      World w;
+      w.loadChunk(0, 0);
+      w.setSeed(42);
+      w.random.setSeed(42);
+      w.setWeatherParameters(1000000, 0, false, false);
+      w.rawSetBlock(grassPos, Blocks::GRASS_BLOCK.defaultState());
+      w.rawSetBlock(grassPos.relative(Direction::Up),
+                    Blocks::WATER.defaultState());
+      w.rules.randomTickSpeed = 1;
+      for (int t = 1; t <= 16384; ++t) {
+        w.tick();
+        if (w.getBlock(grassPos).is(Blocks::DIRT))
+          return t;
+      }
+      return -1;
+    };
+    const int tickA = decayTickForPos({0, 64, 0});
+    const int tickB = decayTickForPos({15, 78, 15});
+    require(tickA > 0 && tickB > 0,
+            "single sparse grass block decays via exact random-tick coordinate");
+    require(tickA != tickB,
+            "different coordinates in same sparse section do not share ordinal-0 hit tick");
+  }
+
+  // S3B-P0-1 / S3D-P0-4: Copper golem statue preserves BlockEntity across variants.
+  {
+    World w;
+    setupFloor(w);
+    const Block *normalStatue = findBlockByName("minecraft:copper_golem_statue");
+    const Block *exposedStatue =
+        findBlockByName("minecraft:exposed_copper_golem_statue");
+    require(normalStatue != nullptr && exposedStatue != nullptr,
+            "copper golem statue blocks registered");
+    const Pos statuePos{6, 64, 6};
+    w.setBlock(statuePos, normalStatue->defaultState(), 3);
+    auto beBefore = w.getBlockEntity(statuePos);
+    require(beBefore != nullptr &&
+                beBefore->type == BlockEntityType::CopperGolemStatue,
+            "copper golem statue block entity created");
+    beBefore->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    beBefore->extraNbt->put("CustomName", nbt::Tag::makeString("\"Buddy\""));
+
+    w.setBlock(statuePos, exposedStatue->defaultState(), 3);
+    auto beAfter = w.getBlockEntity(statuePos);
+    require(beAfter.get() == beBefore.get(),
+            "copper golem statue variant change preserves existing BlockEntity");
+    require(beAfter->cachedState.is(*exposedStatue),
+            "preserved statue BlockEntity updates cachedState");
+    require(beAfter->extraNbt != nullptr &&
+                beAfter->extraNbt->get("CustomName") != nullptr,
+            "preserved statue BlockEntity retains CustomName");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -586,6 +865,7 @@ int main() {
   testComparatorCompareSubtractAndAnalogRead();
   testButtonsCopperBulbAndPistons();
   testRailTJunctionSignalSources();
+  testS3Batch1ParityFixes();
   std::cout << "redstone_components_tests passed\n";
   return 0;
 }

@@ -1,6 +1,7 @@
 #include "tuff/world/level/gameevent/vibration_system.hpp"
 
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/sculk_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -553,6 +554,99 @@ void testTickerAdjacentChunksRedstoneStrengthAndCodecs() {
                              emptyEncoded));
 }
 
+void testSculkVeinWaterloggedAndVibrationDirtyTracking() {
+  // S3A-P0-2: sculk vein spread must not replace a waterlogged non-replaceable
+  // block (e.g. stone slab), while plain water source remains replaceable.
+  {
+    World world;
+    load3x3Chunks(world, 0, 0);
+    // Solid floor at y=63 so sculk vein can attach to the top face of (2,63,2)
+    // and (0,63,2).
+    for (int x = -2; x <= 4; ++x)
+      for (int z = -2; z <= 4; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+
+    const Pos center{1, 64, 2};
+    const Pos slabPos{2, 64, 2};
+    const Pos waterPos{0, 64, 2};
+    world.rawSetBlock(
+        slabPos,
+        Blocks::STONE_SLAB.defaultState().with("waterlogged", "true"));
+    world.rawSetBlock(waterPos, Blocks::WATER.defaultState());
+
+    SculkSpreader spreader = SculkSpreader::createLevelSpreader();
+    spreader.addCursors(center, 20);
+    for (int i = 0; i < 6; ++i)
+      spreader.updateCursors(world, center, world.random, true);
+
+    assert(world.getBlock(slabPos).is(Blocks::STONE_SLAB));
+    assert(world.getBlock(slabPos).getView("waterlogged") == "true");
+  }
+
+  // S3A-P0-3: SculkSensor, CalibratedSculkSensor, and SculkShrieker wire
+  // onDataChanged so vibration selection, countdown, and delivery mark the
+  // owning block entity dirty via blockEntityMutationObserver.
+  {
+    World world;
+    load3x3Chunks(world, 0, 0);
+    world.setGameTime(200);
+
+    const Pos sensorPos{0, 64, 0};
+    const Pos calPos{0, 64, 4};
+    const Pos shriekerPos{0, 64, 8};
+    world.setBlock(sensorPos, Blocks::SCULK_SENSOR.defaultState(), 3);
+    world.setBlock(calPos, Blocks::CALIBRATED_SCULK_SENSOR.defaultState(), 3);
+    world.setBlock(shriekerPos, Blocks::SCULK_SHRIEKER.defaultState(), 3);
+
+    auto sensor = world.getBlockEntity<SculkSensorBlockEntity>(sensorPos);
+    auto cal = world.getBlockEntity<CalibratedSculkSensorBlockEntity>(calPos);
+    auto shrieker = world.getBlockEntity<SculkShriekerBlockEntity>(shriekerPos);
+    assert(sensor && cal && shrieker);
+    assert(sensor->makeVibrationUser().onDataChanged != nullptr);
+    assert(cal->makeVibrationUser().onDataChanged != nullptr);
+    assert(shrieker->makeVibrationUser().onDataChanged != nullptr);
+
+    int sensorDirty = 0;
+    int calDirty = 0;
+    int shriekerDirty = 0;
+    world.observers().blockEntityMutationObserver = [&](Pos p) {
+      if (p == sensorPos)
+        ++sensorDirty;
+      else if (p == calPos)
+        ++calDirty;
+      else if (p == shriekerPos)
+        ++shriekerDirty;
+    };
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{3.5, 64.5, 4.5});
+    player->uuid = generateEntityUuid();
+    world.addEntity(player);
+
+    // Emit a step vibration reachable by the sensors, and a sensor-click
+    // vibration (#minecraft:shrieker_can_listen) reachable by the shrieker.
+    world.gameEvent(GameEventId::Step, Vec3{3.5, 64.5, 4.5},
+                    GameEventContext::of(player.get()));
+    world.gameEvent(GameEventId::SculkSensorTendrilsClicking,
+                    Vec3{0.5, 64.5, 4.5},
+                    GameEventContext::of(player.get()));
+
+    // First tick selects candidate and decrements travel time (calls onDataChanged).
+    world.tick();
+    assert(sensorDirty > 0);
+    assert(calDirty > 0);
+    assert(shriekerDirty > 0);
+
+    const int sensorBeforeDeliver = sensorDirty;
+    const int calBeforeDeliver = calDirty;
+    const int shriekerBeforeDeliver = shriekerDirty;
+    for (int t = 0; t < 10; ++t)
+      world.tick();
+    assert(sensorDirty > sensorBeforeDeliver);
+    assert(calDirty > calBeforeDeliver);
+    assert(shriekerDirty > shriekerBeforeDeliver);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -560,5 +654,6 @@ int main() {
   testDispatcherRangeOrderReentrancyAndUnload();
   testVibrationSelectorAndValidityAndOcclusion();
   testTickerAdjacentChunksRedstoneStrengthAndCodecs();
+  testSculkVeinWaterloggedAndVibrationDirtyTracking();
   return 0;
 }

@@ -212,6 +212,61 @@ void testProtocolOrderMatchesEnum() {
          BlockEntityType::Unknown);
 }
 
+BlockState sampleBlockStateForType(BlockEntityType type) {
+  switch (type) {
+  case BlockEntityType::Furnace: return Blocks::FURNACE.defaultState();
+  case BlockEntityType::Chest: return Blocks::CHEST.defaultState();
+  case BlockEntityType::TrappedChest: return Blocks::TRAPPED_CHEST.defaultState();
+  case BlockEntityType::EnderChest: return Blocks::ENDER_CHEST.defaultState();
+  case BlockEntityType::Jukebox: return Blocks::JUKEBOX.defaultState();
+  case BlockEntityType::Dispenser: return Blocks::DISPENSER.defaultState();
+  case BlockEntityType::Dropper: return Blocks::DROPPER.defaultState();
+  case BlockEntityType::Sign: return Blocks::OAK_SIGN.defaultState();
+  case BlockEntityType::HangingSign: return Blocks::OAK_HANGING_SIGN.defaultState();
+  case BlockEntityType::MobSpawner: return Blocks::SPAWNER.defaultState();
+  case BlockEntityType::CreakingHeart: return Blocks::CREAKING_HEART.defaultState();
+  case BlockEntityType::Piston: return Blocks::MOVING_PISTON.defaultState();
+  case BlockEntityType::BrewingStand: return Blocks::BREWING_STAND.defaultState();
+  case BlockEntityType::EnchantingTable: return Blocks::ENCHANTING_TABLE.defaultState();
+  case BlockEntityType::EndPortal: return Blocks::END_PORTAL.defaultState();
+  case BlockEntityType::Beacon: return Blocks::BEACON.defaultState();
+  case BlockEntityType::Skull: return Blocks::SKELETON_SKULL.defaultState();
+  case BlockEntityType::DaylightDetector: return Blocks::DAYLIGHT_DETECTOR.defaultState();
+  case BlockEntityType::Hopper: return Blocks::HOPPER.defaultState();
+  case BlockEntityType::Comparator: return Blocks::COMPARATOR.defaultState();
+  case BlockEntityType::Banner: return Blocks::WHITE_BANNER.defaultState();
+  case BlockEntityType::StructureBlock: return Blocks::STRUCTURE_BLOCK.defaultState();
+  case BlockEntityType::EndGateway: return Blocks::END_GATEWAY.defaultState();
+  case BlockEntityType::CommandBlock: return Blocks::COMMAND_BLOCK.defaultState();
+  case BlockEntityType::ShulkerBox: return Blocks::SHULKER_BOX.defaultState();
+  case BlockEntityType::Bed: return Blocks::RED_BED.defaultState();
+  case BlockEntityType::Conduit: return Blocks::CONDUIT.defaultState();
+  case BlockEntityType::Barrel: return Blocks::BARREL.defaultState();
+  case BlockEntityType::Smoker: return Blocks::SMOKER.defaultState();
+  case BlockEntityType::BlastFurnace: return Blocks::BLAST_FURNACE.defaultState();
+  case BlockEntityType::Lectern: return Blocks::LECTERN.defaultState();
+  case BlockEntityType::Bell: return Blocks::BELL.defaultState();
+  case BlockEntityType::Jigsaw: return Blocks::JIGSAW.defaultState();
+  case BlockEntityType::Campfire: return Blocks::CAMPFIRE.defaultState();
+  case BlockEntityType::Beehive: return Blocks::BEEHIVE.defaultState();
+  case BlockEntityType::SculkSensor: return Blocks::SCULK_SENSOR.defaultState();
+  case BlockEntityType::CalibratedSculkSensor: return Blocks::CALIBRATED_SCULK_SENSOR.defaultState();
+  case BlockEntityType::SculkCatalyst: return Blocks::SCULK_CATALYST.defaultState();
+  case BlockEntityType::SculkShrieker: return Blocks::SCULK_SHRIEKER.defaultState();
+  case BlockEntityType::ChiseledBookshelf: return Blocks::CHISELED_BOOKSHELF.defaultState();
+  case BlockEntityType::Shelf: return Blocks::OAK_SHELF.defaultState();
+  case BlockEntityType::BrushableBlock: return Blocks::SUSPICIOUS_SAND.defaultState();
+  case BlockEntityType::DecoratedPot: return Blocks::DECORATED_POT.defaultState();
+  case BlockEntityType::Crafter: return Blocks::CRAFTER.defaultState();
+  case BlockEntityType::TrialSpawner: return Blocks::TRIAL_SPAWNER.defaultState();
+  case BlockEntityType::Vault: return Blocks::VAULT.defaultState();
+  case BlockEntityType::TestBlock: return Blocks::TEST_BLOCK.defaultState();
+  case BlockEntityType::TestInstanceBlock: return Blocks::TEST_INSTANCE_BLOCK.defaultState();
+  case BlockEntityType::CopperGolemStatue: return Blocks::COPPER_GOLEM_STATUE.defaultState();
+  default: return airState();
+  }
+}
+
 // 2. 每种类型都能 create（空状态）-> save -> load -> save，且两次保存逐字节相同。
 void testEveryTypeRoundTripsEmptyState() {
   for (std::size_t i = 0; i < kProtocolBlockEntityCount; ++i) {
@@ -219,7 +274,9 @@ void testEveryTypeRoundTripsEmptyState() {
     const BlockEntityTypeDesc &desc = blockEntityTypeDesc(type);
     assert(desc.create != nullptr);
     const Pos pos{static_cast<int>(i) - 24, 64, 7};
-    std::shared_ptr<BlockEntity> be = desc.create(pos, airState());
+    const BlockState matchingState = sampleBlockStateForType(type);
+    assert(blockEntityTypeForBlock(matchingState) == type);
+    std::shared_ptr<BlockEntity> be = desc.create(pos, matchingState);
     assert(be != nullptr);
     assert(be->type == type);
     assert(be->pos == pos);
@@ -233,7 +290,7 @@ void testEveryTypeRoundTripsEmptyState() {
     assert(first.get("z") && first.get("z")->asNumber() == pos.z);
 
     std::shared_ptr<BlockEntity> loaded =
-        loadBlockEntityFromNbt(first, airState());
+        loadBlockEntityFromNbt(first, matchingState);
     assert(loaded != nullptr);
     assert(loaded->type == type);
     assert(loaded->pos == pos);
@@ -494,10 +551,10 @@ void testBlockEntityTypeBindings() {
 void testLegacyTypesByteIdentical() {
   // 5a. Comparator：OutputSignal 是唯一的已知字段。
   {
-    ComparatorBlockEntity comp(Pos{3, 70, -5}, airState(), 13);
+    ComparatorBlockEntity comp(Pos{3, 70, -5}, Blocks::COMPARATOR.defaultState(), 13);
     const nbt::Tag first = saveBlockEntityWithId(comp);
     auto loaded = blockEntityCast<ComparatorBlockEntity>(
-        loadBlockEntityFromNbt(first, airState()));
+        loadBlockEntityFromNbt(first, Blocks::COMPARATOR.defaultState()));
     assert(loaded && loaded->outputSignal == 13);
     assert(nbtEqual(first, saveBlockEntityWithId(*loaded)));
     assert(first.asCompound().keys() ==
@@ -606,6 +663,148 @@ void testUnknownBlockEntityStillRejected() {
   assert(Blocks::STONE.blockEntityType() == BlockEntityType::Unknown);
 }
 
+// 7. S3C-P0-1: 已知 BlockEntityType 与不兼容 BlockState 必须在加载期被拒绝。
+void testMismatchedBlockEntityStateRejected() {
+  BrewingStandBlockEntity stand(Pos{1, 64, 2});
+  stand.fuel = 10;
+  const nbt::Tag standTag = saveBlockEntityWithId(stand);
+  assert(loadBlockEntityFromNbt(standTag, Blocks::HOPPER.defaultState()) ==
+         nullptr);
+  assert(loadBlockEntityFromNbt(standTag, Blocks::STONE.defaultState()) ==
+         nullptr);
+  assert(loadBlockEntityFromNbt(standTag, airState()) == nullptr);
+  auto validStand = blockEntityCast<BrewingStandBlockEntity>(
+      loadBlockEntityFromNbt(standTag, Blocks::BREWING_STAND.defaultState()));
+  assert(validStand != nullptr && validStand->fuel == 10);
+}
+
+// 8. S3C-P0-8: 统一 applyItemComponentsToBlockEntity 与 removeBlockEntityComponentsFromTag。
+void testApplyItemComponentsAndStripImplicitKeys() {
+  // 8a. Container (ShulkerBox): container + container_loot + lock + structured custom_name + residual.
+  {
+    ShulkerBoxBlockEntity box(Pos{2, 64, 2});
+    ItemComponentData comp;
+    comp.containerItems.resize(27);
+    comp.containerItems[0] = itemStack(Items::DIAMOND, 4);
+    nbt::Tag richName = nbt::Tag::makeCompound();
+    richName.put("text", nbt::Tag::makeString("VaultBox"));
+    richName.put("color", nbt::Tag::makeString("gold"));
+    comp.customName = "VaultBox";
+    comp.customNameTag = richName;
+    comp.extraComponents["minecraft:lock"] = nbt::Tag::makeString("KeyA");
+    nbt::Tag lootComp = nbt::Tag::makeCompound();
+    lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/simple_dungeon"));
+    lootComp.put("seed", nbt::Tag::makeLong(42));
+    comp.extraComponents["minecraft:container_loot"] = lootComp;
+    nbt::Tag customData = nbt::Tag::makeCompound();
+    customData.put("tag_flag", nbt::Tag::makeInt(7));
+    comp.extraComponents["minecraft:custom_data"] = customData;
+    comp.extraComponents["minecraft:block_entity_data"] = nbt::Tag::makeCompound();
+    ItemStack stack =
+        withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(comp));
+
+    applyItemComponentsToBlockEntity(box, stack);
+    assert(box.getItem(0).is(Items::DIAMOND) && box.getItem(0).count == 4);
+    assert(box.isLocked() && box.lockKey->asStringView() == "KeyA");
+    assert(box.lootTable && *box.lootTable == "minecraft:chests/simple_dungeon" &&
+           box.lootTableSeed == 42);
+    assert(box.extraNbt && box.extraNbt->get("CustomName") &&
+           nbtEqual(*box.extraNbt->get("CustomName"), richName));
+    const nbt::Tag *residual = box.extraNbt->get("components");
+    assert(residual && residual->isCompound());
+    assert(residual->get("minecraft:custom_data") != nullptr);
+    assert(residual->get("minecraft:lock") == nullptr);
+    assert(residual->get("minecraft:container") == nullptr);
+    assert(residual->get("minecraft:container_loot") == nullptr);
+    assert(residual->get("minecraft:custom_name") == nullptr);
+    assert(residual->get("minecraft:block_entity_data") == nullptr);
+
+    nbt::Tag exported = saveBlockEntityWithId(box);
+    removeBlockEntityComponentsFromTag(BlockEntityType::ShulkerBox, exported);
+    assert(exported.get("CustomName") == nullptr);
+    assert(exported.get("lock") == nullptr);
+    assert(exported.get("Items") == nullptr);
+    assert(exported.get("LootTable") == nullptr);
+    assert(exported.get("LootTableSeed") == nullptr);
+    assert(exported.get("components") == nullptr);
+  }
+
+  // 8b. Beehive: minecraft:bees component.
+  {
+    BeehiveBlockEntity hive(Pos{3, 64, 2});
+    ItemComponentData comp;
+    nbt::Tag occ = nbt::Tag::makeCompound();
+    nbt::Tag ed = nbt::Tag::makeCompound();
+    ed.put("id", nbt::Tag::makeString("minecraft:bee"));
+    occ.put("entity_data", std::move(ed));
+    occ.put("ticks_in_hive", nbt::Tag::makeInt(12));
+    occ.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
+    nbt::Tag beesList = nbt::Tag::makeList(10);
+    beesList.asList().push_back(std::move(occ));
+    comp.extraComponents["minecraft:bees"] = std::move(beesList);
+    ItemStack stack =
+        withItemComponents(itemStack(Items::BEEHIVE, 1), std::move(comp));
+    applyItemComponentsToBlockEntity(hive, stack);
+    assert(hive.occupantCount() == 1);
+  }
+
+  // 8c. Skull: profile + note_block_sound + custom_name.
+  {
+    SkullBlockEntity skull(Pos{4, 64, 2});
+    ItemComponentData comp;
+    comp.customName = "NotchHead";
+    nbt::Tag profile = nbt::Tag::makeCompound();
+    profile.put("name", nbt::Tag::makeString("Notch"));
+    comp.extraComponents["minecraft:profile"] = profile;
+    comp.extraComponents["minecraft:note_block_sound"] =
+        nbt::Tag::makeString("minecraft:entity.creeper.primed");
+    ItemStack stack =
+        withItemComponents(itemStack(Items::PLAYER_HEAD, 1), std::move(comp));
+    applyItemComponentsToBlockEntity(skull, stack);
+    assert(skull.profile && skull.profile->get("name") &&
+           skull.profile->get("name")->asStringView() == "Notch");
+    assert(skull.noteBlockSound &&
+           *skull.noteBlockSound == "minecraft:entity.creeper.primed");
+    assert(skull.customName && skull.customName->asStringView() == "NotchHead");
+  }
+
+  // 8d. DecoratedPot: pot_decorations + container + container_loot.
+  {
+    DecoratedPotBlockEntity pot(Pos{5, 64, 2});
+    ItemComponentData comp;
+    nbt::Tag dec = nbt::Tag::makeList(8);
+    dec.asList().push_back(nbt::Tag::makeString("minecraft:archer_pottery_sherd"));
+    dec.asList().push_back(nbt::Tag::makeString("minecraft:brick"));
+    comp.extraComponents["minecraft:pot_decorations"] = std::move(dec);
+    comp.containerItems = {itemStack(Items::EMERALD, 5)};
+    nbt::Tag lootComp = nbt::Tag::makeCompound();
+    lootComp.put("loot_table", nbt::Tag::makeString("minecraft:pots/trial"));
+    lootComp.put("seed", nbt::Tag::makeLong(99));
+    comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+    ItemStack stack =
+        withItemComponents(itemStack(Items::DECORATED_POT, 1), std::move(comp));
+    applyItemComponentsToBlockEntity(pot, stack);
+    assert(pot.hasSherds && pot.sherds[0] == "minecraft:archer_pottery_sherd");
+    assert(pot.item.is(Items::EMERALD) && pot.item.count == 5);
+    assert(pot.lootTable && *pot.lootTable == "minecraft:pots/trial" &&
+           pot.lootTableSeed == 99);
+  }
+
+  // 8e. CopperGolemStatue: custom_name stays in residual components map.
+  {
+    CopperGolemStatueBlockEntity statue(Pos{6, 64, 2});
+    ItemComponentData comp;
+    comp.customName = "CopperBuddy";
+    ItemStack stack = withItemComponents(
+        itemStack(Items::COPPER_GOLEM_STATUE, 1), std::move(comp));
+    applyItemComponentsToBlockEntity(statue, stack);
+    assert(statue.extraNbt && statue.extraNbt->get("components"));
+    const nbt::Tag *cn =
+        statue.extraNbt->get("components")->get("minecraft:custom_name");
+    assert(cn && cn->asStringView() == "CopperBuddy");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -615,6 +814,8 @@ int main() {
   testBlockEntityTypeBindings();
   testLegacyTypesByteIdentical();
   testUnknownBlockEntityStillRejected();
+  testMismatchedBlockEntityStateRejected();
+  testApplyItemComponentsAndStripImplicitKeys();
   std::cout << "block_entity_registry_tests passed\n";
   return 0;
 }

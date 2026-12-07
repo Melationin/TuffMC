@@ -707,11 +707,37 @@ std::vector<std::uint8_t> encodeGeneralEntityChunk(
 void addEntityTreeToWorld(World &world, const std::shared_ptr<Entity> &root) {
   if (!root || root->isRemoved())
     return;
-  world.addEntity(root);
-  for (const auto &passenger : root->getPassengers()) {
-    if (passenger)
-      addEntityTreeToWorld(world, passenger);
+  std::vector<std::shared_ptr<Entity>> tree;
+  std::set<const Entity *> seenPtrs;
+  auto collect = [&](auto &self, const std::shared_ptr<Entity> &node) -> bool {
+    if (!node || !seenPtrs.insert(node.get()).second)
+      return true;
+    if (node->isRemoved())
+      return false;
+    tree.push_back(node);
+    for (const auto &passenger : node->getPassengers()) {
+      if (passenger && !self(self, passenger))
+        return false;
+    }
+    return true;
+  };
+  if (!collect(collect, root))
+    return;
+
+  constexpr std::array<std::int32_t, 4> kZeroUuid{};
+  std::set<std::array<std::int32_t, 4>> seenUuids;
+  for (const auto &node : tree) {
+    if (std::find(world.entities.begin(), world.entities.end(), node) !=
+        world.entities.end()) {
+      return;
+    }
+    if (node->uuid != kZeroUuid) {
+      if (world.hasEntityUuid(node->uuid) || !seenUuids.insert(node->uuid).second)
+        return;
+    }
   }
+  for (const auto &node : tree)
+    world.addEntity(node);
 }
 
 } // namespace tuff::entity_codec

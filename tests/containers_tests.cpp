@@ -586,8 +586,10 @@ void testUnifiedBlockEntitySkeleton() {
   signTag.put("y", nbt::Tag::makeInt(64));
   signTag.put("z", nbt::Tag::makeInt(8));
   signTag.put("is_waxed", nbt::Tag::makeByte(1));
+  assert(loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState()) ==
+         nullptr);
   auto loadedSign =
-      loadBlockEntityFromNbt(signTag, Blocks::STONE.defaultState());
+      loadBlockEntityFromNbt(signTag, Blocks::OAK_SIGN.defaultState());
   auto signBe = blockEntityCast<SignBlockEntity>(loadedSign);
   assert(signBe != nullptr && signBe->type == BlockEntityType::Sign);
   assert(signBe->isWaxed);
@@ -620,12 +622,13 @@ void testUnifiedBlockEntitySkeleton() {
                               });
   assert(countInChunk == 1);
 
-  w.blockEntityTickers().genericBlockEntityTickers.push_back(
+  w.blockEntityTickers().enqueueUnifiedTicker(UnifiedBlockEntityTicker{
+      BlockEntityTickerKind::Generic, nullptr, nullptr,
       GenericBlockEntityTicker{
           placedComp, Pos{2, 64, 2},
           [](World &, Pos, const BlockState &, BlockEntity &be) {
             static_cast<ComparatorBlockEntity &>(be).outputSignal += 1;
-          }});
+          }}});
   w.tick();
   assert(w.comparatorOutput({2, 64, 2}) == 10);
 
@@ -634,7 +637,7 @@ void testUnifiedBlockEntitySkeleton() {
   assert(w.getBlockEntity({2, 64, 2}) == nullptr);
   assert(w.comparatorOutput({2, 64, 2}) == 0);
   w.tick();
-  assert(w.blockEntityTickers().genericBlockEntityTickers.empty());
+  assert(w.blockEntityTickers().unifiedBlockEntityTickers.empty());
 }
 
 void testDispenserRegistryAndBehaviors() {
@@ -1532,6 +1535,321 @@ void testContainerAndShulkerBoxBlockEvents() {
   w.observers().blockEventObserver = nullptr;
 }
 
+void testS3CP0ContainerAndDispenserParityFixes() {
+  // 1. S3C-P0-1: tickSingleContainerSlot rejects mismatched concrete BE type without bad downcast.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos hopPos{4, 64, 4};
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    ContainerTickerSlot badSlot;
+    badSlot.pos = hopPos;
+    badSlot.entity = std::make_shared<BrewingStandBlockEntity>(hopPos);
+    tickSingleContainerSlot(w, badSlot, w.gameTime());
+    assert(badSlot.entity->type == BlockEntityType::BrewingStand);
+  }
+
+  // 2. S3C-P0-2: Valid stacks above 64 (up to 99) survive NBT load, setItem,
+  //    comparator fullness, and furnace output canBurn.
+  {
+    World w;
+    setupPlatform(w);
+    ItemComponentData stackComp;
+    stackComp.maxStackSize = 99;
+    ItemStack stone99 = withItemComponents(itemStack(Items::STONE, 99), stackComp);
+    assert(stone99.maxStackSize() == 99 && stone99.count == 99);
+
+    const Pos chestPos{6, 64, 4};
+    w.setBlock(chestPos, Blocks::CHEST.defaultState().with("facing", "north"), 3);
+    auto chest = chestEntityAt(w, chestPos);
+    assert(chest != nullptr);
+    chest->setItem(0, stone99);
+    assert(chest->getItem(0).count == 99);
+
+    const nbt::Tag saved = saveBlockEntityWithId(*chest);
+    auto reloaded = blockEntityCast<ChestBlockEntity>(
+        loadBlockEntityFromNbt(saved, Blocks::CHEST.defaultState()));
+    assert(reloaded != nullptr && reloaded->getItem(0).count == 99);
+
+    // Comparator signal with 99/99 in 1 of 27 slots: floor((1/27)*14) + 1 = 1;
+    // with all 27 slots at 64/99 -> avg = 64/99 < 1 -> signal < 15;
+    // with all 27 slots at 99/99 -> avg = 1.0 -> signal = 15.
+    ItemStack stone64of99 =
+        withItemComponents(itemStack(Items::STONE, 64), stackComp);
+    for (int i = 0; i < 27; ++i)
+      chest->setItem(i, stone64of99);
+    chest->setChanged(w);
+    assert(containerComparatorSignal(w, chestPos, w.getBlock(chestPos)) < 15);
+    assert(!chest->isInventoryFull());
+    for (int i = 0; i < 27; ++i)
+      chest->setItem(i, stone99);
+    chest->setChanged(w);
+    assert(containerComparatorSignal(w, chestPos, w.getBlock(chestPos)) == 15);
+    assert(chest->isInventoryFull());
+
+    // Furnace output slot with 64 of a 99-max-stack item can still burn more.
+    const Pos furnacePos{8, 64, 4};
+    w.setBlock(furnacePos, Blocks::FURNACE.defaultState().with("facing", "north"),
+               3);
+    auto furnace = furnaceEntityAt(w, furnacePos);
+    assert(furnace != nullptr);
+    furnace->setItem(0, itemStack(Items::COBBLESTONE, 2));
+    furnace->setItem(1, itemStack(Items::COAL, 2));
+    // Give result slot 64 smooth_stone with normal recipe result? Wait: recipe result has
+    // default maxStackSize=64, so test load preservation of 99-count stack in furnace slot 2.
+    furnace->setItem(2, stone99);
+    const nbt::Tag savedFurnace = saveBlockEntityWithId(*furnace);
+    auto reloadedFurnace = blockEntityCast<AbstractFurnaceBlockEntity>(
+        loadBlockEntityFromNbt(savedFurnace, Blocks::FURNACE.defaultState()));
+    assert(reloadedFurnace && reloadedFurnace->getItem(2).count == 99);
+  }
+
+  // 3. S3C-P0-4: Sleeping hopper wakes and pulls/pushes when a chest minecart arrives.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos pullHopPos{10, 64, 10};
+    w.setBlock(pullHopPos, Blocks::HOPPER.defaultState().with("facing", "down"),
+               3);
+    tickN(w, 5); // settle into SleepIndefinite
+    auto cartAbove = std::make_shared<MinecartChest>(w, Vec3{10.5, 65.1, 10.5});
+    cartAbove->setContainerItem(0, itemStack(Items::DIAMOND, 2));
+    w.addEntity(cartAbove);
+    tickN(w, 3);
+    auto pullHop = hopperEntityAt(w, pullHopPos);
+    assert(pullHop && pullHop->getItem(0).is(Items::DIAMOND) &&
+           pullHop->getItem(0).count >= 1);
+
+    const Pos pushHopPos{14, 64, 10};
+    w.setBlock(pushHopPos, Blocks::HOPPER.defaultState().with("facing", "east"),
+               3);
+    auto pushHop = hopperEntityAt(w, pushHopPos);
+    assert(pushHop != nullptr);
+    pushHop->setItem(0, itemStack(Items::IRON_INGOT, 2));
+    pushHop->setChanged(w);
+    tickN(w, 12); // no dest -> settles into SleepIndefinite
+    auto cartFront = std::make_shared<MinecartChest>(w, Vec3{15.5, 64.1, 10.5});
+    w.addEntity(cartFront);
+    tickN(w, 3);
+    assert(cartFront->getContainerItem(0).is(Items::IRON_INGOT) &&
+           cartFront->getContainerItem(0).count >= 1);
+  }
+
+  // 4. S3C-P0-5: Partial item pickup updates ItemEntity, does NOT start cooldown,
+  //    and continues scanning subsequent item entities.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos hopPos{18, 64, 10};
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    auto hop = hopperEntityAt(w, hopPos);
+    assert(hop != nullptr);
+    hop->setItem(0, itemStack(Items::STONE, 63));
+    hop->setItem(1, itemStack(Items::DIRT, 64));
+    hop->setItem(2, itemStack(Items::DIRT, 64));
+    hop->setItem(3, itemStack(Items::DIRT, 64));
+    hop->setItem(4, itemStack(Items::DIAMOND, 63));
+    hop->setChanged(w);
+    hop->setCooldown(nullptr, 0);
+
+    auto stoneDrop = std::make_shared<ItemEntity>(
+        w, Vec3{18.5, 65.1, 10.5}, itemStack(Items::STONE, 10), Vec3{0, 0, 0});
+    w.addEntity(stoneDrop);
+    tickN(w, 1);
+    assert(hop->getItem(0).count == 64);
+    assert(!stoneDrop->isRemoved() && stoneDrop->item.count == 9);
+    // Partial absorption must NOT trigger 8-tick cooldown!
+    assert(!hop->isOnCooldown());
+
+    // A matching 1-diamond item entity on the next tick is absorbed immediately without waiting 8 ticks.
+    auto diamondDrop = std::make_shared<ItemEntity>(
+        w, Vec3{18.5, 65.1, 10.5}, itemStack(Items::DIAMOND, 1), Vec3{0, 0, 0});
+    w.addEntity(diamondDrop);
+    tickN(w, 1);
+    assert(hop->getItem(4).count == 64);
+    assert(diamondDrop->isRemoved());
+    assert(hop->isOnCooldown());
+  }
+
+  // 5. S3C-P0-6: Double trapped chest open/close updates BOTH halves in container order.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos leftPos{22, 64, 10};
+    const Pos rightPos{23, 64, 10};
+    w.setBlock(leftPos,
+               Blocks::TRAPPED_CHEST.defaultState()
+                   .with("facing", "north")
+                   .with("type", "left"),
+               3);
+    w.setBlock(rightPos,
+               Blocks::TRAPPED_CHEST.defaultState()
+                   .with("facing", "north")
+                   .with("type", "right"),
+               3);
+    ResolvedContainerView view = resolveContainerView(w, leftPos, false, false);
+    assert(view.valid() && view.first && view.second);
+    assert(view.first->pos == rightPos && view.second->pos == leftPos);
+
+    containerUpdateOpenCount(w, view, +1);
+    assert(trappedChestSignal(w, rightPos) == 1);
+    assert(trappedChestSignal(w, leftPos) == 1);
+
+    containerUpdateOpenCount(w, view, -1);
+    assert(trappedChestSignal(w, rightPos) == 0);
+    assert(trappedChestSignal(w, leftPos) == 0);
+  }
+
+  // 6. S3C-P0-7: ShulkerBox server ticker advances progress to Opened/Closed,
+  //    pushes colliding entities, updates animated shape, and gates canOpen on Closed.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos shulkerPos{26, 64, 10};
+    w.setBlock(shulkerPos,
+               Blocks::SHULKER_BOX.defaultState().with("facing", "up"), 3);
+    auto box = shulkerBoxEntityAt(w, shulkerPos);
+    assert(box != nullptr);
+    assert(box->isClosed() && box->progress == 0.0f);
+    assert(shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+
+    auto rider = std::make_shared<ItemEntity>(
+        w, Vec3{26.5, 65.05, 10.5}, itemStack(Items::DIAMOND, 1), Vec3{0, 0, 0});
+    rider->setNoGravity(true);
+    w.addEntity(rider);
+    const double initialY = rider->position.y;
+
+    containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), +1);
+    tickN(w, 1);
+    assert(box->animationStatus == ShulkerAnimationStatus::Opening);
+    assert(box->progress > 0.0f && box->progress < 1.0f);
+    assert(rider->position.y > initialY);
+
+    // While Opening/Opened, shulkerBoxCanOpen returns true even if blocked above.
+    w.setBlock(shulkerPos.relative(Direction::Up), Blocks::STONE.defaultState(),
+               3);
+    assert(shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+    w.removeBlock(shulkerPos.relative(Direction::Up), false);
+
+    tickN(w, 10);
+    assert(box->animationStatus == ShulkerAnimationStatus::Opened);
+    assert(box->progress == 1.0f);
+    const VoxelShape openShape =
+        shulkerBoxCollisionShape(w, shulkerPos, w.getBlock(shulkerPos));
+    assert(openShape.size() == 1 && openShape[0].y1 > 23.5);
+
+    containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), -1);
+    tickN(w, 12);
+    assert(box->animationStatus == ShulkerAnimationStatus::Closed);
+    assert(box->progress == 0.0f);
+    w.setBlock(shulkerPos.relative(Direction::Up), Blocks::STONE.defaultState(),
+               3);
+    assert(!shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+  }
+
+  // 7. S3C-P0-8 (dispenser side): dispenseShulkerBox preserves container_loot,
+  //    lock, structured custom_name, and residual components.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos dispPos{30, 65, 10};
+    const Pos targetPos{31, 65, 10};
+    w.setBlock(dispPos,
+               Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+
+    ItemComponentData comp;
+    nbt::Tag richName = nbt::Tag::makeCompound();
+    richName.put("text", nbt::Tag::makeString("LootBox"));
+    richName.put("italic", nbt::Tag::makeByte(0));
+    comp.customName = "LootBox";
+    comp.customNameTag = richName;
+    comp.extraComponents["minecraft:lock"] = nbt::Tag::makeString("DispKey");
+    nbt::Tag lootComp = nbt::Tag::makeCompound();
+    lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/igloo_chest"));
+    lootComp.put("seed", nbt::Tag::makeLong(777));
+    comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+    nbt::Tag customData = nbt::Tag::makeCompound();
+    customData.put("marker", nbt::Tag::makeInt(1));
+    comp.extraComponents["minecraft:custom_data"] = std::move(customData);
+
+    disp->setItem(
+        0, withItemComponents(itemStack(Items::RED_SHULKER_BOX, 1), std::move(comp)));
+    Random rng(123);
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(w.getBlock(targetPos).is(Blocks::RED_SHULKER_BOX));
+    auto shulker = shulkerBoxEntityAt(w, targetPos);
+    assert(shulker != nullptr);
+    assert(shulker->isLocked() && shulker->lockKey->asStringView() == "DispKey");
+    assert(shulker->lootTable &&
+           *shulker->lootTable == "minecraft:chests/igloo_chest" &&
+           shulker->lootTableSeed == 777);
+    assert(shulker->extraNbt && shulker->extraNbt->get("CustomName") &&
+           shulker->extraNbt->get("CustomName")->isCompound());
+    assert(shulker->extraNbt->get("components") &&
+           shulker->extraNbt->get("components")->get("minecraft:custom_data") !=
+               nullptr);
+  }
+
+  // 8. S3C-P0-12: Dispensed tipped arrows retain potion & pickup stack;
+  //    dispensed blue/brown eggs retain their item variant.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos dispPos{34, 65, 10};
+    w.setBlock(dispPos,
+               Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+
+    ItemComponentData arrowComp;
+    arrowComp.potionId = "minecraft:poison";
+    ItemStack tipped =
+        withItemComponents(itemStack(Items::TIPPED_ARROW, 4), std::move(arrowComp));
+    disp->setItem(0, tipped);
+    Random rng(456);
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+
+    Arrow *spawnedArrow = nullptr;
+    for (const auto &e : w.entities) {
+      if (auto *a = dynamic_cast<Arrow *>(e.get()))
+        spawnedArrow = a;
+    }
+    assert(spawnedArrow != nullptr);
+    assert(spawnedArrow->pickup == AbstractArrow::Pickup::Allowed);
+    assert(spawnedArrow->pickupItemStack().is(Items::TIPPED_ARROW));
+    assert(spawnedArrow->pickupItemStack().count == 1);
+    assert(spawnedArrow->pickupItemStack().components &&
+           spawnedArrow->pickupItemStack().components->potionId ==
+               "minecraft:poison");
+    assert(spawnedArrow->effectColor != -1);
+    assert(!spawnedArrow->customEffects.empty());
+
+    disp->setItem(0, itemStack(Items::BLUE_EGG, 3));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    ThrownEgg *spawnedBlueEgg = nullptr;
+    for (const auto &e : w.entities) {
+      if (auto *egg = dynamic_cast<ThrownEgg *>(e.get()))
+        spawnedBlueEgg = egg;
+    }
+    assert(spawnedBlueEgg != nullptr);
+    assert(spawnedBlueEgg->item.is(Items::BLUE_EGG) &&
+           spawnedBlueEgg->item.count == 1);
+
+    disp->setItem(0, itemStack(Items::BROWN_EGG, 2));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    bool foundBrownEgg = false;
+    for (const auto &e : w.entities) {
+      if (auto *egg = dynamic_cast<ThrownEgg *>(e.get())) {
+        if (egg->item.is(Items::BROWN_EGG) && egg->item.count == 1)
+          foundBrownEgg = true;
+      }
+    }
+    assert(foundBrownEgg);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1548,6 +1866,7 @@ int main() {
   testFurnaceBlastFurnaceAndSmoker();
   testFurnaceRecipeCountWraps();
   testContainerAndShulkerBoxBlockEvents();
+  testS3CP0ContainerAndDispenserParityFixes();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

@@ -452,8 +452,8 @@ void World::tickChunks() {
   // forEachBlockTickingChunk（随机刻）之前执行。因此它也在下面的
   // 提前返回之前：无随机刻区块（或 randomTickSpeed == 0）时仍然会刷怪。
   tickNaturalSpawning();
-  if (canHaveWeather() &&
-      (rules.randomTickSpeed > 0 || (isRaining() && isThundering()))) {
+  const bool checkThunder = canHaveWeather() && isRaining() && isThundering();
+  if (rules.randomTickSpeed > 0 || checkThunder) {
     const std::uint64_t worldIndexRev = chunkMap_->worldIndexRevision();
     if (cachedWorldIndexRevision_ != worldIndexRev) {
       loadedChunksSorted_.clear();
@@ -473,76 +473,27 @@ void World::tickChunks() {
       }
       cachedWorldIndexRevision_ = worldIndexRev;
     }
-    const bool checkThunder = isRaining() && isThundering();
-    for (const TickingChunkEntry &entry : loadedChunksSorted_) {
-      if (!entry.chunk || !entry.chunk->loaded)
-        continue;
-      if (checkThunder &&
-          (!observers_->entityTickPositionReady ||
-           observers_->entityTickPositionReady(
-               Pos{entry.x * 16, minY_, entry.z * 16}))) {
-        if (random.nextInt(100000) == 0) {
-          tickThunderAtChunk(entry.x, entry.z);
-        }
-      }
-      if (rules.randomTickSpeed > 0 &&
-          (!observers_->blockTickPositionReady ||
-           observers_->blockTickPositionReady(
-               Pos{entry.x * 16, minY_, entry.z * 16}))) {
-        // 对应 `ServerLevel.tickChunk`（26.1）的 `iceandsnow` 段：
-        //   for (int i = 0; i < tickSpeed; i++)
-        //     if (random.nextInt(48) == 0)
-        //       tickPrecipitation(getBlockRandomPos(minX, 0, minZ, 15));
-        // `Level.getBlockRandomPos(xo, yo, zo, yMask)` 返回
-        // `(xo + (val & 15), yo + (val >> 16 & yMask), zo + (val >> 8 & 15))`，
-        // 其中 `yo == 0`，Y 位只是 0..15 的相对偏移。
-        //
-        // Batch 3 C3 结论（**已用测试证明，不是推测**）：`World::tickPrecipitation`
-        // 完全不读入参的 Y——它只取 `pos.x` / `pos.z`，真实取样高度由
-        // `getHeight(HeightmapType::MotionBlocking, x, z)` 决定（对照
-        // `ServerLevel.tickPrecipitation` 的 `getHeightmapPos(Types.MOTION_BLOCKING, pos)`）。
-        // `tests/weather_tests.cpp` 的 `testTickPrecipitationIgnoresPassedY` 用
-        // y = -60 与 y = 300 各调用一次、断言两次都作用在同一个高度图取样点上。
-        // 因此 Batch 1 报告里担心的「Y 集中在最低区段」**没有可观测后果**：
-        // 采样点的 X/Z 是 `(blockIdx & 15)` / `((blockIdx >> 4) & 15)`，在 0..15 上均匀，
-        // 与 `getBlockRandomPos` 的 X/Z 位完全一致。
-        //
-        // 下面的 `sectionBaseY` 表达式因此是**行为惰性**的（只为保留历史取数形状）；
-        // 反过来若为了让 Y 逐 section 取样而拆分 `randValue_` 序列，
-        // 会同时改变 `nextRandomBlockIndex()` 与随机刻共用的随机流，破坏
-        // `docs/update-order-audit.md` 的审计基准，却换不到任何行为差异。
-        // 故 Batch 3 **不改**该处取数，只把结论写清楚；参见
-        // `docs/batch3-tick-random-and-bindings.md` 的 C3 节。
-        // `getBlockRandomPos(minX, 0, minZ, 15)` 的三个分量逐一对应：
-        //   x = xo + (val & 15)  -> blockIdx bits 0..3
-        //   y = yo + (val >> 16 & 15) = 0 + offset -> blockIdx bits 8..11
-        //   z = zo + (val >> 8 & 15) -> blockIdx bits 4..7
-        // 不再把 Y 位当作 section 索引：`nextRandomBlockIndex()` 打包的是
-        // `Level.getBlockRandomPos` 的 12 位单元格索引（Y 只在 bits 8..11），
-        // `blockIdx >> 16` 恒为 0，原先的 `sectionIndex` 分支是死代码。
-        // 这里直接写出与 `getBlockRandomPos(minX, 0, minZ, 15)` 逐位等价的坐标。
-        for (int i = 0; i < rules.randomTickSpeed; ++i) {
-          if (random.nextInt(48) != 0)
-            continue;
-          const int blockIdx = nextRandomBlockIndex();
-          tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
-                                (blockIdx >> 8) & 15,
-                                entry.z * 16 + ((blockIdx >> 4) & 15)});
+    if (checkThunder) {
+      randomTickChunkScratch_ = loadedChunksSorted_;
+      for (const TickingChunkEntry &entry : randomTickChunkScratch_) {
+        if (!entry.chunk || !entry.chunk->loaded)
+          continue;
+        if (!observers_->entityTickPositionReady ||
+            observers_->entityTickPositionReady(
+                Pos{entry.x * 16, minY_, entry.z * 16})) {
+          if (random.nextInt(100000) == 0) {
+            tickThunderAtChunk(entry.x, entry.z);
+          }
         }
       }
     }
-  }
-  if (rules.randomTickSpeed <= 0 || randomTickingChunks_.empty()) {
-    // S-5：对应 ServerChunkCache.tickChunks 的 customSpawners 段。它不在
-    // forEachBlockTickingChunk 的提前返回内，所以 randomTickSpeed == 0
-    // 或没有可随机刻区块时仍必须执行（受 customSpawnersEnabled 与 spawnMobs 约束）。
-    if (customSpawnersEnabled) {
-      tickCustomSpawners(difficulty != Difficulty::Peaceful &&
-                         rules.spawnMobs && rules.spawnMonsters);
+    if (rules.randomTickSpeed > 0 && !loadedChunksSorted_.empty()) {
+      // 对应 `ServerChunkCache.tickChunks` ->
+      // `chunkMap.forEachBlockTickingChunk(chunk -> level.tickChunk(chunk, tickSpeed))`：
+      // 逐区块依次执行降水（iceandsnow）与该区块的全部随机方块/流体刻（tickBlocks）。
+      tickRandomTickingChunks();
     }
-    return;
   }
-  tickRandomTickingChunks();
   // S-5：customSpawners 位于随机刻（forEachBlockTickingChunk）之后，受 customSpawnersEnabled 门控。
   if (customSpawnersEnabled) {
     tickCustomSpawners(difficulty != Difficulty::Peaceful && rules.spawnMobs &&
@@ -598,11 +549,6 @@ void World::tick(bool runsNormally) {
       }
     }
   }
-  if (!playerGrid_.empty())
-    hadPlayersForEmptyTime_ = true;
-  if (runsNormally)
-    advanceWeatherCycle();
-  syncSkyAndMoonFromTime(true);
   struct HandlingTickGuard {
     bool &flag;
     bool active = false;
@@ -610,7 +556,16 @@ void World::tick(bool runsNormally) {
       if (active)
         flag = false;
     }
-  } handlingTickGuard{handlingTick_, false};
+  } handlingTickGuard{handlingTick_, true};
+  // 对应 `ServerLevel.tick`（`ServerLevel.java:347, 398`）：`handlingTick`
+  // 必须在入口处（scheduledFunctions / weather / worldBorder 之前）置真，
+  // 直到 `runEvents()` 之后再清零。
+  handlingTick_ = true;
+  if (!playerGrid_.empty())
+    hadPlayersForEmptyTime_ = true;
+  if (runsNormally)
+    advanceWeatherCycle();
+  syncSkyAndMoonFromTime(true);
   if (runsNormally) {
     ++time_;
     if (dayTime_.has_value())
@@ -643,8 +598,6 @@ void World::tick(bool runsNormally) {
         }
       }
     }
-    handlingTick_ = true;
-    handlingTickGuard.active = true;
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled
     // during execution stay pending for the next tick.
@@ -813,24 +766,125 @@ void World::tick(bool runsNormally) {
     if (runsNormally) {
       if (traceUpdates)
         log.push_back({"block_entities", {}, ""});
-      pistonTickBlockEntities(*this);
-      tickContainerBlockEntities(*this);
-      {
-        const auto &tickers = blockEntityTickers();
-        if (!tickers.genericBlockEntityTickers.empty() ||
-            !tickers.pendingGenericBlockEntityTickers_.empty())
-          tickGenericBlockEntities();
+      auto &tickers = blockEntityTickers();
+      mergePendingPistonTickers();
+      mergePendingContainerTickers();
+      if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
+        tickers.genericBlockEntityTickers.reserve(
+            tickers.genericBlockEntityTickers.size() +
+            tickers.pendingGenericBlockEntityTickers_.size());
+        for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
+          tickers.genericBlockEntityTickers.push_back(std::move(entry));
+        tickers.pendingGenericBlockEntityTickers_.clear();
       }
-      if (observers_->blockEntityTicker) {
-        struct GenericPassGuard {
-          bool &flag;
-          bool prev;
-          explicit GenericPassGuard(bool &value) : flag(value), prev(value) {
-            flag = true;
+      if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
+        tickers.unifiedBlockEntityTickers.reserve(
+            tickers.unifiedBlockEntityTickers.size() +
+            tickers.pendingUnifiedBlockEntityTickers.size());
+        for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
+          tickers.unifiedBlockEntityTickers.push_back(std::move(entry));
+        tickers.pendingUnifiedBlockEntityTickers.clear();
+      }
+      {
+        struct UnifiedPassGuard {
+          BlockEntityTickManager &t;
+          explicit UnifiedPassGuard(BlockEntityTickManager &mgr) : t(mgr) {
+            t.tickingUnifiedBlockEntities = true;
+            t.tickingPistonBlockEntities = true;
+            t.tickingContainerBlockEntities = true;
+            t.tickingGenericBlockEntities_ = true;
           }
-          ~GenericPassGuard() { flag = prev; }
-        } guard{blockEntityTickers().tickingGenericBlockEntities_};
-        observers_->blockEntityTicker(*this);
+          ~UnifiedPassGuard() {
+            t.tickingUnifiedBlockEntities = false;
+            t.tickingPistonBlockEntities = false;
+            t.tickingContainerBlockEntities = false;
+            t.tickingGenericBlockEntities_ = false;
+          }
+        } guard{tickers};
+
+        const std::int64_t now = gameTime();
+        const std::size_t count = tickers.unifiedBlockEntityTickers.size();
+        for (std::size_t i = 0; i < count; ++i) {
+          UnifiedBlockEntityTicker &entry =
+              tickers.unifiedBlockEntityTickers[i];
+          switch (entry.kind) {
+          case BlockEntityTickerKind::Piston:
+            if (entry.piston && !entry.piston->removed)
+              pistonTickSingleSlot(*this, *entry.piston);
+            break;
+          case BlockEntityTickerKind::Container:
+            if (entry.container && !entry.container->removed)
+              tickSingleContainerSlot(*this, *entry.container, now);
+            break;
+          case BlockEntityTickerKind::Generic: {
+            std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
+            if (!be || be->removed || !entry.generic.tickServer) {
+              entry.generic.entity.reset();
+              break;
+            }
+            if (!isLoaded(entry.generic.pos))
+              break;
+            if (observers_->blockTickPositionReady &&
+                !observers_->blockTickPositionReady(entry.generic.pos))
+              break;
+            entry.generic.tickServer(*this, entry.generic.pos,
+                                     getBlock(entry.generic.pos), *be);
+            if (be->removed)
+              entry.generic.entity.reset();
+            break;
+          }
+          }
+        }
+        if (observers_->blockEntityTicker)
+          observers_->blockEntityTicker(*this);
+      }
+      // Sweep unified list first so raw PistonTickerSlot* / ContainerTickerSlot*
+      // entries are dropped before sweepPistonTickers / sweepContainerTickers
+      // free the underlying unique_ptr slots.
+      {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < tickers.unifiedBlockEntityTickers.size();
+             ++i) {
+          const auto &entry = tickers.unifiedBlockEntityTickers[i];
+          bool dead = false;
+          switch (entry.kind) {
+          case BlockEntityTickerKind::Piston:
+            dead = !entry.piston || entry.piston->removed;
+            break;
+          case BlockEntityTickerKind::Container:
+            dead = !entry.container || entry.container->removed;
+            break;
+          case BlockEntityTickerKind::Generic: {
+            auto be = entry.generic.entity.lock();
+            dead = !be || be->removed || !entry.generic.tickServer;
+            break;
+          }
+          }
+          if (dead)
+            continue;
+          if (kept != i)
+            tickers.unifiedBlockEntityTickers[kept] =
+                std::move(tickers.unifiedBlockEntityTickers[i]);
+          ++kept;
+        }
+        tickers.unifiedBlockEntityTickers.resize(kept);
+      }
+      sweepPistonTickers();
+      sweepContainerTickers();
+      {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size();
+             ++i) {
+          auto be = tickers.genericBlockEntityTickers[i].entity.lock();
+          if (!be || be->removed ||
+              !tickers.genericBlockEntityTickers[i].tickServer)
+            continue;
+          if (kept != i)
+            tickers.genericBlockEntityTickers[kept] =
+                std::move(tickers.genericBlockEntityTickers[i]);
+          ++kept;
+        }
+        tickers.genericBlockEntityTickers.resize(kept);
       }
     }
   }

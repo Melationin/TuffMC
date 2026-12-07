@@ -1844,8 +1844,10 @@ void ThrowableItemProjectile::readAdditionalSaveData(const nbt::Tag &compound) {
   Projectile::readAdditionalSaveData(compound);
   if (const nbt::Tag *it = field(compound, "Item")) {
     ItemStack stack;
-    if (decodeItemStackTag(*it, stack))
+    if (decodeItemStackTag(*it, stack)) {
       item = std::move(stack);
+      syncDataFields();
+    }
   }
 }
 

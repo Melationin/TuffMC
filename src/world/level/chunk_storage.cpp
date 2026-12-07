@@ -823,7 +823,7 @@ bool World::installManagedChunk(
               : airState();
       std::shared_ptr<BlockEntity> be = loadBlockEntityFromNbt(tag, stateAtPos);
       if (!be)
-        throw std::logic_error("failed to load block entity from NBT");
+        continue;
       installLoadedBlockEntity(*chunk, std::move(be));
     }
     for (const auto &entity : itemEntities) {

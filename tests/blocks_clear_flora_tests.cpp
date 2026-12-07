@@ -3,6 +3,7 @@
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
@@ -1127,6 +1128,125 @@ void testGroup6AquaticAndGrowingPlants() {
           "sea_pickle breaks when support below removed");
 }
 
+void testVanillaParityUpdateOrders() {
+  // S3B-P0-7: GrowingPlantHeadBlock.performBonemeal places the new head FIRST
+  // and lets updateShape convert the predecessor head into a body block.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos base{4, 63, 4};
+    const Pos head{4, 64, 4};
+    const Pos next{4, 65, 4};
+    world.rawSetBlock(base, Blocks::SAND.defaultState());
+    world.rawSetBlock(head, Blocks::KELP.defaultState().with("age", "0"));
+    world.rawSetBlock(next, Blocks::WATER.defaultState());
+
+    std::vector<std::pair<Pos, const Block *>> writes;
+    world.observers().blockUpdateObserver = [&](Pos p, const BlockState &s,
+                                                int) {
+      writes.emplace_back(p, &s.block());
+    };
+    require(Blocks::KELP.performBonemeal(world, head, world.getBlock(head)),
+            "kelp bonemeal grows upward");
+    require(writes.size() >= 2,
+            "kelp bonemeal emits head placement then predecessor body update");
+    require(writes[0].first == next && writes[0].second == &Blocks::KELP,
+            "kelp bonemeal places new head first");
+    require(writes[1].first == head && writes[1].second == &Blocks::KELP_PLANT,
+            "kelp bonemeal converts old head to kelp_plant via updateShape");
+    require(world.getBlock(head).is(Blocks::KELP_PLANT) &&
+                world.getBlock(next).is(Blocks::KELP) &&
+                world.getBlock(next).getView("age") == "1",
+            "kelp final states after bonemeal match vanilla");
+
+    // Twisting vines (grows Up in air).
+    const Pos tvBase{8, 63, 4};
+    const Pos tvHead{8, 64, 4};
+    const Pos tvNext{8, 65, 4};
+    world.rawSetBlock(tvBase, Blocks::STONE.defaultState());
+    world.rawSetBlock(tvHead,
+                      Blocks::TWISTING_VINES.defaultState().with("age", "0"));
+    world.rawSetBlock(tvNext, Blocks::AIR.defaultState());
+    world.rawSetBlock({8, 66, 4}, Blocks::STONE.defaultState());
+    writes.clear();
+    world.random.setSeed(777);
+    require(Blocks::TWISTING_VINES.performBonemeal(world, tvHead,
+                                                   world.getBlock(tvHead)),
+            "twisting vines bonemeal grows");
+    require(writes.size() >= 2 && writes[0].first == tvNext &&
+                writes[0].second == &Blocks::TWISTING_VINES &&
+                writes[1].first == tvHead &&
+                writes[1].second == &Blocks::TWISTING_VINES_PLANT,
+            "twisting vines places new head before predecessor converts to body");
+  }
+
+  // S3B-P0-8: Falling concrete powder installs powder first with normal
+  // updates, then solidifies via ConcretePowderBlock.onLand using the captured
+  // replaced state.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos floor{12, 62, 4};
+    const Pos waterCell{12, 63, 4};
+    const Pos startCell{12, 66, 4};
+    world.rawSetBlock(floor, Blocks::STONE.defaultState());
+    world.rawSetBlock(waterCell, Blocks::WATER.defaultState());
+    // Surround waterCell with stone so solidification depends on replaced state.
+    world.rawSetBlock({13, 63, 4}, Blocks::STONE.defaultState());
+    world.rawSetBlock({11, 63, 4}, Blocks::STONE.defaultState());
+    world.rawSetBlock({12, 63, 5}, Blocks::STONE.defaultState());
+    world.rawSetBlock({12, 63, 3}, Blocks::STONE.defaultState());
+
+    auto *falling = FallingBlockEntity::fall(
+        world, startCell, Blocks::WHITE_CONCRETE_POWDER.defaultState());
+    require(falling != nullptr, "falling concrete powder spawned");
+
+    std::vector<const Block *> landSequence;
+    world.observers().blockUpdateObserver = [&](Pos p, const BlockState &s,
+                                                int) {
+      if (p == waterCell)
+        landSequence.push_back(&s.block());
+    };
+    for (int t = 0; t < 40 && !falling->isRemoved(); ++t)
+      world.tick();
+    require(falling->isRemoved(), "falling concrete powder landed in water");
+    require(world.getBlock(waterCell).is(Blocks::WHITE_CONCRETE),
+            "concrete powder hardened into white_concrete on landing");
+    require(landSequence.size() == 2 &&
+                landSequence[0] == &Blocks::WHITE_CONCRETE_POWDER &&
+                landSequence[1] == &Blocks::WHITE_CONCRETE,
+            "falling concrete powder installs powder first then hardens in onLand");
+  }
+
+  // S3B-P0-10: BedBlock.setPlacedBy dispatches foot-side neighbor shape updates
+  // after placing the head half so adjacent observers observe the assembled bed.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos foot{16, 64, 4};
+    const Pos head{16, 64, 3}; // facing north
+    const Pos obsPos{15, 64, 4};
+    world.rawSetBlock({16, 63, 4}, Blocks::STONE.defaultState());
+    world.rawSetBlock({16, 63, 3}, Blocks::STONE.defaultState());
+    world.rawSetBlock(obsPos,
+                      Blocks::OBSERVER.defaultState().with("facing", "east"));
+
+    const BlockState footState = Blocks::RED_BED.defaultState()
+                                     .with("facing", "north")
+                                     .with("part", "foot")
+                                     .with("occupied", "false");
+    world.setBlock(foot, footState, 26); // BedItem.placeBlock flag 26
+    require(!world.hasScheduledTick(obsPos, Blocks::OBSERVER),
+            "initial bed foot write with flag 26 does not prematurely trigger foot observer");
+    Blocks::RED_BED.setPlacedBy(world, foot, footState);
+    require(world.getBlock(head).is(Blocks::RED_BED) &&
+                world.getBlock(head).getView("part") == "head",
+            "bedSetPlacedBy installs bed head");
+    require(world.hasScheduledTick(obsPos, Blocks::OBSERVER),
+            "bedSetPlacedBy dispatches foot-side shape update triggering observer");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1137,6 +1257,7 @@ int main() {
   testGroup4MushroomsHangingResin();
   testGroup5CropsFarmlandDirtPath();
   testGroup6AquaticAndGrowingPlants();
+  testVanillaParityUpdateOrders();
   std::cout << "blocks_clear_flora tests passed\n";
   return 0;
 }

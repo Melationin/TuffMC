@@ -23,8 +23,11 @@ void applyBuiltinEffect(InsideBlockEffectType type, Entity &entity,
     break;
   case InsideBlockEffectType::FireIgnite:
     if (!entity.fireImmune()) {
-      if (entity.remainingFireTicks < 0)
+      if (entity.remainingFireTicks < 0) {
         ++entity.remainingFireTicks;
+      } else if (entity.isPlayer()) {
+        entity.remainingFireTicks += 1 + world.random.nextInt(2);
+      }
       if (entity.remainingFireTicks >= 0)
         entity.igniteForSeconds(8.0f);
     }

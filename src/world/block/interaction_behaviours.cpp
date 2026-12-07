@@ -197,13 +197,15 @@ void Block::playerDestroy(World &world, Pos pos, const BlockState &state,
 
 bool Block::isValidBonemealTarget(const World &world, Pos pos,
                                    const BlockState &state) const {
-  return interactionBehaviours_.isValidBonemealTarget &&
+  return interactionBehaviours_.performBonemeal &&
+         interactionBehaviours_.isValidBonemealTarget &&
          interactionBehaviours_.isValidBonemealTarget(world, pos, state);
 }
 
 bool Block::isBonemealSuccess(World &world, Random &random, Pos pos,
                               const BlockState &state) const {
-  return interactionBehaviours_.isBonemealSuccess &&
+  return interactionBehaviours_.performBonemeal &&
+         interactionBehaviours_.isBonemealSuccess &&
          interactionBehaviours_.isBonemealSuccess(world, random, pos, state);
 }
 

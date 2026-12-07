@@ -58,60 +58,33 @@ bool base(const BlockState &s) {
   return s.block().isPiston();
 }
 
-// 成对方块（床 / 门 / 高植物）的另一半位置。原版 `PistonStructureResolver` 不
-// 特殊对待这些方块：它们各自是独立的 `PushReaction.DESTROY` 方块，活塞推动
-// 其一半时另一半由各自的 `updateShape` 自行坍塌。本引擎把这条语义显式建模，
-// 以防出现“一半被推走、另一半悬空存活”的偏差。
-// 返回 `std::nullopt` 表示该状态不是成对方块。
-std::optional<Pos> pairedBlockPartner(const BlockState &s, Pos pos) {
-  // 床：`BedBlock.PART` 为 head/foot，另一半沿 FACING 方向相邻。
-  if (s.block().isBed() && s.hasProperty("part")) {
-    const Direction f = facing(s);
-    const bool isHead = s.getView("part", "foot") == "head";
-    return isHead ? pos.relative(opposite(f)) : pos.relative(f);
-  }
-  // 门：`DoorBlock.HALF` 为 upper/lower，另一半在正上方/正下方。
-  if (s.block().isDoor() && s.hasProperty("half")) {
-    const bool isUpper = s.getView("half", "lower") == "upper";
-    return isUpper ? pos.relative(Direction::Down)
-                   : pos.relative(Direction::Up);
-  }
-  // 高植物（`DoublePlantBlock` 等）：同样的 upper/lower 结构，无其它配对属性。
-  if (s.hasProperty("half") && !s.hasProperty("hinge") &&
-      !s.hasProperty("facing") && !s.hasProperty("part")) {
-    const std::string_view halfVal = s.getView("half");
-    if (halfVal == "upper")
-      return pos.relative(Direction::Down);
-    if (halfVal == "lower")
-      return pos.relative(Direction::Up);
-  }
-  return std::nullopt;
+// 对应 `Vec3i.hashCode()` + `java.util.HashMap.hash(Object)`，用于复现
+// `PistonBaseBlock.moveBlocks` 里 `Maps.newHashMap()` 对剩余腾空格子的遍历序。
+constexpr std::uint32_t javaBlockPosHash(Pos p) noexcept {
+  const std::uint32_t x = static_cast<std::uint32_t>(p.x);
+  const std::uint32_t y = static_cast<std::uint32_t>(p.y);
+  const std::uint32_t z = static_cast<std::uint32_t>(p.z);
+  const std::uint32_t h = (y + z * 31u) * 31u + x;
+  return h ^ (h >> 16);
 }
 
-// 成对方块（床 / 门 / 高植物）在活塞里都是 `PushReaction.DESTROY`：
-// `PistonStructureResolver` 只把当前这一格加入 `toDestroy`，另一半靠各自的
-// `updateShape`（`BedBlock` / `DoorBlock` / `DoublePlantBlock`）自行坍塌掉落。
-// 本引擎这几族的 `updateShape` 尚未建模（见 docs 的 Batch 7/8），因此这里显式把
-// 另一半一并纳入 `toDestroy`，得到与原版可观测结果一致的效果：两半一起消失并各自
-// 产出战利品表掉落，绝不留下悬空的半块。
-//
-// 之所以只在 `toDestroy` 路径上配对（而不是把配对写进 `isPushable`）：原版
-// `isPushable` 对 DESTROY 方块只看 `allowDestroyable`，从不为配对破例；把配对塞进
-// `isPushable` 会让本来应当被推的方块被误判为不可推。
-void addPairedHalfToDestroy(World &w, Pos pos, const BlockState &s,
-                            std::vector<Pos> &destroy) {
-  const std::optional<Pos> partner = pairedBlockPartner(s, pos);
-  if (!partner.has_value())
-    return;
-  if (!w.isLoaded(*partner))
-    return; // 未加载的另一半由后续形状更新 / 区块加载处理
-  const BlockState partnerState = w.getBlock(*partner);
-  if (!partnerState.sameBlock(s))
-    return; // 另一半已不是同种方块：交由原版 updateShape 语义处理
-  for (const Pos &existing : destroy)
-    if (eq(existing, *partner))
-      return;
-  destroy.push_back(*partner);
+// 计算把 `positions`（<= 12 个互异坐标）逐一 `put` 进默认初始容量 16、负载阈值
+// 12 的 `java.util.HashMap` 后的表容量：12 <= 12 不会因 size 扩容，仅在单桶达到
+// TREEIFY_THRESHOLD(8) 且 cap < MIN_TREEIFY_CAPACITY(64) 时翻倍扩容。
+std::uint32_t javaHashMapCapacityForPushed(std::span<const Pos> positions) noexcept {
+  std::uint32_t cap = 16;
+  std::array<std::uint8_t, 64> counts{};
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    const std::uint32_t bucket = javaBlockPosHash(positions[i]) & (cap - 1u);
+    ++counts[bucket];
+    if (counts[bucket] >= 8 && cap < 64) {
+      cap <<= 1;
+      counts.fill(0);
+      for (std::size_t j = 0; j <= i; ++j)
+        ++counts[javaBlockPosHash(positions[j]) & (cap - 1u)];
+    }
+  }
+  return cap;
 }
 BlockState moving(Direction d, bool stickyType = false) {
   return Blocks::MOVING_PISTON.defaultState()
@@ -204,7 +177,6 @@ bool PistonStructureResolver::resolve() {
   if (!pistonIsPushable(world_, start_, s, movement_, false, facing_)) {
     if (extending_ && pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(start_);
-      addPairedHalfToDestroy(world_, start_, s, destroy_);
       return true;
     }
     return false;
@@ -265,7 +237,6 @@ bool PistonStructureResolver::addBlockLine(Pos start, Direction connection) {
       return false;
     if (pushReactionOf(s) == PushReaction::Destroy) {
       destroy_.push_back(p);
-      addPairedHalfToDestroy(world_, p, s, destroy_);
       return true;
     }
     if (pushCount_ >= 12)
@@ -338,6 +309,19 @@ bool moveBlocks(World &w, Pos p, Direction f, bool extending, bool stickyBase) {
     forgetRemoved(arm);
     w.setBlock(arm, moving(f, stickyBase), 324);
     putEntity(w, arm, head, f, true, true);
+  }
+  // 对应 `PistonBaseBlock.moveBlocks`（`PistonBaseBlock.java:270-278, 324-334`）：
+  // 剩余腾空格子按 `HashMap<BlockPos, BlockState>` 的桶序（桶内保持插入序）
+  // 依次执行清空遍历与形状更新遍历。
+  if (removed.size() > 1) {
+    const std::uint32_t mask = javaHashMapCapacityForPushed(push) - 1u;
+    std::stable_sort(
+        removed.begin(), removed.end(),
+        [mask](const std::pair<Pos, BlockState> &a,
+               const std::pair<Pos, BlockState> &b) {
+          return (javaBlockPosHash(a.first) & mask) <
+                 (javaBlockPosHash(b.first) & mask);
+        });
   }
   for (auto &pair : removed)
     w.setBlock(pair.first, airState(), 82);
@@ -686,6 +670,58 @@ void moveEntityByPiston(World &world, Direction pistonDirection,
   moveEntityByPistonImpl(world, pistonDirection, entity, delta, movement);
 }
 
+void pistonTickSingleSlot(World &w, PistonTickerSlot &slot) {
+  if (slot.removed || !slot.entity)
+    return;
+  // The slot owns the entity until the sweep, so a removal caused by this
+  // very tick (finalTick, completion, explosions) cannot invalidate it. No
+  // position lookup is needed: the ticker is bound to its entity.
+  PistonMovingBlockEntity &e = *slot.entity;
+  if (e.removed || !w.isLoaded(e.pos))
+    return;
+  if (w.observers().blockTickPositionReady &&
+      !w.observers().blockTickPositionReady(e.pos))
+    return;
+  e.lastTicked = w.gameTime();
+  e.progressO = e.progress;
+  if (e.progressO >= 1) {
+    eraseEntity(w, e.pos);
+    if (w.traceUpdates)
+      w.log.push_back({"piston_entity_remove", e.pos, ""});
+    if (w.observers().pistonCompletionObserver)
+      w.observers().pistonCompletionObserver(w, e.pos);
+    if (w.getBlock(e.pos).is(Blocks::MOVING_PISTON)) {
+      if (w.traceUpdates)
+        w.log.push_back({"piston_shape_resolve", e.pos, ""});
+      auto s = w.updateFromNeighbourShapes(e.pos, e.movedState);
+      if (air(s)) {
+        if (w.traceUpdates)
+          w.log.push_back({"piston_set_block", e.pos, "340"});
+        w.setBlock(e.pos, e.movedState, 340);
+        w.updateOrDestroy(e.pos, e.movedState, s, 3, 512);
+      } else {
+        if (waterloggedOf(s))
+          s = s.with(PropertyKind::Waterlogged, std::uint8_t{0});
+        if (w.traceUpdates)
+          w.log.push_back({"piston_set_block", e.pos, "67"});
+        w.setBlock(e.pos, s, 67);
+        if (w.traceUpdates)
+          w.log.push_back({"piston_self_notify", e.pos, s.name()});
+        w.neighborChanged(e.pos, s.name());
+      }
+    }
+  } else {
+    // Vanilla sweeps the full half-block step before clamping the stored
+    // progress. Nonstandard progress loaded from NBT can overshoot 1 here.
+    float next = e.progress + 0.5f;
+    moveCollidedEntities(w, e.pos, next, e);
+    moveStuckEntities(w, e.pos, next, e);
+    e.progress = std::min(1.0f, next);
+    if (w.observers().pistonEntityMutationObserver)
+      w.observers().pistonEntityMutationObserver(e.pos);
+  }
+}
+
 void pistonTickBlockEntities(World &w) {
   // Level.tickBlockEntities: fold the deferred tickers in, walk the flat list
   // once, then sweep the entries marked removed. Tickers registered during the
@@ -699,57 +735,8 @@ void pistonTickBlockEntities(World &w) {
     ~PassGuard() { flag = false; }
   } guard{tickers.tickingPistonBlockEntities};
   const std::size_t count = tickers.pistonTickers.size();
-  for (std::size_t i = 0; i < count; ++i) {
-    PistonTickerSlot &slot = *tickers.pistonTickers[i];
-    if (slot.removed || !slot.entity)
-      continue;
-    // The slot owns the entity until the sweep, so a removal caused by this
-    // very tick (finalTick, completion, explosions) cannot invalidate it. No
-    // position lookup is needed: the ticker is bound to its entity.
-    PistonMovingBlockEntity &e = *slot.entity;
-    if (e.removed || !w.isLoaded(e.pos))
-      continue;
-    if (w.observers().blockTickPositionReady && !w.observers().blockTickPositionReady(e.pos))
-      continue;
-    e.lastTicked = w.gameTime();
-    e.progressO = e.progress;
-    if (e.progressO >= 1) {
-      eraseEntity(w, e.pos);
-      if (w.traceUpdates)
-        w.log.push_back({"piston_entity_remove", e.pos, ""});
-      if (w.observers().pistonCompletionObserver)
-        w.observers().pistonCompletionObserver(w, e.pos);
-      if (w.getBlock(e.pos).is(Blocks::MOVING_PISTON)) {
-        if (w.traceUpdates)
-          w.log.push_back({"piston_shape_resolve", e.pos, ""});
-        auto s = w.updateFromNeighbourShapes(e.pos, e.movedState);
-        if (air(s)) {
-          if (w.traceUpdates)
-            w.log.push_back({"piston_set_block", e.pos, "340"});
-          w.setBlock(e.pos, e.movedState, 340);
-          w.updateOrDestroy(e.pos, e.movedState, s, 3, 512);
-        } else {
-          if (waterloggedOf(s))
-            s = s.with(PropertyKind::Waterlogged, std::uint8_t{0});
-          if (w.traceUpdates)
-            w.log.push_back({"piston_set_block", e.pos, "67"});
-          w.setBlock(e.pos, s, 67);
-          if (w.traceUpdates)
-            w.log.push_back({"piston_self_notify", e.pos, s.name()});
-          w.neighborChanged(e.pos, s.name());
-        }
-      }
-    } else {
-      // Vanilla sweeps the full half-block step before clamping the stored
-      // progress. Nonstandard progress loaded from NBT can overshoot 1 here.
-      float next = e.progress + 0.5f;
-      moveCollidedEntities(w, e.pos, next, e);
-      moveStuckEntities(w, e.pos, next, e);
-      e.progress = std::min(1.0f, next);
-      if (w.observers().pistonEntityMutationObserver)
-        w.observers().pistonEntityMutationObserver(e.pos);
-    }
-  }
+  for (std::size_t i = 0; i < count; ++i)
+    pistonTickSingleSlot(w, *tickers.pistonTickers[i]);
   w.sweepPistonTickers();
 }
 void pistonPreRemoveSideEffects(World &w, Pos p) {
@@ -773,6 +760,13 @@ void pistonForgetWorld(World &w) {
     }
   }
   auto &tickers = w.blockEntityTickers();
+  auto eraseUnifiedPistons = [](std::vector<UnifiedBlockEntityTicker> &list) {
+    std::erase_if(list, [](const UnifiedBlockEntityTicker &entry) {
+      return entry.kind == BlockEntityTickerKind::Piston;
+    });
+  };
+  eraseUnifiedPistons(tickers.unifiedBlockEntityTickers);
+  eraseUnifiedPistons(tickers.pendingUnifiedBlockEntityTickers);
   tickers.pistonTickerSlots.clear();
   tickers.pistonTickers.clear();
   tickers.pendingPistonTickers.clear();

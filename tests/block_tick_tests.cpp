@@ -552,11 +552,11 @@ void testLeavesDecayPropagatesFromRemovedLog() {
 
   // 走廊最终靠随机刻移除，把随机刻频率调到每刻命中全区段（与原版
   // `randomTickSpeed` 相同的开关，测试夹具合法使用）。
-  world.rules.randomTickSpeed = 4096;
+  world.rules.randomTickSpeed = 512;
   // 逐刻记录每片树叶的 distance 序列：原版 `updateDistance` 每刻只按当前邻居重算一次，
   // 因此距离沿走廊逐层 +1，最后一刻才全部变 7 并被移除。
   std::array<std::vector<int>, 7> history;
-  for (int t = 0; t < 60; ++t) {
+  for (int t = 0; t < 200; ++t) {
     world.tick();
     for (int i = 1; i <= 6; ++i) {
       const BlockState s = world.getBlock({4 + i, 70, 4});

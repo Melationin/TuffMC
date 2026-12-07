@@ -24,6 +24,10 @@
 #include <vector>
 
 namespace tuff {
+namespace detail {
+World *currentVibrationTickWorld() noexcept;
+} // namespace detail
+
 namespace {
 
 constexpr std::array<Direction, 6> kAllDirections{
@@ -205,7 +209,9 @@ bool sculkVeinStateCanBeReplaced(World &world, Pos sourcePos, Pos placementPos,
   if (existingState.is(Blocks::SCULK_VEIN))
     return true;
 
-  return existingState.isAir() || fluid.isSourceOfType(Fluids::water()) ||
+  return existingState.isAir() ||
+         (existingState.is(Blocks::WATER) &&
+          fluid.isSourceOfType(Fluids::water())) ||
          existingState.block().metadata().replaceable;
 }
 
@@ -664,6 +670,30 @@ void sculkSensorOnReceive(World &world, Pos, GameEventId event,
                       freq);
 }
 
+void sculkBlockEntitySetChanged(World &world, Pos pos) {
+  if (world.observers().blockEntityMutationObserver)
+    world.observers().blockEntityMutationObserver(pos);
+  const BlockState state = world.getBlock(pos);
+  if (!state.isAir())
+    world.updateNeighbourForOutputSignal(pos, BlockRef(state.block()));
+}
+
+void sculkSensorOnDataChanged(void *ud) {
+  World *world = detail::currentVibrationTickWorld();
+  const auto *be = static_cast<const SculkSensorBlockEntity *>(ud);
+  if (!world || !be || be->removed)
+    return;
+  sculkBlockEntitySetChanged(*world, be->pos);
+}
+
+void sculkShriekerOnDataChanged(void *ud) {
+  World *world = detail::currentVibrationTickWorld();
+  const auto *be = static_cast<const SculkShriekerBlockEntity *>(ud);
+  if (!world || !be || be->removed)
+    return;
+  sculkBlockEntitySetChanged(*world, be->pos);
+}
+
 bool sculkSensorHandleGameEvent(World &world, GameEventId event,
                                 const GameEventContext &ctx, Vec3 sourcePos,
                                 void *ud) {
@@ -981,6 +1011,7 @@ VibrationUserCallbacks SculkSensorBlockEntity::makeVibrationUser() {
   user.requiresAdjacentChunksToBeTicking = true;
   user.canReceiveVibration = &sculkSensorCanReceive;
   user.onReceiveVibration = &sculkSensorOnReceive;
+  user.onDataChanged = &sculkSensorOnDataChanged;
   user.userData = this;
   return user;
 }
@@ -993,6 +1024,7 @@ VibrationUserCallbacks SculkShriekerBlockEntity::makeVibrationUser() {
   user.requiresAdjacentChunksToBeTicking = true;
   user.canReceiveVibration = &sculkShriekerCanReceive;
   user.onReceiveVibration = &sculkShriekerOnReceive;
+  user.onDataChanged = &sculkShriekerOnDataChanged;
   user.userData = this;
   return user;
 }

@@ -17,6 +17,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace tuff {
 namespace {
@@ -1749,6 +1750,125 @@ bool mossyCarpetBonemeal(World &world, Pos pos, const BlockState &) {
   return false;
 }
 
+template <bool IsPale>
+bool mossPatchBonemeal(World &world, Pos pos, const BlockState &) {
+  // Matches BonemealableFeaturePlacerBlock.performBonemeal +
+  // VegetationPatchFeature.place + MOSS_PATCH_BONEMEAL / PALE_MOSS_PATCH_BONEMEAL
+  // (BonemealableFeaturePlacerBlock.java:45-50, VegetationPatchFeature.java:22-130,
+  // CaveFeatures.java:309-356, VegetationFeatures.java:380-425).
+  const Pos origin = pos.relative(Direction::Up);
+  const Block &groundBlock =
+      IsPale ? Blocks::PALE_MOSS_BLOCK : Blocks::MOSS_BLOCK;
+  const int xRadius = (1 + world.random.nextInt(2)) + 1;
+  const int zRadius = (1 + world.random.nextInt(2)) + 1;
+
+  std::vector<Pos> surface;
+  surface.reserve(
+      static_cast<std::size_t>((2 * xRadius + 1) * (2 * zRadius + 1)));
+
+  for (int dx = -xRadius; dx <= xRadius; ++dx) {
+    const bool isXEdge = (dx == -xRadius || dx == xRadius);
+    for (int dz = -zRadius; dz <= zRadius; ++dz) {
+      const bool isZEdge = (dz == -zRadius || dz == zRadius);
+      const bool isEdge = isXEdge || isZEdge;
+      const bool isCorner = isXEdge && isZEdge;
+      const bool isEdgeButNotCorner = isEdge && !isCorner;
+      if (isCorner || (isEdgeButNotCorner && world.random.nextFloat() > 0.75f))
+        continue;
+
+      Pos p{origin.x + dx, origin.y, origin.z + dz};
+      for (int offset = 0; offset < 5 && detail::isInsideWorldY(world, p.y) &&
+                           world.getBlock(p).isAir();
+           ++offset) {
+        p = p.relative(Direction::Down);
+      }
+      for (int offset = 0; offset < 5 && detail::isInsideWorldY(world, p.y) &&
+                           !world.getBlock(p).isAir();
+           ++offset) {
+        p = p.relative(Direction::Up);
+      }
+      const Pos belowPos = p.relative(Direction::Down);
+      if (!detail::isInsideWorldY(world, p.y) ||
+          !detail::isInsideWorldY(world, belowPos.y) || !world.isLoaded(p)) {
+        continue;
+      }
+      const BlockState belowState = world.getBlock(belowPos);
+      if (!world.getBlock(p).isAir() ||
+          !faceSturdy(world, belowPos, belowState, Direction::Up)) {
+        continue;
+      }
+      if (!belowState.is(groundBlock)) {
+        if (!world.hasBlockTag(belowState, "minecraft:moss_replaceable")
+                 .value_or(false)) {
+          continue;
+        }
+        world.setBlock(belowPos, groundBlock.defaultState(), 2);
+      }
+      surface.push_back(belowPos);
+    }
+  }
+
+  for (const Pos surfacePos : surface) {
+    if (world.random.nextFloat() >= 0.6f)
+      continue;
+    const Pos vegPos = surfacePos.relative(Direction::Up);
+    if (!detail::isInsideWorldY(world, vegPos.y))
+      continue;
+    BlockState stateToPlace = Blocks::SHORT_GRASS.defaultState();
+    if constexpr (IsPale) {
+      const int roll = world.random.nextInt(60);
+      if (roll < 25) {
+        stateToPlace = Blocks::PALE_MOSS_CARPET.defaultState();
+      } else if (roll < 50) {
+        stateToPlace = Blocks::SHORT_GRASS.defaultState();
+      } else {
+        stateToPlace = Blocks::TALL_GRASS.defaultState();
+      }
+    } else {
+      const int roll = world.random.nextInt(96);
+      if (roll < 4) {
+        stateToPlace = Blocks::FLOWERING_AZALEA.defaultState();
+      } else if (roll < 11) {
+        stateToPlace = Blocks::AZALEA.defaultState();
+      } else if (roll < 36) {
+        stateToPlace = Blocks::MOSS_CARPET.defaultState();
+      } else if (roll < 86) {
+        stateToPlace = Blocks::SHORT_GRASS.defaultState();
+      } else {
+        stateToPlace = Blocks::TALL_GRASS.defaultState();
+      }
+    }
+    if (!stateToPlace.block().canSurvive(world, vegPos, stateToPlace))
+      continue;
+    if (stateToPlace.is(Blocks::TALL_GRASS)) {
+      const Pos aboveVeg = vegPos.relative(Direction::Up);
+      if (!detail::isInsideWorldY(world, aboveVeg.y) ||
+          !world.getBlock(aboveVeg).isAir()) {
+        continue;
+      }
+      world.setBlock(vegPos,
+                     Blocks::TALL_GRASS.defaultState().with("half", "lower"), 2);
+      world.setBlock(aboveVeg,
+                     Blocks::TALL_GRASS.defaultState().with("half", "upper"), 2);
+    } else if (stateToPlace.is(Blocks::PALE_MOSS_CARPET)) {
+      const BlockState adjusted = mossyCarpetGetUpdatedState(
+          Blocks::PALE_MOSS_CARPET.defaultState(), world, vegPos, true);
+      world.setBlock(vegPos, adjusted, 2);
+      const BlockState topper = mossyCarpetCreateTopperWithSideChance(
+          world, vegPos, [&] { return world.random.nextInt(2) == 0; });
+      if (!topper.isAir()) {
+        world.setBlock(vegPos.relative(Direction::Up), topper, 2);
+        const BlockState updatedBottom =
+            mossyCarpetGetUpdatedState(adjusted, world, vegPos, true);
+        world.setBlock(vegPos, updatedBottom, 2);
+      }
+    } else {
+      world.setBlock(vegPos, stateToPlace, 2);
+    }
+  }
+  return !surface.empty();
+}
+
 } // namespace
 
 namespace detail {
@@ -2046,10 +2166,17 @@ void bindPlantAndFloraInteractions(Block &block,
         ib.isValidBonemealTarget = &aboveAirAndInsideBuildHeight;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
       };
-  static constexpr BlockInteractionBinderFn kBindFeaturePlacer =
+  static constexpr BlockInteractionBinderFn kBindMossBlock =
       [](Block &, BlockInteractionBehaviours &ib) {
         ib.isValidBonemealTarget = &featurePlacerIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
+        ib.performBonemeal = &mossPatchBonemeal<false>;
+      };
+  static constexpr BlockInteractionBinderFn kBindPaleMossBlock =
+      [](Block &, BlockInteractionBehaviours &ib) {
+        ib.isValidBonemealTarget = &featurePlacerIsValidBonemealTarget;
+        ib.isBonemealSuccess = &alwaysBonemealSuccess;
+        ib.performBonemeal = &mossPatchBonemeal<true>;
       };
 
   static constexpr auto kEntries = std::to_array<BlockInteractionEntry>({
@@ -2255,8 +2382,8 @@ void bindPlantAndFloraInteractions(Block &block,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.getStateForPlacement = &neighborShapeInitGetStateForPlacement;
        }},
-      {&Blocks::MOSS_BLOCK, kBindFeaturePlacer},
-      {&Blocks::PALE_MOSS_BLOCK, kBindFeaturePlacer},
+      {&Blocks::MOSS_BLOCK, kBindMossBlock},
+      {&Blocks::PALE_MOSS_BLOCK, kBindPaleMossBlock},
       {&Blocks::PALE_MOSS_CARPET,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.getStateForPlacement = &mossyCarpetGetStateForPlacement;

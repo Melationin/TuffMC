@@ -247,6 +247,26 @@ void bindBlockShapeBehaviours(Block &block) {
     };
     return;
   }
+
+  // ---- ShulkerBoxBlock（`ShulkerBoxBlock.java:144-155`）----
+  if (block.isShulkerBox()) {
+    const std::uint32_t first = block.firstState();
+    const std::uint32_t end = std::min(
+        first + block.stateCount(),
+        static_cast<std::uint32_t>(gCollisionKindStorage.size()));
+    for (std::uint32_t id = first; id < end; ++id)
+      gCollisionKindStorage[id] =
+          static_cast<std::uint8_t>(BlockCollisionKind::Dynamic);
+    b.getShape = [](World &world, Pos pos, const BlockState &state,
+                    const CollisionContext &) -> VoxelShape {
+      return shulkerBoxCollisionShape(world, pos, state);
+    };
+    b.getCollisionShape = [](World &world, Pos pos, const BlockState &state,
+                             const CollisionContext &) -> VoxelShape {
+      return shulkerBoxCollisionShape(world, pos, state);
+    };
+    return;
+  }
 }
 
 void markDynamicCollisionStateRange(std::uint32_t first, std::uint32_t count) {

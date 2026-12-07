@@ -324,7 +324,8 @@ void testSpawnEggClick() {
   assert(Blocks::TRIAL_SPAWNER.useItemOn(world, pos, world.getBlock(pos), ctx));
   assert(spawner->entityId() == "minecraft:zombie");
   assert(consume);
-  assert(stateAt(world, pos) == TrialSpawnerState::WaitingForPlayers);
+  // S3D-P0-16: TrialSpawner.overrideEntityToSpawn enters INACTIVE until next tick.
+  assert(stateAt(world, pos) == TrialSpawnerState::Inactive);
   assert(spawner->spawnData.has_value());
 
   // 创造模式不消耗。

@@ -47,23 +47,23 @@ Pos vec3iFromTag(const nbt::Tag &tag, Pos fallback = {}) {
 std::string_view structureRotationName(StructureRotation rotation) noexcept {
   switch (rotation) {
   case StructureRotation::Clockwise90:
-    return "CLOCKWISE_90";
+    return "clockwise_90";
   case StructureRotation::Clockwise180:
-    return "CLOCKWISE_180";
+    return "180";
   case StructureRotation::Counterclockwise90:
-    return "COUNTERCLOCKWISE_90";
+    return "counterclockwise_90";
   case StructureRotation::None:
     break;
   }
-  return "NONE";
+  return "none";
 }
 
 StructureRotation structureRotationFromName(std::string_view name) noexcept {
-  if (name == "CLOCKWISE_90")
+  if (name == "clockwise_90" || name == "CLOCKWISE_90")
     return StructureRotation::Clockwise90;
-  if (name == "CLOCKWISE_180")
+  if (name == "180" || name == "CLOCKWISE_180")
     return StructureRotation::Clockwise180;
-  if (name == "COUNTERCLOCKWISE_90")
+  if (name == "counterclockwise_90" || name == "COUNTERCLOCKWISE_90")
     return StructureRotation::Counterclockwise90;
   return StructureRotation::None;
 }
@@ -233,23 +233,46 @@ bool TestInstanceBlockEntity::contains(Pos p) const noexcept {
 }
 
 bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
-  if (!data.test)
+  if (!data.test || data.test->empty())
     return false;
-  data.size = clampTestInstanceSize(data.size);
+  Pos templateSize{};
+  StructureLoadOptions probeOpts;
+  probeOpts.name = *data.test;
+  probeOpts.placeBlocks = false;
+  probeOpts.outSize = &templateSize;
+  if (!loadWorldStructureTemplate(world, probeOpts))
+    return false;
+
+  const Pos resolvedSize = clampTestInstanceSize(templateSize);
+  data.size = resolvedSize;
   const Pos origin = structurePosFor(blockPos);
-  const Pos minB = structureMin();
-  const Pos maxB = structureMax();
-  const Aabb entityBounds{static_cast<double>(minB.x),
-                          static_cast<double>(minB.y),
-                          static_cast<double>(minB.z),
-                          static_cast<double>(maxB.x) + 1.0,
-                          static_cast<double>(maxB.y) + 1.0,
-                          static_cast<double>(maxB.z) + 1.0};
-  for (Entity *ent : world.entitiesIn(entityBounds)) {
-    if (ent && !ent->isRemoved() && !ent->isPlayer())
-      ent->discard();
+  const Pos extent = transformedSizeOf(resolvedSize, data.rotation);
+  // `StructureUtils.clearSpaceForStructure` + `removeEntities`：
+  // 仅在模板解析成功后按解析得到的尺寸清空区域与非玩家实体。
+  for (int y = 0; y < extent.y; ++y) {
+    for (int z = 0; z < extent.z; ++z) {
+      for (int x = 0; x < extent.x; ++x) {
+        const Pos target{origin.x + x, origin.y + y, origin.z + z};
+        if (world.isLoaded(target)) {
+          world.setBlock(target, Blocks::AIR.defaultState(), 818);
+          world.updateNeighborsAt(target, BlockRef(Blocks::AIR));
+        }
+      }
+    }
   }
-  Pos loadedSize = data.size;
+  if (extent.x > 0 && extent.y > 0 && extent.z > 0) {
+    const Aabb entityBounds{static_cast<double>(origin.x),
+                            static_cast<double>(origin.y),
+                            static_cast<double>(origin.z),
+                            static_cast<double>(origin.x + extent.x),
+                            static_cast<double>(origin.y + extent.y),
+                            static_cast<double>(origin.z + extent.z)};
+    for (Entity *ent : world.entitiesIn(entityBounds)) {
+      if (ent && !ent->isRemoved() && !ent->isPlayer())
+        ent->discard();
+    }
+  }
+
   StructureLoadOptions loadOpts;
   loadOpts.name = *data.test;
   loadOpts.origin = origin;
@@ -258,11 +281,12 @@ bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
   loadOpts.centeredRotation = true;
   loadOpts.ignoreEntities = data.ignoreEntities;
   loadOpts.placeBlocks = true;
-  loadOpts.setBlockFlags = 2;
-  loadOpts.outSize = &loadedSize;
+  loadOpts.knownShape = true;
+  loadOpts.setBlockFlags = 818;
+  loadOpts.outSize = &templateSize;
   if (!loadWorldStructureTemplate(world, loadOpts))
     return false;
-  data.size = clampTestInstanceSize(loadedSize);
+  data.size = clampTestInstanceSize(templateSize);
   markChanged(world, blockPos, BlockEntityType::TestInstanceBlock);
   return true;
 }
@@ -286,31 +310,21 @@ bool TestInstanceBlockEntity::exportTest(World &world, Pos blockPos) {
 }
 
 void TestInstanceBlockEntity::resetTest(World &world, Pos blockPos) {
-  // `StructureUtils.clearSpaceForStructure`：先把内部边界盒清成空气。
-  data.size = clampTestInstanceSize(data.size);
-  const Pos origin = structurePosFor(blockPos);
-  const Pos extent = transformedSize();
-  for (int y = 0; y < extent.y; ++y) {
-    for (int z = 0; z < extent.z; ++z) {
-      for (int x = 0; x < extent.x; ++x) {
-        const Pos target{origin.x + x, origin.y + y, origin.z + z};
-        if (world.isLoaded(target))
-          world.setBlock(target, Blocks::AIR.defaultState(), 2);
-      }
-    }
-  }
-  // 若 `test` 命中内存模板则重新放置（失败时保持清空后的状态）。
-  (void)placeStructure(world, blockPos);
+  // 对应 `TestInstanceBlockEntity.resetTest`：先解析并放置模板，
+  // 模板缺失时不得先抹除当前世界中的方块与实体。
+  const bool placed = placeStructure(world, blockPos);
   data.status = TestInstanceStatus::Cleared;
   data.errorMessage.reset();
-  // 重置边界盒内的 TestBlockEntity（对应 resetTest 里对测试方块的复位）。
-  const Pos min = structureMin();
-  const Pos max = structureMax();
-  for (int y = min.y; y <= max.y; ++y) {
-    for (int z = min.z; z <= max.z; ++z) {
-      for (int x = min.x; x <= max.x; ++x) {
-        if (auto testBlock = testBlockEntityAt(world, Pos{x, y, z}))
-          testBlock->reset(world, testBlock->pos);
+  if (placed) {
+    const Pos origin = structurePosFor(blockPos);
+    const Pos extent = transformedSize();
+    for (int y = 0; y < extent.y; ++y) {
+      for (int z = 0; z < extent.z; ++z) {
+        for (int x = 0; x < extent.x; ++x) {
+          const Pos target{origin.x + x, origin.y + y, origin.z + z};
+          if (auto testBlock = testBlockEntityAt(world, target))
+            testBlock->reset(world, testBlock->pos);
+        }
       }
     }
   }
@@ -443,7 +457,7 @@ void testInstanceBlockLoad(BlockEntity &be, const nbt::Tag &in) {
     if (const nbt::Tag *size = dataTag->get("size"); size)
       t.data.size = clampTestInstanceSize(vec3iFromTag(*size, {}));
     t.data.rotation = structureRotationFromName(
-        nbt_util::getString(*dataTag, "rotation").value_or("NONE"));
+        nbt_util::getString(*dataTag, "rotation").value_or("none"));
     t.data.ignoreEntities =
         nbt_util::getBool(*dataTag, "ignore_entities").value_or(false);
     t.data.status = testInstanceStatusFromName(

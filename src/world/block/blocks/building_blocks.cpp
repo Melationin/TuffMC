@@ -629,6 +629,7 @@ void bedSetPlacedBy(World &world, Pos pos, const BlockState &state) {
   const Pos headPos = pos.relative(facing);
   world.setBlock(headPos, state.with("part", "head"), 3);
   world.updateNeighborsAt(pos, Blocks::AIR);
+  world.updateNeighbourShapes(pos, state, 3, 512);
 }
 
 void bedPlayerWillDestroy(World &world, Pos pos, const BlockState &state,

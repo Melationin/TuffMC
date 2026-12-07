@@ -23,6 +23,16 @@ inline constexpr std::array<Direction, 6> kAllDirections{
     Direction::Down,  Direction::Up,   Direction::North,
     Direction::South, Direction::West, Direction::East};
 
+// 对应 `Vec3i.hashCode()` + `java.util.HashMap.hash(Object)`：
+// `h = (y + z * 31) * 31 + x`，再混入高 16 位 `h ^ (h >>> 16)`。
+inline constexpr std::uint32_t javaBlockPosHash(Pos p) noexcept {
+  const std::uint32_t x = static_cast<std::uint32_t>(p.x);
+  const std::uint32_t y = static_cast<std::uint32_t>(p.y);
+  const std::uint32_t z = static_cast<std::uint32_t>(p.z);
+  const std::uint32_t h = (y + z * 31u) * 31u + x;
+  return h ^ (h >> 16);
+}
+
 inline bool isHorizontal(Direction d) {
   return d == Direction::North || d == Direction::South ||
          d == Direction::East || d == Direction::West;

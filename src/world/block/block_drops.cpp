@@ -161,6 +161,30 @@ void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
   world.addEntity(std::move(silverfish));
 }
 
+// 对应 `MovingPistonBlock.getDrops`：查找活跃的 `PistonMovingBlockEntity`
+// 并沿用原始掉落上下文对 `movedState` 求值，避免爆炸等路径直接丢弃被搬运方块的掉落物。
+std::vector<ItemStack> movingPistonGetDrops(World &world, Pos pos,
+                                            const BlockState &,
+                                            const BlockDropsContext &ctx) {
+  const auto *piston =
+      blockEntityCast<PistonMovingBlockEntity>(ctx.blockEntity);
+  std::shared_ptr<PistonMovingBlockEntity> owned;
+  if (!piston) {
+    owned = world.getBlockEntity<PistonMovingBlockEntity>(pos);
+    piston = owned.get();
+  }
+  if (!piston || piston->movedState.isAir() ||
+      piston->movedState.is(Blocks::MOVING_PISTON)) {
+    return {};
+  }
+  BlockLootOptions opts;
+  opts.tool = ctx.tool;
+  opts.breaker = ctx.breaker;
+  opts.blockEntity = ctx.blockEntity;
+  opts.explosionRadius = ctx.explosionRadius;
+  return world.getBlockDrops(pos, piston->movedState, opts);
+}
+
 } // namespace
 
 // 对应 `ExperienceOrb.award`：按 `getExperienceValue` 的分档把总量拆成若干经验球。
@@ -198,6 +222,8 @@ void bindBlockDropsBehaviours(Block &block) {
              &block == &Blocks::INFESTED_CHISELED_STONE_BRICKS ||
              &block == &Blocks::INFESTED_DEEPSLATE) {
     b.spawnAfterBreak = &infestedSpawnAfterBreak;
+  } else if (&block == &Blocks::MOVING_PISTON) {
+    b.getDrops = &movingPistonGetDrops;
   }
 }
 } // namespace detail

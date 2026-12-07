@@ -5,6 +5,9 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/bonemeal.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <cassert>
@@ -357,6 +360,110 @@ void testGrowWaterPlantConsumesOnlyInWater() {
   assert(foundPlant);
 }
 
+void testMossAndPaleMossBonemeal() {
+  // S3B-P0-6: Moss and pale moss blocks spread their bonemeal vegetation patch
+  // when air is above, reject when obstructed, and blocks without a
+  // performBonemeal callback never consume bone meal.
+  World world;
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      world.loadChunk(cx, cz);
+
+  const Pos mossCenter{4, 63, 4};
+  for (int x = 0; x <= 8; ++x)
+    for (int z = 0; z <= 8; ++z)
+      world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+  world.rawSetBlock({5, 63, 4}, Blocks::COBBLESTONE.defaultState());
+  world.rawSetBlock(mossCenter, Blocks::MOSS_BLOCK.defaultState());
+
+  // Obstructed above: invalid target, bone meal not consumed.
+  world.rawSetBlock({4, 64, 4}, Blocks::STONE.defaultState());
+  assert(!Blocks::MOSS_BLOCK.isValidBonemealTarget(
+      world, mossCenter, world.getBlock(mossCenter)));
+  ItemStack blockedMeal = itemStack(Items::BONE_MEAL, 4);
+  ItemUseOnParams blockedParams;
+  blockedParams.clickedPos = mossCenter;
+  blockedParams.clickedFace = Direction::Up;
+  assert(!useItemOnBlock(world, blockedMeal, blockedParams).consumesAction());
+  assert(blockedMeal.count == 4);
+
+  // Clear air above: valid target, consumes 1 bone meal, spreads moss_block &
+  // moss vegetation, leaves non-moss_replaceable cobblestone untouched.
+  world.rawSetBlock({4, 64, 4}, Blocks::AIR.defaultState());
+  assert(Blocks::MOSS_BLOCK.isValidBonemealTarget(
+      world, mossCenter, world.getBlock(mossCenter)));
+  world.random.setSeed(12345);
+  ItemStack mossMeal = itemStack(Items::BONE_MEAL, 4);
+  assert(useItemOnBlock(world, mossMeal, blockedParams).consumesAction());
+  assert(mossMeal.count == 3);
+  int spreadMoss = 0;
+  int placedVeg = 0;
+  for (int x = 1; x <= 7; ++x) {
+    for (int z = 1; z <= 7; ++z) {
+      if ((x != mossCenter.x || z != mossCenter.z) &&
+          world.getBlock({x, 63, z}).is(Blocks::MOSS_BLOCK)) {
+        ++spreadMoss;
+      }
+      const BlockState above = world.getBlock({x, 64, z});
+      if (above.is(Blocks::MOSS_CARPET) || above.is(Blocks::SHORT_GRASS) ||
+          above.is(Blocks::TALL_GRASS) || above.is(Blocks::AZALEA) ||
+          above.is(Blocks::FLOWERING_AZALEA)) {
+        ++placedVeg;
+      }
+    }
+  }
+  assert(spreadMoss > 0);
+  assert(placedVeg > 0);
+  assert(world.getBlock({5, 63, 4}).is(Blocks::COBBLESTONE));
+
+  // Pale moss block spreads pale_moss_block and pale_moss_vegetation.
+  const Pos paleCenter{-6, 63, -6};
+  for (int x = -10; x <= -2; ++x)
+    for (int z = -10; z <= -2; ++z)
+      world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+  world.rawSetBlock(paleCenter, Blocks::PALE_MOSS_BLOCK.defaultState());
+  assert(Blocks::PALE_MOSS_BLOCK.isValidBonemealTarget(
+      world, paleCenter, world.getBlock(paleCenter)));
+  world.random.setSeed(54321);
+  ItemStack paleMeal = itemStack(Items::BONE_MEAL, 2);
+  ItemUseOnParams paleParams;
+  paleParams.clickedPos = paleCenter;
+  paleParams.clickedFace = Direction::Up;
+  assert(useItemOnBlock(world, paleMeal, paleParams).consumesAction());
+  assert(paleMeal.count == 1);
+  int spreadPale = 0;
+  int placedPaleVeg = 0;
+  for (int x = -9; x <= -3; ++x) {
+    for (int z = -9; z <= -3; ++z) {
+      if ((x != paleCenter.x || z != paleCenter.z) &&
+          world.getBlock({x, 63, z}).is(Blocks::PALE_MOSS_BLOCK)) {
+        ++spreadPale;
+      }
+      const BlockState above = world.getBlock({x, 64, z});
+      if (above.is(Blocks::PALE_MOSS_CARPET) ||
+          above.is(Blocks::SHORT_GRASS) || above.is(Blocks::TALL_GRASS)) {
+        ++placedPaleVeg;
+      }
+    }
+  }
+  assert(spreadPale > 0);
+  assert(placedPaleVeg > 0);
+
+  // Blocks without a performBonemeal callback must not accept or consume bone meal.
+  const Pos grassPos{12, 63, 12};
+  world.rawSetBlock(grassPos, Blocks::GRASS_BLOCK.defaultState());
+  world.rawSetBlock({12, 64, 12}, Blocks::AIR.defaultState());
+  if (!Blocks::GRASS_BLOCK.isValidBonemealTarget(world, grassPos,
+                                                 world.getBlock(grassPos))) {
+    ItemStack grassMeal = itemStack(Items::BONE_MEAL, 3);
+    ItemUseOnParams grassParams;
+    grassParams.clickedPos = grassPos;
+    grassParams.clickedFace = Direction::Up;
+    assert(!useItemOnBlock(world, grassMeal, grassParams).consumesAction());
+    assert(grassMeal.count == 3);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -367,6 +474,7 @@ int main() {
   testSpreadableNeighbourPos();
   testHugeMushroomValidityIgnoresFeature();
   testGrowWaterPlantConsumesOnlyInWater();
+  testMossAndPaleMossBonemeal();
   std::puts("bonemeal tests passed");
   return 0;
 }

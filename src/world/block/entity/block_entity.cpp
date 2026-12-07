@@ -365,9 +365,12 @@ void pistonRegisterTicker(World &world,
   slot->entity = std::move(piston);
   PistonTickerSlot *raw = slot.get();
   tickers.pistonTickerSlots[pos] = raw;
-  (tickers.tickingPistonBlockEntities ? tickers.pendingPistonTickers
-                                      : tickers.pistonTickers)
+  const bool defer =
+      tickers.tickingUnifiedBlockEntities || tickers.tickingPistonBlockEntities;
+  (defer ? tickers.pendingPistonTickers : tickers.pistonTickers)
       .push_back(std::move(slot));
+  tickers.enqueueUnifiedTicker(
+      UnifiedBlockEntityTicker{BlockEntityTickerKind::Piston, raw, nullptr, {}});
 }
 
 bool pistonUnregisterTicker(World &world, Pos pos) {
@@ -476,7 +479,7 @@ void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
       if (slot < 0 || slot >= c.containerSize())
         continue;
       if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
-        c.setItem(slot, *decoded);
+        c.restoreLoadedItem(slot, std::move(*decoded));
     }
   }
 }
@@ -832,6 +835,22 @@ constexpr BlockEntityTypeDesc makeFurnaceDesc(std::string_view id, int menuId,
   return d;
 }
 
+constexpr BlockEntityTypeDesc makeShulkerBoxDesc() {
+  BlockEntityTypeDesc d = makeContainerDesc(
+      BlockEntityType::ShulkerBox, "minecraft:shulker_box",
+      &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20, "Shulker Box",
+      "Shulker Box", &shulkerBoxOnOpenCountChanged, &shulkerBoxPreRemove,
+      &shulkerBoxTriggerEvent);
+  d.flags = BlockEntityFlags::IsContainer | BlockEntityFlags::HasCustomTicker |
+            BlockEntityFlags::AutoEnsureOnPlace;
+  d.registerTicker = [](World &world, const std::shared_ptr<BlockEntity> &e) {
+    world.registerContainerTicker(e->pos,
+                                  blockEntityCast<ContainerBlockEntity>(e));
+  };
+  d.unregisterTicker = &hopperUnregisterTicker;
+  return d;
+}
+
 constexpr BlockEntityTypeDesc makeCrafterDesc() {
   BlockEntityTypeDesc d = makeContainerDesc(
       BlockEntityType::Crafter, "minecraft:crafter",
@@ -1182,11 +1201,7 @@ constexpr auto kTypeDescs = std::array<BlockEntityTypeDesc,
                     &storage_detail::commandBlockAnalogOutput, nullptr, false,
                     nullptr, nullptr, &storage_detail::commandBlockOnAttach),
     // 25
-    makeContainerDesc(BlockEntityType::ShulkerBox, "minecraft:shulker_box",
-                      &createSimpleBlockEntity<ShulkerBoxBlockEntity>, 20, 20,
-                      "Shulker Box", "Shulker Box",
-                      &shulkerBoxOnOpenCountChanged, &shulkerBoxPreRemove,
-                      &shulkerBoxTriggerEvent),
+    makeShulkerBoxDesc(),
     // 26
     makeStorageDesc(BlockEntityType::Bed, "minecraft:bed", kBedNbtFields,
                     &storage_detail::createBed, &storage_detail::bedSave,
@@ -2276,6 +2291,9 @@ std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
   if (type == BlockEntityType::Unknown) {
     return std::make_shared<UnknownBlockEntity>(pos, rawId, tag, state);
   }
+  if (blockEntityTypeForBlock(state) != type) {
+    return nullptr;
+  }
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(type);
   if (!desc.create)
     return nullptr;
@@ -2286,6 +2304,296 @@ std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
     desc.loadAdditional(*be, tag);
   captureExtraFields(*be, tag, desc.knownNbtFields);
   return be;
+}
+
+void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag) {
+  if (!tag.isCompound())
+    return;
+  tag.erase("components");
+  if (isContainerBlockEntityType(type)) {
+    tag.erase("CustomName");
+    tag.erase("lock");
+    tag.erase("Items");
+    tag.erase("LootTable");
+    tag.erase("LootTableSeed");
+    return;
+  }
+  switch (type) {
+  case BlockEntityType::Beehive:
+    tag.erase("bees");
+    break;
+  case BlockEntityType::Skull:
+    tag.erase("profile");
+    tag.erase("note_block_sound");
+    tag.erase("custom_name");
+    break;
+  case BlockEntityType::DecoratedPot:
+    tag.erase("sherds");
+    tag.erase("item");
+    break;
+  case BlockEntityType::Banner:
+    tag.erase("patterns");
+    tag.erase("CustomName");
+    break;
+  case BlockEntityType::Beacon:
+    tag.erase("CustomName");
+    tag.erase("lock");
+    break;
+  case BlockEntityType::EnchantingTable:
+    tag.erase("CustomName");
+    break;
+  case BlockEntityType::Campfire:
+  case BlockEntityType::ChiseledBookshelf:
+  case BlockEntityType::Shelf:
+    tag.erase("Items");
+    break;
+  default:
+    break;
+  }
+}
+
+void applyItemComponentsToBlockEntity(BlockEntity &entity,
+                                      const ItemStack &stack) {
+  if (!stack.components || stack.components->empty())
+    return;
+  const ItemComponentData &comp = *stack.components;
+  const nbt::Tag encoded = encodeItemStackNbt(stack, true);
+  const nbt::Tag *compsTag = encoded.get("components");
+  auto findComp = [&](std::string_view key) -> const nbt::Tag * {
+    if (!compsTag || !compsTag->isCompound())
+      return nullptr;
+    const nbt::Tag *val = compsTag->get(key);
+    return (val && !val->isEnd()) ? val : nullptr;
+  };
+  auto extractCustomNameTag = [&]() -> std::optional<nbt::Tag> {
+    if (comp.customNameTag && !comp.customNameTag->isEnd())
+      return *comp.customNameTag;
+    if (comp.customName && !comp.customName->empty())
+      return nbt::Tag::makeString(*comp.customName);
+    if (const nbt::Tag *cn = findComp("minecraft:custom_name"))
+      return *cn;
+    return std::nullopt;
+  };
+  auto parseContainerLoot = [](const nbt::Tag &lootTag,
+                               std::optional<std::string> &tableOut,
+                               std::int64_t &seedOut) {
+    if (!lootTag.isCompound())
+      return;
+    const nbt::Tag *lt = lootTag.get("loot_table");
+    if (!lt || !lt->isString() || lt->asStringView().empty())
+      return;
+    tableOut = lt->asString();
+    seedOut = 0;
+    if (const nbt::Tag *sd = lootTag.get("seed"); sd && sd->isInteger())
+      seedOut = sd->asNumber();
+  };
+
+  std::vector<std::string_view> implicitKeys{
+      "minecraft:block_entity_data",
+      "minecraft:block_state",
+  };
+  auto markImplicit = [&](std::string_view key) {
+    implicitKeys.push_back(key);
+  };
+
+  if (isContainerBlockEntityType(entity.type)) {
+    auto &container = static_cast<ContainerBlockEntity &>(entity);
+    markImplicit("minecraft:custom_name");
+    markImplicit("minecraft:lock");
+    markImplicit("minecraft:container");
+    markImplicit("minecraft:container_loot");
+
+    if (auto nameTag = extractCustomNameTag()) {
+      if (!entity.extraNbt || !entity.extraNbt->isCompound()) {
+        entity.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      }
+      setCompoundField(*entity.extraNbt, "CustomName", std::move(*nameTag));
+    }
+    if (const nbt::Tag *lockTag = findComp("minecraft:lock")) {
+      container.lockKey = *lockTag;
+    }
+    if (!comp.containerItems.empty()) {
+      const std::size_t n = std::min<std::size_t>(
+          comp.containerItems.size(),
+          static_cast<std::size_t>(container.containerSize()));
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!comp.containerItems[i].empty())
+          container.setItem(static_cast<int>(i), comp.containerItems[i]);
+      }
+    }
+    if (const nbt::Tag *lootTag = findComp("minecraft:container_loot")) {
+      std::optional<std::string> table;
+      std::int64_t seed = 0;
+      parseContainerLoot(*lootTag, table, seed);
+      if (table)
+        container.setLootTable(std::move(table), seed);
+    }
+  } else if (entity.type == BlockEntityType::Beehive) {
+    auto &hive = static_cast<BeehiveBlockEntity &>(entity);
+    markImplicit("minecraft:bees");
+    if (const nbt::Tag *beesTag = findComp("minecraft:bees")) {
+      const nbt::Tag *listTag = nullptr;
+      if (beesTag->isList()) {
+        listTag = beesTag;
+      } else if (beesTag->isCompound()) {
+        if (const nbt::Tag *inner = beesTag->get("bees");
+            inner && inner->isList()) {
+          listTag = inner;
+        }
+      }
+      if (listTag) {
+        hive.bees.clear();
+        for (const nbt::Tag &entry : listTag->asList()) {
+          if (entry.isCompound())
+            hive.bees.push_back(entry);
+        }
+      }
+    }
+  } else if (entity.type == BlockEntityType::Skull) {
+    auto &skull = static_cast<SkullBlockEntity &>(entity);
+    markImplicit("minecraft:profile");
+    markImplicit("minecraft:note_block_sound");
+    markImplicit("minecraft:custom_name");
+    if (const nbt::Tag *profileTag = findComp("minecraft:profile"))
+      skull.profile = *profileTag;
+    if (const nbt::Tag *soundTag = findComp("minecraft:note_block_sound");
+        soundTag && soundTag->isString() && !soundTag->asStringView().empty()) {
+      skull.noteBlockSound = soundTag->asString();
+    }
+    if (auto nameTag = extractCustomNameTag())
+      skull.customName = std::move(*nameTag);
+  } else if (entity.type == BlockEntityType::DecoratedPot) {
+    auto &pot = static_cast<DecoratedPotBlockEntity &>(entity);
+    markImplicit("minecraft:pot_decorations");
+    markImplicit("minecraft:container");
+    markImplicit("minecraft:container_loot");
+    if (const nbt::Tag *decTag = findComp("minecraft:pot_decorations");
+        decTag && decTag->isList()) {
+      pot.sherds = {};
+      pot.hasSherds = true;
+      const auto &list = decTag->asList();
+      for (std::size_t i = 0; i < list.size() && i < pot.sherds.size(); ++i) {
+        if (list[i].isString())
+          pot.sherds[i] = list[i].asString();
+      }
+      if (pot.decorationsEmpty())
+        pot.hasSherds = false;
+    }
+    if (!comp.containerItems.empty() && !comp.containerItems[0].empty())
+      pot.item = comp.containerItems[0];
+    if (const nbt::Tag *lootTag = findComp("minecraft:container_loot")) {
+      parseContainerLoot(*lootTag, pot.lootTable, pot.lootTableSeed);
+    }
+  } else if (entity.type == BlockEntityType::Banner) {
+    auto &banner = static_cast<BannerBlockEntity &>(entity);
+    markImplicit("minecraft:banner_patterns");
+    markImplicit("minecraft:custom_name");
+    if (const nbt::Tag *patternsTag = findComp("minecraft:banner_patterns")) {
+      banner.patterns.clear();
+      banner.rawPatterns.reset();
+      bool parsed = patternsTag->isList();
+      if (parsed) {
+        std::vector<BannerPatternLayer> layers;
+        for (const nbt::Tag &entry : patternsTag->asList()) {
+          if (!entry.isCompound()) {
+            parsed = false;
+            break;
+          }
+          BannerPatternLayer layer;
+          if (const nbt::Tag *pat = entry.get("pattern")) {
+            if (pat->isString())
+              layer.patternId = pat->asString();
+            else if (const nbt::Tag *id = pat->get("id"); id && id->isString())
+              layer.patternId = id->asString();
+          }
+          if (const nbt::Tag *col = entry.get("color"); col && col->isString())
+            layer.color = col->asString();
+          if (layer.patternId.empty()) {
+            parsed = false;
+            break;
+          }
+          layers.push_back(std::move(layer));
+        }
+        if (parsed)
+          banner.patterns = std::move(layers);
+      }
+      if (!parsed)
+        banner.rawPatterns = *patternsTag;
+    }
+    if (auto nameTag = extractCustomNameTag())
+      banner.customName = std::move(*nameTag);
+  } else if (entity.type == BlockEntityType::Beacon) {
+    auto &beacon = static_cast<BeaconBlockEntity &>(entity);
+    markImplicit("minecraft:custom_name");
+    markImplicit("minecraft:lock");
+    if (auto nameTag = extractCustomNameTag())
+      beacon.customName = std::move(*nameTag);
+    if (const nbt::Tag *lockTag = findComp("minecraft:lock"))
+      beacon.lockKey = *lockTag;
+  } else if (entity.type == BlockEntityType::EnchantingTable) {
+    auto &table = static_cast<EnchantingTableBlockEntity &>(entity);
+    markImplicit("minecraft:custom_name");
+    if (auto nameTag = extractCustomNameTag())
+      table.customName = std::move(*nameTag);
+  } else if (entity.type == BlockEntityType::Campfire) {
+    auto &campfire = static_cast<CampfireBlockEntity &>(entity);
+    markImplicit("minecraft:container");
+    const std::size_t n =
+        std::min<std::size_t>(comp.containerItems.size(), campfire.items.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!comp.containerItems[i].empty())
+        campfire.items[i] = comp.containerItems[i];
+    }
+  } else if (entity.type == BlockEntityType::ChiseledBookshelf) {
+    auto &shelf = static_cast<ChiseledBookShelfBlockEntity &>(entity);
+    markImplicit("minecraft:container");
+    const std::size_t n =
+        std::min<std::size_t>(comp.containerItems.size(), shelf.items.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!comp.containerItems[i].empty())
+        shelf.items[i] = comp.containerItems[i];
+    }
+  } else if (entity.type == BlockEntityType::Shelf) {
+    auto &shelf = static_cast<ShelfBlockEntity &>(entity);
+    markImplicit("minecraft:container");
+    const std::size_t n =
+        std::min<std::size_t>(comp.containerItems.size(), shelf.items.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!comp.containerItems[i].empty())
+        shelf.items[i] = comp.containerItems[i];
+    }
+  }
+
+  if (compsTag && compsTag->isCompound()) {
+    nbt::Tag residual = nbt::Tag::makeCompound();
+    for (const auto &[rawKey, val] : compsTag->asCompound()) {
+      if (rawKey.empty() || rawKey.front() == '!' || val.isEnd())
+        continue;
+      const std::string key = canonicalLockId(rawKey);
+      bool isImplicit = false;
+      for (std::string_view imp : implicitKeys) {
+        if (imp == key) {
+          isImplicit = true;
+          break;
+        }
+      }
+      if (!isImplicit)
+        setCompoundField(residual, key, val);
+    }
+    if (!residual.asCompound().empty()) {
+      if (!entity.extraNbt || !entity.extraNbt->isCompound()) {
+        entity.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      }
+      nbt::Tag merged = nbt::Tag::makeCompound();
+      if (const nbt::Tag *existing = entity.extraNbt->get("components");
+          existing && existing->isCompound()) {
+        merged = *existing;
+      }
+      for (const auto &[k, v] : residual.asCompound())
+        setCompoundField(merged, k, v);
+      setCompoundField(*entity.extraNbt, "components", std::move(merged));
+    }
+  }
 }
 
 } // namespace tuff

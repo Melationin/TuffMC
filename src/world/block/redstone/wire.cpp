@@ -158,9 +158,25 @@ void wireUpdatePowerStrength(World &world, Pos pos, const BlockState &state) {
                                 static_cast<std::uint8_t>(targetStrength)),
                      2);
     }
-    world.updateNeighborsAt(pos, Blocks::REDSTONE_WIRE);
-    for (Direction d : kAllDirections)
-      world.updateNeighborsAt(pos.relative(d), Blocks::REDSTONE_WIRE);
+    // 对应 `DefaultRedstoneWireEvaluator.updatePowerStrength`：
+    // 用默认容量 16、负载阈值 12 的 `Sets.newHashSet()` 依次插入 `pos` 与
+    // `Direction.values()` 六邻，7 个不同坐标不会触发扩容，按桶号升序与桶内
+    // 插入顺序遍历等价于按 `(javaBlockPosHash(p) & 15)` 稳定排序。
+    std::array<Pos, 7> toUpdate{
+        pos,
+        pos.relative(kAllDirections[0]),
+        pos.relative(kAllDirections[1]),
+        pos.relative(kAllDirections[2]),
+        pos.relative(kAllDirections[3]),
+        pos.relative(kAllDirections[4]),
+        pos.relative(kAllDirections[5]),
+    };
+    std::stable_sort(toUpdate.begin(), toUpdate.end(), [](Pos a, Pos b) {
+      return (redstone_detail::javaBlockPosHash(a) & 15u) <
+             (redstone_detail::javaBlockPosHash(b) & 15u);
+    });
+    for (Pos target : toUpdate)
+      world.updateNeighborsAt(target, Blocks::REDSTONE_WIRE);
   }
 }
 

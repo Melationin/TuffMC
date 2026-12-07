@@ -83,7 +83,7 @@ void testDescriptorsAndCast() {
   assert(shulkerDesc.id == "minecraft:shulker_box");
   assert(shulkerDesc.isContainer());
   assert(shulkerDesc.singleMenuTypeId == 20);
-  assert(!shulkerDesc.hasCustomTicker());
+  assert(shulkerDesc.hasCustomTicker());
   assert(!shulkerDesc.clientSynced());
 
   const auto &oobDesc = blockEntityTypeDesc(BlockEntityType::Count);
@@ -237,16 +237,17 @@ void testWorldLifecycleAndFlags256() {
 
   // genericBlockEntityTickers invocation and deactivation when removed = true.
   gGenericTickerCalls = 0;
-  world.blockEntityTickers().genericBlockEntityTickers.push_back(
+  world.blockEntityTickers().enqueueUnifiedTicker(UnifiedBlockEntityTicker{
+      BlockEntityTickerKind::Generic, nullptr, nullptr,
       GenericBlockEntityTicker{fetchedUnknown, fetchedUnknown->pos,
-                               &testGenericTickerFn});
+                               &testGenericTickerFn}});
   world.tick();
   world.tick();
   assert(gGenericTickerCalls == 2);
   fetchedUnknown->removed = true;
   world.tick();
   assert(gGenericTickerCalls == 2);
-  assert(world.blockEntityTickers().genericBlockEntityTickers.empty());
+  assert(world.blockEntityTickers().unifiedBlockEntityTickers.empty());
 }
 
 #ifdef TUFF_HAVE_PROTOCOL

@@ -15,7 +15,26 @@ struct GenericBlockEntityTicker {
   BlockEntityTypeDesc::TickServerFn tickServer = nullptr;
 };
 
+enum class BlockEntityTickerKind : std::uint8_t { Piston, Container, Generic };
+
+struct UnifiedBlockEntityTicker {
+  BlockEntityTickerKind kind = BlockEntityTickerKind::Generic;
+  PistonTickerSlot *piston = nullptr;
+  ContainerTickerSlot *container = nullptr;
+  GenericBlockEntityTicker generic{};
+};
+
 struct BlockEntityTickManager {
+  std::vector<UnifiedBlockEntityTicker> unifiedBlockEntityTickers;
+  std::vector<UnifiedBlockEntityTicker> pendingUnifiedBlockEntityTickers;
+  bool tickingUnifiedBlockEntities = false;
+
+  void enqueueUnifiedTicker(UnifiedBlockEntityTicker entry) {
+    (tickingUnifiedBlockEntities ? pendingUnifiedBlockEntityTickers
+                                 : unifiedBlockEntityTickers)
+        .push_back(std::move(entry));
+  }
+
   std::vector<GenericBlockEntityTicker> genericBlockEntityTickers;
   std::vector<GenericBlockEntityTicker> pendingGenericBlockEntityTickers_;
   bool tickingGenericBlockEntities_ = false;

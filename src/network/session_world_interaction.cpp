@@ -11,6 +11,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/map_data.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
@@ -264,6 +265,45 @@ void dropCreativeShulkerBox(World &world, Pos pos, const BlockState &state,
   world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, item);
 }
 
+void dropCreativeBeehive(World &world, Pos pos, const BlockState &state,
+                         const BeehiveBlockEntity &hive) {
+  if (!world.rules.blockDrops)
+    return;
+  const int honeyLevel =
+      static_cast<int>(propertyValue(state, PropertyKind::HoneyLevel, 0));
+  const bool hasBees = !hive.isEmpty();
+  if (!hasBees && honeyLevel <= 0)
+    return;
+  ItemStack item = itemStack(state.block().name());
+  if (item.empty())
+    return;
+
+  const auto *extra = hive.extraNbt.get();
+  const nbt::Tag *components = extra ? extra->get("components") : nullptr;
+  const nbt::Tag *name = extra ? extra->get("CustomName") : nullptr;
+  nbt::Tag patch = components && components->isCompound()
+                       ? *components
+                       : nbt::Tag::makeCompound();
+  if (name) {
+    patch.erase("!minecraft:custom_name");
+    patch.put("minecraft:custom_name", *name);
+  }
+  patch.erase("!minecraft:bees");
+  patch.put("minecraft:bees", nbt::Tag::makeList(10, hive.bees));
+  nbt::Tag blockStateTag = nbt::Tag::makeCompound();
+  blockStateTag.put("honey_level",
+                    nbt::Tag::makeString(std::to_string(honeyLevel)));
+  patch.erase("!minecraft:block_state");
+  patch.put("minecraft:block_state", std::move(blockStateTag));
+  nbt::Tag encoded = encodeItemStackNbt(item);
+  encoded.put("components", std::move(patch));
+  item = decodeItemStackNbt(encoded).value_or(std::move(item));
+  // Matches BeehiveBlock.playerWillDestroy (BeehiveBlock.java:287-302).
+  world.spawnItemAt({static_cast<double>(pos.x), static_cast<double>(pos.y),
+                     static_cast<double>(pos.z)},
+                    item);
+}
+
 } // namespace
 
 void Session::acknowledge(int sequence) {
@@ -475,12 +515,18 @@ bool Session::tryDestroyBlock(Pos targetPos) {
   const ItemToolUse tool = itemToolUse(mainHand);
   if (creative && !tool.canDestroyInCreative)
     return false;
+  const bool isBeehive =
+      old.is(Blocks::BEEHIVE) || old.is(Blocks::BEE_NEST);
   const auto capturedBe =
-      (nonCreativePlay || old.block().isShulkerBox())
+      (nonCreativePlay || old.block().isShulkerBox() || isBeehive)
           ? world_->getBlockEntity(targetPos) : nullptr;
   if (creative) {
     if (const auto shulker = blockEntityCast<ShulkerBoxBlockEntity>(capturedBe))
       dropCreativeShulkerBox(*world_, targetPos, old, *shulker);
+    else if (isBeehive) {
+      if (const auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe))
+        dropCreativeBeehive(*world_, targetPos, old, *hive);
+    }
   }
   const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
   BlockState destroyState = old;
@@ -741,7 +787,7 @@ void Session::useItemOn(Reader &in) {
   const Pos clicked = in.position();
   const int faceId = in.varInt();
   const float hitX = in.f32(), hitY = in.f32(), hitZ = in.f32();
-  (void)in.bool_();
+  const bool inside = in.bool_();
   (void)in.bool_();
   const int sequence = in.varInt();
   if (hand < 0 || hand > 1 || faceId < 0 || faceId > 5 || !in.empty() ||
@@ -825,6 +871,7 @@ void Session::useItemOn(Reader &in) {
   if (canInteract(clicked) && !suppressBlockUse && !bypassBrushableBlockUse &&
       !useEggOnSpawner) {
     bool consumeHeld = false;
+    int consumeCount = 0;
     BlockUseContext useCtx;
     useCtx.playerHorizontalFacing = horizontal(yaw_);
     useCtx.playerYaw = yaw_;
@@ -838,6 +885,7 @@ void Session::useItemOn(Reader &in) {
     useCtx.permissionLevel = options_.commandPermissionLevel;
     useCtx.heldItem = held.empty() ? nullptr : &held;
     useCtx.consumeHeldItem = &consumeHeld;
+    useCtx.consumeHeldCount = &consumeCount;
     useCtx.sourceEntity = playerEntity_.get();
     useCtx.userData = this;
     useCtx.openContainer = [](void *ud, Pos p, const BlockState &s) {
@@ -901,10 +949,12 @@ void Session::useItemOn(Reader &in) {
       return rem.empty();
     };
     const bool usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
-    if (usedItemOn && (consumeHeld || old.is(Blocks::COMPOSTER)) &&
+    if (usedItemOn &&
+        (consumeHeld || consumeCount > 0 || old.is(Blocks::COMPOSTER)) &&
         !creativeMode && !held.empty()) {
+      const int deduct = consumeCount > 0 ? consumeCount : 1;
       ItemStack nextHeld = held;
-      --nextHeld.count;
+      nextHeld.count = std::max(0, nextHeld.count - deduct);
       setSlot(handSlot,
               nextHeld.count > 0 ? std::move(nextHeld) : ItemStack{});
     }
@@ -977,6 +1027,7 @@ void Session::useItemOn(Reader &in) {
       !spectatorMode &&
       (mayBuild || adventurePredicateAllows(*world_, clicked, held,
                                             "minecraft:can_place_on"));
+  Pos notifyTarget = target;
   if (blockConsumed) {
     // Handled via Block::useItemOn / Block::useWithoutItem.
   } else if (!canPlaceByMode) {
@@ -1011,9 +1062,73 @@ void Session::useItemOn(Reader &in) {
       placeCtx.heldItem = &held;
       placeCtx.sourceEntity = playerEntity_.get();
       const Block &placeBlock = blockByName(placeBlockId);
-      auto placedState = placeBlock.getStateForPlacement(*world_, placeCtx);
+      bool placementContextValid = true;
+      bool mustSurvive = true;
+      if (placeBlock.is(Blocks::SCAFFOLDING)) {
+        // Matches ScaffoldingBlockItem.updatePlacementContext / mustSurvive
+        // (ScaffoldingBlockItem.java:21-70).
+        mustSurvive = false;
+        const Pos startPos = placeCtx.targetPos;
+        const BlockState startState = world_->getBlock(startPos);
+        if (!startState.is(Blocks::SCAFFOLDING)) {
+          if (!Blocks::SCAFFOLDING.canSurvive(
+                  *world_, startPos, Blocks::SCAFFOLDING.defaultState())) {
+            placementContextValid = false;
+          }
+        } else {
+          const Direction scanDir =
+              sneaking_
+                  ? (inside ? opposite(face) : face)
+                  : (face == Direction::Up ? horizontal(yaw_) : Direction::Up);
+          const int stepX = scanDir == Direction::East
+                                ? 1
+                                : (scanDir == Direction::West ? -1 : 0);
+          const int stepY = scanDir == Direction::Up
+                                ? 1
+                                : (scanDir == Direction::Down ? -1 : 0);
+          const int stepZ = scanDir == Direction::South
+                                ? 1
+                                : (scanDir == Direction::North ? -1 : 0);
+          int horizontalDistance = 0;
+          Pos scanPos = startPos.relative(scanDir);
+          placementContextValid = false;
+          while (horizontalDistance < 7) {
+            if (scanPos.y < world_->minY() || scanPos.y >= world_->maxY() ||
+                !world_->isLoaded(scanPos) ||
+                !world_->worldBorder().isWithinBounds(scanPos)) {
+              break;
+            }
+            const BlockState scanState = world_->getBlock(scanPos);
+            if (!scanState.is(Blocks::SCAFFOLDING)) {
+              if (canReplaceForPlacement(scanState, held, hitY, face,
+                                         clickedReplaceable, sneaking_)) {
+                placeCtx.clickedPos = scanPos;
+                placeCtx.targetPos = scanPos;
+                placeCtx.clickedFace = scanDir;
+                placeCtx.hitX = 0.5 + stepX * 0.5;
+                placeCtx.hitY = 0.5 + stepY * 0.5;
+                placeCtx.hitZ = 0.5 + stepZ * 0.5;
+                placeCtx.replacingClickedOnBlock = true;
+                notifyTarget = scanPos;
+                placementContextValid = true;
+              }
+              break;
+            }
+            scanPos = scanPos.relative(scanDir);
+            if (scanDir != Direction::Up && scanDir != Direction::Down)
+              ++horizontalDistance;
+          }
+        }
+      }
+      const Pos placeTarget = placeCtx.targetPos;
+      auto placedState =
+          placementContextValid
+              ? placeBlock.getStateForPlacement(*world_, placeCtx)
+              : std::nullopt;
       bool valid = placedState.has_value() &&
-                   placedState->block().canSurvive(*world_, target, *placedState);
+                   (!mustSurvive ||
+                    placedState->block().canSurvive(*world_, placeTarget,
+                                                    *placedState));
       if (valid) {
         BlockState state = *placedState;
         const bool selfSpectator = playerEntity_ && playerEntity_->isSpectator();
@@ -1023,10 +1138,16 @@ void Session::useItemOn(Reader &in) {
                 : Aabb{position_.x - .3, position_.y, position_.z - .3,
                        position_.x + .3, position_.y + 1.8, position_.z + .3};
         const std::vector<Session *> peers = collectPeerSessions();
-        for (const auto &box : collisionShape(*world_, target, state)) {
-          const Aabb placed{target.x + box.x0 / 16, target.y + box.y0 / 16,
-                            target.z + box.z0 / 16, target.x + box.x1 / 16,
-                            target.y + box.y1 / 16, target.z + box.z1 / 16};
+        const CollisionContext placeCollisionCtx =
+            CollisionContext::placementContext(playerEntity_.get());
+        for (const auto &box :
+             collisionShape(*world_, placeTarget, state, placeCollisionCtx)) {
+          const Aabb placed{placeTarget.x + box.x0 / 16,
+                            placeTarget.y + box.y0 / 16,
+                            placeTarget.z + box.z0 / 16,
+                            placeTarget.x + box.x1 / 16,
+                            placeTarget.y + box.y1 / 16,
+                            placeTarget.z + box.z1 / 16};
           if (!selfSpectator && placed.intersects(player))
             valid = false;
           // CollisionGetter.isUnobstructed / EntityGetter.isUnobstructed (EntityGetter.java:33-48)
@@ -1050,163 +1171,157 @@ void Session::useItemOn(Reader &in) {
         }
         if (valid && !isAirState(state)) {
           state = applyItemBlockStateComponent(held, state);
-          world_->setBlock(target, state, 11);
-          state.block().setPlacedBy(*world_, target, state);
-          world_->gameEvent(GameEventId::BlockPlace, target,
-                            GameEventContext::of(playerEntity_.get(), state));
-          if (SignBlockEntity::matchesType(state.block().blockEntityType())) {
-            const bool hasBlockEntityData =
-                held.components &&
-                held.components->extraComponents.find(
-                    "minecraft:block_entity_data") !=
-                    held.components->extraComponents.end();
-            if (!hasBlockEntityData) {
-              if (auto sign = world_->getBlockEntity<SignBlockEntity>(target)) {
-                if (playerEntity_)
-                  sign->playerWhoMayEdit = playerEntity_->uuid;
-                trackSignEditor(*world_, sign);
-                sendSignEditorPacket(target, true);
+          const int placeFlags = state.block().isBed() ? 26 : 11;
+          if (world_->setBlock(placeTarget, state, placeFlags)) {
+            const BlockState installed = world_->getBlock(placeTarget);
+            if (installed.sameBlock(state)) {
+              if (SignBlockEntity::matchesType(
+                      installed.block().blockEntityType())) {
+                const bool hasBlockEntityData =
+                    held.components &&
+                    held.components->extraComponents.find(
+                        "minecraft:block_entity_data") !=
+                        held.components->extraComponents.end();
+                if (!hasBlockEntityData) {
+                  if (auto sign =
+                          world_->getBlockEntity<SignBlockEntity>(placeTarget)) {
+                    if (playerEntity_)
+                      sign->playerWhoMayEdit = playerEntity_->uuid;
+                    trackSignEditor(*world_, sign);
+                    sendSignEditorPacket(placeTarget, true);
+                  }
+                }
               }
-            }
-          }
-          if (state.is(Blocks::DECORATED_POT) && held.components) {
-            if (auto it = held.components->extraComponents.find(
-                    "minecraft:pot_decorations");
-                it != held.components->extraComponents.end() &&
-                it->second.isList()) {
-              world_->ensureBlockEntity(target, state);
-              if (auto pot = decoratedPotEntityAt(*world_, target)) {
-                const auto &list = it->second.asList();
-                for (std::size_t idx = 0; idx < DecoratedPotBlockEntity::kSides;
-                     ++idx) {
-                  if (idx < list.size() && list[idx].isString() &&
-                      !list[idx].asString().empty()) {
-                    pot->sherds[idx] = list[idx].asString();
+              if (installed.is(Blocks::LECTERN) && creativeMode &&
+                  held.components) {
+                if (auto it = held.components->extraComponents.find(
+                        "minecraft:block_entity_data");
+                    it != held.components->extraComponents.end() &&
+                    it->second.isCompound()) {
+                  if (const nbt::Tag *bookTag = it->second.get("Book")) {
+                    if (auto book = decodeItemStackNbt(*bookTag);
+                        book && !book->empty()) {
+                      world_->ensureBlockEntity(placeTarget, installed);
+                      if (auto lectern =
+                              lecternEntityAt(*world_, placeTarget)) {
+                        lectern->setBook(*book);
+                        if (const nbt::Tag *pageTag = it->second.get("Page");
+                            pageTag && pageTag->isInteger()) {
+                          lectern->page = std::clamp(
+                              static_cast<int>(pageTag->asNumber()), 0,
+                              std::max(0, lectern->pageCount() - 1));
+                        }
+                        const BlockState curState =
+                            world_->getBlock(placeTarget);
+                        if (propertyValue(curState, PropertyKind::HasBook, 0) ==
+                            0) {
+                          world_->setBlock(
+                              placeTarget,
+                              curState.with(PropertyKind::HasBook,
+                                            std::uint8_t{1}),
+                              3);
+                        }
+                        storageSetChanged(*world_, placeTarget,
+                                          BlockEntityType::Lectern);
+                      }
+                    }
+                  }
+                }
+              }
+              if (installed.is(Blocks::STRUCTURE_BLOCK) && playerEntity_) {
+                world_->ensureBlockEntity(placeTarget, installed);
+                if (auto sb = structureBlockEntityAt(*world_, placeTarget)) {
+                  sb->author = playerEntity_->username;
+                  storageSetChanged(*world_, placeTarget,
+                                    BlockEntityType::StructureBlock);
+                }
+              }
+              if (installed.block().blockEntityType() ==
+                      BlockEntityType::CommandBlock &&
+                  canUseGameMasterBlocks() && held.components) {
+                if (auto it = held.components->extraComponents.find(
+                        "minecraft:block_entity_data");
+                    it != held.components->extraComponents.end() &&
+                    it->second.isCompound()) {
+                  nbt::Tag patchTag = it->second;
+                  patchTag.put("id",
+                               nbt::Tag::makeString("minecraft:command_block"));
+                  patchTag.put("x", nbt::Tag::makeInt(placeTarget.x));
+                  patchTag.put("y", nbt::Tag::makeInt(placeTarget.y));
+                  patchTag.put("z", nbt::Tag::makeInt(placeTarget.z));
+                  if (auto loaded =
+                          loadBlockEntityFromNbt(patchTag, installed)) {
+                    world_->setBlockEntity(std::move(loaded));
+                    if (auto cmd = commandBlockEntityAt(*world_, placeTarget))
+                      cmd->setAutomatic(*world_, placeTarget, cmd->automatic);
+                  }
+                }
+              }
+              const BlockEntityType beType =
+                  blockEntityTypeForBlock(installed);
+              if (beType != BlockEntityType::Unknown && held.components &&
+                  !held.components->empty()) {
+                if (isContainerBlockEntityType(beType))
+                  ensureContainerBlockEntity(*world_, placeTarget, installed);
+                else
+                  world_->ensureBlockEntity(placeTarget, installed);
+                if (auto be = world_->getBlockEntity(placeTarget)) {
+                  applyItemComponentsToBlockEntity(*be, held);
+                  if (auto *cont =
+                          blockEntityCast<ContainerBlockEntity>(be.get())) {
+                    cont->setChanged(*world_);
+                    world_->notifyBlockEntityUpdate(placeTarget);
                   } else {
-                    pot->sherds[idx] = "minecraft:brick";
+                    storageSetChanged(*world_, placeTarget, be->type);
                   }
                 }
-                pot->hasSherds = !pot->decorationsEmpty();
-                storageSetChanged(*world_, target,
-                                  BlockEntityType::DecoratedPot);
               }
-            }
-          }
-          if (state.is(Blocks::LECTERN) && creativeMode && held.components) {
-            if (auto it = held.components->extraComponents.find(
-                    "minecraft:block_entity_data");
-                it != held.components->extraComponents.end() &&
-                it->second.isCompound()) {
-              if (const nbt::Tag *bookTag = it->second.get("Book")) {
-                if (auto book = decodeItemStackNbt(*bookTag);
-                    book && !book->empty()) {
-                  world_->ensureBlockEntity(target, state);
-                  if (auto lectern = lecternEntityAt(*world_, target)) {
-                    lectern->setBook(*book);
-                    if (const nbt::Tag *pageTag = it->second.get("Page");
-                        pageTag && pageTag->isInteger()) {
-                      lectern->page = std::clamp(
-                          static_cast<int>(pageTag->asNumber()), 0,
-                          std::max(0, lectern->pageCount() - 1));
+              if (installed.is(Blocks::DECORATED_POT) && held.components) {
+                if (auto it = held.components->extraComponents.find(
+                        "minecraft:pot_decorations");
+                    it != held.components->extraComponents.end() &&
+                    it->second.isList()) {
+                  world_->ensureBlockEntity(placeTarget, installed);
+                  if (auto pot = decoratedPotEntityAt(*world_, placeTarget)) {
+                    const auto &list = it->second.asList();
+                    for (std::size_t idx = 0;
+                         idx < DecoratedPotBlockEntity::kSides; ++idx) {
+                      if (idx < list.size() && list[idx].isString() &&
+                          !list[idx].asString().empty()) {
+                        pot->sherds[idx] = list[idx].asString();
+                      } else {
+                        pot->sherds[idx] = "minecraft:brick";
+                      }
                     }
-                    const BlockState curState = world_->getBlock(target);
-                    if (propertyValue(curState, PropertyKind::HasBook, 0) ==
-                        0) {
-                      world_->setBlock(
-                          target,
-                          curState.with(PropertyKind::HasBook, std::uint8_t{1}),
-                          3);
-                    }
-                    storageSetChanged(*world_, target,
-                                      BlockEntityType::Lectern);
+                    pot->hasSherds = !pot->decorationsEmpty();
+                    storageSetChanged(*world_, placeTarget,
+                                      BlockEntityType::DecoratedPot);
                   }
                 }
               }
+              installed.block().setPlacedBy(*world_, placeTarget, installed);
             }
-          }
-          if (state.is(Blocks::STRUCTURE_BLOCK) && playerEntity_) {
-            world_->ensureBlockEntity(target, state);
-            if (auto sb = structureBlockEntityAt(*world_, target)) {
-              sb->author = playerEntity_->username;
-              storageSetChanged(*world_, target,
-                                BlockEntityType::StructureBlock);
+            world_->gameEvent(
+                GameEventId::BlockPlace, placeTarget,
+                GameEventContext::of(playerEntity_.get(), installed));
+            if (!creativeMode) {
+              ItemStack nextHeld = held;
+              --nextHeld.count;
+              setSlot(handSlot, nextHeld.count > 0 ? nextHeld : ItemStack{});
             }
-          }
-          if (state.block().blockEntityType() ==
-                  BlockEntityType::CommandBlock &&
-              canUseGameMasterBlocks() && held.components) {
-            if (auto it = held.components->extraComponents.find(
-                    "minecraft:block_entity_data");
-                it != held.components->extraComponents.end() &&
-                it->second.isCompound()) {
-              nbt::Tag patchTag = it->second;
-              patchTag.put("id", nbt::Tag::makeString("minecraft:command_block"));
-              patchTag.put("x", nbt::Tag::makeInt(target.x));
-              patchTag.put("y", nbt::Tag::makeInt(target.y));
-              patchTag.put("z", nbt::Tag::makeInt(target.z));
-              if (auto loaded = loadBlockEntityFromNbt(patchTag, state)) {
-                world_->setBlockEntity(std::move(loaded));
-                if (auto cmd = commandBlockEntityAt(*world_, target))
-                  cmd->setAutomatic(*world_, target, cmd->automatic);
-              }
-            }
-          }
-          if (held.components && !held.components->empty() &&
-              isContainerBlockEntityType(blockEntityTypeForBlock(state))) {
-            ensureContainerBlockEntity(*world_, target, state);
-            if (auto cont = world_->containerEntity(target)) {
-              const std::size_t nCopy = std::min(
-                  held.components->containerItems.size(),
-                  static_cast<std::size_t>(cont->containerSize()));
-              for (std::size_t idx = 0; idx < nCopy; ++idx) {
-                if (!held.components->containerItems[idx].empty()) {
-                  cont->setItem(static_cast<int>(idx),
-                                held.components->containerItems[idx]);
-                }
-              }
-              if (held.components->customName &&
-                  !held.components->customName->empty()) {
-                if (!cont->extraNbt || !cont->extraNbt->isCompound()) {
-                  cont->extraNbt =
-                      std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
-                }
-                cont->extraNbt->put(
-                    "CustomName",
-                    nbt::Tag::makeString(*held.components->customName));
-              }
-              if (auto clIt = held.components->extraComponents.find(
-                      "minecraft:container_loot");
-                  clIt != held.components->extraComponents.end() &&
-                  clIt->second.isCompound()) {
-                if (const nbt::Tag *lt = clIt->second.get("loot_table");
-                    lt && lt->isString() && !lt->asStringView().empty()) {
-                  std::int64_t seed = 0;
-                  if (const nbt::Tag *sd = clIt->second.get("seed");
-                      sd && sd->isInteger()) {
-                    seed = sd->asNumber();
-                  }
-                  cont->setLootTable(lt->asString(), seed);
-                }
-              }
-              cont->setChanged(*world_);
-            }
-          }
-          if (!creativeMode) {
-            ItemStack nextHeld = held;
-            --nextHeld.count;
-            setSlot(handSlot, nextHeld.count > 0 ? nextHeld : ItemStack{});
           }
         }
       }
       // TODO: exact Mth trigonometric lookup ties, replaceable-by-item
-      // predicates, skull note overrides and arbitrary items. Never force-load
-      // a chunk on placement.
+      // predicates and arbitrary items. Never force-load a chunk on placement.
     } else if (diagnostic) {
       diagnostic("TODO: unsupported placement item");
     }
   }
   sendBlockUpdate(clicked);
   sendBlockUpdate(target);
+  if (notifyTarget != target && notifyTarget != clicked)
+    sendBlockUpdate(notifyTarget);
   acknowledge(sequence);
 }
 

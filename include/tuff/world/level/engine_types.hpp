@@ -695,6 +695,7 @@ struct BlockUseContext {
   int permissionLevel = 0;
   const ItemStack *heldItem = nullptr;
   bool *consumeHeldItem = nullptr;
+  int *consumeHeldCount = nullptr;
   Entity *sourceEntity = nullptr;
   void *userData = nullptr;
   void (*openContainer)(void *userData, Pos pos,

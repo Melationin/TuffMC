@@ -189,7 +189,7 @@ void testNbtRoundTrip() {
   require(emptyFirst.get("placement_priority")->asNumber() == 0,
           "empty placement priority");
   const nbt::Tag emptySecond =
-      saveBlockEntityWithId(*loadBlockEntityFromNbt(emptyFirst, airState()));
+      saveBlockEntityWithId(*loadBlockEntityFromNbt(emptyFirst, Blocks::JIGSAW.defaultState()));
   require(nbtEqual(emptyFirst, emptySecond), "empty state byte identity");
 
   // 缺少 joint 时按 `getDefaultJointType(state)` 兜底：

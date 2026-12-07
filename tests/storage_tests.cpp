@@ -541,7 +541,9 @@ int main() try {
   c.push_back(10);
   u32(c, 17);
   for (int i = 0; i < 17; i++) {
-    stringtag(c, "Name", "example:block_" + std::to_string(i));
+    stringtag(c, "Name",
+              i == 0 ? std::string("minecraft:moving_piston")
+                     : "example:block_" + std::to_string(i));
     c.push_back(0);
   }
   tag(c, 12, "data");

@@ -659,13 +659,8 @@ void pairedBlocksAndIgnoreReaction() {
     require(bedPush.resolve(), "bed resolves for piston push");
     require(bedPush.toPush().empty(), "a bed is never pushed");
     const auto &bedDestroy = bedPush.toDestroy();
-    require(bedDestroy.size() == 2,
-            "both bed halves enter toDestroy (paired block semantics)");
-    require(std::find(bedDestroy.begin(), bedDestroy.end(), foot) !=
-                bedDestroy.end() &&
-                std::find(bedDestroy.begin(), bedDestroy.end(), head) !=
-                bedDestroy.end(),
-            "toDestroy contains the bed foot and head");
+    require(bedDestroy.size() == 1 && bedDestroy[0] == foot,
+            "S3A-P0-8: only the struck bed half enters toDestroy; partner breaks via updateShape");
   }
   {
     World w;
@@ -679,13 +674,8 @@ void pairedBlocksAndIgnoreReaction() {
     require(doorPush.resolve(), "door resolves for piston push");
     require(doorPush.toPush().empty(), "a door is never pushed");
     const auto &doorDestroy = doorPush.toDestroy();
-    require(doorDestroy.size() == 2,
-            "both door halves enter toDestroy (paired block semantics)");
-    require(std::find(doorDestroy.begin(), doorDestroy.end(), lower) !=
-                doorDestroy.end() &&
-                std::find(doorDestroy.begin(), doorDestroy.end(), upper) !=
-                doorDestroy.end(),
-            "toDestroy contains the door lower and upper halves");
+    require(doorDestroy.size() == 1 && doorDestroy[0] == lower,
+            "S3A-P0-8: only the struck door half enters toDestroy");
   }
   {
     World w;
@@ -699,8 +689,8 @@ void pairedBlocksAndIgnoreReaction() {
     require(plantPush.resolve(), "tall plant resolves for piston push");
     require(plantPush.toPush().empty(), "a tall plant is never pushed");
     const auto &plantDestroy = plantPush.toDestroy();
-    require(plantDestroy.size() == 2,
-            "both tall-plant halves enter toDestroy");
+    require(plantDestroy.size() == 1 && plantDestroy[0] == lower,
+            "S3A-P0-8: only the struck tall-plant half enters toDestroy");
   }
   {
     World w;

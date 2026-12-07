@@ -12,7 +12,13 @@
 #include <string>
 
 namespace tuff {
+namespace detail {
+World *currentVibrationTickWorld() noexcept;
+} // namespace detail
+
 namespace {
+thread_local World *gCurrentVibrationWorld = nullptr;
+
 using entity_codec::EntityUuid;
 
 Pos blockPosContaining(Vec3 v) noexcept {
@@ -340,6 +346,15 @@ void forceScheduleVibration(World &world, VibrationData &data,
 
 void tickVibrationSystem(World &world, VibrationData &data,
                          const VibrationUserCallbacks &user) {
+  struct VibrationWorldScope {
+    World *prev;
+    explicit VibrationWorldScope(World &w) noexcept
+        : prev(gCurrentVibrationWorld) {
+      gCurrentVibrationWorld = &w;
+    }
+    ~VibrationWorldScope() { gCurrentVibrationWorld = prev; }
+  } worldScope(world);
+
   if (!data.currentVibration) {
     if (auto chosen = data.selectionStrategy.chosenCandidate(world.gameTime())) {
       data.currentVibration = std::move(*chosen);
@@ -416,6 +431,10 @@ void tickVibrationSystem(World &world, VibrationData &data,
       user.onDataChanged(user.userData);
   }
 }
+
+namespace detail {
+World *currentVibrationTickWorld() noexcept { return gCurrentVibrationWorld; }
+} // namespace detail
 
 namespace codec {
 

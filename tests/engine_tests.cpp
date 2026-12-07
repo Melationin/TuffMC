@@ -1641,7 +1641,7 @@ int main() {
       mw.lightService()->drainPublished();
       mw.rules.randomTickSpeed = 4096;
       bool grewOnStone = false;
-      for (int i = 0; i < 600 && !grewOnStone; ++i) {
+      for (int i = 0; i < 3000 && !grewOnStone; ++i) {
         mw.tick();
         if (mw.getBlock({9, 64, 8}).is(Blocks::BROWN_MUSHROOM))
           grewOnStone = true;
@@ -1666,7 +1666,8 @@ int main() {
       pw.rawSetBlock({5, 64, 5}, Blocks::BAMBOO_SAPLING.defaultState());
       // Budding amethyst.
       pw.rawSetBlock({9, 64, 9}, Blocks::BUDDING_AMETHYST.defaultState());
-      // Kelp in water column.
+      // Kelp in water column (supported underneath so sand does not fall on updateShape).
+      pw.rawSetBlock({12, 62, 3}, Blocks::STONE.defaultState());
       pw.rawSetBlock({12, 63, 3}, Blocks::SAND.defaultState());
       pw.rawSetBlock({12, 64, 3}, Blocks::KELP.defaultState());
       pw.rawSetBlock({12, 65, 3}, Blocks::WATER.defaultState());

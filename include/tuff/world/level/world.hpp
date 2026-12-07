@@ -1167,9 +1167,6 @@ private:
   std::unique_ptr<worldgen::NaturalSpawnScratch> naturalSpawnScratch_;
   // S-5 的五个 CustomSpawner 与可观察统计；以不透明指针持有以移除重头文件依赖。
   std::unique_ptr<worldgen::CustomSpawnerSet> customSpawners_;
-  void tickSparseRandomTickHit(int chunkX, int sectionBaseY, int chunkZ,
-                               Section &section, int nth,
-                               RandomTickAccess &access);
   void tickDenseRandomTickSection(int chunkX, int sectionBaseY, int chunkZ,
                                   Section &section, int tickSpeed,
                                   RandomTickAccess &access);

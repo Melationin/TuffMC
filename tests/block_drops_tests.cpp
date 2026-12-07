@@ -10,10 +10,17 @@
 //   - `ExperienceOrb.award` / `getExperienceValue` 的分档
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_drops.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -82,15 +89,17 @@ void testGetDropsOverrideSlot() {
   require(!Blocks::SPAWNER.hasGetDropsOverride(),
           "SPAWNER keeps the loot-table path");
 
-  // 没有任何方块登记 getDrops 槽位（本批次只引入槽位与 spawnAfterBreak）。
+  // MovingPistonBlock 登记了 getDrops 覆写以按 carried movedState 求值。
+  require(Blocks::MOVING_PISTON.hasGetDropsOverride(),
+          "MOVING_PISTON overrides getDrops (MovingPistonBlock.getDrops)");
   std::size_t overrides = 0;
   for (const BlockRegistration &reg : blockRegistry()) {
     const Block *block = findBlockByName(reg.name);
     if (block && block->hasGetDropsOverride())
       ++overrides;
   }
-  require(overrides == 0,
-          "Batch 1 registers the getDrops slot but no block overrides it yet");
+  require(overrides == 1,
+          "only MOVING_PISTON overrides getDrops in the block registry");
 
   World world = makeWorld();
   world.setBlock({0, 64, 0}, Blocks::COAL_ORE.defaultState(), 3);
@@ -378,6 +387,144 @@ void testDropBlockLootAlsoSpawnsExperience() {
           "dropBlockLoot also runs spawnAfterBreak (coal ore experience 0..2)");
 }
 
+// ---- S3A-P0-1: MovingPistonBlock.getDrops delegates to movedState ----
+void testMovingPistonGetDropsAndExplosion() {
+  World world = makeWorld();
+  const Pos pos{4, 64, 4};
+  const BlockState moving = Blocks::MOVING_PISTON.defaultState();
+  world.setBlock(pos, moving, 2);
+
+  // Without a live PistonMovingBlockEntity, moving_piston drops nothing.
+  require(world.getBlockDrops(pos, moving).empty(),
+          "moving_piston without entity drops nothing");
+
+  // With a live PistonMovingBlockEntity carrying OAK_PLANKS, getBlockDrops
+  // evaluates movedState's loot table.
+  auto pistonBe = std::make_shared<PistonMovingBlockEntity>(
+      pos, Blocks::OAK_PLANKS.defaultState(), Direction::East, true, false);
+  world.setPistonEntity(pos, pistonBe);
+  const auto drops = world.getBlockDrops(pos, moving);
+  require(drops.size() == 1 && drops[0].id() == "minecraft:oak_planks",
+          "moving_piston getBlockDrops evaluates movedState loot");
+
+  // Explosion hitting the moving piston also yields the carried block's drop.
+  world.explode(nullptr, Vec3{4.5, 64.5, 4.5}, 4.0f, false, nullptr,
+                ExplosionInteraction::Tnt);
+  bool foundPlanksDrop = false;
+  for (const auto &e : world.entities) {
+    if (auto *ie = dynamic_cast<ItemEntity *>(e.get())) {
+      if (ie->item.id() == "minecraft:oak_planks")
+        foundPlanksDrop = true;
+    }
+  }
+  require(foundPlanksDrop,
+          "exploding moving_piston drops carried movedState item");
+}
+
+// ---- S3C-P0-9 & S3C-P0-11: Decorated pot shatter & fire/lava inside effects ----
+void testDecoratedPotAndFireLavaInsideEffects() {
+  // S3C-P0-9: waterlogged decorated pot hit by projectile drops sherds,
+  // restores water, and emits BLOCK_DESTROY.
+  {
+    World world = makeWorld();
+    const Pos pos{6, 64, 6};
+    world.setBlock(pos,
+                   Blocks::DECORATED_POT.defaultState().with("waterlogged",
+                                                             "true"),
+                   3);
+    auto pot = world.getBlockEntity<DecoratedPotBlockEntity>(pos);
+    require(pot != nullptr, "decorated pot block entity created");
+    pot->hasSherds = true;
+    pot->sherds = {"minecraft:arms_up_pottery_sherd", "minecraft:brick",
+                   "minecraft:brick", "minecraft:brick"};
+
+    bool sawBlockDestroy = false;
+    GameEventListener listener;
+    listener.blockPos = pos;
+    listener.radius = 8;
+    listener.userData = &sawBlockDestroy;
+    listener.handleEvent = [](World &, GameEventId id, const GameEventContext &,
+                              Vec3, void *ud) {
+      if (id == GameEventId::BlockDestroy)
+        *static_cast<bool *>(ud) = true;
+      return true;
+    };
+    world.gameEventDispatcher().registerListener(pos, listener);
+
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos(Vec3{6.5, 64.5, 6.5});
+    BlockHitResult hit{true, pos, Direction::North, {6.5, 64.5, 6.0}, false};
+    Blocks::DECORATED_POT.onProjectileHit(world, world.getBlock(pos), hit,
+                                          *arrow);
+
+    require(world.getBlock(pos).is(Blocks::WATER),
+            "shattered waterlogged decorated pot restores water");
+    require(sawBlockDestroy,
+            "shattered decorated pot emits GameEventId::BlockDestroy");
+    int sherdCount = 0;
+    int brickCount = 0;
+    for (const auto &e : world.entities) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get())) {
+        if (ie->item.id() == "minecraft:arms_up_pottery_sherd")
+          sherdCount += ie->item.count;
+        else if (ie->item.id() == "minecraft:brick")
+          brickCount += ie->item.count;
+      }
+    }
+    require(sherdCount == 1 && brickCount == 3,
+            "shattered decorated pot drops sherds from block entity");
+  }
+
+  // S3C-P0-11: shallow flowing lava does not hurt above its fluid surface, and
+  // fire clears freeze, ignites, and deals damage once through collector.
+  {
+    struct ProbeLiving final : LivingEntity {
+      int fireHits = 0;
+      int lavaHits = 0;
+      ProbeLiving() : LivingEntity("minecraft:pig") {
+        uuid = generateEntityUuid();
+        setHealth(20.0f);
+      }
+      bool hurt(World &w, DamageKind kind, float damage) override {
+        if (kind == DamageKind::Fire)
+          ++fireHits;
+        else if (kind == DamageKind::Lava)
+          ++lavaHits;
+        return LivingEntity::hurt(w, kind, damage);
+      }
+    };
+
+    World world = makeWorld();
+    const Pos lavaPos{2, 64, 2};
+    // Flowing lava level=7 has height 1/9 < 0.12 blocks.
+    world.setBlock(lavaPos, Blocks::LAVA.defaultState().with("level", "7"), 2);
+    auto aboveLava = std::make_shared<ProbeLiving>();
+    aboveLava->setPos(Vec3{2.5, 64.5, 2.5});
+    aboveLava->oldPosition = aboveLava->position;
+    world.addEntity(aboveLava);
+    aboveLava->applyEffectsFromBlocks(world);
+    require(aboveLava->lavaHits == 0 && !aboveLava->isOnFire(),
+            "entity above shallow lava surface takes no block lava damage");
+
+    const Pos firePos{4, 64, 2};
+    world.setBlock(firePos.relative(Direction::Down),
+                   Blocks::NETHERRACK.defaultState(), 2);
+    world.setBlock(firePos, Blocks::FIRE.defaultState(), 2);
+    auto inFire = std::make_shared<ProbeLiving>();
+    inFire->setPos(Vec3{4.5, 64.0, 2.5});
+    inFire->oldPosition = inFire->position;
+    inFire->setTicksFrozen(50);
+    world.addEntity(inFire);
+    inFire->applyEffectsFromBlocks(world);
+    require(inFire->ticksFrozen() == 0,
+            "fire clears freeze via InsideBlockEffectType::ClearFreeze");
+    require(inFire->remainingFireTicks > 0,
+            "fire ignites via InsideBlockEffectType::FireIgnite");
+    require(inFire->fireHits == 1,
+            "fire hurts entity once via collector runAfter(FireIgnite)");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +538,8 @@ int main() {
     testExperienceAwardSplitting();
     testWorldDropEntryPoints();
     testDropBlockLootAlsoSpawnsExperience();
+    testMovingPistonGetDropsAndExplosion();
+    testDecoratedPotAndFireLavaInsideEffects();
     std::cout << "block drops tests passed\n";
     return 0;
   } catch (const std::exception &e) {

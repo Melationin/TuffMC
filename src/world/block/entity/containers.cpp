@@ -55,7 +55,7 @@ inline double randomTriangle(Random &rng, double origin, double deviation) {
 }
 
 inline int effectiveMaxStack(const ItemStack &stack) {
-  return std::min(64, stack.maxStackSize());
+  return std::min(99, stack.maxStackSize());
 }
 
 inline bool stacksCanMerge(const ItemStack &a, const ItemStack &b) {
@@ -460,12 +460,14 @@ bool addItemFromWorldEntity(World &world, ContainerBlockEntity &dest,
   ItemStack remainder =
       addItemToResolved(world, nullptr, view, copy, Direction::Up);
   if (remainder.empty()) {
+    itemEntity.item = {};
+    itemEntity.syncDataFields();
     itemEntity.discard();
     return true;
   }
   if (remainder.count != itemEntity.item.count) {
-    itemEntity.item = remainder;
-    return true;
+    itemEntity.item = std::move(remainder);
+    itemEntity.syncDataFields();
   }
   return false;
 }
@@ -626,21 +628,7 @@ struct StorageContainerAdapter {
     if (kind != Kind::DecoratedPot)
       return;
     auto &pot = static_cast<DecoratedPotBlockEntity &>(*entity);
-    if (!pot.lootTable || pot.lootTable->empty())
-      return;
-    const std::string key = *pot.lootTable;
-    const std::int64_t seed = pot.lootTableSeed;
-    pot.lootTable.reset();
-    pot.lootTableSeed = 0;
-    if (const LootTable *table = world.lootTables().find(key)) {
-      LootParams params;
-      params.world = &world;
-      params.origin = {pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-      auto rolled = table->getRandomItems(params, seed);
-      if (!rolled.empty())
-        pot.item = std::move(rolled.front());
-    }
-    storageSetChanged(world, pos, BlockEntityType::DecoratedPot);
+    unpackDecoratedPotLoot(world, pos, pot);
   }
 
   void setSlotAndNotify(World &world, int slot, const ItemStack &nextStack) {
@@ -1148,6 +1136,182 @@ void updateHopperEnabledState(World &world, Pos pos, const BlockState &state) {
   }
 }
 
+bool hasBlockContainerAt(World &world, Pos pos) {
+  if (!world.isLoaded(pos))
+    return false;
+  if (world.getBlock(pos).is(Blocks::COMPOSTER))
+    return true;
+  if (world.containerEntity(pos) != nullptr)
+    return true;
+  return resolveStorageContainer(world, pos).valid();
+}
+
+bool hasContainerEntityAt(World &world, Pos pos) {
+  if (world.entities.empty())
+    return false;
+  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
+                 pos.z + 1.0};
+  bool found = false;
+  world.forEachEntityInFlags(
+      box,
+      static_cast<std::uint8_t>(EntitySectionFlag::Minecart) |
+          static_cast<std::uint8_t>(EntitySectionFlag::HardCollider),
+      [&](Entity &entity) -> bool {
+        if (entity.isRemoved() || !entity.isAlive())
+          return true;
+        if (dynamic_cast<ContainerEntity *>(&entity) != nullptr) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+  return found;
+}
+
+bool hopperHasNearbyEntityContainer(World &world, Pos pos,
+                                    const BlockState &state,
+                                    const HopperBlockEntity &hopper) {
+  if (world.entities.empty())
+    return false;
+  const Pos abovePos = pos.relative(Direction::Up);
+  if (!hopper.isInventoryFull() && !hasBlockContainerAt(world, abovePos) &&
+      hasContainerEntityAt(world, abovePos)) {
+    return true;
+  }
+  const Direction facing =
+      directionFromString(state.getView("facing", "down"));
+  const Pos destPos = pos.relative(facing);
+  if (!hopper.isEmpty() && !hasBlockContainerAt(world, destPos) &&
+      hasContainerEntityAt(world, destPos)) {
+    return true;
+  }
+  return false;
+}
+
+Aabb shulkerProgressDeltaAabb(float size, Direction direction,
+                              float progressFrom, float progressTo,
+                              Vec3 position) noexcept {
+  const double s = static_cast<double>(size);
+  Aabb aabb{-s * 0.5, 0.0, -s * 0.5, s * 0.5, s, s * 0.5};
+  const Pos step = Pos{}.relative(direction);
+  const double maxMovement =
+      static_cast<double>(std::max(progressFrom, progressTo));
+  const double minMovement =
+      static_cast<double>(std::min(progressFrom, progressTo));
+  const double ex = step.x * maxMovement * s;
+  const double ey = step.y * maxMovement * s;
+  const double ez = step.z * maxMovement * s;
+  if (ex < 0.0)
+    aabb.minX += ex;
+  else if (ex > 0.0)
+    aabb.maxX += ex;
+  if (ey < 0.0)
+    aabb.minY += ey;
+  else if (ey > 0.0)
+    aabb.maxY += ey;
+  if (ez < 0.0)
+    aabb.minZ += ez;
+  else if (ez > 0.0)
+    aabb.maxZ += ez;
+  const double cx = -step.x * (1.0 + minMovement) * s;
+  const double cy = -step.y * (1.0 + minMovement) * s;
+  const double cz = -step.z * (1.0 + minMovement) * s;
+  if (cx < 0.0)
+    aabb.minX -= cx;
+  else if (cx > 0.0)
+    aabb.maxX -= cx;
+  if (cy < 0.0)
+    aabb.minY -= cy;
+  else if (cy > 0.0)
+    aabb.maxY -= cy;
+  if (cz < 0.0)
+    aabb.minZ -= cz;
+  else if (cz > 0.0)
+    aabb.maxZ -= cz;
+  aabb.minX += position.x;
+  aabb.maxX += position.x;
+  aabb.minY += position.y;
+  aabb.maxY += position.y;
+  aabb.minZ += position.z;
+  aabb.maxZ += position.z;
+  return aabb;
+}
+
+void shulkerBoxDoNeighborUpdates(World &world, Pos pos,
+                                 const BlockState &state) {
+  world.updateNeighbourShapes(pos, state, 3, 512);
+  world.updateNeighborsAt(pos, state.block());
+}
+
+void shulkerBoxMoveCollidedEntities(World &world, Pos pos,
+                                    const BlockState &state,
+                                    const ShulkerBoxBlockEntity &box) {
+  if (!state.block().isShulkerBox())
+    return;
+  const Direction direction =
+      directionFromString(state.getView("facing", "up"));
+  const Aabb aabb = shulkerProgressDeltaAabb(
+      1.0f, direction, box.progressOld, box.progress,
+      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
+  const auto entities = world.entitiesIn(aabb);
+  if (entities.empty())
+    return;
+  const Pos step = Pos{}.relative(direction);
+  const Vec3 push{
+      (aabb.maxX - aabb.minX + 0.01) * static_cast<double>(step.x),
+      (aabb.maxY - aabb.minY + 0.01) * static_cast<double>(step.y),
+      (aabb.maxZ - aabb.minZ + 0.01) * static_cast<double>(step.z),
+  };
+  for (Entity *entity : entities) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if (const auto *stand = dynamic_cast<const ArmorStand *>(entity);
+        stand && stand->isMarker()) {
+      continue;
+    }
+    const Vec3 previousPosition = entity->position;
+    entity->move(world, MoverType::ShulkerBox, push);
+    world.synchronizeEntityAfterMove(*entity, previousPosition);
+  }
+}
+
+void shulkerBoxUpdateAnimation(World &world, Pos pos, const BlockState &state,
+                               ShulkerBoxBlockEntity &box) {
+  box.progressOld = box.progress;
+  switch (box.animationStatus) {
+  case ShulkerAnimationStatus::Closed:
+    box.progress = 0.0f;
+    break;
+  case ShulkerAnimationStatus::Opening:
+    box.progress += 0.1f;
+    if (box.progressOld == 0.0f) {
+      shulkerBoxDoNeighborUpdates(world, pos, state);
+    }
+    if (box.progress >= 1.0f) {
+      box.animationStatus = ShulkerAnimationStatus::Opened;
+      box.progress = 1.0f;
+      shulkerBoxDoNeighborUpdates(world, pos, state);
+    }
+    shulkerBoxMoveCollidedEntities(world, pos, state, box);
+    break;
+  case ShulkerAnimationStatus::Opened:
+    box.progress = 1.0f;
+    break;
+  case ShulkerAnimationStatus::Closing:
+    box.progress -= 0.1f;
+    if (box.progressOld == 1.0f) {
+      shulkerBoxDoNeighborUpdates(world, pos, state);
+    }
+    if (box.progress <= 0.0f) {
+      box.animationStatus = ShulkerAnimationStatus::Closed;
+      box.progress = 0.0f;
+      shulkerBoxDoNeighborUpdates(world, pos, state);
+    }
+    break;
+  }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1321,10 @@ ContainerBlockEntity::ContainerBlockEntity(BlockEntityType type, Pos pos,
                                            int slotCount)
     : BlockEntity(type, pos),
       items(static_cast<std::size_t>(slotCount)) {}
+
+int ContainerBlockEntity::maxStackSize(const ItemStack &stack) const {
+  return std::min(maxStackSize(), stack.maxStackSize());
+}
 
 const ItemStack &ContainerBlockEntity::getItem(int slot) const {
   static const ItemStack kEmpty{};
@@ -1181,7 +1349,7 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
         crafter->disabledSlots[static_cast<std::size_t>(slot)] = false;
     }
     ItemStack clamped = stack;
-    const int maxS = effectiveMaxStack(clamped);
+    const int maxS = maxStackSize(clamped);
     if (clamped.count > maxS)
       clamped.count = maxS;
     items[static_cast<std::size_t>(slot)] = std::move(clamped);
@@ -1200,6 +1368,14 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
     furnace->cookingTotalTime = recipe ? recipe->cookingTime : 200;
     furnace->cookingTimer = 0;
   }
+  markMutated();
+}
+
+void ContainerBlockEntity::restoreLoadedItem(int slot, ItemStack stack) {
+  if (slot < 0 || slot >= containerSize())
+    return;
+  items[static_cast<std::size_t>(slot)] =
+      stack.empty() ? ItemStack{} : std::move(stack);
   markMutated();
 }
 
@@ -1246,7 +1422,7 @@ void ContainerBlockEntity::refreshSummary() const {
     if (s.empty())
       continue;
     ++occupied;
-    const int maxS = effectiveMaxStack(s);
+    const int maxS = std::max(1, maxStackSize(s));
     if (s.count >= maxS)
       ++full;
     fillSum += static_cast<float>(s.count) / static_cast<float>(maxS);
@@ -1633,205 +1809,222 @@ void dropContainerContents(World &world, Pos pos,
   }
 }
 
-void tickContainerBlockEntities(World &world) {
-  world.mergePendingContainerTickers();
-  auto &tickers = world.blockEntityTickers();
+Aabb ShulkerBoxBlockEntity::getBoundingBox(
+    const BlockState &state) const noexcept {
+  const Direction facing = directionFromString(state.getView("facing", "up"));
+  return shulkerProgressDeltaAabb(1.0f, facing, -1.0f,
+                                  0.5f * getProgress(1.0f),
+                                  Vec3{0.5, 0.0, 0.5});
+}
+
+void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
+                             std::int64_t now) {
   auto &stats = world.diagnostics().containerTickStats;
-  tickers.tickingContainerBlockEntities = true;
-  const std::int64_t now = world.gameTime();
-  for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
-    tickers.currentContainerTickerIndex_ = i;
-    ContainerTickerSlot &slot = *tickers.containerTickers[i];
-    if (slot.removed || !slot.entity || slot.entity->removed)
-      continue;
-    if (slot.sleepMode == ContainerSleepMode::SleepIndefinite) {
+  if (slot.removed || !slot.entity || slot.entity->removed)
+    return;
+  if (slot.sleepMode == ContainerSleepMode::SleepIndefinite) {
+    bool wakeForEntityContainer = false;
+    if (slot.entity->type == BlockEntityType::Hopper &&
+        world.isLoaded(slot.pos)) {
+      const BlockState state = world.getBlock(slot.pos);
+      if (state.is(Blocks::HOPPER) &&
+          state.getView("enabled", "true") == "true") {
+        const auto *hopper =
+            static_cast<const HopperBlockEntity *>(slot.entity.get());
+        wakeForEntityContainer =
+            hopperHasNearbyEntityContainer(world, slot.pos, state, *hopper);
+      }
+    }
+    if (!wakeForEntityContainer) {
       ++stats.sleepingSkippedTicks;
-      continue;
+      return;
     }
-    if (slot.sleepMode == ContainerSleepMode::SleepUntil) {
-      if (now < slot.wakeGameTime) {
-        ++stats.sleepingSkippedTicks;
-        continue;
-      }
-      slot.sleepMode = ContainerSleepMode::Active;
+    static_cast<HopperBlockEntity *>(slot.entity.get())->wake(world);
+  }
+  if (slot.sleepMode == ContainerSleepMode::SleepUntil) {
+    if (now < slot.wakeGameTime) {
+      ++stats.sleepingSkippedTicks;
+      return;
+    }
+    slot.sleepMode = ContainerSleepMode::Active;
+  }
+
+  const Pos pos = slot.pos;
+  if (!world.isLoaded(pos))
+    return;
+  if (world.observers().blockTickPositionReady &&
+      !world.observers().blockTickPositionReady(pos))
+    return;
+  const BlockState state = world.getBlock(pos);
+  if (state.is(Blocks::BREWING_STAND)) {
+    auto stand = blockEntityCast<BrewingStandBlockEntity>(slot.entity);
+    if (!stand)
+      return;
+    ItemStack fuelStack = stand->getItem(4);
+    if (stand->fuel <= 0 && PotionBrewing::isBrewingFuel(fuelStack)) {
+      stand->fuel = PotionBrewing::kFuelUses;
+      --fuelStack.count;
+      stand->setItem(4, fuelStack.count > 0 ? fuelStack : ItemStack{});
+      stand->setChanged(world);
     }
 
-    const Pos pos = slot.pos;
-    if (!world.isLoaded(pos))
-      continue;
-    if (world.observers().blockTickPositionReady && !world.observers().blockTickPositionReady(pos))
-      continue;
-    const BlockState state = world.getBlock(pos);
-    if (state.is(Blocks::BREWING_STAND)) {
-      auto stand = std::static_pointer_cast<BrewingStandBlockEntity>(slot.entity);
-      ItemStack fuelStack = stand->getItem(4);
-      if (stand->fuel <= 0 && PotionBrewing::isBrewingFuel(fuelStack)) {
-        stand->fuel = PotionBrewing::kFuelUses;
-        --fuelStack.count;
-        stand->setItem(4, fuelStack.count > 0 ? fuelStack : ItemStack{});
-        stand->setChanged(world);
+    ItemStack ingredient = stand->getItem(3);
+    const bool brewable = [&] {
+      if (ingredient.empty() || !PotionBrewing::isIngredient(ingredient))
+        return false;
+      for (int dest = 0; dest < 3; ++dest) {
+        const ItemStack &bottle = stand->getItem(dest);
+        if (!bottle.empty() && PotionBrewing::hasMix(bottle, ingredient))
+          return true;
       }
+      return false;
+    }();
 
-      ItemStack ingredient = stand->getItem(3);
-      const bool brewable = [&] {
-        if (ingredient.empty() || !PotionBrewing::isIngredient(ingredient))
-          return false;
+    const bool isBrewing = stand->brewTime > 0;
+    if (isBrewing) {
+      --stand->brewTime;
+      if (stand->brewTime == 0 && brewable) {
         for (int dest = 0; dest < 3; ++dest) {
           const ItemStack &bottle = stand->getItem(dest);
-          if (!bottle.empty() && PotionBrewing::hasMix(bottle, ingredient))
-            return true;
+          if (!bottle.empty())
+            stand->setItem(dest, PotionBrewing::mix(ingredient, bottle));
         }
-        return false;
-      }();
-
-      const bool isBrewing = stand->brewTime > 0;
-      if (isBrewing) {
-        --stand->brewTime;
-        if (stand->brewTime == 0 && brewable) {
-          for (int dest = 0; dest < 3; ++dest) {
-            const ItemStack &bottle = stand->getItem(dest);
-            if (!bottle.empty())
-              stand->setItem(dest, PotionBrewing::mix(ingredient, bottle));
-          }
-          const Item *ingItem = ingredient.item();
-          --ingredient.count;
-          if (ingItem && !ingItem->craftingRemainderItem().empty()) {
-            ItemStack remainder =
-                itemStack(std::string(ingItem->craftingRemainderItem()), 1);
-            if (!remainder.empty()) {
-              if (ingredient.count <= 0) {
-                ingredient = std::move(remainder);
-              } else {
-                world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
-                                  std::move(remainder));
-              }
-            }
-          }
-          stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
-          world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0);
-        } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
-          stand->brewTime = 0;
-        }
-        stand->setChanged(world);
-      } else if (brewable && stand->fuel > 0) {
-        --stand->fuel;
-        stand->brewTime = PotionBrewing::kBrewingTimeTicks;
-        stand->brewingIngredient = std::string(ingredient.id());
-        stand->setChanged(world);
-      }
-
-      const std::array<bool, 3> bottleBits{
-          !stand->getItem(0).empty(),
-          !stand->getItem(1).empty(),
-          !stand->getItem(2).empty(),
-      };
-      if (!stand->potionCountInitialized ||
-          bottleBits != stand->lastPotionCount) {
-        stand->potionCountInitialized = true;
-        stand->lastPotionCount = bottleBits;
-        BlockState updated = state;
-        for (int b = 0; b < 3; ++b) {
-          updated = updated.with("has_bottle_" + std::to_string(b),
-                                 bottleBits[b] ? "true" : "false");
-        }
-        if (updated != state)
-          world.setBlock(pos, updated, 2);
-      }
-      continue;
-    }
-    if (state.is(Blocks::FURNACE) || state.is(Blocks::BLAST_FURNACE) ||
-        state.is(Blocks::SMOKER)) {
-      if (!AbstractFurnaceBlockEntity::matchesType(slot.entity->type))
-        continue;
-      auto furnace =
-          std::static_pointer_cast<AbstractFurnaceBlockEntity>(slot.entity);
-      const RecipeKind kind =
-          furnace->type == BlockEntityType::BlastFurnace
-              ? RecipeKind::Blasting
-              : (furnace->type == BlockEntityType::Smoker ? RecipeKind::Smoking
-                                                          : RecipeKind::Smelting);
-      bool changed = false;
-      bool wasLit = false;
-      bool isLit = false;
-      if (furnace->litTimeRemaining > 0) {
-        wasLit = true;
-        --furnace->litTimeRemaining;
-        isLit = furnace->litTimeRemaining > 0;
-      }
-      ItemStack fuel = furnace->getItem(1);
-      ItemStack ingredient = furnace->getItem(0);
-      const bool hasIngredient = !ingredient.empty();
-      const bool hasFuel = !fuel.empty();
-      if (isLit || (hasFuel && hasIngredient)) {
-        if (hasIngredient) {
-          const CookingRecipe *recipe =
-              defaultRecipeRegistry().matchCooking(kind, ingredient);
-          auto canBurn = [&](const ItemStack &burnResult) {
-            if (burnResult.empty())
-              return false;
-            const ItemStack &resultSlot = furnace->getItem(2);
-            if (resultSlot.empty())
-              return true;
-            if (!resultSlot.isSameItemSameComponents(burnResult))
-              return false;
-            const int maxResultCount =
-                std::min(64, effectiveMaxStack(burnResult));
-            return resultSlot.count + burnResult.count <= maxResultCount;
-          };
-          if (recipe && canBurn(recipe->result)) {
-            if (!isLit) {
-              int newLitTime = itemFuelBurnTime(fuel);
-              if (furnace->type == BlockEntityType::BlastFurnace ||
-                  furnace->type == BlockEntityType::Smoker) {
-                newLitTime /= 2;
-              }
-              furnace->litTimeRemaining = newLitTime;
-              furnace->litTotalTime = newLitTime;
-              if (newLitTime > 0) {
-                const Item *fuelItem = fuel.item();
-                --fuel.count;
-                if (fuel.count <= 0) {
-                  const std::string_view remId =
-                      fuelItem ? fuelItem->craftingRemainderItem()
-                               : std::string_view{};
-                  furnace->setItem(
-                      1, remId.empty() ? ItemStack{}
-                                       : itemStack(std::string(remId), 1));
-                } else {
-                  furnace->setItem(1, fuel);
-                }
-                isLit = true;
-                changed = true;
-              }
-            }
-            if (isLit) {
-              if (furnace->cookingTotalTime <= 0)
-                furnace->cookingTotalTime = recipe->cookingTime;
-              ++furnace->cookingTimer;
-              if (furnace->cookingTimer == furnace->cookingTotalTime) {
-                furnace->cookingTimer = 0;
-                furnace->cookingTotalTime = recipe->cookingTime;
-                ItemStack resultSlot = furnace->getItem(2);
-                if (resultSlot.empty()) {
-                  furnace->setItem(2, recipe->result);
-                } else {
-                  resultSlot.count += recipe->result.count;
-                  furnace->setItem(2, resultSlot);
-                }
-                if (ingredient.is(Items::WET_SPONGE) &&
-                    furnace->getItem(1).is(Items::BUCKET)) {
-                  furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
-                }
-                --ingredient.count;
-                // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
-                // cookingTimer is already 0 and cookingTotalTime already set above.
-                furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
-                int &used = furnace->recipesUsed[recipe->id];
-                used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
-                changed = true;
-              }
+        const Item *ingItem = ingredient.item();
+        --ingredient.count;
+        if (ingItem && !ingItem->craftingRemainderItem().empty()) {
+          ItemStack remainder =
+              itemStack(std::string(ingItem->craftingRemainderItem()), 1);
+          if (!remainder.empty()) {
+            if (ingredient.count <= 0) {
+              ingredient = std::move(remainder);
             } else {
+              world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
+                                std::move(remainder));
+            }
+          }
+        }
+        stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
+        world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0);
+      } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
+        stand->brewTime = 0;
+      }
+      stand->setChanged(world);
+    } else if (brewable && stand->fuel > 0) {
+      --stand->fuel;
+      stand->brewTime = PotionBrewing::kBrewingTimeTicks;
+      stand->brewingIngredient = std::string(ingredient.id());
+      stand->setChanged(world);
+    }
+
+    const std::array<bool, 3> bottleBits{
+        !stand->getItem(0).empty(),
+        !stand->getItem(1).empty(),
+        !stand->getItem(2).empty(),
+    };
+    if (!stand->potionCountInitialized ||
+        bottleBits != stand->lastPotionCount) {
+      stand->potionCountInitialized = true;
+      stand->lastPotionCount = bottleBits;
+      BlockState updated = state;
+      for (int b = 0; b < 3; ++b) {
+        updated = updated.with("has_bottle_" + std::to_string(b),
+                               bottleBits[b] ? "true" : "false");
+      }
+      if (updated != state)
+        world.setBlock(pos, updated, 2);
+    }
+    return;
+  }
+  if (state.is(Blocks::FURNACE) || state.is(Blocks::BLAST_FURNACE) ||
+      state.is(Blocks::SMOKER)) {
+    if (blockEntityTypeForBlock(state) != slot.entity->type)
+      return;
+    auto furnace = blockEntityCast<AbstractFurnaceBlockEntity>(slot.entity);
+    if (!furnace)
+      return;
+    const RecipeKind kind =
+        furnace->type == BlockEntityType::BlastFurnace
+            ? RecipeKind::Blasting
+            : (furnace->type == BlockEntityType::Smoker ? RecipeKind::Smoking
+                                                        : RecipeKind::Smelting);
+    bool changed = false;
+    bool wasLit = false;
+    bool isLit = false;
+    if (furnace->litTimeRemaining > 0) {
+      wasLit = true;
+      --furnace->litTimeRemaining;
+      isLit = furnace->litTimeRemaining > 0;
+    }
+    ItemStack fuel = furnace->getItem(1);
+    ItemStack ingredient = furnace->getItem(0);
+    const bool hasIngredient = !ingredient.empty();
+    const bool hasFuel = !fuel.empty();
+    if (isLit || (hasFuel && hasIngredient)) {
+      if (hasIngredient) {
+        const CookingRecipe *recipe =
+            defaultRecipeRegistry().matchCooking(kind, ingredient);
+        auto canBurn = [&](const ItemStack &burnResult) {
+          if (burnResult.empty())
+            return false;
+          const ItemStack &resultSlot = furnace->getItem(2);
+          if (resultSlot.empty())
+            return true;
+          if (!resultSlot.isSameItemSameComponents(burnResult))
+            return false;
+          const int maxResultCount = furnace->maxStackSize(burnResult);
+          return resultSlot.count + burnResult.count <= maxResultCount;
+        };
+        if (recipe && canBurn(recipe->result)) {
+          if (!isLit) {
+            int newLitTime = itemFuelBurnTime(fuel);
+            if (furnace->type == BlockEntityType::BlastFurnace ||
+                furnace->type == BlockEntityType::Smoker) {
+              newLitTime /= 2;
+            }
+            furnace->litTimeRemaining = newLitTime;
+            furnace->litTotalTime = newLitTime;
+            if (newLitTime > 0) {
+              const Item *fuelItem = fuel.item();
+              --fuel.count;
+              if (fuel.count <= 0) {
+                const std::string_view remId =
+                    fuelItem ? fuelItem->craftingRemainderItem()
+                             : std::string_view{};
+                furnace->setItem(
+                    1, remId.empty() ? ItemStack{}
+                                     : itemStack(std::string(remId), 1));
+              } else {
+                furnace->setItem(1, fuel);
+              }
+              isLit = true;
+              changed = true;
+            }
+          }
+          if (isLit) {
+            if (furnace->cookingTotalTime <= 0)
+              furnace->cookingTotalTime = recipe->cookingTime;
+            ++furnace->cookingTimer;
+            if (furnace->cookingTimer == furnace->cookingTotalTime) {
               furnace->cookingTimer = 0;
+              furnace->cookingTotalTime = recipe->cookingTime;
+              ItemStack resultSlot = furnace->getItem(2);
+              if (resultSlot.empty()) {
+                furnace->setItem(2, recipe->result);
+              } else {
+                resultSlot.count += recipe->result.count;
+                furnace->setItem(2, resultSlot);
+              }
+              if (ingredient.is(Items::WET_SPONGE) &&
+                  furnace->getItem(1).is(Items::BUCKET)) {
+                furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
+              }
+              --ingredient.count;
+              // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
+              // cookingTimer is already 0 and cookingTotalTime already set above.
+              furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
+              int &used = furnace->recipesUsed[recipe->id];
+              used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
+              changed = true;
             }
           } else {
             furnace->cookingTimer = 0;
@@ -1839,47 +2032,71 @@ void tickContainerBlockEntities(World &world) {
         } else {
           furnace->cookingTimer = 0;
         }
-      } else if (furnace->cookingTimer > 0) {
-        furnace->cookingTimer =
-            std::clamp(furnace->cookingTimer - 2, 0, furnace->cookingTotalTime);
+      } else {
+        furnace->cookingTimer = 0;
       }
+    } else if (furnace->cookingTimer > 0) {
+      furnace->cookingTimer =
+          std::clamp(furnace->cookingTimer - 2, 0, furnace->cookingTotalTime);
+    }
 
-      if (wasLit != isLit) {
-        changed = true;
-        world.setBlock(pos, state.with("lit", isLit ? "true" : "false"), 3);
-      }
-      if (changed)
-        furnace->setChanged(world);
-      continue;
+    if (wasLit != isLit) {
+      changed = true;
+      world.setBlock(pos, state.with("lit", isLit ? "true" : "false"), 3);
     }
-    if (!state.is(Blocks::HOPPER))
-      continue;
+    if (changed)
+      furnace->setChanged(world);
+    return;
+  }
+  if (state.block().isShulkerBox()) {
+    auto shulker = blockEntityCast<ShulkerBoxBlockEntity>(slot.entity);
+    if (!shulker)
+      return;
+    shulkerBoxUpdateAnimation(world, pos, state, *shulker);
+    return;
+  }
+  if (!state.is(Blocks::HOPPER))
+    return;
 
-    ++stats.activeTicks;
-    auto hopper = std::static_pointer_cast<HopperBlockEntity>(slot.entity);
-    hopper->facing = directionFromString(state.getView("facing", "down"));
-    const int prevCooldown = hopper->cooldownTime;
-    hopper->setCooldown(nullptr, hopper->cooldownTime - 1);
-    hopper->tickedGameTime = now;
-    if (!hopper->isOnCooldown()) {
-      hopper->setCooldown(nullptr, 0);
-      const bool moved = hopperTryMoveItems(world, pos, state, *hopper, [&] {
-        return hopperSuckInItems(world, *hopper);
-      });
-      if (!moved) {
-        ++stats.cachedNoOpTransfers;
-        const bool enabled = state.getView("enabled", "true") == "true";
-        if (slot.sleepMode == ContainerSleepMode::Active &&
-            !hopper->isOnCooldown()) {
-          attachSleepWatchers(world, pos, hopper, enabled);
-          hopper->sleepIndefinite(world);
-        }
+  auto hopper = blockEntityCast<HopperBlockEntity>(slot.entity);
+  if (!hopper)
+    return;
+  ++stats.activeTicks;
+  hopper->facing = directionFromString(state.getView("facing", "down"));
+  const int prevCooldown = hopper->cooldownTime;
+  hopper->setCooldown(nullptr, hopper->cooldownTime - 1);
+  hopper->tickedGameTime = now;
+  if (!hopper->isOnCooldown()) {
+    hopper->setCooldown(nullptr, 0);
+    const bool moved = hopperTryMoveItems(world, pos, state, *hopper, [&] {
+      return hopperSuckInItems(world, *hopper);
+    });
+    if (!moved) {
+      ++stats.cachedNoOpTransfers;
+      const bool enabled = state.getView("enabled", "true") == "true";
+      if (slot.sleepMode == ContainerSleepMode::Active &&
+          !hopper->isOnCooldown() &&
+          (!enabled ||
+           !hopperHasNearbyEntityContainer(world, pos, state, *hopper))) {
+        attachSleepWatchers(world, pos, hopper, enabled);
+        hopper->sleepIndefinite(world);
       }
     }
-    if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
-        world.observers().blockEntityMutationObserver) {
-      world.observers().blockEntityMutationObserver(pos);
-    }
+  }
+  if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
+      world.observers().blockEntityMutationObserver) {
+    world.observers().blockEntityMutationObserver(pos);
+  }
+}
+
+void tickContainerBlockEntities(World &world) {
+  world.mergePendingContainerTickers();
+  auto &tickers = world.blockEntityTickers();
+  tickers.tickingContainerBlockEntities = true;
+  const std::int64_t now = world.gameTime();
+  for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
+    tickers.currentContainerTickerIndex_ = i;
+    tickSingleContainerSlot(world, *tickers.containerTickers[i], now);
   }
   tickers.tickingContainerBlockEntities = false;
   world.sweepContainerTickers();
@@ -2001,23 +2218,41 @@ int trappedChestSignal(const World &world, Pos pos) {
   return std::clamp(entity->openCount, 0, 15);
 }
 
-void containerUpdateOpenCount(World &world, Pos pos, const BlockState &state,
+void containerUpdateOpenCount(World &world, ContainerBlockEntity &entity,
+                              int delta) {
+  if (entity.removed || !world.isLoaded(entity.pos))
+    return;
+  const BlockState state = world.getBlock(entity.pos);
+  if (blockEntityTypeForBlock(state) != entity.type)
+    return;
+  const int previous = entity.openCount;
+  entity.openCount = std::max(0, previous + delta);
+  if (entity.openCount != previous) {
+    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity.type);
+    if (desc.onOpenCountChanged)
+      desc.onOpenCountChanged(world, entity.pos, state, entity);
+    if (previous == 0 && entity.openCount > 0) {
+      world.gameEvent(GameEventId::ContainerOpen, entity.pos);
+    } else if (previous > 0 && entity.openCount == 0) {
+      world.gameEvent(GameEventId::ContainerClose, entity.pos);
+    }
+  }
+}
+
+void containerUpdateOpenCount(World &world, const ResolvedContainerView &view,
+                              int delta) {
+  if (view.first)
+    containerUpdateOpenCount(world, *view.first, delta);
+  if (view.second)
+    containerUpdateOpenCount(world, *view.second, delta);
+}
+
+void containerUpdateOpenCount(World &world, Pos pos, const BlockState &,
                               int delta) {
   auto entity = world.containerEntity(pos);
   if (!entity)
     return;
-  const int previous = entity->openCount;
-  entity->openCount = std::max(0, previous + delta);
-  if (entity->openCount != previous) {
-    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
-    if (desc.onOpenCountChanged)
-      desc.onOpenCountChanged(world, pos, state, *entity);
-    if (previous == 0 && entity->openCount > 0) {
-      world.gameEvent(GameEventId::ContainerOpen, pos);
-    } else if (previous > 0 && entity->openCount == 0) {
-      world.gameEvent(GameEventId::ContainerClose, pos);
-    }
-  }
+  containerUpdateOpenCount(world, *entity, delta);
 }
 
 // ---------------------------------------------------------------------------
@@ -2172,37 +2407,32 @@ void barrelTick(World &world, Pos pos, const BlockState &state, Random &) {
 }
 
 bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionFromString(state.getView("facing", "up"));
-  constexpr double eps = 1.0e-6;
-  Aabb box{pos.x + eps, pos.y + eps, pos.z + eps,
-           pos.x + 1.0 - eps, pos.y + 1.0 - eps, pos.z + 1.0 - eps};
-  switch (facing) {
-  case Direction::Down:
-    box.minY = pos.y - 0.5 + eps;
-    box.maxY = pos.y - eps;
-    break;
-  case Direction::Up:
-    box.minY = pos.y + 1.0 + eps;
-    box.maxY = pos.y + 1.5 - eps;
-    break;
-  case Direction::North:
-    box.minZ = pos.z - 0.5 + eps;
-    box.maxZ = pos.z - eps;
-    break;
-  case Direction::South:
-    box.minZ = pos.z + 1.0 + eps;
-    box.maxZ = pos.z + 1.5 - eps;
-    break;
-  case Direction::West:
-    box.minX = pos.x - 0.5 + eps;
-    box.maxX = pos.x - eps;
-    break;
-  case Direction::East:
-    box.minX = pos.x + 1.0 + eps;
-    box.maxX = pos.x + 1.5 - eps;
-    break;
+  if (auto box = shulkerBoxEntityAt(world, pos)) {
+    if (box->animationStatus != ShulkerAnimationStatus::Closed)
+      return true;
   }
+  const Direction facing = directionFromString(state.getView("facing", "up"));
+  Aabb box = shulkerProgressDeltaAabb(
+      1.0f, facing, 0.0f, 0.5f,
+      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
+  constexpr double eps = 1.0e-6;
+  box.minX += eps;
+  box.minY += eps;
+  box.minZ += eps;
+  box.maxX -= eps;
+  box.maxY -= eps;
+  box.maxZ -= eps;
   return world.noCollision(box);
+}
+
+VoxelShape shulkerBoxCollisionShape(World &world, Pos pos,
+                                    const BlockState &state) {
+  if (auto box = shulkerBoxEntityAt(world, pos)) {
+    const Aabb bb = box->getBoundingBox(state);
+    return {ShapeBox{bb.minX * 16.0, bb.minY * 16.0, bb.minZ * 16.0,
+                     bb.maxX * 16.0, bb.maxY * 16.0, bb.maxZ * 16.0}};
+  }
+  return {ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
 }
 
 void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
@@ -2424,9 +2654,16 @@ ItemStack dispenseProjectileWithParams(const DispenseSource &source,
   auto proj = std::dynamic_pointer_cast<Projectile>(std::move(entity));
   if (!proj)
     return defaultDispenseItemBehavior(source, item, std::move(stack));
-  if (allowArrowPickup) {
-    if (auto *arrow = dynamic_cast<AbstractArrow *>(proj.get()))
+  ItemStack single = stack;
+  single.count = 1;
+  if (auto *arrow = dynamic_cast<AbstractArrow *>(proj.get())) {
+    arrow->setPickupItemStack(std::move(single));
+    if (allowArrowPickup)
       arrow->pickup = AbstractArrow::Pickup::Allowed;
+  } else if (auto *throwable =
+                 dynamic_cast<ThrowableItemProjectile *>(proj.get())) {
+    throwable->item = std::move(single);
+    throwable->syncDataFields();
   }
   proj->shoot(source.world, static_cast<double>(step.x),
               static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
@@ -2583,7 +2820,9 @@ ItemStack dispenseFireCharge(const DispenseSource &source, const Item &item,
   auto fireball = std::make_shared<SmallFireball>();
   fireball->setPos(spawnPos);
   fireball->oldPosition = spawnPos;
-  fireball->setItem(stack);
+  ItemStack single = stack;
+  single.count = 1;
+  fireball->setItem(std::move(single));
   fireball->assignDirectionalMovement(
       dir, AbstractHurtingProjectile::kInitialAccelerationPower);
   source.world.addEntity(std::move(fireball));
@@ -3098,26 +3337,8 @@ ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
       blk->defaultState().with("facing", directionName(clickedFace));
   source.world.setBlock(target, placed, 3);
   if (auto be = source.world.getBlockEntity(target)) {
-    if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get());
-        shulker && stack.components) {
-      const std::size_t n = std::min<std::size_t>(
-          stack.components->containerItems.size(),
-          static_cast<std::size_t>(shulker->containerSize()));
-      for (std::size_t i = 0; i < n; ++i)
-        shulker->setItem(static_cast<int>(i), stack.components->containerItems[i]);
-      if (stack.components->customName &&
-          !stack.components->customName->empty()) {
-        if (!shulker->extraNbt || !shulker->extraNbt->isCompound()) {
-          shulker->extraNbt =
-              std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
-        }
-        shulker->extraNbt->asCompound()["CustomName"] =
-            nbt::Tag::makeString(*stack.components->customName);
-      }
-      if (auto it = stack.components->extraComponents.find("minecraft:lock");
-          it != stack.components->extraComponents.end() && !it->second.isEnd()) {
-        shulker->lockKey = it->second;
-      }
+    applyItemComponentsToBlockEntity(*be, stack);
+    if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get())) {
       shulker->setChanged(source.world);
     }
   }
@@ -3909,6 +4130,11 @@ std::shared_ptr<ChestBlockEntity> chestEntityAt(const World &world, Pos pos) {
 
 std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos) {
   return blockEntityCast<BarrelBlockEntity>(world.containerEntity(pos));
+}
+
+std::shared_ptr<ShulkerBoxBlockEntity> shulkerBoxEntityAt(const World &world,
+                                                          Pos pos) {
+  return blockEntityCast<ShulkerBoxBlockEntity>(world.containerEntity(pos));
 }
 
 std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world,

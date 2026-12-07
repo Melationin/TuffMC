@@ -6,9 +6,20 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <vector>
 
 namespace tuff::net {
+
+namespace {
+struct TrackedOpenContainerEntities {
+  std::weak_ptr<ContainerBlockEntity> first;
+  std::weak_ptr<ContainerBlockEntity> second;
+};
+std::mutex gOpenContainerEntitiesMutex;
+phmap::flat_hash_map<const Session *, TrackedOpenContainerEntities>
+    gOpenContainerEntities;
+} // namespace
 
 void Session::sendContainerContent() {
   if (!openContainer_ || phase_ != Phase::Play)
@@ -297,8 +308,13 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   if (beType == BlockEntityType::Crafter)
     opened.stationKind = StationMenuKind::Crafter;
   openContainer_ = std::move(opened);
+  {
+    std::lock_guard lock(gOpenContainerEntitiesMutex);
+    gOpenContainerEntities[this] =
+        TrackedOpenContainerEntities{view.first, view.second};
+  }
 
-  containerUpdateOpenCount(*world_, pos, state, +1);
+  containerUpdateOpenCount(*world_, view, +1);
   if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
       isGuardedByPiglins(*world_, state)) {
     PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
@@ -397,6 +413,17 @@ void Session::closeOpenContainer(bool sendPacket) {
     }
   }
   openContainer_.reset();
+  TrackedOpenContainerEntities trackedEntities;
+  bool hasTrackedEntities = false;
+  {
+    std::lock_guard lock(gOpenContainerEntitiesMutex);
+    if (auto it = gOpenContainerEntities.find(this);
+        it != gOpenContainerEntities.end()) {
+      trackedEntities = std::move(it->second);
+      gOpenContainerEntities.erase(it);
+      hasTrackedEntities = true;
+    }
+  }
   bundleSelectedItems_.clear();
   const bool keepInv = world_ && world_->rules.keepInventory;
   auto returnOrDrop = [&](ItemStack &s, bool keepInPlaceIfUnreturned) {
@@ -445,12 +472,18 @@ void Session::closeOpenContainer(bool sendPacket) {
     returnOrDrop(returnedBeaconPayment, false);
   if (!carriedItem_.empty())
     returnOrDrop(carriedItem_, true);
-  if (wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
-      !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu &&
-      world_->isLoaded(pos)) {
-    const BlockState state = world_->getBlock(pos);
-    if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
-      containerUpdateOpenCount(*world_, pos, state, -1);
+  if (world_ && wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
+      !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu) {
+    if (hasTrackedEntities) {
+      if (auto first = trackedEntities.first.lock())
+        containerUpdateOpenCount(*world_, *first, -1);
+      if (auto second = trackedEntities.second.lock())
+        containerUpdateOpenCount(*world_, *second, -1);
+    } else if (world_->isLoaded(pos)) {
+      const BlockState state = world_->getBlock(pos);
+      if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
+        containerUpdateOpenCount(*world_, pos, state, -1);
+    }
   }
   if (sendPacket && phase_ == Phase::Play && !closed() &&
       !detachingFromWorld_) {

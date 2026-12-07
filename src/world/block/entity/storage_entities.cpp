@@ -45,6 +45,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numbers>
@@ -193,6 +194,29 @@ void storageSetChanged(World &world, Pos pos, BlockEntityType type) {
   world.notifyBlockEntityUpdate(pos);
 }
 
+void unpackDecoratedPotLoot(World &world, Pos pos,
+                            DecoratedPotBlockEntity &pot) {
+  if (!pot.lootTable)
+    return;
+  const std::string key = *pot.lootTable;
+  const std::int64_t seed = pot.lootTableSeed;
+  pot.lootTable.reset();
+  pot.lootTableSeed = 0;
+  if (key.empty())
+    return;
+  if (const LootTable *table = world.lootTables().find(key)) {
+    LootParams params;
+    params.world = &world;
+    params.origin = {pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    auto rolled = table->getRandomItems(params, seed);
+    if (!rolled.empty())
+      pot.item = std::move(rolled.front());
+  }
+  if (world.observers().blockEntityMutationObserver)
+    world.observers().blockEntityMutationObserver(pos);
+  world.notifyBlockEntityUpdate(pos);
+}
+
 nbt::Tag encodeItemsList(const std::vector<ItemStack> &items) {
   nbt::Tag list = nbt::Tag::makeList(10);
   auto &elems = list.asList();
@@ -219,13 +243,15 @@ void decodeItemsList(const nbt::Tag &in, std::vector<ItemStack> &items) {
   for (const nbt::Tag &entry : list->asList()) {
     if (!entry.isCompound())
       continue;
-    const nbt::Tag *slotTag = entry.get("Slot");
-    if (!slotTag || !slotTag->isInteger())
-      continue;
-    const int slot =
-        slotTag->isByte()
-            ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
-            : static_cast<int>(slotTag->asNumber());
+    int slot = 0;
+    if (const nbt::Tag *slotTag = entry.get("Slot")) {
+      if (!slotTag->isInteger())
+        continue;
+      slot = slotTag->isByte()
+                 ? static_cast<int>(
+                       static_cast<std::uint8_t>(slotTag->asNumber()))
+                 : static_cast<int>(slotTag->asNumber());
+    }
     if (slot < 0 || slot >= static_cast<int>(items.size()))
       continue;
     if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
@@ -300,16 +326,23 @@ SignTextData SignTextData::fromTag(const nbt::Tag &tag) {
     text.rawFallback = tag;
     return text;
   }
+  auto unwrapListElem = [](const nbt::Tag &elem) -> nbt::Tag {
+    if (elem.isCompound() && elem.asCompound().size() == 1) {
+      if (const nbt::Tag *inner = elem.get(""))
+        return *inner;
+    }
+    return elem;
+  };
   const auto &msgList = messagesTag->asList();
   for (int i = 0; i < kLines; ++i)
     text.messages[static_cast<std::size_t>(i)] =
-        msgList[static_cast<std::size_t>(i)];
+        unwrapListElem(msgList[static_cast<std::size_t>(i)]);
   if (const nbt::Tag *filtered = tag.get("filtered_messages");
       filtered && filtered->isList() && filtered->asList().size() == 4) {
     const auto &filtList = filtered->asList();
     for (int i = 0; i < kLines; ++i)
       text.filteredMessages[static_cast<std::size_t>(i)] =
-          filtList[static_cast<std::size_t>(i)];
+          unwrapListElem(filtList[static_cast<std::size_t>(i)]);
   } else {
     text.filteredMessages = text.messages;
   }
@@ -327,52 +360,44 @@ nbt::Tag SignTextData::toTag() const {
   if (rawFallback)
     return *rawFallback;
   nbt::Tag out = nbt::Tag::makeCompound();
-  // `LINES_CODEC` 的元素类型是 `ComponentSerialization.CODEC`：既可以编码成
-  // TAG_String（纯文本），也可以编码成 TAG_Compound（带样式）。NBT 的同质列表约束
-  // 要求元素类型一致，因此统一按「有任何一个非字符串行就全用复合标签」处理。
-  bool allStrings = true;
-  for (const nbt::Tag &line : messages) {
-    if (!line.isString()) {
-      allStrings = false;
-      break;
-    }
-  }
-  const std::uint8_t elementType = allStrings ? 8 : 10;
-  nbt::Tag messagesTag = nbt::Tag::makeList(elementType);
-  auto &msgElems = messagesTag.asList();
-  for (const nbt::Tag &line : messages) {
-    if (elementType == 8) {
-      msgElems.push_back(nbt::Tag::makeString(line.asStringView()));
-    } else if (line.isCompound()) {
-      msgElems.push_back(line);
-    } else {
-      nbt::Tag entry = nbt::Tag::makeCompound();
-      if (line.isString() && !line.asStringView().empty()) {
-        entry.put("text", nbt::Tag::makeString(line.asStringView()));
+  // 对应 26.1 `SignText.DIRECT_CODEC` + `ListTag.identifyRawElementType` /
+  // `wrapIfNeeded`：messages 与 filtered_messages 独立编码；异构列表以
+  // TAG_Compound(10) 写出，非 compound 或已包装元素按 `{"": value}` 封装。
+  auto encodeLines = [](const std::array<nbt::Tag, kLines> &lines) {
+    auto isWrapperCompound = [](const nbt::Tag &t) -> bool {
+      return t.isCompound() && t.asCompound().size() == 1 &&
+             t.get("") != nullptr;
+    };
+    std::uint8_t elementType = 0;
+    for (const nbt::Tag &raw : lines) {
+      const std::uint8_t t = raw.isEnd() ? 8 : raw.type();
+      if (elementType == 0) {
+        elementType = t;
+      } else if (elementType != t) {
+        elementType = 10;
+        break;
       }
-      msgElems.push_back(std::move(entry));
     }
-  }
-  nbt_util::putTag(out, "messages", std::move(messagesTag));
-  if (filteredDiffers()) {
-    nbt::Tag filtered = nbt::Tag::makeList(elementType);
-    auto &filtElems = filtered.asList();
-    for (const nbt::Tag &line : filteredMessages) {
-      if (elementType == 8) {
-        filtElems.push_back(nbt::Tag::makeString(
-            line.isString() ? line.asStringView() : std::string_view{}));
-      } else if (line.isCompound()) {
-        filtElems.push_back(line);
+    if (elementType == 0)
+      elementType = 8;
+    nbt::Tag list = nbt::Tag::makeList(elementType);
+    auto &elems = list.asList();
+    elems.reserve(lines.size());
+    for (const nbt::Tag &raw : lines) {
+      nbt::Tag elem = raw.isEnd() ? nbt::Tag::makeString() : raw;
+      if (elementType == 10 && (!elem.isCompound() || isWrapperCompound(elem))) {
+        nbt::Tag wrapped = nbt::Tag::makeCompound();
+        wrapped.put("", std::move(elem));
+        elems.push_back(std::move(wrapped));
       } else {
-        nbt::Tag entry = nbt::Tag::makeCompound();
-        if (line.isString() && !line.asStringView().empty()) {
-          entry.put("text", nbt::Tag::makeString(line.asStringView()));
-        }
-        filtElems.push_back(std::move(entry));
+        elems.push_back(std::move(elem));
       }
     }
-    nbt_util::putTag(out, "filtered_messages", std::move(filtered));
-  }
+    return list;
+  };
+  nbt_util::putTag(out, "messages", encodeLines(messages));
+  if (filteredDiffers())
+    nbt_util::putTag(out, "filtered_messages", encodeLines(filteredMessages));
   nbt_util::putTag(out, "color", nbt_util::strTag(color));
   nbt_util::putTag(out, "has_glowing_text",
                    nbt_util::intTag(1, hasGlowingText ? 1 : 0));
@@ -984,10 +1009,10 @@ bool LecternBlockEntity::setPage(World &world, Pos pos, int newPage) {
   if (clamped == page)
     return false;
   page = clamped;
+  storageSetChanged(world, pos, BlockEntityType::Lectern);
   const BlockState cur = world.getBlock(pos);
   if (cur.is(Blocks::LECTERN))
     lecternSignalPageChange(world, pos, cur);
-  storageSetChanged(world, pos, BlockEntityType::Lectern);
   return true;
 }
 
@@ -2345,8 +2370,7 @@ TrialSpawnerConfig TrialSpawnerConfig::fromTag(const nbt::Tag &tag,
         weight = static_cast<int>(w->asNumber());
       entries.push_back({std::string(data->asStringView()), weight});
     }
-    if (!entries.empty())
-      config.lootTablesToEject = std::move(entries);
+    config.lootTablesToEject = std::move(entries);
   }
   if (const nbt::Tag *item = tag.get("items_to_drop_when_ominous");
       item && item->isString()) {
@@ -2671,8 +2695,9 @@ std::string TrialSpawnerBlockEntity::entityId() const {
 }
 
 void TrialSpawnerBlockEntity::overrideEntityToSpawn(std::string_view id) {
-  // `TrialSpawner.overrideEntityToSpawn`：`data.reset()` +
-  // `config.overrideEntity(type)`（normal/ominous 两份配置都换掉）。
+  // `TrialSpawner.overrideEntityToSpawn` + `FullConfig.overrideEntity` +
+  // `TrialSpawnerConfig.withSpawning`：只替换现有配置的 spawn_potentials，
+  // 保留其余自定义字段与战利品表并序列化成内联配置。
   registeredPlayers.clear();
   currentMobs.clear();
   totalMobsSpawned = 0;
@@ -2687,12 +2712,10 @@ void TrialSpawnerBlockEntity::overrideEntityToSpawn(std::string_view id) {
     entry.put("data", *spawnData);
     potentials.asList().push_back(std::move(entry));
   }
-  normalConfig = TrialSpawnerConfig::defaults(false);
   normalConfig.spawnPotentials = potentials;
-  ominousConfig = TrialSpawnerConfig::defaults(true);
   ominousConfig.spawnPotentials = std::move(potentials);
-  normalConfigTag.reset();
-  ominousConfigTag.reset();
+  normalConfigTag = normalConfig.toTag();
+  ominousConfigTag = ominousConfig.toTag();
 }
 
 bool TrialSpawnerBlockEntity::hasMobToSpawn() const {
@@ -3200,9 +3223,12 @@ void decoratedPotPreRemove(World &world, Pos pos, const BlockState &,
                            BlockEntity &be, bool dropItems) {
   auto &pot = static_cast<DecoratedPotBlockEntity &>(be);
   if (!dropItems) {
+    pot.lootTable.reset();
+    pot.lootTableSeed = 0;
     pot.item = {};
     return;
   }
+  unpackDecoratedPotLoot(world, pos, pot);
   if (pot.item.empty())
     return;
   world.spawnItem(pos, pot.item);
@@ -3274,7 +3300,10 @@ int chiseledBookshelfAnalogOutput(World &world, Pos pos, const BlockState &,
 int decoratedPotAnalogOutput(World &world, Pos pos, const BlockState &,
                              const BlockEntity &) {
   auto pot = decoratedPotEntityAt(world, pos);
-  return pot ? pot->comparatorSignal() : 0;
+  if (!pot)
+    return 0;
+  unpackDecoratedPotLoot(world, pos, *pot);
+  return pot->comparatorSignal();
 }
 
 int beehiveAnalogOutput(World &, Pos, const BlockState &state,
@@ -3704,6 +3733,57 @@ bool spawnerBlockEnabled(const World &world) {
   return world.rules.spawnerBlocksWork;
 }
 
+// 对应 `ServerLevel.tryAddFreshEntityWithPassengers`：整棵骑乘树预检 UUID 唯一性与
+// 可注册性，任一节点冲突时整棵拒绝，避免根实体落入世界而乘客丢失。
+bool tryAddFreshEntityWithPassengers(World &world,
+                                     const std::shared_ptr<Entity> &root) {
+  if (!root || root->isRemoved())
+    return false;
+  std::vector<std::shared_ptr<Entity>> tree;
+  std::set<const Entity *> seenPtrs;
+  auto collect = [&](auto &self, const std::shared_ptr<Entity> &node) -> bool {
+    if (!node || !seenPtrs.insert(node.get()).second)
+      return true;
+    if (node->isRemoved())
+      return false;
+    tree.push_back(node);
+    for (const auto &passenger : node->getPassengers()) {
+      if (passenger && !self(self, passenger))
+        return false;
+    }
+    return true;
+  };
+  if (!collect(collect, root))
+    return false;
+
+  constexpr std::array<std::int32_t, 4> kZeroUuid{};
+  std::set<std::array<std::int32_t, 4>> seenUuids;
+  for (const auto &node : tree) {
+    if (std::find(world.entities.begin(), world.entities.end(), node) !=
+        world.entities.end()) {
+      return false;
+    }
+    if (node->uuid != kZeroUuid) {
+      if (world.hasEntityUuid(node->uuid) || !seenUuids.insert(node->uuid).second)
+        return false;
+    }
+  }
+
+  std::vector<std::shared_ptr<Entity>> added;
+  added.reserve(tree.size());
+  for (const auto &node : tree) {
+    if (!world.addEntity(node)) {
+      for (auto it = added.rbegin(); it != added.rend(); ++it) {
+        if (*it)
+          (*it)->discard();
+      }
+      return false;
+    }
+    added.push_back(node);
+  }
+  return true;
+}
+
 } // namespace
 
 void spawnerTickServer(World &world, Pos pos, const BlockState &state,
@@ -3835,13 +3915,9 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
 
     // `level.tryAddFreshEntityWithPassengers(entity)` + levelEvent(2004) +
     // `GameEvent.ENTITY_PLACE`。
-    if (!world.addEntity(entity)) {
+    if (!tryAddFreshEntityWithPassengers(world, entity)) {
       spawnerDelay(world, pos, state, spawner);
       return;
-    }
-    for (const auto &passenger : entity->getPassengers()) {
-      if (passenger)
-        entity_codec::addEntityTreeToWorld(world, passenger);
     }
     world.levelEvent(2004, pos, 0);
     world.gameEvent(GameEventId::EntityPlace, spawnBlockPos,
@@ -3936,8 +4012,29 @@ void applyTrialSpawnerOminous(World &world, Pos pos, BlockState &state,
   world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_BECOME_OMINOUS, pos, 1);
   spawner.ominous = true;
   for (const auto &uuid : spawner.currentMobs) {
-    if (Entity *entity = findEntityByUuid(world, uuid))
+    if (Entity *entity = findEntityByUuid(world, uuid)) {
+      world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN_MOB_AT,
+                       entity->blockPosition(), 0);
+      if (auto *mob = dynamic_cast<Mob *>(entity)) {
+        for (EquipmentSlot slot :
+             {EquipmentSlot::MainHand, EquipmentSlot::OffHand,
+              EquipmentSlot::Feet, EquipmentSlot::Legs, EquipmentSlot::Chest,
+              EquipmentSlot::Head, EquipmentSlot::Body,
+              EquipmentSlot::Saddle}) {
+          ItemStack stack = mob->getItemBySlot(slot);
+          if (!stack.empty() && mob->dropChance(slot) > 1.0f) {
+            mob->setItemSlot(slot, ItemStack{});
+            mob->spawnAtLocation(world, stack);
+          }
+        }
+      }
       entity->discard();
+    }
+  }
+  if (spawner.ominousConfig.spawnPotentials &&
+      spawner.ominousConfig.spawnPotentials->isList() &&
+      !spawner.ominousConfig.spawnPotentials->asList().empty()) {
+    spawner.spawnData.reset();
   }
   spawner.totalMobsSpawned = 0;
   spawner.currentMobs.clear();
@@ -4017,10 +4114,19 @@ void tryDetectTrialPlayers(World &world, Pos pos, BlockState &state,
   }
 }
 
+// 对应 `TrialSpawner.canSpawnInLevel`。
+bool trialSpawnerCanSpawnInLevel(const World &world) noexcept {
+  if (!world.rules.spawnerBlocksWork)
+    return false;
+  if (world.difficulty == Difficulty::Peaceful)
+    return false;
+  return world.rules.spawnMobs;
+}
+
 std::optional<std::array<std::int32_t, 4>>
 spawnTrialSpawnerMob(World &world, Pos pos,
                      TrialSpawnerBlockEntity &spawner) {
-  if (!world.rules.spawnerBlocksWork)
+  if (!trialSpawnerCanSpawnInLevel(world))
     return std::nullopt;
   const auto &config = spawner.activeConfig();
   if (!spawner.spawnData && config.spawnPotentials) {
@@ -4079,12 +4185,8 @@ spawnTrialSpawnerMob(World &world, Pos pos,
     }
     mob->setPersistenceRequired();
   }
-  if (!world.addEntity(entity))
+  if (!tryAddFreshEntityWithPassengers(world, entity))
     return std::nullopt;
-  for (const auto &passenger : entity->getPassengers()) {
-    if (passenger)
-      entity_codec::addEntityTreeToWorld(world, passenger);
-  }
   const int flame = spawner.ominous ? 1 : 0;
   world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN, pos, flame);
   world.levelEvent(LevelEvents::PARTICLES_TRIAL_SPAWNER_SPAWN_MOB_AT,
@@ -4094,11 +4196,9 @@ spawnTrialSpawnerMob(World &world, Pos pos,
   return entity->uuid;
 }
 
-// 对应 `TrialSpawner.ejectReward`。若战利品表未载入（测试/精简数据世界），
-// 回退到试炼钥匙，保证 FSM 的「弹射奖励」阶段仍有可观测产物；这一回退在
-// 原版不存在，属于 TuffMC 在缺失 loot 数据时的确定性兜底。
+// 对应 `TrialSpawner.ejectReward`：只弹射战利品表实际产物；空结果不弹射、不发 3014。
 void ejectTrialSpawnerReward(World &world, Pos pos,
-                             TrialSpawnerBlockEntity &spawner,
+                             TrialSpawnerBlockEntity &,
                              std::string_view lootTableId) {
   std::vector<ItemStack> loot;
   if (const LootTable *table = world.lootTables().find(lootTableId)) {
@@ -4106,16 +4206,14 @@ void ejectTrialSpawnerReward(World &world, Pos pos,
     params.world = &world;
     params.origin = Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
     loot = table->getRandomItems(params);
+    loot.erase(std::remove_if(loot.begin(), loot.end(),
+                              [](const ItemStack &s) { return s.empty(); }),
+               loot.end());
   }
-  if (loot.empty()) {
-    loot.push_back(itemStack(spawner.ominous ? "minecraft:ominous_trial_key"
-                                             : "minecraft:trial_key",
-                             1));
-  }
+  if (loot.empty())
+    return;
   const Vec3 dropPos{pos.x + 0.5, pos.y + 1.1, pos.z + 0.5};
   for (ItemStack &stack : loot) {
-    if (stack.empty())
-      continue;
     auto itemEntity =
         std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
     itemEntity->pickupDelay = 10;
@@ -4149,7 +4247,7 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
                                         BlockState &state,
                                         TrialSpawnerBlockEntity &spawner) {
   const TrialSpawnerState current = trialSpawnerStateOf(state);
-  const bool spawnerBlocksWork = world.rules.spawnerBlocksWork;
+  const bool canSpawn = trialSpawnerCanSpawnInLevel(world);
   switch (current) {
   case TrialSpawnerState::Inactive:
     // `INACTIVE`：有可生成生物（nextSpawnData 或 spawn_potentials）才进入
@@ -4157,7 +4255,7 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
     return spawner.hasMobToSpawn() ? TrialSpawnerState::WaitingForPlayers
                                    : TrialSpawnerState::Inactive;
   case TrialSpawnerState::WaitingForPlayers: {
-    if (!spawnerBlocksWork) {
+    if (!canSpawn) {
       resetTrialSpawnerStatistics(spawner);
       return current;
     }
@@ -4168,7 +4266,7 @@ TrialSpawnerState tickTrialSpawnerState(World &world, Pos pos,
                                              : TrialSpawnerState::Active;
   }
   case TrialSpawnerState::Active: {
-    if (!spawnerBlocksWork) {
+    if (!canSpawn) {
       resetTrialSpawnerStatistics(spawner);
       return TrialSpawnerState::WaitingForPlayers;
     }
@@ -4357,13 +4455,6 @@ bool vaultBoolProperty(const BlockState &state, std::string_view name) {
   return state.getView(name, "false") == "true";
 }
 
-// 缺失战利品表数据（测试世界 / 精简数据包）时使用的确定性兜底：
-// 原版 `LootTable.getRandomItems` 返回空列表就不会解锁；这里给 vault 一个
-// 可观测的产物，避免 FSM 卡在 `unlocking`。该兜底不属于 26.1 行为。
-ItemStack vaultFallbackLootItem(bool ominous) {
-  return itemStack(ominous ? "minecraft:diamond" : "minecraft:emerald", 1);
-}
-
 const LootTable *vaultLootTable(World &world, std::string_view id) {
   if (id.empty())
     return nullptr;
@@ -4391,11 +4482,11 @@ std::vector<ItemStack> vaultRollLoot(World &world, Pos pos,
   return loot;
 }
 
-// `VaultBlockEntity.Server.cycleDisplayItemFromLootTable`：ACTIVE 时按
+// `VaultBlockEntity.Server.cycleDisplayItemFromLootTable`：ACTIVE 且配置有钥匙时按
 // `override_loot_table_to_display` 优先的 loot table 轮换展示物品。
 bool vaultCycleDisplayItem(World &world, Pos pos, VaultBlockEntity &vault,
-                           VaultState state, bool ominous) {
-  if (state != VaultState::Active) {
+                           VaultState state, bool /*ominous*/) {
+  if (state != VaultState::Active || vault.config.keyItem.empty()) {
     if (!vault.sharedData.displayItem.empty()) {
       vault.sharedData.displayItem = ItemStack{};
       return true;
@@ -4410,8 +4501,6 @@ bool vaultCycleDisplayItem(World &world, Pos pos, VaultBlockEntity &vault,
   if (!results.empty()) {
     display = results[static_cast<std::size_t>(
         world.random.nextInt(static_cast<int>(results.size())))];
-  } else {
-    display = vaultFallbackLootItem(ominous);
   }
   if (vault.sharedData.displayItem == display)
     return false;
@@ -4565,12 +4654,12 @@ VaultConfig VaultConfig::fromTag(const nbt::Tag &tag) {
       readVaultDouble(tag, "activation_range", config.activationRange);
   config.deactivationRange =
       readVaultDouble(tag, "deactivation_range", config.deactivationRange);
-  config.keyItem = defaults().keyItem;
+  // `ItemStack.lenientOptionalFieldOf("key_item")`：存在 `config` 但省略 `key_item`
+  // 时解码为空物品（禁用奖励）；只有整个 `config` 键缺失时才用 `VaultConfig::defaults()`。
+  config.keyItem = ItemStack{};
   if (const nbt::Tag *key = tag.get("key_item")) {
     if (auto decoded = decodeItemStackField(*key))
       config.keyItem = std::move(*decoded);
-    else
-      config.keyItem = ItemStack{};
   }
   config.overrideLootTableToDisplay.reset();
   if (const nbt::Tag *override = tag.get("override_loot_table_to_display");
@@ -4952,15 +5041,18 @@ bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
 
   std::vector<ItemStack> items = vaultRollLoot(
       world, pos, vault->config.lootTable, player);
-  if (items.empty()) {
-    // 缺失战利品表数据的确定性兜底（见 vaultFallbackLootItem 注释）。
-    items.push_back(vaultFallbackLootItem(ominous));
-  }
+  // 对应 `VaultBlockEntity.Server.tryInsertKey`：空结果不扣钥匙、不解锁、不记名。
+  if (items.empty())
+    return true;
 
   // `stackToInsert.consume(config.keyItem().getCount(), player)`：非创造模式
-  // 才消耗；交互层通过 `consumeHeldItem` 交给调用方扣减。
-  if (!ctx.creative && ctx.consumeHeldItem)
-    *ctx.consumeHeldItem = true;
+  // 才消耗；交互层通过 `consumeHeldItem` / `consumeHeldCount` 按配置数量扣减。
+  if (!ctx.creative) {
+    if (ctx.consumeHeldItem)
+      *ctx.consumeHeldItem = true;
+    if (ctx.consumeHeldCount)
+      *ctx.consumeHeldCount = key.count;
+  }
 
   vault->serverData.setItemsToEject(std::move(items));
   vault->sharedData.displayItem = vault->serverData.nextItemToEject();
@@ -6891,6 +6983,7 @@ bool decoratedPotUseItemOn(World &world, Pos pos, const BlockState &state,
   const ItemStack *held = heldOf(ctx);
   if (!held)
     return false;
+  unpackDecoratedPotLoot(world, pos, *pot);
   // `!itemStack.isEmpty() && (potItem.isEmpty() ||
   //   ItemStack.isSameItemSameComponents(potItem, itemStack) &&
   //   potItem.getCount() < potItem.getMaxStackSize())`
@@ -7284,13 +7377,27 @@ BlockState beehiveUpdateShape(World &world, Pos pos, const BlockState &state,
   return state;
 }
 
+bool isBeehiveEmergencyExplosionSource(const Entity *source) noexcept {
+  if (!source)
+    return false;
+  const std::string_view id = source->typeName();
+  return id == "minecraft:tnt" || id == "minecraft:creeper" ||
+         id == "minecraft:wither_skull" || id == "minecraft:wither" ||
+         id == "minecraft:tnt_minecart";
+}
+
 void beehiveOnExplosionHit(World &world, Pos pos, const BlockState &state,
                            const ExplosionHitContext &ctx) {
   auto hive = beehiveEntityAt(world, pos);
+  if (hive && !state.isAir() &&
+      ctx.interaction == ExplosionBlockInteraction::Destroy &&
+      isBeehiveEmergencyExplosionSource(ctx.sourceEntity)) {
+    hive->emptyAllLivingFromHive(world, pos, state, nullptr,
+                                 BeeReleaseStatus::Emergency);
+  }
   defaultExplosionDestroy(world, pos, state, ctx);
   if (hive) {
-    hive->angerNearbyBees(world, pos,
-                          dynamic_cast<LivingEntity *>(ctx.sourceEntity));
+    hive->angerNearbyBees(world, pos, nullptr);
   }
 }
 
@@ -7352,13 +7459,11 @@ bool trialSpawnerUseItemOn(World &world, Pos pos, const BlockState &state,
   if (!world.rules.spawnerBlocksWork)
     return false;
   spawner->overrideEntityToSpawn(typeId);
-  // `overrideEntityToSpawn` 把状态置为 INACTIVE；下一次 tick 的 INACTIVE 分支
-  // 会因 nextSpawnData 非空转到 WAITING_FOR_PLAYERS。这里直接落到目标状态，
-  // 与「刷怪蛋后一 tick 的稳定态」一致。
+  // 对应 `TrialSpawner.overrideEntityToSpawn`：先置为 `inactive`，由下一次
+  // 状态机刻自行转入 `waiting_for_players`。
   BlockState updated =
       state.with(PropertyKind::TrialSpawnerState,
-                 static_cast<std::uint8_t>(
-                     TrialSpawnerState::WaitingForPlayers));
+                 static_cast<std::uint8_t>(TrialSpawnerState::Inactive));
   world.setBlock(pos, updated, 3);
   spawner->cachedState = updated;
   storageSetChanged(world, pos, BlockEntityType::TrialSpawner);
@@ -8402,6 +8507,8 @@ float wrapDegrees360(double deg) noexcept {
 void placeBlockEntityFromStructureNbt(World &world, Pos dstPos,
                                       const BlockState &state,
                                       const nbt::Tag &savedBeNbt) {
+  if (!state.block().hasBlockEntity())
+    return;
   nbt::Tag patch = savedBeNbt;
   if (!patch.isCompound())
     return;
@@ -8685,12 +8792,25 @@ bool loadWorldStructureTemplate(World &world,
   if (!rich)
     return false;
 
-  if (opts.outAuthor && !rich->author.empty())
+  if (opts.outAuthor)
     *opts.outAuthor = rich->author;
   if (opts.outSize)
     *opts.outSize = rich->size;
   if (!opts.placeBlocks)
     return true;
+
+  struct PlacedStructureBlock {
+    Pos pos;
+    bool hasNbt = false;
+  };
+  std::vector<PlacedStructureBlock> placed;
+  placed.reserve(rich->blocks.size());
+  int minX = std::numeric_limits<int>::max();
+  int minY = std::numeric_limits<int>::max();
+  int minZ = std::numeric_limits<int>::max();
+  int maxX = std::numeric_limits<int>::min();
+  int maxY = std::numeric_limits<int>::min();
+  int maxZ = std::numeric_limits<int>::min();
 
   Random random(opts.seed);
   for (const RichStructureBlock &saved : rich->blocks) {
@@ -8708,9 +8828,106 @@ bool loadWorldStructureTemplate(World &world,
     const Pos dstPos{opts.origin.x + transformed.x,
                      opts.origin.y + transformed.y,
                      opts.origin.z + transformed.z};
-    world.setBlock(dstPos, state, opts.setBlockFlags);
-    if (saved.nbt && saved.nbt->isCompound())
-      placeBlockEntityFromStructureNbt(world, dstPos, state, *saved.nbt);
+    const bool hasNbt = saved.nbt && saved.nbt->isCompound();
+    if (hasNbt) {
+      // `StructureTemplate.placeInWorld`: 先以抑制掉落的 BARRIER(820) 清除原方块实体，
+      // 防止原容器掉落物撒出，也保证同状态容器的 setBlock 能返回 true 并重新加载 NBT。
+      world.setBlock(dstPos, Blocks::BARRIER.defaultState(), 820);
+    }
+    if (world.setBlock(dstPos, state, opts.setBlockFlags)) {
+      minX = std::min(minX, dstPos.x);
+      minY = std::min(minY, dstPos.y);
+      minZ = std::min(minZ, dstPos.z);
+      maxX = std::max(maxX, dstPos.x);
+      maxY = std::max(maxY, dstPos.y);
+      maxZ = std::max(maxZ, dstPos.z);
+      placed.push_back(PlacedStructureBlock{dstPos, hasNbt});
+      if (hasNbt)
+        placeBlockEntityFromStructureNbt(world, dstPos, state, *saved.nbt);
+    }
+  }
+
+  const bool knownShape = opts.knownShape || ((opts.setBlockFlags & 16) != 0);
+  if (minX <= maxX) {
+    if (!knownShape) {
+      // `StructureTemplate.updateShapeAtEdge`：沿已放置体素的边界面对双侧执行 updateShape。
+      const int sx = maxX - minX + 1;
+      const int sy = maxY - minY + 1;
+      const int sz = maxZ - minZ + 1;
+      const std::size_t total = static_cast<std::size_t>(sx) *
+                                static_cast<std::size_t>(sy) *
+                                static_cast<std::size_t>(sz);
+      std::vector<std::uint8_t> filled(total, 0);
+      auto cellIndex = [&](int x, int y, int z) -> std::size_t {
+        return (static_cast<std::size_t>(y) * static_cast<std::size_t>(sz) +
+                static_cast<std::size_t>(z)) *
+                   static_cast<std::size_t>(sx) +
+               static_cast<std::size_t>(x);
+      };
+      auto isFilled = [&](int x, int y, int z) -> bool {
+        if (x < 0 || x >= sx || y < 0 || y >= sy || z < 0 || z >= sz)
+          return false;
+        return filled[cellIndex(x, y, z)] != 0;
+      };
+      for (const PlacedStructureBlock &entry : placed) {
+        filled[cellIndex(entry.pos.x - minX, entry.pos.y - minY,
+                         entry.pos.z - minZ)] = 1;
+      }
+      constexpr std::array<Direction, 6> kDirs{
+          Direction::Down,  Direction::Up,   Direction::North,
+          Direction::South, Direction::West, Direction::East};
+      const auto updateEdgeShape = [&](Pos p, const BlockState &st,
+                                       Direction dir, Pos np,
+                                       const BlockState &nb) -> BlockState {
+        if (st.isAir())
+          return st;
+        if (st.block().isWaterloggedHost() && st.getView("waterlogged") == "true")
+          world.scheduleFluidTick(p, FluidRef(Fluids::water()),
+                                  Fluids::water().tickDelay());
+        return st.block().updateShape(world, p, st, dir, np, nb);
+      };
+      const int edgeFlags = opts.setBlockFlags & ~1;
+      for (int y = 0; y < sy; ++y) {
+        for (int z = 0; z < sz; ++z) {
+          for (int x = 0; x < sx; ++x) {
+            if (!isFilled(x, y, z))
+              continue;
+            const Pos pos{minX + x, minY + y, minZ + z};
+            for (Direction dir : kDirs) {
+              const Pos nPos = pos.relative(dir);
+              if (isFilled(nPos.x - minX, nPos.y - minY, nPos.z - minZ))
+                continue;
+              const BlockState curState = world.getBlock(pos);
+              const BlockState neighborState = world.getBlock(nPos);
+              const BlockState newState =
+                  updateEdgeShape(pos, curState, dir, nPos, neighborState);
+              if (!(curState == newState))
+                world.setBlock(pos, newState, edgeFlags);
+              const BlockState newNeighborState = updateEdgeShape(
+                  nPos, neighborState, opposite(dir), pos, newState);
+              if (!(neighborState == newNeighborState))
+                world.setBlock(nPos, newNeighborState, edgeFlags);
+            }
+          }
+        }
+      }
+    }
+
+    for (const PlacedStructureBlock &entry : placed) {
+      const Pos blockPos = entry.pos;
+      if (!knownShape) {
+        const BlockState curState = world.getBlock(blockPos);
+        const BlockState newState =
+            world.updateFromNeighbourShapes(blockPos, curState);
+        if (!(curState == newState))
+          world.setBlock(blockPos, newState, (opts.setBlockFlags & ~1) | 16);
+        world.updateNeighborsAt(blockPos, BlockRef(newState.block()));
+      }
+      if (entry.hasNbt) {
+        if (auto be = world.getBlockEntity(blockPos))
+          storageSetChanged(world, blockPos, be->type);
+      }
+    }
   }
 
   if (!opts.ignoreEntities) {
@@ -8754,6 +8971,7 @@ bool StructureBlockEntity::loadStructure(World &world, Pos blockPos,
   opts.centeredRotation = false;
   opts.ignoreEntities = ignoreEntities;
   opts.placeBlocks = placeBlocks;
+  opts.knownShape = strict;
   opts.integrity = integrity;
   opts.seed = seed;
   opts.setBlockFlags = 2 | (strict ? 816 : 0);
@@ -8765,6 +8983,27 @@ bool StructureBlockEntity::loadStructure(World &world, Pos blockPos,
   if (placeBlocks)
     world.notifyBlockEntityUpdate(blockPos);
   return true;
+}
+
+bool StructureBlockEntity::placeStructureIfSameSize(World &world,
+                                                    Pos blockPos) {
+  if (mode != StructureMode::Load || structureName.empty())
+    return false;
+  StructureLoadOptions probeOpts;
+  probeOpts.name = structureName;
+  probeOpts.placeBlocks = false;
+  std::string probedAuthor;
+  Pos probedSize{};
+  probeOpts.outAuthor = &probedAuthor;
+  probeOpts.outSize = &probedSize;
+  if (!loadWorldStructureTemplate(world, probeOpts))
+    return false;
+  if (probedSize == structureSize)
+    return loadStructure(world, blockPos, true);
+  author = std::move(probedAuthor);
+  structureSize = probedSize;
+  storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);
+  return false;
 }
 
 std::shared_ptr<StructureBlockEntity> structureBlockEntityAt(const World &world,

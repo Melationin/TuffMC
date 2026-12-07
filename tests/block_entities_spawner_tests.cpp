@@ -4,10 +4,17 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
+#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
+#include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -435,6 +442,530 @@ void testNotSkeletonType() {
   assert(desc.create != nullptr);
 }
 
+// 8. P0 回归断言（覆盖 S3D-P0-1/2/3/5/6/7/8/9/10/11/16/17/18 与 S3B-P0-5）。
+void testSignFilteredListEncoding() {
+  // S3D-P0-1: messages 全为字符串、filtered_messages 含样式 compound 时独立编码。
+  SignTextData text;
+  text.setLiteralMessages({"plain0", "plain1", "plain2", "plain3"});
+  nbt::Tag styled = nbt::Tag::makeCompound();
+  styled.put("text", nbt::Tag::makeString("filtered_styled"));
+  styled.put("color", nbt::Tag::makeString("red"));
+  text.filteredMessages[1] = styled;
+
+  const nbt::Tag encoded = text.toTag();
+  const nbt::Tag *rawMsgs = encoded.get("messages");
+  const nbt::Tag *filtMsgs = encoded.get("filtered_messages");
+  assert(rawMsgs && rawMsgs->isList() && rawMsgs->listElementType() == 8);
+  assert(filtMsgs && filtMsgs->isList() && filtMsgs->listElementType() == 10);
+  assert(filtMsgs->asList()[0].isCompound() &&
+         filtMsgs->asList()[0].get("")->asStringView() == "plain0");
+  assert(filtMsgs->asList()[1].isCompound() &&
+         filtMsgs->asList()[1].get("text")->asStringView() == "filtered_styled" &&
+         filtMsgs->asList()[1].get("color")->asStringView() == "red");
+
+  const SignTextData reloaded = SignTextData::fromTag(encoded);
+  assert(reloaded.messages[0].isString() &&
+         reloaded.messages[0].asStringView() == "plain0");
+  assert(reloaded.filteredMessages[0].isString() &&
+         reloaded.filteredMessages[0].asStringView() == "plain0");
+  assert(reloaded.filteredMessages[1].isCompound() &&
+         reloaded.filteredMessages[1].get("text")->asStringView() ==
+             "filtered_styled");
+  assert(nbtEqual(encoded, reloaded.toTag()));
+}
+
+void testDecodeItemsListDefaultSlotZero() {
+  // S3D-P0-2: 省略 Slot 时按 ItemStackWithSlot.CODEC 缺省为槽位 0。
+  nbt::Tag root = nbt::Tag::makeCompound();
+  nbt::Tag items = nbt::Tag::makeList(10);
+  nbt::Tag entry = nbt::Tag::makeCompound();
+  entry.put("id", nbt::Tag::makeString("minecraft:apple"));
+  entry.put("count", nbt::Tag::makeInt(3));
+  items.asList().push_back(std::move(entry));
+  root.put("Items", std::move(items));
+
+  std::vector<ItemStack> decoded(4);
+  decodeItemsList(root, decoded);
+  assert(decoded[0].is(Items::APPLE) && decoded[0].count == 3);
+  assert(decoded[1].empty());
+}
+
+void testDecoratedPotUnpackLoot() {
+  // S3D-P0-3: 未打开的战利品陶罐在比较器读取、玩家放入、破坏掉落时都会先解包并清 LootTable。
+  auto registry = std::make_shared<LootTableRegistry>();
+  std::string err;
+  const bool ok = registry->loadSingleJson(
+      "test:pot_loot",
+      R"({"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]})",
+      err);
+  assert(ok);
+
+  // 1) analogOutput 解包
+  {
+    World world;
+    world.setLootTables(registry);
+    world.loadChunk(0, 0);
+    const Pos pos{2, 64, 2};
+    world.setBlock(pos, Blocks::DECORATED_POT.defaultState(), 2);
+    auto pot = decoratedPotEntityAt(world, pos);
+    assert(pot != nullptr);
+    pot->lootTable = "test:pot_loot";
+    const int sig = Blocks::DECORATED_POT.getAnalogOutputSignal(
+        world, pos, world.getBlock(pos), Direction::North);
+    assert(sig > 0);
+    assert(!pot->lootTable.has_value());
+    assert(pot->item.is(Items::EMERALD));
+  }
+
+  // 2) useItemOn 先解包，再按解包后的物品判定是否可堆叠并保存
+  {
+    World world;
+    world.setLootTables(registry);
+    world.loadChunk(0, 0);
+    const Pos pos{3, 64, 2};
+    world.setBlock(pos, Blocks::DECORATED_POT.defaultState(), 2);
+    auto pot = decoratedPotEntityAt(world, pos);
+    assert(pot != nullptr);
+    pot->lootTable = "test:pot_loot";
+
+    ItemStack stick = itemStack("minecraft:stick", 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &stick;
+    bool consumed = false;
+    ctx.consumeHeldItem = &consumed;
+    assert(!Blocks::DECORATED_POT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(!consumed);
+    assert(!pot->lootTable.has_value());
+    assert(pot->item.is(Items::EMERALD) && pot->item.count == 1);
+
+    ItemStack emerald = itemStack("minecraft:emerald", 1);
+    ctx.heldItem = &emerald;
+    assert(Blocks::DECORATED_POT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(consumed);
+    assert(pot->item.is(Items::EMERALD) && pot->item.count == 2);
+    const nbt::Tag saved = saveBlockEntityWithId(*pot);
+    assert(saved.get("LootTable") == nullptr);
+    assert(saved.get("item") != nullptr);
+  }
+
+  // 3) preRemove 破坏掉落时解包并掉出战利品
+  {
+    World world;
+    world.setLootTables(registry);
+    world.loadChunk(0, 0);
+    const Pos pos{4, 64, 2};
+    world.setBlock(pos, Blocks::DECORATED_POT.defaultState(), 2);
+    auto pot = decoratedPotEntityAt(world, pos);
+    assert(pot != nullptr);
+    pot->lootTable = "test:pot_loot";
+    world.setBlock(pos, Blocks::AIR.defaultState(), 2);
+    bool foundEmerald = false;
+    for (const auto &ent : world.entities) {
+      if (ent && !ent->isRemoved() && ent->isItemEntity()) {
+        const auto *ie = static_cast<const ItemEntity *>(ent.get());
+        if (ie->item.is(Items::EMERALD))
+          foundEmerald = true;
+      }
+    }
+    assert(foundEmerald);
+  }
+}
+
+void testVaultP0Fixes() {
+  // S3D-P0-5: 省略 config 时默认 trial_key；存在 config 且省略 key_item 时为空钥匙并可无损往返。
+  {
+    const BlockState vaultState = Blocks::VAULT.defaultState();
+    nbt::Tag absent = nbt::Tag::makeCompound();
+    absent.put("id", nbt::Tag::makeString("minecraft:vault"));
+    auto defaultVault = blockEntityCast<VaultBlockEntity>(
+        loadBlockEntityFromNbt(absent, vaultState));
+    assert(defaultVault && defaultVault->config.keyItem.is(Items::TRIAL_KEY));
+
+    nbt::Tag keyless = nbt::Tag::makeCompound();
+    keyless.put("id", nbt::Tag::makeString("minecraft:vault"));
+    keyless.put("config", nbt::Tag::makeCompound());
+    auto loadedKeyless = blockEntityCast<VaultBlockEntity>(
+        loadBlockEntityFromNbt(keyless, vaultState));
+    assert(loadedKeyless && loadedKeyless->config.keyItem.empty());
+
+    const nbt::Tag savedKeyless = saveBlockEntityWithId(*loadedKeyless);
+    assert(savedKeyless.get("config") != nullptr);
+    assert(savedKeyless.get("config")->get("key_item") == nullptr);
+    auto reloadedKeyless = blockEntityCast<VaultBlockEntity>(
+        loadBlockEntityFromNbt(savedKeyless, vaultState));
+    assert(reloadedKeyless && reloadedKeyless->config.keyItem.empty());
+  }
+
+  // S3D-P0-6 & S3D-P0-7: 多物品钥匙按配置数量扣减；空战利品表不合成回退、不扣钥匙、不解锁、不记名。
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:vault_reward",
+        R"({"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:gold_ingot"}]}]})",
+        err));
+    assert(registry->loadSingleJson(
+        "test:vault_empty", R"({"type":"minecraft:chest","pools":[]})", err));
+
+    World world;
+    world.setLootTables(registry);
+    world.loadChunk(0, 0);
+    const Pos pos{5, 64, 5};
+    const BlockState activeState = Blocks::VAULT.defaultState().with(
+        PropertyKind::VaultState, static_cast<std::uint8_t>(VaultState::Active));
+    world.setBlock(pos, activeState, 2);
+    auto vault = vaultEntityAt(world, pos);
+    assert(vault != nullptr);
+    vault->config.keyItem = itemStack("minecraft:trial_key", 3);
+    vault->config.lootTable = "test:vault_empty";
+
+    auto player = spawnPlayer(world, Vec3{5.5, 64.0, 6.5}, "VaultTester");
+    player->creative = false;
+    player->spectator = false;
+    ItemStack keys = itemStack("minecraft:trial_key", 5);
+    BlockUseContext ctx;
+    ctx.heldItem = &keys;
+    ctx.creative = false;
+    ctx.sourceEntity = player.get();
+    bool consumed = false;
+    int consumeCount = 0;
+    ctx.consumeHeldItem = &consumed;
+    ctx.consumeHeldCount = &consumeCount;
+
+    assert(Blocks::VAULT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(!consumed && consumeCount == 0);
+    assert(vaultStateOf(world.getBlock(pos)) == VaultState::Active);
+    assert(vault->serverData.rewardedPlayers.empty());
+    assert(vault->serverData.itemsToEject.empty());
+
+    vault->config.lootTable = "test:vault_reward";
+    assert(Blocks::VAULT.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(consumed && consumeCount == 3);
+    assert(vaultStateOf(world.getBlock(pos)) == VaultState::Unlocking);
+    assert(vault->serverData.rewardedPlayers.size() == 1);
+    assert(vault->serverData.itemsToEject.size() == 1 &&
+           vault->serverData.itemsToEject[0].is(Items::GOLD_INGOT));
+  }
+}
+
+void testTrialSpawnerP0Fixes() {
+  // S3D-P0-8: 显式空 loot_tables_to_eject 与省略区分；空战利品不合成钥匙。
+  {
+    nbt::Tag emptyTables = nbt::Tag::makeCompound();
+    emptyTables.put("loot_tables_to_eject", nbt::Tag::makeList(10));
+    const TrialSpawnerConfig cfgEmpty =
+        TrialSpawnerConfig::fromTag(emptyTables, false);
+    assert(cfgEmpty.lootTablesToEject.empty());
+
+    const TrialSpawnerConfig cfgOmitted =
+        TrialSpawnerConfig::fromTag(nbt::Tag::makeCompound(), false);
+    assert(!cfgOmitted.lootTablesToEject.empty());
+
+    // 空战利品表弹射不得合成试炼钥匙。
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:trial_empty", R"({"type":"minecraft:empty","pools":[]})", err));
+    World world;
+    world.setLootTables(registry);
+    world.loadChunk(0, 0);
+    const Pos pos{4, 64, 4};
+    world.setBlock(
+        pos,
+        Blocks::TRIAL_SPAWNER.defaultState().with(
+            PropertyKind::TrialSpawnerState,
+            static_cast<std::uint8_t>(TrialSpawnerState::EjectingReward)),
+        2);
+    auto ts = trialSpawnerEntityAt(world, pos);
+    assert(ts != nullptr);
+    ts->registeredPlayers.push_back(std::array<std::int32_t, 4>{1, 2, 3, 4});
+    ts->ejectingLootTable = "test:trial_empty";
+    ts->cooldownEndsAt = 0;
+    blockEntityTypeDesc(BlockEntityType::TrialSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *ts);
+    int droppedItems = 0;
+    for (const auto &ent : world.entities) {
+      if (ent && !ent->isRemoved() && ent->isItemEntity())
+        ++droppedItems;
+    }
+    assert(droppedItems == 0);
+  }
+
+  // S3D-P0-9: Peaceful 与 spawnMobs=false 门控试炼状态机并重置统计。
+  {
+    World world;
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    const Pos pos{8, 64, 8};
+    world.setBlock(
+        pos,
+        Blocks::TRIAL_SPAWNER.defaultState().with(
+            PropertyKind::TrialSpawnerState,
+            static_cast<std::uint8_t>(TrialSpawnerState::WaitingForPlayers)),
+        2);
+    auto ts = trialSpawnerEntityAt(world, pos);
+    assert(ts != nullptr);
+    ts->overrideEntityToSpawn("minecraft:zombie");
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "TrialPlayer");
+    player->creative = false;
+    player->spectator = false;
+    const auto &desc = blockEntityTypeDesc(BlockEntityType::TrialSpawner);
+
+    world.setDifficulty(Difficulty::Peaceful);
+    for (int i = 0; i < 25; ++i) {
+      world.setGameTime(world.gameTime() + 1);
+      desc.tickServer(world, pos, world.getBlock(pos), *ts);
+    }
+    assert(trialSpawnerStateOf(world.getBlock(pos)) ==
+           TrialSpawnerState::WaitingForPlayers);
+    assert(ts->registeredPlayers.empty());
+
+    world.setDifficulty(Difficulty::Normal);
+    WorldGameRules rules;
+    rules.spawnMobs = false;
+    world.applyGameRules(rules);
+    world.setBlock(
+        pos,
+        Blocks::TRIAL_SPAWNER.defaultState().with(
+            PropertyKind::TrialSpawnerState,
+            static_cast<std::uint8_t>(TrialSpawnerState::Active)),
+        2);
+    ts->registeredPlayers.push_back(player->uuid);
+    ts->totalMobsSpawned = 2;
+    desc.tickServer(world, pos, world.getBlock(pos), *ts);
+    assert(trialSpawnerStateOf(world.getBlock(pos)) ==
+           TrialSpawnerState::WaitingForPlayers);
+    assert(ts->registeredPlayers.empty() && ts->totalMobsSpawned == 0);
+  }
+
+  // S3D-P0-16: 刷怪蛋点击只替换 spawnPotentials，保留自定义配置并进入 inactive。
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos pos{4, 64, 4};
+    world.setBlock(
+        pos,
+        Blocks::TRIAL_SPAWNER.defaultState().with(
+            PropertyKind::TrialSpawnerState,
+            static_cast<std::uint8_t>(TrialSpawnerState::Active)),
+        2);
+    auto ts = trialSpawnerEntityAt(world, pos);
+    assert(ts != nullptr);
+    ts->normalConfig.spawnRange = 7;
+    ts->normalConfig.totalMobs = 11.0f;
+    ts->normalConfig.ticksBetweenSpawn = 15;
+    ts->normalConfig.lootTablesToEject = {{"test:custom_reward", 5}};
+    ts->normalConfig.itemsToDropWhenOminous = "test:custom_ominous_items";
+    ts->ominousConfig.spawnRange = 9;
+    ts->ominousConfig.lootTablesToEject = {{"test:custom_ominous_reward", 3}};
+
+    ItemStack egg = itemStack("minecraft:skeleton_spawn_egg", 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &egg;
+    ctx.creative = false;
+    bool consumed = false;
+    ctx.consumeHeldItem = &consumed;
+    assert(Blocks::TRIAL_SPAWNER.useItemOn(world, pos, world.getBlock(pos), ctx));
+    assert(consumed);
+    assert(trialSpawnerStateOf(world.getBlock(pos)) ==
+           TrialSpawnerState::Inactive);
+    assert(ts->normalConfig.spawnRange == 7);
+    assert(ts->normalConfig.totalMobs == 11.0f);
+    assert(ts->normalConfig.ticksBetweenSpawn == 15);
+    assert(ts->normalConfig.lootTablesToEject.size() == 1 &&
+           ts->normalConfig.lootTablesToEject[0].id == "test:custom_reward");
+    assert(ts->normalConfig.itemsToDropWhenOminous ==
+           "test:custom_ominous_items");
+    assert(ts->ominousConfig.spawnRange == 9);
+    assert(ts->normalConfigTag.has_value() && ts->ominousConfigTag.has_value());
+    assert(ts->entityId() == "minecraft:skeleton");
+  }
+
+  // S3D-P0-18: 转入 ominous 时先掉落已追踪生物的保留装备（dropChance > 1.0f），再 discard。
+  {
+    World world;
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    const Pos pos{8, 64, 8};
+    world.setBlock(
+        pos,
+        Blocks::TRIAL_SPAWNER.defaultState().with(
+            PropertyKind::TrialSpawnerState,
+            static_cast<std::uint8_t>(TrialSpawnerState::Active)),
+        2);
+    auto ts = trialSpawnerEntityAt(world, pos);
+    assert(ts != nullptr);
+    ts->overrideEntityToSpawn("minecraft:zombie");
+    auto mob = createMob(world, "minecraft:zombie");
+    assert(mob != nullptr);
+    mob->setPos(Vec3{8.5, 64.0, 10.5});
+    mob->setItemSlot(EquipmentSlot::MainHand,
+                     itemStack("minecraft:diamond_sword", 1));
+    mob->setGuaranteedDrop(EquipmentSlot::MainHand);
+    mob->setItemSlot(EquipmentSlot::Head,
+                     itemStack("minecraft:iron_helmet", 1));
+    // 默认 0.085f（非保留装备）不应掉落。
+    world.addEntity(mob);
+    ts->currentMobs.push_back(mob->uuid);
+
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "OmenPlayer");
+    player->creative = false;
+    player->spectator = false;
+    assert(player->addEffect(MobEffectInstance(MobEffectId::TrialOmen, 200, 0)));
+    const auto &desc = blockEntityTypeDesc(BlockEntityType::TrialSpawner);
+    for (int i = 0; i < 25 && !ts->ominous; ++i) {
+      world.setGameTime(world.gameTime() + 1);
+      desc.tickServer(world, pos, world.getBlock(pos), *ts);
+    }
+    assert(ts->ominous);
+    assert(mob->isRemoved());
+    bool droppedSword = false;
+    bool droppedHelmet = false;
+    for (const auto &ent : world.entities) {
+      if (!ent || ent->isRemoved() || !ent->isItemEntity())
+        continue;
+      const auto *ie = static_cast<const ItemEntity *>(ent.get());
+      if (ie->item.is(Items::DIAMOND_SWORD))
+        droppedSword = true;
+      if (ie->item.is(Items::IRON_HELMET))
+        droppedHelmet = true;
+    }
+    assert(droppedSword);
+    assert(!droppedHelmet);
+  }
+}
+
+void testBeehiveExplosionAndLecternOrder() {
+  // S3D-P0-10 / S3B-P0-5: TNT 爆炸摧毁蜂箱前紧急释放其中的蜜蜂。
+  {
+    World world;
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    const Pos hivePos{8, 64, 8};
+    world.setBlock(hivePos, Blocks::BEEHIVE.defaultState(), 2);
+    auto hive = beehiveEntityAt(world, hivePos);
+    assert(hive != nullptr);
+    auto bee = std::make_shared<Bee>();
+    bee->setPos(Vec3{8.5, 65.0, 8.5});
+    assert(hive->addOccupant(world, hivePos, *bee, false));
+    assert(hive->occupantCount() == 1);
+
+    auto tnt = std::make_shared<PrimedTnt>(world, Vec3{8.5, 64.5, 9.5});
+    world.addEntity(tnt);
+    world.explode(tnt.get(), Vec3{8.5, 64.5, 9.5}, 4.0f, false);
+    assert(world.getBlock(hivePos).isAir());
+    assert(countMobs(world, "minecraft:bee") == 1);
+  }
+
+  // S3D-P0-11: LecternBlockEntity::setPage 先标脏/通知比较器，再拉高 POWERED 脉冲。
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos pos{6, 64, 6};
+    world.setBlock(
+        pos,
+        Blocks::LECTERN.defaultState().with(PropertyKind::HasBook,
+                                            std::uint8_t{1}),
+        2);
+    auto lectern = lecternEntityAt(world, pos);
+    assert(lectern != nullptr);
+    ItemComponentData bookComp;
+    bookComp.writableBookPages = {"p1", "p2", "p3"};
+    lectern->setBook(
+        withItemComponents(itemStack("minecraft:writable_book", 1), bookComp));
+
+    bool sawMutationBeforePower = false;
+    world.observers().blockEntityMutationObserver = [&](Pos p) {
+      if (p == pos && !sawMutationBeforePower) {
+        assert(world.getBlock(pos).getView("powered", "false") == "false");
+        sawMutationBeforePower = true;
+      }
+    };
+    assert(lectern->setPage(world, pos, 1));
+    assert(sawMutationBeforePower);
+    assert(world.getBlock(pos).getView("powered", "false") == "true");
+    assert(world.hasScheduledTick(pos, BlockRef(Blocks::LECTERN)));
+  }
+}
+
+void testRiderTreeUuidPreflight() {
+  // S3D-P0-17: 乘客 UUID 已存在时，整棵骑乘树被预检拒绝（根载具与乘客均不入世界）。
+  World world;
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z) {
+      world.loadChunk(x >> 4, z >> 4);
+      for (int y = 60; y <= 68; ++y)
+        world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+    }
+  const std::array<std::int32_t, 4> collidingUuid{11, 22, 33, 44};
+  auto existing = createMob(world, "minecraft:skeleton");
+  assert(existing != nullptr);
+  existing->uuid = collidingUuid;
+  existing->setPos(Vec3{2.5, 64.0, 2.5});
+  assert(world.addEntity(existing) != nullptr);
+
+  // 直接测试 entity_codec::addEntityTreeToWorld 预检。
+  {
+    auto root = createMob(world, "minecraft:spider");
+    auto rider = createMob(world, "minecraft:skeleton");
+    assert(root && rider);
+    root->setPos(Vec3{4.5, 64.0, 4.5});
+    rider->setPos(Vec3{4.5, 65.0, 4.5});
+    rider->uuid = collidingUuid;
+    assert(rider->startRiding(*root, true, false));
+    const std::size_t beforeCount = world.entities.size();
+    entity_codec::addEntityTreeToWorld(world, root);
+    assert(world.entities.size() == beforeCount);
+  }
+
+  // 刷怪笼生成包含冲突乘客 UUID 的骑乘树时整棵拒绝，不残留根载具。
+  {
+    const Pos pos{8, 64, 8};
+    auto spawner = placeSpawner(world, pos);
+    assert(spawner != nullptr);
+    nbt::Tag passenger = nbt::Tag::makeCompound();
+    passenger.put("id", nbt::Tag::makeString("minecraft:skeleton"));
+    passenger.put("UUID", nbt::Tag::makeIntArray({11, 22, 33, 44}));
+    nbt::Tag passengers = nbt::Tag::makeList(10);
+    passengers.asList().push_back(std::move(passenger));
+
+    nbt::Tag entity = nbt::Tag::makeCompound();
+    entity.put("id", nbt::Tag::makeString("minecraft:spider"));
+    entity.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(8.5),
+                                             nbt::Tag::makeDouble(65.0),
+                                             nbt::Tag::makeDouble(8.5)}));
+    entity.put("Passengers", std::move(passengers));
+
+    nbt::Tag spawnData = nbt::Tag::makeCompound();
+    spawnData.put("entity", std::move(entity));
+    spawner->spawnData = std::move(spawnData);
+    spawner->spawnDelay = 0;
+    spawner->spawnCount = 1;
+    spawner->minSpawnDelay = 200;
+    spawner->maxSpawnDelay = 800;
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "RiderTester");
+    assert(player != nullptr);
+
+    const std::size_t spidersBefore = countMobs(world, "minecraft:spider");
+    const auto &desc = blockEntityTypeDesc(BlockEntityType::MobSpawner);
+    desc.tickServer(world, pos, world.getBlock(pos), *spawner);
+    assert(countMobs(world, "minecraft:spider") == spidersBefore);
+    assert(spawner->spawnDelay >= spawner->minSpawnDelay);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -445,6 +976,13 @@ int main() {
   testSpawnEggClick();
   testServerTickSpawning();
   testNotSkeletonType();
+  testSignFilteredListEncoding();
+  testDecodeItemsListDefaultSlotZero();
+  testDecoratedPotUnpackLoot();
+  testVaultP0Fixes();
+  testTrialSpawnerP0Fixes();
+  testBeehiveExplosionAndLecternOrder();
+  testRiderTreeUuidPreflight();
   std::cout << "block_entities_spawner_tests passed\n";
   return 0;
 }

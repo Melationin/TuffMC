@@ -161,33 +161,32 @@ using namespace engine_internal;
 // 对应 LevelChunkTicks<ScheduledTick>：单区块按 DRAIN_ORDER 排序的最小堆，
 // 以及按 ScheduledTick.UNIQUE_TICK_HASH 构成的（位置，目标对象身份）去重集合。
 // Target 在方块队列中为 Block、在流体队列中为 Fluid，使被调度对象保持强类型指针而非类型擦除。
-// 存在原因：每条 QueuedTick 压缩为 32 字节并连续存放于堆数组中，从而支撑大规模红石电路的密集调度。
+// 存在原因：每条 QueuedTick 连续存放于堆数组中并保留完整的 64 位子刻序号，从而支撑大规模红石电路的密集调度且在超过 INT32_MAX 后仍保持原版排序。
 // ---------------------------------------------------------------------------
 template <class Target> struct QueuedTick {
   std::uint64_t packedPos = 0;
   const Target *target = nullptr;
   std::int64_t trigger = 0;
+  std::int64_t order = 0;
   std::int32_t priority = 0;
-  std::int32_t order = 0;
 
   static QueuedTick fromScheduled(const ScheduledTick &tick,
                                   const Target *t) noexcept {
-    return QueuedTick{packTickPos(tick.pos), t, tick.trigger,
-                      static_cast<std::int32_t>(tick.priority),
-                      static_cast<std::int32_t>(tick.order)};
+    return QueuedTick{packTickPos(tick.pos), t, tick.trigger, tick.order,
+                      static_cast<std::int32_t>(tick.priority)};
   }
   ScheduledTick toBlockScheduledTick() const {
     return ScheduledTick{unpackTickPos(packedPos),
                          target ? BlockRef(*target) : BlockRef{}, trigger,
-                         priority, static_cast<std::int64_t>(order)};
+                         priority, order};
   }
   ScheduledTick toFluidScheduledTick() const {
     return ScheduledTick{unpackTickPos(packedPos), BlockRef{}, trigger,
-                         priority, static_cast<std::int64_t>(order)};
+                         priority, order};
   }
 };
-static_assert(sizeof(QueuedTick<Block>) == 32);
-static_assert(sizeof(QueuedTick<Fluid>) == 32);
+static_assert(sizeof(QueuedTick<Block>) == 40);
+static_assert(sizeof(QueuedTick<Fluid>) == 40);
 template <class Target> struct QueuedDrainOrder {
   bool operator()(const QueuedTick<Target> &a, const QueuedTick<Target> &b) const {
     if (a.trigger != b.trigger)

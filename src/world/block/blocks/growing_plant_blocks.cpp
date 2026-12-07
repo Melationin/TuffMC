@@ -1215,16 +1215,16 @@ bool tryBoneMealGrowingPlant(World &world, Pos pos, const BlockState &state,
     }
   }
   int nextAge = std::min(detail::parseIntProp(headState, "age", 0) + 1, 25);
-  Pos prevHeadPos = headPos;
   bool grewAny = false;
   for (int i = 0;
        i < blocksToGrow && detail::isInsideWorldY(world, forwardPos.y) &&
        canGrowInto(world.getBlock(forwardPos));
        ++i) {
-    world.setBlock(prevHeadPos, bodyBlock.defaultState(), 3);
+    // Matches GrowingPlantHeadBlock.performBonemeal (GrowingPlantHeadBlock.java:130-134):
+    // place the new head first with normal updates so updateShape converts the
+    // predecessor head to its body block.
     world.setBlock(forwardPos, headState.with("age", std::to_string(nextAge)),
                    3);
-    prevHeadPos = forwardPos;
     forwardPos = forwardPos.relative(growthDir);
     nextAge = std::min(nextAge + 1, 25);
     grewAny = true;

@@ -29,15 +29,22 @@ BlockState solidifiedConcreteState(const BlockState &powder) {
 
 bool touchesWaterForConcrete(World &world, Pos pos,
                              const BlockState &replaced) {
+  // Matches ConcretePowderBlock.shouldSolidify / touchesLiquid
+  // (ConcretePowderBlock.java:50-75).
   if (entity_internal::isWaterFluidState(fluidStateOf(replaced)))
     return true;
-  for (Direction d : {Direction::Up, Direction::North, Direction::South,
-                      Direction::West, Direction::East}) {
-    const Pos nPos = pos.relative(d);
-    const BlockState nState = world.getBlock(nPos);
-    if (entity_internal::isWaterFluidState(fluidStateOf(nState)) &&
-        !faceSturdy(world, nPos, nState, opposite(d))) {
-      return true;
+  Pos testPos = pos;
+  for (Direction d : {Direction::Down, Direction::Up, Direction::North,
+                      Direction::South, Direction::West, Direction::East}) {
+    BlockState state = world.getBlock(testPos);
+    if (d != Direction::Down ||
+        entity_internal::isWaterFluidState(fluidStateOf(state))) {
+      testPos = pos.relative(d);
+      state = world.getBlock(testPos);
+      if (entity_internal::isWaterFluidState(fluidStateOf(state)) &&
+          !faceSturdy(world, testPos, state, opposite(d))) {
+        return true;
+      }
     }
   }
   return false;
@@ -258,20 +265,25 @@ void FallingBlockEntity::tick(World &world) {
                   fluidStateOf(world.getBlock(pos)))) {
             finalState = finalState.with("waterlogged", "true");
           }
-          if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
-            finalState = solidifiedConcreteState(finalState);
-          }
+          // Matches FallingBlockEntity.tick (FallingBlockEntity.java:197-220):
+          // install the falling state first with normal updates, then invoke
+          // Fallable.onLand (ConcretePowderBlock.onLand) with the captured
+          // replaced state.
           if (world.setBlock(pos, finalState, 3)) {
+            if (world.observers().fallingBlockLandObserver)
+              world.observers().fallingBlockLandObserver(id, pos,
+                                                         world.getBlock(pos));
+            discard();
             if (isAnvilBlock(finalState)) {
               world.log.push_back({"anvil_land", pos, finalState.name()});
               if (!isSilent())
                 world.levelEvent(1031, pos, 0);
+            } else if (isConcrete &&
+                       touchesWaterForConcrete(world, pos, current)) {
+              world.setBlock(pos, solidifiedConcreteState(finalState), 3);
             }
             if (blockData.has_value())
               restoreFallingBlockData(world, pos, finalState, *blockData);
-            if (world.observers().fallingBlockLandObserver)
-              world.observers().fallingBlockLandObserver(id, pos, world.getBlock(pos));
-            discard();
           } else if (dropItem && world.rules.entityDrops) {
             discard();
             callOnBrokenAfterFall();

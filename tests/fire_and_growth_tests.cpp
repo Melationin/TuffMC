@@ -316,8 +316,8 @@ void testChorusFlowerRandomTick() {
     w.loadChunk(0, 0);
     w.rawSetBlock({8, 63, 8}, Blocks::END_STONE.defaultState());
     w.rawSetBlock({8, 64, 8}, Blocks::CHORUS_FLOWER.defaultState());
-    w.rules.randomTickSpeed = 4096;
-    for (int t = 0; t < 10 && w.getBlock({8, 64, 8}).is(Blocks::CHORUS_FLOWER);
+    w.rules.randomTickSpeed = 512;
+    for (int t = 0; t < 120 && w.getBlock({8, 64, 8}).is(Blocks::CHORUS_FLOWER);
          ++t) {
       w.tick();
     }

@@ -40,10 +40,6 @@ void dispatchRandomTickCell(World &world, RandomTickAccess &access, Pos pos,
   }
 }
 
-[[noreturn]] [[gnu::cold]] void throwRandomTickError(const char *msg) {
-  throw std::logic_error(msg);
-}
-
 inline void dispatchRandomTickIndex(World &world, RandomTickAccess &access,
                                     int sectionBlockX, int sectionBaseY,
                                     int sectionBlockZ, int blockIndex,
@@ -507,66 +503,6 @@ int World::nextRandomBlockIndex() {
                           ((r >> 4) & 0xf0u));
 }
 
-[[gnu::noinline]] void World::tickSparseRandomTickHit(
-    int chunkX, int sectionBaseY, int chunkZ, Section &section, int nth,
-    RandomTickAccess &access) {
-  int mini = 0;
-  for (; mini < kRandomTickMinisectionCount; ++mini) {
-    const int countInMini =
-        section.randomTickByMinisection[static_cast<std::size_t>(mini)];
-    if (nth >= countInMini)
-      nth -= countInMini;
-    else
-      break;
-  }
-  if (mini >= kRandomTickMinisectionCount)
-    throwRandomTickError(
-        "random-tick minisection count mismatch during sparse lookup");
-  const int sectionBlockX = chunkX * 16;
-  const int sectionBlockZ = chunkZ * 16;
-  const int start = mini * kRandomTickMinisectionSize;
-  const SectionStorage *base = section.storagePtr();
-  if (!base) {
-    const BlockState::Id sid = section.singleValue();
-    if (!stateIsRandomlyTickingId(sid))
-      throwRandomTickError(
-          "single-value section marked ticking without ticking state");
-    const int blockIndex = start + nth;
-    if (blockIndex >= kLightVolume)
-      throwRandomTickError("random-tick single-value index out of bounds");
-    dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
-                            sectionBlockZ, blockIndex, sid);
-    return;
-  }
-  const int end = std::min(start + kRandomTickMinisectionSize, kLightVolume);
-  const bool found = visitSectionStorage(base, [&](const auto *block) -> bool {
-    using BlockT = std::remove_cv_t<std::remove_pointer_t<decltype(block)>>;
-    for (int blockIndex = start; blockIndex < end; ++blockIndex) {
-      if constexpr (BlockT::kIsDirect) {
-        const BlockState::Id sid =
-            block->valueAt(static_cast<std::size_t>(blockIndex));
-        if (stateIsRandomlyTickingId(sid) && nth-- == 0) {
-          dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
-                                  sectionBlockZ, blockIndex, sid);
-          return true;
-        }
-      } else {
-        const auto idx = block->indexAt(static_cast<std::size_t>(blockIndex));
-        if (block->extra.isTickingIndex(idx) && nth-- == 0) {
-          dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
-                                  sectionBlockZ, blockIndex,
-                                  block->palette[idx]);
-          return true;
-        }
-      }
-    }
-    return false;
-  });
-  if (!found)
-    throwRandomTickError(
-        "failed to find nth randomly ticking block inside section");
-}
-
 [[gnu::noinline]] void World::tickDenseRandomTickSection(
     int chunkX, int sectionBaseY, int chunkZ, Section &section, int tickSpeed,
     RandomTickAccess &access) {
@@ -588,23 +524,31 @@ int World::nextRandomBlockIndex() {
 void World::tickRandomChunkSection(int chunkX, int sectionBaseY, int chunkZ,
                                    Section &section, int tickSpeed,
                                    RandomTickAccess &access) {
-  std::uint16_t tickingCount = section.tickingBlockCount;
+  const std::uint16_t tickingCount = section.tickingBlockCount;
   if (tickingCount == 0)
     return;
   auto &rtStats = diagnostics().randomTickStats;
   ++rtStats.sectionsVisited;
 
-  // Lithium ServerLevelMixin: when ticking blocks <= 384, draw random index r;
-  // only if r < tickingCount (N/4096 chance) scan from minisection offset.
+  // Match ServerLevel.tickChunk: test the exact coordinate drawn from
+  // Level.getBlockRandomPos instead of remapping random values to ordinals,
+  // while using the minisection counters as an O(1) empty-bucket fast filter
+  // on sparse sections.
   if (tickingCount <= kRandomTickSparseThreshold) {
     ++rtStats.sectionsSparsePath;
     rtStats.positionsProbed += static_cast<std::uint64_t>(tickSpeed);
+    const int sectionBlockX = chunkX * 16;
+    const int sectionBlockZ = chunkZ * 16;
     for (int p = 0; p < tickSpeed; ++p) {
-      const int r = nextRandomBlockIndex();
-      if (r < tickingCount) {
-        tickSparseRandomTickHit(chunkX, sectionBaseY, chunkZ, section, r,
-                                access);
-        tickingCount = section.tickingBlockCount;
+      const int blockIndex = nextRandomBlockIndex();
+      if (section.randomTickByMinisection[static_cast<std::size_t>(
+              blockIndex / kRandomTickMinisectionSize)] == 0) {
+        continue;
+      }
+      BlockState::Id id = 0;
+      if (section.tryGetRandomlyTicking(blockIndex, id)) {
+        dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
+                                sectionBlockZ, blockIndex, id);
       }
     }
     return;
@@ -615,31 +559,32 @@ void World::tickRandomChunkSection(int chunkX, int sectionBaseY, int chunkZ,
 }
 
 void World::tickRandomTickingChunks() {
-  if (randomTickingDirty_) {
-    std::sort(randomTickingChunks_.begin(), randomTickingChunks_.end(),
-              [](const TickingChunkEntry &a, const TickingChunkEntry &b) {
-                return a.key < b.key;
-              });
-    for (std::size_t i = 0; i < randomTickingChunks_.size(); ++i) {
-      randomTickingChunks_[i].chunk->randomTickIndex =
-          static_cast<std::uint32_t>(i);
-    }
-    randomTickingDirty_ = false;
-  }
-  randomTickChunkScratch_ = randomTickingChunks_;
+  randomTickChunkScratch_ = loadedChunksSorted_;
   WorldRandomTickAccess access(*this);
   const int maxSections = sectionCount();
   auto &rtStats = diagnostics().randomTickStats;
   for (const TickingChunkEntry &entry : randomTickChunkScratch_) {
     Chunk *chunk = entry.chunk;
-    if (!chunk->loaded)
-      continue;
-    std::uint64_t mask = chunk->randomTickingSectionMask;
-    if (mask == 0)
+    if (!chunk || !chunk->loaded)
       continue;
     if (observers_->blockTickPositionReady &&
         !observers_->blockTickPositionReady(
             Pos{entry.x * 16, minY_, entry.z * 16}))
+      continue;
+    // ServerLevel.tickChunk: iceandsnow runs per block-ticking chunk right
+    // before that chunk's random block/fluid ticks.
+    for (int i = 0; i < rules.randomTickSpeed; ++i) {
+      if (random.nextInt(48) != 0)
+        continue;
+      const int blockIdx = nextRandomBlockIndex();
+      tickPrecipitation(Pos{entry.x * 16 + (blockIdx & 15),
+                            (blockIdx >> 8) & 15,
+                            entry.z * 16 + ((blockIdx >> 4) & 15)});
+    }
+    if (!chunk->loaded)
+      continue;
+    std::uint64_t mask = chunk->randomTickingSectionMask;
+    if (mask == 0)
       continue;
     ++rtStats.chunksVisited;
     while (mask != 0) {

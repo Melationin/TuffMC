@@ -355,5 +355,8 @@ const nbt::Tag *skeletonBlockEntityField(const BlockEntity &be,
                                          std::string_view key) noexcept;
 std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
                                                     const BlockState &state);
+void applyItemComponentsToBlockEntity(BlockEntity &entity,
+                                      const ItemStack &stack);
+void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag);
 
 } // namespace tuff

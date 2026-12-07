@@ -2922,6 +2922,215 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(bundle.components && bundle.components->bundleContents.size() == 2);
     CHECK(bundle.components->bundleContents[0] == itemStack(Items::DIAMOND, 2));
     CHECK(bundle.components->bundleContents[1] == itemStack(Items::EMERALD));
+    player->stopRiding();
+  }
+
+  // 11. S3B-P0-2: Scaffolding placement extends via updatePlacementContext and
+  // does not consume an item when blocked.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(0);
+    selectHotbar(0);
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    auto sendUseOn = [&](Pos clicked, Direction face, int seq) {
+      net::Writer use;
+      use.varInt(0);
+      use.position(clicked);
+      use.varInt(static_cast<int>(face));
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.bool_(false);
+      use.bool_(false);
+      use.varInt(seq);
+      session.receive(net::frame(useItemOnId, use.data));
+    };
+
+    const Pos scaffBase{6, 64, 5};
+    const Pos scaffTop{6, 65, 5};
+    world.setBlock(scaffBase,
+                   Blocks::SCAFFOLDING.defaultState()
+                       .with("distance", "0")
+                       .with("bottom", "false"),
+                   3);
+    world.setBlock(scaffTop, Blocks::AIR.defaultState(), 3);
+    player->setInventoryItem(0, itemStack(Items::SCAFFOLDING, 4));
+    // Clicking the side of scaffolding extends upward and consumes 1 item.
+    sendUseOn(scaffBase, Direction::West, 40);
+    CHECK(world.getBlock(scaffTop).is(Blocks::SCAFFOLDING));
+    CHECK(session.inventory()[0].count == 3);
+
+    // Block upward extension with stone -> clicking side must not spend an item.
+    world.setBlock({6, 66, 5}, Blocks::STONE.defaultState(), 3);
+    sendUseOn(scaffBase, Direction::West, 41);
+    CHECK(world.getBlock({6, 66, 5}).is(Blocks::STONE));
+    CHECK(session.inventory()[0].count == 3);
+    world.setBlock({6, 66, 5}, Blocks::AIR.defaultState(), 3);
+    world.setBlock(scaffTop, Blocks::AIR.defaultState(), 3);
+    world.setBlock(scaffBase, Blocks::AIR.defaultState(), 3);
+  }
+
+  // 12. S3B-P0-3, S3B-P0-4 / S3D-P0-10, S3B-P0-9, S3C-P0-8:
+  // Beehive/skull/container hand placement applies item components, and
+  // creative breaking preserves occupied/honey-bearing hives when blockDrops=true.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(1);
+    selectHotbar(0);
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    auto sendUseOn = [&](Pos clicked, Direction face, int seq) {
+      net::Writer use;
+      use.varInt(0);
+      use.position(clicked);
+      use.varInt(static_cast<int>(face));
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.bool_(false);
+      use.bool_(false);
+      use.varInt(seq);
+      session.receive(net::frame(useItemOnId, use.data));
+    };
+    auto sendCreativeBreak = [&](Pos target, int seq) {
+      net::Writer action;
+      action.varInt(0);
+      action.position(target);
+      action.u8(static_cast<std::uint8_t>(Direction::Up));
+      action.varInt(seq);
+      session.receive(net::frame(playerActionId, action.data));
+    };
+
+    // S3B-P0-3: Bee nest placement restores minecraft:bees and honey_level.
+    const Pos hiveFloor{6, 63, 6};
+    const Pos hivePos{6, 64, 6};
+    world.setBlock(hivePos, Blocks::AIR.defaultState(), 3);
+    ItemComponentData hiveComp;
+    nbt::Tag beeOcc = nbt::Tag::makeCompound();
+    nbt::Tag beeData = nbt::Tag::makeCompound();
+    beeData.put("id", nbt::Tag::makeString("minecraft:bee"));
+    beeOcc.put("entity_data", std::move(beeData));
+    beeOcc.put("ticks_in_hive", nbt::Tag::makeInt(5));
+    beeOcc.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
+    hiveComp.extraComponents["minecraft:bees"] = nbt::Tag::makeList(10, {beeOcc});
+    hiveComp.blockState["honey_level"] = "3";
+    hiveComp.customName = "Apiary";
+    player->setInventoryItem(
+        0, withItemComponents(itemStack(Items::BEE_NEST, 1), std::move(hiveComp)));
+    sendUseOn(hiveFloor, Direction::Up, 42);
+    CHECK(world.getBlock(hivePos).is(Blocks::BEE_NEST));
+    CHECK(world.getBlock(hivePos).getView("honey_level") == "3");
+    auto placedHive = world.getBlockEntity<BeehiveBlockEntity>(hivePos);
+    CHECK(placedHive != nullptr && placedHive->bees.size() == 1);
+
+    // S3B-P0-4 / S3D-P0-10: Creative break drops hive item with bees & honey_level.
+    player->setInventoryItem(0, {});
+    world.rules.blockDrops = true;
+    const std::size_t beforeHiveBreak = world.entities.size();
+    sendCreativeBreak(hivePos, 43);
+    CHECK(world.getBlock(hivePos).isAir());
+    CHECK(world.entities.size() == beforeHiveBreak + 1);
+    const auto *hiveDrop =
+        dynamic_cast<const ItemEntity *>(world.entities.back().get());
+    CHECK(hiveDrop != nullptr && hiveDrop->item.is(Items::BEE_NEST) &&
+          hiveDrop->item.components);
+    CHECK(hiveDrop->item.components->blockState.count("honey_level") == 1 &&
+          hiveDrop->item.components->blockState.at("honey_level") == "3");
+    auto beesIt =
+        hiveDrop->item.components->extraComponents.find("minecraft:bees");
+    CHECK(beesIt != hiveDrop->item.components->extraComponents.end() &&
+          beesIt->second.isList() && beesIt->second.asList().size() == 1);
+
+    // Creative break of occupied hive with blockDrops=false drops nothing.
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("honey_level", "2"), 3);
+    world.rules.blockDrops = false;
+    const std::size_t beforeNoDrop = world.entities.size();
+    sendCreativeBreak(hivePos, 44);
+    CHECK(world.getBlock(hivePos).isAir());
+    CHECK(world.entities.size() == beforeNoDrop);
+    world.rules.blockDrops = true;
+
+    // Creative break of empty hive with honey_level=0 drops nothing.
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("honey_level", "0"), 3);
+    const std::size_t beforeEmptyHive = world.entities.size();
+    sendCreativeBreak(hivePos, 45);
+    CHECK(world.getBlock(hivePos).isAir());
+    CHECK(world.entities.size() == beforeEmptyHive);
+
+    // S3B-P0-9: Placing a player_head retains minecraft:note_block_sound.
+    const Pos headPos{6, 64, 5};
+    world.setBlock(headPos, Blocks::AIR.defaultState(), 3);
+    ItemComponentData skullComp;
+    skullComp.extraComponents["minecraft:note_block_sound"] =
+        nbt::Tag::makeString("minecraft:entity.creeper.primed");
+    player->setInventoryItem(
+        0, withItemComponents(itemStack(Items::PLAYER_HEAD, 1),
+                              std::move(skullComp)));
+    sendUseOn({6, 63, 5}, Direction::Up, 46);
+    CHECK(world.getBlock(headPos).is(Blocks::PLAYER_HEAD));
+    auto placedSkull = world.getBlockEntity<SkullBlockEntity>(headPos);
+    CHECK(placedSkull != nullptr && placedSkull->noteBlockSound &&
+          *placedSkull->noteBlockSound == "minecraft:entity.creeper.primed");
+    world.setBlock(headPos, Blocks::AIR.defaultState(), 3);
+
+    // S3C-P0-8: Placing a locked shulker box via hand preserves lock + contents + custom_data.
+    const Pos shulkerPos{7, 64, 5};
+    world.setBlock(shulkerPos, Blocks::AIR.defaultState(), 3);
+    ItemComponentData shulkerComp;
+    shulkerComp.containerItems.resize(27);
+    shulkerComp.containerItems[0] = itemStack(Items::GOLD_INGOT, 3);
+    nbt::Tag lockTag = nbt::Tag::makeCompound();
+    lockTag.put("items", nbt::Tag::makeString("minecraft:tripwire_hook"));
+    shulkerComp.extraComponents["minecraft:lock"] = lockTag;
+    nbt::Tag customData = nbt::Tag::makeCompound();
+    customData.put("tag", nbt::Tag::makeString("keep"));
+    shulkerComp.extraComponents["minecraft:custom_data"] = customData;
+    player->setInventoryItem(
+        0, withItemComponents(itemStack(Items::SHULKER_BOX, 1),
+                              std::move(shulkerComp)));
+    sendUseOn({7, 63, 5}, Direction::Up, 47);
+    CHECK(world.getBlock(shulkerPos).is(Blocks::SHULKER_BOX));
+    auto placedBox =
+        blockEntityCast<ShulkerBoxBlockEntity>(world.getBlockEntity(shulkerPos));
+    CHECK(placedBox != nullptr);
+    CHECK(placedBox->items[0] == itemStack(Items::GOLD_INGOT, 3));
+    CHECK(placedBox->lockKey.has_value());
+    CHECK(placedBox->extraNbt && placedBox->extraNbt->get("components") &&
+          placedBox->extraNbt->get("components")->get("minecraft:custom_data"));
+    world.setBlock(shulkerPos, Blocks::AIR.defaultState(), 3);
+  }
+
+  // 13. S3D-P0-6: Multi-item vault keys deduct the full configured count in survival.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(0);
+    selectHotbar(0);
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    const Pos vaultPos{6, 64, 5};
+    world.setBlock(
+        vaultPos,
+        Blocks::VAULT.defaultState().with("vault_state", "active"), 3);
+    auto vault = world.getBlockEntity<VaultBlockEntity>(vaultPos);
+    CHECK(vault != nullptr);
+    vault->config.keyItem = itemStack(Items::TRIAL_KEY, 3);
+    vault->config.lootTable = "test:shulker";
+    player->setInventoryItem(0, itemStack(Items::TRIAL_KEY, 5));
+
+    net::Writer use;
+    use.varInt(0);
+    use.position(vaultPos);
+    use.varInt(static_cast<int>(Direction::Up));
+    use.f32(0.5f);
+    use.f32(0.5f);
+    use.f32(0.5f);
+    use.bool_(false);
+    use.bool_(false);
+    use.varInt(48);
+    session.receive(net::frame(useItemOnId, use.data));
+    CHECK(session.inventory()[0].is(Items::TRIAL_KEY));
+    CHECK(session.inventory()[0].count == 2);
+    world.setBlock(vaultPos, Blocks::AIR.defaultState(), 3);
   }
 
 }

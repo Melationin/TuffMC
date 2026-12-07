@@ -81,6 +81,8 @@ bool pistonBlockEvent(World &, Pos, const BlockState &, int, int);
 // 同步刷新实体区块分片索引（entity-section state）与持久化脏状态观察者，防止位置与索引脱节。
 void moveEntityByPiston(World &world, Direction pistonDirection, Entity &entity,
                         double delta, Direction movement);
+struct PistonTickerSlot;
+void pistonTickSingleSlot(World &world, PistonTickerSlot &slot);
 // 推进所有活跃的 `PistonMovingBlockEntity` 进度，并在到达 1.0 时落位最终方块。
 void pistonTickBlockEntities(World &);
 // 在移动活塞方块实体被外部破坏/替换前执行清理与最终落位副作用。

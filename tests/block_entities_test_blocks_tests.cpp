@@ -15,6 +15,8 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/test_block_entities.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <array>
@@ -154,8 +156,9 @@ void testTestBlockNbt() {
   require(first.get("message")->asStringView() == "hello", "message NBT");
   require(first.get("powered")->asNumber() == 1, "powered NBT");
 
+  const BlockState testBlockState = Blocks::TEST_BLOCK.defaultState();
   auto loaded =
-      blockEntityCast<TestBlockEntity>(loadBlockEntityFromNbt(first, airState()));
+      blockEntityCast<TestBlockEntity>(loadBlockEntityFromNbt(first, testBlockState));
   require(loaded != nullptr, "roundtrip reloads concrete entity");
   require(loaded->mode == TestBlockMode::Accept && loaded->message == "hello" &&
               loaded->powered,
@@ -168,7 +171,7 @@ void testTestBlockNbt() {
 
   // 空状态（airState）默认 start，且 save -> load -> save 逐字节相同。
   const nbt::Tag emptyFirst = saveBlockEntityWithId(*desc.create(pos, airState()));
-  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, airState());
+  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, testBlockState);
   require(nbtEqual(emptyFirst, saveBlockEntityWithId(*emptyLoaded)),
           "empty state byte identity");
   require(emptyFirst.get("mode")->asStringView() == "start",
@@ -297,8 +300,8 @@ void testTestInstanceBlockNbt() {
   require(data->get("size")->asInts() ==
               std::vector<std::int32_t>({2, 3, 4}),
           "size values");
-  require(data->get("rotation")->asStringView() == "CLOCKWISE_90",
-          "rotation name");
+  require(data->get("rotation")->asStringView() == "clockwise_90",
+          "rotation uses Rotation.CODEC lowercase name");
   require(data->get("ignore_entities")->asNumber() == 1, "ignore_entities");
   require(data->get("status")->asStringView() == "finished", "status name");
   require(data->get("error_message") &&
@@ -306,8 +309,9 @@ void testTestInstanceBlockNbt() {
           "error_message");
   require(first.get("errors") != nullptr, "errors list preserved");
 
+  const BlockState instanceState = Blocks::TEST_INSTANCE_BLOCK.defaultState();
   auto loaded = blockEntityCast<TestInstanceBlockEntity>(
-      loadBlockEntityFromNbt(first, airState()));
+      loadBlockEntityFromNbt(first, instanceState));
   require(loaded != nullptr, "roundtrip reloads concrete entity");
   require(loaded->data.test && *loaded->data.test == "test:demo" &&
               loaded->data.size == Pos{2, 3, 4} &&
@@ -323,9 +327,41 @@ void testTestInstanceBlockNbt() {
   require(nbtEqual(first, saveBlockEntityWithId(*loaded)),
           "save/load/save byte identity");
 
+  // S3D-P0-14: 校验全部 4 种 Rotation.CODEC 小写串写盘，以及旧大写串兼容读入。
+  const std::array<std::pair<StructureRotation, std::string_view>, 4> kRots{{
+      {StructureRotation::None, "none"},
+      {StructureRotation::Clockwise90, "clockwise_90"},
+      {StructureRotation::Clockwise180, "180"},
+      {StructureRotation::Counterclockwise90, "counterclockwise_90"},
+  }};
+  const std::array<std::pair<std::string_view, StructureRotation>, 4> kLegacy{{
+      {"NONE", StructureRotation::None},
+      {"CLOCKWISE_90", StructureRotation::Clockwise90},
+      {"CLOCKWISE_180", StructureRotation::Clockwise180},
+      {"COUNTERCLOCKWISE_90", StructureRotation::Counterclockwise90},
+  }};
+  for (const auto &[rot, expectedName] : kRots) {
+    created->data.rotation = rot;
+    const nbt::Tag savedRot = saveBlockEntityWithId(*created);
+    require(savedRot.get("data")->get("rotation")->asStringView() == expectedName,
+            "Rotation.CODEC save spelling: " + std::string(expectedName));
+    auto reloadedRot = blockEntityCast<TestInstanceBlockEntity>(
+        loadBlockEntityFromNbt(savedRot, instanceState));
+    require(reloadedRot && reloadedRot->data.rotation == rot,
+            "Rotation.CODEC roundtrip: " + std::string(expectedName));
+  }
+  for (const auto &[legacyName, expectedRot] : kLegacy) {
+    nbt::Tag legacyTag = first;
+    legacyTag.get("data")->put("rotation", nbt::Tag::makeString(legacyName));
+    auto reloadedLegacy = blockEntityCast<TestInstanceBlockEntity>(
+        loadBlockEntityFromNbt(legacyTag, instanceState));
+    require(reloadedLegacy && reloadedLegacy->data.rotation == expectedRot,
+            "legacy uppercase rotation read: " + std::string(legacyName));
+  }
+
   const nbt::Tag emptyFirst =
       saveBlockEntityWithId(*desc.create(pos, airState()));
-  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, airState());
+  auto emptyLoaded = loadBlockEntityFromNbt(emptyFirst, instanceState);
   require(nbtEqual(emptyFirst, saveBlockEntityWithId(*emptyLoaded)),
           "empty state byte identity");
   require(emptyFirst.get("data") && emptyFirst.get("data")->isCompound(),
@@ -425,11 +461,33 @@ void testTestInstanceLifecycle() {
   require(reset && !reset->hasTriggered() && !reset->isPowered(),
           "resetTest resets test blocks");
 
-  // 没有模板的 resetTest 会清空内部区域。
+  // S3D-P0-15: 模板缺失时 resetTest / placeStructure 不得清空方块或移除实体。
+  auto bystander = std::make_shared<ItemEntity>(
+      world, Vec3{origin.x + 0.5, origin.y + 0.5, origin.z + 0.5},
+      itemStack("minecraft:diamond", 1));
+  world.addEntity(bystander);
   be->data.test = "test:missing";
+  require(!be->placeStructure(world, pos),
+          "placeStructure returns false for missing template");
+  require(world.getBlock(origin).is(Blocks::STONE),
+          "placeStructure leaves blocks intact when template is missing");
+  require(!bystander->isRemoved(),
+          "placeStructure leaves entities intact when template is missing");
   be->resetTest(world, pos);
-  require(world.getBlock(origin).is(Blocks::AIR),
-          "resetTest clears the interior when no template exists");
+  require(world.getBlock(origin).is(Blocks::STONE),
+          "resetTest must not erase blocks when template is missing");
+  require(!bystander->isRemoved(),
+          "resetTest must not remove entities when template is missing");
+
+  // 有效模板放置时按解析后的模板尺寸清场并移除区域内非玩家实体。
+  be->data.test = "test:demo";
+  be->data.size = {0, 0, 0};
+  require(be->placeStructure(world, pos),
+          "placeStructure resolves bounds from template even if stored size is 0");
+  require(bystander->isRemoved(),
+          "placeStructure removes non-player entities in resolved template bounds");
+  require(be->data.size == Pos{2, 1, 2},
+          "placeStructure updates data.size from resolved template");
 }
 
 // ---------------------------------------------------------------------------

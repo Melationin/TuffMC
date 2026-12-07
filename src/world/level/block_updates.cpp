@@ -160,11 +160,14 @@ void World::registerBlockEntityForTicking(
   }
   if (desc.hasGenericTicker() && desc.tickServer) {
     auto &tickers = blockEntityTickers();
-    auto &target = tickers.tickingGenericBlockEntities_
+    GenericBlockEntityTicker entry{entity, entity->pos, desc.tickServer};
+    auto &target = (tickers.tickingGenericBlockEntities_ ||
+                    tickers.tickingUnifiedBlockEntities)
                        ? tickers.pendingGenericBlockEntityTickers_
                        : tickers.genericBlockEntityTickers;
-    target.push_back(
-        GenericBlockEntityTicker{entity, entity->pos, desc.tickServer});
+    target.push_back(entry);
+    tickers.enqueueUnifiedTicker(UnifiedBlockEntityTicker{
+        BlockEntityTickerKind::Generic, nullptr, nullptr, std::move(entry)});
   }
 }
 
@@ -215,10 +218,12 @@ void World::clearChunkBlockEntities(Chunk &chunk) {
   chunk.blockEntities.clear();
   if (removedAnyTicker) {
     const auto &tickers = blockEntityTickers();
-    if (!tickers.tickingPistonBlockEntities)
-      sweepPistonTickers();
-    if (!tickers.tickingContainerBlockEntities)
-      sweepContainerTickers();
+    if (!tickers.tickingUnifiedBlockEntities) {
+      if (!tickers.tickingPistonBlockEntities)
+        sweepPistonTickers();
+      if (!tickers.tickingContainerBlockEntities)
+        sweepContainerTickers();
+    }
   }
 }
 
@@ -448,8 +453,17 @@ void World::mergePendingPistonTickers() {
 }
 void World::sweepPistonTickers() {
   // Level.tickBlockEntities' iterator.remove(), as one compaction: surviving
-  // tickers keep their relative registration order.
+  // tickers keep their relative registration order. Remove dead unified piston
+  // references first so no raw PistonTickerSlot* dangles after freeing slots.
   auto &tickers = blockEntityTickers();
+  auto sweepUnifiedPistons = [](std::vector<UnifiedBlockEntityTicker> &list) {
+    std::erase_if(list, [](const UnifiedBlockEntityTicker &entry) {
+      return entry.kind == BlockEntityTickerKind::Piston &&
+             (!entry.piston || entry.piston->removed);
+    });
+  };
+  sweepUnifiedPistons(tickers.unifiedBlockEntityTickers);
+  sweepUnifiedPistons(tickers.pendingUnifiedBlockEntityTickers);
   std::size_t kept = 0;
   for (std::size_t i = 0; i < tickers.pistonTickers.size(); ++i) {
     if (tickers.pistonTickers[i]->removed)
@@ -520,9 +534,12 @@ void World::registerContainerTicker(
   slot->entity = std::move(entity);
   ContainerTickerSlot *raw = slot.get();
   tickers.containerTickerSlots[pos] = raw;
-  (tickers.tickingContainerBlockEntities ? tickers.pendingContainerTickers
-                                         : tickers.containerTickers)
+  const bool defer = tickers.tickingContainerBlockEntities ||
+                     tickers.tickingUnifiedBlockEntities;
+  (defer ? tickers.pendingContainerTickers : tickers.containerTickers)
       .push_back(std::move(slot));
+  tickers.enqueueUnifiedTicker(UnifiedBlockEntityTicker{
+      BlockEntityTickerKind::Container, nullptr, raw, {}});
 }
 
 void World::removeContainerEntity(Pos pos, bool dropContents, bool notify) {
@@ -597,6 +614,15 @@ void World::mergePendingContainerTickers() {
 
 void World::sweepContainerTickers() {
   auto &tickers = blockEntityTickers();
+  auto sweepUnifiedContainers =
+      [](std::vector<UnifiedBlockEntityTicker> &list) {
+        std::erase_if(list, [](const UnifiedBlockEntityTicker &entry) {
+          return entry.kind == BlockEntityTickerKind::Container &&
+                 (!entry.container || entry.container->removed);
+        });
+      };
+  sweepUnifiedContainers(tickers.unifiedBlockEntityTickers);
+  sweepUnifiedContainers(tickers.pendingUnifiedBlockEntityTickers);
   std::size_t kept = 0;
   for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
     if (tickers.containerTickers[i]->removed)
@@ -804,7 +830,9 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
   };
   const bool keepBlockEntity =
       old.sameBlock(state) ||
-      (isCopperChestBlock(old.block()) && isCopperChestBlock(state.block()));
+      (isCopperChestBlock(old.block()) && isCopperChestBlock(state.block())) ||
+      (hasTag(state, BlockTag::CopperGolemStatues) &&
+       hasTag(old, BlockTag::CopperGolemStatues));
   if (!keepBlockEntity && !changedChunk->blockEntities.empty()) {
     if (auto it = changedChunk->blockEntities.find(p);
         it != changedChunk->blockEntities.end()) {
@@ -824,7 +852,7 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
       }
     }
   }
-  if (!old.sameBlock(state) && (flags & (1 | 64))) {
+  if ((!old.sameBlock(state) || state.block().isRail()) && (flags & (1 | 64))) {
     if (!old.isAir())
       old.block().affectNeighborsAfterRemoval(*this, p, old, (flags & 64) != 0);
   }

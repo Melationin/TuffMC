@@ -1224,6 +1224,9 @@ struct StructureBlockEntity final : BlockEntity {
   bool saveStructure(World &world, Pos pos, bool saveToDisk = true);
   // `StructureBlockEntity.placeStructure` / `loadStructureInfo`。
   bool loadStructure(World &world, Pos pos, bool placeBlocks = true);
+  // `StructureBlockEntity.placeStructureIfSameSize`：仅在 LOAD 模式且模板尺寸与
+  // 当前 `structureSize` 一致时放置；尺寸不一致时仅更新 size/author 作为准备步骤。
+  bool placeStructureIfSameSize(World &world, Pos pos);
 };
 
 static_assert(!std::is_polymorphic_v<StructureBlockEntity>);
@@ -1264,6 +1267,7 @@ struct StructureLoadOptions {
   bool centeredRotation = false;
   bool ignoreEntities = true;
   bool placeBlocks = true;
+  bool knownShape = false;
   float integrity = 1.0F;
   std::int64_t seed = 0;
   int setBlockFlags = 2;
@@ -1496,5 +1500,7 @@ void creakingHeartHurt(World &world, Pos pos, CreakingHeartBlockEntity &heart);
 // 公开出来是因为 `useWithoutItem` 与 ticker 共用同一段逻辑（原版即如此）。
 void daylightDetectorUpdateSignalStrength(World &world, Pos pos,
                                           const BlockState &state);
+void unpackDecoratedPotLoot(World &world, Pos pos,
+                            DecoratedPotBlockEntity &pot);
 
 } // namespace tuff

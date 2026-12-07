@@ -94,7 +94,7 @@ TestInstanceStatus testInstanceStatusFromName(
 // `TestInstanceBlockEntity.Data` 的 C++ 镜像。
 //   test            -> `test`（可选资源位置字符串）
 //   size            -> `size`（Vec3i.CODEC：TAG_Int_Array [x, y, z]）
-//   rotation        -> `rotation`（"NONE" / "CLOCKWISE_90" / ...）
+//   rotation        -> `rotation`（"none" / "clockwise_90" / "180" / "counterclockwise_90"）
 //   ignoreEntities  -> `ignore_entities`（TAG_Byte）
 //   status          -> `status`（"cleared" / "running" / "finished"）
 //   errorMessage    -> `error_message`（Component 原始 Tag）

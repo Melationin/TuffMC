@@ -169,7 +169,7 @@ void Session::handleSetStructureBlockPacket(Reader &in) {
       (void)be->saveStructure(*world_, packet.pos);
       break;
     case StructureUpdateType::LoadArea:
-      (void)be->loadStructure(*world_, packet.pos, true);
+      (void)be->placeStructureIfSameSize(*world_, packet.pos);
       break;
     case StructureUpdateType::ScanArea:
       (void)be->detectSize(*world_, packet.pos);

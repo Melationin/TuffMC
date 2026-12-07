@@ -19,6 +19,7 @@ class Item;
 class ServerPlayer;
 struct DispenserBlockEntity;
 struct HopperBlockEntity;
+struct ResolvedContainerView;
 
 // 容器方块实体的基础状态（对应原版 RandomizableContainerBlockEntity 子集）。
 // 维护类似 Lithium 的 modCount 与惰性槽位摘要缓存，避免未修改的容器在空/满判断或
@@ -51,8 +52,12 @@ struct ContainerBlockEntity : BlockEntity {
   bool unpackLootTable(World &world, ServerPlayer *player = nullptr);
 
   int containerSize() const { return static_cast<int>(items.size()); }
+  int maxStackSize() const noexcept { return 99; }
+  int maxStackSize(const ItemStack &stack) const;
   const ItemStack &getItem(int slot) const;
   void setItem(int slot, const ItemStack &stack);
+  // 对应 ContainerHelper.loadAllItems：直接恢复已解码堆叠，不经 64 上限截断或触发炉灶重置。
+  void restoreLoadedItem(int slot, ItemStack stack);
   ItemStack removeItem(int slot, int amount);
   ItemStack removeItemNoUpdate(int slot);
   bool isEmpty() const;
@@ -122,8 +127,18 @@ struct ShulkerBoxBlockEntity final : ContainerBlockEntity {
     return t == BlockEntityType::ShulkerBox;
   }
 
-  // 非持久化动画阶段（ShulkerBoxBlockEntity.triggerEvent(1, openCount)）。
+  // 非持久化动画阶段与盖子进度（ShulkerBoxBlockEntity.java:47-49）。
   ShulkerAnimationStatus animationStatus = ShulkerAnimationStatus::Closed;
+  float progress = 0.0f;
+  float progressOld = 0.0f;
+
+  bool isClosed() const noexcept {
+    return animationStatus == ShulkerAnimationStatus::Closed;
+  }
+  float getProgress(float partialTick = 1.0f) const noexcept {
+    return progressOld + partialTick * (progress - progressOld);
+  }
+  Aabb getBoundingBox(const BlockState &state) const noexcept;
 };
 
 // 酿造台方块实体（固定 5 槽：0..2 药水瓶、3 原料、4 烈焰粉燃料）。
@@ -269,6 +284,10 @@ ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
 // 容器方块状态查询与界面辅助函数（支持大箱子双端合并逻辑）。
 int containerComparatorSignal(World &world, Pos pos, const BlockState &state);
 int trappedChestSignal(const World &world, Pos pos);
+void containerUpdateOpenCount(World &world, ContainerBlockEntity &entity,
+                              int delta);
+void containerUpdateOpenCount(World &world, const ResolvedContainerView &view,
+                              int delta);
 void containerUpdateOpenCount(World &world, Pos pos, const BlockState &state,
                               int delta);
 
@@ -302,6 +321,8 @@ void barrelTick(World &world, Pos pos, const BlockState &state,
                   Random &random);
 
 bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state);
+VoxelShape shulkerBoxCollisionShape(World &world, Pos pos,
+                                    const BlockState &state);
 void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
                        const BlockState &oldState, bool movedByPiston);
 void shulkerBoxAffectRemoval(World &world, Pos pos, const BlockState &state,
@@ -367,6 +388,8 @@ std::shared_ptr<DispenserBlockEntity> dispenserEntityAt(const World &world,
                                                         Pos pos);
 std::shared_ptr<ChestBlockEntity> chestEntityAt(const World &world, Pos pos);
 std::shared_ptr<BarrelBlockEntity> barrelEntityAt(const World &world, Pos pos);
+std::shared_ptr<ShulkerBoxBlockEntity> shulkerBoxEntityAt(const World &world,
+                                                          Pos pos);
 std::shared_ptr<BrewingStandBlockEntity> brewingStandEntityAt(const World &world,
                                                               Pos pos);
 std::shared_ptr<AbstractFurnaceBlockEntity> furnaceEntityAt(const World &world,
@@ -392,6 +415,9 @@ struct ResolvedContainerView {
   void setChanged(World &world);
   std::vector<Pos> positions() const;
 };
+struct ContainerTickerSlot;
+void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
+                             std::int64_t now);
 ResolvedContainerView resolveContainerView(World &world, Pos pos,
                                            bool ignoreBeingBlocked,
                                            bool unpackLoot = true,
