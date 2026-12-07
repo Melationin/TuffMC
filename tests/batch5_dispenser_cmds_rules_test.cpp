@@ -259,18 +259,23 @@ void testDispenserBehaviors() {
                           0),
             "Honeycomb emits 1000");
 
-    // Wax sign
+    // Vanilla 26.1 HoneycombItem does NOT register a sign-waxing dispenser
+    // behavior (only blocks in HONEYCOMB_WAXABLES via Waxable / copper blocks):
+    // dispensing honeycomb at a sign falls back to default item ejection.
     world.setBlock(targetPos.relative(Direction::Down), Blocks::STONE.defaultState(),
                    3);
     world.setBlock(targetPos, Blocks::OAK_SIGN.defaultState(), 3);
     auto sign = signEntityAt(world, targetPos);
     require(sign && !sign->isWaxed, "Sign starts unwaxed");
+    const int beforeSignItems = countEntitiesOfType<ItemEntity>(world);
     triggerDispenserAt(world, dispPos, Direction::East,
                        itemStack(Items::HONEYCOMB, 1), &events);
     sign = signEntityAt(world, targetPos);
-    require(sign && sign->isWaxed, "Honeycomb waxes sign");
+    require(sign && !sign->isWaxed, "Honeycomb dispenser does not wax sign");
+    require(countEntitiesOfType<ItemEntity>(world) > beforeSignItems,
+            "Honeycomb falls back to default item dispense on sign");
     require(dispenserEntityAt(world, dispPos)->getItem(0).empty(),
-            "Honeycomb consumed on sign");
+            "Honeycomb ejected from dispenser on sign");
   }
 
   // Brush brushing adult Armadillo for armadillo_scute

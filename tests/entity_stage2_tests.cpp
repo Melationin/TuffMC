@@ -209,12 +209,13 @@ void testProjectilesTargetWoodenButtonEnderPearlAndWindCharge() {
   assert(propertyValue(world.getBlock({4, 65, 4}), PropertyKind::Power) > 0);
   assert(arrow->isInGround());
 
-  // Wooden button stays pressed past 30 ticks while an arrow overlaps it.
+  // Wooden button stays pressed past 30 ticks while an arrow overlaps its
+  // outline shape (pressed floor button maxY is 64 + 1/16 = 64.0625).
   world.setBlock({6, 64, 6},
                  defaultState("oak_button").with("face", "floor"), 3);
   assert(buttonUse(world, {6, 64, 6}, world.getBlock({6, 64, 6})));
   auto pinArrow = std::make_shared<Arrow>();
-  pinArrow->setPos(6.5, 64.2, 6.5);
+  pinArrow->setPos(6.5, 64.02, 6.5);
   pinArrow->setInGround(true);
   world.addEntity(pinArrow);
   for (int i = 0; i < 40; ++i)

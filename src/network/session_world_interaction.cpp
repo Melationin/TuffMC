@@ -541,11 +541,13 @@ bool Session::tryDestroyBlock(Pos targetPos) {
   }
   destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
                                          creative, mainHand);
-  const bool removed = world_->removeBlock(targetPos);
-  if (removed && !destroyState.isAir()) {
+  // Matches Block.playerWillDestroy (Block.java:512): emit player-attributed
+  // BLOCK_DESTROY before removeBlock mutates the world state.
+  if (!destroyState.isAir()) {
     world_->gameEvent(GameEventId::BlockDestroy, targetPos,
                       GameEventContext::of(playerEntity_.get(), destroyState));
   }
+  const bool removed = world_->removeBlock(targetPos);
   if (nonCreativePlay && removed && !destroyState.isAir()) {
     const bool canHarvest =
         !blockRequiresCorrectToolForDrops(destroyState) ||

@@ -20,6 +20,10 @@
 #include <vector>
 
 namespace tuff {
+namespace detail {
+std::optional<int> darkenedMaxLocalRawBrightness(const RandomTickAccess &access,
+                                                 Pos pos);
+} // namespace detail
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -581,7 +585,7 @@ RandomTickResult spreadingSnowyRandomTick(RandomTickAccess &level, Pos pos,
     level.setBlockAndUpdate(pos, Blocks::DIRT.defaultState());
     return RandomTickResult::Applied;
   }
-  const auto brightness = level.maxLocalRawBrightness(above);
+  const auto brightness = detail::darkenedMaxLocalRawBrightness(level, above);
   if (!brightness)
     return RandomTickResult::Unsupported;
   if (*brightness < 9)
@@ -673,8 +677,8 @@ RandomTickResult advanceTree(RandomTickAccess &level, Pos pos,
 
 RandomTickResult saplingRandomTick(RandomTickAccess &level, Pos pos,
                                    const BlockState &state, Random &random) {
-  const auto brightness =
-      level.maxLocalRawBrightness(pos.relative(Direction::Up));
+  const auto brightness = detail::darkenedMaxLocalRawBrightness(
+      level, pos.relative(Direction::Up));
   if (!brightness)
     return RandomTickResult::Unsupported;
   if (*brightness < 9 || random.nextInt(7) != 0)
@@ -717,6 +721,20 @@ bool saplingBonemeal(World &world, Pos pos, const BlockState &state) {
     (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
   }
   return true;
+}
+
+bool mangrovePropaguleIsValidBonemealTarget(const World &, Pos,
+                                            const BlockState &state) {
+  const bool hanging = state.getView("hanging") == "true";
+  const bool fullyGrown = detail::parseIntProp(state, "age", 4) == 4;
+  return !hanging || !fullyGrown;
+}
+
+bool mangrovePropaguleIsBonemealSuccess(World &world, Random &random, Pos pos,
+                                        const BlockState &state) {
+  if (state.getView("hanging") == "true")
+    return detail::parseIntProp(state, "age", 4) != 4;
+  return saplingIsBonemealSuccess(world, random, pos, state);
 }
 
 bool mangrovePropaguleBonemeal(World &world, Pos pos, const BlockState &state) {
@@ -926,9 +944,14 @@ bool mushroomBonemeal(World &world, Pos pos, const BlockState &state) {
     return restoreAndFail();
 
   for (int dy = 0; dy <= treeHeight; ++dy) {
+    // Matches AbstractHugeMushroomFeature.isValidPosition: calls
+    // getTreeRadiusForHeight(-1, -1, foliageRadius, dy).
+    // HugeRedMushroomFeature compares dy against treeHeight == -1 (yielding 0
+    // for all dy >= 0); HugeBrownMushroomFeature returns dy <= 3 ? 0 : foliageRadius.
     int radius = 0;
     if (isRed) {
-      if ((dy < treeHeight && dy >= treeHeight - 3) || dy == treeHeight)
+      constexpr int kCheckHeight = -1;
+      if ((dy < kCheckHeight && dy >= kCheckHeight - 3) || dy == kCheckHeight)
         radius = foliageRadius;
     } else {
       radius = dy <= 3 ? 0 : foliageRadius;
@@ -2264,11 +2287,11 @@ void bindPlantAndFloraInteractions(Block &block,
        }},
       {&Blocks::MANGROVE_PROPAGULE,
        [](Block &, BlockInteractionBehaviours &ib) {
-         // `MangrovePropaguleBlock` 只覆写 `performBonemeal`，判定沿用 `SaplingBlock`。
+         // Matches MangrovePropaguleBlock.java:116-133.
          ib.canSurvive = &mangrovePropaguleCanSurvive;
          ib.getStateForPlacement = &mangrovePropaguleGetStateForPlacement;
-         ib.isValidBonemealTarget = &saplingIsValidBonemealTarget;
-         ib.isBonemealSuccess = &saplingIsBonemealSuccess;
+         ib.isValidBonemealTarget = &mangrovePropaguleIsValidBonemealTarget;
+         ib.isBonemealSuccess = &mangrovePropaguleIsBonemealSuccess;
          ib.performBonemeal = &mangrovePropaguleBonemeal;
        }},
       {&Blocks::MANGROVE_LEAVES,

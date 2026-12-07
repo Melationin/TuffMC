@@ -600,6 +600,267 @@ void testLightningStrikeEmitter() {
          14);
 }
 
+void testS3Batch2AEntityAndBlockParity() {
+  // S3A-P1-15 / S3B-P1-18: Cauldron precipitation emits BlockChange with
+  // vanilla context and checks random chance before level/precipitation filters.
+  {
+    World world;
+    loadFloor(world);
+    const Pos emptyPos{2, 64, 2};
+    const Pos waterPos{4, 64, 2};
+    world.setBlock(emptyPos, Blocks::CAULDRON.defaultState(), 3);
+    world.setBlock(waterPos,
+                   Blocks::WATER_CAULDRON.defaultState().with("level", "1"), 3);
+    std::vector<RecordedEvent> events;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                              const GameEventContext &ctx) {
+      events.push_back({id, pos, ctx.sourceEntity, ctx.affectedState});
+    };
+    bool filledEmpty = false;
+    for (int i = 0; i < 400 && !filledEmpty; ++i) {
+      Blocks::CAULDRON.handlePrecipitation(world, emptyPos,
+                                           world.getBlock(emptyPos),
+                                           Precipitation::Rain);
+      filledEmpty = world.getBlock(emptyPos).is(Blocks::WATER_CAULDRON);
+    }
+    assert(filledEmpty);
+    assert(!events.empty() && events.back().id == GameEventId::BlockChange &&
+           events.back().sourceEntity == nullptr);
+
+    events.clear();
+    bool raisedWater = false;
+    for (int i = 0; i < 400 && !raisedWater; ++i) {
+      Blocks::WATER_CAULDRON.handlePrecipitation(world, waterPos,
+                                                 world.getBlock(waterPos),
+                                                 Precipitation::Rain);
+      raisedWater = propertyValue(world.getBlock(waterPos), PropertyKind::Level, 1) == 2;
+    }
+    assert(raisedWater);
+    assert(!events.empty() && events.back().id == GameEventId::BlockChange &&
+           events.back().affectedState.has_value() &&
+           propertyValue(*events.back().affectedState, PropertyKind::Level, 1) == 2);
+  }
+
+  // S3B-P1-2: Lightning striking clean unwaxed copper walks through clean
+  // copper and cleans nearby oxidized copper.
+  {
+    World world;
+    loadFloor(world);
+    const Pos strikePos{6, 64, 6};
+    world.setBlock(strikePos, Blocks::COPPER_BLOCK.defaultState(), 3);
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        if (dx == 0 && dz == 0)
+          continue;
+        world.setBlock({strikePos.x + dx, strikePos.y, strikePos.z + dz},
+                       Blocks::OXIDIZED_COPPER.defaultState(), 3);
+      }
+    }
+    auto bolt = std::make_shared<LightningBolt>();
+    bolt->visualOnly = true;
+    bolt->setPos(strikePos.x + 0.5, strikePos.y + 1.0, strikePos.z + 0.5);
+    world.addEntity(bolt);
+    bolt->tick(world);
+    int cleanedCount = 0;
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dz = -1; dz <= 1; ++dz) {
+        if (dx == 0 && dz == 0)
+          continue;
+        if (!world.getBlock({strikePos.x + dx, strikePos.y, strikePos.z + dz})
+                 .is(Blocks::OXIDIZED_COPPER)) {
+          ++cleanedCount;
+        }
+      }
+    }
+    assert(cleanedCount > 0);
+  }
+
+  // S3B-P1-16: Open eyeblossoms poison bees on contact outside Peaceful;
+  // closed eyeblossoms and Peaceful difficulty do not.
+  {
+    World world;
+    loadFloor(world);
+    world.setDifficulty(Difficulty::Normal);
+    const Pos openPos{2, 64, 6};
+    const Pos closedPos{4, 64, 6};
+    world.setBlock(openPos, Blocks::OPEN_EYEBLOSSOM.defaultState(), 3);
+    world.setBlock(closedPos, Blocks::CLOSED_EYEBLOSSOM.defaultState(), 3);
+    auto bee = std::make_shared<Bee>();
+    bee->setPos(2.5, 64.0, 6.5);
+    world.addEntity(bee);
+    StepBasedInsideBlockEffectApplier applier;
+
+    Blocks::CLOSED_EYEBLOSSOM.entityInside(world, closedPos,
+                                           world.getBlock(closedPos), *bee,
+                                           applier, true);
+    assert(!bee->hasEffect(MobEffectId::Poison));
+
+    world.setDifficulty(Difficulty::Peaceful);
+    Blocks::OPEN_EYEBLOSSOM.entityInside(world, openPos,
+                                         world.getBlock(openPos), *bee, applier,
+                                         true);
+    assert(!bee->hasEffect(MobEffectId::Poison));
+
+    world.setDifficulty(Difficulty::Normal);
+    Blocks::OPEN_EYEBLOSSOM.entityInside(world, openPos,
+                                         world.getBlock(openPos), *bee, applier,
+                                         true);
+    assert(bee->hasEffect(MobEffectId::Poison));
+    assert(bee->getEffect(MobEffectId::Poison)->duration == 25);
+  }
+
+  // S3C-P1-25: Slime block bounces living at 1.0x, non-living at 0.8x, and
+  // skips fall damage when crouching/suppressing bounce.
+  {
+    World world;
+    loadFloor(world);
+    const Pos slimePos{6, 63, 2};
+    world.setBlock(slimePos, Blocks::SLIME_BLOCK.defaultState(), 3);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{6.5, 64.0, 2.5}, "P");
+    player->creative = false;
+    player->deltaMovement = {0.0, -1.0, 0.0};
+    world.addEntity(player);
+    Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, *player);
+    assert(std::abs(player->deltaMovement.y - 1.0) < 1e-6);
+
+    player->setPose(Pose::Crouching);
+    Blocks::SLIME_BLOCK.fallOn(world, slimePos, world.getBlock(slimePos),
+                               *player, 10.0);
+    assert(std::abs(player->health() - 20.0f) < 1e-4f);
+
+    auto item = std::make_shared<ItemEntity>(
+        world, Vec3{6.5, 64.0, 2.5}, itemStack("minecraft:stone", 1),
+        Vec3{0.0, -1.0, 0.0});
+    world.addEntity(item);
+    Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, *item);
+    assert(std::abs(item->deltaMovement.y - 0.8) < 1e-6);
+  }
+
+  // S3C-P1-26: Beds halve fall distance before safe-fall subtraction.
+  {
+    World world;
+    loadFloor(world);
+    const Pos bedPos{8, 64, 2};
+    world.setBlock(bedPos, Blocks::RED_BED.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{8.5, 65.0, 2.5}, "P");
+    player->creative = false;
+    world.addEntity(player);
+    Blocks::RED_BED.fallOn(world, bedPos, world.getBlock(bedPos), *player, 5.0);
+    assert(std::abs(player->health() - 20.0f) < 1e-4f);
+    Blocks::RED_BED.fallOn(world, bedPos, world.getBlock(bedPos), *player, 8.0);
+    assert(std::abs(player->health() - 19.0f) < 1e-4f);
+  }
+
+  // S3C-P1-27: Lit campfires damage only living entities (not items).
+  {
+    World world;
+    loadFloor(world);
+    const Pos campPos{10, 64, 2};
+    world.setBlock(campPos, Blocks::CAMPFIRE.defaultState().with("lit", "true"),
+                   3);
+    auto item = std::make_shared<ItemEntity>(
+        world, Vec3{10.5, 64.5, 2.5}, itemStack("minecraft:stone", 1), Vec3{});
+    world.addEntity(item);
+    StepBasedInsideBlockEffectApplier applier;
+    for (int i = 0; i < 10; ++i) {
+      Blocks::CAMPFIRE.entityInside(world, campPos, world.getBlock(campPos),
+                                    *item, applier, true);
+    }
+    assert(!item->isRemoved());
+
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{10.5, 64.5, 2.5}, "P");
+    player->creative = false;
+    world.addEntity(player);
+    Blocks::CAMPFIRE.entityInside(world, campPos, world.getBlock(campPos),
+                                  *player, applier, true);
+    assert(player->health() < 20.0f);
+  }
+
+  // S3C-P1-28: Landing on upward pointed dripstone tip uses stalagmite/fall
+  // damage semantics (isFall, bypassesArmor, !damagesHelmet), not FallingStalactite.
+  {
+    World world;
+    loadFloor(world);
+    const Pos dripPos{12, 64, 2};
+    world.setBlock(dripPos,
+                   Blocks::POINTED_DRIPSTONE.defaultState()
+                       .with("vertical_direction", "up")
+                       .with("thickness", "tip"),
+                   3);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{12.5, 65.0, 2.5}, "P");
+    player->creative = false;
+    world.addEntity(player);
+    Blocks::POINTED_DRIPSTONE.fallOn(world, dripPos, world.getBlock(dripPos),
+                                     *player, 3.0);
+    const DamageSource *lastSrc = player->getLastDamageSource(world);
+    assert(lastSrc != nullptr);
+    assert(lastSrc->isFall && lastSrc->bypassesArmor && !lastSrc->damagesHelmet);
+    assert(lastSrc->kind != DamageKind::FallingStalactite);
+  }
+
+  // S3C-P1-29: Per-block projectile permissions (TNT ignores
+  // projectilesCanBreakBlocks and preserves living owner; non-impact projectiles
+  // do not break chorus/pot; mob-owned burning arrow respects mobGriefing).
+  {
+    World world;
+    loadFloor(world);
+    const Pos tntPos{2, 65, 10};
+    const Pos chorusPos{4, 65, 10};
+    const Pos campPos{6, 65, 10};
+    world.setBlock(tntPos, Blocks::TNT.defaultState(), 3);
+    world.setBlock(chorusPos, Blocks::CHORUS_FLOWER.defaultState(), 3);
+    world.setBlock(campPos,
+                   Blocks::CAMPFIRE.defaultState().with("lit", "false"), 3);
+
+    auto shooter =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 65.0, 8.0}, "Shooter");
+    world.addEntity(shooter);
+
+    auto shootInto = [&](auto proj, double x, double y, double zStart) {
+      proj->setPos(x, y, zStart);
+      proj->setDeltaMovement(0.0, 0.0, 1.5);
+      world.addEntity(proj);
+      proj->tick(world);
+    };
+
+    world.rules.projectilesCanBreakBlocks = false;
+    auto fireArrow = std::make_shared<Arrow>();
+    fireArrow->setOwner(shooter.get());
+    fireArrow->igniteForSeconds(5.0f);
+    shootInto(fireArrow, 2.5, 65.5, 9.4);
+    assert(world.getBlock(tntPos).isAir());
+    bool foundOwnedTnt = false;
+    for (const auto &e : world.entities) {
+      if (auto *tnt = dynamic_cast<PrimedTnt *>(e.get())) {
+        if (tnt->getOwner(world) == shooter.get())
+          foundOwnedTnt = true;
+      }
+    }
+    assert(foundOwnedTnt);
+
+    // Non-impact projectile (ender pearl) must not break chorus flower even when
+    // projectilesCanBreakBlocks = true.
+    world.rules.projectilesCanBreakBlocks = true;
+    auto pearl = std::make_shared<ThrownEnderpearl>();
+    shootInto(pearl, 4.5, 65.5, 9.4);
+    assert(world.getBlock(chorusPos).is(Blocks::CHORUS_FLOWER));
+
+    // Mob-owned burning arrow with mobGriefing=false must not ignite campfire.
+    world.rules.mobGriefing = false;
+    auto mob = std::make_shared<Zombie>("minecraft:zombie");
+    mob->setPos(6.5, 65.0, 7.0);
+    world.addEntity(mob);
+    auto mobArrow = std::make_shared<Arrow>();
+    mobArrow->setOwner(mob.get());
+    mobArrow->igniteForSeconds(5.0f);
+    shootInto(mobArrow, 6.5, 65.2, 9.4);
+    assert(!litOf(world.getBlock(campPos)));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -611,5 +872,6 @@ int main() {
   testElytraGlideEmitter();
   testInstrumentPlayEmitter();
   testLightningStrikeEmitter();
+  testS3Batch2AEntityAndBlockParity();
   return 0;
 }

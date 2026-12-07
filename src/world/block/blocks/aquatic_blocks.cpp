@@ -48,7 +48,14 @@ bool frostedIceFewerNeighborsThan(World &world, Pos p, int limit) {
 }
 
 void frostedIceMelt(World &world, Pos p) {
-  world.setBlock(p, Blocks::WATER.defaultState(), 3);
+  // Matches IceBlock.melt (IceBlock.java:60-67): evaporate in ultrawarm
+  // dimensions; otherwise replace with water and notify water at pos.
+  if (world.waterEvaporates) {
+    world.removeBlock(p, false);
+  } else {
+    world.setBlock(p, Blocks::WATER.defaultState(), 3);
+    world.neighborChanged(p, Blocks::WATER);
+  }
 }
 
 bool frostedIceSlightlyMelt(World &world, Pos p, const BlockState &state) {

@@ -1817,8 +1817,7 @@ bool smallDripleafCanSurvive(World &world, Pos pos, const BlockState &state) {
   }
   const FluidState atPos = fluidStateOf(world.getBlock(pos));
   return atPos.isSourceOfType(Fluids::water()) &&
-         (world.hasBlockTag(below, "minecraft:dirt").value_or(false) ||
-          below.is(Blocks::FARMLAND));
+         world.hasTag(below, BlockTag::SupportsVegetation);
 }
 
 std::optional<BlockState>
@@ -1837,21 +1836,22 @@ smallDripleafGetStateForPlacement(World &world, const Block &block,
     return std::nullopt;
   }
   const FluidState fs = fluidStateOf(world.getBlock(ctx.targetPos));
+  const bool isWater = fluidHasTag(fs.getType(), FluidTag::Water);
   return block.defaultState()
       .with("half", "lower")
-      .with("waterlogged", fs.isSourceOfType(Fluids::water()) ? "true" : "false")
+      .with("waterlogged", isWater ? "true" : "false")
       .with("facing", directionName(opposite(ctx.horizontalFacing)));
 }
 
 void smallDripleafSetPlacedBy(World &world, Pos pos, const BlockState &state) {
   const Pos abovePos = pos.relative(Direction::Up);
   const FluidState aboveFluid = fluidStateOf(world.getBlock(abovePos));
+  const bool aboveIsWater = fluidHasTag(aboveFluid.getType(), FluidTag::Water);
   world.setBlock(
       abovePos,
       Blocks::SMALL_DRIPLEAF.defaultState()
           .with("half", "upper")
-          .with("waterlogged",
-                aboveFluid.isSourceOfType(Fluids::water()) ? "true" : "false")
+          .with("waterlogged", aboveIsWater ? "true" : "false")
           .with("facing", state.getView("facing")),
       3);
 }
@@ -2139,9 +2139,7 @@ bool respawnAnchorUseItemOn(World &world, Pos pos, const BlockState &state,
 }
 
 bool respawnAnchorCanSetSpawn(const World &world) noexcept {
-  const DimensionTypeSpec &dim = world.dimension();
-  return dim.id == "minecraft:the_nether" ||
-         (!dim.bedWorks && dim.waterEvaporates && dim.fastLava);
+  return world.dimension().respawnAnchorWorks;
 }
 
 bool isWaterThatWouldFlow(const World &world, Pos pos) {
@@ -2434,10 +2432,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
         beh.onPlace = &furnaceOnPlace;
         beh.affectNeighborsAfterRemoval = &furnaceAffectRemoval;
       };
-  static constexpr BlockBehavioursBinderFn kBindOre =
-      [](Block &, BlockBehaviours &beh) {
-        beh.tick = &redstoneOreTick;
-      };
   static constexpr BlockBehavioursBinderFn kBindPumpkin =
       [](Block &, BlockBehaviours &beh) {
         beh.onPlace = &carvedPumpkinOnPlace;
@@ -2524,8 +2518,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
          beh.updateShape = &tripWireUpdateShape;
          beh.tick = &tripWireTick;
        }},
-      {&Blocks::REDSTONE_ORE, kBindOre},
-      {&Blocks::DEEPSLATE_REDSTONE_ORE, kBindOre},
       {&Blocks::REDSTONE_LAMP,
        [](Block &, BlockBehaviours &beh) {
          beh.neighborChanged = &redstoneLampNeighborChanged;

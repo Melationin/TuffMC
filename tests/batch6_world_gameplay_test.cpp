@@ -570,11 +570,15 @@ void testProjectileGameRules() {
   shootBlock(std::make_shared<ThrownTrident>(), 6.5);
   B6_CHECK(world.getBlock(dripPos).is(Blocks::POINTED_DRIPSTONE));
 
+  // Vanilla 26.1 TntBlock.onProjectileHit checks projectile.mayInteract(level, pos)
+  // rather than projectilesCanBreakBlocks; a burning arrow with no player owner
+  // (or permitted player) still ignites TNT.
   auto fireArrow1 = std::make_shared<Arrow>();
   fireArrow1->igniteForSeconds(5.0f);
   shootBlock(fireArrow1, 8.5);
-  B6_CHECK(world.getBlock(tntPos).is(Blocks::TNT));
+  B6_CHECK(world.getBlock(tntPos).isAir());
 
+  world.setBlock(tntPos, Blocks::TNT.defaultState(), 3);
   world.rules.projectilesCanBreakBlocks = true;
   shootBlock(std::make_shared<Snowball>(), 2.5);
   shootBlock(std::make_shared<Snowball>(), 4.5);

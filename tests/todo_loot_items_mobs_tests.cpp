@@ -395,7 +395,9 @@ void testMinecartCommandBlockAndDetectorOutput() {
   cmdCart->tick(world);
   CHECK(cmdCart->successCount == 1);
 
-  // Custom executor producing successCount = 19 clamps detector rail analog signal to 15.
+  // Custom executor producing successCount = 19: vanilla 26.1
+  // DetectorRailBlock.getAnalogOutputSignal returns raw successCount (19);
+  // ComparatorBlock clamps to [0, 15] when reading.
   world.commandBlockExecutor = [](World &, Vec3, float, std::string_view cmd,
                                   int, CommandBlockExecution &out) -> bool {
     if (cmd == "test_19") {
@@ -419,7 +421,7 @@ void testMinecartCommandBlockAndDetectorOutput() {
                                                 std::uint8_t{1}),
       18);
   CHECK(Blocks::DETECTOR_RAIL.getAnalogOutputSignal(
-            world, detPos, world.getBlock(detPos), Direction::Down) == 15);
+            world, detPos, world.getBlock(detPos), Direction::Down) == 19);
 
   cmdCart->successCount = 6;
   CHECK(Blocks::DETECTOR_RAIL.getAnalogOutputSignal(

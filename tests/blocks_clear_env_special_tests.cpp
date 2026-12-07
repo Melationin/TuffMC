@@ -908,6 +908,189 @@ void testMiscSpecialBlocks() {
   std::printf("  [PASS] testMiscSpecialBlocks\n");
 }
 
+void testS3P1EnvSpecialParity() {
+  // S3A-P1-14: Redstone ore has no scheduled shutoff tick; stays lit under
+  // randomTickSpeed=0 even after 600+ ticks.
+  {
+    assert(Blocks::REDSTONE_ORE.behaviours().tick == nullptr);
+    assert(Blocks::DEEPSLATE_REDSTONE_ORE.behaviours().tick == nullptr);
+
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    world.rules.randomTickSpeed = 0;
+    const Pos orePos{4, 63, 4};
+    world.rawSetBlock(orePos, Blocks::REDSTONE_ORE.defaultState());
+    auto mob = std::make_shared<Mob>("minecraft:zombie");
+    mob->setNoAi(true);
+    mob->setPos(4.5, 64.0, 4.5);
+    mob->onGround = true;
+    world.addEntity(mob);
+    Blocks::REDSTONE_ORE.stepOn(world, orePos, world.getBlock(orePos), *mob);
+    assert(world.getBlock(orePos).getView("lit") == "true");
+    for (int t = 0; t < 605; ++t)
+      world.tick();
+    assert(world.getBlock(orePos).getView("lit") == "true");
+  }
+
+  // S3B-P1-5: Falling stalactite sets hurtEntities only on tip / tip_merge.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos ceiling{8, 71, 8};
+    const Pos segBase{8, 70, 8};
+    const Pos segFrustum{8, 69, 8};
+    const Pos segTip{8, 68, 8};
+    world.rawSetBlock(ceiling, Blocks::STONE.defaultState());
+    world.rawSetBlock(segBase, Blocks::POINTED_DRIPSTONE.defaultState()
+                                   .with("vertical_direction", "down")
+                                   .with("thickness", "base"));
+    world.rawSetBlock(segFrustum, Blocks::POINTED_DRIPSTONE.defaultState()
+                                      .with("vertical_direction", "down")
+                                      .with("thickness", "frustum"));
+    world.rawSetBlock(segTip, Blocks::POINTED_DRIPSTONE.defaultState()
+                                  .with("vertical_direction", "down")
+                                  .with("thickness", "tip"));
+    world.setBlock(ceiling, Blocks::AIR.defaultState(), 3);
+    for (int t = 0; t < 3; ++t)
+      world.tick();
+    int totalSegments = 0;
+    int hurtingTips = 0;
+    int nonHurtingUpper = 0;
+    for (const auto &e : world.entities) {
+      if (auto *fb = dynamic_cast<FallingBlockEntity *>(e.get())) {
+        if (fb->blockState.is(Blocks::POINTED_DRIPSTONE)) {
+          ++totalSegments;
+          const std::string_view thick = fb->blockState.getView("thickness");
+          if (thick == "tip" || thick == "tip_merge") {
+            assert(fb->hurtEntities);
+            ++hurtingTips;
+          } else {
+            assert(!fb->hurtEntities);
+            ++nonHurtingUpper;
+          }
+        }
+      }
+    }
+    assert(totalSegments == 3 && hurtingTips == 1 && nonHurtingUpper == 2);
+  }
+
+  // S3B-P1-13: Straight low walls raise their center post for wall_post_override.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos wLeft{14, 64, 14};
+    const Pos wMid{15, 64, 14};
+    const Pos wRight{16, 64, 14};
+    world.setBlock(wLeft, Blocks::COBBLESTONE_WALL.defaultState(), 3);
+    world.setBlock(wRight, Blocks::COBBLESTONE_WALL.defaultState(), 3);
+    world.setBlock(wMid,
+                   world.updateFromNeighbourShapes(
+                       wMid, Blocks::COBBLESTONE_WALL.defaultState()),
+                   3);
+    assert(world.getBlock(wMid).getView("east") == "low");
+    assert(world.getBlock(wMid).getView("west") == "low");
+    assert(world.getBlock(wMid).getView("up") == "false");
+
+    world.setBlock(wMid.relative(Direction::Up), Blocks::TORCH.defaultState(), 3);
+    assert(world.getBlock(wMid).getView("up") == "true");
+
+    world.setBlock(wMid.relative(Direction::Up), Blocks::AIR.defaultState(), 3);
+    assert(world.getBlock(wMid).getView("up") == "false");
+
+    world.setBlock(wMid.relative(Direction::Up),
+                   Blocks::STONE_PRESSURE_PLATE.defaultState(), 3);
+    assert(world.getBlock(wMid).getView("up") == "true");
+  }
+
+  // S3B-P1-14: Respawn anchor honors dimension().respawnAnchorWorks rather than
+  // hardcoding the Nether ID.
+  {
+    DimensionTypeSpec safeCustom = overworldDimensionType();
+    safeCustom.id = "custom:safe_anchor";
+    safeCustom.respawnAnchorWorks = true;
+    safeCustom.waterEvaporates = false;
+    safeCustom.bedWorks = true;
+    World safeWorld(safeCustom, 100000, "custom:safe_anchor");
+    safeWorld.loadChunk(0, 0);
+    const Pos anchorPos{6, 64, 6};
+    safeWorld.setBlock(anchorPos,
+                       Blocks::RESPAWN_ANCHOR.defaultState().with("charges", "2"),
+                       3);
+    auto sp = std::make_shared<ServerPlayer>(safeWorld, Vec3{6.5, 65.0, 6.5});
+    BlockUseContext ctx;
+    ctx.sourceEntity = sp.get();
+    assert(Blocks::RESPAWN_ANCHOR.useWithoutItem(
+        safeWorld, anchorPos, safeWorld.getBlock(anchorPos), ctx));
+    assert(safeWorld.getBlock(anchorPos).is(Blocks::RESPAWN_ANCHOR));
+    assert(sp->respawnPos && *sp->respawnPos == anchorPos);
+
+    DimensionTypeSpec unsafeNether = netherDimensionType();
+    unsafeNether.respawnAnchorWorks = false;
+    World unsafeWorld(unsafeNether, 100000, "minecraft:the_nether");
+    unsafeWorld.loadChunk(0, 0);
+    unsafeWorld.setBlock(
+        anchorPos, Blocks::RESPAWN_ANCHOR.defaultState().with("charges", "1"), 3);
+    BlockUseContext boomCtx;
+    assert(Blocks::RESPAWN_ANCHOR.useWithoutItem(
+        unsafeWorld, anchorPos, unsafeWorld.getBlock(anchorPos), boomCtx));
+    assert(unsafeWorld.getBlock(anchorPos).isAir());
+  }
+
+  // S3B-P1-17: Rails reject leaves as structural support (both flat placement
+  // and ascending rail raised end).
+  {
+    World world = makeLoadedWorld(0, 2, 0, 2);
+    const Pos leafFloor{20, 64, 20};
+    const Pos railOverLeaf{20, 65, 20};
+    world.rawSetBlock(leafFloor, Blocks::OAK_LEAVES.defaultState());
+    assert(!Blocks::RAIL.canSurvive(world, railOverLeaf,
+                                    Blocks::RAIL.defaultState()));
+
+    const Pos stoneFloor{22, 64, 20};
+    const Pos ascRail{22, 65, 20};
+    const Pos eastLeaf{23, 65, 20};
+    world.rawSetBlock(stoneFloor, Blocks::STONE.defaultState());
+    assert(Blocks::RAIL.canSurvive(world, ascRail, Blocks::RAIL.defaultState()));
+    world.rawSetBlock(eastLeaf, Blocks::OAK_LEAVES.defaultState());
+    world.rawSetBlock(
+        ascRail, Blocks::RAIL.defaultState().with("shape", "ascending_east"));
+    Blocks::RAIL.neighborChanged(world, ascRail, world.getBlock(ascRail),
+                                 Blocks::OAK_LEAVES, false);
+    assert(world.getBlock(ascRail).isAir());
+  }
+
+  // S3B-P1-19: Small dripleaf accepts #minecraft:supports_vegetation under
+  // source water (e.g. mud) and copies waterlogging from flowing water.
+  {
+    World world = makeLoadedWorld(0, 2, 0, 2);
+    const Pos mudFloor{26, 64, 20};
+    const Pos dripPos{26, 65, 20};
+    world.rawSetBlock(mudFloor, Blocks::MUD.defaultState());
+    world.rawSetBlock(dripPos, Blocks::WATER.defaultState());
+    assert(Blocks::SMALL_DRIPLEAF.canSurvive(
+        world, dripPos,
+        Blocks::SMALL_DRIPLEAF.defaultState().with("half", "lower")));
+
+    const Pos clayFloor{28, 64, 20};
+    const Pos flowLower{28, 65, 20};
+    const Pos flowUpper{28, 66, 20};
+    world.rawSetBlock(clayFloor, Blocks::CLAY.defaultState());
+    world.rawSetBlock(flowLower,
+                      Blocks::WATER.defaultState().with("level", "1"));
+    world.rawSetBlock(flowUpper,
+                      Blocks::WATER.defaultState().with("level", "2"));
+    BlockPlaceContext pctx;
+    pctx.targetPos = flowLower;
+    pctx.horizontalFacing = Direction::North;
+    auto placed = Blocks::SMALL_DRIPLEAF.getStateForPlacement(world, pctx);
+    assert(placed && placed->getView("waterlogged") == "true");
+    world.setBlock(flowLower, *placed, 3);
+    Blocks::SMALL_DRIPLEAF.setPlacedBy(world, flowLower, *placed);
+    assert(world.getBlock(flowUpper).is(Blocks::SMALL_DRIPLEAF));
+    assert(world.getBlock(flowUpper).getView("half") == "upper");
+    assert(world.getBlock(flowUpper).getView("waterlogged") == "true");
+  }
+
+  std::printf("  [PASS] testS3P1EnvSpecialParity\n");
+}
+
 } // namespace
 
 int main() {
@@ -918,6 +1101,7 @@ int main() {
   testDripleavesAndDripstone();
   testPortalAnchorAndDragonEgg();
   testMiscSpecialBlocks();
+  testS3P1EnvSpecialParity();
   std::printf("All blocks_clear_env_special_tests passed.\n");
   return 0;
 }

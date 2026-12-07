@@ -1229,7 +1229,8 @@ bool MinecartHopper::suckInItems(World &world) {
   const Pos abovePos{static_cast<int>(std::floor(position.x)),
                      static_cast<int>(std::floor(position.y + 1.0 + 0.5)),
                      static_cast<int>(std::floor(position.z))};
-  if (ResolvedContainerView src = resolveContainerView(world, abovePos, true);
+  if (ResolvedContainerView src =
+          resolveContainerView(world, abovePos, true, true);
       src.valid()) {
     auto tryTakeSlot = [&](int slot) -> bool {
       const int firstSize = src.first->containerSize();

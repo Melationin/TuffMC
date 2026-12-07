@@ -2,17 +2,25 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/potion.hpp"
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <limits>
 
@@ -653,12 +661,10 @@ void testDispenserRegistryAndBehaviors() {
            &Items::ARROW,
            &Items::SPECTRAL_ARROW,
            &Items::TIPPED_ARROW,
-           &Items::TRIDENT,
            &Items::SNOWBALL,
            &Items::EGG,
            &Items::BLUE_EGG,
            &Items::BROWN_EGG,
-           &Items::ENDER_PEARL,
            &Items::EXPERIENCE_BOTTLE,
            &Items::WIND_CHARGE,
            &Items::MINECART,
@@ -890,11 +896,9 @@ void testDispenserRegistryAndBehaviors() {
            {&Items::ARROW, "minecraft:arrow", true},
            {&Items::SPECTRAL_ARROW, "minecraft:spectral_arrow", true},
            {&Items::TIPPED_ARROW, "minecraft:arrow", true},
-           {&Items::TRIDENT, "minecraft:trident", true},
            {&Items::SNOWBALL, "minecraft:snowball", false},
            {&Items::EGG, "minecraft:egg", false},
            {&Items::BLUE_EGG, "minecraft:egg", false},
-           {&Items::ENDER_PEARL, "minecraft:ender_pearl", false},
            {&Items::EXPERIENCE_BOTTLE, "minecraft:experience_bottle", false},
            {&Items::WIND_CHARGE, "minecraft:wind_charge", false},
        }) {
@@ -1471,6 +1475,12 @@ void testContainerAndShulkerBoxBlockEvents() {
   assert(!chest->lidShouldBeOpen);
   assert(observed.size() == 2 && observed.back().type == 1 &&
          observed.back().data == 0);
+  // Drain ChestBlock 5-tick ContainerOpenersCounter.recheckOpeners().
+  for (int i = 0; i < 4; ++i)
+    w.tick();
+  assert(observed.size() == 3 && observed.back().pos == chestPos &&
+         observed.back().type == 1 && observed.back().data == 0);
+  observed.clear();
 
   // Unknown event type & missing BE must return false.
   assert(!Blocks::CHEST.triggerEvent(w, chestPos, w.getBlock(chestPos), 2, 1));
@@ -1487,13 +1497,18 @@ void testContainerAndShulkerBoxBlockEvents() {
   containerUpdateOpenCount(w, trapPos, w.getBlock(trapPos), +1);
   w.tick();
   assert(trap->lidShouldBeOpen);
-  assert(observed.size() == 3 && observed.back().pos == trapPos &&
+  assert(observed.size() == 1 && observed.back().pos == trapPos &&
          observed.back().type == 1 && observed.back().data == 1);
   containerUpdateOpenCount(w, trapPos, w.getBlock(trapPos), -1);
   w.tick();
   assert(!trap->lidShouldBeOpen);
-  assert(observed.size() == 4 && observed.back().pos == trapPos &&
+  assert(observed.size() == 2 && observed.back().pos == trapPos &&
          observed.back().data == 0);
+  for (int i = 0; i < 4; ++i)
+    w.tick();
+  assert(observed.size() == 3 && observed.back().pos == trapPos &&
+         observed.back().type == 1 && observed.back().data == 0);
+  observed.clear();
 
   // 3. ShulkerBoxBlockEntity: openCount + animationStatus Opening/Closing.
   const Pos shulkerPos{9, 64, 3};
@@ -1506,24 +1521,24 @@ void testContainerAndShulkerBoxBlockEvents() {
   w.tick();
   assert(box->openCount == 1);
   assert(box->animationStatus == ShulkerAnimationStatus::Opening);
-  assert(observed.size() == 5 && observed.back().pos == shulkerPos &&
+  assert(observed.size() == 1 && observed.back().pos == shulkerPos &&
          observed.back().type == 1 && observed.back().data == 1);
 
   containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), +1);
   w.tick();
   assert(box->openCount == 2);
-  assert(observed.size() == 6 && observed.back().data == 2);
+  assert(observed.size() == 2 && observed.back().data == 2);
 
   containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), -1);
   w.tick();
   assert(box->openCount == 1);
-  assert(observed.size() == 7 && observed.back().data == 1);
+  assert(observed.size() == 3 && observed.back().data == 1);
 
   containerUpdateOpenCount(w, shulkerPos, w.getBlock(shulkerPos), -1);
   w.tick();
   assert(box->openCount == 0);
   assert(box->animationStatus == ShulkerAnimationStatus::Closing);
-  assert(observed.size() == 8 && observed.back().data == 0);
+  assert(observed.size() == 4 && observed.back().data == 0);
   assert(!Blocks::SHULKER_BOX.triggerEvent(w, shulkerPos,
                                            w.getBlock(shulkerPos), 9, 1));
 
@@ -1850,6 +1865,505 @@ void testS3CP0ContainerAndDispenserParityFixes() {
   }
 }
 
+void testS3CP1ContainerAndDispenserParityFixes() {
+  // 1. S3C-P1-2 & S3C-P1-3: Per-type opener hooks, spectator exclusion,
+  //    source-entity attribution, and 5-tick reconciliation for chests/barrels.
+  {
+    World w;
+    setupPlatform(w);
+    std::vector<std::pair<GameEventId, Entity *>> gameEvents;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &ctx) {
+      gameEvents.push_back({id, ctx.sourceEntity});
+    };
+
+    // Furnace must NOT emit ContainerOpen/ContainerClose or increment openCount.
+    const Pos furnacePos{4, 64, 4};
+    w.setBlock(furnacePos, Blocks::FURNACE.defaultState(), 3);
+    auto furnace = furnaceEntityAt(w, furnacePos);
+    assert(furnace != nullptr);
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{4.5, 64.0, 5.5}, "Opener");
+    w.addEntity(player);
+    containerUpdateOpenCount(w, *furnace, +1, player.get());
+    assert(furnace->openCount == 0);
+    assert(gameEvents.empty());
+
+    // Spectator opening a chest must NOT increment openCount or emit events.
+    const Pos chestPos{6, 64, 4};
+    w.setBlock(chestPos, Blocks::TRAPPED_CHEST.defaultState(), 3);
+    auto chest = chestEntityAt(w, chestPos);
+    assert(chest != nullptr);
+    player->spectator = true;
+    containerUpdateOpenCount(w, *chest, +1, player.get());
+    assert(chest->openCount == 0);
+    assert(gameEvents.empty());
+
+    // Non-spectator opening emits ContainerOpen with actor and stays open across 5-tick rechecks.
+    player->spectator = false;
+    containerUpdateOpenCount(w, *chest, +1, player.get());
+    assert(chest->openCount == 1);
+    assert(trappedChestSignal(w, chestPos) == 1);
+    assert(gameEvents.size() == 1 &&
+           gameEvents.back().first == GameEventId::ContainerOpen &&
+           gameEvents.back().second == player.get());
+    tickN(w, 6);
+    assert(chest->openCount == 1);
+
+    // If opener switches to spectator without closing, 5-tick recheck reconciles to 0.
+    gameEvents.clear();
+    player->spectator = true;
+    tickN(w, 6);
+    assert(chest->openCount == 0);
+    assert(trappedChestSignal(w, chestPos) == 0);
+    bool sawClose = false;
+    for (const auto &[ev, src] : gameEvents) {
+      if (ev == GameEventId::ContainerClose && src == nullptr)
+        sawClose = true;
+    }
+    assert(sawClose);
+
+    // Barrel 5-tick reconciliation closes orphaned open barrel.
+    const Pos barrelPos{8, 64, 4};
+    w.setBlock(barrelPos, Blocks::BARREL.defaultState(), 3);
+    containerUpdateOpenCount(w, barrelPos, w.getBlock(barrelPos), +1);
+    assert(openOf(w.getBlock(barrelPos)));
+    tickN(w, 5);
+    assert(!openOf(w.getBlock(barrelPos)));
+  }
+
+  // 2. S3C-P1-4 / S3B-P1-1: Copper chest placement picks least-oxidized variant
+  //    and unwaxes mixed wax pairs before syncing partner via chestUpdateShape.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos leftPos{10, 64, 10};
+    const Pos rightPos{11, 64, 10};
+    w.setBlock(leftPos,
+               Blocks::WAXED_COPPER_CHEST.defaultState()
+                   .with("facing", "north")
+                   .with("type", "single"),
+               3);
+    const BlockState incoming = chestPlacementState(
+        w, rightPos, Blocks::OXIDIZED_COPPER_CHEST.defaultState(),
+        Direction::South, Direction::East, true);
+    // Clean (waxed) + Oxidized (unwaxed) -> Clean UNWAXED on both halves!
+    assert(incoming.is(Blocks::COPPER_CHEST));
+    w.setBlock(rightPos, incoming, 3);
+    assert(w.getBlock(rightPos).is(Blocks::COPPER_CHEST));
+    assert(w.getBlock(leftPos).is(Blocks::COPPER_CHEST));
+  }
+
+  // 3. S3C-P1-5 & S3C-P1-6: Dispenser/dropper unpack loot in getRandomSlot,
+  //    while disabled/sleeping hoppers do not roll loot prematurely.
+  {
+    World w;
+    setupPlatform(w);
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(lootReg->loadSingleJson(
+        "test:single_apple",
+        R"({"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:apple"}]}]})",
+        err));
+    w.setLootTables(lootReg);
+
+    // Dispenser with pending loot fires an apple instead of failing empty.
+    const Pos dispPos{14, 64, 10};
+    w.setBlock(dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+    disp->setLootTable("test:single_apple", 42LL);
+    Random rng(1);
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(!disp->lootTable.has_value());
+    assert(countItemEntities(w, "minecraft:apple") == 1);
+
+    // Redstone-disabled hopper must NOT unpack its own loot or adjacent chest loot.
+    const Pos disabledHopperPos{18, 64, 10};
+    const Pos chestAbovePos{18, 65, 10};
+    w.setBlock(Pos{17, 64, 10}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    w.setBlock(chestAbovePos, Blocks::CHEST.defaultState(), 3);
+    auto chestAbove = chestEntityAt(w, chestAbovePos);
+    assert(chestAbove != nullptr);
+    chestAbove->setLootTable("test:single_apple", 99LL);
+    w.setBlock(disabledHopperPos,
+               Blocks::HOPPER.defaultState()
+                   .with("facing", "down")
+                   .with("enabled", "false"),
+               3);
+    assert(w.getBlock(disabledHopperPos).getView("enabled") == "false");
+    auto disabledHopper = hopperEntityAt(w, disabledHopperPos);
+    assert(disabledHopper != nullptr);
+    disabledHopper->setLootTable("test:single_apple", 100LL);
+    tickN(w, 10);
+    assert(disabledHopper->lootTable.has_value());
+    assert(chestAbove->lootTable.has_value());
+
+    // Sleeping empty hopper next to a destination loot chest does not unpack destination chest.
+    const Pos idleHopperPos{20, 64, 10};
+    const Pos destChestPos{21, 64, 10};
+    w.setBlock(destChestPos, Blocks::CHEST.defaultState(), 3);
+    auto destChest = chestEntityAt(w, destChestPos);
+    assert(destChest != nullptr);
+    destChest->setLootTable("test:single_apple", 101LL);
+    w.setBlock(idleHopperPos,
+               Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+    tickN(w, 5);
+    assert(destChest->lootTable.has_value());
+  }
+
+  // 4. S3C-P1-9: Crafter inserting 3 glass bottles into brewing stand side
+  //    stacks all 3 into slot 0 instead of splitting 1+1+1 across slots 0..2.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos crafterPos{24, 64, 10};
+    const Pos standPos{25, 64, 10};
+    w.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
+    w.setBlock(crafterPos,
+               Blocks::CRAFTER.defaultState().with("orientation", "east_up"), 3);
+    auto crafter = crafterEntityAt(w, crafterPos);
+    auto stand = brewingStandEntityAt(w, standPos);
+    assert(crafter && stand);
+    // Glass bottle recipe: 3 glass in V shape (slots 0, 2, 4) -> 3 glass bottles.
+    crafter->setItem(0, itemStack(Items::GLASS, 1));
+    crafter->setItem(2, itemStack(Items::GLASS, 1));
+    crafter->setItem(4, itemStack(Items::GLASS, 1));
+    Random rng(7);
+    crafterTick(w, crafterPos, w.getBlock(crafterPos), rng);
+    assert(stand->getItem(0).is(Items::GLASS_BOTTLE) &&
+           stand->getItem(0).count == 3);
+    assert(stand->getItem(1).empty() && stand->getItem(2).empty());
+  }
+
+  // 5. S3C-P1-12: Hopper selects one random container cart instead of scanning
+  //    to the next viable cart when the selected cart is full.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos hopperPos{28, 64, 10};
+    w.setBlock(hopperPos, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+    auto hopper = hopperEntityAt(w, hopperPos);
+    assert(hopper != nullptr);
+    auto fullCart = std::make_shared<MinecartChest>(w, Vec3{29.5, 64.1, 10.5});
+    for (int i = 0; i < fullCart->containerSize(); ++i)
+      fullCart->setContainerItem(i, itemStack(Items::COBBLESTONE, 64));
+    auto emptyCart = std::make_shared<MinecartChest>(w, Vec3{29.5, 64.1, 10.5});
+    w.addEntity(fullCart);
+    w.addEntity(emptyCart);
+
+    int blockedTicks = 0;
+    int succeededTicks = 0;
+    for (int trial = 0; trial < 30; ++trial) {
+      hopper->setItem(0, itemStack(Items::DIAMOND, 1));
+      hopper->cooldownTime = 0;
+      emptyCart->setContainerItem(0, {});
+      w.tick();
+      if (hopper->getItem(0).empty())
+        ++succeededTicks;
+      else
+        ++blockedTicks;
+    }
+    assert(blockedTicks > 0 && succeededTicks > 0);
+  }
+
+  // 6. S3C-P1-13 & S3C-P1-14: Droppers respect composter's sided inventory
+  //    and hopper/dropper composting emits BLOCK_CHANGE + COMPOSTER_FILL.
+  {
+    World w;
+    setupPlatform(w);
+    std::vector<GameEventId> ge;
+    std::vector<LevelEventBroadcast> le;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &) {
+      ge.push_back(id);
+    };
+    w.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+      le.push_back(ev);
+    };
+
+    // Downward dropper inserts pumpkin pie (100% chance) into composter.
+    const Pos compPos{32, 64, 10};
+    const Pos dropAbove{32, 65, 10};
+    w.setBlock(compPos, Blocks::COMPOSTER.defaultState(), 3);
+    w.setBlock(dropAbove, Blocks::DROPPER.defaultState().with("facing", "down"), 3);
+    auto drop = dispenserEntityAt(w, dropAbove);
+    assert(drop != nullptr);
+    drop->setItem(0, itemStack(Items::PUMPKIN_PIE, 1));
+    Random rng(11);
+    dropperTick(w, dropAbove, w.getBlock(dropAbove), rng);
+    assert(drop->getItem(0).empty());
+    assert(w.getBlock(compPos).getView("level") == "1");
+    assert(std::find(ge.begin(), ge.end(), GameEventId::BlockChange) != ge.end());
+    bool sawComposterFill = false;
+    for (const auto &ev : le) {
+      if (ev.type == LevelEvents::COMPOSTER_FILL && ev.pos == compPos &&
+          ev.data == 1) {
+        sawComposterFill = true;
+      }
+    }
+    assert(sawComposterFill);
+
+    // Side dropper facing composter must NOT eject item into world.
+    const Pos dropSide{31, 64, 10};
+    w.setBlock(dropSide, Blocks::DROPPER.defaultState().with("facing", "east"), 3);
+    auto sideDrop = dispenserEntityAt(w, dropSide);
+    sideDrop->setItem(0, itemStack(Items::PUMPKIN_PIE, 1));
+    const int itemsBefore = countItemEntities(w, "minecraft:pumpkin_pie");
+    dropperTick(w, dropSide, w.getBlock(dropSide), rng);
+    assert(sideDrop->getItem(0).count == 1);
+    assert(countItemEntities(w, "minecraft:pumpkin_pie") == itemsBefore);
+
+    // Hopper extracting from level 8 composter emits BLOCK_CHANGE.
+    ge.clear();
+    const Pos compAbove{34, 65, 10};
+    const Pos hopBelow{34, 64, 10};
+    w.setBlock(compAbove, Blocks::COMPOSTER.defaultState().with("level", "8"), 3);
+    w.setBlock(hopBelow, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    tickN(w, 2);
+    assert(w.getBlock(compAbove).getView("level") == "0");
+    assert(std::find(ge.begin(), ge.end(), GameEventId::BlockChange) != ge.end());
+  }
+
+  // 7. S3C-P1-15 & S3C-P1-16: Trident & ender pearl drop as ItemEntity;
+  //    projectile spawn height is y+0.6 (not +0.1 aim); experience bottle power=1.375;
+  //    wind charge spawns at 1.0 offset with event 1051.
+  {
+    World w;
+    setupPlatform(w);
+    std::vector<LevelEventBroadcast> le;
+    w.observers().levelEventObserver = [&](const LevelEventBroadcast &ev) {
+      le.push_back(ev);
+    };
+    const Pos dispPos{6, 66, 20};
+    w.setBlock(dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+    Random rng(17);
+
+    assert(!hasCustomDispenseBehavior(&Items::TRIDENT));
+    assert(!hasCustomDispenseBehavior(&Items::ENDER_PEARL));
+    disp->setItem(0, itemStack(Items::TRIDENT, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(countItemEntities(w, "minecraft:trident") == 1);
+
+    disp->setItem(0, itemStack(Items::ENDER_PEARL, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(countItemEntities(w, "minecraft:ender_pearl") == 1);
+
+    // Arrow origin has +0.1 Y offset.
+    disp->setItem(0, itemStack(Items::ARROW, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    const Arrow *arrow = nullptr;
+    for (const auto &e : w.entities) {
+      if (auto *a = dynamic_cast<const Arrow *>(e.get()))
+        arrow = a;
+    }
+    assert(arrow != nullptr);
+    assert(std::abs(arrow->position.x - (dispPos.x + 1.2)) < 1e-6);
+    assert(std::abs(arrow->position.y - (dispPos.y + 0.6)) < 1e-6);
+
+    // Wind charge spawns at 1.0 offset (y+0.5, x+1.5) and emits 1051.
+    le.clear();
+    disp->setItem(0, itemStack(Items::WIND_CHARGE, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    const WindCharge *wc = nullptr;
+    for (const auto &e : w.entities) {
+      if (auto *c = dynamic_cast<const WindCharge *>(e.get()))
+        wc = c;
+    }
+    assert(wc != nullptr);
+    assert(std::abs(wc->position.x - (dispPos.x + 1.5)) < 1e-6);
+    assert(std::abs(wc->position.y - (dispPos.y + 0.5)) < 1e-6);
+    bool sawWindEvent = false;
+    for (const auto &ev : le) {
+      if (ev.type == LevelEvents::SOUND_WIND_CHARGE_SHOOT)
+        sawWindEvent = true;
+    }
+    assert(sawWindEvent);
+  }
+
+  // 8. S3C-P1-17: Dispenser spawn eggs honor minecraft:entity_data override and removal.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos dispPos{10, 65, 20};
+    w.setBlock(dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+    Random rng(19);
+
+    ItemComponentData eggComp;
+    nbt::Tag entData = nbt::Tag::makeCompound();
+    entData.put("id", nbt::Tag::makeString("minecraft:sheep"));
+    entData.put("NoAI", nbt::Tag::makeByte(1));
+    eggComp.extraComponents["minecraft:entity_data"] = std::move(entData);
+    disp->setItem(0, withItemComponents(itemStack(Items::PIG_SPAWN_EGG, 1),
+                                        std::move(eggComp)));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    const Sheep *sheep = nullptr;
+    for (const auto &e : w.entities) {
+      if (auto *s = dynamic_cast<const Sheep *>(e.get()))
+        sheep = s;
+    }
+    assert(sheep != nullptr && sheep->isNoAi());
+
+    // Removed entity_data falls back to dropping egg item.
+    disp->setItem(0, withRemovedItemComponent(itemStack(Items::PIG_SPAWN_EGG, 1),
+                                              "minecraft:entity_data"));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(countItemEntities(w, "minecraft:pig_spawn_egg") == 1);
+  }
+
+  // 9. S3C-P1-18, 19, 20, 21, 22, 23, 24, 33, 34:
+  {
+    World w;
+    setupPlatform(w);
+    std::vector<GameEventId> ge;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &) {
+      ge.push_back(id);
+    };
+    const Pos dispPos{16, 65, 20};
+    const Pos targetPos{17, 65, 20};
+    w.setBlock(dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+    Random rng(23);
+
+    // S3C-P1-18: Water bucket in evaporating world rejects solid target (ejects filled bucket).
+    w.waterEvaporates = true;
+    w.setBlock(targetPos, Blocks::STONE.defaultState(), 3);
+    disp->setItem(0, itemStack(Items::WATER_BUCKET, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(disp->getItem(0).empty());
+    assert(countItemEntities(w, "minecraft:water_bucket") == 1);
+    // Against air, water evaporates and returns empty bucket.
+    w.setBlock(targetPos, airState(), 3);
+    disp->setItem(0, itemStack(Items::WATER_BUCKET, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(disp->getItem(0).is(Items::BUCKET));
+    w.waterEvaporates = false;
+
+    // S3C-P1-19: Glass bottle collects flowing water too.
+    w.setBlock(targetPos, Blocks::WATER.defaultState().with("level", "3"), 3);
+    disp->setItem(0, itemStack(Items::GLASS_BOTTLE, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(disp->getItem(0).is(Items::POTION) && disp->getItem(0).components &&
+           disp->getItem(0).components->potionId == "minecraft:water");
+
+    // S3C-P1-33: Empty bucket emits FluidPickup; TNT emits EntityPlace.
+    ge.clear();
+    w.setBlock(targetPos, Blocks::WATER.defaultState(), 3);
+    disp->setItem(0, itemStack(Items::BUCKET, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(disp->getItem(0).is(Items::WATER_BUCKET));
+    assert(std::find(ge.begin(), ge.end(), GameEventId::FluidPickup) != ge.end());
+
+    ge.clear();
+    w.setBlock(targetPos, airState(), 3);
+    disp->setItem(0, itemStack(Items::TNT, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(std::find(ge.begin(), ge.end(), GameEventId::EntityPlace) != ge.end());
+
+    // S3C-P1-20: Dispenser glass bottle / shears on campfire-sedated beehive still release bees.
+    w.setBlock(targetPos.relative(Direction::Down),
+               Blocks::CAMPFIRE.defaultState().with("lit", "true"), 3);
+    w.setBlock(targetPos,
+               Blocks::BEEHIVE.defaultState().with(PropertyKind::HoneyLevel,
+                                                   std::uint8_t{5}),
+               3);
+    auto hive = beehiveEntityAt(w, targetPos);
+    assert(hive != nullptr);
+    auto bee = createEntityById(
+        w, "minecraft:bee",
+        {targetPos.x + 0.5, static_cast<double>(targetPos.y) + 1.0,
+         targetPos.z + 0.5});
+    assert(bee != nullptr);
+    assert(hive->addOccupant(w, targetPos, *bee, false));
+    assert(hive->occupantCount() == 1);
+    disp->setItem(0, itemStack(Items::GLASS_BOTTLE, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(disp->getItem(0).is(Items::HONEY_BOTTLE));
+    assert(hive->occupantCount() == 0);
+    w.setBlock(targetPos, airState(), 3);
+    w.setBlock(targetPos.relative(Direction::Down), Blocks::SMOOTH_STONE.defaultState(), 3);
+
+    // S3C-P1-22: Dispenser honeycomb does NOT wax signs and ejects honeycomb.
+    w.setBlock(targetPos, Blocks::OAK_SIGN.defaultState(), 3);
+    auto sign = signEntityAt(w, targetPos);
+    assert(sign != nullptr && !sign->isWaxed);
+    disp->setItem(0, itemStack(Items::HONEYCOMB, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(!sign->isWaxed);
+    assert(disp->getItem(0).empty());
+    assert(countItemEntities(w, "minecraft:honeycomb") == 1);
+    w.setBlock(targetPos, airState(), 3);
+
+    // S3C-P1-23: Equipment dispatch respects effective minecraft:equippable.
+    auto eqPlayer = std::make_shared<ServerPlayer>(
+        w, Vec3{targetPos.x + 0.5, static_cast<double>(targetPos.y), targetPos.z + 0.5},
+        "EquipTester");
+    w.addEntity(eqPlayer);
+    disp->setItem(0, withRemovedItemComponent(itemStack(Items::IRON_HELMET, 1),
+                                              "minecraft:equippable"));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(eqPlayer->getItemBySlot(EquipmentSlot::Head).empty());
+    assert(countItemEntities(w, "minecraft:iron_helmet") == 1);
+
+    ItemComponentData customEq;
+    nbt::Tag eqTag = nbt::Tag::makeCompound();
+    eqTag.put("slot", nbt::Tag::makeString("head"));
+    eqTag.put("dispensable", nbt::Tag::makeByte(1));
+    customEq.extraComponents["minecraft:equippable"] = std::move(eqTag);
+    disp->setItem(0, withItemComponents(itemStack(Items::STONE, 1),
+                                        std::move(customEq)));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(eqPlayer->getItemBySlot(EquipmentSlot::Head).is(Items::STONE));
+
+    // S3C-P1-34: Shulker box placement is blocked by living entity without consuming item.
+    disp->setItem(0, itemStack(Items::SHULKER_BOX, 1));
+    dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
+    assert(w.getBlock(targetPos).isAir());
+    assert(disp->getItem(0).is(Items::SHULKER_BOX) && disp->getItem(0).count == 1);
+    eqPlayer->discard();
+
+    // S3C-P1-24: Carved pumpkin spawns golem via pumpkin placement + emits BlockPlace.
+    ge.clear();
+    const Pos pDisp{22, 66, 20};
+    w.setBlock(pDisp, Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    w.setBlock({23, 65, 20}, Blocks::SNOW_BLOCK.defaultState(), 3);
+    w.setBlock({23, 64, 20}, Blocks::SNOW_BLOCK.defaultState(), 3);
+    auto pDispBe = dispenserEntityAt(w, pDisp);
+    pDispBe->setItem(0, itemStack(Items::CARVED_PUMPKIN, 1));
+    dispenserTick(w, pDisp, w.getBlock(pDisp), rng);
+    assert(pDispBe->getItem(0).empty());
+    assert(std::find(ge.begin(), ge.end(), GameEventId::BlockPlace) != ge.end());
+    assert(w.getBlock({23, 65, 20}).isAir());
+    assert(w.getBlock({23, 64, 20}).isAir());
+
+    // S3C-P1-21: Flint and steel ignites unlit portal frame even at mid-air cell
+    // with no floor support directly beneath target.
+    // Build obsidian frame in X-Y plane at z=24: x=26..29, y=64..68 (interior x=27..28, y=65..67).
+    for (int x = 26; x <= 29; ++x) {
+      w.setBlock({x, 64, 24}, Blocks::OBSIDIAN.defaultState(), 3);
+      w.setBlock({x, 68, 24}, Blocks::OBSIDIAN.defaultState(), 3);
+    }
+    for (int y = 65; y <= 67; ++y) {
+      w.setBlock({26, y, 24}, Blocks::OBSIDIAN.defaultState(), 3);
+      w.setBlock({29, y, 24}, Blocks::OBSIDIAN.defaultState(), 3);
+      w.setBlock({27, y, 24}, airState(), 3);
+      w.setBlock({28, y, 24}, airState(), 3);
+    }
+    // Dispenser at {27, 66, 23} facing South -> targets {27, 66, 24} (air below, obsidian left!).
+    const Pos fDisp{27, 66, 23};
+    w.setBlock(fDisp, Blocks::DISPENSER.defaultState().with("facing", "south"), 3);
+    auto fDispBe = dispenserEntityAt(w, fDisp);
+    fDispBe->setItem(0, itemStack(Items::FLINT_AND_STEEL, 1));
+    dispenserTick(w, fDisp, w.getBlock(fDisp), rng);
+    assert(w.getBlock({27, 66, 24}).is(Blocks::NETHER_PORTAL));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1867,6 +2381,7 @@ int main() {
   testFurnaceRecipeCountWraps();
   testContainerAndShulkerBoxBlockEvents();
   testS3CP0ContainerAndDispenserParityFixes();
+  testS3CP1ContainerAndDispenserParityFixes();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

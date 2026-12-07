@@ -464,6 +464,142 @@ void testMossAndPaleMossBonemeal() {
   }
 }
 
+void testS3BP1BonemealParity() {
+  World world;
+  for (int cx = -1; cx <= 1; ++cx)
+    for (int cz = -1; cz <= 1; ++cz)
+      world.loadChunk(cx, cz);
+
+  // S3B-P1-7: Bone-mealed bamboo follows BambooStalkBlock.growBamboo rules.
+  {
+    const Pos base{4, 64, 4};
+    world.rawSetBlock({4, 63, 4}, Blocks::DIRT.defaultState());
+    world.rawSetBlock(base, Blocks::BAMBOO.defaultState()
+                                .with("age", "0")
+                                .with("leaves", "none")
+                                .with("stage", "0"));
+    world.random.setSeed(42);
+    assert(Blocks::BAMBOO.performBonemeal(world, base, world.getBlock(base)));
+    const BlockState seg1 = world.getBlock({4, 65, 4});
+    assert(seg1.is(Blocks::BAMBOO));
+    assert(seg1.getView("age") == "0" || seg1.getView("age") == "1");
+    assert(seg1.getView("leaves") == "small");
+    assert(world.getBlock(base).getView("leaves") == "none");
+
+    // 15th -> 16th segment must force stage=1 and block further bonemeal.
+    const Pos tallBase{8, 64, 4};
+    world.rawSetBlock({8, 63, 4}, Blocks::DIRT.defaultState());
+    for (int dy = 0; dy < 15; ++dy) {
+      const char *leaves = dy == 14 ? "large" : (dy == 13 ? "small" : "none");
+      world.rawSetBlock({8, 64 + dy, 4}, Blocks::BAMBOO.defaultState()
+                                             .with("age", "1")
+                                             .with("leaves", leaves)
+                                             .with("stage", "0"));
+    }
+    world.random.setSeed(7);
+    assert(Blocks::BAMBOO.isValidBonemealTarget(world, tallBase,
+                                                world.getBlock(tallBase)));
+    assert(Blocks::BAMBOO.performBonemeal(world, tallBase,
+                                          world.getBlock(tallBase)));
+    const BlockState topSeg = world.getBlock({8, 79, 4});
+    assert(topSeg.is(Blocks::BAMBOO));
+    assert(topSeg.getView("stage") == "1");
+    assert(world.getBlock({8, 80, 4}).isAir());
+    assert(!Blocks::BAMBOO.isValidBonemealTarget(world, tallBase,
+                                                 world.getBlock(tallBase)));
+  }
+
+  // S3B-P1-8: Hanging mangrove propagule bonemeal target & success rules.
+  {
+    const Pos hangPos{12, 70, 4};
+    world.rawSetBlock({12, 71, 4}, Blocks::MANGROVE_LEAVES.defaultState());
+    world.rawSetBlock(hangPos, Blocks::MANGROVE_PROPAGULE.defaultState()
+                                   .with("hanging", "true")
+                                   .with("age", "0"));
+    assert(Blocks::MANGROVE_PROPAGULE.isValidBonemealTarget(
+        world, hangPos, world.getBlock(hangPos)));
+    world.random.setSeed(12345);
+    for (int i = 0; i < 32; ++i) {
+      assert(Blocks::MANGROVE_PROPAGULE.isBonemealSuccess(
+          world, world.random, hangPos, world.getBlock(hangPos)));
+    }
+    assert(Blocks::MANGROVE_PROPAGULE.performBonemeal(
+        world, hangPos, world.getBlock(hangPos)));
+    assert(world.getBlock(hangPos).getView("age") == "1");
+
+    // Mature hanging propagule (age=4) is neither a valid target nor successful.
+    world.rawSetBlock(hangPos, Blocks::MANGROVE_PROPAGULE.defaultState()
+                                   .with("hanging", "true")
+                                   .with("age", "4"));
+    assert(!Blocks::MANGROVE_PROPAGULE.isValidBonemealTarget(
+        world, hangPos, world.getBlock(hangPos)));
+    assert(!Blocks::MANGROVE_PROPAGULE.isBonemealSuccess(
+        world, world.random, hangPos, world.getBlock(hangPos)));
+
+    // Planted propagule ignores sapling height check and uses 0.45 roll.
+    const Pos plantedTop{12, world.maxY() - 1, 4};
+    world.rawSetBlock(plantedTop, Blocks::MANGROVE_PROPAGULE.defaultState()
+                                      .with("hanging", "false")
+                                      .with("age", "0"));
+    assert(Blocks::MANGROVE_PROPAGULE.isValidBonemealTarget(
+        world, plantedTop, world.getBlock(plantedTop)));
+    int plantedSuccesses = 0;
+    world.random.setSeed(999);
+    for (int i = 0; i < 64; ++i) {
+      if (Blocks::MANGROVE_PROPAGULE.isBonemealSuccess(
+              world, world.random, plantedTop, world.getBlock(plantedTop))) {
+        ++plantedSuccesses;
+      }
+    }
+    assert(plantedSuccesses > 0 && plantedSuccesses < 64);
+  }
+
+  // S3B-P1-11: Vegetation bonemeal spread must never replace liquid blocks.
+  {
+    const Pos bushPos{2, 64, 12};
+    for (int dx = -1; dx <= 1; ++dx)
+      for (int dz = -1; dz <= 1; ++dz)
+        world.rawSetBlock({bushPos.x + dx, 63, bushPos.z + dz},
+                          Blocks::DIRT.defaultState());
+    world.rawSetBlock(bushPos, Blocks::BUSH.defaultState());
+    world.rawSetBlock(bushPos.relative(Direction::North),
+                      Blocks::WATER.defaultState());
+    world.rawSetBlock(bushPos.relative(Direction::South),
+                      Blocks::WATER.defaultState().with("level", "1"));
+    world.rawSetBlock(bushPos.relative(Direction::East),
+                      Blocks::LAVA.defaultState());
+    world.rawSetBlock(bushPos.relative(Direction::West),
+                      Blocks::LAVA.defaultState().with("level", "2"));
+    assert(!hasSpreadableNeighbourPos(world, bushPos, Blocks::BUSH.defaultState()));
+    assert(!findSpreadableNeighbourPos(world, bushPos, Blocks::BUSH.defaultState())
+                .has_value());
+    assert(!Blocks::BUSH.isValidBonemealTarget(world, bushPos,
+                                               world.getBlock(bushPos)));
+  }
+
+  // S3B-P1-12: Huge red mushroom checks only trunk clearance (radius 0) and
+  // grows around off-center obstacles without replacing non-replaceable blocks.
+  {
+    const Pos mushPos{-8, 64, -8};
+    world.rawSetBlock({mushPos.x, mushPos.y - 1, mushPos.z},
+                      Blocks::MYCELIUM.defaultState());
+    for (int dx = -3; dx <= 3; ++dx)
+      for (int dy = 0; dy <= 14; ++dy)
+        for (int dz = -3; dz <= 3; ++dz)
+          world.rawSetBlock({mushPos.x + dx, mushPos.y + dy, mushPos.z + dz},
+                            Blocks::AIR.defaultState());
+    world.rawSetBlock(mushPos, Blocks::RED_MUSHROOM.defaultState());
+    const Pos obstacle{mushPos.x + 1, mushPos.y + 3, mushPos.z};
+    world.rawSetBlock(obstacle, Blocks::STONE.defaultState());
+
+    world.random.setSeed(123);
+    assert(Blocks::RED_MUSHROOM.performBonemeal(world, mushPos,
+                                                world.getBlock(mushPos)));
+    assert(world.getBlock(mushPos).is(Blocks::MUSHROOM_STEM));
+    assert(world.getBlock(obstacle).is(Blocks::STONE));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -475,6 +611,7 @@ int main() {
   testHugeMushroomValidityIgnoresFeature();
   testGrowWaterPlantConsumesOnlyInWater();
   testMossAndPaleMossBonemeal();
+  testS3BP1BonemealParity();
   std::puts("bonemeal tests passed");
   return 0;
 }

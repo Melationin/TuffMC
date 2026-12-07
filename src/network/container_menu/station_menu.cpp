@@ -1,4 +1,5 @@
 #include "network/container_menu/menu_internal.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -946,9 +947,23 @@ void Session::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
   const int furnaceSlot2After = after.empty() ? 0 : after.count;
   if (furnaceSlot2After < furnaceSlot2Before) {
     if (auto furnace = furnaceEntityAt(*world_, openContainer_->pos)) {
-      awardFurnaceXpAndClear(
-          *world_, *furnace,
-          playerEntity_ ? playerEntity_->position : position_);
+      const Vec3 dropPos =
+          playerEntity_ ? playerEntity_->position : position_;
+      const std::vector<std::string> awardedRecipes =
+          getFurnaceRecipesToAwardAndPopExperience(*world_, *furnace, dropPos);
+      if (progression_ && !awardedRecipes.empty()) {
+        std::vector<Bytes> frames;
+        progression_->grantRecipes(awardedRecipes, data_, frames);
+        for (const Bytes &frame : frames)
+          sendSyncedPacket(frame);
+        // TODO(S3C-P1-11): CriteriaTriggerId::RecipeCrafted is not yet modeled
+        // in advancement_system.hpp; grantRecipes dispatches RecipeUnlocked.
+        for (const Bytes &frame : progression_->flushDirtyFrames(
+                 data_, world_ ? world_->rules.showAdvancementMessages : true)) {
+          sendSyncedPacket(frame);
+        }
+      }
+      furnace->recipesUsed.clear();
     }
   }
 }

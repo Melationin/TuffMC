@@ -847,6 +847,38 @@ RandomTickResult growingPlantHeadRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
+template <class Level>
+void growBambooStalk(Level &level, Pos pos, const BlockState &state,
+                     Random &random, int height) {
+  const BlockState below = level.getBlock(pos.relative(Direction::Down));
+  const Pos twoBelowPos{pos.x, pos.y - 2, pos.z};
+  const BlockState twoBelow = level.getBlock(twoBelowPos);
+  std::string_view leaves = "none";
+  if (height >= 1) {
+    if (!below.is(Blocks::BAMBOO) || below.getView("leaves") == "none") {
+      leaves = "small";
+    } else if (below.is(Blocks::BAMBOO) && below.getView("leaves") != "none") {
+      leaves = "large";
+      if (twoBelow.is(Blocks::BAMBOO)) {
+        level.setBlock(pos.relative(Direction::Down),
+                       below.with("leaves", "small"), 3);
+        level.setBlock(twoBelowPos, twoBelow.with("leaves", "none"), 3);
+      }
+    }
+  }
+  const std::string_view age =
+      (state.getView("age") != "1" && !twoBelow.is(Blocks::BAMBOO)) ? "0" : "1";
+  const std::string_view stage =
+      ((height < 11 || random.nextFloat() >= 0.25f) && height != 15) ? "0"
+                                                                     : "1";
+  level.setBlock(pos.relative(Direction::Up),
+                 Blocks::BAMBOO.defaultState()
+                     .with("age", age)
+                     .with("leaves", leaves)
+                     .with("stage", stage),
+                 3);
+}
+
 RandomTickResult bambooStalkRandomTick(RandomTickAccess &level, Pos pos,
                                        const BlockState &state,
                                        Random &random) {
@@ -871,32 +903,7 @@ RandomTickResult bambooStalkRandomTick(RandomTickAccess &level, Pos pos,
   const int height = heightBelow + 1;
   if (height >= 16)
     return RandomTickResult::Applied;
-  const BlockState below = level.getBlock(pos.relative(Direction::Down));
-  const Pos twoBelowPos{pos.x, pos.y - 2, pos.z};
-  const BlockState twoBelow = level.getBlock(twoBelowPos);
-  std::string_view leaves = "none";
-  if (height >= 1) {
-    if (!below.is(Blocks::BAMBOO) || below.getView("leaves") == "none") {
-      leaves = "small";
-    } else if (below.is(Blocks::BAMBOO) && below.getView("leaves") != "none") {
-      leaves = "large";
-      if (twoBelow.is(Blocks::BAMBOO)) {
-        level.setBlock(pos.relative(Direction::Down),
-                       below.with("leaves", "small"), 3);
-        level.setBlock(twoBelowPos, twoBelow.with("leaves", "none"), 3);
-      }
-    }
-  }
-  const std::string_view age =
-      (state.getView("age") != "1" && !twoBelow.is(Blocks::BAMBOO)) ? "0" : "1";
-  const std::string_view stage =
-      ((height < 11 || random.nextFloat() >= 0.25f) && height != 15) ? "0"
-                                                                     : "1";
-  level.setBlock(above, Blocks::BAMBOO.defaultState()
-                            .with("age", age)
-                            .with("leaves", leaves)
-                            .with("stage", stage),
-                 3);
+  growBambooStalk(level, pos, state, random, height);
   return RandomTickResult::Applied;
 }
 
@@ -1154,11 +1161,7 @@ bool bambooStalkBonemeal(World &world, Pos pos, const BlockState &) {
         !detail::isInsideWorldY(world, growthPos.y)) {
       break;
     }
-    world.setBlock(topPos, topState.with("leaves", "small"), 3);
-    world.setBlock(growthPos,
-                   topState.with("leaves", "large")
-                       .with("age", totalHeight >= 11 ? "true" : "false"),
-                   3);
+    growBambooStalk(world, topPos, topState, world.random, totalHeight);
     ++heightAbove;
     ++totalHeight;
     grewAny = true;

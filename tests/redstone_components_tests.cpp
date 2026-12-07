@@ -1,10 +1,13 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/entity/sculk_entities.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/core/shapes.hpp"
 
@@ -854,6 +857,269 @@ void testS3Batch1ParityFixes() {
   }
 }
 
+void testS3Batch2AParityFixes() {
+  // S3A-P1-1: Shape-driven destruction emits BlockDestroy with displaced state.
+  {
+    World w;
+    setupFloor(w);
+    const Pos support{2, 64, 2};
+    const Pos torchPos{2, 65, 2};
+    w.setBlock(support, Blocks::STONE.defaultState(), 3);
+    w.setBlock(torchPos, Blocks::TORCH.defaultState(), 3);
+    bool sawDestroy = false;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                          const GameEventContext &ctx) {
+      if (id == GameEventId::BlockDestroy &&
+          Pos{static_cast<int>(pos.x), static_cast<int>(pos.y),
+              static_cast<int>(pos.z)} == torchPos &&
+          ctx.affectedState.has_value() && ctx.affectedState->is(Blocks::TORCH)) {
+        sawDestroy = true;
+      }
+    };
+    w.setBlock(support, Blocks::AIR.defaultState(), 3);
+    require(w.getBlock(torchPos).isAir(), "unsupported torch destroyed by shape update");
+    require(sawDestroy, "S3A-P1-1: shape-driven destruction emits BlockDestroy");
+  }
+
+  // S3A-P1-3: Wooden button uses outline AABB bounds and arrow-attributed event.
+  {
+    World w;
+    setupFloor(w);
+    const Pos btnPos{4, 64, 4};
+    w.setBlock(btnPos, Blocks::OAK_BUTTON.defaultState().with("face", "floor"), 3);
+    Entity *activateSource = nullptr;
+    int activateCount = 0;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &ctx) {
+      if (id == GameEventId::BlockActivate) {
+        ++activateCount;
+        activateSource = ctx.sourceEntity;
+      }
+    };
+    // Arrow intersecting floor button outline (y=64.02 overlaps 0..2/16).
+    auto arrow = std::make_shared<Arrow>();
+    arrow->setPos(4.5, 64.02, 4.5);
+    arrow->setInGround(true);
+    w.addEntity(arrow);
+    StepBasedInsideBlockEffectApplier applier;
+    w.getBlock(btnPos).block().entityInside(w, btnPos, w.getBlock(btnPos),
+                                            *arrow, applier, true);
+    require(poweredOf(w.getBlock(btnPos)),
+            "S3A-P1-3: intersecting arrow activates wooden button via entityInside");
+    require(activateCount == 1 && activateSource == arrow.get(),
+            "S3A-P1-3: wooden button emits BlockActivate attributed to arrow");
+    stepTicks(w, 35);
+    require(poweredOf(w.getBlock(btnPos)),
+            "S3A-P1-3: arrow overlapping outline holds button pressed");
+    // Move arrow up inside the same cell but above pressed outline (y=64.4 > 1/16)
+    // and suspend gravity so it stays hovering above the button outline.
+    arrow->setNoGravity(true);
+    arrow->deltaMovement = {0.0, 0.0, 0.0};
+    arrow->setPos(4.5, 64.4, 4.5);
+    stepTicks(w, 35);
+    require(!poweredOf(w.getBlock(btnPos)),
+            "S3A-P1-3: arrow outside button outline does not hold button pressed");
+  }
+
+  // S3A-P1-4 / S3C-P1-31: Pressure plate excludes spectators and attributes entity.
+  {
+    World w;
+    setupFloor(w);
+    const Pos platePos{6, 64, 4};
+    w.setBlock(platePos, Blocks::OAK_PRESSURE_PLATE.defaultState(), 3);
+    Entity *lastActivateSrc = nullptr;
+    Entity *lastDeactivateSrc = reinterpret_cast<Entity *>(0x1);
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &ctx) {
+      if (id == GameEventId::BlockActivate)
+        lastActivateSrc = ctx.sourceEntity;
+      if (id == GameEventId::BlockDeactivate)
+        lastDeactivateSrc = ctx.sourceEntity;
+    };
+    auto spec = std::make_shared<ServerPlayer>(w, Vec3{6.5, 64.0, 4.5}, "Spec");
+    spec->spectator = true;
+    w.addEntity(spec);
+    StepBasedInsideBlockEffectApplier applier;
+    w.getBlock(platePos).block().entityInside(w, platePos, w.getBlock(platePos),
+                                              *spec, applier, true);
+    require(!poweredOf(w.getBlock(platePos)),
+            "S3A-P1-4: spectator does not activate pressure plate");
+
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{6.5, 64.0, 4.5}, "P");
+    player->spectator = false;
+    w.addEntity(player);
+    w.getBlock(platePos).block().entityInside(w, platePos, w.getBlock(platePos),
+                                              *player, applier, true);
+    require(poweredOf(w.getBlock(platePos)), "normal player activates plate");
+    require(lastActivateSrc == player.get(),
+            "S3C-P1-31: pressure plate activation attributes triggering entity");
+
+    // Remove normal player, keep spectator -> scheduled tick must release plate.
+    player->discard();
+    stepTicks(w, 25);
+    require(!poweredOf(w.getBlock(platePos)),
+            "S3A-P1-4: spectator cannot hold pressed pressure plate down");
+    require(lastDeactivateSrc == nullptr,
+            "S3C-P1-31: scheduled pressure plate release uses null source");
+  }
+
+  // S3A-P1-5: Manual lever click passes nullptr game-event source.
+  {
+    World w;
+    setupFloor(w);
+    const Pos leverPos{8, 64, 4};
+    w.setBlock(leverPos,
+               Blocks::LEVER.defaultState().with("face", "floor").with("facing", "east"),
+               3);
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{8.5, 64.0, 5.5}, "P");
+    w.addEntity(player);
+    Entity *seenSrc = player.get();
+    bool sawEvent = false;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &ctx) {
+      if (id == GameEventId::BlockActivate) {
+        sawEvent = true;
+        seenSrc = ctx.sourceEntity;
+      }
+    };
+    BlockUseContext ctx;
+    ctx.sourceEntity = player.get();
+    require(Blocks::LEVER.useWithoutItem(w, leverPos, w.getBlock(leverPos), ctx),
+            "lever use succeeds");
+    require(sawEvent && seenSrc == nullptr,
+            "S3A-P1-5: manual lever pull emits BlockActivate with null source");
+  }
+
+  // S3A-P1-6: Wind-triggered lever and button emit activation events.
+  {
+    World w;
+    setupFloor(w);
+    const Pos leverPos{10, 64, 4};
+    const Pos btnPos{12, 64, 4};
+    w.setBlock(leverPos, Blocks::LEVER.defaultState().with("face", "floor"), 3);
+    w.setBlock(btnPos, Blocks::OAK_BUTTON.defaultState().with("face", "floor"), 3);
+    int activateEvents = 0;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &ctx) {
+      if (id == GameEventId::BlockActivate && ctx.sourceEntity == nullptr)
+        ++activateEvents;
+    };
+    ExplosionHitContext trig;
+    trig.interaction = ExplosionBlockInteraction::TriggerBlock;
+    Blocks::LEVER.onExplosionHit(w, leverPos, w.getBlock(leverPos), trig);
+    Blocks::OAK_BUTTON.onExplosionHit(w, btnPos, w.getBlock(btnPos), trig);
+    require(poweredOf(w.getBlock(leverPos)) && poweredOf(w.getBlock(btnPos)),
+            "S3A-P1-6: wind trigger powers lever and button");
+    require(activateEvents == 2,
+            "S3A-P1-6: wind trigger emits BlockActivate for both lever and button");
+  }
+
+  // S3A-P1-7: Detector rail returns raw command-minecart successCount (>15).
+  {
+    World w;
+    setupFloor(w);
+    const Pos railPos{2, 64, 8};
+    auto cart = std::make_shared<MinecartCommandBlock>(w, Vec3{2.5, 64.0, 8.5});
+    cart->successCount = 20;
+    w.addEntity(cart);
+    w.setBlock(railPos,
+               Blocks::DETECTOR_RAIL.defaultState().with("powered", "true"), 3);
+    require(comparatorAnalogOutput(w, railPos, w.getBlock(railPos),
+                                   Direction::Up) == 20,
+            "S3A-P1-7: detector rail does not clip command minecart SuccessCount");
+  }
+
+  // S3A-P1-8: Moving slime piston skips ServerPlayer & marker ArmorStand;
+  // moving honey piston drags supported entities and skips marker ArmorStand.
+  {
+    World w;
+    setupFloor(w);
+    const Pos pPos{4, 64, 8};
+    w.setBlock(pPos,
+               Blocks::STICKY_PISTON.defaultState().with("facing", "up"), 3);
+    w.setBlock({4, 65, 8}, Blocks::SLIME_BLOCK.defaultState(), 3);
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{4.5, 66.0, 8.5}, "P");
+    w.addEntity(player);
+    auto marker = std::make_shared<ArmorStand>(w, Vec3{4.5, 66.0, 8.5});
+    marker->setMarker(true);
+    w.addEntity(marker);
+    auto item = std::make_shared<ItemEntity>(
+        w, Vec3{4.5, 66.0, 8.5}, itemStack("minecraft:stone", 1), Vec3{});
+    item->pickupDelay = 40;
+    w.addEntity(item);
+    w.setBlock({4, 64, 7}, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    stepTicks(w, 2);
+    require(player->deltaMovement.y == 0.0,
+            "S3A-P1-8: moving slime piston does not bounce ServerPlayer");
+    require(marker->deltaMovement.y == 0.0 && marker->position.y == 66.0,
+            "S3A-P1-8: moving slime piston ignores marker ArmorStand");
+    require(item->deltaMovement.y > 0.0,
+            "S3A-P1-8: moving slime piston bounces normal ItemEntity");
+  }
+
+  // S3A-P1-12: Suppressing block-entity removal side effects (flag 256) skips
+  // SculkShrieker tryRespond.
+  {
+    World w;
+    setupFloor(w);
+    w.setDifficulty(Difficulty::Normal);
+    const Pos shPos{8, 64, 8};
+    w.setBlock(shPos,
+               Blocks::SCULK_SHRIEKER.defaultState()
+                   .with("can_summon", "true")
+                   .with("shrieking", "true"),
+               3);
+    auto be = w.getBlockEntity<SculkShriekerBlockEntity>(shPos);
+    require(be != nullptr, "shrieker block entity created");
+    be->warningLevel = 1;
+    auto player = std::make_shared<ServerPlayer>(w, Vec3{8.5, 64.0, 9.5}, "P");
+    player->creative = false;
+    w.addEntity(player);
+    w.setBlock(shPos, Blocks::AIR.defaultState(), 256);
+    require(!player->hasEffect(MobEffectId::Darkness),
+            "S3A-P1-12: flag 256 suppresses shrieker preRemoveSideEffects");
+  }
+
+  // S3C-P1-32: Wind-charge trigger ignores powered doors/trapdoors/gates and
+  // upper door half, while toggling unpowered lower door half & trapdoor/gate.
+  {
+    World w;
+    setupFloor(w);
+    ExplosionHitContext trig;
+    trig.interaction = ExplosionBlockInteraction::TriggerBlock;
+
+    // Powered gate & trapdoor must not toggle.
+    const Pos pGate{10, 64, 8};
+    const Pos pTrap{11, 64, 8};
+    w.setBlock(pGate,
+               Blocks::OAK_FENCE_GATE.defaultState()
+                   .with("powered", "true")
+                   .with("open", "true"),
+               3);
+    w.setBlock(pTrap,
+               Blocks::OAK_TRAPDOOR.defaultState()
+                   .with("powered", "true")
+                   .with("open", "true"),
+               3);
+    Blocks::OAK_FENCE_GATE.onExplosionHit(w, pGate, w.getBlock(pGate), trig);
+    Blocks::OAK_TRAPDOOR.onExplosionHit(w, pTrap, w.getBlock(pTrap), trig);
+    require(openOf(w.getBlock(pGate)) && openOf(w.getBlock(pTrap)),
+            "S3C-P1-32: wind charge does not toggle powered fence gate or trapdoor");
+
+    // Unpowered door: upper half hit does nothing; lower half hit toggles both.
+    const Pos dLow{12, 64, 8};
+    const Pos dHigh{12, 65, 8};
+    w.setBlock(dLow, Blocks::OAK_DOOR.defaultState().with("half", "lower"), 3);
+    w.setBlock(dHigh, Blocks::OAK_DOOR.defaultState().with("half", "upper"), 3);
+    Blocks::OAK_DOOR.onExplosionHit(w, dHigh, w.getBlock(dHigh), trig);
+    require(!openOf(w.getBlock(dLow)) && !openOf(w.getBlock(dHigh)),
+            "S3C-P1-32: wind charge on upper door half does not toggle door");
+    Blocks::OAK_DOOR.onExplosionHit(w, dLow, w.getBlock(dLow), trig);
+    require(openOf(w.getBlock(dLow)) && openOf(w.getBlock(dHigh)),
+            "S3C-P1-32: wind charge on unpowered lower door half toggles both halves");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +1132,7 @@ int main() {
   testButtonsCopperBulbAndPistons();
   testRailTJunctionSignalSources();
   testS3Batch1ParityFixes();
+  testS3Batch2AParityFixes();
   std::cout << "redstone_components_tests passed\n";
   return 0;
 }

@@ -28,23 +28,6 @@ Pos relative(Pos p, Direction d, int n) {
   return p;
 }
 Direction facing(const BlockState &s) { return directionOf(s); }
-
-std::string_view dirName(Direction d) {
-  switch (d) {
-  case Direction::Down:
-    return "down";
-  case Direction::Up:
-    return "up";
-  case Direction::North:
-    return "north";
-  case Direction::South:
-    return "south";
-  case Direction::West:
-    return "west";
-  default:
-    return "east";
-  }
-}
 bool air(const BlockState &s) { return stateIsAir(s); }
 bool sticky(const BlockState &s) {
   return s.is(Blocks::SLIME_BLOCK) || s.is(Blocks::HONEY_BLOCK);
@@ -595,11 +578,24 @@ void fixEntityWithinPistonBase(World &world, Pos pos, tuff::Entity &entity,
     moveEntityByPistonImpl(world, movement, entity, delta, opposite);
   }
 }
+bool entityIgnoresPistonPush(const tuff::Entity &entity) {
+  if (const auto *stand = dynamic_cast<const ArmorStand *>(&entity))
+    return stand->isMarker();
+  const std::string_view type = entity.typeName();
+  return type == "minecraft:area_effect_cloud" ||
+         type == "minecraft:block_display" ||
+         type == "minecraft:item_display" ||
+         type == "minecraft:text_display" ||
+         type == "minecraft:interaction" ||
+         type == "minecraft:marker" ||
+         type == "minecraft:ominous_item_spawner";
+}
 void moveCollidedEntities(World &world, Pos pos, float newProgress,
                           const PistonMovingBlockEntity &self) {
   Direction movement = self.movementDirection();
   double deltaProgress = newProgress - self.progress;
-  const VoxelShape &shape = collisionShape(collisionRelatedState(self));
+  const BlockState relatedState = collisionRelatedState(self);
+  const VoxelShape &shape = collisionShape(relatedState);
   if (shape.empty())
     return;
   Aabb aabb = byPositionAndProgress(pos, boundsOf(shape), self);
@@ -609,8 +605,14 @@ void moveCollidedEntities(World &world, Pos pos, float newProgress,
     return;
   bool causeBounce = self.movedState.is(Blocks::SLIME_BLOCK);
   for (tuff::Entity *entityPtr : entities) {
+    if (!entityPtr)
+      continue;
     tuff::Entity &entity = *entityPtr;
+    if (entityIgnoresPistonPush(entity))
+      continue;
     if (causeBounce) {
+      if (dynamic_cast<const ServerPlayer *>(&entity) != nullptr)
+        continue;
       Vec3 movementVec = entity.deltaMovement;
       if (movement == Direction::East || movement == Direction::West)
         movementVec.x = movement == Direction::East ? 1.0 : -1.0;
@@ -653,10 +655,13 @@ void moveStuckEntities(World &world, Pos pos, float newProgress,
       pos, {0, stickyTop, 0, 1, 1.500001, 1}, self);
   double deltaProgress = newProgress - self.progress;
   for (tuff::Entity *entityPtr : world.entitiesIn(aabb)) {
-    tuff::Entity &entity = *entityPtr;
-    if (!entity.onGround)
+    if (!entityPtr)
       continue;
-    if (!(entity.position.x >= aabb.minX && entity.position.x <= aabb.maxX &&
+    tuff::Entity &entity = *entityPtr;
+    if (entityIgnoresPistonPush(entity) || !entity.onGround)
+      continue;
+    if (!entity.isSupportedBy(pos) &&
+        !(entity.position.x >= aabb.minX && entity.position.x <= aabb.maxX &&
           entity.position.z >= aabb.minZ && entity.position.z <= aabb.maxZ))
       continue;
     moveEntityByPistonImpl(world, movement, entity, deltaProgress, movement);

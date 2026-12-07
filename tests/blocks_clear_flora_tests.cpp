@@ -1247,6 +1247,168 @@ void testVanillaParityUpdateOrders() {
   }
 }
 
+void testS3BP1FloraAndWorldParity() {
+  // S3B-P1-3: Ground-supported scaffolding (distance=0) must not prevent
+  // natural leaves from decaying.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos scPos{4, 64, 4};
+    const Pos leafPos{5, 64, 4};
+    world.rawSetBlock({4, 63, 4}, Blocks::STONE.defaultState());
+    world.rawSetBlock(scPos, Blocks::SCAFFOLDING.defaultState()
+                                 .with("distance", "0")
+                                 .with("bottom", "false"));
+    world.rawSetBlock(leafPos, Blocks::OAK_LEAVES.defaultState()
+                                   .with("distance", "7")
+                                   .with("persistent", "false"));
+    Blocks::OAK_LEAVES.tick(world, leafPos, world.getBlock(leafPos),
+                            world.random);
+    require(world.getBlock(leafPos).getView("distance") == "7",
+            "S3B-P1-3: scaffolding does not supply leaf distance");
+  }
+
+  // S3B-P1-4: Frosted ice evaporates to air in ultrawarm/evaporating worlds,
+  // and turns into water in normal worlds.
+  {
+    World normalWorld;
+    setupLoadedArea(normalWorld);
+    const Pos icePos{4, 64, 4};
+    normalWorld.rawSetBlock(icePos,
+                            Blocks::FROSTED_ICE.defaultState().with("age", "3"));
+    Blocks::FROSTED_ICE.neighborChanged(normalWorld, icePos,
+                                        normalWorld.getBlock(icePos),
+                                        Blocks::FROSTED_ICE, false);
+    require(normalWorld.getBlock(icePos).is(Blocks::WATER),
+            "S3B-P1-4: frosted ice melts into water in normal world");
+
+    World dryWorld;
+    setupLoadedArea(dryWorld);
+    dryWorld.waterEvaporates = true;
+    dryWorld.rawSetBlock(icePos,
+                         Blocks::FROSTED_ICE.defaultState().with("age", "3"));
+    Blocks::FROSTED_ICE.neighborChanged(dryWorld, icePos,
+                                        dryWorld.getBlock(icePos),
+                                        Blocks::FROSTED_ICE, false);
+    require(dryWorld.getBlock(icePos).isAir(),
+            "S3B-P1-4: frosted ice evaporates to air when waterEvaporates is true");
+  }
+
+  // S3B-P1-6: Mud drying via pointed dripstone lifts standing entities and
+  // emits GameEventId::BlockChange.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos mudPos{6, 67, 6};
+    const Pos dripBlockPos{6, 66, 6};
+    const Pos tipPos{6, 65, 6};
+    world.rawSetBlock(mudPos, Blocks::MUD.defaultState());
+    world.rawSetBlock(dripBlockPos, Blocks::DRIPSTONE_BLOCK.defaultState());
+    world.rawSetBlock(tipPos, Blocks::POINTED_DRIPSTONE.defaultState()
+                                  .with("vertical_direction", "down")
+                                  .with("thickness", "tip"));
+    auto mob = std::make_shared<Mob>("minecraft:pig");
+    mob->setNoAi(true);
+    mob->setPos(6.5, 67.0 + 14.0 / 16.0, 6.5);
+    mob->onGround = true;
+    world.addEntity(mob);
+
+    bool blockChangeEmitted = false;
+    world.observers().gameEventObserver = [&](GameEventId id, Vec3 evPos,
+                                              const GameEventContext &ctx) {
+      if (id == GameEventId::BlockChange &&
+          static_cast<int>(evPos.x) == mudPos.x &&
+          static_cast<int>(evPos.y) == mudPos.y &&
+          static_cast<int>(evPos.z) == mudPos.z &&
+          ctx.affectedState && ctx.affectedState->is(Blocks::CLAY)) {
+        blockChangeEmitted = true;
+      }
+    };
+
+    world.rules.randomTickSpeed = 4096;
+    for (int t = 0; t < 200 && !world.getBlock(mudPos).is(Blocks::CLAY); ++t)
+      world.tick();
+    require(world.getBlock(mudPos).is(Blocks::CLAY),
+            "S3B-P1-6: pointed dripstone dries mud into clay");
+    require(mob->position.y >= 68.0 - 1e-6,
+            "S3B-P1-6: mud drying pushes standing entity up onto clay");
+    require(blockChangeEmitted,
+            "S3B-P1-6: mud drying emits BlockChange game event with clay state");
+  }
+
+  // S3B-P1-9: Saplings and grass/mycelium use darkened skylight (skyDarken).
+  {
+    World world;
+    setupLoadedArea(world);
+    world.enableLighting();
+    for (int x = 6; x <= 12; ++x)
+      for (int z = 6; z <= 12; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::DIRT.defaultState());
+    const Pos grassPos{8, 63, 8};
+    const Pos saplingPos{11, 64, 8};
+    world.rawSetBlock(grassPos, Blocks::GRASS_BLOCK.defaultState());
+    world.rawSetBlock(saplingPos,
+                      Blocks::OAK_SAPLING.defaultState().with("stage", "0"));
+    flushLighting(world);
+
+    // Night: raw sky light is 15, darkened brightness is 15 - 11 = 4 (< 9).
+    world.setSkyDarken(11);
+    world.rules.randomTickSpeed = 4096;
+    for (int t = 0; t < 30; ++t)
+      world.tick();
+    require(world.getBlock(saplingPos).is(Blocks::OAK_SAPLING) &&
+                world.getBlock(saplingPos).getView("stage") == "0",
+            "S3B-P1-9: sapling does not advance when darkened sky light < 9");
+    for (Pos p : {Pos{7, 63, 8}, Pos{9, 63, 8}, Pos{8, 63, 7}, Pos{8, 63, 9}}) {
+      require(world.getBlock(p).is(Blocks::DIRT),
+              "S3B-P1-9: grass does not spread when darkened sky light < 9");
+    }
+
+    // Daytime: darkened brightness is 15 (>= 9); both sapling and grass advance.
+    world.setSkyDarken(0);
+    bool grassSpread = false;
+    bool saplingAdvanced = false;
+    for (int t = 0; t < 200 && (!grassSpread || !saplingAdvanced); ++t) {
+      world.tick();
+      const BlockState s = world.getBlock(saplingPos);
+      if (!s.is(Blocks::OAK_SAPLING) || s.getView("stage") == "1")
+        saplingAdvanced = true;
+      for (int x = 7; x <= 9; ++x)
+        for (int z = 7; z <= 9; ++z)
+          if ((x != 8 || z != 8) &&
+              world.getBlock({x, 63, z}).is(Blocks::GRASS_BLOCK))
+            grassSpread = true;
+    }
+    require(saplingAdvanced,
+            "S3B-P1-9: sapling advances once skyDarken restores brightness >= 9");
+    require(grassSpread,
+            "S3B-P1-9: grass spreads once skyDarken restores brightness >= 9");
+  }
+
+  // S3B-P1-10: Farmland drying via randomTick pushes standing entities up.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos farmPos{12, 64, 12};
+    world.rawSetBlock({12, 63, 12}, Blocks::STONE.defaultState());
+    world.rawSetBlock(farmPos,
+                      Blocks::FARMLAND.defaultState().with("moisture", "0"));
+    auto mob = std::make_shared<Mob>("minecraft:pig");
+    mob->setNoAi(true);
+    mob->setPos(12.5, 64.0 + 15.0 / 16.0, 12.5);
+    mob->onGround = true;
+    world.addEntity(mob);
+
+    world.rules.randomTickSpeed = 4096;
+    for (int t = 0; t < 100 && !world.getBlock(farmPos).is(Blocks::DIRT); ++t)
+      world.tick();
+    require(world.getBlock(farmPos).is(Blocks::DIRT),
+            "S3B-P1-10: dry farmland turns into dirt on random tick");
+    require(mob->position.y >= 65.0 - 1e-6,
+            "S3B-P1-10: random-tick farmland drying lifts standing entity to y+1");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1258,6 +1420,7 @@ int main() {
   testGroup5CropsFarmlandDirtPath();
   testGroup6AquaticAndGrowingPlants();
   testVanillaParityUpdateOrders();
+  testS3BP1FloraAndWorldParity();
   std::cout << "blocks_clear_flora tests passed\n";
   return 0;
 }

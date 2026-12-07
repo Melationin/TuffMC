@@ -345,13 +345,14 @@ bool canMaybePassThrough(World &world, const Fluid &self, Pos sourcePos,
                          Pos testPos, const BlockState &testState,
                          const FluidState &testFluidState);
 
-bool canPassThrough(World &world, const Fluid &self, Pos sourcePos,
-                    const BlockState &sourceState, Direction direction,
-                    Pos testPos, const BlockState &testState,
+bool canPassThrough(World &world, const Fluid &self, const Fluid &fluid,
+                    Pos sourcePos, const BlockState &sourceState,
+                    Direction direction, Pos testPos,
+                    const BlockState &testState,
                     const FluidState &testFluidState) {
   return canMaybePassThrough(world, self, sourcePos, sourceState, direction,
                              testPos, testState, testFluidState) &&
-         canHoldSpecificFluid(world, testPos, testState, self);
+         canHoldSpecificFluid(world, testPos, testState, fluid);
 }
 
 bool canMaybePassThrough(World &world, const Fluid &self, Pos sourcePos,
@@ -399,8 +400,8 @@ int getSlopeDistance(World &world, const Fluid &self, Pos pos, int pass,
     const Pos testPos = pos.relative(direction);
     const BlockState testState = context.getBlockState(testPos);
     const FluidState testFluidState = fluidStateOf(testState);
-    if (!canPassThrough(world, self, pos, state, direction, testPos, testState,
-                        testFluidState))
+    if (!canPassThrough(world, self, *familyOf(self).flowing, pos, state,
+                        direction, testPos, testState, testFluidState))
       continue;
     if (context.isHole(testPos))
       return pass;
@@ -631,8 +632,13 @@ FluidState fluidNewLiquid(World &world, Pos pos, const BlockState &blockState,
   if (neighbourSources >= 2 && fluidCanConvertToSource(world, self)) {
     const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
     const FluidState belowFluid = fluidStateOf(belowState);
-    if (blocksMotion(belowState) ||
-        isSourceBlockOfThisType(belowFluid, self))
+    // FlowingFluid.java:187 checks BlockStateBase.isSolid() (legacySolid),
+    // which includes COBWEB and BAMBOO_SAPLING even though blocksMotion()
+    // excludes them (BlockBehaviour.java:540-548).
+    const bool belowLegacySolid = blocksMotion(belowState) ||
+                                  belowState.is(Blocks::COBWEB) ||
+                                  belowState.is(Blocks::BAMBOO_SAPLING);
+    if (belowLegacySolid || isSourceBlockOfThisType(belowFluid, self))
       return getSource(self, false);
   }
   const Pos abovePos = pos.relative(Direction::Up);

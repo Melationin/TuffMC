@@ -27,8 +27,7 @@ constexpr std::array<Direction, 4> kHorizontalPlane = {
     Direction::North, Direction::East, Direction::South, Direction::West};
 
 bool isEmptyBlock(const World &world, Pos pos) {
-  const BlockState s = world.getBlock(pos);
-  return s.isAir() || s.block().isLiquid();
+  return world.getBlock(pos).isAir();
 }
 
 const Block *pickBlockFromTag(World &world, BlockTag tag) {

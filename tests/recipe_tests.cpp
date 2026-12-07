@@ -1022,6 +1022,53 @@ void testFireworksAndMapExtending() {
   }
 }
 
+void testFurnaceQuickCheckLastRecipePreference() {
+  // S3C-P1-10: Furnace quickCheck preserves last-matched overlapping cooking recipe
+  // and does not clear cookingTimer on missing-recipe ticks.
+  RecipeRegistry customReg;
+  std::string err;
+  assert(customReg.loadSingleJson(
+      "test:smelt_first",
+      R"({"type":"minecraft:smelting","ingredient":["minecraft:oak_log","minecraft:spruce_log"],"result":{"id":"minecraft:charcoal"},"experience":0.1,"cookingtime":100})",
+      err));
+  assert(customReg.loadSingleJson(
+      "test:smelt_second",
+      R"({"type":"minecraft:smelting","ingredient":["minecraft:birch_log","minecraft:spruce_log"],"result":{"id":"minecraft:coal"},"experience":0.5,"cookingtime":40})",
+      err));
+
+  World w;
+  w.loadChunk(0, 0);
+  const Pos fPos{4, 64, 4};
+  w.setBlock(fPos, Blocks::FURNACE.defaultState(), 3);
+  auto furnace = furnaceEntityAt(w, fPos);
+  assert(furnace != nullptr);
+  furnace->recipeRegistryOverride = &customReg;
+
+  // First match birch_log -> locks lastRecipeId to test:smelt_second (40 ticks, coal).
+  furnace->setItem(0, itemStack(Items::BIRCH_LOG, 1));
+  assert(furnace->lastRecipeId == "test:smelt_second");
+  assert(furnace->cookingTotalTime == 40);
+
+  // Switching to spruce_log (shared by both recipes) keeps test:smelt_second preference!
+  furnace->setItem(0, itemStack(Items::SPRUCE_LOG, 1));
+  assert(furnace->lastRecipeId == "test:smelt_second");
+  assert(furnace->cookingTotalTime == 40);
+  furnace->setItem(1, itemStack(Items::COAL, 1));
+  for (int t = 0; t < 40; ++t)
+    w.tick();
+  assert(furnace->getItem(2).is(Items::COAL));
+  assert(furnace->recipesUsed["test:smelt_second"] == 1);
+
+  // S3C-P1-11: getFurnaceRecipesToAwardAndPopExperience resolves recipe keys
+  // without clearing recipesUsed until caller clears it.
+  const std::vector<std::string> awarded =
+      getFurnaceRecipesToAwardAndPopExperience(w, *furnace, {4.5, 65.0, 4.5});
+  assert(awarded.size() == 1 && awarded[0] == "test:smelt_second");
+  assert(furnace->recipesUsed["test:smelt_second"] == 1);
+  furnace->recipesUsed.clear();
+  assert(furnace->recipesUsed.empty());
+}
+
 } // namespace
 
 int main() {
@@ -1043,6 +1090,7 @@ int main() {
   testBannerBookAndShieldSpecials();
   testFireworksAndMapExtending();
   testEffectiveDyeComponents();
+  testFurnaceQuickCheckLastRecipePreference();
   std::cout << "recipe tests passed\n";
   return 0;
 }

@@ -570,16 +570,23 @@ VoxelShape outlineShape(World &w, Pos p, const BlockState &s,
 }
 
 bool faceSturdy(const BlockState &s, Direction d, SupportType type) {
+  // 26.1 LeavesBlock.getBlockSupportShape returns Shapes.empty().
+  if (s.block().isLeaves())
+    return false;
   return sturdyShape(collisionShape(s), d, type);
 }
 bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
                 SupportType type) {
+  if (s.block().isLeaves())
+    return false;
   if (!s.is(Blocks::MOVING_PISTON))
     return faceSturdy(s, d, type);
   return sturdyShape(collisionShape(w, p, s), d, type);
 }
 bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
                 const CollisionContext &context, SupportType type) {
+  if (s.block().isLeaves())
+    return false;
   if (!s.is(Blocks::MOVING_PISTON) &&
       blockShapeBehaviours(s.block()).getCollisionShape == nullptr) {
     return faceSturdy(s, d, type);
@@ -793,7 +800,8 @@ BlockState wallUpdateShape(World &w, Pos p, const BlockState &s,
   bool high = (out.getView("north") == "tall" && out.getView("south") == "tall") ||
               (out.getView("east") == "tall" && out.getView("west") == "tall");
   bool post = (wall(above) && above.getView("up", "true") == "true") || corner ||
-              (!high && covers(coverage, {7, 7, 9, 9}));
+              (!high && (w.hasTag(above, BlockTag::WallPostOverride) ||
+                         covers(coverage, {7, 7, 9, 9})));
   return out.with("up", post ? "true" : "false");
 }
 

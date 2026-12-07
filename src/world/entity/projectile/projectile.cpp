@@ -6,6 +6,7 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/loot/loot_table.hpp"
@@ -34,27 +35,6 @@ float wrapDeg(float deg) {
 
 float rotlerp(float current, float target, float factor) {
   return current + factor * wrapDeg(target - current);
-}
-
-void triggerWoodenButtonFromArrow(World &world, Pos pos,
-                                  const BlockState &state) {
-  if (!state.block().isButton())
-    return;
-  if (state.is(Blocks::STONE_BUTTON) ||
-      state.is(Blocks::POLISHED_BLACKSTONE_BUTTON)) {
-    return;
-  }
-  const int duration =
-      (state.is(Blocks::STONE_BUTTON) ||
-       state.is(Blocks::POLISHED_BLACKSTONE_BUTTON))
-          ? 20
-          : 30;
-  if (!poweredOf(state)) {
-    const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{1});
-    world.setBlock(pos, next, 3);
-    world.updateNeighborsAt(pos, next.name());
-  }
-  world.scheduleTick(pos, state.block(), duration);
 }
 
 template <typename Pred>
@@ -342,12 +322,7 @@ void Projectile::tick(World &world) {
 
 void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
   const BlockState state = world.getBlock(hit.pos);
-  const bool isBreakableByProjectile =
-      state.is(Blocks::CHORUS_FLOWER) || state.is(Blocks::DECORATED_POT) ||
-      state.is(Blocks::POINTED_DRIPSTONE) || state.is(Blocks::TNT);
-  if (!isBreakableByProjectile || world.rules.projectilesCanBreakBlocks) {
-    state.block().onProjectileHit(world, state, hit, *this);
-  }
+  state.block().onProjectileHit(world, state, hit, *this);
   world.gameEvent(GameEventId::ProjectileLand, hit.pos,
                   GameEventContext::of(this, state));
 }
@@ -560,8 +535,6 @@ void AbstractArrow::onHitBlock(World &world, const BlockHitResult &hit) {
   setCritArrow(false);
   setPierceLevel(0);
   piercingIgnoreIds_.clear();
-  if (state.block().isButton())
-    triggerWoodenButtonFromArrow(world, hit.pos, state);
 }
 
 void AbstractArrow::doKnockback(World &, LivingEntity &mob,
@@ -1908,12 +1881,12 @@ void LightningBolt::clearCopperOnLightningStrike(World &world, Pos struckPos) {
     return;
   const BlockState struckState = world.getBlock(struckPos);
   const bool isWaxed = blockStateForCopperWaxOff(struckState).has_value();
-  const auto firstScraped = blockStateForCopperScrape(struckState);
-  if (!firstScraped && !isWaxed)
+  const bool isWeathering = isWeatheringCopper(struckState.block());
+  if (!isWeathering && !isWaxed)
     return;
 
-  if (firstScraped) {
-    BlockState clean = struckState;
+  if (isWeathering) {
+    BlockState clean = world.getBlock(struckPos);
     while (auto prev = blockStateForCopperScrape(clean))
       clean = *prev;
     world.setBlock(struckPos, clean, 3);
@@ -1931,8 +1904,10 @@ void LightningBolt::clearCopperOnLightningStrike(World &world, Pos struckPos) {
                        workPos.z + world.random.nextInt(3) - 1};
         if (!world.isLoaded(cand))
           continue;
-        if (auto prev = blockStateForCopperScrape(world.getBlock(cand))) {
-          world.setBlock(cand, *prev, 3);
+        const BlockState candState = world.getBlock(cand);
+        if (isWeatheringCopper(candState.block())) {
+          if (auto prev = blockStateForCopperScrape(candState))
+            world.setBlock(cand, *prev, 3);
           world.levelEvent(LevelEvents::PARTICLES_ELECTRIC_SPARK, cand, -1);
           workPos = cand;
           stepped = true;

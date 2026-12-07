@@ -1,7 +1,9 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/bonemeal.hpp"
+#include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/mob/ageable_mob.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
@@ -35,10 +37,15 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/map_data.hpp"
+#include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff {
+
+namespace detail {
+const nbt::Tag &itemPrototypeData();
+} // namespace detail
 
 void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack);
 
@@ -217,16 +224,24 @@ bool tryPlaceFluidFromBucket(World &world, Pos target, const Fluid &fluid) {
   if (!world.isLoaded(target))
     return false;
   const bool isWater = fluid.isSame(Fluids::water());
-  if (isWater && world.waterEvaporates)
-    return true;
   const BlockState s = world.getBlock(target);
-  if (isWater && s.block().isLiquidContainer() &&
-      s.block().isWaterloggedHost() && canPlaceLiquid(s, Fluids::water())) {
+  const bool canContainer =
+      isWater && s.block().isLiquidContainer() &&
+      s.block().isWaterloggedHost() && canPlaceLiquid(s, Fluids::water());
+  const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
+  const bool canPlaceFluidInsideBlock = s.isAir() || mayReplace || canContainer;
+  if (!canPlaceFluidInsideBlock)
+    return false;
+  if (isWater && (world.waterEvaporates || world.dimension().waterEvaporates)) {
+    const float pitch =
+        2.6f + (world.random.nextFloat() - world.random.nextFloat()) * 0.8f;
+    world.playSound("minecraft:block.fire.extinguish", SoundSource::Blocks,
+                    target, 0.5f, pitch);
+    return true;
+  }
+  if (canContainer) {
     return placeLiquid(world, target, s, FluidState(Fluids::water(), 8, false));
   }
-  const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
-  if (!(s.isAir() || mayReplace))
-    return false;
   if (!s.isAir() && !isLiquidBlock(s))
     world.updateOrDestroy(target, s, airState(), 3, 512);
   const BlockState legacy =
@@ -370,12 +385,7 @@ ItemStack tryMoveInItem(World &world, ContainerBlockEntity *source,
   }
 
   if (existing.empty()) {
-    const int maxSlot =
-        (dest.first && dest.first->type == BlockEntityType::BrewingStand &&
-         !dest.second && slot >= 0 && slot <= 2)
-            ? 1
-            : effectiveMaxStack(stack);
-    const int transfer = std::min(stack.count, maxSlot);
+    const int transfer = std::min(stack.count, effectiveMaxStack(stack));
     if (transfer > 0) {
       ItemStack copy = stack;
       copy.count = transfer;
@@ -820,30 +830,74 @@ bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
   return false;
 }
 
+void unpackResolvedView(World &world, const ResolvedContainerView &view,
+                        ServerPlayer *opener = nullptr) {
+  if (view.first)
+    view.first->unpackLootTable(world, opener);
+  if (view.second)
+    view.second->unpackLootTable(world, opener);
+}
+
+// 对应 ComposterBlock.InputContainer / addItem + setChanged（含 BLOCK_CHANGE 与 1500 事件）。
+bool composterTryInsertFromFace(World &world, Pos targetPos,
+                                const BlockState &targetState,
+                                Direction insertFace, const ItemStack &stack) {
+  if (!targetState.is(Blocks::COMPOSTER) || insertFace != Direction::Up ||
+      stack.empty() || !isCompostableItem(stack.id())) {
+    return false;
+  }
+  const int level = composterLevelOf(targetState);
+  if (level >= 7)
+    return false;
+  const float chance = composterChance(stack.id());
+  bool increased = false;
+  if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
+    const int nextLevel = level + 1;
+    const BlockState nextState =
+        targetState.with("level", std::to_string(nextLevel));
+    world.setBlock(targetPos, nextState, 3);
+    world.gameEvent(GameEventId::BlockChange, targetPos,
+                    GameEventContext::of(nextState));
+    world.updateNeighbourForOutputSignal(targetPos, targetState.block());
+    if (nextLevel == 7)
+      world.scheduleTick(targetPos, targetState.block(), 20);
+    increased = true;
+  }
+  world.levelEvent(LevelEvents::COMPOSTER_FILL, targetPos, increased ? 1 : 0);
+  return true;
+}
+
+// 对应 HopperBlockEntity.getEntityContainer：在目标格收集存活容器实体后随机抽选一个。
+ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos) {
+  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
+                 pos.z + 1.0};
+  std::vector<ContainerEntity *> candidates;
+  for (Entity *entity : world.entitiesIn(box)) {
+    if (!entity || entity->isRemoved() || !entity->isAlive())
+      continue;
+    if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity))
+      candidates.push_back(containerEntity);
+  }
+  if (candidates.empty())
+    return nullptr;
+  return candidates[static_cast<std::size_t>(
+      world.random.nextInt(static_cast<int>(candidates.size())))];
+}
+
 bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
   const Pos targetPos = pos.relative(self.facing);
   const BlockState targetState = world.getBlock(targetPos);
-  // Composter output insertion (ComposterBlock.InputContainer).
-  if (targetState.is(Blocks::COMPOSTER) &&
-      opposite(self.facing) == Direction::Up) {
-    const int level = composterLevelOf(targetState);
-    if (level < 7) {
+  const Direction fromDir = opposite(self.facing);
+  // Composter output insertion (ComposterBlock.getContainer: always non-null WorldlyContainer).
+  if (targetState.is(Blocks::COMPOSTER)) {
+    if (fromDir == Direction::Up && composterLevelOf(targetState) < 7) {
       for (int slot = 0; slot < self.containerSize(); ++slot) {
         const ItemStack &s = self.getItem(slot);
         if (!s.empty() && isCompostableItem(s.id())) {
           ItemStack taken = self.removeItem(slot, 1);
-          const float chance = composterChance(taken.id());
-          if ((level == 0 && chance > 0.0f) ||
-              world.random.nextDouble() < chance) {
-            const int nextLevel = level + 1;
-            const BlockState nextState =
-                targetState.with("level", std::to_string(nextLevel));
-            world.setBlock(targetPos, nextState, 3);
-            world.updateNeighbourForOutputSignal(targetPos,
-                                                 targetState.block());
-            if (nextLevel == 7)
-              world.scheduleTick(targetPos, targetState.block(), 20);
-          }
+          composterTryInsertFromFace(world, targetPos, targetState, fromDir,
+                                     taken);
           self.setChanged(world);
           return true;
         }
@@ -852,7 +906,8 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
     return false;
   }
 
-  ResolvedContainerView dest = resolveContainerView(world, targetPos, true);
+  ResolvedContainerView dest =
+      resolveContainerView(world, targetPos, true, false);
   if (!dest.valid()) {
     if (StorageContainerAdapter storage =
             resolveStorageContainer(world, targetPos);
@@ -871,38 +926,31 @@ bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
       }
       return false;
     }
-    const Aabb destBox{static_cast<double>(targetPos.x),
-                       static_cast<double>(targetPos.y),
-                       static_cast<double>(targetPos.z), targetPos.x + 1.0,
-                       targetPos.y + 1.0, targetPos.z + 1.0};
-    for (Entity *entity : world.entitiesIn(destBox)) {
-      if (entity->isRemoved())
-        continue;
-      if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity)) {
-        if (containerEntity->isContainerFull())
+    if (ContainerEntity *containerEntity =
+            pickRandomContainerEntityAt(world, targetPos)) {
+      if (containerEntity->isContainerFull())
+        return false;
+      for (int slot = 0; slot < self.containerSize(); ++slot) {
+        const ItemStack &slotStack = self.getItem(slot);
+        if (slotStack.empty())
           continue;
-        for (int slot = 0; slot < self.containerSize(); ++slot) {
-          const ItemStack &slotStack = self.getItem(slot);
-          if (slotStack.empty())
-            continue;
-          const ItemStack original = slotStack;
-          ItemStack single = self.removeItem(slot, 1);
-          ItemStack remainder =
-              containerEntity->addItemToContainer(world, single);
-          if (remainder.empty()) {
-            self.setChanged(world);
-            return true;
-          }
-          self.setItem(slot, original);
+        const ItemStack original = slotStack;
+        ItemStack single = self.removeItem(slot, 1);
+        ItemStack remainder =
+            containerEntity->addItemToContainer(world, single);
+        if (remainder.empty()) {
+          self.setChanged(world);
+          return true;
         }
+        self.setItem(slot, original);
       }
     }
     return false;
   }
+  unpackResolvedView(world, dest);
   if (isResolvedContainerFull(world, dest))
     return false;
 
-  const Direction fromDir = opposite(self.facing);
   for (int slot = 0; slot < self.containerSize(); ++slot) {
     const ItemStack &slotStack = self.getItem(slot);
     if (slotStack.empty())
@@ -959,7 +1007,10 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
           world, nullptr, destView, itemStack("minecraft:bone_meal", 1),
           Direction::Down);
       if (remainder.empty()) {
-        world.setBlock(abovePos, aboveState.with("level", "0"), 3);
+        const BlockState emptyState = aboveState.with("level", "0");
+        world.setBlock(abovePos, emptyState, 3);
+        world.gameEvent(GameEventId::BlockChange, abovePos,
+                        GameEventContext::of(emptyState));
         world.updateNeighbourForOutputSignal(abovePos, aboveState.block());
         self.setChanged(world);
         return true;
@@ -968,8 +1019,10 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
     return false;
   }
 
-  ResolvedContainerView src = resolveContainerView(world, abovePos, true);
+  ResolvedContainerView src =
+      resolveContainerView(world, abovePos, true, false);
   if (src.valid()) {
+    unpackResolvedView(world, src);
     bool allEmpty = src.first->isEmpty() &&
                     (!src.second || src.second->isEmpty());
     if (allEmpty) {
@@ -998,36 +1051,29 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
     return tryTakeFromStorage(world, self, storage);
   }
 
-  // No container block at abovePos: check ContainerEntity at abovePos, else ItemEntities.
-  const Aabb aboveEntityBox{
-      static_cast<double>(abovePos.x), static_cast<double>(abovePos.y),
-      static_cast<double>(abovePos.z), abovePos.x + 1.0, abovePos.y + 1.0,
-      abovePos.z + 1.0};
-  for (Entity *entity : world.entitiesIn(aboveEntityBox)) {
-    if (entity->isRemoved())
-      continue;
-    if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity)) {
-      if (containerEntity->isContainerEmpty())
-        continue;
-      ResolvedContainerView destView;
-      destView.first = world.containerEntity(self.pos);
-      for (int i = 0; i < containerEntity->containerSize(); ++i) {
-        const ItemStack &itemStack = containerEntity->getContainerItem(i);
-        if (itemStack.empty())
-          continue;
-        const ItemStack original = itemStack;
-        ItemStack single = containerEntity->removeContainerItem(i, 1);
-        ItemStack remainder =
-            addItemToResolved(world, nullptr, destView, single, Direction::Up);
-        if (remainder.empty()) {
-          containerEntity->setContainerChanged(world);
-          self.setChanged(world);
-          return true;
-        }
-        containerEntity->setContainerItem(i, original);
-      }
+  // No container block at abovePos: check one random ContainerEntity at abovePos, else ItemEntities.
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, abovePos)) {
+    if (containerEntity->isContainerEmpty())
       return false;
+    ResolvedContainerView destView;
+    destView.first = world.containerEntity(self.pos);
+    for (int i = 0; i < containerEntity->containerSize(); ++i) {
+      const ItemStack &itemStack = containerEntity->getContainerItem(i);
+      if (itemStack.empty())
+        continue;
+      const ItemStack original = itemStack;
+      ItemStack single = containerEntity->removeContainerItem(i, 1);
+      ItemStack remainder =
+          addItemToResolved(world, nullptr, destView, single, Direction::Up);
+      if (remainder.empty()) {
+        containerEntity->setContainerChanged(world);
+        self.setChanged(world);
+        return true;
+      }
+      containerEntity->setContainerItem(i, original);
     }
+    return false;
   }
 
   if (doesAboveBlockBlockHopperSuck(world, abovePos, aboveState))
@@ -1055,11 +1101,11 @@ bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
 template <class F>
 bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
                         HopperBlockEntity &self, F &&action) {
-  self.unpackLootTable(world, nullptr);
   if (self.isOnCooldown())
     return false;
   if (state.getView("enabled", "true") != "true")
     return false;
+  self.unpackLootTable(world, nullptr);
 
   bool changed = false;
   if (!self.isEmpty()) {
@@ -1094,7 +1140,8 @@ void attachSleepWatchers(World &world, Pos pos,
 
   const Pos destPos = pos.relative(hopper->facing);
   world.watchHopperBlock(destPos, hopper);
-  ResolvedContainerView dest = resolveContainerView(world, destPos, true);
+  ResolvedContainerView dest =
+      resolveContainerView(world, destPos, true, false);
   if (dest.first) {
     dest.first->addWatcher(hopper);
     recordHopperContainerWatcher(hopper.get(), dest.first);
@@ -1106,7 +1153,8 @@ void attachSleepWatchers(World &world, Pos pos,
 
   const Pos abovePos = pos.relative(Direction::Up);
   world.watchHopperBlock(abovePos, hopper);
-  ResolvedContainerView src = resolveContainerView(world, abovePos, true);
+  ResolvedContainerView src =
+      resolveContainerView(world, abovePos, true, false);
   if (src.first) {
     src.first->addWatcher(hopper);
     recordHopperContainerWatcher(hopper.get(), src.first);
@@ -1312,6 +1360,43 @@ void shulkerBoxUpdateAnimation(World &world, Pos pos, const BlockState &state,
   }
 }
 
+const RecipeRegistry &furnaceRecipeRegistry(
+    const AbstractFurnaceBlockEntity &furnace) noexcept {
+  return furnace.recipeRegistryOverride ? *furnace.recipeRegistryOverride
+                                        : defaultRecipeRegistry();
+}
+
+RecipeKind furnaceRecipeKindForType(BlockEntityType type) noexcept {
+  if (type == BlockEntityType::BlastFurnace)
+    return RecipeKind::Blasting;
+  if (type == BlockEntityType::Smoker)
+    return RecipeKind::Smoking;
+  return RecipeKind::Smelting;
+}
+
+const CookingRecipe *matchFurnaceCookingRecipe(
+    AbstractFurnaceBlockEntity &furnace, const ItemStack &input) {
+  if (input.empty())
+    return nullptr;
+  const RecipeRegistry &reg = furnaceRecipeRegistry(furnace);
+  const RecipeKind kind = furnaceRecipeKindForType(furnace.type);
+  if (!furnace.lastRecipeId.empty()) {
+    for (const CookingRecipe &rec : reg.cookingRecipes()) {
+      if (rec.id == furnace.lastRecipeId) {
+        if (rec.kind == kind && rec.ingredient.matches(input) &&
+            !rec.result.empty()) {
+          return &rec;
+        }
+        break;
+      }
+    }
+  }
+  const CookingRecipe *matched = reg.matchCooking(kind, input);
+  if (matched)
+    furnace.lastRecipeId = matched->id;
+  return matched;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1356,15 +1441,9 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
   }
   if (furnaceSlot0 && !sameFurnaceInput) {
     auto *furnace = static_cast<AbstractFurnaceBlockEntity *>(this);
-    const RecipeKind kind =
-        type == BlockEntityType::BlastFurnace
-            ? RecipeKind::Blasting
-            : (type == BlockEntityType::Smoker ? RecipeKind::Smoking
-                                               : RecipeKind::Smelting);
     const CookingRecipe *recipe =
-        items[0].empty()
-            ? nullptr
-            : defaultRecipeRegistry().matchCooking(kind, items[0]);
+        items[0].empty() ? nullptr
+                         : matchFurnaceCookingRecipe(*furnace, items[0]);
     furnace->cookingTotalTime = recipe ? recipe->cookingTime : 200;
     furnace->cookingTimer = 0;
   }
@@ -1628,7 +1707,8 @@ void ContainerBlockEntity::setChanged(World &world) {
 // ---------------------------------------------------------------------------
 // DispenserBlockEntity
 // ---------------------------------------------------------------------------
-int DispenserBlockEntity::getRandomSlot(World &world) const {
+int DispenserBlockEntity::getRandomSlot(World &world) {
+  unpackLootTable(world, nullptr);
   int chosen = -1;
   int replaceOdds = 1;
   for (int i = 0; i < containerSize(); ++i) {
@@ -1889,13 +1969,15 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
           if (!bottle.empty())
             stand->setItem(dest, PotionBrewing::mix(ingredient, bottle));
         }
-        const Item *ingItem = ingredient.item();
         --ingredient.count;
+        if (ingredient.count <= 0)
+          ingredient = {};
+        const Item *ingItem = ingredient.empty() ? nullptr : ingredient.item();
         if (ingItem && !ingItem->craftingRemainderItem().empty()) {
           ItemStack remainder =
               itemStack(std::string(ingItem->craftingRemainderItem()), 1);
           if (!remainder.empty()) {
-            if (ingredient.count <= 0) {
+            if (ingredient.empty()) {
               ingredient = std::move(remainder);
             } else {
               world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
@@ -1903,7 +1985,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
             }
           }
         }
-        stand->setItem(3, ingredient.count > 0 ? ingredient : ItemStack{});
+        stand->setItem(3, ingredient);
         world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0);
       } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
         stand->brewTime = 0;
@@ -1942,11 +2024,6 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     auto furnace = blockEntityCast<AbstractFurnaceBlockEntity>(slot.entity);
     if (!furnace)
       return;
-    const RecipeKind kind =
-        furnace->type == BlockEntityType::BlastFurnace
-            ? RecipeKind::Blasting
-            : (furnace->type == BlockEntityType::Smoker ? RecipeKind::Smoking
-                                                        : RecipeKind::Smelting);
     bool changed = false;
     bool wasLit = false;
     bool isLit = false;
@@ -1962,7 +2039,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     if (isLit || (hasFuel && hasIngredient)) {
       if (hasIngredient) {
         const CookingRecipe *recipe =
-            defaultRecipeRegistry().matchCooking(kind, ingredient);
+            matchFurnaceCookingRecipe(*furnace, ingredient);
         auto canBurn = [&](const ItemStack &burnResult) {
           if (burnResult.empty())
             return false;
@@ -1974,63 +2051,65 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
           const int maxResultCount = furnace->maxStackSize(burnResult);
           return resultSlot.count + burnResult.count <= maxResultCount;
         };
-        if (recipe && canBurn(recipe->result)) {
-          if (!isLit) {
-            int newLitTime = itemFuelBurnTime(fuel);
-            if (furnace->type == BlockEntityType::BlastFurnace ||
-                furnace->type == BlockEntityType::Smoker) {
-              newLitTime /= 2;
-            }
-            furnace->litTimeRemaining = newLitTime;
-            furnace->litTotalTime = newLitTime;
-            if (newLitTime > 0) {
-              const Item *fuelItem = fuel.item();
-              --fuel.count;
-              if (fuel.count <= 0) {
-                const std::string_view remId =
-                    fuelItem ? fuelItem->craftingRemainderItem()
-                             : std::string_view{};
-                furnace->setItem(
-                    1, remId.empty() ? ItemStack{}
-                                     : itemStack(std::string(remId), 1));
-              } else {
-                furnace->setItem(1, fuel);
+        if (recipe) {
+          if (canBurn(recipe->result)) {
+            if (!isLit) {
+              int newLitTime = itemFuelBurnTime(fuel);
+              if (furnace->type == BlockEntityType::BlastFurnace ||
+                  furnace->type == BlockEntityType::Smoker) {
+                newLitTime /= 2;
               }
-              isLit = true;
-              changed = true;
+              furnace->litTimeRemaining = newLitTime;
+              furnace->litTotalTime = newLitTime;
+              if (newLitTime > 0) {
+                const Item *fuelItem = fuel.item();
+                --fuel.count;
+                if (fuel.count <= 0) {
+                  const std::string_view remId =
+                      fuelItem ? fuelItem->craftingRemainderItem()
+                               : std::string_view{};
+                  furnace->setItem(
+                      1, remId.empty() ? ItemStack{}
+                                       : itemStack(std::string(remId), 1));
+                } else {
+                  furnace->setItem(1, fuel);
+                }
+                isLit = true;
+                changed = true;
+              }
             }
-          }
-          if (isLit) {
-            if (furnace->cookingTotalTime <= 0)
-              furnace->cookingTotalTime = recipe->cookingTime;
-            ++furnace->cookingTimer;
-            if (furnace->cookingTimer == furnace->cookingTotalTime) {
+            if (isLit) {
+              if (furnace->cookingTotalTime <= 0)
+                furnace->cookingTotalTime = recipe->cookingTime;
+              ++furnace->cookingTimer;
+              if (furnace->cookingTimer == furnace->cookingTotalTime) {
+                furnace->cookingTimer = 0;
+                furnace->cookingTotalTime = recipe->cookingTime;
+                ItemStack resultSlot = furnace->getItem(2);
+                if (resultSlot.empty()) {
+                  furnace->setItem(2, recipe->result);
+                } else {
+                  resultSlot.count += recipe->result.count;
+                  furnace->setItem(2, resultSlot);
+                }
+                if (ingredient.is(Items::WET_SPONGE) &&
+                    furnace->getItem(1).is(Items::BUCKET)) {
+                  furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
+                }
+                --ingredient.count;
+                // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
+                // cookingTimer is already 0 and cookingTotalTime already set above.
+                furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
+                int &used = furnace->recipesUsed[recipe->id];
+                used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
+                changed = true;
+              }
+            } else {
               furnace->cookingTimer = 0;
-              furnace->cookingTotalTime = recipe->cookingTime;
-              ItemStack resultSlot = furnace->getItem(2);
-              if (resultSlot.empty()) {
-                furnace->setItem(2, recipe->result);
-              } else {
-                resultSlot.count += recipe->result.count;
-                furnace->setItem(2, resultSlot);
-              }
-              if (ingredient.is(Items::WET_SPONGE) &&
-                  furnace->getItem(1).is(Items::BUCKET)) {
-                furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
-              }
-              --ingredient.count;
-              // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
-              // cookingTimer is already 0 and cookingTotalTime already set above.
-              furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
-              int &used = furnace->recipesUsed[recipe->id];
-              used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
-              changed = true;
             }
           } else {
             furnace->cookingTimer = 0;
           }
-        } else {
-          furnace->cookingTimer = 0;
         }
       } else {
         furnace->cookingTimer = 0;
@@ -2187,7 +2266,7 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
 }
 
 int containerComparatorSignal(World &world, Pos pos, const BlockState &state) {
-  ResolvedContainerView view = resolveContainerView(world, pos, false);
+  ResolvedContainerView view = resolveContainerView(world, pos, false, true);
   if (!view.valid())
     return 0;
   (void)state;
@@ -2218,41 +2297,153 @@ int trappedChestSignal(const World &world, Pos pos) {
   return std::clamp(entity->openCount, 0, 15);
 }
 
+namespace {
+constexpr bool containerSupportsOpeners(BlockEntityType type) noexcept {
+  return type == BlockEntityType::Chest ||
+         type == BlockEntityType::TrappedChest ||
+         type == BlockEntityType::Barrel ||
+         type == BlockEntityType::ShulkerBox;
+}
+
+constexpr bool containerUsesOpenerRecheck(BlockEntityType type) noexcept {
+  return type == BlockEntityType::Chest ||
+         type == BlockEntityType::TrappedChest ||
+         type == BlockEntityType::Barrel;
+}
+
+bool isSpectatorActor(const Entity *actor) noexcept {
+  return actor != nullptr && actor->isSpectator();
+}
+} // namespace
+
 void containerUpdateOpenCount(World &world, ContainerBlockEntity &entity,
-                              int delta) {
+                              int delta, Entity *actor,
+                              double interactionRange) {
   if (entity.removed || !world.isLoaded(entity.pos))
+    return;
+  if (!containerSupportsOpeners(entity.type))
+    return;
+  if (isSpectatorActor(actor))
     return;
   const BlockState state = world.getBlock(entity.pos);
   if (blockEntityTypeForBlock(state) != entity.type)
     return;
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity.type);
+  if (actor != nullptr) {
+    if (delta > 0) {
+      bool found = false;
+      for (auto &entry : entity.activeOpeners) {
+        if (entry.entityId == actor->id) {
+          entry.interactionRange =
+              std::max(entry.interactionRange, interactionRange);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        entity.activeOpeners.push_back(
+            ContainerBlockEntity::ActiveOpener{actor->id, interactionRange});
+      }
+      entity.maxInteractionRange =
+          std::max(entity.maxInteractionRange, interactionRange);
+    } else if (delta < 0) {
+      std::erase_if(entity.activeOpeners,
+                    [id = actor->id](
+                        const ContainerBlockEntity::ActiveOpener &entry) {
+                      return entry.entityId == id;
+                    });
+    }
+  }
   const int previous = entity.openCount;
   entity.openCount = std::max(0, previous + delta);
   if (entity.openCount != previous) {
-    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity.type);
-    if (desc.onOpenCountChanged)
-      desc.onOpenCountChanged(world, entity.pos, state, entity);
     if (previous == 0 && entity.openCount > 0) {
-      world.gameEvent(GameEventId::ContainerOpen, entity.pos);
+      world.gameEvent(GameEventId::ContainerOpen, entity.pos,
+                      GameEventContext::of(actor));
+      if (containerUsesOpenerRecheck(entity.type))
+        world.scheduleTick(entity.pos, state.block(), 5);
     } else if (previous > 0 && entity.openCount == 0) {
-      world.gameEvent(GameEventId::ContainerClose, entity.pos);
+      world.gameEvent(GameEventId::ContainerClose, entity.pos,
+                      GameEventContext::of(actor));
+      entity.maxInteractionRange = 0.0;
     }
+    if (desc.onOpenCountChanged)
+      desc.onOpenCountChanged(world, entity.pos, state, entity, previous);
   }
 }
 
 void containerUpdateOpenCount(World &world, const ResolvedContainerView &view,
-                              int delta) {
+                              int delta, Entity *actor,
+                              double interactionRange) {
   if (view.first)
-    containerUpdateOpenCount(world, *view.first, delta);
+    containerUpdateOpenCount(world, *view.first, delta, actor, interactionRange);
   if (view.second)
-    containerUpdateOpenCount(world, *view.second, delta);
+    containerUpdateOpenCount(world, *view.second, delta, actor,
+                             interactionRange);
 }
 
 void containerUpdateOpenCount(World &world, Pos pos, const BlockState &,
-                              int delta) {
+                              int delta, Entity *actor,
+                              double interactionRange) {
   auto entity = world.containerEntity(pos);
   if (!entity)
     return;
-  containerUpdateOpenCount(world, *entity, delta);
+  containerUpdateOpenCount(world, *entity, delta, actor, interactionRange);
+}
+
+void containerRecheckOpen(World &world, Pos pos, const BlockState &state) {
+  auto entity = world.containerEntity(pos);
+  if (!entity || entity->removed || !containerUsesOpenerRecheck(entity->type))
+    return;
+  if (blockEntityTypeForBlock(state) != entity->type)
+    return;
+  const double range = entity->maxInteractionRange + 4.0;
+  const Aabb searchBox =
+      Aabb{static_cast<double>(pos.x), static_cast<double>(pos.y),
+           static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0, pos.z + 1.0}
+          .inflate(range);
+  int activeCount = 0;
+  double newMaxRange = 0.0;
+  for (Entity *e : world.entitiesIn(searchBox)) {
+    if (!e || e->isRemoved() || !e->isAlive() || e->isSpectator())
+      continue;
+    double userRange = 0.0;
+    bool hasOpen = false;
+    for (const auto &entry : entity->activeOpeners) {
+      if (entry.entityId == e->id) {
+        hasOpen = true;
+        userRange = entry.interactionRange;
+        break;
+      }
+    }
+    if (!hasOpen) {
+      if (const auto *golem = dynamic_cast<const CopperGolem *>(e);
+          golem && golem->openedChestPos().has_value() &&
+          *golem->openedChestPos() == pos) {
+        hasOpen = true;
+        userRange = 3.0;
+      }
+    }
+    if (hasOpen) {
+      ++activeCount;
+      newMaxRange = std::max(newMaxRange, userRange);
+    }
+  }
+  entity->maxInteractionRange = newMaxRange;
+  const int prevCount = entity->openCount;
+  if (prevCount != activeCount) {
+    entity->openCount = activeCount;
+    if (activeCount > 0 && prevCount == 0) {
+      world.gameEvent(GameEventId::ContainerOpen, pos);
+    } else if (activeCount == 0) {
+      world.gameEvent(GameEventId::ContainerClose, pos);
+    }
+  }
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
+  if (desc.onOpenCountChanged)
+    desc.onOpenCountChanged(world, pos, state, *entity, prevCount);
+  if (activeCount > 0)
+    world.scheduleTick(pos, state.block(), 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,7 +2506,40 @@ BlockState chestPlacementState(World &world, Pos pos, const BlockState &base,
       type = "right";
     }
   }
-  return base.with("facing", directionName(facing)).with("type", type);
+  BlockState placed =
+      base.with("facing", directionName(facing)).with("type", type);
+  // 对应 CopperChestBlock.getLeastOxidizedChestOfConnectedBlocks：
+  // 放置铜箱子成双箱前先解析最低氧化阶段并消除单侧打蜡冲突。
+  if (type != "single" && world.hasTag(placed, BlockTag::CopperChests)) {
+    const BlockState connectedState =
+        world.getBlock(chestConnectedBlockPos(pos, placed));
+    if (world.hasTag(connectedState, BlockTag::CopperChests)) {
+      const Block *placedBlock = &placed.block();
+      const Block *connectedBlock = &connectedState.block();
+      const auto stageA = copperWeatherStage(*placedBlock);
+      const auto stageB = copperWeatherStage(*connectedBlock);
+      if (stageA && stageB) {
+        if (isWaxedCopper(*placedBlock) != isWaxedCopper(*connectedBlock)) {
+          if (const Block *unwaxed = copperUnwaxed(*placedBlock))
+            placedBlock = unwaxed;
+          if (const Block *unwaxed = copperUnwaxed(*connectedBlock))
+            connectedBlock = unwaxed;
+        }
+        const Block *leastOxidized =
+            static_cast<int>(*stageA) <= static_cast<int>(*stageB)
+                ? placedBlock
+                : connectedBlock;
+        BlockState resolved = leastOxidized->defaultState();
+        for (const auto &prop :
+             placed.block().stateDefinition().properties()) {
+          if (resolved.hasProperty(prop.name()))
+            resolved = resolved.with(prop.name(), placed.getView(prop.name()));
+        }
+        return resolved;
+      }
+    }
+  }
+  return placed;
 }
 
 BlockState barrelPlacementState(const BlockState &base,
@@ -2387,6 +2611,10 @@ BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
   return updated;
 }
 
+void chestTick(World &world, Pos pos, const BlockState &state, Random &) {
+  containerRecheckOpen(world, pos, state);
+}
+
 void barrelOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &, bool) {
   ensureContainerBlockEntity(world, pos, state);
@@ -2398,12 +2626,8 @@ void barrelAffectRemoval(World &world, Pos pos, const BlockState &state,
 }
 
 void barrelTick(World &world, Pos pos, const BlockState &state, Random &) {
-  auto entity = world.containerEntity(pos);
-  if (entity && state.is(Blocks::BARREL)) {
-    const bool open = entity->openCount > 0;
-    if (openOf(state) != open)
-      world.setBlock(pos, state.with(PropertyKind::Open, open ? 1 : 0), 3);
-  }
+  if (state.is(Blocks::BARREL))
+    containerRecheckOpen(world, pos, state);
 }
 
 bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state) {
@@ -2513,6 +2737,34 @@ bool canSurviveFireAt(World &world, Pos p, bool soul) {
   return false;
 }
 
+bool isPortalPlacementAt(World &world, Pos pos, Direction forwardDirection) {
+  if (!isInPortalDimension(world))
+    return false;
+  bool hasObsidian = false;
+  for (Direction face : {Direction::Down, Direction::Up, Direction::North,
+                         Direction::South, Direction::West, Direction::East}) {
+    if (world.getBlock(pos.relative(face)).is(Blocks::OBSIDIAN)) {
+      hasObsidian = true;
+      break;
+    }
+  }
+  if (!hasObsidian)
+    return false;
+  PortalAxis preferredAxis = PortalAxis::X;
+  if (isHorizontalDirection(forwardDirection)) {
+    preferredAxis =
+        axisOfDirection(horizontalCounterClockWise(forwardDirection)) ==
+                BlockAxis::X
+            ? PortalAxis::X
+            : PortalAxis::Z;
+  } else {
+    preferredAxis =
+        world.random.nextInt(2) == 0 ? PortalAxis::X : PortalAxis::Z;
+  }
+  return PortalShape::findEmptyPortalShape(world, pos, preferredAxis)
+      .has_value();
+}
+
 ItemStack dispenseTnt(const DispenseSource &source, const Item &item,
                       ItemStack stack) {
   if (!source.world.rules.tntExplodes) {
@@ -2523,6 +2775,9 @@ ItemStack dispenseTnt(const DispenseSource &source, const Item &item,
   const Pos target = source.pos.relative(source.facing);
   source.world.spawnPrimedTnt(
       {target.x + 0.5, static_cast<double>(target.y), target.z + 0.5});
+  source.world.playSound("minecraft:entity.tnt.primed", SoundSource::Blocks,
+                         target, 1.0f, 1.0f);
+  source.world.gameEvent(GameEventId::EntityPlace, target);
   emitDispenseEvents(source.world, source.pos, source.facing,
                      LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack), "dispense_tnt");
@@ -2540,7 +2795,8 @@ ItemStack dispenseFlintAndSteel(const DispenseSource &source, const Item &,
   bool success = false;
   if (isAirState(targetState)) {
     const bool soul = canSurviveFireAt(source.world, target, true);
-    if (soul || canSurviveFireAt(source.world, target, false)) {
+    if (soul || canSurviveFireAt(source.world, target, false) ||
+        isPortalPlacementAt(source.world, target, source.facing)) {
       source.world.setBlock(
           target,
           soul ? Blocks::SOUL_FIRE.defaultState() : Blocks::FIRE.defaultState(),
@@ -2616,6 +2872,7 @@ ItemStack dispenseEmptyBucket(const DispenseSource &source, const Item &item,
                               ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
   if (const Item *picked = tryPickupFluidWithBucket(source.world, target)) {
+    source.world.gameEvent(GameEventId::FluidPickup, target);
     source.world.log.push_back({"dispense_pickup", source.pos, picked->name()});
     return consumeDispenseRemainder(source.world, source.pos, source.facing,
                                     source.entity, std::move(stack),
@@ -2647,8 +2904,9 @@ ItemStack dispenseProjectileWithParams(const DispenseSource &source,
                                        float velocity, float inaccuracy,
                                        bool allowArrowPickup) {
   const Pos step = Pos{}.relative(source.facing);
+  // ProjectileItem.DispenseConfig.DEFAULT: DispenserBlock.getDispensePosition(source, 0.7, (0, 0.1, 0))
   const Vec3 spawnPos{source.pos.x + 0.5 + step.x * 0.7,
-                      source.pos.y + 0.5 + step.y * 0.7,
+                      source.pos.y + 0.5 + 0.1 + step.y * 0.7,
                       source.pos.z + 0.5 + step.z * 0.7};
   auto entity = createEntityById(source.world, item.spawnEntityType(), spawnPos);
   auto proj = std::dynamic_pointer_cast<Projectile>(std::move(entity));
@@ -2666,11 +2924,36 @@ ItemStack dispenseProjectileWithParams(const DispenseSource &source,
     throwable->syncDataFields();
   }
   proj->shoot(source.world, static_cast<double>(step.x),
-              static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
+              static_cast<double>(step.y), static_cast<double>(step.z),
               velocity, inaccuracy);
   source.world.addEntity(std::move(proj));
   emitDispenseEvents(source.world, source.pos, source.facing,
                      LevelEvents::SOUND_DISPENSER_PROJECTILE_LAUNCH);
+  return consumeDispensedItem(source, item, std::move(stack),
+                              "dispense_projectile");
+}
+
+ItemStack dispenseWindCharge(const DispenseSource &source, const Item &item,
+                             ItemStack stack) {
+  const Pos step = Pos{}.relative(source.facing);
+  // WindChargeItem.createDispenseConfig: getDispensePosition(source, 1.0, Vec3.ZERO), overrideDispenseEvent(1051)
+  const Vec3 spawnPos{source.pos.x + 0.5 + step.x,
+                      source.pos.y + 0.5 + step.y,
+                      source.pos.z + 0.5 + step.z};
+  const Vec3 dir{
+      randomTriangle(source.world.random, static_cast<double>(step.x),
+                     0.11485000000000001),
+      randomTriangle(source.world.random, static_cast<double>(step.y),
+                     0.11485000000000001),
+      randomTriangle(source.world.random, static_cast<double>(step.z),
+                     0.11485000000000001)};
+  auto charge = std::make_shared<WindCharge>();
+  charge->setPos(spawnPos);
+  charge->oldPosition = spawnPos;
+  charge->setDeltaMovement(dir);
+  source.world.addEntity(std::move(charge));
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_WIND_CHARGE_SHOOT);
   return consumeDispensedItem(source, item, std::move(stack),
                               "dispense_projectile");
 }
@@ -2768,36 +3051,176 @@ ItemStack dispenseArmorStand(const DispenseSource &source, const Item &item,
                               "dispense_armor_stand");
 }
 
+float wrapDispenserYaw(float deg) noexcept {
+  float v = std::fmod(deg, 360.0f);
+  if (v >= 180.0f)
+    v -= 360.0f;
+  if (v < -180.0f)
+    v += 360.0f;
+  return v;
+}
+
+const nbt::Tag *effectiveItemComponentTag(const ItemStack &stack,
+                                          std::string_view key) {
+  if (stack.empty() || itemIsComponentRemoved(stack, key))
+    return nullptr;
+  if (stack.components) {
+    if (auto it = stack.components->extraComponents.find(std::string(key));
+        it != stack.components->extraComponents.end()) {
+      return &it->second;
+    }
+  }
+  const nbt::Tag &prototype = detail::itemPrototypeData();
+  if (const nbt::Tag *items = prototype.get("items")) {
+    if (const nbt::Tag *itemPatch = items->get(stack.id())) {
+      if (const nbt::Tag *val = itemPatch->get(key))
+        return val;
+    }
+  }
+  if (const nbt::Tag *common = prototype.get("common"))
+    return common->get(key);
+  return nullptr;
+}
+
+std::string resolveSpawnEggEntityType(const ItemStack &stack) {
+  if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:entity_data"))
+    return {};
+  if (const nbt::Tag *data =
+          effectiveItemComponentTag(stack, "minecraft:entity_data");
+      data && data->isCompound()) {
+    if (const nbt::Tag *idTag = data->get("id");
+        idTag && idTag->isString() && !idTag->asStringView().empty()) {
+      const std::string_view raw = idTag->asStringView();
+      return raw.find(':') == std::string_view::npos
+                 ? "minecraft:" + std::string(raw)
+                 : std::string(raw);
+    }
+    return {};
+  }
+  return stack.item() ? std::string(stack.item()->spawnEntityType())
+                      : std::string{};
+}
+
+double computeDispenserSpawnYOffset(World &world, Pos spawnPos,
+                                    bool shouldOffsetY,
+                                    const EntityDimensions &dims) {
+  const Aabb queryBox{
+      static_cast<double>(spawnPos.x),
+      static_cast<double>(spawnPos.y) - (shouldOffsetY ? 1.0 : 0.0),
+      static_cast<double>(spawnPos.z),
+      static_cast<double>(spawnPos.x) + 1.0,
+      static_cast<double>(spawnPos.y) + 1.0,
+      static_cast<double>(spawnPos.z) + 1.0};
+  std::vector<ShapeBox> boxes;
+  world.collectCollisionBoxes(queryBox, boxes);
+  const Aabb entityBox = dims.makeBoundingBox(
+      {spawnPos.x + 0.5, static_cast<double>(spawnPos.y) + 1.0,
+       spawnPos.z + 0.5});
+  double dy = shouldOffsetY ? -2.0 : -1.0;
+  for (const ShapeBox &b : boxes) {
+    if (entityBox.maxX - 1.0e-7 > b.x0 && entityBox.minX + 1.0e-7 < b.x1 &&
+        entityBox.maxZ - 1.0e-7 > b.z0 && entityBox.minZ + 1.0e-7 < b.z1 &&
+        entityBox.minY >= b.y1 - 1.0e-7) {
+      dy = std::max(dy, b.y1 - entityBox.minY);
+    }
+  }
+  return 1.0 + dy;
+}
+
+std::shared_ptr<Entity> configureDispenserSpawnedEntity(
+    World &world, std::shared_ptr<Entity> entity, const ItemStack &stack) {
+  if (!entity)
+    return entity;
+  if (stack.components && stack.components->customName)
+    entity->setCustomName(stack.components->customName);
+  const nbt::Tag *data =
+      effectiveItemComponentTag(stack, "minecraft:entity_data");
+  if (!data || !data->isCompound())
+    return entity;
+  const nbt::Tag *idTag = data->get("id");
+  const std::string_view type{entity->typeName()};
+  if (!idTag || !idTag->isString())
+    return entity;
+  const std::string_view rawId = idTag->asStringView();
+  if (rawId != type && (rawId.find(':') != std::string_view::npos ||
+                        type != "minecraft:" + std::string(rawId))) {
+    return entity;
+  }
+  if (type == "minecraft:falling_block" ||
+      type == "minecraft:command_block_minecart" ||
+      type == "minecraft:spawner_minecart") {
+    return entity;
+  }
+  std::string error;
+  nbt::Tag merged = entity_codec::encodeEntityNbt(*entity, error);
+  if (!merged.isCompound())
+    return entity;
+  bool anyExtra = false;
+  for (const auto &[key, value] : data->asCompound()) {
+    if (key != "id" && key != "UUID" && key != "Passengers") {
+      merged.put(key, value);
+      anyExtra = true;
+    }
+  }
+  if (!anyExtra)
+    return entity;
+  auto decoded = entity_codec::decodeEntityNbt(world, merged);
+  if (decoded.entity)
+    return std::move(decoded.entity);
+  return entity;
+}
+
 ItemStack dispenseSpawnEgg(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
+  const std::string typeId = resolveSpawnEggEntityType(stack);
+  if (typeId.empty() || !canCreateEntityById(typeId)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return stack;
+  }
   const Pos target = source.pos.relative(source.facing);
   if (!source.world.isLoaded(target)) {
     emitDispenseEvents(source.world, source.pos, source.facing,
                        LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
   }
-  const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y),
+  const EntityType *et = entityType(typeId);
+  if (et && !et->allowedInPeaceful &&
+      source.world.difficulty == Difficulty::Peaceful) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return stack;
+  }
+  const EntityDimensions dims =
+      et ? et->dimensions() : EntityDimensions{0.6f, 1.8f, 1.53f, false};
+  const double yOffset = computeDispenserSpawnYOffset(
+      source.world, target, source.facing != Direction::Up, dims);
+  const Vec3 spawnPos{target.x + 0.5, static_cast<double>(target.y) + yOffset,
                       target.z + 0.5};
-  auto entity = createEntityById(source.world, item.spawnEntityType(), spawnPos);
+  auto entity = createEntityById(source.world, typeId, spawnPos);
   if (!entity) {
     emitDispenseEvents(source.world, source.pos, source.facing,
                        LevelEvents::SOUND_DISPENSER_DISPENSE);
     return stack;
   }
-  const float yaw = directionToYaw(source.facing);
+  const float yaw = wrapDispenserYaw(source.world.random.nextFloat() * 360.0f);
   entity->yaw = yaw;
   entity->oldYaw = yaw;
+  entity->pitch = 0.0f;
+  if (auto *living = dynamic_cast<LivingEntity *>(entity.get())) {
+    living->yBodyRot = yaw;
+    living->yBodyRotO = yaw;
+    living->yHeadRot = yaw;
+    living->yHeadRotO = yaw;
+  }
   if (auto *mob = dynamic_cast<Mob *>(entity.get())) {
-    mob->yBodyRot = yaw;
-    mob->yBodyRotO = yaw;
-    mob->yHeadRot = yaw;
-    mob->yHeadRotO = yaw;
     mob->finalizeSpawn(source.world, SpawnGroupData{},
                        EntitySpawnReason::Dispenser);
   }
-  if (stack.components && stack.components->customName)
-    entity->setCustomName(stack.components->customName);
+  entity = configureDispenserSpawnedEntity(source.world, std::move(entity),
+                                           stack);
   source.world.addEntity(std::move(entity));
+  source.world.gameEvent(GameEventId::EntityPlace, source.pos);
   emitDispenseEvents(source.world, source.pos, source.facing,
                      LevelEvents::SOUND_DISPENSER_DISPENSE);
   return consumeDispensedItem(source, item, std::move(stack),
@@ -2837,7 +3260,7 @@ ItemStack dispenseThrownPotion(const DispenseSource &source, const Item &item,
                                ItemStack stack) {
   const Pos step = Pos{}.relative(source.facing);
   const Vec3 spawnPos{source.pos.x + 0.5 + step.x * 0.7,
-                      source.pos.y + 0.5 + step.y * 0.7,
+                      source.pos.y + 0.5 + 0.1 + step.y * 0.7,
                       source.pos.z + 0.5 + step.z * 0.7};
   ItemStack single = stack;
   single.count = 1;
@@ -2845,7 +3268,7 @@ ItemStack dispenseThrownPotion(const DispenseSource &source, const Item &item,
   proj->setPos(spawnPos);
   proj->oldPosition = spawnPos;
   proj->shoot(source.world, static_cast<double>(step.x),
-              static_cast<double>(step.y) + 0.1, static_cast<double>(step.z),
+              static_cast<double>(step.y), static_cast<double>(step.z),
               1.375f, 3.0f);
   source.world.addEntity(std::move(proj));
   emitDispenseEvents(source.world, source.pos, source.facing,
@@ -2927,10 +3350,8 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
           targetState.with(PropertyKind::HoneyLevel, std::uint8_t{0});
       source.world.setBlock(target, resetState, 3);
       if (auto hive = beehiveEntityAt(source.world, target)) {
-        if (!BeehiveBlockEntity::isSedated(source.world, target)) {
-          hive->emptyAllLivingFromHive(source.world, target, resetState,
-                                       nullptr, BeeReleaseStatus::BeeReleased);
-        }
+        hive->emptyAllLivingFromHive(source.world, target, resetState, nullptr,
+                                     BeeReleaseStatus::BeeReleased);
       }
       source.world.gameEvent(GameEventId::Shear, target,
                              GameEventContext::of(source.state));
@@ -3042,18 +3463,6 @@ ItemStack dispenseShears(const DispenseSource &source, const Item &,
   return stack;
 }
 
-std::optional<EquipmentSlot> armorSlotForEquipKind(EquipSlotKind kind) noexcept {
-  switch (kind) {
-  case EquipSlotKind::Feet:   return EquipmentSlot::Feet;
-  case EquipSlotKind::Legs:   return EquipmentSlot::Legs;
-  case EquipSlotKind::Chest:  return EquipmentSlot::Chest;
-  case EquipSlotKind::Head:   return EquipmentSlot::Head;
-  case EquipSlotKind::Body:   return EquipmentSlot::Body;
-  case EquipSlotKind::Saddle: return EquipmentSlot::Saddle;
-  default:                    return std::nullopt;
-  }
-}
-
 int armorStandSlotFilterBit(EquipmentSlot slot) noexcept {
   switch (slot) {
   case EquipmentSlot::Feet:  return 1;
@@ -3073,8 +3482,85 @@ bool isNautilusArmorItemLocal(const Item &item) noexcept {
          item.name().ends_with("_nautilus_armor");
 }
 
-bool canDispenserEquipSlot(const LivingEntity &living, EquipmentSlot slot,
-                           const Item &item) noexcept {
+struct EffectiveEquippable {
+  EquipmentSlot slot = EquipmentSlot::Head;
+  bool dispensable = true;
+  const nbt::Tag *allowedEntities = nullptr;
+};
+
+std::optional<EquipmentSlot> parseEquippableSlotName(
+    std::string_view name) noexcept {
+  if (name == "feet")
+    return EquipmentSlot::Feet;
+  if (name == "legs")
+    return EquipmentSlot::Legs;
+  if (name == "chest")
+    return EquipmentSlot::Chest;
+  if (name == "head")
+    return EquipmentSlot::Head;
+  if (name == "body")
+    return EquipmentSlot::Body;
+  if (name == "saddle")
+    return EquipmentSlot::Saddle;
+  if (name == "mainhand")
+    return EquipmentSlot::MainHand;
+  if (name == "offhand")
+    return EquipmentSlot::OffHand;
+  return std::nullopt;
+}
+
+std::optional<EffectiveEquippable> resolveEffectiveEquippable(
+    const ItemStack &stack) {
+  const nbt::Tag *tag = effectiveItemComponentTag(stack, "minecraft:equippable");
+  if (!tag || !tag->isCompound())
+    return std::nullopt;
+  const nbt::Tag *slotTag = tag->get("slot");
+  if (!slotTag || !slotTag->isString())
+    return std::nullopt;
+  const auto slot = parseEquippableSlotName(slotTag->asStringView());
+  if (!slot)
+    return std::nullopt;
+  EffectiveEquippable info;
+  info.slot = *slot;
+  if (const nbt::Tag *disp = tag->get("dispensable"); disp && disp->isInteger())
+    info.dispensable = (disp->asNumber() != 0);
+  info.allowedEntities = tag->get("allowed_entities");
+  return info;
+}
+
+bool equippableAllowsEntity(const World &world, const LivingEntity &living,
+                            const nbt::Tag *allowedEntities) {
+  if (!allowedEntities)
+    return true;
+  const std::string_view entityType = living.typeName();
+  auto matchOne = [&](std::string_view entry) -> bool {
+    if (entry.empty())
+      return false;
+    if (entry.front() == '#') {
+      return world.hasEntityTypeTag(entityType, entry.substr(1)).value_or(false);
+    }
+    if (entry == entityType)
+      return true;
+    return entry.find(':') == std::string_view::npos &&
+           entityType == "minecraft:" + std::string(entry);
+  };
+  if (allowedEntities->isString())
+    return matchOne(allowedEntities->asStringView());
+  if (allowedEntities->isList()) {
+    for (const auto &elem : allowedEntities->asList()) {
+      if (elem.isString() && matchOne(elem.asStringView()))
+        return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool canDispenserEquipSlot(const World &world, const LivingEntity &living,
+                           EquipmentSlot slot, const Item &item,
+                           const nbt::Tag *allowedEntities) {
+  if (!equippableAllowsEntity(world, living, allowedEntities))
+    return false;
   if (slot == EquipmentSlot::Saddle) {
     if (const auto *pig = dynamic_cast<const Pig *>(&living))
       return !pig->isBaby();
@@ -3089,19 +3575,23 @@ bool canDispenserEquipSlot(const LivingEntity &living, EquipmentSlot slot,
   if (slot == EquipmentSlot::Body) {
     if (const auto *wolf = dynamic_cast<const Wolf *>(&living)) {
       return wolf->isTame() && !wolf->isBaby() &&
-             item.id() == Items::WOLF_ARMOR.id();
+             (allowedEntities != nullptr ||
+              item.id() == Items::WOLF_ARMOR.id());
     }
     if (const auto *ghast = dynamic_cast<const HappyGhast *>(&living)) {
       return !ghast->isBaby() &&
-             itemHasTag(item, "minecraft:harnesses").value_or(false);
+             (allowedEntities != nullptr ||
+              itemHasTag(item, "minecraft:harnesses").value_or(false));
     }
     if (const auto *nautilus = dynamic_cast<const AbstractNautilus *>(&living)) {
       return !nautilus->isBaby() && nautilus->isTamed() &&
-             isNautilusArmorItemLocal(item);
+             (allowedEntities != nullptr || isNautilusArmorItemLocal(item));
     }
     if (const auto *horse = dynamic_cast<const AbstractHorse *>(&living)) {
       if (!horse->isTamed())
         return false;
+      if (allowedEntities != nullptr)
+        return true;
       const std::string_view tid = horse->typeName();
       if (tid == "minecraft:llama" || tid == "minecraft:trader_llama")
         return itemHasTag(item, "minecraft:wool_carpets").value_or(false);
@@ -3128,7 +3618,21 @@ bool canDispenserEquipSlot(const LivingEntity &living, EquipmentSlot slot,
 }
 
 bool tryDispenseArmor(const DispenseSource &source, const Item &item,
-                      ItemStack &stack, EquipmentSlot eqSlot) {
+                      ItemStack &stack,
+                      std::optional<EquipmentSlot> fallbackSlot = std::nullopt) {
+  const auto eq = resolveEffectiveEquippable(stack);
+  EquipmentSlot eqSlot = EquipmentSlot::Head;
+  const nbt::Tag *allowedEntities = nullptr;
+  if (eq) {
+    if (!eq->dispensable)
+      return false;
+    eqSlot = eq->slot;
+    allowedEntities = eq->allowedEntities;
+  } else if (fallbackSlot) {
+    eqSlot = *fallbackSlot;
+  } else {
+    return false;
+  }
   const Pos target = source.pos.relative(source.facing);
   const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
                  static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
@@ -3139,7 +3643,8 @@ bool tryDispenseArmor(const DispenseSource &source, const Item &item,
       continue;
     if (!living->getItemBySlot(eqSlot).empty())
       continue;
-    if (!canDispenserEquipSlot(*living, eqSlot, item))
+    if (!canDispenserEquipSlot(source.world, *living, eqSlot, item,
+                               allowedEntities))
       continue;
     ItemStack equip = stack;
     equip.count = 1;
@@ -3161,109 +3666,67 @@ bool tryDispenseArmor(const DispenseSource &source, const Item &item,
 
 ItemStack dispenseArmor(const DispenseSource &source, const Item &item,
                         ItemStack stack) {
-  const std::optional<EquipmentSlot> eqSlot =
-      item.id() == Items::SADDLE.id()
-          ? std::optional<EquipmentSlot>(EquipmentSlot::Saddle)
-          : armorSlotForEquipKind(item.equipSlot());
-  if (eqSlot && tryDispenseArmor(source, item, stack, *eqSlot)) {
+  if (tryDispenseArmor(source, item, stack)) {
     return stack;
   }
   return defaultDispenseItemBehavior(source, item, std::move(stack));
+}
+
+bool canSpawnGolemAt(World &world, Pos topPos) {
+  const Pos below1 = topPos.relative(Direction::Down);
+  if (!world.isLoaded(below1))
+    return false;
+  const Pos below2 = below1.relative(Direction::Down);
+  if (world.isLoaded(below2)) {
+    if (world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
+        world.getBlock(below2).is(Blocks::SNOW_BLOCK)) {
+      return true;
+    }
+    if (world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
+        world.getBlock(below2).is(Blocks::IRON_BLOCK)) {
+      for (const auto &[d1, d2] :
+           {std::pair{Direction::East, Direction::West},
+            std::pair{Direction::North, Direction::South}}) {
+        const Pos arm1 = below1.relative(d1);
+        const Pos arm2 = below1.relative(d2);
+        const Pos top1 = topPos.relative(d1);
+        const Pos top2 = topPos.relative(d2);
+        const Pos bot1 = below2.relative(d1);
+        const Pos bot2 = below2.relative(d2);
+        if (world.isLoaded(arm1) && world.isLoaded(arm2) &&
+            world.isLoaded(top1) && world.isLoaded(top2) &&
+            world.isLoaded(bot1) && world.isLoaded(bot2) &&
+            world.getBlock(arm1).is(Blocks::IRON_BLOCK) &&
+            world.getBlock(arm2).is(Blocks::IRON_BLOCK) &&
+            isAirState(world.getBlock(top1)) &&
+            isAirState(world.getBlock(top2)) &&
+            isAirState(world.getBlock(bot1)) &&
+            isAirState(world.getBlock(bot2))) {
+          return true;
+        }
+      }
+    }
+  }
+  const BlockState copperState = world.getBlock(below1);
+  return world.hasTag(copperState, BlockTag::Copper) &&
+         copperWeatherStateFromCopperBlock(copperState.block()).has_value();
 }
 
 ItemStack dispenseCarvedPumpkin(const DispenseSource &source, const Item &item,
                                 ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
   if (source.world.isLoaded(target) &&
-      isAirState(source.world.getBlock(target))) {
-    const Pos below1 = target.relative(Direction::Down);
-    const Pos below2 = below1.relative(Direction::Down);
-    if (source.world.getBlock(below1).is(Blocks::SNOW_BLOCK) &&
-        source.world.getBlock(below2).is(Blocks::SNOW_BLOCK)) {
-      if (auto golem = createEntityById(
-              source.world, "minecraft:snow_golem",
-              {target.x + 0.5, static_cast<double>(below2.y) + 0.05,
-               target.z + 0.5})) {
-        source.world.setBlock(below1, airState(), 3);
-        source.world.setBlock(below2, airState(), 3);
-        if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
-          mob->finalizeSpawn(source.world, SpawnGroupData{},
-                             EntitySpawnReason::Triggered);
-        }
-        source.world.addEntity(std::move(golem));
-        emitDispenseEvents(source.world, source.pos, source.facing,
-                           LevelEvents::SOUND_DISPENSER_DISPENSE);
-        return consumeDispensedItem(source, item, std::move(stack),
-                                    "dispense_golem");
-      }
-    }
-    if (source.world.getBlock(below1).is(Blocks::IRON_BLOCK) &&
-        source.world.getBlock(below2).is(Blocks::IRON_BLOCK)) {
-      for (const auto &[d1, d2] :
-           {std::pair{Direction::East, Direction::West},
-            std::pair{Direction::North, Direction::South}}) {
-        if (source.world.getBlock(below1.relative(d1)).is(Blocks::IRON_BLOCK) &&
-            source.world.getBlock(below1.relative(d2)).is(Blocks::IRON_BLOCK) &&
-            isAirState(source.world.getBlock(target.relative(d1))) &&
-            isAirState(source.world.getBlock(target.relative(d2))) &&
-            isAirState(source.world.getBlock(below2.relative(d1))) &&
-            isAirState(source.world.getBlock(below2.relative(d2)))) {
-          if (auto golem = createEntityById(
-                  source.world, "minecraft:iron_golem",
-                  {target.x + 0.5, static_cast<double>(below2.y) + 0.05,
-                   target.z + 0.5})) {
-            source.world.setBlock(below1, airState(), 3);
-            source.world.setBlock(below2, airState(), 3);
-            source.world.setBlock(below1.relative(d1), airState(), 3);
-            source.world.setBlock(below1.relative(d2), airState(), 3);
-            if (auto *iron = dynamic_cast<IronGolem *>(golem.get()))
-              iron->setPlayerCreated(true);
-            if (auto *mob = dynamic_cast<Mob *>(golem.get())) {
-              mob->finalizeSpawn(source.world, SpawnGroupData{},
-                                 EntitySpawnReason::Triggered);
-            }
-            source.world.addEntity(std::move(golem));
-            emitDispenseEvents(source.world, source.pos, source.facing,
-                               LevelEvents::SOUND_DISPENSER_DISPENSE);
-            return consumeDispensedItem(source, item, std::move(stack),
-                                        "dispense_golem");
-          }
-        }
-      }
-    }
-    const BlockState copperState = source.world.getBlock(below1);
-    if (source.world.hasTag(copperState, BlockTag::Copper)) {
-      if (const auto weatherState =
-              copperWeatherStateFromCopperBlock(copperState.block())) {
-        if (auto golem = createEntityById(
-                source.world, "minecraft:copper_golem",
-                {target.x + 0.5, static_cast<double>(target.y) + 0.05,
-                 target.z + 0.5})) {
-          source.world.setBlock(below1, airState(), 3);
-          const Block &chestBlock =
-              copperChestBlockForWeatherState(*weatherState);
-          const Direction chestFacing =
-              (source.facing == Direction::Up ||
-               source.facing == Direction::Down)
-                  ? Direction::North
-                  : opposite(source.facing);
-          const BlockState chestState = chestBlock.defaultState().with(
-              "facing", directionName(chestFacing));
-          source.world.setBlock(below1, chestState, 3);
-          if (auto *mob = dynamic_cast<Mob *>(golem.get()))
-            mob->setSpawnReason(EntitySpawnReason::Triggered);
-          if (auto *copper = dynamic_cast<CopperGolem *>(golem.get()))
-            copper->spawn(source.world, *weatherState);
-          source.world.addEntity(std::move(golem));
-          emitDispenseEvents(source.world, source.pos, source.facing,
-                             LevelEvents::SOUND_DISPENSER_DISPENSE);
-          return consumeDispensedItem(source, item, std::move(stack),
-                                      "dispense_golem");
-        }
-      }
-    }
+      isAirState(source.world.getBlock(target)) &&
+      canSpawnGolemAt(source.world, target)) {
+    source.world.setBlock(target, Blocks::CARVED_PUMPKIN.defaultState(), 3);
+    source.world.gameEvent(GameEventId::BlockPlace, target,
+                           GameEventContext::of(source.state));
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_DISPENSE);
+    return consumeDispensedItem(source, item, std::move(stack),
+                                "dispense_golem");
   }
-  if (!tryDispenseArmor(source, item, stack, EquipmentSlot::Head)) {
+  if (!tryDispenseArmor(source, item, stack)) {
     emitDispenseEvents(source.world, source.pos, source.facing,
                        LevelEvents::SOUND_DISPENSER_FAIL);
   }
@@ -3282,10 +3745,8 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
           targetState.with(PropertyKind::HoneyLevel, std::uint8_t{0});
       source.world.setBlock(target, resetState, 3);
       if (auto hive = beehiveEntityAt(source.world, target)) {
-        if (!BeehiveBlockEntity::isSedated(source.world, target)) {
-          hive->emptyAllLivingFromHive(source.world, target, resetState,
-                                       nullptr, BeeReleaseStatus::BeeReleased);
-        }
+        hive->emptyAllLivingFromHive(source.world, target, resetState, nullptr,
+                                     BeeReleaseStatus::BeeReleased);
       }
       source.world.gameEvent(GameEventId::FluidPickup, source.pos,
                              GameEventContext::of(source.state));
@@ -3296,8 +3757,7 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
                                       itemStack(Items::HONEY_BOTTLE, 1));
     }
     const FluidState fs = fluidStateOf(targetState);
-    if (!fs.isEmpty() && Fluids::water().isSame(fs.getType()) &&
-        fs.isSource()) {
+    if (!fs.isEmpty() && Fluids::water().isSame(fs.getType())) {
       ItemComponentData comp;
       comp.potionId = "minecraft:water";
       ItemStack waterBottle =
@@ -3314,6 +3774,19 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
   return defaultDispenseItemBehavior(source, item, std::move(stack));
 }
 
+bool isBlockPlacementObstructedByEntity(World &world, Pos target) {
+  const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
+                 static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
+                 target.z + 1.0};
+  for (const Entity *e : world.entitiesIn(box)) {
+    if (!e || e->isRemoved() || !e->blocksBuilding)
+      continue;
+    if (box.intersects(e->boundingBox()))
+      return true;
+  }
+  return false;
+}
+
 ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
   const Block *blk = item.primaryBlock();
@@ -3324,7 +3797,8 @@ ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
     return stack;
   }
   const BlockState existing = source.world.getBlock(target);
-  if (!isAirState(existing) && !isReplaceable(existing)) {
+  if ((!isAirState(existing) && !isReplaceable(existing)) ||
+      isBlockPlacementObstructedByEntity(source.world, target)) {
     emitDispenseEvents(source.world, source.pos, source.facing,
                        LevelEvents::SOUND_DISPENSER_FAIL);
     return stack;
@@ -3335,7 +3809,11 @@ ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
           : Direction::Up;
   const BlockState placed =
       blk->defaultState().with("facing", directionName(clickedFace));
-  source.world.setBlock(target, placed, 3);
+  if (!source.world.setBlock(target, placed, 3)) {
+    emitDispenseEvents(source.world, source.pos, source.facing,
+                       LevelEvents::SOUND_DISPENSER_FAIL);
+    return stack;
+  }
   if (auto be = source.world.getBlockEntity(target)) {
     applyItemComponentsToBlockEntity(*be, stack);
     if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get())) {
@@ -3353,33 +3831,21 @@ ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
 ItemStack dispenseHoneycomb(const DispenseSource &source, const Item &item,
                             ItemStack stack) {
   const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target)) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
+  if (source.world.isLoaded(target)) {
+    const BlockState targetState = source.world.getBlock(target);
+    if (const auto waxed = blockStateForCopperWaxOn(targetState)) {
+      source.world.setBlock(target, *waxed, 11);
+      source.world.gameEvent(GameEventId::BlockChange, target,
+                             GameEventContext::of(source.state));
+      source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, target,
+                              0);
+      emitDispenseEvents(source.world, source.pos, source.facing,
+                         LevelEvents::SOUND_DISPENSER_DISPENSE);
+      return consumeDispensedItem(source, item, std::move(stack),
+                                  "dispense_wax");
+    }
   }
-  const BlockState targetState = source.world.getBlock(target);
-  if (const auto waxed = blockStateForCopperWaxOn(targetState)) {
-    source.world.setBlock(target, *waxed, 11);
-    source.world.gameEvent(GameEventId::BlockChange, target,
-                           GameEventContext::of(source.state));
-    source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, target, 0);
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_DISPENSE);
-    return consumeDispensedItem(source, item, std::move(stack), "dispense_wax");
-  }
-  if (auto sign = signEntityAt(source.world, target); sign && !sign->isWaxed) {
-    sign->setWaxed(true);
-    source.world.gameEvent(GameEventId::BlockChange, target,
-                           GameEventContext::of(source.state));
-    source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_WAX_ON, target, 0);
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_DISPENSE);
-    return consumeDispensedItem(source, item, std::move(stack), "dispense_wax");
-  }
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     LevelEvents::SOUND_DISPENSER_FAIL);
-  return stack;
+  return defaultDispenseItemBehavior(source, item, std::move(stack));
 }
 
 ItemStack dispenseBrush(const DispenseSource &source, const Item &,
@@ -3512,7 +3978,7 @@ ItemStack dispenseWitherSkull(const DispenseSource &source, const Item &item,
     return consumeDispensedItem(source, item, std::move(stack),
                                 "dispense_wither_skull");
   }
-  if (!tryDispenseArmor(source, item, stack, EquipmentSlot::Head)) {
+  if (!tryDispenseArmor(source, item, stack)) {
     emitDispenseEvents(source.world, source.pos, source.facing,
                        LevelEvents::SOUND_DISPENSER_FAIL);
   }
@@ -3585,15 +4051,41 @@ struct DispenserRegistry {
 
 DispenserRegistry bootstrapDispenserRegistry() {
   DispenserRegistry reg;
-  reg.registerBehavior(Items::TNT, &dispenseTnt);
-  reg.registerBehavior(Items::FLINT_AND_STEEL, &dispenseFlintAndSteel);
-  reg.registerBehavior(Items::BONE_MEAL, &dispenseBoneMeal);
-  reg.registerBehavior(Items::FIRE_CHARGE, &dispenseFireCharge);
+  // 严格对照 DispenseItemBehavior.bootStrap（显式弹射物列表，不含三叉戟与末影珍珠）。
+  auto dispenseArrow = [](const DispenseSource &s, const Item &it,
+                          ItemStack st) {
+    return dispenseProjectileWithParams(s, it, std::move(st), 1.1f, 6.0f, true);
+  };
+  auto dispenseThrown = [](const DispenseSource &s, const Item &it,
+                           ItemStack st) {
+    return dispenseProjectileWithParams(s, it, std::move(st), 1.1f, 6.0f,
+                                        false);
+  };
+  reg.registerBehavior(Items::ARROW, dispenseArrow);
+  reg.registerBehavior(Items::TIPPED_ARROW, dispenseArrow);
+  reg.registerBehavior(Items::SPECTRAL_ARROW, dispenseArrow);
+  reg.registerBehavior(Items::EGG, dispenseThrown);
+  reg.registerBehavior(Items::BLUE_EGG, dispenseThrown);
+  reg.registerBehavior(Items::BROWN_EGG, dispenseThrown);
+  reg.registerBehavior(Items::SNOWBALL, dispenseThrown);
+  reg.registerBehavior(Items::EXPERIENCE_BOTTLE,
+                       [](const DispenseSource &s, const Item &it,
+                          ItemStack st) {
+                         return dispenseProjectileWithParams(s, it, std::move(st),
+                                                             1.375f, 3.0f,
+                                                             false);
+                       });
   reg.registerBehavior(Items::SPLASH_POTION,
                        &dispenseThrownPotion<ThrownPotion>);
   reg.registerBehavior(Items::LINGERING_POTION,
                        &dispenseThrownPotion<ThrownLingeringPotion>);
   reg.registerBehavior(Items::FIREWORK_ROCKET, &dispenseFireworkRocket);
+  reg.registerBehavior(Items::FIRE_CHARGE, &dispenseFireCharge);
+  reg.registerBehavior(Items::WIND_CHARGE, &dispenseWindCharge);
+
+  reg.registerBehavior(Items::TNT, &dispenseTnt);
+  reg.registerBehavior(Items::FLINT_AND_STEEL, &dispenseFlintAndSteel);
+  reg.registerBehavior(Items::BONE_MEAL, &dispenseBoneMeal);
   reg.registerBehavior(Items::SHEARS, &dispenseShears);
   reg.registerBehavior(Items::CARVED_PUMPKIN, &dispenseCarvedPumpkin);
   reg.registerBehavior(Items::GLASS_BOTTLE, &dispenseGlassBottle);
@@ -3603,7 +4095,6 @@ DispenserRegistry bootstrapDispenserRegistry() {
   reg.registerBehavior(Items::WITHER_SKELETON_SKULL, &dispenseWitherSkull);
   reg.registerBehavior(Items::POTION, &dispenseWaterPotion);
   reg.registerBehavior(Items::CHEST, &dispenseChest);
-  reg.registerBehavior(Items::SADDLE, &dispenseArmor);
   reg.registerBehavior(Items::BUCKET, &dispenseEmptyBucket);
   reg.registerBehavior(Items::WATER_BUCKET, [](const DispenseSource &s,
                                                const Item &it, ItemStack st) {
@@ -3613,12 +4104,6 @@ DispenserRegistry bootstrapDispenserRegistry() {
                                               const Item &it, ItemStack st) {
     return dispenseFluidBucket(s, it, std::move(st), Fluids::lava());
   });
-  reg.registerBehavior(Items::EXPERIENCE_BOTTLE,
-                       [](const DispenseSource &s, const Item &it,
-                          ItemStack st) {
-                         return dispenseProjectileWithParams(s, it, std::move(st),
-                                                             1.25f, 3.0f, false);
-                       });
 
   for (const Item *item : allItems()) {
     if (!item)
@@ -3632,35 +4117,6 @@ DispenserRegistry bootstrapDispenserRegistry() {
         reg.registerBehavior(*item, fn);
     };
     switch (item->behavior()) {
-    case ItemBehaviorKind::Arrow:
-    case ItemBehaviorKind::TippedArrow:
-    case ItemBehaviorKind::SpectralArrow:
-    case ItemBehaviorKind::Trident:
-      regIfEntity([](const DispenseSource &s, const Item &it, ItemStack st) {
-        return dispenseProjectileWithParams(s, it, std::move(st), 1.1f, 6.0f,
-                                            true);
-      });
-      break;
-    case ItemBehaviorKind::Snowball:
-    case ItemBehaviorKind::Egg:
-    case ItemBehaviorKind::EnderPearl:
-      regIfEntity([](const DispenseSource &s, const Item &it, ItemStack st) {
-        return dispenseProjectileWithParams(s, it, std::move(st), 1.1f, 6.0f,
-                                            false);
-      });
-      break;
-    case ItemBehaviorKind::ExperienceBottle:
-      regIfEntity([](const DispenseSource &s, const Item &it, ItemStack st) {
-        return dispenseProjectileWithParams(s, it, std::move(st), 1.25f, 3.0f,
-                                            false);
-      });
-      break;
-    case ItemBehaviorKind::WindCharge:
-      regIfEntity([](const DispenseSource &s, const Item &it, ItemStack st) {
-        return dispenseProjectileWithParams(s, it, std::move(st), 1.0f,
-                                            6.6666665f, false);
-      });
-      break;
     case ItemBehaviorKind::SolidBucket:
       if (item->primaryBlock() != nullptr)
         reg.registerBehavior(*item, &dispenseSolidBucket);
@@ -3677,20 +4133,8 @@ DispenserRegistry bootstrapDispenserRegistry() {
     case ItemBehaviorKind::ArmorStand:
       regIfEntity(&dispenseArmorStand);
       break;
-    case ItemBehaviorKind::SpawnEgg:
-      regIfEntity(&dispenseSpawnEgg);
-      break;
     default:
       break;
-    }
-  }
-  for (const Item *item : allItems()) {
-    if (!item || reg.find(item) != nullptr)
-      continue;
-    if ((item->equipSwappable() && item->equipSlot() != EquipSlotKind::None) ||
-        item->equipSlot() == EquipSlotKind::Body ||
-        item->equipSlot() == EquipSlotKind::Saddle) {
-      reg.registerBehavior(*item, &dispenseArmor);
     }
   }
   return reg;
@@ -3699,6 +4143,22 @@ DispenserRegistry bootstrapDispenserRegistry() {
 const DispenserRegistry &dispenserRegistry() {
   static const DispenserRegistry kRegistry = bootstrapDispenserRegistry();
   return kRegistry;
+}
+
+DispenseItemBehaviorFn resolveStackDispenseBehavior(const Item &item,
+                                                    const ItemStack &stack) {
+  if (DispenseItemBehaviorFn explicitFn = dispenserRegistry().find(&item))
+    return explicitFn;
+  // 对应 DispenserBlock.getDefaultDispenseMethod(ItemStack)：
+  // 优先检查有效 EQUIPPABLE 组件，其次检查刷怪蛋的有效 ENTITY_DATA 组件。
+  if (itemHasComponent(stack, "minecraft:equippable"))
+    return &dispenseArmor;
+  if (item.behavior() == ItemBehaviorKind::SpawnEgg &&
+      !itemIsComponentRemoved(stack, "minecraft:entity_data") &&
+      !resolveSpawnEggEntityType(stack).empty()) {
+    return &dispenseSpawnEgg;
+  }
+  return &defaultDispenseItemBehavior;
 }
 
 void executeDispenseItem(World &world, Pos pos, const BlockState &state,
@@ -3719,7 +4179,8 @@ void executeDispenseItem(World &world, Pos pos, const BlockState &state,
     emitDispenseEvents(world, pos, facing, LevelEvents::SOUND_DISPENSER_DISPENSE);
     return;
   }
-  const DispenseItemBehaviorFn behavior = lookupDispenseBehavior(item);
+  const DispenseItemBehaviorFn behavior =
+      resolveStackDispenseBehavior(*item, stack);
   const ItemStack updated = behavior(source, *item, stack);
   if (!(updated == stack)) {
     entity.setItem(slot, updated);
@@ -3743,13 +4204,20 @@ ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
 }
 
 DispenseItemBehaviorFn lookupDispenseBehavior(const Item *item) noexcept {
+  if (!item)
+    return &defaultDispenseItemBehavior;
   if (DispenseItemBehaviorFn custom = dispenserRegistry().find(item))
     return custom;
+  if (itemPrototypeHasComponent(*item, "minecraft:equippable"))
+    return &dispenseArmor;
+  if (item->behavior() == ItemBehaviorKind::SpawnEgg &&
+      canCreateEntityById(item->spawnEntityType()))
+    return &dispenseSpawnEgg;
   return &defaultDispenseItemBehavior;
 }
 
 bool hasCustomDispenseBehavior(const Item *item) noexcept {
-  return dispenserRegistry().find(item) != nullptr;
+  return lookupDispenseBehavior(item) != &defaultDispenseItemBehavior;
 }
 
 void dispenserTick(World &world, Pos pos, const BlockState &state, Random &) {
@@ -3781,8 +4249,22 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
     return;
   const Direction facing = directionFromString(state.getView("facing", "north"));
   const Pos targetPos = pos.relative(facing);
-  ResolvedContainerView into = resolveContainerView(world, targetPos, true);
+  const BlockState targetState = world.getBlock(targetPos);
+  if (targetState.is(Blocks::COMPOSTER)) {
+    if (composterTryInsertFromFace(world, targetPos, targetState,
+                                   opposite(facing), src)) {
+      ItemStack copy = src;
+      --copy.count;
+      entity->setItem(slot, copy);
+      entity->setChanged(world);
+      world.log.push_back({"drop_insert", pos, std::string(src.id())});
+    }
+    return;
+  }
+  ResolvedContainerView into =
+      resolveContainerView(world, targetPos, true, false);
   if (into.valid()) {
+    unpackResolvedView(world, into);
     ItemStack single = src;
     single.count = 1;
     ItemStack remainder =
@@ -3810,33 +4292,19 @@ void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
     }
     return;
   }
-  {
-    const Aabb destBox{static_cast<double>(targetPos.x),
-                       static_cast<double>(targetPos.y),
-                       static_cast<double>(targetPos.z), targetPos.x + 1.0,
-                       targetPos.y + 1.0, targetPos.z + 1.0};
-    bool hasContainerEntity = false;
-    for (Entity *e : world.entitiesIn(destBox)) {
-      if (e->isRemoved())
-        continue;
-      if (auto *containerEntity = dynamic_cast<ContainerEntity *>(e)) {
-        hasContainerEntity = true;
-        ItemStack single = src;
-        single.count = 1;
-        ItemStack remainder =
-            containerEntity->addItemToContainer(world, single);
-        if (remainder.empty()) {
-          ItemStack copy = src;
-          --copy.count;
-          entity->setItem(slot, copy);
-          entity->setChanged(world);
-          world.log.push_back({"drop_insert", pos, std::string(single.id())});
-          return;
-        }
-      }
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, targetPos)) {
+    ItemStack single = src;
+    single.count = 1;
+    ItemStack remainder = containerEntity->addItemToContainer(world, single);
+    if (remainder.empty()) {
+      ItemStack copy = src;
+      --copy.count;
+      entity->setItem(slot, copy);
+      entity->setChanged(world);
+      world.log.push_back({"drop_insert", pos, std::string(single.id())});
     }
-    if (hasContainerEntity)
-      return;
+    return;
   }
   // No container ahead: default drop into world.
   ItemStack copy = src;
@@ -3861,9 +4329,20 @@ void crafterDispenseItem(World &world, Pos pos, CrafterBlockEntity &crafter,
                          const ItemStack &results, const BlockState &state) {
   const Direction direction = crafterFrontDirection(state);
   const Pos targetPos = pos.relative(direction);
-  ResolvedContainerView into = resolveContainerView(world, targetPos, true);
+  const BlockState targetState = world.getBlock(targetPos);
   ItemStack remaining = results;
-  if (into.valid()) {
+  if (targetState.is(Blocks::COMPOSTER)) {
+    if (!remaining.empty() &&
+        composterTryInsertFromFace(world, targetPos, targetState,
+                                   opposite(direction), remaining)) {
+      --remaining.count;
+      if (remaining.count <= 0)
+        remaining = {};
+    }
+  } else if (ResolvedContainerView into =
+                 resolveContainerView(world, targetPos, true, false);
+             into.valid()) {
+    unpackResolvedView(world, into);
     if (into.first->type == BlockEntityType::Crafter ||
         remaining.count > effectiveMaxStack(remaining)) {
       while (!remaining.empty()) {
@@ -3886,21 +4365,10 @@ void crafterDispenseItem(World &world, Pos pos, CrafterBlockEntity &crafter,
              storage.valid()) {
     remaining =
         insertStackIntoStorage(world, storage, std::move(remaining));
-  } else {
-    const Aabb destBox{static_cast<double>(targetPos.x),
-                       static_cast<double>(targetPos.y),
-                       static_cast<double>(targetPos.z), targetPos.x + 1.0,
-                       targetPos.y + 1.0, targetPos.z + 1.0};
-    for (Entity *entity : world.entitiesIn(destBox)) {
-      if (entity->isRemoved())
-        continue;
-      if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity)) {
-        remaining =
-            containerEntity->addItemToContainer(world, std::move(remaining));
-        if (remaining.empty())
-          break;
-      }
-    }
+  } else if (ContainerEntity *containerEntity =
+                 pickRandomContainerEntityAt(world, targetPos)) {
+    remaining =
+        containerEntity->addItemToContainer(world, std::move(remaining));
   }
 
   if (!remaining.empty()) {
@@ -4082,16 +4550,26 @@ void furnaceAffectRemoval(World &world, Pos pos, const BlockState &state,
   world.updateNeighbourForOutputSignal(pos, state.block());
 }
 
-void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
-                            Vec3 dropPos) {
+std::vector<std::string> getFurnaceRecipesToAwardAndPopExperience(
+    World &world, AbstractFurnaceBlockEntity &furnace, Vec3 dropPos) {
+  std::vector<std::string> awarded;
   if (furnace.recipesUsed.empty())
-    return;
-  const RecipeRegistry &recipes = defaultRecipeRegistry();
+    return awarded;
+  const RecipeRegistry &recipes = furnaceRecipeRegistry(furnace);
   for (const auto &[recipeId, amount] : furnace.recipesUsed) {
     if (amount <= 0)
       continue;
-    const float xpPerCraft = recipes.cookingRecipeExperience(recipeId);
-    const float total = static_cast<float>(amount) * xpPerCraft;
+    const CookingRecipe *found = nullptr;
+    for (const CookingRecipe &rec : recipes.cookingRecipes()) {
+      if (rec.id == recipeId) {
+        found = &rec;
+        break;
+      }
+    }
+    if (!found)
+      continue;
+    awarded.push_back(found->id);
+    const float total = static_cast<float>(amount) * found->experience;
     if (!(total > 0.0f))
       continue;
     constexpr int maxReward = std::numeric_limits<int>::max();
@@ -4109,6 +4587,12 @@ void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
     if (xpReward > 0 && world.isChunkLoaded(cx, cz))
       ExperienceOrb::award(world, dropPos, xpReward);
   }
+  return awarded;
+}
+
+void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
+                            Vec3 dropPos) {
+  (void)getFurnaceRecipesToAwardAndPopExperience(world, furnace, dropPos);
   furnace.recipesUsed.clear();
 }
 

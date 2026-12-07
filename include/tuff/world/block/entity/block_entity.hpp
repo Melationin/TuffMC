@@ -283,7 +283,8 @@ struct BlockEntityTypeDesc {
                                          const std::shared_ptr<BlockEntity> &);
   using NotifyMutationFn = void (*)(World &, Pos);
   using OnOpenCountChangedFn = void (*)(World &, Pos, const BlockState &,
-                                        ContainerBlockEntity &);
+                                        ContainerBlockEntity &,
+                                        int previousCount);
   using TriggerEventFn = bool (*)(World &, Pos, const BlockState &,
                                   BlockEntity &, int type, int data);
 

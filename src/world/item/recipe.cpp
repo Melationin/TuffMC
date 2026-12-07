@@ -1898,8 +1898,9 @@ const CookingRecipe *RecipeRegistry::matchCooking(RecipeKind kind,
   if (input.empty())
     return nullptr;
   for (const CookingRecipe &rec : cookingRecipes_) {
-    if (rec.kind == kind && rec.ingredient.matches(input))
-      return isValidRecipeResult(rec.result) ? &rec : nullptr;
+    if (rec.kind == kind && rec.ingredient.matches(input) &&
+        isValidRecipeResult(rec.result))
+      return &rec;
   }
   return nullptr;
 }

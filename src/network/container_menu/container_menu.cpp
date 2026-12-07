@@ -314,7 +314,12 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
         TrackedOpenContainerEntities{view.first, view.second};
   }
 
-  containerUpdateOpenCount(*world_, view, +1);
+  const double interactionRange =
+      playerEntity_ ? playerEntity_->attributes().getValue(
+                          AttributeId::BlockInteractionRange)
+                    : 4.5;
+  containerUpdateOpenCount(*world_, view, +1, playerEntity_.get(),
+                           interactionRange);
   if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
       isGuardedByPiglins(*world_, state)) {
     PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
@@ -474,15 +479,16 @@ void Session::closeOpenContainer(bool sendPacket) {
     returnOrDrop(carriedItem_, true);
   if (world_ && wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
       !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu) {
+    Entity *closer = playerEntity_.get();
     if (hasTrackedEntities) {
       if (auto first = trackedEntities.first.lock())
-        containerUpdateOpenCount(*world_, *first, -1);
+        containerUpdateOpenCount(*world_, *first, -1, closer);
       if (auto second = trackedEntities.second.lock())
-        containerUpdateOpenCount(*world_, *second, -1);
+        containerUpdateOpenCount(*world_, *second, -1, closer);
     } else if (world_->isLoaded(pos)) {
       const BlockState state = world_->getBlock(pos);
       if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
-        containerUpdateOpenCount(*world_, pos, state, -1);
+        containerUpdateOpenCount(*world_, pos, state, -1, closer);
     }
   }
   if (sendPacket && phase_ == Phase::Play && !closed() &&

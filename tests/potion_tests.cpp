@@ -517,9 +517,47 @@ void testPotionBrewingAndBrewingStand() {
   check(stand->getItem(0).id() == "minecraft:lingering_potion" &&
             stand->getItem(0).components->potionId == "minecraft:awkward",
         "splash_potion brewed to lingering_potion");
-  check(stand->getItem(3).id() == "minecraft:glass_bottle" &&
+  // S3C-P1-8: consuming the last dragon_breath shrinks before querying item
+  // remainder (resolves to AIR), so slot 3 empties with no extra glass bottle.
+  check(stand->getItem(3).empty(),
+        "last dragon_breath leaves ingredient slot empty (vanilla 26.1 parity)");
+
+  // S3C-P1-8: when 2+ dragon_breath are present, 1 remains and 1 glass_bottle drops.
+  const std::size_t entsBeforeTwoBreath = w.entities.size();
+  stand->setItem(0, makePotionStack("minecraft:splash_potion", "awkward", 1));
+  stand->setItem(3, itemStack("minecraft:dragon_breath", 2));
+  stand->setChanged(w);
+  for (int t = 0; t < 401; ++t)
+    w.tick();
+  check(stand->getItem(3).id() == "minecraft:dragon_breath" &&
             stand->getItem(3).count == 1,
-        "dragon_breath crafting remainder leaves glass_bottle in slot 3");
+        "2 dragon_breath consumes 1 and leaves 1 in slot 3");
+  bool droppedGlassBottle = false;
+  for (std::size_t i = entsBeforeTwoBreath; i < w.entities.size(); ++i) {
+    if (auto *ie = dynamic_cast<ItemEntity *>(w.entities[i].get());
+        ie && ie->item.is(Items::GLASS_BOTTLE)) {
+      droppedGlassBottle = true;
+    }
+  }
+  check(droppedGlassBottle,
+        "non-last dragon_breath drops glass_bottle remainder in world");
+
+  // S3C-P1-7: potion without base potion ID matches container mix predicate,
+  // and PotionBrewing.mix returns it unchanged (exact Java 26.1 PotionBrewing.java:108).
+  {
+    ItemStack customOnlyPotion = itemStack(Items::POTION, 1);
+    ItemStack gunpowder = itemStack(Items::GUNPOWDER, 1);
+    check(PotionBrewing::hasContainerMix(customOnlyPotion, gunpowder),
+          "no-base-ID potion matches container mix predicate");
+    ItemStack mixed = PotionBrewing::mix(gunpowder, customOnlyPotion);
+    check(mixed.is(Items::POTION),
+          "no-base-ID potion remains unchanged in PotionBrewing::mix");
+    ItemStack removedContents =
+        withRemovedItemComponent(makePotionStack("minecraft:potion", "water", 1),
+                                 "minecraft:potion_contents");
+    check(!PotionBrewing::hasPotionMix(removedContents, wart),
+          "removed potion_contents does not match potion mix");
+  }
 
   // Removing block drops all contained items.
   const std::size_t beforeBreakEnts = w.entities.size();

@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <array>
@@ -980,12 +981,15 @@ void World::updateOrDestroy(Pos p, const BlockState &oldState,
     if (!(flags & 32)) {
       dropBlockLoot(p, current);
     }
-    // TODO: game events and experience drops.
+    // TODO: experience drops.
     // Level.destroyBlock writes the position's fluid legacy block, not air
     // (Level.java:288,298): a waterlogged host that fails its shape update
     // leaves its water behind, and a broken liquid leaves the same fluid.
     const FluidState fluidState = fluidStateOf(current);
-    setBlock(p, fluidState.getType().createLegacyBlock(fluidState), 3, limit);
+    if (setBlock(p, fluidState.getType().createLegacyBlock(fluidState), 3,
+                 limit)) {
+      gameEvent(GameEventId::BlockDestroy, p, GameEventContext::of(current));
+    }
   } else
     setBlock(p, newState, flags & ~32, limit);
 }

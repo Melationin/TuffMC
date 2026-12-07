@@ -54,6 +54,9 @@ class WorldRandomTickAccess final : public RandomTickAccess {
 public:
   explicit WorldRandomTickAccess(World &world) : world_(world) {}
 
+  World &world() noexcept { return world_; }
+  const World &world() const noexcept { return world_; }
+
   BlockState getBlock(Pos pos) const override { return world_.getBlock(pos); }
 
   std::optional<bool> isFullFluid(Pos pos) const override {
@@ -161,9 +164,11 @@ public:
   }
   bool isFaceFullBlockSupportOrCollision(Pos pos, BlockState state,
                                          Direction dir) const override {
-    // Support and collision shapes are both checked via faceSturdy for full
-    // face attachment; leaves are solid collision cubes in registered shapes.
-    return faceSturdy(world_, pos, state, dir);
+    // Matches MultifaceBlock.canAttachTo: full support shape OR full collision
+    // shape (leaves have empty support shape but full-cube collision shape).
+    if (faceSturdy(world_, pos, state, dir))
+      return true;
+    return state.block().isLeaves();
   }
   bool hasCollisionIntersecting(Pos pos, double x0, double y0, double z0,
                                 double x1, double y1,
@@ -382,6 +387,31 @@ private:
   World &world_;
 };
 } // namespace
+
+namespace detail {
+World *tryWorldFromRandomTickAccess(RandomTickAccess &access) noexcept {
+  if (auto *worldAccess = dynamic_cast<WorldRandomTickAccess *>(&access))
+    return &worldAccess->world();
+  return nullptr;
+}
+
+const World *tryWorldFromRandomTickAccess(
+    const RandomTickAccess &access) noexcept {
+  if (auto *worldAccess = dynamic_cast<const WorldRandomTickAccess *>(&access))
+    return &worldAccess->world();
+  return nullptr;
+}
+
+std::optional<int> darkenedMaxLocalRawBrightness(const RandomTickAccess &access,
+                                                 Pos pos) {
+  if (const World *world = tryWorldFromRandomTickAccess(access)) {
+    if (!world->rawBrightness(pos).has_value())
+      return std::nullopt;
+    return world->maxLocalRawBrightness(pos);
+  }
+  return access.maxLocalRawBrightness(pos);
+}
+} // namespace detail
 
 bool World::anyPlayerCloseEnoughForFireSpread(Pos pos) const {
   if (rules.fireSpreadRadiusAroundPlayer == -1)

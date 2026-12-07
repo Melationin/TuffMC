@@ -19,11 +19,38 @@ void faceAttachedUpdateNeighbours(World &world, Pos pos,
   world.updateNeighborsAt(pos.relative(opp), source);
 }
 
+bool buttonCanBeActivatedByArrows(const BlockState &state) {
+  return !state.is(Blocks::STONE_BUTTON) &&
+         !state.is(Blocks::POLISHED_BLACKSTONE_BUTTON);
+}
+
 int buttonPressedTime(const BlockState &state) {
-  if (state.is(Blocks::STONE_BUTTON) ||
-      state.is(Blocks::POLISHED_BLACKSTONE_BUTTON))
-    return 20;
-  return 30;
+  return buttonCanBeActivatedByArrows(state) ? 30 : 20;
+}
+
+Aabb buttonOutlineBounds(Pos pos, const BlockState &state) {
+  const VoxelShape shape = outlineShape(state);
+  if (shape.empty()) {
+    return Aabb{static_cast<double>(pos.x), static_cast<double>(pos.y),
+                static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
+                pos.z + 1.0};
+  }
+  double minX = shape[0].x0;
+  double minY = shape[0].y0;
+  double minZ = shape[0].z0;
+  double maxX = shape[0].x1;
+  double maxY = shape[0].y1;
+  double maxZ = shape[0].z1;
+  for (std::size_t i = 1; i < shape.size(); ++i) {
+    minX = std::min(minX, shape[i].x0);
+    minY = std::min(minY, shape[i].y0);
+    minZ = std::min(minZ, shape[i].z0);
+    maxX = std::max(maxX, shape[i].x1);
+    maxY = std::max(maxY, shape[i].y1);
+    maxZ = std::max(maxZ, shape[i].z1);
+  }
+  return Aabb{pos.x + minX / 16.0, pos.y + minY / 16.0, pos.z + minZ / 16.0,
+              pos.x + maxX / 16.0, pos.y + maxY / 16.0, pos.z + maxZ / 16.0};
 }
 
 int pressurePlatePressedTime(const BlockState &state) {
@@ -42,7 +69,8 @@ int pressurePlateComputeSignalStrength(const World &world, Pos pos,
   const bool mobsOnly = state.is(Blocks::STONE_PRESSURE_PLATE) ||
                         state.is(Blocks::POLISHED_BLACKSTONE_PRESSURE_PLATE);
   for (Entity *entity : candidates) {
-    if (!entity || entity->isRemoved() || entity->isIgnoringBlockTriggers())
+    if (!entity || entity->isRemoved() || entity->isSpectator() ||
+        entity->isIgnoringBlockTriggers())
       continue;
     if (!mobsOnly || entity->isLiving())
       ++count;
@@ -117,7 +145,7 @@ std::string_view pressurePlateSoundId(const BlockState &state, bool pressed) {
 }
 
 void pressurePlateApplySignal(World &world, Pos pos, const BlockState &state,
-                              int oldSignal, int signal) {
+                              Entity *sourceEntity, int oldSignal, int signal) {
   if (oldSignal != signal) {
     const bool weighted = state.is(Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE) ||
                           state.is(Blocks::HEAVY_WEIGHTED_PRESSURE_PLATE);
@@ -131,15 +159,47 @@ void pressurePlateApplySignal(World &world, Pos pos, const BlockState &state,
     if (oldSignal == 0 && signal > 0) {
       world.playSound(pressurePlateSoundId(next, true), SoundSource::Blocks, pos,
                       1.0f, 1.0f);
-      world.gameEvent(GameEventId::BlockActivate, pos);
+      world.gameEvent(GameEventId::BlockActivate, pos,
+                      GameEventContext::of(sourceEntity));
     } else if (oldSignal > 0 && signal == 0) {
       world.playSound(pressurePlateSoundId(next, false), SoundSource::Blocks,
                       pos, 1.0f, 1.0f);
-      world.gameEvent(GameEventId::BlockDeactivate, pos);
+      world.gameEvent(GameEventId::BlockDeactivate, pos,
+                      GameEventContext::of(sourceEntity));
     }
   }
   if (signal > 0)
     world.scheduleTick(pos, state.block(), pressurePlatePressedTime(state));
+}
+
+void buttonCheckPressed(World &world, Pos pos, const BlockState &state) {
+  AbstractArrow *firstArrow = nullptr;
+  if (buttonCanBeActivatedByArrows(state)) {
+    const Aabb box = buttonOutlineBounds(pos, state);
+    for (Entity *entity : world.entitiesIn(box)) {
+      if (auto *arrow = dynamic_cast<AbstractArrow *>(entity);
+          arrow && !arrow->isRemoved() && arrow->boundingBox().intersects(box)) {
+        firstArrow = arrow;
+        break;
+      }
+    }
+  }
+  const bool shouldBePressed = firstArrow != nullptr;
+  const bool wasPressed = poweredOf(state);
+  if (shouldBePressed != wasPressed) {
+    const BlockState next = state.with(
+        PropertyKind::Powered,
+        shouldBePressed ? std::uint8_t{1} : std::uint8_t{0});
+    world.setBlock(pos, next, 3);
+    faceAttachedUpdateNeighbours(world, pos, state);
+    world.playSound(buttonSoundId(next, shouldBePressed), SoundSource::Blocks,
+                    pos, 1.0f, 1.0f);
+    world.gameEvent(shouldBePressed ? GameEventId::BlockActivate
+                                    : GameEventId::BlockDeactivate,
+                    pos, GameEventContext::of(firstArrow));
+  }
+  if (shouldBePressed)
+    world.scheduleTick(pos, state.block(), buttonPressedTime(state));
 }
 
 } // namespace
@@ -152,6 +212,7 @@ bool leverCanAttach(World &world, Pos pos, const BlockState &state) {
 }
 
 bool leverUse(World &world, Pos pos, const BlockState &state, Entity *source) {
+  (void)source;
   if (!state.is(Blocks::LEVER))
     return false;
   const BlockState next =
@@ -161,9 +222,11 @@ bool leverUse(World &world, Pos pos, const BlockState &state, Entity *source) {
   faceAttachedUpdateNeighbours(world, pos, next);
   world.playSound("minecraft:block.lever.click", SoundSource::Blocks, pos, 0.3f,
                   poweredOf(next) ? 0.6f : 0.5f);
+  // LeverBlock.useWithoutItem calls pull(state, level, pos, null) on the
+  // server (LeverBlock.java:73), so lever vibrations have no source entity.
   world.gameEvent(poweredOf(next) ? GameEventId::BlockActivate
                                   : GameEventId::BlockDeactivate,
-                  pos, GameEventContext::of(source));
+                  pos);
   return true;
 }
 
@@ -233,26 +296,14 @@ BlockState buttonUpdateShape(World &world, Pos pos, const BlockState &state,
 }
 
 void buttonTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (!poweredOf(state))
-    return;
-  if (buttonPressedTime(state) == 30) {
-    const Aabb blockBox{static_cast<double>(pos.x), static_cast<double>(pos.y),
-                        static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
-                        pos.z + 1.0};
-    for (Entity *entity : world.entitiesIn(blockBox)) {
-      if (auto *arrow = dynamic_cast<AbstractArrow *>(entity);
-          arrow && !arrow->isRemoved()) {
-        world.scheduleTick(pos, state.block(), buttonPressedTime(state));
-        return;
-      }
-    }
-  }
-  const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{0});
-  world.setBlock(pos, next, 3);
-  faceAttachedUpdateNeighbours(world, pos, next);
-  world.playSound(buttonSoundId(next, false), SoundSource::Blocks, pos, 1.0f,
-                  1.0f);
-  world.gameEvent(GameEventId::BlockDeactivate, pos);
+  if (poweredOf(state))
+    buttonCheckPressed(world, pos, state);
+}
+
+void buttonEntityInside(World &world, Pos pos, const BlockState &state,
+                        Entity &) {
+  if (buttonCanBeActivatedByArrows(state) && !poweredOf(state))
+    buttonCheckPressed(world, pos, state);
 }
 
 void targetOnPlace(World &world, Pos pos, const BlockState &state,
@@ -290,18 +341,18 @@ void pressurePlateTick(World &world, Pos pos, const BlockState &state,
   if (oldSignal <= 0)
     return;
   const int signal = pressurePlateComputeSignalStrength(world, pos, state);
-  pressurePlateApplySignal(world, pos, state, oldSignal, signal);
+  pressurePlateApplySignal(world, pos, state, nullptr, oldSignal, signal);
 }
 
 void pressurePlateEntityInside(World &world, Pos pos, const BlockState &state,
                                Entity &entity) {
-  if (entity.isIgnoringBlockTriggers())
+  if (entity.isSpectator() || entity.isIgnoringBlockTriggers())
     return;
   const int oldSignal = pressurePlateSignalOf(state);
   if (oldSignal > 0)
     return;
   const int signal = pressurePlateComputeSignalStrength(world, pos, state);
-  pressurePlateApplySignal(world, pos, state, oldSignal, signal);
+  pressurePlateApplySignal(world, pos, state, &entity, oldSignal, signal);
 }
 
 namespace {
@@ -439,7 +490,6 @@ void redstoneOreStepOn(World &world, Pos pos, const BlockState &state,
     return;
   if (state.getView("lit") != "true") {
     world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 3);
-    world.scheduleTick(pos, state.block(), 600);
   }
 }
 

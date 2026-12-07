@@ -25,50 +25,12 @@ bool sameRailType(const BlockState &a, const BlockState &b) {
   return a.sameBlock(b);
 }
 bool fullSupport(World &world, Pos pos) {
-  auto state = world.getBlock(pos);
-  if (!world.isLoaded(pos) || air(state) || isLiquidBlock(state) ||
-      isRailBlock(state))
+  if (!world.isLoaded(pos))
     return false;
-  VoxelShape movingShape;
-  const auto &shape = state.is(Blocks::MOVING_PISTON)
-                          ? (movingShape = collisionShape(world, pos, state))
-                          : collisionShape(state);
-  if (shape.empty())
+  const BlockState state = world.getBlock(pos);
+  if (air(state) || isLiquidBlock(state) || isRailBlock(state))
     return false;
-  if (shape.size() == 1) {
-    const auto &part = shape.front();
-    return part.y0 < 16 && part.y1 >= 16 && part.x0 <= 0 &&
-           part.x1 >= 16 && part.z0 <= 0 && part.z1 >= 16;
-  }
-  // SupportType.RIGID checks the top face's outer 2-pixel ring, not the
-  // volume of the block. The full top of an upward piston head and of a
-  // downward-facing extended piston base can support rails.
-  std::vector<double> xs{0, 2, 14, 16}, zs{0, 2, 14, 16};
-  for (const auto &part : shape) {
-    if (part.y0 < 16 && part.y1 >= 16) {
-      xs.push_back(std::clamp(part.x0, 0.0, 16.0));
-      xs.push_back(std::clamp(part.x1, 0.0, 16.0));
-      zs.push_back(std::clamp(part.z0, 0.0, 16.0));
-      zs.push_back(std::clamp(part.z1, 0.0, 16.0));
-    }
-  }
-  std::sort(xs.begin(), xs.end());
-  std::sort(zs.begin(), zs.end());
-  for (std::size_t i = 1; i < xs.size(); ++i)
-    for (std::size_t j = 1; j < zs.size(); ++j) {
-      if (xs[i - 1] == xs[i] || zs[j - 1] == zs[j])
-        continue;
-      double x = (xs[i - 1] + xs[i]) * 0.5;
-      double z = (zs[j - 1] + zs[j]) * 0.5;
-      if (x > 2 && x < 14 && z > 2 && z < 14)
-        continue;
-      if (std::none_of(shape.begin(), shape.end(), [&](const auto &part) {
-            return part.y0 < 16 && part.y1 >= 16 && part.x0 <= x &&
-                   part.x1 >= x && part.z0 <= z && part.z1 >= z;
-          }))
-        return false;
-    }
-  return true;
+  return faceSturdy(world, pos, state, Direction::Up, SupportType::Rigid);
 }
 bool ascending(RailShape shape) { return railShapeIsSlope(shape); }
 

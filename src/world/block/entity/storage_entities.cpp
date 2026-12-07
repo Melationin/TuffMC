@@ -7038,39 +7038,6 @@ decoratedPotGetStateForPlacement(World &world, const Block &block,
       .with(PropertyKind::Cracked, std::uint8_t{0});
 }
 
-void decoratedPotProjectileHit(World &world, const BlockState &state,
-                               const BlockHitResult &hit,
-                               Projectile &projectile) {
-  Entity *owner = projectile.getOwner(world);
-  bool canBreak = false;
-  if (const auto *player = dynamic_cast<const ServerPlayer *>(owner)) {
-    canBreak = player->mayBuild;
-  } else if (owner != nullptr) {
-    canBreak = world.rules.mobGriefing;
-  } else {
-    canBreak = true;
-  }
-  if (!canBreak)
-    return;
-  const BlockState crackedState =
-      state.with(PropertyKind::Cracked, std::uint8_t{1});
-  world.setBlock(hit.pos, crackedState, 260);
-  const auto pot = decoratedPotEntityAt(world, hit.pos);
-  if (world.rules.blockDrops) {
-    BlockLootOptions opts;
-    opts.breaker = &projectile;
-    opts.blockEntity = pot.get();
-    world.dropBlockLoot(hit.pos, crackedState, opts);
-  }
-  world.removeBlock(hit.pos, false);
-  world.levelEvent(LevelEvents::PARTICLES_DESTROY_BLOCK, hit.pos,
-                   static_cast<int>(crackedState.id()));
-  world.gameEvent(GameEventId::BlockDestroy, hit.pos,
-                  GameEventContext::of(&projectile, crackedState));
-  world.log.push_back(
-      {"decorated_pot_shattered", hit.pos, projectile.typeName()});
-}
-
 // -------------------------------------------------------------------------
 // `EnderChestBlock.useWithoutItem`
 // -------------------------------------------------------------------------
@@ -9622,7 +9589,6 @@ void bindStorageBlockInteractions(Block &block) {
     i.useItemOn = &decoratedPotUseItemOn;
     i.useWithoutItem = &decoratedPotUseWithoutItem;
     i.getStateForPlacement = &decoratedPotGetStateForPlacement;
-    block.entityBehaviours_.onProjectileHit = &decoratedPotProjectileHit;
     block.behaviours_.affectNeighborsAfterRemoval =
         [](World &world, Pos pos, const BlockState &state, bool) {
           world.updateNeighbourForOutputSignal(pos, state.block());

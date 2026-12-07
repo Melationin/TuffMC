@@ -1,4 +1,5 @@
 #include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <array>
@@ -563,6 +564,56 @@ void protocolStateTable(const std::filesystem::path &assets) {
   require(waterFirst + 16 == lavaFirst,
           "the water block states immediately precede the lava block states");
 }
+
+// S3A-P1-9 & S3A-P1-10: fluid source conversion above legacy-solid cobweb /
+// bamboo_sapling, and source-water slope search ignoring dry waterloggable blocks.
+void s3Batch2AFluidParityTests() {
+  // S3A-P1-9: two neighboring water sources above cobweb or bamboo_sapling
+  // must convert to a water source (FlowingFluid.getNewLiquid uses isSolid()).
+  for (const Block *support : {&Blocks::COBWEB, &Blocks::BAMBOO_SAPLING}) {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos center{4, 65, 4};
+    world.rawSetBlock(center.relative(Direction::Down), support->defaultState());
+    world.rawSetBlock(center.relative(Direction::North),
+                      Blocks::WATER.defaultState());
+    world.rawSetBlock(center.relative(Direction::South),
+                      Blocks::WATER.defaultState());
+    const FluidState next =
+        fluidNewLiquid(world, center, Blocks::AIR.defaultState(), Fluids::water());
+    require(next.isSourceOfType(Fluids::water()),
+            "S3A-P1-9: water converts to source above cobweb/bamboo_sapling");
+  }
+
+  // S3A-P1-10: source-water slope search must test intermediate nodes with
+  // flowing water so a dry waterloggable slab does not act as a shortcut to a
+  // drop-off.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+    const Pos src{8, 64, 8};
+    // West path: dry bottom oak slab at x=7, air at x=6, hole under x=6 (dist 2).
+    world.rawSetBlock({7, 64, 8}, Blocks::OAK_SLAB.defaultState()
+                                      .with("type", "bottom")
+                                      .with("waterlogged", "false"));
+    world.rawSetBlock({6, 63, 8}, Blocks::AIR.defaultState());
+    // East path: open air at x=9, x=10, x=11, hole under x=11 (dist 3).
+    world.rawSetBlock({11, 63, 8}, Blocks::AIR.defaultState());
+    // Block north & south so only east vs west can compete.
+    world.rawSetBlock({8, 64, 7}, Blocks::STONE.defaultState());
+    world.rawSetBlock({8, 64, 9}, Blocks::STONE.defaultState());
+    world.rawSetBlock(src, Blocks::WATER.defaultState());
+
+    fluidSpread(world, src, world.getBlock(src), fluidStateOf(world.getBlock(src)));
+    require(fluidStateOf(world.getBlock({9, 64, 8})).getType().isSame(Fluids::water()),
+            "S3A-P1-10: source water routes east toward real drop-off");
+    require(!waterloggedOf(world.getBlock({7, 64, 8})),
+            "S3A-P1-10: dry bottom slab is not routed through by flowing search");
+  }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -578,6 +629,7 @@ int main(int argc, char **argv) {
     queriesAreSideEffectFree();
     cachedFluidStateDecode();
     protocolStateTable(assets);
+    s3Batch2AFluidParityTests();
     std::cout << "fluid tests passed\n";
     return 0;
   } catch (const std::exception &error) {

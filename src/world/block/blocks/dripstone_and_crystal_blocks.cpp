@@ -4,6 +4,7 @@
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/copper_family.hpp"
+#include "tuff/world/entity/entity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,9 @@
 #include <vector>
 
 namespace tuff {
+namespace detail {
+World *tryWorldFromRandomTickAccess(RandomTickAccess &access) noexcept;
+} // namespace detail
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -206,7 +210,33 @@ void dripMaybeTransferFluid(RandomTickAccess &level, const BlockState &state,
   if (!tipPos)
     return;
   if (mudWater && fluid->is(Fluids::water())) {
-    level.setBlockAndUpdate(abovePos, Blocks::CLAY.defaultState());
+    const BlockState newState = Blocks::CLAY.defaultState();
+    level.setBlockAndUpdate(abovePos, newState);
+    // Matches PointedDripstoneBlock.maybeTransferFluid + Block.pushEntitiesUp:
+    // Mud collision height is 14/16 vs Clay's full 16/16 cube.
+    if (World *world = detail::tryWorldFromRandomTickAccess(level)) {
+      const Aabb overlapBox{static_cast<double>(abovePos.x),
+                            static_cast<double>(abovePos.y) + 14.0 / 16.0,
+                            static_cast<double>(abovePos.z),
+                            static_cast<double>(abovePos.x) + 1.0,
+                            static_cast<double>(abovePos.y) + 1.0,
+                            static_cast<double>(abovePos.z) + 1.0};
+      const double targetY = static_cast<double>(abovePos.y) + 1.0;
+      for (Entity *entity : world->entitiesIn(overlapBox)) {
+        if (!entity || entity->isRemoved() || entity->isSpectator())
+          continue;
+        const Aabb box = entity->boundingBox();
+        if (box.intersects(overlapBox) &&
+            box.minY >= static_cast<double>(abovePos.y) &&
+            box.minY < targetY) {
+          const Vec3 prev = entity->position;
+          entity->setPos(prev.x, prev.y + (targetY - box.minY), prev.z);
+          world->synchronizeEntityAfterMove(*entity, prev);
+        }
+      }
+    }
+    level.gameEvent(GameEventId::BlockChange, abovePos,
+                    GameEventContext::of(newState));
     return;
   }
   const auto cauldronPos = findBlockVertical(

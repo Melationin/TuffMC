@@ -2657,6 +2657,11 @@ int main(int argc, char **argv) {
              events[0].type == 1 && events[0].data == 0 &&
              events[0].blockId == data.blockIds.at("minecraft:chest"));
 
+      // Drain ChestBlock.tick (ContainerOpenersCounter 5-tick recheckOpeners).
+      for (int i = 0; i < 4; ++i)
+        world.tick();
+      (void)collectBlockEvents(sessionA);
+
       // ShulkerBox open -> block_event(1, 1); close -> block_event(1, 0).
       sendUseItemOn(sessionA, data, shulkerPos, Direction::Up, 0, 61);
       const int shulkerCid = sessionA.openContainerId();

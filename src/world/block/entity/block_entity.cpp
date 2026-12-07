@@ -11,6 +11,7 @@
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/block_entity_tickers.hpp"
 #include "tuff/world/level/world.hpp"
@@ -27,6 +28,10 @@
 #include <vector>
 
 namespace tuff {
+
+namespace detail {
+const nbt::Tag &itemPrototypeData();
+} // namespace detail
 
 void unregisterHopperSleepWatchers(World &world, Pos pos,
                                    const HopperBlockEntity *hopper);
@@ -666,21 +671,24 @@ void hopperOnBlockStateUpdated(World &world, Pos pos, const BlockState &state,
 }
 
 void chestOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
-                             ContainerBlockEntity &entity) {
+                             ContainerBlockEntity &entity, int) {
   world.blockEvent(pos, state.block(), 1, entity.openCount);
 }
 
 void trappedChestOnOpenCountChanged(World &world, Pos pos,
                                     const BlockState &state,
-                                    ContainerBlockEntity &entity) {
-  chestOnOpenCountChanged(world, pos, state, entity);
-  world.updateNeighborsAt(pos, state.block());
-  world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
+                                    ContainerBlockEntity &entity,
+                                    int previousCount) {
+  chestOnOpenCountChanged(world, pos, state, entity, previousCount);
+  if (previousCount != entity.openCount) {
+    world.updateNeighborsAt(pos, state.block());
+    world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
+  }
 }
 
 void shulkerBoxOnOpenCountChanged(World &world, Pos pos,
                                   const BlockState &state,
-                                  ContainerBlockEntity &entity) {
+                                  ContainerBlockEntity &entity, int) {
   world.blockEvent(pos, state.block(), 1, entity.openCount);
 }
 
@@ -707,7 +715,7 @@ bool shulkerBoxTriggerEvent(World &, Pos, const BlockState &, BlockEntity &be,
 }
 
 void barrelOnOpenCountChanged(World &world, Pos pos, const BlockState &state,
-                              ContainerBlockEntity &entity) {
+                              ContainerBlockEntity &entity, int) {
   const bool shouldBeOpen = entity.openCount > 0;
   if (openOf(state) != shouldBeOpen)
     world.setBlock(pos, state.with(PropertyKind::Open, shouldBeOpen ? 1 : 0),
@@ -1516,14 +1524,18 @@ void bindBlockEntityType(Block &block) {
   // 的映射与 Batch 4 之前完全一致。
   if (&block == &Blocks::MOVING_PISTON)
     block.blockEntityType_ = BlockEntityType::Piston;
-  else if (&block == &Blocks::TRAPPED_CHEST)
+  else if (&block == &Blocks::TRAPPED_CHEST) {
     block.blockEntityType_ = BlockEntityType::TrappedChest;
+    block.behaviours_.tick = &chestTick;
+  }
   // 末影箱在 26.1 里也带 `BlockClassFlag::Chest`（它是 `ChestBlock` 的子类体系），
   // 必须在 `isChest()` 之前判定，否则会被错标成 `BlockEntityType::Chest`。
   else if (&block == &Blocks::ENDER_CHEST)
     block.blockEntityType_ = BlockEntityType::EnderChest;
-  else if (block.isChest() || isCopperChestName(name))
+  else if (block.isChest() || isCopperChestName(name)) {
     block.blockEntityType_ = BlockEntityType::Chest;
+    block.behaviours_.tick = &chestTick;
+  }
   else if (&block == &Blocks::BARREL)
     block.blockEntityType_ = BlockEntityType::Barrel;
   else if (&block == &Blocks::DISPENSER)
@@ -2176,6 +2188,79 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
   return *actual == reqVal;
 }
 
+nbt::Tag normalizeLockTextComponentTag(const nbt::Tag &tag) {
+  if (tag.isCompound()) {
+    const auto &c = tag.asCompound();
+    if (c.size() == 1) {
+      if (const nbt::Tag *text = tag.get("text"); text && text->isString())
+        return *text;
+    }
+  }
+  return tag;
+}
+
+nbt::Tag buildEffectiveItemComponentsMap(const ItemStack &held) {
+  nbt::Tag effective = nbt::Tag::makeCompound();
+  if (held.empty())
+    return effective;
+  auto applyLayer = [&](const nbt::Tag *layer) {
+    if (!layer || !layer->isCompound())
+      return;
+    for (const auto &[rawKey, val] : layer->asCompound()) {
+      if (rawKey.empty() || rawKey.front() == '!')
+        continue;
+      const std::string normKey = canonicalLockId(rawKey);
+      if (itemIsComponentRemoved(held, normKey))
+        continue;
+      effective.put(normKey, val);
+    }
+  };
+  const nbt::Tag &prototype = detail::itemPrototypeData();
+  applyLayer(prototype.get("common"));
+  if (const nbt::Tag *items = prototype.get("items"))
+    applyLayer(items->get(held.id()));
+  const nbt::Tag encoded = encodeItemStackNbt(held, true);
+  applyLayer(encoded.get("components"));
+  return effective;
+}
+
+std::optional<nbt::Tag> normalizeLockRequiredComponent(
+    const ItemStack &held, const std::string &normKey, const nbt::Tag &reqVal) {
+  if (normKey == "minecraft:custom_name" || normKey == "minecraft:item_name")
+    return normalizeLockTextComponentTag(reqVal);
+  nbt::Tag probe = nbt::Tag::makeCompound();
+  probe.put("id", nbt::Tag::makeString(std::string(held.id())));
+  probe.put("count", nbt::Tag::makeInt(1));
+  nbt::Tag comps = nbt::Tag::makeCompound();
+  comps.put(normKey, reqVal);
+  probe.put("components", std::move(comps));
+  if (auto decoded = decodeItemStackNbt(probe)) {
+    const nbt::Tag reencoded = encodeItemStackNbt(*decoded, true);
+    if (const nbt::Tag *reComps = reencoded.get("components");
+        reComps && reComps->isCompound()) {
+      if (const nbt::Tag *norm = reComps->get(normKey))
+        return *norm;
+    }
+  }
+  return reqVal;
+}
+
+bool lockComponentTagsEqual(const std::string &normKey, const nbt::Tag &actual,
+                            const nbt::Tag &expected) {
+  if (normKey == "minecraft:custom_name" || normKey == "minecraft:item_name") {
+    return normalizeLockTextComponentTag(actual) ==
+           normalizeLockTextComponentTag(expected);
+  }
+  if (actual == expected)
+    return true;
+  if (actual.isInteger() && expected.isInteger())
+    return actual.asNumber() == expected.asNumber();
+  if ((actual.isFloat() || actual.isDouble()) &&
+      (expected.isFloat() || expected.isDouble()))
+    return actual.asReal() == expected.asReal();
+  return false;
+}
+
 } // namespace
 
 bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
@@ -2188,6 +2273,7 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
       return true;
     return !held.empty() && held.components &&
            held.components->customName.has_value() &&
+           !held.components->customNameTag.has_value() &&
            *held.components->customName == secret;
   }
   if (!lockKey->isCompound())
@@ -2203,6 +2289,12 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
     if (!matchLockCount(*count, held.empty() ? 0 : held.count))
       return false;
   }
+  std::optional<nbt::Tag> effectiveComps;
+  auto getEffectiveComps = [&]() -> const nbt::Tag & {
+    if (!effectiveComps)
+      effectiveComps = buildEffectiveItemComponentsMap(held);
+    return *effectiveComps;
+  };
   if (const nbt::Tag *components = lockKey->get("components")) {
     if (!components->isCompound())
       return false;
@@ -2210,46 +2302,14 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
     if (!reqMap.empty()) {
       if (held.empty())
         return false;
-      const nbt::Tag encoded = encodeItemStackNbt(held, true);
-      const nbt::Tag *heldComps = encoded.get("components");
+      const nbt::Tag &heldComps = getEffectiveComps();
       for (const auto &[rawKey, reqVal] : reqMap) {
         const std::string normKey = canonicalLockId(rawKey);
-        if (normKey == "minecraft:custom_name") {
-          const auto expectedText = DataFixer::textComponentTagToString(reqVal);
-          if (!held.components || !held.components->customName.has_value())
-            return false;
-          if (expectedText) {
-            if (*held.components->customName != *expectedText)
-              return false;
-          } else if (!heldComps) {
-            return false;
-          } else {
-            const nbt::Tag *actual = heldComps->get(normKey);
-            if (!actual || *actual != reqVal)
-              return false;
-          }
-          continue;
-        }
-        if (normKey == "minecraft:item_name") {
-          const auto expectedText = DataFixer::textComponentTagToString(reqVal);
-          if (!held.components || !held.components->itemName.has_value())
-            return false;
-          if (expectedText) {
-            if (*held.components->itemName != *expectedText)
-              return false;
-          } else if (!heldComps) {
-            return false;
-          } else {
-            const nbt::Tag *actual = heldComps->get(normKey);
-            if (!actual || *actual != reqVal)
-              return false;
-          }
-          continue;
-        }
-        if (!heldComps || !heldComps->isCompound())
+        const nbt::Tag *actual = heldComps.get(normKey);
+        if (!actual)
           return false;
-        const nbt::Tag *actual = heldComps->get(normKey);
-        if (!actual || *actual != reqVal)
+        const auto expected = normalizeLockRequiredComponent(held, normKey, reqVal);
+        if (!expected || !lockComponentTagsEqual(normKey, *actual, *expected))
           return false;
       }
     }
@@ -2259,11 +2319,10 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
       !predicates->asCompound().empty()) {
     if (held.empty())
       return false;
-    const nbt::Tag encoded = encodeItemStackNbt(held, true);
-    const nbt::Tag *heldComps = encoded.get("components");
+    const nbt::Tag &heldComps = getEffectiveComps();
     for (const auto &[rawKey, reqVal] : predicates->asCompound()) {
       const std::string normKey = canonicalLockId(rawKey);
-      if (!matchLockComponentSubPredicate(normKey, reqVal, held, heldComps))
+      if (!matchLockComponentSubPredicate(normKey, reqVal, held, &heldComps))
         return false;
     }
   }

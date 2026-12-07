@@ -272,10 +272,9 @@ int spreadSculkVeinAll(World &world, Pos pos, const BlockState &state,
     for (Direction spreadDir : kAllDirections) {
       if (directionParallel(spreadDir, startFace))
         continue;
-      const BlockState curSource = world.getBlock(pos);
       if (!otherSource &&
-          !(sculkVeinHasFace(curSource, startFace) &&
-            !sculkVeinHasFace(curSource, spreadDir))) {
+          !(sculkVeinHasFace(state, startFace) &&
+            !sculkVeinHasFace(state, spreadDir))) {
         continue;
       }
 
@@ -1348,8 +1347,8 @@ void sculkShriekerLoad(BlockEntity &be, const nbt::Tag &in) {
 }
 
 void sculkShriekerPreRemove(World &world, Pos, const BlockState &state,
-                            BlockEntity &be, bool) {
-  if (state.getView("shrieking", "false") == "true") {
+                            BlockEntity &be, bool allowSideEffects) {
+  if (allowSideEffects && state.getView("shrieking", "false") == "true") {
     static_cast<SculkShriekerBlockEntity &>(be).tryRespond(world, state);
   }
 }

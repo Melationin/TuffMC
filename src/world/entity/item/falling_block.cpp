@@ -129,8 +129,6 @@ FallingBlockEntity *FallingBlockEntity::fall(World &world, Pos pos,
       world, Vec3{pos.x + 0.5, double(pos.y), pos.z + 0.5}, fallen);
   if (isAnvilBlock(fallen)) {
     entity->setHurtsEntities(2.0f, 40);
-  } else if (fallen.is(Blocks::POINTED_DRIPSTONE)) {
-    entity->setHurtsEntities(6.0f, 40);
   } else if (fallen.is(Blocks::SUSPICIOUS_SAND) ||
              fallen.is(Blocks::SUSPICIOUS_GRAVEL)) {
     // Matches BrushableBlock.tick (BrushableBlock.java:88-91).

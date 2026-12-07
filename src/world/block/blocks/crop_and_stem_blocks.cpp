@@ -22,6 +22,9 @@
 #include <string_view>
 
 namespace tuff {
+namespace detail {
+World *tryWorldFromRandomTickAccess(RandomTickAccess &access) noexcept;
+} // namespace detail
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -236,7 +239,8 @@ void pushEntitiesUpFromReducedTop(World &world, Pos pos) {
     if (!entity || entity->isRemoved() || entity->isSpectator())
       continue;
     const Aabb box = entity->boundingBox();
-    if (box.intersects(overlapBox) && entity->position.y < targetY) {
+    if (box.intersects(overlapBox) &&
+        box.minY >= static_cast<double>(pos.y) && entity->position.y < targetY) {
       const Vec3 prev = entity->position;
       entity->setPos(prev.x, targetY, prev.z);
       world.synchronizeEntityAfterMove(*entity, prev);
@@ -417,10 +421,14 @@ RandomTickResult farmlandRandomTick(RandomTickAccess &level, Pos pos,
         level.getBlock(pos.relative(Direction::Up)),
         "minecraft:maintains_farmland");
     if (!maintains || !*maintains) {
-      const BlockState newState = Blocks::DIRT.defaultState();
-      level.setBlockAndUpdate(pos, newState);
-      level.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(newState));
+      if (World *world = detail::tryWorldFromRandomTickAccess(level)) {
+        turnToDirt(nullptr, *world, pos);
+      } else {
+        const BlockState newState = Blocks::DIRT.defaultState();
+        level.setBlockAndUpdate(pos, newState);
+        level.gameEvent(GameEventId::BlockChange, pos,
+                        GameEventContext::of(newState));
+      }
     }
   }
   return RandomTickResult::Applied;

@@ -269,7 +269,10 @@ int rotateIndexedRotation(int rotationIndex, int steps,
   return rotateIndexed(rotationIndex, steps, rotation);
 }
 
-BlockState blockTransformRotate(const BlockState &input, Rotation rotation) {
+namespace detail {
+
+BlockState blockTransformRotateGeneric(const BlockState &input,
+                                       Rotation rotation) {
   if (rotation == Rotation::None || input.isAir())
     return input;
   BlockState state = input;
@@ -319,7 +322,7 @@ BlockState blockTransformRotate(const BlockState &input, Rotation rotation) {
   return state;
 }
 
-BlockState blockTransformMirror(const BlockState &input, Mirror mirror) {
+BlockState blockTransformMirrorGeneric(const BlockState &input, Mirror mirror) {
   if (mirror == Mirror::None || input.isAir())
     return input;
   BlockState state = input;
@@ -328,7 +331,7 @@ BlockState blockTransformMirror(const BlockState &input, Mirror mirror) {
     const Direction f = directionFromString(state.getView("facing", "north"));
     const Rotation adjustment = mirrorRotationOf(f, mirror);
     if (adjustment != Rotation::None) {
-      state = blockTransformRotate(state, adjustment);
+      state = blockTransformRotateGeneric(state, adjustment);
       if (state.hasProperty("hinge")) {
         const std::string_view hinge = state.getView("hinge", "left");
         state = state.with(std::string_view("hinge"),
@@ -378,6 +381,26 @@ BlockState blockTransformMirror(const BlockState &input, Mirror mirror) {
                        mirrorRailShape(state.getView("shape"), mirror));
   }
   return state;
+}
+
+} // namespace detail
+
+BlockState blockTransformRotate(const BlockState &input, Rotation rotation) {
+  if (rotation == Rotation::None || input.isAir())
+    return input;
+  const auto fn = input.block().behaviours().rotate;
+  if (fn && fn != &blockTransformRotate)
+    return fn(input, rotation);
+  return detail::blockTransformRotateGeneric(input, rotation);
+}
+
+BlockState blockTransformMirror(const BlockState &input, Mirror mirror) {
+  if (mirror == Mirror::None || input.isAir())
+    return input;
+  const auto fn = input.block().behaviours().mirror;
+  if (fn && fn != &blockTransformMirror)
+    return fn(input, mirror);
+  return detail::blockTransformMirrorGeneric(input, mirror);
 }
 
 BlockState blockTransformApply(const BlockState &state, Mirror mirror,

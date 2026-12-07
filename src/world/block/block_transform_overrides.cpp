@@ -13,6 +13,11 @@
 #include <string_view>
 
 namespace tuff {
+namespace detail {
+BlockState blockTransformRotateGeneric(const BlockState &input,
+                                       Rotation rotation);
+BlockState blockTransformMirrorGeneric(const BlockState &input, Mirror mirror);
+} // namespace detail
 namespace {
 
 void setShape(BlockState &state, std::string_view shape) {
@@ -75,7 +80,7 @@ BlockState stairsMirror(const BlockState &state, Mirror mirror) {
     // STRAIGHT / INNER_LEFT / INNER_RIGHT 保持不变。
     return next;
   }
-  return blockTransformMirror(state, mirror);
+  return detail::blockTransformMirrorGeneric(state, mirror);
 }
 
 // 对应 DoorBlock.rotate：只旋转 FACING。
@@ -113,13 +118,13 @@ BlockState horizontalMirror(const BlockState &state, Mirror mirror) {
 
 // 对应 CrossCollisionBlock.rotate/mirror（栅栏 / 墙 / 铁栏杆共用）。
 BlockState crossCollisionRotate(const BlockState &state, Rotation rotation) {
-  return blockTransformRotate(state, rotation);
+  return detail::blockTransformRotateGeneric(state, rotation);
 }
 
 BlockState crossCollisionMirror(const BlockState &state, Mirror mirror) {
   if (mirror == Mirror::None)
     return state;
-  return blockTransformMirror(state, mirror);
+  return detail::blockTransformMirrorGeneric(state, mirror);
 }
 
 } // namespace

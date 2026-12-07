@@ -651,12 +651,37 @@ void testPlayerLeverChainToSculkShrieker() {
   player->creative = false;
   world.addEntity(player);
 
+  // Vanilla 26.1 LeverBlock.pull passes null source entity to gameEvent, so a
+  // manual lever flip activates SculkSensor but does NOT pass a player source
+  // to SculkShrieker.
   BlockUseContext useCtx;
   useCtx.sourceEntity = player.get();
   assert(Blocks::LEVER.useWithoutItem(world, leverPos, world.getBlock(leverPos),
                                       useCtx));
 
-  // Tick enough for Lever->Sensor (2t) -> TendrilsClicking->Shrieker (3t).
+  for (int i = 0; i < 10; ++i)
+    world.tick();
+
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "active");
+  assert(world.getBlock(shriekerPos).getView("shrieking") == "false");
+  assert(player->wardenSpawnTracker.warningLevel == 0);
+
+  // Wait for sensor cooldown, then press a wooden button (which DOES emit
+  // BLOCK_ACTIVATE with player as source entity) to verify the full
+  // Player -> Button -> SculkSensor -> SculkShrieker chain.
+  for (int i = 0; i < 45; ++i)
+    world.tick();
+  assert(world.getBlock(sensorPos).getView("sculk_sensor_phase") == "inactive");
+
+  world.setBlock(
+      leverPos,
+      Blocks::OAK_BUTTON.defaultState().with("face", "floor").with("facing",
+                                                                   "east"),
+      3);
+  assert(Blocks::OAK_BUTTON.useWithoutItem(
+      world, leverPos, world.getBlock(leverPos), useCtx));
+
+  // Tick enough for Button->Sensor (2t) -> TendrilsClicking->Shrieker (3t).
   for (int i = 0; i < 10; ++i)
     world.tick();
 

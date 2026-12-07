@@ -805,6 +805,52 @@ void testApplyItemComponentsAndStripImplicitKeys() {
   }
 }
 
+// 9. S3C-P1-1: Container lock predicates compare effective component values
+//    (styled text vs plain text, implicit prototype defaults, and removals).
+void testContainerLockEffectiveComponents() {
+  // Styled custom_name lock must NOT match a plain-named key.
+  nbt::Tag styledName = nbt::Tag::makeCompound();
+  styledName.put("text", nbt::Tag::makeString("VaultKey"));
+  styledName.put("color", nbt::Tag::makeString("gold"));
+  nbt::Tag styledLock = nbt::Tag::makeCompound();
+  nbt::Tag styledComps = nbt::Tag::makeCompound();
+  styledComps.put("minecraft:custom_name", styledName);
+  styledLock.put("components", std::move(styledComps));
+
+  ItemStack plainKey = withItemCustomName(itemStack(Items::TRIPWIRE_HOOK, 1), "VaultKey");
+  assert(!canUnlockContainer(styledLock, plainKey));
+
+  ItemComponentData styledComp;
+  styledComp.customName = "VaultKey";
+  styledComp.customNameTag = styledName;
+  ItemStack styledKey =
+      withItemComponents(itemStack(Items::TRIPWIRE_HOOK, 1), std::move(styledComp));
+  assert(canUnlockContainer(styledLock, styledKey));
+
+  // Unstyled {"text":"VaultKey"} matches plain "VaultKey".
+  nbt::Tag unstyledTextObj = nbt::Tag::makeCompound();
+  unstyledTextObj.put("text", nbt::Tag::makeString("VaultKey"));
+  nbt::Tag plainObjLock = nbt::Tag::makeCompound();
+  nbt::Tag plainObjComps = nbt::Tag::makeCompound();
+  plainObjComps.put("minecraft:custom_name", std::move(unstyledTextObj));
+  plainObjLock.put("components", std::move(plainObjComps));
+  assert(canUnlockContainer(plainObjLock, plainKey));
+  assert(!canUnlockContainer(plainObjLock, styledKey));
+
+  // Implicit prototype default (minecraft:max_stack_size = 64 on stone) matches plain stone,
+  // and fails if explicitly removed via !minecraft:max_stack_size.
+  nbt::Tag protoLock = nbt::Tag::makeCompound();
+  nbt::Tag protoComps = nbt::Tag::makeCompound();
+  protoComps.put("minecraft:max_stack_size", nbt::Tag::makeInt(64));
+  protoLock.put("components", std::move(protoComps));
+
+  ItemStack plainStone = itemStack(Items::STONE, 1);
+  assert(canUnlockContainer(protoLock, plainStone));
+  ItemStack removedMaxStack =
+      withRemovedItemComponent(plainStone, "minecraft:max_stack_size");
+  assert(!canUnlockContainer(protoLock, removedMaxStack));
+}
+
 } // namespace
 
 int main() {
@@ -816,6 +862,7 @@ int main() {
   testUnknownBlockEntityStillRejected();
   testMismatchedBlockEntityStateRejected();
   testApplyItemComponentsAndStripImplicitKeys();
+  testContainerLockEffectiveComponents();
   std::cout << "block_entity_registry_tests passed\n";
   return 0;
 }

@@ -142,7 +142,7 @@ void testEntityInsideAndStepOnDispatch() {
   mobPtr->onGround = true;
   mobPtr->applyEffectsFromBlocks(world, {6.5, 64.0, 6.5}, {6.5, 64.0, 6.5});
   assert(litOf(world.getBlock(orePos)));
-  assert(world.hasScheduledTick(orePos, Blocks::REDSTONE_ORE));
+  assert(!world.hasScheduledTick(orePos, Blocks::REDSTONE_ORE));
 
   // Deepslate redstone ore via non-player entity
   mobPtr->setPos(7.5, 64.0, 6.5);
@@ -212,10 +212,15 @@ void testFallOnAndBounceDispatch() {
   Blocks::POINTED_DRIPSTONE.fallOn(world, {0, 63, 0}, tipUp, *m4, 6.0);
   assert(m4->health() < 10.0f);
 
-  // updateEntityMovementAfterFallOn bounce
+  // updateEntityMovementAfterFallOn bounce (SlimeBlock.java: LivingEntity=1.0,
+  // non-living=0.8)
   m1->deltaMovement = {0.0, -1.0, 0.0};
   Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, *m1);
-  assert(std::abs(m1->deltaMovement.y - 0.8) < 1e-6);
+  assert(std::abs(m1->deltaMovement.y - 1.0) < 1e-6);
+  ItemEntity bounceItem(world, {0.5, 64.0, 0.5}, ItemStack{});
+  bounceItem.deltaMovement = {0.0, -1.0, 0.0};
+  Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, bounceItem);
+  assert(std::abs(bounceItem.deltaMovement.y - 0.8) < 1e-6);
   m1->deltaMovement = {0.0, -1.0, 0.0};
   Blocks::STONE.updateEntityMovementAfterFallOn(world, *m1);
   assert(m1->deltaMovement.y == 0.0);

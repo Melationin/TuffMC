@@ -53,7 +53,10 @@ std::optional<int> leavesOptionalDistanceAt(const World &world,
                                             const BlockState &state) {
   if (preventsNearbyLeafDecay(world, state))
     return 0;
-  if (state.hasProperty("distance"))
+  // 26.1 LeavesBlock.DISTANCE (1..7) is distinct from ScaffoldingBlock.DISTANCE
+  // (BlockStateProperties.STABILITY_DISTANCE, 0..7); only leaf blocks carry
+  // LeavesBlock.DISTANCE.
+  if (state.block().isLeaves() && state.hasProperty("distance"))
     return parseIntView(state.getView("distance"), kLeavesDecayDistance);
   return std::nullopt;
 }

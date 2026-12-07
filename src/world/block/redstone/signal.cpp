@@ -133,7 +133,7 @@ int detectorRailAnalogOutput(World &world, Pos pos, const BlockState &state,
     if (entity->isRemoved())
       continue;
     if (auto *cmdCart = dynamic_cast<MinecartCommandBlock *>(entity))
-      return std::clamp(cmdCart->successCount, 0, 15);
+      return cmdCart->successCount;
   }
   for (Entity *entity : world.entitiesIn(box)) {
     if (entity->isRemoved())

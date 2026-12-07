@@ -116,8 +116,7 @@ void testTickSlotSignatures() {
   for (const Block *block :
        {&Blocks::OBSERVER, &Blocks::REDSTONE_TORCH, &Blocks::REDSTONE_WALL_TORCH,
         &Blocks::REPEATER, &Blocks::COMPARATOR, &Blocks::TARGET,
-        &Blocks::TRIPWIRE, &Blocks::REDSTONE_ORE,
-        &Blocks::DEEPSLATE_REDSTONE_ORE, &Blocks::REDSTONE_LAMP,
+        &Blocks::TRIPWIRE, &Blocks::REDSTONE_LAMP,
         &Blocks::BARREL, &Blocks::DISPENSER, &Blocks::DROPPER,
         &Blocks::COMPOSTER, &Blocks::FIRE, &Blocks::CHORUS_PLANT,
         &Blocks::FROSTED_ICE, &Blocks::RAIL, &Blocks::POWERED_RAIL,
@@ -125,6 +124,9 @@ void testTickSlotSignatures() {
     require(block->behaviours().tick != nullptr,
             "pre-existing tick binding must survive the Random& change");
   }
+  require(Blocks::REDSTONE_ORE.behaviours().tick == nullptr &&
+              Blocks::DEEPSLATE_REDSTONE_ORE.behaviours().tick == nullptr,
+          "redstone ore extinguishes via randomTick only, not scheduled tick");
   require(Blocks::STONE_PRESSURE_PLATE.behaviours().tick != nullptr,
           "pressure plate tick binding (family bound)");
   require(Blocks::STONE_BUTTON.behaviours().tick != nullptr,
@@ -163,9 +165,10 @@ void testNewTickBindingsPresent() {
           "lectern binds LecternBlock.tick for 2-tick pulse reset");
   require(Blocks::CREAKING_HEART.behaviours().tick != nullptr,
           "creaking_heart binds CreakingHeartBlock.tick");
+  require(Blocks::CHEST.behaviours().tick != nullptr,
+          "chest binds recheckOpen tick");
   for (const Block *block :
-       {&Blocks::CHEST, &Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN,
-        &Blocks::TURTLE_EGG}) {
+       {&Blocks::ENDER_CHEST, &Blocks::SCULK_VEIN, &Blocks::TURTLE_EGG}) {
     require(block->behaviours().tick == nullptr,
             "blocked block keeps an empty tick slot");
   }

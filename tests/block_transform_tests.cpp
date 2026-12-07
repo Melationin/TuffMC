@@ -400,9 +400,13 @@ void testPublicTransformMatchesStructureTemplate() {
       }
     }
   }
-  // 族级覆写方块：rotate 与通用实现一致（楼梯/门/活板门/栅栏门的 rotate 都只映射 FACING）。
+  // 族级覆写方块：blockTransformRotate / blockTransformMirror / blockTransformApply
+  // 都应分派到方块自身注册的覆写（S3A-P1-13），使结构模板放置获得原版的门铰链翻转与
+  // 楼梯 INNER_* 保留语义，同时不发生递归。
   const BlockState overriddenStates[] = {
       Blocks::OAK_STAIRS.defaultState().with("facing", "west").with("shape", "outer_right"),
+      Blocks::OAK_STAIRS.defaultState().with("facing", "east").with("shape", "inner_left"),
+      Blocks::OAK_DOOR.defaultState().with("facing", "north").with("hinge", "left"),
       Blocks::OAK_DOOR.defaultState().with("facing", "east").with("hinge", "right"),
       Blocks::OAK_TRAPDOOR.defaultState().with("facing", "north"),
       Blocks::OAK_FENCE_GATE.defaultState().with("facing", "south"),
@@ -411,13 +415,49 @@ void testPublicTransformMatchesStructureTemplate() {
   for (const BlockState &state : overriddenStates) {
     for (const Rotation r : rotations) {
       require(blockTransformRotate(state, r) == state.block().rotate(state, r),
-              "family override: rotate still equals the generic transform");
+              "family override: blockTransformRotate matches Block::rotate");
+    }
+    for (const Mirror m : mirrors) {
+      require(blockTransformMirror(state, m) == state.block().mirror(state, m),
+              "family override: blockTransformMirror matches Block::mirror");
+      for (const Rotation r : rotations) {
+        require(blockTransformApply(state, m, r) ==
+                    state.block().rotate(state.block().mirror(state, m), r),
+                "family override: blockTransformApply matches mirror then rotate");
+      }
     }
   }
-  // 族级 mirror 在有特例时允许偏离通用层，但 Mirror::None 必须恒等。
-  for (const BlockState &state : overriddenStates) {
-    require(state.block().mirror(state, Mirror::None) == state,
-            "every block keeps Mirror::None as identity");
+  // S3A-P1-13 explicit regressions:
+  {
+    const BlockState northLeftDoor = Blocks::OAK_DOOR.defaultState()
+                                         .with("facing", "north")
+                                         .with("hinge", "left");
+    const BlockState mirroredDoor =
+        blockTransformApply(northLeftDoor, Mirror::FrontBack, Rotation::None);
+    requireView(mirroredDoor, "facing", "north",
+                "S3A-P1-13: structure FRONT_BACK mirror keeps Z-axis door facing");
+    requireView(mirroredDoor, "hinge", "right",
+                "S3A-P1-13: structure FRONT_BACK mirror still flips door hinge");
+
+    const BlockState eastInnerStair = Blocks::OAK_STAIRS.defaultState()
+                                          .with("facing", "east")
+                                          .with("shape", "inner_left");
+    const BlockState mirroredStair =
+        blockTransformApply(eastInnerStair, Mirror::FrontBack, Rotation::None);
+    requireView(mirroredStair, "facing", "west",
+                "S3A-P1-13: structure FRONT_BACK mirror flips X-axis stair facing");
+    requireView(mirroredStair, "shape", "inner_left",
+                "S3A-P1-13: structure FRONT_BACK mirror preserves INNER_LEFT");
+
+    const BlockState eastOuterStair = Blocks::OAK_STAIRS.defaultState()
+                                          .with("facing", "east")
+                                          .with("shape", "outer_left");
+    const BlockState mirroredUnchanged =
+        blockTransformMirror(eastOuterStair, Mirror::LeftRight);
+    requireView(mirroredUnchanged, "facing", "east",
+                "S3A-P1-13: stairs fallback mirror does not recurse");
+    requireView(mirroredUnchanged, "shape", "outer_left",
+                "S3A-P1-13: stairs LEFT_RIGHT on X-axis keeps shape");
   }
 }
 

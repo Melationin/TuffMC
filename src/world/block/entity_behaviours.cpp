@@ -19,6 +19,10 @@ namespace tuff {
 
 LivingEntity *explosionBlockIndirectSource(World &world,
                                            const ExplosionHitContext &ctx);
+void buttonEntityInside(World &world, Pos pos, const BlockState &state,
+                        Entity &entity);
+void eyeblossomEntityInside(World &world, Pos pos, const BlockState &state,
+                            Entity &entity);
 
 namespace {
 
@@ -39,7 +43,9 @@ void fireEntityInside(World &, Pos, const BlockState &, Entity &,
 template <int Damage>
 void campfireEntityInside(World &world, Pos, const BlockState &state,
                           Entity &entity, InsideBlockEffectApplier &, bool) {
-  if (litOf(state))
+  // CampfireBlock.java:119-121: only damages LivingEntity.
+  // TODO: use dedicated DamageKind::Campfire once added to entity.hpp.
+  if (litOf(state) && entity.isLiving())
     entity.hurt(world, DamageKind::Fire, static_cast<float>(Damage));
 }
 
@@ -172,8 +178,11 @@ void pointedDripstoneFallOn(World &world, Pos, const BlockState &state,
                             Entity &entity, double fallDistance) {
   if (state.getView("vertical_direction") == "up" &&
       state.getView("thickness") == "tip") {
-    entity.causeFallDamage(world, fallDistance + 2.5, 2.0f,
-                           DamageKind::FallingStalactite);
+    // PointedDripstoneBlock.java:156-157 uses damageSources().stalagmite()
+    // (IS_FALL, BYPASSES_ARMOR, NO_KNOCKBACK, !DAMAGES_HELMET).
+    // TODO: switch to dedicated DamageKind::Stalagmite once added to entity.hpp;
+    // DamageKind::Fall carries the exact stalagmite flags and tag matches.
+    entity.causeFallDamage(world, fallDistance + 2.5, 2.0f, DamageKind::Fall);
     return;
   }
   entity.causeFallDamage(world, fallDistance, 1.0f, DamageKind::Fall);
@@ -203,19 +212,23 @@ void targetProjectileHit(World &world, const BlockState &state,
     targetHit(world, hit.pos, state, power, projectile.targetBlockPulseTicks());
 }
 
+bool projectileMayInteract(World &world, Pos, Projectile &projectile) {
+  Entity *owner = projectile.getOwner(world);
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(owner))
+    return player->mayBuild;
+  return owner == nullptr || world.rules.mobGriefing;
+}
+
+bool projectileMayBreak(World &world, const Projectile &projectile) {
+  return world.rules.projectilesCanBreakBlocks &&
+         world.hasTag(projectile.typeName(), EntityTypeTag::ImpactProjectiles);
+}
+
 void decoratedPotProjectileHit(World &world, const BlockState &state,
                                const BlockHitResult &hit,
                                Projectile &projectile) {
-  Entity *owner = projectile.getOwner(world);
-  bool canBreak = false;
-  if (const auto *player = dynamic_cast<const ServerPlayer *>(owner)) {
-    canBreak = player->mayBuild;
-  } else if (owner != nullptr) {
-    canBreak = world.rules.mobGriefing;
-  } else {
-    canBreak = true;
-  }
-  if (!canBreak)
+  if (!projectileMayInteract(world, hit.pos, projectile) ||
+      !projectileMayBreak(world, projectile))
     return;
   const BlockState crackedState =
       state.with(PropertyKind::Cracked, std::uint8_t{1});
@@ -235,24 +248,58 @@ void decoratedPotProjectileHit(World &world, const BlockState &state,
       {"decorated_pot_shattered", hit.pos, projectile.typeName()});
 }
 
-void ignitableBlockProjectileHit(World &world, const BlockState &state,
-                                 const BlockHitResult &hit,
-                                 Projectile &projectile) {
+void chorusFlowerProjectileHit(World &world, const BlockState &state,
+                               const BlockHitResult &hit,
+                               Projectile &projectile) {
+  if (!projectileMayInteract(world, hit.pos, projectile) ||
+      !projectileMayBreak(world, projectile))
+    return;
+  BlockLootOptions opts;
+  opts.breaker = &projectile;
+  world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, hit.pos,
+                             state);
+  world.dropBlockLoot(hit.pos, state, opts);
+  if (world.removeBlock(hit.pos, false)) {
+    world.gameEvent(GameEventId::BlockDestroy, hit.pos,
+                    GameEventContext::of(&projectile, state));
+  }
+  world.log.push_back({"chorus_flower_broken", hit.pos, projectile.typeName()});
+}
+
+void campfireProjectileHit(World &world, const BlockState &state,
+                           const BlockHitResult &hit,
+                           Projectile &projectile) {
+  if (projectile.isOnFire() &&
+      projectileMayInteract(world, hit.pos, projectile) && !litOf(state) &&
+      state.getView("waterlogged", "false") != "true") {
+    world.setBlock(hit.pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 11);
+  }
+}
+
+void candleProjectileHit(World &world, const BlockState &state,
+                         const BlockHitResult &hit, Projectile &projectile) {
   if (projectile.isOnFire() && !litOf(state) &&
       state.getView("waterlogged", "false") != "true") {
-    world.setBlock(hit.pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 3);
+    world.setBlock(hit.pos, state.with(PropertyKind::Lit, std::uint8_t{1}), 11);
   }
 }
 
 void pointedDripstoneProjectileHit(World &world, const BlockState &state,
                                    const BlockHitResult &hit,
                                    Projectile &projectile) {
-  if (dynamic_cast<ThrownTrident *>(&projectile) &&
+  if (projectileMayInteract(world, hit.pos, projectile) &&
+      projectileMayBreak(world, projectile) &&
+      dynamic_cast<ThrownTrident *>(&projectile) &&
       projectile.deltaMovement.length() > 0.6) {
     BlockLootOptions opts;
     opts.breaker = &projectile;
+    world.levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, hit.pos,
+                               state);
     world.dropBlockLoot(hit.pos, state, opts);
-    world.setBlock(hit.pos, airState(), 3);
+    if (world.removeBlock(hit.pos, false)) {
+      world.gameEvent(GameEventId::BlockDestroy, hit.pos,
+                      GameEventContext::of(state));
+    }
   }
 }
 
@@ -309,47 +356,59 @@ void tntExplosionHit(World &world, Pos pos, const BlockState &,
 }
 
 void leverExplosionTrigger(World &world, Pos pos, const BlockState &state) {
-  const BlockState next = state.with(
-      PropertyKind::Powered, poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
-  world.setBlock(pos, next, 3);
-  const auto face = state.getView("face", "wall");
-  const Direction attached = face == "ceiling" ? Direction::Down
-                             : face == "floor" ? Direction::Up
-                                               : directionOf(state);
-  world.updateNeighborsAt(pos, next.name());
-  world.updateNeighborsAt(pos.relative(opposite(attached)), next.name());
+  (void)leverUse(world, pos, state, nullptr);
 }
 
 void buttonExplosionTrigger(World &world, Pos pos, const BlockState &state) {
-  if (!poweredOf(state)) {
-    const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{1});
-    world.setBlock(pos, next, 3);
-    world.updateNeighborsAt(pos, next.name());
-    world.scheduleTick(pos, next.block(),
-                       state.is(Blocks::STONE_BUTTON) ||
-                               state.is(Blocks::POLISHED_BLACKSTONE_BUTTON)
-                           ? 20
-                           : 30);
-  }
+  (void)buttonUse(world, pos, state, nullptr);
 }
 
-void openToggleExplosionTrigger(World &world, Pos pos, const BlockState &state) {
-  const bool wasOpen = propertyValue(state, PropertyKind::Open) != 0;
+std::string_view fenceGateExplosionSoundId(const BlockState &state, bool open) {
+  if (state.is(Blocks::CHERRY_FENCE_GATE)) {
+    return open ? "minecraft:block.cherry_wood_fence_gate.open"
+                : "minecraft:block.cherry_wood_fence_gate.close";
+  }
+  if (state.is(Blocks::CRIMSON_FENCE_GATE) ||
+      state.is(Blocks::WARPED_FENCE_GATE)) {
+    return open ? "minecraft:block.nether_wood_fence_gate.open"
+                : "minecraft:block.nether_wood_fence_gate.close";
+  }
+  if (state.is(Blocks::BAMBOO_FENCE_GATE)) {
+    return open ? "minecraft:block.bamboo_wood_fence_gate.open"
+                : "minecraft:block.bamboo_wood_fence_gate.close";
+  }
+  return open ? "minecraft:block.fence_gate.open"
+              : "minecraft:block.fence_gate.close";
+}
+
+void fenceGateExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  if (poweredOf(state))
+    return;
+  const bool wasOpen = openOf(state);
   world.setBlock(
-      pos, state.with(PropertyKind::Open, wasOpen ? std::uint8_t{0} : std::uint8_t{1}),
+      pos,
+      state.with(PropertyKind::Open, wasOpen ? std::uint8_t{0} : std::uint8_t{1}),
       3);
+  const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
+  world.playSound(fenceGateExplosionSoundId(state, !wasOpen),
+                  SoundSource::Blocks, pos, 1.0f, pitch);
+  world.gameEvent(wasOpen ? GameEventId::BlockClose : GameEventId::BlockOpen,
+                  pos, GameEventContext::of(state));
+}
+
+void trapdoorExplosionTrigger(World &world, Pos pos, const BlockState &state) {
+  if (state.is(Blocks::IRON_TRAPDOOR) || poweredOf(state))
+    return;
+  BlockUseContext ctx;
+  (void)state.block().useWithoutItem(world, pos, state, ctx);
 }
 
 void doorExplosionTrigger(World &world, Pos pos, const BlockState &state) {
-  const std::uint8_t nextOpen =
-      propertyValue(state, PropertyKind::Open) != 0 ? 0 : 1;
-  world.setBlock(pos, state.with(PropertyKind::Open, nextOpen), 3);
-  const Pos otherHalf = state.getView("half", "lower") == "lower"
-                            ? pos.relative(Direction::Up)
-                            : pos.relative(Direction::Down);
-  const BlockState otherState = world.getBlock(otherHalf);
-  if (otherState.sameBlock(state))
-    world.setBlock(otherHalf, otherState.with(PropertyKind::Open, nextOpen), 3);
+  if (state.is(Blocks::IRON_DOOR) || poweredOf(state) ||
+      state.getView("half", "lower") != "lower")
+    return;
+  BlockUseContext ctx;
+  (void)state.block().useWithoutItem(world, pos, state, ctx);
 }
 
 // ---- handlePrecipitation ----
@@ -365,24 +424,28 @@ void emptyCauldronHandlePrecipitation(World &world, Pos pos, const BlockState &,
                                       Precipitation precipitation) {
   if (!shouldFillCauldron(world, precipitation))
     return;
-  if (precipitation == Precipitation::Rain)
+  if (precipitation == Precipitation::Rain) {
     world.setBlock(pos, Blocks::WATER_CAULDRON.defaultState(), 3);
-  else if (precipitation == Precipitation::Snow)
+    world.gameEvent(GameEventId::BlockChange, pos);
+  } else if (precipitation == Precipitation::Snow) {
     world.setBlock(pos, Blocks::POWDER_SNOW_CAULDRON.defaultState(), 3);
+    world.gameEvent(GameEventId::BlockChange, pos);
+  }
 }
 
 template <Precipitation Expected>
 void layeredCauldronHandlePrecipitation(World &world, Pos pos,
                                         const BlockState &state,
                                         Precipitation precipitation) {
-  if (precipitation != Expected)
-    return;
-  const int level =
-      static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
-  if (level < 3 && shouldFillCauldron(world, precipitation)) {
-    world.setBlock(
-        pos, state.with(PropertyKind::Level, static_cast<std::uint8_t>(level + 1)),
-        3);
+  if (shouldFillCauldron(world, precipitation) &&
+      static_cast<int>(propertyValue(state, PropertyKind::Level, 1)) != 3 &&
+      precipitation == Expected) {
+    const int level =
+        static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
+    const BlockState next =
+        state.with(PropertyKind::Level, static_cast<std::uint8_t>(level + 1));
+    world.setBlock(pos, next, 3);
+    world.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(next));
   }
 }
 
@@ -448,6 +511,11 @@ void bindEntityBlockBehaviours(Block &block) {
     e.entityInside = &forwardEntityInside<hopperEntityInside>;
   } else if (block.isPressurePlate()) {
     e.entityInside = &forwardEntityInside<pressurePlateEntityInside>;
+  } else if (block.isButton()) {
+    e.entityInside = &forwardEntityInside<buttonEntityInside>;
+  } else if (&block == &Blocks::OPEN_EYEBLOSSOM ||
+             &block == &Blocks::CLOSED_EYEBLOSSOM) {
+    e.entityInside = &forwardEntityInside<eyeblossomEntityInside>;
   } else if (&block == &Blocks::TRIPWIRE) {
     e.entityInside = &forwardEntityInside<tripWireEntityInside>;
   } else if (&block == &Blocks::FROGSPAWN) {
@@ -514,14 +582,16 @@ void bindEntityBlockBehaviours(Block &block) {
   // fallOn & updateEntityMovementAfterFallOn
   if (&block == &Blocks::SLIME_BLOCK) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
-      ent.causeFallDamage(w, d, ent.isDiscrete() ? 1.0f : 0.0f,
-                          DamageKind::Fall);
+      if (!ent.isDiscrete())
+        ent.causeFallDamage(w, d, 0.0f, DamageKind::Fall);
     };
     e.updateEntityMovementAfterFallOn = [](World &, Entity &ent) {
-      if (ent.isDiscrete())
+      if (ent.isDiscrete()) {
         ent.deltaMovement.y = 0.0;
-      else if (ent.deltaMovement.y < 0.0)
-        ent.deltaMovement.y = -ent.deltaMovement.y * 0.8;
+      } else if (ent.deltaMovement.y < 0.0) {
+        const double factor = ent.isLiving() ? 1.0 : 0.8;
+        ent.deltaMovement.y = -ent.deltaMovement.y * factor;
+      }
     };
   } else if (&block == &Blocks::HAY_BLOCK) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
@@ -540,7 +610,7 @@ void bindEntityBlockBehaviours(Block &block) {
     };
   } else if (block.isBed()) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
-      ent.causeFallDamage(w, d, 0.5f, DamageKind::Fall);
+      ent.causeFallDamage(w, d * 0.5, 1.0f, DamageKind::Fall);
     };
   } else if (&block == &Blocks::POINTED_DRIPSTONE) {
     e.fallOn = &pointedDripstoneFallOn;
@@ -560,22 +630,24 @@ void bindEntityBlockBehaviours(Block &block) {
       w.log.push_back({"bell_ring", hit.pos, proj.typeName()});
     };
   } else if (&block == &Blocks::CHORUS_FLOWER) {
-    e.onProjectileHit = [](World &w, const BlockState &,
-                           const BlockHitResult &hit, Projectile &proj) {
-      w.setBlock(hit.pos, airState(), 3);
-      w.log.push_back({"chorus_flower_broken", hit.pos, proj.typeName()});
-    };
+    e.onProjectileHit = &chorusFlowerProjectileHit;
   } else if (&block == &Blocks::DECORATED_POT) {
     e.onProjectileHit = &decoratedPotProjectileHit;
   } else if (&block == &Blocks::TNT) {
     e.onProjectileHit = [](World &w, const BlockState &,
                            const BlockHitResult &hit, Projectile &proj) {
-      if (proj.isOnFire())
-        w.primeTntBlock(hit.pos);
+      if (proj.isOnFire() && projectileMayInteract(w, hit.pos, proj)) {
+        Entity *owner = proj.getOwner(w);
+        auto *livingOwner =
+            (owner && owner->isLiving()) ? static_cast<LivingEntity *>(owner)
+                                         : nullptr;
+        w.primeTntBlock(hit.pos, livingOwner);
+      }
     };
-  } else if (&block == &Blocks::CAMPFIRE || &block == &Blocks::SOUL_CAMPFIRE ||
-             block.isCandle()) {
-    e.onProjectileHit = &ignitableBlockProjectileHit;
+  } else if (&block == &Blocks::CAMPFIRE || &block == &Blocks::SOUL_CAMPFIRE) {
+    e.onProjectileHit = &campfireProjectileHit;
+  } else if (block.isCandle()) {
+    e.onProjectileHit = &candleProjectileHit;
   } else if (&block == &Blocks::POINTED_DRIPSTONE) {
     e.onProjectileHit = &pointedDripstoneProjectileHit;
   } else if (&block == &Blocks::BIG_DRIPLEAF) {
@@ -592,9 +664,10 @@ void bindEntityBlockBehaviours(Block &block) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<leverExplosionTrigger>;
   } else if (block.isButton()) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<buttonExplosionTrigger>;
-  } else if (block.isFenceGate() ||
-             (block.isTrapdoor() && &block != &Blocks::IRON_TRAPDOOR)) {
-    e.onExplosionHit = &triggerOrDestroyExplosionHit<openToggleExplosionTrigger>;
+  } else if (block.isFenceGate()) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<fenceGateExplosionTrigger>;
+  } else if (block.isTrapdoor() && &block != &Blocks::IRON_TRAPDOOR) {
+    e.onExplosionHit = &triggerOrDestroyExplosionHit<trapdoorExplosionTrigger>;
   } else if (block.isDoor() && &block != &Blocks::IRON_DOOR) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<doorExplosionTrigger>;
   } else if (&block == &Blocks::BELL) {

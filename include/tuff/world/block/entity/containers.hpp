@@ -16,6 +16,7 @@
 namespace tuff {
 
 class Item;
+class RecipeRegistry;
 class ServerPlayer;
 struct DispenserBlockEntity;
 struct HopperBlockEntity;
@@ -35,8 +36,14 @@ struct ContainerBlockEntity : BlockEntity {
   std::optional<std::string> lootTable;
   std::int64_t lootTableSeed = 0;
   std::optional<nbt::Tag> lockKey;
+  struct ActiveOpener {
+    int entityId = 0;
+    double interactionRange = 4.5;
+  };
   std::uint64_t modCount = 1;
   int openCount = 0;
+  double maxInteractionRange = 0.0;
+  std::vector<ActiveOpener> activeOpeners;
   std::vector<std::weak_ptr<HopperBlockEntity>> watchers;
 
   bool isLocked() const noexcept {
@@ -174,6 +181,10 @@ struct AbstractFurnaceBlockEntity final : ContainerBlockEntity {
   int cookingTimer = 0;
   int cookingTotalTime = 0;
   std::map<std::string, int> recipesUsed;
+  // 非持久化最近命中配方键（对应 AbstractFurnaceBlockEntity.quickCheck）。
+  std::string lastRecipeId;
+  // 可选自定义配方表覆盖（默认 nullptr 时使用 defaultRecipeRegistry()）。
+  const RecipeRegistry *recipeRegistryOverride = nullptr;
 };
 
 // 发射器/投掷器方块实体（固定 9 槽）。
@@ -187,8 +198,8 @@ struct DispenserBlockEntity final : ContainerBlockEntity {
     return t == BlockEntityType::Dispenser || t == BlockEntityType::Dropper;
   }
 
-  // 对应原版 DispenserBlockEntity.getRandomSlot：使用 World::random 进行蓄水池抽样选取非空槽。
-  int getRandomSlot(World &world) const;
+  // 对应原版 DispenserBlockEntity.getRandomSlot：先解包战利品表，再使用 World::random 蓄水池抽样选取非空槽。
+  int getRandomSlot(World &world);
   // 对应原版 DispenserBlockEntity.insertItem：优先合并进已有堆叠，其次放入首个空槽；返回剩余物品。
   ItemStack insertItem(World &world, const ItemStack &stack);
 };
@@ -285,11 +296,15 @@ ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
 int containerComparatorSignal(World &world, Pos pos, const BlockState &state);
 int trappedChestSignal(const World &world, Pos pos);
 void containerUpdateOpenCount(World &world, ContainerBlockEntity &entity,
-                              int delta);
+                              int delta, Entity *actor = nullptr,
+                              double interactionRange = 4.5);
 void containerUpdateOpenCount(World &world, const ResolvedContainerView &view,
-                              int delta);
+                              int delta, Entity *actor = nullptr,
+                              double interactionRange = 4.5);
 void containerUpdateOpenCount(World &world, Pos pos, const BlockState &state,
-                              int delta);
+                              int delta, Entity *actor = nullptr,
+                              double interactionRange = 4.5);
+void containerRecheckOpen(World &world, Pos pos, const BlockState &state);
 
 // 大箱子连接方向判定及各类容器的放置方块状态计算辅助函数。
 Direction chestConnectedDirection(const BlockState &state);
@@ -312,6 +327,7 @@ void chestAffectRemoval(World &world, Pos pos, const BlockState &state,
 BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
                             Direction direction, Pos neighborPos,
                             const BlockState &neighbor);
+void chestTick(World &world, Pos pos, const BlockState &state, Random &random);
 
 void barrelOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston);
@@ -379,6 +395,8 @@ void furnaceOnPlace(World &world, Pos pos, const BlockState &state,
                     const BlockState &oldState, bool movedByPiston);
 void furnaceAffectRemoval(World &world, Pos pos, const BlockState &state,
                           bool movedByPiston);
+std::vector<std::string> getFurnaceRecipesToAwardAndPopExperience(
+    World &world, AbstractFurnaceBlockEntity &furnace, Vec3 dropPos);
 void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
                             Vec3 dropPos);
 
@@ -420,7 +438,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
                              std::int64_t now);
 ResolvedContainerView resolveContainerView(World &world, Pos pos,
                                            bool ignoreBeingBlocked,
-                                           bool unpackLoot = true,
+                                           bool unpackLoot = false,
                                            ServerPlayer *opener = nullptr);
 
 } // namespace tuff

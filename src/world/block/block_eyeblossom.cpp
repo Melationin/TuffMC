@@ -4,6 +4,7 @@
 // 采样退化为「维度 + 游戏刻」判定，理由见 `block_eyeblossom.hpp`。
 
 #include "tuff/world/block/block_eyeblossom.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 
 #include <array>
@@ -170,6 +171,25 @@ void eyeblossomTick(World &world, Pos pos, const BlockState &state,
   }
 }
 
+
+// `EyeblossomBlock.entityInside`（`EyeblossomBlock.java:100-115`）：
+// 非和平模式下，蜜蜂接触具有 `#minecraft:bee_attractive`（且未含水）的眼花且尚未中毒时，
+// 施加 25 刻中毒效果。
+void eyeblossomEntityInside(World &world, Pos, const BlockState &state,
+                            Entity &entity) {
+  if (world.difficulty == Difficulty::Peaceful)
+    return;
+  if (!entity.isLiving() || entity.typeName() != "minecraft:bee")
+    return;
+  if (!world.hasTag(state, BlockTag::BeeAttractive) || waterloggedOf(state))
+    return;
+  if (state.is(Blocks::SUNFLOWER) && state.getView("half") != "upper")
+    return;
+  auto &bee = static_cast<LivingEntity &>(entity);
+  if (!bee.hasEffect(MobEffectId::Poison)) {
+    bee.addEffect(MobEffectInstance{MobEffectId::Poison, 25, 0});
+  }
+}
 
 // 属性采样：随机刻抽象、方块 `tick` 与 `updateShape` 都走这唯一一份实现。
 std::optional<bool> eyeblossomOpenIn(const World &world) {
