@@ -10,21 +10,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 namespace tuff {
 namespace {
 
-int javaMathRound(float value) noexcept {
-  if (std::isnan(value))
-    return 0;
-  const double floored = std::floor(static_cast<double>(value) + 0.5);
-  if (floored >= static_cast<double>(std::numeric_limits<int>::max()))
-    return std::numeric_limits<int>::max();
-  if (floored <= static_cast<double>(std::numeric_limits<int>::min()))
-    return std::numeric_limits<int>::min();
-  return static_cast<int>(floored);
-}
+using loot_detail::javaMathRound;
 
 std::string normalizeStorageId(std::string_view id) {
   if (id.find(':') == std::string_view::npos)
@@ -210,12 +200,8 @@ float NumberProvider::getFloat(LootContext &context) const {
     if (!world)
       return 0.0f;
     std::optional<Pos> pos;
-    if (context.params().origin) {
-      const Vec3 &o = *context.params().origin;
-      pos = Pos{static_cast<int>(std::floor(o.x)),
-                static_cast<int>(std::floor(o.y)),
-                static_cast<int>(std::floor(o.z))};
-    }
+    if (context.params().origin)
+      pos = loot_detail::containingBlockPos(*context.params().origin);
     return evaluateEnvironmentAttributeFloat(*world, pos, stringA_).value_or(0.0f);
   }
   case Kind::Unsupported:
@@ -251,11 +237,15 @@ int NumberProvider::getInt(LootContext &context) const {
         evaluateStorageNumeric(context, stringA_, parsedPath_.get());
     if (!tag)
       return 0;
-    return tag->isInteger() ? static_cast<int>(tag->asNumber())
-                            : static_cast<int>(tag->asReal());
+    // StorageValue uses boxed Number.intValue(), including truncation for reals.
+    if (tag->isLong())
+      return static_cast<std::int32_t>(static_cast<std::uint32_t>(tag->asNumber()));
+    if (tag->isInteger()) // Byte, Short, Int
+      return static_cast<std::int32_t>(tag->asNumber());
+    return loot_detail::javaFloorInt(std::trunc(tag->asReal())); // Float, Double
   }
   case Kind::Sum:
-    return static_cast<int>(std::floor(getFloat(context)));
+    return loot_detail::javaFloorInt(getFloat(context));
   case Kind::EnvironmentAttribute:
     return javaMathRound(getFloat(context));
   case Kind::Unsupported:
@@ -274,7 +264,7 @@ int IntRange::clamp(LootContext &context, int value) const {
     return std::max(min_->getInt(context), value);
   const int lo = min_->getInt(context);
   const int hi = max_->getInt(context);
-  return std::clamp(value, lo, hi);
+  return std::min(std::max(value, lo), hi);
 }
 
 bool IntRange::test(LootContext &context, int value) const {

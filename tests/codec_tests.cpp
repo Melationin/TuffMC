@@ -1003,30 +1003,40 @@ void testComponentNbtLenientDecode() {
     assert(slots[1].empty());
     assert(slots[2].is("minecraft:apple"));
   }
-  { // bundle_contents / charged_projectiles：条目位置保持不变，解码失败的条目留空
-    // （既有语义：`decodeStackList` 只在解码成功时 push_back，不压缩列表）。
-    nbt::Tag list = nbt::Tag::makeList(10);
+  { // bundle_contents / charged_projectiles：26.1 ItemStackTemplate 遇到未知物品 ID 必须解码失败
+    // （不再静默保留空条目，对齐 BundleContents.CODEC / ChargedProjectiles.CODEC）。
+    nbt::Tag badList = nbt::Tag::makeList(10);
     nbt::Tag bad = nbt_util::compoundTag();
     nbt_util::putTag(bad, "id", nbt_util::strTag("minecraft:no_such_item"));
     nbt_util::putTag(bad, "count", nbt_util::int32Tag(1));
-    list.asList().push_back(std::move(bad));
+    badList.asList().push_back(std::move(bad));
     nbt::Tag good = nbt_util::compoundTag();
     nbt_util::putTag(good, "id", nbt_util::strTag("minecraft:apple"));
     nbt_util::putTag(good, "count", nbt_util::int32Tag(2));
-    list.asList().push_back(std::move(good));
+    badList.asList().push_back(good);
+    {
+      nbt::Tag c = nbt_util::compoundTag();
+      nbt_util::putTag(c, "minecraft:bundle_contents", badList);
+      assert(!decodeWith(std::move(c)).hasValue());
+    }
+    {
+      nbt::Tag c = nbt_util::compoundTag();
+      nbt_util::putTag(c, "minecraft:charged_projectiles", std::move(badList));
+      assert(!decodeWith(std::move(c)).hasValue());
+    }
+    nbt::Tag validList = nbt::Tag::makeList(10);
+    validList.asList().push_back(std::move(good));
     nbt::Tag c = nbt_util::compoundTag();
-    nbt_util::putTag(c, "minecraft:bundle_contents", list);
-    nbt_util::putTag(c, "minecraft:charged_projectiles", list);
+    nbt_util::putTag(c, "minecraft:bundle_contents", validList);
+    nbt_util::putTag(c, "minecraft:charged_projectiles", std::move(validList));
     const auto r = decodeWith(std::move(c));
     assert(r.hasValue());
     const auto &bundle = r.value().components->bundleContents;
-    assert(bundle.size() == 2);
-    assert(bundle[0].empty());
-    assert(bundle[1].is("minecraft:apple") && bundle[1].count == 2);
+    assert(bundle.size() == 1);
+    assert(bundle[0].is("minecraft:apple") && bundle[0].count == 2);
     const auto &proj = r.value().components->chargedProjectiles;
-    assert(proj.size() == 2);
-    assert(proj[0].empty());
-    assert(proj[1].is("minecraft:apple"));
+    assert(proj.size() == 1);
+    assert(proj[0].is("minecraft:apple") && proj[0].count == 2);
   }
 }
 

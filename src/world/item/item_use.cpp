@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <numbers>
 
 namespace tuff {
@@ -55,6 +57,27 @@ BlockState copyMatchingProperties(const BlockState &from, const Block &to) {
       dst = dst.with(k, v);
   }
   return dst;
+}
+
+void giveOrDropStack(World &world, ServerPlayer *player, ItemStack stack) {
+  if (!player || stack.empty())
+    return;
+  const int accepted = player->onItemPickup ? player->onItemPickup(stack) : 0;
+  if (accepted < stack.count) {
+    stack.count -= std::max(0, accepted);
+    world.spawnItemAt(player->position, stack);
+  }
+}
+
+template <typename Real>
+int useCooldownTicks(Real seconds) {
+  if (!std::isfinite(seconds) || seconds <= 0)
+    return 0;
+  constexpr int maxTicks = std::numeric_limits<int>::max();
+  if (static_cast<double>(seconds) >= static_cast<double>(maxTicks) / 20.0)
+    return maxTicks;
+  const double ticks = static_cast<double>(seconds * Real{20});
+  return static_cast<int>(std::min(ticks, static_cast<double>(maxTicks)));
 }
 
 void consumeOrGiveRemainder(World &world, ItemStack &stack, ServerPlayer *player,
@@ -803,8 +826,8 @@ ItemUseResult bottleUse(World &world, const Item &, ItemStack &stack,
     --stack.count;
     if (stack.count <= 0)
       stack = std::move(filled);
-    else if (params.player && params.player->onItemPickup)
-      (void)params.player->onItemPickup(filled);
+    else
+      giveOrDropStack(world, params.player, std::move(filled));
   }
   result.outcome = InteractionOutcome::Success;
   return result;
@@ -848,8 +871,8 @@ ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
     --stack.count;
     if (stack.count <= 0) {
       stack = filled;
-    } else if (params.player && params.player->onItemPickup) {
-      (void)params.player->onItemPickup(filled);
+    } else {
+      giveOrDropStack(world, params.player, filled);
     }
   }
   result.outcome = InteractionOutcome::Success;
@@ -1743,7 +1766,8 @@ ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
   ItemUseResult result;
   constexpr int kDefaultCrossbowChargeTicks = 25;
   const int quickCharge = stack.enchantmentLevel("minecraft:quick_charge");
-  const int chargeTicks = std::max(0, kDefaultCrossbowChargeTicks - 5 * quickCharge);
+  const std::int64_t chargeTicks = std::max<std::int64_t>(
+      0, kDefaultCrossbowChargeTicks - 5 * static_cast<std::int64_t>(quickCharge));
   if (useTicks < chargeTicks ||
       (stack.components && !stack.components->chargedProjectiles.empty())) {
     return result;
@@ -1794,16 +1818,6 @@ ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
   ItemStack singleItem = stack;
   singleItem.count = 1;
 
-  auto giveOrDropOld = [&](const ItemStack &oldItem) {
-    if (oldItem.empty() || !params.player)
-      return;
-    const int accepted =
-        params.player->onItemPickup ? params.player->onItemPickup(oldItem) : 0;
-    if (accepted <= 0)
-      world.spawnItemAt(params.player->position, std::string(oldItem.id()),
-                        oldItem.count);
-  };
-
   if (params.swapEquipment) {
     const auto oldItem = params.swapEquipment(item.equipSlot(), singleItem);
     if (!oldItem) {
@@ -1816,7 +1830,7 @@ ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
     } else {
       if (!params.creative)
         --stack.count;
-      giveOrDropOld(*oldItem);
+      giveOrDropStack(world, params.player, *oldItem);
     }
     result.outcome = InteractionOutcome::Success;
     return result;
@@ -1835,7 +1849,7 @@ ItemUseResult equippableUse(World &world, const Item &item, ItemStack &stack,
     } else {
       if (!params.creative)
         --stack.count;
-      giveOrDropOld(oldItem);
+      giveOrDropStack(world, params.player, std::move(oldItem));
     }
     result.outcome = InteractionOutcome::Success;
     return result;
@@ -2238,20 +2252,15 @@ void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player) {
     return;
   if (stack.components) {
     if (stack.components->useCooldown) {
-      const float sec = stack.components->useCooldown->seconds;
-      const int ticks = static_cast<int>(sec * 20.0f);
+      const int ticks = useCooldownTicks(stack.components->useCooldown->seconds);
       if (ticks > 0)
         player->cooldowns.addCooldown(stack, ticks);
       return;
     }
     if (auto it = stack.components->extraComponents.find("minecraft:use_cooldown");
         it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      if (const nbt::Tag *secTag = nbt_util::getField(it->second, "seconds");
-          secTag && secTag->isNumeric()) {
-        const double sec = secTag->isInteger()
-                               ? static_cast<double>(secTag->asNumber())
-                               : secTag->asReal();
-        const int ticks = static_cast<int>(sec * 20.0);
+      if (auto seconds = nbt_util::getReal(it->second, "seconds")) {
+        const int ticks = useCooldownTicks(*seconds);
         if (ticks > 0)
           player->cooldowns.addCooldown(stack, ticks);
       }

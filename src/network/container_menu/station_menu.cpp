@@ -1231,8 +1231,8 @@ void Session::updateAnvilResult() {
       }
       int count = 0;
       for (; repairAmount > 0 && count < addition.count; ++count) {
-        result =
-            withItemDamage(std::move(result), result.damageValue() - repairAmount);
+        const int resultDamage = result.damageValue() - repairAmount;
+        result = withItemDamage(std::move(result), resultDamage);
         ++price;
         repairAmount = std::min(result.damageValue(), maxDmg / 4);
       }
@@ -1247,12 +1247,17 @@ void Session::updateAnvilResult() {
 
       if (result.isDamageableItem() && !usingBook) {
         const int maxDmg = result.maxDamage();
-        const int remaining1 = input.maxDamage() - input.damageValue();
-        const int remaining2 = addition.maxDamage() - addition.damageValue();
-        const int additional = remaining2 + maxDmg * 12 / 100;
-        const int remaining = remaining1 + additional;
-        const int resultDamage = std::max(0, maxDmg - remaining);
-        if (resultDamage < result.damageValue()) {
+        const int maxDmgA = input.maxDamage();
+        const int maxDmgB = addition.maxDamage();
+        const int damageA = std::clamp(input.damageValue(), 0, maxDmgA);
+        const int damageB = std::clamp(addition.damageValue(), 0, maxDmgB);
+        const std::int64_t remA = std::int64_t{maxDmgA} - damageA;
+        const std::int64_t remB = std::int64_t{maxDmgB} - damageB;
+        const std::int64_t bonus = std::int64_t{maxDmg} * 12 / 100;
+        const auto newDamage =
+            std::clamp<std::int64_t>(maxDmg - (remA + remB + bonus), 0, maxDmg);
+        if (newDamage < damageA) {
+          const int resultDamage = static_cast<int>(newDamage);
           result = withItemDamage(std::move(result), resultDamage);
           price += 2;
         }

@@ -3868,12 +3868,19 @@ void awardFurnaceXpAndClear(World &world, AbstractFurnaceBlockEntity &furnace,
     if (amount <= 0)
       continue;
     const float xpPerCraft = recipes.cookingRecipeExperience(recipeId);
-    const double total =
-        static_cast<double>(amount) * static_cast<double>(xpPerCraft);
-    int xpReward = static_cast<int>(std::floor(total));
-    const double frac = total - std::floor(total);
-    if (frac != 0.0 && world.random.nextFloat() < static_cast<float>(frac))
-      ++xpReward;
+    const float total = static_cast<float>(amount) * xpPerCraft;
+    if (!(total > 0.0f))
+      continue;
+    constexpr int maxReward = std::numeric_limits<int>::max();
+    int xpReward = maxReward;
+    // Comparing as doubles keeps INT_MAX exact at the conversion boundary.
+    if (static_cast<double>(total) < maxReward) {
+      const float floored = std::floor(total);
+      xpReward = static_cast<int>(floored);
+      const float fraction = total - floored;
+      if (fraction != 0.0f && world.random.nextFloat() < fraction)
+        ++xpReward;
+    }
     const int cx = static_cast<int>(std::floor(dropPos.x)) >> 4;
     const int cz = static_cast<int>(std::floor(dropPos.z)) >> 4;
     if (xpReward > 0 && world.isChunkLoaded(cx, cz)) {

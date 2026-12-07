@@ -7,14 +7,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace tuff {
 namespace {
+
+constexpr std::size_t kMaxShapelessIngredients = 9;
 
 std::string normalizeId(std::string_view raw) {
   std::string s(raw);
@@ -358,6 +363,19 @@ bool parseIngredientNode(const picojson::value &node, RecipeIngredient &out,
   return false;
 }
 
+bool parseBoundedInteger(const picojson::value &node, int min, int max,
+                        int &out) {
+  if (!node.is<double>())
+    return false;
+  const double value = node.get<double>();
+  if (!std::isfinite(value) || value < min || value > max ||
+      std::trunc(value) != value) {
+    return false;
+  }
+  out = static_cast<int>(value);
+  return true;
+}
+
 bool parseResultNode(const picojson::value &node, ItemStack &out,
                      std::string &err) {
   if (node.is<std::string>()) {
@@ -381,13 +399,8 @@ bool parseResultNode(const picojson::value &node, ItemStack &out,
   }
   int count = 1;
   if (const auto countIt = obj.find("count"); countIt != obj.end()) {
-    if (!countIt->second.is<double>()) {
-      err = "result count is not numeric";
-      return false;
-    }
-    count = static_cast<int>(countIt->second.get<double>());
-    if (count < 1 || count > 99) {
-      err = "result count out of range";
+    if (!parseBoundedInteger(countIt->second, 1, 99, count)) {
+      err = "result count must be an integer in [1, 99]";
       return false;
     }
   }
@@ -402,22 +415,19 @@ bool parseResultNode(const picojson::value &node, ItemStack &out,
 
 bool parseMaterialCount(const picojson::value &node, int &outMin, int &outMax) {
   if (node.is<double>()) {
-    const int v = static_cast<int>(node.get<double>());
-    outMin = v;
-    outMax = v;
+    if (!parseBoundedInteger(node, 1, 8, outMin))
+      return false;
+    outMax = outMin;
     return true;
   }
-  if (node.is<picojson::object>()) {
-    const auto &obj = node.get<picojson::object>();
-    outMin = 1;
-    outMax = 8;
-    if (const auto it = obj.find("min"); it != obj.end() && it->second.is<double>())
-      outMin = static_cast<int>(it->second.get<double>());
-    if (const auto it = obj.find("max"); it != obj.end() && it->second.is<double>())
-      outMax = static_cast<int>(it->second.get<double>());
-    return outMin <= outMax;
-  }
-  return false;
+  if (!node.is<picojson::object>())
+    return false;
+  const auto &obj = node.get<picojson::object>();
+  const auto minIt = obj.find("min");
+  const auto maxIt = obj.find("max");
+  return minIt != obj.end() && maxIt != obj.end() &&
+         parseBoundedInteger(minIt->second, 1, 8, outMin) &&
+         parseBoundedInteger(maxIt->second, 1, 8, outMax) && outMin <= outMax;
 }
 
 bool shrinkPattern(const std::vector<std::string> &rawLines,
@@ -527,22 +537,27 @@ tryRepairItem(const std::vector<const ItemStack *> &nonEmpty) {
   const ItemStack &second = *nonEmpty[1];
   const Item *itemDef = first.item();
   if (!itemDef || second.item() != itemDef || first.count != 1 ||
-      second.count != 1 || !first.isDamageableItem() ||
-      !second.isDamageableItem()) {
+      second.count != 1 || !itemHasComponent(first, "minecraft:max_damage") ||
+      !itemHasComponent(second, "minecraft:max_damage") ||
+      !itemHasComponent(first, "minecraft:damage") ||
+      !itemHasComponent(second, "minecraft:damage")) {
     return std::nullopt;
   }
-  const int maxDmg = std::max(first.maxDamage(), second.maxDamage());
-  if (maxDmg <= 0)
-    return std::nullopt;
-  const int rem1 = maxDmg - first.damageValue();
-  const int rem2 = maxDmg - second.damageValue();
-  const int rem = rem1 + rem2 + maxDmg * 5 / 100;
-  const int newDmg = std::max(maxDmg - rem, 0);
+  const std::int64_t maxA = first.maxDamage();
+  const std::int64_t maxB = second.maxDamage();
+  const std::int64_t maxOut = std::max(maxA, maxB);
+  const auto remA = std::max<std::int64_t>(0, maxA - first.damageValue());
+  const auto remB = std::max<std::int64_t>(0, maxB - second.damageValue());
+  const std::int64_t bonus = maxOut * 5 / 100;
+  const std::int64_t combined = remA + remB + bonus;
+  const auto newDamage =
+      std::clamp<std::int64_t>(maxOut - combined, 0, maxOut);
 
   ItemStack result = itemStack(*itemDef, 1);
   ItemComponentData comp;
-  if (newDmg > 0)
-    comp.damage = newDmg;
+  if (maxOut != itemDef->maxDamage())
+    comp.maxDamage = static_cast<int>(maxOut);
+  comp.damage = static_cast<int>(newDamage);
   auto preserveCurse = [&](std::string_view enchId) {
     if (enchId != "minecraft:binding_curse" &&
         enchId != "minecraft:vanishing_curse") {
@@ -964,7 +979,14 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
   picojson::value rootVal;
   std::string jsonErr;
   const char *it = jsonText.data();
-  picojson::parse(rootVal, it, it + jsonText.size(), &jsonErr);
+  try {
+    picojson::parse(rootVal, it, it + jsonText.size(), &jsonErr);
+  } catch (const std::overflow_error &) {
+    ++diagnostics_.parseErrors;
+    outError = "JSON number overflow";
+    diagnostics_.errors.push_back(std::string(recipeId) + ": " + outError);
+    return false;
+  }
   if (!jsonErr.empty() || !rootVal.is<picojson::object>()) {
     ++diagnostics_.parseErrors;
     outError = jsonErr.empty() ? "recipe root is not a JSON object" : jsonErr;
@@ -1070,10 +1092,17 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
       diagnostics_.errors.push_back(normId + ": " + outError);
       return false;
     }
+    const auto &ingredients = ingIt->second.get<picojson::array>();
+    if (ingredients.empty() || ingredients.size() > kMaxShapelessIngredients) {
+      ++diagnostics_.parseErrors;
+      outError = "shapeless recipe must have 1 to 9 ingredients";
+      diagnostics_.errors.push_back(normId + ": " + outError);
+      return false;
+    }
     CraftingRecipe rec;
     rec.id = normId;
     rec.kind = RecipeKind::CraftingShapeless;
-    for (const auto &el : ingIt->second.get<picojson::array>()) {
+    for (const auto &el : ingredients) {
       RecipeIngredient ing;
       if (!parseIngredientNode(el, ing, outError)) {
         ++diagnostics_.parseErrors;
@@ -1391,14 +1420,25 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
     else
       rec.kind = RecipeKind::CampfireCooking;
     rec.cookingTime = (rec.kind == RecipeKind::Smelting) ? 200 : 100;
-    if (const auto expIt = root.find("experience");
-        expIt != root.end() && expIt->second.is<double>()) {
-      rec.experience = static_cast<float>(expIt->second.get<double>());
+    if (const auto expIt = root.find("experience"); expIt != root.end()) {
+      if (!expIt->second.is<double>())
+        return failParse("invalid experience");
+      const double experience = expIt->second.get<double>();
+      if (!std::isfinite(experience) || experience < 0 ||
+          experience > std::numeric_limits<float>::max()) {
+        return failParse("invalid experience");
+      }
+      rec.experience = static_cast<float>(experience);
     }
-    if (const auto timeIt = root.find("cookingtime");
-        timeIt != root.end() && timeIt->second.is<double>()) {
-      rec.cookingTime =
-          std::max(1, static_cast<int>(timeIt->second.get<double>()));
+    if (const auto timeIt = root.find("cookingtime"); timeIt != root.end()) {
+      if (!timeIt->second.is<double>())
+        return failParse("invalid cookingtime");
+      const double cookingTime = timeIt->second.get<double>();
+      if (!std::isfinite(cookingTime) || cookingTime < 0 ||
+          cookingTime > std::numeric_limits<int>::max()) {
+        return failParse("invalid cookingtime");
+      }
+      rec.cookingTime = std::max(1, static_cast<int>(cookingTime));
     }
     if (!parseIngredientNode(ingIt->second, rec.ingredient, outError) ||
         !parseResultNode(resIt->second, rec.result, outError)) {
@@ -1527,10 +1567,11 @@ bool RecipeRegistry::load(const std::filesystem::path &dir) {
 std::optional<CraftingRecipeMatch>
 RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
                               std::span<const ItemStack> slots) const {
-  if (gridWidth <= 0 || gridHeight <= 0 ||
-      slots.size() < static_cast<std::size_t>(gridWidth * gridHeight)) {
+  if (gridWidth <= 0 || gridHeight <= 0 || gridWidth > 3 || gridHeight > 3)
     return std::nullopt;
-  }
+  const auto gridSize = static_cast<std::size_t>(gridWidth * gridHeight);
+  if (slots.size() < gridSize)
+    return std::nullopt;
 
   std::vector<const ItemStack *> nonEmpty;
   int minX = gridWidth;
@@ -1556,8 +1597,7 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
   const int subW = maxX - minX + 1;
   const int subH = maxY - minY + 1;
   const int ingCount = static_cast<int>(nonEmpty.size());
-  const std::span<const ItemStack> activeSlots =
-      slots.first(static_cast<std::size_t>(gridWidth * gridHeight));
+  const std::span<const ItemStack> activeSlots = slots.first(gridSize);
 
   for (const CraftingRecipe &rec : craftingRecipes_) {
     switch (rec.kind) {
@@ -1571,7 +1611,8 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
       break;
     }
     case RecipeKind::CraftingShapeless: {
-      if (ingCount != rec.ingredientCount)
+      if (rec.shapelessIngredients.size() != nonEmpty.size() ||
+          nonEmpty.size() > std::numeric_limits<std::uint16_t>::digits)
         break;
       if (matchShapelessRecursive(rec.shapelessIngredients, 0, nonEmpty, 0))
         return CraftingRecipeMatch{rec.id, rec.result, false, rec.kind};

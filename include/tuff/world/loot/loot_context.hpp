@@ -15,10 +15,30 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace tuff {
+
+namespace loot_detail {
+std::int32_t javaFloorInt(double value) noexcept;
+Pos containingBlockPos(const Vec3 &position) noexcept;
+
+inline std::int32_t javaMathRound(float value) noexcept {
+  return javaFloorInt(static_cast<double>(value) + 0.5);
+}
+
+constexpr std::int32_t wrapAdd32(std::int32_t a, std::int32_t b) noexcept {
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(a) +
+                                   static_cast<std::uint32_t>(b));
+}
+
+constexpr std::int32_t wrapMul32(std::int32_t a, std::int32_t b) noexcept {
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(a) *
+                                   static_cast<std::uint32_t>(b));
+}
+} // namespace loot_detail
 
 class BlockEntity;
 class Entity;
@@ -48,7 +68,7 @@ public:
       : storage_(source) {}
   explicit LootRng(Random *legacy) noexcept : storage_(legacy) {}
   explicit LootRng(RandomSequences::DirtyMarkingRandomSource ownedSeq) noexcept
-      : storage_(ownedSeq) {}
+      : storage_(std::move(ownedSeq)) {}
   explicit LootRng(worldgen::LegacyRandomSource ownedLegacy) noexcept
       : storage_(ownedLegacy) {}
   explicit LootRng(worldgen::XoroshiroRandomSource ownedXoro) noexcept
@@ -118,6 +138,7 @@ struct LootParams {
 class LootContext {
 public:
   static constexpr std::size_t kInlineVisitedCapacity = 32;
+  static constexpr std::size_t kMaxLootTableNestingDepth = 64;
 
   class Builder {
   public:
@@ -149,7 +170,7 @@ public:
     LootContext create(std::optional<std::string_view> randomSequenceKey = {}) const;
 
   private:
-    const LootParams &params_;
+    LootParams params_;
     std::optional<std::int64_t> seedOverride_;
     worldgen::RandomSource *randomSourceOverride_ = nullptr;
     Random *legacyRandomOverride_ = nullptr;
@@ -158,7 +179,7 @@ public:
 
   LootContext(const LootParams &params, LootRng rng,
               const LootTableRegistry *registry = nullptr) noexcept
-      : params_(params), rng_(rng), registry_(registry) {}
+      : params_(params), rng_(std::move(rng)), registry_(registry) {}
 
   const LootParams &params() const noexcept { return params_; }
   World *world() const noexcept { return params_.world; }
@@ -189,7 +210,7 @@ public:
   }
 
 private:
-  const LootParams &params_;
+  LootParams params_;
   LootRng rng_;
   const LootTableRegistry *registry_ = nullptr;
   std::array<const LootTable *, kInlineVisitedCapacity> inlineVisited_{};

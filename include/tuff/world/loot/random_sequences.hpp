@@ -11,27 +11,40 @@
 #include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace tuff {
 
 /// 单个命名随机序列（对应 `net.minecraft.world.RandomSequence`）。
 class RandomSequence {
 public:
-  explicit RandomSequence(worldgen::XoroshiroRandomSource source) noexcept
-      : source_(std::move(source)) {}
+  explicit RandomSequence(worldgen::XoroshiroRandomSource source)
+      : source_(std::make_shared<worldgen::XoroshiroRandomSource>(
+            std::move(source))) {}
 
   RandomSequence(std::int64_t seed, std::string_view key)
-      : source_(createSequence(seed, std::optional<std::string_view>(key))) {}
+      : RandomSequence(seed, std::optional<std::string_view>(key)) {}
 
   RandomSequence(std::int64_t seed, std::optional<std::string_view> key)
-      : source_(createSequence(seed, key)) {}
+      : RandomSequence(createSequence(seed, key)) {}
+
+  RandomSequence(const RandomSequence &other) : RandomSequence(other.random()) {}
+  RandomSequence &operator=(const RandomSequence &other) {
+    if (this != &other)
+      *this = RandomSequence(other);
+    return *this;
+  }
+  RandomSequence(RandomSequence &&) noexcept = default;
+  RandomSequence &operator=(RandomSequence &&) noexcept = default;
 
   /// 对应 `RandomSequence.seedForKey(Identifier)`：
   /// 计算规范化 Identifier 字符串的 UTF-8 MD5（大端高低 64 位）。
@@ -41,13 +54,14 @@ public:
   static worldgen::XoroshiroRandomSource
   createSequence(std::int64_t seed, std::optional<std::string_view> key) noexcept;
 
-  worldgen::XoroshiroRandomSource &random() noexcept { return source_; }
+  worldgen::XoroshiroRandomSource &random() noexcept { return *source_; }
   const worldgen::XoroshiroRandomSource &random() const noexcept {
-    return source_;
+    return *source_;
   }
 
 private:
-  worldgen::XoroshiroRandomSource source_;
+  friend class RandomSequences;
+  std::shared_ptr<worldgen::XoroshiroRandomSource> source_;
 };
 
 /// 26.1 `data/minecraft/random_sequences.dat` SavedData 路径（对应
@@ -64,9 +78,10 @@ public:
   /// 对应 `RandomSequences.DirtyMarkingRandomSource`：每次消耗随机流时标记容器为脏。
   class DirtyMarkingRandomSource final : public worldgen::RandomSource {
   public:
-    DirtyMarkingRandomSource(RandomSequences *owner,
-                             worldgen::XoroshiroRandomSource *random) noexcept
-        : owner_(owner), random_(random) {}
+    DirtyMarkingRandomSource(
+        std::shared_ptr<worldgen::XoroshiroRandomSource> random,
+        std::weak_ptr<bool> dirtyFlag) noexcept
+        : random_(std::move(random)), dirtyFlag_(std::move(dirtyFlag)) {}
 
     worldgen::PositionalRandomFactory forkPositional() override;
     void setSeed(std::int64_t seed) override;
@@ -79,24 +94,28 @@ public:
     double nextGaussian() override;
     void consumeCount(int rounds) override;
 
-    worldgen::XoroshiroRandomSource *inner() noexcept { return random_; }
+    worldgen::XoroshiroRandomSource *inner() noexcept { return random_.get(); }
     const worldgen::XoroshiroRandomSource *inner() const noexcept {
-      return random_;
+      return random_.get();
     }
 
   private:
     void markDirty() noexcept {
-      if (owner_)
-        owner_->setDirty();
+      if (const auto dirty = dirtyFlag_.lock())
+        *dirty = true;
     }
 
-    RandomSequences *owner_ = nullptr;
-    worldgen::XoroshiroRandomSource *random_ = nullptr;
+    std::shared_ptr<worldgen::XoroshiroRandomSource> random_;
+    std::weak_ptr<bool> dirtyFlag_;
   };
 
   RandomSequences();
   RandomSequences(std::int32_t salt, bool includeWorldSeed,
                   bool includeSequenceId);
+  RandomSequences(const RandomSequences &other);
+  RandomSequences &operator=(const RandomSequences &other);
+  RandomSequences(RandomSequences &&) = default;
+  RandomSequences &operator=(RandomSequences &&) = default;
 
   /// 从 `data/minecraft/random_sequences.dat` 加载；文件不存在时返回默认空容器。
   /// 若 DataVersion != 4786 或 NBT 结构畸形则抛出 `nbt::Error`。
@@ -136,9 +155,10 @@ public:
     }
   }
 
-  /// `dirty()` / `setDirty()` / `clearDirty()` 与 `saveIfDirty(path)` 均继承自
-  /// `SavedData`：仅当 dirty 为真时写入 gzip NBT 文件，保留未知顶层字段并更新 `data`，
-  /// 写入成功后清除 dirty 标志并返回 true。
+  bool dirty() const noexcept;
+  void setDirty(bool value = true) noexcept;
+  void clearDirty() noexcept { setDirty(false); }
+  bool saveIfDirty(const std::filesystem::path &path);
 
   /// 序列化为完整 26.1 SavedData 根文档（DataVersion = 4786）。
   nbt::RootTag toNbt() const;
@@ -152,11 +172,12 @@ private:
   RandomSequence createSequence(std::string_view normalizedKey,
                                 std::int64_t worldSeed, std::int32_t salt,
                                 bool includeWorldSeed,
-                                bool includeSequenceId) const noexcept;
+                                bool includeSequenceId) const;
 
   std::int32_t salt_ = 0;
   bool includeWorldSeed_ = true;
   bool includeSequenceId_ = true;
+  std::shared_ptr<bool> dirtyFlag_ = std::make_shared<bool>(false);
   std::map<std::string, RandomSequence, std::less<>> sequences_;
 };
 

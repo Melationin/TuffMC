@@ -1,11 +1,20 @@
+#include "tuff/world/block/entity/containers.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/recipe.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -104,6 +113,141 @@ void testCrafting2x2And3x3ShapedShapelessAndMirror() {
     assert(m && m->result.id() == "minecraft:wooden_pickaxe" &&
            m->result.count == 1);
   }
+}
+
+void testRecipeNumericBounds() {
+  RecipeRegistry reg;
+  std::string err;
+  const std::string cooking =
+      R"({"type":"minecraft:smelting","ingredient":"minecraft:raw_iron","result":{"id":"minecraft:iron_ingot")";
+  for (std::string_view invalid : {"0", "100", "1.5", "1e100", "1e309"}) {
+    const std::string json =
+        cooking + R"(,"count":)" + std::string(invalid) + "}}";
+    assert(!reg.loadSingleJson("test_count", json, err));
+  }
+  for (std::string_view invalid :
+       {R"("cookingtime":-1)", R"("cookingtime":2147483648)",
+        R"("cookingtime":1e309)", R"("experience":-0.1)",
+        R"("experience":1e100)", R"("experience":1e309)"}) {
+    const std::string json = cooking + "}," + std::string(invalid) + "}";
+    assert(!reg.loadSingleJson("test_cooking", json, err));
+  }
+  assert(reg.cookingRecipeCount() == 0);
+  assert(reg.loadSingleJson(
+      "test_cooking_limits",
+      cooking + R"(,"count":99},"cookingtime":2147483647,"experience":0})", err));
+  const CookingRecipe &recipe = reg.cookingRecipes().front();
+  assert(recipe.result.count == 99 &&
+         recipe.cookingTime == std::numeric_limits<int>::max() &&
+         recipe.experience == 0.0f);
+  assert(reg.loadSingleJson("test_zero_cooking_time",
+                            cooking + R"(},"cookingtime":0})", err));
+  assert(reg.cookingRecipes().back().cookingTime == 1);
+
+  const std::string transmute =
+      R"({"type":"minecraft:crafting_transmute","input":"minecraft:oak_log","material":"minecraft:stick","result":"minecraft:oak_planks","material_count":)";
+  for (std::string_view invalid :
+       {"0", "9", "1.5", "2147483647", R"({"min":1,"max":2147483647})",
+        R"({"min":8,"max":1})", R"({"min":1,"max":"8"})", R"({"min":1})"}) {
+    assert(!reg.loadSingleJson("test_material_count",
+                               transmute + std::string(invalid) + "}", err));
+  }
+  assert(reg.craftingRecipeCount() == 0);
+  assert(reg.loadSingleJson("test_material_range",
+                            transmute + R"({"min":1,"max":8}})", err));
+  std::array<ItemStack, 9> grid;
+  grid.fill(itemStack("minecraft:stick"));
+  grid.front() = itemStack("minecraft:oak_log");
+  const auto match = reg.matchCrafting(3, 3, grid);
+  assert(match && match->kind == RecipeKind::CraftingTransmute);
+}
+
+void testCraftingGridAndShapelessBounds() {
+  RecipeRegistry reg;
+  std::string err;
+  const std::string shapeless =
+      R"({"type":"minecraft:crafting_shapeless","result":"minecraft:oak_planks","ingredients":[)";
+  assert(!reg.loadSingleJson("test_empty_shapeless", shapeless + "]}", err));
+  std::string ingredients = R"("minecraft:stick")";
+  for (int i = 1; i < 9; ++i)
+    ingredients += R"(,"minecraft:stick")";
+  assert(!reg.loadSingleJson("test_oversized_shapeless",
+                             shapeless + ingredients + R"(,"minecraft:stick"]})",
+                             err));
+  assert(reg.loadSingleJson("test_full_shapeless",
+                            shapeless + ingredients + "]}", err));
+  std::array<ItemStack, 9> grid;
+  grid.fill(itemStack("minecraft:stick"));
+  assert(reg.matchCrafting(3, 3, grid));
+  assert(!reg.matchCrafting(std::numeric_limits<int>::max(), 2, grid));
+  assert(!reg.matchCrafting(2, std::numeric_limits<int>::max(), grid));
+  assert(!reg.matchCrafting(0, 3, grid));
+  assert(!reg.matchCrafting(3, 3, std::span<const ItemStack>(grid).first(8)));
+
+  assert(reg.loadSingleJson("test_single_shapeless",
+                            shapeless + R"("minecraft:stick"]})", err));
+  grid.fill(ItemStack{});
+  grid.front() = itemStack("minecraft:stick");
+  assert(reg.matchCrafting(1, 1, grid));
+  assert(!reg.matchCrafting(4, 1, grid));
+  assert(!reg.matchCrafting(1, 4, grid));
+}
+
+void testCraftingRepairCustomDurability() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+  ItemComponentData first;
+  first.maxDamage = 1'000'000'000;
+  first.damage = 900'000'000;
+  first.unbreakable = true;
+  ItemComponentData second;
+  second.maxDamage = 2'000'000'000;
+  second.damage = 1'900'000'000;
+  const ItemStack sword = itemStack("minecraft:iron_sword");
+  std::array<ItemStack, 2> grid{withItemComponents(sword, first),
+                                withItemComponents(sword, second)};
+  const auto match = reg.matchCrafting(2, 1, grid);
+  assert(match && match->repairSpecial && match->result.components);
+  assert(match->result.components->maxDamage == 2'000'000'000);
+  assert(match->result.damageValue() == 1'700'000'000);
+  assert(!match->result.isUnbreakable());
+
+  for (std::string_view component : {"minecraft:max_damage", "minecraft:damage"}) {
+    ItemComponentData removed = second;
+    removed.markComponentRemoved(component);
+    grid[1] = withItemComponents(sword, std::move(removed));
+    assert(!reg.matchCrafting(2, 1, grid));
+  }
+
+  second.damage = 0;
+  grid.fill(withItemComponents(sword, second));
+  const auto undamaged = reg.matchCrafting(2, 1, grid);
+  assert(undamaged && undamaged->result.maxDamage() == 2'000'000'000);
+  assert(undamaged->result.damageValue() == 0);
+}
+
+void testFurnaceExperiencePayout() {
+  const RecipeRegistry &reg = defaultRecipeRegistry();
+  const auto checkPayout = [&](std::string_view ingredient, int count,
+                              int expectedXp) {
+    const auto *recipe =
+        reg.matchCooking(RecipeKind::Smelting, itemStack(ingredient));
+    assert(recipe);
+    World world;
+    world.loadChunk(0, 0);
+    AbstractFurnaceBlockEntity furnace(BlockEntityType::Furnace, Pos{0, 64, 0});
+    furnace.recipesUsed[recipe->id] = count;
+    awardFurnaceXpAndClear(world, furnace, Vec3{0.5, 64.0, 0.5});
+    assert(furnace.recipesUsed.empty());
+    assert(world.entities.size() == 1);
+    const auto *orb =
+        dynamic_cast<const ExperienceOrb *>(world.entities.front().get());
+    assert(orb && orb->xpValue == expectedXp);
+  };
+
+  // Converting the amount to float first drops two crafts at this magnitude.
+  checkPayout("minecraft:raw_iron", 33'554'434, 23'488'102);
+  checkPayout("minecraft:ancient_debris", std::numeric_limits<int>::max(),
+              std::numeric_limits<int>::max());
 }
 
 void testRemaindersTransmuteImbueAndRepairSpecial() {
@@ -654,6 +798,10 @@ void testFireworksAndMapExtending() {
 int main() {
   testAll1515OfficialRecipesLoad();
   testCrafting2x2And3x3ShapedShapelessAndMirror();
+  testRecipeNumericBounds();
+  testCraftingGridAndShapelessBounds();
+  testCraftingRepairCustomDurability();
+  testFurnaceExperiencePayout();
   testRemaindersTransmuteImbueAndRepairSpecial();
   testCookingLookups();
   testStonecuttingAndSmithing();

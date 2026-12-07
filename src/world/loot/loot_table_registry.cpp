@@ -1,6 +1,17 @@
-#include "tuff/world/loot/loot_table_registry.hpp"
-
+// Keep picojson's integer-preserving representation local to the loot decoder.
+#define picojson loot_picojson
+#ifndef PICOJSON_USE_INT64
+#define PICOJSON_USE_INT64
+#define TUFF_LOOT_LOCAL_PICOJSON_INT64
+#endif
 #include "picojson.h"
+#undef picojson
+#ifdef TUFF_LOOT_LOCAL_PICOJSON_INT64
+#undef PICOJSON_USE_INT64
+#undef TUFF_LOOT_LOCAL_PICOJSON_INT64
+#endif
+
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/string_reader.hpp"
 #include "tuff/world/block/block.hpp"
@@ -9,15 +20,148 @@
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <zlib.h>
 
 namespace tuff {
 namespace {
+
+namespace picojson = loot_picojson;
+
+// picojson preserves plain int64 literals. Normalize integral decimal and
+// exponent forms from their digits, before double rounding can change them.
+std::optional<std::int64_t> parseIntegralDecimal(std::string_view token) {
+  const auto exponentPos = token.find_first_of("eE");
+  const auto significand = token.substr(0, exponentPos);
+  const auto point = significand.find('.');
+  if (exponentPos == token.npos && point == token.npos)
+    return std::nullopt;
+
+  std::string digits(significand);
+  std::int64_t shift = 0;
+  if (point != token.npos) {
+    shift = -static_cast<std::int64_t>(significand.size() - point - 1);
+    digits.erase(point, 1);
+  }
+  const auto firstNonzero = digits.find_first_not_of("-0");
+  if (firstNonzero == digits.npos)
+    return 0;
+  const std::size_t signLength = digits.front() == '-' ? 1 : 0;
+  digits.erase(signLength, firstNonzero - signLength);
+  while (digits.back() == '0') {
+    digits.pop_back();
+    ++shift;
+  }
+
+  std::int64_t exponent = 0;
+  if (exponentPos != token.npos) {
+    auto exponentText = token.substr(exponentPos + 1);
+    if (exponentText.starts_with('+'))
+      exponentText.remove_prefix(1);
+    const char *end = exponentText.data() + exponentText.size();
+    const auto parsed = std::from_chars(exponentText.data(), end, exponent);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+      return std::nullopt;
+  }
+  if ((shift > 0 && exponent > std::numeric_limits<std::int64_t>::max() - shift) ||
+      (shift < 0 && exponent < std::numeric_limits<std::int64_t>::min() - shift))
+    return std::nullopt;
+  const auto zeros = exponent + shift;
+  if (zeros < 0 || zeros > 18 ||
+      digits.size() > 20 - static_cast<std::size_t>(zeros))
+    return std::nullopt;
+  digits.append(static_cast<std::size_t>(zeros), '0');
+
+  std::int64_t value = 0;
+  const char *end = digits.data() + digits.size();
+  const auto parsed = std::from_chars(digits.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    return std::nullopt;
+  return value;
+}
+
+class LootJsonParseContext : public picojson::default_parse_context {
+public:
+  using Input = picojson::input<const char *>;
+
+  LootJsonParseContext(picojson::value &out, const char *end)
+      : picojson::default_parse_context(&out), end_(end) {}
+
+  bool parse(Input &input) {
+    input.skip_ws();
+    const int first = input.getc();
+    input.ungetc();
+    const bool number = first == '-' || (first >= '0' && first <= '9');
+    const char *start = number ? input.cur() - 1 : nullptr;
+    if (!picojson::_parse(*this, input))
+      return false;
+    if (start && !out_->is<std::int64_t>()) {
+      auto token = std::string_view(start, static_cast<std::size_t>(end_ - start));
+      token = token.substr(0, token.find_first_not_of("0123456789.eE+-"));
+      if (const auto integer = parseIntegralDecimal(token))
+        *out_ = picojson::value(*integer);
+    }
+    return true;
+  }
+
+  bool parse_array_item(Input &input, std::size_t) {
+    auto &array = out_->get<picojson::array>();
+    return LootJsonParseContext(array.emplace_back(), end_).parse(input);
+  }
+
+  bool parse_object_item(Input &input, const std::string &key) {
+    auto &object = out_->get<picojson::object>();
+    return LootJsonParseContext(object[key], end_).parse(input);
+  }
+
+private:
+  const char *end_;
+};
+
+double jsonNumberAsDouble(const picojson::value &value) {
+  // picojson's get<double>() converts the stored integer in place.
+  return value.is<std::int64_t>() ? static_cast<double>(value.get<std::int64_t>())
+                                  : value.get<double>();
+}
+
+std::optional<std::int64_t> parseJsonInt64(const picojson::value &value) {
+  // Only exact, in-range literals are stored as int64_t by the parser.
+  if (!value.is<std::int64_t>())
+    return std::nullopt;
+  return value.get<std::int64_t>();
+}
+
+std::optional<std::int32_t> parseJsonInt32(const picojson::value &value) {
+  const auto integer = parseJsonInt64(value);
+  if (!integer || *integer < std::numeric_limits<std::int32_t>::min() ||
+      *integer > std::numeric_limits<std::int32_t>::max())
+    return std::nullopt;
+  return static_cast<std::int32_t>(*integer);
+}
+
+template <auto Parse = parseJsonInt32, typename Field>
+bool parseOptionalJsonInteger(const picojson::object &object, const char *name,
+                              Field &out, std::string &error) {
+  const auto it = object.find(name);
+  if (it == object.end())
+    return true;
+  const auto integer = Parse(it->second);
+  if (!integer) {
+    error = std::string("'") + name + "' must be a signed " +
+            (sizeof(*integer) == 8 ? "64" : "32") + "-bit integer";
+    return false;
+  }
+  out = *integer;
+  return true;
+}
 
 bool isValidIdentifier(std::string &id) {
   if (id.find(':') == std::string::npos)
@@ -330,7 +474,7 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
 bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
                              std::string &error) {
   if (v.is<double>()) {
-    out = NumberProvider::constant(static_cast<float>(v.get<double>()));
+    out = NumberProvider::constant(static_cast<float>(jsonNumberAsDouble(v)));
     return true;
   }
   if (!v.is<picojson::object>()) {
@@ -357,7 +501,7 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
       return false;
     }
     out = NumberProvider::constant(
-        static_cast<float>(valIt->second.get<double>()));
+        static_cast<float>(jsonNumberAsDouble(valIt->second)));
     return true;
   }
   if (type == "minecraft:uniform") {
@@ -404,7 +548,7 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
     float scale = 1.0f;
     if (auto scaleIt = obj.find("scale");
         scaleIt != obj.end() && scaleIt->second.is<double>()) {
-      scale = static_cast<float>(scaleIt->second.get<double>());
+      scale = static_cast<float>(jsonNumberAsDouble(scaleIt->second));
     }
     auto parseEntityTargetStr = [](std::string_view s)
         -> std::optional<NumberProvider::ScoreTarget> {
@@ -522,7 +666,12 @@ bool parseNumberProviderJson(const picojson::value &v, NumberProvider &out,
 bool parseIntRangeJson(const picojson::value &v, IntRange &out,
                        std::string &error) {
   if (v.is<double>()) {
-    out = IntRange::exact(static_cast<int>(v.get<double>()));
+    const auto value = parseJsonInt32(v);
+    if (!value) {
+      error = "IntRange shorthand must be a signed 32-bit integer";
+      return false;
+    }
+    out = IntRange::exact(*value);
     return true;
   }
   if (!v.is<picojson::object>()) {
@@ -552,9 +701,13 @@ bool parseIntBoundsJson(const picojson::value &v, IntBoundsIR &out,
                         std::string &error) {
   out = {};
   if (v.is<double>()) {
-    const int val = static_cast<int>(v.get<double>());
-    out.min = val;
-    out.max = val;
+    const auto value = parseJsonInt32(v);
+    if (!value) {
+      error = "int bounds shorthand must be a signed 32-bit integer";
+      return false;
+    }
+    out.min = *value;
+    out.max = *value;
     return true;
   }
   if (!v.is<picojson::object>()) {
@@ -562,28 +715,15 @@ bool parseIntBoundsJson(const picojson::value &v, IntBoundsIR &out,
     return false;
   }
   const auto &obj = v.get<picojson::object>();
-  if (auto it = obj.find("min"); it != obj.end()) {
-    if (!it->second.is<double>()) {
-      error = "int bounds 'min' must be numeric";
-      return false;
-    }
-    out.min = static_cast<int>(it->second.get<double>());
-  }
-  if (auto it = obj.find("max"); it != obj.end()) {
-    if (!it->second.is<double>()) {
-      error = "int bounds 'max' must be numeric";
-      return false;
-    }
-    out.max = static_cast<int>(it->second.get<double>());
-  }
-  return true;
+  return parseOptionalJsonInteger(obj, "min", out.min, error) &&
+         parseOptionalJsonInteger(obj, "max", out.max, error);
 }
 
 bool parseDoubleBoundsJson(const picojson::value &v, DoubleBoundsIR &out,
                            std::string &error) {
   out = {};
   if (v.is<double>()) {
-    const double val = v.get<double>();
+    const double val = jsonNumberAsDouble(v);
     out.min = val;
     out.max = val;
     return true;
@@ -598,14 +738,14 @@ bool parseDoubleBoundsJson(const picojson::value &v, DoubleBoundsIR &out,
       error = "double bounds 'min' must be numeric";
       return false;
     }
-    out.min = it->second.get<double>();
+    out.min = jsonNumberAsDouble(it->second);
   }
   if (auto it = obj.find("max"); it != obj.end()) {
     if (!it->second.is<double>()) {
       error = "double bounds 'max' must be numeric";
       return false;
     }
-    out.max = it->second.get<double>();
+    out.max = jsonNumberAsDouble(it->second);
   }
   return true;
 }
@@ -614,7 +754,7 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
                               std::string &error) {
   if (v.is<double>()) {
     out.kind = LevelBasedValueIR::Kind::Constant;
-    out.a = static_cast<float>(v.get<double>());
+    out.a = static_cast<float>(jsonNumberAsDouble(v));
     return true;
   }
   if (!v.is<picojson::object>()) {
@@ -635,7 +775,7 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
       return false;
     }
     out.kind = LevelBasedValueIR::Kind::Constant;
-    out.a = static_cast<float>(valIt->second.get<double>());
+    out.a = static_cast<float>(jsonNumberAsDouble(valIt->second));
     return true;
   }
   if (type == "minecraft:linear") {
@@ -647,8 +787,8 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
       return false;
     }
     out.kind = LevelBasedValueIR::Kind::Linear;
-    out.a = static_cast<float>(baseIt->second.get<double>());
-    out.b = static_cast<float>(perIt->second.get<double>());
+    out.a = static_cast<float>(jsonNumberAsDouble(baseIt->second));
+    out.b = static_cast<float>(jsonNumberAsDouble(perIt->second));
     return true;
   }
   if (type == "minecraft:lookup") {
@@ -665,7 +805,7 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
         error = "lookup level_based_value element must be numeric";
         return false;
       }
-      out.lookupValues.push_back(static_cast<float>(elem.get<double>()));
+      out.lookupValues.push_back(static_cast<float>(jsonNumberAsDouble(elem)));
     }
     auto fb = std::make_shared<LevelBasedValueIR>();
     if (!parseLevelBasedValueJson(fbIt->second, *fb, error))
@@ -683,8 +823,12 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
       return false;
     }
     out.kind = LevelBasedValueIR::Kind::Clamped;
-    out.a = static_cast<float>(minIt->second.get<double>());
-    out.b = static_cast<float>(maxIt->second.get<double>());
+    out.a = static_cast<float>(jsonNumberAsDouble(minIt->second));
+    out.b = static_cast<float>(jsonNumberAsDouble(maxIt->second));
+    if (out.b <= out.a) {
+      error = "clamped level_based_value 'max' must be greater than 'min'";
+      return false;
+    }
     auto child = std::make_shared<LevelBasedValueIR>();
     if (!parseLevelBasedValueJson(valIt->second, *child, error))
       return false;
@@ -716,7 +860,7 @@ bool parseLevelBasedValueJson(const picojson::value &v, LevelBasedValueIR &out,
       return false;
     }
     out.kind = LevelBasedValueIR::Kind::LevelsSquared;
-    out.a = static_cast<float>(addIt->second.get<double>());
+    out.a = static_cast<float>(jsonNumberAsDouble(addIt->second));
     return true;
   }
   if (type == "minecraft:exponent") {
@@ -749,7 +893,7 @@ std::string jsonScalarToString(const picojson::value &v) {
   if (v.is<bool>())
     return v.get<bool>() ? "true" : "false";
   if (v.is<double>())
-    return std::to_string(static_cast<int>(v.get<double>()));
+    return v.serialize();
   return {};
 }
 
@@ -801,13 +945,10 @@ EntityComponentValueIR parseEntityComponentValueJson(const picojson::value &v) {
   }
   if (v.is<double>()) {
     out.kind = EntityComponentValueIR::Kind::Number;
-    const double d = v.get<double>();
-    out.numberValue = d;
-    if (std::isfinite(d) && std::trunc(d) == d &&
-        d >= static_cast<double>(std::numeric_limits<std::int64_t>::min()) &&
-        d < static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+    out.numberValue = jsonNumberAsDouble(v);
+    if (const auto integer = parseJsonInt64(v)) {
       out.isInteger = true;
-      out.integerValue = static_cast<std::int64_t>(d);
+      out.integerValue = *integer;
     }
     out.nbtValue = jsonToNbtTag(v);
     return out;
@@ -1189,11 +1330,12 @@ bool parseEntityPredicateJson(const picojson::value &v, EntityPredicateIR &out,
         return false;
       out.movementAffectedBy = std::move(loc);
     } else if (k == "periodic_tick") {
-      if (!val.is<double>()) {
-        error = "entity periodic_tick must be numeric";
+      const auto ticks = parseJsonInt32(val);
+      if (!ticks) {
+        error = "entity 'periodic_tick' must be a signed 32-bit integer";
         return false;
       }
-      out.periodicTick = static_cast<int>(val.get<double>());
+      out.periodicTick = *ticks;
     } else if (k == "vehicle") {
       auto sub = std::make_shared<EntityPredicateIR>();
       if (!parseEntityPredicateJson(val, *sub, error))
@@ -1382,11 +1524,8 @@ bool parseListOpSpec(const picojson::object &obj, LootFunctionNode::ListOpSpec &
     error = "unsupported list operation mode: " + m;
     return false;
   }
-  if (auto offIt = src->find("offset"); offIt != src->end() && offIt->second.is<double>())
-    out.offset = static_cast<int>(offIt->second.get<double>());
-  if (auto szIt = src->find("size"); szIt != src->end() && szIt->second.is<double>())
-    out.size = static_cast<int>(szIt->second.get<double>());
-  return true;
+  return parseOptionalJsonInteger(*src, "offset", out.offset, error) &&
+         parseOptionalJsonInteger(*src, "size", out.size, error);
 }
 
 std::string extractTextComponentString(const picojson::value &v) {
@@ -1426,14 +1565,22 @@ bool parseFireworkExplosionJson(const picojson::value &v,
     out.shape = parseFireworkShapeId(it->second.get<std::string>());
   if (auto it = obj.find("colors"); it != obj.end() && it->second.is<picojson::array>()) {
     for (const auto &c : it->second.get<picojson::array>()) {
-      if (c.is<double>())
-        out.colors.push_back(static_cast<std::int32_t>(c.get<double>()));
+      const auto color = parseJsonInt32(c);
+      if (!color) {
+        error = "firework 'colors' must contain signed 32-bit integers";
+        return false;
+      }
+      out.colors.push_back(*color);
     }
   }
   if (auto it = obj.find("fade_colors"); it != obj.end() && it->second.is<picojson::array>()) {
     for (const auto &c : it->second.get<picojson::array>()) {
-      if (c.is<double>())
-        out.fadeColors.push_back(static_cast<std::int32_t>(c.get<double>()));
+      const auto color = parseJsonInt32(c);
+      if (!color) {
+        error = "firework 'fade_colors' must contain signed 32-bit integers";
+        return false;
+      }
+      out.fadeColors.push_back(*color);
     }
   }
   if (auto it = obj.find("has_trail"); it != obj.end() && it->second.is<bool>())
@@ -1567,7 +1714,7 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
         error = "table_bonus chance must be numeric";
         return false;
       }
-      out.chances.push_back(static_cast<float>(cVal.get<double>()));
+      out.chances.push_back(static_cast<float>(jsonNumberAsDouble(cVal)));
     }
     break;
   }
@@ -1591,7 +1738,7 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
       error = "random_chance_with_enchanted_bonus missing required fields";
       return false;
     }
-    out.unenchantedChance = static_cast<float>(unIt->second.get<double>());
+    out.unenchantedChance = static_cast<float>(jsonNumberAsDouble(unIt->second));
     if (!parseLevelBasedValueJson(enIt->second, out.enchantedChance, error))
       return false;
     out.enchantment = normalizeId(enchIt->second.get<std::string>());
@@ -1607,12 +1754,10 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
     break;
   }
   case LootConditionNode::Kind::LocationCheck: {
-    if (auto ox = obj.find("offsetX"); ox != obj.end() && ox->second.is<double>())
-      out.offsetX = static_cast<int>(ox->second.get<double>());
-    if (auto oy = obj.find("offsetY"); oy != obj.end() && oy->second.is<double>())
-      out.offsetY = static_cast<int>(oy->second.get<double>());
-    if (auto oz = obj.find("offsetZ"); oz != obj.end() && oz->second.is<double>())
-      out.offsetZ = static_cast<int>(oz->second.get<double>());
+    if (!parseOptionalJsonInteger(obj, "offsetX", out.offsetX, error) ||
+        !parseOptionalJsonInteger(obj, "offsetY", out.offsetY, error) ||
+        !parseOptionalJsonInteger(obj, "offsetZ", out.offsetZ, error))
+      return false;
     if (auto predIt = obj.find("predicate"); predIt != obj.end()) {
       LocationPredicateIR lp;
       if (!parseLocationPredicateJson(predIt->second, lp, error))
@@ -1653,8 +1798,9 @@ bool parseConditionJson(const picojson::value &v, LootConditionNode &out,
   case LootConditionNode::Kind::TimeCheck: {
     if (auto cIt = obj.find("clock"); cIt != obj.end() && cIt->second.is<std::string>())
       out.clockId = normalizeId(cIt->second.get<std::string>());
-    if (auto pIt = obj.find("period"); pIt != obj.end() && pIt->second.is<double>())
-      out.timePeriod = static_cast<std::int64_t>(pIt->second.get<double>());
+    if (!parseOptionalJsonInteger<parseJsonInt64>(obj, "period", out.timePeriod,
+                                                 error))
+      return false;
     auto valIt = obj.find("value");
     if (valIt == obj.end()) {
       error = "time_check missing 'value'";
@@ -1753,13 +1899,9 @@ nbt::Tag jsonToNbtTag(const picojson::value &v) {
   if (v.is<bool>())
     return nbt::Tag::makeByte(v.get<bool>() ? 1 : 0);
   if (v.is<double>()) {
-    const double d = v.get<double>();
-    if (std::floor(d) == d &&
-        d >= static_cast<double>(std::numeric_limits<std::int32_t>::min()) &&
-        d <= static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
-      return nbt::Tag::makeInt(static_cast<std::int32_t>(d));
-    }
-    return nbt::Tag::makeDouble(d);
+    if (const auto integer = parseJsonInt32(v))
+      return nbt::Tag::makeInt(*integer);
+    return nbt::Tag::makeDouble(jsonNumberAsDouble(v));
   }
   if (v.is<std::string>())
     return nbt::Tag::makeString(v.get<std::string>());
@@ -1904,13 +2046,8 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
     out.id = normalizeId(enchIt->second.get<std::string>());
     if (!parseNumberProviderJson(cntIt->second, out.numberValue, error))
       return false;
-    if (auto limIt = obj.find("limit"); limIt != obj.end()) {
-      if (!limIt->second.is<double>()) {
-        error = "enchanted_count_increase 'limit' must be numeric";
-        return false;
-      }
-      out.limit = static_cast<int>(limIt->second.get<double>());
-    }
+    if (!parseOptionalJsonInteger(obj, "limit", out.limit, error))
+      return false;
     break;
   }
   case LootFunctionNode::Kind::CopyComponents: {
@@ -1991,13 +2128,14 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
         error = "uniform_bonus_count missing 'parameters'";
         return false;
       }
-      auto multIt = paramIt->second.get<picojson::object>().find("bonusMultiplier");
-      if (multIt == paramIt->second.get<picojson::object>().end() ||
-          !multIt->second.is<double>()) {
-        error = "uniform_bonus_count missing numeric 'bonusMultiplier'";
+      const auto &parameters = paramIt->second.get<picojson::object>();
+      if (!parameters.contains("bonusMultiplier")) {
+        error = "uniform_bonus_count missing 'bonusMultiplier'";
         return false;
       }
-      out.bonusMultiplier = static_cast<int>(multIt->second.get<double>());
+      if (!parseOptionalJsonInteger(parameters, "bonusMultiplier",
+                                    out.bonusMultiplier, error))
+        return false;
     } else if (formula == "minecraft:binomial_with_bonus_count") {
       out.bonusFormula = LootFunctionNode::BonusFormula::BinomialWithBonusCount;
       auto paramIt = obj.find("parameters");
@@ -2008,13 +2146,14 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
       const auto &pObj = paramIt->second.get<picojson::object>();
       auto extIt = pObj.find("extra");
       auto probIt = pObj.find("probability");
-      if (extIt == pObj.end() || !extIt->second.is<double>() ||
-          probIt == pObj.end() || !probIt->second.is<double>()) {
-        error = "binomial_with_bonus_count missing 'extra' or 'probability'";
+      const auto extra = extIt == pObj.end()
+                             ? std::nullopt : parseJsonInt32(extIt->second);
+      if (!extra || probIt == pObj.end() || !probIt->second.is<double>()) {
+        error = "binomial_with_bonus_count requires an integer 'extra' and numeric 'probability'";
         return false;
       }
-      out.bonusExtra = static_cast<int>(extIt->second.get<double>());
-      out.bonusProbability = static_cast<float>(probIt->second.get<double>());
+      out.bonusExtra = *extra;
+      out.bonusProbability = static_cast<float>(jsonNumberAsDouble(probIt->second));
     } else {
       error = "unsupported apply_bonus formula: " + formula;
       return false;
@@ -2097,13 +2236,9 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
         it != obj.end() && it->second.is<std::string>()) {
       out.mapDecoration = normalizeId(it->second.get<std::string>());
     }
-    if (auto it = obj.find("zoom"); it != obj.end() && it->second.is<double>()) {
-      out.mapZoom = static_cast<int>(it->second.get<double>());
-    }
-    if (auto it = obj.find("search_radius");
-        it != obj.end() && it->second.is<double>()) {
-      out.mapSearchRadius = static_cast<int>(it->second.get<double>());
-    }
+    if (!parseOptionalJsonInteger(obj, "zoom", out.mapZoom, error) ||
+        !parseOptionalJsonInteger(obj, "search_radius", out.mapSearchRadius, error))
+      return false;
     if (auto it = obj.find("skip_existing_chunks");
         it != obj.end() && it->second.is<bool>()) {
       out.mapSkipExistingChunks = it->second.get<bool>();
@@ -2165,7 +2300,15 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
       if (k.starts_with('!')) {
         out.componentsToRemove.push_back(normalizeId(k.substr(1)));
       } else {
-        out.componentsToSet.emplace_back(normalizeId(k), jsonToNbtTag(val));
+        std::string id = normalizeId(k);
+        if (id == "minecraft:damage" || id == "minecraft:max_damage" ||
+            id == "minecraft:max_stack_size" || id == "minecraft:repair_cost") {
+          if (!parseJsonInt32(val)) {
+            error = "component '" + id + "' must be a signed 32-bit integer";
+            return false;
+          }
+        }
+        out.componentsToSet.emplace_back(std::move(id), jsonToNbtTag(val));
       }
     }
     break;
@@ -2276,17 +2419,14 @@ bool parseFunctionJson(const picojson::value &v, LootFunctionNode &out,
       return false;
     }
     out.id = normalizeId(nameIt->second.get<std::string>());
-    if (auto seedIt = obj.find("seed");
-        seedIt != obj.end() && seedIt->second.is<double>()) {
-      out.lootTableSeed = static_cast<std::int64_t>(seedIt->second.get<double>());
-    }
+    if (!parseOptionalJsonInteger<parseJsonInt64>(obj, "seed", out.lootTableSeed,
+                                                 error))
+      return false;
     break;
   }
   case LootFunctionNode::Kind::SetFireworks: {
-    if (auto durIt = obj.find("flight_duration");
-        durIt != obj.end() && durIt->second.is<double>()) {
-      out.flightDuration = static_cast<int>(durIt->second.get<double>());
-    }
+    if (!parseOptionalJsonInteger(obj, "flight_duration", out.flightDuration, error))
+      return false;
     if (auto expIt = obj.find("explosions"); expIt != obj.end()) {
       if (!expIt->second.is<picojson::object>()) {
         error = "set_fireworks 'explosions' must be object";
@@ -2392,20 +2532,9 @@ bool parseEntryJson(const picojson::value &v, LootEntry &out,
   if (!parseFunctionsArray(obj, out.functions, diag, error))
     return false;
 
-  if (auto wIt = obj.find("weight"); wIt != obj.end()) {
-    if (!wIt->second.is<double>()) {
-      error = "loot entry 'weight' must be numeric";
-      return false;
-    }
-    out.weight = static_cast<int>(wIt->second.get<double>());
-  }
-  if (auto qIt = obj.find("quality"); qIt != obj.end()) {
-    if (!qIt->second.is<double>()) {
-      error = "loot entry 'quality' must be numeric";
-      return false;
-    }
-    out.quality = static_cast<int>(qIt->second.get<double>());
-  }
+  if (!parseOptionalJsonInteger(obj, "weight", out.weight, error) ||
+      !parseOptionalJsonInteger(obj, "quality", out.quality, error))
+    return false;
 
   if (type == "minecraft:item") {
     out.type = LootEntry::Type::Item;
@@ -2583,14 +2712,19 @@ bool parseLootTableValue(const picojson::value &root, std::string_view id,
 bool parseJsonRootStrict(std::string_view jsonText, picojson::value &root,
                          std::string &error) {
   error.clear();
-  auto end = picojson::parse(root, jsonText.begin(), jsonText.end(), &error);
-  if (!error.empty())
+  const char *end = jsonText.data() + jsonText.size();
+  LootJsonParseContext::Input input(jsonText.data(), end);
+  try {
+    if (!LootJsonParseContext(root, end).parse(input)) {
+      error = "JSON syntax error at line " + std::to_string(input.line());
+      return false;
+    }
+  } catch (const std::overflow_error &) {
+    error = "JSON number must be finite";
     return false;
-  while (end != jsonText.end() &&
-         (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) {
-    ++end;
   }
-  if (end != jsonText.end()) {
+  input.skip_ws();
+  if (input.getc() != -1) {
     error = "trailing JSON content";
     return false;
   }

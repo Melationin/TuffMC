@@ -4,9 +4,30 @@
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace tuff {
+
+namespace loot_detail {
+std::int32_t javaFloorInt(double value) noexcept {
+  constexpr auto min = std::numeric_limits<std::int32_t>::min();
+  constexpr auto max = std::numeric_limits<std::int32_t>::max();
+  if (std::isnan(value))
+    return 0;
+  if (value <= min)
+    return min;
+  if (value >= max)
+    return max;
+  return static_cast<std::int32_t>(std::floor(value));
+}
+
+Pos containingBlockPos(const Vec3 &position) noexcept {
+  return {javaFloorInt(position.x), javaFloorInt(position.y),
+          javaFloorInt(position.z)};
+}
+} // namespace loot_detail
 
 std::int32_t LootRng::nextInt() {
   if (auto *p = std::get_if<worldgen::RandomSource *>(&storage_))
@@ -103,7 +124,10 @@ std::int32_t LootRng::nextIntBetweenInclusive(std::int32_t minInclusive,
   // 26.1 Mth.nextInt(RandomSource, int minInclusive, int maxInclusive)
   if (minInclusive >= maxInclusive)
     return minInclusive;
-  return nextInt(maxInclusive - minInclusive + 1) + minInclusive;
+  const auto bound = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(maxInclusive) -
+      static_cast<std::uint32_t>(minInclusive) + 1u);
+  return loot_detail::wrapAdd32(nextInt(bound), minInclusive);
 }
 
 float LootRng::nextFloatBetween(float min, float max) {
@@ -146,7 +170,7 @@ LootContext LootContext::Builder::create(
     rng = LootRng(worldgen::LegacyRandomSource(0));
   }
 
-  return LootContext(params_, rng, registry);
+  return LootContext(params_, std::move(rng), registry);
 }
 
 bool LootContext::hasVisitedTable(const LootTable *table) const noexcept {
@@ -159,7 +183,9 @@ bool LootContext::hasVisitedTable(const LootTable *table) const noexcept {
 }
 
 bool LootContext::pushVisitedTable(const LootTable *table) {
-  if (!table || hasVisitedTable(table))
+  if (!table ||
+      inlineVisitedCount_ + overflowVisited_.size() >= kMaxLootTableNestingDepth ||
+      hasVisitedTable(table))
     return false;
   if (inlineVisitedCount_ < kInlineVisitedCapacity) {
     inlineVisited_[inlineVisitedCount_++] = table;

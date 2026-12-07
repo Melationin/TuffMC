@@ -11,11 +11,13 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_context.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -153,6 +155,20 @@ void testBookshelfCountingAndEnchantItem() {
                          EnchantmentHelper::getEnchantmentCost(cRng, 2, 15, diaSword));
   }
   assert(maxCost30 == 30);
+}
+
+void testLootEnchantItemAtMaximumLevel() {
+  Random random(12345);
+  LootRng lootRandom(&random);
+  const ItemStack book = itemStack("minecraft:book");
+  const ItemStack enchanted = EnchantmentHelper::enchantItem(
+      lootRandom, book, std::numeric_limits<int>::max(),
+      [](const EnchantmentSpec &spec) { return spec.id == "minecraft:sharpness"; });
+
+  // The bonus wraps the cost below zero, so selection uses level one.
+  assert(enchanted.is(Items::ENCHANTED_BOOK) && enchanted.components);
+  const auto &enchantments = enchanted.components->storedEnchantments;
+  assert(enchantments.size() == 1 && enchantments.at("minecraft:sharpness") == 1);
 }
 
 void testProtectionBurningBlastAndFalling() {
@@ -517,6 +533,7 @@ void testBowCrossbowTridentEnchantments() {
 int main() {
   testRegistryAndCompatibility();
   testBookshelfCountingAndEnchantItem();
+  testLootEnchantItemAtMaximumLevel();
   testProtectionBurningBlastAndFalling();
   testOffensiveAndThornsAndUnbreaking();
   testMendingRespirationFrostSoulSneakAndVanishing();

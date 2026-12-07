@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -471,6 +472,95 @@ void testBowCrossbowTridentAndArmorSwap() {
   CHECK(chest.empty());
   CHECK(player->getItemBySlot(EquipmentSlot::Chest).id() ==
         "minecraft:golden_chestplate");
+}
+
+void testItemUseArithmeticBounds() {
+  World world;
+  loadFloor(world);
+  auto player = makePlayer(world, {5.5, 64.0, 5.5});
+  ItemUseParams params;
+  params.eyePos = player->eyePosition();
+  params.player = player.get();
+  params.creative = true;
+  ItemStack crossbow = withItemEnchantment(
+      itemStack(Items::CROSSBOW, 1), "minecraft:quick_charge",
+      std::numeric_limits<int>::max());
+  CHECK(releaseUsingItem(world, crossbow, params, 0).outcome ==
+        InteractionOutcome::Success);
+  CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
+
+  params.creative = false;
+  ItemStack pearl = withItemUseCooldown(itemStack(Items::ENDER_PEARL, 2),
+                                       std::numeric_limits<float>::max(),
+                                       "minecraft:test_cooldown");
+  player->cooldowns.tick();
+  CHECK(useItemInAir(world, pearl, params).outcome == InteractionOutcome::Success);
+  CHECK(player->cooldowns.remainingTicks("minecraft:test_cooldown") ==
+        std::numeric_limits<int>::max());
+  player->cooldowns.tick();
+  CHECK(player->cooldowns.remainingTicks("minecraft:test_cooldown") ==
+        std::numeric_limits<int>::max() - 1);
+
+  ItemComponentData legacy;
+  nbt::Tag cooldown = nbt::Tag::makeCompound();
+  cooldown.put("seconds", nbt::Tag::makeDouble(std::numeric_limits<double>::max()));
+  legacy.extraComponents.emplace("minecraft:use_cooldown", std::move(cooldown));
+  const ItemStack stick = withItemComponents(itemStack(Items::STICK, 1), legacy);
+  applyItemUseCooldown(stick, player.get());
+  CHECK(player->cooldowns.remainingTicks("minecraft:stick") ==
+        std::numeric_limits<int>::max());
+}
+
+void testFilledContainersAndDisplacedArmorDrop() {
+  World world;
+  loadFloor(world);
+  auto player = makePlayer(world, {5.5, 64.0, 5.5});
+  world.setBlock({5, 63, 5}, Blocks::WATER.defaultState(), 3);
+
+  ItemUseParams params;
+  params.player = player.get();
+  params.eyePos = player->eyePosition();
+  params.pitch = 90.0f;
+  auto useAndCheckDrop = [&](ItemStack &stack, const ItemStack &expected) {
+    const std::size_t before = world.entities.size();
+    CHECK(useItemInAir(world, stack, params).outcome == InteractionOutcome::Success);
+    CHECK(stack.count == 1);
+    CHECK(world.entities.size() == before + 1);
+    const auto *drop = dynamic_cast<ItemEntity *>(world.entities.back().get());
+    CHECK(drop && drop->item == expected);
+    CHECK((drop->position - player->position).lengthSqr() == 0.0);
+  };
+
+  ItemComponentData potionData;
+  potionData.potionId = "minecraft:water";
+  const ItemStack waterPotion =
+      withItemComponents(itemStack(Items::POTION, 1), std::move(potionData));
+  ItemStack bottles = itemStack(Items::GLASS_BOTTLE, 2);
+  useAndCheckDrop(bottles, waterPotion);
+  CHECK(bottles.is(Items::GLASS_BOTTLE));
+  CHECK(world.getBlock({5, 63, 5}).is(Blocks::WATER));
+
+  player->onItemPickup = [](const ItemStack &) { return 0; };
+  ItemStack buckets = itemStack(Items::BUCKET, 2);
+  useAndCheckDrop(buckets, itemStack(Items::WATER_BUCKET, 1));
+  CHECK(buckets.is(Items::BUCKET));
+  CHECK(world.getBlock({5, 63, 5}).is(Blocks::AIR));
+
+  ItemComponentData armorData;
+  armorData.customName = "Old helmet";
+  armorData.damage = 5;
+  armorData.enchantments.emplace("minecraft:protection", 3);
+  nbt::Tag trim = nbt::Tag::makeCompound();
+  trim.put("material", nbt::Tag::makeString("minecraft:gold"));
+  trim.put("pattern", nbt::Tag::makeString("minecraft:sentry"));
+  armorData.extraComponents.emplace("minecraft:trim", std::move(trim));
+  const ItemStack oldHelmet =
+      withItemComponents(itemStack(Items::IRON_HELMET, 1), std::move(armorData));
+  player->setItemSlot(EquipmentSlot::Head, oldHelmet);
+  ItemStack helmets = itemStack(Items::GOLDEN_HELMET, 2);
+  useAndCheckDrop(helmets, oldHelmet);
+  CHECK(helmets.is(Items::GOLDEN_HELMET));
+  CHECK(player->getItemBySlot(EquipmentSlot::Head) == itemStack(Items::GOLDEN_HELMET, 1));
 }
 
 void testSpecialFoodsAndTotemOfUndying() {
@@ -1292,6 +1382,14 @@ void testBrushArchaeologyAndReset() {
 }
 
 void testBundleMechanics() {
+  ItemStack oversized = withItemBundleContents(
+      itemStack(Items::BUNDLE, 1),
+      {itemStack(Items::DIAMOND_PICKAXE, std::numeric_limits<int>::max())});
+  ItemStack extra = itemStack(Items::APPLE, 1);
+  CHECK(bundleOccupancy(oversized) == kBundleMaxWeight);
+  CHECK(bundleTryInsert(oversized, extra) == 0);
+  CHECK(extra.count == 1);
+
   // Weight math
   CHECK(bundleItemWeight(itemStack(Items::DIRT, 1)) == 1);
   CHECK(bundleItemWeight(itemStack(Items::ENDER_PEARL, 1)) == 4);
@@ -1949,6 +2047,8 @@ int main(int argc, char **argv) {
   testSpawnEggsAndMobBuckets();
   testCowDyeNameTagShearsAndCarvedPumpkin();
   testBowCrossbowTridentAndArmorSwap();
+  testItemUseArithmeticBounds();
+  testFilledContainersAndDisplacedArmorDrop();
   testSpecialFoodsAndTotemOfUndying();
   testShieldBlockingAndAxeDisable();
   testTridentRiptideLoyaltyAndChanneling();

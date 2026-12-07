@@ -7,6 +7,7 @@
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
+#include <cstdint>
 
 namespace tuff {
 namespace {
@@ -51,12 +52,15 @@ void clearAddedComponentField(ItemComponentData &data,
     data.maxDamage.reset();
   } else if (canonicalKey == "minecraft:damage") {
     data.damage = 0;
+    data.hasExplicitDamage = false;
   } else if (canonicalKey == "minecraft:unbreakable") {
     data.unbreakable = false;
   } else if (canonicalKey == "minecraft:custom_name") {
     data.customName.reset();
+    data.customNameTag.reset();
   } else if (canonicalKey == "minecraft:item_name") {
     data.itemName.reset();
+    data.itemNameTag.reset();
   } else if (canonicalKey == "minecraft:repair_cost") {
     data.repairCost.reset();
   } else if (canonicalKey == "minecraft:enchantments") {
@@ -82,6 +86,7 @@ void clearAddedComponentField(ItemComponentData &data,
     data.mapId.reset();
   } else if (canonicalKey == "minecraft:writable_book_content") {
     data.writableBookPages.clear();
+    data.writableBookFilteredPages.clear();
   } else if (canonicalKey == "minecraft:written_book_content") {
     data.writtenBookContent.reset();
   } else if (canonicalKey == "minecraft:instrument") {
@@ -142,23 +147,38 @@ bool needsItemComponentNormalization(const Item *item,
   return false;
 }
 
+bool hasRedundantDamagePresence(const Item *item,
+                                const ItemComponentData &data) {
+  return data.hasExplicitDamage &&
+         (data.damage > 0 || (item && item->maxDamage() > 0));
+}
+
 bool effectiveComponentsEmptyForItem(const Item *item,
                                      const ItemComponentData *comp) {
   if (!comp || comp->empty())
     return true;
-  if (!needsItemComponentNormalization(item, *comp))
+  const bool redundantDamage =
+      comp->damage == 0 && hasRedundantDamagePresence(item, *comp);
+  if (!redundantDamage && !needsItemComponentNormalization(item, *comp))
     return false;
   ItemComponentData copy = *comp;
   normalizeComponentPatchForItem(copy, item);
+  if (redundantDamage)
+    copy.hasExplicitDamage = false;
   return copy.empty();
 }
 
 bool effectiveComponentsEqualForItem(const Item *item,
                                      const ItemComponentData *a,
                                      const ItemComponentData *b) {
+  const bool aRedundantDamage = a && hasRedundantDamagePresence(item, *a);
+  const bool bRedundantDamage = b && hasRedundantDamagePresence(item, *b);
+  const bool sameDamageFlag = (a && a->hasExplicitDamage) ==
+                              (b && b->hasExplicitDamage);
   const bool aNeedsNorm = a && needsItemComponentNormalization(item, *a);
   const bool bNeedsNorm = b && needsItemComponentNormalization(item, *b);
-  if (!aNeedsNorm && !bNeedsNorm) {
+  if (!aNeedsNorm && !bNeedsNorm &&
+      (sameDamageFlag || (!aRedundantDamage && !bRedundantDamage))) {
     const bool aEmpty = !a || a->empty();
     const bool bEmpty = !b || b->empty();
     if (aEmpty && bEmpty)
@@ -171,11 +191,15 @@ bool effectiveComponentsEqualForItem(const Item *item,
   if (a) {
     na = *a;
     normalizeComponentPatchForItem(na, item);
+    if (aRedundantDamage)
+      na.hasExplicitDamage = false;
   }
   ItemComponentData nb;
   if (b) {
     nb = *b;
     normalizeComponentPatchForItem(nb, item);
+    if (bRedundantDamage)
+      nb.hasExplicitDamage = false;
   }
   if (na.empty() && nb.empty())
     return true;
@@ -347,8 +371,10 @@ void ItemComponentData::unmarkComponentRemoved(std::string_view componentId) {
 
 bool ItemComponentData::operator==(const ItemComponentData &other) const {
   if (maxStackSize != other.maxStackSize || maxDamage != other.maxDamage ||
-      damage != other.damage || unbreakable != other.unbreakable ||
+      damage != other.damage || hasExplicitDamage != other.hasExplicitDamage ||
+      unbreakable != other.unbreakable ||
       customName != other.customName || itemName != other.itemName ||
+      customNameTag != other.customNameTag || itemNameTag != other.itemNameTag ||
       repairCost != other.repairCost || enchantments != other.enchantments ||
       storedEnchantments != other.storedEnchantments ||
       blockState != other.blockState || potionId != other.potionId ||
@@ -359,6 +385,7 @@ bool ItemComponentData::operator==(const ItemComponentData &other) const {
       bundleContents != other.bundleContents ||
       chargedProjectiles != other.chargedProjectiles ||
       mapId != other.mapId || writableBookPages != other.writableBookPages ||
+      writableBookFilteredPages != other.writableBookFilteredPages ||
       writtenBookContent != other.writtenBookContent ||
       instrumentId != other.instrumentId ||
       lodestoneTracker != other.lodestoneTracker ||
@@ -500,7 +527,7 @@ int ItemStack::maxDamage() const {
 int ItemStack::damageValue() const {
   if (!components || components->isComponentRemoved("minecraft:damage"))
     return 0;
-  return std::max(0, components->damage);
+  return std::clamp(components->damage, 0, maxDamage());
 }
 
 bool ItemStack::isDamaged() const {
@@ -508,14 +535,13 @@ bool ItemStack::isDamaged() const {
 }
 
 bool ItemStack::isDamageableItem() const {
-  if (empty())
+  if (empty() || maxDamage() <= 0 || isUnbreakable())
     return false;
-  if (components &&
-      (components->isComponentRemoved("minecraft:max_damage") ||
-       components->isComponentRemoved("minecraft:damage"))) {
+  if (components && components->isComponentRemoved("minecraft:damage"))
     return false;
-  }
-  return maxDamage() > 0 && !isUnbreakable();
+  return item_->maxDamage() > 0 ||
+         (components &&
+          (components->hasExplicitDamage || components->damage > 0));
 }
 
 bool ItemStack::isUnbreakable() const {
@@ -535,7 +561,9 @@ bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
   if (amount <= 0)
     return false;
   const int limit = maxDamage();
-  const int nextDamage = damageValue() + amount;
+  const int currentDamage = damageValue();
+  const std::int64_t nextDamage = static_cast<std::int64_t>(currentDamage) +
+                                  static_cast<std::int64_t>(amount);
   if (nextDamage >= limit) {
     --count;
     if (count <= 0) {
@@ -544,11 +572,12 @@ bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
     }
     auto copy = cloneOrCreateComponents(*this);
     copy->damage = 0;
+    copy->hasExplicitDamage = item_->maxDamage() <= 0;
     components = copy->empty() ? nullptr : std::move(copy);
     return true;
   }
   auto copy = cloneOrCreateComponents(*this);
-  copy->damage = nextDamage;
+  copy->damage = static_cast<int>(nextDamage);
   components = std::move(copy);
   return false;
 }
@@ -806,13 +835,13 @@ bool itemHasComponent(const ItemStack &stack, std::string_view componentId) {
       return true;
     if (key == "minecraft:max_damage" && c.maxDamage)
       return true;
-    if (key == "minecraft:damage" && c.damage > 0)
+    if (key == "minecraft:damage" && (c.damage > 0 || c.hasExplicitDamage))
       return true;
     if (key == "minecraft:unbreakable" && c.unbreakable)
       return true;
-    if (key == "minecraft:custom_name" && c.customName)
+    if (key == "minecraft:custom_name" && (c.customName || c.customNameTag))
       return true;
-    if (key == "minecraft:item_name" && c.itemName)
+    if (key == "minecraft:item_name" && (c.itemName || c.itemNameTag))
       return true;
     if (key == "minecraft:repair_cost" && c.repairCost)
       return true;
@@ -836,7 +865,8 @@ bool itemHasComponent(const ItemStack &stack, std::string_view componentId) {
       return true;
     if (key == "minecraft:map_id" && c.mapId)
       return true;
-    if (key == "minecraft:writable_book_content" && !c.writableBookPages.empty())
+    if (key == "minecraft:writable_book_content" &&
+        (!c.writableBookPages.empty() || !c.writableBookFilteredPages.empty()))
       return true;
     if (key == "minecraft:written_book_content" && c.writtenBookContent)
       return true;
@@ -1003,6 +1033,7 @@ ItemStack withItemDamage(ItemStack stack, int damage) {
   auto data = cloneOrCreateComponents(stack);
   data->unmarkComponentRemoved("minecraft:damage");
   data->damage = std::max(0, damage);
+  data->hasExplicitDamage = stack.item()->maxDamage() <= 0;
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1024,6 +1055,7 @@ ItemStack withItemCustomName(ItemStack stack, std::string name) {
   auto data = cloneOrCreateComponents(stack);
   data->unmarkComponentRemoved("minecraft:custom_name");
   data->customName = std::move(name);
+  data->customNameTag.reset();
   stack.components = std::move(data);
   return stack;
 }
@@ -1074,6 +1106,7 @@ ItemStack withItemWritableBook(ItemStack stack,
   if (!pages.empty())
     data->unmarkComponentRemoved("minecraft:writable_book_content");
   data->writableBookPages = std::move(pages);
+  data->writableBookFilteredPages.clear();
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }

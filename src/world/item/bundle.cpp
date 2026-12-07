@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <utility>
 
@@ -41,16 +42,16 @@ int bundleOccupancyImpl(const ItemStack &bundle, int depth) {
   }
   if (depth >= kMaxBundleRecursionDepth)
     return kBundleMaxWeight;
-  int total = 0;
+  std::int64_t total = 0;
   for (const ItemStack &inner : bundle.components->bundleContents) {
     if (inner.empty())
       continue;
-    const int unitWeight = bundleItemWeightImpl(inner, depth);
-    total += unitWeight * std::max(1, inner.count);
-    if (total > kBundleMaxWeight * 16)
-      return total;
+    const std::int64_t unitWeight = bundleItemWeightImpl(inner, depth);
+    total += unitWeight * static_cast<std::int64_t>(inner.count);
+    if (total >= kBundleMaxWeight)
+      return kBundleMaxWeight;
   }
-  return total;
+  return static_cast<int>(total);
 }
 
 bool isShulkerBoxItem(const ItemStack &item) {

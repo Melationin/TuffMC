@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 
@@ -501,8 +502,13 @@ std::vector<EnchantmentInstance> selectEnchantmentImpl(
   if (stack.empty() || enchantableValue <= 0)
     return results;
 
-  enchantmentCost += 1 + random.nextInt(enchantableValue / 4 + 1) +
-                     random.nextInt(enchantableValue / 4 + 1);
+  const int bonusBound = enchantableValue / 4 + 1;
+  const auto firstBonus = random.nextInt(bonusBound);
+  const auto secondBonus = random.nextInt(bonusBound);
+  enchantmentCost = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(enchantmentCost) + std::uint32_t{1} +
+      static_cast<std::uint32_t>(firstBonus) +
+      static_cast<std::uint32_t>(secondBonus));
   const float randomSpan = (random.nextFloat() + random.nextFloat() - 1.0f) * 0.15f;
   enchantmentCost = std::max(
       1, javaMathRound(static_cast<float>(enchantmentCost) +

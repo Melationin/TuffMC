@@ -47,16 +47,11 @@
 namespace tuff {
 namespace {
 
-int javaMathRound(float value) noexcept {
-  if (std::isnan(value))
-    return 0;
-  const double floored = std::floor(static_cast<double>(value) + 0.5);
-  if (floored >= static_cast<double>(std::numeric_limits<int>::max()))
-    return std::numeric_limits<int>::max();
-  if (floored <= static_cast<double>(std::numeric_limits<int>::min()))
-    return std::numeric_limits<int>::min();
-  return static_cast<int>(floored);
-}
+using loot_detail::containingBlockPos;
+using loot_detail::javaFloorInt;
+using loot_detail::javaMathRound;
+using loot_detail::wrapAdd32;
+using loot_detail::wrapMul32;
 
 ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
                                   int level) {
@@ -402,9 +397,6 @@ bool matchLocationPredicate(World *world, double x, double y, double z,
       return false;
   }
 
-  const Pos pos{static_cast<int>(std::floor(x)),
-                static_cast<int>(std::floor(y)),
-                static_cast<int>(std::floor(z))};
   const bool needsWorld = pred.biomeTag.has_value() || !pred.biomes.empty() ||
                           pred.smokey.has_value() || pred.light.has_value() ||
                           pred.hasBlock || pred.hasFluid ||
@@ -413,6 +405,7 @@ bool matchLocationPredicate(World *world, double x, double y, double z,
     return true;
   if (!world)
     return false;
+  const Pos pos = containingBlockPos({x, y, z});
   const bool loaded = world->isLoaded(pos);
 
   if (pred.biomeTag.has_value() || !pred.biomes.empty()) {
@@ -1571,7 +1564,7 @@ bool expandEntry(const LootEntry &entry, LootContext &context,
           continue;
         if (w > 0) {
           out.push_back(ExpandedChoice{&entry, item, w});
-          totalWeight += w;
+          totalWeight = wrapAdd32(totalWeight, w);
         }
       }
       return true;
@@ -1579,7 +1572,7 @@ bool expandEntry(const LootEntry &entry, LootContext &context,
     const int w = entry.effectiveWeight(context.luck());
     if (w > 0) {
       out.push_back(ExpandedChoice{&entry, nullptr, w});
-      totalWeight += w;
+      totalWeight = wrapAdd32(totalWeight, w);
     }
     return true;
   }
@@ -1590,7 +1583,7 @@ bool expandEntry(const LootEntry &entry, LootContext &context,
     const int w = entry.effectiveWeight(context.luck());
     if (w > 0) {
       out.push_back(ExpandedChoice{&entry, nullptr, w});
-      totalWeight += w;
+      totalWeight = wrapAdd32(totalWeight, w);
     }
     return true;
   }
@@ -1663,14 +1656,14 @@ float LevelBasedValueIR::calculate(int level) const noexcept {
   case Kind::Constant:
     return a;
   case Kind::Linear:
-    return a + b * static_cast<float>(level - 1);
+    return a + b * static_cast<float>(wrapAdd32(level, -1));
   case Kind::Lookup:
     if (level >= 1 && static_cast<std::size_t>(level) <= lookupValues.size())
       return lookupValues[static_cast<std::size_t>(level - 1)];
     return first ? first->calculate(level) : 0.0f;
   case Kind::Clamped: {
     const float v = first ? first->calculate(level) : 0.0f;
-    return std::clamp(v, a, b);
+    return std::min(std::max(v, a), b);
   }
   case Kind::Fraction: {
     const float den = second ? second->calculate(level) : 0.0f;
@@ -1680,7 +1673,7 @@ float LevelBasedValueIR::calculate(int level) const noexcept {
     return num / den;
   }
   case Kind::LevelsSquared:
-    return static_cast<float>(level * level) + a;
+    return static_cast<float>(wrapMul32(level, level)) + a;
   case Kind::Exponent: {
     const float base = first ? first->calculate(level) : 0.0f;
     const float powVal = second ? second->calculate(level) : 0.0f;
@@ -1693,9 +1686,9 @@ float LevelBasedValueIR::calculate(int level) const noexcept {
 int LootEntry::effectiveWeight(float luck) const noexcept {
   // 26.1 LootPoolSingletonContainer.EntryBase.getWeight:
   // Math.max(Mth.floor(this.weight + this.quality * luck), 0)
-  const double raw = static_cast<double>(weight) +
-                     static_cast<double>(quality) * static_cast<double>(luck);
-  return std::max(static_cast<int>(std::floor(raw)), 0);
+  const float qualityBonus = static_cast<float>(quality) * luck;
+  const float raw = static_cast<float>(weight) + qualityBonus;
+  return std::max(javaFloorInt(raw), 0);
 }
 
 void LootPool::addRandomItems(LootContext &context,
@@ -1709,10 +1702,9 @@ void LootPool::addRandomItems(LootContext &context,
 
   // 26.1 LootPool.java:100:
   // int count = this.rolls.getInt(context) + Mth.floor(this.bonusRolls.getFloat(context) * context.getLuck());
-  const int rollCount =
-      rolls.getInt(context) +
-      static_cast<int>(std::floor(static_cast<double>(bonusRolls.getFloat(context)) *
-                                  static_cast<double>(context.luck())));
+  const int baseRolls = rolls.getInt(context);
+  const float bonus = bonusRolls.getFloat(context) * context.luck();
+  const int rollCount = wrapAdd32(baseRolls, javaFloorInt(bonus));
 
   if (rollCount <= 0)
     return;
@@ -1771,9 +1763,16 @@ void LootTable::getRandomItemsRaw(const LootParams &params,
 void LootTable::getRandomItemsRaw(LootContext &context,
                                   const LootStackSink &output) const {
   if (!context.pushVisitedTable(this)) {
-    context.recordCycleDetected();
+    if (context.hasVisitedTable(this))
+      context.recordCycleDetected();
     return;
   }
+
+  struct VisitedTableGuard {
+    LootContext &context;
+    const LootTable *table;
+    ~VisitedTableGuard() { context.popVisitedTable(table); }
+  } visited{context, this};
 
   DecoratedEmitState deco{&functions, &context, &output};
   LootStackSink decorated{&deco, &emitWithFunctions};
@@ -1782,8 +1781,6 @@ void LootTable::getRandomItemsRaw(LootContext &context,
   for (const LootPool &pool : pools) {
     pool.addRandomItems(context, sink);
   }
-
-  context.popVisitedTable(this);
 }
 
 void LootTable::getRandomItems(const LootParams &params,
@@ -2081,6 +2078,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
       return false;
     if (!cond.locationPredicate.has_value())
       return true;
+    // LocationCheck offsets the continuous coordinates before block lookup.
     return matchLocationPredicate(context.world(), origin->x + cond.offsetX,
                                   origin->y + cond.offsetY,
                                   origin->z + cond.offsetZ,
@@ -2091,12 +2089,8 @@ bool evaluateLootCondition(const LootConditionNode &cond,
     if (!w)
       return false;
     std::optional<Pos> pos;
-    if (context.params().origin) {
-      const Vec3 &o = *context.params().origin;
-      pos = Pos{static_cast<int>(std::floor(o.x)),
-                static_cast<int>(std::floor(o.y)),
-                static_cast<int>(std::floor(o.z))};
-    }
+    if (context.params().origin)
+      pos = containingBlockPos(*context.params().origin);
     return testEnvironmentAttributeValue(*w, pos, cond.attributeId,
                                          cond.attributeValue);
   }
@@ -2117,7 +2111,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
     std::int64_t time = w->dayTime();
     if (cond.timePeriod.has_value() && *cond.timePeriod > 0)
       time %= *cond.timePeriod;
-    return cond.timeRange.test(context, static_cast<int>(time));
+    return cond.timeRange.test(context, static_cast<std::int32_t>(time));
   }
   case LootConditionNode::Kind::ValueCheck: {
     return cond.valueRange.test(context, cond.checkValue.getInt(context));
@@ -2168,7 +2162,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   switch (fn.kind) {
   case LootFunctionNode::Kind::SetCount: {
     const int base = fn.add ? stack.count : 0;
-    const int newCount = base + fn.numberValue.getInt(context);
+    const int newCount = wrapAdd32(base, fn.numberValue.getInt(context));
     if (newCount <= 0)
       return ItemStack{};
     stack.count = newCount;
@@ -2248,7 +2242,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       }
       int nextLevel = provider.getInt(context);
       if (fn.add)
-        nextLevel += current;
+        nextLevel = wrapAdd32(nextLevel, current);
       nextLevel = std::clamp(nextLevel, 0, 255);
       stack = applyEnchantmentToStack(std::move(stack), canonical, nextLevel);
     }
@@ -2261,10 +2255,11 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
           fn.add ? (1.0f - static_cast<float>(stack.damageValue()) /
                                static_cast<float>(maxDmg))
                  : 0.0f;
-      const float pct =
-          1.0f - std::clamp(fn.numberValue.getFloat(context) + base, 0.0f, 1.0f);
-      const int newDmg =
-          static_cast<int>(std::floor(pct * static_cast<float>(maxDmg)));
+      const float value = fn.numberValue.getFloat(context) + base;
+      const float clamped = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+      const float pct = 1.0f - clamped;
+      const float damage = pct * static_cast<float>(maxDmg);
+      const int newDmg = javaFloorInt(damage);
       stack = withItemDamage(std::move(stack), newDmg);
     }
     return stack;
@@ -2293,7 +2288,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         return stack;
       const float addition =
           static_cast<float>(level) * fn.numberValue.getFloat(context);
-      int nextCount = stack.count + javaMathRound(addition);
+      int nextCount = wrapAdd32(stack.count, javaMathRound(addition));
       if (fn.limit > 0 && nextCount > fn.limit)
         nextCount = fn.limit;
       if (nextCount <= 0)
@@ -2364,22 +2359,25 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       switch (fn.bonusFormula) {
       case LootFunctionNode::BonusFormula::OreDrops:
         if (level > 0) {
-          int bonus = context.random().nextInt(level + 2) - 1;
+          int bonus = context.random().nextInt(wrapAdd32(level, 2)) - 1;
           if (bonus < 0)
             bonus = 0;
-          newCount = stack.count * (bonus + 1);
+          newCount = wrapMul32(stack.count, bonus + 1);
         }
         break;
-      case LootFunctionNode::BonusFormula::UniformBonusCount:
-        newCount = stack.count +
-                   context.random().nextInt(fn.bonusMultiplier * level + 1);
+      case LootFunctionNode::BonusFormula::UniformBonusCount: {
+        const int bound = wrapAdd32(wrapMul32(fn.bonusMultiplier, level), 1);
+        newCount = wrapAdd32(stack.count, context.random().nextInt(bound));
         break;
-      case LootFunctionNode::BonusFormula::BinomialWithBonusCount:
-        for (int i = 0; i < level + fn.bonusExtra; ++i) {
+      }
+      case LootFunctionNode::BonusFormula::BinomialWithBonusCount: {
+        const int rounds = wrapAdd32(level, fn.bonusExtra);
+        for (int i = 0; i < rounds; ++i) {
           if (context.random().nextFloat() < fn.bonusProbability)
-            ++newCount;
+            newCount = wrapAdd32(newCount, 1);
         }
         break;
+      }
       }
       if (newCount <= 0)
         return ItemStack{};
@@ -2430,7 +2428,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     int duration = chosen.duration.getInt(context);
     if (chosen.effectId != "minecraft:instant_health" &&
         chosen.effectId != "minecraft:instant_damage") {
-      duration *= 20;
+      duration = wrapMul32(duration, 20);
     }
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
@@ -2452,12 +2450,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     if (!context.params().origin.has_value() && !context.world())
       return stack;
+    const Pos originPos = containingBlockPos(
+        context.params().origin.value_or(Vec3{0.0, 64.0, 0.0}));
     if (World *world = context.world()) {
-      const Vec3 originVec =
-          context.params().origin.value_or(Vec3{0.0, 64.0, 0.0});
-      const Pos originPos{static_cast<int>(std::floor(originVec.x)),
-                          static_cast<int>(std::floor(originVec.y)),
-                          static_cast<int>(std::floor(originVec.z))};
       auto found = findNearestMapStructure(
           *world, fn.mapDestination, originPos, fn.mapSearchRadius,
           fn.mapSkipExistingChunks);
@@ -2468,7 +2463,6 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
           static_cast<std::uint8_t>(std::clamp(fn.mapZoom, 0, 4)),
           fn.mapDecoration);
     }
-    const Vec3 origin = context.params().origin.value_or(Vec3{0.0, 64.0, 0.0});
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     ItemStack result = itemStack("minecraft:filled_map", stack.count);
@@ -2476,8 +2470,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
 
     nbt::Tag decEntry = nbt::Tag::makeCompound();
     decEntry.put("type", nbt::Tag::makeString(fn.mapDecoration));
-    decEntry.put("x", nbt::Tag::makeDouble(std::floor(origin.x)));
-    decEntry.put("z", nbt::Tag::makeDouble(std::floor(origin.z)));
+    decEntry.put("x", nbt::Tag::makeDouble(originPos.x));
+    decEntry.put("z", nbt::Tag::makeDouble(originPos.z));
     decEntry.put("rotation", nbt::Tag::makeDouble(180.0));
 
     nbt::Tag decMap = nbt::Tag::makeCompound();
@@ -3295,8 +3289,8 @@ std::optional<Pos> findNearestMapStructure(World &world,
     Pos bestPos{};
 
     auto recordCandidate = [&](Pos p) {
-      const double dx = static_cast<double>(p.x - origin.x);
-      const double dz = static_cast<double>(p.z - origin.z);
+      const double dx = static_cast<double>(p.x) - origin.x;
+      const double dz = static_cast<double>(p.z) - origin.z;
       const double d2 = dx * dx + dz * dz;
       if (!hasNearest || d2 < bestDistSqr) {
         hasNearest = true;
@@ -3311,8 +3305,8 @@ std::optional<Pos> findNearestMapStructure(World &world,
         continue;
       for (const ChunkTicketPos &cpos : *positions) {
         const Pos candidatePos = set->placement.getLocatePos(cpos);
-        const double dx = static_cast<double>(candidatePos.x - origin.x);
-        const double dz = static_cast<double>(candidatePos.z - origin.z);
+        const double dx = static_cast<double>(candidatePos.x) - origin.x;
+        const double dz = static_cast<double>(candidatePos.z) - origin.z;
         if (hasNearest && (dx * dx + dz * dz) >= bestDistSqr)
           continue;
         if (pickSetStructureForMap(world, *set, wanted, *nbg, rs, structState,
@@ -3326,18 +3320,20 @@ std::optional<Pos> findNearestMapStructure(World &world,
       const int chunkOriginX = origin.x >> 4;
       const int chunkOriginZ = origin.z >> 4;
       const int maxRadius = std::max(0, searchRadiusChunks);
-      for (int radius = 0; radius <= maxRadius; ++radius) {
+      for (std::int64_t radius = 0; radius <= maxRadius; ++radius) {
         bool foundInRadius = false;
         for (const auto *set : spreadSets) {
           const int spacing = std::max(1, set->placement.spacing);
-          for (int x = -radius; x <= radius; ++x) {
+          for (std::int64_t x = -radius; x <= radius; ++x) {
             const bool xEdge = (x == -radius || x == radius);
-            for (int z = -radius; z <= radius; ++z) {
+            for (std::int64_t z = -radius; z <= radius; ++z) {
               const bool zEdge = (z == -radius || z == radius);
               if (!xEdge && !zEdge)
                 continue;
-              const int sectorX = chunkOriginX + spacing * x;
-              const int sectorZ = chunkOriginZ + spacing * z;
+              const int sectorX = wrapAdd32(
+                  chunkOriginX, wrapMul32(spacing, static_cast<std::int32_t>(x)));
+              const int sectorZ = wrapAdd32(
+                  chunkOriginZ, wrapMul32(spacing, static_cast<std::int32_t>(z)));
               const ChunkTicketPos cpos =
                   set->placement.getPotentialStructureChunk(worldSeed, sectorX,
                                                             sectorZ);
@@ -3382,14 +3378,16 @@ std::optional<Pos> findNearestMapStructure(World &world,
       if (skipKnownStructures && start.references >= 8)
         continue;
       if (searchRadiusChunks > 0) {
-        const int cdx = std::abs(start.chunkPos.x - originChunkX);
-        const int cdz = std::abs(start.chunkPos.z - originChunkZ);
+        const auto cdx = std::abs(static_cast<std::int64_t>(start.chunkPos.x) -
+                                  originChunkX);
+        const auto cdz = std::abs(static_cast<std::int64_t>(start.chunkPos.z) -
+                                  originChunkZ);
         if (std::max(cdx, cdz) > searchRadiusChunks)
           continue;
       }
       const Pos p{(start.chunkPos.x << 4), 64, (start.chunkPos.z << 4)};
-      const double dx = static_cast<double>(p.x - origin.x);
-      const double dz = static_cast<double>(p.z - origin.z);
+      const double dx = static_cast<double>(p.x) - origin.x;
+      const double dz = static_cast<double>(p.z) - origin.z;
       const double d2 = dx * dx + dz * dz;
       if (!hasNearest || d2 < bestDistSqr) {
         hasNearest = true;

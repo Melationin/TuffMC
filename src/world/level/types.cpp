@@ -1,6 +1,8 @@
 #include "world/level/internal.hpp"
 #include "tuff/world/item/item.hpp"
 
+#include <cstdint>
+
 namespace tuff {
 BlockState rotatePillar(BlockState state, Rotation rotation) {
   if (rotation != Rotation::Clockwise90 &&
@@ -74,7 +76,10 @@ int Random::nextInt(int bound) {
   do {
     bits = next(31);
     value = bits % bound;
-  } while (bits - value + (bound - 1) < 0);
+  } while (static_cast<std::int32_t>(
+               static_cast<std::uint32_t>(bits) -
+               static_cast<std::uint32_t>(value) +
+               static_cast<std::uint32_t>(bound - 1)) < 0);
   return value;
 }
 std::int64_t Random::nextLong() {

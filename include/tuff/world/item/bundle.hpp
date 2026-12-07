@@ -22,6 +22,7 @@ bool isBundleItem(const ItemStack &stack);
 int bundleItemWeight(const ItemStack &stack);
 
 /// 返回收纳袋当前已占用的总重量（单位：1/64）。
+/// 超出容量时返回 `kBundleMaxWeight`。
 int bundleOccupancy(const ItemStack &bundle);
 
 /// 判定物品是否允许放入收纳袋（非空且非潜影盒 `*_shulker_box`）。

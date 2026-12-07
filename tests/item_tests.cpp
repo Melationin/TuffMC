@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -580,6 +583,248 @@ void testItemStackPointerAndAirNormalization() {
   assert(zeroCount.id() == "");
 }
 
+nbt::Tag stackTagWithComponents(std::string_view id, nbt::Tag components) {
+  nbt::Tag stack = nbt::Tag::makeCompound();
+  stack.put("id", nbt::Tag::makeString(id));
+  stack.put("components", std::move(components));
+  return stack;
+}
+
+void testDamageLimitsAndPresence() {
+  constexpr int maxDamage = std::numeric_limits<int>::max();
+  ItemComponentData data;
+  data.maxDamage = maxDamage;
+  for (int damage : {maxDamage - 1, maxDamage}) {
+    data.damage = damage;
+    ItemStack pick =
+        withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data);
+    assert(pick.damageValue() == damage);
+    const bool broke = pick.hurtAndBreak(2);
+    assert(broke && pick.empty());
+  }
+
+  data.maxDamage = 10;
+  data.damage = maxDamage;
+  const ItemStack overDamaged =
+      withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data);
+  assert(overDamaged.damageValue() == 10);
+
+  nbt::Tag components = nbt::Tag::makeCompound();
+  components.put("minecraft:max_damage", nbt::Tag::makeInt(10));
+  const auto withoutDamage =
+      decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components));
+  assert(withoutDamage && !withoutDamage->isDamageableItem());
+
+  components.put("minecraft:damage", nbt::Tag::makeInt(0));
+  auto withDamage =
+      decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components));
+  assert(withDamage && withDamage->isDamageableItem());
+  assert(withDamage->components->hasExplicitDamage && !withDamage->isDamaged());
+  assert(itemHasComponent(*withDamage, "minecraft:damage"));
+  assert(!withDamage->isSameItemSameComponents(*withoutDamage));
+  const nbt::Tag encoded = encodeItemStackNbt(*withDamage);
+  const nbt::Tag *encodedComponents = encoded.get("components");
+  assert(encodedComponents &&
+         nbt_util::getInt(*encodedComponents, "minecraft:damage") == 0);
+  assert(decodeItemStackNbt(encoded) == withDamage);
+
+  withDamage->count = 2;
+  const bool broke = withDamage->hurtAndBreak(10);
+  assert(broke && withDamage->count == 1 && withDamage->isDamageableItem());
+  assert(withDamage->damageValue() == 0);
+
+  const auto implicitDamage = itemStack(Items::DIAMOND_PICKAXE, 1);
+  assert(implicitDamage.isDamageableItem());
+  assert(!withRemovedItemComponent(implicitDamage, "minecraft:damage")
+              .isDamageableItem());
+  components.erase("minecraft:max_damage");
+  const auto redundantZero = decodeItemStackNbt(
+      stackTagWithComponents("minecraft:diamond_pickaxe", components));
+  assert(redundantZero && *redundantZero == implicitDamage);
+  assert(!encodeItemStackNbt(*redundantZero).contains("components"));
+}
+
+void testNestedItemTemplates() {
+  const nbt::Tag diamond = nbt::Tag::makeString("minecraft:diamond");
+  nbt::Tag nestedComponents = nbt::Tag::makeCompound();
+  nestedComponents.put("minecraft:custom_name", nbt::Tag::makeString("Wand"));
+  nbt::Tag stack =
+      stackTagWithComponents("minecraft:stick", std::move(nestedComponents));
+  stack.put("count", nbt::Tag::makeInt(99));
+  nbt::Tag wrappedDiamond = nbt::Tag::makeCompound();
+  wrappedDiamond.put("", diamond);
+
+  for (const char *key : {"minecraft:bundle_contents",
+                          "minecraft:charged_projectiles", "minecraft:container"}) {
+    const bool isContainer = std::string_view(key) == "minecraft:container";
+    auto decode = [&](nbt::Tag list) {
+      nbt::Tag components = nbt::Tag::makeCompound();
+      components.put(key, std::move(list));
+      return codec::decodeNbt<ItemStack>(
+          stackTagWithComponents("minecraft:bundle", std::move(components)));
+    };
+    auto entryFor = [&](nbt::Tag item, int slot) {
+      if (!isContainer)
+        return item;
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("slot", nbt::Tag::makeInt(slot));
+      entry.put("item", std::move(item));
+      return entry;
+    };
+
+    nbt::Tag list = nbt::Tag::makeList(10);
+    list.asList().push_back(entryFor(isContainer ? diamond : wrappedDiamond, 0));
+    list.asList().push_back(entryFor(stack, 1));
+    const auto valid = decode(list);
+    assert(valid && valid.value().components);
+    const auto &data = *valid.value().components;
+    const auto &items = isContainer
+                            ? data.containerItems
+                            : (std::string_view(key) == "minecraft:bundle_contents"
+                                   ? data.bundleContents
+                                   : data.chargedProjectiles);
+    assert(items.size() == 2 && items[0] == itemStack(Items::DIAMOND, 1));
+    assert(items[1] == withItemCustomName(itemStack(Items::STICK, 99), "Wand"));
+    if (!isContainer) {
+      nbt::Tag strings = nbt::Tag::makeList(8);
+      strings.asList().push_back(diamond);
+      assert(decode(std::move(strings)));
+    }
+
+    auto replaceLast = [&](nbt::Tag item) {
+      nbt::Tag invalid = list;
+      if (!isContainer && !item.isCompound()) {
+        nbt::Tag wrapper = nbt::Tag::makeCompound();
+        wrapper.put("", std::move(item));
+        item = std::move(wrapper);
+      }
+      invalid.asList().back() = entryFor(std::move(item), 1);
+      return decode(std::move(invalid));
+    };
+    assert(replaceLast(nbt::Tag::makeString("minecraft:no_such_item")).code() ==
+           codec::CodecErrorCode::InvalidValue);
+    assert(replaceLast(nbt::Tag::makeInt(1)).code() ==
+           codec::CodecErrorCode::InvalidType);
+    for (const std::int64_t count : {std::int64_t{0}, std::int64_t{100},
+                                     std::numeric_limits<std::int64_t>::max()}) {
+      nbt::Tag badCount = stack;
+      badCount.put("count", nbt::Tag::makeLong(count));
+      assert(replaceLast(std::move(badCount)).code() ==
+             codec::CodecErrorCode::InvalidValue);
+    }
+    nbt::Tag wrongCountType = stack;
+    wrongCountType.put("count", nbt::Tag::makeString("2"));
+    assert(replaceLast(std::move(wrongCountType)).code() ==
+           codec::CodecErrorCode::InvalidType);
+  }
+}
+
+void testRichNamesAndFilterableBooks() {
+  nbt::Tag styled = nbt::Tag::makeCompound();
+  styled.put("text", nbt::Tag::makeString("Gold"));
+  styled.put("color", nbt::Tag::makeString("gold"));
+  nbt::Tag selector = nbt::Tag::makeCompound();
+  selector.put("selector", nbt::Tag::makeString("@p"));
+  nbt::Tag translated = nbt::Tag::makeCompound();
+  translated.put("translate", nbt::Tag::makeString("book.example"));
+  nbt::Tag richList = nbt::Tag::makeList(10);
+  richList.asList().push_back(styled);
+  richList.asList().push_back(selector);
+
+  auto filterable = [](nbt::Tag raw, nbt::Tag filtered) {
+    nbt::Tag tag = nbt::Tag::makeCompound();
+    tag.put("raw", std::move(raw));
+    tag.put("filtered", std::move(filtered));
+    return tag;
+  };
+  nbt::Tag writable = nbt::Tag::makeCompound();
+  nbt::Tag writablePages = nbt::Tag::makeList(10);
+  nbt::Tag plainPage = nbt::Tag::makeCompound();
+  plainPage.put("", nbt::Tag::makeString("First"));
+  writablePages.asList().push_back(std::move(plainPage));
+  writablePages.asList().push_back(
+      filterable(nbt::Tag::makeString("Raw"), nbt::Tag::makeString("")));
+  writable.put("pages", std::move(writablePages));
+
+  nbt::Tag written = nbt::Tag::makeCompound();
+  written.put("title", filterable(nbt::Tag::makeString("Raw title"),
+                                  nbt::Tag::makeString("Filtered title")));
+  written.put("author", nbt::Tag::makeString("Author"));
+  nbt::Tag writtenPages = nbt::Tag::makeList(10);
+  writtenPages.asList().push_back(filterable(translated, richList));
+  writtenPages.asList().push_back(filterable(richList, nbt::Tag::makeString("Safe")));
+  written.put("pages", std::move(writtenPages));
+
+  nbt::Tag components = nbt::Tag::makeCompound();
+  components.put("minecraft:custom_name", styled);
+  components.put("minecraft:item_name", richList);
+  components.put("minecraft:writable_book_content", std::move(writable));
+  components.put("minecraft:written_book_content", std::move(written));
+  const auto decoded = decodeItemStackNbt(
+      stackTagWithComponents("minecraft:written_book", std::move(components)));
+  assert(decoded && decoded->components);
+  const auto &data = *decoded->components;
+  assert(data.customName == "Gold" && data.customNameTag == styled);
+  assert(data.itemName == "Gold@p" && data.itemNameTag == richList);
+  assert((data.writableBookPages == std::vector<std::string>{"First", "Raw"}));
+  assert(data.writableBookFilteredPages.size() == 2);
+  assert(!data.writableBookFilteredPages[0] && data.writableBookFilteredPages[1] == "");
+  assert(data.writtenBookContent);
+  const auto &book = *data.writtenBookContent;
+  assert(book.title == "Raw title" && book.filteredTitle == "Filtered title");
+  assert(book.pages.size() == 2 && book.pages[0] == "book.example");
+  assert(book.rawPageTags.size() == 2 && book.filteredPageTags.size() == 2);
+  assert(book.rawPageTags[0] == translated && book.rawPageTags[1] == richList);
+  assert(book.filteredPageTags[0] == richList &&
+         book.filteredPageTags[1] == nbt::Tag::makeString("Safe"));
+
+  const nbt::Tag encoded = encodeItemStackNbt(*decoded);
+  const auto reparsed = nbt::parseRoot(nbt::writeRoot(nbt::RootTag{"stack", encoded}));
+  assert(decodeItemStackNbt(reparsed.value) == decoded);
+  const nbt::Tag renamed = encodeItemStackNbt(withItemCustomName(*decoded, "New"));
+  const nbt::Tag *renamedComponents = renamed.get("components");
+  assert(renamedComponents &&
+         nbt_util::getString(*renamedComponents, "minecraft:custom_name") == "New");
+}
+
+void testNumericComponentNbtBounds() {
+  for (const std::uint8_t duration : {std::uint8_t{128}, std::uint8_t{255}}) {
+    const ItemStack rocket = withItemFireworks(
+        itemStack(Items::FIREWORK_ROCKET, 1), FireworksData{duration, {}});
+    assert(decodeItemStackNbt(encodeItemStackNbt(rocket)) == rocket);
+  }
+  nbt::Tag levels = nbt::Tag::makeCompound();
+  levels.put("unbreaking", nbt::Tag::makeInt(1));
+  levels.put("quick_charge", nbt::Tag::makeInt(255));
+  levels.put("mending", nbt::Tag::makeInt(0));
+  levels.put("efficiency", nbt::Tag::makeInt(256));
+  levels.put("fortune", nbt::Tag::makeLong(4294967297LL));
+  nbt::Tag legacy = nbt::Tag::makeCompound();
+  legacy.put("levels", levels);
+  nbt::Tag components = nbt::Tag::makeCompound();
+  components.put("minecraft:enchantments", std::move(legacy));
+  components.put("minecraft:stored_enchantments", std::move(levels));
+  const auto stack = decodeItemStackNbt(
+      stackTagWithComponents("minecraft:crossbow", std::move(components)));
+  assert(stack && stack->components);
+  const auto &enchantments = stack->components->enchantments;
+  assert(enchantments.size() == 2 && enchantments.at("minecraft:unbreaking") == 1);
+  assert(enchantments.at("minecraft:quick_charge") == 255);
+  assert(stack->components->storedEnchantments == enchantments);
+
+  for (double seconds : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::max()}) {
+    nbt::Tag cd = nbt::Tag::makeCompound();
+    cd.put("seconds", nbt::Tag::makeDouble(seconds));
+    nbt::Tag itemComponents = nbt::Tag::makeCompound();
+    itemComponents.put("minecraft:use_cooldown", std::move(cd));
+    const auto rejected = decodeItemStackNbt(
+        stackTagWithComponents("minecraft:stick", std::move(itemComponents)));
+    assert(rejected && !itemHasComponent(*rejected, "minecraft:use_cooldown"));
+  }
+}
+
 void testStage1ComponentsNbtAndWorldMaps() {
   // 1. All 8 new components NBT round-trip + withItem* helpers
   {
@@ -708,6 +953,10 @@ int main() {
   testItemUseOnAndInAir();
   testItemBehavioursDispatchTable();
   testItemStackPointerAndAirNormalization();
+  testDamageLimitsAndPresence();
+  testNestedItemTemplates();
+  testRichNamesAndFilterableBooks();
+  testNumericComponentNbtBounds();
   testStage1ComponentsNbtAndWorldMaps();
   std::cout << "item_tests passed\n";
   return 0;

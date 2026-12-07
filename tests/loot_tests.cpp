@@ -29,9 +29,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -150,6 +155,273 @@ void testNumberProvidersAndIntRange() {
   assert(!r.test(ctx, 2) && r.test(ctx, 3) && r.test(ctx, 7) && !r.test(ctx, 8));
   assert(IntRange::lowerBound(2).clamp(ctx, 0) == 2);
   assert(IntRange::upperBound(5).clamp(ctx, 9) == 5);
+}
+
+constexpr auto kIntMin = std::numeric_limits<std::int32_t>::min();
+constexpr auto kIntMax = std::numeric_limits<std::int32_t>::max();
+
+void testLootContextOwnershipAndNumericBoundaries() {
+  LootTableRegistry registry;
+  LootContext::Builder builder(LootParams{.luck = 2.5f});
+  auto owned = builder.withRegistry(&registry).create();
+  assert(owned.luck() == 2.5f);
+  LootParams params{.luck = 1.0f};
+  LootContext snapshot(params, LootRng(worldgen::LegacyRandomSource(0)));
+  params.luck = 5.0f;
+  assert(snapshot.luck() == 1.0f);
+
+  constexpr int bound = 1073741825;
+  Random rng(0);
+  assert(rng.nextInt(bound) == 516548029); // The first two Java LCG samples reject.
+  Random uniformRng(0);
+  LootContext uniformCtx(LootParams{}, LootRng(&uniformRng));
+  const auto uniform = NumberProvider::uniform(
+      NumberProvider::constant(0.0f), NumberProvider::constant(1073741824.0f));
+  assert(uniform.getInt(uniformCtx) == 516548029);
+  const auto wide = NumberProvider::uniform(
+      NumberProvider::constant(static_cast<float>(kIntMin)),
+      NumberProvider::constant(static_cast<float>(kIntMax)));
+  bool rejected = false;
+  try {
+    (void)wide.getInt(uniformCtx);
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  assert(rejected); // Java's wrapped width is zero.
+
+  assert(IntRange::range(5, 2).clamp(snapshot, 0) == 2);
+  LevelBasedValueIR clamped;
+  clamped.kind = LevelBasedValueIR::Kind::Clamped;
+  clamped.a = 5;
+  clamped.b = 2;
+  assert(clamped.calculate(0) == 2.0f);
+
+  World world;
+  auto &tag = world.commandStorage["minecraft:loot_test"];
+  tag = nbt::Tag::makeCompound();
+  LootContext storageCtx(LootParams{.world = &world}, LootRng(&uniformRng));
+  const auto provider = NumberProvider::storage("loot_test", "v");
+  const auto assertStorage = [&](nbt::Tag value, int expected) {
+    tag.put("v", std::move(value));
+    assert(provider.getInt(storageCtx) == expected);
+  };
+  assertStorage(nbt::Tag::makeByte(-1), -1);
+  assertStorage(nbt::Tag::makeShort(-200), -200);
+  assertStorage(nbt::Tag::makeInt(kIntMin), kIntMin);
+  assertStorage(nbt::Tag::makeLong(0x1FFFFFFFFLL), -1);
+  assertStorage(nbt::Tag::makeFloat(-1.75f), -1);
+  assertStorage(nbt::Tag::makeDouble(2147483648.0), kIntMax);
+  assertStorage(nbt::Tag::makeDouble(-2147483649.0), kIntMin);
+  assertStorage(nbt::Tag::makeDouble(std::numeric_limits<double>::quiet_NaN()), 0);
+
+  const auto sum = [](float value) {
+    return NumberProvider::sum({NumberProvider::constant(value)});
+  };
+  assert(sum(-1.25f).getInt(snapshot) == -2);
+  assert(sum(2147483648.0f).getInt(snapshot) == kIntMax);
+  assert(sum(-std::numeric_limits<float>::infinity()).getInt(snapshot) == kIntMin);
+  assert(sum(std::numeric_limits<float>::quiet_NaN()).getInt(snapshot) == 0);
+}
+
+void testCheckedLootJsonIntegers() {
+  LootTableRegistry registry;
+  std::string error;
+  assert(registry.loadSingleJson("test:weights", R"({"pools":[{"rolls":1,
+    "entries":[{"type":"minecraft:empty","weight":2147483647,"quality":-2147483648}]}]})",
+                                 error));
+  const auto &entry = registry.find("test:weights")->pools[0].entries[0];
+  assert(entry.weight == kIntMax && entry.quality == kIntMin);
+  for (std::string_view literal : {"2147483648", "-2147483649",
+                                   "2147483647.00000001", "1.5", "1e309"}) {
+    const std::string json = R"({"pools":[{"rolls":1,"entries":[{"type":"minecraft:empty","weight":)" +
+                             std::string(literal) + "}]}]}";
+    assert(!registry.loadSingleJson("test:bad_weight", json, error));
+  }
+
+  LootConditionNode condition;
+  assert(parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+    "period":9223372036854775807,"value":2147483647})", condition, error));
+  assert(condition.timePeriod == std::numeric_limits<std::int64_t>::max());
+  assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+    "period":9223372036854775808,"value":0})", condition, error));
+  assert(!parseLootPredicateJson(R"({"condition":"minecraft:time_check",
+    "value":2147483648})", condition, error));
+  assert(!parseLootPredicateJson(R"({"condition":"minecraft:location_check",
+    "offsetX":-2147483649})", condition, error));
+
+  std::vector<LootFunctionNode> functions;
+  assert(parseLootItemModifierJson(R"({"function":"minecraft:set_loot_table",
+    "name":"test:loot","seed":-9223372036854775808})", functions, error));
+  assert(functions[0].lootTableSeed == std::numeric_limits<std::int64_t>::min());
+  assert(parseLootItemModifierJson(R"({"function":"minecraft:set_loot_table",
+    "name":"test:loot","seed":9.223372036854775807e18})", functions, error));
+  assert(functions[0].lootTableSeed == std::numeric_limits<std::int64_t>::max());
+  assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_loot_table",
+    "name":"test:loot","seed":-9223372036854775809})", functions, error));
+  assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_fireworks",
+    "flight_duration":2147483648})", functions, error));
+  assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_components",
+    "components":{"minecraft:max_damage":2147483648}})", functions, error));
+  assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_count","count":
+    {"type":"minecraft:enchantment_level","amount":
+    {"type":"minecraft:clamped","value":1,"min":5,"max":2}}})",
+                                    functions, error));
+}
+
+void testLootArithmeticAndLocationBoundaries() {
+  Random rng(3);
+  LootParams params{.luck = 1.0f};
+  LootContext ctx(params, LootRng(&rng));
+  const auto maxNumber = NumberProvider::constant(static_cast<float>(kIntMax));
+
+  LootEntry weighted;
+  weighted.weight = kIntMax;
+  weighted.quality = kIntMax;
+  assert(weighted.effectiveWeight(2.0f) == kIntMax);
+  assert(weighted.effectiveWeight(std::numeric_limits<float>::quiet_NaN()) == 0);
+  weighted.type = LootEntry::Type::Item;
+  weighted.itemName = "minecraft:stone";
+  LootPool pool;
+  pool.entries = {weighted, weighted};
+  int count = 0;
+  LootStackSink sink{&count, [](void *out, ItemStack) {
+                       ++*static_cast<int *>(out);
+                     }};
+  pool.addRandomItems(ctx, sink);
+  assert(count == 0); // Wrapped total weight is negative.
+  pool.entries.pop_back();
+  pool.bonusRolls = maxNumber;
+  pool.addRandomItems(ctx, sink);
+  assert(count == 0); // One roll plus INT_MAX wraps negative.
+  pool.bonusRolls = NumberProvider::constant(0);
+  pool.addRandomItems(ctx, sink);
+  assert(count == 1);
+
+  ItemStack stone = itemStack("minecraft:stone", 1);
+  LootFunctionNode fn;
+  fn.kind = LootFunctionNode::Kind::SetCount;
+  fn.add = true;
+  fn.numberValue = maxNumber;
+  assert(applyLootFunction(fn, stone, ctx).empty());
+
+  ItemComponentData toolData;
+  toolData.enchantments["minecraft:fortune"] = 1;
+  toolData.maxDamage = kIntMax;
+  const ItemStack tool = withItemComponents(
+      itemStack("minecraft:diamond_pickaxe", 1), std::move(toolData));
+  params.tool = &tool;
+  LootContext toolCtx(params, LootRng(&rng));
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::SetDamage;
+  assert(applyLootFunction(fn, tool, toolCtx).damageValue() == kIntMax);
+  fn.numberValue = NumberProvider::constant(std::numeric_limits<float>::quiet_NaN());
+  assert(applyLootFunction(fn, tool, toolCtx).damageValue() == 0);
+
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::SetEnchantments;
+  fn.add = true;
+  fn.enchantments.emplace_back("minecraft:fortune", maxNumber);
+  assert(applyLootFunction(fn, tool, toolCtx).enchantmentLevel("fortune") == 0);
+
+  stone.count = kIntMax;
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::ApplyBonus;
+  fn.id = "minecraft:fortune";
+  fn.bonusFormula = LootFunctionNode::BonusFormula::OreDrops;
+  // Seed 3 selects a multiplier of 2.
+  assert(applyLootFunction(fn, stone, toolCtx).empty());
+  fn.bonusFormula = LootFunctionNode::BonusFormula::UniformBonusCount;
+  fn.bonusMultiplier = 2;
+  rng.setSeed(3);
+  assert(applyLootFunction(fn, stone, toolCtx).empty());
+  fn.bonusMultiplier = kIntMax;
+  bool rejected = false;
+  try {
+    (void)applyLootFunction(fn, stone, toolCtx);
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  assert(rejected); // Wrapped bound is negative.
+  fn.bonusFormula = LootFunctionNode::BonusFormula::BinomialWithBonusCount;
+  fn.bonusProbability = 1.0f;
+  assert(applyLootFunction(fn, stone, toolCtx).empty());
+  fn.bonusExtra = kIntMax;
+  assert(applyLootFunction(fn, stone, toolCtx).count == kIntMax);
+
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::SetStewEffect;
+  fn.stewEffects.push_back({"minecraft:night_vision", maxNumber});
+  const ItemStack stew =
+      applyLootFunction(fn, itemStack("minecraft:suspicious_stew", 1), ctx);
+  const auto &effects = stew.components->extraComponents.at(
+      "minecraft:suspicious_stew_effects");
+  assert(effects.asList().front().get("duration")->asNumber() == -20);
+
+  World world;
+  auto killer = std::make_shared<ServerPlayer>(world, Vec3{}, "Tester");
+  killer->setItemSlot(EquipmentSlot::MainHand, withItemEnchantment(
+      itemStack("minecraft:diamond_sword", 1), "minecraft:looting", 1));
+  LootContext killerCtx(LootParams{.attackingEntity = killer.get()},
+                        LootRng(&rng));
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::EnchantedCountIncrease;
+  fn.id = "minecraft:looting";
+  fn.numberValue = maxNumber;
+  fn.limit = 64;
+  assert(applyLootFunction(fn, itemStack("minecraft:stone", 1), killerCtx).empty());
+
+  LootContext locationCtx(
+      LootParams{.world = &world, .origin = Vec3{1.5, 64.0, -0.5}},
+      LootRng(&rng));
+  LootConditionNode location;
+  location.kind = LootConditionNode::Kind::LocationCheck;
+  location.offsetX = kIntMax;
+  auto &predicate = location.locationPredicate.emplace();
+  predicate.posX = DoubleBoundsIR{2147483648.5, 2147483648.5};
+  assert(evaluateLootCondition(location, locationCtx));
+  predicate.hasBlock = true;
+  assert(!evaluateLootCondition(location, locationCtx)); // Saturated block is unloaded.
+  assert((loot_detail::containingBlockPos({2147483648.5, -0.5, -2147483649.0}) ==
+          Pos{kIntMax, -1, kIntMin}));
+
+  const Vec3 distantOrigin{2147483648.5, 64.0, -2147483649.0};
+  LootContext attributeCtx(LootParams{.world = &world, .origin = distantOrigin},
+                           LootRng(&rng));
+  const auto skyLightLevel =
+      NumberProvider::environmentAttribute("minecraft:gameplay/sky_light_level");
+  assert(skyLightLevel.getInt(attributeCtx) == 15 - world.skyDarken);
+
+  LootContext mapCtx(LootParams{.origin = distantOrigin}, LootRng(&rng));
+  fn = {};
+  fn.kind = LootFunctionNode::Kind::ExplorationMap;
+  const ItemStack map =
+      applyLootFunction(fn, itemStack("minecraft:map", 1), mapCtx);
+  assert(map.is(Items::FILLED_MAP));
+  const auto &decorations =
+      map.components->extraComponents.at("minecraft:map_decorations");
+  assert(decorations.get("+")->get("x")->asReal() == kIntMax);
+  assert(decorations.get("+")->get("z")->asReal() == kIntMin);
+}
+
+void testAcyclicLootTableNestingLimit() {
+  std::vector<std::shared_ptr<LootTable>> chain;
+  for (std::size_t i = 0; i <= LootContext::kMaxLootTableNestingDepth; ++i)
+    chain.push_back(std::make_shared<LootTable>());
+  for (std::size_t i = 0; i < chain.size(); ++i) {
+    auto &entry = chain[i]->pools.emplace_back().entries.emplace_back();
+    if (i + 1 < chain.size()) {
+      entry.type = LootEntry::Type::LootTable;
+      entry.inlineTable = chain[i + 1];
+    } else {
+      entry.type = LootEntry::Type::Item;
+      entry.itemName = "minecraft:stone";
+    }
+  }
+  LootContext ctx(LootParams{}, LootRng(worldgen::LegacyRandomSource(0)));
+  assert(chain.front()->getRandomItems(ctx).empty());
+  assert(!ctx.hasVisitedTable(chain.front().get()));
+  assert(ctx.cycleCount() == 0);
+  assert(chain[1]->getRandomItems(ctx).size() == 1);
 }
 
 void testEntriesWeightsAlternativesCyclesTagDynamicSplitter() {
@@ -1088,6 +1360,38 @@ void testRandomSequencesAndPersistence() {
   }
 }
 
+void testRandomSequenceHandlesOutliveEntriesAndOwner() {
+  constexpr std::string_view key = "test:sequence";
+  auto expected = RandomSequence::createSequence(42, key);
+  auto detached = [&] {
+    RandomSequences sequences;
+    auto old = sequences.get(key, 42);
+    auto alias = sequences.get(key, 42);
+    assert(old.inner() == alias.inner());
+    assert(alias.nextLong() == expected.nextLong());
+
+    sequences.reset(key, 80);
+    auto replacement = sequences.get(key, 80);
+    auto expectedReplacement = RandomSequence::createSequence(80, key);
+    assert(replacement.inner() != old.inner());
+    assert(replacement.nextLong() == expectedReplacement.nextLong());
+    sequences.clearDirty();
+    assert(old.nextLong() == expected.nextLong());
+    assert(sequences.dirty());
+
+    RandomSequences copy = sequences;
+    assert(copy.get(key, 80).inner() != replacement.inner());
+    copy.clearDirty();
+    assert(!copy.dirty() && sequences.dirty());
+
+    assert(sequences.clear() == 1);
+    assert(replacement.nextLong() == expectedReplacement.nextLong());
+    assert(old.nextLong() == expected.nextLong());
+    return old;
+  }();
+  assert(detached.nextLong() == expected.nextLong());
+}
+
 void testLt3BlockDropsIntegration() {
   World world;
   world.setSeed(26103);
@@ -1776,6 +2080,10 @@ void testLt5TailFunctionsAndContainerFill() {
 int main() {
   testAll1326VanillaTablesParse();
   testNumberProvidersAndIntRange();
+  testLootContextOwnershipAndNumericBoundaries();
+  testCheckedLootJsonIntegers();
+  testLootArithmeticAndLocationBoundaries();
+  testAcyclicLootTableNestingLimit();
   testEntriesWeightsAlternativesCyclesTagDynamicSplitter();
   testLt1FunctionsAndTodoMarkers();
   testLt2BlockTablesAndToolEnchantments();
@@ -1783,6 +2091,7 @@ int main() {
   testLt2CopyStateCopyComponentsLocationAndEnchantLevels();
   testDataPackOverlay();
   testRandomSequencesAndPersistence();
+  testRandomSequenceHandlesOutliveEntriesAndOwner();
   testPiglinBarteringWorldE2E();
   testLt3BlockDropsIntegration();
   testLt4EntityDropsAndShearingIntegration();

@@ -239,6 +239,10 @@ struct WrittenBookContent {
   int generation = 0;
   std::vector<std::string> pages;
   bool resolved = false;
+  std::optional<std::string> filteredTitle{};
+  // Indexed by page when populated. Plain raw pages use the pages vector.
+  std::vector<std::optional<nbt::Tag>> rawPageTags{};
+  std::vector<std::optional<nbt::Tag>> filteredPageTags{};
   bool operator==(const WrittenBookContent &) const = default;
 };
 
@@ -311,20 +315,26 @@ struct ItemComponentData {
   /// 显式移除的组件 ID 列表（对应 26.1 `DataComponentPatch` 中的 `!minecraft:<id>`），
   /// 按规范化 `minecraft:<id>` 升序去重存储；常见空场景下零堆分配。
   std::vector<std::string> removedComponents;
+  std::vector<std::optional<std::string>> writableBookFilteredPages;
+  std::optional<nbt::Tag> customNameTag;
+  std::optional<nbt::Tag> itemNameTag;
+  bool hasExplicitDamage = false;
 
   bool isComponentRemoved(std::string_view componentId) const noexcept;
   void markComponentRemoved(std::string_view componentId);
   void unmarkComponentRemoved(std::string_view componentId);
 
   bool empty() const noexcept {
-    return !maxStackSize && !maxDamage && damage == 0 && !unbreakable &&
-           !customName && !itemName && !repairCost && enchantments.empty() &&
+    return !maxStackSize && !maxDamage && damage == 0 && !hasExplicitDamage &&
+           !unbreakable && !customName && !itemName && !customNameTag &&
+           !itemNameTag && !repairCost && enchantments.empty() &&
            storedEnchantments.empty() && blockState.empty() &&
            potionId.empty() && !potionCustomColor &&
            potionCustomEffects.empty() && !potionCustomName && !dyedColor &&
            containerItems.empty() && bundleContents.empty() &&
            chargedProjectiles.empty() && !mapId && writableBookPages.empty() &&
-           !writtenBookContent && !instrumentId && !lodestoneTracker &&
+           writableBookFilteredPages.empty() && !writtenBookContent &&
+           !instrumentId && !lodestoneTracker &&
            !fireworkExplosion && !fireworks && !useCooldown &&
            extraComponents.empty() && removedComponents.empty();
   }

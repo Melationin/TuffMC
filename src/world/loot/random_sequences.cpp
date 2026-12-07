@@ -105,6 +105,38 @@ RandomSequences::RandomSequences(std::int32_t salt, bool includeWorldSeed,
       includeWorldSeed_(includeWorldSeed),
       includeSequenceId_(includeSequenceId) {}
 
+RandomSequences::RandomSequences(const RandomSequences &other)
+    : SavedData(other), salt_(other.salt_),
+      includeWorldSeed_(other.includeWorldSeed_),
+      includeSequenceId_(other.includeSequenceId_),
+      dirtyFlag_(std::make_shared<bool>(other.dirty())),
+      sequences_(other.sequences_) {}
+
+RandomSequences &RandomSequences::operator=(const RandomSequences &other) {
+  if (this != &other)
+    *this = RandomSequences(other);
+  return *this;
+}
+
+bool RandomSequences::dirty() const noexcept {
+  return SavedData::dirty() || (dirtyFlag_ && *dirtyFlag_);
+}
+
+void RandomSequences::setDirty(bool value) noexcept {
+  SavedData::setDirty(value);
+  if (dirtyFlag_)
+    *dirtyFlag_ = value;
+}
+
+bool RandomSequences::saveIfDirty(const std::filesystem::path &path) {
+  // SavedData gates writes on its own flag. Keep the handle flag set on failure.
+  SavedData::setDirty(dirty());
+  if (!SavedData::saveIfDirty(path))
+    return false;
+  clearDirty();
+  return true;
+}
+
 std::string RandomSequences::normalizeKey(std::string_view key) {
   return canonicalName(std::string(key));
 }
@@ -113,7 +145,7 @@ RandomSequence
 RandomSequences::createSequence(std::string_view normalizedKey,
                                 std::int64_t worldSeed, std::int32_t salt,
                                 bool includeWorldSeed,
-                                bool includeSequenceId) const noexcept {
+                                bool includeSequenceId) const {
   // Java: long seed = (includeWorldSeed ? worldSeed : 0L) ^ salt;
   const std::int64_t effectiveWorldSeed = includeWorldSeed ? worldSeed : 0;
   const std::int64_t seed = effectiveWorldSeed ^ static_cast<std::int64_t>(salt);
@@ -138,8 +170,10 @@ RandomSequence &RandomSequences::getOrCreateSequence(std::string_view key,
 
 RandomSequences::DirtyMarkingRandomSource
 RandomSequences::get(std::string_view key, std::int64_t worldSeed) {
+  if (!dirtyFlag_)
+    dirtyFlag_ = std::make_shared<bool>(false);
   RandomSequence &seq = getOrCreateSequence(key, worldSeed);
-  return DirtyMarkingRandomSource(this, &seq.random());
+  return DirtyMarkingRandomSource(seq.source_, dirtyFlag_);
 }
 
 const RandomSequence *RandomSequences::find(std::string_view key) const {
@@ -152,16 +186,12 @@ int RandomSequences::clear() {
   const int count = static_cast<int>(sequences_.size());
   sequences_.clear();
   if (count > 0)
-    dirty_ = true;
+    setDirty();
   return count;
 }
 
 void RandomSequences::reset(std::string_view key, std::int64_t worldSeed) {
-  std::string normalized = normalizeKey(key);
-  RandomSequence seq = createSequence(normalized, worldSeed, salt_,
-                                      includeWorldSeed_, includeSequenceId_);
-  sequences_.insert_or_assign(std::move(normalized), std::move(seq));
-  dirty_ = true;
+  reset(key, worldSeed, salt_, includeWorldSeed_, includeSequenceId_);
 }
 
 void RandomSequences::reset(std::string_view key, std::int64_t worldSeed,
@@ -171,7 +201,7 @@ void RandomSequences::reset(std::string_view key, std::int64_t worldSeed,
   RandomSequence seq = createSequence(normalized, worldSeed, salt,
                                       includeWorldSeed, includeSequenceId);
   sequences_.insert_or_assign(std::move(normalized), std::move(seq));
-  dirty_ = true;
+  setDirty();
 }
 
 RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
@@ -240,7 +270,6 @@ RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
         RandomSequence(worldgen::XoroshiroRandomSource(seedLo, seedHi)));
   }
 
-  out.dirty_ = false;
   return out;
 }
 
