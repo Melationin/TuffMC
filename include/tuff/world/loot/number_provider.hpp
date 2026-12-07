@@ -41,6 +41,8 @@ public:
     Attacker = 2,
     DirectAttacker = 3,
     AttackingPlayer = 4,
+    TargetEntity = 5,
+    InteractingEntity = 6,
   };
 
   NumberProvider() noexcept = default;

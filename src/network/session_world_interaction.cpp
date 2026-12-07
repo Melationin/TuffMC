@@ -796,6 +796,17 @@ void Session::useItemOn(Reader &in) {
                                  res.useDurationTicks, false};
       setLivingUseFlags(true, hand == 1);
     }
+    if (res.serverSwing && playerEntity_ && !playerEntity_->isRemoved()) {
+      const std::uint8_t action = hand == 0 ? 0 : 3;
+      const int playerId = playerEntity_->id;
+      if (world_->observers().entityAnimateObserver)
+        world_->observers().entityAnimateObserver(playerId, action);
+      // sendAnimate filters the local player for client-initiated swings.
+      Writer animation;
+      animation.varInt(playerId);
+      animation.u8(action);
+      packet(data_.playClientbound.animate, std::move(animation));
+    }
     return true;
   };
   bool blockConsumed = false;
@@ -902,7 +913,35 @@ void Session::useItemOn(Reader &in) {
         playerEntity_ ? playerEntity_->mayBuild
                       : (gameMode_ == 0 || gameMode_ == 1);
     const BlockEntityType oldBeType = old.block().blockEntityType();
-    bool callUseWithoutItem = !usedItemOn;
+    // The legacy block callbacks only report consumption. Translate the
+    // explicit PASS cases before applying the default block fallback.
+    InteractionOutcome blockItemOutcome = InteractionOutcome::TryWithEmptyHand;
+    if (usedItemOn) {
+      blockItemOutcome = InteractionOutcome::Success;
+    } else if ((old.is(Blocks::NOTE_BLOCK) && face == Direction::Up &&
+                held.item() &&
+                itemHasTag(*held.item(), "minecraft:noteblock_top_instruments")
+                    .value_or(false)) ||
+               (old.block().isCandleCake() &&
+                (held.is(Items::FLINT_AND_STEEL) ||
+                 held.is(Items::FIRE_CHARGE))) ||
+               (oldBeType == BlockEntityType::CopperGolemStatue &&
+                held.item() &&
+                itemHasTag(*held.item(), "minecraft:axes").value_or(false)) ||
+               (old.is(Blocks::RESPAWN_ANCHOR) && hand == 0 &&
+                inventory_[40].is(Items::GLOWSTONE) &&
+                propertyValue(old, PropertyKind::Charges, 0) < 4) ||
+               (oldBeType == BlockEntityType::Lectern &&
+                propertyValue(old, PropertyKind::HasBook, 0) == 0 &&
+                (held.empty() ||
+                 itemHasTag(held.id(), "minecraft:lectern_books")
+                     .value_or(false))) ||
+               (oldBeType == BlockEntityType::DecoratedPot &&
+                !decoratedPotEntityAt(*world_, clicked))) {
+      blockItemOutcome = InteractionOutcome::Pass;
+    }
+    bool callUseWithoutItem =
+        hand == 0 && blockItemOutcome == InteractionOutcome::TryWithEmptyHand;
     if (callUseWithoutItem &&
         (oldBeType == BlockEntityType::CommandBlock ||
          oldBeType == BlockEntityType::StructureBlock ||

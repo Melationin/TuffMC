@@ -27,7 +27,68 @@ Pos containingBlockPos(const Vec3 &position) noexcept {
   return {javaFloorInt(position.x), javaFloorInt(position.y),
           javaFloorInt(position.z)};
 }
+
+nbt::Tag makeNbtList(std::vector<nbt::Tag> entries) {
+  if (entries.empty())
+    return nbt::Tag::makeList();
+  const auto type = entries.front().type();
+  if (std::ranges::all_of(entries, [type](const auto &tag) {
+        return tag.type() == type;
+      }))
+    return nbt::Tag::makeList(type, std::move(entries));
+
+  // NbtOps encodes a mixed list as compounds, wrapping values at the empty key.
+  for (auto &entry : entries) {
+    if (!entry.isCompound() || entry.get("")) {
+      auto wrapped = nbt::Tag::makeCompound();
+      wrapped.put("", std::move(entry));
+      entry = std::move(wrapped);
+    }
+  }
+  return nbt::Tag::makeList(10, std::move(entries));
+}
 } // namespace loot_detail
+
+std::optional<LootContextTarget>
+decodeLootTarget(std::string_view name) noexcept {
+  using Target = LootContextTarget;
+  if (name == "this")
+    return Target::This;
+  if (name == "attacker" || name == "attacking_entity")
+    return Target::Attacker;
+  if (name == "direct_attacker" || name == "direct_attacking_entity")
+    return Target::DirectAttacker;
+  if (name == "attacking_player" || name == "last_damage_player")
+    return Target::AttackingPlayer;
+  if (name == "target_entity")
+    return Target::TargetEntity;
+  if (name == "interacting_entity")
+    return Target::InteractingEntity;
+  if (name == "block_entity")
+    return Target::BlockEntity;
+  if (name == "tool")
+    return Target::Tool;
+  return std::nullopt;
+}
+
+const Entity *LootParams::entity(LootContextTarget target) const noexcept {
+  switch (target) {
+  case LootContextTarget::This:
+    return thisEntity;
+  case LootContextTarget::Attacker:
+    return attackingEntity;
+  case LootContextTarget::DirectAttacker:
+    return directAttackingEntity;
+  case LootContextTarget::AttackingPlayer:
+    return lastDamagePlayer;
+  case LootContextTarget::TargetEntity:
+    return targetEntity;
+  case LootContextTarget::InteractingEntity:
+    return interactingEntity;
+  default:
+    return nullptr;
+  }
+}
 
 std::int32_t LootRng::nextInt() {
   if (auto *p = std::get_if<worldgen::RandomSource *>(&storage_))

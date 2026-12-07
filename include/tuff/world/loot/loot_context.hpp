@@ -5,6 +5,7 @@
 /// 源码对照：`net.minecraft.world.level.storage.loot.LootParams` 与
 /// `net.minecraft.world.level.storage.loot.LootContext`。
 
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/entity/entity_data.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
@@ -24,6 +25,7 @@ namespace tuff {
 namespace loot_detail {
 std::int32_t javaFloorInt(double value) noexcept;
 Pos containingBlockPos(const Vec3 &position) noexcept;
+nbt::Tag makeNbtList(std::vector<nbt::Tag> entries);
 
 inline std::int32_t javaMathRound(float value) noexcept {
   return javaFloorInt(static_cast<double>(value) + 0.5);
@@ -46,6 +48,22 @@ class LootTable;
 class LootTableRegistry;
 class World;
 struct DamageSource;
+
+enum class LootContextTarget : std::uint8_t {
+  // Keep the existing LootEntityTarget values for the first four entries.
+  This = 0,
+  Attacker = 1,
+  DirectAttacker = 2,
+  AttackingPlayer = 3,
+  TargetEntity,
+  InteractingEntity,
+  BlockEntity,
+  Tool,
+  None,
+};
+
+std::optional<LootContextTarget>
+decodeLootTarget(std::string_view name) noexcept;
 
 /// 零堆分配的 `ItemStack` 输出接收器（对应 Java `Consumer<ItemStack>`）。
 struct LootStackSink {
@@ -110,6 +128,8 @@ struct LootParams {
   Entity *attackingEntity = nullptr;
   Entity *directAttackingEntity = nullptr;
   Entity *lastDamagePlayer = nullptr;
+  const Entity *targetEntity = nullptr;
+  const Entity *interactingEntity = nullptr;
   const DamageSource *damageSource = nullptr;
   std::optional<BlockState> blockState;
   const BlockEntity *blockEntity = nullptr;
@@ -127,6 +147,8 @@ struct LootParams {
   Random *legacyRandom = nullptr;
   worldgen::RandomSource *randomSource = nullptr;
   bool additionalCostComponentAllowed = false;
+
+  const Entity *entity(LootContextTarget target) const noexcept;
 
   void addDynamicDrops(std::string_view location, LootStackSink &sink) const {
     if (dynamicDropCallback)

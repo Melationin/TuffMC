@@ -1142,6 +1142,168 @@ void testInvalidPayloadsRejected(const Registry &registry) {
   expectReject(63, [](Writer &w) { w.varInt(5); }); // OminousBottleAmplifier > 4
 }
 
+void testCollectionBounds(const Registry &registry) {
+  const auto roundTrip = [&](const ItemComponentData &components) {
+    Writer out;
+    const auto stackToWrite = withItemComponents(itemStack(Items::STONE), components);
+    writeItemStack(out, registry, stackToWrite);
+    Reader in(out.data);
+    const auto stack = readItemStack(in, registry);
+    assert(in.empty() && stack.components && *stack.components == components);
+  };
+  const auto rejectWrite = [&](const ItemComponentData &components) {
+    Writer out;
+    try {
+      writeComponentPatch(out, registry, components);
+      assert(false);
+    } catch (const ProtocolError &) {
+      assert(out.data.empty());
+    }
+  };
+
+  ItemComponentData unbounded;
+  unbounded.potionCustomEffects.assign(257, MobEffectInstance{MobEffectId::Speed, 20, 0});
+  unbounded.chargedProjectiles.assign(257, itemStack(Items::ARROW));
+  unbounded.bundleContents.assign(257, itemStack(Items::STONE));
+  unbounded.writtenBookContent.emplace().pages.assign(1025, "page");
+  unbounded.fireworkExplosion.emplace().colors.assign(257, 0xff00ff);
+  unbounded.fireworkExplosion->fadeColors.assign(257, 0xabcdef);
+  roundTrip(unbounded);
+
+  const auto lore = [](std::size_t count) {
+    return nbt::Tag::makeList(8, std::vector<nbt::Tag>(count, nbt::Tag::makeString("line")));
+  };
+  ItemComponentData bounded;
+  bounded.extraComponents["minecraft:lore"] = lore(256);
+  bounded.fireworks.emplace().explosions.resize(256);
+  bounded.containerItems.resize(256);
+  bounded.writableBookPages.resize(100);
+  roundTrip(bounded);
+
+  for (const auto mutate : {
+           +[](ItemComponentData &c) { c.fireworks->explosions.emplace_back(); },
+           +[](ItemComponentData &c) { c.containerItems.emplace_back(); },
+           +[](ItemComponentData &c) { c.writableBookPages.emplace_back(); },
+       }) {
+    auto copy = bounded;
+    mutate(copy);
+    rejectWrite(copy);
+  }
+  bounded.extraComponents["minecraft:lore"] = lore(257);
+  rejectWrite(bounded);
+}
+
+void testDirectHolders(const Registry &registry) {
+  nbt::Tag directMaterial = nbt::Tag::makeCompound();
+  directMaterial.put("asset_name", nbt::Tag::makeString("tuff_alloy"));
+  nbt::Tag overrides = nbt::Tag::makeCompound();
+  overrides.put("minecraft:iron", nbt::Tag::makeString("tuff_dark"));
+  directMaterial.put("override_armor_assets", std::move(overrides));
+  directMaterial.put("description", nbt::Tag::makeString("Tuff Alloy"));
+
+  nbt::Tag directPattern = nbt::Tag::makeCompound();
+  directPattern.put("asset_id", nbt::Tag::makeString("tuff:pattern"));
+  directPattern.put("description", nbt::Tag::makeString("Tuff Pattern"));
+  directPattern.put("decal", nbt::Tag::makeByte(1));
+  const auto materialRef = nbt::Tag::makeString("minecraft:iron");
+  const auto patternRef = nbt::Tag::makeString("minecraft:sentry");
+
+  for (int direct = 1; direct <= 3; ++direct) {
+    nbt::Tag trim = nbt::Tag::makeCompound();
+    trim.put("material", direct & 1 ? directMaterial : materialRef);
+    trim.put("pattern", direct & 2 ? directPattern : patternRef);
+    roundTripExtra(registry, "minecraft:iron_chestplate", "minecraft:trim", trim, 56);
+
+    std::vector<std::pair<int, Writer>> encoded;
+    ItemComponentData components;
+    components.extraComponents["minecraft:trim"] = std::move(trim);
+    encodeItemComponents(registry, components, encoded);
+    assert(encoded.size() == 1 && encoded.front().first == 56);
+    assert(hashItemStack(registry, withItemComponents(itemStack(Items::STONE), components))
+               .components.addedComponents.contains(56));
+    Reader in(encoded.front().second.data);
+    assert(in.varInt() == (direct & 1 ? 0 : registry.trimMaterialId("minecraft:iron") + 1));
+    if (direct & 1) {
+      assert(in.string() == "tuff_alloy" && in.varInt() == 1);
+      assert(in.string() == "minecraft:iron" && in.string() == "tuff_dark");
+      assert(in.u8() == 8 && in.i16() == 10);
+      (void)in.raw(10);
+    }
+    assert(in.varInt() == (direct & 2 ? 0 : registry.trimPatternId("minecraft:sentry") + 1));
+  }
+
+  nbt::Tag bannerDirect = nbt::Tag::makeCompound();
+  bannerDirect.put("asset_id", nbt::Tag::makeString("tuff:flag"));
+  bannerDirect.put("translation_key", nbt::Tag::makeString("block.tuff.flag"));
+  nbt::Tag banner = nbt::Tag::makeList(10);
+  for (int i = 0; i < 257; ++i) {
+    nbt::Tag layer = nbt::Tag::makeCompound();
+    layer.put("pattern", i == 0 ? bannerDirect : nbt::Tag::makeString("minecraft:stripe_top"));
+    layer.put("color", nbt::Tag::makeString("white"));
+    banner.asList().push_back(std::move(layer));
+  }
+  roundTripExtra(registry, "minecraft:white_banner", "minecraft:banner_patterns",
+                 std::move(banner), 72);
+}
+
+void testNestedDepthBudget(const Registry &registry) {
+  constexpr std::array ids{25, 49, 50, 75};
+  const auto makeNested = [&](int depth, std::size_t first) {
+    ItemStack stack = itemStack(Items::STONE);
+    for (int i = depth - 1; i >= 0; --i) {
+      ItemComponentData components;
+      switch (ids[(first + static_cast<std::size_t>(i)) % ids.size()]) {
+      case 25:
+        components.extraComponents["minecraft:use_remainder"] =
+            encodeItemStackNbt(stack, /*modernLowercase=*/true);
+        break;
+      case 49: components.chargedProjectiles.push_back(stack); break;
+      case 50: components.bundleContents.push_back(stack); break;
+      case 75: components.containerItems.push_back(stack); break;
+      }
+      stack = withItemComponents(itemStack(Items::STONE), std::move(components));
+    }
+    return stack;
+  };
+  for (std::size_t first = 0; first < ids.size(); ++first) {
+    Writer valid;
+    writeItemStack(valid, registry, makeNested(4, first));
+    Reader in(valid.data);
+    const auto decoded = readItemStack(in, registry);
+    Writer encodedAgain;
+    writeItemStack(encodedAgain, registry, decoded);
+    assert(in.empty() && encodedAgain.data == valid.data);
+
+    try {
+      Writer oversized;
+      writeItemStack(oversized, registry, makeNested(5, first));
+      assert(false);
+    } catch (const ProtocolError &) {
+    }
+
+    Writer oversized;
+    oversized.varInt(1);
+    const int stone = registry.itemId("minecraft:stone");
+    oversized.varInt(stone);
+    for (int i = 0; i < 5; ++i) {
+      oversized.varInt(1);
+      oversized.varInt(0);
+      const int id = ids[(first + static_cast<std::size_t>(i)) % ids.size()];
+      oversized.varInt(id);
+      if (id != 25)
+        oversized.varInt(1);
+      if (id == 75)
+        oversized.bool_(true);
+      oversized.varInt(stone);
+      oversized.varInt(1);
+    }
+    oversized.varInt(0);
+    oversized.varInt(0);
+    Reader overDepth(oversized.data);
+    assert(!StreamCodec<ItemStack>::read(overDepth, registry));
+  }
+}
+
 void testComponentRemovalPatchSemantics(const Registry &registry) {
   auto roundTripWithRemovals = [&](const ItemStack &original,
                                    const std::vector<int> &expectedRemovedIds) {
@@ -1495,6 +1657,9 @@ int main(int argc, char **argv) {
   testWirePatchNormalization(registry);
   testAllRemaining77ComponentsRoundTrip(registry);
   testInvalidPayloadsRejected(registry);
+  testCollectionBounds(registry);
+  testDirectHolders(registry);
+  testNestedDepthBudget(registry);
   testComponentRemovalPatchSemantics(registry);
 
   std::cout << "batch4_item_wire_components_test passed (110/110 components + patches)\n";

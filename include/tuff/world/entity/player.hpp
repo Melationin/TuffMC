@@ -16,9 +16,16 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace tuff {
 class ServerPlayer;
+
+struct ProfileProperty {
+  std::string name;
+  std::string value;
+  std::optional<std::string> signature;
+};
 
 /// 记录玩家在单个进度节点下已解锁的准则与完成状态。
 struct AdvancementProgress {
@@ -241,6 +248,7 @@ public:
   bool sleepInBedAt(World &world, Pos bedPos);
 
   std::string username;
+  std::vector<ProfileProperty> profileProperties;
   bool creative = true;
   bool spectator = false;
   bool adventure = false;

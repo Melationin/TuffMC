@@ -1345,14 +1345,28 @@ void testRandomSequencesAndPersistence() {
   assert(reloaded.size() == 1);
   auto reloadedRng =
       reloaded.get("minecraft:gameplay/piglin_bartering", worldSeed);
+  reloadedRng.consumeCount(0);
+  assert(!reloaded.dirty());
   assert(reloadedRng.nextLong() == expectedRng.nextLong());
   assert(reloadedRng.nextInt(469) == expectedRng.nextInt(469));
+  reloaded.clearDirty();
+  reloadedRng.consumeCount(1);
+  assert(reloaded.dirty());
+  reloaded.clearDirty();
+  reloaded.reset("test:reset", worldSeed);
+  reloaded.reset("test:reset", worldSeed, 42, true, false);
+  assert(reloaded.find("test:reset") && !reloaded.dirty());
+  assert(reloaded.clear() == 2 && !reloaded.dirty());
 
   // ServerWorldSet integration round-trip
   const auto worldDir = tmp.path / "srv_world";
   assert(ensureWorldDirectory(worldDir, 26100));
   {
     ServerWorldSet sws = ServerWorldSet::open(worldDir);
+    assert(sws.randomSequences().dirty());
+    sws.saveMetadataAndTickets();
+    assert(std::filesystem::exists(randomSequencesPath(worldDir)));
+    assert(!sws.randomSequences().dirty());
     auto *ow = sws.overworld();
     assert(ow && ow->world);
     const auto barter = rollPiglinBarterLoot(*ow->world);
@@ -1362,6 +1376,7 @@ void testRandomSequencesAndPersistence() {
   }
   {
     ServerWorldSet sws2 = ServerWorldSet::open(worldDir);
+    assert(!sws2.randomSequences().dirty());
     assert(sws2.randomSequences().find("minecraft:gameplay/piglin_bartering") !=
            nullptr);
   }
@@ -1538,9 +1553,6 @@ void testLt3BlockDropsIntegration() {
   auto makeByteTag = [](std::int64_t v) {
     return nbt::Tag::makeIntKind(1, v);
   };
-  auto makeStringTag = [](std::string s) {
-    return nbt::Tag::makeString(s);
-  };
   {
     const Pos shulkerPos{8, 64, 8};
     world.setBlock(shulkerPos, Blocks::SHULKER_BOX.defaultState(), 3);
@@ -1569,15 +1581,11 @@ void testLt3BlockDropsIntegration() {
     const BlockState crackedPot =
         Blocks::DECORATED_POT.defaultState().with("cracked", "true");
     world.setBlock(potPos, crackedPot, 3);
-    nbt::Tag potTag = nbt::Tag::makeCompound();
-    nbt::Tag sherds = nbt::Tag::makeList(8);
-    sherds.asList().push_back(makeStringTag("minecraft:angler_pottery_sherd"));
-    sherds.asList().push_back(makeStringTag("minecraft:brick"));
-    sherds.asList().push_back(makeStringTag("minecraft:arms_up_pottery_sherd"));
-    sherds.asList().push_back(makeStringTag("minecraft:brick"));
-    potTag.put("sherds", std::move(sherds));
-    world.setBlockEntity(std::make_shared<UnknownBlockEntity>(
-        potPos, "minecraft:decorated_pot", std::move(potTag), crackedPot));
+    auto pot = std::make_shared<DecoratedPotBlockEntity>(potPos, crackedPot);
+    pot->hasSherds = true;
+    pot->sherds = {"minecraft:angler_pottery_sherd", "minecraft:brick",
+                   "minecraft:arms_up_pottery_sherd", "minecraft:brick"};
+    world.setBlockEntity(pot);
     auto potDrops = world.evaluateBlockLoot(potPos, crackedPot);
     assert(potDrops.size() == 4);
     assert(potDrops[0].id() == "minecraft:angler_pottery_sherd");
@@ -2373,6 +2381,179 @@ void testExplorationMapClaimsAndStorageComponents() {
   assert(spawner->entityId() == "minecraft:skeleton");
 }
 
+void testLootBatch3SelectionAndTransmutation() {
+  LootTableRegistry registry;
+  std::string error;
+  assert(registry.loadSingleJson("test:selection", R"({
+    "pools":[{"rolls":0,"bonus_rolls":10,"entries":[
+      {"type":"minecraft:alternatives","children":[
+        {"type":"minecraft:group","children":[
+          {"type":"minecraft:item","name":"minecraft:diamond","conditions":[
+            {"condition":"minecraft:random_chance","chance":0}]}]},
+        {"type":"minecraft:item","name":"minecraft:stick","functions":[
+          {"function":"minecraft:set_count","count":3},
+          {"function":"minecraft:set_name","name":"Kept"},
+          {"function":"minecraft:set_item","item":"minecraft:iron_sword"}]}]}]}]
+  })", error));
+  LootEntry entry;
+  entry.weight = 1;
+  entry.quality = 10;
+  assert(entry.effectiveWeight(0.7f) == 8);
+  Random random(3);
+  LootContext ctx(LootParams{.luck = 0.7f}, LootRng(&random), &registry);
+  const auto drops = registry.find("test:selection")->getRandomItems(ctx);
+  assert(drops.size() == 21);
+  for (const auto &drop : drops) {
+    assert(drop.is(Items::IRON_SWORD) && drop.count == 1);
+    assert(drop.components && drop.components->customName == "Kept");
+  }
+}
+
+void testLootBatch3ModifiersAndTargets() {
+  World world;
+  ServerPlayer player(world, {}, "Keeper");
+  player.profileProperties = {{"textures", "signed", "signature"},
+                              {"textures", "unsigned", std::nullopt}};
+  const auto tool = itemStack(Items::IRON_SWORD);
+  LootParams params{.world = &world,
+                    .targetEntity = &player,
+                    .interactingEntity = &player,
+                    .tool = &tool};
+  auto modify = [&](std::string_view json, ItemStack stack) {
+    std::string error;
+    std::vector<LootFunctionNode> functions;
+    assert(parseLootItemModifierJson(json, functions, error));
+    LootContext ctx(params, LootRng(&world.random));
+    return applyLootFunctions(functions, std::move(stack), ctx);
+  };
+  const auto stick = itemStack(Items::STICK);
+  const auto omitted = modify(R"({"function":"minecraft:copy_components","source":"tool",
+    "exclude":["max_damage","damage"]})", stick);
+  const auto empty = modify(R"({"function":"minecraft:copy_components","source":"tool",
+    "include":[]})", stick);
+  assert(omitted.maxStackSize() == 1 && empty == stick);
+  const auto named = withItemCustomName(stick, "Original");
+  const auto cleared = modify(R"({"function":"minecraft:copy_name",
+    "source":"interacting_entity"})", named);
+  assert(!itemHasComponent(cleared, "minecraft:custom_name"));
+  params.thisEntity = &player;
+  params.attackingEntity = &player;
+  params.directAttackingEntity = &player;
+  params.lastDamagePlayer = &player;
+  player.setCustomName("Donor");
+  for (const std::string_view source : {"this", "attacker", "direct_attacker",
+                                      "attacking_player", "target_entity",
+                                      "interacting_entity"}) {
+    const std::string fn = R"({"function":"minecraft:copy_name","source":")" +
+                           std::string(source) + R"("})";
+    const auto copied = modify(fn, named);
+    assert(copied.components && copied.components->customName == "Donor");
+  }
+  player.setCustomName(std::nullopt);
+  for (const std::string_view target : {"target_entity", "interacting_entity"}) {
+    const std::string predicate = R"({"condition":"minecraft:entity_properties","entity":")" +
+        std::string(target) + R"(","predicate":{"type":"minecraft:player"}})";
+    LootConditionNode node;
+    std::string error;
+    LootContext ctx(params, LootRng(&world.random));
+    assert(parseLootPredicateJson(predicate, node, error));
+    assert(evaluateLootCondition(node, ctx));
+  }
+  const auto head = modify(R"({"function":"minecraft:fill_player_head",
+    "entity":"target_entity"})", itemStack(Items::PLAYER_HEAD));
+  assert(head.components);
+  const auto &profile = head.components->extraComponents.at("minecraft:profile");
+  assert(profile.get("name")->asStringView() == player.username);
+  assert(profile.get("id")->asInts() ==
+         std::vector<std::int32_t>(player.uuid.begin(), player.uuid.end()));
+  const auto &properties = profile.get("properties")->asList();
+  assert(properties.size() == 2 && properties[0].get("signature"));
+  assert(properties[1].get("value")->asStringView() == "unsigned" &&
+         !properties[1].get("signature"));
+  const auto text = modify(R"([
+    {"function":"minecraft:set_name","entity":"target_entity",
+     "name":{"selector":"@s","color":"gold"}},
+    {"function":"minecraft:set_name","target":"item_name",
+     "name":["Base",{"translate":"test.suffix"}]},
+    {"function":"minecraft:set_lore","mode":"replace_all","lore":[{"text":"A"}]},
+    {"function":"minecraft:set_lore","mode":"insert","offset":0,"lore":["B"]},
+    {"function":"minecraft:set_lore","mode":"replace_section","offset":1,"size":1,
+     "lore":[{"translate":"test.key"}]},
+    {"function":"minecraft:set_lore","mode":"append","entity":"interacting_entity",
+     "lore":[{"selector":"@s","italic":false}]}
+  ])", stick);
+  assert(text.components && text.components->customName == "Keeper");
+  assert(text.components->customNameTag->get("color")->asStringView() == "gold");
+  assert(text.components->itemNameTag->isList());
+  const auto &lore = text.components->extraComponents.at("minecraft:lore").asList();
+  assert(lore.size() == 3 && lore[0].get("")->asStringView() == "B");
+  assert(lore[1].get("translate")->asStringView() == "test.key");
+  assert(lore[2].get("text")->asStringView() == "Keeper" && lore[2].get("italic"));
+  for (const auto *block : {&Blocks::WHEAT, &Blocks::CARROTS, &Blocks::BEETROOTS}) {
+    params.blockState = block->defaultState().with("age", "2");
+    const auto copied = modify(R"({"function":"minecraft:copy_state",
+      "block":"minecraft:wheat","properties":["age"]})", stick);
+    if (block == &Blocks::BEETROOTS)
+      assert(!itemHasComponent(copied, "minecraft:block_state"));
+    else
+      assert(copied.components && copied.components->blockState.at("age") == "2");
+  }
+}
+
+void testLootBatch3DynamicDropsXpAndInstrumentTags() {
+  TempDir tmp;
+  writeTextFile(tmp.path / "data/test/tags/instrument/nested.json",
+                R"({"values":["minecraft:dream_goat_horn","minecraft:sing_goat_horn"]})");
+  writeTextFile(tmp.path / "data/test/tags/instrument/ordered.json",
+                R"({"values":["minecraft:feel_goat_horn","#test:nested",
+                              "minecraft:feel_goat_horn"]})");
+  auto registry = std::make_shared<LootTableRegistry>();
+  const std::array packs{tmp.path};
+  assert(registry->load({}, packs));
+  std::string error;
+  assert(registry->loadSingleItemModifierJson("test:horn",
+    R"({"function":"minecraft:set_instrument","options":"#test:ordered"})", error));
+  for (const auto &[block, dynamic] :
+       {std::pair{"shulker_box", "contents"}, std::pair{"decorated_pot", "sherds"}}) {
+    const std::string id = "minecraft:blocks/" + std::string(block);
+    const std::string table = R"({"pools":[{"rolls":1,"entries":[
+      {"type":"minecraft:dynamic","name":")" + std::string(dynamic) + R"("}]}]})";
+    assert(registry->loadSingleJson(id, table, error));
+  }
+
+  World world;
+  world.setLootTables(registry);
+  Random actual(3), expected(3);
+  LootContext ctx(LootParams{.world = &world}, LootRng(&actual));
+  const auto *functions = registry->findItemModifier("test:horn");
+  assert(functions);
+  const std::array options{"minecraft:feel_goat_horn", "minecraft:dream_goat_horn",
+                           "minecraft:sing_goat_horn"};
+  for (int i = 0; i < 8; ++i) {
+    const auto horn = applyLootFunctions(*functions, itemStack(Items::GOAT_HORN), ctx);
+    assert(horn.components->instrumentId == options[expected.nextInt(3)]);
+  }
+
+  const Pos pos{2, 64, 2};
+  const auto pot = Blocks::DECORATED_POT.defaultState();
+  assert(world.evaluateBlockLoot(pos, pot).empty());
+  ShulkerBoxBlockEntity shulker(pos);
+  shulker.setItem(2, itemStack(Items::DIAMOND, 3));
+  const BlockLootOptions boxOptions{.blockEntity = &shulker};
+  assert(world.evaluateBlockLoot(pos, pot, boxOptions).empty());
+  const auto contents = world.evaluateBlockLoot(
+      pos, Blocks::SHULKER_BOX.defaultState(), boxOptions);
+  assert(contents.size() == 1 && contents[0].is(Items::DIAMOND) &&
+         contents[0].count == 3);
+
+  world.rules.blockDrops = false;
+  for (const auto *block : {&Blocks::IRON_ORE, &Blocks::SCULK}) {
+    Random before = world.random;
+    block->spawnAfterBreak(world, pos, block->defaultState(), {}, true);
+    assert(world.random.nextInt() == before.nextInt());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2400,6 +2581,9 @@ int main() {
   testExplosionCallbacksAndFillRandom();
   testLootDamageTagsAndSkullName();
   testExplorationMapClaimsAndStorageComponents();
+  testLootBatch3SelectionAndTransmutation();
+  testLootBatch3ModifiersAndTargets();
+  testLootBatch3DynamicDropsXpAndInstrumentTags();
   std::cout << "loot_tests ok\n";
   return 0;
 }

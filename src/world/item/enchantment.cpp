@@ -9,6 +9,7 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -95,6 +96,17 @@ constexpr auto kVanillaCandidates = [] {
   return candidates;
 }();
 
+// NON_TREASURE follows bootstrap order with Lunge after Breach.
+constexpr auto kEnchantingTableCandidates = [] {
+  auto candidates = kVanillaCandidates;
+  const auto lunge = std::find_if(candidates.begin(), candidates.end(),
+      [](const EnchantmentSpec *spec) { return spec->id == "minecraft:lunge"; });
+  const auto breach = std::find_if(lunge, candidates.end(),
+      [](const EnchantmentSpec *spec) { return spec->id == "minecraft:breach"; });
+  std::rotate(lunge, lunge + 1, breach + 1);
+  return candidates;
+}();
+
 constexpr std::string_view kEnchantments = "minecraft:enchantments";
 constexpr std::string_view kStoredEnchantments = "minecraft:stored_enchantments";
 
@@ -141,6 +153,11 @@ bool isSensitiveToBaneOfArthropods(const Entity &victim) {
 bool isSensitiveToImpaling(const Entity &victim) {
   return victim.tagBundle().hasTag(victim.typeName(),
                                    EntityTypeTag::SensitiveToImpaling);
+}
+
+bool isFlying(const LivingEntity &entity) {
+  const auto *player = dynamic_cast<const ServerPlayer *>(&entity);
+  return entity.isFallFlying() || (player && player->flying);
 }
 
 bool isTransmitterBlock(const World &world, const BlockState &state) {
@@ -406,6 +423,19 @@ float getSweepingDamageRatio(const ItemStack &weapon) {
   return static_cast<float>(lvl) / static_cast<float>(lvl + 1);
 }
 
+void applyWindBurst(World &world, LivingEntity &attacker, const ItemStack &weapon) {
+  const int level = weapon.enchantmentLevel("minecraft:wind_burst");
+  if (level <= 0 || isFlying(attacker) || attacker.fallDistance < 1.5)
+    return;
+  constexpr std::array multipliers{1.2f, 1.75f, 2.2f};
+  const float multiplier = level <= static_cast<int>(multipliers.size())
+      ? multipliers[static_cast<std::size_t>(level - 1)]
+      : 1.5f + 0.35f * static_cast<float>(level - 1);
+  world.explodeTriggerBlock(nullptr, attacker.position, 3.5f, multiplier);
+  world.playSound("minecraft:entity.wind_charge.wind_burst",
+                  SoundSource::Players, attacker.position, 1.0f, 1.0f);
+}
+
 void doPostAttackEffects(World &world, LivingEntity &victim,
                          const DamageSource &source) {
   // Thorns uses ANY, including both hands and the saddle slot.
@@ -451,33 +481,10 @@ void doPostAttackEffects(World &world, LivingEntity &victim,
           MobEffectInstance{MobEffectId::Slowness, ticks, 3}, attacker);
     }
 
-    // 26.1 Wind Burst (Enchantments.java:984-1017): triggers on direct melee smash (fallDistance >= 1.5, not flying).
-    const int windBurstLvl = weapon.enchantmentLevel("minecraft:wind_burst");
-    const bool attackerFlying = [&]() {
-      if (attacker->isFallFlying())
-        return true;
-      if (const auto *sp = dynamic_cast<const ServerPlayer *>(attacker))
-        return sp->flying;
-      return false;
-    }();
-    if (windBurstLvl > 0 && !attackerFlying && attacker->fallDistance >= 1.5) {
-      float knockbackMult = 1.2f;
-      if (windBurstLvl == 2)
-        knockbackMult = 1.75f;
-      else if (windBurstLvl == 3)
-        knockbackMult = 2.2f;
-      else if (windBurstLvl > 3)
-        knockbackMult = 1.5f + 0.35f * static_cast<float>(windBurstLvl - 1);
-      if (attacker->deltaMovement.y < 0.01)
-        attacker->deltaMovement.y = 0.01;
-      world.explodeTriggerBlock(nullptr, attacker->position, 3.5f,
-                                knockbackMult);
-      attacker->setIgnoreFallDamageFromCurrentImpulse(true, attacker->position);
-      attacker->hurtMarked = true;
-      ++attacker->motionRevision;
-      world.playSound("minecraft:entity.wind_charge.wind_burst",
-                      SoundSource::Players, attacker->position, 1.0f, 1.0f);
-    }
+    // Player mace hits run Wind Burst after the weapon's hurtEnemy hook.
+    if (!dynamic_cast<const ServerPlayer *>(attacker) || !weapon.item() ||
+        weapon.item()->behavior() != ItemBehaviorKind::Mace)
+      applyWindBurst(world, *attacker, weapon);
   }
 }
 
@@ -490,19 +497,37 @@ int processDurabilityChange(const ItemStack &stack, int amount,
     return amount;
   const bool isArmor =
       itemHasTag(stack.id(), "minecraft:enchantable/armor").value_or(false);
-  int remaining = 0;
-  for (int i = 0; i < amount; ++i) {
-    if (isArmor) {
-      // 26.1 Unbreaking armor formula: 60% + 40%/(lvl+1) chance to take durability damage.
-      if (random->nextFloat() < 0.60f || random->nextInt(unbreaking + 1) == 0)
-        ++remaining;
-    } else {
-      // Tools/weapons: 100%/(lvl+1) chance to take durability damage.
-      if (random->nextInt(unbreaking + 1) == 0)
-        ++remaining;
+  const float priorLevels = static_cast<float>(unbreaking - 1);
+  const float p = isArmor ? (2.0f + priorLevels * 2.0f) /
+                               (10.0f + priorLevels * 5.0f)
+                          : (1.0f + priorLevels) / (2.0f + priorLevels);
+  const float n = static_cast<float>(amount);
+  const float mean = n * p;
+  const float keptProbability = 1.0f - p;
+  int drop = 0;
+  if (n > 128.0f && mean >= 20.0f && n * keptProbability >= 20.0f) {
+    // Marsaglia polar sampling, as in Java's RandomSource.
+    // TODO: Random needs per-instance Gaussian caching for consecutive draws.
+    double x, y, radiusSquared;
+    do {
+      x = 2.0 * random->nextDouble() - 1.0;
+      y = 2.0 * random->nextDouble() - 1.0;
+      radiusSquared = x * x + y * y;
+    } while (radiusSquared >= 1.0 || radiusSquared == 0.0);
+    const double gaussian = x * std::sqrt(-2.0 * std::log(radiusSquared) / radiusSquared);
+    const double sigma = std::sqrt(static_cast<double>(mean * keptProbability));
+    const double rounded = std::floor(std::floor(mean) + gaussian * sigma + 0.5);
+    drop = static_cast<int>(std::clamp(rounded, 0.0, static_cast<double>(amount)));
+  } else {
+    for (int i = 0; i < amount; ++i) {
+      if (random->nextFloat() < p)
+        ++drop;
     }
   }
-  return remaining;
+  const float remaining = n - static_cast<float>(drop);
+  if (static_cast<double>(remaining) >= std::numeric_limits<int>::max())
+    return std::numeric_limits<int>::max();
+  return static_cast<int>(remaining);
 }
 
 bool isEnchantable(const ItemStack &stack) {
@@ -520,8 +545,9 @@ int getEnchantmentCost(Random &random, int slot, int bookcases,
     return 0;
   if (bookcases > 15)
     bookcases = 15;
-  const int selected = random.nextInt(8) + 1 + (bookcases >> 1) +
-                       random.nextInt(bookcases + 1);
+  const int j = random.nextInt(8) + 1;
+  const int k = random.nextInt(bookcases + 1);
+  const int selected = j + (bookcases >> 1) + k;
   if (slot == 0)
     return std::max(selected / 3, 1);
   if (slot == 1)
@@ -577,7 +603,8 @@ std::vector<EnchantmentInstance> selectEnchantmentImpl(
       static_cast<std::uint32_t>(enchantmentCost) + std::uint32_t{1} +
       static_cast<std::uint32_t>(firstBonus) +
       static_cast<std::uint32_t>(secondBonus));
-  const float randomSpan = (random.nextFloat() + random.nextFloat() - 1.0f) * 0.15f;
+  const float firstFloat = random.nextFloat();
+  const float randomSpan = (firstFloat + random.nextFloat() - 1.0f) * 0.15f;
   enchantmentCost = std::max(
       1, javaMathRound(static_cast<float>(enchantmentCost) +
                        static_cast<float>(enchantmentCost) * randomSpan));
@@ -653,7 +680,7 @@ std::vector<EnchantmentInstance> selectEnchantment(
     Random &random, const ItemStack &stack, int enchantmentCost,
     const std::function<bool(const EnchantmentSpec &)> &filter) {
   return selectEnchantmentImpl(random, stack, enchantmentCost,
-                               kVanillaCandidates, filter);
+                               kEnchantingTableCandidates, filter);
 }
 
 std::vector<EnchantmentInstance> selectEnchantment(
@@ -821,24 +848,19 @@ void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {
 void runLocationChangedEffects(World &world, LivingEntity &entity,
                                bool blockPosChanged) {
   auto &attrs = entity.attributes();
-  if (entity.isPassenger()) {
-    setOrEraseAttrModifier(attrs, AttributeId::MovementSpeed,
-                           "minecraft:enchantment.soul_speed", 0.0,
-                           AttributeOp::AddValue);
-    setOrEraseAttrModifier(attrs, AttributeId::MovementEfficiency,
-                           "minecraft:enchantment.soul_speed", 0.0,
-                           AttributeOp::AddValue);
-    return;
-  }
-
   ItemStack boots = entity.getItemBySlot(EquipmentSlot::Feet);
   const int soulSpeedLvl = boots.enchantmentLevel("minecraft:soul_speed");
   const Pos belowPos = entity.getBlockPosBelowThatAffectsMyMovement(world);
   const BlockState belowState = world.getBlock(belowPos);
-  const bool onSoulBlock = belowState.is(Blocks::SOUL_SAND) ||
-                           belowState.is(Blocks::SOUL_SOIL);
-
-  if (soulSpeedLvl > 0 && onSoulBlock) {
+  const bool onSoulBlock =
+      world.hasBlockTag(belowState, "minecraft:soul_speed_blocks").value_or(false);
+  constexpr std::string_view soulSpeedModifier = "minecraft:enchantment.soul_speed";
+  const auto *speed = attrs.getInstance(AttributeId::MovementSpeed);
+  const bool active = speed && speed->hasModifier(soulSpeedModifier);
+  const bool eligible = soulSpeedLvl > 0 && !entity.isPassenger() &&
+                        !isFlying(entity) &&
+                        (onSoulBlock || (active && !entity.onGround));
+  if (eligible) {
     // 26.1 Enchantments.java:435: perLevel(0.0405F, 0.0105F) = 0.03 + 0.0105 * lvl
     const double speedBonus = 0.03 + 0.0105 * static_cast<double>(soulSpeedLvl);
     setOrEraseAttrModifier(attrs, AttributeId::MovementSpeed,
@@ -847,18 +869,7 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
     setOrEraseAttrModifier(attrs, AttributeId::MovementEfficiency,
                            "minecraft:enchantment.soul_speed", 1.0,
                            AttributeOp::AddValue);
-    if (blockPosChanged && entity.onGround && world.random.nextFloat() < 0.04f) {
-      const bool creativeOwner = [&]() {
-        if (const auto *sp = dynamic_cast<const ServerPlayer *>(&entity))
-          return sp->creative;
-        return false;
-      }();
-      if (boots.hurtAndBreak(1, creativeOwner, &world.random)) {
-        entity.broadcastBreakEvent(world, EquipmentSlot::Feet);
-      }
-      entity.setItemSlot(EquipmentSlot::Feet, std::move(boots));
-    }
-  } else if (entity.onGround || soulSpeedLvl <= 0) {
+  } else if (active) {
     setOrEraseAttrModifier(attrs, AttributeId::MovementSpeed,
                            "minecraft:enchantment.soul_speed", 0.0,
                            AttributeOp::AddValue);
@@ -867,19 +878,27 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
                            AttributeOp::AddValue);
   }
 
+  if (soulSpeedLvl > 0 && blockPosChanged && world.random.nextFloat() < 0.04f &&
+      entity.onGround && onSoulBlock) {
+    const auto *player = dynamic_cast<const ServerPlayer *>(&entity);
+    if (boots.hurtAndBreak(1, player && player->creative, &world.random))
+      entity.broadcastBreakEvent(world, EquipmentSlot::Feet);
+    entity.setItemSlot(EquipmentSlot::Feet, std::move(boots));
+  }
+
   // Frost Walker (Enchantments.java:343-365 + ReplaceDisk.java:41-54).
   const int frostWalkerLvl =
       entity.getItemBySlot(EquipmentSlot::Feet)
           .enchantmentLevel("minecraft:frost_walker");
-  if (frostWalkerLvl > 0 && entity.onGround) {
+  if (frostWalkerLvl > 0 && entity.onGround && !entity.isPassenger()) {
     const int radius = std::min(16, 2 + frostWalkerLvl);
     const Pos center{static_cast<int>(std::floor(entity.position.x)),
                      static_cast<int>(std::floor(entity.position.y)),
                      static_cast<int>(std::floor(entity.position.z))};
     const int y = center.y - 1;
     const double radiusSq = static_cast<double>(radius * radius);
-    for (int dx = -radius; dx <= radius; ++dx) {
-      for (int dz = -radius; dz <= radius; ++dz) {
+    for (int dz = -radius; dz <= radius; ++dz) {
+      for (int dx = -radius; dx <= radius; ++dx) {
         const Pos p{center.x + dx, y, center.z + dz};
         const double distSq =
             (p.x + 0.5 - entity.position.x) * (p.x + 0.5 - entity.position.x) +
@@ -895,14 +914,16 @@ void runLocationChangedEffects(World &world, LivingEntity &entity,
           continue;
         }
         const BlockState above = world.getBlock(p.relative(Direction::Up));
-        if (!above.isAir())
+        if (!world.hasBlockTag(above, "minecraft:air").value_or(false))
           continue;
         const Aabb blockBox{static_cast<double>(p.x), static_cast<double>(p.y),
                             static_cast<double>(p.z), static_cast<double>(p.x + 1),
                             static_cast<double>(p.y + 1), static_cast<double>(p.z + 1)};
         if (!world.noCollision(blockBox))
           continue;
-        world.setBlock(p, Blocks::FROSTED_ICE.defaultState(), 3);
+        if (world.setBlock(p, Blocks::FROSTED_ICE.defaultState(), 3))
+          world.gameEvent(GameEventId::BlockPlace, p,
+                          GameEventContext::of(&entity));
       }
     }
   }

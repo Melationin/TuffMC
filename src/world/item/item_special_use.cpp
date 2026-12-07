@@ -432,7 +432,9 @@ ItemUseResult compassUseOn(World &world, const Item &, ItemStack &stack,
 }
 
 void tickLodestoneCompass(World &world, ItemStack &stack) {
-  if (stack.empty() || !stack.components || !stack.components->lodestoneTracker)
+  if (!stack.is(Items::COMPASS) || !stack.components ||
+      !stack.components->lodestoneTracker ||
+      itemIsComponentRemoved(stack, "minecraft:lodestone_tracker"))
     return;
   const LodestoneTracker &lt = *stack.components->lodestoneTracker;
   if (!lt.tracked || !lt.target)
@@ -528,7 +530,10 @@ ItemUseResult leadUseOn(World &world, const Item &, ItemStack &,
                     params.clickedPos, 1.0f, 1.0f);
     world.gameEvent(GameEventId::BlockAttach, params.clickedPos,
                     GameEventContext::of(params.player));
-    return {InteractionOutcome::Success, {}, {}};
+    ItemUseResult result;
+    result.outcome = InteractionOutcome::Success;
+    result.serverSwing = true;
+    return result;
   }
   if (createdNew)
     knotPtr->discard();
@@ -537,7 +542,8 @@ ItemUseResult leadUseOn(World &world, const Item &, ItemStack &,
 
 ItemUseResult leadInteractLivingEntity(World &world, const Item &,
                                        ItemStack &stack, ServerPlayer &player,
-                                       LivingEntity &target, bool creative) {
+                                       LivingEntity &target, bool creative,
+                                       bool) {
   if (!target.isAlive() || !target.canBeLeashed())
     return {InteractionOutcome::Pass, {}, {}};
 
@@ -546,8 +552,6 @@ ItemUseResult leadInteractLivingEntity(World &world, const Item &,
       target.removeLeash(world);
     else
       target.dropLeash(world);
-    world.gameEvent(GameEventId::EntityInteract, target.position,
-                    GameEventContext::of(&player));
     world.playSound("minecraft:item.lead.untied", SoundSource::Neutral,
                     target.position, 1.0f, 1.0f);
     return {InteractionOutcome::Success, {}, {}};

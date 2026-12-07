@@ -1,5 +1,8 @@
 #include "tuff/world/loot/loot_table.hpp"
 
+#include "tuff/commands/command.hpp"
+#include "tuff/commands/command_arguments.hpp"
+#include "tuff/commands/string_reader.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
@@ -50,6 +53,10 @@
 #include <string_view>
 
 namespace tuff {
+
+namespace detail {
+const nbt::Tag &itemPrototypeData();
+} // namespace detail
 
 void loadLootStructureChunk(World &world, ChunkTicketPos position,
                             bool allowGenerate);
@@ -1417,35 +1424,52 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
 
 ItemStack copyComponentsFromStack(const LootFunctionNode &fn, ItemStack stack,
                                   const ItemStack &source) {
-  if (!source.components || source.components->empty())
+  if (stack.empty() || source.empty())
     return stack;
-  const ItemComponentData &src = *source.components;
-  ItemComponentData data =
-      stack.components ? *stack.components : ItemComponentData{};
-  if (src.customName && shouldCopyComponent(fn, "minecraft:custom_name"))
-    data.customName = src.customName;
-  if (src.itemName && shouldCopyComponent(fn, "minecraft:item_name"))
-    data.itemName = src.itemName;
-  if (!src.enchantments.empty() &&
-      shouldCopyComponent(fn, "minecraft:enchantments"))
-    data.enchantments = src.enchantments;
-  if (!src.storedEnchantments.empty() &&
-      shouldCopyComponent(fn, "minecraft:stored_enchantments"))
-    data.storedEnchantments = src.storedEnchantments;
-  if (!src.blockState.empty() &&
-      shouldCopyComponent(fn, "minecraft:block_state"))
-    data.blockState = src.blockState;
-  if (!src.potionId.empty() &&
-      shouldCopyComponent(fn, "minecraft:potion_contents"))
-    data.potionId = src.potionId;
-  if (!src.containerItems.empty() &&
-      shouldCopyComponent(fn, "minecraft:container"))
-    data.containerItems = src.containerItems;
-  for (const auto &[k, v] : src.extraComponents) {
-    if (shouldCopyComponent(fn, k))
-      data.extraComponents[k] = v;
-  }
-  return withItemComponents(std::move(stack), std::move(data));
+
+  bool copied = false;
+  nbt::Tag target = encodeItemStackNbt(stack);
+  auto components = target.get("components") ? *target.get("components")
+                                             : nbt::Tag::makeCompound();
+  const auto copy = [&](const nbt::Tag *layer) {
+    if (!layer)
+      return;
+    for (const auto &[id, value] : layer->asCompound()) {
+      if (!id.starts_with('!') && shouldCopyComponent(fn, id) &&
+          !itemIsComponentRemoved(source, id)) {
+        components.erase("!" + id);
+        components.put(id, value);
+        copied = true;
+      }
+    }
+  };
+  const auto &prototype = detail::itemPrototypeData();
+  copy(prototype.get("common"));
+  copy(prototype.get("items")->get(source.id()));
+  const auto patch = encodeItemStackNbt(source);
+  copy(patch.get("components"));
+  if (!copied)
+    return stack;
+  target.put("components", std::move(components));
+  target.put("count", nbt::Tag::makeInt(1));
+  if (const auto updated = decodeItemStackNbt(target))
+    stack.components = updated->components;
+  return stack;
+}
+
+ItemStack withLootName(ItemStack stack, const std::string &id, nbt::Tag name) {
+  if (stack.empty())
+    return stack;
+  auto encoded = encodeItemStackNbt(stack);
+  auto patch = encoded.get("components") ? *encoded.get("components")
+                                        : nbt::Tag::makeCompound();
+  patch.erase("!" + id);
+  patch.put(id, std::move(name));
+  encoded.put("components", std::move(patch));
+  encoded.put("count", nbt::Tag::makeInt(1));
+  if (const auto updated = decodeItemStackNbt(encoded))
+    stack.components = updated->components;
+  return stack;
 }
 
 // ---------------------------------------------------------------------------
@@ -1482,19 +1506,93 @@ void emitCollectVector(void *ctx, ItemStack stack) {
   vec->push_back(std::move(stack));
 }
 
-Entity *resolveLootTargetEntity(LootEntityTarget target,
-                                const LootContext &context) noexcept {
-  switch (target) {
-  case LootEntityTarget::This:
-    return context.params().thisEntity;
-  case LootEntityTarget::Attacker:
-    return context.params().attackingEntity;
-  case LootEntityTarget::DirectAttacker:
-    return context.params().directAttackingEntity;
-  case LootEntityTarget::AttackingPlayer:
-    return context.params().lastDamagePlayer;
+const Entity *resolveLootTargetEntity(LootEntityTarget target,
+                                     const LootContext &context) noexcept {
+  return context.params().entity(static_cast<LootContextTarget>(target));
+}
+
+const Entity *resolveCopyEntity(const LootFunctionNode &fn,
+                                const LootContext &context) {
+  using Source = LootFunctionNode::CopySource;
+  switch (fn.copySource) {
+  case Source::This:
+    return resolveLootTargetEntity(fn.entityTarget, context);
+  case Source::AttackingEntity:
+    return context.params().entity(LootContextTarget::Attacker);
+  case Source::DirectAttackingEntity:
+    return context.params().entity(LootContextTarget::DirectAttacker);
+  case Source::LastDamagePlayer:
+    return context.params().entity(LootContextTarget::AttackingPlayer);
+  default:
+    return nullptr;
   }
-  return nullptr;
+}
+
+const nbt::Tag &unwrapTextListEntry(const nbt::Tag &entry) {
+  if (entry.isCompound() && entry.asCompound().size() == 1) {
+    if (const auto *wrapped = entry.get(""))
+      return *wrapped;
+  }
+  return entry;
+}
+
+void resolveLootText(nbt::Tag &text, const Entity &entity, World *world,
+                     unsigned depth = 0) {
+  if (depth >= 64)
+    return;
+  if (text.isList()) {
+    for (auto &child : text.asList())
+      resolveLootText(child, entity, world, depth + 1);
+    return;
+  }
+  if (!text.isCompound())
+    return;
+  for (const char *key : {"extra", "with", "separator", ""}) {
+    if (auto *child = text.get(key))
+      resolveLootText(*child, entity, world, depth + 1);
+  }
+  const auto *selector = text.get("selector");
+  if (!selector || !selector->asStringView().starts_with('@'))
+    return;
+  std::vector<const Entity *> selected;
+  if (selector->asStringView() == "@s") {
+    selected.push_back(&entity);
+  } else {
+    if (!world)
+      return;
+    command::StringReader reader(selector->asStringView());
+    const auto parsed = command::parseEntitySelector(reader, false, false);
+    if (!parsed || reader.canRead())
+      return;
+    command::Context ctx;
+    ctx.world = world;
+    command::Source source;
+    source.world = world;
+    source.entity = const_cast<Entity *>(&entity);
+    source.position = entity.position;
+    source.permissionLevel = 2;
+    const auto matches = parsed->findEntities(ctx, source);
+    selected.assign(matches.begin(), matches.end());
+  }
+  const auto *separator = text.get("separator");
+  const std::string join =
+      separator ? DataFixer::textComponentTagToString(*separator).value_or(", ")
+                : ", ";
+  std::string names;
+  for (std::size_t i = 0; i < selected.size(); ++i) {
+    if (i != 0)
+      names += join;
+    const Entity &match = *selected[i];
+    if (match.customName())
+      names += *match.customName();
+    else if (match.isPlayer())
+      names += static_cast<const ServerPlayer &>(match).username;
+    else
+      names += match.typeName();
+  }
+  text.erase("selector");
+  text.erase("separator");
+  text.put("text", nbt::Tag::makeString(names));
 }
 
 template <typename T>
@@ -1597,6 +1695,8 @@ bool expandEntry(const LootEntry &entry, LootContext &context,
     }
     return false;
   case LootEntry::Type::Group:
+    if (entry.children.size() == 1)
+      return expandEntry(entry.children.front(), context, output);
     for (const LootEntry &child : entry.children)
       (void)expandEntry(child, context, output);
     return true;
@@ -2021,21 +2121,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
            matchItemPredicate(*tool, *cond.itemPredicate, context.world());
   }
   case LootConditionNode::Kind::EntityProperties: {
-    Entity *target = nullptr;
-    switch (cond.entityTarget) {
-    case LootEntityTarget::This:
-      target = context.params().thisEntity;
-      break;
-    case LootEntityTarget::Attacker:
-      target = context.params().attackingEntity;
-      break;
-    case LootEntityTarget::DirectAttacker:
-      target = context.params().directAttackingEntity;
-      break;
-    case LootEntityTarget::AttackingPlayer:
-      target = context.params().lastDamagePlayer;
-      break;
-    }
+    const Entity *target = resolveLootTargetEntity(cond.entityTarget, context);
     return !cond.entityPredicate ||
            matchEntityPredicate(context.world(), context.params().origin,
                                 target, *cond.entityPredicate);
@@ -2164,7 +2250,7 @@ bool evaluateLootCondition(const LootConditionNode &cond,
   }
   case LootConditionNode::Kind::EntityScores: {
     const World *w = context.world();
-    Entity *ent = resolveLootTargetEntity(cond.entityTarget, context);
+    const Entity *ent = resolveLootTargetEntity(cond.entityTarget, context);
     if (!w || !ent)
       return false;
     const std::string holder = entityScoreboardName(*ent);
@@ -2515,39 +2601,16 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return stack;
   }
   case LootFunctionNode::Kind::CopyComponents: {
-    switch (fn.copySource) {
-    case LootFunctionNode::CopySource::BlockEntity:
-      if (context.params().blockEntity)
-        return copyComponentsFromBlockEntity(fn, std::move(stack),
-                                             *context.params().blockEntity);
-      return stack;
-    case LootFunctionNode::CopySource::Tool:
-      if (context.params().tool)
-        return copyComponentsFromStack(fn, std::move(stack),
-                                       *context.params().tool);
-      return stack;
-    case LootFunctionNode::CopySource::This:
-    case LootFunctionNode::CopySource::AttackingEntity:
-    case LootFunctionNode::CopySource::DirectAttackingEntity:
-    case LootFunctionNode::CopySource::LastDamagePlayer:
-      // Entity custom_name copying if requested.
-      if (shouldCopyComponent(fn, "minecraft:custom_name")) {
-        Entity *ent = nullptr;
-        if (fn.copySource == LootFunctionNode::CopySource::This)
-          ent = context.params().thisEntity;
-        else if (fn.copySource == LootFunctionNode::CopySource::AttackingEntity)
-          ent = context.params().attackingEntity;
-        else if (fn.copySource ==
-                 LootFunctionNode::CopySource::DirectAttackingEntity)
-          ent = context.params().directAttackingEntity;
-        else
-          ent = context.params().lastDamagePlayer;
-        if (ent && ent->customName().has_value())
-          stack = withItemCustomName(std::move(stack), *ent->customName());
-      }
-      return stack;
-    case LootFunctionNode::CopySource::Unsupported:
-      return stack;
+    if (fn.copySource == LootFunctionNode::CopySource::BlockEntity) {
+      if (const auto *be = context.params().blockEntity)
+        return copyComponentsFromBlockEntity(fn, std::move(stack), *be);
+    } else if (fn.copySource == LootFunctionNode::CopySource::Tool) {
+      if (const auto *tool = context.params().tool)
+        return copyComponentsFromStack(fn, std::move(stack), *tool);
+    } else if (shouldCopyComponent(fn, "minecraft:custom_name")) {
+      if (const auto *entity = resolveCopyEntity(fn, context);
+          entity && entity->customName())
+        return withItemCustomName(std::move(stack), *entity->customName());
     }
     return stack;
   }
@@ -2613,14 +2676,24 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return result;
   }
   case LootFunctionNode::Kind::CopyState: {
-    if (!context.params().blockState.has_value())
+    if (!context.params().blockState)
       return stack;
     const BlockState &state = *context.params().blockState;
+    const Block *source = findBlockByName(fn.id);
+    if (!source || !state.isSchemaState())
+      return stack;
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    for (const std::string &propName : fn.copyProperties) {
-      if (state.hasProperty(propName))
-        data.blockState[propName] = state.get(propName);
+    for (const auto &name : fn.copyProperties) {
+      const auto *expected = source->stateDefinition().find(name);
+      const auto *actual = state.block().stateDefinition().find(name);
+      if (expected && actual &&
+          (expected == actual || (expected->kind() == actual->kind() &&
+                                  std::ranges::is_permutation(expected->values(),
+                                                              actual->values())))) {
+        data.unmarkComponentRemoved("minecraft:block_state");
+        data.blockState[name] = state.get(name);
+      }
     }
     return withItemComponents(std::move(stack), std::move(data));
   }
@@ -2690,15 +2763,20 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return withItemComponents(std::move(result), std::move(data));
   }
   case LootFunctionNode::Kind::SetName: {
-    if (!fn.setNameText.has_value())
-      return stack;
-    ItemComponentData data =
-        stack.components ? *stack.components : ItemComponentData{};
-    if (fn.nameTarget == LootFunctionNode::NameTarget::ItemName)
-      data.itemName = *fn.setNameText;
-    else
-      data.customName = *fn.setNameText;
-    return withItemComponents(std::move(stack), std::move(data));
+    if (fn.componentsToSet.empty()) {
+      if (!fn.setNameText)
+        return stack;
+      const std::string id = fn.nameTarget == LootFunctionNode::NameTarget::ItemName
+                                 ? "minecraft:item_name"
+                                 : "minecraft:custom_name";
+      return withLootName(std::move(stack), id,
+                          nbt::Tag::makeString(*fn.setNameText));
+    }
+    const auto &[id, value] = fn.componentsToSet.front();
+    auto name = value;
+    if (const auto *entity = resolveLootTargetEntity(fn.entityTarget, context))
+      resolveLootText(name, *entity, context.world());
+    return withLootName(std::move(stack), id, std::move(name));
   }
   case LootFunctionNode::Kind::SetOminousBottleAmplifier: {
     const int amp = std::clamp(fn.numberValue.getInt(context), 0, 4);
@@ -2709,44 +2787,19 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetInstrument: {
-    static constexpr std::array<std::string_view, 4> kRegularGoatHorns{
-        "minecraft:ponder_goat_horn",
-        "minecraft:sing_goat_horn",
-        "minecraft:seek_goat_horn",
-        "minecraft:feel_goat_horn",
-    };
-    static constexpr std::array<std::string_view, 4> kScreamingGoatHorns{
-        "minecraft:admire_goat_horn",
-        "minecraft:call_goat_horn",
-        "minecraft:yearn_goat_horn",
-        "minecraft:dream_goat_horn",
-    };
-    std::vector<std::string_view> candidates;
-    if (fn.optionTag.has_value()) {
-      if (*fn.optionTag == "minecraft:regular_goat_horns") {
-        candidates.assign(kRegularGoatHorns.begin(), kRegularGoatHorns.end());
-      } else if (*fn.optionTag == "minecraft:screaming_goat_horns") {
-        candidates.assign(kScreamingGoatHorns.begin(),
-                          kScreamingGoatHorns.end());
-      } else if (*fn.optionTag == "minecraft:goat_horns") {
-        candidates.assign(kRegularGoatHorns.begin(), kRegularGoatHorns.end());
-        candidates.insert(candidates.end(), kScreamingGoatHorns.begin(),
-                          kScreamingGoatHorns.end());
-      }
-    } else {
-      for (const std::string &id : fn.optionIds)
-        candidates.push_back(id);
+    std::span<const std::string> options = fn.optionIds;
+    if (fn.optionTag) {
+      const LootTableRegistry *registry = context.registry();
+      if (!registry)
+        registry = context.world() ? &context.world()->lootTables()
+                                   : &defaultLootTableRegistry();
+      options = registry->instrumentTag(*fn.optionTag);
     }
-    if (candidates.empty())
+    if (options.empty())
       return stack;
-    const std::size_t pick =
-        static_cast<std::size_t>(context.random().nextInt(
-            static_cast<std::int32_t>(candidates.size())));
-    ItemComponentData data =
-        stack.components ? *stack.components : ItemComponentData{};
-    data.extraComponents["minecraft:instrument"] =
-        nbt::Tag::makeString(candidates[pick]);
-    return withItemComponents(std::move(stack), std::move(data));
+    const auto index = context.random().nextInt(
+        static_cast<std::int32_t>(options.size()));
+    return withItemInstrument(std::move(stack), options[index]);
   }
   case LootFunctionNode::Kind::SetComponents:
     return applyLootComponentPatch(fn, std::move(stack));
@@ -2754,55 +2807,30 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     if (stack.empty())
       return stack;
     const Item *target = itemByName(fn.id);
-    if (!target || *target == airItem())
+    if (!target)
       return stack;
-    ItemStack result = itemStack(
-        *target, std::min(stack.count, std::max(1, target->maxStackSize())));
-    result.components = stack.components;
-    return result;
+    return ItemStack(*target, stack.count, std::move(stack.components));
   }
   case LootFunctionNode::Kind::CopyName: {
     if (stack.empty())
       return stack;
-    std::optional<std::string> copiedName;
     if (fn.copySource == LootFunctionNode::CopySource::BlockEntity) {
-      if (const BlockEntity *be = context.params().blockEntity) {
-        const nbt::Tag beTag = saveBlockEntityWithId(*be);
-        if (const auto *name = blockEntityCustomName(beTag)) {
-          ItemComponentData data =
-              stack.components ? *stack.components : ItemComponentData{};
-          copyCustomName(data, *name);
-          return withItemComponents(std::move(stack), std::move(data));
-        }
-      }
-    } else if (fn.copySource == LootFunctionNode::CopySource::Tool) {
-      if (context.params().tool && context.params().tool->components &&
-          context.params().tool->components->customName) {
-        copiedName = *context.params().tool->components->customName;
-      }
-    } else {
-      Entity *ent = nullptr;
-      switch (fn.copySource) {
-      case LootFunctionNode::CopySource::This:
-        ent = context.params().thisEntity;
-        break;
-      case LootFunctionNode::CopySource::AttackingEntity:
-        ent = context.params().attackingEntity;
-        break;
-      case LootFunctionNode::CopySource::DirectAttackingEntity:
-        ent = context.params().directAttackingEntity;
-        break;
-      case LootFunctionNode::CopySource::LastDamagePlayer:
-        ent = context.params().lastDamagePlayer;
-        break;
-      default:
-        break;
-      }
-      if (ent && ent->customName().has_value())
-        copiedName = *ent->customName();
+      const auto *be = context.params().blockEntity;
+      if (!be)
+        return stack;
+      const auto saved = saveBlockEntityWithId(*be);
+      if (const auto *name = blockEntityCustomName(saved))
+        return withLootName(std::move(stack), "minecraft:custom_name", *name);
+      if (blockEntityCast<ContainerBlockEntity>(be) ||
+          blockEntityCast<BannerBlockEntity>(be) ||
+          blockEntityCast<BeaconBlockEntity>(be) ||
+          blockEntityCast<EnchantingTableBlockEntity>(be))
+        return withRemovedItemComponent(std::move(stack), "minecraft:custom_name");
+    } else if (const auto *entity = resolveCopyEntity(fn, context)) {
+      if (entity->customName())
+        return withItemCustomName(std::move(stack), *entity->customName());
+      return withRemovedItemComponent(std::move(stack), "minecraft:custom_name");
     }
-    if (copiedName.has_value())
-      return withItemCustomName(std::move(stack), *copiedName);
     return stack;
   }
   case LootFunctionNode::Kind::SetLore: {
@@ -2810,24 +2838,38 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    std::vector<std::string> current;
-    if (auto it = data.extraComponents.find("minecraft:lore");
-        it != data.extraComponents.end() && it->second.isList()) {
-      for (const nbt::Tag &el : it->second.asList()) {
-        if (el.isString())
-          current.push_back(el.asString());
-        else if (auto txt = DataFixer::textComponentTagToString(el))
-          current.push_back(*txt);
-      }
+    std::vector<nbt::Tag> current;
+    const nbt::Tag *existing = nullptr;
+    if (const auto it = data.extraComponents.find("minecraft:lore");
+        it != data.extraComponents.end()) {
+      existing = &it->second;
+    } else if (!data.isComponentRemoved("minecraft:lore")) {
+      const auto &prototype = detail::itemPrototypeData();
+      if (const auto *item = prototype.get("items")->get(stack.id()))
+        existing = item->get("minecraft:lore");
+      if (!existing)
+        existing = prototype.get("common")->get("minecraft:lore");
     }
-    const std::vector<std::string> updated =
-        applyListOperation(current, fn.loreLines, fn.loreOp, 256);
-    std::vector<nbt::Tag> loreTags;
-    loreTags.reserve(updated.size());
-    for (const std::string &line : updated)
-      loreTags.push_back(nbt::Tag::makeString(line));
+    if (existing && existing->isList()) {
+      for (const auto &line : existing->asList())
+        current.push_back(unwrapTextListEntry(line));
+    }
+
+    std::vector<nbt::Tag> lines;
+    if (!fn.componentsToSet.empty()) {
+      for (const auto &line : fn.componentsToSet.front().second.asList())
+        lines.push_back(unwrapTextListEntry(line));
+    } else {
+      for (const auto &line : fn.loreLines)
+        lines.push_back(nbt::Tag::makeString(line));
+    }
+    if (const auto *entity = resolveLootTargetEntity(fn.entityTarget, context)) {
+      for (auto &line : lines)
+        resolveLootText(line, *entity, context.world());
+    }
+    data.unmarkComponentRemoved("minecraft:lore");
     data.extraComponents["minecraft:lore"] =
-        nbt::Tag::makeList(8, std::move(loreTags));
+        loot_detail::makeNbtList(applyListOperation(current, lines, fn.loreOp));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetAttributes: {
@@ -2922,7 +2964,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
   case LootFunctionNode::Kind::FillPlayerHead: {
     if (stack.empty() || !stack.is(Items::PLAYER_HEAD))
       return stack;
-    Entity *ent = resolveLootTargetEntity(fn.entityTarget, context);
+    const Entity *ent = resolveLootTargetEntity(fn.entityTarget, context);
     if (!ent || !ent->isPlayer())
       return stack;
     const auto &player = static_cast<const ServerPlayer &>(*ent);
@@ -2934,6 +2976,20 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     profile.put("id", nbt::Tag::makeIntArray(
                           std::vector<std::int32_t>(player.uuid.begin(),
                                                     player.uuid.end())));
+    if (!player.profileProperties.empty()) {
+      std::vector<nbt::Tag> properties;
+      properties.reserve(player.profileProperties.size());
+      for (const auto &property : player.profileProperties) {
+        auto entry = nbt::Tag::makeCompound();
+        entry.put("name", nbt::Tag::makeString(property.name));
+        entry.put("value", nbt::Tag::makeString(property.value));
+        if (property.signature)
+          entry.put("signature", nbt::Tag::makeString(*property.signature));
+        properties.push_back(std::move(entry));
+      }
+      profile.put("properties", nbt::Tag::makeList(10, std::move(properties)));
+    }
+    data.unmarkComponentRemoved("minecraft:profile");
     data.extraComponents["minecraft:profile"] = std::move(profile);
     return withItemComponents(std::move(stack), std::move(data));
   }
@@ -3075,34 +3131,32 @@ std::vector<ItemStack> World::evaluateBlockLoot(Pos pos, const BlockState &state
   params.thisEntity = options.breaker;
   if (options.explosionRadius.has_value())
     params.explosionRadius = options.explosionRadius;
-  params.dynamicDropUserData = const_cast<BlockEntity *>(be);
-  params.dynamicDropCallback = [](void *ud, std::string_view location,
-                                  LootStackSink &sink) {
-    if (location != "minecraft:sherds")
-      return;
-    const auto *pot = static_cast<const BlockEntity *>(ud);
-    if (!pot) {
-      for (int i = 0; i < 4; ++i)
-        sink(itemStack("minecraft:brick", 1));
-      return;
-    }
-    const nbt::Tag tag = saveBlockEntityWithId(*pot);
-    const nbt::Tag *sherds = tag.get("sherds");
-    if (sherds && sherds->isList() && !sherds->asList().empty()) {
-      const auto &sherdList = sherds->asList();
-      for (const auto &entry : sherdList) {
-        if (entry.isString() && !entry.asStringView().empty())
-          sink(itemStack(entry.asStringView(), 1));
-        else
-          sink(itemStack("minecraft:brick", 1));
+  if (const auto *shulker = blockEntityCast<ShulkerBoxBlockEntity>(be);
+      state.block().isShulkerBox() && shulker) {
+    params.dynamicDropUserData = const_cast<ShulkerBoxBlockEntity *>(shulker);
+    params.dynamicDropCallback = [](void *data, std::string_view location,
+                                    LootStackSink &sink) {
+      if (location == "minecraft:contents") {
+        const auto &box = *static_cast<const ShulkerBoxBlockEntity *>(data);
+        for (const auto &item : box.items)
+          sink(item);
       }
-      for (std::size_t i = sherdList.size(); i < 4; ++i)
-        sink(itemStack("minecraft:brick", 1));
-    } else {
-      for (int i = 0; i < 4; ++i)
-        sink(itemStack("minecraft:brick", 1));
-    }
-  };
+    };
+  } else if (const auto *pot = blockEntityCast<DecoratedPotBlockEntity>(be);
+             &state.block() == &Blocks::DECORATED_POT && pot) {
+    params.dynamicDropUserData = const_cast<DecoratedPotBlockEntity *>(pot);
+    params.dynamicDropCallback = [](void *data, std::string_view location,
+                                    LootStackSink &sink) {
+      if (location == "minecraft:sherds") {
+        const auto &pot = *static_cast<const DecoratedPotBlockEntity *>(data);
+        for (const auto &sherd : pot.sherds) {
+          sink(itemStack(pot.hasSherds && !sherd.empty()
+                             ? std::string_view(sherd)
+                             : "minecraft:brick"));
+        }
+      }
+    };
+  }
 
   return table->getRandomItems(params);
 }

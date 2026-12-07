@@ -745,6 +745,15 @@ void testDamageLimitsAndPresence() {
   const ItemStack overDamaged =
       withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data);
   assert(overDamaged.damageValue() == 10);
+  auto repaired = withItemDamage(overDamaged, maxDamage);
+  assert(repaired.components->damage == 10);
+  assert(!repaired.hurtAndBreak(-3) && repaired.damageValue() == 7);
+  assert(!repaired.hurtAndBreak(std::numeric_limits<int>::min()));
+  assert(repaired.damageValue() == 0);
+  assert(withItemDamage(overDamaged, -1).damageValue() == 0);
+  data.damage = -1;
+  assert(withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data)
+             .damageValue() == 0);
 
   nbt::Tag components = nbt::Tag::makeCompound();
   components.put("minecraft:max_damage", nbt::Tag::makeInt(10));
@@ -779,6 +788,43 @@ void testDamageLimitsAndPresence() {
       stackTagWithComponents("minecraft:diamond_pickaxe", components));
   assert(redundantZero && *redundantZero == implicitDamage);
   assert(!encodeItemStackNbt(*redundantZero).contains("components"));
+}
+
+void testCustomDataSnbtNormalization() {
+  constexpr auto snbt = R"( {amount:7,meta:{label:"ore"}} )";
+  nbt::Tag meta = nbt::Tag::makeCompound();
+  meta.put("label", nbt::Tag::makeString("ore"));
+  nbt::Tag custom = nbt::Tag::makeCompound();
+  custom.put("amount", nbt::Tag::makeInt(7));
+  custom.put("meta", std::move(meta));
+
+  nbt::Tag components = nbt::Tag::makeCompound();
+  components.put("minecraft:custom_data", custom);
+  const auto structured =
+      decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components));
+  components.put("minecraft:custom_data", nbt::Tag::makeString(snbt));
+  const auto flattened =
+      decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components));
+  assert(structured && flattened && *structured == *flattened);
+  const auto encoded = encodeItemStackNbt(*flattened);
+  const auto *savedComponents = encoded.get("components");
+  assert(savedComponents);
+  const auto *saved = savedComponents->get("minecraft:custom_data");
+  assert(saved && nbt_util::tagsEqual(*saved, custom));
+
+  ItemComponentData patch;
+  patch.extraComponents.emplace("minecraft:custom_data",
+                                nbt::Tag::makeString(snbt));
+  ItemStack inserted =
+      withItemComponents(itemStack(Items::STICK), std::move(patch));
+  ItemStack bundle =
+      withItemBundleContents(itemStack(Items::BUNDLE), {*structured});
+  assert(bundleTryInsert(bundle, inserted) == 1);
+  assert(bundle.components->bundleContents.size() == 1);
+  assert(bundle.components->bundleContents.front().count == 2);
+
+  components.put("minecraft:custom_data", nbt::Tag::makeString("{} trailing"));
+  assert(!decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components)));
 }
 
 void testNestedItemTemplates() {
@@ -1094,6 +1140,7 @@ int main() {
   testEffectiveMeleeWear();
   testBundleExactWeightsAndClicks();
   testDamageLimitsAndPresence();
+  testCustomDataSnbtNormalization();
   testNestedItemTemplates();
   testRichNamesAndFilterableBooks();
   testNumericComponentNbtBounds();

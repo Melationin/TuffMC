@@ -3,6 +3,7 @@
 #include "tuff/world/item/item_special_use.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/bonemeal.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -15,6 +16,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/block/random_tick.hpp"
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <limits>
 #include <numbers>
+#include <type_traits>
 
 namespace tuff {
 
@@ -45,7 +48,8 @@ ItemUseResult leadUseOn(World &world, const Item &item, ItemStack &stack,
                         const ItemUseOnParams &params);
 ItemUseResult leadInteractLivingEntity(World &world, const Item &item,
                                        ItemStack &stack, ServerPlayer &player,
-                                       LivingEntity &target, bool creative);
+                                       LivingEntity &target, bool creative,
+                                       bool mainHand);
 ItemUseResult enderEyeUseOn(World &world, const Item &item, ItemStack &stack,
                             const ItemUseOnParams &params);
 ItemUseResult enderEyeUse(World &world, const Item &item, ItemStack &stack,
@@ -448,6 +452,19 @@ bool placeMinecartEntityOnRail(World &world, Pos railPos,
   return true;
 }
 
+void copperConversionFeedback(World &world, Pos pos, const BlockState &oldState,
+                              ServerPlayer *player, int event) {
+  const auto excluded = player ? std::optional{player->id} : std::nullopt;
+  world.levelEvent(event, pos, 0, excluded);
+  if (oldState.block().isChest() &&
+      oldState.getView("type", "single") != "single") {
+    const Pos neighbor = chestConnectedBlockPos(pos, oldState);
+    world.gameEvent(GameEventId::BlockChange, neighbor,
+                    GameEventContext::of(player, world.getBlock(neighbor)));
+    world.levelEvent(event, neighbor, 0, excluded);
+  }
+}
+
 ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
                        const ItemUseOnParams &params) {
   ItemUseResult result;
@@ -455,13 +472,26 @@ ItemUseResult axeUseOn(World &world, const Item &, ItemStack &stack,
     return result;
   const Pos pos = params.clickedPos;
   const BlockState clickedState = world.getBlock(pos);
+  std::string_view sound = "minecraft:item.axe.strip";
+  int event = 0;
   std::optional<BlockState> next = blockStateForAxeStrip(clickedState);
-  if (!next)
+  if (!next) {
     next = blockStateForCopperScrape(clickedState);
-  if (!next)
+    sound = "minecraft:item.axe.scrape";
+    event = LevelEvents::PARTICLES_SCRAPE;
+  }
+  if (!next) {
     next = blockStateForCopperWaxOff(clickedState);
+    sound = "minecraft:item.axe.wax_off";
+    event = LevelEvents::PARTICLES_WAX_OFF;
+  }
   if (!next)
     return result;
+  const auto excluded = params.player ? std::optional{params.player->id}
+                                      : std::nullopt;
+  world.playSound(sound, SoundSource::Blocks, pos, 1.0f, 1.0f, excluded);
+  if (event != 0)
+    copperConversionFeedback(world, pos, clickedState, params.player, event);
   world.setBlock(pos, *next, 11);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(params.player, *next));
@@ -484,11 +514,19 @@ ItemUseResult shovelUseOn(World &world, const Item &, ItemStack &stack,
       clickedState.is(Blocks::COARSE_DIRT) ||
       clickedState.is(Blocks::MYCELIUM) ||
       clickedState.is(Blocks::ROOTED_DIRT)) {
-    if (isAirState(world.getBlock(pos.relative(Direction::Up))))
+    if (isAirState(world.getBlock(pos.relative(Direction::Up)))) {
+      const auto excluded = params.player ? std::optional{params.player->id}
+                                          : std::nullopt;
+      world.playSound("minecraft:item.shovel.flatten", SoundSource::Blocks, pos,
+                      1.0f, 1.0f, excluded);
       updated = Blocks::DIRT_PATH.defaultState();
+    }
   } else if ((clickedState.is(Blocks::CAMPFIRE) ||
               clickedState.is(Blocks::SOUL_CAMPFIRE)) &&
              clickedState.getView("lit", "false") == "true") {
+    world.levelEvent(LevelEvents::SOUND_EXTINGUISH_FIRE, pos);
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(params.player));
     updated = clickedState.with("lit", "false");
   }
   if (!updated)
@@ -524,6 +562,10 @@ ItemUseResult hoeUseOn(World &world, const Item &, ItemStack &stack,
   }
   if (!updated)
     return result;
+  const auto excluded = params.player ? std::optional{params.player->id}
+                                      : std::nullopt;
+  world.playSound("minecraft:item.hoe.till", SoundSource::Blocks, pos, 1.0f,
+                  1.0f, excluded);
   world.setBlock(pos, *updated, 11);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(params.player, *updated));
@@ -542,13 +584,16 @@ ItemUseResult honeycombUseOn(World &world, const Item &, ItemStack &stack,
                              const ItemUseOnParams &params) {
   ItemUseResult result;
   const Pos pos = params.clickedPos;
-  const auto waxed = blockStateForCopperWaxOn(world.getBlock(pos));
+  const BlockState clickedState = world.getBlock(pos);
+  const auto waxed = blockStateForCopperWaxOn(clickedState);
   if (!waxed)
     return result;
+  shrinkOne(stack, params.creative);
   world.setBlock(pos, *waxed, 11);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(params.player, *waxed));
-  shrinkOne(stack, params.creative);
+  copperConversionFeedback(world, pos, clickedState, params.player,
+                           LevelEvents::PARTICLES_AND_SOUND_WAX_ON);
   result.outcome = InteractionOutcome::Success;
   result.updatedBlocks.push_back(pos);
   return result;
@@ -626,6 +671,7 @@ ItemUseResult boneMealUseOn(World &world, const Item &, ItemStack &stack,
     world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_PLANT_GROWTH, pos, 15);
     shrinkOne(stack, params.creative);
     result.outcome = InteractionOutcome::Success;
+    result.serverSwing = true;
     result.updatedBlocks.push_back(pos);
     return result;
   }
@@ -838,25 +884,54 @@ ItemUseResult solidBucketUseOn(World &world, const Item &item, ItemStack &stack,
   ItemUseResult result;
   const Pos pos = params.clickedPos;
   const BlockState clickedState = world.getBlock(pos);
-  const Pos target =
-      isReplaceable(clickedState) ? pos : pos.relative(params.clickedFace);
-  if (!world.isLoaded(target)) {
-    result.outcome = InteractionOutcome::Fail;
-    return result;
+  BlockPlaceContext context;
+  context.clickedPos = context.targetPos = pos;
+  context.clickedFace = params.clickedFace;
+  context.horizontalFacing = params.horizontalFacing;
+  context.playerYaw = params.playerYaw;
+  context.playerPitch = params.playerPitch;
+  context.hitX = params.clickLocation.x - pos.x;
+  context.hitY = params.clickLocation.y - pos.y;
+  context.hitZ = params.clickLocation.z - pos.z;
+  context.sneaking = params.secondaryActive;
+  context.heldItem = &stack;
+  context.sourceEntity = params.player;
+  context.replacingClickedOnBlock = true;
+  if (!clickedState.block().canBeReplaced(clickedState, context)) {
+    context.replacingClickedOnBlock = false;
+    context.targetPos = pos.relative(params.clickedFace);
   }
+  const Pos target = context.targetPos;
   const BlockState existing = world.getBlock(target);
-  if (!isAirState(existing) && !isReplaceable(existing)) {
+  if (!world.isLoaded(target) ||
+      (!context.replacingClickedOnBlock &&
+       !existing.block().canBeReplaced(existing, context))) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
   const Block *block = item.primaryBlock();
-  if (!block) {
+  const auto placement =
+      block ? block->getStateForPlacement(world, context) : std::nullopt;
+  if (!placement ||
+      !placement->block().canSurvive(world, target, *placement) ||
+      !world.setBlock(target, *placement, 11)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
   }
-  world.setBlock(target, block->defaultState(), 11);
-  world.gameEvent(GameEventId::FluidPlace, target,
-                  GameEventContext::of(params.player));
+  BlockState placed = world.getBlock(target);
+  if (placed.is(*block)) {
+    const BlockState updated = applyItemBlockStateComponent(stack, placed);
+    if (updated != placed)
+      world.setBlock(target, updated, 2);
+    placed = updated;
+    placed.block().setPlacedBy(world, target, placed);
+  }
+  const auto excluded = params.player ? std::optional{params.player->id}
+                                      : std::nullopt;
+  world.playSound("minecraft:item.bucket.empty_powder_snow", SoundSource::Blocks,
+                  target, 1.0f, 0.8f, excluded);
+  world.gameEvent(GameEventId::BlockPlace, target,
+                  GameEventContext::of(params.player, placed));
   consumeOrGiveRemainder(world, stack, params.player, params.creative,
                          "minecraft:bucket");
   result.outcome = InteractionOutcome::Success;
@@ -864,6 +939,8 @@ ItemUseResult solidBucketUseOn(World &world, const Item &item, ItemStack &stack,
   result.updatedBlocks.push_back(target);
   return result;
 }
+
+Vec3 viewVectorForAngles(float pitchDeg, float yawDeg);
 
 ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
                       const ItemUseParams &params) {
@@ -873,6 +950,20 @@ ItemUseResult boatUse(World &world, const Item &item, ItemStack &stack,
                              params.canVisitBlock);
   if (!hit.hit || (params.canInteract && !params.canInteract(hit.pos)))
     return result;
+  const Aabb playerBox = params.player
+                             ? params.player->boundingBox()
+                             : Aabb::ofSize(params.eyePos, 0.0, 0.0, 0.0);
+  const Vec3 view = viewVectorForAngles(params.pitch, params.yaw);
+  const Aabb search = playerBox.expandTowards(view * 5.0).inflate(1.0);
+  for (const Entity *entity : world.entitiesIn(search)) {
+    if (entity == params.player || !entity->isPickable())
+      continue;
+    // In 26.1 only pickable projectiles override Entity.getPickRadius().
+    const double pickRadius =
+        dynamic_cast<const Projectile *>(entity) ? 1.0 : 0.0;
+    if (entity->boundingBox().inflate(pickRadius).contains(params.eyePos))
+      return result;
+  }
   auto boat = createEntityById(world, item.spawnEntityType(), hit.location);
   if (!boat)
     return result;
@@ -922,9 +1013,25 @@ ItemUseResult placeOnWaterBlockUse(World &world, const Item &item,
   return result;
 }
 
+void playThrowableLaunchSound(World &world, const ItemUseParams &params,
+                              std::string_view sound, SoundSource source) {
+  const Vec3 pos = params.player ? params.player->position : params.eyePos;
+  const float pitch = 0.4f / (world.random.nextFloat() * 0.4f + 0.8f);
+  world.playSound(sound, source, pos, 0.5f, pitch);
+}
+
 template <typename ProjT, float Power = 1.5f>
 ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
                            const ItemUseParams &params) {
+  if constexpr (std::is_same_v<ProjT, Snowball>)
+    playThrowableLaunchSound(world, params, "minecraft:entity.snowball.throw",
+                             SoundSource::Neutral);
+  else if constexpr (std::is_same_v<ProjT, ThrownEgg>)
+    playThrowableLaunchSound(world, params, "minecraft:entity.egg.throw",
+                             SoundSource::Players);
+  else if constexpr (std::is_same_v<ProjT, ThrownEnderpearl>)
+    playThrowableLaunchSound(world, params, "minecraft:entity.ender_pearl.throw",
+                             SoundSource::Neutral);
   auto proj = std::make_shared<ProjT>();
   if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>) {
     proj->item = stack;
@@ -936,6 +1043,9 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
   proj->setPos(params.eyePos);
   proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, Power, 1.0f);
   world.addEntity(std::move(proj));
+  if constexpr (std::is_same_v<ProjT, WindCharge>)
+    playThrowableLaunchSound(world, params, "minecraft:entity.wind_charge.throw",
+                             SoundSource::Neutral);
   shrinkOne(stack, params.creative);
   ItemUseResult result;
   result.outcome = InteractionOutcome::Success;
@@ -1263,7 +1373,7 @@ ItemUseResult spawnEggUse(World &world, const Item &, ItemStack &stack,
 ItemUseResult spawnEggInteractLivingEntity(World &world, const Item &,
                                            ItemStack &stack, ServerPlayer &player,
                                            LivingEntity &target,
-                                           bool creative) {
+                                           bool creative, bool) {
   ItemUseResult result;
   const std::string typeId = spawnEggEntityType(stack);
   if (target.typeName() != typeId || !canCreateEntityById(typeId))
@@ -1606,7 +1716,7 @@ ItemUseResult lingeringPotionUse(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult dyeInteractLivingEntity(World &, const Item &item,
                                       ItemStack &stack, ServerPlayer &,
-                                      LivingEntity &target, bool creative) {
+                                      LivingEntity &target, bool creative, bool) {
   ItemUseResult result;
   const auto color = dyeColorIdFromItemName(item.name());
   if (!color)
@@ -1624,17 +1734,21 @@ ItemUseResult dyeInteractLivingEntity(World &, const Item &item,
 
 ItemUseResult nameTagInteractLivingEntity(World &, const Item &,
                                           ItemStack &stack, ServerPlayer &,
-                                          LivingEntity &target, bool creative) {
+                                          LivingEntity &target, bool creative,
+                                          bool) {
   ItemUseResult result;
-  if (stack.components && stack.components->customName &&
-      !stack.components->customName->empty() && !target.isPlayer() &&
-      target.isAlive()) {
-    target.setCustomName(*stack.components->customName);
+  if (!stack.components ||
+      itemIsComponentRemoved(stack, "minecraft:custom_name") ||
+      (!stack.components->customName && !stack.components->customNameTag) ||
+      !target.type().canSerialize)
+    return result;
+  if (target.isAlive()) {
+    target.setCustomName(stack.components->customName.value_or(""));
     if (auto *mob = dynamic_cast<Mob *>(&target))
       mob->setPersistenceRequired();
     shrinkOne(stack, creative);
-    result.outcome = InteractionOutcome::Success;
   }
+  result.outcome = InteractionOutcome::Success;
   return result;
 }
 
@@ -1686,7 +1800,8 @@ ItemUseResult shearsUseOn(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
                                          ItemStack &stack, ServerPlayer &player,
-                                         LivingEntity &target, bool creative) {
+                                         LivingEntity &target, bool creative,
+                                         bool mainHand) {
   ItemUseResult result;
   if (auto *sheep = dynamic_cast<Sheep *>(&target)) {
     if (sheep->isAlive() && !sheep->isSheared() && !sheep->isBaby()) {
@@ -1709,7 +1824,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       sheep->setSheared(true);
       world.gameEvent(GameEventId::Shear, sheep->position,
                       GameEventContext::of(&player));
-      hurtItemOne(world, stack, &player, creative, true);
+      hurtItemOne(world, stack, &player, creative, mainHand);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1724,7 +1839,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       golem->setPumpkin(false);
       world.gameEvent(GameEventId::Shear, golem->position,
                       GameEventContext::of(&player));
-      hurtItemOne(world, stack, &player, creative, true);
+      hurtItemOne(world, stack, &player, creative, mainHand);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1735,7 +1850,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       mooshroom->shear(world, SoundSource::Players, stack);
       world.gameEvent(GameEventId::Shear, shearPos,
                       GameEventContext::of(&player));
-      hurtItemOne(world, stack, &player, creative, true);
+      hurtItemOne(world, stack, &player, creative, mainHand);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1745,7 +1860,7 @@ ItemUseResult shearsInteractLivingEntity(World &world, const Item &,
       bogged->shear(world, SoundSource::Players, stack);
       world.gameEvent(GameEventId::Shear, bogged->position,
                       GameEventContext::of(&player));
-      hurtItemOne(world, stack, &player, creative, true);
+      hurtItemOne(world, stack, &player, creative, mainHand);
       result.outcome = InteractionOutcome::Success;
     }
     return result;
@@ -1819,6 +1934,11 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
                                 : AbstractArrow::Pickup::Allowed;
   world.addEntity(std::move(arrow));
   hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
+  const Vec3 soundPos = params.player ? params.player->position : params.eyePos;
+  const float pitch =
+      1.0f / (world.random.nextFloat() * 0.4f + 1.2f) + power * 0.5f;
+  world.playSound("minecraft:entity.arrow.shoot", SoundSource::Players, soundPos,
+                  1.0f, pitch);
   result.outcome = InteractionOutcome::Success;
   return result;
 }
@@ -2562,11 +2682,15 @@ ItemUseResult Item::use(World &world, ItemStack &stack,
 ItemUseResult Item::interactLivingEntity(World &world, ItemStack &stack,
                                          ServerPlayer &player,
                                          LivingEntity &target,
-                                         bool creative) const {
+                                         bool creative, bool mainHand) const {
   if (!behaviours_.interactLivingEntity)
     return {};
-  return behaviours_.interactLivingEntity(world, *this, stack, player, target,
-                                          creative);
+  ItemUseResult result = behaviours_.interactLivingEntity(
+      world, *this, stack, player, target, creative, mainHand);
+  if (result.consumesAction())
+    world.gameEvent(GameEventId::EntityInteract, target.position,
+                    GameEventContext::of(&player));
+  return result;
 }
 
 ItemUseResult Item::releaseUsing(World &world, ItemStack &stack,
@@ -2775,12 +2899,13 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
 
 ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,
                                          ServerPlayer &player,
-                                         LivingEntity &target, bool creative) {
+                                         LivingEntity &target, bool creative,
+                                         bool mainHand) {
   if (stack.empty())
     return {};
   const Item *item = stack.item();
   return item ? item->interactLivingEntity(world, stack, player, target,
-                                           creative)
+                                           creative, mainHand)
               : ItemUseResult{};
 }
 

@@ -16,6 +16,10 @@
 
 namespace tuff {
 
+namespace EnchantmentHelper {
+void applyWindBurst(World &world, LivingEntity &attacker, const ItemStack &weapon);
+}
+
 namespace {
 
 bool appliesMeleeWear(const Entity &target) {
@@ -316,12 +320,15 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
 
 void applyMaceSmashEffects(World &world, ServerPlayer &attacker, Entity &victim,
                            double smashFallDist) {
-  if (attacker.deltaMovement.y < 0.01) {
-    attacker.deltaMovement.y = 0.01;
-    attacker.hurtMarked = true;
-    ++attacker.motionRevision;
-  }
-  attacker.setIgnoreFallDamageFromCurrentImpulse(true, attacker.position);
+  attacker.deltaMovement.y = 0.01;
+  attacker.hurtMarked = true;
+  ++attacker.motionRevision;
+  const Vec3 &oldImpactPos = attacker.currentImpulseImpactPos();
+  const Vec3 impactPos = attacker.isIgnoringFallDamageFromCurrentImpulse() &&
+                                 oldImpactPos.y <= attacker.position.y
+                             ? oldImpactPos
+                             : attacker.position;
+  attacker.setIgnoreFallDamageFromCurrentImpulse(true, impactPos);
 
   if (victim.onGround) {
     std::string_view sound = smashFallDist > 5.0
@@ -367,7 +374,6 @@ void applyMaceSmashEffects(World &world, ServerPlayer &attacker, Entity &victim,
       livingNearby->hurtMarked = true;
     }
   }
-  attacker.resetFallDistance();
 }
 
 bool dimensionAllowsSleeping(const World &world) noexcept {
@@ -1206,10 +1212,6 @@ bool ServerPlayer::attack(World &world, Entity &target) {
       setSprinting(false);
     }
 
-    if (isMaceSmash) {
-      applyMaceSmashEffects(world, *this, target, smashFallDist);
-    }
-
     if (sweepAttack) {
       // Matches Player.doSweepAttack (Player.java:1135-1152) +
       // ServerPlayer.getEnchantedDamage (ServerPlayer.java:2184-2186).
@@ -1240,6 +1242,14 @@ bool ServerPlayer::attack(World &world, Entity &target) {
         }
       }
     }
+
+    const bool smashHit = isMaceSmash && appliesMeleeWear(target);
+    if (smashHit)
+      applyMaceSmashEffects(world, *this, target, smashFallDist);
+    if (isMace)
+      EnchantmentHelper::applyWindBurst(world, *this, weapon);
+    if (smashHit && itemHasComponent(weapon, "minecraft:weapon"))
+      resetFallDistance();
 
     if (criticalAttack && world.observers().entityAnimateObserver)
       world.observers().entityAnimateObserver(target.id, 4);

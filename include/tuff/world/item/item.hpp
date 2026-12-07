@@ -43,7 +43,8 @@ struct ItemBehaviours {
                                                    ItemStack &stack,
                                                    ServerPlayer &player,
                                                    LivingEntity &target,
-                                                   bool creative);
+                                                   bool creative,
+                                                   bool mainHand);
   using ReleaseUsingFn = ItemUseResult (*)(World &world, const Item &item,
                                            ItemStack &stack,
                                            const ItemUseParams &params,
@@ -65,6 +66,7 @@ struct ItemBehaviours {
 };
 
 namespace detail {
+std::optional<nbt::Tag> parseItemCustomData(std::string_view snbt);
 void bindItemBehaviours(Item &item);
 } // namespace detail
 
@@ -418,7 +420,8 @@ public:
   ItemUseResult interactLivingEntity(World &world, ItemStack &stack,
                                      ServerPlayer &player,
                                      LivingEntity &target,
-                                     bool creative = false) const;
+                                     bool creative = false,
+                                     bool mainHand = true) const;
   ItemUseResult releaseUsing(World &world, ItemStack &stack,
                              const ItemUseParams &params, int useTicks) const;
   void onUseTick(World &world, ItemStack &stack, const ItemUseParams &params,

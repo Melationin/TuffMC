@@ -33,6 +33,10 @@ const Entity *resolveScoreEntity(NumberProvider::ScoreTarget target,
     return params.directAttackingEntity;
   case NumberProvider::ScoreTarget::AttackingPlayer:
     return params.lastDamagePlayer;
+  case NumberProvider::ScoreTarget::TargetEntity:
+    return params.targetEntity;
+  case NumberProvider::ScoreTarget::InteractingEntity:
+    return params.interactingEntity;
   case NumberProvider::ScoreTarget::Fixed:
     return nullptr;
   }

@@ -18,6 +18,14 @@
 namespace tuff::net {
 namespace {
 
+constexpr std::int32_t enchantmentSlotSeed(std::int32_t seed, int slot) {
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(seed) +
+                                   static_cast<std::uint32_t>(slot));
+}
+
+static_assert(enchantmentSlotSeed(std::numeric_limits<std::int32_t>::max(), 1) ==
+              std::numeric_limits<std::int32_t>::min());
+
 struct SmithingPropertySets {
   phmap::flat_hash_set<const Item *> templates;
   phmap::flat_hash_set<const Item *> bases;
@@ -591,8 +599,7 @@ void Session::updateEnchantmentMenuSlots() {
     for (int i = 0; i < 3; ++i) {
       if (costs[static_cast<std::size_t>(i)] <= 0)
         continue;
-      rng.setSeed(static_cast<std::int64_t>(openContainer_->enchantmentSeed) +
-                  i);
+      rng.setSeed(enchantmentSlotSeed(openContainer_->enchantmentSeed, i));
       std::vector<EnchantmentInstance> list =
           EnchantmentHelper::selectEnchantment(
               rng, target, costs[static_cast<std::size_t>(i)], filter);
@@ -703,8 +710,7 @@ void Session::containerButtonClick(Reader &in) {
   if (!creativeMode && (playerLevels < enchantmentCost || playerLevels < cost))
     return;
 
-  Random rng(static_cast<std::int64_t>(openContainer_->enchantmentSeed) +
-             buttonId);
+  Random rng(enchantmentSlotSeed(openContainer_->enchantmentSeed, buttonId));
   const auto filter = [](const EnchantmentSpec &spec) {
     return enchantmentInTag(spec, "#minecraft:in_enchanting_table");
   };

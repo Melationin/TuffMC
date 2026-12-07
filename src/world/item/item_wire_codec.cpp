@@ -137,13 +137,33 @@ std::optional<MobEffectInstance> readMobEffectDetails(Reader &cr, MobEffectId ei
 //
 // 协议 ID 一律来自 26.1 `DataComponents.java` 的注册顺序，**严禁改动**。
 // ---------------------------------------------------------------------------
+constexpr int kMaxComponentDepth = 4;
+
+bool fitsWireCollection(const Reader &in, int count, std::size_t minBytes = 1) {
+  return count >= 0 && static_cast<std::size_t>(count) <= in.remaining() / minBytes;
+}
+
+void writeWireCount(Writer &out, std::size_t count,
+                    std::size_t max = std::numeric_limits<int>::max()) {
+  if (count > max)
+    throw ProtocolError("item component collection exceeds maximum size");
+  out.varInt(static_cast<int>(count));
+}
+
 struct ComponentWireCodecEntry {
   int protocolId;
   void (*encode)(const Registry &registry, const ItemComponentData &c,
                  std::vector<std::pair<int, Writer>> &out);
   void (*decode)(Reader &cr, const Registry &registry, ItemComponentData &out,
                  bool &hasUnsupported, int depth);
+  void (*encodeAtDepth)(const Registry &registry, const ItemComponentData &c,
+                        std::vector<std::pair<int, Writer>> &out, int depth) = nullptr;
 };
+
+void encodeItemComponentsAtDepth(const Registry &registry,
+                                 const ItemComponentData &components,
+                                 std::vector<std::pair<int, Writer>> &encoded,
+                                 int depth);
 
 // ---- 1: max_stack_size -----------------------------------------------------
 void encodeMaxStackSizeWire(const Registry &, const ItemComponentData &c,
@@ -255,7 +275,7 @@ void writeEnchantmentMap(const Registry &registry,
   }
   if (pairs.empty())
     return;
-  w.varInt(static_cast<int>(pairs.size()));
+  writeWireCount(w, pairs.size());
   for (const auto &[eid, lvl] : pairs) {
     w.varInt(eid);
     w.varInt(lvl);
@@ -266,7 +286,7 @@ void writeEnchantmentMap(const Registry &registry,
 void decodeEnchantmentMap(Reader &cr, const Registry &registry,
                           std::map<std::string, int> &dst, bool &hasUnsupported) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 2)) {
     hasUnsupported = true;
     return;
   }
@@ -414,27 +434,33 @@ void decodeMapPostProcessingWire(Reader &cr, const Registry &,
 
 // ---- 49 / 50: charged_projectiles / bundle_contents ------------------------
 void writeStackComponentPatch(Writer &out, const Registry &registry,
-                              const ItemStack &stack);
+                              const ItemStack &stack, int depth);
+
+void writeNestedItem(Writer &out, const Registry &registry,
+                     const ItemStack &stack, int depth) {
+  if (stack.count <= 0 || stack.count > 99)
+    throw ProtocolError("invalid nested item count");
+  out.varInt(registry.itemId(stack.item()));
+  out.varInt(stack.count);
+  writeStackComponentPatch(out, registry, stack, depth + 1);
+}
 void attachWirePatch(ItemStack &stack, ItemComponentData data);
 
 void writeNestedStackList(const Registry &registry,
                           const std::vector<ItemStack> &stacks, int compId,
-                          std::vector<std::pair<int, Writer>> &out) {
+                          std::vector<std::pair<int, Writer>> &out, int depth) {
   if (stacks.empty())
     return;
   Writer w;
-  std::vector<const ItemStack *> nonEmpty;
-  for (const auto &entry : stacks) {
-    if (!entry.empty())
-      nonEmpty.push_back(&entry);
-  }
-  if (nonEmpty.empty())
+  const auto count = std::ranges::count_if(stacks, [](const ItemStack &stack) {
+    return !stack.empty();
+  });
+  if (count == 0)
     return;
-  w.varInt(static_cast<int>(nonEmpty.size()));
-  for (const ItemStack *entry : nonEmpty) {
-    w.varInt(registry.itemId(entry->item()));
-    w.varInt(entry->count);
-    writeStackComponentPatch(w, registry, *entry);
+  writeWireCount(w, static_cast<std::size_t>(count));
+  for (const ItemStack &entry : stacks) {
+    if (!entry.empty())
+      writeNestedItem(w, registry, entry, depth);
   }
   out.emplace_back(compId, std::move(w));
 }
@@ -470,9 +496,9 @@ bool readNestedItem(Reader &cr, const Registry &registry, ItemStack &sub,
 
 void decodeNestedStackList(Reader &cr, const Registry &registry,
                            std::vector<ItemStack> &dst, bool &hasUnsupported,
-                           int depth, int maxCount) {
+                           int depth) {
   const int n = cr.varInt();
-  if (n < 0 || n > maxCount) {
+  if (!fitsWireCollection(cr, n, 4)) {
     hasUnsupported = true;
     return;
   }
@@ -481,36 +507,37 @@ void decodeNestedStackList(Reader &cr, const Registry &registry,
     if (!readNestedItem(cr, registry, sub, hasUnsupported))
       return;
     readNestedComponents(cr, registry, sub, hasUnsupported, depth);
+    if (hasUnsupported)
+      return;
     dst.push_back(std::move(sub));
   }
 }
 
 void encodeChargedProjectilesWire(const Registry &registry,
                                   const ItemComponentData &c,
-                                  std::vector<std::pair<int, Writer>> &out) {
-  writeNestedStackList(registry, c.chargedProjectiles, 49, out);
+                                  std::vector<std::pair<int, Writer>> &out, int depth) {
+  writeNestedStackList(registry, c.chargedProjectiles, 49, out, depth);
 }
 
 void decodeChargedProjectilesWire(Reader &cr, const Registry &registry,
                                   ItemComponentData &out, bool &hasUnsupported,
                                   int depth) {
   decodeNestedStackList(cr, registry, out.chargedProjectiles, hasUnsupported,
-                        depth, 64);
+                        depth);
   if (!hasUnsupported && out.chargedProjectiles.empty())
     out.extraComponents["minecraft:charged_projectiles"] = nbt::Tag::makeList();
 }
 
 void encodeBundleContentsWire(const Registry &registry,
                               const ItemComponentData &c,
-                              std::vector<std::pair<int, Writer>> &out) {
-  writeNestedStackList(registry, c.bundleContents, 50, out);
+                              std::vector<std::pair<int, Writer>> &out, int depth) {
+  writeNestedStackList(registry, c.bundleContents, 50, out, depth);
 }
 
 void decodeBundleContentsWire(Reader &cr, const Registry &registry,
                               ItemComponentData &out, bool &hasUnsupported,
                               int depth) {
-  decodeNestedStackList(cr, registry, out.bundleContents, hasUnsupported, depth,
-                        256);
+  decodeNestedStackList(cr, registry, out.bundleContents, hasUnsupported, depth);
   if (!hasUnsupported && out.bundleContents.empty())
     out.extraComponents["minecraft:bundle_contents"] = nbt::Tag::makeList();
 }
@@ -533,11 +560,8 @@ void encodePotionContentsWire(const Registry &, const ItemComponentData &c,
   w.bool_(c.potionCustomColor.has_value());
   if (c.potionCustomColor)
     w.i32(*c.potionCustomColor);
-  const std::size_t effLimit =
-      std::min<std::size_t>(c.potionCustomEffects.size(), 256);
-  w.varInt(static_cast<int>(effLimit));
-  for (std::size_t i = 0; i < effLimit; ++i) {
-    const MobEffectInstance &eff = c.potionCustomEffects[i];
+  writeWireCount(w, c.potionCustomEffects.size());
+  for (const MobEffectInstance &eff : c.potionCustomEffects) {
     w.varInt(mobEffectRegistryId(eff.effect));
     writeMobEffectDetails(w, eff);
   }
@@ -562,7 +586,7 @@ void decodePotionContentsWire(Reader &cr, const Registry &,
   if (hasCustomColor)
     out.potionCustomColor = cr.i32();
   const int customEffectCount = cr.varInt();
-  if (customEffectCount < 0 || customEffectCount > 256) {
+  if (!fitsWireCollection(cr, customEffectCount, 7)) {
     hasUnsupported = true;
     return;
   }
@@ -588,13 +612,13 @@ void decodePotionContentsWire(Reader &cr, const Registry &,
 // ---- 54: writable_book_content ---------------------------------------------
 void encodeWritableBookWire(const Registry &, const ItemComponentData &c,
                             std::vector<std::pair<int, Writer>> &out) {
-  const std::size_t limit = std::min<std::size_t>(
-      100, std::max(c.writableBookPages.size(), c.writableBookFilteredPages.size()));
-  if (limit == 0)
+  const std::size_t count =
+      std::max(c.writableBookPages.size(), c.writableBookFilteredPages.size());
+  if (count == 0)
     return;
   Writer w;
-  w.varInt(static_cast<int>(limit));
-  for (std::size_t i = 0; i < limit; ++i) {
+  writeWireCount(w, count, 100);
+  for (std::size_t i = 0; i < count; ++i) {
     const std::string_view raw = i < c.writableBookPages.size()
                                      ? std::string_view(c.writableBookPages[i])
                                      : std::string_view{};
@@ -605,7 +629,7 @@ void encodeWritableBookWire(const Registry &, const ItemComponentData &c,
 void decodeWritableBookWire(Reader &cr, const Registry &,
                             ItemComponentData &out, bool &hasUnsupported, int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 100) {
+  if (!fitsWireCollection(cr, n) || n > 100) {
     hasUnsupported = true;
     return;
   }
@@ -633,7 +657,7 @@ void encodeWrittenBookWire(const Registry &, const ItemComponentData &c,
   w.varInt(std::clamp(wb.generation, 0, 3));
   const auto pageCount = std::max(
       {wb.pages.size(), wb.rawPageTags.size(), wb.filteredPageTags.size()});
-  w.varInt(static_cast<int>(pageCount));
+  writeWireCount(w, pageCount);
   for (std::size_t i = 0; i < pageCount; ++i) {
     const std::string_view raw = i < wb.pages.size() ? std::string_view(wb.pages[i])
                                                     : std::string_view{};
@@ -659,7 +683,7 @@ void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
     return;
   }
   const int pageCount = cr.varInt();
-  if (pageCount < 0 || pageCount > 1024) {
+  if (!fitsWireCollection(cr, pageCount, 4)) {
     hasUnsupported = true;
     return;
   }
@@ -692,47 +716,137 @@ void decodeWrittenBookWire(Reader &cr, const Registry &, ItemComponentData &out,
   out.writtenBookContent = std::move(wb);
 }
 
+// Registry-backed holders carry either id + 1 or a zero followed by the value.
+bool writeRegistryHolder(Writer &w, const Registry &registry, const nbt::Tag &tag,
+                         int (Registry::*lookup)(std::string_view) const,
+                         bool (*writeDirect)(Writer &, const nbt::Tag &)) {
+  if (tag.isCompound()) {
+    w.varInt(0);
+    return writeDirect(w, tag);
+  }
+  if (!tag.isString())
+    return false;
+  const int id = (registry.*lookup)(tag.asStringView());
+  if (id < 0)
+    return false;
+  w.varInt(id + 1);
+  return true;
+}
+
+bool readRegistryHolder(Reader &cr, const Registry &registry, nbt::Tag &tag,
+                        std::string (Registry::*lookup)(int) const,
+                        bool (*readDirect)(Reader &, nbt::Tag &)) {
+  const int discriminator = cr.varInt();
+  if (discriminator == 0)
+    return readDirect(cr, tag);
+  if (discriminator < 0)
+    return false;
+  const std::string name = (registry.*lookup)(discriminator - 1);
+  if (name.empty())
+    return false;
+  tag = nbt_util::strTag(name);
+  return true;
+}
+
+bool writeDirectTrimMaterial(Writer &w, const nbt::Tag &tag) {
+  const auto assetName = nbt_util::getString(tag, "asset_name");
+  const auto *description = tag.get("description");
+  if (!assetName || assetName->empty() || !description)
+    return false;
+  w.string(*assetName);
+  const auto *overrides = tag.get("override_armor_assets");
+  if (overrides && !overrides->isCompound())
+    return false;
+  writeWireCount(w, overrides ? overrides->asCompound().size() : 0);
+  if (overrides) {
+    for (const auto &[asset, suffix] : overrides->asCompound()) {
+      if (!suffix.isString())
+        return false;
+      w.string(canonicalIdStr(asset));
+      w.string(suffix.asStringView());
+    }
+  }
+  writeWireNbtTag(w, *description);
+  return true;
+}
+
+bool readDirectTrimMaterial(Reader &cr, nbt::Tag &tag) {
+  const std::string assetName = cr.string();
+  const int count = cr.varInt();
+  if (assetName.empty() || !fitsWireCollection(cr, count, 2))
+    return false;
+  nbt::Tag overrides = nbt_util::compoundTag();
+  for (int i = 0; i < count; ++i) {
+    const std::string asset = cr.string();
+    nbt_util::putTag(overrides, canonicalIdStr(asset), nbt_util::strTag(cr.string()));
+  }
+  nbt::Tag description;
+  if (!readWireTextComponentTag(cr, description))
+    return false;
+  tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "asset_name", nbt_util::strTag(assetName));
+  if (count != 0)
+    nbt_util::putTag(tag, "override_armor_assets", std::move(overrides));
+  nbt_util::putTag(tag, "description", std::move(description));
+  return true;
+}
+
+bool writeDirectTrimPattern(Writer &w, const nbt::Tag &tag) {
+  const auto asset = nbt_util::getString(tag, "asset_id");
+  const auto *description = tag.get("description");
+  if (!asset || asset->empty() || !description)
+    return false;
+  w.string(canonicalIdStr(*asset));
+  writeWireNbtTag(w, *description);
+  w.bool_(nbt_util::getBool(tag, "decal").value_or(false));
+  return true;
+}
+
+bool readDirectTrimPattern(Reader &cr, nbt::Tag &tag) {
+  const std::string asset = cr.string();
+  nbt::Tag description;
+  if (asset.empty() || !readWireTextComponentTag(cr, description))
+    return false;
+  tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "asset_id", nbt_util::strTag(canonicalIdStr(asset)));
+  nbt_util::putTag(tag, "description", std::move(description));
+  if (cr.bool_())
+    nbt_util::putTag(tag, "decal", nbt_util::byteTag(1));
+  return true;
+}
+
 // ---- 56: trim --------------------------------------------------------------
 void encodeTrimWire(const Registry &registry, const ItemComponentData &c,
                     std::vector<std::pair<int, Writer>> &out) {
   const auto it = c.extraComponents.find("minecraft:trim");
   if (it == c.extraComponents.end() || !it->second.isCompound())
     return;
-  const auto mat = nbt_util::getString(it->second, "material");
-  const auto pat = nbt_util::getString(it->second, "pattern");
-  if (!mat || !pat)
-    return;
-  const int matId = registry.trimMaterialId(*mat);
-  const int patId = registry.trimPatternId(*pat);
-  if (matId < 0 || patId < 0)
-    return;
+  const auto *material = it->second.get("material");
+  const auto *pattern = it->second.get("pattern");
   Writer w;
-  w.varInt(matId + 1);
-  w.varInt(patId + 1);
+  if (!material || !pattern ||
+      !writeRegistryHolder(w, registry, *material, &Registry::trimMaterialId,
+                           writeDirectTrimMaterial) ||
+      !writeRegistryHolder(w, registry, *pattern, &Registry::trimPatternId,
+                           writeDirectTrimPattern))
+    return;
   out.emplace_back(56, std::move(w));
 }
+
 void decodeTrimWire(Reader &cr, const Registry &registry, ItemComponentData &out,
                     bool &hasUnsupported, int) {
-  const int matPlusOne = cr.varInt();
-  if (matPlusOne <= 0) {
+  nbt::Tag material, pattern;
+  if (!readRegistryHolder(cr, registry, material, &Registry::trimMaterialName,
+                          readDirectTrimMaterial) ||
+      !readRegistryHolder(cr, registry, pattern, &Registry::trimPatternName,
+                          readDirectTrimPattern)) {
     hasUnsupported = true;
     return;
   }
-  const std::string matName = registry.trimMaterialName(matPlusOne - 1);
-  const int patPlusOne = cr.varInt();
-  if (patPlusOne <= 0) {
-    hasUnsupported = true;
-    return;
-  }
-  const std::string patName = registry.trimPatternName(patPlusOne - 1);
-  if (matName.empty() || patName.empty()) {
-    hasUnsupported = true;
-    return;
-  }
-  nbt::Tag trimTag = nbt_util::compoundTag();
-  nbt_util::putTag(trimTag, "material", nbt_util::strTag(matName));
-  nbt_util::putTag(trimTag, "pattern", nbt_util::strTag(patName));
-  out.extraComponents["minecraft:trim"] = std::move(trimTag);
+  nbt::Tag trim = nbt_util::compoundTag();
+  nbt_util::putTag(trim, "material", std::move(material));
+  nbt_util::putTag(trim, "pattern", std::move(pattern));
+  out.extraComponents["minecraft:trim"] = std::move(trim);
 }
 
 // ---- 61: instrument --------------------------------------------------------
@@ -808,10 +922,10 @@ void decodeLodestoneTrackerWire(Reader &cr, const Registry &,
 // ---- 68 / 69: firework_explosion / fireworks -------------------------------
 void writeFireworkExplosionWire(Writer &w, const FireworkExplosionData &exp) {
   w.varInt(exp.shape <= 4 ? static_cast<int>(exp.shape) : 0);
-  w.varInt(static_cast<int>(exp.colors.size()));
+  writeWireCount(w, exp.colors.size());
   for (std::int32_t color : exp.colors)
     w.i32(color);
-  w.varInt(static_cast<int>(exp.fadeColors.size()));
+  writeWireCount(w, exp.fadeColors.size());
   for (std::int32_t fade : exp.fadeColors)
     w.i32(fade);
   w.bool_(exp.hasTrail);
@@ -823,13 +937,13 @@ bool readFireworkExplosionWire(Reader &cr, FireworkExplosionData &exp) {
   exp.shape =
       (rawShape >= 0 && rawShape <= 4) ? static_cast<std::uint8_t>(rawShape) : 0;
   const int colorCount = cr.varInt();
-  if (colorCount < 0 || colorCount > 256)
+  if (!fitsWireCollection(cr, colorCount, 4))
     return false;
   exp.colors.reserve(static_cast<std::size_t>(colorCount));
   for (int i = 0; i < colorCount; ++i)
     exp.colors.push_back(cr.i32());
   const int fadeCount = cr.varInt();
-  if (fadeCount < 0 || fadeCount > 256)
+  if (!fitsWireCollection(cr, fadeCount, 4))
     return false;
   exp.fadeColors.reserve(static_cast<std::size_t>(fadeCount));
   for (int i = 0; i < fadeCount; ++i)
@@ -865,10 +979,9 @@ void encodeFireworksWire(const Registry &, const ItemComponentData &c,
   const FireworksData &fw = *c.fireworks;
   Writer w;
   w.varInt(static_cast<int>(fw.flightDuration));
-  const std::size_t limit = std::min<std::size_t>(fw.explosions.size(), 256);
-  w.varInt(static_cast<int>(limit));
-  for (std::size_t i = 0; i < limit; ++i)
-    writeFireworkExplosionWire(w, fw.explosions[i]);
+  writeWireCount(w, fw.explosions.size(), 256);
+  for (const auto &explosion : fw.explosions)
+    writeFireworkExplosionWire(w, explosion);
   out.emplace_back(69, std::move(w));
 }
 void decodeFireworksWire(Reader &cr, const Registry &, ItemComponentData &out,
@@ -877,7 +990,7 @@ void decodeFireworksWire(Reader &cr, const Registry &, ItemComponentData &out,
   const int dur = cr.varInt();
   fw.flightDuration = static_cast<std::uint8_t>(std::clamp(dur, 0, 255));
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n) || n > 256) {
     hasUnsupported = true;
     return;
   }
@@ -910,37 +1023,44 @@ int bannerDyeColorIdFromName(std::string_view name) {
   return -1;
 }
 
+bool writeDirectBannerPattern(Writer &w, const nbt::Tag &tag) {
+  const auto asset = nbt_util::getString(tag, "asset_id");
+  const auto translation = nbt_util::getString(tag, "translation_key");
+  if (!asset || asset->empty() || !translation)
+    return false;
+  w.string(canonicalIdStr(*asset));
+  w.string(*translation);
+  return true;
+}
+
+bool readDirectBannerPattern(Reader &cr, nbt::Tag &tag) {
+  const std::string asset = cr.string();
+  if (asset.empty())
+    return false;
+  tag = nbt_util::compoundTag();
+  nbt_util::putTag(tag, "asset_id", nbt_util::strTag(canonicalIdStr(asset)));
+  nbt_util::putTag(tag, "translation_key", nbt_util::strTag(cr.string()));
+  return true;
+}
+
 void encodeBannerPatternsWire(const Registry &registry,
                               const ItemComponentData &c,
                               std::vector<std::pair<int, Writer>> &out) {
   const auto it = c.extraComponents.find("minecraft:banner_patterns");
   if (it == c.extraComponents.end() || !it->second.isList())
     return;
-  struct EncodedLayer {
-    int patternId;
-    int colorId;
-  };
-  std::vector<EncodedLayer> layers;
   const auto &list = it->second.asList();
-  layers.reserve(list.size());
-  for (const nbt::Tag &entry : list) {
-    if (!entry.isCompound())
-      continue;
-    const auto pat = nbt_util::getString(entry, "pattern");
-    const auto col = nbt_util::getString(entry, "color");
-    if (!pat || !col)
-      continue;
-    const int patId = registry.bannerPatternId(*pat);
-    const int colId = bannerDyeColorIdFromName(*col);
-    if (patId < 0 || colId < 0)
-      continue;
-    layers.push_back({patId, colId});
-  }
   Writer w;
-  w.varInt(static_cast<int>(layers.size()));
-  for (const EncodedLayer &layer : layers) {
-    w.varInt(layer.patternId + 1);
-    w.varInt(layer.colorId);
+  writeWireCount(w, list.size());
+  for (const nbt::Tag &entry : list) {
+    const auto *pattern = nbt_util::getField(entry, "pattern");
+    const auto color = nbt_util::getString(entry, "color");
+    const int colorId = color ? bannerDyeColorIdFromName(*color) : -1;
+    if (!pattern || colorId < 0 ||
+        !writeRegistryHolder(w, registry, *pattern, &Registry::bannerPatternId,
+                             writeDirectBannerPattern))
+      return;
+    w.varInt(colorId);
   }
   out.emplace_back(72, std::move(w));
 }
@@ -949,26 +1069,15 @@ void decodeBannerPatternsWire(Reader &cr, const Registry &registry,
                               ItemComponentData &out, bool &hasUnsupported,
                               int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 2)) {
     hasUnsupported = true;
     return;
   }
   std::vector<nbt::Tag> layers;
-  layers.reserve(static_cast<std::size_t>(n));
   for (int i = 0; i < n; ++i) {
-    const int patPlusOne = cr.varInt();
-    std::string patName;
-    if (patPlusOne > 0) {
-      patName = registry.bannerPatternName(patPlusOne - 1);
-      if (patName.empty()) {
-        hasUnsupported = true;
-        return;
-      }
-    } else if (patPlusOne == 0) {
-      patName = cr.string();
-      (void)cr.string(); // translation_key
-      hasUnsupported = true;
-    } else {
+    nbt::Tag pattern;
+    if (!readRegistryHolder(cr, registry, pattern, &Registry::bannerPatternName,
+                            readDirectBannerPattern)) {
       hasUnsupported = true;
       return;
     }
@@ -978,7 +1087,7 @@ void decodeBannerPatternsWire(Reader &cr, const Registry &registry,
       return;
     }
     nbt::Tag entry = nbt_util::compoundTag();
-    nbt_util::putTag(entry, "pattern", nbt_util::strTag(patName));
+    nbt_util::putTag(entry, "pattern", std::move(pattern));
     nbt_util::putTag(
         entry, "color",
         nbt_util::strTag(kBannerDyeColorNames[static_cast<std::size_t>(colorId)]));
@@ -990,22 +1099,18 @@ void decodeBannerPatternsWire(Reader &cr, const Registry &registry,
 
 // ---- 75: container ---------------------------------------------------------
 void encodeContainerWire(const Registry &registry, const ItemComponentData &c,
-                         std::vector<std::pair<int, Writer>> &out) {
+                         std::vector<std::pair<int, Writer>> &out, int depth) {
   if (c.containerItems.empty())
     return;
   Writer w;
-  const std::size_t limit = std::min<std::size_t>(c.containerItems.size(), 256);
-  w.varInt(static_cast<int>(limit));
-  for (std::size_t i = 0; i < limit; ++i) {
-    const ItemStack &sub = c.containerItems[i];
+  writeWireCount(w, c.containerItems.size(), 256);
+  for (const ItemStack &sub : c.containerItems) {
     if (sub.empty()) {
       w.bool_(false);
       continue;
     }
     w.bool_(true);
-    w.varInt(registry.itemId(sub.item()));
-    w.varInt(sub.count);
-    writeStackComponentPatch(w, registry, sub);
+    writeNestedItem(w, registry, sub, depth);
   }
   out.emplace_back(75, std::move(w));
 }
@@ -1013,7 +1118,7 @@ void encodeContainerWire(const Registry &registry, const ItemComponentData &c,
 void decodeContainerWire(Reader &cr, const Registry &registry,
                          ItemComponentData &out, bool &hasUnsupported, int depth) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n) || n > 256) {
     hasUnsupported = true;
     return;
   }
@@ -1027,6 +1132,8 @@ void decodeContainerWire(Reader &cr, const Registry &registry,
     if (!readNestedItem(cr, registry, sub, hasUnsupported))
       return;
     readNestedComponents(cr, registry, sub, hasUnsupported, depth);
+    if (hasUnsupported)
+      return;
     out.containerItems[static_cast<std::size_t>(j)] = std::move(sub);
   }
 }
@@ -1037,7 +1144,7 @@ void encodeBlockStateWire(const Registry &, const ItemComponentData &c,
   if (c.blockState.empty())
     return;
   Writer w;
-  w.varInt(static_cast<int>(c.blockState.size()));
+  writeWireCount(w, c.blockState.size());
   for (const auto &[k, v] : c.blockState) {
     w.string(k);
     w.string(v);
@@ -1047,7 +1154,7 @@ void encodeBlockStateWire(const Registry &, const ItemComponentData &c,
 void decodeBlockStateWire(Reader &cr, const Registry &, ItemComponentData &out,
                           bool &hasUnsupported, int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 2)) {
     hasUnsupported = true;
     return;
   }
@@ -3927,7 +4034,7 @@ bool writeHolderSet(Writer &w, const nbt::Tag &tag, LookupIdFn &&lookupId) {
         return false;
       ids.push_back(id);
     }
-    w.varInt(static_cast<int>(ids.size()) + 1);
+    writeWireCount(w, ids.size() + 1);
     for (int id : ids)
       w.varInt(id);
     return true;
@@ -3950,7 +4057,7 @@ bool readHolderSet(Reader &cr, nbt::Tag &out, bool &hasUnsupported,
   }
   if (raw > 0) {
     const int count = raw - 1;
-    if (count > 4096) {
+    if (!fitsWireCollection(cr, count)) {
       hasUnsupported = true;
       return false;
     }
@@ -3978,10 +4085,8 @@ bool writeConsumeEffectList(Writer &w, const Registry &registry,
   if (!listTag.isList())
     return false;
   const auto &list = listTag.asList();
-  if (list.size() > 256)
-    return false;
   Writer buf;
-  buf.varInt(static_cast<int>(list.size()));
+  writeWireCount(buf, list.size());
   for (const nbt::Tag &entry : list) {
     if (!entry.isCompound())
       return false;
@@ -3995,9 +4100,9 @@ bool writeConsumeEffectList(Writer &w, const Registry &registry,
     switch (typeId) {
     case 0: { // apply_effects
       const nbt::Tag *effs = nbt_util::getField(entry, "effects");
-      if (!effs || !effs->isList() || effs->asList().size() > 256)
+      if (!effs || !effs->isList())
         return false;
-      buf.varInt(static_cast<int>(effs->asList().size()));
+      writeWireCount(buf, effs->asList().size());
       for (const nbt::Tag &et : effs->asList()) {
         auto decoded = codec::NbtCodec<MobEffectInstance>::decode(et);
         if (!decoded)
@@ -4044,7 +4149,7 @@ bool writeConsumeEffectList(Writer &w, const Registry &registry,
 bool readConsumeEffectList(Reader &cr, const Registry &, nbt::Tag &outList,
                            bool &hasUnsupported) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n)) {
     hasUnsupported = true;
     return false;
   }
@@ -4063,7 +4168,7 @@ bool readConsumeEffectList(Reader &cr, const Registry &, nbt::Tag &outList,
     switch (typeId) {
     case 0: { // apply_effects
       const int effCount = cr.varInt();
-      if (effCount < 0 || effCount > 256) {
+      if (!fitsWireCollection(cr, effCount, 7)) {
         hasUnsupported = true;
         return false;
       }
@@ -4358,11 +4463,9 @@ void encodeLoreWire(const Registry &, const ItemComponentData &c,
   if (it == c.extraComponents.end() || !it->second.isList())
     return;
   const auto &list = it->second.asList();
-  const std::size_t limit = std::min<std::size_t>(list.size(), 256);
   Writer w;
-  w.varInt(static_cast<int>(limit));
-  for (std::size_t i = 0; i < limit; ++i) {
-    const nbt::Tag &el = list[i];
+  writeWireCount(w, list.size(), 256);
+  for (const nbt::Tag &el : list) {
     if (el.isCompound() && el.asCompound().size() == 1) {
       if (const nbt::Tag *inner = el.get("")) {
         writeWireNbtTag(w, *inner);
@@ -4376,7 +4479,7 @@ void encodeLoreWire(const Registry &, const ItemComponentData &c,
 void decodeLoreWire(Reader &cr, const Registry &, ItemComponentData &out,
                     bool &hasUnsupported, int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n) || n > 256) {
     hasUnsupported = true;
     return;
   }
@@ -4412,11 +4515,13 @@ bool decodeSingleWireComponent(int compId, Reader &cr, const Registry &registry,
 bool encodeSingleExactComponentTag(const Registry &registry,
                                    const std::string &rawName,
                                    const nbt::Tag &val, int &outCid,
-                                   Writer &outPayload) {
+                                   Writer &outPayload, int depth) {
   const std::string key = canonicalIdStr(rawName);
   const auto cid = dataComponentIdByName(key);
   if (!cid)
     return false;
+  if (depth >= kMaxComponentDepth)
+    throw ProtocolError("item component nesting exceeds maximum depth");
   outCid = *cid;
 
   nbt::Tag fakeStack = nbt_util::compoundTag();
@@ -4431,7 +4536,8 @@ bool encodeSingleExactComponentTag(const Registry &registry,
 
   if (decoded.value().components) {
     std::vector<std::pair<int, Writer>> encoded;
-    encodeItemComponents(registry, *decoded.value().components, encoded);
+    encodeItemComponentsAtDepth(registry, *decoded.value().components, encoded,
+                                depth + 1);
     for (auto &[eid, ew] : encoded) {
       if (eid == *cid) {
         outPayload = std::move(ew);
@@ -4467,7 +4573,7 @@ bool decodeSingleExactComponentTag(Reader &cr, const Registry &registry,
                                    int cid, nbt::Tag &exactCompound,
                                    bool &hasUnsupported, int depth) {
   const std::string_view cname = dataComponentNameById(cid);
-  if (cname.empty()) {
+  if (cname.empty() || depth >= kMaxComponentDepth) {
     hasUnsupported = true;
     return false;
   }
@@ -4515,7 +4621,7 @@ bool decodeSingleExactComponentTag(Reader &cr, const Registry &registry,
 }
 
 bool writeBlockPredicate(Writer &w, const Registry &registry,
-                         const nbt::Tag &pred) {
+                         const nbt::Tag &pred, int depth) {
   if (!pred.isCompound())
     return false;
   Writer buf;
@@ -4532,9 +4638,7 @@ bool writeBlockPredicate(Writer &w, const Registry &registry,
     if (!stateTag->isCompound())
       return false;
     const auto &props = stateTag->asCompound();
-    if (props.size() > 256)
-      return false;
-    buf.varInt(static_cast<int>(props.size()));
+    writeWireCount(buf, props.size());
     for (const auto &[pname, pval] : props) {
       buf.string(pname);
       if (pval.isString()) {
@@ -4574,11 +4678,11 @@ bool writeBlockPredicate(Writer &w, const Registry &registry,
     for (const auto &[ek, ev] : exactTag->asCompound()) {
       int cid = -1;
       Writer payload;
-      if (!encodeSingleExactComponentTag(registry, ek, ev, cid, payload))
+      if (!encodeSingleExactComponentTag(registry, ek, ev, cid, payload, depth))
         return false;
       exactPairs.emplace_back(cid, std::move(payload));
     }
-    buf.varInt(static_cast<int>(exactPairs.size()));
+    writeWireCount(buf, exactPairs.size());
     for (const auto &[cid, pw] : exactPairs) {
       buf.varInt(cid);
       buf.raw(pw.data);
@@ -4592,9 +4696,7 @@ bool writeBlockPredicate(Writer &w, const Registry &registry,
     if (!partialTag->isCompound())
       return false;
     const auto &pmap = partialTag->asCompound();
-    if (pmap.size() > 64)
-      return false;
-    buf.varInt(static_cast<int>(pmap.size()));
+    writeWireCount(buf, pmap.size(), 64);
     for (const auto &[pk, pv] : pmap) {
       const int predTypeId =
           lookupStaticId(kDataComponentPredicateTypeNames, pk);
@@ -4621,7 +4723,7 @@ bool writeBlockPredicate(Writer &w, const Registry &registry,
 
 bool readBlockPredicate(Reader &cr, const Registry &registry, nbt::Tag &out,
                         bool &hasUnsupported, int depth) {
-  if (depth > 4) {
+  if (depth > kMaxComponentDepth) {
     hasUnsupported = true;
     return false;
   }
@@ -4638,7 +4740,7 @@ bool readBlockPredicate(Reader &cr, const Registry &registry, nbt::Tag &out,
   // 2. state
   if (cr.bool_()) {
     const int propCount = cr.varInt();
-    if (propCount < 0 || propCount > 256) {
+    if (!fitsWireCollection(cr, propCount, 3)) {
       hasUnsupported = true;
       return false;
     }
@@ -4671,7 +4773,7 @@ bool readBlockPredicate(Reader &cr, const Registry &registry, nbt::Tag &out,
 
   // 4. exact components
   const int exactCount = cr.varInt();
-  if (exactCount < 0 || exactCount > 256) {
+  if (!fitsWireCollection(cr, exactCount)) {
     hasUnsupported = true;
     return false;
   }
@@ -4688,7 +4790,7 @@ bool readBlockPredicate(Reader &cr, const Registry &registry, nbt::Tag &out,
 
   // 5. partial predicates
   const int partialCount = cr.varInt();
-  if (partialCount < 0 || partialCount > 64) {
+  if (!fitsWireCollection(cr, partialCount) || partialCount > 64) {
     hasUnsupported = true;
     return false;
   }
@@ -4720,22 +4822,21 @@ bool readBlockPredicate(Reader &cr, const Registry &registry, nbt::Tag &out,
 void encodeAdventurePredicateWire(const Registry &registry,
                                   const ItemComponentData &c, int compId,
                                   std::string_view key,
-                                  std::vector<std::pair<int, Writer>> &out) {
+                                  std::vector<std::pair<int, Writer>> &out,
+                                  int depth) {
   const auto it = c.extraComponents.find(std::string(key));
   if (it == c.extraComponents.end())
     return;
   Writer w;
   if (it->second.isCompound()) {
     w.varInt(1);
-    if (!writeBlockPredicate(w, registry, it->second))
+    if (!writeBlockPredicate(w, registry, it->second, depth))
       return;
   } else if (it->second.isList()) {
     const auto &list = it->second.asList();
-    if (list.size() > 256)
-      return;
-    w.varInt(static_cast<int>(list.size()));
+    writeWireCount(w, list.size());
     for (const nbt::Tag &el : list) {
-      if (!writeBlockPredicate(w, registry, el))
+      if (!writeBlockPredicate(w, registry, el, depth))
         return;
     }
   } else {
@@ -4748,7 +4849,7 @@ void decodeAdventurePredicateWire(Reader &cr, const Registry &registry,
                                   ItemComponentData &out, std::string_view key,
                                   bool &hasUnsupported, int depth) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 5)) {
     hasUnsupported = true;
     return;
   }
@@ -4765,8 +4866,8 @@ void decodeAdventurePredicateWire(Reader &cr, const Registry &registry,
 }
 
 void encodeCanPlaceOnWire(const Registry &registry, const ItemComponentData &c,
-                          std::vector<std::pair<int, Writer>> &out) {
-  encodeAdventurePredicateWire(registry, c, 14, "minecraft:can_place_on", out);
+                          std::vector<std::pair<int, Writer>> &out, int depth) {
+  encodeAdventurePredicateWire(registry, c, 14, "minecraft:can_place_on", out, depth);
 }
 void decodeCanPlaceOnWire(Reader &cr, const Registry &registry,
                           ItemComponentData &out, bool &hasUnsupported,
@@ -4776,8 +4877,8 @@ void decodeCanPlaceOnWire(Reader &cr, const Registry &registry,
 }
 
 void encodeCanBreakWire(const Registry &registry, const ItemComponentData &c,
-                        std::vector<std::pair<int, Writer>> &out) {
-  encodeAdventurePredicateWire(registry, c, 15, "minecraft:can_break", out);
+                        std::vector<std::pair<int, Writer>> &out, int depth) {
+  encodeAdventurePredicateWire(registry, c, 15, "minecraft:can_break", out, depth);
 }
 void decodeCanBreakWire(Reader &cr, const Registry &registry,
                         ItemComponentData &out, bool &hasUnsupported,
@@ -4803,10 +4904,8 @@ void encodeAttributeModifiersWire(const Registry &, const ItemComponentData &c,
     return;
   }
   const auto &list = listTag->asList();
-  if (list.size() > 256)
-    return;
   Writer w;
-  w.varInt(static_cast<int>(list.size()));
+  writeWireCount(w, list.size());
   for (const nbt::Tag &entry : list) {
     if (!entry.isCompound())
       return;
@@ -4862,7 +4961,7 @@ void decodeAttributeModifiersWire(Reader &cr, const Registry &,
                                   ItemComponentData &out, bool &hasUnsupported,
                                   int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 12)) {
     hasUnsupported = true;
     return;
   }
@@ -4918,7 +5017,7 @@ void encodeCustomModelDataWire(const Registry &, const ItemComponentData &c,
   Writer w;
   const nbt::Tag *floats = nbt_util::getField(it->second, "floats");
   if (floats && floats->isList()) {
-    w.varInt(static_cast<int>(floats->asList().size()));
+    writeWireCount(w, floats->asList().size());
     for (const nbt::Tag &el : floats->asList())
       w.f32(tagAsFloat(el).value_or(0.0f));
   } else {
@@ -4926,7 +5025,7 @@ void encodeCustomModelDataWire(const Registry &, const ItemComponentData &c,
   }
   const nbt::Tag *flags = nbt_util::getField(it->second, "flags");
   if (flags && flags->isList()) {
-    w.varInt(static_cast<int>(flags->asList().size()));
+    writeWireCount(w, flags->asList().size());
     for (const nbt::Tag &el : flags->asList())
       w.bool_(el.isInteger() && el.asNumber() != 0);
   } else {
@@ -4934,7 +5033,7 @@ void encodeCustomModelDataWire(const Registry &, const ItemComponentData &c,
   }
   const nbt::Tag *strings = nbt_util::getField(it->second, "strings");
   if (strings && strings->isList()) {
-    w.varInt(static_cast<int>(strings->asList().size()));
+    writeWireCount(w, strings->asList().size());
     for (const nbt::Tag &el : strings->asList())
       w.string(el.isString() ? el.asStringView() : std::string_view{});
   } else {
@@ -4942,7 +5041,7 @@ void encodeCustomModelDataWire(const Registry &, const ItemComponentData &c,
   }
   const nbt::Tag *colors = nbt_util::getField(it->second, "colors");
   if (colors && colors->isList()) {
-    w.varInt(static_cast<int>(colors->asList().size()));
+    writeWireCount(w, colors->asList().size());
     for (const nbt::Tag &el : colors->asList())
       w.i32(el.isInteger() ? static_cast<std::int32_t>(el.asNumber()) : 0);
   } else {
@@ -4956,7 +5055,7 @@ void decodeCustomModelDataWire(Reader &cr, const Registry &,
                                int) {
   nbt::Tag tag = nbt_util::compoundTag();
   const int fc = cr.varInt();
-  if (fc < 0 || fc > 4096) {
+  if (!fitsWireCollection(cr, fc, 4)) {
     hasUnsupported = true;
     return;
   }
@@ -4968,7 +5067,7 @@ void decodeCustomModelDataWire(Reader &cr, const Registry &,
     nbt_util::putTag(tag, "floats", nbt::Tag::makeList(5, std::move(v)));
   }
   const int bc = cr.varInt();
-  if (bc < 0 || bc > 4096) {
+  if (!fitsWireCollection(cr, bc)) {
     hasUnsupported = true;
     return;
   }
@@ -4980,7 +5079,7 @@ void decodeCustomModelDataWire(Reader &cr, const Registry &,
     nbt_util::putTag(tag, "flags", nbt::Tag::makeList(1, std::move(v)));
   }
   const int sc = cr.varInt();
-  if (sc < 0 || sc > 4096) {
+  if (!fitsWireCollection(cr, sc)) {
     hasUnsupported = true;
     return;
   }
@@ -4992,7 +5091,7 @@ void decodeCustomModelDataWire(Reader &cr, const Registry &,
     nbt_util::putTag(tag, "strings", nbt::Tag::makeList(8, std::move(v)));
   }
   const int cc = cr.varInt();
-  if (cc < 0 || cc > 4096) {
+  if (!fitsWireCollection(cr, cc, 4)) {
     hasUnsupported = true;
     return;
   }
@@ -5029,7 +5128,7 @@ void encodeTooltipDisplayWire(const Registry &, const ItemComponentData &c,
   }
   Writer w;
   w.bool_(hide);
-  w.varInt(static_cast<int>(hiddenIds.size()));
+  writeWireCount(w, hiddenIds.size());
   for (int cid : hiddenIds)
     w.varInt(cid);
   out.emplace_back(18, std::move(w));
@@ -5039,7 +5138,7 @@ void decodeTooltipDisplayWire(Reader &cr, const Registry &,
                               int) {
   const bool hide = cr.bool_();
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n)) {
     hasUnsupported = true;
     return;
   }
@@ -5189,7 +5288,7 @@ void decodeConsumableWire(Reader &cr, const Registry &registry,
 // ---- 25: use_remainder -----------------------------------------------------
 void encodeUseRemainderWire(const Registry &registry,
                             const ItemComponentData &c,
-                            std::vector<std::pair<int, Writer>> &out) {
+                            std::vector<std::pair<int, Writer>> &out, int depth) {
   const auto it = c.extraComponents.find("minecraft:use_remainder");
   if (it == c.extraComponents.end())
     return;
@@ -5205,18 +5304,12 @@ void encodeUseRemainderWire(const Registry &registry,
   if (sub.empty())
     return;
   Writer w;
-  w.varInt(registry.itemId(sub.item()));
-  w.varInt(sub.count);
-  writeStackComponentPatch(w, registry, sub);
+  writeNestedItem(w, registry, sub, depth);
   out.emplace_back(25, std::move(w));
 }
 void decodeUseRemainderWire(Reader &cr, const Registry &registry,
                             ItemComponentData &out, bool &hasUnsupported,
                             int depth) {
-  if (depth >= 4) {
-    hasUnsupported = true;
-    return;
-  }
   ItemStack sub;
   if (!readNestedItem(cr, registry, sub, hasUnsupported))
     return;
@@ -5263,7 +5356,7 @@ void encodeToolWire(const Registry &, const ItemComponentData &c,
   if (it == c.extraComponents.end() || !it->second.isCompound())
     return;
   const nbt::Tag *rules = nbt_util::getField(it->second, "rules");
-  if (!rules || !rules->isList() || rules->asList().size() > 256)
+  if (!rules || !rules->isList())
     return;
   const float defSpeed =
       getFloatField(it->second, "default_mining_speed").value_or(1.0f);
@@ -5275,7 +5368,7 @@ void encodeToolWire(const Registry &, const ItemComponentData &c,
   if (!std::isfinite(defSpeed) || dmgPerBlock < 0)
     return;
   Writer w;
-  w.varInt(static_cast<int>(rules->asList().size()));
+  writeWireCount(w, rules->asList().size());
   for (const nbt::Tag &rule : rules->asList()) {
     if (!rule.isCompound())
       return;
@@ -5299,7 +5392,7 @@ void encodeToolWire(const Registry &, const ItemComponentData &c,
 void decodeToolWire(Reader &cr, const Registry &, ItemComponentData &out,
                     bool &hasUnsupported, int) {
   const int ruleCount = cr.varInt();
-  if (ruleCount < 0 || ruleCount > 256) {
+  if (!fitsWireCollection(cr, ruleCount, 3)) {
     hasUnsupported = true;
     return;
   }
@@ -5655,9 +5748,9 @@ void encodeBlocksAttacksWire(const Registry &registry,
   w.f32(cooldownScale);
   if (const nbt::Tag *reds =
           nbt_util::getField(it->second, "damage_reductions")) {
-    if (!reds->isList() || reds->asList().size() > 256)
+    if (!reds->isList())
       return;
-    w.varInt(static_cast<int>(reds->asList().size()));
+    writeWireCount(w, reds->asList().size());
     for (const nbt::Tag &r : reds->asList()) {
       if (!r.isCompound())
         return;
@@ -5725,7 +5818,7 @@ void decodeBlocksAttacksWire(Reader &cr, const Registry &,
   const float cooldownScale = cr.f32();
   const int redCount = cr.varInt();
   if (!std::isfinite(blockDelay) || !std::isfinite(cooldownScale) ||
-      redCount < 0 || redCount > 256) {
+      !fitsWireCollection(cr, redCount, 13)) {
     hasUnsupported = true;
     return;
   }
@@ -6078,10 +6171,8 @@ void encodeSuspiciousStewEffectsWire(const Registry &,
   if (it == c.extraComponents.end() || !it->second.isList())
     return;
   const auto &list = it->second.asList();
-  if (list.size() > 256)
-    return;
   Writer w;
-  w.varInt(static_cast<int>(list.size()));
+  writeWireCount(w, list.size());
   for (const nbt::Tag &entry : list) {
     if (!entry.isCompound())
       return;
@@ -6102,7 +6193,7 @@ void decodeSuspiciousStewEffectsWire(Reader &cr, const Registry &,
                                      ItemComponentData &out,
                                      bool &hasUnsupported, int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 2)) {
     hasUnsupported = true;
     return;
   }
@@ -6197,78 +6288,20 @@ void encodeProvidesTrimMaterialWire(const Registry &registry,
   if (it == c.extraComponents.end())
     return;
   Writer w;
-  if (it->second.isString()) {
-    const int id = registry.trimMaterialId(it->second.asStringView());
-    if (id < 0)
-      return;
-    w.varInt(id + 1);
-  } else if (it->second.isCompound()) {
-    const auto base = nbt_util::getString(it->second, "asset_name");
-    const nbt::Tag *desc = nbt_util::getField(it->second, "description");
-    if (!base || base->empty() || !desc)
-      return;
-    w.varInt(0);
-    w.string(*base);
-    if (const nbt::Tag *ovr =
-            nbt_util::getField(it->second, "override_armor_assets");
-        ovr && ovr->isCompound()) {
-      w.varInt(static_cast<int>(ovr->asCompound().size()));
-      for (const auto &[ak, av] : ovr->asCompound()) {
-        if (!av.isString())
-          return;
-        w.string(canonicalIdStr(ak));
-        w.string(av.asStringView());
-      }
-    } else {
-      w.varInt(0);
-    }
-    writeWireNbtTag(w, *desc);
-  } else {
-    return;
-  }
-  out.emplace_back(62, std::move(w));
+  if (writeRegistryHolder(w, registry, it->second, &Registry::trimMaterialId,
+                          writeDirectTrimMaterial))
+    out.emplace_back(62, std::move(w));
 }
 void decodeProvidesTrimMaterialWire(Reader &cr, const Registry &registry,
                                     ItemComponentData &out,
                                     bool &hasUnsupported, int) {
-  const int idPlusOne = cr.varInt();
-  if (idPlusOne > 0) {
-    const std::string name = registry.trimMaterialName(idPlusOne - 1);
-    if (name.empty()) {
-      hasUnsupported = true;
-      return;
-    }
-    out.extraComponents["minecraft:provides_trim_material"] =
-        nbt_util::strTag(name);
+  nbt::Tag material;
+  if (!readRegistryHolder(cr, registry, material, &Registry::trimMaterialName,
+                          readDirectTrimMaterial)) {
+    hasUnsupported = true;
     return;
   }
-  if (idPlusOne == 0) {
-    const std::string base = cr.string();
-    const int ovrCount = cr.varInt();
-    if (base.empty() || ovrCount < 0 || ovrCount > 256) {
-      hasUnsupported = true;
-      return;
-    }
-    nbt::Tag ovr = nbt_util::compoundTag();
-    for (int i = 0; i < ovrCount; ++i) {
-      const std::string ak = cr.string();
-      const std::string av = cr.string();
-      nbt_util::putTag(ovr, canonicalIdStr(ak), nbt_util::strTag(av));
-    }
-    nbt::Tag desc;
-    if (!readWireTextComponentTag(cr, desc)) {
-      hasUnsupported = true;
-      return;
-    }
-    nbt::Tag tag = nbt_util::compoundTag();
-    nbt_util::putTag(tag, "asset_name", nbt_util::strTag(base));
-    if (!ovr.asCompound().empty())
-      nbt_util::putTag(tag, "override_armor_assets", std::move(ovr));
-    nbt_util::putTag(tag, "description", std::move(desc));
-    out.extraComponents["minecraft:provides_trim_material"] = std::move(tag);
-    return;
-  }
-  hasUnsupported = true;
+  out.extraComponents["minecraft:provides_trim_material"] = std::move(material);
 }
 
 // ---- 63: ominous_bottle_amplifier ------------------------------------------
@@ -6401,9 +6434,7 @@ bool writeProfileProperties(Writer &w, const nbt::Tag *propsTag) {
   }
   if (propsTag->isList()) {
     const auto &list = propsTag->asList();
-    if (list.size() > 16)
-      return false;
-    w.varInt(static_cast<int>(list.size()));
+    writeWireCount(w, list.size(), 16);
     for (const nbt::Tag &el : list) {
       if (!el.isCompound())
         return false;
@@ -6431,9 +6462,7 @@ bool writeProfileProperties(Writer &w, const nbt::Tag *propsTag) {
         flat.emplace_back(k, s.asStringView());
       }
     }
-    if (flat.size() > 16)
-      return false;
-    w.varInt(static_cast<int>(flat.size()));
+    writeWireCount(w, flat.size(), 16);
     for (const auto &[k, v] : flat) {
       w.string(k);
       w.string(v);
@@ -6447,7 +6476,7 @@ bool writeProfileProperties(Writer &w, const nbt::Tag *propsTag) {
 bool readProfileProperties(Reader &cr, nbt::Tag &outProps,
                            bool &hasUnsupported) {
   const int n = cr.varInt();
-  if (n < 0 || n > 16) {
+  if (!fitsWireCollection(cr, n) || n > 16) {
     hasUnsupported = true;
     return false;
   }
@@ -6619,13 +6648,12 @@ void encodePotDecorationsWire(const Registry &registry,
   if (it == c.extraComponents.end() || !it->second.isList())
     return;
   const auto &list = it->second.asList();
-  const std::size_t limit = std::min<std::size_t>(list.size(), 4);
   Writer w;
-  w.varInt(static_cast<int>(limit));
-  for (std::size_t i = 0; i < limit; ++i) {
-    if (!list[i].isString())
+  writeWireCount(w, list.size(), 4);
+  for (const nbt::Tag &element : list) {
+    if (!element.isString())
       return;
-    const int itemId = registry.tryItemId(list[i].asStringView());
+    const int itemId = registry.tryItemId(element.asStringView());
     if (itemId < 0)
       return;
     w.varInt(itemId);
@@ -6636,7 +6664,7 @@ void decodePotDecorationsWire(Reader &cr, const Registry &registry,
                               ItemComponentData &out, bool &hasUnsupported,
                               int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 4) {
+  if (!fitsWireCollection(cr, n) || n > 4) {
     hasUnsupported = true;
     return;
   }
@@ -6657,10 +6685,8 @@ void encodeBeesWire(const Registry &registry, const ItemComponentData &c,
   if (it == c.extraComponents.end() || !it->second.isList())
     return;
   const auto &list = it->second.asList();
-  if (list.size() > 256)
-    return;
   Writer w;
-  w.varInt(static_cast<int>(list.size()));
+  writeWireCount(w, list.size());
   for (const nbt::Tag &entry : list) {
     if (!entry.isCompound())
       return;
@@ -6681,7 +6707,7 @@ void encodeBeesWire(const Registry &registry, const ItemComponentData &c,
 void decodeBeesWire(Reader &cr, const Registry &, ItemComponentData &out,
                     bool &hasUnsupported, int) {
   const int n = cr.varInt();
-  if (n < 0 || n > 256) {
+  if (!fitsWireCollection(cr, n, 5)) {
     hasUnsupported = true;
     return;
   }
@@ -7196,8 +7222,8 @@ constexpr std::array<ComponentWireCodecEntry, 110> kComponentWireTable{{
     {11, encodeLoreWire, decodeLoreWire},
     {12, encodeRarityWire, decodeRarityWire},
     {13, encodeEnchantmentsWire, decodeEnchantmentsWire},
-    {14, encodeCanPlaceOnWire, decodeCanPlaceOnWire},
-    {15, encodeCanBreakWire, decodeCanBreakWire},
+    {14, nullptr, decodeCanPlaceOnWire, encodeCanPlaceOnWire},
+    {15, nullptr, decodeCanBreakWire, encodeCanBreakWire},
     {16, encodeAttributeModifiersWire, decodeAttributeModifiersWire},
     {17, encodeCustomModelDataWire, decodeCustomModelDataWire},
     {18, encodeTooltipDisplayWire, decodeTooltipDisplayWire},
@@ -7207,7 +7233,7 @@ constexpr std::array<ComponentWireCodecEntry, 110> kComponentWireTable{{
     {22, encodeNbtComponentWire<22>, decodeNbtComponentWire<22>},
     {23, encodeFoodWire, decodeFoodWire},
     {24, encodeConsumableWire, decodeConsumableWire},
-    {25, encodeUseRemainderWire, decodeUseRemainderWire},
+    {25, nullptr, decodeUseRemainderWire, encodeUseRemainderWire},
     {26, encodeUseCooldownWire, decodeUseCooldownWire},
     {27, encodeDamageResistantWire, decodeDamageResistantWire},
     {28, encodeToolWire, decodeToolWire},
@@ -7231,8 +7257,8 @@ constexpr std::array<ComponentWireCodecEntry, 110> kComponentWireTable{{
     {46, encodeMapIdWire, decodeMapIdWire},
     {47, encodeNbtComponentWire<47>, decodeNbtComponentWire<47>},
     {48, encodeMapPostProcessingWire, decodeMapPostProcessingWire},
-    {49, encodeChargedProjectilesWire, decodeChargedProjectilesWire},
-    {50, encodeBundleContentsWire, decodeBundleContentsWire},
+    {49, nullptr, decodeChargedProjectilesWire, encodeChargedProjectilesWire},
+    {50, nullptr, decodeBundleContentsWire, encodeBundleContentsWire},
     {51, encodePotionContentsWire, decodePotionContentsWire},
     {52, encodePotionDurationScaleWire, decodePotionDurationScaleWire},
     {53, encodeSuspiciousStewEffectsWire, decodeSuspiciousStewEffectsWire},
@@ -7257,7 +7283,7 @@ constexpr std::array<ComponentWireCodecEntry, 110> kComponentWireTable{{
     {72, encodeBannerPatternsWire, decodeBannerPatternsWire},
     {73, encodeBaseColorWire, decodeBaseColorWire},
     {74, encodePotDecorationsWire, decodePotDecorationsWire},
-    {75, encodeContainerWire, decodeContainerWire},
+    {75, nullptr, decodeContainerWire, encodeContainerWire},
     {76, encodeBlockStateWire, decodeBlockStateWire},
     {77, encodeBeesWire, decodeBeesWire},
     {78, encodeNbtComponentWire<78>, decodeNbtComponentWire<78>},
@@ -7327,9 +7353,13 @@ bool decodeSingleWireComponent(int compId, Reader &cr, const Registry &registry,
 bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
                               bool delimited, ItemComponentData &compData,
                               bool &hasUnsupportedComponent, int depth) {
+  if (depth > kMaxComponentDepth)
+    throw ProtocolError("item component nesting exceeds maximum depth");
   const int added = in.varInt();
   const int removed = in.varInt();
-  if (added < 0 || removed < 0 || added > 256 || removed > 256 || depth > 4)
+  if (added < 0 || removed < 0 ||
+      static_cast<std::size_t>(added) + static_cast<std::size_t>(removed) >
+          in.remaining())
     throw ProtocolError("invalid components");
 
   for (int i = 0; i < added; ++i) {
@@ -7374,21 +7404,6 @@ bool decodeComponentPatchImpl(Reader &in, const Registry &registry,
 }
 
 bool hasWirePrototypeComponent(const Item &item, int id) {
-  // Item-specific prototypes from Items.java that the core lookup omits.
-  if (id == 52 && &item == &Items::TIPPED_ARROW)
-    return true;
-  const std::string_view name = item.shortName();
-  if (id == 64)
-    return name.starts_with("music_disc_");
-  if (id == 75) {
-    return name == "shulker_box" || name.ends_with("_shulker_box") ||
-           name.ends_with("_shelf") || name == "chiseled_bookshelf" ||
-           name == "decorated_pot" || name == "chest" ||
-           name == "trapped_chest" || name == "furnace" || name == "hopper" ||
-           name == "dispenser" || name == "dropper" || name == "crafter" ||
-           name == "brewing_stand" || name == "barrel" || name == "smoker" ||
-           name == "blast_furnace" || name == "campfire" || name == "soul_campfire";
-  }
   return itemPrototypeHasComponent(item, dataComponentNameById(id));
 }
 
@@ -7480,14 +7495,24 @@ void attachWirePatch(ItemStack &stack, ItemComponentData data) {
 
 } // namespace
 
-void encodeItemComponents(const Registry &registry,
-                          const ItemComponentData &c,
-                          std::vector<std::pair<int, Writer>> &encoded) {
+namespace {
+
+void encodeItemComponentsAtDepth(const Registry &registry,
+                                 const ItemComponentData &c,
+                                 std::vector<std::pair<int, Writer>> &encoded,
+                                 int depth) {
+  if (depth > kMaxComponentDepth)
+    throw ProtocolError("item component nesting exceeds maximum depth");
   // 26.1 DataComponentType 数字 ID 的序列化顺序由 kComponentWireTable 固定（协议 ID 升序）。
   for (const ComponentWireCodecEntry &entry : kComponentWireTable) {
-    const auto before = encoded.size();
-    entry.encode(registry, c, encoded);
     const int id = entry.protocolId;
+    if (c.isComponentRemoved(dataComponentNameById(id)))
+      continue;
+    const auto before = encoded.size();
+    if (entry.encodeAtDepth)
+      entry.encodeAtDepth(registry, c, encoded, depth);
+    else
+      entry.encode(registry, c, encoded);
     if (encoded.size() != before || c.extraComponents.empty() ||
         !emptyComponentTagType(id))
       continue;
@@ -7510,6 +7535,14 @@ void encodeItemComponents(const Registry &registry,
       return !name.empty() && c.isComponentRemoved(name);
     });
   }
+}
+
+} // namespace
+
+void encodeItemComponents(const Registry &registry,
+                          const ItemComponentData &c,
+                          std::vector<std::pair<int, Writer>> &encoded) {
+  encodeItemComponentsAtDepth(registry, c, encoded, 0);
 }
 
 std::span<const int> registeredComponentWireIds() noexcept {
@@ -7535,9 +7568,10 @@ void writeExactComponents(Writer &out, const Registry &registry,
 namespace {
 
 void writeComponentPatchForItem(Writer &out, const Registry &registry,
-                                const ItemComponentData &c, const Item *item) {
+                                const ItemComponentData &c, const Item *item,
+                                int depth) {
   std::vector<std::pair<int, Writer>> encoded;
-  encodeItemComponents(registry, c, encoded);
+  encodeItemComponentsAtDepth(registry, c, encoded, depth);
   const auto removedIds = wireRemovalIds(c, item);
   if (item) {
     std::erase_if(encoded, [&](const auto &entry) {
@@ -7567,9 +7601,11 @@ void writeComponentPatchForItem(Writer &out, const Registry &registry,
 }
 
 void writeStackComponentPatch(Writer &out, const Registry &registry,
-                              const ItemStack &stack) {
+                              const ItemStack &stack, int depth) {
+  if (depth > kMaxComponentDepth)
+    throw ProtocolError("item component nesting exceeds maximum depth");
   if (stack.components) {
-    writeComponentPatchForItem(out, registry, *stack.components, stack.item());
+    writeComponentPatchForItem(out, registry, *stack.components, stack.item(), depth);
   } else {
     out.varInt(0);
     out.varInt(0);
@@ -7580,7 +7616,7 @@ void writeStackComponentPatch(Writer &out, const Registry &registry,
 
 void writeComponentPatch(Writer &out, const Registry &registry,
                          const ItemComponentData &c) {
-  writeComponentPatchForItem(out, registry, c, nullptr);
+  writeComponentPatchForItem(out, registry, c, nullptr, 0);
 }
 
 void writeItemStack(Writer &out, const Registry &registry,
@@ -7591,7 +7627,7 @@ void writeItemStack(Writer &out, const Registry &registry,
   }
   out.varInt(item.count);
   out.varInt(registry.itemId(item.item()));
-  writeStackComponentPatch(out, registry, item);
+  writeStackComponentPatch(out, registry, item, 0);
 }
 
 bool decodeComponentPatch(Reader &in, const Registry &registry, bool delimited,
@@ -8113,7 +8149,43 @@ std::int32_t hashFilterable(std::int32_t raw,
   return hash_ops::map(std::move(fields));
 }
 
+std::optional<std::int32_t> hashTrimMaterial(const nbt::Tag &tag) {
+  if (tag.isString())
+    return hash_ops::stringVal(canonicalIdStr(tag.asStringView()));
+  const auto asset = nbt_util::getString(tag, "asset_name");
+  const auto *description = tag.get("description");
+  if (!asset || !description)
+    return std::nullopt;
+  HashEntries fields;
+  addHash(fields, "asset_name", hash_ops::stringVal(*asset));
+  addHash(fields, "description", hashTextComponent(*description));
+  if (const auto *overrides = tag.get("override_armor_assets");
+      overrides && overrides->isCompound() && !overrides->asCompound().empty()) {
+    HashEntries entries;
+    for (const auto &[key, suffix] : overrides->asCompound())
+      addHash(entries, canonicalIdStr(key), hash_ops::stringVal(suffix.asStringView()));
+    addHash(fields, "override_armor_assets", hash_ops::map(std::move(entries)));
+  }
+  return hash_ops::map(std::move(fields));
+}
+
+std::optional<std::int32_t> hashTrimPattern(const nbt::Tag &tag) {
+  if (tag.isString())
+    return hash_ops::stringVal(canonicalIdStr(tag.asStringView()));
+  const auto asset = nbt_util::getString(tag, "asset_id");
+  const auto *description = tag.get("description");
+  if (!asset || !description)
+    return std::nullopt;
+  return hash_ops::map({
+      {hash_ops::stringVal("asset_id"), hash_ops::stringVal(canonicalIdStr(*asset))},
+      {hash_ops::stringVal("description"), hashTextComponent(*description)},
+      {hash_ops::stringVal("decal"), hash_ops::boolean(nbt_util::getBool(tag, "decal").value_or(false))},
+  });
+}
+
 std::optional<std::int32_t> hashExtraComponent(int id, const nbt::Tag &tag) {
+  if (id == 62)
+    return hashTrimMaterial(tag);
   // These fields use typed DynamicOps calls. NbtOps stores Codec.BOOL as
   // TAG_Byte, which hashes differently when converted as an arbitrary tag.
   if (id == 21)
@@ -8525,11 +8597,9 @@ HashedPatchMap hashComponentPatch(const Registry &registry,
       }
       if (!c.potionCustomEffects.empty()) {
         std::vector<std::int32_t> effHashes;
-        const std::size_t limit =
-            std::min<std::size_t>(c.potionCustomEffects.size(), 256);
-        effHashes.reserve(limit);
-        for (std::size_t i = 0; i < limit; ++i)
-          effHashes.push_back(hashMobEffectInstance(c.potionCustomEffects[i]));
+        effHashes.reserve(c.potionCustomEffects.size());
+        for (const auto &effect : c.potionCustomEffects)
+          effHashes.push_back(hashMobEffectInstance(effect));
         entries.emplace_back(hash_ops::stringVal("custom_effects"),
                              hash_ops::list(effHashes));
       }
@@ -8600,16 +8670,19 @@ HashedPatchMap hashComponentPatch(const Registry &registry,
   }
   if (auto it = c.extraComponents.find("minecraft:trim");
       it != c.extraComponents.end() && it->second.isCompound()) {
-    const auto mat = nbt_util::getString(it->second, "material");
-    const auto pat = nbt_util::getString(it->second, "pattern");
-    if (mat && pat && registry.trimMaterialId(*mat) >= 0 &&
-        registry.trimPatternId(*pat) >= 0) {
-      out.addedComponents[56] = hash_ops::map({
-          {hash_ops::stringVal("material"),
-           hash_ops::stringVal(canonicalIdStr(*mat))},
-          {hash_ops::stringVal("pattern"),
-           hash_ops::stringVal(canonicalIdStr(*pat))},
-      });
+    const auto *material = it->second.get("material");
+    const auto *pattern = it->second.get("pattern");
+    if (material && pattern &&
+        (!material->isString() || registry.trimMaterialId(material->asStringView()) >= 0) &&
+        (!pattern->isString() || registry.trimPatternId(pattern->asStringView()) >= 0)) {
+      const auto materialHash = hashTrimMaterial(*material);
+      const auto patternHash = hashTrimPattern(*pattern);
+      if (materialHash && patternHash) {
+        out.addedComponents[56] = hash_ops::map({
+            {hash_ops::stringVal("material"), *materialHash},
+            {hash_ops::stringVal("pattern"), *patternHash},
+        });
+      }
     }
   }
   if (c.instrumentId && !c.instrumentId->empty() &&
@@ -8660,20 +8733,27 @@ HashedPatchMap hashComponentPatch(const Registry &registry,
   if (auto it = c.extraComponents.find("minecraft:banner_patterns");
       it != c.extraComponents.end() && it->second.isList()) {
     std::vector<std::int32_t> layers;
-    const auto &list = it->second.asList();
-    const std::size_t limit = std::min<std::size_t>(list.size(), 256);
-    for (std::size_t i = 0; i < limit; ++i) {
-      const auto &el = list[i];
-      if (!el.isCompound())
+    for (const auto &layer : it->second.asList()) {
+      const auto *pattern = nbt_util::getField(layer, "pattern");
+      const auto color = nbt_util::getString(layer, "color");
+      if (!pattern || !color)
         continue;
-      const auto pat = nbt_util::getString(el, "pattern");
-      const auto col = nbt_util::getString(el, "color");
-      if (!pat || !col)
-        continue;
+      std::int32_t patternHash;
+      if (pattern->isString()) {
+        patternHash = hash_ops::stringVal(canonicalIdStr(pattern->asStringView()));
+      } else {
+        const auto asset = nbt_util::getString(*pattern, "asset_id");
+        const auto translation = nbt_util::getString(*pattern, "translation_key");
+        if (!asset || !translation)
+          continue;
+        patternHash = hash_ops::map({
+            {hash_ops::stringVal("asset_id"), hash_ops::stringVal(canonicalIdStr(*asset))},
+            {hash_ops::stringVal("translation_key"), hash_ops::stringVal(*translation)},
+        });
+      }
       layers.push_back(hash_ops::map({
-          {hash_ops::stringVal("pattern"),
-           hash_ops::stringVal(canonicalIdStr(*pat))},
-          {hash_ops::stringVal("color"), hash_ops::stringVal(*col)},
+          {hash_ops::stringVal("pattern"), patternHash},
+          {hash_ops::stringVal("color"), hash_ops::stringVal(*color)},
       }));
     }
     out.addedComponents[72] = hash_ops::list(layers);

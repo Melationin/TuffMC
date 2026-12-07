@@ -6099,8 +6099,10 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   const std::string dyeColor = dyeColorNameFromItem(id);
   if (!isHoneycomb && !isGlowInk && !isInk && dyeColor.empty())
     return false;
-  // `SignBlock.useItemOn`：`hasApplicatorToUse && !sign.isWaxed()` 才继续。
-  if (sign->isWaxed)
+  if (sign->isWaxed || !signCanPlayerEdit(*sign, ctx.sourceEntity))
+    return false;
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+      player && !player->mayBuild)
     return false;
 
   const bool isFront = signPlayerSeesFront(state, ctx);

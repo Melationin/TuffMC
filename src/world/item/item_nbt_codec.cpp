@@ -1,4 +1,5 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/commands/command_arguments.hpp"
 
 // `ItemComponentData` 的完整定义在 `item.hpp` 中（后者 include 本文件的头以复用编码器），
 // 因此实现文件必须额外包含它。这里不存在循环包含：头文件只依赖 `ItemStack`/`MobEffectInstance`。
@@ -15,6 +16,14 @@
 #include <utility>
 
 namespace tuff {
+
+std::optional<nbt::Tag> detail::parseItemCustomData(std::string_view snbt) {
+  command::StringReader reader(snbt);
+  auto compound = command::parseSnbtCompound(reader);
+  reader.skipWhitespace();
+  return reader.canRead() ? std::nullopt : std::move(compound);
+}
+
 namespace {
 
 /// 补齐 `minecraft:` 命名空间前缀，与物品/附魔/药水 ID 的规范化口径保持一致。
@@ -1014,6 +1023,14 @@ ComponentDecodeError decodeComponentEntry(const std::string &rawKey,
   }
   const std::string key = canonicalId(rawKey);
   data.unmarkComponentRemoved(key);
+  if (key == "minecraft:custom_data" && val.isString()) {
+    auto compound = detail::parseItemCustomData(val.asStringView());
+    if (!compound)
+      return codec::CodecError{CodecErrorCode::InvalidValue,
+                               "custom data is not an SNBT compound"};
+    data.extraComponents.emplace(key, std::move(*compound));
+    return std::nullopt;
+  }
   for (const ComponentNbtCodecEntry &entry : kComponentNbtTable) {
     if (entry.nbtKey != key)
       continue;

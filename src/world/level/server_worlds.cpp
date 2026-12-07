@@ -94,7 +94,9 @@ int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
 
 ServerWorldSet::ServerWorldSet()
     : randomSequences_(std::make_shared<RandomSequences>()),
-      selfHandle_(std::make_shared<ServerWorldSet *>(this)) {}
+      selfHandle_(std::make_shared<ServerWorldSet *>(this)) {
+  randomSequences_->setDirty();
+}
 
 ServerWorldSet::~ServerWorldSet() noexcept {
   for (const auto &level : levels_) {
@@ -243,6 +245,8 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   try {
     *set.randomSequences_ = RandomSequences::load(sequencesPath);
   } catch (const std::exception &e) {
+    // Preserve the unreadable file until the replacement sequences are used.
+    set.randomSequences_->clearDirty();
     std::cerr << "Cannot load " << sequencesPath << ": " << e.what() << '\n';
   }
   set.packSelection_ =

@@ -4,6 +4,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
@@ -688,6 +689,221 @@ struct WorldEventCapture {
     return count;
   }
 };
+
+void testBlockItemFeedback() {
+  World world;
+  loadFloor(world);
+  WorldEventCapture cap;
+  cap.attach(world);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5});
+  ItemUseOnParams on;
+  on.player = player.get();
+  on.clickedPos = {8, 64, 8};
+
+  const struct {
+    const Block &before;
+    const Item &tool;
+    std::string_view sound;
+  } soundCases[] = {
+      {Blocks::OAK_LOG, Items::IRON_AXE, "minecraft:item.axe.strip"},
+      {Blocks::GRASS_BLOCK, Items::IRON_SHOVEL, "minecraft:item.shovel.flatten"},
+      {Blocks::DIRT, Items::IRON_HOE, "minecraft:item.hoe.till"},
+  };
+  for (const auto &[before, tool, sound] : soundCases) {
+    world.setBlock(on.clickedPos, before.defaultState(), 3);
+    cap.clear();
+    ItemStack stack = itemStack(tool);
+    CHECK(useItemOnBlock(world, stack, on).consumesAction());
+    const auto *feedback = cap.findSound(sound);
+    CHECK(feedback && feedback->source == SoundSource::Blocks);
+    CHECK(feedback->excludeEntityId == player->id);
+  }
+
+  const Pos neighbor = on.clickedPos.relative(Direction::East);
+  const auto chest = Blocks::EXPOSED_COPPER_CHEST.defaultState();
+  world.setBlock(on.clickedPos, chestPlacementState(
+      world, on.clickedPos, chest, Direction::South, Direction::Up, false), 3);
+  world.setBlock(neighbor, chestPlacementState(
+      world, neighbor, chest, Direction::South, Direction::West, false), 3);
+
+  const struct {
+    const Item &tool;
+    const Block &after;
+    int event;
+    std::string_view sound;
+  } chestCases[] = {
+      {Items::HONEYCOMB, Blocks::WAXED_EXPOSED_COPPER_CHEST,
+       LevelEvents::PARTICLES_AND_SOUND_WAX_ON, {}},
+      {Items::IRON_AXE, Blocks::EXPOSED_COPPER_CHEST,
+       LevelEvents::PARTICLES_WAX_OFF, "minecraft:item.axe.wax_off"},
+      {Items::IRON_AXE, Blocks::COPPER_CHEST,
+       LevelEvents::PARTICLES_SCRAPE, "minecraft:item.axe.scrape"},
+  };
+  for (const auto &[tool, after, event, sound] : chestCases) {
+    cap.clear();
+    ItemStack stack = itemStack(tool);
+    CHECK(useItemOnBlock(world, stack, on).consumesAction());
+    CHECK(world.getBlock(on.clickedPos).is(after) &&
+          world.getBlock(neighbor).is(after));
+    CHECK(sound.empty() ? cap.sounds.empty() : cap.findSound(sound) != nullptr);
+    CHECK(cap.levelEvents.size() == 2);
+    CHECK(cap.levelEvents[0].type == event &&
+          cap.levelEvents[0].pos == on.clickedPos);
+    CHECK(cap.levelEvents[1].type == event && cap.levelEvents[1].pos == neighbor);
+  }
+
+  on.clickedPos = {8, 63, 9};
+  ItemStack bucket = itemStack(Items::POWDER_SNOW_BUCKET);
+  const Pos powderPos = on.clickedPos.relative(Direction::Up);
+  int placements = 0;
+  world.observers().gameEventObserver =
+      [&](GameEventId id, Vec3, const GameEventContext &ctx) {
+        CHECK(id != GameEventId::FluidPlace);
+        if (id == GameEventId::BlockPlace) {
+          CHECK(ctx.sourceEntity == player.get());
+          CHECK(ctx.affectedState && ctx.affectedState->is(Blocks::POWDER_SNOW));
+          CHECK(bucket.is(Items::POWDER_SNOW_BUCKET));
+          ++placements;
+        }
+      };
+  CHECK(useItemOnBlock(world, bucket, on).placedPos == powderPos);
+  CHECK(placements == 1 && bucket.is(Items::BUCKET));
+
+  on.clickedPos = {8, 64, 10};
+  world.setBlock(on.clickedPos, Blocks::OAK_FENCE.defaultState(), 3);
+  auto cow = createMob(world, "minecraft:cow");
+  CHECK(cow != nullptr);
+  cow->setPos({8.5, 64.0, 10.5});
+  world.addEntity(cow);
+  cow->setLeashedTo(*player);
+  ItemStack lead = itemStack(Items::LEAD);
+  const auto tied = useItemOnBlock(world, lead, on);
+  CHECK(tied.outcome == InteractionOutcome::Success && tied.serverSwing);
+  const auto holder = cow->getLeashHolder();
+  CHECK(holder && holder->typeName() == "minecraft:leash_knot");
+}
+
+void testEntityItemFeedbackAndBoatGuard() {
+  World world;
+  loadFloor(world);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5});
+  auto golem = std::dynamic_pointer_cast<SnowGolem>(
+      createMob(world, "minecraft:snow_golem"));
+  CHECK(golem != nullptr);
+  golem->setPos({6.5, 64.0, 4.5});
+  world.addEntity(golem);
+  WorldEventCapture cap;
+  cap.attach(world);
+
+  ItemStack tag = withItemCustomName(itemStack(Items::NAME_TAG), "");
+  CHECK(!interactItemOnLivingEntity(world, tag, *player, *player).consumesAction());
+  CHECK(!tag.empty() && cap.countGameEvents(GameEventId::EntityInteract) == 0);
+  CHECK(interactItemOnLivingEntity(world, tag, *player, *golem).consumesAction());
+  CHECK(tag.empty() && golem->customName() && golem->customName()->empty());
+  CHECK(golem->isPersistenceRequired());
+  CHECK(cap.countGameEvents(GameEventId::EntityInteract) == 1);
+
+  std::vector<std::uint8_t> breakEvents;
+  world.observers().entityEventObserver = [&](int id, std::uint8_t event) {
+    if (id == player->id)
+      breakEvents.push_back(event);
+  };
+  ItemStack shears = itemStack(Items::SHEARS);
+  shears = withItemDamage(shears, shears.maxDamage() - 1);
+  CHECK(interactItemOnLivingEntity(world, shears, *player, *golem, false, false)
+            .consumesAction());
+  CHECK(shears.empty() && !golem->hasPumpkin());
+  CHECK(breakEvents == std::vector<std::uint8_t>{EntityEvent::OffhandBreak});
+
+  ItemUseParams air;
+  air.player = player.get();
+  air.eyePos = player->eyePosition();
+  air.pitch = 90.0f;
+  world.setBlock({4, 64, 4}, Blocks::WATER.defaultState(), 3);
+  auto projectile = std::make_shared<WindCharge>();
+  projectile->setPos(air.eyePos + Vec3{0.65, 0.0, 0.0});
+  world.addEntity(projectile);
+  CHECK(projectile->isPickable() &&
+        !projectile->boundingBox().contains(air.eyePos));
+  ItemStack boat = itemStack(Items::OAK_BOAT);
+  CHECK(useItemInAir(world, boat, air).outcome == InteractionOutcome::Pass);
+  CHECK(!boat.empty());
+  projectile->discard();
+  CHECK(useItemInAir(world, boat, air).consumesAction() && boat.empty());
+}
+
+void testLaunchSounds() {
+  World world;
+  loadFloor(world);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5});
+  WorldEventCapture cap;
+  cap.attach(world);
+  ItemUseParams air;
+  air.player = player.get();
+  air.eyePos = player->eyePosition();
+  const struct {
+    const Item &item;
+    std::string_view sound;
+    SoundSource source;
+  } cases[] = {
+      {Items::SNOWBALL, "minecraft:entity.snowball.throw", SoundSource::Neutral},
+      {Items::EGG, "minecraft:entity.egg.throw", SoundSource::Players},
+      {Items::ENDER_PEARL, "minecraft:entity.ender_pearl.throw", SoundSource::Neutral},
+      {Items::WIND_CHARGE, "minecraft:entity.wind_charge.throw", SoundSource::Neutral},
+  };
+  for (const auto &[item, soundId, source] : cases) {
+    cap.clear();
+    ItemStack stack = itemStack(item);
+    CHECK(useItemInAir(world, stack, air).consumesAction());
+    const auto *sound = cap.findSound(soundId);
+    CHECK(sound && sound->source == source && sound->volume == 0.5f);
+    CHECK(sound->pitch >= 0.4f / 1.2f && sound->pitch <= 0.5f);
+    CHECK((sound->pos - player->position).lengthSqr() == 0.0);
+  }
+  cap.clear();
+  ItemStack bow = itemStack(Items::BOW);
+  air.creative = true;
+  CHECK(!releaseUsingItem(world, bow, air, 1).consumesAction());
+  CHECK(cap.sounds.empty());
+  CHECK(releaseUsingItem(world, bow, air, 20).consumesAction());
+  const auto *sound = cap.findSound("minecraft:entity.arrow.shoot");
+  CHECK(sound && sound->source == SoundSource::Players && sound->volume == 1.0f);
+  CHECK(sound->pitch >= 1.125f && sound->pitch <= 1.0f / 1.2f + 0.5f);
+}
+
+void testSignApplicatorEditLock() {
+  World world;
+  loadFloor(world);
+  auto player = makePlayer(world, {4.5, 64.0, 4.5});
+  const Pos pos{5, 64, 4};
+  const auto state = Blocks::OAK_SIGN.defaultState();
+  world.setBlock(pos, state, 3);
+  auto sign = world.getBlockEntity<SignBlockEntity>(pos);
+  CHECK(sign != nullptr);
+  auto &signText = sign->text(signIsFacingFront(state, player->yaw));
+  signText.setLiteralMessages({"Text", "", "", ""});
+  auto other = player->uuid;
+  other[0] ^= 1;
+  BlockUseContext ctx;
+  ctx.sourceEntity = player.get();
+  ctx.playerYaw = player->yaw;
+  for (const Item *item : {&Items::RED_DYE, &Items::GLOW_INK_SAC,
+                          &Items::INK_SAC, &Items::HONEYCOMB}) {
+    const ItemStack held = itemStack(*item);
+    ctx.heldItem = &held;
+    bool consume = false;
+    ctx.consumeHeldItem = &consume;
+    const bool wasGlowing = signText.hasGlowingText;
+    const auto oldColor = signText.color;
+    sign->playerWhoMayEdit = other;
+    CHECK(!state.block().useItemOn(world, pos, state, ctx) && !consume);
+    CHECK(!sign->isWaxed && signText.hasGlowingText == wasGlowing &&
+          signText.color == oldColor);
+    sign->playerWhoMayEdit = player->uuid;
+    CHECK(state.block().useItemOn(world, pos, state, ctx) && consume);
+  }
+  CHECK(sign->isWaxed);
+}
 
 void testShieldBlockingAndAxeDisable() {
   World world;
@@ -1894,6 +2110,89 @@ void joinSession(net::Session &session, const net::ProtocolData &data) {
       data.packet("play", "serverbound", "accept_teleportation"), out.data));
 }
 
+void testProtocolBlockFallbackSwingAndInventory(
+    const std::filesystem::path &protoDir) {
+  const net::ProtocolData data(protoDir);
+  World world;
+  loadFloor(world);
+  net::ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = world.allocateEntityId();
+  opts.spawnPlayerEntity = true;
+  net::Session session(world, data, opts);
+  joinSession(session, data);
+  auto player = session.playerEntity();
+  CHECK(player != nullptr);
+
+  const int useOnId = data.packet("play", "serverbound", "use_item_on");
+  const auto useOn = [&](Pos pos, int hand, int sequence) {
+    net::Writer hit;
+    hit.varInt(hand);
+    hit.position(pos);
+    hit.varInt(static_cast<int>(Direction::Up));
+    hit.f32(0.5f);
+    hit.f32(1.0f);
+    hit.f32(0.5f);
+    hit.bool_(false);
+    hit.bool_(false);
+    hit.varInt(sequence);
+    session.receive(net::frame(useOnId, hit.data));
+  };
+
+  const Pos note{5, 64, 4};
+  world.setBlock(note, Blocks::NOTE_BLOCK.defaultState(), 3);
+  useOn(note, 1, 1);
+  CHECK(world.getBlock(note).getView("note") == "0");
+  useOn(note, 0, 2);
+  CHECK(world.getBlock(note).getView("note") == "1");
+
+  const Pos anchor{6, 64, 4};
+  world.setBlock(anchor,
+                 Blocks::RESPAWN_ANCHOR.defaultState().with("charges", "1"), 3);
+  player->setInventoryItem(40, itemStack(Items::GLOWSTONE));
+  useOn(anchor, 0, 3);
+  CHECK(world.getBlock(anchor).getView("charges") == "1");
+  useOn(anchor, 1, 4);
+  CHECK(world.getBlock(anchor).getView("charges") == "2");
+
+  const Pos crop{5, 64, 5};
+  world.setBlock(crop.relative(Direction::Down), Blocks::FARMLAND.defaultState(),
+                 3);
+  world.setBlock(crop, Blocks::WHEAT.defaultState(), 3);
+  player->setInventoryItem(40, itemStack(Items::BONE_MEAL));
+  (void)drainPackets(session);
+  useOn(crop, 1, 5);
+  CHECK(world.getBlock(crop).getView("age") != "0");
+  const int animateId = data.packet("play", "clientbound", "animate");
+  int swings = 0;
+  for (const auto &packet : drainPackets(session)) {
+    if (packet.id != animateId)
+      continue;
+    net::Reader animation(packet.payload);
+    CHECK(animation.varInt() == player->id);
+    CHECK(animation.u8() == 3 && animation.empty());
+    ++swings;
+  }
+  CHECK(swings == 1);
+
+  const LodestoneTracker::GlobalPos target{world.dimensionId(), {6, 64, 5}};
+  const LodestoneTracker::GlobalPos otherDimension{"minecraft:the_nether",
+                                                  target.pos};
+  const ItemStack compass = itemStack(Items::COMPASS);
+  player->setInventoryItem(9, withItemLodestoneTracker(compass, {target, true}));
+  player->setInventoryItem(10, withItemLodestoneTracker(compass, {target, false}));
+  player->setInventoryItem(
+      11, withItemLodestoneTracker(compass, {otherDimension, true}));
+  session.tick();
+  CHECK(session.inventory()[9].components &&
+        session.inventory()[9].components->lodestoneTracker &&
+        !session.inventory()[9].components->lodestoneTracker->target);
+  CHECK(session.inventory()[10].components->lodestoneTracker->target == target);
+  CHECK(session.inventory()[11].components->lodestoneTracker->target ==
+        otherDimension);
+}
+
 void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
   const net::ProtocolData data(protoDir);
   World world;
@@ -2321,6 +2620,10 @@ int main(int argc, char **argv) {
   testItemUseArithmeticBounds();
   testFilledContainersAndDisplacedArmorDrop();
   testSpecialFoodsAndTotemOfUndying();
+  testBlockItemFeedback();
+  testEntityItemFeedbackAndBoatGuard();
+  testLaunchSounds();
+  testSignApplicatorEditLock();
   testShieldBlockingAndAxeDisable();
   testTridentRiptideLoyaltyAndChanneling();
   testFishingRodAndHook();
@@ -2333,6 +2636,7 @@ int main(int argc, char **argv) {
   testBooksMapsAndLodestoneCompass();
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2 && std::filesystem::exists(argv[1])) {
+    testProtocolBlockFallbackSwingAndInventory(argv[1]);
     testProtocol775SessionItems(argv[1]);
   }
 #else

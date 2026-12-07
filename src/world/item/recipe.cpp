@@ -18,8 +18,14 @@
 #include <memory>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace tuff {
+
+namespace detail {
+const nbt::Tag &itemPrototypeData();
+}
+
 namespace {
 
 constexpr std::size_t kMaxShapelessIngredients = 9;
@@ -40,29 +46,28 @@ std::string_view stripMinecraftPrefix(std::string_view raw) {
 
 struct DyeColorInfo {
   std::string_view name;
-  std::string_view dyeItemId;
   std::string_view bannerItemId;
   std::uint32_t textureDiffuseColor;
   std::int32_t fireworkColor;
 };
 
 constexpr std::array<DyeColorInfo, 16> kDyeColors{{
-    {"white", "minecraft:white_dye", "minecraft:white_banner", 16383998u, 15790320},
-    {"orange", "minecraft:orange_dye", "minecraft:orange_banner", 16351261u, 15435844},
-    {"magenta", "minecraft:magenta_dye", "minecraft:magenta_banner", 13061821u, 12801229},
-    {"light_blue", "minecraft:light_blue_dye", "minecraft:light_blue_banner", 3847130u, 6719955},
-    {"yellow", "minecraft:yellow_dye", "minecraft:yellow_banner", 16701501u, 14602026},
-    {"lime", "minecraft:lime_dye", "minecraft:lime_banner", 8439583u, 4312372},
-    {"pink", "minecraft:pink_dye", "minecraft:pink_banner", 15961002u, 14188952},
-    {"gray", "minecraft:gray_dye", "minecraft:gray_banner", 4673362u, 4408131},
-    {"light_gray", "minecraft:light_gray_dye", "minecraft:light_gray_banner", 10329495u, 11250603},
-    {"cyan", "minecraft:cyan_dye", "minecraft:cyan_banner", 1481884u, 2651799},
-    {"purple", "minecraft:purple_dye", "minecraft:purple_banner", 8991416u, 8073150},
-    {"blue", "minecraft:blue_dye", "minecraft:blue_banner", 3949738u, 2437522},
-    {"brown", "minecraft:brown_dye", "minecraft:brown_banner", 8606770u, 5320730},
-    {"green", "minecraft:green_dye", "minecraft:green_banner", 6192150u, 3887386},
-    {"red", "minecraft:red_dye", "minecraft:red_banner", 11546150u, 11743532},
-    {"black", "minecraft:black_dye", "minecraft:black_banner", 1908001u, 1973019},
+    {"white", "minecraft:white_banner", 16383998u, 15790320},
+    {"orange", "minecraft:orange_banner", 16351261u, 15435844},
+    {"magenta", "minecraft:magenta_banner", 13061821u, 12801229},
+    {"light_blue", "minecraft:light_blue_banner", 3847130u, 6719955},
+    {"yellow", "minecraft:yellow_banner", 16701501u, 14602026},
+    {"lime", "minecraft:lime_banner", 8439583u, 4312372},
+    {"pink", "minecraft:pink_banner", 15961002u, 14188952},
+    {"gray", "minecraft:gray_banner", 4673362u, 4408131},
+    {"light_gray", "minecraft:light_gray_banner", 10329495u, 11250603},
+    {"cyan", "minecraft:cyan_banner", 1481884u, 2651799},
+    {"purple", "minecraft:purple_banner", 8991416u, 8073150},
+    {"blue", "minecraft:blue_banner", 3949738u, 2437522},
+    {"brown", "minecraft:brown_banner", 8606770u, 5320730},
+    {"green", "minecraft:green_banner", 6192150u, 3887386},
+    {"red", "minecraft:red_banner", 11546150u, 11743532},
+    {"black", "minecraft:black_banner", 1908001u, 1973019},
 }};
 
 const DyeColorInfo *findDyeByName(std::string_view name) {
@@ -75,7 +80,7 @@ const DyeColorInfo *findDyeByName(std::string_view name) {
 }
 
 const DyeColorInfo *dyeColorForStack(const ItemStack &stack) {
-  if (stack.empty())
+  if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:dye"))
     return nullptr;
   if (stack.components) {
     const auto &extra = stack.components->extraComponents;
@@ -85,12 +90,12 @@ const DyeColorInfo *dyeColorForStack(const ItemStack &stack) {
       return nullptr;
     }
   }
-  const std::string_view id = stack.id();
-  for (const auto &info : kDyeColors) {
-    if (info.dyeItemId == id)
-      return &info;
-  }
-  return nullptr;
+  const auto &prototypes = detail::itemPrototypeData();
+  const auto *itemPatch = prototypes.get("items")->get(stack.id());
+  const nbt::Tag *dye = itemPatch ? itemPatch->get("minecraft:dye") : nullptr;
+  if (!dye)
+    dye = prototypes.get("common")->get("minecraft:dye");
+  return dye && dye->isString() ? findDyeByName(dye->asStringView()) : nullptr;
 }
 
 const DyeColorInfo *bannerColorForStack(const ItemStack &stack) {
@@ -377,7 +382,13 @@ bool parseIngredientNode(JsonVal node, RecipeIngredient &out,
     if (token.front() == '#') {
       out.tagIds.push_back(normalizeId(token.substr(1)));
     } else {
-      out.itemIds.push_back(normalizeId(token));
+      std::string id = normalizeId(token);
+      const Item *item = itemByName(id);
+      if (!item || item == &Items::AIR) {
+        err = "invalid ingredient item: " + id;
+        return false;
+      }
+      out.itemIds.push_back(std::move(id));
     }
     return true;
   };
@@ -1177,6 +1188,14 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
       RecipeIngredient ing;
       if (!parseIngredientNode(kVal, ing, outError)) {
         ++diagnostics_.parseErrors;
+        diagnostics_.errors.push_back(normId + ": " + outError);
+        return false;
+      }
+      if (std::ranges::none_of(shrunk, [&](const std::string &row) {
+            return row.find(kStr[0]) != std::string::npos;
+          })) {
+        ++diagnostics_.parseErrors;
+        outError = std::string("unused shaped key symbol: ") + kStr[0];
         diagnostics_.errors.push_back(normId + ": " + outError);
         return false;
       }

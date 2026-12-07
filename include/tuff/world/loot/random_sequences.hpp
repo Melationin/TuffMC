@@ -92,7 +92,6 @@ public:
     float nextFloat() override;
     double nextDouble() override;
     double nextGaussian() override;
-    void consumeCount(int rounds) override;
 
     worldgen::XoroshiroRandomSource *inner() noexcept { return random_.get(); }
     const worldgen::XoroshiroRandomSource *inner() const noexcept {

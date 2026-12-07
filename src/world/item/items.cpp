@@ -316,6 +316,11 @@ bool hasPrototypeDefaultEmpty(const Item &item, std::string_view key) {
 
 void normalizeComponentPatchForItem(ItemComponentData &data, const Item *item) {
   normalizeComponentPatch(data);
+  if (auto it = data.extraComponents.find("minecraft:custom_data");
+      it != data.extraComponents.end() && it->second.isString()) {
+    if (auto parsed = detail::parseItemCustomData(it->second.asStringView()))
+      it->second = std::move(*parsed);
+  }
   if (data.damage > 0)
     data.hasExplicitDamage = false;
   if (!item)
@@ -744,30 +749,26 @@ bool ItemStack::hurtAndBreak(int amount, bool instabuild) {
 }
 
 bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
-  if (instabuild || amount <= 0 || !isDamageableItem())
+  if (instabuild || amount == 0 || !isDamageableItem())
     return false;
-  amount = EnchantmentHelper::processDurabilityChange(*this, amount, random);
-  if (amount <= 0)
-    return false;
+  if (amount > 0) {
+    amount = EnchantmentHelper::processDurabilityChange(*this, amount, random);
+    if (amount <= 0)
+      return false;
+  }
   const int limit = maxDamage();
-  const int currentDamage = damageValue();
-  const std::int64_t nextDamage = static_cast<std::int64_t>(currentDamage) +
-                                  static_cast<std::int64_t>(amount);
-  if (nextDamage >= limit) {
+  const auto nextDamage = static_cast<int>(std::clamp<std::int64_t>(
+      static_cast<std::int64_t>(damageValue()) + amount, 0, limit));
+  if (nextDamage == limit) {
     --count;
     if (count <= 0) {
       *this = {};
       return true;
     }
-    auto copy = cloneOrCreateComponents(*this);
-    copy->damage = 0;
-    copy->hasExplicitDamage = item_->maxDamage() <= 0;
-    components = copy->empty() ? nullptr : std::move(copy);
+    *this = withItemDamage(std::move(*this), 0);
     return true;
   }
-  auto copy = cloneOrCreateComponents(*this);
-  copy->damage = static_cast<int>(nextDamage);
-  components = std::move(copy);
+  *this = withItemDamage(std::move(*this), nextDamage);
   return false;
 }
 
@@ -1180,8 +1181,10 @@ ItemStack withItemDamage(ItemStack stack, int damage) {
     return stack;
   auto data = cloneOrCreateComponents(stack);
   data->unmarkComponentRemoved("minecraft:damage");
-  data->damage = std::max(0, damage);
-  data->hasExplicitDamage = stack.item()->maxDamage() <= 0;
+  const int limit = stack.maxDamage();
+  data->damage = limit > 0 ? std::clamp(damage, 0, limit) : std::max(0, damage);
+  data->hasExplicitDamage =
+      data->damage == 0 && stack.item()->maxDamage() <= 0;
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }

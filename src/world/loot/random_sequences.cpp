@@ -91,11 +91,6 @@ double RandomSequences::DirtyMarkingRandomSource::nextGaussian() {
   return random_->nextGaussian();
 }
 
-void RandomSequences::DirtyMarkingRandomSource::consumeCount(int rounds) {
-  markDirty();
-  random_->consumeCount(rounds);
-}
-
 RandomSequences::RandomSequences()
     : SavedData(emptyRandomSequencesDocument()) {}
 
@@ -185,8 +180,6 @@ const RandomSequence *RandomSequences::find(std::string_view key) const {
 int RandomSequences::clear() {
   const int count = static_cast<int>(sequences_.size());
   sequences_.clear();
-  if (count > 0)
-    setDirty();
   return count;
 }
 
@@ -201,7 +194,6 @@ void RandomSequences::reset(std::string_view key, std::int64_t worldSeed,
   RandomSequence seq = createSequence(normalized, worldSeed, salt,
                                       includeWorldSeed, includeSequenceId);
   sequences_.insert_or_assign(std::move(normalized), std::move(seq));
-  setDirty();
 }
 
 RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
@@ -277,7 +269,8 @@ RandomSequences RandomSequences::load(const std::filesystem::path &path) {
   RandomSequences result;
   // 文件不存在时的默认值、DataVersion 校验与 gzip/裸 NBT 兼容由 SavedData::loadFile
   // 统一承担；这里的解码逻辑仍由 fromNbt() 决定，错误语义与迁移前一致。
-  (void)result.loadFile(path);
+  if (!result.loadFile(path))
+    result.setDirty();
   return result;
 }
 

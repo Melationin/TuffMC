@@ -18,6 +18,7 @@ enum class InteractionOutcome : std::uint8_t {
   Consume = 1,
   Success = 2,
   Fail = 3,
+  TryWithEmptyHand,
 };
 
 // 对齐原版 UseOnContext：封装玩家对着方块表面右键使用物品时的完整上下文。
@@ -72,6 +73,7 @@ struct ItemUseResult {
   std::vector<Pos> updatedBlocks;
   std::optional<Pos> placedPos;
   int useDurationTicks = 0;
+  bool serverSwing = false;
 
   // 对应原版 InteractionResult.consumesAction()：Success 与 Consume 均视为已消费本次输入。
   bool consumesAction() const noexcept {
@@ -134,7 +136,8 @@ ItemUseResult useItemInAir(World &world, ItemStack &stack,
 ItemUseResult interactItemOnLivingEntity(World &world, ItemStack &stack,
                                          ServerPlayer &player,
                                          LivingEntity &target,
-                                         bool creative = false);
+                                         bool creative = false,
+                                         bool mainHand = true);
 
 /// 评估对齐原版 26.1 的松开蓄力物品逻辑（`releaseUsing`）：
 /// 涵盖 `BowItem`、`CrossbowItem` 与 `TridentItem`。

@@ -6,12 +6,14 @@
 /// `net.minecraft.server.ReloadableServerRegistries`。
 
 #include "tuff/core/flat_hash_map.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 
 #include <cstddef>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -54,6 +56,7 @@ public:
                                   std::string &outError);
 
   const LootTable *find(std::string_view id) const;
+  std::span<const std::string> instrumentTag(std::string_view id) const;
   const CookingRecipe *matchLootSmelting(const ItemStack &stack,
                                           const World *world) const;
   const LootConditionNode *findPredicate(std::string_view id) const;
@@ -85,6 +88,7 @@ private:
   struct PackSmelting;
   std::shared_ptr<const PackSmelting> packSmelting_;
   std::set<std::string, std::less<>> overriddenRecipes_;
+  std::optional<TagLoader::ResolvedMap> instrumentTags_;
   Diagnostics diagnostics_;
 };
 

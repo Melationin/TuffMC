@@ -85,10 +85,11 @@ int processBlockExperience(const ItemStack &tool, int amount) {
 // 对应 `Block.tryDropExperience`。
 void tryDropExperience(World &world, Pos pos, const ItemStack &tool,
                        ExperienceRange range) {
-  const int span = range.maxInclusive - range.minInclusive + 1;
-  const int sampled = span <= 1
-                          ? range.minInclusive
-                          : world.random.nextInt(span) + range.minInclusive;
+  const int sampled =
+      range.minInclusive == range.maxInclusive
+          ? range.minInclusive
+          : range.minInclusive +
+                world.random.nextInt(range.maxInclusive - range.minInclusive + 1);
   const int experience = processBlockExperience(tool, sampled);
   if (experience > 0)
     popBlockExperience(world, pos, experience);

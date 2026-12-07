@@ -56,6 +56,24 @@ void testAll1515OfficialRecipesLoad() {
   assert(reg.hasRepairItemRecipe());
 }
 
+void testInvalidRecipeIngredientsAndKeys() {
+  RecipeRegistry reg;
+  for (std::string_view fields : {
+           R"("type":"crafting_shaped","pattern":["A"],"key":{"A":"stone","B":"stick"})",
+           R"("type":"crafting_shaped","pattern":["A"],"key":{"A":"air"})",
+           R"("type":"crafting_shapeless","ingredients":["tuff:unknown_item"])",
+           R"("type":"crafting_shapeless","ingredients":[["stone","minecraft:air"]])",
+           R"("type":"crafting_shapeless","ingredients":[[]])",
+           R"("type":"crafting_shapeless","ingredients":[])",
+       }) {
+    std::string error;
+    const std::string recipe = "{" + std::string(fields) + R"(,"result":{"id":"stick"}})";
+    assert(!reg.loadSingleJson("invalid", recipe, error));
+    assert(!error.empty());
+  }
+  assert(reg.diagnostics().parseErrors == 6 && reg.craftingRecipeCount() == 0);
+}
+
 void testCrafting2x2And3x3ShapedShapelessAndMirror() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
 
@@ -236,7 +254,12 @@ void testFurnaceExperiencePayout() {
     world.loadChunk(0, 0);
     AbstractFurnaceBlockEntity furnace(BlockEntityType::Furnace, Pos{0, 64, 0});
     furnace.recipesUsed[recipe->id] = count;
+    Random expected = world.random;
+    (void)expected.nextFloat(); // Orb yaw
+    for (int i = 0; i < 3; ++i)
+      (void)expected.nextDouble(); // Orb movement
     awardFurnaceXpAndClear(world, furnace, Vec3{0.5, 64.0, 0.5});
+    assert(world.random.nextInt() == expected.nextInt());
     assert(furnace.recipesUsed.empty());
     assert(world.entities.size() == 1);
     const auto *orb =
@@ -244,6 +267,7 @@ void testFurnaceExperiencePayout() {
     assert(orb && orb->xpValue == expectedXp);
   };
 
+  checkPayout("minecraft:coal_ore", 10, 1);
   // Converting the amount to float first drops two crafts at this magnitude.
   checkPayout("minecraft:raw_iron", 33'554'434, 23'488'102);
   checkPayout("minecraft:ancient_debris", std::numeric_limits<int>::max(),
@@ -788,6 +812,34 @@ void testBannerBookAndShieldSpecials() {
   }
 }
 
+void testEffectiveDyeComponents() {
+  const auto &reg = defaultRecipeRegistry();
+  ItemComponentData overrideDye;
+  overrideDye.extraComponents["minecraft:dye"] = nbt::Tag::makeString("blue");
+  ItemComponentData removedDye;
+  removedDye.markComponentRemoved("minecraft:dye");
+
+  for (std::string_view input : {"leather_boots", "gunpowder", "firework_star"}) {
+    std::array grid{
+        itemStack(input),
+        withItemComponents(itemStack("red_dye"), overrideDye),
+    };
+    const auto dyed = reg.matchCrafting(2, 1, grid);
+    assert(dyed && dyed->result.components);
+    const auto &data = *dyed->result.components;
+    if (input == "leather_boots") {
+      assert(data.dyedColor == 3949738u);
+    } else {
+      assert(data.fireworkExplosion);
+      const auto &colors = input == "gunpowder" ? data.fireworkExplosion->colors
+                                                : data.fireworkExplosion->fadeColors;
+      assert(colors.size() == 1 && colors.front() == 2437522);
+    }
+    grid[1] = withItemComponents(itemStack("red_dye"), removedDye);
+    assert(!reg.matchCrafting(2, 1, grid));
+  }
+}
+
 void testFireworksAndMapExtending() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
 
@@ -916,6 +968,7 @@ void testFireworksAndMapExtending() {
 
 int main() {
   testAll1515OfficialRecipesLoad();
+  testInvalidRecipeIngredientsAndKeys();
   testCrafting2x2And3x3ShapedShapelessAndMirror();
   testRecipeNumericBounds();
   testCraftingGridAndShapelessBounds();
@@ -930,6 +983,7 @@ int main() {
   testCraftingDyeAndDecoratedPot();
   testBannerBookAndShieldSpecials();
   testFireworksAndMapExtending();
+  testEffectiveDyeComponents();
   std::cout << "recipe tests passed\n";
   return 0;
 }

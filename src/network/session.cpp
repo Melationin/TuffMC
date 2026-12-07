@@ -764,6 +764,12 @@ void Session::attachPlayerEntity() {
     if (phase_ == Phase::Play && playerEntity_)
       sendMobEffectRemove(options_.playerId, id);
   };
+  player->profileProperties.clear();
+  player->profileProperties.reserve(loginProperties_.size());
+  for (const auto &prop : loginProperties_) {
+    player->profileProperties.push_back(
+        ProfileProperty{prop.name, prop.value, prop.signature});
+  }
   playerEntity_ = player;
   syncHeldEquipment();
   world_->addEntityWithId(std::move(player), options_.playerId);
@@ -1888,7 +1894,7 @@ void Session::playerInteract(Reader &in) {
           if (!held.empty()) {
             const ItemUseResult res = interactItemOnLivingEntity(
                 *world_, held, *playerEntity_, *living,
-                !playerEntity_ || playerEntity_->creative);
+                playerEntity_->creative, hand == 0);
             if (res.consumesAction()) {
               livingHandled = true;
               if (held != inventory_[handSlot])
@@ -4425,13 +4431,13 @@ void Session::tick() {
         }
       }
     }
-    for (int handSlot : {selectedSlot_, 40}) {
-      if (inventory_[handSlot].is(Items::COMPASS)) {
-        ItemStack updated = inventory_[handSlot];
-        tickLodestoneCompass(*world_, updated);
-        if (updated != inventory_[handSlot])
-          setSlot(handSlot, std::move(updated));
-      }
+    for (int slot = 0; slot < static_cast<int>(inventory_.size()); ++slot) {
+      if (!inventory_[slot].is(Items::COMPASS))
+        continue;
+      ItemStack updated = inventory_[slot];
+      tickLodestoneCompass(*world_, updated);
+      if (updated != inventory_[slot])
+        setSlot(slot, std::move(updated));
     }
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       if (playerEntity_->hurtMarked) {

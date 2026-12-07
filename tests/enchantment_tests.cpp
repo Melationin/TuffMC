@@ -10,7 +10,9 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -210,6 +213,42 @@ void testEffectiveEnchantingComponents() {
 
   const auto sharpV = withItemEnchantment(sword, "sharpness", 5);
   assert(enchantItem(lootRandom, sharpV, cost, sharpness) == sharpV);
+}
+
+void testSeededEnchantingAndUnbreaking() {
+  using namespace EnchantmentHelper;
+  Random costRng(12345);
+  constexpr std::array expectedCosts{4, 9, 22};
+  const ItemStack book = itemStack(Items::BOOK);
+  for (int slot = 0; slot < 3; ++slot)
+    assert(getEnchantmentCost(costRng, slot, 11, book) == expectedCosts[slot]);
+
+  Random tableRng(42);
+  const auto selected = selectEnchantment(tableRng, book, 23, [](const auto &spec) {
+    return spec.id == "minecraft:breach" || spec.id == "minecraft:lunge";
+  });
+  assert(!selected.empty() && selected.front().spec->id == "minecraft:lunge" &&
+         selected.front().level == 3);
+
+  struct DurabilityCase {
+    std::string_view item;
+    int amount;
+    int remaining;
+    int nextDraw;
+  };
+  constexpr std::array cases{
+      DurabilityCase{"minecraft:diamond_pickaxe", 5, 1, -287939186},
+      DurabilityCase{"minecraft:diamond_chestplate", 5, 3, -287939186},
+      DurabilityCase{"minecraft:diamond_pickaxe", 200, 52, -2134788337},
+      DurabilityCase{"minecraft:diamond_chestplate", 200, 142, -2134788337},
+  };
+  for (const auto &test : cases) {
+    Random random(20261);
+    const ItemStack stack =
+        withItemEnchantment(itemStack(test.item), "minecraft:unbreaking", 3);
+    assert(processDurabilityChange(stack, test.amount, &random) == test.remaining);
+    assert(random.nextInt() == test.nextDraw);
+  }
 }
 
 void testOrderedCandidatesAndFreshBook() {
@@ -489,8 +528,23 @@ void testMendingRespirationFrostSoulSneakAndVanishing() {
   assert(std::abs(player->attributeValue(AttributeId::SneakingSpeed) - 0.75) <
          1e-6);
 
-  // Frost Walker II freezes nearby water at y=63 around player!
+  int iceEvents = 0;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                          const GameEventContext &ctx) {
+    if (id != GameEventId::BlockPlace)
+      return;
+    assert(ctx.sourceEntity == player.get());
+    const Pos blockPos{static_cast<int>(std::floor(pos.x)),
+                       static_cast<int>(std::floor(pos.y)),
+                       static_cast<int>(std::floor(pos.z))};
+    assert(world.getBlock(blockPos).is(Blocks::FROSTED_ICE));
+    ++iceEvents;
+  };
   EnchantmentHelper::runLocationChangedEffects(world, *player, true);
+  assert(iceEvents == 45);
+  EnchantmentHelper::runLocationChangedEffects(world, *player, true);
+  assert(iceEvents == 45);
+  world.observers().gameEventObserver = {};
   assert(world.getBlock(Pos{0, 63, 0}).is(Blocks::FROSTED_ICE));
   assert(world.getBlock(Pos{2, 63, 0}).is(Blocks::FROSTED_ICE));
 
@@ -512,8 +566,15 @@ void testMendingRespirationFrostSoulSneakAndVanishing() {
   assert(std::abs(player->attributeValue(AttributeId::MovementSpeed) -
                   (baseSpeedBefore + 0.0615)) < 1e-5);
   world.setBlock(Pos{0, 63, 0}, Blocks::STONE.defaultState(), 3);
+  player->onGround = false;
+  EnchantmentHelper::runLocationChangedEffects(world, *player, true);
+  assert(player->attributeValue(AttributeId::MovementEfficiency) == 1.0);
+  player->flying = true;
   EnchantmentHelper::runLocationChangedEffects(world, *player, false);
-  assert(std::abs(player->attributeValue(AttributeId::MovementEfficiency)) < 1e-6);
+  assert(player->attributeValue(AttributeId::MovementEfficiency) == 0.0);
+  world.setBlock(Pos{0, 63, 0}, Blocks::SOUL_SOIL.defaultState(), 3);
+  EnchantmentHelper::runLocationChangedEffects(world, *player, false);
+  assert(player->attributeValue(AttributeId::MovementEfficiency) == 0.0);
   assert(std::abs(player->attributeValue(AttributeId::MovementSpeed) -
                   baseSpeedBefore) < 1e-6);
 
@@ -535,6 +596,36 @@ void testMendingRespirationFrostSoulSneakAndVanishing() {
   assert(deadPlayer->getItemBySlot(EquipmentSlot::MainHand).empty());
   assert(deadPlayer->getItemBySlot(EquipmentSlot::OffHand).id() ==
          "minecraft:apple");
+}
+
+void testWindBurstFollowsMaceSmashMotion() {
+  World world;
+  setupFlatFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 65.0, 0.5}, "alex");
+  world.addEntity(player);
+  player->fallDistance = 2.0;
+  player->deltaMovement.y = 0.5;
+  const Vec3 oldImpact{0.5, 64.5, 0.5};
+  player->setIgnoreFallDamageFromCurrentImpulse(true, oldImpact);
+  player->setItemSlot(EquipmentSlot::MainHand,
+      withItemEnchantment(itemStack(Items::MACE), "minecraft:wind_burst", 1));
+  auto target = std::make_shared<LivingEntity>("minecraft:zombie");
+  target->setPos({0.5, 64.0, 2.0});
+  target->onGround = true;
+  world.addEntity(target);
+  int bursts = 0;
+  world.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &) {
+    if (id != GameEventId::Explode)
+      return;
+    ++bursts;
+    assert(std::abs(player->deltaMovement.y - 0.01) < 1e-6);
+    assert(player->fallDistance == 2.0);
+    assert(player->isIgnoringFallDamageFromCurrentImpulse());
+    assert(player->currentImpulseImpactPos().y == oldImpact.y);
+  };
+  assert(player->attack(world, *target));
+  assert(bursts == 1 && player->fallDistance == 0.0 && player->deltaMovement.y > 0.01);
 }
 
 void testBowCrossbowTridentEnchantments() {
@@ -643,11 +734,13 @@ int main() {
   testLootEnchantItemAtMaximumLevel();
   testEffectiveEnchantingComponents();
   testOrderedCandidatesAndFreshBook();
+  testSeededEnchantingAndUnbreaking();
   testDefensiveSlotGroupsAndProjectileBreach();
   testProtectionBurningBlastAndFalling();
   testOffensiveAndThornsAndUnbreaking();
   testMendingRespirationFrostSoulSneakAndVanishing();
   testBowCrossbowTridentEnchantments();
+  testWindBurstFollowsMaceSmashMotion();
   std::cout << "enchantment tests passed\n";
   return 0;
 }

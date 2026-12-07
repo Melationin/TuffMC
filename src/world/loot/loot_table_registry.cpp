@@ -10,6 +10,7 @@
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -95,7 +96,67 @@ enum class LootResourceKind : std::uint8_t {
   Predicate = 1,
   ItemModifier = 2,
   Recipe = 3,
+  Instrument = 4,
+  InstrumentTag = 5,
 };
+
+const TagLoader::ResolvedMap &vanillaInstrumentTags() {
+  static const TagLoader::ResolvedMap tags = [] {
+    TagLoader::ResolvedMap out{
+        {"minecraft:regular_goat_horns",
+         {"minecraft:ponder_goat_horn", "minecraft:sing_goat_horn",
+          "minecraft:seek_goat_horn", "minecraft:feel_goat_horn"}},
+        {"minecraft:screaming_goat_horns",
+         {"minecraft:admire_goat_horn", "minecraft:call_goat_horn",
+          "minecraft:yearn_goat_horn", "minecraft:dream_goat_horn"}}};
+    auto all = out.at("minecraft:regular_goat_horns");
+    const auto &screaming = out.at("minecraft:screaming_goat_horns");
+    all.insert(all.end(), screaming.begin(), screaming.end());
+    out.emplace("minecraft:goat_horns", std::move(all));
+    return out;
+  }();
+  return tags;
+}
+
+const std::vector<std::string> *resolveInstrumentTag(
+    const std::string &id, const TagLoader::Definitions &definitions,
+    const std::set<std::string, std::less<>> &instruments,
+    std::set<std::string, std::less<>> &active,
+    TagLoader::ResolvedMap &resolved) {
+  if (const auto found = resolved.find(id); found != resolved.end())
+    return &found->second;
+  const auto definition = definitions.find(id);
+  if (definition == definitions.end() || !active.insert(id).second)
+    return nullptr;
+
+  std::vector<std::string> holders;
+  std::set<std::string_view> seen;
+  bool valid = true;
+  for (const auto &entry : definition->second) {
+    if (entry.tag) {
+      if (const auto *nested = resolveInstrumentTag(
+              entry.id, definitions, instruments, active, resolved)) {
+        for (const auto &holder : *nested) {
+          if (seen.insert(holder).second)
+            holders.push_back(holder);
+        }
+      } else if (entry.required) {
+        valid = false;
+        break;
+      }
+    } else if (instruments.contains(entry.id)) {
+      if (seen.insert(entry.id).second)
+        holders.push_back(entry.id);
+    } else if (entry.required) {
+      valid = false;
+      break;
+    }
+  }
+  active.erase(id);
+  if (!valid)
+    return nullptr;
+  return &resolved.emplace(id, std::move(holders)).first->second;
+}
 
 struct LootPackResource {
   LootResourceKind kind = LootResourceKind::LootTable;
@@ -124,12 +185,14 @@ resourceLootPackId(std::string_view path) {
   constexpr std::string_view suffix = ".json";
   if (!path.starts_with(prefix) || !path.ends_with(suffix))
     return std::nullopt;
-  static constexpr std::array<std::pair<std::string_view, LootResourceKind>, 4>
+  static constexpr std::array<std::pair<std::string_view, LootResourceKind>, 6>
       kMarkers{{
           {"/loot_table/", LootResourceKind::LootTable},
           {"/predicate/", LootResourceKind::Predicate},
           {"/item_modifier/", LootResourceKind::ItemModifier},
           {"/recipe/", LootResourceKind::Recipe},
+          {"/instrument/", LootResourceKind::Instrument},
+          {"/tags/instrument/", LootResourceKind::InstrumentTag},
       }};
   for (const auto &[marker, kind] : kMarkers) {
     const auto split = path.find(marker, prefix.size());
@@ -444,17 +507,27 @@ bool parseNumberProviderJson(JsonVal v, NumberProvider &out,
       if (const auto sd = scaleNode.tryDouble())
         scale = static_cast<float>(*sd);
     }
-    auto parseEntityTargetStr = [](std::string_view s)
+    auto parseEntityTargetStr = [](std::string_view name)
         -> std::optional<NumberProvider::ScoreTarget> {
-      if (s == "this")
+      const auto target = decodeLootTarget(name);
+      if (!target)
+        return std::nullopt;
+      switch (*target) {
+      case LootContextTarget::This:
         return NumberProvider::ScoreTarget::This;
-      if (s == "attacker")
+      case LootContextTarget::Attacker:
         return NumberProvider::ScoreTarget::Attacker;
-      if (s == "direct_attacker")
+      case LootContextTarget::DirectAttacker:
         return NumberProvider::ScoreTarget::DirectAttacker;
-      if (s == "attacking_player")
+      case LootContextTarget::AttackingPlayer:
         return NumberProvider::ScoreTarget::AttackingPlayer;
-      return std::nullopt;
+      case LootContextTarget::TargetEntity:
+        return NumberProvider::ScoreTarget::TargetEntity;
+      case LootContextTarget::InteractingEntity:
+        return NumberProvider::ScoreTarget::InteractingEntity;
+      default:
+        return std::nullopt;
+      }
     };
     NumberProvider::ScoreTarget st = NumberProvider::ScoreTarget::This;
     std::string targetName;
@@ -1322,37 +1395,46 @@ bool parseDamageSourcePredicateJson(JsonVal v, DamageSourcePredicateIR &out,
   return true;
 }
 
-bool parseEntityTargetString(std::string_view target, LootEntityTarget &out) {
-  if (target == "this")
-    out = LootEntityTarget::This;
-  else if (target == "attacker")
-    out = LootEntityTarget::Attacker;
-  else if (target == "direct_attacker")
-    out = LootEntityTarget::DirectAttacker;
-  else if (target == "attacking_player")
-    out = LootEntityTarget::AttackingPlayer;
-  else
+bool parseEntityTargetString(std::string_view name, LootEntityTarget &out) {
+  const auto target = decodeLootTarget(name);
+  if (!target || *target >= LootContextTarget::BlockEntity)
     return false;
+  out = static_cast<LootEntityTarget>(*target);
   return true;
 }
 
-LootFunctionNode::CopySource parseCopySourceString(std::string_view src) {
-  if (src == "block_entity")
-    return LootFunctionNode::CopySource::BlockEntity;
-  if (src == "this")
-    return LootFunctionNode::CopySource::This;
-  if (src == "attacking_entity")
-    return LootFunctionNode::CopySource::AttackingEntity;
-  if (src == "direct_attacking_entity")
-    return LootFunctionNode::CopySource::DirectAttackingEntity;
-  if (src == "last_damage_player")
-    return LootFunctionNode::CopySource::LastDamagePlayer;
-  if (src == "tool")
-    return LootFunctionNode::CopySource::Tool;
-  return LootFunctionNode::CopySource::Unsupported;
+bool parseCopySource(JsonVal source, LootFunctionNode &out, bool allowTool) {
+  if (!source.isString())
+    return false;
+  using CopySource = LootFunctionNode::CopySource;
+  const auto target = decodeLootTarget(source.asStringView());
+  if (target == LootContextTarget::BlockEntity) {
+    out.copySource = CopySource::BlockEntity;
+    return true;
+  }
+  if (allowTool && target == LootContextTarget::Tool) {
+    out.copySource = CopySource::Tool;
+    return true;
+  }
+  if (!target || *target >= LootContextTarget::BlockEntity)
+    return false;
+  out.copySource = CopySource::This;
+  out.entityTarget = static_cast<LootEntityTarget>(*target);
+  return true;
 }
 
-nbt::Tag jsonToNbtTag(JsonVal v);
+bool parseTextResolutionTarget(JsonVal entity, LootFunctionNode &out,
+                               std::string &error) {
+  if (!entity) {
+    out.entityTarget = static_cast<LootEntityTarget>(LootContextTarget::None);
+    return true;
+  }
+  if (entity.isString() &&
+      parseEntityTargetString(entity.asStringView(), out.entityTarget))
+    return true;
+  error = "invalid text component resolution target";
+  return false;
+}
 
 bool parseListOpSpec(JsonVal obj, LootFunctionNode::ListOpSpec &out,
                      std::string &error) {
@@ -1390,18 +1472,6 @@ bool parseListOpSpec(JsonVal obj, LootFunctionNode::ListOpSpec &out,
   }
   return parseOptionalJsonInteger(src, "offset", out.offset, error) &&
          parseOptionalJsonInteger(src, "size", out.size, error);
-}
-
-std::string extractTextComponentString(JsonVal v) {
-  if (v.isString())
-    return v.asString();
-  if (v.isObject()) {
-    if (const JsonVal txt = v["text"]; txt.isString())
-      return txt.asString();
-    if (const JsonVal tr = v["translate"]; tr.isString())
-      return tr.asString();
-  }
-  return v.serialize();
 }
 
 std::uint8_t parseFireworkShapeId(std::string_view shape) {
@@ -1510,17 +1580,8 @@ bool parseConditionJson(JsonVal v, LootConditionNode &out,
       error = "entity_properties missing string 'entity'";
       return false;
     }
-    const std::string_view target = entNode.asStringView();
-    if (target == "this")
-      out.entityTarget = LootEntityTarget::This;
-    else if (target == "attacker")
-      out.entityTarget = LootEntityTarget::Attacker;
-    else if (target == "direct_attacker")
-      out.entityTarget = LootEntityTarget::DirectAttacker;
-    else if (target == "attacking_player")
-      out.entityTarget = LootEntityTarget::AttackingPlayer;
-    else {
-      error = "unsupported entity_properties target: " + std::string(target);
+    if (!parseEntityTargetString(entNode.asStringView(), out.entityTarget)) {
+      error = "unsupported entity_properties target: " + entNode.asString();
       return false;
     }
     if (const JsonVal predNode = v["predicate"]) {
@@ -1768,8 +1829,7 @@ nbt::Tag jsonToNbtTag(JsonVal v) {
     items.reserve(v.size());
     for (const JsonVal elem : v.items())
       items.push_back(jsonToNbtTag(elem));
-    const std::uint8_t elemType = items.empty() ? 0 : items.front().type();
-    return nbt::Tag::makeList(elemType, std::move(items));
+    return loot_detail::makeNbtList(std::move(items));
   }
   if (v.isObject()) {
     nbt::Tag t = nbt::Tag::makeCompound();
@@ -1906,26 +1966,10 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
     break;
   }
   case LootFunctionNode::Kind::CopyComponents: {
-    const JsonVal srcNode = v["source"];
-    if (!srcNode.isString()) {
-      error = "copy_components missing string 'source'";
+    if (!parseCopySource(v["source"], out, true)) {
+      error = "invalid copy_components source";
       return false;
     }
-    const std::string_view src = srcNode.asStringView();
-    if (src == "block_entity")
-      out.copySource = LootFunctionNode::CopySource::BlockEntity;
-    else if (src == "this")
-      out.copySource = LootFunctionNode::CopySource::This;
-    else if (src == "attacking_entity")
-      out.copySource = LootFunctionNode::CopySource::AttackingEntity;
-    else if (src == "direct_attacking_entity")
-      out.copySource = LootFunctionNode::CopySource::DirectAttackingEntity;
-    else if (src == "attacking_player")
-      out.copySource = LootFunctionNode::CopySource::LastDamagePlayer;
-    else if (src == "tool")
-      out.copySource = LootFunctionNode::CopySource::Tool;
-    else
-      out.copySource = LootFunctionNode::CopySource::Unsupported;
 
     auto readCompList = [&](const char *fieldName,
                             std::vector<std::string> &dst) -> bool {
@@ -1950,6 +1994,9 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
         !readCompList("exclude", out.excludeComponents)) {
       return false;
     }
+    // An empty filter matches no component IDs. The default vector means all.
+    if (v["include"] && out.includeComponents.empty())
+      out.includeComponents.emplace_back();
     break;
   }
   case LootFunctionNode::Kind::EnchantWithLevels: {
@@ -2028,12 +2075,18 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
       return false;
     }
     out.id = normalizeId(blkNode.asStringView());
+    const Block *block = findBlockByName(out.id);
+    if (!block) {
+      error = "unknown copy_state block: " + out.id;
+      return false;
+    }
     for (const JsonVal p : propsNode.items()) {
       if (!p.isString()) {
         error = "copy_state property name must be string";
         return false;
       }
-      out.copyProperties.push_back(p.asString());
+      if (const auto *property = block->stateDefinition().find(p.asStringView()))
+        out.copyProperties.push_back(property->name());
     }
     break;
   }
@@ -2094,19 +2147,19 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
                            ? LootFunctionNode::NameTarget::ItemName
                            : LootFunctionNode::NameTarget::CustomName;
     }
-    if (const JsonVal nNode = v["name"]) {
-      if (nNode.isString()) {
-        out.setNameText = nNode.asString();
-      } else if (nNode.isObject()) {
-        if (const JsonVal txt = nNode["text"]; txt.isString()) {
-          out.setNameText = txt.asString();
-        } else if (const JsonVal tr = nNode["translate"]; tr.isString()) {
-          out.setNameText = tr.asString();
-        } else {
-          out.setNameText = nNode.serialize();
-        }
+    if (const JsonVal name = v["name"]) {
+      if (!name.isString() && !name.isObject() && !name.isArray()) {
+        error = "set_name 'name' must be a text component";
+        return false;
       }
+      const char *component =
+          out.nameTarget == LootFunctionNode::NameTarget::ItemName
+              ? "minecraft:item_name"
+              : "minecraft:custom_name";
+      out.componentsToSet.emplace_back(component, jsonToNbtTag(name));
     }
+    if (!parseTextResolutionTarget(v["entity"], out, error))
+      return false;
     break;
   }
   case LootFunctionNode::Kind::SetOminousBottleAmplifier: {
@@ -2162,12 +2215,10 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
     break;
   }
   case LootFunctionNode::Kind::CopyName: {
-    const JsonVal srcNode = v["source"];
-    if (!srcNode.isString()) {
-      error = "copy_name missing string 'source'";
+    if (!parseCopySource(v["source"], out, false)) {
+      error = "invalid copy_name source";
       return false;
     }
-    out.copySource = parseCopySourceString(srcNode.asStringView());
     break;
   }
   case LootFunctionNode::Kind::SetLore: {
@@ -2176,9 +2227,19 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
       error = "set_lore missing array 'lore'";
       return false;
     }
-    for (const JsonVal line : loreNode.items())
-      out.loreLines.push_back(extractTextComponentString(line));
-    if (!parseListOpSpec(v, out.loreOp, error))
+    std::vector<nbt::Tag> lines;
+    lines.reserve(loreNode.size());
+    for (const JsonVal line : loreNode.items()) {
+      if (!line.isString() && !line.isObject() && !line.isArray()) {
+        error = "set_lore 'lore' entries must be text components";
+        return false;
+      }
+      lines.push_back(jsonToNbtTag(line));
+    }
+    out.componentsToSet.emplace_back("minecraft:lore",
+                                     loot_detail::makeNbtList(std::move(lines)));
+    if (!parseListOpSpec(v, out.loreOp, error) ||
+        !parseTextResolutionTarget(v["entity"], out, error))
       return false;
     break;
   }
@@ -2781,8 +2842,22 @@ bool LootTableRegistry::load(
   itemModifiers_.clear();
   packSmelting_.reset();
   overriddenRecipes_.clear();
+  instrumentTags_.emplace();
   diagnostics_ = {};
 
+  TagLoader::Definitions instrumentDefinitions;
+  std::set<std::string, std::less<>> instruments;
+  for (const auto &[id, holders] : vanillaInstrumentTags()) {
+    if (id == "minecraft:goat_horns") {
+      instrumentDefinitions[id] = {{"minecraft:regular_goat_horns", true},
+                                   {"minecraft:screaming_goat_horns", true}};
+      continue;
+    }
+    for (const auto &holder : holders) {
+      instruments.insert(holder);
+      instrumentDefinitions[id].push_back({holder});
+    }
+  }
   std::map<std::string, std::string, std::less<>> packRecipes;
   auto loadPackResource = [&](LootResourceKind kind, const std::string &id,
                               const std::string &json, const std::string &origin) {
@@ -2815,6 +2890,21 @@ bool LootTableRegistry::load(
     case LootResourceKind::Recipe:
       packRecipes[id] = json;
       return;
+    case LootResourceKind::Instrument:
+      instruments.insert(id);
+      return;
+    case LootResourceKind::InstrumentTag: {
+      bool replace = false;
+      std::vector<TagLoader::Entry> entries;
+      if (TagLoader::parseTagJson(json, replace, entries, error)) {
+        auto &definition = instrumentDefinitions[id];
+        if (replace)
+          definition.clear();
+        definition.insert(definition.end(), entries.begin(), entries.end());
+        return;
+      }
+      break;
+    }
     }
     ++diagnostics_.parseErrors;
     diagnostics_.errors.push_back(origin + ": " + error);
@@ -2886,12 +2976,14 @@ bool LootTableRegistry::load(
         if (!nsEntry.is_directory())
           continue;
         const std::string ns = nsEntry.path().filename().string();
-        static constexpr std::array<std::pair<const char *, LootResourceKind>, 4>
+        static constexpr std::array<std::pair<const char *, LootResourceKind>, 6>
             kDirs{{
                 {"loot_table", LootResourceKind::LootTable},
                 {"predicate", LootResourceKind::Predicate},
                 {"item_modifier", LootResourceKind::ItemModifier},
                 {"recipe", LootResourceKind::Recipe},
+                {"instrument", LootResourceKind::Instrument},
+                {"tags/instrument", LootResourceKind::InstrumentTag},
             }};
         for (const auto &[subDir, kind] : kDirs) {
           const auto base = nsEntry.path() / subDir;
@@ -2924,6 +3016,15 @@ bool LootTableRegistry::load(
       ++diagnostics_.parseErrors;
       diagnostics_.errors.push_back("data pack " + pack.string() + ": " +
                                     e.what());
+    }
+  }
+
+  std::set<std::string, std::less<>> activeInstrumentTags;
+  for (const auto &[id, entries] : instrumentDefinitions) {
+    if (!resolveInstrumentTag(id, instrumentDefinitions, instruments,
+                             activeInstrumentTags, *instrumentTags_)) {
+      ++diagnostics_.parseErrors;
+      diagnostics_.errors.push_back(id + ": unresolved instrument tag");
     }
   }
 
@@ -2994,6 +3095,14 @@ const CookingRecipe *LootTableRegistry::matchLootSmelting(
       consider(recipe);
   }
   return match;
+}
+
+std::span<const std::string>
+LootTableRegistry::instrumentTag(std::string_view id) const {
+  const auto &tags = instrumentTags_ ? *instrumentTags_ : vanillaInstrumentTags();
+  const auto found = tags.find(id);
+  return found == tags.end() ? std::span<const std::string>{}
+                             : std::span<const std::string>{found->second};
 }
 
 const LootTable *LootTableRegistry::find(std::string_view id) const {
