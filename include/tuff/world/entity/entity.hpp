@@ -537,8 +537,16 @@ public:
     return entityData_.get<std::optional<std::string>>(kDataCustomNameId);
   }
   virtual void setCustomName(std::optional<std::string> name) {
+    if (name.has_value())
+      customNameComponent_ = nbt::Tag::makeString(*name);
+    else
+      customNameComponent_.reset();
     entityData_.set(kDataCustomNameId, std::move(name));
   }
+  const std::optional<nbt::Tag> &customNameComponent() const noexcept {
+    return customNameComponent_;
+  }
+  void setCustomNameComponent(std::optional<nbt::Tag> component);
   bool isCustomNameVisible() const {
     return entityData_.get<bool>(kDataCustomNameVisibleId);
   }
@@ -874,6 +882,7 @@ private:
   std::vector<ShapeBox> entityColliders_;
   PortalProcessState portalProcess_{};
   std::optional<LeashData> leashData_;
+  std::optional<nbt::Tag> customNameComponent_;
 };
 
 inline constexpr Entity::MovementEmission Entity::MovementEmission::None{

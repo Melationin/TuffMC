@@ -610,6 +610,57 @@ void testCarvedPumpkinAndJackOLanternPatterns() {
   CG_CHECK(dynamic_cast<CopperGolem *>(world.entities.back().get()) != nullptr);
 }
 
+void testCompoundCustomNameRoundTrip() {
+  // S3B-P0-12 / S3D-P1-24: Compound minecraft:custom_name component preserved
+  // losslessly across CopperGolem <-> CopperGolemStatueBlockEntity.
+  World world;
+  world.setSeed(808);
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 12, 63, -8, 12);
+
+  const Pos statuePos{3, 64, 3};
+  world.setBlock(statuePos,
+                 Blocks::EXPOSED_COPPER_GOLEM_STATUE.defaultState()
+                     .with("facing", "south")
+                     .with("copper_golem_pose", "standing"),
+                 3);
+  auto statue = world.getBlockEntity<CopperGolemStatueBlockEntity>(statuePos);
+  CG_CHECK(statue != nullptr);
+
+  nbt::Tag styledName = nbt::Tag::makeCompound();
+  styledName.put("text", nbt::Tag::makeString("Copper"));
+  styledName.put("color", nbt::Tag::makeString("red"));
+
+  CopperGolem golem;
+  golem.setCustomNameComponent(styledName);
+  CG_CHECK(golem.customName().has_value() && *golem.customName() == "Copper");
+  CG_CHECK(golem.customNameComponent().has_value() &&
+           golem.customNameComponent()->isCompound());
+
+  statue->createStatue(golem);
+  const nbt::Tag saved = saveBlockEntityWithId(*statue);
+  const nbt::Tag *comps = saved.get("components");
+  CG_CHECK(comps != nullptr && comps->isCompound());
+  const nbt::Tag *savedName = comps->get("minecraft:custom_name");
+  CG_CHECK(savedName != nullptr && savedName->isCompound());
+  CG_CHECK(savedName->get("text") != nullptr &&
+           savedName->get("text")->asStringView() == "Copper");
+  CG_CHECK(savedName->get("color") != nullptr &&
+           savedName->get("color")->asStringView() == "red");
+
+  // Reload BE from NBT and restore golem -> compound component stays intact.
+  auto reloaded = blockEntityCast<CopperGolemStatueBlockEntity>(
+      loadBlockEntityFromNbt(saved, world.getBlock(statuePos)));
+  CG_CHECK(reloaded != nullptr);
+  auto restored = reloaded->removeStatue(world, statuePos, world.getBlock(statuePos));
+  CG_CHECK(restored != nullptr);
+  CG_CHECK(restored->customName().has_value() &&
+           *restored->customName() == "Copper");
+  CG_CHECK(restored->customNameComponent().has_value() &&
+           restored->customNameComponent()->isCompound());
+  CG_CHECK(restored->customNameComponent()->get("color") != nullptr &&
+           restored->customNameComponent()->get("color")->asStringView() == "red");
+}
+
 } // namespace
 
 int main() {
@@ -620,6 +671,7 @@ int main() {
   testChestSortingAi();
   testStatueBlockEntityAndAxeUnstatue();
   testCarvedPumpkinAndJackOLanternPatterns();
+  testCompoundCustomNameRoundTrip();
   std::cout << "todo_copper_golem_tests=ok" << std::endl;
   return 0;
 }

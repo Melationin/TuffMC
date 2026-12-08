@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff {
@@ -215,6 +216,86 @@ void World::blockEvent(Pos p, const BlockRef &block, int type, int data) {
 std::size_t World::blockEventCount() const { return blockEventQueue_->size(); }
 std::vector<BlockEvent> World::pendingBlockEvents() const {
   return blockEventQueue_->snapshot();
+}
+void World::clearBlockTicksAndEventsInBox(Pos minPos, Pos maxPos) {
+  const int loX = std::min(minPos.x, maxPos.x);
+  const int loY = std::min(minPos.y, maxPos.y);
+  const int loZ = std::min(minPos.z, maxPos.z);
+  const int hiX = std::max(minPos.x, maxPos.x);
+  const int hiY = std::max(minPos.y, maxPos.y);
+  const int hiZ = std::max(minPos.z, maxPos.z);
+  const auto isInside = [&](Pos p) noexcept {
+    return p.x >= loX && p.x <= hiX && p.y >= loY && p.y <= hiY &&
+           p.z >= loZ && p.z <= hiZ;
+  };
+
+  if (tickQueue_) {
+    const int minCx = chunkIndex(loX);
+    const int maxCx = chunkIndex(hiX);
+    const int minCz = chunkIndex(loZ);
+    const int maxCz = chunkIndex(hiZ);
+    for (int cx = minCx; cx <= maxCx; ++cx) {
+      for (int cz = minCz; cz <= maxCz; ++cz) {
+        const std::uint64_t key = chunkKey(cx, cz);
+        auto *containerPtr = tickQueue_->containers.find(key);
+        if (!containerPtr || !*containerPtr)
+          continue;
+        auto &container = **containerPtr;
+        const std::size_t before = container.heap.size();
+        if (before == 0)
+          continue;
+        std::erase_if(container.heap, [&](const QueuedTick<Block> &entry) {
+          return isInside(unpackTickPos(entry.packedPos));
+        });
+        if (container.heap.size() != before) {
+          std::make_heap(container.heap.begin(), container.heap.end(),
+                         QueuedDrainOrder<Block>{});
+          container.ticksPerPosition.clear();
+          for (const auto &entry : container.heap) {
+            container.ticksPerPosition.insert(
+                TickKey<Block>{entry.packedPos, entry.target});
+          }
+          if (const auto *newTop = container.peek()) {
+            tickQueue_->updateContainerScheduling(key, newTop->trigger);
+          } else {
+            tickQueue_->nextTickForContainer.erase(key);
+          }
+          if (observers().tickMutationObserver)
+            observers().tickMutationObserver({cx * 16, loY, cz * 16});
+        }
+      }
+    }
+    const std::size_t beforeRun = tickQueue_->toRunThisTick.size();
+    std::erase_if(tickQueue_->toRunThisTick,
+                  [&](const QueuedTick<Block> &entry) {
+                    return isInside(unpackTickPos(entry.packedPos));
+                  });
+    if (tickQueue_->toRunThisTick.size() != beforeRun &&
+        tickQueue_->toRunSetBuilt) {
+      tickQueue_->toRunSetBuilt = false;
+      tickQueue_->toRunThisTickSet.clear();
+    }
+  }
+
+  if (blockEventQueue_) {
+    for (auto it = blockEventQueue_->order.begin();
+         it != blockEventQueue_->order.end();) {
+      if (isInside(it->pos)) {
+        blockEventQueue_->index.erase(*it);
+        it = blockEventQueue_->order.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  std::erase_if(blockEventsToReschedule_,
+                [&](const BlockEvent &e) { return isInside(e.pos); });
+}
+const RecipeRegistry &World::recipes() const {
+  return recipeRegistry_ ? *recipeRegistry_ : defaultRecipeRegistry();
+}
+void World::setRecipes(std::shared_ptr<const RecipeRegistry> registry) {
+  recipeRegistry_ = std::move(registry);
 }
 void World::observerNotify(Pos p, const BlockState &s) {
   auto d = directionOf(s, Direction::South);

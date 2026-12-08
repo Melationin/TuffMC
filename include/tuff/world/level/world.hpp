@@ -37,6 +37,7 @@ class LivingEntity;
 class LootTableRegistry;
 struct NeighborUpdater;
 class PeriodicCleanupManager;
+class RecipeRegistry;
 class Raid;
 class Raids;
 class EndDragonFight;
@@ -222,6 +223,8 @@ public:
   void setLootTables(std::shared_ptr<const LootTableRegistry> registry);
   bool reloadLootTables(const std::vector<std::filesystem::path> &packs,
                         std::vector<std::string> *outErrors = nullptr);
+  const RecipeRegistry &recipes() const;
+  void setRecipes(std::shared_ptr<const RecipeRegistry> registry);
   RandomSequences &randomSequences() noexcept { return *randomSequences_; }
   const RandomSequences &randomSequences() const noexcept {
     return *randomSequences_;
@@ -376,6 +379,9 @@ public:
   void blockEvent(Pos pos, const BlockRef &block, int type, int data);
   std::size_t blockEventCount() const;
   std::vector<BlockEvent> pendingBlockEvents() const;
+  // Clears pending block ticks and queued block events inside [minPos, maxPos] inclusive
+  // (matches ServerLevel.getBlockTicks().clearArea + clearBlockEvents in StructureUtils.clearSpaceForStructure).
+  void clearBlockTicksAndEventsInBox(Pos minPos, Pos maxPos);
   GameEventDispatcher &gameEventDispatcher() noexcept {
     return *gameEventDispatcher_;
   }
@@ -718,6 +724,8 @@ public:
   bool noCollision(const Entity *source, const Aabb &box);
   bool clip(Vec3 from, Vec3 to);
   BlockHitResult clipBlock(Vec3 from, Vec3 to, bool fluidsOnly = false);
+  // Matches ClipContext.Block.VISUAL (transparent/glass blocks have empty visual shape).
+  BlockHitResult clipBlockVisual(Vec3 from, Vec3 to);
   BlockHitResult clipBlockIncludingBorder(Vec3 from, Vec3 to,
                                           bool fluidsOnly = false,
                                           const Entity *entity = nullptr);
@@ -1041,6 +1049,7 @@ private:
   std::shared_ptr<const BlockTagRegistry> blockTags_;
   std::uint64_t blockTagRevision_ = 0;
   std::shared_ptr<const LootTableRegistry> lootTables_;
+  std::shared_ptr<const RecipeRegistry> recipeRegistry_;
   std::shared_ptr<RandomSequences> randomSequences_;
   std::optional<std::int64_t> randomSequenceSeedOverride_;
   void executeNeighbor(Pos pos, const BlockState &state,

@@ -2231,6 +2231,120 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
 
 bool World::clip(Vec3 from, Vec3 to) { return clipBlock(from, to, false).hit; }
 
+BlockHitResult World::clipBlockVisual(Vec3 from, Vec3 to) {
+  // Matches ClipContext.Block.VISUAL -> BlockBehaviour.BlockStateBase.getVisualShape
+  // (ClipContext.java:59, TransparentBlock.java:25, IronBarsBlock.java:82,
+  // PowderSnowBlock.java:135, MudBlock.java:37, SoulSandBlock.java:37,
+  // SnowLayerBlock.java:62, FenceBlock.java:51).
+  auto &diag = diagnostics();
+  ++diag.clipCalls;
+  const double rawX = to.x - from.x;
+  const double rawY = to.y - from.y;
+  const double rawZ = to.z - from.z;
+  const double fromX = from.x - rawX * 1.0e-7;
+  const double fromY = from.y - rawY * 1.0e-7;
+  const double fromZ = from.z - rawZ * 1.0e-7;
+  const double toX = to.x + rawX * 1.0e-7;
+  const double toY = to.y + rawY * 1.0e-7;
+  const double toZ = to.z + rawZ * 1.0e-7;
+
+  static const VoxelShape kEmptyShape{};
+  static const VoxelShape kFullCubeShape{ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
+
+  const auto visualShapeAt = [&](Pos p, const BlockState &state,
+                                 VoxelShape &scratch) -> const VoxelShape & {
+    if (state.isAir())
+      return kEmptyShape;
+    const Block &block = state.block();
+    if (state.is(Blocks::GLASS) || state.is(Blocks::TINTED_GLASS) ||
+        isStainedGlass(block) || isCopperGrate(block) ||
+        isIronBarsBlock(state) || state.is(Blocks::POWDER_SNOW)) {
+      return kEmptyShape;
+    }
+    if (state.is(Blocks::MUD) || state.is(Blocks::SOUL_SAND))
+      return kFullCubeShape;
+    if (state.is(Blocks::SNOW)) {
+      const int layers = std::clamp(
+          static_cast<int>(propertyValue(state, PropertyKind::Layers, 1)), 1, 8);
+      scratch = {ShapeBox{0.0, 0.0, 0.0, 16.0, static_cast<double>(layers * 2), 16.0}};
+      return scratch;
+    }
+    if (block.isFence()) {
+      scratch = outlineShape(state);
+      return scratch;
+    }
+    return shapeAt(*this, p, state, scratch);
+  };
+
+  const auto hits = [&](int x, int y, int z) -> std::optional<BlockHitResult> {
+    ++diag.clipCells;
+    const Pos p{x, y, z};
+    const BlockState state = getBlock(p);
+    if (state.isAir())
+      return std::nullopt;
+    VoxelShape scratch;
+    const VoxelShape &shape = visualShapeAt(p, state, scratch);
+    std::optional<BoxHitInfo> best;
+    for (const auto &b : shape) {
+      if (auto info = clipSegmentBox(from, to, b.x0 / 16.0 + x, b.y0 / 16.0 + y,
+                                     b.z0 / 16.0 + z, b.x1 / 16.0 + x,
+                                     b.y1 / 16.0 + y, b.z1 / 16.0 + z)) {
+        if (!best.has_value() || info->t < best->t)
+          best = info;
+      }
+    }
+    if (!best.has_value())
+      return std::nullopt;
+    return BlockHitResult{true, p, best->face, best->location, best->t == 0.0};
+  };
+
+  int cellX = floorToInt(fromX);
+  int cellY = floorToInt(fromY);
+  int cellZ = floorToInt(fromZ);
+  if (auto r = hits(cellX, cellY, cellZ))
+    return *r;
+
+  const double dx = toX - fromX;
+  const double dy = toY - fromY;
+  const double dz = toZ - fromZ;
+  const int stepX = dx == 0.0 ? 0 : (dx > 0.0 ? 1 : -1);
+  const int stepY = dy == 0.0 ? 0 : (dy > 0.0 ? 1 : -1);
+  const int stepZ = dz == 0.0 ? 0 : (dz > 0.0 ? 1 : -1);
+  const double deltaX =
+      stepX == 0 ? std::numeric_limits<double>::max() : stepX / dx;
+  const double deltaY =
+      stepY == 0 ? std::numeric_limits<double>::max() : stepY / dy;
+  const double deltaZ =
+      stepZ == 0 ? std::numeric_limits<double>::max() : stepZ / dz;
+  const double fracX = fromX - std::floor(fromX);
+  const double fracY = fromY - std::floor(fromY);
+  const double fracZ = fromZ - std::floor(fromZ);
+  double nextX = deltaX * (stepX > 0 ? 1.0 - fracX : fracX);
+  double nextY = deltaY * (stepY > 0 ? 1.0 - fracY : fracY);
+  double nextZ = deltaZ * (stepZ > 0 ? 1.0 - fracZ : fracZ);
+
+  while (nextX <= 1.0 || nextY <= 1.0 || nextZ <= 1.0) {
+    if (nextX < nextY) {
+      if (nextX < nextZ) {
+        cellX += stepX;
+        nextX += deltaX;
+      } else {
+        cellZ += stepZ;
+        nextZ += deltaZ;
+      }
+    } else if (nextY < nextZ) {
+      cellY += stepY;
+      nextY += deltaY;
+    } else {
+      cellZ += stepZ;
+      nextZ += deltaZ;
+    }
+    if (auto r = hits(cellX, cellY, cellZ))
+      return *r;
+  }
+  return {};
+}
+
 BlockHitResult World::clipBlockIncludingBorder(Vec3 from, Vec3 to,
                                                bool fluidsOnly,
                                                const Entity *entity) {

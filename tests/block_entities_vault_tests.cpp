@@ -12,6 +12,7 @@
 #include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -613,6 +614,37 @@ void testRegistryFacts() {
   assert(data.rewardedPlayers.front() == (VaultUuid{5, 5, 5, 5}));
 }
 
+// 6. S3D-P1-13: Vault reward ejection spawns at Y + 1.075 with pickupDelay == 0
+//    and upward dispenser velocity.
+void testVaultUpwardDispenseSpawn() {
+  World world;
+  clearArea(world);
+  const Pos pos{6, 64, 6};
+  auto vault = placeVault(
+      world, pos,
+      Blocks::VAULT.defaultState().with(
+          PropertyKind::VaultState,
+          static_cast<std::uint8_t>(VaultState::Ejecting)));
+  vault->serverData.itemsToEject.push_back(itemStack("minecraft:diamond", 1));
+  vault->serverData.totalEjectionsNeeded = 1;
+  vault->serverData.stateUpdatingResumesAt = 0;
+
+  tickVault(world, pos);
+  bool verified = false;
+  for (const auto &e : world.entities) {
+    if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+        ie && !ie->isRemoved() && ie->item.is(Items::DIAMOND)) {
+      assert(std::fabs(ie->position.x - 6.5) < 1e-6);
+      assert(std::fabs(ie->position.y - 65.075) < 1e-6);
+      assert(std::fabs(ie->position.z - 6.5) < 1e-6);
+      assert(ie->pickupDelay == 0);
+      assert(ie->deltaMovement.y > 0.0);
+      verified = true;
+    }
+  }
+  assert(verified);
+}
+
 } // namespace
 
 int main() {
@@ -621,6 +653,7 @@ int main() {
   testOminousKey();
   testVaultP1Fixes();
   testRegistryFacts();
+  testVaultUpwardDispenseSpawn();
   std::cout << "block_entities_vault tests passed\n";
   return 0;
 }

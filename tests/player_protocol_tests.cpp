@@ -2725,6 +2725,102 @@ int main(int argc, char **argv) {
 
       world.observers().blockEventObserver = nullptr;
     }
+
+    // 8. S3D-P1-1: client_information textFilteringEnabled stored on Session &
+    // ServerPlayer and plumbed to sign editability + sign_update style selection.
+    {
+      auto sendClientInfo = [&](bool textFiltering) {
+        Writer info;
+        info.string("en_us");
+        info.u8(8);
+        info.varInt(0);
+        info.bool_(true);
+        info.u8(0x7F);
+        info.varInt(1);
+        info.bool_(textFiltering);
+        info.bool_(true);
+        info.varInt(0);
+        sessionA.receive(
+            frame(data.packet("play", "serverbound", "client_information"),
+                  info.data));
+      };
+
+      const int openSignEditorId =
+          data.packet("play", "clientbound", "open_sign_editor");
+      const int signUpdateId =
+          data.packet("play", "serverbound", "sign_update");
+      const Vec3 ppos = sessionA.playerPosition();
+      const Pos signPos{static_cast<int>(std::floor(ppos.x)),
+                        static_cast<int>(std::floor(ppos.y)),
+                        static_cast<int>(std::floor(ppos.z)) - 1};
+      // rotation=0 faces +Z (toward the player at z = signPos.z + 1).
+      world.setBlock(
+          signPos, Blocks::OAK_SIGN.defaultState().with("rotation", "0"), 3);
+      auto sign = world.getBlockEntity<SignBlockEntity>(signPos);
+      assert(sign != nullptr);
+
+      // Raw line is non-plain (translate), filtered line is plain text with aqua style.
+      nbt::Tag rawNonPlain = nbt::Tag::makeCompound();
+      rawNonPlain.put("translate", nbt::Tag::makeString("demo.locked"));
+      nbt::Tag filteredPlain = nbt::Tag::makeCompound();
+      filteredPlain.put("text", nbt::Tag::makeString("Visible"));
+      filteredPlain.put("color", nbt::Tag::makeString("aqua"));
+      sign->frontText.messages[0] = rawNonPlain;
+      sign->frontText.filteredMessages[0] = filteredPlain;
+
+      // Empty hand, creative mode.
+      sessionA.setGameMode(1);
+      setCreativeSlotHelper(sessionA, data, 36, "minecraft:air", 0);
+
+      // With textFilteringEnabled=false, raw non-plain text blocks opening the editor.
+      sendClientInfo(false);
+      assert(!sessionA.textFilteringEnabled());
+      assert(!sessionA.playerEntity()->isTextFilteringEnabled());
+      (void)drainPackets(sessionA);
+      sendUseItemOn(sessionA, data, signPos, Direction::South, 0, 65);
+      bool sawOpenEditor = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == openSignEditorId)
+          sawOpenEditor = true;
+      }
+      assert(!sawOpenEditor);
+
+      // With textFilteringEnabled=true, filtered plain text allows opening the editor
+      // and sign_update preserves the filtered line's style ("aqua").
+      sendClientInfo(true);
+      assert(sessionA.textFilteringEnabled());
+      assert(sessionA.playerEntity()->isTextFilteringEnabled());
+      (void)drainPackets(sessionA);
+      sendUseItemOn(sessionA, data, signPos, Direction::South, 0, 66);
+      sawOpenEditor = false;
+      for (const auto &p : drainPackets(sessionA)) {
+        if (p.id == openSignEditorId)
+          sawOpenEditor = true;
+      }
+      assert(sawOpenEditor);
+      assert(sign->playerWhoMayEdit.has_value());
+
+      Writer upd;
+      upd.position(signPos);
+      upd.bool_(true);
+      upd.string("FilteredEdit");
+      upd.string("");
+      upd.string("");
+      upd.string("");
+      sessionA.receive(frame(signUpdateId, upd.data));
+      assert(!sign->playerWhoMayEdit.has_value());
+      assert(sign->frontText.messages[0].isCompound());
+      assert(sign->frontText.messages[0].get("text")->asStringView() ==
+             "FilteredEdit");
+      assert(sign->frontText.messages[0].get("color")->asStringView() == "aqua");
+      assert(sign->frontText.filteredMessages[0] == sign->frontText.messages[0]);
+
+      // Reset client_information back to false.
+      sendClientInfo(false);
+      assert(!sessionA.textFilteringEnabled());
+      assert(!sessionA.playerEntity()->isTextFilteringEnabled());
+      world.setBlock(signPos, Blocks::AIR.defaultState(), 3);
+    }
     sessions.clear();
   }
 

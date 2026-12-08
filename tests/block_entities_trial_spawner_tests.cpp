@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -433,7 +434,7 @@ void testFullStateMachine() {
   tickOnce(world, pos, *spawner);
   assert(world.gameTime() == encounterEnd + 60);
   assert(spawner->registeredPlayers.empty());
-  // 奖励物品必须真的作为 ItemEntity 生成在刷怪笼上方 `pos + (0.5, 1.1, 0.5)`。
+  // 奖励物品必须真的作为 ItemEntity 生成在刷怪笼上方 `pos + (0.5, 1.075, 0.5)`。
   bool ejected = false;
   for (const auto &entity : world.entities) {
     if (!entity || entity->isRemoved() || !entity->isItemEntity())
@@ -773,6 +774,154 @@ void testTrialSpawnerP1Fixes() {
   }
 }
 
+void testTrialSpawnerBatchR2Fixes() {
+  // 1. S3D-P0-3: Saturating Java (int) Math.floor(...) conversion.
+  {
+    TrialSpawnerConfig cfg;
+    cfg.totalMobs = std::numeric_limits<float>::quiet_NaN();
+    cfg.totalMobsAddedPerPlayer = 0.0f;
+    assert(cfg.calculateTargetTotalMobs(0) == 0);
+
+    cfg.totalMobs = 1e30f;
+    assert(cfg.calculateTargetTotalMobs(0) ==
+           std::numeric_limits<int>::max());
+
+    cfg.totalMobs = -1e30f;
+    assert(cfg.calculateTargetTotalMobs(0) ==
+           std::numeric_limits<int>::min());
+
+    cfg.totalMobs = 1.0f;
+    cfg.totalMobsAddedPerPlayer = 1e30f;
+    assert(cfg.calculateTargetTotalMobs(5) ==
+           std::numeric_limits<int>::max());
+
+    cfg.simultaneousMobs = -0.25f;
+    cfg.simultaneousMobsAddedPerPlayer = 0.0f;
+    assert(cfg.calculateTargetSimultaneousMobs(0) == -1);
+    cfg.simultaneousMobs = std::numeric_limits<float>::quiet_NaN();
+    assert(cfg.calculateTargetSimultaneousMobs(3) == 0);
+  }
+
+  // 2. S3D-P1-11: World::clipBlockVisual + Trial Spawner sees through glass.
+  {
+    World world;
+    clearArea(world);
+    // Visual clip passes through glass/stained glass/copper grate/iron bars/powder snow,
+    // but hits stone/mud/soul_sand.
+    const Pos wallPos{8, 64, 6};
+    for (const Block *transparent :
+         {&Blocks::GLASS, &Blocks::RED_STAINED_GLASS, &Blocks::COPPER_GRATE,
+          &Blocks::IRON_BARS, &Blocks::GLASS_PANE, &Blocks::POWDER_SNOW}) {
+      world.rawSetBlock(wallPos, transparent->defaultState());
+      const BlockHitResult hit =
+          world.clipBlockVisual(Vec3{8.5, 64.5, 4.5}, Vec3{8.5, 64.5, 8.5});
+      assert(!hit.hit);
+    }
+    for (const Block *opaque :
+         {&Blocks::STONE, &Blocks::MUD, &Blocks::SOUL_SAND}) {
+      world.rawSetBlock(wallPos, opaque->defaultState());
+      const BlockHitResult hit =
+          world.clipBlockVisual(Vec3{8.5, 64.5, 4.5}, Vec3{8.5, 64.5, 8.5});
+      assert(hit.hit && hit.pos == wallPos);
+    }
+
+    // Trial Spawner detects player through a full glass wall.
+    World glassWorld;
+    clearArea(glassWorld);
+    const Pos spawnerPos{8, 64, 8};
+    auto spawner = placeTrialSpawner(glassWorld, spawnerPos);
+    spawner->overrideEntityToSpawn("minecraft:zombie");
+    spawner->requiredPlayerRange = 6;
+    for (int y = 63; y <= 67; ++y)
+      for (int z = 6; z <= 10; ++z)
+        glassWorld.rawSetBlock(Pos{10, y, z}, Blocks::GLASS.defaultState());
+    auto behindGlass = spawnSurvivalPlayer(glassWorld, Vec3{12.5, 64.0, 8.5});
+    assert(behindGlass != nullptr);
+    for (int i = 0;
+         i < 25 && stateAt(glassWorld, spawnerPos) != TrialSpawnerState::Active;
+         ++i) {
+      tickOnce(glassWorld, spawnerPos, *spawner);
+    }
+    assert(stateAt(glassWorld, spawnerPos) == TrialSpawnerState::Active);
+    assert(spawner->registeredPlayers.size() == 1);
+  }
+
+  // 3. S3D-P1-12: Default/missing ominous_config uses regular default loot tables,
+  //    while built-in ominous presets still use ominous loot tables.
+  {
+    const TrialSpawnerConfig ominousDefault = TrialSpawnerConfig::defaults(true);
+    assert(ominousDefault.lootTablesToEject.size() == 2);
+    assert(ominousDefault.lootTablesToEject[0].id ==
+           "minecraft:spawners/trial_chamber/consumables");
+    assert(ominousDefault.lootTablesToEject[1].id ==
+           "minecraft:spawners/trial_chamber/key");
+
+    const TrialSpawnerConfig inlineOminous =
+        TrialSpawnerConfig::fromTag(nbt::Tag::makeCompound(), true);
+    assert(inlineOminous.lootTablesToEject.size() == 2);
+    assert(inlineOminous.lootTablesToEject[0].id ==
+           "minecraft:spawners/trial_chamber/consumables");
+
+    // Built-in ominous preset string resolves to ominous loot tables.
+    nbt::Tag presetTag = nbt::Tag::makeCompound();
+    presetTag.put("id", nbt::Tag::makeString("minecraft:trial_spawner"));
+    presetTag.put("ominous_config",
+                  nbt::Tag::makeString(
+                      "minecraft:trial_chamber/melee/zombie/ominous"));
+    auto presetBe = blockEntityCast<TrialSpawnerBlockEntity>(
+        loadBlockEntityFromNbt(presetTag, Blocks::TRIAL_SPAWNER.defaultState()));
+    assert(presetBe != nullptr);
+    assert(presetBe->ominousConfig.lootTablesToEject.size() == 2);
+    assert(presetBe->ominousConfig.lootTablesToEject[0].id ==
+           "minecraft:spawners/ominous/trial_chamber/key");
+    assert(presetBe->ominousConfig.lootTablesToEject[1].id ==
+           "minecraft:spawners/ominous/trial_chamber/consumables");
+  }
+
+  // 4. S3D-P1-13: Reward ejection spawns at Y + 1.075, pickupDelay == 0, upward vel.
+  {
+    auto registry = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(registry->loadSingleJson(
+        "test:trial_upward",
+        R"({"type":"minecraft:empty","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]})",
+        err));
+    World world;
+    world.setLootTables(registry);
+    clearArea(world);
+    const Pos pos{8, 64, 8};
+    world.rawSetBlock(
+        pos, Blocks::TRIAL_SPAWNER.defaultState().with(
+                 PropertyKind::TrialSpawnerState,
+                 static_cast<std::uint8_t>(TrialSpawnerState::EjectingReward)));
+    auto be = blockEntityTypeDesc(BlockEntityType::TrialSpawner)
+                  .create(pos, world.getBlock(pos));
+    world.setBlockEntity(be);
+    auto spawner = world.getBlockEntity<TrialSpawnerBlockEntity>(pos);
+    assert(spawner != nullptr);
+    spawner->registeredPlayers.push_back(std::array<std::int32_t, 4>{1, 2, 3, 4});
+    spawner->ejectingLootTable = "test:trial_upward";
+    spawner->cooldownEndsAt = 0;
+    world.setGameTime(0);
+    blockEntityTypeDesc(BlockEntityType::TrialSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *spawner);
+
+    bool verified = false;
+    for (const auto &e : world.entities) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+          ie && !ie->isRemoved() && ie->item.is(Items::EMERALD)) {
+        assert(std::fabs(ie->position.x - 8.5) < 1e-6);
+        assert(std::fabs(ie->position.y - 65.075) < 1e-6);
+        assert(std::fabs(ie->position.z - 8.5) < 1e-6);
+        assert(ie->pickupDelay == 0);
+        assert(ie->deltaMovement.y > 0.0);
+        verified = true;
+      }
+    }
+    assert(verified);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -782,6 +931,7 @@ int main() {
   testOminousFlow();
   testNotSkeletonType();
   testTrialSpawnerP1Fixes();
+  testTrialSpawnerBatchR2Fixes();
   std::cout << "block_entities_trial_spawner_tests passed\n";
   return 0;
 }

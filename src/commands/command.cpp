@@ -355,16 +355,20 @@ std::vector<std::string> timelineSuggestions(const Source &source,
 
 int timeSetMarker(const Context &context, Source &source,
                   const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
     return unknownClock ? -1 : 0;
   const std::string &id = cmd.getString("timemarker");
   const WorldClockState *existing = context.worldClocks->findClock(*clockId);
-  if (!existing)
+  if (!existing) {
+    source.hadFailure = true;
     return -1;
+  }
   if (const MarkerDefinition *marker = markerById(id, *clockId)) {
     WorldClockState state = *existing;
     state.totalTicks = moveToMarker(state.totalTicks, *marker);
@@ -389,8 +393,10 @@ int timeSetMarker(const Context &context, Source &source,
 
 int timeQueryTimeline(const Context &context, Source &source,
                       const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
@@ -412,8 +418,10 @@ int timeQueryTimeline(const Context &context, Source &source,
 
 int timeQueryTimelineRepetitions(const Context &context, Source &source,
                                  const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
@@ -442,8 +450,10 @@ int timeQueryTimelineRepetitions(const Context &context, Source &source,
 
 int timeQueryGameTime(const Context &context, Source &source) {
   World *target = context.world ? context.world : source.world;
-  if (!target)
+  if (!target) {
+    source.hadFailure = true;
     return 0;
+  }
   const std::int64_t time = target->gameTime();
   source.success("commands.time.query.gametime", {std::to_string(time)});
   return wrapTime(time);
@@ -451,8 +461,10 @@ int timeQueryGameTime(const Context &context, Source &source) {
 
 int timeQuery(const Context &context, Source &source,
               const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
@@ -465,15 +477,19 @@ int timeQuery(const Context &context, Source &source,
 }
 
 int timeSet(const Context &context, Source &source, const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
     return unknownClock ? -1 : 0;
   const WorldClockState *existing = context.worldClocks->findClock(*clockId);
-  if (!existing)
+  if (!existing) {
+    source.hadFailure = true;
     return -1;
+  }
   WorldClockState state = *existing;
   const int ticks = cmd.getInt("time");
   state.totalTicks = ticks;
@@ -486,15 +502,19 @@ int timeSet(const Context &context, Source &source, const CommandContext &cmd) {
 }
 
 int timeAdd(const Context &context, Source &source, const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
     return unknownClock ? -1 : 0;
   const WorldClockState *existing = context.worldClocks->findClock(*clockId);
-  if (!existing)
+  if (!existing) {
+    source.hadFailure = true;
     return -1;
+  }
   WorldClockState state = *existing;
   const int delta = cmd.getInt("time");
   state.totalTicks = static_cast<std::int64_t>(
@@ -511,15 +531,19 @@ int timeAdd(const Context &context, Source &source, const CommandContext &cmd) {
 
 int timePause(const Context &context, Source &source, const CommandContext &cmd,
               bool paused) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
     return unknownClock ? -1 : 0;
   const WorldClockState *existing = context.worldClocks->findClock(*clockId);
-  if (!existing)
+  if (!existing) {
+    source.hadFailure = true;
     return -1;
+  }
   WorldClockState state = *existing;
   state.paused = paused;
   (void)context.worldClocks->setClock(*clockId, state);
@@ -554,15 +578,19 @@ std::string floatText(float value) {
 
 int timeRate(const Context &context, Source &source,
              const CommandContext &cmd) {
-  if (!context.worldClocks)
+  if (!context.worldClocks) {
+    source.hadFailure = true;
     return 0;
+  }
   bool unknownClock = false;
   const auto clockId = resolveClockId(context, source, cmd, &unknownClock);
   if (!clockId)
     return unknownClock ? -1 : 0;
   const WorldClockState *existing = context.worldClocks->findClock(*clockId);
-  if (!existing)
+  if (!existing) {
+    source.hadFailure = true;
     return -1;
+  }
   WorldClockState state = *existing;
   state.rate = cmd.getFloat("rate");
   (void)context.worldClocks->setClock(*clockId, state);

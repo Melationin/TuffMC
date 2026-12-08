@@ -68,32 +68,31 @@ void Session::handleSetCommandBlockPacket(Reader &in) {
           .with("facing", directionName(facing))
           .with(PropertyKind::Conditional,
                 static_cast<std::uint8_t>(packet.conditional ? 1 : 0));
+  // 对应 ServerGamePacketListenerImpl.handleSetCommandBlock (623-653)：
+  // 切换方块变体或 conditional 时保留原活体 CommandBlockEntity，避免丢失
+  // powered / lastExecution 等运行状态。
+  std::shared_ptr<CommandBlockEntity> original = be;
   if (!(next == current)) {
     world_->setBlock(packet.pos, next, 2);
-    // Level.setBlock 可能重建方块实体；重新取一次，保证写入的是当前实例。
-    auto refreshed = commandBlockEntityAt(*world_, packet.pos);
-    if (refreshed) {
-      refreshed->cachedState = next;
-      be = refreshed;
-    }
+    original->pos = packet.pos;
+    original->cachedState = next;
+    original->removed = false;
+    world_->setBlockEntity(original);
   }
 
   // BaseCommandBlock.setCommand：命令文本与成功计数一起更新。
-  be->command = packet.command;
-  be->successCount = 0;
-  be->trackOutput = packet.trackOutput;
+  original->command = packet.command;
+  original->successCount = 0;
+  original->trackOutput = packet.trackOutput;
   if (!packet.trackOutput)
-    be->lastOutput.reset();
-  be->setAutomatic(*world_, packet.pos, packet.automatic);
-  // CommandBlockEntity.onModeSwitch：切到 AUTO 且已通电/自动时补排 1 刻。
-  if (oldMode != packet.mode && be->mode(*world_, packet.pos) ==
-                                     CommandBlockMode::Auto &&
-      (be->powered || be->automatic)) {
-    be->markConditionMet(*world_, packet.pos);
-    world_->scheduleTick(packet.pos, BlockRef(world_->getBlock(packet.pos).block()),
-                         1);
+    original->lastOutput.reset();
+  original->setAutomatic(*world_, packet.pos, packet.automatic);
+  if (oldMode != packet.mode) {
+    original->onModeSwitch(*world_, packet.pos);
   }
   storageSetChanged(*world_, packet.pos, BlockEntityType::CommandBlock);
+  if (world_->rules.commandBlocksWork)
+    sendBlockUpdate(packet.pos);
 }
 
 } // namespace tuff::net

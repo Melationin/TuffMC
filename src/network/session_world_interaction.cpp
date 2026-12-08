@@ -973,8 +973,19 @@ void Session::useItemOn(Reader &in) {
       return rem.empty();
     };
     const BlockEntityType oldBeType = old.block().blockEntityType();
+    const bool filteredText =
+        playerEntity_ ? playerEntity_->isTextFilteringEnabled()
+                      : textFilteringEnabled_;
+    const bool chainWallHangingSign =
+        oldBeType == BlockEntityType::HangingSign &&
+        wallHangingSignShouldChain(*world_, clicked, old, playerEntity_.get(),
+                                   held, face, filteredText);
     bool usedItemOn = false;
-    if (oldBeType == BlockEntityType::Shelf) {
+    if (chainWallHangingSign) {
+      // WallHangingSignBlock.useItemOn returns InteractionResult.PASS directly
+      // (bypassing both SignBlock.useItemOn and SignBlock.useWithoutItem) so
+      // block placement chains another hanging sign.
+    } else if (oldBeType == BlockEntityType::Shelf) {
       usedItemOn =
           shelfUseItemOnHand(*world_, clicked, old, useCtx, hand == 1);
     } else if (oldBeType == BlockEntityType::Beehive) {
@@ -1009,7 +1020,8 @@ void Session::useItemOn(Reader &in) {
     InteractionOutcome blockItemOutcome = InteractionOutcome::TryWithEmptyHand;
     if (usedItemOn) {
       blockItemOutcome = InteractionOutcome::Success;
-    } else if ((old.is(Blocks::NOTE_BLOCK) && face == Direction::Up &&
+    } else if (chainWallHangingSign ||
+               (old.is(Blocks::NOTE_BLOCK) && face == Direction::Up &&
                 held.item() &&
                 itemHasTag(*held.item(), "minecraft:noteblock_top_instruments")
                     .value_or(false)) ||
@@ -1054,7 +1066,7 @@ void Session::useItemOn(Reader &in) {
         const Vec3 playerPos =
             playerEntity_ ? playerEntity_->position : position_;
         const bool isFront = signIsFacingFront(clicked, old, playerPos);
-        if (!signHasClickCommands(*signBeforeUse, isFront))
+        if (!signHasClickCommands(*signBeforeUse, isFront, filteredText))
           callUseWithoutItem = false;
       }
     }
@@ -1221,95 +1233,60 @@ void Session::useItemOn(Reader &in) {
           }
         }
         if (valid && !isAirState(state)) {
-          state = applyItemBlockStateComponent(held, state);
           const int placeFlags = state.block().isBed() ? 26 : 11;
           if (world_->setBlock(placeTarget, state, placeFlags)) {
-            const BlockState installed = world_->getBlock(placeTarget);
+            BlockState installed = world_->getBlock(placeTarget);
             if (installed.sameBlock(state)) {
-              if (SignBlockEntity::matchesType(
-                      installed.block().blockEntityType())) {
-                const bool hasBlockEntityData =
-                    held.components &&
-                    held.components->extraComponents.find(
-                        "minecraft:block_entity_data") !=
-                        held.components->extraComponents.end();
-                if (!hasBlockEntityData) {
-                  if (auto sign =
-                          world_->getBlockEntity<SignBlockEntity>(placeTarget)) {
-                    if (playerEntity_)
-                      sign->playerWhoMayEdit = playerEntity_->uuid;
-                    trackSignEditor(*world_, sign);
-                    sendSignEditorPacket(placeTarget, true);
-                  }
-                }
+              // 1. BlockItem.updateBlockStateFromTag (BlockItem.java:70,118-130)
+              BlockState modified = applyBlockStateComponent(installed, held);
+              if (modified != installed) {
+                world_->setBlock(placeTarget, modified, 2);
+                installed = modified;
               }
-              if (installed.is(Blocks::LECTERN) && creativeMode &&
-                  held.components) {
-                if (auto it = held.components->extraComponents.find(
-                        "minecraft:block_entity_data");
-                    it != held.components->extraComponents.end() &&
-                    it->second.isCompound()) {
-                  if (const nbt::Tag *bookTag = it->second.get("Book")) {
-                    if (auto book = decodeItemStackNbt(*bookTag);
-                        book && !book->empty()) {
-                      world_->ensureBlockEntity(placeTarget, installed);
-                      if (auto lectern =
-                              lecternEntityAt(*world_, placeTarget)) {
-                        lectern->setBook(*book);
-                        if (const nbt::Tag *pageTag = it->second.get("Page");
-                            pageTag && pageTag->isInteger()) {
-                          lectern->page = std::clamp(
-                              static_cast<int>(pageTag->asNumber()), 0,
-                              std::max(0, lectern->pageCount() - 1));
-                        }
-                        const BlockState curState =
-                            world_->getBlock(placeTarget);
-                        if (propertyValue(curState, PropertyKind::HasBook, 0) ==
-                            0) {
-                          world_->setBlock(
-                              placeTarget,
-                              curState.with(PropertyKind::HasBook,
-                                            std::uint8_t{1}),
-                              3);
-                        }
-                        storageSetChanged(*world_, placeTarget,
-                                          BlockEntityType::Lectern);
-                      }
-                    }
-                  }
-                }
-              }
-              if (installed.is(Blocks::STRUCTURE_BLOCK) && playerEntity_) {
-                world_->ensureBlockEntity(placeTarget, installed);
-                if (auto sb = structureBlockEntityAt(*world_, placeTarget)) {
-                  sb->author = playerEntity_->username;
-                  storageSetChanged(*world_, placeTarget,
-                                    BlockEntityType::StructureBlock);
-                }
-              }
-              if (installed.block().blockEntityType() ==
-                      BlockEntityType::CommandBlock &&
-                  canUseGameMasterBlocks() && held.components) {
-                if (auto it = held.components->extraComponents.find(
-                        "minecraft:block_entity_data");
-                    it != held.components->extraComponents.end() &&
-                    it->second.isCompound()) {
-                  nbt::Tag patchTag = it->second;
-                  patchTag.put("id",
-                               nbt::Tag::makeString("minecraft:command_block"));
-                  patchTag.put("x", nbt::Tag::makeInt(placeTarget.x));
-                  patchTag.put("y", nbt::Tag::makeInt(placeTarget.y));
-                  patchTag.put("z", nbt::Tag::makeInt(placeTarget.z));
-                  if (auto loaded =
-                          loadBlockEntityFromNbt(patchTag, installed)) {
-                    world_->setBlockEntity(std::move(loaded));
-                    if (auto cmd = commandBlockEntityAt(*world_, placeTarget))
-                      cmd->setAutomatic(*world_, placeTarget, cmd->automatic);
-                  }
-                }
-              }
+              // 2. BlockItem.updateCustomBlockEntityTag (BlockItem.java:71,146-168)
               const BlockEntityType beType =
                   blockEntityTypeForBlock(installed);
+              const bool wasAutoCmd =
+                  beType == BlockEntityType::CommandBlock &&
+                  commandBlockEntityAt(*world_, placeTarget) &&
+                  commandBlockEntityAt(*world_, placeTarget)->automatic;
+              const bool loadedCustomBeData = applyTypedBlockEntityData(
+                  *world_, placeTarget, installed, held,
+                  canUseGameMasterBlocks());
+              if (loadedCustomBeData &&
+                  beType == BlockEntityType::CommandBlock) {
+                if (auto cmd = commandBlockEntityAt(*world_, placeTarget)) {
+                  const bool nextAuto = cmd->automatic;
+                  cmd->automatic = wasAutoCmd;
+                  cmd->setAutomatic(*world_, placeTarget, nextAuto);
+                }
+              }
+              // SignItem.updateCustomBlockEntityTag (SignItem.java:22-36):
+              // open the sign editor iff updateCustomBlockEntityTag returns false.
+              if (SignBlockEntity::matchesType(beType) && !loadedCustomBeData) {
+                if (auto sign =
+                        world_->getBlockEntity<SignBlockEntity>(placeTarget)) {
+                  if (playerEntity_)
+                    sign->playerWhoMayEdit = playerEntity_->uuid;
+                  trackSignEditor(*world_, sign);
+                  sendSignEditorPacket(placeTarget, true);
+                }
+              }
+              if (loadedCustomBeData && installed.is(Blocks::LECTERN)) {
+                if (auto lectern = lecternEntityAt(*world_, placeTarget);
+                    lectern && lectern->hasBook()) {
+                  lectern->resolveBookInWorld(*world_, placeTarget,
+                                              playerEntity_.get());
+                  if (propertyValue(installed, PropertyKind::HasBook, 0) == 0) {
+                    installed =
+                        installed.with(PropertyKind::HasBook, std::uint8_t{1});
+                    world_->setBlock(placeTarget, installed, 2);
+                  }
+                  storageSetChanged(*world_, placeTarget,
+                                    BlockEntityType::Lectern);
+                }
+              }
+              // 3. BlockItem.updateBlockEntityComponents (BlockItem.java:72,98-104)
               if (beType != BlockEntityType::Unknown && held.components &&
                   !held.components->empty()) {
                 if (isContainerBlockEntityType(beType))
@@ -1322,6 +1299,12 @@ void Session::useItemOn(Reader &in) {
                           blockEntityCast<ContainerBlockEntity>(be.get())) {
                     cont->setChanged(*world_);
                     world_->notifyBlockEntityUpdate(placeTarget);
+                  } else if (auto *beehive =
+                                 blockEntityCast<BeehiveBlockEntity>(
+                                     be.get())) {
+                    // BeehiveBlockEntity.setChanged (BeehiveBlockEntity.java:95-114):
+                    // evacuates bees immediately if FireBlock is in 3x3x3 neighborhood.
+                    beehive->setChanged(*world_, placeTarget);
                   } else {
                     storageSetChanged(*world_, placeTarget, be->type);
                   }
@@ -1348,6 +1331,29 @@ void Session::useItemOn(Reader &in) {
                     storageSetChanged(*world_, placeTarget,
                                       BlockEntityType::DecoratedPot);
                   }
+                }
+              }
+              // 4. Block.setPlacedBy (BlockItem.java:73)
+              // JukeboxBlock.setPlacedBy (JukeboxBlock.java:45-50)
+              if (installed.is(Blocks::JUKEBOX)) {
+                if (auto jb = jukeboxEntityAt(*world_, placeTarget);
+                    jb && !jb->item.empty()) {
+                  if (propertyValue(installed, PropertyKind::HasRecord, 0) == 0) {
+                    installed = installed.with("has_record", "true");
+                    world_->setBlock(placeTarget, installed, 2);
+                  }
+                  jb->cachedState = installed;
+                  storageSetChanged(*world_, placeTarget,
+                                    BlockEntityType::Jukebox);
+                }
+              }
+              // StructureBlock.setPlacedBy (StructureBlock.java:53-62)
+              if (installed.is(Blocks::STRUCTURE_BLOCK) && playerEntity_) {
+                world_->ensureBlockEntity(placeTarget, installed);
+                if (auto sb = structureBlockEntityAt(*world_, placeTarget)) {
+                  sb->author = playerEntity_->username;
+                  storageSetChanged(*world_, placeTarget,
+                                    BlockEntityType::StructureBlock);
                 }
               }
               installed.block().setPlacedBy(*world_, placeTarget, installed);

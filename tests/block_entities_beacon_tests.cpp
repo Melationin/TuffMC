@@ -736,6 +736,68 @@ void testBeaconMenuNoServerTierRestriction(const ProtocolData &data) {
           "payment consumed after filterEffect clears effects");
 }
 
+void testConstructBeaconCriterion() {
+  // S3D-P1-3: Beacon activation triggers CONSTRUCT_BEACON for ServerPlayers
+  // inside AABB(x, y, z, x, y - 4, z).inflate(10.0, 5.0, 10.0).
+  {
+    World world;
+    buildChunkFloor(world);
+    const Pos pos{4, 64, 4};
+    setIronLayer(world, 63, 1);
+    world.primeHeightmaps(0, 0);
+    world.setGameTime(0);
+    auto beacon = makeBeacon(world, pos);
+
+    auto inside = addPlayer(world, {8, 64, 4}, "InsideBuilder");
+    auto outside = addPlayer(world, {20, 64, 4}, "OutsideBuilder");
+    int insideLevel = -1;
+    int outsideLevel = -1;
+    inside->onConstructBeacon = [&](int lv) { insideLevel = lv; };
+    outside->onConstructBeacon = [&](int lv) { outsideLevel = lv; };
+
+    tickBeacon(world, beacon, pos);
+    require(beacon->levels == 1, "level-1 beacon activated");
+    require(insideLevel == 1, "inside player receives onConstructBeacon(1)");
+    require(outsideLevel == -1, "outside player does not receive trigger");
+    auto it = inside->advancements.find("minecraft:nether/create_beacon");
+    require(it != inside->advancements.end() && it->second.done &&
+                it->second.obtainedCriteria.count("beacon") == 1,
+            "inside player granted minecraft:nether/create_beacon");
+    require(inside->advancements.find("minecraft:nether/create_full_beacon") ==
+                inside->advancements.end(),
+            "level-1 beacon does not grant create_full_beacon");
+    require(outside->advancements.find("minecraft:nether/create_beacon") ==
+                outside->advancements.end(),
+            "outside player not granted create_beacon");
+  }
+
+  // Level-4 activation grants both create_beacon and create_full_beacon.
+  {
+    World world;
+    buildChunkFloor(world);
+    const Pos pos{4, 64, 4};
+    for (int step = 1; step <= 4; ++step)
+      setIronLayer(world, 64 - step, step);
+    world.primeHeightmaps(0, 0);
+    world.setGameTime(0);
+    auto beacon = makeBeacon(world, pos);
+
+    auto inside = addPlayer(world, {4, 60, 4}, "FullBuilder");
+    int fullLevel = -1;
+    inside->onConstructBeacon = [&](int lv) { fullLevel = lv; };
+
+    tickBeacon(world, beacon, pos);
+    require(beacon->levels == 4, "level-4 beacon activated");
+    require(fullLevel == 4, "inside player receives onConstructBeacon(4)");
+    auto it1 = inside->advancements.find("minecraft:nether/create_beacon");
+    auto it4 = inside->advancements.find("minecraft:nether/create_full_beacon");
+    require(it1 != inside->advancements.end() && it1->second.done,
+            "level-4 grants create_beacon");
+    require(it4 != inside->advancements.end() && it4->second.done,
+            "level-4 grants create_full_beacon");
+  }
+}
+
 void testSkeletonRemoval() {
   assert(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::Beacon));
   assert(blockEntityTypeDesc(BlockEntityType::Beacon).clientSynced());
@@ -754,6 +816,7 @@ int main(int argc, char **argv) {
   testEffectBroadcast();
   testEffectBroadcastPrimarySecondary();
   testEffectBroadcastAabbIntersection();
+  testConstructBeaconCriterion();
   testBeaconMenuWire(data);
   testBeaconMenuNoServerTierRestriction(data);
   testSkeletonRemoval();

@@ -1337,6 +1337,9 @@ bool teleportEntityTreeThroughPortal(
       entity->setPortalCooldown(cooldownDelay);
     entity->clearPortalProcess();
     if (transition.showEndCredits) {
+      // TODO(S3D-P1-18): First-time End return pending-respawn waiting for
+      // ClientboundGameEventPacket(WIN_GAME) -> ServerboundClientCommandPacket(PERFORM_RESPAWN)
+      // is deferred to the player respawn/dimension-transition state machine.
       auto *sp = static_cast<ServerPlayer *>(entity.get());
       sp->wonGame = true;
       sp->seenCredits = true;
@@ -1694,6 +1697,10 @@ std::optional<PortalTransitionResult> computeEndPortalTransition(
                                        ? std::string("minecraft:overworld")
                                        : sourceWorld.worldSpawnDimension();
   if (entity.isPlayer()) {
+    // TODO(S3D-P1-18): First-time End return pending-respawn waiting for
+    // PERFORM_RESPAWN is deferred to the player respawn/dimension-transition
+    // state machine; currently computeEndPortalTransition immediately computes
+    // the Overworld respawn target with showEndCredits = !seenCredits.
     const auto &sp = static_cast<const ServerPlayer &>(entity);
     const bool showCredits = !sp.seenCredits;
     if (sp.respawnPos.has_value()) {

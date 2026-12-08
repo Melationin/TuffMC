@@ -35,6 +35,7 @@ class ServerPlayer;
 class World;
 struct BlockHitResult;
 struct BlockUseContext;
+struct DamageSource;
 
 // ---------------------------------------------------------------------------
 // 通用小工具
@@ -95,7 +96,7 @@ struct SignTextData {
 
   bool filteredDiffers() const;
   // 对应 `SignText.hasMessage(Player)`：4 行中任意一行非空。
-  bool hasMessage() const;
+  bool hasMessage(bool filtered = false) const;
   // 重置成默认空文本（对应 `new SignText()`）。
   void reset();
   static SignTextData fromTag(const nbt::Tag &tag);
@@ -908,6 +909,8 @@ struct CreakingHeartBlockEntity final : BlockEntity {
   Creaking *liveProtector(World &world);
   // 对应 `computeAnalogOutputSignal`。
   int computeAnalogOutputSignal(World &world);
+  // 对应 `CreakingHeartBlockEntity.removeProtector(@Nullable DamageSource)`。
+  void removeProtector(World &world, const DamageSource *damageSource = nullptr);
 };
 
 // ---------------------------------------------------------------------------
@@ -1006,7 +1009,8 @@ struct TrialSpawnerConfig {
   std::string itemsToDropWhenOminous =
       "minecraft:spawners/trial_chamber/items_to_drop_when_ominous";
 
-  // `TrialSpawnerConfig.DEFAULT`；ominous 版本把缺省战利品表换成 ominous 变体。
+  // `TrialSpawnerConfig.DEFAULT`（normal 与缺省 ominous 均使用常规默认战利品表；
+  // 仅显式指定或预设 ominous 配置覆盖为 ominous 战利品表）。
   static TrialSpawnerConfig defaults(bool ominous);
   // 从内联 compound 解析（缺失键用 Java 缺省值）；字符串/空 Tag 返回 defaults。
   static TrialSpawnerConfig fromTag(const nbt::Tag &tag, bool ominous);
@@ -1314,6 +1318,7 @@ struct StructureLoadOptions {
   bool ignoreEntities = true;
   bool placeBlocks = true;
   bool knownShape = false;
+  bool applyWaterlogging = true;
   float integrity = 1.0F;
   std::int64_t seed = 0;
   int setBlockFlags = 2;
@@ -1434,6 +1439,8 @@ struct CommandBlockEntity final : BlockEntity {
   bool performCommand(World &world);
   // 对应 `setAutomatic()`：由 false -> true 且未通电时补排 1 刻（SEQUENCE 除外）。
   void setAutomatic(World &world, Pos pos, bool value);
+  // Matches CommandBlockEntity.onModeSwitch() (CommandBlockEntity.java:107-127).
+  void onModeSwitch(World &world, Pos pos);
 };
 
 static_assert(!std::is_polymorphic_v<DaylightDetectorBlockEntity>);
@@ -1506,7 +1513,16 @@ void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &state,
 // 告示牌编辑权限、正反面朝向、纯文本校验与点击事件执行（SignBlock / SignBlockEntity）。
 bool signIsFacingFront(Pos pos, const BlockState &state, Vec3 playerPos);
 bool signIsFacingFront(const BlockState &state, float playerYaw);
-bool signHasEditableText(const SignBlockEntity &sign, bool isFront);
+bool signHasEditableText(const SignBlockEntity &sign, bool isFront,
+                         bool filtered = false);
+// Matches WallHangingSignBlock.shouldTryToChainAnotherHangingSign + WallHangingSignBlock.useItemOn PASS condition:
+// returns true when using a hanging-sign item on a wall hanging sign should bypass empty-hand sign interaction and fall through to placement.
+bool wallHangingSignShouldChain(const World &world, Pos pos,
+                                const BlockState &state,
+                                const Entity *player,
+                                const ItemStack &heldItem,
+                                Direction clickedFace,
+                                bool textFilteringEnabled = false);
 bool signCanPlayerEdit(const SignBlockEntity &sign, const Entity *player);
 bool signHasClickCommands(const SignBlockEntity &sign, bool isFront,
                           bool filtered = false);

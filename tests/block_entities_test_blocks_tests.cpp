@@ -18,6 +18,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <array>
 #include <cassert>
@@ -556,6 +557,56 @@ void testTestInstanceLifecycle() {
           "placeStructure removes non-player entities in resolved template bounds");
   require(be->data.size == Pos{2, 1, 2},
           "placeStructure updates data.size from resolved template");
+
+  // S3D-P0-4: placeStructure / resetTest 清空测试区域内的陈旧方块计划刻与方块事件，
+  // 同时不误伤测试盒之外的计划刻与事件。
+  {
+    const Pos insidePos = origin;
+    const Pos outsidePos{origin.x + 6, origin.y, origin.z + 6};
+    world.setBlock(insidePos, Blocks::NOTE_BLOCK.defaultState(), 2);
+    world.setBlock(outsidePos, Blocks::NOTE_BLOCK.defaultState(), 2);
+    be->data.test = "test:clear_stale";
+    be->data.size = {2, 1, 2};
+    require(be->exportTest(world, pos), "export stale-clear template");
+
+    auto runClearCheck = [&](bool viaReset) {
+      std::vector<Pos> firedEvents;
+      world.observers().blockEventObserver = [&](const BlockEvent &ev) {
+        firedEvents.push_back(ev.pos);
+      };
+      world.scheduleTick(insidePos, BlockRef(Blocks::REPEATER), 4);
+      world.scheduleTick(outsidePos, BlockRef(Blocks::REPEATER), 4);
+      world.blockEvent(insidePos, BlockRef(Blocks::NOTE_BLOCK), 0, 0);
+      world.blockEvent(outsidePos, BlockRef(Blocks::NOTE_BLOCK), 0, 0);
+      if (viaReset) {
+        be->resetTest(world, pos);
+      } else {
+        require(be->placeStructure(world, pos),
+                "placeStructure succeeds for stale-clear template");
+      }
+      require(!world.hasScheduledTick(insidePos, BlockRef(Blocks::REPEATER)),
+              "test volume block tick cleared");
+      require(world.hasScheduledTick(outsidePos, BlockRef(Blocks::REPEATER)),
+              "outside block tick preserved");
+      world.tick();
+      bool sawInsideEvent = false;
+      bool sawOutsideEvent = false;
+      for (const Pos &evPos : firedEvents) {
+        if (evPos == insidePos)
+          sawInsideEvent = true;
+        if (evPos == outsidePos)
+          sawOutsideEvent = true;
+      }
+      require(!sawInsideEvent, "stale block event inside test volume cleared");
+      require(sawOutsideEvent, "block event outside test volume preserved");
+      world.observers().blockEventObserver = nullptr;
+      for (int t = 0; t < 4; ++t)
+        world.tick();
+    };
+
+    runClearCheck(false);
+    runClearCheck(true);
+  }
 }
 
 // ---------------------------------------------------------------------------

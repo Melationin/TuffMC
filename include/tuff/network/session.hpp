@@ -360,6 +360,7 @@ public:
   }
   int latencyMs() const noexcept { return latencyMs_; }
   int effectiveViewDistance() const noexcept { return effectiveViewDistance_; }
+  bool textFilteringEnabled() const noexcept { return textFilteringEnabled_; }
   void sendPlayerInfoUpdateFor(const Session &target, std::uint8_t actions);
   void sendPlayerInfoRemoveFor(const Uuid &targetUuid);
   std::vector<Bytes> takeOutput();
@@ -684,6 +685,7 @@ private:
   bool chatColors_ = true;
   std::uint8_t playerModelCustomisation_ = 0;
   int playerMainHand_ = 1;
+  bool textFilteringEnabled_ = false;
   bool allowsListing_ = true;
   int particleStatus_ = 0;
   int latencyMs_ = 0;

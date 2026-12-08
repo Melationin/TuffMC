@@ -137,6 +137,43 @@ Entity::Entity(std::string type)
 EntityDimensions Entity::getDimensions(Pose) const {
   return type_->dimensions();
 }
+
+namespace {
+void appendTextComponentPlainText(const nbt::Tag &tag, std::string &out) {
+  if (tag.isString()) {
+    out.append(tag.asStringView());
+    return;
+  }
+  if (tag.isCompound()) {
+    if (const nbt::Tag *text = tag.get("text"); text && text->isString())
+      out.append(text->asStringView());
+    else if (const nbt::Tag *emptyKey = tag.get("");
+             emptyKey && emptyKey->isString())
+      out.append(emptyKey->asStringView());
+    if (const nbt::Tag *extra = tag.get("extra"); extra && extra->isList()) {
+      for (const nbt::Tag &child : extra->asList())
+        appendTextComponentPlainText(child, out);
+    }
+    return;
+  }
+  if (tag.isList()) {
+    for (const nbt::Tag &child : tag.asList())
+      appendTextComponentPlainText(child, out);
+  }
+}
+} // namespace
+
+void Entity::setCustomNameComponent(std::optional<nbt::Tag> component) {
+  if (!component || component->isEnd()) {
+    customNameComponent_.reset();
+    entityData_.set(kDataCustomNameId, std::optional<std::string>{});
+    return;
+  }
+  std::string plain;
+  appendTextComponentPlainText(*component, plain);
+  customNameComponent_ = std::move(component);
+  entityData_.set(kDataCustomNameId, std::optional<std::string>(std::move(plain)));
+}
 bool Entity::isInWall(World &world) const {
   if (noPhysics)
     return false;

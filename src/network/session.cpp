@@ -689,6 +689,7 @@ void Session::attachPlayerEntity() {
   player->entityData().set(
       ServerPlayer::kDataPlayerModeCustomisationId,
       static_cast<std::int8_t>(playerModelCustomisation_));
+  player->setTextFilteringEnabled(textFilteringEnabled_);
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
@@ -2807,7 +2808,7 @@ void Session::handleClientInformation(Reader &in) {
   const bool chatColors = in.bool_();
   const std::uint8_t modelCustom = in.u8();
   const int mainHand = in.varInt();
-  (void)in.bool_(); // textFilteringEnabled
+  const bool textFilteringEnabled = in.bool_();
   const bool allowsListing = in.bool_();
   const int particleStatus = in.varInt();
   if (chatVis < 0 || chatVis > 2 || mainHand < 0 || mainHand > 1 ||
@@ -2820,6 +2821,7 @@ void Session::handleClientInformation(Reader &in) {
   chatColors_ = chatColors;
   playerModelCustomisation_ = modelCustom;
   playerMainHand_ = mainHand;
+  textFilteringEnabled_ = textFilteringEnabled;
   const bool listingChanged = (allowsListing_ != allowsListing);
   allowsListing_ = allowsListing;
   particleStatus_ = particleStatus;
@@ -2832,6 +2834,7 @@ void Session::handleClientInformation(Reader &in) {
     playerEntity_->entityData().set(
         ServerPlayer::kDataPlayerModeCustomisationId,
         static_cast<std::int8_t>(playerModelCustomisation_));
+    playerEntity_->setTextFilteringEnabled(textFilteringEnabled_);
   }
   if (phase_ == Phase::Play && !closed()) {
     if (effectiveViewDistance_ != oldEffective) {

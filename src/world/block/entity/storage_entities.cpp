@@ -1,4 +1,5 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
@@ -265,12 +266,20 @@ void unpackDecoratedPotLoot(World &world, Pos pos,
   if (key.empty())
     return;
   if (const LootTable *table = world.lootTables().find(key)) {
+    // Matches DecoratedPotBlockEntity / RandomizableContainer.unpackLootTable
+    // -> LootTable.fill(Container, LootParams, long) for a 1-slot container
+    // (LootTable.java:144-198): shuffles/splits with 1 available slot and seed.
+    struct SingleSlotLootContainer final : ContainerBlockEntity {
+      explicit SingleSlotLootContainer(Pos p)
+          : ContainerBlockEntity(BlockEntityType::DecoratedPot, p, 1) {}
+    };
+    SingleSlotLootContainer container(pos);
+    container.setItem(0, pot.item);
     LootParams params;
     params.world = &world;
     params.origin = {pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-    auto rolled = table->getRandomItems(params, seed);
-    if (!rolled.empty())
-      pot.item = std::move(rolled.front());
+    table->fill(container, params, seed);
+    pot.item = container.getItem(0);
   }
   if (world.observers().blockEntityMutationObserver)
     world.observers().blockEntityMutationObserver(pos);
@@ -363,8 +372,9 @@ bool SignTextData::filteredDiffers() const {
   return false;
 }
 
-bool SignTextData::hasMessage() const {
-  for (const nbt::Tag &line : messages) {
+bool SignTextData::hasMessage(bool filtered) const {
+  const auto &lines = filtered ? filteredMessages : messages;
+  for (const nbt::Tag &line : lines) {
     if (tagHasText(line))
       return true;
   }
@@ -561,7 +571,7 @@ bool CampfireBlockEntity::placeFood(World &world, Pos pos, ItemStack &stack,
     if (!slotStack.empty())
       continue;
     const CookingRecipe *recipe =
-        defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking, stack);
+        world.recipes().matchCooking(RecipeKind::CampfireCooking, stack);
     if (!recipe)
       return false;
     cookingTime[static_cast<std::size_t>(slot)] = recipe->cookingTime;
@@ -598,8 +608,8 @@ bool CampfireBlockEntity::cookTick(World &world, Pos pos,
     ++progress;
     if (progress >= total) {
       const CookingRecipe *recipe =
-          defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking,
-                                               slotStack);
+          world.recipes().matchCooking(RecipeKind::CampfireCooking,
+                                       slotStack);
       ItemStack result = recipe ? recipe->result : slotStack;
       world.spawnItemAt(Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, result);
       // 对应 `CampfireBlockEntity.cookTick`（CampfireBlockEntity.java:62-76）：
@@ -862,40 +872,6 @@ bool isHiveFireBlock(const BlockState &state) {
   return state.is(Blocks::FIRE);
 }
 
-bool isCreativeOrSpectatorPlayer(const Entity *entity) {
-  const auto *player = dynamic_cast<const ServerPlayer *>(entity);
-  return player && (player->creative || player->spectator);
-}
-
-void angerEntityViaNbtAndTarget(World &world, Entity &beeEntity,
-                                LivingEntity &attacker) {
-  if (auto *bee = dynamic_cast<Bee *>(&beeEntity)) {
-    bee->setPersistentAngerTarget(&attacker);
-    bee->startPersistentAngerTimer(world);
-    return;
-  }
-  nbt::Tag beeNbt = nbt::Tag::makeCompound();
-  beeEntity.addAdditionalSaveData(beeNbt);
-  beeNbt.erase("anger_end_time");
-  beeNbt.erase("angry_at");
-  nbt_util::putTag(beeNbt, "anger_end_time",
-                   nbt_util::intTag(4, world.gameTime() + 400));
-  nbt_util::putTag(beeNbt, "angry_at",
-                   nbt::Tag::makeIntArray({attacker.uuid[0], attacker.uuid[1],
-                                           attacker.uuid[2], attacker.uuid[3]}));
-  nbt_util::putTag(beeNbt, "AngerTime", nbt_util::intTag(3, 400));
-  nbt_util::putTag(beeNbt, "AngryAt",
-                   nbt::Tag::makeIntArray({attacker.uuid[0], attacker.uuid[1],
-                                           attacker.uuid[2], attacker.uuid[3]}));
-  beeEntity.readAdditionalSaveData(beeNbt);
-  if (auto *mob = dynamic_cast<Mob *>(&beeEntity)) {
-    if (auto sharedAttacker = std::dynamic_pointer_cast<LivingEntity>(
-            attacker.weak_from_this().lock())) {
-      mob->setTarget(std::move(sharedAttacker));
-    }
-  }
-}
-
 } // namespace
 
 bool BeehiveBlockEntity::isSedated(const World &world, Pos pos) {
@@ -1010,6 +986,16 @@ bool BeehiveBlockEntity::releaseOccupant(
   if (const nbt::Tag *idTag = entityDataTag->get("id");
       idTag && idTag->isString() && !idTag->asStringView().empty()) {
     typeId = idTag->asString();
+  }
+  // Matches BeehiveBlockEntity.Occupant.createEntity (BeehiveBlockEntity.java:409):
+  // validate EntityTypeTags.BEEHIVE_INHABITORS before mutating honey_level,
+  // emitting exit events, or adding the entity; retain occupant on rejection.
+  const std::string canonicalTypeId = canonicalName(typeId);
+  const auto isInhabitor =
+      world.hasEntityTypeTag(canonicalTypeId, "minecraft:beehive_inhabitors");
+  if (!(isInhabitor.has_value() ? *isInhabitor
+                                : (canonicalTypeId == "minecraft:bee"))) {
+    return false;
   }
 
   const int ticksInHive =
@@ -1129,14 +1115,19 @@ std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
   }
   if (attacker) {
     const bool sedated = isSedated(world, pos);
-    const bool attackable = !isCreativeOrSpectatorPlayer(attacker);
     for (const auto &ent : released) {
       if (!ent || ent->typeName() != "minecraft:bee")
         continue;
       if (attacker->distanceToSqr(*ent) <= 16.0) {
         if (!sedated) {
-          if (attackable)
-            angerEntityViaNbtAndTarget(world, *ent, *attacker);
+          // Matches BeehiveBlockEntity.emptyAllLivingFromHive (BeehiveBlockEntity.java:130-136)
+          // -> bee.setTarget(player) (Mob.asValidTarget validates Creative/Spectator).
+          if (auto *mob = dynamic_cast<Mob *>(ent.get())) {
+            if (auto sharedAttacker = std::dynamic_pointer_cast<LivingEntity>(
+                    attacker->weak_from_this().lock())) {
+              mob->setTarget(std::move(sharedAttacker));
+            }
+          }
         } else if (auto *bee = dynamic_cast<Bee *>(ent.get())) {
           bee->setStayOutOfHiveCountdown(400);
         }
@@ -1148,6 +1139,10 @@ std::vector<std::shared_ptr<Entity>> BeehiveBlockEntity::emptyAllLivingFromHive(
 
 void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
                                          LivingEntity *) {
+  // Matches BeehiveBlock.angerNearbyBees (BeehiveBlock.java:114-129) +
+  // EntityGetter.getEntitiesOfClass (EntitySelector.NO_SPECTATORS) +
+  // Mob.setTarget (Mob.java:242-258): exclude Spectators per NO_SPECTATORS,
+  // include Creative players in the random draw, then let setTarget validate.
   const Aabb area{pos.x - 8.0, pos.y - 6.0, pos.z - 8.0,
                   pos.x + 9.0, pos.y + 7.0, pos.z + 9.0};
   const std::vector<Entity *> nearby = world.entitiesIn(area);
@@ -1156,7 +1151,7 @@ void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
     if (!e || e->isRemoved())
       continue;
     if (auto *player = dynamic_cast<ServerPlayer *>(e)) {
-      if (!player->creative && !player->spectator && player->isAlive())
+      if (!player->spectator)
         targets.push_back(player);
     }
   }
@@ -1166,12 +1161,15 @@ void BeehiveBlockEntity::angerNearbyBees(World &world, Pos pos,
     if (!e || e->isRemoved() || e->typeName() != "minecraft:bee")
       continue;
     auto *mob = dynamic_cast<Mob *>(e);
-    if (mob && mob->getTarget() != nullptr)
+    if (!mob || mob->getTarget() != nullptr)
       continue;
     LivingEntity *chosen =
         targets[static_cast<std::size_t>(
             world.random.nextInt(static_cast<int>(targets.size())))];
-    angerEntityViaNbtAndTarget(world, *e, *chosen);
+    if (auto sharedChosen = std::dynamic_pointer_cast<LivingEntity>(
+            chosen->weak_from_this().lock())) {
+      mob->setTarget(std::move(sharedChosen));
+    }
   }
 }
 
@@ -1461,6 +1459,9 @@ void clearCustomJukeboxSongs() {
   customJukeboxSongs().clear();
 }
 
+// TODO(S3D-P1-7): Datapack-synchronized `jukebox_song` registry resolution
+// (loading custom songs from world datapacks / RegistryAccess) is not yet wired;
+// lookup currently resolves built-in 26.1 songs and programmatically registered custom songs.
 std::optional<JukeboxSongDefinition>
 findJukeboxSongDefinition(std::string_view id) {
   if (id.empty())
@@ -2538,16 +2539,15 @@ std::int64_t blockPosAsLong(Pos pos) noexcept {
 } // namespace storage_detail
 
 TrialSpawnerConfig TrialSpawnerConfig::defaults(bool ominous) {
+  // Matches TrialSpawner.FullConfig.MAP_CODEC / TrialSpawnerConfig.DEFAULT
+  // (TrialSpawner.java:390-391, TrialSpawnerConfig.java:29,83-95):
+  // missing ominous_config and inline ominous configs without loot_tables_to_eject
+  // inherit the regular default loot tables; ominous presets override explicitly.
+  (void)ominous;
   TrialSpawnerConfig config;
-  if (ominous) {
-    config.lootTablesToEject = {
-        {"minecraft:spawners/ominous/trial_chamber/consumables", 1},
-        {"minecraft:spawners/ominous/trial_chamber/key", 1}};
-  } else {
-    config.lootTablesToEject = {
-        {"minecraft:spawners/trial_chamber/consumables", 1},
-        {"minecraft:spawners/trial_chamber/key", 1}};
-  }
+  config.lootTablesToEject = {
+      {"minecraft:spawners/trial_chamber/consumables", 1},
+      {"minecraft:spawners/trial_chamber/key", 1}};
   return config;
 }
 
@@ -2894,18 +2894,34 @@ bool TrialSpawnerConfig::operator==(const TrialSpawnerConfig &other) const {
   return true;
 }
 
+namespace {
+// Matches Java `(int) Math.floor(base + perPlayer * additionalPlayers)`
+// (TrialSpawnerConfig.java:50-56) with Java's saturating double->int conversion
+// (NaN -> 0, <= INT_MIN -> INT_MIN, >= INT_MAX -> INT_MAX) and zero UB.
+int trialSpawnerFloorSaturating(float base, float perPlayer,
+                                int additionalPlayers) noexcept {
+  const double sum = static_cast<double>(
+      base + perPlayer * static_cast<float>(additionalPlayers));
+  if (std::isnan(sum))
+    return 0;
+  const double floored = std::floor(sum);
+  if (floored <= static_cast<double>(std::numeric_limits<int>::min()))
+    return std::numeric_limits<int>::min();
+  if (floored >= static_cast<double>(std::numeric_limits<int>::max()))
+    return std::numeric_limits<int>::max();
+  return static_cast<int>(floored);
+}
+} // namespace
+
 int TrialSpawnerConfig::calculateTargetTotalMobs(int additionalPlayers) const {
-  return static_cast<int>(std::floor(
-      totalMobs + totalMobsAddedPerPlayer *
-                     static_cast<float>(std::max(0, additionalPlayers))));
+  return trialSpawnerFloorSaturating(totalMobs, totalMobsAddedPerPlayer,
+                                     additionalPlayers);
 }
 
 int TrialSpawnerConfig::calculateTargetSimultaneousMobs(
     int additionalPlayers) const {
-  return static_cast<int>(
-      std::floor(simultaneousMobs +
-                 simultaneousMobsAddedPerPlayer *
-                     static_cast<float>(std::max(0, additionalPlayers))));
+  return trialSpawnerFloorSaturating(
+      simultaneousMobs, simultaneousMobsAddedPerPlayer, additionalPlayers);
 }
 
 namespace storage_detail {
@@ -3458,8 +3474,16 @@ void enderChestUpdateOpenCount(World &world, Pos pos, const BlockState &,
 
 void CopperGolemStatueBlockEntity::createStatue(
     const CopperGolem &copperGolem) {
-  const auto &name = copperGolem.customName();
-  if (name && !name->empty()) {
+  std::optional<nbt::Tag> nameTag;
+  if (const auto &comp = copperGolem.customNameComponent();
+      comp.has_value() && !comp->isEnd()) {
+    if (!comp->isString() || !comp->asStringView().empty())
+      nameTag = *comp;
+  } else if (const auto &name = copperGolem.customName();
+             name && !name->empty()) {
+    nameTag = nbt::Tag::makeString(*name);
+  }
+  if (nameTag.has_value()) {
     if (!extraNbt || !extraNbt->isCompound()) {
       extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
     }
@@ -3468,7 +3492,7 @@ void CopperGolemStatueBlockEntity::createStatue(
         existingComps && existingComps->isCompound()) {
       comps = *existingComps;
     }
-    comps.put("minecraft:custom_name", nbt::Tag::makeString(*name));
+    comps.put("minecraft:custom_name", std::move(*nameTag));
     extraNbt->put("components", std::move(comps));
   } else if (extraNbt && extraNbt->isCompound()) {
     if (const nbt::Tag *existingComps = extraNbt->get("components");
@@ -3490,13 +3514,15 @@ void CopperGolemStatueBlockEntity::createStatue(
 std::shared_ptr<CopperGolem>
 CopperGolemStatueBlockEntity::removeStatue(World &world, Pos pos,
                                            const BlockState &state) const {
-  std::optional<std::string> customName;
+  std::optional<nbt::Tag> customNameComp;
   if (extraNbt && extraNbt->isCompound()) {
     if (const nbt::Tag *comps = extraNbt->get("components");
         comps && comps->isCompound()) {
       if (const nbt::Tag *nameTag = comps->get("minecraft:custom_name");
-          nameTag && nameTag->isString() && !nameTag->asStringView().empty()) {
-        customName = std::string(nameTag->asStringView());
+          nameTag &&
+          (nameTag->isCompound() || nameTag->isList() ||
+           (nameTag->isString() && !nameTag->asStringView().empty()))) {
+        customNameComp = *nameTag;
       }
     }
   }
@@ -3510,8 +3536,8 @@ CopperGolemStatueBlockEntity::removeStatue(World &world, Pos pos,
   if (auto ws = weatherStateForCopperGolemStatueBlock(state.block())) {
     golem->setWeatherState(*ws);
   }
-  if (customName) {
-    golem->setCustomName(*customName);
+  if (customNameComp) {
+    golem->setCustomNameComponent(std::move(customNameComp));
   }
 
   const Direction facing =
@@ -3685,17 +3711,25 @@ void campfirePreRemove(World &world, Pos pos, const BlockState &,
   }
 }
 
+void jukeboxApplyItemChange(World &world, Pos pos, const BlockState &state,
+                            JukeboxBlockEntity &jukebox, ItemStack newItem,
+                            bool forRemoval = false);
+
 // `JukeboxBlockEntity.preRemoveSideEffects` + `setRemoved`：
-// `popOutTheItem()` 掉落唱片，`setRemoved()` 无条件派发 `JUKEBOX_STOP_PLAY` 与 1011。
+// `popOutTheItem()` 经 `setTheItem(EMPTY)` 触发 `notifyItemChangedInJukebox` 与停播，
+// 再掉落唱片；`setRemoved()` 无条件派发 `JUKEBOX_STOP_PLAY` 与 1011。
 void jukeboxPreRemove(World &world, Pos pos, const BlockState &state,
                       BlockEntity &be, bool dropItems) {
   auto &jukebox = static_cast<JukeboxBlockEntity &>(be);
   const ItemStack popped = jukebox.item;
-  jukebox.item = {};
-  jukebox.stopSong();
   if (dropItems && !popped.empty()) {
+    jukeboxApplyItemChange(world, pos, state, jukebox, ItemStack{},
+                           /*forRemoval=*/true);
     const Vec3 dropPos{pos.x + 0.5, pos.y + 1.01, pos.z + 0.5};
     world.spawnItemAt(dropPos, popped);
+  } else {
+    jukebox.item = {};
+    jukebox.stopSong();
   }
   // 对应 `JukeboxBlockEntity.setRemoved`：无论先前是否仍在播放，均无条件发出停播事件。
   world.gameEvent(GameEventId::JukeboxStopPlay, pos,
@@ -3939,11 +3973,20 @@ void bellForEachNearbyLiving(World &world, const BellBlockEntity &bell,
   }
 }
 
-bool bellIsRaiderWithinRange(Pos pos, const LivingEntity &living,
-                             double range) {
+bool isBellRaiderEntity(const World &world, const LivingEntity &living) {
+  const std::string_view id = living.typeName();
+  if (const auto tagged = world.hasEntityTypeTag(id, "minecraft:raiders"))
+    return *tagged;
+  return id == "minecraft:evoker" || id == "minecraft:pillager" ||
+         id == "minecraft:ravager" || id == "minecraft:vindicator" ||
+         id == "minecraft:illusioner" || id == "minecraft:witch";
+}
+
+bool bellIsRaiderWithinRange(const World &world, Pos pos,
+                             const LivingEntity &living, double range) {
   return living.isAlive() && !living.isRemoved() &&
          bellCloserToCenterThan(pos, living.position, range) &&
-         dynamic_cast<const Raider *>(&living) != nullptr;
+         isBellRaiderEntity(world, living);
 }
 
 void bellUpdateEntities(World &world, Pos pos, BellBlockEntity &bell) {
@@ -3976,7 +4019,7 @@ void bellUpdateEntities(World &world, Pos pos, BellBlockEntity &bell) {
 bool bellAreRaidersNearby(World &world, Pos pos, const BellBlockEntity &bell) {
   bool found = false;
   bellForEachNearbyLiving(world, bell, [&](LivingEntity &living) {
-    if (!found && bellIsRaiderWithinRange(pos, living, 32.0))
+    if (!found && bellIsRaiderWithinRange(world, pos, living, 32.0))
       found = true;
   });
   return found;
@@ -3984,7 +4027,7 @@ bool bellAreRaidersNearby(World &world, Pos pos, const BellBlockEntity &bell) {
 
 void bellMakeRaidersGlow(World &world, Pos pos, const BellBlockEntity &bell) {
   bellForEachNearbyLiving(world, bell, [&](LivingEntity &living) {
-    if (!bellIsRaiderWithinRange(pos, living, 48.0))
+    if (!bellIsRaiderWithinRange(world, pos, living, 48.0))
       return;
     MobEffectInstance glowing;
     glowing.effect = MobEffectId::Glowing;
@@ -4140,7 +4183,10 @@ struct CustomSpawnRules {
 
   bool isValidPosition(World &world, Pos pos) const {
     const int blockLight = blockLightAt(world, pos);
-    const int effSkyLight = std::max(0, skyLightAt(world, pos) - world.skyDarken);
+    // Matches SpawnData.CustomSpawnRules.isValidPosition (SpawnData.java:72-75)
+    // -> LevelReader.getEffectiveSkyBrightness (rawSkyLight - skyDarken, signed;
+    // negative values MUST NOT be clamped to 0).
+    const int effSkyLight = skyLightAt(world, pos) - world.skyDarken;
     return blockLight >= blockLightMin && blockLight <= blockLightMax &&
            effSkyLight >= skyLightMin && effSkyLight <= skyLightMax;
   }
@@ -4202,7 +4248,9 @@ Vec3 spawnerCandidatePos(World &world, Pos pos, const nbt::Tag &spawnData,
 }
 
 bool spawnerInLineOfSight(World &world, Vec3 origin, Vec3 dest) {
-  const BlockHitResult hit = world.clipBlock(dest, origin, false);
+  // Matches PlayerDetector.inLineOfSight / TrialSpawner.inLineOfSight
+  // (PlayerDetector.java:55-58, TrialSpawner.java:293-295): ClipContext.Block.VISUAL.
+  const BlockHitResult hit = world.clipBlockVisual(dest, origin);
   if (!hit.hit)
     return true;
   const Pos originPos{static_cast<int>(std::floor(origin.x)),
@@ -4210,6 +4258,62 @@ bool spawnerInLineOfSight(World &world, Vec3 origin, Vec3 dest) {
                       static_cast<int>(std::floor(origin.z))};
   return hit.pos == originPos;
 }
+
+// Matches BaseSpawner.java:139-144 `EntityTypeTest.forExactClass(entity.getClass())`:
+// regular wood boats share `Boat.class`, chest wood boats share `ChestBoat.class`,
+// while bamboo_raft (`Raft.class`), bamboo_chest_raft (`ChestRaft.class`), and all
+// other entity types each have their own distinct runtime class.
+std::string_view spawnerRuntimeClassKey(std::string_view typeId) noexcept {
+  if (typeId == "minecraft:acacia_boat" || typeId == "minecraft:birch_boat" ||
+      typeId == "minecraft:cherry_boat" ||
+      typeId == "minecraft:dark_oak_boat" ||
+      typeId == "minecraft:jungle_boat" ||
+      typeId == "minecraft:mangrove_boat" || typeId == "minecraft:oak_boat" ||
+      typeId == "minecraft:pale_oak_boat" ||
+      typeId == "minecraft:spruce_boat") {
+    return "#class:boat";
+  }
+  if (typeId == "minecraft:acacia_chest_boat" ||
+      typeId == "minecraft:birch_chest_boat" ||
+      typeId == "minecraft:cherry_chest_boat" ||
+      typeId == "minecraft:dark_oak_chest_boat" ||
+      typeId == "minecraft:jungle_chest_boat" ||
+      typeId == "minecraft:mangrove_chest_boat" ||
+      typeId == "minecraft:oak_chest_boat" ||
+      typeId == "minecraft:pale_oak_chest_boat" ||
+      typeId == "minecraft:spruce_chest_boat") {
+    return "#class:chest_boat";
+  }
+  return typeId;
+}
+
+} // namespace
+
+// Matches DefaultDispenseItemBehavior.spawnItem(level, item, 2, Direction.UP,
+// Vec3.atBottomCenterOf(pos).relative(Direction.UP, 1.2))
+// (DefaultDispenseItemBehavior.java:31-49, TrialSpawner.java:247, VaultState.java:124).
+void dispenseRewardItemUpward(World &world, Pos pos, ItemStack stack) {
+  if (stack.empty())
+    return;
+  // Direction.UP: position.y = pos.y + 1.2, minus 0.125 for Axis.Y => pos.y + 1.075.
+  const Vec3 dropPos{static_cast<double>(pos.x) + 0.5,
+                     static_cast<double>(pos.y) + 1.075,
+                     static_cast<double>(pos.z) + 0.5};
+  auto itemEntity =
+      std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
+  itemEntity->pickupDelay = 0;
+  // Consume `pow = random.nextDouble() * 0.1 + 0.2` (stepX = stepZ = 0 for UP)
+  // and apply Java `random.triangle(mean, 0.0172275 * accuracy)` with accuracy = 2.
+  (void)(world.random.nextDouble() * 0.1 + 0.2);
+  constexpr double kSpread = 0.0172275 * 2.0;
+  auto triangle = [&](double mean) {
+    return mean + kSpread * (world.random.nextDouble() - world.random.nextDouble());
+  };
+  itemEntity->setDeltaMovement(triangle(0.0), triangle(0.2), triangle(0.0));
+  world.addEntity(itemEntity);
+}
+
+namespace {
 
 // `BaseSpawner.delay(level, pos)`
 void spawnerDelay(World &world, Pos pos, const BlockState &state,
@@ -4406,11 +4510,13 @@ void spawnerTickServer(World &world, Pos pos, const BlockState &state,
     const Aabb query =
         nearbyBox.inflate(static_cast<double>(spawner.spawnRange));
     int nearBy = 0;
+    const std::string_view spawnedClass =
+        spawnerRuntimeClassKey(entity->typeName());
     for (Entity *other : world.entitiesIn(query)) {
       if (!other || other == entity.get() || other->isSpectator() ||
           other->isRemoved())
         continue;
-      if (other->typeName() == entity->typeName())
+      if (spawnerRuntimeClassKey(other->typeName()) == spawnedClass)
         ++nearBy;
     }
     if (nearBy >= spawner.maxNearbyEntities) {
@@ -4771,13 +4877,8 @@ void ejectTrialSpawnerReward(World &world, Pos pos,
   }
   if (loot.empty())
     return;
-  const Vec3 dropPos{pos.x + 0.5, pos.y + 1.1, pos.z + 0.5};
-  for (ItemStack &stack : loot) {
-    auto itemEntity =
-        std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
-    itemEntity->pickupDelay = 10;
-    world.addEntity(itemEntity);
-  }
+  for (ItemStack &stack : loot)
+    storage_detail::dispenseRewardItemUpward(world, pos, std::move(stack));
   world.levelEvent(LevelEvents::ANIMATION_TRIAL_SPAWNER_EJECT_ITEM, pos, 0);
 }
 
@@ -4873,7 +4974,7 @@ std::optional<Vec3> calculateOminousItemPosAbove(const Entity &entity,
       entityPos.y + entityHeight + 2.0 +
           static_cast<double>(world.random.nextInt(4)),
       entityPos.z};
-  const BlockHitResult hit = world.clipBlock(entityPos, trySpawnPos, false);
+  const BlockHitResult hit = world.clipBlockVisual(entityPos, trySpawnPos);
   const Pos hitPos =
       hit.hit ? hit.pos
               : Pos{static_cast<int>(std::floor(trySpawnPos.x)),
@@ -5352,14 +5453,7 @@ void vaultEjectResultItem(World &world, Pos pos, ItemStack stack,
                           float ejectionProgress) {
   if (stack.empty())
     return;
-  // 验收口径：`pos + (0.5, 0.875, 0.5)`（原版是
-  // `Vec3.atBottomCenterOf(pos).relative(UP, 1.2)`，逻辑等价位置）。
-  const Vec3 dropPos{static_cast<double>(pos.x) + 0.5,
-                     static_cast<double>(pos.y) + 0.875,
-                     static_cast<double>(pos.z) + 0.5};
-  auto itemEntity = std::make_shared<ItemEntity>(world, dropPos, std::move(stack));
-  itemEntity->pickupDelay = 10;
-  world.addEntity(itemEntity);
+  storage_detail::dispenseRewardItemUpward(world, pos, std::move(stack));
   world.levelEvent(LevelEvents::ANIMATION_VAULT_EJECT_ITEM, pos, 0);
   const float pitch = 0.8f + 0.4f * ejectionProgress;
   world.playSound("minecraft:block.vault.eject_item", SoundSource::Blocks, pos,
@@ -5864,7 +5958,8 @@ Creaking *resolveBoundCreaking(
   return nullptr;
 }
 
-// 对应 `SpawnUtil.moveToPossibleSpawnPosition` + `ON_TOP_OF_COLLIDER_NO_LEAVES`。
+// 对应 `SpawnUtil.moveToPossibleSpawnPosition` + `ON_TOP_OF_COLLIDER_NO_LEAVES`
+// (SpawnUtil.java:56-75, 98-100).
 bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) {
   Pos abovePos = searchPos;
   BlockState aboveState = world.getBlock(abovePos);
@@ -5874,10 +5969,12 @@ bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) 
     const BlockState currentState = world.getBlock(searchPos);
     const bool aboveFree =
         collisionShape(world, abovePos, aboveState).empty();
-    const bool floorFull = !currentState.isAir() &&
-                           !collisionShape(world, searchPos, currentState).empty();
-    const bool notLeaves = !world.hasBlockTag(currentState, "minecraft:leaves")
-                                .value_or(false);
+    const bool floorFull =
+        faceSturdy(world, searchPos, currentState, Direction::Up,
+                   SupportType::Full);
+    const bool notLeaves =
+        !currentState.block().isLeaves() &&
+        !world.hasBlockTag(currentState, "minecraft:leaves").value_or(false);
     if (aboveFree && floorFull && notLeaves) {
       searchPos.y += 1;
       return true;
@@ -5890,6 +5987,7 @@ bool moveToPossibleSpawnPosition(World &world, int spawnRangeY, Pos &searchPos) 
 // 对应 `CreakingHeartBlockEntity.spawnProtector`（SpawnUtil.trySpawnMob 的
 // SPAWNER / 5 次 / XZ=16 / Y=8 / ON_TOP_OF_COLLIDER_NO_LEAVES / checkCollisions=true）。
 Creaking *spawnProtector(World &world, Pos pos) {
+  const EntityType *creakingType = entityType("minecraft:creaking");
   for (int attempt = 0; attempt < CreakingHeartBlockEntity::kAttemptsPerSpawn;
        ++attempt) {
     const int dx = world.random.nextInt(
@@ -5905,18 +6003,24 @@ Creaking *spawnProtector(World &world, Pos pos) {
                                      searchPos)) {
       continue;
     }
-    // `level.noCollision(entityType.getSpawnAABB(...))`：至少留出 3 格净空。
-    bool blocked = false;
-    for (int dy = 0; dy < 3 && !blocked; ++dy) {
-      const Pos cell{searchPos.x, searchPos.y + dy, searchPos.z};
-      if (!collisionShape(world, cell, world.getBlock(cell)).empty())
-        blocked = true;
-    }
-    if (blocked)
-      continue;
-
     const Vec3 spawnPos{searchPos.x + 0.5, static_cast<double>(searchPos.y),
                         searchPos.z + 0.5};
+    if (creakingType != nullptr) {
+      if (!world.noCollision(worldgen::spawnAabb(*creakingType, spawnPos.x,
+                                                 spawnPos.y, spawnPos.z))) {
+        continue;
+      }
+    } else {
+      bool blocked = false;
+      for (int dy = 0; dy < 3 && !blocked; ++dy) {
+        const Pos cell{searchPos.x, searchPos.y + dy, searchPos.z};
+        if (!collisionShape(world, cell, world.getBlock(cell)).empty())
+          blocked = true;
+      }
+      if (blocked)
+        continue;
+    }
+
     auto entity = createEntityById(world, "minecraft:creaking", spawnPos);
     auto *creaking = dynamic_cast<Creaking *>(entity.get());
     if (!creaking)
@@ -5925,8 +6029,17 @@ Creaking *spawnProtector(World &world, Pos pos) {
     entity->oldPosition = spawnPos;
     entity->yaw = world.random.nextFloat() * 360.0f;
     entity->pitch = 0.0f;
-    creaking->setTransient(pos);
+    entity->setYHeadRot(entity->yaw);
+    if (!creaking->checkSpawnRules(world, EntitySpawnReason::Spawner) ||
+        !creaking->checkSpawnObstruction(world)) {
+      creaking->discard();
+      continue;
+    }
     world.addEntity(entity);
+    world.gameEvent(GameEventId::EntityPlace, spawnPos,
+                    GameEventContext::of(creaking));
+    world.broadcastEntityEvent(*creaking, std::uint8_t{60});
+    creaking->setTransient(pos);
     return creaking;
   }
   return nullptr;
@@ -6177,15 +6290,48 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
   }
 }
 
+void creakingHeartRemoveProtector(World &world, CreakingHeartBlockEntity &heart,
+                                  const DamageSource *damageSource) {
+  if (!heart.creakingUuid)
+    return;
+  if (auto *creaking = resolveBoundCreaking(world, *heart.creakingUuid)) {
+    if (damageSource == nullptr) {
+      // Matches CreakingHeartBlockEntity.removeProtector(null) -> creaking.tearDown().
+      creaking->tearDown(world);
+    } else {
+      // Matches CreakingHeartBlockEntity.removeProtector(damageSource)
+      // (CreakingHeartBlockEntity.java:318-321) + Creaking.creakingDeathEffects
+      // (Creaking.java:322-326): blame source, die(source), twitch sound,
+      // setTearingDown(), setHealth(0.0f) -> 45-tick teardown in tickDeath().
+      Entity *responsible = damageSource->causingEntity
+                                ? damageSource->causingEntity
+                                : damageSource->directEntity;
+      if (responsible) {
+        if (auto shared = responsible->weak_from_this().lock()) {
+          if (dynamic_cast<ServerPlayer *>(responsible) != nullptr) {
+            creaking->setLastHurtByPlayer(shared, 100);
+          } else if (auto living =
+                         std::dynamic_pointer_cast<LivingEntity>(shared)) {
+            creaking->setLastHurtByMob(living);
+          }
+        }
+      }
+      creaking->die(world, *damageSource);
+      world.playEntitySound("minecraft:entity.creaking.twitch",
+                            SoundSource::Hostile, *creaking, 1.0f, 1.0f);
+      creaking->setTearingDown();
+      creaking->setHealth(0.0f);
+    }
+  }
+  heart.creakingUuid.reset();
+}
+
 void creakingHeartPreRemove(World &world, Pos, const BlockState &,
                             BlockEntity &be, bool) {
   auto *heart = blockEntityCast<CreakingHeartBlockEntity>(&be);
-  if (!heart || !heart->creakingUuid)
+  if (!heart)
     return;
-  // `removeProtector(null)` -> `creaking.tearDown()` + `clearCreakingInfo()`。
-  if (auto *creaking = resolveBoundCreaking(world, *heart->creakingUuid))
-    creaking->tearDown(world);
-  heart->creakingUuid.reset();
+  creakingHeartRemoveProtector(world, *heart, nullptr);
 }
 
 int creakingHeartAnalogOutput(World &, Pos, const BlockState &state,
@@ -6291,7 +6437,25 @@ void creakingHeartAffectNeighborsAfterRemoval(World &world, Pos pos,
 void creakingHeartPlayerWillDestroy(World &world, Pos pos,
                                     const BlockState &state, bool creative) {
   if (auto be = world.getBlockEntity<CreakingHeartBlockEntity>(pos)) {
-    creakingHeartPreRemove(world, pos, state, *be, false);
+    // Matches CreakingHeartBlock.playerWillDestroy (CreakingHeartBlock.java:178-185):
+    // attribute protector removal to playerAttack damage so Creaking enters its
+    // 45-tick teardown/death state instead of immediate discard.
+    ServerPlayer *breaker = nullptr;
+    const Vec3 center{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
+    double bestDistSq = std::numeric_limits<double>::max();
+    for (Entity *e : world.players()) {
+      auto *sp = dynamic_cast<ServerPlayer *>(e);
+      if (!sp || sp->isRemoved() || sp->isSpectator())
+        continue;
+      const double d2 = sp->distanceToSqr(center);
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        breaker = sp;
+      }
+    }
+    const DamageSource source =
+        DamageSource::fromKind(DamageKind::PlayerAttack, breaker, breaker);
+    creakingHeartRemoveProtector(world, *be, &source);
     if (!creative && state.getView("natural", "false") == "true") {
       popBlockExperience(world, pos, 20 + world.random.nextInt(5));
     }
@@ -6302,9 +6466,15 @@ void creakingHeartOnExplosionHit(World &world, Pos pos, const BlockState &state,
                                  const ExplosionHitContext &ctx) {
   if (ctx.interaction == ExplosionBlockInteraction::Destroy) {
     if (auto be = world.getBlockEntity<CreakingHeartBlockEntity>(pos)) {
-      creakingHeartPreRemove(world, pos, state, *be, false);
-      if (const auto *player = dynamic_cast<const ServerPlayer *>(
-              explosionBlockIndirectSource(world, ctx))) {
+      // Matches CreakingHeartBlock.onExplosionHit (CreakingHeartBlock.java:162-175):
+      // attribute protector removal to the explosion's DamageSource.
+      LivingEntity *indirect = explosionBlockIndirectSource(world, ctx);
+      Entity *causing =
+          indirect ? static_cast<Entity *>(indirect) : ctx.sourceEntity;
+      const DamageSource source = DamageSource::fromKind(
+          DamageKind::Explosion, ctx.sourceEntity, causing);
+      creakingHeartRemoveProtector(world, *be, &source);
+      if (const auto *player = dynamic_cast<const ServerPlayer *>(indirect)) {
         if (!player->creative && !player->isSpectator() &&
             state.getView("natural", "false") == "true") {
           popBlockExperience(world, pos, 20 + world.random.nextInt(5));
@@ -6509,10 +6679,37 @@ void beaconTickServer(World &world, Pos pos, const BlockState &,
     const bool wasActive = previousLevels > 0;
     beacon.beamSections = beacon.checkingBeamSections;
     const bool isActive = beacon.levels > 0;
-    if (!wasActive && isActive)
+    if (!wasActive && isActive) {
       beaconPlaySound(world, pos, "minecraft:block.beacon.activate");
-    else if (wasActive && !isActive)
+      // Matches BeaconBlockEntity.java:196-198:
+      // new AABB(x, y, z, x, y - 4, z).inflate(10.0, 5.0, 10.0)
+      // -> CriteriaTriggers.CONSTRUCT_BEACON.trigger(player, entity.levels).
+      const Aabb triggerBox =
+          Aabb{static_cast<double>(x), static_cast<double>(y - 4),
+               static_cast<double>(z), static_cast<double>(x),
+               static_cast<double>(y), static_cast<double>(z)}
+              .inflate(10.0, 5.0, 10.0);
+      for (Entity *entity : world.entitiesIn(triggerBox)) {
+        auto *player = dynamic_cast<ServerPlayer *>(entity);
+        if (!player || player->isRemoved())
+          continue;
+        if (beacon.levels >= 1) {
+          auto &prog = player->advancements["minecraft:nether/create_beacon"];
+          prog.obtainedCriteria.insert("beacon");
+          prog.done = true;
+        }
+        if (beacon.levels == 4) {
+          auto &prog =
+              player->advancements["minecraft:nether/create_full_beacon"];
+          prog.obtainedCriteria.insert("beacon");
+          prog.done = true;
+        }
+        if (player->onConstructBeacon)
+          player->onConstructBeacon(beacon.levels);
+      }
+    } else if (wasActive && !isActive) {
       beaconPlaySound(world, pos, "minecraft:block.beacon.deactivate");
+    }
   }
 }
 
@@ -6632,7 +6829,20 @@ LivingEntity *conduitFindByUuid(World &world,
   return nullptr;
 }
 
-// 对应 `ConduitBlockEntity.selectNewTarget`：8 格 AABB 内的存活敌对生物，
+// Matches Java `input instanceof Enemy` (ConduitBlockEntity.java:215):
+// `Monster` subclasses plus `Slime`/`MagmaCube`, `Ghast`, `Phantom`, `Shulker`,
+// `Hoglin`, and `EnderDragon`. Excludes non-`Enemy` monsters such as `ZombieNautilus`.
+bool isConduitEnemy(const LivingEntity &living) {
+  if (dynamic_cast<const Monster *>(&living) != nullptr)
+    return true;
+  const std::string_view id = living.typeName();
+  return id == "minecraft:slime" || id == "minecraft:magma_cube" ||
+         id == "minecraft:ghast" || id == "minecraft:phantom" ||
+         id == "minecraft:shulker" || id == "minecraft:hoglin" ||
+         id == "minecraft:ender_dragon";
+}
+
+// 对应 `ConduitBlockEntity.selectNewTarget`：8 格 AABB 内的存活敌对生物（Enemy），
 // 且处于水中/雨中；随机取一个。
 std::optional<std::array<std::int32_t, 4>>
 conduitSelectNewTarget(World &world, Pos pos) {
@@ -6648,7 +6858,7 @@ conduitSelectNewTarget(World &world, Pos pos) {
     auto *living = dynamic_cast<LivingEntity *>(entity);
     if (!living || !living->isAlive())
       continue;
-    if (living->type().category != MobCategory::Monster)
+    if (!isConduitEnemy(*living))
       continue;
     if (!conduitIsInWaterOrRain(world, *living))
       continue;
@@ -7008,8 +7218,16 @@ bool signExecuteClickCommandsIfPresent(World &world, SignBlockEntity &sign,
   return hasAnyClickCommand;
 }
 
-bool signHasEditableText(const SignBlockEntity &sign, bool isFront) {
-  for (const nbt::Tag &line : sign.text(isFront).messages) {
+void CreakingHeartBlockEntity::removeProtector(
+    World &world, const DamageSource *damageSource) {
+  storage_detail::creakingHeartRemoveProtector(world, *this, damageSource);
+}
+
+bool signHasEditableText(const SignBlockEntity &sign, bool isFront,
+                         bool filtered) {
+  const auto &lines =
+      filtered ? sign.text(isFront).filteredMessages : sign.text(isFront).messages;
+  for (const nbt::Tag &line : lines) {
     if (line.isEnd() || line.isString())
       continue;
     if (line.isCompound()) {
@@ -7020,6 +7238,39 @@ bool signHasEditableText(const SignBlockEntity &sign, bool isFront) {
     return false;
   }
   return true;
+}
+
+bool wallHangingSignShouldChain(const World &world, Pos pos,
+                                const BlockState &state, const Entity *player,
+                                const ItemStack &heldItem,
+                                Direction clickedFace,
+                                bool textFilteringEnabled) {
+  // Matches WallHangingSignBlock.useItemOn + shouldTryToChainAnotherHangingSign
+  // (WallHangingSignBlock.java:61-87):
+  // !signEntity.canExecuteClickCommands(isFacingFrontText(player), player)
+  // && itemStack.getItem() instanceof HangingSignItem
+  // && !isHittingEditableSide(hitResult, state).
+  if (!state.nameView().ends_with("_wall_hanging_sign"))
+    return false;
+  if (heldItem.empty() || !heldItem.id().ends_with("_hanging_sign"))
+    return false;
+  const Direction facing = directionOf(state, Direction::North);
+  const auto sameAxis = [](Direction a, Direction b) noexcept {
+    return a == b || a == opposite(b);
+  };
+  if (sameAxis(clickedFace, facing))
+    return false;
+  const auto sign = signEntityAt(world, pos);
+  if (!sign)
+    return false;
+  const bool isFront =
+      player ? signIsFacingFront(pos, state, player->position) : true;
+  const auto *sp = dynamic_cast<const ServerPlayer *>(player);
+  const bool filtered =
+      textFilteringEnabled || (sp && sp->isTextFilteringEnabled());
+  const bool canExecuteClickCommands =
+      sign->isWaxed && signHasClickCommands(*sign, isFront, filtered);
+  return !canExecuteClickCommands;
 }
 
 bool signCanPlayerEdit(const SignBlockEntity &sign, const Entity *player) {
@@ -7058,6 +7309,14 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   const ItemStack *held = heldOf(ctx);
   if (!held || !held->item())
     return false;
+  const auto *sp = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+  const bool filtered = sp && sp->isTextFilteringEnabled();
+  // Matches WallHangingSignBlock.useItemOn (WallHangingSignBlock.java:71-74):
+  // return PASS so hanging-sign placement proceeds.
+  if (wallHangingSignShouldChain(world, pos, state, ctx.sourceEntity, *held,
+                                 ctx.clickedFace, filtered)) {
+    return false;
+  }
   const std::string_view id = held->id();
   const bool isHoneycomb = id == "minecraft:honeycomb";
   const bool isGlowInk = id == "minecraft:glow_ink_sac";
@@ -7068,14 +7327,13 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   clearInvalidSignEditor(world, pos, *sign);
   if (sign->isWaxed || !signCanPlayerEdit(*sign, ctx.sourceEntity))
     return false;
-  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
-      player && !player->mayBuild)
+  if (sp && !sp->mayBuild)
     return false;
 
   const bool isFront = signPlayerSeesFront(pos, state, ctx);
   // `SignApplicator.canApplyToSign` 默认实现要求该面至少有一行文字。
   // 蜜脾覆写了 `tryApplyToSign` 但不覆写 `canApplyToSign`，所以**同样**要求有文字。
-  if (!sign->text(isFront).hasMessage())
+  if (!sign->text(isFront).hasMessage(filtered))
     return false;
 
   bool changed = false;
@@ -7123,7 +7381,7 @@ bool signUseItemOn(World &world, Pos pos, const BlockState &state,
   }
   storageSetChanged(world, pos, sign->type);
   (void)signExecuteClickCommandsIfPresent(world, *sign, ctx.sourceEntity, pos,
-                                          isFront);
+                                          isFront, filtered);
   world.gameEvent(GameEventId::BlockChange, pos,
                   GameEventContext::of(ctx.sourceEntity, state));
   if (ctx.consumeHeldItem)
@@ -7138,9 +7396,11 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
   if (!sign)
     return false;
   clearInvalidSignEditor(world, pos, *sign);
+  const auto *sp = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+  const bool filtered = sp && sp->isTextFilteringEnabled();
   const bool isFront = signPlayerSeesFront(pos, state, ctx);
   const bool executedClickCommand = signExecuteClickCommandsIfPresent(
-      world, *sign, ctx.sourceEntity, pos, isFront);
+      world, *sign, ctx.sourceEntity, pos, isFront, filtered);
   if (sign->isWaxed) {
     world.playSound(sign->type == BlockEntityType::HangingSign
                         ? "minecraft:block.hanging_sign.waxed_interact_fail"
@@ -7150,11 +7410,10 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
   }
   if (executedClickCommand)
     return true;
-  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
-      player && !player->mayBuild)
+  if (sp && !sp->mayBuild)
     return false;
   // `hasEditableText`：4 行必须全是空文本或纯文本 Component。
-  if (!signHasEditableText(*sign, isFront))
+  if (!signHasEditableText(*sign, isFront, filtered))
     return false;
   if (!signCanPlayerEdit(*sign, ctx.sourceEntity))
     return false;
@@ -7168,45 +7427,14 @@ bool signUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // 统一维护 HAS_RECORD、状态上下文 BLOCK_CHANGE 与播/停事件。
 void jukeboxSetItem(World &world, Pos pos, const BlockState &state,
                     JukeboxBlockEntity &jukebox, ItemStack newItem) {
-  const bool wasPlaying = jukebox.isPlaying();
-  jukebox.item = std::move(newItem);
-  const bool itemWasInserted = !jukebox.item.empty();
-  const std::string songId =
-      itemWasInserted ? JukeboxBlockEntity::songIdOf(jukebox.item)
-                      : std::string{};
-  const auto song =
-      songId.empty() ? std::nullopt : findJukeboxSongDefinition(songId);
-
-  BlockState updatedState = state;
-  if (world.getBlock(pos) == state) {
-    updatedState = state.with(PropertyKind::HasRecord,
-                              static_cast<std::uint8_t>(itemWasInserted ? 1 : 0));
-    world.setBlock(pos, updatedState, 2);
-    jukebox.cachedState = updatedState;
-    world.gameEvent(GameEventId::BlockChange, pos,
-                    GameEventContext::of(updatedState));
-  }
-
-  if (itemWasInserted && song) {
-    jukebox.playSong();
-    if (song->registryId >= 0) {
-      world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
-                       song->registryId);
-    }
-    world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
-    storageSetChanged(world, pos, BlockEntityType::Jukebox);
-  } else {
-    jukebox.stopSong();
-    if (wasPlaying) {
-      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
-                      GameEventContext::of(updatedState));
-      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
-      world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
-      storageSetChanged(world, pos, BlockEntityType::Jukebox);
-    }
-  }
+  storage_detail::jukeboxApplyItemChange(world, pos, state, jukebox,
+                                         std::move(newItem),
+                                         /*forRemoval=*/false);
 }
 
+// TODO(S3D-P1-7): Datapack-synchronized `jukebox_song` registry resolution is
+// not yet wired; jukeboxUseItemOn currently resolves songs via built-in and
+// programmatically registered definitions in findJukeboxSongDefinition.
 bool jukeboxUseItemOn(World &world, Pos pos, const BlockState &state,
                       const BlockUseContext &ctx) {
   auto jukebox = jukeboxEntityAt(world, pos);
@@ -8230,7 +8458,7 @@ bool campfireUseItemOn(World &world, Pos pos, const BlockState &,
   const ItemStack *held = heldOf(ctx);
   if (!held || !held->item())
     return false;
-  if (!defaultRecipeRegistry().matchCooking(RecipeKind::CampfireCooking, *held))
+  if (!world.recipes().matchCooking(RecipeKind::CampfireCooking, *held))
     return false;
   ItemStack stack = *held;
   if (campfire->placeFood(world, pos, stack, ctx.creative, ctx.sourceEntity)) {
@@ -8725,7 +8953,68 @@ void CommandBlockEntity::setAutomatic(World &world, Pos pos, bool value) {
   }
 }
 
+void CommandBlockEntity::onModeSwitch(World &world, Pos pos) {
+  // Matches CommandBlockEntity.onModeSwitch (CommandBlockEntity.java:115-128).
+  const CommandBlockMode newMode = mode(world, pos);
+  if (newMode == CommandBlockMode::Auto && (powered || automatic)) {
+    const BlockState state = world.getBlock(pos);
+    if (isCommandBlockBlock(state.block())) {
+      markConditionMet(world, pos);
+      world.scheduleTick(pos, BlockRef(state.block()), 1);
+    }
+  }
+}
+
 namespace storage_detail {
+
+void jukeboxApplyItemChange(World &world, Pos pos, const BlockState &state,
+                            JukeboxBlockEntity &jukebox, ItemStack newItem,
+                            bool forRemoval) {
+  const bool wasPlaying = jukebox.isPlaying();
+  jukebox.item = std::move(newItem);
+  const bool itemWasInserted = !jukebox.item.empty();
+  const std::string songId =
+      itemWasInserted ? JukeboxBlockEntity::songIdOf(jukebox.item)
+                      : std::string{};
+  const auto song =
+      songId.empty() ? std::nullopt : findJukeboxSongDefinition(songId);
+
+  BlockState updatedState = state;
+  if (forRemoval) {
+    updatedState = state.with(PropertyKind::HasRecord,
+                              static_cast<std::uint8_t>(itemWasInserted ? 1 : 0));
+    jukebox.cachedState = updatedState;
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(updatedState));
+  } else if (world.getBlock(pos) == state) {
+    updatedState = state.with(PropertyKind::HasRecord,
+                              static_cast<std::uint8_t>(itemWasInserted ? 1 : 0));
+    world.setBlock(pos, updatedState, 2);
+    jukebox.cachedState = updatedState;
+    world.gameEvent(GameEventId::BlockChange, pos,
+                    GameEventContext::of(updatedState));
+  }
+
+  if (itemWasInserted && song) {
+    jukebox.playSong();
+    if (song->registryId >= 0) {
+      world.levelEvent(LevelEvents::SOUND_PLAY_JUKEBOX_SONG, pos,
+                       song->registryId);
+    }
+    world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
+    storageSetChanged(world, pos, BlockEntityType::Jukebox);
+  } else {
+    jukebox.stopSong();
+    if (wasPlaying) {
+      world.gameEvent(GameEventId::JukeboxStopPlay, pos,
+                      GameEventContext::of(updatedState));
+      world.levelEvent(LevelEvents::SOUND_STOP_JUKEBOX_SONG, pos, 0);
+      world.updateNeighborsAt(pos, BlockRef(updatedState.block()));
+      if (!forRemoval)
+        storageSetChanged(world, pos, BlockEntityType::Jukebox);
+    }
+  }
+}
 
 void commandBlockOnAttach(World &world, BlockEntity &be) {
   auto &cmd = static_cast<CommandBlockEntity &>(be);
@@ -8738,7 +9027,9 @@ void commandBlockOnAttach(World &world, BlockEntity &be) {
 }
 
 void commandBlockOnPlace(World &world, Pos pos, const BlockState &state,
-                         const BlockState &, bool) {
+                         const BlockState &oldState, bool) {
+  if (oldState.sameBlock(state))
+    return;
   // World::setBlock 先回调 onPlace、之后才 ensureBlockEntity，因此放置循环
   // 命令方块时这里通常还没有 BE：先按方块状态排刻，BE 创建后首刻即可执行。
   if (state.is(Blocks::REPEATING_COMMAND_BLOCK))
@@ -9351,6 +9642,9 @@ BlockState decodeStructurePaletteState(const nbt::Tag &entry) {
     return decoded.value();
   // StructureTemplate / vanilla .nbt palette lookup allows any registered block
   // even before its `supported` flag is flipped in blocks_registry.inc.
+  // Matches NbtUtils.readBlockState (NbtUtils.java:117-150): apply properties
+  // one at a time, skipping unknown/non-string/invalid-enum properties while
+  // preserving all valid properties.
   if (!entry.isCompound())
     return airState();
   const nbt::Tag *nameTag = nbt_util::getField(entry, "Name");
@@ -9359,18 +9653,19 @@ BlockState decodeStructurePaletteState(const nbt::Tag &entry) {
   const Block *block = findBlockByName(nameTag->asStringView());
   if (!block)
     return airState();
-  std::map<std::string, std::string> props;
+  const StateDefinition &def = block->stateDefinition();
+  std::uint32_t variant = block->defaultState().variant();
   if (const nbt::Tag *ptag = nbt_util::getField(entry, "Properties");
       ptag && ptag->isCompound()) {
     for (const auto &[key, value] : ptag->asCompound()) {
-      if (value.isString())
-        props.emplace(key, value.asString());
+      if (!value.isString())
+        continue;
+      std::uint32_t nextVariant = variant;
+      if (def.with(variant, key, value.asStringView(), nextVariant))
+        variant = nextVariant;
     }
   }
-  std::uint32_t variant = 0;
-  if (block->stateDefinition().variantOf(props, variant))
-    return BlockState::fromId(block->firstState() + variant);
-  return block->defaultState();
+  return BlockState::fromId(block->firstState() + variant);
 }
 
 std::optional<RichStructureTemplate>
@@ -9586,19 +9881,55 @@ float wrapDegrees360(double deg) noexcept {
   return static_cast<float>(m);
 }
 
-void placeBlockEntityFromStructureNbt(World &world, Pos dstPos,
-                                      const BlockState &state,
-                                      const nbt::Tag &savedBeNbt) {
+bool isRandomizableContainerBeType(BlockEntityType t) noexcept {
+  return isRandomizableContainerBlockEntityType(t) ||
+         t == BlockEntityType::DecoratedPot;
+}
+
+FluidState structureFluidStateOf(const BlockState &state) {
+  FluidState fs = fluidStateOf(state);
+  if (fs.isEmpty() && state.block().isWaterloggedHost() && waterloggedOf(state))
+    fs = FluidState(Fluids::water(), 8, false);
+  return fs;
+}
+
+bool structurePlaceLiquid(World &world, Pos pos, const BlockState &state,
+                          const FluidState &fluid) {
+  if (!state.block().isWaterloggedHost())
+    return false;
+  if (fluid.isEmpty() || !fluid.getType().isSame(Fluids::water()))
+    return false;
+  if (waterloggedOf(state))
+    return false;
+  const BlockState wet =
+      state.with(PropertyKind::Waterlogged, std::uint8_t{1});
+  world.setBlock(pos, wet, 3);
+  world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
+                          Fluids::water().tickDelay());
+  return true;
+}
+
+void placeBlockEntityFromStructureNbt(
+    World &world, Pos dstPos, const BlockState &state,
+    const nbt::Tag &savedBeNbt,
+    worldgen::LegacyRandomSource *placementRandom = nullptr) {
   if (!state.block().hasBlockEntity())
     return;
   nbt::Tag patch = savedBeNbt;
   if (!patch.isCompound())
     return;
+  const BlockEntityType beType = state.block().blockEntityType();
   if (!patch.contains("id")) {
-    const BlockEntityType beType = state.block().blockEntityType();
     if (beType == BlockEntityType::Unknown)
       return;
     patch.put("id", nbt::Tag::makeString(blockEntityTypeDesc(beType).id));
+  }
+  // Matches StructureTemplate.placeInWorld (StructureTemplate.java:301-303):
+  // assign a fresh random.nextLong() as LootTableSeed on each RandomizableContainer
+  // before loading its NBT (when LootTable is present).
+  if (placementRandom && isRandomizableContainerBeType(beType) &&
+      patch.contains("LootTable")) {
+    patch.put("LootTableSeed", nbt::Tag::makeLong(placementRandom->nextLong()));
   }
   patch.put("x", nbt::Tag::makeInt(dstPos.x));
   patch.put("y", nbt::Tag::makeInt(dstPos.y));
@@ -9919,9 +10250,13 @@ bool loadWorldStructureTemplate(World &world,
   // 对齐 `StructureBlockEntity.placeStructure` + `StructurePlaceSettings.getRandomPalette`：
   // 仅当 `integrity < 1.0F` 时构造显式随机源 `createRandom(seed)` 并同时驱动调色板抽取与
   // `BlockRotProcessor`；否则使用 `Mth.getSeed(origin)` 选择调色板。
+  // 同时独立构造放置随机源 `placementRandom`（StructureBlockEntity.java:431），
+  // 用于为 RandomizableContainer 分配新的 LootTableSeed。
   std::optional<worldgen::LegacyRandomSource> settingsRandom;
   if (opts.integrity < 1.0F)
     settingsRandom.emplace(createStructurePlacementSeed(opts.seed));
+  worldgen::LegacyRandomSource placementRandom(
+      createStructurePlacementSeed(opts.seed));
   const auto &selectedBlocks = selectRichPalette(
       *rich, opts.origin, settingsRandom ? &*settingsRandom : nullptr);
 
@@ -9931,6 +10266,8 @@ bool loadWorldStructureTemplate(World &world,
   };
   std::vector<PlacedStructureBlock> placed;
   placed.reserve(selectedBlocks.size());
+  std::vector<Pos> toFill;
+  std::set<Pos> lockedFluids;
   int minX = std::numeric_limits<int>::max();
   int minY = std::numeric_limits<int>::max();
   int minZ = std::numeric_limits<int>::max();
@@ -9953,6 +10290,11 @@ bool loadWorldStructureTemplate(World &world,
     const Pos dstPos{opts.origin.x + transformed.x,
                      opts.origin.y + transformed.y,
                      opts.origin.z + transformed.z};
+    const std::optional<FluidState> previousFluidState =
+        opts.applyWaterlogging
+            ? std::optional<FluidState>(
+                  structureFluidStateOf(world.getBlock(dstPos)))
+            : std::nullopt;
     const bool hasNbt = saved.nbt && saved.nbt->isCompound();
     if (hasNbt) {
       // `StructureTemplate.placeInWorld`: 先以抑制掉落的 BARRIER(820) 清除原方块实体，
@@ -9967,8 +10309,56 @@ bool loadWorldStructureTemplate(World &world,
       maxY = std::max(maxY, dstPos.y);
       maxZ = std::max(maxZ, dstPos.z);
       placed.push_back(PlacedStructureBlock{dstPos, hasNbt});
-      if (hasNbt)
-        placeBlockEntityFromStructureNbt(world, dstPos, state, *saved.nbt);
+      if (hasNbt) {
+        placeBlockEntityFromStructureNbt(world, dstPos, state, *saved.nbt,
+                                         &placementRandom);
+      }
+      if (previousFluidState.has_value()) {
+        // Matches StructureTemplate.java:309-318 (APPLY_WATERLOGGING).
+        if (structureFluidStateOf(state).isSource()) {
+          lockedFluids.insert(dstPos);
+        } else if (state.block().isWaterloggedHost()) {
+          if (previousFluidState->isSource()) {
+            structurePlaceLiquid(world, dstPos, state, *previousFluidState);
+          } else {
+            toFill.push_back(dstPos);
+          }
+        }
+      }
+    }
+  }
+
+  // Matches StructureTemplate.java:323-352: deferred source-neighbor pass for
+  // waterloggable blocks placed where destination fluid was not a source.
+  if (opts.applyWaterlogging && !toFill.empty()) {
+    static constexpr std::array<Direction, 5> kFluidDirs{
+        Direction::Up, Direction::North, Direction::East, Direction::South,
+        Direction::West};
+    bool filled = true;
+    while (filled && !toFill.empty()) {
+      filled = false;
+      for (auto it = toFill.begin(); it != toFill.end();) {
+        const Pos pos = *it;
+        FluidState toPlace = structureFluidStateOf(world.getBlock(pos));
+        for (std::size_t i = 0; i < kFluidDirs.size() && !toPlace.isSource();
+             ++i) {
+          const Pos neighborPos = pos.relative(kFluidDirs[i]);
+          const FluidState neighbor =
+              structureFluidStateOf(world.getBlock(neighborPos));
+          if (neighbor.isSource() && !lockedFluids.contains(neighborPos))
+            toPlace = neighbor;
+        }
+        if (toPlace.isSource()) {
+          const BlockState cur = world.getBlock(pos);
+          if (cur.block().isWaterloggedHost()) {
+            structurePlaceLiquid(world, pos, cur, toPlace);
+            filled = true;
+            it = toFill.erase(it);
+            continue;
+          }
+        }
+        ++it;
+      }
     }
   }
 
@@ -10374,6 +10764,117 @@ resolvePoolElementTemplate(const World &world, std::string_view loc) {
   return std::nullopt;
 }
 
+// Matches BlockStateParser.parseForBlock(blocks, text, true) used by
+// JigsawReplacementProcessor (JigsawReplacementProcessor.java:49-56):
+// rejects unknown block IDs, malformed bracket syntax, unknown property keys,
+// or invalid property values by returning std::nullopt.
+std::optional<BlockState> parseStrictJigsawFinalState(std::string_view text) {
+  text = trimStateToken(text);
+  if (text.empty())
+    return std::nullopt;
+  const auto open = text.find('[');
+  std::string_view name = text;
+  std::string_view body;
+  bool hasBrackets = false;
+  if (open != std::string_view::npos) {
+    hasBrackets = true;
+    name = trimStateToken(text.substr(0, open));
+    const auto close = text.find(']', open + 1);
+    if (close == std::string_view::npos)
+      return std::nullopt;
+    if (!trimStateToken(text.substr(close + 1)).empty())
+      return std::nullopt;
+    body = trimStateToken(text.substr(open + 1, close - (open + 1)));
+  } else if (text.find(']') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  const Block *block = findBlockByName(name);
+  if (block == nullptr)
+    return std::nullopt;
+  BlockState state = block->defaultState();
+  if (!hasBrackets || body.empty())
+    return state;
+  if (!state.isSchemaState())
+    return std::nullopt;
+  const StateDefinition &def = block->stateDefinition();
+  while (!body.empty()) {
+    const auto comma = body.find(',');
+    const std::string_view entry = trimStateToken(body.substr(0, comma));
+    const auto eq = entry.find('=');
+    if (eq == std::string_view::npos)
+      return std::nullopt;
+    const std::string_view key = trimStateToken(entry.substr(0, eq));
+    const std::string_view value = trimStateToken(entry.substr(eq + 1));
+    if (key.empty() || value.empty())
+      return std::nullopt;
+    std::uint32_t nextVariant = 0;
+    if (!def.with(state.variant(), key, value, nextVariant))
+      return std::nullopt;
+    state = BlockState::fromId(block->firstState() + nextVariant);
+    if (comma == std::string_view::npos)
+      break;
+    body = trimStateToken(body.substr(comma + 1));
+    if (body.empty())
+      return std::nullopt;
+  }
+  return state;
+}
+
+StructureRotation toStructRotation(Rotation r) noexcept;
+
+void placeJigsawTemplateInWorld(World &world, Pos origin, Rotation rotation,
+                                const RichStructureTemplate &tpl,
+                                bool keepJigsaws,
+                                worldgen::LegacyRandomSource &placementRandom) {
+  const StructureRotation srot = toStructRotation(rotation);
+  const auto &paletteBlocks = selectRichPalette(tpl, origin, nullptr);
+  for (const RichStructureBlock &pb : paletteBlocks) {
+    if (pb.state.is(Blocks::STRUCTURE_VOID))
+      continue;
+    const Pos pLocal =
+        structureTransformPos(pb.pos, StructureMirror::None, srot);
+    const Pos dstPos{origin.x + pLocal.x, origin.y + pLocal.y,
+                     origin.z + pLocal.z};
+    BlockState pState = pb.state;
+    const nbt::Tag *beNbt =
+        (pb.nbt && pb.nbt->isCompound()) ? &*pb.nbt : nullptr;
+
+    // Matches StructureTemplate.processBlockInfos -> JigsawReplacementProcessor.processBlock
+    // (JigsawReplacementProcessor.java:38-57, StructureTemplate.java:278-285):
+    // process before rotating/writing blocks; retain missing-NBT jigsaw as-is;
+    // skip destination block completely if final_state fails to parse or is
+    // minecraft:structure_void.
+    if (!keepJigsaws && pState.is(Blocks::JIGSAW)) {
+      if (beNbt != nullptr) {
+        const std::string pFinal(
+            nbt_util::getString(*beNbt, "final_state")
+                .value_or(JigsawBlockEntity::kDefaultFinalState));
+        const auto parsed = parseStrictJigsawFinalState(pFinal);
+        if (!parsed.has_value() || parsed->is(Blocks::STRUCTURE_VOID))
+          continue;
+        pState = *parsed;
+        beNbt = nullptr;
+      }
+    }
+    pState = blockTransformApply(pState, Mirror::None, rotation);
+
+    // Matches StructureTemplate.placeInWorld (StructureTemplate.java:286-306):
+    // barrier-first placement with skip-side-effects flag 820 before NBT blocks
+    // so replacing an existing container does not spill its old inventory.
+    if (beNbt != nullptr) {
+      world.setBlock(dstPos, Blocks::BARRIER.defaultState(), 820);
+    }
+    if (world.setBlock(dstPos, pState, 2) && beNbt != nullptr) {
+      placeBlockEntityFromStructureNbt(world, dstPos, pState, *beNbt,
+                                       &placementRandom);
+    }
+  }
+  for (const RichStructureEntity &pe : tpl.entities) {
+    spawnEntityFromStructureEntry(world, origin, tpl.size, pe,
+                                  StructureMirror::None, srot, false);
+  }
+}
+
 void collectElementLocations(const worldgen::StructurePoolElement &el,
                              std::vector<std::string> &out) {
   switch (el.kind) {
@@ -10390,6 +10891,24 @@ void collectElementLocations(const worldgen::StructurePoolElement &el,
   case worldgen::StructurePoolElement::Kind::Feature:
     break;
   }
+}
+
+bool resolveElementTemplates(const World &world,
+                             const worldgen::StructurePoolElement &el,
+                             std::vector<RichStructureTemplate> &out) {
+  std::vector<std::string> locs;
+  collectElementLocations(el, locs);
+  if (locs.empty())
+    return false;
+  out.clear();
+  out.reserve(locs.size());
+  for (const std::string &loc : locs) {
+    auto tpl = resolvePoolElementTemplate(world, loc);
+    if (!tpl || tpl->palettes.empty())
+      return false;
+    out.push_back(std::move(*tpl));
+  }
+  return !out.empty();
 }
 
 StructureRotation toStructRotation(Rotation r) noexcept {
@@ -10429,6 +10948,24 @@ PieceBounds computeRotatedPieceBounds(Pos anchor, Pos size, Rotation rot) {
       anchor.y + (std::max)(c0.y, c1.y), anchor.z + (std::max)(c0.z, c1.z)};
 }
 
+PieceBounds computeCombinedPieceBounds(
+    Pos anchor, const std::vector<RichStructureTemplate> &templates,
+    Rotation rot) {
+  PieceBounds combined =
+      computeRotatedPieceBounds(anchor, templates.front().size, rot);
+  for (std::size_t i = 1; i < templates.size(); ++i) {
+    const PieceBounds childBox =
+        computeRotatedPieceBounds(anchor, templates[i].size, rot);
+    combined.minX = (std::min)(combined.minX, childBox.minX);
+    combined.minY = (std::min)(combined.minY, childBox.minY);
+    combined.minZ = (std::min)(combined.minZ, childBox.minZ);
+    combined.maxX = (std::max)(combined.maxX, childBox.maxX);
+    combined.maxY = (std::max)(combined.maxY, childBox.maxY);
+    combined.maxZ = (std::max)(combined.maxZ, childBox.maxZ);
+  }
+  return combined;
+}
+
 } // namespace
 
 bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
@@ -10440,18 +10977,21 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
   const BlockState &opState =
       liveState.is(Blocks::JIGSAW) ? liveState : cachedState;
   const Pos startPosition = pos.relative(frontFacing(opState));
+  worldgen::LegacyRandomSource placementRandom(
+      createStructurePlacementSeed(0));
 
   if (auto startPool = resolveWorldTemplatePool(world, pool)) {
     // 对齐 `JigsawBlockEntity.generate` -> `JigsawPlacement.generateJigsaw` ->
-    // `JigsawPlacement.addPieces`：
+    // `JigsawPlacement.addPieces` + `ListPoolElement` (ListPoolElement.java:53-92):
     // 1. 允许 `levels == 0`（仍放置根拼图件）；
-    // 2. 从起始池随机抽取单个元素与旋转，按 `name == this.target` 锚定到
-    //    `pos.relative(front)`（不把操作者拼图方块当作外向连接器做方向/joint 匹配）；
-    // 3. `keepJigsaws == false` 仅替换生成模板件内部的拼图方块，绝不替换操作者方块自身。
+    // 2. 保持 ListPoolElement 为单个池条目（单一权重），仅从首个子模板读连接器、
+    //    合并所有子模板包围盒，并在同一锚点放置所有子模板；
+    // 3. `keepJigsaws == false` 在写入方块前执行 JigsawReplacementProcessor，
+    //    绝不替换操作者方块自身。
     struct GeneratedPiece {
       Pos origin{};
       Rotation rotation = Rotation::None;
-      RichStructureTemplate tpl;
+      std::vector<RichStructureTemplate> templates;
       PieceBounds box{};
       std::vector<PieceBounds> insideChildrenBoxes;
     };
@@ -10510,16 +11050,13 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
         centerElement->kind == worldgen::StructurePoolElement::Kind::Empty) {
       return false;
     }
-    std::vector<std::string> centerLocs;
-    collectElementLocations(*centerElement, centerLocs);
-    if (centerLocs.empty())
-      return false;
-    auto centerTpl = resolvePoolElementTemplate(world, centerLocs.front());
-    if (!centerTpl || centerTpl->palettes.empty())
+    std::vector<RichStructureTemplate> centerTemplates;
+    if (!resolveElementTemplates(world, *centerElement, centerTemplates))
       return false;
 
-    // 2. `getRandomNamedJigsaw`：仅按名称 `target` 在起始件内寻找锚点拼图方块。
-    const auto centerJigsaws = shuffledJigsawsOf(*centerTpl, startPosition);
+    // 2. `getRandomNamedJigsaw`：仅按名称 `target` 在起始件首模板内寻找锚点拼图方块。
+    const auto centerJigsaws =
+        shuffledJigsawsOf(centerTemplates.front(), startPosition);
     const RichStructureBlock *anchorBlk = nullptr;
     for (const RichStructureBlock &blk : centerJigsaws) {
       const std::string_view jName =
@@ -10538,12 +11075,12 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
     const Pos adjustedPos{startPosition.x - localAnchor.x,
                           startPosition.y - localAnchor.y,
                           startPosition.z - localAnchor.z};
-    const PieceBounds centerBox =
-        computeRotatedPieceBounds(adjustedPos, centerTpl->size, centerRotation);
+    const PieceBounds centerBox = computeCombinedPieceBounds(
+        adjustedPos, centerTemplates, centerRotation);
 
     std::vector<GeneratedPiece> pieces;
     pieces.push_back(GeneratedPiece{adjustedPos, centerRotation,
-                                    std::move(*centerTpl), centerBox, {}});
+                                    std::move(centerTemplates), centerBox, {}});
 
     // 3. `maxDepth > 0` 时按正常拼图展开规则扩展子件。
     if (levels > 0) {
@@ -10560,18 +11097,17 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
 
       auto appendPoolElements =
           [&](const worldgen::StructureTemplatePool &p,
-              std::vector<std::optional<std::string>> &out) {
-            std::vector<std::pair<int, std::optional<std::string>>> weighted;
+              std::vector<std::optional<worldgen::StructurePoolElement>> &out) {
+            std::vector<
+                std::pair<int, std::optional<worldgen::StructurePoolElement>>>
+                weighted;
             for (const auto &we : p.elements) {
               if (we.element.kind ==
                   worldgen::StructurePoolElement::Kind::Empty) {
                 weighted.emplace_back((std::max)(1, we.weight), std::nullopt);
                 continue;
               }
-              std::vector<std::string> locs;
-              collectElementLocations(we.element, locs);
-              for (const auto &l : locs)
-                weighted.emplace_back((std::max)(1, we.weight), l);
+              weighted.emplace_back((std::max)(1, we.weight), we.element);
             }
             while (!weighted.empty()) {
               int total = 0;
@@ -10609,7 +11145,7 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
         const StructureRotation srcSRot = toStructRotation(srcRot);
         const PieceBounds srcBox = pieces[cur.pieceIdx].box;
         const auto srcJigsaws =
-            shuffledJigsawsOf(pieces[cur.pieceIdx].tpl, srcOrigin);
+            shuffledJigsawsOf(pieces[cur.pieceIdx].templates.front(), srcOrigin);
 
         for (const RichStructureBlock &srcBlk : srcJigsaws) {
           const std::string srcPoolId(
@@ -10647,7 +11183,7 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
               targetWorldPos.z >= srcBox.minZ &&
               targetWorldPos.z <= srcBox.maxZ;
 
-          std::vector<std::optional<std::string>> candidates;
+          std::vector<std::optional<worldgen::StructurePoolElement>> candidates;
           if (cur.depth != levels)
             appendPoolElements(*tgtPool, candidates);
           if (!tgtPool->fallback.empty() && tgtPool->fallback != kEmptyId) {
@@ -10663,16 +11199,17 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
           }
 
           bool attached = false;
-          for (const auto &maybeLoc : candidates) {
-            if (!maybeLoc.has_value())
+          for (const auto &maybeElem : candidates) {
+            if (!maybeElem.has_value())
               break; // EmptyPoolElement 终止该连接器尝试。
-            auto rich = resolvePoolElementTemplate(world, *maybeLoc);
-            if (!rich || rich->palettes.empty())
+            std::vector<RichStructureTemplate> elemTemplates;
+            if (!resolveElementTemplates(world, *maybeElem, elemTemplates))
               continue;
 
             for (Rotation rot : rotations) {
               const StructureRotation srot = toStructRotation(rot);
-              const auto tgtJigsaws = shuffledJigsawsOf(*rich, {0, 0, 0});
+              const auto tgtJigsaws =
+                  shuffledJigsawsOf(elemTemplates.front(), {0, 0, 0});
               for (const RichStructureBlock &blk : tgtJigsaws) {
                 const BlockState tgtState =
                     blockTransformApply(blk.state, Mirror::None, rot);
@@ -10688,7 +11225,7 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
                                  targetWorldPos.y - tgtLocalPos.y,
                                  targetWorldPos.z - tgtLocalPos.z};
                 const PieceBounds pieceBox =
-                    computeRotatedPieceBounds(anchor, rich->size, rot);
+                    computeCombinedPieceBounds(anchor, elemTemplates, rot);
 
                 bool fits = true;
                 if (attachInsideSource) {
@@ -10729,7 +11266,8 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
                 if (attachInsideSource)
                   pieces[cur.pieceIdx].insideChildrenBoxes.push_back(pieceBox);
                 const std::size_t newIdx = pieces.size();
-                pieces.push_back(GeneratedPiece{anchor, rot, std::move(*rich),
+                pieces.push_back(GeneratedPiece{anchor, rot,
+                                                std::move(elemTemplates),
                                                 pieceBox, {}});
                 if (cur.depth + 1 <= levels) {
                   worklist.push_back(
@@ -10748,70 +11286,25 @@ bool JigsawBlockEntity::generate(World &world, Pos pos, int levels,
       }
     }
 
-    // 4. 放置全部生成件；`keepJigsaws == false` 仅作用于模板件内部的拼图方块。
+    // 4. 放置全部生成件；ListPoolElement 在同一锚点依次放置所有子模板。
     for (const GeneratedPiece &piece : pieces) {
-      const StructureRotation srot = toStructRotation(piece.rotation);
-      const auto &paletteBlocks =
-          selectRichPalette(piece.tpl, piece.origin, nullptr);
-      for (const RichStructureBlock &pb : paletteBlocks) {
-        if (pb.state.is(Blocks::STRUCTURE_VOID))
-          continue;
-        const Pos pLocal = structureTransformPos(
-            pb.pos, StructureMirror::None, srot);
-        const Pos dstPos{piece.origin.x + pLocal.x, piece.origin.y + pLocal.y,
-                         piece.origin.z + pLocal.z};
-        const BlockState pState =
-            blockTransformApply(pb.state, Mirror::None, piece.rotation);
-        if (!keepJigsaws && pState.is(Blocks::JIGSAW)) {
-          const std::string pFinal =
-              (pb.nbt && pb.nbt->isCompound())
-                  ? std::string(nbt_util::getString(*pb.nbt, "final_state")
-                                    .value_or(kDefaultFinalState))
-                  : std::string(kDefaultFinalState);
-          world.setBlock(dstPos, blockStateFromString(pFinal), 2);
-          continue;
-        }
-        world.setBlock(dstPos, pState, 2);
-        if (pb.nbt && pb.nbt->isCompound())
-          placeBlockEntityFromStructureNbt(world, dstPos, pState, *pb.nbt);
-      }
-      for (const RichStructureEntity &pe : piece.tpl.entities) {
-        spawnEntityFromStructureEntry(world, piece.origin, piece.tpl.size, pe,
-                                      StructureMirror::None, srot, false);
+      for (const RichStructureTemplate &tpl : piece.templates) {
+        placeJigsawTemplateInWorld(world, piece.origin, piece.rotation, tpl,
+                                   keepJigsaws, placementRandom);
       }
     }
     return true;
   }
 
   // 回退路径：pool 未命中模板池 JSON / WorldgenRegistries 时，与直接模板名放置兼容；
-  // 同样允许 `levels == 0`，且 `keepJigsaws == false` 仅替换模板内部拼图方块而不替换操作者方块。
-  StructureLoadOptions opts;
-  opts.name = pool;
-  opts.origin = startPosition;
-  opts.setBlockFlags = 2;
-  Pos placedSize{};
-  opts.outSize = &placedSize;
-  if (!loadWorldStructureTemplate(world, opts))
-    return false;
-  if (!keepJigsaws) {
-    for (int y = 0; y < placedSize.y; ++y) {
-      for (int z = 0; z < placedSize.z; ++z) {
-        for (int x = 0; x < placedSize.x; ++x) {
-          const Pos dstPos{startPosition.x + x, startPosition.y + y,
-                           startPosition.z + z};
-          if (dstPos == pos)
-            continue;
-          if (!world.getBlock(dstPos).is(Blocks::JIGSAW))
-            continue;
-          std::string pFinal(kDefaultFinalState);
-          if (auto jb = jigsawEntityAt(world, dstPos))
-            pFinal = jb->finalState;
-          world.setBlock(dstPos, blockStateFromString(pFinal), 2);
-        }
-      }
-    }
+  // 同样允许 `levels == 0`，且在写入前执行 JigsawReplacementProcessor 与 barrier-first 放置。
+  if (auto fallbackTpl = resolvePoolElementTemplate(world, pool);
+      fallbackTpl && !fallbackTpl->palettes.empty()) {
+    placeJigsawTemplateInWorld(world, startPosition, Rotation::None,
+                               *fallbackTpl, keepJigsaws, placementRandom);
+    return true;
   }
-  return true;
+  return false;
 }
 
 std::shared_ptr<JigsawBlockEntity> jigsawEntityAt(const World &world, Pos pos) {

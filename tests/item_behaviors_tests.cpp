@@ -3333,6 +3333,175 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     player->setInventoryItem(40, {});
   }
 
+  // 16. S3D-P0-2 + S3C-P1-36 + S3B-P1-15 + S3D-P1-2:
+  // BlockItem placement pipeline (block_state + typed block_entity_data +
+  // Jukebox HAS_RECORD + Beehive fire evacuation) and wall hanging sign chaining.
+  {
+    auto player = session.playerEntity();
+    session.setGameMode(1);
+    selectHotbar(0);
+    player->setInventoryItem(40, {});
+    const int useItemOnId = data.packet("play", "serverbound", "use_item_on");
+    const int openSignEditorId =
+        data.packet("play", "clientbound", "open_sign_editor");
+    auto sendUseOn = [&](Pos clickedPos, Direction face, int seq) {
+      net::Writer use;
+      use.varInt(0);
+      use.position(clickedPos);
+      use.varInt(static_cast<int>(face));
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.f32(0.5f);
+      use.bool_(false);
+      use.bool_(false);
+      use.varInt(seq);
+      session.receive(net::frame(useItemOnId, use.data));
+    };
+
+    // S3D-P0-2: Jukebox placed with block_entity_data.RecordItem sets has_record=true.
+    const Pos jukeFloor{6, 63, 6};
+    const Pos jukePos{6, 64, 6};
+    world.setBlock(jukeFloor, Blocks::STONE.defaultState(), 3);
+    world.setBlock(jukePos, Blocks::AIR.defaultState(), 3);
+    {
+      ItemComponentData jukeComp;
+      nbt::Tag beData = nbt::Tag::makeCompound();
+      beData.put("id", nbt::Tag::makeString("minecraft:jukebox"));
+      beData.put("RecordItem",
+                 encodeItemStackNbt(itemStack(Items::MUSIC_DISC_13, 1), true));
+      jukeComp.extraComponents["minecraft:block_entity_data"] =
+          std::move(beData);
+      player->setInventoryItem(
+          0, withItemComponents(itemStack(Items::JUKEBOX, 1),
+                                std::move(jukeComp)));
+      sendUseOn(jukeFloor, Direction::Up, 57);
+      CHECK(world.getBlock(jukePos).is(Blocks::JUKEBOX));
+      CHECK(world.getBlock(jukePos).getView("has_record") == "true");
+      auto placedJuke = jukeboxEntityAt(world, jukePos);
+      CHECK(placedJuke != nullptr &&
+            placedJuke->item.is(Items::MUSIC_DISC_13));
+      world.setBlock(jukePos, Blocks::AIR.defaultState(), 3);
+    }
+
+    // S3C-P1-36: OP-only block_entity_data is rejected for non-OP and applied for OP.
+    {
+      const Pos cmdPos{6, 64, 6};
+      ItemComponentData cmdComp;
+      nbt::Tag beData = nbt::Tag::makeCompound();
+      beData.put("id", nbt::Tag::makeString("minecraft:command_block"));
+      beData.put("Command", nbt::Tag::makeString("say allowed"));
+      cmdComp.extraComponents["minecraft:block_entity_data"] =
+          std::move(beData);
+      const ItemStack cmdItem = withItemComponents(
+          itemStack(Items::COMMAND_BLOCK, 1), std::move(cmdComp));
+
+      session.setCommandPermissionLevel(0);
+      player->setInventoryItem(0, cmdItem);
+      sendUseOn(jukeFloor, Direction::Up, 58);
+      auto nonOpCmd = commandBlockEntityAt(world, cmdPos);
+      CHECK(nonOpCmd != nullptr && nonOpCmd->command.empty());
+      world.setBlock(cmdPos, Blocks::AIR.defaultState(), 3);
+
+      session.setCommandPermissionLevel(2);
+      player->setInventoryItem(0, cmdItem);
+      sendUseOn(jukeFloor, Direction::Up, 59);
+      auto opCmd = commandBlockEntityAt(world, cmdPos);
+      CHECK(opCmd != nullptr && opCmd->command == "say allowed");
+      world.setBlock(cmdPos, Blocks::AIR.defaultState(), 3);
+    }
+
+    // S3B-P1-15: Occupied beehive placed diagonally adjacent to ordinary fire
+    // immediately evacuates bees via BeehiveBlockEntity::setChanged.
+    {
+      const Pos hivePos{6, 64, 6};
+      const Pos diagFirePos{7, 65, 7};
+      const Pos fireBasePos{7, 64, 7};
+      world.setBlock(fireBasePos, Blocks::NETHERRACK.defaultState(), 3);
+      world.setBlock(diagFirePos, Blocks::FIRE.defaultState(), 3);
+      ItemComponentData hiveComp;
+      nbt::Tag beeOcc = nbt::Tag::makeCompound();
+      nbt::Tag beeData = nbt::Tag::makeCompound();
+      beeData.put("id", nbt::Tag::makeString("minecraft:bee"));
+      beeOcc.put("entity_data", std::move(beeData));
+      beeOcc.put("ticks_in_hive", nbt::Tag::makeInt(0));
+      beeOcc.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
+      hiveComp.extraComponents["minecraft:bees"] =
+          nbt::Tag::makeList(10, {beeOcc});
+      player->setInventoryItem(
+          0, withItemComponents(itemStack(Items::BEEHIVE, 1),
+                                std::move(hiveComp)));
+      const std::size_t beforeEntities = world.entities.size();
+      sendUseOn(jukeFloor, Direction::Up, 60);
+      auto placedHive = beehiveEntityAt(world, hivePos);
+      CHECK(placedHive != nullptr);
+      CHECK(placedHive->isEmpty());
+      bool sawBee = false;
+      for (std::size_t i = beforeEntities; i < world.entities.size(); ++i) {
+        if (world.entities[i] && !world.entities[i]->isRemoved() &&
+            world.entities[i]->typeName() == "minecraft:bee") {
+          sawBee = true;
+          world.entities[i]->discard();
+        }
+      }
+      CHECK(sawBee);
+      world.setBlock(hivePos, Blocks::AIR.defaultState(), 3);
+      world.setBlock(diagFirePos, Blocks::AIR.defaultState(), 3);
+      world.setBlock(fireBasePos, Blocks::AIR.defaultState(), 3);
+    }
+
+    // S3D-P1-2: Wall hanging sign chaining returns PASS on non-editable side
+    // face when holding a hanging sign item, falling through to placement.
+    {
+      const Pos anchorPos{5, 64, 5};
+      const Pos sign1Pos{6, 64, 5};
+      const Pos sign2Pos{7, 64, 5};
+      const Pos frontAdjPos{6, 64, 4};
+      world.setBlock(anchorPos, Blocks::STONE.defaultState(), 3);
+      world.setBlock(
+          sign1Pos,
+          Blocks::OAK_WALL_HANGING_SIGN.defaultState().with("facing", "north"),
+          3);
+      world.setBlock(sign2Pos, Blocks::AIR.defaultState(), 3);
+      world.setBlock(frontAdjPos, Blocks::AIR.defaultState(), 3);
+      auto sign1 = signEntityAt(world, sign1Pos);
+      CHECK(sign1 != nullptr);
+
+      player->setInventoryItem(0, itemStack(Items::OAK_HANGING_SIGN, 2));
+      (void)drainPackets(session);
+      sendUseOn(sign1Pos, Direction::East, 61);
+      CHECK(world.getBlock(sign2Pos).is(Blocks::OAK_WALL_HANGING_SIGN));
+      bool openedSign1Editor = false;
+      for (const auto &pkt : drainPackets(session)) {
+        if (pkt.id == openSignEditorId) {
+          net::Reader r(pkt.payload);
+          if (r.position() == sign1Pos)
+            openedSign1Editor = true;
+        }
+      }
+      CHECK(!openedSign1Editor);
+
+      // Clicking the editable face (North) does NOT chain; opens sign1 editor instead.
+      sign1->playerWhoMayEdit.reset();
+      (void)drainPackets(session);
+      sendUseOn(sign1Pos, Direction::North, 62);
+      CHECK(world.getBlock(frontAdjPos).isAir());
+      openedSign1Editor = false;
+      for (const auto &pkt : drainPackets(session)) {
+        if (pkt.id == openSignEditorId) {
+          net::Reader r(pkt.payload);
+          if (r.position() == sign1Pos)
+            openedSign1Editor = true;
+        }
+      }
+      CHECK(openedSign1Editor);
+
+      world.setBlock(sign2Pos, Blocks::AIR.defaultState(), 3);
+      world.setBlock(sign1Pos, Blocks::AIR.defaultState(), 3);
+      world.setBlock(anchorPos, Blocks::AIR.defaultState(), 3);
+    }
+    player->setInventoryItem(0, {});
+  }
+
 }
 #endif
 

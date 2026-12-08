@@ -5,6 +5,7 @@
 //   * net/minecraft/world/level/BaseCommandBlock.java
 //   * net/minecraft/world/level/block/CommandBlock.java
 //   * net/minecraft/network/protocol/game/ServerboundSetCommandBlockPacket.java
+#include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/network/command_block_packet.hpp"
 #include "tuff/network/session.hpp"
@@ -12,6 +13,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
 
@@ -486,6 +488,169 @@ void testSessionHandler(const ProtocolData &data) {
   require(!updatedBe->lastOutput, "handler clears lastOutput when untracked");
   require(updatedBe->mode(world, pos) == CommandBlockMode::Auto,
           "handler mode matches block type");
+
+  // S3D-P0-5: 切换命令方块模式/conditional 时必须保留原活体 CommandBlockEntity
+  //（powered 与 lastExecution 原样保留，且由 powered 触发 onModeSwitch 排刻）。
+  {
+    const Pos pos2{6, 64, 5};
+    world.setBlock(pos2,
+                   Blocks::COMMAND_BLOCK.defaultState().with("facing", "south"),
+                   3);
+    auto liveBe = commandBlockEntityAt(world, pos2);
+    require(liveBe != nullptr, "live command block entity exists");
+    liveBe->powered = true;
+    liveBe->lastExecution = 777;
+    liveBe->automatic = false;
+    liveBe->command = "oldcmd";
+
+    ServerboundSetCommandBlockPacket switchPkt;
+    switchPkt.pos = pos2;
+    switchPkt.command = "newcmd";
+    switchPkt.mode = CommandBlockMode::Auto;
+    switchPkt.trackOutput = true;
+    switchPkt.conditional = false;
+    switchPkt.automatic = false;
+    Writer sw;
+    writeServerboundSetCommandBlockPacket(sw, switchPkt);
+    session.receive(frame(
+        data.packet("play", "serverbound", "set_command_block"), sw.data));
+    (void)drainPackets(session);
+
+    require(world.getBlock(pos2).is(Blocks::REPEATING_COMMAND_BLOCK),
+            "mode switch updates block variant to repeating");
+    auto afterSwitch = commandBlockEntityAt(world, pos2);
+    require(afterSwitch.get() == liveBe.get(),
+            "mode switch preserves exact live CommandBlockEntity instance");
+    require(!afterSwitch->removed, "reinstalled entity is not marked removed");
+    require(afterSwitch->powered, "mode switch preserves powered=true");
+    require(afterSwitch->lastExecution == 777,
+            "mode switch preserves lastExecution");
+    require(!afterSwitch->automatic, "packet sets automatic=false");
+    require(world.hasScheduledTick(pos2,
+                                   BlockRef(Blocks::REPEATING_COMMAND_BLOCK)),
+            "powered command block switching to AUTO schedules repeating tick");
+
+    // 切换 conditional 也保留原实例、powered 与 lastExecution。
+    switchPkt.conditional = true;
+    sw = {};
+    writeServerboundSetCommandBlockPacket(sw, switchPkt);
+    session.receive(frame(
+        data.packet("play", "serverbound", "set_command_block"), sw.data));
+    (void)drainPackets(session);
+    require(world.getBlock(pos2).getView("conditional") == "true",
+            "conditional toggled to true");
+    auto afterCond = commandBlockEntityAt(world, pos2);
+    require(afterCond.get() == liveBe.get() && afterCond->powered &&
+                afterCond->lastExecution == 777,
+            "conditional toggle preserves live entity, powered, and lastExecution");
+  }
+}
+
+// S3D-P1-19: 命令方块 SuccessCount 统计成功回调次数而非命令原始 int 返回值。
+void testCommandBlockResultCallbackSuccessCount() {
+  World world;
+  world.loadChunk(0, 0);
+  WorldClocks clocks;
+  command::Dispatcher dispatcher;
+  command::registerVanillaCommands(dispatcher);
+
+  struct CallbackBinding {
+    command::Dispatcher *dispatcher = nullptr;
+    WorldClocks *clocks = nullptr;
+  };
+  static CallbackBinding sBinding;
+  sBinding = {&dispatcher, &clocks};
+
+  world.commandBlockExecutor = [](World &w, Vec3 position, float yaw,
+                                  std::string_view line, int permissionLevel,
+                                  CommandBlockExecution &out) -> bool {
+    command::Source source;
+    source.permissionLevel = permissionLevel;
+    source.name = "@";
+    source.world = &w;
+    source.position = position;
+    source.yaw = yaw;
+    int successfulCallbacks = 0;
+    bool callbackInvoked = false;
+    source.resultCallback = [&successfulCallbacks,
+                             &callbackInvoked](bool success, int) {
+      callbackInvoked = true;
+      if (success)
+        ++successfulCallbacks;
+    };
+    command::Context context;
+    context.world = &w;
+    context.worldClocks = sBinding.clocks;
+    const std::string_view body =
+        !line.empty() && line.front() == '/' ? line.substr(1) : line;
+    const int result = sBinding.dispatcher->run(body, source, context);
+    if (!callbackInvoked && result < 0)
+      return false;
+    out.successCount = successfulCallbacks;
+    for (const auto &message : source.messages) {
+      out.lastOutput = message.key;
+      out.hasLastOutput = true;
+    }
+    return true;
+  };
+
+  const Pos p0{0, 70, 0};
+  const Pos p1{1, 70, 0};
+  world.setBlock(p0, Blocks::COMMAND_BLOCK.defaultState().with("facing", "east"),
+                 3);
+  world.setBlock(p1,
+                 Blocks::CHAIN_COMMAND_BLOCK.defaultState()
+                     .with("facing", "east")
+                     .with("conditional", "true"),
+                 3);
+  auto b0 = commandBlockEntityAt(world, p0);
+  auto b1 = commandBlockEntityAt(world, p1);
+  require(b0 && b1, "p1-19 command blocks created");
+  b0->command = "time query time";
+  b0->conditionMet = true;
+  b1->command = "time query time";
+  b1->automatic = true;
+
+  // tick=6000 时 `time query time` 原始返回 6000，SuccessCount 必须是 1。
+  WorldClockState clockState;
+  clockState.totalTicks = 6000;
+  clocks.setClock(BuiltinWorldClock::Overworld, clockState);
+  world.setGameTime(10);
+  Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+  require(b0->successCount == 1,
+          "time query time at tick 6000 sets SuccessCount=1 (not 6000)");
+  require(b1->conditionMet && b1->successCount == 1,
+          "conditional chain succeeds after tick 6000 query");
+
+  // tick=0 时 `time query time` 原始返回 0，SuccessCount 仍必须是 1（不阻塞条件链）。
+  clockState.totalTicks = 0;
+  clocks.setClock(BuiltinWorldClock::Overworld, clockState);
+  b0->successCount = 0;
+  b1->successCount = 0;
+  world.setGameTime(11);
+  Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+  require(b0->successCount == 1,
+          "time query time at tick 0 still sets SuccessCount=1");
+  require(b1->conditionMet && b1->successCount == 1,
+          "conditional chain still runs after tick 0 query");
+
+  // 命令显式失败时 SuccessCount=0，阻塞后续条件链。
+  b0->command = "time of minecraft:the_end query minecraft:day";
+  b1->successCount = 5;
+  world.setGameTime(12);
+  Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+  require(b0->successCount == 0,
+          "failing time query sets SuccessCount=0");
+  require(!b1->conditionMet && b1->successCount == 0,
+          "conditional chain blocked after failing command");
+
+  // 缺失 worldClocks 的错误路径也必须标记失败（SuccessCount=0）。
+  sBinding.clocks = nullptr;
+  b0->command = "time query time";
+  world.setGameTime(13);
+  Blocks::COMMAND_BLOCK.tick(world, p0, world.getBlock(p0), world.random);
+  require(b0->successCount == 0,
+          "time query without worldClocks reports failure (SuccessCount=0)");
 }
 
 void testCommandBlockP1Fixes() {
@@ -608,6 +773,7 @@ int main(int argc, char **argv) {
   testChainPropagation();
   testRepeatingAutomatic();
   testCommandBlockP1Fixes();
+  testCommandBlockResultCallbackSuccessCount();
   testPacketWire();
   testSkeletonRemoval();
   if (argc >= 2) {

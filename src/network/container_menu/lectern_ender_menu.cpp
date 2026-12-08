@@ -791,9 +791,11 @@ void Session::tryOpenSignEditorAfterUse(Pos pos, const BlockState &state) {
     return;
   const Vec3 playerPos = playerEntity_ ? playerEntity_->position : position_;
   const bool isFront = signIsFacingFront(pos, state, playerPos);
-  if (signHasClickCommands(*sign, isFront))
+  const bool filtered = playerEntity_ ? playerEntity_->isTextFilteringEnabled()
+                                      : textFilteringEnabled_;
+  if (signHasClickCommands(*sign, isFront, filtered))
     return;
-  if (!signHasEditableText(*sign, isFront))
+  if (!signHasEditableText(*sign, isFront, filtered))
     return;
   if (playerEntity_)
     sign->playerWhoMayEdit = playerEntity_->uuid;
@@ -829,7 +831,9 @@ void Session::handleSignUpdatePacket(Reader &in) {
   if (!mayBuild || !sign->playerWhoMayEdit.has_value() ||
       !signCanPlayerEdit(*sign, playerEntity_.get()))
     return;
-  if (!signHasEditableText(*sign, isFrontText))
+  const bool filtered = playerEntity_ ? playerEntity_->isTextFilteringEnabled()
+                                      : textFilteringEnabled_;
+  if (!signHasEditableText(*sign, isFrontText, filtered))
     return;
 
   std::array<std::string, SignTextData::kLines> cleaned;
@@ -837,7 +841,7 @@ void Session::handleSignUpdatePacket(Reader &in) {
     cleaned[i] = stripMinecraftFormatting(rawLines[i]);
 
   sign->playerWhoMayEdit.reset();
-  sign->text(isFrontText).updateMessages(cleaned, cleaned, false);
+  sign->text(isFrontText).updateMessages(cleaned, cleaned, filtered);
   storageSetChanged(*world_, pos, sign->type);
 }
 

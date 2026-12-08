@@ -1141,6 +1141,149 @@ void testSpawnerP1Fixes() {
   }
 }
 
+void testSpawnerBatchR2Fixes() {
+  // S3D-P1-9: MaxNearbyEntities counts by exact Java runtime class:
+  // all 9 wood boats share Boat.class; all 9 wood chest boats share
+  // ChestBoat.class; bamboo_raft / bamboo_chest_raft are distinct classes.
+  {
+    auto setupWorld = []() {
+      World w;
+      for (int x = 0; x < 16; ++x)
+        for (int z = 0; z < 16; ++z) {
+          w.loadChunk(x >> 4, z >> 4);
+          for (int y = 60; y <= 68; ++y)
+            w.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+        }
+      return w;
+    };
+
+    auto makeExplicitSpawnData = [](std::string_view id) {
+      nbt::Tag ent = nbt::Tag::makeCompound();
+      ent.put("id", nbt::Tag::makeString(std::string(id)));
+      ent.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(8.5),
+                                            nbt::Tag::makeDouble(65.0),
+                                            nbt::Tag::makeDouble(8.5)}));
+      nbt::Tag sd = nbt::Tag::makeCompound();
+      sd.put("entity", std::move(ent));
+      return sd;
+    };
+
+    // 1) spruce_boat blocks oak_boat when maxNearbyEntities == 1.
+    {
+      World world = setupWorld();
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      spawner->spawnData = makeExplicitSpawnData("minecraft:oak_boat");
+      spawner->spawnDelay = 0;
+      spawner->spawnCount = 1;
+      spawner->maxNearbyEntities = 1;
+      spawner->minSpawnDelay = 200;
+      spawner->maxSpawnDelay = 200;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "BoatA");
+      assert(player != nullptr);
+      auto existing = createEntityById(world, "minecraft:spruce_boat",
+                                       Vec3{8.5, 65.0, 10.5});
+      assert(existing != nullptr);
+      world.addEntity(existing);
+      blockEntityTypeDesc(BlockEntityType::MobSpawner)
+          .tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(countMobs(world, "minecraft:oak_boat") == 0);
+      assert(spawner->spawnDelay == 200);
+    }
+
+    // 2) bamboo_raft (Raft.class) does NOT block oak_boat (Boat.class).
+    {
+      World world = setupWorld();
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      spawner->spawnData = makeExplicitSpawnData("minecraft:oak_boat");
+      spawner->spawnDelay = 0;
+      spawner->spawnCount = 1;
+      spawner->maxNearbyEntities = 1;
+      spawner->minSpawnDelay = 200;
+      spawner->maxSpawnDelay = 200;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "BoatB");
+      assert(player != nullptr);
+      auto raft = createEntityById(world, "minecraft:bamboo_raft",
+                                   Vec3{8.5, 65.0, 10.5});
+      assert(raft != nullptr);
+      world.addEntity(raft);
+      blockEntityTypeDesc(BlockEntityType::MobSpawner)
+          .tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(countMobs(world, "minecraft:oak_boat") == 1);
+    }
+
+    // 3) birch_chest_boat blocks oak_chest_boat; bamboo_chest_raft does not.
+    {
+      World world = setupWorld();
+      const Pos pos{8, 64, 8};
+      auto spawner = placeSpawner(world, pos);
+      spawner->spawnData = makeExplicitSpawnData("minecraft:oak_chest_boat");
+      spawner->spawnDelay = 0;
+      spawner->spawnCount = 1;
+      spawner->maxNearbyEntities = 1;
+      spawner->minSpawnDelay = 200;
+      spawner->maxSpawnDelay = 200;
+      auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "ChestBoatA");
+      assert(player != nullptr);
+      auto other = createEntityById(world, "minecraft:birch_chest_boat",
+                                    Vec3{8.5, 65.0, 10.5});
+      assert(other != nullptr);
+      world.addEntity(other);
+      blockEntityTypeDesc(BlockEntityType::MobSpawner)
+          .tickServer(world, pos, world.getBlock(pos), *spawner);
+      assert(countMobs(world, "minecraft:oak_chest_boat") == 0);
+      assert(spawner->spawnDelay == 200);
+    }
+  }
+
+  // S3D-P1-10: CustomSpawnRules preserves signed (rawSkyLight - skyDarken).
+  {
+    World world;
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        for (int y = 60; y <= 68; ++y)
+          world.rawSetBlock(Pos{x, y, z}, Blocks::AIR.defaultState());
+      }
+    const Pos pos{8, 64, 8};
+    auto spawner = placeSpawner(world, pos);
+    nbt::Tag ent = nbt::Tag::makeCompound();
+    ent.put("id", nbt::Tag::makeString("minecraft:zombie"));
+    ent.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(8.5),
+                                          nbt::Tag::makeDouble(65.0),
+                                          nbt::Tag::makeDouble(8.5)}));
+    nbt::Tag skyRange = nbt::Tag::makeCompound();
+    skyRange.put("min_inclusive", nbt::Tag::makeInt(0));
+    skyRange.put("max_inclusive", nbt::Tag::makeInt(7));
+    nbt::Tag rules = nbt::Tag::makeCompound();
+    rules.put("sky_light_limit", std::move(skyRange));
+    nbt::Tag sd = nbt::Tag::makeCompound();
+    sd.put("entity", std::move(ent));
+    sd.put("custom_spawn_rules", std::move(rules));
+    spawner->spawnData = std::move(sd);
+    spawner->spawnDelay = 0;
+    spawner->spawnCount = 1;
+    spawner->minSpawnDelay = 200;
+    spawner->maxSpawnDelay = 200;
+    auto player = spawnPlayer(world, Vec3{8.5, 64.0, 9.5}, "SkyDarkenTester");
+    assert(player != nullptr);
+
+    // rawSkyLight == 0, skyDarken == 11 -> effective sky light == -11 (< 0): rejected.
+    world.skyDarken = 11;
+    blockEntityTypeDesc(BlockEntityType::MobSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *spawner);
+    assert(countMobs(world, "minecraft:zombie") == 0);
+
+    // skyDarken == 0 -> effective sky light == 0 (in [0, 7]): allowed.
+    world.skyDarken = 0;
+    spawner->spawnDelay = 0;
+    blockEntityTypeDesc(BlockEntityType::MobSpawner)
+        .tickServer(world, pos, world.getBlock(pos), *spawner);
+    assert(countMobs(world, "minecraft:zombie") == 1);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1159,6 +1302,7 @@ int main() {
   testBeehiveExplosionAndLecternOrder();
   testRiderTreeUuidPreflight();
   testSpawnerP1Fixes();
+  testSpawnerBatchR2Fixes();
   std::cout << "block_entities_spawner_tests passed\n";
   return 0;
 }

@@ -257,6 +257,9 @@ bool TestInstanceBlockEntity::contains(Pos p) const noexcept {
 bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
   if (!data.test || data.test->empty())
     return false;
+  // TODO(S3D-P1-23): Resolve `data.test` through the `GameTestInstance`
+  // datapack registry to its `structure` resource key and configured test
+  // `padding` bounds once the `GameTestInstance` registry is implemented.
   Pos templateSize{};
   StructureLoadOptions probeOpts;
   probeOpts.name = *data.test;
@@ -270,7 +273,7 @@ bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
   const Pos origin = structurePosFor(blockPos);
   const Pos extent = transformedSizeOf(resolvedSize, data.rotation);
   // `StructureUtils.clearSpaceForStructure` + `removeEntities`：
-  // 仅在模板解析成功后按解析得到的尺寸清空区域与非玩家实体。
+  // 仅在模板解析成功后按解析得到的尺寸清空区域、陈旧计划刻/方块事件与非玩家实体。
   for (int y = 0; y < extent.y; ++y) {
     for (int z = 0; z < extent.z; ++z) {
       for (int x = 0; x < extent.x; ++x) {
@@ -283,6 +286,10 @@ bool TestInstanceBlockEntity::placeStructure(World &world, Pos blockPos) {
     }
   }
   if (extent.x > 0 && extent.y > 0 && extent.z > 0) {
+    const Pos minPos = origin;
+    const Pos maxPos{origin.x + extent.x - 1, origin.y + extent.y - 1,
+                     origin.z + extent.z - 1};
+    world.clearBlockTicksAndEventsInBox(minPos, maxPos);
     const Aabb entityBounds{static_cast<double>(origin.x),
                             static_cast<double>(origin.y),
                             static_cast<double>(origin.z),

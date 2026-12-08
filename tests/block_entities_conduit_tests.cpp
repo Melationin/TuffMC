@@ -441,6 +441,47 @@ void testInactivePreservesTargetUuid() {
   assert(zombie->health() == hpAfterFirstHit);
 }
 
+// S3D-P1-4：潮涌核心狩猎目标按 Java `instanceof Enemy` 过滤，排除非 Enemy 的
+// ZombieNautilus，同时命中实现 Enemy 的 Slime。
+void testConduitEnemyPredicate() {
+  World world;
+  world.setSeed(29);
+  world.rules.spawnMobs = false;
+  const Pos pos{4, 64, 4};
+  placeConduit(world, pos, 42);
+  setBlockRaw(world, Pos{pos.x + 3, pos.y, pos.z}, Blocks::WATER.defaultState());
+  setBlockRaw(world, Pos{pos.x + 3, pos.y + 1, pos.z},
+              Blocks::WATER.defaultState());
+
+  auto nautilus = createMob(world, "minecraft:zombie_nautilus");
+  assert(nautilus != nullptr);
+  nautilus->setPos(Vec3{pos.x + 3.5, static_cast<double>(pos.y), pos.z + 0.5});
+  world.addEntity(nautilus);
+  const float nautilusHp = nautilus->health();
+
+  world.setGameTime(0);
+  tickConduit(world, pos);
+  auto conduit = conduitEntityAt(world, pos);
+  assert(conduit != nullptr);
+  assert(conduit->isActive && conduit->isHunting);
+  assert(!conduit->targetUuid.has_value());
+  assert(nautilus->health() == nautilusHp);
+
+  // 加入实现 Enemy 接口的 Slime：应被选中并受到 4.0 伤害。
+  auto slime = createMob(world, "minecraft:slime");
+  assert(slime != nullptr);
+  slime->setPos(Vec3{pos.x + 3.5, static_cast<double>(pos.y), pos.z + 0.5});
+  slime->attributes().ensure(AttributeId::MaxHealth).setBaseValue(16.0);
+  slime->setHealth(10.0f);
+  world.addEntity(slime);
+
+  world.setGameTime(40);
+  tickConduit(world, pos);
+  assert(conduit->targetUuid.has_value() && *conduit->targetUuid == slime->uuid);
+  assert(slime->health() == 6.0f);
+  assert(nautilus->health() == nautilusHp);
+}
+
 // ===========================================================================
 // 5. 类型识别
 // ===========================================================================
@@ -475,6 +516,7 @@ int main() {
   testFrameCountsAndEffects();
   testHuntingAttack();
   testInactivePreservesTargetUuid();
+  testConduitEnemyPredicate();
   testTypeIdentity();
   std::cout << "block_entities_conduit_tests: all assertions passed\n";
   return 0;

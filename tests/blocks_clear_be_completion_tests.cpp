@@ -807,6 +807,9 @@ void testStorageDecorative10(const ProtocolData &data) {
             "Bottle harvest replaces single glass_bottle with honey_bottle");
     require(w.getBlock(nestPos).getView("honey_level") == "0",
             "Bee nest honey_level reset to 0");
+    require(beeMad->getTarget().get() == player.get(),
+            "Harvest without campfire targets nearby bee on player");
+    beeMad->customServerAiStep(w);
     require(beeMad->isAngry(), "Harvest without campfire angers nearby bee");
   }
 

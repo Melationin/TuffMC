@@ -506,6 +506,7 @@ World::World(World &&other) noexcept
       blockTags_(std::move(other.blockTags_)),
       blockTagRevision_(other.blockTagRevision_),
       lootTables_(std::move(other.lootTables_)),
+      recipeRegistry_(std::move(other.recipeRegistry_)),
       randomSequences_(std::move(other.randomSequences_)),
       randomSequenceSeedOverride_(other.randomSequenceSeedOverride_),
       blockReadCache_(std::move(other.blockReadCache_)),

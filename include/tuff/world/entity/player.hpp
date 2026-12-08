@@ -261,6 +261,9 @@ public:
   }
   bool flying = false;
   bool mayBuild = true;
+  bool textFilteringEnabled = false;
+  bool isTextFilteringEnabled() const noexcept { return textFilteringEnabled; }
+  void setTextFilteringEnabled(bool enabled) noexcept { textFilteringEnabled = enabled; }
   int permissionLevel = 2;
   int attackStrengthTicker = 0;
   int fallFlyTicks = 0;
@@ -299,6 +302,7 @@ public:
   std::function<void()> onExperienceChanged;
   std::function<void(const DamageSource &)> onDied;
   std::function<void()> onStopSleeping;
+  std::function<void(int)> onConstructBeacon;
 
   std::optional<Pos> raidOmenPosition() const noexcept {
     return raidOmenPosition_;

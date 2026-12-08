@@ -128,6 +128,17 @@ bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
   source.position = position;
   source.yaw = yaw;
   source.pitch = 0.0f;
+  // BaseCommandBlock.performCommand (BaseCommandBlock.java:107-111):
+  // SuccessCount counts successful result callbacks, not the command's raw int
+  // return value (e.g., `time query time` at tick 0 or 6000 yields 1).
+  int successfulCallbacks = 0;
+  bool callbackInvoked = false;
+  source.resultCallback = [&successfulCallbacks, &callbackInvoked](bool success,
+                                                                   int) {
+    callbackInvoked = true;
+    if (success)
+      ++successfulCallbacks;
+  };
   command::Context context = *binding.context;
   context.world = &world;
   // BaseCommandBlock.performCommand 走 performPrefixedCommand，允许命令文本带
@@ -135,9 +146,9 @@ bool executeCommandBlockCommand(World &world, Vec3 position, float yaw,
   const std::string_view body =
       !line.empty() && line.front() == '/' ? line.substr(1) : line;
   const int result = binding.dispatcher->run(body, source, context);
-  if (result < 0)
+  if (!callbackInvoked && result < 0)
     return false;
-  out.successCount = result;
+  out.successCount = successfulCallbacks;
   // 对应 CloseableCommandBlockSource.sendSystemMessage：最后一条反馈写入 LastOutput。
   for (const auto &message : source.messages) {
     std::string text = message.key;

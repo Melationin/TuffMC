@@ -991,6 +991,398 @@ void testStructureP1Fixes() {
   std::filesystem::remove_all(tempRoot, ec);
 }
 
+void testStructureAndJigsawBatchR2Fixes() {
+  const std::filesystem::path tempRoot =
+      std::filesystem::temp_directory_path() / "tuff_structure_r2_tests";
+  std::error_code ec;
+  std::filesystem::remove_all(tempRoot, ec);
+  std::filesystem::create_directories(tempRoot, ec);
+
+  // 1. S3A-R-P0-3 & S3A-R-P0-4: cave_air/void_air preservation + per-property
+  //    tolerant palette decoding.
+  {
+    World saverWorld;
+    loadArea(saverWorld);
+    setStructureStorageRoot(saverWorld, tempRoot);
+    // Keep section Y=4 non-empty (mixed chunk section, matching Java LevelChunkSection.hasOnlyAir()).
+    saverWorld.setBlock(Pos{0, 64, 0}, Blocks::STONE.defaultState(), 2);
+    saverWorld.setBlock(Pos{1, 64, 1}, Blocks::CAVE_AIR.defaultState(), 2);
+    saverWorld.setBlock(Pos{2, 64, 1}, Blocks::VOID_AIR.defaultState(), 2);
+    StructureSaveOptions sOpts;
+    sOpts.name = "test:air_variants";
+    sOpts.origin = {1, 64, 1};
+    sOpts.size = {2, 1, 1};
+    sOpts.writeToDisk = true;
+    require(saveWorldStructureTemplate(saverWorld, sOpts),
+            "save cave_air and void_air template");
+    setStructureStorageRoot(saverWorld, std::nullopt);
+
+    World loaderWorld;
+    loadArea(loaderWorld);
+    setStructureStorageRoot(loaderWorld, tempRoot);
+    loaderWorld.setBlock(Pos{0, 64, 0}, Blocks::STONE.defaultState(), 2);
+    loaderWorld.setBlock(Pos{5, 64, 5}, Blocks::STONE.defaultState(), 2);
+    loaderWorld.setBlock(Pos{6, 64, 5}, Blocks::STONE.defaultState(), 2);
+    StructureLoadOptions lOpts;
+    lOpts.name = "test:air_variants";
+    lOpts.origin = {5, 64, 5};
+    require(loadWorldStructureTemplate(loaderWorld, lOpts),
+            "load cave_air and void_air template from disk");
+    require(loaderWorld.getBlock(Pos{5, 64, 5}).is(Blocks::CAVE_AIR),
+            "cave_air preserved through NBT round-trip");
+    require(loaderWorld.getBlock(Pos{6, 64, 5}).is(Blocks::VOID_AIR),
+            "void_air preserved through NBT round-trip");
+    setStructureStorageRoot(loaderWorld, std::nullopt);
+
+    // S3A-R-P0-4: Palette entry with valid + unknown + non-string + invalid-enum
+    // properties retains all valid properties.
+    nbt::Tag root = nbt::Tag::makeCompound();
+    root.put("size", nbt::Tag::makeList(
+                         3, {nbt::Tag::makeInt(1), nbt::Tag::makeInt(1),
+                             nbt::Tag::makeInt(1)}));
+    nbt::Tag props = nbt::Tag::makeCompound();
+    props.put("facing", nbt::Tag::makeString("east"));
+    props.put("half", nbt::Tag::makeString("top"));
+    props.put("unknown_prop", nbt::Tag::makeString("ignored"));
+    props.put("shape", nbt::Tag::makeInt(123));
+    props.put("waterlogged", nbt::Tag::makeString("not_a_bool"));
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("Name", nbt::Tag::makeString("minecraft:oak_stairs"));
+    entry.put("Properties", std::move(props));
+    root.put("palette", nbt::Tag::makeList(10, {std::move(entry)}));
+    nbt::Tag blk = nbt::Tag::makeCompound();
+    blk.put("pos", nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                          nbt::Tag::makeInt(0),
+                                          nbt::Tag::makeInt(0)}));
+    blk.put("state", nbt::Tag::makeInt(0));
+    root.put("blocks", nbt::Tag::makeList(10, {std::move(blk)}));
+    root.put("entities", nbt::Tag::makeList(0));
+    root.put("DataVersion", nbt::Tag::makeInt(4786));
+
+    const auto nbtPath = resolveStructureNbtPath(tempRoot, "test:tolerant_pal");
+    require(nbtPath.has_value(), "resolve tolerant_pal path");
+    std::filesystem::create_directories(nbtPath->parent_path(), ec);
+    const std::vector<std::uint8_t> gz = nbt::compress(
+        nbt::writeRoot(nbt::RootTag{"", std::move(root)}), 31);
+    {
+      std::ofstream out(*nbtPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(gz.data()),
+                static_cast<std::streamsize>(gz.size()));
+      require(out.good(), "wrote tolerant_pal.nbt");
+    }
+
+    World palWorld;
+    loadArea(palWorld);
+    setStructureStorageRoot(palWorld, tempRoot);
+    StructureLoadOptions pOpts;
+    pOpts.name = "test:tolerant_pal";
+    pOpts.origin = {2, 64, 2};
+    require(loadWorldStructureTemplate(palWorld, pOpts),
+            "load tolerant palette template");
+    const BlockState placed = palWorld.getBlock(Pos{2, 64, 2});
+    require(placed.is(Blocks::OAK_STAIRS), "stairs block resolved");
+    require(placed.getView("facing") == "east", "valid facing preserved");
+    require(placed.getView("half") == "top", "valid half preserved");
+    setStructureStorageRoot(palWorld, std::nullopt);
+  }
+
+  // 2. S3D-P1-20: Structure placement waterlogging (direct source + deferred
+  //    neighbor pass respecting lockedFluids).
+  {
+    World world;
+    loadArea(world);
+    // Template A: single unwaterlogged oak_stairs.
+    world.setBlock(Pos{1, 64, 1},
+                   Blocks::OAK_STAIRS.defaultState().with("waterlogged",
+                                                          "false"),
+                   2);
+    StructureSaveOptions sOpts;
+    sOpts.name = "test:dry_stairs";
+    sOpts.origin = {1, 64, 1};
+    sOpts.size = {1, 1, 1};
+    sOpts.writeToDisk = false;
+    require(saveWorldStructureTemplate(world, sOpts), "save dry stairs");
+
+    // Place over destination water source -> becomes waterlogged.
+    const Pos directDst{5, 64, 5};
+    world.setBlock(directDst, Blocks::WATER.defaultState(), 2);
+    StructureLoadOptions lOpts;
+    lOpts.name = "test:dry_stairs";
+    lOpts.origin = directDst;
+    lOpts.applyWaterlogging = true;
+    require(loadWorldStructureTemplate(world, lOpts),
+            "load dry stairs over source water");
+    require(world.getBlock(directDst).getView("waterlogged") == "true",
+            "destination source water waterlogs placed stairs");
+
+    // Deferred neighbor pass: destination is air, adjacent pre-existing world
+    // block is source water -> deferred pass waterlogs the stairs.
+    const Pos deferredDst{8, 64, 5};
+    world.setBlock(deferredDst, Blocks::AIR.defaultState(), 2);
+    world.setBlock(deferredDst.relative(Direction::East),
+                   Blocks::WATER.defaultState(), 2);
+    lOpts.origin = deferredDst;
+    require(loadWorldStructureTemplate(world, lOpts),
+            "load dry stairs adjacent to world source water");
+    require(world.getBlock(deferredDst).getView("waterlogged") == "true",
+            "deferred fluid pass waterlogs stairs from pre-existing water");
+
+    // Template B: template-internal water next to unwaterlogged stairs ->
+    // template water is in lockedFluids, so stairs stays unwaterlogged.
+    world.setBlock(Pos{1, 64, 8}, Blocks::WATER.defaultState(), 2);
+    world.setBlock(Pos{2, 64, 8},
+                   Blocks::OAK_STAIRS.defaultState().with("waterlogged",
+                                                          "false"),
+                   2);
+    sOpts.name = "test:locked_water_stairs";
+    sOpts.origin = {1, 64, 8};
+    sOpts.size = {2, 1, 1};
+    require(saveWorldStructureTemplate(world, sOpts),
+            "save locked water + dry stairs template");
+    const Pos lockedDst{10, 64, 8};
+    lOpts.name = "test:locked_water_stairs";
+    lOpts.origin = lockedDst;
+    require(loadWorldStructureTemplate(world, lOpts),
+            "load locked water + dry stairs template");
+    require(world.getBlock(Pos{11, 64, 8}).getView("waterlogged") == "false",
+            "template-internal water in lockedFluids must not flood adjacent stairs");
+  }
+
+  // 3. S3D-P1-21: Randomizable container gets fresh nextLong() LootTableSeed.
+  {
+    World world;
+    loadArea(world);
+    const Pos srcPos{1, 64, 1};
+    world.setBlock(srcPos, Blocks::CHEST.defaultState(), 2);
+    auto srcChest = world.getBlockEntity<ChestBlockEntity>(srcPos);
+    require(srcChest != nullptr, "source loot chest exists");
+    srcChest->lootTable = "minecraft:chests/simple_dungeon";
+    srcChest->lootTableSeed = 0;
+
+    StructureSaveOptions sOpts;
+    sOpts.name = "test:loot_chest";
+    sOpts.origin = srcPos;
+    sOpts.size = {1, 1, 1};
+    sOpts.writeToDisk = false;
+    require(saveWorldStructureTemplate(world, sOpts), "save loot chest");
+
+    const Pos dstPos{5, 64, 1};
+    StructureLoadOptions lOpts;
+    lOpts.name = "test:loot_chest";
+    lOpts.origin = dstPos;
+    lOpts.seed = 4242;
+    require(loadWorldStructureTemplate(world, lOpts), "load loot chest");
+    auto dstChest = world.getBlockEntity<ChestBlockEntity>(dstPos);
+    require(dstChest != nullptr, "placed loot chest exists");
+    require(dstChest->lootTable == "minecraft:chests/simple_dungeon",
+            "placed chest keeps LootTable");
+    require(dstChest->lootTableSeed != 0,
+            "placed chest assigned non-zero LootTableSeed from placement random");
+  }
+
+  // 4. S3D-P0-1 & S3D-P1-22: Jigsaw replacement skips structure_void / invalid
+  //    final_state, uses barrier-first NBT placement, and preserves ListPoolElement.
+  {
+    const auto poolDir =
+        tempRoot / "data" / "test" / "worldgen" / "template_pool";
+    const auto structDir = tempRoot / "data" / "test" / "structure";
+    std::filesystem::create_directories(poolDir, ec);
+    std::filesystem::create_directories(structDir, ec);
+
+    // Piece 1 (1x3x1 at local x=0, z=0 so Y-rotation keeps every (0,dy,0) fixed):
+    //   (0,0,0): connector jigsaw with final_state = minecraft:structure_void
+    //   (0,1,0): secondary jigsaw with invalid final_state = test:not_a_block
+    //   (0,2,0): chest holding emerald
+    {
+      World genSrc;
+      loadArea(genSrc);
+      setStructureStorageRoot(genSrc, tempRoot);
+      const Pos p0{0, 64, 0};
+      const Pos p1{0, 65, 0};
+      const Pos p2{0, 66, 0};
+      genSrc.setBlock(
+          p0, Blocks::JIGSAW.defaultState().with("orientation", "north_up"), 3);
+      if (auto jb = jigsawEntityAt(genSrc, p0)) {
+        jb->name = "test:conn";
+        jb->finalState = "minecraft:structure_void";
+      }
+      genSrc.setBlock(
+          p1, Blocks::JIGSAW.defaultState().with("orientation", "up_north"), 3);
+      if (auto jb = jigsawEntityAt(genSrc, p1)) {
+        jb->name = "test:other";
+        jb->finalState = "test:not_a_block";
+      }
+      genSrc.setBlock(p2, Blocks::CHEST.defaultState(), 3);
+      if (auto chest = genSrc.getBlockEntity<ChestBlockEntity>(p2))
+        chest->setItem(0, itemStack("minecraft:emerald", 4));
+
+      StructureSaveOptions sOpts;
+      sOpts.name = "test:replace_piece";
+      sOpts.origin = p0;
+      sOpts.size = {1, 3, 1};
+      sOpts.writeToDisk = true;
+      require(saveWorldStructureTemplate(genSrc, sOpts),
+              "save jigsaw replace_piece");
+      std::filesystem::copy_file(
+          tempRoot / "generated" / "test" / "structures" / "replace_piece.nbt",
+          structDir / "replace_piece.nbt",
+          std::filesystem::copy_options::overwrite_existing);
+      setStructureStorageRoot(genSrc, std::nullopt);
+    }
+
+    {
+      std::ofstream out(poolDir / "replace_pool.json");
+      out << R"({
+        "fallback": "minecraft:empty",
+        "elements": [{
+          "weight": 1,
+          "element": {
+            "element_type": "minecraft:single_pool_element",
+            "location": "test:replace_piece",
+            "processors": "minecraft:empty",
+            "projection": "rigid"
+          }
+        }]
+      })";
+    }
+
+    {
+      World w;
+      loadArea(w);
+      setJigsawTemplatePoolRoot(w, tempRoot);
+      const Pos rootPos{4, 64, 4};
+      const Pos anchorPos{5, 64, 4}; // east of rootPos
+      w.setBlock(rootPos,
+                 Blocks::JIGSAW.defaultState().with("orientation", "east_up"),
+                 3);
+      auto rootBe = jigsawEntityAt(w, rootPos);
+      require(rootBe != nullptr, "root jigsaw exists");
+      rootBe->pool = "test:replace_pool";
+      rootBe->target = "test:conn";
+
+      // Pre-populate destination blocks + existing container with iron_ingot.
+      w.setBlock(anchorPos, Blocks::GOLD_BLOCK.defaultState(), 2);
+      w.setBlock(Pos{5, 65, 4}, Blocks::DIAMOND_BLOCK.defaultState(), 2);
+      w.setBlock(Pos{5, 66, 4}, Blocks::CHEST.defaultState(), 2);
+      auto oldChest = w.getBlockEntity<ChestBlockEntity>(Pos{5, 66, 4});
+      require(oldChest != nullptr, "existing destination chest exists");
+      oldChest->setItem(0, itemStack("minecraft:iron_ingot", 9));
+
+      require(rootBe->generate(w, rootPos, 2, false),
+              "jigsaw generate with keepJigsaws=false succeeds");
+      require(w.getBlock(anchorPos).is(Blocks::GOLD_BLOCK),
+              "structure_void final_state skips destination block");
+      require(w.getBlock(Pos{5, 65, 4}).is(Blocks::DIAMOND_BLOCK),
+              "invalid final_state skips destination block");
+      auto newChest = w.getBlockEntity<ChestBlockEntity>(Pos{5, 66, 4});
+      require(newChest != nullptr &&
+                  newChest->getItem(0).is(Items::EMERALD) &&
+                  newChest->getItem(0).count == 4,
+              "jigsaw chest template NBT installed");
+      int droppedItems = 0;
+      for (const auto &ent : w.entities) {
+        if (ent && !ent->isRemoved() && ent->isItemEntity())
+          ++droppedItems;
+      }
+      require(droppedItems == 0,
+              "jigsaw barrier-first placement must not spill previous chest contents");
+      setJigsawTemplatePoolRoot(w, std::nullopt);
+    }
+
+    // S3D-P1-22: ListPoolElement reads connectors from first child, combines
+    // bounds, and places ALL children at the same anchor.
+    {
+      World genSrc;
+      loadArea(genSrc);
+      setStructureStorageRoot(genSrc, tempRoot);
+      // Child 0: 1x1x1 connector jigsaw -> final_state = gold_block
+      genSrc.setBlock(
+          Pos{0, 64, 0},
+          Blocks::JIGSAW.defaultState().with("orientation", "north_up"), 3);
+      if (auto jb = jigsawEntityAt(genSrc, Pos{0, 64, 0})) {
+        jb->name = "test:list_conn";
+        jb->finalState = "minecraft:gold_block";
+      }
+      StructureSaveOptions sOpts;
+      sOpts.name = "test:list_child0";
+      sOpts.origin = {0, 64, 0};
+      sOpts.size = {1, 1, 1};
+      sOpts.writeToDisk = true;
+      require(saveWorldStructureTemplate(genSrc, sOpts), "save list_child0");
+      std::filesystem::copy_file(
+          tempRoot / "generated" / "test" / "structures" / "list_child0.nbt",
+          structDir / "list_child0.nbt",
+          std::filesystem::copy_options::overwrite_existing);
+
+      // Child 1: 1x2x1 with (0,0,0)=structure_void and (0,1,0)=emerald_block (no jigsaws!)
+      genSrc.setBlock(Pos{4, 64, 0}, Blocks::STRUCTURE_VOID.defaultState(), 3);
+      genSrc.setBlock(Pos{4, 65, 0}, Blocks::EMERALD_BLOCK.defaultState(), 3);
+      sOpts.name = "test:list_child1";
+      sOpts.origin = {4, 64, 0};
+      sOpts.size = {1, 2, 1};
+      require(saveWorldStructureTemplate(genSrc, sOpts), "save list_child1");
+      std::filesystem::copy_file(
+          tempRoot / "generated" / "test" / "structures" / "list_child1.nbt",
+          structDir / "list_child1.nbt",
+          std::filesystem::copy_options::overwrite_existing);
+      setStructureStorageRoot(genSrc, std::nullopt);
+    }
+
+    {
+      std::ofstream out(poolDir / "list_pool.json");
+      out << R"({
+        "fallback": "minecraft:empty",
+        "elements": [{
+          "weight": 1,
+          "element": {
+            "element_type": "minecraft:list_pool_element",
+            "projection": "rigid",
+            "elements": [
+              {
+                "element_type": "minecraft:single_pool_element",
+                "location": "test:list_child0",
+                "processors": "minecraft:empty",
+                "projection": "rigid"
+              },
+              {
+                "element_type": "minecraft:single_pool_element",
+                "location": "test:list_child1",
+                "processors": "minecraft:empty",
+                "projection": "rigid"
+              }
+            ]
+          }
+        }]
+      })";
+    }
+
+    {
+      World w;
+      loadArea(w);
+      setJigsawTemplatePoolRoot(w, tempRoot);
+      const Pos rootPos{4, 64, 10};
+      const Pos anchorPos{5, 64, 10};
+      w.setBlock(rootPos,
+                 Blocks::JIGSAW.defaultState().with("orientation", "east_up"),
+                 3);
+      auto rootBe = jigsawEntityAt(w, rootPos);
+      require(rootBe != nullptr, "list pool root jigsaw exists");
+      rootBe->pool = "test:list_pool";
+      rootBe->target = "test:list_conn";
+
+      require(rootBe->generate(w, rootPos, 2, false),
+              "ListPoolElement jigsaw generate succeeds");
+      require(w.getBlock(anchorPos).is(Blocks::GOLD_BLOCK),
+              "ListPoolElement child 0 placed and replaced with gold_block");
+      require(w.getBlock(Pos{5, 65, 10}).is(Blocks::EMERALD_BLOCK),
+              "ListPoolElement child 1 placed at same anchor despite having no connectors");
+      setJigsawTemplatePoolRoot(w, std::nullopt);
+    }
+  }
+
+  std::filesystem::remove_all(tempRoot, ec);
+}
+
 void testSkeletonRemoval() {
   require(!SkeletonBlockEntity::isSkeletonType(BlockEntityType::StructureBlock),
           "structure block no longer skeleton");
@@ -1013,6 +1405,7 @@ int main(int argc, char **argv) {
   testRedstoneTrigger();
   testPlaceStructureSameSizeAndPlacementPasses();
   testStructureP1Fixes();
+  testStructureAndJigsawBatchR2Fixes();
   testPacketWire();
   testSkeletonRemoval();
   if (argc >= 2) {

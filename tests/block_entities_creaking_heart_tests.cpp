@@ -6,8 +6,10 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/engine_types.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_game_rules.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <array>
 #include <cassert>
@@ -504,6 +506,117 @@ void testRegistryPromotion() {
   assert(uuid != nullptr && uuid->isIntArray() && uuid->asInts().size() == 4);
 }
 
+// ===========================================================================
+// 7. Batch R2 回归：S3D-P1-14（生成地形校验+事件）与 S3D-P1-15（归因 45 刻拆除）
+// ===========================================================================
+void testCreakingHeartBatchR2Fixes() {
+  // S3D-P1-14: Leaves & non-full-top slabs are rejected; sturdy full floor spawns
+  // with GameEvent::EntityPlace and entity event 60.
+  {
+    World world;
+    world.setSeed(10101);
+    world.difficulty = Difficulty::Normal;
+    world.rules.spawnMobs = true;
+    world.rules.spawnMonsters = true;
+    world.setDayTime(18000);
+    // Floor of leaves -> ON_TOP_OF_COLLIDER_NO_LEAVES rejects all positions.
+    for (int x = -20; x <= 20; ++x)
+      for (int z = -20; z <= 20; ++z) {
+        world.loadChunk(x >> 4, z >> 4);
+        world.rawSetBlock(Pos{x, 63, z}, Blocks::OAK_LEAVES.defaultState());
+      }
+    const Pos heartPos{0, 65, 0};
+    world.setBlock(heartPos.relative(Direction::Down),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    world.setBlock(heartPos.relative(Direction::Up),
+                   Blocks::PALE_OAK_LOG.defaultState(), 18);
+    // Cap the upper log with leaves so the Creaking cannot spawn on top of the log itself.
+    world.rawSetBlock(Pos{0, 67, 0}, Blocks::OAK_LEAVES.defaultState());
+    world.rawSetBlock(Pos{0, 68, 0}, Blocks::OAK_LEAVES.defaultState());
+    auto heart = placeHeart(world, heartPos, true, "awake");
+    spawnPlayer(world, Vec3{0.5, 64.0, 8.5});
+    tickHeart(world, heartPos, 40);
+    assert(!heart->creakingUuid.has_value());
+
+    // Bottom stone slabs (top face not full sturdy) -> still rejected.
+    for (int x = -20; x <= 20; ++x)
+      for (int z = -20; z <= 20; ++z)
+        world.rawSetBlock(Pos{x, 63, z},
+                          Blocks::STONE_SLAB.defaultState().with("type",
+                                                                 "bottom"));
+    tickHeart(world, heartPos, 40);
+    assert(!heart->creakingUuid.has_value());
+
+    // Replace with sturdy stone floor -> spawns, emits EntityPlace + event 60.
+    fillFloor(world, -20, 20, 63, -20, 20);
+    bool sawEntityPlace = false;
+    bool sawEvent60 = false;
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &) {
+          if (id == GameEventId::EntityPlace)
+            sawEntityPlace = true;
+        };
+    world.observers().entityEventObserver = [&](int, std::uint8_t ev) {
+      if (ev == 60)
+        sawEvent60 = true;
+    };
+    for (int i = 0; i < 200 && !heart->creakingUuid; ++i)
+      tickHeart(world, heartPos);
+    world.observers().gameEventObserver = nullptr;
+    world.observers().entityEventObserver = nullptr;
+    assert(heart->creakingUuid.has_value());
+    assert(sawEntityPlace);
+    assert(sawEvent60);
+  }
+
+  // S3D-P1-15: playerWillDestroy & onExplosionHit enter attributed 45-tick teardown
+  // instead of immediate discard.
+  {
+    World world;
+    world.setSeed(20202);
+    fillFloor(world, -4, 4, 63, -4, 4);
+    const Pos heartPos{0, 65, 0};
+    auto heart = placeHeart(world, heartPos, true, "awake");
+    auto creaking = addBoundCreaking(world, heartPos, Vec3{3.5, 64.0, 3.5});
+    heart->creakingUuid = creaking->uuid;
+
+    Blocks::CREAKING_HEART.playerWillDestroy(
+        world, heartPos, world.getBlock(heartPos), false);
+    assert(!heart->creakingUuid.has_value());
+    assert(creaking->isTearingDown());
+    assert(creaking->health() == 0.0f);
+    assert(!creaking->isRemoved());
+
+    // Breaking the block afterwards must not abruptly discard the tearing-down creaking.
+    world.setBlock(heartPos, airState(), 3);
+    assert(!creaking->isRemoved());
+
+    // After ticking past Creaking's 45-tick teardown window, Creaking discards.
+    for (int t = 0; t < 50 && !creaking->isRemoved(); ++t)
+      world.tick();
+    assert(creaking->isRemoved());
+  }
+
+  {
+    World world;
+    world.setSeed(30303);
+    fillFloor(world, -4, 4, 63, -4, 4);
+    const Pos heartPos{0, 65, 0};
+    auto heart = placeHeart(world, heartPos, true, "awake");
+    auto creaking = addBoundCreaking(world, heartPos, Vec3{3.5, 64.0, 3.5});
+    heart->creakingUuid = creaking->uuid;
+
+    ExplosionHitContext ectx;
+    ectx.interaction = ExplosionBlockInteraction::Destroy;
+    Blocks::CREAKING_HEART.onExplosionHit(
+        world, heartPos, world.getBlock(heartPos), ectx);
+    assert(!heart->creakingUuid.has_value());
+    assert(creaking->isTearingDown());
+    assert(creaking->health() == 0.0f);
+    assert(!creaking->isRemoved());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +629,7 @@ int main() {
   testDaytimeThunderDoesNotWakeHeart();
   testAnalogOutputByDistance();
   testRegistryPromotion();
+  testCreakingHeartBatchR2Fixes();
   std::cout << "block_entities_creaking_heart_tests passed\n";
   return 0;
 }

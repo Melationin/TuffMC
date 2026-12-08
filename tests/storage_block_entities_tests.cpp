@@ -9,6 +9,7 @@
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
@@ -16,9 +17,12 @@
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -2736,9 +2740,14 @@ void testBeeAndBeehiveLifecycle() {
       }
     }
     assert(releasedAngryBee != nullptr);
+    // S3D-P1-16: BeehiveBlockEntity.emptyAllLivingFromHive calls bee.setTarget(player)
+    // without starting the persistent anger timer synchronously; NeutralMob updates
+    // persistent anger on the bee's next AI tick.
+    assert(releasedAngryBee->getTarget().get() == player.get());
+    assert(!releasedAngryBee->isAngry());
+    releasedAngryBee->customServerAiStep(world);
     assert(releasedAngryBee->isAngry());
     assert(releasedAngryBee->isAngryAt(*player, world));
-    assert(releasedAngryBee->getTarget().get() == player.get());
 
     world.observers().soundObserver = nullptr;
   }
@@ -3757,6 +3766,443 @@ void testTrack3DParityFixes() {
   }
 }
 
+void testBatchR2ReAuditFixes() {
+  // 1. S3D-P1-1: Sign text-filtering preference (hasMessage, signHasEditableText,
+  //    signUseItemOn, signUseWithoutItem).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos signPos{2, 64, 2};
+    const Pos targetPos{2, 66, 2};
+    world.setBlock(signPos, Blocks::OAK_SIGN.defaultState().with("rotation", "0"), 3);
+    world.setBlock(targetPos, airState(), 2);
+    auto sign = signEntityAt(world, signPos);
+    assert(sign != nullptr);
+    // Raw front text has a message + click command, filtered front text is blank.
+    nbt::Tag rawCmd = nbt::Tag::makeCompound();
+    rawCmd.put("text", nbt::Tag::makeString("Click"));
+    nbt::Tag clickEv = nbt::Tag::makeCompound();
+    clickEv.put("action", nbt::Tag::makeString("run_command"));
+    clickEv.put("command", nbt::Tag::makeString("setblock 2 66 2 minecraft:gold_block"));
+    rawCmd.put("click_event", std::move(clickEv));
+    sign->frontText.messages[0] = std::move(rawCmd);
+    sign->frontText.filteredMessages[0] = nbt::Tag::makeString("");
+    assert(sign->frontText.hasMessage(false));
+    assert(!sign->frontText.hasMessage(true));
+
+    // Non-literal compound on raw back line vs plain string on filtered back line.
+    nbt::Tag nonLiteral = nbt::Tag::makeCompound();
+    nonLiteral.put("translate", nbt::Tag::makeString("block.minecraft.stone"));
+    sign->backText.messages[0] = std::move(nonLiteral);
+    sign->backText.filteredMessages[0] = nbt::Tag::makeString("Plain");
+    assert(!signHasEditableText(*sign, false, false));
+    assert(signHasEditableText(*sign, false, true));
+
+    auto filteredPlayer = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 4.5}, "Filtered");
+    filteredPlayer->setTextFilteringEnabled(true);
+    world.addEntity(filteredPlayer);
+    auto unfilteredPlayer = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 4.5}, "Unfiltered");
+    unfilteredPlayer->setTextFilteringEnabled(false);
+    world.addEntity(unfilteredPlayer);
+
+    // Waxed sign with click_event only on unfiltered line: filtered player does
+    // not run the click command; unfiltered player executes it.
+    sign->isWaxed = true;
+    BlockUseContext ctx;
+    ctx.playerYaw = 180.0f;
+    ctx.sourceEntity = filteredPlayer.get();
+    assert(Blocks::OAK_SIGN.useWithoutItem(world, signPos,
+                                           world.getBlock(signPos), ctx));
+    assert(world.getBlock(targetPos).isAir());
+    ctx.sourceEntity = unfilteredPlayer.get();
+    assert(Blocks::OAK_SIGN.useWithoutItem(world, signPos,
+                                           world.getBlock(signPos), ctx));
+    assert(world.getBlock(targetPos).is(Blocks::GOLD_BLOCK));
+
+    // Unwaxed sign: filtered player cannot dye when filtered text is blank,
+    // unfiltered player can.
+    sign->isWaxed = false;
+    ItemStack dye = itemStack(Items::RED_DYE, 1);
+    ctx.heldItem = &dye;
+    ctx.sourceEntity = filteredPlayer.get();
+    assert(!Blocks::OAK_SIGN.useItemOn(world, signPos, world.getBlock(signPos),
+                                       ctx));
+    ctx.sourceEntity = unfilteredPlayer.get();
+    assert(Blocks::OAK_SIGN.useItemOn(world, signPos, world.getBlock(signPos),
+                                      ctx));
+    assert(sign->frontText.color == "red");
+  }
+
+  // 2. S3D-P1-2: wallHangingSignShouldChain helper.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos pos{4, 64, 2};
+    const BlockState wallHanging =
+        Blocks::OAK_WALL_HANGING_SIGN.defaultState().with("facing", "north");
+    world.setBlock(pos, wallHanging, 3);
+    auto sign = signEntityAt(world, pos);
+    assert(sign != nullptr);
+    auto player =
+        std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 0.5}, "Chainer");
+    world.addEntity(player);
+    const ItemStack hangingItem = itemStack(Items::OAK_HANGING_SIGN, 1);
+    const ItemStack stick = itemStack(Items::STICK, 1);
+
+    // Side face (East/West) with hanging sign item chains (returns true).
+    assert(wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                      hangingItem, Direction::East, false));
+    // Non-hanging-sign item never chains.
+    assert(!wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                       stick, Direction::East, false));
+    // Front/back editable faces (North/South) never chain.
+    assert(!wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                       hangingItem, Direction::North, false));
+    assert(!wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                       hangingItem, Direction::South, false));
+    // Waxed sign without click commands still chains on side face; with click
+    // commands on faced side, does not chain unless filtered view hides them.
+    sign->isWaxed = true;
+    assert(wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                      hangingItem, Direction::East, false));
+    nbt::Tag cmdLine = nbt::Tag::makeCompound();
+    cmdLine.put("text", nbt::Tag::makeString("Run"));
+    nbt::Tag clickEv = nbt::Tag::makeCompound();
+    clickEv.put("action", nbt::Tag::makeString("run_command"));
+    clickEv.put("command", nbt::Tag::makeString("say test"));
+    cmdLine.put("click_event", std::move(clickEv));
+    sign->frontText.messages[0] = std::move(cmdLine);
+    sign->frontText.filteredMessages[0] = nbt::Tag::makeString("");
+    assert(!wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                       hangingItem, Direction::East, false));
+    assert(wallHangingSignShouldChain(world, pos, wallHanging, player.get(),
+                                      hangingItem, Direction::East, true));
+  }
+
+  // 3. S3D-P1-5: Campfire queries active world.recipes().
+  {
+    auto customRecipes = std::make_shared<RecipeRegistry>();
+    std::string err;
+    const bool ok = customRecipes->loadSingleJson(
+        "test:campfire_stick_to_diamond",
+        R"({"type":"minecraft:campfire_cooking","ingredient":"minecraft:stick","result":{"id":"minecraft:diamond"},"experience":0.35,"cookingtime":10})",
+        err);
+    assert(ok);
+
+    World world;
+    world.loadChunk(0, 0);
+    world.setRecipes(customRecipes);
+    const Pos cfPos{6, 64, 2};
+    world.setBlock(cfPos, Blocks::CAMPFIRE.defaultState(), 3);
+    auto cf = campfireEntityAt(world, cfPos);
+    assert(cf != nullptr);
+
+    // Default beef is absent from custom registry -> rejected.
+    ItemStack beef = itemStack(Items::BEEF, 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &beef;
+    assert(!Blocks::CAMPFIRE.useItemOn(world, cfPos, world.getBlock(cfPos),
+                                       ctx));
+
+    // Custom stick recipe -> accepted, cooks in 10 ticks into diamond.
+    ItemStack stick = itemStack(Items::STICK, 1);
+    bool consumed = false;
+    ctx.creative = false;
+    ctx.heldItem = &stick;
+    ctx.consumeHeldItem = &consumed;
+    assert(Blocks::CAMPFIRE.useItemOn(world, cfPos, world.getBlock(cfPos),
+                                      ctx));
+    assert(consumed);
+    assert(cf->cookingTime[0] == 10);
+    for (int t = 0; t < 10; ++t)
+      cf->cookTick(world, cfPos, world.getBlock(cfPos));
+    bool droppedDiamond = false;
+    for (const auto &e : world.entities) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+          ie && !ie->isRemoved() && ie->item.is(Items::DIAMOND)) {
+        droppedDiamond = true;
+      }
+    }
+    assert(droppedDiamond);
+  }
+
+  // 4. S3D-P1-6: Jukebox preRemove routes through record change + stop events
+  //    without resurrecting the broken block.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos jPos{8, 64, 2};
+    world.setBlock(jPos, Blocks::JUKEBOX.defaultState(), 3);
+    ItemStack disc = itemStack(Items::MUSIC_DISC_13, 1);
+    BlockUseContext ctx;
+    ctx.heldItem = &disc;
+    assert(Blocks::JUKEBOX.useItemOn(world, jPos, world.getBlock(jPos), ctx));
+    assert(jukeboxEntityAt(world, jPos)->isPlaying());
+
+    std::vector<GameEventId> events;
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &) {
+          events.push_back(id);
+        };
+    world.setBlock(jPos, airState(), 3);
+    world.observers().gameEventObserver = nullptr;
+
+    assert(world.getBlock(jPos).isAir());
+    assert(std::find(events.begin(), events.end(), GameEventId::BlockChange) !=
+           events.end());
+    assert(std::find(events.begin(), events.end(),
+                     GameEventId::JukeboxStopPlay) != events.end());
+    bool droppedDisc = false;
+    for (const auto &e : world.entities) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get());
+          ie && !ie->isRemoved() && ie->item.is(Items::MUSIC_DISC_13)) {
+        droppedDisc = true;
+      }
+    }
+    assert(droppedDisc);
+  }
+
+  // 5. S3D-P1-8: DecoratedPot unpack uses LootTable::fill with lootTableSeed.
+  {
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    std::string err;
+    assert(lootReg->loadSingleJson(
+        "test:pot_seeded",
+        R"({"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","weight":1},{"type":"minecraft:item","name":"minecraft:diamond","weight":1}]}]})",
+        err));
+    auto unpackWithSeed = [&](std::int64_t seed) {
+      World w;
+      w.loadChunk(0, 0);
+      w.setLootTables(lootReg);
+      const Pos p{2, 64, 6};
+      w.setBlock(p, Blocks::DECORATED_POT.defaultState(), 2);
+      auto pot = decoratedPotEntityAt(w, p);
+      assert(pot != nullptr);
+      pot->lootTable = "test:pot_seeded";
+      pot->lootTableSeed = seed;
+      (void)Blocks::DECORATED_POT.getAnalogOutputSignal(
+          w, p, w.getBlock(p), Direction::North);
+      assert(!pot->lootTable.has_value());
+      assert(pot->lootTableSeed == 0);
+      return std::string(pot->item.id());
+    };
+    const std::string first = unpackWithSeed(123456789LL);
+    const std::string second = unpackWithSeed(123456789LL);
+    assert(first == second);
+    assert(first == "minecraft:emerald" || first == "minecraft:diamond");
+  }
+
+  // 6. S3D-P1-16: BeehiveBlockEntity::angerNearbyBees uses NO_SPECTATORS for draw,
+  //    includes Creative in draw, and delegates target validation to Mob::setTarget.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos hivePos{10, 64, 6};
+    world.setBlock(hivePos, Blocks::BEEHIVE.defaultState(), 3);
+    auto hive = beehiveEntityAt(world, hivePos);
+    assert(hive != nullptr);
+
+    auto spectator = std::make_shared<ServerPlayer>(
+        world, Vec3{10.5, 64.0, 7.5}, "Spec");
+    spectator->spectator = true;
+    world.addEntity(spectator);
+
+    auto creative = std::make_shared<ServerPlayer>(
+        world, Vec3{10.5, 64.0, 7.5}, "Crea");
+    creative->creative = true;
+    world.addEntity(creative);
+
+    auto bee = std::dynamic_pointer_cast<Bee>(
+        createEntityById(world, "minecraft:bee", Vec3{10.5, 65.0, 7.5}));
+    world.addEntity(bee);
+
+    // Only Spectator + Creative nearby: Spectator excluded, Creative drawn then
+    // rejected by Mob::setTarget -> bee has no target and is not angry.
+    hive->angerNearbyBees(world, hivePos, nullptr);
+    assert(bee->getTarget() == nullptr);
+    assert(!bee->isAngry());
+
+    // Add Survival player alongside Creative: with multiple bees some draw
+    // Survival (targeted immediately, !isAngry until tick) and some draw Creative
+    // (rejected, target remains nullptr).
+    world.setSeed(42);
+    auto survival = std::make_shared<ServerPlayer>(
+        world, Vec3{10.5, 64.0, 7.5}, "Surv");
+    survival->creative = false;
+    world.addEntity(survival);
+    std::vector<std::shared_ptr<Bee>> swarm;
+    for (int i = 0; i < 20; ++i) {
+      auto b = std::dynamic_pointer_cast<Bee>(
+          createEntityById(world, "minecraft:bee", Vec3{10.5, 65.0, 7.5}));
+      world.addEntity(b);
+      swarm.push_back(b);
+    }
+    hive->angerNearbyBees(world, hivePos, nullptr);
+    int targetedSurvival = 0;
+    int untargeted = 0;
+    for (const auto &b : swarm) {
+      assert(!b->isAngry()); // setTarget does not synchronously start anger timer
+      if (b->getTarget().get() == survival.get())
+        ++targetedSurvival;
+      else if (b->getTarget() == nullptr)
+        ++untargeted;
+      else
+        assert(false && "creative/spectator must never become bee target");
+    }
+    assert(targetedSurvival > 0 && untargeted > 0);
+  }
+
+  // 7. S3D-P1-17: Beehive releaseOccupant rejects non-beehive_inhabitors before
+  //    honey increment, sound, GameEvent::BlockChange, or occupant removal.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDayTime(6000);
+    world.weather().raining = false;
+    const Pos hivePos{12, 64, 6};
+    world.setBlock(hivePos,
+                   Blocks::BEEHIVE.defaultState().with("facing", "south"), 3);
+    auto hive = beehiveEntityAt(world, hivePos);
+    assert(hive != nullptr);
+
+    nbt::Tag occ = nbt::Tag::makeCompound();
+    nbt::Tag ed = nbt::Tag::makeCompound();
+    ed.put("id", nbt::Tag::makeString("minecraft:pig"));
+    occ.put("entity_data", std::move(ed));
+    occ.put("ticks_in_hive", nbt::Tag::makeInt(2500));
+    occ.put("min_ticks_in_hive", nbt::Tag::makeInt(2400));
+    hive->bees.push_back(std::move(occ));
+
+    int exitSounds = 0;
+    int blockChanges = 0;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      if (s.soundId == "minecraft:block.beehive.exit")
+        ++exitSounds;
+    };
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &) {
+          if (id == GameEventId::BlockChange)
+            ++blockChanges;
+        };
+
+    auto released = hive->emptyAllLivingFromHive(
+        world, hivePos, world.getBlock(hivePos), nullptr,
+        BeeReleaseStatus::HoneyDelivered);
+    world.observers().soundObserver = nullptr;
+    world.observers().gameEventObserver = nullptr;
+
+    assert(released.empty());
+    assert(hive->occupantCount() == 1);
+    assert(propertyValue(world.getBlock(hivePos), PropertyKind::HoneyLevel,
+                         0) == 0);
+    assert(exitSounds == 0);
+    assert(blockChanges == 0);
+  }
+
+  // 8. S3D-P1-25: Bell resonance/glowing uses minecraft:raiders entity_type tag.
+  {
+    const std::filesystem::path packRoot =
+        std::filesystem::temp_directory_path() / "tuff_bell_raiders_tag_test";
+    std::error_code ec;
+    std::filesystem::remove_all(packRoot, ec);
+    const auto tagPath =
+        packRoot / "data/minecraft/tags/entity_type/raiders.json";
+    std::filesystem::create_directories(tagPath.parent_path(), ec);
+    {
+      std::ofstream out(tagPath, std::ios::binary | std::ios::trunc);
+      out << R"({"replace":true,"values":["minecraft:pig"]})";
+    }
+
+    World world;
+    world.loadChunk(0, 0);
+    const auto reloadRes = world.reloadTags({packRoot});
+    assert(reloadRes.applied);
+
+    const Pos bellPos{4, 64, 10};
+    world.setBlock(bellPos, Blocks::BELL.defaultState(), 3);
+    auto bell = bellEntityAt(world, bellPos);
+    assert(bell != nullptr);
+
+    auto pig = std::dynamic_pointer_cast<LivingEntity>(
+        createEntityById(world, "minecraft:pig", Vec3{8.5, 64.0, 10.5}));
+    auto pillager = std::dynamic_pointer_cast<LivingEntity>(
+        createEntityById(world, "minecraft:pillager", Vec3{8.5, 64.0, 10.5}));
+    assert(pig != nullptr && pillager != nullptr);
+    world.addEntity(pig);
+    world.addEntity(pillager);
+
+    bell->onHit(world, bellPos, world.getBlock(bellPos), Direction::North);
+    assert(Blocks::BELL.triggerEvent(world, bellPos, world.getBlock(bellPos), 1,
+                                     static_cast<int>(Direction::North)));
+    for (int i = 0; i < 65; ++i) {
+      world.setGameTime(world.gameTime() + 1);
+      blockEntityTypeDesc(BlockEntityType::Bell)
+          .tickServer(world, bellPos, world.getBlock(bellPos), *bell);
+    }
+    assert(pig->hasEffect(MobEffectId::Glowing));
+    assert(!pillager->hasEffect(MobEffectId::Glowing));
+
+    world.reloadTags({});
+    std::filesystem::remove_all(packRoot, ec);
+  }
+
+  // 9. Pre-agreed: CommandBlockEntity::onModeSwitch(world, pos).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos repPos{6, 64, 12};
+    world.rawSetBlock(repPos, Blocks::REPEATING_COMMAND_BLOCK.defaultState());
+    auto repBe = std::make_shared<CommandBlockEntity>(
+        repPos, Blocks::REPEATING_COMMAND_BLOCK.defaultState());
+    world.setBlockEntity(repBe);
+    repBe->powered = false;
+    repBe->automatic = false;
+    repBe->onModeSwitch(world, repPos);
+    assert(!world.hasScheduledTick(repPos,
+                                   BlockRef(Blocks::REPEATING_COMMAND_BLOCK)));
+    repBe->automatic = true;
+    repBe->onModeSwitch(world, repPos);
+    assert(world.hasScheduledTick(repPos,
+                                  BlockRef(Blocks::REPEATING_COMMAND_BLOCK)));
+
+    const Pos impPos{8, 64, 12};
+    world.rawSetBlock(impPos, Blocks::COMMAND_BLOCK.defaultState());
+    auto impBe = std::make_shared<CommandBlockEntity>(
+        impPos, Blocks::COMMAND_BLOCK.defaultState());
+    world.setBlockEntity(impBe);
+    impBe->automatic = true;
+    impBe->onModeSwitch(world, impPos);
+    assert(!world.hasScheduledTick(impPos, BlockRef(Blocks::COMMAND_BLOCK)));
+  }
+
+  // 10. Pre-agreed: World::clearBlockTicksAndEventsInBox(minPos, maxPos).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    const Pos inside{2, 64, 2};
+    const Pos outside{8, 64, 8};
+    world.setBlock(inside, Blocks::REPEATER.defaultState(), 2);
+    world.setBlock(outside, Blocks::REPEATER.defaultState(), 2);
+    world.scheduleTick(inside, BlockRef(Blocks::REPEATER), 5);
+    world.scheduleTick(outside, BlockRef(Blocks::REPEATER), 5);
+    world.blockEvent(inside, BlockRef(Blocks::PISTON), 0, 1);
+    world.blockEvent(outside, BlockRef(Blocks::PISTON), 0, 1);
+
+    assert(world.hasScheduledTick(inside, BlockRef(Blocks::REPEATER)));
+    assert(world.hasScheduledTick(outside, BlockRef(Blocks::REPEATER)));
+    assert(world.blockEventCount() == 2);
+
+    world.clearBlockTicksAndEventsInBox(Pos{1, 63, 1}, Pos{3, 65, 3});
+    assert(!world.hasScheduledTick(inside, BlockRef(Blocks::REPEATER)));
+    assert(world.hasScheduledTick(outside, BlockRef(Blocks::REPEATER)));
+    assert(world.blockEventCount() == 1);
+    const auto remainingEvents = world.pendingBlockEvents();
+    assert(remainingEvents.size() == 1 && remainingEvents[0].pos == outside);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -3784,6 +4230,7 @@ int main() {
   testShelfSideChainAndHotbarSwap();
   testStorageBlockEntityClientSync();
   testTrack3DParityFixes();
+  testBatchR2ReAuditFixes();
   std::cout << "storage_block_entities_tests passed!\n";
   return 0;
 }
