@@ -53,7 +53,11 @@ public:
   MerchantOffers &getOffers(World &world);
   const MerchantOffers &offers() const noexcept { return offers_; }
   MerchantOffers &mutableOffers() noexcept { return offers_; }
-  void setOffers(MerchantOffers offers) { offers_ = std::move(offers); }
+  std::uint64_t offersRevision() const noexcept { return offersRevision_; }
+  void setOffers(MerchantOffers offers) {
+    offers_ = std::move(offers);
+    ++offersRevision_;
+  }
 
   virtual void setTradingPlayer(std::shared_ptr<ServerPlayer> player);
   std::shared_ptr<ServerPlayer> getTradingPlayer() const;
@@ -97,6 +101,7 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
   MerchantOffers offers_;
+  std::uint64_t offersRevision_ = 0;
   std::weak_ptr<ServerPlayer> tradingPlayer_;
   std::vector<ItemStack> inventory_;
 };

@@ -527,7 +527,10 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
       (void)r.u8();
       (void)r.bool_();
       (void)r.bool_();
-      (void)r.bool_();
+      if (r.bool_()) { // lastDeathLocation (S5A-P1-17)
+        (void)r.string();
+        (void)r.position();
+      }
       (void)r.varInt();
       (void)r.varInt();
       assert(r.u8() == 0); // dataToKeep = 0
@@ -558,7 +561,7 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
   }
   assert(sawNoRespawnBlock);
 
-  // keep_inventory = true preserves items, XP, and sets dataToKeep = 1.
+  // keep_inventory = true preserves items & XP; death respawn still sets dataToKeep = 0 per Vanilla 26.1 (S5A-P1-17).
   world.rules.keepInventory = true;
   sp->respawnPos.reset();
   session.setGameMode(1);
@@ -588,10 +591,13 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
       (void)r.u8();
       (void)r.bool_();
       (void)r.bool_();
-      (void)r.bool_();
+      if (r.bool_()) { // lastDeathLocation (S5A-P1-17)
+        (void)r.string();
+        (void)r.position();
+      }
       (void)r.varInt();
       (void)r.varInt();
-      assert(r.u8() == 1);
+      assert(r.u8() == 0);
       sawRespawnKeep = true;
     }
   }
@@ -2026,7 +2032,7 @@ int main(int argc, char **argv) {
         sawDiff = true;
       } else if (p.id == spawnPosPktId) {
         Reader r(p.payload);
-        assert(r.string() == "minecraft:the_nether");
+        assert(r.string() == "minecraft:overworld");
         sawSpawnPos = true;
       } else if (p.id == abilitiesPktId) {
         Reader r(p.payload);

@@ -3,6 +3,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
+#include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/portal.hpp"
@@ -28,7 +29,104 @@
 #include <stdexcept>
 
 namespace tuff {
+namespace detail {
+thread_local bool gSafeModeWorldOpen = false;
+void setSafeModeWorldOpen(bool enabled) noexcept {
+  gSafeModeWorldOpen = enabled;
+}
+bool isSafeModeWorldOpen() noexcept { return gSafeModeWorldOpen; }
+} // namespace detail
+
 namespace {
+
+std::string utf8FilenameString(const std::filesystem::path &path) {
+  const std::u8string u8 = path.filename().u8string();
+  return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+}
+
+void appendUniquePackId(std::vector<std::string> &dst, std::string_view id) {
+  if (id.empty())
+    return;
+  if (std::find(dst.begin(), dst.end(), id) == dst.end())
+    dst.emplace_back(id);
+}
+
+DataPackState buildInitialDataPackState(const nbt::RootTag &levelRoot,
+                                        const WorldDataPackSelection &selection,
+                                        bool safeMode) {
+  DataPackState state;
+  state.enabledPacks.clear();
+  state.disabledPacks.clear();
+
+  const nbt::Tag *dataTag = levelRoot.value.get("Data");
+  const nbt::Tag *dpTag =
+      (dataTag && dataTag->isCompound()) ? dataTag->get("DataPacks") : nullptr;
+  const nbt::Tag *enTag =
+      (dpTag && dpTag->isCompound()) ? dpTag->get("Enabled") : nullptr;
+  const nbt::Tag *disTag =
+      (dpTag && dpTag->isCompound()) ? dpTag->get("Disabled") : nullptr;
+
+  if (safeMode) {
+    state.enabledPacks.push_back("vanilla");
+    if (enTag && enTag->isList()) {
+      for (const nbt::Tag &entry : enTag->asList()) {
+        if (entry.isString() && entry.asStringView() != "vanilla")
+          appendUniquePackId(state.disabledPacks, entry.asStringView());
+      }
+    }
+    if (disTag && disTag->isList()) {
+      for (const nbt::Tag &entry : disTag->asList()) {
+        if (entry.isString() && entry.asStringView() != "vanilla")
+          appendUniquePackId(state.disabledPacks, entry.asStringView());
+      }
+    }
+    return state;
+  }
+
+  if (enTag && enTag->isList()) {
+    for (const nbt::Tag &entry : enTag->asList()) {
+      if (entry.isString())
+        appendUniquePackId(state.enabledPacks, entry.asStringView());
+    }
+  }
+  if (state.enabledPacks.empty())
+    state.enabledPacks.push_back("vanilla");
+  for (const auto &path : selection.paths) {
+    const std::string id = "file/" + utf8FilenameString(path);
+    appendUniquePackId(state.enabledPacks, id);
+  }
+  if (disTag && disTag->isList()) {
+    for (const nbt::Tag &entry : disTag->asList()) {
+      if (!entry.isString())
+        continue;
+      const std::string_view id = entry.asStringView();
+      if (!state.isEnabled(id))
+        appendUniquePackId(state.disabledPacks, id);
+    }
+  }
+  return state;
+}
+
+void syncDataPacksToLevelRoot(nbt::RootTag &levelRoot,
+                              const DataPackState &packs) {
+  nbt::Tag *dataTag = levelRoot.value.get("Data");
+  if (!dataTag || !dataTag->isCompound())
+    return;
+  nbt::Tag dp = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> enabledList;
+  enabledList.reserve(packs.enabledPacks.size());
+  for (const std::string &id : packs.enabledPacks)
+    enabledList.push_back(nbt::Tag::makeString(id));
+  std::vector<nbt::Tag> disabledList;
+  disabledList.reserve(packs.disabledPacks.size());
+  for (const std::string &id : packs.disabledPacks) {
+    if (!packs.isEnabled(id))
+      disabledList.push_back(nbt::Tag::makeString(id));
+  }
+  dp.put("Enabled", nbt::Tag::makeList(8, std::move(enabledList)));
+  dp.put("Disabled", nbt::Tag::makeList(8, std::move(disabledList)));
+  dataTag->put("DataPacks", std::move(dp));
+}
 
 std::vector<PersistentTicketRecord>
 buildPersistentTicketSnapshot(const WorldChunkManager &manager) {
@@ -307,11 +405,19 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     set.randomSequences_->clearDirty();
     std::cerr << "Cannot load " << sequencesPath << ": " << e.what() << '\n';
   }
-  set.packSelection_ =
-      selectWorldDataPacks(worldDir, set.metadata_.levelRoot);
-  set.blockTagPacks_ = set.packSelection_.paths;
-  for (const auto &extra : options.extraBlockTagPacks)
-    set.blockTagPacks_.push_back(extra);
+  const bool safeModeOpen = detail::isSafeModeWorldOpen();
+  if (safeModeOpen) {
+    set.packSelection_ = WorldDataPackSelection{};
+    set.blockTagPacks_.clear();
+  } else {
+    set.packSelection_ =
+        selectWorldDataPacks(worldDir, set.metadata_.levelRoot);
+    set.blockTagPacks_ = set.packSelection_.paths;
+    for (const auto &extra : options.extraBlockTagPacks)
+      set.blockTagPacks_.push_back(extra);
+  }
+  const DataPackState initialDataPacks = buildInitialDataPackState(
+      set.metadata_.levelRoot, set.packSelection_, safeModeOpen);
 
   if (!set.blockTagPacks_.empty()) {
     auto lootReg = std::make_shared<LootTableRegistry>();
@@ -431,6 +537,8 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setSeaLevel(level->generator ? level->generator->seaLevel()
                                                : stem.type.defaultSeaLevel);
     level->world->applyGameRules(set.metadata_.gameRules);
+    level->world->dataPacks().enabledPacks = initialDataPacks.enabledPacks;
+    level->world->dataPacks().disabledPacks = initialDataPacks.disabledPacks;
     set.bindClockReader(*level->world);
     level->world->bindSharedWeather(set.sharedWeather_, false);
     if (level->world->canHaveWeather()) {
@@ -845,6 +953,7 @@ void ServerWorldSet::saveMetadataAndTickets() {
   }
   if (DimensionLevel *ow = overworld(); ow && ow->world) {
     setWorldMetadataWorldBorder(metadata_, ow->world->worldBorder());
+    syncDataPacksToLevelRoot(metadata_.levelRoot, ow->world->dataPacks());
     Scoreboard &sb = ow->world->scoreboard();
     if (sb.hasUnsavedDiffAgainstDocument())
       sb.setDirty();

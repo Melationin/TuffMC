@@ -7,6 +7,7 @@
 //   * net/minecraft/network/protocol/game/ServerboundSetCommandBlockPacket.java
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
+#include "tuff/core/nbt.hpp"
 #include "tuff/network/command_block_packet.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
@@ -543,6 +544,76 @@ void testSessionHandler(const ProtocolData &data) {
     require(afterCond.get() == liveBe.get() && afterCond->powered &&
                 afterCond->lastExecution == 777,
             "conditional toggle preserves live entity, powered, and lastExecution");
+  }
+
+  // S5A-P1-23: translated feedback messages for success, disabled gamerule, and permission denied.
+  {
+    auto findChatKey = [&](const std::vector<CapturedPacket> &pkts,
+                           std::string &outArg0) -> std::string {
+      const int chatId = data.packet("play", "clientbound", "system_chat");
+      for (const auto &p : pkts) {
+        if (p.id != chatId)
+          continue;
+        std::size_t consumed = 0;
+        const nbt::Tag root = nbt::readNetworkAny(p.payload, &consumed);
+        if (!root.isCompound())
+          continue;
+        const nbt::Tag *tr = root.get("translate");
+        if (!tr || !tr->isString())
+          continue;
+        outArg0.clear();
+        if (const nbt::Tag *with = root.get("with");
+            with && with->isList() && !with->asList().empty() &&
+            with->asList()[0].isString()) {
+          outArg0 = with->asList()[0].asString();
+        }
+        return tr->asString();
+      }
+      return {};
+    };
+
+    // 1. Enabled command blocks -> advMode.setCommand.success with command arg.
+    world.rules.commandBlocksWork = true;
+    ServerboundSetCommandBlockPacket okPkt;
+    okPkt.pos = pos;
+    okPkt.command = "say hello";
+    okPkt.mode = CommandBlockMode::Redstone;
+    okPkt.trackOutput = true;
+    Writer w;
+    writeServerboundSetCommandBlockPacket(w, okPkt);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_command_block"), w.data));
+    std::string arg0;
+    require(findChatKey(drainPackets(session), arg0) ==
+                    "advMode.setCommand.success" &&
+                arg0 == "say hello",
+            "S5A-P1-23: sends advMode.setCommand.success with command argument");
+
+    // 2. Disabled command_blocks_work -> advMode.setCommand.disabled with command arg.
+    world.rules.commandBlocksWork = false;
+    okPkt.command = "say disabled";
+    w = {};
+    writeServerboundSetCommandBlockPacket(w, okPkt);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_command_block"), w.data));
+    require(findChatKey(drainPackets(session), arg0) ==
+                    "advMode.setCommand.disabled" &&
+                arg0 == "say disabled",
+            "S5A-P1-23: sends advMode.setCommand.disabled when command blocks disabled");
+    world.rules.commandBlocksWork = true;
+
+    // 3. Non-OP player -> advMode.notAllowed and command remains unchanged.
+    session.setCommandPermissionLevel(0);
+    (void)drainPackets(session);
+    okPkt.command = "say unauthorized";
+    w = {};
+    writeServerboundSetCommandBlockPacket(w, okPkt);
+    session.receive(
+        frame(data.packet("play", "serverbound", "set_command_block"), w.data));
+    require(findChatKey(drainPackets(session), arg0) == "advMode.notAllowed",
+            "S5A-P1-23: sends advMode.notAllowed when lacking gamemaster permission");
+    require(commandBlockEntityAt(world, pos)->command == "say disabled",
+            "S5A-P1-23: unauthorized packet must not mutate command block");
   }
 }
 

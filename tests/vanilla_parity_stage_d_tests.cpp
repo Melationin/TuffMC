@@ -306,6 +306,8 @@ void testContainerDistanceValidity(const ProtocolData &data) {
 
   // 4. Double chest: must remain within 8.5 of BOTH halves
   movePlayer(session, data, {10.5, 64.0, 4.5});
+  world.tick();
+  session.tick();
   sendUseItemOn(session, data, dChestA, Direction::Up, 0, 6);
   const int dCid = session.openContainerId();
   require(dCid > 0, "double chest opened");

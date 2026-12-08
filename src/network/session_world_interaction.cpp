@@ -1,4 +1,5 @@
 #include "network/session_internal.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -491,7 +492,9 @@ void Session::clearBlockDestructionProgress() {
 }
 
 bool Session::tryDestroyBlock(Pos targetPos) {
-  if (!world_ || !world_->isLoaded(targetPos))
+  if (!world_ || !world_->isLoaded(targetPos) ||
+      !world_->worldBorder().isWithinBounds(targetPos) ||
+      isUnderSpawnProtection(targetPos))
     return false;
   const bool creative = !playerEntity_ || playerEntity_->creative;
   const bool spectator = playerEntity_ && playerEntity_->spectator;
@@ -512,6 +515,17 @@ bool Session::tryDestroyBlock(Pos targetPos) {
   }
 
   const BlockState old = world_->getBlock(targetPos);
+  // Matches 26.1 ServerPlayerGameMode.destroyBlock (272-275):
+  // GameMasterBlock requires creative + gamemaster permission (>= 2).
+  const bool isGameMasterBlock =
+      old.is(Blocks::COMMAND_BLOCK) || old.is(Blocks::CHAIN_COMMAND_BLOCK) ||
+      old.is(Blocks::REPEATING_COMMAND_BLOCK) ||
+      old.is(Blocks::STRUCTURE_BLOCK) || old.is(Blocks::JIGSAW) ||
+      old.is(Blocks::TEST_BLOCK) || old.is(Blocks::TEST_INSTANCE_BLOCK);
+  if (isGameMasterBlock && !canUseGameMasterBlocks()) {
+    sendBlockUpdate(targetPos);
+    return false;
+  }
   const ItemToolUse tool = itemToolUse(mainHand);
   if (creative && !tool.canDestroyInCreative)
     return false;
@@ -576,13 +590,17 @@ bool Session::tryDestroyBlock(Pos targetPos) {
         (!held.empty() &&
          held.isCorrectToolForDrops(destroyState,
                                     world_ ? &world_->tagBundle() : nullptr));
-    if (canHarvest && !isDoublePlant) {
-      BlockLootOptions opts;
-      opts.tool = &held;
-      opts.breaker = playerEntity_.get();
-      opts.blockEntity = capturedBe.get();
-      world_->dropBlockLoot(targetPos, destroyState, opts);
-      destroyState.block().playerDestroy(*world_, targetPos, destroyState, held);
+    if (canHarvest) {
+      if (progression_)
+        progression_->onBlockMined(destroyState.block(), &world_->tagBundle());
+      if (!isDoublePlant) {
+        BlockLootOptions opts;
+        opts.tool = &held;
+        opts.breaker = playerEntity_.get();
+        opts.blockEntity = capturedBe.get();
+        world_->dropBlockLoot(targetPos, destroyState, opts);
+        destroyState.block().playerDestroy(*world_, targetPos, destroyState, held);
+      }
     }
     if ((destroyState.is(Blocks::BEEHIVE) ||
          destroyState.is(Blocks::BEE_NEST)) &&
@@ -653,7 +671,10 @@ void Session::playerAction(Reader &in) {
     if (canInteract(p) && !spectator) {
       const auto old = world_->getBlock(p);
       if (action == 0) {
-        if (creative) {
+        if (isUnderSpawnProtection(p)) {
+          clearBlockDestructionProgress();
+          sendSpawnProtectionMessage(p);
+        } else if (creative) {
           clearBlockDestructionProgress();
           tryDestroyBlock(p);
         } else {
@@ -827,6 +848,41 @@ void Session::useItemOn(Reader &in) {
       canReplaceForPlacement(old, held, hitY, face, true, sneaking_);
   const Pos target = clickedReplaceable ? clicked : clicked.relative(face);
   const bool creativeMode = !playerEntity_ || playerEntity_->creative;
+  if (canInteract(clicked) && isUnderSpawnProtection(clicked)) {
+    sendSpawnProtectionMessage(clicked);
+    sendBlockUpdate(clicked);
+    sendBlockUpdate(target);
+    acknowledge(sequence);
+    return;
+  }
+  const bool spectatorMode =
+      playerEntity_ ? playerEntity_->spectator : (gameMode_ == 3);
+  if (spectatorMode) {
+    // Matches 26.1 ServerPlayerGameMode.useItemOn (ServerPlayerGameMode.java:350-358):
+    // spectators skip all block/item mutation callbacks and may only open menu/container blocks.
+    if (canInteract(clicked)) {
+      if (old.is(Blocks::LECTERN)) {
+        if (propertyValue(old, PropertyKind::HasBook, 0) != 0)
+          openLecternScreen(clicked);
+      } else if (old.is(Blocks::ENCHANTING_TABLE) ||
+                 old.is(Blocks::CRAFTING_TABLE) || old.is(Blocks::ANVIL) ||
+                 old.is(Blocks::CHIPPED_ANVIL) ||
+                 old.is(Blocks::DAMAGED_ANVIL) || old.is(Blocks::GRINDSTONE) ||
+                 old.is(Blocks::STONECUTTER) ||
+                 old.is(Blocks::SMITHING_TABLE) || old.is(Blocks::LOOM) ||
+                 old.is(Blocks::CARTOGRAPHY_TABLE) ||
+                 old.is(Blocks::BEACON) ||
+                 blockEntityTypeDesc(blockEntityTypeForBlock(old))
+                     .isContainer()) {
+        closeEnderOrLecternContainer(false);
+        openContainerScreen(clicked, old);
+      }
+    }
+    sendBlockUpdate(clicked);
+    sendBlockUpdate(target);
+    acknowledge(sequence);
+    return;
+  }
   bool itemUseFailed = false;
   const auto tryItemUseOn = [&](Pos usePos) -> bool {
     if (held.empty() || !canInteract(usePos))
@@ -1084,8 +1140,6 @@ void Session::useItemOn(Reader &in) {
       heldItemDef && !heldItemDef->primaryBlockName().empty();
   const bool mayBuild =
       playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
-  const bool spectatorMode =
-      playerEntity_ ? playerEntity_->spectator : (gameMode_ == 3);
   const bool canPlaceByMode =
       !spectatorMode &&
       (mayBuild || adventurePredicateAllows(*world_, clicked, held,
@@ -1104,6 +1158,9 @@ void Session::useItemOn(Reader &in) {
     // into block placement.
   } else if (canInteract(clicked) && !held.empty() && isBucketItem(held.id())) {
     // BucketItem uses server-side raycast on use_item, not block placement.
+  } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
+             isUnderSpawnProtection(target)) {
+    sendSpawnProtectionMessage(target);
   } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
              canReplaceForPlacement(world_->getBlock(target), held, hitY, face,
                                     clickedReplaceable, sneaking_)) {
@@ -1357,6 +1414,14 @@ void Session::useItemOn(Reader &in) {
                 }
               }
               installed.block().setPlacedBy(*world_, placeTarget, installed);
+              if (progression_) {
+                if (playerEntity_)
+                  progression_->onBlockPlaced(installed, *playerEntity_,
+                                              &world_->tagBundle());
+                else
+                  progression_->onBlockPlaced(installed.name(),
+                                              &world_->tagBundle());
+              }
             }
             world_->gameEvent(
                 GameEventId::BlockPlace, placeTarget,

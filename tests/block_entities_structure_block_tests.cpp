@@ -1396,6 +1396,118 @@ void testSkeletonRemoval() {
           "structure block binds neighborChanged");
 }
 
+void testStructureBlockFeedbackMessages(const ProtocolData &data) {
+  // S5A-P1-22: validate/normalize structure name and send translated system_chat
+  // feedback for Save, Load (not_found / prepare / success), Scan (size_success /
+  // size_failure), and invalid names.
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{4, 64, 5};
+  auto be = placeStructureBlock(world, pos, StructureMode::Save);
+  require(be != nullptr, "structure block feedback fixture");
+  world.setBlock(Pos{5, 64, 6}, Blocks::STONE.defaultState(), 2);
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 5.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 9211;
+  opts.spawnPlayerEntity = true;
+  opts.viewDistance = 4;
+  opts.commandPermissionLevel = 2;
+  Session session(world, data, opts);
+  joinPlayer(session, data);
+
+  const int chatId = data.packet("play", "clientbound", "system_chat");
+  auto sendAndReadChatKey = [&](const ServerboundSetStructureBlockPacket &pkt,
+                                std::string &outArg0) -> std::string {
+    Writer w;
+    writeServerboundSetStructureBlockPacket(w, pkt);
+    session.receive(frame(
+        data.packet("play", "serverbound", "set_structure_block"), w.data));
+    outArg0.clear();
+    for (const auto &p : drainPackets(session)) {
+      if (p.id != chatId)
+        continue;
+      std::size_t consumed = 0;
+      const nbt::Tag root = nbt::readNetworkAny(p.payload, &consumed);
+      if (!root.isCompound())
+        continue;
+      const nbt::Tag *tr = root.get("translate");
+      if (!tr || !tr->isString())
+        continue;
+      if (const nbt::Tag *with = root.get("with");
+          with && with->isList() && !with->asList().empty() &&
+          with->asList()[0].isString()) {
+        outArg0 = with->asList()[0].asString();
+      }
+      return tr->asString();
+    }
+    return {};
+  };
+
+  ServerboundSetStructureBlockPacket pkt;
+  pkt.pos = pos;
+  pkt.offset = {1, 0, 1};
+  pkt.size = {1, 1, 1};
+  pkt.integrity = 1.0F;
+
+  // 1. Bare name normalizes to minecraft:demo_fb and emits save_success.
+  std::string arg0;
+  pkt.mode = StructureMode::Save;
+  pkt.updateType = StructureUpdateType::SaveArea;
+  pkt.name = "demo_fb";
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.save_success" &&
+              arg0 == "minecraft:demo_fb",
+          "S5A-P1-22: save emits structure_block.save_success with normalized id");
+  require(structureBlockEntityAt(world, pos)->structureName ==
+              "minecraft:demo_fb",
+          "S5A-P1-22: structureName normalized to minecraft:demo_fb");
+
+  // 2. Load unknown template emits load_not_found.
+  pkt.mode = StructureMode::Load;
+  pkt.updateType = StructureUpdateType::LoadArea;
+  pkt.name = "test:missing_tpl";
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.load_not_found" &&
+              arg0 == "test:missing_tpl",
+          "S5A-P1-22: missing template emits structure_block.load_not_found");
+
+  // 3. Load existing template with mismatched size emits load_prepare, then matching size emits load_success.
+  pkt.name = "demo_fb";
+  pkt.offset = {3, 0, 1};
+  pkt.size = {0, 0, 0};
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.load_prepare" &&
+              arg0 == "minecraft:demo_fb",
+          "S5A-P1-22: first load emits structure_block.load_prepare");
+  pkt.size = {1, 1, 1};
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.load_success" &&
+              arg0 == "minecraft:demo_fb",
+          "S5A-P1-22: second load emits structure_block.load_success");
+
+  // 4. ScanArea without corners emits size_failure; with two corners emits size_success.
+  pkt.mode = StructureMode::Save;
+  pkt.updateType = StructureUpdateType::ScanArea;
+  pkt.name = "test:scan_box";
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.size_failure",
+          "S5A-P1-22: scan without corners emits structure_block.size_failure");
+  auto c1 = placeStructureBlock(world, {6, 64, 6}, StructureMode::Corner);
+  auto c2 = placeStructureBlock(world, {8, 66, 8}, StructureMode::Corner);
+  c1->structureName = "test:scan_box";
+  c2->structureName = "test:scan_box";
+  require(sendAndReadChatKey(pkt, arg0) == "structure_block.size_success" &&
+              arg0 == "test:scan_box",
+          "S5A-P1-22: scan with corners emits structure_block.size_success");
+
+  // 5. Invalid structure name emits invalid_structure_name and clears structureName.
+  pkt.updateType = StructureUpdateType::SaveArea;
+  pkt.name = "Invalid Name!";
+  require(sendAndReadChatKey(pkt, arg0) ==
+                  "structure_block.invalid_structure_name" &&
+              arg0 == "Invalid Name!",
+          "S5A-P1-22: invalid identifier emits invalid_structure_name");
+  require(structureBlockEntityAt(world, pos)->structureName.empty(),
+          "S5A-P1-22: invalid identifier clears structureName");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1411,6 +1523,7 @@ int main(int argc, char **argv) {
   if (argc >= 2) {
     const ProtocolData data{std::filesystem::path(argv[1])};
     testSessionHandler(data);
+    testStructureBlockFeedbackMessages(data);
   }
   std::cout << "structure block tests passed\n";
   return 0;

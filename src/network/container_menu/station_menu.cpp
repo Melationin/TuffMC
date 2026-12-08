@@ -151,14 +151,60 @@ bool isBlankAnvilText(std::string_view s) {
   return true;
 }
 
+// ItemStack.java:800-825: resolve default English item display name from item ID
+// (e.g. "minecraft:diamond_sword" -> "Diamond Sword").
+std::string formatDefaultItemDisplayName(std::string_view itemId) {
+  if (const std::size_t colon = itemId.find(':');
+      colon != std::string_view::npos) {
+    itemId.remove_prefix(colon + 1);
+  }
+  std::string out;
+  out.reserve(itemId.size());
+  std::size_t pos = 0;
+  bool firstWord = true;
+  while (pos < itemId.size()) {
+    std::size_t end = itemId.find('_', pos);
+    if (end == std::string_view::npos)
+      end = itemId.size();
+    const std::string_view word = itemId.substr(pos, end - pos);
+    if (!word.empty()) {
+      if (!firstWord)
+        out.push_back(' ');
+      if (word == "tnt") {
+        out.append("TNT");
+      } else if (!firstWord &&
+                 (word == "of" || word == "the" || word == "and" ||
+                  word == "on" || word == "a" || word == "in" ||
+                  word == "with")) {
+        out.append(word);
+      } else {
+        const unsigned char firstCh = static_cast<unsigned char>(word[0]);
+        out.push_back((firstCh >= 'a' && firstCh <= 'z')
+                          ? static_cast<char>(firstCh - 'a' + 'A')
+                          : word[0]);
+        out.append(word.substr(1));
+      }
+      firstWord = false;
+    }
+    pos = (end < itemId.size()) ? (end + 1) : end;
+  }
+  return out;
+}
+
 std::string anvilHoverName(const ItemStack &st) {
-  if (st.empty() || !st.components)
+  if (st.empty())
     return {};
-  if (st.components->customName && !st.components->customName->empty())
-    return *st.components->customName;
-  if (st.components->itemName && !st.components->itemName->empty())
-    return *st.components->itemName;
-  return {};
+  if (st.components) {
+    if (st.components->customName && !st.components->customName->empty())
+      return *st.components->customName;
+    if (st.components->writtenBookContent &&
+        !isBlankAnvilText(st.components->writtenBookContent->title)) {
+      return st.components->writtenBookContent->title;
+    }
+    if (st.components->itemName && !st.components->itemName->empty())
+      return *st.components->itemName;
+  }
+  return formatDefaultItemDisplayName(st.id());
 }
 
 int repairCostOf(const ItemStack &st) {
@@ -759,6 +805,23 @@ void Session::containerButtonClick(Reader &in) {
       currency = {};
   }
 
+  // EnchantmentMenu.java:180-188: trigger ENCHANTED_ITEM criterion and play sound.
+  if (progression_ && progression_->advancementRegistry()) {
+    TriggerContext trigCtx;
+    trigCtx.item = target;
+    trigCtx.enchantLevels = enchantmentCost;
+    CriteriaTriggerEngine::onEnchantedItem(
+        *progression_->advancementRegistry(), progression_->advancements(),
+        trigCtx, &world_->tagBundle());
+    for (const Bytes &frame : progression_->flushDirtyFrames(
+             data_, world_->rules.showAdvancementMessages)) {
+      sendSyncedPacket(frame);
+    }
+  }
+  const float pitch = world_->random.nextFloat() * 0.1f + 0.9f;
+  world_->playSound("minecraft:block.enchantment_table.use",
+                    SoundSource::Blocks, openContainer_->pos, 1.0f, pitch);
+
   ++openContainer_->stateId;
   updateEnchantmentMenuSlots();
   sendContainerContent();
@@ -853,7 +916,9 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
       setMenuSlot(ctx, slotNum, moving);
       return;
     }
-    const int beforeCount = moving.count;
+    // ItemCombinerMenu.java:149-161, GrindstoneMenu.java:242-252,
+    // StonecutterMenu.java:208-218: when eligible to move into station inputs,
+    // do NOT fall back to moving between main inventory and hotbar if blocked.
     bool tryMoveIntoInputs = true;
     if (ctx.stationKind == StationMenuKind::Stonecutter) {
       tryMoveIntoInputs = stonecutterAcceptsInput(moving);
@@ -871,22 +936,23 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
           (smithingAdditionAccepts(moving) &&
            openContainer_->stationSlots[2].empty());
     }
-    if (tryMoveIntoInputs)
+    if (tryMoveIntoInputs) {
       insertMenuRange(ctx, moving, 0, resultSlot);
-    if (moving.count == beforeCount) {
-      if (slotNum < ctx.externalCount + 27)
-        insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
-      else
-        insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
+    } else if (slotNum < ctx.externalCount + 27) {
+      insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
+    } else {
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
     }
     setMenuSlot(ctx, slotNum, moving);
     return;
   }
   if (ctx.isEnchantmentMenu) {
+    // EnchantmentMenu.java:240-260: moving out searches player inventory in reverse.
     if (slotNum == 0 || slotNum == 1) {
-      insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots,
+                      /*reverse=*/true);
     } else if (moving.is(Items::LAPIS_LAZULI)) {
-      insertMenuRange(ctx, moving, 1, 2);
+      insertMenuRange(ctx, moving, 1, 2, /*reverse=*/true);
     } else if (getMenuSlot(ctx, 0).empty()) {
       ItemStack single = moving;
       single.count = 1;
@@ -899,11 +965,15 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
     return;
   }
   if (openContainer_->type == BlockEntityType::BrewingStand) {
+    // BrewingStandMenu.java:63-98: moving out uses reverseDirection=true;
+    // blaze powder stops immediately if fuel slot accepted any items.
     if (slotNum < ctx.externalCount) {
-      insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots);
+      insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots,
+                      /*reverse=*/true);
     } else if (PotionBrewing::isBrewingFuel(moving)) {
+      const int beforeCount = moving.count;
       insertMenuRange(ctx, moving, 4, 5);
-      if (!moving.empty() && PotionBrewing::isIngredient(moving))
+      if (moving.count == beforeCount && PotionBrewing::isIngredient(moving))
         insertMenuRange(ctx, moving, 3, 4);
     } else if (PotionBrewing::isIngredient(moving)) {
       insertMenuRange(ctx, moving, 3, 4);
@@ -1855,9 +1925,29 @@ void Session::handleStationResultThrow(MenuClickContext &ctx) {
   }
   ItemStack drop =
       openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+  if (drop.empty())
+    return;
+  const ItemStack firstPreview = drop;
   finalizeStationResult(*world_, ctx.stationKind, drop);
   world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
   takeStationResult(ctx);
+  // AbstractContainerMenu.java:531-541: Ctrl+Q (button 1) repeats on
+  // Stonecutter result while output remains the same item/components.
+  if (ctx.throwButtonNum != 1 ||
+      ctx.stationKind != StationMenuKind::Stonecutter) {
+    return;
+  }
+  constexpr int kMaxThrowBatches = 128;
+  for (int iter = 1; iter < kMaxThrowBatches && canTakeStationResult(rSlot);
+       ++iter) {
+    ItemStack nextDrop =
+        openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+    if (nextDrop.empty() || !nextDrop.isSameItemSameComponents(firstPreview))
+      break;
+    finalizeStationResult(*world_, ctx.stationKind, nextDrop);
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(nextDrop));
+    takeStationResult(ctx);
+  }
 }
 
 void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
@@ -1868,6 +1958,8 @@ void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
   while (canTakeStationResult(rSlot)) {
     ItemStack preview =
         openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
+    if (preview.empty())
+      break;
     if (expected && !preview.isSameItem(*expected))
       break;
     const bool allocatesNewMap =
@@ -1884,6 +1976,13 @@ void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
       }
       if (!hasEmptySlot)
         break;
+    } else if (ctx.stationKind == StationMenuKind::Stonecutter) {
+      // StonecutterMenu.java:197-233: partial fit (>= 1 item) crafts and drops
+      // any leftover remainder of that batch at the player.
+      if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
+                                   ctx.totalSlots) == 0) {
+        break;
+      }
     } else if (spaceForMenuStackInRange(ctx, preview, ctx.externalCount,
                                         ctx.totalSlots) < preview.count) {
       break;
@@ -1891,11 +1990,27 @@ void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
     if (!expected)
       expected = preview;
     finalizeStationResult(*world_, ctx.stationKind, preview);
-    takeStationResult(ctx);
+    const int beforeCount = preview.count;
     insertMenuRange(ctx, preview, ctx.externalCount, ctx.totalSlots,
                     /*reverse=*/true);
-    if (!preview.empty())
-      returnItemToInventory(std::move(preview));
+    if (preview.count == beforeCount)
+      break;
+    takeStationResult(ctx);
+    if (!preview.empty()) {
+      if (ctx.stationKind == StationMenuKind::Stonecutter) {
+        if (world_ && world_->isChunkLoaded(chunkCoord(position_.x),
+                                            chunkCoord(position_.z))) {
+          if (playerEntity_)
+            playerEntity_->drop(*world_, preview, false, false);
+          else
+            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(preview));
+        } else {
+          unreturnedOverflowItems_.push_back(std::move(preview));
+        }
+      } else {
+        returnItemToInventory(std::move(preview));
+      }
+    }
   }
 }
 

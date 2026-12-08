@@ -39,11 +39,13 @@ void writeServerboundSetCommandBlockPacket(
 }
 
 void Session::handleSetCommandBlockPacket(Reader &in) {
-  // ServerGamePacketListenerImpl.handleSetCommandBlock: canUseGameMasterBlocks().
-  if (!canUseGameMasterBlocks())
-    return;
+  // ServerGamePacketListenerImpl.handleSetCommandBlock (607-663).
   const ServerboundSetCommandBlockPacket packet =
       readServerboundSetCommandBlockPacket(in);
+  if (!canUseGameMasterBlocks()) {
+    sendCommandMessage(command::Message{"advMode.notAllowed", {}});
+    return;
+  }
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = commandBlockEntityAt(*world_, packet.pos);
@@ -93,6 +95,12 @@ void Session::handleSetCommandBlockPacket(Reader &in) {
   storageSetChanged(*world_, packet.pos, BlockEntityType::CommandBlock);
   if (world_->rules.commandBlocksWork)
     sendBlockUpdate(packet.pos);
+  if (!packet.command.empty()) {
+    const char *key = world_->rules.commandBlocksWork
+                          ? "advMode.setCommand.success"
+                          : "advMode.setCommand.disabled";
+    sendCommandMessage(command::Message{key, {packet.command}});
+  }
 }
 
 } // namespace tuff::net

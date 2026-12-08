@@ -18,6 +18,7 @@ namespace tuff {
 class Item;
 namespace command {
 struct Node;
+struct Source;
 }
 }
 namespace tuff::net {
@@ -179,8 +180,10 @@ private:
 Bytes encodeChunk(const ChunkSnapshot &, int chunkX, int chunkZ,
                   const Registry &);
 // 编码 ClientboundCommandsPacket 包体：按广度优先顺序输出节点条目（含 redirect 目标）并在末尾附加根节点索引；
+// 当传入 filterSource 时按 26.1 Commands.fillUsableCommands 过滤不可用节点并重映射 redirect 目标；
 // 支持全部 26.1 Brigadier 与 Minecraft 原版参数解析器（ID 对齐 assets/protocol775/command_argument_types.tsv）。
-Bytes encodeCommandTree(const tuff::command::Node &root);
+Bytes encodeCommandTree(const tuff::command::Node &root,
+                        const tuff::command::Source *filterSource = nullptr);
 Bytes encodeMovingPistonNbt(const PistonSnapshot &);
 // 按 Java DataOutput.writeUTF（Modified UTF-8 / CESU-8）将标准 UTF-8 编码为 NBT 线格式字节串：
 // U+0000 编码为 0xC0 0x80，增补平面 U+10000..U+10FFFF 拆分为代理对并编码为两段 3 字节序列。

@@ -94,6 +94,7 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   openContainer_->lastMerchantOffersCount = offers.offers.size();
   openContainer_->lastMerchantXp = xp;
   openContainer_->lastMerchantLevel = level;
+  openContainer_->lastSeenModCount = merchant.offersRevision();
 }
 
 void Session::updateMerchantSellItem() {
@@ -120,24 +121,30 @@ void Session::updateMerchantSellItem() {
     openContainer_->activeMerchantOfferIdx.reset();
     return;
   }
+  // MerchantContainer.java:89-120 + MerchantOffers.java:35-49:
+  // When selectionHint > 0 (valid offer index), test ONLY that offer (no fallback
+  // to other offers). When selectionHint <= 0, scan all offers in forward
+  // (buyA, buyB) order first, and only try reversed (buyB, buyA) if none match
+  // or the match is out of stock.
   const auto &offers = merchant->getOffers(*world_).offers;
-  std::optional<std::size_t> matchedIdx;
-  const int hint = openContainer_->merchantSelectionHint;
-  if (hint >= 0 && static_cast<std::size_t>(hint) < offers.size()) {
-    const auto idx = static_cast<std::size_t>(hint);
-    if (offers[idx].satisfiedBy(buyA, buyB) ||
-        offers[idx].satisfiedBy(buyB, buyA)) {
-      matchedIdx = idx;
+  auto getRecipeFor = [&](const ItemStack &a, const ItemStack &b,
+                          int selectionHint) -> std::optional<std::size_t> {
+    if (selectionHint > 0 &&
+        static_cast<std::size_t>(selectionHint) < offers.size()) {
+      const auto idx = static_cast<std::size_t>(selectionHint);
+      return offers[idx].satisfiedBy(a, b) ? std::optional<std::size_t>(idx)
+                                           : std::nullopt;
     }
-  }
-  if (!matchedIdx) {
     for (std::size_t i = 0; i < offers.size(); ++i) {
-      if (offers[i].satisfiedBy(buyA, buyB) ||
-          offers[i].satisfiedBy(buyB, buyA)) {
-        matchedIdx = i;
-        break;
-      }
+      if (offers[i].satisfiedBy(a, b))
+        return i;
     }
+    return std::nullopt;
+  };
+  const int hint = openContainer_->merchantSelectionHint;
+  std::optional<std::size_t> matchedIdx = getRecipeFor(buyA, buyB, hint);
+  if (!matchedIdx || offers[*matchedIdx].isOutOfStock()) {
+    matchedIdx = getRecipeFor(buyB, buyA, hint);
   }
   if (matchedIdx && !offers[*matchedIdx].isOutOfStock()) {
     openContainer_->merchantSlots[2] = offers[*matchedIdx].assemble();
@@ -294,7 +301,9 @@ void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
       if (!bought)
         break;
       tradedAny = true;
-      insertMenuRange(ctx, *bought, ctx.externalCount, ctx.totalSlots);
+      // MerchantMenu.java:108: result slot quick-move searches player inventory in reverse.
+      insertMenuRange(ctx, *bought, ctx.externalCount, ctx.totalSlots,
+                      /*reverse=*/true);
       updateMerchantSellItem();
     }
     if (tradedAny) {
@@ -308,13 +317,12 @@ void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
     setMenuSlot(ctx, slotNum, moving);
     return;
   }
-  insertMenuRange(ctx, moving, 0, 2);
-  if (!moving.empty()) {
-    if (slotNum < ctx.externalCount + 27)
-      insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
-    else
-      insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
-  }
+  // MerchantMenu.java:114-121: shift-clicking from player inventory NEVER moves
+  // into payment slots 0/1; only moves between main inventory (3..29) and hotbar (30..38).
+  if (slotNum < ctx.externalCount + 27)
+    insertMenuRange(ctx, moving, ctx.externalCount + 27, ctx.totalSlots);
+  else
+    insertMenuRange(ctx, moving, ctx.externalCount, ctx.externalCount + 27);
   setMenuSlot(ctx, slotNum, moving);
 }
 

@@ -5,6 +5,7 @@
 #include "tuff/network/session_progression.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -14,6 +15,7 @@
 #include "tuff/world/level/recipe_book.hpp"
 #include "tuff/world/level/stats_counter.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -940,6 +942,207 @@ void testSessionPlaceRecipeAndQuickCraft(const ProtocolData &protocol) {
   }
 }
 
+void testBatch3ProgressionFixes(const ProtocolData &protocol) {
+  // 1. S5A-P1-18: same-tick guard prevents double stat increment & sleeping skips time_since_rest.
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    ServerPlayer player(world, {8.5, 66.0, 8.5}, "StatSleeper");
+    SessionProgression prog;
+
+    world.setGameTime(10);
+    prog.onTick(player, &world);
+    prog.onTick(player, &world); // Duplicate same-tick call (e.g. session + server_main)
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:play_time") == 1,
+            "S5A-P1-18: duplicate onTick in same gameTime must increment play_time once");
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 1,
+            "S5A-P1-18: awake tick increments time_since_rest once");
+
+    world.setGameTime(11);
+    player.setSleepingPos(Pos{8, 66, 8});
+    prog.onTick(player, &world);
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:play_time") == 2,
+            "S5A-P1-18: next gameTime increments play_time");
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 1,
+            "S5A-P1-18: sleeping skips time_since_rest increment");
+  }
+
+  // 2. S5A-P1-19: survival block break calls onBlockMined and block place calls onBlockPlaced.
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    world.setBlock({8, 65, 8}, Blocks::STONE.defaultState(), 2);
+    world.setBlock({8, 65, 9}, Blocks::STONE.defaultState(), 2);
+    world.setBlock({8, 66, 10}, Blocks::SLIME_BLOCK.defaultState(), 2); // hardness 0 -> instant break
+
+    AdvancementRegistry advReg;
+    std::string err;
+    require(advReg.loadSingleJson(
+                "test:place_stone",
+                R"({
+                  "criteria": {
+                    "placed": {
+                      "trigger": "minecraft:placed_block",
+                      "conditions": {
+                        "block": "minecraft:stone"
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "load place_stone advancement: " + err);
+    SessionProgression prog(advReg);
+
+    ServerOptions opts;
+    opts.spawn = {8.5, 66.0, 8.5};
+    opts.chunks = {{0, 0}};
+    opts.spawnPlayerEntity = true;
+    Session session(world, protocol, opts);
+    session.setProgression(&prog);
+
+    Writer hs;
+    hs.varInt(775);
+    hs.string("localhost");
+    hs.i16(25565);
+    hs.varInt(2);
+    session.receive(frame(0, hs.data));
+    Writer hello;
+    hello.string("MinerPlacer");
+    hello.raw(Uuid{});
+    session.receive(frame(0, hello.data));
+    (void)session.takeOutput();
+    session.receive(frame(3, {}));
+    (void)session.takeOutput();
+    Writer kp;
+    kp.varInt(0);
+    session.receive(frame(
+        protocol.packet("configuration", "serverbound", "select_known_packs"),
+        kp.data));
+    (void)session.takeOutput();
+    session.receive(frame(
+        protocol.packet("configuration", "serverbound", "finish_configuration"),
+        {}));
+    (void)session.takeOutput();
+    Writer tp;
+    tp.varInt(1);
+    session.receive(frame(
+        protocol.packet("play", "serverbound", "accept_teleportation"),
+        tp.data));
+    session.setGameMode(0);
+    session.playerEntity()->setInventoryItem(0, itemStack("minecraft:stone", 4));
+    (void)session.takeOutput();
+
+    // Place stone on top of {8, 65, 9} -> {8, 66, 9}.
+    Writer place;
+    place.varInt(0);
+    place.position({8, 65, 9});
+    place.varInt(1); // Up
+    place.f32(0.5f);
+    place.f32(1.0f);
+    place.f32(0.5f);
+    place.bool_(false);
+    place.bool_(false);
+    place.varInt(1);
+    session.receive(frame(
+        protocol.packet("play", "serverbound", "use_item_on"), place.data));
+    require(world.getBlock({8, 66, 9}).is(Blocks::STONE),
+            "S5A-P1-19: stone placed");
+    require(prog.stats().getValue(StatCategory::Used, "minecraft:stone") == 1,
+            "S5A-P1-19: placing block records Used stat via onBlockPlaced");
+    require(prog.advancements().isDone("test:place_stone"),
+            "S5A-P1-19: placing block triggers placed_block advancement");
+
+    // Break instant-break slime_block at {8, 66, 10} in Survival.
+    Writer mine;
+    mine.varInt(0); // START_DESTROY_BLOCK
+    mine.position({8, 66, 10});
+    mine.u8(1);
+    mine.varInt(2);
+    session.receive(frame(
+        protocol.packet("play", "serverbound", "player_action"), mine.data));
+    require(world.getBlock({8, 66, 10}).isAir(),
+            "S5A-P1-19: slime block broken");
+    require(prog.stats().getValue(StatCategory::Mined, "minecraft:slime_block") == 1,
+            "S5A-P1-19: breaking block records Mined stat via onBlockMined");
+  }
+
+  // 3. S5A-P1-20: advancement reward loot tables roll into inventory and drop overflow.
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    std::string err;
+    require(lootReg->loadSingleJson(
+                "test:adv_reward_diamonds",
+                R"({
+                  "type": "minecraft:advancement_reward",
+                  "pools": [{
+                    "rolls": 1,
+                    "entries": [{
+                      "type": "minecraft:item",
+                      "name": "minecraft:diamond",
+                      "functions": [{"function": "minecraft:set_count", "count": 3}]
+                    }]
+                  }]
+                })",
+                err),
+            "load custom loot table: " + err);
+    world.setLootTables(lootReg);
+
+    AdvancementRegistry advReg;
+    require(advReg.loadSingleJson(
+                "test:loot_adv_1",
+                R"({
+                  "criteria": {"t": {"trigger": "minecraft:tick"}},
+                  "rewards": {"loot": ["test:adv_reward_diamonds"]}
+                })",
+                &err),
+            "load loot_adv_1: " + err);
+    require(advReg.loadSingleJson(
+                "test:loot_adv_2",
+                R"({
+                  "criteria": {"im": {"trigger": "minecraft:impossible"}},
+                  "rewards": {"loot": ["test:adv_reward_diamonds"]}
+                })",
+                &err),
+            "load loot_adv_2: " + err);
+
+    ServerPlayer player(world, {8.5, 66.0, 8.5}, "LootWinner");
+    SessionProgression prog(advReg);
+    world.setGameTime(1);
+    prog.onTick(player, &world);
+    require(prog.advancements().isDone("test:loot_adv_1"),
+            "S5A-P1-20: loot_adv_1 granted");
+    int invDiamonds = 0;
+    for (int i = 0; i < 36; ++i) {
+      if (player.inventory[i].id() == "minecraft:diamond")
+        invDiamonds += player.inventory[i].count;
+    }
+    require(invDiamonds == 3,
+            "S5A-P1-20: reward loot diamonds inserted into player inventory");
+
+    // Fill all 36 main inventory slots with stone so next reward overflows to ItemEntity!
+    for (int i = 0; i < 36; ++i)
+      player.setInventoryItem(i, itemStack("minecraft:stone", 64));
+    require(prog.advancements().grantCriterion(advReg, "test:loot_adv_2", "im"),
+            "grant loot_adv_2");
+    world.setGameTime(2);
+    prog.onTick(player, &world);
+
+    bool foundOverflowDrop = false;
+    for (const auto &ent : world.entities) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(ent.get())) {
+        if (ie->item.id() == "minecraft:diamond" && ie->item.count == 3 &&
+            ie->pickupDelay == 0 && ie->owner == player.uuid) {
+          foundOverflowDrop = true;
+        }
+      }
+    }
+    require(foundOverflowDrop,
+            "S5A-P1-20: full-inventory reward loot drops ItemEntity with pickupDelay=0 and player owner");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -961,6 +1164,7 @@ int main(int argc, char **argv) {
     testRecipeCommandsAndPlaceRecipe(protocol);
     testTransactionalReloadAndRollback(scratch, protocol);
     testSessionPlaceRecipeAndQuickCraft(protocol);
+    testBatch3ProgressionFixes(protocol);
 
     std::filesystem::remove_all(scratch, ec);
     std::cout << "batch6_progression_live_test: ALL PASSED\n";

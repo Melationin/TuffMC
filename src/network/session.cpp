@@ -586,12 +586,8 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
   availableChunks_.reserve(options_.chunks.size());
   for (const auto &[cx, cz] : options_.chunks)
     availableChunks_.insert(packChunkPosKey(cx, cz));
-  if (options_.unlimitedNetwork) {
-    chunksPerBatch_ = 64;
-    chunkBatchLimit_ = 4096;
-  } else if (availableChunks_.size() > 64) {
-    chunksPerBatch_ = chunkBatchLimit_ = 2;
-  }
+  firstGoodPos_ = position_;
+  lastGoodPos_ = position_;
   onCommandBroadcast = options_.onCommandBroadcast;
   registerAdminBroadcast();
   registerPeerSession();
@@ -1076,11 +1072,36 @@ void Session::handle(Reader &in) {
     (void)in.string(255);
     (void)in.i16();
     const int next = in.varInt();
-    if (!in.empty() || (next != 1 && next != 2))
+    if (!in.empty() || (next != 1 && next != 2 && next != 3))
       throw ProtocolError("invalid handshake");
-    phase_ = next == 1 ? Phase::Status : Phase::Login;
-    if (next == 2 && version != 775)
-      disconnect("Requires Minecraft 26.1 protocol 775");
+    if (next == 1) {
+      phase_ = Phase::Status;
+    } else if (next == 3) {
+      // Matches 26.1 ServerHandshakePacketListenerImpl.handleIntention (41-50).
+      phase_ = Phase::Login;
+      loginTicks_ = 0;
+      if (!options_.acceptsTransfers) {
+        error_ = "multiplayer.disconnect.transfers_disabled";
+        Writer payload;
+        payload.string(
+            "{\"translate\":\"multiplayer.disconnect.transfers_disabled\"}");
+        send("login_disconnect", payload);
+        phase_ = Phase::Closed;
+        detachFromWorld();
+        if (diagnostic)
+          diagnostic(error_);
+        return;
+      }
+      isTransfer_ = true;
+      if (version != 775)
+        disconnect("Requires Minecraft 26.1 protocol 775");
+    } else {
+      phase_ = Phase::Login;
+      loginTicks_ = 0;
+      isTransfer_ = false;
+      if (version != 775)
+        disconnect("Requires Minecraft 26.1 protocol 775");
+    }
   } else if (phase_ == Phase::Status) {
     if (id == 0 && in.empty()) {
       int online = 0;
@@ -1146,6 +1167,10 @@ void Session::handle(Reader &in) {
     } else if (id == 3 && loginState_ == LoginState::Finished &&
                !username_.empty() && in.empty()) {
       phase_ = Phase::Configuration;
+      keepAlive_.reset();
+      keepAliveSent_ = connectionTicks_;
+      keepAliveLastWall_ = std::chrono::steady_clock::now();
+      keepAliveSentWall_ = keepAliveLastWall_;
       // Offer no known packs: all registry values in the exported stream are
       // present. This also avoids trusting a different patch client's cache.
       Writer out;
@@ -1180,15 +1205,21 @@ void Session::handle(Reader &in) {
       if (!finishSent_ || !in.empty())
         throw ProtocolError("early configuration finish");
       phase_ = Phase::Play;
+      keepAlive_.reset();
+      keepAliveSent_ = connectionTicks_;
+      keepAliveLastWall_ = std::chrono::steady_clock::now();
+      keepAliveSentWall_ = keepAliveLastWall_;
       syncManagedResidency();
       join();
       if (configuredBlockTagRevision_ != world_->blockTagRevision())
         sendBlockTagUpdate();
     } else if (isCfg("client_information")) {
       handleClientInformation(in);
+    } else if (isCfg("keep_alive")) {
+      handleKeepAlive(in);
     } else if (!isCfg("cookie_response") && !isCfg("resource_pack") &&
                !isCfg("accept_code_of_conduct") &&
-               !isCfg("custom_click_action") && !isCfg("keep_alive") &&
+               !isCfg("custom_click_action") &&
                !isCfg("pong") && !isCfg("custom_payload")) {
       throw ProtocolError("unsupported configuration packet");
     }
@@ -1339,7 +1370,11 @@ void Session::writeCommonPlayerSpawnInfo(Writer &out, const std::string &dimId,
   out.u8(255);
   out.bool_(false);
   out.bool_(isFlat);
-  out.bool_(false);
+  out.bool_(lastDeathLocation_.has_value());
+  if (lastDeathLocation_) {
+    out.string(lastDeathLocation_->dimensionId);
+    out.position(lastDeathLocation_->pos);
+  }
   out.varInt(playerEntity_ ? playerEntity_->portalCooldown : 0);
   out.varInt(seaLevel);
 }
@@ -1366,7 +1401,10 @@ void Session::resetDimensionViewState() {
   lastSelfDataRevision_ = 0;
   hasSentHealth_ = false;
   wasSleeping_ = false;
-  awaitingChunkBatch_ = false;
+  cameraEntityId_ = 0;
+  unacknowledgedBatches_ = 0;
+  batchQuota_ = 0.0f;
+  lastChunkQuotaTick_ = -1;
   joinPositionPending_ = false;
   clientIsFloating_ = false;
   aboveGroundTickCount_ = 0;
@@ -1379,7 +1417,7 @@ void Session::join() {
     throw ProtocolError("network dimension height must be section-aligned");
   Writer out;
   out.i32(options_.playerId);
-  out.bool_(false);
+  out.bool_(options_.hardcore);
   std::vector<std::string> dims;
   dims.reserve(options_.availableDimensions.size() + 1);
   bool hasCurrent = false;
@@ -1413,6 +1451,18 @@ void Session::join() {
       options_.hashedSeed, options_.isFlat, options_.seaLevel);
   out.bool_(false);
   send("login", out);
+  {
+    // Matches 26.1 PlayerList.placeNewPlayer (PlayerList.java:185).
+    const bool difficultyLocked = [](const auto &w) {
+      if constexpr (requires { w.difficultyLocked; }) {
+        return static_cast<bool>(w.difficultyLocked);
+      } else {
+        (void)w;
+        return false;
+      }
+    }(*world_);
+    sendDifficulty(world_->difficulty, difficultyLocked);
+  }
   sendPlayerInfoUpdateFor(*this, 0x1D);
   knownTabUuids_.insert(uuid_);
   out = {};
@@ -1521,6 +1571,10 @@ void Session::finishJoin() {
       sendSyncedPacket(frameBytes);
     }
   }
+  awaitingTeleportPos_ = position_;
+  awaitingTeleportTime_ = playTickCount_;
+  teleportPending_ = true;
+  resetMovePosition();
   out = {};
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, {}, yaw_, pitch_);
@@ -1533,6 +1587,10 @@ void Session::finishJoin() {
 void Session::finishRespawn() {
   joinPositionPending_ = false;
   respawning_ = false;
+  awaitingTeleportPos_ = position_;
+  awaitingTeleportTime_ = playTickCount_;
+  teleportPending_ = true;
+  resetMovePosition();
   Writer out;
   out.varInt(pendingTeleportId_);
   positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
@@ -1609,7 +1667,10 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     world_->addEntityWithId(playerEntity_, options_.playerId);
   }
   teleportPending_ = true;
-  ++pendingTeleportId_;
+  awaitingTeleportPos_ = position_;
+  awaitingTeleportTime_ = playTickCount_;
+  if (++pendingTeleportId_ == std::numeric_limits<int>::max())
+    pendingTeleportId_ = 0;
   respawning_ = true;
   if (phase_ != Phase::Play)
     return;
@@ -1624,13 +1685,25 @@ void Session::switchOrRespawnDimension(World &targetWorld,
       options_.hashedSeed, options_.isFlat, targetWorld.seaLevel);
   out.u8(dataToKeep);
   send("respawn", out);
-  sendDifficulty(world_->difficulty, false);
+  {
+    const bool difficultyLocked = [](const auto &w) {
+      if constexpr (requires { w.difficultyLocked; }) {
+        return static_cast<bool>(w.difficultyLocked);
+      } else {
+        (void)w;
+        return false;
+      }
+    }(*world_);
+    sendDifficulty(world_->difficulty, difficultyLocked);
+  }
   out = {};
-  out.string(currentDimensionId_);
-  out.position({int(std::floor(position_.x)), int(std::floor(position_.y)),
-                int(std::floor(position_.z))});
-  out.f32(0);
-  out.f32(0);
+  // Matches 26.1 PlayerList.respawn / sendLevelInfo (PlayerList.java:417, 648):
+  // send the level's saved world spawn + rotation, not the player's personal respawn pos.
+  const std::string &spawnDim = world_->worldSpawnDimension();
+  out.string(spawnDim.empty() ? currentDimensionId_ : spawnDim);
+  out.position(world_->worldSpawn);
+  out.f32(world_->worldSpawnYaw);
+  out.f32(world_->worldSpawnPitch);
   send("set_default_spawn_position", out);
   out = {};
   const std::uint8_t abilityFlags =
@@ -1793,9 +1866,44 @@ void Session::setSlot(int slot, ItemStack item) {
   packet(data_.playClientbound.setPlayerInventory, std::move(out));
 }
 bool Session::canInteract(Pos p) const {
-  if (teleportPending_ || !world_->isLoaded(p) || !hasChunk(p))
+  if (teleportPending_ || !world_ || !world_->isLoaded(p) || !hasChunk(p))
+    return false;
+  if (!world_->worldBorder().isWithinBounds(p))
     return false;
   return isWithinBlockInteractionRange(p, 1.0);
+}
+
+bool Session::isUnderSpawnProtection(Pos pos) const {
+  // Matches 26.1 DedicatedServer.isUnderSpawnProtection (DedicatedServer.java:588-605).
+  if (!world_ || options_.spawnProtectionRadius <= 0)
+    return false;
+  const std::string &spawnDim = world_->worldSpawnDimension();
+  const std::string effectiveSpawnDim =
+      spawnDim.empty() ? std::string("minecraft:overworld") : spawnDim;
+  if (currentDimensionId_ != effectiveSpawnDim)
+    return false;
+  if (options_.hasOperators && !options_.hasOperators())
+    return false;
+  if (options_.isOperatorSession && options_.isOperatorSession(*this))
+    return false;
+  const Pos spawnPos = world_->worldSpawn;
+  const int xd = std::abs(pos.x - spawnPos.x);
+  const int zd = std::abs(pos.z - spawnPos.z);
+  return std::max(xd, zd) <= options_.spawnProtectionRadius;
+}
+
+void Session::sendSpawnProtectionMessage(Pos pos) {
+  if (phase_ != Phase::Play || closed())
+    return;
+  nbt::Tag withList = nbt::Tag::makeList(8);
+  withList.asList().push_back(nbt::Tag::makeString(
+      std::to_string(pos.x) + ", " + std::to_string(pos.y) + ", " +
+      std::to_string(pos.z)));
+  nbt::Tag msg = nbt::Tag::makeCompound();
+  msg.put("translate", nbt::Tag::makeString("build.spawn_protection"));
+  msg.put("color", nbt::Tag::makeString("red"));
+  msg.put("with", std::move(withList));
+  sendSystemComponent(msg, /*overlay=*/true);
 }
 
 bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
@@ -1933,37 +2041,106 @@ void Session::playerInteract(Reader &in) {
   }
 }
 
+void Session::resetMovePosition() {
+  const Vec3 cur = (playerEntity_ && !playerEntity_->isRemoved())
+                       ? playerEntity_->position
+                       : position_;
+  firstGoodPos_ = cur;
+  lastGoodPos_ = cur;
+}
+
+bool Session::updateAwaitingTeleport() {
+  // Matches 26.1 ServerGamePacketListenerImpl.updateAwaitingTeleport (1200-1214).
+  if (teleportPending_) {
+    if (awaitingTeleportPos_.has_value() &&
+        playTickCount_ - awaitingTeleportTime_ > 20) {
+      awaitingTeleportTime_ = playTickCount_;
+      teleportPlayer(*awaitingTeleportPos_, yaw_, pitch_);
+    }
+    return true;
+  }
+  awaitingTeleportTime_ = playTickCount_;
+  return false;
+}
+
+bool Session::keepConnectionAlive() {
+  // Matches 26.1 ServerCommonPacketListenerImpl.keepConnectionAlive (121-136),
+  // running in both Configuration and Play phases.
+  const auto now = std::chrono::steady_clock::now();
+  const auto intervalMs = std::chrono::milliseconds(
+      std::max<std::int64_t>(1, options_.keepAliveIntervalMs));
+  const auto timeoutMs = std::chrono::milliseconds(
+      std::max<std::int64_t>(1, options_.keepAliveTimeoutMs));
+  if (keepAlive_) {
+    if (now - keepAliveSentWall_ > timeoutMs ||
+        connectionTicks_ - keepAliveSent_ > 600) {
+      disconnect("Keepalive timed out");
+      return false;
+    }
+  } else if (now - keepAliveLastWall_ >= intervalMs ||
+             connectionTicks_ - keepAliveSent_ >= 200) {
+    keepAlive_ = connectionTicks_;
+    keepAliveSent_ = connectionTicks_;
+    keepAliveSentWall_ = now;
+    keepAliveLastWall_ = now;
+    Writer out;
+    out.i64(*keepAlive_);
+    if (phase_ == Phase::Configuration)
+      send("keep_alive", std::move(out));
+    else
+      packet(data_.playClientbound.keepAlive, std::move(out));
+  }
+  return true;
+}
+
+void Session::handleKeepAlive(Reader &in) {
+  if (!keepAlive_ || in.i64() != *keepAlive_ || !in.empty())
+    throw ProtocolError("bad keepalive");
+  const auto now = std::chrono::steady_clock::now();
+  const int rttMs = std::max(
+      0, static_cast<int>(
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 now - keepAliveSentWall_)
+                 .count()));
+  latencyMs_ = hasLatencySample_ ? ((latencyMs_ * 3 + rttMs) / 4) : rttMs;
+  hasLatencySample_ = true;
+  keepAliveLastWall_ = now;
+  keepAlive_.reset();
+  if (phase_ == Phase::Play) {
+    sendPlayerInfoUpdateFor(*this, 0x10);
+    if (shouldTrackPeers())
+      broadcastPeerPlayerInfoUpdate(0x10);
+  }
+}
+
 void Session::play(int id, Reader &in) {
   const auto is = [&](std::string_view name) {
     return id == data_.packet("play", "serverbound", name);
   };
   if (is("accept_teleportation")) {
-    if (in.varInt() == pendingTeleportId_) {
+    const int tpId = in.varInt();
+    if (!in.empty())
+      throw ProtocolError("bad teleport ack");
+    if (tpId == pendingTeleportId_) {
+      if (awaitingTeleportPos_) {
+        position_ = *awaitingTeleportPos_;
+        if (playerEntity_ && !playerEntity_->isRemoved()) {
+          playerEntity_->setPos(position_);
+          playerEntity_->yaw = yaw_;
+          playerEntity_->pitch = pitch_;
+          playerEntity_->setYHeadRot(yaw_);
+          playerEntity_->setOldPosAndRot();
+        }
+        firstGoodPos_ = position_;
+        lastGoodPos_ = position_;
+        awaitingTeleportPos_.reset();
+      }
       teleportPending_ = false;
       if (playerEntity_)
         playerEntity_->hasChangedDimension();
     }
-    if (!in.empty())
-      throw ProtocolError("bad teleport ack");
   } else if (is("keep_alive")) {
-    if (!keepAlive_ || in.i64() != *keepAlive_ || !in.empty())
-      throw ProtocolError("bad keepalive");
-    const auto now = std::chrono::steady_clock::now();
-    const int rttMs = std::max(
-        0, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::milliseconds>(
-                   now - keepAliveSentWall_)
-                   .count()));
-    latencyMs_ =
-        hasLatencySample_ ? ((latencyMs_ * 3 + rttMs) / 4) : rttMs;
-    hasLatencySample_ = true;
-    keepAliveLastWall_ = now;
-    keepAlive_.reset();
-    if (phase_ == Phase::Play) {
-      sendPlayerInfoUpdateFor(*this, 0x10);
-      if (shouldTrackPeers())
-        broadcastPeerPlayerInfoUpdate(0x10);
-    }
+    handleKeepAlive(in);
   } else if (is("ping_request")) {
     Writer out;
     out.i64(in.i64());
@@ -1989,19 +2166,40 @@ void Session::play(int id, Reader &in) {
     const bool onGroundNow = (moveFlags & 1) != 0;
     const bool horizontalCollisionNow = (moveFlags & 2) != 0;
     if (!in.empty() || !std::isfinite(pos.x) || !std::isfinite(pos.y) ||
-        !std::isfinite(pos.z) || !std::isfinite(yaw) || !std::isfinite(pitch) ||
-        std::abs(pos.x) > 29999984 || std::abs(pos.z) > 29999984 ||
-        std::abs(pos.y) > 20000000)
+        !std::isfinite(pos.z) || !std::isfinite(yaw) || !std::isfinite(pitch))
       throw ProtocolError("invalid movement");
-    if (teleportPending_)
-      return;
+
+    if (playTickCount_ == 0)
+      resetMovePosition();
 
     const float wrappedYaw = std::remainder(yaw, 360.0f);
     const float clampedPitch = std::clamp(pitch, -90.0f, 90.0f);
+    if (updateAwaitingTeleport()) {
+      // Matches ServerGamePacketListenerImpl.handleMovePlayer (1067-1069):
+      // allow rotation updates while awaiting teleport ack.
+      yaw_ = wrappedYaw;
+      pitch_ = clampedPitch;
+      if (playerEntity_ && !playerEntity_->isRemoved()) {
+        playerEntity_->yaw = yaw_;
+        playerEntity_->pitch = pitch_;
+        playerEntity_->setYHeadRot(yaw_);
+      }
+      return;
+    }
+
+    // Matches clampHorizontal [-3e7, 3e7] / clampVertical [-2e7, 2e7]
+    // (ServerGamePacketListenerImpl.java:440-446, 1070-1072).
+    if (hasPos) {
+      pos.x = std::clamp(pos.x, -3.0e7, 3.0e7);
+      pos.y = std::clamp(pos.y, -2.0e7, 2.0e7);
+      pos.z = std::clamp(pos.z, -3.0e7, 3.0e7);
+    }
+
     if (!playerEntity_ || playerEntity_->isRemoved()) {
       position_ = pos;
       yaw_ = wrappedYaw;
       pitch_ = clampedPitch;
+      lastGoodPos_ = position_;
       return;
     }
 
@@ -2016,7 +2214,7 @@ void Session::play(int id, Reader &in) {
 
     const Vec3 startPos = playerEntity_->position;
     if (playerEntity_->isSleeping()) {
-      if (hasPos && (pos - startPos).lengthSqr() > 1.0) {
+      if (hasPos && (pos - firstGoodPos_).lengthSqr() > 1.0) {
         teleportPlayer(startPos, wrappedYaw, clampedPitch);
       } else {
         yaw_ = wrappedYaw;
@@ -2040,25 +2238,34 @@ void Session::play(int id, Reader &in) {
         teleportPlayer(clamped, wrappedYaw, clampedPitch);
         return;
       }
-      const Vec3 delta = pos - startPos;
       const bool isFallFlying = playerEntity_->isFallFlying();
-      const bool shouldCheckMovement =
-          !playerEntity_->isChangingDimension() &&
-          !playerEntity_->isSpectator() &&
-          world_->rules.playerMovementCheck &&
-          (!isFallFlying || world_->rules.elytraMovementCheck);
-      if (shouldCheckMovement) {
-        const double maxSpeedSq =
-            (isFallFlying || playerEntity_->creative) ? 300.0 : 100.0;
-        const double movedDistSq = delta.lengthSqr();
-        const double expectedDistSq =
-            playerEntity_->deltaMovement.lengthSqr();
-        if ((movedDistSq - expectedDistSq) > maxSpeedSq) {
-          teleportPlayer(startPos, playerEntity_->yaw, playerEntity_->pitch);
-          return;
+      if (world_->runsNormally()) {
+        ++receivedMovePackets_;
+        int deltaPackets = receivedMovePackets_ - knownMovePackets_;
+        if (deltaPackets > 5)
+          deltaPackets = 1;
+        deltaPackets = std::max(1, deltaPackets);
+        const bool shouldCheckMovement =
+            !playerEntity_->isChangingDimension() &&
+            !playerEntity_->isSpectator() &&
+            world_->rules.playerMovementCheck &&
+            (!isFallFlying || world_->rules.elytraMovementCheck);
+        if (shouldCheckMovement) {
+          const float metersPerTick = isFallFlying ? 300.0f : 100.0f;
+          const Vec3 firstDelta = pos - firstGoodPos_;
+          const double movedDistSq = firstDelta.lengthSqr();
+          const double expectedDistSq =
+              playerEntity_->deltaMovement.lengthSqr();
+          if ((movedDistSq - expectedDistSq) >
+              static_cast<double>(metersPerTick) *
+                  static_cast<double>(deltaPackets)) {
+            teleportPlayer(startPos, playerEntity_->yaw, playerEntity_->pitch);
+            return;
+          }
         }
       }
 
+      const Vec3 delta = pos - startPos;
       if (!playerEntity_->noPhysics && !playerEntity_->creative &&
           !playerEntity_->isSpectator() &&
           !playerEntity_->isChangingDimension()) {
@@ -2097,6 +2304,7 @@ void Session::play(int id, Reader &in) {
     playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
                                        onGroundNow, resolvedMovement);
     playerEntity_->horizontalCollision = horizontalCollisionNow;
+    lastGoodPos_ = playerEntity_->position;
     clientIsFloating_ =
         moveDelta.y >= -0.03125 && !standsOnSomething &&
         !playerEntity_->isSpectator() && !options_.allowFlight &&
@@ -2237,12 +2445,17 @@ void Session::play(int id, Reader &in) {
         playerEntity_->stopRiding();
     }
   } else if (is("chunk_batch_received")) {
+    // Matches 26.1 PlayerChunkSender.onChunkBatchReceivedByClient (112-120).
     const float desired = in.f32();
-    if (!in.empty() || !std::isfinite(desired) || desired <= 0)
+    if (!in.empty())
       throw ProtocolError("invalid chunk batch acknowledgement");
-    awaitingChunkBatch_ = false;
-    chunksPerBatch_ =
-        static_cast<int>(std::clamp(desired, 1.0f, float(chunkBatchLimit_)));
+    if (unacknowledgedBatches_ > 0)
+      --unacknowledgedBatches_;
+    desiredChunksPerTick_ =
+        std::isnan(desired) ? 0.01f : std::clamp(desired, 0.01f, 64.0f);
+    if (unacknowledgedBatches_ == 0)
+      batchQuota_ = 1.0f;
+    maxUnacknowledgedBatches_ = 10;
   } else if (is("container_click")) {
     if (openContainer_ && openContainer_->isVehicleInventoryMenu) {
       handleVehicleInventoryContainerClick(in);
@@ -2991,8 +3204,11 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   }
   if (phase_ != Phase::Play)
     return;
+  awaitingTeleportTime_ = playTickCount_;
+  awaitingTeleportPos_ = position_;
   teleportPending_ = true;
-  ++pendingTeleportId_;
+  if (++pendingTeleportId_ == std::numeric_limits<int>::max())
+    pendingTeleportId_ = 0;
   Writer tp;
   tp.varInt(pendingTeleportId_);
   positionPacket(tp, position_, {}, yaw_, pitch_);
@@ -3929,8 +4145,16 @@ void Session::sendCommands() {
   if (!commands_ || phase_ != Phase::Play)
     return;
   try {
+    command::Source source;
+    source.permissionLevel = options_.commandPermissionLevel;
+    source.name = username_;
+    source.world = world_;
+    source.position = position_;
+    source.yaw = yaw_;
+    source.pitch = pitch_;
+    source.entity = playerEntity_.get();
     Writer out;
-    const auto tree = encodeCommandTree(commands_->root());
+    const auto tree = encodeCommandTree(commands_->root(), &source);
     out.raw(tree);
     send("commands", out);
   } catch (const ProtocolError &) {
@@ -4036,6 +4260,8 @@ void Session::setGameMode(int mode) {
     return;
   if (mode != 0)
     clearBlockDestructionProgress();
+  if (mode != 3)
+    cameraEntityId_ = 0;
   gameMode_ = mode;
   if (playerEntity_) {
     playerEntity_->creative = (mode == 1);
@@ -4083,6 +4309,13 @@ void Session::setGameMode(int mode) {
 void Session::handlePlayerDied(const DamageSource &source) {
   if (!playerEntity_ || !world_)
     return;
+  // Matches 26.1 ServerPlayer.die (ServerPlayer.java:934):
+  // record lastDeathLocation before potential immediateRespawn.
+  lastDeathLocation_ = LastDeathLocation{
+      currentDimensionId_,
+      Pos{static_cast<int>(std::floor(playerEntity_->position.x)),
+          static_cast<int>(std::floor(playerEntity_->position.y)),
+          static_cast<int>(std::floor(playerEntity_->position.z))}};
   cancelActiveUse();
   if (openContainer_) {
     if (!world_->rules.keepInventory) {
@@ -4168,8 +4401,13 @@ void Session::handlePlayerDied(const DamageSource &source) {
 }
 
 void Session::performRespawn() {
-  if (!playerEntity_ || playerEntity_->isAlive())
+  if (!playerEntity_)
     return;
+  const bool endExitRespawn = playerEntity_->wonGame;
+  if (!endExitRespawn && playerEntity_->isAlive())
+    return;
+  if (endExitRespawn)
+    playerEntity_->wonGame = false;
   World *targetWorld = world_;
   DimensionStem fallbackStem;
   fallbackStem.id = currentDimensionId_;
@@ -4356,14 +4594,26 @@ void Session::performRespawn() {
     }
   }
 
-  const std::uint8_t dataToKeep = world_->rules.keepInventory ? 1 : 0;
-  if (world_ && playerEntity_->isDeadOrDying())
+  // Matches 26.1 PlayerList.respawn (PlayerList.java:412) and
+  // ServerGamePacketListenerImpl.handleClientCommand (1848-1865):
+  // keepData is derived from respawn reason (End exit / keepAllPlayerData = 0x03,
+  // death respawn = 0x00), NOT keepInventory.
+  const std::uint8_t dataToKeep = endExitRespawn ? 0x03 : 0x00;
+  if (!endExitRespawn && world_ && playerEntity_->isDeadOrDying())
     playerEntity_->triggerOnDeathMobEffects(*world_);
   if (ticketTransfer && targetWorld != world_)
     ticketTransfer(spawnPos);
   playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);
   switchOrRespawnDimension(*targetWorld, *targetStem, spawnPos, spawnYaw,
                            spawnPitch, {}, dataToKeep);
+  resetMovePosition();
+  if (!endExitRespawn && options_.hardcore) {
+    // Matches 26.1 ServerGamePacketListenerImpl.handleClientCommand (1862-1865):
+    // hardcore death respawn switches to Spectator and disables spectator chunk generation.
+    setGameMode(3);
+    if (world_)
+      world_->rules.spectatorsGenerateChunks = false;
+  }
 }
 
 void Session::tick() {
@@ -4377,36 +4627,27 @@ void Session::tick() {
     pollAsyncLogin();
     if (closed())
       return;
-    if (phase_ != Phase::Play) {
-      if (connectionTicks_ > 600)
+    if (phase_ == Phase::Handshake || phase_ == Phase::Status)
+      return;
+    if (phase_ == Phase::Login) {
+      // Matches 26.1 ServerLoginPacketListenerImpl.tick (77-89): 600-tick login timeout.
+      if (++loginTicks_ > 600)
         disconnect("Login timed out");
       return;
     }
-    const auto now = std::chrono::steady_clock::now();
-    const auto intervalMs = std::chrono::milliseconds(
-        std::max<std::int64_t>(1, options_.keepAliveIntervalMs));
-    const auto timeoutMs = std::chrono::milliseconds(
-        std::max<std::int64_t>(1, options_.keepAliveTimeoutMs));
-    if (keepAlive_) {
-      if (now - keepAliveSentWall_ > timeoutMs ||
-          connectionTicks_ - keepAliveSent_ > 600) {
-        disconnect("Keepalive timed out");
-        return;
-      }
-    } else if (now - keepAliveLastWall_ >= intervalMs ||
-               connectionTicks_ - keepAliveSent_ >= 200) {
-      keepAlive_ = connectionTicks_;
-      keepAliveSent_ = connectionTicks_;
-      keepAliveSentWall_ = now;
-      keepAliveLastWall_ = now;
-      Writer out;
-      out.i64(*keepAlive_);
-      packet(data_.playClientbound.keepAlive, std::move(out));
-    }
+    // Matches 26.1 ServerConfigurationPacketListenerImpl.tick (195-211) and
+    // ServerGamePacketListenerImpl.tick (307): KeepAlive runs in both Configuration and Play.
+    if (!keepConnectionAlive())
+      return;
+    if (phase_ == Phase::Configuration)
+      return;
+    resetMovePosition();
+    ++playTickCount_;
+    knownMovePackets_ = receivedMovePackets_;
     if (connectionTicks_ % 20 == 0)
       sendSetTime();
     if (progression_ && playerEntity_ && world_) {
-      progression_->onTick(*playerEntity_);
+      progression_->onTick(*playerEntity_, world_);
       for (const Bytes &frameBytes : progression_->flushDirtyFrames(
                data_, world_->rules.showAdvancementMessages)) {
         sendSyncedPacket(frameBytes);

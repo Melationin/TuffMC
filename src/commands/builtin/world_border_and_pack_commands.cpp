@@ -1983,17 +1983,39 @@ std::string joinPackList(const std::vector<std::string> &packs) {
 
 int executeReload(const Context &ctx, Source &src) {
   DataPackState *packs = resolveDataPacks(ctx, src);
-  if (packs)
-    packs->discoverNewPacks();
-  const std::vector<std::string> selected =
-      packs ? packs->enabledPacks : std::vector<std::string>{"vanilla"};
+  std::vector<std::string> prevEnabled;
+  std::vector<std::string> prevDisabled;
+  std::vector<std::string> candidateEnabled{"vanilla"};
+  if (packs) {
+    // Aligns with 26.1 ReloadCommand.discoverNewPacks + MinecraftServer.reloadResources:
+    // collect newly discovered non-disabled packs into a candidate selection and
+    // commit ONLY if the reload succeeds (rolling back cleanly on failure).
+    prevEnabled = packs->enabledPacks;
+    prevDisabled = packs->disabledPacks;
+    candidateEnabled = packs->enabledPacks;
+    if (packs->discoverPacks) {
+      const auto available = packs->discoverPacks();
+      for (const std::string &pack : available) {
+        if (!packs->isDisabled(pack) &&
+            std::find(candidateEnabled.begin(), candidateEnabled.end(), pack) ==
+                candidateEnabled.end()) {
+          candidateEnabled.push_back(pack);
+        }
+      }
+    }
+    packs->enabledPacks = candidateEnabled;
+  }
   std::string err;
   bool ok = true;
   if (ctx.reloadCallback)
-    ok = ctx.reloadCallback(selected, &err);
+    ok = ctx.reloadCallback(candidateEnabled, &err);
   else if (packs && packs->reloadCallback)
-    ok = packs->reloadCallback(selected, &err);
+    ok = packs->reloadCallback(candidateEnabled, &err);
   if (!ok) {
+    if (packs) {
+      packs->enabledPacks = std::move(prevEnabled);
+      packs->disabledPacks = std::move(prevDisabled);
+    }
     src.failure("commands.reload.failure");
     return 0;
   }
@@ -2007,6 +2029,7 @@ int listEnabledPacks(const Context &ctx, Source &src) {
     src.success("commands.datapack.list.enabled.none", {}, false);
     return 0;
   }
+  // Refreshes available/unselected discovery view without mutating enabledPacks.
   packs->discoverNewPacks();
   if (packs->enabledPacks.empty()) {
     src.success("commands.datapack.list.enabled.none", {}, false);
@@ -2025,6 +2048,7 @@ int listAvailablePacks(const Context &ctx, Source &src) {
     src.success("commands.datapack.list.available.none", {}, false);
     return 0;
   }
+  // Refreshes available/unselected discovery view without mutating enabledPacks.
   packs->discoverNewPacks();
   if (packs->disabledPacks.empty()) {
     src.success("commands.datapack.list.available.none", {}, false);

@@ -37,6 +37,41 @@ std::string_view structureModeStateName(StructureMode mode) noexcept {
   return "data";
 }
 
+// Matches 26.1 Identifier.tryParse used by StructureBlockEntity.setStructureName
+// (StructureBlockEntity.java:171-173): returns normalized "ns:path" or nullopt.
+std::optional<std::string> tryParseStructureIdentifier(std::string_view raw) {
+  if (raw.empty())
+    return std::nullopt;
+  std::string_view ns = "minecraft";
+  std::string_view path = raw;
+  const std::size_t colon = raw.find(':');
+  if (colon != std::string_view::npos) {
+    if (colon > 0)
+      ns = raw.substr(0, colon);
+    path = raw.substr(colon + 1);
+  }
+  if (path.empty())
+    return std::nullopt;
+  for (unsigned char c : ns) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '.' || c == '-';
+    if (!ok)
+      return std::nullopt;
+  }
+  for (unsigned char c : path) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '/' || c == '.' || c == '_' || c == '-';
+    if (!ok)
+      return std::nullopt;
+  }
+  std::string out;
+  out.reserve(ns.size() + 1 + path.size());
+  out.append(ns);
+  out.push_back(':');
+  out.append(path);
+  return out;
+}
+
 } // namespace
 
 ServerboundSetStructureBlockPacket
@@ -150,7 +185,9 @@ void Session::handleSetStructureBlockPacket(Reader &in) {
   be->cachedState = next;
 
   be->mode = packet.mode;
-  be->structureName = packet.name;
+  const std::optional<std::string> parsedName =
+      tryParseStructureIdentifier(packet.name);
+  be->structureName = parsedName.value_or(std::string{});
   be->structurePos = packet.offset;
   be->structureSize = packet.size;
   be->mirror = packet.mirror;
@@ -163,20 +200,52 @@ void Session::handleSetStructureBlockPacket(Reader &in) {
   be->integrity = packet.integrity;
   be->seed = packet.seed;
 
+  // Matches 26.1 ServerGamePacketListenerImpl.handleSetStructureBlock (840-865).
   if (!be->structureName.empty()) {
+    const std::string &actualStructureName = be->structureName;
     switch (packet.updateType) {
     case StructureUpdateType::SaveArea:
-      (void)be->saveStructure(*world_, packet.pos);
+      if (be->saveStructure(*world_, packet.pos)) {
+        sendCommandMessage(command::Message{"structure_block.save_success",
+                                            {actualStructureName}});
+      } else {
+        sendCommandMessage(command::Message{"structure_block.save_failure",
+                                            {actualStructureName}});
+      }
       break;
-    case StructureUpdateType::LoadArea:
-      (void)be->placeStructureIfSameSize(*world_, packet.pos);
+    case StructureUpdateType::LoadArea: {
+      StructureLoadOptions probeOpts;
+      probeOpts.name = actualStructureName;
+      probeOpts.placeBlocks = false;
+      const bool loadable = be->mode == StructureMode::Load &&
+                            loadWorldStructureTemplate(*world_, probeOpts);
+      if (!loadable) {
+        sendCommandMessage(command::Message{"structure_block.load_not_found",
+                                            {actualStructureName}});
+      } else if (be->placeStructureIfSameSize(*world_, packet.pos)) {
+        sendCommandMessage(command::Message{"structure_block.load_success",
+                                            {actualStructureName}});
+      } else {
+        sendCommandMessage(command::Message{"structure_block.load_prepare",
+                                            {actualStructureName}});
+      }
       break;
+    }
     case StructureUpdateType::ScanArea:
-      (void)be->detectSize(*world_, packet.pos);
+      if (be->detectSize(*world_, packet.pos)) {
+        sendCommandMessage(command::Message{"structure_block.size_success",
+                                            {actualStructureName}});
+      } else {
+        sendCommandMessage(
+            command::Message{"structure_block.size_failure", {}});
+      }
       break;
     case StructureUpdateType::UpdateData:
       break;
     }
+  } else {
+    sendCommandMessage(command::Message{
+        "structure_block.invalid_structure_name", {packet.name}});
   }
 
   storageSetChanged(*world_, packet.pos, BlockEntityType::StructureBlock);

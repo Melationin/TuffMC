@@ -3,10 +3,12 @@
 #include "tuff/core/json.hpp"
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -262,6 +264,8 @@ struct TrackedPlayerContext {
   double y = 0.0;
   double z = 0.0;
   std::vector<std::string> activeEffects;
+  const World *lastTickedWorld = nullptr;
+  std::optional<std::int64_t> lastTickedGameTime;
 };
 
 struct TrackedPlayerContextTable {
@@ -333,6 +337,25 @@ void updateTrackedPosition(const SessionProgression *owner, double x, double y,
   slot->x = x;
   slot->y = y;
   slot->z = z;
+}
+
+bool claimProgressionStatTick(const SessionProgression *owner,
+                              const World *world) {
+  if (!world)
+    return true;
+  const std::int64_t gt = world->gameTime();
+  auto &table = trackedPlayerContexts();
+  std::lock_guard<std::mutex> lock(table.mutex);
+  auto &slot = table.entries[owner];
+  if (!slot)
+    slot = std::make_shared<TrackedPlayerContext>();
+  if (slot->lastTickedWorld == world && slot->lastTickedGameTime &&
+      *slot->lastTickedGameTime == gt) {
+    return false;
+  }
+  slot->lastTickedWorld = world;
+  slot->lastTickedGameTime = gt;
+  return true;
 }
 
 void updateTrackedFromPlayer(const SessionProgression *owner,
@@ -1656,29 +1679,107 @@ void SessionProgression::onCuredZombieVillager(std::string_view zombieTypeId,
 }
 
 void SessionProgression::onTick(const ServerPlayer &player, const World *world) {
-  ++tickCounter_;
-  stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
-  stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
-  if (player.isAlive())
-    stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
-  stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
-  if (player.isShiftKeyDown())
-    stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
+  // Matches 26.1 ServerPlayer.doTick (ServerPlayer.java:651-674):
+  // guard stat increments per (world, gameTime) so invoking onTick from both
+  // Session::tick and server_main never double-counts stats in the same tick,
+  // and skip TIME_SINCE_REST while sleeping.
+  if (claimProgressionStatTick(this, world)) {
+    ++tickCounter_;
+    stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
+    stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
+    if (player.isAlive())
+      stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
+    if (!player.isSleeping())
+      stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
+    if (player.isShiftKeyDown())
+      stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
+  }
 
   updateTrackedFromPlayer(this, player, world);
-  if (advancementRegistry_ == nullptr)
-    return;
-  TriggerContext ctx;
-  applyTrackedContext(this, ctx);
-  ctx.x = player.position.x;
-  ctx.y = player.position.y;
-  ctx.z = player.position.z;
-  if (world != nullptr && !world->dimensionId().empty())
-    ctx.dimension = normalizeId(world->dimensionId());
-  const WorldTagBundle *tags = world ? &world->tagBundle() : nullptr;
-  CriteriaTriggerEngine::onTick(*advancementRegistry_, advancements_, ctx, tags);
-  CriteriaTriggerEngine::onLocation(*advancementRegistry_, advancements_, ctx,
-                                    tags);
+  if (advancementRegistry_ != nullptr) {
+    TriggerContext ctx;
+    applyTrackedContext(this, ctx);
+    ctx.x = player.position.x;
+    ctx.y = player.position.y;
+    ctx.z = player.position.z;
+    if (world != nullptr && !world->dimensionId().empty())
+      ctx.dimension = normalizeId(world->dimensionId());
+    const WorldTagBundle *tags = world ? &world->tagBundle() : nullptr;
+    CriteriaTriggerEngine::onTick(*advancementRegistry_, advancements_, ctx,
+                                  tags);
+    CriteriaTriggerEngine::onLocation(*advancementRegistry_, advancements_, ctx,
+                                      tags);
+  }
+
+  // Matches 26.1 AdvancementRewards.grant (AdvancementRewards.java:37-73):
+  // roll queued reward loot tables, insert into player inventory [0..35], and
+  // drop any overflow as an ItemEntity owned by the player with 0 pickup delay.
+  if (world != nullptr && !pendingRewardLoot_.empty()) {
+    std::vector<std::string> lootIds;
+    lootIds.swap(pendingRewardLoot_);
+    World &mutWorld = const_cast<World &>(*world);
+    ServerPlayer &mutPlayer = const_cast<ServerPlayer &>(player);
+    LootParams params;
+    params.world = &mutWorld;
+    params.thisEntity = &mutPlayer;
+    params.origin = mutPlayer.position;
+    for (const std::string &rawId : lootIds) {
+      const std::string normId = normalizeId(rawId);
+      if (normId.empty())
+        continue;
+      const LootTable *table = mutWorld.lootTables().find(normId);
+      if (!table)
+        continue;
+      for (ItemStack &rolled : table->getRandomItems(params)) {
+        if (rolled.empty())
+          continue;
+        ItemStack remaining = std::move(rolled);
+        const int maxStack = std::max(1, remaining.maxStackSize());
+        bool addedAny = false;
+        for (int slot = 0; slot < 36 && !remaining.empty(); ++slot) {
+          const ItemStack &cur =
+              mutPlayer.inventory[static_cast<std::size_t>(slot)];
+          if (!cur.empty() && cur.isSameItemSameComponents(remaining) &&
+              cur.count < maxStack) {
+            const int add = std::min(remaining.count, maxStack - cur.count);
+            ItemStack updated = cur;
+            updated.count += add;
+            mutPlayer.setInventoryItem(slot, std::move(updated));
+            remaining.count -= add;
+            addedAny = true;
+          }
+        }
+        for (int slot = 0; slot < 36 && !remaining.empty(); ++slot) {
+          if (mutPlayer.inventory[static_cast<std::size_t>(slot)].empty()) {
+            const int add = std::min(remaining.count, maxStack);
+            ItemStack put = remaining;
+            put.count = add;
+            mutPlayer.setInventoryItem(slot, std::move(put));
+            remaining.count -= add;
+            addedAny = true;
+          }
+        }
+        if (addedAny) {
+          const float pitch =
+              ((mutWorld.random.nextFloat() - mutWorld.random.nextFloat()) *
+                   0.7f +
+               1.0f) *
+              2.0f;
+          mutWorld.playSound("minecraft:entity.item.pickup",
+                             SoundSource::Players, mutPlayer.position, 0.2f,
+                             pitch);
+        }
+        if (!remaining.empty()) {
+          if (ItemEntity *drop =
+                  mutPlayer.drop(mutWorld, remaining, /*randomly=*/false,
+                                 /*thrownFromHand=*/false)) {
+            drop->pickupDelay = 0;
+            drop->setTarget(mutPlayer.uuid);
+          }
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

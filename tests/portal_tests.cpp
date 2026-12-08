@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -1389,6 +1390,33 @@ void testS5DP0NetherPortalUsesPoseDimensions() {
   assert(std::abs(crouchingRes->position.y - 71.25) < 1e-4);
 }
 
+void testS5DP0PortalIsEmptyRespectsFireTagOverrides() {
+  // S5D-P0-9: PortalShape::isEmptyBlock checks #minecraft:fire dynamically
+  // (respecting datapack removals and additions rather than hardcoding FIRE/SOUL_FIRE).
+  World world;
+  assert(PortalShape::isEmptyBlock(world, Blocks::AIR.defaultState()));
+  assert(PortalShape::isEmptyBlock(world, Blocks::NETHER_PORTAL.defaultState()));
+  assert(PortalShape::isEmptyBlock(world, Blocks::FIRE.defaultState()));
+  assert(PortalShape::isEmptyBlock(world, Blocks::SOUL_FIRE.defaultState()));
+  assert(!PortalShape::isEmptyBlock(world, Blocks::TORCH.defaultState()));
+
+  PortalTestTempDir tmp("fire-tag-override");
+  const std::filesystem::path tagPath =
+      tmp.path / "data" / "minecraft" / "tags" / "block" / "fire.json";
+  std::filesystem::create_directories(tagPath.parent_path());
+  {
+    std::ofstream out(tagPath);
+    out << R"({"replace": true, "values": ["minecraft:torch"]})";
+  }
+  const TagReloadResult res = world.reloadTags({tmp.path});
+  assert(res.applied);
+  assert(PortalShape::isEmptyBlock(world, Blocks::AIR.defaultState()));
+  assert(PortalShape::isEmptyBlock(world, Blocks::NETHER_PORTAL.defaultState()));
+  assert(PortalShape::isEmptyBlock(world, Blocks::TORCH.defaultState()));
+  assert(!PortalShape::isEmptyBlock(world, Blocks::FIRE.defaultState()));
+  assert(!PortalShape::isEmptyBlock(world, Blocks::SOUL_FIRE.defaultState()));
+}
+
 } // namespace
 
 int main() {
@@ -1404,6 +1432,7 @@ int main() {
   testPlayerPortalTransitionDelayAndDecay();
   testPortalForcerEnsureAreaLoaded();
   testS5DP0NetherPortalUsesPoseDimensions();
+  testS5DP0PortalIsEmptyRespectsFireTagOverrides();
   std::cout << "All portal tests passed.\n";
   return 0;
 }

@@ -1167,6 +1167,227 @@ void testUtf8StringLimitsAndModifiedUtf8Nbt(const ProtocolData &data) {
   }
 }
 
+void testTransferConfigKeepAliveDifficultyAndCommandFilter(
+    const ProtocolData &data) {
+  // 1. S5A-P1-1: handshake intention=3 (TRANSFER) rejected when acceptsTransfers=false,
+  // accepted when acceptsTransfers=true (recording isTransfer() == true).
+  {
+    World world;
+    world.loadChunk(0, 0);
+    ServerOptions disabledOpts;
+    disabledOpts.acceptsTransfers = false;
+    Session rejected(world, data, disabledOpts);
+    writeHandshake(rejected, 3);
+    require(rejected.closed(),
+            "S5A-P1-1: transfer handshake closes when acceptsTransfers=false");
+    const auto pkts = drainPackets(rejected);
+    require(pkts.size() == 1 &&
+                pkts[0].id == data.packet("login", "clientbound", "login_disconnect"),
+            "S5A-P1-1: sends login_disconnect on rejected transfer");
+    Reader r(pkts[0].payload);
+    const std::string reasonJson = r.string();
+    require(reasonJson.find("multiplayer.disconnect.transfers_disabled") !=
+                std::string::npos,
+            "S5A-P1-1: login_disconnect contains transfers_disabled key");
+
+    ServerOptions enabledOpts;
+    enabledOpts.acceptsTransfers = true;
+    Session accepted(world, data, enabledOpts);
+    writeHandshake(accepted, 3);
+    require(!accepted.closed() && accepted.phase() == Phase::Login &&
+                accepted.isTransfer(),
+            "S5A-P1-1: transfer handshake enters Login with isTransfer=true");
+    writeHello(accepted, "TransferredUser");
+    require(!accepted.closed(), "S5A-P1-1: transferred login hello succeeds");
+  }
+
+  // 2. S5A-P1-2: 600-tick login timeout applies ONLY in Login; Configuration runs
+  // KeepAlive and stays open past 650 ticks when replies arrive.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Session loginSlow(world, data, ServerOptions{});
+    writeHandshake(loginSlow, 2);
+    for (int i = 0; i < 600; ++i) {
+      loginSlow.tick();
+      require(!loginSlow.closed(), "S5A-P1-2: login <= 600 ticks stays open");
+    }
+    loginSlow.tick();
+    require(loginSlow.closed() && loginSlow.error() == "Login timed out",
+            "S5A-P1-2: login > 600 ticks disconnects");
+
+    ServerOptions cfgOpts;
+    cfgOpts.keepAliveIntervalMs = 60000;
+    cfgOpts.keepAliveTimeoutMs = 60000;
+    Session cfgSession(world, data, cfgOpts);
+    writeHandshake(cfgSession, 2);
+    writeHello(cfgSession, "SlowConfigUser");
+    (void)drainPackets(cfgSession);
+    cfgSession.receive(frame(3, {})); // login_acknowledged -> Configuration
+    require(cfgSession.phase() == Phase::Configuration,
+            "S5A-P1-2: entered Configuration phase");
+    (void)drainPackets(cfgSession);
+
+    const int cfgKaClient =
+        data.packet("configuration", "clientbound", "keep_alive");
+    const int cfgKaServer =
+        data.packet("configuration", "serverbound", "keep_alive");
+    int configKeepAlivesHandled = 0;
+    for (int t = 0; t < 650; ++t) {
+      cfgSession.tick();
+      require(!cfgSession.closed(),
+              "S5A-P1-2: Configuration must not hit 600-tick login timeout");
+      for (const auto &p : drainPackets(cfgSession)) {
+        if (p.id == cfgKaClient) {
+          Reader r(p.payload);
+          const std::int64_t token = r.i64();
+          Writer reply;
+          reply.i64(token);
+          cfgSession.receive(frame(cfgKaServer, reply.data));
+          ++configKeepAlivesHandled;
+        }
+      }
+    }
+    require(configKeepAlivesHandled >= 2,
+            "S5A-P1-2: Configuration sent and accepted keep_alive packets");
+  }
+
+  // 3. S5A-P1-5: initial join sends change_difficulty immediately after login.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setDifficulty(Difficulty::Hard);
+    ServerOptions opts;
+    opts.chunks = {{0, 0}};
+    Session session(world, data, opts);
+    writeHandshake(session, 2);
+    writeHello(session, "DiffJoiner");
+    (void)drainPackets(session);
+    session.receive(frame(3, {}));
+    (void)drainPackets(session);
+    Writer kp;
+    kp.varInt(0);
+    session.receive(frame(
+        data.packet("configuration", "serverbound", "select_known_packs"),
+        kp.data));
+    (void)drainPackets(session);
+    session.receive(frame(
+        data.packet("configuration", "serverbound", "finish_configuration"),
+        {}));
+    const auto joinPkts = drainPackets(session);
+    const int loginId = data.packet("play", "clientbound", "login");
+    const int diffId = data.packet("play", "clientbound", "change_difficulty");
+    require(joinPkts.size() >= 2 && joinPkts[0].id == loginId &&
+                joinPkts[1].id == diffId,
+            "S5A-P1-5: change_difficulty must be sent immediately after login");
+    Reader dr(joinPkts[1].payload);
+    require(dr.varInt() == static_cast<int>(Difficulty::Hard) && !dr.bool_(),
+            "S5A-P1-5: change_difficulty carries world difficulty and lock bit");
+  }
+
+  // 4. S5A-P1-21: encodeCommandTree filters by command::Source requirement and
+  // remaps redirect targets (omitting redirects to filtered-out nodes).
+  {
+    command::Node root;
+    root.kind = command::Node::Kind::Root;
+
+    auto pubNode = std::make_unique<command::Node>();
+    pubNode->kind = command::Node::Kind::Literal;
+    pubNode->name = "pub";
+    const command::Node *pubPtr = pubNode.get();
+    root.children.push_back(std::move(pubNode));
+
+    auto opNode = std::make_unique<command::Node>();
+    opNode->kind = command::Node::Kind::Literal;
+    opNode->name = "oponly";
+    opNode->requirement = [](const command::Source &s) {
+      return s.permissionLevel >= 2;
+    };
+    const command::Node *opPtr = opNode.get();
+    root.children.push_back(std::move(opNode));
+
+    auto aliasPub = std::make_unique<command::Node>();
+    aliasPub->kind = command::Node::Kind::Literal;
+    aliasPub->name = "alias_pub";
+    aliasPub->redirectTarget = pubPtr;
+    root.children.push_back(std::move(aliasPub));
+
+    auto aliasOp = std::make_unique<command::Node>();
+    aliasOp->kind = command::Node::Kind::Literal;
+    aliasOp->name = "alias_op";
+    aliasOp->redirectTarget = opPtr;
+    root.children.push_back(std::move(aliasOp));
+
+    struct DecodedNode {
+      std::uint8_t flags = 0;
+      std::string name;
+      int redirect = -1;
+    };
+    auto decodeNodes = [](const Bytes &buf) {
+      Reader r(buf);
+      const int n = r.varInt();
+      std::vector<DecodedNode> nodes(static_cast<std::size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        auto &dn = nodes[static_cast<std::size_t>(i)];
+        dn.flags = r.u8();
+        const int childCount = r.varInt();
+        for (int c = 0; c < childCount; ++c)
+          (void)r.varInt();
+        if ((dn.flags & 8) != 0)
+          dn.redirect = r.varInt();
+        if ((dn.flags & 3) == 1)
+          dn.name = r.string();
+      }
+      (void)r.varInt(); // root index
+      require(r.empty(), "command tree decoded cleanly");
+      return nodes;
+    };
+
+    command::Source perm0;
+    perm0.permissionLevel = 0;
+    const auto nodes0 = decodeNodes(encodeCommandTree(root, &perm0));
+    require(nodes0.size() == 4,
+            "S5A-P1-21: perm 0 tree has root + 3 visible nodes (oponly filtered out)");
+    int pubIdx = -1;
+    bool foundOp = false;
+    bool foundAliasPubRedirectOk = false;
+    bool foundAliasOpDroppedRedirect = false;
+    for (int i = 0; i < static_cast<int>(nodes0.size()); ++i) {
+      if (nodes0[i].name == "pub")
+        pubIdx = i;
+      if (nodes0[i].name == "oponly")
+        foundOp = true;
+    }
+    for (const auto &dn : nodes0) {
+      if (dn.name == "alias_pub")
+        foundAliasPubRedirectOk = ((dn.flags & 8) != 0 && dn.redirect == pubIdx);
+      if (dn.name == "alias_op")
+        foundAliasOpDroppedRedirect = ((dn.flags & 8) == 0 && dn.redirect == -1);
+    }
+    require(!foundOp && pubIdx >= 0 && foundAliasPubRedirectOk &&
+                foundAliasOpDroppedRedirect,
+            "S5A-P1-21: filtered tree excludes restricted nodes and remaps/drops redirects");
+
+    command::Source perm2;
+    perm2.permissionLevel = 2;
+    const auto nodes2 = decodeNodes(encodeCommandTree(root, &perm2));
+    require(nodes2.size() == 5,
+            "S5A-P1-21: perm 2 tree includes all 5 nodes including oponly");
+    int opIdx2 = -1;
+    bool aliasOpValid2 = false;
+    for (int i = 0; i < static_cast<int>(nodes2.size()); ++i) {
+      if (nodes2[i].name == "oponly")
+        opIdx2 = i;
+    }
+    for (const auto &dn : nodes2) {
+      if (dn.name == "alias_op")
+        aliasOpValid2 = ((dn.flags & 8) != 0 && dn.redirect == opIdx2);
+    }
+    require(opIdx2 >= 0 && aliasOpValid2,
+            "S5A-P1-21: perm 2 tree remaps alias_op redirect to oponly index");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1181,6 +1402,7 @@ int main(int argc, char **argv) {
   testClientInfoPlayerInputKeepAliveDeath(data);
   testWorldBorderDamageAndClamping();
   testUtf8StringLimitsAndModifiedUtf8Nbt(data);
+  testTransferConfigKeepAliveDifficultyAndCommandFilter(data);
   std::cout << "batch4_net_chat_auth_test PASSED\n";
   return 0;
 }

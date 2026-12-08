@@ -2,6 +2,7 @@
 #include "tuff/network/server_properties.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
@@ -21,6 +22,10 @@
 
 using namespace tuff;
 using namespace tuff::net;
+
+namespace tuff::detail {
+void setSafeModeWorldOpen(bool enabled) noexcept;
+} // namespace tuff::detail
 
 namespace {
 
@@ -632,6 +637,135 @@ void testBanListCleanupSaveFailurePreservesActiveBans(
           "B1-R2: warnings logged for both failed ban-list cleanup saves");
 }
 
+void testOpLevelZeroAndMissingLevelDefaults(const std::filesystem::path &dir) {
+  const auto srvDir = dir / "ops_level_zero";
+  std::filesystem::create_directories(srvDir);
+  const std::string missingLvlUuid = "11111111-2222-4333-8444-555555555551";
+  const std::string zeroLvlUuid = "11111111-2222-4333-8444-555555555552";
+  const std::string normalUuid = "11111111-2222-4333-8444-555555555553";
+  {
+    std::ofstream out(srvDir / "ops.json", std::ios::binary | std::ios::trunc);
+    out << R"([
+      {"uuid": ")" << missingLvlUuid << R"(", "name": "MissingLevelOp"},
+      {"uuid": ")" << zeroLvlUuid << R"(", "name": "ZeroLevelOp", "level": 0, "bypassesPlayerLimit": false}
+    ])";
+  }
+
+  PlayerListStore store(srvDir);
+  store.setWhitelistEnabled(true);
+  store.setEnforceWhitelist(true);
+  store.loadAll(/*createMissing=*/false);
+
+  require(store.opLevel(missingLvlUuid) == 0,
+          "S5B-P0-20: missing level in ops.json defaults to 0");
+  require(store.opLevel(zeroLvlUuid) == 0,
+          "S5B-P0-20: explicit level=0 preserved");
+  require(store.isOp(missingLvlUuid),
+          "S5B-P0-20: ops.json entry with missing level (0) isOp == true");
+  require(store.isOp(zeroLvlUuid),
+          "S5B-P0-20: ops.json entry with level=0 isOp == true");
+  require(!store.isOp(normalUuid),
+          "S5B-P0-20: non-member isOp == false");
+  require(!store.isWhitelisted(zeroLvlUuid),
+          "S5B-P0-18: unlisted OP is NOT in whitelist.json");
+  require(!store.canPlayerLogin(missingLvlUuid, "MissingLevelOp", "127.0.0.1", 0)
+               .has_value(),
+          "S5B-P0-20: level=0 OP gets login whitelist exemption");
+  require(!store.canPlayerLogin(zeroLvlUuid, "ZeroLevelOp", "127.0.0.1", 0)
+               .has_value(),
+          "S5B-P0-20: explicit level=0 OP gets login whitelist exemption");
+  require(store.canPlayerLogin(normalUuid, "NonOp", "127.0.0.1", 0).has_value(),
+          "S5B-P0-20: non-OP unlisted player rejected on login");
+}
+
+void testDataPackSelectionSafeModeAndPersistence(
+    const std::filesystem::path &dir) {
+  const auto worldDir = dir / "datapack_persist_world";
+  require(ensureWorldDirectory(worldDir, 777), "created datapack test world");
+
+  // Create two valid directory datapacks and one non-pack directory.
+  std::filesystem::create_directories(worldDir / "datapacks" / "auto_pack");
+  {
+    std::ofstream out(worldDir / "datapacks" / "auto_pack" / "pack.mcmeta");
+    out << R"({"pack":{"pack_format":61,"description":"auto"}})";
+  }
+  std::filesystem::create_directories(worldDir / "datapacks" / "disabled_pack");
+  {
+    std::ofstream out(worldDir / "datapacks" / "disabled_pack" / "pack.mcmeta");
+    out << R"({"pack":{"pack_format":61,"description":"disabled"}})";
+  }
+  std::filesystem::create_directories(worldDir / "datapacks" / "not_a_pack");
+  {
+    std::ofstream out(worldDir / "datapacks" / "not_a_pack" / "README.txt");
+    out << "ignored";
+  }
+
+  // Mark disabled_pack as disabled in level.dat before opening.
+  {
+    WorldMetadata meta = loadWorldMetadata(worldDir);
+    nbt::Tag *dataTag = meta.levelRoot.value.get("Data");
+    require(dataTag && dataTag->isCompound(), "Data compound present");
+    nbt::Tag dp = nbt::Tag::makeCompound();
+    dp.put("Enabled", nbt::Tag::makeList(8, {nbt::Tag::makeString("vanilla")}));
+    dp.put("Disabled",
+           nbt::Tag::makeList(8, {nbt::Tag::makeString("file/disabled_pack")}));
+    dataTag->put("DataPacks", std::move(dp));
+    saveWorldMetadata(worldDir, meta);
+
+    const WorldDataPackSelection sel =
+        selectWorldDataPacks(worldDir, meta.levelRoot);
+    require(sel.paths.size() == 1 &&
+                sel.paths[0] == worldDir / "datapacks" / "auto_pack",
+            "S5B-P1-6: newly discovered non-disabled pack auto-enabled; disabled & non-pack skipped");
+  }
+
+  // Open world normally, mutate DataPackState, save, and verify level.dat persistence.
+  {
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet set = ServerWorldSet::open(worldDir, opts);
+    World &ow = *set.overworld()->world;
+    require(ow.dataPacks().isEnabled("vanilla") &&
+                ow.dataPacks().isEnabled("file/auto_pack") &&
+                ow.dataPacks().isDisabled("file/disabled_pack"),
+            "S5B-P1-6: ServerWorldSet::open initializes DataPackState from level.dat + discovery");
+
+    ow.dataPacks().enabledPacks = {"file/disabled_pack", "vanilla"};
+    ow.dataPacks().disabledPacks = {"file/auto_pack"};
+    set.saveMetadataAndTickets();
+  }
+  {
+    const WorldMetadata reloaded = loadWorldMetadata(worldDir);
+    const nbt::Tag *dataTag = reloaded.levelRoot.value.get("Data");
+    const nbt::Tag *dpTag = dataTag ? dataTag->get("DataPacks") : nullptr;
+    const nbt::Tag *enTag = dpTag ? dpTag->get("Enabled") : nullptr;
+    const nbt::Tag *disTag = dpTag ? dpTag->get("Disabled") : nullptr;
+    require(enTag && enTag->isList() && enTag->asList().size() == 2 &&
+                enTag->asList()[0].asStringView() == "file/disabled_pack" &&
+                enTag->asList()[1].asStringView() == "vanilla",
+            "S5B-P1-8: level.dat DataPacks.Enabled order persisted");
+    require(disTag && disTag->isList() && disTag->asList().size() == 1 &&
+                disTag->asList()[0].asStringView() == "file/auto_pack",
+            "S5B-P1-8: level.dat DataPacks.Disabled persisted");
+  }
+
+  // Verify safeMode open forces vanilla-only without loading world datapacks.
+  {
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    tuff::detail::setSafeModeWorldOpen(true);
+    ServerWorldSet safeSet = ServerWorldSet::open(worldDir, opts);
+    tuff::detail::setSafeModeWorldOpen(false);
+    require(safeSet.blockTagPacks().empty(),
+            "S5B-P1-7: safeMode loads no non-vanilla datapacks");
+    const auto &dp = safeSet.overworld()->world->dataPacks();
+    require(dp.enabledPacks == std::vector<std::string>{"vanilla"} &&
+                dp.isDisabled("file/disabled_pack") &&
+                dp.isDisabled("file/auto_pack"),
+            "S5B-P1-7: safeMode forces enabled={vanilla} and disables other packs");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -651,6 +785,8 @@ int main(int argc, char **argv) {
   testOnlineProfileResolutionAndUserCache(scratch);
   testMalformedPlayerListsResilientLoad(scratch);
   testBanListCleanupSaveFailurePreservesActiveBans(scratch);
+  testOpLevelZeroAndMissingLevelDefaults(scratch);
+  testDataPackSelectionSafeModeAndPersistence(scratch);
 
   std::filesystem::remove_all(scratch, ec);
   std::cout << "ALL batch4_server_persist_test CHECKS PASSED" << std::endl;

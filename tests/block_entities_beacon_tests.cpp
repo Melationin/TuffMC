@@ -11,6 +11,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
@@ -804,6 +805,128 @@ void testSkeletonRemoval() {
   assert(blockEntityTypeDesc(BlockEntityType::Beacon).hasGenericTicker());
 }
 
+// S5B-P0-3 / S5B-P0-6 / S5B-P1-3:
+// - SWAP splits min(hotbar.count, slotMax=1) into empty or non-empty beacon payment slot
+// - Beacon shift-click moves count==1 payment into empty slot, swaps inv<->hotbar otherwise,
+//   and moves out of slot 0 in reverse (hotbar slot 8 first)
+// - Closing Beacon drops unused payment item at player instead of returning to inventory
+void testBeaconMenuSwapQuickMoveAndCloseDrop(const ProtocolData &data) {
+  World world;
+  buildChunkFloor(world);
+  const Pos pos{4, 64, 4};
+  setIronLayer(world, 63, 1);
+  world.primeHeightmaps(0, 0);
+  world.setGameTime(0);
+  auto beacon = makeBeacon(world, pos);
+  tickBeacon(world, beacon, pos);
+
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 5.5};
+  opts.chunks = {{0, 0}};
+  opts.playerId = 7399;
+  opts.spawnPlayerEntity = true;
+  opts.viewDistance = 4;
+  Session session(world, data, opts);
+  joinPlayer(session, data, "BeaconFixTester");
+
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 36, itemStack(Items::DIAMOND, 16)); // hotbar 0 -> menu 28
+  setCreativeSlot(session, data, 37, itemStack(Items::EMERALD, 1));  // hotbar 1 -> menu 29
+  setCreativeSlot(session, data, 9, itemStack(Items::IRON_INGOT, 2)); // main 0 -> menu 1
+  session.setGameMode(0);
+  (void)drainPackets(session);
+
+  sendUseItemOn(session, data, pos);
+  const int cid = session.openContainerId();
+  require(cid > 0, "beacon menu opened for S5B regression");
+  (void)drainPackets(session);
+
+  // S5B-P0-6: shift-clicking stack of count > 1 (iron_ingot x2 at menu slot 1) must NOT enter
+  // empty payment slot 0; instead it swaps between main inventory (1..27) and hotbar (28..36).
+  sendContainerClick(session, data, cid, 1, 0, 1);
+  auto pkts = drainPackets(session);
+  auto content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].empty(),
+          "S5B-P0-6: shift-clicking count>1 payment does not enter beacon slot 0");
+  require(session.inventory()[2].is(Items::IRON_INGOT) &&
+              session.inventory()[2].count == 2,
+          "S5B-P0-6: count>1 payment moved from main inv to hotbar");
+
+  // S5B-P0-6: shift-clicking single emerald (count==1 at menu slot 29) enters empty payment slot 0.
+  sendContainerClick(session, data, cid, 29, 0, 1);
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].is(Items::EMERALD) &&
+              content->slots[0].count == 1,
+          "S5B-P0-6: single emerald shift-clicks into empty beacon slot 0");
+  require(session.inventory()[1].empty(), "source hotbar slot cleared");
+
+  // S5B-P0-6: shift-clicking OUT of beacon payment slot 0 searches player inventory in reverse
+  // (lands in hotbar slot 8 -> inventory_[8]).
+  sendContainerClick(session, data, cid, 0, 0, 1);
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].empty(), "beacon slot 0 emptied on quick-move out");
+  require(session.inventory()[8].is(Items::EMERALD) &&
+              session.inventory()[8].count == 1,
+          "S5B-P0-6: beacon quick-move out lands in last hotbar slot (inventory_[8])");
+
+  // S5B-P0-3: SWAP hotbar 0 (16 diamonds) into empty beacon payment slot 0 (max 1)
+  // splits 1 diamond into slot 0 and leaves 15 diamonds in hotbar 0.
+  sendContainerClick(session, data, cid, 0, 0, 2);
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].is(Items::DIAMOND) &&
+              content->slots[0].count == 1,
+          "S5B-P0-3: SWAP splits 1 diamond into empty beacon payment slot");
+  require(session.inventory()[0].is(Items::DIAMOND) &&
+              session.inventory()[0].count == 15,
+          "S5B-P0-3: SWAP leaves remaining 15 diamonds in hotbar 0");
+
+  // Put gold_ingot x5 in hotbar 3, then SWAP hotbar 3 onto non-empty beacon payment slot 0
+  // (holding 1 diamond): puts 1 gold into slot 0, leaves 4 gold in hotbar 3, and adds displaced
+  // diamond back to inventory (merging with 15 diamonds -> 16 diamonds in hotbar 0).
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 39, itemStack(Items::GOLD_INGOT, 5));
+  session.setGameMode(0);
+  (void)drainPackets(session);
+  sendContainerClick(session, data, cid, 0, 3, 2);
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, cid);
+  require(content && content->slots[0].is(Items::GOLD_INGOT) &&
+              content->slots[0].count == 1,
+          "S5B-P0-3: SWAP onto non-empty slot splits 1 gold into beacon slot 0");
+  require(session.inventory()[3].is(Items::GOLD_INGOT) &&
+              session.inventory()[3].count == 4,
+          "S5B-P0-3: SWAP leaves 4 gold in hotbar 3");
+  require(session.inventory()[0].is(Items::DIAMOND) &&
+              session.inventory()[0].count == 16,
+          "S5B-P0-3: displaced diamond returned to player inventory");
+
+  // S5B-P1-3: Closing Beacon menu drops the unused gold ingot at the player
+  // instead of returning it to inventory.
+  Writer closeW;
+  closeW.varInt(cid);
+  session.receive(
+      frame(data.packet("play", "serverbound", "container_close"), closeW.data));
+  (void)drainPackets(session);
+  require(session.openContainerId() == 0, "beacon menu closed");
+  require(session.inventory()[3].is(Items::GOLD_INGOT) &&
+              session.inventory()[3].count == 4,
+          "S5B-P1-3: unused beacon payment was NOT returned to player inventory");
+  int droppedGold = 0;
+  for (const auto &e : world.entities) {
+    if (e && !e->isRemoved()) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.is(Items::GOLD_INGOT))
+          droppedGold += ie->item.count;
+      }
+    }
+  }
+  require(droppedGold == 1,
+          "S5B-P1-3: closing Beacon menu dropped 1 unused payment gold ingot");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -819,6 +942,7 @@ int main(int argc, char **argv) {
   testConstructBeaconCriterion();
   testBeaconMenuWire(data);
   testBeaconMenuNoServerTierRestriction(data);
+  testBeaconMenuSwapQuickMoveAndCloseDrop(data);
   testSkeletonRemoval();
   std::cout << "block_entities_beacon_tests passed!\n";
   return 0;

@@ -1295,6 +1295,91 @@ void testTrack5CSelectorSnbtAndNbtPathFixes() {
   }
 }
 
+void testBatch3DataPackListingRollbackAndMaxWorldSize() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  // 1. S5B-P1-9: /datapack list must discover new packs into available/disabled
+  //    WITHOUT mutating enabledPacks.
+  {
+    World world;
+    Context ctx;
+    ctx.world = &world;
+    world.dataPacks().enabledPacks = {"vanilla"};
+    world.dataPacks().disabledPacks.clear();
+    world.dataPacks().discoverPacks = []() {
+      return std::vector<std::string>{"vanilla", "file/newly_dropped"};
+    };
+    Source admin = opSource(world);
+
+    require(runCmd(dispatcher, admin, ctx, "datapack list enabled") == 1 &&
+                hasMsg(admin, "commands.datapack.list.enabled.success") &&
+                world.dataPacks().enabledPacks ==
+                    std::vector<std::string>{"vanilla"},
+            "S5B-P1-9: /datapack list enabled does not mutate enabledPacks");
+    require(runCmd(dispatcher, admin, ctx, "datapack list available") == 1 &&
+                hasMsg(admin, "commands.datapack.list.available.success") &&
+                world.dataPacks().enabledPacks ==
+                    std::vector<std::string>{"vanilla"} &&
+                world.dataPacks().disabledPacks ==
+                    std::vector<std::string>{"file/newly_dropped"},
+            "S5B-P1-9: /datapack list available surfaces new pack without enabling it");
+  }
+
+  // 2. S5B-P1-9: /reload rolls back newly discovered packs cleanly on reload failure
+  //    and commits them only when reload succeeds.
+  {
+    World world;
+    Context ctx;
+    ctx.world = &world;
+    world.dataPacks().enabledPacks = {"vanilla"};
+    world.dataPacks().disabledPacks.clear();
+    world.dataPacks().discoverPacks = []() {
+      return std::vector<std::string>{"vanilla", "file/candidate_pack"};
+    };
+    bool allowReload = false;
+    std::vector<std::string> attemptedPacks;
+    ctx.reloadCallback = [&](const std::vector<std::string> &packs,
+                             std::string *outErr) -> bool {
+      attemptedPacks = packs;
+      if (!allowReload) {
+        if (outErr)
+          *outErr = "broken datapack";
+        return false;
+      }
+      return true;
+    };
+    Source admin = opSource(world);
+
+    require(runCmd(dispatcher, admin, ctx, "reload") == 0 &&
+                findMsg(admin, "commands.reload.failure").failure &&
+                attemptedPacks ==
+                    std::vector<std::string>({"vanilla", "file/candidate_pack"}) &&
+                world.dataPacks().enabledPacks ==
+                    std::vector<std::string>{"vanilla"},
+            "S5B-P1-9: failed /reload rolls back enabledPacks cleanly");
+
+    allowReload = true;
+    require(runCmd(dispatcher, admin, ctx, "reload") == 0 &&
+                hasMsg(admin, "commands.reload.success") &&
+                world.dataPacks().enabledPacks ==
+                    std::vector<std::string>({"vanilla", "file/candidate_pack"}),
+            "S5B-P1-9: succeeding /reload commits newly discovered packs");
+  }
+
+  // 3. S5B-P1-14: WorldBorder::setAbsoluteMaxSize clamps bounds to [-max, +max]
+  {
+    World world;
+    world.worldBorder().setAbsoluteMaxSize(512);
+    require(world.worldBorder().absoluteMaxSize() == 512 &&
+                std::abs(world.worldBorder().minX() - (-512.0)) < 1e-9 &&
+                std::abs(world.worldBorder().maxX() - 512.0) < 1e-9 &&
+                std::abs(world.worldBorder().minZ() - (-512.0)) < 1e-9 &&
+                std::abs(world.worldBorder().maxZ() - 512.0) < 1e-9,
+            "S5B-P1-14: setAbsoluteMaxSize clamps world border bounds");
+  }
+}
+
 #if TUFF_HAVE_PROTOCOL
 void testProtocolCommandTreeEncoding() {
   Dispatcher dispatcher;
@@ -1332,6 +1417,7 @@ int main(int argc, char **argv) {
     testReloadDataPackAndTrigger();
     testScheduleCommandMultiDimensionAndDedup();
     testTrack5CSelectorSnbtAndNbtPathFixes();
+    testBatch3DataPackListingRollbackAndMaxWorldSize();
 #if TUFF_HAVE_PROTOCOL
     testProtocolCommandTreeEncoding();
 #endif

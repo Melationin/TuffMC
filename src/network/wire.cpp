@@ -477,10 +477,20 @@ Bytes decodeCompressedFrame(std::span<const std::uint8_t> framedPacket,
     throw ProtocolError("incomplete or trailing compressed frame");
   return *decoded;
 }
-Bytes encodeCommandTree(const tuff::command::Node &root) {
+Bytes encodeCommandTree(const tuff::command::Node &root,
+                        const tuff::command::Source *filterSource) {
   // ClientboundCommandsPacket enumerates nodes breadth first (including redirect
   // targets) and then writes the root index; children and redirects refer to
-  // the ids assigned in that same order.
+  // the ids assigned in that same order. When filterSource is supplied, match
+  // 26.1 Commands.fillUsableCommands (Commands.java:414-440): exclude nodes
+  // failing node.requirement(*filterSource) and drop redirects to excluded nodes.
+  const auto canUseNode = [&](const tuff::command::Node *node) -> bool {
+    if (!node)
+      return false;
+    if (!filterSource || node == &root)
+      return true;
+    return !node->requirement || node->requirement(*filterSource);
+  };
   std::vector<const tuff::command::Node *> order;
   phmap::flat_hash_map<const tuff::command::Node *, int> ids;
   std::deque<const tuff::command::Node *> queue;
@@ -488,13 +498,15 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
   while (!queue.empty()) {
     const tuff::command::Node *node = queue.front();
     queue.pop_front();
-    if (ids.contains(node))
+    if (!node || ids.contains(node))
       continue;
     ids[node] = static_cast<int>(order.size());
     order.push_back(node);
-    for (const auto &child : node->children)
-      queue.push_back(child.get());
-    if (node->redirectTarget != nullptr)
+    for (const auto &child : node->children) {
+      if (canUseNode(child.get()))
+        queue.push_back(child.get());
+    }
+    if (!filterSource && node->redirectTarget != nullptr)
       queue.push_back(node->redirectTarget);
   }
   constexpr std::uint8_t kFlagExecutable = 4;
@@ -503,7 +515,17 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
   constexpr std::uint8_t kFlagRestricted = 32;
   Writer out;
   out.varInt(static_cast<std::int32_t>(order.size()));
+  std::vector<int> childIds;
   for (const tuff::command::Node *node : order) {
+    const tuff::command::Node *effectiveRedirect =
+        (node->redirectTarget != nullptr && ids.contains(node->redirectTarget))
+            ? node->redirectTarget
+            : nullptr;
+    childIds.clear();
+    for (const auto &child : node->children) {
+      if (auto it = ids.find(child.get()); it != ids.end())
+        childIds.push_back(it->second);
+    }
     const bool hasCustomSuggestions =
         node->kind == tuff::command::Node::Kind::Argument &&
         (!node->suggestions.empty() ||
@@ -523,18 +545,18 @@ Bytes encodeCommandTree(const tuff::command::Node &root) {
     }
     if (node->executable())
       flags |= kFlagExecutable;
-    if (node->redirectTarget != nullptr)
+    if (effectiveRedirect != nullptr)
       flags |= kFlagRedirect;
     if (hasCustomSuggestions)
       flags |= kFlagCustomSuggestions;
     if (node->restricted())
       flags |= kFlagRestricted;
     out.u8(flags);
-    out.varInt(static_cast<std::int32_t>(node->children.size()));
-    for (const auto &child : node->children)
-      out.varInt(ids.at(child.get()));
-    if (node->redirectTarget != nullptr)
-      out.varInt(ids.at(node->redirectTarget));
+    out.varInt(static_cast<std::int32_t>(childIds.size()));
+    for (int childId : childIds)
+      out.varInt(childId);
+    if (effectiveRedirect != nullptr)
+      out.varInt(ids.at(effectiveRedirect));
     if (node->kind == tuff::command::Node::Kind::Literal) {
       out.string(node->name);
     } else if (node->kind == tuff::command::Node::Kind::Argument) {

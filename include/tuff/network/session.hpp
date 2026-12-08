@@ -213,6 +213,14 @@ struct ServerOptions {
   // 重复 UUID 检查回调；返回 false 表示拒绝新登录，默认逻辑会踢出旧会话并允许新会话登录。
   std::function<bool(const Uuid &uuid, Session *joiningSession)>
       onCheckDuplicateUuid;
+  // 极限模式开关（S5B-P1-10：死亡重生切换旁观者模式并关闭旁观者区块生成）。
+  bool hardcore = false;
+  // 握手 intention=3 转移连接开关（S5A-P1-1：对应 server.properties accepts-transfers）。
+  bool acceptsTransfers = false;
+  // 出生点保护半径（S5A-P1-13 / S5B-P1-11：>0 且 OP 列表非空时对非 OP 生效）。
+  int spawnProtectionRadius = 0;
+  std::function<bool()> hasOperators;
+  std::function<bool(const Session &)> isOperatorSession;
 };
 // 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
@@ -361,6 +369,10 @@ public:
   int latencyMs() const noexcept { return latencyMs_; }
   int effectiveViewDistance() const noexcept { return effectiveViewDistance_; }
   bool textFilteringEnabled() const noexcept { return textFilteringEnabled_; }
+  bool isTransfer() const noexcept { return isTransfer_; }
+  bool isCameraSelf() const noexcept {
+    return cameraEntityId_ == 0 || cameraEntityId_ == options_.playerId;
+  }
   void sendPlayerInfoUpdateFor(const Session &target, std::uint8_t actions);
   void sendPlayerInfoRemoveFor(const Uuid &targetUuid);
   std::vector<Bytes> takeOutput();
@@ -421,6 +433,11 @@ private:
   void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
   void completeLogin();
   void handleClientInformation(Reader &);
+  bool keepConnectionAlive();
+  void handleKeepAlive(Reader &);
+  void resetMovePosition();
+  bool updateAwaitingTeleport();
+  bool isEntityVisibleToViewer(const Entity &e) const;
   void handleChatPacket(Reader &);
   void handleSignedChatCommandPacket(Reader &);
   void handleChatAckPacket(Reader &);
@@ -487,6 +504,8 @@ private:
   bool hasChunk(Pos) const;
   void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch);
   bool canInteract(Pos) const;
+  bool isUnderSpawnProtection(Pos pos) const;
+  void sendSpawnProtectionMessage(Pos pos);
   bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
   int breakerEntityId() const noexcept;
   float blockDestroyProgress(const BlockState &state,
@@ -672,6 +691,21 @@ private:
   std::optional<crypto::AsyncAuthRequest> asyncAuth_;
   bool awaitingKnownPacks_ = false, finishSent_ = false,
        teleportPending_ = true;
+  bool isTransfer_ = false;
+  int loginTicks_ = 0;
+  int playTickCount_ = 0;
+  Vec3 firstGoodPos_{};
+  Vec3 lastGoodPos_{};
+  int receivedMovePackets_ = 0;
+  int knownMovePackets_ = 0;
+  std::optional<Vec3> awaitingTeleportPos_;
+  int awaitingTeleportTime_ = 0;
+  int cameraEntityId_ = 0;
+  struct LastDeathLocation {
+    std::string dimensionId;
+    Pos pos{};
+  };
+  std::optional<LastDeathLocation> lastDeathLocation_;
   bool rxCompressionActive_ = false, txCompressionActive_ = false,
        encryptionEnabled_ = false;
   std::array<std::uint8_t, 4> challenge_{};
@@ -825,13 +859,15 @@ private:
   phmap::flat_hash_map<std::uint64_t, LightLayerVersion> sentChunkBlockLight_;
   phmap::flat_hash_map<std::uint64_t, LightLayerVersion> sentChunkSkyLight_;
   std::optional<std::pair<int, int>> chunkCenter_;
-  bool awaitingChunkBatch_ = false;
   bool inSendChunkBatch_ = false;
   bool joinPositionPending_ = false;
   bool respawning_ = false;
   int pendingTeleportId_ = 1;
-  int chunksPerBatch_ = 9;
-  int chunkBatchLimit_ = 9;
+  float desiredChunksPerTick_ = 9.0f;
+  float batchQuota_ = 0.0f;
+  int unacknowledgedBatches_ = 0;
+  int maxUnacknowledgedBatches_ = 1;
+  std::int64_t lastChunkQuotaTick_ = -1;
   int dropSpam_ = 0;
   bool clientIsFloating_ = false;
   int aboveGroundTickCount_ = 0;

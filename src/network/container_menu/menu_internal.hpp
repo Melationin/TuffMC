@@ -23,6 +23,7 @@ struct MenuClickContext {
   bool creativeMode = false;
   bool containerMutated = false;
   bool slot0Mutated = false;
+  int throwButtonNum = 0;
   int *qcMode = nullptr;
   int *qcEvent = nullptr;
   std::vector<int> *qcSlots = nullptr;

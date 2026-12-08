@@ -173,9 +173,8 @@ public:
 
   /// 返回玩家 OP 等级（0..4；未在 `ops.json` 中返回 0）。
   int opLevel(std::string_view uuid, std::string_view name = {}) const;
-  bool isOp(std::string_view uuid, std::string_view name = {}) const {
-    return opLevel(uuid, name) > 0;
-  }
+  /// 对齐 26.1 `PlayerList.isOp`：检查玩家是否位于 `ops.json` 列表中（即使 `level == 0` 也返回 true）。
+  bool isOp(std::string_view uuid, std::string_view name = {}) const;
   bool canBypassPlayerLimit(std::string_view uuid,
                             std::string_view name = {}) const;
   bool isWhitelisted(std::string_view uuid, std::string_view name = {}) const;

@@ -539,61 +539,45 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
         return;
       }
     }
-    if (pickupButton == 0) {
-      if (carriedItem_.empty()) {
-        if (!slotStack.empty()) {
-          carriedItem_ = slotStack;
-          setSlotVal(pickupSlot, {});
+    // AbstractContainerMenu.java:445-466: merge same item without swapping when full.
+    if (pickupButton == 0 || pickupButton == 1) {
+      if (slotStack.empty()) {
+        if (!carriedItem_.empty()) {
+          const int amount = (pickupButton == 0) ? carriedItem_.count : 1;
+          const int maxS = carriedItem_.maxStackSize();
+          const int add = std::min(std::min(amount, carriedItem_.count), maxS);
+          if (add > 0) {
+            ItemStack part = carriedItem_;
+            part.count = add;
+            carriedItem_.count -= add;
+            if (carriedItem_.count <= 0)
+              carriedItem_ = {};
+            setSlotVal(pickupSlot, std::move(part));
+          }
         }
-      } else if (slotStack.empty()) {
+      } else if (carriedItem_.empty()) {
+        const int take = (pickupButton == 0) ? slotStack.count
+                                             : ((slotStack.count + 1) / 2);
+        ItemStack taken = slotStack;
+        taken.count = take;
+        carriedItem_ = std::move(taken);
+        slotStack.count -= take;
+        setSlotVal(pickupSlot, slotStack.count > 0 ? slotStack : ItemStack{});
+      } else if (slotStack.isSameItemSameComponents(carriedItem_)) {
+        const int amount = (pickupButton == 0) ? carriedItem_.count : 1;
         const int maxS = carriedItem_.maxStackSize();
-        if (carriedItem_.count <= maxS) {
-          setSlotVal(pickupSlot, carriedItem_);
-          carriedItem_ = {};
-        } else {
-          ItemStack part = carriedItem_;
-          part.count = maxS;
-          carriedItem_.count -= maxS;
-          setSlotVal(pickupSlot, std::move(part));
+        const int add = std::min(std::min(amount, carriedItem_.count),
+                                 maxS - slotStack.count);
+        if (add > 0) {
+          slotStack.count += add;
+          carriedItem_.count -= add;
+          if (carriedItem_.count <= 0)
+            carriedItem_ = {};
+          setSlotVal(pickupSlot, slotStack);
         }
-      } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
-                 slotStack.count < slotStack.maxStackSize()) {
-        const int add = std::min(carriedItem_.count,
-                                 slotStack.maxStackSize() - slotStack.count);
-        slotStack.count += add;
-        carriedItem_.count -= add;
-        if (carriedItem_.count <= 0)
-          carriedItem_ = {};
-        setSlotVal(pickupSlot, slotStack);
       } else if (carriedItem_.count <= carriedItem_.maxStackSize()) {
         setSlotVal(pickupSlot, carriedItem_);
         carriedItem_ = slotStack;
-      }
-    } else if (pickupButton == 1) {
-      if (carriedItem_.empty() && !slotStack.empty()) {
-        const int take = (slotStack.count + 1) / 2;
-        ItemStack split = slotStack;
-        split.count = take;
-        carriedItem_ = std::move(split);
-        slotStack.count -= take;
-        setSlotVal(pickupSlot, slotStack.count > 0 ? slotStack : ItemStack{});
-      } else if (!carriedItem_.empty()) {
-        if (slotStack.empty()) {
-          ItemStack single = carriedItem_;
-          single.count = 1;
-          setSlotVal(pickupSlot, std::move(single));
-          if (--carriedItem_.count <= 0)
-            carriedItem_ = {};
-        } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
-                   slotStack.count < slotStack.maxStackSize()) {
-          slotStack.count += 1;
-          setSlotVal(pickupSlot, slotStack);
-          if (--carriedItem_.count <= 0)
-            carriedItem_ = {};
-        } else if (carriedItem_.count <= carriedItem_.maxStackSize()) {
-          setSlotVal(pickupSlot, carriedItem_);
-          carriedItem_ = slotStack;
-        }
       }
     }
   };

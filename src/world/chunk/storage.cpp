@@ -1753,42 +1753,98 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
 WorldDataPackSelection selectWorldDataPacks(const std::filesystem::path &worldDir,
                                             const nbt::RootTag &levelRoot) {
   WorldDataPackSelection result;
+  std::set<std::string> selectedIds;
+  std::set<std::string> disabledIds;
+
   const Tag *data = levelRoot.value.get("Data");
   const Tag *packs = data && data->isCompound() ? data->get("DataPacks") : nullptr;
-  if (!packs) return result; // DataPackConfig.DEFAULT enables only vanilla.
-  const Tag *enabled = packs->isCompound() ? packs->get("Enabled") : nullptr;
-  if (!enabled || !enabled->isList() ||
-      (enabled->listElementType() != 8 && !enabled->asList().empty())) {
-    // TODO: Match the codec's partial-error handling for malformed DataPacks.
-    result.diagnostics.push_back("malformed level.dat DataPacks; using vanilla tags");
-    return result;
+  if (packs) {
+    const Tag *enabled = packs->isCompound() ? packs->get("Enabled") : nullptr;
+    if (!enabled || !enabled->isList() ||
+        (enabled->listElementType() != 8 && !enabled->asList().empty())) {
+      // TODO: Match the codec's partial-error handling for malformed DataPacks.
+      result.diagnostics.push_back("malformed level.dat DataPacks; using vanilla tags");
+      return result;
+    }
+    for (const Tag &entry : enabled->asList()) {
+      if (!entry.isString()) {
+        result.diagnostics.push_back("malformed enabled data pack entry");
+        continue;
+      }
+      const std::string_view id = entry.asStringView();
+      if (id == "vanilla") continue; // Already included as the base layer.
+      if (!id.starts_with("file/")) {
+        // TODO: Discover built-in feature packs and other repository providers.
+        result.diagnostics.push_back("unsupported enabled data pack provider: " + std::string(id));
+        continue;
+      }
+      const std::string name(id.substr(5));
+      if (name.empty() || name == "." || name == ".." ||
+          name.find_first_of("/\\") != std::string::npos ||
+          name.find(':') != std::string::npos) {
+        result.diagnostics.push_back("invalid enabled data pack id: " + std::string(id));
+        continue;
+      }
+      auto path = worldDir / "datapacks" / std::filesystem::u8path(name);
+      if (!std::filesystem::exists(path)) {
+        result.diagnostics.push_back("enabled data pack not found: " + std::string(id));
+        continue;
+      }
+      if (selectedIds.emplace(id).second)
+        result.paths.push_back(std::move(path));
+    }
+    const Tag *disabled = packs->isCompound() ? packs->get("Disabled") : nullptr;
+    if (disabled && disabled->isList()) {
+      for (const Tag &entry : disabled->asList()) {
+        if (entry.isString())
+          disabledIds.emplace(entry.asStringView());
+      }
+    }
   }
-  for (const Tag &entry : enabled->asList()) {
-    if (!entry.isString()) {
-      result.diagnostics.push_back("malformed enabled data pack entry");
-      continue;
+
+  // Aligns with 26.1 MinecraftServer.configurePackRepository (MinecraftServer.java:1619-1633):
+  // automatically enable eligible newly discovered world datapacks in <world>/datapacks/
+  // that are not listed in Disabled and not already selected.
+  std::error_code ec;
+  const std::filesystem::path dpDir = worldDir / "datapacks";
+  if (!worldDir.empty() && std::filesystem::is_directory(dpDir, ec) && !ec) {
+    std::vector<std::pair<std::string, std::filesystem::path>> discovered;
+    for (const auto &entry : std::filesystem::directory_iterator(dpDir, ec)) {
+      if (ec)
+        break;
+      std::error_code entryEc;
+      const auto &entryPath = entry.path();
+      if (!entry.is_directory(entryEc) || entryEc) {
+        // TODO: Support .zip datapack archives in PackDetector/resource loaders.
+        continue;
+      }
+      const bool hasMeta =
+          std::filesystem::is_regular_file(entryPath / "pack.mcmeta", entryEc) &&
+          !entryEc;
+      entryEc.clear();
+      const bool hasData =
+          std::filesystem::is_directory(entryPath / "data", entryEc) && !entryEc;
+      if (!hasMeta && !hasData)
+        continue;
+      const std::u8string u8Name = entryPath.filename().u8string();
+      const std::string name(reinterpret_cast<const char *>(u8Name.data()),
+                             u8Name.size());
+      if (name.empty() || name == "." || name == ".." ||
+          name.find_first_of("/\\") != std::string::npos ||
+          name.find(':') != std::string::npos) {
+        continue;
+      }
+      discovered.emplace_back("file/" + name, entryPath);
     }
-    const std::string_view id = entry.asStringView();
-    if (id == "vanilla") continue; // Already included as the base layer.
-    if (!id.starts_with("file/")) {
-      // TODO: Discover built-in feature packs and other repository providers.
-      result.diagnostics.push_back("unsupported enabled data pack provider: " + std::string(id));
-      continue;
+    std::sort(discovered.begin(), discovered.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (auto &[packId, packPath] : discovered) {
+      if (!disabledIds.contains(packId) && selectedIds.emplace(packId).second) {
+        result.paths.push_back(std::move(packPath));
+      }
     }
-    const std::string name(id.substr(5));
-    if (name.empty() || name == "." || name == ".." ||
-        name.find_first_of("/\\") != std::string::npos ||
-        name.find(':') != std::string::npos) {
-      result.diagnostics.push_back("invalid enabled data pack id: " + std::string(id));
-      continue;
-    }
-    auto path = worldDir / "datapacks" / std::filesystem::u8path(name);
-    if (!std::filesystem::exists(path)) {
-      result.diagnostics.push_back("enabled data pack not found: " + std::string(id));
-      continue;
-    }
-    result.paths.push_back(std::move(path));
   }
+
   return result;
 }
 

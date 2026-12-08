@@ -1026,6 +1026,206 @@ void testCommonStationBehaviors(const ProtocolData &data) {
   require(droppedStone == 5, "death dropped anvil transient input item");
 }
 
+// S5B-P0-9 / S5B-P0-10 / S5B-P0-13 / S5B-P1-4 regression tests
+void testStage1S5BRegressions(const ProtocolData &data) {
+  World world;
+  buildFloor(world);
+  const Pos anvilPos{4, 64, 4};
+  const Pos grindPos{6, 64, 4};
+  const Pos scPos{8, 64, 4};
+  const Pos smPos{10, 64, 4};
+  world.setBlock(anvilPos, Blocks::ANVIL.defaultState(), 3);
+  world.setBlock(grindPos, Blocks::GRINDSTONE.defaultState(), 3);
+  world.setBlock(scPos, Blocks::STONECUTTER.defaultState(), 3);
+  world.setBlock(smPos, Blocks::SMITHING_TABLE.defaultState(), 3);
+
+  ServerOptions opts;
+  opts.spawn = {6.5, 64.0, 5.5};
+  opts.chunks = allLoadedChunks();
+  opts.playerId = 5599;
+  opts.spawnPlayerEntity = true;
+  opts.viewDistance = 4;
+  Session session(world, data, opts);
+  joinPlayer(session, data, "Stage1S5BTester");
+  session.playerEntity()->experienceLevel = 30;
+
+  // 1. S5B-P1-4: Anvil default hover name ("Diamond Sword") does not trigger rename or +1 cost.
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 36, itemStack(Items::DIAMOND_SWORD, 1));
+  setCreativeSlot(session, data, 37,
+                  withItemDamage(itemStack(Items::DIAMOND_SWORD, 1), 500));
+  setCreativeSlot(session, data, 38, itemStack(Items::DIAMOND, 1));
+  setCreativeSlot(session, data, 9, itemStack(Items::COBBLESTONE, 3));
+  session.setGameMode(0);
+  (void)drainPackets(session);
+
+  sendUseItemOn(session, data, anvilPos);
+  const int anCid = session.openContainerId();
+  require(anCid > 0, "anvil opened for S5B-P1-4 & S5B-P0-13");
+  (void)drainPackets(session);
+
+  // Place undamaged diamond sword in slot 0 and send its default display name.
+  sendContainerClick(session, data, anCid, 30, 0, 0);
+  sendContainerClick(session, data, anCid, 0, 0, 0);
+  sendRenameItem(session, data, "Diamond Sword");
+  auto pkts = drainPackets(session);
+  auto content = lastContainerContent(pkts, data, anCid);
+  require(content && content->slots[2].empty(),
+          "S5B-P1-4: entering default name 'Diamond Sword' yields no rename result");
+  require(collectContainerData(pkts, data, anCid)[0] == 0,
+          "S5B-P1-4: entering default name 'Diamond Sword' has cost 0");
+
+  // Take undamaged sword back, put damaged sword (slot 31) + 1 diamond (slot 32)
+  // and send default name "Diamond Sword": repair costs 1 (NOT 2), and no customName added.
+  sendContainerClick(session, data, anCid, 0, 0, 0);
+  sendContainerClick(session, data, anCid, 30, 0, 0);
+  sendContainerClick(session, data, anCid, 31, 0, 0);
+  sendContainerClick(session, data, anCid, 0, 0, 0);
+  sendContainerClick(session, data, anCid, 32, 0, 0);
+  sendContainerClick(session, data, anCid, 1, 0, 0);
+  sendRenameItem(session, data, "Diamond Sword");
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, anCid);
+  require(content && content->slots[2].is(Items::DIAMOND_SWORD),
+          "S5B-P1-4: damaged sword + diamond produces repaired result");
+  require(collectContainerData(pkts, data, anCid)[0] == 1,
+          "S5B-P1-4: default name does not add +1 naming cost to repair");
+  require(!content->slots[2].components ||
+              !content->slots[2].components->customName.has_value(),
+          "S5B-P1-4: default name does not attach customName component");
+
+  // 2. S5B-P0-13 (Anvil): both input slots occupied -> shift-clicking cobblestone from
+  // main inv (menu slot 3 = inv[9]) must NOT fall back to moving it into hotbar.
+  sendContainerClick(session, data, anCid, 3, 0, 1);
+  (void)drainPackets(session);
+  require(session.inventory()[9].is(Items::COBBLESTONE) &&
+              session.inventory()[9].count == 3,
+          "S5B-P0-13: Anvil blocked input slots do not fall back to inv<->hotbar");
+  sendContainerClose(session, data, anCid);
+  (void)drainPackets(session);
+
+  // 3. S5B-P0-13 (Grindstone):
+  // - When at least one input slot is empty, shift-clicking non-repairable cobblestone from
+  //   main inv (slot 3 = inv[9]) must NOT fall back to hotbar.
+  // - When BOTH input slots are occupied, shift-clicking cobblestone DOES move to hotbar.
+  sendUseItemOn(session, data, grindPos);
+  const int grCid = session.openContainerId();
+  require(grCid > 0, "grindstone opened for S5B-P0-13");
+  sendContainerClick(session, data, grCid, 3, 0, 1);
+  (void)drainPackets(session);
+  require(session.inventory()[9].is(Items::COBBLESTONE) &&
+              session.inventory()[9].count == 3,
+          "S5B-P0-13: Grindstone with empty input does not fall back to inv<->hotbar");
+  // Fill both grindstone slots with the two diamond swords (hotbar 0 & 1 -> menu 30 & 31).
+  sendContainerClick(session, data, grCid, 30, 0, 1);
+  sendContainerClick(session, data, grCid, 31, 0, 1);
+  sendContainerClick(session, data, grCid, 3, 0, 1);
+  (void)drainPackets(session);
+  require(session.inventory()[9].empty() &&
+              session.inventory()[0].is(Items::COBBLESTONE) &&
+              session.inventory()[0].count == 3,
+          "S5B-P0-13: Grindstone with both inputs full moves main inv -> hotbar");
+  sendContainerClose(session, data, grCid);
+  (void)drainPackets(session);
+
+  // 4. S5B-P0-10 (Stonecutter Ctrl+Q) & S5B-P0-9 (Stonecutter partial fit + drop remainder):
+  // Find a stone -> stone_slab (count == 2) stonecutting recipe.
+  const auto scMatches =
+      defaultRecipeRegistry().matchStonecutting(itemStack(Items::STONE, 1));
+  int slabBtn = -1;
+  for (std::size_t i = 0; i < scMatches.size(); ++i) {
+    if (scMatches[i]->result.is(Items::STONE_SLAB) &&
+        scMatches[i]->result.count == 2) {
+      slabBtn = static_cast<int>(i);
+      break;
+    }
+  }
+  require(slabBtn >= 0, "stone -> stone_slab x2 stonecutter recipe exists");
+
+  session.setGameMode(1);
+  for (int s = 9; s <= 44; ++s)
+    setCreativeSlot(session, data, s, {});
+  setCreativeSlot(session, data, 36, itemStack(Items::STONE, 5));
+  session.setGameMode(0);
+  (void)drainPackets(session);
+
+  sendUseItemOn(session, data, scPos);
+  const int scCid = session.openContainerId();
+  require(scCid > 0, "stonecutter opened for S5B-P0-9 & S5B-P0-10");
+  // Move 5 stone into slot 0 and select stone_slab x2.
+  sendContainerClick(session, data, scCid, 29, 0, 1);
+  sendContainerButtonClick(session, data, scCid, slabBtn);
+  (void)drainPackets(session);
+
+  // S5B-P0-10: THROW with button 1 (Ctrl+Q) on result slot 1 crafts & drops all 5 batches (10 slabs).
+  sendContainerClick(session, data, scCid, 1, 1, 4);
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, scCid);
+  require(content && content->slots[0].empty() && content->slots[1].empty(),
+          "S5B-P0-10: Stonecutter Ctrl+Q consumed all 5 input stones");
+  int droppedSlabs = 0;
+  for (const auto &e : world.entities) {
+    if (e && !e->isRemoved()) {
+      if (auto *ie = dynamic_cast<ItemEntity *>(e.get())) {
+        if (ie->item.is(Items::STONE_SLAB)) {
+          droppedSlabs += ie->item.count;
+          ie->discard();
+        }
+      }
+    }
+  }
+  require(droppedSlabs == 10,
+          "S5B-P0-10: Stonecutter Ctrl+Q dropped all 10 stone slabs");
+
+  // S5B-P0-9: Fill all 36 player slots (35 full cobblestone + 1 slot with 63 stone_slab -> 1 room),
+  // put 2 stone in stonecutter input, shift-click output -> 1 slab fills inventory to 64,
+  // 1 stone consumed (1 left), and 1 leftover slab dropped at player!
+  session.setGameMode(1);
+  for (int s = 9; s <= 43; ++s)
+    setCreativeSlot(session, data, s, itemStack(Items::COBBLESTONE, 64));
+  setCreativeSlot(session, data, 44, itemStack(Items::STONE_SLAB, 63));
+  session.setGameMode(0);
+  (void)drainPackets(session);
+  // Put 2 stone into slot 0 via creative -> swap or direct pickup: temporarily put 2 stone in cursor?
+  // Easier: close, set slot 36 = stone x2, open, move to slot 0, then fill slot 36 with cobble x64.
+  sendContainerClose(session, data, scCid);
+  (void)drainPackets(session);
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 36, itemStack(Items::STONE, 2));
+  session.setGameMode(0);
+  sendUseItemOn(session, data, scPos);
+  const int scCid2 = session.openContainerId();
+  sendContainerClick(session, data, scCid2, 29, 0, 1); // 2 stone -> slot 0
+  session.setGameMode(1);
+  setCreativeSlot(session, data, 36, itemStack(Items::COBBLESTONE, 64));
+  session.setGameMode(0);
+  sendContainerButtonClick(session, data, scCid2, slabBtn);
+  (void)drainPackets(session);
+
+  sendContainerClick(session, data, scCid2, 1, 0, 1); // shift-click result (2 slabs, only 1 fits)
+  pkts = drainPackets(session);
+  content = lastContainerContent(pkts, data, scCid2);
+  require(content && content->slots[0].is(Items::STONE) &&
+              content->slots[0].count == 1,
+          "S5B-P0-9: Stonecutter partial-fit shift-click consumed 1 stone");
+  require(session.inventory()[8].is(Items::STONE_SLAB) &&
+              session.inventory()[8].count == 64,
+          "S5B-P0-9: Stonecutter partial-fit filled remaining 1 slab space");
+  int leftoverSlabs = 0;
+  for (const auto &e : world.entities) {
+    if (e && !e->isRemoved()) {
+      if (const auto *ie = dynamic_cast<const ItemEntity *>(e.get())) {
+        if (ie->item.is(Items::STONE_SLAB))
+          leftoverSlabs += ie->item.count;
+      }
+    }
+  }
+  require(leftoverSlabs == 1,
+          "S5B-P0-9: Stonecutter partial-fit dropped 1 leftover slab at player");
+  sendContainerClose(session, data, scCid2);
+  (void)drainPackets(session);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1039,5 +1239,6 @@ int main(int argc, char **argv) {
   testStonecutterMenu(data);
   testSmithingTableMenu(data);
   testCommonStationBehaviors(data);
+  testStage1S5BRegressions(data);
   return 0;
 }

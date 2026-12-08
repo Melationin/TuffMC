@@ -347,7 +347,8 @@ void PlayerListStore::loadOps(bool createMissing) {
       OpEntry entry;
       entry.uuid = *normUuid;
       entry.name = *name;
-      entry.level = std::clamp(jsonIntField(el, "level").value_or(4), 0, 4);
+      // Aligns with 26.1 ServerOpListEntry.java:19: missing "level" defaults to PermissionLevel.ALL (0).
+      entry.level = std::clamp(jsonIntField(el, "level").value_or(0), 0, 4);
       entry.bypassesPlayerLimit =
           jsonBoolField(el, "bypassesPlayerLimit").value_or(false);
       ops_.push_back(std::move(entry));
@@ -859,6 +860,11 @@ int PlayerListStore::opLevel(std::string_view uuid,
                              std::string_view name) const {
   const OpEntry *entry = findOp(uuid, name);
   return entry ? std::clamp(entry->level, 0, 4) : 0;
+}
+
+bool PlayerListStore::isOp(std::string_view uuid,
+                           std::string_view name) const {
+  return findOp(uuid, name) != nullptr;
 }
 
 bool PlayerListStore::canBypassPlayerLimit(std::string_view uuid,

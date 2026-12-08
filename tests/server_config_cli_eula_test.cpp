@@ -700,6 +700,97 @@ void testWatchdogMaxTickTimeResolution() {
   }
 }
 
+void testBatch3DedicatedServerProperties() {
+  // 1. Defaults match Vanilla 26.1 DedicatedServerProperties.java
+  {
+    const ServerProperties def;
+    require(def.pauseWhenEmptySeconds == 60,
+            "S5B-P0-14: default pause-when-empty-seconds == 60");
+    require(!def.hardcore, "S5B-P1-10: default hardcore == false");
+    require(def.broadcastConsoleToOps,
+            "S5B-P1-13: default broadcast-console-to-ops == true");
+    require(def.maxWorldSize == 29999984,
+            "S5B-P1-14: default max-world-size == 29999984");
+    require(!def.acceptsTransfers,
+            "S5A-P1-1: default accepts-transfers == false");
+    require(def.initialEnabledPacks == "vanilla" &&
+                def.parsedInitialEnabledPacks() ==
+                    std::vector<std::string>{"vanilla"},
+            "S5B-P1-6: default initial-enabled-packs == vanilla");
+    require(def.initialDisabledPacks.empty() &&
+                def.parsedInitialDisabledPacks().empty(),
+            "S5B-P1-6: default initial-disabled-packs is empty");
+  }
+
+  // 2. Parsing, clamping, CSV pack splitting, and serialize/parse round-trip
+  {
+    const std::string raw =
+        "pause-when-empty-seconds=15\n"
+        "hardcore=true\n"
+        "allow-flight=true\n"
+        "broadcast-console-to-ops=false\n"
+        "max-world-size=2048\n"
+        "accepts-transfers=true\n"
+        "initial-enabled-packs= vanilla , file/one , , file/two \n"
+        "initial-disabled-packs= file/bad , file/skip \n";
+    const ServerProperties parsed = ServerProperties::parse(raw);
+    require(parsed.pauseWhenEmptySeconds == 15,
+            "S5B-P0-14: parsed pause-when-empty-seconds");
+    require(parsed.hardcore, "S5B-P1-10: parsed hardcore=true");
+    require(parsed.allowFlight, "S5B-P1-12: parsed allow-flight=true");
+    require(!parsed.broadcastConsoleToOps,
+            "S5B-P1-13: parsed broadcast-console-to-ops=false");
+    require(parsed.maxWorldSize == 2048,
+            "S5B-P1-14: parsed max-world-size=2048");
+    require(parsed.acceptsTransfers,
+            "S5A-P1-1: parsed accepts-transfers=true");
+    require(parsed.parsedInitialEnabledPacks() ==
+                std::vector<std::string>({"vanilla", "file/one", "file/two"}),
+            "S5B-P1-6: parsed initial-enabled-packs CSV");
+    require(parsed.parsedInitialDisabledPacks() ==
+                std::vector<std::string>({"file/bad", "file/skip"}),
+            "S5B-P1-6: parsed initial-disabled-packs CSV");
+
+    const ServerProperties rt =
+        ServerProperties::parse(parsed.serialize(PropertiesWriteMode::Vanilla));
+    require(rt.pauseWhenEmptySeconds == 15 && rt.hardcore && rt.allowFlight &&
+                !rt.broadcastConsoleToOps && rt.maxWorldSize == 2048 &&
+                rt.acceptsTransfers &&
+                rt.parsedInitialEnabledPacks() ==
+                    parsed.parsedInitialEnabledPacks() &&
+                rt.parsedInitialDisabledPacks() ==
+                    parsed.parsedInitialDisabledPacks(),
+            "Batch3 DedicatedServerProperties round-trip preserved");
+
+    EffectiveConfigInput in;
+    in.serverProperties = parsed;
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok, "resolveEffectiveConfig ok with batch3 properties");
+    const ServerProperties merged = res.config.toServerProperties(parsed);
+    require(merged.pauseWhenEmptySeconds == 15 && merged.hardcore &&
+                !merged.broadcastConsoleToOps && merged.maxWorldSize == 2048 &&
+                merged.acceptsTransfers,
+            "EffectiveConfig::toServerProperties preserves batch3 fields");
+  }
+
+  // 3. Boundary clamping: max-world-size in [1, 29999984], pause-when-empty-seconds <= 0 disables
+  {
+    const ServerProperties low = ServerProperties::parse(
+        "max-world-size=-10\npause-when-empty-seconds=0\n");
+    require(low.maxWorldSize == 1, "S5B-P1-14: max-world-size clamps low to 1");
+    require(low.pauseWhenEmptySeconds == 0,
+            "S5B-P0-14: pause-when-empty-seconds=0 preserved");
+
+    const ServerProperties high = ServerProperties::parse(
+        "max-world-size=99999999\npause-when-empty-seconds=-5\n");
+    require(high.maxWorldSize == 29999984,
+            "S5B-P1-14: max-world-size clamps high to 29999984");
+    require(high.pauseWhenEmptySeconds == -5,
+            "S5B-P0-14: negative pause-when-empty-seconds preserved");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -718,6 +809,7 @@ int main(int argc, char **argv) {
   testPropertiesPreserveAndIso88591(scratch);
   testEulaFlow(scratch);
   testWatchdogMaxTickTimeResolution();
+  testBatch3DedicatedServerProperties();
 
   std::cout << "server_config_cli_eula_test: ALL PASSED" << std::endl;
   return 0;

@@ -224,24 +224,26 @@ void chunkViewAndTiming(const ProtocolData &data) {
     }
   world.spawnItem({1, 65, 1}, "white_carpet");
   world.spawnItem({201, 65, 1}, "white_carpet");
-  world.rawSetBlock({16, 65, 8}, defaultState("glass"));
+  // Place glass in chunk (2, 2) which is loaded in viewDistance=2 (25 chunks)
+  // but beyond the initial 9-chunk batch before the first chunk_batch_received ack (S5A-P1-10).
+  world.rawSetBlock({34, 65, 34}, defaultState("glass"));
   Session session(world, data, options);
-  join(session, data); // Large worlds send at most two, never all 95.
+  join(session, data); // Initial PlayerChunkSender batch sends 9 chunks, never all 95.
   Writer destroy;
   destroy.varInt(0);
-  destroy.position({16, 65, 8});
+  destroy.position({34, 65, 34});
   destroy.u8(1);
   destroy.varInt(1);
   session.receive(
       frame(data.packet("play", "serverbound", "player_action"), destroy.data));
-  assert(world.getBlock({16, 65, 8}).name() ==
-         "minecraft:glass"); // Nearby but not sent.
+  assert(world.getBlock({34, 65, 34}).name() ==
+         "minecraft:glass"); // Loaded in view but not yet sent.
   drain(session, true);
   session.tick();
   auto ids = drain(session, true);
   assert(std::count(ids.begin(), ids.end(), 45) == 0); // Awaiting ACK.
   Writer ack;
-  ack.f32(1000); // A client's rate request cannot exceed the large-world cap.
+  ack.f32(2.0f); // Client requests 2 chunks/tick; after first ack pipelining opens up to 10 batches.
   session.receive(frame(
       data.packet("play", "serverbound", "chunk_batch_received"), ack.data));
   session.tick();
@@ -261,20 +263,24 @@ void chunkViewAndTiming(const ProtocolData &data) {
   session.tick();
   session.broadcastEntities();
   ids = drain(session, true);
-  assert(std::count(ids.begin(), ids.end(), 37) == 4); // Unload prior view.
-  assert(std::count(ids.begin(), ids.end(), 45) ==
-         0); // In-flight ACK still required.
+  assert(std::count(ids.begin(), ids.end(), 37) == 11); // Unload prior view (9 initial + 2 after first ack).
   assert(std::count(ids.begin(), ids.end(),
                     data.packet("play", "clientbound", "remove_entities")) ==
          1);
+  // With Vanilla 26.1 pipelining (S5A-P1-10), the new view's chunks send immediately
+  // without stalling on a single unacked batch.
+  assert(std::count(ids.begin(), ids.end(), 45) >= 2);
   session.receive(frame(
       data.packet("play", "serverbound", "chunk_batch_received"), ack.data));
   session.tick();
   session.broadcastEntities();
-  ids = drain(session, true);
-  assert(std::count(ids.begin(), ids.end(), 45) == 2);
-  assert(std::count(ids.begin(), ids.end(),
-                    data.packet("play", "clientbound", "add_entity")) == 1);
+  const auto ids2 = drain(session, true);
+  const auto totalAddEntities =
+      std::count(ids.begin(), ids.end(),
+                 data.packet("play", "clientbound", "add_entity")) +
+      std::count(ids2.begin(), ids2.end(),
+                 data.packet("play", "clientbound", "add_entity"));
+  assert(totalAddEntities == 1);
   assert(world.isChunkLoaded(0, 0) && world.isChunkLoaded(12, 0));
   const auto tick = world.gameTime();
   session.sendTickTime(12.34567, 123, 20);

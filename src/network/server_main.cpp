@@ -18,6 +18,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
@@ -79,7 +80,117 @@
 
 using namespace tuff;
 using namespace tuff::net;
+
+namespace tuff::detail {
+void setSafeModeWorldOpen(bool enabled) noexcept;
+} // namespace tuff::detail
+
 namespace {
+class ScopedSafeModeWorldOpen {
+public:
+  explicit ScopedSafeModeWorldOpen(bool enabled) noexcept : enabled_(enabled) {
+    if (enabled_)
+      tuff::detail::setSafeModeWorldOpen(true);
+  }
+  ~ScopedSafeModeWorldOpen() noexcept {
+    if (enabled_)
+      tuff::detail::setSafeModeWorldOpen(false);
+  }
+  ScopedSafeModeWorldOpen(const ScopedSafeModeWorldOpen &) = delete;
+  ScopedSafeModeWorldOpen &operator=(const ScopedSafeModeWorldOpen &) = delete;
+
+private:
+  bool enabled_ = false;
+};
+
+bool isEligibleWorldDataPackPath(const std::filesystem::path &entryPath) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(entryPath, ec) || ec)
+    return false;
+  const bool hasMeta =
+      std::filesystem::is_regular_file(entryPath / "pack.mcmeta", ec) && !ec;
+  ec.clear();
+  const bool hasData =
+      std::filesystem::is_directory(entryPath / "data", ec) && !ec;
+  return hasMeta || hasData;
+}
+
+std::optional<bool> readLevelHardcoreFlag(const nbt::RootTag &root) {
+  const nbt::Tag *dataTag = root.value.get("Data");
+  if (!dataTag || !dataTag->isCompound())
+    return std::nullopt;
+  if (const nbt::Tag *ds = dataTag->get("difficulty_settings");
+      ds && ds->isCompound()) {
+    if (const nbt::Tag *hc = ds->get("hardcore"); hc && hc->isInteger())
+      return hc->asNumber() != 0;
+  }
+  if (const nbt::Tag *hc = dataTag->get("hardcore"); hc && hc->isInteger())
+    return hc->asNumber() != 0;
+  return std::nullopt;
+}
+
+void writeDataPacksToLevelRoot(nbt::RootTag &levelRoot,
+                               const std::vector<std::string> &enabled,
+                               const std::vector<std::string> &disabled) {
+  nbt::Tag *dataTag = levelRoot.value.get("Data");
+  if (!dataTag || !dataTag->isCompound())
+    return;
+  nbt::Tag dp = nbt::Tag::makeCompound();
+  std::vector<nbt::Tag> enabledList;
+  enabledList.reserve(enabled.size());
+  for (const std::string &id : enabled)
+    enabledList.push_back(nbt::Tag::makeString(id));
+  std::vector<nbt::Tag> disabledList;
+  disabledList.reserve(disabled.size());
+  for (const std::string &id : disabled) {
+    if (std::find(enabled.begin(), enabled.end(), id) == enabled.end())
+      disabledList.push_back(nbt::Tag::makeString(id));
+  }
+  dp.put("Enabled", nbt::Tag::makeList(8, std::move(enabledList)));
+  dp.put("Disabled", nbt::Tag::makeList(8, std::move(disabledList)));
+  dataTag->put("DataPacks", std::move(dp));
+}
+
+void applyNewWorldPropertiesToLevelDat(const std::filesystem::path &worldDir,
+                                       const ServerProperties &props) {
+  WorldMetadata meta = loadWorldMetadata(worldDir, false);
+  setWorldMetadataDifficulty(meta, props.difficulty);
+  if (nbt::Tag *dataTag = meta.levelRoot.value.get("Data");
+      dataTag && dataTag->isCompound()) {
+    // Persist both 26.1 difficulty_settings.hardcore and Data.hardcore.
+    nbt::Tag ds = nbt::Tag::makeCompound();
+    if (const nbt::Tag *existing = dataTag->get("difficulty_settings");
+        existing && existing->isCompound()) {
+      ds = *existing;
+    }
+    ds.put("hardcore", nbt::Tag::makeByte(props.hardcore ? 1 : 0));
+    if (!ds.get("locked"))
+      ds.put("locked", nbt::Tag::makeByte(0));
+    dataTag->put("difficulty_settings", std::move(ds));
+    dataTag->put("hardcore", nbt::Tag::makeByte(props.hardcore ? 1 : 0));
+  }
+  std::vector<std::string> initialEnabled;
+  for (const std::string &id : props.parsedInitialEnabledPacks()) {
+    if (std::find(initialEnabled.begin(), initialEnabled.end(), id) ==
+        initialEnabled.end()) {
+      initialEnabled.push_back(id);
+    }
+  }
+  if (initialEnabled.empty())
+    initialEnabled.push_back("vanilla");
+  std::vector<std::string> initialDisabled;
+  for (const std::string &id : props.parsedInitialDisabledPacks()) {
+    if (std::find(initialEnabled.begin(), initialEnabled.end(), id) ==
+            initialEnabled.end() &&
+        std::find(initialDisabled.begin(), initialDisabled.end(), id) ==
+            initialDisabled.end()) {
+      initialDisabled.push_back(id);
+    }
+  }
+  writeDataPacksToLevelRoot(meta.levelRoot, initialEnabled, initialDisabled);
+  saveWorldMetadata(worldDir, meta);
+}
+
 volatile std::sig_atomic_t stopRequested = 0;
 void stop(int) { stopRequested = 1; }
 
@@ -1421,6 +1532,12 @@ int runServer(int argc, char **argv) {
     bool allowFlight = false;
     int spawnProtection = 16;
     bool enforceSecureProfile = false;
+    bool serverHardcore = false;
+    bool worldHardcore = false;
+    bool broadcastConsoleToOps = true;
+    int maxWorldSize = 29999984;
+    int pauseWhenEmptySeconds = 0;
+    bool acceptsTransfers = false;
     PlayerListStore playerListStore;
 
     if (dedicatedMode) {
@@ -1668,6 +1785,12 @@ int runServer(int argc, char **argv) {
       allowFlight = effectiveConfig->allowFlight.value;
       spawnProtection = effectiveConfig->spawnProtection.value;
       enforceSecureProfile = effectiveConfig->enforceSecureProfile.value;
+      serverHardcore = loadedProps->hardcore;
+      worldHardcore = serverHardcore;
+      broadcastConsoleToOps = loadedProps->broadcastConsoleToOps;
+      maxWorldSize = std::clamp(loadedProps->maxWorldSize, 1, 29999984);
+      pauseWhenEmptySeconds = loadedProps->pauseWhenEmptySeconds;
+      acceptsTransfers = loadedProps->acceptsTransfers;
       worldgenThreads = std::max(0, effectiveConfig->threadsWorldgen.value);
       tickReportEnabled = false;
       ticketedWorldPath = worldDir;
@@ -1967,6 +2090,12 @@ int runServer(int argc, char **argv) {
       allowFlight = loadedProps->allowFlight;
       spawnProtection = loadedProps->spawnProtection;
       enforceSecureProfile = loadedProps->enforceSecureProfile;
+      serverHardcore = loadedProps->hardcore;
+      worldHardcore = serverHardcore;
+      broadcastConsoleToOps = loadedProps->broadcastConsoleToOps;
+      maxWorldSize = std::clamp(loadedProps->maxWorldSize, 1, 29999984);
+      pauseWhenEmptySeconds = loadedProps->pauseWhenEmptySeconds;
+      acceptsTransfers = loadedProps->acceptsTransfers;
       if (adminDir.empty()) {
         adminDir = serverPropertiesPath.parent_path().empty()
                        ? std::filesystem::path(".")
@@ -2011,11 +2140,22 @@ int runServer(int argc, char **argv) {
       playerListStore.loadAll(/*createMissing=*/false);
     }
     } // end Dev dialect parsing
-    (void)safeMode;
     (void)pvpEnabled;
-    (void)allowFlight;
-    (void)spawnProtection;
     (void)enforceSecureProfile;
+    options.allowFlight = allowFlight;
+    options.acceptsTransfers = acceptsTransfers;
+    options.spawnProtectionRadius = spawnProtection;
+    if (safeMode) {
+      if (serverLogger) {
+        serverLogger->warn(
+            "Server thread",
+            "Safe mode active, only vanilla datapack will be loaded");
+      } else {
+        std::cerr << "[Server thread/WARN]: Safe mode active, only vanilla "
+                     "datapack will be loaded\n";
+      }
+      blockTagPacks.clear();
+    }
     const int sourceModes = int(!worldPath.empty()) +
                             int(!schematicPath.empty()) +
                             int(!ticketedWorldPath.empty());
@@ -2065,6 +2205,10 @@ int runServer(int argc, char **argv) {
     const auto explicitBlockTagPacks = blockTagPacks;
     auto selectPacks = [&](const std::filesystem::path &path,
                            const nbt::RootTag &root) {
+      if (safeMode) {
+        blockTagPacks.clear();
+        return;
+      }
       auto selection = selectWorldDataPacks(path, root);
       for (const auto &message : selection.diagnostics)
         std::cerr << "BLOCK_TAGS: " << message << std::endl;
@@ -2112,6 +2256,9 @@ int runServer(int argc, char **argv) {
     if (!ticketedWorldPath.empty()) {
       if (requestedSeed.has_value()) {
         if (ensureWorldDirectory(ticketedWorldPath, *requestedSeed)) {
+          if (loadedProps.has_value()) {
+            applyNewWorldPropertiesToLevelDat(ticketedWorldPath, *loadedProps);
+          }
           std::cout << "TICKETED_WORLD_CREATED seed=" << *requestedSeed
                     << " path=" << ticketedWorldPath.string() << std::endl;
         }
@@ -2125,12 +2272,26 @@ int runServer(int argc, char **argv) {
       worldOpts.withChunkManagers = true;
       worldOpts.viewDistance = options.ticketViewDistance;
       worldOpts.simulationDistance = simulationDistance;
-      worldOpts.extraBlockTagPacks = explicitBlockTagPacks;
+      worldOpts.extraBlockTagPacks =
+          safeMode ? std::vector<std::filesystem::path>{}
+                   : explicitBlockTagPacks;
       worldOpts.worldgenDirectory = worldgenDirectory;
       worldOpts.worldgenThreads = worldgenThreads;
       worldOpts.saveOnlyOnUnload = saveOnlyOnUnload;
       worldOpts.readOnly = readOnlyMode;
-      worldSet = ServerWorldSet::open(ticketedWorldPath, worldOpts);
+      {
+        ScopedSafeModeWorldOpen safeModeGuard(safeMode);
+        worldSet = ServerWorldSet::open(ticketedWorldPath, worldOpts);
+      }
+      if (safeMode)
+        blockTagPacks.clear();
+      worldHardcore = readLevelHardcoreFlag(worldSet->metadata().levelRoot)
+                          .value_or(serverHardcore);
+      options.hardcore = worldHardcore;
+      for (const auto &level : worldSet->levels()) {
+        if (level && level->world)
+          level->world->worldBorder().setAbsoluteMaxSize(maxWorldSize);
+      }
       if (requestedSeed.has_value() &&
           worldSet->metadata().seed != *requestedSeed) {
         throw ProtocolError(
@@ -2201,6 +2362,10 @@ int runServer(int argc, char **argv) {
       if (!stem)
         throw ProtocolError("--world does not contain dimension " + targetDim);
       createStandaloneWorld(stem->type, stem->id);
+      worldHardcore =
+          readLevelHardcoreFlag(meta.levelRoot).value_or(serverHardcore);
+      options.hardcore = worldHardcore;
+      standaloneWorld->worldBorder().setAbsoluteMaxSize(maxWorldSize);
       configureDimensionOptions(*stem, meta.dimensions);
       selectPacks(worldPath, meta.levelRoot);
       loadBlockTagsInto(*standaloneWorld);
@@ -2217,6 +2382,9 @@ int runServer(int argc, char **argv) {
         stem.type = *builtin;
       }
       createStandaloneWorld(stem.type, stem.id);
+      worldHardcore = serverHardcore;
+      options.hardcore = worldHardcore;
+      standaloneWorld->worldBorder().setAbsoluteMaxSize(maxWorldSize);
       configureDimensionOptions(stem, {stem});
       loadBlockTagsInto(*standaloneWorld);
     }
@@ -3805,39 +3973,73 @@ int runServer(int argc, char **argv) {
             : (!worldPath.empty() ? (worldPath / "datapacks")
                                   : std::filesystem::path{});
     {
-      for (const auto &p : blockTagPacks) {
-        const std::string packId = "file/" + p.filename().string();
-        packPathsById[packId] = p;
-        if (!serverDataPacks.isEnabled(packId))
-          serverDataPacks.enabledPacks.push_back(packId);
+      if (safeMode) {
+        serverDataPacks.enabledPacks = {"vanilla"};
+        serverDataPacks.disabledPacks.clear();
+      } else if (worldSet && worldSet->overworld() &&
+                 worldSet->overworld()->world) {
+        serverDataPacks.enabledPacks =
+            worldSet->overworld()->world->dataPacks().enabledPacks;
+        serverDataPacks.disabledPacks =
+            worldSet->overworld()->world->dataPacks().disabledPacks;
+      }
+      if (serverDataPacks.enabledPacks.empty())
+        serverDataPacks.enabledPacks.push_back("vanilla");
+      if (!safeMode) {
+        for (const auto &p : blockTagPacks) {
+          const std::u8string u8Name = p.filename().u8string();
+          const std::string packId =
+              "file/" + std::string(reinterpret_cast<const char *>(u8Name.data()),
+                                    u8Name.size());
+          packPathsById[packId] = p;
+          if (!serverDataPacks.isEnabled(packId))
+            serverDataPacks.enabledPacks.push_back(packId);
+        }
       }
       if (worldSet) {
         const nbt::Tag *dataTag = worldSet->metadata().levelRoot.value.get("Data");
         const nbt::Tag *dpTag =
             (dataTag && dataTag->isCompound()) ? dataTag->get("DataPacks") : nullptr;
-        const nbt::Tag *disTag =
-            (dpTag && dpTag->isCompound()) ? dpTag->get("Disabled") : nullptr;
-        if (disTag && disTag->isList()) {
-          for (const nbt::Tag &entry : disTag->asList()) {
+        const auto collectDisabledFromList = [&](const nbt::Tag *listTag) {
+          if (!listTag || !listTag->isList())
+            return;
+          for (const nbt::Tag &entry : listTag->asList()) {
             if (!entry.isString())
               continue;
             const std::string id(entry.asStringView());
+            if (id == "vanilla")
+              continue;
             if (!serverDataPacks.isEnabled(id) &&
                 !serverDataPacks.isDisabled(id)) {
               serverDataPacks.disabledPacks.push_back(id);
             }
           }
-        }
+        };
+        if (safeMode)
+          collectDisabledFromList(
+              (dpTag && dpTag->isCompound()) ? dpTag->get("Enabled") : nullptr);
+        collectDisabledFromList(
+            (dpTag && dpTag->isCompound()) ? dpTag->get("Disabled") : nullptr);
       }
       if (!datapacksDir.empty() && std::filesystem::is_directory(datapacksDir)) {
+        std::vector<std::pair<std::string, std::filesystem::path>> discovered;
         std::error_code ec;
         for (const auto &entry :
              std::filesystem::directory_iterator(datapacksDir, ec)) {
           if (ec)
             break;
+          if (!isEligibleWorldDataPackPath(entry.path()))
+            continue;
+          const std::u8string u8Name = entry.path().filename().u8string();
           const std::string id =
-              "file/" + entry.path().filename().string();
-          packPathsById[id] = entry.path();
+              "file/" + std::string(reinterpret_cast<const char *>(u8Name.data()),
+                                    u8Name.size());
+          discovered.emplace_back(id, entry.path());
+        }
+        std::sort(discovered.begin(), discovered.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &[id, path] : discovered) {
+          packPathsById[id] = path;
           if (!serverDataPacks.isEnabled(id) &&
               !serverDataPacks.isDisabled(id)) {
             serverDataPacks.disabledPacks.push_back(id);
@@ -3855,14 +4057,23 @@ int runServer(int argc, char **argv) {
              std::filesystem::directory_iterator(datapacksDir, ec)) {
           if (ec)
             break;
+          if (!isEligibleWorldDataPackPath(entry.path()))
+            continue;
+          const std::u8string u8Name = entry.path().filename().u8string();
           const std::string id =
-              "file/" + entry.path().filename().string();
+              "file/" + std::string(reinterpret_cast<const char *>(u8Name.data()),
+                                    u8Name.size());
           packPathsById[id] = entry.path();
           found.push_back(id);
         }
         std::sort(found.begin(), found.end());
         return found;
       };
+      if (worldSet && !readOnlyMode) {
+        writeDataPacksToLevelRoot(worldSet->metadata().levelRoot,
+                                  serverDataPacks.enabledPacks,
+                                  serverDataPacks.disabledPacks);
+      }
     }
     AdvancementRegistry serverAdvancements =
         AdvancementRegistry::createBuiltinVanilla();
@@ -3929,6 +4140,49 @@ int runServer(int argc, char **argv) {
         return false;
       }
       blockTagPacks = std::move(activePaths);
+      // Persist committed datapack selection back to runtime worlds and level.dat
+      // (aligns with 26.1 MinecraftServer.reloadResources -> worldData.setDataConfiguration).
+      std::vector<std::string> committedEnabled;
+      committedEnabled.reserve(enabledIds.size());
+      for (const std::string &id : enabledIds) {
+        if (std::find(committedEnabled.begin(), committedEnabled.end(), id) ==
+            committedEnabled.end()) {
+          committedEnabled.push_back(id);
+        }
+      }
+      std::vector<std::string> committedDisabled;
+      for (const std::string &id : serverDataPacks.disabledPacks) {
+        if (std::find(committedEnabled.begin(), committedEnabled.end(), id) ==
+                committedEnabled.end() &&
+            std::find(committedDisabled.begin(), committedDisabled.end(), id) ==
+                committedDisabled.end()) {
+          committedDisabled.push_back(id);
+        }
+      }
+      if (serverDataPacks.discoverPacks) {
+        for (const std::string &id : serverDataPacks.discoverPacks()) {
+          if (std::find(committedEnabled.begin(), committedEnabled.end(), id) ==
+                  committedEnabled.end() &&
+              std::find(committedDisabled.begin(), committedDisabled.end(), id) ==
+                  committedDisabled.end()) {
+            committedDisabled.push_back(id);
+          }
+        }
+      }
+      serverDataPacks.enabledPacks = committedEnabled;
+      serverDataPacks.disabledPacks = committedDisabled;
+      for (World *rw : allRuntimeWorlds()) {
+        rw->dataPacks().enabledPacks = committedEnabled;
+        rw->dataPacks().disabledPacks = committedDisabled;
+      }
+      if (worldSet) {
+        writeDataPacksToLevelRoot(worldSet->metadata().levelRoot,
+                                  committedEnabled, committedDisabled);
+        metadataDirty = true;
+        if (!readOnlyMode && !ticketedWorldPath.empty()) {
+          saveWorldMetadata(ticketedWorldPath, worldSet->metadata());
+        }
+      }
       for (auto &c : connections) {
         if (isConnectionActive(*c) && !c->session->closed() &&
             c->session->phase() == Phase::Play) {
@@ -4316,7 +4570,7 @@ int runServer(int argc, char **argv) {
         if (c && isConnectionActive(*c))
           saveConnectionPlayerData(*c);
       }
-      if (worldSet) {
+      if (worldSet && !readOnlyMode) {
         (void)worldSet->saveAllChunks(flush, force);
         if (gameRulesDirty && !ticketedWorldPath.empty()) {
           saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
@@ -4325,6 +4579,8 @@ int runServer(int argc, char **argv) {
       }
     };
     const auto enforceWhitelistOnline = [&]() {
+      // Aligns with 26.1 MinecraftServer.kickUnlistedPlayers (MinecraftServer.java:1701-1712):
+      // check actual whitelist membership WITHOUT exempting operators during online enforcement.
       if (!playerListStore.whitelistEnabled() ||
           !playerListStore.enforceWhitelist()) {
         return;
@@ -4337,8 +4593,7 @@ int runServer(int argc, char **argv) {
         const std::string uuid = c->playerUuidStr.empty()
                                      ? sessionUuidString(*c->session)
                                      : c->playerUuidStr;
-        if (!playerListStore.isOp(uuid, c->session->username()) &&
-            !playerListStore.isWhitelisted(uuid, c->session->username())) {
+        if (!playerListStore.isWhitelisted(uuid, c->session->username())) {
           kickConnection(*c, "You are not white-listed on this server!");
         }
       }
@@ -4375,6 +4630,21 @@ int runServer(int argc, char **argv) {
     };
     const auto isZeroUuidString = [](std::string_view s) noexcept -> bool {
       return s.empty() || s == "00000000-0000-0000-0000-000000000000";
+    };
+    const auto isSessionOperator = [&](const Session &s) -> bool {
+      const std::string uuid =
+          isZeroUuid(s.uuid()) ? std::string{} : sessionUuidString(s);
+      return playerListStore.isOp(uuid, s.username());
+    };
+    const auto isConnectionOperator = [&](const Connection &c) -> bool {
+      if (!c.session || c.session->closed())
+        return false;
+      const std::string uuid = !isZeroUuidString(c.playerUuidStr)
+                                   ? c.playerUuidStr
+                                   : (isZeroUuid(c.session->uuid())
+                                          ? std::string{}
+                                          : sessionUuidString(*c.session));
+      return playerListStore.isOp(uuid, c.session->username());
     };
     const auto findOnlineByProfile =
         [&](const ResolvedProfile &profile)
@@ -5026,23 +5296,24 @@ int runServer(int argc, char **argv) {
     std::uint64_t tickStepRevision = tickRate.stepRevision();
     auto nextTick =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    // Matches 26.1 MinecraftServer.computeNextAutosaveInterval (MinecraftServer.java:1064-1081):
-    // target 300.0 seconds at the active tick rate (or estimated sprint TPS), floored at 100 ticks.
+    // Matches 26.1 MinecraftServer.computeNextAutosaveInterval (MinecraftServer.java:1064-1075):
+    // compute in float and truncate via static_cast<int> before clamping to >= 100 ticks.
     auto computeNextAutosaveInterval = [&]() -> int {
-      double ticksPerSecond = static_cast<double>(tickRate.tickrate());
+      float ticksPerSecond = tickRate.tickrate();
       if (tickRate.isSprinting()) {
         const std::int64_t estimatedTickTimeNanos =
             std::max<std::int64_t>(0, commandContext.averageTickTimeNanos) + 1;
-        ticksPerSecond = 1.0e9 / static_cast<double>(estimatedTickTimeNanos);
+        ticksPerSecond = 1.0e9f / static_cast<float>(estimatedTickTimeNanos);
       }
-      if (!std::isfinite(ticksPerSecond) || ticksPerSecond <= 0.0)
-        ticksPerSecond = 20.0;
-      const double targetTicks = 300.0 * ticksPerSecond;
-      if (targetTicks >= static_cast<double>(std::numeric_limits<int>::max()))
+      if (!std::isfinite(ticksPerSecond) || ticksPerSecond <= 0.0f)
+        ticksPerSecond = 20.0f;
+      const float targetTicks = ticksPerSecond * 300.0f;
+      if (targetTicks >= static_cast<float>(std::numeric_limits<int>::max()))
         return std::numeric_limits<int>::max();
-      return std::max(100, static_cast<int>(std::lround(targetTicks)));
+      return std::max(100, static_cast<int>(targetTicks));
     };
     int ticksUntilAutosave = computeNextAutosaveInterval();
+    std::int64_t emptyTicks = 0;
     int ticks = 0;
     TickTimingWindow timingWindow;
     double totalTickMilliseconds = 0, maxTickMilliseconds = 0;
@@ -5087,8 +5358,22 @@ int runServer(int argc, char **argv) {
             break;
           }
           if (line == "reload") {
-            serverDataPacks.discoverNewPacks();
-            if (!reloadDataPacksFn(serverDataPacks.enabledPacks, nullptr)) {
+            const auto prevEnabled = serverDataPacks.enabledPacks;
+            const auto prevDisabled = serverDataPacks.disabledPacks;
+            auto candidateEnabled = serverDataPacks.enabledPacks;
+            if (serverDataPacks.discoverPacks) {
+              for (const std::string &pack : serverDataPacks.discoverPacks()) {
+                if (!serverDataPacks.isDisabled(pack) &&
+                    std::find(candidateEnabled.begin(), candidateEnabled.end(),
+                              pack) == candidateEnabled.end()) {
+                  candidateEnabled.push_back(pack);
+                }
+              }
+            }
+            serverDataPacks.enabledPacks = candidateEnabled;
+            if (!reloadDataPacksFn(candidateEnabled, nullptr)) {
+              serverDataPacks.enabledPacks = prevEnabled;
+              serverDataPacks.disabledPacks = prevDisabled;
               std::cout << "BLOCK_TAGS reload failed; previous snapshot retained" << std::endl;
             } else {
               std::cout << "BLOCK_TAGS reload complete" << std::endl;
@@ -5117,13 +5402,17 @@ int runServer(int argc, char **argv) {
           for (const auto &message : source.messages) {
             std::cout << (message.failure ? "[FAIL] " : "")
                       << formatConsole(message) << std::endl;
-            // A broadcast line reaches connected OPs in Dedicated mode (respecting
-            // log_admin_commands) or all players in Dev mode.
-            if (message.broadcast &&
-                (!dedicatedMode || world.rules.logAdminCommands))
+            // Aligns with 26.1 DedicatedServer.shouldInformAdmins + CommandSourceStack.broadcastToAdmins:
+            // gate console-to-OP broadcast on broadcast-console-to-ops + send_command_feedback + isOp
+            // (keeping log_admin_commands strictly for server log output).
+            const bool sendFeedbackRule =
+                worldSet ? worldSet->metadata().gameRules.sendCommandFeedback
+                         : world.rules.sendCommandFeedback;
+            if (message.broadcast && broadcastConsoleToOps && sendFeedbackRule)
               for (auto &c : connections)
-                if (isConnectionActive(*c) &&
-                    (!dedicatedMode || c->effectiveOpLevel >= 2)) {
+                if (isConnectionActive(*c) && !c->session->closed() &&
+                    c->session->phase() == Phase::Play &&
+                    isConnectionOperator(*c)) {
                   c->session->sendCommandMessage(message);
                   flushConnection(c);
                 }
@@ -5196,6 +5485,59 @@ int runServer(int argc, char **argv) {
               opts.motd = motd;
             if constexpr (requires { opts.simulationDistance; })
               opts.simulationDistance = simulationDistance;
+            if constexpr (requires { opts.allowFlight; })
+              opts.allowFlight = allowFlight;
+            if constexpr (requires { opts.hardcore; })
+              opts.hardcore = worldHardcore;
+            if constexpr (requires { opts.acceptsTransfers; })
+              opts.acceptsTransfers = acceptsTransfers;
+            if constexpr (requires { opts.spawnProtectionRadius; })
+              opts.spawnProtectionRadius = spawnProtection;
+            if constexpr (requires { opts.hasOperators; }) {
+              opts.hasOperators = [&]() -> bool {
+                return !playerListStore.ops().empty();
+              };
+            }
+            if constexpr (requires { opts.isOperatorSession; }) {
+              opts.isOperatorSession = [&](const Session &s) -> bool {
+                return isSessionOperator(s);
+              };
+            }
+            if constexpr (requires { opts.onCommandBroadcast; }) {
+              opts.onCommandBroadcast = [&](std::string_view senderName,
+                                            const command::Message &message) {
+                const bool sendFeedbackRule =
+                    worldSet
+                        ? worldSet->metadata().gameRules.sendCommandFeedback
+                        : world.rules.sendCommandFeedback;
+                const bool logAdminsRule =
+                    worldSet ? worldSet->metadata().gameRules.logAdminCommands
+                             : world.rules.logAdminCommands;
+                if (sendFeedbackRule) {
+                  for (auto &conn : connections) {
+                    if (!conn || !isConnectionActive(*conn) ||
+                        conn->session->closed() ||
+                        conn->session->phase() != Phase::Play) {
+                      continue;
+                    }
+                    if (conn->session->username() == senderName)
+                      continue;
+                    if (isConnectionOperator(*conn)) {
+                      conn->session->sendCommandMessage(message);
+                      flushConnection(conn);
+                    }
+                  }
+                }
+                if (logAdminsRule) {
+                  const std::string line = "[" + std::string(senderName) + ": " +
+                                           formatConsole(message) + "]";
+                  if (serverLogger)
+                    serverLogger->info("Server thread", line);
+                  else
+                    std::cout << line << std::endl;
+                }
+              };
+            }
             if constexpr (requires { opts.onlineCount; }) {
               opts.onlineCount = [&]() -> int { return countPlayPlayers(); };
             }
@@ -5468,6 +5810,57 @@ int runServer(int argc, char **argv) {
                            static_cast<int>(connections.size()),
                            static_cast<double>(tickRate.nanosecondsPerTick()) /
                                1.0e6);
+        // Matches 26.1 MinecraftServer.tickServer pause-when-empty-seconds (MinecraftServer.java:992-1009):
+        // skip world/dimension ticks and regular autosave countdown once empty for threshold ticks,
+        // saving dirty chunks/metadata on pause entry while keeping connections/console responsive.
+        const std::int64_t emptyTickThreshold =
+            (maxTicks == 0 && pauseWhenEmptySeconds > 0)
+                ? static_cast<std::int64_t>(pauseWhenEmptySeconds) * 20LL
+                : 0LL;
+        bool pausedWhenEmpty = false;
+        if (emptyTickThreshold > 0) {
+          if (countPlayPlayers() == 0 && !tickRate.isSprinting()) {
+            if (emptyTicks <= emptyTickThreshold)
+              ++emptyTicks;
+          } else {
+            emptyTicks = 0;
+          }
+          if (emptyTicks >= emptyTickThreshold) {
+            pausedWhenEmpty = true;
+            if (emptyTicks == emptyTickThreshold) {
+              const std::string pauseMsg =
+                  "Server empty for " + std::to_string(pauseWhenEmptySeconds) +
+                  " seconds, pausing";
+              if (serverLogger)
+                serverLogger->info("Server thread", pauseMsg);
+              else
+                std::cout << pauseMsg << std::endl;
+              ticksUntilAutosave = computeNextAutosaveInterval();
+              saveAllWorldAndPlayerData(false, false);
+            }
+            for (auto &c : connections) {
+              if (isConnectionActive(*c)) {
+                c->session->tick();
+                if (checkConnectionLogin(*c))
+                  loadConnectionPlayerDataOnJoin(*c);
+                flushConnection(c);
+              }
+            }
+            if (countPlayPlayers() > 0)
+              emptyTicks = 0;
+            const auto tickEnd = std::chrono::steady_clock::now();
+            nextTick += std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
+            if (tickEnd - nextTick > std::chrono::seconds(1))
+              nextTick = tickEnd +
+                         std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
+            watchdog.endTick(
+                nextTick, ticks, static_cast<int>(connections.size()),
+                static_cast<double>(tickRate.nanosecondsPerTick()) / 1.0e6);
+          }
+        } else {
+          emptyTicks = 0;
+        }
+        if (!pausedWhenEmpty) {
         tickRate.tick();
         if (tickRate.runsNormally() &&
             world.findFunctionTag("minecraft:tick") != nullptr &&
@@ -5636,6 +6029,7 @@ int runServer(int argc, char **argv) {
         watchdog.endTick(nextTick, ticks, static_cast<int>(connections.size()),
                          static_cast<double>(tickRate.nanosecondsPerTick()) /
                              1.0e6);
+        }
       }
       // ServerTickRateManager.updateStateToClients / updateStepTicks: also flush
       // state changes triggered at sprint completion (e.g. restoring frozen).

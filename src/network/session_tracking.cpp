@@ -433,8 +433,22 @@ void Session::sendChunkBatch() {
   // for propagation, and keeps the join packet order chunk-before-position.
   if (world_->lightingEnabled() && world_->lightService())
     world_->lightService()->drainPublished();
-  if ((!options_.unlimitedNetwork && awaitingChunkBatch_) ||
-      pendingChunks_.empty() || closed())
+  if (closed())
+    return;
+  if (!options_.unlimitedNetwork) {
+    // Matches 26.1 PlayerChunkSender.sendNextChunks (PlayerChunkSender.java:50-74).
+    if (unacknowledgedBatches_ >= maxUnacknowledgedBatches_)
+      return;
+    if (lastChunkQuotaTick_ != connectionTicks_) {
+      const float maxBatchSize = std::max(1.0f, desiredChunksPerTick_);
+      batchQuota_ =
+          std::min(batchQuota_ + desiredChunksPerTick_, maxBatchSize);
+      lastChunkQuotaTick_ = connectionTicks_;
+    }
+    if (batchQuota_ < 1.0f)
+      return;
+  }
+  if (pendingChunks_.empty())
     return;
   if (world_->lightingEnabled() && !options_.sendChunksBeforeLightReady) {
     const auto *service = world_->lightService();
@@ -459,13 +473,17 @@ void Session::sendChunkBatch() {
       return;
     }
   }
-  packet(data_.playClientbound.chunkBatchStart);
+  const int maxBatchCount =
+      options_.unlimitedNetwork
+          ? std::numeric_limits<int>::max()
+          : std::max(1, static_cast<int>(std::floor(batchQuota_)));
   const int chunkPacket = data_.playClientbound.levelChunkWithLight;
+  bool batchStarted = false;
   int count = 0;
   std::size_t bytes = 0;
   while (!pendingChunks_.empty() &&
          (options_.unlimitedNetwork ||
-          (count < chunksPerBatch_ && bytes < 2 * 1024 * 1024))) {
+          (count < maxBatchCount && bytes < 2 * 1024 * 1024))) {
     const auto [x, z] = pendingChunks_.front();
     pendingChunks_.pop_front();
     if (!world_->isChunkLoaded(x, z))
@@ -493,6 +511,10 @@ void Session::sendChunkBatch() {
         blockLight = std::move(candidateBlock);
         skyLight = std::move(candidateSky);
       }
+    }
+    if (!batchStarted) {
+      packet(data_.playClientbound.chunkBatchStart);
+      batchStarted = true;
     }
     // Snapshot on the tick thread (the world is not thread safe), then let the
     // writer thread run the palette/bit packing. The batch-start ordering is
@@ -526,10 +548,15 @@ void Session::sendChunkBatch() {
     awaitingLightChunks_.erase(key);
     ++count;
   }
-  Writer out;
-  out.varInt(count);
-  packet(data_.playClientbound.chunkBatchFinished, std::move(out));
-  awaitingChunkBatch_ = true;
+  if (batchStarted) {
+    Writer out;
+    out.varInt(count);
+    packet(data_.playClientbound.chunkBatchFinished, std::move(out));
+    if (!options_.unlimitedNetwork) {
+      ++unacknowledgedBatches_;
+      batchQuota_ -= static_cast<float>(count);
+    }
+  }
 }
 void Session::lightPublished(
     std::shared_ptr<const LightChunkSnapshot> snapshot) {
@@ -1360,6 +1387,21 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
   ++tracked.tickCount;
 }
 
+bool Session::isEntityVisibleToViewer(const Entity &e) const {
+  // Matches 26.1 ChunkMap.TrackedEntity.updatePlayer (ChunkMap.java:1379-1399)
+  // and ServerPlayer.broadcastToPlayer (ServerPlayer.java:1161-1167).
+  const bool viewerIsSpectator =
+      playerEntity_ ? playerEntity_->isSpectator() : (gameMode_ == 3);
+  if (e.isPlayer()) {
+    if (viewerIsSpectator) {
+      const Session *peer = findPeerByEntityId(e.id);
+      return !peer || peer->isCameraSelf();
+    }
+    return !e.isSpectator();
+  }
+  return !e.isSpectator();
+}
+
 void Session::syncEntities() {
   // ChunkMap.TrackedEntity only updates entities inside the player's tracking
   // view; the entity section storage makes that a small per-column scan.
@@ -1389,8 +1431,8 @@ void Session::syncEntities() {
     const auto &e = *candidate;
     const int ecx = chunkCoord(e.position.x);
     const int ecz = chunkCoord(e.position.z);
-    if (e.id == options_.playerId || e.isRemoved() || e.isSpectator() ||
-        !world_->isChunkLoaded(ecx, ecz) ||
+    if (e.id == options_.playerId || e.isRemoved() ||
+        !isEntityVisibleToViewer(e) || !world_->isChunkLoaded(ecx, ecz) ||
         !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
       continue;
     const int trackingChunks = effectiveEntityTrackingRangeChunks(e);
@@ -1440,7 +1482,7 @@ void Session::entityAdded(const Entity &entity) {
   const int ecx = chunkCoord(entity.position.x);
   const int ecz = chunkCoord(entity.position.z);
   if (phase_ != Phase::Play || entity.id == options_.playerId ||
-      entity.isRemoved() || entity.isSpectator() ||
+      entity.isRemoved() || !isEntityVisibleToViewer(entity) ||
       !world_->isChunkLoaded(ecx, ecz) ||
       !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
     return;
@@ -1556,6 +1598,7 @@ void Session::sendStopSound(std::optional<std::string_view> soundId,
 }
 
 void Session::sendSetCamera(int entityId) {
+  cameraEntityId_ = entityId;
   if (phase_ != Phase::Play || closed())
     return;
   Writer out;

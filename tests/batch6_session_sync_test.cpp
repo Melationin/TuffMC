@@ -14,6 +14,7 @@
 #include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/scores/boss_bar.hpp"
 
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -600,8 +602,8 @@ void testLoginConfigAndCustomClock(const ProtocolData &data,
   {
     Writer w;
     w.i64(12345);
-    session.receive(frame(
-        data.packet("configuration", "serverbound", "keep_alive"), w.data));
+    // Unsolicited keep_alive disconnects per Vanilla 26.1 ServerCommonPacketListenerImpl.handleKeepAlive (S5A-P1-2);
+    // pong is accepted without pending challenge.
     session.receive(
         frame(data.packet("configuration", "serverbound", "pong"), w.data));
   }
@@ -937,6 +939,459 @@ void testSyncHelpersSpectatePlacementAndAntiflight(const ProtocolData &data) {
   require(session.closed(), "survival hover > 80 ticks kicked for flying");
 }
 
+void testBatch3SessionSyncFixes(const ProtocolData &data) {
+  const int playerPosId = data.packet("play", "clientbound", "player_position");
+  const int respawnId = data.packet("play", "clientbound", "respawn");
+  const int setDefaultSpawnId =
+      data.packet("play", "clientbound", "set_default_spawn_position");
+  const int chunkBatchStartId =
+      data.packet("play", "clientbound", "chunk_batch_start");
+  const int chunkPacketId =
+      data.packet("play", "clientbound", "level_chunk_with_light");
+  const int addEntityId = data.packet("play", "clientbound", "add_entity");
+  const int removeEntitiesId =
+      data.packet("play", "clientbound", "remove_entities");
+
+  // 1. S5A-P1-7 & S5A-P1-8: firstGood/deltaPackets movement check, creative=100 limit,
+  // finite coordinate clamping (no disconnect), awaiting teleport rotation + >20-tick resend.
+  {
+    World world;
+    loadFloor(world, -1, 2, -1, 2, 63);
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 4.5};
+    opts.chunks = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    opts.playerId = 7101;
+    opts.spawnPlayerEntity = true;
+    Session session(world, data, opts);
+    joinToPlay(session, data, "SpeedChecker");
+    session.setGameMode(1); // Creative
+    session.tick();
+    (void)drainPackets(session);
+
+    // Creative mode gets 100.0 limit (NOT 300.0): dx=15 (distSq=225 > 100) triggers rollback!
+    sendMovePosRot(session, data, {19.5, 64.0, 4.5}, 0.0f, 0.0f, true);
+    int pendingTpId = -1;
+    for (const auto &p : drainPackets(session)) {
+      if (p.id == playerPosId) {
+        Reader r(p.payload);
+        pendingTpId = r.varInt();
+      }
+    }
+    require(pendingTpId > 0,
+            "S5A-P1-7: creative speed > 100.0 in 1 packet triggers rollback");
+
+    // S5A-P1-8: while awaiting teleport ack, pure rotation updates yaw/pitch;
+    // after > 20 ticks without ack, movement packet resends teleport with new id.
+    {
+      Writer rot;
+      rot.f32(123.0f);
+      rot.f32(-15.0f);
+      rot.u8(1);
+      session.receive(frame(
+          data.packet("play", "serverbound", "move_player_rot"), rot.data));
+      require(std::abs(session.playerEntity()->yaw - 123.0f) < 1e-3f &&
+                  std::abs(session.playerEntity()->pitch - (-15.0f)) < 1e-3f,
+              "S5A-P1-8: rotation updates allowed while awaiting teleport");
+    }
+    for (int t = 0; t < 21; ++t)
+      session.tick();
+    (void)drainPackets(session);
+    sendMovePosRot(session, data, {5.5, 64.0, 4.5}, 123.0f, -15.0f, true);
+    int resentTpId = -1;
+    for (const auto &p : drainPackets(session)) {
+      if (p.id == playerPosId) {
+        Reader r(p.payload);
+        resentTpId = r.varInt();
+      }
+    }
+    require(resentTpId > pendingTpId,
+            "S5A-P1-8: pending teleport resent after > 20 ticks without ack");
+    {
+      Writer ack;
+      ack.varInt(resentTpId);
+      session.receive(frame(
+          data.packet("play", "serverbound", "accept_teleportation"), ack.data));
+      (void)drainPackets(session);
+    }
+
+    // Multi-packet burst in one tick: 2 packets -> deltaPackets=2 -> allows distSq up to 200.
+    session.tick();
+    (void)drainPackets(session);
+    sendMovePosRot(session, data, {11.5, 64.0, 4.5}, 0.0f, 0.0f, true); // dx=7 (49 <= 100)
+    sendMovePosRot(session, data, {16.5, 64.0, 4.5}, 0.0f, 0.0f, true); // dx from firstGood=12 (144 <= 200)
+    require(std::abs(session.playerEntity()->position.x - 16.5) < 1e-6,
+            "S5A-P1-7: 2-packet burst scales speed limit by deltaPackets");
+
+    // Finite large coordinate clamped instead of disconnecting; NaN still disconnects.
+    sendMovePosRot(session, data, {40000000.0, 64.0, 4.5}, 0.0f, 0.0f, true);
+    require(!session.closed(),
+            "S5A-P1-7: finite out-of-range coordinate is clamped, not disconnected");
+    sendMovePosRot(session, data,
+                   {std::numeric_limits<double>::quiet_NaN(), 64.0, 4.5}, 0.0f,
+                   0.0f, true);
+    require(session.closed(), "S5A-P1-7: NaN movement still disconnects");
+  }
+
+  // 2. S5A-P1-10: PlayerChunkSender fractional batchQuota + pipelining (1 -> 10 unacked batches).
+  {
+    World world;
+    ServerOptions opts;
+    opts.spawn = {8.5, 64.0, 8.5};
+    opts.viewDistance = 4;
+    opts.playerId = 7102;
+    for (int cx = -2; cx <= 2; ++cx) {
+      for (int cz = -2; cz <= 2; ++cz) {
+        world.loadChunk(cx, cz);
+        opts.chunks.emplace_back(cx, cz);
+      }
+    }
+    Session session(world, data, opts);
+    joinToPlay(session, data, "ChunkPipeliner");
+
+    // Before first chunk_batch_received ack, maxUnacked=1 -> tick sends 0 chunks.
+    session.tick();
+    int chunksBeforeAck = 0;
+    for (const auto &p : drainPackets(session))
+      if (p.id == chunkPacketId)
+        ++chunksBeforeAck;
+    require(chunksBeforeAck == 0,
+            "S5A-P1-10: blocked until first chunk_batch_received ack");
+
+    // Ack with fractional rate 0.5f: maxUnacked becomes 10, batchQuota resets to 1.0f.
+    Writer ack;
+    ack.f32(0.5f);
+    session.receive(frame(
+        data.packet("play", "serverbound", "chunk_batch_received"), ack.data));
+
+    auto tickChunks = [&]() {
+      session.tick();
+      int cnt = 0;
+      for (const auto &p : drainPackets(session))
+        if (p.id == chunkPacketId)
+          ++cnt;
+      return cnt;
+    };
+    require(tickChunks() == 1, "S5A-P1-10: tick 1 after 0.5f ack sends 1 chunk");
+    require(tickChunks() == 0, "S5A-P1-10: tick 2 accumulates 0.5f (< 1.0) -> 0 chunks");
+    require(tickChunks() == 1,
+            "S5A-P1-10: tick 3 accumulates 1.0f and pipelines 2nd batch without ack");
+    // Ensure chunkBatchStartId was used (suppress unused warning).
+    (void)chunkBatchStartId;
+  }
+
+  // 3. S5A-P1-11: spectator visibility per viewer + camera-is-self check.
+  {
+    World world;
+    loadFloor(world, 0, 0, 0, 0, 63);
+    std::vector<Session *> peers;
+    auto peerProvider = [&]() { return peers; };
+
+    ServerOptions oA;
+    oA.spawn = {4.5, 64.0, 4.5};
+    oA.chunks = {{0, 0}};
+    oA.playerId = 7111;
+    oA.spawnPlayerEntity = true;
+    oA.peerSessions = peerProvider;
+
+    ServerOptions oB = oA;
+    oB.spawn = {6.5, 64.0, 4.5};
+    oB.playerId = 7112;
+
+    Session viewer(world, data, oA);
+    Session target(world, data, oB);
+    peers = {&viewer, &target};
+    joinToPlay(viewer, data, "SpecViewer");
+    joinToPlay(target, data, "SpecTarget");
+    viewer.setGameMode(0); // Survival
+    target.setGameMode(3); // Spectator
+    viewer.broadcastEntities();
+    (void)drainPackets(viewer);
+
+    // Non-spectator viewer must NOT see spectator target.
+    viewer.broadcastEntities();
+    bool sawSpawnForSurvival = false;
+    for (const auto &p : drainPackets(viewer)) {
+      if (p.id == addEntityId) {
+        Reader r(p.payload);
+        if (r.varInt() == 7112)
+          sawSpawnForSurvival = true;
+      }
+    }
+    require(!sawSpawnForSurvival,
+            "S5A-P1-11: non-spectator viewer must not see spectator target");
+
+    // Spectator viewer DOES see spectator target whose camera is self.
+    viewer.setGameMode(3);
+    (void)drainPackets(viewer);
+    viewer.broadcastEntities();
+    bool sawSpawnForSpectator = false;
+    for (const auto &p : drainPackets(viewer)) {
+      if (p.id == addEntityId) {
+        Reader r(p.payload);
+        if (r.varInt() == 7112)
+          sawSpawnForSpectator = true;
+      }
+    }
+    require(sawSpawnForSpectator,
+            "S5A-P1-11: spectator viewer sees spectator target with camera==self");
+
+    // When target spectates another entity (camera != self), spectator viewer hides target!
+    target.sendSetCamera(99999);
+    viewer.broadcastEntities();
+    bool sawRemoveWhenSpectatingOther = false;
+    for (const auto &p : drainPackets(viewer)) {
+      if (p.id == removeEntitiesId) {
+        Reader r(p.payload);
+        const int n = r.varInt();
+        for (int i = 0; i < n; ++i)
+          if (r.varInt() == 7112)
+            sawRemoveWhenSpectatingOther = true;
+      }
+    }
+    require(sawRemoveWhenSpectatingOther,
+            "S5A-P1-11: spectator target viewing non-self camera hidden from spectator viewer");
+  }
+
+  // 4. S5A-P1-13, S5B-P1-11 & S5A-P1-14: world border, spawn protection,
+  // GameMasterBlock break permission, and spectator useItemOn gating.
+  {
+    World world;
+    loadFloor(world, -1, 1, -1, 1, 63);
+    world.setWorldSpawn({0, 64, 0});
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(12.0); // [-6, 6)
+
+    world.setBlock({1, 64, 0}, Blocks::DIRT.defaultState(), 2);           // inside spawn protection
+    world.setBlock({5, 64, 0}, Blocks::COMMAND_BLOCK.defaultState(), 2);  // outside spawn prot, inside border
+    world.setBlock({7, 64, 0}, Blocks::DIRT.defaultState(), 2);           // outside border
+    world.setBlock({4, 64, 2},
+                   Blocks::LEVER.defaultState().with("face", "floor"), 2); // outside spawn prot
+    world.setBlock({4, 64, 3}, Blocks::CHEST.defaultState(), 2);          // outside spawn prot
+
+    bool hasOps = true;
+    bool isOp = false;
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 0.5};
+    opts.chunks = {{-1, -1}, {-1, 0}, {0, -1}, {0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    opts.playerId = 7120;
+    opts.spawnPlayerEntity = true;
+    opts.commandPermissionLevel = 0;
+    opts.spawnProtectionRadius = 2;
+    opts.hasOperators = [&]() { return hasOps; };
+    opts.isOperatorSession = [&](const Session &) { return isOp; };
+
+    Session session(world, data, opts);
+    joinToPlay(session, data, "GuardTester");
+    session.setGameMode(1); // Creative, perm 0
+    (void)drainPackets(session);
+
+    auto sendBreak = [&](Pos p, int seq) {
+      Writer a;
+      a.varInt(0);
+      a.position(p);
+      a.u8(1);
+      a.varInt(seq);
+      session.receive(
+          frame(data.packet("play", "serverbound", "player_action"), a.data));
+    };
+    auto sendUse = [&](Pos p, int seq) {
+      Writer u;
+      u.varInt(0);
+      u.position(p);
+      u.varInt(1);
+      u.f32(0.5f);
+      u.f32(0.5f);
+      u.f32(0.5f);
+      u.bool_(false);
+      u.bool_(false);
+      u.varInt(seq);
+      session.receive(
+          frame(data.packet("play", "serverbound", "use_item_on"), u.data));
+    };
+
+    // Outside world border -> blocked.
+    sendBreak({7, 64, 0}, 1);
+    require(world.getBlock({7, 64, 0}).is(Blocks::DIRT),
+            "S5A-P1-13: cannot break block outside world border");
+
+    // Inside spawn protection for non-OP -> blocked; OP -> allowed.
+    sendBreak({1, 64, 0}, 2);
+    require(world.getBlock({1, 64, 0}).is(Blocks::DIRT),
+            "S5A-P1-13: non-OP cannot break block inside spawn protection");
+    isOp = true;
+    sendBreak({1, 64, 0}, 3);
+    require(world.getBlock({1, 64, 0}).isAir(),
+            "S5A-P1-13: OP can break block inside spawn protection");
+
+    // GameMasterBlock: non-OP creative cannot break command_block; OP creative can.
+    sendBreak({5, 64, 0}, 4);
+    require(world.getBlock({5, 64, 0}).is(Blocks::COMMAND_BLOCK),
+            "S5B-P1-11: perm 0 creative cannot break command_block");
+    session.setCommandPermissionLevel(2);
+    sendBreak({5, 64, 0}, 5);
+    require(world.getBlock({5, 64, 0}).isAir(),
+            "S5B-P1-11: perm 2 creative can break command_block");
+
+    // S5A-P1-14: Spectator cannot toggle lever, but CAN open chest!
+    session.setGameMode(3);
+    (void)drainPackets(session);
+    sendUse({4, 64, 2}, 6);
+    require(world.getBlock({4, 64, 2}).getView("powered") == "false",
+            "S5A-P1-14: spectator useItemOn must not toggle lever");
+    sendUse({4, 64, 3}, 7);
+    require(session.openContainerId() > 0,
+            "S5A-P1-14: spectator useItemOn opens container menu (chest)");
+  }
+
+  // 5. S5A-P1-17 + Hardcore Respawn: lastDeathLocation, worldSpawn in set_default_spawn_position,
+  // dataToKeep from respawn reason (0 death / 3 End exit), and hardcore spectator switch.
+  {
+    World world;
+    loadFloor(world, 0, 1, 0, 1, 63);
+    world.setWorldSpawn({12, 64, 14});
+    world.setWorldSpawnRotation(90.0f, 5.0f);
+    world.rules.keepInventory = true; // Must NOT force dataToKeep=1 on death!
+
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 4.5};
+    opts.chunks = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    opts.playerId = 7130;
+    opts.spawnPlayerEntity = true;
+    opts.hardcore = true;
+
+    Session session(world, data, opts);
+    // Verify hardcore bit in initial login packet.
+    {
+      Writer hs;
+      hs.varInt(775);
+      hs.string("localhost");
+      hs.i16(25565);
+      hs.varInt(2);
+      session.receive(frame(0, hs.data));
+      Writer hello;
+      hello.string("HardcoreHero");
+      hello.raw(Uuid{});
+      session.receive(frame(0, hello.data));
+      (void)drainPackets(session);
+      session.receive(frame(3, {}));
+      (void)drainPackets(session);
+      Writer kp;
+      kp.varInt(0);
+      session.receive(frame(
+          data.packet("configuration", "serverbound", "select_known_packs"),
+          kp.data));
+      (void)drainPackets(session);
+      session.receive(frame(
+          data.packet("configuration", "serverbound", "finish_configuration"),
+          {}));
+      const int loginId = data.packet("play", "clientbound", "login");
+      bool sawHardcoreLogin = false;
+      for (const auto &p : drainPackets(session)) {
+        if (p.id == loginId) {
+          Reader r(p.payload);
+          (void)r.i32();
+          sawHardcoreLogin = r.bool_();
+        }
+      }
+      require(sawHardcoreLogin, "Hardcore flag sent in play/login packet");
+      Writer tp;
+      tp.varInt(1);
+      session.receive(frame(
+          data.packet("play", "serverbound", "accept_teleportation"), tp.data));
+      (void)drainPackets(session);
+    }
+
+    session.setGameMode(0);
+    auto sp = session.playerEntity();
+    sp->setPos({6.5, 64.0, 7.5});
+    sp->respawnPos = Pos{3, 64, 3};
+    sp->respawnForced = true;
+    DamageSource lethal;
+    lethal.kind = DamageKind::GenericKill;
+    lethal.bypassesInvulnerability = true;
+    require(sp->hurtServer(world, lethal, 100.0f), "hardcore player killed");
+    (void)drainPackets(session);
+
+    Writer cc;
+    cc.varInt(0); // PERFORM_RESPAWN
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+    const auto respawnPkts = drainPackets(session);
+    bool verifiedRespawn = false;
+    bool verifiedWorldSpawn = false;
+    for (const auto &p : respawnPkts) {
+      if (p.id == respawnId) {
+        Reader r(p.payload);
+        (void)r.varInt();  // dimType
+        (void)r.string();  // dimId
+        (void)r.i64();     // hashedSeed
+        (void)r.u8();      // gameMode
+        (void)r.u8();      // prevGameMode
+        (void)r.bool_();   // isDebug
+        (void)r.bool_();   // isFlat
+        const bool hasDeath = r.bool_();
+        require(hasDeath, "S5A-P1-17: respawn includes lastDeathLocation");
+        const std::string deathDim = r.string();
+        const Pos deathPos = r.position();
+        require(deathDim == "minecraft:overworld" &&
+                    deathPos == Pos{6, 64, 7},
+                "S5A-P1-17: lastDeathLocation matches death coords");
+        (void)r.varInt();  // portalCooldown
+        (void)r.varInt();  // seaLevel
+        const std::uint8_t keepData = r.u8();
+        require(keepData == 0,
+                "S5A-P1-17: death respawn sets dataToKeep=0 regardless of keepInventory");
+        verifiedRespawn = true;
+      } else if (p.id == setDefaultSpawnId) {
+        Reader r(p.payload);
+        const std::string dim = r.string();
+        const Pos wsPos = r.position();
+        const float wsYaw = r.f32();
+        const float wsPitch = r.f32();
+        require(dim == "minecraft:overworld" && wsPos == Pos{12, 64, 14} &&
+                    std::abs(wsYaw - 90.0f) < 1e-4f &&
+                    std::abs(wsPitch - 5.0f) < 1e-4f,
+                "S5A-P1-17: set_default_spawn_position sends worldSpawn, not personal respawn pos");
+        verifiedWorldSpawn = true;
+      }
+    }
+    require(verifiedRespawn && verifiedWorldSpawn,
+            "S5A-P1-17: verified respawn and set_default_spawn_position packets");
+    require(session.gameMode() == 3 && sp->isSpectator(),
+            "Hardcore death respawn switches player to Spectator");
+    require(!world.rules.spectatorsGenerateChunks,
+            "Hardcore death respawn disables spectatorsGenerateChunks gamerule");
+
+    // End exit respawn (wonGame=true) sends dataToKeep=3 (KEEP_ALL_DATA).
+    sp->wonGame = true;
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+    bool verifiedEndExitKeep = false;
+    for (const auto &p : drainPackets(session)) {
+      if (p.id == respawnId) {
+        Reader r(p.payload);
+        (void)r.varInt();
+        (void)r.string();
+        (void)r.i64();
+        (void)r.u8();
+        (void)r.u8();
+        (void)r.bool_();
+        (void)r.bool_();
+        if (r.bool_()) {
+          (void)r.string();
+          (void)r.position();
+        }
+        (void)r.varInt();
+        (void)r.varInt();
+        require(r.u8() == 3,
+                "S5A-P1-17: End exit respawn sets dataToKeep=3");
+        verifiedEndExitKeep = true;
+      }
+    }
+    require(verifiedEndExitKeep, "S5A-P1-17: End exit respawn packet verified");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -956,6 +1411,7 @@ int main(int argc, char **argv) {
   testLoginConfigAndCustomClock(data, assetsDir, scratchDir);
   testMonotonicInventoryStateId(data);
   testSyncHelpersSpectatePlacementAndAntiflight(data);
+  testBatch3SessionSyncFixes(data);
 
   std::filesystem::remove_all(scratchDir);
   std::cout << "ALL batch6_session_sync checks PASSED.\n";

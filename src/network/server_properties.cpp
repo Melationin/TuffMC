@@ -668,6 +668,25 @@ ServerProperties ServerProperties::fromRawMap(
     } else if (k == "enforce-secure-profile") {
       if (auto b = parseBool(v))
         props.enforceSecureProfile = *b;
+    } else if (k == "hardcore") {
+      if (auto b = parseBool(v))
+        props.hardcore = *b;
+    } else if (k == "broadcast-console-to-ops") {
+      if (auto b = parseBool(v))
+        props.broadcastConsoleToOps = *b;
+    } else if (k == "max-world-size") {
+      if (auto n = parseInt(v))
+        props.maxWorldSize = std::clamp(*n, 1, 29999984);
+    } else if (k == "pause-when-empty-seconds") {
+      if (auto n = parseInt(v))
+        props.pauseWhenEmptySeconds = *n;
+    } else if (k == "accepts-transfers") {
+      if (auto b = parseBool(v))
+        props.acceptsTransfers = *b;
+    } else if (k == "initial-enabled-packs") {
+      props.initialEnabledPacks = v;
+    } else if (k == "initial-disabled-packs") {
+      props.initialDisabledPacks = v;
     } else {
       props.extraProperties[k] = v;
     }
@@ -677,7 +696,9 @@ ServerProperties ServerProperties::fromRawMap(
 
 std::map<std::string, std::string> ServerProperties::toRawMap() const {
   std::map<std::string, std::string> out = extraProperties;
+  out["accepts-transfers"] = acceptsTransfers ? "true" : "false";
   out["allow-flight"] = allowFlight ? "true" : "false";
+  out["broadcast-console-to-ops"] = broadcastConsoleToOps ? "true" : "false";
   out["difficulty"] = std::string(propDifficultyName(difficulty));
   out["enable-command-block"] = enableCommandBlock ? "true" : "false";
   out["enforce-secure-profile"] = enforceSecureProfile ? "true" : "false";
@@ -685,15 +706,20 @@ std::map<std::string, std::string> ServerProperties::toRawMap() const {
   out["function-permission-level"] =
       std::to_string(std::clamp(functionPermissionLevel, 1, 4));
   out["gamemode"] = std::string(gameModeName(gamemode));
+  out["hardcore"] = hardcore ? "true" : "false";
+  out["initial-disabled-packs"] = initialDisabledPacks;
+  out["initial-enabled-packs"] = initialEnabledPacks;
   out["level-name"] = levelName.empty() ? std::string("world") : levelName;
   out["level-seed"] = levelSeed;
   out["max-players"] = std::to_string(std::max(0, maxPlayers));
+  out["max-world-size"] = std::to_string(std::clamp(maxWorldSize, 1, 29999984));
   out["motd"] = motd;
   out["network-compression-threshold"] =
       std::to_string(networkCompressionThreshold);
   out["online-mode"] = onlineMode ? "true" : "false";
   out["op-permission-level"] =
       std::to_string(std::clamp(opPermissionLevel, 0, 4));
+  out["pause-when-empty-seconds"] = std::to_string(pauseWhenEmptySeconds);
   out["pvp"] = pvp ? "true" : "false";
   out["server-ip"] = serverIp;
   out["server-port"] = std::to_string(std::clamp(serverPort, 0, 65535));
@@ -924,6 +950,32 @@ std::optional<std::int64_t> ServerProperties::parseLevelSeed(
 
 std::optional<std::int64_t> ServerProperties::parsedLevelSeed() const {
   return parseLevelSeed(levelSeed);
+}
+
+std::vector<std::string> ServerProperties::splitPackList(std::string_view csv) {
+  std::vector<std::string> result;
+  std::size_t pos = 0;
+  while (pos <= csv.size()) {
+    const std::size_t comma = csv.find(',', pos);
+    const std::string_view token =
+        comma == std::string_view::npos ? csv.substr(pos)
+                                        : csv.substr(pos, comma - pos);
+    const std::string trimmed = trimAscii(token);
+    if (!trimmed.empty())
+      result.push_back(trimmed);
+    if (comma == std::string_view::npos)
+      break;
+    pos = comma + 1;
+  }
+  return result;
+}
+
+std::vector<std::string> ServerProperties::parsedInitialEnabledPacks() const {
+  return splitPackList(initialEnabledPacks);
+}
+
+std::vector<std::string> ServerProperties::parsedInitialDisabledPacks() const {
+  return splitPackList(initialDisabledPacks);
 }
 
 const std::vector<std::string_view> &ServerProperties::knownVanillaKeys() {

@@ -45,6 +45,13 @@ struct ServerProperties {
   int functionPermissionLevel = 2;
   int opPermissionLevel = 4;
   bool enforceSecureProfile = true;
+  bool hardcore = false;
+  bool broadcastConsoleToOps = true;
+  int maxWorldSize = 29999984;
+  int pauseWhenEmptySeconds = 60;
+  bool acceptsTransfers = false;
+  std::string initialEnabledPacks = "vanilla";
+  std::string initialDisabledPacks;
 
   /// 未在以上显式字段中建模的其他键值对，用于在读入后写回时无损保留。
   std::map<std::string, std::string> extraProperties;
@@ -83,6 +90,11 @@ struct ServerProperties {
 
   /// 按 Java `WorldOptions.parseSeed` 规则解析 `level-seed`（空串返回 `std::nullopt`）。
   std::optional<std::int64_t> parsedLevelSeed() const;
+
+  /// 按 `DedicatedServerProperties.COMMA_SPLITTER` 拆分逗号分隔的数据包 ID 列表（去除首尾空白并忽略空项）。
+  static std::vector<std::string> splitPackList(std::string_view csv);
+  std::vector<std::string> parsedInitialEnabledPacks() const;
+  std::vector<std::string> parsedInitialDisabledPacks() const;
 
   /// 返回 26.1 原版 `server.properties` 全部已知键集合。
   static const std::vector<std::string_view> &knownVanillaKeys();

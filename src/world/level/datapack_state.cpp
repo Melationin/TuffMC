@@ -21,10 +21,13 @@ bool DataPackState::isFeaturePack(std::string_view id) const noexcept {
 void DataPackState::discoverNewPacks() {
   if (!discoverPacks)
     return;
+  // Aligns with 26.1 PackRepository.reload() + DataPackCommand.list*Packs:
+  // discovering new packs refreshes the available/unselected discovery view
+  // WITHOUT mutating the currently enabled/selected pack list.
   const auto available = discoverPacks();
   for (const std::string &pack : available) {
     if (!isDisabled(pack) && !isEnabled(pack))
-      enabledPacks.push_back(pack);
+      disabledPacks.push_back(pack);
   }
 }
 

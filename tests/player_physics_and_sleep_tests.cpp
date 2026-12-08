@@ -678,15 +678,15 @@ void testAuthoritativeMovementValidation(const ProtocolData &data) {
   }
   sp->setSharedFlag(Entity::kFlagFallFlying, false);
 
-  // 4g. Creative mode skips block collision and allows up to 300.0, rejects >300.0.
+  // 4g. Creative mode skips block collision and uses Vanilla's 100.0 threshold (S5A-P1-7).
   session.setGameMode(1);
   (void)drainPackets(session);
-  sendMovePos(session, data, {10.5, 64.0, 4.5}, true); // dx=15 (225 <= 300) into/past wall
-  require(std::abs(sp->position.x - 10.5) < 1e-6,
-          "creative move distSq=225 <= 300 accepted");
-  sendMovePos(session, data, {-10.5, 64.0, 4.5}, true); // dx=-21 (441 > 300)
-  require(std::abs(sp->position.x - 10.5) < 1e-6,
-          "creative extreme speed > 300 rejected");
+  sendMovePos(session, data, {4.5, 64.0, 4.5}, true); // dx=9 (81 <= 100) into/past wall
+  require(std::abs(sp->position.x - 4.5) < 1e-6,
+          "creative move distSq=81 <= 100 accepted");
+  sendMovePos(session, data, {19.5, 64.0, 4.5}, true); // dx=15 (225 > 100)
+  require(std::abs(sp->position.x - 4.5) < 1e-6,
+          "creative speed > 100 rejected per Vanilla 26.1");
   {
     Vec3 tpPos{};
     auto tpId = findLastTeleportId(drainPackets(session), playerPosId, tpPos);
@@ -694,7 +694,7 @@ void testAuthoritativeMovementValidation(const ProtocolData &data) {
     ackTeleport(session, data, *tpId);
   }
 
-  // 4h. NaN and out-of-world coordinates disconnect session.
+  // 4h. NaN disconnects session; finite out-of-range coordinates clamp (S5A-P1-7).
   {
     ServerOptions optsBad = opts;
     optsBad.playerId = 5202;
@@ -707,9 +707,9 @@ void testAuthoritativeMovementValidation(const ProtocolData &data) {
     optsBad.playerId = 5203;
     Session oobSession(world, data, optsBad);
     joinPlayer(oobSession, data, "OobMover");
-    sendMovePos(oobSession, data, {30000000.0, 64.0, 4.5}, true);
-    require(oobSession.closed(),
-            "out-of-world movement (>29999984) disconnects session");
+    sendMovePos(oobSession, data, {30000001.0, 64.0, 4.5}, true);
+    require(!oobSession.closed(),
+            "finite out-of-world movement clamps instead of disconnecting");
   }
 }
 

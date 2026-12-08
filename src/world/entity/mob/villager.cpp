@@ -176,6 +176,7 @@ void AbstractVillager::clearInventory() {
 void AbstractVillager::notifyTrade(World &world, MerchantOffer &offer,
                                    ServerPlayer *player) {
   offer.increaseUses();
+  ++offersRevision_;
   rewardTradeXp(world, offer, player);
 }
 
@@ -247,6 +248,7 @@ void AbstractVillager::readAdditionalSaveData(const nbt::Tag &compound) {
   } else {
     offers_.offers.clear();
   }
+  ++offersRevision_;
   clearInventory();
   if (const nbt::Tag *inv = entity_nbt::field(compound, "Inventory")) {
     if (inv->isList()) {
@@ -497,6 +499,7 @@ void Villager::validatePois(World &world) {
       villagerLevel() <= 1) {
     setProfession(VillagerProfessionId::None);
     offers_.offers.clear();
+    ++offersRevision_;
   }
 }
 
@@ -533,6 +536,7 @@ void Villager::catchUpDemand(World &world) {
     for (MerchantOffer &offer : offers_.offers) {
       offer.resetUses();
     }
+    ++offersRevision_;
   }
   for (int i = 0; i < missedUpdates; ++i) {
     updateDemand(world);
@@ -544,6 +548,7 @@ void Villager::updateDemand(World &world) {
   for (MerchantOffer &offer : offers_.offers) {
     offer.updateDemand();
   }
+  ++offersRevision_;
 }
 
 void Villager::resetNumberOfRestocks(World &world) {
@@ -572,6 +577,7 @@ void Villager::restock(World &world) {
   for (MerchantOffer &offer : offers_.offers) {
     offer.resetUses();
   }
+  ++offersRevision_;
   lastRestockGameTime_ = world.gameTime();
   ++numberOfRestocksToday_;
 }
@@ -598,12 +604,14 @@ void Villager::updateSpecialPrices(const ServerPlayer &player) {
       offer.addToSpecialPriceDiff(-std::max(costReduction, 1));
     }
   }
+  ++offersRevision_;
 }
 
 void Villager::resetSpecialPrices() {
   for (MerchantOffer &offer : offers_.offers) {
     offer.resetSpecialPriceDiff();
   }
+  ++offersRevision_;
 }
 
 void Villager::setTradingPlayer(std::shared_ptr<ServerPlayer> player) {
@@ -630,6 +638,7 @@ void Villager::updateTrades(World &world) {
   populateVillagerOffersForLevel(prof, static_cast<VillagerTypeId>(data.type),
                                  data.level, offers_, world.random, &world,
                                  blockPosition());
+  ++offersRevision_;
 }
 
 bool Villager::shouldIncreaseLevel() const {

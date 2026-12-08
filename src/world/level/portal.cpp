@@ -355,15 +355,12 @@ FoundRectangle getLargestRectangleAround(Pos center, BlockAxis axis1,
 }
 
 bool PortalShape::isEmptyBlock(const World &world, const BlockState &state) {
-  if (state.isAir() || state.is(Blocks::FIRE) || state.is(Blocks::SOUL_FIRE) ||
-      state.is(Blocks::NETHER_PORTAL)) {
-    return true;
-  }
-  if (const auto tagged = world.hasBlockTag(state, "minecraft:fire");
-      tagged.has_value() && *tagged) {
-    return true;
-  }
-  return false;
+  // Matches 26.1 PortalShape.isEmpty (PortalShape.java:181-183):
+  // air, nether_portal, or any block in #minecraft:fire (respecting datapack overrides).
+  return state.isAir() || state.is(Blocks::NETHER_PORTAL) ||
+         world.tagBundle()
+             .blocks.contains("minecraft:fire", state.block().index())
+             .value_or(false);
 }
 
 bool PortalShape::isFrameBlock(const BlockState &state) {

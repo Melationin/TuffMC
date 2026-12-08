@@ -1,6 +1,7 @@
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/progression_sync.hpp"
 #include "tuff/network/session_progression.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/map_data.hpp"
 
 #include <algorithm>
@@ -32,17 +33,53 @@ void consumeCraftingIngredients(std::span<ItemStack> grid,
   }
 }
 
+bool isSpecialCraftingRecipe(const CraftingRecipeMatch &match) noexcept {
+  if (match.repairSpecial)
+    return true;
+  switch (match.kind) {
+  case RecipeKind::CraftingRepairItem:
+  case RecipeKind::CraftingDecoratedPot:
+  case RecipeKind::CraftingSpecialBannerDuplicate:
+  case RecipeKind::CraftingSpecialBookCloning:
+  case RecipeKind::CraftingSpecialFireworkRocket:
+  case RecipeKind::CraftingSpecialFireworkStar:
+  case RecipeKind::CraftingSpecialFireworkStarFade:
+  case RecipeKind::CraftingSpecialMapExtending:
+  case RecipeKind::CraftingSpecialShieldDecoration:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// CraftingMenu.java:62 + RecipeCraftingHolder.java:29-35:
+// Enforce doLimitedCrafting gamerule for non-special crafting recipes.
+bool isCraftingRecipeAllowed(const CraftingRecipeMatch &match,
+                             const World *world,
+                             const SessionProgression *progression) {
+  if (!world || !world->rules.limitedCrafting)
+    return true;
+  if (isSpecialCraftingRecipe(match))
+    return true;
+  return progression != nullptr &&
+         progression->recipeBook().contains(match.recipeId);
+}
+
 } // namespace
 
 void Session::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
     std::span<const ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
     auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
+    if (match && !isCraftingRecipeAllowed(*match, world_, progression_))
+      match.reset();
     openContainer_->craftingSlots[0] =
         match ? std::move(match->result) : ItemStack{};
     return;
   }
   auto match = defaultRecipeRegistry().matchCrafting(2, 2, craftingGrid_, world_);
+  if (match && !isCraftingRecipeAllowed(*match, world_, progression_))
+    match.reset();
   craftingOutput_ = match ? std::move(match->result) : ItemStack{};
 }
 
@@ -160,8 +197,10 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
   const int gridSize = ctx.isCraftingMenu ? 3 : 2;
   auto match = defaultRecipeRegistry().matchCrafting(gridSize, gridSize, grid,
                                                      world_);
-  if (!match || match->result.empty())
+  if (!match || match->result.empty() ||
+      !isCraftingRecipeAllowed(*match, world_, progression_)) {
     return std::nullopt;
+  }
   if (world_ && match->result.is(Items::FILLED_MAP))
     applyMapPostProcessing(*world_, match->result);
   consumeCraftingIngredients(
@@ -202,8 +241,26 @@ void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
                              chunkCoord(position_.z))) {
     return;
   }
-  if (auto crafted = performOneCraft(ctx))
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*crafted));
+  auto crafted = performOneCraft(ctx);
+  if (!crafted || crafted->empty())
+    return;
+  const ItemStack first = *crafted;
+  world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*crafted));
+  // AbstractContainerMenu.java:531-541: Ctrl+Q (button 1) repeats while the
+  // refreshed crafting output remains the same item/components.
+  if (ctx.throwButtonNum != 1)
+    return;
+  constexpr int kMaxThrowBatches = 128;
+  for (int iter = 1; iter < kMaxThrowBatches && canTakeFromMenuSlot(ctx, 0);
+       ++iter) {
+    const ItemStack nextPreview = getMenuSlot(ctx, 0);
+    if (nextPreview.empty() || !nextPreview.isSameItemSameComponents(first))
+      break;
+    auto nextCrafted = performOneCraft(ctx);
+    if (!nextCrafted || nextCrafted->empty())
+      break;
+    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*nextCrafted));
+  }
 }
 
 void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
@@ -212,18 +269,31 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
     std::optional<ItemStack> expected;
     while (canTakeFromMenuSlot(ctx, 0)) {
       const ItemStack preview = getMenuSlot(ctx, 0);
+      if (preview.empty())
+        break;
       if (expected && !preview.isSameItemSameComponents(*expected))
         break;
-      if (spaceForMenuStackInRange(ctx, preview, 9, 45) < preview.count)
+      // InventoryMenu.java:115-163: partial fit (>= 1 item) still crafts and
+      // drops any leftover remainder of that craft batch at the player.
+      if (spaceForMenuStackInRange(ctx, preview, 9, 45) == 0)
         break;
       auto crafted = performOneCraft(ctx);
-      if (!crafted)
+      if (!crafted || crafted->empty())
         break;
       if (!expected)
         expected = preview;
       insertMenuRange(ctx, *crafted, 9, 45, /*reverse=*/true);
-      if (!crafted->empty())
-        returnItemToInventory(std::move(*crafted));
+      if (!crafted->empty()) {
+        if (world_ && world_->isChunkLoaded(chunkCoord(position_.x),
+                                            chunkCoord(position_.z))) {
+          if (playerEntity_)
+            playerEntity_->drop(*world_, *crafted, false, false);
+          else
+            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, *crafted);
+        } else {
+          unreturnedOverflowItems_.push_back(std::move(*crafted));
+        }
+      }
     }
     return;
   }
@@ -232,22 +302,26 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
     setMenuSlot(ctx, slotNum, moving);
     return;
   }
-  // Try equipping into an empty compatible armor slot first.
+  // InventoryMenu.java:129-148: equip humanoid armor into empty armor slot,
+  // else equip offhand-equippable item (e.g. shield) into empty offhand slot 45,
+  // else move between main inventory (9..35) and hotbar (36..44).
+  bool movedToArmor = false;
   for (int a = 5; a <= 8 && !moving.empty(); ++a) {
     if (getMenuSlot(ctx, a).empty() && canPlaceInMenuSlot(ctx, a, moving)) {
-      ItemStack one = moving;
-      one.count = 1;
-      setMenuSlot(ctx, a, std::move(one));
-      --moving.count;
-      if (moving.count <= 0)
-        moving = {};
+      insertMenuRange(ctx, moving, a, a + 1);
+      movedToArmor = true;
+      break;
     }
   }
-  if (!moving.empty()) {
-    if (slotNum < 36)
+  if (!movedToArmor) {
+    if (itemEquipmentSlot(moving) == EquipSlotKind::OffHand &&
+        getMenuSlot(ctx, 45).empty()) {
+      insertMenuRange(ctx, moving, 45, 46);
+    } else if (slotNum < 36) {
       insertMenuRange(ctx, moving, 36, 45);
-    else
+    } else {
       insertMenuRange(ctx, moving, 9, 36);
+    }
   }
   setMenuSlot(ctx, slotNum, moving);
 }
@@ -259,8 +333,10 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
     std::span<ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
     while (canTakeFromMenuSlot(ctx, 0)) {
       auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
-      if (!match || match->result.empty())
+      if (!match || match->result.empty() ||
+          !isCraftingRecipeAllowed(*match, world_, progression_)) {
         break;
+      }
       const ItemStack &preview = match->result;
       if (expected && !preview.isSameItemSameComponents(*expected))
         break;
