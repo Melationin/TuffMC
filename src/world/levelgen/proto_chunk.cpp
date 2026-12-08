@@ -138,7 +138,7 @@ std::optional<BlockState> ProtoChunk::setBlockState(int x, int y, int z,
     return defaultState("void_air");
   ProtoChunkSection &sec =
       BaseChunk::sections[static_cast<std::size_t>(sectionIndex(y))];
-  if (sec.hasOnlyAir() && state.isAir())
+  if (sec.hasOnlyAir() && state.is(Blocks::AIR))
     return state;
   const int lx = x & 15;
   const int ly = y & 15;
@@ -1175,7 +1175,7 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
     if (srcSec.blockStates) {
       const auto &bs = *srcSec.blockStates;
       if (bs.bitsPerEntry == 0) {
-        if (!bs.palette.empty() && !bs.palette[0].state.isAir()) {
+        if (!bs.palette.empty() && !bs.palette[0].state.is(Blocks::AIR)) {
           for (int ly = 0; ly < 16; ++ly) {
             for (int lz = 0; lz < 16; ++lz) {
               for (int lx = 0; lx < 16; ++lx)
@@ -1192,7 +1192,7 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
             return std::nullopt;
           }
           const BlockState &st = bs.palette[palIdx].state;
-          if (!st.isAir()) {
+          if (!st.is(Blocks::AIR)) {
             const int lx = static_cast<int>(cell & 15u);
             const int lz = static_cast<int>((cell >> 4u) & 15u);
             const int ly = static_cast<int>((cell >> 8u) & 15u);

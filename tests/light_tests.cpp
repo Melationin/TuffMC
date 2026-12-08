@@ -3563,6 +3563,221 @@ void initialSkylightSkipsAllAirSectionBelowBottomSlab() {
   }
 }
 
+void gameplayLightReadsBelowBuildLimitAndPadding() {
+  // S4D-P2-1 (Java 26.1 LevelLightEngine.java:148-165,
+  // SkyLightSectionStorage.java:24-48): gameplay light queries must read the
+  // padding light section below minY ([minY - 16, minY - 1]) with skylight
+  // inheritance and stored/propagated blocklight, return 0 below minY - 16
+  // (y = minY - 17), and preserve skylight 15 above maxY without altering
+  // block build-height isLoaded(pos).
+  auto setNibble = [](std::array<std::uint8_t, 2048> &layer, int lx, int ly,
+                      int lz, std::uint8_t val) {
+    const std::size_t idx = lightIndex(lx, ly, lz);
+    std::uint8_t &b = layer[idx >> 1];
+    if (idx & 1u)
+      b = static_cast<std::uint8_t>((b & 0x0Fu) | ((val & 0x0Fu) << 4));
+    else
+      b = static_cast<std::uint8_t>((b & 0xF0u) | (val & 0x0Fu));
+  };
+
+  // 1) Live LightService in default Overworld (minY = -64, maxY = 320).
+  {
+    World world;
+    const int minY = world.minY();
+    const int maxY = world.maxY();
+    world.loadChunk(0, 0);
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    world.enableLighting(opts);
+    require(world.lightService() != nullptr &&
+                world.lightService()->waitIdleForTesting(),
+            "S4D-P2-1: open-sky Overworld lighting settles");
+    world.drainLightPublications();
+
+    // Open sky at y = minY - 1 (-65) and y = minY - 16 (-80) inherits skylight 15.
+    for (int y : {minY - 1, minY - 16}) {
+      const Pos p{4, y, 4};
+      require(!world.isLoaded(p),
+              "S4D-P2-1: World::isLoaded(Pos) stays false below minY");
+      require(world.skyBrightness(p) == std::optional<int>{15},
+              "S4D-P2-1: open-sky skyBrightness is 15 in bottom light section");
+      require(world.blockBrightness(p) == std::optional<int>{0},
+              "S4D-P2-1: open-sky blockBrightness is 0 in bottom light section");
+      require(world.rawBrightness(p) == std::optional<int>{15},
+              "S4D-P2-1: open-sky rawBrightness is 15 in bottom light section");
+      require(world.getBrightness(p, 0) == 15 &&
+                  world.getBrightness(p, 10) == 5,
+              "S4D-P2-1: World::getBrightness inherits skylight and applies skyDarken below minY");
+      require(world.maxLocalRawBrightness(p, 0) == 15 &&
+                  world.maxLocalRawBrightness(p, 10) == 5,
+              "S4D-P2-1: maxLocalRawBrightness inherits skylight below minY");
+      require(world.canSeeSky(p),
+              "S4D-P2-1: canSeeSky is true under open sky in bottom light section");
+    }
+
+    // Below the bottom light section (y = minY - 17 = -81): all light reads return 0.
+    {
+      const Pos tooLow{4, minY - 17, 4};
+      require(world.skyBrightness(tooLow) == std::optional<int>{0} &&
+                  world.blockBrightness(tooLow) == std::optional<int>{0} &&
+                  world.rawBrightness(tooLow) == std::optional<int>{0} &&
+                  world.getBrightness(tooLow, 0) == 0 &&
+                  world.maxLocalRawBrightness(tooLow, 0) == 0 &&
+                  !world.canSeeSky(tooLow),
+              "S4D-P2-1: y = minY - 17 returns 0 across all gameplay light queries");
+    }
+
+    // Above build limit (y = maxY and y = maxY + 16): skylight remains 15.
+    for (int y : {maxY, maxY + 16}) {
+      const Pos above{4, y, 4};
+      require(!world.isLoaded(above),
+              "S4D-P2-1: World::isLoaded(Pos) stays false above maxY");
+      require(world.skyBrightness(above) == std::optional<int>{15} &&
+                  world.rawBrightness(above) == std::optional<int>{15} &&
+                  world.getBrightness(above, 0) == 15 &&
+                  world.getBrightness(above, 6) == 9 &&
+                  world.maxLocalRawBrightness(above, 0) == 15 &&
+                  world.canSeeSky(above),
+              "S4D-P2-1: sky light remains 15 above build limit");
+    }
+
+    // Roof at y = minY with a lit lamp at (8, minY, 8) and another at (8, maxY - 1, 8):
+    // skylight below roof drops to 0 while blocklight propagates into bottom/top padding.
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.rawSetBlock({x, minY, z}, Blocks::STONE.defaultState());
+    const BlockState litLamp =
+        Blocks::REDSTONE_LAMP.defaultState().with("lit", "true");
+    world.rawSetBlock({8, minY, 8}, litLamp);
+    world.rawSetBlock({8, maxY - 1, 8}, litLamp);
+    require(world.lightService()->waitIdleForTesting(),
+            "S4D-P2-1: roofed + lamp lighting settles");
+    world.drainLightPublications();
+
+    const Pos belowLamp{8, minY - 1, 8};
+    const Pos deepBelowLamp{8, minY - 14, 8};
+    const Pos bottomCorner{8, minY - 16, 8};
+    const Pos belowBottom{8, minY - 17, 8};
+    require(world.skyBrightness(belowLamp) == std::optional<int>{0} &&
+                world.blockBrightness(belowLamp) == std::optional<int>{14} &&
+                world.rawBrightness(belowLamp) == std::optional<int>{14} &&
+                world.getBrightness(belowLamp, 0) == 14 &&
+                world.maxLocalRawBrightness(belowLamp, 0) == 14,
+            "S4D-P2-1: propagated blocklight 14 readable at y = minY - 1");
+    require(world.blockBrightness(deepBelowLamp) == std::optional<int>{1} &&
+                world.getBrightness(deepBelowLamp, 0) == 1,
+            "S4D-P2-1: propagated blocklight 1 readable at y = minY - 14");
+    require(world.skyBrightness(bottomCorner) == std::optional<int>{0} &&
+                world.blockBrightness(bottomCorner) == std::optional<int>{0} &&
+                world.getBrightness(bottomCorner, 0) == 0,
+            "S4D-P2-1: roofed column at y = minY - 16 reads 0 when out of lamp range");
+    require(world.blockBrightness(belowBottom) == std::optional<int>{0} &&
+                world.getBrightness(belowBottom, 0) == 0,
+            "S4D-P2-1: y = minY - 17 stays 0");
+
+    const Pos aboveLamp{8, maxY, 8};
+    require(world.blockBrightness(aboveLamp) == std::optional<int>{14} &&
+                world.skyBrightness(aboveLamp) == std::optional<int>{15} &&
+                world.getBrightness(aboveLamp, 15) == 14,
+            "S4D-P2-1: top padding at y = maxY reads both blocklight 14 and skylight 15");
+    require(world.blockBrightness({8, maxY + 16, 8}) == std::optional<int>{0} &&
+                world.skyBrightness({8, maxY + 16, 8}) == std::optional<int>{15} &&
+                world.getBrightness({8, maxY + 16, 8}, 0) == 15,
+            "S4D-P2-1: y = maxY + 16 has blocklight 0 and skylight 15");
+  }
+
+  // 2) Stored blocklight directly at y = minY - 16 and y = minY - 1 in bottom
+  //    light section (minSectionY - 1), verified on BOTH persisted fallback
+  //    and live LightService after persisted import.
+  {
+    World world;
+    const int minY = world.minY();
+    world.loadChunk(0, 0);
+
+    PersistedChunkLight saved;
+    saved.isLightOn = true;
+    PersistedLightSection bottomPad;
+    bottomPad.sectionY = (minY >> 4) - 1;
+    bottomPad.blockLight.emplace().fill(0);
+    setNibble(*bottomPad.blockLight, 2, 0, 2, 9);   // y = minY - 16
+    setNibble(*bottomPad.blockLight, 2, 15, 2, 11); // y = minY - 1
+    saved.sections.push_back(std::move(bottomPad));
+    world.setChunkPersistedLight(0, 0, std::move(saved));
+
+    const Pos atMinMinus16{2, minY - 16, 2};
+    const Pos atMinMinus1{2, minY - 1, 2};
+    const Pos atMinMinus17{2, minY - 17, 2};
+
+    // Persisted fallback (before LightService is enabled):
+    require(world.blockBrightness(atMinMinus16) == std::optional<int>{9} &&
+                world.skyBrightness(atMinMinus16) == std::optional<int>{15} &&
+                world.rawBrightness(atMinMinus16) == std::optional<int>{15} &&
+                world.maxLocalRawBrightness(atMinMinus16, 15) == 9,
+            "S4D-P2-1: persisted fallback reads stored blocklight 9 and inherited sky 15 at y = minY - 16");
+    require(world.blockBrightness(atMinMinus1) == std::optional<int>{11} &&
+                world.skyBrightness(atMinMinus1) == std::optional<int>{15} &&
+                world.maxLocalRawBrightness(atMinMinus1, 15) == 11,
+            "S4D-P2-1: persisted fallback reads stored blocklight 11 and inherited sky 15 at y = minY - 1");
+    require(world.blockBrightness(atMinMinus17) == std::optional<int>{0} &&
+                world.skyBrightness(atMinMinus17) == std::optional<int>{0} &&
+                world.rawBrightness(atMinMinus17) == std::optional<int>{0},
+            "S4D-P2-1: persisted fallback returns 0 at y = minY - 17");
+
+    // Live LightService after importing persisted light:
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    world.enableLighting(opts);
+    require(world.lightService() != nullptr &&
+                world.lightService()->waitIdleForTesting(),
+            "S4D-P2-1: persisted light import settles");
+    world.drainLightPublications();
+
+    require(world.blockBrightness(atMinMinus16) == std::optional<int>{9} &&
+                world.skyBrightness(atMinMinus16) == std::optional<int>{15} &&
+                world.getBrightness(atMinMinus16, 0) == 15 &&
+                world.getBrightness(atMinMinus16, 15) == 9 &&
+                world.maxLocalRawBrightness(atMinMinus16, 15) == 9,
+            "S4D-P2-1: live LightService reads stored blocklight 9 and inherited sky 15 at y = minY - 16");
+    require(world.blockBrightness(atMinMinus1) == std::optional<int>{11} &&
+                world.skyBrightness(atMinMinus1) == std::optional<int>{15} &&
+                world.getBrightness(atMinMinus1, 15) == 11,
+            "S4D-P2-1: live LightService reads stored blocklight 11 and inherited sky 15 at y = minY - 1");
+    require(world.blockBrightness(atMinMinus17) == std::optional<int>{0} &&
+                world.skyBrightness(atMinMinus17) == std::optional<int>{0} &&
+                world.rawBrightness(atMinMinus17) == std::optional<int>{0} &&
+                world.getBrightness(atMinMinus17, 0) == 0,
+            "S4D-P2-1: live LightService returns 0 at y = minY - 17");
+  }
+
+  // 3) No-skylight dimension (Nether, minY = 0, maxY = 256): skylight stays 0
+  //    everywhere while bottom-padding blocklight still reads cleanly.
+  {
+    World nether(netherDimensionType(), 100000, "minecraft:the_nether");
+    nether.loadChunk(0, 0);
+    nether.rawSetBlock({8, 0, 8},
+                       Blocks::REDSTONE_LAMP.defaultState().with("lit", "true"));
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    nether.enableLighting(opts);
+    require(nether.lightService() != nullptr &&
+                nether.lightService()->waitIdleForTesting(),
+            "S4D-P2-1: Nether lighting settles");
+    nether.drainLightPublications();
+
+    require(nether.skyBrightness({8, -1, 8}) == std::optional<int>{0} &&
+                nether.skyBrightness({8, 256, 8}) == std::optional<int>{0} &&
+                nether.skyBrightness({8, 272, 8}) == std::optional<int>{0} &&
+                nether.getBrightness({8, 256, 8}, 0) == 0 &&
+                nether.getBrightness({8, 272, 8}, 0) == 0,
+            "S4D-P2-1: Nether skylight stays 0 below minY and above maxY");
+    require(nether.blockBrightness({8, -1, 8}) == std::optional<int>{14} &&
+                nether.rawBrightness({8, -1, 8}) == std::optional<int>{14} &&
+                nether.getBrightness({8, -1, 8}, 0) == 14 &&
+                nether.getBrightness({8, -17, 8}, 0) == 0,
+            "S4D-P2-1: Nether reads bottom-padding blocklight at y = -1 and 0 at y = -17");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3614,6 +3829,7 @@ int main(int argc, char **argv) {
     runTest(mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety);
     runTest(netherRawBrightnessUsesLiveBlockLightAndMushroomSurvival);
     runTest(initialSkylightSkipsAllAirSectionBelowBottomSlab);
+    runTest(gameplayLightReadsBelowBuildLimitAndPadding);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

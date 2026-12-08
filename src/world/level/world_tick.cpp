@@ -53,6 +53,68 @@ int readNibbleLight(const CompactLightLayer &layer, Pos pos) {
 }
 
 template <class ChunkPtr>
+const PersistedLightSection *findPersistedLightSection(ChunkPtr chunk,
+                                                       int sectionY,
+                                                       int minSectionY) {
+  const int syRel = sectionY - minSectionY;
+  if (syRel >= 0 &&
+      syRel < static_cast<int>(chunk->persistedLightSectionIndex.size())) {
+    const int secIdx =
+        chunk->persistedLightSectionIndex[static_cast<std::size_t>(syRel)];
+    return secIdx >= 0
+               ? &chunk->persistedLight
+                      ->sections[static_cast<std::size_t>(secIdx)]
+               : nullptr;
+  }
+  for (const PersistedLightSection &sec : chunk->persistedLight->sections) {
+    if (sec.sectionY == sectionY)
+      return &sec;
+  }
+  return nullptr;
+}
+
+template <class ChunkPtr>
+int readPersistedBlockLight(ChunkPtr chunk, Pos pos, int sectionY,
+                            int minSectionY, int maxSectionY) {
+  if (sectionY < minSectionY - 1 || sectionY > maxSectionY)
+    return 0;
+  if (const PersistedLightSection *sec =
+          findPersistedLightSection(chunk, sectionY, minSectionY))
+    return readNibbleLight(sec->blockLight, pos);
+  return 0;
+}
+
+template <class ChunkPtr>
+int readPersistedSkyLight(ChunkPtr chunk, Pos pos, int sectionY,
+                          int minSectionY, int maxSectionY) {
+  if (sectionY > maxSectionY)
+    return 15;
+  if (sectionY < minSectionY - 1)
+    return 0;
+  if (const PersistedLightSection *sec =
+          findPersistedLightSection(chunk, sectionY, minSectionY)) {
+    if (sec->skyLight.has_value())
+      return readNibbleLight(sec->skyLight, pos);
+  }
+  // Matches 26.1 SkyLightSectionStorage.getLightValue: when the bottom light
+  // section (minSectionY - 1) or top padding section (maxSectionY) has no
+  // stored sky layer, inherit upward from the nearest stored section's y=0
+  // plane (or 15 under an open sky).
+  if (sectionY == minSectionY - 1 || sectionY == maxSectionY) {
+    const Pos flatPos{pos.x, 0, pos.z};
+    for (int aboveY = sectionY + 1; aboveY <= maxSectionY; ++aboveY) {
+      if (const PersistedLightSection *above =
+              findPersistedLightSection(chunk, aboveY, minSectionY)) {
+        if (above->skyLight.has_value())
+          return readNibbleLight(above->skyLight, flatPos);
+      }
+    }
+    return 15;
+  }
+  return 0;
+}
+
+template <class ChunkPtr>
 std::optional<int> readWorldBrightness(const LightService *lightService,
                                        ChunkPtr chunk, Pos pos, int cx, int cz,
                                        int minY, int maxY, bool blockOnly,
@@ -63,23 +125,19 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
     const auto blockView =
         lightService->latestLayerChunk(LightLayer::Block, cx, cz);
     if (blockView) {
-      // Matches LevelLightEngine.getRawBrightness (LevelLightEngine.java:148-152):
-      // when skylight is disabled (skyEngine == null, e.g. Nether/End), sky light
-      // is 0 and live block light is returned directly without waiting for a sky layer.
+      // Matches LevelLightEngine.getRawBrightness (LevelLightEngine.java:148-165)
+      // and SkyLightSectionStorage.getLightValue (SkyLightSectionStorage.java:24-48):
+      // delegate directly to LightChunkSnapshot::lightValue so the light padding
+      // sections below minY ([minY - 16, minY - 1]) and above maxY remain readable
+      // with skylight inheritance, and when skylight is disabled return live block
+      // light without waiting for a sky layer.
       const bool useSkyLight =
           !blockOnly && hasSkyLight && lightService->skyLightEnabled();
-      if (!useSkyLight) {
-        if (pos.y >= maxY || pos.y < minY)
-          return 0;
+      if (!useSkyLight)
         return blockView->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
-      }
       const auto skyView =
           lightService->latestLayerChunk(LightLayer::Sky, cx, cz);
       if (skyView) {
-        if (pos.y >= maxY)
-          return skyView->skyLightEnabled ? 15 : 0;
-        if (pos.y < minY)
-          return 0;
         const int block =
             blockView->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
         const int sky =
@@ -90,24 +148,16 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
   }
   if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
     const bool useSkyLight = !blockOnly && hasSkyLight;
-    if (pos.y >= maxY)
-      return useSkyLight ? 15 : 0;
-    if (pos.y < minY)
-      return 0;
-    const int syRel = (pos.y >> 4) - (minY >> 4);
-    if (syRel < 0 ||
-        syRel >= static_cast<int>(chunk->persistedLightSectionIndex.size()))
-      return 0;
-    const int secIdx =
-        chunk->persistedLightSectionIndex[static_cast<std::size_t>(syRel)];
-    if (secIdx < 0)
-      return 0;
-    const PersistedLightSection &sec =
-        chunk->persistedLight->sections[static_cast<std::size_t>(secIdx)];
-    const int block = readNibbleLight(sec.blockLight, pos);
+    const int sectionY = pos.y >> 4;
+    const int minSectionY = minY >> 4;
+    const int maxSectionY = (maxY + 15) >> 4;
+    const int block =
+        readPersistedBlockLight(chunk, pos, sectionY, minSectionY, maxSectionY);
     if (!useSkyLight)
       return block;
-    return std::max(block, readNibbleLight(sec.skyLight, pos));
+    return std::max(
+        block,
+        readPersistedSkyLight(chunk, pos, sectionY, minSectionY, maxSectionY));
   }
   return std::nullopt;
 }
@@ -130,34 +180,21 @@ std::optional<int> readWorldLayerBrightness(const LightService *lightService,
         return 0;
     } else {
       const auto view = lightService->latestLayerChunk(layer, cx, cz);
-      if (view) {
-        if (pos.y >= maxY)
-          return layer == LightLayer::Sky && view->skyLightEnabled ? 15 : 0;
-        if (pos.y < minY)
-          return 0;
+      if (view)
         return view->lightValue(layer, pos.x, pos.y, pos.z);
-      }
     }
   }
   if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
     if (layer == LightLayer::Sky && !hasSkyLight)
       return 0;
-    if (pos.y >= maxY)
-      return layer == LightLayer::Sky ? 15 : 0;
-    if (pos.y < minY)
-      return 0;
-    const int syRel = (pos.y >> 4) - (minY >> 4);
-    if (syRel < 0 ||
-        syRel >= static_cast<int>(chunk->persistedLightSectionIndex.size()))
-      return 0;
-    const int secIdx =
-        chunk->persistedLightSectionIndex[static_cast<std::size_t>(syRel)];
-    if (secIdx < 0)
-      return 0;
-    const PersistedLightSection &sec =
-        chunk->persistedLight->sections[static_cast<std::size_t>(secIdx)];
-    return layer == LightLayer::Sky ? readNibbleLight(sec.skyLight, pos)
-                                    : readNibbleLight(sec.blockLight, pos);
+    const int sectionY = pos.y >> 4;
+    const int minSectionY = minY >> 4;
+    const int maxSectionY = (maxY + 15) >> 4;
+    return layer == LightLayer::Sky
+               ? readPersistedSkyLight(chunk, pos, sectionY, minSectionY,
+                                       maxSectionY)
+               : readPersistedBlockLight(chunk, pos, sectionY, minSectionY,
+                                         maxSectionY);
   }
   return std::nullopt;
 }

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <list>
 #include <lz4.h>
@@ -744,9 +745,19 @@ ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
     const std::uint8_t compression = version & ~kExternalFlag;
     const auto externalPathForSlot = externalPath(directory, slot);
     std::vector<std::uint8_t> compressed;
+    std::string warningDetail;
     if (external) {
-      if (length != 1)
-        return {ReadStatus::Corrupt, {}, "external slot length is not one"};
+      if (length != 1) {
+        // Matches 26.1 RegionFile.getChunkDataInputStream (RegionFile.java:136-142):
+        // external markers with extra inline bytes (streamLength != 0) log a
+        // warning and still read the external .mcc stream instead of rejecting.
+        warningDetail =
+            "Chunk (" + std::to_string(chunkX) + ", " +
+            std::to_string(chunkZ) +
+            ") has both internal and external streams";
+        std::cerr << "[region] warning: " << warningDetail
+                  << " (declared length " << length << ")\n";
+      }
       bool exists = false;
       compressed = readFile(externalPathForSlot, kMaxNbtBytes, exists);
       if (!exists)
@@ -764,7 +775,7 @@ ReadResult readChunkNbt(const std::filesystem::path &directory, int chunkX,
       return {ReadStatus::Unsupported, {}, "unsupported compression type"};
     std::vector<std::uint8_t> nbtBytes = decompressChunkPayload(
         compressed, static_cast<Compression>(compression));
-    return {ReadStatus::Found, std::move(nbtBytes), {}};
+    return {ReadStatus::Found, std::move(nbtBytes), std::move(warningDetail)};
   } catch (const std::exception &error) {
     return {ReadStatus::Corrupt, {}, error.what()};
   }
@@ -1509,6 +1520,7 @@ struct RegionFileCache::Impl {
 
     std::vector<std::uint8_t> compressed;
     std::uint8_t compression = 0;
+    std::string warningDetail;
     {
       std::lock_guard guard(file->fileMutex);
       std::string detail;
@@ -1543,8 +1555,17 @@ struct RegionFileCache::Impl {
       const bool external = (version & kExternalFlag) != 0;
       compression = static_cast<std::uint8_t>(version & ~kExternalFlag);
       if (external) {
-        if (length != 1)
-          return {ReadStatus::Corrupt, {}, "external slot length is not one"};
+        if (length != 1) {
+          // Matches 26.1 RegionFile.getChunkDataInputStream (RegionFile.java:136-142):
+          // external markers with extra inline bytes (streamLength != 0) log a
+          // warning and still read the external .mcc stream instead of rejecting.
+          warningDetail =
+              "Chunk (" + std::to_string(chunkX) + ", " +
+              std::to_string(chunkZ) +
+              ") has both internal and external streams";
+          std::cerr << "[region] warning: " << warningDetail
+                    << " (declared length " << length << ")\n";
+        }
         bool exists = false;
         compressed =
             readFile(externalPath(directory, slot), kMaxNbtBytes, exists);
@@ -1568,7 +1589,7 @@ struct RegionFileCache::Impl {
     try {
       std::vector<std::uint8_t> nbtBytes = decompressChunkPayload(
           compressed, static_cast<Compression>(compression));
-      return {ReadStatus::Found, std::move(nbtBytes), {}};
+      return {ReadStatus::Found, std::move(nbtBytes), std::move(warningDetail)};
     } catch (const std::exception &error) {
       return {ReadStatus::Corrupt, {}, error.what()};
     }

@@ -265,6 +265,14 @@ std::optional<DimensionTypeSpec> findBuiltinDimensionType(std::string_view id) {
 }
 
 void validateDimensionType(const DimensionTypeSpec &spec) {
+  // Matches Java 26.1 DimensionType (DimensionType.java:48-52, 79-88, 109-120):
+  // accepts the full 12-bit packed-Y range (MIN_Y = -2032, MAX_Y = 2031,
+  // Y_SIZE = 4064, min_y + height <= 2032) for metadata/datapack validation.
+  // TODO(S4D-P1-11): Metadata validation allows custom heights up to 4064
+  // blocks (practical datapack dimensions up to 2032/4064 blocks per
+  // DimensionType.java), but runtime instantiation still enforces the
+  // compile-time TUFF_MAX_WORLD_HEIGHT ceiling in validateEngineDimensionType()
+  // below until fixed-size section/light arrays become dynamically sized.
   if (spec.height < kDimensionMinHeight)
     throw std::invalid_argument("dimension height has to be at least 16");
   if (spec.height > kDimensionYSize)
@@ -287,6 +295,12 @@ void validateDimensionType(const DimensionTypeSpec &spec) {
 
 void validateEngineDimensionType(const DimensionTypeSpec &spec, int maxSections) {
   validateDimensionType(spec);
+  // TODO(S4D-P1-11): TuffMC constrains runtime dimension height to compile-time
+  // TUFF_MAX_WORLD_HEIGHT (default 384 blocks / 24 sections, max 1024 blocks /
+  // 64 sections) for fixed-size section and light storage, whereas Java 26.1
+  // (DimensionType.java:48-52, 79-88, 109-120) dynamically supports custom
+  // dimension heights up to 4064 blocks (MIN_Y=-2032..2016, MAX_Y<=2031,
+  // practical custom datapack heights up to 2032/4064 blocks).
   if (spec.sectionCount() > maxSections) {
     throw std::invalid_argument(
         "dimension height exceeds engine kSectionCapacity (" +

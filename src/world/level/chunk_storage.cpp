@@ -1469,16 +1469,20 @@ void World::drainLightPublications() {
 }
 
 int World::getBrightness(Pos pos, int skyDarken) const {
-  if (!lightService_ || !isLoaded(pos))
+  // Matches 26.1 LevelLightEngine.getRawBrightness (LevelLightEngine.java:148-165):
+  // gate on chunk residency rather than block build-height isLoaded(pos), so light
+  // reads in the padding sections below minY ([minY - 16, minY - 1]) and above
+  // maxY resolve stored/inherited light through LightChunkSnapshot::lightValue.
+  const int cx = chunkIndex(pos.x);
+  const int cz = chunkIndex(pos.z);
+  if (!lightService_ || !isChunkLoaded(cx, cz))
     return 0;
   int block = 0;
   int sky = 0;
-  if (const auto view = lightService_->latestLayerChunk(
-          LightLayer::Block, chunkIndex(pos.x), chunkIndex(pos.z)))
+  if (const auto view = lightService_->latestLayerChunk(LightLayer::Block, cx, cz))
     block = view->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
   if (dimension_.hasSkyLight && lightService_->skyLightEnabled()) {
-    if (const auto view = lightService_->latestLayerChunk(
-            LightLayer::Sky, chunkIndex(pos.x), chunkIndex(pos.z)))
+    if (const auto view = lightService_->latestLayerChunk(LightLayer::Sky, cx, cz))
       sky = view->lightValue(LightLayer::Sky, pos.x, pos.y, pos.z);
   }
   sky = std::max(0, sky - std::max(0, skyDarken));

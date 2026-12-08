@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1632,6 +1633,240 @@ void testFindTopSurfaceEmptyBlender(const WorldgenRegistries &reg) {
   nc->stopInterpolation();
 }
 
+// -----------------------------------------------------------------------------
+// S4A-P2-1: CheckerboardColumnBiomeSource scales 30..62 Java 32-bit shift semantics
+// -----------------------------------------------------------------------------
+void testCheckerboardScaleShiftSemantics() {
+  const std::vector<std::string> palette{"minecraft:plains", "minecraft:desert",
+                                         "minecraft:forest"};
+  ClimateSampler sampler{};
+
+  // scale = 30 -> bitShift = 32 -> Java int shift (32 & 31) == 0.
+  {
+    CheckerboardColumnBiomeSource cb30(palette, 30);
+    auto check = [&](int qx, int qz, std::string_view expected) {
+      assert(cb30.getNoiseBiome(qx, 0, qz, sampler) == expected);
+      assert(cb30.getNoiseBiomeId(qx, 0, qz, sampler) ==
+             internBiomeId(expected));
+    };
+    check(0, 0, "minecraft:plains");
+    check(1, 0, "minecraft:desert");
+    check(2, 0, "minecraft:forest");
+    check(0, 1, "minecraft:desert");
+    check(-1, 0, "minecraft:forest"); // floorMod(-1, 3) == 2
+    check(-2, 0, "minecraft:desert"); // floorMod(-2, 3) == 1
+    check(5, -2, "minecraft:plains"); // floorMod(3, 3) == 0
+  }
+
+  // scale = 31 -> bitShift = 33 -> Java int shift (33 & 31) == 1.
+  {
+    CheckerboardColumnBiomeSource cb31(palette, 31);
+    auto check = [&](int qx, int qz, std::string_view expected) {
+      assert(cb31.getNoiseBiome(qx, 0, qz, sampler) == expected);
+      assert(cb31.getNoiseBiomeId(qx, 0, qz, sampler) ==
+             internBiomeId(expected));
+    };
+    check(0, 0, "minecraft:plains");
+    check(1, 0, "minecraft:plains");  // (1 >> 1) == 0
+    check(2, 0, "minecraft:desert");  // (2 >> 1) == 1
+    check(4, 0, "minecraft:forest");  // (4 >> 1) == 2
+    check(-1, 0, "minecraft:forest"); // (-1 >> 1) == -1 -> floorMod(-1, 3) == 2
+    check(-2, 0, "minecraft:forest"); // (-2 >> 1) == -1 -> floorMod(-1, 3) == 2
+    check(-3, 0, "minecraft:desert"); // (-3 >> 1) == -2 -> floorMod(-2, 3) == 1
+  }
+
+  // scale = 62 -> bitShift = 64 -> Java int shift (64 & 31) == 0; scale 63 rejected.
+  {
+    CheckerboardColumnBiomeSource cb62(palette, 62);
+    assert(cb62.getNoiseBiome(0, 0, 0, sampler) == "minecraft:plains");
+    assert(cb62.getNoiseBiome(1, 0, 0, sampler) == "minecraft:desert");
+    assert(cb62.getNoiseBiome(-1, 0, 0, sampler) == "minecraft:forest");
+    assert(cb62.getNoiseBiomeId(1, 0, 0, sampler) ==
+           internBiomeId("minecraft:desert"));
+
+    bool threw = false;
+    try {
+      CheckerboardColumnBiomeSource invalid(palette, 63);
+      (void)invalid;
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    assert(threw);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P2-2: Single-value ranges still consume bounded random draws
+// -----------------------------------------------------------------------------
+void testSingleValueRangeConsumesRandomDraws() {
+  const WorldGenerationContext wgCtx{-64, 384};
+
+  auto checkWithRng = [&](auto makeRng) {
+    // 1. worldgen_math::randomBetweenInclusive(rng, 7, 7) consumes nextInt(1).
+    {
+      auto rng = makeRng(12345LL);
+      auto oracle = makeRng(12345LL);
+      auto untouched = makeRng(12345LL);
+      assert(worldgen_math::randomBetweenInclusive(rng, 7, 7) == 7);
+      (void)oracle.nextInt(1);
+      const std::int64_t nextVal = rng.nextLong();
+      assert(nextVal == oracle.nextLong());
+      assert(nextVal != untouched.nextLong());
+    }
+
+    // 2. UniformInt [5, 5] consumes 1 draw (nextInt(1)).
+    {
+      IntProvider p;
+      p.kind = IntProviderKind::Uniform;
+      p.minInclusive = 5;
+      p.maxInclusive = 5;
+      auto rng = makeRng(23456LL);
+      auto oracle = makeRng(23456LL);
+      assert(p.sample(rng) == 5);
+      (void)oracle.nextInt(1);
+      assert(rng.nextLong() == oracle.nextLong());
+    }
+
+    // 3. BiasedToBottomInt [5, 5] consumes 2 draws: nextInt(1) then nextInt(1).
+    {
+      IntProvider p;
+      p.kind = IntProviderKind::BiasedToBottom;
+      p.minInclusive = 5;
+      p.maxInclusive = 5;
+      auto rng = makeRng(34567LL);
+      auto oracle = makeRng(34567LL);
+      assert(p.sample(rng) == 5);
+      const int inner = oracle.nextInt(1);
+      (void)oracle.nextInt(inner + 1);
+      assert(rng.nextLong() == oracle.nextLong());
+    }
+
+    // 4. UniformHeight [12, 12] consumes 1 draw (nextInt(1)).
+    {
+      HeightProvider hp = HeightProvider::uniform(
+          VerticalAnchor::absolute(12), VerticalAnchor::absolute(12));
+      auto rng = makeRng(45678LL);
+      auto oracle = makeRng(45678LL);
+      assert(hp.sample(rng, wgCtx) == 12);
+      (void)oracle.nextInt(1);
+      assert(rng.nextLong() == oracle.nextLong());
+    }
+
+    // 5. TrapezoidHeight [12, 12] consumes 1 draw; [10, 11] plateau=0 consumes 2 draws.
+    {
+      HeightProvider hpEq;
+      hpEq.kind = HeightProviderKind::Trapezoid;
+      hpEq.minInclusive = VerticalAnchor::absolute(12);
+      hpEq.maxInclusive = VerticalAnchor::absolute(12);
+      hpEq.plateau = 0;
+      auto rng = makeRng(56789LL);
+      auto oracle = makeRng(56789LL);
+      assert(hpEq.sample(rng, wgCtx) == 12);
+      (void)oracle.nextInt(1);
+      assert(rng.nextLong() == oracle.nextLong());
+
+      HeightProvider hpStep = hpEq;
+      hpStep.minInclusive = VerticalAnchor::absolute(10);
+      hpStep.maxInclusive = VerticalAnchor::absolute(11);
+      auto rng2 = makeRng(67890LL);
+      auto oracle2 = makeRng(67890LL);
+      const int got = hpStep.sample(rng2, wgCtx);
+      const int expected = 10 + oracle2.nextInt(2) + oracle2.nextInt(1);
+      assert(got == expected);
+      assert(rng2.nextLong() == oracle2.nextLong());
+    }
+
+    // 6. VeryBiasedToBottomHeight uses Mth.nextInt (short-circuits on lo >= hi).
+    {
+      HeightProvider hp;
+      hp.kind = HeightProviderKind::VeryBiasedToBottom;
+      hp.minInclusive = VerticalAnchor::absolute(10);
+      hp.maxInclusive = VerticalAnchor::absolute(11);
+      hp.inner = 1;
+      auto rng = makeRng(78901LL);
+      auto untouched = makeRng(78901LL);
+      assert(hp.sample(rng, wgCtx) == 10);
+      assert(rng.nextLong() == untouched.nextLong());
+    }
+
+    // 7. Inverted ranges (min > max) return min without drawing.
+    {
+      auto rng = makeRng(89012LL);
+      auto untouched = makeRng(89012LL);
+      assert(worldgen_math::randomBetweenInclusive(rng, 10, 5) == 10);
+      IntProvider biased;
+      biased.kind = IntProviderKind::BiasedToBottom;
+      biased.minInclusive = 10;
+      biased.maxInclusive = 5;
+      assert(biased.sample(rng) == 10);
+      HeightProvider uh = HeightProvider::uniform(
+          VerticalAnchor::absolute(10), VerticalAnchor::absolute(5));
+      assert(uh.sample(rng, wgCtx) == 10);
+      assert(rng.nextLong() == untouched.nextLong());
+    }
+  };
+
+  checkWithRng([](std::int64_t seed) { return LegacyRandomSource(seed); });
+  checkWithRng([](std::int64_t seed) { return XoroshiroRandomSource(seed); });
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P2-3: Preserve cave_air and void_air in mixed sections on ProtoChunk reload
+// -----------------------------------------------------------------------------
+void testProtoChunkReloadPreservesCaveAndVoidAir() {
+  ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384);
+  proto.setPersistedStatus(ChunkStatusId::Carvers);
+
+  // Set cave_air and void_air BEFORE setting any non-air block in section Y=0,
+  // then add stone so the section is mixed (!hasOnlyAir()).
+  proto.setBlockState(1, 4, 2, Blocks::CAVE_AIR.defaultState());
+  proto.setBlockState(2, 4, 2, Blocks::VOID_AIR.defaultState());
+  proto.setBlockState(0, 4, 2, Blocks::STONE.defaultState());
+  proto.setBlockState(3, 4, 2, Blocks::AIR.defaultState());
+
+  assert(proto.getBlockState(0, 4, 2).is(Blocks::STONE));
+  assert(proto.getBlockState(1, 4, 2).is(Blocks::CAVE_AIR));
+  assert(proto.getBlockState(2, 4, 2).is(Blocks::VOID_AIR));
+  assert(proto.getBlockState(3, 4, 2).is(Blocks::AIR));
+
+  const nbt::RootTag root = encodeProtoChunkToNbt(proto, 0);
+  const std::vector<std::uint8_t> bytes = terrain::encodeChunkNbt(root);
+  std::string err;
+  auto reloaded = decodeProtoChunkNbt(bytes, -64, 384, err);
+  assert(reloaded.has_value() && err.empty());
+
+  assert(reloaded->getBlockState(0, 4, 2).is(Blocks::STONE));
+  assert(reloaded->getBlockState(1, 4, 2).is(Blocks::CAVE_AIR));
+  assert(reloaded->getBlockState(2, 4, 2).is(Blocks::VOID_AIR));
+  assert(reloaded->getBlockState(3, 4, 2).is(Blocks::AIR));
+
+  // Also verify uniform (bitsPerEntry == 0) cave_air section decode preserves cave_air.
+  terrain::DecodedChunk dec;
+  dec.status = terrain::DecodeStatus::Ok;
+  dec.chunkX = 0;
+  dec.chunkZ = 0;
+  dec.statusName = "minecraft:carvers";
+  dec.root.value = nbt::Tag::makeCompound();
+  terrain::Section sec;
+  sec.y = 1; // y = 16..31
+  terrain::PackedBlockStates pbs;
+  pbs.bitsPerEntry = 0;
+  terrain::PaletteEntry pe;
+  pe.name = "minecraft:cave_air";
+  pe.state = Blocks::CAVE_AIR.defaultState();
+  pe.supported = true;
+  pbs.palette.push_back(std::move(pe));
+  sec.blockStates = std::move(pbs);
+  dec.sections.push_back(std::move(sec));
+
+  std::string err2;
+  auto uniformReloaded = decodeProtoChunkFromDecoded(dec, -64, 384, err2);
+  assert(uniformReloaded.has_value() && err2.empty());
+  const int secIdx = uniformReloaded->sectionIndex(16);
+  assert(uniformReloaded->section(secIdx).getBlockState(0, 0, 0).is(
+      Blocks::CAVE_AIR));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1665,6 +1900,9 @@ int main(int argc, char **argv) {
   testBlenderGenerateBorderTicks();
   testFixedBiomeSourceSearch();
   testFindTopSurfaceEmptyBlender(reg);
+  testCheckerboardScaleShiftSemantics();
+  testSingleValueRangeConsumesRandomDraws();
+  testProtoChunkReloadPreservesCaveAndVoidAir();
 
   std::cout << "batch1_worldgen_fixes_test passed\n";
   return 0;

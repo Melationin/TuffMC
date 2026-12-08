@@ -79,7 +79,7 @@ float minecraftCos(double radians) noexcept {
 
 int randomBetweenInclusive(RandomSource &rng, int minInclusive,
                            int maxInclusive) {
-  if (minInclusive >= maxInclusive)
+  if (minInclusive > maxInclusive)
     return minInclusive;
   return rng.nextInt(maxInclusive - minInclusive + 1) + minInclusive;
 }
@@ -173,9 +173,10 @@ int IntProvider::sample(RandomSource &rng) const {
                                                  maxInclusive);
   case IntProviderKind::BiasedToBottom: {
     const int span = maxInclusive - minInclusive + 1;
-    if (span <= 1)
+    if (span <= 0)
       return minInclusive;
-    return minInclusive + rng.nextInt(rng.nextInt(span) + 1);
+    const int inner = rng.nextInt(span);
+    return minInclusive + rng.nextInt(inner + 1);
   }
   case IntProviderKind::Clamped:
     if (child.empty())
@@ -334,12 +335,14 @@ int HeightProvider::sample(RandomSource &rng,
   case HeightProviderKind::VeryBiasedToBottom: {
     if (max - min - inner + 1 <= 0)
       return min;
-    const int upperInclusive =
-        worldgen_math::randomBetweenInclusive(rng, min + inner, max);
-    const int biasedUpper =
-        worldgen_math::randomBetweenInclusive(rng, min, upperInclusive - 1);
-    return worldgen_math::randomBetweenInclusive(rng, min,
-                                                 biasedUpper - 1 + inner);
+    // Matches Java 26.1 VeryBiasedToBottomHeight which uses Mth.nextInt
+    // (short-circuiting on min >= max), unlike Mth.randomBetweenInclusive.
+    auto mthNextInt = [&](int lo, int hi) {
+      return lo >= hi ? lo : rng.nextInt(hi - lo + 1) + lo;
+    };
+    const int upperInclusive = mthNextInt(min + inner, max);
+    const int biasedUpper = mthNextInt(min, upperInclusive - 1);
+    return mthNextInt(min, biasedUpper - 1 + inner);
   }
   case HeightProviderKind::Trapezoid: {
     if (min > max)

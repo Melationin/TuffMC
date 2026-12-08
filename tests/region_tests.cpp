@@ -795,6 +795,50 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    // 9. S4C-P2-2: External .mcc markers with extra inline bytes (length != 1)
+    //    warn and still read the external .mcc stream (Java 26.1 RegionFile.java:136-142),
+    //    while length == 0 and missing .mcc remain Corrupt.
+    {
+      const auto extExtraDir = scratch / "external-extra-inline";
+      std::filesystem::create_directories(extExtraDir);
+      const auto expectedExt = namedIntStringNbt(901, "ext-extra-inline-ok");
+      const auto expectedCompressed = deflate(expectedExt);
+      writeDisk(extExtraDir / "c.0.0.mcc", expectedCompressed);
+
+      std::vector<std::uint8_t> mca(8192 + 4096 * 2, 0);
+      const std::vector<std::uint8_t> dummyInline(16, 0xAB);
+      // Slot 0 (chunk 0,0): external flag (0x80) | Deflate (2), length = 17 (16 extra inline bytes).
+      installSlot(mca, 0, 2, 1, 17, static_cast<std::uint8_t>(0x80u | 2u),
+                  dummyInline);
+      // Slot 1 (chunk 1,0): external flag (0x80) | Deflate (2), length = 0 -> still Corrupt.
+      installSlot(mca, 1, 3, 1, 0, static_cast<std::uint8_t>(0x80u | 2u), {});
+      writeDisk(extExtraDir / "r.0.0.mca", mca);
+      writeDisk(extExtraDir / "c.1.0.mcc", expectedCompressed);
+
+      const auto directRead = readChunkNbt(extExtraDir, 0, 0);
+      require(directRead.status == ReadStatus::Found &&
+                  directRead.nbt == expectedExt && !directRead.detail.empty(),
+              "S4C-P2-2: readChunkNbt warns and still reads external .mcc when length > 1");
+      const auto directZero = readChunkNbt(extExtraDir, 1, 0);
+      require(directZero.status == ReadStatus::Corrupt,
+              "S4C-P2-2: readChunkNbt rejects external slot with length == 0");
+
+      RegionFileCache extCache(extExtraDir, /*maxOpenFiles=*/4);
+      const auto cachedRead = extCache.readChunk(0, 0);
+      require(cachedRead.status == ReadStatus::Found &&
+                  cachedRead.nbt == expectedExt && !cachedRead.detail.empty(),
+              "S4C-P2-2: RegionFileCache::readChunk warns and still reads external .mcc when length > 1");
+      const auto cachedZero = extCache.readChunk(1, 0);
+      require(cachedZero.status == ReadStatus::Corrupt,
+              "S4C-P2-2: RegionFileCache::readChunk rejects external slot with length == 0");
+
+      // Removing c.0.0.mcc must still report Corrupt even when length > 1.
+      std::filesystem::remove(extExtraDir / "c.0.0.mcc");
+      require(readChunkNbt(extExtraDir, 0, 0).status == ReadStatus::Corrupt &&
+                  extCache.readChunk(0, 0).status == ReadStatus::Corrupt,
+              "S4C-P2-2: missing external .mcc with length > 1 stays Corrupt");
+    }
+
     if (argc == 3) {
       const auto cppForJava = scratch / "cpp-for-java";
       std::filesystem::create_directories(cppForJava);

@@ -707,11 +707,13 @@ std::vector<std::string> CheckerboardColumnBiomeSource::possibleBiomes() const {
 BiomeId CheckerboardColumnBiomeSource::getNoiseBiomeId(
     int quartX, int /*quartY*/, int quartZ,
     const ClimateSampler & /*sampler*/) const {
-  const int shift = std::min(bitShift_, 63);
-  const std::int64_t gridX = static_cast<std::int64_t>(quartX) >> shift;
-  const std::int64_t gridZ = static_cast<std::int64_t>(quartZ) >> shift;
-  const std::int64_t count = static_cast<std::int64_t>(allowedBiomeIds_.size());
-  std::int64_t idx = (gridX + gridZ) % count;
+  const int shift = bitShift_ & 31;
+  const std::int32_t gridX = static_cast<std::int32_t>(quartX) >> shift;
+  const std::int32_t gridZ = static_cast<std::int32_t>(quartZ) >> shift;
+  const std::int32_t sum = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(gridX) + static_cast<std::uint32_t>(gridZ));
+  const std::int32_t count = static_cast<std::int32_t>(allowedBiomeIds_.size());
+  std::int32_t idx = sum % count;
   if (idx < 0)
     idx += count;
   return allowedBiomeIds_[static_cast<std::size_t>(idx)];
@@ -720,11 +722,13 @@ BiomeId CheckerboardColumnBiomeSource::getNoiseBiomeId(
 std::string_view CheckerboardColumnBiomeSource::getNoiseBiome(
     int quartX, int /*quartY*/, int quartZ,
     const ClimateSampler & /*sampler*/) const {
-  const int shift = std::min(bitShift_, 63);
-  const std::int64_t gridX = static_cast<std::int64_t>(quartX) >> shift;
-  const std::int64_t gridZ = static_cast<std::int64_t>(quartZ) >> shift;
-  const std::int64_t count = static_cast<std::int64_t>(allowedBiomes_.size());
-  std::int64_t idx = (gridX + gridZ) % count;
+  const int shift = bitShift_ & 31;
+  const std::int32_t gridX = static_cast<std::int32_t>(quartX) >> shift;
+  const std::int32_t gridZ = static_cast<std::int32_t>(quartZ) >> shift;
+  const std::int32_t sum = static_cast<std::int32_t>(
+      static_cast<std::uint32_t>(gridX) + static_cast<std::uint32_t>(gridZ));
+  const std::int32_t count = static_cast<std::int32_t>(allowedBiomes_.size());
+  std::int32_t idx = sum % count;
   if (idx < 0)
     idx += count;
   return allowedBiomes_[static_cast<std::size_t>(idx)];

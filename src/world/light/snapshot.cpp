@@ -223,16 +223,24 @@ LightSectionSnapshot::LightSectionSnapshot(
 int LightChunkSnapshot::lightValue(LightLayer layer, int x, int y,
                                    int z) const {
   const int sectionY = y >> 4;
+  const int maxLightSectionY = minBlockSectionY + blockSectionCount;
   const LightSectionSnapshot *current = section(sectionY);
-  if (!current)
+  if (!current) {
+    // Matches 26.1 SkyLightSectionStorage.getLightValue (SkyLightSectionStorage.java:29, 47):
+    // above the top light section (sectionY > maxBlockSectionY), sky light is 15
+    // when sky light is enabled; below minLightSectionY (minBlockSectionY - 1)
+    // and for block light outside the light section range, return 0.
+    if (layer == LightLayer::Sky && skyLightEnabled &&
+        sectionY > maxLightSectionY)
+      return 15;
     return 0;
+  }
   const auto layerIndex = static_cast<std::size_t>(layer);
   if (!current->layers[layerIndex].isMissing())
     return current->light(layer, x & 15, y & 15, z & 15);
   if (layer == LightLayer::Block || !skyLightEnabled)
     return 0;
-  for (int aboveY = sectionY + 1;
-       aboveY < minBlockSectionY + blockSectionCount + 1; ++aboveY) {
+  for (int aboveY = sectionY + 1; aboveY <= maxLightSectionY; ++aboveY) {
     const LightSectionSnapshot *above = section(aboveY);
     if (above && !above->layers[layerIndex].isMissing())
       return above->light(LightLayer::Sky, x & 15, 0, z & 15);

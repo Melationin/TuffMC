@@ -721,6 +721,106 @@ int main(int argc, char **argv) {
                Blocks::STONE_SLAB.defaultState().with("type", "top")) > 0);
   }
 
+  // 14. [S4B-P2-1] HeightmapPlacement drops empty columns at or below minY (no downstream RNG draws)
+  {
+    auto goldCf = std::make_shared<ConfiguredFeature>();
+    goldCf->kind = ConfiguredFeature::Kind::SimpleBlock;
+    goldCf->stateProvider.kind = BlockStateProvider::Kind::Simple;
+    goldCf->stateProvider.simpleState = Blocks::GOLD_BLOCK.defaultState();
+
+    PlacedFeature pf;
+    pf.inlineFeature = goldCf;
+    PlacementModifier hmMod;
+    hmMod.kind = PlacementModifier::Kind::Heightmap;
+    hmMod.heightmap = HeightmapType::MotionBlocking;
+    PlacementModifier rarityMod;
+    rarityMod.kind = PlacementModifier::Kind::RarityFilter;
+    rarityMod.rarityChance = 1; // Always passes when reached, consuming 1 nextFloat()
+    pf.placement.push_back(hmMod);
+    pf.placement.push_back(rarityMod);
+
+    // 14a. Completely empty column -> heightmap == minY (0) -> dropped without running RarityFilter or placing.
+    {
+      RegionFixture fx(endGen, kSeed);
+      XoroshiroRandomSource rng(kSeed + 1600);
+      XoroshiroRandomSource untouched(kSeed + 1600);
+      assert(!pf.place(*fx.region, endGen, kSeed, rng, Pos{8, 0, 8}));
+      assert(fx.center().getBlockState(8, 0, 8).isAir());
+      assert(rng.nextLong() == untouched.nextLong());
+    }
+
+    // 14b. Column with stone at minY (0) -> heightmap == 1 > minY -> runs RarityFilter (1 draw) and places at y=1.
+    {
+      RegionFixture fx(endGen, kSeed);
+      fx.setWorld(8, 0, 8, Blocks::STONE.defaultState());
+      XoroshiroRandomSource rng(kSeed + 1600);
+      XoroshiroRandomSource oracle(kSeed + 1600);
+      assert(pf.place(*fx.region, endGen, kSeed, rng, Pos{8, 0, 8}));
+      assert(fx.center().getBlockState(8, 1, 8).is(Blocks::GOLD_BLOCK));
+      (void)oracle.nextFloat();
+      assert(rng.nextLong() == oracle.nextLong());
+    }
+  }
+
+  // 15. [S4B-P2-2] ScatteredOre rounds negative half-block offsets toward +inf (Java Math.round)
+  {
+    struct ScriptedScatteredRandom final : public RandomSource {
+      std::vector<float> floats;
+      std::size_t floatIdx = 0;
+      std::int32_t triesRet = 0;
+
+      PositionalRandomFactory forkPositional() override {
+        return PositionalRandomFactory::legacy(0);
+      }
+      void setSeed(std::int64_t) override {}
+      std::int32_t nextInt() override { return 0; }
+      std::int32_t nextInt(std::int32_t) override { return triesRet; }
+      std::int64_t nextLong() override { return 0; }
+      bool nextBoolean() override { return false; }
+      float nextFloat() override {
+        return floatIdx < floats.size() ? floats[floatIdx++] : 0.0f;
+      }
+      double nextDouble() override { return 0.0; }
+      double nextGaussian() override { return 0.0; }
+    };
+
+    const ConfiguredFeature *debrisOrig =
+        reg.findConfiguredFeature("minecraft:ore_ancient_debris_large");
+    assert(debrisOrig != nullptr);
+    ConfiguredFeature debris = *debrisOrig;
+    debris.oreSize = 4;
+
+    RegionFixture fx(neGen, kSeed);
+    fx.fill(4, 28, Blocks::NETHERRACK.defaultState());
+
+    ScriptedScatteredRandom rng;
+    rng.triesRet = 4; // i = 0 (md=0), 1 (md=1), 2 (md=2), 3 (md=3)
+    rng.floats = {
+        // i = 0, md = 0 -> (0, 0, 0)
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        // i = 1, md = 1 -> (-0.5, -0.5, +0.5) => Java Math.round => (0, 0, +1)
+        0.0f, 0.5f, 0.25f, 0.75f, 0.5f, 0.0f,
+        // i = 2, md = 2 -> (-1.5, -0.5, +1.5) => Java Math.round => (-1, 0, +2)
+        0.0f, 0.75f, 0.0f, 0.25f, 0.75f, 0.0f,
+        // i = 3, md = 3 -> (-1.5, -1.5, -1.5) => Java Math.round => (-1, -1, -1)
+        0.0f, 0.5f, 0.0f, 0.5f, 0.0f, 0.5f,
+    };
+
+    const Pos origin{8, 16, 8};
+    assert(debris.place(*fx.region, neGen, kSeed, rng, origin));
+
+    // Exact Java Math.round placements:
+    assert(fx.center().getBlockState(8, 16, 8).is(Blocks::ANCIENT_DEBRIS));
+    assert(fx.center().getBlockState(8, 16, 9).is(Blocks::ANCIENT_DEBRIS));
+    assert(fx.center().getBlockState(7, 16, 10).is(Blocks::ANCIENT_DEBRIS));
+    assert(fx.center().getBlockState(7, 15, 7).is(Blocks::ANCIENT_DEBRIS));
+
+    // Old std::lround (round half away from zero) positions must NOT be placed:
+    assert(fx.center().getBlockState(7, 15, 9).is(Blocks::NETHERRACK));
+    assert(fx.center().getBlockState(6, 15, 10).is(Blocks::NETHERRACK));
+    assert(fx.center().getBlockState(6, 14, 6).is(Blocks::NETHERRACK));
+  }
+
   std::cout << "batch3_features_test passed!\n";
   return 0;
 }

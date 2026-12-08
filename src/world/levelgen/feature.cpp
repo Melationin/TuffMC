@@ -1508,7 +1508,8 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
       auto randAxis = [&]() {
         const float a = rng.nextFloat();
         const float b = rng.nextFloat();
-        return static_cast<int>(std::lround((a - b) * md));
+        const float v = (a - b) * static_cast<float>(md);
+        return static_cast<int>(std::floor(static_cast<double>(v) + 0.5));
       };
       const int dx = randAxis();
       const int dy = randAxis();
@@ -2389,7 +2390,8 @@ bool PlacedFeature::place(WorldGenRegion &region,
     }
     case PlacementModifier::Kind::Heightmap: {
       const int y = safeGetHeight(region, mod.heightmap, p.x, p.z);
-      self(self, nextIdx, Pos{p.x, y, p.z});
+      if (y > region.minY())
+        self(self, nextIdx, Pos{p.x, y, p.z});
       break;
     }
     case PlacementModifier::Kind::RandomOffset: {
