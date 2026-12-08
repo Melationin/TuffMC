@@ -2640,6 +2640,46 @@ void testTrack5cP0Fixes() {
     dispatcher.run("function test:budget_ten", src, ctx);
     require(world.scoreboard().getPlayerScoreInfo("#fn", "cnt")->value == 3,
             "S5C-P0-3: function stops once shared ExecutionBudget hits 0");
+
+    // B2-R2: Plain `/return run` is a CustomModifierExecutor and must NOT be
+    // blocked by low max_command_forks=1, while regular `/execute as` still is.
+    rules.maxCommandChainLength = 65536;
+    rules.maxCommandForks = 1;
+    dispatcher.run("scoreboard players set #rr cnt 0", src, ctx);
+    src.messages.clear();
+    require(dispatcher.run("return run scoreboard players add #rr cnt 7", src,
+                           ctx) == 7 &&
+                !has(src, "command.forkLimit") &&
+                world.scoreboard().getPlayerScoreInfo("#rr", "cnt")->value == 7,
+            "B2-R2: plain /return run succeeds even when max_command_forks=1");
+    src.messages.clear();
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig,limit=1] run scoreboard players add #rr cnt 1",
+                src, ctx) == 0 &&
+                has(src, "command.forkLimit") &&
+                world.scoreboard().getPlayerScoreInfo("#rr", "cnt")->value == 7,
+            "B2-R2: regular /execute modifier still hits max_command_forks=1");
+
+    // B2-R3 + S5C-P0-3: Mid-function `gamerule max_command_forks 1` must NOT
+    // apply until the next top-level command execution (Commands.java:394-410).
+    rules.maxCommandForks = 64;
+    world.registerFunction(
+        "test:mid_change_forks",
+        {"gamerule max_command_forks 1",
+         "execute as @e[type=minecraft:pig,limit=3] run scoreboard players add #mf cnt 1"});
+    dispatcher.run("scoreboard players set #mf cnt 0", src, ctx);
+    src.messages.clear();
+    dispatcher.run("function test:mid_change_forks", src, ctx);
+    require(rules.maxCommandForks == 1 &&
+                world.scoreboard().getPlayerScoreInfo("#mf", "cnt")->value == 3,
+            "B2-R3: mid-function max_command_forks change does not affect current invocation");
+    src.messages.clear();
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig,limit=3] run scoreboard players add #mf cnt 1",
+                src, ctx) == 0 &&
+                has(src, "command.forkLimit") &&
+                world.scoreboard().getPlayerScoreInfo("#mf", "cnt")->value == 3,
+            "B2-R3: new max_command_forks=1 takes effect on next top-level command");
   }
 
   // --- S5C-P0-4: Skipped /execute conditional branches must NOT overwrite store ---
@@ -2732,13 +2772,15 @@ void testTrack5cP0Fixes() {
                 world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 1,
             "S5C-P0-8: leaf ran ONLY once and stored 1");
 
-    // All branches dropped inside /return run reports failure (false, 0)
+    // S5C-P0-4: All branches dropped inside top-level `/return run` must NOT
+    // invoke an outer pre-`return run` `/execute store` callback (top frame's
+    // ReturnValueConsumer is CommandResultCallback.EMPTY, Commands.java:334).
     dispatcher.run("scoreboard players set #out ret 77", src, ctx);
     dispatcher.run(
         "execute store result score #out ret run return run execute if entity @e[tag=none] run scoreboard players set #other ret 1",
         src, ctx);
-    require(world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 0,
-            "S5C-P0-8: dropped branches inside /return run store 0");
+    require(world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 77,
+            "S5C-P0-4: top-level dropped /return run does not overwrite pre-return store");
 
     // Inside a function: dropped /return run terminates function with failure
     world.registerFunction(
@@ -2753,6 +2795,73 @@ void testTrack5cP0Fixes() {
     require(world.scoreboard().getPlayerScoreInfo("#ok", "ret")->value == 0 &&
                 world.scoreboard().getPlayerScoreInfo("#after", "ret")->value == 5,
             "S5C-P0-8: dropped /return run aborts function with failure and skips later lines");
+
+    // B2-R4: Forked leaf `/return <val>` (NOT `/return run`) executes for EVERY
+    // surviving branch so all per-entity `/execute store` callbacks fire before
+    // the enclosing function stops after the current command line.
+    world.registerFunction(
+        "test:forked_return",
+        {"execute as @e[type=minecraft:pig] store result score @s ret run return 9",
+         "scoreboard players set #fork_after ret 1"});
+    dispatcher.run("scoreboard players set @e[type=minecraft:pig] ret 0", src,
+                   ctx);
+    dispatcher.run("scoreboard players set #fork_after ret 0", src, ctx);
+    require(dispatcher.run("function test:forked_return", src, ctx) == 9,
+            "B2-R4: forked leaf /return 9 returns 9 from enclosing function");
+    require(world.scoreboard()
+                    .getPlayerScoreInfo(entityScoreboardName(*pig1), "ret")
+                    ->value == 9 &&
+                world.scoreboard()
+                    .getPlayerScoreInfo(entityScoreboardName(*pig2), "ret")
+                    ->value == 9 &&
+                world.scoreboard()
+                    .getPlayerScoreInfo(entityScoreboardName(*pig3), "ret")
+                    ->value == 9,
+            "B2-R4: forked /return 9 stores 9 for ALL 3 pigs");
+    require(world.scoreboard().getPlayerScoreInfo("#fork_after", "ret")->value ==
+                0,
+            "B2-R4: lines after forked /return 9 in enclosing function are skipped");
+
+    // S5C-P0-7: `/return run function #tag` sees `isReturnChain == true`,
+    // enabling returnParentFrame short-circuiting on tags and FallthroughTask
+    // failure on void functions.
+    world.registerFunction("test:tag_ret_first", {"return 17"});
+    world.registerFunction("test:tag_ret_second",
+                           {"scoreboard players set #tag_second ret 1"});
+    world.registerFunctionTag("test:ret_short_tag",
+                              {"test:tag_ret_first", "test:tag_ret_second"});
+    world.registerFunction("test:void_leaf",
+                           {"scoreboard players add #void_ran ret 1"});
+    world.registerFunction("test:outer_void_ret",
+                           {"return run function test:void_leaf",
+                            "scoreboard players set #outer_void_after ret 1"});
+    dispatcher.run("scoreboard players set #tag_second ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #void_ran ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #outer_void_after ret 0", src, ctx);
+    require(dispatcher.run("return run function #test:ret_short_tag", src,
+                           ctx) == 17 &&
+                world.scoreboard()
+                        .getPlayerScoreInfo("#tag_second", "ret")
+                        ->value == 0,
+            "S5C-P0-7: /return run function #tag short-circuits after first returning function");
+    dispatcher.run("scoreboard players set #void_ok ret 5", src, ctx);
+    dispatcher.run(
+        "execute store success score #void_ok ret run function test:outer_void_ret",
+        src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#void_ran", "ret")->value ==
+                    1 &&
+                world.scoreboard()
+                        .getPlayerScoreInfo("#outer_void_after", "ret")
+                        ->value == 0 &&
+                world.scoreboard().getPlayerScoreInfo("#void_ok", "ret")->value ==
+                    0,
+            "S5C-P0-7: /return run function <void> triggers FallthroughTask failure in enclosing function");
+    dispatcher.run("scoreboard players set #out ret 77", src, ctx);
+    dispatcher.run(
+        "execute store result score #out ret run return run function test:void_leaf",
+        src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 77,
+            "S5C-P0-7: top-level /return run function <void> FallthroughTask does not overwrite pre-return store");
 
     // Nested /return run function: inner function's normal forked command runs
     // ALL 3 pigs (must NOT inherit outer isReturnChain), then inner /return run

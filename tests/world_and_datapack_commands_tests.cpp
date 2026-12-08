@@ -785,6 +785,64 @@ void testTrack5CSelectorSnbtAndNbtPathFixes() {
       require(sel2.has_value() && sel2->findEntities(ctx, src).empty(),
               "S5C-P0-11: negated unknown predicate also matches nothing");
     }
+    {
+      // S5C-P0-11: `@s[predicate=...]` must evaluate against the entity's OWN
+      // dimension even when `/execute in <other_dim>` changed `src.world`
+      // (Java EntitySelectorOptions.java:459-477).
+      ServerWorldSet worldSet;
+      auto owLevel = std::make_unique<DimensionLevel>();
+      owLevel->stem = DimensionStem{"minecraft:overworld",
+                                    "minecraft:overworld",
+                                    overworldDimensionType()};
+      owLevel->world = std::make_unique<World>(overworldDimensionType(), 100000,
+                                               "minecraft:overworld");
+      owLevel->world->loadChunk(0, 0);
+
+      auto netherLevel = std::make_unique<DimensionLevel>();
+      netherLevel->stem = DimensionStem{"minecraft:the_nether",
+                                        "minecraft:the_nether",
+                                        netherDimensionType()};
+      netherLevel->world = std::make_unique<World>(netherDimensionType(), 100000,
+                                                   "minecraft:the_nether");
+      netherLevel->world->loadChunk(0, 0);
+
+      auto dimPreds = std::make_shared<LootTableRegistry>();
+      std::string dimErr;
+      require(dimPreds->loadSinglePredicateJson(
+                  "test:in_overworld",
+                  R"({"condition":"minecraft:location_check","predicate":{"dimension":"minecraft:overworld"}})",
+                  dimErr) &&
+                  dimPreds->loadSinglePredicateJson(
+                      "test:in_nether",
+                      R"({"condition":"minecraft:location_check","predicate":{"dimension":"minecraft:the_nether"}})",
+                      dimErr),
+              "S5C-P0-11: load dimension predicates");
+      owLevel->world->setLootTables(dimPreds);
+      netherLevel->world->setLootTables(dimPreds);
+
+      World *owPtr = owLevel->world.get();
+      worldSet.levels().push_back(std::move(owLevel));
+      worldSet.levels().push_back(std::move(netherLevel));
+
+      auto owPlayer = std::make_shared<ServerPlayer>(
+          *owPtr, Vec3{1.0, 64.0, 1.0}, "DimAlice");
+      owPtr->addEntity(owPlayer);
+
+      Context dimCtx;
+      dimCtx.worlds = &worldSet;
+      dimCtx.world = owPtr;
+      Source dimSrc = opSource(*owPtr);
+      dimSrc.entity = owPlayer.get();
+
+      require(runCmd(dispatcher, dimSrc, dimCtx,
+                     "execute as DimAlice in minecraft:the_nether if entity @s[predicate=test:in_overworld]") ==
+                  1,
+              "S5C-P0-11: @s[predicate=...] under `in the_nether` tests entity's own Overworld dimension");
+      require(runCmd(dispatcher, dimSrc, dimCtx,
+                     "execute as DimAlice in minecraft:the_nether if entity @s[predicate=test:in_nether]") ==
+                  0,
+              "S5C-P0-11: @s[predicate=in_nether] is false for Overworld entity under `in the_nether`");
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1006,6 +1064,33 @@ void testTrack5CSelectorSnbtAndNbtPathFixes() {
                   lArr->asLongs()[1] == 5000000000LL &&
                   lArr->asLongs()[6] == 4LL,
               "S5C-P0-15: valid long array parsed accurately");
+    }
+    // S5C-P0-15: Optional whitespace between typed-array prefix (B/I/L) and `;`
+    // (Java SnbtGrammar.java:623-646 + StringReaderTerms.java:54-59).
+    {
+      StringReader rSpB("[B ; 1, 2]");
+      auto spB = parseSnbtTag(rSpB);
+      require(spB && spB->isByteArray() &&
+                  spB->asBytes() == std::vector<std::int8_t>({1, 2}),
+              "S5C-P0-15: [B ; 1, 2] parses as byte array");
+
+      StringReader rSpI("[ I \t ; ]");
+      auto spI = parseSnbtTag(rSpI);
+      require(spI && spI->isIntArray() && spI->asInts().empty(),
+              "S5C-P0-15: [ I \\t ; ] parses as empty int array");
+
+      StringReader rSpL("[L ; 10L]");
+      auto spL = parseSnbtTag(rSpL);
+      require(spL && spL->isLongArray() &&
+                  spL->asLongs() == std::vector<std::int64_t>({10LL}),
+              "S5C-P0-15: [L ; 10L] parses as long array");
+
+      StringReader rListB("[B, C]");
+      auto listB = parseSnbtTag(rListB);
+      require(listB && listB->isList() && listB->asList().size() == 2 &&
+                  listB->asList()[0].isString() &&
+                  listB->asList()[0].asStringView() == "B",
+              "S5C-P0-15: [B, C] still parses as string list when not followed by ';'");
     }
 
     // Invalid / out-of-range / mistyped typed array elements MUST fail

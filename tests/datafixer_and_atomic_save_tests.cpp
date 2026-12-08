@@ -953,8 +953,10 @@ void testHeightmapUpgradeDimensionsAndClamping() {
             "S4C-R-P0-1: Status reset to minecraft:empty for below-zero retrogen");
     const nbt::Tag *blend = noiseOw.value.get("blending_data");
     require(blend && blend->isCompound() &&
-                blend->get("old_noise")->asNumber() == 1,
-            "S4C-R-P0-1: blending_data.old_noise set to 1");
+                !blend->contains("old_noise") &&
+                blend->get("min_section")->asNumber() == 0 &&
+                blend->get("max_section")->asNumber() == 16,
+            "S4C-R-P0-1 + DV 4295 BlendingDataFix: blending_data normalized to min_section=0 max_section=16 without old_noise");
     const nbt::Tag *bzr = noiseOw.value.get("below_zero_retrogen");
     require(bzr && bzr->isCompound() &&
                 bzr->get("target_status")->asStringView() == "minecraft:spawn",

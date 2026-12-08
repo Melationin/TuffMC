@@ -1742,7 +1742,7 @@ int main() try {
     assert(DataFixer::upgradeChunkNbt(pre2832, "minecraft:overworld"));
     const nbt::Tag *bd1 = pre2832.value.get("blending_data");
     assert(bd1 && bd1->isCompound());
-    assert(bd1->get("old_noise") && bd1->get("old_noise")->asNumber() == 1);
+    assert(!bd1->contains("old_noise"));
     assert(bd1->get("min_section") && bd1->get("min_section")->asNumber() == 0);
     assert(bd1->get("max_section") && bd1->get("max_section")->asNumber() == 16);
     const auto decoded1 = worldgen::decodeBlendingDataTag(*bd1);
@@ -1750,7 +1750,7 @@ int main() try {
            decoded1->sectionCount == 16);
 
     // 2) DV 3000 Overworld chunk (no retrogen, Status=full, old_noise only) ->
-    //    DV 4295 populates min_section=-4, max_section=20 while keeping old_noise.
+    //    DV 4295 replaces old_noise with min_section=-4, max_section=20.
     nbt::RootTag v3000;
     v3000.value = nbt::Tag::makeCompound();
     v3000.value.put("DataVersion", nbt::Tag::makeInt(3000));
@@ -1764,9 +1764,9 @@ int main() try {
     assert(DataFixer::upgradeChunkNbt(v3000, "minecraft:overworld"));
     const nbt::Tag *bd2 = v3000.value.get("blending_data");
     assert(bd2 && bd2->isCompound());
+    assert(!bd2->contains("old_noise"));
     assert(bd2->get("min_section") && bd2->get("min_section")->asNumber() == -4);
     assert(bd2->get("max_section") && bd2->get("max_section")->asNumber() == 20);
-    assert(bd2->get("old_noise") && bd2->get("old_noise")->asNumber() == 1);
     const auto decoded2 = worldgen::decodeBlendingDataTag(*bd2);
     assert(decoded2 != nullptr && decoded2->minSectionY == -4 &&
            decoded2->sectionCount == 24);

@@ -618,7 +618,12 @@ bool isValidObjectiveCriteria(std::string_view criteria) {
 }
 
 bool isReadOnlyObjectiveCriteria(std::string_view criteria) {
-  return criteria != "dummy" && criteria != "trigger";
+  // Matches Java 26.1 ObjectiveCriteria.java:25-35,76-95: only health, food,
+  // air, armor, xp, and level are registered with readOnly = true. All other
+  // criteria (dummy, trigger, deathCount, playerKillCount, totalKillCount,
+  // teamkill.*, killedByTeam.*, and stat criteria) are writable.
+  return criteria == "health" || criteria == "food" || criteria == "air" ||
+         criteria == "armor" || criteria == "xp" || criteria == "level";
 }
 
 ScoreRenderType defaultRenderTypeForCriteria(std::string_view criteria) {

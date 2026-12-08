@@ -71,6 +71,9 @@ bool parseBossBarUuid(std::string_view text,
 /// 管理服务器级（或单 `World` 下）所有通过 `/bossbar` 创建的自定义 BossBar。
 class BossBarManager {
 public:
+  /// 观察者操作码：0..5 对齐 ClientboundBossEventPacket 操作类型，6 表示玩家可见集合同步。
+  static constexpr std::uint8_t kOpSyncPlayers = 6;
+
   CustomBossBar *create(std::string id, nbt::Tag nameComponent,
                         std::string displayText);
   bool remove(std::string_view id);

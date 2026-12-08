@@ -695,10 +695,11 @@ void testWorldBorderScoreboardBossBarAndLeashObservers() {
       bars.create("custom:test", nbt::Tag::makeString("Test"), "Test");
   B6_CHECK(bar != nullptr);
   bar->value = 50;
+  bars.notifyUpdated("custom:test", BossBarManager::kOpSyncPlayers);
   bars.notifyUpdated("custom:test", 2);
   B6_CHECK(bars.remove("custom:test"));
   B6_CHECK(barEvents.size() == 3);
-  B6_CHECK(barEvents[0].second == 0);
+  B6_CHECK(barEvents[0].second == BossBarManager::kOpSyncPlayers);
   B6_CHECK(barEvents[1].second == 2);
   B6_CHECK(barEvents[2].second == 1);
   BossBarManager::clearWorld(world);

@@ -385,7 +385,16 @@ void testRecipeCommandsAndPlaceRecipe(const ProtocolData &protocol) {
     return w.data;
   };
 
-  // 1) limitedCrafting=true while locked -> rejected (no packets)
+  // 1) Locked recipe must be rejected EVEN when limitedCrafting=false
+  //    (matching Java 26.1 ServerGamePacketListenerImpl.handlePlaceRecipe:1944).
+  {
+    const Bytes raw = makePlacePacket(0, tableEntry->displayEntry.id, false);
+    Reader r(raw);
+    const auto out =
+        prog.handlePlaceRecipe(protocol, r, player, world, /*limitedCrafting=*/false);
+    require(out.empty(),
+            "B1-R3/S5A-P0-1: locked recipe must be rejected even when limitedCrafting=false");
+  }
   {
     const Bytes raw = makePlacePacket(0, tableEntry->displayEntry.id, false);
     Reader r(raw);
@@ -436,6 +445,78 @@ void testRecipeCommandsAndPlaceRecipe(const ProtocolData &protocol) {
   const int bulkCount = prog.grantRecipes({"*"}, protocol, grantFrames);
   require(bulkCount > 100 && !grantFrames.empty(),
           "grantRecipes(\"*\") must unlock vanilla catalog recipes");
+
+  // B1-R3: Creative full-inventory clearGrid drops remainder as ItemEntity
+  // instead of silently discarding it (ServerPlaceRecipe.java:80-87 + Inventory.java:306-315).
+  {
+    World dropWorld(overworldDimensionType(), 100000, "minecraft:overworld");
+    dropWorld.loadChunk(0, 0);
+    ServerPlayer creativePlayer(dropWorld, {4.5, 64.0, 4.5}, "CreativeCrafter");
+    creativePlayer.creative = true;
+    for (int s = 0; s < 36; ++s) {
+      creativePlayer.setInventoryItem(s, itemStack("minecraft:stone", 64));
+    }
+    // Put 4 oak_planks in slot 35 so crafting_table CAN be placed, and a stick in
+    // crafting grid slot 0 that cannot fit in the full 36-slot inventory.
+    creativePlayer.setInventoryItem(35, itemStack("minecraft:oak_planks", 4));
+    std::array<ItemStack, 4> grid{};
+    grid[0] = itemStack("minecraft:stick", 3);
+
+    PlaceRecipePacket pkt{};
+    pkt.containerId = 0;
+    pkt.recipeDisplayId = tableEntry->displayEntry.id;
+    pkt.useMaxItems = false;
+
+    const auto outcome = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(outcome.mutated && !outcome.sendGhostRecipe,
+            "B1-R3: creative placement with full inventory must succeed");
+    require(grid[0].id() == "minecraft:oak_planks" && grid[0].count == 1,
+            "B1-R3: grid must receive placed planks");
+    int droppedSticks = 0;
+    for (const auto &e : dropWorld.entities) {
+      if (e && e->isItemEntity()) {
+        const auto *ie = static_cast<const ItemEntity *>(e.get());
+        if (ie->item.id() == "minecraft:stick")
+          droppedSticks += ie->item.count;
+      }
+    }
+    require(droppedSticks == 3,
+            "B1-R3: creative full-inventory grid remainder must drop as ItemEntity");
+
+    // Also test missing-ingredients ghost-recipe path with full inventory in Creative:
+    // put 2 emeralds in grid, no planks left -> clears grid & drops 2 emeralds!
+    creativePlayer.setInventoryItem(35, itemStack("minecraft:stone", 64));
+    grid = {};
+    grid[0] = itemStack("minecraft:emerald", 2);
+    const auto ghostOutcome = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(ghostOutcome.mutated && ghostOutcome.sendGhostRecipe,
+            "B1-R3: creative missing-ingredient path must clear grid and emit ghost");
+    require(grid[0].empty(), "B1-R3: grid must be cleared");
+    int droppedEmeralds = 0;
+    for (const auto &e : dropWorld.entities) {
+      if (e && e->isItemEntity()) {
+        const auto *ie = static_cast<const ItemEntity *>(e.get());
+        if (ie->item.id() == "minecraft:emerald")
+          droppedEmeralds += ie->item.count;
+      }
+    }
+    require(droppedEmeralds == 2,
+            "B1-R3: creative ghost-recipe clearGrid remainder must drop as ItemEntity");
+
+    // Survival mode with full inventory must NOT drop or mutate grid.
+    creativePlayer.creative = false;
+    grid = {};
+    grid[0] = itemStack("minecraft:diamond", 1);
+    const std::size_t entityCountBefore = dropWorld.entities.size();
+    const auto survOutcome = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(!survOutcome.mutated && !survOutcome.sendGhostRecipe &&
+                grid[0].id() == "minecraft:diamond" &&
+                dropWorld.entities.size() == entityCountBefore,
+            "B1-R3: survival full-inventory place_recipe must do nothing");
+  }
 }
 
 void testTransactionalReloadAndRollback(const std::filesystem::path &scratch,

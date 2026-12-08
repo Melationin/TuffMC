@@ -766,6 +766,8 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
     d.run("scoreboard players set #neg bb -5", src, ctx);
     require(d.run("bossbar add test:hp \"HP\"", src, ctx) == 1,
             "S5C-P0-6: create test:hp bossbar");
+    require(observedOps.empty(),
+            "B2-R6: bossbar add with empty players must NOT fire op=0 Add");
 
     observedOps.clear();
     require(d.run("execute store result bossbar test:hp value run scoreboard players get #v bb",
@@ -781,9 +783,17 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
             "S5C-P0-6: execute store result bossbar max");
     require(bar->max == 250, "S5C-P0-6: bossbar max == 250");
 
+    // S5C-P0-6: /execute store bossbar max passes integer directly without
+    // clamping to >= 1; CustomBossBar::progress() safely returns 0.0f for max <= 0.
     d.run("execute store result bossbar test:hp max run scoreboard players get #neg bb",
           src, ctx);
-    require(bar->max == 1, "S5C-P0-6: bossbar max clamped to >= 1");
+    require(bar->max == -5 && bar->progress() == 0.0f,
+            "S5C-P0-6: execute store bossbar max stores -5 unclamped with safe progress 0.0f");
+    d.run("scoreboard players set #zero bb 0", src, ctx);
+    d.run("execute store result bossbar test:hp max run scoreboard players get #zero bb",
+          src, ctx);
+    require(bar->max == 0 && bar->progress() == 0.0f,
+            "S5C-P0-6: execute store bossbar max stores 0 unclamped with safe progress 0.0f");
 
     d.run("execute store success bossbar test:hp value run scoreboard players get #v bb",
           src, ctx);
@@ -856,9 +866,27 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
                 world.scoreboard().getPlayerScoreInfo("#tag_sum", "fn")->value ==
                     -8,
             "S5C-P0-7: function tag sums negative return values (-5 + -3 = -8)");
+
+    // S5C-P0-8: Nested `/function` returning negative values (-5, -1) must be
+    // counted in the caller's executed command count.
+    world.registerFunction("test:ret_neg1", {"return -1"});
+    world.registerFunction("test:call_neg_children",
+                           {"function test:ret_neg", "function test:ret_neg1"});
+    src.messages.clear();
+    src.hadFailure = false;
+    d.run("function test:call_neg_children", src, ctx);
+    bool sawCount2 = false;
+    for (const auto &m : src.messages) {
+      if (!m.failure && m.key == "commands.function.success.single" &&
+          !m.args.empty() && m.args[0] == "2") {
+        sawCount2 = true;
+      }
+    }
+    require(sawCount2,
+            "S5C-P0-8: nested functions returning -5 and -1 are both counted in commandsRun");
   }
 
-  // 5. S5C-P0-9: Macro function pre-parses ALL expanded lines before executing line 0
+  // 5. S5C-P0-9 & B2-R5: Macro pre-parsing verbatim & function tag partial execution
   {
     World world;
     world.loadChunk(0, 0);
@@ -880,6 +908,54 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
             "S5C-P0-9: invalid second macro line fails instantiation");
     require(world.scoreboard().getPlayerScoreInfo("#side", "mac") == nullptr,
             "S5C-P0-9: line 0 must NOT execute when line 1 fails pre-parse");
+
+    // S5C-P0-9: Expanded macro lines starting with `/` or `#` MUST fail
+    // pre-parse (MacroFunction.java:138-183) with zero side effects.
+    world.registerFunction("test:macro_raw_cmd",
+                           {"scoreboard players set #raw_side mac 1",
+                            "$$(cmd)"});
+    for (const char *badArg : {R"({cmd:"/say hi"})", R"({cmd:"#bad"})"}) {
+      src.messages.clear();
+      src.hadFailure = false;
+      const int r = d.run(std::string("function test:macro_raw_cmd ") + badArg,
+                          src, ctx);
+      require(r == 0 && src.hadFailure &&
+                  hasErrorKey(src, "commands.function.error.parse"),
+              "S5C-P0-9: macro expansion starting with / or # fails pre-parse");
+      require(world.scoreboard().getPlayerScoreInfo("#raw_side", "mac") ==
+                  nullptr,
+              "S5C-P0-9: failed / or # macro expansion produces zero side effects");
+    }
+
+    // B2-R5: In a function tag, a later bad macro function stops queuing
+    // further members and reports error, while earlier valid queued functions
+    // STILL execute (FunctionCommand.java:127-142).
+    world.registerFunction("test:tag_good1",
+                           {"$scoreboard players set #tag_g1 mac $(v)"});
+    world.registerFunction("test:tag_bad2",
+                           {"$scoreboard players set #tag_b2 mac $(v)",
+                            "$not_a_command $(v)"});
+    world.registerFunction("test:tag_good3",
+                           {"$scoreboard players set #tag_g3 mac $(v)"});
+    world.registerFunctionTag("test:macro_partial_tag",
+                              {"test:tag_good1", "test:tag_bad2",
+                               "test:tag_good3"});
+    src.messages.clear();
+    src.hadFailure = false;
+    const int tagRes =
+        d.run("function #test:macro_partial_tag {v:42}", src, ctx);
+    require(tagRes == 0 && src.hadFailure &&
+                hasErrorKey(src, "commands.function.error.parse"),
+            "B2-R5: bad later macro in function tag reports parse error");
+    require(world.scoreboard().getPlayerScoreInfo("#tag_g1", "mac") !=
+                    nullptr &&
+                world.scoreboard().getPlayerScoreInfo("#tag_g1", "mac")->value ==
+                    42,
+            "B2-R5: earlier valid function in tag STILL executes");
+    require(world.scoreboard().getPlayerScoreInfo("#tag_b2", "mac") == nullptr,
+            "B2-R5: failing macro function itself executes 0 lines atomically");
+    require(world.scoreboard().getPlayerScoreInfo("#tag_g3", "mac") == nullptr,
+            "B2-R5: functions queued after failing member do NOT execute");
   }
 
   // 6. S5C-P0-10: /msg (/tell, /w) selector permission guard
@@ -991,8 +1067,21 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
     Source owSrc = makeAdminSource(*owPtr, alice.get());
     Source netherSrc = makeAdminSource(*netherPtr, bob.get());
 
+    std::vector<std::uint8_t> owBossOps;
+    std::vector<std::uint8_t> netherBossOps;
+    owPtr->observers().bossBarObserver = [&](const CustomBossBar &,
+                                             std::uint8_t op) {
+      owBossOps.push_back(op);
+    };
+    netherPtr->observers().bossBarObserver = [&](const CustomBossBar &,
+                                                 std::uint8_t op) {
+      netherBossOps.push_back(op);
+    };
+
     require(d.run("bossbar add test:global \"Global Boss\"", owSrc, ctx) == 1,
             "S5C-P0-19: add bossbar in overworld");
+    require(owBossOps.empty() && netherBossOps.empty(),
+            "B2-R6: bossbar add does not fire op=0 while players is empty");
     require(d.run("bossbar list", netherSrc, ctx) == 1,
             "S5C-P0-19: bossbar visible from nether");
     require(d.run("bossbar set test:global value 33", netherSrc, ctx) == 33,
@@ -1000,8 +1089,15 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
     require(d.run("bossbar get test:global value", owSrc, ctx) == 33,
             "S5C-P0-19: overworld observes nether bossbar update");
 
+    owBossOps.clear();
+    netherBossOps.clear();
     require(d.run("bossbar set test:global players @a", owSrc, ctx) == 2,
             "S5C-P0-20: set players across dimensions");
+    require(owBossOps.size() == 1 &&
+                owBossOps[0] == BossBarManager::kOpSyncPlayers &&
+                netherBossOps.size() == 1 &&
+                netherBossOps[0] == BossBarManager::kOpSyncPlayers,
+            "B2-R6: bossbar set players notifies each unique observer once with op=6");
     const CustomBossBar *globalBar =
         BossBarManager::forWorld(*owPtr).get("test:global");
     require(globalBar != nullptr && globalBar->players.contains(aliceUuid) &&
@@ -1084,6 +1180,50 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
                 world.scoreboard().getPlayerScoreInfo("Alice", "pts")->value ==
                     18,
             "S5C-P0-21: non-swap read from read-only source into dummy succeeds");
+
+    // B2-R1 + S5C-P0-21: Verify all 6 Java ObjectiveCriteria read-only criteria
+    // (health, food, air, armor, xp, level) are rejected, while deathCount,
+    // playerKillCount, totalKillCount, teamkill.*, killedByTeam.*, and stat
+    // criteria are WRITABLE (ObjectiveCriteria.java:25-35,76-95).
+    for (const char *roCrit : {"food", "air", "armor", "xp", "level"}) {
+      const std::string objName = std::string("ro_") + roCrit;
+      require(d.run("scoreboard objectives add " + objName + " " + roCrit, src,
+                    ctx) > 0,
+              "B2-R1: add read-only objective");
+      src.messages.clear();
+      src.hadFailure = false;
+      require(d.run("scoreboard players set Alice " + objName + " 5", src,
+                    ctx) == 0 &&
+                  src.hadFailure &&
+                  hasErrorKey(src, "arguments.objective.readonly"),
+              "B2-R1: read-only criteria rejected by scoreboard players set");
+    }
+    const std::pair<const char *, const char *> writableCriteria[] = {
+        {"deaths", "deathCount"},
+        {"pkills", "playerKillCount"},
+        {"tkills", "totalKillCount"},
+        {"teamk", "teamkill.red"},
+        {"kbt", "killedByTeam.blue"},
+        {"stat_jump", "minecraft.custom:minecraft.jump"},
+    };
+    for (const auto &[objName, crit] : writableCriteria) {
+      require(d.run(std::string("scoreboard objectives add ") + objName + " " +
+                        crit,
+                    src, ctx) > 0,
+              "B2-R1: add writable criteria objective");
+      src.messages.clear();
+      src.hadFailure = false;
+      require(d.run(std::string("scoreboard players set Alice ") + objName +
+                        " 7",
+                    src, ctx) == 7 &&
+                  !src.hadFailure &&
+                  world.scoreboard().getPlayerScoreInfo("Alice", objName) !=
+                      nullptr &&
+                  world.scoreboard()
+                          .getPlayerScoreInfo("Alice", objName)
+                          ->value == 7,
+              "B2-R1: death/kill/teamkill/stat objective criteria are writable");
+    }
   }
 
   // 11. S5C-P0-22 & S5C-P0-23: Scoreboard Locked load default & styled NumberFormat flat layout

@@ -482,8 +482,14 @@ void PlayerListStore::loadBannedPlayers(bool createMissing) {
       }
       bannedPlayers_.push_back(std::move(entry));
     }
-    if (removedExpired)
-      saveBannedPlayers();
+    if (removedExpired) {
+      try {
+        saveBannedPlayers();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to save user banlist (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
   } catch (const std::exception &ex) {
     bannedPlayers_.clear();
     emitWarning("Failed to load user banlist (" + path.string() +
@@ -558,8 +564,14 @@ void PlayerListStore::loadBannedIps(bool createMissing) {
       }
       bannedIps_.push_back(std::move(entry));
     }
-    if (removedExpired)
-      saveBannedIps();
+    if (removedExpired) {
+      try {
+        saveBannedIps();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to save ip banlist (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
   } catch (const std::exception &ex) {
     bannedIps_.clear();
     emitWarning("Failed to load ip banlist (" + path.string() +

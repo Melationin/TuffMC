@@ -189,9 +189,11 @@ struct Source {
     int value = 0;
   };
   std::shared_ptr<ReturnFrame> returnFrame;
-  // 对应 ExecutionContext.commandQuota / max_command_sequence_length（跨函数调用与分叉共享配额）。
+  // 对应 ExecutionContext.commandQuota / forkLimit（max_command_sequence_length
+  // 与 max_command_forks，在顶层命令入口捕获一次，跨函数调用与分叉共享）。
   struct ExecutionBudget {
     int remainingCommands = 65536;
+    int forkLimit = 65536;
     bool exhausted = false;
   };
   std::shared_ptr<ExecutionBudget> executionBudget;

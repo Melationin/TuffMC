@@ -123,9 +123,17 @@ void BossBarManager::notifyObserver(const CustomBossBar &bar,
                                     std::uint8_t op) const {
   if (observers_ && observers_->bossBarObserver)
     observers_->bossBarObserver(bar, op);
+  std::vector<const WorldObservers *> notified;
+  notified.reserve(linkedObservers_.size() + 1);
+  if (observers_)
+    notified.push_back(observers_);
   for (const WorldObservers *obs : linkedObservers_) {
-    if (obs && obs != observers_ && obs->bossBarObserver)
-      obs->bossBarObserver(bar, op);
+    if (!obs || !obs->bossBarObserver)
+      continue;
+    if (std::find(notified.begin(), notified.end(), obs) != notified.end())
+      continue;
+    notified.push_back(obs);
+    obs->bossBarObserver(bar, op);
   }
 }
 
@@ -151,7 +159,10 @@ CustomBossBar *BossBarManager::create(std::string id, nbt::Tag nameComponent,
   bar.name = std::move(nameComponent);
   bar.displayText = std::move(displayText);
   auto [it, _] = bars_.emplace(std::move(id), std::move(bar));
-  notifyObserver(it->second, 0);
+  // Matches Java ServerBossEvent / CustomBossEvent: a newly created bar has no
+  // viewers yet, so do not broadcast an Add packet while `players` is empty.
+  if (!it->second.players.empty())
+    notifyObserver(it->second, 0);
   return &it->second;
 }
 

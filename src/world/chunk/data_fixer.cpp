@@ -2463,9 +2463,9 @@ void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
 
 void fixChunkBlendingDataV4295(nbt::Tag &root, const FixContext &ctx) {
   // Matches Java 26.1 BlendingDataFix (BlendingDataFix.java:35-68,
-  // DataFixers.java:1474): normalize blending_data to min_section/max_section
-  // (-4..20 for 384-tall Overworld chunks, 0..16 for below_zero_retrogen chunks)
-  // while preserving legacy old_noise when present and skipping flat Overworld.
+  // DataFixers.java:1474): replace blending_data (erasing legacy old_noise)
+  // with min_section/max_section (-4..20 for 384-tall Overworld chunks, 0..16
+  // for below_zero_retrogen chunks) while skipping flat Overworld.
   if (!root.isCompound())
     return;
   std::string_view dimensionId = ctx.dataId;
@@ -2486,15 +2486,7 @@ void fixChunkBlendingDataV4295(nbt::Tag &root, const FixContext &ctx) {
   if (generatorId == "minecraft:flat" || generatorId == "flat")
     return;
 
-  std::optional<std::int8_t> preservedOldNoise;
   const bool hadBlendingData = root.contains("blending_data");
-  if (const nbt::Tag *existing = root.get("blending_data");
-      existing && existing->isCompound()) {
-    if (const nbt::Tag *on = existing->get("old_noise");
-        on && on->isInteger()) {
-      preservedOldNoise = static_cast<std::int8_t>(on->asNumber() != 0 ? 1 : 0);
-    }
-  }
 
   const bool isExplicitOverworld =
       dimensionId == "minecraft:overworld" || dimensionId == "overworld";
@@ -2522,8 +2514,6 @@ void fixChunkBlendingDataV4295(nbt::Tag &root, const FixContext &ctx) {
     nbt::Tag bd = nbt::Tag::makeCompound();
     bd.put("min_section", nbt::Tag::makeInt(minSection));
     bd.put("max_section", nbt::Tag::makeInt(maxSection));
-    if (preservedOldNoise.has_value())
-      bd.put("old_noise", nbt::Tag::makeByte(*preservedOldNoise));
     root.put("blending_data", std::move(bd));
   };
 

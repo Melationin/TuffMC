@@ -70,6 +70,7 @@
 #include <limits>
 #include <locale>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -588,7 +589,7 @@ public:
   ServerWatchdog(const ServerWatchdog &) = delete;
   ServerWatchdog &operator=(const ServerWatchdog &) = delete;
 
-  void start() {
+  void start(std::chrono::steady_clock::time_point initialNextTick) {
     if (maxTickTimeMs_ <= 0)
       return;
     bool expected = false;
@@ -596,18 +597,66 @@ public:
                                           std::memory_order_acq_rel)) {
       return;
     }
-    lastTickNanos_.store(nowNanos(), std::memory_order_release);
+    const std::int64_t anchor =
+        std::max(toNanos(initialNextTick), nowNanos());
+    inSocketWait_.store(false, std::memory_order_relaxed);
+    tickStartNanos_.store(anchor, std::memory_order_relaxed);
+    nextTickDeadlineNanos_.store(anchor, std::memory_order_relaxed);
+    tickEpoch_.store(0, std::memory_order_release);
     thread_ = std::thread([this] { run(); });
   }
 
-  void heartbeat(int ticksCompleted, int activeConnections,
-                 double targetMsPerTick) noexcept {
-    lastTickNanos_.store(nowNanos(), std::memory_order_release);
+  void beginSocketWait() noexcept {
+    inSocketWait_.store(true, std::memory_order_release);
+  }
+
+  void endSocketWait(std::chrono::steady_clock::time_point nextTickDeadline,
+                     int ticksCompleted, int activeConnections,
+                     double targetMsPerTick) noexcept {
+    const std::int64_t anchor =
+        std::max(toNanos(nextTickDeadline), nowNanos());
+    nextTickDeadlineNanos_.store(anchor, std::memory_order_release);
     ticksCompleted_.store(ticksCompleted, std::memory_order_relaxed);
     activeConnections_.store(activeConnections, std::memory_order_relaxed);
     targetTickMsX100_.store(
         static_cast<std::int64_t>(std::llround(targetMsPerTick * 100.0)),
         std::memory_order_relaxed);
+    inSocketWait_.store(false, std::memory_order_release);
+  }
+
+  void beginTick(std::chrono::steady_clock::time_point tickStart,
+                 std::chrono::steady_clock::time_point nextTickDeadline,
+                 int ticksCompleted, int activeConnections,
+                 double targetMsPerTick) noexcept {
+    const std::int64_t startNanos = toNanos(tickStart);
+    tickStartNanos_.store(startNanos, std::memory_order_relaxed);
+    nextTickDeadlineNanos_.store(std::max(toNanos(nextTickDeadline), startNanos),
+                                 std::memory_order_relaxed);
+    ticksCompleted_.store(ticksCompleted, std::memory_order_relaxed);
+    activeConnections_.store(activeConnections, std::memory_order_relaxed);
+    targetTickMsX100_.store(
+        static_cast<std::int64_t>(std::llround(targetMsPerTick * 100.0)),
+        std::memory_order_relaxed);
+    inSocketWait_.store(false, std::memory_order_relaxed);
+    // Odd epoch marks an active tick in progress.
+    const std::uint64_t prev = tickEpoch_.load(std::memory_order_relaxed);
+    tickEpoch_.store((prev & ~1ULL) + 1ULL, std::memory_order_release);
+  }
+
+  void endTick(std::chrono::steady_clock::time_point nextTickDeadline,
+               int ticksCompleted, int activeConnections,
+               double targetMsPerTick) noexcept {
+    const std::int64_t anchor =
+        std::max(toNanos(nextTickDeadline), nowNanos());
+    nextTickDeadlineNanos_.store(anchor, std::memory_order_relaxed);
+    ticksCompleted_.store(ticksCompleted, std::memory_order_relaxed);
+    activeConnections_.store(activeConnections, std::memory_order_relaxed);
+    targetTickMsX100_.store(
+        static_cast<std::int64_t>(std::llround(targetMsPerTick * 100.0)),
+        std::memory_order_relaxed);
+    // Even epoch marks idle inter-tick state (no active tick).
+    const std::uint64_t prev = tickEpoch_.load(std::memory_order_relaxed);
+    tickEpoch_.store((prev + 1ULL) & ~1ULL, std::memory_order_release);
   }
 
   void stop() noexcept {
@@ -622,10 +671,15 @@ public:
   }
 
 private:
-  static std::int64_t nowNanos() noexcept {
+  static std::int64_t
+  toNanos(std::chrono::steady_clock::time_point tp) noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
+               tp.time_since_epoch())
         .count();
+  }
+
+  static std::int64_t nowNanos() noexcept {
+    return toNanos(std::chrono::steady_clock::now());
   }
 
   static std::string formatLocalTimestamp(bool forFilename) {
@@ -660,14 +714,39 @@ private:
     while (running_.load(std::memory_order_acquire)) {
       if (stopRequested || tuff::server::isStopRequested())
         return;
-      const std::int64_t lastNanos =
-          lastTickNanos_.load(std::memory_order_acquire);
-      const std::int64_t curNanos = nowNanos();
-      const std::int64_t deltaNanos = curNanos - lastNanos;
-      if (deltaNanos > maxTickTimeNanos_) {
+      const std::uint64_t epoch1 = tickEpoch_.load(std::memory_order_acquire);
+      const bool inTick = (epoch1 & 1ULL) != 0ULL;
+      const bool waitingSocket =
+          !inTick && inSocketWait_.load(std::memory_order_acquire);
+      std::int64_t deltaNanos = 0;
+      bool overdue = false;
+      if (inTick) {
+        const std::int64_t startNanos =
+            tickStartNanos_.load(std::memory_order_acquire);
+        const std::uint64_t epoch2 = tickEpoch_.load(std::memory_order_acquire);
+        if (epoch1 == epoch2) {
+          deltaNanos = nowNanos() - startNanos;
+          overdue = deltaNanos > maxTickTimeNanos_;
+        }
+      } else if (!waitingSocket) {
+        const std::int64_t deadlineNanos =
+            nextTickDeadlineNanos_.load(std::memory_order_acquire);
+        const std::uint64_t epoch2 = tickEpoch_.load(std::memory_order_acquire);
+        if (epoch1 == epoch2 &&
+            !inSocketWait_.load(std::memory_order_acquire)) {
+          deltaNanos = nowNanos() - deadlineNanos;
+          overdue = deltaNanos > maxTickTimeNanos_;
+        }
+      }
+      if (overdue) {
+        // Re-verify state right before terminating to avoid any TOCTOU race
+        // across tick completion or entering inter-tick socket wait.
+        const std::uint64_t epochConfirm =
+            tickEpoch_.load(std::memory_order_acquire);
         if (!running_.load(std::memory_order_acquire) || stopRequested ||
-            tuff::server::isStopRequested()) {
-          return;
+            tuff::server::isStopRequested() || epochConfirm != epoch1 ||
+            (!inTick && inSocketWait_.load(std::memory_order_acquire))) {
+          continue;
         }
         lock.unlock();
         const double deltaSec = static_cast<double>(deltaNanos) / 1.0e9;
@@ -737,7 +816,11 @@ private:
         std::_Exit(1);
       }
       const std::int64_t remainingNanos =
-          std::max<std::int64_t>(1000000LL, maxTickTimeNanos_ - deltaNanos);
+          waitingSocket
+              ? maxTickTimeNanos_
+              : std::max<std::int64_t>(
+                    1000000LL,
+                    maxTickTimeNanos_ - std::max<std::int64_t>(0, deltaNanos));
       const auto sleepMs = std::chrono::milliseconds(
           std::clamp<std::int64_t>(remainingNanos / 1000000LL, 1, 1000));
       cv_.wait_for(lock, sleepMs, [this] {
@@ -753,7 +836,10 @@ private:
   tuff::server::ServerLogger *logger_ = nullptr;
   std::thread::id mainThreadId_;
   std::atomic<bool> running_{false};
-  std::atomic<std::int64_t> lastTickNanos_{0};
+  std::atomic<bool> inSocketWait_{false};
+  std::atomic<std::uint64_t> tickEpoch_{0};
+  std::atomic<std::int64_t> tickStartNanos_{0};
+  std::atomic<std::int64_t> nextTickDeadlineNanos_{0};
   std::atomic<int> ticksCompleted_{0};
   std::atomic<int> activeConnections_{0};
   std::atomic<std::int64_t> targetTickMsX100_{5000};
@@ -885,6 +971,7 @@ struct Connection {
   bool statsSavedOnDisconnect_ = false;
   bool playerSavedOnDisconnect_ = false;
   std::string playerUuidStr;
+  std::set<std::array<std::int32_t, 4>> visibleCustomBossBars;
   std::optional<nbt::RootTag> loadedPlayerDoc;
   bool respawnForced = false;
   int effectiveOpLevel = 0;
@@ -2712,6 +2799,7 @@ int runServer(int argc, char **argv) {
       if (c.detached)
         return;
       c.detached = true;
+      c.visibleCustomBossBars.clear();
       if (c.session) {
         const auto pid = static_cast<std::uint64_t>(c.session->playerId());
         const bool wasBackpressure = c.session->closedByBackpressure();
@@ -3104,50 +3192,106 @@ int runServer(int argc, char **argv) {
       targetWorld.observers().bossBarObserver =
           [&, wp](const CustomBossBar &bar, std::uint8_t op) {
             assertMainThread("bossBarObserver");
-            Uuid barUuid{};
-            for (std::size_t i = 0; i < 4; ++i) {
-              const auto w = static_cast<std::uint32_t>(bar.uuidWords[i]);
-              barUuid[i * 4 + 0] = static_cast<std::uint8_t>((w >> 24) & 0xFFu);
-              barUuid[i * 4 + 1] = static_cast<std::uint8_t>((w >> 16) & 0xFFu);
-              barUuid[i * 4 + 2] = static_cast<std::uint8_t>((w >> 8) & 0xFFu);
-              barUuid[i * 4 + 3] = static_cast<std::uint8_t>(w & 0xFFu);
-            }
-            Bytes frameBytes;
-            switch (static_cast<BossEventOperation>(op)) {
-            case BossEventOperation::Add:
-              frameBytes = encodeBossEventAdd(bar, data);
-              break;
-            case BossEventOperation::Remove:
-              frameBytes = encodeBossEventRemove(barUuid, data);
-              break;
-            case BossEventOperation::UpdateProgress:
-              frameBytes =
-                  encodeBossEventUpdateProgress(barUuid, bar.progress(), data);
-              break;
-            case BossEventOperation::UpdateName:
-              frameBytes = encodeBossEventUpdateName(
-                  barUuid,
-                  bar.name.isEnd() ? nbt::Tag::makeString(bar.displayText)
-                                   : bar.name,
-                  data);
-              break;
-            case BossEventOperation::UpdateStyle:
-              frameBytes = encodeBossEventUpdateStyle(barUuid, bar.color,
-                                                      bar.overlay, data);
-              break;
-            case BossEventOperation::UpdateProperties:
-              frameBytes = encodeBossEventUpdateProperties(
-                  barUuid, bar.darkenScreen, bar.playMusic,
-                  bar.createWorldFog, data);
-              break;
-            default:
-              return;
-            }
-            for (auto &c : connections)
-              if (isConnectionActive(*c) && &c->session->world() == wp) {
-                c->session->sendBossEventRaw(frameBytes);
-                flushIfBurst(c);
+            const Uuid barUuid = uuidFromWords(bar.uuidWords);
+            Bytes addFrame;
+            Bytes removeFrame;
+            Bytes updateFrame;
+            auto getAddFrame = [&]() -> const Bytes & {
+              if (addFrame.empty())
+                addFrame = encodeBossEventAdd(bar, data);
+              return addFrame;
+            };
+            auto getRemoveFrame = [&]() -> const Bytes & {
+              if (removeFrame.empty())
+                removeFrame = encodeBossEventRemove(barUuid, data);
+              return removeFrame;
+            };
+            auto getUpdateFrame = [&]() -> const Bytes & {
+              if (updateFrame.empty()) {
+                switch (static_cast<BossEventOperation>(op)) {
+                case BossEventOperation::UpdateProgress:
+                  updateFrame = encodeBossEventUpdateProgress(
+                      barUuid, bar.progress(), data);
+                  break;
+                case BossEventOperation::UpdateName:
+                  updateFrame = encodeBossEventUpdateName(
+                      barUuid,
+                      bar.name.isEnd() ? nbt::Tag::makeString(bar.displayText)
+                                       : bar.name,
+                      data);
+                  break;
+                case BossEventOperation::UpdateStyle:
+                  updateFrame = encodeBossEventUpdateStyle(
+                      barUuid, bar.color, bar.overlay, data);
+                  break;
+                case BossEventOperation::UpdateProperties:
+                  updateFrame = encodeBossEventUpdateProperties(
+                      barUuid, bar.darkenScreen, bar.playMusic,
+                      bar.createWorldFog, data);
+                  break;
+                default:
+                  break;
+                }
               }
+              return updateFrame;
+            };
+            // Matches Java 26.1 ServerBossEvent (93-112, 127-139) + CustomBossEvent (127-186):
+            // diff each Play-phase viewer's membership/visibility so non-members
+            // never receive Add/updates and removed/hidden members receive Remove.
+            for (auto &c : connections) {
+              if (!c || !isConnectionActive(*c) || c->session->closed() ||
+                  c->session->phase() != Phase::Play ||
+                  &c->session->world() != wp) {
+                continue;
+              }
+              std::optional<std::array<std::int32_t, 4>> playerUuidWords;
+              if (auto pe = c->session->playerEntity();
+                  pe && (pe->uuid[0] != 0 || pe->uuid[1] != 0 ||
+                         pe->uuid[2] != 0 || pe->uuid[3] != 0)) {
+                playerUuidWords = pe->uuid;
+              } else {
+                const Uuid &u = c->session->uuid();
+                bool nonZero = false;
+                for (std::uint8_t b : u) {
+                  if (b != 0) {
+                    nonZero = true;
+                    break;
+                  }
+                }
+                if (nonZero) {
+                  std::array<std::int32_t, 4> words{};
+                  for (std::size_t i = 0; i < 4; ++i) {
+                    const std::uint32_t w =
+                        (static_cast<std::uint32_t>(u[i * 4 + 0]) << 24) |
+                        (static_cast<std::uint32_t>(u[i * 4 + 1]) << 16) |
+                        (static_cast<std::uint32_t>(u[i * 4 + 2]) << 8) |
+                        static_cast<std::uint32_t>(u[i * 4 + 3]);
+                    words[i] = static_cast<std::int32_t>(w);
+                  }
+                  playerUuidWords = words;
+                }
+              }
+              const bool currentlySeeing =
+                  c->visibleCustomBossBars.contains(bar.uuidWords);
+              const bool shouldSee = (op != 1) && bar.visible &&
+                                     playerUuidWords.has_value() &&
+                                     bar.hasPlayerUuid(*playerUuidWords);
+              if (shouldSee && !currentlySeeing) {
+                c->session->sendBossEventRaw(getAddFrame());
+                c->visibleCustomBossBars.insert(bar.uuidWords);
+                flushIfBurst(c);
+              } else if (!shouldSee && currentlySeeing) {
+                c->session->sendBossEventRaw(getRemoveFrame());
+                c->visibleCustomBossBars.erase(bar.uuidWords);
+                flushIfBurst(c);
+              } else if (shouldSee && currentlySeeing && op >= 2 && op <= 5) {
+                const Bytes &frame = getUpdateFrame();
+                if (!frame.empty()) {
+                  c->session->sendBossEventRaw(frame);
+                  flushIfBurst(c);
+                }
+              }
+            }
           };
       targetWorld.observers().entityLeashObserver =
           [&, wp](int leasheeId, int holderId) {
@@ -3175,7 +3319,8 @@ int runServer(int argc, char **argv) {
             assertMainThread("summonedEntityObserver");
             const Uuid targetUuid = uuidFromWords(playerUuid);
             for (auto &c : connections) {
-              if (!c || !isConnectionActive(*c) || c->session->closed())
+              if (!c || !isConnectionActive(*c) || c->session->closed() ||
+                  &c->session->world() != wp)
                 continue;
               auto pe = c->session->playerEntity();
               const bool uuidMatches = (pe && pe->uuid == playerUuid) ||
@@ -3194,8 +3339,12 @@ int runServer(int argc, char **argv) {
                   std::string_view villagerTypeId) {
             assertMainThread("curedZombieVillagerObserver");
             const Uuid targetUuid = uuidFromWords(playerUuid);
+            // Matches Java 26.1 ZombieVillager.finishConversion (ZombieVillager.java:263-267):
+            // level.getPlayerByUUID(conversionStarter) only awards players in the
+            // same dimension as the conversion.
             for (auto &c : connections) {
-              if (!c || !isConnectionActive(*c) || c->session->closed())
+              if (!c || !isConnectionActive(*c) || c->session->closed() ||
+                  &c->session->world() != wp)
                 continue;
               auto pe = c->session->playerEntity();
               const bool uuidMatches = (pe && pe->uuid == playerUuid) ||
@@ -4101,15 +4250,60 @@ int runServer(int argc, char **argv) {
             player->onMobEffectAdded(eff);
         }
       }
-      if (!ticketedWorldPath.empty()) {
-        c.progression.loadForPlayer(
-            ticketedWorldPath, c.playerUuidStr,
-            c.loadedPlayerDoc ? &c.loadedPlayerDoc->value : nullptr);
-      } else {
-        c.progression.resetForSession();
+      nbt::Tag joinProgressionMeta = nbt::Tag::makeCompound();
+      if (c.loadedPlayerDoc && c.loadedPlayerDoc->value.isCompound()) {
+        joinProgressionMeta = c.loadedPlayerDoc->value;
       }
+      joinProgressionMeta.put(
+          "Dimension", nbt::Tag::makeString(c.session->currentDimensionId()));
+      joinProgressionMeta.put(
+          "Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(player->position.x),
+                                        nbt::Tag::makeDouble(player->position.y),
+                                        nbt::Tag::makeDouble(player->position.z)}));
+      c.progression.loadForPlayer(ticketedWorldPath, c.playerUuidStr,
+                                  &joinProgressionMeta);
       sendProgressionFrames(
           c, c.progression.buildInitialSyncFrames(data, showAdvancementsRule()));
+      // Matches Java 26.1 CustomBossEvent.onPlayerConnect (CustomBossEvent.java:179-183):
+      // send Add for every visible custom boss bar that already includes this player.
+      {
+        std::optional<std::array<std::int32_t, 4>> playerUuidWords;
+        if (player->uuid[0] != 0 || player->uuid[1] != 0 ||
+            player->uuid[2] != 0 || player->uuid[3] != 0) {
+          playerUuidWords = player->uuid;
+        } else {
+          const Uuid &u = c.session->uuid();
+          bool nonZero = false;
+          for (std::uint8_t b : u) {
+            if (b != 0) {
+              nonZero = true;
+              break;
+            }
+          }
+          if (nonZero) {
+            std::array<std::int32_t, 4> words{};
+            for (std::size_t i = 0; i < 4; ++i) {
+              const std::uint32_t w =
+                  (static_cast<std::uint32_t>(u[i * 4 + 0]) << 24) |
+                  (static_cast<std::uint32_t>(u[i * 4 + 1]) << 16) |
+                  (static_cast<std::uint32_t>(u[i * 4 + 2]) << 8) |
+                  static_cast<std::uint32_t>(u[i * 4 + 3]);
+              words[i] = static_cast<std::int32_t>(w);
+            }
+            playerUuidWords = words;
+          }
+        }
+        if (playerUuidWords) {
+          for (const CustomBossBar *bar :
+               BossBarManager::forWorld(c.session->world()).list()) {
+            if (bar && bar->visible && bar->hasPlayerUuid(*playerUuidWords)) {
+              if (c.visibleCustomBossBars.insert(bar->uuidWords).second) {
+                c.session->sendBossEventRaw(encodeBossEventAdd(*bar, data));
+              }
+            }
+          }
+        }
+      }
     };
     const auto saveAllWorldAndPlayerData = [&](bool flush, bool force = false) {
       // Matches 26.1 MinecraftServer.saveEverything (MinecraftServer.java:654-667):
@@ -4173,6 +4367,15 @@ int runServer(int argc, char **argv) {
       }
       return matched;
     };
+    const auto isZeroUuid = [](const Uuid &u) noexcept -> bool {
+      for (std::uint8_t b : u)
+        if (b != 0)
+          return false;
+      return true;
+    };
+    const auto isZeroUuidString = [](std::string_view s) noexcept -> bool {
+      return s.empty() || s == "00000000-0000-0000-0000-000000000000";
+    };
     const auto findOnlineByProfile =
         [&](const ResolvedProfile &profile)
             -> std::vector<std::shared_ptr<Connection>> {
@@ -4180,10 +4383,14 @@ int runServer(int argc, char **argv) {
       for (auto &c : connections) {
         if (!c || !isConnectionActive(*c) || c->session->closed())
           continue;
-        const std::string connUuid = c->playerUuidStr.empty()
-                                         ? sessionUuidString(*c->session)
-                                         : c->playerUuidStr;
-        if ((!profile.uuid.empty() && connUuid == profile.uuid) ||
+        const std::string connUuid =
+            !isZeroUuidString(c->playerUuidStr)
+                ? c->playerUuidStr
+                : (isZeroUuid(c->session->uuid())
+                       ? std::string{}
+                       : sessionUuidString(*c->session));
+        if ((!profile.uuid.empty() && !isZeroUuidString(connUuid) &&
+             connUuid == profile.uuid) ||
             (!profile.name.empty() && !c->session->username().empty() &&
              equalsIgnoreCaseAscii(c->session->username(), profile.name))) {
           matched.push_back(c);
@@ -4199,9 +4406,16 @@ int runServer(int argc, char **argv) {
             c->session->username().empty()) {
           continue;
         }
-        const std::string uuid = c->playerUuidStr.empty()
-                                     ? sessionUuidString(*c->session)
-                                     : c->playerUuidStr;
+        const std::string uuid =
+            !isZeroUuidString(c->playerUuidStr)
+                ? c->playerUuidStr
+                : (isZeroUuid(c->session->uuid())
+                       ? std::string{}
+                       : sessionUuidString(*c->session));
+        // Skip sessions whose UUID is still all zeros (not yet finished login)
+        // so they never shadow valid cached profiles in usercache.json.
+        if (isZeroUuidString(uuid))
+          continue;
         profiles.push_back(ResolvedProfile{uuid, c->session->username()});
       }
       return profiles;
@@ -4227,13 +4441,18 @@ int runServer(int argc, char **argv) {
           for (const auto &c : connections) {
             if (c && isConnectionActive(*c) && !c->session->closed() &&
                 c->session->playerEntity().get() == sp) {
-              uuid = c->playerUuidStr.empty() ? sessionUuidString(*c->session)
-                                              : c->playerUuidStr;
+              uuid = !isZeroUuidString(c->playerUuidStr)
+                         ? c->playerUuidStr
+                         : (isZeroUuid(c->session->uuid())
+                                ? std::string{}
+                                : sessionUuidString(*c->session));
               break;
             }
           }
-          if (uuid.empty())
+          if (isZeroUuidString(uuid))
             uuid = PlayerListStore::formatUuid(uuidFromWords(sp->uuid));
+          if (isZeroUuidString(uuid))
+            continue;
           out.push_back(ResolvedProfile{std::move(uuid), sp->username});
         }
         return !out.empty();
@@ -4845,15 +5064,12 @@ int runServer(int argc, char **argv) {
     ConsoleInput console(consoleEnabled);
     ServerWatchdog watchdog(watchdogMaxTickTimeMs, serverDir,
                             serverLogger.get());
-    watchdog.start();
+    watchdog.start(nextTick);
     if (consoleEnabled && !dedicatedMode)
       std::cout << "CONSOLE ready: type /tick ... (stop to shut down)"
                 << std::endl;
     while (!stopRequested && !tuff::server::isStopRequested() &&
            (!maxTicks || ticks < maxTicks)) {
-      watchdog.heartbeat(ticks, static_cast<int>(connections.size()),
-                         static_cast<double>(tickRate.nanosecondsPerTick()) /
-                             1.0e6);
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)
@@ -4941,6 +5157,7 @@ int runServer(int argc, char **argv) {
         timeoutMs =
             static_cast<int>(std::clamp<std::int64_t>(remainingMs, 0, 5));
       }
+      watchdog.beginSocketWait();
 #ifdef _WIN32
       int pollResult = WSAPoll(pollFds.data(),
                                static_cast<ULONG>(pollFds.size()), timeoutMs);
@@ -4948,6 +5165,10 @@ int runServer(int argc, char **argv) {
       int pollResult = ::poll(pollFds.data(),
                               static_cast<nfds_t>(pollFds.size()), timeoutMs);
 #endif
+      watchdog.endSocketWait(nextTick, ticks,
+                             static_cast<int>(connections.size()),
+                             static_cast<double>(tickRate.nanosecondsPerTick()) /
+                                 1.0e6);
       if (pollResult < 0) {
         if (stopRequested)
           break;
@@ -5020,10 +5241,13 @@ int runServer(int argc, char **argv) {
                     continue;
                   }
                   const std::string existingUuid =
-                      conn->playerUuidStr.empty()
-                          ? sessionUuidString(*conn->session)
-                          : conn->playerUuidStr;
-                  if (existingUuid == targetUuid) {
+                      !isZeroUuidString(conn->playerUuidStr)
+                          ? conn->playerUuidStr
+                          : (isZeroUuid(conn->session->uuid())
+                                 ? std::string{}
+                                 : sessionUuidString(*conn->session));
+                  if (!isZeroUuidString(existingUuid) &&
+                      existingUuid == targetUuid) {
                     kickConnection(*conn, "You logged in from another location");
                   }
                 }
@@ -5240,6 +5464,10 @@ int runServer(int argc, char **argv) {
       }
       if (now >= nextTick) {
         const auto tickStart = now;
+        watchdog.beginTick(tickStart, nextTick, ticks,
+                           static_cast<int>(connections.size()),
+                           static_cast<double>(tickRate.nanosecondsPerTick()) /
+                               1.0e6);
         tickRate.tick();
         if (tickRate.runsNormally() &&
             world.findFunctionTag("minecraft:tick") != nullptr &&
@@ -5405,9 +5633,9 @@ int runServer(int argc, char **argv) {
             nextTick =
                 tickEnd + std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
         }
-        watchdog.heartbeat(ticks, static_cast<int>(connections.size()),
-                           static_cast<double>(tickRate.nanosecondsPerTick()) /
-                               1.0e6);
+        watchdog.endTick(nextTick, ticks, static_cast<int>(connections.size()),
+                         static_cast<double>(tickRate.nanosecondsPerTick()) /
+                             1.0e6);
       }
       // ServerTickRateManager.updateStateToClients / updateStepTicks: also flush
       // state changes triggered at sprint completion (e.g. restoring frozen).

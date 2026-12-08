@@ -1834,18 +1834,33 @@ bool prepareSingleFunctionLines(const Dispatcher &dispatcher,
   // before executing line 0 so parse failure produces zero side effects.
   if (hasMacro) {
     for (const PreparedLine &pl : prepared) {
-      std::string_view lineView = trimAsciiWs(pl.text);
-      if (lineView.empty() || lineView.front() == '#')
-        continue;
-      if (lineView.front() == '/')
-        lineView.remove_prefix(1);
-      if (!canParseCommandLine(dispatcher, lineView, compileSrc)) {
-        if (errorReportSrc) {
-          errorReportSrc->failure("commands.function.error.parse",
-                                  {std::string(id), std::string(lineView),
-                                   "Invalid macro command"});
+      if (pl.isMacro) {
+        // Java MacroFunction.MacroEntry.instantiate (MacroFunction.java:173-183):
+        // parse the substituted command as supplied without skipping `#`
+        // comments, empty expansions, or stripping a leading `/`.
+        const std::string_view rawLine(pl.text);
+        if (!canParseCommandLine(dispatcher, rawLine, compileSrc)) {
+          if (errorReportSrc) {
+            errorReportSrc->failure("commands.function.error.parse",
+                                    {std::string(id), std::string(rawLine),
+                                     "Invalid macro command"});
+          }
+          return false;
         }
-        return false;
+      } else {
+        std::string_view lineView = trimAsciiWs(pl.text);
+        if (lineView.empty() || lineView.front() == '#')
+          continue;
+        if (lineView.front() == '/')
+          lineView.remove_prefix(1);
+        if (!canParseCommandLine(dispatcher, lineView, compileSrc)) {
+          if (errorReportSrc) {
+            errorReportSrc->failure("commands.function.error.parse",
+                                    {std::string(id), std::string(lineView),
+                                     "Invalid macro command"});
+          }
+          return false;
+        }
       }
     }
   }
@@ -1868,7 +1883,10 @@ FunctionRunResult executePreparedFunctionLines(
     auto budget = std::make_shared<Source::ExecutionBudget>();
     const int limit = ctx.gameRules ? ctx.gameRules->maxCommandChainLength
                                     : world.rules.maxCommandChainLength;
+    const int forkLim = ctx.gameRules ? ctx.gameRules->maxCommandForks
+                                      : world.rules.maxCommandForks;
     budget->remainingCommands = std::max(1, limit);
+    budget->forkLimit = std::max(0, forkLim);
     fnSrc.executionBudget = std::move(budget);
   }
   auto &budget = *fnSrc.executionBudget;
@@ -1911,12 +1929,15 @@ FunctionRunResult executePreparedFunctionLines(
     lineSrc.messages.clear();
     const int beforeBudget = budget.remainingCommands;
     const int res = dispatcher.run(lineView, lineSrc, ctx);
-    if (budget.remainingCommands == beforeBudget) {
+    const bool commandExecuted = (budget.remainingCommands < beforeBudget);
+    if (!commandExecuted) {
       --budget.remainingCommands;
     }
     if (budget.remainingCommands <= 0)
       budget.exhausted = true;
-    if (res >= 0 || frame->returned)
+    // Count commands that actually executed (including nested `/function` or
+    // `/scoreboard players get` returning negative values such as -5 or -1).
+    if (commandExecuted || res >= 0 || frame->returned)
       ++result.commandsRun;
     if (frame->returned)
       break;
@@ -1948,7 +1969,10 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
     auto budget = std::make_shared<Source::ExecutionBudget>();
     const int limit = ctx.gameRules ? ctx.gameRules->maxCommandChainLength
                                     : world.rules.maxCommandChainLength;
+    const int forkLim = ctx.gameRules ? ctx.gameRules->maxCommandForks
+                                      : world.rules.maxCommandForks;
     budget->remainingCommands = std::max(1, limit);
+    budget->forkLimit = std::max(0, forkLim);
     fnSrc.executionBudget = std::move(budget);
   }
 
@@ -1964,9 +1988,14 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
       return result; // found = false
     result.found = true;
 
-    // Instantiate and pre-parse all functions in the tag before executing any.
+    // Instantiate and pre-parse functions in tag order (matching Java
+    // FunctionCommand.java:127-142, 166-216 + CustomCommandExecutor.java:20-27):
+    // if a later member fails instantiation/pre-parsing, stop queuing further
+    // members and report the error, while still executing all earlier valid
+    // functions already queued before the failure.
     std::vector<std::vector<std::string>> preparedFunctions;
     preparedFunctions.reserve(fnIds.size());
+    bool hadInstantiationFailure = false;
     for (const std::string &fnId : fnIds) {
       const auto *cmds = findFunctionCommands(ctx, world, fnId);
       if (!cmds)
@@ -1975,16 +2004,18 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
       if (!prepareSingleFunctionLines(dispatcher, compileSrc, fnId, *cmds,
                                       macroArgs, preparedLines,
                                       errorReportSrc)) {
-        result.instantiationFailed = true;
-        return result;
+        hadInstantiationFailure = true;
+        break;
       }
       preparedFunctions.push_back(std::move(preparedLines));
     }
 
-    if (preparedFunctions.empty())
+    if (preparedFunctions.empty()) {
+      result.instantiationFailed = hadInstantiationFailure;
       return result;
+    }
 
-    if (preparedFunctions.size() == 1) {
+    if (preparedFunctions.size() == 1 && !hadInstantiationFailure) {
       return executePreparedFunctionLines(dispatcher, ctx, world, fnSrc,
                                           preparedFunctions.front(),
                                           !dispatcherAlreadyCharged);
@@ -2010,6 +2041,7 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
           result.hasReturn = true;
           result.returnSuccess = sub.returnSuccess;
           result.returnValue = sub.returnValue;
+          result.instantiationFailed = hadInstantiationFailure;
           return result;
         }
         // Java FunctionCommand.queueFunctionsNoReturn Accumulator: sums
@@ -2017,6 +2049,10 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
         anyReturn = true;
         returnSum += (sub.returnSuccess ? sub.returnValue : 0);
       }
+    }
+    if (hadInstantiationFailure) {
+      result.instantiationFailed = true;
+      return result;
     }
     if (anyReturn) {
       result.hasReturn = true;
@@ -2625,7 +2661,10 @@ LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
                 if (storeIntoValue) {
                   bar->value = val;
                 } else {
-                  bar->max = std::max(1, val);
+                  // Matches Java CustomBossEvent.setMax + ExecuteCommand.storeValue:
+                  // pass the integer directly without clamping; CustomBossBar::progress()
+                  // safely returns 0.0f when max <= 0.
+                  bar->max = val;
                 }
                 mgr->notifyUpdated(id, 2);
               })};
@@ -4670,6 +4709,13 @@ void registerFunctionCommand(Dispatcher &dispatcher) {
       return 0;
     }
     if (res.instantiationFailed) {
+      if (src.isReturnChain && res.hasReturn) {
+        if (!res.returnSuccess) {
+          src.hadFailure = true;
+          return 0;
+        }
+        return res.returnValue;
+      }
       src.hadFailure = true;
       return 0;
     }
@@ -4685,7 +4731,9 @@ void registerFunctionCommand(Dispatcher &dispatcher) {
     }
     // Function completed without executing `/return`.
     if (src.isReturnChain) {
-      // Java FunctionCommand.queueFunctionsAsReturn queues FallthroughTask.
+      // Java FunctionCommand.queueFunctionsAsReturn queues FallthroughTask,
+      // which calls frame.returnFailure() (not originalSource.callback()).
+      src.resultCallback = {};
       src.hadFailure = true;
       return 0;
     }
@@ -6002,6 +6050,8 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
       return 0;
     }
     bar->players = std::move(nextPlayers);
+    if (BossBarManager *mgr = resolveBossBarManager(ctx, src))
+      mgr->notifyUpdated(bar->id, BossBarManager::kOpSyncPlayers);
     const auto onlinePlayers = collectOnlineBossBarPlayers(ctx, src, *bar);
     if (onlinePlayers.empty()) {
       src.success("commands.bossbar.set.players.success.none",

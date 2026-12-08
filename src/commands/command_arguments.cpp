@@ -695,12 +695,23 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
     return std::nullopt;
   reader.skipWhitespace();
 
-  // Check for typed array prefix: B; I; L;
-  if (reader.canRead(2) &&
-      (reader.peek() == 'B' || reader.peek() == 'I' || reader.peek() == 'L') &&
-      reader.peek(1) == ';') {
-    const char arrType = reader.read();
-    reader.skip(); // ';'
+  // Check for typed array prefix: B; I; L; allowing optional whitespace between
+  // the prefix letter and `;` (matching Java 26.1 SnbtGrammar.java:623-646 +
+  // StringReaderTerms.java:55-58).
+  const std::size_t afterOpen = reader.cursor();
+  char arrType = '\0';
+  if (reader.canRead() &&
+      (reader.peek() == 'B' || reader.peek() == 'I' || reader.peek() == 'L')) {
+    const char candidate = reader.read();
+    reader.skipWhitespace();
+    if (reader.canRead() && reader.peek() == ';') {
+      reader.skip(); // ';'
+      arrType = candidate;
+    } else {
+      reader.setCursor(afterOpen);
+    }
+  }
+  if (arrType != '\0') {
     reader.skipWhitespace();
     nbt::Tag arr = arrType == 'B'
                        ? nbt::Tag::makeByteArray()
@@ -907,6 +918,25 @@ std::vector<World *> collectTargetWorlds(const Context &ctx, const Source &src,
   if (primary && std::find(worlds.begin(), worlds.end(), primary) == worlds.end())
     worlds.push_back(primary);
   return worlds;
+}
+
+World *resolveEntityOwnWorld(const Context &ctx, const Source &src,
+                             const Entity *entity) {
+  if (entity) {
+    if (ctx.worlds) {
+      for (const auto &lvl : ctx.worlds->levels()) {
+        if (!lvl || !lvl->world)
+          continue;
+        for (const auto &ent : lvl->world->entities) {
+          if (ent.get() == entity)
+            return lvl->world.get();
+        }
+      }
+    }
+    if (World *lastW = entity->lastWorldPtr())
+      return lastW;
+  }
+  return src.world ? src.world : ctx.world;
 }
 
 std::string entityPlainName(const Entity &e) {
@@ -1150,13 +1180,21 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
     }
   }
   if (!sel.predicates.empty()) {
-    // Matches Java EntitySelectorOptions.java:459-487: unknown predicate
-    // returns false even when negated; known predicate evaluates inverted ^ test.
+    // Matches Java EntitySelectorOptions.java:459-487: evaluate against the
+    // entity's own dimension (`entity.level()`), while looking up reloadable
+    // predicate definitions from the entity's world or server overworld; an
+    // unknown predicate returns false even when negated.
     if (!resolvedWorld)
       return false;
+    const LootTableRegistry *predRegistry = &resolvedWorld->lootTables();
     for (const auto &[predId, inverted] : sel.predicates) {
-      const LootConditionNode *pred =
-          resolvedWorld->lootTables().findPredicate(predId);
+      const LootConditionNode *pred = predRegistry->findPredicate(predId);
+      const LootTableRegistry *activeRegistry = predRegistry;
+      if (!pred && ctx.worlds && ctx.worlds->overworld() &&
+          ctx.worlds->overworld()->world) {
+        activeRegistry = &ctx.worlds->overworld()->world->lootTables();
+        pred = activeRegistry->findPredicate(predId);
+      }
       if (!pred)
         return false;
       LootParams params;
@@ -1164,7 +1202,7 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
       params.origin = e.position;
       params.thisEntity = &e;
       LootContext lootCtx = LootContext::Builder(params)
-                                .withRegistry(&resolvedWorld->lootTables())
+                                .withRegistry(activeRegistry)
                                 .create();
       const bool matched = evaluateLootCondition(*pred, lootCtx);
       if (inverted == matched)
@@ -2283,7 +2321,7 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
 
   if (currentEntity) {
-    World *selfWorld = src.world ? src.world : ctx.world;
+    World *selfWorld = resolveEntityOwnWorld(ctx, src, src.entity);
     if (src.entity &&
         entityMatchesSelector(*this, ctx, src, selfWorld, *src.entity, origin,
                               absAabb)) {
@@ -2383,7 +2421,7 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
   }
 
   if (currentEntity) {
-    World *selfWorld = src.world ? src.world : ctx.world;
+    World *selfWorld = resolveEntityOwnWorld(ctx, src, src.entity);
     if (auto *sp = dynamic_cast<ServerPlayer *>(src.entity)) {
       if (entityMatchesSelector(*this, ctx, src, selfWorld, *sp, origin,
                                 absAabb))

@@ -2748,6 +2748,66 @@ void testS5DP0MobLootRegistrySeedAndLegacyRandomSequences() {
     m1->die(world, src);
     assert(!m1->extraNbt->contains("DeathLootTable"));
     assert(m1->getLootTableId() == "minecraft:entities/pig");
+
+    // B1-R5: Invalid DeathLootTable resource location falls back to default mob
+    // loot (Mob.java:412-426, ResourceKey.java:17-19, Identifier.java:78-100),
+    // while "" / "minecraft:empty" remain explicitly empty.
+    for (const char *badId :
+         {"INVALID:UPPER", "bad table!", "a:b:c", "..:foo"}) {
+      auto badMob = createMob(world, "minecraft:pig");
+      assert(badMob != nullptr);
+      badMob->setPos(0.5, 64.0, 0.5);
+      badMob->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      badMob->extraNbt->put("DeathLootTable", nbt::Tag::makeString(badId));
+      assert(badMob->getLootTableId() == "minecraft:entities/pig");
+      std::vector<ItemStack> fallbackDrops;
+      badMob->dropFromLootTable(
+          world, src, false, badMob->getLootTableId(),
+          [&](ItemStack s) { fallbackDrops.push_back(std::move(s)); });
+      assert(fallbackDrops.size() == 1 && fallbackDrops[0].is(Items::DIAMOND));
+    }
+    // Empty string "" and "minecraft:empty" stay explicitly empty (drop nothing)
+    // and clear one-shot DeathLootTable when dropFromLootTable(world, src, ...) runs.
+    for (const char *emptyId : {"", "minecraft:empty"}) {
+      auto emptyMob = createMob(world, "minecraft:pig");
+      assert(emptyMob != nullptr);
+      emptyMob->setPos(0.5, 64.0, 0.5);
+      emptyMob->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      emptyMob->extraNbt->put("DeathLootTable", nbt::Tag::makeString(emptyId));
+      const std::string resolved = emptyMob->getLootTableId();
+      assert(resolved.empty() || resolved == "minecraft:empty");
+      std::vector<ItemStack> noDrops;
+      emptyMob->dropFromLootTable(
+          world, src, false, resolved,
+          [&](ItemStack s) { noDrops.push_back(std::move(s)); });
+      assert(noDrops.empty());
+      emptyMob->die(world, src);
+      assert(!emptyMob->extraNbt->contains("DeathLootTable"));
+    }
+    // Syntactically valid nonexistent resource location does NOT fall back to default.
+    {
+      auto missingMob = createMob(world, "minecraft:pig");
+      assert(missingMob != nullptr);
+      missingMob->extraNbt =
+          std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      missingMob->extraNbt->put("DeathLootTable",
+                                nbt::Tag::makeString("minecraft:no_such_table"));
+      assert(missingMob->getLootTableId() == "minecraft:no_such_table");
+      std::vector<ItemStack> noDrops;
+      missingMob->dropFromLootTable(
+          world, src, false, missingMob->getLootTableId(),
+          [&](ItemStack s) { noDrops.push_back(std::move(s)); });
+      assert(noDrops.empty());
+    }
+    // Valid unprefixed path normalizes to minecraft:<path>.
+    {
+      auto normMob = createMob(world, "minecraft:zombie");
+      assert(normMob != nullptr);
+      normMob->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      normMob->extraNbt->put("DeathLootTable",
+                             nbt::Tag::makeString("entities/pig"));
+      assert(normMob->getLootTableId() == "minecraft:entities/pig");
+    }
   }
 
   // S5D-P0-2: Legacy pre-3565 random_sequences NBT stores sequence entries

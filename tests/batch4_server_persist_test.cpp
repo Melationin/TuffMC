@@ -581,6 +581,57 @@ void testMalformedPlayerListsResilientLoad(const std::filesystem::path &dir) {
           "S5B-P0-21: warnings logged for both malformed files");
 }
 
+void testBanListCleanupSaveFailurePreservesActiveBans(
+    const std::filesystem::path &dir) {
+  const auto srvDir = dir / "banlist_cleanup_save_fail";
+  std::filesystem::create_directories(srvDir);
+
+  const std::string activeUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const std::string expiredUuid = "11111111-2222-4333-8444-555555555555";
+  {
+    std::ofstream out(srvDir / "banned-players.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"([
+      {"uuid": ")" << expiredUuid
+        << R"(", "name": "ExpiredUser", "created": "2000-01-01 00:00:00 +0000", "source": "Server", "expires": "2000-01-02 00:00:00 +0000", "reason": "Old"},
+      {"uuid": ")" << activeUuid
+        << R"(", "name": "ActiveUser", "created": "2026-01-01 00:00:00 +0000", "source": "Server", "expires": "forever", "reason": "Perm"}
+    ])";
+  }
+  {
+    std::ofstream out(srvDir / "banned-ips.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"([
+      {"ip": "198.51.100.8", "created": "2000-01-01 00:00:00 +0000", "source": "Server", "expires": "2000-01-02 00:00:00 +0000", "reason": "OldIp"},
+      {"ip": "198.51.100.7", "created": "2026-01-01 00:00:00 +0000", "source": "Server", "expires": "forever", "reason": "PermIp"}
+    ])";
+  }
+  // Block atomic temp-file creation so cleanup saves throw deterministically
+  // regardless of OS permissions or root user.
+  std::filesystem::create_directories(srvDir / "banned-players.json.tmp");
+  std::filesystem::create_directories(srvDir / "banned-ips.json.tmp");
+
+  std::vector<std::string> warnings;
+  PlayerListStore store(srvDir);
+  store.setWarningCallback([&](std::string_view msg) {
+    warnings.emplace_back(msg);
+  });
+  store.loadAll(/*createMissing=*/false);
+
+  require(store.bannedPlayers().size() == 1 &&
+              store.isPlayerBanned(activeUuid) &&
+              !store.isPlayerBanned(expiredUuid),
+          "B1-R2: failed cleanup save must preserve active player bans in memory");
+  require(store.canPlayerLogin(activeUuid, "ActiveUser", "127.0.0.1", 0)
+              .has_value(),
+          "B1-R2: active player ban must still reject login after save failure");
+  require(store.bannedIps().size() == 1 && store.isIpBanned("198.51.100.7") &&
+              !store.isIpBanned("198.51.100.8"),
+          "B1-R2: failed cleanup save must preserve active IP bans in memory");
+  require(warnings.size() == 2,
+          "B1-R2: warnings logged for both failed ban-list cleanup saves");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -599,6 +650,7 @@ int main(int argc, char **argv) {
   testWhitelistPersistenceToProperties(scratch);
   testOnlineProfileResolutionAndUserCache(scratch);
   testMalformedPlayerListsResilientLoad(scratch);
+  testBanListCleanupSaveFailurePreservesActiveBans(scratch);
 
   std::filesystem::remove_all(scratch, ec);
   std::cout << "ALL batch4_server_persist_test CHECKS PASSED" << std::endl;

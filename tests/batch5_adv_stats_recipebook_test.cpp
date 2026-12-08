@@ -8,6 +8,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/advancement_system.hpp"
+#include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/recipe_book.hpp"
 #include "tuff/world/level/stats_counter.hpp"
 #include "tuff/world/level/world.hpp"
@@ -768,6 +769,184 @@ void testS5DP0AdvancementAndRecipeFixes(const ProtocolData &protocol) {
             "unreadable timestamp must be rejected, not granted at epoch 0");
     require(!prog->criteria.at("bad_date").granted,
             "invalid calendar date timestamp must be rejected");
+
+    // S5D-P0-7 polish: pre-1970 negative epoch millis and Java ±18:00 timezone offset bounds.
+    const auto pre1970Utc =
+        PlayerAdvancements::parseTimestampToEpochMillis("1969-12-31 23:59:59 +0000");
+    require(pre1970Utc.has_value() && *pre1970Utc == -1000LL,
+            "pre-1970 Java timestamp must parse to -1000 ms");
+    const auto pre1970Tz =
+        PlayerAdvancements::parseTimestampToEpochMillis("1969-12-31 18:59:59 -0500");
+    require(pre1970Tz.has_value() && *pre1970Tz == -1000LL,
+            "pre-1970 Java timestamp with offset must parse to -1000 ms");
+    const auto pre1970Iso =
+        PlayerAdvancements::parseTimestampToEpochMillis("1969-12-31T23:59:59.250Z");
+    require(pre1970Iso.has_value() && *pre1970Iso == -750LL,
+            "pre-1970 ISO timestamp with millis must parse to -750 ms");
+    require(PlayerAdvancements::formatObtainedTimestamp(-1000LL) ==
+                "1969-12-31 23:59:59 +0000",
+            "formatObtainedTimestamp must round-trip pre-1970 dates");
+    require(PlayerAdvancements::formatIso8601Utc(-1000LL) ==
+                "1969-12-31T23:59:59Z",
+            "formatIso8601Utc must round-trip pre-1970 dates");
+
+    // Valid ±18:00 boundary offsets accepted, >18:00 (e.g. +1801, +2300) rejected.
+    const auto maxPosTz =
+        PlayerAdvancements::parseTimestampToEpochMillis("2025-01-01 18:00:00 +1800");
+    const auto base2025 =
+        PlayerAdvancements::parseTimestampToEpochMillis("2025-01-01 00:00:00 +0000");
+    require(maxPosTz.has_value() && base2025.has_value() &&
+                *maxPosTz == *base2025,
+            "+1800 boundary offset must be accepted");
+    const auto maxNegTz =
+        PlayerAdvancements::parseTimestampToEpochMillis("2025-01-01 00:00:00 -1800");
+    const auto base2025Plus18 =
+        PlayerAdvancements::parseTimestampToEpochMillis("2025-01-01 18:00:00 +0000");
+    require(maxNegTz.has_value() && base2025Plus18.has_value() &&
+                *maxNegTz == *base2025Plus18,
+            "-1800 boundary offset must be accepted");
+    require(!PlayerAdvancements::parseTimestampToEpochMillis(
+                 "2025-01-01 12:00:00 +1801")
+                 .has_value(),
+            "+1801 timezone offset must be rejected");
+    require(!PlayerAdvancements::parseTimestampToEpochMillis(
+                 "2025-01-01 12:00:00 -1801")
+                 .has_value(),
+            "-1801 timezone offset must be rejected");
+    require(!PlayerAdvancements::parseTimestampToEpochMillis(
+                 "2025-01-01 12:00:00 +2300")
+                 .has_value(),
+            "+2300 timezone offset must be rejected");
+  }
+
+  // B1-R4 + S5D-P0-3/4: SessionProgression propagates tracked player dimension
+  // and position into kill, recipe_unlocked, cured_zombie_villager, and
+  // summoned_entity TriggerContext evaluations.
+  {
+    AdvancementRegistry reg;
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:kill_in_nether",
+                R"({
+                  "criteria": {
+                    "k": {
+                      "trigger": "minecraft:player_killed_entity",
+                      "conditions": {
+                        "entity": { "type": "minecraft:blaze" },
+                        "player": {
+                          "location": {
+                            "dimension": "minecraft:the_nether",
+                            "position": { "y": { "min": 50.0 } }
+                          }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:kill_in_nether: " + err);
+    require(reg.loadSingleJson(
+                "custom:recipe_in_nether",
+                R"({
+                  "criteria": {
+                    "r": {
+                      "trigger": "minecraft:recipe_unlocked",
+                      "conditions": {
+                        "recipe": "minecraft:crafting_table",
+                        "player": {
+                          "location": { "dimension": "minecraft:the_nether" }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:recipe_in_nether: " + err);
+    require(reg.loadSingleJson(
+                "custom:cure_in_nether",
+                R"({
+                  "criteria": {
+                    "c": {
+                      "trigger": "minecraft:cured_zombie_villager",
+                      "conditions": {
+                        "player": {
+                          "location": { "dimension": "minecraft:the_nether" }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:cure_in_nether: " + err);
+    require(reg.loadSingleJson(
+                "custom:summon_in_nether",
+                R"({
+                  "criteria": {
+                    "s": {
+                      "trigger": "minecraft:summoned_entity",
+                      "conditions": {
+                        "entity": { "type": "minecraft:iron_golem" },
+                        "player": {
+                          "location": { "dimension": "minecraft:the_nether" }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:summon_in_nether: " + err);
+
+    World overworld(overworldDimensionType(), 100000, "minecraft:overworld");
+    World nether(netherDimensionType(), 100000, "minecraft:the_nether");
+    ServerPlayer player(overworld, {0.5, 70.0, 0.5}, "DimTriggerTester");
+
+    SessionProgression prog(reg);
+    prog.onTick(player, &overworld);
+    prog.onEntityKilled("minecraft:blaze");
+    prog.onCuredZombieVillager("minecraft:zombie_villager", "minecraft:villager");
+    prog.onSummonedEntity("minecraft:iron_golem");
+    std::vector<Bytes> frames;
+    require(prog.grantRecipes({"minecraft:crafting_table"}, protocol, frames) == 1,
+            "grant crafting_table in overworld");
+    require(!prog.advancements().isDone("custom:kill_in_nether"),
+            "kill in overworld must not satisfy nether player.location");
+    require(!prog.advancements().isDone("custom:recipe_in_nether"),
+            "recipe unlock in overworld must not satisfy nether player.location");
+    require(!prog.advancements().isDone("custom:cure_in_nether"),
+            "cure in overworld must not satisfy nether player.location");
+    require(!prog.advancements().isDone("custom:summon_in_nether"),
+            "summon in overworld must not satisfy nether player.location");
+
+    // Revoke so we can re-unlock after moving to the Nether.
+    frames.clear();
+    require(prog.revokeRecipes({"minecraft:crafting_table"}, protocol, frames) == 1,
+            "revoke crafting_table");
+
+    // Move to Nether at y=30 (below min: 50) -> kill must still fail y bound.
+    player.position.y = 30.0;
+    prog.onDimensionChanged("minecraft:overworld", "minecraft:the_nether");
+    prog.onTick(player, &nether);
+    prog.onEntityKilled("minecraft:blaze");
+    require(!prog.advancements().isDone("custom:kill_in_nether"),
+            "kill in nether at y=30 must fail y>=50 predicate");
+
+    // Move to y=70 in Nether -> all 4 triggers must now pass!
+    player.position.y = 70.0;
+    prog.onTick(player, &nether);
+    prog.onEntityKilled("minecraft:blaze");
+    prog.onCuredZombieVillager("minecraft:zombie_villager", "minecraft:villager");
+    prog.onSummonedEntity("minecraft:iron_golem");
+    frames.clear();
+    require(prog.grantRecipes({"minecraft:crafting_table"}, protocol, frames) == 1,
+            "re-grant crafting_table in nether");
+    require(prog.advancements().isDone("custom:kill_in_nether"),
+            "B1-R4: kill in nether at y=70 must satisfy player.location");
+    require(prog.advancements().isDone("custom:recipe_in_nether"),
+            "B1-R4: recipe unlock in nether must satisfy player.location");
+    require(prog.advancements().isDone("custom:cure_in_nether"),
+            "B1-R4: cure in nether must satisfy player.location");
+    require(prog.advancements().isDone("custom:summon_in_nether"),
+            "B1-R4: summon in nether must satisfy player.location");
   }
 }
 

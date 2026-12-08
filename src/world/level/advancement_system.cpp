@@ -54,20 +54,49 @@ std::int64_t currentEpochMillis() {
       .count();
 }
 
-std::int64_t timegmUtc(std::tm &tm) noexcept {
-#ifdef _WIN32
-  return static_cast<std::int64_t>(_mkgmtime(&tm));
-#else
-  return static_cast<std::int64_t>(timegm(&tm));
-#endif
+// Proleptic Gregorian signed civil-days conversions (Howard Hinnant algorithm),
+// matching java.time.LocalDate.toEpochDay() / Instant for both pre-1970 and
+// post-1970 dates identically across POSIX and Windows.
+std::int64_t daysFromCivil(std::int64_t y, unsigned m, unsigned d) noexcept {
+  y -= (m <= 2u) ? 1LL : 0LL;
+  const std::int64_t era = (y >= 0 ? y : y - 399LL) / 400LL;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400LL);
+  const unsigned doy =
+      (153u * (m + (m > 2u ? static_cast<unsigned>(-3) : 9u)) + 2u) / 5u + d -
+      1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097LL + static_cast<std::int64_t>(doe) - 719468LL;
 }
 
-void gmtimeUtc(std::time_t t, std::tm &out) noexcept {
-#ifdef _WIN32
-  gmtime_s(&out, &t);
-#else
-  gmtime_r(&t, &out);
-#endif
+void civilFromDays(std::int64_t z, int &year, int &mon, int &day) noexcept {
+  z += 719468LL;
+  const std::int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+  const unsigned doe = static_cast<unsigned>(z - era * 146097LL);
+  const unsigned yoe =
+      (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  std::int64_t y = static_cast<std::int64_t>(yoe) + era * 400LL;
+  const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  const unsigned mp = (5u * doy + 2u) / 153u;
+  const unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
+  const unsigned m = mp + (mp < 10u ? 3u : static_cast<unsigned>(-9));
+  y += (m <= 2u) ? 1LL : 0LL;
+  year = static_cast<int>(y);
+  mon = static_cast<int>(m);
+  day = static_cast<int>(d);
+}
+
+void splitUtcSeconds(std::int64_t sec, int &year, int &mon, int &day, int &hour,
+                     int &min, int &second) noexcept {
+  std::int64_t days = sec / 86400LL;
+  std::int64_t rem = sec % 86400LL;
+  if (rem < 0) {
+    rem += 86400LL;
+    --days;
+  }
+  civilFromDays(days, year, mon, day);
+  hour = static_cast<int>(rem / 3600LL);
+  min = static_cast<int>((rem % 3600LL) / 60LL);
+  second = static_cast<int>(rem % 60LL);
 }
 
 // ---------------------------------------------------------------------------
@@ -1802,12 +1831,11 @@ PlayerAdvancements::formatObtainedTimestamp(std::int64_t epochMillis) {
   std::int64_t sec = epochMillis / 1000;
   if (epochMillis < 0 && (epochMillis % 1000) != 0)
     --sec;
-  std::tm tmUtc{};
-  gmtimeUtc(static_cast<std::time_t>(sec), tmUtc);
+  int year = 0, mon = 0, day = 0, hour = 0, min = 0, second = 0;
+  splitUtcSeconds(sec, year, mon, day, hour, min, second);
   char buf[40]{};
-  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d +0000",
-                tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
-                tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d +0000", year,
+                mon, day, hour, min, second);
   return std::string(buf);
 }
 
@@ -1815,12 +1843,11 @@ std::string PlayerAdvancements::formatIso8601Utc(std::int64_t epochMillis) {
   std::int64_t sec = epochMillis / 1000;
   if (epochMillis < 0 && (epochMillis % 1000) != 0)
     --sec;
-  std::tm tmUtc{};
-  gmtimeUtc(static_cast<std::time_t>(sec), tmUtc);
+  int year = 0, mon = 0, day = 0, hour = 0, min = 0, second = 0;
+  splitUtcSeconds(sec, year, mon, day, hour, min, second);
   char buf[32]{};
-  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
-                tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", year, mon,
+                day, hour, min, second);
   return std::string(buf);
 }
 
@@ -1852,13 +1879,22 @@ PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
   };
   auto validateDateTime = [&](int year, int mon, int day, int hour, int min,
                               int sec) -> bool {
-    if (year < 1970 || mon < 1 || mon > 12)
+    if (year < 0 || year > 9999 || mon < 1 || mon > 12)
       return false;
     if (day < 1 || day > daysInMonth(year, mon))
       return false;
     if (hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59)
       return false;
     return true;
+  };
+  auto utcSecondsFromDateTime = [](int year, int mon, int day, int hour,
+                                   int min, int sec) noexcept -> std::int64_t {
+    const std::int64_t days = daysFromCivil(
+        static_cast<std::int64_t>(year), static_cast<unsigned>(mon),
+        static_cast<unsigned>(day));
+    return days * 86400LL + static_cast<std::int64_t>(hour) * 3600LL +
+           static_cast<std::int64_t>(min) * 60LL +
+           static_cast<std::int64_t>(sec);
   };
 
   int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
@@ -1873,18 +1909,14 @@ PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
         !parseDigits(text, 21, 2, tzHour) || !parseDigits(text, 23, 2, tzMin)) {
       return std::nullopt;
     }
-    if (!validateDateTime(year, mon, day, hour, min, sec) || tzHour > 23 ||
-        tzMin > 59) {
+    // Java ZoneOffset allows -18:00..+18:00 inclusive (max 64800 seconds).
+    const bool validOffset =
+        tzMin <= 59 && (tzHour < 18 || (tzHour == 18 && tzMin == 0));
+    if (!validateDateTime(year, mon, day, hour, min, sec) || !validOffset) {
       return std::nullopt;
     }
-    std::tm tmVal{};
-    tmVal.tm_year = year - 1900;
-    tmVal.tm_mon = mon - 1;
-    tmVal.tm_mday = day;
-    tmVal.tm_hour = hour;
-    tmVal.tm_min = min;
-    tmVal.tm_sec = sec;
-    std::int64_t epochSec = timegmUtc(tmVal);
+    std::int64_t epochSec =
+        utcSecondsFromDateTime(year, mon, day, hour, min, sec);
     const std::int64_t offsetSec =
         (static_cast<std::int64_t>(tzHour) * 3600LL +
          static_cast<std::int64_t>(tzMin) * 60LL) *
@@ -1921,14 +1953,8 @@ PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
     }
     if (pos + 1 != text.size() || text[pos] != 'Z')
       return std::nullopt;
-    std::tm tmUtc{};
-    tmUtc.tm_year = year - 1900;
-    tmUtc.tm_mon = mon - 1;
-    tmUtc.tm_mday = day;
-    tmUtc.tm_hour = hour;
-    tmUtc.tm_min = min;
-    tmUtc.tm_sec = sec;
-    return timegmUtc(tmUtc) * 1000LL + fracMs;
+    return utcSecondsFromDateTime(year, mon, day, hour, min, sec) * 1000LL +
+           static_cast<std::int64_t>(fracMs);
   }
 
   return std::nullopt;

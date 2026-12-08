@@ -1911,12 +1911,53 @@ bool LivingEntity::shouldDropLoot(const World &world) const {
 }
 
 std::string LivingEntity::getLootTableId() const {
-  // Matches Java 26.1 Mob.getLootTable (Mob.java:412,424-426): prefer explicit
-  // DeathLootTable NBT override when present before falling back to entity type.
+  // Matches Java 26.1 Mob.readAdditionalSaveData + Mob.getLootTable
+  // (Mob.java:412,424-426), ResourceKey.codec (ResourceKey.java:17-19),
+  // LootTable.KEY_CODEC (LootTable.java:35), and Identifier.tryParse
+  // (Identifier.java:78-100,222-268): validate DeathLootTable as a resource
+  // location; invalid syntax falls back to the mob's default loot table, while
+  // empty string ("") or "minecraft:empty" remains an explicit empty override.
   if (extraNbt && extraNbt->isCompound()) {
     if (const nbt::Tag *custom = extraNbt->get("DeathLootTable");
         custom && custom->isString()) {
-      return custom->asString();
+      const std::string_view raw = custom->asStringView();
+      auto isValidNamespaceChar = [](char c) noexcept {
+        return c == '_' || c == '-' || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '.';
+      };
+      auto isValidPathChar = [](char c) noexcept {
+        return c == '_' || c == '-' || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '/' || c == '.';
+      };
+      auto isValidNamespace = [&](std::string_view ns) noexcept {
+        if (ns == "..")
+          return false;
+        for (char c : ns)
+          if (!isValidNamespaceChar(c))
+            return false;
+        return true;
+      };
+      auto isValidPath = [&](std::string_view path) noexcept {
+        for (char c : path)
+          if (!isValidPathChar(c))
+            return false;
+        return true;
+      };
+      const std::size_t sep = raw.find(':');
+      if (sep != std::string_view::npos) {
+        const std::string_view path = raw.substr(sep + 1);
+        if (isValidPath(path)) {
+          if (sep == 0)
+            return "minecraft:" + std::string(path);
+          const std::string_view ns = raw.substr(0, sep);
+          if (isValidNamespace(ns))
+            return std::string(ns) + ":" + std::string(path);
+        }
+      } else if (isValidPath(raw)) {
+        if (raw.empty())
+          return {};
+        return "minecraft:" + std::string(raw);
+      }
     }
   }
   std::string_view typeId = typeName();
@@ -1994,9 +2035,8 @@ void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
 void LivingEntity::dropFromLootTable(World &world, const DamageSource &source,
                                      bool playerKilled) {
   const std::string lootTableId = getLootTableId();
-  if (lootTableId.empty())
-    return;
-  dropFromLootTable(world, source, playerKilled, lootTableId);
+  if (!lootTableId.empty())
+    dropFromLootTable(world, source, playerKilled, lootTableId);
   // Matches Java 26.1 Mob.dropFromLootTable (Mob.java:418-421): clear one-shot
   // DeathLootTable override after evaluation.
   if (extraNbt && extraNbt->isCompound())

@@ -1180,15 +1180,17 @@ int Dispatcher::run(std::string_view line, Source &source,
   if (parsed.stages.empty())
     return -1;
 
-  // Match Vanilla Commands.executeCommandInContext: top-level invocation creates
-  // a shared ExecutionBudget (max_command_sequence_length) and releases it on
-  // exit so nested functions/commands share the same quota while subsequent
-  // top-level invocations on the same Source start fresh.
+  // Match Vanilla Commands.executeCommandInContext (Commands.java:394-410):
+  // top-level invocation captures both max_command_sequence_length and
+  // max_command_forks once into a shared ExecutionBudget and releases it on
+  // exit so mid-function gamerule edits do not take effect until the next
+  // top-level command execution.
   const bool ownBudget = (source.executionBudget == nullptr);
   if (ownBudget) {
     source.executionBudget = std::make_shared<Source::ExecutionBudget>();
     source.executionBudget->remainingCommands =
         resolveMaxCommandSequenceLength(runCtx, source);
+    source.executionBudget->forkLimit = resolveMaxCommandForks(runCtx, source);
     source.executionBudget->exhausted = false;
   }
   struct BudgetResetGuard {
@@ -1218,7 +1220,7 @@ int Dispatcher::run(std::string_view line, Source &source,
   }
 
   // Execute redirect/fork chain across stages (matching BuildContexts.java).
-  const int maxForks = resolveMaxCommandForks(runCtx, source);
+  const int maxForks = source.executionBudget->forkLimit;
   bool forked = false;
   std::vector<Source> activeSources;
   Source seed = source;
@@ -1226,7 +1228,6 @@ int Dispatcher::run(std::string_view line, Source &source,
   seed.hadFailure = false;
   bool inReturnChain = seed.isReturnChain;
   std::shared_ptr<Source::ReturnFrame> activeReturnFrame = seed.returnFrame;
-  std::function<void(bool, int)> returnOuterCallback = seed.resultCallback;
   activeSources.push_back(std::move(seed));
 
   for (std::size_t i = 0; i + 1 < parsed.stages.size(); ++i) {
@@ -1235,13 +1236,20 @@ int Dispatcher::run(std::string_view line, Source &source,
       forked = true;
     if (!stage.node->redirectModifier)
       continue;
+    // Match BuildContexts.java:58-61 + ReturnCommand.java:25,38-53:
+    // `/return run` is a CustomModifierExecutor, so it runs before and bypasses
+    // the regular RedirectModifier forkLimit check.
+    const bool isReturnRunStage =
+        (stage.node->name == "run" && stage.node->redirectTarget == root_.get() &&
+         !stage.node->isFork);
     std::vector<Source> nextSources;
     for (const Source &src : activeSources) {
       auto produced = stage.node->redirectModifier(runCtx, src, stage.cmdCtx);
       // Match BuildContexts.java:71-74: abort entire chain when combined forks
       // reach max_command_forks without running past the limit.
-      if (nextSources.size() + produced.size() >=
-          static_cast<std::size_t>(maxForks)) {
+      if (!isReturnRunStage &&
+          nextSources.size() + produced.size() >=
+              static_cast<std::size_t>(maxForks)) {
         source.failure("command.forkLimit", {std::to_string(maxForks)});
         return 0;
       }
@@ -1249,17 +1257,18 @@ int Dispatcher::run(std::string_view line, Source &source,
         if (!inReturnChain && ps.isReturnChain) {
           inReturnChain = true;
           activeReturnFrame = ps.returnFrame;
-          returnOuterCallback = src.resultCallback;
         }
         nextSources.push_back(std::move(ps));
       }
     }
     activeSources = std::move(nextSources);
     if (activeSources.empty()) {
-      // Match BuildContexts.java:93-96 + FallthroughTask.java:16-19:
-      // Dropped non-return conditional/fork branches do NOT invoke
-      // resultCallback(false, 0). Only a `/return run` chain reports failure
-      // when all branches are eliminated before reaching the leaf.
+      // Match BuildContexts.java:93-96 + FallthroughTask.java:16-19 +
+      // Commands.java:325-335: dropped non-return conditional/fork branches do
+      // NOT invoke resultCallback. Under `/return run`, FallthroughTask calls
+      // `frame.returnFailure()` (which terminates an enclosing function frame
+      // with failure, or is CommandResultCallback.EMPTY at top level) and NEVER
+      // invokes a dropped source's pre-`return run` `/execute store` callback.
       if (inReturnChain) {
         source.hadFailure = true;
         if (activeReturnFrame) {
@@ -1267,8 +1276,6 @@ int Dispatcher::run(std::string_view line, Source &source,
           activeReturnFrame->success = false;
           activeReturnFrame->value = 0;
         }
-        if (returnOuterCallback)
-          returnOuterCallback(false, 0);
       }
       return 0;
     }
@@ -1293,12 +1300,12 @@ int Dispatcher::run(std::string_view line, Source &source,
 
     branchSrc.messages.clear();
     branchSrc.hadFailure = false;
-    // Clear ChainModifiers.isReturn on the child source before executing the
-    // leaf so nested `/function` invocations do not inherit the outer return
-    // chain flag onto their own internal commands.
-    branchSrc.isReturnChain = false;
-    const bool frameWasReturned =
-        (branchSrc.returnFrame && branchSrc.returnFrame->returned);
+    // Preserve ChainModifiers.isReturn on the leaf command invocation so
+    // `/return run function ...` sees `src.isReturnChain == true` (enabling
+    // `returnParentFrame` short-circuiting on function tags and FallthroughTask
+    // on void functions). `executePreparedFunctionLines` clears `isReturnChain`
+    // for inner lines executed inside the function body.
+    branchSrc.isReturnChain = inReturnChain;
 
     const int res = invokeExecutable(*finalStage.node, runCtx, branchSrc,
                                      finalStage.cmdCtx);
@@ -1323,12 +1330,13 @@ int Dispatcher::run(std::string_view line, Source &source,
         source.messages.push_back(std::move(msg));
       }
     }
+    // Match BuildContexts.java:98-104 + ReturnCommand.java:55-61:
+    // Only `/return run` (`inReturnChain`) stops after the first source.
+    // Forked leaf `/return <val>` or `/return fail` runs for EVERY surviving
+    // source so each branch's `resultCallback` / `/execute store` executes
+    // before the enclosing function frame stops after this command line.
     if (inReturnChain)
       break;
-    if (!frameWasReturned && branchSrc.returnFrame &&
-        branchSrc.returnFrame->returned) {
-      break;
-    }
   }
   return totalResult;
 }
