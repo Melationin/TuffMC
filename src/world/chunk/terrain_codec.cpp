@@ -1058,12 +1058,12 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
       }
     }
   }
-  if (const nbt::Tag *heightmaps = field(root, "Heightmaps")) {
-    if (!heightmaps->isCompound()) {
-      result.status = DecodeStatus::Corrupt;
-      result.detail = "Heightmaps is not a compound";
-      return result;
-    }
+  // Java 26.1 SerializableChunkData.java:123-128:
+  // `chunkData.getCompound("Heightmaps")` and `heightmapsTag.getLongArray(key)`
+  // treat wrong-typed Heightmaps tags or individual entries as absent so intact
+  // chunks still load and rebuild only missing/invalid heightmaps.
+  if (const nbt::Tag *heightmaps = field(root, "Heightmaps");
+      heightmaps && heightmaps->isCompound()) {
     static constexpr std::array<HeightmapType, 6> kAllHeightmapTypes{
         HeightmapType::WorldSurfaceWG, HeightmapType::WorldSurface,
         HeightmapType::OceanFloorWG,   HeightmapType::OceanFloor,
@@ -1072,13 +1072,8 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
     for (HeightmapType hmType : kAllHeightmapTypes) {
       const nbt::Tag *hmTag =
           field(*heightmaps, heightmapSerializationKey(hmType));
-      if (!hmTag)
+      if (!hmTag || !hmTag->isLongArray())
         continue;
-      if (!hmTag->isLongArray()) {
-        result.status = DecodeStatus::Corrupt;
-        result.detail = "Heightmap entry is not a long array";
-        return result;
-      }
       const auto &hmLongs = hmTag->asLongs();
       std::vector<std::uint64_t> words;
       words.reserve(hmLongs.size());

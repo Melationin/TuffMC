@@ -223,8 +223,14 @@ template <class Target> struct ChunkTicksOf {
   // 在计划刻峰值回落或彻底排空后收缩底层缓冲区，避免单区块长期滞留历史峰值内存。
   void compact() {
     if (heap.empty()) {
-      if (heap.capacity() > 0 || ticksPerPosition.capacity() > 0)
-        releaseStorage();
+      if (ticksPerPosition.size() == 0) {
+        if (heap.capacity() > 0 || ticksPerPosition.capacity() > 0)
+          releaseStorage();
+        return;
+      }
+      if (heap.capacity() > 0)
+        std::vector<QueuedTick<Target>>{}.swap(heap);
+      ticksPerPosition.compactIfNeeded();
       return;
     }
     if (heap.capacity() > 32 && heap.size() * 4 <= heap.capacity()) {
@@ -240,6 +246,9 @@ template <class Target> struct ChunkTicksOf {
     heap.push_back(entry);
     std::push_heap(heap.begin(), heap.end(), QueuedDrainOrder<Target>{});
     return entry;
+  }
+  bool reserveKey(Pos pos, const Target *target) {
+    return ticksPerPosition.insert(TickKey<Target>{packTickPos(pos), target});
   }
   bool schedule(const ScheduledTick &tick, const Target *target,
                 QueuedTick<Target> *addedOut = nullptr) {
@@ -263,7 +272,7 @@ template <class Target> struct ChunkTicksOf {
     QueuedTick<Target> entry = heap.back();
     heap.pop_back();
     ticksPerPosition.erase(TickKey<Target>{entry.packedPos, entry.target});
-    if (heap.empty() &&
+    if (heap.empty() && ticksPerPosition.size() == 0 &&
         (heap.capacity() > 64 || ticksPerPosition.capacity() > 64))
       releaseStorage();
     return entry;
@@ -350,6 +359,12 @@ template <class Target> struct TickQueueOf {
         head->target == tick.target && head->trigger == tick.trigger &&
         head->priority == tick.priority && head->order == tick.order)
       updateContainerScheduling(key, head->trigger);
+  }
+  bool reserveKey(std::uint64_t key, Pos pos, const Target *target) {
+    auto *container = containers.find(key);
+    if (!container)
+      return false;
+    return (*container)->reserveKey(pos, target);
   }
   // 对应 LevelTicks.schedule：目标位置所属区块没有容器时直接丢弃。
   bool schedule(std::uint64_t key, const ScheduledTick &tick,

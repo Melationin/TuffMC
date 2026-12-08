@@ -623,8 +623,11 @@ void WorldChunkManager::pump() {
                ? (limit - pumpSaveStats_.candidateChecks)
                : 0;
   };
+  // Matches 26.1 ChunkMap.tick (ChunkMap.java:450-457):
+  // PoiManager.tick always runs regardless of level.noSave (/save-off);
+  // only terrain/chunk saves and unloads are gated by autoSaveEnabled_.
+  flushOffTerrainPois();
   if (autoSaveEnabled_) {
-    flushOffTerrainPois();
     processNoDemandSaveBudget(limit);
     processDemandSaveCandidates(remainingChecks());
     processEvictionRetries(remainingChecks());

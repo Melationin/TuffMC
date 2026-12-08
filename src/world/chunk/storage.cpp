@@ -1438,15 +1438,42 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path,
 }
 
 namespace {
+bool tryReadNumericDataVersion(const Tag &tag,
+                               std::int64_t &outVersion) noexcept {
+  if (tag.isInteger()) {
+    outVersion = tag.asNumber();
+    return true;
+  }
+  if (tag.isFloat() || tag.isDouble()) {
+    const double v = tag.asReal();
+    if (!std::isfinite(v) ||
+        v < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
+        v > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+      return false;
+    }
+    outVersion = static_cast<std::int64_t>(std::floor(v));
+    return true;
+  }
+  return false;
+}
+
 void normalizeSavedDataVersion(Tag &root, std::string_view dataId,
                                const char *label) {
   if (!root.isCompound())
     throw nbt::Error(std::string(label) + " root must be a compound");
   std::int64_t dv = SavedData::kDefaultMissingDataVersion;
   if (const Tag *dvTag = root.get("DataVersion")) {
-    if (!dvTag->isInt())
+    if (tryReadNumericDataVersion(*dvTag, dv)) {
+      if (!dvTag->isInt() && dv >= 0 && dv <= kCurrentDataVersion) {
+        root.put("DataVersion", Tag::makeInt(static_cast<std::int32_t>(dv)));
+      }
+    } else if (!dvTag->isNumeric()) {
+      dv = SavedData::kDefaultMissingDataVersion;
+      root.put("DataVersion",
+               Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+    } else {
       throw nbt::Error(std::string("invalid ") + label + " DataVersion");
-    dv = dvTag->asNumber();
+    }
   } else {
     root.put("DataVersion",
              Tag::makeInt(SavedData::kDefaultMissingDataVersion));
@@ -1669,12 +1696,18 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
     result.worldClocks = WorldClocks::loadOrDefault(clocksPath);
   } else if (const Tag *wc = dataTag.get("world_clocks");
              wc && wc->isCompound()) {
-    nbt::RootTag inlineDoc;
-    inlineDoc.name.clear();
-    inlineDoc.value = Tag::makeCompound();
-    inlineDoc.value.put("DataVersion", Tag::makeInt(4786));
-    inlineDoc.value.put("data", *wc);
-    result.worldClocks.loadFromDocument(inlineDoc);
+    try {
+      nbt::RootTag inlineDoc;
+      inlineDoc.name.clear();
+      inlineDoc.value = Tag::makeCompound();
+      inlineDoc.value.put("DataVersion", Tag::makeInt(4786));
+      inlineDoc.value.put("data", *wc);
+      result.worldClocks.loadFromDocument(inlineDoc);
+    } catch (const std::exception &ex) {
+      std::cerr << "Error loading inline world_clocks from level.dat: "
+                << ex.what() << '\n';
+      result.worldClocks = WorldClocks{};
+    }
   } else if (const Tag *dt = dataTag.get("DayTime"); dt && dt->isInteger()) {
     nbt::RootTag inlineDoc;
     inlineDoc.name.clear();
@@ -2298,22 +2331,33 @@ void savePersistentTickets(const std::filesystem::path &path,
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata) {
   const storage::WorldLayout layout(worldDir);
-  if (metadata.usedLevelDatOld) {
-    // If level.dat on disk is still missing or corrupt, restore from
-    // level.dat_old first so keepOldBackup never overwrites level.dat_old
-    // with corrupt bytes.
-    const auto probe = storage::readLevelDatWithFallback(layout, false);
-    if (probe.usedFallback) {
-      (void)storage::restoreLevelDataFromOld(layout);
+  bool keepOldBackup = true;
+  // Always probe on-disk level.dat before backup rotation so a corrupt primary
+  // level.dat can never overwrite a good level.dat_old.
+  const auto probe = storage::readLevelDatWithFallback(layout, false);
+  if (probe.usedFallback) {
+    std::string restoreErr;
+    if (!storage::restoreLevelDataFromOld(layout, &restoreErr)) {
+      std::cerr << "Warning: could not restore corrupt level.dat from "
+                   "level.dat_old before save; preserving existing "
+                   "level.dat_old ("
+                << restoreErr << ")\n";
+      keepOldBackup = false;
+    }
+  } else if (!probe.root.has_value()) {
+    std::error_code ec;
+    if (std::filesystem::exists(layout.levelDat(), ec) && !ec) {
+      // Primary level.dat exists on disk but is corrupt/unreadable.
+      keepOldBackup = false;
     }
   }
   nbt::RootTag rootToSave = metadata.levelRoot;
   if (Tag *data = rootToSave.value.get("Data"); data && data->isCompound()) {
     data->put("version", Tag::makeInt(storage::kRegionFormatAnvil));
   }
-  // 先写同目录临时文件，再原子替换，并把替换前的 level.dat 保留为 level.dat_old。
+  // 先写同目录临时文件，再原子替换，并把替换前的有效 level.dat 保留为 level.dat_old。
   saved_data::writeGzipNbtAtomic(layout.levelDat(), rootToSave,
-                                 /*keepOldBackup=*/true);
+                                 /*keepOldBackup=*/keepOldBackup);
 }
 
 namespace {
@@ -2577,45 +2621,16 @@ std::string normalizeScheduledCallbackType(std::string_view raw) {
     return "minecraft:" + std::string(raw);
   return std::string(raw);
 }
-} // namespace
+class ScheduledEventsSavedData final : public SavedData {
+public:
+  std::vector<ScheduledEventEntry> entries;
 
-bool loadScheduledEventsFile(const std::filesystem::path &worldDir,
-                             std::vector<ScheduledEventEntry> &out,
-                             std::string *errorOut) {
-  out.clear();
-  if (errorOut)
-    errorOut->clear();
-  if (worldDir.empty()) {
-    if (errorOut)
-      *errorOut = "worldDir is empty";
-    return false;
-  }
-  const auto path = storage::WorldLayout(worldDir).globalSavedData(
-      "minecraft", "scheduled_events");
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec))
-    return true;
-  if (ec) {
-    if (errorOut)
-      *errorOut = ec.message();
-    return false;
-  }
-
-  try {
-    const auto bytes = file(path);
-    const bool isGzip =
-        bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
-    const auto root =
-        nbt::parseRoot(isGzip ? nbt::decompress(bytes, 31) : bytes);
-    if (!root.value.isCompound())
-      throw nbt::Error("scheduled_events root is not a compound");
-    if (integer(root.value, "DataVersion") != 4786)
-      throw nbt::Error(
-          "unsupported scheduled_events DataVersion (expected 26.1: 4786)");
+  void loadFromDocument(const nbt::RootTag &root) override {
+    entries.clear();
     const Tag &data = required(root.value, "data", 10);
     const Tag *events = data.get("events");
     if (!events)
-      return true;
+      return;
     if (!events->isList())
       throw nbt::Error("scheduled_events data.events is not a list");
 
@@ -2656,13 +2671,51 @@ bool loadScheduledEventsFile(const std::filesystem::path &worldDir,
       entry.triggerTime = timeTag->asNumber();
       entry.callbackType = normalizedType;
       entry.callbackId = cbIdTag->asString();
-      out.push_back(std::move(entry));
+      entries.push_back(std::move(entry));
     }
+  }
+
+  void saveToDocument(nbt::RootTag &) const override {}
+};
+} // namespace
+
+bool loadScheduledEventsFile(const std::filesystem::path &worldDir,
+                             std::vector<ScheduledEventEntry> &out,
+                             std::string *errorOut) {
+  out.clear();
+  if (errorOut)
+    errorOut->clear();
+  if (worldDir.empty()) {
+    if (errorOut)
+      *errorOut = "worldDir is empty";
+    return false;
+  }
+  const auto path = storage::WorldLayout(worldDir).globalSavedData(
+      "minecraft", "scheduled_events");
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec))
+    return true;
+  if (ec) {
+    if (errorOut)
+      *errorOut = ec.message();
+    return false;
+  }
+
+  try {
+    // Route through SavedData::loadFile so missing DataVersion defaults to 1343,
+    // numeric DataVersion tags (including DV 4772 from Java's
+    // LevelDatToSavedDataFileFix) upgrade cleanly to 4786 via DataFixer, and
+    // corrupt/unsupported files recover cleanly to an empty queue with warning.
+    ScheduledEventsSavedData saved;
+    (void)saved.loadFile(path);
+    out = std::move(saved.entries);
     return true;
   } catch (const std::exception &ex) {
     out.clear();
     if (errorOut)
       *errorOut = ex.what();
+    std::cerr << "Error loading saved data " << path << ": " << ex.what()
+              << '\n';
     return false;
   }
 }

@@ -368,6 +368,8 @@ public:
   bool scheduleTick(const ScheduledTick &tick);
   // 对应 `LevelChunkTicks.scheduleUnchecked`：完整保留存档列表中可能已存在的重复项。
   bool restoreScheduledTick(const ScheduledTick &tick);
+  // 对应 `LevelChunkTicks(List<SavedTick>)` 构造函数：在解包前将尚未解包的存档刻键登记到去重集合。
+  bool reservePendingBlockTick(Pos pos, const BlockRef &block);
   bool hasScheduledTick(Pos pos, const BlockRef &block) const;
   bool willTickThisTick(Pos pos, const BlockRef &block) const;
   std::size_t scheduledTickCount() const;
@@ -388,6 +390,8 @@ public:
   bool scheduleFluidTick(const ScheduledTick &tick, const FluidRef &fluid);
   // 对应 `LevelChunkTicks.scheduleUnchecked`，用于恢复存档中的流体计划刻列表。
   bool restoreFluidTick(const ScheduledTick &tick, const FluidRef &fluid);
+  // 对应 `LevelChunkTicks(List<SavedTick>)` 构造函数：在解包前将尚未解包的流体存档刻键登记到去重集合。
+  bool reservePendingFluidTick(Pos pos, const FluidRef &fluid);
   bool hasFluidTick(Pos pos, const FluidRef &fluid) const;
   std::size_t fluidTickCount() const;
   std::vector<std::pair<ScheduledTick, FluidRef>> fluidTicks() const;
@@ -457,6 +461,13 @@ public:
     time_ = value;
     lastInhabitedUpdate_ = value;
   }
+  // 仅发布外部驱动（ServerWorldSet）推进后的 gameTime，不重置 lastInhabitedUpdate_，
+  // 使各维度在主循环内仍能按正常时间差（+1）累计 chunk inhabitedTime。
+  void publishGameTime(std::int64_t value) noexcept { time_ = value; }
+  void setExternalGameTime(bool external) noexcept {
+    externalGameTime_ = external;
+  }
+  bool hasExternalGameTime() const noexcept { return externalGameTime_; }
   using ClockTimeReader =
       std::function<std::optional<std::int64_t>(std::string_view clockId)>;
   void setClockTimeReader(ClockTimeReader reader) noexcept {
@@ -1272,6 +1283,7 @@ private:
   std::uint64_t fluidDispatches_ = 0, fluidWrites_ = 0;
   std::int64_t time_ = 0;
   std::int64_t lastInhabitedUpdate_ = 0;
+  bool externalGameTime_ = false;
   std::optional<std::int64_t> dayTime_;
   // 对应 `Level.nextSubTickCount`：单调递增的微刻序号，仅用于同刻同优先级计划刻的确定性排序，不持久化。
   std::int64_t subTickCount_ = 0;

@@ -337,7 +337,7 @@ struct StructurePiece {
   };
 
   Kind kind = Kind::PoolElement;
-  BoundingBox boundingBox;
+  mutable BoundingBox boundingBox;
   int groundLevelDelta = 0;
   bool rigidProjection = true;
   Rotation rotation = Rotation::None;
@@ -365,6 +365,7 @@ struct StructurePiece {
   std::string lootTable;
   std::vector<int> extraData;
   mutable int cachedHeightPosition = -1;
+  mutable bool hasCachedHeightPosition = false;
 
   bool isCloseToChunk(ChunkTicketPos pos, int padding) const noexcept {
     const int minBlockX = pos.x * 16 - padding;

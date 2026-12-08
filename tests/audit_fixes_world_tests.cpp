@@ -1,3 +1,4 @@
+#include "tuff/commands/command.hpp"
 #include "tuff/core/tick_rate.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/containers.hpp"
@@ -34,6 +35,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -1955,6 +1957,202 @@ void testBatch2BSubsystem4ParityFixes(const std::filesystem::path &scratch) {
   }
 }
 
+void testBatchR1ServerWorldsParityFixes(const std::filesystem::path &scratch) {
+  // 1) S4C-P1-4: ServerWorldSet::open heals corrupt level.dat from level.dat_old
+  //    when !options.readOnly, while options.readOnly=true keeps disk untouched.
+  {
+    const auto dir = scratch / "batch_r1_level_dat_heal";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 91234), "create heal world");
+    std::filesystem::copy_file(dir / "level.dat", dir / "level.dat_old",
+                               std::filesystem::copy_options::overwrite_existing);
+    {
+      std::ofstream corrupt(dir / "level.dat",
+                            std::ios::binary | std::ios::trunc);
+      corrupt << "corrupted-level-dat-bytes";
+    }
+
+    ServerWorldOptions roOpts;
+    roOpts.withChunkManagers = false;
+    roOpts.readOnly = true;
+    {
+      ServerWorldSet roWorlds = ServerWorldSet::open(dir, roOpts);
+      require(roWorlds.metadata().usedLevelDatOld &&
+                  !roWorlds.metadata().restoredLevelDatFromOld,
+              "readOnly ServerWorldSet::open falls back to level.dat_old without mutating disk");
+    }
+
+    ServerWorldOptions rwOpts;
+    rwOpts.withChunkManagers = false;
+    rwOpts.readOnly = false;
+    {
+      ServerWorldSet rwWorlds = ServerWorldSet::open(dir, rwOpts);
+      require(rwWorlds.metadata().usedLevelDatOld &&
+                  rwWorlds.metadata().restoredLevelDatFromOld,
+              "writable ServerWorldSet::open heals corrupt level.dat from level.dat_old");
+    }
+    const WorldMetadata healed = loadWorldMetadata(dir, false);
+    require(!healed.usedLevelDatOld && healed.seed == 91234,
+            "subsequent read-only load reads healed level.dat directly");
+  }
+
+  // 2) S4D-P1-13: ServerWorldSet::findRespawnDimension, createCommandSourceStack,
+  //    and createGameLoopCommandSource match Java 26.1 respawn dim/pos + GAMEMASTER.
+  {
+    const auto dir = scratch / "batch_r1_schedule_source";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 91235), "create schedule source world");
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
+    DimensionLevel *ow = worlds.overworld();
+    DimensionLevel *nether = worlds.find("minecraft:the_nether");
+    require(ow && ow->world && nether && nether->world,
+            "overworld and nether present");
+
+    const command::Source defaultLoop = worlds.createGameLoopCommandSource();
+    require(defaultLoop.world == ow->world.get() &&
+                defaultLoop.permissionLevel == 2 && defaultLoop.silent &&
+                defaultLoop.name == "Server",
+            "default game-loop source uses Overworld, level 2, silent");
+
+    worlds.setWorldSpawn(Pos{12, 70, -8}, "minecraft:the_nether");
+    require(worlds.findRespawnDimension() == nether,
+            "findRespawnDimension resolves Nether spawn dimension");
+    const command::Source netherLoop = worlds.createGameLoopCommandSource(2);
+    require(netherLoop.world == nether->world.get() &&
+                netherLoop.position.x == 12.0 &&
+                netherLoop.position.y == 70.0 &&
+                netherLoop.position.z == -8.0 &&
+                netherLoop.permissionLevel == 2 && netherLoop.silent,
+            "game-loop source uses Nether respawn dim and spawn position");
+    const command::Source ownerSrc = worlds.createCommandSourceStack();
+    require(ownerSrc.world == nether->world.get() &&
+                ownerSrc.permissionLevel == 4 && !ownerSrc.silent,
+            "createCommandSourceStack uses OWNER level 4 and non-silent output");
+
+    worlds.metadata().spawnDimension = "minecraft:nonexistent_dim";
+    require(worlds.findRespawnDimension() == ow,
+            "findRespawnDimension falls back to Overworld for unknown dimension");
+  }
+
+  // 3) S4D-P1-4 + S4D-P1-5 + /save-off: ServerWorldSet::saveAllChunks handles
+  //    /save-all [flush] even under /save-off, periodic autosave skips terrain
+  //    under /save-off while keeping metadata & POIs flushing, and periodic
+  //    autosave with autoSaveEnabled scans dirty resident chunks even under freeze.
+  {
+    const auto dir = scratch / "batch_r1_save_all_and_off";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 91236), "create save-all world");
+    // Seed a valid chunk (0, 0) in Overworld's 26.1 region directory.
+    const auto owRegion = defaultRegionDirectory(dir);
+    const auto owPoi = owRegion.parent_path() / "poi";
+    std::filesystem::create_directories(owRegion);
+    {
+      nbt::RootTag root;
+      root.name = "Level";
+      root.value = nbt::Tag::makeCompound();
+      root.value.put("DataVersion", num(3, 4786));
+      root.value.put("xPos", num(3, 0));
+      root.value.put("zPos", num(3, 0));
+      root.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+      root.value.put("isLightOn", num(1, 1));
+      nbt::Tag stone = nbt::Tag::makeCompound();
+      stone.put("Name", nbt::Tag::makeString("minecraft:stone"));
+      nbt::Tag states = nbt::Tag::makeCompound();
+      nbt::Tag pal = nbt::Tag::makeList(10);
+      pal.asList().push_back(std::move(stone));
+      states.put("palette", std::move(pal));
+      nbt::Tag sec = nbt::Tag::makeCompound();
+      sec.put("Y", num(1, 0));
+      sec.put("block_states", std::move(states));
+      nbt::Tag secs = nbt::Tag::makeList(10);
+      secs.asList().push_back(std::move(sec));
+      root.value.put("sections", std::move(secs));
+      require(region::writeChunkNbt(owRegion, 0, 0, nbt::writeRoot(root)).wrote,
+              "seed region chunk (0,0)");
+    }
+
+    ServerWorldOptions opts;
+    opts.withChunkManagers = true;
+    {
+      ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
+      DimensionLevel *ow = worlds.overworld();
+      require(ow && ow->world && ow->chunkManager, "ow manager ready");
+      (void)ow->chunkManager->setForced(ChunkTicketPos{0, 0}, true);
+      for (int i = 0; i < 400 && !ow->world->isChunkLoaded(0, 0); ++i) {
+        ow->chunkManager->pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      require(ow->world->isChunkLoaded(0, 0), "chunk (0,0) loaded");
+
+      // Under /save-off: edit block + place/occupy POI.
+      require(worlds.setAutoSaveEnabled(false), "disable autosave (/save-off)");
+      require(ow->chunkManager->setBlock(Pos{2, 4, 2},
+                                         Blocks::COMPOSTER.defaultState(), 2),
+              "place composter under /save-off");
+      require(ow->world->pois().acquireTicket(PoiPos{2, 4, 2}),
+              "claim composter POI under /save-off");
+
+      // Periodic autosave (flush=false, force=false) under /save-off:
+      // must NOT write terrain chunk, MUST flush POI and metadata!
+      require(worlds.saveAllChunks(/*flush=*/false, /*force=*/false) == 0,
+              "periodic autosave under /save-off submits 0 terrain saves");
+      const auto stDuringOff = ow->chunkManager->lifecycleStatus({0, 0});
+      require(stDuringOff &&
+                  stDuringOff->dirtyVersion > stDuringOff->savedDirtyVersion,
+              "terrain chunk stays dirty under /save-off periodic autosave");
+      require(!ow->world->pois().hasDirtyChunks(),
+              "dirty POI flushed during periodic autosave even under /save-off");
+
+      // Explicit /save-all flush (flush=true, force=true) under /save-off:
+      // MUST write and flush the dirty force-loaded chunk!
+      require(worlds.saveAllChunks(/*flush=*/true, /*force=*/true) >= 1,
+              "/save-all flush forces save under /save-off");
+      const auto stAfterFlush = ow->chunkManager->lifecycleStatus({0, 0});
+      require(stAfterFlush &&
+                  stAfterFlush->savedDirtyVersion >= stAfterFlush->dirtyVersion,
+              "force-loaded chunk is clean after /save-all flush under /save-off");
+
+      // Re-enable autosave (/save-on), edit a block, and run periodic autosave
+      // WITHOUT ticking (simulating /tick freeze): dirty resident chunk saves!
+      require(worlds.setAutoSaveEnabled(true), "re-enable autosave (/save-on)");
+      require(ow->chunkManager->setBlock(Pos{3, 4, 3},
+                                         Blocks::DIAMOND_BLOCK.defaultState(), 2),
+              "edit under /tick freeze");
+      require(worlds.saveAllChunks(/*flush=*/false, /*force=*/false) >= 1,
+              "periodic autosave scans dirty resident chunks even during /tick freeze");
+      for (int i = 0; i < 400; ++i) {
+        ow->chunkManager->pump();
+        auto st = ow->chunkManager->lifecycleStatus({0, 0});
+        if (st && st->savedDirtyVersion >= st->dirtyVersion)
+          break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const auto stAfterPeriodic = ow->chunkManager->lifecycleStatus({0, 0});
+      require(stAfterPeriodic &&
+                  stAfterPeriodic->savedDirtyVersion >=
+                      stAfterPeriodic->dirtyVersion,
+              "periodic autosave completes write of resident edit");
+      worlds.flushAndSaveOnShutdown();
+    }
+
+    // Verify both edits & POI ticket persisted on disk!
+    const region::ReadResult raw =
+        region::RegionFileCache(owRegion).readChunk(0, 0);
+    require(raw.status == region::ReadStatus::Found, "chunk persisted on disk");
+    const terrain::DecodedChunk decoded = terrain::decodeChunkNbt(raw.nbt);
+    require(decoded.status == terrain::DecodeStatus::Ok, "saved chunk decodes");
+    const DecodedPoiChunk poiOnDisk =
+        loadPoiChunkFromRegion(owPoi, 0, 0, -4, 19);
+    require(poiOnDisk.status == DecodedPoiChunk::Status::Ok &&
+                poiOnDisk.sections.size() == 1 &&
+                poiOnDisk.sections[0].entries.size() == 1 &&
+                poiOnDisk.sections[0].entries[0].freeTickets() == 0,
+            "claimed POI persisted cleanly across /save-off and /save-all");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1991,6 +2189,9 @@ int main(int argc, char **argv) {
              testAuditWave2WardenCrossDimRaidAndItemAttributes);
     runTimed("batch2b_subsystem4_parity", [&] {
       testBatch2BSubsystem4ParityFixes(scratch);
+    });
+    runTimed("batch_r1_server_worlds_parity", [&] {
+      testBatchR1ServerWorldsParityFixes(scratch);
     });
 
     std::cout << "audit fixes world tests passed\n";

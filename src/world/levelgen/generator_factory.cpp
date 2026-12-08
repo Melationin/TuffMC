@@ -42,21 +42,48 @@ double numericTagToDouble(const nbt::Tag &v) noexcept {
 }
 
 std::optional<ClimateParameter> parseClimateParameterTag(const nbt::Tag &tag) {
-  if (tag.isNumeric())
-    return ClimateParameter::point(static_cast<float>(numericTagToDouble(tag)));
+  auto makeValidatedSpan = [](float lo,
+                              float hi) -> std::optional<ClimateParameter> {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo < -2.0f || lo > 2.0f ||
+        hi < -2.0f || hi > 2.0f || lo > hi) {
+      return std::nullopt;
+    }
+    return ClimateParameter::span(lo, hi);
+  };
+  if (tag.isNumeric()) {
+    const float v = static_cast<float>(numericTagToDouble(tag));
+    return makeValidatedSpan(v, v);
+  }
   if (tag.isList() && tag.asList().size() == 2) {
     const auto &items = tag.asList();
     if (items[0].isNumeric() && items[1].isNumeric()) {
-      return ClimateParameter::span(
+      return makeValidatedSpan(
           static_cast<float>(numericTagToDouble(items[0])),
           static_cast<float>(numericTagToDouble(items[1])));
     }
+  }
+  // 对齐 Java 26.1 `NbtOps.getStream` (lines 310-315) 与 `ExtraCodecs.intervalCodec`：
+  // `CollectionTag` 涵盖 `ByteArrayTag` / `IntArrayTag` / `LongArrayTag`（例如 `[I;-1,1]`）。
+  if (tag.isByteArray() && tag.asBytes().size() == 2) {
+    const auto &items = tag.asBytes();
+    return makeValidatedSpan(static_cast<float>(items[0]),
+                             static_cast<float>(items[1]));
+  }
+  if (tag.isIntArray() && tag.asInts().size() == 2) {
+    const auto &items = tag.asInts();
+    return makeValidatedSpan(static_cast<float>(items[0]),
+                             static_cast<float>(items[1]));
+  }
+  if (tag.isLongArray() && tag.asLongs().size() == 2) {
+    const auto &items = tag.asLongs();
+    return makeValidatedSpan(static_cast<float>(items[0]),
+                             static_cast<float>(items[1]));
   }
   if (tag.isCompound()) {
     const nbt::Tag *minTag = tag.get("min");
     const nbt::Tag *maxTag = tag.get("max");
     if (minTag && maxTag && minTag->isNumeric() && maxTag->isNumeric()) {
-      return ClimateParameter::span(
+      return makeValidatedSpan(
           static_cast<float>(numericTagToDouble(*minTag)),
           static_cast<float>(numericTagToDouble(*maxTag)));
     }
@@ -467,9 +494,10 @@ parseClimateParameterPointTag(const nbt::Tag &tag) {
   auto wp = parseClimateParameterTag(*w);
   if (!tp || !hp || !cp || !ep || !dp || !wp)
     return std::nullopt;
-  return ClimateParameterPoint::make(
-      *tp, *hp, *cp, *ep, *dp, *wp,
-      static_cast<float>(numericTagToDouble(*o)));
+  const float offset = static_cast<float>(numericTagToDouble(*o));
+  if (!std::isfinite(offset) || offset < 0.0f || offset > 1.0f)
+    return std::nullopt;
+  return ClimateParameterPoint::make(*tp, *hp, *cp, *ep, *dp, *wp, offset);
 }
 
 std::string normalizePathKey(const std::filesystem::path &worldDir) {

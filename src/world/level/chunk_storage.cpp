@@ -632,6 +632,7 @@ World::World(World &&other) noexcept
       fluidWrites_(other.fluidWrites_),
       time_(other.time_),
       lastInhabitedUpdate_(other.lastInhabitedUpdate_),
+      externalGameTime_(other.externalGameTime_),
       dayTime_(other.dayTime_),
       subTickCount_(other.subTickCount_),
       tickQueue_(std::move(other.tickQueue_)),
@@ -875,9 +876,26 @@ bool World::installManagedChunk(
   chunk->initialize({x, z}, minY_, maxY_ - minY_);
   chunk->refreshPersistedLightIndex(minY_ >> 4, sectionCount());
   chunkMap_->installWorldChunk(x, z, chunk);
+  bool installedPoiColumn = false;
   try {
     tickQueue_->addContainer(key);
     fluidTickQueue_->addContainer(key);
+    // Matches 26.1 LevelChunkTicks(List<SavedTick>) (LevelChunkTicks.java:27-33):
+    // reserve pending saved tick keys in ticksPerPosition on chunk install so
+    // hasScheduledTick / hasFluidTick return true and duplicate live scheduling
+    // is suppressed prior to startTickingChunk unpack.
+    for (const terrain::SavedTick &pending : chunk->pendingSavedBlockTicks) {
+      const BlockRef block(pending.id);
+      if (!block.empty())
+        (void)tickQueue_->reserveKey(key, {pending.x, pending.y, pending.z},
+                                     block.block());
+    }
+    for (const terrain::SavedTick &pending : chunk->pendingSavedFluidTicks) {
+      const FluidRef fluid(pending.id);
+      if (!fluid.empty())
+        (void)fluidTickQueue_->reserveKey(
+            key, {pending.x, pending.y, pending.z}, fluid.fluid());
+    }
     for (const ScheduledTick &tick : blockTicks) {
       if (!tickQueue_->restore(key, tick, tick.block.block()))
         throw std::logic_error("failed to restore block tick");
@@ -957,18 +975,19 @@ bool World::installManagedChunk(
     // 唯一光照入口：所有区块都在进入 World 时由 loadChunk 统一登记进 LightService。
     loadChunk(x, z, /*registerLight=*/true);
     if (poiStorage_) {
-      // Preserve an in-memory dirty off-terrain POI column (e.g. a villager
-      // released a ticket while terrain was unloaded and before disk flush).
-      const PoiChunkColumn *existingPoi = poiStorage_->findColumn(x, z);
-      if (!existingPoi || !existingPoi->dirty) {
-        poiStorage_->removeChunk(x, z);
-        if (decodedPoi.has_value())
-          poiStorage_->applyDecodedChunk(x, z, *decodedPoi);
+      // Matches 26.1 SectionStorage.unpackChunk (SectionStorage.java:179):
+      // if a POI column for (x, z) is already loaded in PoiStorage (whether
+      // dirty, freshly flushed from an off-terrain mutation during the async
+      // terrain read, or retained across terrain eviction), NEVER overwrite it
+      // with a potentially stale worker-decoded snapshot.
+      if (poiStorage_->findColumn(x, z) == nullptr && decodedPoi.has_value()) {
+        poiStorage_->applyDecodedChunk(x, z, *decodedPoi);
+        installedPoiColumn = (poiStorage_->findColumn(x, z) != nullptr);
       }
     }
     reconcilePoiFromChunk(x, z, *chunk, /*markDirtyOnChange=*/true);
   } catch (...) {
-    if (poiStorage_)
+    if (poiStorage_ && installedPoiColumn)
       poiStorage_->removeChunk(x, z);
     std::vector<std::shared_ptr<Entity>> insertedEntities;
     insertedEntities.reserve(itemEntities.size() + tntEntities.size());
@@ -1354,8 +1373,17 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
     });
   }
   removeRandomTickingChunk(*resident);
-  if (poiStorage_)
-    poiStorage_->removeChunk(x, z);
+  if (poiStorage_) {
+    // Matches 26.1 ChunkMap.processUnloads -> poiManager.flush(pos):
+    // SectionStorage / PoiManager retains loaded POI columns and village
+    // section distances independently of terrain unloading. When a persistence
+    // backend is attached, flush dirty POIs without erasing the column.
+    if (poiStorage_->hasPersistenceBackend()) {
+      (void)poiStorage_->flushChunk(x, z);
+    } else {
+      poiStorage_->removeChunk(x, z);
+    }
+  }
   chunkMap_->evictChunk(x, z);
   blockReadCache_.reset();
   return true;

@@ -14,12 +14,14 @@
 #include "tuff/world/storage/world_layout.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace tuff;
@@ -796,7 +798,7 @@ void testHeightmapUpgradeDimensionsAndClamping() {
             "S4C-P0-3: Nether heightmaps must NOT be shifted by +64");
   }
 
-  // 3. Pre-2842 Overworld chunk already at increased height (1536 biomes): NOT shifted.
+  // 3. Pre-2832 Overworld chunk already at increased height (1536 biomes): NOT shifted.
   {
     auto tallOw = makePre2842Chunk(1536);
     require(DataFixer::upgradeChunkNbt(tallOw, "minecraft:overworld"),
@@ -804,6 +806,232 @@ void testHeightmapUpgradeDimensionsAndClamping() {
     const auto ws = extractHm(tallOw, "WORLD_SURFACE");
     require(ws[0] == 0 && ws[1] == 65 && ws[2] == 500 && ws[255] == 255,
             "S4C-P0-3: already increased-height chunk heightmaps must NOT be double-shifted");
+  }
+
+  // 4. S4C-P0-3: Chunk saved at DV 2835 (between 2832 ChunkHeightAndBiomeFix
+  //    and 2841 ChunkProtoTickListFix) lacks both Biomes and yPos, and MUST NOT
+  //    be shifted a second time!
+  {
+    std::vector<std::int32_t> alreadyShiftedHm(256, 129);
+    alreadyShiftedHm[0] = 0;
+    alreadyShiftedHm[1] = 129;
+    alreadyShiftedHm[255] = 319;
+
+    nbt::Tag level = nbt::Tag::makeCompound();
+    level.put("xPos", nbt::Tag::makeInt(0));
+    level.put("zPos", nbt::Tag::makeInt(0));
+    level.put("Status", nbt::Tag::makeString("full"));
+    nbt::Tag heightmaps = nbt::Tag::makeCompound();
+    heightmaps.put("WORLD_SURFACE",
+                   nbt::Tag::makeLongArray(packNonSpanning9(alreadyShiftedHm)));
+    level.put("Heightmaps", std::move(heightmaps));
+    // Already 24 PostProcessing entries (padded at 2832).
+    std::vector<nbt::Tag> post24;
+    for (int i = 0; i < 24; ++i)
+      post24.push_back(nbt::Tag::makeList(2));
+    level.put("PostProcessing", nbt::Tag::makeList(9, std::move(post24)));
+    level.put("Sections", nbt::Tag::makeList(10));
+
+    nbt::RootTag doc;
+    doc.value = nbt::Tag::makeCompound();
+    doc.value.put("DataVersion", nbt::Tag::makeInt(2835));
+    doc.value.put("Level", std::move(level));
+
+    require(DataFixer::upgradeChunkNbt(doc, "minecraft:overworld"),
+            "DV 2835 Overworld chunk upgraded");
+    require(doc.value.get("yPos")->asNumber() == -4,
+            "DV 2835 Overworld chunk gets yPos=-4");
+    const auto ws = extractHm(doc, "WORLD_SURFACE");
+    require(ws[0] == 0 && ws[1] == 129 && ws[255] == 319,
+            "S4C-P0-3: DV 2835 Overworld heightmaps must NOT be double-shifted");
+    require(doc.value.get("PostProcessing")->asList().size() == 24,
+            "DV 2835 PostProcessing must remain 24 entries");
+  }
+
+  // 5. Legacy PostProcessing / ToBeTicked / LiquidsToBeTicked +64 shift at DV 2832.
+  {
+    auto ow = makePre2842Chunk(1024);
+    nbt::Tag *lvl = ow.value.get("Level");
+    auto make16ListsWithMarkerAt0 = [](std::int16_t marker) {
+      std::vector<nbt::Tag> lists;
+      lists.reserve(16);
+      for (int i = 0; i < 16; ++i) {
+        if (i == 0) {
+          lists.push_back(nbt::Tag::makeList(
+              2, std::vector<nbt::Tag>{nbt::Tag::makeShort(marker)}));
+        } else {
+          lists.push_back(nbt::Tag::makeList(2));
+        }
+      }
+      return nbt::Tag::makeList(9, std::move(lists));
+    };
+    lvl->put("PostProcessing", make16ListsWithMarkerAt0(0x0123));
+    lvl->put("ToBeTicked", make16ListsWithMarkerAt0(0x0456));
+    lvl->put("LiquidsToBeTicked", make16ListsWithMarkerAt0(0x0789));
+
+    require(DataFixer::upgradeChunkNbt(ow, "minecraft:overworld"),
+            "pre-2832 Overworld chunk with PostProcessing upgraded");
+    for (const auto &[key, expected] :
+         std::array<std::pair<std::string_view, std::int16_t>, 3>{
+             {{"PostProcessing", 0x0123},
+              {"ToBeTicked", 0x0456},
+              {"LiquidsToBeTicked", 0x0789}}}) {
+      const nbt::Tag *lst = ow.value.get(key);
+      require(lst && lst->isList() && lst->asList().size() == 24,
+              std::string(key) + " padded from 16 to 24 sections");
+      for (int i = 0; i < 4; ++i) {
+        require(lst->asList()[static_cast<std::size_t>(i)].asList().empty(),
+                std::string(key) + " prepended empty section list");
+      }
+      const auto &sec0List = lst->asList()[4].asList();
+      require(sec0List.size() == 1 && sec0List[0].asNumber() == expected,
+              std::string(key) + " section Y=0 shifted to index 4");
+      for (int i = 20; i < 24; ++i) {
+        require(lst->asList()[static_cast<std::size_t>(i)].asList().empty(),
+                std::string(key) + " appended empty section list");
+      }
+    }
+
+    // Nether must NOT pad PostProcessing.
+    auto nether = makePre2842Chunk(1024);
+    nether.value.get("Level")->put("PostProcessing",
+                                   make16ListsWithMarkerAt0(0x0123));
+    require(DataFixer::upgradeChunkNbt(nether, "minecraft:the_nether"),
+            "Nether pre-2832 chunk with PostProcessing upgraded");
+    const nbt::Tag *nPost = nether.value.get("PostProcessing");
+    require(nPost && nPost->isList() && nPost->asList().size() == 16 &&
+                nPost->asList()[0].asList().size() == 1 &&
+                nPost->asList()[0].asList()[0].asNumber() == 0x0123,
+            "Nether PostProcessing must NOT be shifted");
+  }
+
+  // 6. S4C-R-P0-1: below_zero_retrogen + blending_data + Status reset + isLightOn clear
+  //    for pre-2832 Overworld chunks with Y=0 bedrock (noise generator vs flat).
+  {
+    auto packNonSpanning4 = [](const std::vector<std::int32_t> &vals) {
+      std::vector<std::int64_t> out(256, 0);
+      for (std::size_t i = 0; i < vals.size(); ++i) {
+        const std::size_t word = i / 16;
+        const unsigned int shift = static_cast<unsigned int>((i % 16) * 4);
+        out[word] = static_cast<std::int64_t>(
+            static_cast<std::uint64_t>(out[word]) |
+            ((static_cast<std::uint64_t>(vals[i]) & 15ULL) << shift));
+      }
+      return out;
+    };
+    auto makeBedrockPre2832Chunk = [&]() {
+      auto doc = makePre2842Chunk(1024);
+      nbt::Tag *lvl = doc.value.get("Level");
+      lvl->put("isLightOn", nbt::Tag::makeByte(1));
+
+      nbt::Tag sec0 = nbt::Tag::makeCompound();
+      sec0.put("Y", nbt::Tag::makeByte(0));
+      std::vector<nbt::Tag> pal;
+      pal.push_back(makePaletteEntry("minecraft:bedrock")); // 0
+      pal.push_back(makePaletteEntry("minecraft:air"));     // 1
+      pal.push_back(makePaletteEntry("minecraft:stone"));   // 2
+      std::vector<std::int32_t> indices(4096, 2);
+      // Y=0 layer (indices 0..255): bedrock everywhere except air at (x=1,z=0)
+      // (bit 1) and (x=3,z=2) (bit 2*16+3 = 35).
+      for (int i = 0; i < 256; ++i)
+        indices[static_cast<std::size_t>(i)] = 0;
+      indices[1] = 1;
+      indices[2 * 16 + 3] = 1;
+      sec0.put("Palette", nbt::Tag::makeList(10, std::move(pal)));
+      sec0.put("BlockStates", nbt::Tag::makeLongArray(packNonSpanning4(indices)));
+      std::vector<nbt::Tag> secs;
+      secs.push_back(std::move(sec0));
+      lvl->put("Sections", nbt::Tag::makeList(10, std::move(secs)));
+      return doc;
+    };
+
+    // Noise Overworld chunk: creates below_zero_retrogen + blending_data + resets Status.
+    auto noiseOw = makeBedrockPre2832Chunk();
+    require(DataFixer::upgradeChunkNbt(noiseOw, "minecraft:overworld"),
+            "pre-2832 Overworld bedrock chunk upgraded");
+    require(noiseOw.value.get("Status")->asStringView() == "minecraft:empty",
+            "S4C-R-P0-1: Status reset to minecraft:empty for below-zero retrogen");
+    const nbt::Tag *blend = noiseOw.value.get("blending_data");
+    require(blend && blend->isCompound() &&
+                blend->get("old_noise")->asNumber() == 1,
+            "S4C-R-P0-1: blending_data.old_noise set to 1");
+    const nbt::Tag *bzr = noiseOw.value.get("below_zero_retrogen");
+    require(bzr && bzr->isCompound() &&
+                bzr->get("target_status")->asStringView() == "minecraft:spawn",
+            "S4C-R-P0-1: below_zero_retrogen.target_status remapped full->heightmaps->minecraft:spawn");
+    const nbt::Tag *mb = bzr->get("missing_bedrock");
+    require(mb && mb->isLongArray() && mb->asLongs().size() == 1,
+            "S4C-R-P0-1: missing_bedrock trimmed to 1 long");
+    const std::uint64_t expectedMask = (1ULL << 1) | (1ULL << 35);
+    require(static_cast<std::uint64_t>(mb->asLongs()[0]) == expectedMask,
+            "S4C-R-P0-1: missing_bedrock bitmask encodes exact Y=0 air cells");
+    require(!noiseOw.value.contains("isLightOn"),
+            "S4C-R-P0-1 + ChunkDeleteLightFix: isLightOn removed");
+
+    // Superflat Overworld chunk (__context.generator == "minecraft:flat"):
+    // heightmaps still shift, but NO below_zero_retrogen and Status stays full.
+    auto flatOw = makeBedrockPre2832Chunk();
+    nbt::Tag ctxTag = nbt::Tag::makeCompound();
+    ctxTag.put("dimension", nbt::Tag::makeString("minecraft:overworld"));
+    ctxTag.put("generator", nbt::Tag::makeString("minecraft:flat"));
+    flatOw.value.put("__context", std::move(ctxTag));
+    require(DataFixer::upgradeChunkNbt(flatOw, "minecraft:overworld"),
+            "superflat pre-2832 Overworld chunk upgraded");
+    require(!flatOw.value.contains("below_zero_retrogen") &&
+                !flatOw.value.contains("blending_data") &&
+                flatOw.value.get("Status")->asStringView() == "minecraft:full",
+            "S4C-R-P0-1: superflat Overworld must NOT generate below_zero_retrogen");
+  }
+
+  // 7. Versioned ChunkDeleteLightFix at DV 3451 and DV 4537.
+  {
+    auto makeLitChunkAtDv = [](std::int32_t dv) {
+      nbt::RootTag doc = makeModernChunkRoot(0, 0, "minecraft:stone");
+      doc.value.put("DataVersion", nbt::Tag::makeInt(dv));
+      doc.value.put("isLightOn", nbt::Tag::makeByte(1));
+      nbt::Tag &sec0 = doc.value.get("sections")->asList()[0];
+      sec0.put("BlockLight",
+               nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, 0x22)));
+      sec0.put("SkyLight",
+               nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, 0x55)));
+      return doc;
+    };
+
+    // DV 3400 -> 3451: crosses 3451 -> light deleted.
+    auto c3400 = makeLitChunkAtDv(3400);
+    require(DataFixer::defaultFixer().upgrade(FixDomain::Chunk, c3400.value, 3451),
+            "DV 3400 -> 3451 upgrade");
+    require(!c3400.value.contains("isLightOn") &&
+                !c3400.value.get("sections")->asList()[0].contains("BlockLight") &&
+                !c3400.value.get("sections")->asList()[0].contains("SkyLight"),
+            "ChunkDeleteLightFix v3451 strips isLightOn, BlockLight, SkyLight");
+
+    // DV 3451 -> 4536: does NOT cross 3451 or 4537 -> light preserved.
+    auto c3451Mid = makeLitChunkAtDv(3451);
+    require(DataFixer::defaultFixer().upgrade(FixDomain::Chunk, c3451Mid.value, 4536),
+            "DV 3451 -> 4536 upgrade");
+    require(c3451Mid.value.contains("isLightOn") &&
+                c3451Mid.value.get("sections")->asList()[0].contains("BlockLight") &&
+                c3451Mid.value.get("sections")->asList()[0].contains("SkyLight"),
+            "DV 3451 -> 4536 preserves light");
+
+    // DV 3451 -> 4537: crosses 4537 -> light deleted.
+    auto c3451To4537 = makeLitChunkAtDv(3451);
+    require(DataFixer::defaultFixer().upgrade(FixDomain::Chunk, c3451To4537.value, 4537),
+            "DV 3451 -> 4537 upgrade");
+    require(!c3451To4537.value.contains("isLightOn") &&
+                !c3451To4537.value.get("sections")->asList()[0].contains("BlockLight") &&
+                !c3451To4537.value.get("sections")->asList()[0].contains("SkyLight"),
+            "ChunkDeleteLightFix v4537 strips isLightOn, BlockLight, SkyLight");
+
+    // DV 4537 -> 4786: does NOT cross 4537 -> light preserved.
+    auto c4537 = makeLitChunkAtDv(4537);
+    require(DataFixer::upgradeChunkNbt(c4537, "minecraft:overworld"),
+            "DV 4537 -> 4786 upgrade");
+    require(c4537.value.contains("isLightOn") &&
+                c4537.value.get("sections")->asList()[0].contains("BlockLight") &&
+                c4537.value.get("sections")->asList()[0].contains("SkyLight"),
+            "DV 4537 -> 4786 preserves light");
   }
 }
 
@@ -959,6 +1187,132 @@ void testScheduledEventsCodecAndWorldUpgraderClockMigration(
         WorldClocks::load(w2 / "data" / "minecraft" / "world_clocks.dat");
     require(clocks.state(BuiltinWorldClock::Overworld).totalTicks == 54321,
             "S4C-P0-1: missing DayTime falls back to Time (54321)");
+  }
+
+  // 4. S4C-P0-2: scheduled_events.dat version-aware loading (DV 4772 from Java
+  //    LevelDatToSavedDataFileFix, missing DV -> 1343, numeric DV, future DV
+  //    rejection, corrupt recovery, and WorldUpgrader stamping DV 4772 -> 4786).
+  {
+    const auto seDir = scratch / "scheduled-events-dv4772";
+    require(ensureWorldDirectory(seDir, 4242LL), "create fresh 26.1 world");
+    const auto sePath =
+        seDir / "data" / "minecraft" / "scheduled_events.dat";
+
+    auto makeEventTag = [](std::string_view id, std::int64_t time,
+                           std::string_view cbType, std::string_view cbId) {
+      nbt::Tag cb = nbt::Tag::makeCompound();
+      cb.put("type", nbt::Tag::makeString(cbType));
+      cb.put("id", nbt::Tag::makeString(cbId));
+      nbt::Tag ev = nbt::Tag::makeCompound();
+      ev.put("id", nbt::Tag::makeString(id));
+      ev.put("trigger_time", nbt::Tag::makeLong(time));
+      ev.put("callback", std::move(cb));
+      return ev;
+    };
+
+    // 4a) DV 4772 written by Java LevelDatToSavedDataFileFix
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeInt(4772));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("events",
+               nbt::Tag::makeList(10, {makeEventTag("java_ev", 900,
+                                                    "minecraft:function",
+                                                    "demo:from_4772")}));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(sePath, doc, false);
+
+      std::vector<ScheduledEventEntry> loaded;
+      std::string err;
+      require(loadScheduledEventsFile(seDir, loaded, &err) && err.empty() &&
+                  loaded.size() == 1 && loaded[0].name == "java_ev" &&
+                  loaded[0].triggerTime == 900 &&
+                  loaded[0].callbackId == "demo:from_4772",
+              "S4C-P0-2: DV 4772 scheduled_events.dat loads cleanly");
+
+      // WorldUpgrader::run upgrades existing DV 4772 scheduled_events.dat to 4786.
+      storage::WorldUpgradeOptions opts;
+      opts.worldRoot = seDir;
+      opts.createBackup = false;
+      const auto upRes = storage::WorldUpgrader::run(opts);
+      require(upRes.ok && !upRes.rolledBack,
+              "S4C-P0-2: WorldUpgrader stamps existing DV 4772 scheduled_events.dat: " +
+                  upRes.errorMessage);
+      const auto upgradedDoc = saved_data::readGzipNbt(sePath);
+      require(upgradedDoc.has_value() &&
+                  upgradedDoc->value.get("DataVersion")->asNumber() == 4786,
+              "S4C-P0-2: scheduled_events.dat stamped to DataVersion 4786");
+    }
+
+    // 4b) Missing DataVersion (defaults to 1343) + legacy PascalCase fields
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      nbt::Tag cb = nbt::Tag::makeCompound();
+      cb.put("Type", nbt::Tag::makeString("function_tag"));
+      cb.put("Name", nbt::Tag::makeString("demo:legacy_tag"));
+      nbt::Tag ev = nbt::Tag::makeCompound();
+      ev.put("Name", nbt::Tag::makeString("legacy_ev"));
+      ev.put("TriggerTime", nbt::Tag::makeLong(1234));
+      ev.put("Callback", std::move(cb));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("events", nbt::Tag::makeList(10, {std::move(ev)}));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(sePath, doc, false);
+
+      std::vector<ScheduledEventEntry> loaded;
+      std::string err;
+      require(loadScheduledEventsFile(seDir, loaded, &err) && err.empty() &&
+                  loaded.size() == 1 && loaded[0].name == "legacy_ev" &&
+                  loaded[0].callbackType == "minecraft:function_tag" &&
+                  loaded[0].callbackId == "demo:legacy_tag",
+              "S4C-P0-2: missing DataVersion scheduled_events.dat defaults to 1343 and loads");
+    }
+
+    // 4c) Numeric DataVersion (TAG_Short 4772)
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeShort(4772));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("events",
+               nbt::Tag::makeList(10, {makeEventTag("short_ev", 55,
+                                                    "minecraft:function",
+                                                    "demo:short_dv")}));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(sePath, doc, false);
+
+      std::vector<ScheduledEventEntry> loaded;
+      std::string err;
+      require(loadScheduledEventsFile(seDir, loaded, &err) && err.empty() &&
+                  loaded.size() == 1 && loaded[0].name == "short_ev",
+              "S4C-P0-2: TAG_Short DataVersion loads cleanly");
+    }
+
+    // 4d) Future DV 4787 rejected & corrupt file recovers to empty queue without throwing
+    {
+      nbt::RootTag futureDoc;
+      futureDoc.value = nbt::Tag::makeCompound();
+      futureDoc.value.put("DataVersion", nbt::Tag::makeInt(4787));
+      futureDoc.value.put("data", nbt::Tag::makeCompound());
+      saved_data::writeGzipNbtAtomic(sePath, futureDoc, false);
+
+      std::vector<ScheduledEventEntry> loaded{{"stale", 1, "minecraft:function", "x:y"}};
+      std::string err;
+      require(!loadScheduledEventsFile(seDir, loaded, &err) && loaded.empty() &&
+                  !err.empty(),
+              "S4C-P0-2: future DV 4787 rejected with empty queue");
+
+      std::ofstream corrupt(sePath, std::ios::binary | std::ios::trunc);
+      corrupt << "corrupt-scheduled-events";
+      corrupt.close();
+      loaded.push_back({"stale", 1, "minecraft:function", "x:y"});
+      err.clear();
+      require(!loadScheduledEventsFile(seDir, loaded, &err) && loaded.empty() &&
+                  !err.empty(),
+              "S4C-P0-2: corrupt scheduled_events.dat recovers to empty queue without throwing");
+    }
   }
 }
 

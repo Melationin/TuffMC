@@ -1841,6 +1841,121 @@ void testPostProcessingAndHeightmapsRoundTrip() {
   require(controller.close(), "post-process lifecycle controller closes cleanly");
 }
 
+void testDirectFullSaveAndTemplateSavePreserveBlendingData() {
+  // S4A-P0-2: Direct Full-chunk save snapshot & template-patched save must both
+  // encode and preserve `blending_data` in the persisted Anvil NBT.
+  worldgen::BlendingData expectedBd(-4, 24);
+  expectedBd.heights.fill(64.0);
+  expectedBd.heights[0] = 72.5;
+  expectedBd.heights[7] = 58.25;
+
+  // 1) Direct-encode generated chunk path (completeGeneratedChunkDirect + directTerrain).
+  {
+    auto store = std::make_shared<BlockingStore>();
+    const ChunkTicketPos pos{19, -5};
+    store->statuses[pos] = StoreReadStatus::Missing;
+    Installs installs;
+    ChunkResidentCallbacks callbacks = callbacksFor(installs);
+    std::vector<std::uint64_t> requested;
+    callbacks.requestGeneration =
+        [&](const ChunkTicketPos &, std::uint64_t epoch, int) {
+          requested.push_back(epoch);
+          return true;
+        };
+    ChunkLifecycleController controller(store, callbacks);
+    require(controller.updateDemand(pos, LoadLevel), "direct blending demand");
+    require(waitUntil(controller, [&] { return !requested.empty(); }),
+            "direct blending requests generation");
+
+    LifecycleLoadedChunk loaded;
+    loaded.position = pos;
+    loaded.epoch = requested.front();
+    loaded.chunkX = pos.x;
+    loaded.chunkZ = pos.z;
+    loaded.statusName = "minecraft:full";
+    loaded.generated = true;
+    loaded.directEncode = true;
+    loaded.entityData = EntityChunkDataResult{
+        EntityChunkDataResult::Status::Empty, {}};
+    require(controller.completeGeneratedChunkDirect(pos, requested.front(),
+                                                    std::move(loaded)),
+            "completeGeneratedChunkDirect accepted");
+    require(waitUntil(controller, [&] { return installs.count == 1; }),
+            "direct generated chunk installed");
+
+    auto snap = std::make_shared<DirectChunkTerrainSnapshot>();
+    snap->position = pos;
+    snap->minSectionY = -4;
+    snap->sectionCount = 24;
+    snap->blockSections.resize(24);
+    snap->biomeSections.resize(24);
+    ChunkLifecycleController::ChunkSavePayload payload;
+    payload.directTerrain = std::move(snap);
+    payload.blendingData = expectedBd;
+    require(controller.requestSavePayload(pos, 1, std::move(payload)),
+            "direct save payload with blending_data accepted");
+    require(waitUntil(controller, [&] {
+              auto st = controller.status(pos);
+              return st && st->savedDirtyVersion == 1;
+            }),
+            "direct save payload with blending_data completes");
+    const auto writes = store->writes();
+    require(!writes.empty(), "direct save wrote bytes");
+    const DecodedChunk decoded = decodeChunkNbt(writes.back());
+    require(decoded.status == DecodeStatus::Ok &&
+                decoded.blendingDataTag.has_value(),
+            "direct Full save writes blending_data tag");
+    const auto roundTripped =
+        worldgen::decodeBlendingDataTag(*decoded.blendingDataTag);
+    require(roundTripped != nullptr &&
+                roundTripped->minSectionY == -4 &&
+                roundTripped->sectionCount == 24 &&
+                roundTripped->heights[0] == 72.5 &&
+                roundTripped->heights[7] == 58.25,
+            "direct Full save preserves exact blending_data fields");
+    require(controller.close(), "direct blending controller closes cleanly");
+  }
+
+  // 2) Template-patched save path preserves/writes blending_data as well.
+  {
+    auto store = std::make_shared<BlockingStore>();
+    const ChunkTicketPos pos{20, -5};
+    store->customPayloads[pos] = makeChunkNbt(pos);
+    ChunkResidentCallbacks callbacks;
+    callbacks.install = [](LifecycleLoadedChunk &&) { return true; };
+    callbacks.evict = [](const ChunkTicketPos &, std::uint64_t) { return true; };
+    ChunkLifecycleController controller(store, std::move(callbacks));
+    require(controller.updateDemand(pos, LoadLevel), "template blending demand");
+    require(waitUntil(controller, [&] {
+              auto st = controller.status(pos);
+              return st && st->state == ChunkResidencyState::Resident;
+            }),
+            "template chunk reaches Resident");
+    ChunkLifecycleController::ChunkSavePayload payload;
+    payload.blendingData = expectedBd;
+    require(controller.requestSavePayload(pos, 1, std::move(payload)),
+            "template save payload with blending_data accepted");
+    require(waitUntil(controller, [&] {
+              auto st = controller.status(pos);
+              return st && st->savedDirtyVersion == 1;
+            }),
+            "template save payload with blending_data completes");
+    const DecodedChunk decoded = decodeChunkNbt(store->writes().back());
+    require(decoded.status == DecodeStatus::Ok &&
+                decoded.blendingDataTag.has_value(),
+            "template-patched save preserves blending_data tag");
+    const auto roundTripped =
+        worldgen::decodeBlendingDataTag(*decoded.blendingDataTag);
+    require(roundTripped != nullptr &&
+                roundTripped->minSectionY == -4 &&
+                roundTripped->sectionCount == 24 &&
+                roundTripped->heights[0] == 72.5 &&
+                roundTripped->heights[7] == 58.25,
+            "template-patched save preserves exact blending_data fields");
+    require(controller.close(), "template blending controller closes cleanly");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1871,6 +1986,7 @@ int main(int argc, char **argv) {
     testSerializedChunkStoreRetainedQueueAndPartialLoad();
     testSerializedChunkStoreFailureTrackingAndVersioning();
     testPostProcessingAndHeightmapsRoundTrip();
+    testDirectFullSaveAndTemplateSavePreserveBlendingData();
     if (argc == 3)
       testRealDiskFixture(argv[2], scratch);
     std::cout << "chunk lifecycle tests passed"

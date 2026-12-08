@@ -11,6 +11,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/level/tickets.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
 
 #include <array>
 #include <cstdint>
@@ -372,6 +373,8 @@ public:
     std::optional<std::int64_t> inhabitedTime;
     // 有值时替换地形 NBT 根节点上的 PostProcessing 列表（未执行则保留原打包坐标，执行后为空列表）。
     std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
+    // 有值时写入/保留地形 NBT 根节点上的 blending_data（对齐 26.1 SerializableChunkData.write）。
+    std::optional<worldgen::BlendingData> blendingData;
     // 有值时表示本次地形写盘跳过 worker 模板缓存，直接在 I/O 线程从此快照即时编码 Anvil NBT。
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。

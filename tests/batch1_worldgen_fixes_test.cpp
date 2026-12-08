@@ -837,6 +837,109 @@ void testBelowZeroRetrogenUpgrade(const WorldgenRegistries &reg) {
 
   // Spawn must skip mob spawning when upgrading.
   assert(proto.entities().empty());
+
+  // S4A-P0-1: WorldGenRegion write clipping rejects Y >= 0 on upgrading chunks,
+  // while permitting writes inside [-64, -1].
+  {
+    const ChunkStep &featStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
+    const int radius = featStep.directDependencies().getRadius();
+    const int stride = radius * 2 + 1;
+    std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride * stride),
+                                   nullptr);
+    cache[static_cast<std::size_t>(radius * stride + radius)] = &proto;
+    WorldGenRegion region(featStep, proto, std::move(cache), radius, 123456789LL);
+    assert(!region.ensureCanWrite(2, 0, 2));
+    assert(!region.ensureCanWrite(2, 10, 2));
+    assert(!region.setBlockState(2, 10, 2, Blocks::AIR.defaultState()));
+    assert(proto.getBlockState(2, 10, 2).is(Blocks::DIAMOND_BLOCK));
+
+    assert(region.ensureCanWrite(2, -10, 2));
+    assert(region.setBlockState(2, -10, 2, Blocks::EMERALD_BLOCK.defaultState()));
+    assert(proto.getBlockState(2, -10, 2).is(Blocks::EMERALD_BLOCK));
+  }
+
+  // S4A-P0-1: Features stage on an upgrading chunk preserves Y >= 0 terrain.
+  {
+    const ChunkStep &featStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
+    const int radius = featStep.directDependencies().getRadius();
+    const int stride = radius * 2 + 1;
+    std::vector<std::unique_ptr<ProtoChunk>> nbOwned;
+    std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride * stride),
+                                   nullptr);
+    for (int dz = -radius; dz <= radius; ++dz) {
+      for (int dx = -radius; dx <= radius; ++dx) {
+        const std::size_t idx =
+            static_cast<std::size_t>((dz + radius) * stride + (dx + radius));
+        if (dx == 0 && dz == 0) {
+          cache[idx] = &proto;
+        } else {
+          auto nb = std::make_unique<ProtoChunk>(
+              ChunkTicketPos{dx, dz}, -64, 384, "minecraft:badlands");
+          nb->setPersistedStatus(ChunkStatusId::Carvers);
+          cache[idx] = nb.get();
+          nbOwned.push_back(std::move(nb));
+        }
+      }
+    }
+    WorldGenRegion region(featStep, proto, std::move(cache), radius, 123456789LL);
+    gen.applyBiomeDecoration(region, proto, 123456789LL);
+    assert(proto.getBlockState(2, 10, 2).is(Blocks::DIAMOND_BLOCK));
+    assert(proto.getBlockState(7, 40, 7).is(Blocks::STONE));
+  }
+
+  // S4A-P0-1: Structure starts exceeding [-64, -1] are rejected on upgrading chunks,
+  // while starts contained inside [-64, -1] are accepted (`ProtoChunk.setStartForStructure`).
+  {
+    StructureStart aboveZeroStart;
+    aboveZeroStart.structureId = "custom:above_zero";
+    aboveZeroStart.chunkPos = ChunkTicketPos{0, 0};
+    StructurePiece abovePiece;
+    abovePiece.kind = StructurePiece::Kind::SimpleBoxFill;
+    abovePiece.boundingBox = BoundingBox{0, -10, 0, 15, 5, 15};
+    aboveZeroStart.pieces.push_back(abovePiece);
+    assert(!setStructureStart(proto, aboveZeroStart));
+
+    StructureStart belowZeroStart;
+    belowZeroStart.structureId = "custom:below_zero";
+    belowZeroStart.chunkPos = ChunkTicketPos{0, 0};
+    StructurePiece belowPiece;
+    belowPiece.kind = StructurePiece::Kind::SimpleBoxFill;
+    belowPiece.boundingBox = BoundingBox{0, -50, 0, 15, -10, 15};
+    belowZeroStart.pieces.push_back(belowPiece);
+    assert(setStructureStart(proto, belowZeroStart));
+    const ChunkStructureData *csd = findChunkStructureData(proto);
+    assert(csd != nullptr);
+    assert(!csd->starts.contains("custom:above_zero"));
+    assert(csd->starts.contains("custom:below_zero"));
+  }
+
+  // S4A-P0-1: Reaching `target_status` clears `belowZeroRetrogen`, removes it from
+  // serialized NBT, and decoding a chunk whose Status >= target_status also clears it.
+  {
+    assert(proto.isUpgrading());
+    proto.setPersistedStatus(ChunkStatusId::Full);
+    assert(!proto.isUpgrading());
+    assert(proto.belowZeroRetrogen() == nullptr);
+    const nbt::RootTag clearedRoot = encodeProtoChunkToNbt(proto, 456);
+    assert(clearedRoot.value.get("below_zero_retrogen") == nullptr);
+
+    // Manually inject below_zero_retrogen with target_status=minecraft:full onto a
+    // Status=minecraft:full NBT and verify decodeProtoChunkNbt clears it.
+    nbt::RootTag alreadyFullRoot = clearedRoot;
+    BelowZeroRetrogen staleBzr;
+    staleBzr.targetStatus = ChunkStatusId::Full;
+    alreadyFullRoot.value.put("below_zero_retrogen",
+                              encodeBelowZeroRetrogenTag(staleBzr));
+    const std::vector<std::uint8_t> staleBytes =
+        terrain::encodeChunkNbt(alreadyFullRoot);
+    std::string staleErr;
+    auto staleReloaded = decodeProtoChunkNbt(staleBytes, -64, 384, staleErr);
+    assert(staleReloaded.has_value() && staleErr.empty());
+    assert(!staleReloaded->isUpgrading());
+    assert(staleReloaded->belowZeroRetrogen() == nullptr);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -911,6 +1014,87 @@ void testStandaloneLightStageComputesRealLighting() {
     const std::uint8_t skyVal =
         static_cast<std::uint8_t>((skyBytes[idx >> 1] >> ((idx & 1) * 4)) & 15u);
     assert(skyVal == 15);
+  }
+
+  // 4. S4A-P0-3: Incomplete lighting (`res.ok && !res.complete`) must NOT advance
+  //    a chunk to `ChunkStatusId::Light` with `isLightCorrect == false` in
+  //    standalone step execution, ChunkGenerationPipeline, or WorldGenScheduler.
+  {
+    const BlockState unsupported("custom:unmodeled_light_blocker");
+
+    // 4a. Direct executeChunkGenerationStep(Light) throws and keeps status < Light.
+    {
+      ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384);
+      proto.setBlockState(8, 1, 8, unsupported);
+      proto.setPersistedStatus(ChunkStatusId::InitializeLight);
+      const ChunkStep &step =
+          ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Light);
+      const int radius = step.directDependencies().getRadius();
+      const int stride = radius * 2 + 1;
+      std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride * stride),
+                                     nullptr);
+      cache[static_cast<std::size_t>(radius * stride + radius)] = &proto;
+      WorldGenRegion region(step, proto, std::move(cache), radius, 303LL);
+      bool threw = false;
+      try {
+        executeChunkGenerationStep(flatGen, region, proto, ChunkStatusId::Light,
+                                   303LL);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      assert(threw);
+      assert(!proto.isLightCorrect());
+      assert(proto.persistedStatus() == ChunkStatusId::InitializeLight);
+    }
+
+    // 4b. ChunkGenerationPipeline & WorldGenScheduler both reject incomplete light.
+    struct UnsupportedBlockGen final : ChunkGenerator {
+      BlockState block;
+      explicit UnsupportedBlockGen(BlockState b) : block(b) {
+        setSpawnContext(SpawnContext{false, false, 0, true});
+      }
+      int minY() const noexcept override { return -64; }
+      int height() const noexcept override { return 128; }
+      void fillFromNoise(WorldGenRegion &, ProtoChunk &chunk,
+                         std::int64_t) override {
+        chunk.setBlockState((chunk.pos().x << 4) + 8, 1,
+                            (chunk.pos().z << 4) + 8, block);
+      }
+    };
+
+    UnsupportedBlockGen badGen(unsupported);
+    {
+      ChunkGenerationPipeline pipe(badGen, 404LL);
+      bool threw = false;
+      try {
+        (void)pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Light);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      assert(threw);
+      BaseChunk *ch = pipe.findChunk(ChunkTicketPos{0, 0});
+      assert(ch != nullptr);
+      assert(chunkPersistedStatus(*ch) == ChunkStatusId::InitializeLight);
+      assert(!ch->isLightCorrect());
+    }
+
+    {
+      WorldGenSchedulerConfig cfg;
+      cfg.threadCount = 2;
+      WorldGenScheduler sched(badGen, 505LL, nullptr, nullptr, cfg);
+      bool threw = false;
+      try {
+        (void)sched.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Light);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      assert(threw);
+      BaseChunk *ch = sched.findChunk(ChunkTicketPos{0, 0});
+      assert(ch != nullptr);
+      assert(static_cast<int>(chunkPersistedStatus(*ch)) <
+             static_cast<int>(ChunkStatusId::Light));
+      assert(!ch->isLightCorrect());
+    }
   }
 }
 
@@ -1076,6 +1260,74 @@ void testInlineNoiseSettingsCompound(const WorldgenRegistries &reg) {
     }
   }
   assert(foundGoldSurface);
+
+  // S4A-P0-6: `spawn_target` intervals accept numeric NBT arrays
+  // (`TAG_Byte_Array`, `TAG_Int_Array`, `TAG_Long_Array`) matching Java `NbtOps.getStream`.
+  {
+    nbt::Tag spawnPoint = compoundTag({
+        {"temperature", nbt::Tag::makeByteArray({-1, 1})},
+        {"humidity", nbt::Tag::makeIntArray({-1, 1})},
+        {"continentalness", nbt::Tag::makeLongArray({0, 1})},
+        {"erosion",
+         nbt::Tag::makeList(
+             5, {nbt::Tag::makeFloat(-0.5f), nbt::Tag::makeFloat(0.5f)})},
+        {"depth", nbt::Tag::makeFloat(0.0f)},
+        {"weirdness", compoundTag({{"min", nbt::Tag::makeDouble(-0.25)},
+                                   {"max", nbt::Tag::makeDouble(0.25)}})},
+        {"offset", nbt::Tag::makeFloat(0.0f)},
+    });
+    nbt::Tag genTagWithArrays = genTag;
+    genTagWithArrays.get("settings")->put(
+        "spawn_target", nbt::Tag::makeList(10, {std::move(spawnPoint)}));
+    const auto arrSpec = parseGeneratorCompound(genTagWithArrays);
+    assert(arrSpec.has_value() && arrSpec->inlineNoiseSettingsTag.has_value());
+    auto arrGen = createChunkGenerator(&reg, "minecraft:overworld", dimType,
+                                       *arrSpec, false);
+    assert(arrGen != nullptr);
+    auto *arrNoiseGen = dynamic_cast<NoiseBasedChunkGenerator *>(arrGen.get());
+    assert(arrNoiseGen != nullptr);
+    assert(arrNoiseGen->settings().spawnTarget.size() == 1);
+    const ClimateParameterPoint &pt = arrNoiseGen->settings().spawnTarget[0];
+    assert(pt.temperature.min == quantizeClimateCoord(-1.0f) &&
+           pt.temperature.max == quantizeClimateCoord(1.0f));
+    assert(pt.humidity.min == quantizeClimateCoord(-1.0f) &&
+           pt.humidity.max == quantizeClimateCoord(1.0f));
+    assert(pt.continentalness.min == quantizeClimateCoord(0.0f) &&
+           pt.continentalness.max == quantizeClimateCoord(1.0f));
+    assert(pt.erosion.min == quantizeClimateCoord(-0.5f) &&
+           pt.erosion.max == quantizeClimateCoord(0.5f));
+    assert(pt.depth.min == 0 && pt.depth.max == 0);
+    assert(pt.weirdness.min == quantizeClimateCoord(-0.25f) &&
+           pt.weirdness.max == quantizeClimateCoord(0.25f));
+
+    // Invalid array length or inverted bounds (min > max) must be rejected.
+    for (const nbt::Tag &badTemp :
+         {nbt::Tag::makeIntArray({-1, 0, 1}), nbt::Tag::makeIntArray({1, -1}),
+          nbt::Tag::makeIntArray({-3, 1})}) {
+      nbt::Tag badPoint = compoundTag({
+          {"temperature", badTemp},
+          {"humidity", nbt::Tag::makeIntArray({-1, 1})},
+          {"continentalness", nbt::Tag::makeLongArray({0, 1})},
+          {"erosion", nbt::Tag::makeFloat(0.0f)},
+          {"depth", nbt::Tag::makeFloat(0.0f)},
+          {"weirdness", nbt::Tag::makeFloat(0.0f)},
+          {"offset", nbt::Tag::makeFloat(0.0f)},
+      });
+      nbt::Tag badGenTag = genTag;
+      badGenTag.get("settings")->put(
+          "spawn_target", nbt::Tag::makeList(10, {std::move(badPoint)}));
+      const auto badSpec = parseGeneratorCompound(badGenTag);
+      assert(badSpec.has_value());
+      bool threw = false;
+      try {
+        (void)createChunkGenerator(&reg, "minecraft:overworld", dimType,
+                                   *badSpec, false);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      assert(threw);
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1865,6 +2117,87 @@ void testProtoChunkReloadPreservesCaveAndVoidAir() {
   const int secIdx = uniformReloaded->sectionIndex(16);
   assert(uniformReloaded->section(secIdx).getBlockState(0, 0, 0).is(
       Blocks::CAVE_AIR));
+
+  // S4A-P2-3: ProtoChunk writer (`encodeProtoChunkToNbt`) must only shortcut
+  // uniform ordinary `minecraft:air` sections, preserving all-`cave_air`,
+  // all-`void_air`, and air-only mixed (`air` + `cave_air`) sections.
+  {
+    ProtoChunk airOnly(ChunkTicketPos{0, 0}, -64, 384);
+    airOnly.setPersistedStatus(ChunkStatusId::Carvers);
+    const int caveSecIdx = airOnly.sectionIndex(16);  // section Y = 1
+    const int voidSecIdx = airOnly.sectionIndex(32);  // section Y = 2
+    const int mixedSecIdx = airOnly.sectionIndex(48); // section Y = 3
+    const int ordSecIdx = airOnly.sectionIndex(64);   // section Y = 4
+
+    for (int ly = 0; ly < 16; ++ly) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+          airOnly.section(caveSecIdx)
+              .setBlockState(lx, ly, lz, Blocks::CAVE_AIR.defaultState());
+          airOnly.section(voidSecIdx)
+              .setBlockState(lx, ly, lz, Blocks::VOID_AIR.defaultState());
+        }
+      }
+    }
+    airOnly.section(mixedSecIdx)
+        .setBlockState(5, 6, 7, Blocks::CAVE_AIR.defaultState());
+
+    assert(airOnly.section(caveSecIdx).hasOnlyAir());
+    assert(airOnly.section(voidSecIdx).hasOnlyAir());
+    assert(airOnly.section(mixedSecIdx).hasOnlyAir());
+    assert(airOnly.section(ordSecIdx).hasOnlyAir());
+
+    const nbt::RootTag encodedRoot = encodeProtoChunkToNbt(airOnly, 0);
+    const nbt::Tag *sectionsList = encodedRoot.value.get("sections");
+    assert(sectionsList != nullptr && sectionsList->isList());
+    bool checkedCave = false, checkedVoid = false, checkedMixed = false,
+         checkedOrd = false;
+    for (const nbt::Tag &secTag : sectionsList->asList()) {
+      const int sy = static_cast<int>(secTag.get("Y")->asNumber());
+      const nbt::Tag *pal = secTag.get("block_states")->get("palette");
+      assert(pal != nullptr && pal->isList() && !pal->asList().empty());
+      if (sy == 1) {
+        assert(pal->asList().size() == 1);
+        assert(pal->asList()[0].get("Name")->asStringView() ==
+               "minecraft:cave_air");
+        checkedCave = true;
+      } else if (sy == 2) {
+        assert(pal->asList().size() == 1);
+        assert(pal->asList()[0].get("Name")->asStringView() ==
+               "minecraft:void_air");
+        checkedVoid = true;
+      } else if (sy == 3) {
+        assert(pal->asList().size() == 2);
+        checkedMixed = true;
+      } else if (sy == 4) {
+        assert(pal->asList().size() == 1);
+        assert(pal->asList()[0].get("Name")->asStringView() == "minecraft:air");
+        checkedOrd = true;
+      }
+    }
+    assert(checkedCave && checkedVoid && checkedMixed && checkedOrd);
+
+    const std::vector<std::uint8_t> encodedBytes =
+        terrain::encodeChunkNbt(encodedRoot);
+    std::string roundErr;
+    auto roundTripped = decodeProtoChunkNbt(encodedBytes, -64, 384, roundErr);
+    assert(roundTripped.has_value() && roundErr.empty());
+    assert(roundTripped->section(caveSecIdx)
+               .getBlockState(0, 0, 0)
+               .is(Blocks::CAVE_AIR));
+    assert(roundTripped->section(voidSecIdx)
+               .getBlockState(15, 15, 15)
+               .is(Blocks::VOID_AIR));
+    assert(roundTripped->section(mixedSecIdx)
+               .getBlockState(5, 6, 7)
+               .is(Blocks::CAVE_AIR));
+    assert(roundTripped->section(mixedSecIdx)
+               .getBlockState(0, 0, 0)
+               .is(Blocks::AIR));
+    assert(roundTripped->section(ordSecIdx)
+               .getBlockState(0, 0, 0)
+               .is(Blocks::AIR));
+  }
 }
 
 } // namespace

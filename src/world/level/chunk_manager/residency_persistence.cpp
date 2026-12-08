@@ -1217,6 +1217,12 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
           chunk.directEncode) {
         payload.postProcessing = worldChunk->postProcessing;
       }
+      if (worldChunk->hasBlendingData()) {
+        if (const auto *bd = static_cast<const worldgen::BlendingData *>(
+                worldChunk->blendingDataRaw().get())) {
+          payload.blendingData = *bd;
+        }
+      }
     }
 
     if (chunk.directEncode) {
@@ -1512,6 +1518,14 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
     }
     return true;
   };
+  // Matches ChunkHolder.updateFutures (ChunkHolder.java:291-297) and
+  // ChunkMap.prepareTickingChunk (ChunkMap.java:674-688):
+  // postProcessGeneration + startTickingChunk (unpackTicks) trigger on
+  // loading-ticket promotion to BLOCK_TICKING (loadingLevel <= 32) once the
+  // 3x3 neighborhood is Full, independent of simulationLevel and entityDataReady.
+  const bool fullRing1 = fullRing(1);
+  result.blockTickPrepared =
+      demand.loadingLevel <= ticket_levels::BlockTickingLevel && fullRing1;
   // Note: `blockEventPositionReady` (`ServerLevel.shouldTickBlocksAt`) checks
   // `simulationLevel <= ticket_levels::BlockTickingLevel` directly without
   // waiting for `entityDataReady` or `fullRing(1)`, whereas `blockTicking` /
@@ -1519,7 +1533,7 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
   result.blockTicking =
       result.entityDataReady &&
       demand.simulationLevel <= ticket_levels::BlockTickingLevel &&
-      fullRing(1);
+      fullRing1;
   result.entityTicking =
       result.entityDataReady &&
       demand.simulationLevel <= ticket_levels::EntityTickingLevel &&
@@ -1532,8 +1546,7 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
   // without waiting for entityDataReady or fullRing(2).
   result.randomTicking =
       demand.simulationLevel <= ticket_levels::EntityTickingLevel &&
-      demand.loadingLevel <= ticket_levels::BlockTickingLevel &&
-      fullRing(1);
+      result.blockTickPrepared;
   return result;
 }
 
@@ -1661,7 +1674,7 @@ void WorldChunkManager::refreshReadinessAround(
       if (managed_.contains(nearby)) {
         const ChunkTickReadiness next = computeReadiness(nearby);
         readiness_[nearby] = next;
-        if (next.blockTicking)
+        if (next.blockTickPrepared)
           newlyReady.push_back(nearby);
       } else {
         readiness_.erase(nearby);
@@ -1690,7 +1703,7 @@ void WorldChunkManager::refreshReadinessForChanges(
     if (managed_.contains(position)) {
       const ChunkTickReadiness next = computeReadiness(position);
       readiness_[position] = next;
-      if (next.blockTicking)
+      if (next.blockTickPrepared)
         newlyReady.push_back(position);
     } else {
       readiness_.erase(position);

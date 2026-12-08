@@ -1317,6 +1317,9 @@ void WorldGenScheduler::onLightStageDone(
   std::uint32_t nextGenId = 0;
   std::uint64_t armedNs = 0;
   std::uint64_t failedResidencyEpoch = 0;
+  const bool lightSucceeded = ok && complete;
+  std::string_view failureReason =
+      !ok ? "light stage aborted" : "light stage incomplete";
 
   auto failCompletion = [&](std::string_view detail) {
     std::vector<ChunkHolder::GenTaskState::WaiterRef> catchWaiters;
@@ -1354,7 +1357,8 @@ void WorldGenScheduler::onLightStageDone(
       gen.pendingLightGen = 0;
       // 若在 Running -> WaitingLight 过渡窗内已被取消，绝不改写 ProtoChunk。
       if (gen.currentStage >= gen.effectiveTarget() ||
-          (!ok && streamingShuttingDownAtomic_.load(std::memory_order_acquire))) {
+          (!lightSucceeded &&
+           streamingShuttingDownAtomic_.load(std::memory_order_acquire))) {
         ++gen.generationId;
         gen.firstArmedNs = 0;
         gen.clearPinnedDeps();
@@ -1363,8 +1367,15 @@ void WorldGenScheduler::onLightStageDone(
         if (!ok)
           return;
         orphanUnload = true;
-      } else if (!ok) {
-        failedWaiters = recordStageFailureLocked(*holder, gen, "light stage aborted");
+      } else if (!lightSucceeded) {
+        // 对齐 Java 26.1 `ThreadedLevelLightEngine.lightChunk` / `ChunkStep.apply`：
+        // 仅当 `ok && complete` 同时为真时才允许晋升至 `ChunkStatusId::Light`；
+        // 光照未完整收敛时绝不带着 `isLightCorrect == false` 放行 `Spawn` / `Full`。
+        if (auto proto = holder->protoShared();
+            proto && proto.get() == expectedProto && !proto->isInvalidated()) {
+          proto->setLightCorrect(false);
+        }
+        failedWaiters = recordStageFailureLocked(*holder, gen, failureReason);
       } else {
         // 锁序：gen.mtx -> chunkMtx_（与 takeProtoChunk / evictIdleOutsideRadius 一致），
         // 防止回调写入已被摘除或失效的 ProtoChunk。
@@ -1380,7 +1391,7 @@ void WorldGenScheduler::onLightStageDone(
           if (serviceId != 0 && lifecycleEpoch != 0)
             proto->setLitLightIdentity(serviceId, lifecycleEpoch, lightGen);
           applyLightSnapshotsToProtoChunk(*proto, blockSnap.get(), skySnap.get());
-          proto->setLightCorrect(complete);
+          proto->setLightCorrect(true);
           proto->setPersistedStatus(ChunkStatusId::Light);
           stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
           gen.currentStage = kLightStage;
@@ -1422,10 +1433,18 @@ void WorldGenScheduler::onLightStageDone(
     }
     if (!waiters.empty())
       notifyWaiters(waiters);
-    if (!ok || depFailed) {
-      propagateWaiterFailure(failedWaiters, ok ? "neighbor dependency stage failed"
-                                             : "light stage aborted",
-                             holder->pos(), failedResidencyEpoch);
+    if (!lightSucceeded || depFailed) {
+      if (!lightSucceeded && ok && serviceId != 0 && lifecycleEpoch != 0) {
+        if (auto light = resolveExistingLightService();
+            light && light->instanceId() == serviceId) {
+          light->unloadChunkIfEpoch(holder->pos().x, holder->pos().z,
+                                    lifecycleEpoch, lightGen);
+        }
+      }
+      propagateWaiterFailure(
+          failedWaiters,
+          lightSucceeded ? "neighbor dependency stage failed" : failureReason,
+          holder->pos(), failedResidencyEpoch);
       return;
     }
     if (enqueueNext) {

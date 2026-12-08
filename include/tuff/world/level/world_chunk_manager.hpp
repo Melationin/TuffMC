@@ -116,6 +116,10 @@ enum class EntityChunkDataStatus {
 struct ChunkTickReadiness {
   int loadingLevel = ticket_levels::NoTicketSource;
   int simulationLevel = ticket_levels::SimulationTrackerMax;
+  // Matches 26.1 ChunkHolder.updateFutures + ChunkMap.prepareTickingChunk:
+  // loadingLevel <= BlockTickingLevel (32) with a full 3x3 neighbor ring,
+  // independent of simulationLevel and entityDataReady.
+  bool blockTickPrepared = false;
   bool blockTicking = false;
   bool entityTicking = false;
   bool randomTicking = false;

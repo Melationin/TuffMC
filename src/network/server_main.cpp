@@ -1094,7 +1094,13 @@ int runServer(int argc, char **argv) {
         serverLogger->error("Server thread", compatReport->formatText());
         return 30;
       }
-      if (compatReport->tier == tuff::storage::CompatTier::C_NeedsUpgrade) {
+      const bool needsForceUpgradePass =
+          (compatReport->tier == tuff::storage::CompatTier::C_NeedsUpgrade) ||
+          (!readOnlyMode &&
+           compatReport->tier == tuff::storage::CompatTier::A_ReadWrite &&
+           dopt.forceUpgrade &&
+           (dopt.eraseCache || dopt.recreateRegionFiles));
+      if (needsForceUpgradePass) {
         if (!dopt.forceUpgrade) {
           serverLogger->error("Server thread", compatReport->formatText());
           serverLogger->error(
@@ -1107,6 +1113,8 @@ int runServer(int argc, char **argv) {
         upOpts.backupsDir = serverDir / effectiveConfig->backupsDir.value;
         upOpts.createBackup = effectiveConfig->backupBeforeForceUpgrade.value;
         upOpts.verifyBackup = true;
+        upOpts.eraseCache = dopt.eraseCache;
+        upOpts.recreateRegionFiles = dopt.recreateRegionFiles;
         upOpts.progressCallback = [&](const tuff::storage::UpgradeProgress &p) {
           serverLogger->info("Server thread",
                              "Upgrading [" + p.phase + "] " + p.dimensionId +
@@ -1608,6 +1616,7 @@ int runServer(int argc, char **argv) {
       worldOpts.worldgenDirectory = worldgenDirectory;
       worldOpts.worldgenThreads = worldgenThreads;
       worldOpts.saveOnlyOnUnload = saveOnlyOnUnload;
+      worldOpts.readOnly = readOnlyMode;
       worldSet = ServerWorldSet::open(ticketedWorldPath, worldOpts);
       if (requestedSeed.has_value() &&
           worldSet->metadata().seed != *requestedSeed) {
@@ -3340,29 +3349,44 @@ int runServer(int argc, char **argv) {
     const auto installFunctionExecutor = [&](World &targetWorld) {
       targetWorld.observers().functionExecutor =
           [&](World &execWorld, std::string_view id, bool isTag) -> int {
+        // Matches 26.1 ServerFunctionManager.getGameLoopSender() ->
+        // MinecraftServer.createCommandSourceStack()
+        //   .withPermission(LevelBasedPermissionSet.GAMEMASTER)
+        //   .withSuppressedOutput()
+        // (ServerFunctionManager.java:89-91, MinecraftServer.java:1722-1734).
         command::Source src;
-        src.permissionLevel = functionPermissionLevel;
-        src.silent = true;
-        src.world = &execWorld;
-        src.name = "Server";
+        if (worldSet) {
+          src = worldSet->createGameLoopCommandSource(functionPermissionLevel);
+          if (!src.world)
+            src.world = &execWorld;
+        } else {
+          src.permissionLevel = functionPermissionLevel;
+          src.silent = true;
+          src.world = &execWorld;
+          const Pos sp = execWorld.worldSpawn;
+          src.position = {static_cast<double>(sp.x), static_cast<double>(sp.y),
+                          static_cast<double>(sp.z)};
+          src.name = "Server";
+        }
+        World &fnWorld = *src.world;
         if (isTag) {
           std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
-          const auto *entries = execWorld.findFunctionTag(tagId);
+          const auto *entries = fnWorld.findFunctionTag(tagId);
           if (!entries)
             return 0;
           int ran = 0;
           for (const std::string &fnId : *entries) {
             if (fnId.starts_with('#')) {
-              ran += execWorld.observers().functionExecutor(
-                  execWorld, fnId.substr(1), true);
-            } else if (const auto *cmds = execWorld.findFunction(fnId)) {
+              ran += fnWorld.observers().functionExecutor(
+                  fnWorld, fnId.substr(1), true);
+            } else if (const auto *cmds = fnWorld.findFunction(fnId)) {
               for (const std::string &cmd : *cmds)
                 ran += std::max(0, commands.run(cmd, src, commandContext));
             }
           }
           return ran;
         }
-        const auto *cmds = execWorld.findFunction(id);
+        const auto *cmds = fnWorld.findFunction(id);
         if (!cmds)
           return 0;
         int ran = 0;
@@ -3614,39 +3638,21 @@ int runServer(int argc, char **argv) {
           c, c.progression.buildInitialSyncFrames(data, showAdvancementsRule()));
     };
     const auto saveAllWorldAndPlayerData = [&](bool flush, bool force = false) {
+      // Matches 26.1 MinecraftServer.saveEverything (MinecraftServer.java:654-667):
+      // always save connected players, world metadata/clocks/tickets, and POIs
+      // even when /save-off is active; terrain chunk writes are forced when
+      // force=true (/save-all [flush]) and gated per-dimension by
+      // autoSaveEnabled() on periodic autosave (force=false).
       retryPendingDisconnectSaves();
       for (auto &c : connections) {
         if (c && isConnectionActive(*c))
           saveConnectionPlayerData(*c);
       }
       if (worldSet) {
-        if (flush || force || autosaveEnabled) {
-          for (const auto &level : worldSet->levels()) {
-            if (level && level->chunkManager) {
-              const bool prevOnlyOnUnload = level->chunkManager->saveOnlyOnUnload();
-              const bool prevAutoSave = level->chunkManager->autoSaveEnabled();
-              if (force || flush) {
-                level->chunkManager->setAutoSaveEnabled(true);
-                level->chunkManager->setSaveOnlyOnUnload(false);
-              } else {
-                // Periodic autosave includes dirty resident generated chunks
-                // while still respecting per-dimension autoSaveEnabled.
-                level->chunkManager->setSaveOnlyOnUnload(false);
-              }
-              if (force || flush || level->chunkManager->autoSaveEnabled()) {
-                (void)level->chunkManager->pump();
-              }
-              level->chunkManager->setSaveOnlyOnUnload(prevOnlyOnUnload);
-              level->chunkManager->setAutoSaveEnabled(prevAutoSave);
-            }
-          }
-        }
-        if (force || flush || autosaveEnabled) {
-          worldSet->saveMetadataAndTickets();
-          if (gameRulesDirty && !ticketedWorldPath.empty()) {
-            saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
-            gameRulesDirty = false;
-          }
+        (void)worldSet->saveAllChunks(flush, force);
+        if (gameRulesDirty && !ticketedWorldPath.empty()) {
+          saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
+          gameRulesDirty = false;
         }
       }
     };
@@ -4210,10 +4216,16 @@ int runServer(int argc, char **argv) {
           if (line == "?")
             line = "help";
           command::Source source;
-          source.permissionLevel = 4;
-          source.name = "Server";
-          source.world = &world;
-          source.position = options.spawn;
+          if (worldSet) {
+            source = worldSet->createCommandSourceStack();
+            if (!source.world)
+              source.world = &world;
+          } else {
+            source.permissionLevel = 4;
+            source.name = "Server";
+            source.world = &world;
+            source.position = options.spawn;
+          }
           if (commands.run(line, source, commandContext) < 0) {
             std::cout << "Unknown or incomplete command: " << line << std::endl;
             continue;
@@ -4646,7 +4658,10 @@ int runServer(int argc, char **argv) {
             }
             flushIfBurst(c);
           }
-        if (autosaveEnabled && ticks > 0 && (ticks % 6000) == 0) {
+        // Matches 26.1 MinecraftServer.autoSave (MinecraftServer.java:1048-1056):
+        // periodic autosave runs even under /save-off so player data, metadata,
+        // and POI flushes persist while terrain writes obey level.noSave.
+        if (ticks > 0 && (ticks % 6000) == 0) {
           saveAllWorldAndPlayerData(false, false);
         }
         if (tickRate.runsNormally()) {

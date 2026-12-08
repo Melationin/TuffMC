@@ -364,26 +364,16 @@ StructurePoolElement parsePoolElement(JsonVal v, std::string_view ctx) {
   return el;
 }
 
-// 解析带属性的方块状态字符串（等价于 26.1 BlockStateParser.parseForBlock）：
+// 解析带属性的方块状态字符串（等价于 26.1 BlockStateParser.parseForBlock(..., true)）：
 // 例如 jigsaw 的 final_state 可能是
 // "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]"。
-// 只按方块名查表会把整串当成方块名，从而造出一个 unsupported 假方块（光学属性缺失，
-// 既不挡光也不参与方块逻辑），所以这里必须拆出方括号里的属性再逐条应用。
-BlockState parseBlockStateString(std::string_view text) {
-  const std::size_t bracket = text.find('[');
-  if (bracket == std::string_view::npos)
-    return defaultState(normId(std::string(text)));
-  BlockState state =
-      defaultState(normId(std::string(text.substr(0, bracket))));
-  // 属性区只到第一个 ']' 为止。NBT 的 final_state 可能带尾随空白/回车：只在
-  // “整串最后一个字符是 ]”时才去右括号会把 "false]" 当成属性值（100x100 生成时
-  // 在 minecraft:acacia_fence 上触发过）。
-  const std::size_t close = text.find(']', bracket);
-  if (close != std::string_view::npos)
-    text = text.substr(0, close);
-  const auto trimEntry = [](std::string_view value) {
+// 遇到未知方块、未闭合括号、未知属性名、非法属性值或非法尾随字符时返回 `std::nullopt`，
+// 供 `JigsawReplacementProcessor` 对齐原版丢弃该方块而不覆盖地形。
+std::optional<BlockState> tryParseBlockStateString(std::string_view text) {
+  const auto trimWs = [](std::string_view value) {
     while (!value.empty() &&
-           (value.front() == ' ' || value.front() == '\t'))
+           (value.front() == ' ' || value.front() == '\t' ||
+            value.front() == '\r' || value.front() == '\n'))
       value.remove_prefix(1);
     while (!value.empty() &&
            (value.back() == ' ' || value.back() == '\t' ||
@@ -391,23 +381,108 @@ BlockState parseBlockStateString(std::string_view text) {
       value.remove_suffix(1);
     return value;
   };
-  std::size_t pos = bracket + 1;
-  while (pos < text.size()) {
-    const std::size_t comma = text.find(',', pos);
-    const std::size_t end = comma == std::string_view::npos ? text.size() : comma;
-    const std::string_view entry = trimEntry(text.substr(pos, end - pos));
-    const std::size_t eq = entry.find('=');
-    if (eq != std::string_view::npos) {
-      const std::string key(trimEntry(entry.substr(0, eq)));
-      const std::string value(trimEntry(entry.substr(eq + 1)));
-      if (state.hasProperty(key))
-        state = state.with(key, value);
+
+  text = trimWs(text);
+  if (text.empty())
+    return std::nullopt;
+
+  const std::size_t bracket = text.find('[');
+  const std::size_t brace = text.find('{');
+  const std::size_t nameEnd = std::min(bracket, brace);
+  const std::string_view rawName =
+      nameEnd == std::string_view::npos ? text : text.substr(0, nameEnd);
+  if (rawName.empty())
+    return std::nullopt;
+  for (char ch : rawName) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ']' ||
+        ch == '}') {
+      return std::nullopt;
     }
-    if (comma == std::string_view::npos)
-      break;
-    pos = comma + 1;
   }
-  return state;
+
+  const Block *block = findBlockByName(normId(rawName));
+  if (!block || !block->supported())
+    return std::nullopt;
+
+  const StateDefinition &def = block->stateDefinition();
+  std::uint32_t variant = def.defaultVariant();
+  std::size_t cursor =
+      nameEnd == std::string_view::npos ? text.size() : nameEnd;
+
+  if (cursor < text.size() && text[cursor] == '[') {
+    const std::size_t close = text.find(']', cursor + 1);
+    if (close == std::string_view::npos)
+      return std::nullopt;
+    const std::string_view propsView =
+        trimWs(text.substr(cursor + 1, close - (cursor + 1)));
+    if (!propsView.empty()) {
+      std::size_t pos = 0;
+      while (pos < propsView.size()) {
+        const std::size_t comma = propsView.find(',', pos);
+        const std::size_t end =
+            comma == std::string_view::npos ? propsView.size() : comma;
+        const std::string_view entry = trimWs(propsView.substr(pos, end - pos));
+        const std::size_t eq = entry.find('=');
+        if (eq == std::string_view::npos)
+          return std::nullopt;
+        const std::string_view key = trimWs(entry.substr(0, eq));
+        const std::string_view val = trimWs(entry.substr(eq + 1));
+        if (key.empty() || val.empty())
+          return std::nullopt;
+        std::uint32_t nextVariant = 0;
+        if (!def.with(variant, key, val, nextVariant))
+          return std::nullopt;
+        variant = nextVariant;
+        if (comma == std::string_view::npos)
+          break;
+        pos = comma + 1;
+        if (pos >= propsView.size())
+          return std::nullopt;
+      }
+    }
+    cursor = close + 1;
+  }
+
+  if (cursor < text.size()) {
+    const std::string_view rest = trimWs(text.substr(cursor));
+    if (!rest.empty()) {
+      if (rest.front() != '{' || rest.back() != '}')
+        return std::nullopt;
+      int depth = 0;
+      bool inQuote = false;
+      char quoteCh = '\0';
+      bool escape = false;
+      for (std::size_t i = 0; i < rest.size(); ++i) {
+        const char ch = rest[i];
+        if (inQuote) {
+          if (escape) {
+            escape = false;
+          } else if (ch == '\\') {
+            escape = true;
+          } else if (ch == quoteCh) {
+            inQuote = false;
+          }
+          continue;
+        }
+        if (ch == '"' || ch == '\'') {
+          inQuote = true;
+          quoteCh = ch;
+        } else if (ch == '{') {
+          ++depth;
+        } else if (ch == '}') {
+          --depth;
+          if (depth < 0)
+            return std::nullopt;
+          if (depth == 0 && i + 1 != rest.size())
+            return std::nullopt;
+        }
+      }
+      if (depth != 0 || inQuote)
+        return std::nullopt;
+    }
+  }
+
+  return BlockState::fromId(block->firstState() + variant);
 }
 
 BlockState readBlockStateFromNbt(const nbt::Tag &tag) {
@@ -2150,11 +2225,19 @@ bool placeTemplateCore(std::string_view templateId,
   originals.reserve(srcBlocks.size());
   processed.reserve(srcBlocks.size());
 
-  // Collect processors in Java 26.1 `SinglePoolElement.getSettings` order:
-  // 1. BlockIgnoreProcessor (STRUCTURE_BLOCK / STRUCTURE_VOID / optional AIR)
-  // 2. JigsawReplacementProcessor
-  // 3. processorList + inlineProcessors (Pass 1: processBlock)
-  // 4. GravityProcessor (Projection.TERRAIN_MATCHING, when !rigidProjection)
+  // Collect processors in Java 26.1 `SinglePoolElement.getSettings` /
+  // `LegacySinglePoolElement.getSettings` order:
+  // - Single (!overwriteAirOnly):
+  //   1. BlockIgnoreProcessor.STRUCTURE_BLOCK (plus raw STRUCTURE_VOID)
+  //   2. JigsawReplacementProcessor
+  //   3. processorList + inlineProcessors (Pass 1: processBlock)
+  //   4. GravityProcessor (Projection.TERRAIN_MATCHING, when !rigidProjection)
+  // - Legacy (overwriteAirOnly):
+  //   1. (STRUCTURE_BLOCK popped from front; raw STRUCTURE_VOID still skipped)
+  //   2. JigsawReplacementProcessor
+  //   3. processorList + inlineProcessors (Pass 1: processBlock)
+  //   4. GravityProcessor (Projection.TERRAIN_MATCHING, when !rigidProjection)
+  //   5. BlockIgnoreProcessor.STRUCTURE_AND_AIR (drops AIR / STRUCTURE_BLOCK / STRUCTURE_VOID)
   // Followed by Pass 2 (finalizeProcessing: CappedProcessor) across the full
   // unclipped piece (`StructureTemplate.processBlockInfos:430-462`), BEFORE
   // clipping block writes to `clipBounds` (`StructureTemplate.placeInWorld:283`).
@@ -2170,30 +2253,37 @@ bool placeTemplateCore(std::string_view templateId,
     allProcs.push_back(&proc);
 
   for (const auto &b : srcBlocks) {
-    if (b.state.is(Blocks::STRUCTURE_BLOCK) ||
-        b.state.is(Blocks::STRUCTURE_VOID) ||
-        (overwriteAirOnly && b.state.isAir())) {
+    if (b.state.is(Blocks::STRUCTURE_VOID) ||
+        (!overwriteAirOnly && b.state.is(Blocks::STRUCTURE_BLOCK))) {
       continue;
     }
     const Pos tp =
         StructureTemplate::transformPos(b.pos, mirror, rotation, pivot);
     const Pos worldPos{tp.x + position.x, tp.y + position.y, tp.z + position.z};
 
-    // 对齐 Java 26.1 `StructureTemplate.processBlockInfos` (lines 440-461)：
+    // 对齐 Java 26.1 `StructureTemplate.processBlockInfos` (lines 440-461) 与
+    // `JigsawReplacementProcessor.processBlock` (lines 38-57)：
     // 模板块在经过 JigsawReplacementProcessor 与全部 StructureProcessor 时
     // 保持原始（未镜像、未旋转）方块状态，待全部处理器完成后再于放置阶段
     // 统一施加 `mirror` 与 `rotation`（`StructureTemplate.placeInWorld:285`）。
+    // 若 JIGSAW 缺少 NBT，原版保留该拼图方块；若 `final_state` 解析失败或为
+    // `minecraft:structure_void`，原版返回 null 丢弃该方块以保留既有地形。
     StructureBlockInfo proc = b;
     proc.pos = worldPos;
     if (proc.state.is(Blocks::JIGSAW)) {
-      std::string finalName = "minecraft:air";
-      if (proc.nbt) {
+      if (proc.nbt.has_value() && proc.nbt->isCompound()) {
+        std::string finalName = "minecraft:air";
         if (const auto *fs = proc.nbt->get("final_state");
-            fs && fs->isString())
+            fs && fs->isString()) {
           finalName = fs->asString();
+        }
+        const auto parsed = tryParseBlockStateString(finalName);
+        if (!parsed.has_value() || parsed->is(Blocks::STRUCTURE_VOID)) {
+          continue;
+        }
+        proc.state = *parsed;
+        proc.nbt.reset();
       }
-      proc.state = parseBlockStateString(normId(finalName));
-      proc.nbt.reset();
     }
 
     bool keep = true;
@@ -2221,6 +2311,16 @@ bool placeTemplateCore(std::string_view templateId,
         // `ProtoChunk::getHeight` 已是 `firstAvailable - 1`，等价于 Java `getHeight(WORLD_SURFACE_WG) - 1`。
         proc.pos.y = h + b.pos.y;
       }
+    }
+
+    // `LegacySinglePoolElement.getSettings` appends `BlockIgnoreProcessor.STRUCTURE_AND_AIR`
+    // at the end of the processor chain (`LegacySinglePoolElement.java:36-39`),
+    // so AIR produced by JigsawReplacementProcessor (or other processors) is dropped
+    // rather than erasing existing terrain.
+    if (overwriteAirOnly &&
+        (proc.state.is(Blocks::AIR) || proc.state.is(Blocks::STRUCTURE_BLOCK) ||
+         proc.state.is(Blocks::STRUCTURE_VOID))) {
+      continue;
     }
 
     originals.push_back(b);

@@ -1028,14 +1028,18 @@ void testScatteredFeatureHeightConsistency(const WorldgenRegistries &registries)
     const int expectedSettledMinY = 69 + expectedSink0;
     placeStructurePieceBlocks(dpPiece, *templates, registries, *fix0.region,
                               chunkBoundsFor(0, 0, -64, 384), rng0);
-    assert(dpPiece.cachedHeightPosition == expectedSettledMinY);
+    assert(dpPiece.hasCachedHeightPosition);
+    assert(dpPiece.cachedHeightPosition == 69);
+    assert(dpPiece.boundingBox.minY == expectedSettledMinY);
 
     RegionFixture fix1(1, 0, -64, 384, kSeed);
     fix1.fillFloor(92, Blocks::SAND.defaultState());
     XoroshiroRandomSource rng1(444LL);
     placeStructurePieceBlocks(dpPiece, *templates, registries, *fix1.region,
                               chunkBoundsFor(1, 0, -64, 384), rng1);
-    assert(dpPiece.cachedHeightPosition == expectedSettledMinY);
+    assert(dpPiece.hasCachedHeightPosition);
+    assert(dpPiece.cachedHeightPosition == 69);
+    assert(dpPiece.boundingBox.minY == expectedSettledMinY);
 
     // Verify chunk 1 placed the pyramid apex rim (local y=9, ring 9..11) at the
     // exact same settled Y as chunk 0 (not sheared up to chunk 1's Y=92 ground!).
@@ -1045,6 +1049,127 @@ void testScatteredFeatureHeightConsistency(const WorldgenRegistries &registries)
                .is(Blocks::SANDSTONE));
     assert(fix1.center->getBlockState(16, expectedSettledMinY + 10, 13)
                .is(Blocks::SAND));
+
+    // S4B-P0-2 negative settled Y & canonical BB persistence:
+    // Ground top at Y=0 (firstAvailable=1) with sink roll -2 -> settled minY = -1!
+    // Must cache fitted state independently of Y sign, move canonical piece.boundingBox,
+    // persist moved BB + TuffHasCachedH across NBT round-trip, and reuse in chunk 1.
+    {
+      std::int64_t sinkTwoSeed = 1;
+      for (std::int64_t s = 1; s < 10000; ++s) {
+        XoroshiroRandomSource probe(s);
+        if (probe.nextInt(3) == 2) {
+          sinkTwoSeed = s;
+          break;
+        }
+      }
+      {
+        XoroshiroRandomSource verify(sinkTwoSeed);
+        assert(verify.nextInt(3) == 2);
+      }
+
+      StructurePiece lowDp = dpStart->pieces[0];
+      const int ldx = 6 - lowDp.boundingBox.minX;
+      const int ldz = 2 - lowDp.boundingBox.minZ;
+      lowDp.boundingBox = lowDp.boundingBox.moved(ldx, 0, ldz);
+      lowDp.position.x += ldx;
+      lowDp.position.z += ldz;
+      lowDp.cachedHeightPosition = -1;
+      lowDp.hasCachedHeightPosition = false;
+      lowDp.extraData.clear();
+
+      RegionFixture lowFix0(0, 0, -64, 384, kSeed);
+      lowFix0.fillFloor(0, Blocks::SAND.defaultState());
+      XoroshiroRandomSource lowRng0(sinkTwoSeed);
+      placeStructurePieceBlocks(lowDp, *templates, registries, *lowFix0.region,
+                                chunkBoundsFor(0, 0, -64, 384), lowRng0);
+      assert(lowDp.hasCachedHeightPosition);
+      assert(lowDp.cachedHeightPosition == 1);
+      assert(lowDp.boundingBox.minY == -1);
+      assert(lowDp.boundingBox.maxY == 13);
+
+      // Save & reload via chunk structure NBT: BB must already be moved to minY=-1.
+      ChunkStructureData csd;
+      StructureStart st;
+      st.structureId = "minecraft:desert_pyramid";
+      st.chunkPos = {0, 0};
+      st.pieces.push_back(lowDp);
+      csd.starts[st.structureId] = st;
+      const nbt::Tag encoded = encodeChunkStructureDataTag(&csd);
+      const nbt::Tag *savedChild =
+          &encoded.get("starts")
+               ->get("minecraft:desert_pyramid")
+               ->get("Children")
+               ->asList()
+               .at(0);
+      assert(savedChild->get("BB")->asInts()[1] == -1);
+      assert(savedChild->get("TuffHasCachedH")->asNumber() == 1);
+      assert(savedChild->get("TuffCachedH")->asNumber() == 1);
+
+      const ChunkStructureData decoded = decodeChunkStructureDataTag(encoded);
+      const StructurePiece &reloaded =
+          decoded.starts.at("minecraft:desert_pyramid").pieces.at(0);
+      assert(reloaded.hasCachedHeightPosition);
+      assert(reloaded.cachedHeightPosition == 1);
+      assert(reloaded.boundingBox.minY == -1);
+
+      // Chunk 1 has much higher ground (Y=40): must reuse canonical minY=-1 without re-fitting!
+      RegionFixture lowFix1(1, 0, -64, 384, kSeed);
+      lowFix1.fillFloor(40, Blocks::SAND.defaultState());
+      XoroshiroRandomSource lowRng1(98765LL);
+      placeStructurePieceBlocks(reloaded, *templates, registries,
+                                *lowFix1.region,
+                                chunkBoundsFor(1, 0, -64, 384), lowRng1);
+      assert(reloaded.boundingBox.minY == -1);
+      assert(lowFix0.center->getBlockState(15, -1 + 9, 13)
+                 .is(Blocks::SANDSTONE));
+      assert(lowFix1.center->getBlockState(16, -1 + 9, 13)
+                 .is(Blocks::SANDSTONE));
+    }
+
+    // Also test negative pre-sink ground height (ground Y=-12 -> firstAvailable=-11, sink=-2 -> minY=-13).
+    {
+      std::int64_t sinkTwoSeed = 1;
+      for (std::int64_t s = 1; s < 10000; ++s) {
+        XoroshiroRandomSource probe(s);
+        if (probe.nextInt(3) == 2) {
+          sinkTwoSeed = s;
+          break;
+        }
+      }
+      StructurePiece negDp = dpStart->pieces[0];
+      const int ndx = 6 - negDp.boundingBox.minX;
+      const int ndz = 2 - negDp.boundingBox.minZ;
+      negDp.boundingBox = negDp.boundingBox.moved(ndx, 0, ndz);
+      negDp.position.x += ndx;
+      negDp.position.z += ndz;
+      negDp.cachedHeightPosition = -1;
+      negDp.hasCachedHeightPosition = false;
+      negDp.extraData.clear();
+
+      RegionFixture negFix0(0, 0, -64, 384, kSeed);
+      negFix0.fillFloor(-12, Blocks::SAND.defaultState());
+      XoroshiroRandomSource negRng0(sinkTwoSeed);
+      placeStructurePieceBlocks(negDp, *templates, registries, *negFix0.region,
+                                chunkBoundsFor(0, 0, -64, 384), negRng0);
+      assert(negDp.hasCachedHeightPosition);
+      assert(negDp.cachedHeightPosition == -11);
+      assert(negDp.boundingBox.minY == -13);
+
+      ChunkStructureData csd;
+      StructureStart st;
+      st.structureId = "minecraft:desert_pyramid";
+      st.chunkPos = {0, 0};
+      st.pieces.push_back(negDp);
+      csd.starts[st.structureId] = st;
+      const ChunkStructureData decoded =
+          decodeChunkStructureDataTag(encodeChunkStructureDataTag(&csd));
+      const StructurePiece &reloaded =
+          decoded.starts.at("minecraft:desert_pyramid").pieces.at(0);
+      assert(reloaded.hasCachedHeightPosition);
+      assert(reloaded.cachedHeightPosition == -11);
+      assert(reloaded.boundingBox.minY == -13);
+    }
   }
   std::cout << "[PASS] testScatteredFeatureHeightConsistency\n";
 }
@@ -1731,6 +1856,153 @@ void testWoodlandMansionAllaysDoNotShiftPieceRng(
             << allayCount << ", chests=" << chestMarkerCount << ")\n";
 }
 
+// [R-JIGSAW-1 & R-JIGSAW-2] JigsawReplacementProcessor void/invalid/missing-NBT
+// semantics and LegacySinglePoolElement trailing STRUCTURE_AND_AIR filter.
+void testJigsawVoidInvalidMissingNbtAndLegacyAir(
+    const WorldgenRegistries &registries) {
+  const std::filesystem::path tmpRoot =
+      std::filesystem::temp_directory_path() / "tuff_jigsaw_r1_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::filesystem::create_directories(tmpRoot / "test");
+
+  auto writeSingleJigsawTemplate =
+      [&](const std::string &name, std::optional<std::string> finalState,
+          bool includeNbt, bool includeCobbleNeighbor = false) {
+        nbt::Tag tmplRoot = nbt::Tag::makeCompound();
+        tmplRoot.put("size", nbt::Tag::makeList(
+                                 3, {nbt::Tag::makeInt(includeCobbleNeighbor ? 2 : 1),
+                                     nbt::Tag::makeInt(1),
+                                     nbt::Tag::makeInt(1)}));
+        nbt::Tag jigsawPal = nbt::Tag::makeCompound();
+        jigsawPal.put("Name", nbt::Tag::makeString("minecraft:jigsaw"));
+        nbt::Tag jigsawProps = nbt::Tag::makeCompound();
+        jigsawProps.put("orientation", nbt::Tag::makeString("north_up"));
+        jigsawPal.put("Properties", std::move(jigsawProps));
+
+        std::vector<nbt::Tag> palEntries;
+        palEntries.push_back(std::move(jigsawPal));
+        if (includeCobbleNeighbor) {
+          nbt::Tag cobblePal = nbt::Tag::makeCompound();
+          cobblePal.put("Name", nbt::Tag::makeString("minecraft:cobblestone"));
+          palEntries.push_back(std::move(cobblePal));
+        }
+        tmplRoot.put("palette", nbt::Tag::makeList(10, std::move(palEntries)));
+
+        std::vector<nbt::Tag> blockEntries;
+        nbt::Tag jEntry = nbt::Tag::makeCompound();
+        jEntry.put("pos", nbt::Tag::makeList(
+                              3, {nbt::Tag::makeInt(0), nbt::Tag::makeInt(0),
+                                  nbt::Tag::makeInt(0)}));
+        jEntry.put("state", nbt::Tag::makeInt(0));
+        if (includeNbt) {
+          nbt::Tag bnbt = nbt::Tag::makeCompound();
+          if (finalState.has_value())
+            bnbt.put("final_state", nbt::Tag::makeString(*finalState));
+          bnbt.put("name", nbt::Tag::makeString("minecraft:empty"));
+          bnbt.put("target", nbt::Tag::makeString("minecraft:empty"));
+          bnbt.put("pool", nbt::Tag::makeString("minecraft:empty"));
+          bnbt.put("joint", nbt::Tag::makeString("rollable"));
+          jEntry.put("nbt", std::move(bnbt));
+        }
+        blockEntries.push_back(std::move(jEntry));
+        if (includeCobbleNeighbor) {
+          nbt::Tag cEntry = nbt::Tag::makeCompound();
+          cEntry.put("pos", nbt::Tag::makeList(
+                                3, {nbt::Tag::makeInt(1), nbt::Tag::makeInt(0),
+                                    nbt::Tag::makeInt(0)}));
+          cEntry.put("state", nbt::Tag::makeInt(1));
+          blockEntries.push_back(std::move(cEntry));
+        }
+        tmplRoot.put("blocks", nbt::Tag::makeList(10, std::move(blockEntries)));
+        tmplRoot.put("entities", nbt::Tag::makeList(0));
+        saved_data::writeGzipNbtAtomic(tmpRoot / "test" / (name + ".nbt"),
+                                       nbt::RootTag{"", std::move(tmplRoot)});
+      };
+
+  writeSingleJigsawTemplate("jigsaw_void", "minecraft:structure_void", true);
+  writeSingleJigsawTemplate("jigsaw_bad_block", "minecraft:not_a_real_block", true);
+  writeSingleJigsawTemplate("jigsaw_bad_prop",
+                            "minecraft:oak_stairs[facing=invalid_dir]", true);
+  writeSingleJigsawTemplate("jigsaw_no_nbt", std::nullopt, false);
+  writeSingleJigsawTemplate("jigsaw_legacy_air", "minecraft:air", true, true);
+
+  StructureTemplateCache localCache(tmpRoot);
+  const BoundingBox clip = chunkBoundsFor(0, 0, -64, 384);
+
+  // R-JIGSAW-1a: final_state = minecraft:structure_void drops block -> preserves terrain.
+  {
+    RegionFixture fix(0, 0, -64, 384, 701LL);
+    fix.center->setBlockState(4, 70, 4, Blocks::DIAMOND_BLOCK.defaultState());
+    XoroshiroRandomSource rng(701LL);
+    (void)placeStructureTemplateWithProcessors(
+        "minecraft:test/jigsaw_void", "minecraft:empty", Pos{4, 70, 4},
+        Rotation::None, Mirror::None, Pos{0, 0, 0}, clip,
+        LiquidSettings::IgnoreWaterlogging, localCache, registries, *fix.region,
+        rng, false);
+    assert(fix.center->getBlockState(4, 70, 4).is(Blocks::DIAMOND_BLOCK));
+  }
+
+  // R-JIGSAW-1b: invalid final_state (unknown block or bad property) drops block -> preserves terrain.
+  for (std::string_view tid :
+       {"minecraft:test/jigsaw_bad_block", "minecraft:test/jigsaw_bad_prop"}) {
+    RegionFixture fix(0, 0, -64, 384, 702LL);
+    fix.center->setBlockState(4, 70, 4, Blocks::EMERALD_BLOCK.defaultState());
+    XoroshiroRandomSource rng(702LL);
+    (void)placeStructureTemplateWithProcessors(
+        tid, "minecraft:empty", Pos{4, 70, 4}, Rotation::None, Mirror::None,
+        Pos{0, 0, 0}, clip, LiquidSettings::IgnoreWaterlogging, localCache,
+        registries, *fix.region, rng, false);
+    assert(fix.center->getBlockState(4, 70, 4).is(Blocks::EMERALD_BLOCK));
+  }
+
+  // R-JIGSAW-1c: jigsaw block with missing NBT is preserved as Blocks::JIGSAW.
+  {
+    RegionFixture fix(0, 0, -64, 384, 703LL);
+    fix.center->setBlockState(4, 70, 4, Blocks::GOLD_BLOCK.defaultState());
+    XoroshiroRandomSource rng(703LL);
+    assert(placeStructureTemplateWithProcessors(
+        "minecraft:test/jigsaw_no_nbt", "minecraft:empty", Pos{4, 70, 4},
+        Rotation::None, Mirror::None, Pos{0, 0, 0}, clip,
+        LiquidSettings::IgnoreWaterlogging, localCache, registries, *fix.region,
+        rng, false));
+    assert(fix.center->getBlockState(4, 70, 4).is(Blocks::JIGSAW));
+  }
+
+  // R-JIGSAW-2: LegacySinglePoolElement (`overwriteAirOnly = true`) appends
+  // `BlockIgnoreProcessor.STRUCTURE_AND_AIR` at the END of the processor chain,
+  // so a jigsaw connector with `final_state = "minecraft:air"` does NOT erase terrain!
+  {
+    RegionFixture fixLegacy(0, 0, -64, 384, 704LL);
+    fixLegacy.center->setBlockState(4, 70, 4, Blocks::GRASS_BLOCK.defaultState());
+    fixLegacy.center->setBlockState(5, 70, 4, Blocks::GRASS_BLOCK.defaultState());
+    XoroshiroRandomSource rngLegacy(704LL);
+    assert(placeStructureTemplateWithCustomProcessors(
+        "minecraft:test/jigsaw_legacy_air", {}, Pos{4, 70, 4}, Rotation::None,
+        Mirror::None, Pos{0, 0, 0}, clip, LiquidSettings::IgnoreWaterlogging,
+        localCache, registries, *fixLegacy.region, rngLegacy,
+        /*overwriteAirOnly=*/true));
+    assert(fixLegacy.center->getBlockState(4, 70, 4).is(Blocks::GRASS_BLOCK));
+    assert(fixLegacy.center->getBlockState(5, 70, 4).is(Blocks::COBBLESTONE));
+
+    // Contrast: SinglePoolElement (`overwriteAirOnly = false`) writes AIR from jigsaw final_state.
+    RegionFixture fixSingle(0, 0, -64, 384, 704LL);
+    fixSingle.center->setBlockState(4, 70, 4, Blocks::GRASS_BLOCK.defaultState());
+    fixSingle.center->setBlockState(5, 70, 4, Blocks::GRASS_BLOCK.defaultState());
+    XoroshiroRandomSource rngSingle(704LL);
+    assert(placeStructureTemplateWithCustomProcessors(
+        "minecraft:test/jigsaw_legacy_air", {}, Pos{4, 70, 4}, Rotation::None,
+        Mirror::None, Pos{0, 0, 0}, clip, LiquidSettings::IgnoreWaterlogging,
+        localCache, registries, *fixSingle.region, rngSingle,
+        /*overwriteAirOnly=*/false));
+    assert(fixSingle.center->getBlockState(4, 70, 4).is(Blocks::AIR));
+    assert(fixSingle.center->getBlockState(5, 70, 4).is(Blocks::COBBLESTONE));
+  }
+
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::cout << "[PASS] testJigsawVoidInvalidMissingNbtAndLegacyAir\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1777,6 +2049,7 @@ int main(int argc, char **argv) {
   testBeachedShipwreckBurialDepthAndCrossChunkCache(registries);
   testOceanRuinLiveOceanFloorHeight(registries);
   testWoodlandMansionAllaysDoNotShiftPieceRng(registries);
+  testJigsawVoidInvalidMissingNbtAndLegacyAir(registries);
 
   std::cout << "ALL batch3_structures_test PASSED\n";
   return 0;

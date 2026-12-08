@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -36,6 +38,75 @@ namespace {
 constexpr std::uint32_t kZipLocalHeaderSig = 0x04034b50u;
 constexpr std::uint32_t kZipCentralHeaderSig = 0x02014b50u;
 constexpr std::uint32_t kZipEocdSig = 0x06054b50u;
+
+bool tryReadNumericDataVersion(const nbt::Tag &tag,
+                               std::int64_t &outVersion) noexcept {
+  if (tag.isInteger()) {
+    outVersion = tag.asNumber();
+    return true;
+  }
+  if (tag.isFloat() || tag.isDouble()) {
+    const double v = tag.asReal();
+    if (!std::isfinite(v) ||
+        v < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
+        v > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+      return false;
+    }
+    outVersion = static_cast<std::int64_t>(std::floor(v));
+    return true;
+  }
+  return false;
+}
+
+void normalizeSavedDataVersionField(nbt::RootTag &doc, std::string_view dataId,
+                                    const char *label) {
+  const nbt::Tag *dvTag = doc.value.get("DataVersion");
+  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+  if (dvTag) {
+    if (tryReadNumericDataVersion(*dvTag, dv)) {
+      if (!dvTag->isInt() && dv >= 0 && dv <= kCurrentWorldDataVersion) {
+        doc.value.put("DataVersion",
+                      nbt::Tag::makeInt(static_cast<std::int32_t>(dv)));
+      }
+    } else if (!dvTag->isNumeric()) {
+      dv = SavedData::kDefaultMissingDataVersion;
+      doc.value.put("DataVersion",
+                    nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+    } else {
+      throw nbt::Error(std::string("invalid ") + label + " DataVersion");
+    }
+  } else {
+    doc.value.put("DataVersion",
+                  nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+  }
+  if (dv < 0 || dv > kCurrentWorldDataVersion) {
+    throw nbt::Error(std::string("unsupported future ") + label +
+                     " DataVersion: " + std::to_string(dv));
+  }
+  if (dv < kCurrentWorldDataVersion)
+    (void)DataFixer::upgradeSavedDataNbt(doc, dataId);
+}
+
+bool scheduledEventsFileNeedsUpgrade(const WorldLayout &layout) {
+  const auto sePath = layout.globalSavedData("minecraft", "scheduled_events");
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(sePath, ec) || ec)
+    return false;
+  try {
+    auto doc = saved_data::readGzipNbt(sePath);
+    if (!doc || !doc->value.isCompound())
+      return false;
+    const nbt::Tag *dvTag = doc->value.get("DataVersion");
+    if (!dvTag)
+      return true;
+    std::int64_t dv = 0;
+    if (!tryReadNumericDataVersion(*dvTag, dv))
+      return !dvTag->isNumeric();
+    return dv >= 0 && dv < kCurrentWorldDataVersion;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
 
 void appendLe16(std::vector<std::uint8_t> &buf, std::uint16_t v) {
   buf.push_back(static_cast<std::uint8_t>(v & 0xffu));
@@ -821,22 +892,7 @@ bool loadWeatherSavedData(const WorldLayout &layout, WeatherState &out,
     return false;
   if (!doc->value.isCompound())
     throw nbt::Error("weather.dat root must be a compound");
-  const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
-  if (dvTag) {
-    if (!dvTag->isInteger())
-      throw nbt::Error("invalid weather DataVersion");
-    dv = dvTag->asNumber();
-  } else {
-    doc->value.put("DataVersion",
-                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
-  }
-  if (dv < 0 || dv > kCurrentWorldDataVersion) {
-    throw nbt::Error("unsupported future weather DataVersion: " +
-                     std::to_string(dv));
-  }
-  if (dv < kCurrentWorldDataVersion)
-    (void)DataFixer::upgradeSavedDataNbt(*doc, "minecraft:weather");
+  normalizeSavedDataVersionField(*doc, "minecraft:weather", "weather");
 
   const nbt::Tag *data = doc->value.get("data");
   if (!data || !data->isCompound())
@@ -929,22 +985,8 @@ bool loadCustomBossEventsSavedData(const WorldLayout &layout,
     return false;
   if (!doc->value.isCompound())
     throw nbt::Error("custom_boss_events.dat root must be a compound");
-  const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
-  if (dvTag) {
-    if (!dvTag->isInteger())
-      throw nbt::Error("invalid custom_boss_events DataVersion");
-    dv = dvTag->asNumber();
-  } else {
-    doc->value.put("DataVersion",
-                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
-  }
-  if (dv < 0 || dv > kCurrentWorldDataVersion) {
-    throw nbt::Error("unsupported future custom_boss_events DataVersion: " +
-                     std::to_string(dv));
-  }
-  if (dv < kCurrentWorldDataVersion)
-    (void)DataFixer::upgradeSavedDataNbt(*doc, "minecraft:custom_boss_events");
+  normalizeSavedDataVersionField(*doc, "minecraft:custom_boss_events",
+                                 "custom_boss_events");
 
   const nbt::Tag *data = doc->value.get("data");
   if (!data || !data->isCompound())
@@ -1087,22 +1129,7 @@ bool loadStopwatchesSavedData(const WorldLayout &layout,
     return false;
   if (!doc->value.isCompound())
     throw nbt::Error("stopwatches.dat root must be a compound");
-  const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
-  if (dvTag) {
-    if (!dvTag->isInteger())
-      throw nbt::Error("invalid stopwatches DataVersion");
-    dv = dvTag->asNumber();
-  } else {
-    doc->value.put("DataVersion",
-                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
-  }
-  if (dv < 0 || dv > kCurrentWorldDataVersion) {
-    throw nbt::Error("unsupported future stopwatches DataVersion: " +
-                     std::to_string(dv));
-  }
-  if (dv < kCurrentWorldDataVersion)
-    (void)DataFixer::upgradeSavedDataNbt(*doc, "minecraft:stopwatches");
+  normalizeSavedDataVersionField(*doc, "minecraft:stopwatches", "stopwatches");
 
   const nbt::Tag *data = doc->value.get("data");
   if (!data || !data->isCompound())
@@ -1194,7 +1221,8 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
   }
 
   if (compat.tier == CompatTier::A_ReadWrite &&
-      !options.recreateRegionFiles && !options.eraseCache) {
+      !options.recreateRegionFiles && !options.eraseCache &&
+      !scheduledEventsFileNeedsUpgrade(layout)) {
     if (compat.usedLevelDatOld) {
       std::string restoreErr;
       if (!restoreLevelDataFromOld(layout, &restoreErr)) {
@@ -1594,6 +1622,45 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
           }
         }
       }
+      if (std::filesystem::is_regular_file(sePath, ec) && !ec) {
+        // Java 26.1 LevelDatToSavedDataFileFix writes scheduled_events.dat at
+        // DataVersion 4772; upgrade & stamp any existing < 4786 file to 4786.
+        try {
+          auto seDoc = saved_data::readGzipNbt(sePath);
+          if (seDoc && seDoc->value.isCompound()) {
+            const nbt::Tag *dvTag = seDoc->value.get("DataVersion");
+            std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+            bool shouldUpgrade = false;
+            if (!dvTag) {
+              seDoc->value.put(
+                  "DataVersion",
+                  nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+              shouldUpgrade = true;
+            } else if (tryReadNumericDataVersion(*dvTag, dv)) {
+              if (dv >= 0 && dv < kCurrentWorldDataVersion) {
+                seDoc->value.put("DataVersion",
+                                 nbt::Tag::makeInt(static_cast<std::int32_t>(dv)));
+                shouldUpgrade = true;
+              }
+            } else if (!dvTag->isNumeric()) {
+              seDoc->value.put(
+                  "DataVersion",
+                  nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+              shouldUpgrade = true;
+            }
+            if (shouldUpgrade) {
+              (void)DataFixer::upgradeSavedDataNbt(*seDoc, "scheduled_events");
+              seDoc->value.put("DataVersion",
+                               nbt::Tag::makeInt(kCurrentWorldDataVersion));
+              rollback.writeGzipNbt(sePath, *seDoc);
+              ++result.extractedSavedDataFiles;
+            }
+          }
+        } catch (const std::exception &ex) {
+          std::cerr << "Warning: could not upgrade existing scheduled_events.dat: "
+                    << ex.what() << '\n';
+        }
+      }
       dataTag->erase("scheduled_events");
       dataTag->erase("ScheduledEvents");
     }
@@ -1693,6 +1760,38 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
     dataTag->erase("WanderingTraderSpawnDelay");
 
     // Step 3: Upgrade all region & entity chunks via DataFixer.
+    std::unordered_map<std::string, std::string> dimensionGeneratorTypes;
+    {
+      const auto wgsPath =
+          layout.globalSavedData("minecraft", "world_gen_settings");
+      if (std::filesystem::is_regular_file(wgsPath, ec) && !ec) {
+        try {
+          auto wgsDoc = saved_data::readGzipNbt(wgsPath);
+          if (wgsDoc && wgsDoc->value.isCompound()) {
+            if (const nbt::Tag *wgsData = wgsDoc->value.get("data");
+                wgsData && wgsData->isCompound()) {
+              if (const nbt::Tag *dims = wgsData->get("dimensions");
+                  dims && dims->isCompound()) {
+                for (const auto &[rawDim, dimEntry] : dims->asCompound()) {
+                  if (!dimEntry.isCompound())
+                    continue;
+                  const nbt::Tag *gen = dimEntry.get("generator");
+                  if (!gen || !gen->isCompound())
+                    continue;
+                  if (const nbt::Tag *gt = gen->get("type");
+                      gt && gt->isString()) {
+                    dimensionGeneratorTypes[normalizeDimensionId(rawDim)] =
+                        gt->asString();
+                  }
+                }
+              }
+            }
+          }
+        } catch (const std::exception &) {
+        }
+      }
+    }
+
     std::vector<std::pair<std::string, std::filesystem::path>> dimDirs;
     const auto dimsRoot = options.worldRoot / "dimensions";
     if (std::filesystem::is_directory(dimsRoot, ec) && !ec) {
@@ -1770,7 +1869,17 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
               chunkDoc.value.put("DataVersion",
                                  nbt::Tag::makeInt(kCurrentWorldDataVersion));
             } else {
+              std::string genType = "minecraft:noise";
+              if (auto it = dimensionGeneratorTypes.find(dimId);
+                  it != dimensionGeneratorTypes.end() && !it->second.empty()) {
+                genType = it->second;
+              }
+              nbt::Tag ctxTag = nbt::Tag::makeCompound();
+              ctxTag.put("dimension", nbt::Tag::makeString(dimId));
+              ctxTag.put("generator", nbt::Tag::makeString(genType));
+              chunkDoc.value.put("__context", std::move(ctxTag));
               (void)DataFixer::upgradeChunkNbt(chunkDoc, dimId);
+              chunkDoc.value.erase("__context");
             }
           }
           bool cacheErased = false;
@@ -1840,7 +1949,13 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
     if (levelRead.usedFallback) {
       // Preserve any corrupt level.dat as level.dat_corrupted_<timestamp>
       // and avoid overwriting the valid level.dat_old with corrupt bytes.
-      (void)restoreLevelDataFromOld(layout);
+      std::string restoreErr;
+      if (!restoreLevelDataFromOld(layout, &restoreErr)) {
+        std::cerr << "Warning: could not restore corrupt level.dat from "
+                     "level.dat_old before commit; preserving existing "
+                     "level.dat_old ("
+                  << restoreErr << ")\n";
+      }
     }
     saved_data::writeGzipNbtAtomic(layout.levelDat(), levelRoot,
                                    /*keepOldBackup=*/!levelRead.usedFallback);

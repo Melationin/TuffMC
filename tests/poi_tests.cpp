@@ -5,13 +5,18 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -995,9 +1000,12 @@ void testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     assert(!world.isChunkLoaded(0, 0));
-    assert(world.pois().findColumn(0, 0) == nullptr);
+    // Track 4-D Village Retention: PoiStorage retains loaded POI columns and
+    // village section distances across terrain unloading when backed by disk.
+    assert(world.pois().findColumn(0, 0) != nullptr);
+    assert(world.isVillage(Pos{jobPos.x, jobPos.y, jobPos.z}));
 
-    // While terrain is unloaded, range query & lookup load POI from disk.
+    // While terrain is unloaded, range query & lookup see the retained POI.
     std::vector<PoiMatch> found;
     world.pois().collectInRange(PoiPos{8, 64, 8}, 16,
                                 poiTypeMask(PoiTypeId::Farmer),
@@ -1016,6 +1024,30 @@ void testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
     assert(manager.close().complete);
   }
 
+  // Phase 1b: Cold on-demand disk load when terrain chunk (0, 0) was NEVER
+  // loaded in this World instance.
+  {
+    World coldWorld(-64, 320);
+    WorldChunkManager coldMgr(coldWorld, regionDir, 2);
+    assert(!coldWorld.isChunkLoaded(0, 0));
+    assert(coldWorld.pois().findColumn(0, 0) == nullptr);
+    assert(coldWorld.pois().getType(jobPos) == PoiTypeId::Farmer);
+    assert(coldWorld.pois().freeTickets(jobPos) == 1);
+    assert(coldWorld.pois().acquireTicket(jobPos));
+    assert(coldWorld.pois().freeTickets(jobPos) == 0);
+    // Keep off-terrain POI flush active even under /save-off!
+    coldMgr.setAutoSaveEnabled(false);
+    assert(coldWorld.pois().releaseTicket(jobPos));
+    coldMgr.pump();
+    const DecodedPoiChunk onDiskDuringSaveOff =
+        loadPoiChunkFromRegion(dir / "poi", 0, 0, -4, 19);
+    assert(onDiskDuringSaveOff.status == DecodedPoiChunk::Status::Ok);
+    assert(onDiskDuringSaveOff.sections.size() == 1);
+    assert(onDiskDuringSaveOff.sections[0].entries.size() == 1);
+    assert(onDiskDuringSaveOff.sections[0].entries[0].freeTickets() == 1);
+    assert(coldMgr.close().complete);
+  }
+
   // Phase 2: Fresh World verifies off-terrain releaseTicket persisted to poi/.
   {
     World world2(-64, 320);
@@ -1025,6 +1057,209 @@ void testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
     assert(world2.pois().getType(jobPos) == PoiTypeId::Farmer);
     assert(world2.pois().freeTickets(jobPos) == 1);
     assert(manager2.close().complete);
+  }
+
+  std::filesystem::remove_all(baseDir, ec);
+}
+
+void testPoiPre1945UpgradeAndInstallRaceAndVillageRetention(
+    const std::filesystem::path &baseDir) {
+  std::error_code ec;
+  std::filesystem::remove_all(baseDir, ec);
+  const std::filesystem::path dir = baseDir / "poi-batch-r1";
+  const std::filesystem::path regionDir = dir / "region";
+  const std::filesystem::path poiDir = dir / "poi";
+  std::filesystem::create_directories(regionDir);
+  std::filesystem::create_directories(poiDir);
+
+  // 1) S4D-P1-8: Explicit DataVersion < 1945 (e.g. 1631) is accepted and runs
+  //    ReorganizePoi + PoiTypeRenameFix + ForcePoiRebuild + PoiTypeRemoveFix.
+  {
+    nbt::RootTag root{"", nbt::Tag::makeCompound()};
+    root.value.put("DataVersion", makeIntTag(1631));
+    nbt::Tag rec1 = nbt::Tag::makeCompound();
+    rec1.put("pos", nbt::Tag::makeIntArray({4, 64, 3}));
+    rec1.put("type", makeStringTag("minecraft:bee_hive"));
+    rec1.put("free_tickets", makeIntTag(1));
+    nbt::Tag rec2 = nbt::Tag::makeCompound();
+    rec2.put("pos", nbt::Tag::makeIntArray({5, 64, 3}));
+    rec2.put("type", makeStringTag("minecraft:unemployed"));
+    rec2.put("free_tickets", makeIntTag(1));
+    nbt::Tag recList = nbt::Tag::makeList(10);
+    recList.asList().push_back(std::move(rec1));
+    recList.asList().push_back(std::move(rec2));
+    root.value.put("4", std::move(recList));
+    const DecodedPoiChunk decoded =
+        decodePoiChunk(nbt::writeRoot(root), -4, 19);
+    assert(decoded.status == DecodedPoiChunk::Status::Ok);
+    assert(decoded.sourceDataVersion == 1631);
+    assert(decoded.upgraded);
+    assert(decoded.dataVersion == 4786);
+    assert(decoded.sections.size() == 1);
+    assert(!decoded.sections[0].valid);
+    assert(decoded.sections[0].entries.size() == 1);
+    assert(decoded.sections[0].entries[0].type() == PoiTypeId::Beehive);
+    assert(decoded.sections[0].entries[0].freeTickets() == 1);
+
+    // Negative and future DataVersions remain rejected as Unsupported.
+    nbt::RootTag neg{"", nbt::Tag::makeCompound()};
+    neg.value.put("DataVersion", makeIntTag(-1));
+    assert(decodePoiChunk(nbt::writeRoot(neg), -4, 19).status ==
+           DecodedPoiChunk::Status::Unsupported);
+    nbt::RootTag future{"", nbt::Tag::makeCompound()};
+    future.value.put("DataVersion", makeIntTag(9999));
+    assert(decodePoiChunk(nbt::writeRoot(future), -4, 19).status ==
+           DecodedPoiChunk::Status::Unsupported);
+  }
+
+  // 2) Track 4-D POI Install Race: an already-loaded live POI column (even
+  //    after being cleanly flushed with dirty == false) MUST NOT be overwritten
+  //    by a stale worker-decoded DecodedPoiChunk during async chunk install!
+  {
+    const PoiPos jobPos{4, 64, 3};
+    assert(region::writeChunkNbt(regionDir, 0, 0, makePortalChunkNbt(0, 0)).wrote);
+    {
+      PoiStorage seedPoi(-64, 320);
+      assert(seedPoi.addWithTickets(jobPos, PoiTypeId::Farmer, 0));
+      const PoiChunkColumn *col = seedPoi.findColumn(0, 0);
+      assert(col != nullptr);
+      assert(region::writeChunkNbt(
+                 poiDir, 0, 0, encodePoiChunk(0, 0, -4, 24, *col))
+                 .wrote);
+    }
+
+    class GatedPoiStore final : public RawChunkStore {
+    public:
+      explicit GatedPoiStore(std::shared_ptr<RawChunkStore> inner)
+          : inner_(std::move(inner)) {}
+      StoreReadResult readChunk(const ChunkTicketPos &position) override {
+        StoreReadResult res;
+        {
+          std::lock_guard lock(ioMutex_);
+          res = inner_->readChunk(position);
+        }
+        bool shouldBlock = false;
+        {
+          std::lock_guard lock(gateMutex_);
+          if (!firstReadGated_) {
+            firstReadGated_ = true;
+            shouldBlock = true;
+            firstReadCaptured_ = true;
+          }
+        }
+        if (shouldBlock) {
+          cv_.notify_all();
+          std::unique_lock lock(gateMutex_);
+          cv_.wait(lock, [&] { return releaseFirstRead_; });
+        }
+        return res;
+      }
+      StoreWriteResult writeChunk(const ChunkTicketPos &position,
+                                  std::span<const std::uint8_t> nbt,
+                                  int timestampSeconds) override {
+        std::lock_guard lock(ioMutex_);
+        return inner_->writeChunk(position, nbt, timestampSeconds);
+      }
+      bool syncAll(std::string *errorOut = nullptr) override {
+        std::lock_guard lock(ioMutex_);
+        return inner_->syncAll(errorOut);
+      }
+      void waitForFirstRead() {
+        std::unique_lock lock(gateMutex_);
+        cv_.wait(lock, [&] { return firstReadCaptured_; });
+      }
+      void releaseFirstRead() {
+        {
+          std::lock_guard lock(gateMutex_);
+          releaseFirstRead_ = true;
+        }
+        cv_.notify_all();
+      }
+
+    private:
+      std::shared_ptr<RawChunkStore> inner_;
+      std::mutex ioMutex_;
+      std::mutex gateMutex_;
+      std::condition_variable cv_;
+      bool firstReadGated_ = false;
+      bool firstReadCaptured_ = false;
+      bool releaseFirstRead_ = false;
+    };
+
+    auto terrainStore = std::make_shared<RegionFileStore>(regionDir);
+    auto entityStore = std::make_shared<RegionEntityStore>(dir / "entities");
+    auto gatedPoiStore = std::make_shared<GatedPoiStore>(
+        std::make_shared<RegionFileStore>(poiDir));
+    World world(-64, 320);
+    WorldChunkManager mgr(world, terrainStore, 2, 10, EntityChunkDataProbe{},
+                          entityStore, {}, gatedPoiStore);
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+
+    // Wait until the I/O worker has already read the stale free_tickets=0 bytes.
+    gatedPoiStore->waitForFirstRead();
+
+    // While terrain load is still paused in-flight, mutate the off-terrain POI
+    // on the main thread AND flush it cleanly so col->dirty becomes false!
+    assert(world.pois().releaseTicket(jobPos));
+    assert(world.pois().freeTickets(jobPos) == 1);
+    mgr.pump();
+    const PoiChunkColumn *liveCol = world.pois().findColumn(0, 0);
+    assert(liveCol != nullptr && !liveCol->dirty);
+
+    // Release the worker's stale read and let terrain chunk (0, 0) install.
+    gatedPoiStore->releaseFirstRead();
+    assert(waitForChunkLoaded(mgr, world, 0, 0));
+    assert(world.pois().getType(jobPos) == PoiTypeId::Farmer);
+    assert(world.pois().freeTickets(jobPos) == 1);
+    assert(mgr.close().complete);
+  }
+
+  // 3) Track 4-D Village Retention on Terrain Eviction: evicting terrain chunk
+  //    (0, 0) keeps its occupied village POI retained in PoiStorage so an active
+  //    Raid centered in adjacent loaded chunk (1, 0) stays valid and ongoing!
+  {
+    assert(region::writeChunkNbt(regionDir, 0, 0, makePortalChunkNbt(0, 0)).wrote);
+    assert(region::writeChunkNbt(regionDir, 1, 0, makeEditableChunkNbt(1, 0)).wrote);
+    assert(region::writeChunkNbt(regionDir, 2, 0, makeEditableChunkNbt(2, 0)).wrote);
+    assert(region::writeChunkNbt(regionDir, 3, 0, makeEditableChunkNbt(3, 0)).wrote);
+
+    World world(-64, 320);
+    world.setDifficulty(Difficulty::Normal);
+    WorldChunkManager mgr(world, regionDir, 2);
+    // Forced ticket at (3, 0) propagates level 31 -> 32 at (2, 0) -> 33 (Full) at (1, 0),
+    // while leaving (0, 0) at level 34 once (0, 0) itself is unforced so (0, 0) evicts!
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, true);
+    (void)mgr.setForced(ChunkTicketPos{3, 0}, true);
+    assert(waitForChunkLoaded(mgr, world, 0, 0));
+    assert(waitForChunkLoaded(mgr, world, 1, 0));
+
+    // Occupy the Farmer composter in chunk (0, 0) at (4, 64, 3) -> section (0, 4, 0)
+    // is a village center (dist 0); adjacent section (1, 4, 0) has dist 1 (isVillage).
+    assert(world.pois().acquireTicket(PoiPos{4, 64, 3}));
+    const Pos raidCenter{20, 64, 4}; // in chunk (1, 0), section (1, 4, 0)
+    assert(world.pois().sectionsToVillage(PoiPos{raidCenter.x, raidCenter.y, raidCenter.z}) == 1);
+    assert(world.isVillage(raidCenter));
+
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{20.5, 64.0, 4.5}, "VillageRetainTester");
+    player->spectator = false;
+    player->creative = false;
+    world.addEntity(player);
+    Raid *raid = world.raids().createOrExtendRaid(world, *player, raidCenter);
+    assert(raid != nullptr && raid->status() == RaidStatus::Ongoing);
+
+    // Evict terrain chunk (0, 0) while keeping chunk (1, 0) loaded!
+    (void)mgr.setForced(ChunkTicketPos{0, 0}, false);
+    assert(waitForChunkEvicted(mgr, world, 0, 0));
+    assert(!world.isChunkLoaded(0, 0));
+    assert(world.isChunkLoaded(1, 0));
+
+    // Village distance and Raid remain valid across terrain eviction!
+    assert(world.pois().sectionsToVillage(PoiPos{raidCenter.x, raidCenter.y, raidCenter.z}) == 1);
+    assert(world.isVillage(raidCenter));
+    raid->tick(world);
+    assert(raid->status() == RaidStatus::Ongoing && !raid->isStopped());
+    assert(mgr.close().complete);
   }
 
   std::filesystem::remove_all(baseDir, ec);
@@ -1051,6 +1286,7 @@ int main(int argc, char **argv) {
   testPoiOlderDataVersionUpgradesAndOccupancyPreservation(scratch / "upgrade");
   testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
       scratch / "off-terrain");
+  testPoiPre1945UpgradeAndInstallRaceAndVillageRetention(scratch / "batch-r1");
 
   std::cout << "poi tests passed\n";
   return 0;

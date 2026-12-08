@@ -162,9 +162,16 @@ void testCliDialectAndParser() {
   }
   {
     const auto p1 = parseDedicatedCliArgs({"--eraseCache"});
-    require(!p1.ok && p1.exitCode == 2 &&
-                p1.error.find("TODO") != std::string::npos,
-            "--eraseCache returns explicit TODO error");
+    require(p1.ok && p1.exitCode == 0 && p1.options.eraseCache,
+            "--eraseCache is accepted in dedicated CLI");
+    const auto p1b =
+        parseDedicatedCliArgs({"--forceUpgrade", "--eraseCache"});
+    require(p1b.ok && p1b.exitCode == 0 && p1b.options.forceUpgrade &&
+                p1b.options.eraseCache,
+            "--forceUpgrade --eraseCache accepted together");
+    const auto p1c = parseDedicatedCliArgs({"--eraseCache=1"});
+    require(!p1c.ok && p1c.exitCode == 2,
+            "--eraseCache with inline value rejected");
     const auto p2 = parseDedicatedCliArgs({"--recreateRegionFiles"});
     require(!p2.ok && p2.exitCode == 2 &&
                 p2.error.find("TODO") != std::string::npos,

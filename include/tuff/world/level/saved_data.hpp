@@ -50,8 +50,9 @@ public:
   /// 对齐 Java 26.1 `SavedDataStorage.readTagFromDisk`：
   /// - 文件不存在：返回 false，对象保持构造后的默认状态；
   /// - gzip 与未压缩 NBT 均可读（`SavedDataStorage` 兼容两种封包，新写入一律 gzip）；
-  /// - 缺失 `DataVersion` 时默认按 `1343` 经 DataFixer 升级至 `expectedDataVersion()`；
-  /// - 非整数/负数或大于 `expectedDataVersion()` 的 `DataVersion` 抛 `nbt::Error`；
+  /// - 缺失或非数值 `DataVersion` 时按 `CompoundTag.getIntOr` 语义默认按 `1343` 经 DataFixer 升级至 `expectedDataVersion()`；
+  /// - 任意数值型 `DataVersion`（Byte/Short/Int/Long/Float/Double）均按 `NumericTag.intValue()` 读取；
+  /// - 负数、非有限浮点或大于 `expectedDataVersion()` 的 `DataVersion` 抛 `nbt::Error`；
   /// - I/O 或 NBT 解析失败抛 `nbt::Error`。
   /// 成功读取时 `document_` 保留磁盘原始根文档（含未知顶层字段），并清除 `dirty_`。
   bool loadFile(const std::filesystem::path &path);

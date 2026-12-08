@@ -469,7 +469,12 @@ PoiChunkColumn::candidateSections(std::uint32_t queryTypeMask) const noexcept {
 DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
                                int minSectionY, int maxSectionYInclusive) {
   DecodedPoiChunk out;
-  constexpr int kMinSupportedPoiDataVersion = 1945;
+  // Matches 26.1 SectionStorage.PackedChunk.parse (SectionStorage.java:310):
+  // 1945 is the default fallback ONLY when DataVersion is absent; any
+  // non-negative DataVersion <= 4786 (including < 1945) is upgraded through
+  // ReorganizePoi (<1946), PoiTypeRenameFix (<2209), ForcePoiRebuild (<2218),
+  // and PoiTypeRemoveFix (<3097).
+  constexpr int kDefaultMissingPoiDataVersion = 1945;
   constexpr int kCurrentPoiDataVersion = 4786;
   try {
     const nbt::RootTag root = nbt::parseRoot(nbtBytes);
@@ -478,7 +483,7 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
       out.detail = "poi chunk root is not a compound";
       return out;
     }
-    int sourceVersion = kMinSupportedPoiDataVersion;
+    int sourceVersion = kDefaultMissingPoiDataVersion;
     bool missingDataVersion = false;
     if (const nbt::Tag *dv = root.value.get("DataVersion")) {
       if (!dv->isInt()) {
@@ -491,8 +496,7 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
       missingDataVersion = true;
     }
     out.sourceDataVersion = sourceVersion;
-    if (sourceVersion < kMinSupportedPoiDataVersion ||
-        sourceVersion > kCurrentPoiDataVersion) {
+    if (sourceVersion < 0 || sourceVersion > kCurrentPoiDataVersion) {
       out.status = DecodedPoiChunk::Status::Unsupported;
       out.detail =
           "unsupported poi chunk DataVersion: " + std::to_string(sourceVersion);
@@ -985,6 +989,7 @@ void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
     refreshColumnSectionMasks(col, si);
   }
   col.dirty = false;
+  diskLoadedChunks_.insert(chunkKey(chunkX, chunkZ));
   villageDistanceDirty_ = true;
   if (decoded.upgraded)
     markColumnDirty(chunkX, chunkZ, col);

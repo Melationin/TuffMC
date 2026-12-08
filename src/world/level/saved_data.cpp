@@ -4,9 +4,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <span>
 #include <string>
@@ -138,6 +140,28 @@ void renameOver(const std::filesystem::path &from,
     throw nbt::Error("cannot replace " + to.string() + ": " + ec.message());
 }
 
+// Mirrors Java 26.1 CompoundTag.getIntOr("DataVersion", default) /
+// NumericTag.intValue(): accepts Byte/Short/Int/Long/Float/Double (floor for
+// floating-point values).
+bool tryReadNumericDataVersion(const nbt::Tag &tag,
+                               std::int64_t &outVersion) noexcept {
+  if (tag.isInteger()) {
+    outVersion = tag.asNumber();
+    return true;
+  }
+  if (tag.isFloat() || tag.isDouble()) {
+    const double v = tag.asReal();
+    if (!std::isfinite(v) ||
+        v < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
+        v > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+      return false;
+    }
+    outVersion = static_cast<std::int64_t>(std::floor(v));
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 bool SavedData::loadFile(const std::filesystem::path &path) {
@@ -153,18 +177,28 @@ bool SavedData::loadFile(const std::filesystem::path &path) {
   if (!parsed->value.isCompound())
     throw nbt::Error("SavedData root is not a compound: " + path.string());
   // Java 26.1 SavedDataStorage.readTagFromDisk:
-  // `int version = NbtUtils.getDataVersion(tag, 1343);`
-  // Missing DataVersion defaults to 1343 and is upgraded via DataFixer.
+  // `int version = NbtUtils.getDataVersion(tag, 1343);` ->
+  // `CompoundTag.getIntOr("DataVersion", 1343)` accepts any NumericTag
+  // (Byte/Short/Int/Long/Float/Double) and defaults missing/non-numeric to 1343.
+  const std::int32_t expected = expectedDataVersion();
   std::int64_t version = kDefaultMissingDataVersion;
   if (const nbt::Tag *dvTag = parsed->value.get("DataVersion")) {
-    if (!dvTag->isInt())
+    if (tryReadNumericDataVersion(*dvTag, version)) {
+      if (!dvTag->isInt() && version >= 0 && version <= expected) {
+        parsed->value.put("DataVersion",
+                          nbt::Tag::makeInt(static_cast<std::int32_t>(version)));
+      }
+    } else if (!dvTag->isNumeric()) {
+      version = kDefaultMissingDataVersion;
+      parsed->value.put("DataVersion",
+                        nbt::Tag::makeInt(kDefaultMissingDataVersion));
+    } else {
       throw nbt::Error("missing or invalid DataVersion");
-    version = dvTag->asNumber();
+    }
   } else {
     parsed->value.put("DataVersion",
                       nbt::Tag::makeInt(kDefaultMissingDataVersion));
   }
-  const std::int32_t expected = expectedDataVersion();
   if (version < 0 || version > expected)
     throw nbt::Error("unsupported SavedData DataVersion " +
                      std::to_string(version) + " (expected <= 26.1: " +

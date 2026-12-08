@@ -641,9 +641,20 @@ void NoiseBasedChunkGenerator::createStructures(ProtoChunk &chunk,
                                                 std::int64_t worldSeed) {
   ChunkStructureData &chunkData = chunkStructureData(chunk);
   const auto starts = structureStartsAt(chunk.pos(), worldSeed);
+  const bool upgrading = chunk.isUpgrading();
+  const int genMinY = chunk.generationMinY();
+  const int genMaxYExcl = chunk.generationMaxY();
   for (const auto &[structId, start] : *starts) {
-    if (start.isValid() && !chunkData.starts.contains(structId))
-      chunkData.starts[structId] = start;
+    if (!start.isValid() || chunkData.starts.contains(structId))
+      continue;
+    // 对齐 Java 26.1 `ProtoChunk.setStartForStructure` (lines 208-219)：
+    // 升级中的旧区块只保留完全落在 `generationMinY..generationMaxY` ([-64, -1]) 内的结构起点。
+    if (upgrading) {
+      const BoundingBox bb = start.calculateBoundingBox();
+      if (bb.minY < genMinY || bb.maxY >= genMaxYExcl)
+        continue;
+    }
+    chunkData.starts[structId] = start;
   }
   chunkData.startsPopulated = true;
 }
@@ -1655,8 +1666,8 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
   const ChunkTicketPos center = chunk.pos();
   const int originX = center.x << 4;
   const int originZ = center.z << 4;
-  const int boundMinY = std::max(levelMinY_, chunk.minY());
-  const int boundMaxY = std::min(levelMinY_ + levelHeight_, chunk.maxY());
+  const int boundMinY = std::max(levelMinY_, chunk.generationMinY());
+  const int boundMaxY = std::min(levelMinY_ + levelHeight_, chunk.generationMaxY());
   const BoundingBox writableArea{originX, boundMinY + 1, originZ,
                                  originX + 15, boundMaxY - 1,
                                  originZ + 15};

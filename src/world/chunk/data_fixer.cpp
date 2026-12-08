@@ -4,10 +4,12 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1193,7 +1195,7 @@ std::string normalizeLegacyStatus(std::string_view raw) {
     return "minecraft:empty";
   if (s == "postprocessed" || s == "fullchunk" || s == "full")
     return "minecraft:full";
-  if (s == "mobs_spawned" || s == "spawn")
+  if (s == "mobs_spawned" || s == "spawn" || s == "heightmaps")
     return "minecraft:spawn";
   if (s == "lighted" || s == "light")
     return "minecraft:light";
@@ -2071,6 +2073,371 @@ void normalizeSectionV2842(nbt::Tag &sec,
   }
 }
 
+std::string stripNamespaceLower(std::string_view raw) {
+  std::string s = toLowerAscii(raw);
+  if (s.rfind("minecraft:", 0) == 0)
+    s.erase(0, 10);
+  return s;
+}
+
+bool isStatusAtOrAfterSurface(std::string_view status) noexcept {
+  return status == "surface" || status == "carvers" ||
+         status == "liquid_carvers" || status == "features" ||
+         status == "initialize_light" || status == "light" ||
+         status == "spawn" || status == "heightmaps" || status == "full";
+}
+
+bool isStatusAtOrAfterNoise(std::string_view status) noexcept {
+  return status == "noise" || isStatusAtOrAfterSurface(status);
+}
+
+bool isBlockBeforeFeatureStatus(std::string_view name) noexcept {
+  static const std::unordered_set<std::string_view> kBlocks = {
+      "minecraft:air",
+      "minecraft:basalt",
+      "minecraft:bedrock",
+      "minecraft:blackstone",
+      "minecraft:calcite",
+      "minecraft:cave_air",
+      "minecraft:coarse_dirt",
+      "minecraft:crimson_nylium",
+      "minecraft:dirt",
+      "minecraft:end_stone",
+      "minecraft:grass_block",
+      "minecraft:gravel",
+      "minecraft:ice",
+      "minecraft:lava",
+      "minecraft:mycelium",
+      "minecraft:nether_wart_block",
+      "minecraft:netherrack",
+      "minecraft:orange_terracotta",
+      "minecraft:packed_ice",
+      "minecraft:podzol",
+      "minecraft:powder_snow",
+      "minecraft:red_sand",
+      "minecraft:red_sandstone",
+      "minecraft:sand",
+      "minecraft:sandstone",
+      "minecraft:snow_block",
+      "minecraft:soul_sand",
+      "minecraft:soul_soil",
+      "minecraft:stone",
+      "minecraft:terracotta",
+      "minecraft:warped_nylium",
+      "minecraft:warped_wart_block",
+      "minecraft:water",
+      "minecraft:white_terracotta",
+  };
+  return kBlocks.find(name) != kBlocks.end();
+}
+
+// Mirrors Java 26.1 ChunkProtoTickListFix.PoorMansPalettedContainer.get(x, 0, z)
+// for a normalized `block_states` compound in section Y == 0.
+std::string_view readSectionY0BlockName(const nbt::Tag &section, int x, int z) {
+  const nbt::Tag *states = section.get("block_states");
+  if (!states || !states->isCompound())
+    return {};
+  const nbt::Tag *pal = states->get("palette");
+  if (!pal || !pal->isList())
+    return {};
+  const auto &entries = pal->asList();
+  if (entries.empty())
+    return {};
+  auto nameAt = [&](std::size_t idx) -> std::string_view {
+    if (idx >= entries.size() || !entries[idx].isCompound())
+      return {};
+    const nbt::Tag *n = entries[idx].get("Name");
+    return (n && n->isString()) ? n->asStringView() : std::string_view{};
+  };
+  if (entries.size() == 1)
+    return nameAt(0);
+  const nbt::Tag *data = states->get("data");
+  if (!data || !data->isLongArray())
+    return {};
+  const auto &longs = data->asLongs();
+  const int bits = minBitsForPalette(entries.size(), 4);
+  const int valuesPerLong = 64 / bits;
+  if (valuesPerLong <= 0)
+    return {};
+  const std::size_t index = static_cast<std::size_t>(z * 16 + x);
+  const std::size_t cellIndex = index / static_cast<std::size_t>(valuesPerLong);
+  if (cellIndex >= longs.size())
+    return {};
+  const int bitIndex =
+      static_cast<int>(index - cellIndex * static_cast<std::size_t>(valuesPerLong)) *
+      bits;
+  const std::uint64_t mask = (std::uint64_t{1} << bits) - 1ULL;
+  const std::size_t palIdx = static_cast<std::size_t>(
+      (static_cast<std::uint64_t>(longs[cellIndex]) >> bitIndex) & mask);
+  return nameAt(palIdx);
+}
+
+void addSectionPaddingEntriesV2832(nbt::Tag &chunkTag, std::string_view key) {
+  nbt::Tag *listTag = chunkTag.get(key);
+  if (!listTag || !listTag->isList())
+    return;
+  auto &existing = listTag->asList();
+  if (existing.size() == 24)
+    return;
+  std::vector<nbt::Tag> padded;
+  padded.reserve(existing.size() + 8);
+  for (int i = 0; i < 4; ++i)
+    padded.push_back(nbt::Tag::makeList(2));
+  for (auto &el : existing)
+    padded.push_back(std::move(el));
+  for (int i = 0; i < 4; ++i)
+    padded.push_back(nbt::Tag::makeList(2));
+  chunkTag.put(std::string(key), nbt::Tag::makeList(9, std::move(padded)));
+}
+
+void shiftUpgradeDataIndicesV2832(nbt::Tag &chunkTag) {
+  nbt::Tag *ud = chunkTag.get("UpgradeData");
+  if (!ud || !ud->isCompound())
+    return;
+  nbt::Tag *indices = ud->get("Indices");
+  if (!indices || !indices->isCompound())
+    return;
+  nbt::Tag shifted = nbt::Tag::makeCompound();
+  for (auto &[k, v] : indices->asCompound()) {
+    char *endPtr = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(k.c_str(), &endPtr, 10);
+    if (errno == 0 && endPtr != k.c_str() && *endPtr == '\0') {
+      shifted.put(std::to_string(parsed + 4L), std::move(v));
+    }
+  }
+  ud->put("Indices", std::move(shifted));
+}
+
+// Java 26.1 DataFixers.java:1057-1059 + ChunkHeightAndBiomeFix.java:175-398:
+// Runs ONLY for pre-2832 chunks (sourceVersion < 2832). Expands Overworld
+// height from Y=0..255 to Y=-64..319, shifts heightmaps by +64, prepends/appends
+// 4 empty section lists to PostProcessing/ToBeTicked/LiquidsToBeTicked, converts
+// legacy Palette/BlockStates + Biomes, creates blending_data & below_zero_retrogen
+// when Y=0 has bedrock, resets Status to empty for retrogen, and clears isLightOn.
+void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
+  if (!root.isCompound())
+    return;
+  nbt::Tag &c = chunkContainer(root);
+  if (!c.isCompound())
+    return;
+
+  std::string_view dimensionId = ctx.dataId;
+  std::string_view generatorId;
+  auto readContextFrom = [&](const nbt::Tag &holder) {
+    const nbt::Tag *ctxTag = holder.get("__context");
+    if (!ctxTag || !ctxTag->isCompound())
+      return;
+    if (dimensionId.empty()) {
+      if (const nbt::Tag *dimTag = ctxTag->get("dimension");
+          dimTag && dimTag->isString()) {
+        dimensionId = dimTag->asStringView();
+      }
+    }
+    if (generatorId.empty()) {
+      if (const nbt::Tag *genTag = ctxTag->get("generator");
+          genTag && genTag->isString()) {
+        generatorId = genTag->asStringView();
+      }
+    }
+  };
+  readContextFrom(root);
+  if (&c != &root)
+    readContextFrom(c);
+
+  const bool isOverworld = dimensionId.empty() ||
+                           dimensionId == "minecraft:overworld" ||
+                           dimensionId == "overworld";
+  const bool needsBlendingAndUpgrade =
+      generatorId.empty()
+          ? isOverworld
+          : (generatorId == "minecraft:noise" || generatorId == "noise");
+
+  bool hadPreExistingNegativeYPos = false;
+  if (const nbt::Tag *yp = c.get("yPos"); yp && yp->isInteger()) {
+    hadPreExistingNegativeYPos = yp->asNumber() < 0;
+  }
+
+  std::optional<std::vector<std::int32_t>> legacyBiomes;
+  if (const nbt::Tag *b = c.get("Biomes"); b && b->isIntArray()) {
+    legacyBiomes.emplace(b->asInts().begin(), b->asInts().end());
+    c.erase("Biomes");
+  }
+
+  const bool wasIncreasedHeight =
+      hadPreExistingNegativeYPos ||
+      (legacyBiomes.has_value() && legacyBiomes->size() == 1536);
+
+  std::unordered_set<std::string> blocksInChunk;
+  bool hasSectionY0 = false;
+  bool sectionY0HasBedrock = false;
+  std::array<std::uint64_t, 4> sectionY0MissingBedrock{0ULL, 0ULL, 0ULL, 0ULL};
+  int sectionY0MissingCount = 0;
+  auto processSections = [&](std::string_view key) {
+    nbt::Tag *secs = c.get(key);
+    if (!secs || !secs->isList())
+      return;
+    for (auto &sec : secs->asList()) {
+      if (!sec.isCompound())
+        continue;
+      normalizeSectionV2842(sec, legacyBiomes ? &(*legacyBiomes) : nullptr);
+      if (const nbt::Tag *bs = sec.get("block_states"); bs && bs->isCompound()) {
+        if (const nbt::Tag *pal = bs->get("palette"); pal && pal->isList()) {
+          for (const auto &entry : pal->asList()) {
+            if (entry.isCompound()) {
+              if (const nbt::Tag *n = entry.get("Name"); n && n->isString())
+                blocksInChunk.insert(ensureNamespaced(n->asStringView()));
+            }
+          }
+        }
+      }
+      if (const nbt::Tag *secY = sec.get("Y");
+          secY && secY->isInteger() && secY->asNumber() == 0) {
+        hasSectionY0 = true;
+        sectionY0HasBedrock = false;
+        sectionY0MissingBedrock = {0ULL, 0ULL, 0ULL, 0ULL};
+        sectionY0MissingCount = 0;
+        for (int z = 0; z < 16; ++z) {
+          for (int x = 0; x < 16; ++x) {
+            const std::string_view blockName =
+                readSectionY0BlockName(sec, x, z);
+            if (blockName == "minecraft:bedrock") {
+              sectionY0HasBedrock = true;
+            } else if (blockName == "minecraft:air") {
+              const std::size_t bit = static_cast<std::size_t>(z * 16 + x);
+              sectionY0MissingBedrock[bit / 64] |=
+                  (std::uint64_t{1} << (bit % 64));
+              ++sectionY0MissingCount;
+            }
+          }
+        }
+      }
+    }
+  };
+  processSections("Sections");
+  processSections("sections");
+
+  if (!c.contains("Status")) {
+    const nbt::Tag *tp = c.get("TerrainPopulated");
+    const bool populated =
+        !tp || (tp->isInteger() && tp->asNumber() != 0);
+    if (populated && (c.contains("Sections") || c.contains("sections")))
+      c.put("Status", nbt::Tag::makeString("full"));
+  }
+
+  if (!c.contains("yPos"))
+    c.put("yPos", nbt::Tag::makeInt(isOverworld ? -4 : 0));
+
+  if (isOverworld) {
+    // ChunkHeightAndBiomeFix.predictChunkStatusBeforeSurface (lines 188-207)
+    if (const nbt::Tag *st = c.get("Status"); st && st->isString()) {
+      const std::string status = stripNamespaceLower(st->asStringView());
+      if (!isStatusAtOrAfterSurface(status)) {
+        blocksInChunk.erase("minecraft:air");
+        const bool hasNonAirBlocks = !blocksInChunk.empty();
+        bool hasFeatureBlocks = false;
+        for (const std::string &blk : blocksInChunk) {
+          if (!isBlockBeforeFeatureStatus(blk)) {
+            hasFeatureBlocks = true;
+            break;
+          }
+        }
+        if (hasFeatureBlocks) {
+          c.put("Status", nbt::Tag::makeString("liquid_carvers"));
+        } else if (status == "noise" || hasNonAirBlocks) {
+          c.put("Status", nbt::Tag::makeString("noise"));
+        } else if (status == "biomes") {
+          c.put("Status", nbt::Tag::makeString("structure_references"));
+        }
+      }
+    }
+  }
+
+  if (!isOverworld || wasIncreasedHeight)
+    return;
+
+  // Normalize any legacy heightmap key names (e.g. LIQUID/RAIN) before applying
+  // the DV 2832 +64 heightmap shift (ChunkHeightAndBiomeFix.java:370-398).
+  fixChunkHeightmapRenamingV1484(root, ctx);
+  if (nbt::Tag *hm = c.get("Heightmaps"); hm && hm->isCompound()) {
+    static constexpr std::array<std::string_view, 7> kHeightmapTypes = {
+        "WORLD_SURFACE_WG",
+        "WORLD_SURFACE",
+        "WORLD_SURFACE_IGNORE_SNOW",
+        "OCEAN_FLOOR_WG",
+        "OCEAN_FLOOR",
+        "MOTION_BLOCKING",
+        "MOTION_BLOCKING_NO_LEAVES",
+    };
+    for (std::string_view hmKey : kHeightmapTypes) {
+      nbt::Tag *entry = hm->get(hmKey);
+      if (!entry || !entry->isLongArray())
+        continue;
+      for (std::int64_t &rawWord : entry->asLongs()) {
+        const std::uint64_t value = static_cast<std::uint64_t>(rawWord);
+        std::uint64_t newValue = 0;
+        for (int bitIndex = 0; bitIndex + 9 <= 64; bitIndex += 9) {
+          const std::uint64_t oldHeight = (value >> bitIndex) & 511ULL;
+          const std::uint64_t newHeight =
+              oldHeight == 0ULL
+                  ? 0ULL
+                  : std::min<std::uint64_t>(oldHeight + 64ULL, 511ULL);
+          newValue |= (newHeight << bitIndex);
+        }
+        rawWord = static_cast<std::int64_t>(newValue);
+      }
+    }
+  }
+
+  // Prepend 4 empty section lists (minSectionY = -4) and append 4 empty lists
+  // (ChunkHeightAndBiomeFix.java:264-266, 354-368).
+  addSectionPaddingEntriesV2832(c, "LiquidsToBeTicked");
+  addSectionPaddingEntriesV2832(c, "PostProcessing");
+  addSectionPaddingEntriesV2832(c, "ToBeTicked");
+  shiftUpgradeDataIndicesV2832(c);
+
+  if (!needsBlendingAndUpgrade)
+    return;
+
+  // ChunkHeightAndBiomeFix.java:272-320: blending_data, below_zero_retrogen,
+  // Status reset, and isLightOn clearing.
+  const nbt::Tag *statusTag = c.get("Status");
+  if (!statusTag || !statusTag->isString())
+    return;
+  const std::string lastStatus = stripNamespaceLower(statusTag->asStringView());
+  if (lastStatus.empty() || lastStatus == "empty")
+    return;
+
+  nbt::Tag blending = nbt::Tag::makeCompound();
+  blending.put("old_noise",
+               nbt::Tag::makeByte(isStatusAtOrAfterNoise(lastStatus) ? 1 : 0));
+  c.put("blending_data", std::move(blending));
+
+  if (hasSectionY0) {
+    const bool hasAnyBedrock = (lastStatus == "noise") || sectionY0HasBedrock;
+    if (hasAnyBedrock && sectionY0MissingCount != 256) {
+      std::size_t longCount = 4;
+      while (longCount > 0 && sectionY0MissingBedrock[longCount - 1] == 0ULL)
+        --longCount;
+      std::vector<std::int64_t> missingLongs;
+      missingLongs.reserve(longCount);
+      for (std::size_t i = 0; i < longCount; ++i)
+        missingLongs.push_back(
+            static_cast<std::int64_t>(sectionY0MissingBedrock[i]));
+
+      const std::string targetStatus =
+          (lastStatus == "full") ? "heightmaps" : lastStatus;
+      nbt::Tag bzr = nbt::Tag::makeCompound();
+      bzr.put("target_status", nbt::Tag::makeString(targetStatus));
+      bzr.put("missing_bedrock",
+              nbt::Tag::makeLongArray(std::move(missingLongs)));
+      c.put("below_zero_retrogen", std::move(bzr));
+      c.put("Status", nbt::Tag::makeString("empty"));
+    }
+    c.put("isLightOn", nbt::Tag::makeByte(0));
+  }
+}
+
 void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
   if (!root.isCompound())
     return;
@@ -2082,10 +2449,6 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
         root.put(k, std::move(v));
     }
   }
-
-  fixChunkFlatteningPrepV1451(root, ctx);
-  fixChunkHeightmapRenamingV1484(root, ctx);
-  fixChunkBitStoragePaddingV2529(root, ctx);
 
   auto moveKey = [&](std::string_view from, std::string_view to) {
     if (nbt::Tag *src = root.get(from)) {
@@ -2123,12 +2486,27 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
                            dimensionId == "minecraft:overworld" ||
                            dimensionId == "overworld";
 
-  bool hadPreExistingNegativeYPos = false;
-  if (const nbt::Tag *yp = root.get("yPos"); yp && yp->isInteger()) {
-    hadPreExistingNegativeYPos = yp->asNumber() < 0;
+  // Java 26.1 ChunkProtoTickListFix (v2841) computes yPos from lowest section Y.
+  if (!root.contains("yPos")) {
+    int lowestSectionY = 0;
+    bool hasNegativeSection = false;
+    if (const nbt::Tag *secs = root.get("sections"); secs && secs->isList()) {
+      for (const auto &sec : secs->asList()) {
+        if (!sec.isCompound())
+          continue;
+        if (const nbt::Tag *sy = sec.get("Y"); sy && sy->isInteger()) {
+          const int y = static_cast<int>(sy->asNumber());
+          if (y < lowestSectionY) {
+            lowestSectionY = y;
+            hasNegativeSection = true;
+          }
+        }
+      }
+    }
+    root.put("yPos",
+             nbt::Tag::makeInt(hasNegativeSection ? lowestSectionY
+                                                  : (isOverworld ? -4 : 0)));
   }
-  if (!root.contains("yPos"))
-    root.put("yPos", nbt::Tag::makeInt(isOverworld ? -4 : 0));
 
   if (nbt::Tag *st = root.get("Status"); st && st->isString()) {
     root.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
@@ -2145,45 +2523,6 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
   if (const nbt::Tag *b = root.get("Biomes"); b && b->isIntArray()) {
     legacyBiomes.emplace(b->asInts().begin(), b->asInts().end());
     root.erase("Biomes");
-  }
-
-  // Java 26.1 ChunkHeightAndBiomeFix.java:250-268,370-398:
-  // When upgrading a pre-2842 Overworld chunk whose minY expands from 0 to -64
-  // (i.e. not already increased-height with 1536 biomes / negative yPos),
-  // shift every nonzero 9-bit heightmap entry by +64 (clamped to 511).
-  const bool wasIncreasedHeight =
-      hadPreExistingNegativeYPos ||
-      (legacyBiomes.has_value() && legacyBiomes->size() == 1536);
-  if (isOverworld && !wasIncreasedHeight) {
-    if (nbt::Tag *hm = root.get("Heightmaps"); hm && hm->isCompound()) {
-      static constexpr std::array<std::string_view, 7> kHeightmapTypes = {
-          "WORLD_SURFACE_WG",
-          "WORLD_SURFACE",
-          "WORLD_SURFACE_IGNORE_SNOW",
-          "OCEAN_FLOOR_WG",
-          "OCEAN_FLOOR",
-          "MOTION_BLOCKING",
-          "MOTION_BLOCKING_NO_LEAVES",
-      };
-      for (std::string_view hmKey : kHeightmapTypes) {
-        nbt::Tag *entry = hm->get(hmKey);
-        if (!entry || !entry->isLongArray())
-          continue;
-        for (std::int64_t &rawWord : entry->asLongs()) {
-          const std::uint64_t value = static_cast<std::uint64_t>(rawWord);
-          std::uint64_t newValue = 0;
-          for (int bitIndex = 0; bitIndex + 9 <= 64; bitIndex += 9) {
-            const std::uint64_t oldHeight = (value >> bitIndex) & 511ULL;
-            const std::uint64_t newHeight =
-                oldHeight == 0ULL
-                    ? 0ULL
-                    : std::min<std::uint64_t>(oldHeight + 64ULL, 511ULL);
-            newValue |= (newHeight << bitIndex);
-          }
-          rawWord = static_cast<std::int64_t>(newValue);
-        }
-      }
-    }
   }
 
   if (nbt::Tag *secs = root.get("sections"); secs && secs->isList()) {
@@ -2204,9 +2543,50 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
   }
 }
 
+void fixRemapChunkStatusV3450(nbt::Tag &root, const FixContext &) {
+  if (!root.isCompound())
+    return;
+  auto remap = [](nbt::Tag &holder, std::string_view key) {
+    if (const nbt::Tag *st = holder.get(key); st && st->isString()) {
+      const std::string ns = ensureNamespaced(st->asStringView());
+      if (ns == "minecraft:liquid_carvers") {
+        holder.put(std::string(key), nbt::Tag::makeString("minecraft:carvers"));
+      } else if (ns == "minecraft:heightmaps") {
+        holder.put(std::string(key), nbt::Tag::makeString("minecraft:spawn"));
+      } else {
+        holder.put(std::string(key), nbt::Tag::makeString(ns));
+      }
+    }
+  };
+  remap(root, "Status");
+  if (nbt::Tag *bzr = root.get("below_zero_retrogen"); bzr && bzr->isCompound())
+    remap(*bzr, "target_status");
+}
+
+// Java 26.1 ChunkDeleteLightFix.java:15-22 (registered at v3451 and v4537).
+void fixChunkDeleteLight(nbt::Tag &root, const FixContext &) {
+  if (!root.isCompound())
+    return;
+  root.erase("isLightOn");
+  if (nbt::Tag *secs = root.get("sections"); secs && secs->isList()) {
+    for (auto &sec : secs->asList()) {
+      if (sec.isCompound()) {
+        sec.erase("BlockLight");
+        sec.erase("SkyLight");
+      }
+    }
+  }
+}
+
 void fixChunkStatusNamespaceV3463(nbt::Tag &root, const FixContext &) {
   if (const nbt::Tag *st = root.get("Status"); st && st->isString())
     root.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
+  if (nbt::Tag *bzr = root.get("below_zero_retrogen"); bzr && bzr->isCompound()) {
+    if (const nbt::Tag *ts = bzr->get("target_status"); ts && ts->isString()) {
+      bzr->put("target_status",
+               nbt::Tag::makeString(normalizeLegacyStatus(ts->asStringView())));
+    }
+  }
 }
 
 void fixChunkNestedAndTicksV4786(nbt::Tag &root, const FixContext &ctx) {
@@ -2445,6 +2825,27 @@ void fixSavedDataSchemaV4786(nbt::Tag &root, const FixContext &ctx) {
       data->put("salt", nbt::Tag::makeInt(0));
     if (!data->contains("sequences"))
       data->put("sequences", nbt::Tag::makeCompound());
+  } else if (id == "scheduled_events") {
+    if (nbt::Tag *events = data->get("events"); events && events->isList()) {
+      for (nbt::Tag &ev : events->asList()) {
+        if (!ev.isCompound())
+          continue;
+        renameCompoundKeyIfAbsent(ev, "Name", "id");
+        renameCompoundKeyIfAbsent(ev, "TriggerTime", "trigger_time");
+        renameCompoundKeyIfAbsent(ev, "Callback", "callback");
+        if (nbt::Tag *cb = ev.get("callback"); cb && cb->isCompound()) {
+          renameCompoundKeyIfAbsent(*cb, "Type", "type");
+          renameCompoundKeyIfAbsent(*cb, "Name", "id");
+          if (const nbt::Tag *ct = cb->get("type"); ct && ct->isString()) {
+            const std::string_view tv = ct->asStringView();
+            if (tv == "function")
+              cb->put("type", nbt::Tag::makeString("minecraft:function"));
+            else if (tv == "function_tag")
+              cb->put("type", nbt::Tag::makeString("minecraft:function_tag"));
+          }
+        }
+      }
+    }
   }
 }
 
@@ -2486,10 +2887,18 @@ DataFixer DataFixer::createDefault() {
                   fixChunkStatusPre118V1911});
   df.registerFix({2529, FixDomain::Chunk, "BitStoragePaddingFix",
                   fixChunkBitStoragePaddingV2529});
+  df.registerFix({2832, FixDomain::Chunk, "ChunkHeightAndBiomeFix",
+                  fixChunkHeightAndBiomeV2832});
   df.registerFix({2842, FixDomain::Chunk, "ChunkUnwrapLevelAndBiomeFix",
                   fixChunkUnwrapAndFlattenV2842});
+  df.registerFix({3450, FixDomain::Chunk, "RemapChunkStatusFixV3450",
+                  fixRemapChunkStatusV3450});
+  df.registerFix({3451, FixDomain::Chunk, "ChunkDeleteLightFixV3451",
+                  fixChunkDeleteLight});
   df.registerFix({3463, FixDomain::Chunk, "RemapChunkStatusFix",
                   fixChunkStatusNamespaceV3463});
+  df.registerFix({4537, FixDomain::Chunk, "ChunkDeleteLightFixV4537",
+                  fixChunkDeleteLight});
   df.registerFix({4786, FixDomain::Chunk, "ChunkNestedEntitiesBlockEntitiesTicks",
                   fixChunkNestedAndTicksV4786});
 
@@ -2552,31 +2961,40 @@ std::optional<std::int32_t> DataFixer::extractDataVersion(const nbt::Tag &root,
                                                           FixDomain domain) {
   if (!root.isCompound())
     return std::nullopt;
+  auto readNumericVersion = [](const nbt::Tag *dv) -> std::optional<std::int32_t> {
+    if (!dv)
+      return std::nullopt;
+    std::int64_t val = 0;
+    if (dv->isInteger()) {
+      val = dv->asNumber();
+    } else if (dv->isFloat() || dv->isDouble()) {
+      const double real = dv->asReal();
+      if (!std::isfinite(real) || real < 0.0 ||
+          real > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
+        return std::nullopt;
+      }
+      val = static_cast<std::int64_t>(std::floor(real));
+    } else {
+      return std::nullopt;
+    }
+    if (val < 0 || val > std::numeric_limits<std::int32_t>::max())
+      return std::nullopt;
+    return static_cast<std::int32_t>(val);
+  };
+
   if (domain == FixDomain::LevelDat) {
     const nbt::Tag *data = root.get("Data");
     if (!data || !data->isCompound())
       return std::nullopt;
-    if (const nbt::Tag *dv = data->get("DataVersion")) {
-      if (!dv->isInteger())
-        return std::nullopt;
-      const std::int64_t val = dv->asNumber();
-      if (val < 0 || val > std::numeric_limits<std::int32_t>::max())
-        return std::nullopt;
-      return static_cast<std::int32_t>(val);
-    }
+    if (const nbt::Tag *dv = data->get("DataVersion"))
+      return readNumericVersion(dv);
     if (data->contains("Time") || data->contains("LevelName"))
       return 0;
     return std::nullopt;
   }
 
-  if (const nbt::Tag *dv = root.get("DataVersion")) {
-    if (!dv->isInteger())
-      return std::nullopt;
-    const std::int64_t val = dv->asNumber();
-    if (val < 0 || val > std::numeric_limits<std::int32_t>::max())
-      return std::nullopt;
-    return static_cast<std::int32_t>(val);
-  }
+  if (const nbt::Tag *dv = root.get("DataVersion"))
+    return readNumericVersion(dv);
   if (domain == FixDomain::Chunk && root.get("Level") != nullptr &&
       root.get("Level")->isCompound()) {
     return 0;

@@ -5,6 +5,7 @@
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1078,6 +1079,16 @@ bool setStructureStart(tuff::BaseChunk &chunk, StructureStart start) {
   const std::string id = start.structureId;
   if (id.empty())
     return false;
+  // 对齐 Java 26.1 `ProtoChunk.setStartForStructure` (lines 208-219)：
+  // 升级中的旧区块丢弃包围盒超出 `generationMinY..generationMaxY` ([-64, -1]) 的结构起点。
+  if (chunk.isProtoChunk()) {
+    const auto &proto = static_cast<const ProtoChunk &>(chunk);
+    if (proto.isUpgrading()) {
+      const BoundingBox bb = start.calculateBoundingBox();
+      if (bb.minY < proto.generationMinY() || bb.maxY >= proto.generationMaxY())
+        return false;
+    }
+  }
   // 原版 setStartForStructure 以 Structure 对象为键；本实现以资源 ID 为键，两者一一对应。
   chunkStructureData(chunk).starts[id] = std::move(start);
   return true;
@@ -1449,10 +1460,13 @@ nbt::Tag encodeChunkStructureDataTag(
           addField(child, "TuffAirOnly", nbt::Tag::makeByte(1));
         if (piece.ignoreEntities)
           addField(child, "TuffIgnoreEnt", nbt::Tag::makeByte(1));
-        if (piece.cachedHeightPosition >= 0 ||
+        if (piece.hasCachedHeightPosition || piece.cachedHeightPosition >= 0 ||
             (piece.proceduralType == ProceduralPieceType::Shipwreck &&
              (piece.flags & 2u) != 0u)) {
           addField(child, "TuffCachedH", makeInt(piece.cachedHeightPosition));
+        }
+        if (piece.hasCachedHeightPosition) {
+          addField(child, "TuffHasCachedH", nbt::Tag::makeByte(1));
         }
         if (piece.kind == StructurePiece::Kind::SimpleBoxFill) {
           addField(child, "TuffFillBlock",
@@ -1719,6 +1733,10 @@ ChunkStructureData decodeChunkStructureDataTag(const nbt::Tag &structuresTag) {
             piece.ignoreEntities = ie->asNumber() != 0;
           if (const nbt::Tag *ch = child.get("TuffCachedH"); ch && ch->isInt())
             piece.cachedHeightPosition = static_cast<int>(ch->asNumber());
+          if (const nbt::Tag *hch = child.get("TuffHasCachedH");
+              hch && hch->isInteger()) {
+            piece.hasCachedHeightPosition = (hch->asNumber() != 0);
+          }
           if (const nbt::Tag *fb = child.get("TuffFillBlock")) {
             if (auto decoded = codec::NbtCodec<BlockState>::decode(*fb))
               piece.fillBlock = decoded.value();

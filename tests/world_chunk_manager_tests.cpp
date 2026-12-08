@@ -6092,6 +6092,274 @@ void testAutoSaveOffPausesNormalSavesAndUnloadsWhileAllowingForcedSave() {
   }
 }
 
+void testDirectFullGeneratedChunkBlendingDataSurvivesSaveAndReload() {
+  // S4A-P0-2: Direct-encode generated chunk carrying BlendingData must persist
+  // `blending_data` through WorldChunkManager::scheduleSave and reload intact.
+  class BlendingGen final : public worldgen::ChunkGenerator {
+  public:
+    int minY() const noexcept override { return -64; }
+    int height() const noexcept override { return 384; }
+    void fillFromNoise(worldgen::WorldGenRegion &,
+                       worldgen::ProtoChunk &chunk,
+                       std::int64_t) override {
+      const int bx = chunk.pos().x << 4;
+      const int bz = chunk.pos().z << 4;
+      chunk.setBlockState(bx, 0, bz, Blocks::STONE.defaultState(), 3);
+      auto bd = std::make_shared<worldgen::BlendingData>(-4, 24);
+      bd->heights.fill(63.0);
+      bd->heights[0] = 71.5;
+      chunk.setBlendingDataRaw(std::move(bd));
+    }
+  };
+  auto store = std::make_shared<FakeStore>();
+  auto gen = std::make_shared<BlendingGen>();
+  const ChunkTicketPos pos{7, -2};
+  {
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 4, knownEmptyEntityData, {}, gen);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+            "S4A-P0-2: direct generated blending chunk installs");
+    const WorldChunk *wc = nullptr;
+    (void)world.isLoaded(Pos{pos.x * 16, 0, pos.z * 16}, wc);
+    require(wc != nullptr && wc->hasBlendingData(),
+            "S4A-P0-2: live installed WorldChunk carries BlendingData");
+    require(manager.close().complete, "S4A-P0-2: direct generator manager closes");
+  }
+  const auto persisted = store->latestPayload(pos);
+  require(persisted.has_value(), "S4A-P0-2: direct generated chunk saved to store");
+  const DecodedChunk decoded = decodeChunkNbt(*persisted);
+  require(decoded.status == DecodeStatus::Ok &&
+              decoded.blendingDataTag.has_value(),
+          "S4A-P0-2: saved Full NBT contains blending_data");
+  {
+    World world2(-64, 320);
+    WorldChunkManager manager2(world2, store, 2, 4, knownEmptyEntityData);
+    manager2.setForced(pos, true);
+    require(waitManager(manager2, [&] { return world2.isChunkLoaded(pos.x, pos.z); }),
+            "S4A-P0-2: saved blending chunk reloads");
+    const WorldChunk *wc2 = nullptr;
+    (void)world2.isLoaded(Pos{pos.x * 16, 0, pos.z * 16}, wc2);
+    require(wc2 != nullptr && wc2->hasBlendingData(),
+            "S4A-P0-2: reloaded WorldChunk preserves BlendingData");
+    const auto *bd2 = static_cast<const worldgen::BlendingData *>(
+        wc2->blendingDataRaw().get());
+    require(bd2 != nullptr && bd2->minSectionY == -4 &&
+                bd2->sectionCount == 24 && bd2->heights[0] == 71.5,
+            "S4A-P0-2: reloaded BlendingData matches original heights");
+    require(manager2.close().complete, "S4A-P0-2: reload manager closes");
+  }
+}
+
+void testPrepareTickingChunkTriggersOnLoadingLevelWithoutSimulationOrEntityData() {
+  // S4A-P1-8 + S4C-P1-2 + S4D-P1-3: prepareTickingChunk (postProcessGeneration
+  // + startTickingChunk) triggers on loading-ticket promotion to BLOCK_TICKING
+  // (loadingLevel <= 32 + 3x3 Full ring), completely independent of simulation
+  // level and entityDataReady; tick execution remains separately gated!
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos center{40, 0};
+  const ChunkTicketPos east{41, 0};
+  seedNeighborhood(store, center, 1);
+
+  {
+    nbt::RootTag root;
+    root.name = "Level";
+    root.value = nbt::Tag::makeCompound();
+    add(root.value, "DataVersion", number(3, 4786));
+    add(root.value, "xPos", number(3, center.x));
+    add(root.value, "zPos", number(3, center.z));
+    add(root.value, "Status", string("minecraft:full"));
+    add(root.value, "isLightOn", number(1, 1));
+
+    nbt::Tag airP = nbt::Tag::makeCompound();
+    add(airP, "Name", string("minecraft:air"));
+    nbt::Tag stoneP = nbt::Tag::makeCompound();
+    add(stoneP, "Name", string("minecraft:stone"));
+    nbt::Tag waterP = nbt::Tag::makeCompound();
+    add(waterP, "Name", string("minecraft:water"));
+    nbt::Tag fenceP = nbt::Tag::makeCompound();
+    add(fenceP, "Name", string("minecraft:oak_fence"));
+
+    std::vector<std::uint16_t> cells(4096, 0);
+    for (int z = 0; z < 16; ++z)
+      for (int x = 0; x < 16; ++x)
+        cells[(0 << 8) | (z << 4) | x] = 1;
+    cells[(1 << 8) | (8 << 4) | 8] = 2;  // water source at (cx*16+8, 1, 8)
+    cells[(1 << 8) | (5 << 4) | 15] = 3; // border oak_fence at (cx*16+15, 1, 5)
+
+    nbt::Tag states = nbt::Tag::makeCompound();
+    add(states, "palette",
+        list(10, {std::move(airP), std::move(stoneP), std::move(waterP),
+                  std::move(fenceP)}));
+    add(states, "data", nbt::Tag::makeLongArray(packedCells(cells, 4)));
+    nbt::Tag section = nbt::Tag::makeCompound();
+    add(section, "Y", number(1, 0));
+    add(section, "block_states", std::move(states));
+    add(root.value, "sections", list(10, {std::move(section)}));
+
+    std::vector<nbt::Tag> postOuter;
+    for (int s = 0; s < 24; ++s) {
+      if (s == 4) {
+        postOuter.push_back(list(
+            2, {nbt::Tag::makeShort(
+                    worldgen::ProtoChunk::packOffsetCoordinates(8, 1, 8)),
+                nbt::Tag::makeShort(
+                    worldgen::ProtoChunk::packOffsetCoordinates(15, 1, 5))}));
+      } else {
+        postOuter.push_back(nbt::Tag::makeList(0));
+      }
+    }
+    add(root.value, "PostProcessing", list(9, std::move(postOuter)));
+    add(root.value, "block_ticks",
+        list(10, {savedTickTag("minecraft:stone",
+                               {center.x * 16 + 2, 0, center.z * 16 + 2}, 5, 0)}));
+    add(root.value, "fluid_ticks",
+        list(10, {savedTickTag("minecraft:water",
+                               {center.x * 16 + 3, 0, center.z * 16 + 3}, 7, 0)}));
+    store->setPayload(center, nbt::writeRoot(root));
+  }
+  store->setPayload(east, makeChunkNbt(east));
+
+  auto unavailableEntities = [](const ChunkTicketPos &) {
+    return EntityChunkDataResult{EntityChunkDataResult::Status::Unavailable,
+                                 "unavailable entity probe"};
+  };
+
+  World world(-64, 320);
+  world.setGameTime(300);
+  WorldChunkManager manager(world, store, 3, 2, unavailableEntities);
+  // Add a loading-only ticket at level 32 (BlockTickingLevel) on center:
+  // propagates level 33 (Full) to the 3x3 ring without adding any simulation
+  // ticket, while entityDataReady is false!
+  const Ticket loadingOnly(ticket_types::PlayerLoading,
+                           ticket_levels::BlockTickingLevel);
+  const std::array<TicketOperation, 1> addLoading{
+      TicketOperation::add(center, loadingOnly)};
+  manager.applyTicketUpdate(
+      manager.ticketSources().tickets().applyBatch(addLoading));
+
+  require(waitManager(manager, [&] {
+            return manager.tickReadiness(center).blockTickPrepared;
+          }),
+          "loading-only level 32 + 3x3 Full ring promotes blockTickPrepared");
+  const ChunkTickReadiness readiness = manager.tickReadiness(center);
+  require(readiness.blockTickPrepared && !readiness.blockTicking &&
+              !readiness.entityDataReady &&
+              readiness.simulationLevel > ticket_levels::BlockTickingLevel,
+          "blockTickPrepared is independent of simulationLevel and entityDataReady");
+  require(world.getBlock({center.x * 16 + 15, 1, 5}).getView("east") == "true",
+          "postProcessGeneration connects border fence on loading-ticket promotion");
+  require(world.getBlock({center.x * 16 + 9, 1, 8}).is(Blocks::WATER),
+          "postProcessGeneration spreads water on loading-ticket promotion");
+  const ChunkTickSnapshot unpacked = world.snapshotChunkTicks(center.x, center.z);
+  require(unpacked.blockTicks.size() == 1 &&
+              unpacked.blockTicks[0].trigger == 305,
+          "startTickingChunk unpacks saved block tick relative to gameTime=300");
+  bool foundSavedFluid = false;
+  for (const auto &[ft, fref] : unpacked.fluidTicks) {
+    if (ft.pos == (Pos{center.x * 16 + 3, 0, center.z * 16 + 3}) &&
+        ft.trigger == 307) {
+      foundSavedFluid = true;
+    }
+  }
+  require(foundSavedFluid,
+          "startTickingChunk unpacks saved fluid tick relative to gameTime=300");
+
+  // Execution remains gated while !blockTicking: advancing past trigger=305
+  // must NOT execute the unpacked block tick!
+  for (int i = 0; i < 10; ++i)
+    manager.serverTick(true, true);
+  require(world.hasScheduledTick({center.x * 16 + 2, 0, center.z * 16 + 2},
+                                 BlockRef(Blocks::STONE)),
+          "tick execution remains gated while blockTicking is false");
+  require(manager.close().complete, "loading-driven prepareTickingChunk closes");
+}
+
+void testPendingSavedTicksReserveDeduplicationKeysBeforeUnpack() {
+  // Track 4-D P1 (LevelChunkTicks.java:27-32, 54-71, 108-118):
+  // Pending saved ticks reserve (pos, type) keys in ticksPerPosition on chunk
+  // install so hasScheduledTick/hasFluidTick return true and duplicate live
+  // scheduling is suppressed before startTickingChunk unpacks them.
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos center{46, 0};
+  const ChunkTicketPos missing{47, 1};
+  seedNeighborhood(store, center, 1);
+  store->setPayload(center, makeSavedTickChunkNbt(center));
+  store->erasePayload(missing);
+
+  const Pos savedBlockPos{center.x * 16, 0, center.z * 16};
+  const Pos savedFluidPos{center.x * 16 + 2, 0, center.z * 16};
+  const Pos distinctBlockPos{center.x * 16 + 5, 0, center.z * 16};
+  const BlockRef stoneRef(Blocks::STONE);
+  const FluidRef waterRef = Fluids::water();
+
+  {
+    World world(-64, 320);
+    world.setGameTime(100);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z) &&
+                     !manager.tickReadiness(center).blockTickPrepared;
+            }),
+            "pending-reservation chunk installs at Full before prepareTickingChunk");
+    require(world.chunkTickCount(center.x, center.z) == 0,
+            "pending saved ticks are not unpacked into live heap yet");
+    require(world.hasScheduledTick(savedBlockPos, stoneRef),
+            "hasScheduledTick returns true for pending saved block tick");
+    require(world.hasFluidTick(savedFluidPos, waterRef),
+            "hasFluidTick returns true for pending saved fluid tick");
+
+    // Duplicate live scheduling for reserved keys must be suppressed!
+    require(!world.scheduleTick(
+                ScheduledTick{savedBlockPos, stoneRef, 102, 0, 99}),
+            "duplicate live block tick is suppressed by pending saved reservation");
+    require(!world.scheduleFluidTick(
+                ScheduledTick{savedFluidPos, BlockRef{}, 102, 0, 100}, waterRef),
+            "duplicate live fluid tick is suppressed by pending saved reservation");
+    require(world.chunkTickCount(center.x, center.z) == 0,
+            "suppressed duplicates did not enter live tick heaps");
+
+    // Non-colliding live tick in the same chunk still schedules normally.
+    require(world.scheduleTick(
+                ScheduledTick{distinctBlockPos, stoneRef, 109, 0, 101}),
+            "distinct live block tick schedules alongside pending reservations");
+    require(world.chunkTickCount(center.x, center.z) == 1,
+            "only the distinct live tick entered the live heap");
+
+    // Unload before unpack: reservations must clean up cleanly with the container.
+    manager.setForced(center, false);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(center.x, center.z);
+            }),
+            "chunk with pending tick reservations evicts cleanly");
+    require(!world.hasScheduledTick(savedBlockPos, stoneRef) &&
+                !world.hasFluidTick(savedFluidPos, waterRef),
+            "eviction clears pending saved tick reservations");
+    require(manager.close().complete, "pending-reservation phase 1 closes");
+  }
+
+  // Phase 2: Complete 3x3 ring -> startTickingChunk unpacks ALL original saved
+  // ticks (including duplicates in the saved list) via unchecked insertion!
+  store->setPayload(missing, makeChunkNbt(missing));
+  {
+    World world(-64, 320);
+    world.setGameTime(200);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return manager.tickReadiness(center).blockTickPrepared;
+            }),
+            "pending-reservation phase 2 triggers prepareTickingChunk");
+    const ChunkTickSnapshot snap = world.snapshotChunkTicks(center.x, center.z);
+    // 3 original saved block ticks (including duplicate pair at savedBlockPos)
+    // + 1 distinct live block tick saved in phase 1 = 4 block ticks, 1 fluid tick!
+    require(snap.blockTicks.size() == 4 && snap.fluidTicks.size() == 1,
+            "startTickingChunk unpacks all original saved ticks past their own reservations");
+    require(manager.close().complete, "pending-reservation phase 2 closes");
+  }
+}
+
 } // namespace
 
 
@@ -6805,6 +7073,9 @@ int main(int argc, char **argv) {
     testDiskLoadedChunkPreservesValidHeightmapsAndRebuildsOnlyMissing();
     testSavedTickDelaysStayRelativeUntilFirstBlockTicking();
     testAutoSaveOffPausesNormalSavesAndUnloadsWhileAllowingForcedSave();
+    testDirectFullGeneratedChunkBlendingDataSurvivesSaveAndReload();
+    testPrepareTickingChunkTriggersOnLoadingLevelWithoutSimulationOrEntityData();
+    testPendingSavedTicksReserveDeduplicationKeysBeforeUnpack();
     if (argc >= 5)
       testRealMovingPistonLifecycle(argv[4], scratch);
     if (argc == 6) {

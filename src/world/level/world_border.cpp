@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
+#include <string_view>
 
 namespace tuff {
 namespace {
@@ -68,7 +70,25 @@ WorldBorder::WorldBorder(const Settings &settings)
 
 WorldBorder WorldBorder::load(const std::filesystem::path &path) {
   WorldBorder border;
-  border.loadFile(path);
+  try {
+    (void)border.loadFile(path);
+  } catch (const nbt::Error &ex) {
+    // Keep explicit rejection for future DataVersion files; recover to default
+    // border on corrupt/unreadable nonessential world_border.dat (Java 26.1
+    // SavedDataStorage.readSavedData logs and returns null -> default border).
+    const std::string_view msg = ex.what();
+    if (msg.find("unsupported SavedData DataVersion") !=
+        std::string_view::npos) {
+      throw;
+    }
+    std::cerr << "Error loading saved data " << path << ": " << ex.what()
+              << '\n';
+    return WorldBorder{};
+  } catch (const std::exception &ex) {
+    std::cerr << "Error loading saved data " << path << ": " << ex.what()
+              << '\n';
+    return WorldBorder{};
+  }
   return border;
 }
 
@@ -410,8 +430,15 @@ void WorldBorder::loadFromLevelData(const nbt::Tag &dataTag) {
 
 void WorldBorder::loadFromDocument(const nbt::RootTag &root) {
   const nbt::Tag *data = root.value.get("data");
-  if (!data || !data->isCompound())
-    throw nbt::Error("world_border SavedData data root is missing");
+  if (!data || !data->isCompound()) {
+    std::cerr << "Error loading saved data world_border: missing or invalid "
+                 "'data' compound; using default world border\n";
+    suppressObserver_ = true;
+    applySettings(Settings{}, 0);
+    suppressObserver_ = false;
+    clearDirty();
+    return;
+  }
   loadNbt(*data);
 }
 

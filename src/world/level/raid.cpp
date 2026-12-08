@@ -160,29 +160,6 @@ float floatField(const nbt::Tag &compound, std::string_view a,
   return fallback;
 }
 
-bool poiSectionHasOccupiedVillage(const PoiStorage &pois, int chunkX,
-                                  int sectionY, int chunkZ) noexcept {
-  const int secIdx = sectionY - pois.minSectionY();
-  if (secIdx < 0 || secIdx >= pois.sectionCount())
-    return false;
-  const PoiChunkColumn *col = pois.findColumn(chunkX, chunkZ);
-  if (!col)
-    return false;
-  if (!col->hasCandidateSection(kVillagePoiMask, secIdx)) {
-    return false;
-  }
-  const PoiSection *sec = col->sectionAt(secIdx);
-  if (!sec)
-    return false;
-  for (const PackedPoiEntry entry : sec->entries) {
-    if ((poiTypeMask(entry.type()) & kVillagePoiMask) != 0 &&
-        PoiSection::matchesOccupancy(entry, PoiOccupancy::IsOccupied)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 } // namespace
 
 // ===========================================================================
@@ -1033,22 +1010,11 @@ bool Raids::isCloseToVillage(const World &world, Pos pos,
                              int sectionDistance) {
   if (sectionDistance < 0 || sectionDistance > 6)
     return false;
-  const int sx = pos.x >> 4;
-  const int sy = pos.y >> 4;
-  const int sz = pos.z >> 4;
-  const PoiStorage &pois = world.pois();
-  const int minSy = pois.minSectionY();
-  const int maxSy = minSy + pois.sectionCount() - 1;
-  for (int cx = sx - sectionDistance; cx <= sx + sectionDistance; ++cx) {
-    for (int cz = sz - sectionDistance; cz <= sz + sectionDistance; ++cz) {
-      for (int secY = std::max(minSy, sy - sectionDistance);
-           secY <= std::min(maxSy, sy + sectionDistance); ++secY) {
-        if (poiSectionHasOccupiedVillage(pois, cx, secY, cz))
-          return true;
-      }
-    }
-  }
-  return false;
+  // Matches 26.1 ServerLevel.isCloseToVillage (ServerLevel.java:1548-1554):
+  // delegate directly to PoiStorage::sectionsToVillage so raids share the
+  // DistanceTracker retained across terrain chunk unloading.
+  return world.pois().sectionsToVillage(PoiPos{pos.x, pos.y, pos.z}) <=
+         sectionDistance;
 }
 
 nbt::Tag Raids::saveNbt() const {

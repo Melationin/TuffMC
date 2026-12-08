@@ -18,6 +18,9 @@ namespace worldgen {
 class ChunkGenerator;
 class WorldgenRegistries;
 } // namespace worldgen
+namespace command {
+struct Source;
+} // namespace command
 class LootTableRegistry;
 class RandomSequences;
 
@@ -52,6 +55,8 @@ struct ServerWorldOptions {
   // 世界生成工作线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。
   int worldgenThreads = 0;
   bool saveOnlyOnUnload = false;
+  // 为 true 时保持严格只读，不在打开世界时触发 `level.dat_old` 写回修复。
+  bool readOnly = false;
 };
 
 // 统一持有共享的服务端元数据（level.dat 中的 Time、GameRules、WorldClocks）以及多维度 26.1 世界目录下的所有活跃 DimensionLevel。
@@ -93,6 +98,14 @@ public:
   const DimensionLevel *find(std::string_view dimensionId) const;
   DimensionLevel *overworld();
   const DimensionLevel *overworld() const;
+  // 对应 26.1 MinecraftServer.findRespawnDimension (MinecraftServer.java:1729-1734)：
+  // 按 metadata_.spawnDimension 解析复活维度，找不到时回退到 Overworld。
+  DimensionLevel *findRespawnDimension();
+  const DimensionLevel *findRespawnDimension() const;
+  // 对应 26.1 MinecraftServer.createCommandSourceStack / ServerFunctionManager.getGameLoopSender：
+  // 以复活维度与复活点下角坐标构建服务端命令源（默认 level=4，游戏循环/定时回调使用 GAMEMASTER=2 + silent）。
+  command::Source createCommandSourceStack();
+  command::Source createGameLoopCommandSource(int permissionLevel = 2);
 
   // 为所有活跃维度统一启用后台异步光照计算。
   void enableLighting(LightWorkerOptions options = {});
@@ -112,6 +125,10 @@ public:
   }
   bool setAutoSaveEnabled(bool enabled);
   bool autoSaveEnabled() const noexcept;
+  // 对应 26.1 MinecraftServer.saveAllChunks(silent, flush, force)：
+  // force=true（/save-all [flush]）忽略 /save-off 强制落盘所有维度脏区块；
+  // force=false（周期自动保存）跳过已禁用自动保存维度的地形写盘，但始终保持 POI 与元数据刷写。
+  std::size_t saveAllChunks(bool flush, bool force);
   // 排空所有维度区块管理器的异步完成队列与光照发布队列，确保加载/光照结果及时生效。
   void pumpAll();
   // 关服存盘流程：关闭并刷盘所有维度区块管理器，随后保存全局元数据、世界时钟与加载票。

@@ -653,7 +653,12 @@ void World::tick(bool runsNormally) {
     advanceWeatherCycle();
   syncSkyAndMoonFromTime(true);
   if (runsNormally) {
-    ++time_;
+    // When owned by ServerWorldSet, ServerWorldSet::tick pre-publishes the
+    // incremented gameTime to every dimension before draining scheduled
+    // functions or ticking any dimension (matching Java DerivedLevelData).
+    // Standalone World::tick still increments time_ directly.
+    if (!externalGameTime_)
+      ++time_;
     if (!clockTimeReader_ && dayTime_.has_value() && rules.advanceTime) {
       ++(*dayTime_);
       syncSkyAndMoonFromTime(true);

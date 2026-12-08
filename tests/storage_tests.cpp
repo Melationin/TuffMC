@@ -1,7 +1,9 @@
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/chunk/region.hpp"
+#include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/storage/world_compat.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
 #include <algorithm>
@@ -1359,7 +1361,182 @@ int main() try {
     assert(readFileBytes(weatherPath) == garbage);
     assert(readFileBytes(rulesPath) == garbage);
 
+    // 4) Numeric DataVersion via getIntOr (Byte/Short/Long/Float/Double + non-numeric fallback to 1343)
+    const auto borderPath = dir / "data" / "minecraft" / "world_border.dat";
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeShort(3953));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("BorderCenterX", nbt::Tag::makeDouble(44.0));
+      data.put("BorderSize", nbt::Tag::makeDouble(256.0));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(borderPath, doc, false);
+      const WorldBorder wbShort = WorldBorder::load(borderPath);
+      assert(std::abs(wbShort.centerX() - 44.0) < 1e-9);
+      assert(std::abs(wbShort.size() - 256.0) < 1e-9);
+    }
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeDouble(4786.0));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      nbt::Tag ow = nbt::Tag::makeCompound();
+      ow.put("total_ticks", nbt::Tag::makeLong(4321));
+      ow.put("paused", nbt::Tag::makeByte(0));
+      data.put("minecraft:overworld", std::move(ow));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(clocksPath, doc, false);
+      const WorldClocks clocksDouble = WorldClocks::load(clocksPath);
+      assert(clocksDouble.state(BuiltinWorldClock::Overworld).totalTicks == 4321);
+    }
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeLong(4772));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("minecraft:random_tick_speed", nbt::Tag::makeInt(7));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(rulesPath, doc, false);
+      const WorldGameRules rulesLong = loadWorldGameRules(rulesPath);
+      assert(rulesLong.randomTickSpeed == 7);
+    }
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      doc.value.put("DataVersion", nbt::Tag::makeString("not-a-number"));
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("center_x", nbt::Tag::makeDouble(-16.0));
+      data.put("size", nbt::Tag::makeDouble(128.0));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(borderPath, doc, false);
+      const WorldBorder wbStrDv = WorldBorder::load(borderPath);
+      assert(std::abs(wbStrDv.centerX() - (-16.0)) < 1e-9);
+      assert(std::abs(wbStrDv.size() - 128.0) < 1e-9);
+    }
+
+    // 5) Corrupt world_border.dat and missing 'data' compound recover to default border
+    //    without throwing, while future DataVersion 99999 still throws nbt::Error.
+    {
+      write(borderPath, garbage);
+      const WorldBorder recovered = WorldBorder::load(borderPath);
+      assert(std::abs(recovered.size() - WorldBorder::kMaxSize) < 1.0);
+      assert(readFileBytes(borderPath) == garbage);
+
+      nbt::RootTag missingData;
+      missingData.value = nbt::Tag::makeCompound();
+      missingData.value.put("DataVersion", nbt::Tag::makeInt(4786));
+      saved_data::writeGzipNbtAtomic(borderPath, missingData, false);
+      const WorldBorder recoveredMissingData = WorldBorder::load(borderPath);
+      assert(std::abs(recoveredMissingData.size() - WorldBorder::kMaxSize) < 1.0);
+
+      nbt::RootTag futureBorder;
+      futureBorder.value = nbt::Tag::makeCompound();
+      futureBorder.value.put("DataVersion", nbt::Tag::makeInt(99999));
+      futureBorder.value.put("data", nbt::Tag::makeCompound());
+      saved_data::writeGzipNbtAtomic(borderPath, futureBorder, false);
+      bool threwFuture = false;
+      try {
+        (void)WorldBorder::load(borderPath);
+      } catch (const nbt::Error &) {
+        threwFuture = true;
+      }
+      assert(threwFuture);
+    }
+
     std::filesystem::remove_all(dir, ec);
+  }
+
+  // S4C-P1-4 (R1): saveWorldMetadata must never rotate a corrupt level.dat over
+  // a valid level.dat_old (even when metadata.usedLevelDatOld is false or
+  // level.dat_old cannot be restored).
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "redstone-s4c-p1-4-save-backup-guard";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 5555LL));
+    WorldMetadata meta = loadWorldMetadata(dir);
+    setWorldMetadataTime(meta, 111);
+    saveWorldMetadata(dir, meta);
+    saveWorldMetadata(dir, meta); // level.dat and level.dat_old both valid (111)
+
+    const Bytes corruptPayload{'b', 'a', 'd', '_', 'd', 'a', 't'};
+    write(dir / "level.dat", corruptPayload);
+
+    // Caller holds metadata with usedLevelDatOld == false and saves new time 222.
+    setWorldMetadataTime(meta, 222);
+    meta.usedLevelDatOld = false;
+    saveWorldMetadata(dir, meta);
+
+    const auto mainDoc = saved_data::readGzipNbt(dir / "level.dat");
+    const auto oldDoc = saved_data::readGzipNbt(dir / "level.dat_old");
+    assert(mainDoc.has_value() &&
+           mainDoc->value.get("Data")->get("Time")->asNumber() == 222);
+    assert(oldDoc.has_value() &&
+           oldDoc->value.get("Data")->get("Time")->asNumber() == 111);
+
+    // Also when level.dat is corrupt and level.dat_old is absent (restore fails),
+    // saveWorldMetadata must NOT copy corrupt level.dat into level.dat_old.
+    std::filesystem::remove(dir / "level.dat_old", ec);
+    write(dir / "level.dat", corruptPayload);
+    setWorldMetadataTime(meta, 333);
+    saveWorldMetadata(dir, meta);
+    const auto mainDoc2 = saved_data::readGzipNbt(dir / "level.dat");
+    assert(mainDoc2.has_value() &&
+           mainDoc2->value.get("Data")->get("Time")->asNumber() == 333);
+    assert(!std::filesystem::exists(dir / "level.dat_old"));
+
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // S4C-P1-3: Wrong-typed Heightmaps tag or wrong-typed individual heightmap
+  // entry falls back to per-map rebuild instead of rejecting intact chunk data.
+  {
+    auto makeBaseChunk = []() {
+      nbt::RootTag root;
+      root.value = nbt::Tag::makeCompound();
+      root.value.put("DataVersion", nbt::Tag::makeInt(4786));
+      root.value.put("xPos", nbt::Tag::makeInt(0));
+      root.value.put("zPos", nbt::Tag::makeInt(0));
+      root.value.put("yPos", nbt::Tag::makeInt(-4));
+      root.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+      nbt::Tag sec = nbt::Tag::makeCompound();
+      sec.put("Y", nbt::Tag::makeByte(0));
+      nbt::Tag states = nbt::Tag::makeCompound();
+      nbt::Tag palEntry = nbt::Tag::makeCompound();
+      palEntry.put("Name", nbt::Tag::makeString("minecraft:stone"));
+      states.put("palette", nbt::Tag::makeList(10, {std::move(palEntry)}));
+      sec.put("block_states", std::move(states));
+      root.value.put("sections", nbt::Tag::makeList(10, {std::move(sec)}));
+      return root;
+    };
+
+    // 1) Non-compound Heightmaps tag -> skipped, chunk decodes Ok with empty heightmaps.
+    {
+      nbt::RootTag badHmRoot = makeBaseChunk();
+      badHmRoot.value.put("Heightmaps", nbt::Tag::makeInt(12345));
+      const auto decoded = terrain::decodeChunkNbt(nbt::writeRoot(badHmRoot));
+      assert(decoded.status == terrain::DecodeStatus::Ok);
+      assert(decoded.heightmaps.empty());
+      assert(decoded.sections.size() == 1);
+    }
+
+    // 2) Wrong-typed individual heightmap entry -> only bad entry skipped,
+    //    valid sibling heightmap preserved, chunk decodes Ok.
+    {
+      nbt::RootTag mixedHmRoot = makeBaseChunk();
+      nbt::Tag hm = nbt::Tag::makeCompound();
+      hm.put("WORLD_SURFACE", nbt::Tag::makeString("corrupt-entry"));
+      hm.put("MOTION_BLOCKING", nbt::Tag::makeLongArray({11, 22, 33}));
+      mixedHmRoot.value.put("Heightmaps", std::move(hm));
+      const auto decoded = terrain::decodeChunkNbt(nbt::writeRoot(mixedHmRoot));
+      assert(decoded.status == terrain::DecodeStatus::Ok);
+      assert(!decoded.heightmaps.contains(HeightmapType::WorldSurface));
+      assert(decoded.heightmaps.contains(HeightmapType::MotionBlocking));
+      assert(decoded.heightmaps.at(HeightmapType::MotionBlocking).size() == 3);
+      assert(decoded.heightmaps.at(HeightmapType::MotionBlocking)[0] == 11);
+    }
   }
   return 0;
 } catch (const std::exception &failure) {

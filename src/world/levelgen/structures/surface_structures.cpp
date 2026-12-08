@@ -193,17 +193,22 @@ void placeDesertPyramidSuspiciousSand(WorldGenRegion &region,
 
 void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
                         const BoundingBox &chunkBounds, RandomSource &rng) {
-  // 对齐 Java 26.1 `DesertPyramidPiece.postProcess` (line 62)：
-  // 下沉偏移始终由 `postProcess` 的 `rng` 抽取 `-rng.nextInt(3)`，
-  // 首次计算后将落地高度缓存至 `piece.cachedHeightPosition`，跨区块复用同一高度。
+  // 对齐 Java 26.1 `DesertPyramidPiece.postProcess` (line 62) 与
+  // `ScatteredFeaturePiece.updateHeightPositionToLowestGroundHeight` (lines 78-102)：
+  // 下沉偏移始终由 `postProcess` 的 `rng` 抽取 `-rng.nextInt(3)`；
+  // 首次贴地时记录未下沉的地面高度至 `piece.cachedHeightPosition`（`hasCachedHeightPosition = true`）
+  // 并直接平移规范 `piece.boundingBox`，跨区块与保存 `BB` 均复用已平移包围盒。
   StructurePiece p = piece;
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   const int sinkOffset = -rng.nextInt(3);
   if (!updateHeightPositionToLowestGroundHeight(region, p, sinkOffset)) {
     return;
   }
-  if (p.cachedHeightPosition >= 0)
+  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
+    piece.boundingBox = p.boundingBox;
     piece.cachedHeightPosition = p.cachedHeightPosition;
+    piece.hasCachedHeightPosition = true;
+  }
 
   constexpr int kWidth = 21;
   constexpr int kDepth = 21;
@@ -638,8 +643,11 @@ void placeJungleTemple(const StructurePiece &piece, WorldGenRegion &region,
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
-  if (p.cachedHeightPosition >= 0)
+  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
+    piece.boundingBox = p.boundingBox;
     piece.cachedHeightPosition = p.cachedHeightPosition;
+    piece.hasCachedHeightPosition = true;
+  }
 
   constexpr int kWidth = 12;
   constexpr int kDepth = 15;
@@ -976,8 +984,11 @@ void placeSwampHut(const StructurePiece &piece, WorldGenRegion &region,
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
-  if (p.cachedHeightPosition >= 0)
+  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
+    piece.boundingBox = p.boundingBox;
     piece.cachedHeightPosition = p.cachedHeightPosition;
+    piece.hasCachedHeightPosition = true;
+  }
 
   const BlockState planks = Blocks::SPRUCE_PLANKS.defaultState();
   const BlockState oakLog = Blocks::OAK_LOG.defaultState();

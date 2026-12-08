@@ -225,7 +225,8 @@ DedicatedParseResult parseDedicatedCliArgs(const std::vector<std::string> &args)
       continue;
     }
     if (flag == "--eraseCache") {
-      // TODO: implement cache erasure during --forceUpgrade (heightmap/light cache reset).
+      if (hasInlineVal)
+        return fail("error: option '--eraseCache' does not take a value");
       res.options.eraseCache = true;
       continue;
     }
@@ -295,11 +296,6 @@ DedicatedParseResult parseDedicatedCliArgs(const std::vector<std::string> &args)
     return res;
   }
 
-  if (res.options.eraseCache) {
-    return fail(
-        "error: '--eraseCache' is not implemented yet (TODO: cache erasure "
-        "during --forceUpgrade).");
-  }
   if (res.options.recreateRegionFiles) {
     return fail(
         "error: '--recreateRegionFiles' is not implemented yet (TODO: full "
@@ -341,7 +337,7 @@ std::string dedicatedHelpText() {
          "世界维护 / World maintenance:\n"
          "  --check-world <dir>       无损预检：输出兼容档位 A/B/C/D 与原因（--full 全量，--json 机读）\n"
          "  --forceUpgrade            旧版本存档：先备份到 ../backups，再原子迁移到 26.1 布局\n"
-         "  --eraseCache              升级时清除缓存数据（TODO：未实现时显式报错）\n"
+         "  --eraseCache              配合 --forceUpgrade 清除区块高度图与光照缓存\n"
          "  --recreateRegionFiles     重写全部 region 文件（TODO：未实现时显式报错）\n"
          "\n"
          "信息 / Info:\n"

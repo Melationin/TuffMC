@@ -386,6 +386,9 @@ public:
     diskLoadedChunks_.clear();
   }
   void setChunkSaver(ChunkSaver saver) { chunkSaver_ = std::move(saver); }
+  bool hasPersistenceBackend() const noexcept {
+    return static_cast<bool>(chunkLoader_) || static_cast<bool>(chunkSaver_);
+  }
   bool flushChunk(int chunkX, int chunkZ);
   std::size_t flushDirty();
   bool hasDirtyChunks() const noexcept;

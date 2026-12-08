@@ -1687,7 +1687,9 @@ void testWaitingLightLiveNeighborAndCancelRollback() {
     assert(repaired.isLightCorrect());
     assert(repaired.hasLitLightIdentity());
 
-    // Unsupported block generator: future_light_probe must leave isLightCorrect == false.
+    // S4A-P0-3: Unsupported block generator (`future_light_probe`) yields
+    // `ok && !complete`, which must fail the Light stage instead of advancing
+    // to Spawn/Full with `isLightCorrect == false`, and unload light cleanly.
     struct ProbeGen final : ChunkGenerator {
       int minY() const noexcept override { return -64; }
       int height() const noexcept override { return 384; }
@@ -1704,11 +1706,15 @@ void testWaitingLightLiveNeighborAndCancelRollback() {
     world2.enableLighting(lopts);
     ProbeGen probeGen;
     WorldGenScheduler sched2(probeGen, 727272LL, nullptr, &world2, cfg);
-    BaseChunk &probeChunk = sched2.ensureStatus({5, 5}, ChunkStatusId::Full);
-    assert(probeChunk.isProtoChunk());
-    assert(!probeChunk.isLightCorrect());
-    assert(probeChunk.hasLitLightIdentity());
-    assert(sched2.evictIdleOutsideRadius({}, 0) >= 1);
+    bool threwIncomplete = false;
+    try {
+      (void)sched2.ensureStatus({5, 5}, ChunkStatusId::Full);
+    } catch (const std::exception &ex) {
+      threwIncomplete =
+          std::string_view(ex.what()).find("light stage incomplete") !=
+          std::string_view::npos;
+    }
+    assert(threwIncomplete);
     assert(world2.lightService()->chunkEpoch(5, 5) == 0);
   }
 

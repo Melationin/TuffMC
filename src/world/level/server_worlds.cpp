@@ -297,7 +297,8 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
                                     const ServerWorldOptions &options) {
   ServerWorldSet set;
   set.worldDir_ = worldDir;
-  set.metadata_ = loadWorldMetadata(worldDir);
+  set.metadata_ =
+      loadWorldMetadata(worldDir, /*restoreLevelDatFromOld=*/!options.readOnly);
   set.sharedWeather_->clearWeatherTime = set.metadata_.clearWeatherTime;
   set.sharedWeather_->rainTime = set.metadata_.rainTime;
   set.sharedWeather_->thunderTime = set.metadata_.thunderTime;
@@ -483,6 +484,7 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
       }
     }
     set.bindNightSkippedObserver(*level->world);
+    level->world->setExternalGameTime(true);
     set.levels_.push_back(std::move(level));
   }
   if (DimensionLevel *ow = set.overworld(); ow && ow->world) {
@@ -561,6 +563,40 @@ const DimensionLevel *ServerWorldSet::overworld() const {
   return const_cast<ServerWorldSet *>(this)->overworld();
 }
 
+DimensionLevel *ServerWorldSet::findRespawnDimension() {
+  if (!metadata_.spawnDimension.empty()) {
+    if (DimensionLevel *dim = find(metadata_.spawnDimension))
+      return dim;
+  }
+  return overworld();
+}
+
+const DimensionLevel *ServerWorldSet::findRespawnDimension() const {
+  return const_cast<ServerWorldSet *>(this)->findRespawnDimension();
+}
+
+command::Source ServerWorldSet::createCommandSourceStack() {
+  command::Source src;
+  src.permissionLevel = 4;
+  src.name = "Server";
+  if (DimensionLevel *respawn = findRespawnDimension();
+      respawn && respawn->world) {
+    src.world = respawn->world.get();
+  }
+  src.position = {static_cast<double>(metadata_.spawnPos.x),
+                  static_cast<double>(metadata_.spawnPos.y),
+                  static_cast<double>(metadata_.spawnPos.z)};
+  return src;
+}
+
+command::Source
+ServerWorldSet::createGameLoopCommandSource(int permissionLevel) {
+  command::Source src = createCommandSourceStack();
+  src.permissionLevel = permissionLevel;
+  src.silent = true;
+  return src;
+}
+
 const LootTableRegistry &ServerWorldSet::lootTables() const {
   return lootTables_ ? *lootTables_ : defaultLootTableRegistry();
 }
@@ -633,6 +669,31 @@ bool ServerWorldSet::autoSaveEnabled() const noexcept {
   return false;
 }
 
+std::size_t ServerWorldSet::saveAllChunks(bool flush, bool force) {
+  std::size_t saved = 0;
+  for (const auto &level : levels_) {
+    if (!level)
+      continue;
+    if (level->chunkManager) {
+      if (force || level->chunkManager->autoSaveEnabled()) {
+        // WorldChunkManager::saveAllDirtyChunks scans all dirty resident chunks
+        // (including newly generated chunks, even under /tick freeze or
+        // saveOnlyOnUnload) while respecting autoSaveEnabled_ for deferred
+        // chunk unloads when force=true under /save-off.
+        saved += level->chunkManager->saveAllDirtyChunks(flush);
+      } else if (level->world) {
+        // Under /save-off (level.noSave && !force), skip terrain saves but
+        // keep POI storage flushing active (matching Java ChunkMap.tick).
+        (void)level->world->pois().flushDirty();
+      }
+    } else if (level->world) {
+      (void)level->world->pois().flushDirty();
+    }
+  }
+  saveMetadataAndTickets();
+  return saved;
+}
+
 void ServerWorldSet::setDifficulty(Difficulty difficulty) {
   setWorldMetadataDifficulty(metadata_, difficulty);
   for (const auto &level : levels_) {
@@ -668,16 +729,26 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   // tick rather than once per ServerLevel.
   metadata_.worldClocks.tick(runsNormally, metadata_.gameRules.advanceTime);
   syncSkyDarken();
+  // Matches 26.1 ServerLevel.tickTime + DerivedLevelData.getGameTime
+  // (ServerLevel.java:465-473, DerivedLevelData.java:23-26):
+  // publish the advanced gameTime to EVERY loaded dimension BEFORE draining
+  // scheduled functions or ticking any dimension, so cross-dimension callbacks
+  // running during Overworld's tick see the same gameTime in Nether/End.
   const std::int64_t preTickTime = metadata_.gameTime;
   const std::int64_t nextTime =
       (runsNormally && tickChunks) ? (preTickTime + 1) : preTickTime;
+  metadata_.gameTime = nextTime;
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
-    // World::tick() itself increments time_ before draining scheduled ticks,
-    // so set preTickTime before tick and ensure nextTime afterward even if a
-    // manager is paused or skipping chunk ticks.
-    level->world->setGameTime(preTickTime);
+    level->world->setExternalGameTime(true);
+    if (level->world->gameTime() != preTickTime)
+      level->world->setGameTime(preTickTime);
+    level->world->publishGameTime(nextTime);
+  }
+  for (const auto &level : levels_) {
+    if (!level || !level->world)
+      continue;
     if (level->chunkManager) {
       level->chunkManager->serverTick(tickChunks, runsNormally);
     } else if (tickChunks) {
@@ -685,7 +756,8 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
     } else {
       level->world->drainLightPublications();
     }
-    level->world->setGameTime(nextTime);
+    if (level->world->gameTime() != nextTime)
+      level->world->publishGameTime(nextTime);
   }
   for (const auto &level : levels_) {
     if (level && level->world)
@@ -693,7 +765,6 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   }
   syncSkyDarken();
   processPendingPortalTransfers(*this, {}, playerPortalTransferHandler_);
-  metadata_.gameTime = nextTime;
   syncMetadataFromSharedWeather();
   if (runsNormally && tickChunks && cleanupManager_) {
     const double elapsedMs =

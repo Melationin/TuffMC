@@ -522,14 +522,17 @@ int getLowestYIn5by5BoxOffset7(const NoiseBasedChunkGenerator &gen,
 
 bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
                                const BoundingBox &chunkBounds, int offset) {
-  if (!piece.extraData.empty() && piece.extraData[0] >= 0)
+  if (piece.hasCachedHeightPosition)
     return true;
+  if (!piece.extraData.empty() && piece.extraData[0] >= 0) {
+    piece.cachedHeightPosition = piece.extraData[0];
+    piece.hasCachedHeightPosition = true;
+    return true;
+  }
+  // 兼容旧存档（仅含 `TuffCachedH >= 0` 而未平移规范 `BB`）。
   if (piece.cachedHeightPosition >= 0) {
     const int heightPos = piece.cachedHeightPosition;
-    if (piece.extraData.empty())
-      piece.extraData.push_back(heightPos);
-    else
-      piece.extraData[0] = heightPos;
+    piece.hasCachedHeightPosition = true;
     const int dy = heightPos - piece.boundingBox.minY + offset;
     piece.boundingBox = piece.boundingBox.moved(0, dy, 0);
     return true;
@@ -552,11 +555,8 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
   if (count == 0)
     return false;
   const int heightPos = total / count;
-  if (piece.extraData.empty())
-    piece.extraData.push_back(heightPos);
-  else
-    piece.extraData[0] = heightPos;
   piece.cachedHeightPosition = heightPos;
+  piece.hasCachedHeightPosition = true;
   const int dy = heightPos - piece.boundingBox.minY + offset;
   piece.boundingBox = piece.boundingBox.moved(0, dy, 0);
   return true;
@@ -565,19 +565,23 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
 bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
                                               StructurePiece &piece,
                                               int offset) {
+  // 对齐 Java 26.1 `ScatteredFeaturePiece.updateHeightPositionToLowestGroundHeight` (lines 78-102)：
+  // 以显式 `hasCachedHeightPosition` 追踪是否已完成贴地（不依赖高度正负号），
+  // 首次贴地时记录下沉前地面高度并平移 `piece.boundingBox`，后续区块直接复用已平移包围盒。
+  if (piece.hasCachedHeightPosition)
+    return true;
+  // 兼容旧存档（仅含 `extraData[0] >= 0` 或 `TuffCachedH >= 0` 而未平移规范 `BB`）。
   if (!piece.extraData.empty() && piece.extraData[0] >= 0) {
     const int settledMinY = piece.extraData[0];
     piece.cachedHeightPosition = settledMinY;
+    piece.hasCachedHeightPosition = true;
     piece.boundingBox =
         piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
     return true;
   }
   if (piece.cachedHeightPosition >= 0) {
     const int settledMinY = piece.cachedHeightPosition;
-    if (piece.extraData.empty())
-      piece.extraData.push_back(settledMinY);
-    else
-      piece.extraData[0] = settledMinY;
+    piece.hasCachedHeightPosition = true;
     piece.boundingBox =
         piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
     return true;
@@ -597,27 +601,35 @@ bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
   }
   if (!found)
     return false;
-  const int settledMinY = lowestGroundHeight + offset;
-  if (piece.extraData.empty())
-    piece.extraData.push_back(settledMinY);
-  else
-    piece.extraData[0] = settledMinY;
-  piece.cachedHeightPosition = settledMinY;
-  piece.boundingBox =
-      piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+  piece.cachedHeightPosition = lowestGroundHeight;
+  piece.hasCachedHeightPosition = true;
+  piece.boundingBox = piece.boundingBox.moved(
+      0, lowestGroundHeight - piece.boundingBox.minY + offset, 0);
   return true;
 }
 
 bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
                                               const StructurePiece &piece,
                                               int offset, int &heightPosOut) {
-  if (piece.cachedHeightPosition >= 0) {
-    heightPosOut = piece.cachedHeightPosition;
+  if (piece.hasCachedHeightPosition) {
+    heightPosOut = piece.boundingBox.minY;
     return true;
   }
   if (!piece.extraData.empty() && piece.extraData[0] >= 0) {
-    piece.cachedHeightPosition = piece.extraData[0];
-    heightPosOut = piece.extraData[0];
+    const int settledMinY = piece.extraData[0];
+    piece.cachedHeightPosition = settledMinY;
+    piece.hasCachedHeightPosition = true;
+    piece.boundingBox =
+        piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+    heightPosOut = piece.boundingBox.minY;
+    return true;
+  }
+  if (piece.cachedHeightPosition >= 0) {
+    const int settledMinY = piece.cachedHeightPosition;
+    piece.hasCachedHeightPosition = true;
+    piece.boundingBox =
+        piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+    heightPosOut = piece.boundingBox.minY;
     return true;
   }
   int lowestGroundHeight = region.maxY() + 1;
@@ -635,9 +647,11 @@ bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
   }
   if (!found)
     return false;
-  const int settledMinY = lowestGroundHeight + offset;
-  piece.cachedHeightPosition = settledMinY;
-  heightPosOut = settledMinY;
+  piece.cachedHeightPosition = lowestGroundHeight;
+  piece.hasCachedHeightPosition = true;
+  piece.boundingBox = piece.boundingBox.moved(
+      0, lowestGroundHeight - piece.boundingBox.minY + offset, 0);
+  heightPosOut = piece.boundingBox.minY;
   return true;
 }
 

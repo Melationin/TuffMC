@@ -195,8 +195,18 @@ bool WorldGenRegion::ensureCanWrite(int x, int y, int z) const noexcept {
     return false;
   const int dx = (x >> 4) - centerX_;
   const int dz = (z >> 4) - centerZ_;
-  return (dx >= -writeRadius_ && dx <= writeRadius_) &&
-         (dz >= -writeRadius_ && dz <= writeRadius_);
+  if (dx < -writeRadius_ || dx > writeRadius_ || dz < -writeRadius_ ||
+      dz > writeRadius_) {
+    return false;
+  }
+  // 对齐 Java 26.1 `WorldGenRegion.ensureCanWrite` (lines 237-242)：
+  // 升级中的旧区块（below_zero_retrogen）只允许写入 `generationMinY..generationMaxY`
+  //（Y ∈ [-64, 0)），防止 Features / 结构放置覆盖 Y >= 0 既有地形。
+  if (center_.isUpgrading()) {
+    if (y < center_.generationMinY() || y >= center_.generationMaxY())
+      return false;
+  }
+  return true;
 }
 
 BlockState WorldGenRegion::getBlockState(int x, int y, int z) const {
@@ -775,6 +785,10 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
   if (step.targetStatus() == ChunkStatusId::Light) {
     proto.flushDirtyHeightmaps();
     lightProtoChunkWithPipelineService(region, proto);
+    if (!proto.isLightCorrect()) {
+      throw std::runtime_error(
+          "Light stage did not complete with isLightCorrect");
+    }
     proto.setPersistedStatus(ChunkStatusId::Light);
   } else {
     executeChunkGenerationStep(generator_, region, proto, step.targetStatus(),
@@ -807,13 +821,13 @@ buildPersistedLightIfLighted(const ProtoChunk &proto) {
   return persisted;
 }
 
-void computeStandaloneChunkLight(WorldGenRegion &region, ProtoChunk &proto,
+bool computeStandaloneChunkLight(WorldGenRegion &region, ProtoChunk &proto,
                                  bool skyLightEnabled) {
   const int minSec = proto.minSectionY();
   const int secCount = proto.sectionCount();
   if (secCount <= 0) {
     proto.setLightCorrect(false);
-    return;
+    return false;
   }
   LightWorkerOptions opts{};
   opts.hasSkyLight = skyLightEnabled;
@@ -853,7 +867,9 @@ void computeStandaloneChunkLight(WorldGenRegion &region, ProtoChunk &proto,
   if (!skySnap)
     skySnap = res.sky;
   applyLightSnapshotsToProtoChunk(proto, blockSnap.get(), skySnap.get());
-  proto.setLightCorrect(res.ok && res.complete);
+  const bool complete = res.ok && res.complete;
+  proto.setLightCorrect(complete);
+  return complete;
 }
 
 } // namespace
@@ -865,7 +881,7 @@ void ChunkGenerationPipeline::lightProtoChunkWithPipelineService(
   const bool skyEnabled = generator_.spawnContext().skyLightEnabled;
   if (secCount <= 0) {
     proto.setLightCorrect(false);
-    return;
+    throw std::runtime_error("Pipeline Light stage chunk has no sections");
   }
   if (!ownedLightService_ || ownedLightMinSection_ != minSec ||
       ownedLightSectionCount_ != secCount ||
@@ -905,7 +921,10 @@ void ChunkGenerationPipeline::lightProtoChunkWithPipelineService(
     centerHandle = it->second;
   } else {
     (void)region;
-    computeStandaloneChunkLight(region, proto, skyEnabled);
+    if (!computeStandaloneChunkLight(region, proto, skyEnabled)) {
+      throw std::runtime_error(
+          "Standalone Light stage did not complete with isLightCorrect");
+    }
     return;
   }
 
@@ -924,7 +943,12 @@ void ChunkGenerationPipeline::lightProtoChunkWithPipelineService(
   if (!skySnap)
     skySnap = res.sky;
   applyLightSnapshotsToProtoChunk(proto, blockSnap.get(), skySnap.get());
-  proto.setLightCorrect(res.ok && res.complete);
+  const bool complete = res.ok && res.complete;
+  proto.setLightCorrect(complete);
+  if (!complete) {
+    throw std::runtime_error(
+        "Pipeline Light stage did not complete with isLightCorrect");
+  }
 }
 
 void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &region,
@@ -980,8 +1004,11 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     break;
   case ChunkStatusId::Light:
     proto.flushDirtyHeightmaps();
-    computeStandaloneChunkLight(region, proto,
-                                generator.spawnContext().skyLightEnabled);
+    if (!computeStandaloneChunkLight(region, proto,
+                                     generator.spawnContext().skyLightEnabled)) {
+      throw std::runtime_error(
+          "Standalone Light stage did not complete with isLightCorrect");
+    }
     break;
   case ChunkStatusId::Spawn: {
     proto.flushDirtyHeightmaps();

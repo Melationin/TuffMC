@@ -58,6 +58,12 @@ bool World::restoreScheduledTick(const ScheduledTick &tick) {
     observers().tickMutationObserver(tick.pos);
   return changed;
 }
+bool World::reservePendingBlockTick(Pos p, const BlockRef &block) {
+  if (block.empty())
+    return false;
+  const auto key = chunkKey(chunkIndex(p.x), chunkIndex(p.z));
+  return tickQueue_->reserveKey(key, p, block.block());
+}
 bool World::hasScheduledTick(Pos p, const BlockRef &block) const {
   const auto key = chunkKey(chunkIndex(p.x), chunkIndex(p.z));
   auto *container = tickQueue_->containers.find(key);
@@ -178,6 +184,12 @@ bool World::restoreFluidTick(const ScheduledTick &tick, const FluidRef &fluid) {
     observers().tickMutationObserver(tick.pos);
   return changed;
 }
+bool World::reservePendingFluidTick(Pos p, const FluidRef &fluid) {
+  if (fluid.empty())
+    return false;
+  const auto key = chunkKey(chunkIndex(p.x), chunkIndex(p.z));
+  return fluidTickQueue_->reserveKey(key, p, fluid.fluid());
+}
 bool World::hasFluidTick(Pos p, const FluidRef &fluid) const {
   const auto key = chunkKey(chunkIndex(p.x), chunkIndex(p.z));
   auto *container = fluidTickQueue_->containers.find(key);
@@ -254,6 +266,17 @@ void World::clearBlockTicksAndEventsInBox(Pos minPos, Pos maxPos) {
           for (const auto &entry : container.heap) {
             container.ticksPerPosition.insert(
                 TickKey<Block>{entry.packedPos, entry.target});
+          }
+          if (const Chunk *chunk = chunkAt(cx, cz)) {
+            for (const terrain::SavedTick &pending :
+                 chunk->pendingSavedBlockTicks) {
+              const BlockRef block(pending.id);
+              if (!block.empty()) {
+                container.ticksPerPosition.insert(TickKey<Block>{
+                    packTickPos({pending.x, pending.y, pending.z}),
+                    block.block()});
+              }
+            }
           }
           if (const auto *newTop = container.peek()) {
             tickQueue_->updateContainerScheduling(key, newTop->trigger);

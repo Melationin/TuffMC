@@ -442,6 +442,54 @@ int main(int argc, char **argv) {
         end->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
     assert(netherDiffHigh > 2.0f && endDiffHigh > 2.0f);
 
+    // 4. Cross-dimension gameTime sync (DerivedLevelData parity):
+    //    When ServerWorldSet::tick advances gameTime from T-1 to T, ALL loaded
+    //    dimensions see T BEFORE scheduled callbacks run during Overworld's
+    //    tick, and Nether/End do not double-increment gameTime to T+1.
+    worlds.metadata().gameTime = 500;
+    ow->world->setGameTime(500);
+    nether->world->setGameTime(500);
+    end->world->setGameTime(500);
+    nether->world->loadChunk(0, 0);
+    ow->world->scheduleFunction("test:cross_dim_time", 501, false, true);
+    std::int64_t owSeenInCallback = -1;
+    std::int64_t netherSeenInCallback = -1;
+    std::int64_t endSeenInCallback = -1;
+    std::int64_t metaSeenInCallback = -1;
+    ow->world->observers().functionExecutor =
+        [&](World &w, std::string_view id, bool) -> int {
+      if (id == "test:cross_dim_time") {
+        owSeenInCallback = w.gameTime();
+        netherSeenInCallback = nether->world->gameTime();
+        endSeenInCallback = end->world->gameTime();
+        metaSeenInCallback = worlds.metadata().gameTime;
+        // Placing lava / scheduling a fluid tick in Nether during Overworld's
+        // callback must anchor its trigger to T=501 (not stale 500).
+        assert(nether->world->scheduleFluidTick(Pos{2, 64, 2}, Fluids::lava(),
+                                                10));
+      }
+      return 1;
+    };
+    worlds.tick(true, true);
+    assert(owSeenInCallback == 501);
+    assert(netherSeenInCallback == 501);
+    assert(endSeenInCallback == 501);
+    assert(metaSeenInCallback == 501);
+    assert(ow->world->gameTime() == 501);
+    assert(nether->world->gameTime() == 501);
+    assert(end->world->gameTime() == 501);
+    assert(worlds.metadata().gameTime == 501);
+    const ChunkTickSnapshot netherSnap = nether->world->snapshotChunkTicks(0, 0);
+    assert(netherSnap.fluidTicks.size() == 1);
+    assert(netherSnap.fluidTicks[0].first.trigger == 511);
+
+    // Standalone World::tick (not bound to ServerWorldSet) still increments
+    // gameTime directly.
+    World standalone(-64, 320);
+    standalone.setGameTime(10);
+    standalone.tick(true);
+    assert(standalone.gameTime() == 11);
+
     std::filesystem::remove_all(worldDir);
   }
 

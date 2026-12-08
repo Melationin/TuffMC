@@ -1,5 +1,6 @@
 #include "tuff/world/level/chunk_lifecycle.hpp"
 #include "tuff/core/flat_hash_map.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 #include <atomic>
 #include <lz4.h>
 
@@ -898,6 +899,7 @@ public:
     command.poiBytes = std::move(payload.poiBytes);
     command.inhabitedTime = payload.inhabitedTime;
     command.postProcessing = std::move(payload.postProcessing);
+    command.blendingData = std::move(payload.blendingData);
     command.directTerrain = std::move(payload.directTerrain);
     command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
@@ -1232,6 +1234,7 @@ private:
     std::optional<std::vector<std::uint8_t>> poiBytes;
     std::optional<std::int64_t> inhabitedTime;
     std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
+    std::optional<worldgen::BlendingData> blendingData;
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     bool writeTerrain = true;
 
@@ -2038,6 +2041,11 @@ private:
         if (command.inhabitedTime.has_value()) {
           workingRoot.value.put("InhabitedTime",
                                 nbt::Tag::makeLong(*command.inhabitedTime));
+        }
+        if (command.blendingData.has_value()) {
+          workingRoot.value.put(
+              "blending_data",
+              worldgen::encodeBlendingDataTag(*command.blendingData));
         }
         if (command.postProcessing.has_value()) {
           std::string postProcError;

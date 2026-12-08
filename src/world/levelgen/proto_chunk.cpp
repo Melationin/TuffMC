@@ -118,6 +118,13 @@ ProtoChunk::ProtoChunk(ChunkTicketPos pos, int minY, int height,
 
 void ProtoChunk::setPersistedStatus(ChunkStatusId status) {
   status_.value.store(status, std::memory_order_release);
+  // 对齐 Java 26.1 `ProtoChunk.setPersistedStatus` (lines 230-237)：
+  // 当区块推进到（或超过）`belowZeroRetrogen.targetStatus()` 时清除升级状态。
+  if (belowZeroRetrogen_.has_value() &&
+      static_cast<int>(status) >=
+          static_cast<int>(belowZeroRetrogen_->targetStatus)) {
+    belowZeroRetrogen_.reset();
+  }
 }
 
 FluidState ProtoChunk::getFluidState(int x, int y, int z) const {
@@ -795,8 +802,16 @@ terrain::PackedBlockStates packBlockContainer(const BlockPalettedContainer &bloc
   return packed;
 }
 
+bool isUniformOrdinaryAirSection(const ProtoChunkSection &sec) noexcept {
+  return sec.blocks.isSingle() &&
+         BlockState::fromId(sec.blocks.singleValue()).is(Blocks::AIR);
+}
+
 terrain::PackedBlockStates packSectionBlocks(const ProtoChunkSection &sec) {
-  if (sec.hasOnlyAir()) {
+  // 对齐 Java 26.1 `SerializableChunkData.write` (line 437)：
+  // 仅当区段为均匀的普通 `minecraft:air` 时走 O(1) 快捷路径；
+  // `minecraft:cave_air` / `minecraft:void_air`（即便 `hasOnlyAir()` 为真）必须保留真实调色板。
+  if (isUniformOrdinaryAirSection(sec)) {
     terrain::PackedBlockStates packed;
     const BlockState air{};
     terrain::PaletteEntry pe;
@@ -1258,10 +1273,16 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
     if (auto bdata = decodeBlendingDataTag(*bdTag))
       chunk.setBlendingDataRaw(std::move(bdata));
   }
-  // 对齐 26.1 `SerializableChunkData.parse` / `BelowZeroRetrogen.CODEC`:
+  // 对齐 26.1 `SerializableChunkData.parse` / `read` (lines 278-282) 与 `BelowZeroRetrogen.CODEC`：
+  // `setBelowZeroRetrogen` 在 `setPersistedStatus` 之前生效，若持久化状态已达到或超过
+  // `target_status`，则清除升级状态而非继续保留 `below_zero_retrogen`。
   if (const nbt::Tag *bzrTag = decoded.root.value.get("below_zero_retrogen")) {
-    if (auto bzr = decodeBelowZeroRetrogenTag(*bzrTag))
-      chunk.setBelowZeroRetrogen(std::move(*bzr));
+    if (auto bzr = decodeBelowZeroRetrogenTag(*bzrTag)) {
+      if (static_cast<int>(chunk.persistedStatus()) <
+          static_cast<int>(bzr->targetStatus)) {
+        chunk.setBelowZeroRetrogen(std::move(*bzr));
+      }
+    }
   }
   return std::optional<ProtoChunk>(std::move(chunk));
 }
@@ -1457,7 +1478,7 @@ LifecycleLoadedChunk promoteProtoChunkToLoaded(
       // 必须与之一致，否则在空区段放置方块会被错误地标记为“模板缺失”。
       terrain::Section dst;
       dst.y = sec.sectionY();
-      if (!sec.hasOnlyAir())
+      if (!isUniformOrdinaryAirSection(sec))
         dst.blockStates = packSectionBlocks(sec);
       terrain::PackedBiomes packedBiomes;
       source.biomes(static_cast<int>(&sec - source.sections().data()),
