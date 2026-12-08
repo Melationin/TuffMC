@@ -4,6 +4,8 @@
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -15,12 +17,70 @@ std::mutex &bossBarStoreMutex() {
   return m;
 }
 
-std::unordered_map<const World *, BossBarManager> &bossBarStoreMap() {
-  static std::unordered_map<const World *, BossBarManager> map;
+std::unordered_map<const World *, std::shared_ptr<BossBarManager>> &
+bossBarStoreMap() {
+  static std::unordered_map<const World *, std::shared_ptr<BossBarManager>> map;
   return map;
 }
 
+int hexNibble(char c) noexcept {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F')
+    return 10 + (c - 'A');
+  return -1;
+}
+
 } // namespace
+
+std::string formatBossBarUuid(const std::array<std::int32_t, 4> &words) {
+  const std::uint32_t w0 = static_cast<std::uint32_t>(words[0]);
+  const std::uint32_t w1 = static_cast<std::uint32_t>(words[1]);
+  const std::uint32_t w2 = static_cast<std::uint32_t>(words[2]);
+  const std::uint32_t w3 = static_cast<std::uint32_t>(words[3]);
+  char buf[40]{};
+  std::snprintf(buf, sizeof(buf), "%08x-%04x-%04x-%04x-%04x%08x", w0,
+                (w1 >> 16) & 0xFFFFu, w1 & 0xFFFFu, (w2 >> 16) & 0xFFFFu,
+                w2 & 0xFFFFu, w3);
+  return std::string(buf);
+}
+
+bool parseBossBarUuid(std::string_view text,
+                      std::array<std::int32_t, 4> &outWords) {
+  if (text.size() != 36 || text[8] != '-' || text[13] != '-' ||
+      text[18] != '-' || text[23] != '-') {
+    return false;
+  }
+  std::uint8_t bytes[16]{};
+  std::size_t bi = 0;
+  for (std::size_t i = 0; i < text.size();) {
+    if (text[i] == '-') {
+      ++i;
+      continue;
+    }
+    if (i + 1 >= text.size() || bi >= 16)
+      return false;
+    const int hi = hexNibble(text[i]);
+    const int lo = hexNibble(text[i + 1]);
+    if (hi < 0 || lo < 0)
+      return false;
+    bytes[bi++] = static_cast<std::uint8_t>((hi << 4) | lo);
+    i += 2;
+  }
+  if (bi != 16)
+    return false;
+  for (std::size_t w = 0; w < 4; ++w) {
+    const std::uint32_t val =
+        (static_cast<std::uint32_t>(bytes[w * 4 + 0]) << 24) |
+        (static_cast<std::uint32_t>(bytes[w * 4 + 1]) << 16) |
+        (static_cast<std::uint32_t>(bytes[w * 4 + 2]) << 8) |
+        static_cast<std::uint32_t>(bytes[w * 4 + 3]);
+    outWords[w] = static_cast<std::int32_t>(val);
+  }
+  return true;
+}
 
 float CustomBossBar::progress() const noexcept {
   if (max <= 0)
@@ -29,10 +89,44 @@ float CustomBossBar::progress() const noexcept {
   return std::clamp(raw, 0.0f, 1.0f);
 }
 
+bool CustomBossBar::hasPlayerUuid(
+    const std::array<std::int32_t, 4> &uuid) const {
+  return players.contains(formatBossBarUuid(uuid));
+}
+
+bool CustomBossBar::addPlayerUuid(const std::array<std::int32_t, 4> &uuid) {
+  return players.insert(formatBossBarUuid(uuid)).second;
+}
+
+bool CustomBossBar::removePlayerUuid(const std::array<std::int32_t, 4> &uuid) {
+  return players.erase(formatBossBarUuid(uuid)) > 0;
+}
+
+void BossBarManager::addObservers(const WorldObservers *observers) {
+  if (!observers)
+    return;
+  if (std::find(linkedObservers_.begin(), linkedObservers_.end(), observers) ==
+      linkedObservers_.end()) {
+    linkedObservers_.push_back(observers);
+  }
+}
+
+void BossBarManager::removeObservers(const WorldObservers *observers) {
+  if (observers_ == observers)
+    observers_ = nullptr;
+  linkedObservers_.erase(
+      std::remove(linkedObservers_.begin(), linkedObservers_.end(), observers),
+      linkedObservers_.end());
+}
+
 void BossBarManager::notifyObserver(const CustomBossBar &bar,
                                     std::uint8_t op) const {
   if (observers_ && observers_->bossBarObserver)
     observers_->bossBarObserver(bar, op);
+  for (const WorldObservers *obs : linkedObservers_) {
+    if (obs && obs != observers_ && obs->bossBarObserver)
+      obs->bossBarObserver(bar, op);
+  }
 }
 
 void BossBarManager::notifyUpdated(std::string_view id,
@@ -91,14 +185,47 @@ std::vector<const CustomBossBar *> BossBarManager::list() const {
 
 BossBarManager &BossBarManager::forWorld(const World &world) {
   std::lock_guard<std::mutex> lock(bossBarStoreMutex());
-  auto &mgr = bossBarStoreMap()[&world];
-  mgr.setObservers(&world.observers());
-  return mgr;
+  auto &slot = bossBarStoreMap()[&world];
+  if (!slot) {
+    slot = std::make_shared<BossBarManager>();
+    slot->setObservers(&world.observers());
+  }
+  slot->addObservers(&world.observers());
+  return *slot;
+}
+
+void BossBarManager::shareWithPrimary(const World &secondary,
+                                      const World &primary) {
+  std::lock_guard<std::mutex> lock(bossBarStoreMutex());
+  auto &map = bossBarStoreMap();
+  auto &primarySlot = map[&primary];
+  if (!primarySlot) {
+    primarySlot = std::make_shared<BossBarManager>();
+    primarySlot->setObservers(&primary.observers());
+  }
+  primarySlot->addObservers(&primary.observers());
+  if (&secondary == &primary)
+    return;
+  auto secIt = map.find(&secondary);
+  if (secIt != map.end() && secIt->second && secIt->second != primarySlot) {
+    for (auto &[id, bar] : secIt->second->bars_) {
+      primarySlot->bars_.try_emplace(id, std::move(bar));
+    }
+    secIt->second->removeObservers(&secondary.observers());
+  }
+  map[&secondary] = primarySlot;
+  primarySlot->addObservers(&secondary.observers());
 }
 
 void BossBarManager::clearWorld(const World &world) {
   std::lock_guard<std::mutex> lock(bossBarStoreMutex());
-  bossBarStoreMap().erase(&world);
+  auto &map = bossBarStoreMap();
+  auto it = map.find(&world);
+  if (it != map.end()) {
+    if (it->second)
+      it->second->removeObservers(&world.observers());
+    map.erase(it);
+  }
 }
 
 std::optional<BossBarColor> parseBossBarColor(std::string_view name) {

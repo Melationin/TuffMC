@@ -51,21 +51,6 @@ int resolveMaxExecuteBlocksArea(const Context &ctx,
   return std::max(1, raw);
 }
 
-std::size_t resolveMaxCommandForks(const Context &ctx,
-                                   const Source &src) noexcept {
-  const World *w = src.world ? src.world : ctx.world;
-  const int raw = ctx.gameRules ? ctx.gameRules->maxCommandForks
-                                : (w ? w->rules.maxCommandForks : 65536);
-  return static_cast<std::size_t>(std::max(0, raw));
-}
-
-void capCommandForks(const Context &ctx, const Source &src,
-                     std::vector<Source> &out) {
-  const std::size_t limit = resolveMaxCommandForks(ctx, src);
-  if (out.size() > limit)
-    out.resize(limit);
-}
-
 float wrapDegrees(float value) noexcept {
   float f = std::fmod(value, 360.0f);
   if (f >= 180.0f)
@@ -2473,7 +2458,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                           out.reserve(entities.size());
                           for (Entity *e : entities)
                             out.push_back(src.withEntity(e));
-                          capCommandForks(ctx, src, out);
                           return out;
                         })))
           .then(literal("at").then(
@@ -2491,7 +2475,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                               .withPosition(e->position)
                                               .withRotation(e->yaw, e->pitch));
                           }
-                          capCommandForks(ctx, src, out);
                           return out;
                         })))
           .then(
@@ -2577,7 +2560,7 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                       })))
                   .then(literal("passengers").fork(
                       execRoot,
-                      [](const Context &ctx, const Source &src,
+                      [](const Context &, const Source &src,
                          const CommandContext &) -> std::vector<Source> {
                         if (!src.entity)
                           return {};
@@ -2586,7 +2569,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                           if (p && !p->isRemoved())
                             out.push_back(src.withEntity(p.get()));
                         }
-                        capCommandForks(ctx, src, out);
                         return out;
                       })))
           .then(literal("summon").then(
@@ -2642,7 +2624,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                     out.push_back(
                                         src.withPosition(e->position));
                                   }
-                                  capCommandForks(ctx, src, out);
                                   return out;
                                 })))
                   .then(literal("over")
@@ -2683,7 +2664,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                     out.push_back(
                                         src.withRotation(e->yaw, e->pitch));
                                   }
-                                  capCommandForks(ctx, src, out);
                                   return out;
                                 }))))
           .then(
@@ -2717,7 +2697,6 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                             out.push_back(
                                                 src.withRotation(yaw, pitch));
                                           }
-                                          capCommandForks(ctx, src, out);
                                           return out;
                                         }))))
                   .then(argument("pos", Node::ArgumentKind::Vec3)
@@ -2765,6 +2744,12 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                                   ctx, src, cc.getString("dimension"));
                               if (!w)
                                 return {};
+                              if (src.world == nullptr &&
+                                  ctx.world != nullptr) {
+                                Source base = src;
+                                base.world = ctx.world;
+                                return {base.withWorld(w)};
+                              }
                               return {src.withWorld(w)};
                             }))));
 }

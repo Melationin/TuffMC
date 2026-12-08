@@ -1048,7 +1048,13 @@ bool loadCustomBossEventsSavedData(const WorldLayout &layout,
           if (!uuid.empty())
             bar->players.insert(uuid);
         } else if (p.isString() && !p.asStringView().empty()) {
-          bar->players.insert(p.asString());
+          std::array<std::int32_t, 4> words{};
+          if (parseDashedUuidWords(p.asStringView(), words)) {
+            const std::vector<std::int32_t> vec(words.begin(), words.end());
+            const std::string uuid = formatUuidWords(vec);
+            if (!uuid.empty())
+              bar->players.insert(uuid);
+          }
         }
       }
     }

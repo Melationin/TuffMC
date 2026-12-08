@@ -740,18 +740,39 @@ int setGameModeSelf(const Context &context, Source &source, GameMode gm) {
   const int mode = static_cast<int>(gm);
   const std::string modeKey = std::string("gameMode.") + gameModeName(gm);
 
-  ServerPlayer *selfPlayer = dynamic_cast<ServerPlayer *>(source.entity);
-  if (!selfPlayer && !source.name.empty())
-    selfPlayer = findPlayerByName(resolveWorld(context, source), source.name);
-
-  if (selfPlayer) {
+  // Match GameModeCommand.java:28 (`getPlayerOrException()`): when `source.entity`
+  // is attached, the command MUST target THAT entity and fail if it is not a
+  // ServerPlayer (e.g. `/execute as @e[type=pig] run gamemode creative`).
+  if (source.entity != nullptr) {
+    auto *selfPlayer = dynamic_cast<ServerPlayer *>(source.entity);
+    if (!selfPlayer) {
+      source.failure("permissions.requires.player");
+      return 0;
+    }
     applyGameModeToPlayer(*selfPlayer, gm);
-    if (source.setGameMode)
+    bool synced = false;
+    if (context.setPlayerGameMode && !selfPlayer->username.empty())
+      synced = (context.setPlayerGameMode(selfPlayer->username, mode) > 0);
+    if (!synced && source.setGameMode)
       source.setGameMode(mode);
-    else if (context.setPlayerGameMode && !selfPlayer->username.empty())
-      (void)context.setPlayerGameMode(selfPlayer->username, mode);
     source.success("commands.gamemode.success.self", {modeKey}, true);
     return 1;
+  }
+
+  // Fallback when `source.entity == nullptr` (legacy tests or session hooks
+  // without a bound ServerPlayer entity).
+  if (!source.name.empty()) {
+    if (ServerPlayer *namedPlayer =
+            findPlayerByName(resolveWorld(context, source), source.name)) {
+      applyGameModeToPlayer(*namedPlayer, gm);
+      bool synced = false;
+      if (context.setPlayerGameMode && !namedPlayer->username.empty())
+        synced = (context.setPlayerGameMode(namedPlayer->username, mode) > 0);
+      if (!synced && source.setGameMode)
+        source.setGameMode(mode);
+      source.success("commands.gamemode.success.self", {modeKey}, true);
+      return 1;
+    }
   }
 
   if (source.setGameMode) {
@@ -782,12 +803,15 @@ int setGameModeTargets(const Context &context, Source &source,
     for (ServerPlayer *sp : players) {
       applyGameModeToPlayer(*sp, gm);
       const bool isSelf =
-          (sp == source.entity) ||
-          (!source.name.empty() && iequalsAscii(sp->username, source.name));
-      if (isSelf && source.setGameMode) {
+          (source.entity != nullptr)
+              ? (sp == source.entity)
+              : (!source.name.empty() && iequalsAscii(sp->username, source.name));
+      bool synced = false;
+      if (context.setPlayerGameMode && !sp->username.empty()) {
+        synced = (context.setPlayerGameMode(sp->username, mode) > 0);
+      }
+      if (!synced && isSelf && source.setGameMode) {
         source.setGameMode(mode);
-      } else if (context.setPlayerGameMode && !sp->username.empty()) {
-        (void)context.setPlayerGameMode(sp->username, mode);
       }
       if (isSelf) {
         source.success("commands.gamemode.success.self", {modeKey}, true);
@@ -801,9 +825,10 @@ int setGameModeTargets(const Context &context, Source &source,
 
   // Fallback for session/hook-driven servers or unit tests where ServerPlayer
   // instances are not attached to source.entity or World::players().
-  if (sel.isSelfSelector() ||
-      (sel.playerName && !source.name.empty() &&
-       iequalsAscii(*sel.playerName, source.name))) {
+  if (source.entity == nullptr &&
+      (sel.isSelfSelector() ||
+       (sel.playerName && !source.name.empty() &&
+        iequalsAscii(*sel.playerName, source.name)))) {
     if (source.setGameMode) {
       source.setGameMode(mode);
       source.success("commands.gamemode.success.self", {modeKey}, true);

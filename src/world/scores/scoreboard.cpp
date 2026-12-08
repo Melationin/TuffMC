@@ -41,7 +41,12 @@ nbt::Tag encodeNumberFormat(const ScoreNumberFormat &fmt) {
     break;
   case ScoreNumberFormat::Kind::Styled:
     tag.put("type", nbt::Tag::makeString("minecraft:styled"));
-    tag.put("style", fmt.payload.isCompound() ? fmt.payload : nbt::Tag::makeCompound());
+    if (fmt.payload.isCompound()) {
+      for (const auto &[k, v] : fmt.payload.asCompound()) {
+        if (k != "type")
+          tag.put(k, v);
+      }
+    }
     break;
   case ScoreNumberFormat::Kind::None:
     break;
@@ -65,8 +70,19 @@ ScoreNumberFormat decodeNumberFormat(const nbt::Tag *tag) {
       out.payload = *v;
   } else if (type == "minecraft:styled" || type == "styled") {
     out.kind = ScoreNumberFormat::Kind::Styled;
-    if (const nbt::Tag *s = tag->get("style"))
-      out.payload = *s;
+    nbt::Tag style = nbt::Tag::makeCompound();
+    bool hasFlatStyleFields = false;
+    for (const auto &[k, v] : tag->asCompound()) {
+      if (k == "type" || k == "style")
+        continue;
+      style.put(k, v);
+      hasFlatStyleFields = true;
+    }
+    if (!hasFlatStyleFields) {
+      if (const nbt::Tag *s = tag->get("style"); s && s->isCompound())
+        style = *s;
+    }
+    out.payload = std::move(style);
   }
   return out;
 }
@@ -819,6 +835,9 @@ void Scoreboard::loadNbt(const nbt::Tag &tag) {
       if (const nbt::Tag *lockTag = entry.get("Locked");
           lockTag && lockTag->isInteger()) {
         s->locked = (lockTag->asNumber() != 0);
+      } else {
+        // Java 26.1 Score.Packed.MAP_CODEC defaults missing "Locked" to false.
+        s->locked = false;
       }
       if (const nbt::Tag *dispTag = entry.get("display")) {
         s->display = readTextComponentString(dispTag);

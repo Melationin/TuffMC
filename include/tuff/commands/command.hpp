@@ -189,6 +189,14 @@ struct Source {
     int value = 0;
   };
   std::shared_ptr<ReturnFrame> returnFrame;
+  // 对应 ExecutionContext.commandQuota / max_command_sequence_length（跨函数调用与分叉共享配额）。
+  struct ExecutionBudget {
+    int remainingCommands = 65536;
+    bool exhausted = false;
+  };
+  std::shared_ptr<ExecutionBudget> executionBudget;
+  // 对应 ChainModifiers.isReturn()：处于 `/return run` 链内时仅执行首个存活执行源并回写返回值。
+  bool isReturnChain = false;
 
   void success(std::string key, std::vector<std::string> args = {},
                bool broadcast = false);

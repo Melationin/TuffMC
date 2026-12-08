@@ -484,12 +484,30 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setExternalGameTime(true);
     set.levels_.push_back(std::move(level));
   }
+  World *bossBarPrimary = nullptr;
+  if (DimensionLevel *ow = set.overworld(); ow && ow->world) {
+    bossBarPrimary = ow->world.get();
+  } else {
+    for (const auto &level : set.levels_) {
+      if (level && level->world) {
+        bossBarPrimary = level->world.get();
+        break;
+      }
+    }
+  }
+  if (bossBarPrimary) {
+    for (const auto &level : set.levels_) {
+      if (level && level->world && level->world.get() != bossBarPrimary) {
+        BossBarManager::shareWithPrimary(*level->world, *bossBarPrimary);
+      }
+    }
+    (void)storage::loadCustomBossEventsSavedData(
+        layout, BossBarManager::forWorld(*bossBarPrimary));
+  }
   if (DimensionLevel *ow = set.overworld(); ow && ow->world) {
     (void)ow->world->scoreboard().loadFile(Scoreboard::savedDataPath(worldDir));
     (void)loadCommandStorage(*ow->world, worldDir);
     (void)loadWorldMaps(*ow->world, worldDir);
-    (void)storage::loadCustomBossEventsSavedData(
-        layout, BossBarManager::forWorld(*ow->world));
     (void)storage::loadStopwatchesSavedData(
         layout, storage::stopwatchesForWorld(*ow->world));
   }
@@ -833,10 +851,25 @@ void ServerWorldSet::saveMetadataAndTickets() {
     (void)sb.saveIfDirty(Scoreboard::savedDataPath(worldDir_));
     (void)saveCommandStorage(*ow->world, worldDir_);
     (void)saveWorldMaps(*ow->world, worldDir_);
-    (void)storage::saveCustomBossEventsSavedData(
-        layout, BossBarManager::forWorld(*ow->world));
     (void)storage::saveStopwatchesSavedData(
         layout, storage::stopwatchesForWorld(*ow->world));
+  }
+  {
+    World *bossBarPrimary = nullptr;
+    if (DimensionLevel *ow = overworld(); ow && ow->world) {
+      bossBarPrimary = ow->world.get();
+    } else {
+      for (const auto &level : levels_) {
+        if (level && level->world) {
+          bossBarPrimary = level->world.get();
+          break;
+        }
+      }
+    }
+    if (bossBarPrimary) {
+      (void)storage::saveCustomBossEventsSavedData(
+          layout, BossBarManager::forWorld(*bossBarPrimary));
+    }
   }
   setWorldMetadataTime(metadata_, metadata_.gameTime);
   saveWorldMetadata(worldDir_, metadata_);

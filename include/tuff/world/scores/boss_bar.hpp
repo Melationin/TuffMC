@@ -55,12 +55,20 @@ struct CustomBossBar {
   bool darkenScreen = false;
   bool playMusic = false;
   bool createWorldFog = false;
+  /// 持久化成员集合：存储玩家规范小写连字符 UUID 字符串（对齐 `CustomBossEvent.players`）。
   std::set<std::string> players;
 
   float progress() const noexcept;
+  bool hasPlayerUuid(const std::array<std::int32_t, 4> &uuid) const;
+  bool addPlayerUuid(const std::array<std::int32_t, 4> &uuid);
+  bool removePlayerUuid(const std::array<std::int32_t, 4> &uuid);
 };
 
-/// 管理一个 `World` 下所有通过 `/bossbar` 创建的自定义 BossBar。
+std::string formatBossBarUuid(const std::array<std::int32_t, 4> &words);
+bool parseBossBarUuid(std::string_view text,
+                      std::array<std::int32_t, 4> &outWords);
+
+/// 管理服务器级（或单 `World` 下）所有通过 `/bossbar` 创建的自定义 BossBar。
 class BossBarManager {
 public:
   CustomBossBar *create(std::string id, nbt::Tag nameComponent,
@@ -75,8 +83,12 @@ public:
   void setObservers(const WorldObservers *observers) noexcept {
     observers_ = observers;
   }
+  void addObservers(const WorldObservers *observers);
+  void removeObservers(const WorldObservers *observers);
 
   static BossBarManager &forWorld(const World &world);
+  /// 将 `secondary` 维度共享绑定到 `primary` 维度所属的同一个服务器级 `BossBarManager`。
+  static void shareWithPrimary(const World &secondary, const World &primary);
   static void clearWorld(const World &world);
 
 private:
@@ -85,6 +97,7 @@ private:
   std::map<std::string, CustomBossBar, std::less<>> bars_;
   std::uint64_t nextUuidCounter_ = 1;
   const WorldObservers *observers_ = nullptr;
+  std::vector<const WorldObservers *> linkedObservers_;
 };
 
 std::optional<BossBarColor> parseBossBarColor(std::string_view name);

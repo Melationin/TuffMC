@@ -2097,17 +2097,9 @@ void registerReturnCommand(Dispatcher &dispatcher) {
               [](const Context &, const Source &src,
                  const CommandContext &) -> std::vector<Source> {
                 Source child = src;
-                auto outerCb = src.resultCallback;
-                auto frame = src.returnFrame;
-                child.resultCallback = [outerCb, frame](bool ok, int res) {
-                  if (frame) {
-                    frame->returned = true;
-                    frame->success = ok;
-                    frame->value = res;
-                  }
-                  if (outerCb)
-                    outerCb(ok, res);
-                };
+                child.isReturnChain = true;
+                if (!child.returnFrame)
+                  child.returnFrame = std::make_shared<Source::ReturnFrame>();
                 return {std::move(child)};
               })));
 }

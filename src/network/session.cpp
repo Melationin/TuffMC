@@ -3836,7 +3836,22 @@ void Session::runCommand(std::string_view line) {
   source.pitch = pitch_;
   source.entity = playerEntity_.get();
   source.setGameMode = [this](int mode) { setGameMode(mode); };
-  if (commands_->run(line, source, *commandContext_) < 0) {
+  command::Context runCtx = *commandContext_;
+  if (!runCtx.setPlayerGameMode) {
+    runCtx.setPlayerGameMode = [this](std::string_view target, int mode) -> int {
+      if (target == username_) {
+        setGameMode(mode);
+        return 1;
+      }
+      return 0;
+    };
+  }
+  if (commands_->run(line, source, runCtx) < 0) {
+    if (!source.messages.empty()) {
+      for (const auto &message : source.messages)
+        sendCommandMessage(message);
+      return;
+    }
     // The client parses against the exported tree before sending, so this is a
     // malformed or unknown line: brigadier would answer with a syntax error.
     Writer out;

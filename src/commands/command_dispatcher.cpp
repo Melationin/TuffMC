@@ -1,5 +1,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
@@ -36,7 +38,15 @@ Vec3 Source::anchorPosition() const {
 }
 
 Source Source::withWorld(World *w) const {
+  if (w == world)
+    return *this;
   Source copy = *this;
+  if (world != nullptr && w != nullptr) {
+    const double scale =
+        teleportationScale(world->dimension(), w->dimension());
+    copy.position.x *= scale;
+    copy.position.z *= scale;
+  }
   copy.world = w;
   return copy;
 }
@@ -55,8 +65,20 @@ Source Source::withRotation(float newYaw, float newPitch) const {
 }
 
 Source Source::withEntity(Entity *e) const {
+  if (e == entity)
+    return *this;
   Source copy = *this;
   copy.entity = e;
+  copy.setGameMode = {};
+  if (e != nullptr) {
+    if (const auto *sp = dynamic_cast<const ServerPlayer *>(e)) {
+      copy.name = sp->username;
+    } else if (const auto &cn = e->customName(); cn.has_value()) {
+      copy.name = *cn;
+    } else {
+      copy.name = std::string(e->typeName());
+    }
+  }
   return copy;
 }
 
@@ -346,10 +368,20 @@ bool checkMaxBounds(const Node &node, double value) {
 }
 
 bool parseArgumentInto(const Node &node, StringReader &reader,
-                       CommandContext &ctx) {
+                       const Source &source, CommandContext &ctx,
+                       CommandSyntaxError *outErr = nullptr) {
   const std::size_t start = reader.cursor();
   CommandSyntaxError err;
   bool isGreedy = false;
+  auto setSelectorNotAllowed = [&]() {
+    reader.setCursor(start);
+    if (outErr) {
+      outErr->key = "argument.entity.selector.not_allowed";
+      outErr->args.clear();
+      outErr->message = "Selector not allowed";
+      outErr->cursor = start;
+    }
+  };
 
   switch (node.argumentKind) {
   case Node::ArgumentKind::Bool: {
@@ -462,9 +494,18 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
     break;
   }
   case Node::ArgumentKind::EntitySingle: {
+    if (reader.canRead() && reader.peek() == '@' &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     auto sel = parseEntitySelector(reader, true, false, &err);
     if (!sel)
       return false;
+    if (sel->usesSelector && source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     const std::string raw =
         reader.string().substr(start, reader.cursor() - start);
     ctx.set(node.name, std::move(*sel), raw);
@@ -472,9 +513,18 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
     break;
   }
   case Node::ArgumentKind::Entities: {
+    if (reader.canRead() && reader.peek() == '@' &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     auto sel = parseEntitySelector(reader, false, false, &err);
     if (!sel)
       return false;
+    if (sel->usesSelector && source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     const std::string raw =
         reader.string().substr(start, reader.cursor() - start);
     ctx.set(node.name, std::move(*sel), raw);
@@ -482,9 +532,18 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
     break;
   }
   case Node::ArgumentKind::PlayerSingle: {
+    if (reader.canRead() && reader.peek() == '@' &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     auto sel = parseEntitySelector(reader, true, true, &err);
     if (!sel)
       return false;
+    if (sel->usesSelector && source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     const std::string raw =
         reader.string().substr(start, reader.cursor() - start);
     ctx.set(node.name, std::move(*sel), raw);
@@ -492,9 +551,18 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
     break;
   }
   case Node::ArgumentKind::Players: {
+    if (reader.canRead() && reader.peek() == '@' &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     auto sel = parseEntitySelector(reader, false, true, &err);
     if (!sel)
       return false;
+    if (sel->usesSelector && source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     const std::string raw =
         reader.string().substr(start, reader.cursor() - start);
     ctx.set(node.name, std::move(*sel), raw);
@@ -822,11 +890,21 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
   }
   case Node::ArgumentKind::ScoreHolderSingle:
   case Node::ArgumentKind::ScoreHolderMultiple: {
+    if (reader.canRead() && reader.peek() == '@' &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     auto sh = parseScoreHolder(
         reader, node.argumentKind == Node::ArgumentKind::ScoreHolderMultiple,
         &err);
     if (!sh)
       return false;
+    if (sh->selector && sh->selector->usesSelector &&
+        source.permissionLevel < 2) {
+      setSelectorNotAllowed();
+      return false;
+    }
     ctx.set(node.name, std::move(*sh),
             std::string(reader.string().substr(start, reader.cursor() - start)));
     break;
@@ -871,6 +949,7 @@ struct ParsedStage {
 
 struct ParseResult {
   std::vector<ParsedStage> stages;
+  CommandSyntaxError error;
 };
 
 bool parseRecursive(const Node *node, StringReader &reader,
@@ -927,7 +1006,12 @@ bool parseRecursive(const Node *node, StringReader &reader,
     if (child->requirement && !child->requirement(source))
       continue;
     CommandContext nextCtx = currentCtx;
-    if (!parseArgumentInto(*child, reader, nextCtx)) {
+    CommandSyntaxError argErr;
+    if (!parseArgumentInto(*child, reader, source, nextCtx, &argErr)) {
+      if (!argErr.key.empty() &&
+          (out.error.key.empty() || argErr.cursor >= out.error.cursor)) {
+        out.error = std::move(argErr);
+      }
       reader.setCursor(tokenPos);
       continue;
     }
@@ -969,7 +1053,8 @@ int invokeExecutable(const Node &node, const Context &context, Source &source,
   return -1;
 }
 
-std::vector<std::string> defaultSuggestionsForArgument(const Node &node) {
+std::vector<std::string> defaultSuggestionsForArgument(const Node &node,
+                                                       const Source &source) {
   switch (node.argumentKind) {
   case Node::ArgumentKind::Bool:
     return {"true", "false"};
@@ -990,6 +1075,8 @@ std::vector<std::string> defaultSuggestionsForArgument(const Node &node) {
   case Node::ArgumentKind::Entities:
   case Node::ArgumentKind::PlayerSingle:
   case Node::ArgumentKind::Players:
+    if (source.permissionLevel < 2)
+      return {};
     return {"@p", "@a", "@r", "@e", "@s", "@n"};
   case Node::ArgumentKind::Swizzle:
     return {"x", "y", "z", "xy", "xz", "yz", "xyz"};
@@ -1008,8 +1095,12 @@ std::vector<std::string> defaultSuggestionsForArgument(const Node &node) {
     return out;
   }
   case Node::ArgumentKind::ScoreHolderSingle:
+    if (source.permissionLevel < 2)
+      return {};
     return {"@p", "@s", "@r", "@n"};
   case Node::ArgumentKind::ScoreHolderMultiple:
+    if (source.permissionLevel < 2)
+      return {"*"};
     return {"*", "@a", "@e", "@p", "@s"};
   case Node::ArgumentKind::Resource:
   case Node::ArgumentKind::ResourceOrTag:
@@ -1036,6 +1127,30 @@ bool matchSuggestionPrefix(std::string_view candidate,
   return false;
 }
 
+const WorldGameRules *resolveGameRules(const Context &ctx,
+                                       const Source &src) noexcept {
+  if (ctx.gameRules)
+    return ctx.gameRules;
+  if (src.world)
+    return &src.world->rules;
+  if (ctx.world)
+    return &ctx.world->rules;
+  return nullptr;
+}
+
+int resolveMaxCommandSequenceLength(const Context &ctx,
+                                    const Source &src) noexcept {
+  const WorldGameRules *rules = resolveGameRules(ctx, src);
+  const int raw = rules ? rules->maxCommandChainLength : 65536;
+  return std::max(1, raw);
+}
+
+int resolveMaxCommandForks(const Context &ctx, const Source &src) noexcept {
+  const WorldGameRules *rules = resolveGameRules(ctx, src);
+  const int raw = rules ? rules->maxCommandForks : 65536;
+  return std::max(0, raw);
+}
+
 } // namespace
 
 int Dispatcher::run(std::string_view line, Source &source,
@@ -1057,13 +1172,43 @@ int Dispatcher::run(std::string_view line, Source &source,
   ParseResult parsed;
   if (!parseRecursive(root_.get(), reader, source, CommandContext{}, scratch,
                       parsed, 0)) {
+    if (parsed.error.key == "argument.entity.selector.not_allowed") {
+      source.failure(parsed.error.key, parsed.error.args);
+    }
     return -1;
   }
   if (parsed.stages.empty())
     return -1;
 
+  // Match Vanilla Commands.executeCommandInContext: top-level invocation creates
+  // a shared ExecutionBudget (max_command_sequence_length) and releases it on
+  // exit so nested functions/commands share the same quota while subsequent
+  // top-level invocations on the same Source start fresh.
+  const bool ownBudget = (source.executionBudget == nullptr);
+  if (ownBudget) {
+    source.executionBudget = std::make_shared<Source::ExecutionBudget>();
+    source.executionBudget->remainingCommands =
+        resolveMaxCommandSequenceLength(runCtx, source);
+    source.executionBudget->exhausted = false;
+  }
+  struct BudgetResetGuard {
+    Source &src;
+    bool active = false;
+    ~BudgetResetGuard() {
+      if (active)
+        src.executionBudget.reset();
+    }
+  } budgetGuard{source, ownBudget};
+
+  if (source.executionBudget->exhausted ||
+      source.executionBudget->remainingCommands <= 0) {
+    source.executionBudget->exhausted = true;
+    return 0;
+  }
+
   // Single-stage direct execution without redirect/fork avoids copying Source.
   if (parsed.stages.size() == 1) {
+    --source.executionBudget->remainingCommands;
     const ParsedStage &finalStage = parsed.stages.front();
     const int res =
         invokeExecutable(*finalStage.node, runCtx, source, finalStage.cmdCtx);
@@ -1072,12 +1217,16 @@ int Dispatcher::run(std::string_view line, Source &source,
     return res;
   }
 
-  // Execute redirect/fork chain across stages.
+  // Execute redirect/fork chain across stages (matching BuildContexts.java).
+  const int maxForks = resolveMaxCommandForks(runCtx, source);
   bool forked = false;
   std::vector<Source> activeSources;
   Source seed = source;
   seed.messages.clear();
   seed.hadFailure = false;
+  bool inReturnChain = seed.isReturnChain;
+  std::shared_ptr<Source::ReturnFrame> activeReturnFrame = seed.returnFrame;
+  std::function<void(bool, int)> returnOuterCallback = seed.resultCallback;
   activeSources.push_back(std::move(seed));
 
   for (std::size_t i = 0; i + 1 < parsed.stages.size(); ++i) {
@@ -1089,26 +1238,83 @@ int Dispatcher::run(std::string_view line, Source &source,
     std::vector<Source> nextSources;
     for (const Source &src : activeSources) {
       auto produced = stage.node->redirectModifier(runCtx, src, stage.cmdCtx);
-      if (produced.empty() && src.resultCallback)
-        src.resultCallback(false, 0);
-      for (auto &ps : produced)
+      // Match BuildContexts.java:71-74: abort entire chain when combined forks
+      // reach max_command_forks without running past the limit.
+      if (nextSources.size() + produced.size() >=
+          static_cast<std::size_t>(maxForks)) {
+        source.failure("command.forkLimit", {std::to_string(maxForks)});
+        return 0;
+      }
+      for (auto &ps : produced) {
+        if (!inReturnChain && ps.isReturnChain) {
+          inReturnChain = true;
+          activeReturnFrame = ps.returnFrame;
+          returnOuterCallback = src.resultCallback;
+        }
         nextSources.push_back(std::move(ps));
+      }
     }
     activeSources = std::move(nextSources);
-    if (activeSources.empty())
+    if (activeSources.empty()) {
+      // Match BuildContexts.java:93-96 + FallthroughTask.java:16-19:
+      // Dropped non-return conditional/fork branches do NOT invoke
+      // resultCallback(false, 0). Only a `/return run` chain reports failure
+      // when all branches are eliminated before reaching the leaf.
+      if (inReturnChain) {
+        source.hadFailure = true;
+        if (activeReturnFrame) {
+          activeReturnFrame->returned = true;
+          activeReturnFrame->success = false;
+          activeReturnFrame->value = 0;
+        }
+        if (returnOuterCallback)
+          returnOuterCallback(false, 0);
+      }
       return 0;
+    }
+  }
+
+  // Match BuildContexts.java:106-110 + ReturnFromCommandCustomModifier:
+  // Inside `/return run`, execute the leaf command ONLY for the first surviving
+  // source and propagate its result to the return frame / callback.
+  if (inReturnChain && activeSources.size() > 1) {
+    activeSources.resize(1);
   }
 
   const ParsedStage &finalStage = parsed.stages.back();
   int totalResult = 0;
   for (Source &branchSrc : activeSources) {
+    if (source.executionBudget->exhausted ||
+        source.executionBudget->remainingCommands <= 0) {
+      source.executionBudget->exhausted = true;
+      break;
+    }
+    --source.executionBudget->remainingCommands;
+
     branchSrc.messages.clear();
     branchSrc.hadFailure = false;
+    // Clear ChainModifiers.isReturn on the child source before executing the
+    // leaf so nested `/function` invocations do not inherit the outer return
+    // chain flag onto their own internal commands.
+    branchSrc.isReturnChain = false;
+    const bool frameWasReturned =
+        (branchSrc.returnFrame && branchSrc.returnFrame->returned);
+
     const int res = invokeExecutable(*finalStage.node, runCtx, branchSrc,
                                      finalStage.cmdCtx);
+    const bool ok = !branchSrc.hadFailure;
     if (branchSrc.resultCallback)
-      branchSrc.resultCallback(!branchSrc.hadFailure, res);
-    if (res > 0 || !forked)
+      branchSrc.resultCallback(ok, res);
+    if (inReturnChain) {
+      if (branchSrc.hadFailure)
+        source.hadFailure = true;
+      if (activeReturnFrame) {
+        activeReturnFrame->returned = true;
+        activeReturnFrame->success = ok;
+        activeReturnFrame->value = res;
+      }
+    }
+    if (inReturnChain || res > 0 || !forked)
       totalResult += res;
     if (!branchSrc.silent) {
       for (auto &msg : branchSrc.messages) {
@@ -1116,6 +1322,12 @@ int Dispatcher::run(std::string_view line, Source &source,
           continue;
         source.messages.push_back(std::move(msg));
       }
+    }
+    if (inReturnChain)
+      break;
+    if (!frameWasReturned && branchSrc.returnFrame &&
+        branchSrc.returnFrame->returned) {
+      break;
     }
   }
   return totalResult;
@@ -1168,7 +1380,7 @@ Completion Dispatcher::suggestions(std::string_view line,
             continue;
           CommandContext probeCtx = cmdCtx;
           reader.setCursor(tokenPos);
-          if (!parseArgumentInto(*child, reader, probeCtx))
+          if (!parseArgumentInto(*child, reader, source, probeCtx))
             continue;
           if (reader.canRead() && reader.peek() == ' ') {
             next = child.get();
@@ -1250,7 +1462,7 @@ Completion Dispatcher::suggestions(std::string_view line,
     } else if (!child->suggestions.empty()) {
       candidates = child->suggestions;
     } else {
-      candidates = defaultSuggestionsForArgument(*child);
+      candidates = defaultSuggestionsForArgument(*child, source);
     }
 
     const std::string_view prefix = hasInnerSpace ? subWord : word;

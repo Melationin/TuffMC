@@ -92,8 +92,9 @@ void testFunctionMacrosAndExecute() {
       "test:macro_give",
       {"$item replace entity Alice \\",
        "hotbar.0 with minecraft:$(item) $(cnt)"});
+  src.hadFailure = false;
   require(d.run("function test:macro_give {item:\"diamond\",cnt:5}", src,
-                ctx) >= 1,
+                ctx) == 0 && !src.hadFailure,
           "/function inline compound macro should succeed");
   require(alice->getInventoryItem(0).is(itemByName("minecraft:diamond")) &&
               alice->getInventoryItem(0).count == 5,
@@ -103,8 +104,9 @@ void testFunctionMacrosAndExecute() {
   require(d.run("data merge storage test:args {sub:{item:\"emerald\",cnt:9}}",
                 src, ctx) >= 0,
           "data merge storage setup");
+  src.hadFailure = false;
   require(d.run("function test:macro_give with storage test:args sub", src,
-                ctx) >= 1,
+                ctx) == 0 && !src.hadFailure,
           "/function with storage path should succeed");
   require(alice->getInventoryItem(0).is(itemByName("minecraft:emerald")) &&
               alice->getInventoryItem(0).count == 9,
@@ -118,16 +120,18 @@ void testFunctionMacrosAndExecute() {
   require(d.run("item replace block 4 65 4 container.0 with minecraft:gold_ingot 14",
                 src, ctx) == 1,
           "chest container.0 setup");
+  src.hadFailure = false;
   require(d.run("function test:macro_score with block 4 65 4 Items[0]", src,
-                ctx) >= 1,
+                ctx) == 0 && !src.hadFailure,
           "/function with block path should succeed");
   const Score *sBlock =
       world.scoreboard().getPlayerScoreInfo("Alice", "macro_val");
   require(sBlock != nullptr && sBlock->value == 14,
           "block macro should read Items[0].count == 14");
 
+  src.hadFailure = false;
   require(d.run("function test:macro_score with entity Alice Inventory[0]", src,
-                ctx) >= 1,
+                ctx) == 0 && !src.hadFailure,
           "/function with entity path should succeed");
   const Score *sEnt =
       world.scoreboard().getPlayerScoreInfo("Alice", "macro_val");

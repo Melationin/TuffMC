@@ -10,11 +10,14 @@
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -485,6 +488,201 @@ std::optional<nbt::Tag> parseSnbtCompoundImpl(StringReader &reader, int depth,
   return compound;
 }
 
+bool parseSnbtTypedArrayElement(std::string_view token, char arrType,
+                                std::int64_t &outValue) {
+  // Matches Java 26.1 SnbtGrammar.ArrayPrefix.buildNumber +
+  // IntegerLiteral.create (SnbtGrammar.java:682-874).
+  if (token.empty())
+    return false;
+  bool negative = false;
+  std::size_t pos = 0;
+  if (token[pos] == '-') {
+    negative = true;
+    ++pos;
+  } else if (token[pos] == '+') {
+    ++pos;
+  }
+  if (pos >= token.size())
+    return false;
+
+  int base = 10;
+  if (pos + 2 <= token.size() && token[pos] == '0' &&
+      (token[pos + 1] == 'x' || token[pos + 1] == 'X')) {
+    base = 16;
+    pos += 2;
+  } else if (pos + 2 <= token.size() && token[pos] == '0' &&
+             (token[pos + 1] == 'b' || token[pos + 1] == 'B')) {
+    base = 2;
+    pos += 2;
+  }
+  if (pos >= token.size())
+    return false;
+
+  std::string_view body = token.substr(pos);
+  char typeSuffix = '\0';
+  char signedPrefix = '\0'; // '\0' = default, 's' = signed, 'u' = unsigned
+
+  if (!body.empty()) {
+    const char last = static_cast<char>(
+        std::tolower(static_cast<unsigned char>(body.back())));
+    if (base == 16) {
+      // In hex numerals, 'b'/'B' is a valid hex digit, so it is only a byte
+      // type suffix when preceded by explicit 'u'/'s' signedness prefix.
+      if (last == 's' || last == 'i' || last == 'l') {
+        typeSuffix = last;
+        body.remove_suffix(1);
+        if (!body.empty()) {
+          const char pre = static_cast<char>(
+              std::tolower(static_cast<unsigned char>(body.back())));
+          if (pre == 'u' || pre == 's') {
+            signedPrefix = pre;
+            body.remove_suffix(1);
+          }
+        }
+      } else if (last == 'b' && body.size() >= 2) {
+        const char pre = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(body[body.size() - 2])));
+        if (pre == 'u' || pre == 's') {
+          typeSuffix = 'b';
+          signedPrefix = pre;
+          body.remove_suffix(2);
+        }
+      }
+    } else if (last == 'b' || last == 's' || last == 'i' || last == 'l') {
+      typeSuffix = last;
+      body.remove_suffix(1);
+      if (!body.empty()) {
+        const char pre = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(body.back())));
+        if (pre == 'u' || pre == 's') {
+          signedPrefix = pre;
+          body.remove_suffix(1);
+        }
+      }
+    }
+  }
+  if (body.empty() || body.front() == '_' || body.back() == '_')
+    return false;
+
+  std::string digits;
+  digits.reserve(body.size());
+  for (char c : body) {
+    if (c == '_')
+      continue;
+    if (base == 10) {
+      if (c < '0' || c > '9')
+        return false;
+    } else if (base == 2) {
+      if (c != '0' && c != '1')
+        return false;
+    } else {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+            (c >= 'A' && c <= 'F'))) {
+        return false;
+      }
+    }
+    digits.push_back(c);
+  }
+  if (digits.empty())
+    return false;
+  if (base == 10 && digits.size() > 1 && digits[0] == '0')
+    return false;
+
+  const char defaultType =
+      (arrType == 'B') ? 'b' : (arrType == 'I' ? 'i' : 'l');
+  const char actualType = typeSuffix ? typeSuffix : defaultType;
+  if (arrType == 'B') {
+    if (actualType != 'b')
+      return false;
+  } else if (arrType == 'I') {
+    if (actualType != 'b' && actualType != 's' && actualType != 'i')
+      return false;
+  } else if (arrType == 'L') {
+    if (actualType != 'b' && actualType != 's' && actualType != 'i' &&
+        actualType != 'l') {
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  const bool isSigned =
+      signedPrefix != '\0' ? (signedPrefix == 's') : (base == 10);
+  if (!isSigned) {
+    if (negative)
+      return false;
+    std::uint64_t uval = 0;
+    const auto res = std::from_chars(digits.data(), digits.data() + digits.size(),
+                                     uval, base);
+    if (res.ec != std::errc{} || res.ptr != digits.data() + digits.size())
+      return false;
+    switch (actualType) {
+    case 'b':
+      if (uval > 0xFFULL)
+        return false;
+      outValue = static_cast<std::int8_t>(uval);
+      return true;
+    case 's':
+      if (uval > 0xFFFFULL)
+        return false;
+      outValue = static_cast<std::int16_t>(uval);
+      return true;
+    case 'i':
+      if (uval > 0xFFFFFFFFULL)
+        return false;
+      outValue = static_cast<std::int32_t>(uval);
+      return true;
+    case 'l':
+      outValue = static_cast<std::int64_t>(uval);
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  std::string signedDigits;
+  signedDigits.reserve(digits.size() + (negative ? 1 : 0));
+  if (negative)
+    signedDigits.push_back('-');
+  signedDigits.append(digits);
+
+  std::int64_t sval = 0;
+  const auto res = std::from_chars(
+      signedDigits.data(), signedDigits.data() + signedDigits.size(), sval, base);
+  if (res.ec != std::errc{} ||
+      res.ptr != signedDigits.data() + signedDigits.size()) {
+    return false;
+  }
+  switch (actualType) {
+  case 'b':
+    if (sval < std::numeric_limits<std::int8_t>::min() ||
+        sval > std::numeric_limits<std::int8_t>::max()) {
+      return false;
+    }
+    outValue = static_cast<std::int8_t>(sval);
+    return true;
+  case 's':
+    if (sval < std::numeric_limits<std::int16_t>::min() ||
+        sval > std::numeric_limits<std::int16_t>::max()) {
+      return false;
+    }
+    outValue = static_cast<std::int16_t>(sval);
+    return true;
+  case 'i':
+    if (sval < std::numeric_limits<std::int32_t>::min() ||
+        sval > std::numeric_limits<std::int32_t>::max()) {
+      return false;
+    }
+    outValue = static_cast<std::int32_t>(sval);
+    return true;
+  case 'l':
+    outValue = sval;
+    return true;
+  default:
+    return false;
+  }
+}
+
 std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
                                                  int depth,
                                                  CommandSyntaxError *err) {
@@ -510,25 +708,26 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
                                          : nbt::Tag::makeLongArray());
     while (reader.canRead() && reader.peek() != ']') {
       reader.skipWhitespace();
-      auto elem = parseSnbtValueImpl(reader, depth + 1, err);
-      if (!elem || !elem->isInteger()) {
+      const std::string elemToken = reader.readUnquotedString();
+      std::int64_t elemValue = 0;
+      if (!parseSnbtTypedArrayElement(elemToken, arrType, elemValue)) {
         reader.setCursor(start);
         reader.setError(err, "snbt.parser.invalid_array_element_type", {},
                         "Invalid typed array element");
         return std::nullopt;
       }
       if (arrType == 'B') {
-        arr.asBytes().push_back(static_cast<std::int8_t>(elem->asNumber()));
+        arr.asBytes().push_back(static_cast<std::int8_t>(elemValue));
       } else if (arrType == 'I') {
-        arr.asInts().push_back(static_cast<std::int32_t>(elem->asNumber()));
+        arr.asInts().push_back(static_cast<std::int32_t>(elemValue));
       } else {
-        arr.asLongs().push_back(elem->asNumber());
+        arr.asLongs().push_back(elemValue);
       }
       reader.skipWhitespace();
       if (reader.canRead() && reader.peek() == ',') {
         reader.skip();
         reader.skipWhitespace();
-        if (reader.peek() == ']')
+        if (reader.canRead() && reader.peek() == ']')
           break;
       } else {
         break;
@@ -542,9 +741,7 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
     return arr;
   }
 
-  nbt::Tag list = nbt::Tag::makeList(0);
-  auto &items = list.asList();
-  bool heterogeneous = false;
+  std::vector<nbt::Tag> items;
   while (reader.canRead() && reader.peek() != ']') {
     reader.skipWhitespace();
     auto elem = parseSnbtValueImpl(reader, depth + 1, err);
@@ -552,17 +749,12 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
       reader.setCursor(start);
       return std::nullopt;
     }
-    if (items.empty()) {
-      list.setListElementType(elem->type());
-    } else if (elem->type() != list.listElementType()) {
-      heterogeneous = true;
-    }
     items.push_back(std::move(*elem));
     reader.skipWhitespace();
     if (reader.canRead() && reader.peek() == ',') {
       reader.skip();
       reader.skipWhitespace();
-      if (reader.peek() == ']')
+      if (reader.canRead() && reader.peek() == ']')
         break;
     } else {
       break;
@@ -573,18 +765,10 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
     reader.setCursor(start);
     return std::nullopt;
   }
-  if (heterogeneous) {
-    // 26.1 heterogeneous list wraps non-compound items as {"": value}.
-    list.setListElementType(10);
-    for (auto &item : items) {
-      if (!item.isCompound()) {
-        nbt::Tag wrapped = nbt::Tag::makeCompound();
-        wrapped.put("", std::move(item));
-        item = std::move(wrapped);
-      }
-    }
-  }
-  return list;
+  // Java 26.1 ListTag stores mixed/heterogeneous elements natively in memory
+  // (SnbtGrammar.java:654-656, NbtOps.java:345-347); binary NBT wrapping is
+  // handled transparently at serialization boundaries in nbt.cpp.
+  return nbt::Tag::makeList(0, std::move(items));
 }
 
 std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
@@ -733,7 +917,22 @@ std::string entityPlainName(const Entity &e) {
   return std::string(e.type().name);
 }
 
-nbt::Tag buildComparableEntityNbt(const Entity &e) {
+std::mt19937_64 &selectorRandomEngine() {
+  // Matches Java EntitySelectorParser.ORDER_RANDOM (Collections.shuffle):
+  // advances on every random selection call even within the same game tick,
+  // without perturbing the deterministic World::random simulation stream.
+  thread_local std::mt19937_64 engine([]() {
+    std::random_device rd;
+    const std::uint64_t s0 =
+        (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    const std::uint64_t s1 = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    return s0 ^ (s1 + 0x9E3779B97F4A7C15ULL);
+  }());
+  return engine;
+}
+
+nbt::Tag buildComparableEntityNbt(const Entity &e, const World *entityWorld) {
   if (!e.isPlayer()) {
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(e, err);
@@ -741,22 +940,45 @@ nbt::Tag buildComparableEntityNbt(const Entity &e) {
       return tag;
   }
   nbt::Tag tag = nbt::Tag::makeCompound();
-  tag.put("id", nbt::Tag::makeString(e.typeName()));
-  tag.put("UUID", nbt::Tag::makeIntArray({e.uuid[0], e.uuid[1], e.uuid[2], e.uuid[3]}));
-  {
-    std::vector<nbt::Tag> posList;
-    posList.reserve(3);
-    for (double v : {e.position.x, e.position.y, e.position.z})
-      posList.push_back(nbt::Tag::makeDouble(v));
-    tag.put("Pos", nbt::Tag::makeList(6, std::move(posList)));
+  tag.put("UUID", nbt::Tag::makeIntArray(
+                      {e.uuid[0], e.uuid[1], e.uuid[2], e.uuid[3]}));
+  Vec3 savedPos = e.position;
+  if (const auto veh = e.getVehicle()) {
+    savedPos = {veh->position.x, e.position.y, veh->position.z};
   }
-  {
-    std::vector<nbt::Tag> rotList;
-    rotList.reserve(2);
-    for (float v : {e.yaw, e.pitch})
-      rotList.push_back(nbt::Tag::makeFloat(v));
-    tag.put("Rotation", nbt::Tag::makeList(5, std::move(rotList)));
-  }
+  tag.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(savedPos.x),
+                                        nbt::Tag::makeDouble(savedPos.y),
+                                        nbt::Tag::makeDouble(savedPos.z)}));
+  tag.put("Motion",
+          nbt::Tag::makeList(6, {nbt::Tag::makeDouble(e.deltaMovement.x),
+                                 nbt::Tag::makeDouble(e.deltaMovement.y),
+                                 nbt::Tag::makeDouble(e.deltaMovement.z)}));
+  tag.put("Rotation",
+          nbt::Tag::makeList(5, {nbt::Tag::makeFloat(e.yaw),
+                                 nbt::Tag::makeFloat(e.pitch)}));
+  tag.put("OnGround", nbt::Tag::makeByte(e.onGround ? 1 : 0));
+  tag.put("Fire", nbt::Tag::makeShort(static_cast<std::int16_t>(
+                      std::clamp<int>(e.remainingFireTicks, -32768, 32767))));
+  tag.put("fall_distance", nbt::Tag::makeDouble(e.fallDistance));
+  tag.put("Air", nbt::Tag::makeShort(static_cast<std::int16_t>(e.airSupply())));
+  tag.put("PortalCooldown", nbt::Tag::makeInt(e.portalCooldown));
+  tag.put("Invulnerable", nbt::Tag::makeByte(e.isInvulnerable() ? 1 : 0));
+  if (e.isNoGravity())
+    tag.put("NoGravity", nbt::Tag::makeByte(1));
+  if (e.isSilent())
+    tag.put("Silent", nbt::Tag::makeByte(1));
+  if (e.isInvisible())
+    tag.put("Invisible", nbt::Tag::makeByte(1));
+  if (e.hasGlowingTag())
+    tag.put("Glowing", nbt::Tag::makeByte(1));
+  if (e.ticksFrozen() > 0)
+    tag.put("TicksFrozen", nbt::Tag::makeInt(e.ticksFrozen()));
+  if (e.hasVisualFire())
+    tag.put("HasVisualFire", nbt::Tag::makeByte(1));
+  if (const auto &cn = e.customName(); cn.has_value())
+    tag.put("CustomName", nbt::Tag::makeString(*cn));
+  if (e.isCustomNameVisible())
+    tag.put("CustomNameVisible", nbt::Tag::makeByte(1));
   if (!e.commandTags.empty()) {
     std::vector<nbt::Tag> tagList;
     tagList.reserve(e.commandTags.size());
@@ -764,13 +986,71 @@ nbt::Tag buildComparableEntityNbt(const Entity &e) {
       tagList.push_back(nbt::Tag::makeString(s));
     tag.put("Tags", nbt::Tag::makeList(8, std::move(tagList)));
   }
-  if (const auto &cn = e.customName(); cn.has_value())
-    tag.put("CustomName", nbt::Tag::makeString(*cn));
   if (const auto *sp = dynamic_cast<const ServerPlayer *>(&e)) {
+    // LivingEntity + ServerPlayer additional save data (Health, AbsorptionAmount,
+    // attributes, active_effects, equipment, EnderItems, seenCredits, etc.).
+    sp->addAdditionalSaveData(tag);
+
+    // Player.addAdditionalSaveData & ServerPlayer.addAdditionalSaveData fields
+    // (Player.java:646-661, ServerPlayer.java:420-440).
+    std::vector<nbt::Tag> invList;
+    for (int i = 0; i < 36; ++i) {
+      const ItemStack &st = sp->getInventoryItem(i);
+      if (st.empty())
+        continue;
+      nbt::Tag entry = encodeItemStackNbt(st, true);
+      if (!entry.isCompound())
+        entry = nbt::Tag::makeCompound();
+      entry.put("Slot", nbt::Tag::makeByte(static_cast<std::int8_t>(i)));
+      invList.push_back(std::move(entry));
+    }
+    tag.put("Inventory",
+            nbt::Tag::makeList(invList.empty() ? 0 : 10, std::move(invList)));
+    tag.put("SelectedItemSlot", nbt::Tag::makeInt(sp->selectedSlot));
+    tag.put("SleepTimer",
+            nbt::Tag::makeShort(static_cast<std::int16_t>(sp->sleepCounter)));
+    tag.put("XpP", nbt::Tag::makeFloat(sp->experienceProgress));
     tag.put("XpLevel", nbt::Tag::makeInt(sp->experienceLevel));
-    const ItemStack selected = sp->getItemBySlot(EquipmentSlot::MainHand);
+    tag.put("XpTotal", nbt::Tag::makeInt(sp->totalExperience));
+    tag.put("XpSeed", nbt::Tag::makeInt(sp->enchantmentSeed));
+    tag.put("Score", nbt::Tag::makeInt(
+                         sp->entityData().get<int>(ServerPlayer::kDataScoreId)));
+    tag.put("foodLevel", nbt::Tag::makeInt(sp->foodData.foodLevel));
+    tag.put("foodTickTimer", nbt::Tag::makeInt(sp->foodData.tickTimer));
+    tag.put("foodSaturationLevel",
+            nbt::Tag::makeFloat(sp->foodData.saturationLevel));
+    tag.put("foodExhaustionLevel",
+            nbt::Tag::makeFloat(sp->foodData.exhaustionLevel));
+    {
+      nbt::Tag abilities = nbt::Tag::makeCompound();
+      abilities.put("invulnerable", nbt::Tag::makeByte(sp->creative ? 1 : 0));
+      abilities.put("flying", nbt::Tag::makeByte(sp->flying ? 1 : 0));
+      abilities.put("mayfly",
+                    nbt::Tag::makeByte((sp->creative || sp->spectator) ? 1 : 0));
+      abilities.put("instabuild", nbt::Tag::makeByte(sp->creative ? 1 : 0));
+      abilities.put("mayBuild", nbt::Tag::makeByte(sp->mayBuild ? 1 : 0));
+      abilities.put("flySpeed", nbt::Tag::makeFloat(0.05f));
+      abilities.put("walkSpeed", nbt::Tag::makeFloat(0.1f));
+      tag.put("abilities", std::move(abilities));
+    }
+    tag.put("playerGameType", nbt::Tag::makeInt(sp->effectiveGameMode()));
+    tag.put("Dimension", nbt::Tag::makeString(
+                             entityWorld ? entityWorld->dimensionId()
+                                         : std::string("minecraft:overworld")));
+
+    // EntitySelectorOptions.java:319-324: include SelectedItem from active slot.
+    const ItemStack &selected =
+        sp->getInventoryItem(std::clamp(sp->selectedSlot, 0, 8));
     if (!selected.empty())
-      tag.put("SelectedItem", encodeItemStackNbt(selected));
+      tag.put("SelectedItem", encodeItemStackNbt(selected, true));
+  } else {
+    e.addAdditionalSaveData(tag);
+  }
+  if (e.extraNbt && e.extraNbt->isCompound()) {
+    for (const auto &[key, val] : e.extraNbt->asCompound()) {
+      if (!tag.contains(key))
+        tag.put(key, val);
+    }
   }
   return tag;
 }
@@ -783,9 +1063,11 @@ bool rotationMatches(const NumberRange &range, float rawDeg) noexcept {
 }
 
 bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
-                           const Source &src, const Entity &e,
+                           const Source &src, World *entityWorld, Entity &e,
                            const Vec3 &origin,
                            const std::optional<Aabb> &absAabb) {
+  World *resolvedWorld = entityWorld ? entityWorld
+                                     : (src.world ? src.world : ctx.world);
   if (sel.aliveOnly && !e.isAlive())
     return false;
   if (sel.playersOnlyType && !e.isPlayer())
@@ -814,8 +1096,8 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
       return false;
   }
   const Scoreboard *sb = ctx.scoreboard;
-  if (!sb && src.world)
-    sb = &src.world->scoreboard();
+  if (!sb && resolvedWorld)
+    sb = &resolvedWorld->scoreboard();
   if (!sel.teamFilters.empty()) {
     const PlayerTeam *team =
         sb ? sb->getPlayersTeam(entityScoreboardName(e)) : nullptr;
@@ -837,10 +1119,15 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
     }
   }
   if (!sel.advancementFilters.empty()) {
+    // Matches Java EntitySelectorOptions.java:436-455: player-only, and unknown
+    // advancements or unknown criteria always evaluate to false.
     const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
-    if (!sp)
+    if (!sp || !resolvedWorld)
       return false;
     for (const auto &af : sel.advancementFilters) {
+      const AdvancementDefinition *def = resolvedWorld->findAdvancement(af.id);
+      if (!def)
+        return false;
       const auto advIt = sp->advancements.find(af.id);
       if (af.done.has_value()) {
         const bool isDone =
@@ -849,6 +1136,10 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
           return false;
       } else {
         for (const auto &[crit, expected] : af.criteria) {
+          if (std::find(def->criteria.begin(), def->criteria.end(), crit) ==
+              def->criteria.end()) {
+            return false;
+          }
           const bool hasCrit =
               (advIt != sp->advancements.end() &&
                advIt->second.obtainedCriteria.contains(crit));
@@ -856,6 +1147,28 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
             return false;
         }
       }
+    }
+  }
+  if (!sel.predicates.empty()) {
+    // Matches Java EntitySelectorOptions.java:459-487: unknown predicate
+    // returns false even when negated; known predicate evaluates inverted ^ test.
+    if (!resolvedWorld)
+      return false;
+    for (const auto &[predId, inverted] : sel.predicates) {
+      const LootConditionNode *pred =
+          resolvedWorld->lootTables().findPredicate(predId);
+      if (!pred)
+        return false;
+      LootParams params;
+      params.world = resolvedWorld;
+      params.origin = e.position;
+      params.thisEntity = &e;
+      LootContext lootCtx = LootContext::Builder(params)
+                                .withRegistry(&resolvedWorld->lootTables())
+                                .create();
+      const bool matched = evaluateLootCondition(*pred, lootCtx);
+      if (inverted == matched)
+        return false;
     }
   }
   for (const auto &gf : sel.gameModeFilters) {
@@ -870,7 +1183,7 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
     bool matches = false;
     if (tyf.isTag) {
       const WorldTagBundle &tags =
-          src.world ? src.world->tagBundle() : *vanillaTagBundle();
+          resolvedWorld ? resolvedWorld->tagBundle() : *vanillaTagBundle();
       matches = tags.entityTypes.containsByName(tyf.id, e.typeName())
                     .value_or(false);
     } else {
@@ -880,7 +1193,7 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
       return false;
   }
   if (!sel.nbtFilters.empty()) {
-    const nbt::Tag actual = buildComparableEntityNbt(e);
+    const nbt::Tag actual = buildComparableEntityNbt(e, resolvedWorld);
     for (const auto &nbf : sel.nbtFilters) {
       if (compareNbt(nbf.compound, actual, true) == nbf.inverted)
         return false;
@@ -1462,6 +1775,7 @@ parseEntitySelector(StringReader &reader, bool singleOnly, bool playersOnly,
       bool hasGamemodeNotEquals = false;
       bool hasTypeEquals = false;
       bool hasTypeInverse = false;
+      bool hasAdvancements = false;
       bool isLimited = false;
       bool isSorted = false;
 
@@ -1774,12 +2088,19 @@ parseEntitySelector(StringReader &reader, bool singleOnly, bool playersOnly,
           }
           reader.skip();
         } else if (key == "advancements") {
+          if (hasAdvancements) {
+            reader.setCursor(start);
+            reader.setError(err, "argument.entity.options.inapplicable",
+                            {"advancements"}, "Duplicate advancements option");
+            return std::nullopt;
+          }
           if (!reader.canRead() || reader.peek() != '{') {
             reader.setCursor(start);
             return std::nullopt;
           }
           reader.skip();
           reader.skipWhitespace();
+          const std::size_t beforeAdvCount = sel.advancementFilters.size();
           while (reader.canRead() && reader.peek() != '}') {
             auto id = reader.readIdentifier(err);
             reader.skipWhitespace();
@@ -1844,6 +2165,17 @@ parseEntitySelector(StringReader &reader, bool singleOnly, bool playersOnly,
             return std::nullopt;
           }
           reader.skip();
+          if (sel.advancementFilters.size() > beforeAdvCount)
+            sel.includesEntities = false;
+          hasAdvancements = true;
+        } else if (key == "predicate") {
+          const bool inv = shouldInvert();
+          auto id = reader.readIdentifier(err);
+          if (!id) {
+            reader.setCursor(start);
+            return std::nullopt;
+          }
+          sel.predicates.emplace_back(std::move(*id), inv);
         } else {
           reader.setCursor(start);
           reader.setError(err, "argument.entity.options.unknown", {key},
@@ -1951,8 +2283,10 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
 
   if (currentEntity) {
+    World *selfWorld = src.world ? src.world : ctx.world;
     if (src.entity &&
-        entityMatchesSelector(*this, ctx, src, *src.entity, origin, absAabb)) {
+        entityMatchesSelector(*this, ctx, src, selfWorld, *src.entity, origin,
+                              absAabb)) {
       result.push_back(src.entity);
     }
     return result;
@@ -1962,7 +2296,7 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
     for (const auto &ent : w->entities) {
       if (!ent || ent->isRemoved())
         continue;
-      if (entityMatchesSelector(*this, ctx, src, *ent, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, w, *ent, origin, absAabb))
         result.push_back(ent.get());
     }
   }
@@ -1983,13 +2317,9 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
                                 b->distanceToSqr(origin);
                        });
       break;
-    case SelectorSort::Random: {
-      std::mt19937_64 rng(
-          src.world ? static_cast<std::uint64_t>(src.world->gameTime())
-                    : 0x9E3779B97F4A7C15ULL);
-      std::shuffle(result.begin(), result.end(), rng);
+    case SelectorSort::Random:
+      std::shuffle(result.begin(), result.end(), selectorRandomEngine());
       break;
-    }
     case SelectorSort::Arbitrary:
       break;
     }
@@ -2053,8 +2383,10 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
   }
 
   if (currentEntity) {
+    World *selfWorld = src.world ? src.world : ctx.world;
     if (auto *sp = dynamic_cast<ServerPlayer *>(src.entity)) {
-      if (entityMatchesSelector(*this, ctx, src, *sp, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, selfWorld, *sp, origin,
+                                absAabb))
         result.push_back(sp);
     }
     return result;
@@ -2065,7 +2397,7 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
       auto *sp = dynamic_cast<ServerPlayer *>(p);
       if (!sp || sp->isRemoved())
         continue;
-      if (entityMatchesSelector(*this, ctx, src, *sp, origin, absAabb))
+      if (entityMatchesSelector(*this, ctx, src, w, *sp, origin, absAabb))
         result.push_back(sp);
     }
   }
@@ -2086,13 +2418,9 @@ EntitySelector::findPlayers(const Context &ctx, const Source &src) const {
                                 b->distanceToSqr(origin);
                        });
       break;
-    case SelectorSort::Random: {
-      std::mt19937_64 rng(
-          src.world ? static_cast<std::uint64_t>(src.world->gameTime())
-                    : 0x9E3779B97F4A7C15ULL);
-      std::shuffle(result.begin(), result.end(), rng);
+    case SelectorSort::Random:
+      std::shuffle(result.begin(), result.end(), selectorRandomEngine());
       break;
-    }
     case SelectorSort::Arbitrary:
       break;
     }
@@ -3169,53 +3497,61 @@ bool nbtEqualExact(const nbt::Tag &a, const nbt::Tag &b) {
   }
 }
 
-void setListElementSafe(nbt::Tag &listTag, std::size_t idx, nbt::Tag elem) {
-  auto &vec = listTag.asList();
-  if (listTag.listElementType() == 0) {
-    listTag.setListElementType(elem.type());
-  } else if (listTag.listElementType() != elem.type()) {
-    for (nbt::Tag &existing : vec) {
-      if (!existing.isCompound()) {
-        nbt::Tag box = nbt::Tag::makeCompound();
-        box.put("", std::move(existing));
-        existing = std::move(box);
-      }
+std::int64_t numericTagAsInt64(const nbt::Tag &tag) noexcept {
+  if (tag.isInteger())
+    return tag.asNumber();
+  if (tag.isFloat() || tag.isDouble())
+    return static_cast<std::int64_t>(tag.asReal());
+  return 0;
+}
+
+bool isNbtTooDeep(const nbt::Tag &tag, int depth) noexcept {
+  if (depth >= 512)
+    return true;
+  if (tag.isCompound()) {
+    for (const auto &[_, child] : tag.asCompound()) {
+      if (isNbtTooDeep(child, depth + 1))
+        return true;
     }
-    listTag.setListElementType(10);
-    if (!elem.isCompound()) {
-      nbt::Tag box = nbt::Tag::makeCompound();
-      box.put("", std::move(elem));
-      elem = std::move(box);
+  } else if (tag.isList()) {
+    for (const nbt::Tag &elem : tag.asList()) {
+      if (isNbtTooDeep(elem, depth + 1))
+        return true;
     }
   }
+  return false;
+}
+
+void refreshListElementType(nbt::Tag &listTag) noexcept {
+  if (!listTag.isList())
+    return;
+  const auto &vec = listTag.asList();
+  if (vec.empty()) {
+    listTag.setListElementType(0);
+    return;
+  }
+  std::uint8_t homog = vec.front().type();
+  for (std::size_t i = 1; i < vec.size(); ++i) {
+    if (vec[i].type() != homog) {
+      homog = 0;
+      break;
+    }
+  }
+  listTag.setListElementType(homog);
+}
+
+void setListElementSafe(nbt::Tag &listTag, std::size_t idx, nbt::Tag elem) {
+  auto &vec = listTag.asList();
   vec[idx] = std::move(elem);
+  refreshListElementType(listTag);
 }
 
 void insertListElementsSafe(nbt::Tag &listTag, std::size_t pos,
                             const std::vector<nbt::Tag> &values) {
   auto &vec = listTag.asList();
-  for (std::size_t i = 0; i < values.size(); ++i) {
-    nbt::Tag elem = values[i];
-    if (vec.empty() && listTag.listElementType() == 0) {
-      listTag.setListElementType(elem.type());
-    } else if (listTag.listElementType() != elem.type()) {
-      for (nbt::Tag &existing : vec) {
-        if (!existing.isCompound()) {
-          nbt::Tag box = nbt::Tag::makeCompound();
-          box.put("", std::move(existing));
-          existing = std::move(box);
-        }
-      }
-      listTag.setListElementType(10);
-      if (!elem.isCompound()) {
-        nbt::Tag box = nbt::Tag::makeCompound();
-        box.put("", std::move(elem));
-        elem = std::move(box);
-      }
-    }
-    vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(pos + i),
-               std::move(elem));
-  }
+  vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(pos), values.begin(),
+             values.end());
+  refreshListElementType(listTag);
 }
 
 nbt::Tag makeDefaultContainerForNextSegment(const NbtPath::Segment &nextSeg,
@@ -3485,7 +3821,7 @@ std::vector<nbt::Tag *> NbtPath::getOrCreate(nbt::Tag &root,
         continue;
       switch (seg.kind) {
       case Segment::Kind::MatchRootObject:
-        if (compareNbt(seg.pattern, *tag, true))
+        if (tag->isCompound() && compareNbt(seg.pattern, *tag, true))
           next.push_back(tag);
         break;
       case Segment::Kind::CompoundChild:
@@ -3510,8 +3846,15 @@ std::vector<nbt::Tag *> NbtPath::getOrCreate(nbt::Tag &root,
         break;
       case Segment::Kind::AllElements:
         if (tag->isList()) {
-          for (nbt::Tag &elem : tag->asList())
-            next.push_back(&elem);
+          auto &vec = tag->asList();
+          if (vec.empty()) {
+            vec.push_back(proto);
+            refreshListElementType(*tag);
+            next.push_back(&vec.back());
+          } else {
+            for (nbt::Tag &elem : vec)
+              next.push_back(&elem);
+          }
         }
         break;
       case Segment::Kind::IndexedElement:
@@ -3563,7 +3906,7 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
         continue;
       switch (seg.kind) {
       case Segment::Kind::MatchRootObject:
-        if (compareNbt(seg.pattern, *tag, true))
+        if (tag->isCompound() && compareNbt(seg.pattern, *tag, true))
           next.push_back(tag);
         break;
       case Segment::Kind::CompoundChild:
@@ -3588,8 +3931,15 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
         break;
       case Segment::Kind::AllElements:
         if (tag->isList()) {
-          for (nbt::Tag &elem : tag->asList())
-            next.push_back(&elem);
+          auto &vec = tag->asList();
+          if (vec.empty()) {
+            vec.push_back(nextProto);
+            refreshListElementType(*tag);
+            next.push_back(&vec.back());
+          } else {
+            for (nbt::Tag &elem : vec)
+              next.push_back(&elem);
+          }
         }
         break;
       case Segment::Kind::IndexedElement:
@@ -3631,11 +3981,8 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
       continue;
     switch (last.kind) {
     case Segment::Kind::MatchRootObject:
-      if (compareNbt(last.pattern, *parent, true) && value.isCompound() &&
-          !nbtEqualExact(*parent, value)) {
-        *parent = value;
-        ++changed;
-      }
+      // Matches Java MatchRootObjectNode.setTag (NbtPathArgument.java:520-523):
+      // root-only {...} match never modifies the root compound and returns 0.
       break;
     case Segment::Kind::CompoundChild:
       if (parent->isCompound()) {
@@ -3657,36 +4004,69 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
       }
       break;
     case Segment::Kind::AllElements:
+      // Matches Java AllElementsNode.setTag (NbtPathArgument.java:185-212):
+      // empty collections receive one element (returns 1); non-empty collections
+      // replace every entry when at least one differs.
       if (parent->isList()) {
         auto &vec = parent->asList();
-        for (std::size_t i = 0; i < vec.size(); ++i) {
-          if (!nbtEqualExact(vec[i], value)) {
-            setListElementSafe(*parent, i, value);
-            ++changed;
+        if (vec.empty()) {
+          vec.push_back(value);
+          refreshListElementType(*parent);
+          ++changed;
+        } else {
+          int diffCount = 0;
+          for (const nbt::Tag &el : vec) {
+            if (!nbtEqualExact(el, value))
+              ++diffCount;
+          }
+          if (diffCount > 0) {
+            const std::size_t sz = vec.size();
+            vec.clear();
+            vec.assign(sz, value);
+            refreshListElementType(*parent);
+            changed += diffCount;
           }
         }
       } else if (parent->isByteArray() && value.isNumeric()) {
-        const auto v = static_cast<std::int8_t>(value.asNumber());
-        for (auto &b : parent->asBytes()) {
-          if (b != v) {
-            b = v;
-            ++changed;
+        auto &vec = parent->asBytes();
+        const auto v = static_cast<std::int8_t>(numericTagAsInt64(value));
+        if (vec.empty()) {
+          vec.push_back(v);
+          ++changed;
+        } else {
+          for (auto &b : vec) {
+            if (b != v) {
+              b = v;
+              ++changed;
+            }
           }
         }
       } else if (parent->isIntArray() && value.isNumeric()) {
-        const auto v = static_cast<std::int32_t>(value.asNumber());
-        for (auto &x : parent->asInts()) {
-          if (x != v) {
-            x = v;
-            ++changed;
+        auto &vec = parent->asInts();
+        const auto v = static_cast<std::int32_t>(numericTagAsInt64(value));
+        if (vec.empty()) {
+          vec.push_back(v);
+          ++changed;
+        } else {
+          for (auto &x : vec) {
+            if (x != v) {
+              x = v;
+              ++changed;
+            }
           }
         }
       } else if (parent->isLongArray() && value.isNumeric()) {
-        const std::int64_t v = value.asNumber();
-        for (auto &x : parent->asLongs()) {
-          if (x != v) {
-            x = v;
-            ++changed;
+        auto &vec = parent->asLongs();
+        const std::int64_t v = numericTagAsInt64(value);
+        if (vec.empty()) {
+          vec.push_back(v);
+          ++changed;
+        } else {
+          for (auto &x : vec) {
+            if (x != v) {
+              x = v;
+              ++changed;
+            }
           }
         }
       }
@@ -3705,7 +4085,7 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
         auto &vec = parent->asBytes();
         const int sz = static_cast<int>(vec.size());
         const int idx = last.index < 0 ? sz + last.index : last.index;
-        const auto v = static_cast<std::int8_t>(value.asNumber());
+        const auto v = static_cast<std::int8_t>(numericTagAsInt64(value));
         if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
           vec[static_cast<std::size_t>(idx)] = v;
           ++changed;
@@ -3714,7 +4094,7 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
         auto &vec = parent->asInts();
         const int sz = static_cast<int>(vec.size());
         const int idx = last.index < 0 ? sz + last.index : last.index;
-        const auto v = static_cast<std::int32_t>(value.asNumber());
+        const auto v = static_cast<std::int32_t>(numericTagAsInt64(value));
         if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
           vec[static_cast<std::size_t>(idx)] = v;
           ++changed;
@@ -3723,7 +4103,7 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
         auto &vec = parent->asLongs();
         const int sz = static_cast<int>(vec.size());
         const int idx = last.index < 0 ? sz + last.index : last.index;
-        const std::int64_t v = value.asNumber();
+        const std::int64_t v = numericTagAsInt64(value);
         if (idx >= 0 && idx < sz && vec[static_cast<std::size_t>(idx)] != v) {
           vec[static_cast<std::size_t>(idx)] = v;
           ++changed;
@@ -3731,13 +4111,22 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
       }
       break;
     case Segment::Kind::MatchElement:
+      // Matches Java MatchElementNode.setTag (NbtPathArgument.java:387-408):
+      // empty list appends value (changedCount = 1); non-empty list updates
+      // only elements matching pattern.
       if (parent->isList()) {
         auto &vec = parent->asList();
-        for (std::size_t i = 0; i < vec.size(); ++i) {
-          if (compareNbt(last.pattern, vec[i], true) &&
-              !nbtEqualExact(vec[i], value)) {
-            setListElementSafe(*parent, i, value);
-            ++changed;
+        if (vec.empty()) {
+          vec.push_back(value);
+          refreshListElementType(*parent);
+          ++changed;
+        } else {
+          for (std::size_t i = 0; i < vec.size(); ++i) {
+            if (compareNbt(last.pattern, vec[i], true) &&
+                !nbtEqualExact(vec[i], value)) {
+              setListElementSafe(*parent, i, value);
+              ++changed;
+            }
           }
         }
       }
@@ -3748,58 +4137,126 @@ int NbtPath::set(nbt::Tag &root, const nbt::Tag &value) const {
 }
 
 int NbtPath::insert(int index, nbt::Tag &root,
-                    const std::vector<nbt::Tag> &values) const {
-  if (segments.empty() || values.empty())
+                    const std::vector<nbt::Tag> &values,
+                    std::string *outError) const {
+  // Matches Java NbtPath.insert (NbtPathArgument.java:654-693):
+  // validates depth, rejects any non-list/non-array matched target, and
+  // enforces strict index bounds without clamping or partial mutation.
+  if (outError)
+    outError->clear();
+  if (segments.empty())
     return 0;
-  std::vector<nbt::Tag *> targets = getOrCreate(root, nbt::Tag::makeList(0, {}));
-  int changed = 0;
+
+  const int pathDepth = static_cast<int>(segments.size());
+  for (const nbt::Tag &v : values) {
+    if (isNbtTooDeep(v, pathDepth)) {
+      if (outError)
+        *outError = "arguments.nbtpath.too_deep";
+      return -1;
+    }
+  }
+
+  nbt::Tag working = root;
+  std::vector<nbt::Tag *> targets =
+      getOrCreate(working, nbt::Tag::makeList(0, {}));
+  if (targets.empty())
+    return 0;
+
+  bool hasNumericSource = false;
+  for (const nbt::Tag &v : values) {
+    if (v.isNumeric()) {
+      hasNumericSource = true;
+      break;
+    }
+  }
+
+  // Pass 1: validate every matched target BEFORE mutating any container.
   for (nbt::Tag *target : targets) {
-    if (!target)
-      continue;
+    if (!target ||
+        (!target->isList() && !target->isByteArray() && !target->isIntArray() &&
+         !target->isLongArray())) {
+      if (outError)
+        *outError = "commands.data.modify.expected_list";
+      return -1;
+    }
+    int sz = 0;
+    bool willAttemptInsert = false;
+    if (target->isList()) {
+      sz = static_cast<int>(target->asList().size());
+      willAttemptInsert = !values.empty();
+    } else if (target->isByteArray()) {
+      sz = static_cast<int>(target->asBytes().size());
+      willAttemptInsert = hasNumericSource;
+    } else if (target->isIntArray()) {
+      sz = static_cast<int>(target->asInts().size());
+      willAttemptInsert = hasNumericSource;
+    } else {
+      sz = static_cast<int>(target->asLongs().size());
+      willAttemptInsert = hasNumericSource;
+    }
+    if (willAttemptInsert) {
+      const int pos = index < 0 ? (sz + index + 1) : index;
+      if (pos < 0 || pos > sz) {
+        if (outError)
+          *outError = "commands.data.modify.invalid_index";
+        return -1;
+      }
+    }
+  }
+
+  // Pass 2: apply validated insertions.
+  int modifiedCount = 0;
+  for (nbt::Tag *target : targets) {
+    bool modified = false;
     if (target->isList()) {
       const int sz = static_cast<int>(target->asList().size());
-      int pos = index < 0 ? (sz + index + 1) : index;
-      pos = std::clamp(pos, 0, sz);
-      insertListElementsSafe(*target, static_cast<std::size_t>(pos), values);
-      changed += static_cast<int>(values.size());
+      const int pos = index < 0 ? (sz + index + 1) : index;
+      if (!values.empty()) {
+        insertListElementsSafe(*target, static_cast<std::size_t>(pos), values);
+        modified = true;
+      }
     } else if (target->isByteArray()) {
       auto &vec = target->asBytes();
       const int sz = static_cast<int>(vec.size());
-      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
-      for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].isNumeric())
+      int pos = index < 0 ? (sz + index + 1) : index;
+      for (const nbt::Tag &v : values) {
+        if (!v.isNumeric())
           continue;
         vec.insert(vec.begin() + pos,
-                   static_cast<std::int8_t>(values[i].asNumber()));
+                   static_cast<std::int8_t>(numericTagAsInt64(v)));
         ++pos;
-        ++changed;
+        modified = true;
       }
     } else if (target->isIntArray()) {
       auto &vec = target->asInts();
       const int sz = static_cast<int>(vec.size());
-      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
-      for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].isNumeric())
+      int pos = index < 0 ? (sz + index + 1) : index;
+      for (const nbt::Tag &v : values) {
+        if (!v.isNumeric())
           continue;
         vec.insert(vec.begin() + pos,
-                   static_cast<std::int32_t>(values[i].asNumber()));
+                   static_cast<std::int32_t>(numericTagAsInt64(v)));
         ++pos;
-        ++changed;
+        modified = true;
       }
     } else if (target->isLongArray()) {
       auto &vec = target->asLongs();
       const int sz = static_cast<int>(vec.size());
-      int pos = std::clamp(index < 0 ? (sz + index + 1) : index, 0, sz);
-      for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].isNumeric())
+      int pos = index < 0 ? (sz + index + 1) : index;
+      for (const nbt::Tag &v : values) {
+        if (!v.isNumeric())
           continue;
-        vec.insert(vec.begin() + pos, values[i].asNumber());
+        vec.insert(vec.begin() + pos, numericTagAsInt64(v));
         ++pos;
-        ++changed;
+        modified = true;
       }
     }
+    if (modified)
+      ++modifiedCount;
   }
-  return changed;
+
+  root = std::move(working);
+  return modifiedCount;
 }
 
 int NbtPath::remove(nbt::Tag &root) const {

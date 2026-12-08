@@ -238,6 +238,7 @@ struct EntitySelector {
   std::vector<NbtFilter> nbtFilters;
   std::vector<ScoreFilter> scoreFilters;
   std::vector<AdvancementFilter> advancementFilters;
+  std::vector<std::pair<std::string, bool>> predicates;
 
   bool isSingle() const noexcept { return maxResults == 1; }
   bool isSelfSelector() const noexcept { return currentEntity; }
@@ -279,7 +280,8 @@ struct NbtPath {
                                       const nbt::Tag &defaultLeaf) const;
   int set(nbt::Tag &root, const nbt::Tag &value) const;
   int insert(int index, nbt::Tag &root,
-             const std::vector<nbt::Tag> &values) const;
+             const std::vector<nbt::Tag> &values,
+             std::string *outError = nullptr) const;
   int remove(nbt::Tag &root) const;
   int countMatching(const nbt::Tag &root) const;
 };

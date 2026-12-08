@@ -11,6 +11,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -2378,6 +2379,484 @@ void testMigratedCommandsWithRealSelectors() {
               !eff->visible,
           "/effect give applied speed for 200 ticks, amp 1, hideParticles=true");
 }
+
+void testTrack5cP0Fixes() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  // --- S5C-P0-1: /execute in <dimension> coordinate scaling ---
+  {
+    ServerWorldSet worldSet;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem.id = "minecraft:overworld";
+    owLevel->world = std::make_unique<World>(overworldDimensionType(), 1000000,
+                                             "minecraft:overworld");
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem.id = "minecraft:the_nether";
+    netherLevel->world = std::make_unique<World>(netherDimensionType(), 1000000,
+                                                 "minecraft:the_nether");
+    auto endLevel = std::make_unique<DimensionLevel>();
+    endLevel->stem.id = "minecraft:the_end";
+    endLevel->world = std::make_unique<World>(endDimensionType(), 1000000,
+                                              "minecraft:the_end");
+
+    World &overworld = *owLevel->world;
+    World &nether = *netherLevel->world;
+    World &theEnd = *endLevel->world;
+    worldSet.levels().push_back(std::move(owLevel));
+    worldSet.levels().push_back(std::move(netherLevel));
+    worldSet.levels().push_back(std::move(endLevel));
+
+    for (int cx = -1; cx <= 8; ++cx) {
+      for (int cz = -1; cz <= 8; ++cz) {
+        overworld.loadChunk(cx, cz);
+        nether.loadChunk(cx, cz);
+        theEnd.loadChunk(cx, cz);
+      }
+    }
+
+    Context ctx;
+    ctx.world = &overworld;
+    ctx.worlds = &worldSet;
+
+    Source src;
+    src.permissionLevel = 2;
+    src.name = "Tester";
+    src.world = &overworld;
+    src.position = {80.0, 70.0, 16.0};
+
+    // Overworld (1.0) -> Nether (8.0): divides X/Z by 8, leaves Y unchanged (10, 70, 2)
+    require(dispatcher.run(
+                "execute in minecraft:the_nether run setblock ~ ~ ~ minecraft:netherrack",
+                src, ctx) == 1,
+            "S5C-P0-1: /execute in nether executes");
+    require(nether.getBlock({10, 70, 2}).is(Blocks::NETHERRACK) &&
+                nether.getBlock({80, 70, 16}).isAir(),
+            "S5C-P0-1: Overworld->Nether scales X/Z by 1/8 and preserves Y");
+
+    // Nether (8.0) -> Overworld (1.0): multiplies X/Z by 8, leaves Y unchanged (24, 65, 32)
+    Source netherSrc = src;
+    netherSrc.world = &nether;
+    netherSrc.position = {3.0, 65.0, 4.0};
+    require(dispatcher.run(
+                "execute in minecraft:overworld run setblock ~ ~ ~ minecraft:gold_block",
+                netherSrc, ctx) == 1,
+            "S5C-P0-1: /execute in overworld from nether executes");
+    require(overworld.getBlock({24, 65, 32}).is(Blocks::GOLD_BLOCK) &&
+                overworld.getBlock({3, 65, 4}).isAir(),
+            "S5C-P0-1: Nether->Overworld scales X/Z by 8 and preserves Y");
+
+    // Same dimension (Overworld -> Overworld): NO scaling
+    Source sameSrc = src;
+    sameSrc.world = &overworld;
+    sameSrc.position = {16.0, 64.0, 16.0};
+    require(dispatcher.run(
+                "execute in minecraft:overworld run setblock ~ ~ ~ minecraft:diamond_block",
+                sameSrc, ctx) == 1,
+            "S5C-P0-1: same dimension executes");
+    require(overworld.getBlock({16, 64, 16}).is(Blocks::DIAMOND_BLOCK),
+            "S5C-P0-1: same dimension does not scale position");
+
+    // Overworld (1.0) -> End (1.0): scale is 1.0, X/Z unchanged
+    require(dispatcher.run(
+                "execute in minecraft:the_end run setblock ~ ~ ~ minecraft:end_stone",
+                sameSrc, ctx) == 1 &&
+                theEnd.getBlock({16, 64, 16}).is(Blocks::END_STONE),
+            "S5C-P0-1: Overworld->End (scale 1.0) keeps X/Z");
+
+    // Null old world: withWorld does NOT scale
+    Source nullWorldSrc;
+    nullWorldSrc.world = nullptr;
+    nullWorldSrc.position = {80.0, 70.0, 16.0};
+    Source switched = nullWorldSrc.withWorld(&nether);
+    require(switched.world == &nether &&
+                std::abs(switched.position.x - 80.0) < 1e-9 &&
+                std::abs(switched.position.y - 70.0) < 1e-9 &&
+                std::abs(switched.position.z - 16.0) < 1e-9,
+            "S5C-P0-1: withWorld with null old world does not scale");
+  }
+
+  // --- S5C-P0-2: /execute as gamemode target leakage ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "Alice");
+    auto bob =
+        std::make_shared<ServerPlayer>(world, Vec3{4.0, 64.0, 0.0}, "Bob");
+    auto pig = createEntityById(world, "minecraft:pig", Vec3{2.0, 64.0, 0.0});
+    alice->creative = false;
+    bob->creative = false;
+    world.addEntity(alice);
+    world.addEntity(bob);
+    world.addEntity(pig);
+
+    int aliceCallbackCalls = 0;
+    std::vector<std::pair<std::string, int>> playerHookCalls;
+
+    Context ctx;
+    ctx.world = &world;
+    ctx.setPlayerGameMode = [&](std::string_view target, int mode) -> int {
+      playerHookCalls.emplace_back(std::string(target), mode);
+      return 1;
+    };
+
+    Source aliceSrc;
+    aliceSrc.permissionLevel = 2;
+    aliceSrc.name = "Alice";
+    aliceSrc.world = &world;
+    aliceSrc.entity = alice.get();
+    aliceSrc.setGameMode = [&](int) { ++aliceCallbackCalls; };
+
+    // Source::withEntity updates name and clears issuer's setGameMode closure
+    Source bobSrc = aliceSrc.withEntity(bob.get());
+    require(bobSrc.entity == bob.get() && bobSrc.name == "Bob" &&
+                !bobSrc.setGameMode,
+            "S5C-P0-2: withEntity updates name to Bob and clears setGameMode");
+
+    // /execute as Bob run gamemode creative must update Bob, NOT Alice!
+    require(dispatcher.run("execute as Bob run gamemode creative", aliceSrc,
+                           ctx) == 1,
+            "S5C-P0-2: /execute as Bob run gamemode creative succeeds");
+    require(bob->creative && !alice->creative,
+            "S5C-P0-2: Bob is creative while Alice stays survival");
+    require(aliceCallbackCalls == 0,
+            "S5C-P0-2: Alice's setGameMode closure was NOT invoked");
+    require(playerHookCalls.size() == 1 && playerHookCalls[0].first == "Bob" &&
+                playerHookCalls[0].second == 1,
+            "S5C-P0-2: ctx.setPlayerGameMode routed to Bob");
+
+    // Without ctx.setPlayerGameMode: still must NOT leak to Alice's setGameMode
+    bob->creative = false;
+    Context noHookCtx;
+    noHookCtx.world = &world;
+    require(dispatcher.run("execute as Bob run gamemode creative", aliceSrc,
+                           noHookCtx) == 1,
+            "S5C-P0-2: /execute as Bob without hook updates Bob directly");
+    require(bob->creative && !alice->creative && aliceCallbackCalls == 0,
+            "S5C-P0-2: Alice untouched when ctx.setPlayerGameMode is unset");
+
+    // /execute as <non-player> run gamemode creative must fail and NOT touch Alice
+    require(dispatcher.run("execute as @e[type=minecraft:pig,limit=1] run gamemode creative",
+                           aliceSrc, noHookCtx) == 0,
+            "S5C-P0-2: /execute as pig run gamemode creative fails");
+    require(!alice->creative && aliceCallbackCalls == 0,
+            "S5C-P0-2: pig execution does not leak gamemode to Alice");
+
+    // /execute as @s run gamemode creative preserves self entity
+    require(dispatcher.run("execute as @s run gamemode creative", aliceSrc,
+                           noHookCtx) == 1,
+            "S5C-P0-2: /execute as @s run gamemode creative updates self");
+    require(alice->creative && aliceCallbackCalls == 1,
+            "S5C-P0-2: same-entity withEntity preserves self setGameMode");
+  }
+
+  // --- S5C-P0-3: Global max_command_forks & max_command_sequence_length ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    for (int i = 0; i < 6; ++i) {
+      auto pig = createEntityById(world, "minecraft:pig",
+                                  Vec3{static_cast<double>(i), 64.0, 0.0});
+      world.addEntity(pig);
+    }
+
+    WorldGameRules rules;
+    Context ctx;
+    ctx.world = &world;
+    ctx.gameRules = &rules;
+
+    Source src;
+    src.permissionLevel = 2;
+    src.name = "Admin";
+    src.world = &world;
+
+    require(dispatcher.run("scoreboard objectives add cnt dummy", src, ctx) == 1,
+            "S5C-P0-3: create cnt objective");
+
+    // Single-stage fork exceeding max_command_forks aborts with command.forkLimit
+    // (must NOT silently truncate to 4 and run 4 leaves!)
+    rules.maxCommandForks = 4;
+    rules.maxCommandChainLength = 65536;
+    dispatcher.run("scoreboard players set #f cnt 0", src, ctx);
+    src.messages.clear();
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig] run scoreboard players add #f cnt 1",
+                src, ctx) == 0,
+            "S5C-P0-3: 6 forks with max_command_forks=4 aborts");
+    require(has(src, "command.forkLimit") &&
+                world.scoreboard().getPlayerScoreInfo("#f", "cnt")->value == 0,
+            "S5C-P0-3: reports command.forkLimit and executes 0 leaf commands");
+
+    // Multi-stage combined forks: 3 * 3 = 9 >= 8 aborts even though each stage is 3
+    rules.maxCommandForks = 8;
+    src.messages.clear();
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig,limit=3] as @e[type=minecraft:pig,limit=3] run scoreboard players add #f cnt 1",
+                src, ctx) == 0,
+            "S5C-P0-3: combined 3x3=9 forks with max_command_forks=8 aborts");
+    require(has(src, "command.forkLimit") &&
+                world.scoreboard().getPlayerScoreInfo("#f", "cnt")->value == 0,
+            "S5C-P0-3: combined fork overflow reports command.forkLimit and runs 0 leaves");
+
+    // Below fork limit (3 < 8): executes all 3 (add returns new score 1+2+3=6)
+    src.messages.clear();
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig,limit=3] run scoreboard players add #f cnt 1",
+                src, ctx) == 6 &&
+                world.scoreboard().getPlayerScoreInfo("#f", "cnt")->value == 3,
+            "S5C-P0-3: 3 forks under limit 8 all run");
+
+    // max_command_sequence_length caps leaf executions across forks cleanly
+    rules.maxCommandForks = 64;
+    rules.maxCommandChainLength = 3;
+    dispatcher.run("scoreboard players set #seq cnt 0", src, ctx);
+    dispatcher.run(
+        "execute as @e[type=minecraft:pig] run scoreboard players add #seq cnt 1",
+        src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#seq", "cnt")->value == 3,
+            "S5C-P0-3: max_command_sequence_length=3 stops after 3 forked leaves");
+
+    // Subsequent top-level call on the same Source gets a fresh budget
+    require(dispatcher.run("scoreboard players add #seq cnt 10", src, ctx) == 13,
+            "S5C-P0-3: fresh top-level command resets ExecutionBudget");
+
+    // max_command_sequence_length caps lines inside /function (1 for /function + 3 lines)
+    world.registerFunction("test:budget_ten", {
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                                  "scoreboard players add #fn cnt 1",
+                                              });
+    rules.maxCommandChainLength = 4;
+    dispatcher.run("scoreboard players set #fn cnt 0", src, ctx);
+    dispatcher.run("function test:budget_ten", src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#fn", "cnt")->value == 3,
+            "S5C-P0-3: function stops once shared ExecutionBudget hits 0");
+  }
+
+  // --- S5C-P0-4: Skipped /execute conditional branches must NOT overwrite store ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto pig1 = createEntityById(world, "minecraft:pig", Vec3{1.0, 64.0, 0.0});
+    auto pig2 = createEntityById(world, "minecraft:pig", Vec3{2.0, 64.0, 0.0});
+    pig1->commandTags.insert("yes");
+    world.addEntity(pig1);
+    world.addEntity(pig2);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src;
+    src.permissionLevel = 2;
+    src.name = "Admin";
+    src.world = &world;
+
+    dispatcher.run("scoreboard objectives add st dummy", src, ctx);
+    dispatcher.run("scoreboard players set #val st 55", src, ctx);
+    dispatcher.run("scoreboard players set #const st 9", src, ctx);
+
+    // Filtered-out `if entity ... run ...` must NOT overwrite #val!
+    require(dispatcher.run(
+                "execute store result score #val st if entity @e[tag=none] run scoreboard players set #other st 1",
+                src, ctx) == 0,
+            "S5C-P0-4: skipped conditional returns 0");
+    require(world.scoreboard().getPlayerScoreInfo("#val", "st")->value == 55,
+            "S5C-P0-4: skipped `if ... run` must NOT overwrite store result");
+
+    // Filtered-out `unless entity ... run ...` must NOT overwrite #val!
+    require(dispatcher.run(
+                "execute store success score #val st unless entity @e[type=minecraft:pig] run scoreboard players set #other st 1",
+                src, ctx) == 0,
+            "S5C-P0-4: skipped unless returns 0");
+    require(world.scoreboard().getPlayerScoreInfo("#val", "st")->value == 55,
+            "S5C-P0-4: skipped `unless ... run` must NOT overwrite store success");
+
+    // Per-branch filtering: pig1 (tagged yes) updated to 9; pig2 (untagged) keeps 44
+    dispatcher.run("scoreboard players set @e[type=minecraft:pig] st 44", src,
+                   ctx);
+    require(dispatcher.run(
+                "execute as @e[type=minecraft:pig] store result score @s st if entity @s[tag=yes] run scoreboard players get #const st",
+                src, ctx) == 9,
+            "S5C-P0-4: per-branch filtered store updates matching pig");
+    require(dispatcher.run(
+                "scoreboard players get @e[type=minecraft:pig,tag=yes,limit=1] st",
+                src, ctx) == 9 &&
+                dispatcher.run(
+                    "scoreboard players get @e[type=minecraft:pig,tag=!yes,limit=1] st",
+                    src, ctx) == 44,
+            "S5C-P0-4: untagged pig score stayed 44 while tagged pig updated to 9");
+
+    // Bare leaf conditional (no `run`) still invokes leaf failure -> stores 0
+    dispatcher.run(
+        "execute store result score #val st if entity @e[tag=none]", src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#val", "st")->value == 0,
+            "S5C-P0-4: bare leaf conditional (no run) still stores 0 on failure");
+  }
+
+  // --- S5C-P0-8: /return run executes only first surviving source ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto pig1 = createEntityById(world, "minecraft:pig", Vec3{1.0, 64.0, 0.0});
+    auto pig2 = createEntityById(world, "minecraft:pig", Vec3{2.0, 64.0, 0.0});
+    auto pig3 = createEntityById(world, "minecraft:pig", Vec3{3.0, 64.0, 0.0});
+    world.addEntity(pig1);
+    world.addEntity(pig2);
+    world.addEntity(pig3);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src;
+    src.permissionLevel = 2;
+    src.name = "Admin";
+    src.world = &world;
+
+    dispatcher.run("scoreboard objectives add ret dummy", src, ctx);
+    dispatcher.run("scoreboard players set #cnt ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #out ret 77", src, ctx);
+
+    // /return run over 3 forked sources must run leaf ONLY ONCE (first source)
+    require(dispatcher.run(
+                "execute store result score #out ret run return run execute as @e[type=minecraft:pig] run scoreboard players add #cnt ret 1",
+                src, ctx) == 1,
+            "S5C-P0-8: /return run over 3 pigs returns first source result (1)");
+    require(world.scoreboard().getPlayerScoreInfo("#cnt", "ret")->value == 1 &&
+                world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 1,
+            "S5C-P0-8: leaf ran ONLY once and stored 1");
+
+    // All branches dropped inside /return run reports failure (false, 0)
+    dispatcher.run("scoreboard players set #out ret 77", src, ctx);
+    dispatcher.run(
+        "execute store result score #out ret run return run execute if entity @e[tag=none] run scoreboard players set #other ret 1",
+        src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#out", "ret")->value == 0,
+            "S5C-P0-8: dropped branches inside /return run store 0");
+
+    // Inside a function: dropped /return run terminates function with failure
+    world.registerFunction(
+        "test:ret_dropped",
+        {"return run execute if entity @e[tag=none] run scoreboard players set #after ret 1",
+         "scoreboard players set #after ret 99"});
+    dispatcher.run("scoreboard players set #after ret 5", src, ctx);
+    dispatcher.run("scoreboard players set #ok ret 5", src, ctx);
+    dispatcher.run(
+        "execute store success score #ok ret run function test:ret_dropped",
+        src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#ok", "ret")->value == 0 &&
+                world.scoreboard().getPlayerScoreInfo("#after", "ret")->value == 5,
+            "S5C-P0-8: dropped /return run aborts function with failure and skips later lines");
+
+    // Nested /return run function: inner function's normal forked command runs
+    // ALL 3 pigs (must NOT inherit outer isReturnChain), then inner /return run
+    // stops inner function, and outer /return run stops outer function!
+    world.registerFunction(
+        "test:ret_inner",
+        {"execute as @e[type=minecraft:pig] run scoreboard players add #inner_all ret 1",
+         "return run execute as @e[type=minecraft:pig] run scoreboard players add #inner_ret ret 10",
+         "scoreboard players set #inner_after ret 88"});
+    world.registerFunction(
+        "test:ret_outer",
+        {"return run function test:ret_inner",
+         "scoreboard players set #outer_after ret 99"});
+    dispatcher.run("scoreboard players set #inner_all ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #inner_ret ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #inner_after ret 0", src, ctx);
+    dispatcher.run("scoreboard players set #outer_after ret 0", src, ctx);
+    require(dispatcher.run("function test:ret_outer", src, ctx) == 10,
+            "S5C-P0-8: nested /return run function propagates inner return value 10");
+    require(world.scoreboard().getPlayerScoreInfo("#inner_all", "ret")->value == 3,
+            "S5C-P0-8: inner normal /execute as still ran all 3 pigs");
+    require(world.scoreboard().getPlayerScoreInfo("#inner_ret", "ret")->value == 10,
+            "S5C-P0-8: inner /return run ran only first pig");
+    require(world.scoreboard().getPlayerScoreInfo("#inner_after", "ret")->value == 0 &&
+                world.scoreboard().getPlayerScoreInfo("#outer_after", "ret")->value == 0,
+            "S5C-P0-8: lines after inner and outer /return run did not execute");
+  }
+
+  // --- S5C-P0-10: Enforce selector permission (< level 2 denied) ---
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{0.0, 64.0, 0.0}, "Alice");
+    auto bob =
+        std::make_shared<ServerPlayer>(world, Vec3{4.0, 64.0, 0.0}, "Bob");
+    world.addEntity(alice);
+    world.addEntity(bob);
+
+    int deliveredChats = 0;
+    world.observers().systemChatObserver = [&](const SystemChatBroadcast &) {
+      ++deliveredChats;
+    };
+
+    // Register a public test command with ScoreHolder arguments too
+    dispatcher.registerCommand(
+        literal("pubscore").then(
+            argument("holder", command::Node::ArgumentKind::ScoreHolderMultiple)
+                .executes([](const Context &, Source &,
+                             const CommandContext &) -> int { return 1; })));
+
+    Context ctx;
+    ctx.world = &world;
+
+    // Level 0 non-op: selectors in /msg, /tell, /w, and score holder must fail
+    Source playerSrc;
+    playerSrc.permissionLevel = 0;
+    playerSrc.name = "Alice";
+    playerSrc.world = &world;
+    playerSrc.entity = alice.get();
+
+    for (const char *cmd :
+         {"msg @a hello", "tell @p hi", "w @r hey", "msg @s self",
+          "msg @e everyone", "msg @n nearest", "pubscore @a"}) {
+      playerSrc.messages.clear();
+      require(dispatcher.run(cmd, playerSrc, ctx) < 0,
+              "S5C-P0-10: non-op selector command must be rejected");
+      require(has(playerSrc, "argument.entity.selector.not_allowed"),
+              "S5C-P0-10: rejected selector reports argument.entity.selector.not_allowed");
+    }
+    require(deliveredChats == 0,
+            "S5C-P0-10: rejected /msg selector delivered 0 chats");
+
+    // Level 1 moderator (< 2): still denied (Vanilla requires GAMEMASTERS = 2)
+    playerSrc.permissionLevel = 1;
+    playerSrc.messages.clear();
+    require(dispatcher.run("msg @a hello", playerSrc, ctx) < 0 &&
+                has(playerSrc, "argument.entity.selector.not_allowed"),
+            "S5C-P0-10: permission level 1 is also denied selectors");
+
+    // Non-op with literal player name or wildcard `*` still works
+    playerSrc.permissionLevel = 0;
+    playerSrc.messages.clear();
+    require(dispatcher.run("msg Bob hello", playerSrc, ctx) == 1 &&
+                deliveredChats == 1,
+            "S5C-P0-10: non-op /msg Bob with literal player name succeeds");
+    require(dispatcher.run("pubscore *", playerSrc, ctx) == 1 &&
+                dispatcher.run("pubscore Bob", playerSrc, ctx) == 1,
+            "S5C-P0-10: non-op ScoreHolder allows literal names and wildcard *");
+
+    // Non-op suggestions for /msg do NOT expose @ selectors
+    auto lowSug = dispatcher.suggestions("msg ", playerSrc);
+    for (const auto &s : lowSug.texts) {
+      require(s.empty() || s[0] != '@',
+              "S5C-P0-10: non-op suggestions must not include @ selectors");
+    }
+
+    // Level 2 gamemaster: selectors allowed
+    playerSrc.permissionLevel = 2;
+    playerSrc.messages.clear();
+    require(dispatcher.run("msg @a hello", playerSrc, ctx) == 2,
+            "S5C-P0-10: permission level 2 allows /msg @a");
+  }
+}
 } // namespace
 
 int main() {
@@ -2406,6 +2885,7 @@ int main() {
     testWorldBlockAndAudioVisualCommands();
     testEntityInventoryMessagingAndExecuteCommands();
     testMigratedCommandsWithRealSelectors();
+    testTrack5cP0Fixes();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

@@ -54,6 +54,69 @@ Scoreboard *resolveScoreboard(const Context &ctx, const Source &src) noexcept {
   return nullptr;
 }
 
+BossBarManager *resolveBossBarManager(const Context &ctx, const Source &src) {
+  World *callerWorld = resolveWorld(ctx, src);
+  if (ctx.worlds) {
+    World *primary = nullptr;
+    if (DimensionLevel *ow = ctx.worlds->overworld(); ow && ow->world) {
+      primary = ow->world.get();
+    } else {
+      for (const auto &level : ctx.worlds->levels()) {
+        if (level && level->world) {
+          primary = level->world.get();
+          break;
+        }
+      }
+    }
+    if (primary) {
+      for (const auto &level : ctx.worlds->levels()) {
+        if (level && level->world && level->world.get() != primary)
+          BossBarManager::shareWithPrimary(*level->world, *primary);
+      }
+      if (callerWorld && callerWorld != primary)
+        BossBarManager::shareWithPrimary(*callerWorld, *primary);
+      return &BossBarManager::forWorld(*primary);
+    }
+  }
+  if (callerWorld)
+    return &BossBarManager::forWorld(*callerWorld);
+  return nullptr;
+}
+
+std::vector<ServerPlayer *>
+collectOnlineBossBarPlayers(const Context &ctx, const Source &src,
+                            const CustomBossBar &bar) {
+  std::vector<World *> worlds;
+  auto addWorld = [&](World *w) {
+    if (!w)
+      return;
+    if (std::find(worlds.begin(), worlds.end(), w) == worlds.end())
+      worlds.push_back(w);
+  };
+  if (ctx.worlds) {
+    for (const auto &level : ctx.worlds->levels()) {
+      if (level && level->world)
+        addWorld(level->world.get());
+    }
+  }
+  addWorld(resolveWorld(ctx, src));
+
+  std::vector<ServerPlayer *> online;
+  std::set<std::string> seenUuids;
+  for (World *w : worlds) {
+    for (const auto &ent : w->entities) {
+      if (!ent || !ent->isPlayer() || ent->isRemoved())
+        continue;
+      auto *p = static_cast<ServerPlayer *>(ent.get());
+      const std::string uuidStr = formatBossBarUuid(p->uuid);
+      if (bar.players.contains(uuidStr) && seenUuids.insert(uuidStr).second) {
+        online.push_back(p);
+      }
+    }
+  }
+  return online;
+}
+
 std::string normalizeResourceId(std::string_view id) {
   if (id.empty())
     return {};
@@ -865,11 +928,6 @@ int executeDataModify(Source &src, const DataAccessor &dst,
     src.failure("commands.data.get.invalid");
     return 0;
   }
-  if ((op == DataModifyOp::Set || op == DataModifyOp::Merge) &&
-      sources.size() != 1) {
-    src.failure("commands.data.get.multiple");
-    return 0;
-  }
   nbt::Tag root;
   std::string errKey;
   if (!dst.read(root, errKey)) {
@@ -878,35 +936,57 @@ int executeDataModify(Source &src, const DataAccessor &dst,
   }
   const nbt::Tag before = root;
   int ops = 0;
-  switch (op) {
-  case DataModifyOp::Set:
-    ops = targetPath.set(root, sources.front());
-    break;
-  case DataModifyOp::Merge: {
-    if (!sources.front().isCompound()) {
-      src.failure("commands.data.modify.expected_object");
-      return 0;
-    }
-    auto targets = targetPath.getOrCreate(root, nbt::Tag::makeCompound());
-    for (nbt::Tag *t : targets) {
-      if (t && t->isCompound()) {
+  try {
+    switch (op) {
+    case DataModifyOp::Set:
+      // Java DataCommands.java:112 uses Iterables.getLast(source).
+      ops = targetPath.set(root, sources.back());
+      break;
+    case DataModifyOp::Merge: {
+      // Java DataCommands.java:113-142: combine all source compounds in order,
+      // reject any non-compound source or non-compound target.
+      nbt::Tag combinedSources = nbt::Tag::makeCompound();
+      for (const nbt::Tag &sourceTag : sources) {
+        if (!sourceTag.isCompound()) {
+          src.failure("commands.data.modify.expected_object");
+          return 0;
+        }
+        mergeCompoundNbt(combinedSources, sourceTag);
+      }
+      auto targets = targetPath.getOrCreate(root, nbt::Tag::makeCompound());
+      for (nbt::Tag *t : targets) {
+        if (!t || !t->isCompound()) {
+          src.failure("commands.data.modify.expected_object");
+          return 0;
+        }
         const nbt::Tag prev = *t;
-        mergeCompoundNbt(*t, sources.front());
+        mergeCompoundNbt(*t, combinedSources);
         if (!nbtEqualRecursive(prev, *t))
           ++ops;
       }
+      break;
     }
-    break;
+    case DataModifyOp::Append:
+      ops = targetPath.insert(-1, root, sources);
+      break;
+    case DataModifyOp::Prepend:
+      ops = targetPath.insert(0, root, sources);
+      break;
+    case DataModifyOp::Insert:
+      ops = targetPath.insert(insertIdx, root, sources);
+      break;
+    }
+  } catch (const std::exception &ex) {
+    const std::string_view msg = ex.what();
+    if (msg.starts_with("commands.") || msg.starts_with("arguments."))
+      src.failure(std::string(msg));
+    else
+      src.failure("commands.data.modify.invalid_index");
+    return 0;
   }
-  case DataModifyOp::Append:
-    ops = targetPath.insert(-1, root, sources);
-    break;
-  case DataModifyOp::Prepend:
-    ops = targetPath.insert(0, root, sources);
-    break;
-  case DataModifyOp::Insert:
-    ops = targetPath.insert(insertIdx, root, sources);
-    break;
+  if (ops < 0) {
+    src.failure("commands.data.modify.invalid_index");
+    return 0;
   }
   if (ops == 0 || nbtEqualRecursive(before, root)) {
     src.failure("commands.data.merge.failed");
@@ -917,7 +997,7 @@ int executeDataModify(Source &src, const DataAccessor &dst,
     return 0;
   }
   src.success(dst.modifiedKey(), {}, true);
-  return 1;
+  return ops;
 }
 
 LiteralBuilder buildDataModifySourceBranch(DataTargetKind dstKind,
@@ -1258,81 +1338,483 @@ std::string_view trimAsciiWs(std::string_view s) noexcept {
   return s;
 }
 
-int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
-                    World &world, const Source &baseSrc, std::string_view id,
-                    bool isTag, int depth, bool *outReturnFailed = nullptr,
-                    const nbt::Tag *macroArgs = nullptr,
-                    Source *errorReportSrc = nullptr,
-                    bool *outInstantiationFailed = nullptr) {
-  if (depth > 64)
-    return 0;
-  Source fnSrc = baseSrc;
-  fnSrc.world = &world;
-  fnSrc.resultCallback = {};
-  fnSrc.hadFailure = false;
-  auto frame = std::make_shared<Source::ReturnFrame>();
-  fnSrc.returnFrame = frame;
-  if (isTag) {
-    std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
-    const auto *entries = world.findFunctionTag(tagId);
-    if (!entries)
-      return -1;
-    int ran = 0;
-    for (const std::string &entry : *entries) {
-      if (entry.starts_with('#')) {
-        const int sub = runFunctionImpl(dispatcher, ctx, world, fnSrc,
-                                        entry.substr(1), true, depth + 1,
-                                        outReturnFailed, macroArgs,
-                                        errorReportSrc, outInstantiationFailed);
-        if (sub > 0)
-          ran += sub;
-      } else {
-        const int sub = runFunctionImpl(dispatcher, ctx, world, fnSrc, entry,
-                                        false, depth + 1, outReturnFailed,
-                                        macroArgs, errorReportSrc,
-                                        outInstantiationFailed);
-        if (sub > 0)
-          ran += sub;
-      }
-      if (outInstantiationFailed && *outInstantiationFailed)
-        return 0;
-    }
-    return ran;
-  }
-  const auto *cmds = world.findFunction(id);
-  if (!cmds)
-    return -1;
+bool checkParseMinBounds(const Node &node, double value) noexcept {
+  if (node.hasMinimum)
+    return value >= node.minimum;
+  if (!node.hasMaximum && (node.minimum != 0.0 || node.maximum != 0.0))
+    return value >= node.minimum;
+  return true;
+}
 
-  // Pre-join line continuations (`\` at end of line) and expand `$` macros
-  // up front (matching CommandFunction.fromLines + MacroFunction.instantiate).
+bool checkParseMaxBounds(const Node &node, double value) noexcept {
+  if (node.hasMaximum)
+    return value <= node.maximum;
+  if (!node.hasMinimum && (node.minimum != 0.0 || node.maximum != 0.0))
+    return value <= node.maximum;
+  return true;
+}
+
+bool canParseArgumentNode(const Node &node, StringReader &reader,
+                          const Source &source) {
+  const std::size_t start = reader.cursor();
+  CommandSyntaxError err;
+  bool isGreedy = false;
+
+  switch (node.argumentKind) {
+  case Node::ArgumentKind::Bool:
+    if (!reader.readBoolean(&err))
+      return false;
+    break;
+  case Node::ArgumentKind::Float: {
+    auto v = reader.readFloat(&err);
+    if (!v)
+      return false;
+    if (!checkParseMinBounds(node, static_cast<double>(*v)) ||
+        !checkParseMaxBounds(node, static_cast<double>(*v))) {
+      if (node.hasMinimum && *v < static_cast<float>(node.minimum)) {
+        reader.setCursor(start);
+        return false;
+      }
+      if (node.hasMaximum && *v > static_cast<float>(node.maximum)) {
+        reader.setCursor(start);
+        return false;
+      }
+      if (!node.hasMinimum && !node.hasMaximum &&
+          (node.minimum != 0.0 || node.maximum != 0.0) &&
+          (*v < static_cast<float>(node.minimum) ||
+           *v > static_cast<float>(node.maximum))) {
+        reader.setCursor(start);
+        return false;
+      }
+    }
+    break;
+  }
+  case Node::ArgumentKind::Double: {
+    auto v = reader.readDouble(&err);
+    if (!v || !checkParseMinBounds(node, *v) || !checkParseMaxBounds(node, *v)) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::Integer: {
+    auto v = reader.readInt(&err);
+    if (!v || !checkParseMinBounds(node, static_cast<double>(*v)) ||
+        !checkParseMaxBounds(node, static_cast<double>(*v))) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::Long: {
+    auto v = reader.readLong(&err);
+    if (!v || !checkParseMinBounds(node, static_cast<double>(*v)) ||
+        !checkParseMaxBounds(node, static_cast<double>(*v))) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::StringWord:
+    if (reader.readUnquotedString().empty()) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  case Node::ArgumentKind::StringQuotable: {
+    if (!reader.canRead())
+      return false;
+    const bool quoted = StringReader::isQuotedStringStart(reader.peek());
+    auto s = reader.readString(&err);
+    if (!s || (!quoted && s->empty())) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::StringGreedy:
+  case Node::ArgumentKind::Message:
+    if (reader.getRemaining().empty())
+      return false;
+    reader.setCursor(reader.totalLength());
+    isGreedy = true;
+    break;
+  case Node::ArgumentKind::EntitySingle:
+  case Node::ArgumentKind::Entities:
+  case Node::ArgumentKind::PlayerSingle:
+  case Node::ArgumentKind::Players: {
+    const bool singleOnly =
+        (node.argumentKind == Node::ArgumentKind::EntitySingle ||
+         node.argumentKind == Node::ArgumentKind::PlayerSingle);
+    const bool playersOnly =
+        (node.argumentKind == Node::ArgumentKind::PlayerSingle ||
+         node.argumentKind == Node::ArgumentKind::Players);
+    auto sel = parseEntitySelector(reader, singleOnly, playersOnly, &err);
+    if (!sel)
+      return false;
+    if (sel->usesSelector && source.permissionLevel < 2) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::BlockPos:
+    if (!parseBlockPos(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::ColumnPos:
+    if (!parseColumnPos(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Vec3:
+    if (!parseVec3(reader, true, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Vec2:
+    if (!parseVec2(reader, true, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::BlockState:
+    if (!parseBlockStateInput(reader, true, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::BlockPredicate:
+    if (!parseBlockPredicateInput(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::ItemStack:
+    if (!parseItemInput(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::ItemPredicate:
+    if (!parseItemPredicateInput(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Color:
+    if (!parseColor(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::NbtCompoundTag:
+    if (!parseSnbtCompound(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::NbtTag:
+    if (!parseSnbtTag(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Swizzle:
+    if (!parseSwizzle(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Rotation:
+    if (!parseRotation(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::EntityAnchor:
+    if (!parseEntityAnchor(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::IntRange:
+    if (!parseIntRange(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::FloatRange:
+    if (!parseFloatRange(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Dimension:
+  case Node::ArgumentKind::Identifier:
+    if (!reader.readIdentifier(&err))
+      return false;
+    break;
+  case Node::ArgumentKind::GameMode:
+    if (!parseGameMode(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Time:
+    if (!parseTimeDuration(reader, static_cast<int>(node.minimum), &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Particle:
+    if (!parseParticleInput(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Resource:
+  case Node::ArgumentKind::ResourceKey: {
+    auto id = reader.readIdentifier(&err);
+    if (!id)
+      return false;
+    if (!node.resourceValues.empty() && !node.resourceValues.contains(*id)) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::ResourceOrTag: {
+    bool isTag = false;
+    if (reader.canRead() && reader.peek() == '#') {
+      isTag = true;
+      reader.skip();
+    }
+    auto id = reader.readIdentifier(&err);
+    if (!id) {
+      reader.setCursor(start);
+      return false;
+    }
+    if (!isTag && !node.resourceValues.empty() &&
+        !node.resourceValues.contains(*id)) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::Uuid:
+    if (!parseUuid(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Angle:
+    if (!parseAngle(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::TemplateRotation:
+    if (!parseTemplateRotation(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::TemplateMirror:
+    if (!parseTemplateMirror(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Component:
+  case Node::ArgumentKind::Style: {
+    auto tag = parseSnbtTag(reader, &err);
+    if (!tag || (node.argumentKind == Node::ArgumentKind::Style &&
+                 !tag->isCompound())) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::NbtPath:
+    if (!parseNbtPath(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Objective:
+  case Node::ArgumentKind::Team:
+    if (reader.readUnquotedString().empty())
+      return false;
+    break;
+  case Node::ArgumentKind::ObjectiveCriteria: {
+    const std::size_t s = reader.cursor();
+    while (reader.canRead() && reader.peek() != ' ')
+      reader.skip();
+    const std::string_view crit =
+        std::string_view(reader.string()).substr(s, reader.cursor() - s);
+    if (!isValidObjectiveCriteria(crit)) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::Operation:
+    if (!parseScoreOperation(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::ScoreboardSlot:
+    if (!parseDisplaySlot(reader.readUnquotedString())) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  case Node::ArgumentKind::ScoreHolderSingle:
+  case Node::ArgumentKind::ScoreHolderMultiple: {
+    auto sh = parseScoreHolder(
+        reader, node.argumentKind == Node::ArgumentKind::ScoreHolderMultiple,
+        &err);
+    if (!sh)
+      return false;
+    if (sh->selector && sh->selector->usesSelector &&
+        source.permissionLevel < 2) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  case Node::ArgumentKind::ItemSlot:
+    if (!parseItemSlot(reader, &err))
+      return false;
+    break;
+  case Node::ArgumentKind::Function: {
+    if (reader.canRead() && reader.peek() == '#')
+      reader.skip();
+    if (!reader.readIdentifier(&err)) {
+      reader.setCursor(start);
+      return false;
+    }
+    break;
+  }
+  }
+
+  if (!isGreedy && reader.canRead() && reader.peek() != ' ') {
+    reader.setCursor(start);
+    return false;
+  }
+  return true;
+}
+
+bool canParseNodeRecursive(const Node *node, StringReader &reader,
+                           const Source &source, int redirectDepth) {
+  if (!node || redirectDepth > 64)
+    return false;
+  while (reader.canRead() && reader.peek() == ' ')
+    reader.skip();
+  if (!reader.canRead())
+    return node->executable();
+
+  const std::size_t tokenPos = reader.cursor();
+  std::size_t wordEnd = tokenPos;
+  while (wordEnd < reader.totalLength() && reader.string()[wordEnd] != ' ')
+    ++wordEnd;
+  const std::string_view literalWord =
+      std::string_view(reader.string()).substr(tokenPos, wordEnd - tokenPos);
+
+  for (const auto &child : node->children) {
+    if (child->kind != Node::Kind::Literal || child->name != literalWord)
+      continue;
+    if (child->requirement && !child->requirement(source))
+      continue;
+    reader.setCursor(wordEnd);
+    if (canParseNodeRecursive(child.get(), reader, source, redirectDepth))
+      return true;
+    reader.setCursor(tokenPos);
+  }
+
+  for (const auto &child : node->children) {
+    if (child->kind != Node::Kind::Argument)
+      continue;
+    if (child->requirement && !child->requirement(source))
+      continue;
+    if (!canParseArgumentNode(*child, reader, source)) {
+      reader.setCursor(tokenPos);
+      continue;
+    }
+    if (canParseNodeRecursive(child.get(), reader, source, redirectDepth))
+      return true;
+    reader.setCursor(tokenPos);
+  }
+
+  if (node->redirectTarget != nullptr) {
+    const Node *target = node->redirectTarget;
+    if (target->requirement && !target->requirement(source))
+      return false;
+    if (canParseNodeRecursive(target, reader, source, redirectDepth + 1))
+      return true;
+    reader.setCursor(tokenPos);
+  }
+  return false;
+}
+
+bool canParseCommandLine(const Dispatcher &dispatcher, std::string_view line,
+                         const Source &source) {
+  const Node &root = dispatcher.root();
+  if (root.requirement && !root.requirement(source))
+    return false;
+  StringReader reader(line);
+  while (reader.canRead() && reader.peek() == ' ')
+    reader.skip();
+  if (!reader.canRead())
+    return false;
+  return canParseNodeRecursive(&root, reader, source, 0);
+}
+
+struct FunctionRunResult {
+  bool found = false;
+  bool hasReturn = false;
+  bool returnSuccess = false;
+  int returnValue = 0;
+  int commandsRun = 0;
+  bool instantiationFailed = false;
+};
+
+const std::vector<std::string> *findFunctionCommands(const Context &ctx,
+                                                     World &world,
+                                                     std::string_view id) {
+  if (const auto *cmds = world.findFunction(id))
+    return cmds;
+  if (ctx.worlds && ctx.worlds->overworld() && ctx.worlds->overworld()->world &&
+      ctx.worlds->overworld()->world.get() != &world) {
+    return ctx.worlds->overworld()->world->findFunction(id);
+  }
+  return nullptr;
+}
+
+const std::vector<std::string> *findFunctionTagList(const Context &ctx,
+                                                    World &world,
+                                                    std::string_view tagId) {
+  if (const auto *entries = world.findFunctionTag(tagId))
+    return entries;
+  if (ctx.worlds && ctx.worlds->overworld() && ctx.worlds->overworld()->world &&
+      ctx.worlds->overworld()->world.get() != &world) {
+    return ctx.worlds->overworld()->world->findFunctionTag(tagId);
+  }
+  return nullptr;
+}
+
+bool collectTagFunctionIds(const Context &ctx, World &world,
+                           std::string_view tagId,
+                           std::vector<std::string> &outIds,
+                           std::unordered_set<std::string> &visitedTags) {
+  const std::string key = normalizeResourceId(tagId);
+  if (!visitedTags.insert(key).second)
+    return true;
+  const auto *entries = findFunctionTagList(ctx, world, tagId);
+  if (!entries)
+    return false;
+  for (const std::string &entry : *entries) {
+    if (entry.starts_with('#')) {
+      (void)collectTagFunctionIds(ctx, world, entry.substr(1), outIds,
+                                  visitedTags);
+    } else {
+      outIds.push_back(entry);
+    }
+  }
+  return true;
+}
+
+bool prepareSingleFunctionLines(const Dispatcher &dispatcher,
+                                const Source &compileSrc, std::string_view id,
+                                const std::vector<std::string> &cmds,
+                                const nbt::Tag *macroArgs,
+                                std::vector<std::string> &outLines,
+                                Source *errorReportSrc) {
   struct PreparedLine {
     std::string text;
     bool isMacro = false;
   };
   std::vector<PreparedLine> prepared;
-  prepared.reserve(cmds->size());
-  for (std::size_t i = 0; i < cmds->size(); ++i) {
-    std::string line(trimAsciiWs((*cmds)[i]));
+  prepared.reserve(cmds.size());
+  bool hasMacro = false;
+
+  for (std::size_t i = 0; i < cmds.size(); ++i) {
+    std::string line(trimAsciiWs(cmds[i]));
     if (!line.empty() && line.back() == '\\') {
       do {
         line.pop_back();
-        if (i + 1 >= cmds->size()) {
+        if (i + 1 >= cmds.size()) {
           if (errorReportSrc) {
             errorReportSrc->failure("commands.function.instantiationFailure",
                                     {std::string(id),
                                      "Line continuation at end of file"});
           }
-          if (outInstantiationFailed)
-            *outInstantiationFailed = true;
-          return 0;
+          return false;
         }
-        line.append(trimAsciiWs((*cmds)[++i]));
+        line.append(trimAsciiWs(cmds[++i]));
       } while (!line.empty() && line.back() == '\\');
     }
     std::string_view trimmed = trimAsciiWs(line);
     if (trimmed.empty() || trimmed.front() == '#')
       continue;
     if (trimmed.front() == '$') {
+      hasMacro = true;
       std::string expanded;
       std::string errKey;
       std::vector<std::string> errArgs;
@@ -1340,9 +1822,7 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
                                 errKey, errArgs)) {
         if (errorReportSrc)
           errorReportSrc->failure(std::move(errKey), std::move(errArgs));
-        if (outInstantiationFailed)
-          *outInstantiationFailed = true;
-        return 0;
+        return false;
       }
       prepared.push_back({std::move(expanded), true});
     } else {
@@ -1350,42 +1830,215 @@ int runFunctionImpl(const Dispatcher &dispatcher, const Context &ctx,
     }
   }
 
-  int ran = 0;
-  for (const PreparedLine &pl : prepared) {
+  // Java MacroFunction.java:138-183: instantiate and parse ALL expanded lines
+  // before executing line 0 so parse failure produces zero side effects.
+  if (hasMacro) {
+    for (const PreparedLine &pl : prepared) {
+      std::string_view lineView = trimAsciiWs(pl.text);
+      if (lineView.empty() || lineView.front() == '#')
+        continue;
+      if (lineView.front() == '/')
+        lineView.remove_prefix(1);
+      if (!canParseCommandLine(dispatcher, lineView, compileSrc)) {
+        if (errorReportSrc) {
+          errorReportSrc->failure("commands.function.error.parse",
+                                  {std::string(id), std::string(lineView),
+                                   "Invalid macro command"});
+        }
+        return false;
+      }
+    }
+  }
+
+  outLines.clear();
+  outLines.reserve(prepared.size());
+  for (PreparedLine &pl : prepared)
+    outLines.push_back(std::move(pl.text));
+  return true;
+}
+
+FunctionRunResult executePreparedFunctionLines(
+    const Dispatcher &dispatcher, const Context &ctx, World &world,
+    Source fnSrc, const std::vector<std::string> &preparedLines,
+    bool chargeCallCost = true) {
+  FunctionRunResult result;
+  result.found = true;
+
+  if (!fnSrc.executionBudget) {
+    auto budget = std::make_shared<Source::ExecutionBudget>();
+    const int limit = ctx.gameRules ? ctx.gameRules->maxCommandChainLength
+                                    : world.rules.maxCommandChainLength;
+    budget->remainingCommands = std::max(1, limit);
+    fnSrc.executionBudget = std::move(budget);
+  }
+  auto &budget = *fnSrc.executionBudget;
+  // Java CallFunction.execute (CallFunction.java:25) charges 1 quota per call.
+  // When invoked via Dispatcher::run("function ..."), Dispatcher::run has
+  // already charged 1 quota for the /function command itself, so avoid
+  // double-charging on the first function entry.
+  if (budget.exhausted || (chargeCallCost && budget.remainingCommands <= 0)) {
+    budget.exhausted = true;
+    return result;
+  }
+  if (chargeCallCost) {
+    --budget.remainingCommands;
+  }
+  if (budget.remainingCommands <= 0) {
+    budget.exhausted = true;
+    return result;
+  }
+
+  fnSrc.world = &world;
+  fnSrc.resultCallback = {};
+  fnSrc.hadFailure = false;
+  fnSrc.isReturnChain = false;
+  auto frame = std::make_shared<Source::ReturnFrame>();
+  fnSrc.returnFrame = frame;
+
+  for (const std::string &pl : preparedLines) {
     if (frame->returned)
       break;
-    std::string_view lineView = trimAsciiWs(pl.text);
+    if (budget.exhausted || budget.remainingCommands <= 0) {
+      budget.exhausted = true;
+      break;
+    }
+    std::string_view lineView = trimAsciiWs(pl);
     if (lineView.empty() || lineView.front() == '#')
       continue;
     if (lineView.front() == '/')
       lineView.remove_prefix(1);
     Source lineSrc = fnSrc;
     lineSrc.messages.clear();
+    const int beforeBudget = budget.remainingCommands;
     const int res = dispatcher.run(lineView, lineSrc, ctx);
-    if (res < 0 && pl.isMacro) {
-      if (errorReportSrc) {
-        errorReportSrc->failure("commands.function.error.parse",
-                                {std::string(id), std::string(lineView),
-                                 "Invalid macro command"});
-      }
-      if (outInstantiationFailed)
-        *outInstantiationFailed = true;
-      return 0;
+    if (budget.remainingCommands == beforeBudget) {
+      --budget.remainingCommands;
     }
-    if (res >= 0)
-      ++ran;
+    if (budget.remainingCommands <= 0)
+      budget.exhausted = true;
+    if (res >= 0 || frame->returned)
+      ++result.commandsRun;
     if (frame->returned)
       break;
   }
+
   if (frame->returned) {
-    if (!frame->success) {
-      if (outReturnFailed)
-        *outReturnFailed = true;
-      return 0;
-    }
-    return frame->value;
+    result.hasReturn = true;
+    result.returnSuccess = frame->success;
+    result.returnValue = frame->value;
   }
-  return ran;
+  return result;
+}
+
+FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
+                                  const Context &ctx, World &world,
+                                  const Source &baseSrc, std::string_view id,
+                                  bool isTag, int depth,
+                                  bool returnParentFrame = false,
+                                  const nbt::Tag *macroArgs = nullptr,
+                                  Source *errorReportSrc = nullptr) {
+  FunctionRunResult result;
+  if (depth > 512)
+    return result;
+
+  Source fnSrc = baseSrc;
+  fnSrc.world = &world;
+  const bool dispatcherAlreadyCharged = (fnSrc.executionBudget != nullptr);
+  if (!fnSrc.executionBudget) {
+    auto budget = std::make_shared<Source::ExecutionBudget>();
+    const int limit = ctx.gameRules ? ctx.gameRules->maxCommandChainLength
+                                    : world.rules.maxCommandChainLength;
+    budget->remainingCommands = std::max(1, limit);
+    fnSrc.executionBudget = std::move(budget);
+  }
+
+  Source compileSrc = fnSrc;
+  if (compileSrc.permissionLevel < 2)
+    compileSrc.permissionLevel = 2;
+
+  if (isTag) {
+    std::string_view tagId = id.starts_with('#') ? id.substr(1) : id;
+    std::vector<std::string> fnIds;
+    std::unordered_set<std::string> visitedTags;
+    if (!collectTagFunctionIds(ctx, world, tagId, fnIds, visitedTags))
+      return result; // found = false
+    result.found = true;
+
+    // Instantiate and pre-parse all functions in the tag before executing any.
+    std::vector<std::vector<std::string>> preparedFunctions;
+    preparedFunctions.reserve(fnIds.size());
+    for (const std::string &fnId : fnIds) {
+      const auto *cmds = findFunctionCommands(ctx, world, fnId);
+      if (!cmds)
+        continue;
+      std::vector<std::string> preparedLines;
+      if (!prepareSingleFunctionLines(dispatcher, compileSrc, fnId, *cmds,
+                                      macroArgs, preparedLines,
+                                      errorReportSrc)) {
+        result.instantiationFailed = true;
+        return result;
+      }
+      preparedFunctions.push_back(std::move(preparedLines));
+    }
+
+    if (preparedFunctions.empty())
+      return result;
+
+    if (preparedFunctions.size() == 1) {
+      return executePreparedFunctionLines(dispatcher, ctx, world, fnSrc,
+                                          preparedFunctions.front(),
+                                          !dispatcherAlreadyCharged);
+    }
+
+    bool anyReturn = false;
+    int returnSum = 0;
+    for (std::size_t idx = 0; idx < preparedFunctions.size(); ++idx) {
+      const auto &preparedLines = preparedFunctions[idx];
+      if (fnSrc.executionBudget->exhausted ||
+          fnSrc.executionBudget->remainingCommands <= 0) {
+        fnSrc.executionBudget->exhausted = true;
+        break;
+      }
+      const bool chargeCost = (idx > 0) || !dispatcherAlreadyCharged;
+      const FunctionRunResult sub = executePreparedFunctionLines(
+          dispatcher, ctx, world, fnSrc, preparedLines, chargeCost);
+      result.commandsRun += sub.commandsRun;
+      if (sub.hasReturn) {
+        if (returnParentFrame) {
+          // Java CallFunction(..., returnParentFrame=true): first return
+          // discards the enclosing frame and skips remaining functions.
+          result.hasReturn = true;
+          result.returnSuccess = sub.returnSuccess;
+          result.returnValue = sub.returnValue;
+          return result;
+        }
+        // Java FunctionCommand.queueFunctionsNoReturn Accumulator: sums
+        // returned values across functions in a tag (failure contributes 0).
+        anyReturn = true;
+        returnSum += (sub.returnSuccess ? sub.returnValue : 0);
+      }
+    }
+    if (anyReturn) {
+      result.hasReturn = true;
+      result.returnSuccess = true;
+      result.returnValue = returnSum;
+    }
+    return result;
+  }
+
+  const auto *cmds = findFunctionCommands(ctx, world, id);
+  if (!cmds)
+    return result; // found = false
+  result.found = true;
+
+  std::vector<std::string> preparedLines;
+  if (!prepareSingleFunctionLines(dispatcher, compileSrc, id, *cmds, macroArgs,
+                                  preparedLines, errorReportSrc)) {
+    result.instantiationFailed = true;
+    return result;
+  }
+  return executePreparedFunctionLines(dispatcher, ctx, world, fnSrc,
+                                      preparedLines, !dispatcherAlreadyCharged);
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,23 +2160,49 @@ enum class StoreNumericType : std::uint8_t {
   Double,
 };
 
+std::int32_t javaDoubleToInt(double d) noexcept {
+  if (std::isnan(d))
+    return 0;
+  if (d <= static_cast<double>(std::numeric_limits<std::int32_t>::min()))
+    return std::numeric_limits<std::int32_t>::min();
+  if (d >= static_cast<double>(std::numeric_limits<std::int32_t>::max()))
+    return std::numeric_limits<std::int32_t>::max();
+  return static_cast<std::int32_t>(std::trunc(d));
+}
+
+std::int64_t javaDoubleToLong(double d) noexcept {
+  if (std::isnan(d))
+    return 0;
+  constexpr double kMinLong = -9223372036854775808.0;
+  constexpr double kMaxLongExclusive = 9223372036854775808.0;
+  if (d <= kMinLong)
+    return std::numeric_limits<std::int64_t>::min();
+  if (d >= kMaxLongExclusive)
+    return std::numeric_limits<std::int64_t>::max();
+  return static_cast<std::int64_t>(std::trunc(d));
+}
+
 nbt::Tag convertStoredNumber(StoreNumericType type, int value, double scale) {
+  // Java ExecuteCommand.java:299-395 uses Java's narrowing primitive casts
+  // (JLS §5.1.3: truncation toward zero; double->short/byte narrows via int).
   const double scaled = static_cast<double>(value) * scale;
   switch (type) {
   case StoreNumericType::Byte:
-    return nbt::Tag::makeByte(static_cast<std::int8_t>(std::floor(scaled)));
+    return nbt::Tag::makeByte(
+        static_cast<std::int8_t>(static_cast<std::uint8_t>(javaDoubleToInt(scaled))));
   case StoreNumericType::Short:
-    return nbt::Tag::makeShort(static_cast<std::int16_t>(std::floor(scaled)));
+    return nbt::Tag::makeShort(static_cast<std::int16_t>(
+        static_cast<std::uint16_t>(javaDoubleToInt(scaled))));
   case StoreNumericType::Int:
-    return nbt::Tag::makeInt(static_cast<std::int32_t>(std::floor(scaled)));
+    return nbt::Tag::makeInt(javaDoubleToInt(scaled));
   case StoreNumericType::Long:
-    return nbt::Tag::makeLong(static_cast<std::int64_t>(std::floor(scaled)));
+    return nbt::Tag::makeLong(javaDoubleToLong(scaled));
   case StoreNumericType::Float:
     return nbt::Tag::makeFloat(static_cast<float>(scaled));
   case StoreNumericType::Double:
     return nbt::Tag::makeDouble(scaled);
   }
-  return nbt::Tag::makeInt(static_cast<std::int32_t>(scaled));
+  return nbt::Tag::makeInt(javaDoubleToInt(scaled));
 }
 
 bool compareScores(int lhs, std::string_view cmp, int rhs) noexcept {
@@ -1666,9 +2345,12 @@ int executeWorldFunction(World &world, std::string_view id, bool isTag) {
   src.silent = true;
   src.world = &world;
   src.name = "Server";
-  const int res =
+  const FunctionRunResult res =
       runFunctionImpl(*kDefaultDispatcher, ctx, world, src, id, isTag, 0);
-  return std::max(0, res);
+  if (!res.found || res.instantiationFailed)
+    return 0;
+  return res.hasReturn ? (res.returnSuccess ? res.returnValue : 0)
+                       : res.commandsRun;
 }
 
 LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
@@ -1800,12 +2482,13 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
     Source fnSrc = src.withSuppressedOutput(true);
     if (fnSrc.permissionLevel < 2)
       fnSrc.permissionLevel = 2;
-    bool returnFailed = false;
-    const int res = runFunctionImpl(*ctx.dispatcher, ctx, *w, fnSrc, id, isTag,
-                                    0, &returnFailed);
-    if (res < 0)
+    const FunctionRunResult res = runFunctionImpl(
+        *ctx.dispatcher, ctx, *w, fnSrc, id, isTag, 0, true);
+    if (!res.found || res.instantiationFailed)
       return std::nullopt;
-    return !returnFailed && res != 0;
+    // Java ExecuteCommand.java:1023-1059: FallthroughTask reports failure (0)
+    // when no /return ran; `if function` checks returned value != 0.
+    return res.hasReturn && res.returnSuccess && res.returnValue != 0;
   };
 
   return std::move(parent)
@@ -1923,6 +2606,32 @@ LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
                                               StoreNumericType::Double))));
   };
 
+  auto makeStoreBossBarLeaf = [&](const char *litName, bool storeIntoValue) {
+    return literal(litName).redirect(
+        execRoot,
+        [storeIntoValue, storeResult](const Context &ctx, const Source &src,
+                                      const CommandContext &cc)
+            -> std::vector<Source> {
+          BossBarManager *mgr = resolveBossBarManager(ctx, src);
+          const std::string id = normalizeResourceId(cc.getString("id"));
+          if (!mgr || !mgr->get(id))
+            return {};
+          return {src.withResultCallback(
+              [mgr, id, storeIntoValue, storeResult](bool ok, int res) {
+                CustomBossBar *bar = mgr->get(id);
+                if (!bar)
+                  return;
+                const int val = storeResult ? res : (ok ? 1 : 0);
+                if (storeIntoValue) {
+                  bar->value = val;
+                } else {
+                  bar->max = std::max(1, val);
+                }
+                mgr->notifyUpdated(id, 2);
+              })};
+        });
+  };
+
   return literal(storeResult ? "result" : "success")
       .then(literal("score").then(
           argument("targets", Node::ArgumentKind::ScoreHolderMultiple)
@@ -1957,6 +2666,10 @@ LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
                                           }
                                         })};
                                   }))))
+      .then(literal("bossbar").then(
+          argument("id", Node::ArgumentKind::Identifier)
+              .then(makeStoreBossBarLeaf("value", true))
+              .then(makeStoreBossBarLeaf("max", false))))
       .then(wrapStoreDataTypes(DataTargetKind::Block, "block", "targetPos",
                                Node::ArgumentKind::BlockPos))
       .then(wrapStoreDataTypes(DataTargetKind::EntityTarget, "entity", "target",
@@ -2884,6 +3597,14 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                                 {cc.getString("objective")});
                                             return 0;
                                           }
+                                          if (obj->readOnly ||
+                                              isReadOnlyObjectiveCriteria(
+                                                  obj->criteria)) {
+                                            src.failure(
+                                                "arguments.objective.readonly",
+                                                {obj->name});
+                                            return 0;
+                                          }
                                           const auto names =
                                               cc.getScoreHolder("targets")
                                                   .resolve(ctx, src);
@@ -2937,6 +3658,14 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                             src.failure(
                                                 "arguments.objective.notFound",
                                                 {cc.getString("objective")});
+                                            return 0;
+                                          }
+                                          if (obj->readOnly ||
+                                              isReadOnlyObjectiveCriteria(
+                                                  obj->criteria)) {
+                                            src.failure(
+                                                "arguments.objective.readonly",
+                                                {obj->name});
                                             return 0;
                                           }
                                           const auto names =
@@ -2995,6 +3724,14 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                             src.failure(
                                                 "arguments.objective.notFound",
                                                 {cc.getString("objective")});
+                                            return 0;
+                                          }
+                                          if (obj->readOnly ||
+                                              isReadOnlyObjectiveCriteria(
+                                                  obj->criteria)) {
+                                            src.failure(
+                                                "arguments.objective.readonly",
+                                                {obj->name});
                                             return 0;
                                           }
                                           const auto names =
@@ -3175,6 +3912,26 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                                                 "arguments.objective.notFound");
                                                             return 0;
                                                           }
+                                                          const ScoreOperation op =
+                                                              cc.getOperation(
+                                                                  "operation");
+                                                          if (tObj->readOnly ||
+                                                              isReadOnlyObjectiveCriteria(
+                                                                  tObj->criteria)) {
+                                                            src.failure(
+                                                                "arguments.objective.readonly",
+                                                                {tObj->name});
+                                                            return 0;
+                                                          }
+                                                          if (op == ScoreOperation::Swap &&
+                                                              (sObj->readOnly ||
+                                                               isReadOnlyObjectiveCriteria(
+                                                                   sObj->criteria))) {
+                                                            src.failure(
+                                                                "arguments.objective.readonly",
+                                                                {sObj->name});
+                                                            return 0;
+                                                          }
                                                           const auto tNames =
                                                               cc.getScoreHolder(
                                                                     "targets")
@@ -3191,9 +3948,6 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                                                 "argument.scoreHolder.empty");
                                                             return 0;
                                                           }
-                                                          const ScoreOperation op =
-                                                              cc.getOperation(
-                                                                  "operation");
                                                           int sum = 0;
                                                           for (const std::string
                                                                    &th :
@@ -3906,29 +4660,42 @@ void registerFunctionCommand(Dispatcher &dispatcher) {
     const bool isTag = raw.starts_with('#');
     const std::string_view id =
         isTag ? std::string_view(raw).substr(1) : std::string_view(raw);
-    bool returnFailed = false;
-    bool instantiationFailed = false;
-    const int ran = runFunctionImpl(*ctx.dispatcher, ctx, *w, src, id, isTag,
-                                    0, &returnFailed, macroArgs, &src,
-                                    &instantiationFailed);
-    if (ran < 0) {
+    const FunctionRunResult res = runFunctionImpl(
+        *ctx.dispatcher, ctx, *w, src, id, isTag, 0, src.isReturnChain,
+        macroArgs, &src);
+    if (!res.found) {
       src.failure(isTag ? "arguments.function.tag.unknown"
                         : "commands.function.unknown",
                   {std::string(id)});
       return 0;
     }
-    if (instantiationFailed) {
+    if (res.instantiationFailed) {
       src.hadFailure = true;
       return 0;
     }
-    if (returnFailed) {
+    if (res.hasReturn) {
+      if (!res.returnSuccess) {
+        src.hadFailure = true;
+        return 0;
+      }
+      src.success(isTag ? "commands.function.success.multiple"
+                        : "commands.function.success.single",
+                  {std::to_string(res.commandsRun), std::string(id)}, true);
+      return res.returnValue;
+    }
+    // Function completed without executing `/return`.
+    if (src.isReturnChain) {
+      // Java FunctionCommand.queueFunctionsAsReturn queues FallthroughTask.
       src.hadFailure = true;
       return 0;
     }
+    // Java FunctionCommand.queueFunctionsNoReturn never invokes originalCallback
+    // when no `/return` executed, so `/execute store` is not overwritten.
+    src.resultCallback = {};
     src.success(isTag ? "commands.function.success.multiple"
                       : "commands.function.success.single",
-                {std::to_string(ran), std::string(id)}, true);
-    return ran;
+                {std::to_string(res.commandsRun), std::string(id)}, true);
+    return 0;
   };
 
   auto makeWithSourceBranch = [executeFn](DataTargetKind kind,
@@ -4222,8 +4989,13 @@ void registerTellRawCommand(Dispatcher &dispatcher) {
               .then(argument("message", Node::ArgumentKind::Component)
                         .executes([](const Context &ctx, Source &src,
                                      const CommandContext &cc) -> int {
-                          const auto players =
-                              cc.getSelector("targets").findPlayers(ctx, src);
+                          const EntitySelector &targets =
+                              cc.getSelector("targets");
+                          if (targets.usesSelector && src.permissionLevel < 2) {
+                            src.failure("argument.entity.selector.not_allowed");
+                            return 0;
+                          }
+                          const auto players = targets.findPlayers(ctx, src);
                           if (players.empty()) {
                             src.failure("argument.entity.notfound.player");
                             return 0;
@@ -5155,11 +5927,11 @@ void registerAttributeCommand(Dispatcher &dispatcher) {
 void registerBossBarCommand(Dispatcher &dispatcher) {
   auto lookupBar = [](const Context &ctx, Source &src,
                       const CommandContext &cc) -> CustomBossBar * {
-    World *w = resolveWorld(ctx, src);
-    if (!w)
+    BossBarManager *mgr = resolveBossBarManager(ctx, src);
+    if (!mgr)
       return nullptr;
     const std::string id = normalizeResourceId(cc.getString("id"));
-    CustomBossBar *bar = BossBarManager::forWorld(*w).get(id);
+    CustomBossBar *bar = mgr->get(id);
     if (!bar)
       src.failure("commands.bossbar.unknown", {id});
     return bar;
@@ -5178,6 +5950,8 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
             return 0;
           }
           bar->color = color;
+          if (BossBarManager *mgr = resolveBossBarManager(ctx, src))
+            mgr->notifyUpdated(bar->id, 4);
           src.success("commands.bossbar.set.color.success", {bar->displayText},
                       true);
           return 0;
@@ -5197,6 +5971,8 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
             return 0;
           }
           bar->overlay = overlay;
+          if (BossBarManager *mgr = resolveBossBarManager(ctx, src))
+            mgr->notifyUpdated(bar->id, 4);
           src.success("commands.bossbar.set.style.success", {bar->displayText},
                       true);
           return 0;
@@ -5210,11 +5986,15 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
     if (!bar)
       return 0;
     std::set<std::string> nextPlayers;
+    std::vector<ServerPlayer *> selectedPlayers;
     if (hasTargets) {
       for (ServerPlayer *p :
            cc.getSelector("targets").findPlayers(ctx, src)) {
-        if (p)
-          nextPlayers.insert(p->username);
+        if (!p)
+          continue;
+        const std::string uuidStr = formatBossBarUuid(p->uuid);
+        if (nextPlayers.insert(uuidStr).second)
+          selectedPlayers.push_back(p);
       }
     }
     if (bar->players == nextPlayers) {
@@ -5222,22 +6002,23 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
       return 0;
     }
     bar->players = std::move(nextPlayers);
-    if (bar->players.empty()) {
+    const auto onlinePlayers = collectOnlineBossBarPlayers(ctx, src, *bar);
+    if (onlinePlayers.empty()) {
       src.success("commands.bossbar.set.players.success.none",
                   {bar->displayText}, true);
     } else {
       std::string joined;
-      for (const std::string &name : bar->players) {
+      for (const ServerPlayer *p : selectedPlayers) {
         if (!joined.empty())
           joined += ", ";
-        joined += name;
+        joined += p->username;
       }
       src.success("commands.bossbar.set.players.success.some",
-                  {bar->displayText, std::to_string(bar->players.size()),
+                  {bar->displayText, std::to_string(selectedPlayers.size()),
                    joined},
                   true);
     }
-    return static_cast<int>(bar->players.size());
+    return static_cast<int>(onlinePlayers.size());
   };
 
   dispatcher.registerCommand(
@@ -5249,13 +6030,13 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                       .then(argument("name", Node::ArgumentKind::Component)
                                 .executes([](const Context &ctx, Source &src,
                                              const CommandContext &cc) -> int {
-                                  World *w = resolveWorld(ctx, src);
-                                  if (!w)
+                                  BossBarManager *mgr =
+                                      resolveBossBarManager(ctx, src);
+                                  if (!mgr)
                                     return 0;
                                   const std::string id =
                                       normalizeResourceId(cc.getString("id"));
-                                  auto &mgr = BossBarManager::forWorld(*w);
-                                  if (mgr.get(id) != nullptr) {
+                                  if (mgr->get(id) != nullptr) {
                                     src.failure("commands.bossbar.create.failed",
                                                 {id});
                                     return 0;
@@ -5264,10 +6045,10 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                                   const std::string plain =
                                       componentToPlainText(comp);
                                   CustomBossBar *created =
-                                      mgr.create(id, comp, plain);
+                                      mgr->create(id, comp, plain);
                                   src.success("commands.bossbar.create.success",
                                               {created->displayText}, true);
-                                  return static_cast<int>(mgr.size());
+                                  return static_cast<int>(mgr->size());
                                 }))))
           .then(
               literal("remove").then(
@@ -5279,19 +6060,20 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                           return 0;
                         const std::string barId = bar->id;
                         const std::string disp = bar->displayText;
-                        World *w = resolveWorld(ctx, src);
-                        auto &mgr = BossBarManager::forWorld(*w);
-                        mgr.remove(barId);
+                        BossBarManager *mgr = resolveBossBarManager(ctx, src);
+                        if (!mgr)
+                          return 0;
+                        mgr->remove(barId);
                         src.success("commands.bossbar.remove.success", {disp},
                                     true);
-                        return static_cast<int>(mgr.size());
+                        return static_cast<int>(mgr->size());
                       })))
           .then(literal("list").executes([](const Context &ctx, Source &src,
                                             const CommandContext &) -> int {
-            World *w = resolveWorld(ctx, src);
-            if (!w)
+            BossBarManager *mgr = resolveBossBarManager(ctx, src);
+            if (!mgr)
               return 0;
-            const auto bars = BossBarManager::forWorld(*w).list();
+            const auto bars = mgr->list();
             if (bars.empty()) {
               src.success("commands.bossbar.list.bars.none", {}, false);
               return 0;
@@ -5332,6 +6114,10 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                                     }
                                     bar->name = comp;
                                     bar->displayText = plain;
+                                    if (BossBarManager *mgr =
+                                            resolveBossBarManager(ctx, src)) {
+                                      mgr->notifyUpdated(bar->id, 3);
+                                    }
                                     src.success(
                                         "commands.bossbar.set.name.success",
                                         {bar->displayText}, true);
@@ -5380,6 +6166,10 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                                       return 0;
                                     }
                                     bar->value = val;
+                                    if (BossBarManager *mgr =
+                                            resolveBossBarManager(ctx, src)) {
+                                      mgr->notifyUpdated(bar->id, 2);
+                                    }
                                     src.success(
                                         "commands.bossbar.set.value.success",
                                         {bar->displayText,
@@ -5406,6 +6196,10 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                                       return 0;
                                     }
                                     bar->max = maxVal;
+                                    if (BossBarManager *mgr =
+                                            resolveBossBarManager(ctx, src)) {
+                                      mgr->notifyUpdated(bar->id, 2);
+                                    }
                                     src.success(
                                         "commands.bossbar.set.max.success",
                                         {bar->displayText,
@@ -5434,6 +6228,10 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                                       return 0;
                                     }
                                     bar->visible = vis;
+                                    if (BossBarManager *mgr =
+                                            resolveBossBarManager(ctx, src)) {
+                                      mgr->notifyUpdated(bar->id, vis ? 0 : 1);
+                                    }
                                     src.success(
                                         vis ? "commands.bossbar.set.visible."
                                               "success.visible"
@@ -5506,23 +6304,25 @@ void registerBossBarCommand(Dispatcher &dispatcher) {
                             CustomBossBar *bar = lookupBar(ctx, src, cc);
                             if (!bar)
                               return 0;
-                            if (bar->players.empty()) {
+                            const auto onlinePlayers =
+                                collectOnlineBossBarPlayers(ctx, src, *bar);
+                            if (onlinePlayers.empty()) {
                               src.success("commands.bossbar.get.players.none",
                                           {bar->displayText}, true);
                               return 0;
                             }
                             std::string joined;
-                            for (const std::string &name : bar->players) {
+                            for (const ServerPlayer *p : onlinePlayers) {
                               if (!joined.empty())
                                 joined += ", ";
-                              joined += name;
+                              joined += p->username;
                             }
                             src.success("commands.bossbar.get.players.some",
                                         {bar->displayText,
-                                         std::to_string(bar->players.size()),
+                                         std::to_string(onlinePlayers.size()),
                                          joined},
                                         true);
-                            return static_cast<int>(bar->players.size());
+                            return static_cast<int>(onlinePlayers.size());
                           })))));
 }
 
@@ -5555,8 +6355,13 @@ void registerMsgCommand(Dispatcher &dispatcher) {
               .then(argument("message", Node::ArgumentKind::Message)
                         .executes([](const Context &ctx, Source &src,
                                      const CommandContext &cc) -> int {
-                          const auto players =
-                              cc.getSelector("targets").findPlayers(ctx, src);
+                          const EntitySelector &targets =
+                              cc.getSelector("targets");
+                          if (targets.usesSelector && src.permissionLevel < 2) {
+                            src.failure("argument.entity.selector.not_allowed");
+                            return 0;
+                          }
+                          const auto players = targets.findPlayers(ctx, src);
                           if (players.empty()) {
                             src.failure("argument.entity.notfound.player");
                             return 0;

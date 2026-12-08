@@ -11,10 +11,14 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
+#include "tuff/world/storage/world_layout.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 
 #ifdef TUFF_HAVE_PROTOCOL
 #include "tuff/network/session.hpp"
@@ -455,12 +459,16 @@ void testFunctionsAndSchedule(const Dispatcher &d) {
   Source src = makeAdminSource(world);
 
   d.run("scoreboard objectives add counter dummy", src, ctx);
-  require(d.run("function test:inc", src, ctx) == 2,
-          "/function test:inc should execute 2 commands");
+  src.messages.clear();
+  src.hadFailure = false;
+  require(d.run("function test:inc", src, ctx) == 0 && !src.hadFailure,
+          "/function test:inc without /return returns 0 and succeeds");
   require(world.scoreboard().getPlayerScoreInfo("#tick", "counter")->value == 1,
           "#tick counter after function");
-  require(d.run("function #test:batch", src, ctx) == 3,
-          "/function #tag should run 3 commands");
+  src.messages.clear();
+  src.hadFailure = false;
+  require(d.run("function #test:batch", src, ctx) == 0 && !src.hadFailure,
+          "/function #tag without /return returns 0 and succeeds");
   require(world.scoreboard().getPlayerScoreInfo("#tick", "counter")->value ==
               12,
           "#tick counter after tag");
@@ -652,6 +660,536 @@ void testTitleTellrawSpreadAndAdvancements(const Dispatcher &d) {
   require(std::abs(alice->position.x - bob->position.x) < 1e-6 &&
               std::abs(alice->position.z - bob->position.z) < 1e-6,
           "same-team players must share spreadplayers spot");
+}
+
+void testTrack5CP0Regressions(const Dispatcher &d) {
+  auto hasErrorKey = [](const Source &s, std::string_view key) {
+    for (const Message &m : s.messages) {
+      if (m.failure && m.key == key)
+        return true;
+    }
+    return false;
+  };
+
+  // 1. S5C-P0-3: Function max_command_sequence_length budget across commands & recursion
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.rules.maxCommandChainLength = 5;
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    ctx.gameRules = &world.rules;
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add seq dummy", src, ctx);
+
+    std::vector<std::string> tenLines(10, "scoreboard players add #seq seq 1");
+    world.registerFunction("test:ten", tenLines);
+    d.run("function test:ten", src, ctx);
+    const Score *seqScore = world.scoreboard().getPlayerScoreInfo("#seq", "seq");
+    // 1 CallFunction + 4 ExecuteCommand = 5 budget total
+    require(seqScore != nullptr && seqScore->value == 4,
+            "S5C-P0-3: max_command_sequence_length=5 stops after 4 inner commands");
+
+    world.rules.maxCommandChainLength = 6;
+    world.registerFunction("test:rec", {"scoreboard players add #rec seq 1",
+                                        "function test:rec"});
+    d.run("function test:rec", src, ctx);
+    const Score *recScore = world.scoreboard().getPlayerScoreInfo("#rec", "seq");
+    require(recScore != nullptr && recScore->value > 0 && recScore->value <= 3,
+            "S5C-P0-3: recursive function stops cleanly under shared budget");
+  }
+
+  // 2. S5C-P0-5: /execute store Java truncation toward zero & narrowing conversions
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add vals dummy", src, ctx);
+    d.run("scoreboard players set #neg3 vals -3", src, ctx);
+    d.run("scoreboard players set #neg1 vals -1", src, ctx);
+    d.run("scoreboard players set #big vals 40000", src, ctx);
+    d.run("scoreboard players set #b200 vals 200", src, ctx);
+    d.run("data merge storage test:trunc {}", src, ctx);
+
+    d.run("execute store result storage test:trunc i int 0.5 run scoreboard players get #neg3 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc b byte 0.5 run scoreboard players get #neg3 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc s short 0.5 run scoreboard players get #neg3 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc l long 0.5 run scoreboard players get #neg3 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc z int 0.5 run scoreboard players get #neg1 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc bn byte 1 run scoreboard players get #b200 vals",
+          src, ctx);
+    d.run("execute store result storage test:trunc sn short 1 run scoreboard players get #big vals",
+          src, ctx);
+
+    const nbt::Tag &st = world.commandStorage["test:trunc"];
+    require(st.get("i") && st.get("i")->asNumber() == -1,
+            "S5C-P0-5: (int)(-1.5) == -1 (truncation toward zero)");
+    require(st.get("b") && st.get("b")->asNumber() == -1,
+            "S5C-P0-5: (byte)(-1.5) == -1");
+    require(st.get("s") && st.get("s")->asNumber() == -1,
+            "S5C-P0-5: (short)(-1.5) == -1");
+    require(st.get("l") && st.get("l")->asNumber() == -1,
+            "S5C-P0-5: (long)(-1.5) == -1");
+    require(st.get("z") && st.get("z")->asNumber() == 0,
+            "S5C-P0-5: (int)(-0.5) == 0");
+    require(st.get("bn") && st.get("bn")->asNumber() == -56,
+            "S5C-P0-5: (byte)(200) wraps via int narrowing to -56");
+    require(st.get("sn") && st.get("sn")->asNumber() == -25536,
+            "S5C-P0-5: (short)(40000) wraps via int narrowing to -25536");
+  }
+
+  // 3. S5C-P0-6: /execute store (result|success) bossbar <id> (value|max)
+  {
+    World world;
+    world.loadChunk(0, 0);
+    std::vector<std::uint8_t> observedOps;
+    world.observers().bossBarObserver = [&](const CustomBossBar &,
+                                            std::uint8_t op) {
+      observedOps.push_back(op);
+    };
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add bb dummy", src, ctx);
+    d.run("scoreboard players set #v bb 42", src, ctx);
+    d.run("scoreboard players set #m bb 250", src, ctx);
+    d.run("scoreboard players set #neg bb -5", src, ctx);
+    require(d.run("bossbar add test:hp \"HP\"", src, ctx) == 1,
+            "S5C-P0-6: create test:hp bossbar");
+
+    observedOps.clear();
+    require(d.run("execute store result bossbar test:hp value run scoreboard players get #v bb",
+                  src, ctx) == 42,
+            "S5C-P0-6: execute store result bossbar value");
+    const CustomBossBar *bar = BossBarManager::forWorld(world).get("test:hp");
+    require(bar != nullptr && bar->value == 42, "S5C-P0-6: bossbar value == 42");
+    require(!observedOps.empty() && observedOps.back() == 2,
+            "S5C-P0-6: bossBarObserver fired with UpdateProgress(2)");
+
+    require(d.run("execute store result bossbar test:hp max run scoreboard players get #m bb",
+                  src, ctx) == 250,
+            "S5C-P0-6: execute store result bossbar max");
+    require(bar->max == 250, "S5C-P0-6: bossbar max == 250");
+
+    d.run("execute store result bossbar test:hp max run scoreboard players get #neg bb",
+          src, ctx);
+    require(bar->max == 1, "S5C-P0-6: bossbar max clamped to >= 1");
+
+    d.run("execute store success bossbar test:hp value run scoreboard players get #v bb",
+          src, ctx);
+    require(bar->value == 1, "S5C-P0-6: execute store success bossbar value == 1");
+
+    require(d.run("execute store result bossbar test:missing value run scoreboard players get #v bb",
+                  src, ctx) == 0,
+            "S5C-P0-6: missing bossbar fails execute store cleanly");
+    BossBarManager::clearWorld(world);
+  }
+
+  // 4. S5C-P0-7: /function explicit signed return vs command count
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add fn dummy", src, ctx);
+
+    world.registerFunction("test:no_ret",
+                           {"scoreboard players add #a fn 1",
+                            "scoreboard players add #b fn 1"});
+    world.registerFunction("test:ret_neg", {"return -5"});
+    world.registerFunction("test:ret_neg2", {"return -3"});
+    world.registerFunctionTag("test:neg_tag",
+                              {"test:no_ret", "test:ret_neg", "test:ret_neg2"});
+
+    d.run("execute if function test:no_ret run scoreboard players set #if_no_ret fn 1",
+          src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#if_no_ret", "fn") == nullptr,
+            "S5C-P0-7: void function must not pass execute if function");
+    d.run("execute unless function test:no_ret run scoreboard players set #unless_no_ret fn 1",
+          src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#unless_no_ret", "fn") !=
+                nullptr &&
+                world.scoreboard().getPlayerScoreInfo("#unless_no_ret", "fn")
+                        ->value == 1,
+            "S5C-P0-7: void function passes execute unless function");
+
+    d.run("scoreboard players set #keep fn 77", src, ctx);
+    d.run("execute store result score #keep fn run function test:no_ret", src,
+          ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#keep", "fn")->value == 77,
+            "S5C-P0-7: void function must not overwrite execute store result");
+    d.run("execute store success score #keep fn run function test:no_ret", src,
+          ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#keep", "fn")->value == 77,
+            "S5C-P0-7: void function must not overwrite execute store success");
+
+    src.messages.clear();
+    src.hadFailure = false;
+    require(d.run("function test:ret_neg", src, ctx) == -5 && !src.hadFailure,
+            "S5C-P0-7: /return -5 preserved as signed -5 without unknown error");
+    require(d.run("execute store result score #neg_out fn run function test:ret_neg",
+                  src, ctx) == -5 &&
+                world.scoreboard().getPlayerScoreInfo("#neg_out", "fn")->value ==
+                    -5,
+            "S5C-P0-7: execute store result receives -5");
+    d.run("execute if function test:ret_neg run scoreboard players set #neg_if fn 1",
+          src, ctx);
+    require(world.scoreboard().getPlayerScoreInfo("#neg_if", "fn") != nullptr &&
+                world.scoreboard().getPlayerScoreInfo("#neg_if", "fn")->value ==
+                    1,
+            "S5C-P0-7: negative return passes execute if function (-5 != 0)");
+
+    require(d.run("execute store result score #tag_sum fn run function #test:neg_tag",
+                  src, ctx) == -8 &&
+                world.scoreboard().getPlayerScoreInfo("#tag_sum", "fn")->value ==
+                    -8,
+            "S5C-P0-7: function tag sums negative return values (-5 + -3 = -8)");
+  }
+
+  // 5. S5C-P0-9: Macro function pre-parses ALL expanded lines before executing line 0
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add mac dummy", src, ctx);
+
+    world.registerFunction("test:macro_bad_second",
+                           {"$scoreboard players set #side mac $(v)",
+                            "$totally_invalid_cmd $(bad)"});
+    src.messages.clear();
+    src.hadFailure = false;
+    const int res = d.run(
+        "function test:macro_bad_second {v:123,bad:\"oops\"}", src, ctx);
+    require(res == 0 && src.hadFailure &&
+                hasErrorKey(src, "commands.function.error.parse"),
+            "S5C-P0-9: invalid second macro line fails instantiation");
+    require(world.scoreboard().getPlayerScoreInfo("#side", "mac") == nullptr,
+            "S5C-P0-9: line 0 must NOT execute when line 1 fails pre-parse");
+  }
+
+  // 6. S5C-P0-10: /msg (/tell, /w) selector permission guard
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alice");
+    auto bob =
+        std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 2.5}, "Bob");
+    world.addEntity(alice);
+    world.addEntity(bob);
+    Context ctx;
+    ctx.world = &world;
+
+    Source lowSrc = makeAdminSource(world, alice.get());
+    lowSrc.permissionLevel = 0;
+    for (const char *cmd : {"msg @a hi", "tell @a hi", "w @p hi"}) {
+      lowSrc.messages.clear();
+      lowSrc.hadFailure = false;
+      const int r = d.run(cmd, lowSrc, ctx);
+      require(r <= 0 && (r < 0 || lowSrc.hadFailure),
+              "S5C-P0-10: perm 0 cannot use selector in /msg, /tell, /w");
+    }
+    lowSrc.messages.clear();
+    lowSrc.hadFailure = false;
+    require(d.run("msg Bob hi", lowSrc, ctx) == 1 && !lowSrc.hadFailure,
+            "S5C-P0-10: perm 0 can still /msg literal username");
+
+    Source opSrc = makeAdminSource(world, alice.get());
+    opSrc.permissionLevel = 2;
+    require(d.run("msg @a hi", opSrc, ctx) == 2 && !opSrc.hadFailure,
+            "S5C-P0-10: perm 2 can use selector in /msg");
+  }
+
+  // 7. S5C-P0-17: /data modify multi-match source, merge target validation, affected count
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    Source src = makeAdminSource(world);
+
+    d.run("data merge storage test:dm {srcList:[10,20,30],patches:[{a:1,b:2},{b:9,c:3}],targets:[{x:1},{x:2}],mixed:[{a:1},42],nums:[1,2,3]}",
+          src, ctx);
+    require(d.run("data modify storage test:dm out set from storage test:dm srcList[]",
+                  src, ctx) == 1,
+            "S5C-P0-17: set from multi-match source succeeds");
+    require(d.run("data get storage test:dm out", src, ctx) == 30,
+            "S5C-P0-17: set from multi-match uses last tag (Iterables.getLast)");
+
+    require(d.run("data modify storage test:dm targets[] merge from storage test:dm patches[]",
+                  src, ctx) == 2,
+            "S5C-P0-17: merge returns actual modified target count (2)");
+    require(d.run("data get storage test:dm targets[0].b", src, ctx) == 9 &&
+                d.run("data get storage test:dm targets[1].c", src, ctx) == 3,
+            "S5C-P0-17: combined source compounds merged in order into all targets");
+
+    src.messages.clear();
+    src.hadFailure = false;
+    require(d.run("data modify storage test:dm mixed[] merge value {k:1}", src,
+                  ctx) == 0 &&
+                src.hadFailure &&
+                hasErrorKey(src, "commands.data.modify.expected_object"),
+            "S5C-P0-17: merge rejects non-compound target with expected_object");
+    require(d.run("execute if data storage test:dm mixed[0].k", src, ctx) == 0,
+            "S5C-P0-17: failed merge must not partially mutate earlier targets");
+
+    require(d.run("data modify storage test:dm nums[] set value 7", src, ctx) ==
+                3,
+            "S5C-P0-17: set on 3-element list returns affected count 3");
+  }
+
+  // 8 & 9. S5C-P0-19 & S5C-P0-20: Server-wide BossBar across dimensions + UUID persistence & online viewer tracking
+  {
+    ServerWorldSet worlds;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem = DimensionStem{"minecraft:overworld", "minecraft:overworld",
+                                  overworldDimensionType()};
+    owLevel->world = std::make_unique<World>(overworldDimensionType(), 100000,
+                                             "minecraft:overworld");
+    owLevel->world->loadChunk(0, 0);
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem = DimensionStem{
+        "minecraft:the_nether", "minecraft:the_nether", netherDimensionType()};
+    netherLevel->world = std::make_unique<World>(netherDimensionType(), 100000,
+                                                 "minecraft:the_nether");
+    netherLevel->world->loadChunk(0, 0);
+
+    World *owPtr = owLevel->world.get();
+    World *netherPtr = netherLevel->world.get();
+    worlds.levels().push_back(std::move(owLevel));
+    worlds.levels().push_back(std::move(netherLevel));
+
+    auto alice =
+        std::make_shared<ServerPlayer>(*owPtr, Vec3{1.0, 64.0, 1.0}, "Alice");
+    auto bob =
+        std::make_shared<ServerPlayer>(*netherPtr, Vec3{2.0, 64.0, 2.0}, "Bob");
+    owPtr->addEntity(alice);
+    netherPtr->addEntity(bob);
+    const std::string aliceUuid = formatBossBarUuid(alice->uuid);
+    const std::string bobUuid = formatBossBarUuid(bob->uuid);
+    require(aliceUuid != bobUuid, "test players have distinct UUIDs");
+
+    Context ctx;
+    ctx.worlds = &worlds;
+    ctx.world = owPtr;
+    Source owSrc = makeAdminSource(*owPtr, alice.get());
+    Source netherSrc = makeAdminSource(*netherPtr, bob.get());
+
+    require(d.run("bossbar add test:global \"Global Boss\"", owSrc, ctx) == 1,
+            "S5C-P0-19: add bossbar in overworld");
+    require(d.run("bossbar list", netherSrc, ctx) == 1,
+            "S5C-P0-19: bossbar visible from nether");
+    require(d.run("bossbar set test:global value 33", netherSrc, ctx) == 33,
+            "S5C-P0-19: mutate bossbar from nether");
+    require(d.run("bossbar get test:global value", owSrc, ctx) == 33,
+            "S5C-P0-19: overworld observes nether bossbar update");
+
+    require(d.run("bossbar set test:global players @a", owSrc, ctx) == 2,
+            "S5C-P0-20: set players across dimensions");
+    const CustomBossBar *globalBar =
+        BossBarManager::forWorld(*owPtr).get("test:global");
+    require(globalBar != nullptr && globalBar->players.contains(aliceUuid) &&
+                globalBar->players.contains(bobUuid) &&
+                !globalBar->players.contains("Alice"),
+            "S5C-P0-20: bossbar stores canonical UUIDs, not usernames");
+    require(d.run("bossbar get test:global players", owSrc, ctx) == 2,
+            "S5C-P0-20: both online players reported");
+
+    // Persist & reload custom_boss_events.dat via WorldUpgrader
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "tuff-s5c-p0-20-bossbar-test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    const storage::WorldLayout layout(tmpDir, storage::LayoutKind::Modern26_1);
+    require(storage::saveCustomBossEventsSavedData(
+                layout, BossBarManager::forWorld(*owPtr)),
+            "S5C-P0-20: saveCustomBossEventsSavedData writes file");
+    BossBarManager::forWorld(*owPtr).clear();
+    require(storage::loadCustomBossEventsSavedData(
+                layout, BossBarManager::forWorld(*owPtr)),
+            "S5C-P0-20: loadCustomBossEventsSavedData reloads file");
+    const CustomBossBar *reloadedBar =
+        BossBarManager::forWorld(*owPtr).get("test:global");
+    require(reloadedBar != nullptr &&
+                reloadedBar->players.contains(aliceUuid) &&
+                reloadedBar->players.contains(bobUuid),
+            "S5C-P0-20: persisted player UUIDs survive save/reload");
+
+    // Simulate Bob disconnecting: get players reports only online Alice (1),
+    // while Bob's UUID remains persisted until reconnected.
+    bob->discard();
+    require(d.run("bossbar get test:global players", owSrc, ctx) == 1,
+            "S5C-P0-20: disconnected player excluded from get players");
+    require(reloadedBar->players.contains(bobUuid),
+            "S5C-P0-20: disconnected player's UUID remains persisted");
+
+    auto bobReconnect = std::make_shared<ServerPlayer>(
+        *netherPtr, Vec3{2.0, 64.0, 2.0}, "Bob");
+    bobReconnect->uuid = bob->uuid;
+    netherPtr->addEntity(bobReconnect);
+    require(d.run("bossbar get test:global players", owSrc, ctx) == 2,
+            "S5C-P0-20: reconnected player with same UUID reported again");
+    std::filesystem::remove_all(tmpDir, ec);
+  }
+
+  // 10. S5C-P0-21: /scoreboard players set/add/remove/operation reject read-only objectives
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    ctx.scoreboard = &world.scoreboard();
+    Source src = makeAdminSource(world);
+    d.run("scoreboard objectives add hp health", src, ctx);
+    d.run("scoreboard objectives add pts dummy", src, ctx);
+    d.run("scoreboard players set Alice pts 10", src, ctx);
+
+    for (const char *cmd : {"scoreboard players set Alice hp 20",
+                            "scoreboard players add Alice hp 5",
+                            "scoreboard players remove Alice hp 2",
+                            "scoreboard players operation Alice hp = Alice pts",
+                            "scoreboard players operation Alice pts >< Alice hp"}) {
+      src.messages.clear();
+      src.hadFailure = false;
+      require(d.run(cmd, src, ctx) == 0 && src.hadFailure &&
+                  hasErrorKey(src, "arguments.objective.readonly"),
+              "S5C-P0-21: read-only objective mutation rejected with arguments.objective.readonly");
+    }
+    require(world.scoreboard().getPlayerScoreInfo("Alice", "hp") == nullptr,
+            "S5C-P0-21: rejected mutations must not create read-only score");
+
+    // Reading from a read-only source into a writable target is allowed.
+    world.scoreboard().setScore("Alice", "hp", 18);
+    src.messages.clear();
+    src.hadFailure = false;
+    require(d.run("scoreboard players operation Alice pts = Alice hp", src,
+                  ctx) == 18 &&
+                !src.hadFailure &&
+                world.scoreboard().getPlayerScoreInfo("Alice", "pts")->value ==
+                    18,
+            "S5C-P0-21: non-swap read from read-only source into dummy succeeds");
+  }
+
+  // 11. S5C-P0-22 & S5C-P0-23: Scoreboard Locked load default & styled NumberFormat flat layout
+  {
+    // P0-22: missing Locked field defaults to false (even on trigger objective!)
+    nbt::Tag rawData = nbt::Tag::makeCompound();
+    {
+      nbt::Tag obj = nbt::Tag::makeCompound();
+      obj.put("Name", nbt::Tag::makeString("my_trig"));
+      obj.put("CriteriaName", nbt::Tag::makeString("trigger"));
+      obj.put("DisplayName", nbt::Tag::makeString("MyTrig"));
+      obj.put("RenderType", nbt::Tag::makeString("integer"));
+      rawData.put("Objectives", nbt::Tag::makeList(10, {obj}));
+
+      nbt::Tag scUnlocked = nbt::Tag::makeCompound();
+      scUnlocked.put("Name", nbt::Tag::makeString("Alice"));
+      scUnlocked.put("Objective", nbt::Tag::makeString("my_trig"));
+      scUnlocked.put("Score", nbt::Tag::makeInt(7));
+
+      nbt::Tag scLocked = nbt::Tag::makeCompound();
+      scLocked.put("Name", nbt::Tag::makeString("Bob"));
+      scLocked.put("Objective", nbt::Tag::makeString("my_trig"));
+      scLocked.put("Score", nbt::Tag::makeInt(3));
+      scLocked.put("Locked", nbt::Tag::makeByte(1));
+
+      rawData.put("PlayerScores", nbt::Tag::makeList(10, {scUnlocked, scLocked}));
+    }
+    Scoreboard sb;
+    sb.loadNbt(rawData);
+    const Score *aliceSc = sb.getPlayerScoreInfo("Alice", "my_trig");
+    const Score *bobSc = sb.getPlayerScoreInfo("Bob", "my_trig");
+    require(aliceSc != nullptr && aliceSc->value == 7 && !aliceSc->locked,
+            "S5C-P0-22: missing Locked field in PlayerScores defaults to false");
+    require(bobSc != nullptr && bobSc->value == 3 && bobSc->locked,
+            "S5C-P0-22: explicit Locked:1b stays locked");
+
+    // P0-23: styled NumberFormat encodes flat alongside type, decodes flat & legacy nested
+    nbt::Tag styleTag = nbt::Tag::makeCompound();
+    styleTag.put("color", nbt::Tag::makeString("gold"));
+    styleTag.put("bold", nbt::Tag::makeByte(1));
+    ScoreNumberFormat styledFmt{ScoreNumberFormat::Kind::Styled, styleTag};
+    Objective *obj = sb.addObjective("styled_obj", "dummy", "Styled",
+                                     ScoreRenderType::Integer, false, styledFmt);
+    require(obj != nullptr, "add styled_obj");
+    Score *s = sb.setScore("Alice", "styled_obj", 42);
+    s->numberFormat = styledFmt;
+
+    const nbt::Tag saved = sb.saveNbt();
+    const nbt::Tag *savedObjs = saved.get("Objectives");
+    require(savedObjs && savedObjs->isList(), "saved Objectives list");
+    bool checkedFlat = false;
+    for (const nbt::Tag &entry : savedObjs->asList()) {
+      if (entry.get("Name") && entry.get("Name")->asStringView() == "styled_obj") {
+        const nbt::Tag *fmt = entry.get("format");
+        require(fmt && fmt->isCompound(), "styled_obj format present");
+        require(fmt->get("type") &&
+                    fmt->get("type")->asStringView() == "minecraft:styled",
+                "S5C-P0-23: format type is minecraft:styled");
+        require(fmt->get("color") && fmt->get("color")->asStringView() == "gold",
+                "S5C-P0-23: color written flat in format compound");
+        require(fmt->get("bold") && fmt->get("bold")->asNumber() == 1,
+                "S5C-P0-23: bold written flat in format compound");
+        require(fmt->get("style") == nullptr,
+                "S5C-P0-23: must NOT wrap style fields under nested 'style' key");
+        checkedFlat = true;
+      }
+    }
+    require(checkedFlat, "S5C-P0-23: verified flat styled format");
+
+    Scoreboard reloaded;
+    reloaded.loadNbt(saved);
+    const Objective *reObj = reloaded.getObjective("styled_obj");
+    require(reObj != nullptr &&
+                reObj->numberFormat.kind == ScoreNumberFormat::Kind::Styled &&
+                reObj->numberFormat.payload.get("color") &&
+                reObj->numberFormat.payload.get("color")->asStringView() ==
+                    "gold" &&
+                reObj->numberFormat.payload.get("bold") &&
+                reObj->numberFormat.payload.get("bold")->asNumber() == 1,
+            "S5C-P0-23: flat styled format round-trips cleanly");
+
+    // Legacy nested "style" fallback compatibility
+    nbt::Tag legacyData = nbt::Tag::makeCompound();
+    nbt::Tag legacyObj = nbt::Tag::makeCompound();
+    legacyObj.put("Name", nbt::Tag::makeString("legacy_styled"));
+    legacyObj.put("CriteriaName", nbt::Tag::makeString("dummy"));
+    nbt::Tag legacyFmt = nbt::Tag::makeCompound();
+    legacyFmt.put("type", nbt::Tag::makeString("minecraft:styled"));
+    nbt::Tag legacyInner = nbt::Tag::makeCompound();
+    legacyInner.put("color", nbt::Tag::makeString("aqua"));
+    legacyInner.put("italic", nbt::Tag::makeByte(1));
+    legacyFmt.put("style", std::move(legacyInner));
+    legacyObj.put("format", std::move(legacyFmt));
+    legacyData.put("Objectives", nbt::Tag::makeList(10, {legacyObj}));
+    Scoreboard legacySb;
+    legacySb.loadNbt(legacyData);
+    const Objective *legObj = legacySb.getObjective("legacy_styled");
+    require(legObj != nullptr &&
+                legObj->numberFormat.kind == ScoreNumberFormat::Kind::Styled &&
+                legObj->numberFormat.payload.get("color") &&
+                legObj->numberFormat.payload.get("color")->asStringView() ==
+                    "aqua" &&
+                legObj->numberFormat.payload.get("italic") &&
+                legObj->numberFormat.payload.get("italic")->asNumber() == 1,
+            "S5C-P0-23: legacy nested 'style' format still decodes cleanly");
+  }
 }
 
 #ifdef TUFF_HAVE_PROTOCOL
@@ -927,6 +1465,7 @@ int main(int argc, char **argv) {
   testDataBlockEntityStorage(d);
   testFunctionsAndSchedule(d);
   testTitleTellrawSpreadAndAdvancements(d);
+  testTrack5CP0Regressions(d);
 
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2)

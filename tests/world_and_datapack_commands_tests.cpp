@@ -1,9 +1,13 @@
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/poi.hpp"
@@ -15,6 +19,7 @@
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #if TUFF_HAVE_PROTOCOL
 #include "tuff/network/wire.hpp"
@@ -23,6 +28,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -692,6 +698,518 @@ void testScheduleCommandMultiDimensionAndDedup() {
   }
 }
 
+void testTrack5CSelectorSnbtAndNbtPathFixes() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  // -------------------------------------------------------------------------
+  // 1. S5C-P0-11: predicate= & !predicate= in EntitySelector
+  // -------------------------------------------------------------------------
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    std::string err;
+    require(lootReg->loadSinglePredicateJson(
+                "test:on_fire",
+                R"({"condition":"minecraft:entity_properties","entity":"this","predicate":{"flags":{"is_on_fire":true}}})",
+                err),
+            "S5C-P0-11: load test:on_fire predicate");
+    require(lootReg->loadSinglePredicateJson(
+                "minecraft:is_zombie",
+                R"({"condition":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:zombie"}})",
+                err),
+            "S5C-P0-11: load minecraft:is_zombie predicate");
+    world.setLootTables(lootReg);
+
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{1.0, 64.0, 1.0}, "Alice");
+    auto burningZombie =
+        createEntityById(world, "minecraft:zombie", Vec3{2.0, 64.0, 1.0});
+    auto coolZombie =
+        createEntityById(world, "minecraft:zombie", Vec3{3.0, 64.0, 1.0});
+    require(burningZombie != nullptr && coolZombie != nullptr,
+            "S5C-P0-11: create test zombies");
+    burningZombie->remainingFireTicks = 100;
+    world.addEntity(alice);
+    world.addEntity(burningZombie);
+    world.addEntity(coolZombie);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = opSource(world);
+
+    {
+      StringReader r("@e[predicate=test:on_fire]");
+      auto sel = parseEntitySelector(r, false, false);
+      require(sel.has_value() && sel->predicates.size() == 1 &&
+                  sel->predicates[0].first == "test:on_fire" &&
+                  !sel->predicates[0].second,
+              "S5C-P0-11: parse predicate=test:on_fire");
+      auto hits = sel->findEntities(ctx, src);
+      require(hits.size() == 1 && hits[0] == burningZombie.get(),
+              "S5C-P0-11: predicate=test:on_fire matches only burning zombie");
+    }
+    {
+      StringReader r("@e[predicate=!test:on_fire]");
+      auto sel = parseEntitySelector(r, false, false);
+      require(sel.has_value(), "S5C-P0-11: parse predicate=!test:on_fire");
+      auto hits = sel->findEntities(ctx, src);
+      require(hits.size() == 2,
+              "S5C-P0-11: predicate=!test:on_fire matches non-burning entities");
+      for (Entity *e : hits) {
+        require(e != burningZombie.get(),
+                "S5C-P0-11: predicate=!test:on_fire excludes burning zombie");
+      }
+    }
+    {
+      // Repeatable predicate= + default minecraft: namespace normalization
+      StringReader r("@e[predicate=is_zombie,predicate=!test:on_fire]");
+      auto sel = parseEntitySelector(r, false, false);
+      require(sel.has_value() && sel->predicates.size() == 2 &&
+                  sel->predicates[0].first == "minecraft:is_zombie",
+              "S5C-P0-11: repeatable predicate= normalizes default namespace");
+      auto hits = sel->findEntities(ctx, src);
+      require(hits.size() == 1 && hits[0] == coolZombie.get(),
+              "S5C-P0-11: combined predicate= + !predicate= matches cool zombie");
+    }
+    {
+      // Unknown predicate returns false both positively and when negated
+      // (Java EntitySelectorOptions.java:468-469).
+      StringReader r1("@e[predicate=test:unknown_pred]");
+      auto sel1 = parseEntitySelector(r1, false, false);
+      require(sel1.has_value() && sel1->findEntities(ctx, src).empty(),
+              "S5C-P0-11: unknown predicate matches nothing");
+      StringReader r2("@e[predicate=!test:unknown_pred]");
+      auto sel2 = parseEntitySelector(r2, false, false);
+      require(sel2.has_value() && sel2->findEntities(ctx, src).empty(),
+              "S5C-P0-11: negated unknown predicate also matches nothing");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. S5C-P0-12: @r / sort=random advances RNG across calls in the same tick
+  // -------------------------------------------------------------------------
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setGameTime(12345);
+    std::vector<std::shared_ptr<ServerPlayer>> players;
+    for (int i = 0; i < 5; ++i) {
+      auto p = std::make_shared<ServerPlayer>(
+          world, Vec3{static_cast<double>(i), 64.0, 0.0},
+          "P" + std::to_string(i));
+      world.addEntity(p);
+      players.push_back(p);
+    }
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = opSource(world);
+
+    StringReader rRand("@r");
+    auto selR = parseEntitySelector(rRand, true, true);
+    require(selR.has_value(), "S5C-P0-12: parse @r");
+    std::set<ServerPlayer *> seenR;
+    for (int i = 0; i < 64; ++i) {
+      ServerPlayer *picked = selR->findSinglePlayer(ctx, src);
+      require(picked != nullptr, "S5C-P0-12: @r returns a player");
+      seenR.insert(picked);
+    }
+    require(seenR.size() >= 2,
+            "S5C-P0-12: repeated @r in same tick must advance RNG");
+
+    StringReader rSort("@e[type=minecraft:player,sort=random]");
+    auto selSort = parseEntitySelector(rSort, false, false);
+    require(selSort.has_value(), "S5C-P0-12: parse sort=random");
+    std::set<std::vector<Entity *>> seenOrders;
+    for (int i = 0; i < 32; ++i) {
+      seenOrders.insert(selSort->findEntities(ctx, src));
+    }
+    require(seenOrders.size() >= 2,
+            "S5C-P0-12: repeated sort=random in same tick must produce varied shuffles");
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. S5C-P0-13: advancements= selector validation & player-only enforcement
+  // -------------------------------------------------------------------------
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{1.0, 64.0, 1.0}, "Alice");
+    auto zombie =
+        createEntityById(world, "minecraft:zombie", Vec3{2.0, 64.0, 1.0});
+    world.addEntity(alice);
+    world.addEntity(zombie);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = opSource(world);
+
+    // Non-empty advancements={...} forces includesEntities = false (player-only)
+    {
+      StringReader r("@e[advancements={minecraft:story/root=false}]");
+      auto sel = parseEntitySelector(r, false, /*playersOnly=*/true);
+      require(sel.has_value() && !sel->includesEntities,
+              "S5C-P0-13: non-empty advancements= marks selector player-only");
+      auto hits = sel->findEntities(ctx, src);
+      require(hits.size() == 1 && hits[0] == alice.get(),
+              "S5C-P0-13: advancements= excludes non-player entities");
+    }
+    // Empty advancements={} does NOT mark player-only (Java EntitySelectorOptions.java:436)
+    {
+      StringReader r("@e[advancements={}]");
+      auto sel = parseEntitySelector(r, false, /*playersOnly=*/true);
+      require(!sel.has_value(),
+              "S5C-P0-13: empty advancements={} does not make @e player-only");
+    }
+    // Duplicate advancements= option is rejected
+    {
+      StringReader r(
+          "@a[advancements={minecraft:story/root=false},advancements={minecraft:story/mine_stone=false}]");
+      require(!parseEntitySelector(r, false, true).has_value(),
+              "S5C-P0-13: duplicate advancements= rejected");
+    }
+    // Unknown advancement returns false even when expected=false
+    {
+      StringReader r("@a[advancements={minecraft:does_not_exist=false}]");
+      auto sel = parseEntitySelector(r, false, true);
+      require(sel.has_value() && sel->findPlayers(ctx, src).empty(),
+              "S5C-P0-13: unknown advancement evaluates to false even for =false");
+    }
+    // Unknown criterion on valid advancement returns false even for =false
+    {
+      StringReader r(
+          "@a[advancements={minecraft:story/root={nonexistent_criterion=false}}]");
+      auto sel = parseEntitySelector(r, false, true);
+      require(sel.has_value() && sel->findPlayers(ctx, src).empty(),
+              "S5C-P0-13: unknown criterion evaluates to false even for =false");
+    }
+    // Known advancement & criterion match accurately before and after grant
+    {
+      StringReader rFalse(
+          "@a[advancements={minecraft:story/root={crafting_table=false}}]");
+      StringReader rTrue(
+          "@a[advancements={minecraft:story/root={crafting_table=true}}]");
+      auto selFalse = parseEntitySelector(rFalse, false, true);
+      auto selTrue = parseEntitySelector(rTrue, false, true);
+      require(selFalse && selTrue, "S5C-P0-13: parse valid criterion checks");
+      require(selFalse->findPlayers(ctx, src).size() == 1 &&
+                  selTrue->findPlayers(ctx, src).empty(),
+              "S5C-P0-13: ungranted valid criterion matches =false only");
+      require(runCmd(dispatcher, src, ctx,
+                     "advancement grant Alice only minecraft:story/root crafting_table") ==
+                  1,
+              "S5C-P0-13: grant crafting_table criterion");
+      require(selTrue->findPlayers(ctx, src).size() == 1 &&
+                  selFalse->findPlayers(ctx, src).empty(),
+              "S5C-P0-13: granted valid criterion matches =true only");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. S5C-P0-14: Player nbt= includes full saved player NBT + SelectedItem
+  // -------------------------------------------------------------------------
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice =
+        std::make_shared<ServerPlayer>(world, Vec3{4.0, 65.0, 4.0}, "Alice");
+    alice->setHealth(12.0f);
+    alice->foodData.foodLevel = 14;
+    alice->experienceLevel = 7;
+    alice->creative = false;
+    alice->adventure = false;
+    alice->setSelectedSlot(2);
+    const Item *diamond = itemByName("minecraft:diamond");
+    const Item *apple = itemByName("minecraft:apple");
+    const Item *emerald = itemByName("minecraft:emerald");
+    require(diamond && apple && emerald, "S5C-P0-14: lookup items");
+    alice->setInventoryItem(2, ItemStack(diamond, 3));
+    alice->setInventoryItem(10, ItemStack(apple, 5));
+    alice->setEnderChestItem(1, ItemStack(emerald, 2));
+    world.addEntity(alice);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = opSource(world);
+
+    auto matches = [&](std::string_view selStr) -> bool {
+      StringReader r(selStr);
+      auto sel = parseEntitySelector(r, false, true);
+      require(sel.has_value(), "S5C-P0-14: selector parse failed");
+      return sel->findPlayers(ctx, src).size() == 1;
+    };
+
+    require(matches("@a[nbt={Health:12.0f}]"),
+            "S5C-P0-14: player nbt={Health:12.0f} matches");
+    require(!matches("@a[nbt={Health:20.0f}]"),
+            "S5C-P0-14: player nbt={Health:20.0f} does not match");
+    require(matches("@a[nbt={foodLevel:14,XpLevel:7,SelectedItemSlot:2,playerGameType:0}]"),
+            "S5C-P0-14: player food/xp/slot/gametype NBT matches");
+    require(matches("@a[nbt={Dimension:\"minecraft:overworld\"}]"),
+            "S5C-P0-14: player Dimension NBT matches");
+    require(matches("@a[nbt={SelectedItem:{id:\"minecraft:diamond\",count:3}}]"),
+            "S5C-P0-14: player SelectedItem NBT matches active hotbar slot");
+    require(matches("@a[nbt={Inventory:[{Slot:10b,id:\"minecraft:apple\",count:5}]}]"),
+            "S5C-P0-14: player Inventory NBT matches");
+    require(matches("@a[nbt={EnderItems:[{Slot:1b,id:\"minecraft:emerald\",count:2}]}]"),
+            "S5C-P0-14: player EnderItems NBT matches");
+
+    alice->setSelectedSlot(0); // Empty hotbar slot 0
+    require(!matches("@a[nbt={SelectedItem:{id:\"minecraft:diamond\"}}]"),
+            "S5C-P0-14: SelectedItem absent when selected hotbar slot is empty");
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. S5C-P0-15: SNBT mixed lists & out-of-range / mistyped array entries
+  // -------------------------------------------------------------------------
+  {
+    StringReader rMixed(R"([1, "a", 2b])");
+    auto mixed = parseSnbtTag(rMixed);
+    require(mixed && mixed->isList() && mixed->asList().size() == 3 &&
+                mixed->listElementType() == 0,
+            "S5C-P0-15: mixed list stored natively with elementType 0");
+    require(mixed->asList()[0].isInt() && mixed->asList()[0].asNumber() == 1,
+            "S5C-P0-15: mixed list[0] is unwrapped TAG_Int(1)");
+    require(mixed->asList()[1].isString() &&
+                mixed->asList()[1].asStringView() == "a",
+            "S5C-P0-15: mixed list[1] is unwrapped TAG_String(\"a\")");
+    require(mixed->asList()[2].isByte() && mixed->asList()[2].asNumber() == 2,
+            "S5C-P0-15: mixed list[2] is unwrapped TAG_Byte(2)");
+
+    // Valid typed arrays (including signed/unsigned & allowed narrower suffixes)
+    {
+      StringReader rB("[B; -128, 0, 127, 1b, 255ub, 0x7F]");
+      auto bArr = parseSnbtTag(rB);
+      require(bArr && bArr->isByteArray() &&
+                  bArr->asBytes() ==
+                      std::vector<std::int8_t>({-128, 0, 127, 1, -1, 127}),
+              "S5C-P0-15: valid byte array parsed accurately");
+    }
+    {
+      StringReader rI("[I; -2147483648, 2147483647, 5b, 10s, 20i]");
+      auto iArr = parseSnbtTag(rI);
+      require(iArr && iArr->isIntArray() &&
+                  iArr->asInts() ==
+                      std::vector<std::int32_t>(
+                          {std::numeric_limits<std::int32_t>::min(), 2147483647,
+                           5, 10, 20}),
+              "S5C-P0-15: valid int array parsed accurately");
+    }
+    {
+      StringReader rL(
+          "[L; -9223372036854775808, 5000000000, 9223372036854775807, 1b, 2s, 3i, 4L]");
+      auto lArr = parseSnbtTag(rL);
+      require(lArr && lArr->isLongArray() && lArr->asLongs().size() == 7 &&
+                  lArr->asLongs()[1] == 5000000000LL &&
+                  lArr->asLongs()[6] == 4LL,
+              "S5C-P0-15: valid long array parsed accurately");
+    }
+
+    // Invalid / out-of-range / mistyped typed array elements MUST fail
+    const char *badArrays[] = {
+        "[B; 128]",
+        "[B; -129]",
+        "[B; 1.5]",
+        "[B; 1s]",
+        "[B; 1i]",
+        "[B; 1L]",
+        "[B; true]",
+        "[B; \"a\"]",
+        "[B; -1ub]",
+        "[B; 256ub]",
+        "[B; 0x100]",
+        "[I; 2147483648]",
+        "[I; -2147483649]",
+        "[I; 1L]",
+        "[I; 1.0]",
+        "[L; 9223372036854775808]",
+        "[L; 1.5]",
+    };
+    for (const char *bad : badArrays) {
+      StringReader rBad(bad);
+      require(!parseSnbtTag(rBad).has_value(),
+              "S5C-P0-15: out-of-range or mistyped array element rejected");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. S5C-P0-16: NbtPath::set on empty lists & root-only {...} match
+  // -------------------------------------------------------------------------
+  {
+    auto parsePath = [](std::string_view p) {
+      StringReader r(p);
+      auto res = parseNbtPath(r);
+      require(res.has_value(), "S5C-P0-16: parse NbtPath");
+      return *res;
+    };
+
+    // AllElements on empty list appends 1 element and returns 1
+    {
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("list", nbt::Tag::makeList(0, {}));
+      const NbtPath path = parsePath("list[]");
+      require(path.set(root, nbt::Tag::makeInt(7)) == 1,
+              "S5C-P0-16: list[] set on empty list returns 1");
+      require(root.get("list")->asList().size() == 1 &&
+                  root.get("list")->asList()[0].asNumber() == 7,
+              "S5C-P0-16: list[] set on empty list appends value");
+      require(path.set(root, nbt::Tag::makeInt(7)) == 0,
+              "S5C-P0-16: list[] set with identical value returns 0");
+      root.get("list")->asList().push_back(nbt::Tag::makeInt(9));
+      require(path.set(root, nbt::Tag::makeInt(5)) == 2,
+              "S5C-P0-16: list[] set replaces all differing entries");
+      require(root.get("list")->asList().size() == 2 &&
+                  root.get("list")->asList()[0].asNumber() == 5 &&
+                  root.get("list")->asList()[1].asNumber() == 5,
+              "S5C-P0-16: list[] set sets every element");
+    }
+
+    // MatchElement on empty list appends value; on non-empty list only replaces matches
+    {
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("list", nbt::Tag::makeList(0, {}));
+      const NbtPath path = parsePath("list[{id:1}]");
+      nbt::Tag val2 = nbt::Tag::makeCompound();
+      val2.put("id", nbt::Tag::makeInt(2));
+      require(path.set(root, val2) == 1,
+              "S5C-P0-16: list[{id:1}] set on empty list appends and returns 1");
+      require(root.get("list")->asList().size() == 1 &&
+                  root.get("list")->asList()[0].get("id")->asNumber() == 2,
+              "S5C-P0-16: list[{id:1}] appended value on empty list");
+      // Non-empty list with no matching element returns 0 (Java NbtPathArgument.java:394-404)
+      nbt::Tag val3 = nbt::Tag::makeCompound();
+      val3.put("id", nbt::Tag::makeInt(3));
+      require(path.set(root, val3) == 0 && root.get("list")->asList().size() == 1,
+              "S5C-P0-16: list[{id:1}] set on non-empty non-matching list returns 0");
+    }
+
+    // Root-only MatchRootObject {...} must return 0 and NOT mutate root
+    {
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("a", nbt::Tag::makeInt(1));
+      root.put("b", nbt::Tag::makeInt(2));
+      const NbtPath rootOnly = parsePath("{a:1}");
+      nbt::Tag replacement = nbt::Tag::makeCompound();
+      replacement.put("x", nbt::Tag::makeInt(9));
+      require(rootOnly.set(root, replacement) == 0,
+              "S5C-P0-16: root-only {...} set returns 0");
+      require(root.contains("a") && root.contains("b") && !root.contains("x"),
+              "S5C-P0-16: root-only {...} set does not overwrite root");
+
+      // Root filter with child path still sets child normally
+      const NbtPath withChild = parsePath("{a:1}.b");
+      require(withChild.set(root, nbt::Tag::makeInt(5)) == 1 &&
+                  root.get("b")->asNumber() == 5,
+              "S5C-P0-16: {a:1}.b set updates child b");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. S5C-P0-18: NbtPath::insert strict index validation & non-list rejection
+  // -------------------------------------------------------------------------
+  {
+    auto parsePath = [](std::string_view p) {
+      StringReader r(p);
+      auto res = parseNbtPath(r);
+      require(res.has_value(), "S5C-P0-18: parse NbtPath");
+      return *res;
+    };
+
+    // Valid vs out-of-range indices on list
+    {
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("arr", nbt::Tag::makeList(3, {nbt::Tag::makeInt(10),
+                                             nbt::Tag::makeInt(20)}));
+      const NbtPath path = parsePath("arr");
+      std::string err;
+
+      require(path.insert(99, root, {nbt::Tag::makeInt(1)}, &err) == -1 &&
+                  err == "commands.data.modify.invalid_index" &&
+                  root.get("arr")->asList().size() == 2,
+              "S5C-P0-18: insert index=99 rejected with invalid_index");
+      require(path.insert(-5, root, {nbt::Tag::makeInt(1)}, &err) == -1 &&
+                  err == "commands.data.modify.invalid_index" &&
+                  root.get("arr")->asList().size() == 2,
+              "S5C-P0-18: insert index=-5 rejected with invalid_index");
+      require(path.insert(3, root, {nbt::Tag::makeInt(1)}, &err) == -1 &&
+                  err == "commands.data.modify.invalid_index",
+              "S5C-P0-18: insert index=size+1 rejected");
+      require(path.insert(-4, root, {nbt::Tag::makeInt(1)}, &err) == -1 &&
+                  err == "commands.data.modify.invalid_index",
+              "S5C-P0-18: insert index=-(size+2) rejected");
+
+      // Valid boundary indices: -3 -> pos 0, -1 -> pos end
+      require(path.insert(-3, root, {nbt::Tag::makeInt(5)}, &err) == 1 &&
+                  err.empty() && root.get("arr")->asList()[0].asNumber() == 5,
+              "S5C-P0-18: insert index=-(size+1) prepends cleanly");
+      require(path.insert(-1, root, {nbt::Tag::makeInt(30)}, &err) == 1 &&
+                  root.get("arr")->asList().back().asNumber() == 30,
+              "S5C-P0-18: insert index=-1 appends cleanly");
+    }
+
+    // Non-list target rejection (single & multi-match atomic rollback)
+    {
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("val", nbt::Tag::makeInt(42));
+      std::string err;
+      require(parsePath("val").insert(0, root, {nbt::Tag::makeInt(1)}, &err) ==
+                      -1 &&
+                  err == "commands.data.modify.expected_list" &&
+                  root.get("val")->asNumber() == 42,
+              "S5C-P0-18: insert into non-list rejects with expected_list");
+    }
+    {
+      nbt::Tag item0 = nbt::Tag::makeCompound();
+      item0.put("arr", nbt::Tag::makeList(3, {nbt::Tag::makeInt(1)}));
+      nbt::Tag item1 = nbt::Tag::makeCompound();
+      item1.put("arr", nbt::Tag::makeInt(42));
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("items", nbt::Tag::makeList(10, {item0, item1}));
+      std::string err;
+      require(parsePath("items[].arr")
+                      .insert(0, root, {nbt::Tag::makeInt(9)}, &err) == -1 &&
+                  err == "commands.data.modify.expected_list" &&
+                  root.get("items")->asList()[0].get("arr")->asList().size() == 1,
+              "S5C-P0-18: multi-match non-list rejects atomically without mutating earlier lists");
+    }
+    {
+      nbt::Tag item0 = nbt::Tag::makeCompound();
+      item0.put("arr", nbt::Tag::makeList(
+                           3, {nbt::Tag::makeInt(1), nbt::Tag::makeInt(2),
+                               nbt::Tag::makeInt(3)}));
+      nbt::Tag item1 = nbt::Tag::makeCompound();
+      item1.put("arr", nbt::Tag::makeList(3, {nbt::Tag::makeInt(1)}));
+      nbt::Tag root = nbt::Tag::makeCompound();
+      root.put("items", nbt::Tag::makeList(10, {item0, item1}));
+      std::string err;
+      require(parsePath("items[].arr")
+                      .insert(2, root, {nbt::Tag::makeInt(9)}, &err) == -1 &&
+                  err == "commands.data.modify.invalid_index" &&
+                  root.get("items")->asList()[0].get("arr")->asList().size() == 3,
+              "S5C-P0-18: multi-match out-of-range rejects atomically without partial mutation");
+    }
+
+    // End-to-end /data modify storage insert out-of-range fails cleanly
+    {
+      World world;
+      Context ctx;
+      ctx.world = &world;
+      Source src = opSource(world);
+      require(runCmd(dispatcher, src, ctx,
+                     "data merge storage test:s5c {arr:[1]}") == 1,
+              "S5C-P0-18: seed storage");
+      require(runCmd(dispatcher, src, ctx,
+                     "data modify storage test:s5c arr insert 99 value 5") == 0,
+              "S5C-P0-18: /data modify insert 99 fails");
+      require(world.commandStorage["test:s5c"].get("arr")->asList().size() == 1,
+              "S5C-P0-18: /data modify insert 99 leaves storage list unchanged");
+    }
+  }
+}
+
 #if TUFF_HAVE_PROTOCOL
 void testProtocolCommandTreeEncoding() {
   Dispatcher dispatcher;
@@ -728,6 +1246,7 @@ int main(int argc, char **argv) {
     testLocateAndPlaceCommands(worldgenDir);
     testReloadDataPackAndTrigger();
     testScheduleCommandMultiDimensionAndDedup();
+    testTrack5CSelectorSnbtAndNbtPathFixes();
 #if TUFF_HAVE_PROTOCOL
     testProtocolCommandTreeEncoding();
 #endif
