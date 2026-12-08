@@ -34,6 +34,40 @@ class World;
 
 namespace tuff::worldgen {
 
+struct BlendingData;
+
+// 对齐 Minecraft Java Edition 26.1 `BelowZeroRetrogen.java`：
+// 升级 1.17 旧区块（Y ∈ [0, 255]）向下扩展 Y ∈ [-64, -1] 时，记录目标状态与
+// 缺失基岩掩码（256 bit，按 `(z & 15) * 16 + (x & 15)` 索引），并约束
+// Biomes / Noise / Surface / Carvers 仅写入低于 0 的区段且跳过 Spawn。
+struct BelowZeroRetrogen {
+  static constexpr int kUpgradeMinY = -64;
+  static constexpr int kUpgradeHeight = 64; // Y ∈ [-64, -1]
+
+  ChunkStatusId targetStatus = ChunkStatusId::Full;
+  std::array<std::uint64_t, 4> missingBedrock{};
+
+  bool hasBedrockHoles() const noexcept {
+    return (missingBedrock[0] | missingBedrock[1] | missingBedrock[2] |
+            missingBedrock[3]) != 0ULL;
+  }
+  bool hasBedrockHole(int x, int z) const noexcept {
+    const int bit = ((z & 15) << 4) | (x & 15);
+    return ((missingBedrock[static_cast<std::size_t>(bit >> 6)] >> (bit & 63)) &
+            1ULL) != 0ULL;
+  }
+  void setBedrockHole(int x, int z) noexcept {
+    const int bit = ((z & 15) << 4) | (x & 15);
+    missingBedrock[static_cast<std::size_t>(bit >> 6)] |=
+        (1ULL << (bit & 63));
+  }
+  static bool isRetainedRetrogenBiome(std::string_view biomeId) noexcept {
+    return biomeId == "minecraft:lush_caves" ||
+           biomeId == "minecraft:dripstone_caves" ||
+           biomeId == "minecraft:deep_dark";
+  }
+};
+
 // 全区块三维雕刻位掩码（对齐 26.1 `CarvingMask.java`）。
 // 仅在首次调用 `set` 时按需分配 `256 * height / 64` 个字，未进入洞穴雕刻的区块保持零堆分配；
 // 使用 `unique_ptr<uint64_t[]>` 替代 `std::vector`，消除容量余量与三指针头。
@@ -196,9 +230,33 @@ public:
   void setCarvingMask(CarvingMask mask);
   void clearCarvingMask() noexcept { carvingMask_.reset(); }
 
+  const BelowZeroRetrogen *belowZeroRetrogen() const noexcept {
+    return belowZeroRetrogen_ ? &*belowZeroRetrogen_ : nullptr;
+  }
+  void setBelowZeroRetrogen(std::optional<BelowZeroRetrogen> retrogen) noexcept {
+    belowZeroRetrogen_ = std::move(retrogen);
+  }
+  bool isUpgrading() const noexcept { return belowZeroRetrogen_.has_value(); }
+  // 对齐 `ProtoChunk.getHeightAccessorForGeneration()`：升级中区块仅对 Y ∈ [-64, -1] 执行生成写入。
+  int generationMinY() const noexcept {
+    return isUpgrading() ? BelowZeroRetrogen::kUpgradeMinY : minY();
+  }
+  int generationHeight() const noexcept {
+    return isUpgrading() ? BelowZeroRetrogen::kUpgradeHeight : height();
+  }
+  int generationMaxY() const noexcept {
+    return generationMinY() + generationHeight();
+  }
+
   std::span<const std::vector<std::int16_t>> postProcessing() const noexcept {
     return std::span<const std::vector<std::int16_t>>(
         postProcessing_.data(), static_cast<std::size_t>(sectionCount()));
+  }
+  void setPostProcessingSection(int sectionIndex,
+                                std::vector<std::int16_t> offsets) {
+    if (sectionIndex >= 0 && sectionIndex < sectionCount())
+      postProcessing_[static_cast<std::size_t>(sectionIndex)] =
+          std::move(offsets);
   }
   void clearPostProcessing();
 
@@ -366,6 +424,7 @@ protected:
   mutable std::uint8_t dirtyHeightmapSummaryMask_ = 0;
   mutable std::array<std::uint8_t, 256> dirtyHeightmapColsMask_{};
   std::optional<CarvingMask> carvingMask_;
+  std::optional<BelowZeroRetrogen> belowZeroRetrogen_;
   std::array<std::vector<std::int16_t>, kSectionCapacity> postProcessing_{};
   std::vector<terrain::SavedTick> blockTicks_;
   std::vector<terrain::SavedTick> fluidTicks_;
@@ -375,6 +434,19 @@ protected:
   std::map<std::string, std::vector<std::int64_t>, std::less<>>
       structureReferences_;
 };
+
+// 对齐 26.1 `BelowZeroRetrogen.replaceOldBedrock` / `applyBedrockMask`。
+void replaceOldBedrock(ProtoChunk &chunk);
+void applyBedrockMask(const BelowZeroRetrogen &retrogen, ProtoChunk &chunk);
+
+// 对齐 26.1 `BlendingData.Packed.CODEC`（`min_section`, `max_section`, 可选 16 项 `heights`）。
+std::shared_ptr<const BlendingData> decodeBlendingDataTag(const nbt::Tag &bdTag);
+nbt::Tag encodeBlendingDataTag(const BlendingData &bd);
+
+// 对齐 26.1 `BelowZeroRetrogen.CODEC`（`target_status`, 可选 `missing_bedrock`）。
+std::optional<BelowZeroRetrogen>
+decodeBelowZeroRetrogenTag(const nbt::Tag &bzrTag);
+nbt::Tag encodeBelowZeroRetrogenTag(const BelowZeroRetrogen &bzr);
 
 // 按原版 26.1 `SerializableChunkData.write()` 格式将原型区块序列化为 Anvil 区块 NBT（DataVersion=4786）。
 // 使未到达 `FULL` 即因票据撤销卸载的半成品区块能无损写盘，后续重载可从断点阶段无缝续接。

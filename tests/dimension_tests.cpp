@@ -3,6 +3,7 @@
 #include "tuff/world/light/service.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/level/spawning/custom_spawners.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include <cassert>
@@ -446,6 +447,107 @@ void testCustomDimensionTypeSpecWithoutBuiltinIds() {
   assert(skyHell->world->seaLevel == skyHell->stem.type.defaultSeaLevel);
 }
 
+void testServerWideScheduledEventsPersistenceAndMultiDimension() {
+  // S4C-P0-2: /schedule uses a single server-wide TimerQueue shared across all
+  // dimensions, persisted in data/minecraft/scheduled_events.dat, and ticked
+  // once per server tick against Overworld gameTime.
+  TempDir tmp("scheduled_events_roundtrip");
+  writeMinimalLevelDat(tmp.path, 100);
+  nbt::Tag wgs = compoundTag({
+      {"DataVersion", intTag(4786)},
+      {"data",
+       compoundTag({
+           {"seed", longTag(4242LL)},
+           {"dimensions",
+            compoundTag({
+                {"minecraft:overworld",
+                 compoundTag({{"type", strTag("minecraft:overworld")}})},
+                {"minecraft:the_nether",
+                 compoundTag({{"type", strTag("minecraft:the_nether")}})},
+                {"minecraft:the_end",
+                 compoundTag({{"type", strTag("minecraft:the_end")}})},
+            })},
+       })},
+  });
+  writeGzipNbt(tmp.path / "data" / "minecraft" / "world_gen_settings.dat",
+               nbt::RootTag{"", wgs});
+
+  ServerWorldOptions openOpts;
+  openOpts.withChunkManagers = false;
+
+  {
+    ServerWorldSet worlds = ServerWorldSet::open(tmp.path, openOpts);
+    DimensionLevel *ow = worlds.find("minecraft:overworld");
+    DimensionLevel *nether = worlds.find("minecraft:the_nether");
+    assert(ow && nether && ow->world && nether->world);
+
+    // Function scheduled from Nether is visible & clearable from Overworld.
+    nether->world->scheduleFunction("test:cancel_me", 105, false, true);
+    assert(ow->world->clearScheduledFunction("test:cancel_me") == 1);
+    assert(nether->world->clearScheduledFunction("test:cancel_me") == 0);
+
+    // Schedule both a function (from Nether) and a tag (from Overworld) for tick 103.
+    nether->world->scheduleFunction("test:ping", 103, false, true);
+    ow->world->scheduleFunction("#test:tag_ping", 103, true, true);
+    // Append duplicate at exact same tick must be deduplicated (TimerQueue.java:66).
+    nether->world->scheduleFunction("test:ping", 103, false, false);
+    assert(worlds.scheduledFunctions().events.size() == 2);
+
+    // Advance 1 tick (100 -> 101): events not due yet.
+    worlds.tick(true, true);
+    assert(worlds.metadata().gameTime == 101);
+    assert(worlds.scheduledFunctions().events.size() == 2);
+
+    // Save metadata and verify data/minecraft/scheduled_events.dat is written.
+    worlds.saveMetadataAndTickets();
+    assert(std::filesystem::exists(tmp.path / "data" / "minecraft" /
+                                   "scheduled_events.dat"));
+  }
+
+  // Reload into a fresh ServerWorldSet and verify events fire ONCE on Overworld at tick 103.
+  {
+    ServerWorldSet reloaded = ServerWorldSet::open(tmp.path, openOpts);
+    assert(reloaded.metadata().gameTime == 101);
+    assert(reloaded.scheduledFunctions().events.size() == 2);
+
+    struct FireLog {
+      std::string dim;
+      std::string id;
+      bool isTag = false;
+      std::int64_t gameTime = 0;
+    };
+    std::vector<FireLog> fired;
+    for (const auto &level : reloaded.levels()) {
+      level->world->observers().functionExecutor =
+          [&fired, dimId = level->stem.id](World &w, std::string_view id,
+                                           bool isTag) -> int {
+        fired.push_back({dimId, std::string(id), isTag, w.gameTime()});
+        return 1;
+      };
+    }
+
+    reloaded.tick(true, true); // 101 -> 102
+    assert(fired.empty());
+    reloaded.tick(true, true); // 102 -> 103
+    assert(fired.size() == 2);
+    assert(fired[0].dim == "minecraft:overworld" &&
+           fired[0].id == "test:ping" && !fired[0].isTag &&
+           fired[0].gameTime == 103);
+    assert(fired[1].dim == "minecraft:overworld" &&
+           fired[1].id == "test:tag_ping" && fired[1].isTag &&
+           fired[1].gameTime == 103);
+    assert(reloaded.scheduledFunctions().events.empty());
+
+    // Saving after firing persists the emptied queue.
+    reloaded.saveMetadataAndTickets();
+  }
+
+  {
+    ServerWorldSet reopened = ServerWorldSet::open(tmp.path, openOpts);
+    assert(reopened.scheduledFunctions().events.empty());
+  }
+}
+
 void testRealWorldMasterFixtureIfPresent() {
   const std::filesystem::path master =
       "validation/random_tick_bench/runtime/world_master";
@@ -470,6 +572,7 @@ int main() {
   testFastLavaAndWaterEvaporationRules();
   testNetherHasNoSkyLightAndMultiWorldIndependence();
   testCustomDimensionTypeSpecWithoutBuiltinIds();
+  testServerWideScheduledEventsPersistenceAndMultiDimension();
   testRealWorldMasterFixtureIfPresent();
   return 0;
 }

@@ -8,6 +8,7 @@
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1665,6 +1666,143 @@ void testRandomTicksRequireEntityTickingReadiness() {
     world.tick();
     require(world.diagnostics().randomTickStats.chunksVisited == 0,
             "S3A-R-P0-1: block-ticking-only ring skips random ticks");
+  }
+}
+
+void testLowViewDistanceHighSimulationDistanceRandomTicksAndPrecipitation() {
+  // S4D-P0-2: With viewDistance=2 and simulationDistance=4, chunk (3,0) has
+  // loadingLevel=32 (fullRing(1) satisfied via loaded neighbors at x=2..4) and
+  // simulationLevel=30 (<= EntityTickingLevel=31), while (5,0) has loadingLevel=34
+  // so fullRing(2) is permanently false. Java 26.1 ChunkMap.forEachBlockTickingChunk
+  // + DistanceManager.forEachEntityTickingChunk still runs random ticks and
+  // precipitation on (3,0).
+  auto store = std::make_shared<FakeStore>();
+  for (int cx = -4; cx <= 4; ++cx) {
+    for (int cz = -4; cz <= 4; ++cz)
+      store->setPayload({cx, cz}, makeChunkNbt({cx, cz}, DynamicKind::None, 3));
+  }
+  World world(-64, 320);
+  world.setSeed(20261);
+  {
+    WorldChunkManager manager(world, store, /*viewDistance=*/2,
+                              /*simulationDistance=*/4, knownEmptyEntityData);
+    manager.addPlayer(1, {0, 0});
+    const ChunkTicketPos outerTick{3, 0};
+    const ChunkTicketPos borderFull{4, 0};
+    require(waitManager(manager, [&] {
+              if (!world.isChunkLoaded(borderFull.x, borderFull.z))
+                return false;
+              for (int dx = -1; dx <= 1; ++dx)
+                for (int dz = -1; dz <= 1; ++dz)
+                  if (!world.isChunkLoaded(outerTick.x + dx, outerTick.z + dz))
+                    return false;
+              return true;
+            }),
+            "S4D-P0-2: outer chunk (3,0) and its 1-chunk FULL ring install");
+
+    const ChunkTickReadiness r3 = manager.tickReadiness(outerTick);
+    require(r3.loadingLevel == ticket_levels::BlockTickingLevel &&
+                r3.simulationLevel <= ticket_levels::EntityTickingLevel,
+            "S4D-P0-2: chunk (3,0) has loadingLevel=32 and simulationLevel<=31");
+    require(!r3.entityTicking,
+            "S4D-P0-2: chunk (3,0) does not satisfy fullRing(2) when viewDistance=2");
+    require(r3.randomTicking,
+            "S4D-P0-2: chunk (3,0) is randomTicking ready via fullRing(1) + simulationLevel<=31");
+
+    const ChunkTickReadiness r4 = manager.tickReadiness(borderFull);
+    require(r4.loadingLevel == ticket_levels::FullChunkLevel &&
+                !r4.randomTicking,
+            "S4D-P0-2: FULL-only border chunk (4,0) is not randomTicking ready");
+
+    // Verify random block ticks execute on (3,0) and NOT on (4,0).
+    const Pos outerLeaf{outerTick.x * 16 + 4, 65, 4};
+    const Pos borderLeaf{borderFull.x * 16 + 4, 65, 4};
+    const BlockState decayingLeaf = Blocks::OAK_LEAVES.defaultState()
+                                        .with("distance", "7")
+                                        .with("persistent", "false");
+    world.rawSetBlock(outerLeaf, decayingLeaf);
+    world.rawSetBlock(borderLeaf, decayingLeaf);
+
+    // Also set up cold snow precipitation on (3,0) and (4,0).
+    const BiomeId snowyPlains = internBiomeId("minecraft:snowy_plains");
+    for (ChunkTicketPos cp : {outerTick, borderFull}) {
+      for (int sy = world.minY() >> 4; sy <= (world.maxY() - 1) >> 4; ++sy) {
+        BiomePalettedContainer biomes;
+        biomes.fill(snowyPlains);
+        world.setSectionBiomes(cp.x, sy, cp.z, std::move(biomes));
+      }
+      for (int lx = 0; lx < 16; ++lx)
+        for (int lz = 0; lz < 16; ++lz)
+          world.rawSetBlock({cp.x * 16 + lx, 63, cp.z * 16 + lz},
+                            Blocks::STONE.defaultState());
+    }
+    world.primeHeightmaps();
+    world.setWeatherParameters(0, 6000, true, false);
+    world.setRainLevel(1.0f);
+    world.rules.randomTickSpeed = 2048;
+
+    bool leafDecayed = false;
+    bool snowFormed = false;
+    for (int tick = 0; tick < 24; ++tick) {
+      manager.serverTick(true, true);
+      if (!world.getBlock(outerLeaf).is(Blocks::OAK_LEAVES))
+        leafDecayed = true;
+      for (int lx = 0; lx < 16 && !snowFormed; ++lx) {
+        for (int lz = 0; lz < 16 && !snowFormed; ++lz) {
+          if (world.getBlock({outerTick.x * 16 + lx, 64, lz}).is(Blocks::SNOW))
+            snowFormed = true;
+        }
+      }
+      if (leafDecayed && snowFormed)
+        break;
+    }
+    require(leafDecayed,
+            "S4D-P0-2: outer chunk (3,0) executes random block ticks");
+    require(snowFormed,
+            "S4D-P0-2: outer chunk (3,0) executes snow precipitation");
+    require(world.getBlock(borderLeaf).is(Blocks::OAK_LEAVES),
+            "S4D-P0-2: FULL-only chunk (4,0) does not run random block ticks");
+    require(manager.close().complete, "S4D-P0-2: manager closes cleanly");
+  }
+}
+
+void testDiskLoadedChunkPreservesBlendingData() {
+  // S4A-P0-2: Disk-loaded chunks with `blending_data` must preserve their decoded
+  // BlendingData through ChunkLifecycleController -> WorldChunkManager::installLoaded.
+  const ChunkTicketPos pos{140, 0};
+  nbt::RootTag root = nbt::parseRoot(makeChunkNbt(pos));
+  nbt::Tag bdTag = nbt::Tag::makeCompound();
+  add(bdTag, "min_section", number(3, -4));
+  add(bdTag, "max_section", number(3, 20));
+  std::vector<nbt::Tag> heightTags;
+  heightTags.reserve(worldgen::BlendingData::kCellColumnCount);
+  for (int i = 0; i < worldgen::BlendingData::kCellColumnCount; ++i)
+    heightTags.push_back(nbt::Tag::makeDouble(64.0 + static_cast<double>(i)));
+  add(bdTag, "heights", list(6, std::move(heightTags)));
+  add(root.value, "blending_data", std::move(bdTag));
+
+  auto store = std::make_shared<FakeStore>();
+  store->setPayload(pos, nbt::writeRoot(root));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, store, 2, 4, knownEmptyEntityData);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(pos.x, pos.z);
+            }),
+            "S4A-P0-2: chunk with blending_data installs");
+    const WorldChunk *wc = world.chunkMap().findWorldChunk(pos.x, pos.z);
+    require(wc != nullptr && wc->hasBlendingData(),
+            "S4A-P0-2: installed WorldChunk retains decoded blending data");
+    const auto bd = std::static_pointer_cast<const worldgen::BlendingData>(
+        wc->blendingDataRaw());
+    require(bd != nullptr && bd->minSectionY == -4 && bd->sectionCount == 24,
+            "S4A-P0-2: decoded BlendingData preserves section range");
+    require(std::abs(bd->heights[0] - 64.0) < 1e-6 &&
+                std::abs(bd->heights[15] - 79.0) < 1e-6,
+            "S4A-P0-2: decoded BlendingData preserves column heights");
+    require(manager.close().complete, "S4A-P0-2: manager closes cleanly");
   }
 }
 
@@ -6244,6 +6382,8 @@ int main(int argc, char **argv) {
     testReadMetadataReleaseBurstAndLongTravel();
     testOfflineAndBlockEventGate();
     testRandomTicksRequireEntityTickingReadiness();
+    testLowViewDistanceHighSimulationDistanceRandomTicksAndPrecipitation();
+    testDiskLoadedChunkPreservesBlendingData();
     testBlockEventsRunWithoutEntityDataOrNeighbors();
     testDecayingWaterloggedLeavesKeepWater();
     testTimeoutAgesDirtyDuringInFlightSave();

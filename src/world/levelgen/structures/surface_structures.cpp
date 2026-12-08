@@ -193,22 +193,17 @@ void placeDesertPyramidSuspiciousSand(WorldGenRegion &region,
 
 void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
                         const BoundingBox &chunkBounds, RandomSource &rng) {
-  // Deterministic per-piece sink offset so multi-chunk postProcess calls align.
-  LegacyRandomSource pieceRng(
-      region.seed() ^
-      positionalSeedHash(piece.boundingBox.minX, 64, piece.boundingBox.minZ));
-  const int sinkOffset = -pieceRng.nextInt(3);
-
-  int heightPos = 0;
-  if (!updateHeightPositionToLowestGroundHeight(region, piece, sinkOffset,
-                                                heightPos)) {
-    return;
-  }
-
+  // 对齐 Java 26.1 `DesertPyramidPiece.postProcess` (line 62)：
+  // 下沉偏移始终由 `postProcess` 的 `rng` 抽取 `-rng.nextInt(3)`，
+  // 首次计算后将落地高度缓存至 `piece.cachedHeightPosition`，跨区块复用同一高度。
   StructurePiece p = piece;
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
-  p.boundingBox =
-      p.boundingBox.moved(0, heightPos - p.boundingBox.minY, 0);
+  const int sinkOffset = -rng.nextInt(3);
+  if (!updateHeightPositionToLowestGroundHeight(region, p, sinkOffset)) {
+    return;
+  }
+  if (p.cachedHeightPosition >= 0)
+    piece.cachedHeightPosition = p.cachedHeightPosition;
 
   constexpr int kWidth = 21;
   constexpr int kDepth = 21;

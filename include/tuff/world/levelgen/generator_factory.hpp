@@ -25,6 +25,7 @@
 namespace tuff::worldgen {
 
 class NoiseBasedChunkGenerator;
+struct NoiseGeneratorSettings;
 class WorldgenRegistries;
 
 struct FlatLayerInfo {
@@ -64,6 +65,10 @@ public:
     return settings_;
   }
   int getSpawnHeight(int levelMinY, int levelHeight) const noexcept;
+  // 对齐 `FlatLevelSource.createState` -> `ChunkGeneratorStructureState.createForFlat`：
+  // 固定使用 `concentricRingsSeed = 0`（同时保留 `levelSeed = worldSeed` 用于非同心圆结构）。
+  ChunkGeneratorStructureState &
+  structureStateForSeed(std::int64_t worldSeed) const;
 
   void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) override;
   void createReferences(WorldGenRegion &region, ProtoChunk &chunk) override;
@@ -123,6 +128,9 @@ private:
   };
   static constexpr std::size_t kStartCacheShards = 16;
   mutable std::array<StartCacheShard, kStartCacheShards> startShards_{};
+  mutable std::mutex structureStateMutex_;
+  mutable std::map<std::int64_t, std::unique_ptr<ChunkGeneratorStructureState>>
+      structureStates_;
 };
 
 // 对齐 `net.minecraft.world.level.levelgen.DebugLevelSource`。
@@ -170,6 +178,7 @@ struct BiomeSourceSpec {
 struct LevelStemGeneratorSpec {
   std::string type;
   std::string noiseSettingsId;
+  std::optional<nbt::Tag> inlineNoiseSettingsTag;
   std::optional<BiomeSourceSpec> biomeSource;
   std::optional<FlatLevelGeneratorSettings> flatSettings;
 };
@@ -182,6 +191,11 @@ struct WorldGenSettingsSpec {
 
 std::optional<BiomeSourceSpec> parseBiomeSourceCompound(const nbt::Tag &tag);
 std::optional<LevelStemGeneratorSpec> parseGeneratorCompound(const nbt::Tag &tag);
+// 对齐 26.1 `NoiseGeneratorSettings.DIRECT_CODEC`：解析内联复合 NBT 噪声设定。
+NoiseGeneratorSettings
+parseNoiseGeneratorSettingsTag(const nbt::Tag &tag,
+                               const WorldgenRegistries &registries,
+                               std::string_view ctx = "inline");
 
 std::shared_ptr<const BiomeSource>
 createBiomeSource(const BiomeSourceSpec &spec);

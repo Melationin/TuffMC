@@ -2109,8 +2109,26 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
   }
   root.erase("LightPopulated");
 
+  std::string_view dimensionId = ctx.dataId;
+  if (dimensionId.empty()) {
+    if (const nbt::Tag *ctxTag = root.get("__context");
+        ctxTag && ctxTag->isCompound()) {
+      if (const nbt::Tag *dimTag = ctxTag->get("dimension");
+          dimTag && dimTag->isString()) {
+        dimensionId = dimTag->asStringView();
+      }
+    }
+  }
+  const bool isOverworld = dimensionId.empty() ||
+                           dimensionId == "minecraft:overworld" ||
+                           dimensionId == "overworld";
+
+  bool hadPreExistingNegativeYPos = false;
+  if (const nbt::Tag *yp = root.get("yPos"); yp && yp->isInteger()) {
+    hadPreExistingNegativeYPos = yp->asNumber() < 0;
+  }
   if (!root.contains("yPos"))
-    root.put("yPos", nbt::Tag::makeInt(-4));
+    root.put("yPos", nbt::Tag::makeInt(isOverworld ? -4 : 0));
 
   if (nbt::Tag *st = root.get("Status"); st && st->isString()) {
     root.put("Status", nbt::Tag::makeString(normalizeLegacyStatus(st->asStringView())));
@@ -2127,6 +2145,45 @@ void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
   if (const nbt::Tag *b = root.get("Biomes"); b && b->isIntArray()) {
     legacyBiomes.emplace(b->asInts().begin(), b->asInts().end());
     root.erase("Biomes");
+  }
+
+  // Java 26.1 ChunkHeightAndBiomeFix.java:250-268,370-398:
+  // When upgrading a pre-2842 Overworld chunk whose minY expands from 0 to -64
+  // (i.e. not already increased-height with 1536 biomes / negative yPos),
+  // shift every nonzero 9-bit heightmap entry by +64 (clamped to 511).
+  const bool wasIncreasedHeight =
+      hadPreExistingNegativeYPos ||
+      (legacyBiomes.has_value() && legacyBiomes->size() == 1536);
+  if (isOverworld && !wasIncreasedHeight) {
+    if (nbt::Tag *hm = root.get("Heightmaps"); hm && hm->isCompound()) {
+      static constexpr std::array<std::string_view, 7> kHeightmapTypes = {
+          "WORLD_SURFACE_WG",
+          "WORLD_SURFACE",
+          "WORLD_SURFACE_IGNORE_SNOW",
+          "OCEAN_FLOOR_WG",
+          "OCEAN_FLOOR",
+          "MOTION_BLOCKING",
+          "MOTION_BLOCKING_NO_LEAVES",
+      };
+      for (std::string_view hmKey : kHeightmapTypes) {
+        nbt::Tag *entry = hm->get(hmKey);
+        if (!entry || !entry->isLongArray())
+          continue;
+        for (std::int64_t &rawWord : entry->asLongs()) {
+          const std::uint64_t value = static_cast<std::uint64_t>(rawWord);
+          std::uint64_t newValue = 0;
+          for (int bitIndex = 0; bitIndex + 9 <= 64; bitIndex += 9) {
+            const std::uint64_t oldHeight = (value >> bitIndex) & 511ULL;
+            const std::uint64_t newHeight =
+                oldHeight == 0ULL
+                    ? 0ULL
+                    : std::min<std::uint64_t>(oldHeight + 64ULL, 511ULL);
+            newValue |= (newHeight << bitIndex);
+          }
+          rawWord = static_cast<std::int64_t>(newValue);
+        }
+      }
+    }
   }
 
   if (nbt::Tag *secs = root.get("sections"); secs && secs->isList()) {
@@ -2556,12 +2613,29 @@ bool DataFixer::upgradeWithVersion(FixDomain domain, nbt::Tag &root,
   return true;
 }
 
-bool DataFixer::upgradeChunkNbt(nbt::Tag &root) {
-  return defaultFixer().upgrade(FixDomain::Chunk, root, kCurrentDataVersion);
+bool DataFixer::upgradeChunkNbt(nbt::Tag &root, std::string_view dimensionId) {
+  if (dimensionId.empty())
+    return defaultFixer().upgrade(FixDomain::Chunk, root, kCurrentDataVersion);
+  const auto detected = extractDataVersion(root, FixDomain::Chunk);
+  if (!detected || *detected >= kCurrentDataVersion)
+    return false;
+  const DataFixer &df = defaultFixer();
+  const FixContext ctx{*detected, kCurrentDataVersion, &df, dimensionId};
+  for (const auto &step : df.steps()) {
+    if (step.domain != FixDomain::Chunk)
+      continue;
+    if (step.version > *detected && step.version <= kCurrentDataVersion &&
+        step.apply) {
+      step.apply(root, ctx);
+    }
+  }
+  writeTargetVersion(FixDomain::Chunk, root, kCurrentDataVersion, true);
+  return true;
 }
 
-bool DataFixer::upgradeChunkNbt(nbt::RootTag &root) {
-  return upgradeChunkNbt(root.value);
+bool DataFixer::upgradeChunkNbt(nbt::RootTag &root,
+                                std::string_view dimensionId) {
+  return upgradeChunkNbt(root.value, dimensionId);
 }
 
 bool DataFixer::upgradeLevelDatNbt(nbt::Tag &root) {

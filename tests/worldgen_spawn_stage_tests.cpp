@@ -186,7 +186,8 @@ void testG01SwitchGate() {
               "spawnMobs=false must never add generation-time entities");
     }
   }
-  // (c) 生成期 SPAWN 在未持有完整光照时使用天空柱亮度估算直接产出 CREATURE。
+  // (c) S4A-P0-3: 生成管线在进入 SPAWN 前已完成真实光照计算（isLightCorrect() == true），
+  //     生成期 SPAWN 使用真实光照产出 CREATURE，无需回退天空柱估算。
   {
     resetChunkGenerationSpawnDiagnosticsForTest();
     GeneratorRig rig;
@@ -197,17 +198,15 @@ void testG01SwitchGate() {
         BaseChunk &chunk =
             pipeline->ensureStatus({cx, cz}, ChunkStatusId::Full);
         const auto &proto = static_cast<const ProtoChunk &>(chunk);
-        require(!proto.isLightCorrect(),
-                "generation pipeline does not precompute offline light");
+        require(proto.isLightCorrect(),
+                "generation pipeline must complete real lighting before Spawn/Full");
         entityCount += proto.entities().size();
       }
     }
     require(entityCount > 0,
-            "generation-time SPAWN must spawn CREATURE mobs via "
-            "sky-column brightness fallback");
-    require(chunkGenerationSpawnWithoutLightCount() == 64,
-            "every unlit SPAWN chunk must be counted as "
-            "using sky-column fallback, got " +
+            "generation-time SPAWN must spawn CREATURE mobs using real chunk light");
+    require(chunkGenerationSpawnWithoutLightCount() == 0,
+            "lit SPAWN chunks must not fall back to unlit sky-column estimation, got " +
                 std::to_string(chunkGenerationSpawnWithoutLightCount()));
   }
   resetChunkGenerationSpawnDiagnosticsForTest();

@@ -92,6 +92,13 @@ struct WorldObservers {
   // 仅判定区块模拟等级 `<= BlockTickingLevel (32)`，不等待实体数据或周围邻块环，供 `World::runEvents` 使用。
   std::function<bool(Pos)> blockEventPositionReady;
   std::function<bool(Pos)> entityTickPositionReady;
+  // 对应 `ChunkMap.forEachBlockTickingChunk`（`ChunkMap.java:945-955`）、
+  // `ChunkMap.prepareTickingChunk`（`ChunkMap.java:674-688`）与
+  // `DistanceManager.forEachEntityTickingChunk`（`DistanceManager.java:177-185`）：
+  // 随机刻、降水与雷击仅要求模拟等级 <= EntityTickingLevel (31) 且
+  // 区块 ticking future 就绪（loadingLevel <= BlockTickingLevel (32) 且 1 格邻居全为 FULL），
+  // 不等待 entityDataReady 或 2 格邻居环。
+  std::function<bool(Pos)> randomTickPositionReady;
   // 可选测试/观测钩子：在移动活塞实体完成推进并被移除后触发。
   std::function<void(World &, Pos)> pistonCompletionObserver;
   std::function<void(int, int)> managedLightPublishedObserver;

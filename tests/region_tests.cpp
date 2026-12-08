@@ -722,6 +722,48 @@ int main(int argc, char **argv) {
                   readChunkNbt(repairDir, 0, 0).nbt == a,
               "allowRepairMissingExternal=true repairs slot with missing .mcc");
 
+      // Case 2d (S4C-P0-6): Overwriting an existing external .mcc across a
+      // compression change (Deflate -> Lz4) when .mca header write fails must
+      // NOT overwrite live .mcc, leaving the original Deflate .mcc + .mca pair
+      // readable.
+      {
+        std::vector<std::uint8_t> large2 = large;
+        large2.back() ^= 0x5Au;
+        const auto extDeflate =
+            cache.writeChunk(5, 0, large, 725, Compression::Deflate);
+        require(extDeflate.wrote && extDeflate.external &&
+                    cache.readChunk(5, 0).nbt == large,
+                "seed external Deflate chunk (5,0)");
+
+        for (RegionFileCache::FaultOp faultOp :
+             {RegionFileCache::FaultOp::HeaderTimestampWrite,
+              RegionFileCache::FaultOp::HeaderLocationWrite}) {
+          cache.setFaultHookForTest(
+              [faultOp](RegionFileCache::FaultOp op, int rx, int rz) {
+                return op == faultOp && rx == 0 && rz == 0;
+              });
+          bool threw = false;
+          try {
+            (void)cache.writeChunk(5, 0, large2, 726, Compression::Lz4);
+          } catch (const std::runtime_error &) {
+            threw = true;
+          }
+          require(threw && !cache.isRegionPoisonedForTest(0, 0),
+                  "S4C-P0-6: failed compression change throws without poisoning");
+          const auto afterFail = cache.readChunk(5, 0);
+          require(afterFail.status == ReadStatus::Found &&
+                      afterFail.nbt == large,
+                  "S4C-P0-6: failed external compression change preserves readable Deflate chunk");
+        }
+
+        cache.setFaultHookForTest({});
+        const auto extLz4 =
+            cache.writeChunk(5, 0, large2, 727, Compression::Lz4);
+        require(extLz4.wrote && extLz4.external &&
+                    cache.readChunk(5, 0).nbt == large2,
+                "S4C-P0-6: external compression change succeeds cleanly once fault clears");
+      }
+
       // Case 3: Timestamp write fails AND header restore fails -> quarantine handle!
       cache.setFaultHookForTest(
           [](RegionFileCache::FaultOp op, int rx, int rz) {

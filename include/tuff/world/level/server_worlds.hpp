@@ -116,6 +116,14 @@ public:
   }
   // 为所有活跃维度绑定夜间睡眠跳过联动回调（`open()` 会自动调用；手动拼装维度时可显式调用）。
   void bindNightSkippedObservers();
+  // 为所有活跃维度绑定服务端共享 `/schedule` 事件队列（主世界持有排空权，匹配 26.1 `ServerLevel.tickTime`）。
+  void bindScheduledFunctions();
+  ScheduledFunctionQueue &scheduledFunctions() noexcept {
+    return *scheduledFunctions_;
+  }
+  const ScheduledFunctionQueue &scheduledFunctions() const noexcept {
+    return *scheduledFunctions_;
+  }
   const std::shared_ptr<PeriodicCleanupManager> &cleanupManager() const noexcept {
     return cleanupManager_;
   }
@@ -138,6 +146,7 @@ private:
   // 生成器持有该注册表的引用，必须比 levels_ 活得久（声明在前、析构在后）。
   std::shared_ptr<const worldgen::WorldgenRegistries> worldgenRegistries_;
   std::shared_ptr<RandomSequences> randomSequences_;
+  std::shared_ptr<ScheduledFunctionQueue> scheduledFunctions_;
   std::shared_ptr<const LootTableRegistry> lootTables_;
   std::vector<std::unique_ptr<DimensionLevel>> levels_;
   PlayerPortalTransferHandler playerPortalTransferHandler_;

@@ -150,8 +150,14 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
                                const BoundingBox &chunkBounds, int offset);
 
 // 对应 `ScatteredFeaturePiece.updateHeightPositionToLowestGroundHeight`：
-// 扫描 `piece.boundingBox` 全部 XZ 的 `MotionBlockingNoLeaves` 最低地表高，
-// 将 `lowestGroundHeight + offset`（即目标 `boundingBox.minY`）写入 `heightPosOut`。
+// 首次调用时扫描 `piece.boundingBox` 全部 XZ 的 `MotionBlockingNoLeaves` 最低地表高，
+// 将平移后的目标 `minY`（`lowestGroundHeight + offset`）缓存于 `piece.cachedHeightPosition`
+// 及 `piece.extraData[0]` 并平移 `piece.boundingBox`；后续跨区块调用直接复用缓存高度。
+bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
+                                              StructurePiece &piece,
+                                              int offset);
+
+// 兼容只读 `StructurePiece` 重载：复用/写入 `piece.cachedHeightPosition` 并将目标 `minY` 写入 `heightPosOut`。
 bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
                                               const StructurePiece &piece,
                                               int offset, int &heightPosOut);

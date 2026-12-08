@@ -232,6 +232,37 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
     *outEntities = proto->entities();
 
   auto &protoBase = static_cast<BaseChunk &>(*proto);
+  bool matchesLiveLightService = false;
+  if (proto->isLightCorrect() && proto->hasLitLightIdentity() &&
+      owner_ != nullptr && owner_->world() != nullptr) {
+    if (LightService *light = owner_->world()->lightService()) {
+      matchesLiveLightService =
+          proto->litLightServiceId() == light->instanceId() &&
+          light->chunkEpoch(pos_.x, pos_.z) == proto->litLightEpoch();
+    }
+  }
+  if (!matchesLiveLightService)
+    worldChunk->clearLitLightIdentity();
+  // Capture persisted light from `proto->section(i)` BEFORE the exclusive move
+  // below moves out of `protoBase.sections[idx]` and resets worldChunk section
+  // light caches.
+  if (proto->isLightCorrect() && !matchesLiveLightService) {
+    PersistedChunkLight persisted;
+    persisted.isLightOn = true;
+    for (int i = 0; i < protoSections; ++i) {
+      const BlockSection &sec = proto->section(i);
+      if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
+        continue;
+      PersistedLightSection ls;
+      ls.sectionY = sec.sectionY();
+      ls.blockLight = sec.blockLight.copy();
+      ls.skyLight = sec.skyLight.copy();
+      persisted.sections.push_back(std::move(ls));
+    }
+    worldChunk->persistedLight = std::move(persisted);
+    worldChunk->refreshPersistedLightIndex(minY >> 4, count);
+  }
+
   const bool exclusive =
       proto.use_count() == 1 &&
       generationRefCount.load(std::memory_order_acquire) == 0;
@@ -300,34 +331,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
     worldChunk->setStructureStartsRaw(
         worldgen::cloneChunkStructureDataRaw(proto->structureStartsRaw()));
   }
-
-  bool matchesLiveLightService = false;
-  if (proto->isLightCorrect() && proto->hasLitLightIdentity() &&
-      owner_ != nullptr && owner_->world() != nullptr) {
-    if (LightService *light = owner_->world()->lightService()) {
-      matchesLiveLightService =
-          proto->litLightServiceId() == light->instanceId() &&
-          light->chunkEpoch(pos_.x, pos_.z) == proto->litLightEpoch();
-    }
-  }
-  if (!matchesLiveLightService)
-    worldChunk->clearLitLightIdentity();
-  if (proto->isLightCorrect() && !matchesLiveLightService) {
-    PersistedChunkLight persisted;
-    persisted.isLightOn = true;
-    for (int i = 0; i < protoSections; ++i) {
-      const BlockSection &sec = proto->section(i);
-      if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
-        continue;
-      PersistedLightSection ls;
-      ls.sectionY = sec.sectionY();
-      ls.blockLight = sec.blockLight.copy();
-      ls.skyLight = sec.skyLight.copy();
-      persisted.sections.push_back(std::move(ls));
-    }
-    worldChunk->persistedLight = std::move(persisted);
-    worldChunk->refreshPersistedLightIndex(minY >> 4, count);
-  }
+  worldChunk->setBlendingDataRaw(proto->blendingDataRaw());
 
   // 联合体从 ProtoChunk 原子切换为 WorldChunk，并置位旧 ProtoChunk 失效标志。
   proto->markInvalidated();

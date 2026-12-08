@@ -302,8 +302,12 @@ nbt::RootTag PlayerDataStorage::encodePlayer(
                                          ? std::string("minecraft:overworld")
                                          : normalizeDimensionId(
                                                player.respawnDimensionId)));
+    const float respawnPitch =
+        std::isfinite(player.respawnPitch)
+            ? std::clamp(player.respawnPitch, -90.0f, 90.0f)
+            : 0.0f;
     respawn.put("yaw", nbt::Tag::makeFloat(player.respawnYaw));
-    respawn.put("pitch", nbt::Tag::makeFloat(0.0f));
+    respawn.put("pitch", nbt::Tag::makeFloat(respawnPitch));
     respawn.put("forced", nbt::Tag::makeByte(respawnForced ? 1 : 0));
     c.put("respawn", std::move(respawn));
   } else {
@@ -494,6 +498,7 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
   player.respawnPos.reset();
   player.respawnDimensionId = "minecraft:overworld";
   player.respawnYaw = 0.0f;
+  player.respawnPitch = 0.0f;
   if (const nbt::Tag *respawnTag = field(c, "respawn");
       respawnTag && respawnTag->isCompound()) {
     const nbt::Tag *posArr = field(*respawnTag, "pos");
@@ -521,6 +526,11 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
       player.respawnYaw = static_cast<float>(*yaw);
     else if (auto angle = realField(*respawnTag, "angle"))
       player.respawnYaw = static_cast<float>(*angle);
+    if (auto pitch = realField(*respawnTag, "pitch")) {
+      const float p = static_cast<float>(*pitch);
+      if (std::isfinite(p))
+        player.respawnPitch = std::clamp(p, -90.0f, 90.0f);
+    }
     result.respawnForced = boolField(*respawnTag, "forced", false);
   }
 

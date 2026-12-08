@@ -4,6 +4,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/structure_pieces_common.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
@@ -989,7 +990,169 @@ void testScatteredFeatureHeightConsistency(const WorldgenRegistries &registries)
     assert(maxStructYChunk0 >= 73 && maxStructYChunk0 <= 82);
     assert(maxStructYChunk1 >= 73 && maxStructYChunk1 <= 82);
   }
+  // Also test S4B-P0-2: DesertPyramid caches settled height across chunk borders
+  // and rolls sink offset from postProcess rng (-rng.nextInt(3)).
+  {
+    const auto *dpDef = registries.findStructure("minecraft:desert_pyramid");
+    assert(dpDef != nullptr);
+    auto desertBiomes = std::make_shared<FixedBiomeSource>("minecraft:desert");
+    NoiseBasedChunkGenerator dpGen(registries, *owSettings, desertBiomes);
+    auto &dpState = dpGen.structureStateForSeed(kSeed);
+    auto &dpRs = dpGen.randomStateForSeed(kSeed);
+
+    std::optional<StructureStart> dpStart;
+    for (int cx = 0; cx < 40 && !dpStart; ++cx) {
+      for (int cz = 0; cz < 40 && !dpStart; ++cz) {
+        dpStart = generateStructureStart(*dpDef, dpGen, dpRs, dpState, kSeed,
+                                         ChunkTicketPos{cx, cz}, dpGen.minY(),
+                                         dpGen.height());
+      }
+    }
+    assert(dpStart && dpStart->isValid());
+    StructurePiece dpPiece = dpStart->pieces[0];
+    // Position pyramid so it crosses chunk boundary x=15|16 (width=21 -> x=6..26).
+    const int dx = 6 - dpPiece.boundingBox.minX;
+    const int dz = 2 - dpPiece.boundingBox.minZ;
+    dpPiece.boundingBox = dpPiece.boundingBox.moved(dx, 0, dz);
+    dpPiece.position.x += dx;
+    dpPiece.position.z += dz;
+    dpPiece.cachedHeightPosition = -1;
+    dpPiece.extraData.clear();
+
+    // Chunk 0 has ground Y=68 (firstAvailable=69); chunk 1 has ground Y=92.
+    RegionFixture fix0(0, 0, -64, 384, kSeed);
+    fix0.fillFloor(68, Blocks::SAND.defaultState());
+    XoroshiroRandomSource rng0(333LL);
+    XoroshiroRandomSource expectedRng0(333LL);
+    const int expectedSink0 = -expectedRng0.nextInt(3);
+    const int expectedSettledMinY = 69 + expectedSink0;
+    placeStructurePieceBlocks(dpPiece, *templates, registries, *fix0.region,
+                              chunkBoundsFor(0, 0, -64, 384), rng0);
+    assert(dpPiece.cachedHeightPosition == expectedSettledMinY);
+
+    RegionFixture fix1(1, 0, -64, 384, kSeed);
+    fix1.fillFloor(92, Blocks::SAND.defaultState());
+    XoroshiroRandomSource rng1(444LL);
+    placeStructurePieceBlocks(dpPiece, *templates, registries, *fix1.region,
+                              chunkBoundsFor(1, 0, -64, 384), rng1);
+    assert(dpPiece.cachedHeightPosition == expectedSettledMinY);
+
+    // Verify chunk 1 placed the pyramid apex rim (local y=9, ring 9..11) at the
+    // exact same settled Y as chunk 0 (not sheared up to chunk 1's Y=92 ground!).
+    assert(fix0.center->getBlockState(15, expectedSettledMinY + 9, 13)
+               .is(Blocks::SANDSTONE));
+    assert(fix1.center->getBlockState(16, expectedSettledMinY + 9, 13)
+               .is(Blocks::SANDSTONE));
+    assert(fix1.center->getBlockState(16, expectedSettledMinY + 10, 13)
+               .is(Blocks::SAND));
+  }
   std::cout << "[PASS] testScatteredFeatureHeightConsistency\n";
+}
+
+void testJigsawReplacementRotationAndMirror(
+    const WorldgenRegistries &registries) {
+  // S4B-P0-1: Jigsaw replacement final_state and RuleProcessor outputs must be
+  // transformed by piece mirror + rotation AFTER processing (matching Java 26.1
+  // StructureTemplate.placeInWorld:285).
+  const std::filesystem::path tmpRoot =
+      std::filesystem::temp_directory_path() / "tuff_jigsaw_rot_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::filesystem::create_directories(tmpRoot / "test");
+
+  // Build a 1x1x1 template with a JIGSAW block whose final_state is
+  // `minecraft:oak_stairs[facing=north,half=bottom]`.
+  nbt::Tag tmplRoot = nbt::Tag::makeCompound();
+  tmplRoot.put("size", nbt::Tag::makeList(3, {nbt::Tag::makeInt(1),
+                                              nbt::Tag::makeInt(1),
+                                              nbt::Tag::makeInt(1)}));
+  nbt::Tag jigsawPal = nbt::Tag::makeCompound();
+  jigsawPal.put("Name", nbt::Tag::makeString("minecraft:jigsaw"));
+  nbt::Tag jigsawProps = nbt::Tag::makeCompound();
+  jigsawProps.put("orientation", nbt::Tag::makeString("north_up"));
+  jigsawPal.put("Properties", std::move(jigsawProps));
+  tmplRoot.put("palette", nbt::Tag::makeList(10, {std::move(jigsawPal)}));
+
+  nbt::Tag blockNbt = nbt::Tag::makeCompound();
+  blockNbt.put("final_state",
+               nbt::Tag::makeString("minecraft:oak_stairs[facing=north,half=bottom]"));
+  blockNbt.put("name", nbt::Tag::makeString("minecraft:empty"));
+  blockNbt.put("target", nbt::Tag::makeString("minecraft:empty"));
+  blockNbt.put("pool", nbt::Tag::makeString("minecraft:empty"));
+  blockNbt.put("joint", nbt::Tag::makeString("rollable"));
+
+  nbt::Tag blockEntry = nbt::Tag::makeCompound();
+  blockEntry.put("pos", nbt::Tag::makeList(3, {nbt::Tag::makeInt(0),
+                                               nbt::Tag::makeInt(0),
+                                               nbt::Tag::makeInt(0)}));
+  blockEntry.put("state", nbt::Tag::makeInt(0));
+  blockEntry.put("nbt", std::move(blockNbt));
+  tmplRoot.put("blocks", nbt::Tag::makeList(10, {std::move(blockEntry)}));
+  tmplRoot.put("entities", nbt::Tag::makeList(0));
+
+  saved_data::writeGzipNbtAtomic(tmpRoot / "test" / "jigsaw_stairs.nbt",
+                                 nbt::RootTag{"", std::move(tmplRoot)});
+
+  StructureTemplateCache localCache(tmpRoot);
+  struct Case {
+    Rotation rot;
+    Mirror mir;
+    std::string_view expectedFacing;
+  };
+  const std::array<Case, 5> cases{{
+      {Rotation::None, Mirror::None, "north"},
+      {Rotation::Clockwise90, Mirror::None, "east"},
+      {Rotation::Clockwise180, Mirror::None, "south"},
+      {Rotation::Counterclockwise90, Mirror::None, "west"},
+      {Rotation::Clockwise90, Mirror::LeftRight, "west"}, // north -> mirror LR -> south -> CW90 -> west
+  }};
+  for (const Case &c : cases) {
+    RegionFixture fix(0, 0, -64, 384, 555LL);
+    XoroshiroRandomSource rng(555LL);
+    const bool placed = placeStructureTemplateWithProcessors(
+        "minecraft:test/jigsaw_stairs", "minecraft:empty", Pos{4, 70, 4}, c.rot,
+        c.mir, Pos{0, 0, 0}, chunkBoundsFor(0, 0, -64, 384),
+        LiquidSettings::IgnoreWaterlogging, localCache, registries, *fix.region,
+        rng, false);
+    assert(placed);
+    const BlockState st = fix.center->getBlockState(4, 70, 4);
+    assert(st.is(Blocks::OAK_STAIRS));
+    assert(st.getView("facing") == c.expectedFacing);
+  }
+
+  // Also verify RuleProcessor matches unrotated jigsaw replacement state and
+  // rotates the replacement output_state on placement.
+  {
+    StructureProcessor ruleProc;
+    ruleProc.kind = StructureProcessor::Kind::Rule;
+    ProcessorRule rule;
+    rule.inputPredicate.kind = RulePredicate::Kind::BlockStateMatch;
+    rule.inputPredicate.matchState =
+        Blocks::OAK_STAIRS.defaultState().with("facing", "north").with("half", "bottom");
+    rule.inputPredicate.prepare();
+    rule.locationPredicate.kind = RulePredicate::Kind::AlwaysTrue;
+    rule.locationPredicate.prepare();
+    rule.outputState =
+        Blocks::STONE_BRICK_STAIRS.defaultState().with("facing", "east").with("half", "bottom");
+    ruleProc.rules.push_back(std::move(rule));
+    std::vector<StructureProcessor> procs{std::move(ruleProc)};
+
+    RegionFixture fix(0, 0, -64, 384, 556LL);
+    XoroshiroRandomSource rng(556LL);
+    const bool placed = placeStructureTemplateWithCustomProcessors(
+        "minecraft:test/jigsaw_stairs", procs, Pos{4, 70, 4},
+        Rotation::Clockwise90, Mirror::None, Pos{0, 0, 0},
+        chunkBoundsFor(0, 0, -64, 384), LiquidSettings::IgnoreWaterlogging,
+        localCache, registries, *fix.region, rng, false, false);
+    assert(placed);
+    const BlockState st = fix.center->getBlockState(4, 70, 4);
+    assert(st.is(Blocks::STONE_BRICK_STAIRS));
+    // outputState east rotated CW90 -> south
+    assert(st.getView("facing") == "south");
+  }
+
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::cout << "[PASS] testJigsawReplacementRotationAndMirror\n";
 }
 
 void testMinecartChestLoot(const std::filesystem::path &lootDir) {
@@ -1240,6 +1403,7 @@ int main(int argc, char **argv) {
   testListPoolElement(registries);
   testThreeIncompleteStructures(registries);
   testScatteredFeatureHeightConsistency(registries);
+  testJigsawReplacementRotationAndMirror(registries);
   testMinecartChestLoot(lootDir);
   testStructureSerializationRoundTrip();
 

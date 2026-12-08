@@ -851,8 +851,44 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
     TempFileGuard tempGuard(temp);
     writeAndFsyncTempFile(temp, compressed, false);
 
-    // Publish and durably sync the new external .mcc BEFORE updating the .mca header
-    // so a crash never leaves the .mca header pointing at a missing .mcc file.
+    const int timestamp = timestampSeconds != 0
+                              ? timestampSeconds
+                              : static_cast<int>(nowSeconds());
+    const auto oldHeader = state.header;
+    putBe32(state.header.data() + slot.slot * 4,
+            (newSector << 8) | neededSectors);
+    putBe32(state.header.data() + 4096 + slot.slot * 4,
+            static_cast<std::uint32_t>(timestamp));
+
+    if (oldExternal) {
+      // Match Java 26.1 RegionFile.java:299-354: when replacing an existing
+      // external .mcc, commit the .mca header BEFORE replacing the live .mcc so
+      // a failed .mca header write (especially across a compression change)
+      // never mismatches the old .mca header with new .mcc bytes.
+      writeAt(slot.path, 0, state.header);
+
+      std::string replaceErr;
+      if (!atomicReplaceFilePath(temp, externalFile, replaceErr)) {
+        try {
+          writeAt(slot.path, 0, oldHeader);
+        } catch (...) {
+        }
+        throw std::runtime_error("cannot commit external chunk file: " +
+                                 replaceErr);
+      }
+      tempGuard.release();
+      std::string dirSyncErr;
+      if (!syncDirectoryPath(directory, dirSyncErr)) {
+        throw std::runtime_error("cannot sync directory for external chunk: " +
+                                 dirSyncErr);
+      }
+      return {true, true, neededSectors, newSector, timestamp, externalFile,
+              oldExternal, false, {}};
+    }
+
+    // New external file (no previous .mcc): publish and durably sync .mcc
+    // BEFORE updating the .mca header so a crash never leaves .mca pointing at
+    // a missing .mcc file; rollback unlinks the newly created .mcc on failure.
     std::string replaceErr;
     if (!atomicReplaceFilePath(temp, externalFile, replaceErr))
       throw std::runtime_error("cannot commit external chunk file: " +
@@ -860,28 +896,17 @@ WriteResult writeChunkNbt(const std::filesystem::path &directory, int chunkX,
     tempGuard.release();
     std::string dirSyncErr;
     if (!syncDirectoryPath(directory, dirSyncErr)) {
-      if (!oldExternal) {
-        std::error_code ignored;
-        std::filesystem::remove(externalFile, ignored);
-      }
+      std::error_code ignored;
+      std::filesystem::remove(externalFile, ignored);
       throw std::runtime_error("cannot sync directory for external chunk: " +
                                dirSyncErr);
     }
 
-    const int timestamp = timestampSeconds != 0
-                              ? timestampSeconds
-                              : static_cast<int>(nowSeconds());
-    putBe32(state.header.data() + slot.slot * 4,
-            (newSector << 8) | neededSectors);
-    putBe32(state.header.data() + 4096 + slot.slot * 4,
-            static_cast<std::uint32_t>(timestamp));
     try {
       writeAt(slot.path, 0, state.header);
     } catch (...) {
-      if (!oldExternal) {
-        std::error_code ignored;
-        std::filesystem::remove(externalFile, ignored);
-      }
+      std::error_code ignored;
+      std::filesystem::remove(externalFile, ignored);
       throw;
     }
     return {true, true, neededSectors, newSector, timestamp, externalFile,
@@ -1748,8 +1773,55 @@ struct RegionFileCache::Impl {
           shouldFault(FaultOp::FsyncFile, file->regionX, file->regionZ),
           &fsyncCount);
 
-      // Publish and durably sync the new external .mcc BEFORE updating the .mca header
-      // so a crash never leaves the .mca header pointing at a missing .mcc file.
+      if (oldExternal) {
+        // Match Java 26.1 RegionFile.java:299-354: when overwriting an existing
+        // external .mcc, commit the .mca header BEFORE replacing the live .mcc
+        // so any .mca header failure (especially during a compression change)
+        // leaves the original .mca header and original .mcc consistent and readable.
+        commitSlotHeaderLocked(*file, slot.slot, oldLocBytes, oldTsBytes,
+                               locBytes, tsBytes, sectorGuard,
+                               "external chunk " + slot.path.string());
+
+        std::string replaceErr;
+        if (!atomicReplaceFilePath(temp, externalFile, replaceErr)) {
+          if (!restoreAndVerifySlotHeaderLocked(*file, slot.slot, oldLocBytes,
+                                                oldTsBytes)) {
+            sectorGuard.keepReserved();
+            file->poisoned = true;
+            file->poisonReason =
+                "failed to restore .mca header after external chunk replace failure";
+          }
+          throw std::runtime_error("cannot commit external chunk file: " +
+                                   replaceErr);
+        }
+        tempGuard.release();
+        dirDirty.store(true, std::memory_order_release);
+        std::memcpy(file->header.data() +
+                        static_cast<std::size_t>(slot.slot) * 4,
+                    locBytes.data(), 4);
+        std::memcpy(file->header.data() + 4096 +
+                        static_cast<std::size_t>(slot.slot) * 4,
+                    tsBytes.data(), 4);
+        sectorGuard.commit();
+        if (oldLocation != 0)
+          file->usedSectors.clearRange(oldSector, oldSectors);
+
+        if (shouldFault(FaultOp::FsyncDir, file->regionX, file->regionZ)) {
+          throw std::runtime_error(
+              "injected directory fsync failure for external chunk");
+        }
+        std::string dirSyncErr;
+        if (!syncDirectoryPath(directory, dirSyncErr)) {
+          throw std::runtime_error("cannot sync directory for external chunk: " +
+                                   dirSyncErr);
+        }
+        return {true, true, neededSectors, newSector, timestamp, externalFile,
+                oldExternal, false, {}};
+      }
+
+      // New external file (no previous .mcc): publish and durably sync .mcc
+      // BEFORE updating the .mca header so a crash never leaves .mca pointing
+      // at a missing .mcc file.
       std::string replaceErr;
       if (!atomicReplaceFilePath(temp, externalFile, replaceErr)) {
         throw std::runtime_error("cannot commit external chunk file: " +
@@ -1757,19 +1829,15 @@ struct RegionFileCache::Impl {
       }
       tempGuard.release();
       if (shouldFault(FaultOp::FsyncDir, file->regionX, file->regionZ)) {
-        if (!oldExternal) {
-          std::error_code ignored;
-          std::filesystem::remove(externalFile, ignored);
-        }
+        std::error_code ignored;
+        std::filesystem::remove(externalFile, ignored);
         throw std::runtime_error(
             "injected directory fsync failure for external chunk");
       }
       std::string dirSyncErr;
       if (!syncDirectoryPath(directory, dirSyncErr)) {
-        if (!oldExternal) {
-          std::error_code ignored;
-          std::filesystem::remove(externalFile, ignored);
-        }
+        std::error_code ignored;
+        std::filesystem::remove(externalFile, ignored);
         throw std::runtime_error("cannot sync directory for external chunk: " +
                                  dirSyncErr);
       }
@@ -1779,7 +1847,7 @@ struct RegionFileCache::Impl {
                                locBytes, tsBytes, sectorGuard,
                                "external chunk " + slot.path.string());
       } catch (...) {
-        if (!oldExternal && !file->poisoned) {
+        if (!file->poisoned) {
           std::error_code ignored;
           std::filesystem::remove(externalFile, ignored);
         }

@@ -72,8 +72,10 @@ public:
                           bool writeDataVersion = false) const;
 
   // Default-registry helpers used by chunk/level/entity loaders.
-  static bool upgradeChunkNbt(nbt::Tag &root);
-  static bool upgradeChunkNbt(nbt::RootTag &root);
+  static bool upgradeChunkNbt(nbt::Tag &root,
+                              std::string_view dimensionId = {});
+  static bool upgradeChunkNbt(nbt::RootTag &root,
+                              std::string_view dimensionId = {});
   static bool upgradeLevelDatNbt(nbt::Tag &root);
   static bool upgradeLevelDatNbt(nbt::RootTag &root);
   static bool upgradeEntityNbt(nbt::Tag &root);

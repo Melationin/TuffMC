@@ -193,6 +193,21 @@ WorldDataPackSelection selectWorldDataPacks(const std::filesystem::path &worldDi
 // 26.1 命名空间 game_rules SavedData 的固定路径：<worldDir>/data/minecraft/game_rules.dat
 //（对齐 `LevelDatToSavedDataFileFix` 抽取出的 `FileRelation.DATA.forFile("minecraft/game_rules.dat")`）。
 std::filesystem::path gameRulesPath(const std::filesystem::path &worldDir);
+
+struct ScheduledEventEntry {
+  std::string name;
+  std::int64_t triggerTime = 0;
+  std::string callbackType = "minecraft:function"; // "minecraft:function" or "minecraft:function_tag"
+  std::string callbackId;
+};
+
+// Java 26.1 `data/minecraft/scheduled_events.dat` (TimerQueue SavedData codec).
+bool loadScheduledEventsFile(const std::filesystem::path &worldDir,
+                             std::vector<ScheduledEventEntry> &out,
+                             std::string *errorOut = nullptr);
+bool saveScheduledEventsFile(const std::filesystem::path &worldDir,
+                             const std::vector<ScheduledEventEntry> &entries,
+                             std::string *errorOut = nullptr);
 // 仅读取已存在的 26.1 命名空间 game_rules SavedData（game_rules.dat）。
 // 文件缺失时返回原版默认值；文件存在但格式畸形时报错。
 WorldGameRules loadWorldGameRules(const std::filesystem::path &path);

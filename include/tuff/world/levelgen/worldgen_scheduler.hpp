@@ -239,6 +239,11 @@ private:
   void finalizeResidencyHolder(const std::shared_ptr<ChunkHolder> &holder);
   void wakeSpatialWaiters(std::vector<ChunkHolder::SpatialWaiter> &woken);
   void refreshTagBundleFromWorld();
+  std::shared_ptr<LightService> resolveLightService(bool &outOwnedFallback);
+  std::shared_ptr<LightService> resolveExistingLightService() const;
+  static LightSectionView directReadSectionForOwnedLight(const void *context,
+                                                         int chunkX, int chunkZ,
+                                                         int sectionY) noexcept;
 
   std::unique_ptr<ChunkMap> ownedChunkMap_;
   ChunkMap *chunkMap_ = nullptr;
@@ -317,6 +322,12 @@ private:
   std::atomic<std::uint64_t> targetLatencySumUs_{0};
   std::atomic<std::uint64_t> targetLatencyMaxUs_{0};
   std::array<std::atomic<std::uint64_t>, 32> targetLatencyHistUs_{};
+
+  mutable std::mutex ownedLightMutex_;
+  std::shared_ptr<LightService> ownedLightService_;
+  int ownedLightMinSection_ = 0;
+  int ownedLightSectionCount_ = 0;
+  bool ownedLightSkyEnabled_ = true;
 
   struct CallbackGate;
   std::shared_ptr<CallbackGate> callbackGate_;

@@ -994,31 +994,157 @@ nbt::RootTag encodeProtoChunkToNbt(const ProtoChunk &chunk,
   // 对齐 26.1 `SerializableChunkData.write` / `BlendingData.Packed.CODEC`:
   // 将 `blending_data`（min_section, max_section, 可选 16 项 heights）编码回区块根 NBT。
   if (chunk.hasBlendingData()) {
-    if (auto bdata =
-            std::static_pointer_cast<const BlendingData>(chunk.blendingDataRaw())) {
-      nbt::Tag bdTag = nbt::Tag::makeCompound();
-      addCompoundField(bdTag, "min_section", makeIntTag(bdata->minSectionY));
-      addCompoundField(bdTag, "max_section",
-                       makeIntTag(bdata->minSectionY + bdata->sectionCount));
-      bool hasAnyHeight = false;
-      for (double h : bdata->heights) {
-        if (h != BlendingData::kNoValue) {
-          hasAnyHeight = true;
+    if (const auto *bdata =
+            static_cast<const BlendingData *>(chunk.blendingDataRaw().get())) {
+      addCompoundField(root.value, "blending_data",
+                       encodeBlendingDataTag(*bdata));
+    }
+  }
+  // 对齐 26.1 `SerializableChunkData.write` / `BelowZeroRetrogen.CODEC`:
+  if (const BelowZeroRetrogen *bzr = chunk.belowZeroRetrogen()) {
+    addCompoundField(root.value, "below_zero_retrogen",
+                     encodeBelowZeroRetrogenTag(*bzr));
+  }
+  return root;
+}
+
+void replaceOldBedrock(ProtoChunk &chunk) {
+  const int baseX = chunk.pos().x << 4;
+  const int baseZ = chunk.pos().z << 4;
+  const BlockState deepslate = Blocks::DEEPSLATE.defaultState();
+  for (int y = 0; y <= 4; ++y) {
+    if (chunk.isOutsideBuildHeight(y))
+      continue;
+    for (int z = 0; z < 16; ++z) {
+      for (int x = 0; x < 16; ++x) {
+        if (chunk.getBlockState(baseX + x, y, baseZ + z).is(Blocks::BEDROCK)) {
+          chunk.setBlockState(baseX + x, y, baseZ + z, deepslate);
+        }
+      }
+    }
+  }
+}
+
+void applyBedrockMask(const BelowZeroRetrogen &retrogen, ProtoChunk &chunk) {
+  const int baseX = chunk.pos().x << 4;
+  const int baseZ = chunk.pos().z << 4;
+  const int minY = std::max(chunk.minY(), chunk.generationMinY());
+  const int maxYExcl = std::min(chunk.maxY(), chunk.generationMaxY());
+  const BlockState air = Blocks::AIR.defaultState();
+  for (int x = 0; x < 16; ++x) {
+    for (int z = 0; z < 16; ++z) {
+      if (!retrogen.hasBedrockHole(x, z))
+        continue;
+      for (int y = minY; y < maxYExcl; ++y) {
+        chunk.setBlockState(baseX + x, y, baseZ + z, air);
+      }
+    }
+  }
+}
+
+std::shared_ptr<const BlendingData>
+decodeBlendingDataTag(const nbt::Tag &bdTag) {
+  if (!bdTag.isCompound())
+    return nullptr;
+  const nbt::Tag *minSecTag = bdTag.get("min_section");
+  const nbt::Tag *maxSecTag = bdTag.get("max_section");
+  if (!minSecTag || !maxSecTag || !minSecTag->isInteger() ||
+      !maxSecTag->isInteger()) {
+    return nullptr;
+  }
+  const int minSecVal = static_cast<int>(minSecTag->asNumber());
+  const int maxSecVal = static_cast<int>(maxSecTag->asNumber());
+  if (maxSecVal <= minSecVal)
+    return nullptr;
+  auto bdata = std::make_shared<BlendingData>(minSecVal, maxSecVal - minSecVal);
+  if (const nbt::Tag *heightsTag = bdTag.get("heights")) {
+    if (heightsTag->isList()) {
+      const auto &list = heightsTag->asList();
+      if (list.size() !=
+          static_cast<std::size_t>(BlendingData::kCellColumnCount)) {
+        return nullptr;
+      }
+      bool validHeights = true;
+      for (std::size_t i = 0; i < list.size(); ++i) {
+        const nbt::Tag &el = list[i];
+        if (el.isDouble() || el.isFloat()) {
+          bdata->heights[i] = el.asReal();
+        } else if (el.isInteger()) {
+          bdata->heights[i] = static_cast<double>(el.asNumber());
+        } else {
+          validHeights = false;
           break;
         }
       }
-      if (hasAnyHeight) {
-        std::vector<nbt::Tag> heightList;
-        heightList.reserve(BlendingData::kCellColumnCount);
-        for (double h : bdata->heights)
-          heightList.push_back(nbt::Tag::makeDouble(h));
-        addCompoundField(bdTag, "heights",
-                         nbt::Tag::makeList(6, std::move(heightList)));
-      }
-      addCompoundField(root.value, "blending_data", std::move(bdTag));
+      if (!validHeights)
+        bdata->heights.fill(BlendingData::kNoValue);
     }
   }
-  return root;
+  return bdata;
+}
+
+nbt::Tag encodeBlendingDataTag(const BlendingData &bd) {
+  nbt::Tag bdTag = nbt::Tag::makeCompound();
+  addCompoundField(bdTag, "min_section", makeIntTag(bd.minSectionY));
+  addCompoundField(bdTag, "max_section",
+                   makeIntTag(bd.minSectionY + bd.sectionCount));
+  bool hasAnyHeight = false;
+  for (double h : bd.heights) {
+    if (h != BlendingData::kNoValue) {
+      hasAnyHeight = true;
+      break;
+    }
+  }
+  if (hasAnyHeight) {
+    std::vector<nbt::Tag> heightList;
+    heightList.reserve(BlendingData::kCellColumnCount);
+    for (double h : bd.heights)
+      heightList.push_back(nbt::Tag::makeDouble(h));
+    addCompoundField(bdTag, "heights",
+                     nbt::Tag::makeList(6, std::move(heightList)));
+  }
+  return bdTag;
+}
+
+std::optional<BelowZeroRetrogen>
+decodeBelowZeroRetrogenTag(const nbt::Tag &bzrTag) {
+  if (!bzrTag.isCompound())
+    return std::nullopt;
+  const nbt::Tag *targetTag = bzrTag.get("target_status");
+  if (!targetTag || !targetTag->isString())
+    return std::nullopt;
+  const ChunkStatus *cs = ChunkStatus::byName(targetTag->asStringView());
+  if (!cs || cs->id() == ChunkStatusId::Empty)
+    return std::nullopt;
+  BelowZeroRetrogen retrogen;
+  retrogen.targetStatus = cs->id();
+  if (const nbt::Tag *maskTag = bzrTag.get("missing_bedrock");
+      maskTag && maskTag->isLongArray()) {
+    const auto &longs = maskTag->asLongs();
+    const std::size_t n = std::min<std::size_t>(longs.size(), 4u);
+    for (std::size_t i = 0; i < n; ++i)
+      retrogen.missingBedrock[i] = static_cast<std::uint64_t>(longs[i]);
+  }
+  return retrogen;
+}
+
+nbt::Tag encodeBelowZeroRetrogenTag(const BelowZeroRetrogen &bzr) {
+  nbt::Tag bzrTag = nbt::Tag::makeCompound();
+  const ChunkStatus &target = ChunkStatus::byId(bzr.targetStatus);
+  addCompoundField(bzrTag, "target_status",
+                   makeStringTag(std::string(target.name())));
+  if (bzr.hasBedrockHoles()) {
+    std::size_t len = bzr.missingBedrock.size();
+    while (len > 0 && bzr.missingBedrock[len - 1] == 0ULL)
+      --len;
+    std::vector<std::int64_t> longs;
+    longs.reserve(len);
+    for (std::size_t i = 0; i < len; ++i)
+      longs.push_back(static_cast<std::int64_t>(bzr.missingBedrock[i]));
+    addCompoundField(bzrTag, "missing_bedrock",
+                     nbt::Tag::makeLongArray(std::move(longs)));
+  }
+  return bzrTag;
 }
 
 std::optional<ProtoChunk>
@@ -1128,38 +1254,14 @@ decodeProtoChunkFromDecoded(const terrain::DecodedChunk &decoded, int minY,
 
   // 对齐 26.1 `SerializableChunkData.parse` / `BlendingData.Packed.CODEC`:
   // 解码区块根上的 `blending_data` 复合标签并挂载到 `BaseChunk::blendingDataRaw()`。
-  if (const nbt::Tag *bdTag = decoded.root.value.get("blending_data");
-      bdTag && bdTag->isCompound()) {
-    const nbt::Tag *minSecTag = bdTag->get("min_section");
-    const nbt::Tag *maxSecTag = bdTag->get("max_section");
-    if (minSecTag && maxSecTag &&
-        (minSecTag->isInt() || minSecTag->isByte() || minSecTag->isShort()) &&
-        (maxSecTag->isInt() || maxSecTag->isByte() || maxSecTag->isShort())) {
-      const int minSecVal = static_cast<int>(minSecTag->asNumber());
-      const int maxSecVal = static_cast<int>(maxSecTag->asNumber());
-      if (maxSecVal > minSecVal) {
-        auto bdata =
-            std::make_shared<BlendingData>(minSecVal, maxSecVal - minSecVal);
-        if (const nbt::Tag *heightsTag = bdTag->get("heights");
-            heightsTag && heightsTag->isList() &&
-            heightsTag->asList().size() ==
-                static_cast<std::size_t>(BlendingData::kCellColumnCount)) {
-          bool validHeights = true;
-          for (std::size_t i = 0; i < heightsTag->asList().size(); ++i) {
-            const nbt::Tag &el = heightsTag->asList()[i];
-            if (el.isDouble() || el.isFloat()) {
-              bdata->heights[i] = el.asReal();
-            } else {
-              validHeights = false;
-              break;
-            }
-          }
-          if (!validHeights)
-            bdata->heights.fill(BlendingData::kNoValue);
-        }
-        chunk.setBlendingDataRaw(std::move(bdata));
-      }
-    }
+  if (const nbt::Tag *bdTag = decoded.root.value.get("blending_data")) {
+    if (auto bdata = decodeBlendingDataTag(*bdTag))
+      chunk.setBlendingDataRaw(std::move(bdata));
+  }
+  // 对齐 26.1 `SerializableChunkData.parse` / `BelowZeroRetrogen.CODEC`:
+  if (const nbt::Tag *bzrTag = decoded.root.value.get("below_zero_retrogen")) {
+    if (auto bzr = decodeBelowZeroRetrogenTag(*bzrTag))
+      chunk.setBelowZeroRetrogen(std::move(*bzr));
   }
   return std::optional<ProtoChunk>(std::move(chunk));
 }

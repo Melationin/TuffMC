@@ -367,6 +367,43 @@ void testBlockStateCodecAirNamesAndLenientProperties() {
   }
 }
 
+void testProtoPromotionPreservesBlendingData() {
+  // S4A-P0-2: Promoting a ProtoChunk to a WorldChunk (both directly via
+  // ChunkHolder::promoteProtoToWorld and via World::installGeneratedProtoChunk)
+  // must preserve blendingDataRaw() matching LevelChunk(ServerLevel, ProtoChunk, ...).
+  auto bd = std::make_shared<BlendingData>(-4, 24);
+  bd->setColumnHeight(0, 0, 72.5);
+
+  {
+    ChunkMap map;
+    const ChunkTicketPos pos{7, -3};
+    auto proto = std::make_shared<ProtoChunk>(pos, -64, 384);
+    proto->setBlendingDataRaw(bd);
+    auto holder = map.getOrCreateHolder(pos);
+    holder->setProto(proto);
+    auto worldChunk = holder->promoteProtoToWorld(-64, 320);
+    require(worldChunk != nullptr && worldChunk->hasBlendingData(),
+            "S4A-P0-2: promoteProtoToWorld preserves blendingDataRaw");
+    require(worldChunk->blendingDataRaw().get() == bd.get(),
+            "S4A-P0-2: promoteProtoToWorld keeps exact BlendingData handle");
+  }
+
+  {
+    World world(-64, 320);
+    const ChunkTicketPos pos{8, -3};
+    auto proto = std::make_shared<ProtoChunk>(pos, -64, 384);
+    proto->setBlendingDataRaw(bd);
+    auto holder = world.chunkMap().getOrCreateHolder(pos);
+    holder->setProto(proto);
+    require(world.installGeneratedProtoChunk(proto),
+            "S4A-P0-2: installGeneratedProtoChunk succeeds");
+    const WorldChunk *wc = world.chunkMap().findWorldChunk(pos.x, pos.z);
+    require(wc != nullptr && wc->hasBlendingData() &&
+                wc->blendingDataRaw().get() == bd.get(),
+            "S4A-P0-2: installGeneratedProtoChunk preserves blendingDataRaw");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -376,5 +413,6 @@ int main() {
   testWorldCacheInvalidationAndOfflineUnload();
   testConcurrentDirectReadsWithPromotionAndEviction();
   testBlockStateCodecAirNamesAndLenientProperties();
+  testProtoPromotionPreservesBlendingData();
   return 0;
 }

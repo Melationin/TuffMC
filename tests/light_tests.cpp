@@ -3454,6 +3454,56 @@ void mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety() {
   }
 }
 
+void netherRawBrightnessUsesLiveBlockLightAndMushroomSurvival() {
+  // S4D-P0-1: In dimensions without skylight (e.g. Nether), combined light reads
+  // (rawBrightness / getBrightness / maxLocalRawBrightness) must return live
+  // block light with skyLight=0 (matching LevelLightEngine.getRawBrightness when
+  // skyEngine == null), rather than returning nullopt when no sky layer exists.
+  World nether(netherDimensionType(), 100000, "minecraft:the_nether");
+  nether.loadChunk(0, 0);
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      nether.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+
+  LightWorkerOptions opts;
+  opts.batchWindowMs = 0;
+  nether.enableLighting(opts);
+  require(nether.lightService() != nullptr &&
+              !nether.lightService()->skyLightEnabled(),
+          "S4D-P0-1: Nether lighting disables sky light");
+
+  const Pos torchPos{8, 64, 8};
+  const Pos brightPos{9, 64, 8}; // torch block light = 13 (>= 13 -> mushroom cannot survive)
+  const Pos dimPos{10, 64, 8};   // torch block light = 12 (< 13 -> mushroom survives)
+  nether.setBlock(torchPos, Blocks::TORCH.defaultState());
+  require(nether.lightService()->waitIdleForTesting(),
+          "S4D-P0-1: Nether lighting settles after torch placement");
+  nether.drainLightPublications();
+
+  require(nether.rawBrightness(torchPos) == std::optional<int>{14},
+          "S4D-P0-1: Nether rawBrightness at torch returns live block light 14");
+  require(nether.rawBrightness(brightPos) == std::optional<int>{13},
+          "S4D-P0-1: Nether rawBrightness next to torch returns live block light 13");
+  require(nether.rawBrightness(dimPos) == std::optional<int>{12},
+          "S4D-P0-1: Nether rawBrightness 2 blocks from torch returns live block light 12");
+  require(nether.skyBrightness(torchPos) == std::optional<int>{0},
+          "S4D-P0-1: Nether skyBrightness returns 0");
+  require(nether.getBrightness(brightPos) == 13,
+          "S4D-P0-1: Nether getBrightness returns live block light 13");
+  require(nether.maxLocalRawBrightness(brightPos, 0) == 13,
+          "S4D-P0-1: Nether maxLocalRawBrightness returns live block light 13");
+
+  // MushroomBlock.canSurvive checks getRawBrightness(pos, 0) < 13.
+  const BlockState mushroom = Blocks::RED_MUSHROOM.defaultState();
+  nether.rawSetBlock(brightPos, mushroom);
+  nether.rawSetBlock(dimPos, mushroom);
+  require(nether.updateFromNeighbourShapes(brightPos, mushroom).isAir(),
+          "S4D-P0-1: mushroom at Nether block light 13 cannot survive");
+  require(nether.updateFromNeighbourShapes(dimPos, mushroom)
+              .is(Blocks::RED_MUSHROOM),
+          "S4D-P0-1: mushroom at Nether block light 12 survives");
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3503,6 +3553,7 @@ int main(int argc, char **argv) {
     runTest(mpscEnqueueLightCallbackAndFuture);
     runTest(skyLightLateNeighborExpandsRoofedStorageOrderParity);
     runTest(mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety);
+    runTest(netherRawBrightnessUsesLiveBlockLightAndMushroomSurvival);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

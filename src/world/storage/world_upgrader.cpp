@@ -1315,6 +1315,8 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
     }
 
     // 2d. Extract embedded legacy level.dat fields into SavedData files
+    const auto levelSourceDv =
+        DataFixer::extractDataVersion(levelRoot.value, FixDomain::LevelDat);
     nbt::Tag *dataTag = levelRoot.value.get("Data");
     if (!dataTag || !dataTag->isCompound()) {
       throw std::runtime_error("level.dat missing 'Data' compound");
@@ -1423,20 +1425,89 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
     }
     dataTag->erase("CustomBossEvents");
 
-    // ScheduledEvents
-    if (const nbt::Tag *se = dataTag->get("scheduled_events")
-                                 ? dataTag->get("scheduled_events")
-                                 : dataTag->get("ScheduledEvents");
-        se && se->isCompound()) {
+    // ScheduledEvents (Java 26.1 LevelDatToSavedDataPreparationFix.java:69-82 +
+    // LevelDatToSavedDataFileFix.java:58-60,90)
+    {
       const auto sePath =
           layout.globalSavedData("minecraft", "scheduled_events");
-      if (!std::filesystem::exists(sePath, ec)) {
-        rollback.writeGzipNbt(sePath, wrapSavedDataDoc(*se));
-        ++result.extractedSavedDataFiles;
+      auto normalizeEventEntry = [](const nbt::Tag &rawEvent) -> nbt::Tag {
+        nbt::Tag ev = rawEvent;
+        if (!ev.isCompound())
+          return ev;
+        if (nbt::Tag *n = ev.get("Name"); n && !ev.contains("id")) {
+          ev.put("id", std::move(*n));
+        }
+        ev.erase("Name");
+        if (nbt::Tag *t = ev.get("TriggerTime");
+            t && !ev.contains("trigger_time")) {
+          ev.put("trigger_time", std::move(*t));
+        }
+        ev.erase("TriggerTime");
+        if (nbt::Tag *cb = ev.get("Callback"); cb && !ev.contains("callback")) {
+          nbt::Tag movedCb = std::move(*cb);
+          ev.erase("Callback");
+          ev.put("callback", std::move(movedCb));
+        } else {
+          ev.erase("Callback");
+        }
+        if (nbt::Tag *cb = ev.get("callback"); cb && cb->isCompound()) {
+          if (nbt::Tag *ct = cb->get("Type"); ct && !cb->contains("type")) {
+            cb->put("type", std::move(*ct));
+          }
+          cb->erase("Type");
+          if (nbt::Tag *cn = cb->get("Name"); cn && !cb->contains("id")) {
+            cb->put("id", std::move(*cn));
+          }
+          cb->erase("Name");
+          if (nbt::Tag *ct = cb->get("type"); ct && ct->isString()) {
+            const std::string_view tv = ct->asStringView();
+            if (tv == "function")
+              cb->put("type", nbt::Tag::makeString("minecraft:function"));
+            else if (tv == "function_tag")
+              cb->put("type", nbt::Tag::makeString("minecraft:function_tag"));
+          }
+        }
+        return ev;
+      };
+
+      if (const nbt::Tag *se = dataTag->get("scheduled_events");
+          se && se->isCompound()) {
+        if (!std::filesystem::exists(sePath, ec)) {
+          nbt::Tag payload = *se;
+          if (nbt::Tag *evs = payload.get("events"); evs && evs->isList()) {
+            for (nbt::Tag &ev : evs->asList())
+              ev = normalizeEventEntry(ev);
+          }
+          rollback.writeGzipNbt(sePath, wrapSavedDataDoc(std::move(payload)));
+          ++result.extractedSavedDataFiles;
+        }
+      } else if (const nbt::Tag *legacySe = dataTag->get("ScheduledEvents")) {
+        if (!std::filesystem::exists(sePath, ec)) {
+          if (legacySe->isList()) {
+            std::vector<nbt::Tag> converted;
+            converted.reserve(legacySe->asList().size());
+            for (const nbt::Tag &rawEv : legacySe->asList()) {
+              if (rawEv.isCompound())
+                converted.push_back(normalizeEventEntry(rawEv));
+            }
+            nbt::Tag payload = nbt::Tag::makeCompound();
+            payload.put("events", nbt::Tag::makeList(10, std::move(converted)));
+            rollback.writeGzipNbt(sePath, wrapSavedDataDoc(std::move(payload)));
+            ++result.extractedSavedDataFiles;
+          } else if (legacySe->isCompound()) {
+            nbt::Tag payload = *legacySe;
+            if (nbt::Tag *evs = payload.get("events"); evs && evs->isList()) {
+              for (nbt::Tag &ev : evs->asList())
+                ev = normalizeEventEntry(ev);
+            }
+            rollback.writeGzipNbt(sePath, wrapSavedDataDoc(std::move(payload)));
+            ++result.extractedSavedDataFiles;
+          }
+        }
       }
+      dataTag->erase("scheduled_events");
+      dataTag->erase("ScheduledEvents");
     }
-    dataTag->erase("scheduled_events");
-    dataTag->erase("ScheduledEvents");
 
     // GameRules
     if (dataTag->get("game_rules") || dataTag->get("GameRules")) {
@@ -1482,16 +1553,40 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
       dataTag->erase("WorldGenSettings");
     }
 
-    // WorldClocks
-    if (const nbt::Tag *wc = dataTag->get("world_clocks");
-        wc && wc->isCompound()) {
+    // WorldClocks (Java 26.1 DayTimeToClockFix.java:15-29 +
+    // LevelDatToSavedDataFileFix.java:76-95)
+    {
       const auto wcPath = layout.globalSavedData("minecraft", "world_clocks");
-      if (!std::filesystem::exists(wcPath, ec)) {
-        rollback.writeGzipNbt(wcPath, wrapSavedDataDoc(*wc));
-        ++result.extractedSavedDataFiles;
+      if (const nbt::Tag *wc = dataTag->get("world_clocks");
+          wc && wc->isCompound()) {
+        if (!std::filesystem::exists(wcPath, ec)) {
+          rollback.writeGzipNbt(wcPath, wrapSavedDataDoc(*wc));
+          ++result.extractedSavedDataFiles;
+        }
+      } else if ((!levelSourceDv || *levelSourceDv < 4766) ||
+                 dataTag->contains("DayTime")) {
+        if (!std::filesystem::exists(wcPath, ec)) {
+          std::int64_t gameTime = 0;
+          if (const nbt::Tag *t = dataTag->get("Time"); t && t->isInteger()) {
+            gameTime = t->asNumber();
+          }
+          std::int64_t dayTime = gameTime;
+          if (const nbt::Tag *dt = dataTag->get("DayTime");
+              dt && dt->isInteger()) {
+            dayTime = dt->asNumber();
+          }
+          nbt::Tag owClock = nbt::Tag::makeCompound();
+          owClock.put("total_ticks", nbt::Tag::makeLong(dayTime));
+          owClock.put("paused", nbt::Tag::makeByte(0));
+          nbt::Tag clocks = nbt::Tag::makeCompound();
+          clocks.put("minecraft:overworld", std::move(owClock));
+          rollback.writeGzipNbt(wcPath, wrapSavedDataDoc(std::move(clocks)));
+          ++result.extractedSavedDataFiles;
+        }
       }
+      dataTag->erase("world_clocks");
+      dataTag->erase("DayTime");
     }
-    dataTag->erase("world_clocks");
 
     // WanderingTrader
     if (const nbt::Tag *wt = dataTag->get("wandering_trader_migration_data");
@@ -1596,7 +1691,7 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
                 chunkDoc.value.put("DataVersion",
                                    nbt::Tag::makeInt(kCurrentWorldDataVersion));
               } else {
-                (void)DataFixer::upgradeChunkNbt(chunkDoc);
+                (void)DataFixer::upgradeChunkNbt(chunkDoc, dimId);
               }
             }
             const auto outBytes = nbt::writeRoot(chunkDoc);

@@ -227,6 +227,7 @@ void testPlayerDataStorage(const std::filesystem::path &dir) {
   srcPlayer.respawnPos = Pos{10, 64, -20};
   srcPlayer.respawnDimensionId = "minecraft:the_nether";
   srcPlayer.respawnYaw = 90.0f;
+  srcPlayer.respawnPitch = -37.5f;
   srcPlayer.timeSinceRest = 54321;
   srcPlayer.seenCredits = true;
 
@@ -250,6 +251,11 @@ void testPlayerDataStorage(const std::filesystem::path &dir) {
   require(raw.has_value(), "readRaw succeeds");
   const nbt::Tag *dv = raw->value.get("DataVersion");
   require(dv && dv->isInt() && dv->asNumber() == 4786, "DataVersion == 4786");
+  const nbt::Tag *rawRespawn = raw->value.get("respawn");
+  require(rawRespawn && rawRespawn->isCompound() &&
+              rawRespawn->get("pitch") &&
+              std::abs(rawRespawn->get("pitch")->asReal() - (-37.5)) < 1e-4,
+          "S4C-P0-5: raw player NBT preserves respawn pitch");
 
   ServerPlayer dstPlayer(world, Vec3{0.0, 64.0, 0.0}, "Alex");
   const auto loaded = storage.load(uuidStr, dstPlayer);
@@ -294,8 +300,9 @@ void testPlayerDataStorage(const std::filesystem::path &dir) {
   require(dstPlayer.respawnPos.has_value() &&
               *dstPlayer.respawnPos == Pos{10, 64, -20} &&
               dstPlayer.respawnDimensionId == "minecraft:the_nether" &&
-              std::abs(dstPlayer.respawnYaw - 90.0f) < 1e-4,
-          "respawn restored");
+              std::abs(dstPlayer.respawnYaw - 90.0f) < 1e-4 &&
+              std::abs(dstPlayer.respawnPitch - (-37.5f)) < 1e-4,
+          "respawn pos/dimension/yaw/pitch restored");
   require(dstPlayer.timeSinceRest == 54321, "TimeSinceRest restored");
   require(dstPlayer.seenCredits == true, "seenCredits restored");
 

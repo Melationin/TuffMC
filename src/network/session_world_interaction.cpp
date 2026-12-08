@@ -1596,6 +1596,7 @@ bool Session::trySleepInBed(Pos bedPos) {
   playerEntity_->respawnPos = bedPos;
   playerEntity_->respawnDimensionId = currentDimensionId_;
   playerEntity_->respawnYaw = yaw_;
+  playerEntity_->respawnPitch = 0.0f;
   if (spawnChanged) {
     Writer chat;
     nbtTranslate(chat, "block.minecraft.set_spawn", {});

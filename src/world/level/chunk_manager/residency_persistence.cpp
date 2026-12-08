@@ -233,6 +233,11 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     }
     chunk.setStructureStartsRaw(worldgen::cloneChunkStructureDataRaw(
         loaded.generatedProto->structureStartsRaw()));
+    chunk.setBlendingDataRaw(loaded.generatedProto->blendingDataRaw());
+    if (!chunk.hasBlendingData() && loaded.blendingDataTag.has_value()) {
+      if (auto bd = worldgen::decodeBlendingDataTag(*loaded.blendingDataTag))
+        chunk.setBlendingDataRaw(std::move(bd));
+    }
     chunk.setLightCorrect(proto.isLightCorrect());
     const LightService *liveLight = world_.lightService();
     const bool alreadyInLiveLight =
@@ -269,6 +274,10 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
           worldgen::decodeChunkStructureDataTag(*loaded.structuresTag);
       if (!parsed.starts.empty() || !parsed.references.empty())
         worldgen::chunkStructureData(chunk) = std::move(parsed);
+    }
+    if (loaded.blendingDataTag.has_value()) {
+      if (auto bd = worldgen::decodeBlendingDataTag(*loaded.blendingDataTag))
+        chunk.setBlendingDataRaw(std::move(bd));
     }
     if (loaded.prebuiltSections && loaded.prebuiltBiomes) {
       // 生成路径：区段存储已经在 ProtoChunk 里按最终位宽构建好，直接 move 进来。
@@ -1452,6 +1461,16 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
       result.entityDataReady &&
       demand.simulationLevel <= ticket_levels::EntityTickingLevel &&
       fullRing(2);
+  // Matches ChunkMap.forEachBlockTickingChunk (ChunkMap.java:945-955),
+  // ChunkMap.prepareTickingChunk (ChunkMap.java:674-688), and
+  // DistanceManager.forEachEntityTickingChunk (DistanceManager.java:177-185):
+  // random ticks & precipitation only require simulationLevel <= EntityTickingLevel (31)
+  // plus a prepared ticking chunk (loadingLevel <= BlockTickingLevel (32) and fullRing(1)),
+  // without waiting for entityDataReady or fullRing(2).
+  result.randomTicking =
+      demand.simulationLevel <= ticket_levels::EntityTickingLevel &&
+      demand.loadingLevel <= ticket_levels::BlockTickingLevel &&
+      fullRing(1);
   return result;
 }
 

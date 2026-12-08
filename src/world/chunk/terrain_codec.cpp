@@ -531,6 +531,7 @@ struct SectionPatchGroup {
   nbt::Tag *data = nullptr;
   std::vector<std::size_t> editIndices;
   phmap::flat_hash_map<BlockState::Id, std::size_t> paletteIndex;
+  std::vector<BlockState::Id> oldPaletteStateIds;
 };
 
 class EditView {
@@ -630,12 +631,15 @@ selectedSectionEdits(const SectionPatchGroup &group, const EditView &edits) {
 
 bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
                          std::string &error) {
+  (void)edits;
   const auto &paletteList = group.palette->asList();
   if (paletteList.empty() || paletteList.size() > kCells) {
     error = "section block_states palette is invalid";
     return false;
   }
   group.paletteIndex.clear();
+  group.oldPaletteStateIds.clear();
+  group.oldPaletteStateIds.reserve(paletteList.size());
   for (std::size_t i = 0; i < paletteList.size(); ++i) {
     BlockState parsedState;
     std::string_view parsedName;
@@ -649,6 +653,7 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
       error = "target section has an invalid or unknown palette state";
       return false;
     }
+    group.oldPaletteStateIds.push_back(parsedState.id());
     group.paletteIndex.emplace(parsedState.id(), i);
   }
 
@@ -662,7 +667,6 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
     const auto &dataLongs = group.data->asLongs();
     const std::size_t perLong = 64 / oldBits;
     const std::uint64_t mask = (std::uint64_t{1} << oldBits) - 1;
-    std::array<std::uint16_t, kCells> cells{};
     for (std::size_t i = 0; i < kCells; ++i) {
       const std::uint64_t word =
           static_cast<std::uint64_t>(dataLongs[i / perLong]);
@@ -672,7 +676,6 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
         error = "existing palette index is out of range";
         return false;
       }
-      cells[i] = static_cast<std::uint16_t>(value);
     }
   } else if (group.data &&
              (!group.data->isLongArray() || !group.data->asLongs().empty())) {
@@ -680,16 +683,9 @@ bool prepareSectionPatch(SectionPatchGroup &group, const EditView &edits,
     return false;
   }
 
-  phmap::flat_hash_set<BlockState::Id> missingStates;
-  for (std::size_t editIndex : selectedSectionEdits(group, edits)) {
-    const BlockState::Id id = edits.stateId(editIndex);
-    if (!group.paletteIndex.contains(id))
-      missingStates.insert(id);
-  }
-  if (paletteList.size() + missingStates.size() > kCells) {
-    error = "block_states palette would exceed 4096 entries";
-    return false;
-  }
+  // After applying edits and pruning unreferenced palette entries on save
+  // (matching Java 26.1 PalettedContainer.pack / reencodeContents), the final
+  // palette size can never exceed kCells (4096).
   return true;
 }
 
@@ -697,7 +693,7 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
                        std::size_t &changedCells, std::string &error) {
   auto &paletteList = group.palette->asList();
   const unsigned oldBits = bitsForPalette(paletteList.size());
-  std::array<std::uint16_t, kCells> cells{};
+  std::array<BlockState::Id, kCells> cellStates{};
   if (oldBits) {
     const auto &dataLongs = group.data->asLongs();
     const std::size_t perLong = 64 / oldBits;
@@ -711,50 +707,61 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
         error = "existing palette index is out of range";
         return false;
       }
-      cells[i] = static_cast<std::uint16_t>(value);
+      cellStates[i] = group.oldPaletteStateIds[value];
     }
+  } else {
+    cellStates.fill(group.oldPaletteStateIds[0]);
   }
 
   const std::vector<std::size_t> selected =
       selectedSectionEdits(group, edits);
 
-  phmap::flat_hash_map<BlockState::Id, std::size_t> targetIndex =
-      group.paletteIndex;
-  std::vector<nbt::Tag> addedPalette;
   std::size_t changed = 0;
   for (std::size_t editIndex : selected) {
-    const BlockState state = edits.state(editIndex);
-    auto found = targetIndex.find(state.id());
-    if (found == targetIndex.end()) {
-      if (paletteList.size() + addedPalette.size() >= kCells) {
-        error = "block_states palette would exceed 4096 entries";
-        return false;
-      }
-      const std::size_t index =
-          paletteList.size() + addedPalette.size();
-      addedPalette.push_back(makePaletteEntry(state));
-      found = targetIndex.emplace(state.id(), index).first;
-    }
     const std::uint16_t cell = edits.localIndex(editIndex);
-    if (cells[cell] != found->second) {
-      cells[cell] = static_cast<std::uint16_t>(found->second);
+    const BlockState::Id targetId = edits.stateId(editIndex);
+    if (cellStates[cell] != targetId) {
+      cellStates[cell] = targetId;
       ++changed;
     }
   }
   if (changed == 0)
     return true;
 
-  for (nbt::Tag &entry : addedPalette)
-    paletteList.push_back(std::move(entry));
+  // Rebuild palette from ONLY the distinct states referenced by the 4096 cells
+  // (matching Java 26.1 PalettedContainer.java:228-274 pack + reencodeContents).
+  phmap::flat_hash_map<BlockState::Id, std::uint16_t> newPaletteIndex;
+  std::vector<nbt::Tag> newPalette;
+  std::array<std::uint16_t, kCells> newCells{};
+  BlockState::Id lastStateId = std::numeric_limits<BlockState::Id>::max();
+  std::uint16_t lastNewIdx = 0;
+  for (std::size_t i = 0; i < kCells; ++i) {
+    const BlockState::Id sid = cellStates[i];
+    if (sid != lastStateId) {
+      lastStateId = sid;
+      auto it = newPaletteIndex.find(sid);
+      if (it == newPaletteIndex.end()) {
+        const auto newIdx = static_cast<std::uint16_t>(newPalette.size());
+        if (auto oldIt = group.paletteIndex.find(sid);
+            oldIt != group.paletteIndex.end() &&
+            oldIt->second < paletteList.size()) {
+          newPalette.push_back(std::move(paletteList[oldIt->second]));
+        } else {
+          newPalette.push_back(makePaletteEntry(BlockState::fromId(sid)));
+        }
+        it = newPaletteIndex.emplace(sid, newIdx).first;
+      }
+      lastNewIdx = it->second;
+    }
+    newCells[i] = lastNewIdx;
+  }
+
+  paletteList = std::move(newPalette);
 
   const unsigned bits = bitsForPalette(paletteList.size());
   if (bits == 0) {
-    if (group.data) {
-      if (group.data->isLongArray())
-        group.data->asLongs().clear();
-      else
-        *group.data = nbt::Tag::makeLongArray();
-    }
+    group.container->erase("data");
+    group.data = nullptr;
     changedCells += changed;
     return true;
   }
@@ -773,7 +780,7 @@ bool applySectionPatch(SectionPatchGroup &group, const EditView &edits,
     const std::size_t offset = (i % perLong) * bits;
     word = static_cast<std::int64_t>(
         (static_cast<std::uint64_t>(word) & ~(mask << offset)) |
-        (static_cast<std::uint64_t>(cells[i]) << offset));
+        (static_cast<std::uint64_t>(newCells[i]) << offset));
   }
   changedCells += changed;
   return true;
@@ -1174,6 +1181,10 @@ DecodedChunk decodeChunkNbt(std::span<const std::uint8_t> bytes,
   if (const nbt::Tag *structures = field(root, "structures");
       structures && structures->isCompound()) {
     result.structuresTag = *structures;
+  }
+  if (const nbt::Tag *blendingData = field(root, "blending_data");
+      blendingData && blendingData->isCompound()) {
+    result.blendingDataTag = *blendingData;
   }
   result.status = DecodeStatus::Ok;
   return result;
@@ -1617,18 +1628,12 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
         return result;
       group.needsWrite = true;
     } else {
-      phmap::flat_hash_set<BlockState::Id> missingStates;
       bool hasNonAirEdit = false;
       for (std::size_t editIndex : selectedSectionEdits(group, edits)) {
-        const BlockState::Id id = edits.stateId(editIndex);
-        if (id != airState.id()) {
+        if (edits.stateId(editIndex) != airState.id()) {
           hasNonAirEdit = true;
-          missingStates.insert(id);
+          break;
         }
-      }
-      if (1 + missingStates.size() > kCells) {
-        result.error = "block_states palette would exceed 4096 entries";
-        return result;
       }
       group.needsWrite = hasNonAirEdit;
     }
@@ -1671,6 +1676,7 @@ PatchResult patchBlockStatesImpl(nbt::RootTag &root,
       group.data = nullptr;
       group.paletteIndex.clear();
       group.paletteIndex.emplace(airState.id(), 0);
+      group.oldPaletteStateIds = {airState.id()};
     } else {
       group.container = mutableField(*group.section, "block_states");
       group.palette = mutableField(*group.container, "palette");

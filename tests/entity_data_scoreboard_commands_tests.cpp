@@ -476,14 +476,20 @@ void testFunctionsAndSchedule(const Dispatcher &d) {
               13,
           "scheduled function must fire on tick 3");
 
-  // Schedule two with append, verify both fire; then replace & clear.
+  // Java 26.1 TimerQueue.schedule deduplicates same (id, triggerTime), while
+  // appending at a second distinct tick schedules a second trigger.
   d.run("schedule function test:inc 2t", src, ctx);
   d.run("schedule function test:inc 2t append", src, ctx);
+  d.run("schedule function test:inc 3t append", src, ctx);
   world.tick(); // 4
-  world.tick(); // 5 -> fires twice (+2)
+  world.tick(); // 5 -> fires once (+1, duplicate at tick 5 deduplicated)
+  require(world.scoreboard().getPlayerScoreInfo("#tick", "counter")->value ==
+              14,
+          "append schedule for same tick deduplicates to one trigger");
+  world.tick(); // 6 -> fires second distinct appended tick (+1)
   require(world.scoreboard().getPlayerScoreInfo("#tick", "counter")->value ==
               15,
-          "append schedule should trigger twice");
+          "append schedule for distinct ticks triggers twice");
 
   d.run("schedule function test:inc 5t", src, ctx);
   require(d.run("schedule clear test:inc", src, ctx) == 1,

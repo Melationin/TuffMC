@@ -366,7 +366,10 @@ PositionalRandomFactory WorldgenRandom::forkPositional() {
 }
 
 void WorldgenRandom::setSeed(std::int64_t seed) {
-  gaussian_.reset();
+  // 对齐 Java 26.1 `WorldgenRandom.java:35-40`：
+  // `WorldgenRandom` 继承 `LegacyRandomSource` 并覆写 `setSeed(long)`，只调用
+  // `this.randomSource.setSeed(seed)` 而不调用 `super.setSeed(seed)`，
+  // 因此继承的高斯缓存 `gaussian_` 不会在重置种子时清空。
   if (kind_ == Kind::Xoroshiro) {
     xoro_ = Xoroshiro128PlusPlus(random_support::upgradeSeedTo128bit(seed));
     return;

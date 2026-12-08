@@ -1779,6 +1779,7 @@ private:
     result.loaded.poiSlotPresent = poiSlotPresent;
     result.loaded.entities = std::move(decoded.entities);
     result.loaded.structuresTag = std::move(decoded.structuresTag);
+    result.loaded.blendingDataTag = std::move(decoded.blendingDataTag);
     post(std::move(result));
   }
 

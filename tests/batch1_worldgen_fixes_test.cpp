@@ -10,6 +10,7 @@
 #include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
@@ -692,6 +693,439 @@ void testHighDimensionPoiAbove384() {
   }
 }
 
+// -----------------------------------------------------------------------------
+// S4A-P0-2 helper: encodeBlendingDataTag / decodeBlendingDataTag round-trip
+// -----------------------------------------------------------------------------
+void testBlendingDataTagRoundTrip() {
+  BlendingData bd(-4, 24);
+  bd.heights[0] = 64.5;
+  bd.heights[7] = 71.25;
+  bd.heights[15] = 63.0;
+
+  const nbt::Tag encoded = encodeBlendingDataTag(bd);
+  assert(encoded.isCompound());
+  assert(encoded.get("min_section")->asNumber() == -4);
+  assert(encoded.get("max_section")->asNumber() == 20);
+  assert(encoded.get("heights") != nullptr && encoded.get("heights")->isList());
+
+  auto decoded = decodeBlendingDataTag(encoded);
+  assert(decoded != nullptr);
+  assert(decoded->minSectionY == -4);
+  assert(decoded->sectionCount == 24);
+  assert(decoded->heights[0] == 64.5);
+  assert(decoded->heights[7] == 71.25);
+  assert(decoded->heights[15] == 63.0);
+  assert(decoded->heights[3] == BlendingData::kNoValue);
+
+  // Without any heights, "heights" field is omitted and decodes back cleanly.
+  BlendingData emptyBd(0, 16);
+  const nbt::Tag encodedEmpty = encodeBlendingDataTag(emptyBd);
+  assert(encodedEmpty.get("heights") == nullptr);
+  auto decodedEmpty = decodeBlendingDataTag(encodedEmpty);
+  assert(decodedEmpty != nullptr && decodedEmpty->minSectionY == 0 &&
+         decodedEmpty->sectionCount == 16);
+
+  // Wrong-length heights list fails validation (BlendingData.Packed.validateArraySize).
+  nbt::Tag badTag = encodedEmpty;
+  badTag.put("heights", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(64.0)}));
+  assert(decodeBlendingDataTag(badTag) == nullptr);
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P0-1: BelowZeroRetrogen preserves Y>=0 terrain/biomes, replaces old
+// bedrock, applies bedrock mask, and skips generation-time mob spawning.
+// -----------------------------------------------------------------------------
+void testBelowZeroRetrogenUpgrade(const WorldgenRegistries &reg) {
+  const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+  assert(owSettings != nullptr);
+  auto owBiomes = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createOverworld());
+  NoiseBasedChunkGenerator gen(reg, *owSettings, owBiomes);
+
+  ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384, "minecraft:badlands");
+  BelowZeroRetrogen bzr;
+  bzr.targetStatus = ChunkStatusId::Full;
+  bzr.setBedrockHole(3, 5);
+  proto.setBelowZeroRetrogen(bzr);
+  proto.setPersistedStatus(ChunkStatusId::StructureReferences);
+
+  // Populate Y>=0 with legacy terrain: bedrock at Y=0..4, stone at Y=5..60,
+  // and a distinctive diamond block at (2, 10, 2).
+  for (int lx = 0; lx < 16; ++lx) {
+    for (int lz = 0; lz < 16; ++lz) {
+      for (int y = 0; y <= 4; ++y)
+        proto.setBlockState(lx, y, lz, Blocks::BEDROCK.defaultState());
+      for (int y = 5; y <= 60; ++y)
+        proto.setBlockState(lx, y, lz, Blocks::STONE.defaultState());
+    }
+  }
+  proto.setBlockState(2, 10, 2, Blocks::DIAMOND_BLOCK.defaultState());
+  for (int secIdx = 0; secIdx < proto.sectionCount(); ++secIdx) {
+    if (proto.section(secIdx).sectionY() >= 0) {
+      proto.biomes(secIdx, proto.defaultBiome()).fill("minecraft:badlands");
+    }
+  }
+  proto.flushDirtyHeightmaps();
+
+  // NBT round-trip for below_zero_retrogen
+  {
+    const nbt::RootTag root = encodeProtoChunkToNbt(proto, 123);
+    assert(root.value.get("below_zero_retrogen") != nullptr);
+    const std::vector<std::uint8_t> bytes = terrain::encodeChunkNbt(root);
+    std::string err;
+    auto reloaded = decodeProtoChunkNbt(bytes, -64, 384, err);
+    assert(reloaded.has_value() && err.empty());
+    assert(reloaded->isUpgrading());
+    assert(reloaded->belowZeroRetrogen()->targetStatus == ChunkStatusId::Full);
+    assert(reloaded->belowZeroRetrogen()->hasBedrockHole(3, 5));
+    assert(!reloaded->belowZeroRetrogen()->hasBedrockHole(0, 0));
+  }
+
+  auto runStage = [&](ChunkStatusId st) {
+    const ChunkStep &step = ChunkPyramid::generationPyramid().getStepTo(st);
+    const int radius = step.directDependencies().getRadius();
+    const int stride = radius * 2 + 1;
+    std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride * stride),
+                                   nullptr);
+    cache[static_cast<std::size_t>(radius * stride + radius)] = &proto;
+    WorldGenRegion region(step, proto, std::move(cache), radius, 123456789LL);
+    executeChunkGenerationStep(gen, region, proto, st, 123456789LL);
+  };
+
+  runStage(ChunkStatusId::Biomes);
+  runStage(ChunkStatusId::Noise);
+  runStage(ChunkStatusId::Surface);
+  runStage(ChunkStatusId::Carvers);
+  runStage(ChunkStatusId::Spawn);
+
+  // Y >= 0 blocks must NOT be overwritten (except old bedrock Y=0..4 -> deepslate).
+  assert(proto.getBlockState(2, 10, 2).is(Blocks::DIAMOND_BLOCK));
+  assert(proto.getBlockState(7, 40, 7).is(Blocks::STONE));
+  assert(proto.getBlockState(7, 0, 7).is(Blocks::DEEPSLATE));
+  assert(proto.getBlockState(7, 4, 7).is(Blocks::DEEPSLATE));
+
+  // Bedrock hole column (3, 5) in Y in [-64, -1] must be cleared to air.
+  for (int y = -64; y < 0; ++y) {
+    assert(proto.getBlockState(3, y, 5).isAir());
+  }
+  // Non-hole columns below zero must have real generated blocks (e.g. bedrock/deepslate).
+  int nonAirBelowZero = 0;
+  for (int lx = 0; lx < 16; ++lx) {
+    for (int lz = 0; lz < 16; ++lz) {
+      if (lx == 3 && lz == 5)
+        continue;
+      for (int y = -64; y < 0; ++y) {
+        if (!proto.getBlockState(lx, y, lz).isAir())
+          ++nonAirBelowZero;
+      }
+    }
+  }
+  assert(nonAirBelowZero > 1000);
+
+  // Y >= 0 biomes must remain badlands; Y < 0 biomes must be badlands or a retained cave biome.
+  assert(proto.getNoiseBiome(0, 0, 0) == "minecraft:badlands");
+  assert(proto.getNoiseBiome(2, 10, 2) == "minecraft:badlands");
+  for (int qy = -16; qy < 0; ++qy) {
+    const std::string_view b = proto.getNoiseBiome(0, qy, 0);
+    assert(b == "minecraft:badlands" ||
+           BelowZeroRetrogen::isRetainedRetrogenBiome(b));
+  }
+
+  // Spawn must skip mob spawning when upgrading.
+  assert(proto.entities().empty());
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P0-3: Standalone Light stage computes real sky/block light & sets isLightOn
+// -----------------------------------------------------------------------------
+void testStandaloneLightStageComputesRealLighting() {
+  FlatLevelGeneratorSettings flat;
+  flat.layersInfo = {{1, "minecraft:bedrock", {}}, {3, "minecraft:stone", {}}};
+  flat.biomeId = "minecraft:plains";
+  FlatLevelSource flatGen(flat, -64, 384, nullptr);
+  flatGen.setSpawnContext(SpawnContext{false, false, -63, true});
+
+  // 1. Synchronous ChunkGenerationPipeline reaches Light with real light arrays & isLightOn.
+  {
+    ChunkGenerationPipeline pipe(flatGen, 101LL);
+    BaseChunk &base = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Light);
+    assert(base.isProtoChunk());
+    auto &proto = static_cast<ProtoChunk &>(base);
+    assert(proto.isLightCorrect());
+    // Above the flat floor (Y = -60..319), sky light must be 15.
+    const int topSecIdx = proto.sectionIndex(0);
+    assert(proto.section(topSecIdx).skyLight.has_value());
+    const auto &skyBytes = *proto.section(topSecIdx).skyLight;
+    const std::size_t idx = lightIndex(8, 0, 8);
+    const std::uint8_t skyVal =
+        static_cast<std::uint8_t>((skyBytes[idx >> 1] >> ((idx & 1) * 4)) & 15u);
+    assert(skyVal == 15);
+  }
+
+  // 2. Direct executeChunkGenerationStep(Light) with a torch computes real block light.
+  {
+    ProtoChunk proto(ChunkTicketPos{0, 0}, -64, 384);
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz)
+        proto.setBlockState(lx, 0, lz, Blocks::STONE.defaultState());
+    }
+    proto.setBlockState(8, 1, 8, Blocks::TORCH.defaultState());
+    proto.setPersistedStatus(ChunkStatusId::InitializeLight);
+    const ChunkStep &step =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Light);
+    const int radius = step.directDependencies().getRadius();
+    const int stride = radius * 2 + 1;
+    std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride * stride),
+                                   nullptr);
+    cache[static_cast<std::size_t>(radius * stride + radius)] = &proto;
+    WorldGenRegion region(step, proto, std::move(cache), radius, 101LL);
+    executeChunkGenerationStep(flatGen, region, proto, ChunkStatusId::Light,
+                               101LL);
+    assert(proto.isLightCorrect());
+    const int secIdx = proto.sectionIndex(1);
+    assert(proto.section(secIdx).blockLight.has_value());
+    const auto &blkBytes = *proto.section(secIdx).blockLight;
+    const std::size_t torchIdx = lightIndex(8, 1, 8);
+    const std::uint8_t torchLight = static_cast<std::uint8_t>(
+        (blkBytes[torchIdx >> 1] >> ((torchIdx & 1) * 4)) & 15u);
+    assert(torchLight == 14);
+  }
+
+  // 3. Standalone WorldGenScheduler (residentWorld == nullptr) computes real lighting.
+  {
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 2;
+    WorldGenScheduler sched(flatGen, 202LL, nullptr, nullptr, cfg);
+    BaseChunk &base = sched.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Full);
+    assert(base.isProtoChunk());
+    auto &proto = static_cast<ProtoChunk &>(base);
+    assert(proto.isLightCorrect());
+    const int topSecIdx = proto.sectionIndex(0);
+    assert(proto.section(topSecIdx).skyLight.has_value());
+    const auto &skyBytes = *proto.section(topSecIdx).skyLight;
+    const std::size_t idx = lightIndex(8, 0, 8);
+    const std::uint8_t skyVal =
+        static_cast<std::uint8_t>((skyBytes[idx >> 1] >> ((idx & 1) * 4)) & 15u);
+    assert(skyVal == 15);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P0-4 & S4A-P0-5: Superflat stronghold rings use seed 0 (not worldSeed),
+// while RandomSpread uses worldSeed, and decoration uses WorldgenRandom.
+// -----------------------------------------------------------------------------
+void testSuperflatRingsAndDecoration(const WorldgenRegistries &reg) {
+  FlatLevelGeneratorSettings flat;
+  flat.layersInfo = {{1, "minecraft:bedrock", {}},
+                     {2, "minecraft:dirt", {}},
+                     {1, "minecraft:grass_block", {}}};
+  flat.biomeId = "minecraft:plains";
+  flat.features = true;
+  flat.lakes = false;
+
+  FlatLevelSource flatGen(flat, -64, 384, &reg);
+  const StructureSetDefinition *strongholds =
+      reg.findStructureSet("minecraft:strongholds");
+  assert(strongholds != nullptr);
+
+  auto &st1 = flatGen.structureStateForSeed(111111LL);
+  auto &st2 = flatGen.structureStateForSeed(999999999LL);
+  const auto *rings1 = st1.getRingPositionsFor(*strongholds);
+  const auto *rings2 = st2.getRingPositionsFor(*strongholds);
+  assert(rings1 != nullptr && rings2 != nullptr && !rings1->empty());
+  assert(*rings1 == *rings2);
+
+  // Non-ring placement still depends on levelSeed.
+  const StructureSetDefinition *villages =
+      reg.findStructureSet("minecraft:villages");
+  assert(villages != nullptr);
+  assert(st1.levelSeed() == 111111LL && st2.levelSeed() == 999999999LL);
+  bool anyVillageDiff = false;
+  for (int cx = 0; cx < 128 && !anyVillageDiff; ++cx) {
+    for (int cz = 0; cz < 128 && !anyVillageDiff; ++cz) {
+      if (st1.isStructureChunk(*villages, cx, cz) !=
+          st2.isStructureChunk(*villages, cx, cz)) {
+        anyVillageDiff = true;
+      }
+    }
+  }
+  assert(anyVillageDiff);
+
+  // Decoration succeeds deterministically with WorldgenRandom stream.
+  ChunkGenerationPipeline pipe(flatGen, 4242LL);
+  BaseChunk &chunk = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Features);
+  assert(chunk.getBlockState(0, -64, 0).is(Blocks::BEDROCK));
+  assert(chunk.getBlockState(0, -61, 0).is(Blocks::GRASS_BLOCK));
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P0-6: Inline NoiseGeneratorSettings Compound NBT is parsed in full
+// -----------------------------------------------------------------------------
+void testInlineNoiseSettingsCompound(const WorldgenRegistries &reg) {
+  auto makeBlockTag = [](const char *name) {
+    return compoundTag({{"Name", nbt::Tag::makeString(name)}});
+  };
+  nbt::Tag routerTag = compoundTag({
+      {"barrier", nbt::Tag::makeDouble(0.0)},
+      {"fluid_level_floodedness", nbt::Tag::makeDouble(0.0)},
+      {"fluid_level_spread", nbt::Tag::makeDouble(0.0)},
+      {"lava", nbt::Tag::makeDouble(0.0)},
+      {"temperature", nbt::Tag::makeDouble(0.0)},
+      {"vegetation", nbt::Tag::makeDouble(0.0)},
+      {"continents", nbt::Tag::makeDouble(0.0)},
+      {"erosion", nbt::Tag::makeDouble(0.0)},
+      {"depth", nbt::Tag::makeDouble(0.0)},
+      {"ridges", nbt::Tag::makeDouble(0.0)},
+      {"preliminary_surface_level", nbt::Tag::makeDouble(64.0)},
+      {"final_density",
+       compoundTag({
+           {"type", nbt::Tag::makeString("minecraft:y_clamped_gradient")},
+           {"from_y", nbt::Tag::makeInt(0)},
+           {"to_y", nbt::Tag::makeInt(64)},
+           {"from_value", nbt::Tag::makeDouble(1.0)},
+           {"to_value", nbt::Tag::makeDouble(-1.0)},
+       })},
+      {"vein_toggle", nbt::Tag::makeDouble(0.0)},
+      {"vein_ridged", nbt::Tag::makeDouble(0.0)},
+      {"vein_gap", nbt::Tag::makeDouble(0.0)},
+  });
+
+  nbt::Tag inlineSettings = compoundTag({
+      {"noise",
+       compoundTag({
+           {"min_y", nbt::Tag::makeInt(0)},
+           {"height", nbt::Tag::makeInt(128)},
+           {"size_horizontal", nbt::Tag::makeInt(2)},
+           {"size_vertical", nbt::Tag::makeInt(1)},
+       })},
+      {"default_block", makeBlockTag("minecraft:deepslate")},
+      {"default_fluid", makeBlockTag("minecraft:lava")},
+      {"noise_router", std::move(routerTag)},
+      {"surface_rule",
+       compoundTag({
+           {"type", nbt::Tag::makeString("minecraft:condition")},
+           {"if_true",
+            compoundTag({
+                {"type", nbt::Tag::makeString("minecraft:stone_depth")},
+                {"offset", nbt::Tag::makeInt(0)},
+                {"add_surface_depth", nbt::Tag::makeByte(0)},
+                {"secondary_depth_range", nbt::Tag::makeInt(0)},
+                {"surface_type", nbt::Tag::makeString("floor")},
+            })},
+           {"then_run",
+            compoundTag({
+                {"type", nbt::Tag::makeString("minecraft:block")},
+                {"result_state", makeBlockTag("minecraft:gold_block")},
+            })},
+       })},
+      {"spawn_target", nbt::Tag::makeList(0)},
+      {"sea_level", nbt::Tag::makeInt(91)},
+      {"disable_mob_generation", nbt::Tag::makeByte(1)},
+      {"aquifers_enabled", nbt::Tag::makeByte(0)},
+      {"ore_veins_enabled", nbt::Tag::makeByte(0)},
+      {"legacy_random_source", nbt::Tag::makeByte(1)},
+  });
+
+  nbt::Tag genTag = compoundTag({
+      {"type", nbt::Tag::makeString("minecraft:noise")},
+      {"settings", std::move(inlineSettings)},
+      {"biome_source",
+       compoundTag({
+           {"type", nbt::Tag::makeString("minecraft:fixed")},
+           {"biome", nbt::Tag::makeString("minecraft:desert")},
+       })},
+  });
+
+  const auto specOpt = parseGeneratorCompound(genTag);
+  assert(specOpt.has_value());
+  assert(specOpt->noiseSettingsId.empty());
+  assert(specOpt->inlineNoiseSettingsTag.has_value());
+
+  DimensionTypeSpec dimType = overworldDimensionType();
+  dimType.minY = 0;
+  dimType.height = 128;
+  auto gen = createChunkGenerator(&reg, "minecraft:overworld", dimType, *specOpt,
+                                  false);
+  assert(gen != nullptr);
+  auto *noiseGen = dynamic_cast<NoiseBasedChunkGenerator *>(gen.get());
+  assert(noiseGen != nullptr);
+  assert(noiseGen->seaLevel() == 91);
+  assert(noiseGen->minY() == 0 && noiseGen->height() == 128);
+  assert(noiseGen->settings().sizeHorizontal == 2 &&
+         noiseGen->settings().sizeVertical == 1);
+  assert(noiseGen->settings().defaultBlockState.is(Blocks::DEEPSLATE));
+  assert(noiseGen->settings().defaultFluidState.is(Blocks::LAVA));
+  assert(!noiseGen->settings().aquifersEnabled);
+  assert(!noiseGen->settings().oreVeinsEnabled);
+  assert(noiseGen->settings().disableMobGeneration);
+  assert(noiseGen->settings().legacyRandomSource);
+
+  ChunkGenerationPipeline pipe(*noiseGen, 777LL);
+  BaseChunk &chunk = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Surface);
+  assert(chunk.getBlockState(4, 10, 4).is(Blocks::DEEPSLATE));
+  assert(chunk.getBlockState(4, 50, 4).is(Blocks::LAVA));
+  bool foundGoldSurface = false;
+  for (int y = 0; y < 64; ++y) {
+    if (chunk.getBlockState(4, y, 4).is(Blocks::GOLD_BLOCK)) {
+      foundGoldSurface = true;
+      break;
+    }
+  }
+  assert(foundGoldSurface);
+}
+
+// -----------------------------------------------------------------------------
+// S4A-P0-7: 3D `shift` density function is marked Y-dependent in dependsOnY
+// -----------------------------------------------------------------------------
+void testShift3DDependsOnY(const WorldgenRegistries &reg) {
+  auto shiftA = density_functions::shiftA("minecraft:offset");
+  auto shiftB = density_functions::shiftB("minecraft:offset");
+  auto shift3D = density_functions::shift("minecraft:offset");
+  assert(!density_functions::dependsOnY(shiftA.get()));
+  assert(!density_functions::dependsOnY(shiftB.get()));
+  assert(density_functions::dependsOnY(shift3D.get()));
+
+  // Verify a MultiNoiseBiomeSource using 3D `shift` in temperature varies across Y.
+  NoiseGeneratorSettings s =
+      makeSyntheticNoiseSettings(-64, 128, 63, false, false);
+  s.noiseRouter.temperature = shift3D;
+  auto biomes = std::make_shared<MultiNoiseBiomeSource>(
+      MultiNoiseBiomeSource::createFromList({
+          {ClimateParameterPoint::make(
+               ClimateParameter::span(-10.0f, 0.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f), 0.0f),
+           "minecraft:snowy_plains"},
+          {ClimateParameterPoint::make(
+               ClimateParameter::span(0.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f),
+               ClimateParameter::span(-10.0f, 10.0f), 0.0f),
+           "minecraft:desert"},
+      }));
+  NoiseBasedChunkGenerator gen(reg, s, biomes);
+  ChunkGenerationPipeline pipe(gen, 12345LL);
+  BaseChunk &chunk = pipe.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Biomes);
+  bool sawDifferentBiomesInColumn = false;
+  for (int qx = 0; qx < 4 && !sawDifferentBiomesInColumn; ++qx) {
+    for (int qz = 0; qz < 4 && !sawDifferentBiomesInColumn; ++qz) {
+      const std::string_view first = chunk.getNoiseBiome(qx, -16, qz);
+      for (int qy = -15; qy < 16; ++qy) {
+        if (chunk.getNoiseBiome(qx, qy, qz) != first) {
+          sawDifferentBiomesInColumn = true;
+          break;
+        }
+      }
+    }
+  }
+  assert(sawDifferentBiomesInColumn);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -710,6 +1144,12 @@ int main(int argc, char **argv) {
   testNoiseChunkCacheOnceAndPostDensityInterpolators(reg);
   testNoiseBasedChunkGeneratorHeightClamping(reg);
   testHighDimensionPoiAbove384();
+  testBlendingDataTagRoundTrip();
+  testBelowZeroRetrogenUpgrade(reg);
+  testStandaloneLightStageComputesRealLighting();
+  testSuperflatRingsAndDecoration(reg);
+  testInlineNoiseSettingsCompound(reg);
+  testShift3DDependsOnY(reg);
 
   std::cout << "batch1_worldgen_fixes_test passed\n";
   return 0;

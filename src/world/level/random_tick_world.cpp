@@ -602,16 +602,24 @@ void World::tickRandomTickingChunks() {
     if (!chunk || !chunk->loaded)
       continue;
     const Pos chunkOrigin{entry.x * 16, minY_, entry.z * 16};
-    // 对应 `ChunkMap.forEachBlockTickingChunk`（`ChunkMap.java:945-955`）与
+    // 对应 `ChunkMap.forEachBlockTickingChunk`（`ChunkMap.java:945-955`）、
+    // `ChunkMap.prepareTickingChunk`（`ChunkMap.java:674-688`）与
     // `DistanceManager.forEachEntityTickingChunk`（`DistanceManager.java:177-185`）：
-    // 随机刻与降水仅在已达到 ticking 状态且处于实体刻范围的区块上运行；
-    // 无观测器安装时保持离线单测的已加载区块回退。
-    if (observers_->blockTickPositionReady &&
-        !observers_->blockTickPositionReady(chunkOrigin))
-      continue;
-    if (observers_->entityTickPositionReady &&
-        !observers_->entityTickPositionReady(chunkOrigin))
-      continue;
+    // 托管模式下优先使用 `randomTickPositionReady`（仅要求模拟等级 <= 31 且
+    // ticking chunk 1 格邻居环就绪，不要求 2 格环或实体数据）；
+    // 离线单测仅安装 blockTickPositionReady / entityTickPositionReady 时沿用回退组合；
+    // 无观测器安装时保持已加载区块回退。
+    if (observers_->randomTickPositionReady) {
+      if (!observers_->randomTickPositionReady(chunkOrigin))
+        continue;
+    } else {
+      if (observers_->blockTickPositionReady &&
+          !observers_->blockTickPositionReady(chunkOrigin))
+        continue;
+      if (observers_->entityTickPositionReady &&
+          !observers_->entityTickPositionReady(chunkOrigin))
+        continue;
+    }
     // ServerLevel.tickChunk: iceandsnow runs per block-ticking chunk right
     // before that chunk's random block/fluid ticks.
     for (int i = 0; i < rules.randomTickSpeed; ++i) {

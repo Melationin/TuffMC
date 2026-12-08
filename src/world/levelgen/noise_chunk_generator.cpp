@@ -679,9 +679,28 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
                                                 std::int64_t worldSeed,
                                                 const WorldGenRegion *region,
                                                 bool requireTerrain) const {
+  const bool upgrading = chunk.isUpgrading();
+  const int genMinY =
+      upgrading ? std::max(chunk.minY(), chunk.generationMinY()) : chunk.minY();
+  const int genMaxY =
+      upgrading ? std::min(chunk.maxY(), chunk.generationMaxY()) : chunk.maxY();
+  const int clampedMinY = std::max(settings_.minY, genMinY);
+  const int clampedTop = std::min(settings_.minY + settings_.height, genMaxY);
+  const int clampedHeight = std::max(0, clampedTop - clampedMinY);
+
   auto *cached = static_cast<NoiseChunk *>(chunk.cachedNoiseChunkRaw());
-  if (cached != nullptr && (!requireTerrain || cached->isTerrainInitialized())) {
-    return *cached;
+  if (cached != nullptr) {
+    const bool heightMatches =
+        !upgrading ||
+        (cached->cellNoiseMinY() * cached->cellHeight() == clampedMinY &&
+         cached->cellCountY() * cached->cellHeight() == clampedHeight);
+    if (!heightMatches) {
+      chunk.setCachedNoiseChunkRaw(
+          BaseChunk::OpaqueUniquePtr(nullptr, +[](void *) {}));
+      cached = nullptr;
+    } else if (!requireTerrain || cached->isTerrainInitialized()) {
+      return *cached;
+    }
   }
 
   DensityNodePtr beardifierNode;
@@ -744,12 +763,25 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
     return *cached;
   }
 
-  std::unique_ptr<NoiseChunk> created =
-      requireTerrain
-          ? NoiseChunk::forChunk(chunk, rs, settings_, globalFluidPicker_,
-                                 std::move(beardifierNode), std::move(blender))
-          : NoiseChunk::forChunkBiomes(chunk, rs, settings_,
-                                       std::move(blender));
+  std::unique_ptr<NoiseChunk> created;
+  if (upgrading) {
+    const int cw = settings_.sizeHorizontal * 4;
+    const int cellCountXZ = 16 / cw;
+    created = std::make_unique<NoiseChunk>(
+        cellCountXZ, rs, chunk.pos().x * 16, chunk.pos().z * 16, clampedMinY,
+        clampedHeight, settings_.sizeHorizontal, settings_.sizeVertical,
+        settings_, requireTerrain ? globalFluidPicker_ : FluidPicker{},
+        requireTerrain ? std::move(beardifierNode) : DensityNodePtr{},
+        requireTerrain, /*isColumn=*/false, std::move(blender));
+  } else {
+    created = requireTerrain
+                  ? NoiseChunk::forChunk(chunk, rs, settings_,
+                                         globalFluidPicker_,
+                                         std::move(beardifierNode),
+                                         std::move(blender))
+                  : NoiseChunk::forChunkBiomes(chunk, rs, settings_,
+                                               std::move(blender));
+  }
   NoiseChunk *raw = created.release();
   chunk.setCachedNoiseChunkRaw(
       BaseChunk::OpaqueUniquePtr(raw, &deleteNoiseChunk));
@@ -764,6 +796,39 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
   const int quartMinZ = chunk.pos().z << 2;
   const int minSectionY = chunk.minSectionY();
 
+  const bool upgrading = chunk.isUpgrading();
+  const int genMinSec =
+      upgrading ? std::max(minSectionY, chunk.generationMinY() >> 4)
+                : minSectionY;
+  const int genMaxSecExcl =
+      upgrading ? std::min(minSectionY + sectionCount,
+                           (chunk.generationMaxY() + 15) >> 4)
+                : (minSectionY + sectionCount);
+  const int startSecIdx = std::max(0, genMinSec - minSectionY);
+  const int endSecIdx =
+      std::clamp(genMaxSecExcl - minSectionY, startSecIdx, sectionCount);
+  if (startSecIdx >= endSecIdx)
+    return;
+
+  const BiomeId lushCavesId =
+      upgrading ? internBiomeId("minecraft:lush_caves") : kDefaultBiomeId;
+  const BiomeId dripstoneCavesId =
+      upgrading ? internBiomeId("minecraft:dripstone_caves") : kDefaultBiomeId;
+  const BiomeId deepDarkId =
+      upgrading ? internBiomeId("minecraft:deep_dark") : kDefaultBiomeId;
+  // 对齐 Java 26.1 `BelowZeroRetrogen.getBiomeResolver` (lines 96-106)：
+  // 升级旧区块时仅保留 3 个地下洞穴群系，其余均继承原区块 quartY=0 处的既有群系。
+  auto applyRetrogenBiome = [&](int quartX, int quartZ,
+                                BiomeId candidate) -> BiomeId {
+    if (!upgrading)
+      return candidate;
+    if (candidate == lushCavesId || candidate == dripstoneCavesId ||
+        candidate == deepDarkId) {
+      return candidate;
+    }
+    return internBiomeId(chunk.getNoiseBiome(quartX, 0, quartZ));
+  };
+
   if (const auto *fbs =
           dynamic_cast<const FixedBiomeSource *>(biomeSource_.get())) {
     const ClimateSampler emptySampler{};
@@ -771,23 +836,27 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
         fbs->getNoiseBiomeId(0, 0, 0, emptySampler);
     std::shared_ptr<const Blender> fixedBlender =
         buildBlenderForRegion(&region, chunk.pos());
-    if (!fixedBlender || fixedBlender->isEmpty()) {
-      for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+    if (!upgrading && (!fixedBlender || fixedBlender->isEmpty())) {
+      for (int secIdx = startSecIdx; secIdx < endSecIdx; ++secIdx)
         chunk.biomeSections[static_cast<std::size_t>(secIdx)].fill(fixedBiomeId);
       return;
     }
-    for (int secIdx = 0; secIdx < sectionCount; ++secIdx) {
+    for (int secIdx = startSecIdx; secIdx < endSecIdx; ++secIdx) {
       auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
       const int quartMinY = (minSectionY + secIdx) << 2;
       for (int qx = 0; qx < 4; ++qx) {
         for (int qz = 0; qz < 4; ++qz) {
           for (int qy = 0; qy < 4; ++qy) {
-            if (auto blended = fixedBlender->blendBiome(
-                    quartMinX + qx, quartMinY + qy, quartMinZ + qz)) {
-              biomes.set(qx, qy, qz, internBiomeId(*blended));
-            } else {
-              biomes.set(qx, qy, qz, fixedBiomeId);
+            BiomeId resolved = fixedBiomeId;
+            if (fixedBlender && !fixedBlender->isEmpty()) {
+              if (auto blended = fixedBlender->blendBiome(
+                      quartMinX + qx, quartMinY + qy, quartMinZ + qz)) {
+                resolved = internBiomeId(*blended);
+              }
             }
+            biomes.set(qx, qy, qz,
+                       applyRetrogenBiome(quartMinX + qx, quartMinZ + qz,
+                                          resolved));
           }
         }
       }
@@ -806,14 +875,16 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
   if (const auto *mnbs =
           dynamic_cast<const MultiNoiseBiomeSource *>(biomeSource_.get())) {
     std::array<std::array<BiomeId, 64>, kSectionCapacity> secCells{};
-    const int cappedSections = std::min(sectionCount, kSectionCapacity);
+    const int cappedStart = std::min(startSecIdx, kSectionCapacity);
+    const int cappedEnd = std::min(endSecIdx, kSectionCapacity);
+    const int cappedRange = cappedEnd - cappedStart;
     for (int qx = 0; qx < 4; ++qx) {
       const int quartX = quartMinX + qx;
       const int blockX = quartX * 4;
       for (int qz = 0; qz < 4; ++qz) {
         const int quartZ = quartMinZ + qz;
         const int blockZ = quartZ * 4;
-        const int minBlockY = (minSectionY << 4);
+        const int minBlockY = ((minSectionY + cappedStart) << 4);
 
         const float baseT =
             ((yMask & (1u << 0u)) == 0 && sampler.temperature)
@@ -850,7 +921,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
             ClimateTargetPoint::make(baseT, baseH, baseC, baseE, baseD, baseW);
         if (yMask == 0) {
           const BiomeId bid = mnbs->getNoiseBiomeId(basePoint);
-          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+          for (int secIdx = cappedStart; secIdx < cappedEnd; ++secIdx) {
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
             const int quartMinY = (minSectionY + secIdx) << 2;
             for (int qy = 0; qy < 4; ++qy) {
@@ -860,7 +931,8 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
                         activeBlend->blendBiome(quartX, quartMinY + qy, quartZ))
                   resolved = internBiomeId(*blended);
               }
-              cells[BiomePaletteContainer::index(qx, qy, qz)] = resolved;
+              cells[BiomePaletteContainer::index(qx, qy, qz)] =
+                  applyRetrogenBiome(quartX, quartZ, resolved);
             }
           }
           continue;
@@ -872,9 +944,9 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
           std::array<std::int64_t, kMaxQuartsY> depths{};
           std::array<std::size_t, kMaxQuartsY> valueIndices{};
           const std::size_t totalQuarts =
-              static_cast<std::size_t>(cappedSections) * 4u;
+              static_cast<std::size_t>(cappedRange) * 4u;
           std::size_t q = 0;
-          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+          for (int secIdx = cappedStart; secIdx < cappedEnd; ++secIdx) {
             const int quartMinY = (minSectionY + secIdx) << 2;
             for (int qy = 0; qy < 4; ++qy) {
               const int blockY = (quartMinY + qy) * 4;
@@ -887,7 +959,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
                                                 totalQuarts,
                                                 valueIndices.data());
           q = 0;
-          for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+          for (int secIdx = cappedStart; secIdx < cappedEnd; ++secIdx) {
             auto &cells = secCells[static_cast<std::size_t>(secIdx)];
             const int quartMinY = (minSectionY + secIdx) << 2;
             for (int qy = 0; qy < 4; ++qy) {
@@ -897,13 +969,14 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
                         activeBlend->blendBiome(quartX, quartMinY + qy, quartZ))
                   resolved = internBiomeId(*blended);
               }
-              cells[BiomePaletteContainer::index(qx, qy, qz)] = resolved;
+              cells[BiomePaletteContainer::index(qx, qy, qz)] =
+                  applyRetrogenBiome(quartX, quartZ, resolved);
             }
           }
           continue;
         }
 
-        for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+        for (int secIdx = cappedStart; secIdx < cappedEnd; ++secIdx) {
           auto &cells = secCells[static_cast<std::size_t>(secIdx)];
           const int quartMinY = (minSectionY + secIdx) << 2;
           for (int qy = 0; qy < 4; ++qy) {
@@ -911,7 +984,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
               if (auto blended =
                       activeBlend->blendBiome(quartX, quartMinY + qy, quartZ)) {
                 cells[BiomePaletteContainer::index(qx, qy, qz)] =
-                    internBiomeId(*blended);
+                    applyRetrogenBiome(quartX, quartZ, internBiomeId(*blended));
                 continue;
               }
             }
@@ -936,13 +1009,13 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
               pt.weirdness = quantizeClimateCoord(static_cast<float>(
                   sampler.weirdness->compute(blockX, blockY, blockZ)));
             cells[BiomePaletteContainer::index(qx, qy, qz)] =
-                mnbs->getNoiseBiomeId(pt);
+                applyRetrogenBiome(quartX, quartZ, mnbs->getNoiseBiomeId(pt));
           }
         }
       }
     }
 
-    for (int secIdx = 0; secIdx < cappedSections; ++secIdx) {
+    for (int secIdx = cappedStart; secIdx < cappedEnd; ++secIdx) {
       chunk.biomeSections[static_cast<std::size_t>(secIdx)] =
           BiomePalettedContainer::fromValues(
               secCells[static_cast<std::size_t>(secIdx)]);
@@ -952,7 +1025,7 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
 
   for (int qx = 0; qx < 4; ++qx) {
     for (int qz = 0; qz < 4; ++qz) {
-      for (int secIdx = 0; secIdx < sectionCount; ++secIdx) {
+      for (int secIdx = startSecIdx; secIdx < endSecIdx; ++secIdx) {
         auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
         const int quartMinY = (minSectionY + secIdx) << 2;
         for (int qy = 0; qy < 4; ++qy) {
@@ -961,13 +1034,16 @@ void NoiseBasedChunkGenerator::createBiomes(WorldGenRegion &region,
             if (auto blended = activeBlend->blendBiome(
                     quartMinX + qx, quartMinY + qy, quartMinZ + qz)) {
               bid = internBiomeId(*blended);
-              biomes.set(qx, qy, qz, bid);
+              biomes.set(qx, qy, qz,
+                         applyRetrogenBiome(quartMinX + qx, quartMinZ + qz,
+                                            bid));
               continue;
             }
           }
           bid = biomeSource_->getNoiseBiomeId(quartMinX + qx, quartMinY + qy,
                                               quartMinZ + qz, sampler);
-          biomes.set(qx, qy, qz, bid);
+          biomes.set(qx, qy, qz,
+                     applyRetrogenBiome(quartMinX + qx, quartMinZ + qz, bid));
         }
       }
     }
@@ -1225,6 +1301,8 @@ void NoiseBasedChunkGenerator::fillFromNoise(WorldGenRegion &region,
                                              std::int64_t worldSeed) {
   RandomState &rs = randomStateForSeed(worldSeed);
   NoiseChunk &nc = getOrCreateNoiseChunk(chunk, rs, worldSeed, &region);
+  if (nc.cellCountY() <= 0)
+    return;
 
   nc.initializeForFirstCellX();
   const int cellWidth = nc.cellWidth();
@@ -1264,9 +1342,68 @@ void NoiseBasedChunkGenerator::buildSurface(WorldGenRegion &region,
       std::max(0, boundTop - boundMinY));
   if (clamped.height <= 0)
     return;
+
+  // 对齐 Java 26.1 `SurfaceSystem.buildSurface` (lines 91-100)：
+  // 扫描仍从顶层地表向下计算 `stoneAboveDepth` / `waterHeight`，但写回受
+  // `protoChunk.getHeightAccessorForGeneration()` 约束；升级旧区块时保护
+  // `[generationMinY, generationMaxY)` 之外（即 Y >= 0）的全部区段与后处理坐标。
+  struct ProtectedSectionBackup {
+    int secIdx = 0;
+    std::array<BlockState::Id, 4096> states{};
+    std::vector<std::int16_t> postProc;
+  };
+  std::vector<ProtectedSectionBackup> protectedSections;
+  const bool upgrading = chunk.isUpgrading();
+  if (upgrading) {
+    const int genMinY = chunk.generationMinY();
+    const int genMaxY = chunk.generationMaxY();
+    for (int s = 0; s < chunk.sectionCount(); ++s) {
+      const ProtoChunkSection &sec = chunk.section(s);
+      const int secMinY = sec.sectionY() << 4;
+      const int secMaxY = secMinY + 16;
+      if (secMaxY <= genMinY || secMinY >= genMaxY) {
+        ProtectedSectionBackup bak;
+        bak.secIdx = s;
+        for (int ly = 0; ly < 16; ++ly) {
+          for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+              bak.states[static_cast<std::size_t>((ly << 8) | (lz << 4) | lx)] =
+                  sec.getBlockState(lx, ly, lz).id();
+            }
+          }
+        }
+        bak.postProc = chunk.postProcessing()[static_cast<std::size_t>(s)];
+        protectedSections.push_back(std::move(bak));
+      }
+    }
+  }
+
   rs.surfaceSystem(settings_).buildSurface(
       rs, biomeManager, reader, registries_, settings_.legacyRandomSource,
       clamped.minY, clamped.height, chunk, nc, settings_.surfaceRule);
+
+  if (!protectedSections.empty()) {
+    bool anyRestored = false;
+    for (auto &bak : protectedSections) {
+      ProtoChunkSection &sec = chunk.section(bak.secIdx);
+      for (int ly = 0; ly < 16; ++ly) {
+        for (int lz = 0; lz < 16; ++lz) {
+          for (int lx = 0; lx < 16; ++lx) {
+            const BlockState::Id origId =
+                bak.states[static_cast<std::size_t>((ly << 8) | (lz << 4) | lx)];
+            if (sec.getBlockState(lx, ly, lz).id() != origId) {
+              sec.setBlockState(lx, ly, lz, BlockState::fromId(origId));
+              chunk.markColumnHeightmapsDirty(lx, lz);
+              anyRestored = true;
+            }
+          }
+        }
+      }
+      chunk.setPostProcessingSection(bak.secIdx, std::move(bak.postProc));
+    }
+    if (anyRestored)
+      chunk.flushDirtyHeightmaps();
+  }
 }
 
 std::size_t NoiseBasedChunkGenerator::CarverBiomeKeyHash::operator()(
@@ -1341,8 +1478,10 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       [this, &rs](int qx, int qy, int qz) -> std::string_view {
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
-  const int boundMinY = std::max(levelMinY_, chunk.minY());
-  const int boundTop = std::min(levelMinY_ + levelHeight_, chunk.maxY());
+  const int boundMinY = std::max({levelMinY_, chunk.minY(),
+                                  chunk.generationMinY()});
+  const int boundTop = std::min({levelMinY_ + levelHeight_, chunk.maxY(),
+                                 chunk.generationMaxY()});
   const ClampedHeightRange clamped = clampHeightRange(
       settings_.minY, settings_.height, boundMinY,
       std::max(0, boundTop - boundMinY));
@@ -1352,8 +1491,21 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
     return;
 
   CarvingMask oldChunkProtected(chunk.minY(), chunk.height());
-  const bool hasOldChunkProtection =
+  bool hasOldChunkProtection =
       buildOldChunksCarvingProtection(region, chunk, oldChunkProtected);
+  if (chunk.isUpgrading()) {
+    hasOldChunkProtection = true;
+    const int genMinY = chunk.generationMinY();
+    const int genMaxY = chunk.generationMaxY();
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
+          if (y < genMinY || y >= genMaxY)
+            oldChunkProtected.set(lx, y, lz);
+        }
+      }
+    }
+  }
   CarvingMask workingMask =
       hasOldChunkProtection ? CarvingMask(mask)
                             : CarvingMask(chunk.minY(), chunk.height());

@@ -7,6 +7,7 @@
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
+#include "tuff/world/levelgen/surface_rules.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,17 +37,413 @@ BlockState resolveFlatLayerBlockState(const FlatLayerInfo &layer) {
   return airState();
 }
 
+double numericTagToDouble(const nbt::Tag &v) noexcept {
+  return v.isInteger() ? static_cast<double>(v.asNumber()) : v.asReal();
+}
+
 std::optional<ClimateParameter> parseClimateParameterTag(const nbt::Tag &tag) {
   if (tag.isNumeric())
-    return ClimateParameter::point(static_cast<float>(tag.asReal()));
+    return ClimateParameter::point(static_cast<float>(numericTagToDouble(tag)));
   if (tag.isList() && tag.asList().size() == 2) {
     const auto &items = tag.asList();
     if (items[0].isNumeric() && items[1].isNumeric()) {
-      return ClimateParameter::span(static_cast<float>(items[0].asReal()),
-                                    static_cast<float>(items[1].asReal()));
+      return ClimateParameter::span(
+          static_cast<float>(numericTagToDouble(items[0])),
+          static_cast<float>(numericTagToDouble(items[1])));
+    }
+  }
+  if (tag.isCompound()) {
+    const nbt::Tag *minTag = tag.get("min");
+    const nbt::Tag *maxTag = tag.get("max");
+    if (minTag && maxTag && minTag->isNumeric() && maxTag->isNumeric()) {
+      return ClimateParameter::span(
+          static_cast<float>(numericTagToDouble(*minTag)),
+          static_cast<float>(numericTagToDouble(*maxTag)));
     }
   }
   return std::nullopt;
+}
+
+const nbt::Tag &requireCompoundField(const nbt::Tag &obj, const char *key,
+                                     std::string_view ctx) {
+  if (!obj.isCompound())
+    throw std::runtime_error("Expected compound in " + std::string(ctx));
+  const nbt::Tag *v = obj.get(key);
+  if (!v)
+    throw std::runtime_error("Missing required field '" + std::string(key) +
+                             "' in " + std::string(ctx));
+  return *v;
+}
+
+std::string requireStringTag(const nbt::Tag &v, std::string_view ctx) {
+  if (!v.isString())
+    throw std::runtime_error("Expected string in " + std::string(ctx));
+  return v.asString();
+}
+
+int requireIntTag(const nbt::Tag &v, std::string_view ctx) {
+  if (!v.isInteger())
+    throw std::runtime_error("Expected integer in " + std::string(ctx));
+  return static_cast<int>(v.asNumber());
+}
+
+double requireNumberTag(const nbt::Tag &v, std::string_view ctx) {
+  if (!v.isNumeric())
+    throw std::runtime_error("Expected number in " + std::string(ctx));
+  return numericTagToDouble(v);
+}
+
+bool requireBoolTag(const nbt::Tag &v, std::string_view ctx) {
+  if (!v.isInteger())
+    throw std::runtime_error("Expected boolean/byte in " + std::string(ctx));
+  return v.asNumber() != 0;
+}
+
+BlockState parseBlockStateTag(const nbt::Tag &tag, std::string_view ctx,
+                              std::string &outName) {
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected BlockState compound in " +
+                             std::string(ctx));
+  outName = normalizeDimensionId(
+      requireStringTag(requireCompoundField(tag, "Name", ctx), ctx));
+  if (!findBlockByName(outName))
+    throw std::runtime_error("Unknown block '" + outName + "' in " +
+                             std::string(ctx));
+  BlockState st(outName);
+  if (const nbt::Tag *props = tag.get("Properties");
+      props && props->isCompound()) {
+    for (const auto &[k, val] : props->asCompound()) {
+      if (k == "falling" && st.block().isLiquid() && !st.hasProperty(k))
+        continue;
+      st = st.with(k, requireStringTag(val, ctx));
+    }
+  }
+  return st;
+}
+
+VerticalAnchor parseVerticalAnchorTag(const nbt::Tag &tag,
+                                      std::string_view ctx) {
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected VerticalAnchor compound in " +
+                             std::string(ctx));
+  if (const nbt::Tag *x = tag.get("absolute"))
+    return VerticalAnchor::absolute(requireIntTag(*x, ctx));
+  if (const nbt::Tag *x = tag.get("above_bottom"))
+    return VerticalAnchor::aboveBottom(requireIntTag(*x, ctx));
+  if (const nbt::Tag *x = tag.get("below_top"))
+    return VerticalAnchor::belowTop(requireIntTag(*x, ctx));
+  throw std::runtime_error("Unknown VerticalAnchor in " + std::string(ctx));
+}
+
+SurfaceConditionSourcePtr parseSurfaceConditionTag(const nbt::Tag &tag,
+                                                   std::string_view ctx) {
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected SurfaceCondition compound in " +
+                             std::string(ctx));
+  const std::string type = normalizeDimensionId(
+      requireStringTag(requireCompoundField(tag, "type", ctx), ctx));
+  if (type == "minecraft:biome") {
+    const nbt::Tag &arr = requireCompoundField(tag, "biome_is", ctx);
+    if (!arr.isList())
+      throw std::runtime_error("Expected biome_is list in " + std::string(ctx));
+    std::vector<std::string> biomes;
+    biomes.reserve(arr.asList().size());
+    for (const nbt::Tag &el : arr.asList())
+      biomes.push_back(normalizeDimensionId(requireStringTag(el, ctx)));
+    return surface_rules::biome(std::move(biomes));
+  }
+  if (type == "minecraft:noise_threshold") {
+    return surface_rules::noiseThreshold(
+        normalizeDimensionId(
+            requireStringTag(requireCompoundField(tag, "noise", ctx), ctx)),
+        requireNumberTag(requireCompoundField(tag, "min_threshold", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "max_threshold", ctx), ctx));
+  }
+  if (type == "minecraft:vertical_gradient") {
+    return surface_rules::verticalGradient(
+        normalizeDimensionId(requireStringTag(
+            requireCompoundField(tag, "random_name", ctx), ctx)),
+        parseVerticalAnchorTag(
+            requireCompoundField(tag, "true_at_and_below", ctx), ctx),
+        parseVerticalAnchorTag(
+            requireCompoundField(tag, "false_at_and_above", ctx), ctx));
+  }
+  if (type == "minecraft:y_above") {
+    return surface_rules::yAbove(
+        parseVerticalAnchorTag(requireCompoundField(tag, "anchor", ctx), ctx),
+        requireIntTag(
+            requireCompoundField(tag, "surface_depth_multiplier", ctx), ctx),
+        requireBoolTag(requireCompoundField(tag, "add_stone_depth", ctx), ctx));
+  }
+  if (type == "minecraft:water") {
+    return surface_rules::water(
+        requireIntTag(requireCompoundField(tag, "offset", ctx), ctx),
+        requireIntTag(
+            requireCompoundField(tag, "surface_depth_multiplier", ctx), ctx),
+        requireBoolTag(requireCompoundField(tag, "add_stone_depth", ctx), ctx));
+  }
+  if (type == "minecraft:temperature")
+    return surface_rules::temperature();
+  if (type == "minecraft:steep")
+    return surface_rules::steep();
+  if (type == "minecraft:hole")
+    return surface_rules::hole();
+  if (type == "minecraft:above_preliminary_surface")
+    return surface_rules::abovePreliminarySurface();
+  if (type == "minecraft:stone_depth") {
+    const std::string surfaceType =
+        requireStringTag(requireCompoundField(tag, "surface_type", ctx), ctx);
+    return surface_rules::stoneDepth(
+        requireIntTag(requireCompoundField(tag, "offset", ctx), ctx),
+        requireBoolTag(requireCompoundField(tag, "add_surface_depth", ctx),
+                       ctx),
+        requireIntTag(requireCompoundField(tag, "secondary_depth_range", ctx),
+                      ctx),
+        surfaceType == "ceiling");
+  }
+  if (type == "minecraft:not") {
+    return surface_rules::invert(parseSurfaceConditionTag(
+        requireCompoundField(tag, "invert", ctx), ctx));
+  }
+  throw std::runtime_error("Unsupported surface condition type '" + type +
+                           "' in " + std::string(ctx));
+}
+
+SurfaceRuleSourcePtr parseSurfaceRuleTag(const nbt::Tag &tag,
+                                         std::string_view ctx) {
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected SurfaceRule compound in " +
+                             std::string(ctx));
+  const std::string type = normalizeDimensionId(
+      requireStringTag(requireCompoundField(tag, "type", ctx), ctx));
+  if (type == "minecraft:bandlands")
+    return surface_rules::bandlands();
+  if (type == "minecraft:block") {
+    std::string unusedName;
+    return surface_rules::block(parseBlockStateTag(
+        requireCompoundField(tag, "result_state", ctx), ctx, unusedName));
+  }
+  if (type == "minecraft:sequence") {
+    const nbt::Tag &seq = requireCompoundField(tag, "sequence", ctx);
+    if (!seq.isList())
+      throw std::runtime_error("Expected sequence list in " + std::string(ctx));
+    std::vector<SurfaceRuleSourcePtr> rules;
+    rules.reserve(seq.asList().size());
+    for (const nbt::Tag &el : seq.asList())
+      rules.push_back(parseSurfaceRuleTag(el, ctx));
+    return surface_rules::sequence(std::move(rules));
+  }
+  if (type == "minecraft:condition") {
+    return surface_rules::condition(
+        parseSurfaceConditionTag(requireCompoundField(tag, "if_true", ctx),
+                                 ctx),
+        parseSurfaceRuleTag(requireCompoundField(tag, "then_run", ctx), ctx));
+  }
+  throw std::runtime_error("Unsupported surface rule type '" + type + "' in " +
+                           std::string(ctx));
+}
+
+DensityNodePtr parseDensityFunctionTag(const nbt::Tag &tag,
+                                       const WorldgenRegistries &registries,
+                                       const std::string &ctx);
+
+CubicSplinePtr parseSplineTag(const nbt::Tag &tag,
+                              const WorldgenRegistries &registries,
+                              const std::string &ctx) {
+  if (tag.isNumeric())
+    return CubicSpline::constant(static_cast<float>(numericTagToDouble(tag)));
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected spline compound or number in " + ctx);
+  DensityNodePtr coord = parseDensityFunctionTag(
+      requireCompoundField(tag, "coordinate", ctx), registries,
+      ctx + ".coordinate");
+  const nbt::Tag &ptsTag = requireCompoundField(tag, "points", ctx);
+  if (!ptsTag.isList())
+    throw std::runtime_error("Expected points list in spline " + ctx);
+  std::vector<float> locations;
+  std::vector<CubicSplinePtr> values;
+  std::vector<float> derivatives;
+  locations.reserve(ptsTag.asList().size());
+  values.reserve(ptsTag.asList().size());
+  derivatives.reserve(ptsTag.asList().size());
+  for (const nbt::Tag &pt : ptsTag.asList()) {
+    if (!pt.isCompound())
+      throw std::runtime_error("Expected spline point compound in " + ctx);
+    locations.push_back(static_cast<float>(
+        requireNumberTag(requireCompoundField(pt, "location", ctx), ctx)));
+    values.push_back(parseSplineTag(requireCompoundField(pt, "value", ctx),
+                                    registries, ctx + ".point.value"));
+    derivatives.push_back(static_cast<float>(
+        requireNumberTag(requireCompoundField(pt, "derivative", ctx), ctx)));
+  }
+  return CubicSpline::multipoint(std::move(coord), std::move(locations),
+                                 std::move(values), std::move(derivatives));
+}
+
+DensityNodePtr parseDensityFunctionTag(const nbt::Tag &tag,
+                                       const WorldgenRegistries &registries,
+                                       const std::string &ctx) {
+  if (tag.isNumeric())
+    return density_functions::constant(numericTagToDouble(tag));
+  if (tag.isString()) {
+    const std::string refId = normalizeDimensionId(tag.asStringView());
+    const DensityNodePtr *found = registries.findDensityFunction(refId);
+    if (!found || !*found) {
+      throw std::runtime_error("Unknown density_function reference '" + refId +
+                               "' in " + ctx);
+    }
+    return *found;
+  }
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected DensityFunction tag in " + ctx);
+
+  const std::string type = normalizeDimensionId(
+      requireStringTag(requireCompoundField(tag, "type", ctx), ctx));
+  auto sub = [&](const char *key) {
+    return parseDensityFunctionTag(requireCompoundField(tag, key, ctx),
+                                   registries, ctx + "." + key);
+  };
+  if (type == "minecraft:constant") {
+    return density_functions::constant(
+        requireNumberTag(requireCompoundField(tag, "argument", ctx), ctx));
+  }
+  if (type == "minecraft:abs")
+    return density_functions::mapped(MappedOp::Abs, sub("argument"));
+  if (type == "minecraft:square")
+    return density_functions::mapped(MappedOp::Square, sub("argument"));
+  if (type == "minecraft:cube")
+    return density_functions::mapped(MappedOp::Cube, sub("argument"));
+  if (type == "minecraft:half_negative")
+    return density_functions::mapped(MappedOp::HalfNegative, sub("argument"));
+  if (type == "minecraft:quarter_negative")
+    return density_functions::mapped(MappedOp::QuarterNegative,
+                                     sub("argument"));
+  if (type == "minecraft:invert")
+    return density_functions::mapped(MappedOp::Invert, sub("argument"));
+  if (type == "minecraft:squeeze")
+    return density_functions::mapped(MappedOp::Squeeze, sub("argument"));
+  if (type == "minecraft:clamp") {
+    return density_functions::clamp(
+        sub("input"),
+        requireNumberTag(requireCompoundField(tag, "min", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "max", ctx), ctx));
+  }
+  if (type == "minecraft:add") {
+    return density_functions::twoArg(TwoArgOp::Add, sub("argument1"),
+                                     sub("argument2"));
+  }
+  if (type == "minecraft:mul") {
+    return density_functions::twoArg(TwoArgOp::Mul, sub("argument1"),
+                                     sub("argument2"));
+  }
+  if (type == "minecraft:min") {
+    return density_functions::twoArg(TwoArgOp::Min, sub("argument1"),
+                                     sub("argument2"));
+  }
+  if (type == "minecraft:max") {
+    return density_functions::twoArg(TwoArgOp::Max, sub("argument1"),
+                                     sub("argument2"));
+  }
+  if (type == "minecraft:y_clamped_gradient") {
+    return density_functions::yClampedGradient(
+        requireIntTag(requireCompoundField(tag, "from_y", ctx), ctx),
+        requireIntTag(requireCompoundField(tag, "to_y", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "from_value", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "to_value", ctx), ctx));
+  }
+  if (type == "minecraft:range_choice") {
+    return density_functions::rangeChoice(
+        sub("input"),
+        requireNumberTag(requireCompoundField(tag, "min_inclusive", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "max_exclusive", ctx), ctx),
+        sub("when_in_range"), sub("when_out_of_range"));
+  }
+  if (type == "minecraft:noise") {
+    return density_functions::noise(
+        normalizeDimensionId(
+            requireStringTag(requireCompoundField(tag, "noise", ctx), ctx)),
+        requireNumberTag(requireCompoundField(tag, "xz_scale", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "y_scale", ctx), ctx));
+  }
+  if (type == "minecraft:shifted_noise") {
+    return density_functions::shiftedNoise(
+        sub("shift_x"), sub("shift_y"), sub("shift_z"),
+        requireNumberTag(requireCompoundField(tag, "xz_scale", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "y_scale", ctx), ctx),
+        normalizeDimensionId(
+            requireStringTag(requireCompoundField(tag, "noise", ctx), ctx)));
+  }
+  if (type == "minecraft:shift_a") {
+    return density_functions::shiftA(normalizeDimensionId(
+        requireStringTag(requireCompoundField(tag, "argument", ctx), ctx)));
+  }
+  if (type == "minecraft:shift_b") {
+    return density_functions::shiftB(normalizeDimensionId(
+        requireStringTag(requireCompoundField(tag, "argument", ctx), ctx)));
+  }
+  if (type == "minecraft:shift") {
+    return density_functions::shift(normalizeDimensionId(
+        requireStringTag(requireCompoundField(tag, "argument", ctx), ctx)));
+  }
+  if (type == "minecraft:weird_scaled_sampler") {
+    const std::string mapperName = requireStringTag(
+        requireCompoundField(tag, "rarity_value_mapper", ctx), ctx);
+    RarityMapperKind kind = RarityMapperKind::Type1;
+    if (mapperName == "type_1")
+      kind = RarityMapperKind::Type1;
+    else if (mapperName == "type_2")
+      kind = RarityMapperKind::Type2;
+    else
+      throw std::runtime_error("Unknown rarity_value_mapper '" + mapperName +
+                               "' in " + ctx);
+    return density_functions::weirdScaledSampler(
+        sub("input"),
+        normalizeDimensionId(
+            requireStringTag(requireCompoundField(tag, "noise", ctx), ctx)),
+        kind);
+  }
+  if (type == "minecraft:old_blended_noise") {
+    return density_functions::oldBlendedNoise(
+        requireNumberTag(requireCompoundField(tag, "xz_scale", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "y_scale", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "xz_factor", ctx), ctx),
+        requireNumberTag(requireCompoundField(tag, "y_factor", ctx), ctx),
+        requireNumberTag(
+            requireCompoundField(tag, "smear_scale_multiplier", ctx), ctx));
+  }
+  if (type == "minecraft:spline") {
+    return density_functions::spline(parseSplineTag(
+        requireCompoundField(tag, "spline", ctx), registries, ctx + ".spline"));
+  }
+  if (type == "minecraft:end_islands")
+    return density_functions::endIslands(0);
+  if (type == "minecraft:find_top_surface") {
+    return density_functions::findTopSurface(
+        sub("density"), sub("upper_bound"),
+        requireIntTag(requireCompoundField(tag, "lower_bound", ctx), ctx),
+        requireIntTag(requireCompoundField(tag, "cell_height", ctx), ctx));
+  }
+  if (type == "minecraft:blend_alpha")
+    return density_functions::blendAlpha();
+  if (type == "minecraft:blend_offset")
+    return density_functions::blendOffset();
+  if (type == "minecraft:blend_density")
+    return density_functions::blendDensity(sub("argument"));
+  if (type == "minecraft:beardifier")
+    return density_functions::beardifier();
+  if (type == "minecraft:interpolated")
+    return density_functions::marker(MarkerKind::Interpolated, sub("argument"));
+  if (type == "minecraft:flat_cache")
+    return density_functions::marker(MarkerKind::FlatCache, sub("argument"));
+  if (type == "minecraft:cache_2d")
+    return density_functions::marker(MarkerKind::Cache2D, sub("argument"));
+  if (type == "minecraft:cache_once")
+    return density_functions::marker(MarkerKind::CacheOnce, sub("argument"));
+  if (type == "minecraft:cache_all_in_cell")
+    return density_functions::marker(MarkerKind::CacheAllInCell,
+                                     sub("argument"));
+  throw std::runtime_error("Unsupported DensityFunction type '" + type +
+                           "' in " + ctx);
 }
 
 std::optional<ClimateParameterPoint>
@@ -70,8 +467,9 @@ parseClimateParameterPointTag(const nbt::Tag &tag) {
   auto wp = parseClimateParameterTag(*w);
   if (!tp || !hp || !cp || !ep || !dp || !wp)
     return std::nullopt;
-  return ClimateParameterPoint::make(*tp, *hp, *cp, *ep, *dp, *wp,
-                                     static_cast<float>(o->asReal()));
+  return ClimateParameterPoint::make(
+      *tp, *hp, *cp, *ep, *dp, *wp,
+      static_cast<float>(numericTagToDouble(*o)));
 }
 
 std::string normalizePathKey(const std::filesystem::path &worldDir) {
@@ -215,6 +613,36 @@ int FlatLevelSource::getSpawnHeight(int levelMinY,
          std::min(levelHeight, static_cast<int>(fillNoiseLayers_.size()));
 }
 
+ChunkGeneratorStructureState &
+FlatLevelSource::structureStateForSeed(std::int64_t worldSeed) const {
+  {
+    std::lock_guard<std::mutex> lock(structureStateMutex_);
+    if (auto it = structureStates_.find(worldSeed);
+        it != structureStates_.end()) {
+      return *it->second;
+    }
+  }
+  if (!helperGen_ || !registries_) {
+    throw std::runtime_error(
+        "FlatLevelSource::structureStateForSeed requires WorldgenRegistries");
+  }
+  // 对齐 Java 26.1 `FlatLevelSource.createState` ->
+  // `ChunkGeneratorStructureState.createForFlat(..., levelSeed, 0L, ...)`：
+  // 要塞同心圆环使用固定种子 0，非同心圆结构仍使用 worldSeed。
+  RandomState &rs = helperGen_->randomStateForSeed(worldSeed);
+  std::lock_guard<std::mutex> lock(structureStateMutex_);
+  if (auto it = structureStates_.find(worldSeed);
+      it != structureStates_.end()) {
+    return *it->second;
+  }
+  auto st = std::make_unique<ChunkGeneratorStructureState>(
+      worldSeed, /*concentricRingsSeed=*/0LL, *registries_, *biomeSource_,
+      rs.sampler(), /*includeConcentricRings=*/true);
+  ChunkGeneratorStructureState &ref = *st;
+  structureStates_.emplace(worldSeed, std::move(st));
+  return ref;
+}
+
 std::shared_ptr<const FlatLevelSource::StructureStartsMap>
 FlatLevelSource::structureStartsAt(ChunkTicketPos chunkPos,
                                    std::int64_t worldSeed) const {
@@ -236,8 +664,7 @@ FlatLevelSource::structureStartsAt(ChunkTicketPos chunkPos,
       return it->second;
   }
 
-  ChunkGeneratorStructureState &structState =
-      helperGen_->structureStateForSeed(worldSeed);
+  ChunkGeneratorStructureState &structState = structureStateForSeed(worldSeed);
   RandomState &rs = helperGen_->randomStateForSeed(worldSeed);
 
   StructureStartsMap computed;
@@ -378,8 +805,37 @@ void FlatLevelSource::createBiomes(WorldGenRegion &region, ProtoChunk &chunk,
   (void)region;
   (void)worldSeed;
   const int sectionCount = chunk.sectionCount();
-  for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
-    chunk.biomes(secIdx, chunk.defaultBiome()).fill(settings_.biomeId);
+  if (!chunk.isUpgrading()) {
+    for (int secIdx = 0; secIdx < sectionCount; ++secIdx)
+      chunk.biomes(secIdx, chunk.defaultBiome()).fill(settings_.biomeId);
+    return;
+  }
+  const int minSectionY = chunk.minSectionY();
+  const int genMinSec = std::max(minSectionY, chunk.generationMinY() >> 4);
+  const int genMaxSecExcl =
+      std::min(minSectionY + sectionCount, (chunk.generationMaxY() + 15) >> 4);
+  const int startSecIdx = std::max(0, genMinSec - minSectionY);
+  const int endSecIdx =
+      std::clamp(genMaxSecExcl - minSectionY, startSecIdx, sectionCount);
+  const bool retained =
+      BelowZeroRetrogen::isRetainedRetrogenBiome(settings_.biomeId);
+  const BiomeId flatBiomeId = internBiomeId(settings_.biomeId);
+  const int quartMinX = chunk.pos().x << 2;
+  const int quartMinZ = chunk.pos().z << 2;
+  for (int secIdx = startSecIdx; secIdx < endSecIdx; ++secIdx) {
+    auto biomes = chunk.biomes(secIdx, chunk.defaultBiome());
+    for (int qx = 0; qx < 4; ++qx) {
+      for (int qz = 0; qz < 4; ++qz) {
+        const BiomeId resolved =
+            retained ? flatBiomeId
+                     : internBiomeId(
+                           chunk.getNoiseBiome(quartMinX + qx, 0,
+                                               quartMinZ + qz));
+        for (int qy = 0; qy < 4; ++qy)
+          biomes.set(qx, qy, qz, resolved);
+      }
+    }
+  }
 }
 
 void FlatLevelSource::fillFromNoise(WorldGenRegion &region, ProtoChunk &chunk,
@@ -393,12 +849,16 @@ void FlatLevelSource::fillFromNoise(WorldGenRegion &region, ProtoChunk &chunk,
       std::min(chunk.height(), static_cast<int>(fillNoiseLayers_.size()));
   const int baseX = chunk.pos().x << 4;
   const int baseZ = chunk.pos().z << 4;
+  const int genMinY = chunk.generationMinY();
+  const int genMaxY = chunk.generationMaxY();
   for (int layerIdx = 0; layerIdx < limit; ++layerIdx) {
     const std::optional<BlockState> &state =
         fillNoiseLayers_[static_cast<std::size_t>(layerIdx)];
     if (!state.has_value())
       continue;
     const int y = chunk.minY() + layerIdx;
+    if (y < genMinY || y >= genMaxY)
+      continue;
     for (int lx = 0; lx < 16; ++lx) {
       for (int lz = 0; lz < 16; ++lz)
         chunk.setBlockState(baseX + lx, y, baseZ + lz, *state);
@@ -431,7 +891,9 @@ void FlatLevelSource::applyBiomeDecoration(WorldGenRegion &region,
   const int boundTop = std::min(levelMinY_ + levelHeight_, chunk.maxY());
   if (boundTop > boundMinY) {
     if (helperGen_ && registries_) {
-      XoroshiroRandomSource rng(worldSeed);
+      // 对齐 Java 26.1 `ChunkGenerator.applyBiomeDecoration` (lines 330-331)：
+      // 必须使用 `WorldgenRandom` 包装 `XoroshiroRandomSource`，不可直接用裸 `XoroshiroRandomSource`。
+      WorldgenRandom rng = WorldgenRandom::xoroshiro(0);
       const std::int64_t decorationSeed =
           worldgen_random::setDecorationSeed(rng, worldSeed, bx0, bz0);
       const BoundingBox writableArea(bx0, boundMinY, bz0, bx0 + 15,
@@ -710,6 +1172,86 @@ std::optional<BiomeSourceSpec> parseBiomeSourceCompound(const nbt::Tag &tag) {
   return std::nullopt;
 }
 
+NoiseGeneratorSettings
+parseNoiseGeneratorSettingsTag(const nbt::Tag &tag,
+                               const WorldgenRegistries &registries,
+                               std::string_view ctx) {
+  if (!tag.isCompound())
+    throw std::runtime_error("Expected NoiseGeneratorSettings compound in " +
+                             std::string(ctx));
+  const std::string ctxStr(ctx);
+  NoiseGeneratorSettings s;
+  s.id = ctxStr;
+
+  const nbt::Tag &noiseCfg = requireCompoundField(tag, "noise", ctx);
+  s.minY = requireIntTag(requireCompoundField(noiseCfg, "min_y", ctx), ctx);
+  s.height = requireIntTag(requireCompoundField(noiseCfg, "height", ctx), ctx);
+  s.sizeHorizontal =
+      requireIntTag(requireCompoundField(noiseCfg, "size_horizontal", ctx), ctx);
+  s.sizeVertical =
+      requireIntTag(requireCompoundField(noiseCfg, "size_vertical", ctx), ctx);
+  if ((s.minY % 16) != 0 || (s.height % 16) != 0 || s.height < 0 ||
+      s.sizeHorizontal < 1 || s.sizeHorizontal > 4 || s.sizeVertical < 1 ||
+      s.sizeVertical > 4) {
+    throw std::runtime_error("Invalid NoiseSettings bounds in " + ctxStr);
+  }
+
+  s.defaultBlockState = parseBlockStateTag(
+      requireCompoundField(tag, "default_block", ctx),
+      ctxStr + ".default_block", s.defaultBlockName);
+  s.defaultFluidState = parseBlockStateTag(
+      requireCompoundField(tag, "default_fluid", ctx),
+      ctxStr + ".default_fluid", s.defaultFluidName);
+
+  s.seaLevel = requireIntTag(requireCompoundField(tag, "sea_level", ctx), ctx);
+  s.disableMobGeneration = requireBoolTag(
+      requireCompoundField(tag, "disable_mob_generation", ctx), ctx);
+  s.aquifersEnabled =
+      requireBoolTag(requireCompoundField(tag, "aquifers_enabled", ctx), ctx);
+  s.oreVeinsEnabled =
+      requireBoolTag(requireCompoundField(tag, "ore_veins_enabled", ctx), ctx);
+  s.legacyRandomSource = requireBoolTag(
+      requireCompoundField(tag, "legacy_random_source", ctx), ctx);
+
+  const nbt::Tag &routerTag = requireCompoundField(tag, "noise_router", ctx);
+  auto routerField = [&](const char *key) {
+    return parseDensityFunctionTag(requireCompoundField(routerTag, key, ctx),
+                                   registries, ctxStr + ".noise_router." + key);
+  };
+  s.noiseRouter = NoiseRouter{
+      .barrierNoise = routerField("barrier"),
+      .fluidLevelFloodednessNoise = routerField("fluid_level_floodedness"),
+      .fluidLevelSpreadNoise = routerField("fluid_level_spread"),
+      .lavaNoise = routerField("lava"),
+      .temperature = routerField("temperature"),
+      .vegetation = routerField("vegetation"),
+      .continents = routerField("continents"),
+      .erosion = routerField("erosion"),
+      .depth = routerField("depth"),
+      .ridges = routerField("ridges"),
+      .preliminarySurfaceLevel = routerField("preliminary_surface_level"),
+      .finalDensity = routerField("final_density"),
+      .veinToggle = routerField("vein_toggle"),
+      .veinRidged = routerField("vein_ridged"),
+      .veinGap = routerField("vein_gap"),
+  };
+
+  s.surfaceRule = parseSurfaceRuleTag(
+      requireCompoundField(tag, "surface_rule", ctx), ctxStr + ".surface_rule");
+
+  const nbt::Tag &spawnTargetTag =
+      requireCompoundField(tag, "spawn_target", ctx);
+  if (!spawnTargetTag.isList())
+    throw std::runtime_error("Expected spawn_target list in " + ctxStr);
+  for (const nbt::Tag &el : spawnTargetTag.asList()) {
+    auto pt = parseClimateParameterPointTag(el);
+    if (!pt)
+      throw std::runtime_error("Invalid spawn_target entry in " + ctxStr);
+    s.spawnTarget.push_back(*pt);
+  }
+  return s;
+}
+
 std::optional<LevelStemGeneratorSpec>
 parseGeneratorCompound(const nbt::Tag &tag) {
   if (!tag.isCompound())
@@ -721,10 +1263,14 @@ parseGeneratorCompound(const nbt::Tag &tag) {
   LevelStemGeneratorSpec spec;
   spec.type = normalizeDimensionId(typeTag->asStringView());
   if (spec.type == "minecraft:noise") {
-    if (const nbt::Tag *settingsTag = tag.get("settings");
-        settingsTag && settingsTag->isString() &&
-        !settingsTag->asStringView().empty()) {
-      spec.noiseSettingsId = normalizeDimensionId(settingsTag->asStringView());
+    if (const nbt::Tag *settingsTag = tag.get("settings")) {
+      if (settingsTag->isString() && !settingsTag->asStringView().empty()) {
+        spec.noiseSettingsId = normalizeDimensionId(settingsTag->asStringView());
+      } else if (settingsTag->isCompound()) {
+        spec.inlineNoiseSettingsTag = *settingsTag;
+      } else {
+        return std::nullopt;
+      }
     }
     if (const nbt::Tag *bsTag = tag.get("biome_source"))
       spec.biomeSource = parseBiomeSourceCompound(*bsTag);
@@ -843,12 +1389,26 @@ std::shared_ptr<ChunkGenerator> createChunkGenerator(
   if (genType == "minecraft:noise") {
     if (!registries)
       return nullptr;
-    const std::string settingsId = spec.noiseSettingsId.empty()
-                                       ? defaultNoiseSettingsId(dimensionId)
-                                       : normalizeDimensionId(spec.noiseSettingsId);
     std::shared_ptr<const BiomeSource> biomeSource;
     if (spec.biomeSource.has_value())
       biomeSource = createBiomeSource(*spec.biomeSource);
+    if (spec.inlineNoiseSettingsTag.has_value()) {
+      if (!biomeSource)
+        biomeSource = defaultBiomeSourceForId(dimensionId);
+      NoiseGeneratorSettings parsed = parseNoiseGeneratorSettingsTag(
+          *spec.inlineNoiseSettingsTag, *registries,
+          std::string(dimensionId) + ".settings");
+      auto gen = std::make_shared<NoiseBasedChunkGenerator>(
+          *registries, std::move(parsed), std::move(biomeSource), type.minY,
+          type.height);
+      gen->setSpawnContext(SpawnContext{true, type.hasCeiling, gen->seaLevel(),
+                                        type.hasSkyLight});
+      gen->setGenerateStructuresEnabled(generateFeatures);
+      return gen;
+    }
+    const std::string settingsId = spec.noiseSettingsId.empty()
+                                       ? defaultNoiseSettingsId(dimensionId)
+                                       : normalizeDimensionId(spec.noiseSettingsId);
     if (!biomeSource) {
       biomeSource = defaultBiomeSourceForId(
           spec.noiseSettingsId.empty() ? dimensionId : settingsId);

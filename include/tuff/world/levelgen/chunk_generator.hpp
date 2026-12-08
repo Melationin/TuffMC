@@ -284,6 +284,7 @@ public:
                           RawChunkStore *diskStore = nullptr,
                           World *residentWorld = nullptr,
                           std::shared_ptr<const WorldTagBundle> tags = {});
+  ~ChunkGenerationPipeline();
 
   // 确保目标区块达到 `targetStatus`（若已在更高阶段则直接返回）。
   // 使用 `LOADING_PYRAMID` 当区块已在磁盘处于较后阶段时可跳过前面已固化的邻域递归。
@@ -305,6 +306,8 @@ private:
   BaseChunk &getOrLoadChunk(ChunkTicketPos pos);
   void advanceOneStep(ChunkTicketPos pos, BaseChunk &chunk,
                       const ChunkStep &step, bool fromLoadedProto);
+  void lightProtoChunkWithPipelineService(WorldGenRegion &region,
+                                          ProtoChunk &proto);
 
   ChunkGenerator &generator_;
   std::int64_t worldSeed_ = 0;
@@ -314,6 +317,10 @@ private:
   std::map<ChunkTicketPos, std::shared_ptr<BaseChunk>> chunks_;
   std::map<ChunkTicketPos, bool> startedLoadedFromStore_;
   Stats stats_;
+  std::unique_ptr<LightService> ownedLightService_;
+  int ownedLightMinSection_ = 0;
+  int ownedLightSectionCount_ = 0;
+  bool ownedLightSkyEnabled_ = true;
 };
 
 // 执行单个 `ChunkStatusId` 的生成步骤并在完成时原子推进 `proto.persistedStatus()`。

@@ -345,6 +345,27 @@ void atomicReplaceFile(const std::filesystem::path &tempPath,
   syncDirectory(targetPath.parent_path());
 }
 
+bool fileMatchesBytes(const std::filesystem::path &path,
+                      const std::vector<std::uint8_t> &expected) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec)
+    return false;
+  const auto sz = std::filesystem::file_size(path, ec);
+  if (ec || sz != expected.size())
+    return false;
+  if (expected.empty())
+    return true;
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  std::vector<std::uint8_t> existing(expected.size());
+  in.read(reinterpret_cast<char *>(existing.data()),
+          static_cast<std::streamsize>(existing.size()));
+  if (!in || static_cast<std::size_t>(in.gcount()) != existing.size())
+    return false;
+  return existing == expected;
+}
+
 void applyFilePayloadEntry(const std::filesystem::path &worldDir,
                            const AtomicJournalFileEntry &entry) {
   const std::filesystem::path rel = validateRelativeSubPath(entry.relativePath);
@@ -355,6 +376,18 @@ void applyFilePayloadEntry(const std::filesystem::path &worldDir,
   const std::filesystem::path temp =
       target.parent_path() /
       (target.filename().string() + ".wal_tmp");
+
+  // Idempotent journal replay (Java 26.1 LevelStorageSource.java:628-636,
+  // Util.java:829-845): if target already matches the staged payload bytes
+  // (e.g. crash occurred after replacing level.dat but before removing the
+  // journal), skip overwriting target_old so the pre-commit backup is preserved.
+  if (fileMatchesBytes(target, entry.bytes)) {
+    std::error_code ignored;
+    std::filesystem::remove(temp, ignored);
+    syncExistingFile(target);
+    return;
+  }
+
   writeAndSyncBytesToFile(temp, entry.bytes);
 
   if (entry.keepOldBackup && std::filesystem::exists(target)) {

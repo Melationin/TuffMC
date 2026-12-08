@@ -2553,12 +2553,12 @@ bool dependsOnYImpl(const DensityNode *node,
   case DensityNodeKind::Constant:
   case DensityNodeKind::ShiftA:
   case DensityNodeKind::ShiftB:
-  case DensityNodeKind::Shift:
   case DensityNodeKind::BlendAlpha:
   case DensityNodeKind::BlendOffset:
   case DensityNodeKind::Beardifier:
     res = false;
     break;
+  case DensityNodeKind::Shift:
   case DensityNodeKind::YClampedGradient:
   case DensityNodeKind::OldBlendedNoise:
   case DensityNodeKind::EndIslands:

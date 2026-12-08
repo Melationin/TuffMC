@@ -55,14 +55,20 @@ int readNibbleLight(const CompactLightLayer &layer, Pos pos) {
 template <class ChunkPtr>
 std::optional<int> readWorldBrightness(const LightService *lightService,
                                        ChunkPtr chunk, Pos pos, int cx, int cz,
-                                       int minY, int maxY, bool blockOnly) {
+                                       int minY, int maxY, bool blockOnly,
+                                       bool hasSkyLight) {
   if (!chunk)
     return std::nullopt;
   if (lightService) {
     const auto blockView =
         lightService->latestLayerChunk(LightLayer::Block, cx, cz);
     if (blockView) {
-      if (blockOnly) {
+      // Matches LevelLightEngine.getRawBrightness (LevelLightEngine.java:148-152):
+      // when skylight is disabled (skyEngine == null, e.g. Nether/End), sky light
+      // is 0 and live block light is returned directly without waiting for a sky layer.
+      const bool useSkyLight =
+          !blockOnly && hasSkyLight && lightService->skyLightEnabled();
+      if (!useSkyLight) {
         if (pos.y >= maxY || pos.y < minY)
           return 0;
         return blockView->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
@@ -83,8 +89,9 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
     }
   }
   if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
+    const bool useSkyLight = !blockOnly && hasSkyLight;
     if (pos.y >= maxY)
-      return blockOnly ? 0 : 15;
+      return useSkyLight ? 15 : 0;
     if (pos.y < minY)
       return 0;
     const int syRel = (pos.y >> 4) - (minY >> 4);
@@ -98,7 +105,7 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
     const PersistedLightSection &sec =
         chunk->persistedLight->sections[static_cast<std::size_t>(secIdx)];
     const int block = readNibbleLight(sec.blockLight, pos);
-    if (blockOnly)
+    if (!useSkyLight)
       return block;
     return std::max(block, readNibbleLight(sec.skyLight, pos));
   }
@@ -112,20 +119,29 @@ template <class ChunkPtr>
 std::optional<int> readWorldLayerBrightness(const LightService *lightService,
                                             ChunkPtr chunk, Pos pos, int cx,
                                             int cz, int minY, int maxY,
-                                            LightLayer layer) {
+                                            LightLayer layer,
+                                            bool hasSkyLight) {
   if (!chunk)
     return std::nullopt;
   if (lightService) {
-    const auto view = lightService->latestLayerChunk(layer, cx, cz);
-    if (view) {
-      if (pos.y >= maxY)
-        return layer == LightLayer::Sky && view->skyLightEnabled ? 15 : 0;
-      if (pos.y < minY)
+    if (layer == LightLayer::Sky &&
+        (!hasSkyLight || !lightService->skyLightEnabled())) {
+      if (lightService->latestLayerChunk(LightLayer::Block, cx, cz))
         return 0;
-      return view->lightValue(layer, pos.x, pos.y, pos.z);
+    } else {
+      const auto view = lightService->latestLayerChunk(layer, cx, cz);
+      if (view) {
+        if (pos.y >= maxY)
+          return layer == LightLayer::Sky && view->skyLightEnabled ? 15 : 0;
+        if (pos.y < minY)
+          return 0;
+        return view->lightValue(layer, pos.x, pos.y, pos.z);
+      }
     }
   }
   if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
+    if (layer == LightLayer::Sky && !hasSkyLight)
+      return 0;
     if (pos.y >= maxY)
       return layer == LightLayer::Sky ? 15 : 0;
     if (pos.y < minY)
@@ -194,21 +210,22 @@ std::optional<int> World::rawBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
   return readWorldBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx, cz,
-                             minY_, maxY_, false);
+                             minY_, maxY_, false, dimension_.hasSkyLight);
 }
 
 std::optional<int> World::blockBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
   return readWorldBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx, cz,
-                             minY_, maxY_, true);
+                             minY_, maxY_, true, dimension_.hasSkyLight);
 }
 
 std::optional<int> World::skyBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
   return readWorldLayerBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx,
-                                  cz, minY_, maxY_, LightLayer::Sky);
+                                  cz, minY_, maxY_, LightLayer::Sky,
+                                  dimension_.hasSkyLight);
 }
 
 int World::maxLocalRawBrightness(Pos pos, int skyDarkening) const {
@@ -479,14 +496,19 @@ void World::tickChunks() {
         if (!entry.chunk || !entry.chunk->loaded)
           continue;
         const Pos chunkOrigin{entry.x * 16, minY_, entry.z * 16};
-        if (observers_->blockTickPositionReady &&
-            !observers_->blockTickPositionReady(chunkOrigin))
-          continue;
-        if (!observers_->entityTickPositionReady ||
-            observers_->entityTickPositionReady(chunkOrigin)) {
-          if (random.nextInt(100000) == 0) {
-            tickThunderAtChunk(entry.x, entry.z);
-          }
+        if (observers_->randomTickPositionReady) {
+          if (!observers_->randomTickPositionReady(chunkOrigin))
+            continue;
+        } else {
+          if (observers_->blockTickPositionReady &&
+              !observers_->blockTickPositionReady(chunkOrigin))
+            continue;
+          if (observers_->entityTickPositionReady &&
+              !observers_->entityTickPositionReady(chunkOrigin))
+            continue;
+        }
+        if (random.nextInt(100000) == 0) {
+          tickThunderAtChunk(entry.x, entry.z);
         }
       }
     }
@@ -578,30 +600,47 @@ void World::tick(bool runsNormally) {
     syncSkyAndMoonFromTime(true);
     if (worldBorder_)
       worldBorder_->tick();
-    if (!scheduledFunctions.empty()) {
-      std::vector<ScheduledFunction> due;
-      std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
-        if (entry.triggerTime <= time_) {
-          due.push_back(entry);
-          return true;
-        }
-        return false;
-      });
-      if (!due.empty()) {
-        std::sort(due.begin(), due.end(),
-                  [](const ScheduledFunction &a, const ScheduledFunction &b) {
-                    if (a.triggerTime != b.triggerTime)
-                      return a.triggerTime < b.triggerTime;
-                    return a.sequentialId < b.sequentialId;
-                  });
-        for (const ScheduledFunction &entry : due) {
-          if (observers_ && observers_->functionExecutor) {
-            observers_->functionExecutor(*this, entry.id, entry.isTag);
-          } else {
-            command::executeWorldFunction(*this, entry.id, entry.isTag);
+    // 对应 ServerLevel.tickTime -> server.getScheduledEvents().tick(server, time)
+    // （ServerLevel.java:465-473, TimerQueue.java:51-63）：
+    // 按 (triggerTime, sequentialId) 逐条弹出到期事件并立即执行，允许回调内重入 /schedule。
+    auto drainScheduledQueue = [&](std::vector<ScheduledFunction> &queue,
+                                   bool *dirtyFlag) {
+      while (!queue.empty()) {
+        auto best = queue.end();
+        for (auto it = queue.begin(); it != queue.end(); ++it) {
+          if (it->triggerTime > time_)
+            continue;
+          if (best == queue.end() || it->triggerTime < best->triggerTime ||
+              (it->triggerTime == best->triggerTime &&
+               it->sequentialId < best->sequentialId)) {
+            best = it;
           }
         }
+        if (best == queue.end())
+          break;
+        ScheduledFunction entry = std::move(*best);
+        queue.erase(best);
+        if (dirtyFlag)
+          *dirtyFlag = true;
+        const std::string_view execId =
+            !entry.callbackId.empty()
+                ? std::string_view(entry.callbackId)
+                : (entry.isTag && entry.id.starts_with('#')
+                       ? std::string_view(entry.id).substr(1)
+                       : std::string_view(entry.id));
+        if (observers_ && observers_->functionExecutor) {
+          observers_->functionExecutor(*this, execId, entry.isTag);
+        } else {
+          command::executeWorldFunction(*this, execId, entry.isTag);
+        }
       }
+    };
+    if (sharedScheduledFunctions_ && ownsScheduledFunctionTick_) {
+      drainScheduledQueue(sharedScheduledFunctions_->events,
+                          &sharedScheduledFunctions_->dirty);
+    }
+    if (!scheduledFunctions.empty()) {
+      drainScheduledQueue(scheduledFunctions, nullptr);
     }
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled

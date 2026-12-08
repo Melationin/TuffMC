@@ -325,28 +325,127 @@ void World::sendTitle(const TitleBroadcast &title) {
   observers_->titleObserver(title);
 }
 
+namespace {
+
+std::string normalizeScheduleEventId(std::string_view id, bool isTag) {
+  if (isTag) {
+    const std::string_view clean = id.starts_with('#') ? id.substr(1) : id;
+    return "#" + normalizeCommandResourceId(clean);
+  }
+  return normalizeCommandResourceId(id);
+}
+
+} // namespace
+
+void ScheduledFunctionQueue::schedule(std::string id, std::int64_t triggerTime,
+                                      bool isTag, bool replace,
+                                      std::string callbackId) {
+  std::string normalized = normalizeScheduleEventId(id, isTag);
+  std::string normalizedCallback =
+      callbackId.empty()
+          ? (isTag && normalized.starts_with('#') ? normalized.substr(1)
+                                                  : normalized)
+          : normalizeCommandResourceId(callbackId);
+  if (replace) {
+    const auto removed =
+        std::erase_if(events, [&](const ScheduledFunction &entry) {
+          return entry.id == normalized;
+        });
+    if (removed > 0)
+      dirty = true;
+  }
+  // Matches TimerQueue.schedule (TimerQueue.java:65-73): deduplicate identical (id, time).
+  const bool duplicate = std::any_of(
+      events.begin(), events.end(), [&](const ScheduledFunction &entry) {
+        return entry.id == normalized && entry.triggerTime == triggerTime;
+      });
+  if (!duplicate) {
+    events.push_back(ScheduledFunction{std::move(normalized), triggerTime,
+                                       nextSequentialId++, isTag,
+                                       std::move(normalizedCallback)});
+    dirty = true;
+  }
+}
+
+int ScheduledFunctionQueue::clear(std::string_view id) {
+  const std::string normalized =
+      id.starts_with('#')
+          ? ("#" + normalizeCommandResourceId(id.substr(1)))
+          : normalizeCommandResourceId(id);
+  const auto removed =
+      std::erase_if(events, [&](const ScheduledFunction &entry) {
+        return entry.id == id || entry.id == normalized;
+      });
+  if (removed > 0)
+    dirty = true;
+  return static_cast<int>(removed);
+}
+
+void ScheduledFunctionQueue::load(std::vector<ScheduledFunction> loaded) {
+  events.clear();
+  nextSequentialId = 1;
+  events.reserve(loaded.size());
+  for (ScheduledFunction &fn : loaded) {
+    const std::string eventId =
+        fn.id.empty() ? normalizeScheduleEventId(fn.callbackId, fn.isTag)
+                      : fn.id;
+    const std::string cbId =
+        fn.callbackId.empty()
+            ? (fn.isTag && eventId.starts_with('#')
+                   ? normalizeCommandResourceId(
+                         std::string_view(eventId).substr(1))
+                   : normalizeCommandResourceId(eventId))
+            : normalizeCommandResourceId(fn.callbackId);
+    const bool duplicate = std::any_of(
+        events.begin(), events.end(), [&](const ScheduledFunction &existing) {
+          return existing.id == eventId &&
+                 existing.triggerTime == fn.triggerTime;
+        });
+    if (!duplicate) {
+      events.push_back(ScheduledFunction{eventId, fn.triggerTime,
+                                         nextSequentialId++, fn.isTag, cbId});
+    }
+  }
+  dirty = false;
+}
+
 void World::scheduleFunction(std::string id, std::int64_t triggerTime,
                              bool isTag, bool replace) {
-  std::string normalized = isTag && id.starts_with('#')
-                               ? ("#" + normalizeCommandResourceId(id.substr(1)))
-                               : normalizeCommandResourceId(id);
+  if (sharedScheduledFunctions_) {
+    sharedScheduledFunctions_->schedule(std::move(id), triggerTime, isTag,
+                                        replace);
+    return;
+  }
+  std::string normalized = normalizeScheduleEventId(id, isTag);
+  std::string callbackId =
+      (isTag && normalized.starts_with('#')) ? normalized.substr(1) : normalized;
   if (replace) {
     std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
       return entry.id == normalized;
     });
   }
-  scheduledFunctions.push_back(ScheduledFunction{
-      std::move(normalized), triggerTime, nextScheduledFunctionSeq_++, isTag});
+  const bool duplicate = std::any_of(
+      scheduledFunctions.begin(), scheduledFunctions.end(),
+      [&](const ScheduledFunction &entry) {
+        return entry.id == normalized && entry.triggerTime == triggerTime;
+      });
+  if (!duplicate) {
+    scheduledFunctions.push_back(ScheduledFunction{
+        std::move(normalized), triggerTime, nextScheduledFunctionSeq_++, isTag,
+        std::move(callbackId)});
+  }
 }
 
 int World::clearScheduledFunction(std::string_view id) {
+  if (sharedScheduledFunctions_)
+    return sharedScheduledFunctions_->clear(id);
   const std::string normalized =
       id.starts_with('#')
           ? ("#" + normalizeCommandResourceId(id.substr(1)))
           : normalizeCommandResourceId(id);
   const auto before = scheduledFunctions.size();
   std::erase_if(scheduledFunctions, [&](const ScheduledFunction &entry) {
-    return entry.id == normalized;
+    return entry.id == id || entry.id == normalized;
   });
   return static_cast<int>(before - scheduledFunctions.size());
 }
@@ -565,7 +664,9 @@ World::World(World &&other) noexcept
       scoreboard_(std::move(other.scoreboard_)),
       advancements_(std::move(other.advancements_)),
       defaultAdvancementsSeeded_(other.defaultAdvancementsSeeded_),
-      nextScheduledFunctionSeq_(other.nextScheduledFunctionSeq_) {
+      nextScheduledFunctionSeq_(other.nextScheduledFunctionSeq_),
+      sharedScheduledFunctions_(std::move(other.sharedScheduledFunctions_)),
+      ownsScheduledFunctionTick_(other.ownsScheduledFunctionTick_) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
   if (entityManager_)
@@ -1331,9 +1432,11 @@ int World::getBrightness(Pos pos, int skyDarken) const {
   if (const auto view = lightService_->latestLayerChunk(
           LightLayer::Block, chunkIndex(pos.x), chunkIndex(pos.z)))
     block = view->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
-  if (const auto view = lightService_->latestLayerChunk(
-          LightLayer::Sky, chunkIndex(pos.x), chunkIndex(pos.z)))
-    sky = view->lightValue(LightLayer::Sky, pos.x, pos.y, pos.z);
+  if (dimension_.hasSkyLight && lightService_->skyLightEnabled()) {
+    if (const auto view = lightService_->latestLayerChunk(
+            LightLayer::Sky, chunkIndex(pos.x), chunkIndex(pos.z)))
+      sky = view->lightValue(LightLayer::Sky, pos.x, pos.y, pos.z);
+  }
   sky = std::max(0, sky - std::max(0, skyDarken));
   return std::max(block, sky);
 }

@@ -2165,8 +2165,11 @@ bool placeTemplateCore(std::string_view templateId,
     if (!clipBounds.isInside(worldPos.x, worldPos.y, worldPos.z))
       continue;
 
+    // 对齐 Java 26.1 `StructureTemplate.processBlockInfos` (lines 440-461)：
+    // 模板块在经过 JigsawReplacementProcessor 与全部 StructureProcessor 时
+    // 保持原始（未镜像、未旋转）方块状态，待全部处理器完成后再于放置阶段
+    // 统一施加 `mirror` 与 `rotation`（`StructureTemplate.placeInWorld:285`）。
     StructureBlockInfo orig = b;
-    orig.state = transformBlockState(orig.state, mirror, rotation);
     originals.push_back(orig);
 
     StructureBlockInfo proc = orig;
@@ -2230,7 +2233,7 @@ bool placeTemplateCore(std::string_view templateId,
     const auto &info = processed[i];
     if (!clipBounds.isInside(info.pos.x, info.pos.y, info.pos.z))
       continue;
-    BlockState targetState = info.state;
+    BlockState targetState = transformBlockState(info.state, mirror, rotation);
     if (liquidSettings == LiquidSettings::ApplyWaterlogging &&
         targetState.hasProperty("waterlogged")) {
       const FluidState prevFluid =

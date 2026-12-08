@@ -111,6 +111,7 @@ struct DecodedChunk {
   std::vector<nbt::Tag> blockEntities;
   std::vector<nbt::Tag> entities;
   std::optional<nbt::Tag> structuresTag;
+  std::optional<nbt::Tag> blendingDataTag;
   nbt::RootTag root;
 };
 

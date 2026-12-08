@@ -118,6 +118,7 @@ struct ChunkTickReadiness {
   int simulationLevel = ticket_levels::SimulationTrackerMax;
   bool blockTicking = false;
   bool entityTicking = false;
+  bool randomTicking = false;
   bool entityDataReady = false;
   std::string limitation;
 };

@@ -228,6 +228,11 @@ void WorldChunkManager::installWorldCallbacks() {
     auto found = readiness_.find(key);
     return found != readiness_.end() && found->second.entityTicking;
   };
+  world_.observers().randomTickPositionReady = [this](Pos pos) {
+    const ChunkTicketPos key{pos.x >> 4, pos.z >> 4};
+    auto found = readiness_.find(key);
+    return found != readiness_.end() && found->second.randomTicking;
+  };
   world_.observers().managedLightPublishedObserver = [this](int chunkX, int chunkZ) {
     recordLightPublished(chunkX, chunkZ);
   };
@@ -259,6 +264,7 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.observers().blockTickPositionReady = {};
   world_.observers().blockEventPositionReady = {};
   world_.observers().entityTickPositionReady = {};
+  world_.observers().randomTickPositionReady = {};
   world_.observers().managedLightPublishedObserver = {};
   world_.observers().enderPearlTicketObserver = {};
   world_.observers().dragonTicketObserver = {};
@@ -272,7 +278,9 @@ void WorldChunkManager::initializeCallbacks() {
       world_.observers().blockEntityMutationObserver ||
       world_.observers().managedEntityMutationObserver || world_.observers().blockTickPositionReady ||
       world_.observers().blockEventPositionReady ||
-      world_.observers().entityTickPositionReady || world_.observers().managedLightPublishedObserver)
+      world_.observers().entityTickPositionReady ||
+      world_.observers().randomTickPositionReady ||
+      world_.observers().managedLightPublishedObserver)
     throw std::logic_error("World already has a managed chunk owner");
 }
 

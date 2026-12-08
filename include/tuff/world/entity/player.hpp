@@ -270,6 +270,7 @@ public:
   std::optional<Pos> respawnPos;
   std::string respawnDimensionId = "minecraft:overworld";
   float respawnYaw = 0.0f;
+  float respawnPitch = 0.0f;
   bool seenCredits = false;
   bool wonGame = false;
   int sleepCounter = 0;

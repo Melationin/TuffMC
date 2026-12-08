@@ -11,6 +11,8 @@
 #include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/storage/world_layout.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -293,8 +295,8 @@ void testPre118ChunkUpgradeAndDecode(const std::filesystem::path &scratch) {
           "pre-1.16 heightmap repacked from 36 longs to 37 longs");
   const auto unpackedHm = unpackNonSpanningForTest(
       decoded.heightmaps.at(HeightmapType::WorldSurfaceWG), 256, 9);
-  require(unpackedHm[0] == 72 && unpackedHm[255] == 81,
-          "repacked heightmap column values preserved");
+  require(unpackedHm[0] == 72 + 64 && unpackedHm[255] == 81 + 64,
+          "repacked Overworld heightmap column values shifted by +64 for minY=-64");
   require(decoded.blockTicks.size() == 1 &&
               decoded.blockTicks[0].id == "minecraft:stone" &&
               decoded.fluidTicks.size() == 1 &&
@@ -678,6 +680,286 @@ void testAtomicJournalMultiRegionAndCrashes(const std::filesystem::path &scratch
                   "minecraft:dirt" &&
               loadWorldMetadata(corruptDir).gameTime == 100,
           "corrupted WAL replay rejection must never corrupt region files");
+
+  // 5. S4C-P0-7: Crash AFTER replacing level.dat but BEFORE journal cleanup ->
+  // recover() must NOT overwrite level.dat_old with the already-applied level.dat!
+  const auto replayBackupDir = scratch / "wal-replay-preserves-level-old";
+  writeSeedState(replayBackupDir, "minecraft:stone", "minecraft:dirt", 100);
+  // Advance once so level.dat=150 and level.dat_old=100.
+  {
+    const auto midMeta = makeModernWorldMetadata(150, 12345);
+    saveWorldMetadata(replayBackupDir, midMeta);
+  }
+  {
+    AtomicJournal j(replayBackupDir);
+    const auto newMeta = makeModernWorldMetadata(250, 12345);
+    j.stageFile("level.dat",
+                nbt::compress(nbt::writeRoot(newMeta.levelRoot), 15 + 16),
+                /*keepOldBackup=*/true);
+    j.stageRegionChunk("region", 0, 0,
+                       nbt::writeRoot(makeModernChunkRoot(
+                           0, 0, "minecraft:redstone_block")),
+                       35);
+    AtomicJournalCommitOptions opts;
+    opts.faultPoint = AtomicJournalFaultPoint::AfterPartialApply;
+    opts.faultAfterApplyCount = 1;
+    require(!j.commit(opts),
+            "AfterPartialApply(1) halts right after replacing level.dat");
+  }
+  auto readGameTimeOf = [](const std::filesystem::path &datPath) -> std::int64_t {
+    const auto doc = saved_data::readGzipNbt(datPath);
+    require(doc.has_value() && doc->value.isCompound(),
+            "read level dat file for gameTime check");
+    return doc->value.get("Data")->get("Time")->asNumber();
+  };
+  require(readGameTimeOf(replayBackupDir / "level.dat") == 250 &&
+              readGameTimeOf(replayBackupDir / "level.dat_old") == 150,
+          "before replay: level.dat=250 and level.dat_old=150");
+  const auto replayReport = AtomicJournal::recover(replayBackupDir);
+  require(replayReport.action == AtomicJournalRecoveryAction::ReplayedCommitted,
+          "recover() replays committed journal");
+  require(readGameTimeOf(replayBackupDir / "level.dat") == 250 &&
+              readGameTimeOf(replayBackupDir / "level.dat_old") == 150 &&
+              readChunkSec4PaletteName(replayBackupDir / "region", 0, 0) ==
+                  "minecraft:redstone_block",
+          "S4C-P0-7: replay preserves pre-commit level.dat_old (150) intact");
+}
+
+void testHeightmapUpgradeDimensionsAndClamping() {
+  auto packNonSpanning9 = [](const std::vector<std::int32_t> &vals) {
+    std::vector<std::int64_t> out(37, 0);
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+      const std::size_t word = i / 7;
+      const unsigned int shift = static_cast<unsigned int>((i % 7) * 9);
+      out[word] = static_cast<std::int64_t>(
+          static_cast<std::uint64_t>(out[word]) |
+          ((static_cast<std::uint64_t>(vals[i]) & 511ULL) << shift));
+    }
+    return out;
+  };
+  auto makePre2842Chunk = [&](std::size_t biomeCount) {
+    std::vector<std::int32_t> hm(256, 65);
+    hm[0] = 0;
+    hm[1] = 65;
+    hm[2] = 500;
+    hm[255] = 255;
+
+    nbt::Tag level = nbt::Tag::makeCompound();
+    level.put("xPos", nbt::Tag::makeInt(0));
+    level.put("zPos", nbt::Tag::makeInt(0));
+    level.put("Status", nbt::Tag::makeString("full"));
+    nbt::Tag heightmaps = nbt::Tag::makeCompound();
+    heightmaps.put("WORLD_SURFACE", nbt::Tag::makeLongArray(packNonSpanning9(hm)));
+    heightmaps.put("MOTION_BLOCKING", nbt::Tag::makeLongArray(packNonSpanning9(hm)));
+    level.put("Heightmaps", std::move(heightmaps));
+    level.put("Biomes",
+              nbt::Tag::makeIntArray(std::vector<std::int32_t>(biomeCount, 1)));
+    level.put("Sections", nbt::Tag::makeList(10));
+
+    nbt::RootTag doc;
+    doc.value = nbt::Tag::makeCompound();
+    doc.value.put("DataVersion", nbt::Tag::makeInt(2730));
+    doc.value.put("Level", std::move(level));
+    return doc;
+  };
+
+  auto extractHm = [](const nbt::RootTag &doc, std::string_view key) {
+    const auto &longs = doc.value.get("Heightmaps")->get(key)->asLongs();
+    std::vector<std::uint64_t> words(longs.begin(), longs.end());
+    return unpackNonSpanningForTest(words, 256, 9);
+  };
+
+  // 1. Overworld pre-2842 chunk: nonzero +64, 0 stays 0, 500 clamps to 511, yPos=-4.
+  {
+    auto ow = makePre2842Chunk(1024);
+    require(DataFixer::upgradeChunkNbt(ow, "minecraft:overworld"),
+            "Overworld pre-2842 chunk upgraded");
+    require(ow.value.get("yPos")->asNumber() == -4,
+            "Overworld upgraded chunk yPos == -4");
+    const auto ws = extractHm(ow, "WORLD_SURFACE");
+    const auto mb = extractHm(ow, "MOTION_BLOCKING");
+    require(ws[0] == 0 && ws[1] == 129 && ws[2] == 511 && ws[255] == 319,
+            "S4C-P0-3: Overworld WORLD_SURFACE shifted +64 with 0 kept and 511 clamped");
+    require(mb[0] == 0 && mb[1] == 129 && mb[2] == 511 && mb[255] == 319,
+            "S4C-P0-3: Overworld MOTION_BLOCKING shifted +64");
+  }
+
+  // 2. Nether pre-2842 chunk: heightmaps NOT shifted, yPos=0.
+  {
+    auto nether = makePre2842Chunk(1024);
+    require(DataFixer::upgradeChunkNbt(nether, "minecraft:the_nether"),
+            "Nether pre-2842 chunk upgraded");
+    require(nether.value.get("yPos")->asNumber() == 0,
+            "Nether upgraded chunk yPos == 0");
+    const auto ws = extractHm(nether, "WORLD_SURFACE");
+    require(ws[0] == 0 && ws[1] == 65 && ws[2] == 500 && ws[255] == 255,
+            "S4C-P0-3: Nether heightmaps must NOT be shifted by +64");
+  }
+
+  // 3. Pre-2842 Overworld chunk already at increased height (1536 biomes): NOT shifted.
+  {
+    auto tallOw = makePre2842Chunk(1536);
+    require(DataFixer::upgradeChunkNbt(tallOw, "minecraft:overworld"),
+            "increased-height Overworld chunk upgraded");
+    const auto ws = extractHm(tallOw, "WORLD_SURFACE");
+    require(ws[0] == 0 && ws[1] == 65 && ws[2] == 500 && ws[255] == 255,
+            "S4C-P0-3: already increased-height chunk heightmaps must NOT be double-shifted");
+  }
+}
+
+void testScheduledEventsCodecAndWorldUpgraderClockMigration(
+    const std::filesystem::path &scratch) {
+  // 1. Direct scheduled_events.dat codec round-trip (S4C-P0-2)
+  const auto codecDir = scratch / "scheduled-events-codec";
+  std::filesystem::create_directories(codecDir);
+  {
+    std::vector<ScheduledEventEntry> loaded;
+    std::string err;
+    require(loadScheduledEventsFile(codecDir, loaded, &err) && loaded.empty() &&
+                err.empty(),
+            "missing scheduled_events.dat returns true with empty list");
+
+    const std::vector<ScheduledEventEntry> input{
+        {"tick_fn", 1200, "minecraft:function", "test:run_step"},
+        {"tick_tag", 2400, "minecraft:function_tag", "test:daily_hooks"},
+    };
+    require(saveScheduledEventsFile(codecDir, input, &err) && err.empty(),
+            "saveScheduledEventsFile succeeds");
+
+    // Verify exact 26.1 TimerQueue SavedData NBT schema on disk.
+    const auto rawDoc = saved_data::readGzipNbt(
+        codecDir / "data" / "minecraft" / "scheduled_events.dat");
+    require(rawDoc.has_value() && rawDoc->value.isCompound() &&
+                rawDoc->value.get("DataVersion")->asNumber() == 4786,
+            "scheduled_events.dat DataVersion == 4786");
+    const nbt::Tag *eventsList = rawDoc->value.get("data")->get("events");
+    require(eventsList && eventsList->isList() && eventsList->asList().size() == 2,
+            "scheduled_events.dat has data.events list of 2 entries");
+    const nbt::Tag &ev0 = eventsList->asList()[0];
+    require(ev0.get("id")->asStringView() == "tick_fn" &&
+                ev0.get("trigger_time")->asNumber() == 1200 &&
+                ev0.get("callback")->get("type")->asStringView() ==
+                    "minecraft:function" &&
+                ev0.get("callback")->get("id")->asStringView() == "test:run_step",
+            "scheduled_events.dat uses exact 26.1 TimerQueue snake_case schema");
+
+    require(loadScheduledEventsFile(codecDir, loaded, &err) && err.empty() &&
+                loaded.size() == 2,
+            "loadScheduledEventsFile round-trips");
+    require(loaded[0].name == "tick_fn" && loaded[0].triggerTime == 1200 &&
+                loaded[0].callbackType == "minecraft:function" &&
+                loaded[0].callbackId == "test:run_step" &&
+                loaded[1].name == "tick_tag" && loaded[1].triggerTime == 2400 &&
+                loaded[1].callbackType == "minecraft:function_tag" &&
+                loaded[1].callbackId == "test:daily_hooks",
+            "scheduled events values match verbatim");
+  }
+
+  // 2. WorldUpgrader migrates legacy DayTime -> world_clocks.dat (S4C-P0-1)
+  //    AND legacy ScheduledEvents TAG_List -> scheduled_events.dat (S4C-P0-2)
+  auto makeLegacyWorld = [&](const std::filesystem::path &dir,
+                             std::int64_t gameTime,
+                             std::optional<std::int64_t> dayTime,
+                             bool withScheduledEvents) {
+    std::filesystem::create_directories(dir / "region");
+    nbt::Tag data = nbt::Tag::makeCompound();
+    data.put("DataVersion", nbt::Tag::makeInt(3953));
+    data.put("version", nbt::Tag::makeInt(19133));
+    data.put("LevelName", nbt::Tag::makeString("legacy_clock_test"));
+    data.put("Time", nbt::Tag::makeLong(gameTime));
+    if (dayTime.has_value())
+      data.put("DayTime", nbt::Tag::makeLong(*dayTime));
+    data.put("RandomSeed", nbt::Tag::makeLong(777));
+    if (withScheduledEvents) {
+      std::vector<nbt::Tag> legacyEvents;
+      {
+        nbt::Tag cb = nbt::Tag::makeCompound();
+        cb.put("Type", nbt::Tag::makeString("function"));
+        cb.put("Name", nbt::Tag::makeString("demo:step"));
+        nbt::Tag ev = nbt::Tag::makeCompound();
+        ev.put("Name", nbt::Tag::makeString("ev_one"));
+        ev.put("TriggerTime", nbt::Tag::makeLong(50500));
+        ev.put("Callback", std::move(cb));
+        legacyEvents.push_back(std::move(ev));
+      }
+      {
+        nbt::Tag cb = nbt::Tag::makeCompound();
+        cb.put("Type", nbt::Tag::makeString("function_tag"));
+        cb.put("Name", nbt::Tag::makeString("demo:batch"));
+        nbt::Tag ev = nbt::Tag::makeCompound();
+        ev.put("Name", nbt::Tag::makeString("ev_two"));
+        ev.put("TriggerTime", nbt::Tag::makeLong(51000));
+        ev.put("Callback", std::move(cb));
+        legacyEvents.push_back(std::move(ev));
+      }
+      data.put("ScheduledEvents", nbt::Tag::makeList(10, std::move(legacyEvents)));
+    }
+    nbt::RootTag lvl;
+    lvl.value = nbt::Tag::makeCompound();
+    lvl.value.put("Data", std::move(data));
+    saved_data::writeGzipNbtAtomic(dir / "level.dat", lvl, false);
+  };
+
+  {
+    const auto w1 = scratch / "upgrade-daytime-and-events";
+    makeLegacyWorld(w1, 50000, 18234, true);
+    storage::WorldUpgradeOptions opts;
+    opts.worldRoot = w1;
+    opts.createBackup = false;
+    const auto res = storage::WorldUpgrader::run(opts);
+    require(res.ok && !res.rolledBack,
+            "WorldUpgrader::run succeeded for legacy DayTime + ScheduledEvents: " +
+                res.errorMessage);
+
+    const auto clocksPath = w1 / "data" / "minecraft" / "world_clocks.dat";
+    require(std::filesystem::exists(clocksPath),
+            "S4C-P0-1: world_clocks.dat extracted from legacy DayTime");
+    const auto clocks = WorldClocks::load(clocksPath);
+    require(clocks.state(BuiltinWorldClock::Overworld).totalTicks == 18234 &&
+                !clocks.state(BuiltinWorldClock::Overworld).paused,
+            "S4C-P0-1: Overworld clock preserved exact legacy DayTime (18234)");
+    const auto meta = loadWorldMetadata(w1);
+    require(meta.worldClocks.state(BuiltinWorldClock::Overworld).totalTicks ==
+                18234,
+            "S4C-P0-1: loadWorldMetadata sees preserved Overworld clock");
+    const nbt::Tag *lvlData = meta.levelRoot.value.get("Data");
+    require(!lvlData->contains("DayTime") && !lvlData->contains("world_clocks") &&
+                !lvlData->contains("ScheduledEvents") &&
+                !lvlData->contains("scheduled_events"),
+            "legacy DayTime and ScheduledEvents removed from upgraded level.dat");
+
+    std::vector<ScheduledEventEntry> migratedEvents;
+    std::string err;
+    require(loadScheduledEventsFile(w1, migratedEvents, &err) && err.empty() &&
+                migratedEvents.size() == 2,
+            "S4C-P0-2: legacy ScheduledEvents list migrated to scheduled_events.dat");
+    require(migratedEvents[0].name == "ev_one" &&
+                migratedEvents[0].triggerTime == 50500 &&
+                migratedEvents[0].callbackType == "minecraft:function" &&
+                migratedEvents[0].callbackId == "demo:step" &&
+                migratedEvents[1].name == "ev_two" &&
+                migratedEvents[1].triggerTime == 51000 &&
+                migratedEvents[1].callbackType == "minecraft:function_tag" &&
+                migratedEvents[1].callbackId == "demo:batch",
+            "S4C-P0-2: migrated scheduled events match original entries");
+  }
+
+  // 3. Legacy world without DayTime falls back to Time (Java DayTimeToClockFix.java:18-19)
+  {
+    const auto w2 = scratch / "upgrade-time-fallback";
+    makeLegacyWorld(w2, 54321, std::nullopt, false);
+    storage::WorldUpgradeOptions opts;
+    opts.worldRoot = w2;
+    opts.createBackup = false;
+    const auto res = storage::WorldUpgrader::run(opts);
+    require(res.ok && !res.rolledBack,
+            "WorldUpgrader::run succeeded for Time fallback: " +
+                res.errorMessage);
+    const auto clocks =
+        WorldClocks::load(w2 / "data" / "minecraft" / "world_clocks.dat");
+    require(clocks.state(BuiltinWorldClock::Overworld).totalTicks == 54321,
+            "S4C-P0-1: missing DayTime falls back to Time (54321)");
+  }
 }
 
 void testWorldChunkManagerRecoveryAndBatchCommit(
@@ -788,6 +1070,8 @@ int main(int argc, char **argv) {
   std::filesystem::create_directories(scratch);
 
   testPre118ChunkUpgradeAndDecode(scratch);
+  testHeightmapUpgradeDimensionsAndClamping();
+  testScheduledEventsCodecAndWorldUpgraderClockMigration(scratch);
   testEntityBlockEntityItemAndPassthrough(scratch);
   testAtomicJournalMultiRegionAndCrashes(scratch);
   testWorldChunkManagerRecoveryAndBatchCommit(scratch);

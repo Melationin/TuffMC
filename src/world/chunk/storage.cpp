@@ -1595,8 +1595,32 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     result.worldBorder = wb.saveNbt();
   }
   result.gameRules = loadWorldGameRules(gameRulesPath(worldDir), root);
-  result.worldClocks =
-      WorldClocks::load(worldDir / "data" / "minecraft" / "world_clocks.dat");
+  const auto clocksPath = worldDir / "data" / "minecraft" / "world_clocks.dat";
+  if (std::filesystem::exists(clocksPath)) {
+    result.worldClocks = WorldClocks::load(clocksPath);
+  } else if (const Tag *wc = dataTag.get("world_clocks");
+             wc && wc->isCompound()) {
+    nbt::RootTag inlineDoc;
+    inlineDoc.name.clear();
+    inlineDoc.value = Tag::makeCompound();
+    inlineDoc.value.put("DataVersion", Tag::makeInt(4786));
+    inlineDoc.value.put("data", *wc);
+    result.worldClocks.loadFromDocument(inlineDoc);
+  } else if (const Tag *dt = dataTag.get("DayTime"); dt && dt->isInteger()) {
+    nbt::RootTag inlineDoc;
+    inlineDoc.name.clear();
+    inlineDoc.value = Tag::makeCompound();
+    inlineDoc.value.put("DataVersion", Tag::makeInt(4786));
+    Tag owClock = Tag::makeCompound();
+    owClock.put("total_ticks", Tag::makeLong(dt->asNumber()));
+    owClock.put("paused", Tag::makeByte(0));
+    Tag clocks = Tag::makeCompound();
+    clocks.put("minecraft:overworld", std::move(owClock));
+    inlineDoc.value.put("data", std::move(clocks));
+    result.worldClocks.loadFromDocument(inlineDoc);
+  } else {
+    result.worldClocks = WorldClocks::load(clocksPath);
+  }
   return result;
 }
 
@@ -2455,5 +2479,157 @@ bool commitWorldSaveBatchAtomic(const std::filesystem::path &worldDir,
 AtomicJournalRecoveryReport
 recoverWorldStorage(const std::filesystem::path &worldDir) {
   return AtomicJournal::recover(worldDir);
+}
+
+namespace {
+std::string normalizeScheduledCallbackType(std::string_view raw) {
+  if (raw.empty() || raw == "function" || raw == "minecraft:function")
+    return "minecraft:function";
+  if (raw == "function_tag" || raw == "minecraft:function_tag")
+    return "minecraft:function_tag";
+  if (raw.find(':') == std::string_view::npos)
+    return "minecraft:" + std::string(raw);
+  return std::string(raw);
+}
+} // namespace
+
+bool loadScheduledEventsFile(const std::filesystem::path &worldDir,
+                             std::vector<ScheduledEventEntry> &out,
+                             std::string *errorOut) {
+  out.clear();
+  if (errorOut)
+    errorOut->clear();
+  if (worldDir.empty()) {
+    if (errorOut)
+      *errorOut = "worldDir is empty";
+    return false;
+  }
+  const auto path = storage::WorldLayout(worldDir).globalSavedData(
+      "minecraft", "scheduled_events");
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec))
+    return true;
+  if (ec) {
+    if (errorOut)
+      *errorOut = ec.message();
+    return false;
+  }
+
+  try {
+    const auto bytes = file(path);
+    const bool isGzip =
+        bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    const auto root =
+        nbt::parseRoot(isGzip ? nbt::decompress(bytes, 31) : bytes);
+    if (!root.value.isCompound())
+      throw nbt::Error("scheduled_events root is not a compound");
+    if (integer(root.value, "DataVersion") != 4786)
+      throw nbt::Error(
+          "unsupported scheduled_events DataVersion (expected 26.1: 4786)");
+    const Tag &data = required(root.value, "data", 10);
+    const Tag *events = data.get("events");
+    if (!events)
+      return true;
+    if (!events->isList())
+      throw nbt::Error("scheduled_events data.events is not a list");
+
+    for (const Tag &ev : events->asList()) {
+      if (!ev.isCompound())
+        throw nbt::Error("scheduled_events entry is not a compound");
+      // Java 26.1 TimerQueue.Event.Packed codec uses `id`, `trigger_time`,
+      // `callback: {type, id}` (TimerQueue.java:96-107, TimerCallbacks.java:16,
+      // FunctionCallback.java:11, FunctionTagCallback.java:13).
+      // Also tolerate legacy PascalCase fields if present.
+      const Tag *idTag = ev.get("id") ? ev.get("id") : ev.get("Name");
+      const Tag *timeTag =
+          ev.get("trigger_time") ? ev.get("trigger_time") : ev.get("TriggerTime");
+      const Tag *cbTag =
+          ev.get("callback") ? ev.get("callback") : ev.get("Callback");
+      if (!idTag || !idTag->isString() || !timeTag || !timeTag->isInteger() ||
+          !cbTag || !cbTag->isCompound()) {
+        throw nbt::Error("scheduled_events entry is missing required fields");
+      }
+      const Tag *cbTypeTag =
+          cbTag->get("type") ? cbTag->get("type") : cbTag->get("Type");
+      const Tag *cbIdTag =
+          cbTag->get("id") ? cbTag->get("id") : cbTag->get("Name");
+      if (!cbTypeTag || !cbTypeTag->isString() || !cbIdTag ||
+          !cbIdTag->isString()) {
+        throw nbt::Error("scheduled_events callback is missing type or id");
+      }
+      const std::string normalizedType =
+          normalizeScheduledCallbackType(cbTypeTag->asStringView());
+      if (normalizedType != "minecraft:function" &&
+          normalizedType != "minecraft:function_tag") {
+        throw nbt::Error("unsupported scheduled_events callback type: " +
+                         normalizedType);
+      }
+
+      ScheduledEventEntry entry;
+      entry.name = idTag->asString();
+      entry.triggerTime = timeTag->asNumber();
+      entry.callbackType = normalizedType;
+      entry.callbackId = cbIdTag->asString();
+      out.push_back(std::move(entry));
+    }
+    return true;
+  } catch (const std::exception &ex) {
+    out.clear();
+    if (errorOut)
+      *errorOut = ex.what();
+    return false;
+  }
+}
+
+bool saveScheduledEventsFile(const std::filesystem::path &worldDir,
+                             const std::vector<ScheduledEventEntry> &entries,
+                             std::string *errorOut) {
+  if (errorOut)
+    errorOut->clear();
+  if (worldDir.empty()) {
+    if (errorOut)
+      *errorOut = "worldDir is empty";
+    return false;
+  }
+  try {
+    std::vector<Tag> eventTags;
+    eventTags.reserve(entries.size());
+    for (const ScheduledEventEntry &entry : entries) {
+      const std::string normalizedType =
+          normalizeScheduledCallbackType(entry.callbackType);
+      if (normalizedType != "minecraft:function" &&
+          normalizedType != "minecraft:function_tag") {
+        throw nbt::Error("unsupported scheduled_events callback type: " +
+                         normalizedType);
+      }
+      Tag callback = Tag::makeCompound();
+      callback.put("type", Tag::makeString(normalizedType));
+      callback.put("id", Tag::makeString(entry.callbackId));
+
+      Tag ev = Tag::makeCompound();
+      ev.put("id", Tag::makeString(entry.name));
+      ev.put("trigger_time", Tag::makeLong(entry.triggerTime));
+      ev.put("callback", std::move(callback));
+      eventTags.push_back(std::move(ev));
+    }
+
+    Tag data = Tag::makeCompound();
+    data.put("events", Tag::makeList(10, std::move(eventTags)));
+
+    nbt::RootTag doc;
+    doc.name.clear();
+    doc.value = Tag::makeCompound();
+    doc.value.put("DataVersion", Tag::makeInt(4786));
+    doc.value.put("data", std::move(data));
+
+    const auto path = storage::WorldLayout(worldDir).globalSavedData(
+        "minecraft", "scheduled_events");
+    saved_data::writeGzipNbtAtomic(path, doc, /*keepOldBackup=*/false);
+    return true;
+  } catch (const std::exception &ex) {
+    if (errorOut)
+      *errorOut = ex.what();
+    return false;
+  }
 }
 } // namespace tuff

@@ -191,11 +191,51 @@ void testAllNoiseGolden() {
   }
 }
 
+void testWorldgenRandomRetainsGaussianAcrossSetSeed() {
+  // 对齐 Java 26.1 `WorldgenRandom.java:35-40`：
+  // `WorldgenRandom::setSeed` 只重置底层随机源，不清空继承的 MarsagliaPolarGaussian 缓存。
+  {
+    WorldgenRandom ref = WorldgenRandom::xoroshiro(123456789LL);
+    const double g1Ref = ref.nextGaussian();
+    const double g2Ref = ref.nextGaussian();
+
+    WorldgenRandom reseeded = WorldgenRandom::xoroshiro(123456789LL);
+    const double g1 = reseeded.nextGaussian();
+    require(bitsOf(g1) == bitsOf(g1Ref), "worldgen xoro g1 match");
+    worldgen_random::setFeatureSeed(reseeded, 987654321LL, 3, 7);
+    const double g2 = reseeded.nextGaussian();
+    require(bitsOf(g2) == bitsOf(g2Ref),
+            "worldgen xoro must retain cached gaussian across setFeatureSeed");
+
+    // 对比：裸 XoroshiroRandomSource::setSeed 会清空高斯缓存。
+    XoroshiroRandomSource raw(123456789LL);
+    (void)raw.nextGaussian();
+    raw.setSeed(987654321LL);
+    XoroshiroRandomSource fresh(987654321LL);
+    require(bitsOf(raw.nextGaussian()) == bitsOf(fresh.nextGaussian()),
+            "raw XoroshiroRandomSource::setSeed must reset gaussian");
+  }
+  {
+    WorldgenRandom ref = WorldgenRandom::legacy(424242LL);
+    const double g1Ref = ref.nextGaussian();
+    const double g2Ref = ref.nextGaussian();
+
+    WorldgenRandom reseeded = WorldgenRandom::legacy(424242LL);
+    const double g1 = reseeded.nextGaussian();
+    require(bitsOf(g1) == bitsOf(g1Ref), "worldgen legacy g1 match");
+    reseeded.setSeed(-555555LL);
+    const double g2 = reseeded.nextGaussian();
+    require(bitsOf(g2) == bitsOf(g2Ref),
+            "worldgen legacy must retain cached gaussian across setSeed");
+  }
+}
+
 } // namespace
 
 int main() {
   testSeed123456789();
   testAllNoiseGolden();
+  testWorldgenRandomRetainsGaussianAcrossSetSeed();
   std::cout << "worldgen_g1_noise tests passed\n";
   return 0;
 }

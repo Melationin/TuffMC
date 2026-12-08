@@ -4032,14 +4032,32 @@ void registerScheduleCommand(Dispatcher &dispatcher) {
     const bool isTag = raw.starts_with('#');
     const std::string_view cleanId =
         isTag ? std::string_view(raw).substr(1) : std::string_view(raw);
-    if (isTag ? !w->findFunctionTag(cleanId) : !w->findFunction(cleanId)) {
+    World *serverOverworld =
+        (ctx.worlds && ctx.worlds->overworld() && ctx.worlds->overworld()->world)
+            ? ctx.worlds->overworld()->world.get()
+            : nullptr;
+    const bool found =
+        isTag
+            ? (w->findFunctionTag(cleanId) != nullptr ||
+               (serverOverworld &&
+                serverOverworld->findFunctionTag(cleanId) != nullptr))
+            : (w->findFunction(cleanId) != nullptr ||
+               (serverOverworld &&
+                serverOverworld->findFunction(cleanId) != nullptr));
+    if (!found) {
       src.failure(isTag ? "arguments.function.tag.unknown"
                         : "commands.function.unknown",
                   {std::string(cleanId)});
       return 0;
     }
-    const std::int64_t targetTick = w->gameTime() + delay;
-    w->scheduleFunction(raw, targetTick, isTag, replace);
+    const std::int64_t baseTime =
+        serverOverworld ? serverOverworld->gameTime() : w->gameTime();
+    const std::int64_t targetTick = baseTime + delay;
+    if (ctx.worlds && !w->sharedScheduledFunctions()) {
+      ctx.worlds->scheduledFunctions().schedule(raw, targetTick, isTag, replace);
+    } else {
+      w->scheduleFunction(raw, targetTick, isTag, replace);
+    }
     src.success(isTag ? "commands.schedule.created.tag"
                       : "commands.schedule.created.function",
                 {raw, std::to_string(delay), std::to_string(targetTick)}, true);
@@ -4082,7 +4100,10 @@ void registerScheduleCommand(Dispatcher &dispatcher) {
                     if (!w)
                       return 0;
                     const std::string &fn = cc.getString("function");
-                    const int cleared = w->clearScheduledFunction(fn);
+                    const int cleared =
+                        (ctx.worlds && !w->sharedScheduledFunctions())
+                            ? ctx.worlds->scheduledFunctions().clear(fn)
+                            : w->clearScheduledFunction(fn);
                     if (cleared == 0) {
                       src.failure("commands.schedule.cleared.failure", {fn});
                       return 0;
@@ -5641,6 +5662,7 @@ void registerSpawnPointCommand(Dispatcher &dispatcher) {
       p->respawnPos = pos;
       p->respawnDimensionId = dimId;
       p->respawnYaw = wrappedYaw;
+      p->respawnPitch = clampedPitch;
     }
     if (targets.size() == 1) {
       src.success("commands.spawnpoint.success.single",

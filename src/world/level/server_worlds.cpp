@@ -94,6 +94,7 @@ int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
 
 ServerWorldSet::ServerWorldSet()
     : randomSequences_(std::make_shared<RandomSequences>()),
+      scheduledFunctions_(std::make_shared<ScheduledFunctionQueue>()),
       selfHandle_(std::make_shared<ServerWorldSet *>(this)) {
   randomSequences_->setDirty();
 }
@@ -117,6 +118,7 @@ ServerWorldSet::ServerWorldSet(ServerWorldSet &&other) noexcept
       cleanupManager_(std::move(other.cleanupManager_)),
       worldgenRegistries_(std::move(other.worldgenRegistries_)),
       randomSequences_(std::move(other.randomSequences_)),
+      scheduledFunctions_(std::move(other.scheduledFunctions_)),
       lootTables_(std::move(other.lootTables_)),
       levels_(std::move(other.levels_)),
       playerPortalTransferHandler_(
@@ -139,6 +141,7 @@ ServerWorldSet &ServerWorldSet::operator=(ServerWorldSet &&other) noexcept {
   cleanupManager_ = std::move(other.cleanupManager_);
   worldgenRegistries_ = std::move(other.worldgenRegistries_);
   randomSequences_ = std::move(other.randomSequences_);
+  scheduledFunctions_ = std::move(other.scheduledFunctions_);
   lootTables_ = std::move(other.lootTables_);
   levels_ = std::move(other.levels_);
   playerPortalTransferHandler_ =
@@ -436,8 +439,41 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     (void)storage::loadStopwatchesSavedData(
         layout, storage::stopwatchesForWorld(*ow->world));
   }
+  {
+    std::vector<ScheduledEventEntry> loadedEvents;
+    std::string schedErr;
+    if (loadScheduledEventsFile(worldDir, loadedEvents, &schedErr)) {
+      std::vector<ScheduledFunction> fns;
+      fns.reserve(loadedEvents.size());
+      for (const ScheduledEventEntry &entry : loadedEvents) {
+        const bool isTag = (entry.callbackType == "minecraft:function_tag");
+        ScheduledFunction fn;
+        fn.id = entry.name;
+        fn.triggerTime = entry.triggerTime;
+        fn.isTag = isTag;
+        fn.callbackId = entry.callbackId;
+        fns.push_back(std::move(fn));
+      }
+      set.scheduledFunctions_->load(std::move(fns));
+    } else if (!schedErr.empty()) {
+      std::cerr << "Cannot load scheduled_events.dat: " << schedErr << '\n';
+    }
+  }
+  set.bindScheduledFunctions();
   set.syncSkyDarken();
   return set;
+}
+
+void ServerWorldSet::bindScheduledFunctions() {
+  if (!scheduledFunctions_)
+    scheduledFunctions_ = std::make_shared<ScheduledFunctionQueue>();
+  DimensionLevel *ow = overworld();
+  for (const auto &level : levels_) {
+    if (!level || !level->world)
+      continue;
+    const bool ownsTick = (level.get() == ow);
+    level->world->setSharedScheduledFunctions(scheduledFunctions_, ownsTick);
+  }
 }
 
 DimensionLevel *ServerWorldSet::find(std::string_view dimensionId) {
@@ -634,6 +670,36 @@ void ServerWorldSet::saveMetadataAndTickets() {
       worldDir_ / "data" / "minecraft" / "world_clocks.dat");
   if (randomSequences_)
     (void)randomSequences_->saveIfDirty(randomSequencesPath(worldDir_));
+  if (scheduledFunctions_ && scheduledFunctions_->dirty) {
+    std::vector<ScheduledFunction> sorted = scheduledFunctions_->events;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const ScheduledFunction &a, const ScheduledFunction &b) {
+                if (a.triggerTime != b.triggerTime)
+                  return a.triggerTime < b.triggerTime;
+                return a.sequentialId < b.sequentialId;
+              });
+    std::vector<ScheduledEventEntry> entries;
+    entries.reserve(sorted.size());
+    for (const ScheduledFunction &fn : sorted) {
+      ScheduledEventEntry entry;
+      entry.name = fn.id;
+      entry.triggerTime = fn.triggerTime;
+      entry.callbackType =
+          fn.isTag ? "minecraft:function_tag" : "minecraft:function";
+      entry.callbackId =
+          !fn.callbackId.empty()
+              ? fn.callbackId
+              : ((fn.isTag && fn.id.starts_with('#')) ? fn.id.substr(1)
+                                                      : fn.id);
+      entries.push_back(std::move(entry));
+    }
+    std::string schedErr;
+    if (saveScheduledEventsFile(worldDir_, entries, &schedErr)) {
+      scheduledFunctions_->dirty = false;
+    } else if (!schedErr.empty()) {
+      std::cerr << "Cannot save scheduled_events.dat: " << schedErr << '\n';
+    }
+  }
   for (const auto &level : levels_) {
     if (!level || !level->chunkManager)
       continue;

@@ -600,6 +600,98 @@ void testReloadDataPackAndTrigger() {
           "/trigger set assigns exact score and locks");
 }
 
+void testScheduleCommandMultiDimensionAndDedup() {
+  // S4C-P0-2: /schedule function (replace/append/dedup) & /schedule clear
+  // share a single server-wide queue across dimensions when ServerWorldSet is bound.
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  // Standalone single-world dedup, append, replace, and clear.
+  {
+    World world;
+    world.setGameTime(10);
+    world.registerFunction("test:tick_fn", {});
+    world.registerFunctionTag("test:tick_tag", {"test:tick_fn"});
+    Context ctx;
+    ctx.world = &world;
+    ctx.dispatcher = &dispatcher;
+    Source src = opSource(world);
+
+    require(runCmd(dispatcher, src, ctx, "schedule function test:tick_fn 3t") == 13,
+            "/schedule function returns target tick");
+    require(world.activeScheduledFunctions().size() == 1,
+            "/schedule function schedules 1 entry");
+
+    require(runCmd(dispatcher, src, ctx,
+                   "schedule function test:tick_fn 3t append") == 13,
+            "/schedule append same tick succeeds");
+    require(world.activeScheduledFunctions().size() == 1,
+            "/schedule append deduplicates identical (id, triggerTime)");
+
+    require(runCmd(dispatcher, src, ctx,
+                   "schedule function test:tick_fn 5t append") == 15,
+            "/schedule append different tick succeeds");
+    require(world.activeScheduledFunctions().size() == 2,
+            "/schedule append keeps both distinct trigger ticks");
+
+    require(runCmd(dispatcher, src, ctx,
+                   "schedule function test:tick_fn 4t replace") == 14,
+            "/schedule replace succeeds");
+    require(world.activeScheduledFunctions().size() == 1 &&
+                world.activeScheduledFunctions()[0].triggerTime == 14,
+            "/schedule replace collapses prior entries for same id");
+
+    require(runCmd(dispatcher, src, ctx, "schedule clear test:tick_fn") == 1 &&
+                world.activeScheduledFunctions().empty(),
+            "/schedule clear removes scheduled entry");
+  }
+
+  // Multi-dimension ServerWorldSet: schedule in Nether, clear in Overworld.
+  {
+    ServerWorldSet worldSet;
+    auto owLevel = std::make_unique<DimensionLevel>();
+    owLevel->stem.id = "minecraft:overworld";
+    owLevel->stem.type = overworldDimensionType();
+    owLevel->world = std::make_unique<World>(overworldDimensionType(), 100000,
+                                             "minecraft:overworld");
+    owLevel->world->setGameTime(20);
+    owLevel->world->registerFunction("test:cross_dim", {});
+
+    auto netherLevel = std::make_unique<DimensionLevel>();
+    netherLevel->stem.id = "minecraft:the_nether";
+    netherLevel->stem.type = netherDimensionType();
+    netherLevel->world = std::make_unique<World>(netherDimensionType(), 100000,
+                                                 "minecraft:the_nether");
+    netherLevel->world->setGameTime(20);
+    netherLevel->world->registerFunction("test:cross_dim", {});
+
+    World *owWorld = owLevel->world.get();
+    World *netherWorld = netherLevel->world.get();
+    worldSet.levels().push_back(std::move(owLevel));
+    worldSet.levels().push_back(std::move(netherLevel));
+    worldSet.bindScheduledFunctions();
+
+    Context ctx;
+    ctx.world = owWorld;
+    ctx.worlds = &worldSet;
+    ctx.dispatcher = &dispatcher;
+
+    Source netherSrc = opSource(*netherWorld);
+    Source owSrc = opSource(*owWorld);
+
+    require(runCmd(dispatcher, netherSrc, ctx,
+                   "schedule function test:cross_dim 5t") == 25,
+            "S4C-P0-2: /schedule function from Nether targets shared queue");
+    require(worldSet.scheduledFunctions().events.size() == 1,
+            "S4C-P0-2: shared ServerWorldSet queue holds Nether-scheduled event");
+    require(runCmd(dispatcher, owSrc, ctx,
+                   "schedule clear test:cross_dim") == 1,
+            "S4C-P0-2: /schedule clear from Overworld removes Nether-scheduled event");
+    require(worldSet.scheduledFunctions().events.empty(),
+            "S4C-P0-2: shared ServerWorldSet queue is empty after clear");
+  }
+}
+
 #if TUFF_HAVE_PROTOCOL
 void testProtocolCommandTreeEncoding() {
   Dispatcher dispatcher;
@@ -635,6 +727,7 @@ int main(int argc, char **argv) {
     testWorldBorderAndCommand(scratch);
     testLocateAndPlaceCommands(worldgenDir);
     testReloadDataPackAndTrigger();
+    testScheduleCommandMultiDimensionAndDedup();
 #if TUFF_HAVE_PROTOCOL
     testProtocolCommandTreeEncoding();
 #endif

@@ -629,6 +629,8 @@ ChunkGenerationPipeline::ChunkGenerationPipeline(
                  : (residentWorld_ ? residentWorld_->tagBundlePtr()
                                    : vanillaTagBundle())) {}
 
+ChunkGenerationPipeline::~ChunkGenerationPipeline() = default;
+
 BaseChunk *ChunkGenerationPipeline::findChunk(ChunkTicketPos pos) const {
   auto it = chunks_.find(pos);
   return it == chunks_.end() ? nullptr : it->second.get();
@@ -642,6 +644,8 @@ ChunkGenerationPipeline::takeProtoChunk(ChunkTicketPos pos) {
   if (!it->second || !it->second->isProtoChunk())
     return nullptr;
   auto proto = std::static_pointer_cast<ProtoChunk>(it->second);
+  if (ownedLightService_)
+    ownedLightService_->unloadChunk(pos.x, pos.z);
   it->second.reset();
   chunks_.erase(it);
   startedLoadedFromStore_.erase(pos);
@@ -767,9 +771,159 @@ void ChunkGenerationPipeline::advanceOneStep(ChunkTicketPos pos,
   WorldGenRegion region(step, proto, std::move(squareCache), radius,
                         worldSeed_, {}, spawnCtx.skyLightEnabled, nullptr,
                         tags_, std::move(readOnlyCache));
-  executeChunkGenerationStep(generator_, region, proto, step.targetStatus(),
-                             worldSeed_);
+  if (step.targetStatus() == ChunkStatusId::Light) {
+    proto.flushDirtyHeightmaps();
+    lightProtoChunkWithPipelineService(region, proto);
+    proto.setPersistedStatus(ChunkStatusId::Light);
+  } else {
+    executeChunkGenerationStep(generator_, region, proto, step.targetStatus(),
+                               worldSeed_);
+  }
   ++stats_.stepsExecuted;
+}
+
+namespace {
+
+std::optional<PersistedChunkLight>
+buildPersistedLightIfLighted(const ProtoChunk &proto) {
+  if (!proto.isLightCorrect() ||
+      static_cast<int>(proto.persistedStatus()) <
+          static_cast<int>(ChunkStatusId::Light)) {
+    return std::nullopt;
+  }
+  PersistedChunkLight persisted;
+  persisted.isLightOn = true;
+  for (int s = 0; s < proto.sectionCount(); ++s) {
+    const ProtoChunkSection &sec = proto.section(s);
+    if (!sec.blockLight.has_value() && !sec.skyLight.has_value())
+      continue;
+    PersistedLightSection ls;
+    ls.sectionY = sec.sectionY();
+    ls.blockLight = sec.blockLight.copy();
+    ls.skyLight = sec.skyLight.copy();
+    persisted.sections.push_back(std::move(ls));
+  }
+  return persisted;
+}
+
+void computeStandaloneChunkLight(WorldGenRegion &region, ProtoChunk &proto,
+                                 bool skyLightEnabled) {
+  const int minSec = proto.minSectionY();
+  const int secCount = proto.sectionCount();
+  if (secCount <= 0) {
+    proto.setLightCorrect(false);
+    return;
+  }
+  LightWorkerOptions opts{};
+  opts.hasSkyLight = skyLightEnabled;
+  opts.batchWindowMs = 0;
+  opts.deferUntilNeighborsReady = false;
+  LightService light(minSec, secCount, opts);
+
+  const ChunkTicketPos center = proto.pos();
+  for (int dz = -1; dz <= 1; ++dz) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dz == 0)
+        continue;
+      BaseChunk *nb = region.getChunkIfAllowed(center.x + dx, center.z + dz,
+                                               ChunkStatusId::Empty);
+      if (nb == nullptr || nb->minSectionY() != minSec ||
+          nb->sectionCount() != secCount) {
+        continue;
+      }
+      std::shared_ptr<const BaseChunk> nonOwningNb(std::shared_ptr<void>{}, nb);
+      light.submitChunk(
+          buildLightChunkInput(*nb, std::nullopt, std::move(nonOwningNb)));
+    }
+  }
+
+  light.flushAndWait();
+  std::shared_ptr<const BaseChunk> nonOwningCenter(std::shared_ptr<void>{},
+                                                   &proto);
+  auto fut = light.lightChunkAsync(buildLightChunkInput(
+      proto, buildPersistedLightIfLighted(proto), std::move(nonOwningCenter)));
+  const LightService::LightCompletionResult res = fut.get();
+  light.flushAndWait();
+  light.drainPublished();
+  auto blockSnap = light.latestLayerChunk(LightLayer::Block, center.x, center.z);
+  auto skySnap = light.latestLayerChunk(LightLayer::Sky, center.x, center.z);
+  if (!blockSnap)
+    blockSnap = res.block;
+  if (!skySnap)
+    skySnap = res.sky;
+  applyLightSnapshotsToProtoChunk(proto, blockSnap.get(), skySnap.get());
+  proto.setLightCorrect(res.ok && res.complete);
+}
+
+} // namespace
+
+void ChunkGenerationPipeline::lightProtoChunkWithPipelineService(
+    WorldGenRegion &region, ProtoChunk &proto) {
+  const int minSec = proto.minSectionY();
+  const int secCount = proto.sectionCount();
+  const bool skyEnabled = generator_.spawnContext().skyLightEnabled;
+  if (secCount <= 0) {
+    proto.setLightCorrect(false);
+    return;
+  }
+  if (!ownedLightService_ || ownedLightMinSection_ != minSec ||
+      ownedLightSectionCount_ != secCount ||
+      ownedLightSkyEnabled_ != skyEnabled) {
+    ownedLightService_.reset();
+    LightWorkerOptions opts{};
+    opts.hasSkyLight = skyEnabled;
+    opts.batchWindowMs = 0;
+    opts.deferUntilNeighborsReady = false;
+    ownedLightService_ = std::make_unique<LightService>(minSec, secCount, opts);
+    ownedLightMinSection_ = minSec;
+    ownedLightSectionCount_ = secCount;
+    ownedLightSkyEnabled_ = skyEnabled;
+  }
+
+  const ChunkTicketPos center = proto.pos();
+  for (int dz = -1; dz <= 1; ++dz) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dz == 0)
+        continue;
+      const ChunkTicketPos nPos{center.x + dx, center.z + dz};
+      if (ownedLightService_->chunkEpoch(nPos.x, nPos.z) != 0)
+        continue;
+      auto it = chunks_.find(nPos);
+      if (it == chunks_.end() || !it->second ||
+          it->second->minSectionY() != minSec ||
+          it->second->sectionCount() != secCount) {
+        continue;
+      }
+      ownedLightService_->submitChunk(
+          buildLightChunkInput(*it->second, std::nullopt, it->second));
+    }
+  }
+
+  std::shared_ptr<const BaseChunk> centerHandle;
+  if (auto it = chunks_.find(center); it != chunks_.end() && it->second) {
+    centerHandle = it->second;
+  } else {
+    (void)region;
+    computeStandaloneChunkLight(region, proto, skyEnabled);
+    return;
+  }
+
+  ownedLightService_->flushAndWait();
+  auto fut = ownedLightService_->lightChunkAsync(buildLightChunkInput(
+      proto, buildPersistedLightIfLighted(proto), std::move(centerHandle)));
+  const LightService::LightCompletionResult res = fut.get();
+  ownedLightService_->flushAndWait();
+  ownedLightService_->drainPublished();
+  auto blockSnap =
+      ownedLightService_->latestLayerChunk(LightLayer::Block, center.x, center.z);
+  auto skySnap =
+      ownedLightService_->latestLayerChunk(LightLayer::Sky, center.x, center.z);
+  if (!blockSnap)
+    blockSnap = res.block;
+  if (!skySnap)
+    skySnap = res.sky;
+  applyLightSnapshotsToProtoChunk(proto, blockSnap.get(), skySnap.get());
+  proto.setLightCorrect(res.ok && res.complete);
 }
 
 void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &region,
@@ -791,6 +945,13 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     break;
   case ChunkStatusId::Noise:
     generator.fillFromNoise(region, proto, worldSeed);
+    if (const BelowZeroRetrogen *bzr = proto.belowZeroRetrogen()) {
+      replaceOldBedrock(proto);
+      if (bzr->hasBedrockHoles()) {
+        applyBedrockMask(*bzr, proto);
+      }
+      proto.flushDirtyHeightmaps();
+    }
     break;
   case ChunkStatusId::Surface:
     generator.buildSurface(region, proto, worldSeed);
@@ -817,15 +978,21 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     break;
   case ChunkStatusId::Light:
     proto.flushDirtyHeightmaps();
+    computeStandaloneChunkLight(region, proto,
+                                generator.spawnContext().skyLightEnabled);
     break;
   case ChunkStatusId::Spawn: {
     proto.flushDirtyHeightmaps();
-    // 生成期刷怪开关必须由主线程显式提供（`ChunkGenerator::setSpawnContext`），
-    // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
-    const SpawnContext spawnCtx = generator.spawnContext();
-    region.setSpawnContext(spawnCtx);
-    region.setSkyLightEnabled(spawnCtx.skyLightEnabled);
-    generator.spawnOriginalMobs(region, proto, worldSeed);
+    // 对齐 Java 26.1 `ChunkStatusTasks.generateSpawn` (lines 162-164)：
+    // 低于 0 升级中的旧区块跳过生成期初始刷怪。
+    if (!proto.isUpgrading()) {
+      // 生成期刷怪开关必须由主线程显式提供（`ChunkGenerator::setSpawnContext`），
+      // 这里把不可变快照交给 worker 本地的 `WorldGenRegion`，绝不读取全局状态。
+      const SpawnContext spawnCtx = generator.spawnContext();
+      region.setSpawnContext(spawnCtx);
+      region.setSkyLightEnabled(spawnCtx.skyLightEnabled);
+      generator.spawnOriginalMobs(region, proto, worldSeed);
+    }
     break;
   }
   case ChunkStatusId::Full:
@@ -865,9 +1032,48 @@ void applyLightSnapshotsToProtoChunk(ProtoChunk &proto,
     if (blockSnap)
       copySnapshotLayerToOptional(blockSnap->section(secY), LightLayer::Block,
                                   sec.blockLight);
-    if (skySnap)
-      copySnapshotLayerToOptional(skySnap->section(secY), LightLayer::Sky,
-                                  sec.skyLight);
+    if (skySnap) {
+      const LightSectionSnapshot *secSnap = skySnap->section(secY);
+      const auto skyIdx = static_cast<std::size_t>(LightLayer::Sky);
+      if (secSnap && !secSnap->layers[skyIdx].isMissing()) {
+        copySnapshotLayerToOptional(secSnap, LightLayer::Sky, sec.skyLight);
+      } else if (skySnap->skyLightEnabled) {
+        // Materialize inherited sky light (matches LightChunkSnapshot::lightValue)
+        // so persistedLight import does not misinterpret omitted open-sky
+        // sections adjacent to blocks as uniform darkness (0).
+        const LightSectionSnapshot *above = nullptr;
+        const int maxAboveY =
+            skySnap->minBlockSectionY + skySnap->blockSectionCount + 1;
+        for (int aboveY = secY + 1; aboveY < maxAboveY; ++aboveY) {
+          const LightSectionSnapshot *cand = skySnap->section(aboveY);
+          if (cand && !cand->layers[skyIdx].isMissing()) {
+            above = cand;
+            break;
+          }
+        }
+        auto &dst = sec.skyLight.emplace();
+        if (!above) {
+          dst.fill(0xFFu);
+        } else {
+          dst.fill(0u);
+          for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+              const std::uint8_t colVal = static_cast<std::uint8_t>(
+                  above->light(LightLayer::Sky, lx, 0, lz) & 15u);
+              if (colVal == 0)
+                continue;
+              for (int ly = 0; ly < 16; ++ly) {
+                const std::size_t idx = lightIndex(lx, ly, lz);
+                dst[idx >> 1] |= static_cast<std::uint8_t>(
+                    (idx & 1u) ? (colVal << 4) : colVal);
+              }
+            }
+          }
+        }
+      } else {
+        sec.skyLight.reset();
+      }
+    }
   }
 }
 

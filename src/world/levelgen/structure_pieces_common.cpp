@@ -563,8 +563,25 @@ bool updateAverageGroundHeight(WorldGenRegion &region, StructurePiece &piece,
 }
 
 bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
-                                              const StructurePiece &piece,
-                                              int offset, int &heightPosOut) {
+                                              StructurePiece &piece,
+                                              int offset) {
+  if (!piece.extraData.empty() && piece.extraData[0] >= 0) {
+    const int settledMinY = piece.extraData[0];
+    piece.cachedHeightPosition = settledMinY;
+    piece.boundingBox =
+        piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+    return true;
+  }
+  if (piece.cachedHeightPosition >= 0) {
+    const int settledMinY = piece.cachedHeightPosition;
+    if (piece.extraData.empty())
+      piece.extraData.push_back(settledMinY);
+    else
+      piece.extraData[0] = settledMinY;
+    piece.boundingBox =
+        piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+    return true;
+  }
   int lowestGroundHeight = region.maxY() + 1;
   bool found = false;
   for (int z = piece.boundingBox.minZ; z <= piece.boundingBox.maxZ; ++z) {
@@ -580,7 +597,47 @@ bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
   }
   if (!found)
     return false;
-  heightPosOut = lowestGroundHeight + offset;
+  const int settledMinY = lowestGroundHeight + offset;
+  if (piece.extraData.empty())
+    piece.extraData.push_back(settledMinY);
+  else
+    piece.extraData[0] = settledMinY;
+  piece.cachedHeightPosition = settledMinY;
+  piece.boundingBox =
+      piece.boundingBox.moved(0, settledMinY - piece.boundingBox.minY, 0);
+  return true;
+}
+
+bool updateHeightPositionToLowestGroundHeight(WorldGenRegion &region,
+                                              const StructurePiece &piece,
+                                              int offset, int &heightPosOut) {
+  if (piece.cachedHeightPosition >= 0) {
+    heightPosOut = piece.cachedHeightPosition;
+    return true;
+  }
+  if (!piece.extraData.empty() && piece.extraData[0] >= 0) {
+    piece.cachedHeightPosition = piece.extraData[0];
+    heightPosOut = piece.extraData[0];
+    return true;
+  }
+  int lowestGroundHeight = region.maxY() + 1;
+  bool found = false;
+  for (int z = piece.boundingBox.minZ; z <= piece.boundingBox.maxZ; ++z) {
+    for (int x = piece.boundingBox.minX; x <= piece.boundingBox.maxX; ++x) {
+      if (region.getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty) !=
+          nullptr) {
+        lowestGroundHeight = std::min(
+            lowestGroundHeight,
+            region.getHeight(HeightmapType::MotionBlockingNoLeaves, x, z) + 1);
+        found = true;
+      }
+    }
+  }
+  if (!found)
+    return false;
+  const int settledMinY = lowestGroundHeight + offset;
+  piece.cachedHeightPosition = settledMinY;
+  heightPosOut = settledMinY;
   return true;
 }
 

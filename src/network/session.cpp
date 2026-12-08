@@ -4236,7 +4236,7 @@ void Session::performRespawn() {
           targetWorld = respawnWorld;
           spawnPos = *standUp;
           spawnYaw = playerEntity_->respawnYaw;
-          spawnPitch = 0.0f;
+          spawnPitch = playerEntity_->respawnPitch;
           foundValidRespawn = true;
         }
       }

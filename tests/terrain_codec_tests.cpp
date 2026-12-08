@@ -103,7 +103,10 @@ nbt::RootTag chunkTemplate() {
     palette.push_back(paletteEntry(supported[i]));
   add(states, "palette", list(10, std::move(palette)));
   std::vector<std::uint16_t> cells(4096, 0);
+  for (std::uint16_t i = 1; i < 15; ++i)
+    cells[100 + i] = i;
   cells[4094] = 15;
+  cells[4095] = 15;
   add(states, "data", nbt::Tag::makeLongArray(packedData(cells, 4)));
   add(section, "block_states", std::move(states));
   nbt::Tag biomes = nbt::Tag::makeCompound();
@@ -284,11 +287,14 @@ void testInPlaceBatchEdits() {
               untouchedSky &&
               same.root.value.get("unknown_compound") == unknownNode,
           "in-place section edit leaves untouched payload and root nodes owned in place");
+  auto stateAt = [](const PackedBlockStates &bs, std::size_t idx) -> BlockState {
+    return bs.palette[bs.cell(idx)].state;
+  };
   DecodedChunk sameChanged = decodeChunkNbt(encodeChunkNbt(same.root));
   require(sameChanged.status == DecodeStatus::Ok &&
-              sameChanged.sections[0].blockStates->cell(0) == 16 &&
-              sameChanged.sections[0].blockStates->cell(1) == 17 &&
-              sameChanged.sections[0].blockStates->cell(4094) == 16 &&
+              stateAt(*sameChanged.sections[0].blockStates, 0) == supported[16] &&
+              stateAt(*sameChanged.sections[0].blockStates, 1) == supported[17] &&
+              stateAt(*sameChanged.sections[0].blockStates, 4094) == supported[16] &&
               sameChanged.sections[0].blockStates->bitsPerEntry == 5,
           "one-section batch applies every final cell value");
 
@@ -310,8 +316,8 @@ void testInPlaceBatchEdits() {
   DecodedChunk differentChanged =
       decodeChunkNbt(encodeChunkNbt(different.root));
   require(differentChanged.status == DecodeStatus::Ok &&
-              differentChanged.sections[0].blockStates->cell(2) == 16 &&
-              differentChanged.sections[1].blockStates->cell(5) == 1,
+              stateAt(*differentChanged.sections[0].blockStates, 2) == supported[16] &&
+              stateAt(*differentChanged.sections[1].blockStates, 5) == supported[6],
           "different-section batch reaches both final packed arrays");
 
   DecodedChunk noOp = decodeChunkNbt(bytes);
@@ -369,16 +375,13 @@ void testCompactBatchEdits() {
                              " glass=" + std::to_string(supported[16].id()) +
                              " stone=" + std::to_string(supported[15].id()));
   DecodedChunk decoded = decodeChunkNbt(encodeChunkNbt(compact.root));
+  const auto &sec0 = *decoded.sections[0].blockStates;
+  const auto &sec1 = *decoded.sections[1].blockStates;
   if (!(decoded.status == DecodeStatus::Ok &&
-        decoded.sections[0].blockStates->cell(0) == 15 &&
-        decoded.sections[0].blockStates->cell(1) == 16 &&
-        decoded.sections[1].blockStates->cell(7) == 1))
-    throw std::runtime_error("compact patch resolves stable state ids: " +
-                             std::to_string(decoded.sections[0].blockStates->cell(0)) +
-                             "," +
-                             std::to_string(decoded.sections[0].blockStates->cell(1)) +
-                             "," +
-                             std::to_string(decoded.sections[1].blockStates->cell(7)));
+        sec0.palette[sec0.cell(0)].state == supported[15] &&
+        sec0.palette[sec0.cell(1)].state == supported[17] &&
+        sec1.palette[sec1.cell(7)].state == supported[0]))
+    throw std::runtime_error("compact patch resolves stable state ids");
 
   DecodedChunk rejected = decodeChunkNbt(bytes);
   const CompactBlockEdit unknown{0, 2, 0xffffffffu};
@@ -726,10 +729,11 @@ void testChunkCodecAndEdit(const std::filesystem::path &scratch) {
   require(edit.edited, edit.error.c_str());
   const auto editedBytes = encodeChunkNbt(edit.root);
   DecodedChunk changed = decodeChunkNbt(editedBytes, {.retainRawBlockEntities = true});
+  const auto &changedBs = *changed.sections[0].blockStates;
   require(changed.status == DecodeStatus::Ok &&
-              changed.sections[0].blockStates->cell(0) == 16 &&
-              changed.sections[0].blockStates->cell(4094) == 15 &&
-              changed.sections[0].blockStates->bitsPerEntry == 5,
+              changedBs.palette[changedBs.cell(0)].state == editedState &&
+              changedBs.palette[changedBs.cell(4094)].state == supported[15] &&
+              changedBs.bitsPerEntry == 5,
           "palette growth repacks 4-bit contents into 5-bit storage");
   require(changed.root.value.get("isLightOn")->asNumber() == 0 &&
               changed.root.value.get("Heightmaps")->asCompound().empty(),
@@ -954,6 +958,90 @@ DecodedChunk testRealFixture(const std::filesystem::path &regionDirectory) {
       " corrupt=" + std::to_string(corrupt) + " last=" + lastDetail);
 }
 
+void testPalettePruningAndBlendingData() {
+  const auto supported = supportedStates();
+
+  // 1. S4C-P0-4: A section with 4096 palette entries where only 2 states are
+  // actually referenced must prune unused entries on save instead of failing
+  // with "palette would exceed 4096 entries".
+  nbt::RootTag root = chunkTemplate();
+  {
+    nbt::Tag &sec0 = root.value.get("sections")->asList()[0];
+    nbt::Tag *states = sec0.get("block_states");
+    std::vector<nbt::Tag> bloatedPalette;
+    bloatedPalette.reserve(4096);
+    bloatedPalette.push_back(paletteEntry(supported[0]));
+    bloatedPalette.push_back(paletteEntry(supported[1]));
+    for (std::size_t i = 2; i < 4096; ++i) {
+      bloatedPalette.push_back(
+          paletteEntry(supported[2 + (i % (supported.size() - 4))]));
+    }
+    states->put("palette", list(10, std::move(bloatedPalette)));
+    std::vector<std::uint16_t> cells(4096, 0);
+    cells[10] = 1;
+    states->put("data", nbt::Tag::makeLongArray(packedData(cells, 12)));
+  }
+
+  // Also attach blending_data to verify decode + save-patch preservation.
+  {
+    nbt::Tag blending = nbt::Tag::makeCompound();
+    blending.put("min_section", number(3, -4));
+    blending.put("max_section", number(3, 20));
+    root.value.put("blending_data", std::move(blending));
+  }
+
+  DecodedChunk decoded = decodeChunkNbt(nbt::writeRoot(root));
+  require(decoded.status == DecodeStatus::Ok,
+          "4096-entry bloated palette chunk decodes");
+  require(decoded.blendingDataTag.has_value() &&
+              decoded.blendingDataTag->isCompound() &&
+              decoded.blendingDataTag->get("min_section")->asNumber() == -4 &&
+              decoded.blendingDataTag->get("max_section")->asNumber() == 20,
+          "DecodedChunk::blendingDataTag populated from root blending_data");
+
+  // Patch cell 0 to a state not in indices 0..1 -> must succeed & prune to 3 entries!
+  const BlockEdit newEdit{0, 0, supported[supported.size() - 1]};
+  PatchResult patched =
+      patchBlockStates(decoded.root, std::span<const BlockEdit>(&newEdit, 1));
+  require(patched.edited && patched.error.empty() && patched.changedCells == 1,
+          "S4C-P0-4: edit on 4096-entry palette with unused entries succeeds: " +
+              patched.error);
+  DecodedChunk afterPrune = decodeChunkNbt(encodeChunkNbt(decoded.root));
+  require(afterPrune.status == DecodeStatus::Ok,
+          "pruned chunk re-decodes cleanly");
+  const auto &bs = *afterPrune.sections[0].blockStates;
+  require(bs.palette.size() == 3 && bs.bitsPerEntry == 4 &&
+              bs.palette[bs.cell(0)].state == supported[supported.size() - 1] &&
+              bs.palette[bs.cell(10)].state == supported[1] &&
+              bs.palette[bs.cell(100)].state == supported[0],
+          "S4C-P0-4: unused palette entries pruned to 3 live states (4-bit)");
+  require(afterPrune.blendingDataTag.has_value() &&
+              afterPrune.blendingDataTag->get("min_section")->asNumber() == -4 &&
+              afterPrune.blendingDataTag->get("max_section")->asNumber() == 20,
+          "blending_data preserved across incremental save patching");
+
+  // 2. Collapsing a section back to a single distinct state drops `data` (bits=0).
+  const std::array<BlockEdit, 2> collapseEdits{{
+      {0, 0, supported[0]},
+      {0, 10, supported[0]},
+  }};
+  PatchResult collapsed = patchBlockStates(afterPrune.root, collapseEdits);
+  require(collapsed.edited && collapsed.error.empty(),
+          "collapsing section to single state succeeds");
+  const nbt::Tag &sec0States =
+      *afterPrune.root.value.get("sections")->asList()[0].get("block_states");
+  require(sec0States.get("palette")->asList().size() == 1 &&
+              sec0States.get("data") == nullptr,
+          "S4C-P0-4: single-value section drops data array (bitsPerEntry=0)");
+  DecodedChunk afterCollapse = decodeChunkNbt(encodeChunkNbt(afterPrune.root));
+  require(afterCollapse.status == DecodeStatus::Ok &&
+              afterCollapse.sections[0].blockStates->bitsPerEntry == 0 &&
+              afterCollapse.sections[0].blockStates->palette.size() == 1 &&
+              afterCollapse.sections[0].blockStates->palette[0].state ==
+                  supported[0],
+          "collapsed single-value section decodes cleanly");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -970,6 +1058,7 @@ int main(int argc, char **argv) {
     testMovingPistonCodec();
     testUnifiedBlockEntitiesCodec();
     testChunkCodecAndEdit(scratch);
+    testPalettePruningAndBlendingData();
     if (argc == 3)
       (void)testRealFixture(argv[2]);
     std::cout << "terrain codec tests passed\n";

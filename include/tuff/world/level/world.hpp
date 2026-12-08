@@ -77,6 +77,21 @@ struct ScheduledFunction {
   std::int64_t triggerTime = 0;
   std::uint64_t sequentialId = 0;
   bool isTag = false;
+  std::string callbackId;
+};
+
+// 对应 26.1 `TimerQueue<MinecraftServer>`（`TimerQueue.java:22-116`）：
+// 服务端全局共享的 `/schedule` 事件队列，持久化至 `data/minecraft/scheduled_events.dat`，
+// 仅在主世界（Overworld）推进 `gameTime` 时每刻排空一次。
+struct ScheduledFunctionQueue {
+  std::vector<ScheduledFunction> events;
+  std::uint64_t nextSequentialId = 1;
+  bool dirty = false;
+
+  void schedule(std::string id, std::int64_t triggerTime, bool isTag,
+                bool replace, std::string callbackId = {});
+  int clear(std::string_view id);
+  void load(std::vector<ScheduledFunction> loaded);
 };
 
 struct AdvancementDefinition {
@@ -1003,6 +1018,22 @@ public:
   std::map<std::string, std::vector<std::string>, std::less<>> functionTags;
   std::vector<ScheduledFunction> scheduledFunctions;
 
+  void setSharedScheduledFunctions(
+      std::shared_ptr<ScheduledFunctionQueue> queue,
+      bool ownsTick = true) noexcept {
+    sharedScheduledFunctions_ = std::move(queue);
+    ownsScheduledFunctionTick_ = ownsTick;
+  }
+  const std::shared_ptr<ScheduledFunctionQueue> &
+  sharedScheduledFunctions() const noexcept {
+    return sharedScheduledFunctions_;
+  }
+  const std::vector<ScheduledFunction> &
+  activeScheduledFunctions() const noexcept {
+    return sharedScheduledFunctions_ ? sharedScheduledFunctions_->events
+                                     : scheduledFunctions;
+  }
+
   void scheduleFunction(std::string id, std::int64_t triggerTime, bool isTag,
                         bool replace);
   int clearScheduledFunction(std::string_view id);
@@ -1330,6 +1361,8 @@ private:
   mutable bool defaultAdvancementsSeeded_ = false;
   void ensureDefaultAdvancements() const;
   std::uint64_t nextScheduledFunctionSeq_ = 1;
+  std::shared_ptr<ScheduledFunctionQueue> sharedScheduledFunctions_;
+  bool ownsScheduledFunctionTick_ = true;
   bool skyDarkenOverride_ = false;
   bool surfaceSlimeChanceOverride_ = false;
   float lastAutoSurfaceSlimeChance_ = 0.5f;
