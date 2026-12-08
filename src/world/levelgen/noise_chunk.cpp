@@ -82,33 +82,6 @@ struct BlendOffsetState final : CustomDensityFunction {
   std::shared_ptr<const Blender> blender;
 };
 
-struct BlendDensityState final : CustomDensityFunction {
-  BlendDensityState(DensityNodePtr in, std::shared_ptr<const Blender> b)
-      : input(std::move(in)), blender(std::move(b)) {}
-
-  double compute(const DensityFunctionContext &ctx) override {
-    const double val = input ? input->compute(ctx) : 0.0;
-    return blender->blendDensity(ctx, val);
-  }
-
-  void fillArray(double *output, std::size_t count,
-                 DensityContextProvider &provider) override {
-    if (input)
-      input->fillArray(output, count, provider);
-    else
-      std::fill_n(output, count, 0.0);
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto c = provider.forIndex(static_cast<int>(i));
-      output[i] = blender->blendDensity(c, output[i]);
-    }
-  }
-
-  bool isYIndependent() const noexcept override { return false; }
-
-  DensityNodePtr input;
-  std::shared_ptr<const Blender> blender;
-};
-
 } // namespace
 
 struct NoiseChunk::Cache2DState final : CustomDensityFunction {
@@ -170,8 +143,7 @@ struct NoiseChunk::FlatCacheState final : CustomDensityFunction {
           const int quartZ = owner_.firstNoiseZ_ + z;
           const int blockZ = quartZ * 4;
           values[static_cast<std::size_t>(x + z * sizeXZ)] = function->compute(
-              DensityFunctionContext{blockX, 0, blockZ, nullptr, nullptr,
-                                     owner_.activeBlender()});
+              DensityFunctionContext{blockX, 0, blockZ});
         }
       }
     }
@@ -1012,15 +984,9 @@ DensityNodePtr NoiseChunk::wrapRec(const DensityNodePtr &node) {
     }
     case DensityNodeKind::BlendDensity: {
       DensityNodePtr c1 = rec(node->arg1);
-      if (activeBlender() != nullptr) {
-        result = density_functions::custom(
-            std::make_shared<BlendDensityState>(std::move(c1), blender_),
-            node->minValue, node->maxValue);
-      } else {
-        result = (c1.get() == node->arg1.get())
-                     ? node
-                     : density_functions::blendDensity(std::move(c1));
-      }
+      result = (c1.get() == node->arg1.get())
+                   ? node
+                   : density_functions::blendDensity(std::move(c1));
       break;
     }
     case DensityNodeKind::Marker:
@@ -1076,8 +1042,8 @@ int NoiseChunk::preliminarySurfaceLevel(int sampleX, int sampleZ) {
   }
   const int val = static_cast<int>(std::floor(
       preliminarySurfaceLevel_
-          ? preliminarySurfaceLevel_->compute(DensityFunctionContext{
-                quantizedX, 0, quantizedZ, nullptr, nullptr, activeBlend})
+          ? preliminarySurfaceLevel_->compute(
+                DensityFunctionContext{quantizedX, 0, quantizedZ})
           : 0.0));
   preliminarySurfaceLevelCache_[key] = val;
   return val;

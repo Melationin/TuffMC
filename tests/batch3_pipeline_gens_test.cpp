@@ -256,16 +256,21 @@ void testLevelStemGeneratorAndCustomDimensions(
 }
 
 void testWorldGenRegionIsolationAndDependencies() {
-  // 1. Carvers depends on Biomes at radius >= 1 so edge 3D biome lookup is not clamped.
+  // 1. Carvers matches 26.1 ChunkPyramid.GENERATION_PYRAMID (StructureStarts at radius 1..8),
+  //    while Surface depends on Biomes at radius 1 so edge 3D biome lookup reads neighbor Biomes.
   const ChunkStep &carversStep =
       ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Carvers);
-  assert(carversStep.directDependencies().getRadius() >= 1);
-  assert(static_cast<int>(carversStep.directDependencies().get(1)) >=
-         static_cast<int>(ChunkStatusId::Biomes));
+  assert(carversStep.directDependencies().getRadius() == 8);
+  assert(carversStep.directDependencies().get(1) ==
+         ChunkStatusId::StructureStarts);
 
   {
+    const ChunkStep &surfaceStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Surface);
+    assert(surfaceStep.directDependencies().get(1) == ChunkStatusId::Biomes);
+
     ProtoChunk center({0, 0}, -64, 384);
-    center.setPersistedStatus(ChunkStatusId::Surface);
+    center.setPersistedStatus(ChunkStatusId::Noise);
     for (int s = 0; s < center.sectionCount(); ++s)
       center.biomes(s, "minecraft:plains").fill("minecraft:plains");
 
@@ -274,7 +279,7 @@ void testWorldGenRegionIsolationAndDependencies() {
     for (int s = 0; s < east.sectionCount(); ++s)
       east.biomes(s, "minecraft:desert").fill("minecraft:desert");
 
-    const int r = carversStep.directDependencies().getRadius();
+    const int r = surfaceStep.directDependencies().getRadius();
     const int stride = r * 2 + 1;
     std::vector<BaseChunk *> cache(static_cast<std::size_t>(stride) * stride,
                                    nullptr);
@@ -283,7 +288,7 @@ void testWorldGenRegionIsolationAndDependencies() {
     cache[static_cast<std::size_t>(r) * stride +
           static_cast<std::size_t>(r + 1)] = &east;
 
-    WorldGenRegion region(carversStep, center, std::move(cache), r, 42);
+    WorldGenRegion region(surfaceStep, center, std::move(cache), r, 42);
     assert(region.getNoiseBiome(4, 16, 0) == "minecraft:desert");
   }
 

@@ -41,7 +41,7 @@ public:
       const std::function<bool(std::string_view)> &allowed, RandomSource &rng,
       const ClimateSampler &sampler) const;
 
-  std::optional<BiomeSearchResult> findBiomeHorizontal(
+  virtual std::optional<BiomeSearchResult> findBiomeHorizontal(
       int originX, int originY, int originZ, int searchRadius, int skipSteps,
       const std::function<bool(std::string_view)> &allowed, RandomSource &rng,
       bool findClosest, const ClimateSampler &sampler) const;
@@ -57,6 +57,12 @@ public:
                           const ClimateSampler &sampler) const override;
   std::string_view getNoiseBiome(int quartX, int quartY, int quartZ,
                                  const ClimateSampler &sampler) const override;
+
+  using BiomeSource::findBiomeHorizontal;
+  std::optional<BiomeSearchResult> findBiomeHorizontal(
+      int originX, int originY, int originZ, int searchRadius, int skipSteps,
+      const std::function<bool(std::string_view)> &allowed, RandomSource &rng,
+      bool findClosest, const ClimateSampler &sampler) const override;
 
 private:
   std::string biomeId_;

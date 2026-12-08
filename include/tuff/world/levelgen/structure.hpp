@@ -360,7 +360,7 @@ struct StructurePiece {
   Direction orientation = Direction::North;
   int genDepth = 0;
   int variant = 0;
-  std::uint32_t flags = 0;
+  mutable std::uint32_t flags = 0;
   float integrity = 1.0f;
   std::string lootTable;
   std::vector<int> extraData;

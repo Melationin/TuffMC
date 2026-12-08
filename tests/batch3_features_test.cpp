@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -475,6 +476,249 @@ int main(int argc, char **argv) {
     XoroshiroRandomSource rng(kSeed + 1100);
     assert(fungusCf->place(*fx.region, neGen, kSeed, rng, Pos{8, 40, 8}));
     assert(fx.center().getBlockState(8, 40, 8).is(Blocks::CRIMSON_STEM));
+  }
+
+  // 10. [S4B-P1-1] SpringFeature schedules a 0-delay fluid tick for water & lava springs
+  {
+    const ConfiguredFeature *waterSpring =
+        reg.findConfiguredFeature("minecraft:spring_water");
+    const ConfiguredFeature *lavaSpring =
+        reg.findConfiguredFeature("minecraft:spring_lava_overworld");
+    assert(waterSpring != nullptr && lavaSpring != nullptr);
+
+    RegionFixture fx(owGen, kSeed);
+    auto prepSpring = [&](Pos p) {
+      fx.setWorld(p.x, p.y, p.z, Blocks::AIR.defaultState());
+      fx.setWorld(p.x, p.y + 1, p.z, Blocks::STONE.defaultState());
+      fx.setWorld(p.x, p.y - 1, p.z, Blocks::STONE.defaultState());
+      fx.setWorld(p.x - 1, p.y, p.z, Blocks::STONE.defaultState());
+      fx.setWorld(p.x + 1, p.y, p.z, Blocks::STONE.defaultState());
+      fx.setWorld(p.x, p.y, p.z - 1, Blocks::STONE.defaultState());
+      fx.setWorld(p.x, p.y, p.z + 1, Blocks::AIR.defaultState());
+    };
+    const Pos waterPos{8, 64, 8};
+    const Pos lavaPos{4, 64, 4};
+    prepSpring(waterPos);
+    prepSpring(lavaPos);
+
+    XoroshiroRandomSource rng(kSeed + 1200);
+    assert(waterSpring->place(*fx.region, owGen, kSeed, rng, waterPos));
+    assert(lavaSpring->place(*fx.region, owGen, kSeed, rng, lavaPos));
+    assert(fx.center().getBlockState(waterPos.x, waterPos.y, waterPos.z)
+               .is(Blocks::WATER));
+    assert(fx.center().getBlockState(lavaPos.x, lavaPos.y, lavaPos.z)
+               .is(Blocks::LAVA));
+
+    bool foundWaterTick = false;
+    bool foundLavaTick = false;
+    for (const auto &tick : fx.center().fluidTicks()) {
+      if (tick.id == "minecraft:water" && tick.x == waterPos.x &&
+          tick.y == waterPos.y && tick.z == waterPos.z && tick.delay == 0) {
+        foundWaterTick = true;
+      }
+      if (tick.id == "minecraft:lava" && tick.x == lavaPos.x &&
+          tick.y == lavaPos.y && tick.z == lavaPos.z && tick.delay == 0) {
+        foundLavaTick = true;
+      }
+    }
+    assert(foundWaterTick);
+    assert(foundLavaTick);
+  }
+
+  // 11. [S4B-P1-2] BlockPile matches Java 26.1 BlockPos.betweenClosed (z -> y -> x) order
+  {
+    const ConfiguredFeature *melonPile =
+        reg.findConfiguredFeature("minecraft:pile_melon");
+    assert(melonPile != nullptr);
+    RegionFixture fx(owGen, kSeed);
+    fx.fill(60, 63, Blocks::STONE.defaultState());
+    const Pos origin{8, 64, 8};
+    const std::int64_t pileSeed = kSeed + 1300;
+    XoroshiroRandomSource rng(pileSeed);
+    assert(melonPile->place(*fx.region, owGen, kSeed, rng, origin));
+
+    // Exact Java 26.1 BlockPileFeature + BlockPos.betweenClosed oracle
+    XoroshiroRandomSource oracleRng(pileSeed);
+    const int xr = 2 + oracleRng.nextInt(2);
+    const int zr = 2 + oracleRng.nextInt(2);
+    std::map<std::tuple<int, int, int>, bool> expectedPlaced;
+    for (int z = -zr; z <= zr; ++z) {
+      for (int y = 0; y <= 1; ++y) {
+        for (int x = -xr; x <= xr; ++x) {
+          const float r1 = oracleRng.nextFloat();
+          const float r2 = oracleRng.nextFloat();
+          bool placeHere =
+              static_cast<float>(x * x + z * z) <= r1 * 10.0f - r2 * 6.0f;
+          if (!placeHere)
+            placeHere = (static_cast<double>(oracleRng.nextFloat()) < 0.031);
+          if (placeHere) {
+            const bool belowSolid =
+                (y == 0) || expectedPlaced[{origin.x + x, origin.y, origin.z + z}];
+            if (belowSolid) {
+              expectedPlaced[{origin.x + x, origin.y + y, origin.z + z}] = true;
+            }
+          }
+        }
+      }
+    }
+    int totalMelons = 0;
+    for (int z = -4; z <= 4; ++z) {
+      for (int y = 0; y <= 1; ++y) {
+        for (int x = -4; x <= 4; ++x) {
+          const Pos p{origin.x + x, origin.y + y, origin.z + z};
+          const bool got =
+              fx.center().getBlockState(p.x, p.y, p.z).is(Blocks::MELON);
+          const bool exp = expectedPlaced[{p.x, p.y, p.z}];
+          assert(got == exp);
+          if (got)
+            ++totalMelons;
+        }
+      }
+    }
+    assert(totalMelons > 0);
+  }
+
+  // 12. [S4B-P1-3] Tree decorators iterate same-Y positions in Java HashSet<BlockPos> order
+  {
+    ConfiguredFeature treeCf;
+    treeCf.kind = ConfiguredFeature::Kind::Tree;
+    auto &tc = treeCf.tree;
+    tc.trunkPlacer = TrunkPlacerKind::Straight;
+    tc.baseHeight = 4;
+    tc.heightRandA = 0;
+    tc.heightRandB = 0;
+    tc.foliagePlacer = FoliagePlacerKind::Blob;
+    tc.foliageRadius = IntProvider::constant(3);
+    tc.foliageOffset = IntProvider::constant(0);
+    tc.foliageHeight = 0;
+    tc.trunkProvider.kind = BlockStateProvider::Kind::Simple;
+    tc.trunkProvider.simpleState = Blocks::OAK_LOG.defaultState();
+    tc.foliageProvider.kind = BlockStateProvider::Kind::Simple;
+    tc.foliageProvider.simpleState = Blocks::OAK_LEAVES.defaultState();
+    tc.dirtProvider.kind = BlockStateProvider::Kind::Simple;
+    tc.dirtProvider.simpleState = Blocks::DIRT.defaultState();
+    ConfiguredFeature::TreeDecoratorConfig vineDec;
+    vineDec.kind = ConfiguredFeature::TreeDecoratorConfig::Kind::LeaveVine;
+    vineDec.probability = 0.5f;
+    tc.decorators.push_back(vineDec);
+
+    RegionFixture fx(owGen, kSeed);
+    fx.fill(60, 63, Blocks::DIRT.defaultState());
+    const Pos origin{8, 64, 8};
+    const std::int64_t treeSeed = kSeed + 1400;
+    XoroshiroRandomSource rng(treeSeed);
+    assert(treeCf.place(*fx.region, owGen, kSeed, rng, origin));
+
+    // Exact Java 26.1 HashSet<BlockPos> + LeaveVineDecorator oracle
+    XoroshiroRandomSource oRng(treeSeed);
+    (void)oRng.nextInt(1); // heightRandA
+    (void)oRng.nextInt(1); // heightRandB
+    struct JEntry {
+      Pos p;
+      std::uint32_t h;
+    };
+    std::vector<std::vector<JEntry>> buckets(16);
+    std::size_t sz = 0;
+    std::size_t thresh = 12;
+    auto jInsert = [&](Pos p) {
+      std::uint32_t h = (static_cast<std::uint32_t>(p.y) +
+                         static_cast<std::uint32_t>(p.z) * 31u) *
+                            31u +
+                        static_cast<std::uint32_t>(p.x);
+      h ^= (h >> 16);
+      buckets[h & (buckets.size() - 1u)].push_back({p, h});
+      if (++sz > thresh) {
+        const std::size_t oldCap = buckets.size();
+        const std::size_t newCap = oldCap << 1;
+        thresh = newCap - (newCap >> 2);
+        std::vector<std::vector<JEntry>> next(newCap);
+        for (std::size_t j = 0; j < oldCap; ++j) {
+          for (const auto &e : buckets[j]) {
+            next[(e.h & static_cast<std::uint32_t>(oldCap)) == 0u ? j
+                                                                  : j + oldCap]
+                .push_back(e);
+          }
+        }
+        buckets = std::move(next);
+      }
+    };
+    const int leafY = origin.y + 4;
+    std::map<std::tuple<int, int, int>, bool> isLeafOrVine;
+    for (int dx = -2; dx <= 2; ++dx) {
+      for (int dz = -2; dz <= 2; ++dz) {
+        if (std::abs(dx) == 2 && std::abs(dz) == 2) {
+          (void)oRng.nextInt(2);
+          continue;
+        }
+        const Pos lp{origin.x + dx, leafY, origin.z + dz};
+        jInsert(lp);
+        isLeafOrVine[{lp.x, lp.y, lp.z}] = true;
+      }
+    }
+    std::map<std::tuple<int, int, int>, bool> expectedVines;
+    for (const auto &bin : buckets) {
+      for (const auto &e : bin) {
+        const Pos p = e.p;
+        for (Direction d : {Direction::West, Direction::East, Direction::North,
+                            Direction::South}) {
+          if (oRng.nextFloat() < 0.5f) {
+            const Pos nb = p.relative(d);
+            if (!isLeafOrVine[{nb.x, nb.y, nb.z}]) {
+              expectedVines[{nb.x, nb.y, nb.z}] = true;
+              isLeafOrVine[{nb.x, nb.y, nb.z}] = true;
+            }
+          }
+        }
+      }
+    }
+    int matchedVines = 0;
+    for (int dx = -3; dx <= 3; ++dx) {
+      for (int dz = -3; dz <= 3; ++dz) {
+        const Pos p{origin.x + dx, leafY, origin.z + dz};
+        const bool gotVine =
+            fx.center().getBlockState(p.x, p.y, p.z).is(Blocks::VINE);
+        const bool expVine = expectedVines[{p.x, p.y, p.z}];
+        assert(gotVine == expVine);
+        if (gotVine)
+          ++matchedVines;
+      }
+    }
+    assert(matchedVines > 0);
+  }
+
+  // 13. [S4B-P1-4] Fallen logs use faceSturdy(Up, Full) (reject farmland/leaves, accept glass/top-slab)
+  {
+    const ConfiguredFeature *fallenOak =
+        reg.findConfiguredFeature("minecraft:fallen_oak_tree");
+    assert(fallenOak != nullptr);
+
+    auto countFallenLogs = [&](const BlockState &floorBlock) -> int {
+      RegionFixture fx(owGen, kSeed);
+      fx.fill(57, 63, floorBlock);
+      fx.setWorld(8, 63, 8, Blocks::GRASS_BLOCK.defaultState());
+      XoroshiroRandomSource rng(kSeed + 1500);
+      assert(fallenOak->place(*fx.region, owGen, kSeed, rng, Pos{8, 64, 8}));
+      int horizontalLogs = 0;
+      for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) {
+          for (int y = 60; y <= 66; ++y) {
+            if (x == 8 && y == 64 && z == 8)
+              continue; // stump
+            if (fx.center().getBlockState(x, y, z).is(Blocks::OAK_LOG))
+              ++horizontalLogs;
+          }
+        }
+      }
+      return horizontalLogs;
+    };
+
+    // Farmland (15px tall) and oak_leaves (empty support shape) must NOT support fallen logs
+    assert(countFallenLogs(Blocks::FARMLAND.defaultState()) == 0);
+    assert(countFallenLogs(Blocks::OAK_LEAVES.defaultState()) == 0);
+    // Glass (full cube, non-conductor) and top stone slab (full top face) MUST support fallen logs
+    assert(countFallenLogs(Blocks::GLASS.defaultState()) > 0);
+    assert(countFallenLogs(
+               Blocks::STONE_SLAB.defaultState().with("type", "top")) > 0);
   }
 
   std::cout << "batch3_features_test passed!\n";

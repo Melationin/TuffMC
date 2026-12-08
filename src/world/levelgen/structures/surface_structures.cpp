@@ -1161,12 +1161,19 @@ void placeShipwreck(const StructurePiece &piece,
   if (!tmpl)
     return;
 
+  constexpr std::uint32_t kFlagHeightAdjusted = 1u << 0;
+  constexpr std::uint32_t kFlagHasCachedY = 1u << 1;
+
   const bool isBeached = (piece.variant != 0);
-  const bool alreadyAdjusted = (piece.flags & 1u) != 0u;
+  const bool alreadyAdjusted = (piece.flags & kFlagHeightAdjusted) != 0u;
   const bool tooBig = (tmpl->size.x > 32 || tmpl->size.y > 32);
 
   Pos placementPos = piece.position;
-  if (!alreadyAdjusted && !tooBig) {
+  if (alreadyAdjusted) {
+    if ((piece.flags & kFlagHasCachedY) != 0u) {
+      placementPos.y = piece.cachedHeightPosition;
+    }
+  } else if (!tooBig) {
     const HeightmapType hmType = isBeached ? HeightmapType::WorldSurfaceWG
                                            : HeightmapType::OceanFloorWG;
     int minTerrainY = region.maxY() + 1;
@@ -1199,12 +1206,14 @@ void placeShipwreck(const StructurePiece &piece,
     }
     if (count > 0) {
       const int mean = sum / count;
-      LegacyRandomSource pieceRng(
-          region.seed() ^ positionalSeedHash(piece.position.x, piece.position.y,
-                                             piece.position.z));
-      placementPos.y = isBeached
-                           ? (minTerrainY - tmpl->size.y / 2 - pieceRng.nextInt(3))
-                           : mean;
+      // Matches Java 26.1 `ShipwreckPieces.ShipwreckPiece.postProcess` / `calculateBeachedPosition`
+      // (`ShipwreckPieces.java:166,178-185`): roll burial depth from placement `rng` on the first
+      // chunk and cache/retain the adjusted Y across all subsequent chunks of the wreck.
+      const int adjustedY =
+          isBeached ? (minTerrainY - tmpl->size.y / 2 - rng.nextInt(3)) : mean;
+      placementPos.y = adjustedY;
+      piece.cachedHeightPosition = adjustedY;
+      piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
     }
   }
 
@@ -1303,16 +1312,11 @@ constexpr std::array<std::string_view, 4> kBigColdMossyRuins{
 };
 
 void addOceanRuinPiecesForPos(const StructureDefinition &def,
-                              const NoiseBasedChunkGenerator &gen,
-                              std::int64_t worldSeed,
                               const StructureTemplateCache &templates,
                               Pos position, Rotation rot, RandomSource &random,
                               bool isLarge, float baseIntegrity,
                               std::vector<StructurePiece> &outPieces) {
   const bool isCold = (def.oceanRuinTemp == "cold");
-  const int oceanFloorY =
-      gen.getBaseHeight(position.x, position.z, HeightmapType::OceanFloorWG,
-                        worldSeed);
 
   auto pushOne = [&](std::string_view tid, float integrity) {
     const auto *tmpl = templates.getOrLoad(tid);
@@ -1331,7 +1335,6 @@ void addOceanRuinPiecesForPos(const StructureDefinition &def,
     p.liquidSettings = LiquidSettings::ApplyWaterlogging;
     p.integrity = integrity;
     p.variant = (isCold ? 1 : 0) | (isLarge ? 2 : 0);
-    p.extraData.push_back(oceanFloorY);
     outPieces.push_back(std::move(p));
   };
 
@@ -1382,7 +1385,7 @@ std::optional<StructureStart> generateOceanRuin(
   start.chunkPos = chunkPos;
   start.terrainAdjustment = def.terrainAdjustment;
 
-  addOceanRuinPiecesForPos(def, gen, worldSeed, *templates, offset, rot, random,
+  addOceanRuinPiecesForPos(def, *templates, offset, rot, random,
                            isLarge, baseIntegrity, start.pieces);
 
   if (isLarge && random.nextFloat() <= def.clusterProbability) {
@@ -1431,7 +1434,7 @@ std::optional<StructureStart> generateOceanRuin(
                            pos.z + nextDelta.z};
       const BoundingBox nextBB = BoundingBox::fromCorners(pos, nextCorner);
       if (!nextBB.intersects(parentBB)) {
-        addOceanRuinPiecesForPos(def, gen, worldSeed, *templates, pos, nextRot,
+        addOceanRuinPiecesForPos(def, *templates, pos, nextRot,
                                  random, false, 0.8f, start.pieces);
       }
     }
@@ -1495,12 +1498,14 @@ void placeOceanRuin(const StructurePiece &piece,
   const bool isCold = (piece.variant & 1) != 0;
   const bool isLarge = (piece.variant & 2) != 0;
 
+  // Matches Java 26.1 `OceanRuinPieces.OceanRuinPiece.postProcess` (`OceanRuinPieces.java:349-356`):
+  // sample the live generated `OCEAN_FLOOR_WG` height at the anchor column right before `getHeight`.
   Pos pos = piece.position;
-  if (!piece.extraData.empty()) {
-    pos.y = piece.extraData[0];
-  } else if (region.getChunkIfAllowed(pos.x >> 4, pos.z >> 4,
-                                      ChunkStatusId::Empty) != nullptr) {
+  if (region.getChunkIfAllowed(pos.x >> 4, pos.z >> 4,
+                               ChunkStatusId::Empty) != nullptr) {
     pos.y = region.getHeight(HeightmapType::OceanFloorWG, pos.x, pos.z) + 1;
+  } else if (!piece.extraData.empty()) {
+    pos.y = piece.extraData[0];
   }
 
   const Pos cornerDelta = StructureTemplate::transformPos(

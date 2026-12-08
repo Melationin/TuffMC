@@ -65,6 +65,10 @@ public:
     return settings_;
   }
   int getSpawnHeight(int levelMinY, int levelHeight) const noexcept;
+  // 对齐 Java 26.1 `FlatLevelSource.getBaseHeight` (lines 93-105)：
+  // 自顶向下扫描平坦层栈（`fillNoiseLayers_`），返回首个满足 `heightmapMatches(type, state)`
+  // 的层顶部 `levelMinY_ + layerIdx + 1`，未命中返回 `levelMinY_`。
+  int getBaseHeight(int x, int z, HeightmapType type) const noexcept;
   // 对齐 `FlatLevelSource.createState` -> `ChunkGeneratorStructureState.createForFlat`：
   // 固定使用 `concentricRingsSeed = 0`（同时保留 `levelSeed = worldSeed` 用于非同心圆结构）。
   ChunkGeneratorStructureState &

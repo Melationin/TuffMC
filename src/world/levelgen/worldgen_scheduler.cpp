@@ -4,6 +4,7 @@
 #include "tuff/world/light/chunk_input.hpp"
 #include "tuff/world/light/service.hpp"
 #include "tuff/world/chunk/terrain_codec.hpp"
+#include "tuff/world/levelgen/structure.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,18 +46,21 @@ StageScheduleSpec scheduleSpecForStage(ChunkStatusId stage, bool loadingPath) no
     }
   }
   switch (stage) {
-  case ChunkStatusId::Carvers:
+  case ChunkStatusId::StructureReferences:
+    return {true, 8, ChunkStatusId::StructureStarts, 0, false};
   case ChunkStatusId::Noise:
   case ChunkStatusId::Surface:
     return {true, 1, ChunkStatusId::Biomes, 0, false};
-  case ChunkStatusId::Spawn:
-    return {true, 1, ChunkStatusId::InitializeLight, 0, false};
+  case ChunkStatusId::Carvers:
+    return {};
   case ChunkStatusId::Features:
     return {true, 1, ChunkStatusId::Carvers, 1, false};
   case ChunkStatusId::InitializeLight:
     return {false, 0, ChunkStatusId::Empty, 0, true};
   case ChunkStatusId::Light:
     return {true, 1, ChunkStatusId::InitializeLight, 0, false};
+  case ChunkStatusId::Spawn:
+    return {true, 1, ChunkStatusId::Biomes, 0, false};
   default:
     return {};
   }
@@ -1479,6 +1483,64 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
         if (!nc->isProtoChunk() || chunkPersistedStatus(*nc) == ChunkStatusId::Full)
           markReadOnly(idx);
         pinned.push_back(std::move(nc));
+      }
+    }
+  }
+  const bool needsStructureStartNeighbors =
+      !loadingPath &&
+      (nextStage == ChunkStatusId::Noise ||
+       nextStage == ChunkStatusId::Features);
+  if (needsStructureStartNeighbors && radius > populateRadius) {
+    auto attachStructureNeighbor = [&](ChunkTicketPos nPos, bool probeDisk) {
+      const int dx = nPos.x - holder.pos().x;
+      const int dz = nPos.z - holder.pos().z;
+      if (std::abs(dx) > radius || std::abs(dz) > radius ||
+          (dx == 0 && dz == 0))
+        return;
+      const std::size_t idx =
+          static_cast<std::size_t>(dz + radius) * stride +
+          static_cast<std::size_t>(dx + radius);
+      if (squareCache[idx] != nullptr)
+        return;
+      std::shared_ptr<BaseChunk> nc;
+      if (auto existing = findHolder(nPos)) {
+        nc = existing->chunkShared();
+      } else if (probeDisk && diskStore_ != nullptr) {
+        const StoreReadResult raw = diskStore_->readChunk(nPos);
+        if (raw.status == StoreReadStatus::Found) {
+          std::string err;
+          if (auto decoded = decodeProtoChunkNbt(
+                  raw.nbt, generator_.chunkMinY(), generator_.chunkHeight(),
+                  err)) {
+            nc = std::make_shared<ProtoChunk>(std::move(*decoded));
+          }
+        }
+      }
+      if (nc) {
+        squareCache[idx] = nc.get();
+        if (!nc->isProtoChunk() ||
+            chunkPersistedStatus(*nc) == ChunkStatusId::Full) {
+          markReadOnly(idx);
+        }
+        pinned.push_back(std::move(nc));
+      }
+    };
+    if (const ChunkStructureData *refData = findChunkStructureData(*proto)) {
+      for (const auto &[structId, startChunks] : refData->references) {
+        (void)structId;
+        for (const ChunkTicketPos &startPos : startChunks) {
+          attachStructureNeighbor(startPos, /*probeDisk=*/true);
+        }
+      }
+    } else {
+      for (int dz = -radius; dz <= radius; ++dz) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+          if (std::abs(dx) <= populateRadius && std::abs(dz) <= populateRadius)
+            continue;
+          attachStructureNeighbor(
+              ChunkTicketPos{holder.pos().x + dx, holder.pos().z + dz},
+              /*probeDisk=*/false);
+        }
       }
     }
   }

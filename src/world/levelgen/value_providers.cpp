@@ -183,8 +183,10 @@ int IntProvider::sample(RandomSource &rng) const {
     return std::clamp(child[0].sample(rng), minInclusive, maxInclusive);
   case IntProviderKind::ClampedNormal: {
     const float v = mean + static_cast<float>(rng.nextGaussian()) * deviation;
-    return std::clamp(static_cast<int>(std::round(v)), minInclusive,
-                      maxInclusive);
+    const float clamped =
+        std::clamp(v, static_cast<float>(minInclusive),
+                   static_cast<float>(maxInclusive));
+    return static_cast<int>(clamped);
   }
   case IntProviderKind::WeightedList: {
     if (weighted.empty())

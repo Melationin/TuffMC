@@ -131,27 +131,85 @@ private:
 
 constexpr double kPi = 3.14159265358979323846;
 
-struct PosHash {
-  std::size_t operator()(Pos p) const noexcept {
-    std::size_t h = static_cast<std::size_t>(p.x) * 73856093ULL;
-    h ^= static_cast<std::size_t>(p.y) * 19349663ULL;
-    h ^= static_cast<std::size_t>(p.z) * 83492791ULL;
-    return h;
-  }
-};
-
+// Matches OpenJDK `java.util.HashSet<BlockPos>` (backed by `java.util.HashMap`,
+// initial capacity 16, load factor 0.75, `Vec3i.hashCode() = (y + z * 31) * 31 + x`,
+// `HashMap.hash(k) = h ^ (h >>> 16)`), so `TreeDecorator.Context` sees the exact
+// same iteration order within each Y layer as Java 26.1 (`TreeFeature.java:128-130`,
+// `TreeDecorator.java:45-50`).
 struct PosSet {
+  struct Entry {
+    Pos pos;
+    std::uint32_t hash;
+  };
   std::vector<Pos> order;
-  phmap::flat_hash_set<Pos, PosHash> seen;
+  std::vector<std::vector<Entry>> buckets;
+  std::size_t threshold = 0;
+
+  static std::uint32_t javaHash(Pos p) noexcept {
+    const std::uint32_t ux = static_cast<std::uint32_t>(p.x);
+    const std::uint32_t uy = static_cast<std::uint32_t>(p.y);
+    const std::uint32_t uz = static_cast<std::uint32_t>(p.z);
+    const std::uint32_t h = (uy + uz * 31u) * 31u + ux;
+    return h ^ (h >> 16);
+  }
+
+  void resize() {
+    const std::size_t oldCap = buckets.size();
+    const std::size_t newCap = oldCap == 0u ? 16u : (oldCap << 1);
+    threshold = newCap - (newCap >> 2); // 0.75 * newCap
+    std::vector<std::vector<Entry>> next(newCap);
+    for (std::size_t j = 0; j < oldCap; ++j) {
+      for (const Entry &e : buckets[j]) {
+        const std::size_t dst =
+            (e.hash & static_cast<std::uint32_t>(oldCap)) == 0u ? j
+                                                                : (j + oldCap);
+        next[dst].push_back(e);
+      }
+    }
+    buckets = std::move(next);
+  }
 
   bool add(Pos p) {
-    if (seen.insert(p).second) {
-      order.push_back(p);
-      return true;
+    if (buckets.empty())
+      resize();
+    const std::uint32_t h = javaHash(p);
+    const std::size_t idx = h & (buckets.size() - 1u);
+    auto &bin = buckets[idx];
+    for (const Entry &e : bin) {
+      if (e.pos == p)
+        return false;
+    }
+    bin.push_back(Entry{p, h});
+    order.push_back(p);
+    if (bin.size() >= 9u && buckets.size() < 64u)
+      resize();
+    if (order.size() > threshold)
+      resize();
+    return true;
+  }
+
+  bool contains(Pos p) const noexcept {
+    if (buckets.empty())
+      return false;
+    const std::uint32_t h = javaHash(p);
+    const auto &bin = buckets[h & (buckets.size() - 1u)];
+    for (const Entry &e : bin) {
+      if (e.pos == p)
+        return true;
     }
     return false;
   }
-  bool contains(Pos p) const noexcept { return seen.count(p) != 0; }
+
+  std::vector<Pos> javaHashOrder() const {
+    std::vector<Pos> out;
+    out.reserve(order.size());
+    for (const auto &bin : buckets) {
+      for (const Entry &e : bin)
+        out.push_back(e.pos);
+    }
+    return out;
+  }
+
   bool empty() const noexcept { return order.empty(); }
 };
 
@@ -1253,7 +1311,7 @@ void createFoliageForAttachment(const ConfiguredFeature::TreeConfig &cfg,
 // ============================================================================
 
 std::vector<Pos> sortedByY(const PosSet &s) {
-  std::vector<Pos> out = s.order;
+  std::vector<Pos> out = s.javaHashOrder();
   std::stable_sort(out.begin(), out.end(),
                    [](Pos a, Pos b) { return a.y < b.y; });
   return out;
@@ -1880,6 +1938,7 @@ bool placeFallenTreeFeatureImpl(const ConfiguredFeature::FallenTreeConfig &cfg,
     regionSetBlockState(region, pos.x, pos.y, pos.z, st, 3);
     return pos;
   };
+  // Matches Java 26.1 `FallenTreeFeature.isOverSolidGround` (`isFaceSturdy(..., Direction.UP)` -> `SupportType.FULL`).
   auto isOverSolid = [&](Pos p) {
     return blockMatchesFaceSturdyUp(
         regionGetBlockState(region, p.x, p.y - 1, p.z));

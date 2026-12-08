@@ -1449,8 +1449,11 @@ nbt::Tag encodeChunkStructureDataTag(
           addField(child, "TuffAirOnly", nbt::Tag::makeByte(1));
         if (piece.ignoreEntities)
           addField(child, "TuffIgnoreEnt", nbt::Tag::makeByte(1));
-        if (piece.cachedHeightPosition >= 0)
+        if (piece.cachedHeightPosition >= 0 ||
+            (piece.proceduralType == ProceduralPieceType::Shipwreck &&
+             (piece.flags & 2u) != 0u)) {
           addField(child, "TuffCachedH", makeInt(piece.cachedHeightPosition));
+        }
         if (piece.kind == StructurePiece::Kind::SimpleBoxFill) {
           addField(child, "TuffFillBlock",
                    codec::NbtCodec<BlockState>::encode(piece.fillBlock));

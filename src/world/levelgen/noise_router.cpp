@@ -21,6 +21,12 @@ std::string normalizeId(std::string_view raw) {
   return std::string(raw);
 }
 
+std::string normalizeTagOrId(std::string_view raw) {
+  if (!raw.empty() && raw.front() == '#')
+    return "#" + normalizeId(raw.substr(1));
+  return normalizeId(raw);
+}
+
 template <class Map, class Fn>
 auto lookupWithNormalizedView(const Map &map, std::string_view raw, Fn &&fn) {
   if (raw.find(':') != std::string_view::npos)
@@ -779,11 +785,11 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
       if (root.isObject()) {
         if (JsonVal carversVal = root["carvers"]) {
           if (carversVal.isString()) {
-            bgi.carvers.push_back(normalizeId(carversVal.asStringView()));
+            bgi.carvers.push_back(normalizeTagOrId(carversVal.asStringView()));
           } else if (carversVal.isArray()) {
             for (JsonVal el : carversVal.items()) {
               bgi.carvers.push_back(
-                  normalizeId(asString(el, id + ".carvers")));
+                  normalizeTagOrId(asString(el, id + ".carvers")));
             }
           }
         }
@@ -861,6 +867,80 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
     std::vector<std::string> visiting;
     for (const auto &[tagId, _] : rawTags)
       (void)resolveTag(resolveTag, tagId, visiting);
+  }
+
+  {
+    std::vector<std::filesystem::path> carverTagDirs;
+    carverTagDirs.push_back(worldgenDir / "tags" / "worldgen" /
+                            "configured_carver");
+    carverTagDirs.push_back(worldgenDir / "tags" / "configured_carver");
+    if (worldgenDir.filename() == "worldgen") {
+      carverTagDirs.push_back(worldgenDir.parent_path() / "tags" / "worldgen" /
+                              "configured_carver");
+    }
+    std::map<std::string, std::vector<std::string>, std::less<>> rawCarverTags;
+    for (const auto &carverTagDir : carverTagDirs) {
+      if (!std::filesystem::exists(carverTagDir))
+        continue;
+      for (const auto &entry :
+           std::filesystem::recursive_directory_iterator(carverTagDir)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".json")
+          continue;
+        const std::string id = jsonStemId(carverTagDir, entry.path());
+        const JsonDoc doc = parseJsonFile(entry.path());
+        const JsonVal root = doc.root();
+        std::vector<std::string> entries;
+        if (root.isObject()) {
+          if (JsonVal values = root["values"]; values && values.isArray()) {
+            for (JsonVal v : values.items()) {
+              if (v.isString()) {
+                entries.push_back(v.asString());
+              } else if (v.isObject()) {
+                if (JsonVal idVal = v["id"]; idVal && idVal.isString()) {
+                  entries.push_back(idVal.asString());
+                }
+              }
+            }
+          }
+        }
+        rawCarverTags.emplace(id, std::move(entries));
+      }
+    }
+    auto resolveCarverTag = [&](auto &self, const std::string &tagId,
+                                std::vector<std::string> &visiting)
+        -> const std::vector<std::string> & {
+      if (auto it = reg.carverTags_.find(tagId); it != reg.carverTags_.end())
+        return it->second;
+      std::vector<std::string> resolved;
+      if (std::find(visiting.begin(), visiting.end(), tagId) !=
+          visiting.end()) {
+        return reg.carverTags_.emplace(tagId, std::move(resolved))
+            .first->second;
+      }
+      visiting.push_back(tagId);
+      auto appendUnique = [&](const std::string &cid) {
+        if (std::find(resolved.begin(), resolved.end(), cid) == resolved.end())
+          resolved.push_back(cid);
+      };
+      if (auto rawIt = rawCarverTags.find(tagId);
+          rawIt != rawCarverTags.end()) {
+        for (const std::string &item : rawIt->second) {
+          if (!item.empty() && item.front() == '#') {
+            const std::string nested = normalizeId(item.substr(1));
+            const auto &sub = self(self, nested, visiting);
+            for (const std::string &cid : sub)
+              appendUnique(cid);
+          } else {
+            appendUnique(normalizeId(item));
+          }
+        }
+      }
+      visiting.pop_back();
+      return reg.carverTags_.emplace(tagId, std::move(resolved)).first->second;
+    };
+    std::vector<std::string> carverVisiting;
+    for (const auto &[tagId, _] : rawCarverTags)
+      (void)resolveCarverTag(resolveCarverTag, tagId, carverVisiting);
   }
 
   const auto nsDir = worldgenDir / "noise_settings";
@@ -978,7 +1058,8 @@ WorldgenRegistries::WorldgenRegistries(const WorldgenRegistries &other)
     : noises_(other.noises_), densityFunctions_(other.densityFunctions_),
       noiseSettings_(other.noiseSettings_), biomeClimates_(other.biomeClimates_),
       biomeGenerations_(other.biomeGenerations_), carvers_(other.carvers_),
-      biomeTags_(other.biomeTags_), structures_(other.structures_),
+      carverTags_(other.carverTags_), biomeTags_(other.biomeTags_),
+      structures_(other.structures_),
       structureSets_(other.structureSets_),
       processorLists_(other.processorLists_),
       templatePools_(other.templatePools_),
@@ -1000,6 +1081,7 @@ WorldgenRegistries::operator=(const WorldgenRegistries &other) {
   biomeClimates_ = other.biomeClimates_;
   biomeGenerations_ = other.biomeGenerations_;
   carvers_ = other.carvers_;
+  carverTags_ = other.carverTags_;
   biomeTags_ = other.biomeTags_;
   structures_ = other.structures_;
   structureSets_ = other.structureSets_;
@@ -1034,6 +1116,7 @@ void WorldgenRegistries::rebuildLookupIndices() {
   indexMap(biomeClimates_, biomeClimateIdx_);
   indexMap(biomeGenerations_, biomeGenerationIdx_);
   indexMap(carvers_, carverIdx_);
+  indexMap(carverTags_, carverTagIdx_);
   indexMap(biomeTags_, biomeTagIdx_);
   indexMap(structures_, structureIdx_);
   indexMap(structureSets_, structureSetIdx_);
@@ -1045,12 +1128,25 @@ void WorldgenRegistries::rebuildLookupIndices() {
   indexMap(structureSpawns_, structureSpawnIdx_);
 
   // 预解析所有 BiomeGenerationSettings 中的 carver 指针与 feature 集合，消除热路径字符串线性查找
+  // 支持 `#tag`（包括单字符串 `"#..."` 与列表条目 `"#..."`）按声明顺序展开后再分配 carver 种子索引。
   for (auto &[biomeKey, gen] : biomeGenerations_) {
     (void)biomeKey;
     gen.resolvedCarvers.clear();
     gen.resolvedCarvers.reserve(gen.carvers.size());
-    for (const std::string &carverId : gen.carvers)
-      gen.resolvedCarvers.push_back(findCarver(carverId));
+    for (const std::string &carverEntry : gen.carvers) {
+      if (!carverEntry.empty() && carverEntry.front() == '#') {
+        if (const auto *tagEntries =
+                findCarverTag(std::string_view(carverEntry).substr(1))) {
+          for (const std::string &cid : *tagEntries) {
+            if (const ConfiguredCarver *c = findCarver(cid))
+              gen.resolvedCarvers.push_back(c);
+          }
+        }
+      } else {
+        if (const ConfiguredCarver *c = findCarver(carverEntry))
+          gen.resolvedCarvers.push_back(c);
+      }
+    }
     gen.allFeatureSet.clear();
     for (const auto &stepVec : gen.features) {
       for (const std::string &fid : stepVec)
@@ -1137,6 +1233,13 @@ WorldgenRegistries::findBiomeGeneration(std::string_view id) const {
 const ConfiguredCarver *
 WorldgenRegistries::findCarver(std::string_view id) const {
   return findPtrInHash(carverIdx_, id);
+}
+
+const std::vector<std::string> *
+WorldgenRegistries::findCarverTag(std::string_view tagId) const {
+  if (!tagId.empty() && tagId.front() == '#')
+    tagId.remove_prefix(1);
+  return findPtrInHash(carverTagIdx_, tagId);
 }
 
 const std::vector<std::string> *

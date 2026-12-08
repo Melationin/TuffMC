@@ -111,11 +111,7 @@ void regionScheduleFluidTick(WorldGenRegion &region, int x, int y, int z,
 }
 
 bool blockMatchesFaceSturdyUp(const BlockState &s) noexcept {
-  if (s.isAir() || s.block().isLiquid())
-    return false;
-  return s.block().metadata().conductor || s.block().isLeaves() ||
-         s.is(Blocks::FARMLAND) || s.is(Blocks::SOUL_SAND) ||
-         s.is(Blocks::MUD);
+  return faceSturdy(s, Direction::Up, SupportType::Full);
 }
 
 bool isBlockSolidState(const BlockState &state) {
@@ -375,8 +371,15 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
     return false;
   }
   if (state.is(Blocks::SNOW)) {
-    return isFaceSturdyUpApprox(below) &&
-           !region.hasTag(below, BlockTag::CannotSupportSnowLayer);
+    if (region.hasTag(below, BlockTag::CannotSupportSnowLayer))
+      return false;
+    if (region.hasBlockTag(below, "minecraft:support_override_snow_layer")
+            .value_or(false)) {
+      return true;
+    }
+    return faceSturdy(below, Direction::Up, SupportType::Full) ||
+           below.block().isLeaves() ||
+           (below.is(Blocks::SNOW) && below.getView("layers") == "8");
   }
   return !below.isAir();
 }
@@ -1562,6 +1565,12 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
     }
     if (rocks == rockCount && holes == holeCount) {
       safeSetBlockState(region, origin.x, origin.y, origin.z, springState, 2);
+      const FluidState springFluid = fluidStateOf(springState);
+      if (!springFluid.isEmpty()) {
+        feature_detail::regionScheduleFluidTick(region, origin.x, origin.y,
+                                                origin.z, springFluid.getType(),
+                                                0);
+      }
       return true;
     }
     return false;
@@ -1699,16 +1708,18 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
       return false;
     const int xr = 2 + rng.nextInt(2);
     const int zr = 2 + rng.nextInt(2);
-    for (int y = 0; y <= 1; ++y) {
-      for (int x = -xr; x <= xr; ++x) {
-        for (int z = -zr; z <= zr; ++z) {
+    // Match Java 26.1 `BlockPos.betweenClosed(origin.offset(-xr, 0, -zr), origin.offset(xr, 1, zr))`
+    // (`BlockPos.java:406-425`): X advances fastest, then Y, then Z (`z` outer -> `y` middle -> `x` inner).
+    for (int z = -zr; z <= zr; ++z) {
+      for (int y = 0; y <= 1; ++y) {
+        for (int x = -xr; x <= xr; ++x) {
           const Pos bp{origin.x + x, origin.y + y, origin.z + z};
           const float r1 = rng.nextFloat();
           const float r2 = rng.nextFloat();
           bool placeHere =
               static_cast<float>(x * x + z * z) <= r1 * 10.0f - r2 * 6.0f;
           if (!placeHere)
-            placeHere = (rng.nextFloat() < 0.031f);
+            placeHere = (static_cast<double>(rng.nextFloat()) < 0.031);
           if (placeHere && safeGetBlockState(region, bp.x, bp.y, bp.z).isAir()) {
             const BlockState below =
                 safeGetBlockState(region, bp.x, bp.y - 1, bp.z);

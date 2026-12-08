@@ -44,6 +44,19 @@ ClampedHeightRange clampHeightRange(int settingsMinY, int settingsHeight,
   return ClampedHeightRange{newMinY, std::max(0, newTop - newMinY)};
 }
 
+// Mirrors Java 26.1 `WorldGenerationContext(ChunkGenerator, LevelHeightAccessor)`:
+// `minY = max(heightAccessor.getMinY(), generator.getMinY())` and
+// `genDepth = min(heightAccessor.getHeight(), generator.getGenDepth())` independently.
+WorldGenerationContext makeWorldGenerationContext(int generatorMinY,
+                                                  int generatorGenDepth,
+                                                  int accessorMinY,
+                                                  int accessorHeight) noexcept {
+  return WorldGenerationContext{
+      std::max(accessorMinY, generatorMinY),
+      std::max(0, std::min(accessorHeight, generatorGenDepth)),
+  };
+}
+
 bool isBlendingSurfaceBlock(const Block &block) noexcept {
   return &block == &Blocks::PODZOL || &block == &Blocks::GRAVEL ||
          &block == &Blocks::GRASS_BLOCK || &block == &Blocks::STONE ||
@@ -480,6 +493,11 @@ void NoiseBasedChunkGenerator::setConcentricRingsEnabled(bool enabled) {
   structureStates_.clear();
 }
 
+void NoiseBasedChunkGenerator::setBaseHeightOverride(
+    std::function<int(int, int, HeightmapType)> fn) {
+  baseHeightOverride_ = std::move(fn);
+}
+
 std::shared_ptr<const NoiseBasedChunkGenerator::StructureStartsMap>
 NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
                                             std::int64_t worldSeed) const {
@@ -659,11 +677,10 @@ void NoiseBasedChunkGenerator::createReferences(WorldGenRegion &region,
       if (const BaseChunk *nb = region.getChunkIfAllowed(
               sx, sz, ChunkStatusId::StructureStarts)) {
         if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
-            srcData && srcData->startsPopulated) {
-          if (!srcData->starts.empty())
-            collectFromStarts(srcData->starts, srcPos);
-          continue;
+            srcData && !srcData->starts.empty()) {
+          collectFromStarts(srcData->starts, srcPos);
         }
+        continue;
       }
       const auto srcStarts = structureStartsAt(srcPos, worldSeed);
       if (!srcStarts->empty())
@@ -714,14 +731,13 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
         for (const ChunkTicketPos &startPos : startChunks) {
           if (const BaseChunk *nb = region->getChunkIfAllowed(
                   startPos.x, startPos.z, ChunkStatusId::StructureStarts)) {
-            if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
-                srcData && srcData->startsPopulated) {
+            if (const ChunkStructureData *srcData = findChunkStructureData(*nb)) {
               if (auto it = srcData->starts.find(structId);
                   it != srcData->starts.end() && it->second.isValid()) {
                 starts.push_back(&it->second);
               }
-              continue;
             }
+            continue;
           }
           auto srcStarts = structureStartsAt(startPos, worldSeed);
           if (auto it = srcStarts->find(structId);
@@ -1335,12 +1351,9 @@ void NoiseBasedChunkGenerator::buildSurface(WorldGenRegion &region,
     }
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
-  const int boundMinY = std::max(levelMinY_, chunk.minY());
-  const int boundTop = std::min(levelMinY_ + levelHeight_, chunk.maxY());
-  const ClampedHeightRange clamped = clampHeightRange(
-      settings_.minY, settings_.height, boundMinY,
-      std::max(0, boundTop - boundMinY));
-  if (clamped.height <= 0)
+  const WorldGenerationContext genCtx = makeWorldGenerationContext(
+      settings_.minY, settings_.height, region.minY(), region.height());
+  if (genCtx.genDepth <= 0)
     return;
 
   // 对齐 Java 26.1 `SurfaceSystem.buildSurface` (lines 91-100)：
@@ -1380,7 +1393,7 @@ void NoiseBasedChunkGenerator::buildSurface(WorldGenRegion &region,
 
   rs.surfaceSystem(settings_).buildSurface(
       rs, biomeManager, reader, registries_, settings_.legacyRandomSource,
-      clamped.minY, clamped.height, chunk, nc, settings_.surfaceRule);
+      genCtx.minGenY, genCtx.genDepth, chunk, nc, settings_.surfaceRule);
 
   if (!protectedSections.empty()) {
     bool anyRestored = false;
@@ -1478,16 +1491,11 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       [this, &rs](int qx, int qy, int qz) -> std::string_view {
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
-  const int boundMinY = std::max({levelMinY_, chunk.minY(),
-                                  chunk.generationMinY()});
-  const int boundTop = std::min({levelMinY_ + levelHeight_, chunk.maxY(),
-                                 chunk.generationMaxY()});
-  const ClampedHeightRange clamped = clampHeightRange(
-      settings_.minY, settings_.height, boundMinY,
-      std::max(0, boundTop - boundMinY));
-  WorldGenerationContext genCtx{clamped.minY, clamped.height};
+  const WorldGenerationContext genCtx = makeWorldGenerationContext(
+      settings_.minY, settings_.height, chunk.generationMinY(),
+      chunk.generationHeight());
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
-  if (clamped.height <= 0)
+  if (genCtx.genDepth <= 0)
     return;
 
   CarvingMask oldChunkProtected(chunk.minY(), chunk.height());
@@ -1506,28 +1514,34 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       }
     }
   }
-  CarvingMask workingMask =
-      hasOldChunkProtection ? CarvingMask(mask)
-                            : CarvingMask(chunk.minY(), chunk.height());
-  if (hasOldChunkProtection) {
+  const int ctxTopY = genCtx.minGenY + genCtx.genDepth;
+  const bool needsExpandedMask = ctxTopY > chunk.maxY();
+  const bool useWorkingMask = hasOldChunkProtection || needsExpandedMask;
+  const int workingMaskHeight =
+      needsExpandedMask ? (ctxTopY - chunk.minY()) : chunk.height();
+  CarvingMask workingMask(chunk.minY(), workingMaskHeight);
+  if (useWorkingMask) {
     for (int lx = 0; lx < 16; ++lx) {
       for (int lz = 0; lz < 16; ++lz) {
         for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
-          if (oldChunkProtected.get(lx, y, lz))
+          if (mask.get(lx, y, lz) ||
+              (hasOldChunkProtection && oldChunkProtected.get(lx, y, lz))) {
             workingMask.set(lx, y, lz);
+          }
         }
       }
     }
   }
-  CarvingMask &activeMask = hasOldChunkProtection ? workingMask : mask;
+  CarvingMask &activeMask = useWorkingMask ? workingMask : mask;
 
   auto flushProtectedMask = [&]() {
-    if (!hasOldChunkProtection)
+    if (!useWorkingMask)
       return;
     for (int lx = 0; lx < 16; ++lx) {
       for (int lz = 0; lz < 16; ++lz) {
         for (int y = chunk.minY(); y < chunk.maxY(); ++y) {
-          if (workingMask.get(lx, y, lz) && !oldChunkProtected.get(lx, y, lz))
+          if (workingMask.get(lx, y, lz) &&
+              (!hasOldChunkProtection || !oldChunkProtected.get(lx, y, lz)))
             mask.set(lx, y, lz);
         }
       }
@@ -1723,20 +1737,33 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
   if (!refData) {
     const int bx0 = center.x << 4;
     const int bz0 = center.z << 4;
+    auto collectFallbackRefs = [&](const StructureStartsMap &starts,
+                                   ChunkTicketPos srcPos) {
+      for (const auto &[structId, start] : starts) {
+        if (!start.isValid())
+          continue;
+        const BoundingBox bb = start.calculateBoundingBox();
+        if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
+          auto &refs = computedRefs[structId];
+          if (std::find(refs.begin(), refs.end(), srcPos) == refs.end())
+            refs.push_back(srcPos);
+        }
+      }
+    };
     for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {
       for (int sz = center.z - 8; sz <= center.z + 8; ++sz) {
-        const auto srcStarts = structureStartsAt({sx, sz}, worldSeed);
-        for (const auto &[structId, start] : *srcStarts) {
-          if (!start.isValid())
-            continue;
-          const BoundingBox bb = start.calculateBoundingBox();
-          if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
-            auto &refs = computedRefs[structId];
-            const ChunkTicketPos srcPos{sx, sz};
-            if (std::find(refs.begin(), refs.end(), srcPos) == refs.end())
-              refs.push_back(srcPos);
+        const ChunkTicketPos srcPos{sx, sz};
+        if (const BaseChunk *nb = region.getChunkIfAllowed(
+                sx, sz, ChunkStatusId::StructureStarts)) {
+          if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
+              srcData && !srcData->starts.empty()) {
+            collectFallbackRefs(srcData->starts, srcPos);
           }
+          continue;
         }
+        const auto srcStarts = structureStartsAt(srcPos, worldSeed);
+        if (!srcStarts->empty())
+          collectFallbackRefs(*srcStarts, srcPos);
       }
     }
   }
@@ -1756,11 +1783,28 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
         auto refIt = refsMap.find(structId);
         if (refIt != refsMap.end()) {
           for (const ChunkTicketPos &startChunkPos : refIt->second) {
-            const auto srcStarts = structureStartsAt(startChunkPos, worldSeed);
-            auto startIt = srcStarts->find(structId);
-            if (startIt == srcStarts->end() || !startIt->second.isValid())
+            std::shared_ptr<const StructureStartsMap> fallbackStarts;
+            const StructureStart *startPtr = nullptr;
+            if (const BaseChunk *nb = region.getChunkIfAllowed(
+                    startChunkPos.x, startChunkPos.z,
+                    ChunkStatusId::StructureStarts)) {
+              if (const ChunkStructureData *srcData =
+                      findChunkStructureData(*nb)) {
+                if (auto it = srcData->starts.find(structId);
+                    it != srcData->starts.end() && it->second.isValid()) {
+                  startPtr = &it->second;
+                }
+              }
+            } else {
+              fallbackStarts = structureStartsAt(startChunkPos, worldSeed);
+              if (auto it = fallbackStarts->find(structId);
+                  it != fallbackStarts->end() && it->second.isValid()) {
+                startPtr = &it->second;
+              }
+            }
+            if (!startPtr)
               continue;
-            for (const StructurePiece &piece : startIt->second.pieces) {
+            for (const StructurePiece &piece : startPtr->pieces) {
               if (piece.kind != StructurePiece::Kind::ProceduralPiece &&
                   !piece.templateId.empty() &&
                   templates->getOrLoad(piece.templateId) == nullptr) {
@@ -1814,6 +1858,8 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
 
 int NoiseBasedChunkGenerator::getBaseHeight(int x, int z, HeightmapType type,
                                             std::int64_t worldSeed) const {
+  if (baseHeightOverride_)
+    return baseHeightOverride_(x, z, type);
   RandomState &rs = randomStateForSeed(worldSeed);
   const int cellWidth = 4 * settings_.sizeHorizontal;
   const int firstCellX = floorDivInt(x, cellWidth);

@@ -756,6 +756,16 @@ const Block *findBlackstoneReplacement(const Block &blk) noexcept {
   return nullptr;
 }
 
+BlockState safeRegionGetBlockState(const WorldGenRegion &region, int x, int y,
+                                   int z) {
+  if (y < region.minY() || y >= region.maxY() ||
+      region.getChunkIfAllowed(x >> 4, z >> 4, ChunkStatusId::Empty) ==
+          nullptr) {
+    return Blocks::AIR.defaultState();
+  }
+  return region.getBlockState(x, y, z);
+}
+
 bool processSingleBlockWithProcessor(const StructureProcessor &proc,
                                      WorldGenRegion &region,
                                      const StructureBlockInfo &orig,
@@ -767,7 +777,7 @@ bool processSingleBlockWithProcessor(const StructureProcessor &proc,
     LegacyRandomSource posRng(
         positionalSeedHash(info.pos.x, info.pos.y, info.pos.z));
     const BlockState existing =
-        region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+        safeRegionGetBlockState(region, info.pos.x, info.pos.y, info.pos.z);
     for (const auto &rule : proc.rules) {
       const bool inOk =
           rule.inputPredicate.test(info.state, posRng, &region.tagBundle());
@@ -804,7 +814,7 @@ bool processSingleBlockWithProcessor(const StructureProcessor &proc,
   case StructureProcessor::Kind::ProtectedBlocks: {
     if (!proc.protectedTag.empty()) {
       const BlockState existing =
-          region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+          safeRegionGetBlockState(region, info.pos.x, info.pos.y, info.pos.z);
       if (region.hasBlockTag(existing, proc.protectedTag).value_or(false))
         return false;
     }
@@ -826,7 +836,7 @@ bool processSingleBlockWithProcessor(const StructureProcessor &proc,
   }
   case StructureProcessor::Kind::LavaSubmerged: {
     const BlockState existing =
-        region.getBlockState(info.pos.x, info.pos.y, info.pos.z);
+        safeRegionGetBlockState(region, info.pos.x, info.pos.y, info.pos.z);
     if (existing.is(Blocks::LAVA) && !isShapeFullBlockState(info.state)) {
       info.state = Blocks::LAVA.defaultState();
     }
@@ -893,63 +903,47 @@ bool processSingleBlockWithProcessor(const StructureProcessor &proc,
   return true;
 }
 
-void applyProcessorRulePass(const StructureProcessor &proc,
-                            WorldGenRegion &region, Pos piecePos, Pos refPos,
-                            std::vector<StructureBlockInfo> &processed,
-                            const std::vector<StructureBlockInfo> &originals,
-                            std::vector<bool> &removed,
-                            RandomSource &rng,
-                            bool useRngForBlockRot = false) {
-  if (proc.kind == StructureProcessor::Kind::Nop)
-    return;
-
-  if (proc.kind == StructureProcessor::Kind::Capped) {
-    if (proc.delegate.empty() || processed.empty())
-      return;
-    const int n = static_cast<int>(processed.size());
-    AnyRandomSource capRng =
-        LegacyRandomSource(region.seed())
-            .forkPositional()
-            .at(piecePos.x, piecePos.y, piecePos.z);
-    const int sampledLimit =
-        proc.hasCapLimitProvider ? proc.capLimitProvider.sample(capRng)
-                                 : proc.capLimit;
-    const int maxReplace = std::min(sampledLimit, n);
-    if (maxReplace < 1)
-      return;
-    std::vector<int> indices(static_cast<std::size_t>(n));
-    std::iota(indices.begin(), indices.end(), 0);
-    javaShuffle(indices, capRng);
-    int replaced = 0;
-    const auto &del = proc.delegate.front();
-    for (int idx : indices) {
-      if (replaced >= maxReplace)
-        break;
-      const auto ui = static_cast<std::size_t>(idx);
-      if (removed[ui])
-        continue;
-      const BlockState beforeState = processed[ui].state;
-      const std::optional<nbt::Tag> beforeNbt = processed[ui].nbt;
-      if (!processSingleBlockWithProcessor(del, region, originals[ui],
-                                           processed[ui], refPos, rng,
-                                           useRngForBlockRot)) {
-        removed[ui] = true;
-        ++replaced;
-      } else if (!(processed[ui].state == beforeState) ||
-                 processed[ui].nbt != beforeNbt) {
-        ++replaced;
-      }
-    }
+void applyCappedProcessorPass(const StructureProcessor &proc,
+                              WorldGenRegion &region, Pos piecePos, Pos refPos,
+                              std::vector<StructureBlockInfo> &processed,
+                              const std::vector<StructureBlockInfo> &originals,
+                              RandomSource &rng,
+                              bool useRngForBlockRot = false) {
+  if (proc.kind != StructureProcessor::Kind::Capped || proc.delegate.empty() ||
+      processed.empty()) {
     return;
   }
-
-  for (std::size_t i = 0; i < processed.size(); ++i) {
-    if (removed[i])
-      continue;
-    if (!processSingleBlockWithProcessor(proc, region, originals[i],
-                                         processed[i], refPos, rng,
-                                         useRngForBlockRot)) {
-      removed[i] = true;
+  const int n = static_cast<int>(processed.size());
+  AnyRandomSource capRng =
+      LegacyRandomSource(region.seed())
+          .forkPositional()
+          .at(piecePos.x, piecePos.y, piecePos.z);
+  const int sampledLimit =
+      proc.hasCapLimitProvider ? proc.capLimitProvider.sample(capRng)
+                               : proc.capLimit;
+  const int maxReplace = std::min(sampledLimit, n);
+  if (maxReplace < 1)
+    return;
+  std::vector<int> indices(static_cast<std::size_t>(n));
+  std::iota(indices.begin(), indices.end(), 0);
+  javaShuffle(indices, capRng);
+  int replaced = 0;
+  const auto &del = proc.delegate.front();
+  for (int idx : indices) {
+    if (replaced >= maxReplace)
+      break;
+    const auto ui = static_cast<std::size_t>(idx);
+    StructureBlockInfo candidate = processed[ui];
+    if (processSingleBlockWithProcessor(del, region, originals[ui], candidate,
+                                        refPos, rng, useRngForBlockRot)) {
+      if (!(candidate.state == processed[ui].state) ||
+          candidate.nbt != processed[ui].nbt ||
+          candidate.pos.x != processed[ui].pos.x ||
+          candidate.pos.y != processed[ui].pos.y ||
+          candidate.pos.z != processed[ui].pos.z) {
+        processed[ui] = std::move(candidate);
+        ++replaced;
+      }
     }
   }
 }
@@ -2156,23 +2150,40 @@ bool placeTemplateCore(std::string_view templateId,
   originals.reserve(srcBlocks.size());
   processed.reserve(srcBlocks.size());
 
+  // Collect processors in Java 26.1 `SinglePoolElement.getSettings` order:
+  // 1. BlockIgnoreProcessor (STRUCTURE_BLOCK / STRUCTURE_VOID / optional AIR)
+  // 2. JigsawReplacementProcessor
+  // 3. processorList + inlineProcessors (Pass 1: processBlock)
+  // 4. GravityProcessor (Projection.TERRAIN_MATCHING, when !rigidProjection)
+  // Followed by Pass 2 (finalizeProcessing: CappedProcessor) across the full
+  // unclipped piece (`StructureTemplate.processBlockInfos:430-462`), BEFORE
+  // clipping block writes to `clipBounds` (`StructureTemplate.placeInWorld:283`).
+  std::vector<const StructureProcessor *> allProcs;
+  if (!processorListId.empty() && processorListId != "minecraft:empty") {
+    if (const auto *pl = registries.findProcessorList(processorListId)) {
+      allProcs.reserve(pl->processors.size() + inlineProcessors.size());
+      for (const auto &proc : pl->processors)
+        allProcs.push_back(&proc);
+    }
+  }
+  for (const auto &proc : inlineProcessors)
+    allProcs.push_back(&proc);
+
   for (const auto &b : srcBlocks) {
-    if (b.state.is(Blocks::STRUCTURE_BLOCK))
+    if (b.state.is(Blocks::STRUCTURE_BLOCK) ||
+        b.state.is(Blocks::STRUCTURE_VOID) ||
+        (overwriteAirOnly && b.state.isAir())) {
       continue;
+    }
     const Pos tp =
         StructureTemplate::transformPos(b.pos, mirror, rotation, pivot);
     const Pos worldPos{tp.x + position.x, tp.y + position.y, tp.z + position.z};
-    if (!clipBounds.isInside(worldPos.x, worldPos.y, worldPos.z))
-      continue;
 
     // 对齐 Java 26.1 `StructureTemplate.processBlockInfos` (lines 440-461)：
     // 模板块在经过 JigsawReplacementProcessor 与全部 StructureProcessor 时
     // 保持原始（未镜像、未旋转）方块状态，待全部处理器完成后再于放置阶段
     // 统一施加 `mirror` 与 `rotation`（`StructureTemplate.placeInWorld:285`）。
-    StructureBlockInfo orig = b;
-    originals.push_back(orig);
-
-    StructureBlockInfo proc = orig;
+    StructureBlockInfo proc = b;
     proc.pos = worldPos;
     if (proc.state.is(Blocks::JIGSAW)) {
       std::string finalName = "minecraft:air";
@@ -2184,52 +2195,47 @@ bool placeTemplateCore(std::string_view templateId,
       proc.state = parseBlockStateString(normId(finalName));
       proc.nbt.reset();
     }
+
+    bool keep = true;
+    for (const StructureProcessor *p : allProcs) {
+      if (p->kind == StructureProcessor::Kind::Nop ||
+          p->kind == StructureProcessor::Kind::Capped) {
+        continue;
+      }
+      if (!processSingleBlockWithProcessor(*p, region, b, proc, refPos, rng,
+                                           useRngForBlockRot)) {
+        keep = false;
+        break;
+      }
+    }
+    if (!keep)
+      continue;
+
+    // `Projection.TERRAIN_MATCHING` adds `GravityProcessor(WORLD_SURFACE_WG, -1)`
+    // AFTER `this.processors` (`SinglePoolElement.java:182-183`).
+    if (!rigidProjection) {
+      if (region.getChunkIfAllowed(proc.pos.x >> 4, proc.pos.z >> 4,
+                                   ChunkStatusId::Empty) != nullptr) {
+        const int h = region.getHeight(HeightmapType::WorldSurfaceWG,
+                                       proc.pos.x, proc.pos.z);
+        // `ProtoChunk::getHeight` 已是 `firstAvailable - 1`，等价于 Java `getHeight(WORLD_SURFACE_WG) - 1`。
+        proc.pos.y = h + b.pos.y;
+      }
+    }
+
+    originals.push_back(b);
     processed.push_back(std::move(proc));
   }
 
-  std::vector<bool> removed(processed.size(), false);
-  if (overwriteAirOnly) {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (processed[i].state.is(Blocks::STRUCTURE_VOID) ||
-          processed[i].state.isAir()) {
-        removed[i] = true;
-      }
+  for (const StructureProcessor *p : allProcs) {
+    if (p->kind == StructureProcessor::Kind::Capped) {
+      applyCappedProcessorPass(*p, region, position, refPos, processed,
+                               originals, rng, useRngForBlockRot);
     }
-  } else {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (processed[i].state.is(Blocks::STRUCTURE_VOID))
-        removed[i] = true;
-    }
-  }
-
-  if (!rigidProjection) {
-    for (std::size_t i = 0; i < processed.size(); ++i) {
-      if (removed[i])
-        continue;
-      const int h = region.getHeight(HeightmapType::WorldSurfaceWG,
-                                     processed[i].pos.x, processed[i].pos.z);
-      // `ProtoChunk::getHeight` 已是 `firstAvailable - 1`，等价于 Java `getHeight(WORLD_SURFACE_WG) - 1`。
-      processed[i].pos.y = h + originals[i].pos.y;
-    }
-  }
-
-  if (!processorListId.empty() && processorListId != "minecraft:empty") {
-    if (const auto *pl = registries.findProcessorList(processorListId)) {
-      for (const auto &proc : pl->processors) {
-        applyProcessorRulePass(proc, region, position, refPos, processed,
-                               originals, removed, rng, useRngForBlockRot);
-      }
-    }
-  }
-  for (const auto &proc : inlineProcessors) {
-    applyProcessorRulePass(proc, region, position, refPos, processed,
-                           originals, removed, rng, useRngForBlockRot);
   }
 
   bool anyPlaced = false;
   for (std::size_t i = 0; i < processed.size(); ++i) {
-    if (removed[i])
-      continue;
     const auto &info = processed[i];
     if (!clipBounds.isInside(info.pos.x, info.pos.y, info.pos.z))
       continue;

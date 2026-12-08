@@ -196,6 +196,7 @@ public:
   const BiomeClimateProperties *findBiomeClimate(std::string_view id) const;
   const BiomeGenerationSettings *findBiomeGeneration(std::string_view id) const;
   const ConfiguredCarver *findCarver(std::string_view id) const;
+  const std::vector<std::string> *findCarverTag(std::string_view tagId) const;
   const std::vector<std::string> *findBiomeTag(std::string_view tagId) const;
   const StructureDefinition *findStructure(std::string_view id) const;
   const StructureSetDefinition *findStructureSet(std::string_view id) const;
@@ -267,6 +268,10 @@ public:
     return carvers_;
   }
   const std::map<std::string, std::vector<std::string>, std::less<>> &
+  carverTags() const {
+    return carverTags_;
+  }
+  const std::map<std::string, std::vector<std::string>, std::less<>> &
   biomeTags() const {
     return biomeTags_;
   }
@@ -316,6 +321,7 @@ private:
   std::map<std::string, BiomeClimateProperties, std::less<>> biomeClimates_;
   std::map<std::string, BiomeGenerationSettings, std::less<>> biomeGenerations_;
   std::map<std::string, ConfiguredCarver, std::less<>> carvers_;
+  std::map<std::string, std::vector<std::string>, std::less<>> carverTags_;
   std::map<std::string, std::vector<std::string>, std::less<>> biomeTags_;
   std::map<std::string, StructureDefinition, std::less<>> structures_;
   std::map<std::string, StructureSetDefinition, std::less<>> structureSets_;
@@ -333,6 +339,7 @@ private:
   StringHashMap<const BiomeClimateProperties *> biomeClimateIdx_;
   StringHashMap<const BiomeGenerationSettings *> biomeGenerationIdx_;
   StringHashMap<const ConfiguredCarver *> carverIdx_;
+  StringHashMap<const std::vector<std::string> *> carverTagIdx_;
   StringHashMap<const std::vector<std::string> *> biomeTagIdx_;
   StringHashMap<const StructureDefinition *> structureIdx_;
   StringHashMap<const StructureSetDefinition *> structureSetIdx_;

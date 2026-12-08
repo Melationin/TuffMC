@@ -140,6 +140,17 @@ void testStatusAndPyramid() {
                   ChunkStatusId::StructureStarts,
           "NOISE directDependencies");
 
+  const ChunkStep &carversStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Carvers);
+  require(carversStep.blockStateWriteRadius() == 0 &&
+              carversStep.directDependencies().getRadius() == 8 &&
+              carversStep.directDependencies().get(0) == ChunkStatusId::Surface &&
+              carversStep.directDependencies().get(1) ==
+                  ChunkStatusId::StructureStarts &&
+              carversStep.directDependencies().get(8) ==
+                  ChunkStatusId::StructureStarts,
+          "CARVERS directDependencies must match ChunkPyramid.GENERATION_PYRAMID");
+
   const ChunkStep &featStep =
       ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
   require(featStep.blockStateWriteRadius() == 1 &&
@@ -147,6 +158,12 @@ void testStatusAndPyramid() {
               featStep.directDependencies().get(8) ==
                   ChunkStatusId::StructureStarts,
           "FEATURES directDependencies");
+
+  const ChunkStep &spawnStep =
+      ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Spawn);
+  require(spawnStep.directDependencies().getRadius() == 1 &&
+              spawnStep.directDependencies().get(1) == ChunkStatusId::Biomes,
+          "SPAWN directDependencies must require BIOMES at radius 1");
 
   const ChunkStep &loadLight =
       ChunkPyramid::loadingPyramid().getStepTo(ChunkStatusId::Light);

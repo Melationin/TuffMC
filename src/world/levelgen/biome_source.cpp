@@ -1085,4 +1085,21 @@ std::optional<BiomeSearchResult> BiomeSource::findBiomeHorizontal(
   return result;
 }
 
+std::optional<BiomeSearchResult> FixedBiomeSource::findBiomeHorizontal(
+    int originX, int originY, int originZ, int searchRadius, int skipSteps,
+    const std::function<bool(std::string_view)> &allowed, RandomSource &rng,
+    bool findClosest, const ClimateSampler &sampler) const {
+  (void)skipSteps;
+  (void)sampler;
+  if (!allowed(biomeId_))
+    return std::nullopt;
+  if (findClosest) {
+    return BiomeSearchResult{Pos{originX, originY, originZ}, biomeId_};
+  }
+  const int span = searchRadius * 2 + 1;
+  const int x = originX - searchRadius + rng.nextInt(span);
+  const int z = originZ - searchRadius + rng.nextInt(span);
+  return BiomeSearchResult{Pos{x, originY, z}, biomeId_};
+}
+
 } // namespace tuff::worldgen

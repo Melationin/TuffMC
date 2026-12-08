@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <limits>
 #include <cstddef>
@@ -54,6 +55,9 @@ public:
 
   // 基准/测试用：关闭同心圆结构（当前仅要塞）。默认开启，正常生成路径不受影响。
   void setConcentricRingsEnabled(bool enabled);
+  // 供超平坦等包装生成器覆盖 `getBaseHeight`（例如 `FlatLevelSource` 的平坦层栈高度），
+  // 避免内部结构生成辅助器误采主世界噪声山地高度。
+  void setBaseHeightOverride(std::function<int(int, int, HeightmapType)> fn);
 
   void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) override;
   void createReferences(WorldGenRegion &region, ProtoChunk &chunk) override;
@@ -147,6 +151,7 @@ private:
       biomeStepFeatureIndices_;
   bool hasUniformCarvers_ = false;
   std::vector<const ConfiguredCarver *> uniformCarvers_;
+  std::function<int(int, int, HeightmapType)> baseHeightOverride_;
 };
 
 BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw);

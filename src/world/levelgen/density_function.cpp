@@ -444,7 +444,7 @@ double DensityNode::computeUncached(const DensityFunctionContext &ctx) const {
     for (int y = topY; y >= lower; y -= step) {
       if (arg1->computeUncached(
               DensityFunctionContext{blockX, y, blockZ, nullptr, nullptr,
-                                     ctx.blender}) > 0.0)
+                                     nullptr}) > 0.0)
         return static_cast<double>(y);
     }
     return static_cast<double>(lower);

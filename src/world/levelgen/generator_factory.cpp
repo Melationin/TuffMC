@@ -602,15 +602,39 @@ FlatLevelSource::FlatLevelSource(FlatLevelGeneratorSettings settings,
     helperGen_ = std::make_shared<NoiseBasedChunkGenerator>(
         *registries_, std::move(helperSettings), biomeSource_, levelMinY_,
         levelHeight_);
+    helperGen_->setBaseHeightOverride(
+        [this](int x, int z, HeightmapType type) {
+          return getBaseHeight(x, z, type);
+        });
   }
 }
 
-FlatLevelSource::~FlatLevelSource() = default;
+FlatLevelSource::~FlatLevelSource() {
+  if (helperGen_)
+    helperGen_->setBaseHeightOverride({});
+}
 
 int FlatLevelSource::getSpawnHeight(int levelMinY,
                                     int levelHeight) const noexcept {
   return levelMinY +
          std::min(levelHeight, static_cast<int>(fillNoiseLayers_.size()));
+}
+
+int FlatLevelSource::getBaseHeight(int x, int z,
+                                   HeightmapType type) const noexcept {
+  (void)x;
+  (void)z;
+  const int maxYInclusive = levelMinY_ + levelHeight_ - 1;
+  const int startIdx = std::min(static_cast<int>(fillNoiseLayers_.size()) - 1,
+                                maxYInclusive);
+  for (int layerIdx = startIdx; layerIdx >= 0; --layerIdx) {
+    const std::optional<BlockState> &state =
+        fillNoiseLayers_[static_cast<std::size_t>(layerIdx)];
+    if (state.has_value() && heightmapMatches(type, *state)) {
+      return levelMinY_ + layerIdx + 1;
+    }
+  }
+  return levelMinY_;
 }
 
 ChunkGeneratorStructureState &
@@ -785,11 +809,10 @@ void FlatLevelSource::createReferences(WorldGenRegion &region,
         if (const BaseChunk *nb = region.getChunkIfAllowed(
                 sx, sz, ChunkStatusId::StructureStarts)) {
           if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
-              srcData && srcData->startsPopulated) {
-            if (!srcData->starts.empty())
-              collectFromStarts(srcData->starts, srcPos);
-            continue;
+              srcData && !srcData->starts.empty()) {
+            collectFromStarts(srcData->starts, srcPos);
           }
+          continue;
         }
         const auto srcStarts = structureStartsAt(srcPos, worldSeed);
         if (!srcStarts->empty())
@@ -917,11 +940,28 @@ void FlatLevelSource::applyBiomeDecoration(WorldGenRegion &region,
             if (auto refIt = refData->references.find(structId);
                 refIt != refData->references.end()) {
               for (const ChunkTicketPos &startPos : refIt->second) {
-                const auto srcStarts = structureStartsAt(startPos, worldSeed);
-                auto startIt = srcStarts->find(structId);
-                if (startIt == srcStarts->end() || !startIt->second.isValid())
+                std::shared_ptr<const StructureStartsMap> fallbackStarts;
+                const StructureStart *startPtr = nullptr;
+                if (const BaseChunk *nb = region.getChunkIfAllowed(
+                        startPos.x, startPos.z,
+                        ChunkStatusId::StructureStarts)) {
+                  if (const ChunkStructureData *srcData =
+                          findChunkStructureData(*nb)) {
+                    if (auto it = srcData->starts.find(structId);
+                        it != srcData->starts.end() && it->second.isValid()) {
+                      startPtr = &it->second;
+                    }
+                  }
+                } else {
+                  fallbackStarts = structureStartsAt(startPos, worldSeed);
+                  if (auto it = fallbackStarts->find(structId);
+                      it != fallbackStarts->end() && it->second.isValid()) {
+                    startPtr = &it->second;
+                  }
+                }
+                if (!startPtr)
                   continue;
-                for (const StructurePiece &piece : startIt->second.pieces) {
+                for (const StructurePiece &piece : startPtr->pieces) {
                   if (piece.kind != StructurePiece::Kind::ProceduralPiece &&
                       !piece.templateId.empty() &&
                       templates->getOrLoad(piece.templateId) == nullptr) {

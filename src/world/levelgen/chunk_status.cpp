@@ -306,7 +306,6 @@ const ChunkPyramid &ChunkPyramid::generationPyramid() {
     });
     add(ChunkStatusId::Carvers, [](ChunkStep::Builder &b) {
       b.addRequirement(ChunkStatusId::StructureStarts, 8)
-          .addRequirement(ChunkStatusId::Biomes, 1)
           .blockStateWriteRadius(0);
     });
     add(ChunkStatusId::Features, [](ChunkStep::Builder &b) {

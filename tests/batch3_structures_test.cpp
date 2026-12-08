@@ -1366,6 +1366,371 @@ void testStructureSerializationRoundTrip() {
   std::cout << "[PASS] testStructureSerializationRoundTrip\n";
 }
 
+// [S4B-P1-5] Village street RuleProcessor runs BEFORE GravityProcessor (TERRAIN_MATCHING)
+void testVillageStreetProcessorBeforeGravity(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl =
+      templates->getOrLoad("minecraft:village/plains/streets/straight_01");
+  assert(tmpl != nullptr);
+
+  auto countAtY = [](const ProtoChunk &pc, int y, const Block &blk) {
+    int n = 0;
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        if (pc.getBlockState(lx, y, lz).is(blk))
+          ++n;
+      }
+    }
+    return n;
+  };
+
+  // Case A: Terrain surface at y=60 is WATER, but piece anchor is at y=70 (AIR).
+  // RuleProcessor runs first at y=70 (sees AIR, not WATER), so DIRT_PATH stays
+  // DIRT_PATH/GRASS_BLOCK (zero OAK_PLANKS) even after GravityProcessor drops it to y=60.
+  {
+    RegionFixture fix(0, 0, -64, 384, 1001LL);
+    fix.fillFloor(59, Blocks::DIRT.defaultState(),
+                  std::make_pair(60, Blocks::WATER.defaultState()));
+    StructurePiece piece;
+    piece.kind = StructurePiece::Kind::PoolElement;
+    piece.templateId = "minecraft:village/plains/streets/straight_01";
+    piece.processorListId = "minecraft:street_plains";
+    piece.rigidProjection = false;
+    piece.position = Pos{2, 70, 2};
+    piece.boundingBox = tmpl->boundingBox(piece.position, Rotation::None, Pos{},
+                                          Mirror::None);
+    XoroshiroRandomSource rng(1001LL);
+    placeStructurePieceBlocks(piece, *templates, registries, *fix.region,
+                              chunkBoundsFor(0, 0, -64, 384), rng);
+    assert(countAtY(*fix.center, 60, Blocks::OAK_PLANKS) == 0);
+    assert(countAtY(*fix.center, 60, Blocks::DIRT_PATH) > 0);
+  }
+
+  // Case B: Existing block at piece anchor y=60 is WATER, while WORLD_SURFACE_WG is STONE at y=65.
+  // RuleProcessor runs first at y=60 (sees WATER -> converts DIRT_PATH to OAK_PLANKS),
+  // then GravityProcessor projects the resulting OAK_PLANKS up to y=65.
+  {
+    RegionFixture fix(0, 0, -64, 384, 1002LL);
+    fix.fillFloor(59, Blocks::DIRT.defaultState());
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        fix.center->setBlockState(lx, 60, lz, Blocks::WATER.defaultState());
+        fix.center->setBlockState(lx, 65, lz, Blocks::STONE.defaultState());
+      }
+    }
+    StructurePiece piece;
+    piece.kind = StructurePiece::Kind::PoolElement;
+    piece.templateId = "minecraft:village/plains/streets/straight_01";
+    piece.processorListId = "minecraft:street_plains";
+    piece.rigidProjection = false;
+    piece.position = Pos{2, 60, 2};
+    piece.boundingBox = tmpl->boundingBox(piece.position, Rotation::None, Pos{},
+                                          Mirror::None);
+    XoroshiroRandomSource rng(1002LL);
+    placeStructurePieceBlocks(piece, *templates, registries, *fix.region,
+                              chunkBoundsFor(0, 0, -64, 384), rng);
+    assert(countAtY(*fix.center, 65, Blocks::OAK_PLANKS) > 0);
+  }
+
+  std::cout << "[PASS] testVillageStreetProcessorBeforeGravity\n";
+}
+
+// [S4B-P1-6] CappedProcessor obeys its piece-wide limit across chunk borders
+void testCappedProcessorPieceWideAcrossChunks(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl = templates->getOrLoad("minecraft:underwater_ruin/big_brick_1");
+  assert(tmpl != nullptr);
+
+  StructureProcessor ruleProc;
+  ruleProc.kind = StructureProcessor::Kind::Rule;
+  ProcessorRule rule;
+  rule.inputPredicate.kind = RulePredicate::Kind::AlwaysTrue;
+  rule.locationPredicate.kind = RulePredicate::Kind::AlwaysTrue;
+  rule.outputState = Blocks::SUSPICIOUS_SAND.defaultState();
+  ruleProc.rules.push_back(std::move(rule));
+
+  StructureProcessor cappedProc;
+  cappedProc.kind = StructureProcessor::Kind::Capped;
+  cappedProc.capLimit = 3;
+  cappedProc.delegate.push_back(std::move(ruleProc));
+  const std::vector<StructureProcessor> procs{cappedProc};
+
+  // Position piece so it straddles chunk (0, 0) and chunk (1, 0) (x = 15 | 16).
+  const Pos piecePos{12, 64, 2};
+  const BoundingBox bb =
+      tmpl->boundingBox(piecePos, Rotation::None, Pos{}, Mirror::None);
+  const int minCx = bb.minX >> 4;
+  const int maxCx = bb.maxX >> 4;
+  const int minCz = bb.minZ >> 4;
+  const int maxCz = bb.maxZ >> 4;
+  assert(maxCx > minCx); // verify the template actually spans multiple chunks
+
+  auto countSuspicious = [](const ProtoChunk &pc) {
+    int n = 0;
+    const int bx0 = pc.pos().x << 4;
+    const int bz0 = pc.pos().z << 4;
+    for (int y = 64; y < 96; ++y) {
+      for (int lx = 0; lx < 16; ++lx) {
+        for (int lz = 0; lz < 16; ++lz) {
+          if (pc.getBlockState(bx0 + lx, y, bz0 + lz)
+                  .is(Blocks::SUSPICIOUS_SAND)) {
+            ++n;
+          }
+        }
+      }
+    }
+    return n;
+  };
+
+  constexpr std::int64_t kSeed = 7777LL;
+  int totalSuspicious = 0;
+  for (int cx = minCx; cx <= maxCx; ++cx) {
+    for (int cz = minCz; cz <= maxCz; ++cz) {
+      RegionFixture fix(cx, cz, -64, 384, kSeed);
+      fix.fillFloor(63, Blocks::STONE.defaultState());
+      XoroshiroRandomSource rng(kSeed);
+      assert(placeStructureTemplateWithCustomProcessors(
+          "minecraft:underwater_ruin/big_brick_1", procs, piecePos,
+          Rotation::None, Mirror::None, Pos{}, chunkBoundsFor(cx, cz, -64, 384),
+          LiquidSettings::ApplyWaterlogging, *templates, registries,
+          *fix.region, rng, /*overwriteAirOnly=*/true));
+      totalSuspicious += countSuspicious(*fix.center);
+    }
+  }
+  // Piece-wide cap is 3 (if reset per chunk, each chunk would get up to 3).
+  assert(totalSuspicious == 3);
+  std::cout << "[PASS] testCappedProcessorPieceWideAcrossChunks (total="
+            << totalSuspicious << ")\n";
+}
+
+// [S4B-P1-7] Mineshaft corridor persists hasPlacedSpider across chunk borders
+void testMineshaftCorridorSingleSpiderSpawnerAcrossChunks(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+
+  // East-oriented 5-section corridor (length 24) spanning x=10..34 across chunks (0,0) and (1,0).
+  StructurePiece corridor;
+  corridor.kind = StructurePiece::Kind::ProceduralPiece;
+  corridor.proceduralType = ProceduralPieceType::MineshaftCorridor;
+  corridor.orientation = Direction::East;
+  corridor.boundingBox = BoundingBox{10, 30, 6, 34, 32, 8};
+  corridor.flags = (1u << 1); // kFlagSpiderCorridor
+  corridor.extraData = {5};
+
+  auto countSpawners = [](const ProtoChunk &pc) {
+    int n = 0;
+    const int bx0 = pc.pos().x << 4;
+    const int bz0 = pc.pos().z << 4;
+    for (int y = 28; y <= 35; ++y) {
+      for (int lx = 0; lx < 16; ++lx) {
+        for (int lz = 0; lz < 16; ++lz) {
+          if (pc.getBlockState(bx0 + lx, y, bz0 + lz).is(Blocks::SPAWNER))
+            ++n;
+        }
+      }
+    }
+    return n;
+  };
+
+  RegionFixture fix0(0, 0, -64, 384, 2026LL);
+  fix0.fillFloor(50, Blocks::STONE.defaultState());
+  XoroshiroRandomSource rng0(2026LL);
+  placeStructurePieceBlocks(corridor, *templates, registries, *fix0.region,
+                            chunkBoundsFor(0, 0, -64, 384), rng0);
+  const int spawners0 = countSpawners(*fix0.center);
+  assert(spawners0 == 1);
+  assert((corridor.flags & (1u << 2)) != 0u); // kFlagHasPlacedSpider persisted
+
+  // Round-trip piece through chunk structure NBT to verify persistence.
+  ChunkStructureData csd;
+  StructureStart st;
+  st.structureId = "minecraft:mineshaft";
+  st.chunkPos = {0, 0};
+  st.pieces.push_back(corridor);
+  csd.starts[st.structureId] = st;
+  const nbt::Tag encoded = encodeChunkStructureDataTag(&csd);
+  const ChunkStructureData decoded = decodeChunkStructureDataTag(encoded);
+  const StructurePiece &reloaded =
+      decoded.starts.at("minecraft:mineshaft").pieces.at(0);
+  assert((reloaded.flags & (1u << 2)) != 0u);
+
+  RegionFixture fix1(1, 0, -64, 384, 2026LL);
+  fix1.fillFloor(50, Blocks::STONE.defaultState());
+  XoroshiroRandomSource rng1(2027LL);
+  placeStructurePieceBlocks(reloaded, *templates, registries, *fix1.region,
+                            chunkBoundsFor(1, 0, -64, 384), rng1);
+  assert(countSpawners(*fix1.center) == 0);
+
+  std::cout << "[PASS] testMineshaftCorridorSingleSpiderSpawnerAcrossChunks\n";
+}
+
+// [S4B-P1-8] Beached shipwreck rolls burial depth from placement rng & caches Y across chunks
+void testBeachedShipwreckBurialDepthAndCrossChunkCache(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl =
+      templates->getOrLoad("minecraft:shipwreck/rightsideup_full");
+  assert(tmpl != nullptr);
+  assert(tmpl->size.x <= 32 && tmpl->size.y <= 32);
+
+  StructurePiece wreck;
+  wreck.kind = StructurePiece::Kind::ProceduralPiece;
+  wreck.proceduralType = ProceduralPieceType::Shipwreck;
+  wreck.templateId = "minecraft:shipwreck/rightsideup_full";
+  wreck.rotation = Rotation::None;
+  wreck.mirror = Mirror::None;
+  wreck.position = Pos{12, 90, 2};
+  wreck.pivot = Pos{4, 0, 15};
+  wreck.boundingBox = tmpl->boundingBox(wreck.position, wreck.rotation,
+                                        wreck.pivot, wreck.mirror);
+  wreck.variant = 1; // isBeached
+  wreck.flags = 0u;  // not yet heightAdjusted
+
+  constexpr std::int64_t kRngSeed = 424242LL;
+  XoroshiroRandomSource oracleRng(kRngSeed);
+  const int expectedBurialRoll = oracleRng.nextInt(3);
+  const int expectedY = 64 - tmpl->size.y / 2 - expectedBurialRoll;
+
+  RegionFixture fix0(0, 0, -64, 384, 5555LL);
+  fix0.fillFloor(63, Blocks::SAND.defaultState());
+  XoroshiroRandomSource rng0(kRngSeed);
+  placeStructurePieceBlocks(wreck, *templates, registries, *fix0.region,
+                            chunkBoundsFor(0, 0, -64, 384), rng0);
+  assert((wreck.flags & 1u) != 0u);
+  assert((wreck.flags & 2u) != 0u);
+  assert(wreck.cachedHeightPosition == expectedY);
+
+  // Subsequent chunk has different terrain height (y=75); cached Y must be reused without re-rolling.
+  RegionFixture fix1(1, 0, -64, 384, 5555LL);
+  fix1.fillFloor(75, Blocks::SAND.defaultState());
+  XoroshiroRandomSource rng1(999999LL);
+  placeStructurePieceBlocks(wreck, *templates, registries, *fix1.region,
+                            chunkBoundsFor(1, 0, -64, 384), rng1);
+  assert(wreck.cachedHeightPosition == expectedY);
+
+  std::cout << "[PASS] testBeachedShipwreckBurialDepthAndCrossChunkCache (y="
+            << expectedY << ")\n";
+}
+
+// [S4B-P1-9] Ocean ruin samples live OceanFloorWG from region before slope check
+void testOceanRuinLiveOceanFloorHeight(const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl = templates->getOrLoad("minecraft:underwater_ruin/warm_1");
+  assert(tmpl != nullptr);
+
+  StructurePiece ruin;
+  ruin.kind = StructurePiece::Kind::ProceduralPiece;
+  ruin.proceduralType = ProceduralPieceType::OceanRuin;
+  ruin.templateId = "minecraft:underwater_ruin/warm_1";
+  ruin.rotation = Rotation::None;
+  ruin.mirror = Mirror::None;
+  ruin.position = Pos{4, 90, 4};
+  ruin.pivot = Pos{0, 0, 0};
+  ruin.boundingBox =
+      tmpl->boundingBox(ruin.position, ruin.rotation, ruin.pivot, ruin.mirror);
+  ruin.integrity = 1.0f;
+  ruin.variant = 0; // warm, small
+  // Deliberately stale height from StructureStarts; must be ignored in favor of live OceanFloorWG.
+  ruin.extraData = {30};
+
+  RegionFixture fix(0, 0, -64, 384, 31337LL);
+  fix.fillFloor(55, Blocks::STONE.defaultState(),
+                std::make_pair(62, Blocks::WATER.defaultState()));
+  XoroshiroRandomSource rng(31337LL);
+  placeStructurePieceBlocks(ruin, *templates, registries, *fix.region,
+                            chunkBoundsFor(0, 0, -64, 384), rng);
+
+  auto countRuinBlocksInBand = [](const ProtoChunk &pc, int yMin, int yMax) {
+    int n = 0;
+    for (int y = yMin; y <= yMax; ++y) {
+      for (int lx = 0; lx < 16; ++lx) {
+        for (int lz = 0; lz < 16; ++lz) {
+          const BlockState st = pc.getBlockState(lx, y, lz);
+          if (!st.isAir() && !st.is(Blocks::STONE) && !st.is(Blocks::WATER))
+            ++n;
+        }
+      }
+    }
+    return n;
+  };
+  assert(countRuinBlocksInBand(*fix.center, 54, 65) > 0);
+  assert(countRuinBlocksInBand(*fix.center, 25, 40) == 0);
+
+  std::cout << "[PASS] testOceanRuinLiveOceanFloorHeight\n";
+}
+
+// [S4B-P1-10] Woodland mansion allays/mobs use region RNG and never consume piece placement rng
+void testWoodlandMansionAllaysDoNotShiftPieceRng(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl = templates->getOrLoad("minecraft:woodland_mansion/2x2_a1");
+  assert(tmpl != nullptr);
+
+  StructurePiece piece;
+  piece.kind = StructurePiece::Kind::ProceduralPiece;
+  piece.proceduralType = ProceduralPieceType::WoodlandMansion;
+  piece.templateId = "minecraft:woodland_mansion/2x2_a1";
+  piece.rotation = Rotation::None;
+  piece.mirror = Mirror::None;
+  piece.position = Pos{0, 64, 0};
+  piece.pivot = Pos{0, 0, 0};
+  piece.boundingBox = tmpl->boundingBox(piece.position, piece.rotation,
+                                        piece.pivot, piece.mirror);
+  piece.overwriteAirOnly = false;
+  piece.extraData = {64};
+
+  const int minCx = piece.boundingBox.minX >> 4;
+  const int maxCx = piece.boundingBox.maxX >> 4;
+  const int minCz = piece.boundingBox.minZ >> 4;
+  const int maxCz = piece.boundingBox.maxZ >> 4;
+
+  constexpr std::int64_t kPieceSeed = 54321LL;
+  XoroshiroRandomSource pieceRng(kPieceSeed);
+  int chestMarkerCount = 0;
+  int allayCount = 0;
+
+  for (int cx = minCx; cx <= maxCx; ++cx) {
+    for (int cz = minCz; cz <= maxCz; ++cz) {
+      const BoundingBox clip = chunkBoundsFor(cx, cz, -64, 384);
+      forEachTemplateDataMarker(
+          piece.templateId, piece.position, piece.rotation, piece.mirror,
+          piece.pivot, clip, *templates,
+          [&](std::string_view metadata, Pos) {
+            if (metadata.rfind("Chest", 0) == 0)
+              ++chestMarkerCount;
+          });
+      RegionFixture fix(cx, cz, -64, 384, 88888LL);
+      fix.fillFloor(63, Blocks::STONE.defaultState());
+      placeStructurePieceBlocks(piece, *templates, registries, *fix.region,
+                                clip, pieceRng);
+      for (const nbt::Tag &e : fix.center->entities()) {
+        if (const nbt::Tag *id = e.get("id");
+            id && id->isString() && id->asStringView() == "minecraft:allay") {
+          ++allayCount;
+        }
+      }
+    }
+  }
+  assert(allayCount >= 4 && allayCount <= 12);
+
+  // Advance an independent RNG only for any chest loot seeds; allay markers must consume 0 rolls.
+  XoroshiroRandomSource expectedRng(kPieceSeed);
+  for (int i = 0; i < chestMarkerCount; ++i)
+    (void)expectedRng.nextLong();
+  assert(pieceRng.nextLong() == expectedRng.nextLong());
+
+  std::cout << "[PASS] testWoodlandMansionAllaysDoNotShiftPieceRng (allays="
+            << allayCount << ", chests=" << chestMarkerCount << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1406,6 +1771,12 @@ int main(int argc, char **argv) {
   testJigsawReplacementRotationAndMirror(registries);
   testMinecartChestLoot(lootDir);
   testStructureSerializationRoundTrip();
+  testVillageStreetProcessorBeforeGravity(registries);
+  testCappedProcessorPieceWideAcrossChunks(registries);
+  testMineshaftCorridorSingleSpiderSpawnerAcrossChunks(registries);
+  testBeachedShipwreckBurialDepthAndCrossChunkCache(registries);
+  testOceanRuinLiveOceanFloorHeight(registries);
+  testWoodlandMansionAllaysDoNotShiftPieceRng(registries);
 
   std::cout << "ALL batch3_structures_test PASSED\n";
   return 0;

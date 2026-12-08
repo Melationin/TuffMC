@@ -96,6 +96,8 @@ struct DensityEvalCache {
 };
 
 class Blender;
+class WorldGenRegion;
+class ProtoChunk;
 
 struct DensityFunctionContext {
   int blockX = 0;
@@ -490,6 +492,10 @@ public:
   }
 
   static double heightToOffset(double height) noexcept;
+  // 对齐 Java 26.1 `Blender.generateBorderTicks(WorldGenRegion, ChunkAccess)`：
+  // 在 Features 阶段结束时，为旧区块上下边界与新旧区块水平交界处的树叶与流体标记后处理。
+  static void generateBorderTicks(const WorldGenRegion &region,
+                                  ProtoChunk &chunk);
 
 private:
   static std::int64_t packChunkPos(int chunkX, int chunkZ) noexcept {

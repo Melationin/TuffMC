@@ -5,6 +5,7 @@
 #include "tuff/world/light/service.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 
@@ -969,6 +970,7 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     proto.primeHeightmaps(finalTypes);
     generator.applyBiomeDecoration(region, proto, worldSeed);
     proto.flushDirtyHeightmaps();
+    Blender::generateBorderTicks(region, proto);
     proto.clearCarvingMask();
     break;
   }
@@ -1091,6 +1093,74 @@ void refreshProtoChunkLight(ProtoChunk &proto, LightService &lightService) {
 bool installProtoChunkIntoWorld(std::shared_ptr<ProtoChunk> protoPtr,
                                 World &world) {
   return world.installGeneratedProtoChunk(std::move(protoPtr));
+}
+
+void Blender::generateBorderTicks(const WorldGenRegion &region,
+                                  ProtoChunk &chunk) {
+  const auto blendingData =
+      std::static_pointer_cast<const BlendingData>(chunk.blendingDataRaw());
+  if (!blendingData)
+    return;
+
+  const ChunkTicketPos chunkPos = chunk.pos();
+  const bool oldNoiseGeneration = chunk.hasBlendingData();
+  const int chunkOriginX = chunkPos.x << 4;
+  const int chunkOriginZ = chunkPos.z << 4;
+  const int oldMinY = blendingData->minSectionY * 16;
+  const int oldMaxY =
+      (blendingData->minSectionY + blendingData->sectionCount) * 16 - 1;
+
+  auto markBorderTick = [&](int wx, int y, int wz) {
+    if (y < chunk.minY() || y >= chunk.maxY())
+      return;
+    const BlockState state = chunk.getBlockState(wx, y, wz);
+    const bool isLeaves = region.hasTag(state, BlockTag::Leaves);
+    const bool hasFluid = !chunk.getFluidState(wx, y, wz).isEmpty();
+    if (isLeaves || hasFluid) {
+      chunk.markPosForPostprocessing(wx, y, wz);
+    }
+  };
+
+  if (oldNoiseGeneration) {
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z) {
+        markBorderTick(chunkOriginX + x, oldMinY - 1, chunkOriginZ + z);
+        markBorderTick(chunkOriginX + x, oldMinY, chunkOriginZ + z);
+        markBorderTick(chunkOriginX + x, oldMaxY, chunkOriginZ + z);
+        markBorderTick(chunkOriginX + x, oldMaxY + 1, chunkOriginZ + z);
+      }
+    }
+  }
+
+  static constexpr std::array<std::pair<int, int>, 4> kHorizontalDirs = {{
+      {0, -1}, // North
+      {0, 1},  // South
+      {-1, 0}, // West
+      {1, 0},  // East
+  }};
+  for (const auto &[dx, dz] : kHorizontalDirs) {
+    const BaseChunk *nb = region.getChunkIfAllowed(
+        chunkPos.x + dx, chunkPos.z + dz, ChunkStatusId::Empty);
+    if (!nb)
+      continue;
+    if (nb->hasBlendingData() != oldNoiseGeneration) {
+      const int minX = (dx == 1) ? 15 : 0;
+      const int maxX = (dx == -1) ? 0 : 15;
+      const int minZ = (dz == 1) ? 15 : 0;
+      const int maxZ = (dz == -1) ? 0 : 15;
+      for (int x = minX; x <= maxX; ++x) {
+        for (int z = minZ; z <= maxZ; ++z) {
+          const int maxY =
+              std::min(oldMaxY,
+                       chunk.getHeight(HeightmapType::MotionBlocking, x, z)) +
+              1;
+          for (int y = oldMinY; y < maxY; ++y) {
+            markBorderTick(chunkOriginX + x, y, chunkOriginZ + z);
+          }
+        }
+      }
+    }
+  }
 }
 
 } // namespace tuff::worldgen

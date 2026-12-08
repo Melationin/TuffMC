@@ -163,6 +163,7 @@ constexpr int kMagicStartY = 50;
 
 constexpr std::uint32_t kFlagHasRails = 1u << 0;
 constexpr std::uint32_t kFlagSpiderCorridor = 1u << 1;
+constexpr std::uint32_t kFlagHasPlacedSpider = 1u << 2;
 constexpr std::uint32_t kFlagTwoFloored = 1u << 0;
 
 BlockState woodState(bool isMesa) {
@@ -1037,7 +1038,9 @@ void placePiece(const StructurePiece &piece,
                    ? (piece.boundingBox.zSpan() / 5)
                    : (piece.boundingBox.xSpan() / 5));
     const int length = numSections * 5 - 1;
-    bool hasPlacedSpider = false;
+    // Matches Java 26.1 `MineShaftCorridor.hasPlacedSpider` (`MineshaftPieces.java:113,421-432`):
+    // persist across chunks via `piece.flags` (`kFlagHasPlacedSpider`, serialized in `TuffFlags`).
+    bool hasPlacedSpider = (piece.flags & kFlagHasPlacedSpider) != 0u;
 
     msGenerateBox(region, piece, chunkBounds, 0, 0, 0, 2, 1, length, caveAir,
                   caveAir, false, isMesa);
@@ -1086,6 +1089,7 @@ void placePiece(const StructurePiece &piece,
         if (chunkBounds.isInside(pos.x, pos.y, pos.z) &&
             isInterior(region, piece, 1, 0, newZ, chunkBounds)) {
           hasPlacedSpider = true;
+          piece.flags |= kFlagHasPlacedSpider;
           placeMobSpawner(region, piece, chunkBounds, 1, 0, newZ,
                           "minecraft:cave_spider");
         }

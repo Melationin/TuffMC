@@ -1734,6 +1734,18 @@ generateWoodlandMansionStart(const StructureDefinition &def,
 // 3. postProcess 辅助函数
 // ===========================================================================
 
+// Matches Java 26.1 `WorldGenRegion.java:79,88,392-394`:
+// `level.getRandom()` is seeded from `"minecraft:worldgen_region_random"` at
+// the region center chunk's world origin, independent of piece placement `rng`.
+AnyRandomSource makeWorldGenRegionRandom(const WorldGenRegion &region) {
+  const ChunkTicketPos center = region.centerPos();
+  return XoroshiroRandomSource(region.seed())
+      .forkPositional()
+      .fromHashOf("minecraft:worldgen_region_random")
+      .forkPositional()
+      .at(center.x << 4, 0, center.z << 4);
+}
+
 void spawnStructureMobAt(WorldGenRegion &region, const BoundingBox &chunkBounds,
                          Pos worldPos, std::string_view mobId,
                          RandomSource &rng, bool callFinalizeSpawn) {
@@ -1839,6 +1851,8 @@ void placeWoodlandMansionPieceImpl(const StructurePiece &piece,
       piece.pivot, chunkBounds, piece.liquidSettings, templates, registries,
       region, rng, piece.overwriteAirOnly, false, 2);
 
+  AnyRandomSource regionRng = makeWorldGenRegionRandom(region);
+
   forEachTemplateDataMarker(
       piece.templateId, piece.position, piece.rotation, piece.mirror,
       piece.pivot, chunkBounds, templates,
@@ -1868,25 +1882,25 @@ void placeWoodlandMansionPieceImpl(const StructurePiece &piece,
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
           spawnStructureMobAt(region, chunkBounds, worldPos, "minecraft:evoker",
-                              rng, true);
+                              regionRng, true);
         } else if (metadata == "Warrior") {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
           spawnStructureMobAt(region, chunkBounds, worldPos,
-                              "minecraft:vindicator", rng, true);
+                              "minecraft:vindicator", regionRng, true);
         } else if (metadata == "Group of Allays") {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
-          const int allayCount = rng.nextInt(3) + 1;
+          const int allayCount = regionRng.nextInt(3) + 1;
           for (int i = 0; i < allayCount; ++i) {
             spawnStructureMobAt(region, chunkBounds, worldPos,
-                                "minecraft:allay", rng, true);
+                                "minecraft:allay", regionRng, true);
           }
         } else if (metadata == "Allay") {
           region.setBlockState(worldPos.x, worldPos.y, worldPos.z,
                                Blocks::AIR.defaultState(), 2);
           spawnStructureMobAt(region, chunkBounds, worldPos, "minecraft:allay",
-                              rng, true);
+                              regionRng, true);
         }
       });
 
