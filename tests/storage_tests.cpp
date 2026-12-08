@@ -3,6 +3,8 @@
 #include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/storage/world_compat.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
@@ -1537,6 +1539,174 @@ int main() try {
       assert(decoded.heightmaps.at(HeightmapType::MotionBlocking).size() == 3);
       assert(decoded.heightmaps.at(HeightmapType::MotionBlocking)[0] == 11);
     }
+  }
+
+  // Track 4-C P1: WorldUpgrader::run upgrades poi/r.*.mca chunks (missing DV -> 1945,
+  // ReorganizePoi, PoiTypeRenameFix bee_hive -> beehive, ForcePoiRebuild, PoiTypeRemoveFix
+  // unemployed/nitwit) to DataVersion 4786, skips on second pass, and rolls back on fault.
+  {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-track4c-poi-upgrader";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 1337LL));
+    auto stampLevelDatVersion = [&](std::int32_t dv) {
+      const auto lp = dir / "level.dat";
+      auto parsed = saved_data::readGzipNbt(lp);
+      assert(parsed.has_value());
+      nbt::Tag *data = parsed->value.get("Data");
+      assert(data && data->isCompound());
+      data->put("DataVersion", nbt::Tag::makeInt(dv));
+      if (nbt::Tag *ver = data->get("Version"); ver && ver->isCompound())
+        ver->put("Id", nbt::Tag::makeInt(dv));
+      saved_data::writeGzipNbtAtomic(lp, *parsed, false);
+    };
+    stampLevelDatVersion(2230);
+    const auto poiDir =
+        storage::WorldLayout(dir).dimensionRoot("minecraft:overworld") / "poi";
+    std::filesystem::create_directories(poiDir);
+
+    // Pre-1946 POI chunk (no DataVersion, top-level "4" list with bee_hive + unemployed).
+    nbt::RootTag legacyPoi;
+    legacyPoi.value = nbt::Tag::makeCompound();
+    nbt::Tag recBee = nbt::Tag::makeCompound();
+    recBee.put("pos", nbt::Tag::makeIntArray({5, 68, 7}));
+    recBee.put("type", nbt::Tag::makeString("minecraft:bee_hive"));
+    recBee.put("free_tickets", nbt::Tag::makeInt(3));
+    nbt::Tag recUnemployed = nbt::Tag::makeCompound();
+    recUnemployed.put("pos", nbt::Tag::makeIntArray({6, 68, 7}));
+    recUnemployed.put("type", nbt::Tag::makeString("minecraft:unemployed"));
+    recUnemployed.put("free_tickets", nbt::Tag::makeInt(1));
+    std::vector<nbt::Tag> recList;
+    recList.push_back(std::move(recBee));
+    recList.push_back(std::move(recUnemployed));
+    legacyPoi.value.put("4", nbt::Tag::makeList(10, std::move(recList)));
+    const auto rawLegacyBytes = nbt::writeRoot(legacyPoi);
+    assert(region::writeChunkNbt(poiDir, 0, 0, rawLegacyBytes).wrote);
+
+    // 1) Fault before writing level.dat must roll back poi/r.0.0.mca.
+    {
+      storage::WorldUpgradeOptions faultOpts;
+      faultOpts.worldRoot = dir;
+      faultOpts.createBackup = false;
+      faultOpts.testFaultPoint = storage::UpgradeFaultPoint::BeforeWriteLevelDat;
+      const auto faultRes = storage::WorldUpgrader::run(faultOpts);
+      assert(!faultRes.ok && faultRes.rolledBack);
+      const auto afterRollback = region::readChunkNbt(poiDir, 0, 0);
+      assert(afterRollback.status == region::ReadStatus::Found);
+      const nbt::RootTag rbDoc = nbt::parseRoot(afterRollback.nbt);
+      assert(!rbDoc.value.contains("DataVersion") && rbDoc.value.contains("4"));
+    }
+
+    // 2) Full upgrade converts POI chunk to DataVersion 4786, renames bee_hive -> beehive,
+    //    strips unemployed, and clears Valid (ForcePoiRebuild).
+    {
+      storage::WorldUpgradeOptions opts;
+      opts.worldRoot = dir;
+      opts.createBackup = false;
+      const auto res1 = storage::WorldUpgrader::run(opts);
+      assert(res1.ok && !res1.rolledBack);
+      assert(res1.upgradedChunks == 1 && res1.skippedChunks == 0);
+
+      const auto rr = region::readChunkNbt(poiDir, 0, 0);
+      assert(rr.status == region::ReadStatus::Found);
+      const nbt::RootTag upgraded = nbt::parseRoot(rr.nbt);
+      const nbt::Tag *dv = upgraded.value.get("DataVersion");
+      assert(dv && dv->isInt() && dv->asNumber() == 4786);
+      assert(!upgraded.value.contains("4"));
+      const DecodedPoiChunk dec = decodePoiChunk(rr.nbt, -4, 19);
+      assert(dec.status == DecodedPoiChunk::Status::Ok);
+      assert(!dec.upgraded && dec.sourceDataVersion == 4786);
+      assert(dec.sections.size() == 1 && dec.sections[0].sectionY == 4);
+      assert(!dec.sections[0].valid);
+      assert(dec.sections[0].entries.size() == 1);
+      assert(dec.sections[0].entries[0].type() == PoiTypeId::Beehive);
+      assert(dec.sections[0].entries[0].freeTickets() == 3);
+
+      // 3) Second run (with legacy level.dat DV so upgrader scans poi/) skips
+      //    already-current DV 4786 POI chunk.
+      stampLevelDatVersion(2230);
+      const auto res2 = storage::WorldUpgrader::run(opts);
+      assert(res2.ok && !res2.rolledBack);
+      assert(res2.upgradedChunks == 0 && res2.skippedChunks == 1);
+    }
+
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // Track 4-C P1: PlayerDataStorage migrates legacy SpawnX/SpawnY/SpawnZ/
+  // SpawnAngle/SpawnDimension/SpawnForced when modern `respawn` compound is absent.
+  {
+    World world;
+    ServerPlayer player(world, Vec3{0.5, 64.0, 0.5}, "LegacyRespawn");
+    nbt::RootTag legacyDoc;
+    legacyDoc.value = nbt::Tag::makeCompound();
+    legacyDoc.value.put("DataVersion", nbt::Tag::makeInt(3955));
+    legacyDoc.value.put("SpawnX", nbt::Tag::makeInt(123));
+    legacyDoc.value.put("SpawnY", nbt::Tag::makeInt(70));
+    legacyDoc.value.put("SpawnZ", nbt::Tag::makeInt(-45));
+    legacyDoc.value.put("SpawnAngle", nbt::Tag::makeFloat(135.0f));
+    legacyDoc.value.put("SpawnDimension",
+                        nbt::Tag::makeString("minecraft:the_nether"));
+    legacyDoc.value.put("SpawnForced", nbt::Tag::makeByte(1));
+
+    const LoadedPlayerData direct =
+        PlayerDataStorage::decodePlayer(player, legacyDoc);
+    assert(player.respawnPos.has_value() && (*player.respawnPos == Pos{123, 70, -45}));
+    assert(player.respawnDimensionId == "minecraft:the_nether");
+    assert(std::abs(player.respawnYaw - 135.0f) < 1.0e-4f);
+    assert(std::abs(player.respawnPitch - 0.0f) < 1.0e-4f);
+    assert(direct.respawnForced && player.respawnForced);
+
+    // Also verify disk load() upgrades legacy SpawnX/Y/Z into modern `respawn` compound.
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-track4c-legacy-player";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    PlayerDataStorage pds(dir);
+    const std::string uuid = "12345678-1234-4321-8765-123456789abc";
+    saved_data::writeGzipNbtAtomic(pds.playerFilePath(uuid), legacyDoc, false);
+
+    ServerPlayer loadedPlayer(world, Vec3{0.5, 64.0, 0.5}, "LegacyRespawnDisk");
+    const auto loaded = pds.load(uuid, loadedPlayer);
+    assert(loaded.has_value());
+    assert(loadedPlayer.respawnPos.has_value() &&
+           (*loadedPlayer.respawnPos == Pos{123, 70, -45}));
+    assert(loadedPlayer.respawnDimensionId == "minecraft:the_nether");
+    assert(std::abs(loadedPlayer.respawnYaw - 135.0f) < 1.0e-4f);
+    assert(std::abs(loadedPlayer.respawnPitch - 0.0f) < 1.0e-4f);
+    assert(loaded->respawnForced && loadedPlayer.respawnForced);
+    assert(loaded->rawDocument.value.contains("respawn"));
+    assert(!loaded->rawDocument.value.contains("SpawnX"));
+
+    // Verify encodePlayer preserves player.respawnForced even with default arg.
+    const nbt::RootTag reencoded =
+        PlayerDataStorage::encodePlayer(loadedPlayer, "minecraft:overworld");
+    const nbt::Tag *respawnOut = reencoded.value.get("respawn");
+    assert(respawnOut && respawnOut->isCompound());
+    const nbt::Tag *forcedOut = respawnOut->get("forced");
+    assert(forcedOut && forcedOut->isByte() && forcedOut->asNumber() == 1);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // Track 4-C P1: WorldMetadata persists & loads spawnDimension, spawnYaw, spawnPitch.
+  {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-track4c-world-spawn-rot";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 2026LL));
+    WorldMetadata meta = loadWorldMetadata(dir);
+    setWorldMetadataSpawn(meta, Pos{12, 72, -8}, "minecraft:the_nether", 95.5f,
+                          -22.25f);
+    saveWorldMetadata(dir, meta);
+
+    const WorldMetadata reloaded = loadWorldMetadata(dir);
+    assert((reloaded.spawnPos == Pos{12, 72, -8}));
+    assert(reloaded.spawnDimension == "minecraft:the_nether");
+    assert(std::abs(reloaded.spawnYaw - 95.5f) < 1.0e-4f);
+    assert(std::abs(reloaded.spawnPitch - (-22.25f)) < 1.0e-4f);
+    std::filesystem::remove_all(dir, ec);
   }
   return 0;
 } catch (const std::exception &failure) {

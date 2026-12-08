@@ -962,8 +962,9 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
       generator.createStructures(proto, worldSeed);
     break;
   case ChunkStatusId::StructureReferences:
-    if (generator.generateStructuresEnabled())
-      generator.createReferences(region, proto);
+    // 对齐 Java 26.1 `ChunkStatusTasks.generateStructureReferences` (lines 62-69)：
+    // 即使禁用了新结构起点生成，仍须为半径 8 邻区内已保存的既有起点收集结构引用。
+    generator.createReferences(region, proto);
     break;
   case ChunkStatusId::Biomes:
     generator.createBiomes(region, proto, worldSeed);
@@ -995,7 +996,6 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
     generator.applyBiomeDecoration(region, proto, worldSeed);
     proto.flushDirtyHeightmaps();
     Blender::generateBorderTicks(region, proto);
-    proto.clearCarvingMask();
     break;
   }
   case ChunkStatusId::InitializeLight:
@@ -1027,9 +1027,16 @@ void executeChunkGenerationStep(ChunkGenerator &generator, WorldGenRegion &regio
   case ChunkStatusId::Full:
     proto.primeHeightmaps(ChunkStatus::full().heightmapsAfter());
     proto.flushDirtyHeightmaps();
+    // 对齐 Java 26.1 `ChunkStatusTasks.generateFeatures` (lines 126-139) 与
+    // `SerializableChunkData.copyOf` (lines 367-375)：
+    // ProtoChunk 在 Features..Spawn 阶段保留雕刻掩码供部分落盘，仅在晋升 Full 时释放。
+    proto.clearCarvingMask();
     break;
   }
-  proto.setPersistedStatus(targetStatus);
+  if (static_cast<int>(proto.persistedStatus()) <
+      static_cast<int>(targetStatus)) {
+    proto.setPersistedStatus(targetStatus);
+  }
 }
 
 BaseChunk *ChunkGenerationPipeline::ensureForLoadingLevel(ChunkTicketPos pos,
@@ -1140,10 +1147,13 @@ void Blender::generateBorderTicks(const WorldGenRegion &region,
   auto markBorderTick = [&](int wx, int y, int wz) {
     if (y < chunk.minY() || y >= chunk.maxY())
       return;
+    // 对齐 Java 26.1 `Blender.generateBorderTick` (lines 309-319)：
+    // 树叶与流体各自独立触发 `markPosForPostprocessing`（含水树叶须追加两次）。
     const BlockState state = chunk.getBlockState(wx, y, wz);
-    const bool isLeaves = region.hasTag(state, BlockTag::Leaves);
-    const bool hasFluid = !chunk.getFluidState(wx, y, wz).isEmpty();
-    if (isLeaves || hasFluid) {
+    if (region.hasTag(state, BlockTag::Leaves)) {
+      chunk.markPosForPostprocessing(wx, y, wz);
+    }
+    if (!chunk.getFluidState(wx, y, wz).isEmpty()) {
       chunk.markPosForPostprocessing(wx, y, wz);
     }
   };

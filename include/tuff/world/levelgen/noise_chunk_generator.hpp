@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 namespace tuff::worldgen {
 
@@ -58,6 +59,10 @@ public:
   // 供超平坦等包装生成器覆盖 `getBaseHeight`（例如 `FlatLevelSource` 的平坦层栈高度），
   // 避免内部结构生成辅助器误采主世界噪声山地高度。
   void setBaseHeightOverride(std::function<int(int, int, HeightmapType)> fn);
+  // 供超平坦等包装生成器覆盖 `getBaseColumn`（例如 `FlatLevelSource` 的平坦层栈列），
+  // 避免废弃传送门 / 下界化石等结构采样器误读主世界噪声列。
+  void setBaseColumnOverride(
+      std::function<std::vector<BlockState>(int, int)> fn);
 
   void createStructures(ProtoChunk &chunk, std::int64_t worldSeed) override;
   void createReferences(WorldGenRegion &region, ProtoChunk &chunk) override;
@@ -78,6 +83,12 @@ public:
   // 查询指定 `(x, z)` 处满足高度图谓词的最大 `firstAvailable` Y 值（即最高命中方块 y+1，未命中返回 `minY`）。
   int getBaseHeight(int x, int z, HeightmapType type,
                     std::int64_t worldSeed) const;
+  // 按 26.1 `getBaseColumn` / `iterateNoiseColumn` 返回覆盖 `[clampedMinY, clampedMinY + clampedHeight)`
+  // 的方块状态列；若设置了 `baseColumnOverride_`（如 `FlatLevelSource`），直接返回覆盖列。
+  std::vector<BlockState> getBaseColumn(int x, int z,
+                                        RandomState &rs) const;
+  std::vector<BlockState> getBaseColumn(int x, int z,
+                                        std::int64_t worldSeed) const;
 
 private:
   using StructureStartsMap =
@@ -152,6 +163,7 @@ private:
   bool hasUniformCarvers_ = false;
   std::vector<const ConfiguredCarver *> uniformCarvers_;
   std::function<int(int, int, HeightmapType)> baseHeightOverride_;
+  std::function<std::vector<BlockState>(int, int)> baseColumnOverride_;
 };
 
 BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw);

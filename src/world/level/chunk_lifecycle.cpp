@@ -900,6 +900,7 @@ public:
     command.inhabitedTime = payload.inhabitedTime;
     command.postProcessing = std::move(payload.postProcessing);
     command.blendingData = std::move(payload.blendingData);
+    command.heightmaps = std::move(payload.heightmaps);
     command.directTerrain = std::move(payload.directTerrain);
     command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
@@ -1235,6 +1236,8 @@ private:
     std::optional<std::int64_t> inhabitedTime;
     std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
     std::optional<worldgen::BlendingData> blendingData;
+    std::optional<std::vector<std::pair<std::string, std::vector<std::uint64_t>>>>
+        heightmaps;
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     bool writeTerrain = true;
 
@@ -2046,6 +2049,17 @@ private:
           workingRoot.value.put(
               "blending_data",
               worldgen::encodeBlendingDataTag(*command.blendingData));
+        }
+        if (!command.directTerrain && command.heightmaps.has_value()) {
+          nbt::Tag hmTag = nbt::Tag::makeCompound();
+          for (const auto &[key, words] : *command.heightmaps) {
+            std::vector<std::int64_t> longs;
+            longs.reserve(words.size());
+            for (std::uint64_t w : words)
+              longs.push_back(static_cast<std::int64_t>(w));
+            hmTag.put(key, nbt::Tag::makeLongArray(std::move(longs)));
+          }
+          workingRoot.value.put("Heightmaps", std::move(hmTag));
         }
         if (command.postProcessing.has_value()) {
           std::string postProcError;

@@ -89,20 +89,22 @@ int readPersistedSkyLight(ChunkPtr chunk, Pos pos, int sectionY,
                           int minSectionY, int maxSectionY) {
   if (sectionY > maxSectionY)
     return 15;
-  if (sectionY < minSectionY - 1)
-    return 0;
-  if (const PersistedLightSection *sec =
-          findPersistedLightSection(chunk, sectionY, minSectionY)) {
-    if (sec->skyLight.has_value())
-      return readNibbleLight(sec->skyLight, pos);
+  const int minLightSectionY = minSectionY - 1;
+  if (sectionY >= minLightSectionY) {
+    if (const PersistedLightSection *sec =
+            findPersistedLightSection(chunk, sectionY, minSectionY)) {
+      if (sec->skyLight.has_value())
+        return readNibbleLight(sec->skyLight, pos);
+    }
   }
-  // Matches 26.1 SkyLightSectionStorage.getLightValue: when the bottom light
-  // section (minSectionY - 1) or top padding section (maxSectionY) has no
-  // stored sky layer, inherit upward from the nearest stored section's y=0
-  // plane (or 15 under an open sky).
-  if (sectionY == minSectionY - 1 || sectionY == maxSectionY) {
+  // Matches 26.1 SkyLightSectionStorage.getLightValue
+  // (SkyLightSectionStorage.java:24-48): below minLightSectionY or when the
+  // bottom/top padding section has no stored sky layer, inherit upward from
+  // the lowest stored section's y=0 plane (or 15 under an open sky).
+  if (sectionY <= minLightSectionY || sectionY == maxSectionY) {
     const Pos flatPos{pos.x, 0, pos.z};
-    for (int aboveY = sectionY + 1; aboveY <= maxSectionY; ++aboveY) {
+    for (int aboveY = std::max(sectionY + 1, minLightSectionY);
+         aboveY <= maxSectionY; ++aboveY) {
       if (const PersistedLightSection *above =
               findPersistedLightSection(chunk, aboveY, minSectionY)) {
         if (above->skyLight.has_value())

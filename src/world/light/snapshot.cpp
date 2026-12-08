@@ -1,5 +1,6 @@
 #include "tuff/world/light/snapshot.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -223,19 +224,28 @@ LightSectionSnapshot::LightSectionSnapshot(
 int LightChunkSnapshot::lightValue(LightLayer layer, int x, int y,
                                    int z) const {
   const int sectionY = y >> 4;
+  const int minLightSectionY = minBlockSectionY - 1;
   const int maxLightSectionY = minBlockSectionY + blockSectionCount;
+  const auto layerIndex = static_cast<std::size_t>(layer);
   const LightSectionSnapshot *current = section(sectionY);
   if (!current) {
-    // Matches 26.1 SkyLightSectionStorage.getLightValue (SkyLightSectionStorage.java:29, 47):
-    // above the top light section (sectionY > maxBlockSectionY), sky light is 15
-    // when sky light is enabled; below minLightSectionY (minBlockSectionY - 1)
-    // and for block light outside the light section range, return 0.
-    if (layer == LightLayer::Sky && skyLightEnabled &&
-        sectionY > maxLightSectionY)
+    // Matches 26.1 SkyLightSectionStorage.getLightValue (SkyLightSectionStorage.java:24-48):
+    // block light outside stored light sections returns 0; sky light above
+    // maxLightSectionY returns 15 when sky light is enabled; sky light below
+    // minLightSectionY walks upward from minBlockSectionY - 1 to the lowest
+    // stored section (sampling its bottom plane y = 0) or returns 15 under open sky.
+    if (layer == LightLayer::Block || !skyLightEnabled)
+      return 0;
+    if (sectionY > maxLightSectionY)
       return 15;
-    return 0;
+    for (int aboveY = std::max(sectionY + 1, minLightSectionY);
+         aboveY <= maxLightSectionY; ++aboveY) {
+      const LightSectionSnapshot *above = section(aboveY);
+      if (above && !above->layers[layerIndex].isMissing())
+        return above->light(LightLayer::Sky, x & 15, 0, z & 15);
+    }
+    return 15;
   }
-  const auto layerIndex = static_cast<std::size_t>(layer);
   if (!current->layers[layerIndex].isMissing())
     return current->light(layer, x & 15, y & 15, z & 15);
   if (layer == LightLayer::Block || !skyLightEnabled)

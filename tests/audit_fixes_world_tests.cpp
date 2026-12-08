@@ -1742,14 +1742,30 @@ void testBatch2BSubsystem4ParityFixes(const std::filesystem::path &scratch) {
     skyWorld->setRainLevel(0.0f);
 
     worlds.tick(true, true);
-    require(worlds.sharedWeather().rainTime == 9,
-            "shared weather timer decrements once per server tick across skylight dims");
-    require(ow->world->weather().rainTime == 9 &&
-                skyWorld->weather().rainTime == 9,
+    // Matches 26.1 MinecraftServer.tickChildren + ServerLevel.advanceWeatherCycle
+    // (ServerLevel.java:699-759, 1779-1781): each weather-capable dimension
+    // advances the shared weather countdown during its own tick in tick order
+    // (2 skylight dimensions -> -2 per server tick; Nether/End do not advance).
+    require(worlds.sharedWeather().rainTime == 8,
+            "shared weather timer advances from each weather-capable dimension in tick order");
+    require(ow->world->weather().rainTime == 8 &&
+                skyWorld->weather().rainTime == 8,
             "both dimensions observe shared weather countdown");
     require(std::abs(ow->world->getRainLevel(1.0f) - 0.51f) < 1.0e-4f &&
                 std::abs(skyWorld->getRainLevel(1.0f) - 0.01f) < 1.0e-4f,
             "rain strength ramps locally per dimension");
+
+    // Tick-order visibility: when rainTime == 1, Overworld flips raining -> false
+    // during its tick, so custom:sky sees !raining in the same server tick and ramps down.
+    worlds.setWeatherParameters(0, 1, true, false);
+    ow->world->setRainLevel(0.5f);
+    skyWorld->setRainLevel(0.5f);
+    worlds.tick(true, true);
+    require(!worlds.sharedWeather().raining,
+            "overworld flips shared raining flag at rainTime == 1");
+    require(std::abs(ow->world->getRainLevel(1.0f) - 0.49f) < 1.0e-4f &&
+                std::abs(skyWorld->getRainLevel(1.0f) - 0.49f) < 1.0e-4f,
+            "second weather-capable dimension sees flipped shared state in same tick");
 
     // S4C-P1-7: Sleeping night skip does NOT reset weather when rainLevel <= 0.2f.
     WorldClockState night;
@@ -2150,6 +2166,29 @@ void testBatchR1ServerWorldsParityFixes(const std::filesystem::path &scratch) {
                 poiOnDisk.sections[0].entries.size() == 1 &&
                 poiOnDisk.sections[0].entries[0].freeTickets() == 0,
             "claimed POI persisted cleanly across /save-off and /save-all");
+  }
+
+  // Track 4-C P1: ServerWorldSet::open propagates spawnDimension/spawnYaw/spawnPitch
+  // from WorldMetadata into every loaded DimensionLevel::world.
+  {
+    const auto dir = scratch / "track4c_world_spawn_rotation";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 26109), "ensureWorldDirectory spawn rot");
+    WorldMetadata meta = loadWorldMetadata(dir);
+    setWorldMetadataSpawn(meta, Pos{18, 71, -9}, "minecraft:the_nether", 67.5f,
+                          -12.5f);
+    saveWorldMetadata(dir, meta);
+
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
+    DimensionLevel *ow = worlds.overworld();
+    require(ow && ow->world, "overworld loaded for spawn rotation check");
+    require(ow->world->worldSpawn == Pos{18, 71, -9} &&
+                ow->world->worldSpawnDimension() == "minecraft:the_nether" &&
+                std::abs(ow->world->worldSpawnYaw - 67.5f) < 1.0e-4f &&
+                std::abs(ow->world->worldSpawnPitch - (-12.5f)) < 1.0e-4f,
+            "ServerWorldSet::open propagates worldSpawn pos/dimension/yaw/pitch");
   }
 }
 

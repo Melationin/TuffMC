@@ -4061,7 +4061,10 @@ void registerScheduleCommand(Dispatcher &dispatcher) {
     src.success(isTag ? "commands.schedule.created.tag"
                       : "commands.schedule.created.function",
                 {raw, std::to_string(delay), std::to_string(targetTick)}, true);
-    return static_cast<int>(targetTick);
+    // Matches 26.1 ScheduleCommand.schedule (ScheduleCommand.java:107):
+    // return Math.floorMod(tickTime, Integer.MAX_VALUE).
+    constexpr std::int64_t kMaxInt = 2147483647LL;
+    return static_cast<int>(((targetTick % kMaxInt) + kMaxInt) % kMaxInt);
   };
 
   dispatcher.registerCommand(
@@ -5659,10 +5662,13 @@ void registerSpawnPointCommand(Dispatcher &dispatcher) {
     const float wrappedYaw = wrapDegreesFloat(yaw);
     const float clampedPitch = std::clamp(pitch, -90.0f, 90.0f);
     for (ServerPlayer *p : targets) {
+      // Matches 26.1 SetSpawnCommand.setSpawn (SetSpawnCommand.java:65):
+      // /spawnpoint always marks the respawn config as forced = true.
       p->respawnPos = pos;
       p->respawnDimensionId = dimId;
       p->respawnYaw = wrappedYaw;
       p->respawnPitch = clampedPitch;
+      p->respawnForced = true;
     }
     if (targets.size() == 1) {
       src.success("commands.spawnpoint.success.single",

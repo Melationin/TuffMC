@@ -6,9 +6,13 @@
 
 #include "tuff/core/json.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -639,10 +643,235 @@ private:
 };
 
 std::string jsonStemId(const std::filesystem::path &baseDir,
-                       const std::filesystem::path &filePath) {
+                       const std::filesystem::path &filePath,
+                       std::string_view ns = "minecraft") {
   std::filesystem::path rel = std::filesystem::relative(filePath, baseDir);
   rel.replace_extension();
-  return "minecraft:" + rel.generic_string();
+  return std::string(ns) + ":" + rel.generic_string();
+}
+
+std::string defaultNamespaceForWorldgenDir(
+    const std::filesystem::path &worldgenDir) {
+  if (worldgenDir.filename() == "worldgen") {
+    const auto nsDir = worldgenDir.parent_path();
+    const auto dataDir = nsDir.parent_path();
+    if (dataDir.filename() == "data" && !nsDir.filename().empty()) {
+      return nsDir.filename().string();
+    }
+  }
+  return "minecraft";
+}
+
+std::vector<std::filesystem::path>
+sortedSubdirectories(const std::filesystem::path &dir) {
+  std::vector<std::filesystem::path> out;
+  if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir))
+    return out;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.is_directory())
+      out.push_back(entry.path());
+  }
+  std::sort(out.begin(), out.end(),
+            [](const std::filesystem::path &a, const std::filesystem::path &b) {
+              return a.filename().generic_string() <
+                     b.filename().generic_string();
+            });
+  return out;
+}
+
+std::vector<std::filesystem::path>
+sortedJsonFilesRecursive(const std::filesystem::path &dir) {
+  std::vector<std::filesystem::path> out;
+  if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir))
+    return out;
+  for (const auto &entry : std::filesystem::recursive_directory_iterator(dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".json")
+      out.push_back(entry.path());
+  }
+  std::sort(out.begin(), out.end(),
+            [](const std::filesystem::path &a, const std::filesystem::path &b) {
+              return a.generic_string() < b.generic_string();
+            });
+  return out;
+}
+
+std::string canonicalOrNormalizedPathKey(const std::filesystem::path &p) {
+  std::error_code ec;
+  const auto weak = std::filesystem::weakly_canonical(p, ec);
+  if (!ec)
+    return weak.generic_string();
+  return p.lexically_normal().generic_string();
+}
+
+std::vector<std::pair<std::filesystem::path, std::string>>
+collectNamespacedTagDirs(const std::filesystem::path &worldgenDir,
+                         const std::filesystem::path &primarySub,
+                         const std::filesystem::path &altSub) {
+  std::vector<std::pair<std::filesystem::path, std::string>> dirs;
+  std::set<std::string> seen;
+  auto pushIfExists = [&](const std::filesystem::path &p,
+                          const std::string &ns) {
+    if (!std::filesystem::exists(p) || !std::filesystem::is_directory(p))
+      return;
+    const std::string key = canonicalOrNormalizedPathKey(p);
+    if (seen.insert(key).second)
+      dirs.emplace_back(p, ns);
+  };
+
+  const std::string defaultNs = defaultNamespaceForWorldgenDir(worldgenDir);
+  // Base pack directories in deterministic load order.
+  pushIfExists(worldgenDir / "tags" / primarySub, defaultNs);
+  if (!altSub.empty())
+    pushIfExists(worldgenDir / "tags" / altSub, defaultNs);
+  if (worldgenDir.filename() == "worldgen") {
+    pushIfExists(worldgenDir.parent_path() / "tags" / primarySub, defaultNs);
+    if (!altSub.empty())
+      pushIfExists(worldgenDir.parent_path() / "tags" / altSub, defaultNs);
+    if (worldgenDir.parent_path().parent_path().filename() == "data") {
+      for (const auto &nsDir :
+           sortedSubdirectories(worldgenDir.parent_path().parent_path())) {
+        const std::string ns = nsDir.filename().string();
+        pushIfExists(nsDir / "tags" / primarySub, ns);
+        if (!altSub.empty())
+          pushIfExists(nsDir / "tags" / altSub, ns);
+      }
+    }
+  }
+  // Multi-namespace `data/<ns>/tags/...` overlay under `worldgenDir`.
+  for (const auto &nsDir : sortedSubdirectories(worldgenDir / "data")) {
+    const std::string ns = nsDir.filename().string();
+    pushIfExists(nsDir / "tags" / primarySub, ns);
+    if (!altSub.empty())
+      pushIfExists(nsDir / "tags" / altSub, ns);
+  }
+  // Stacked datapack overlays `datapacks/<pack>/data/<ns>/tags/...` in sorted pack order.
+  for (const auto &packDir : sortedSubdirectories(worldgenDir / "datapacks")) {
+    for (const auto &nsDir : sortedSubdirectories(packDir / "data")) {
+      const std::string ns = nsDir.filename().string();
+      pushIfExists(nsDir / "tags" / primarySub, ns);
+      if (!altSub.empty())
+        pushIfExists(nsDir / "tags" / altSub, ns);
+    }
+  }
+  return dirs;
+}
+
+using ResolvedTagMap =
+    std::map<std::string, std::vector<std::string>, std::less<>>;
+
+ResolvedTagMap loadAndResolveTagMap(
+    const std::vector<std::pair<std::filesystem::path, std::string>> &dirs,
+    bool sortEntries) {
+  std::map<std::string, std::vector<std::string>, std::less<>> rawTags;
+  for (const auto &[tagDir, ns] : dirs) {
+    for (const auto &filePath : sortedJsonFilesRecursive(tagDir)) {
+      const std::string id = jsonStemId(tagDir, filePath, ns);
+      const JsonDoc doc = parseJsonFile(filePath);
+      const JsonVal root = doc.root();
+      if (!root.isObject())
+        continue;
+      auto &entries = rawTags[id];
+      // 对齐 Java 26.1 `TagLoader.load` (lines 66-72)：
+      // 叠加读取同名标签文件时，若后续文件声明 `"replace": true` 则先清空既有条目。
+      if (JsonVal replaceVal = root["replace"];
+          replaceVal && replaceVal.isBool() && replaceVal.asBool()) {
+        entries.clear();
+      }
+      if (JsonVal values = root["values"]; values && values.isArray()) {
+        for (JsonVal v : values.items()) {
+          if (v.isString()) {
+            entries.push_back(v.asString());
+          } else if (v.isObject()) {
+            if (JsonVal idVal = v["id"]; idVal && idVal.isString()) {
+              entries.push_back(idVal.asString());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ResolvedTagMap out;
+  auto resolveTag = [&](auto &self, const std::string &tagId,
+                        std::vector<std::string> &visiting)
+      -> const std::vector<std::string> & {
+    if (auto it = out.find(tagId); it != out.end())
+      return it->second;
+    std::vector<std::string> resolved;
+    if (std::find(visiting.begin(), visiting.end(), tagId) != visiting.end()) {
+      return out.emplace(tagId, std::move(resolved)).first->second;
+    }
+    visiting.push_back(tagId);
+    auto appendUnique = [&](const std::string &elemId) {
+      if (std::find(resolved.begin(), resolved.end(), elemId) == resolved.end())
+        resolved.push_back(elemId);
+    };
+    if (auto rawIt = rawTags.find(tagId); rawIt != rawTags.end()) {
+      for (const std::string &item : rawIt->second) {
+        if (!item.empty() && item.front() == '#') {
+          const std::string nested = normalizeId(item.substr(1));
+          const auto &sub = self(self, nested, visiting);
+          if (sortEntries) {
+            resolved.insert(resolved.end(), sub.begin(), sub.end());
+          } else {
+            for (const std::string &elemId : sub)
+              appendUnique(elemId);
+          }
+        } else {
+          if (sortEntries) {
+            resolved.push_back(normalizeId(item));
+          } else {
+            appendUnique(normalizeId(item));
+          }
+        }
+      }
+    }
+    visiting.pop_back();
+    if (sortEntries) {
+      std::sort(resolved.begin(), resolved.end());
+      resolved.erase(std::unique(resolved.begin(), resolved.end()),
+                     resolved.end());
+    }
+    return out.emplace(tagId, std::move(resolved)).first->second;
+  };
+  std::vector<std::string> visiting;
+  for (const auto &[tagId, _] : rawTags)
+    (void)resolveTag(resolveTag, tagId, visiting);
+  return out;
+}
+
+struct StructureSetTagStoreEntry {
+  std::weak_ptr<const StructureTemplateCache> owner;
+  ResolvedTagMap tags;
+};
+
+std::mutex &structureSetTagStoreMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+
+std::unordered_map<const StructureTemplateCache *, StructureSetTagStoreEntry> &
+structureSetTagStore() {
+  static std::unordered_map<const StructureTemplateCache *,
+                            StructureSetTagStoreEntry>
+      store;
+  return store;
+}
+
+void registerStructureSetTags(
+    const std::shared_ptr<const StructureTemplateCache> &cache,
+    ResolvedTagMap tags) {
+  if (!cache || tags.empty())
+    return;
+  std::lock_guard<std::mutex> lock(structureSetTagStoreMutex());
+  auto &store = structureSetTagStore();
+  for (auto it = store.begin(); it != store.end();) {
+    if (it->second.owner.expired())
+      it = store.erase(it);
+    else
+      ++it;
+  }
+  store[cache.get()] = StructureSetTagStoreEntry{cache, std::move(tags)};
 }
 
 } // namespace
@@ -757,15 +986,40 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
   for (const auto &[id, _] : rawDensity)
     (void)parser.resolveRef(id);
 
-  const auto carverDir = worldgenDir / "configured_carver";
-  if (std::filesystem::exists(carverDir)) {
-    for (const auto &entry :
-         std::filesystem::recursive_directory_iterator(carverDir)) {
-      if (!entry.is_regular_file() || entry.path().extension() != ".json")
-        continue;
-      const std::string id = jsonStemId(carverDir, entry.path());
-      const JsonDoc doc = parseJsonFile(entry.path());
-      reg.carvers_.emplace(id, parseConfiguredCarverJson(doc.root(), id));
+  {
+    const std::string defaultNs = defaultNamespaceForWorldgenDir(worldgenDir);
+    std::set<std::string> seenCarverDirs;
+    auto loadCarverDir = [&](const std::filesystem::path &dir,
+                             const std::string &ns) {
+      if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir))
+        return;
+      if (!seenCarverDirs.insert(canonicalOrNormalizedPathKey(dir)).second)
+        return;
+      for (const auto &filePath : sortedJsonFilesRecursive(dir)) {
+        const std::string id = jsonStemId(dir, filePath, ns);
+        const JsonDoc doc = parseJsonFile(filePath);
+        reg.carvers_.insert_or_assign(id,
+                                      parseConfiguredCarverJson(doc.root(), id));
+      }
+    };
+    loadCarverDir(worldgenDir / "configured_carver", defaultNs);
+    if (worldgenDir.filename() == "worldgen" &&
+        worldgenDir.parent_path().parent_path().filename() == "data") {
+      for (const auto &nsDir :
+           sortedSubdirectories(worldgenDir.parent_path().parent_path())) {
+        loadCarverDir(nsDir / "worldgen" / "configured_carver",
+                      nsDir.filename().string());
+      }
+    }
+    for (const auto &nsDir : sortedSubdirectories(worldgenDir / "data")) {
+      loadCarverDir(nsDir / "worldgen" / "configured_carver",
+                    nsDir.filename().string());
+    }
+    for (const auto &packDir : sortedSubdirectories(worldgenDir / "datapacks")) {
+      for (const auto &nsDir : sortedSubdirectories(packDir / "data")) {
+        loadCarverDir(nsDir / "worldgen" / "configured_carver",
+                      nsDir.filename().string());
+      }
     }
   }
 
@@ -811,136 +1065,17 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
     }
   }
 
-  const auto biomeTagDir = worldgenDir / "tags" / "biome";
-  if (std::filesystem::exists(biomeTagDir)) {
-    std::map<std::string, std::vector<std::string>, std::less<>> rawTags;
-    for (const auto &entry :
-         std::filesystem::recursive_directory_iterator(biomeTagDir)) {
-      if (!entry.is_regular_file() || entry.path().extension() != ".json")
-        continue;
-      const std::string id = jsonStemId(biomeTagDir, entry.path());
-      const JsonDoc doc = parseJsonFile(entry.path());
-      const JsonVal root = doc.root();
-      std::vector<std::string> entries;
-      if (root.isObject()) {
-        if (JsonVal values = root["values"]; values && values.isArray()) {
-          for (JsonVal v : values.items()) {
-            if (v.isString()) {
-              entries.push_back(v.asString());
-            } else if (v.isObject()) {
-              if (JsonVal idVal = v["id"]; idVal && idVal.isString()) {
-                entries.push_back(idVal.asString());
-              }
-            }
-          }
-        }
-      }
-      rawTags.emplace(id, std::move(entries));
-    }
-    auto resolveTag = [&](auto &self, const std::string &tagId,
-                          std::vector<std::string> &visiting)
-        -> const std::vector<std::string> & {
-      if (auto it = reg.biomeTags_.find(tagId); it != reg.biomeTags_.end())
-        return it->second;
-      std::vector<std::string> resolved;
-      if (std::find(visiting.begin(), visiting.end(), tagId) != visiting.end()) {
-        return reg.biomeTags_.emplace(tagId, std::move(resolved)).first->second;
-      }
-      visiting.push_back(tagId);
-      if (auto rawIt = rawTags.find(tagId); rawIt != rawTags.end()) {
-        for (const std::string &item : rawIt->second) {
-          if (!item.empty() && item.front() == '#') {
-            const std::string nested = normalizeId(item.substr(1));
-            const auto &sub = self(self, nested, visiting);
-            resolved.insert(resolved.end(), sub.begin(), sub.end());
-          } else {
-            resolved.push_back(normalizeId(item));
-          }
-        }
-      }
-      visiting.pop_back();
-      std::sort(resolved.begin(), resolved.end());
-      resolved.erase(std::unique(resolved.begin(), resolved.end()),
-                     resolved.end());
-      return reg.biomeTags_.emplace(tagId, std::move(resolved)).first->second;
-    };
-    std::vector<std::string> visiting;
-    for (const auto &[tagId, _] : rawTags)
-      (void)resolveTag(resolveTag, tagId, visiting);
+  {
+    const auto biomeTagDirs = collectNamespacedTagDirs(
+        worldgenDir, std::filesystem::path("worldgen") / "biome", "biome");
+    reg.biomeTags_ = loadAndResolveTagMap(biomeTagDirs, /*sortEntries=*/true);
   }
 
   {
-    std::vector<std::filesystem::path> carverTagDirs;
-    carverTagDirs.push_back(worldgenDir / "tags" / "worldgen" /
-                            "configured_carver");
-    carverTagDirs.push_back(worldgenDir / "tags" / "configured_carver");
-    if (worldgenDir.filename() == "worldgen") {
-      carverTagDirs.push_back(worldgenDir.parent_path() / "tags" / "worldgen" /
-                              "configured_carver");
-    }
-    std::map<std::string, std::vector<std::string>, std::less<>> rawCarverTags;
-    for (const auto &carverTagDir : carverTagDirs) {
-      if (!std::filesystem::exists(carverTagDir))
-        continue;
-      for (const auto &entry :
-           std::filesystem::recursive_directory_iterator(carverTagDir)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".json")
-          continue;
-        const std::string id = jsonStemId(carverTagDir, entry.path());
-        const JsonDoc doc = parseJsonFile(entry.path());
-        const JsonVal root = doc.root();
-        std::vector<std::string> entries;
-        if (root.isObject()) {
-          if (JsonVal values = root["values"]; values && values.isArray()) {
-            for (JsonVal v : values.items()) {
-              if (v.isString()) {
-                entries.push_back(v.asString());
-              } else if (v.isObject()) {
-                if (JsonVal idVal = v["id"]; idVal && idVal.isString()) {
-                  entries.push_back(idVal.asString());
-                }
-              }
-            }
-          }
-        }
-        rawCarverTags.emplace(id, std::move(entries));
-      }
-    }
-    auto resolveCarverTag = [&](auto &self, const std::string &tagId,
-                                std::vector<std::string> &visiting)
-        -> const std::vector<std::string> & {
-      if (auto it = reg.carverTags_.find(tagId); it != reg.carverTags_.end())
-        return it->second;
-      std::vector<std::string> resolved;
-      if (std::find(visiting.begin(), visiting.end(), tagId) !=
-          visiting.end()) {
-        return reg.carverTags_.emplace(tagId, std::move(resolved))
-            .first->second;
-      }
-      visiting.push_back(tagId);
-      auto appendUnique = [&](const std::string &cid) {
-        if (std::find(resolved.begin(), resolved.end(), cid) == resolved.end())
-          resolved.push_back(cid);
-      };
-      if (auto rawIt = rawCarverTags.find(tagId);
-          rawIt != rawCarverTags.end()) {
-        for (const std::string &item : rawIt->second) {
-          if (!item.empty() && item.front() == '#') {
-            const std::string nested = normalizeId(item.substr(1));
-            const auto &sub = self(self, nested, visiting);
-            for (const std::string &cid : sub)
-              appendUnique(cid);
-          } else {
-            appendUnique(normalizeId(item));
-          }
-        }
-      }
-      visiting.pop_back();
-      return reg.carverTags_.emplace(tagId, std::move(resolved)).first->second;
-    };
-    std::vector<std::string> carverVisiting;
-    for (const auto &[tagId, _] : rawCarverTags)
-      (void)resolveCarverTag(resolveCarverTag, tagId, carverVisiting);
+    const auto carverTagDirs = collectNamespacedTagDirs(
+        worldgenDir, std::filesystem::path("worldgen") / "configured_carver",
+        "configured_carver");
+    reg.carverTags_ = loadAndResolveTagMap(carverTagDirs, /*sortEntries=*/false);
   }
 
   const auto nsDir = worldgenDir / "noise_settings";
@@ -1050,9 +1185,47 @@ WorldgenRegistries WorldgenRegistries::loadFromDirectory(
   });
   reg.templateCache_ = std::make_shared<StructureTemplateCache>(
       worldgenDir / "structure_nbt");
+  {
+    const auto structureSetTagDirs = collectNamespacedTagDirs(
+        worldgenDir, std::filesystem::path("worldgen") / "structure_set",
+        "structure_set");
+    registerStructureSetTags(
+        reg.templateCache_,
+        loadAndResolveTagMap(structureSetTagDirs, /*sortEntries=*/false));
+  }
   reg.rebuildLookupIndices();
   return reg;
 }
+
+namespace detail {
+
+std::optional<std::vector<std::string>>
+findStructureSetTag(const WorldgenRegistries &registries,
+                    std::string_view tagId) {
+  const StructureTemplateCache *key = registries.templateCache();
+  if (!key)
+    return std::nullopt;
+  if (!tagId.empty() && tagId.front() == '#')
+    tagId.remove_prefix(1);
+  if (tagId.empty())
+    return std::nullopt;
+  const std::string norm = normalizeId(tagId);
+  std::lock_guard<std::mutex> lock(structureSetTagStoreMutex());
+  auto &store = structureSetTagStore();
+  auto it = store.find(key);
+  if (it == store.end())
+    return std::nullopt;
+  if (it->second.owner.expired()) {
+    store.erase(it);
+    return std::nullopt;
+  }
+  auto tagIt = it->second.tags.find(norm);
+  if (tagIt == it->second.tags.end())
+    return std::nullopt;
+  return tagIt->second;
+}
+
+} // namespace detail
 
 WorldgenRegistries::WorldgenRegistries(const WorldgenRegistries &other)
     : noises_(other.noises_), densityFunctions_(other.densityFunctions_),

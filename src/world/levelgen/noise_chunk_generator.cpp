@@ -142,9 +142,9 @@ calculateBlendingDataFromChunk(const BaseChunk &chunk,
         floorDivInt(height, 8) - out->columnMinY();
     if (highestCellWithSurfaceIndex >= 0 &&
         highestCellWithSurfaceIndex < cellCount - 1) {
-      double mod = std::fmod(static_cast<double>(height) + 0.5, 8.0);
-      if (mod < 0.0)
-        mod += 8.0;
+      // 对齐 Java 26.1 `BlendingData.getDensityColumn` (lines 228-235)：
+      // 保留 Java 浮点取余 `(height + 0.5) % 8.0` 的有符号语义，负高度不做 +8 归一化。
+      const double mod = std::fmod(static_cast<double>(height) + 0.5, 8.0);
       const double inCellIndex = mod / 8.0;
       const double ampAbove = (1.0 - inCellIndex) / inCellIndex;
       const double scale = std::max(ampAbove, 1.0) * 0.25;
@@ -498,6 +498,11 @@ void NoiseBasedChunkGenerator::setBaseHeightOverride(
   baseHeightOverride_ = std::move(fn);
 }
 
+void NoiseBasedChunkGenerator::setBaseColumnOverride(
+    std::function<std::vector<BlockState>(int, int)> fn) {
+  baseColumnOverride_ = std::move(fn);
+}
+
 std::shared_ptr<const NoiseBasedChunkGenerator::StructureStartsMap>
 NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
                                             std::int64_t worldSeed) const {
@@ -640,21 +645,23 @@ NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
 void NoiseBasedChunkGenerator::createStructures(ProtoChunk &chunk,
                                                 std::int64_t worldSeed) {
   ChunkStructureData &chunkData = chunkStructureData(chunk);
-  const auto starts = structureStartsAt(chunk.pos(), worldSeed);
-  const bool upgrading = chunk.isUpgrading();
-  const int genMinY = chunk.generationMinY();
-  const int genMaxYExcl = chunk.generationMaxY();
-  for (const auto &[structId, start] : *starts) {
-    if (!start.isValid() || chunkData.starts.contains(structId))
-      continue;
-    // 对齐 Java 26.1 `ProtoChunk.setStartForStructure` (lines 208-219)：
-    // 升级中的旧区块只保留完全落在 `generationMinY..generationMaxY` ([-64, -1]) 内的结构起点。
-    if (upgrading) {
-      const BoundingBox bb = start.calculateBoundingBox();
-      if (bb.minY < genMinY || bb.maxY >= genMaxYExcl)
+  if (generateStructuresEnabled()) {
+    const auto starts = structureStartsAt(chunk.pos(), worldSeed);
+    const bool upgrading = chunk.isUpgrading();
+    const int genMinY = chunk.generationMinY();
+    const int genMaxYExcl = chunk.generationMaxY();
+    for (const auto &[structId, start] : *starts) {
+      if (!start.isValid() || chunkData.starts.contains(structId))
         continue;
+      // 对齐 Java 26.1 `ProtoChunk.setStartForStructure` (lines 208-219)：
+      // 升级中的旧区块只保留完全落在 `generationMinY..generationMaxY` ([-64, -1]) 内的结构起点。
+      if (upgrading) {
+        const BoundingBox bb = start.calculateBoundingBox();
+        if (bb.minY < genMinY || bb.maxY >= genMaxYExcl)
+          continue;
+      }
+      chunkData.starts[structId] = start;
     }
-    chunkData.starts[structId] = start;
   }
   chunkData.startsPopulated = true;
 }
@@ -693,6 +700,8 @@ void NoiseBasedChunkGenerator::createReferences(WorldGenRegion &region,
         }
         continue;
       }
+      if (!generateStructuresEnabled())
+        continue;
       const auto srcStarts = structureStartsAt(srcPos, worldSeed);
       if (!srcStarts->empty())
         collectFromStarts(*srcStarts, srcPos);
@@ -750,6 +759,8 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
             }
             continue;
           }
+          if (!generateStructuresEnabled())
+            continue;
           auto srcStarts = structureStartsAt(startPos, worldSeed);
           if (auto it = srcStarts->find(structId);
               it != srcStarts->end() && it->second.isValid()) {
@@ -761,6 +772,18 @@ NoiseBasedChunkGenerator::getOrCreateNoiseChunk(ProtoChunk &chunk,
     } else {
       for (int sx = cpos.x - 8; sx <= cpos.x + 8; ++sx) {
         for (int sz = cpos.z - 8; sz <= cpos.z + 8; ++sz) {
+          if (const BaseChunk *nb = region->getChunkIfAllowed(
+                  sx, sz, ChunkStatusId::StructureStarts)) {
+            if (const ChunkStructureData *srcData = findChunkStructureData(*nb)) {
+              for (const auto &[_, start] : srcData->starts) {
+                if (start.isValid())
+                  starts.push_back(&start);
+              }
+            }
+            continue;
+          }
+          if (!generateStructuresEnabled())
+            continue;
           auto srcStarts = structureStartsAt({sx, sz}, worldSeed);
           if (srcStarts->empty())
             continue;
@@ -1502,12 +1525,19 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
       [this, &rs](int qx, int qy, int qz) -> std::string_view {
     return biomeSource_->getNoiseBiome(qx, qy, qz, rs.sampler());
   };
-  const WorldGenerationContext genCtx = makeWorldGenerationContext(
+  WorldGenerationContext genCtx = makeWorldGenerationContext(
       settings_.minY, settings_.height, chunk.generationMinY(),
       chunk.generationHeight());
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
   if (genCtx.genDepth <= 0)
     return;
+  if (chunk.isUpgrading()) {
+    // 对齐 Java 26.1 `WorldCarver.java:86-87` (`protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7`)：
+    // `carver.cpp` 内部对 `genCtx.minGenY + genCtx.genDepth - 1` 扣减固定 7 格顶部保护，
+    // 升级旧区块（`[-64, 0)`）须补偿 +7 深度以免 `Y = -7..-1` 被裁掉；
+    // `Y >= genMaxY`（>= 0）仍由下方 `oldChunkProtected` 精确屏蔽。
+    genCtx.genDepth += 7;
+  }
 
   CarvingMask oldChunkProtected(chunk.minY(), chunk.height());
   bool hasOldChunkProtection =
@@ -1540,6 +1570,11 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
             workingMask.set(lx, y, lz);
           }
         }
+        if (chunk.isUpgrading() && needsExpandedMask) {
+          for (int y = chunk.maxY(); y < ctxTopY; ++y) {
+            workingMask.set(lx, y, lz);
+          }
+        }
       }
     }
   }
@@ -1559,7 +1594,9 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
     }
   };
 
-  LegacyRandomSource carverRng(0);
+  // 对齐 Java 26.1 `NoiseBasedChunkGenerator.applyCarvers` (line 311) + `WorldgenRandom.java:35-40`：
+  // 必须使用 `WorldgenRandom::legacy(0)`，避免 `setLargeFeatureSeed` 重置种子时清空外层高斯缓存。
+  WorldgenRandom carverRng = WorldgenRandom::legacy(0);
 
   if (hasUniformCarvers_) {
     for (int dx = -8; dx <= 8; ++dx) {
@@ -1745,7 +1782,7 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
 
   const ChunkStructureData *refData = findChunkStructureData(chunk);
   std::map<std::string, std::vector<ChunkTicketPos>, std::less<>> computedRefs;
-  if (!refData) {
+  if (generateStructuresEnabled() && !refData) {
     const int bx0 = center.x << 4;
     const int bz0 = center.z << 4;
     auto collectFallbackRefs = [&](const StructureStartsMap &starts,
@@ -1785,7 +1822,7 @@ void NoiseBasedChunkGenerator::applyBiomeDecoration(WorldGenRegion &region,
 
   for (std::size_t step = 0; step < genSteps; ++step) {
     int structFeatureIndex = 0;
-    if (templates) {
+    if (generateStructuresEnabled() && templates) {
       for (const auto &[structId, def] : registries_.structures()) {
         if (static_cast<std::size_t>(def.step) != step)
           continue;
@@ -1887,6 +1924,68 @@ int NoiseBasedChunkGenerator::getBaseHeight(int x, int z, HeightmapType type,
                 settings_.sizeHorizontal, settings_.sizeVertical, settings_,
                 globalFluidPicker_, {}, true, true);
   return nc.evaluateColumnHeight(x, z, type, settings_.defaultBlockState);
+}
+
+std::vector<BlockState>
+NoiseBasedChunkGenerator::getBaseColumn(int x, int z, RandomState &rs) const {
+  if (baseColumnOverride_)
+    return baseColumnOverride_(x, z);
+  const ClampedHeightRange clamped = clampHeightRange(
+      settings_.minY, settings_.height, levelMinY_, levelHeight_);
+  if (clamped.height <= 0)
+    return {};
+
+  const int cellWidth = 4 * settings_.sizeHorizontal;
+  const int cellHeight = 4 * settings_.sizeVertical;
+  const int firstCellX = floorDivInt(x, cellWidth);
+  const int firstCellZ = floorDivInt(z, cellWidth);
+  const int startX = firstCellX * cellWidth;
+  const int startZ = firstCellZ * cellWidth;
+  const int minCellY = floorDivInt(clamped.minY, cellHeight);
+  const int cellCountY = floorDivInt(clamped.height, cellHeight);
+
+  std::vector<BlockState> col(static_cast<std::size_t>(clamped.height),
+                              settings_.defaultBlockState);
+  if (cellCountY <= 0)
+    return col;
+
+  NoiseChunk nc(1, rs, startX, startZ, clamped.minY, clamped.height,
+                settings_.sizeHorizontal, settings_.sizeVertical, settings_,
+                globalFluidPicker_, {}, true, true);
+  nc.initializeForFirstCellX();
+  nc.advanceCellX(0);
+
+  const double factorX =
+      static_cast<double>(x - startX) / static_cast<double>(cellWidth);
+  const double factorZ =
+      static_cast<double>(z - startZ) / static_cast<double>(cellWidth);
+
+  for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
+    nc.selectCellYZ(cellYIndex, 0);
+    for (int yInCell = cellHeight - 1; yInCell >= 0; --yInCell) {
+      const int posY = (minCellY + cellYIndex) * cellHeight + yInCell;
+      const double factorY =
+          static_cast<double>(yInCell) / static_cast<double>(cellHeight);
+      nc.updateForY(posY, factorY);
+      nc.updateForX(x, factorX);
+      nc.updateForZ(z, factorZ);
+      std::optional<BlockState> optState = nc.getInterpolatedState();
+      const int idx = posY - clamped.minY;
+      if (idx >= 0 && idx < clamped.height && optState.has_value()) {
+        col[static_cast<std::size_t>(idx)] = *optState;
+      }
+    }
+  }
+  nc.stopInterpolation();
+  return col;
+}
+
+std::vector<BlockState>
+NoiseBasedChunkGenerator::getBaseColumn(int x, int z,
+                                        std::int64_t worldSeed) const {
+  if (baseColumnOverride_)
+    return baseColumnOverride_(x, z);
+  return getBaseColumn(x, z, randomStateForSeed(worldSeed));
 }
 
 BaseChunk::OpaqueUniquePtr cloneChunkStructureDataRaw(const void *raw) {

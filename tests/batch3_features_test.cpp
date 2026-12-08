@@ -712,13 +712,18 @@ int main(int argc, char **argv) {
       return horizontalLogs;
     };
 
-    // Farmland (15px tall) and oak_leaves (empty support shape) must NOT support fallen logs
+    // Farmland (15px tall), oak_leaves (empty support shape), 7-layer snow (14px
+    // support shape), and chorus_flower (14x15x14 support shape) must NOT support fallen logs.
     assert(countFallenLogs(Blocks::FARMLAND.defaultState()) == 0);
     assert(countFallenLogs(Blocks::OAK_LEAVES.defaultState()) == 0);
-    // Glass (full cube, non-conductor) and top stone slab (full top face) MUST support fallen logs
+    assert(countFallenLogs(Blocks::SNOW.defaultState().with("layers", "7")) == 0);
+    assert(countFallenLogs(Blocks::CHORUS_FLOWER.defaultState()) == 0);
+    // Glass (full cube, non-conductor), top stone slab (full top face), and
+    // 8-layer snow (16px block support shape despite 14px collision shape) MUST support fallen logs.
     assert(countFallenLogs(Blocks::GLASS.defaultState()) > 0);
     assert(countFallenLogs(
                Blocks::STONE_SLAB.defaultState().with("type", "top")) > 0);
+    assert(countFallenLogs(Blocks::SNOW.defaultState().with("layers", "8")) > 0);
   }
 
   // 14. [S4B-P2-1] HeightmapPlacement drops empty columns at or below minY (no downstream RNG draws)
@@ -819,6 +824,165 @@ int main(int argc, char **argv) {
     assert(fx.center().getBlockState(7, 15, 9).is(Blocks::NETHERRACK));
     assert(fx.center().getBlockState(6, 15, 10).is(Blocks::NETHERRACK));
     assert(fx.center().getBlockState(6, 14, 6).is(Blocks::NETHERRACK));
+  }
+
+  // 16. [S4B-P1-4 / BlockPile] 8-layer snow supports BlockPile (7-layer snow does not); dirt_path keeps coin flip
+  {
+    const ConfiguredFeature *melonPile =
+        reg.findConfiguredFeature("minecraft:pile_melon");
+    assert(melonPile != nullptr);
+    const Pos origin{8, 64, 8};
+
+    auto countPileMelons = [&](const BlockState &floorState,
+                               std::int64_t seed) -> int {
+      RegionFixture fx(owGen, kSeed);
+      fx.fill(60, 62, Blocks::STONE.defaultState());
+      fx.fill(63, 63, floorState);
+      XoroshiroRandomSource rng(seed);
+      assert(melonPile->place(*fx.region, owGen, kSeed, rng, origin));
+      const auto counts = countBlocks(fx.center());
+      auto it = counts.find("minecraft:melon");
+      return it == counts.end() ? 0 : it->second;
+    };
+
+    const std::int64_t snowSeed = kSeed + 1700;
+    assert(countPileMelons(Blocks::SNOW.defaultState().with("layers", "8"),
+                           snowSeed) > 0);
+    assert(countPileMelons(Blocks::SNOW.defaultState().with("layers", "7"),
+                           snowSeed) == 0);
+
+    // Verify dirt_path still rolls rng.nextBoolean() per candidate on y == 0
+    RegionFixture fxPath(owGen, kSeed);
+    fxPath.fill(60, 62, Blocks::STONE.defaultState());
+    fxPath.fill(63, 63, Blocks::DIRT_PATH.defaultState());
+    XoroshiroRandomSource pathRng(snowSeed);
+    assert(melonPile->place(*fxPath.region, owGen, kSeed, pathRng, origin));
+
+    XoroshiroRandomSource oracleRng(snowSeed);
+    const int xr = 2 + oracleRng.nextInt(2);
+    const int zr = 2 + oracleRng.nextInt(2);
+    std::map<std::tuple<int, int, int>, bool> expected;
+    int expectedCount = 0;
+    for (int z = -zr; z <= zr; ++z) {
+      for (int y = 0; y <= 1; ++y) {
+        for (int x = -xr; x <= xr; ++x) {
+          const float r1 = oracleRng.nextFloat();
+          const float r2 = oracleRng.nextFloat();
+          bool placeHere =
+              static_cast<float>(x * x + z * z) <= r1 * 10.0f - r2 * 6.0f;
+          if (!placeHere)
+            placeHere = (static_cast<double>(oracleRng.nextFloat()) < 0.031);
+          if (placeHere) {
+            const bool may = (y == 0)
+                                 ? oracleRng.nextBoolean()
+                                 : expected[{origin.x + x, origin.y, origin.z + z}];
+            if (may) {
+              expected[{origin.x + x, origin.y + y, origin.z + z}] = true;
+              ++expectedCount;
+            }
+          }
+        }
+      }
+    }
+    assert(expectedCount > 0);
+    for (int z = -4; z <= 4; ++z) {
+      for (int y = 0; y <= 1; ++y) {
+        for (int x = -4; x <= 4; ++x) {
+          const Pos p{origin.x + x, origin.y + y, origin.z + z};
+          const bool expMelon = expected[{p.x, p.y, p.z}];
+          assert(fxPath.center().getBlockState(p.x, p.y, p.z).is(Blocks::MELON) ==
+                 expMelon);
+        }
+      }
+    }
+  }
+
+  // 17. [Track 4-A P1] HeightRangePlacement uses WorldGenerationContext(max(minY), min(height))
+  {
+    auto diamondCf = std::make_shared<ConfiguredFeature>();
+    diamondCf->kind = ConfiguredFeature::Kind::SimpleBlock;
+    diamondCf->stateProvider.kind = BlockStateProvider::Kind::Simple;
+    diamondCf->stateProvider.simpleState = Blocks::DIAMOND_BLOCK.defaultState();
+
+    // Build a custom 3x3 region with narrower bounds [0, 64) than owGen [-64, 320).
+    auto makeCustomHeightRegion = [&](int minY, int height,
+                                      std::vector<std::shared_ptr<ProtoChunk>> &chunksOut,
+                                      std::vector<BaseChunk *> &gridOut) {
+      chunksOut.clear();
+      chunksOut.reserve(9);
+      for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          auto pc = std::make_unique<ProtoChunk>(
+              ChunkTicketPos{dx, dz}, minY, height, "minecraft:plains");
+          pc->primeHeightmaps(ChunkStatus::features().heightmapsAfter());
+          pc->setPersistedStatus(ChunkStatusId::Carvers);
+          chunksOut.push_back(std::shared_ptr<ProtoChunk>(std::move(pc)));
+        }
+      }
+      gridOut.resize(9, nullptr);
+      for (std::size_t i = 0; i < 9; ++i)
+        gridOut[i] = chunksOut[i].get();
+      const auto &step =
+          ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Features);
+      return std::make_unique<WorldGenRegion>(step, *chunksOut[4], gridOut, 1,
+                                              kSeed);
+    };
+
+    // Case A: region [0, 64) narrower than owGen [-64, 384) -> ctxMinY=0, ctxHeight=64.
+    {
+      std::vector<std::shared_ptr<ProtoChunk>> chunks;
+      std::vector<BaseChunk *> grid;
+      auto narrowRegion = makeCustomHeightRegion(0, 64, chunks, grid);
+      chunks[4]->setBlockState(8, 4, 8, Blocks::STONE.defaultState());
+      chunks[4]->setBlockState(9, 57, 8, Blocks::STONE.defaultState());
+
+      PlacedFeature pfAbove;
+      pfAbove.inlineFeature = diamondCf;
+      PlacementModifier hmAbove;
+      hmAbove.kind = PlacementModifier::Kind::HeightRange;
+      hmAbove.heightProvider = HeightProvider::uniform(
+          VerticalAnchor::aboveBottom(5), VerticalAnchor::aboveBottom(5));
+      pfAbove.placement.push_back(hmAbove);
+
+      XoroshiroRandomSource rngA(kSeed + 1800);
+      assert(pfAbove.place(*narrowRegion, owGen, kSeed, rngA, Pos{8, 0, 8}));
+      // max(-64, 0) + 5 == 5 (NOT -64 + 5 == -59)
+      assert(chunks[4]->getBlockState(8, 5, 8).is(Blocks::DIAMOND_BLOCK));
+
+      PlacedFeature pfBelow;
+      pfBelow.inlineFeature = diamondCf;
+      PlacementModifier hmBelow;
+      hmBelow.kind = PlacementModifier::Kind::HeightRange;
+      hmBelow.heightProvider = HeightProvider::uniform(
+          VerticalAnchor::belowTop(5), VerticalAnchor::belowTop(5));
+      pfBelow.placement.push_back(hmBelow);
+
+      XoroshiroRandomSource rngB(kSeed + 1801);
+      assert(pfBelow.place(*narrowRegion, owGen, kSeed, rngB, Pos{9, 0, 8}));
+      // ctxMinY(0) + min(384, 64) - 1 - 5 == 58 (NOT 314)
+      assert(chunks[4]->getBlockState(9, 58, 8).is(Blocks::DIAMOND_BLOCK));
+    }
+
+    // Case B: Nether region [0, 256) taller than neGen genDepth 128 -> ctxHeight=128.
+    {
+      std::vector<std::shared_ptr<ProtoChunk>> chunks;
+      std::vector<BaseChunk *> grid;
+      auto netherRegion = makeCustomHeightRegion(0, 256, chunks, grid);
+      chunks[4]->setBlockState(8, 121, 8, Blocks::STONE.defaultState());
+
+      PlacedFeature pfBelow;
+      pfBelow.inlineFeature = diamondCf;
+      PlacementModifier hmBelow;
+      hmBelow.kind = PlacementModifier::Kind::HeightRange;
+      hmBelow.heightProvider = HeightProvider::uniform(
+          VerticalAnchor::belowTop(5), VerticalAnchor::belowTop(5));
+      pfBelow.placement.push_back(hmBelow);
+
+      XoroshiroRandomSource rngC(kSeed + 1802);
+      assert(pfBelow.place(*netherRegion, neGen, kSeed, rngC, Pos{8, 0, 8}));
+      // 0 + min(128, 256) - 1 - 5 == 122
+      assert(chunks[4]->getBlockState(8, 122, 8).is(Blocks::DIAMOND_BLOCK));
+    }
   }
 
   std::cout << "batch3_features_test passed!\n";

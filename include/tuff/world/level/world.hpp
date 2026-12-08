@@ -857,6 +857,8 @@ public:
   // 对应 `LevelData.getSpawnPos()`（`level.dat` 的 `SpawnX/SpawnY/SpawnZ` 或 `spawn.pos`），
   // 由 `ServerWorldSet` 启动时通过 `setWorldSpawn` 注入；独立构造的空 `World` 默认为 `{0, 64, 0}`。
   Pos worldSpawn{0, 64, 0};
+  float worldSpawnYaw = 0.0f;
+  float worldSpawnPitch = 0.0f;
   // 对应 `Level.getSkyDarken()`（0..15）。26.1 由 `EnvironmentAttributes.SKY_LIGHT_LEVEL`
   //（`Timelines.OVERWORLD_DAY`）与雨/雷天气调制共同派生；若测试通过 `setSkyDarken` 或直接写入 `skyDarken` 覆写，则保留测试覆写。
   int skyDarken = 0;
@@ -1019,6 +1021,11 @@ public:
   // 逐刻推进天空光衰减（同时作为显式测试覆写使用）。
   void advanceSkyDarken(int delta) noexcept { setSkyDarken(skyDarken + delta); }
   void setWorldSpawn(Pos pos) noexcept { worldSpawn = pos; }
+  float spawnAngle() const noexcept { return worldSpawnYaw; }
+  void setWorldSpawnRotation(float yaw, float pitch = 0.0f) noexcept {
+    worldSpawnYaw = yaw;
+    worldSpawnPitch = pitch;
+  }
   const std::string &worldSpawnDimension() const noexcept {
     return worldSpawnDimension_;
   }

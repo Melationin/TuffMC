@@ -1793,6 +1793,132 @@ void testWaitingLightLiveNeighborAndCancelRollback() {
   }
 }
 
+void testEmptyHolderDiskProbeAndRelightSpawnNoReplay(const WorldgenRegistries &reg) {
+  struct MemStore final : RawChunkStore {
+    StoreReadResult readChunk(const ChunkTicketPos &p) override {
+      std::lock_guard lock(mtx);
+      auto it = data.find(p);
+      if (it == data.end())
+        return {StoreReadStatus::Missing, {}, {}, {}};
+      return {StoreReadStatus::Found, it->second, {}, {}};
+    }
+    StoreWriteResult writeChunk(const ChunkTicketPos &p,
+                                std::span<const std::uint8_t> bytes,
+                                int) override {
+      std::lock_guard lock(mtx);
+      data[p].assign(bytes.begin(), bytes.end());
+      return {true, false, {}};
+    }
+    void writeChunkAsync(const ChunkTicketPos &p,
+                         std::vector<std::uint8_t> bytes, int ts) override {
+      (void)writeChunk(p, bytes, ts);
+    }
+    std::mutex mtx;
+    phmap::flat_hash_map<ChunkTicketPos, std::vector<std::uint8_t>,
+                         ChunkTicketPosHash>
+        data;
+  };
+
+  // Part A (S4A-P1-1): When an outer radius-8 structure neighbor has an empty
+  // ChunkHolder in ChunkMap (`chunkShared() == nullptr`), `runSingleStage`
+  // must still probe `diskStore_` rather than skipping disk and falling back.
+  {
+    MemStore store;
+    {
+      ProtoChunk saved(ChunkTicketPos{3, 0}, -64, 384, "minecraft:plains");
+      saved.setPersistedStatus(ChunkStatusId::Full);
+      StructureStart customStart;
+      customStart.structureId = "minecraft:desert_pyramid";
+      customStart.chunkPos = ChunkTicketPos{3, 0};
+      StructurePiece boxPiece;
+      boxPiece.kind = StructurePiece::Kind::SimpleBoxFill;
+      boxPiece.position = Pos{5, 71, 5};
+      boxPiece.boundingBox = BoundingBox{4, 70, 4, 6, 72, 6};
+      boxPiece.fillBlock = Blocks::EMERALD_BLOCK.defaultState();
+      customStart.pieces.push_back(std::move(boxPiece));
+      auto &sd = chunkStructureData(saved);
+      sd.starts["minecraft:desert_pyramid"] = std::move(customStart);
+      sd.startsPopulated = true;
+      store.writeChunk({3, 0}, terrain::encodeChunkNbt(encodeProtoChunkToNbt(saved, 0)), 0);
+    }
+    {
+      ProtoChunk c00(ChunkTicketPos{0, 0}, -64, 384, "minecraft:plains");
+      c00.setPersistedStatus(ChunkStatusId::Carvers);
+      auto &sd = chunkStructureData(c00);
+      sd.references["minecraft:desert_pyramid"].push_back(ChunkTicketPos{3, 0});
+      sd.referencesPopulated = true;
+      store.writeChunk({0, 0}, terrain::encodeChunkNbt(encodeProtoChunkToNbt(c00, 0)), 0);
+    }
+
+    const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+    assert(owSettings != nullptr);
+    NoiseGeneratorSettings settings = *owSettings;
+    settings.aquifersEnabled = false;
+    settings.oreVeinsEnabled = false;
+    auto biomes = std::make_shared<FixedBiomeSource>("minecraft:plains");
+    NoiseBasedChunkGenerator gen(reg, settings, biomes);
+    gen.setConcentricRingsEnabled(false);
+
+    World world(-64, 320);
+    // Pre-create an empty holder at (3, 0) with no chunk payload yet.
+    auto emptyHolder = world.chunkMap().getOrCreateHolder(ChunkTicketPos{3, 0});
+    assert(emptyHolder != nullptr && emptyHolder->chunkShared() == nullptr);
+
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 2;
+    WorldGenScheduler sched(gen, 12345LL, &store, &world, cfg);
+
+    BaseChunk &chunk00 = sched.ensureStatus(ChunkTicketPos{0, 0}, ChunkStatusId::Features);
+    assert(chunk00.getBlockState(5, 71, 5).is(Blocks::EMERALD_BLOCK));
+  }
+
+  // Part B (Track 4-A P1): Relighting a persisted `Spawn` proto chunk must NOT
+  // replay `spawnOriginalMobs`, whereas a persisted `Light` proto chunk MUST run it once.
+  {
+    struct CountingSpawnGen final : ChunkGenerator {
+      int minY() const noexcept override { return -64; }
+      int height() const noexcept override { return 384; }
+      void spawnOriginalMobs(WorldGenRegion &, ProtoChunk &, std::int64_t) override {
+        spawnCalls.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::atomic<int> spawnCalls{0};
+    };
+
+    MemStore store;
+    {
+      ProtoChunk spawnSaved({0, 0}, -64, 384);
+      spawnSaved.setPersistedStatus(ChunkStatusId::Spawn);
+      spawnSaved.setLightCorrect(false);
+      store.writeChunk({0, 0}, terrain::encodeChunkNbt(encodeProtoChunkToNbt(spawnSaved, 0)), 0);
+    }
+    {
+      ProtoChunk lightSaved({2, 0}, -64, 384);
+      lightSaved.setPersistedStatus(ChunkStatusId::Light);
+      lightSaved.setLightCorrect(false);
+      store.writeChunk({2, 0}, terrain::encodeChunkNbt(encodeProtoChunkToNbt(lightSaved, 0)), 0);
+    }
+
+    World world(-64, 320);
+    LightWorkerOptions lopts;
+    lopts.batchWindowMs = 0;
+    world.enableLighting(lopts);
+    CountingSpawnGen gen;
+    WorldGenSchedulerConfig cfg;
+    cfg.threadCount = 2;
+    WorldGenScheduler sched(gen, 77777LL, &store, &world, cfg);
+
+    BaseChunk &repairedSpawn = sched.ensureStatus({0, 0}, ChunkStatusId::Full);
+    assert(repairedSpawn.isLightCorrect());
+    assert(chunkPersistedStatus(repairedSpawn) == ChunkStatusId::Full);
+    assert(gen.spawnCalls.load(std::memory_order_relaxed) == 0);
+
+    BaseChunk &repairedLight = sched.ensureStatus({2, 0}, ChunkStatusId::Full);
+    assert(repairedLight.isLightCorrect());
+    assert(chunkPersistedStatus(repairedLight) == ChunkStatusId::Full);
+    assert(gen.spawnCalls.load(std::memory_order_relaxed) == 1);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1816,6 +1942,7 @@ int main(int argc, char **argv) {
   testHeightmapAccuracySingleThreadFeaturesToFull(reg);
   testConcurrentFeaturesInitializeLightHeightmapParity(reg);
   testWaitingLightLiveNeighborAndCancelRollback();
+  testEmptyHolderDiskProbeAndRelightSpawnNoReplay(reg);
 
   std::cout << "worldgen_scheduler_tests passed\n";
   return 0;

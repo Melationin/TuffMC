@@ -5937,6 +5937,69 @@ void testDiskLoadedChunkPreservesValidHeightmapsAndRebuildsOnlyMissing() {
   require(manager.close().complete, "heightmap fixture closes cleanly");
 }
 
+void testIncrementalTerrainSaveSerializesResidentHeightmaps() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos pos{22, -4};
+  store->setPayload(pos, makeChunkNbt(pos));
+
+  World world(-64, 320);
+  WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "incremental heightmap chunk loads");
+
+  const int wx = pos.x * 16 + 4;
+  const int wz = pos.z * 16 + 7;
+  // Place stone at y = 25 and leaves at y = 30 to exercise all 4 heightmaps.
+  require(world.setBlock(Pos{wx, 25, wz}, Blocks::STONE.defaultState(), 3),
+          "place stone for incremental heightmap update");
+  require(world.setBlock(Pos{wx, 30, wz}, Blocks::OAK_LEAVES.defaultState(), 3),
+          "place oak_leaves for incremental heightmap update");
+  require(world.height(HeightmapType::WorldSurface, wx, wz) == 30 &&
+              world.height(HeightmapType::OceanFloor, wx, wz) == 30 &&
+              world.height(HeightmapType::MotionBlocking, wx, wz) == 30 &&
+              world.height(HeightmapType::MotionBlockingNoLeaves, wx, wz) == 25,
+          "live heightmaps reflect stone@25 + leaves@30 before save");
+
+  require(manager.close().complete, "incremental heightmap chunk saves cleanly");
+
+  const StoreReadResult saved = store->readChunk(pos);
+  require(saved.status == StoreReadStatus::Found, "saved incremental chunk present");
+  const nbt::RootTag savedRoot = nbt::parseRoot(saved.nbt);
+  const nbt::Tag *hmCompound = savedRoot.value.get("Heightmaps");
+  require(hmCompound && hmCompound->isCompound(),
+          "incremental terrain save preserves non-empty Heightmaps compound");
+  for (const char *key : {"WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING",
+                          "MOTION_BLOCKING_NO_LEAVES"}) {
+    const nbt::Tag *arr = hmCompound->get(key);
+    require(arr && arr->isLongArray() && arr->asLongs().size() == 37,
+            "incremental terrain save serializes 37-long heightmap array");
+  }
+
+  // Reload into a fresh World and verify decoded heightmaps match live post-edit values.
+  const terrain::DecodedChunk decoded = terrain::decodeChunkNbt(saved.nbt);
+  require(decoded.status == terrain::DecodeStatus::Ok &&
+              decoded.heightmaps.size() == 4,
+          "decoded incremental save contains all 4 persisted heightmaps");
+  Heightmap reloadedNoLeaves(HeightmapType::MotionBlockingNoLeaves, -64, 384);
+  const auto itNoLeaves =
+      decoded.heightmaps.find(HeightmapType::MotionBlockingNoLeaves);
+  require(itNoLeaves != decoded.heightmaps.end(),
+          "MOTION_BLOCKING_NO_LEAVES present on disk");
+  (void)reloadedNoLeaves.setRawData(
+      itNoLeaves->second, 320, [](int, int, int) { return Blocks::AIR.defaultState(); });
+  require(reloadedNoLeaves.firstAvailable(4, 7) == 26,
+          "persisted MOTION_BLOCKING_NO_LEAVES matches post-edit stone height");
+
+  Heightmap reloadedSurface(HeightmapType::WorldSurface, -64, 384);
+  const auto itSurface = decoded.heightmaps.find(HeightmapType::WorldSurface);
+  require(itSurface != decoded.heightmaps.end(), "WORLD_SURFACE present on disk");
+  (void)reloadedSurface.setRawData(
+      itSurface->second, 320, [](int, int, int) { return Blocks::AIR.defaultState(); });
+  require(reloadedSurface.firstAvailable(4, 7) == 31,
+          "persisted WORLD_SURFACE matches post-edit leaves height");
+}
+
 void testSavedTickDelaysStayRelativeUntilFirstBlockTicking() {
   auto store = std::make_shared<FakeStore>();
   const ChunkTicketPos center{25, 4};
@@ -7071,6 +7134,7 @@ int main(int argc, char **argv) {
     testAsyncGeneratedChunkWriteFailureSurfacedOnClose();
     testPostProcessingDeferredUntilBlockTickingAndClearedOnSave();
     testDiskLoadedChunkPreservesValidHeightmapsAndRebuildsOnlyMissing();
+    testIncrementalTerrainSaveSerializesResidentHeightmaps();
     testSavedTickDelaysStayRelativeUntilFirstBlockTicking();
     testAutoSaveOffPausesNormalSavesAndUnloadsWhileAllowingForcedSave();
     testDirectFullGeneratedChunkBlendingDataSurvivesSaveAndReload();

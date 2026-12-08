@@ -118,6 +118,73 @@ void upgradePlayerRootInPlace(nbt::RootTag &root) {
   }
   if (dv < kCurrentDataVersion) {
     (void)DataFixer::upgradeEntityNbt(root);
+    // Matches 26.1 InlineBlockPosFormatFix (58-75) + PlayerRespawnDataFix (14-28):
+    // migrate legacy SpawnX/SpawnY/SpawnZ/SpawnAngle/SpawnDimension/SpawnForced
+    // into the modern 26.1 `respawn` compound and convert legacy `angle` -> `yaw`/`pitch`.
+    if (!root.value.contains("respawn")) {
+      const auto sx = intField(root.value, "SpawnX");
+      const auto sy = intField(root.value, "SpawnY");
+      const auto sz = intField(root.value, "SpawnZ");
+      if (sx && sy && sz) {
+        nbt::Tag respawn = nbt::Tag::makeCompound();
+        respawn.put("pos", nbt::Tag::makeIntArray({static_cast<std::int32_t>(*sx),
+                                                   static_cast<std::int32_t>(*sy),
+                                                   static_cast<std::int32_t>(*sz)}));
+        std::string dimId = "minecraft:overworld";
+        if (const nbt::Tag *dimTag = field(root.value, "SpawnDimension")) {
+          if (dimTag->isString() && !dimTag->asStringView().empty()) {
+            try {
+              dimId = normalizeDimensionId(dimTag->asStringView());
+            } catch (...) {
+              dimId = "minecraft:overworld";
+            }
+          } else if (dimTag->isInteger()) {
+            if (dimTag->asNumber() == -1)
+              dimId = "minecraft:the_nether";
+            else if (dimTag->asNumber() == 1)
+              dimId = "minecraft:the_end";
+          }
+        }
+        respawn.put("dimension", nbt::Tag::makeString(std::move(dimId)));
+        float yaw = 0.0f;
+        if (auto angle = realField(root.value, "SpawnAngle");
+            angle && std::isfinite(*angle)) {
+          yaw = static_cast<float>(*angle);
+        }
+        respawn.put("yaw", nbt::Tag::makeFloat(yaw));
+        respawn.put("pitch", nbt::Tag::makeFloat(0.0f));
+        if (const nbt::Tag *forcedTag = field(root.value, "SpawnForced");
+            forcedTag && forcedTag->isInteger()) {
+          respawn.put("forced",
+                      nbt::Tag::makeByte(forcedTag->asNumber() != 0 ? 1 : 0));
+        }
+        root.value.put("respawn", std::move(respawn));
+      }
+      root.value.erase("SpawnX");
+      root.value.erase("SpawnY");
+      root.value.erase("SpawnZ");
+      root.value.erase("SpawnAngle");
+      root.value.erase("SpawnDimension");
+      root.value.erase("SpawnForced");
+    }
+    if (nbt::Tag *respawnTag = root.value.get("respawn");
+        respawnTag && respawnTag->isCompound()) {
+      if (!respawnTag->contains("dimension")) {
+        respawnTag->put("dimension", nbt::Tag::makeString("minecraft:overworld"));
+      }
+      if (!respawnTag->contains("yaw")) {
+        float yaw = 0.0f;
+        if (auto angle = realField(*respawnTag, "angle");
+            angle && std::isfinite(*angle)) {
+          yaw = static_cast<float>(*angle);
+        }
+        respawnTag->put("yaw", nbt::Tag::makeFloat(yaw));
+      }
+      if (!respawnTag->contains("pitch")) {
+        respawnTag->put("pitch", nbt::Tag::makeFloat(0.0f));
+      }
+      respawnTag->erase("angle");
+    }
     root.value.put("DataVersion", nbt::Tag::makeInt(kCurrentDataVersion));
   }
 }
@@ -291,6 +358,12 @@ nbt::RootTag PlayerDataStorage::encodePlayer(
   }
 
   // RespawnConfig
+  c.erase("SpawnX");
+  c.erase("SpawnY");
+  c.erase("SpawnZ");
+  c.erase("SpawnAngle");
+  c.erase("SpawnDimension");
+  c.erase("SpawnForced");
   if (player.respawnPos.has_value()) {
     nbt::Tag respawn = nbt::Tag::makeCompound();
     respawn.put("pos",
@@ -308,7 +381,8 @@ nbt::RootTag PlayerDataStorage::encodePlayer(
             : 0.0f;
     respawn.put("yaw", nbt::Tag::makeFloat(player.respawnYaw));
     respawn.put("pitch", nbt::Tag::makeFloat(respawnPitch));
-    respawn.put("forced", nbt::Tag::makeByte(respawnForced ? 1 : 0));
+    respawn.put("forced",
+                nbt::Tag::makeByte((respawnForced || player.respawnForced) ? 1 : 0));
     c.put("respawn", std::move(respawn));
   } else {
     c.erase("respawn");
@@ -499,6 +573,7 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
   player.respawnDimensionId = "minecraft:overworld";
   player.respawnYaw = 0.0f;
   player.respawnPitch = 0.0f;
+  player.respawnForced = false;
   if (const nbt::Tag *respawnTag = field(c, "respawn");
       respawnTag && respawnTag->isCompound()) {
     const nbt::Tag *posArr = field(*respawnTag, "pos");
@@ -532,6 +607,41 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
         player.respawnPitch = std::clamp(p, -90.0f, 90.0f);
     }
     result.respawnForced = boolField(*respawnTag, "forced", false);
+    player.respawnForced = result.respawnForced;
+  } else {
+    // Matches 26.1 InlineBlockPosFormatFix (58-75) + PlayerRespawnDataFix (14-28):
+    // when modern `respawn` compound is absent, migrate legacy SpawnX/Y/Z/Angle/
+    // Dimension/Forced fields directly so callers invoking decodePlayer on pre-26.1
+    // player NBT recover the player's respawn configuration cleanly.
+    const auto sx = intField(c, "SpawnX");
+    const auto sy = intField(c, "SpawnY");
+    const auto sz = intField(c, "SpawnZ");
+    if (sx && sy && sz) {
+      player.respawnPos = Pos{static_cast<int>(*sx), static_cast<int>(*sy),
+                              static_cast<int>(*sz)};
+      if (const nbt::Tag *dimTag = field(c, "SpawnDimension")) {
+        if (dimTag->isString() && !dimTag->asStringView().empty()) {
+          try {
+            player.respawnDimensionId =
+                normalizeDimensionId(dimTag->asStringView());
+          } catch (...) {
+            player.respawnDimensionId = "minecraft:overworld";
+          }
+        } else if (dimTag->isInteger()) {
+          if (dimTag->asNumber() == -1)
+            player.respawnDimensionId = "minecraft:the_nether";
+          else if (dimTag->asNumber() == 1)
+            player.respawnDimensionId = "minecraft:the_end";
+        }
+      }
+      if (auto angle = realField(c, "SpawnAngle");
+          angle && std::isfinite(*angle)) {
+        player.respawnYaw = static_cast<float>(*angle);
+      }
+      player.respawnPitch = 0.0f;
+      result.respawnForced = boolField(c, "SpawnForced", false);
+      player.respawnForced = result.respawnForced;
+    }
   }
 
   if (const nbt::Tag *rbTag = field(c, "recipeBook");

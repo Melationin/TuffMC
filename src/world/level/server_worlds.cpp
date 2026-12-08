@@ -225,19 +225,14 @@ void ServerWorldSet::bindClockReaders() {
 void ServerWorldSet::bindSharedWeather() {
   if (!sharedWeather_)
     sharedWeather_ = std::make_shared<SharedWeatherData>();
-  DimensionLevel *driver = overworld();
-  if (!driver || !driver->world || !driver->world->canHaveWeather()) {
-    driver = nullptr;
-    for (const auto &level : levels_) {
-      if (level && level->world && level->world->canHaveWeather()) {
-        driver = level.get();
-        break;
-      }
-    }
-  }
+  // Matches 26.1 MinecraftServer.getWeatherData() + ServerLevel.advanceWeatherCycle()
+  // (MinecraftServer.java:1140-1145, 1803-1814; ServerLevel.java:699-759, 1779-1781):
+  // every weather-capable dimension shares WeatherData and advances its timers
+  // during its own tick in level iteration order.
   for (const auto &level : levels_) {
     if (level && level->world) {
-      level->world->bindSharedWeather(sharedWeather_, level.get() == driver);
+      level->world->bindSharedWeather(sharedWeather_,
+                                      level->world->canHaveWeather());
     }
   }
 }
@@ -404,6 +399,8 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setDifficulty(set.metadata_.difficulty);
     level->world->setWorldSpawn(set.metadata_.spawnPos);
     level->world->setWorldSpawnDimension(set.metadata_.spawnDimension);
+    level->world->setWorldSpawnRotation(set.metadata_.spawnYaw,
+                                        set.metadata_.spawnPitch);
     level->world->chunkGenerator = level->generator.get();
     {
       const auto dimDataDir =
@@ -708,6 +705,8 @@ void ServerWorldSet::setWorldSpawn(Pos pos, std::string_view dimensionId) {
     if (level && level->world) {
       level->world->setWorldSpawn(metadata_.spawnPos);
       level->world->setWorldSpawnDimension(metadata_.spawnDimension);
+      level->world->setWorldSpawnRotation(metadata_.spawnYaw,
+                                          metadata_.spawnPitch);
     }
   }
 }
@@ -720,7 +719,9 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
       continue;
     if (!level->world->hasBoundWorldClock())
       bindClockReader(*level->world);
-    if (level->world->weather().sharedData.get() != sharedWeather_.get())
+    if (level->world->weather().sharedData.get() != sharedWeather_.get() ||
+        level->world->weather().ownsSharedWeatherCycle !=
+            level->world->canHaveWeather())
       needsWeatherBind = true;
   }
   if (needsWeatherBind)

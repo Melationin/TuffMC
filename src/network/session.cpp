@@ -1444,7 +1444,7 @@ void Session::join() {
   out.string(currentDimensionId_);
   out.position(spawnBlock);
   out.f32(spawnYaw);
-  out.f32(0.0f);
+  out.f32(world_->worldSpawnPitch);
   send("set_default_spawn_position", out);
   out = {};
   out.varInt(effectiveViewDistance_);
@@ -2030,7 +2030,11 @@ void Session::play(int id, Reader &in) {
 
     std::optional<Vec3> resolvedMovement;
     if (hasPos) {
-      if (world_->worldBorder().isWithinBounds(startPos) &&
+      // Matches 26.1 Entity.move + Player.tick + ServerGamePacketListenerImpl.handleMovePlayer
+      // (Entity.java:1149-1176, Player.java:232, ServerGamePacketListenerImpl.java:1119-1143):
+      // spectators / noPhysics entities bypass world border collision and are not clamped.
+      if (!playerEntity_->noPhysics && !playerEntity_->isSpectator() &&
+          world_->worldBorder().isWithinBounds(startPos) &&
           !world_->worldBorder().isWithinBounds(pos)) {
         const Vec3 clamped = world_->worldBorder().clampVec3ToBound(pos);
         teleportPlayer(clamped, wrappedYaw, clampedPitch);
@@ -2502,7 +2506,9 @@ void Session::play(int id, Reader &in) {
     }
     const Vec3 prevRoot = root.position;
     bool borderClamped = false;
-    if (world_->worldBorder().isWithinBounds(prevRoot) &&
+    if (!root.noPhysics && !playerEntity_->noPhysics &&
+        !playerEntity_->isSpectator() &&
+        world_->worldBorder().isWithinBounds(prevRoot) &&
         !world_->worldBorder().isWithinBounds(pos)) {
       pos = world_->worldBorder().clampVec3ToBound(pos);
       borderClamped = true;
@@ -4180,9 +4186,39 @@ void Session::performRespawn() {
         ticketTransfer = std::move(resolved->transferPlayerTicket);
       }
     }
+    const auto calculateLookAtYaw = [](const Vec3 &standUp, Pos blockPos,
+                                       float fallbackYaw) -> float {
+      // Matches 26.1 ServerPlayer.RespawnPosAngle.calculateLookAtYaw (ServerPlayer.java:2285-2288).
+      const Vec3 lookDir{
+          static_cast<double>(blockPos.x) + 0.5 - standUp.x,
+          static_cast<double>(blockPos.y) - standUp.y,
+          static_cast<double>(blockPos.z) + 0.5 - standUp.z};
+      if (lookDir.x * lookDir.x + lookDir.z * lookDir.z > 1.0e-12) {
+        double deg = std::atan2(lookDir.z, lookDir.x) *
+                         (180.0 / 3.14159265358979323846) -
+                     90.0;
+        while (deg >= 180.0)
+          deg -= 360.0;
+        while (deg < -180.0)
+          deg += 360.0;
+        return static_cast<float>(deg);
+      }
+      return fallbackYaw;
+    };
+    const auto isPossibleToRespawnInThis = [](const BlockState &s) -> bool {
+      // Matches 26.1 Block.isPossibleToRespawnInThis (Block.java:474-476) plus
+      // overrides on AbstractBannerBlock, BasePressurePlateBlock, and SignBlock.
+      if (s.isAir())
+        return true;
+      const Block &b = s.block();
+      if (b.isBanner() || b.isPressurePlate() || b.isSign())
+        return true;
+      return !blocksMotion(s) && !isLiquidBlock(s);
+    };
     const Pos respawnBlockPos = *playerEntity_->respawnPos;
     if (respawnWorld && respawnWorld->isLoaded(respawnBlockPos)) {
       const BlockState state = respawnWorld->getBlock(respawnBlockPos);
+      const bool forced = playerEntity_->respawnForced;
       if (state.is(Blocks::RESPAWN_ANCHOR)) {
         const int charges =
             static_cast<int>(propertyValue(state, PropertyKind::Charges, 0));
@@ -4191,7 +4227,6 @@ void Session::performRespawn() {
             respawnWorld->dimension().id == "minecraft:the_nether" ||
             (respawnWorld->dimension().waterEvaporates &&
              !respawnWorld->dimension().bedWorks);
-        const bool forced = false;
         if ((forced || charges > 0) && anchorWorks) {
           if (auto standUp = findRespawnAnchorStandUpPosition(
                   playerEntity_->type(), *respawnWorld, respawnBlockPos)) {
@@ -4207,22 +4242,8 @@ void Session::performRespawn() {
             }
             targetWorld = respawnWorld;
             spawnPos = *standUp;
-            const Vec3 lookDir{
-                static_cast<double>(respawnBlockPos.x) + 0.5 - standUp->x,
-                static_cast<double>(respawnBlockPos.y) - standUp->y,
-                static_cast<double>(respawnBlockPos.z) + 0.5 - standUp->z};
-            if (lookDir.x * lookDir.x + lookDir.z * lookDir.z > 1.0e-12) {
-              double deg = std::atan2(lookDir.z, lookDir.x) *
-                               (180.0 / 3.14159265358979323846) -
-                           90.0;
-              while (deg >= 180.0)
-                deg -= 360.0;
-              while (deg < -180.0)
-                deg += 360.0;
-              spawnYaw = static_cast<float>(deg);
-            } else {
-              spawnYaw = playerEntity_->respawnYaw;
-            }
+            spawnYaw = calculateLookAtYaw(*standUp, respawnBlockPos,
+                                          playerEntity_->respawnYaw);
             spawnPitch = 0.0f;
             foundValidRespawn = true;
           }
@@ -4233,8 +4254,27 @@ void Session::performRespawn() {
         if (auto standUp = findBedStandUpPosition(
                 playerEntity_->type(), *respawnWorld, respawnBlockPos, facing,
                 playerEntity_->respawnYaw)) {
+          // Matches 26.1 ServerPlayer.findRespawnAndUseSpawnBlock (ServerPlayer.java:1058-1059):
+          // bed respawn faces the bed block with pitch = 0.0f.
           targetWorld = respawnWorld;
           spawnPos = *standUp;
+          spawnYaw = calculateLookAtYaw(*standUp, respawnBlockPos,
+                                        playerEntity_->respawnYaw);
+          spawnPitch = 0.0f;
+          foundValidRespawn = true;
+        }
+      } else if (forced) {
+        // Matches 26.1 ServerPlayer.findRespawnAndUseSpawnBlock (ServerPlayer.java:1062-1068):
+        // forced respawn (/spawnpoint) allows respawning in a valid 2-block stand-up space
+        // with the saved respawn yaw & pitch even when no bed or anchor block is present.
+        const BlockState topState =
+            respawnWorld->getBlock(respawnBlockPos.relative(Direction::Up));
+        if (isPossibleToRespawnInThis(state) &&
+            isPossibleToRespawnInThis(topState)) {
+          targetWorld = respawnWorld;
+          spawnPos = Vec3{static_cast<double>(respawnBlockPos.x) + 0.5,
+                          static_cast<double>(respawnBlockPos.y) + 0.1,
+                          static_cast<double>(respawnBlockPos.z) + 0.5};
           spawnYaw = playerEntity_->respawnYaw;
           spawnPitch = playerEntity_->respawnPitch;
           foundValidRespawn = true;
@@ -4247,13 +4287,26 @@ void Session::performRespawn() {
     if (playerEntity_->respawnPos)
       sendGameEvent(0, 0.0f); // NO_RESPAWN_BLOCK_AVAILABLE
     ticketTransfer = {};
-    if (currentDimensionId_ != "minecraft:overworld" &&
-        respawnDimensionResolver_) {
-      if (auto ow = respawnDimensionResolver_("minecraft:overworld");
-          ow && ow->world && ow->stem) {
-        targetWorld = ow->world;
-        targetStem = ow->stem;
-        ticketTransfer = std::move(ow->transferPlayerTicket);
+    // Matches 26.1 TeleportTransition.createDefault / missingRespawnBlock
+    // (TeleportTransition.java:61-75): resolve worldSpawnDimension (fallback Overworld)
+    // and apply the target level's saved world spawn yaw/pitch.
+    const std::string fallbackDim =
+        (world_ && !world_->worldSpawnDimension().empty())
+            ? world_->worldSpawnDimension()
+            : std::string("minecraft:overworld");
+    if (currentDimensionId_ != fallbackDim && respawnDimensionResolver_) {
+      if (auto resolved = respawnDimensionResolver_(fallbackDim);
+          resolved && resolved->world && resolved->stem) {
+        targetWorld = resolved->world;
+        targetStem = resolved->stem;
+        ticketTransfer = std::move(resolved->transferPlayerTicket);
+      } else if (fallbackDim != "minecraft:overworld") {
+        if (auto ow = respawnDimensionResolver_("minecraft:overworld");
+            ow && ow->world && ow->stem) {
+          targetWorld = ow->world;
+          targetStem = ow->stem;
+          ticketTransfer = std::move(ow->transferPlayerTicket);
+        }
       }
     } else {
       targetWorld = world_;
@@ -4271,6 +4324,26 @@ void Session::performRespawn() {
       spawnPos = Vec3{static_cast<double>(ws.x) + 0.5,
                       static_cast<double>(ws.y),
                       static_cast<double>(ws.z) + 0.5};
+    }
+    if (targetWorld) {
+      spawnYaw = [](const auto &w) -> float {
+        if constexpr (requires { w.worldSpawnYaw; }) {
+          return w.worldSpawnYaw;
+        } else if constexpr (requires { w.spawnAngle(); }) {
+          return w.spawnAngle();
+        } else {
+          (void)w;
+          return 0.0f;
+        }
+      }(*targetWorld);
+      spawnPitch = [](const auto &w) -> float {
+        if constexpr (requires { w.worldSpawnPitch; }) {
+          return w.worldSpawnPitch;
+        } else {
+          (void)w;
+          return 0.0f;
+        }
+      }(*targetWorld);
     }
   }
 

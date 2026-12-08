@@ -271,6 +271,7 @@ public:
   std::string respawnDimensionId = "minecraft:overworld";
   float respawnYaw = 0.0f;
   float respawnPitch = 0.0f;
+  bool respawnForced = false;
   bool seenCredits = false;
   bool wonGame = false;
   int sleepCounter = 0;

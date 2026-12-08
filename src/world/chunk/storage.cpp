@@ -1585,6 +1585,23 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
         dimTag && dimTag->isString() && !dimTag->asStringView().empty()) {
       result.spawnDimension = normalizeDimensionId(dimTag->asStringView());
     }
+    if (const Tag *yawTag = spawnTag->get("yaw");
+        yawTag && yawTag->isNumeric()) {
+      const float y = static_cast<float>(yawTag->asReal());
+      if (std::isfinite(y))
+        result.spawnYaw = y;
+    } else if (const Tag *angleTag = spawnTag->get("angle");
+               angleTag && angleTag->isNumeric()) {
+      const float a = static_cast<float>(angleTag->asReal());
+      if (std::isfinite(a))
+        result.spawnYaw = a;
+    }
+    if (const Tag *pitchTag = spawnTag->get("pitch");
+        pitchTag && pitchTag->isNumeric()) {
+      const float p = static_cast<float>(pitchTag->asReal());
+      if (std::isfinite(p))
+        result.spawnPitch = std::clamp(p, -90.0f, 90.0f);
+    }
   } else {
     const Tag *sx = dataTag.get("SpawnX");
     const Tag *sy = dataTag.get("SpawnY");
@@ -1598,6 +1615,13 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
         dimTag && dimTag->isString() && !dimTag->asStringView().empty()) {
       result.spawnDimension = normalizeDimensionId(dimTag->asStringView());
     }
+    if (const Tag *angleTag = dataTag.get("SpawnAngle");
+        angleTag && angleTag->isNumeric()) {
+      const float a = static_cast<float>(angleTag->asReal());
+      if (std::isfinite(a))
+        result.spawnYaw = a;
+    }
+    result.spawnPitch = 0.0f;
   }
   const auto settingsPath =
       storage::WorldLayout(worldDir).globalSavedData("minecraft",
@@ -1833,11 +1857,17 @@ void setWorldMetadataDifficulty(WorldMetadata &metadata,
 }
 
 void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
-                           std::string_view dimensionId) {
+                           std::string_view dimensionId,
+                           std::optional<float> yaw,
+                           std::optional<float> pitch) {
   metadata.spawnPos = pos;
   metadata.spawnDimension = dimensionId.empty()
                                 ? std::string("minecraft:overworld")
                                 : normalizeDimensionId(dimensionId);
+  if (yaw.has_value() && std::isfinite(*yaw))
+    metadata.spawnYaw = *yaw;
+  if (pitch.has_value() && std::isfinite(*pitch))
+    metadata.spawnPitch = std::clamp(*pitch, -90.0f, 90.0f);
   Tag *data = metadata.levelRoot.value.get("Data");
   if (!data || !data->isCompound())
     return;
@@ -1849,11 +1879,11 @@ void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
   setCompoundField(spawnTag, "pos", Tag::makeIntArray({pos.x, pos.y, pos.z}));
   setCompoundField(spawnTag, "dimension",
                    Tag::makeString(metadata.spawnDimension));
-  if (!spawnTag.get("yaw")) {
-    setCompoundField(spawnTag, "yaw", Tag::makeFloat(0.0f));
+  if (yaw.has_value() || !spawnTag.get("yaw")) {
+    setCompoundField(spawnTag, "yaw", Tag::makeFloat(metadata.spawnYaw));
   }
-  if (!spawnTag.get("pitch")) {
-    setCompoundField(spawnTag, "pitch", Tag::makeFloat(0.0f));
+  if (pitch.has_value() || !spawnTag.get("pitch")) {
+    setCompoundField(spawnTag, "pitch", Tag::makeFloat(metadata.spawnPitch));
   }
   setCompoundField(*data, "spawn", std::move(spawnTag));
 }

@@ -6,6 +6,7 @@
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/weather.hpp"
 #include "tuff/world/level/world.hpp"
@@ -1804,16 +1805,20 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
              std::filesystem::recursive_directory_iterator(nsEntry.path(), ec)) {
           if (ec)
             break;
-          if (subEntry.is_directory(ec) &&
-              subEntry.path().filename() == "region") {
-            const auto dimRoot = subEntry.path().parent_path();
-            const auto rel = dimRoot.lexically_relative(nsEntry.path());
-            dimDirs.emplace_back(ns + ":" + rel.generic_string(), dimRoot);
+          if (subEntry.is_directory(ec)) {
+            const auto dirName = subEntry.path().filename();
+            if (dirName == "region" || dirName == "entities" ||
+                dirName == "poi") {
+              const auto dimRoot = subEntry.path().parent_path();
+              const auto rel = dimRoot.lexically_relative(nsEntry.path());
+              dimDirs.emplace_back(ns + ":" + rel.generic_string(), dimRoot);
+            }
           }
         }
       }
     }
     std::sort(dimDirs.begin(), dimDirs.end());
+    dimDirs.erase(std::unique(dimDirs.begin(), dimDirs.end()), dimDirs.end());
 
     auto upgradeMcaDir = [&](const std::string &dimId,
                              const std::filesystem::path &dir,
@@ -1919,9 +1924,120 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
       }
     };
 
+    // Matches 26.1 WorldUpgrader POI pass (WorldUpgrader.java:123-131,
+    // RegionStorageUpgrader.java:222-251): decode each poi/r.*.mca chunk with
+    // default missing DataVersion 1945 (running ReorganizePoi / PoiTypeRenameFix /
+    // ForcePoiRebuild / PoiTypeRemoveFix) and re-encode at DataVersion 4786 when
+    // upgraded or recreating region files.
+    auto upgradePoiMcaDir = [&](const std::string &dimId,
+                                const std::filesystem::path &dir) {
+      if (!std::filesystem::is_directory(dir, ec) || ec)
+        return;
+      std::vector<std::filesystem::path> mcaFiles;
+      for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec)
+          break;
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".mca")
+          mcaFiles.push_back(entry.path());
+      }
+      std::sort(mcaFiles.begin(), mcaFiles.end());
+
+      constexpr int kPoiMinSectionY = -128;
+      constexpr int kPoiMaxSectionY = 127;
+
+      for (const auto &mcaPath : mcaFiles) {
+        int rx = 0;
+        int rz = 0;
+        if (!parseMcaFilename(mcaPath.filename().string(), rx, rz))
+          continue;
+        std::ifstream in(mcaPath, std::ios::binary);
+        if (!in)
+          continue;
+        std::array<std::uint8_t, 4096> locations{};
+        if (!in.read(reinterpret_cast<char *>(locations.data()),
+                     static_cast<std::streamsize>(locations.size()))) {
+          continue;
+        }
+        in.close();
+
+        bool mcaBackedUp = false;
+        for (std::size_t slot = 0; slot < 1024; ++slot) {
+          if (be32(locations.data() + slot * 4) == 0)
+            continue;
+          const int cx = rx * 32 + static_cast<int>(slot % 32);
+          const int cz = rz * 32 + static_cast<int>(slot / 32);
+          const auto rr = region::readChunkNbt(dir, cx, cz);
+          if (rr.status == region::ReadStatus::Missing)
+            continue;
+          if (rr.status != region::ReadStatus::Found) {
+            throw std::runtime_error("corrupt poi chunk during upgrade (" +
+                                     std::to_string(cx) + "," +
+                                     std::to_string(cz) + "): " + rr.detail);
+          }
+          const DecodedPoiChunk decoded =
+              decodePoiChunk(rr.nbt, kPoiMinSectionY, kPoiMaxSectionY);
+          if (decoded.status != DecodedPoiChunk::Status::Ok) {
+            throw std::runtime_error("invalid poi chunk during upgrade (" +
+                                     std::to_string(cx) + "," +
+                                     std::to_string(cz) + "): " +
+                                     decoded.detail);
+          }
+          const bool needsWrite =
+              decoded.upgraded ||
+              decoded.sourceDataVersion < kCurrentWorldDataVersion ||
+              options.recreateRegionFiles;
+          if (needsWrite) {
+            if (!mcaBackedUp) {
+              rollback.backupFileForInPlaceEdit(mcaPath);
+              mcaBackedUp = true;
+            }
+            const auto mccPath = dir / ("c." + std::to_string(cx) + "." +
+                                        std::to_string(cz) + ".mcc");
+            if (std::filesystem::exists(mccPath, ec))
+              rollback.backupFileForInPlaceEdit(mccPath);
+
+            PoiChunkColumn column;
+            int minSec = 0;
+            int secCount = 0;
+            if (!decoded.sections.empty()) {
+              minSec = decoded.sections.front().sectionY;
+              int maxSec = minSec;
+              for (const DecodedPoiSection &sec : decoded.sections) {
+                minSec = std::min(minSec, sec.sectionY);
+                maxSec = std::max(maxSec, sec.sectionY);
+              }
+              secCount = maxSec - minSec + 1;
+              column.ensureSectionCapacity(secCount);
+              for (const DecodedPoiSection &sec : decoded.sections) {
+                const int idx = sec.sectionY - minSec;
+                auto &slotPtr = column.sections[static_cast<std::size_t>(idx)];
+                if (!slotPtr)
+                  slotPtr = std::make_unique<PoiSection>();
+                slotPtr->valid = sec.valid;
+                for (const PackedPoiEntry entry : sec.entries) {
+                  (void)slotPtr->add(entry.localPos(), entry.type(),
+                                     entry.freeTickets());
+                }
+              }
+            }
+            const auto outBytes =
+                encodePoiChunk(cx, cz, minSec, secCount, column);
+            (void)region::writeChunkNbt(dir, cx, cz, outBytes);
+            ++result.upgradedChunks;
+          } else {
+            ++result.skippedChunks;
+          }
+          reportProgress("upgrade_poi", dimId, 0, result.upgradedChunks,
+                         result.skippedChunks,
+                         std::to_string(cx) + "," + std::to_string(cz));
+        }
+      }
+    };
+
     for (const auto &[dimId, dimRoot] : dimDirs) {
       upgradeMcaDir(dimId, dimRoot / "region", false);
       upgradeMcaDir(dimId, dimRoot / "entities", true);
+      upgradePoiMcaDir(dimId, dimRoot / "poi");
     }
 
     if (options.testFaultPoint == UpgradeFaultPoint::BeforeWriteLevelDat) {

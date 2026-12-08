@@ -3,7 +3,9 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/saved_data.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/structure_pieces_common.hpp"
@@ -1729,15 +1731,63 @@ void testBeachedShipwreckBurialDepthAndCrossChunkCache(
                             chunkBoundsFor(0, 0, -64, 384), rng0);
   assert((wreck.flags & 1u) != 0u);
   assert((wreck.flags & 2u) != 0u);
+  assert(wreck.hasCachedHeightPosition);
   assert(wreck.cachedHeightPosition == expectedY);
+  const BoundingBox expectedBB = tmpl->boundingBox(
+      Pos{wreck.position.x, expectedY, wreck.position.z}, wreck.rotation,
+      wreck.pivot, wreck.mirror);
+  assert(wreck.boundingBox.minY == expectedBB.minY);
+  assert(wreck.boundingBox.maxY == expectedBB.maxY);
 
-  // Subsequent chunk has different terrain height (y=75); cached Y must be reused without re-rolling.
+  // Subsequent chunk has different terrain height (y=75); cached Y and shifted BB must be reused without re-rolling.
   RegionFixture fix1(1, 0, -64, 384, 5555LL);
   fix1.fillFloor(75, Blocks::SAND.defaultState());
   XoroshiroRandomSource rng1(999999LL);
   placeStructurePieceBlocks(wreck, *templates, registries, *fix1.region,
                             chunkBoundsFor(1, 0, -64, 384), rng1);
   assert(wreck.cachedHeightPosition == expectedY);
+  assert(wreck.hasCachedHeightPosition);
+  assert(wreck.boundingBox.minY == expectedBB.minY);
+  assert(wreck.boundingBox.maxY == expectedBB.maxY);
+
+  // NBT round-trip must preserve fitted BB, hasCachedHeightPosition, and cachedHeightPosition.
+  {
+    ChunkStructureData data;
+    StructureStart start;
+    start.structureId = "minecraft:shipwreck_beached";
+    start.chunkPos = ChunkTicketPos{0, 0};
+    start.pieces.push_back(wreck);
+    data.starts.emplace(start.structureId, start);
+    const nbt::Tag encoded = encodeChunkStructureDataTag(&data);
+    const ChunkStructureData decoded = decodeChunkStructureDataTag(encoded);
+    auto it = decoded.starts.find("minecraft:shipwreck_beached");
+    assert(it != decoded.starts.end() && it->second.pieces.size() == 1);
+    const StructurePiece &dp = it->second.pieces.front();
+    assert(dp.hasCachedHeightPosition);
+    assert(dp.cachedHeightPosition == expectedY);
+    assert(dp.boundingBox.minY == expectedBB.minY);
+    assert(dp.boundingBox.maxY == expectedBB.maxY);
+  }
+
+  // Backward compatibility: legacy save with flags=(1|2) and cachedHeightPosition but
+  // hasCachedHeightPosition=false and unshifted BB must still reuse cachedHeightPosition and shift BB.
+  {
+    StructurePiece legacyWreck = wreck;
+    legacyWreck.hasCachedHeightPosition = false;
+    legacyWreck.boundingBox = tmpl->boundingBox(
+        legacyWreck.position, legacyWreck.rotation, legacyWreck.pivot,
+        legacyWreck.mirror);
+    RegionFixture fixLegacy(0, 0, -64, 384, 5555LL);
+    fixLegacy.fillFloor(80, Blocks::SAND.defaultState());
+    XoroshiroRandomSource rngLegacy(111111LL);
+    placeStructurePieceBlocks(legacyWreck, *templates, registries,
+                              *fixLegacy.region,
+                              chunkBoundsFor(0, 0, -64, 384), rngLegacy);
+    assert(legacyWreck.hasCachedHeightPosition);
+    assert(legacyWreck.cachedHeightPosition == expectedY);
+    assert(legacyWreck.boundingBox.minY == expectedBB.minY);
+    assert(legacyWreck.boundingBox.maxY == expectedBB.maxY);
+  }
 
   std::cout << "[PASS] testBeachedShipwreckBurialDepthAndCrossChunkCache (y="
             << expectedY << ")\n";
@@ -2003,6 +2053,538 @@ void testJigsawVoidInvalidMissingNbtAndLegacyAir(
   std::cout << "[PASS] testJigsawVoidInvalidMissingNbtAndLegacyAir\n";
 }
 
+// [S4B-P1-9 + Track 4-B P2] Ocean ruin slope scan passes through flowing water
+// (`FluidTags.WATER`) AND archaeology uses `AppendLoot` modifier positional RNG.
+void testOceanRuinFlowingWaterSlopeAndAppendLootSeed(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl = templates->getOrLoad("minecraft:underwater_ruin/warm_1");
+  assert(tmpl != nullptr);
+
+  StructurePiece ruin;
+  ruin.kind = StructurePiece::Kind::ProceduralPiece;
+  ruin.proceduralType = ProceduralPieceType::OceanRuin;
+  ruin.templateId = "minecraft:underwater_ruin/warm_1";
+  ruin.rotation = Rotation::None;
+  ruin.mirror = Mirror::None;
+  ruin.position = Pos{2, 90, 2};
+  ruin.pivot = Pos{0, 0, 0};
+  ruin.boundingBox =
+      tmpl->boundingBox(ruin.position, ruin.rotation, ruin.pivot, ruin.mirror);
+  ruin.integrity = 1.0f;
+  ruin.variant = 0; // warm, small
+
+  // Build seabed at y=55 at the anchor (2, *, 2), but carve a depression down to y=45
+  // across the rest of the footprint filled with FLOWING water (level=3).
+  RegionFixture fix(0, 0, -64, 384, 41414LL);
+  fix.fillFloor(45, Blocks::STONE.defaultState(),
+                std::make_pair(62, Blocks::WATER.defaultState()));
+  const BlockState flowingWater = Blocks::WATER.defaultState().with("level", "3");
+  for (int x = 2; x < 2 + tmpl->size.x; ++x) {
+    for (int z = 2; z < 2 + tmpl->size.z; ++z) {
+      if (x == 2 && z == 2) {
+        for (int y = 46; y <= 55; ++y)
+          fix.center->setBlockState(x, y, z, Blocks::STONE.defaultState(), true);
+      } else {
+        for (int y = 46; y <= 55; ++y)
+          fix.center->setBlockState(x, y, z, flowingWater, true);
+      }
+    }
+  }
+
+  XoroshiroRandomSource rng(41414LL);
+  placeStructurePieceBlocks(ruin, *templates, registries, *fix.region,
+                            chunkBoundsFor(0, 0, -64, 384), rng);
+
+  // Because slope scan traverses flowing water, minY drops to 45 -> ruin places at y=46!
+  int blocksInDepression = 0;
+  for (int y = 46; y <= 49; ++y) {
+    for (int lx = 2; lx < 2 + tmpl->size.x; ++lx) {
+      for (int lz = 2; lz < 2 + tmpl->size.z; ++lz) {
+        const BlockState st = fix.center->getBlockState(lx, y, lz);
+        if (!st.isAir() && !st.is(Blocks::STONE) && !st.is(Blocks::WATER))
+          ++blocksInDepression;
+      }
+    }
+  }
+  assert(blocksInDepression > 0);
+
+  // Check archaeology suspicious sand pending block entities use RuleProcessor's
+  // positional LegacyRandomSource -> AppendLoot nextLong(), NOT packed blockPosAsLong!
+  int archyChecked = 0;
+  for (const nbt::Tag &be : fix.center->pendingBlockEntities()) {
+    const nbt::Tag *idTag = be.get("id");
+    if (idTag && idTag->isString() &&
+        idTag->asStringView() == "minecraft:brushable_block") {
+      const nbt::Tag *ltTag = be.get("LootTable");
+      const nbt::Tag *seedTag = be.get("LootTableSeed");
+      assert(ltTag && ltTag->isString() &&
+             ltTag->asStringView() == "minecraft:archaeology/ocean_ruin_warm");
+      assert(seedTag != nullptr);
+      const int bx = static_cast<int>(be.get("x")->asNumber());
+      const int by = static_cast<int>(be.get("y")->asNumber());
+      const int bz = static_cast<int>(be.get("z")->asNumber());
+      LegacyRandomSource expectedPosRng(positionalSeedHash(bx, by, bz));
+      const std::int64_t expectedSeed = expectedPosRng.nextLong();
+      assert(seedTag->asNumber() == expectedSeed);
+      ++archyChecked;
+    }
+  }
+  assert(archyChecked > 0);
+  std::cout << "[PASS] testOceanRuinFlowingWaterSlopeAndAppendLootSeed (archy="
+            << archyChecked << ")\n";
+}
+
+// [S4B-P1-10 + Mansion Vindicator Axe] Vindicators equip iron_axe and multiple
+// mansion pieces in the same chunk share a single continuously advancing region RNG.
+void testWoodlandMansionVindicatorAxeAndSharedRegionRng(
+    const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+  const auto *tmpl = templates->getOrLoad("minecraft:woodland_mansion/1x2_a1");
+  assert(tmpl != nullptr);
+
+  // Locate the chunk containing the "Warrior" marker when anchored at (0, 64, 0).
+  const BoundingBox fullBB =
+      tmpl->boundingBox(Pos{0, 64, 0}, Rotation::None, Pos{0, 0, 0}, Mirror::None);
+  Pos warriorPos{};
+  bool foundWarriorMarker = false;
+  forEachTemplateDataMarker(
+      "minecraft:woodland_mansion/1x2_a1", Pos{0, 64, 0}, Rotation::None,
+      Mirror::None, Pos{0, 0, 0}, fullBB, *templates,
+      [&](std::string_view metadata, Pos worldPos) {
+        if (metadata == "Warrior" && !foundWarriorMarker) {
+          warriorPos = worldPos;
+          foundWarriorMarker = true;
+        }
+      });
+  assert(foundWarriorMarker);
+
+  const int cx = warriorPos.x >> 4;
+  const int cz = warriorPos.z >> 4;
+  const BoundingBox clip = chunkBoundsFor(cx, cz, -64, 384);
+
+  auto makeMansionPiece = [&](int anchorY) {
+    StructurePiece p;
+    p.kind = StructurePiece::Kind::ProceduralPiece;
+    p.proceduralType = ProceduralPieceType::WoodlandMansion;
+    p.templateId = "minecraft:woodland_mansion/1x2_a1";
+    p.rotation = Rotation::None;
+    p.mirror = Mirror::None;
+    p.position = Pos{0, anchorY, 0};
+    p.pivot = Pos{0, 0, 0};
+    p.boundingBox =
+        tmpl->boundingBox(p.position, p.rotation, p.pivot, p.mirror);
+    p.overwriteAirOnly = false;
+    p.extraData = {anchorY};
+    return p;
+  };
+
+  // Place TWO mansion pieces stacked vertically in the SAME WorldGenRegion chunk.
+  constexpr std::int64_t kWorldSeed = 777123LL;
+  RegionFixture fix(cx, cz, -64, 384, kWorldSeed);
+  fix.fillFloor(63, Blocks::STONE.defaultState());
+  XoroshiroRandomSource pieceRng(999111LL);
+
+  const StructurePiece piece1 = makeMansionPiece(64);
+  const StructurePiece piece2 = makeMansionPiece(96);
+  placeStructurePieceBlocks(piece1, *templates, registries, *fix.region, clip,
+                            pieceRng);
+  placeStructurePieceBlocks(piece2, *templates, registries, *fix.region, clip,
+                            pieceRng);
+
+  // Compute exact continuous WorldGenRegion RNG oracle across both Vindicators.
+  AnyRandomSource oracleRng =
+      XoroshiroRandomSource(kWorldSeed)
+          .forkPositional()
+          .fromHashOf("minecraft:worldgen_region_random")
+          .forkPositional()
+          .at(cx << 4, 0, cz << 4);
+  std::vector<double> expectedBonuses;
+  for (int i = 0; i < 2; ++i) {
+    const double tri =
+        (oracleRng.nextDouble() - oracleRng.nextDouble()) * 0.11485000000000001;
+    (void)oracleRng.nextFloat(); // leftHanded
+    (void)oracleRng.nextFloat(); // enchantSpawnedWeapon check
+    expectedBonuses.push_back(tri);
+  }
+
+  World world(-64, 320);
+  std::vector<double> actualBonuses;
+  for (const nbt::Tag &entTag : fix.center->entities()) {
+    const nbt::Tag *idTag = entTag.get("id");
+    if (!idTag || !idTag->isString() ||
+        idTag->asStringView() != "minecraft:vindicator") {
+      continue;
+    }
+    const entity_codec::DecodedGeneralEntity decoded =
+        entity_codec::decodeEntityNbt(world, entTag);
+    assert(decoded.status == entity_codec::DecodeStatus::Ok);
+    auto *v = dynamic_cast<Vindicator *>(decoded.entity.get());
+    assert(v != nullptr);
+    // Must equip minecraft:iron_axe in main hand!
+    const ItemStack &mainHand = v->getItemBySlot(EquipmentSlot::MainHand);
+    assert(!mainHand.empty());
+    assert(mainHand.is(Items::IRON_AXE));
+
+    const AttributeInstance *fr =
+        v->attributes().getInstance(AttributeId::FollowRange);
+    assert(fr != nullptr);
+    const std::optional<AttributeModifier> mod =
+        fr->getModifier(Mob::kRandomSpawnBonusId);
+    assert(mod.has_value());
+    actualBonuses.push_back(mod->amount);
+  }
+
+  assert(actualBonuses.size() == 2);
+  assert(std::abs(actualBonuses[0] - expectedBonuses[0]) < 1e-12);
+  assert(std::abs(actualBonuses[1] - expectedBonuses[1]) < 1e-12);
+  assert(std::abs(actualBonuses[0] - actualBonuses[1]) > 1e-12);
+
+  std::cout << "[PASS] testWoodlandMansionVindicatorAxeAndSharedRegionRng\n";
+}
+
+// [Track 4-B P1] Template second-pass waterlogging waterlogs blocks beside
+// external source water (with 0-delay fluid tick) while ignoring template-placed source water.
+void testTemplateSecondPassWaterlogging(const WorldgenRegistries &registries) {
+  const std::filesystem::path tmpRoot =
+      std::filesystem::temp_directory_path() / "tuff_waterlog_r2_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::filesystem::create_directories(tmpRoot / "test");
+
+  nbt::Tag tmplRoot = nbt::Tag::makeCompound();
+  tmplRoot.put("size", nbt::Tag::makeList(
+                           3, {nbt::Tag::makeInt(5), nbt::Tag::makeInt(1),
+                               nbt::Tag::makeInt(1)}));
+
+  nbt::Tag stairsPal = nbt::Tag::makeCompound();
+  stairsPal.put("Name", nbt::Tag::makeString("minecraft:oak_stairs"));
+  nbt::Tag stairsProps = nbt::Tag::makeCompound();
+  stairsProps.put("facing", nbt::Tag::makeString("north"));
+  stairsProps.put("half", nbt::Tag::makeString("bottom"));
+  stairsProps.put("shape", nbt::Tag::makeString("straight"));
+  stairsProps.put("waterlogged", nbt::Tag::makeString("false"));
+  stairsPal.put("Properties", std::move(stairsProps));
+
+  nbt::Tag waterPal = nbt::Tag::makeCompound();
+  waterPal.put("Name", nbt::Tag::makeString("minecraft:water"));
+  nbt::Tag waterProps = nbt::Tag::makeCompound();
+  waterProps.put("level", nbt::Tag::makeString("0"));
+  waterPal.put("Properties", std::move(waterProps));
+
+  nbt::Tag stonePal = nbt::Tag::makeCompound();
+  stonePal.put("Name", nbt::Tag::makeString("minecraft:stone"));
+
+  std::vector<nbt::Tag> palEntries;
+  palEntries.push_back(std::move(stairsPal)); // 0
+  palEntries.push_back(std::move(waterPal));  // 1
+  palEntries.push_back(std::move(stonePal));  // 2
+  tmplRoot.put("palette", nbt::Tag::makeList(10, std::move(palEntries)));
+
+  auto makeBlock = [](int x, int y, int z, int stateIdx) {
+    nbt::Tag b = nbt::Tag::makeCompound();
+    b.put("pos", nbt::Tag::makeList(
+                     3, {nbt::Tag::makeInt(x), nbt::Tag::makeInt(y),
+                         nbt::Tag::makeInt(z)}));
+    b.put("state", nbt::Tag::makeInt(stateIdx));
+    return b;
+  };
+  // x=0: stairs (touches external source water at x=-1)
+  // x=1: stairs (chained to x=0 -> propagates in Pass 2)
+  // x=2: stone (barrier)
+  // x=3: template-placed source water (lockedFluid!)
+  // x=4: stairs (touches ONLY locked template water -> MUST remain dry)
+  std::vector<nbt::Tag> blocks;
+  blocks.push_back(makeBlock(0, 0, 0, 0));
+  blocks.push_back(makeBlock(1, 0, 0, 0));
+  blocks.push_back(makeBlock(2, 0, 0, 2));
+  blocks.push_back(makeBlock(3, 0, 0, 1));
+  blocks.push_back(makeBlock(4, 0, 0, 0));
+  tmplRoot.put("blocks", nbt::Tag::makeList(10, std::move(blocks)));
+  tmplRoot.put("entities", nbt::Tag::makeList(0));
+  saved_data::writeGzipNbtAtomic(tmpRoot / "test" / "waterlog_pass2.nbt",
+                                 nbt::RootTag{"", std::move(tmplRoot)});
+
+  StructureTemplateCache localCache(tmpRoot);
+  RegionFixture fix(0, 0, -64, 384, 6060LL);
+  // Pre-existing external source water at (4, 70, 5); template anchored at (5, 70, 5).
+  fix.center->setBlockState(4, 70, 5, Blocks::WATER.defaultState());
+  XoroshiroRandomSource rng(6060LL);
+  assert(placeStructureTemplateWithProcessors(
+      "minecraft:test/waterlog_pass2", "minecraft:empty", Pos{5, 70, 5},
+      Rotation::None, Mirror::None, Pos{0, 0, 0},
+      chunkBoundsFor(0, 0, -64, 384), LiquidSettings::ApplyWaterlogging,
+      localCache, registries, *fix.region, rng, false));
+
+  const BlockState s0 = fix.center->getBlockState(5, 70, 5);
+  const BlockState s1 = fix.center->getBlockState(6, 70, 5);
+  const BlockState s4 = fix.center->getBlockState(9, 70, 5);
+  assert(s0.is(Blocks::OAK_STAIRS) && s0.getView("waterlogged") == "true");
+  assert(s1.is(Blocks::OAK_STAIRS) && s1.getView("waterlogged") == "true");
+  assert(s4.is(Blocks::OAK_STAIRS) && s4.getView("waterlogged") == "false");
+
+  bool tickAt5 = false;
+  bool tickAt6 = false;
+  for (const auto &ft : fix.center->fluidTicks()) {
+    if (ft.id == "minecraft:water" && ft.y == 70 && ft.z == 5 && ft.delay == 0) {
+      if (ft.x == 5)
+        tickAt5 = true;
+      if (ft.x == 6)
+        tickAt6 = true;
+    }
+  }
+  assert(tickAt5 && tickAt6);
+
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::cout << "[PASS] testTemplateSecondPassWaterlogging\n";
+}
+
+// [Track 4-B P2] StructureTemplate sorts blocks by full non-dynamic collision shape
+// (glass & ice into fullBlocks; stairs & dynamic shulker_box into otherBlocks; NBT last).
+void testTemplateBlockSortOrderFullNonDynamicCollision() {
+  const std::filesystem::path tmpRoot =
+      std::filesystem::temp_directory_path() / "tuff_sort_r2_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::filesystem::create_directories(tmpRoot);
+  const std::filesystem::path file = tmpRoot / "sort_test.nbt";
+
+  nbt::Tag tmplRoot = nbt::Tag::makeCompound();
+  tmplRoot.put("size", nbt::Tag::makeList(
+                           3, {nbt::Tag::makeInt(5), nbt::Tag::makeInt(1),
+                               nbt::Tag::makeInt(1)}));
+  auto palOf = [](std::string name) {
+    nbt::Tag p = nbt::Tag::makeCompound();
+    p.put("Name", nbt::Tag::makeString(std::move(name)));
+    return p;
+  };
+  std::vector<nbt::Tag> pal;
+  pal.push_back(palOf("minecraft:oak_stairs"));  // 0: partial -> other
+  pal.push_back(palOf("minecraft:glass"));       // 1: non-conductor full cube -> full
+  pal.push_back(palOf("minecraft:ice"));         // 2: non-conductor full cube -> full
+  pal.push_back(palOf("minecraft:shulker_box")); // 3: dynamicShape -> other
+  pal.push_back(palOf("minecraft:chest"));       // 4: with NBT -> entity
+  tmplRoot.put("palette", nbt::Tag::makeList(10, std::move(pal)));
+
+  auto makeBlock = [](int x, int stateIdx, bool withNbt = false) {
+    nbt::Tag b = nbt::Tag::makeCompound();
+    b.put("pos", nbt::Tag::makeList(
+                     3, {nbt::Tag::makeInt(x), nbt::Tag::makeInt(0),
+                         nbt::Tag::makeInt(0)}));
+    b.put("state", nbt::Tag::makeInt(stateIdx));
+    if (withNbt) {
+      nbt::Tag bn = nbt::Tag::makeCompound();
+      bn.put("id", nbt::Tag::makeString("minecraft:chest"));
+      b.put("nbt", std::move(bn));
+    }
+    return b;
+  };
+  std::vector<nbt::Tag> blocks;
+  blocks.push_back(makeBlock(0, 0));
+  blocks.push_back(makeBlock(1, 1));
+  blocks.push_back(makeBlock(2, 2));
+  blocks.push_back(makeBlock(3, 3));
+  blocks.push_back(makeBlock(4, 4, true));
+  tmplRoot.put("blocks", nbt::Tag::makeList(10, std::move(blocks)));
+  tmplRoot.put("entities", nbt::Tag::makeList(0));
+  saved_data::writeGzipNbtAtomic(file, nbt::RootTag{"", std::move(tmplRoot)});
+
+  const StructureTemplate loaded = StructureTemplate::loadFromGzipNbtFile(file);
+  assert(loaded.palettes.size() == 1);
+  const auto &ordered = loaded.palettes[0].blocks;
+  assert(ordered.size() == 5);
+  // Group 1 (full non-dynamic collision): glass (x=1), ice (x=2)
+  assert(ordered[0].state.is(Blocks::GLASS));
+  assert(ordered[1].state.is(Blocks::ICE));
+  // Group 2 (other / dynamic): oak_stairs (x=0), shulker_box (x=3)
+  assert(ordered[2].state.is(Blocks::OAK_STAIRS));
+  assert(ordered[3].state.is(Blocks::SHULKER_BOX));
+  // Group 3 (block entities): chest (x=4)
+  assert(ordered[4].state.is(Blocks::CHEST));
+
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::cout << "[PASS] testTemplateBlockSortOrderFullNonDynamicCollision\n";
+}
+
+// [Track 4-B P2] Desert pyramid cellar stair variant & collapsed roof use region RNG,
+// keeping sink depth and chest loot on placement rng.
+void testDesertPyramidCellarUsesRegionRng(const WorldgenRegistries &registries) {
+  const StructureTemplateCache *templates = registries.templateCache();
+  assert(templates != nullptr);
+
+  StructurePiece pyr;
+  pyr.kind = StructurePiece::Kind::ProceduralPiece;
+  pyr.proceduralType = ProceduralPieceType::DesertPyramid;
+  pyr.orientation = Direction::South;
+  pyr.position = Pos{0, 64, 0};
+  pyr.boundingBox = makePieceBoundingBox(0, 64, 0, Direction::South, 21, 15, 21);
+
+  constexpr std::int64_t kWorldSeed = 246810LL;
+  constexpr std::int64_t kPlaceSeed = 135791LL;
+
+  // Place chunk (0, 0) covering treasure chamber chests (10+-2, -11, 10+-2)
+  // AND part of collapsed roof (x=14..15, y=0, z=11..15).
+  RegionFixture fix0(0, 0, -64, 384, kWorldSeed);
+  fix0.fillFloor(63, Blocks::SAND.defaultState());
+  XoroshiroRandomSource placeRng(kPlaceSeed);
+  placeStructurePieceBlocks(pyr, *templates, registries, *fix0.region,
+                            chunkBoundsFor(0, 0, -64, 384), placeRng);
+
+  // Placement rng in chunk (0,0) should advance ONLY by:
+  // 1 nextInt(3) (sinkOffset) + 4 nextLong() (all 4 chests at x=8..12, z=8..12 lie in chunk (0,0)).
+  XoroshiroRandomSource oraclePlace(kPlaceSeed);
+  (void)oraclePlace.nextInt(3);
+  for (int i = 0; i < 4; ++i)
+    (void)oraclePlace.nextLong();
+  assert(placeRng.nextLong() == oraclePlace.nextLong());
+
+  // Verify collapsed roof blocks in chunk (0, 0) match regionRng (excluding the 1 suspicious_sand roof block).
+  {
+    AnyRandomSource oracleRegion0 =
+        XoroshiroRandomSource(kWorldSeed)
+            .forkPositional()
+            .fromHashOf("minecraft:worldgen_region_random")
+            .forkPositional()
+            .at(0, 0, 0);
+    (void)oracleRegion0.nextBoolean(); // cellar stair variant
+    int checkedRoof = 0;
+    for (int rx = 14; rx <= 18; ++rx) {
+      for (int rz = 11; rz <= 15; ++rz) {
+        const bool expectSandstone = (oracleRegion0.nextFloat() < 0.33f);
+        const Pos wp = getWorldPos(pyr, rx, 0, rz);
+        if (wp.x >= 0 && wp.x <= 15 && wp.z >= 0 && wp.z <= 15) {
+          const BlockState st = fix0.center->getBlockState(wp.x, wp.y, wp.z);
+          if (!st.is(Blocks::SUSPICIOUS_SAND)) {
+            assert(st.is(expectSandstone ? Blocks::SANDSTONE : Blocks::SAND));
+            ++checkedRoof;
+          }
+        }
+      }
+    }
+    assert(checkedRoof >= 8);
+  }
+
+  // Now place chunk (1, 1) covering cellar stairs (x=16, z=17 -> world (16, *, 17) under Direction::South).
+  RegionFixture fix1(1, 1, -64, 384, kWorldSeed);
+  fix1.fillFloor(63, Blocks::SAND.defaultState());
+  XoroshiroRandomSource placeRng1(kPlaceSeed + 7);
+  XoroshiroRandomSource oraclePlace1(kPlaceSeed + 7);
+  (void)oraclePlace1.nextInt(3); // sink roll is still evaluated even though height is cached
+  placeStructurePieceBlocks(pyr, *templates, registries, *fix1.region,
+                            chunkBoundsFor(1, 1, -64, 384), placeRng1);
+  // Zero chests in chunk (1,1), and cellar/roof draws MUST NOT consume placement rng!
+  assert(placeRng1.nextLong() == oraclePlace1.nextLong());
+
+  // Verify stair variant at local (16, -1, 17) matches regionRng.
+  AnyRandomSource oracleRegion =
+      XoroshiroRandomSource(kWorldSeed)
+          .forkPositional()
+          .fromHashOf("minecraft:worldgen_region_random")
+          .forkPositional()
+          .at(1 << 4, 0, 1 << 4);
+  const bool expectedVariant = oracleRegion.nextBoolean();
+  const Pos p1 = getWorldPos(pyr, 16, -1, 17);
+  assert((p1.x >> 4) == 1 && (p1.z >> 4) == 1);
+  const BlockState got = fix1.center->getBlockState(p1.x, p1.y, p1.z);
+  assert(got.is(!expectedVariant ? Blocks::SAND : Blocks::SANDSTONE));
+
+  std::cout << "[PASS] testDesertPyramidCellarUsesRegionRng\n";
+}
+
+// [Track 4-B P2] BlockAgeProcessor generates both stair candidates eagerly before
+// rolling mossiness and index (`BlockAgeProcessor.java:61-74, 103-115`).
+void testBlockAgeProcessorEagerStairGenerationOrder(
+    const WorldgenRegistries &registries) {
+  const std::filesystem::path tmpRoot =
+      std::filesystem::temp_directory_path() / "tuff_block_age_r2_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::filesystem::create_directories(tmpRoot / "test");
+
+  nbt::Tag tmplRoot = nbt::Tag::makeCompound();
+  tmplRoot.put("size", nbt::Tag::makeList(
+                           3, {nbt::Tag::makeInt(1), nbt::Tag::makeInt(1),
+                               nbt::Tag::makeInt(1)}));
+  nbt::Tag sbPal = nbt::Tag::makeCompound();
+  sbPal.put("Name", nbt::Tag::makeString("minecraft:stone_bricks"));
+  std::vector<nbt::Tag> pal;
+  pal.push_back(std::move(sbPal));
+  tmplRoot.put("palette", nbt::Tag::makeList(10, std::move(pal)));
+
+  nbt::Tag b = nbt::Tag::makeCompound();
+  b.put("pos", nbt::Tag::makeList(
+                   3, {nbt::Tag::makeInt(0), nbt::Tag::makeInt(0),
+                       nbt::Tag::makeInt(0)}));
+  b.put("state", nbt::Tag::makeInt(0));
+  std::vector<nbt::Tag> blocks;
+  blocks.push_back(std::move(b));
+  tmplRoot.put("blocks", nbt::Tag::makeList(10, std::move(blocks)));
+  tmplRoot.put("entities", nbt::Tag::makeList(0));
+  saved_data::writeGzipNbtAtomic(tmpRoot / "test" / "single_stone_brick.nbt",
+                                 nbt::RootTag{"", std::move(tmplRoot)});
+
+  StructureTemplateCache localCache(tmpRoot);
+  StructureProcessor ageProc;
+  ageProc.kind = StructureProcessor::Kind::BlockAge;
+  ageProc.mossiness = 0.5f;
+  const std::vector<StructureProcessor> procs{ageProc};
+
+  RegionFixture fix(0, 0, -64, 384, 12345LL);
+  const BoundingBox clip = chunkBoundsFor(0, 0, -64, 384);
+  XoroshiroRandomSource dummyRng(12345LL);
+
+  static constexpr std::array<std::string_view, 4> kFaces{"north", "east",
+                                                          "south", "west"};
+  static constexpr std::array<std::string_view, 2> kHalves{"top", "bottom"};
+  auto oracleStairs = [&](RandomSource &r, const Block &blk) {
+    const std::string_view f = kFaces[static_cast<std::size_t>(r.nextInt(4))];
+    const std::string_view h = kHalves[static_cast<std::size_t>(r.nextInt(2))];
+    return blk.defaultState().with("facing", f).with("half", h);
+  };
+
+  int stairMatches = 0;
+  for (int x = 0; x < 8; ++x) {
+    for (int z = 0; z < 8; ++z) {
+      const Pos p{x, 70, z};
+      assert(placeStructureTemplateWithCustomProcessors(
+          "minecraft:test/single_stone_brick", procs, p, Rotation::None,
+          Mirror::None, Pos{0, 0, 0}, clip, LiquidSettings::IgnoreWaterlogging,
+          localCache, registries, *fix.region, dummyRng, false, false));
+
+      LegacyRandomSource oRng(positionalSeedHash(p.x, p.y, p.z));
+      BlockState expected = Blocks::STONE_BRICKS.defaultState();
+      if (oRng.nextFloat() < 0.5f) {
+        const BlockState nonMossyStairs =
+            oracleStairs(oRng, Blocks::STONE_BRICK_STAIRS);
+        const BlockState mossyStairs =
+            oracleStairs(oRng, Blocks::MOSSY_STONE_BRICK_STAIRS);
+        const bool isMossy = oRng.nextFloat() < 0.5f;
+        const int idx = oRng.nextInt(2);
+        if (isMossy) {
+          expected = (idx == 0) ? Blocks::MOSSY_STONE_BRICKS.defaultState()
+                                : mossyStairs;
+        } else {
+          expected = (idx == 0) ? Blocks::CRACKED_STONE_BRICKS.defaultState()
+                                : nonMossyStairs;
+        }
+      }
+      const BlockState got = fix.center->getBlockState(p.x, p.y, p.z);
+      assert(got == expected);
+      if (got.is(Blocks::STONE_BRICK_STAIRS) ||
+          got.is(Blocks::MOSSY_STONE_BRICK_STAIRS)) {
+        ++stairMatches;
+      }
+    }
+  }
+  assert(stairMatches > 0);
+
+  std::filesystem::remove_all(tmpRoot, ec);
+  std::cout << "[PASS] testBlockAgeProcessorEagerStairGenerationOrder (stairs="
+            << stairMatches << ")\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2050,6 +2632,12 @@ int main(int argc, char **argv) {
   testOceanRuinLiveOceanFloorHeight(registries);
   testWoodlandMansionAllaysDoNotShiftPieceRng(registries);
   testJigsawVoidInvalidMissingNbtAndLegacyAir(registries);
+  testOceanRuinFlowingWaterSlopeAndAppendLootSeed(registries);
+  testWoodlandMansionVindicatorAxeAndSharedRegionRng(registries);
+  testTemplateSecondPassWaterlogging(registries);
+  testTemplateBlockSortOrderFullNonDynamicCollision();
+  testDesertPyramidCellarUsesRegionRng(registries);
+  testBlockAgeProcessorEagerStairGenerationOrder(registries);
 
   std::cout << "ALL batch3_structures_test PASSED\n";
   return 0;

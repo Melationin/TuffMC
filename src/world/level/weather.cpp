@@ -319,8 +319,10 @@ void World::advanceWeatherCycle() {
   syncWeatherFromShared();
   const bool wasRaining = isRaining();
   if (canHaveWeather()) {
-    if (rules.advanceWeather &&
-        (!weather_.sharedData || weather_.ownsSharedWeatherCycle)) {
+    // Matches 26.1 ServerLevel.advanceWeatherCycle (ServerLevel.java:699-759):
+    // every weather-capable dimension advances the shared WeatherData timers
+    // during its own tick in level order when ADVANCE_WEATHER is enabled.
+    if (rules.advanceWeather) {
       int clearTime = weather_.clearWeatherTime;
       int tTime = weather_.thunderTime;
       int rTime = weather_.rainTime;

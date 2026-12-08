@@ -2418,9 +2418,13 @@ bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
     const std::string &dimId = world.dimensionId();
     if (!player->respawnPos || *player->respawnPos != pos ||
         player->respawnDimensionId != dimId) {
+      // Matches 26.1 RespawnAnchorBlock.useWithoutItem (RespawnAnchorBlock.java:111):
+      // sets yaw = 0.0f, pitch = 0.0f, forced = false (never retains prior pitch).
       player->respawnPos = pos;
       player->respawnDimensionId = dimId;
       player->respawnYaw = 0.0f;
+      player->respawnPitch = 0.0f;
+      player->respawnForced = false;
       world.playSound("minecraft:block.respawn_anchor.set_spawn",
                       SoundSource::Blocks, pos, 1.0f, 1.0f);
       return true;

@@ -588,6 +588,8 @@ World::World(World &&other) noexcept
       traceUpdates(other.traceUpdates),
       difficulty(other.difficulty),
       worldSpawn(other.worldSpawn),
+      worldSpawnYaw(other.worldSpawnYaw),
+      worldSpawnPitch(other.worldSpawnPitch),
       skyDarken(other.skyDarken),
       // S-2/S-4 运行期状态必须随 World 一起迁移；
       // naturalSpawnScratch_ 故意不迁移（内部持有指向旧 World

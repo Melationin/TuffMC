@@ -53,6 +53,18 @@ int directionStepZ(Direction d) noexcept {
   }
 }
 
+// Matches Java 26.1 `WorldGenRegion.java:79,88,392-394`:
+// `level.getRandom()` is seeded from `"minecraft:worldgen_region_random"` at
+// the region center chunk's world origin, independent of piece placement `rng`.
+AnyRandomSource makeWorldGenRegionRandom(const WorldGenRegion &region) {
+  const ChunkTicketPos center = region.centerPos();
+  return XoroshiroRandomSource(region.seed())
+      .forkPositional()
+      .fromHashOf("minecraft:worldgen_region_random")
+      .forkPositional()
+      .at(center.x << 4, 0, center.z << 4);
+}
+
 std::int64_t blockPosAsLong(Pos p) noexcept {
   constexpr std::uint64_t kHorizontalMask = (1ULL << 26) - 1ULL;
   constexpr std::uint64_t kYMask = (1ULL << 12) - 1ULL;
@@ -461,6 +473,10 @@ void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
   }
 
   // Hidden 1.20+ archaeology cellar (addCellar + addCellarStairs + addCellarRoom)
+  // Matches Java 26.1 `DesertPyramidPiece.java:310,391`: stair variant and
+  // collapsed-roof sand/sandstone selection draw from `level.getRandom()`
+  // (WorldGenRegion RNG), keeping sink depth and chest loot on placement `rng`.
+  AnyRandomSource regionRng = makeWorldGenRegionRandom(region);
   std::vector<Pos> potentialSuspiciousSand;
   Pos randomCollapsedRoofPos{};
   {
@@ -475,7 +491,7 @@ void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
     placeBlock(region, p, cellarStairs, 13, -1, 17, chunkBounds);
     placeBlock(region, p, cellarStairs, 14, -2, 17, chunkBounds);
     placeBlock(region, p, cellarStairs, 15, -3, 17, chunkBounds);
-    const bool variant = rng.nextBoolean();
+    const bool variant = regionRng.nextBoolean();
     placeBlock(region, p, sand, cx - 4, cy + 4, cz + 4, chunkBounds);
     placeBlock(region, p, sand, cx - 3, cy + 4, cz + 4, chunkBounds);
     placeBlock(region, p, sand, cx - 2, cy + 4, cz + 4, chunkBounds);
@@ -535,8 +551,9 @@ void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
     const int rz1 = cz + 2;
     for (int rx = rx0; rx <= rx1; ++rx) {
       for (int rz = rz0; rz <= rz1; ++rz) {
-        placeBlock(region, p, (rng.nextFloat() < 0.33f) ? sandstone : sand, rx,
-                   ry0, rz, chunkBounds);
+        placeBlock(region, p,
+                   (regionRng.nextFloat() < 0.33f) ? sandstone : sand, rx, ry0,
+                   rz, chunkBounds);
       }
     }
     const Pos roofSeedPos = getWorldPos(p, rx0, ry0, rz0);
@@ -1159,7 +1176,11 @@ std::optional<StructureStart> generateShipwreck(
   p.boundingBox = bb;
   p.liquidSettings = LiquidSettings::ApplyWaterlogging;
   p.variant = def.isBeached ? 1 : 0;
-  p.flags = heightAdjusted ? 1u : 0u;
+  p.flags = heightAdjusted ? (1u | 2u) : 0u;
+  if (heightAdjusted) {
+    p.cachedHeightPosition = offset.y;
+    p.hasCachedHeightPosition = true;
+  }
   return makeSinglePieceStart(def, chunkPos, std::move(p));
 }
 
@@ -1176,13 +1197,16 @@ void placeShipwreck(const StructurePiece &piece,
   constexpr std::uint32_t kFlagHasCachedY = 1u << 1;
 
   const bool isBeached = (piece.variant != 0);
-  const bool alreadyAdjusted = (piece.flags & kFlagHeightAdjusted) != 0u;
+  const bool alreadyAdjusted =
+      piece.hasCachedHeightPosition || (piece.flags & kFlagHeightAdjusted) != 0u;
   const bool tooBig = (tmpl->size.x > 32 || tmpl->size.y > 32);
 
   Pos placementPos = piece.position;
   if (alreadyAdjusted) {
-    if ((piece.flags & kFlagHasCachedY) != 0u) {
+    if (piece.hasCachedHeightPosition || (piece.flags & kFlagHasCachedY) != 0u) {
       placementPos.y = piece.cachedHeightPosition;
+      piece.hasCachedHeightPosition = true;
+      piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
     }
   } else if (!tooBig) {
     const HeightmapType hmType = isBeached ? HeightmapType::WorldSurfaceWG
@@ -1224,9 +1248,15 @@ void placeShipwreck(const StructurePiece &piece,
           isBeached ? (minTerrainY - tmpl->size.y / 2 - rng.nextInt(3)) : mean;
       placementPos.y = adjustedY;
       piece.cachedHeightPosition = adjustedY;
+      piece.hasCachedHeightPosition = true;
       piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
     }
   }
+  // Matches Java 26.1 `TemplateStructurePiece.postProcess` (`TemplateStructurePiece.java:92`):
+  // keep canonical `piece.boundingBox` aligned with the fitted `placementPos` so
+  // subsequent chunks and saved NBT `BB` reflect the settled height.
+  piece.boundingBox =
+      tmpl->boundingBox(placementPos, piece.rotation, piece.pivot, piece.mirror);
 
   const std::array<StructureProcessor, 0> noInline{};
   (void)placeStructureTemplateWithCustomProcessors(
@@ -1477,7 +1507,10 @@ int computeOceanRuinHeight(Pos pos, Pos corner, const WorldGenRegion &region) {
       while (floorY > region.minY() + 1) {
         const BlockState st = region.getBlockState(x, floorY, z);
         const FluidState fl = region.getFluidState(x, floorY, z);
-        const bool isWater = !fl.isEmpty() && fl.getType().is(Fluids::water());
+        // Matches Java 26.1 `OceanRuinPieces.getHeight` (`FluidTags.WATER`,
+        // which includes both source and flowing water).
+        const bool isWater =
+            !fl.isEmpty() && fluidHasTag(fl.getType(), FluidTag::Water);
         const bool isIce = region.hasTag(st, BlockTag::Ice);
         if (!st.isAir() && !isWater && !isIce)
           break;
@@ -1530,15 +1563,23 @@ void placeOceanRuin(const StructurePiece &piece,
   rotProc.kind = StructureProcessor::Kind::BlockRot;
   rotProc.integrity = piece.integrity;
 
+  // Matches Java 26.1 `OceanRuinPieces.archyRuleProcessor` (`OceanRuinPieces.java:128-139`):
+  // attach `AppendLoot` directly to the capped rule so `RuleProcessor`'s positional
+  // RNG generates `LootTableSeed` (`RuleProcessor.java:30-36`, `AppendLoot.java:21-26`).
   StructureProcessor archyRuleProc;
   archyRuleProc.kind = StructureProcessor::Kind::Rule;
   ProcessorRule archyRule;
   archyRule.inputPredicate.kind = RulePredicate::Kind::BlockMatch;
   archyRule.inputPredicate.blockOrTag =
       isCold ? "minecraft:gravel" : "minecraft:sand";
+  archyRule.inputPredicate.prepare();
   archyRule.locationPredicate.kind = RulePredicate::Kind::AlwaysTrue;
   archyRule.outputState = isCold ? Blocks::SUSPICIOUS_GRAVEL.defaultState()
                                  : Blocks::SUSPICIOUS_SAND.defaultState();
+  archyRule.blockEntityModifier.kind = BlockEntityModifier::Kind::AppendLoot;
+  archyRule.blockEntityModifier.lootTable =
+      isCold ? "minecraft:archaeology/ocean_ruin_cold"
+             : "minecraft:archaeology/ocean_ruin_warm";
   archyRuleProc.rules.push_back(std::move(archyRule));
 
   StructureProcessor cappedArchyProc;
@@ -1554,33 +1595,6 @@ void placeOceanRuin(const StructurePiece &piece,
       registries, region, rng, /*overwriteAirOnly=*/true,
       /*useRngForBlockRot=*/false);
 
-  // Attach archaeology loot table NBT to any suspicious sand/gravel placed.
-  const BoundingBox placedBB =
-      tmpl->boundingBox(pos, piece.rotation, Pos{0, 0, 0}, Mirror::None);
-  const int ax0 = std::max(placedBB.minX, chunkBounds.minX);
-  const int ay0 = std::max(placedBB.minY, chunkBounds.minY);
-  const int az0 = std::max(placedBB.minZ, chunkBounds.minZ);
-  const int ax1 = std::min(placedBB.maxX, chunkBounds.maxX);
-  const int ay1 = std::min(placedBB.maxY, chunkBounds.maxY);
-  const int az1 = std::min(placedBB.maxZ, chunkBounds.maxZ);
-  const std::string_view archyLoot =
-      isCold ? "minecraft:archaeology/ocean_ruin_cold"
-             : "minecraft:archaeology/ocean_ruin_warm";
-  for (int y = ay0; y <= ay1; ++y) {
-    for (int z = az0; z <= az1; ++z) {
-      for (int x = ax0; x <= ax1; ++x) {
-        const BlockState st = region.getBlockState(x, y, z);
-        if ((isCold && st.is(Blocks::SUSPICIOUS_GRAVEL)) ||
-            (!isCold && st.is(Blocks::SUSPICIOUS_SAND))) {
-          const Pos spos{x, y, z};
-          (void)region.addPendingBlockEntity(makeLootBlockEntityTag(
-              "minecraft:brushable_block", spos, archyLoot,
-              blockPosAsLong(spos)));
-        }
-      }
-    }
-  }
-
   forEachTemplateDataMarker(
       piece.templateId, pos, piece.rotation, Mirror::None, Pos{0, 0, 0},
       chunkBounds, templates, [&](std::string_view metadata, Pos worldPos) {
@@ -1588,7 +1602,7 @@ void placeOceanRuin(const StructurePiece &piece,
           const FluidState fl =
               region.getFluidState(worldPos.x, worldPos.y, worldPos.z);
           const bool inWater =
-              !fl.isEmpty() && fl.getType().is(Fluids::water());
+              !fl.isEmpty() && fluidHasTag(fl.getType(), FluidTag::Water);
           const BlockState chestState = reorientChest(
               region, worldPos,
               Blocks::CHEST.defaultState().with("waterlogged",
@@ -1650,55 +1664,10 @@ PortalVerticalPlacement parsePortalPlacement(std::string_view name) noexcept {
   return PortalVerticalPlacement::OnLandSurface;
 }
 
-constexpr int floorDivInt(int a, int b) noexcept {
-  const int q = a / b;
-  const int r = a % b;
-  return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
-}
-
 std::vector<BlockState>
 sampleNoiseColumnStates(const NoiseBasedChunkGenerator &gen, RandomState &rs,
                         int x, int z) {
-  const auto &settings = gen.settings();
-  const int cellWidth = 4 * settings.sizeHorizontal;
-  const int cellHeight = 4 * settings.sizeVertical;
-  const int startX = floorDivInt(x, cellWidth) * cellWidth;
-  const int startZ = floorDivInt(z, cellWidth) * cellWidth;
-  const int minCellY = floorDivInt(settings.minY, cellHeight);
-  const int cellCountY = floorDivInt(settings.height, cellHeight);
-
-  std::vector<BlockState> col(static_cast<std::size_t>(settings.height),
-                              settings.defaultBlockState);
-  NoiseChunk nc(1, rs, startX, startZ, settings.minY, settings.height,
-                settings.sizeHorizontal, settings.sizeVertical, settings,
-                NoiseBasedChunkGenerator::createFluidPicker(settings), {}, true,
-                true);
-  nc.initializeForFirstCellX();
-  nc.advanceCellX(0);
-
-  const double factorX =
-      static_cast<double>(x - startX) / static_cast<double>(cellWidth);
-  const double factorZ =
-      static_cast<double>(z - startZ) / static_cast<double>(cellWidth);
-
-  for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
-    nc.selectCellYZ(cellYIndex, 0);
-    for (int yInCell = cellHeight - 1; yInCell >= 0; --yInCell) {
-      const int posY = (minCellY + cellYIndex) * cellHeight + yInCell;
-      const double factorY =
-          static_cast<double>(yInCell) / static_cast<double>(cellHeight);
-      nc.updateForY(posY, factorY);
-      nc.updateForX(x, factorX);
-      nc.updateForZ(z, factorZ);
-      std::optional<BlockState> optState = nc.getInterpolatedState();
-      const int idx = posY - settings.minY;
-      if (idx >= 0 && idx < settings.height && optState.has_value()) {
-        col[static_cast<std::size_t>(idx)] = *optState;
-      }
-    }
-  }
-  nc.stopInterpolation();
-  return col;
+  return gen.getBaseColumn(x, z, rs);
 }
 
 int findSuitablePortalY(RandomSource &random,
@@ -1744,16 +1713,15 @@ int findSuitablePortalY(RandomSource &random,
   const HeightmapType hmType = (vp == PortalVerticalPlacement::OnOceanFloor)
                                    ? HeightmapType::OceanFloorWG
                                    : HeightmapType::WorldSurfaceWG;
-  const int settingsMinY = gen.settings().minY;
-  const int settingsHeight = gen.settings().height;
+  const int colMinY = std::max(gen.settings().minY, gen.minY());
 
   int projectedY = newY;
   for (; projectedY > minFloorY; --projectedY) {
     int cornersOnSolidGround = 0;
-    const int idx = projectedY - settingsMinY;
+    const int idx = projectedY - colMinY;
     for (std::size_t i = 0; i < 4; ++i) {
       const BlockState state =
-          (idx >= 0 && idx < settingsHeight)
+          (idx >= 0 && static_cast<std::size_t>(idx) < columns[i].size())
               ? columns[i][static_cast<std::size_t>(idx)]
               : Blocks::AIR.defaultState();
       if (heightmapMatches(hmType, state)) {

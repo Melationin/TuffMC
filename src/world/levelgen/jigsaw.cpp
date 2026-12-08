@@ -4,10 +4,12 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/block_transform.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/noise_chunk.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 #include "tuff/world/levelgen/structure_pieces_common.hpp"
 #include "tuff/world/levelgen/structures/dungeon_structures.hpp"
 #include "tuff/world/levelgen/structures/mansion_endcity_structures.hpp"
@@ -27,6 +29,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace tuff::worldgen {
@@ -500,10 +503,20 @@ BlockState readBlockStateFromNbt(const nbt::Tag &tag) {
   return BlockState(name, std::move(props));
 }
 
+// Matches Java 26.1 `StructureTemplate.addToLists` (`StructureTemplate.java:150`):
+// `!state.getBlock().hasDynamicShape() && state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)`.
+// Includes non-conductor full cubes (glass, stained glass, ice, leaves) while
+// excluding dynamic-shape blocks (moving piston, shulker boxes, scaffolding,
+// powder snow, bamboo, pointed dripstone) and partial/empty shapes.
 bool isFullCubeForTemplateSort(const BlockState &state) noexcept {
   if (state.isAir() || state.block().isLiquid())
     return false;
-  return state.block().metadata().conductor;
+  if (state.is(Blocks::MOVING_PISTON) || state.is(Blocks::BAMBOO) ||
+      state.is(Blocks::SCAFFOLDING) || state.is(Blocks::POWDER_SNOW) ||
+      state.is(Blocks::POINTED_DRIPSTONE) || state.block().isShulkerBox()) {
+    return false;
+  }
+  return stateCollisionKindId(state.id()) == BlockCollisionKind::FullCube;
 }
 
 std::string_view
@@ -926,24 +939,27 @@ bool processSingleBlockWithProcessor(const StructureProcessor &proc,
                                      const BlockState &nonMossy1,
                                      const BlockState &mossy0,
                                      const BlockState &mossy1) -> BlockState {
+      // Matches Java 26.1 `BlockAgeProcessor.getRandomBlock` (`BlockAgeProcessor.java:109-115`):
+      // roll mossiness first, then pick the candidate index.
+      const bool isMossy = r.nextFloat() < proc.mossiness;
       const int idx = r.nextInt(2);
-      if (r.nextFloat() < proc.mossiness)
+      if (isMossy)
         return idx == 0 ? mossy0 : mossy1;
       return idx == 0 ? nonMossy0 : nonMossy1;
     };
     if (state.is(Blocks::STONE_BRICKS) || state.is(Blocks::STONE) ||
         state.is(Blocks::CHISELED_STONE_BRICKS)) {
       if (r.nextFloat() < 0.5f) {
-        // Sample nonMossy or mossy arrays lazily/uniformly matching BlockAgeProcessor.java:66-72
-        const bool isMossy = r.nextFloat() < proc.mossiness;
-        const int idx = r.nextInt(2);
-        if (isMossy) {
-          info.state = (idx == 0) ? Blocks::MOSSY_STONE_BRICKS.defaultState()
-                                  : randomFacingStairs(r, Blocks::MOSSY_STONE_BRICK_STAIRS);
-        } else {
-          info.state = (idx == 0) ? Blocks::CRACKED_STONE_BRICKS.defaultState()
-                                  : randomFacingStairs(r, Blocks::STONE_BRICK_STAIRS);
-        }
+        // Matches Java 26.1 `BlockAgeProcessor.maybeReplaceFullStoneBlock`
+        // (`BlockAgeProcessor.java:61-74, 103-115`): construct both stair
+        // candidates eagerly in exact RNG order before rolling mossiness & index.
+        const BlockState nonMossyStairs =
+            randomFacingStairs(r, Blocks::STONE_BRICK_STAIRS);
+        const BlockState mossyStairs =
+            randomFacingStairs(r, Blocks::MOSSY_STONE_BRICK_STAIRS);
+        info.state = pickRandomBlock(
+            Blocks::CRACKED_STONE_BRICKS.defaultState(), nonMossyStairs,
+            Blocks::MOSSY_STONE_BRICKS.defaultState(), mossyStairs);
       }
     } else if (region.hasTag(state, BlockTag::Stairs)) {
       if (r.nextFloat() < 0.5f) {
@@ -1839,55 +1855,10 @@ std::optional<StructureStart> generateJigsawStructureStart(
 
 namespace {
 
-constexpr int floorDivIntJig(int a, int b) noexcept {
-  const int q = a / b;
-  const int r = a % b;
-  return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
-}
-
 std::vector<BlockState>
 sampleNetherFossilNoiseColumn(const NoiseBasedChunkGenerator &gen,
                               RandomState &rs, int x, int z) {
-  const auto &settings = gen.settings();
-  const int cellWidth = 4 * settings.sizeHorizontal;
-  const int cellHeight = 4 * settings.sizeVertical;
-  const int startX = floorDivIntJig(x, cellWidth) * cellWidth;
-  const int startZ = floorDivIntJig(z, cellWidth) * cellWidth;
-  const int minCellY = floorDivIntJig(settings.minY, cellHeight);
-  const int cellCountY = floorDivIntJig(settings.height, cellHeight);
-
-  std::vector<BlockState> col(static_cast<std::size_t>(settings.height),
-                              settings.defaultBlockState);
-  NoiseChunk nc(1, rs, startX, startZ, settings.minY, settings.height,
-                settings.sizeHorizontal, settings.sizeVertical, settings,
-                NoiseBasedChunkGenerator::createFluidPicker(settings), {}, true,
-                true);
-  nc.initializeForFirstCellX();
-  nc.advanceCellX(0);
-
-  const double factorX =
-      static_cast<double>(x - startX) / static_cast<double>(cellWidth);
-  const double factorZ =
-      static_cast<double>(z - startZ) / static_cast<double>(cellWidth);
-
-  for (int cellYIndex = cellCountY - 1; cellYIndex >= 0; --cellYIndex) {
-    nc.selectCellYZ(cellYIndex, 0);
-    for (int yInCell = cellHeight - 1; yInCell >= 0; --yInCell) {
-      const int posY = (minCellY + cellYIndex) * cellHeight + yInCell;
-      const double factorY =
-          static_cast<double>(yInCell) / static_cast<double>(cellHeight);
-      nc.updateForY(posY, factorY);
-      nc.updateForX(x, factorX);
-      nc.updateForZ(z, factorZ);
-      std::optional<BlockState> optState = nc.getInterpolatedState();
-      const int idx = posY - settings.minY;
-      if (idx >= 0 && idx < settings.height && optState.has_value()) {
-        col[static_cast<std::size_t>(idx)] = *optState;
-      }
-    }
-  }
-  nc.stopInterpolation();
-  return col;
+  return gen.getBaseColumn(x, z, rs);
 }
 
 } // namespace
@@ -1989,11 +1960,10 @@ std::optional<StructureStart> generateStructureStart(
     int y = def.fossilHeight.sample(random, wgCtx);
     const std::vector<BlockState> column =
         sampleNetherFossilNoiseColumn(gen, rs, bx, bz);
-    const int settingsMinY = gen.settings().minY;
-    const int settingsHeight = gen.settings().height;
+    const int colMinY = std::max(gen.settings().minY, gen.minY());
     auto colAt = [&](int py) -> BlockState {
-      const int idx = py - settingsMinY;
-      if (idx >= 0 && idx < settingsHeight)
+      const int idx = py - colMinY;
+      if (idx >= 0 && static_cast<std::size_t>(idx) < column.size())
         return column[static_cast<std::size_t>(idx)];
       return Blocks::AIR.defaultState();
     };
@@ -2334,20 +2304,73 @@ bool placeTemplateCore(std::string_view templateId,
     }
   }
 
+  auto packTemplatePosKey = [](Pos p) noexcept -> std::uint64_t {
+    constexpr std::uint64_t kHorizMask = (1ULL << 26) - 1ULL;
+    constexpr std::uint64_t kYMask = (1ULL << 12) - 1ULL;
+    const std::uint64_t ux =
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(p.x)) & kHorizMask;
+    const std::uint64_t uy =
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(p.y)) & kYMask;
+    const std::uint64_t uz =
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(p.z)) & kHorizMask;
+    return (ux << 38) | (uz << 12) | uy;
+  };
+  auto isWaterloggableContainer = [](const BlockState &state) noexcept -> bool {
+    if (!state.hasProperty("waterlogged"))
+      return false;
+    // SlabBlock.placeLiquid rejects double slabs.
+    if (state.hasProperty("type") && state.getView("type") == "double")
+      return false;
+    return true;
+  };
+  // Matches Java 26.1 `SimpleWaterloggedBlock.placeLiquid` (`SimpleWaterloggedBlock.java:25-36`)
+  // and `WorldGenRegion` 0-delay proto-chunk fluid tick scheduling.
+  auto placeTemplateWaterFluid = [&](Pos pos, const BlockState &state,
+                                     const FluidState &fluid) -> bool {
+    if (!isWaterloggableContainer(state))
+      return false;
+    if (state.getView("waterlogged") != "false")
+      return false;
+    if (!fluid.isSourceOfType(Fluids::water()))
+      return false;
+    BlockState next = state.with("waterlogged", "true");
+    if ((state.is(Blocks::CAMPFIRE) || state.is(Blocks::SOUL_CAMPFIRE) ||
+         (state.hasProperty("lit") && state.hasProperty("candles"))) &&
+        next.hasProperty("lit")) {
+      next = next.with("lit", "false");
+    }
+    (void)region.setBlockState(pos.x, pos.y, pos.z, next, 3);
+    if (region.ensureCanWrite(pos.x, pos.y, pos.z)) {
+      if (BaseChunk *chunk = region.getChunkIfAllowed(pos.x >> 4, pos.z >> 4,
+                                                      ChunkStatusId::Empty)) {
+        if (chunk->isProtoChunk()) {
+          static_cast<ProtoChunk *>(chunk)->fluidTicks().push_back(
+              terrain::SavedTick{std::string(Fluids::water().name()), pos.x,
+                                 pos.y, pos.z, 0, 0});
+        }
+      }
+    }
+    return true;
+  };
+
+  const bool applyWaterlogging =
+      (liquidSettings == LiquidSettings::ApplyWaterlogging);
+  std::vector<Pos> toFill;
+  std::unordered_set<std::uint64_t> lockedFluids;
+  if (applyWaterlogging) {
+    toFill.reserve(processed.size());
+  }
+
   bool anyPlaced = false;
   for (std::size_t i = 0; i < processed.size(); ++i) {
     const auto &info = processed[i];
     if (!clipBounds.isInside(info.pos.x, info.pos.y, info.pos.z))
       continue;
+    const FluidState previousFluidState =
+        applyWaterlogging
+            ? region.getFluidState(info.pos.x, info.pos.y, info.pos.z)
+            : FluidState{};
     BlockState targetState = transformBlockState(info.state, mirror, rotation);
-    if (liquidSettings == LiquidSettings::ApplyWaterlogging &&
-        targetState.hasProperty("waterlogged")) {
-      const FluidState prevFluid =
-          region.getFluidState(info.pos.x, info.pos.y, info.pos.z);
-      if (prevFluid.isSourceOfType(Fluids::water())) {
-        targetState = targetState.with("waterlogged", "true");
-      }
-    }
     if (region.setBlockState(info.pos.x, info.pos.y, info.pos.z, targetState,
                              flags)) {
       anyPlaced = true;
@@ -2381,6 +2404,62 @@ bool placeTemplateCore(std::string_view templateId,
           beTag.put("id", nbt::Tag::makeString(idStr));
         }
         (void)region.addPendingBlockEntity(std::move(beTag));
+      }
+
+      // Matches Java 26.1 `StructureTemplate.placeInWorld` (`StructureTemplate.java:309-318`).
+      if (applyWaterlogging) {
+        if (fluidStateOf(targetState).isSource()) {
+          lockedFluids.insert(packTemplatePosKey(info.pos));
+        } else if (isWaterloggableContainer(targetState)) {
+          (void)placeTemplateWaterFluid(info.pos, targetState,
+                                        previousFluidState);
+          if (!previousFluidState.isSource()) {
+            toFill.push_back(info.pos);
+          }
+        }
+      }
+    }
+  }
+
+  // Matches Java 26.1 `StructureTemplate.placeInWorld` second waterlogging pass
+  // (`StructureTemplate.java:323-352`): iteratively waterlog blocks placed into
+  // non-source fluid when adjacent (UP/NORTH/EAST/SOUTH/WEST) to non-template
+  // source water.
+  if (applyWaterlogging && !toFill.empty()) {
+    static constexpr std::array<Pos, 5> kWaterlogDirs{
+        Pos{0, 1, 0}, Pos{0, 0, -1}, Pos{1, 0, 0}, Pos{0, 0, 1},
+        Pos{-1, 0, 0}};
+    bool filled = true;
+    while (filled && !toFill.empty()) {
+      filled = false;
+      for (auto it = toFill.begin(); it != toFill.end();) {
+        const Pos pos = *it;
+        FluidState toPlace = region.getFluidState(pos.x, pos.y, pos.z);
+        for (std::size_t di = 0; di < kWaterlogDirs.size() && !toPlace.isSource();
+             ++di) {
+          const Pos nb{pos.x + kWaterlogDirs[di].x, pos.y + kWaterlogDirs[di].y,
+                       pos.z + kWaterlogDirs[di].z};
+          if (nb.y < region.minY() || nb.y >= region.maxY() ||
+              region.getChunkIfAllowed(nb.x >> 4, nb.z >> 4,
+                                       ChunkStatusId::Empty) == nullptr) {
+            continue;
+          }
+          const FluidState neighbor = region.getFluidState(nb.x, nb.y, nb.z);
+          if (neighbor.isSource() &&
+              !lockedFluids.contains(packTemplatePosKey(nb))) {
+            toPlace = neighbor;
+          }
+        }
+        if (toPlace.isSource()) {
+          const BlockState curState = region.getBlockState(pos.x, pos.y, pos.z);
+          if (isWaterloggableContainer(curState)) {
+            (void)placeTemplateWaterFluid(pos, curState, toPlace);
+            filled = true;
+            it = toFill.erase(it);
+            continue;
+          }
+        }
+        ++it;
       }
     }
   }

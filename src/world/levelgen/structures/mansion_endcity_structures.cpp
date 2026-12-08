@@ -2,16 +2,20 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
 #include "tuff/world/levelgen/structure_pieces_common.hpp"
+#include "tuff/world/loot/loot_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1735,15 +1739,40 @@ generateWoodlandMansionStart(const StructureDefinition &def,
 // ===========================================================================
 
 // Matches Java 26.1 `WorldGenRegion.java:79,88,392-394`:
-// `level.getRandom()` is seeded from `"minecraft:worldgen_region_random"` at
-// the region center chunk's world origin, independent of piece placement `rng`.
-AnyRandomSource makeWorldGenRegionRandom(const WorldGenRegion &region) {
+// `level.getRandom()` is created once per `WorldGenRegion` (seeded from
+// `"minecraft:worldgen_region_random"` at the region center chunk's origin)
+// and progresses continuously across all pieces & markers placed in the same chunk.
+struct CachedWorldGenRegionRng {
+  const WorldGenRegion *regionPtr = nullptr;
+  const ProtoChunk *centerPtr = nullptr;
+  std::int64_t seed = 0;
+  ChunkTicketPos centerPos{};
+  std::size_t lastEntityCount = 0;
+  AnyRandomSource rng = AnyRandomSource::xoroshiro(0);
+};
+
+CachedWorldGenRegionRng &acquireWorldGenRegionRandom(const WorldGenRegion &region) {
+  thread_local CachedWorldGenRegionRng cache;
   const ChunkTicketPos center = region.centerPos();
-  return XoroshiroRandomSource(region.seed())
-      .forkPositional()
-      .fromHashOf("minecraft:worldgen_region_random")
-      .forkPositional()
-      .at(center.x << 4, 0, center.z << 4);
+  const ProtoChunk *centerPtr = &region.centerChunk();
+  const std::size_t curEntities = centerPtr->entities().size();
+  const bool sameRegion =
+      (cache.regionPtr == &region && cache.centerPtr == centerPtr &&
+       cache.seed == region.seed() && cache.centerPos == center &&
+       curEntities >= cache.lastEntityCount);
+  if (!sameRegion) {
+    cache.regionPtr = &region;
+    cache.centerPtr = centerPtr;
+    cache.seed = region.seed();
+    cache.centerPos = center;
+    cache.lastEntityCount = curEntities;
+    cache.rng = XoroshiroRandomSource(region.seed())
+                    .forkPositional()
+                    .fromHashOf("minecraft:worldgen_region_random")
+                    .forkPositional()
+                    .at(center.x << 4, 0, center.z << 4);
+  }
+  return cache;
 }
 
 void spawnStructureMobAt(WorldGenRegion &region, const BoundingBox &chunkBounds,
@@ -1766,13 +1795,46 @@ void spawnStructureMobAt(WorldGenRegion &region, const BoundingBox &chunkBounds,
   mob->oldYaw = 0.0f;
   mob->oldPitch = 0.0f;
   mob->setYHeadRot(0.0f);
+  mob->setSpawnReason(EntitySpawnReason::Structure);
   if (callFinalizeSpawn) {
-    Random spawnRng(static_cast<std::uint64_t>(rng.nextLong()));
-    SpawnGroupData groupData;
-    (void)mob->finalizeSpawn(spawnRng, 1.0f, groupData,
-                             EntitySpawnReason::Structure);
-  } else {
-    mob->setSpawnReason(EntitySpawnReason::Structure);
+    // Matches Java 26.1 `Mob.finalizeSpawn` (`Mob.java:1071-1082`) directly on
+    // `level.getRandom()` (without seeding a separate per-mob sub-RNG).
+    AttributeInstance &followRange =
+        mob->attributes().ensure(AttributeId::FollowRange);
+    if (!followRange.hasModifier(Mob::kRandomSpawnBonusId)) {
+      const double triangle =
+          (rng.nextDouble() - rng.nextDouble()) * 0.11485000000000001;
+      followRange.addPermanentModifier(AttributeModifier{
+          std::string(Mob::kRandomSpawnBonusId), triangle,
+          AttributeOp::AddMultipliedBase, true});
+    }
+    mob->setLeftHanded(rng.nextFloat() < 0.05f);
+
+    // Matches Java 26.1 `Vindicator.finalizeSpawn` (`Vindicator.java:127-143`)
+    // and `Mob.populateDefaultEquipmentEnchantments` (`Mob.java:1042-1068`,
+    // `VanillaEnchantmentProviders.MOB_SPAWN_EQUIPMENT`).
+    if (auto *vindicator = dynamic_cast<Vindicator *>(mob.get())) {
+      vindicator->navigation().setCanOpenDoors(true);
+      vindicator->setItemSlot(EquipmentSlot::MainHand,
+                              ItemStack(Items::IRON_AXE, 1));
+      // TODO: Pass live WorldGenRegion difficulty/clockTime/moonBrightness once
+      // WorldGenRegion tracks DifficultyInstance; fresh Normal day-0 gives 0.0f.
+      const float specialMultiplier =
+          DifficultyInstance::create(Difficulty::Normal, 0, 0, 1.0f)
+              .getSpecialMultiplier();
+      ItemStack mainHand = vindicator->getItemBySlot(EquipmentSlot::MainHand);
+      if (!mainHand.empty() && rng.nextFloat() < 0.25f * specialMultiplier) {
+        const int maxCostSpan = static_cast<int>(specialMultiplier * 17.0f);
+        const int cost = 5 + rng.nextInt(maxCostSpan + 1);
+        LootRng lootRng(&rng);
+        ItemStack enchanted = EnchantmentHelper::enchantItem(
+            lootRng, std::move(mainHand), cost,
+            [](const EnchantmentSpec &spec) {
+              return enchantmentInTag(spec, "minecraft:on_mob_spawn_equipment");
+            });
+        vindicator->setItemSlot(EquipmentSlot::MainHand, std::move(enchanted));
+      }
+    }
   }
   mob->uuid = generateEntityUuid();
   std::string error;
@@ -1851,7 +1913,8 @@ void placeWoodlandMansionPieceImpl(const StructurePiece &piece,
       piece.pivot, chunkBounds, piece.liquidSettings, templates, registries,
       region, rng, piece.overwriteAirOnly, false, 2);
 
-  AnyRandomSource regionRng = makeWorldGenRegionRandom(region);
+  CachedWorldGenRegionRng &regionRngCache = acquireWorldGenRegionRandom(region);
+  AnyRandomSource &regionRng = regionRngCache.rng;
 
   forEachTemplateDataMarker(
       piece.templateId, piece.position, piece.rotation, piece.mirror,
@@ -1903,6 +1966,7 @@ void placeWoodlandMansionPieceImpl(const StructurePiece &piece,
                               regionRng, true);
         }
       });
+  regionRngCache.lastEntityCount = region.centerChunk().entities().size();
 
   // 对应 `WoodlandMansionStructure.afterPlace`：底层件下方一直填圆石到实心方块。
   const int yStart =

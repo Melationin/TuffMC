@@ -113,6 +113,8 @@ struct WorldMetadata {
   bool difficultyLocked = false;
   Pos spawnPos{0, 64, 0};
   std::string spawnDimension = "minecraft:overworld";
+  float spawnYaw = 0.0f;
+  float spawnPitch = 0.0f;
   int clearWeatherTime = 0;
   int rainTime = 0;
   int thunderTime = 0;
@@ -138,7 +140,9 @@ struct WorldMetadata {
 void setWorldMetadataTime(WorldMetadata &metadata, std::int64_t gameTime);
 void setWorldMetadataDifficulty(WorldMetadata &metadata, Difficulty difficulty);
 void setWorldMetadataSpawn(WorldMetadata &metadata, Pos pos,
-                           std::string_view dimensionId = "minecraft:overworld");
+                           std::string_view dimensionId = "minecraft:overworld",
+                           std::optional<float> yaw = std::nullopt,
+                           std::optional<float> pitch = std::nullopt);
 void setWorldMetadataWeather(WorldMetadata &metadata, int clearWeatherTime,
                              int rainTime, int thunderTime, bool raining,
                              bool thundering);

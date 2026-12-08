@@ -375,6 +375,10 @@ public:
     std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
     // 有值时写入/保留地形 NBT 根节点上的 blending_data（对齐 26.1 SerializableChunkData.write）。
     std::optional<worldgen::BlendingData> blendingData;
+    // 有值时将驻留区块的 4 张实时高度图写回地形 NBT 的 Heightmaps 复合标签
+    // （对齐 26.1 SerializableChunkData.java:378-385），避免增量补丁存盘清空 Heightmaps。
+    std::optional<std::vector<std::pair<std::string, std::vector<std::uint64_t>>>>
+        heightmaps;
     // 有值时表示本次地形写盘跳过 worker 模板缓存，直接在 I/O 线程从此快照即时编码 Anvil NBT。
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。

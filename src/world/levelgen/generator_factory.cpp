@@ -15,12 +15,87 @@
 #include <string>
 
 namespace tuff::worldgen {
+
+namespace detail {
+std::optional<std::vector<std::string>>
+findStructureSetTag(const WorldgenRegistries &registries,
+                    std::string_view tagId);
+} // namespace detail
+
 namespace {
 
 constexpr int kMaxFlatTotalHeight = 4064;
 constexpr std::size_t kStepLakes = 1;
 constexpr std::size_t kStepUndergroundStructures = 2;
 constexpr std::size_t kStepSurfaceStructures = 3;
+
+std::string normalizeTagOrResourceId(std::string_view raw) {
+  if (!raw.empty() && raw.front() == '#')
+    return "#" + normalizeDimensionId(raw.substr(1));
+  return normalizeDimensionId(raw);
+}
+
+std::vector<std::string> resolveStructureOverrideSetIds(
+    const std::vector<std::string> &overrides,
+    const WorldgenRegistries *registries) {
+  std::vector<std::string> resolved;
+  auto appendUnique = [&](const std::string &id) {
+    if (!id.empty() &&
+        std::find(resolved.begin(), resolved.end(), id) == resolved.end()) {
+      resolved.push_back(id);
+    }
+  };
+  for (const std::string &entry : overrides) {
+    if (entry.empty())
+      continue;
+    if (entry.front() == '#') {
+      if (registries != nullptr) {
+        if (auto expanded = detail::findStructureSetTag(*registries, entry)) {
+          for (const std::string &setId : *expanded)
+            appendUnique(normalizeDimensionId(setId));
+        }
+      }
+      continue;
+    }
+    appendUnique(normalizeDimensionId(entry));
+  }
+  return resolved;
+}
+
+std::shared_ptr<const BiomeSource>
+createBiomeSourceWithRegistries(const BiomeSourceSpec &spec,
+                                const WorldgenRegistries *registries) {
+  const std::string type = normalizeDimensionId(spec.type);
+  if (type == "minecraft:checkerboard") {
+    std::vector<std::string> resolvedBiomes;
+    auto appendUnique = [&](const std::string &bid) {
+      if (!bid.empty() && std::find(resolvedBiomes.begin(),
+                                    resolvedBiomes.end(),
+                                    bid) == resolvedBiomes.end()) {
+        resolvedBiomes.push_back(bid);
+      }
+    };
+    for (const std::string &entry : spec.checkerboardBiomes) {
+      if (entry.empty())
+        continue;
+      if (entry.front() == '#') {
+        if (registries != nullptr) {
+          if (const auto *tagBiomes = registries->findBiomeTag(entry)) {
+            for (const std::string &bid : *tagBiomes)
+              appendUnique(normalizeDimensionId(bid));
+          }
+        }
+        continue;
+      }
+      appendUnique(normalizeDimensionId(entry));
+    }
+    if (resolvedBiomes.empty())
+      return nullptr;
+    return std::make_shared<CheckerboardColumnBiomeSource>(
+        std::move(resolvedBiomes), spec.checkerboardScale);
+  }
+  return createBiomeSource(spec);
+}
 
 std::uint64_t mix64(std::uint64_t x) noexcept {
   x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ULL;
@@ -613,7 +688,9 @@ FlatLevelSource::FlatLevelSource(FlatLevelGeneratorSettings settings,
 
   const bool structuresAllowed =
       !settings_.structureOverrides.has_value() ||
-      !settings_.structureOverrides->empty();
+      !resolveStructureOverrideSetIds(*settings_.structureOverrides,
+                                      registries_)
+           .empty();
   if (registries_ != nullptr &&
       (settings_.lakes || settings_.features || structuresAllowed)) {
     NoiseGeneratorSettings helperSettings;
@@ -634,12 +711,32 @@ FlatLevelSource::FlatLevelSource(FlatLevelGeneratorSettings settings,
         [this](int x, int z, HeightmapType type) {
           return getBaseHeight(x, z, type);
         });
+    // 对齐 Java 26.1 `FlatLevelSource.getBaseColumn` (lines 108-118)：
+    // 用展开后的平坦层栈（`fillNoiseLayers_` 缺失层及上方以 `minecraft:air` 补齐）
+    // 覆盖列采样，供废弃传送门与下界化石等结构查询平坦地形列。
+    helperGen_->setBaseColumnOverride(
+        [this](int /*x*/, int /*z*/) -> std::vector<BlockState> {
+          const int colHeight = std::max(0, levelHeight_);
+          std::vector<BlockState> col(static_cast<std::size_t>(colHeight),
+                                      Blocks::AIR.defaultState());
+          const int limit = std::min(colHeight,
+                                     static_cast<int>(fillNoiseLayers_.size()));
+          for (int i = 0; i < limit; ++i) {
+            if (fillNoiseLayers_[static_cast<std::size_t>(i)].has_value()) {
+              col[static_cast<std::size_t>(i)] =
+                  *fillNoiseLayers_[static_cast<std::size_t>(i)];
+            }
+          }
+          return col;
+        });
   }
 }
 
 FlatLevelSource::~FlatLevelSource() {
-  if (helperGen_)
+  if (helperGen_) {
     helperGen_->setBaseHeightOverride({});
+    helperGen_->setBaseColumnOverride({});
+  }
 }
 
 int FlatLevelSource::getSpawnHeight(int levelMinY,
@@ -701,8 +798,13 @@ FlatLevelSource::structureStartsAt(ChunkTicketPos chunkPos,
   static const auto kEmptyStarts = std::make_shared<const StructureStartsMap>();
   if (!helperGen_ || !registries_)
     return kEmptyStarts;
-  if (settings_.structureOverrides.has_value() &&
-      settings_.structureOverrides->empty()) {
+  const std::optional<std::vector<std::string>> resolvedOverrides =
+      settings_.structureOverrides.has_value()
+          ? std::optional<std::vector<std::string>>(
+                resolveStructureOverrideSetIds(*settings_.structureOverrides,
+                                               registries_))
+          : std::nullopt;
+  if (resolvedOverrides.has_value() && resolvedOverrides->empty()) {
     return kEmptyStarts;
   }
 
@@ -724,17 +826,12 @@ FlatLevelSource::structureStartsAt(ChunkTicketPos chunkPos,
   for (const StructureSetDefinition *set : possibleSets) {
     if (!set)
       continue;
-    if (settings_.structureOverrides.has_value()) {
+    if (resolvedOverrides.has_value()) {
       const std::string normSetId = normalizeDimensionId(set->id);
-      bool matched = false;
-      for (const std::string &overrideId : *settings_.structureOverrides) {
-        if (normalizeDimensionId(overrideId) == normSetId) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched)
+      if (std::find(resolvedOverrides->begin(), resolvedOverrides->end(),
+                    normSetId) == resolvedOverrides->end()) {
         continue;
+      }
     }
     if (!structState.isStructureChunk(*set, chunkPos.x, chunkPos.z))
       continue;
@@ -811,41 +908,41 @@ void FlatLevelSource::createStructures(ProtoChunk &chunk,
 void FlatLevelSource::createReferences(WorldGenRegion &region,
                                        ProtoChunk &chunk) {
   ChunkStructureData &targetData = chunkStructureData(chunk);
-  if (generateStructuresEnabled() && helperGen_) {
-    const ChunkTicketPos center = chunk.pos();
-    const int bx0 = center.x << 4;
-    const int bz0 = center.z << 4;
-    const std::int64_t worldSeed = region.seed();
+  const ChunkTicketPos center = chunk.pos();
+  const int bx0 = center.x << 4;
+  const int bz0 = center.z << 4;
+  const std::int64_t worldSeed = region.seed();
 
-    auto collectFromStarts = [&](const StructureStartsMap &starts,
-                                 ChunkTicketPos srcPos) {
-      for (const auto &[structId, start] : starts) {
-        if (!start.isValid())
-          continue;
-        const BoundingBox bb = start.calculateBoundingBox();
-        if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
-          auto &refs = targetData.references[structId];
-          if (std::find(refs.begin(), refs.end(), srcPos) == refs.end())
-            refs.push_back(srcPos);
-        }
+  auto collectFromStarts = [&](const StructureStartsMap &starts,
+                               ChunkTicketPos srcPos) {
+    for (const auto &[structId, start] : starts) {
+      if (!start.isValid())
+        continue;
+      const BoundingBox bb = start.calculateBoundingBox();
+      if (bb.intersectsXZ(bx0, bz0, bx0 + 15, bz0 + 15)) {
+        auto &refs = targetData.references[structId];
+        if (std::find(refs.begin(), refs.end(), srcPos) == refs.end())
+          refs.push_back(srcPos);
       }
-    };
+    }
+  };
 
-    for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {
-      for (int sz = center.z - 8; sz <= center.z + 8; ++sz) {
-        const ChunkTicketPos srcPos{sx, sz};
-        if (const BaseChunk *nb = region.getChunkIfAllowed(
-                sx, sz, ChunkStatusId::StructureStarts)) {
-          if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
-              srcData && !srcData->starts.empty()) {
-            collectFromStarts(srcData->starts, srcPos);
-          }
-          continue;
+  for (int sx = center.x - 8; sx <= center.x + 8; ++sx) {
+    for (int sz = center.z - 8; sz <= center.z + 8; ++sz) {
+      const ChunkTicketPos srcPos{sx, sz};
+      if (const BaseChunk *nb = region.getChunkIfAllowed(
+              sx, sz, ChunkStatusId::StructureStarts)) {
+        if (const ChunkStructureData *srcData = findChunkStructureData(*nb);
+            srcData && !srcData->starts.empty()) {
+          collectFromStarts(srcData->starts, srcPos);
         }
-        const auto srcStarts = structureStartsAt(srcPos, worldSeed);
-        if (!srcStarts->empty())
-          collectFromStarts(*srcStarts, srcPos);
+        continue;
       }
+      if (!generateStructuresEnabled() || !helperGen_)
+        continue;
+      const auto srcStarts = structureStartsAt(srcPos, worldSeed);
+      if (!srcStarts->empty())
+        collectFromStarts(*srcStarts, srcPos);
     }
   }
   targetData.referencesPopulated = true;
@@ -1187,14 +1284,14 @@ std::optional<BiomeSourceSpec> parseBiomeSourceCompound(const nbt::Tag &tag) {
   if (spec.type == "minecraft:checkerboard") {
     const nbt::Tag *biomesTag = tag.get("biomes");
     if (biomesTag) {
-      if (biomesTag->isString()) {
+      if (biomesTag->isString() && !biomesTag->asStringView().empty()) {
         spec.checkerboardBiomes.push_back(
-            normalizeDimensionId(biomesTag->asStringView()));
+            normalizeTagOrResourceId(biomesTag->asStringView()));
       } else if (biomesTag->isList()) {
         for (const nbt::Tag &entry : biomesTag->asList()) {
           if (entry.isString() && !entry.asStringView().empty()) {
             spec.checkerboardBiomes.push_back(
-                normalizeDimensionId(entry.asStringView()));
+                normalizeTagOrResourceId(entry.asStringView()));
           }
         }
       }
@@ -1384,11 +1481,13 @@ parseGeneratorCompound(const nbt::Tag &tag) {
       std::vector<std::string> overrides;
       if (overridesTag->isString() &&
           !overridesTag->asStringView().empty()) {
-        overrides.push_back(normalizeDimensionId(overridesTag->asStringView()));
+        overrides.push_back(
+            normalizeTagOrResourceId(overridesTag->asStringView()));
       } else if (overridesTag->isList()) {
         for (const nbt::Tag &entry : overridesTag->asList()) {
           if (entry.isString() && !entry.asStringView().empty())
-            overrides.push_back(normalizeDimensionId(entry.asStringView()));
+            overrides.push_back(
+                normalizeTagOrResourceId(entry.asStringView()));
         }
       }
       flat.structureOverrides = std::move(overrides);
@@ -1409,10 +1508,15 @@ createBiomeSource(const BiomeSourceSpec &spec) {
         spec.fixedBiome.empty() ? "minecraft:plains" : spec.fixedBiome);
   }
   if (type == "minecraft:checkerboard") {
-    if (spec.checkerboardBiomes.empty())
+    std::vector<std::string> literalBiomes;
+    for (const std::string &entry : spec.checkerboardBiomes) {
+      if (!entry.empty() && entry.front() != '#')
+        literalBiomes.push_back(normalizeDimensionId(entry));
+    }
+    if (literalBiomes.empty())
       return nullptr;
     return std::make_shared<CheckerboardColumnBiomeSource>(
-        spec.checkerboardBiomes, spec.checkerboardScale);
+        std::move(literalBiomes), spec.checkerboardScale);
   }
   if (type == "minecraft:multi_noise") {
     if (!spec.multiNoiseEntries.empty()) {
@@ -1458,8 +1562,14 @@ std::shared_ptr<ChunkGenerator> createChunkGenerator(
     if (!registries)
       return nullptr;
     std::shared_ptr<const BiomeSource> biomeSource;
-    if (spec.biomeSource.has_value())
-      biomeSource = createBiomeSource(*spec.biomeSource);
+    if (spec.biomeSource.has_value()) {
+      biomeSource =
+          createBiomeSourceWithRegistries(*spec.biomeSource, registries);
+      if (!biomeSource && normalizeDimensionId(spec.biomeSource->type) ==
+                              "minecraft:checkerboard") {
+        return nullptr;
+      }
+    }
     if (spec.inlineNoiseSettingsTag.has_value()) {
       if (!biomeSource)
         biomeSource = defaultBiomeSourceForId(dimensionId);

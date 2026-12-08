@@ -110,8 +110,38 @@ void regionScheduleFluidTick(WorldGenRegion &region, int x, int y, int z,
   }
 }
 
+// Matches Java 26.1 `BlockStateBase.isFaceSturdy(..., direction, type)` via
+// `getBlockSupportShape` (`BlockBehaviour.java:298`, `SupportType.java:12-34`).
+// `faceSturdy` already overrides LeavesBlock (empty) and MudBlock/SoulSandBlock
+// (full block); here we also account for `SnowLayerBlock` (`SHAPES[layers]`
+// where 8 layers is a full 16px block and 1..7 layers has a full bottom face)
+// and `ChorusFlowerBlock` (`Block.column(14, 0, 15)`, never full on any face).
+bool blockMatchesFaceSturdy(const BlockState &s, Direction d,
+                            SupportType type) noexcept {
+  if (s.is(Blocks::SNOW)) {
+    const std::string_view layers = s.getView("layers");
+    if (layers == "8")
+      return true;
+    if (d == Direction::Down)
+      return true;
+    if (d == Direction::Up)
+      return false;
+    // Horizontal faces of 1..7-layer snow have height 2..14 (< 16), never Full or Rigid.
+    if (type == SupportType::Full || type == SupportType::Rigid)
+      return false;
+    // Center support requires y in [0, 10] -> layers >= 5.
+    return layers == "5" || layers == "6" || layers == "7";
+  }
+  if (s.is(Blocks::CHORUS_FLOWER)) {
+    if (type == SupportType::Full || type == SupportType::Rigid)
+      return false;
+    return d == Direction::Down;
+  }
+  return faceSturdy(s, d, type);
+}
+
 bool blockMatchesFaceSturdyUp(const BlockState &s) noexcept {
-  return faceSturdy(s, Direction::Up, SupportType::Full);
+  return blockMatchesFaceSturdy(s, Direction::Up, SupportType::Full);
 }
 
 bool isBlockSolidState(const BlockState &state) {
@@ -1314,7 +1344,8 @@ bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   }
   case Kind::HasSturdyFace: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
-    return faceSturdy(s, direction, SupportType::Full);
+    return feature_detail::blockMatchesFaceSturdy(s, direction,
+                                                  SupportType::Full);
   }
   case Kind::Solid: {
     const BlockState s = region.getBlockState(p.x, p.y, p.z);
@@ -2381,9 +2412,12 @@ bool PlacedFeature::place(WorldGenRegion &region,
       break;
     }
     case PlacementModifier::Kind::HeightRange: {
-      // HeightRangePlacement 使用 ChunkGenerator.getGenDepth()（生成深度），
-      // 不是维度区块高度：下界生成深度 128，128 以上是空气。
-      const WorldGenerationContext wgCtx{generator.minY(), generator.height()};
+      // Matches Java 26.1 `PlacementContext` -> `WorldGenerationContext(generator, level)`
+      // (`WorldGenerationContext.java:10-13`): `minY = max(level.minY, gen.minY)`,
+      // `height = min(level.height, gen.genDepth)`.
+      const int ctxMinY = std::max(generator.minY(), region.minY());
+      const int ctxHeight = std::min(generator.height(), region.height());
+      const WorldGenerationContext wgCtx{ctxMinY, ctxHeight};
       const int y = mod.heightProvider.sample(rng, wgCtx);
       self(self, nextIdx, Pos{p.x, y, p.z});
       break;

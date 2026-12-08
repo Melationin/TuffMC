@@ -1640,14 +1640,29 @@ void testBiomeCarverTagResolution(const std::filesystem::path &scratchRoot) {
 
   writeText(tmp.path / "configured_carver" / "c1.json", carverJson);
   writeText(tmp.path / "configured_carver" / "c2.json", carverJson);
+  writeText(tmp.path / "data" / "custom" / "worldgen" / "configured_carver" / "c3.json",
+            carverJson);
   writeText(tmp.path / "tags" / "worldgen" / "configured_carver" / "sub.json",
             R"json({ "values": ["minecraft:c2"] })json");
   writeText(tmp.path / "tags" / "worldgen" / "configured_carver" / "all.json",
             R"json({ "values": ["minecraft:c1", "#minecraft:sub", "minecraft:c1"] })json");
+  // S4A-P1-5: multi-namespace tag + stacked merge & `"replace": true`
+  writeText(tmp.path / "data" / "custom" / "tags" / "worldgen" / "configured_carver" / "ns_tag.json",
+            R"json({ "values": ["custom:c3"] })json");
+  writeText(tmp.path / "tags" / "worldgen" / "configured_carver" / "stacked.json",
+            R"json({ "values": ["minecraft:c1"] })json");
+  writeText(tmp.path / "data" / "minecraft" / "tags" / "worldgen" / "configured_carver" / "stacked.json",
+            R"json({ "replace": false, "values": ["minecraft:c2"] })json");
+  writeText(tmp.path / "tags" / "worldgen" / "configured_carver" / "replaced.json",
+            R"json({ "values": ["minecraft:c1"] })json");
+  writeText(tmp.path / "data" / "minecraft" / "tags" / "worldgen" / "configured_carver" / "replaced.json",
+            R"json({ "replace": true, "values": ["minecraft:c2"] })json");
   writeText(tmp.path / "biome" / "b_str.json",
             R"json({ "temperature": 0.8, "downfall": 0.4, "has_precipitation": true, "spawners": {}, "spawn_costs": {}, "carvers": "#all", "features": [] })json");
   writeText(tmp.path / "biome" / "b_list.json",
             R"json({ "temperature": 0.8, "downfall": 0.4, "has_precipitation": true, "spawners": {}, "spawn_costs": {}, "carvers": ["#minecraft:sub", "c1"], "features": [] })json");
+  writeText(tmp.path / "biome" / "b_ns.json",
+            R"json({ "temperature": 0.8, "downfall": 0.4, "has_precipitation": true, "spawners": {}, "spawn_costs": {}, "carvers": "#custom:ns_tag", "features": [] })json");
 
   WorldgenRegistries reg = WorldgenRegistries::loadFromDirectory(tmp.path);
   const auto *tagAll = reg.findCarverTag("minecraft:all");
@@ -1656,9 +1671,24 @@ void testBiomeCarverTagResolution(const std::filesystem::path &scratchRoot) {
   assert((*tagAll)[0] == "minecraft:c1");
   assert((*tagAll)[1] == "minecraft:c2");
 
+  // Namespaced tag preserved under `custom:` (not hardcoded `minecraft:`).
+  assert(reg.findCarverTag("minecraft:ns_tag") == nullptr);
+  const auto *nsTag = reg.findCarverTag("custom:ns_tag");
+  assert(nsTag != nullptr && nsTag->size() == 1 && (*nsTag)[0] == "custom:c3");
+
+  // Stacked tag files merge in load order and honor `"replace": true`.
+  const auto *stackedTag = reg.findCarverTag("minecraft:stacked");
+  assert(stackedTag != nullptr && stackedTag->size() == 2);
+  assert((*stackedTag)[0] == "minecraft:c1");
+  assert((*stackedTag)[1] == "minecraft:c2");
+  const auto *replacedTag = reg.findCarverTag("minecraft:replaced");
+  assert(replacedTag != nullptr && replacedTag->size() == 1);
+  assert((*replacedTag)[0] == "minecraft:c2");
+
   const ConfiguredCarver *c1 = reg.findCarver("minecraft:c1");
   const ConfiguredCarver *c2 = reg.findCarver("minecraft:c2");
-  assert(c1 != nullptr && c2 != nullptr);
+  const ConfiguredCarver *c3 = reg.findCarver("custom:c3");
+  assert(c1 != nullptr && c2 != nullptr && c3 != nullptr);
 
   const BiomeGenerationSettings *bStr = reg.findBiomeGeneration("minecraft:b_str");
   assert(bStr != nullptr && bStr->resolvedCarvers.size() == 2);
@@ -1669,6 +1699,10 @@ void testBiomeCarverTagResolution(const std::filesystem::path &scratchRoot) {
   assert(bList != nullptr && bList->resolvedCarvers.size() == 2);
   assert(bList->resolvedCarvers[0] == c2);
   assert(bList->resolvedCarvers[1] == c1);
+
+  const BiomeGenerationSettings *bNs = reg.findBiomeGeneration("minecraft:b_ns");
+  assert(bNs != nullptr && bNs->resolvedCarvers.size() == 1);
+  assert(bNs->resolvedCarvers[0] == c3);
 
   // Verify copy constructor preserves carver tags and resolved carvers.
   WorldgenRegistries copyReg = reg;
@@ -1743,9 +1777,12 @@ void testBlenderGenerateBorderTicks() {
 
   // East border (x = 15) blocks facing NEW chunk (1, 0):
   const BlockState oakLeaves("minecraft:oak_leaves");
+  const BlockState waterloggedLeaves("minecraft:oak_leaves",
+                                     {{"waterlogged", "true"}});
   center->setBlockState(15, 20, 5, oakLeaves);
   center->setBlockState(15, 21, 5, Blocks::WATER.defaultState());
   center->setBlockState(15, 22, 5, Blocks::STONE.defaultState());
+  center->setBlockState(15, 23, 5, waterloggedLeaves);
   // Interior block (should NOT be marked):
   center->setBlockState(8, 20, 5, oakLeaves);
   // Vertical old-gen boundary blocks (oldMinY - 1 = -1 and oldMaxY = 63):
@@ -1769,15 +1806,16 @@ void testBlenderGenerateBorderTicks() {
           ProtoChunk::unpackOffsetCoordinates(packed, center->pos(), secY));
     }
   }
-  auto hasPos = [&](int x, int y, int z) {
-    return std::find(marked.begin(), marked.end(), Pos{x, y, z}) != marked.end();
+  auto countPos = [&](int x, int y, int z) {
+    return std::count(marked.begin(), marked.end(), Pos{x, y, z});
   };
-  assert(hasPos(15, 20, 5)); // east border leaves
-  assert(hasPos(15, 21, 5)); // east border water
-  assert(!hasPos(15, 22, 5)); // stone is NOT marked
-  assert(!hasPos(8, 20, 5)); // interior leaves NOT marked
-  assert(hasPos(6, -1, 6));  // vertical border oldMinY - 1 lava
-  assert(hasPos(6, 63, 6));  // vertical border oldMaxY leaves
+  assert(countPos(15, 20, 5) == 1); // east border dry leaves -> once
+  assert(countPos(15, 21, 5) == 1); // east border water -> once
+  assert(countPos(15, 22, 5) == 0); // stone is NOT marked
+  assert(countPos(15, 23, 5) == 2); // waterlogged leaves -> leaf + fluid (twice)
+  assert(countPos(8, 20, 5) == 0);  // interior leaves NOT marked
+  assert(countPos(6, -1, 6) == 1);  // vertical border oldMinY - 1 lava
+  assert(countPos(6, 63, 6) == 1);  // vertical border oldMaxY leaves
 }
 
 // -----------------------------------------------------------------------------
@@ -2200,6 +2238,448 @@ void testProtoChunkReloadPreservesCaveAndVoidAir() {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Batch R2 (Track 4-A P1/P2 residuals):
+//   - S4A-P1-1: StructureReferences & Beardifier read saved starts when
+//     generateStructuresEnabled() == false (both Noise & Flat)
+//   - S4A-P1-3: NoiseBasedChunkGenerator::getBaseColumn & setBaseColumnOverride
+//   - Below-zero retrogen carver top margin == 0 (Y = -7..-1 not clipped)
+//   - Carver reseeding preserves spare Gaussian (`WorldgenRandom::legacy`)
+//   - BlendingData density keeps Java signed remainder for negative surface height
+//   - Generator holder-set `#tag` for checkerboard biomes & superflat structure_overrides
+//   - ProtoChunk retains carving mask across Features..Spawn, clears only at Full
+// -----------------------------------------------------------------------------
+void testBatchR2WorldgenFixes(const WorldgenRegistries &reg,
+                              const std::filesystem::path &scratchRoot) {
+  auto writeText = [](const std::filesystem::path &p, const std::string &txt) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary);
+    out << txt;
+  };
+
+  // 1. S4A-P1-1: StructureReferences & Beardifier still read existing saved
+  //    starts when generateStructuresEnabled() == false (without synthesizing new starts).
+  {
+    const ChunkStep &refStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::StructureReferences);
+    const ChunkStep &noiseStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Noise);
+    constexpr int kRadius = 8;
+    constexpr int kStride = kRadius * 2 + 1;
+
+    std::vector<std::unique_ptr<ProtoChunk>> chunks;
+    std::vector<BaseChunk *> grid(static_cast<std::size_t>(kStride * kStride), nullptr);
+    ProtoChunk *center = nullptr;
+    for (int dz = -kRadius; dz <= kRadius; ++dz) {
+      for (int dx = -kRadius; dx <= kRadius; ++dx) {
+        auto c = std::make_unique<ProtoChunk>(ChunkTicketPos{dx, dz}, 0, 64,
+                                              "minecraft:plains");
+        c->setPersistedStatus(ChunkStatusId::StructureStarts);
+        if (dx == 2 && dz == 0) {
+          StructureStart savedStart;
+          savedStart.structureId = "minecraft:desert_pyramid";
+          savedStart.chunkPos = ChunkTicketPos{2, 0};
+          savedStart.terrainAdjustment = TerrainAdjustment::BeardBox;
+          StructurePiece p;
+          p.kind = StructurePiece::Kind::SimpleBoxFill;
+          p.position = Pos{6, 20, 6};
+          p.boundingBox = BoundingBox{2, 20, 2, 10, 24, 10};
+          p.fillBlock = Blocks::STONE.defaultState();
+          savedStart.pieces.push_back(std::move(p));
+          auto &sd = chunkStructureData(*c);
+          sd.starts["minecraft:desert_pyramid"] = std::move(savedStart);
+          sd.startsPopulated = true;
+        }
+        grid[static_cast<std::size_t>((dz + kRadius) * kStride + (dx + kRadius))] =
+            c.get();
+        if (dx == 0 && dz == 0)
+          center = c.get();
+        chunks.push_back(std::move(c));
+      }
+    }
+    assert(center != nullptr);
+
+    NoiseGeneratorSettings settings =
+        makeSyntheticNoiseSettings(0, 64, -100, false, false);
+    // Negative base density so only Beardifier (+0.49 at (6, 19, 6)) makes solid stone.
+    settings.noiseRouter.finalDensity = density_functions::constant(-0.2);
+    auto biomes = std::make_shared<FixedBiomeSource>("minecraft:plains");
+    NoiseBasedChunkGenerator gen(reg, settings, biomes);
+    gen.setGenerateStructuresEnabled(false);
+
+    WorldGenRegion refRegion(refStep, *center, grid, kRadius, 123LL);
+    executeChunkGenerationStep(gen, refRegion, *center,
+                               ChunkStatusId::StructureReferences, 123LL);
+    const ChunkStructureData *sd0 = findChunkStructureData(*center);
+    assert(sd0 != nullptr && sd0->referencesPopulated);
+    auto itRef = sd0->references.find("minecraft:desert_pyramid");
+    assert(itRef != sd0->references.end() &&
+           std::find(itRef->second.begin(), itRef->second.end(),
+                     ChunkTicketPos{2, 0}) != itRef->second.end());
+
+    // Beardifier must still adapt terrain to the saved start when structures disabled.
+    WorldGenRegion noiseRegion(noiseStep, *center, grid, kRadius, 123LL);
+    executeChunkGenerationStep(gen, noiseRegion, *center, ChunkStatusId::Noise,
+                               123LL);
+    assert(center->getBlockState(6, 19, 6).is(Blocks::STONE));
+    assert(center->getBlockState(15, 50, 15).isAir());
+
+    // FlatLevelSource::createReferences also collects existing saved starts when disabled.
+    FlatLevelGeneratorSettings flatCfg;
+    flatCfg.biomeId = "minecraft:plains";
+    flatCfg.layersInfo = {FlatLayerInfo{1, "minecraft:bedrock", {}}};
+    FlatLevelSource flatGen(flatCfg, 0, 64, &reg);
+    flatGen.setGenerateStructuresEnabled(false);
+    ProtoChunk flatCenter(ChunkTicketPos{0, 0}, 0, 64, "minecraft:plains");
+    flatCenter.setPersistedStatus(ChunkStatusId::StructureStarts);
+    std::vector<BaseChunk *> flatGrid = grid;
+    flatGrid[static_cast<std::size_t>(kRadius * kStride + kRadius)] = &flatCenter;
+    WorldGenRegion flatRefRegion(refStep, flatCenter, flatGrid, kRadius, 123LL);
+    executeChunkGenerationStep(flatGen, flatRefRegion, flatCenter,
+                               ChunkStatusId::StructureReferences, 123LL);
+    const ChunkStructureData *flatSd = findChunkStructureData(flatCenter);
+    assert(flatSd != nullptr && flatSd->referencesPopulated);
+    auto itFlatRef = flatSd->references.find("minecraft:desert_pyramid");
+    assert(itFlatRef != flatSd->references.end() &&
+           std::find(itFlatRef->second.begin(), itFlatRef->second.end(),
+                     ChunkTicketPos{2, 0}) != itFlatRef->second.end());
+  }
+
+  // 2. S4A-P1-3: NoiseBasedChunkGenerator::getBaseColumn & setBaseColumnOverride
+  {
+    NoiseGeneratorSettings settings =
+        makeSyntheticNoiseSettings(-64, 128, -100, false, false);
+    settings.noiseRouter.finalDensity =
+        density_functions::yClampedGradient(-64, 64, 1.0, -1.0);
+    auto biomes = std::make_shared<FixedBiomeSource>("minecraft:plains");
+    NoiseBasedChunkGenerator gen(reg, settings, biomes, -64, 128);
+
+    const std::vector<BlockState> noiseCol = gen.getBaseColumn(0, 0, 7LL);
+    assert(noiseCol.size() == 128);
+    assert(noiseCol[0].is(Blocks::STONE));
+    assert(noiseCol[127].isAir());
+
+    gen.setBaseColumnOverride([](int, int) {
+      std::vector<BlockState> col(128, Blocks::AIR.defaultState());
+      col[0] = Blocks::BEDROCK.defaultState();
+      col[1] = Blocks::GRASS_BLOCK.defaultState();
+      return col;
+    });
+    const std::vector<BlockState> flatCol = gen.getBaseColumn(5, -3, 7LL);
+    assert(flatCol.size() == 128);
+    assert(flatCol[0].is(Blocks::BEDROCK));
+    assert(flatCol[1].is(Blocks::GRASS_BLOCK));
+    assert(flatCol[2].isAir());
+
+    gen.setBaseColumnOverride({});
+    assert(gen.getBaseColumn(0, 0, 7LL)[0].is(Blocks::STONE));
+  }
+
+  // 3. Track 4-A P1: Carver top margin == 0 during below-zero retrogen
+  //    & carver reseeding preserves spare Gaussian (`WorldgenRandom::legacy`).
+  {
+    TempDir tmp(scratchRoot, "r2_carver_retrogen_rng");
+    writeText(tmp.path / "configured_carver" / "top_cave.json", R"json({
+      "type": "minecraft:cave",
+      "config": {
+        "probability": 1.0,
+        "y": { "type": "minecraft:uniform", "min_inclusive": { "absolute": -4 }, "max_inclusive": { "absolute": -2 } },
+        "yScale": 1.0,
+        "lava_level": { "above_bottom": 0 },
+        "replaceable": "#minecraft:overworld_carver_replaceables",
+        "horizontal_radius_multiplier": {
+          "type": "minecraft:clamped_normal",
+          "value": { "mean": 2.0, "deviation": 0.25, "min": 1.5, "max": 2.5 }
+        },
+        "vertical_radius_multiplier": 2.0,
+        "floor_level": -1.0
+      }
+    })json");
+    writeText(tmp.path / "biome" / "carve_test.json", R"json({
+      "temperature": 0.8,
+      "downfall": 0.4,
+      "has_precipitation": true,
+      "spawners": {},
+      "spawn_costs": {},
+      "carvers": ["minecraft:top_cave"],
+      "features": []
+    })json");
+
+    WorldgenRegistries carverReg = WorldgenRegistries::loadFromDirectory(tmp.path);
+    NoiseGeneratorSettings settings =
+        makeSyntheticNoiseSettings(-64, 128, -100, false, false);
+    settings.noiseRouter.finalDensity = density_functions::constant(1.0);
+    auto biomes = std::make_shared<FixedBiomeSource>("minecraft:carve_test");
+    NoiseBasedChunkGenerator gen(carverReg, settings, biomes, -64, 128);
+
+    const ChunkStep &carveStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Carvers);
+    ProtoChunk upgrading(ChunkTicketPos{0, 0}, -64, 128, "minecraft:carve_test");
+    BelowZeroRetrogen bzr;
+    bzr.targetStatus = ChunkStatusId::Full;
+    upgrading.setBelowZeroRetrogen(bzr);
+    upgrading.setPersistedStatus(ChunkStatusId::Surface);
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = -64; y < 32; ++y) {
+          upgrading.setBlockState(lx, y, lz, Blocks::STONE.defaultState());
+        }
+      }
+    }
+    std::vector<BaseChunk *> grid(17 * 17, nullptr);
+    grid[8 * 17 + 8] = &upgrading;
+    WorldGenRegion region(carveStep, upgrading, grid, 8, 42LL);
+    gen.applyCarvers(region, upgrading, 42LL);
+
+    int carvedInTop7 = 0;
+    int carvedAtOrAboveZero = 0;
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = -7; y <= -1; ++y) {
+          if (!upgrading.getBlockState(lx, y, lz).is(Blocks::STONE))
+            ++carvedInTop7;
+        }
+        for (int y = 0; y < 32; ++y) {
+          if (!upgrading.getBlockState(lx, y, lz).is(Blocks::STONE))
+            ++carvedAtOrAboveZero;
+        }
+      }
+    }
+    // Without the fix (top margin 7), Y = -7..-1 was completely clipped out.
+    assert(carvedInTop7 > 0);
+    // Above-zero legacy terrain must remain untouched during below-zero retrogen.
+    assert(carvedAtOrAboveZero == 0);
+
+    // Verify `WorldgenRandom::legacy(0)` preserves spare Gaussian across
+    // `setLargeFeatureSeed`, unlike bare `LegacyRandomSource`.
+    WorldgenRandom wg = WorldgenRandom::legacy(0);
+    LegacyRandomSource refPair(0);
+    LegacyRandomSource bare(0);
+    const double g0Wg = wg.nextGaussian();
+    const double g0Ref = refPair.nextGaussian();
+    const double g0Bare = bare.nextGaussian();
+    assert(g0Wg == g0Ref && g0Wg == g0Bare);
+    const double expectedSpare = refPair.nextGaussian();
+    worldgen_random::setLargeFeatureSeed(wg, 777LL, 3, -5);
+    worldgen_random::setLargeFeatureSeed(bare, 777LL, 3, -5);
+    assert(wg.nextGaussian() == expectedSpare);
+    assert(bare.nextGaussian() != expectedSpare);
+  }
+
+  // 4. Track 4-A P1: BlendingData density keeps Java signed remainder for
+  //    negative surface heights (`(height + 0.5) % 8.0`).
+  {
+    const ChunkStep &noiseStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Noise);
+    auto oldChunk = std::make_unique<ProtoChunk>(ChunkTicketPos{-1, 0}, -64,
+                                                 128, "minecraft:plains");
+    oldChunk->setPersistedStatus(ChunkStatusId::Full);
+    // Old chunk surface at y = -5 (negative height).
+    for (int lx = 0; lx < 16; ++lx) {
+      for (int lz = 0; lz < 16; ++lz) {
+        for (int y = -64; y <= -5; ++y) {
+          oldChunk->setBlockState(-16 + lx, y, lz, Blocks::STONE.defaultState());
+        }
+      }
+    }
+    auto rawBd = std::make_shared<BlendingData>(-4, 8);
+    oldChunk->setBlendingDataRaw(std::move(rawBd));
+
+    auto newChunk = std::make_unique<ProtoChunk>(ChunkTicketPos{0, 0}, -64, 128,
+                                                 "minecraft:plains");
+    newChunk->setPersistedStatus(ChunkStatusId::Biomes);
+
+    constexpr int kRadius = 8;
+    constexpr int kStride = kRadius * 2 + 1;
+    std::vector<BaseChunk *> grid(static_cast<std::size_t>(kStride * kStride), nullptr);
+    grid[static_cast<std::size_t>(kRadius * kStride + kRadius)] = newChunk.get();
+    grid[static_cast<std::size_t>(kRadius * kStride + (kRadius - 1))] = oldChunk.get();
+
+    NoiseGeneratorSettings settings =
+        makeSyntheticNoiseSettings(-64, 128, -100, false, false);
+    settings.noiseRouter.finalDensity =
+        density_functions::blendDensity(density_functions::constant(-0.1));
+    auto biomes = std::make_shared<FixedBiomeSource>("minecraft:plains");
+    NoiseBasedChunkGenerator gen(reg, settings, biomes, -64, 128);
+    WorldGenRegion region(noiseStep, *newChunk, grid, kRadius, 11LL);
+    gen.fillFromNoise(region, *newChunk, 11LL);
+
+    // At y = -5, Java `(-5 + 0.5) % 8.0 = -4.5` yields positive density (+11.11)
+    // in the surface+1 cell (y = 0), producing STONE at the seam (0, 0, 0).
+    // (Adding +8.0 to mod yielded -4.0 density -> AIR.)
+    assert(newChunk->getBlockState(0, 0, 0).is(Blocks::STONE));
+  }
+
+  // 5. Track 4-A P1: Holder-set `#tag` resolution for checkerboard `biomes`
+  //    and superflat `structure_overrides`.
+  {
+    const nbt::Tag cbTag = compoundTag({
+        {"type", nbt::Tag::makeString("minecraft:checkerboard")},
+        {"biomes", nbt::Tag::makeString("#is_forest")},
+        {"scale", nbt::Tag::makeInt(0)},
+    });
+    const auto bsSpec = parseBiomeSourceCompound(cbTag);
+    assert(bsSpec.has_value());
+    assert(bsSpec->checkerboardBiomes.size() == 1);
+    assert(bsSpec->checkerboardBiomes[0] == "#minecraft:is_forest");
+
+    LevelStemGeneratorSpec genSpec;
+    genSpec.type = "minecraft:noise";
+    genSpec.noiseSettingsId = "minecraft:overworld";
+    genSpec.biomeSource = *bsSpec;
+    auto created = createChunkGenerator(&reg, "minecraft:overworld",
+                                        overworldDimensionType(), genSpec, false);
+    assert(created != nullptr);
+    auto *noiseGen = dynamic_cast<NoiseBasedChunkGenerator *>(created.get());
+    assert(noiseGen != nullptr);
+    const auto *forestTag = reg.findBiomeTag("#minecraft:is_forest");
+    assert(forestTag != nullptr && !forestTag->empty());
+    ClimateSampler sampler{};
+    for (int qx = 0; qx < 8; ++qx) {
+      const std::string_view b =
+          noiseGen->biomeSource().getNoiseBiome(qx << 2, 0, 0, sampler);
+      assert(b != "#minecraft:is_forest");
+      assert(std::find(forestTag->begin(), forestTag->end(), b) !=
+             forestTag->end());
+    }
+
+    // Unknown biome tag in checkerboard must NOT be treated as a literal biome.
+    LevelStemGeneratorSpec badSpec = genSpec;
+    badSpec.biomeSource->checkerboardBiomes = {"#minecraft:nonexistent_tag"};
+    assert(createChunkGenerator(&reg, "minecraft:overworld",
+                                overworldDimensionType(), badSpec, false) ==
+           nullptr);
+
+    // Superflat `structure_overrides` with `#tag` holder set.
+    TempDir tmp(scratchRoot, "r2_flat_struct_override_tag");
+    writeText(tmp.path / "biome" / "plains.json", R"json({
+      "temperature": 0.8, "downfall": 0.4, "has_precipitation": true,
+      "spawners": {}, "spawn_costs": {}, "carvers": [], "features": []
+    })json");
+    writeText(tmp.path / "structure" / "test_treasure.json", R"json({
+      "type": "minecraft:buried_treasure",
+      "biomes": "minecraft:plains",
+      "spawn_overrides": {},
+      "step": "underground_structures"
+    })json");
+    writeText(tmp.path / "structure_set" / "test_treasures.json", R"json({
+      "placement": {
+        "type": "minecraft:random_spread",
+        "frequency": 1.0,
+        "salt": 123,
+        "separation": 0,
+        "spacing": 1
+      },
+      "structures": [
+        { "structure": "minecraft:test_treasure", "weight": 1 }
+      ]
+    })json");
+    writeText(tmp.path / "data" / "custom" / "tags" / "worldgen" /
+                  "structure_set" / "flat_sets.json",
+              R"json({ "values": ["minecraft:test_treasures"] })json");
+    writeText(tmp.path / "noise_settings" / "overworld.json", R"json({
+      "aquifers_enabled": false,
+      "default_block": { "Name": "minecraft:stone" },
+      "default_fluid": { "Name": "minecraft:water" },
+      "disable_mob_generation": false,
+      "legacy_random_source": false,
+      "noise": { "height": 64, "min_y": 0, "size_horizontal": 1, "size_vertical": 2 },
+      "noise_router": {
+        "barrier": 0.0, "continents": 0.0, "depth": 0.0, "erosion": 0.0,
+        "final_density": 0.0, "fluid_level_floodedness": 0.0,
+        "fluid_level_spread": 0.0, "lava": 0.0, "preliminary_surface_level": 0.0,
+        "ridges": 0.0, "temperature": 0.0, "vegetation": 0.0,
+        "vein_gap": 0.0, "vein_ridged": 0.0, "vein_toggle": 0.0
+      },
+      "ore_veins_enabled": false,
+      "sea_level": 0,
+      "spawn_target": [],
+      "surface_rule": { "type": "minecraft:sequence", "sequence": [] }
+    })json");
+
+    WorldgenRegistries flatReg = WorldgenRegistries::loadFromDirectory(tmp.path);
+    auto makeFlatTag = [](const char *overrideStr) {
+      return compoundTag({
+          {"type", nbt::Tag::makeString("minecraft:flat")},
+          {"settings",
+           compoundTag({
+               {"biome", nbt::Tag::makeString("minecraft:plains")},
+               {"layers",
+                nbt::Tag::makeList(
+                    10,
+                    {compoundTag({{"block", nbt::Tag::makeString("minecraft:stone")},
+                                  {"height", nbt::Tag::makeInt(4)}})})},
+               {"structure_overrides", nbt::Tag::makeString(overrideStr)},
+           })},
+      });
+    };
+
+    const auto flatSpecOpt = parseGeneratorCompound(makeFlatTag("#custom:flat_sets"));
+    assert(flatSpecOpt.has_value() && flatSpecOpt->flatSettings.has_value());
+    assert(flatSpecOpt->flatSettings->structureOverrides.has_value());
+    assert((*flatSpecOpt->flatSettings->structureOverrides)[0] ==
+           "#custom:flat_sets");
+
+    auto flatWithTag = createChunkGenerator(&flatReg, "minecraft:overworld",
+                                            overworldDimensionType(),
+                                            *flatSpecOpt, true);
+    assert(flatWithTag != nullptr);
+    ProtoChunk flatChunk(ChunkTicketPos{0, 0}, 0, 64, "minecraft:plains");
+    flatWithTag->createStructures(flatChunk, 42LL);
+    const ChunkStructureData *tagSd = findChunkStructureData(flatChunk);
+    assert(tagSd != nullptr &&
+           tagSd->starts.contains("minecraft:test_treasure"));
+
+    // Unresolved `#tag` in structure_overrides must yield zero structures.
+    const auto missingSpecOpt =
+        parseGeneratorCompound(makeFlatTag("#custom:no_such_set_tag"));
+    assert(missingSpecOpt.has_value());
+    auto flatMissing = createChunkGenerator(&flatReg, "minecraft:overworld",
+                                            overworldDimensionType(),
+                                            *missingSpecOpt, true);
+    assert(flatMissing != nullptr);
+    ProtoChunk flatEmptyChunk(ChunkTicketPos{0, 0}, 0, 64, "minecraft:plains");
+    flatMissing->createStructures(flatEmptyChunk, 42LL);
+    const ChunkStructureData *emptySd = findChunkStructureData(flatEmptyChunk);
+    assert(emptySd == nullptr || emptySd->starts.empty());
+  }
+
+  // 6. Track 4-A P2: ProtoChunk retains carving mask through Features..Spawn
+  //    and releases it only at Full promotion.
+  {
+    struct NoopGen final : ChunkGenerator {
+      int minY() const noexcept override { return 0; }
+      int height() const noexcept override { return 64; }
+    };
+    NoopGen gen;
+    ProtoChunk proto(ChunkTicketPos{0, 0}, 0, 64, "minecraft:plains");
+    proto.setPersistedStatus(ChunkStatusId::Carvers);
+    proto.getOrCreateCarvingMask().set(3, 20, 5);
+    std::vector<BaseChunk *> grid = {&proto};
+
+    for (ChunkStatusId st :
+         {ChunkStatusId::Features, ChunkStatusId::InitializeLight,
+          ChunkStatusId::Light, ChunkStatusId::Spawn}) {
+      const ChunkStep &step = ChunkPyramid::generationPyramid().getStepTo(st);
+      const int r = step.directDependencies().getRadius();
+      const int stride = r * 2 + 1;
+      std::vector<BaseChunk *> stepGrid(static_cast<std::size_t>(stride * stride),
+                                        nullptr);
+      stepGrid[static_cast<std::size_t>(r * stride + r)] = &proto;
+      WorldGenRegion region(step, proto, stepGrid, r, 1LL);
+      executeChunkGenerationStep(gen, region, proto, st, 1LL);
+      assert(proto.carvingMask() != nullptr);
+      assert(proto.carvingMask()->get(3, 20, 5));
+    }
+
+    const ChunkStep &fullStep =
+        ChunkPyramid::generationPyramid().getStepTo(ChunkStatusId::Full);
+    WorldGenRegion fullRegion(fullStep, proto, grid, 0, 1LL);
+    executeChunkGenerationStep(gen, fullRegion, proto, ChunkStatusId::Full, 1LL);
+    assert(proto.carvingMask() == nullptr);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2236,6 +2716,7 @@ int main(int argc, char **argv) {
   testCheckerboardScaleShiftSemantics();
   testSingleValueRangeConsumesRandomDraws();
   testProtoChunkReloadPreservesCaveAndVoidAir();
+  testBatchR2WorldgenFixes(reg, scratchRoot);
 
   std::cout << "batch1_worldgen_fixes_test passed\n";
   return 0;

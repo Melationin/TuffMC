@@ -1593,10 +1593,13 @@ bool Session::trySleepInBed(Pos bedPos) {
   const bool spawnChanged =
       !playerEntity_->respawnPos || *playerEntity_->respawnPos != bedPos ||
       playerEntity_->respawnDimensionId != currentDimensionId_;
+  // Matches 26.1 ServerPlayer.startSleepInBed (ServerPlayer.java:1190):
+  // saves the player's current yaw and pitch with forced = false.
   playerEntity_->respawnPos = bedPos;
   playerEntity_->respawnDimensionId = currentDimensionId_;
   playerEntity_->respawnYaw = yaw_;
-  playerEntity_->respawnPitch = 0.0f;
+  playerEntity_->respawnPitch = pitch_;
+  playerEntity_->respawnForced = false;
   if (spawnChanged) {
     Writer chat;
     nbtTranslate(chat, "block.minecraft.set_spawn", {});

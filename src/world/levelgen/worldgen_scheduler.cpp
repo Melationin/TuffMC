@@ -1392,7 +1392,10 @@ void WorldGenScheduler::onLightStageDone(
             proto->setLitLightIdentity(serviceId, lifecycleEpoch, lightGen);
           applyLightSnapshotsToProtoChunk(*proto, blockSnap.get(), skySnap.get());
           proto->setLightCorrect(true);
-          proto->setPersistedStatus(ChunkStatusId::Light);
+          if (static_cast<int>(proto->persistedStatus()) <
+              static_cast<int>(ChunkStatusId::Light)) {
+            proto->setPersistedStatus(ChunkStatusId::Light);
+          }
           stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
           gen.currentStage = kLightStage;
           waiters = std::move(gen.waitersByStage[kLightStage]);
@@ -1463,12 +1466,30 @@ void WorldGenScheduler::onLightStageDone(
 void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextStage,
                                        const ChunkPyramid &pyramid, bool loadingPath,
                                        int waitRadius, std::uint8_t writeRadius) {
-  (void)loadingPath;
   auto centerShared = holder.chunkShared();
   if (!centerShared || !centerShared->isProtoChunk()) return;
   centerShared->addGenerationUser();
   struct Guard { BaseChunk *c; ~Guard() { c->releaseGenerationUser(); } } centerGuard{centerShared.get()};
   auto *proto = static_cast<ProtoChunk *>(centerShared.get());
+  if (loadingPath && nextStage == ChunkStatusId::Spawn) {
+    // 对齐 Java 26.1 `ChunkGenerationTask.java:138-145` 与 `ChunkPyramid.LOADING_PYRAMID` (line 52)：
+    // 已持久化到 SPAWN（或更高）的区块在重光照后经过 SPAWN 阶段为空操作，
+    // 绝不重跑 `spawnOriginalMobs` 造成初始生成生物重复。
+    std::uint8_t initialPersisted = 0;
+    {
+      auto &gen = holder.ensureGenState();
+      std::lock_guard<std::mutex> lock(gen.mtx);
+      initialPersisted = gen.initialPersistedStage;
+    }
+    if (static_cast<std::uint8_t>(nextStage) <= initialPersisted) {
+      proto->flushDirtyHeightmaps();
+      if (static_cast<int>(proto->persistedStatus()) <
+          static_cast<int>(nextStage)) {
+        proto->setPersistedStatus(nextStage);
+      }
+      return;
+    }
+  }
   const ChunkStep &step = pyramid.getStepTo(nextStage);
   const int radius = step.directDependencies().getRadius(), stride = radius * 2 + 1;
   const int populateRadius = std::min(radius, std::max(waitRadius, static_cast<int>(writeRadius)));
@@ -1524,7 +1545,8 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
       std::shared_ptr<BaseChunk> nc;
       if (auto existing = findHolder(nPos)) {
         nc = existing->chunkShared();
-      } else if (probeDisk && diskStore_ != nullptr) {
+      }
+      if (!nc && probeDisk && diskStore_ != nullptr) {
         const StoreReadResult raw = diskStore_->readChunk(nPos);
         if (raw.status == StoreReadStatus::Found) {
           std::string err;
@@ -1586,7 +1608,8 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
         std::shared_ptr<BaseChunk> nc;
         if (auto existing = findHolder(nPos)) {
           nc = existing->chunkShared();
-        } else if (diskStore_ != nullptr && readyQueue_) {
+        }
+        if (!nc && diskStore_ != nullptr && readyQueue_) {
           const std::uint64_t key = packChunkKey(nPos.x, nPos.z);
           std::shared_ptr<ProtoChunk> cached;
           if (readyQueue_->lookupBlendingProbe(key, cached)) {

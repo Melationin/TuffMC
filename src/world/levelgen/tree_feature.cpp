@@ -1938,7 +1938,9 @@ bool placeFallenTreeFeatureImpl(const ConfiguredFeature::FallenTreeConfig &cfg,
     regionSetBlockState(region, pos.x, pos.y, pos.z, st, 3);
     return pos;
   };
-  // Matches Java 26.1 `FallenTreeFeature.isOverSolidGround` (`isFaceSturdy(..., Direction.UP)` -> `SupportType.FULL`).
+  // Matches Java 26.1 `FallenTreeFeature.isOverSolidGround`
+  // (`isFaceSturdy(..., Direction.UP)` -> `SupportType.FULL` using `getBlockSupportShape`,
+  // including 8-layer `minecraft:snow`).
   auto isOverSolid = [&](Pos p) {
     return blockMatchesFaceSturdyUp(
         regionGetBlockState(region, p.x, p.y - 1, p.z));

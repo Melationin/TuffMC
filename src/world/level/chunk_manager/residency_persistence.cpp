@@ -1225,6 +1225,28 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
       }
     }
 
+    static constexpr std::array<HeightmapType, 4> kFinalHeightmaps = {
+        HeightmapType::WorldSurface,
+        HeightmapType::OceanFloor,
+        HeightmapType::MotionBlocking,
+        HeightmapType::MotionBlockingNoLeaves,
+    };
+    auto snapshotResidentHeightmaps = [&]() {
+      std::vector<std::pair<std::string, std::vector<std::uint64_t>>> out;
+      if (!worldChunk)
+        return out;
+      out.reserve(kFinalHeightmaps.size());
+      for (HeightmapType hmType : kFinalHeightmaps) {
+        if (const Heightmap *hm = worldChunk->heightmaps.find(hmType)) {
+          const auto raw = hm->rawData();
+          out.emplace_back(
+              std::string(heightmapSerializationKey(hmType)),
+              std::vector<std::uint64_t>(raw.begin(), raw.end()));
+        }
+      }
+      return out;
+    };
+
     if (chunk.directEncode) {
       if (!worldChunk) {
         errors_[position] = "resident direct-encode chunk is missing from World";
@@ -1243,21 +1265,7 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         snap->blockSections.push_back(worldChunk->sections[i].blocks.clone());
         snap->biomeSections.push_back(worldChunk->biomeSections[i].clone());
       }
-      static constexpr std::array<HeightmapType, 4> kFinalHeightmaps = {
-          HeightmapType::WorldSurface,
-          HeightmapType::OceanFloor,
-          HeightmapType::MotionBlocking,
-          HeightmapType::MotionBlockingNoLeaves,
-      };
-      snap->heightmaps.reserve(kFinalHeightmaps.size());
-      for (HeightmapType hmType : kFinalHeightmaps) {
-        if (const Heightmap *hm = worldChunk->heightmaps.find(hmType)) {
-          const auto raw = hm->rawData();
-          snap->heightmaps.emplace_back(
-              std::string(heightmapSerializationKey(hmType)),
-              std::vector<std::uint64_t>(raw.begin(), raw.end()));
-        }
-      }
+      snap->heightmaps = snapshotResidentHeightmaps();
       if (const auto *sdata = worldgen::findChunkStructureData(*worldChunk);
           sdata && (!sdata->starts.empty() || !sdata->references.empty())) {
         snap->structuresTag =
@@ -1269,6 +1277,12 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
       if (!chunk.pendingEdits.empty())
         editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
       payload.edits = editPatch;
+      // Matches 26.1 LevelChunk + SerializableChunkData.java:378-385:
+      // serialize the 4 live resident heightmaps on incremental template-patched saves
+      // instead of leaving Heightmaps cleared after block edits.
+      auto residentHeightmaps = snapshotResidentHeightmaps();
+      if (!residentHeightmaps.empty())
+        payload.heightmaps = std::move(residentHeightmaps);
     }
 
     const ChunkTickSnapshot tickSnapshot =

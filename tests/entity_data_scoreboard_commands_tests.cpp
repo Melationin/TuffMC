@@ -10,7 +10,9 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
@@ -499,6 +501,54 @@ void testFunctionsAndSchedule(const Dispatcher &d) {
   require(world.scoreboard().getPlayerScoreInfo("#tick", "counter")->value ==
               15,
           "cleared schedule must not fire");
+
+  // Java 26.1 ScheduleCommand.schedule (ScheduleCommand.java:107):
+  // return value is Math.floorMod(tickTime, Integer.MAX_VALUE), so 2147483647 -> 0.
+  world.setGameTime(2147483646LL);
+  require(d.run("schedule function test:inc 1t", src, ctx) == 0,
+          "schedule return value at triggerTick == INT_MAX wraps to 0 via floorMod");
+  require(d.run("schedule function test:inc 2t", src, ctx) == 1,
+          "schedule return value at triggerTick == INT_MAX + 1 wraps to 1 via floorMod");
+  require(d.run("schedule clear test:inc", src, ctx) == 1,
+          "clear floorMod test schedule");
+
+  // Track 4-C P1: /spawnpoint sets respawnForced=true with yaw & pitch;
+  // respawn anchor interaction resets yaw=0, pitch=0, respawnForced=false.
+  {
+    World nether(netherDimensionType(), 100000, "minecraft:the_nether");
+    nether.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(nether, Vec3{4.5, 65.0, 4.5},
+                                                 "RespawnTester");
+    nether.addEntity(player);
+    Context nctx;
+    nctx.world = &nether;
+    nctx.scoreboard = &nether.scoreboard();
+    Source nsrc = makeAdminSource(nether, player.get());
+    require(d.run("spawnpoint RespawnTester 4 65 4 90 35", nsrc, nctx) == 1,
+            "/spawnpoint with rotation succeeded");
+    require(player->respawnPos == std::optional<Pos>{Pos{4, 65, 4}} &&
+                player->respawnDimensionId == "minecraft:the_nether" &&
+                std::abs(player->respawnYaw - 90.0f) < 1e-4f &&
+                std::abs(player->respawnPitch - 35.0f) < 1e-4f &&
+                player->respawnForced,
+            "/spawnpoint records pos, dimension, yaw, pitch, and respawnForced=true");
+
+    const Pos anchorPos{6, 65, 6};
+    const BlockState chargedAnchor =
+        Blocks::RESPAWN_ANCHOR.defaultState().with(PropertyKind::Charges, 2);
+    nether.setBlock(anchorPos, chargedAnchor, 3);
+    BlockUseContext useCtx;
+    useCtx.sourceEntity = player.get();
+    require(chargedAnchor.block().useWithoutItem(nether, anchorPos, chargedAnchor,
+                                                 useCtx),
+            "charged respawn anchor useWithoutItem succeeds in Nether");
+    require(player->respawnPos == std::optional<Pos>{anchorPos} &&
+                player->respawnDimensionId == "minecraft:the_nether" &&
+                std::abs(player->respawnYaw - 0.0f) < 1e-4f &&
+                std::abs(player->respawnPitch - 0.0f) < 1e-4f &&
+                !player->respawnForced,
+            "respawn anchor sets yaw=0, pitch=0, respawnForced=false without retaining prior pitch");
+  }
 }
 
 void testTitleTellrawSpreadAndAdvancements(const Dispatcher &d) {
@@ -610,6 +660,10 @@ void testProtocolSessionSyncAndPackets(const std::filesystem::path &protocolDir)
   world.loadChunk(0, 0);
   world.loadChunk(1, 0);
   world.loadChunk(0, 1);
+  World netherWorld(netherDimensionType(), 100000, "minecraft:the_nether");
+  netherWorld.loadChunk(0, 0);
+  DimensionStem netherStem{"minecraft:the_nether", "minecraft:the_nether",
+                           netherDimensionType()};
 
   net::ProtocolData data(protocolDir);
   net::ServerOptions opts;
@@ -714,6 +768,151 @@ void testProtocolSessionSyncAndPackets(const std::filesystem::path &protocolDir)
   // Full command tree wire encoding validation
   const net::Bytes treeBytes = net::encodeCommandTree(d.root());
   require(!treeBytes.empty(), "encodeCommandTree must produce non-empty bytes");
+
+  // S4C-P1-5: Spectator (noPhysics) crosses world border without network clamp/teleport,
+  // while non-spectator movement across border is clamped back inside.
+  {
+    auto ackTeleport = [&](int tpId) {
+      net::Writer ack;
+      ack.varInt(tpId);
+      pushPacket(data.packet("play", "serverbound", "accept_teleportation"), ack);
+    };
+    auto sendMovePos = [&](double x, double y, double z) {
+      net::Writer mv;
+      mv.f64(x);
+      mv.f64(y);
+      mv.f64(z);
+      mv.u8(0);
+      pushPacket(data.packet("play", "serverbound", "move_player_pos"), mv);
+    };
+    ackTeleport(1); // confirm initial join teleport
+    world.worldBorder().setCenter(8.5, 8.5);
+    world.worldBorder().setSize(10.0); // [3.5, 13.5]
+
+    session.setGameMode(0);
+    (void)session.takeOutput();
+    sendMovePos(20.0, 65.0, 8.5);
+    require(sp->position.x <= 13.51,
+            "non-spectator crossing border is clamped inside border");
+    const auto clampedOut = session.takeOutput();
+    bool sawTeleportClamp = false;
+    for (net::Bytes pkt : clampedOut) {
+      if (auto body = net::popFrame(pkt)) {
+        net::Reader r(*body);
+        if (r.varInt() == data.playClientbound.playerPosition)
+          sawTeleportClamp = true;
+      }
+    }
+    require(sawTeleportClamp,
+            "non-spectator border clamp emits player_position teleport");
+    ackTeleport(2);
+
+    session.setGameMode(3); // spectator -> noPhysics = true
+    (void)session.takeOutput();
+    sendMovePos(20.0, 65.0, 8.5);
+    require(std::abs(sp->position.x - 20.0) < 1e-6,
+            "spectator (noPhysics) can cross world border without clamping");
+    const auto specOut = session.takeOutput();
+    bool sawSpecTeleport = false;
+    for (net::Bytes pkt : specOut) {
+      if (auto body = net::popFrame(pkt)) {
+        net::Reader r(*body);
+        if (r.varInt() == data.playClientbound.playerPosition)
+          sawSpecTeleport = true;
+      }
+    }
+    require(!sawSpecTeleport,
+            "spectator crossing world border emits no clamp teleport");
+    world.worldBorder().setSize(59999968.0);
+    session.setGameMode(0);
+    (void)session.takeOutput();
+  }
+
+  // Track 4-C P1: Session::performRespawn forced-spawn, bed facing/pitch=0,
+  // and world-spawn fallback dimension + yaw/pitch.
+  {
+    auto sendPerformRespawn = [&]() {
+      net::Writer cc;
+      cc.varInt(0);
+      pushPacket(data.packet("play", "serverbound", "client_command"), cc);
+    };
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.setBlock(Pos{x, 64, z}, Blocks::STONE.defaultState(), 0);
+
+    // 1) Forced /spawnpoint respawns in open 2-block space with saved yaw & pitch
+    //    even with no bed/anchor block present.
+    require(d.run("spawnpoint ProtoPlayer 6 65 6 45 20", src, ctx) == 1,
+            "/spawnpoint for forced respawn test");
+    sp->setHealth(0.0f);
+    sendPerformRespawn();
+    require(sp->isAlive() &&
+                std::abs(sp->position.x - 6.5) < 1e-4 &&
+                std::abs(sp->position.y - 65.1) < 1e-4 &&
+                std::abs(sp->position.z - 6.5) < 1e-4 &&
+                std::abs(sp->yaw - 45.0f) < 1e-4f &&
+                std::abs(sp->pitch - 20.0f) < 1e-4f,
+            "forced /spawnpoint respawns at saved pos/yaw/pitch without bed/anchor");
+
+    // 2) Bed respawn faces the bed with pitch = 0.0f (ignoring saved non-zero pitch).
+    const Pos bedPos{10, 65, 10};
+    const BlockState bedHead = Blocks::RED_BED.defaultState()
+                                   .with("facing", "north")
+                                   .with("part", "head");
+    const BlockState bedFoot = Blocks::RED_BED.defaultState()
+                                   .with("facing", "north")
+                                   .with("part", "foot");
+    world.setBlock(bedPos, bedHead, 0);
+    world.setBlock(Pos{10, 65, 11}, bedFoot, 0);
+    sp->respawnPos = bedPos;
+    sp->respawnDimensionId = "minecraft:overworld";
+    sp->respawnYaw = 123.0f;
+    sp->respawnPitch = 40.0f;
+    sp->respawnForced = false;
+    sp->setHealth(0.0f);
+    sendPerformRespawn();
+    require(sp->isAlive() && std::abs(sp->pitch - 0.0f) < 1e-4f,
+            "bed respawn resets pitch to 0.0f");
+    {
+      const Vec3 lookDir{10.5 - sp->position.x, 0.0, 10.5 - sp->position.z};
+      double expectedYaw = std::atan2(lookDir.z, lookDir.x) *
+                               (180.0 / 3.14159265358979323846) -
+                           90.0;
+      while (expectedYaw >= 180.0)
+        expectedYaw -= 360.0;
+      while (expectedYaw < -180.0)
+        expectedYaw += 360.0;
+      require(std::abs(sp->yaw - static_cast<float>(expectedYaw)) < 1e-2f,
+              "bed respawn yaw faces the bed block");
+    }
+
+    // 3) Fallback world spawn resolves worldSpawnDimension and applies worldSpawnYaw/Pitch.
+    netherWorld.setWorldSpawn(Pos{4, 70, 5});
+    netherWorld.setWorldSpawnDimension("minecraft:the_nether");
+    netherWorld.setWorldSpawnRotation(135.0f, -15.0f);
+    world.setWorldSpawnDimension("minecraft:the_nether");
+    session.setRespawnDimensionResolver(
+        [&](std::string_view dimId)
+            -> std::optional<net::Session::RespawnDimensionTarget> {
+          if (dimId == "minecraft:the_nether") {
+            return net::Session::RespawnDimensionTarget{&netherWorld,
+                                                        &netherStem, {}};
+          }
+          return std::nullopt;
+        });
+    sp->respawnPos.reset();
+    sp->respawnForced = false;
+    sp->setHealth(0.0f);
+    sendPerformRespawn();
+    require(session.currentDimensionId() == "minecraft:the_nether" &&
+                std::abs(sp->position.x - 4.5) < 1e-4 &&
+                std::abs(sp->position.y - 70.0) < 1e-4 &&
+                std::abs(sp->position.z - 5.5) < 1e-4 &&
+                std::abs(sp->yaw - 135.0f) < 1e-4f &&
+                std::abs(sp->pitch - (-15.0f)) < 1e-4f,
+            "fallback world respawn resolves worldSpawnDimension and applies worldSpawnYaw/Pitch");
+    session.setRespawnDimensionResolver({});
+  }
 }
 #endif
 

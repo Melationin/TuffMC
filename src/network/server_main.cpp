@@ -2194,7 +2194,7 @@ int runServer(int argc, char **argv) {
         try {
           playerDataStorage->save(
               c.playerUuidStr, *player, c.session->currentDimensionId(),
-              c.respawnForced,
+              player->respawnForced,
               c.loadedPlayerDoc ? &*c.loadedPlayerDoc : nullptr,
               recipeBookNbt ? &*recipeBookNbt : nullptr);
           if (forDisconnect)
@@ -2262,7 +2262,7 @@ int runServer(int argc, char **argv) {
           snap.uuidStr = c.playerUuidStr;
           snap.playerSnapshot = player;
           snap.dimensionId = c.session->currentDimensionId();
-          snap.respawnForced = c.respawnForced;
+          snap.respawnForced = player->respawnForced;
           snap.existingDoc = c.loadedPlayerDoc;
           snap.recipeBookNbt = std::move(recipeBookNbt);
           snap.advancements = c.progression.advancements();
@@ -3045,15 +3045,18 @@ int runServer(int argc, char **argv) {
         defaultGameMode = mode;
     };
     commandContext.getDefaultGameMode = [&]() { return defaultGameMode; };
-    commandContext.setWorldSpawn = [&](Pos pos, float /*angle*/) {
+    commandContext.setWorldSpawn = [&](Pos pos, float angle) {
       options.spawn = {static_cast<double>(pos.x) + 0.5,
                        static_cast<double>(pos.y),
                        static_cast<double>(pos.z) + 0.5};
       if (worldSet) {
+        setWorldMetadataSpawn(worldSet->metadata(), pos, "minecraft:overworld",
+                              angle, 0.0f);
         worldSet->setWorldSpawn(pos, "minecraft:overworld");
         metadataDirty = true;
       } else {
         world.setWorldSpawn(pos);
+        world.setWorldSpawnRotation(angle, 0.0f);
       }
     };
     commandContext.weatherChanged = [&](int clearTime, int rainTime,
@@ -3566,6 +3569,7 @@ int runServer(int argc, char **argv) {
       if (loaded) {
         c.loadedPlayerDoc = std::move(loaded->rawDocument);
         c.respawnForced = loaded->respawnForced;
+        player->respawnForced = loaded->respawnForced;
         if (worldSet && loaded->dimension != c.session->currentDimensionId()) {
           if (DimensionLevel *targetLevel = worldSet->find(loaded->dimension);
               targetLevel && targetLevel->world) {
@@ -4162,6 +4166,23 @@ int runServer(int argc, char **argv) {
     std::uint64_t tickStepRevision = tickRate.stepRevision();
     auto nextTick =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    // Matches 26.1 MinecraftServer.computeNextAutosaveInterval (MinecraftServer.java:1064-1081):
+    // target 300.0 seconds at the active tick rate (or estimated sprint TPS), floored at 100 ticks.
+    auto computeNextAutosaveInterval = [&]() -> int {
+      double ticksPerSecond = static_cast<double>(tickRate.tickrate());
+      if (tickRate.isSprinting()) {
+        const std::int64_t estimatedTickTimeNanos =
+            std::max<std::int64_t>(0, commandContext.averageTickTimeNanos) + 1;
+        ticksPerSecond = 1.0e9 / static_cast<double>(estimatedTickTimeNanos);
+      }
+      if (!std::isfinite(ticksPerSecond) || ticksPerSecond <= 0.0)
+        ticksPerSecond = 20.0;
+      const double targetTicks = 300.0 * ticksPerSecond;
+      if (targetTicks >= static_cast<double>(std::numeric_limits<int>::max()))
+        return std::numeric_limits<int>::max();
+      return std::max(100, static_cast<int>(std::lround(targetTicks)));
+    };
+    int ticksUntilAutosave = computeNextAutosaveInterval();
     int ticks = 0;
     TickTimingWindow timingWindow;
     double totalTickMilliseconds = 0, maxTickMilliseconds = 0;
@@ -4543,6 +4564,13 @@ int runServer(int argc, char **argv) {
         if (stateChanged && !tickRate.isSprinting() &&
             nextTick - now > targetInterval)
           nextTick = now + targetInterval;
+        if (stateChanged) {
+          // Matches 26.1 MinecraftServer.onTickRateChanged (MinecraftServer.java:1077-1082):
+          // shorten remaining autosave countdown whenever a lower tick rate reduces the interval.
+          const int newAutosaveInterval = computeNextAutosaveInterval();
+          if (newAutosaveInterval < ticksUntilAutosave)
+            ticksUntilAutosave = newAutosaveInterval;
+        }
         for (auto &c : connections)
           if (isConnectionActive(*c)) {
             if (stateChanged)
@@ -4658,10 +4686,13 @@ int runServer(int argc, char **argv) {
             }
             flushIfBurst(c);
           }
-        // Matches 26.1 MinecraftServer.autoSave (MinecraftServer.java:1048-1056):
-        // periodic autosave runs even under /save-off so player data, metadata,
-        // and POI flushes persist while terrain writes obey level.noSave.
-        if (ticks > 0 && (ticks % 6000) == 0) {
+        // Matches 26.1 MinecraftServer.tickServer / autoSave (MinecraftServer.java:1019-1022,
+        // 1048-1056, 1064-1081): periodic autosave counts down ticksUntilAutosave, resets
+        // from computeNextAutosaveInterval(), and runs even under /save-off so player data,
+        // metadata, and POI flushes persist while terrain writes obey level.noSave.
+        --ticksUntilAutosave;
+        if (ticksUntilAutosave <= 0) {
+          ticksUntilAutosave = computeNextAutosaveInterval();
           saveAllWorldAndPlayerData(false, false);
         }
         if (tickRate.runsNormally()) {
