@@ -10,6 +10,7 @@
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/raid.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -1423,6 +1424,11 @@ std::shared_ptr<Villager> ZombieVillager::finishConversion(World &world) {
   villager->refreshBrain(world);
 
   if (conversionStarter_.has_value()) {
+    if (world.observers().curedZombieVillagerObserver) {
+      world.observers().curedZombieVillagerObserver(
+          *conversionStarter_, "minecraft:zombie_villager",
+          "minecraft:villager");
+    }
     for (Entity *e : world.players()) {
       auto *sp = dynamic_cast<ServerPlayer *>(e);
       if (sp != nullptr && sp->uuid == *conversionStarter_) {

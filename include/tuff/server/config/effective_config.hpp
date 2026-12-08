@@ -155,6 +155,12 @@ struct EffectiveConfig {
   std::vector<std::string> cliOverrideNames;
   std::vector<std::string> warnings;
 
+  /// 解析最终生效的看门狗单刻超时阈值（毫秒）：
+  /// - `watchdog.max_tick_time_ms < 0` 强制关闭（返回 0）
+  /// - `watchdog.max_tick_time_ms > 0` 覆盖 `server.properties` 的 `max-tick-time`
+  /// - `watchdog.max_tick_time_ms == 0` 跟随 `server.properties` 的 `max-tick-time`（<= 0 时关闭）
+  std::int64_t effectiveWatchdogMaxTickTimeMs() const noexcept;
+
   /// 将受管配置重建为 `ServerProperties`（用于运行时读取，CLI/env 覆盖不自动回写磁盘）。
   tuff::net::ServerProperties toServerProperties(
       const std::optional<tuff::net::ServerProperties> &base = std::nullopt) const;

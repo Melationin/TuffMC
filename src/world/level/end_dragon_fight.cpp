@@ -324,11 +324,25 @@ bool EndDragonFight::isArenaLoaded(const World &world) const {
     return true;
   const int chunkX = origin_.x >> 4;
   const int chunkZ = origin_.z >> 4;
+  // Matches Java 26.1 EnderDragonFight.isArenaLoaded (EnderDragonFight.java:355-375):
+  // verify outer row z = chunkZ + 8 across x in [chunkX - 8, chunkX + 8] has
+  // FULL chunk residency and BLOCK_TICKING status, plus central 3x3 entity readiness.
+  const int outerZ = chunkZ + kArenaSizeChunks;
   for (int x = chunkX - kArenaSizeChunks; x <= chunkX + kArenaSizeChunks; ++x) {
-    for (int z = chunkZ - kArenaSizeChunks; z <= chunkZ + kArenaSizeChunks;
-         ++z) {
-      if (!world.isChunkLoaded(x, z))
-        return false;
+    if (!world.isChunkLoaded(x, outerZ))
+      return false;
+    if (world.observers().blockEventPositionReady &&
+        !world.observers().blockEventPositionReady(
+            Pos{x << 4, origin_.y, outerZ << 4})) {
+      return false;
+    }
+  }
+  if (world.observers().chunkEntitiesLoaded) {
+    for (int cx = chunkX - 1; cx <= chunkX + 1; ++cx) {
+      for (int cz = chunkZ - 1; cz <= chunkZ + 1; ++cz) {
+        if (!world.observers().chunkEntitiesLoaded(cx, cz))
+          return false;
+      }
     }
   }
   return true;
@@ -394,7 +408,41 @@ bool EndDragonFight::matchesExitPortalPattern(const World &world,
   return true;
 }
 
-bool EndDragonFight::findExitPortal(World &world) {
+std::optional<Pos> EndDragonFight::findExitPortalCenter(World &world) {
+  // Matches Java 26.1 EnderDragonFight.findExitPortal (EnderDragonFight.java:313-352):
+  // 1) Scan loaded arena chunks [-8..8] around chunkOrigin for EndPortal block
+  //    entities and locate any surrounding exit portal podium pattern.
+  const int chunkOriginX = origin_.x >> 4;
+  const int chunkOriginZ = origin_.z >> 4;
+  for (int cx = chunkOriginX - kArenaSizeChunks;
+       cx <= chunkOriginX + kArenaSizeChunks; ++cx) {
+    for (int cz = chunkOriginZ - kArenaSizeChunks;
+         cz <= chunkOriginZ + kArenaSizeChunks; ++cz) {
+      const WorldChunk *chunk = world.chunkMap().findWorldChunk(cx, cz);
+      if (!chunk || !chunk->loaded)
+        continue;
+      for (const auto &[posKey, be] : chunk->blockEntities) {
+        (void)posKey;
+        if (!be || be->type != BlockEntityType::EndPortal)
+          continue;
+        const Pos bePos = be->pos;
+        for (int ox = -3; ox <= 3; ++ox) {
+          for (int oz = -3; oz <= 3; ++oz) {
+            const Pos candidate{bePos.x + ox, bePos.y, bePos.z + oz};
+            if (matchesExitPortalPattern(world, candidate)) {
+              if (!exitPortalLocation_.has_value()) {
+                exitPortalLocation_ = candidate;
+                setDirty();
+              }
+              return candidate;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2) Fallback: scan the center column (origin_.x, y, origin_.z) downward.
   const Pos podiumXZ = origin_;
   const int maxY = std::min(
       world.maxY() - 4,
@@ -409,10 +457,14 @@ bool EndDragonFight::findExitPortal(World &world) {
         exitPortalLocation_ = candidate;
         setDirty();
       }
-      return true;
+      return candidate;
     }
   }
-  return false;
+  return std::nullopt;
+}
+
+bool EndDragonFight::findExitPortal(World &world) {
+  return findExitPortalCenter(world).has_value();
 }
 
 void EndDragonFight::spawnExitPortal(World &world, bool active) {
@@ -766,21 +818,28 @@ void EndDragonFight::respawnDragon(
   if (!dragonKilled_ || respawnStage_.has_value())
     return;
 
-  if (exitPortalLocation_.has_value() &&
-      matchesExitPortalPattern(world, *exitPortalLocation_)) {
+  // Matches Java 26.1 EnderDragonFight.respawnDragon (EnderDragonFight.java:558-571):
+  // repeatedly find and clear EVERY matching exit portal podium in the arena
+  // before rebuilding the inactive exit portal.
+  for (auto portal = findExitPortalCenter(world); portal.has_value();
+       portal = findExitPortalCenter(world)) {
+    bool clearedAny = false;
     for (int dx = -3; dx <= 3; ++dx) {
       for (int dy = -1; dy <= 3; ++dy) {
         for (int dz = -3; dz <= 3; ++dz) {
-          const Pos p{exitPortalLocation_->x + dx, exitPortalLocation_->y + dy,
-                      exitPortalLocation_->z + dz};
+          const Pos p{portal->x + dx, portal->y + dy, portal->z + dz};
           if (!world.isLoaded(p))
             continue;
           const BlockState s = world.getBlock(p);
-          if (s.is(Blocks::BEDROCK) || s.is(Blocks::END_PORTAL))
+          if (s.is(Blocks::BEDROCK) || s.is(Blocks::END_PORTAL)) {
             world.setBlock(p, Blocks::END_STONE.defaultState(), 3);
+            clearedAny = true;
+          }
         }
       }
     }
+    if (!clearedAny)
+      break;
   }
 
   respawnStage_ = DragonRespawnStage::Start;
@@ -802,7 +861,22 @@ void EndDragonFight::setRespawnStage(World &world, DragonRespawnStage stage) {
   if (stage == DragonRespawnStage::End) {
     respawnStage_.reset();
     dragonKilled_ = false;
-    (void)createNewDragon(world);
+    auto dragon = createNewDragon(world);
+    // Matches Java 26.1 EnderDragonFight.setRespawnStage (EnderDragonFight.java:282-287):
+    // trigger CriteriaTriggers.SUMMONED_ENTITY for every player in dragonEvent.
+    if (dragon && world.observers().summonedEntityObserver) {
+      if (bossBarPlayerIds_.empty())
+        updatePlayers(world);
+      for (int playerId : bossBarPlayerIds_) {
+        for (Entity *ent : world.players()) {
+          if (!ent || ent->isRemoved() || ent->id != playerId)
+            continue;
+          world.observers().summonedEntityObserver(ent->uuid,
+                                                   "minecraft:ender_dragon");
+          break;
+        }
+      }
+    }
   } else {
     respawnStage_ = stage;
   }

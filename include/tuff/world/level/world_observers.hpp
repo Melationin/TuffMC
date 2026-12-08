@@ -123,6 +123,17 @@ struct WorldObservers {
       damageEventObserver;
   // 对应 ServerChunkCache.hasActiveTickets()：存在 KeepDimensionActive 票据时返回 true。
   std::function<bool()> hasActiveTickets;
+  // 对应 ServerLevel.areEntitiesLoaded(ChunkPos.asLong(cx, cz))：中心 3x3 实体数据就绪判定。
+  std::function<bool(int chunkX, int chunkZ)> chunkEntitiesLoaded;
+  // 对应 CriteriaTriggers.SUMMONED_ENTITY（如末影龙复活对附近参与玩家派发）。
+  std::function<void(const std::array<std::int32_t, 4> &playerUuid,
+                     std::string_view entityTypeId)>
+      summonedEntityObserver;
+  // 对应 CriteriaTriggers.CURED_ZOMBIE_VILLAGER（僵尸村民治愈完成时向治愈玩家派发）。
+  std::function<void(const std::array<std::int32_t, 4> &playerUuid,
+                     std::string_view zombieTypeId,
+                     std::string_view villagerTypeId)>
+      curedZombieVillagerObserver;
 };
 
 } // namespace tuff

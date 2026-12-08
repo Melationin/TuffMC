@@ -23,6 +23,14 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace {
@@ -516,6 +524,71 @@ void testServerConsoleNonTtyAndHistory(const std::filesystem::path &scratch) {
       ::close(slaveFd);
     }
     ::close(masterFd);
+  }
+#endif
+
+  // S5B-P0-16: stop() on an open, idle pipe MUST return promptly (never hang waiting for stdin).
+#ifndef _WIN32
+  {
+    int idlePipe[2]{-1, -1};
+    assert(::pipe(idlePipe) == 0);
+    ConsoleOptions idleOpts;
+    idleOpts.lineEditing = LineEditingMode::Off;
+    idleOpts.posixInputFd = idlePipe[0];
+    ServerConsole idleConsole(idleOpts);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    idleConsole.stop();
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    assert(elapsedMs < 1000);
+    ::close(idlePipe[0]);
+    ::close(idlePipe[1]);
+  }
+#else
+  {
+    HANDLE hRead = nullptr;
+    HANDLE hWrite = nullptr;
+    HANDLE hOutRead = nullptr;
+    HANDLE hOutWrite = nullptr;
+    assert(CreatePipe(&hRead, &hWrite, nullptr, 0) != 0);
+    assert(CreatePipe(&hOutRead, &hOutWrite, nullptr, 0) != 0);
+    {
+      ConsoleOptions winOpts;
+      winOpts.lineEditing = LineEditingMode::Auto;
+      winOpts.winInputHandle = hRead;
+      winOpts.winOutputHandle = hOutWrite;
+      ServerConsole winConsole(winOpts);
+      assert(!winConsole.isTtyMode());
+
+      const std::string cmd = "list\n";
+      DWORD written = 0;
+      assert(WriteFile(hWrite, cmd.data(), static_cast<DWORD>(cmd.size()),
+                       &written, nullptr) != 0);
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      std::string line;
+      while (!winConsole.next(line) &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      assert(line == "list");
+
+      // Leave write end open with no further input: stop() MUST NOT block!
+      const auto t0 = std::chrono::steady_clock::now();
+      winConsole.stop();
+      const auto elapsedMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t0)
+              .count();
+      assert(elapsedMs < 1000);
+    }
+    CloseHandle(hRead);
+    CloseHandle(hWrite);
+    CloseHandle(hOutRead);
+    CloseHandle(hOutWrite);
   }
 #endif
 }

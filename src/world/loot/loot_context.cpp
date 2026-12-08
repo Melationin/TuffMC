@@ -37,16 +37,9 @@ nbt::Tag makeNbtList(std::vector<nbt::Tag> entries) {
         return tag.type() == type;
       }))
     return nbt::Tag::makeList(type, std::move(entries));
-
-  // NbtOps encodes a mixed list as compounds, wrapping values at the empty key.
-  for (auto &entry : entries) {
-    if (!entry.isCompound() || entry.get("")) {
-      auto wrapped = nbt::Tag::makeCompound();
-      wrapped.put("", std::move(entry));
-      entry = std::move(wrapped);
-    }
-  }
-  return nbt::Tag::makeList(10, std::move(entries));
+  // Heterogeneous lists store logical elements directly in memory; binary disk
+  // and network NBT codecs handle 26.1 ListTag {"": elem} wrapping/unwrapping.
+  return nbt::Tag::makeList(0, std::move(entries));
 }
 } // namespace loot_detail
 

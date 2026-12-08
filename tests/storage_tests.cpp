@@ -1,4 +1,5 @@
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/world/chunk/terrain_codec.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -6,9 +7,12 @@
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/world_border.hpp"
+#include "tuff/world/levelgen/density_function.hpp"
+#include "tuff/world/levelgen/proto_chunk.hpp"
 #include "tuff/world/storage/world_compat.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <bit>
 #include <chrono>
@@ -1707,6 +1711,202 @@ int main() try {
     assert(std::abs(reloaded.spawnYaw - 95.5f) < 1.0e-4f);
     assert(std::abs(reloaded.spawnPitch - (-22.25f)) < 1.0e-4f);
     std::filesystem::remove_all(dir, ec);
+  }
+
+  // S4R-P1-1: BlendingDataFix (DV 2832 & DV 4295) populates min_section /
+  // max_section so runtime decodeBlendingDataTag decodes upgraded chunks cleanly.
+  {
+    // 1) Pre-2832 Overworld chunk with Y=0 bedrock -> below_zero_retrogen -> 0..16.
+    nbt::RootTag pre2832;
+    pre2832.value = nbt::Tag::makeCompound();
+    pre2832.value.put("DataVersion", nbt::Tag::makeInt(2730));
+    nbt::Tag lvl = nbt::Tag::makeCompound();
+    lvl.put("xPos", nbt::Tag::makeInt(0));
+    lvl.put("zPos", nbt::Tag::makeInt(0));
+    lvl.put("Status", nbt::Tag::makeString("full"));
+    nbt::Tag sec0 = nbt::Tag::makeCompound();
+    sec0.put("Y", nbt::Tag::makeByte(0));
+    std::vector<nbt::Tag> pal;
+    {
+      nbt::Tag entry = nbt::Tag::makeCompound();
+      entry.put("Name", nbt::Tag::makeString("minecraft:bedrock"));
+      pal.push_back(std::move(entry));
+    }
+    sec0.put("Palette", nbt::Tag::makeList(10, std::move(pal)));
+    sec0.put("BlockStates", nbt::Tag::makeLongArray(std::vector<std::int64_t>(256, 0)));
+    std::vector<nbt::Tag> secs;
+    secs.push_back(std::move(sec0));
+    lvl.put("Sections", nbt::Tag::makeList(10, std::move(secs)));
+    pre2832.value.put("Level", std::move(lvl));
+
+    assert(DataFixer::upgradeChunkNbt(pre2832, "minecraft:overworld"));
+    const nbt::Tag *bd1 = pre2832.value.get("blending_data");
+    assert(bd1 && bd1->isCompound());
+    assert(bd1->get("old_noise") && bd1->get("old_noise")->asNumber() == 1);
+    assert(bd1->get("min_section") && bd1->get("min_section")->asNumber() == 0);
+    assert(bd1->get("max_section") && bd1->get("max_section")->asNumber() == 16);
+    const auto decoded1 = worldgen::decodeBlendingDataTag(*bd1);
+    assert(decoded1 != nullptr && decoded1->minSectionY == 0 &&
+           decoded1->sectionCount == 16);
+
+    // 2) DV 3000 Overworld chunk (no retrogen, Status=full, old_noise only) ->
+    //    DV 4295 populates min_section=-4, max_section=20 while keeping old_noise.
+    nbt::RootTag v3000;
+    v3000.value = nbt::Tag::makeCompound();
+    v3000.value.put("DataVersion", nbt::Tag::makeInt(3000));
+    v3000.value.put("xPos", nbt::Tag::makeInt(1));
+    v3000.value.put("zPos", nbt::Tag::makeInt(2));
+    v3000.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+    nbt::Tag oldBd = nbt::Tag::makeCompound();
+    oldBd.put("old_noise", nbt::Tag::makeByte(1));
+    v3000.value.put("blending_data", std::move(oldBd));
+
+    assert(DataFixer::upgradeChunkNbt(v3000, "minecraft:overworld"));
+    const nbt::Tag *bd2 = v3000.value.get("blending_data");
+    assert(bd2 && bd2->isCompound());
+    assert(bd2->get("min_section") && bd2->get("min_section")->asNumber() == -4);
+    assert(bd2->get("max_section") && bd2->get("max_section")->asNumber() == 20);
+    assert(bd2->get("old_noise") && bd2->get("old_noise")->asNumber() == 1);
+    const auto decoded2 = worldgen::decodeBlendingDataTag(*bd2);
+    assert(decoded2 != nullptr && decoded2->minSectionY == -4 &&
+           decoded2->sectionCount == 24);
+
+    // 3) Nether chunk removes Overworld blending_data at DV 4295.
+    nbt::RootTag netherV3000;
+    netherV3000.value = nbt::Tag::makeCompound();
+    netherV3000.value.put("DataVersion", nbt::Tag::makeInt(3000));
+    netherV3000.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+    nbt::Tag strayBd = nbt::Tag::makeCompound();
+    strayBd.put("old_noise", nbt::Tag::makeByte(1));
+    netherV3000.value.put("blending_data", std::move(strayBd));
+    assert(DataFixer::upgradeChunkNbt(netherV3000, "minecraft:the_nether"));
+    assert(!netherV3000.value.contains("blending_data"));
+  }
+
+  // S4R-P1-2: WorldUpgrader POI pass logs a warning and skips an allocated slot
+  // whose external .mcc payload is missing, instead of aborting & rolling back.
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "redstone-s4r-p1-2-poi-missing-mcc";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 2026LL));
+    {
+      const auto lp = dir / "level.dat";
+      auto parsed = saved_data::readGzipNbt(lp);
+      assert(parsed.has_value());
+      nbt::Tag *data = parsed->value.get("Data");
+      assert(data && data->isCompound());
+      data->put("DataVersion", nbt::Tag::makeInt(3953));
+      if (nbt::Tag *ver = data->get("Version"); ver && ver->isCompound())
+        ver->put("Id", nbt::Tag::makeInt(3953));
+      saved_data::writeGzipNbtAtomic(lp, *parsed, false);
+    }
+    const auto poiDir =
+        storage::WorldLayout(dir).dimensionRoot("minecraft:overworld") / "poi";
+    std::filesystem::create_directories(poiDir);
+
+    nbt::RootTag poiDoc;
+    poiDoc.value = nbt::Tag::makeCompound();
+    poiDoc.value.put("DataVersion", nbt::Tag::makeInt(3953));
+    poiDoc.value.put("Sections", nbt::Tag::makeCompound());
+    const auto poiBytes = nbt::writeRoot(poiDoc);
+    assert(region::writeChunkNbt(poiDir, 0, 0, poiBytes).wrote);
+    assert(region::writeChunkNbt(poiDir, 1, 0, poiBytes).wrote);
+
+    // Patch chunk (1, 0) in r.0.0.mca to an external stream marker (version 128|2)
+    // with no c.1.0.mcc file present on disk.
+    const auto mcaPath = poiDir / "r.0.0.mca";
+    {
+      std::fstream f(mcaPath, std::ios::in | std::ios::out | std::ios::binary);
+      assert(f.is_open());
+      std::array<std::uint8_t, 4> loc{};
+      f.seekg(4); // slot (1, 0) = index 1 -> offset 4
+      f.read(reinterpret_cast<char *>(loc.data()), 4);
+      const std::uint32_t sector = (static_cast<std::uint32_t>(loc[0]) << 16) |
+                                   (static_cast<std::uint32_t>(loc[1]) << 8) |
+                                   static_cast<std::uint32_t>(loc[2]);
+      assert(sector >= 2);
+      const std::array<std::uint8_t, 5> extHeader{0, 0, 0, 1, 0x82};
+      f.seekp(static_cast<std::streamoff>(sector) * 4096);
+      f.write(reinterpret_cast<const char *>(extHeader.data()), 5);
+    }
+    const auto checkMissing = region::readChunkNbt(poiDir, 1, 0);
+    assert(checkMissing.status == region::ReadStatus::Corrupt);
+
+    storage::WorldUpgradeOptions opts;
+    opts.worldRoot = dir;
+    opts.createBackup = false;
+    const auto upRes = storage::WorldUpgrader::run(opts);
+    assert(upRes.ok && !upRes.rolledBack);
+    assert(upRes.upgradedChunks == 1);
+    assert(upRes.skippedChunks == 1);
+    const auto okChunk = region::readChunkNbt(poiDir, 0, 0);
+    assert(okChunk.status == region::ReadStatus::Found);
+    const nbt::RootTag okDoc = nbt::parseRoot(okChunk.nbt);
+    assert(okDoc.value.get("DataVersion")->asNumber() == 4786);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // S5D-P0-13: Heterogeneous NbtList memory, disk (writeRoot/parseRoot), and
+  // network (writeNetworkAny/readNetworkAny) round-trip matching 26.1 ListTag.
+  {
+    nbt::Tag regularCompound = nbt::Tag::makeCompound();
+    regularCompound.put("a", nbt::Tag::makeInt(1));
+
+    nbt::Tag emptyKeyCompound = nbt::Tag::makeCompound();
+    emptyKeyCompound.put("", nbt::Tag::makeInt(42));
+
+    nbt::Tag nestedMixed = nbt::Tag::makeList(
+        0, {nbt::Tag::makeByte(1), nbt::Tag::makeDouble(2.5)});
+
+    std::vector<nbt::Tag> elems;
+    elems.push_back(nbt::Tag::makeInt(7));
+    elems.push_back(nbt::Tag::makeString("hello"));
+    elems.push_back(regularCompound);
+    elems.push_back(emptyKeyCompound);
+    elems.push_back(nestedMixed);
+    nbt::Tag mixed = nbt::Tag::makeList(0, std::move(elems));
+    assert(mixed.identifyRawListElementType() == 10);
+
+    // Homogeneous list of single-empty-key compounds must also double-wrap on wire
+    // so it unwraps back to [{"": "inner"}], NOT ["inner"].
+    nbt::Tag singleWrapperLike = nbt::Tag::makeCompound();
+    singleWrapperLike.put("", nbt::Tag::makeString("inner"));
+    nbt::Tag homogWrapperLike =
+        nbt::Tag::makeList(10, {singleWrapperLike});
+
+    nbt::RootTag doc{"", nbt::Tag::makeCompound()};
+    doc.value.put("mixed", mixed);
+    doc.value.put("homog_empty_key", homogWrapperLike);
+
+    // Disk round-trip
+    const auto diskBytes = nbt::writeRoot(doc);
+    const nbt::RootTag diskDecoded = nbt::parseRoot(diskBytes);
+    assert(diskDecoded.value == doc.value);
+    const auto &diskMixed = diskDecoded.value.get("mixed")->asList();
+    assert(diskMixed.size() == 5);
+    assert(diskMixed[0].isInt() && diskMixed[0].asNumber() == 7);
+    assert(diskMixed[1].isString() && diskMixed[1].asStringView() == "hello");
+    assert(diskMixed[2].isCompound() && diskMixed[2].get("a")->asNumber() == 1);
+    assert(diskMixed[3].isCompound() && diskMixed[3].asCompound().size() == 1 &&
+           diskMixed[3].get("")->isInt() &&
+           diskMixed[3].get("")->asNumber() == 42);
+    assert(diskMixed[4].isList() && diskMixed[4].asList().size() == 2 &&
+           diskMixed[4].asList()[0].isByte() &&
+           diskMixed[4].asList()[1].isDouble());
+    const auto &diskHomog = diskDecoded.value.get("homog_empty_key")->asList();
+    assert(diskHomog.size() == 1 && diskHomog[0].isCompound() &&
+           diskHomog[0].get("")->asStringView() == "inner");
+
+    // Network round-trip
+    const auto netBytes = nbt::writeNetworkAny(doc.value);
+    const nbt::Tag netDecoded = nbt::readNetworkAny(netBytes);
+    assert(netDecoded == doc.value);
+    const auto &netMixed = netDecoded.get("mixed")->asList();
+    assert(netMixed[0].isInt() && netMixed[0].asNumber() == 7);
+    assert(netMixed[1].isString() && netMixed[1].asStringView() == "hello");
+    assert(netMixed[3].isCompound() && netMixed[3].get("")->asNumber() == 42);
   }
   return 0;
 } catch (const std::exception &failure) {

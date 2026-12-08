@@ -2399,8 +2399,9 @@ void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
   if (!needsBlendingAndUpgrade)
     return;
 
-  // ChunkHeightAndBiomeFix.java:272-320: blending_data, below_zero_retrogen,
-  // Status reset, and isLightOn clearing.
+  // ChunkHeightAndBiomeFix.java:272-320 + BlendingDataFix.java:35-68:
+  // blending_data (with min_section/max_section so runtime decodeBlendingDataTag
+  // retains it), below_zero_retrogen, Status reset, and isLightOn clearing.
   const nbt::Tag *statusTag = c.get("Status");
   if (!statusTag || !statusTag->isString())
     return;
@@ -2408,14 +2409,38 @@ void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
   if (lastStatus.empty() || lastStatus == "empty")
     return;
 
-  nbt::Tag blending = nbt::Tag::makeCompound();
-  blending.put("old_noise",
-               nbt::Tag::makeByte(isStatusAtOrAfterNoise(lastStatus) ? 1 : 0));
-  c.put("blending_data", std::move(blending));
+  auto isStatusSkippedByBlending = [](std::string_view s) {
+    return s == "empty" || s == "structure_starts" ||
+           s == "structure_references" || s == "biomes";
+  };
 
+  bool willCreateRetrogen = false;
+  std::string retrogenTargetStatus;
   if (hasSectionY0) {
     const bool hasAnyBedrock = (lastStatus == "noise") || sectionY0HasBedrock;
     if (hasAnyBedrock && sectionY0MissingCount != 256) {
+      willCreateRetrogen = true;
+      retrogenTargetStatus =
+          (lastStatus == "full") ? "heightmaps" : lastStatus;
+    }
+  }
+
+  nbt::Tag blending = nbt::Tag::makeCompound();
+  blending.put("old_noise",
+               nbt::Tag::makeByte(isStatusAtOrAfterNoise(lastStatus) ? 1 : 0));
+  if (willCreateRetrogen) {
+    if (!isStatusSkippedByBlending(retrogenTargetStatus)) {
+      blending.put("min_section", nbt::Tag::makeInt(0));
+      blending.put("max_section", nbt::Tag::makeInt(16));
+    }
+  } else if (!isStatusSkippedByBlending(lastStatus)) {
+    blending.put("min_section", nbt::Tag::makeInt(-4));
+    blending.put("max_section", nbt::Tag::makeInt(20));
+  }
+  c.put("blending_data", std::move(blending));
+
+  if (hasSectionY0) {
+    if (willCreateRetrogen) {
       std::size_t longCount = 4;
       while (longCount > 0 && sectionY0MissingBedrock[longCount - 1] == 0ULL)
         --longCount;
@@ -2425,10 +2450,8 @@ void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
         missingLongs.push_back(
             static_cast<std::int64_t>(sectionY0MissingBedrock[i]));
 
-      const std::string targetStatus =
-          (lastStatus == "full") ? "heightmaps" : lastStatus;
       nbt::Tag bzr = nbt::Tag::makeCompound();
-      bzr.put("target_status", nbt::Tag::makeString(targetStatus));
+      bzr.put("target_status", nbt::Tag::makeString(retrogenTargetStatus));
       bzr.put("missing_bedrock",
               nbt::Tag::makeLongArray(std::move(missingLongs)));
       c.put("below_zero_retrogen", std::move(bzr));
@@ -2436,6 +2459,91 @@ void fixChunkHeightAndBiomeV2832(nbt::Tag &root, const FixContext &ctx) {
     }
     c.put("isLightOn", nbt::Tag::makeByte(0));
   }
+}
+
+void fixChunkBlendingDataV4295(nbt::Tag &root, const FixContext &ctx) {
+  // Matches Java 26.1 BlendingDataFix (BlendingDataFix.java:35-68,
+  // DataFixers.java:1474): normalize blending_data to min_section/max_section
+  // (-4..20 for 384-tall Overworld chunks, 0..16 for below_zero_retrogen chunks)
+  // while preserving legacy old_noise when present and skipping flat Overworld.
+  if (!root.isCompound())
+    return;
+  std::string_view dimensionId = ctx.dataId;
+  std::string_view generatorId;
+  if (const nbt::Tag *ctxTag = root.get("__context");
+      ctxTag && ctxTag->isCompound()) {
+    if (dimensionId.empty()) {
+      if (const nbt::Tag *dimTag = ctxTag->get("dimension");
+          dimTag && dimTag->isString()) {
+        dimensionId = dimTag->asStringView();
+      }
+    }
+    if (const nbt::Tag *genTag = ctxTag->get("generator");
+        genTag && genTag->isString()) {
+      generatorId = genTag->asStringView();
+    }
+  }
+  if (generatorId == "minecraft:flat" || generatorId == "flat")
+    return;
+
+  std::optional<std::int8_t> preservedOldNoise;
+  const bool hadBlendingData = root.contains("blending_data");
+  if (const nbt::Tag *existing = root.get("blending_data");
+      existing && existing->isCompound()) {
+    if (const nbt::Tag *on = existing->get("old_noise");
+        on && on->isInteger()) {
+      preservedOldNoise = static_cast<std::int8_t>(on->asNumber() != 0 ? 1 : 0);
+    }
+  }
+
+  const bool isExplicitOverworld =
+      dimensionId == "minecraft:overworld" || dimensionId == "overworld";
+  const bool isOverworld =
+      isExplicitOverworld || (dimensionId.empty() && hadBlendingData);
+  if (!isOverworld) {
+    if (!dimensionId.empty())
+      root.erase("blending_data");
+    return;
+  }
+
+  const nbt::Tag *statusTag = root.get("Status");
+  if (!statusTag || !statusTag->isString()) {
+    root.erase("blending_data");
+    return;
+  }
+
+  auto isStatusSkippedByBlending = [](std::string_view s) {
+    return s == "empty" || s == "structure_starts" ||
+           s == "structure_references" || s == "biomes";
+  };
+
+  const std::string status = stripNamespaceLower(statusTag->asStringView());
+  auto writeBlending = [&](std::int32_t minSection, std::int32_t maxSection) {
+    nbt::Tag bd = nbt::Tag::makeCompound();
+    bd.put("min_section", nbt::Tag::makeInt(minSection));
+    bd.put("max_section", nbt::Tag::makeInt(maxSection));
+    if (preservedOldNoise.has_value())
+      bd.put("old_noise", nbt::Tag::makeByte(*preservedOldNoise));
+    root.put("blending_data", std::move(bd));
+  };
+
+  if (!isStatusSkippedByBlending(status)) {
+    writeBlending(-4, 20);
+    return;
+  }
+  if (const nbt::Tag *bzr = root.get("below_zero_retrogen");
+      bzr && bzr->isCompound()) {
+    const nbt::Tag *targetTag = bzr->get("target_status");
+    const std::string targetStatus =
+        (targetTag && targetTag->isString())
+            ? stripNamespaceLower(targetTag->asStringView())
+            : std::string("empty");
+    if (!isStatusSkippedByBlending(targetStatus)) {
+      writeBlending(0, 16);
+      return;
+    }
+  }
+  root.erase("blending_data");
 }
 
 void fixChunkUnwrapAndFlattenV2842(nbt::Tag &root, const FixContext &ctx) {
@@ -2821,10 +2929,25 @@ void fixSavedDataSchemaV4786(nbt::Tag &root, const FixContext &ctx) {
                               "exit_portal_location");
     renameCompoundKeyIfAbsent(*data, "Gateways", "gateways");
   } else if (id == "random_sequences") {
+    if (!data->contains("sequences")) {
+      // Preserve legacy pre-3565 entries stored directly under `data`
+      // (RandomSequenceSettingsFix.java:15-19) rather than wiping them.
+      nbt::Tag seqs = nbt::Tag::makeCompound();
+      std::vector<std::string> movedKeys;
+      for (auto &[k, v] : data->asCompound()) {
+        if (k == "salt" || k == "include_world_seed" ||
+            k == "include_sequence_id" || k == "sequences") {
+          continue;
+        }
+        movedKeys.push_back(k);
+        seqs.put(k, std::move(v));
+      }
+      for (const std::string &k : movedKeys)
+        data->erase(k);
+      data->put("sequences", std::move(seqs));
+    }
     if (!data->contains("salt"))
       data->put("salt", nbt::Tag::makeInt(0));
-    if (!data->contains("sequences"))
-      data->put("sequences", nbt::Tag::makeCompound());
   } else if (id == "scheduled_events") {
     if (nbt::Tag *events = data->get("events"); events && events->isList()) {
       for (nbt::Tag &ev : events->asList()) {
@@ -2847,6 +2970,24 @@ void fixSavedDataSchemaV4786(nbt::Tag &root, const FixContext &ctx) {
       }
     }
   }
+}
+
+void fixRandomSequenceSettingsV3565(nbt::Tag &root, const FixContext &ctx) {
+  // Matches Java 26.1 RandomSequenceSettingsFix (RandomSequenceSettingsFix.java:15-19,
+  // DataFixers.java:1314): wrap legacy `data` sequence map under `data.sequences`.
+  if (!root.isCompound())
+    return;
+  if (stripNamespaceLower(ctx.dataId) != "random_sequences")
+    return;
+  nbt::Tag *data = root.get("data");
+  if (!data || !data->isCompound())
+    return;
+  if (data->contains("sequences"))
+    return;
+  nbt::Tag oldData = std::move(*data);
+  nbt::Tag wrapped = nbt::Tag::makeCompound();
+  wrapped.put("sequences", std::move(oldData));
+  *data = std::move(wrapped);
 }
 
 void writeTargetVersion(FixDomain domain, nbt::Tag &root,
@@ -2897,6 +3038,8 @@ DataFixer DataFixer::createDefault() {
                   fixChunkDeleteLight});
   df.registerFix({3463, FixDomain::Chunk, "RemapChunkStatusFix",
                   fixChunkStatusNamespaceV3463});
+  df.registerFix({4295, FixDomain::Chunk, "BlendingDataFix",
+                  fixChunkBlendingDataV4295});
   df.registerFix({4537, FixDomain::Chunk, "ChunkDeleteLightFixV4537",
                   fixChunkDeleteLight});
   df.registerFix({4786, FixDomain::Chunk, "ChunkNestedEntitiesBlockEntitiesTicks",
@@ -2946,6 +3089,8 @@ DataFixer DataFixer::createDefault() {
                   fixItemLockAndTextV4290});
 
   // SavedData domain
+  df.registerFix({3565, FixDomain::SavedData, "RandomSequenceSettingsFix",
+                  fixRandomSequenceSettingsV3565});
   df.registerFix({4786, FixDomain::SavedData, "SavedDataSchemaAndVersionFix",
                   fixSavedDataSchemaV4786});
 

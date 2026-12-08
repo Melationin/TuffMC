@@ -262,6 +262,14 @@ std::string tomlKeyToEnvName(std::string_view section, std::string_view key) {
   return "TUFF_" + toUpperEnv(section) + "_" + toUpperEnv(key);
 }
 
+std::int64_t EffectiveConfig::effectiveWatchdogMaxTickTimeMs() const noexcept {
+  if (watchdogMaxTickTimeMs.value < 0)
+    return 0;
+  if (watchdogMaxTickTimeMs.value > 0)
+    return watchdogMaxTickTimeMs.value;
+  return maxTickTime.value > 0 ? maxTickTime.value : 0;
+}
+
 tuff::net::ServerProperties EffectiveConfig::toServerProperties(
     const std::optional<tuff::net::ServerProperties> &base) const {
   tuff::net::ServerProperties out =
@@ -287,6 +295,9 @@ tuff::net::ServerProperties EffectiveConfig::toServerProperties(
   out.functionPermissionLevel = functionPermissionLevel.value;
   out.opPermissionLevel = opPermissionLevel.value;
   out.enforceSecureProfile = enforceSecureProfile.value;
+  if (maxTickTime.source != ConfigSource::BuiltinDefault) {
+    out.extraProperties["max-tick-time"] = std::to_string(maxTickTime.value);
+  }
   return out;
 }
 

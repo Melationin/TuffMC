@@ -5,10 +5,13 @@
 /// 源码对照：`DedicatedPlayerList.java`、`StoredUserList.java`、`ServerOpList.java`、
 /// `UserWhiteList.java`、`UserBanList.java`、`IpBanList.java`、`PlayerList.java`。
 
+#include "tuff/network/server_properties.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -48,6 +51,19 @@ struct IpBanEntry {
   std::optional<std::string> reason;
 };
 
+struct CachedProfile {
+  std::string uuid;
+  std::string name;
+  std::optional<std::chrono::system_clock::time_point> expiresOn;
+  bool operator==(const CachedProfile &) const = default;
+};
+
+struct ResolvedProfile {
+  std::string uuid;
+  std::string name;
+  bool operator==(const ResolvedProfile &) const = default;
+};
+
 /// 管理 `ops.json`、`whitelist.json`、`banned-players.json`、`banned-ips.json` 的读取、写入与登录准入校验。
 class PlayerListStore {
 public:
@@ -63,6 +79,28 @@ public:
     whitelistEnabled_ = enabled;
   }
   bool whitelistEnabled() const noexcept { return whitelistEnabled_; }
+
+  void setPropertiesPath(std::filesystem::path path,
+                         PropertiesWriteMode mode = PropertiesWriteMode::Preserve) {
+    propertiesPath_ = std::move(path);
+    propertiesWriteMode_ = mode;
+  }
+  const std::filesystem::path &propertiesPath() const noexcept {
+    return propertiesPath_;
+  }
+  /// 对齐 `DedicatedServer.setUsingWhitelist`：更新内存状态并在配置了 `propertiesPath_` 时
+  /// 仅更新 `white-list` 键并写回 `server.properties`（保留注释与其余配置项）。
+  bool setWhitelistEnabledPersistent(bool enabled,
+                                     std::string *outError = nullptr);
+
+  using WarningCallback = std::function<void(std::string_view message)>;
+  void setWarningCallback(WarningCallback cb) {
+    warningCallback_ = std::move(cb);
+  }
+  const std::vector<std::string> &lastLoadWarnings() const noexcept {
+    return lastLoadWarnings_;
+  }
+  void clearLoadWarnings() noexcept { lastLoadWarnings_.clear(); }
 
   void setEnforceWhitelist(bool enforce) noexcept {
     enforceWhitelist_ = enforce;
@@ -87,8 +125,12 @@ public:
   std::filesystem::path bannedIpsPath() const {
     return directory_ / "banned-ips.json";
   }
+  std::filesystem::path userCachePath() const {
+    return directory_ / "usercache.json";
+  }
 
-  /// 从 `directory_` 加载四份 JSON 名单；若 `createMissing` 为真则为缺失文件写出空数组 `[]`。
+  /// 从 `directory_` 独立加载四份 JSON 名单与 `usercache.json`；若单份 JSON 损坏，
+  /// 仅记录警告并将对应名单保持为空，不中断其余名单加载与服务端启动。
   void loadAll(bool createMissing = false);
   void saveAll() const;
 
@@ -100,6 +142,27 @@ public:
   void saveBannedPlayers() const;
   void loadBannedIps(bool createMissing = false);
   void saveBannedIps() const;
+  void loadUserCache();
+  void saveUserCache() const;
+
+  /// 记录/刷新玩家档案到 `usercache.json`（对应 `CachedUserNameToIdResolver.add`）。
+  void cacheUserProfile(std::string uuid, std::string name,
+                        bool persist = true);
+  const std::vector<CachedProfile> &userCache() const noexcept {
+    return userCache_;
+  }
+
+  /// 按 `usercache.json` -> `ops.json` -> `whitelist.json` -> `banned-players.json`
+  /// 查找已知玩家档案（忽略大小写匹配用户名或规范 UUID）。
+  std::optional<ResolvedProfile>
+  findCachedProfile(std::string_view nameOrUuid) const;
+
+  /// 对齐 26.1 `GameProfileArgument` / `CachedUserNameToIdResolver` 档案解析顺序：
+  /// 1) 在线玩家列表；2) `usercache.json` 及已有名单条目；
+  /// 3) 仅当 `onlineMode == false` 时按用户名计算离线 UUID；在线模式下未命中返回 `std::nullopt`。
+  std::optional<ResolvedProfile>
+  resolveProfile(std::string_view nameOrUuid, bool onlineMode,
+                 std::span<const ResolvedProfile> onlinePlayers = {}) const;
 
   /// 对齐 `PlayerList.canPlayerLogin`：依次检查玩家封禁、白名单（OP 自动放行）、IP 封禁与人数上限。
   /// 允许登录返回 `std::nullopt`，否则返回踢出原因文本。
@@ -164,6 +227,7 @@ public:
 
 private:
   void pruneExpiredBans();
+  void emitWarning(std::string message);
   const OpEntry *findOp(std::string_view uuid, std::string_view name) const;
   const WhitelistEntry *findWhitelist(std::string_view uuid,
                                       std::string_view name) const;
@@ -172,14 +236,19 @@ private:
   const IpBanEntry *findIpBan(std::string_view ip) const;
 
   std::filesystem::path directory_;
+  std::filesystem::path propertiesPath_;
+  PropertiesWriteMode propertiesWriteMode_ = PropertiesWriteMode::Preserve;
   bool whitelistEnabled_ = false;
   bool enforceWhitelist_ = false;
   int maxPlayers_ = 20;
   int defaultOpLevel_ = 4;
+  WarningCallback warningCallback_;
+  std::vector<std::string> lastLoadWarnings_;
   std::vector<OpEntry> ops_;
   std::vector<WhitelistEntry> whitelist_;
   std::vector<PlayerBanEntry> bannedPlayers_;
   std::vector<IpBanEntry> bannedIps_;
+  std::vector<CachedProfile> userCache_;
 };
 
 } // namespace tuff::net

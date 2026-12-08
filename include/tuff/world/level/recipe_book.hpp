@@ -118,9 +118,10 @@ public:
   void remove(std::string_view recipeId);
   bool removeHighlight(std::string_view recipeId);
 
-  /// 批量解锁配方并可选标记高亮；返回本次新增的配方 ID 列表。
+  /// 批量解锁配方并可选标记高亮（可传入 validator 过滤不存在或特殊配方）；返回本次新增的配方 ID 列表。
   std::vector<std::string> addRecipes(std::span<const std::string> recipeIds,
-                                      bool markHighlight = true);
+                                      bool markHighlight = true,
+                                      const RecipeValidator &validator = {});
 
   /// 批量移除配方（同时清除高亮）；返回本次实际移除的配方 ID 列表。
   std::vector<std::string> removeRecipes(std::span<const std::string> recipeIds);

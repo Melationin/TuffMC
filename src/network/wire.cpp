@@ -116,12 +116,152 @@ std::int64_t Reader::varLong() {
   }
   throw ProtocolError("VarLong too long");
 }
-std::string Reader::string(std::size_t maxBytes) {
-  int n = varInt();
-  if (n < 0 || std::size_t(n) > maxBytes)
+std::string Reader::string(std::size_t maxChars) {
+  const std::size_t maxEncodedBytes =
+      (maxChars > std::numeric_limits<std::size_t>::max() / 3)
+          ? std::numeric_limits<std::size_t>::max()
+          : (maxChars * 3);
+  const int n = varInt();
+  if (n < 0 || static_cast<std::size_t>(n) > maxEncodedBytes)
     throw ProtocolError("invalid string size");
-  auto bytes = raw(n);
+  const auto bytes = raw(static_cast<std::size_t>(n));
+  // 对齐 Java Utf8String.read(buf, maxLength)：校验合法 UTF-8 并按 UTF-16 代码单元计数（增补码点计 2）。
+  std::size_t utf16Units = 0;
+  for (std::size_t i = 0; i < bytes.size();) {
+    const std::uint8_t b0 = bytes[i];
+    if (b0 < 0x80) {
+      ++i;
+      ++utf16Units;
+    } else if ((b0 & 0xE0) == 0xC0) {
+      if (i + 1 >= bytes.size())
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint8_t b1 = bytes[i + 1];
+      if ((b1 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F);
+      if (cp < 0x80)
+        throw ProtocolError("overlong UTF-8 string");
+      i += 2;
+      ++utf16Units;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      if (i + 2 >= bytes.size())
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint8_t b1 = bytes[i + 1];
+      const std::uint8_t b2 = bytes[i + 2];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x0F) << 12) |
+          (static_cast<std::uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F);
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
+        throw ProtocolError("invalid UTF-8 code point");
+      i += 3;
+      ++utf16Units;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      if (i + 3 >= bytes.size())
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint8_t b1 = bytes[i + 1];
+      const std::uint8_t b2 = bytes[i + 2];
+      const std::uint8_t b3 = bytes[i + 3];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 string");
+      const std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x07) << 18) |
+          (static_cast<std::uint32_t>(b1 & 0x3F) << 12) |
+          (static_cast<std::uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F);
+      if (cp < 0x10000 || cp > 0x10FFFF)
+        throw ProtocolError("invalid UTF-8 supplementary code point");
+      i += 4;
+      utf16Units += 2;
+    } else {
+      throw ProtocolError("invalid UTF-8 leading byte");
+    }
+    if (utf16Units > maxChars)
+      throw ProtocolError("string length exceeds maximum allowed characters");
+  }
   return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+std::string encodeModifiedUtf8(std::string_view utf8) {
+  std::string out;
+  out.reserve(utf8.size());
+  const auto appendSurrogate = [&](std::uint32_t unit) {
+    out.push_back(static_cast<char>(0xE0 | (unit >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((unit >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (unit & 0x3F)));
+  };
+  for (std::size_t i = 0; i < utf8.size();) {
+    const auto b0 = static_cast<std::uint8_t>(utf8[i]);
+    if (b0 == 0x00) {
+      out.push_back(static_cast<char>(0xC0));
+      out.push_back(static_cast<char>(0x80));
+      ++i;
+    } else if (b0 < 0x80) {
+      out.push_back(static_cast<char>(b0));
+      ++i;
+    } else if ((b0 & 0xE0) == 0xC0) {
+      if (i + 1 >= utf8.size())
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      if ((b1 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      const std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F);
+      if (cp < 0x80)
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      out.push_back(static_cast<char>(b0));
+      out.push_back(static_cast<char>(b1));
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      if (i + 2 >= utf8.size())
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      const auto b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      const std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x0F) << 12) |
+          (static_cast<std::uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F);
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      out.push_back(static_cast<char>(b0));
+      out.push_back(static_cast<char>(b1));
+      out.push_back(static_cast<char>(b2));
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      if (i + 3 >= utf8.size())
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      const auto b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+      const auto b3 = static_cast<std::uint8_t>(utf8[i + 3]);
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      std::uint32_t cp =
+          (static_cast<std::uint32_t>(b0 & 0x07) << 18) |
+          (static_cast<std::uint32_t>(b1 & 0x3F) << 12) |
+          (static_cast<std::uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F);
+      if (cp < 0x10000 || cp > 0x10FFFF)
+        throw ProtocolError("invalid UTF-8 in NBT string");
+      cp -= 0x10000;
+      appendSurrogate(0xD800 | (cp >> 10));
+      appendSurrogate(0xDC00 | (cp & 0x3FF));
+      i += 4;
+    } else {
+      throw ProtocolError("invalid UTF-8 in NBT string");
+    }
+  }
+  return out;
+}
+
+void writeModifiedUtf8String(Writer &out, std::string_view utf8) {
+  const std::string encoded = encodeModifiedUtf8(utf8);
+  if (encoded.size() > std::numeric_limits<std::uint16_t>::max())
+    throw ProtocolError("NBT string too long");
+  out.i16(static_cast<std::int16_t>(
+      static_cast<std::uint16_t>(encoded.size())));
+  out.raw({reinterpret_cast<const std::uint8_t *>(encoded.data()),
+           encoded.size()});
 }
 Pos Reader::position() {
   auto n = std::bit_cast<std::uint64_t>(i64());

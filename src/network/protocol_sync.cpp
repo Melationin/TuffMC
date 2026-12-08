@@ -116,11 +116,8 @@ std::string normalizeIdentifier(std::string_view id) {
 }
 
 void writeComponentText(Writer &out, std::string_view text) {
-  if (text.size() > std::numeric_limits<std::uint16_t>::max())
-    throw ProtocolError("NBT string too long");
   out.u8(8); // TAG_String
-  out.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(text.size())));
-  out.raw({reinterpret_cast<const std::uint8_t *>(text.data()), text.size()});
+  writeModifiedUtf8String(out, text);
 }
 
 void writeComponentTag(Writer &out, const nbt::Tag &tag) {

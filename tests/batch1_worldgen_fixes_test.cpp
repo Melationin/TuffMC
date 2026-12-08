@@ -14,6 +14,7 @@
 #include "tuff/world/levelgen/worldgen.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2680,6 +2682,156 @@ void testBatchR2WorldgenFixes(const WorldgenRegistries &reg,
   }
 }
 
+void testS4RP1CarverRetrogenDepthAndStructureRace(const WorldgenRegistries &reg) {
+  // S4R-P1-3: Carver retrogen must NOT inflate genDepth by +7 (which shifted
+  // below_top anchors and added 7 canyon width-factor RNG draws). Instead,
+  // keep exact genDepth and remove the 7-block top margin only in carveEllipsoid.
+  {
+    const auto *owSettings = reg.findNoiseSettings("minecraft:overworld");
+    assert(owSettings != nullptr);
+    RandomState rs = RandomState::create(*owSettings, reg, 424242LL);
+    BiomeManager bm(BiomeManager::obfuscateSeed(424242LL));
+    auto biomeReader = [](int, int, int) -> std::string_view {
+      return "minecraft:plains";
+    };
+
+    ConfiguredCarver canyon;
+    canyon.id = "test:retrogen_canyon";
+    canyon.kind = CarverKind::Canyon;
+    canyon.probability = 1.0f;
+    // below_top(2) with exact genCtx {-64, 64} resolves to -64 + 64 - 1 - 2 = -3.
+    // If genDepth had been inflated by +7 (to 71), it would resolve to +4 instead!
+    canyon.y = HeightProvider::uniform(VerticalAnchor::belowTop(2),
+                                       VerticalAnchor::belowTop(2));
+    canyon.yScale = FloatProvider::constant(2.0f);
+    canyon.lavaLevel = VerticalAnchor::aboveBottom(1);
+    canyon.verticalRotation = FloatProvider::constant(0.0f);
+    canyon.canyonShape.distanceFactor = FloatProvider::constant(0.5f);
+    canyon.canyonShape.thickness = FloatProvider::constant(3.0f);
+    canyon.canyonShape.widthSmoothness = 3;
+    canyon.canyonShape.horizontalRadiusFactor = FloatProvider::constant(1.0f);
+    canyon.canyonShape.verticalRadiusDefaultFactor = 1.0f;
+    canyon.canyonShape.verticalRadiusCenterFactor = 0.0f;
+
+    auto makeFilledChunk = [&](bool upgrading) {
+      ProtoChunk c(ChunkTicketPos{0, 0}, -64, 384, "minecraft:plains");
+      if (upgrading) {
+        BelowZeroRetrogen bzr;
+        bzr.targetStatus = ChunkStatusId::Full;
+        c.setBelowZeroRetrogen(bzr);
+      }
+      for (int x = 0; x < 16; ++x)
+        for (int z = 0; z < 16; ++z)
+          for (int y = -64; y < 16; ++y)
+            c.setBlockState(x, y, z, Blocks::STONE.defaultState());
+      return c;
+    };
+
+    ProtoChunk upgradingChunk = makeFilledChunk(true);
+    ProtoChunk freshChunk = makeFilledChunk(false);
+    const WorldGenerationContext exactGenCtx{-64, 64};
+
+    auto ncUp = NoiseChunk::forChunk(
+        upgradingChunk, rs, *owSettings,
+        NoiseBasedChunkGenerator::createFluidPicker(*owSettings));
+    auto ncFresh = NoiseChunk::forChunk(
+        freshChunk, rs, *owSettings,
+        NoiseBasedChunkGenerator::createFluidPicker(*owSettings));
+    CarvingMask maskUp(-64, 384);
+    CarvingMask maskFresh(-64, 384);
+    LegacyRandomSource rngUp(987654321LL);
+    LegacyRandomSource rngFresh(987654321LL);
+
+    assert(canyon.carve(exactGenCtx, *owSettings, rs, bm, biomeReader, reg,
+                        upgradingChunk, *ncUp, rngUp, ncUp->aquifer(),
+                        ChunkTicketPos{0, 0}, maskUp));
+    assert(canyon.carve(exactGenCtx, *owSettings, rs, bm, biomeReader, reg,
+                        freshChunk, *ncFresh, rngFresh, ncFresh->aquifer(),
+                        ChunkTicketPos{0, 0}, maskFresh));
+
+    // Upgrading chunk removes the 7-block top margin so Y in [-7, -1] is carved,
+    // while never carving Y >= 0.
+    bool upgradingCarvedTop7 = false;
+    bool upgradingCarvedAboveZero = false;
+    bool freshCarvedTop7 = false;
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z) {
+        for (int y = -7; y <= -1; ++y) {
+          if (upgradingChunk.getBlockState(x, y, z).isAir())
+            upgradingCarvedTop7 = true;
+          if (freshChunk.getBlockState(x, y, z).isAir())
+            freshCarvedTop7 = true;
+        }
+        for (int y = 0; y < 16; ++y) {
+          if (upgradingChunk.getBlockState(x, y, z).isAir())
+            upgradingCarvedAboveZero = true;
+        }
+      }
+    }
+    assert(upgradingCarvedTop7);
+    assert(!upgradingCarvedAboveZero);
+    assert(!freshCarvedTop7);
+
+    // Both runs consumed the exact same outer RNG state (no +7 depth drift).
+    assert(rngUp.nextLong() == rngFresh.nextLong());
+  }
+
+  // S4R-P1-4: Concurrent StructureStart::calculateBoundingBox / serialization
+  // reads vs Features settled boundingBox updates must be race-free & atomic.
+  {
+    ChunkStructureData csd;
+    StructureStart start;
+    start.structureId = "minecraft:desert_pyramid";
+    start.chunkPos = ChunkTicketPos{0, 0};
+    StructurePiece piece;
+    piece.kind = StructurePiece::Kind::ProceduralPiece;
+    piece.proceduralType = ProceduralPieceType::DesertPyramid;
+    const BoundingBox initialBox{0, 64, 0, 20, 78, 20};
+    const BoundingBox settledBox{0, 71, 0, 20, 85, 20};
+    piece.boundingBox = initialBox;
+    start.pieces.push_back(std::move(piece));
+    csd.starts.emplace(start.structureId, std::move(start));
+
+    const StructureStart &canonicalStart = csd.starts.at("minecraft:desert_pyramid");
+    const StructurePiece &canonicalPiece = canonicalStart.pieces.front();
+    std::atomic<bool> stop{false};
+    std::atomic<bool> sawTorn{false};
+
+    std::thread writer([&] {
+      for (int i = 0; i < 4000; ++i) {
+        auto lock = canonicalPiece.lockMutableState();
+        const bool settled = (i & 1) != 0;
+        canonicalPiece.boundingBox = settled ? settledBox : initialBox;
+        canonicalPiece.cachedHeightPosition = settled ? 71 : -1;
+        canonicalPiece.hasCachedHeightPosition = settled;
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    std::thread reader([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        const BoundingBox bb = canonicalStart.calculateBoundingBox();
+        const bool isInit = (bb.minY == 64 && bb.maxY == 78);
+        const bool isSettled = (bb.minY == 71 && bb.maxY == 85);
+        if (!isInit && !isSettled)
+          sawTorn.store(true, std::memory_order_relaxed);
+        (void)canonicalPiece.isCloseToChunk(ChunkTicketPos{0, 0}, 12);
+        const StructurePiece copy = canonicalPiece.lockedCopy();
+        if (!(copy.boundingBox.minY == 64 && copy.boundingBox.maxY == 78) &&
+            !(copy.boundingBox.minY == 71 && copy.boundingBox.maxY == 85)) {
+          sawTorn.store(true, std::memory_order_relaxed);
+        }
+      }
+      const nbt::Tag encoded = encodeChunkStructureDataTag(&csd);
+      assert(encoded.isCompound() && encoded.contains("starts"));
+    });
+
+    writer.join();
+    reader.join();
+    assert(!sawTorn.load());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2717,6 +2869,7 @@ int main(int argc, char **argv) {
   testSingleValueRangeConsumesRandomDraws();
   testProtoChunkReloadPreservesCaveAndVoidAir();
   testBatchR2WorldgenFixes(reg, scratchRoot);
+  testS4RP1CarverRetrogenDepthAndStructureRace(reg);
 
   std::cout << "batch1_worldgen_fixes_test passed\n";
   return 0;

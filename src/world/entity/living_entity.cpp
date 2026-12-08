@@ -1911,6 +1911,14 @@ bool LivingEntity::shouldDropLoot(const World &world) const {
 }
 
 std::string LivingEntity::getLootTableId() const {
+  // Matches Java 26.1 Mob.getLootTable (Mob.java:412,424-426): prefer explicit
+  // DeathLootTable NBT override when present before falling back to entity type.
+  if (extraNbt && extraNbt->isCompound()) {
+    if (const nbt::Tag *custom = extraNbt->get("DeathLootTable");
+        custom && custom->isString()) {
+      return custom->asString();
+    }
+  }
   std::string_view typeId = typeName();
   if (typeId.starts_with("minecraft:"))
     typeId.remove_prefix(10);
@@ -1989,13 +1997,20 @@ void LivingEntity::dropFromLootTable(World &world, const DamageSource &source,
   if (lootTableId.empty())
     return;
   dropFromLootTable(world, source, playerKilled, lootTableId);
+  // Matches Java 26.1 Mob.dropFromLootTable (Mob.java:418-421): clear one-shot
+  // DeathLootTable override after evaluation.
+  if (extraNbt && extraNbt->isCompound())
+    extraNbt->erase("DeathLootTable");
 }
 
 void LivingEntity::dropFromLootTable(
     World &world, const DamageSource &source, bool playerKilled,
     std::string_view lootTableId,
     const std::function<void(ItemStack)> &dropConsumer) {
-  const LootTable *table = defaultLootTableRegistry().find(lootTableId);
+  // Matches Java 26.1 LivingEntity.dropFromLootTable (LivingEntity.java:1541-1554):
+  // resolve from the world's active loot table registry (honoring datapack
+  // overrides) and forward optional DeathLootTableSeed to getRandomItems.
+  const LootTable *table = world.lootTables().find(lootTableId);
   if (!table)
     return;
 
@@ -2020,7 +2035,15 @@ void LivingEntity::dropFromLootTable(
     }
   }
 
-  for (auto &stack : table->getRandomItems(params)) {
+  std::int64_t lootTableSeed = 0;
+  if (extraNbt && extraNbt->isCompound()) {
+    if (const nbt::Tag *seedTag = extraNbt->get("DeathLootTableSeed");
+        seedTag && seedTag->isInteger()) {
+      lootTableSeed = seedTag->asNumber();
+    }
+  }
+
+  for (auto &stack : table->getRandomItems(params, lootTableSeed)) {
     if (stack.empty())
       continue;
     if (dropConsumer)
@@ -2033,7 +2056,7 @@ void LivingEntity::dropFromLootTable(
 void LivingEntity::dropFromShearingLootTable(
     World &world, std::string_view lootTableId, const ItemStack &tool,
     const std::function<void(ItemStack)> &dropConsumer) {
-  const LootTable *table = defaultLootTableRegistry().find(lootTableId);
+  const LootTable *table = world.lootTables().find(lootTableId);
   if (!table)
     return;
 

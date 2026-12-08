@@ -44,6 +44,10 @@ struct ConsoleOptions {
   /// Override POSIX file descriptors (`< 0` uses `STDIN_FILENO` / `STDOUT_FILENO`).
   int posixInputFd = -1;
   int posixOutputFd = -1;
+
+  /// Override Windows `HANDLE`s (`nullptr` uses `STD_INPUT_HANDLE` / `STD_OUTPUT_HANDLE`).
+  void *winInputHandle = nullptr;
+  void *winOutputHandle = nullptr;
 };
 
 class ServerConsole {
@@ -114,6 +118,12 @@ private:
   int wakePipe_[2]{-1, -1};
   struct TermiosState;
   TermiosState *savedTermios_ = nullptr;
+#else
+  void *inputHandle_ = nullptr;
+  void *outputHandle_ = nullptr;
+  void *stopEvent_ = nullptr;
+  std::mutex winThreadMutex_;
+  void *workerThreadHandle_ = nullptr;
 #endif
   std::thread worker_;
 };

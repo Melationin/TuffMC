@@ -754,9 +754,7 @@ void SessionProgression::bindCallbacks() {
         if (def.rewards.experience > 0)
           pendingRewardXp_ += def.rewards.experience;
         if (!def.rewards.recipes.empty()) {
-          const auto added = recipeBook_.addRecipes(def.rewards.recipes, true);
-          for (const auto &rid : added)
-            pendingAddedRecipes_.push_back(rid);
+          (void)awardRecipes(def.rewards.recipes, /*queueForDirtyFlush=*/true);
         }
         if (!def.rewards.loot.empty()) {
           for (const auto &lt : def.rewards.loot)
@@ -814,7 +812,8 @@ void SessionProgression::loadForPlayer(const std::filesystem::path &worldDir,
       catalog.empty() ? ServerRecipeBook::RecipeValidator{}
                       : ServerRecipeBook::RecipeValidator{
                             [&catalog](std::string_view id) {
-                              return catalog.findById(id) != nullptr;
+                              const auto *entry = catalog.findById(id);
+                              return entry != nullptr && !entry->isSpecial;
                             }};
 
   if (playerDataRoot && playerDataRoot->isCompound()) {
@@ -992,47 +991,31 @@ void SessionProgression::handleSeenAdvancements(Reader &in) {
   }
 }
 
-std::vector<Bytes>
-SessionProgression::handlePlaceRecipe(const ProtocolData &protocol, Reader &in,
+SessionProgression::PlaceRecipeOutcome
+SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
                                         ServerPlayer &player, World &world,
-                                        bool limitedCrafting) {
-  const std::size_t savedPos = in.pos;
-  const PlaceRecipePacket peekPkt = decodePlaceRecipe(in);
-  if (!in.empty())
-    throw ProtocolError("trailing bytes in place_recipe");
-  in.pos = savedPos;
-
-  const int gw = (peekPkt.containerId == 0) ? 2 : 3;
-  const int gh = (peekPkt.containerId == 0) ? 2 : 3;
-  const std::size_t gridLen = static_cast<std::size_t>(gw * gh);
-  lastPlacedGridWidth_ = gw;
-  lastPlacedGridHeight_ = gh;
-  return handlePlaceRecipe(protocol, in, player, world, limitedCrafting, gw, gh,
-                           std::span<ItemStack>(lastPlacedGrid_.data(), gridLen),
-                           1);
-}
-
-std::vector<Bytes> SessionProgression::handlePlaceRecipe(
-    const ProtocolData &protocol, Reader &in, ServerPlayer &player,
-    World &world, bool limitedCrafting, int gridWidth, int gridHeight,
-    std::span<ItemStack> craftingGrid, std::int32_t stateId) {
-  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
-  if (!in.empty())
-    throw ProtocolError("trailing bytes in place_recipe");
+                                        bool limitedCrafting, int gridWidth,
+                                        int gridHeight,
+                                        std::span<ItemStack> craftingGrid) {
+  PlaceRecipeOutcome outcome;
   if (player.isSpectator())
-    return {};
+    return outcome;
 
   const auto *catEntry = recipeCatalog().findByDisplayId(pkt.recipeDisplayId);
   if (!catEntry || catEntry->isSpecial)
-    return {};
+    return outcome;
 
   if (limitedCrafting && !recipeBook_.contains(catEntry->recipeId))
-    return {};
+    return outcome;
 
-  if (!catEntry->isCrafting || gridWidth <= 0 || gridHeight <= 0 ||
-      craftingGrid.size() < static_cast<std::size_t>(gridWidth * gridHeight)) {
-    return {encodePlaceGhostRecipe(protocol, pkt.containerId,
-                                   catEntry->displayEntry.display)};
+  const std::size_t gridLen =
+      (gridWidth > 0 && gridHeight > 0)
+          ? static_cast<std::size_t>(gridWidth * gridHeight)
+          : 0;
+  if (!catEntry->isCrafting || gridLen == 0 || craftingGrid.size() < gridLen) {
+    outcome.sendGhostRecipe = true;
+    outcome.ghostDisplay = catEntry->displayEntry.display;
+    return outcome;
   }
 
   // Build slot placement plan (gridIdx -> ingredient).
@@ -1044,8 +1027,9 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
   if (catEntry->isShaped) {
     if (catEntry->shapedWidth > gridWidth ||
         catEntry->shapedHeight > gridHeight) {
-      return {encodePlaceGhostRecipe(protocol, pkt.containerId,
-                                     catEntry->displayEntry.display)};
+      outcome.sendGhostRecipe = true;
+      outcome.ghostDisplay = catEntry->displayEntry.display;
+      return outcome;
     }
     for (int y = 0; y < catEntry->shapedHeight; ++y) {
       for (int x = 0; x < catEntry->shapedWidth; ++x) {
@@ -1057,10 +1041,10 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
       }
     }
   } else {
-    if (catEntry->shapelessIngredients.size() >
-        static_cast<std::size_t>(gridWidth * gridHeight)) {
-      return {encodePlaceGhostRecipe(protocol, pkt.containerId,
-                                     catEntry->displayEntry.display)};
+    if (catEntry->shapelessIngredients.size() > gridLen) {
+      outcome.sendGhostRecipe = true;
+      outcome.ghostDisplay = catEntry->displayEntry.display;
+      return outcome;
     }
     for (std::size_t i = 0; i < catEntry->shapelessIngredients.size(); ++i) {
       plan.push_back(GridPlacementSlot{static_cast<int>(i),
@@ -1068,28 +1052,34 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
     }
   }
   if (plan.empty())
-    return {};
+    return outcome;
 
   const WorldTagBundle &tags = world.tagBundle();
 
-  // Stage 1: return current craftingGrid items into working copy of inventory[0..35].
+  // Stage 1: return current craftingGrid items into working copy of inventory[0..35]
+  // (matching ServerPlaceRecipe.testClearGrid / clearGrid).
   std::array<ItemStack, 41> workingInv = player.inventory;
-  for (std::size_t i = 0; i < static_cast<std::size_t>(gridWidth * gridHeight);
-       ++i) {
+  bool hadGridItems = false;
+  for (std::size_t i = 0; i < gridLen; ++i) {
     if (!craftingGrid[i].empty()) {
+      hadGridItems = true;
       if (!returnStackToInventory(workingInv, craftingGrid[i])) {
-        // Not enough space in inventory to clear grid.
-        return {};
+        if (!player.creative) {
+          // Not enough space in survival inventory to clear grid -> PostPlaceAction.NOTHING.
+          return outcome;
+        }
       }
     }
   }
 
-  // Check if grid currently matched this recipe (when !useMaxItems, vanilla increments by 1).
+  // Check if grid currently matched this exact recipe (when !useMaxItems, vanilla increments by 1).
   int existingMinCount = 0;
   if (!pkt.useMaxItems) {
+    std::vector<bool> plannedSlot(gridLen, false);
     bool allMatched = true;
     int minExisting = std::numeric_limits<int>::max();
     for (const auto &ps : plan) {
+      plannedSlot[static_cast<std::size_t>(ps.gridIdx)] = true;
       const ItemStack &cur = craftingGrid[static_cast<std::size_t>(ps.gridIdx)];
       if (cur.empty() || !ingredientMatchesWithTags(*ps.ingredient, cur, tags)) {
         allMatched = false;
@@ -1097,13 +1087,20 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
       }
       minExisting = std::min(minExisting, cur.count);
     }
+    if (allMatched) {
+      for (std::size_t i = 0; i < gridLen; ++i) {
+        if (!plannedSlot[i] && !craftingGrid[i].empty()) {
+          allMatched = false;
+          break;
+        }
+      }
+    }
     if (allMatched && minExisting != std::numeric_limits<int>::max())
       existingMinCount = minExisting;
   }
 
-  // Stage 2: greedily allocate 1 craft first (or existingMinCount + 1 if repeating).
-  std::vector<ItemStack> placedGrid(
-      static_cast<std::size_t>(gridWidth * gridHeight));
+  // Stage 2: allocate 1 craft first (or existingMinCount + 1 if repeating).
+  std::vector<ItemStack> placedGrid(gridLen);
   auto tryConsumeOneRound = [&](std::array<ItemStack, 41> &invCopy,
                                 std::vector<ItemStack> &gridCopy) -> bool {
     std::array<ItemStack, 41> rollbackInv = invCopy;
@@ -1148,8 +1145,18 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
   };
 
   if (!tryConsumeOneRound(workingInv, placedGrid)) {
-    return {encodePlaceGhostRecipe(protocol, pkt.containerId,
-                                   catEntry->displayEntry.display)};
+    // ServerPlaceRecipe.java:74-76: clear grid back into inventory even when
+    // ingredients are missing, then emit PLACE_GHOST_RECIPE.
+    if (hadGridItems) {
+      for (int s = 0; s < 36; ++s)
+        player.setInventoryItem(s, workingInv[static_cast<std::size_t>(s)]);
+      for (std::size_t i = 0; i < gridLen; ++i)
+        craftingGrid[i] = ItemStack{};
+      outcome.mutated = true;
+    }
+    outcome.sendGhostRecipe = true;
+    outcome.ghostDisplay = catEntry->displayEntry.display;
+    return outcome;
   }
 
   const int targetRounds =
@@ -1159,7 +1166,7 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
       break;
   }
 
-  // Commit workingInv and placedGrid to authoritative ServerPlayer & grid.
+  // Commit workingInv and placedGrid to authoritative ServerPlayer & active grid.
   for (int s = 0; s < 36; ++s)
     player.setInventoryItem(s, workingInv[static_cast<std::size_t>(s)]);
   for (std::size_t i = 0; i < placedGrid.size(); ++i)
@@ -1167,37 +1174,82 @@ std::vector<Bytes> SessionProgression::handlePlaceRecipe(
 
   auto match = defaultRecipeRegistry().matchCrafting(
       gridWidth, gridHeight,
-      std::span<const ItemStack>(placedGrid.data(), placedGrid.size()));
-  lastPlacedOutput_ = match ? match->result : catEntry->resultStack;
+      std::span<const ItemStack>(placedGrid.data(), placedGrid.size()), &world);
+  outcome.craftingOutput = match ? match->result : catEntry->resultStack;
+  lastPlacedOutput_ = outcome.craftingOutput;
+  outcome.mutated = true;
+  return outcome;
+}
 
-  // Build container_set_content frame matching protocol 775 slot layout.
-  std::vector<ItemStack> wireSlots;
-  if (pkt.containerId == 0 && gridWidth == 2 && gridHeight == 2) {
-    wireSlots.reserve(46);
-    wireSlots.push_back(lastPlacedOutput_);
-    for (std::size_t i = 0; i < 4; ++i)
-      wireSlots.push_back(craftingGrid[i]);
-    for (int i = 5; i <= 8; ++i)
-      wireSlots.push_back(player.inventory[static_cast<std::size_t>(39 - (i - 5))]);
-    for (int i = 9; i <= 35; ++i)
-      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
-    for (int i = 0; i <= 8; ++i)
-      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
-    wireSlots.push_back(player.inventory[40]);
-  } else {
-    wireSlots.reserve(10 + 36);
-    wireSlots.push_back(lastPlacedOutput_);
-    for (std::size_t i = 0; i < 9; ++i) {
-      wireSlots.push_back(i < craftingGrid.size() ? craftingGrid[i]
-                                                  : ItemStack{});
+std::vector<Bytes>
+SessionProgression::handlePlaceRecipe(const ProtocolData &protocol, Reader &in,
+                                        ServerPlayer &player, World &world,
+                                        bool limitedCrafting) {
+  const std::size_t savedPos = in.pos;
+  const PlaceRecipePacket peekPkt = decodePlaceRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in place_recipe");
+  in.pos = savedPos;
+
+  const int gw = (peekPkt.containerId == 0) ? 2 : 3;
+  const int gh = (peekPkt.containerId == 0) ? 2 : 3;
+  const std::size_t gridLen = static_cast<std::size_t>(gw * gh);
+  lastPlacedGridWidth_ = gw;
+  lastPlacedGridHeight_ = gh;
+  return handlePlaceRecipe(protocol, in, player, world, limitedCrafting, gw, gh,
+                           std::span<ItemStack>(lastPlacedGrid_.data(), gridLen),
+                           1, ItemStack{});
+}
+
+std::vector<Bytes> SessionProgression::handlePlaceRecipe(
+    const ProtocolData &protocol, Reader &in, ServerPlayer &player,
+    World &world, bool limitedCrafting, int gridWidth, int gridHeight,
+    std::span<ItemStack> craftingGrid, std::int32_t stateId,
+    const ItemStack &carriedItem) {
+  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in place_recipe");
+
+  const PlaceRecipeOutcome outcome = placeRecipeIntoGrid(
+      pkt, player, world, limitedCrafting, gridWidth, gridHeight, craftingGrid);
+
+  std::vector<Bytes> frames;
+  if (outcome.mutated) {
+    // Build container_set_content frame matching protocol 775 slot layout.
+    std::vector<ItemStack> wireSlots;
+    if (pkt.containerId == 0 && gridWidth == 2 && gridHeight == 2) {
+      wireSlots.reserve(46);
+      wireSlots.push_back(outcome.craftingOutput);
+      for (std::size_t i = 0; i < 4; ++i)
+        wireSlots.push_back(craftingGrid[i]);
+      for (int i = 5; i <= 8; ++i)
+        wireSlots.push_back(
+            player.inventory[static_cast<std::size_t>(39 - (i - 5))]);
+      for (int i = 9; i <= 35; ++i)
+        wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+      for (int i = 0; i <= 8; ++i)
+        wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+      wireSlots.push_back(player.inventory[40]);
+    } else {
+      wireSlots.reserve(10 + 36);
+      wireSlots.push_back(outcome.craftingOutput);
+      for (std::size_t i = 0; i < 9; ++i) {
+        wireSlots.push_back(i < craftingGrid.size() ? craftingGrid[i]
+                                                    : ItemStack{});
+      }
+      for (int i = 9; i <= 35; ++i)
+        wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+      for (int i = 0; i <= 8; ++i)
+        wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
     }
-    for (int i = 9; i <= 35; ++i)
-      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
-    for (int i = 0; i <= 8; ++i)
-      wireSlots.push_back(player.inventory[static_cast<std::size_t>(i)]);
+    frames.push_back(encodeContainerSetContent(
+        protocol, pkt.containerId, stateId, wireSlots, carriedItem));
   }
-  return {encodeContainerSetContent(protocol, pkt.containerId, stateId,
-                                    wireSlots, ItemStack{})};
+  if (outcome.sendGhostRecipe && outcome.ghostDisplay) {
+    frames.push_back(
+        encodePlaceGhostRecipe(protocol, pkt.containerId, *outcome.ghostDisplay));
+  }
+  return frames;
 }
 
 // ---------------------------------------------------------------------------
@@ -1225,10 +1277,16 @@ void SessionProgression::onItemCrafted(std::string_view itemId, int count,
   if (advancementRegistry_ == nullptr)
     return;
   if (player != nullptr) {
-    onInventoryChanged(*player, tags);
+    if (!itemId.empty() && itemByName(normalizeId(itemId)) != nullptr) {
+      onInventoryChanged(*player, itemStack(normalizeId(itemId), n), tags);
+    } else {
+      onInventoryChanged(*player, tags);
+    }
   } else if (!itemId.empty() && itemByName(normalizeId(itemId)) != nullptr) {
+    const ItemStack crafted = itemStack(normalizeId(itemId), n);
     TriggerContext ctx;
-    ctx.inventoryItems.push_back(itemStack(normalizeId(itemId), n));
+    ctx.inventoryItems.push_back(crafted);
+    ctx.changedStack = crafted;
     ctx.occupiedSlots = 1;
     ctx.emptySlots = 40;
     CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
@@ -1295,6 +1353,33 @@ void SessionProgression::onInventoryChanged(const ServerPlayer &player,
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
+  ctx.x = player.position.x;
+  ctx.y = player.position.y;
+  ctx.z = player.position.z;
+  for (const auto &st : player.inventory) {
+    if (st.empty()) {
+      ++ctx.emptySlots;
+    } else {
+      ++ctx.occupiedSlots;
+      if (st.count >= st.maxStackSize())
+        ++ctx.fullSlots;
+      ctx.inventoryItems.push_back(st);
+    }
+  }
+  CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
+                                            advancements_, ctx, tags);
+}
+
+void SessionProgression::onInventoryChanged(const ServerPlayer &player,
+                                            const ItemStack &changedStack,
+                                            const WorldTagBundle *tags) {
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.x = player.position.x;
+  ctx.y = player.position.y;
+  ctx.z = player.position.z;
+  ctx.changedStack = changedStack;
   for (const auto &st : player.inventory) {
     if (st.empty()) {
       ++ctx.emptySlots;
@@ -1364,6 +1449,32 @@ void SessionProgression::onBlockPlaced(const BlockState &state,
                                        tags);
 }
 
+void SessionProgression::onSummonedEntity(std::string_view entityTypeId,
+                                          const WorldTagBundle *tags) {
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.entityType = normalizeId(entityTypeId);
+  CriteriaTriggerEngine::onSummonedEntity(*advancementRegistry_, advancements_,
+                                          ctx, tags);
+}
+
+void SessionProgression::onCuredZombieVillager(std::string_view zombieTypeId,
+                                               std::string_view villagerTypeId,
+                                               const WorldTagBundle *tags) {
+  if (advancementRegistry_ == nullptr)
+    return;
+  TriggerContext ctx;
+  ctx.zombieEntityType =
+      zombieTypeId.empty() ? std::string("minecraft:zombie_villager")
+                           : normalizeId(zombieTypeId);
+  ctx.villagerEntityType =
+      villagerTypeId.empty() ? std::string("minecraft:villager")
+                             : normalizeId(villagerTypeId);
+  CriteriaTriggerEngine::onCuredZombieVillager(*advancementRegistry_,
+                                               advancements_, ctx, tags);
+}
+
 void SessionProgression::onTick(const ServerPlayer &player, const World *world) {
   ++tickCounter_;
   stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
@@ -1414,34 +1525,48 @@ std::vector<std::string> SessionProgression::expandRecipeTargets(
   return expanded;
 }
 
+std::vector<std::string>
+SessionProgression::awardRecipes(std::span<const std::string> ids,
+                                 bool queueForDirtyFlush) {
+  const auto &catalog = recipeCatalog();
+  const ServerRecipeBook::RecipeValidator validator =
+      [&catalog](std::string_view id) {
+        const auto *entry = catalog.findById(id);
+        return entry != nullptr && !entry->isSpecial;
+      };
+  const std::vector<std::string> newlyAdded =
+      recipeBook_.addRecipes(ids, /*markHighlight=*/true, validator);
+  if (newlyAdded.empty())
+    return {};
+
+  if (queueForDirtyFlush) {
+    for (const auto &rid : newlyAdded)
+      pendingAddedRecipes_.push_back(rid);
+  }
+  if (advancementRegistry_ != nullptr) {
+    for (const auto &rid : newlyAdded) {
+      TriggerContext ctx;
+      ctx.recipeId = rid;
+      CriteriaTriggerEngine::onRecipeUnlocked(*advancementRegistry_,
+                                              advancements_, ctx);
+    }
+  }
+  return newlyAdded;
+}
+
 int SessionProgression::grantRecipes(const std::vector<std::string> &ids,
                                      const ProtocolData &protocol,
                                      std::vector<Bytes> &outFrames) {
   const auto &catalog = recipeCatalog();
-  std::vector<std::string> candidates = expandRecipeTargets(ids, false);
-
-  std::vector<std::string> valid;
-  valid.reserve(candidates.size());
-  for (const auto &rid : candidates) {
-    const auto *entry = catalog.findById(rid);
-    if (entry && !entry->isSpecial)
-      valid.push_back(entry->recipeId);
-  }
-
+  const std::vector<std::string> candidates = expandRecipeTargets(ids, false);
   const std::vector<std::string> newlyAdded =
-      recipeBook_.addRecipes(valid, /*markHighlight=*/true);
+      awardRecipes(candidates, /*queueForDirtyFlush=*/false);
   if (newlyAdded.empty())
     return 0;
 
   std::vector<RecipeDisplayEntry> wireEntries;
   wireEntries.reserve(newlyAdded.size());
   for (const auto &rid : newlyAdded) {
-    if (advancementRegistry_ != nullptr) {
-      TriggerContext ctx;
-      ctx.recipeId = rid;
-      CriteriaTriggerEngine::onRecipeUnlocked(*advancementRegistry_,
-                                              advancements_, ctx);
-    }
     if (const auto *entry = catalog.findById(rid)) {
       RecipeDisplayEntry wire = entry->displayEntry;
       wire.notification = entry->showNotification;

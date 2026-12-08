@@ -75,11 +75,14 @@ bool ServerRecipeBook::removeHighlight(std::string_view recipeId) {
 
 std::vector<std::string>
 ServerRecipeBook::addRecipes(std::span<const std::string> recipeIds,
-                             bool markHighlight) {
+                             bool markHighlight,
+                             const RecipeValidator &validator) {
   std::vector<std::string> added;
   for (const auto &raw : recipeIds) {
     const std::string norm = normalizeId(raw);
     if (norm.empty())
+      continue;
+    if (validator && !validator(norm))
       continue;
     if (known_.insert(norm).second) {
       if (markHighlight)

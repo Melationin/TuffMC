@@ -1073,7 +1073,7 @@ void Session::handle(Reader &in) {
     if (id != 0)
       throw ProtocolError("expected handshake");
     const int version = in.varInt();
-    (void)in.string(255 * 3);
+    (void)in.string(255);
     (void)in.i16();
     const int next = in.varInt();
     if (!in.empty() || (next != 1 && next != 2))
@@ -2309,13 +2309,7 @@ void Session::play(int id, Reader &in) {
     if (progression_)
       progression_->handleSeenAdvancements(in);
   } else if (is("place_recipe")) {
-    if (progression_ && playerEntity_ && world_) {
-      for (const Bytes &frameBytes : progression_->handlePlaceRecipe(
-               data_, in, *playerEntity_, *world_,
-               world_->rules.limitedCrafting)) {
-        sendSyncedPacket(frameBytes);
-      }
-    }
+    handlePlaceRecipe(in);
   } else if (is("change_game_mode")) {
     const int mode = in.varInt();
     if (!in.empty())
@@ -2455,7 +2449,7 @@ void Session::play(int id, Reader &in) {
     std::vector<std::string> pages;
     pages.reserve(static_cast<std::size_t>(pageCount));
     const auto readBookText = [&](std::size_t maxCodeUnits) {
-      std::string value = in.string(maxCodeUnits * 3);
+      std::string value = in.string(maxCodeUnits);
       if (!bookEditTextFits(value, maxCodeUnits))
         throw ProtocolError("edit_book text too long");
       return value;
@@ -4739,7 +4733,7 @@ void Session::handleTeleportToEntityPacket(Reader &in) {
 
 void Session::handleSetCommandMinecartPacket(Reader &in) {
   const int entityId = in.varInt();
-  const std::string command = in.string(32767 * 3);
+  const std::string command = in.string(32767);
   const bool trackOutput = in.bool_();
   if (!in.empty())
     throw ProtocolError("invalid set_command_minecart");

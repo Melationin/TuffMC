@@ -210,16 +210,14 @@ void placeDesertPyramid(const StructurePiece &piece, WorldGenRegion &region,
   // 下沉偏移始终由 `postProcess` 的 `rng` 抽取 `-rng.nextInt(3)`；
   // 首次贴地时记录未下沉的地面高度至 `piece.cachedHeightPosition`（`hasCachedHeightPosition = true`）
   // 并直接平移规范 `piece.boundingBox`，跨区块与保存 `BB` 均复用已平移包围盒。
-  StructurePiece p = piece;
+  StructurePiece p = piece.lockedCopy();
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   const int sinkOffset = -rng.nextInt(3);
   if (!updateHeightPositionToLowestGroundHeight(region, p, sinkOffset)) {
     return;
   }
-  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
-    piece.boundingBox = p.boundingBox;
-    piece.cachedHeightPosition = p.cachedHeightPosition;
-    piece.hasCachedHeightPosition = true;
+  if (p.hasCachedHeightPosition) {
+    (void)piece.tryCommitSettledHeight(p.boundingBox, p.cachedHeightPosition);
   }
 
   constexpr int kWidth = 21;
@@ -656,14 +654,12 @@ std::optional<StructureStart> generateJungleTemple(
 
 void placeJungleTemple(const StructurePiece &piece, WorldGenRegion &region,
                        const BoundingBox &chunkBounds, RandomSource &rng) {
-  StructurePiece p = piece;
+  StructurePiece p = piece.lockedCopy();
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
-  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
-    piece.boundingBox = p.boundingBox;
-    piece.cachedHeightPosition = p.cachedHeightPosition;
-    piece.hasCachedHeightPosition = true;
+  if (p.hasCachedHeightPosition) {
+    (void)piece.tryCommitSettledHeight(p.boundingBox, p.cachedHeightPosition);
   }
 
   constexpr int kWidth = 12;
@@ -997,14 +993,12 @@ std::optional<StructureStart> generateSwampHut(
 
 void placeSwampHut(const StructurePiece &piece, WorldGenRegion &region,
                    const BoundingBox &chunkBounds, RandomSource &rng) {
-  StructurePiece p = piece;
+  StructurePiece p = piece.lockedCopy();
   p.liquidSettings = LiquidSettings::IgnoreWaterlogging;
   if (!updateAverageGroundHeight(region, p, chunkBounds, 0))
     return;
-  if (!piece.hasCachedHeightPosition && p.hasCachedHeightPosition) {
-    piece.boundingBox = p.boundingBox;
-    piece.cachedHeightPosition = p.cachedHeightPosition;
-    piece.hasCachedHeightPosition = true;
+  if (p.hasCachedHeightPosition) {
+    (void)piece.tryCommitSettledHeight(p.boundingBox, p.cachedHeightPosition);
   }
 
   const BlockState planks = Blocks::SPRUCE_PLANKS.defaultState();
@@ -1197,16 +1191,29 @@ void placeShipwreck(const StructurePiece &piece,
   constexpr std::uint32_t kFlagHasCachedY = 1u << 1;
 
   const bool isBeached = (piece.variant != 0);
-  const bool alreadyAdjusted =
-      piece.hasCachedHeightPosition || (piece.flags & kFlagHeightAdjusted) != 0u;
+  bool alreadyAdjusted = false;
+  bool hasCachedY = false;
+  int cachedY = piece.position.y;
+  {
+    auto lock = piece.lockMutableState();
+    alreadyAdjusted =
+        piece.hasCachedHeightPosition || (piece.flags & kFlagHeightAdjusted) != 0u;
+    hasCachedY =
+        piece.hasCachedHeightPosition || (piece.flags & kFlagHasCachedY) != 0u;
+    cachedY = piece.cachedHeightPosition;
+    if (alreadyAdjusted && hasCachedY) {
+      piece.hasCachedHeightPosition = true;
+      piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
+    }
+  }
   const bool tooBig = (tmpl->size.x > 32 || tmpl->size.y > 32);
 
   Pos placementPos = piece.position;
+  bool computedNewAdjustedY = false;
+  int newAdjustedY = placementPos.y;
   if (alreadyAdjusted) {
-    if (piece.hasCachedHeightPosition || (piece.flags & kFlagHasCachedY) != 0u) {
-      placementPos.y = piece.cachedHeightPosition;
-      piece.hasCachedHeightPosition = true;
-      piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
+    if (hasCachedY) {
+      placementPos.y = cachedY;
     }
   } else if (!tooBig) {
     const HeightmapType hmType = isBeached ? HeightmapType::WorldSurfaceWG
@@ -1244,19 +1251,31 @@ void placeShipwreck(const StructurePiece &piece,
       // Matches Java 26.1 `ShipwreckPieces.ShipwreckPiece.postProcess` / `calculateBeachedPosition`
       // (`ShipwreckPieces.java:166,178-185`): roll burial depth from placement `rng` on the first
       // chunk and cache/retain the adjusted Y across all subsequent chunks of the wreck.
-      const int adjustedY =
+      newAdjustedY =
           isBeached ? (minTerrainY - tmpl->size.y / 2 - rng.nextInt(3)) : mean;
-      placementPos.y = adjustedY;
-      piece.cachedHeightPosition = adjustedY;
-      piece.hasCachedHeightPosition = true;
-      piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
+      placementPos.y = newAdjustedY;
+      computedNewAdjustedY = true;
     }
   }
   // Matches Java 26.1 `TemplateStructurePiece.postProcess` (`TemplateStructurePiece.java:92`):
   // keep canonical `piece.boundingBox` aligned with the fitted `placementPos` so
-  // subsequent chunks and saved NBT `BB` reflect the settled height.
-  piece.boundingBox =
-      tmpl->boundingBox(placementPos, piece.rotation, piece.pivot, piece.mirror);
+  // subsequent chunks and saved NBT `BB` reflect the settled height, synchronized
+  // against concurrent StructureReferences / serialization readers.
+  {
+    auto lock = piece.lockMutableState();
+    if (computedNewAdjustedY) {
+      if (piece.hasCachedHeightPosition ||
+          (piece.flags & kFlagHasCachedY) != 0u) {
+        placementPos.y = piece.cachedHeightPosition;
+      } else {
+        piece.cachedHeightPosition = newAdjustedY;
+        piece.hasCachedHeightPosition = true;
+        piece.flags |= (kFlagHeightAdjusted | kFlagHasCachedY);
+      }
+    }
+    piece.boundingBox =
+        tmpl->boundingBox(placementPos, piece.rotation, piece.pivot, piece.mirror);
+  }
 
   const std::array<StructureProcessor, 0> noInline{};
   (void)placeStructureTemplateWithCustomProcessors(

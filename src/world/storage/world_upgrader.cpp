@@ -1969,6 +1969,23 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
           const auto rr = region::readChunkNbt(dir, cx, cz);
           if (rr.status == region::ReadStatus::Missing)
             continue;
+          // Matches Java 26.1 RegionFile.createExternalChunkInputStream /
+          // doesChunkExist (RegionFile.java:192-197,244-246) and
+          // RegionStorageUpgrader.tryProcessOnePosition (line 222):
+          // missing external .mcc payload logs a warning and skips that slot
+          // rather than aborting and rolling back the entire world upgrade.
+          if (rr.status == region::ReadStatus::Corrupt &&
+              rr.detail.find("external chunk file missing") !=
+                  std::string::npos) {
+            std::cerr << "Warning: skipping POI chunk (" << cx << "," << cz
+                      << ") in " << dimId << " during upgrade: " << rr.detail
+                      << "\n";
+            ++result.skippedChunks;
+            reportProgress("upgrade_poi", dimId, 0, result.upgradedChunks,
+                           result.skippedChunks,
+                           std::to_string(cx) + "," + std::to_string(cz));
+            continue;
+          }
           if (rr.status != region::ReadStatus::Found) {
             throw std::runtime_error("corrupt poi chunk during upgrade (" +
                                      std::to_string(cx) + "," +

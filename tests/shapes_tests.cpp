@@ -1,8 +1,10 @@
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/rail.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include <array>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -443,6 +445,60 @@ int main() {
                 "S3A-R-P1-2: redstone wire survives on mud/soul_sand");
         require(diodeCanSurvive(w, {2, 64, 2}),
                 "S3A-R-P1-2: diode survives on mud/soul_sand");
+      }
+    }
+
+    // S5D-P0-14: ShulkerBoxBlock.getBlockSupportShape uses full cube when closed
+    // and SHAPES_OPEN_SUPPORT.get(facing.getOpposite()) (1px plate) when open.
+    {
+      const Pos sp{3, 64, 3};
+      const BlockState upShulker =
+          Blocks::SHULKER_BOX.defaultState().with("facing", "up");
+      w.setBlock(sp, upShulker, 0);
+      auto be = w.getBlockEntity<ShulkerBoxBlockEntity>(sp);
+      require(be != nullptr && be->isClosed(),
+              "S5D-P0-14: shulker box starts closed");
+
+      const std::array<Direction, 6> allDirs{
+          Direction::Down,  Direction::Up,   Direction::North,
+          Direction::South, Direction::West, Direction::East};
+      for (Direction d : allDirs) {
+        for (SupportType st :
+             {SupportType::Full, SupportType::Center, SupportType::Rigid}) {
+          require(faceSturdy(w, sp, upShulker, d, st),
+                  "S5D-P0-14: closed shulker box is sturdy on all faces");
+          require(faceSturdy(w, sp, upShulker, d, CollisionContext::empty(), st),
+                  "S5D-P0-14: closed shulker box (context) is sturdy on all faces");
+        }
+      }
+
+      // Open shulker facing Up -> only opposite face (Down) is sturdy.
+      be->animationStatus = ShulkerAnimationStatus::Opened;
+      be->progress = 1.0f;
+      be->progressOld = 1.0f;
+      for (Direction d : allDirs) {
+        const bool expected = (d == Direction::Down);
+        for (SupportType st :
+             {SupportType::Full, SupportType::Center, SupportType::Rigid}) {
+          require(faceSturdy(w, sp, upShulker, d, st) == expected,
+                  "S5D-P0-14: open Up shulker sturdy only on Down face");
+          require(faceSturdy(w, sp, upShulker, d, CollisionContext::empty(), st) ==
+                      expected,
+                  "S5D-P0-14: open Up shulker (context) sturdy only on Down face");
+        }
+      }
+
+      // Open shulker facing North -> only opposite face (South) is sturdy.
+      const BlockState northShulker =
+          Blocks::SHULKER_BOX.defaultState().with("facing", "north");
+      w.rawSetBlock(sp, northShulker);
+      for (Direction d : allDirs) {
+        const bool expected = (d == Direction::South);
+        for (SupportType st :
+             {SupportType::Full, SupportType::Center, SupportType::Rigid}) {
+          require(faceSturdy(w, sp, northShulker, d, st) == expected,
+                  "S5D-P0-14: open North shulker sturdy only on South face");
+        }
       }
     }
     std::cout << "shape tests passed\n";

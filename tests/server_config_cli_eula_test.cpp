@@ -625,6 +625,81 @@ void testEulaFlow(const std::filesystem::path &dir) {
   }
 }
 
+void testWatchdogMaxTickTimeResolution() {
+  // 1. Default -> 60000 ms (matches Vanilla 26.1 DedicatedServerProperties)
+  {
+    EffectiveConfigInput in;
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok, "default effective config ok");
+    require(res.config.effectiveWatchdogMaxTickTimeMs() == 60000,
+            "S5B-P0-15: default effectiveWatchdogMaxTickTimeMs == 60000");
+  }
+
+  // 2. server.properties max-tick-time=15000 -> 15000 ms
+  {
+    EffectiveConfigInput in;
+    in.serverProperties = ServerProperties::parse("max-tick-time=15000\n");
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok && res.config.effectiveWatchdogMaxTickTimeMs() == 15000,
+            "S5B-P0-15: server.properties max-tick-time=15000");
+  }
+
+  // 3. server.properties max-tick-time=-1 (or 0) -> disabled (0)
+  {
+    EffectiveConfigInput in;
+    in.serverProperties = ServerProperties::parse("max-tick-time=-1\n");
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok && res.config.effectiveWatchdogMaxTickTimeMs() == 0,
+            "S5B-P0-15: max-tick-time=-1 disables watchdog");
+  }
+
+  // 4. tuff.toml watchdog.max_tick_time_ms overrides server.properties
+  {
+    const auto tomlRes =
+        parseTuffToml("config_version = 1\n[watchdog]\nmax_tick_time_ms = 25000\n",
+                      "tuff.toml");
+    require(tomlRes.ok, "toml parse ok");
+    EffectiveConfigInput in;
+    in.serverProperties = ServerProperties::parse("max-tick-time=60000\n");
+    in.toml = tomlRes.config;
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok && res.config.effectiveWatchdogMaxTickTimeMs() == 25000,
+            "S5B-P0-15: tuff.toml watchdog.max_tick_time_ms=25000 overrides");
+  }
+
+  // 5. tuff.toml watchdog.max_tick_time_ms = -1 disables watchdog even when max-tick-time > 0
+  {
+    const auto tomlRes =
+        parseTuffToml("config_version = 1\n[watchdog]\nmax_tick_time_ms = -1\n",
+                      "tuff.toml");
+    require(tomlRes.ok, "toml parse ok");
+    EffectiveConfigInput in;
+    in.serverProperties = ServerProperties::parse("max-tick-time=60000\n");
+    in.toml = tomlRes.config;
+    in.envOverrides = std::map<std::string, std::string>{};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok && res.config.effectiveWatchdogMaxTickTimeMs() == 0,
+            "S5B-P0-15: tuff.toml watchdog.max_tick_time_ms=-1 disables watchdog");
+  }
+
+  // 6. Env TUFF_MAX_TICK_TIME propagates to effectiveWatchdogMaxTickTimeMs and toServerProperties
+  {
+    EffectiveConfigInput in;
+    in.envOverrides =
+        std::map<std::string, std::string>{{"TUFF_MAX_TICK_TIME", "12000"}};
+    const auto res = resolveEffectiveConfig(in);
+    require(res.ok && res.config.effectiveWatchdogMaxTickTimeMs() == 12000,
+            "S5B-P0-15: TUFF_MAX_TICK_TIME=12000");
+    const auto sp = res.config.toServerProperties();
+    require(sp.extraProperties.at("max-tick-time") == "12000",
+            "S5B-P0-15: toServerProperties preserves overridden max-tick-time");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -642,6 +717,7 @@ int main(int argc, char **argv) {
   testSeedHashingAndRandomSeed();
   testPropertiesPreserveAndIso88591(scratch);
   testEulaFlow(scratch);
+  testWatchdogMaxTickTimeResolution();
 
   std::cout << "server_config_cli_eula_test: ALL PASSED" << std::endl;
   return 0;

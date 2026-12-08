@@ -146,6 +146,18 @@ public:
   void handleRecipeBookSeenRecipe(Reader &in);
   void handleSeenAdvancements(Reader &in);
 
+  struct PlaceRecipeOutcome {
+    bool mutated = false;
+    bool sendGhostRecipe = false;
+    std::optional<RecipeDisplay> ghostDisplay;
+    ItemStack craftingOutput;
+  };
+
+  PlaceRecipeOutcome placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
+                                         ServerPlayer &player, World &world,
+                                         bool limitedCrafting, int gridWidth,
+                                         int gridHeight,
+                                         std::span<ItemStack> craftingGrid);
   std::vector<Bytes> handlePlaceRecipe(const ProtocolData &protocol, Reader &in,
                                        ServerPlayer &player, World &world,
                                        bool limitedCrafting);
@@ -154,7 +166,8 @@ public:
                                        bool limitedCrafting, int gridWidth,
                                        int gridHeight,
                                        std::span<ItemStack> craftingGrid,
-                                       std::int32_t stateId = 1);
+                                       std::int32_t stateId = 1,
+                                       const ItemStack &carriedItem = {});
 
   // --- 玩法事件钩子（同步更新 StatsCounter + CriteriaTriggerEngine） ---
   void onBlockMined(std::string_view blockId,
@@ -182,6 +195,9 @@ public:
                         const WorldTagBundle *tags = nullptr);
   void onInventoryChanged(const ServerPlayer &player,
                           const WorldTagBundle *tags = nullptr);
+  void onInventoryChanged(const ServerPlayer &player,
+                          const ItemStack &changedStack,
+                          const WorldTagBundle *tags = nullptr);
   void onDimensionChanged(std::string_view from, std::string_view to,
                           const WorldTagBundle *tags = nullptr);
   void onConsumeItem(const ItemStack &stack,
@@ -190,9 +206,16 @@ public:
                      const WorldTagBundle *tags = nullptr);
   void onBlockPlaced(const BlockState &state, const ServerPlayer &player,
                      const WorldTagBundle *tags = nullptr);
+  void onSummonedEntity(std::string_view entityTypeId,
+                        const WorldTagBundle *tags = nullptr);
+  void onCuredZombieVillager(std::string_view zombieTypeId,
+                             std::string_view villagerTypeId,
+                             const WorldTagBundle *tags = nullptr);
   void onTick(const ServerPlayer &player, const World *world = nullptr);
 
-  // --- `/recipe give|take` 接口 ---
+  // --- `/recipe give|take` 与进度奖励统一配方解锁接口 ---
+  std::vector<std::string> awardRecipes(std::span<const std::string> ids,
+                                        bool queueForDirtyFlush = true);
   int grantRecipes(const std::vector<std::string> &ids,
                    const ProtocolData &protocol,
                    std::vector<Bytes> &outFrames);

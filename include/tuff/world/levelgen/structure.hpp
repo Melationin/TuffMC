@@ -364,15 +364,52 @@ struct StructurePiece {
   float integrity = 1.0f;
   std::string lootTable;
   std::vector<int> extraData;
+  struct PieceStateMutex {
+    mutable std::mutex mtx;
+    PieceStateMutex() noexcept = default;
+    PieceStateMutex(const PieceStateMutex &) noexcept {}
+    PieceStateMutex &operator=(const PieceStateMutex &) noexcept {
+      return *this;
+    }
+    PieceStateMutex(PieceStateMutex &&) noexcept {}
+    PieceStateMutex &operator=(PieceStateMutex &&) noexcept { return *this; }
+  };
+
   mutable int cachedHeightPosition = -1;
   mutable bool hasCachedHeightPosition = false;
+  mutable PieceStateMutex mutableStateMutex_{};
+
+  std::unique_lock<std::mutex> lockMutableState() const {
+    return std::unique_lock<std::mutex>(mutableStateMutex_.mtx);
+  }
+
+  BoundingBox readBoundingBox() const noexcept {
+    std::lock_guard<std::mutex> lock(mutableStateMutex_.mtx);
+    return boundingBox;
+  }
+
+  StructurePiece lockedCopy() const {
+    std::lock_guard<std::mutex> lock(mutableStateMutex_.mtx);
+    return *this;
+  }
+
+  bool tryCommitSettledHeight(const BoundingBox &newBox,
+                              int newCachedHeight) const noexcept {
+    std::lock_guard<std::mutex> lock(mutableStateMutex_.mtx);
+    if (hasCachedHeightPosition)
+      return false;
+    boundingBox = newBox;
+    cachedHeightPosition = newCachedHeight;
+    hasCachedHeightPosition = true;
+    return true;
+  }
 
   bool isCloseToChunk(ChunkTicketPos pos, int padding) const noexcept {
     const int minBlockX = pos.x * 16 - padding;
     const int minBlockZ = pos.z * 16 - padding;
-    return boundingBox.intersectsXZ(minBlockX, minBlockZ,
-                                    minBlockX + 15 + 2 * padding,
-                                    minBlockZ + 15 + 2 * padding);
+    const BoundingBox bb = readBoundingBox();
+    return bb.intersectsXZ(minBlockX, minBlockZ, minBlockX + 15 + 2 * padding,
+                           minBlockZ + 15 + 2 * padding);
   }
 };
 

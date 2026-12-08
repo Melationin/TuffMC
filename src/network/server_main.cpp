@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -57,9 +58,13 @@
 #include <mutex>
 #include <thread>
 #include <tuple>
+#include <cctype>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -243,6 +248,10 @@ const char *consoleText(std::string_view key) {
       {"commands.save.alreadyOn", "Saving is already turned on"},
       {"commands.save.enabled", "Automatic saving is now enabled"},
       {"commands.stop.stopping", "Stopping the server"},
+      {"argument.player.unknown", "That player does not exist"},
+      {"argument.entity.notfound.player", "No player was found"},
+      {"argument.player.entities",
+       "Only players may be affected by this command, but the provided selector includes entities"},
   };
   const auto it = table.find(key);
   return it == table.end() ? nullptr : it->second;
@@ -265,36 +274,76 @@ std::string formatConsole(const command::Message &message) {
 
 // Reads complete lines off the server stdin. The reader runs on its own thread
 // so a blocking read never stalls the tick loop; the loop drains the queue.
+// On both POSIX and Windows, stop() cancels/wakes the reader immediately so
+// shutdown never hangs waiting for stdin and always releases session.lock.
 class ConsoleInput {
 public:
   explicit ConsoleInput(bool enabled = true) {
+    if (!enabled)
+      return;
 #ifndef _WIN32
-    if (enabled) {
-      if (::pipe(wakePipe_) != 0)
-        wakePipe_[0] = wakePipe_[1] = -1;
-    }
+    if (::pipe(wakePipe_) != 0)
+      wakePipe_[0] = wakePipe_[1] = -1;
+#else
+    stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 #endif
-    if (enabled)
-      worker_ = std::thread([this] { run(); });
+    worker_ = std::thread([this] { run(); });
   }
-  ~ConsoleInput() {
-    done_ = true;
+  ~ConsoleInput() { stop(); }
+
+  ConsoleInput(const ConsoleInput &) = delete;
+  ConsoleInput &operator=(const ConsoleInput &) = delete;
+
+  void stop() noexcept {
+    done_.store(true, std::memory_order_release);
 #ifndef _WIN32
     if (wakePipe_[1] >= 0) {
       const char wake = 1;
       while (::write(wakePipe_[1], &wake, 1) < 0 && errno == EINTR) {
       }
     }
+#else
+    if (stopEvent_ != nullptr) {
+      (void)SetEvent(stopEvent_);
+    }
+    {
+      std::lock_guard<std::mutex> lock(winThreadMutex_);
+      if (workerThreadHandle_ != nullptr) {
+        (void)CancelSynchronousIo(workerThreadHandle_);
+      }
+    }
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr) {
+      DWORD mode = 0;
+      if (GetConsoleMode(hIn, &mode)) {
+        INPUT_RECORD rec{};
+        rec.EventType = FOCUS_EVENT;
+        DWORD written = 0;
+        (void)WriteConsoleInputW(hIn, &rec, 1, &written);
+      } else {
+        (void)CancelIoEx(hIn, nullptr);
+      }
+    }
 #endif
     if (worker_.joinable())
       worker_.join();
 #ifndef _WIN32
-    if (wakePipe_[0] >= 0)
+    if (wakePipe_[0] >= 0) {
       ::close(wakePipe_[0]);
-    if (wakePipe_[1] >= 0)
+      wakePipe_[0] = -1;
+    }
+    if (wakePipe_[1] >= 0) {
       ::close(wakePipe_[1]);
+      wakePipe_[1] = -1;
+    }
+#else
+    if (stopEvent_ != nullptr) {
+      (void)CloseHandle(stopEvent_);
+      stopEvent_ = nullptr;
+    }
 #endif
   }
+
   // Returns false when no complete line is pending.
   bool next(std::string &line) {
     std::lock_guard lock(mutex_);
@@ -318,52 +367,191 @@ private:
   void run() {
     std::string buffer;
 #ifndef _WIN32
-    if (wakePipe_[0] >= 0) {
-      while (!done_) {
-        struct pollfd fds[2]{
-            {STDIN_FILENO, POLLIN, 0},
-            {wakePipe_[0], POLLIN, 0},
-        };
-        const int ready = ::poll(fds, 2, -1);
-        if (ready < 0) {
+    while (!done_.load(std::memory_order_acquire)) {
+      struct pollfd fds[2]{
+          {STDIN_FILENO, POLLIN, 0},
+          {wakePipe_[0], POLLIN, 0},
+      };
+      const nfds_t nfds = wakePipe_[0] >= 0 ? 2 : 1;
+      const int timeoutMs = wakePipe_[0] >= 0 ? -1 : 25;
+      const int ready = ::poll(fds, nfds, timeoutMs);
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if (ready == 0)
+        continue;
+      if (done_.load(std::memory_order_acquire) ||
+          (nfds == 2 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))) {
+        break;
+      }
+      if (fds[0].revents & (POLLIN | POLLHUP)) {
+        char ch = 0;
+        const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+        if (n == 0)
+          break;
+        if (n < 0) {
           if (errno == EINTR)
             continue;
           break;
         }
-        if (done_ || (fds[1].revents & (POLLIN | POLLERR | POLLHUP)))
-          break;
-        if (fds[0].revents & (POLLIN | POLLHUP)) {
-          char ch = 0;
-          const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
-          if (n == 0)
-            break;
-          if (n < 0) {
-            if (errno == EINTR)
-              continue;
+        if (ch != '\n' && ch != '\r') {
+          buffer.push_back(ch);
+          continue;
+        }
+        pushLine(buffer);
+        continue;
+      }
+      if (fds[0].revents & (POLLERR | POLLNVAL))
+        break;
+    }
+    pushLine(buffer);
+#else
+    HANDLE dupThread = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                        GetCurrentProcess(), &dupThread, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS)) {
+      std::lock_guard<std::mutex> lock(winThreadMutex_);
+      workerThreadHandle_ = dupThread;
+    }
+    struct WinThreadHandleGuard {
+      std::mutex &mtx;
+      HANDLE &slot;
+      ~WinThreadHandleGuard() {
+        HANDLE h = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(mtx);
+          h = slot;
+          slot = nullptr;
+        }
+        if (h != nullptr)
+          (void)CloseHandle(h);
+      }
+    } threadHandleGuard{winThreadMutex_, workerThreadHandle_};
+
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr)
+      return;
+
+    DWORD consoleMode = 0;
+    if (GetConsoleMode(hIn, &consoleMode)) {
+      while (!done_.load(std::memory_order_acquire)) {
+        if (stopEvent_ != nullptr) {
+          HANDLE waits[2]{stopEvent_, hIn};
+          const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+          if (w == WAIT_OBJECT_0 || w == WAIT_FAILED ||
+              done_.load(std::memory_order_acquire)) {
             break;
           }
-          if (ch != '\n' && ch != '\r') {
-            buffer.push_back(ch);
+          if (w != WAIT_OBJECT_0 + 1)
             continue;
-          }
+        } else {
+          const DWORD w = WaitForSingleObject(hIn, 25);
+          if (w == WAIT_TIMEOUT)
+            continue;
+          if (w != WAIT_OBJECT_0 || done_.load(std::memory_order_acquire))
+            break;
+        }
+        DWORD avail = 0;
+        if (!GetNumberOfConsoleInputEvents(hIn, &avail) || avail == 0)
+          continue;
+        INPUT_RECORD rec{};
+        DWORD readCount = 0;
+        if (!ReadConsoleInputW(hIn, &rec, 1, &readCount) || readCount == 0)
+          break;
+        if (done_.load(std::memory_order_acquire))
+          break;
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown)
+          continue;
+        const KEY_EVENT_RECORD &ke = rec.Event.KeyEvent;
+        if (ke.wVirtualKeyCode == VK_RETURN) {
+          std::fwrite("\n", 1, 1, stdout);
+          std::fflush(stdout);
           pushLine(buffer);
           continue;
         }
-        if (fds[0].revents & (POLLERR | POLLNVAL))
-          break;
+        if (ke.wVirtualKeyCode == VK_BACK) {
+          if (!buffer.empty()) {
+            std::size_t pos = buffer.size() - 1;
+            while (pos > 0 &&
+                   (static_cast<unsigned char>(buffer[pos]) & 0xC0) == 0x80) {
+              --pos;
+            }
+            buffer.erase(pos);
+            std::fwrite("\b \b", 1, 3, stdout);
+            std::fflush(stdout);
+          }
+          continue;
+        }
+        if (ke.uChar.UnicodeChar >= 0x20) {
+          char utf8Buf[8]{};
+          const int n = WideCharToMultiByte(CP_UTF8, 0, &ke.uChar.UnicodeChar,
+                                            1, utf8Buf, sizeof(utf8Buf),
+                                            nullptr, nullptr);
+          if (n > 0) {
+            buffer.append(utf8Buf, static_cast<std::size_t>(n));
+            std::fwrite(utf8Buf, 1, static_cast<std::size_t>(n), stdout);
+            std::fflush(stdout);
+          }
+        }
       }
       pushLine(buffer);
       return;
     }
-#endif
-    for (int c; !done_ && (c = std::fgetc(stdin)) != EOF;) {
-      if (c != 10 && c != 13) {
-        buffer.push_back(static_cast<char>(c));
-        continue;
+
+    const DWORD fileType = GetFileType(hIn);
+    if (fileType == FILE_TYPE_PIPE) {
+      char chunk[256];
+      while (!done_.load(std::memory_order_acquire)) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hIn, nullptr, 0, nullptr, &avail, nullptr))
+          break;
+        if (avail == 0) {
+          if (stopEvent_ != nullptr) {
+            if (WaitForSingleObject(stopEvent_, 20) == WAIT_OBJECT_0)
+              break;
+          } else {
+            Sleep(20);
+          }
+          continue;
+        }
+        const DWORD toRead =
+            std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
+        DWORD got = 0;
+        if (!ReadFile(hIn, chunk, toRead, &got, nullptr) || got == 0)
+          break;
+        for (DWORD i = 0; i < got; ++i) {
+          const char ch = chunk[i];
+          if (ch != '\n' && ch != '\r')
+            buffer.push_back(ch);
+          else
+            pushLine(buffer);
+        }
       }
       pushLine(buffer);
+      return;
+    }
+
+    char chunk[256];
+    while (!done_.load(std::memory_order_acquire)) {
+      if (stopEvent_ != nullptr &&
+          WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
+        break;
+      }
+      DWORD got = 0;
+      if (!ReadFile(hIn, chunk, sizeof(chunk), &got, nullptr) || got == 0)
+        break;
+      for (DWORD i = 0; i < got; ++i) {
+        const char ch = chunk[i];
+        if (ch != '\n' && ch != '\r')
+          buffer.push_back(ch);
+        else
+          pushLine(buffer);
+      }
     }
     pushLine(buffer);
+#endif
     // stdin hit EOF (a piped script or a closed console): the server keeps
     // running instead of treating it as a stop request.
   }
@@ -372,8 +560,206 @@ private:
   std::atomic<bool> done_{false};
 #ifndef _WIN32
   int wakePipe_[2]{-1, -1};
+#else
+  HANDLE stopEvent_ = nullptr;
+  std::mutex winThreadMutex_;
+  HANDLE workerThreadHandle_ = nullptr;
 #endif
   std::thread worker_;
+};
+
+// Aligns with DedicatedServer.java:324-330 & ServerWatchdog.java:31-74.
+// Monitors the main tick loop's last-tick timestamp when maxTickTimeMs > 0;
+// if a single tick exceeds maxTickTimeMs while running and not shutting down,
+// logs fatal watchdog messages, writes crash-reports/crash-<timestamp>-server.txt,
+// and terminates via std::_Exit(1).
+class ServerWatchdog {
+public:
+  ServerWatchdog(std::int64_t maxTickTimeMs, std::filesystem::path serverDir,
+                 tuff::server::ServerLogger *logger)
+      : maxTickTimeMs_(maxTickTimeMs),
+        maxTickTimeNanos_(maxTickTimeMs > 0 ? maxTickTimeMs * 1000000LL : 0),
+        serverDir_(std::move(serverDir)),
+        logger_(logger),
+        mainThreadId_(std::this_thread::get_id()) {}
+
+  ~ServerWatchdog() { stop(); }
+
+  ServerWatchdog(const ServerWatchdog &) = delete;
+  ServerWatchdog &operator=(const ServerWatchdog &) = delete;
+
+  void start() {
+    if (maxTickTimeMs_ <= 0)
+      return;
+    bool expected = false;
+    if (!running_.compare_exchange_strong(expected, true,
+                                          std::memory_order_acq_rel)) {
+      return;
+    }
+    lastTickNanos_.store(nowNanos(), std::memory_order_release);
+    thread_ = std::thread([this] { run(); });
+  }
+
+  void heartbeat(int ticksCompleted, int activeConnections,
+                 double targetMsPerTick) noexcept {
+    lastTickNanos_.store(nowNanos(), std::memory_order_release);
+    ticksCompleted_.store(ticksCompleted, std::memory_order_relaxed);
+    activeConnections_.store(activeConnections, std::memory_order_relaxed);
+    targetTickMsX100_.store(
+        static_cast<std::int64_t>(std::llround(targetMsPerTick * 100.0)),
+        std::memory_order_relaxed);
+  }
+
+  void stop() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(cvMutex_);
+      if (!running_.exchange(false, std::memory_order_acq_rel))
+        return;
+    }
+    cv_.notify_all();
+    if (thread_.joinable())
+      thread_.join();
+  }
+
+private:
+  static std::int64_t nowNanos() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  static std::string formatLocalTimestamp(bool forFilename) {
+    const std::time_t now = std::time(nullptr);
+    std::tm tmLocal{};
+#ifdef _WIN32
+    localtime_s(&tmLocal, &now);
+#else
+    localtime_r(&now, &tmLocal);
+#endif
+    char buf[80]{};
+    if (forFilename) {
+      std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d_%02d.%02d.%02d",
+                    tmLocal.tm_year + 1900, tmLocal.tm_mon + 1, tmLocal.tm_mday,
+                    tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                    tmLocal.tm_year + 1900, tmLocal.tm_mon + 1, tmLocal.tm_mday,
+                    tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
+    }
+    return std::string(buf);
+  }
+
+  void logError(const std::string &msg) const {
+    if (logger_)
+      logger_->error("Server Watchdog", msg);
+    std::cerr << "[Server Watchdog/FATAL]: " << msg << std::endl;
+  }
+
+  void run() {
+    std::unique_lock<std::mutex> lock(cvMutex_);
+    while (running_.load(std::memory_order_acquire)) {
+      if (stopRequested || tuff::server::isStopRequested())
+        return;
+      const std::int64_t lastNanos =
+          lastTickNanos_.load(std::memory_order_acquire);
+      const std::int64_t curNanos = nowNanos();
+      const std::int64_t deltaNanos = curNanos - lastNanos;
+      if (deltaNanos > maxTickTimeNanos_) {
+        if (!running_.load(std::memory_order_acquire) || stopRequested ||
+            tuff::server::isStopRequested()) {
+          return;
+        }
+        lock.unlock();
+        const double deltaSec = static_cast<double>(deltaNanos) / 1.0e9;
+        const double targetSec =
+            static_cast<double>(
+                targetTickMsX100_.load(std::memory_order_relaxed)) /
+            100000.0;
+        char deltaBuf[32]{};
+        char targetBuf[32]{};
+        std::snprintf(deltaBuf, sizeof(deltaBuf), "%.2f", deltaSec);
+        std::snprintf(targetBuf, sizeof(targetBuf), "%.2f", targetSec);
+        logError(std::string("A single server tick took ") + deltaBuf +
+                 " seconds (should be max " + targetBuf + ")");
+        logError(
+            "Considering it to be crashed, server will forcibly shutdown.");
+
+        const std::filesystem::path baseDir =
+            serverDir_.empty() ? std::filesystem::path(".") : serverDir_;
+        const std::filesystem::path crashDir = baseDir / "crash-reports";
+        const std::filesystem::path crashFile =
+            crashDir /
+            ("crash-" + formatLocalTimestamp(true) + "-server.txt");
+        bool saved = false;
+        try {
+          std::error_code ec;
+          std::filesystem::create_directories(crashDir, ec);
+          std::ofstream out(crashFile, std::ios::binary | std::ios::trunc);
+          if (out) {
+            std::ostringstream tidStream;
+            tidStream << mainThreadId_;
+            out << "---- Minecraft Crash Report ----\n"
+                << "// Watching Server\n\n"
+                << "Time: " << formatLocalTimestamp(false) << "\n"
+                << "Description: Watching Server\n\n"
+                << "A single server tick took " << deltaBuf
+                << " seconds (should be max " << targetBuf << ")\n"
+                << "Considering it to be crashed, server will forcibly shutdown.\n\n"
+                << "-- Watchdog Diagnostics --\n"
+                << "Details:\n"
+                << "\tMax tick time (ms): " << maxTickTimeMs_ << "\n"
+                << "\tObserved stall (s): " << deltaBuf << "\n"
+                << "\tTarget tick time (s): " << targetBuf << "\n"
+                << "\tTicks completed: "
+                << ticksCompleted_.load(std::memory_order_relaxed) << "\n"
+                << "\tActive connections: "
+                << activeConnections_.load(std::memory_order_relaxed) << "\n"
+                << "\tMain thread ID: " << tidStream.str() << "\n"
+                << "\tServer version: TuffMC (Minecraft 26.1, protocol 775, DataVersion 4786)\n";
+            out.flush();
+            saved = static_cast<bool>(out);
+          }
+        } catch (...) {
+          saved = false;
+        }
+        if (saved) {
+          std::error_code ec;
+          const auto absPath = std::filesystem::absolute(crashFile, ec);
+          logError("This crash report has been saved to: " +
+                   (ec ? crashFile.string() : absPath.string()));
+        } else {
+          logError("We were unable to save this crash report to disk.");
+        }
+        if (logger_)
+          logger_->flush();
+        std::cerr.flush();
+        std::cout.flush();
+        std::_Exit(1);
+      }
+      const std::int64_t remainingNanos =
+          std::max<std::int64_t>(1000000LL, maxTickTimeNanos_ - deltaNanos);
+      const auto sleepMs = std::chrono::milliseconds(
+          std::clamp<std::int64_t>(remainingNanos / 1000000LL, 1, 1000));
+      cv_.wait_for(lock, sleepMs, [this] {
+        return !running_.load(std::memory_order_acquire) || stopRequested ||
+               tuff::server::isStopRequested();
+      });
+    }
+  }
+
+  std::int64_t maxTickTimeMs_ = 0;
+  std::int64_t maxTickTimeNanos_ = 0;
+  std::filesystem::path serverDir_;
+  tuff::server::ServerLogger *logger_ = nullptr;
+  std::thread::id mainThreadId_;
+  std::atomic<bool> running_{false};
+  std::atomic<std::int64_t> lastTickNanos_{0};
+  std::atomic<int> ticksCompleted_{0};
+  std::atomic<int> activeConnections_{0};
+  std::atomic<std::int64_t> targetTickMsX100_{5000};
+  std::mutex cvMutex_;
+  std::condition_variable cv_;
+  std::thread thread_;
 };
 
 
@@ -864,6 +1250,8 @@ public:
       world->observers().fallingBlockLandObserver = {};
       world->observers().weatherEventObserver = {};
       world->observers().nightSkippedObserver = {};
+      world->observers().summonedEntityObserver = {};
+      world->observers().curedZombieVillagerObserver = {};
     }
     for (WorldChunkManager *manager : managers_) {
       manager->managedChunkInstalled = {};
@@ -907,7 +1295,9 @@ int runServer(int argc, char **argv) {
 
     std::filesystem::path assets = TUFF_PROTOCOL_DIR, worldPath,
                           schematicPath, ticketedWorldPath, worldgenDirectory,
-                          serverPropertiesPath, adminDir;
+                          serverPropertiesPath, adminDir, serverDir = ".";
+    PropertiesWriteMode propertiesWriteMode = PropertiesWriteMode::Preserve;
+    std::int64_t watchdogMaxTickTimeMs = 0;
     std::optional<std::int64_t> requestedSeed;
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
@@ -980,7 +1370,7 @@ int runServer(int argc, char **argv) {
         return report.exitCode();
       }
 
-      const std::filesystem::path serverDir =
+      serverDir =
           dopt.serverDir.empty() ? std::filesystem::path(".") : dopt.serverDir;
       tuff::server::EulaCheckOptions eulaOpts;
       eulaOpts.serverDir = serverDir;
@@ -1016,6 +1406,7 @@ int runServer(int argc, char **argv) {
         return 2;
       }
       const std::filesystem::path propsPath = serverDir / "server.properties";
+      serverPropertiesPath = propsPath;
       const ServerProperties baseProps =
           ServerProperties::loadOrCreate(propsPath);
 
@@ -1202,6 +1593,17 @@ int runServer(int argc, char **argv) {
       (void)tuff::region::configureCompression(comp);
 
       playerListStore.setDirectory(adminDir);
+      propertiesWriteMode = effectiveConfig->propertiesWriteMode.value;
+      if (!readOnlyMode) {
+        playerListStore.setPropertiesPath(serverPropertiesPath,
+                                          propertiesWriteMode);
+      }
+      playerListStore.setWarningCallback([&](std::string_view msg) {
+        if (serverLogger)
+          serverLogger->warn("Server thread", msg);
+        else
+          std::cerr << "[Server thread/WARN]: " << msg << '\n';
+      });
       playerListStore.setWhitelistEnabled(effectiveConfig->whiteList.value);
       playerListStore.setEnforceWhitelist(
           effectiveConfig->enforceWhitelist.value);
@@ -1209,6 +1611,7 @@ int runServer(int argc, char **argv) {
       playerListStore.setDefaultOpLevel(
           effectiveConfig->opPermissionLevel.value);
       playerListStore.loadAll(/*createMissing=*/!readOnlyMode);
+      watchdogMaxTickTimeMs = effectiveConfig->effectiveWatchdogMaxTickTimeMs();
 
       if (!std::filesystem::exists(layout.levelDat()) && !readOnlyMode) {
         requestedSeed = loadedProps->parsedLevelSeed().value_or(
@@ -1482,18 +1885,41 @@ int runServer(int argc, char **argv) {
                        ? std::filesystem::path(".")
                        : serverPropertiesPath.parent_path();
       }
+      serverDir = adminDir;
       playerListStore.setDirectory(adminDir);
+      playerListStore.setPropertiesPath(serverPropertiesPath,
+                                        propertiesWriteMode);
+      playerListStore.setWarningCallback([](std::string_view msg) {
+        std::cerr << "[Server thread/WARN]: " << msg << '\n';
+      });
       playerListStore.setWhitelistEnabled(loadedProps->whiteList);
       playerListStore.setEnforceWhitelist(loadedProps->enforceWhitelist);
       playerListStore.setMaxPlayers(maxPlayers);
       playerListStore.setDefaultOpLevel(loadedProps->opPermissionLevel);
       playerListStore.loadAll(/*createMissing=*/true);
+      if (auto it = loadedProps->extraProperties.find("max-tick-time");
+          it != loadedProps->extraProperties.end()) {
+        try {
+          std::size_t idx = 0;
+          const long long parsedMax = std::stoll(it->second, &idx, 10);
+          if (idx == it->second.size() && parsedMax > 0)
+            watchdogMaxTickTimeMs = static_cast<std::int64_t>(parsedMax);
+        } catch (...) {
+        }
+      }
     } else if (!adminDir.empty()) {
+      serverDir = adminDir;
       playerListStore.setDirectory(adminDir);
+      playerListStore.setWarningCallback([](std::string_view msg) {
+        std::cerr << "[Server thread/WARN]: " << msg << '\n';
+      });
       playerListStore.setMaxPlayers(maxPlayers);
       playerListStore.loadAll(/*createMissing=*/true);
     } else {
       playerListStore.setDirectory(".");
+      playerListStore.setWarningCallback([](std::string_view msg) {
+        std::cerr << "[Server thread/WARN]: " << msg << '\n';
+      });
       playerListStore.setMaxPlayers(maxPlayers);
       playerListStore.loadAll(/*createMissing=*/false);
     }
@@ -2743,6 +3169,46 @@ int runServer(int argc, char **argv) {
                 flushIfBurst(c);
               }
           };
+      targetWorld.observers().summonedEntityObserver =
+          [&, wp](const std::array<std::int32_t, 4> &playerUuid,
+                  std::string_view entityTypeId) {
+            assertMainThread("summonedEntityObserver");
+            const Uuid targetUuid = uuidFromWords(playerUuid);
+            for (auto &c : connections) {
+              if (!c || !isConnectionActive(*c) || c->session->closed())
+                continue;
+              auto pe = c->session->playerEntity();
+              const bool uuidMatches = (pe && pe->uuid == playerUuid) ||
+                                       (c->session->uuid() == targetUuid);
+              if (!uuidMatches)
+                continue;
+              if (SessionProgression *prog = c->session->progression()) {
+                prog->onSummonedEntity(entityTypeId, &wp->tagBundle());
+              }
+              break;
+            }
+          };
+      targetWorld.observers().curedZombieVillagerObserver =
+          [&, wp](const std::array<std::int32_t, 4> &playerUuid,
+                  std::string_view zombieTypeId,
+                  std::string_view villagerTypeId) {
+            assertMainThread("curedZombieVillagerObserver");
+            const Uuid targetUuid = uuidFromWords(playerUuid);
+            for (auto &c : connections) {
+              if (!c || !isConnectionActive(*c) || c->session->closed())
+                continue;
+              auto pe = c->session->playerEntity();
+              const bool uuidMatches = (pe && pe->uuid == playerUuid) ||
+                                       (c->session->uuid() == targetUuid);
+              if (!uuidMatches)
+                continue;
+              if (SessionProgression *prog = c->session->progression()) {
+                prog->onCuredZombieVillager(zombieTypeId, villagerTypeId,
+                                            &wp->tagBundle());
+              }
+              break;
+            }
+          };
       if (!worldSet) {
         targetWorld.observers().nightSkippedObserver = [&, wp]() {
           assertMainThread("nightSkippedObserver");
@@ -3529,6 +3995,10 @@ int runServer(int argc, char **argv) {
         kickConnection(c, *reason);
         return false;
       }
+      if (!readOnlyMode) {
+        playerListStore.cacheUserProfile(c.playerUuidStr,
+                                         c.session->username());
+      }
       const int opLvl = explicitCommandPermissionLevel
                             ? options.commandPermissionLevel
                             : playerListStore.opLevel(c.playerUuidStr,
@@ -3679,25 +4149,105 @@ int runServer(int argc, char **argv) {
         }
       }
     };
+    const auto equalsIgnoreCaseAscii = [](std::string_view a,
+                                          std::string_view b) -> bool {
+      if (a.size() != b.size())
+        return false;
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+          return false;
+        }
+      }
+      return true;
+    };
     const auto findOnlineByName = [&](std::string_view name)
         -> std::vector<std::shared_ptr<Connection>> {
       std::vector<std::shared_ptr<Connection>> matched;
       for (auto &c : connections) {
         if (c && isConnectionActive(*c) && !c->session->closed() &&
             !c->session->username().empty() &&
-            c->session->username() == name) {
+            equalsIgnoreCaseAscii(c->session->username(), name)) {
           matched.push_back(c);
         }
       }
       return matched;
     };
-    const auto resolveUuidForName = [&](std::string_view name) -> std::string {
-      for (const auto &c : connections) {
-        if (c && isConnectionActive(*c) && c->session->username() == name)
-          return c->playerUuidStr.empty() ? sessionUuidString(*c->session)
-                                          : c->playerUuidStr;
+    const auto findOnlineByProfile =
+        [&](const ResolvedProfile &profile)
+            -> std::vector<std::shared_ptr<Connection>> {
+      std::vector<std::shared_ptr<Connection>> matched;
+      for (auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed())
+          continue;
+        const std::string connUuid = c->playerUuidStr.empty()
+                                         ? sessionUuidString(*c->session)
+                                         : c->playerUuidStr;
+        if ((!profile.uuid.empty() && connUuid == profile.uuid) ||
+            (!profile.name.empty() && !c->session->username().empty() &&
+             equalsIgnoreCaseAscii(c->session->username(), profile.name))) {
+          matched.push_back(c);
+        }
       }
-      return PlayerListStore::offlineUuidString(name);
+      return matched;
+    };
+    const auto collectOnlineProfiles = [&]() -> std::vector<ResolvedProfile> {
+      std::vector<ResolvedProfile> profiles;
+      profiles.reserve(connections.size());
+      for (const auto &c : connections) {
+        if (!c || !isConnectionActive(*c) || c->session->closed() ||
+            c->session->username().empty()) {
+          continue;
+        }
+        const std::string uuid = c->playerUuidStr.empty()
+                                     ? sessionUuidString(*c->session)
+                                     : c->playerUuidStr;
+        profiles.push_back(ResolvedProfile{uuid, c->session->username()});
+      }
+      return profiles;
+    };
+    // Aligns with GameProfileArgument.java:46-66,98-118:
+    // supports player selectors (@p/@a/@r/@s) and player names; in online mode
+    // never fabricates an Offline UUID for unknown accounts.
+    const auto resolveGameProfileTargets =
+        [&](const command::Context &ctx, command::Source &src,
+            const command::EntitySelector &sel,
+            std::vector<ResolvedProfile> &out) -> bool {
+      out.clear();
+      if (sel.usesSelector) {
+        const auto matched = sel.findPlayers(ctx, src);
+        if (matched.empty()) {
+          src.failure("argument.entity.notfound.player");
+          return false;
+        }
+        for (ServerPlayer *sp : matched) {
+          if (!sp)
+            continue;
+          std::string uuid;
+          for (const auto &c : connections) {
+            if (c && isConnectionActive(*c) && !c->session->closed() &&
+                c->session->playerEntity().get() == sp) {
+              uuid = c->playerUuidStr.empty() ? sessionUuidString(*c->session)
+                                              : c->playerUuidStr;
+              break;
+            }
+          }
+          if (uuid.empty())
+            uuid = PlayerListStore::formatUuid(uuidFromWords(sp->uuid));
+          out.push_back(ResolvedProfile{std::move(uuid), sp->username});
+        }
+        return !out.empty();
+      }
+      const std::string name = sel.playerName.value_or("");
+      const auto onlineProfiles = collectOnlineProfiles();
+      auto resolved = playerListStore.resolveProfile(name, options.onlineMode,
+                                                     onlineProfiles);
+      if (!resolved) {
+        src.failure("argument.player.unknown");
+        return false;
+      }
+      out.push_back(std::move(*resolved));
+      return true;
     };
     commandContext.modifyRecipes = [&](ServerPlayer &player,
                                        std::string_view recipeIdOrWildcard,
@@ -3766,36 +4316,62 @@ int runServer(int argc, char **argv) {
       commands.registerCommand(
           literal("op")
               .requiresPermission(3)
-              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
-                        .executes([&](const Context &, Source &src,
+              .then(argument("targets", CmdNode::ArgumentKind::Players)
+                        .executes([&](const Context &ctx, Source &src,
                                       const CommandContext &cc) -> int {
-                          const std::string name = cc.getString("targets");
-                          const std::string uuid = resolveUuidForName(name);
-                          if (!playerListStore.addOp(uuid, name)) {
+                          std::vector<ResolvedProfile> targets;
+                          if (!resolveGameProfileTargets(
+                                  ctx, src, cc.getSelector("targets"), targets))
+                            return 0;
+                          int count = 0;
+                          for (const auto &target : targets) {
+                            if (!playerListStore.addOp(target.uuid,
+                                                       target.name)) {
+                              continue;
+                            }
+                            ++count;
+                            const int lvl = playerListStore.opLevel(
+                                target.uuid, target.name);
+                            for (auto &c : findOnlineByProfile(target))
+                              applyOpLevelToConnection(*c, lvl);
+                            src.success("commands.op.success", {target.name},
+                                        true);
+                          }
+                          if (count == 0) {
                             src.failure("commands.op.failed");
                             return 0;
                           }
-                          const int lvl = playerListStore.opLevel(uuid, name);
-                          for (auto &c : findOnlineByName(name))
-                            applyOpLevelToConnection(*c, lvl);
-                          src.success("commands.op.success", {name}, true);
-                          return 1;
+                          return count;
                         })));
       commands.registerCommand(
           literal("deop")
               .requiresPermission(3)
-              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
-                        .executes([&](const Context &, Source &src,
+              .then(argument("targets", CmdNode::ArgumentKind::Players)
+                        .executes([&](const Context &ctx, Source &src,
                                       const CommandContext &cc) -> int {
-                          const std::string name = cc.getString("targets");
-                          if (!playerListStore.removeOp(name)) {
+                          std::vector<ResolvedProfile> targets;
+                          if (!resolveGameProfileTargets(
+                                  ctx, src, cc.getSelector("targets"), targets))
+                            return 0;
+                          int count = 0;
+                          for (const auto &target : targets) {
+                            const bool removed =
+                                playerListStore.removeOp(target.uuid) ||
+                                playerListStore.removeOp(target.name);
+                            if (!removed)
+                              continue;
+                            ++count;
+                            for (auto &c : findOnlineByProfile(target))
+                              applyOpLevelToConnection(*c, 0);
+                            src.success("commands.deop.success", {target.name},
+                                        true);
+                          }
+                          if (count == 0) {
                             src.failure("commands.deop.failed");
                             return 0;
                           }
-                          for (auto &c : findOnlineByName(name))
-                            applyOpLevelToConnection(*c, 0);
-                          src.success("commands.deop.success", {name}, true);
-                          return 1;
+                          enforceWhitelistOnline();
+                          return count;
                         })));
       commands.registerCommand(
           literal("whitelist")
@@ -3806,7 +4382,15 @@ int runServer(int argc, char **argv) {
                       src.failure("commands.whitelist.alreadyOn");
                       return 0;
                     }
-                    playerListStore.setWhitelistEnabled(true);
+                    if (readOnlyMode) {
+                      playerListStore.setWhitelistEnabled(true);
+                    } else {
+                      (void)playerListStore.setWhitelistEnabledPersistent(true);
+                    }
+                    if (loadedProps)
+                      loadedProps->whiteList = true;
+                    if (effectiveConfig)
+                      effectiveConfig->whiteList.value = true;
                     enforceWhitelistOnline();
                     src.success("commands.whitelist.enabled", {}, true);
                     return 1;
@@ -3817,7 +4401,16 @@ int runServer(int argc, char **argv) {
                       src.failure("commands.whitelist.alreadyOff");
                       return 0;
                     }
-                    playerListStore.setWhitelistEnabled(false);
+                    if (readOnlyMode) {
+                      playerListStore.setWhitelistEnabled(false);
+                    } else {
+                      (void)playerListStore.setWhitelistEnabledPersistent(
+                          false);
+                    }
+                    if (loadedProps)
+                      loadedProps->whiteList = false;
+                    if (effectiveConfig)
+                      effectiveConfig->whiteList.value = false;
                     src.success("commands.whitelist.disabled", {}, true);
                     return 1;
                   }))
@@ -3847,67 +4440,102 @@ int runServer(int argc, char **argv) {
                     return 1;
                   }))
               .then(literal("add").then(
-                  argument("targets", CmdNode::ArgumentKind::StringWord)
-                      .executes([&](const Context &, Source &src,
+                  argument("targets", CmdNode::ArgumentKind::Players)
+                      .executes([&](const Context &ctx, Source &src,
                                     const CommandContext &cc) -> int {
-                        const std::string name = cc.getString("targets");
-                        const std::string uuid = resolveUuidForName(name);
-                        if (!playerListStore.addWhitelist(uuid, name)) {
+                        std::vector<ResolvedProfile> targets;
+                        if (!resolveGameProfileTargets(
+                                ctx, src, cc.getSelector("targets"), targets))
+                          return 0;
+                        int count = 0;
+                        for (const auto &target : targets) {
+                          if (!playerListStore.addWhitelist(target.uuid,
+                                                            target.name)) {
+                            continue;
+                          }
+                          ++count;
+                          src.success("commands.whitelist.add.success",
+                                      {target.name}, true);
+                        }
+                        if (count == 0) {
                           src.failure("commands.whitelist.add.failed");
                           return 0;
                         }
-                        src.success("commands.whitelist.add.success", {name},
-                                    true);
-                        return 1;
+                        return count;
                       })))
               .then(literal("remove").then(
-                  argument("targets", CmdNode::ArgumentKind::StringWord)
-                      .executes([&](const Context &, Source &src,
+                  argument("targets", CmdNode::ArgumentKind::Players)
+                      .executes([&](const Context &ctx, Source &src,
                                     const CommandContext &cc) -> int {
-                        const std::string name = cc.getString("targets");
-                        if (!playerListStore.removeWhitelist(name)) {
+                        std::vector<ResolvedProfile> targets;
+                        if (!resolveGameProfileTargets(
+                                ctx, src, cc.getSelector("targets"), targets))
+                          return 0;
+                        int count = 0;
+                        for (const auto &target : targets) {
+                          const bool removed =
+                              playerListStore.removeWhitelist(target.uuid) ||
+                              playerListStore.removeWhitelist(target.name);
+                          if (!removed)
+                            continue;
+                          ++count;
+                          src.success("commands.whitelist.remove.success",
+                                      {target.name}, true);
+                        }
+                        if (count == 0) {
                           src.failure("commands.whitelist.remove.failed");
                           return 0;
                         }
                         enforceWhitelistOnline();
-                        src.success("commands.whitelist.remove.success", {name},
-                                    true);
-                        return 1;
+                        return count;
                       }))));
-      auto executeBan = [&](Source &src, const std::string &target,
+      auto executeBan = [&](const Context &ctx, Source &src,
+                            const command::EntitySelector &sel,
                             std::optional<std::string> reason) -> int {
-        const std::string uuid = resolveUuidForName(target);
+        std::vector<ResolvedProfile> targets;
+        if (!resolveGameProfileTargets(ctx, src, sel, targets))
+          return 0;
         const std::string senderName =
             src.name.empty() ? std::string("Server") : src.name;
-        if (!playerListStore.banPlayer(uuid, target, reason, senderName)) {
+        const std::string reasonStr =
+            reason.value_or("Banned by an operator.");
+        int count = 0;
+        for (const auto &target : targets) {
+          if (playerListStore.isPlayerBanned(target.uuid, target.name))
+            continue;
+          if (!playerListStore.banPlayer(target.uuid, target.name, reason,
+                                         senderName)) {
+            continue;
+          }
+          ++count;
+          for (auto &c : findOnlineByProfile(target))
+            kickConnection(*c, "You are banned from this server.\nReason: " +
+                                   reasonStr);
+          src.success("commands.ban.success", {target.name, reasonStr}, true);
+        }
+        if (count == 0) {
           src.failure("commands.ban.failed");
           return 0;
         }
-        const std::string reasonStr =
-            reason.value_or("Banned by an operator.");
-        for (auto &c : findOnlineByName(target))
-          kickConnection(*c, "You are banned from this server.\nReason: " +
-                                 reasonStr);
-        src.success("commands.ban.success", {target, reasonStr}, true);
-        return 1;
+        return count;
       };
       commands.registerCommand(
           literal("ban")
               .requiresPermission(3)
-              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
-                        .executes([executeBan](const Context &, Source &src,
+              .then(argument("targets", CmdNode::ArgumentKind::Players)
+                        .executes([executeBan](const Context &ctx, Source &src,
                                                const CommandContext &cc) {
-                          return executeBan(src, cc.getString("targets"),
+                          return executeBan(ctx, src, cc.getSelector("targets"),
                                             std::nullopt);
                         })
                         .then(argument("reason",
                                        CmdNode::ArgumentKind::StringGreedy)
                                   .executes([executeBan](
-                                                const Context &, Source &src,
+                                                const Context &ctx, Source &src,
                                                 const CommandContext &cc) {
-                                    return executeBan(src,
-                                                      cc.getString("targets"),
-                                                      cc.getString("reason"));
+                                    return executeBan(
+                                        ctx, src, cc.getSelector("targets"),
+                                        cc.getString("reason"));
                                   }))));
       auto executeBanIp = [&](Source &src, const std::string &target,
                               std::optional<std::string> reason) -> int {
@@ -3993,16 +4621,29 @@ int runServer(int argc, char **argv) {
       commands.registerCommand(
           literal("pardon")
               .requiresPermission(3)
-              .then(argument("targets", CmdNode::ArgumentKind::StringWord)
-                        .executes([&](const Context &, Source &src,
+              .then(argument("targets", CmdNode::ArgumentKind::Players)
+                        .executes([&](const Context &ctx, Source &src,
                                       const CommandContext &cc) -> int {
-                          const std::string target = cc.getString("targets");
-                          if (!playerListStore.pardonPlayer(target)) {
+                          std::vector<ResolvedProfile> targets;
+                          if (!resolveGameProfileTargets(
+                                  ctx, src, cc.getSelector("targets"), targets))
+                            return 0;
+                          int count = 0;
+                          for (const auto &target : targets) {
+                            const bool removed =
+                                playerListStore.pardonPlayer(target.uuid) ||
+                                playerListStore.pardonPlayer(target.name);
+                            if (!removed)
+                              continue;
+                            ++count;
+                            src.success("commands.pardon.success",
+                                        {target.name}, true);
+                          }
+                          if (count == 0) {
                             src.failure("commands.pardon.failed");
                             return 0;
                           }
-                          src.success("commands.pardon.success", {target}, true);
-                          return 1;
+                          return count;
                         })));
       commands.registerCommand(
           literal("pardon-ip")
@@ -4202,11 +4843,17 @@ int runServer(int argc, char **argv) {
       }
     }
     ConsoleInput console(consoleEnabled);
+    ServerWatchdog watchdog(watchdogMaxTickTimeMs, serverDir,
+                            serverLogger.get());
+    watchdog.start();
     if (consoleEnabled && !dedicatedMode)
       std::cout << "CONSOLE ready: type /tick ... (stop to shut down)"
                 << std::endl;
     while (!stopRequested && !tuff::server::isStopRequested() &&
            (!maxTicks || ticks < maxTicks)) {
+      watchdog.heartbeat(ticks, static_cast<int>(connections.size()),
+                         static_cast<double>(tickRate.nanosecondsPerTick()) /
+                             1.0e6);
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)
@@ -4758,6 +5405,9 @@ int runServer(int argc, char **argv) {
             nextTick =
                 tickEnd + std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
         }
+        watchdog.heartbeat(ticks, static_cast<int>(connections.size()),
+                           static_cast<double>(tickRate.nanosecondsPerTick()) /
+                               1.0e6);
       }
       // ServerTickRateManager.updateStateToClients / updateStepTicks: also flush
       // state changes triggered at sprint completion (e.g. restoring frozen).
@@ -4782,6 +5432,10 @@ int runServer(int argc, char **argv) {
           }
       }
     }
+    // Stop watchdog and console reader immediately before graceful shutdown so
+    // neither can abort or block world saving / session.lock release.
+    watchdog.stop();
+    console.stop();
     // Graceful shutdown: in Dedicated mode send vanilla shutdown disconnect first,
     // routing through Session::disconnect -> detachFromWorld (close menus, save
     // once via onSessionLeave, then detach) and skipping disk writes in read-only mode.

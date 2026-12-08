@@ -1,8 +1,10 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/network/progression_sync.hpp"
+#include "tuff/network/session.hpp"
 #include "tuff/network/session_progression.hpp"
 #include "tuff/network/wire.hpp"
+#include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -561,6 +563,302 @@ void testTransactionalReloadAndRollback(const std::filesystem::path &scratch,
           "previous tags must remain intact after cyclic tag failure");
 }
 
+void testSessionPlaceRecipeAndQuickCraft(const ProtocolData &protocol) {
+  auto joinSession = [&](Session &session, std::string_view name) {
+    Writer hs;
+    hs.varInt(775);
+    hs.string("localhost");
+    hs.i16(25565);
+    hs.varInt(2);
+    session.receive(frame(0, hs.data));
+    Writer hello;
+    hello.string(name);
+    hello.raw(Uuid{});
+    session.receive(frame(0, hello.data));
+    (void)session.takeOutput();
+    session.receive(frame(3, {}));
+    (void)session.takeOutput();
+    Writer kp;
+    kp.varInt(0);
+    session.receive(frame(
+        protocol.packet("configuration", "serverbound", "select_known_packs"),
+        kp.data));
+    (void)session.takeOutput();
+    session.receive(frame(3, {}));
+    (void)session.takeOutput();
+    Writer ackTp;
+    ackTp.varInt(1);
+    session.receive(frame(
+        protocol.packet("play", "serverbound", "accept_teleportation"),
+        ackTp.data));
+    (void)session.takeOutput();
+  };
+
+  auto sendClick = [&](Session &session, int cid, int slotNum, int buttonNum,
+                       int input) {
+    Writer w;
+    w.varInt(cid);
+    w.varInt(0); // stateId (forces resync when mismatched)
+    w.i16(static_cast<std::int16_t>(slotNum));
+    w.u8(static_cast<std::uint8_t>(buttonNum));
+    w.varInt(input);
+    w.varInt(0); // changedSlots count
+    w.bool_(false); // carried HashedStack absent
+    session.receive(
+        frame(protocol.packet("play", "serverbound", "container_click"), w.data));
+  };
+
+  // --- S5A-P0-1: Session::handlePlaceRecipe wired to active crafting menu ---
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    world.rawSetBlock({8, 66, 9}, defaultState("crafting_table"));
+    world.rules.limitedCrafting = true;
+
+    AdvancementRegistry advReg = AdvancementRegistry::createBuiltinVanilla();
+    SessionProgression prog(advReg);
+    std::vector<Bytes> grantFrames;
+    require(prog.grantRecipes({"minecraft:crafting_table", "minecraft:chest"},
+                              protocol, grantFrames) == 2,
+            "grant crafting_table and chest recipes");
+
+    const auto *tableEntry =
+        prog.recipeCatalog().findById("minecraft:crafting_table");
+    const auto *chestEntry = prog.recipeCatalog().findById("minecraft:chest");
+    require(tableEntry != nullptr && chestEntry != nullptr,
+            "catalog must contain crafting_table and chest");
+
+    ServerOptions opts;
+    opts.spawn = {8.5, 66.0, 8.5};
+    opts.chunks = {{0, 0}};
+    opts.spawnPlayerEntity = true;
+    Session session(world, protocol, opts);
+    session.setProgression(&prog);
+    joinSession(session, "RecipePlacer");
+    session.setGameMode(0); // Survival
+    (void)session.takeOutput();
+
+    // Give 8 oak planks in hotbar slot 0 and 1 stick in crafting grid slot 0.
+    session.playerEntity()->setInventoryItem(0, itemStack("minecraft:oak_planks", 8));
+    session.playerEntity()->setInventoryItem(1, itemStack("minecraft:stick", 1));
+    // Place stick into player 2x2 crafting slot 1 via PICKUP clicks (slot 37 -> slot 1).
+    sendClick(session, 0, 37, 0, 0);
+    sendClick(session, 0, 1, 0, 0);
+    require(session.craftingGrid()[0].id() == "minecraft:stick",
+            "stick placed in active 2x2 crafting grid slot 0");
+    (void)session.takeOutput();
+
+    auto sendPlaceRecipe = [&](int cid, std::int32_t dispId, bool maxItems) {
+      Writer w;
+      w.varInt(cid);
+      w.varInt(dispId);
+      w.bool_(maxItems);
+      session.receive(frame(
+          protocol.packet("play", "serverbound", "place_recipe"), w.data));
+    };
+
+    // 1) Mismatched containerId (cid=5 while player inventory cid=0 is active) -> ignored!
+    sendPlaceRecipe(5, tableEntry->displayEntry.id, true);
+    require(session.takeOutput().empty(),
+            "mismatched containerId must be ignored");
+    require(session.craftingGrid()[0].id() == "minecraft:stick",
+            "mismatched containerId must not alter active crafting grid");
+
+    // 2) Valid 2x2 place_recipe (cid=0, crafting_table, useMaxItems=true):
+    //    - returns stick from active crafting grid back to inventory
+    //    - places 2 oak planks in each of the 4 active craftingGrid_ slots
+    //    - computes craftingOutput_ = crafting_table
+    sendPlaceRecipe(0, tableEntry->displayEntry.id, true);
+    auto outFrames = session.takeOutput();
+    require(!outFrames.empty(),
+            "valid 2x2 place_recipe must emit container_set_content");
+    bool sawSetContent = false;
+    for (const auto &f : outFrames) {
+      if (readPacketId(f) ==
+          protocol.packet("play", "clientbound", "container_set_content")) {
+        sawSetContent = true;
+      }
+    }
+    require(sawSetContent, "expected container_set_content after place_recipe");
+    require(session.craftingGrid()[0].count == 2 &&
+                session.craftingGrid()[1].count == 2 &&
+                session.craftingGrid()[2].count == 2 &&
+                session.craftingGrid()[3].count == 2,
+            "active Session::craftingGrid_ must receive 2 oak_planks per slot");
+    require(session.craftingOutput().id() == "minecraft:crafting_table",
+            "Session::craftingOutput_ must be recomputed to crafting_table");
+    bool foundReturnedStick = false;
+    for (int i = 0; i < 36; ++i) {
+      if (session.inventory()[static_cast<std::size_t>(i)].id() ==
+          "minecraft:stick") {
+        foundReturnedStick = true;
+        break;
+      }
+    }
+    require(foundReturnedStick,
+            "existing stick in crafting grid must be returned to inventory");
+
+    // Clicking slot 0 now actually crafts a crafting_table from the placed grid!
+    sendClick(session, 0, 0, 0, 0);
+    require(session.carriedItem().id() == "minecraft:crafting_table" &&
+                session.carriedItem().count == 1,
+            "clicking output slot after place_recipe must craft crafting_table");
+    require(session.craftingGrid()[0].count == 1,
+            "crafting must consume 1 plank from each placed crafting slot");
+    // Drop carried crafting_table into slot 38 (hotbar 2) and clear grid.
+    sendClick(session, 0, 38, 0, 0);
+    (void)session.takeOutput();
+
+    // 3) 3x3 recipe (chest) while only 2x2 inventory is open -> ghost recipe!
+    sendPlaceRecipe(0, chestEntry->displayEntry.id, false);
+    auto ghostFrames = session.takeOutput();
+    bool sawGhost = false;
+    for (const auto &f : ghostFrames) {
+      if (readPacketId(f) ==
+          protocol.packet("play", "clientbound", "place_ghost_recipe")) {
+        sawGhost = true;
+      }
+    }
+    require(sawGhost, "3x3 recipe in 2x2 grid must emit place_ghost_recipe");
+
+    // 4) Open 3x3 crafting table at {8, 66, 9}, give 8 oak_planks, place chest!
+    session.playerEntity()->setInventoryItem(0, ItemStack{});
+    session.playerEntity()->setInventoryItem(9, itemStack("minecraft:oak_planks", 8));
+    Writer useBlock;
+    useBlock.varInt(0); // MainHand
+    useBlock.position({8, 66, 9});
+    useBlock.varInt(1); // Up
+    useBlock.f32(0.5f);
+    useBlock.f32(1.0f);
+    useBlock.f32(0.5f);
+    useBlock.bool_(false);
+    useBlock.bool_(false);
+    useBlock.varInt(1);
+    session.receive(
+        frame(protocol.packet("play", "serverbound", "use_item_on"), useBlock.data));
+    const int tableCid = session.openContainerId();
+    require(tableCid > 0, "crafting table screen must be open");
+    (void)session.takeOutput();
+
+    // cid=0 while crafting table is open must be ignored.
+    sendPlaceRecipe(0, tableEntry->displayEntry.id, false);
+    require(session.takeOutput().empty(),
+            "place_recipe with cid=0 while crafting table open must be ignored");
+
+    // Place 3x3 chest recipe into open crafting table!
+    sendPlaceRecipe(tableCid, chestEntry->displayEntry.id, false);
+    auto tableFrames = session.takeOutput();
+    bool sawTableContent = false;
+    for (const auto &f : tableFrames) {
+      if (readPacketId(f) ==
+          protocol.packet("play", "clientbound", "container_set_content")) {
+        sawTableContent = true;
+      }
+    }
+    require(sawTableContent,
+            "3x3 crafting table place_recipe must emit container_set_content");
+    require(session.inventory()[9].empty(),
+            "all 8 planks must move from inventory into 3x3 crafting table");
+    // Craft chest from slot 0 of crafting table!
+    sendClick(session, tableCid, 0, 0, 0);
+    require(session.carriedItem().id() == "minecraft:chest" &&
+                session.carriedItem().count == 1,
+            "clicking slot 0 in 3x3 table after place_recipe must craft chest");
+  }
+
+  // --- S5B-P0-1: QuickCraft drag distribution & validation ---
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    world.setBlock({8, 66, 9}, defaultState("ender_chest"));
+
+    ServerOptions opts;
+    opts.spawn = {8.5, 66.0, 8.5};
+    opts.chunks = {{0, 0}};
+    opts.spawnPlayerEntity = true;
+    Session session(world, protocol, opts);
+    joinSession(session, "QuickCrafter");
+    session.setGameMode(0);
+    (void)session.takeOutput();
+
+    // 1) Drag 12 oak_planks across 3 empty slots in player inventory -> 4, 4, 4 (cursor empty)!
+    session.playerEntity()->setInventoryItem(0, itemStack("minecraft:oak_planks", 12));
+    // Pickup slot 36 (hotbar 0) into cursor.
+    sendClick(session, 0, 36, 0, 0);
+    require(session.carriedItem().count == 12, "carried 12 planks");
+    // QUICK_CRAFT mode 0 (distribute evenly): start(0), add slots 9, 10, 11 (1), end(2).
+    sendClick(session, 0, -999, 0, 5);
+    sendClick(session, 0, 9, 1, 5);
+    sendClick(session, 0, 10, 1, 5);
+    sendClick(session, 0, 11, 1, 5);
+    // Also attempt to drag over result slot 0 -> must be rejected by canDragTo/mayPlace!
+    sendClick(session, 0, 0, 1, 5);
+    sendClick(session, 0, -999, 2, 5);
+    require(session.inventory()[9].count == 4 &&
+                session.inventory()[10].count == 4 &&
+                session.inventory()[11].count == 4,
+            "dragging 12 items over 3 slots must distribute 4, 4, 4");
+    require(session.carriedItem().empty(),
+            "cursor must be empty after even 12/3 drag");
+
+    // 2) Drag 2 items over 3 slots -> only first 2 slots admitted during collection!
+    session.playerEntity()->setInventoryItem(1, itemStack("minecraft:stone", 2));
+    sendClick(session, 0, 37, 0, 0);
+    require(session.carriedItem().count == 2, "carried 2 stone");
+    sendClick(session, 0, -999, 0, 5);
+    sendClick(session, 0, 12, 1, 5);
+    sendClick(session, 0, 13, 1, 5);
+    sendClick(session, 0, 14, 1, 5); // 3rd slot exceeds carried.count=2 -> rejected
+    sendClick(session, 0, -999, 2, 5);
+    require(session.inventory()[12].count == 1 &&
+                session.inventory()[13].count == 1 &&
+                session.inventory()[14].empty(),
+            "dragging 2 items over 3 slots must only fill first 2 slots");
+    require(session.carriedItem().empty(), "cursor empty after 2/2 drag");
+
+    // 3) Single-slot drag with right-click mode (type=1) acts as right-click PICKUP (places 1)!
+    session.playerEntity()->setInventoryItem(2, itemStack("minecraft:dirt", 5));
+    sendClick(session, 0, 38, 0, 0);
+    sendClick(session, 0, -999, 4, 5); // type=1, header=0
+    sendClick(session, 0, 15, 5, 5);   // type=1, header=1
+    sendClick(session, 0, -999, 6, 5); // type=1, header=2
+    require(session.inventory()[15].count == 1 &&
+                session.carriedItem().count == 4,
+            "1-slot right-click drag must place 1 item and leave 4 in cursor");
+    // Put remaining 4 dirt back into slot 38.
+    sendClick(session, 0, 38, 0, 0);
+
+    // 4) Ender chest: drag 12 cobblestones across 3 ender chest slots -> 4, 4, 4!
+    session.playerEntity()->setInventoryItem(3, itemStack("minecraft:cobblestone", 12));
+    Writer openEnder;
+    openEnder.varInt(0);
+    openEnder.position({8, 66, 9});
+    openEnder.varInt(1);
+    openEnder.f32(0.5f);
+    openEnder.f32(1.0f);
+    openEnder.f32(0.5f);
+    openEnder.bool_(false);
+    openEnder.bool_(false);
+    openEnder.varInt(2);
+    session.receive(frame(
+        protocol.packet("play", "serverbound", "use_item_on"), openEnder.data));
+    const int enderCid = session.openContainerId();
+    require(enderCid > 0, "ender chest menu must be open");
+    // Pickup hotbar 3 = slot 27 + 27 + 3 = 57.
+    sendClick(session, enderCid, 57, 0, 0);
+    require(session.carriedItem().count == 12, "carried 12 cobblestone in ender chest");
+    sendClick(session, enderCid, -999, 0, 5);
+    sendClick(session, enderCid, 0, 1, 5);
+    sendClick(session, enderCid, 1, 1, 5);
+    sendClick(session, enderCid, 2, 1, 5);
+    sendClick(session, enderCid, -999, 2, 5);
+    const auto &enderInv = session.playerEntity()->enderChestInventory();
+    require(enderInv[0].count == 4 && enderInv[1].count == 4 &&
+                enderInv[2].count == 4 && session.carriedItem().empty(),
+            "ender chest 12/3 drag must distribute 4, 4, 4 cleanly");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -581,6 +879,7 @@ int main(int argc, char **argv) {
     testActionHooksAndStatsAndPackets(protocol);
     testRecipeCommandsAndPlaceRecipe(protocol);
     testTransactionalReloadAndRollback(scratch, protocol);
+    testSessionPlaceRecipeAndQuickCraft(protocol);
 
     std::filesystem::remove_all(scratch, ec);
     std::cout << "batch6_progression_live_test: ALL PASSED\n";

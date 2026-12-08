@@ -1,12 +1,17 @@
 #include "tuff/core/nbt.hpp"
 #include "tuff/network/progression_sync.hpp"
 #include "tuff/network/session.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/network/wire.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/recipe_book.hpp"
 #include "tuff/world/level/stats_counter.hpp"
+#include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -211,8 +216,8 @@ void testAdvancementsCoreAndTriggers(const std::filesystem::path &scratchDir) {
   const auto &critTs =
       incSync.progress.at("custom:master_crafter").criteria.at("has_diamond");
   require(critTs.granted &&
-              critTs.obtainedIsoUtc == "2025-12-04T19:37:03Z",
-          "ISO-8601 UTC timestamp mismatch: " + critTs.obtainedIsoUtc);
+              critTs.obtainedIsoUtc == "2025-12-04 19:37:03 +0000",
+          "Vanilla UTC timestamp mismatch: " + critTs.obtainedIsoUtc);
 
   // Test remaining trigger types!
   {
@@ -379,6 +384,391 @@ void testAdvancementsCoreAndTriggers(const std::filesystem::path &scratchDir) {
           "reloaded advancements must keep revoked state");
   require(reloaded.isDone("custom:extra_triggers"),
           "reloaded advancements must keep custom:extra_triggers");
+}
+
+void testS5DP0AdvancementAndRecipeFixes(const ProtocolData &protocol) {
+  // S5D-P0-3: CuredZombieVillager trigger, builtin story/cure_zombie_villager,
+  // ZombieVillager::finishConversion observer, and SessionProgression hooks.
+  {
+    AdvancementRegistry reg = AdvancementRegistry::createBuiltinVanilla();
+    require(reg.contains("minecraft:story/cure_zombie_villager"),
+            "builtin vanilla registry must include story/cure_zombie_villager");
+    const auto *builtinCure = reg.get("minecraft:story/cure_zombie_villager");
+    require(builtinCure != nullptr &&
+                builtinCure->criteria.contains("cured_zombie") &&
+                builtinCure->criteria.at("cured_zombie").trigger ==
+                    CriteriaTriggerId::CuredZombieVillager,
+            "story/cure_zombie_villager must use CuredZombieVillager trigger");
+
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:cure_in_nether",
+                R"({
+                  "criteria": {
+                    "cured": {
+                      "trigger": "minecraft:cured_zombie_villager",
+                      "conditions": {
+                        "zombie": { "type": "minecraft:zombie_villager" },
+                        "villager": { "type": "minecraft:villager" },
+                        "player": {
+                          "location": { "dimension": "minecraft:the_nether" }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:cure_in_nether: " + err);
+
+    PlayerAdvancements adv;
+    // Wrong dimension -> rejected by SimpleCriterionTrigger player predicate (S5D-P0-4).
+    TriggerContext wrongDim;
+    wrongDim.dimension = "minecraft:overworld";
+    wrongDim.zombieEntityType = "minecraft:zombie_villager";
+    wrongDim.villagerEntityType = "minecraft:villager";
+    CriteriaTriggerEngine::onCuredZombieVillager(reg, adv, wrongDim);
+    require(adv.isDone("minecraft:story/cure_zombie_villager"),
+            "builtin story/cure_zombie_villager should complete in overworld");
+    require(!adv.isDone("custom:cure_in_nether"),
+            "custom:cure_in_nether must reject wrong player dimension");
+
+    // Wrong zombie type -> rejected.
+    TriggerContext wrongZombie;
+    wrongZombie.dimension = "minecraft:the_nether";
+    wrongZombie.zombieEntityType = "minecraft:husk";
+    wrongZombie.villagerEntityType = "minecraft:villager";
+    CriteriaTriggerEngine::onCuredZombieVillager(reg, adv, wrongZombie);
+    require(!adv.isDone("custom:cure_in_nether"),
+            "custom:cure_in_nether must reject non-zombie_villager");
+
+    // Matching dimension + zombie + villager -> accepted!
+    TriggerContext okCtx;
+    okCtx.dimension = "minecraft:the_nether";
+    okCtx.zombieEntityType = "minecraft:zombie_villager";
+    okCtx.villagerEntityType = "minecraft:villager";
+    CriteriaTriggerEngine::onCuredZombieVillager(reg, adv, okCtx);
+    require(adv.isDone("custom:cure_in_nether"),
+            "custom:cure_in_nether must complete when all predicates match");
+
+    // ZombieVillager::finishConversion must fire WorldObservers::curedZombieVillagerObserver.
+    World world;
+    world.loadChunk(0, 0);
+    const std::array<std::int32_t, 4> curerUuid{11, 22, 33, 44};
+    bool observerFired = false;
+    std::string observedZombie, observedVillager;
+    std::array<std::int32_t, 4> observedUuid{};
+    world.observers().curedZombieVillagerObserver =
+        [&](const std::array<std::int32_t, 4> &uid, std::string_view zType,
+            std::string_view vType) {
+          observerFired = true;
+          observedUuid = uid;
+          observedZombie = std::string(zType);
+          observedVillager = std::string(vType);
+        };
+    auto zv = std::make_shared<ZombieVillager>();
+    zv->setPos({8.5, 64.0, 8.5});
+    world.addEntity(zv);
+    zv->startConverting(world, curerUuid, 1);
+    auto cured = zv->finishConversion(world);
+    require(cured != nullptr && observerFired,
+            "ZombieVillager::finishConversion must fire curedZombieVillagerObserver");
+    require(observedUuid == curerUuid &&
+                observedZombie == "minecraft:zombie_villager" &&
+                observedVillager == "minecraft:villager",
+            "curedZombieVillagerObserver payload mismatch");
+
+    // SessionProgression::onCuredZombieVillager + onSummonedEntity hooks.
+    SessionProgression prog(reg);
+    prog.onCuredZombieVillager("minecraft:zombie_villager",
+                               "minecraft:villager");
+    require(prog.advancements().isDone("minecraft:story/cure_zombie_villager"),
+            "SessionProgression::onCuredZombieVillager must complete cure_zombie_villager");
+    prog.onSummonedEntity("minecraft:ender_dragon");
+    require(prog.advancements().isDone("minecraft:end/respawn_dragon"),
+            "SessionProgression::onSummonedEntity must complete end/respawn_dragon");
+  }
+
+  // S5D-P0-4: SimpleCriterionTrigger `player` predicate on ConsumeItem,
+  // InventoryChanged, PlacedBlock (including location + effects).
+  {
+    AdvancementRegistry reg;
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:eat_in_nether_with_speed",
+                R"({
+                  "criteria": {
+                    "eat": {
+                      "trigger": "minecraft:consume_item",
+                      "conditions": {
+                        "item": { "items": "minecraft:apple" },
+                        "player": [
+                          {
+                            "condition": "minecraft:entity_properties",
+                            "entity": "this",
+                            "predicate": {
+                              "location": { "dimension": "minecraft:the_nether" },
+                              "effects": { "minecraft:speed": {} }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:eat_in_nether_with_speed: " + err);
+    require(reg.loadSingleJson(
+                "custom:inv_in_end",
+                R"({
+                  "criteria": {
+                    "has_pearl": {
+                      "trigger": "minecraft:inventory_changed",
+                      "conditions": {
+                        "items": [ { "items": "minecraft:ender_pearl" } ],
+                        "player": {
+                          "location": { "dimension": "minecraft:the_end" }
+                        }
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:inv_in_end: " + err);
+
+    PlayerAdvancements adv;
+    // Eat apple in overworld with speed -> must fail player.location.dimension.
+    TriggerContext eatWrongDim;
+    eatWrongDim.item = itemStack("minecraft:apple", 1);
+    eatWrongDim.dimension = "minecraft:overworld";
+    eatWrongDim.activeEffects = {"minecraft:speed"};
+    CriteriaTriggerEngine::onConsumeItem(reg, adv, eatWrongDim);
+    require(!adv.isDone("custom:eat_in_nether_with_speed"),
+            "ConsumeItem must reject when player dimension mismatches");
+
+    // Eat apple in nether without speed -> must fail player.effects.
+    TriggerContext eatNoEffect;
+    eatNoEffect.item = itemStack("minecraft:apple", 1);
+    eatNoEffect.dimension = "minecraft:the_nether";
+    CriteriaTriggerEngine::onConsumeItem(reg, adv, eatNoEffect);
+    require(!adv.isDone("custom:eat_in_nether_with_speed"),
+            "ConsumeItem must reject when player effects mismatch");
+
+    // Eat apple in nether with speed -> succeeds.
+    TriggerContext eatOk = eatNoEffect;
+    eatOk.activeEffects = {"minecraft:speed"};
+    CriteriaTriggerEngine::onConsumeItem(reg, adv, eatOk);
+    require(adv.isDone("custom:eat_in_nether_with_speed"),
+            "ConsumeItem must pass when item and player predicates match");
+
+    // InventoryChanged in overworld -> rejected by player predicate.
+    TriggerContext invWrong;
+    invWrong.dimension = "minecraft:overworld";
+    invWrong.changedStack = itemStack("minecraft:ender_pearl", 1);
+    invWrong.inventoryItems = {itemStack("minecraft:ender_pearl", 1)};
+    CriteriaTriggerEngine::onInventoryChanged(reg, adv, invWrong);
+    require(!adv.isDone("custom:inv_in_end"),
+            "InventoryChanged must reject when player dimension mismatches");
+
+    invWrong.dimension = "minecraft:the_end";
+    CriteriaTriggerEngine::onInventoryChanged(reg, adv, invWrong);
+    require(adv.isDone("custom:inv_in_end"),
+            "InventoryChanged must pass when player dimension matches");
+  }
+
+  // S5D-P0-5: InventoryChangeTrigger single-predicate checks ONLY changedStack,
+  // multi-predicate checks full inventory.
+  {
+    AdvancementRegistry reg;
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:single_diamond",
+                R"({
+                  "criteria": {
+                    "d": {
+                      "trigger": "minecraft:inventory_changed",
+                      "conditions": {
+                        "items": [ { "items": "minecraft:diamond" } ]
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:single_diamond: " + err);
+    require(reg.loadSingleJson(
+                "custom:diamond_and_emerald",
+                R"({
+                  "criteria": {
+                    "both": {
+                      "trigger": "minecraft:inventory_changed",
+                      "conditions": {
+                        "items": [
+                          { "items": "minecraft:diamond" },
+                          { "items": "minecraft:emerald" }
+                        ]
+                      }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:diamond_and_emerald: " + err);
+
+    World world;
+    ServerPlayer player(world, {0.5, 64.0, 0.5}, "InvTester");
+    player.setInventoryItem(0, itemStack("minecraft:diamond", 1));
+    player.setInventoryItem(1, itemStack("minecraft:emerald", 1));
+
+    SessionProgression prog(reg);
+    // Picking up dirt when diamond+emerald are already in inventory:
+    // - single_diamond (1 item predicate) checks ONLY changedStack (dirt) -> FALSE!
+    // - diamond_and_emerald (2 item predicates) scans full inventory -> TRUE!
+    prog.onInventoryChanged(player, itemStack("minecraft:dirt", 1));
+    require(!prog.advancements().isDone("custom:single_diamond"),
+            "single-item InventoryChanged must test only changedStack");
+    require(prog.advancements().isDone("custom:diamond_and_emerald"),
+            "multi-item InventoryChanged must scan full inventory");
+
+    // Empty changedStack (e.g. dropping item) must NOT satisfy single-item predicate.
+    prog.onInventoryChanged(player, ItemStack{});
+    require(!prog.advancements().isDone("custom:single_diamond"),
+            "empty changedStack must not trigger single-item InventoryChanged");
+
+    // Changing slot to diamond triggers single_diamond.
+    prog.onInventoryChanged(player, itemStack("minecraft:diamond", 1));
+    require(prog.advancements().isDone("custom:single_diamond"),
+            "diamond changedStack must trigger single-item InventoryChanged");
+  }
+
+  // S5D-P0-6: Advancement rewards.recipes validates existence & !isSpecial and
+  // fires CriteriaTriggerId::RecipeUnlocked.
+  {
+    AdvancementRegistry reg;
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:grant_recipes_adv",
+                R"({
+                  "criteria": {
+                    "go": { "trigger": "minecraft:tick" }
+                  },
+                  "rewards": {
+                    "recipes": [
+                      "minecraft:crafting_table",
+                      "minecraft:nonexistent_fake_recipe",
+                      "minecraft:armor_dye"
+                    ]
+                  }
+                })",
+                &err),
+            "parse custom:grant_recipes_adv: " + err);
+    require(reg.loadSingleJson(
+                "custom:on_table_unlocked",
+                R"({
+                  "criteria": {
+                    "u": {
+                      "trigger": "minecraft:recipe_unlocked",
+                      "conditions": { "recipe": "minecraft:crafting_table" }
+                    }
+                  }
+                })",
+                &err),
+            "parse custom:on_table_unlocked: " + err);
+
+    RecipeDisplayCatalog customCat;
+    RecipeDisplayCatalogEntry tableEntry;
+    tableEntry.recipeId = "minecraft:crafting_table";
+    tableEntry.isSpecial = false;
+    tableEntry.displayEntry.display.kind = RecipeDisplayKind::CraftingShapeless;
+    tableEntry.displayEntry.display.result =
+        SlotDisplay::stack(itemStack("minecraft:crafting_table", 1));
+    tableEntry.displayEntry.display.craftingStation =
+        SlotDisplay::item("minecraft:crafting_table");
+    customCat.addCustomEntry(std::move(tableEntry));
+
+    RecipeDisplayCatalogEntry specialEntry;
+    specialEntry.recipeId = "minecraft:armor_dye";
+    specialEntry.isSpecial = true;
+    customCat.addCustomEntry(std::move(specialEntry));
+    customCat.finalize();
+
+    SessionProgression prog(reg, &customCat);
+    World world;
+    ServerPlayer player(world, {0.5, 64.0, 0.5}, "RecipeAdvTester");
+    prog.onTick(player, &world);
+
+    require(prog.advancements().isDone("custom:grant_recipes_adv"),
+            "grant_recipes_adv must complete on tick");
+    require(prog.recipeBook().contains("minecraft:crafting_table"),
+            "valid reward recipe must be added to recipeBook");
+    require(!prog.recipeBook().contains("minecraft:nonexistent_fake_recipe"),
+            "unregistered reward recipe must be skipped");
+    require(!prog.recipeBook().contains("minecraft:armor_dye"),
+            "special reward recipe must be skipped");
+    require(prog.advancements().isDone("custom:on_table_unlocked"),
+            "advancement rewards.recipes must fire RecipeUnlocked trigger");
+    const auto frames = prog.flushDirtyFrames(protocol, true);
+    require(frames.size() >= 2,
+            "flushDirtyFrames must emit update_advancements and recipe_book_add");
+  }
+
+  // S5D-P0-7: Java advancement timestamp format on save, dual-format parse on
+  // load, and rejecting unreadable timestamps instead of granting at epoch 0.
+  {
+    AdvancementRegistry reg;
+    std::string err;
+    require(reg.loadSingleJson(
+                "custom:ts_test",
+                R"({
+                  "criteria": {
+                    "vanilla_utc": { "trigger": "minecraft:impossible" },
+                    "vanilla_tz": { "trigger": "minecraft:impossible" },
+                    "legacy_iso": { "trigger": "minecraft:impossible" },
+                    "corrupt_ts": { "trigger": "minecraft:impossible" },
+                    "bad_date": { "trigger": "minecraft:impossible" }
+                  }
+                })",
+                &err),
+            "parse custom:ts_test: " + err);
+
+    PlayerAdvancements adv;
+    const std::int64_t expectedMs = 1764877023000LL; // 2025-12-04 19:37:03 +0000
+    require(adv.grantCriterion(reg, "custom:ts_test", "vanilla_utc", expectedMs),
+            "grant vanilla_utc");
+    const std::string saved = adv.saveJson();
+    require(saved.find("2025-12-04 19:37:03 +0000") != std::string::npos,
+            "saved advancement JSON must use Java 'yyyy-MM-dd HH:mm:ss Z' format: " +
+                saved);
+
+    const std::string mixedJson = R"({
+      "custom:ts_test": {
+        "criteria": {
+          "vanilla_utc": "2025-12-04 19:37:03 +0000",
+          "vanilla_tz": "2025-12-04 14:37:03 -0500",
+          "legacy_iso": "2025-12-04T19:37:03Z",
+          "corrupt_ts": "not-a-timestamp",
+          "bad_date": "2025-02-31 19:37:03 +0000"
+        },
+        "done": false
+      },
+      "DataVersion": 4786
+    })";
+    PlayerAdvancements loaded;
+    require(loaded.loadJson(mixedJson, reg, &err),
+            "loadJson with mixed valid + corrupt timestamps: " + err);
+    const auto *prog = loaded.progressOf("custom:ts_test");
+    require(prog != nullptr, "missing custom:ts_test progress");
+    require(prog->criteria.at("vanilla_utc").granted &&
+                prog->criteria.at("vanilla_utc").obtainedEpochMillis == expectedMs,
+            "vanilla UTC timestamp load mismatch");
+    require(prog->criteria.at("vanilla_tz").granted &&
+                prog->criteria.at("vanilla_tz").obtainedEpochMillis == expectedMs,
+            "vanilla timezone-offset timestamp load mismatch");
+    require(prog->criteria.at("legacy_iso").granted &&
+                prog->criteria.at("legacy_iso").obtainedEpochMillis == expectedMs,
+            "legacy ISO-8601 timestamp load mismatch");
+    require(!prog->criteria.at("corrupt_ts").granted,
+            "unreadable timestamp must be rejected, not granted at epoch 0");
+    require(!prog->criteria.at("bad_date").granted,
+            "invalid calendar date timestamp must be rejected");
+  }
 }
 
 void testStatsCounter(const std::filesystem::path &scratchDir) {
@@ -747,6 +1137,7 @@ int main(int argc, char **argv) {
 
     const ProtocolData protocol(protocolDir);
     testProgressionSyncWirePackets(protocol);
+    testS5DP0AdvancementAndRecipeFixes(protocol);
 
     std::filesystem::remove_all(scratchDir, ec);
     std::cout << "batch5_adv_stats_recipebook_test: ALL PASSED\n";

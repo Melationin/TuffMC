@@ -327,8 +327,9 @@ bool Tag::operator==(const Tag &other) const {
   case 8:
     return payload_.text == other.payload_.text;
   case 9:
-    return listElementType_ == other.listElementType_ &&
-           payload_.list == other.payload_.list;
+    if (payload_.list.empty() && other.payload_.list.empty())
+      return listElementType_ == other.listElementType_;
+    return payload_.list == other.payload_.list;
   case 10:
     return *payload_.compound == *other.payload_.compound;
   case 11:
@@ -927,9 +928,30 @@ struct Reader {
       out.type_ = 9;
       out.listElementType_ = e;
       out.payload_.list.reserve(n);
+      bool unwrappedAny = false;
       for (size_t i = 0; i < n; ++i) {
         out.payload_.list.emplace_back();
-        payloadInto(e, depth + 1, out.payload_.list.back());
+        Tag &slot = out.payload_.list.back();
+        payloadInto(e, depth + 1, slot);
+        // Matches Java 26.1 ListTag.addAndUnwrap / tryUnwrap (ListTag.java:161-170,215-221):
+        // unwrap single-entry empty-key wrapper compounds {"": inner} in TAG_Compound lists.
+        if (e == 10 && slot.isCompound() && slot.asCompound().size() == 1) {
+          if (Tag *inner = slot.get("")) {
+            Tag extracted = std::move(*inner);
+            slot = std::move(extracted);
+            unwrappedAny = true;
+          }
+        }
+      }
+      if (unwrappedAny && !out.payload_.list.empty()) {
+        uint8_t homog = out.payload_.list.front().type();
+        for (size_t i = 1; i < out.payload_.list.size(); ++i) {
+          if (out.payload_.list[i].type() != homog) {
+            homog = 0;
+            break;
+          }
+        }
+        out.listElementType_ = homog;
       }
       return;
     }
@@ -1208,17 +1230,53 @@ public:
       break;
     case 9: {
       const auto &list = tag.asList();
-      uint8_t elementType = tag.listElementType();
-      if (!elementType && !list.empty())
-        elementType = list.front().type();
+      // Matches Java 26.1 ListTag.write / identifyRawElementType / wrapIfNeeded
+      // (ListTag.java:172-213): heterogeneous lists serialize with element type
+      // 10 (Compound), wrapping non-compound elements and single-empty-key
+      // compounds {"": x} inside {"": elem}.
+      uint8_t elementType = 0;
+      if (list.empty()) {
+        elementType = tag.listElementType();
+      } else {
+        for (const Tag &value : list) {
+          const uint8_t t = value.type();
+          if (t == 0 || t > 12)
+            throw Error("invalid NBT list type");
+          if (elementType == 0) {
+            elementType = t;
+          } else if (elementType != t) {
+            elementType = 10;
+            break;
+          }
+        }
+      }
       if (elementType > 12 || (elementType == 0 && !list.empty()))
         throw Error("invalid NBT list type");
       putU8(elementType);
       putCollectionCount(list.size());
       for (const Tag &value : list) {
-        if (value.type() != elementType)
-          throw Error("heterogeneous NBT list");
-        putPayload(value, depth + 1, nodes);
+        const uint8_t valueType = value.type();
+        if (valueType == 0 || valueType > 12)
+          throw Error("invalid NBT list type");
+        if (elementType == 10) {
+          const bool isWrapperCompound =
+              value.isCompound() && value.asCompound().size() == 1 &&
+              value.contains("");
+          if (value.isCompound() && !isWrapperCompound) {
+            putPayload(value, depth + 1, nodes);
+          } else {
+            if (depth + 1 > kMaxDepth)
+              throw Error("NBT nesting depth exceeded");
+            if (++nodes > kMaxNodes)
+              throw Error("NBT node limit exceeded");
+            putU8(valueType);
+            putStr(std::string_view{});
+            putPayload(value, depth + 2, nodes);
+            putU8(0);
+          }
+        } else {
+          putPayload(value, depth + 1, nodes);
+        }
       }
       break;
     }
@@ -1432,9 +1490,31 @@ struct NetworkAnyReader {
       account(24 + count * sizeof(Tag));
       std::vector<Tag> list;
       list.reserve(count);
-      for (std::size_t i = 0; i < count; ++i)
-        list.push_back(readPayload(elemType, depth + 1, true));
-      return Tag::makeList(elemType, std::move(list));
+      bool unwrappedAny = false;
+      for (std::size_t i = 0; i < count; ++i) {
+        Tag elem = readPayload(elemType, depth + 1, true);
+        // Matches Java 26.1 ListTag.addAndUnwrap / tryUnwrap (ListTag.java:161-170,215-221).
+        if (elemType == 10 && elem.isCompound() &&
+            elem.asCompound().size() == 1) {
+          if (Tag *inner = elem.get("")) {
+            Tag extracted = std::move(*inner);
+            elem = std::move(extracted);
+            unwrappedAny = true;
+          }
+        }
+        list.push_back(std::move(elem));
+      }
+      uint8_t logicalType = elemType;
+      if (unwrappedAny && !list.empty()) {
+        logicalType = list.front().type();
+        for (std::size_t i = 1; i < list.size(); ++i) {
+          if (list[i].type() != logicalType) {
+            logicalType = 0;
+            break;
+          }
+        }
+      }
+      return Tag::makeList(logicalType, std::move(list));
     }
     case 10: {
       account(sizeof(Compound));

@@ -156,6 +156,7 @@ private:
   void respawnDragon(World &world,
                      const std::vector<std::shared_ptr<EndCrystal>> &crystals);
   bool hasActiveExitPortal(const World &world) const;
+  std::optional<Pos> findExitPortalCenter(World &world);
   bool matchesExitPortalPattern(const World &world, Pos corner) const;
   void tickRespawnStage(World &world,
                         const std::vector<std::shared_ptr<EndCrystal>> &crystals);

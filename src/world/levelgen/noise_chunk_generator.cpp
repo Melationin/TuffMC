@@ -1531,13 +1531,10 @@ void NoiseBasedChunkGenerator::applyCarvers(WorldGenRegion &region,
   CarvingMask &mask = chunk.getOrCreateCarvingMask();
   if (genCtx.genDepth <= 0)
     return;
-  if (chunk.isUpgrading()) {
-    // 对齐 Java 26.1 `WorldCarver.java:86-87` (`protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7`)：
-    // `carver.cpp` 内部对 `genCtx.minGenY + genCtx.genDepth - 1` 扣减固定 7 格顶部保护，
-    // 升级旧区块（`[-64, 0)`）须补偿 +7 深度以免 `Y = -7..-1` 被裁掉；
-    // `Y >= genMaxY`（>= 0）仍由下方 `oldChunkProtected` 精确屏蔽。
-    genCtx.genDepth += 7;
-  }
+  // Matches Java 26.1 WorldCarver.java:85-87 / VerticalAnchor.java:88 /
+  // CanyonWorldCarver.java:113-123: keep exact generation depth so below_top
+  // anchors and canyon width-factor RNG draws stay identical; retrogen removes
+  // the 7-block top margin solely in carver.cpp's ellipsoid ceiling check.
 
   CarvingMask oldChunkProtected(chunk.minY(), chunk.height());
   bool hasOldChunkProtection =

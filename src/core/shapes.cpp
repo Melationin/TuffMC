@@ -569,6 +569,35 @@ VoxelShape outlineShape(World &w, Pos p, const BlockState &s,
   return outlineShape(s);
 }
 
+namespace {
+// Matches Java 26.1 ShulkerBoxBlock.SHAPES_OPEN_SUPPORT / getBlockSupportShape
+// (ShulkerBoxBlock.java:47,144-149): closed shulker boxes (or without a block
+// entity) support as Shapes.block(), while non-closed shulker boxes expose a
+// 1-pixel plate on the face opposite FACING (`Shapes.rotateAll(Block.boxZ(16, 0, 1))`).
+VoxelShape shulkerBoxSupportShape(World &w, Pos p, const BlockState &s) {
+  if (auto shulker = w.getBlockEntity<ShulkerBoxBlockEntity>(p);
+      shulker && !shulker->isClosed()) {
+    const Direction supportFace =
+        opposite(directionFromString(s.getView("facing", "up")));
+    switch (supportFace) {
+    case Direction::North:
+      return {{0.0, 0.0, 0.0, 16.0, 16.0, 1.0}};
+    case Direction::South:
+      return {{0.0, 0.0, 15.0, 16.0, 16.0, 16.0}};
+    case Direction::West:
+      return {{0.0, 0.0, 0.0, 1.0, 16.0, 16.0}};
+    case Direction::East:
+      return {{15.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
+    case Direction::Down:
+      return {{0.0, 0.0, 0.0, 16.0, 1.0, 16.0}};
+    case Direction::Up:
+      return {{0.0, 15.0, 0.0, 16.0, 16.0, 16.0}};
+    }
+  }
+  return fullCubeShape();
+}
+} // namespace
+
 bool faceSturdy(const BlockState &s, Direction d, SupportType type) {
   // 26.1 LeavesBlock.getBlockSupportShape returns Shapes.empty().
   if (s.block().isLeaves())
@@ -585,6 +614,8 @@ bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
     return false;
   if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
     return true;
+  if (s.block().isShulkerBox())
+    return sturdyShape(shulkerBoxSupportShape(w, p, s), d, type);
   if (!s.is(Blocks::MOVING_PISTON))
     return faceSturdy(s, d, type);
   return sturdyShape(collisionShape(w, p, s), d, type);
@@ -595,6 +626,8 @@ bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
     return false;
   if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
     return true;
+  if (s.block().isShulkerBox())
+    return sturdyShape(shulkerBoxSupportShape(w, p, s), d, type);
   if (!s.is(Blocks::MOVING_PISTON) &&
       blockShapeBehaviours(s.block()).getCollisionShape == nullptr) {
     return faceSturdy(s, d, type);

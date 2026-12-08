@@ -15,6 +15,7 @@
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -450,6 +451,128 @@ void testFightFirstKillSecondKillRespawnAndPersistence() {
   std::filesystem::remove_all(tmpWorld);
 }
 
+void testS5DP0DragonRespawnSummonedPortalScanAndArenaReadiness() {
+  // S5D-P0-10 + S5D-P0-11:
+  // 1) findExitPortal discovers an off-center active exit portal via EndPortal BEs.
+  // 2) respawnDragon repeatedly finds and clears ALL matching exit portal podiums.
+  // 3) setRespawnStage(End) dispatches summonedEntityObserver for nearby players.
+  {
+    World world(0, 256);
+    world.setDimension(endDimensionType(), "minecraft:the_end");
+    loadArenaArea(world, -8, 8);
+    fillEndFloor(world, -32, 32, 63, -32, 32);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 66.0, 12.5},
+                                                 "DragonSummoner");
+    world.addEntity(player);
+
+    std::vector<std::pair<std::array<std::int32_t, 4>, std::string>> summoned;
+    world.observers().summonedEntityObserver =
+        [&](const std::array<std::int32_t, 4> &uuid, std::string_view typeId) {
+          summoned.emplace_back(uuid, std::string(typeId));
+        };
+
+    // Off-center active portal at (20, 64, 16) discovered via EndPortal BE scan.
+    const Pos offCenter{20, 64, 16};
+    placeEndPodium(world, offCenter, true);
+    {
+      EndDragonFight offFight;
+      offFight.init(world, 777LL, Pos{0, 0, 0});
+      ED_CHECK(!offFight.exitPortalLocation().has_value());
+      ED_CHECK(offFight.findExitPortal(world));
+      ED_CHECK(offFight.exitPortalLocation().has_value() &&
+               (*offFight.exitPortalLocation() == offCenter));
+    }
+
+    // Place a second active portal at (0, 64, 0) as well; respawnDragon must
+    // clear BOTH podiums before rebuilding the single inactive portal at (0, 64, 0).
+    const Pos centerPodium{0, 64, 0};
+    placeEndPodium(world, centerPodium, true);
+
+    EndDragonFight fight;
+    fight.init(world, 777LL, Pos{0, 0, 0});
+    fight.skipArenaLoadedCheck(true);
+    fight.setNeedsStateScanning(false);
+    fight.setDragonKilledFlag(true);
+    fight.setPreviouslyKilledDragon(true);
+    fight.setExitPortalLocation(centerPodium);
+
+    // Place 4 respawn crystals around centerPodium.
+    const Pos crystalCenter{centerPodium.x, centerPodium.y + 1, centerPodium.z};
+    for (Direction dir :
+         {Direction::North, Direction::East, Direction::South, Direction::West}) {
+      const Pos c = crystalCenter.relative(dir).relative(dir).relative(dir);
+      auto crystal = std::make_shared<EndCrystal>(
+          world, Vec3{c.x + 0.5, static_cast<double>(c.y), c.z + 0.5});
+      world.addEntity(crystal);
+    }
+
+    fight.tryRespawn(world);
+    ED_CHECK(fight.isRespawning());
+    // Off-center podium must have been cleared to end_stone!
+    ED_CHECK(world.getBlock(offCenter).is(Blocks::END_STONE));
+    ED_CHECK(world.getBlock(Pos{offCenter.x + 1, offCenter.y, offCenter.z})
+                 .is(Blocks::END_STONE));
+    // Primary podium rebuilt inactive (bedrock pillar, air interior).
+    ED_CHECK(world.getBlock(centerPodium).is(Blocks::BEDROCK));
+    ED_CHECK(world.getBlock(Pos{centerPodium.x + 1, centerPodium.y, centerPodium.z})
+                 .isAir());
+
+    // Complete respawn -> summonedEntityObserver fired for DragonSummoner.
+    fight.setRespawnStage(world, DragonRespawnStage::End);
+    ED_CHECK(!fight.isRespawning());
+    ED_CHECK(summoned.size() == 1);
+    ED_CHECK(summoned[0].first == player->uuid);
+    ED_CHECK(summoned[0].second == "minecraft:ender_dragon");
+  }
+
+  // S5D-P0-12: isArenaLoaded gates on outer row z == 8 blockEventPositionReady
+  // AND central 3x3 chunkEntitiesLoaded before scanning state / spawning dragon.
+  {
+    World world(0, 256);
+    world.setDimension(endDimensionType(), "minecraft:the_end");
+    loadArenaArea(world, -8, 8);
+    fillEndFloor(world, -16, 16, 63, -16, 16);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 66.0, 10.5},
+                                                 "ArenaWatcher");
+    world.addEntity(player);
+
+    bool outerRowReady = true;
+    bool centerEntitiesReady = false;
+    world.observers().blockEventPositionReady = [&](Pos pos) {
+      if ((pos.z >> 4) == 8 && (pos.x >> 4) == 8)
+        return outerRowReady;
+      return true;
+    };
+    world.observers().chunkEntitiesLoaded = [&](int cx, int cz) {
+      if (cx == 1 && cz == -1)
+        return centerEntitiesReady;
+      return true;
+    };
+
+    EndDragonFight fight;
+    fight.init(world, 999LL, Pos{0, 0, 0});
+    // Central 3x3 entity data not ready -> must NOT scan or spawn dragon.
+    fight.tick(world);
+    ED_CHECK(fight.needsStateScanning());
+    ED_CHECK(!fight.dragonUuid().has_value());
+
+    // Central 3x3 ready, but outer row (8, 8) not BLOCK_TICKING -> still blocked.
+    centerEntitiesReady = true;
+    outerRowReady = false;
+    fight.tick(world);
+    ED_CHECK(fight.needsStateScanning());
+    ED_CHECK(!fight.dragonUuid().has_value());
+
+    // Both ready -> scanState runs and spawns the dragon.
+    outerRowReady = true;
+    fight.tick(world);
+    ED_CHECK(!fight.needsStateScanning());
+    ED_CHECK(fight.dragonUuid().has_value());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +581,7 @@ int main() {
   testCrystalHealingDestructionAndWallBreaking();
   testDragonFireballAndStrafePhase();
   testFightFirstKillSecondKillRespawnAndPersistence();
+  testS5DP0DragonRespawnSummonedPortalScanAndArenaReadiness();
   std::cout << "ender_dragon_tests: all tests passed!\n";
   return 0;
 }

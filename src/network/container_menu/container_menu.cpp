@@ -1229,62 +1229,117 @@ void Session::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
 
 void Session::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
                                         int buttonNum) {
-  const int header = buttonNum & 3;
-  if (header == 0) {
-    *ctx.qcMode = 1;
-    *ctx.qcEvent = (buttonNum >> 2) & 3;
-    ctx.qcSlots->clear();
-  } else if (header == 1 && *ctx.qcMode == 1 && slotNum >= 0 &&
-             slotNum < ctx.totalSlots) {
-    if (std::find(ctx.qcSlots->begin(), ctx.qcSlots->end(), slotNum) ==
-        ctx.qcSlots->end()) {
-      ctx.qcSlots->push_back(slotNum);
-    }
-  } else if (header == 2 && *ctx.qcMode == 1) {
-    const bool allowQuickCraft = (*ctx.qcEvent != 2) || ctx.creativeMode;
-    if (allowQuickCraft && !carriedItem_.empty() && !ctx.qcSlots->empty()) {
-      std::vector<int> eligible;
-      for (int s : *ctx.qcSlots) {
-        if (!canPlaceInMenuSlot(ctx, s, carriedItem_))
-          continue;
-        ItemStack cur = getMenuSlot(ctx, s);
-        if (cur.empty() ||
-            (canMergeStacks(cur, carriedItem_) &&
-             cur.count < menuSlotMaxStack(ctx, s, cur))) {
-          eligible.push_back(s);
-        }
-      }
-      if (!eligible.empty()) {
-        const int count = static_cast<int>(eligible.size());
-        for (int s : eligible) {
-          if (carriedItem_.empty())
-            break;
-          int add = 0;
-          if (*ctx.qcEvent == 0)
-            add = std::max(1, carriedItem_.count / count);
-          else if (*ctx.qcEvent == 1)
-            add = 1;
-          else
-            add = carriedItem_.maxStackSize();
-          ItemStack cur = getMenuSlot(ctx, s);
-          const int maxS = menuSlotMaxStack(ctx, s, carriedItem_);
-          const int cap = cur.empty() ? maxS : maxS - cur.count;
-          const int place =
-              *ctx.qcEvent == 2 ? cap : std::min({add, cap, carriedItem_.count});
-          if (place > 0) {
-            ItemStack placed = carriedItem_;
-            placed.count = (cur.empty() ? 0 : cur.count) + place;
-            setMenuSlot(ctx, s, std::move(placed));
-            if (*ctx.qcEvent != 2)
-              carriedItem_.count -= place;
-          }
-        }
-        if (*ctx.qcEvent == 2 || carriedItem_.count <= 0)
-          carriedItem_ = {};
-      }
-    }
+  auto resetQuickCraft = [&]() {
     *ctx.qcMode = -1;
     ctx.qcSlots->clear();
+  };
+  auto canDragToSlot = [&](int s) -> bool {
+    if (s < 0 || s >= ctx.totalSlots)
+      return false;
+    if ((ctx.isPlayerInv || ctx.isCraftingMenu) && s == 0)
+      return false;
+    if (ctx.isMerchantMenu && s == 2)
+      return false;
+    if (isTransientStationMenu(ctx.stationKind) &&
+        s == stationResultSlot(ctx.stationKind))
+      return false;
+    if (ctx.stationKind == StationMenuKind::Crafter && s == 45)
+      return false;
+    return true;
+  };
+  auto canItemQuickReplace = [&](int s, const ItemStack &stack) -> bool {
+    const ItemStack cur = getMenuSlot(ctx, s);
+    if (cur.empty())
+      return true;
+    return cur.isSameItemSameComponents(stack) &&
+           cur.count <= stack.maxStackSize();
+  };
+
+  // 对齐 AbstractContainerMenu.java:343-406, 723-754：
+  const int expectedStatus = (*ctx.qcMode == 1) ? 1 : 0;
+  const int header = buttonNum & 3;
+  if ((expectedStatus != 1 || header != 2) && expectedStatus != header) {
+    resetQuickCraft();
+    return;
+  }
+  if (carriedItem_.empty()) {
+    resetQuickCraft();
+    return;
+  }
+  if (header == 0) {
+    const int type = (buttonNum >> 2) & 3;
+    const bool validType =
+        (type == 0 || type == 1 || (type == 2 && ctx.creativeMode));
+    if (validType) {
+      *ctx.qcEvent = type;
+      *ctx.qcMode = 1;
+      ctx.qcSlots->clear();
+    } else {
+      resetQuickCraft();
+    }
+  } else if (header == 1) {
+    if (slotNum >= 0 && slotNum < ctx.totalSlots &&
+        canItemQuickReplace(slotNum, carriedItem_) &&
+        canPlaceInMenuSlot(ctx, slotNum, carriedItem_) &&
+        (*ctx.qcEvent == 2 ||
+         carriedItem_.count > static_cast<int>(ctx.qcSlots->size())) &&
+        canDragToSlot(slotNum)) {
+      if (std::find(ctx.qcSlots->begin(), ctx.qcSlots->end(), slotNum) ==
+          ctx.qcSlots->end()) {
+        ctx.qcSlots->push_back(slotNum);
+      }
+    }
+  } else if (header == 2) {
+    if (!ctx.qcSlots->empty()) {
+      if (ctx.qcSlots->size() == 1) {
+        const int singleSlot = (*ctx.qcSlots)[0];
+        const int savedType = *ctx.qcEvent;
+        resetQuickCraft();
+        handleMenuPickupClick(ctx, singleSlot, savedType);
+        return;
+      }
+
+      ItemStack source = carriedItem_;
+      if (source.empty()) {
+        resetQuickCraft();
+        return;
+      }
+
+      int remaining = source.count;
+      const int totalDragged = static_cast<int>(ctx.qcSlots->size());
+      const int share =
+          (*ctx.qcEvent == 0)
+              ? (source.count / totalDragged)
+              : ((*ctx.qcEvent == 1) ? 1 : source.maxStackSize());
+
+      for (int s : *ctx.qcSlots) {
+        if (s >= 0 && s < ctx.totalSlots &&
+            canItemQuickReplace(s, carriedItem_) &&
+            canPlaceInMenuSlot(ctx, s, carriedItem_) &&
+            (*ctx.qcEvent == 2 || carriedItem_.count >= totalDragged) &&
+            canDragToSlot(s)) {
+          const ItemStack cur = getMenuSlot(ctx, s);
+          const int carry = cur.empty() ? 0 : cur.count;
+          const int maxSize = std::min(source.maxStackSize(),
+                                       menuSlotMaxStack(ctx, s, source));
+          const int newCount = std::min(share + carry, maxSize);
+          remaining -= (newCount - carry);
+          ItemStack placed = source;
+          placed.count = newCount;
+          setMenuSlot(ctx, s, std::move(placed));
+        }
+      }
+
+      if (remaining > 0) {
+        source.count = remaining;
+        carriedItem_ = std::move(source);
+      } else {
+        carriedItem_ = {};
+      }
+    }
+    resetQuickCraft();
+  } else {
+    resetQuickCraft();
   }
 }
 
@@ -1457,30 +1512,36 @@ void Session::containerClick(Reader &in) {
             }())
           : 0;
 
-  switch (input) {
-  case 0: // PICKUP
-    handleMenuPickupClick(ctx, slotNum, buttonNum);
-    break;
-  case 1: // QUICK_MOVE
-    handleMenuQuickMoveClick(ctx, slotNum);
-    break;
-  case 2: // SWAP
-    handleMenuSwapClick(ctx, slotNum, buttonNum);
-    break;
-  case 3: // CLONE
-    handleMenuCloneClick(ctx, slotNum);
-    break;
-  case 4: // THROW
-    handleMenuThrowClick(ctx, slotNum, buttonNum);
-    break;
-  case 5: // QUICK_CRAFT
-    handleMenuQuickCraftClick(ctx, slotNum, buttonNum);
-    break;
-  case 6: // PICKUP_ALL
-    handleMenuPickupAllClick(ctx, slotNum, buttonNum);
-    break;
-  default:
-    break;
+  if (input != 5 && *ctx.qcMode != -1) {
+    // AbstractContainerMenu.java:407-408: non-QUICK_CRAFT click resets active drag.
+    *ctx.qcMode = -1;
+    ctx.qcSlots->clear();
+  } else {
+    switch (input) {
+    case 0: // PICKUP
+      handleMenuPickupClick(ctx, slotNum, buttonNum);
+      break;
+    case 1: // QUICK_MOVE
+      handleMenuQuickMoveClick(ctx, slotNum);
+      break;
+    case 2: // SWAP
+      handleMenuSwapClick(ctx, slotNum, buttonNum);
+      break;
+    case 3: // CLONE
+      handleMenuCloneClick(ctx, slotNum);
+      break;
+    case 4: // THROW
+      handleMenuThrowClick(ctx, slotNum, buttonNum);
+      break;
+    case 5: // QUICK_CRAFT
+      handleMenuQuickCraftClick(ctx, slotNum, buttonNum);
+      break;
+    case 6: // PICKUP_ALL
+      handleMenuPickupAllClick(ctx, slotNum, buttonNum);
+      break;
+    default:
+      break;
+    }
   }
 
   awardFurnaceXpOnOutputTake(furnaceSlot2Before, ctx);

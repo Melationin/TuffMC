@@ -1,5 +1,7 @@
 #include "tuff/commands/command.hpp"
+#include "tuff/core/nbt.hpp"
 #include "tuff/network/crypto.hpp"
+#include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -1005,6 +1007,166 @@ void testWorldBorderDamageAndClamping() {
           "entity crossing outward clamped at world border");
 }
 
+void testUtf8StringLimitsAndModifiedUtf8Nbt(const ProtocolData &data) {
+  // S5A-P0-2: Utf8String.read semantics (UTF-16 code units <= maxChars,
+  // encoded bytes <= maxChars * 3, invalid UTF-8 rejected).
+  {
+    auto encodeWireStr = [](std::string_view s) {
+      Writer w;
+      w.varInt(static_cast<std::int32_t>(s.size()));
+      w.raw({reinterpret_cast<const std::uint8_t *>(s.data()), s.size()});
+      return w.data;
+    };
+    auto mustReject = [&](std::string_view raw, std::size_t maxChars,
+                          const std::string &label) {
+      const Bytes buf = encodeWireStr(raw);
+      Reader r(buf);
+      bool threw = false;
+      try {
+        (void)r.string(maxChars);
+      } catch (const ProtocolError &) {
+        threw = true;
+      }
+      require(threw, label);
+    };
+
+    // 256 Chinese characters = 768 UTF-8 bytes, 256 UTF-16 code units -> accepted.
+    std::string zh256;
+    for (int i = 0; i < 256; ++i)
+      zh256.append("\xE4\xB8\xAD"); // U+4E2D '中'
+    {
+      const Bytes buf = encodeWireStr(zh256);
+      Reader r(buf);
+      require(r.string(256) == zh256 && r.empty(),
+              "256 Chinese chars (768 bytes) must be accepted for maxChars=256");
+    }
+
+    // 128 supplementary 4-byte emoji = 512 bytes, 256 UTF-16 code units -> accepted.
+    std::string emoji128;
+    for (int i = 0; i < 128; ++i)
+      emoji128.append("\xF0\x9F\x98\x80"); // U+1F600 😀
+    {
+      const Bytes buf = encodeWireStr(emoji128);
+      Reader r(buf);
+      require(r.string(256) == emoji128 && r.empty(),
+              "128 supplementary emoji (256 UTF-16 units) must be accepted");
+    }
+
+    // 129 emoji = 516 bytes (<= 768) but 258 UTF-16 code units (> 256) -> rejected!
+    std::string emoji129 = emoji128 + "\xF0\x9F\x98\x80";
+    mustReject(emoji129, 256,
+               "129 emoji (258 UTF-16 units) must be rejected for maxChars=256");
+
+    // 257 ASCII chars -> rejected!
+    mustReject(std::string(257, 'a'), 256,
+               "257 ASCII chars must be rejected for maxChars=256");
+
+    // Invalid UTF-8 bytes -> rejected!
+    mustReject(std::string("\xFF\xFE", 2), 256, "invalid UTF-8 must be rejected");
+
+    // End-to-end chat packet with 256 Chinese characters + emoji must NOT disconnect.
+    World world;
+    world.loadChunk(0, 0);
+    std::string lastChat;
+    ServerOptions opts;
+    opts.chatBroadcast = [&](std::string_view, std::string_view msg) {
+      lastChat = std::string(msg);
+    };
+    Session session(world, data, opts);
+    joinOfflinePlay(session, data, "Utf8Chatter");
+
+    auto sendChat = [&](std::string_view msg) {
+      Writer chatW;
+      chatW.string(msg);
+      chatW.i64(1700000000000LL);
+      chatW.i64(0);
+      chatW.bool_(false);
+      chatW.varInt(0);
+      std::array<std::uint8_t, 3> ack{0, 0, 0};
+      chatW.raw(ack);
+      chatW.u8(0);
+      session.receive(frame(data.packet("play", "serverbound", "chat"),
+                            chatW.data));
+    };
+
+    sendChat(zh256);
+    require(!session.closed() && lastChat == zh256,
+            "256 Chinese char chat must succeed without disconnecting");
+
+    sendChat(emoji128);
+    require(!session.closed() && lastChat == emoji128,
+            "128 emoji chat must succeed without disconnecting");
+  }
+
+  // S5A-P0-3: Modified UTF-8 (Java CESU-8 / DataOutput.writeUTF) for NBT strings.
+  {
+    // U+1F600 (😀) encodes as surrogate pair D83D DE00 -> ED A0 BD ED B8 80 (6 bytes).
+    // U+0000 encodes as C0 80 (2 bytes).
+    std::string sample("A");
+    sample.push_back('\0');
+    sample.append("\xF0\x9F\x98\x80"); // 😀
+    sample.append("\xE4\xB8\xAD");     // 中
+
+    const std::string encoded = encodeModifiedUtf8(sample);
+    require(encoded.size() == 1 + 2 + 6 + 3,
+            "Modified UTF-8 encoded length mismatch: " +
+                std::to_string(encoded.size()));
+    require(static_cast<std::uint8_t>(encoded[1]) == 0xC0 &&
+                static_cast<std::uint8_t>(encoded[2]) == 0x80,
+            "U+0000 must encode as 0xC0 0x80");
+    require(static_cast<std::uint8_t>(encoded[3]) == 0xED &&
+                static_cast<std::uint8_t>(encoded[4]) == 0xA0 &&
+                static_cast<std::uint8_t>(encoded[5]) == 0xBD &&
+                static_cast<std::uint8_t>(encoded[6]) == 0xED &&
+                static_cast<std::uint8_t>(encoded[7]) == 0xB8 &&
+                static_cast<std::uint8_t>(encoded[8]) == 0x80,
+            "U+1F600 must encode as 6-byte CESU-8 surrogate pair");
+
+    // System chat & protocol_sync tab_list must emit valid Modified UTF-8 NBT strings
+    // decodable by nbt::readNetworkAny without corrupting supplementary code points.
+    World world;
+    world.loadChunk(0, 0);
+    Session session(world, data, ServerOptions{});
+    joinOfflinePlay(session, data, "EmojiChatUser");
+    const std::string emojiMsg = "Hello \xF0\x9F\x98\x80 \xE4\xB8\xAD!";
+    session.sendSystemChat(emojiMsg);
+    auto pkts = drainPackets(session);
+    require(pkts.size() == 1 &&
+                pkts[0].id == data.packet("play", "clientbound", "system_chat"),
+            "expected system_chat packet");
+    std::size_t consumed = 0;
+    const nbt::Tag decodedChat =
+        nbt::readNetworkAny(pkts[0].payload, &consumed);
+    require(decodedChat.isString() && decodedChat.asString() == emojiMsg,
+            "system_chat NBT string must round-trip emoji via Modified UTF-8");
+    // Raw wire length prefix inside TAG_String must equal Modified UTF-8 byte count (not raw UTF-8!).
+    require(pkts[0].payload.size() >= 3 && pkts[0].payload[0] == 8,
+            "system_chat component starts with TAG_String");
+    const std::uint16_t wireLen = static_cast<std::uint16_t>(
+        (pkts[0].payload[1] << 8) | pkts[0].payload[2]);
+    require(wireLen == encodeModifiedUtf8(emojiMsg).size() &&
+                wireLen == emojiMsg.size() + 2,
+            "system_chat TAG_String uint16 length must be Modified UTF-8 byte length");
+
+    // protocol_sync::encodeTabListText (uses writeComponentText)
+    Bytes tabFrame = encodeTabListText(emojiMsg, "Footer \xF0\x9F\x8E\x89", data);
+    auto tabBody = popFrame(tabFrame);
+    require(tabBody.has_value(), "valid tab_list frame");
+    Reader tr(*tabBody);
+    require(tr.varInt() == data.packet("play", "clientbound", "tab_list"),
+            "tab_list packet id mismatch");
+    std::size_t c1 = 0, c2 = 0;
+    const nbt::Tag headerTag = nbt::readNetworkAny(tr.data.subspan(tr.pos), &c1);
+    tr.pos += c1;
+    const nbt::Tag footerTag = nbt::readNetworkAny(tr.data.subspan(tr.pos), &c2);
+    tr.pos += c2;
+    require(headerTag.isString() && headerTag.asString() == emojiMsg &&
+                footerTag.isString() &&
+                footerTag.asString() == "Footer \xF0\x9F\x8E\x89" && tr.empty(),
+            "protocol_sync tab_list components must round-trip Modified UTF-8");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1018,6 +1180,7 @@ int main(int argc, char **argv) {
   testChatAndSignedCommands(data);
   testClientInfoPlayerInputKeepAliveDeath(data);
   testWorldBorderDamageAndClamping();
+  testUtf8StringLimitsAndModifiedUtf8Nbt(data);
   std::cout << "batch4_net_chat_auth_test PASSED\n";
   return 0;
 }

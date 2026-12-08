@@ -2603,10 +2603,23 @@ void testLootBatch3ModifiersAndTargets() {
   assert(text.components && text.components->customName == "Keeper");
   assert(text.components->customNameTag->get("color")->asStringView() == "gold");
   assert(text.components->itemNameTag->isList());
-  const auto &lore = text.components->extraComponents.at("minecraft:lore").asList();
-  assert(lore.size() == 3 && lore[0].get("")->asStringView() == "B");
+  const auto &loreTag = text.components->extraComponents.at("minecraft:lore");
+  const auto &lore = loreTag.asList();
+  assert(lore.size() == 3 && lore[0].isString() &&
+         lore[0].asStringView() == "B");
   assert(lore[1].get("translate")->asStringView() == "test.key");
   assert(lore[2].get("text")->asStringView() == "Keeper" && lore[2].get("italic"));
+  // Verify mixed lore list round-trips cleanly through binary NBT without leaking wrappers.
+  {
+    nbt::RootTag wrap{"", nbt::Tag::makeCompound()};
+    wrap.value.put("lore", loreTag);
+    const auto back = nbt::parseRoot(nbt::writeRoot(wrap));
+    const auto &rtLore = back.value.get("lore")->asList();
+    assert(rtLore.size() == 3 && rtLore[0].isString() &&
+           rtLore[0].asStringView() == "B");
+    assert(rtLore[1].isCompound() &&
+           rtLore[1].get("translate")->asStringView() == "test.key");
+  }
   for (const auto *block : {&Blocks::WHEAT, &Blocks::CARROTS, &Blocks::BEETROOTS}) {
     params.blockState = block->defaultState().with("age", "2");
     const auto copied = modify(R"({"function":"minecraft:copy_state",
@@ -2679,6 +2692,101 @@ void testLootBatch3DynamicDropsXpAndInstrumentTags() {
   }
 }
 
+void testS5DP0MobLootRegistrySeedAndLegacyRandomSequences() {
+  // S5D-P0-1: LivingEntity::dropFromLootTable resolves from world.lootTables()
+  // (honoring datapack overrides) and forwards DeathLootTable + DeathLootTableSeed.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto reg = std::make_shared<LootTableRegistry>(defaultLootTableRegistry());
+    std::string err;
+    assert(reg->loadSingleJson(
+        "minecraft:entities/pig",
+        R"({"type":"minecraft:entity","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]})",
+        err));
+    assert(reg->loadSingleJson(
+        "custom:seeded_mob",
+        R"({"type":"minecraft:entity","pools":[{"rolls":10,"entries":[
+          {"type":"minecraft:item","name":"minecraft:apple","weight":1},
+          {"type":"minecraft:item","name":"minecraft:emerald","weight":1},
+          {"type":"minecraft:item","name":"minecraft:gold_ingot","weight":1},
+          {"type":"minecraft:item","name":"minecraft:iron_ingot","weight":1}
+        ]}]})",
+        err));
+    world.setLootTables(reg);
+
+    auto pig = createMob(world, "minecraft:pig");
+    assert(pig != nullptr);
+    pig->setPos(0.5, 64.0, 0.5);
+    std::vector<ItemStack> pigDrops;
+    const DamageSource src = DamageSource::fromKind(DamageKind::Generic);
+    pig->dropFromLootTable(world, src, false, pig->getLootTableId(),
+                           [&](ItemStack s) { pigDrops.push_back(std::move(s)); });
+    assert(pigDrops.size() == 1 && pigDrops[0].is(Items::DIAMOND));
+
+    // DeathLootTable + DeathLootTableSeed determinism + one-shot clear
+    auto makeSeededMob = [&](std::int64_t seed) {
+      auto m = createMob(world, "minecraft:pig");
+      assert(m != nullptr);
+      m->setPos(0.5, 64.0, 0.5);
+      m->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+      m->extraNbt->put("DeathLootTable",
+                       nbt::Tag::makeString("custom:seeded_mob"));
+      m->extraNbt->put("DeathLootTableSeed", nbt::Tag::makeLong(seed));
+      return m;
+    };
+    auto m1 = makeSeededMob(123456789LL);
+    auto m2 = makeSeededMob(123456789LL);
+    std::vector<std::string> ids1, ids2;
+    m1->dropFromLootTable(world, src, false, m1->getLootTableId(),
+                          [&](ItemStack s) { ids1.push_back(std::string(s.id())); });
+    m2->dropFromLootTable(world, src, false, m2->getLootTableId(),
+                          [&](ItemStack s) { ids2.push_back(std::string(s.id())); });
+    assert(ids1.size() == 10 && ids1 == ids2);
+    // Calling die() -> dropFromLootTable(world, src, false) clears one-shot
+    // DeathLootTable per Mob.java:420.
+    m1->die(world, src);
+    assert(!m1->extraNbt->contains("DeathLootTable"));
+    assert(m1->getLootTableId() == "minecraft:entities/pig");
+  }
+
+  // S5D-P0-2: Legacy pre-3565 random_sequences NBT stores sequence entries
+  // directly under `data` (without `sequences` sub-compound). Both direct
+  // RandomSequences::fromNbt and disk RandomSequences::load (via DFU) must
+  // preserve saved sequence progress instead of wiping it.
+  {
+    const std::int64_t expectedLo = 0x1122334455667788LL;
+    const std::int64_t expectedHi = static_cast<std::int64_t>(0x99aabbccddeeff01ULL);
+
+    nbt::RootTag legacyDoc{"", nbt::Tag::makeCompound()};
+    legacyDoc.value.put("DataVersion", nbt::Tag::makeInt(3465));
+    nbt::Tag data = nbt::Tag::makeCompound();
+    nbt::Tag seqEntry = nbt::Tag::makeCompound();
+    seqEntry.put("source", nbt::Tag::makeLongArray({expectedLo, expectedHi}));
+    data.put("minecraft:blocks/stone", std::move(seqEntry));
+    legacyDoc.value.put("data", std::move(data));
+
+    // Direct fromNbt
+    const RandomSequences direct = RandomSequences::fromNbt(legacyDoc);
+    assert(direct.salt() == 0);
+    const RandomSequence *s1 = direct.find("minecraft:blocks/stone");
+    assert(s1 != nullptr);
+    assert(s1->random().engine().seedLo() == expectedLo);
+    assert(s1->random().engine().seedHi() == expectedHi);
+
+    // Disk load through SavedData::loadFile + DataFixer::upgradeSavedDataNbt
+    TempDir tmp;
+    const auto seqPath = randomSequencesPath(tmp.path);
+    saved_data::writeGzipNbtAtomic(seqPath, legacyDoc, false);
+    const RandomSequences fromDisk = RandomSequences::load(seqPath);
+    assert(fromDisk.salt() == 0);
+    const RandomSequence *s2 = fromDisk.find("minecraft:blocks/stone");
+    assert(s2 != nullptr);
+    assert(s2->random().engine().seedLo() == expectedLo);
+    assert(s2->random().engine().seedHi() == expectedHi);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2709,6 +2817,7 @@ int main() {
   testLootBatch3SelectionAndTransmutation();
   testLootBatch3ModifiersAndTargets();
   testLootBatch3DynamicDropsXpAndInstrumentTags();
+  testS5DP0MobLootRegistrySeedAndLegacyRandomSequences();
   std::cout << "loot_tests ok\n";
   return 0;
 }

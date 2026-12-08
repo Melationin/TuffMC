@@ -1,4 +1,6 @@
 #include "network/container_menu/menu_internal.hpp"
+#include "tuff/network/progression_sync.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/world/level/map_data.hpp"
 
 #include <algorithm>
@@ -51,7 +53,7 @@ void Session::sendPlayerInventoryContent() {
   updateCraftingOutput();
   Writer out;
   out.varInt(0);
-  out.varInt(0);
+  out.varInt(invStateId_);
   out.varInt(46);
   stack(out, craftingOutput_);
   for (int i = 0; i < 4; ++i)
@@ -83,6 +85,69 @@ void Session::closePlayerInventoryMenu() {
   invQuickCraftSlots_.clear();
   syncHeldEquipment();
   sendPlayerInventoryContent();
+}
+
+void Session::handlePlaceRecipe(Reader &in) {
+  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
+  if (!in.empty())
+    throw ProtocolError("trailing bytes in place_recipe");
+  if (!progression_ || !playerEntity_ || !world_ || phase_ != Phase::Play)
+    return;
+  if (playerEntity_->isSpectator() || gameMode_ == 3)
+    return;
+
+  const bool isPlayerInv = !openContainer_.has_value();
+  int gridWidth = 0;
+  int gridHeight = 0;
+  std::span<ItemStack> activeGrid;
+  if (isPlayerInv) {
+    if (pkt.containerId != 0)
+      return;
+    gridWidth = 2;
+    gridHeight = 2;
+    activeGrid = std::span<ItemStack>(craftingGrid_);
+  } else {
+    if (!openContainer_->isCraftingMenu ||
+        pkt.containerId != openContainer_->containerId) {
+      return;
+    }
+    if (!world_->isLoaded(openContainer_->pos) ||
+        !hasChunk(openContainer_->pos) ||
+        !isWithinBlockInteractionRange(openContainer_->pos, 4.0) ||
+        !world_->getBlock(openContainer_->pos).is(Blocks::CRAFTING_TABLE)) {
+      closeOpenContainer(true);
+      return;
+    }
+    gridWidth = 3;
+    gridHeight = 3;
+    activeGrid =
+        std::span<ItemStack>(openContainer_->craftingSlots.data() + 1, 9);
+  }
+
+  syncHeldEquipment();
+  syncingPlayerEquipment_ = true;
+  const SessionProgression::PlaceRecipeOutcome outcome =
+      progression_->placeRecipeIntoGrid(pkt, *playerEntity_, *world_,
+                                        world_->rules.limitedCrafting,
+                                        gridWidth, gridHeight, activeGrid);
+  syncingPlayerEquipment_ = false;
+
+  if (outcome.mutated) {
+    inventory_ = playerEntity_->inventory;
+    syncHeldEquipment();
+    updateCraftingOutput();
+    if (isPlayerInv) {
+      invStateId_ = (invStateId_ + 1) & 0x7FFF;
+      sendPlayerInventoryContent();
+    } else {
+      ++openContainer_->stateId;
+      sendContainerContent();
+    }
+  }
+  if (outcome.sendGhostRecipe && outcome.ghostDisplay) {
+    sendSyncedPacket(
+        encodePlaceGhostRecipe(data_, pkt.containerId, *outcome.ghostDisplay));
+  }
 }
 
 std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {

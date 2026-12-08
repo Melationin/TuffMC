@@ -83,10 +83,7 @@ inline std::vector<std::string> fields(const std::string &line) {
   return out;
 }
 inline void writeNbtUtf8String(Writer &out, std::string_view value) {
-  if (value.size() > std::numeric_limits<std::uint16_t>::max())
-    throw ProtocolError("NBT string too long");
-  out.i16(static_cast<std::int16_t>(static_cast<std::uint16_t>(value.size())));
-  out.raw({reinterpret_cast<const std::uint8_t *>(value.data()), value.size()});
+  writeModifiedUtf8String(out, value);
 }
 
 // 直接写入网络格式的匿名 TAG_String 文本组件。

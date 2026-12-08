@@ -122,9 +122,12 @@ bool carveEllipsoid(const ConfiguredCarver &cfg,
       std::min(floorInt(x + horizontalRadius) - chunkMinX, 15);
   const int minY =
       std::max(floorInt(y - verticalRadius) - 1, genCtx.minGenY + 1);
-  // Upgraders not used on fresh chunks: protectedBlocksOnTop = 7.
-  const int maxY = std::min(floorInt(y + verticalRadius) + 1,
-                            genCtx.minGenY + genCtx.genDepth - 1 - 7);
+  // Matches Java 26.1 WorldCarver.java:86-87:
+  // protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7.
+  const int protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7;
+  const int maxY =
+      std::min(floorInt(y + verticalRadius) + 1,
+               genCtx.minGenY + genCtx.genDepth - 1 - protectedBlocksOnTop);
   const int minZIndex =
       std::max(floorInt(z - horizontalRadius) - chunkMinZ - 1, 0);
   const int maxZIndex =

@@ -89,6 +89,7 @@ enum class CriteriaTriggerId : std::uint8_t {
   BrewedPotion,
   SummonedEntity,
   HeroOfTheVillage,
+  CuredZombieVillager,
   Unknown,
 };
 
@@ -172,8 +173,17 @@ struct AdvDistancePredicate {
   DoubleBounds absolute;
 };
 
+/// 玩家自身条件谓词（对齐 `SimpleCriterionTrigger.SimpleInstance.player()`）。
+struct AdvPlayerPredicate {
+  std::optional<AdvLocationPredicate> location;
+  std::vector<std::string> effectIds;
+};
+
 /// 触发器条件集合（对应各 `CriterionTriggerInstance` 的谓词字段）。
 struct CriterionConditions {
+  // SimpleCriterionTrigger common `player` predicate
+  std::optional<AdvPlayerPredicate> player;
+
   // inventory_changed
   std::vector<AdvItemPredicate> items;
   IntBounds emptySlots;
@@ -192,6 +202,10 @@ struct CriterionConditions {
   std::optional<AdvEntityPredicate> parent;
   std::optional<AdvEntityPredicate> partner;
   std::optional<AdvEntityPredicate> child;
+
+  // cured_zombie_villager
+  std::optional<AdvEntityPredicate> zombie;
+  std::optional<AdvEntityPredicate> villager;
 
   // enter_block / placed_block
   std::optional<AdvBlockPredicate> block;
@@ -374,7 +388,9 @@ public:
                     const AdvancementRegistry &registry,
                     std::string *outError = nullptr);
 
-  /// 将毫秒时间戳格式化为 ISO-8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）及互转解析。
+  /// 将毫秒时间戳格式化为原版 Java 26.1 进度时间格式（`YYYY-MM-DD HH:MM:SS +0000`）、
+  /// 兼容旧版 ISO-8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）及互转解析。
+  static std::string formatObtainedTimestamp(std::int64_t epochMillis);
   static std::string formatIso8601Utc(std::int64_t epochMillis);
   static std::optional<std::int64_t>
   parseTimestampToEpochMillis(std::string_view text);
@@ -402,6 +418,7 @@ private:
 struct TriggerContext {
   // inventory_changed
   std::vector<ItemStack> inventoryItems;
+  std::optional<ItemStack> changedStack;
   int emptySlots = 0;
   int fullSlots = 0;
   int occupiedSlots = 0;
@@ -421,6 +438,10 @@ struct TriggerContext {
   std::string parentEntityType;
   std::string partnerEntityType;
   std::string childEntityType;
+
+  // cured_zombie_villager
+  std::string zombieEntityType;
+  std::string villagerEntityType;
 
   // block-based triggers (enter_block, placed_block)
   std::string blockId;
@@ -593,6 +614,13 @@ public:
     return dispatch(CriteriaTriggerId::HeroOfTheVillage, registry, advancements,
                     ctx, tags);
   }
+  static std::size_t onCuredZombieVillager(const AdvancementRegistry &registry,
+                                           PlayerAdvancements &advancements,
+                                           const TriggerContext &ctx,
+                                           const WorldTagBundle *tags = nullptr) {
+    return dispatch(CriteriaTriggerId::CuredZombieVillager, registry,
+                    advancements, ctx, tags);
+  }
 };
 
 } // namespace adv
@@ -603,6 +631,7 @@ using adv::AdvDistancePredicate;
 using adv::AdvEntityPredicate;
 using adv::AdvItemPredicate;
 using adv::AdvLocationPredicate;
+using adv::AdvPlayerPredicate;
 using adv::AdvancementCriterion;
 using adv::AdvancementDisplay;
 using AdvancementEntry = adv::AdvancementDefinition;

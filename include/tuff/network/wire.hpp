@@ -58,7 +58,7 @@ struct Reader {
   double f64();
   std::int32_t varInt();
   std::int64_t varLong();
-  std::string string(std::size_t maxBytes = 32767 * 3);
+  std::string string(std::size_t maxChars = 32767);
   Pos position();
   std::span<const std::uint8_t> raw(std::size_t);
 };
@@ -182,6 +182,11 @@ Bytes encodeChunk(const ChunkSnapshot &, int chunkX, int chunkZ,
 // 支持全部 26.1 Brigadier 与 Minecraft 原版参数解析器（ID 对齐 assets/protocol775/command_argument_types.tsv）。
 Bytes encodeCommandTree(const tuff::command::Node &root);
 Bytes encodeMovingPistonNbt(const PistonSnapshot &);
+// 按 Java DataOutput.writeUTF（Modified UTF-8 / CESU-8）将标准 UTF-8 编码为 NBT 线格式字节串：
+// U+0000 编码为 0xC0 0x80，增补平面 U+10000..U+10FFFF 拆分为代理对并编码为两段 3 字节序列。
+std::string encodeModifiedUtf8(std::string_view utf8);
+// 写入 2 字节大端无符号 Modified UTF-8 字节长度前缀与编码后字节；超 uint16 上限或非法 UTF-8 时抛出 ProtocolError。
+void writeModifiedUtf8String(Writer &out, std::string_view utf8);
 // 按 26.1 FriendlyByteBuf::writeNbt / NbtIo::writeAnyTag 格式编码无名根 NBT（TAG_Compound 0x0A + 条目 + 0x00，或 TAG_End 0x00）。
 Bytes encodeNetworkNbt(const nbt::Tag &compound);
 // 编码 clientbound/minecraft:block_entity_data 包体：BlockPos + VarInt(typeId) + 网络格式 NBT。

@@ -511,51 +511,50 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
     }
   };
 
-  switch (input) {
-  case 0: { // PICKUP
-    if (slotNum == -999 && !carriedItem_.empty() &&
+  auto doPickup = [&](int pickupSlot, int pickupButton) {
+    if (pickupSlot == -999 && !carriedItem_.empty() &&
         world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
-      const int dropCount = (buttonNum == 0) ? carriedItem_.count : 1;
+      const int dropCount = (pickupButton == 0) ? carriedItem_.count : 1;
       ItemStack drop = carriedItem_;
       drop.count = dropCount;
       world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
       carriedItem_.count -= dropCount;
       if (carriedItem_.count <= 0)
         carriedItem_ = {};
-      break;
+      return;
     }
-    if (slotNum < 0 || slotNum >= kTotalSlots)
-      break;
-    ItemStack slotStack = getSlot(slotNum);
-    if ((buttonNum == 0 || buttonNum == 1) &&
+    if (pickupSlot < 0 || pickupSlot >= kTotalSlots)
+      return;
+    ItemStack slotStack = getSlot(pickupSlot);
+    if ((pickupButton == 0 || pickupButton == 1) &&
         (isBundleItem(carriedItem_) || isBundleItem(slotStack))) {
-      const auto selIt = bundleSelectedItems_.find(slotNum);
+      const auto selIt = bundleSelectedItems_.find(pickupSlot);
       const int selectedIdx =
           (selIt != bundleSelectedItems_.end()) ? selIt->second : -1;
-      if (bundleHandleSlotClick(carriedItem_, slotStack, buttonNum == 1,
+      if (bundleHandleSlotClick(carriedItem_, slotStack, pickupButton == 1,
                                 selectedIdx)) {
-        setSlotVal(slotNum, slotStack);
-        if (buttonNum == 1)
-          bundleSelectedItems_.erase(slotNum);
-        break;
+        setSlotVal(pickupSlot, slotStack);
+        if (pickupButton == 1)
+          bundleSelectedItems_.erase(pickupSlot);
+        return;
       }
     }
-    if (buttonNum == 0) {
+    if (pickupButton == 0) {
       if (carriedItem_.empty()) {
         if (!slotStack.empty()) {
           carriedItem_ = slotStack;
-          setSlotVal(slotNum, {});
+          setSlotVal(pickupSlot, {});
         }
       } else if (slotStack.empty()) {
         const int maxS = carriedItem_.maxStackSize();
         if (carriedItem_.count <= maxS) {
-          setSlotVal(slotNum, carriedItem_);
+          setSlotVal(pickupSlot, carriedItem_);
           carriedItem_ = {};
         } else {
           ItemStack part = carriedItem_;
           part.count = maxS;
           carriedItem_.count -= maxS;
-          setSlotVal(slotNum, std::move(part));
+          setSlotVal(pickupSlot, std::move(part));
         }
       } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
                  slotStack.count < slotStack.maxStackSize()) {
@@ -565,38 +564,47 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
         carriedItem_.count -= add;
         if (carriedItem_.count <= 0)
           carriedItem_ = {};
-        setSlotVal(slotNum, slotStack);
+        setSlotVal(pickupSlot, slotStack);
       } else if (carriedItem_.count <= carriedItem_.maxStackSize()) {
-        setSlotVal(slotNum, carriedItem_);
+        setSlotVal(pickupSlot, carriedItem_);
         carriedItem_ = slotStack;
       }
-    } else if (buttonNum == 1) {
+    } else if (pickupButton == 1) {
       if (carriedItem_.empty() && !slotStack.empty()) {
         const int take = (slotStack.count + 1) / 2;
         ItemStack split = slotStack;
         split.count = take;
         carriedItem_ = std::move(split);
         slotStack.count -= take;
-        setSlotVal(slotNum, slotStack.count > 0 ? slotStack : ItemStack{});
+        setSlotVal(pickupSlot, slotStack.count > 0 ? slotStack : ItemStack{});
       } else if (!carriedItem_.empty()) {
         if (slotStack.empty()) {
           ItemStack single = carriedItem_;
           single.count = 1;
-          setSlotVal(slotNum, std::move(single));
+          setSlotVal(pickupSlot, std::move(single));
           if (--carriedItem_.count <= 0)
             carriedItem_ = {};
         } else if (slotStack.isSameItemSameComponents(carriedItem_) &&
                    slotStack.count < slotStack.maxStackSize()) {
           slotStack.count += 1;
-          setSlotVal(slotNum, slotStack);
+          setSlotVal(pickupSlot, slotStack);
           if (--carriedItem_.count <= 0)
             carriedItem_ = {};
         } else if (carriedItem_.count <= carriedItem_.maxStackSize()) {
-          setSlotVal(slotNum, carriedItem_);
+          setSlotVal(pickupSlot, carriedItem_);
           carriedItem_ = slotStack;
         }
       }
     }
+  };
+
+  if (input != 5 && openContainer_->quickCraftMode != -1) {
+    openContainer_->quickCraftMode = -1;
+    openContainer_->quickCraftSlots.clear();
+  } else {
+  switch (input) {
+  case 0: { // PICKUP
+    doPickup(slotNum, buttonNum);
     break;
   }
   case 1: { // QUICK_MOVE
@@ -657,61 +665,89 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
     break;
   }
   case 5: { // QUICK_CRAFT
-    const int header = buttonNum & 3;
     int &qcMode = openContainer_->quickCraftMode;
     int &qcEvent = openContainer_->quickCraftEvent;
     std::vector<int> &qcSlots = openContainer_->quickCraftSlots;
-    if (header == 0) {
-      qcMode = 1;
-      qcEvent = (buttonNum >> 2) & 3;
-      qcSlots.clear();
-    } else if (header == 1 && qcMode == 1 && slotNum >= 0 &&
-               slotNum < kTotalSlots) {
-      if (std::find(qcSlots.begin(), qcSlots.end(), slotNum) == qcSlots.end())
-        qcSlots.push_back(slotNum);
-    } else if (header == 2 && qcMode == 1) {
-      const bool allowQuickCraft = (qcEvent != 2) || creativeMode;
-      if (allowQuickCraft && !carriedItem_.empty() && !qcSlots.empty()) {
-        std::vector<int> eligible;
-        for (int s : qcSlots) {
-          ItemStack cur = getSlot(s);
-          if (cur.empty() ||
-              (canMergeStacks(cur, carriedItem_) &&
-               cur.count < cur.maxStackSize())) {
-            eligible.push_back(s);
-          }
-        }
-        if (!eligible.empty()) {
-          const int count = static_cast<int>(eligible.size());
-          for (int s : eligible) {
-            if (carriedItem_.empty())
-              break;
-            int add = 0;
-            if (qcEvent == 0)
-              add = std::max(1, carriedItem_.count / count);
-            else if (qcEvent == 1)
-              add = 1;
-            else
-              add = carriedItem_.maxStackSize();
-            ItemStack cur = getSlot(s);
-            const int maxS = carriedItem_.maxStackSize();
-            const int cap = cur.empty() ? maxS : maxS - cur.count;
-            const int place =
-                (qcEvent == 2) ? cap : std::min({add, cap, carriedItem_.count});
-            if (place > 0) {
-              ItemStack placed = carriedItem_;
-              placed.count = (cur.empty() ? 0 : cur.count) + place;
-              setSlotVal(s, std::move(placed));
-              if (qcEvent != 2)
-                carriedItem_.count -= place;
-            }
-          }
-          if (qcEvent == 2 || carriedItem_.count <= 0)
-            carriedItem_ = {};
-        }
-      }
+    auto resetQuickCraft = [&]() {
       qcMode = -1;
       qcSlots.clear();
+    };
+    auto canItemQuickReplace = [&](int s, const ItemStack &stack) -> bool {
+      const ItemStack cur = getSlot(s);
+      if (cur.empty())
+        return true;
+      return cur.isSameItemSameComponents(stack) &&
+             cur.count <= stack.maxStackSize();
+    };
+    const int expectedStatus = (qcMode == 1) ? 1 : 0;
+    const int header = buttonNum & 3;
+    if ((expectedStatus != 1 || header != 2) && expectedStatus != header) {
+      resetQuickCraft();
+    } else if (carriedItem_.empty()) {
+      resetQuickCraft();
+    } else if (header == 0) {
+      const int type = (buttonNum >> 2) & 3;
+      const bool validType =
+          (type == 0 || type == 1 || (type == 2 && creativeMode));
+      if (validType) {
+        qcEvent = type;
+        qcMode = 1;
+        qcSlots.clear();
+      } else {
+        resetQuickCraft();
+      }
+    } else if (header == 1) {
+      if (slotNum >= 0 && slotNum < kTotalSlots &&
+          canItemQuickReplace(slotNum, carriedItem_) &&
+          (qcEvent == 2 ||
+           carriedItem_.count > static_cast<int>(qcSlots.size()))) {
+        if (std::find(qcSlots.begin(), qcSlots.end(), slotNum) == qcSlots.end())
+          qcSlots.push_back(slotNum);
+      }
+    } else if (header == 2) {
+      if (!qcSlots.empty()) {
+        if (qcSlots.size() == 1) {
+          const int singleSlot = qcSlots[0];
+          const int savedType = qcEvent;
+          resetQuickCraft();
+          doPickup(singleSlot, savedType);
+          break;
+        }
+        ItemStack source = carriedItem_;
+        if (source.empty()) {
+          resetQuickCraft();
+          break;
+        }
+        int remaining = source.count;
+        const int totalDragged = static_cast<int>(qcSlots.size());
+        const int share =
+            (qcEvent == 0)
+                ? (source.count / totalDragged)
+                : ((qcEvent == 1) ? 1 : source.maxStackSize());
+        for (int s : qcSlots) {
+          if (s >= 0 && s < kTotalSlots &&
+              canItemQuickReplace(s, carriedItem_) &&
+              (qcEvent == 2 || carriedItem_.count >= totalDragged)) {
+            const ItemStack cur = getSlot(s);
+            const int carry = cur.empty() ? 0 : cur.count;
+            const int maxSize = source.maxStackSize();
+            const int newCount = std::min(share + carry, maxSize);
+            remaining -= (newCount - carry);
+            ItemStack placed = source;
+            placed.count = newCount;
+            setSlotVal(s, std::move(placed));
+          }
+        }
+        if (remaining > 0) {
+          source.count = remaining;
+          carriedItem_ = std::move(source);
+        } else {
+          carriedItem_ = {};
+        }
+      }
+      resetQuickCraft();
+    } else {
+      resetQuickCraft();
     }
     break;
   }
@@ -744,6 +780,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
   }
   default:
     break;
+  }
   }
 
   syncHeldEquipment();
@@ -807,7 +844,7 @@ void Session::handleSignUpdatePacket(Reader &in) {
   const bool isFrontText = in.bool_();
   std::array<std::string, SignTextData::kLines> rawLines;
   for (std::size_t i = 0; i < SignTextData::kLines; ++i) {
-    rawLines[i] = in.string(kMaxSignLineCodeUnits * 4);
+    rawLines[i] = in.string(kMaxSignLineCodeUnits);
     if (countUtf16CodeUnits(rawLines[i]) > kMaxSignLineCodeUnits)
       throw ProtocolError("sign line too long");
   }

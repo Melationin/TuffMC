@@ -112,15 +112,33 @@ ServerConsole::ServerConsole(ConsoleOptions options)
 #ifdef _WIN32
   inputFd_ = _fileno(stdin);
   outputFd_ = _fileno(stdout);
+  HANDLE hIn = options_.winInputHandle
+                   ? static_cast<HANDLE>(options_.winInputHandle)
+                   : GetStdHandle(STD_INPUT_HANDLE);
+  HANDLE hOut = options_.winOutputHandle
+                    ? static_cast<HANDLE>(options_.winOutputHandle)
+                    : GetStdHandle(STD_OUTPUT_HANDLE);
+  inputHandle_ = hIn;
+  outputHandle_ = hOut;
+  DWORD tmpMode = 0;
+  const bool inIsTty = options_.winInputHandle
+                           ? (hIn != INVALID_HANDLE_VALUE && hIn != nullptr &&
+                              GetConsoleMode(hIn, &tmpMode) != 0)
+                           : isStdinTty();
+  const bool outIsTty = options_.winOutputHandle
+                            ? (hOut != INVALID_HANDLE_VALUE &&
+                               hOut != nullptr &&
+                               GetConsoleMode(hOut, &tmpMode) != 0)
+                            : isStdoutTty();
   switch (options_.lineEditing) {
   case LineEditingMode::Off:
     ttyMode_ = false;
     break;
   case LineEditingMode::On:
-    ttyMode_ = isStdinTty();
+    ttyMode_ = inIsTty;
     break;
   case LineEditingMode::Auto:
-    ttyMode_ = isStdinTty() && isStdoutTty();
+    ttyMode_ = inIsTty && outIsTty;
     break;
   }
 #else
@@ -183,6 +201,8 @@ void ServerConsole::start() {
       ttyMode_ = false;
     }
   }
+#else
+  stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 #endif
   running_.store(true, std::memory_order_release);
   worker_ = std::thread([this] { run(); });
@@ -197,17 +217,24 @@ void ServerConsole::stop() noexcept {
     }
   }
 #else
-  if (ttyMode_) {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr) {
+  if (stopEvent_ != nullptr) {
+    (void)SetEvent(static_cast<HANDLE>(stopEvent_));
+  }
+  {
+    std::lock_guard<std::mutex> lock(winThreadMutex_);
+    if (workerThreadHandle_ != nullptr) {
+      (void)CancelSynchronousIo(static_cast<HANDLE>(workerThreadHandle_));
+    }
+  }
+  HANDLE hIn = static_cast<HANDLE>(inputHandle_);
+  if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr) {
+    DWORD mode = 0;
+    if (GetConsoleMode(hIn, &mode)) {
       INPUT_RECORD rec{};
       rec.EventType = FOCUS_EVENT;
       DWORD written = 0;
       (void)WriteConsoleInputW(hIn, &rec, 1, &written);
-    }
-  } else {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr) {
+    } else {
       (void)CancelIoEx(hIn, nullptr);
     }
   }
@@ -227,6 +254,11 @@ void ServerConsole::stop() noexcept {
   if (wakePipe_[1] >= 0) {
     ::close(wakePipe_[1]);
     wakePipe_[1] = -1;
+  }
+#else
+  if (stopEvent_ != nullptr) {
+    (void)CloseHandle(static_cast<HANDLE>(stopEvent_));
+    stopEvent_ = nullptr;
   }
 #endif
   running_.store(false, std::memory_order_release);
@@ -328,8 +360,23 @@ void ServerConsole::writeOutputRaw(std::string_view text) {
   if (text.empty())
     return;
 #ifdef _WIN32
-  std::fwrite(text.data(), 1, text.size(), stdout);
-  std::fflush(stdout);
+  if (options_.winOutputHandle != nullptr) {
+    HANDLE hOut = static_cast<HANDLE>(outputHandle_);
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+      DWORD written = 0;
+      const DWORD chunk = static_cast<DWORD>(
+          std::min<std::size_t>(text.size() - offset, 65536u));
+      if (!WriteFile(hOut, text.data() + offset, chunk, &written, nullptr) ||
+          written == 0) {
+        break;
+      }
+      offset += static_cast<std::size_t>(written);
+    }
+  } else {
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    std::fflush(stdout);
+  }
 #else
   std::size_t offset = 0;
   while (offset < text.size()) {
@@ -436,6 +483,29 @@ void ServerConsole::handleTabLocked() {
 }
 
 void ServerConsole::run() {
+#ifdef _WIN32
+  HANDLE dupThread = nullptr;
+  if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                      GetCurrentProcess(), &dupThread, 0, FALSE,
+                      DUPLICATE_SAME_ACCESS)) {
+    std::lock_guard<std::mutex> lock(winThreadMutex_);
+    workerThreadHandle_ = dupThread;
+  }
+  struct WinThreadHandleGuard {
+    std::mutex &mtx;
+    void *&slot;
+    ~WinThreadHandleGuard() {
+      HANDLE h = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        h = static_cast<HANDLE>(slot);
+        slot = nullptr;
+      }
+      if (h != nullptr)
+        (void)CloseHandle(h);
+    }
+  } threadHandleGuard{winThreadMutex_, workerThreadHandle_};
+#endif
   if (ttyMode_)
     runTty();
   else
@@ -487,17 +557,139 @@ void ServerConsole::runNonTty() {
   }
   pushCompletedLine(std::move(buffer));
 #else
-  for (int c = 0; !stopping_.load(std::memory_order_acquire);) {
-    c = std::fgetc(stdin);
-    if (c == EOF) {
+  HANDLE hIn = static_cast<HANDLE>(inputHandle_);
+  HANDLE hStop = static_cast<HANDLE>(stopEvent_);
+  if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr) {
+    eofReached_.store(true, std::memory_order_release);
+    return;
+  }
+  DWORD consoleMode = 0;
+  const bool isConsole = (GetConsoleMode(hIn, &consoleMode) != 0);
+  if (isConsole) {
+    while (!stopping_.load(std::memory_order_acquire)) {
+      if (hStop != nullptr) {
+        HANDLE waits[2]{hStop, hIn};
+        const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (w == WAIT_OBJECT_0 || w == WAIT_FAILED ||
+            stopping_.load(std::memory_order_acquire)) {
+          break;
+        }
+        if (w != WAIT_OBJECT_0 + 1)
+          continue;
+      } else {
+        const DWORD w = WaitForSingleObject(hIn, 25);
+        if (w == WAIT_TIMEOUT)
+          continue;
+        if (w != WAIT_OBJECT_0 || stopping_.load(std::memory_order_acquire))
+          break;
+      }
+      DWORD avail = 0;
+      if (!GetNumberOfConsoleInputEvents(hIn, &avail) || avail == 0)
+        continue;
+      INPUT_RECORD rec{};
+      DWORD readCount = 0;
+      if (!ReadConsoleInputW(hIn, &rec, 1, &readCount) || readCount == 0)
+        break;
+      if (stopping_.load(std::memory_order_acquire))
+        break;
+      if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown)
+        continue;
+      const KEY_EVENT_RECORD &ke = rec.Event.KeyEvent;
+      if ((ke.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) !=
+              0 &&
+          (ke.wVirtualKeyCode == 'C' || ke.uChar.UnicodeChar == 0x03)) {
+        if (options_.onShutdownRequest)
+          options_.onShutdownRequest();
+        continue;
+      }
+      if (ke.wVirtualKeyCode == VK_RETURN) {
+        writeOutputRaw("\n");
+        pushCompletedLine(std::move(buffer));
+        buffer.clear();
+        continue;
+      }
+      if (ke.wVirtualKeyCode == VK_BACK) {
+        if (!buffer.empty()) {
+          const std::size_t prev = prevUtf8Boundary(buffer, buffer.size());
+          buffer.erase(prev);
+          writeOutputRaw("\b \b");
+        }
+        continue;
+      }
+      if (ke.uChar.UnicodeChar >= 0x20) {
+        const std::string utf8 = utf16CharToUtf8(ke.uChar.UnicodeChar);
+        if (!utf8.empty()) {
+          buffer.append(utf8);
+          writeOutputRaw(utf8);
+        }
+      }
+    }
+    pushCompletedLine(std::move(buffer));
+    return;
+  }
+
+  const DWORD fileType = GetFileType(hIn);
+  if (fileType == FILE_TYPE_PIPE) {
+    char chunk[256];
+    while (!stopping_.load(std::memory_order_acquire)) {
+      DWORD avail = 0;
+      if (!PeekNamedPipe(hIn, nullptr, 0, nullptr, &avail, nullptr)) {
+        eofReached_.store(true, std::memory_order_release);
+        break;
+      }
+      if (avail == 0) {
+        if (hStop != nullptr) {
+          if (WaitForSingleObject(hStop, 20) == WAIT_OBJECT_0)
+            break;
+        } else {
+          Sleep(20);
+        }
+        continue;
+      }
+      const DWORD toRead =
+          std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
+      DWORD got = 0;
+      if (!ReadFile(hIn, chunk, toRead, &got, nullptr) || got == 0) {
+        if (GetLastError() != ERROR_OPERATION_ABORTED)
+          eofReached_.store(true, std::memory_order_release);
+        break;
+      }
+      for (DWORD i = 0; i < got; ++i) {
+        const char ch = chunk[i];
+        if (ch == '\n' || ch == '\r') {
+          pushCompletedLine(std::move(buffer));
+          buffer.clear();
+        } else {
+          buffer.push_back(ch);
+        }
+      }
+    }
+    pushCompletedLine(std::move(buffer));
+    return;
+  }
+
+  char chunk[256];
+  while (!stopping_.load(std::memory_order_acquire)) {
+    if (hStop != nullptr && WaitForSingleObject(hStop, 0) == WAIT_OBJECT_0)
+      break;
+    DWORD got = 0;
+    if (!ReadFile(hIn, chunk, sizeof(chunk), &got, nullptr)) {
+      if (GetLastError() != ERROR_OPERATION_ABORTED)
+        eofReached_.store(true, std::memory_order_release);
+      break;
+    }
+    if (got == 0) {
       eofReached_.store(true, std::memory_order_release);
       break;
     }
-    if (c == '\n' || c == '\r') {
-      pushCompletedLine(std::move(buffer));
-      buffer.clear();
-    } else {
-      buffer.push_back(static_cast<char>(c));
+    for (DWORD i = 0; i < got; ++i) {
+      const char ch = chunk[i];
+      if (ch == '\n' || ch == '\r') {
+        pushCompletedLine(std::move(buffer));
+        buffer.clear();
+      } else {
+        buffer.push_back(ch);
+      }
     }
   }
   pushCompletedLine(std::move(buffer));
@@ -737,15 +929,17 @@ void ServerConsole::runTty() {
     savedTermios_->active = false;
   }
 #else
-  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+  HANDLE hIn = static_cast<HANDLE>(inputHandle_);
+  HANDLE hOut = static_cast<HANDLE>(outputHandle_);
+  HANDLE hStop = static_cast<HANDLE>(stopEvent_);
   if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr) {
     ttyMode_ = false;
     runNonTty();
     return;
   }
   DWORD origOutMode = 0;
-  if (hOut != INVALID_HANDLE_VALUE && GetConsoleMode(hOut, &origOutMode)) {
+  if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr &&
+      GetConsoleMode(hOut, &origOutMode)) {
     (void)SetConsoleMode(hOut, origOutMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
   }
   DWORD origInMode = 0;
@@ -762,6 +956,25 @@ void ServerConsole::runTty() {
   }
 
   while (!stopping_.load(std::memory_order_acquire)) {
+    if (hStop != nullptr) {
+      HANDLE waits[2]{hStop, hIn};
+      const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+      if (w == WAIT_OBJECT_0 || w == WAIT_FAILED ||
+          stopping_.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (w != WAIT_OBJECT_0 + 1)
+        continue;
+    } else {
+      const DWORD w = WaitForSingleObject(hIn, 25);
+      if (w == WAIT_TIMEOUT)
+        continue;
+      if (w != WAIT_OBJECT_0 || stopping_.load(std::memory_order_acquire))
+        break;
+    }
+    DWORD avail = 0;
+    if (!GetNumberOfConsoleInputEvents(hIn, &avail) || avail == 0)
+      continue;
     INPUT_RECORD rec{};
     DWORD readCount = 0;
     if (!ReadConsoleInputW(hIn, &rec, 1, &readCount) || readCount == 0)

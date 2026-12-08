@@ -427,6 +427,160 @@ void testServerWorldSavedData(const std::filesystem::path &dir) {
   }
 }
 
+void testWhitelistPersistenceToProperties(const std::filesystem::path &dir) {
+  const auto srvDir = dir / "whitelist_persist";
+  std::filesystem::create_directories(srvDir);
+  const auto propPath = srvDir / "server.properties";
+  {
+    std::ofstream out(propPath, std::ios::binary | std::ios::trunc);
+    out << "# Keep this header comment\n"
+        << "server-port=25577\n"
+        << "white-list=false\n"
+        << "custom-unknown=keep_me\n";
+  }
+
+  PlayerListStore store(srvDir);
+  store.setPropertiesPath(propPath, PropertiesWriteMode::Preserve);
+  store.setWhitelistEnabled(false);
+
+  std::string err;
+  require(store.setWhitelistEnabledPersistent(true, &err) && err.empty(),
+          "S5B-P0-17: setWhitelistEnabledPersistent(true) succeeds");
+  require(store.whitelistEnabled(), "in-memory whitelist enabled");
+  {
+    const ServerProperties reloaded = ServerProperties::load(propPath);
+    require(reloaded.whiteList == true,
+            "S5B-P0-17: white-list=true persisted to server.properties");
+    require(reloaded.serverPort == 25577, "existing server-port preserved");
+    require(reloaded.extraProperties.at("custom-unknown") == "keep_me",
+            "unknown key preserved");
+    std::ifstream in(propPath, std::ios::binary);
+    std::string raw((std::istreambuf_iterator<char>(in)),
+                    std::istreambuf_iterator<char>());
+    require(raw.find("# Keep this header comment") != std::string::npos,
+            "comments preserved when persisting white-list");
+  }
+
+  require(store.setWhitelistEnabledPersistent(false, &err) && err.empty(),
+          "S5B-P0-17: setWhitelistEnabledPersistent(false) succeeds");
+  require(!store.whitelistEnabled(), "in-memory whitelist disabled");
+  {
+    const ServerProperties reloaded = ServerProperties::load(propPath);
+    require(reloaded.whiteList == false,
+            "S5B-P0-17: white-list=false persisted to server.properties");
+  }
+}
+
+void testOnlineProfileResolutionAndUserCache(const std::filesystem::path &dir) {
+  const auto srvDir = dir / "profile_resolve";
+  std::filesystem::create_directories(srvDir);
+
+  const std::string onlineAliceUuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+  const std::string cachedBobUuid = "853c80ef-3c37-49fd-aa49-938b674adae6";
+  const std::string opCarolUuid = "61699b2e-d327-4a01-9f1e-0ea8c3f06bc6";
+
+  PlayerListStore store(srvDir);
+  store.loadAll(/*createMissing=*/true);
+  store.cacheUserProfile(cachedBobUuid, "Bob");
+  require(std::filesystem::exists(store.userCachePath()),
+          "S5B-P0-19: usercache.json persisted");
+  require(store.addOp(opCarolUuid, "Carol"), "addOp Carol");
+
+  // Reload from disk to verify usercache.json round-trip.
+  PlayerListStore reloaded(srvDir);
+  reloaded.loadAll(/*createMissing=*/false);
+
+  const std::vector<ResolvedProfile> onlinePlayers = {
+      ResolvedProfile{onlineAliceUuid, "Alice"},
+  };
+
+  // 1) Online player resolved in online mode (case-insensitive)
+  const auto resAlice =
+      reloaded.resolveProfile("alice", /*onlineMode=*/true, onlinePlayers);
+  require(resAlice.has_value() && resAlice->uuid == onlineAliceUuid &&
+              resAlice->name == "Alice",
+          "S5B-P0-19: online player resolved with online UUID");
+
+  // 2) Cached usercache.json profile resolved in online mode
+  const auto resBob =
+      reloaded.resolveProfile("BOB", /*onlineMode=*/true, onlinePlayers);
+  require(resBob.has_value() && resBob->uuid == cachedBobUuid &&
+              resBob->name == "Bob",
+          "S5B-P0-19: usercache.json profile resolved in online mode");
+
+  // 3) Existing ops.json profile resolved in online mode
+  const auto resCarol =
+      reloaded.resolveProfile("Carol", /*onlineMode=*/true, onlinePlayers);
+  require(resCarol.has_value() && resCarol->uuid == opCarolUuid &&
+              resCarol->name == "Carol",
+          "S5B-P0-19: ops.json entry resolved in online mode");
+
+  // 4) Unknown player in online mode MUST NOT fabricate an Offline UUID
+  const auto resUnknownOnline =
+      reloaded.resolveProfile("GhostPlayer", /*onlineMode=*/true, onlinePlayers);
+  require(!resUnknownOnline.has_value(),
+          "S5B-P0-19: unknown player fails resolution in online mode");
+
+  // 5) Unknown player in offline mode falls back to deterministic Offline UUID
+  const auto resUnknownOffline =
+      reloaded.resolveProfile("GhostPlayer", /*onlineMode=*/false, onlinePlayers);
+  require(resUnknownOffline.has_value() &&
+              resUnknownOffline->uuid ==
+                  PlayerListStore::offlineUuidString("GhostPlayer") &&
+              resUnknownOffline->name == "GhostPlayer",
+          "S5B-P0-19: unknown player resolves offline UUID in offline mode");
+}
+
+void testMalformedPlayerListsResilientLoad(const std::filesystem::path &dir) {
+  const auto srvDir = dir / "malformed_lists";
+  std::filesystem::create_directories(srvDir);
+
+  const std::string validUuid = "11111111-2222-3333-4444-555555555555";
+  // Corrupt ops.json (invalid JSON syntax) and banned-ips.json (wrong root type)
+  {
+    std::ofstream out(srvDir / "ops.json", std::ios::binary | std::ios::trunc);
+    out << "{ not valid json [";
+  }
+  {
+    std::ofstream out(srvDir / "banned-ips.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"({"ip": "1.2.3.4"})";
+  }
+  // Valid whitelist.json and banned-players.json
+  {
+    std::ofstream out(srvDir / "whitelist.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"([{"uuid": ")" << validUuid << R"(", "name": "ValidUser"}])";
+  }
+  {
+    std::ofstream out(srvDir / "banned-players.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"([{"uuid": ")" << validUuid
+        << R"(", "name": "BannedUser", "created": "2026-01-01 00:00:00 +0000", "source": "Server", "expires": "forever", "reason": "Test"}])";
+  }
+
+  std::vector<std::string> warnings;
+  PlayerListStore store(srvDir);
+  store.setWarningCallback([&](std::string_view msg) {
+    warnings.emplace_back(msg);
+  });
+
+  // Must NOT throw on malformed files!
+  store.loadAll(/*createMissing=*/false);
+
+  require(store.ops().empty(), "S5B-P0-21: malformed ops.json leaves ops empty");
+  require(store.bannedIps().empty(),
+          "S5B-P0-21: non-array banned-ips.json leaves bannedIps empty");
+  require(store.whitelist().size() == 1 &&
+              store.whitelist()[0].name == "ValidUser",
+          "S5B-P0-21: valid whitelist.json still loaded independently");
+  require(store.bannedPlayers().size() == 1 &&
+              store.bannedPlayers()[0].name == "BannedUser",
+          "S5B-P0-21: valid banned-players.json still loaded independently");
+  require(warnings.size() == 2 && store.lastLoadWarnings().size() == 2,
+          "S5B-P0-21: warnings logged for both malformed files");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -442,6 +596,9 @@ int main(int argc, char **argv) {
   testPlayerListStore(scratch);
   testPlayerDataStorage(scratch);
   testServerWorldSavedData(scratch);
+  testWhitelistPersistenceToProperties(scratch);
+  testOnlineProfileResolutionAndUserCache(scratch);
+  testMalformedPlayerListsResilientLoad(scratch);
 
   std::filesystem::remove_all(scratch, ec);
   std::cout << "ALL batch4_server_persist_test CHECKS PASSED" << std::endl;

@@ -1,5 +1,6 @@
 #include "tuff/world/loot/random_sequences.hpp"
 
+#include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/level/engine_types.hpp"
 
 #include <algorithm>
@@ -200,19 +201,57 @@ void RandomSequences::reset(std::string_view key, std::int64_t worldSeed,
 RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
   if (!root.value.isCompound())
     throw nbt::Error("random_sequences root must be a compound");
-  const nbt::Tag *version = root.value.get("DataVersion");
-  if (!version || !version->isInt() || version->asNumber() != kDataVersion) {
-    throw nbt::Error(
-        "unsupported random_sequences DataVersion (expected 26.1: 4786)");
+
+  nbt::RootTag normalized = root;
+  const nbt::Tag *version = normalized.value.get("DataVersion");
+  if (!version) {
+    // Matches SavedDataStorage.java:141-142: missing DataVersion defaults to 1343
+    // and upgrades via DFU before decoding.
+    normalized.value.put("DataVersion", nbt::Tag::makeInt(1343));
+    (void)DataFixer::upgradeSavedDataNbt(normalized, "random_sequences");
+  } else {
+    if (!version->isInt()) {
+      throw nbt::Error(
+          "unsupported random_sequences DataVersion (expected 26.1: 4786)");
+    }
+    const std::int64_t dv = version->asNumber();
+    if (dv < 0 || dv > kDataVersion) {
+      throw nbt::Error(
+          "unsupported random_sequences DataVersion (expected 26.1: 4786)");
+    }
+    if (dv < kDataVersion) {
+      (void)DataFixer::upgradeSavedDataNbt(normalized, "random_sequences");
+    }
   }
-  const nbt::Tag *data = root.value.get("data");
+
+  nbt::Tag *data = normalized.value.get("data");
   if (!data || !data->isCompound())
     throw nbt::Error("missing or invalid random_sequences data");
 
-  const nbt::Tag *saltTag = data->get("salt");
-  if (!saltTag || !saltTag->isInt())
-    throw nbt::Error("missing or invalid random_sequences.salt");
-  const std::int32_t salt = static_cast<std::int32_t>(saltTag->asNumber());
+  // Matches RandomSequenceSettingsFix.java:15-19: if legacy entries sit directly
+  // under `data` without a `sequences` sub-compound, relocate them into `sequences`.
+  if (!data->contains("sequences")) {
+    nbt::Tag migratedSeqs = nbt::Tag::makeCompound();
+    std::vector<std::string> movedKeys;
+    for (auto &[k, v] : data->asCompound()) {
+      if (k == "salt" || k == "include_world_seed" ||
+          k == "include_sequence_id" || k == "sequences") {
+        continue;
+      }
+      movedKeys.push_back(k);
+      migratedSeqs.put(k, std::move(v));
+    }
+    for (const std::string &k : movedKeys)
+      data->erase(k);
+    data->put("sequences", std::move(migratedSeqs));
+  }
+
+  std::int32_t salt = 0;
+  if (const nbt::Tag *saltTag = data->get("salt")) {
+    if (!saltTag->isInt())
+      throw nbt::Error("missing or invalid random_sequences.salt");
+    salt = static_cast<std::int32_t>(saltTag->asNumber());
+  }
 
   auto readOptionalBool = [&](const char *field, bool fallback) -> bool {
     const nbt::Tag *t = data->get(field);
@@ -227,7 +266,7 @@ RandomSequences RandomSequences::fromNbt(const nbt::RootTag &root) {
   const bool includeSequenceId = readOptionalBool("include_sequence_id", true);
 
   RandomSequences out(salt, includeWorldSeed, includeSequenceId);
-  out.document_ = root;
+  out.document_ = normalized;
 
   const nbt::Tag *seqsTag = data->get("sequences");
   if (!seqsTag || !seqsTag->isCompound())

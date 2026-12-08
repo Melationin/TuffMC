@@ -426,11 +426,35 @@ CriterionConditions parseConditions(CriteriaTriggerId trigger, JsonVal v) {
     c.partner = parseContextAwareEntity(partner);
   if (JsonVal child = v["child"]; child)
     c.child = parseContextAwareEntity(child);
+  if (JsonVal zombie = v["zombie"]; zombie)
+    c.zombie = parseContextAwareEntity(zombie);
+  if (JsonVal villager = v["villager"]; villager)
+    c.villager = parseContextAwareEntity(villager);
   if (JsonVal block = v["block"]; block)
     c.block = parseBlockPredicate(block);
   if (JsonVal location = v["location"]; location)
     c.location = parseContextAwareLocation(location);
+  auto parsePlayerPredicateObj = [](JsonVal predObj,
+                                    AdvPlayerPredicate &out) -> bool {
+    bool parsedAny = false;
+    if (!predObj.isObject())
+      return false;
+    if (JsonVal locVal = predObj["location"]; locVal) {
+      out.location = parseLocationPredicateObj(locVal);
+      parsedAny = true;
+    }
+    if (JsonVal effVal = predObj["effects"]; effVal.isObject()) {
+      for (auto [k, val] : effVal.entries()) {
+        (void)val;
+        out.effectIds.push_back(normalizeId(k));
+        parsedAny = true;
+      }
+    }
+    return parsedAny;
+  };
   if (JsonVal player = v["player"]; player.isArray()) {
+    AdvPlayerPredicate pp;
+    bool hasAny = false;
     for (JsonVal entry : player.items()) {
       if (!entry.isObject())
         continue;
@@ -438,18 +462,23 @@ CriterionConditions parseConditions(CriteriaTriggerId trigger, JsonVal v) {
         const std::string condName = normalizeId(cond.asStringView());
         if (condName == "minecraft:entity_properties") {
           if (JsonVal pred = entry["predicate"]; pred.isObject()) {
-            if (JsonVal locVal = pred["location"]; locVal)
-              c.location = parseLocationPredicateObj(locVal);
+            if (parsePlayerPredicateObj(pred, pp))
+              hasAny = true;
           }
         } else if (condName == "minecraft:location_check") {
-          if (JsonVal pred = entry["predicate"]; pred)
-            c.location = parseLocationPredicateObj(pred);
+          if (JsonVal pred = entry["predicate"]; pred) {
+            pp.location = parseLocationPredicateObj(pred);
+            hasAny = true;
+          }
         }
       }
     }
+    if (hasAny)
+      c.player = std::move(pp);
   } else if (player.isObject()) {
-    if (JsonVal locVal = player["location"]; locVal)
-      c.location = parseLocationPredicateObj(locVal);
+    AdvPlayerPredicate pp;
+    if (parsePlayerPredicateObj(player, pp))
+      c.player = std::move(pp);
   }
   if (JsonVal sp = v["start_position"]; sp)
     c.startPosition = parseLocationPredicateObj(sp);
@@ -793,6 +822,25 @@ bool matchesLocationPredicate(const AdvLocationPredicate &pred,
   return true;
 }
 
+bool matchesPlayerPredicate(const AdvPlayerPredicate &pred,
+                            const TriggerContext &ctx,
+                            const WorldTagBundle *tags) {
+  if (pred.location && !matchesLocationPredicate(*pred.location, ctx, tags))
+    return false;
+  for (const auto &reqEff : pred.effectIds) {
+    bool has = false;
+    for (const auto &active : ctx.activeEffects) {
+      if (normalizeId(active) == reqEff) {
+        has = true;
+        break;
+      }
+    }
+    if (!has)
+      return false;
+  }
+  return true;
+}
+
 bool matchesDamageSourcePredicate(const AdvDamageSourcePredicate &pred,
                                   const TriggerContext &ctx,
                                   const WorldTagBundle *tags) {
@@ -975,6 +1023,8 @@ std::string_view criteriaTriggerName(CriteriaTriggerId id) noexcept {
     return "minecraft:summoned_entity";
   case CriteriaTriggerId::HeroOfTheVillage:
     return "minecraft:hero_of_the_village";
+  case CriteriaTriggerId::CuredZombieVillager:
+    return "minecraft:cured_zombie_villager";
   case CriteriaTriggerId::Unknown:
     return "minecraft:unknown";
   }
@@ -1024,6 +1074,8 @@ CriteriaTriggerId criteriaTriggerIdFromString(std::string_view name) noexcept {
     return CriteriaTriggerId::SummonedEntity;
   if (name == "hero_of_the_village")
     return CriteriaTriggerId::HeroOfTheVillage;
+  if (name == "cured_zombie_villager")
+    return CriteriaTriggerId::CuredZombieVillager;
   return CriteriaTriggerId::Unknown;
 }
 
@@ -1437,6 +1489,13 @@ void AdvancementRegistry::registerBuiltinVanilla() {
       "advancements.story.enter_the_nether.description", std::nullopt,
       AdvancementFrame::Task, true, true, false,
       {critChangedDim("entered_nether", "minecraft:the_nether")}));
+  addDef(makeAdv(
+      "minecraft:story/cure_zombie_villager",
+      "minecraft:story/enter_the_nether", "minecraft:golden_apple",
+      "advancements.story.cure_zombie_villager.title",
+      "advancements.story.cure_zombie_villager.description", std::nullopt,
+      AdvancementFrame::Goal, true, true, false,
+      {critSimple("cured_zombie", CriteriaTriggerId::CuredZombieVillager)}));
   {
     AdvancementCriterion c;
     c.name = "in_stronghold";
@@ -1738,6 +1797,20 @@ void AdvancementProgress::recomputeDone(const AdvancementDefinition &def) {
 // PlayerAdvancements
 // ---------------------------------------------------------------------------
 
+std::string
+PlayerAdvancements::formatObtainedTimestamp(std::int64_t epochMillis) {
+  std::int64_t sec = epochMillis / 1000;
+  if (epochMillis < 0 && (epochMillis % 1000) != 0)
+    --sec;
+  std::tm tmUtc{};
+  gmtimeUtc(static_cast<std::time_t>(sec), tmUtc);
+  char buf[40]{};
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d +0000",
+                tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+  return std::string(buf);
+}
+
 std::string PlayerAdvancements::formatIso8601Utc(std::int64_t epochMillis) {
   std::int64_t sec = epochMillis / 1000;
   if (epochMillis < 0 && (epochMillis % 1000) != 0)
@@ -1753,28 +1826,57 @@ std::string PlayerAdvancements::formatIso8601Utc(std::int64_t epochMillis) {
 
 std::optional<std::int64_t>
 PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
-  if (text.empty())
-    return std::nullopt;
-  // Format 1: ISO-8601 UTC: YYYY-MM-DDTHH:MM:SSZ (with optional fractional seconds)
+  auto parseDigits = [](std::string_view sv, std::size_t pos, std::size_t len,
+                        int &out) -> bool {
+    if (pos + len > sv.size())
+      return false;
+    int val = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+      const char ch = sv[pos + i];
+      if (ch < '0' || ch > '9')
+        return false;
+      val = val * 10 + (ch - '0');
+    }
+    out = val;
+    return true;
+  };
+  auto isLeapYear = [](int y) -> bool {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+  };
+  auto daysInMonth = [&](int y, int m) -> int {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30,
+                                      31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12)
+      return 0;
+    return (m == 2 && isLeapYear(y)) ? 29 : kDays[m - 1];
+  };
+  auto validateDateTime = [&](int year, int mon, int day, int hour, int min,
+                              int sec) -> bool {
+    if (year < 1970 || mon < 1 || mon > 12)
+      return false;
+    if (day < 1 || day > daysInMonth(year, mon))
+      return false;
+    if (hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59)
+      return false;
+    return true;
+  };
+
   int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
-  if (std::sscanf(std::string(text).c_str(), "%d-%d-%dT%d:%d:%d", &year, &mon,
-                  &day, &hour, &min, &sec) == 6) {
-    std::tm tmUtc{};
-    tmUtc.tm_year = year - 1900;
-    tmUtc.tm_mon = mon - 1;
-    tmUtc.tm_mday = day;
-    tmUtc.tm_hour = hour;
-    tmUtc.tm_min = min;
-    tmUtc.tm_sec = sec;
-    return timegmUtc(tmUtc) * 1000LL;
-  }
-  // Format 2: Vanilla JSON: "YYYY-MM-DD HH:MM:SS +HHMM"
-  char sign = '+';
-  int tzHour = 0, tzMin = 0;
-  const int matched = std::sscanf(std::string(text).c_str(),
-                                  "%d-%d-%d %d:%d:%d %c%2d%2d", &year, &mon,
-                                  &day, &hour, &min, &sec, &sign, &tzHour, &tzMin);
-  if (matched >= 6) {
+  // Format 1: Vanilla Java AdvancementProgress ("yyyy-MM-dd HH:mm:ss Z")
+  if (text.size() == 25 && text[4] == '-' && text[7] == '-' &&
+      text[10] == ' ' && text[13] == ':' && text[16] == ':' &&
+      text[19] == ' ' && (text[20] == '+' || text[20] == '-')) {
+    int tzHour = 0, tzMin = 0;
+    if (!parseDigits(text, 0, 4, year) || !parseDigits(text, 5, 2, mon) ||
+        !parseDigits(text, 8, 2, day) || !parseDigits(text, 11, 2, hour) ||
+        !parseDigits(text, 14, 2, min) || !parseDigits(text, 17, 2, sec) ||
+        !parseDigits(text, 21, 2, tzHour) || !parseDigits(text, 23, 2, tzMin)) {
+      return std::nullopt;
+    }
+    if (!validateDateTime(year, mon, day, hour, min, sec) || tzHour > 23 ||
+        tzMin > 59) {
+      return std::nullopt;
+    }
     std::tm tmVal{};
     tmVal.tm_year = year - 1900;
     tmVal.tm_mon = mon - 1;
@@ -1783,15 +1885,52 @@ PlayerAdvancements::parseTimestampToEpochMillis(std::string_view text) {
     tmVal.tm_min = min;
     tmVal.tm_sec = sec;
     std::int64_t epochSec = timegmUtc(tmVal);
-    if (matched == 9) {
-      const std::int64_t offsetSec =
-          (static_cast<std::int64_t>(tzHour) * 3600LL +
-           static_cast<std::int64_t>(tzMin) * 60LL) *
-          (sign == '-' ? -1LL : 1LL);
-      epochSec -= offsetSec;
-    }
+    const std::int64_t offsetSec =
+        (static_cast<std::int64_t>(tzHour) * 3600LL +
+         static_cast<std::int64_t>(tzMin) * 60LL) *
+        (text[20] == '-' ? -1LL : 1LL);
+    epochSec -= offsetSec;
     return epochSec * 1000LL;
   }
+
+  // Format 2: Legacy TuffMC ISO-8601 UTC ("YYYY-MM-DDTHH:MM:SSZ", optional ".sss")
+  if (text.size() >= 20 && text[4] == '-' && text[7] == '-' &&
+      text[10] == 'T' && text[13] == ':' && text[16] == ':') {
+    if (!parseDigits(text, 0, 4, year) || !parseDigits(text, 5, 2, mon) ||
+        !parseDigits(text, 8, 2, day) || !parseDigits(text, 11, 2, hour) ||
+        !parseDigits(text, 14, 2, min) || !parseDigits(text, 17, 2, sec)) {
+      return std::nullopt;
+    }
+    if (!validateDateTime(year, mon, day, hour, min, sec))
+      return std::nullopt;
+    int fracMs = 0;
+    std::size_t pos = 19;
+    if (pos < text.size() && text[pos] == '.') {
+      ++pos;
+      const std::size_t fracStart = pos;
+      int scale = 100;
+      while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        if (scale > 0) {
+          fracMs += (text[pos] - '0') * scale;
+          scale /= 10;
+        }
+        ++pos;
+      }
+      if (pos == fracStart)
+        return std::nullopt;
+    }
+    if (pos + 1 != text.size() || text[pos] != 'Z')
+      return std::nullopt;
+    std::tm tmUtc{};
+    tmUtc.tm_year = year - 1900;
+    tmUtc.tm_mon = mon - 1;
+    tmUtc.tm_mday = day;
+    tmUtc.tm_hour = hour;
+    tmUtc.tm_min = min;
+    tmUtc.tm_sec = sec;
+    return timegmUtc(tmUtc) * 1000LL + fracMs;
+  }
+
   return std::nullopt;
 }
 
@@ -1837,7 +1976,7 @@ bool PlayerAdvancements::grantCriterion(
   const std::int64_t ts = epochMillis.value_or(currentEpochMillis());
   crit.granted = true;
   crit.obtainedEpochMillis = ts;
-  crit.obtainedIsoUtc = formatIso8601Utc(ts);
+  crit.obtainedIsoUtc = formatObtainedTimestamp(ts);
 
   prog.recomputeDone(*def);
   progressChanged_.insert(def->id);
@@ -2117,9 +2256,7 @@ std::string PlayerAdvancements::saveJson() const {
     for (const auto &[cname, crit] : prog.criteria) {
       if (crit.granted) {
         critObj.putString(cname,
-                          crit.obtainedIsoUtc.empty()
-                              ? formatIso8601Utc(crit.obtainedEpochMillis)
-                              : crit.obtainedIsoUtc);
+                          formatObtainedTimestamp(crit.obtainedEpochMillis));
       }
     }
     JsonMutVal advObj = doc.makeObject();
@@ -2160,11 +2297,12 @@ bool PlayerAdvancements::loadJson(std::string_view jsonText,
         if (!tsVal.isString() || !def->criteria.contains(cnameStr))
           continue;
         auto parsedMs = parseTimestampToEpochMillis(tsVal.asStringView());
-        const std::int64_t ms = parsedMs.value_or(0);
+        if (!parsedMs.has_value())
+          continue;
         auto &cp = prog.criteria[cnameStr];
         cp.granted = true;
-        cp.obtainedEpochMillis = ms;
-        cp.obtainedIsoUtc = formatIso8601Utc(ms);
+        cp.obtainedEpochMillis = *parsedMs;
+        cp.obtainedIsoUtc = formatObtainedTimestamp(*parsedMs);
       }
     }
     prog.recomputeDone(*def);
@@ -2205,6 +2343,13 @@ bool CriteriaTriggerEngine::matchesCriterion(const AdvancementCriterion &crit,
                                              const TriggerContext &ctx,
                                              const WorldTagBundle *tags) {
   const auto &c = crit.conditions;
+  if (crit.trigger == CriteriaTriggerId::Impossible ||
+      crit.trigger == CriteriaTriggerId::Unknown) {
+    return false;
+  }
+  // 对齐 SimpleCriterionTrigger.trigger：所有支持的触发器均先校验通用 player 谓词。
+  if (c.player && !matchesPlayerPredicate(*c.player, ctx, tags))
+    return false;
   switch (crit.trigger) {
   case CriteriaTriggerId::Impossible:
   case CriteriaTriggerId::Unknown:
@@ -2216,10 +2361,25 @@ bool CriteriaTriggerEngine::matchesCriterion(const AdvancementCriterion &crit,
         !c.occupiedSlots.matches(ctx.occupiedSlots)) {
       return false;
     }
+    if (c.items.empty())
+      return true;
+    // 对齐 InventoryChangeTrigger.java:86-104：
+    // 恰好 1 条物品谓词且存在变更物品上下文时仅检验变更物品；多条谓词时全背包匹配。
+    if (c.items.size() == 1) {
+      if (ctx.changedStack.has_value()) {
+        return !ctx.changedStack->empty() &&
+               matchesItemPredicate(c.items[0], *ctx.changedStack, tags);
+      }
+      for (const auto &stack : ctx.inventoryItems) {
+        if (!stack.empty() && matchesItemPredicate(c.items[0], stack, tags))
+          return true;
+      }
+      return false;
+    }
     for (const auto &reqItem : c.items) {
       bool matchedAny = false;
       for (const auto &stack : ctx.inventoryItems) {
-        if (matchesItemPredicate(reqItem, stack, tags)) {
+        if (!stack.empty() && matchesItemPredicate(reqItem, stack, tags)) {
           matchedAny = true;
           break;
         }
@@ -2353,6 +2513,22 @@ bool CriteriaTriggerEngine::matchesCriterion(const AdvancementCriterion &crit,
 
   case CriteriaTriggerId::BrewedPotion: {
     if (c.potionId && normalizeId(ctx.potionId) != *c.potionId)
+      return false;
+    return true;
+  }
+
+  case CriteriaTriggerId::CuredZombieVillager: {
+    const std::string_view zType =
+        ctx.zombieEntityType.empty()
+            ? std::string_view("minecraft:zombie_villager")
+            : std::string_view(ctx.zombieEntityType);
+    const std::string_view vType =
+        ctx.villagerEntityType.empty()
+            ? std::string_view("minecraft:villager")
+            : std::string_view(ctx.villagerEntityType);
+    if (c.zombie && !matchesEntityPredicate(*c.zombie, zType, tags))
+      return false;
+    if (c.villager && !matchesEntityPredicate(*c.villager, vType, tags))
       return false;
     return true;
   }

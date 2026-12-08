@@ -1344,6 +1344,51 @@ void testPortalForcerEnsureAreaLoaded() {
   }
 }
 
+void testS5DP0NetherPortalUsesPoseDimensions() {
+  // S5D-P0-8: computeNetherPortalTransition uses entity.getDimensions(entity.pose())
+  // (e.g., crouching height 1.5 vs standing height 1.8) for both relative entry
+  // offset and exit offset/clearance calculation.
+  World ow;
+  ow.setDimension(overworldDimensionType(), "minecraft:overworld");
+  ow.loadChunk(0, 0);
+  buildFloor(ow, 4, 12, 69, 4, 12, Blocks::OBSIDIAN.defaultState());
+  buildObsidianFrame(ow, {8, 70, 8}, PortalAxis::X, 2, 3, true);
+  assert(ow.setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3));
+
+  World nether(0, 256);
+  nether.setDimension(netherDimensionType(), "minecraft:the_nether");
+  nether.loadChunk(0, 0);
+  buildFloor(nether, 0, 8, 69, 0, 8, Blocks::OBSIDIAN.defaultState());
+  // Taller 2x4 exit portal so (exitHeight - entityHeight) * relOffset.y differs
+  // clearly between standing (1.8) and crouching (1.5).
+  buildObsidianFrame(nether, {2, 70, 2}, PortalAxis::X, 2, 4, true);
+  assert(nether.setBlock({2, 70, 2}, Blocks::FIRE.defaultState(), 3));
+
+  auto findWorld = [&](std::string_view id) -> World * {
+    if (id == "minecraft:overworld")
+      return &ow;
+    if (id == "minecraft:the_nether")
+      return &nether;
+    return nullptr;
+  };
+
+  auto player = std::make_shared<ServerPlayer>(ow, Vec3{7.5, 70.75, 8.5}, "P");
+  player->setPose(Pose::Standing);
+  const auto standingRes = computeNetherPortalTransition(
+      ow, *player, Pos{7, 70, 8}, findWorld, WorldBorderBounds{});
+  assert(standingRes.has_value());
+
+  player->setPose(Pose::Crouching);
+  const auto crouchingRes = computeNetherPortalTransition(
+      ow, *player, Pos{7, 70, 8}, findWorld, WorldBorderBounds{});
+  assert(crouchingRes.has_value());
+
+  // Standing: relY = 0.75 / (3.0 - 1.8) = 0.625 -> exitY = 70 + (4.0 - 1.8)*0.625 = 71.375
+  // Crouching: relY = 0.75 / (3.0 - 1.5) = 0.5   -> exitY = 70 + (4.0 - 1.5)*0.5   = 71.25
+  assert(std::abs(standingRes->position.y - 71.375) < 1e-4);
+  assert(std::abs(crouchingRes->position.y - 71.25) < 1e-4);
+}
+
 } // namespace
 
 int main() {
@@ -1358,6 +1403,7 @@ int main() {
   testVehicleAndPassengerPortalRules();
   testPlayerPortalTransitionDelayAndDecay();
   testPortalForcerEnsureAreaLoaded();
+  testS5DP0NetherPortalUsesPoseDimensions();
   std::cout << "All portal tests passed.\n";
   return 0;
 }

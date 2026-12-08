@@ -281,9 +281,9 @@ void BoundingBox::encapsulate(Pos p) noexcept {
 BoundingBox StructureStart::calculateBoundingBox() const noexcept {
   if (pieces.empty())
     return {};
-  BoundingBox box = pieces.front().boundingBox;
+  BoundingBox box = pieces.front().readBoundingBox();
   for (std::size_t i = 1; i < pieces.size(); ++i)
-    box.encapsulate(pieces[i].boundingBox);
+    box.encapsulate(pieces[i].readBoundingBox());
   return terrainAdjustment != TerrainAdjustment::None ? box.inflatedBy(12) : box;
 }
 
@@ -317,14 +317,18 @@ Beardifier::forChunk(const std::vector<const StructureStart *> &starts,
     if (!start || start->terrainAdjustment == TerrainAdjustment::None)
       continue;
     for (const StructurePiece &piece : start->pieces) {
-      if (!piece.isCloseToChunk(chunkPos, 12))
+      const BoundingBox pieceBox = piece.readBoundingBox();
+      const int minBlockX = chunkPos.x * 16 - 12;
+      const int minBlockZ = chunkPos.z * 16 - 12;
+      if (!pieceBox.intersectsXZ(minBlockX, minBlockZ, minBlockX + 15 + 24,
+                                 minBlockZ + 15 + 24))
         continue;
       if (piece.kind == StructurePiece::Kind::PoolElement) {
         if (piece.rigidProjection) {
           rigids.push_back(
-              Rigid{piece.boundingBox, start->terrainAdjustment,
+              Rigid{pieceBox, start->terrainAdjustment,
                     piece.groundLevelDelta});
-          include(piece.boundingBox);
+          include(pieceBox);
         }
         for (const JigsawJunction &j : piece.junctions) {
           if (j.sourceX > chunkStartBlockX - 12 &&
@@ -338,8 +342,8 @@ Beardifier::forChunk(const std::vector<const StructureStart *> &starts,
           }
         }
       } else {
-        rigids.push_back(Rigid{piece.boundingBox, start->terrainAdjustment, 0});
-        include(piece.boundingBox);
+        rigids.push_back(Rigid{pieceBox, start->terrainAdjustment, 0});
+        include(pieceBox);
       }
     }
   }
@@ -1418,11 +1422,22 @@ nbt::Tag encodeChunkStructureDataTag(
       auto &childList = children.asList();
       childList.reserve(start.pieces.size());
       for (const StructurePiece &piece : start.pieces) {
+        BoundingBox pieceBb{};
+        int pieceCachedH = -1;
+        bool pieceHasCachedH = false;
+        std::uint32_t pieceFlags = 0;
+        {
+          auto pieceLock = piece.lockMutableState();
+          pieceBb = piece.boundingBox;
+          pieceCachedH = piece.cachedHeightPosition;
+          pieceHasCachedH = piece.hasCachedHeightPosition;
+          pieceFlags = piece.flags;
+        }
         nbt::Tag child = nbt::Tag::makeCompound();
         addField(child, "id",
                  makeStr(piece.templateId.empty() ? "redstone:piece"
                                                   : piece.templateId));
-        addField(child, "BB", makeBb(piece.boundingBox));
+        addField(child, "BB", makeBb(pieceBb));
         addField(child, "TuffKind",
                  makeInt(static_cast<std::int32_t>(piece.kind)));
         if (piece.rotation != Rotation::None)
@@ -1460,12 +1475,12 @@ nbt::Tag encodeChunkStructureDataTag(
           addField(child, "TuffAirOnly", nbt::Tag::makeByte(1));
         if (piece.ignoreEntities)
           addField(child, "TuffIgnoreEnt", nbt::Tag::makeByte(1));
-        if (piece.hasCachedHeightPosition || piece.cachedHeightPosition >= 0 ||
+        if (pieceHasCachedH || pieceCachedH >= 0 ||
             (piece.proceduralType == ProceduralPieceType::Shipwreck &&
-             (piece.flags & 2u) != 0u)) {
-          addField(child, "TuffCachedH", makeInt(piece.cachedHeightPosition));
+             (pieceFlags & 2u) != 0u)) {
+          addField(child, "TuffCachedH", makeInt(pieceCachedH));
         }
-        if (piece.hasCachedHeightPosition) {
+        if (pieceHasCachedH) {
           addField(child, "TuffHasCachedH", nbt::Tag::makeByte(1));
         }
         if (piece.kind == StructurePiece::Kind::SimpleBoxFill) {
@@ -1533,7 +1548,7 @@ nbt::Tag encodeChunkStructureDataTag(
                    makeInt(static_cast<std::int32_t>(piece.orientation)));
           addField(child, "TuffVariant", makeInt(piece.variant));
           addField(child, "TuffFlags",
-                   makeInt(static_cast<std::int32_t>(piece.flags)));
+                   makeInt(static_cast<std::int32_t>(pieceFlags)));
           addField(child, "TuffIntegrity", makeFloat(piece.integrity));
           if (!piece.lootTable.empty())
             addField(child, "TuffLoot", makeStr(piece.lootTable));

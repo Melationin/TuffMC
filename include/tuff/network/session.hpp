@@ -383,6 +383,7 @@ public:
   const std::array<ItemStack, 4> &craftingGrid() const noexcept {
     return craftingGrid_;
   }
+  const ItemStack &craftingOutput() const noexcept { return craftingOutput_; }
   const std::vector<ItemStack> &unreturnedOverflowItems() const noexcept {
     return unreturnedOverflowItems_;
   }
@@ -578,6 +579,7 @@ private:
   void containerButtonClick(Reader &);
   void containerSlotStateChanged(Reader &);
   void containerClose(Reader &);
+  void handlePlaceRecipe(Reader &);
   int activeMenuSlotCount() const noexcept;
   ItemStack activeMenuSlotItem(int slotId) const;
   ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;

@@ -251,6 +251,11 @@ void WorldChunkManager::installWorldCallbacks() {
   world_.observers().hasActiveTickets = [this]() {
     return tickets_.tickets().storage().shouldKeepDimensionActive();
   };
+  world_.observers().chunkEntitiesLoaded = [this](int chunkX, int chunkZ) {
+    const ChunkTicketPos key{chunkX, chunkZ};
+    const auto found = managed_.find(key);
+    return found != managed_.end() && found->second.entityDataReady;
+  };
   world_.pois().setDirtyObserver([this](int chunkX, int chunkZ) {
     recordPoiMutation(chunkX, chunkZ);
   });
@@ -296,6 +301,7 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.observers().enderPearlTicketObserver = {};
   world_.observers().dragonTicketObserver = {};
   world_.observers().hasActiveTickets = {};
+  world_.observers().chunkEntitiesLoaded = {};
   world_.pois().setDirtyObserver({});
   world_.pois().setChunkLoader({});
   world_.pois().setChunkSaver({});

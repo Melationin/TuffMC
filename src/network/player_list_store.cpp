@@ -9,6 +9,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <stdexcept>
 
@@ -262,11 +263,47 @@ PlayerListStore::parseBanTimestamp(std::string_view text) {
   return std::chrono::system_clock::from_time_t(static_cast<std::time_t>(epoch));
 }
 
+void PlayerListStore::emitWarning(std::string message) {
+  lastLoadWarnings_.push_back(message);
+  if (warningCallback_) {
+    warningCallback_(message);
+  } else {
+    std::cerr << "[PlayerListStore/WARN]: " << message << '\n';
+  }
+}
+
+bool PlayerListStore::setWhitelistEnabledPersistent(bool enabled,
+                                                    std::string *outError) {
+  whitelistEnabled_ = enabled;
+  if (propertiesPath_.empty())
+    return true;
+  try {
+    ServerProperties diskProps;
+    std::error_code ec;
+    if (std::filesystem::exists(propertiesPath_, ec) && !ec) {
+      diskProps = ServerProperties::load(propertiesPath_);
+    }
+    diskProps.whiteList = enabled;
+    diskProps.save(propertiesPath_, propertiesWriteMode_);
+    return true;
+  } catch (const std::exception &ex) {
+    std::string msg = "Failed to persist white-list=" +
+                      std::string(enabled ? "true" : "false") + " to " +
+                      propertiesPath_.string() + ": " + ex.what();
+    if (outError)
+      *outError = msg;
+    emitWarning(std::move(msg));
+    return false;
+  }
+}
+
 void PlayerListStore::loadAll(bool createMissing) {
+  lastLoadWarnings_.clear();
   loadOps(createMissing);
   loadWhitelist(createMissing);
   loadBannedPlayers(createMissing);
   loadBannedIps(createMissing);
+  loadUserCache();
 }
 
 void PlayerListStore::saveAll() const {
@@ -283,28 +320,42 @@ void PlayerListStore::loadOps(bool createMissing) {
   const auto path = opsPath();
   std::error_code ec;
   if (!std::filesystem::exists(path, ec) || ec) {
-    if (createMissing)
-      saveOps();
+    if (createMissing) {
+      try {
+        saveOps();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to create operators list (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
     return;
   }
-  const JsonDoc doc = readJsonArrayFile(path);
-  for (JsonVal el : doc.root().items()) {
-    if (!el.isObject())
-      continue;
-    const auto rawUuid = jsonStringField(el, "uuid");
-    const auto name = jsonStringField(el, "name");
-    if (!rawUuid || !name)
-      continue;
-    const auto normUuid = normalizeUuid(*rawUuid);
-    if (!normUuid)
-      continue;
-    OpEntry entry;
-    entry.uuid = *normUuid;
-    entry.name = *name;
-    entry.level = std::clamp(jsonIntField(el, "level").value_or(4), 0, 4);
-    entry.bypassesPlayerLimit =
-        jsonBoolField(el, "bypassesPlayerLimit").value_or(false);
-    ops_.push_back(std::move(entry));
+  try {
+    const JsonDoc doc = readJsonArrayFile(path);
+    if (!doc || !doc.root().isArray())
+      return;
+    for (JsonVal el : doc.root().items()) {
+      if (!el.isObject())
+        continue;
+      const auto rawUuid = jsonStringField(el, "uuid");
+      const auto name = jsonStringField(el, "name");
+      if (!rawUuid || !name)
+        continue;
+      const auto normUuid = normalizeUuid(*rawUuid);
+      if (!normUuid)
+        continue;
+      OpEntry entry;
+      entry.uuid = *normUuid;
+      entry.name = *name;
+      entry.level = std::clamp(jsonIntField(el, "level").value_or(4), 0, 4);
+      entry.bypassesPlayerLimit =
+          jsonBoolField(el, "bypassesPlayerLimit").value_or(false);
+      ops_.push_back(std::move(entry));
+    }
+  } catch (const std::exception &ex) {
+    ops_.clear();
+    emitWarning("Failed to load operators list (" + path.string() +
+                "): " + ex.what());
   }
 }
 
@@ -332,22 +383,36 @@ void PlayerListStore::loadWhitelist(bool createMissing) {
   const auto path = whitelistPath();
   std::error_code ec;
   if (!std::filesystem::exists(path, ec) || ec) {
-    if (createMissing)
-      saveWhitelist();
+    if (createMissing) {
+      try {
+        saveWhitelist();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to create white-list (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
     return;
   }
-  const JsonDoc doc = readJsonArrayFile(path);
-  for (JsonVal el : doc.root().items()) {
-    if (!el.isObject())
-      continue;
-    const auto rawUuid = jsonStringField(el, "uuid");
-    const auto name = jsonStringField(el, "name");
-    if (!rawUuid || !name)
-      continue;
-    const auto normUuid = normalizeUuid(*rawUuid);
-    if (!normUuid)
-      continue;
-    whitelist_.push_back(WhitelistEntry{*normUuid, *name});
+  try {
+    const JsonDoc doc = readJsonArrayFile(path);
+    if (!doc || !doc.root().isArray())
+      return;
+    for (JsonVal el : doc.root().items()) {
+      if (!el.isObject())
+        continue;
+      const auto rawUuid = jsonStringField(el, "uuid");
+      const auto name = jsonStringField(el, "name");
+      if (!rawUuid || !name)
+        continue;
+      const auto normUuid = normalizeUuid(*rawUuid);
+      if (!normUuid)
+        continue;
+      whitelist_.push_back(WhitelistEntry{*normUuid, *name});
+    }
+  } catch (const std::exception &ex) {
+    whitelist_.clear();
+    emitWarning("Failed to load white-list (" + path.string() +
+                "): " + ex.what());
   }
 }
 
@@ -373,43 +438,57 @@ void PlayerListStore::loadBannedPlayers(bool createMissing) {
   const auto path = bannedPlayersPath();
   std::error_code ec;
   if (!std::filesystem::exists(path, ec) || ec) {
-    if (createMissing)
-      saveBannedPlayers();
+    if (createMissing) {
+      try {
+        saveBannedPlayers();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to create user banlist (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
     return;
   }
-  const JsonDoc doc = readJsonArrayFile(path);
-  const auto now = std::chrono::system_clock::now();
-  bool removedExpired = false;
-  for (JsonVal el : doc.root().items()) {
-    if (!el.isObject())
-      continue;
-    const auto rawUuid = jsonStringField(el, "uuid");
-    const auto name = jsonStringField(el, "name");
-    if (!rawUuid || !name)
-      continue;
-    const auto normUuid = normalizeUuid(*rawUuid);
-    if (!normUuid)
-      continue;
-    PlayerBanEntry entry;
-    entry.uuid = *normUuid;
-    entry.name = *name;
-    if (auto createdStr = jsonStringField(el, "created")) {
-      entry.created = parseBanTimestamp(*createdStr).value_or(now);
-    } else {
-      entry.created = now;
+  try {
+    const JsonDoc doc = readJsonArrayFile(path);
+    if (!doc || !doc.root().isArray())
+      return;
+    const auto now = std::chrono::system_clock::now();
+    bool removedExpired = false;
+    for (JsonVal el : doc.root().items()) {
+      if (!el.isObject())
+        continue;
+      const auto rawUuid = jsonStringField(el, "uuid");
+      const auto name = jsonStringField(el, "name");
+      if (!rawUuid || !name)
+        continue;
+      const auto normUuid = normalizeUuid(*rawUuid);
+      if (!normUuid)
+        continue;
+      PlayerBanEntry entry;
+      entry.uuid = *normUuid;
+      entry.name = *name;
+      if (auto createdStr = jsonStringField(el, "created")) {
+        entry.created = parseBanTimestamp(*createdStr).value_or(now);
+      } else {
+        entry.created = now;
+      }
+      entry.source = jsonStringField(el, "source").value_or("(Unknown)");
+      if (auto expStr = jsonStringField(el, "expires"))
+        entry.expires = parseBanTimestamp(*expStr);
+      entry.reason = jsonStringField(el, "reason");
+      if (isExpired(entry.expires, now)) {
+        removedExpired = true;
+        continue;
+      }
+      bannedPlayers_.push_back(std::move(entry));
     }
-    entry.source = jsonStringField(el, "source").value_or("(Unknown)");
-    if (auto expStr = jsonStringField(el, "expires"))
-      entry.expires = parseBanTimestamp(*expStr);
-    entry.reason = jsonStringField(el, "reason");
-    if (isExpired(entry.expires, now)) {
-      removedExpired = true;
-      continue;
-    }
-    bannedPlayers_.push_back(std::move(entry));
+    if (removedExpired)
+      saveBannedPlayers();
+  } catch (const std::exception &ex) {
+    bannedPlayers_.clear();
+    emitWarning("Failed to load user banlist (" + path.string() +
+                "): " + ex.what());
   }
-  if (removedExpired)
-    saveBannedPlayers();
 }
 
 void PlayerListStore::saveBannedPlayers() const {
@@ -440,38 +519,52 @@ void PlayerListStore::loadBannedIps(bool createMissing) {
   const auto path = bannedIpsPath();
   std::error_code ec;
   if (!std::filesystem::exists(path, ec) || ec) {
-    if (createMissing)
-      saveBannedIps();
+    if (createMissing) {
+      try {
+        saveBannedIps();
+      } catch (const std::exception &ex) {
+        emitWarning("Failed to create ip banlist (" + path.string() +
+                    "): " + ex.what());
+      }
+    }
     return;
   }
-  const JsonDoc doc = readJsonArrayFile(path);
-  const auto now = std::chrono::system_clock::now();
-  bool removedExpired = false;
-  for (JsonVal el : doc.root().items()) {
-    if (!el.isObject())
-      continue;
-    const auto rawIp = jsonStringField(el, "ip");
-    if (!rawIp || rawIp->empty())
-      continue;
-    IpBanEntry entry;
-    entry.ip = normalizeIpAddress(*rawIp);
-    if (auto createdStr = jsonStringField(el, "created")) {
-      entry.created = parseBanTimestamp(*createdStr).value_or(now);
-    } else {
-      entry.created = now;
+  try {
+    const JsonDoc doc = readJsonArrayFile(path);
+    if (!doc || !doc.root().isArray())
+      return;
+    const auto now = std::chrono::system_clock::now();
+    bool removedExpired = false;
+    for (JsonVal el : doc.root().items()) {
+      if (!el.isObject())
+        continue;
+      const auto rawIp = jsonStringField(el, "ip");
+      if (!rawIp || rawIp->empty())
+        continue;
+      IpBanEntry entry;
+      entry.ip = normalizeIpAddress(*rawIp);
+      if (auto createdStr = jsonStringField(el, "created")) {
+        entry.created = parseBanTimestamp(*createdStr).value_or(now);
+      } else {
+        entry.created = now;
+      }
+      entry.source = jsonStringField(el, "source").value_or("(Unknown)");
+      if (auto expStr = jsonStringField(el, "expires"))
+        entry.expires = parseBanTimestamp(*expStr);
+      entry.reason = jsonStringField(el, "reason");
+      if (isExpired(entry.expires, now)) {
+        removedExpired = true;
+        continue;
+      }
+      bannedIps_.push_back(std::move(entry));
     }
-    entry.source = jsonStringField(el, "source").value_or("(Unknown)");
-    if (auto expStr = jsonStringField(el, "expires"))
-      entry.expires = parseBanTimestamp(*expStr);
-    entry.reason = jsonStringField(el, "reason");
-    if (isExpired(entry.expires, now)) {
-      removedExpired = true;
-      continue;
-    }
-    bannedIps_.push_back(std::move(entry));
+    if (removedExpired)
+      saveBannedIps();
+  } catch (const std::exception &ex) {
+    bannedIps_.clear();
+    emitWarning("Failed to load ip banlist (" + path.string() +
+                "): " + ex.what());
   }
-  if (removedExpired)
-    saveBannedIps();
 }
 
 void PlayerListStore::saveBannedIps() const {
@@ -492,6 +585,166 @@ void PlayerListStore::saveBannedIps() const {
   }
   doc.setRoot(arr);
   writeJsonArrayAtomic(bannedIpsPath(), doc);
+}
+
+void PlayerListStore::loadUserCache() {
+  userCache_.clear();
+  if (directory_.empty())
+    return;
+  const auto path = userCachePath();
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec) || ec)
+    return;
+  try {
+    const JsonDoc doc = readJsonArrayFile(path);
+    if (!doc || !doc.root().isArray())
+      return;
+    const auto now = std::chrono::system_clock::now();
+    for (JsonVal el : doc.root().items()) {
+      if (!el.isObject())
+        continue;
+      const auto rawUuid = jsonStringField(el, "uuid");
+      const auto name = jsonStringField(el, "name");
+      if (!rawUuid || !name || name->empty())
+        continue;
+      const auto normUuid = normalizeUuid(*rawUuid);
+      if (!normUuid)
+        continue;
+      CachedProfile entry;
+      entry.uuid = *normUuid;
+      entry.name = *name;
+      if (auto expStr = jsonStringField(el, "expiresOn")) {
+        entry.expiresOn = parseBanTimestamp(*expStr);
+      }
+      if (isExpired(entry.expiresOn, now))
+        continue;
+      userCache_.push_back(std::move(entry));
+    }
+  } catch (const std::exception &ex) {
+    userCache_.clear();
+    emitWarning("Failed to load profile cache (" + path.string() +
+                "): " + ex.what());
+  }
+}
+
+void PlayerListStore::saveUserCache() const {
+  if (directory_.empty())
+    return;
+  JsonMutDoc doc;
+  JsonMutVal arr = doc.makeArray();
+  constexpr std::size_t kMaxCacheEntries = 1000;
+  const std::size_t limit = std::min(userCache_.size(), kMaxCacheEntries);
+  for (std::size_t i = 0; i < limit; ++i) {
+    const auto &entry = userCache_[i];
+    JsonMutVal obj = doc.makeObject();
+    obj.putString("name", entry.name);
+    obj.putString("uuid", entry.uuid);
+    if (entry.expiresOn.has_value()) {
+      obj.putString("expiresOn", formatBanTimestamp(*entry.expiresOn));
+    } else {
+      obj.putString(
+          "expiresOn",
+          formatBanTimestamp(std::chrono::system_clock::now() +
+                             std::chrono::hours(24 * 30)));
+    }
+    arr.push(obj);
+  }
+  doc.setRoot(arr);
+  writeJsonArrayAtomic(userCachePath(), doc);
+}
+
+void PlayerListStore::cacheUserProfile(std::string uuid, std::string name,
+                                       bool persist) {
+  if (name.empty())
+    return;
+  const auto normUuid = normalizeUuid(uuid);
+  if (!normUuid)
+    return;
+  const auto now = std::chrono::system_clock::now();
+  const auto exp = now + std::chrono::hours(24 * 30);
+  std::erase_if(userCache_, [&](const CachedProfile &entry) {
+    return entry.uuid == *normUuid || equalsIgnoreCase(entry.name, name);
+  });
+  userCache_.insert(userCache_.begin(),
+                    CachedProfile{*normUuid, std::move(name), exp});
+  constexpr std::size_t kMaxCacheEntries = 1000;
+  if (userCache_.size() > kMaxCacheEntries)
+    userCache_.resize(kMaxCacheEntries);
+  if (persist && !directory_.empty()) {
+    try {
+      saveUserCache();
+    } catch (const std::exception &ex) {
+      emitWarning("Failed to save profile cache (" + userCachePath().string() +
+                  "): " + ex.what());
+    }
+  }
+}
+
+std::optional<ResolvedProfile>
+PlayerListStore::findCachedProfile(std::string_view nameOrUuid) const {
+  if (nameOrUuid.empty())
+    return std::nullopt;
+  const auto normUuid = normalizeUuid(nameOrUuid);
+  const auto now = std::chrono::system_clock::now();
+  for (const auto &entry : userCache_) {
+    if (isExpired(entry.expiresOn, now))
+      continue;
+    if ((normUuid && entry.uuid == *normUuid) ||
+        equalsIgnoreCase(entry.name, nameOrUuid)) {
+      return ResolvedProfile{entry.uuid, entry.name};
+    }
+  }
+  for (const auto &entry : ops_) {
+    if ((normUuid && entry.uuid == *normUuid) ||
+        equalsIgnoreCase(entry.name, nameOrUuid)) {
+      return ResolvedProfile{entry.uuid, entry.name};
+    }
+  }
+  for (const auto &entry : whitelist_) {
+    if ((normUuid && entry.uuid == *normUuid) ||
+        equalsIgnoreCase(entry.name, nameOrUuid)) {
+      return ResolvedProfile{entry.uuid, entry.name};
+    }
+  }
+  for (const auto &entry : bannedPlayers_) {
+    if (isExpired(entry.expires, now))
+      continue;
+    if ((normUuid && entry.uuid == *normUuid) ||
+        equalsIgnoreCase(entry.name, nameOrUuid)) {
+      return ResolvedProfile{entry.uuid, entry.name};
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<ResolvedProfile> PlayerListStore::resolveProfile(
+    std::string_view nameOrUuid, bool onlineMode,
+    std::span<const ResolvedProfile> onlinePlayers) const {
+  if (nameOrUuid.empty())
+    return std::nullopt;
+  const auto normUuid = normalizeUuid(nameOrUuid);
+
+  // 1) Currently online players
+  for (const auto &online : onlinePlayers) {
+    const auto onlineUuid = normalizeUuid(online.uuid);
+    if ((normUuid && onlineUuid && *onlineUuid == *normUuid) ||
+        (!online.name.empty() && equalsIgnoreCase(online.name, nameOrUuid))) {
+      return ResolvedProfile{onlineUuid.value_or(online.uuid), online.name};
+    }
+  }
+
+  // 2) Known cached profiles (`usercache.json`, `ops.json`, `whitelist.json`, `banned-players.json`)
+  if (auto cached = findCachedProfile(nameOrUuid))
+    return cached;
+
+  // 3) Offline mode only: compute deterministic offline UUID from player name.
+  if (!onlineMode && !normUuid.has_value()) {
+    return ResolvedProfile{offlineUuidString(nameOrUuid),
+                           std::string(nameOrUuid)};
+  }
+
+  // 4) Online mode with unknown player: fail cleanly instead of fabricating an Offline UUID.
+  return std::nullopt;
 }
 
 void PlayerListStore::pruneExpiredBans() {

@@ -1586,8 +1586,12 @@ std::optional<PortalTransitionResult> computeNetherPortalTransition(
   const BlockState entryState = sourceWorld.getBlock(portalEntryPos);
   PortalAxis sourceAxis = PortalAxis::X;
   Vec3 relOffset{0.5, 0.0, 0.0};
-  const double entityWidth = entity.type().width;
-  const double entityHeight = entity.type().height;
+  // Matches Java 26.1 Entity.getRelativePortalPosition (Entity.java:3130-3132)
+  // and NetherPortalBlock.createDimensionTransition (NetherPortalBlock.java:218-227):
+  // use the entity's current pose dimensions instead of static standing type dimensions.
+  const EntityDimensions currentDims = entity.getDimensions(entity.pose());
+  const double entityWidth = static_cast<double>(currentDims.width);
+  const double entityHeight = static_cast<double>(currentDims.height);
   if (entryState.hasProperty("axis")) {
     sourceAxis = portalAxisOfState(entryState);
     const FoundRectangle sourceRect = getLargestRectangleAround(

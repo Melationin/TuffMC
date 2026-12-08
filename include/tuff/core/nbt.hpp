@@ -293,7 +293,18 @@ public:
                       std::vector<Tag> v = {}) noexcept {
     Tag t;
     t.type_ = 9;
-    t.listElementType_ = elemType;
+    if (elemType == 0 && !v.empty()) {
+      std::uint8_t homog = v.front().type();
+      for (std::size_t i = 1; i < v.size(); ++i) {
+        if (v[i].type() != homog) {
+          homog = 0;
+          break;
+        }
+      }
+      t.listElementType_ = homog;
+    } else {
+      t.listElementType_ = elemType;
+    }
     std::construct_at(&t.payload_.list, std::move(v));
     return t;
   }
@@ -413,6 +424,24 @@ public:
   }
   std::uint8_t listElementType() const noexcept {
     return type_ == 9 ? listElementType_ : 0;
+  }
+  // Matches Java 26.1 ListTag.identifyRawElementType() (ListTag.java:200-213):
+  // returns homogeneous element type when all entries match, 10 (Compound) for
+  // heterogeneous lists, and preserves stored listElementType_ when empty.
+  std::uint8_t identifyRawListElementType() const noexcept {
+    if (type_ != 9)
+      return 0;
+    if (payload_.list.empty())
+      return listElementType_;
+    std::uint8_t homog = 0;
+    for (const Tag &el : payload_.list) {
+      const std::uint8_t et = el.type();
+      if (homog == 0)
+        homog = et;
+      else if (homog != et)
+        return 10;
+    }
+    return homog;
   }
   void setListElementType(std::uint8_t e) noexcept {
     if (type_ == 9)
