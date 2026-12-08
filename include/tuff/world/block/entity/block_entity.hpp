@@ -340,6 +340,38 @@ const BlockEntityTypeDesc &blockEntityTypeDesc(BlockEntityType type) noexcept;
 inline bool isContainerBlockEntityType(BlockEntityType type) noexcept {
   return blockEntityTypeDesc(type).isContainer();
 }
+// 对应原版继承自 RandomizableContainerBlockEntity 的容器子集（不含熔炉族与酿造台）。
+inline constexpr bool
+isRandomizableContainerBlockEntityType(BlockEntityType type) noexcept {
+  switch (type) {
+  case BlockEntityType::Chest:
+  case BlockEntityType::TrappedChest:
+  case BlockEntityType::Barrel:
+  case BlockEntityType::ShulkerBox:
+  case BlockEntityType::Dispenser:
+  case BlockEntityType::Dropper:
+  case BlockEntityType::Hopper:
+  case BlockEntityType::Crafter:
+    return true;
+  default:
+    return false;
+  }
+}
+// 对应原版 BlockEntityType.onlyOpCanSetNbt()（BlockEntityType.java:269,309-311）。
+inline constexpr bool
+blockEntityTypeOnlyOpCanSetNbt(BlockEntityType type) noexcept {
+  switch (type) {
+  case BlockEntityType::CommandBlock:
+  case BlockEntityType::Lectern:
+  case BlockEntityType::Sign:
+  case BlockEntityType::HangingSign:
+  case BlockEntityType::MobSpawner:
+  case BlockEntityType::TrialSpawner:
+    return true;
+  default:
+    return false;
+  }
+}
 BlockEntityType blockEntityTypeById(std::string_view id) noexcept;
 BlockEntityType blockEntityTypeForBlock(const BlockState &state) noexcept;
 bool baseEntityBlockTriggerEvent(World &world, Pos pos, const BlockState &state,
@@ -356,6 +388,17 @@ const nbt::Tag *skeletonBlockEntityField(const BlockEntity &be,
                                          std::string_view key) noexcept;
 std::shared_ptr<BlockEntity> loadBlockEntityFromNbt(const nbt::Tag &tag,
                                                     const BlockState &state);
+// 对应 BlockItem.updateBlockStateFromTag / BlockItemStateProperties.apply：
+// 将物品 `minecraft:block_state` 中的合法属性覆盖到已放置的方块状态上。
+BlockState applyBlockStateComponent(const BlockState &placedState,
+                                    const ItemStack &stack);
+// 对应 BlockItem.updateCustomBlockEntityTag + TypedEntityData.loadInto：
+// 在 applyItemComponentsToBlockEntity 之前合并类型匹配的 `minecraft:block_entity_data`
+//（对 OP-only 方块实体受 allowOpOnly 约束）。
+bool applyTypedBlockEntityData(World &world, Pos pos,
+                               const BlockState &placedState,
+                               const ItemStack &stack,
+                               bool allowOpOnly = false);
 void applyItemComponentsToBlockEntity(BlockEntity &entity,
                                       const ItemStack &stack);
 void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag);

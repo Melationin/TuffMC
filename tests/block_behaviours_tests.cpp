@@ -9,7 +9,10 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -697,6 +700,100 @@ void testAnalogOutputStillUnmodelled() {
   crafter->setChanged(world);
   assert(blocks::analogSignalOf(world, {8, 64, 4}) == 2);
 }
+
+// Re-audit fixes: S3C-P1-25 (Slime shift vs crouching pose), S3C-P1-45 (Cactus
+// DamageKind::Cactus), S3C-P1-46 (Wind-charge candle extinguish sound + event).
+void testS3CReauditEntityBehaviourFixes() {
+  World world;
+  world.loadChunk(0, 0);
+
+  // S3C-P1-25: Forced crouching pose without Shift key does NOT suppress slime
+  // slowdown, fall-damage immunity, or bounce; holding Shift DOES.
+  {
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{2.5, 64.0, 2.5}, "SlimeShiftTester");
+    player->creative = false;
+    player->setPose(Pose::Crouching);
+    player->setShiftKeyDown(false);
+
+    // stepOn slowdown still applies when crouching pose without Shift.
+    player->deltaMovement = {1.0, 0.0, 0.5};
+    Blocks::SLIME_BLOCK.stepOn(world, {2, 63, 2},
+                               Blocks::SLIME_BLOCK.defaultState(), *player);
+    assert(std::abs(player->deltaMovement.x - 0.4) < 1e-6);
+
+    // Bounce still occurs when crouching pose without Shift.
+    player->deltaMovement = {0.0, -1.0, 0.0};
+    Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, *player);
+    assert(std::abs(player->deltaMovement.y - 1.0) < 1e-6);
+
+    // Fall damage still negated when crouching pose without Shift.
+    player->setHealth(20.0f);
+    player->invulnerableTime = 0;
+    Blocks::SLIME_BLOCK.fallOn(world, {2, 63, 2},
+                               Blocks::SLIME_BLOCK.defaultState(), *player, 10.0);
+    assert(player->health() == 20.0f);
+
+    // Holding Shift suppresses slowdown and bounce.
+    player->setShiftKeyDown(true);
+    player->deltaMovement = {1.0, 0.0, 0.5};
+    Blocks::SLIME_BLOCK.stepOn(world, {2, 63, 2},
+                               Blocks::SLIME_BLOCK.defaultState(), *player);
+    assert(std::abs(player->deltaMovement.x - 1.0) < 1e-6);
+
+    player->deltaMovement = {0.0, -1.0, 0.0};
+    Blocks::SLIME_BLOCK.updateEntityMovementAfterFallOn(world, *player);
+    assert(player->deltaMovement.y == 0.0);
+  }
+
+  // S3C-P1-45: Cactus entityInside uses DamageKind::Cactus.
+  {
+    auto mob = std::make_shared<Mob>("minecraft:zombie");
+    mob->setPos(4.5, 64.0, 4.5);
+    StepBasedInsideBlockEffectApplier collector;
+    Blocks::CACTUS.entityInside(world, {4, 64, 4},
+                                Blocks::CACTUS.defaultState(), *mob, collector,
+                                true);
+    const DamageSource *lastDmg = mob->getLastDamageSource(world);
+    assert(lastDmg != nullptr && lastDmg->kind == DamageKind::Cactus);
+  }
+
+  // S3C-P1-46: Wind-charge explosion extinguishing a lit candle plays
+  // minecraft:block.candle.extinguish and emits GameEventId::BlockChange.
+  {
+    std::vector<std::string> sounds;
+    std::vector<std::pair<GameEventId, Entity *>> events;
+    world.observers().soundObserver = [&](const SoundBroadcast &s) {
+      sounds.push_back(s.soundId);
+    };
+    world.observers().gameEventObserver =
+        [&](GameEventId id, Vec3, const GameEventContext &ctx) {
+          events.emplace_back(id, ctx.sourceEntity);
+        };
+    const Pos candlePos{6, 64, 6};
+    world.rawSetBlock(candlePos,
+                      Blocks::CANDLE.defaultState().with("lit", "true"));
+    ExplosionHitContext triggerCtx;
+    triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
+    Blocks::CANDLE.onExplosionHit(world, candlePos, world.getBlock(candlePos),
+                                  triggerCtx);
+    assert(!litOf(world.getBlock(candlePos)));
+    bool sawSound = false;
+    for (const auto &id : sounds) {
+      if (id == "minecraft:block.candle.extinguish")
+        sawSound = true;
+    }
+    assert(sawSound);
+    bool sawEvent = false;
+    for (const auto &[id, src] : events) {
+      if (id == GameEventId::BlockChange && src == nullptr)
+        sawEvent = true;
+    }
+    assert(sawEvent);
+    world.observers().soundObserver = {};
+    world.observers().gameEventObserver = {};
+  }
+}
 } // namespace
 
 int main() {
@@ -713,6 +810,7 @@ int main() {
   testAnalogOutputCandleCake();
   testAnalogOutputBatch5StorageTypes();
   testAnalogOutputStillUnmodelled();
+  testS3CReauditEntityBehaviourFixes();
   std::cout << "block_behaviours_tests passed!\n";
   return 0;
 }

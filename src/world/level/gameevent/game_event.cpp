@@ -151,6 +151,10 @@ int gameEventFrequency(GameEventId id) noexcept {
 }
 
 bool gameEventHasTag(GameEventId id, GameEventTag tag) noexcept {
+  // TODO(S3A-R-P1-10): `WorldTagBundle` does not yet load datapack
+  // `tags/game_event` registries (`TagLoader.java:147-162`); once datapack
+  // game_event tags are added, callers should query the world's loaded tag
+  // registry rather than this static vanilla bitmask.
   return (gameEventSpec(id).tagMask & static_cast<std::uint8_t>(tag)) != 0;
 }
 

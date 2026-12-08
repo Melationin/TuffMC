@@ -1440,6 +1440,10 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
     }
     return true;
   };
+  // Note: `blockEventPositionReady` (`ServerLevel.shouldTickBlocksAt`) checks
+  // `simulationLevel <= ticket_levels::BlockTickingLevel` directly without
+  // waiting for `entityDataReady` or `fullRing(1)`, whereas `blockTicking` /
+  // `entityTicking` retain their existing ring/entity-data gates.
   result.blockTicking =
       result.entityDataReady &&
       demand.simulationLevel <= ticket_levels::BlockTickingLevel &&

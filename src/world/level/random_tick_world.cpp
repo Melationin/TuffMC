@@ -187,8 +187,9 @@ public:
                : intersects(collisionShape(state));
   }
   void removeBlock(Pos pos, bool movedByPiston) override {
-    world_.setBlock(pos, Blocks::AIR.defaultState(),
-                    movedByPiston ? 67 : 3, 512);
+    // 对应 `Level.removeBlock(pos, movedByPiston)`（`Level.java:276-280`）：
+    // 保留该位置原有流体（如含水树叶自然腐烂后遗留水源，见 `LeavesBlock.java:66-72`）。
+    world_.removeBlock(pos, movedByPiston);
   }
   void neighborChanged(Pos pos, const BlockRef &source) override {
     world_.neighborChanged(pos, source);
@@ -600,9 +601,16 @@ void World::tickRandomTickingChunks() {
     Chunk *chunk = entry.chunk;
     if (!chunk || !chunk->loaded)
       continue;
+    const Pos chunkOrigin{entry.x * 16, minY_, entry.z * 16};
+    // 对应 `ChunkMap.forEachBlockTickingChunk`（`ChunkMap.java:945-955`）与
+    // `DistanceManager.forEachEntityTickingChunk`（`DistanceManager.java:177-185`）：
+    // 随机刻与降水仅在已达到 ticking 状态且处于实体刻范围的区块上运行；
+    // 无观测器安装时保持离线单测的已加载区块回退。
     if (observers_->blockTickPositionReady &&
-        !observers_->blockTickPositionReady(
-            Pos{entry.x * 16, minY_, entry.z * 16}))
+        !observers_->blockTickPositionReady(chunkOrigin))
+      continue;
+    if (observers_->entityTickPositionReady &&
+        !observers_->entityTickPositionReady(chunkOrigin))
       continue;
     // ServerLevel.tickChunk: iceandsnow runs per block-ticking chunk right
     // before that chunk's random block/fluid ticks.

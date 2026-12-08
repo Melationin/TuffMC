@@ -539,8 +539,30 @@ bool Session::tryDestroyBlock(Pos targetPos) {
     destroyState = old.with(PropertyKind::Cracked, std::uint8_t{1});
     world_->setBlock(targetPos, destroyState, 260);
   }
-  destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
-                                         creative, mainHand);
+  // Matches DoublePlantBlock.playerWillDestroy / playerDestroy
+  // (DoublePlantBlock.java:98-116): survival evaluates double-plant loot BEFORE
+  // removing either half (passing actual player & held tool) while both halves
+  // are still in the world, and skips the post-removal generic loot pass.
+  const bool isDoublePlant =
+      destroyState.is(Blocks::TALL_GRASS) ||
+      destroyState.is(Blocks::LARGE_FERN) ||
+      destroyState.is(Blocks::PITCHER_PLANT) ||
+      destroyState.is(Blocks::SUNFLOWER) ||
+      destroyState.is(Blocks::LILAC) ||
+      destroyState.is(Blocks::ROSE_BUSH) ||
+      destroyState.is(Blocks::PEONY) ||
+      destroyState.is(Blocks::SMALL_DRIPLEAF) ||
+      destroyState.is(Blocks::TALL_SEAGRASS) ||
+      destroyState.is(Blocks::PITCHER_CROP);
+  if (isDoublePlant && nonCreativePlay) {
+    BlockLootOptions opts;
+    opts.tool = &held;
+    opts.breaker = playerEntity_.get();
+    world_->dropBlockLoot(targetPos, destroyState, opts);
+  } else {
+    destroyState.block().playerWillDestroy(*world_, targetPos, destroyState,
+                                           creative, mainHand);
+  }
   // Matches Block.playerWillDestroy (Block.java:512): emit player-attributed
   // BLOCK_DESTROY before removeBlock mutates the world state.
   if (!destroyState.isAir()) {
@@ -554,7 +576,7 @@ bool Session::tryDestroyBlock(Pos targetPos) {
         (!held.empty() &&
          held.isCorrectToolForDrops(destroyState,
                                     world_ ? &world_->tagBundle() : nullptr));
-    if (canHarvest) {
+    if (canHarvest && !isDoublePlant) {
       BlockLootOptions opts;
       opts.tool = &held;
       opts.breaker = playerEntity_.get();
@@ -914,12 +936,12 @@ void Session::useItemOn(Reader &in) {
     };
     useCtx.selectedHotbarSlot = selectedSlot_;
     useCtx.getHotbarSlot = [this](int slot) -> ItemStack {
-      if (slot < 0 || slot > 8)
+      if ((slot < 0 || slot > 8) && slot != 40)
         return {};
       return inventory_[slot];
     };
     useCtx.setHotbarSlot = [this](int slot, ItemStack stack) {
-      if (slot < 0 || slot > 8)
+      if ((slot < 0 || slot > 8) && slot != 40)
         return;
       setSlot(slot, std::move(stack));
     };
@@ -965,11 +987,13 @@ void Session::useItemOn(Reader &in) {
         if (afterOffhand != inventory_[40])
           setSlot(40, afterOffhand);
       }
+    } else if (old.block().isCauldron()) {
+      usedItemOn =
+          cauldronUseItemOnHand(*world_, clicked, old, useCtx, hand == 1);
     } else {
       usedItemOn = old.block().useItemOn(*world_, clicked, old, useCtx);
     }
-    if (usedItemOn &&
-        (consumeHeld || consumeCount > 0 || old.is(Blocks::COMPOSTER)) &&
+    if (usedItemOn && (consumeHeld || consumeCount > 0) &&
         !creativeMode && !held.empty()) {
       const int deduct = consumeCount > 0 ? consumeCount : 1;
       ItemStack nextHeld = held;
@@ -1016,6 +1040,11 @@ void Session::useItemOn(Reader &in) {
          oldBeType == BlockEntityType::TestBlock ||
          oldBeType == BlockEntityType::TestInstanceBlock) &&
         !canUseGameMasterBlocks()) {
+      callUseWithoutItem = false;
+    }
+    if (callUseWithoutItem && !mayBuildHere &&
+        (old.is(Blocks::REDSTONE_WIRE) || old.is(Blocks::REPEATER) ||
+         old.is(Blocks::COMPARATOR))) {
       callUseWithoutItem = false;
     }
     std::shared_ptr<SignBlockEntity> signBeforeUse;

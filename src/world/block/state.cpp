@@ -816,13 +816,11 @@ namespace codec {
 
 nbt::Tag NbtCodec<BlockState>::encode(const BlockState &state) {
   nbt::Tag tag = nbt_util::compoundTag();
-  // 空气（含 cave_air/void_air 等 air-like 方块）与未绑定方块的默认状态一律规范化为
-  // minecraft:air，且不写 Properties——与迁移前实现逐字节一致。
-  const BlockState effective = state.isAir() ? airState() : state;
-  nbt_util::putTag(tag, "Name",
-                   nbt_util::strTag(state.isAir() ? "minecraft:air"
-                                                  : state.name()));
-  const auto props = effective.properties();
+  // 对应 26.1 `NbtUtils.writeBlockState`（`NbtUtils.java:160-165`）：
+  // 写出注册表中的真实方块名（保留 `minecraft:cave_air` / `minecraft:void_air`，
+  // 未绑定默认状态经 `state.block()` 回退到 `minecraft:air`），仅当属性表非空时写 Properties。
+  nbt_util::putTag(tag, "Name", nbt_util::strTag(state.name()));
+  const auto props = state.properties();
   if (!props.empty()) {
     nbt::Tag ptag = nbt_util::compoundTag();
     // 属性按 std::map 的键序写出（BlockState::properties() 的既有返回顺序）。
@@ -853,26 +851,24 @@ CodecResult<BlockState> NbtCodec<BlockState>::decode(const nbt::Tag &tag) {
   if (!block || !block->supported())
     return CodecResult<BlockState>::fail(CodecErrorCode::InvalidValue,
                                          "unknown or unsupported block name");
-  std::map<std::string, std::string> props;
+  const StateDefinition &def = block->stateDefinition();
+  std::uint32_t variant = block->defaultState().variant();
   if (const nbt::Tag *ptag = nbt_util::getField(tag, "Properties")) {
     if (!ptag->isCompound())
       return CodecResult<BlockState>::fail(
           CodecErrorCode::InvalidType,
           "block state Properties is not a compound");
+    // 对应 26.1 `NbtUtils.readBlockState` / `setValueHelper`（`NbtUtils.java:117-150`）：
+    // 从默认状态出发逐个应用合法属性，忽略未知属性名、非字符串值或非法枚举取值，
+    // 不因单个未知属性整批重置其余已识别属性。
     for (const auto &[key, value] : ptag->asCompound()) {
       if (!value.isString())
-        return CodecResult<BlockState>::fail(
-            CodecErrorCode::InvalidType,
-            "block state property value is not a string");
-      props.emplace(key, value.asString());
+        continue;
+      std::uint32_t nextVariant = variant;
+      if (def.with(variant, key, value.asStringView(), nextVariant))
+        variant = nextVariant;
     }
   }
-  std::uint32_t variant = 0;
-  // variantOf 拒绝不属于该方块 StateDefinition 的属性名或取值，绝不静默回退默认状态。
-  if (!block->stateDefinition().variantOf(props, variant))
-    return CodecResult<BlockState>::fail(
-        CodecErrorCode::InvalidValue,
-        "block state properties do not match the block state definition");
   return CodecResult<BlockState>::ok(
       BlockState::fromId(block->firstState() + variant));
 }

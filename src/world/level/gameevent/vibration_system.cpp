@@ -172,9 +172,17 @@ codec::CodecResult<EntityUuid> decodeUuid(const nbt::Tag &tag,
 void scheduleVibration(World &world, VibrationData &data, GameEventId event,
                        const GameEventContext &ctx, Vec3 origin, Vec3 dest) {
   const float dist = static_cast<float>((origin - dest).length());
-  data.selectionStrategy.addCandidate(
-      VibrationInfo::fromEntity(event, dist, origin, ctx.sourceEntity),
-      world.gameTime());
+  VibrationInfo info =
+      VibrationInfo::fromEntity(event, dist, origin, ctx.sourceEntity);
+  if (!info.projectileOwnerUuid) {
+    if (const auto *proj = dynamic_cast<const Projectile *>(ctx.sourceEntity)) {
+      if (Entity *owner = proj->getOwner(world);
+          owner && owner->uuid != entity_codec::EntityUuid{}) {
+        info.projectileOwnerUuid = owner->uuid;
+      }
+    }
+  }
+  data.selectionStrategy.addCandidate(std::move(info), world.gameTime());
 }
 
 } // namespace
@@ -260,6 +268,9 @@ int vibrationRedstoneStrengthForDistance(float distance,
 bool isVibrationValid(const World &world, GameEventId event,
                       const GameEventContext &ctx,
                       GameEventTag listenableTag) {
+  // TODO(S3A-R-P1-10): query datapack-loaded `tags/game_event` from
+  // `world.tagBundle()` once `WorldTagBundle` supports game_event tags
+  // (`VibrationSystem.java:380-419`).
   if (!gameEventHasTag(event, listenableTag))
     return false;
 

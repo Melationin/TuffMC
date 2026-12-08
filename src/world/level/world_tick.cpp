@@ -478,9 +478,12 @@ void World::tickChunks() {
       for (const TickingChunkEntry &entry : randomTickChunkScratch_) {
         if (!entry.chunk || !entry.chunk->loaded)
           continue;
+        const Pos chunkOrigin{entry.x * 16, minY_, entry.z * 16};
+        if (observers_->blockTickPositionReady &&
+            !observers_->blockTickPositionReady(chunkOrigin))
+          continue;
         if (!observers_->entityTickPositionReady ||
-            observers_->entityTickPositionReady(
-                Pos{entry.x * 16, minY_, entry.z * 16})) {
+            observers_->entityTickPositionReady(chunkOrigin)) {
           if (random.nextInt(100000) == 0) {
             tickThunderAtChunk(entry.x, entry.z);
           }
@@ -489,7 +492,9 @@ void World::tickChunks() {
     }
     if (rules.randomTickSpeed > 0 && !loadedChunksSorted_.empty()) {
       // 对应 `ServerChunkCache.tickChunks` ->
-      // `chunkMap.forEachBlockTickingChunk(chunk -> level.tickChunk(chunk, tickSpeed))`：
+      // `chunkMap.forEachBlockTickingChunk(chunk -> level.tickChunk(chunk, tickSpeed))`
+      // （`ChunkMap.java:945-955` 遍历 `distanceManager.forEachEntityTickingChunk`
+      // 且要求 `holder.getTickingChunk() != null`）：
       // 逐区块依次执行降水（iceandsnow）与该区块的全部随机方块/流体刻（tickBlocks）。
       tickRandomTickingChunks();
     }

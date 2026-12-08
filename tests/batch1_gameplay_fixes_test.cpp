@@ -373,18 +373,24 @@ void testBlockTickingVsEntityTickingBoundary() {
 
   int chunk0Snow = 0;
   int chunk1Snow = 0;
+  int chunk2Snow = 0;
   for (int x = 0; x < 16; ++x) {
     for (int z = 0; z < 16; ++z) {
       if (world.getBlock({x, 64, z}).is(Blocks::SNOW))
         ++chunk0Snow;
       if (world.getBlock({16 + x, 64, z}).is(Blocks::SNOW))
         ++chunk1Snow;
+      if (world.getBlock({32 + x, 64, z}).is(Blocks::SNOW))
+        ++chunk2Snow;
     }
   }
   require(chunk0Snow == 0, "non-BlockTicking chunk (0,0) gets no precipitation");
-  require(chunk1Snow > 0, "BlockTicking-only chunk (1,0) gets precipitation");
+  require(chunk1Snow == 0,
+          "BlockTicking-only chunk (1,0) gets no precipitation (Java 26.1 requires EntityTicking, S3A-R-P0-1)");
+  require(chunk2Snow > 0, "EntityTicking chunk (2,0) gets precipitation");
 
-  // 3b. Random block ticks run on BlockTicking (level <= 32) even when EntityTicking is false.
+  // 3b. Random block ticks require EntityTicking (level <= 31) in Java 26.1
+  // (ChunkMap.forEachBlockTickingChunk -> DistanceManager.forEachEntityTickingChunk).
   World rtWorld;
   buildFloor(rtWorld, 0, 1, 0, 0, Blocks::STONE.defaultState());
   rtWorld.setBlock({1, 64, 1}, Blocks::ICE.defaultState(), 3);
@@ -399,15 +405,25 @@ void testBlockTickingVsEntityTickingBoundary() {
   require(rtWorld.diagnostics().randomTickStats.chunksVisited == 0,
           "non-BlockTicking chunks skip random block ticks");
 
-  // Next: only chunk (1,0) is BlockTicking (EntityTicking still false) -> 1 chunk visited per tick.
+  // Next: chunk (1,0) is BlockTicking-only (EntityTicking false) -> 0 chunks visited.
   rtWorld.observers().blockTickPositionReady = [](Pos p) {
     return (p.x >> 4) == 1 && (p.z >> 4) == 0;
   };
   rtWorld.diagnostics().randomTickStats.reset();
   for (int i = 0; i < 4; ++i)
     rtWorld.tick();
+  require(rtWorld.diagnostics().randomTickStats.chunksVisited == 0,
+          "BlockTicking-only chunk (1,0) skips random block ticks when EntityTicking is false");
+
+  // Finally: chunk (1,0) is both BlockTicking and EntityTicking -> 1 chunk visited per tick.
+  rtWorld.observers().entityTickPositionReady = [](Pos p) {
+    return (p.x >> 4) == 1 && (p.z >> 4) == 0;
+  };
+  rtWorld.diagnostics().randomTickStats.reset();
+  for (int i = 0; i < 4; ++i)
+    rtWorld.tick();
   require(rtWorld.diagnostics().randomTickStats.chunksVisited == 4,
-          "BlockTicking-only chunk (1,0) executes random block ticks even without EntityTicking");
+          "EntityTicking chunk (1,0) executes random block ticks");
 
   // 3c. Thunder still requires EntityTicking (level <= 31), skipped on BlockTicking-only chunk (1,0).
   World thunderWorld;

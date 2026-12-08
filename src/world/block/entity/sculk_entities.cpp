@@ -149,10 +149,218 @@ bool sculkVeinHasAnyFace(const BlockState &state) noexcept {
   return sculkVeinFaceMask(state) != 0;
 }
 
+struct FaceRect {
+  double a = 0.0;
+  double b = 0.0;
+  double c = 0.0;
+  double d = 0.0;
+};
+
+bool isShapeFaceFull(const VoxelShape &shape, Direction dir) {
+  if (shape.empty())
+    return false;
+  if (shape.size() == 1) {
+    const auto &b = shape.front();
+    switch (dir) {
+    case Direction::Down:
+      return b.y0 <= 0.0 && b.y1 > 0.0 && b.x0 <= 0.0 && b.z0 <= 0.0 &&
+             b.x1 >= 16.0 && b.z1 >= 16.0;
+    case Direction::Up:
+      return b.y0 < 16.0 && b.y1 >= 16.0 && b.x0 <= 0.0 && b.z0 <= 0.0 &&
+             b.x1 >= 16.0 && b.z1 >= 16.0;
+    case Direction::North:
+      return b.z0 <= 0.0 && b.z1 > 0.0 && b.x0 <= 0.0 && b.y0 <= 0.0 &&
+             b.x1 >= 16.0 && b.y1 >= 16.0;
+    case Direction::South:
+      return b.z0 < 16.0 && b.z1 >= 16.0 && b.x0 <= 0.0 && b.y0 <= 0.0 &&
+             b.x1 >= 16.0 && b.y1 >= 16.0;
+    case Direction::West:
+      return b.x0 <= 0.0 && b.x1 > 0.0 && b.z0 <= 0.0 && b.y0 <= 0.0 &&
+             b.z1 >= 16.0 && b.y1 >= 16.0;
+    case Direction::East:
+      return b.x0 < 16.0 && b.x1 >= 16.0 && b.z0 <= 0.0 && b.y0 <= 0.0 &&
+             b.z1 >= 16.0 && b.y1 >= 16.0;
+    }
+    return false;
+  }
+
+  std::vector<FaceRect> rects;
+  rects.reserve(shape.size());
+  for (const auto &b : shape) {
+    switch (dir) {
+    case Direction::Down:
+      if (b.y0 <= 0.0 && b.y1 > 0.0)
+        rects.push_back({b.x0, b.z0, b.x1, b.z1});
+      break;
+    case Direction::Up:
+      if (b.y0 < 16.0 && b.y1 >= 16.0)
+        rects.push_back({b.x0, b.z0, b.x1, b.z1});
+      break;
+    case Direction::North:
+      if (b.z0 <= 0.0 && b.z1 > 0.0)
+        rects.push_back({b.x0, b.y0, b.x1, b.y1});
+      break;
+    case Direction::South:
+      if (b.z0 < 16.0 && b.z1 >= 16.0)
+        rects.push_back({b.x0, b.y0, b.x1, b.y1});
+      break;
+    case Direction::West:
+      if (b.x0 <= 0.0 && b.x1 > 0.0)
+        rects.push_back({b.z0, b.y0, b.z1, b.y1});
+      break;
+    case Direction::East:
+      if (b.x0 < 16.0 && b.x1 >= 16.0)
+        rects.push_back({b.z0, b.y0, b.z1, b.y1});
+      break;
+    }
+  }
+  if (rects.empty())
+    return false;
+  std::vector<double> xs{0.0, 16.0};
+  std::vector<double> ys{0.0, 16.0};
+  for (const auto &r : rects) {
+    xs.push_back(std::clamp(r.a, 0.0, 16.0));
+    xs.push_back(std::clamp(r.c, 0.0, 16.0));
+    ys.push_back(std::clamp(r.b, 0.0, 16.0));
+    ys.push_back(std::clamp(r.d, 0.0, 16.0));
+  }
+  std::sort(xs.begin(), xs.end());
+  std::sort(ys.begin(), ys.end());
+  for (std::size_t i = 1; i < xs.size(); ++i) {
+    for (std::size_t j = 1; j < ys.size(); ++j) {
+      if (xs[i] == xs[i - 1] || ys[j] == ys[j - 1])
+        continue;
+      const double x = (xs[i] + xs[i - 1]) * 0.5;
+      const double y = (ys[j] + ys[j - 1]) * 0.5;
+      bool covered = false;
+      for (const auto &r : rects) {
+        if (x >= r.a && x <= r.c && y >= r.b && y <= r.d) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered)
+        return false;
+    }
+  }
+  return true;
+}
+
+void subtractShapeBox(std::vector<ShapeBox> &boxes, const ShapeBox &cut) {
+  constexpr double kEps = 1.0e-7;
+  std::vector<ShapeBox> next;
+  next.reserve(boxes.size());
+  for (ShapeBox a : boxes) {
+    if (a.x1 <= cut.x0 + kEps || a.x0 >= cut.x1 - kEps ||
+        a.y1 <= cut.y0 + kEps || a.y0 >= cut.y1 - kEps ||
+        a.z1 <= cut.z0 + kEps || a.z0 >= cut.z1 - kEps) {
+      next.push_back(a);
+      continue;
+    }
+    if (a.x0 < cut.x0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, cut.x0, a.y1, a.z1});
+      a.x0 = cut.x0;
+    }
+    if (a.x1 > cut.x1 + kEps) {
+      next.push_back({cut.x1, a.y0, a.z0, a.x1, a.y1, a.z1});
+      a.x1 = cut.x1;
+    }
+    if (a.y0 < cut.y0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, a.x1, cut.y0, a.z1});
+      a.y0 = cut.y0;
+    }
+    if (a.y1 > cut.y1 + kEps) {
+      next.push_back({a.x0, cut.y1, a.z0, a.x1, a.y1, a.z1});
+      a.y1 = cut.y1;
+    }
+    if (a.z0 < cut.z0 - kEps) {
+      next.push_back({a.x0, a.y0, a.z0, a.x1, a.y1, cut.z0});
+      a.z0 = cut.z0;
+    }
+    if (a.z1 > cut.z1 + kEps) {
+      next.push_back({a.x0, a.y0, cut.z1, a.x1, a.y1, a.z1});
+    }
+  }
+  boxes = std::move(next);
+}
+
+// Matches Block.pushEntitiesUp (Block.java:153-165):
+// computes offsetShape = (newShape \ oldShape) moved to pos, then displaces
+// colliding non-spectator entities upward by 1.0 + collideY(bb.move(0,1,0), -1.0).
+void pushEntitiesUp(const BlockState &oldState, const BlockState &newState,
+                    World &world, Pos pos) {
+  const VoxelShape oldShape = collisionShape(world, pos, oldState);
+  const VoxelShape newShape = collisionShape(world, pos, newState);
+  if (newShape.empty())
+    return;
+
+  std::vector<ShapeBox> diff(newShape.begin(), newShape.end());
+  for (const ShapeBox &cut : oldShape)
+    subtractShapeBox(diff, cut);
+  if (diff.empty())
+    return;
+
+  std::vector<Aabb> offsetBoxes;
+  offsetBoxes.reserve(diff.size());
+  Aabb bounds{};
+  bool first = true;
+  for (const ShapeBox &b : diff) {
+    const Aabb wb{static_cast<double>(pos.x) + b.x0 / 16.0,
+                  static_cast<double>(pos.y) + b.y0 / 16.0,
+                  static_cast<double>(pos.z) + b.z0 / 16.0,
+                  static_cast<double>(pos.x) + b.x1 / 16.0,
+                  static_cast<double>(pos.y) + b.y1 / 16.0,
+                  static_cast<double>(pos.z) + b.z1 / 16.0};
+    offsetBoxes.push_back(wb);
+    if (first) {
+      bounds = wb;
+      first = false;
+    } else {
+      bounds.minX = std::min(bounds.minX, wb.minX);
+      bounds.minY = std::min(bounds.minY, wb.minY);
+      bounds.minZ = std::min(bounds.minZ, wb.minZ);
+      bounds.maxX = std::max(bounds.maxX, wb.maxX);
+      bounds.maxY = std::max(bounds.maxY, wb.maxY);
+      bounds.maxZ = std::max(bounds.maxZ, wb.maxZ);
+    }
+  }
+
+  constexpr double kEps = 1.0e-7;
+  for (Entity *entity : world.entitiesIn(bounds)) {
+    if (!entity || entity->isRemoved() || entity->isSpectator())
+      continue;
+    const Aabb entityBox = entity->boundingBox();
+    if (!entityBox.intersects(bounds))
+      continue;
+    const Aabb moving = entityBox.move(0.0, 1.0, 0.0);
+    double offset = -1.0;
+    for (const Aabb &box : offsetBoxes) {
+      if (moving.maxX - kEps > box.minX && moving.minX + kEps < box.maxX &&
+          moving.maxZ - kEps > box.minZ && moving.minZ + kEps < box.maxZ &&
+          box.maxY <= moving.minY + kEps) {
+        const double newDist = box.maxY - moving.minY;
+        if (newDist <= kEps)
+          offset = std::max(offset, newDist);
+      }
+    }
+    const double dy = 1.0 + offset;
+    if (dy != 0.0) {
+      const Vec3 prev = entity->position;
+      entity->setPos(prev.x, prev.y + dy, prev.z);
+      world.synchronizeEntityAfterMove(*entity, prev);
+    }
+  }
+}
+
 bool canAttachVeinTo(World &world, Direction dirToNeighbour, Pos neighbourPos,
                      const BlockState &neighbourState) {
-  return faceSturdy(world, neighbourPos, neighbourState,
-                    opposite(dirToNeighbour), SupportType::Full);
+  // Matches MultifaceBlock.canAttachTo (MultifaceBlock.java:259-264):
+  // Block.isFaceFull(getBlockSupportShape) || Block.isFaceFull(getCollisionShape).
+  const Direction face = opposite(dirToNeighbour);
+  if (faceSturdy(world, neighbourPos, neighbourState, face, SupportType::Full))
+    return true;
+  return isShapeFaceFull(collisionShape(world, neighbourPos, neighbourState),
+                         face);
 }
 
 enum class SpreadType : std::uint8_t {
@@ -372,6 +580,7 @@ bool sculkVeinAttemptPlaceSculk(World &world, Pos pos, Random &random,
 
     const BlockState defaultSculk = Blocks::SCULK.defaultState();
     world.setBlock(supportPos, defaultSculk, 3);
+    pushEntitiesUp(supportState, defaultSculk, world, supportPos);
     world.playSound("minecraft:block.sculk.spread", SoundSource::Blocks,
                     supportPos, 1.0f, 1.0f);
     spreadSculkVeinAll(world, supportPos, defaultSculk, false);
@@ -620,10 +829,12 @@ void updateCursorStep(SculkChargeCursor &cursor, World &world, Pos originPos,
       }
     }
     currentState = world.getBlock(cursor.pos);
-    kind = classifySculkKind(currentState);
   }
 
-  if (kind != SculkKind::Default)
+  // Matches SculkSpreader.ChargeCursor.update (SculkSpreader.java:287-295):
+  // facings comes from the destination `currentState`, while decayDelay uses
+  // `sculkBehaviour` (`kind`) from the source block the cursor left.
+  if (classifySculkKind(currentState) != SculkKind::Default)
     cursor.facingsMask = sculkVeinFaceMask(currentState);
 
   cursor.decayDelay =
@@ -657,7 +868,7 @@ bool sculkSensorCanReceive(World &world, Pos sourcePos, GameEventId event,
 }
 
 void sculkSensorOnReceive(World &world, Pos, GameEventId event,
-                          Entity *sourceEntity, Entity *,
+                          Entity *sourceEntity, Entity *projectileOwner,
                           float receivingDistance, void *ud) {
   auto *be = static_cast<SculkSensorBlockEntity *>(ud);
   const BlockState state = world.getBlock(be->pos);
@@ -669,7 +880,11 @@ void sculkSensorOnReceive(World &world, Pos, GameEventId event,
   const int radius = be->isCalibrated() ? 16 : 8;
   const int calculatedPower =
       vibrationRedstoneStrengthForDistance(receivingDistance, radius);
-  activateSculkSensor(world, be->pos, state, sourceEntity, calculatedPower,
+  // Preserve projectile owner attribution when a projectile (e.g., snowball)
+  // was discarded before its vibration arrived at the sensor, so downstream
+  // listeners (shrieker / amethyst resonator) still resolve the thrower.
+  Entity *activationSource = sourceEntity ? sourceEntity : projectileOwner;
+  activateSculkSensor(world, be->pos, state, activationSource, calculatedPower,
                       freq);
 }
 

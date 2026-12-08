@@ -225,8 +225,15 @@ void tallSeagrassSetPlacedBy(World &world, Pos pos, const BlockState &) {
 }
 
 void tallSeagrassPlayerWillDestroy(World &world, Pos pos,
-                                   const BlockState &state, bool creative) {
-  if (!creative || state.getView("half", "lower") != "upper")
+                                   const BlockState &state, bool creative,
+                                   const ItemStack &tool) {
+  if (!creative) {
+    BlockLootOptions opts;
+    opts.tool = &tool;
+    world.dropBlockLoot(pos, state, opts);
+    return;
+  }
+  if (state.getView("half", "lower") != "upper")
     return;
   const Pos bottomPos = pos.relative(Direction::Down);
   const BlockState bottomState = world.getBlock(bottomPos);
@@ -601,7 +608,7 @@ bool cactusCanSurviveWorld(World &world, Pos pos) {
   for (Direction d : detail::kHorizontalDirections) {
     const BlockState neighbor = world.getBlock(pos.relative(d));
     if (blocksMotion(neighbor) ||
-        fluidStateOf(neighbor).getType().is(Fluids::lava()))
+        fluidHasTag(fluidStateOf(neighbor).getType(), FluidTag::Lava))
       return false;
   }
   const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
@@ -948,7 +955,8 @@ bool cactusCanSurviveRandom(RandomTickAccess &level, Pos pos) {
   for (Direction d : detail::kHorizontalDirections) {
     const Pos nPos = pos.relative(d);
     const BlockState n = level.getBlock(nPos);
-    if (blocksMotion(n) || fluidStateOf(n).getType().is(Fluids::lava()))
+    if (blocksMotion(n) ||
+        fluidHasTag(fluidStateOf(n).getType(), FluidTag::Lava))
       return false;
   }
   const BlockState below = level.getBlock(pos.relative(Direction::Down));

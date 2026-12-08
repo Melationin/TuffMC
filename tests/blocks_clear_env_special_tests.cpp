@@ -1145,6 +1145,245 @@ void testS3P2EnvSpecialParity() {
   std::printf("  [PASS] testS3P2EnvSpecialParity\n");
 }
 
+void testBatchR1Worker2EnvSpecialParity() {
+  // S3A-R-P0-5: Comparator binds updateShape.
+  assert(Blocks::COMPARATOR.behaviours().updateShape != nullptr);
+
+  // S3A-R-P1-3: Adventure players (!mayBuild) cannot toggle wire, repeater, or comparator.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos wirePos{2, 64, 2};
+    const Pos repPos{4, 64, 2};
+    const Pos cmpPos{6, 64, 2};
+    world.rawSetBlock({2, 63, 2}, Blocks::STONE.defaultState());
+    world.rawSetBlock({4, 63, 2}, Blocks::STONE.defaultState());
+    world.rawSetBlock({6, 63, 2}, Blocks::STONE.defaultState());
+    world.rawSetBlock(wirePos, Blocks::REDSTONE_WIRE.defaultState());
+    world.rawSetBlock(repPos, Blocks::REPEATER.defaultState());
+    world.rawSetBlock(cmpPos, Blocks::COMPARATOR.defaultState());
+
+    auto adv = std::make_shared<ServerPlayer>(world, Vec3{4.5, 65.0, 4.5}, "Adv");
+    adv->creative = false;
+    adv->adventure = true;
+    adv->mayBuild = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.sourceEntity = adv.get();
+
+    const BlockState wireBefore = world.getBlock(wirePos);
+    const BlockState repBefore = world.getBlock(repPos);
+    const BlockState cmpBefore = world.getBlock(cmpPos);
+    const bool wireAdv =
+        Blocks::REDSTONE_WIRE.useWithoutItem(world, wirePos, wireBefore, ctx);
+    const bool repAdv =
+        Blocks::REPEATER.useWithoutItem(world, repPos, repBefore, ctx);
+    const bool cmpAdv =
+        Blocks::COMPARATOR.useWithoutItem(world, cmpPos, cmpBefore, ctx);
+    assert(!wireAdv && !repAdv && !cmpAdv);
+    assert(world.getBlock(wirePos) == wireBefore);
+    assert(world.getBlock(repPos) == repBefore);
+    assert(world.getBlock(cmpPos) == cmpBefore);
+
+    adv->mayBuild = true;
+    const bool wireOk =
+        Blocks::REDSTONE_WIRE.useWithoutItem(world, wirePos, wireBefore, ctx);
+    const bool repOk =
+        Blocks::REPEATER.useWithoutItem(world, repPos, repBefore, ctx);
+    const bool cmpOk =
+        Blocks::COMPARATOR.useWithoutItem(world, cmpPos, cmpBefore, ctx);
+    assert(wireOk && repOk && cmpOk);
+    assert(world.getBlock(repPos).getView("delay") == "2");
+    assert(world.getBlock(cmpPos).getView("mode") == "subtract");
+    (void)wireAdv;
+    (void)repAdv;
+    (void)cmpAdv;
+    (void)wireOk;
+    (void)repOk;
+    (void)cmpOk;
+  }
+
+  // S3B-P1-21: 4-bite cake (X in [9,15]) blocks BOTH dripstone scheduling and cauldronTick.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos waterPos{10, 69, 10};
+    const Pos rootPos{10, 68, 10};
+    const Pos tipPos{10, 67, 10};
+    const Pos cakePos{10, 66, 10};
+    const Pos cauldPos{10, 64, 10};
+    world.rawSetBlock(waterPos, Blocks::WATER.defaultState());
+    world.rawSetBlock(rootPos, Blocks::DRIPSTONE_BLOCK.defaultState());
+    world.rawSetBlock(tipPos, Blocks::POINTED_DRIPSTONE.defaultState()
+                                  .with("vertical_direction", "down")
+                                  .with("thickness", "tip"));
+    world.rawSetBlock(cakePos, Blocks::CAKE.defaultState().with("bites", "4"));
+    world.rawSetBlock(cauldPos, Blocks::CAULDRON.defaultState());
+
+    world.rules.randomTickSpeed = 4096;
+    world.random.setSeed(17);
+    for (int t = 0; t < 30; ++t) {
+      world.tick();
+      assert(!world.hasScheduledTick(cauldPos, Blocks::CAULDRON));
+    }
+    Blocks::CAULDRON.tick(world, cauldPos, world.getBlock(cauldPos), world.random);
+    assert(world.getBlock(cauldPos).is(Blocks::CAULDRON));
+
+    // Removing the cake lets scheduling and execution succeed.
+    world.rawSetBlock(cakePos, Blocks::AIR.defaultState());
+    bool scheduled = false;
+    for (int t = 0; t < 80 && !scheduled; ++t) {
+      world.tick();
+      scheduled = world.hasScheduledTick(cauldPos, Blocks::CAULDRON);
+    }
+    assert(scheduled);
+    (void)scheduled;
+  }
+
+  // S3B-P1-23: Snow layer survives on leaves (full collision top face),
+  // respects CANNOT_SUPPORT_SNOW_LAYER / SUPPORT_OVERRIDE_SNOW_LAYER.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos base{14, 64, 14};
+    const Pos snowPos{14, 65, 14};
+    const BlockState snow1 = Blocks::SNOW.defaultState();
+
+    world.rawSetBlock(base, Blocks::OAK_LEAVES.defaultState());
+    assert(Blocks::SNOW.canSurvive(world, snowPos, snow1));
+    world.setBlock(snowPos, snow1, 3);
+    assert(world.getBlock(snowPos).is(Blocks::SNOW));
+
+    world.rawSetBlock(base, Blocks::ICE.defaultState());
+    assert(!Blocks::SNOW.canSurvive(world, snowPos, snow1));
+    world.rawSetBlock(base, Blocks::BARRIER.defaultState());
+    assert(!Blocks::SNOW.canSurvive(world, snowPos, snow1));
+
+    world.rawSetBlock(base, Blocks::HONEY_BLOCK.defaultState());
+    assert(Blocks::SNOW.canSurvive(world, snowPos, snow1));
+    world.rawSetBlock(base, Blocks::SOUL_SAND.defaultState());
+    assert(Blocks::SNOW.canSurvive(world, snowPos, snow1));
+    world.rawSetBlock(base, Blocks::SNOW.defaultState().with("layers", "8"));
+    assert(Blocks::SNOW.canSurvive(world, snowPos, snow1));
+  }
+
+  // S3B-P1-25: Offhand single glass bottle on water cauldron replaces offhand
+  // slot 40 directly even when main hand is empty and inventory is full.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos cauldPos{18, 64, 18};
+    world.rawSetBlock(cauldPos, Blocks::WATER_CAULDRON.defaultState().with("level", "3"));
+
+    std::array<ItemStack, 41> inv{};
+    inv[40] = itemStack("minecraft:glass_bottle", 1);
+    bool consumeHeld = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.selectedHotbarSlot = 0;
+    ctx.heldItem = &inv[40];
+    ctx.consumeHeldItem = &consumeHeld;
+    ctx.getHotbarSlot = [&](int slot) -> ItemStack {
+      return ((slot >= 0 && slot <= 8) || slot == 40) ? inv[slot] : ItemStack{};
+    };
+    ctx.setHotbarSlot = [&](int slot, ItemStack stack) {
+      if ((slot >= 0 && slot <= 8) || slot == 40)
+        inv[slot] = std::move(stack);
+    };
+    ctx.giveItem = [](const ItemStack &) { return false; }; // full inventory
+
+    const bool used = cauldronUseItemOnHand(
+        world, cauldPos, world.getBlock(cauldPos), ctx, true);
+    assert(used);
+    assert(!consumeHeld);
+    assert(inv[0].empty());
+    assert(inv[40].id() == "minecraft:potion" && potionIsWaterOnly(inv[40]));
+    assert(world.getBlock(cauldPos).getView("level") == "2");
+    int droppedItems = 0;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:item")
+        ++droppedItems;
+    }
+    assert(droppedItems == 0);
+    (void)used;
+    (void)droppedItems;
+  }
+
+  // S3B-P1-26: Level-7 composter consumes interaction without requesting held
+  // item consumption; level < 7 requests consumption.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos compPos{22, 64, 22};
+    const ItemStack hay = itemStack("minecraft:hay_block", 4);
+
+    world.rawSetBlock(compPos, Blocks::COMPOSTER.defaultState().with("level", "7"));
+    bool consumeHeld = false;
+    BlockUseContext ctx;
+    ctx.creative = false;
+    ctx.heldItem = &hay;
+    ctx.consumeHeldItem = &consumeHeld;
+    const bool usedLv7 =
+        Blocks::COMPOSTER.useItemOn(world, compPos, world.getBlock(compPos), ctx);
+    assert(usedLv7);
+    assert(!consumeHeld);
+    assert(world.getBlock(compPos).getView("level") == "7");
+
+    world.rawSetBlock(compPos, Blocks::COMPOSTER.defaultState().with("level", "0"));
+    consumeHeld = false;
+    const bool usedLv0 =
+        Blocks::COMPOSTER.useItemOn(world, compPos, world.getBlock(compPos), ctx);
+    assert(usedLv0);
+    assert(consumeHeld);
+    (void)usedLv7;
+    (void)usedLv0;
+  }
+
+  // S3B-P1-28: Falling scaffolding waterlogs only in exact Fluids::water()
+  // (source), NOT flowing water.
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    const Pos floor1{26, 63, 26};
+    const Pos land1{26, 64, 26};
+    world.rawSetBlock(floor1, Blocks::STONE.defaultState());
+    world.rawSetBlock(land1, Blocks::WATER.defaultState().with("level", "1"));
+    auto fbFlow = std::make_shared<FallingBlockEntity>(
+        world, Vec3{26.5, 64.0, 26.5}, Blocks::SCAFFOLDING.defaultState());
+    fbFlow->onGround = true;
+    world.addEntity(fbFlow);
+    world.tick();
+    assert(world.getBlock(land1).is(Blocks::SCAFFOLDING));
+    assert(world.getBlock(land1).getView("waterlogged") == "false");
+
+    const Pos floor2{28, 63, 26};
+    const Pos land2{28, 64, 26};
+    world.rawSetBlock(floor2, Blocks::STONE.defaultState());
+    world.rawSetBlock(land2, Blocks::WATER.defaultState());
+    auto fbSrc = std::make_shared<FallingBlockEntity>(
+        world, Vec3{28.5, 64.0, 26.5}, Blocks::SCAFFOLDING.defaultState());
+    fbSrc->onGround = true;
+    world.addEntity(fbSrc);
+    world.tick();
+    assert(world.getBlock(land2).is(Blocks::SCAFFOLDING));
+    assert(world.getBlock(land2).getView("waterlogged") == "true");
+  }
+
+  // S3C-P1-25 (bed part): Bed bounce suppression checks isShiftKeyDown(),
+  // NOT Pose::Crouching / isDiscrete().
+  {
+    World world = makeLoadedWorld(0, 1, 0, 1);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{30.5, 65.0, 30.5}, "Bed");
+    player->setPose(Pose::Crouching);
+    player->setShiftKeyDown(false);
+    assert(player->isDiscrete());
+    player->deltaMovement = {0.0, -1.0, 0.0};
+    Blocks::RED_BED.updateEntityMovementAfterFallOn(world, *player);
+    assert(player->deltaMovement.y > 0.6);
+
+    player->setShiftKeyDown(true);
+    player->deltaMovement = {0.0, -1.0, 0.0};
+    Blocks::RED_BED.updateEntityMovementAfterFallOn(world, *player);
+    assert(player->deltaMovement.y == 0.0);
+  }
+
+  std::printf("  [PASS] testBatchR1Worker2EnvSpecialParity\n");
+}
+
 } // namespace
 
 int main() {
@@ -1157,6 +1396,7 @@ int main() {
   testMiscSpecialBlocks();
   testS3P1EnvSpecialParity();
   testS3P2EnvSpecialParity();
+  testBatchR1Worker2EnvSpecialParity();
   std::printf("All blocks_clear_env_special_tests passed.\n");
   return 0;
 }

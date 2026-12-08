@@ -686,6 +686,10 @@ void fluidSpread(World &world, Pos pos, const BlockState &blockState,
 // replaced, which is the caller's signal to stop spreading. The block-side
 // callers (onPlace / neighborChanged) arrive with F-5; this is the rule itself.
 bool liquidShouldSpreadLiquid(World &world, Pos pos, const BlockState &state) {
+  // TODO(S3A-R-P1-5): `WorldTagBundle` does not yet load datapack `tags/fluid`
+  // registries (`TagLoader.java:147-162`), so `fluidHasTag` currently checks
+  // fixed vanilla `#minecraft:lava` / `#minecraft:water` membership instead of
+  // world-loaded fluid tags (`LiquidBlock.java:213-229`).
   const FluidState fluid = fluidStateOf(state);
   if (!fluidHasTag(fluid.getType(), FluidTag::Lava))
     return true;

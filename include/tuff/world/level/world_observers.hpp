@@ -88,6 +88,9 @@ struct WorldObservers {
   std::function<std::int64_t(int chunkX, int chunkZ)> enderPearlTicketObserver;
   // 钩子为空时保持旧版离线测试行为；在线模式下由 `WorldChunkManager` 安装基于票据缓存的位置就绪谓词。
   std::function<bool(Pos)> blockTickPositionReady;
+  // 对应 `ServerLevel.shouldTickBlocksAt` -> `DistanceManager.inBlockTickingRange`：
+  // 仅判定区块模拟等级 `<= BlockTickingLevel (32)`，不等待实体数据或周围邻块环，供 `World::runEvents` 使用。
+  std::function<bool(Pos)> blockEventPositionReady;
   std::function<bool(Pos)> entityTickPositionReady;
   // 可选测试/观测钩子：在移动活塞实体完成推进并被移除后触发。
   std::function<void(World &, Pos)> pistonCompletionObserver;

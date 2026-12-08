@@ -1106,4 +1106,7 @@ inline bool isAnvilBlock(const BlockState &state) {
          state.is(Blocks::DAMAGED_ANVIL);
 }
 std::optional<BlockState> damageAnvilState(const BlockState &state);
+// 炼药锅显式手部交互入口：支持主手与副手（槽位 40）原地替换单个容器（对齐 `CauldronInteractions` + `ItemUtils.createFilledResult`）。
+bool cauldronUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                           const BlockUseContext &ctx, bool isOffHand);
 } // namespace tuff

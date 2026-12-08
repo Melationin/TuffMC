@@ -145,7 +145,7 @@ void forwardEntityInside(World &world, Pos pos, const BlockState &state,
 
 // ---- stepOn ----
 void slimeBlockStepOn(World &, Pos, const BlockState &, Entity &entity) {
-  if (!entity.isDiscrete() && std::abs(entity.deltaMovement.y) < 0.1) {
+  if (!entity.isSteppingCarefully() && std::abs(entity.deltaMovement.y) < 0.1) {
     const double scale = 0.4 + std::abs(entity.deltaMovement.y) * 0.2;
     entity.deltaMovement.x *= scale;
     entity.deltaMovement.z *= scale;
@@ -491,7 +491,7 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::CACTUS) {
     e.entityInside = [](World &w, Pos, const BlockState &, Entity &ent,
                         InsideBlockEffectApplier &, bool) {
-      ent.hurt(w, DamageKind::Generic, 1.0f);
+      ent.hurt(w, DamageKind::Cactus, 1.0f);
     };
   } else if (&block == &Blocks::BUBBLE_COLUMN) {
     e.entityInside = &bubbleColumnEntityInside;
@@ -582,11 +582,11 @@ void bindEntityBlockBehaviours(Block &block) {
   // fallOn & updateEntityMovementAfterFallOn
   if (&block == &Blocks::SLIME_BLOCK) {
     e.fallOn = [](World &w, Pos, const BlockState &, Entity &ent, double d) {
-      if (!ent.isDiscrete())
+      if (!ent.isShiftKeyDown())
         ent.causeFallDamage(w, d, 0.0f, DamageKind::Fall);
     };
     e.updateEntityMovementAfterFallOn = [](World &, Entity &ent) {
-      if (ent.isDiscrete()) {
+      if (ent.isShiftKeyDown()) {
         ent.deltaMovement.y = 0.0;
       } else if (ent.deltaMovement.y < 0.0) {
         const double factor = ent.isLiving() ? 1.0 : 0.8;
@@ -679,8 +679,12 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (block.isCandle()) {
     e.onExplosionHit = &triggerOrDestroyExplosionHit<+[](World &w, Pos pos,
                                                           const BlockState &s) {
-      if (litOf(s))
-        w.setBlock(pos, s.with(PropertyKind::Lit, std::uint8_t{0}), 3);
+      if (litOf(s)) {
+        w.setBlock(pos, s.with(PropertyKind::Lit, std::uint8_t{0}), 11);
+        w.playSound("minecraft:block.candle.extinguish", SoundSource::Blocks,
+                    pos, 1.0f, 1.0f);
+        w.gameEvent(GameEventId::BlockChange, pos);
+      }
     }>;
   }
 

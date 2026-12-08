@@ -150,12 +150,10 @@ constexpr std::array<std::string_view, 5> kHopperNbtFields{
     "Items", "LootTable", "LootTableSeed", "TransferCooldown", "lock"};
 constexpr std::array<std::string_view, 1> kComparatorNbtFields{
     "OutputSignal"};
-constexpr std::array<std::string_view, 6> kBrewingStandNbtFields{
-    "Items", "LootTable", "LootTableSeed", "BrewTime", "Fuel", "lock"};
-constexpr std::array<std::string_view, 9> kFurnaceNbtFields{
+constexpr std::array<std::string_view, 4> kBrewingStandNbtFields{
+    "Items", "BrewTime", "Fuel", "lock"};
+constexpr std::array<std::string_view, 7> kFurnaceNbtFields{
     "Items",
-    "LootTable",
-    "LootTableSeed",
     "cooking_time_spent",
     "cooking_total_time",
     "lit_time_remaining",
@@ -411,7 +409,7 @@ void containerSaveAdditional(const BlockEntity &be, nbt::Tag &out) {
   const auto &c = static_cast<const ContainerBlockEntity &>(be);
   if (c.lockKey && !c.lockKey->isEnd())
     setCompoundField(out, "lock", *c.lockKey);
-  if (c.trySaveLootTable(out))
+  if (isRandomizableContainerBlockEntityType(be.type) && c.trySaveLootTable(out))
     return;
   nbt::Tag list = nbt::Tag::makeList(10);
   auto &elems = list.asList();
@@ -468,19 +466,21 @@ void containerLoadAdditional(BlockEntity &be, const nbt::Tag &in) {
     c.lockKey = *lock;
   for (int i = 0; i < c.containerSize(); ++i)
     c.removeItemNoUpdate(i);
-  if (c.tryLoadLootTable(in))
+  if (isRandomizableContainerBlockEntityType(be.type) && c.tryLoadLootTable(in))
     return;
   if (const nbt::Tag *items = in.get("Items"); items && items->isList()) {
     for (const nbt::Tag &entry : items->asList()) {
       if (!entry.isCompound())
         continue;
-      const nbt::Tag *slotTag = entry.get("Slot");
-      if (!slotTag || !slotTag->isInteger())
-        continue;
-      const int slot =
-          slotTag->isByte()
-              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
-              : static_cast<int>(slotTag->asNumber());
+      int slot = 0;
+      if (const nbt::Tag *slotTag = entry.get("Slot")) {
+        if (!slotTag->isInteger())
+          continue;
+        slot = slotTag->isByte()
+                   ? static_cast<int>(
+                         static_cast<std::uint8_t>(slotTag->asNumber()))
+                   : static_cast<int>(slotTag->asNumber());
+      }
       if (slot < 0 || slot >= c.containerSize())
         continue;
       if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
@@ -1951,18 +1951,17 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
                                     const ItemStack &held,
                                     const nbt::Tag *heldComps) {
   if (normKey == "minecraft:damage") {
-    const int baseMax = held.item() ? held.item()->maxDamage() : 0;
-    const bool hasDamageComp =
-        baseMax > 0 ||
-        (held.components && (held.components->damage > 0 ||
-                             held.components->maxDamage.has_value()));
-    if (!hasDamageComp)
+    if (!heldComps || !heldComps->isCompound())
       return false;
-    const int dmg = held.components ? held.components->damage : 0;
-    const int maxDmg =
-        (held.components && held.components->maxDamage.has_value())
-            ? *held.components->maxDamage
-            : baseMax;
+    const nbt::Tag *damageComp = heldComps->get("minecraft:damage");
+    if (!damageComp || !damageComp->isInteger())
+      return false;
+    const int dmg = static_cast<int>(damageComp->asNumber());
+    int maxDmg = 0;
+    if (const nbt::Tag *maxDmgComp = heldComps->get("minecraft:max_damage");
+        maxDmgComp && maxDmgComp->isInteger()) {
+      maxDmg = static_cast<int>(maxDmgComp->asNumber());
+    }
     if (reqVal.isInteger())
       return dmg == reqVal.asNumber();
     if (!reqVal.isCompound())
@@ -2379,8 +2378,10 @@ void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag) {
     tag.erase("CustomName");
     tag.erase("lock");
     tag.erase("Items");
-    tag.erase("LootTable");
-    tag.erase("LootTableSeed");
+    if (isRandomizableContainerBlockEntityType(type)) {
+      tag.erase("LootTable");
+      tag.erase("LootTableSeed");
+    }
     return;
   }
   switch (type) {
@@ -2415,6 +2416,114 @@ void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag) {
   default:
     break;
   }
+}
+
+BlockState applyBlockStateComponent(const BlockState &placedState,
+                                    const ItemStack &stack) {
+  if (!stack.components || stack.components->blockState.empty() ||
+      !placedState.isSchemaState()) {
+    return placedState;
+  }
+  const Block &block = placedState.block();
+  const StateDefinition &def = block.stateDefinition();
+  std::uint32_t variant = placedState.variant();
+  for (const auto &[propName, propVal] : stack.components->blockState) {
+    std::uint32_t nextVariant = variant;
+    if (def.with(variant, propName, propVal, nextVariant))
+      variant = nextVariant;
+  }
+  if (variant == placedState.variant())
+    return placedState;
+  return BlockState::fromId(block.firstState() + variant);
+}
+
+bool applyTypedBlockEntityData(World &world, Pos pos,
+                               const BlockState &placedState,
+                               const ItemStack &stack, bool allowOpOnly) {
+  if (!stack.components ||
+      itemIsComponentRemoved(stack, "minecraft:block_entity_data")) {
+    return false;
+  }
+  const nbt::Tag *customData = nullptr;
+  if (auto it =
+          stack.components->extraComponents.find("minecraft:block_entity_data");
+      it != stack.components->extraComponents.end()) {
+    customData = &it->second;
+  } else if (auto it2 =
+                 stack.components->extraComponents.find("block_entity_data");
+             it2 != stack.components->extraComponents.end()) {
+    customData = &it2->second;
+  }
+  if (!customData || !customData->isCompound())
+    return false;
+  const nbt::Tag *idTag = customData->get("id");
+  if (!idTag || !idTag->isString() || idTag->asStringView().empty())
+    return false;
+  const BlockEntityType dataType = blockEntityTypeById(idTag->asStringView());
+  const BlockEntityType blockType = blockEntityTypeForBlock(placedState);
+  if (dataType == BlockEntityType::Unknown ||
+      blockType == BlockEntityType::Unknown || blockType != dataType) {
+    return false;
+  }
+  if (blockEntityTypeOnlyOpCanSetNbt(blockType) && !allowOpOnly)
+    return false;
+
+  auto be = world.getBlockEntity(pos);
+  if (!be) {
+    if (isContainerBlockEntityType(blockType))
+      ensureContainerBlockEntity(world, pos, placedState);
+    else
+      world.ensureBlockEntity(pos, placedState);
+    be = world.getBlockEntity(pos);
+  }
+  if (!be || be->type != blockType)
+    return false;
+
+  nbt::Tag entityTag = saveBlockEntityWithId(*be);
+  entityTag.erase("id");
+  entityTag.erase("x");
+  entityTag.erase("y");
+  entityTag.erase("z");
+  const nbt::Tag oldTag = entityTag;
+
+  auto mergeCompounds = [](auto &self, nbt::Tag &dst, const nbt::Tag &src,
+                           bool skipMeta) -> void {
+    if (!src.isCompound())
+      return;
+    if (!dst.isCompound())
+      dst = nbt::Tag::makeCompound();
+    for (const auto &[k, v] : src.asCompound()) {
+      if (skipMeta && (k == "id" || k == "x" || k == "y" || k == "z"))
+        continue;
+      if (v.isCompound()) {
+        if (nbt::Tag *existing = dst.get(k); existing && existing->isCompound()) {
+          self(self, *existing, v, false);
+          continue;
+        }
+      }
+      dst.put(k, v);
+    }
+  };
+  mergeCompounds(mergeCompounds, entityTag, *customData, true);
+  if (entityTag == oldTag)
+    return false;
+
+  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(blockType);
+  be->cachedState = placedState;
+  if (desc.loadAdditional)
+    desc.loadAdditional(*be, entityTag);
+  be->extraNbt.reset();
+  captureExtraFields(*be, entityTag, desc.knownNbtFields);
+  if (auto *container = blockEntityCast<ContainerBlockEntity>(be.get())) {
+    container->setChanged(world);
+    world.notifyBlockEntityUpdate(pos);
+  } else {
+    if (desc.notifyMutation)
+      desc.notifyMutation(world, pos);
+    if (desc.clientSynced())
+      world.notifyBlockEntityUpdate(pos);
+  }
+  return true;
 }
 
 void applyItemComponentsToBlockEntity(BlockEntity &entity,
@@ -2463,10 +2572,13 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
 
   if (isContainerBlockEntityType(entity.type)) {
     auto &container = static_cast<ContainerBlockEntity &>(entity);
+    const bool isRandomizable =
+        isRandomizableContainerBlockEntityType(entity.type);
     markImplicit("minecraft:custom_name");
     markImplicit("minecraft:lock");
     markImplicit("minecraft:container");
-    markImplicit("minecraft:container_loot");
+    if (isRandomizable)
+      markImplicit("minecraft:container_loot");
 
     if (auto nameTag = extractCustomNameTag()) {
       if (!entity.extraNbt || !entity.extraNbt->isCompound()) {
@@ -2486,12 +2598,14 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
           container.setItem(static_cast<int>(i), comp.containerItems[i]);
       }
     }
-    if (const nbt::Tag *lootTag = findComp("minecraft:container_loot")) {
-      std::optional<std::string> table;
-      std::int64_t seed = 0;
-      parseContainerLoot(*lootTag, table, seed);
-      if (table)
-        container.setLootTable(std::move(table), seed);
+    if (isRandomizable) {
+      if (const nbt::Tag *lootTag = findComp("minecraft:container_loot")) {
+        std::optional<std::string> table;
+        std::int64_t seed = 0;
+        parseContainerLoot(*lootTag, table, seed);
+        if (table)
+          container.setLootTable(std::move(table), seed);
+      }
     }
   } else if (entity.type == BlockEntityType::Beehive) {
     auto &hive = static_cast<BeehiveBlockEntity &>(entity);

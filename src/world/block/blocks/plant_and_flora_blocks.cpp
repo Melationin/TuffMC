@@ -354,8 +354,18 @@ void doublePlantSetPlacedBy(World &world, Pos pos, const BlockState &state) {
 }
 
 void doublePlantPlayerWillDestroy(World &world, Pos pos,
-                                  const BlockState &state, bool creative) {
-  if (!creative || state.getView("half", "lower") != "upper")
+                                  const BlockState &state, bool creative,
+                                  const ItemStack &tool) {
+  // Matches DoublePlantBlock.playerWillDestroy (DoublePlantBlock.java:98-109):
+  // survival evaluates loot BEFORE either half is removed while both halves
+  // still exist; creative suppresses bottom-half drop via flag 35.
+  if (!creative) {
+    BlockLootOptions opts;
+    opts.tool = &tool;
+    world.dropBlockLoot(pos, state, opts);
+    return;
+  }
+  if (state.getView("half", "lower") != "upper")
     return;
   const Pos bottomPos = pos.relative(Direction::Down);
   const BlockState bottomState = world.getBlock(bottomPos);
@@ -1779,6 +1789,10 @@ bool mossPatchBonemeal(World &world, Pos pos, const BlockState &) {
   // VegetationPatchFeature.place + MOSS_PATCH_BONEMEAL / PALE_MOSS_PATCH_BONEMEAL
   // (BonemealableFeaturePlacerBlock.java:45-50, VegetationPatchFeature.java:22-130,
   // CaveFeatures.java:309-356, VegetationFeatures.java:380-425).
+  // TODO(S3B-P1-27): Resolve the block's registered ConfiguredFeature key
+  // (`minecraft:moss_patch_bonemeal` / `minecraft:pale_moss_patch_bonemeal`)
+  // from the datapack ConfiguredFeature registry once runtime feature dispatch
+  // is wired into World, so datapack overrides take effect.
   const Pos origin = pos.relative(Direction::Up);
   const Block &groundBlock =
       IsPale ? Blocks::PALE_MOSS_BLOCK : Blocks::MOSS_BLOCK;

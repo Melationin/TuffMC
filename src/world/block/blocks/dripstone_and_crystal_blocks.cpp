@@ -57,7 +57,20 @@ bool dripCanDripThrough(RandomTickAccess &level, Pos pos, const BlockState &s) {
     return false;
   if (!fluidStateOf(s).isEmpty())
     return false;
-  return !level.hasCollisionIntersecting(pos, 7.0, 0.0, 7.0, 9.0, 16.0, 9.0);
+  // Matches PointedDripstoneBlock.REQUIRED_SPACE_TO_DRIP_THROUGH_NON_SOLID_BLOCK
+  // = Block.column(4.0, 0.0, 16.0) -> centered [6, 10] x [0, 16] x [6, 10]
+  // (PointedDripstoneBlock.java:79,608-619).
+  if (World *world = detail::tryWorldFromRandomTickAccess(level)) {
+    const VoxelShape shape = collisionShape(*world, pos, s);
+    for (const ShapeBox &b : shape) {
+      if (b.x1 > 6.0 && b.x0 < 10.0 && b.y1 > 0.0 && b.y0 < 16.0 &&
+          b.z1 > 6.0 && b.z0 < 10.0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return !level.hasCollisionIntersecting(pos, 6.0, 0.0, 6.0, 10.0, 16.0, 10.0);
 }
 
 bool dripValidPlacement(RandomTickAccess &level, Pos pos,
@@ -232,6 +245,9 @@ void dripMaybeTransferFluid(RandomTickAccess &level, const BlockState &state,
           const Vec3 prev = entity->position;
           entity->setPos(prev.x, prev.y + (targetY - box.minY), prev.z);
           world->synchronizeEntityAfterMove(*entity, prev);
+          // TODO(S3B-P1-6): Dispatch a relative teleport packet for ServerPlayer
+          // (`ServerPlayer.teleportRelative`) once a player-teleport observer is
+          // wired in `tuff_core` (`Block.pushEntitiesUp` / `ServerPlayer.java:1666`).
         }
       }
     }
@@ -379,8 +395,9 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
       for (int dz = -remY; dz <= remY; ++dz) {
         if (dx == 0 && dy == 0 && dz == 0)
           continue;
-        const Block &neighborBlock =
-            level.getBlock({pos.x + dx, pos.y + dy, pos.z + dz}).block();
+        const BlockState neighborState =
+            level.getBlock({pos.x + dx, pos.y + dy, pos.z + dz});
+        const Block &neighborBlock = neighborState.block();
         if (!isWeatheringCopper(neighborBlock))
           continue;
         const auto neighborStage = copperWeatherStage(neighborBlock);

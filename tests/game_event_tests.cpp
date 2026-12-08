@@ -647,6 +647,62 @@ void testSculkVeinWaterloggedAndVibrationDirtyTracking() {
   }
 }
 
+void testDiscardedProjectilePreservesOwnerThroughVibration() {
+  // S3A-R-P1-9: even if a projectile is discarded and swept from world.entities
+  // before the vibration arrives (and even if owner UUID was populated after
+  // setOwner), scheduleVibration + tickVibrationSystem deliver the owner to
+  // onReceiveVibration.
+  World world;
+  load3x3Chunks(world, 0, 0);
+
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5});
+  world.addEntity(player);
+
+  auto snowball = std::make_shared<Snowball>();
+  snowball->setPos(Vec3{0.5, 64.5, 0.5});
+  snowball->setOwner(player.get());
+  world.addEntity(snowball);
+
+  VibrationData data;
+  Entity *receivedSource = nullptr;
+  Entity *receivedOwner = nullptr;
+  int receiveCount = 0;
+  struct Capture {
+    Entity **src;
+    Entity **owner;
+    int *count;
+  } capture{&receivedSource, &receivedOwner, &receiveCount};
+
+  VibrationUserCallbacks user;
+  user.radius = 8;
+  user.pos = Pos{4, 64, 0};
+  user.listenableTag = GameEventTag::Vibrations;
+  user.userData = &capture;
+  user.onReceiveVibration = [](World &, Pos, GameEventId, Entity *src,
+                               Entity *owner, float, void *ud) {
+    auto *c = static_cast<Capture *>(ud);
+    *c->src = src;
+    *c->owner = owner;
+    ++(*c->count);
+  };
+
+  assert(handleVibrationGameEvent(world, data, user,
+                                  GameEventId::ProjectileLand,
+                                  Vec3{0.5, 64.5, 0.5},
+                                  GameEventContext::of(snowball.get())));
+  snowball->discard();
+  snowball.reset();
+  // Advance world so entity sweep drops the discarded snowball completely.
+  world.tick();
+  for (int i = 0; i < 8; ++i) {
+    world.tick();
+    tickVibrationSystem(world, data, user);
+  }
+  assert(receiveCount == 1);
+  assert(receivedSource == nullptr);
+  assert(receivedOwner == player.get());
+}
+
 } // namespace
 
 int main() {
@@ -655,5 +711,6 @@ int main() {
   testVibrationSelectorAndValidityAndOcclusion();
   testTickerAdjacentChunksRedstoneStrengthAndCodecs();
   testSculkVeinWaterloggedAndVibrationDirtyTracking();
+  testDiscardedProjectilePreservesOwnerThroughVibration();
   return 0;
 }

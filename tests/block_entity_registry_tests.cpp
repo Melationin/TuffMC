@@ -851,6 +851,156 @@ void testContainerLockEffectiveComponents() {
   assert(!canUnlockContainer(protoLock, removedMaxStack));
 }
 
+// 10. Re-audit fixes: S3C-P0-13, S3C-P0-14, S3C-P1-35, S3C-P1-36.
+void testS3CReauditBlockEntityFixes() {
+  // S3C-P0-13: Omitted Slot defaults to slot 0 and preserves >64 stack count.
+  {
+    nbt::Tag chestTag = nbt::Tag::makeCompound();
+    chestTag.put("id", nbt::Tag::makeString("minecraft:chest"));
+    chestTag.put("x", nbt::Tag::makeInt(1));
+    chestTag.put("y", nbt::Tag::makeInt(64));
+    chestTag.put("z", nbt::Tag::makeInt(1));
+    nbt::Tag items = nbt::Tag::makeList(10);
+    nbt::Tag entry = nbt::Tag::makeCompound();
+    entry.put("id", nbt::Tag::makeString("minecraft:diamond"));
+    entry.put("count", nbt::Tag::makeInt(99));
+    items.asList().push_back(std::move(entry));
+    chestTag.put("Items", std::move(items));
+
+    auto loaded = loadBlockEntityFromNbt(chestTag, Blocks::CHEST.defaultState());
+    auto *chest = blockEntityCast<ChestBlockEntity>(loaded.get());
+    assert(chest != nullptr);
+    assert(chest->getItem(0).is(Items::DIAMOND) && chest->getItem(0).count == 99);
+  }
+
+  // S3C-P0-14: Furnace and BrewingStand keep minecraft:container_loot as
+  // residual component data and always save their Items.
+  {
+    auto makeLootItem = [](const Item &item, const Item &contained) {
+      ItemComponentData comp;
+      comp.containerItems = {itemStack(contained, 4)};
+      nbt::Tag lootComp = nbt::Tag::makeCompound();
+      lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/simple_dungeon"));
+      lootComp.put("seed", nbt::Tag::makeLong(77));
+      comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+      return withItemComponents(itemStack(item, 1), std::move(comp));
+    };
+
+    AbstractFurnaceBlockEntity furnace(BlockEntityType::Furnace, Pos{2, 64, 2});
+    applyItemComponentsToBlockEntity(
+        furnace, makeLootItem(Items::FURNACE, Items::RAW_IRON));
+    assert(!furnace.lootTable.has_value());
+    assert(furnace.getItem(0).is(Items::RAW_IRON) && furnace.getItem(0).count == 4);
+    assert(furnace.extraNbt && furnace.extraNbt->get("components") &&
+           furnace.extraNbt->get("components")->get("minecraft:container_loot"));
+    const nbt::Tag savedFurnace = saveBlockEntityWithId(furnace);
+    assert(!savedFurnace.contains("LootTable"));
+    assert(savedFurnace.get("Items") && savedFurnace.get("Items")->isList() &&
+           savedFurnace.get("Items")->asList().size() == 1);
+
+    BrewingStandBlockEntity stand(Pos{3, 64, 2});
+    applyItemComponentsToBlockEntity(
+        stand, makeLootItem(Items::BREWING_STAND, Items::GLASS_BOTTLE));
+    assert(!stand.lootTable.has_value());
+    assert(stand.getItem(0).is(Items::GLASS_BOTTLE) && stand.getItem(0).count == 4);
+    assert(stand.extraNbt && stand.extraNbt->get("components") &&
+           stand.extraNbt->get("components")->get("minecraft:container_loot"));
+    const nbt::Tag savedStand = saveBlockEntityWithId(stand);
+    assert(!savedStand.contains("LootTable"));
+    assert(savedStand.get("Items") && savedStand.get("Items")->isList() &&
+           savedStand.get("Items")->asList().size() == 1);
+
+    // Randomizable container (Chest) DOES arm lootTable and omits Items on save.
+    ChestBlockEntity chest(Pos{4, 64, 2}, false);
+    applyItemComponentsToBlockEntity(
+        chest, makeLootItem(Items::CHEST, Items::DIAMOND));
+    assert(chest.lootTable && *chest.lootTable == "minecraft:chests/simple_dungeon");
+    const nbt::Tag savedChest = saveBlockEntityWithId(chest);
+    assert(savedChest.contains("LootTable") && !savedChest.contains("Items"));
+  }
+
+  // S3C-P1-35: DamagePredicate fails when minecraft:damage is explicitly removed.
+  {
+    nbt::Tag dmgLock = nbt::Tag::makeCompound();
+    nbt::Tag preds = nbt::Tag::makeCompound();
+    nbt::Tag dmgPred = nbt::Tag::makeCompound();
+    dmgPred.put("damage", nbt::Tag::makeInt(0));
+    preds.put("minecraft:damage", std::move(dmgPred));
+    dmgLock.put("predicates", std::move(preds));
+
+    ItemStack pick = itemStack(Items::DIAMOND_PICKAXE, 1);
+    assert(canUnlockContainer(dmgLock, pick));
+    ItemStack noDamagePick =
+        withRemovedItemComponent(pick, "minecraft:damage");
+    assert(!canUnlockContainer(dmgLock, noDamagePick));
+  }
+
+  // S3C-P1-36: Shared block_state + typed block_entity_data placement helpers.
+  {
+    ItemComponentData stateComp;
+    stateComp.blockState["facing"] = "north";
+    stateComp.blockState["nonexistent"] = "foo";
+    ItemStack shulkerWithState =
+        withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(stateComp));
+    const BlockState base =
+        Blocks::SHULKER_BOX.defaultState().with("facing", "up");
+    const BlockState updated = applyBlockStateComponent(base, shulkerWithState);
+    assert(updated.getView("facing") == "north");
+
+    World world;
+    world.loadChunk(0, 0);
+    const Pos crafterPos{5, 64, 5};
+    world.setBlock(crafterPos, Blocks::CRAFTER.defaultState(), 3);
+    ItemComponentData crafterComp;
+    nbt::Tag beData = nbt::Tag::makeCompound();
+    beData.put("id", nbt::Tag::makeString("minecraft:crafter"));
+    beData.put("disabled_slots", nbt::Tag::makeIntArray({0, 4}));
+    beData.put("triggered", nbt::Tag::makeInt(1));
+    crafterComp.extraComponents["minecraft:block_entity_data"] =
+        std::move(beData);
+    ItemStack crafterItem =
+        withItemComponents(itemStack(Items::CRAFTER, 1), std::move(crafterComp));
+    assert(applyTypedBlockEntityData(world, crafterPos,
+                                     world.getBlock(crafterPos), crafterItem,
+                                     false));
+    auto crafter = crafterEntityAt(world, crafterPos);
+    assert(crafter != nullptr && crafter->isSlotDisabled(0) &&
+           crafter->isSlotDisabled(4) && !crafter->isSlotDisabled(1) &&
+           crafter->triggered);
+
+    // Mismatched type in block_entity_data is rejected.
+    ItemComponentData mismatchComp;
+    nbt::Tag wrongData = nbt::Tag::makeCompound();
+    wrongData.put("id", nbt::Tag::makeString("minecraft:chest"));
+    wrongData.put("disabled_slots", nbt::Tag::makeIntArray({2}));
+    mismatchComp.extraComponents["minecraft:block_entity_data"] =
+        std::move(wrongData);
+    assert(!applyTypedBlockEntityData(
+        world, crafterPos, world.getBlock(crafterPos),
+        withItemComponents(itemStack(Items::CRAFTER, 1), std::move(mismatchComp)),
+        true));
+    assert(!crafter->isSlotDisabled(2));
+
+    // OP-only gate on CommandBlock.
+    const Pos cmdPos{6, 64, 5};
+    world.setBlock(cmdPos, Blocks::COMMAND_BLOCK.defaultState(), 3);
+    ItemComponentData cmdComp;
+    nbt::Tag cmdData = nbt::Tag::makeCompound();
+    cmdData.put("id", nbt::Tag::makeString("minecraft:command_block"));
+    cmdData.put("Command", nbt::Tag::makeString("say hi"));
+    cmdComp.extraComponents["minecraft:block_entity_data"] = std::move(cmdData);
+    ItemStack cmdItem = withItemComponents(itemStack(Items::COMMAND_BLOCK, 1),
+                                           std::move(cmdComp));
+    assert(!applyTypedBlockEntityData(world, cmdPos, world.getBlock(cmdPos),
+                                      cmdItem, false));
+    auto cmdBe = commandBlockEntityAt(world, cmdPos);
+    assert(cmdBe != nullptr && cmdBe->command.empty());
+    assert(applyTypedBlockEntityData(world, cmdPos, world.getBlock(cmdPos),
+                                     cmdItem, true));
+    assert(cmdBe->command == "say hi");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -863,6 +1013,7 @@ int main() {
   testMismatchedBlockEntityStateRejected();
   testApplyItemComponentsAndStripImplicitKeys();
   testContainerLockEffectiveComponents();
+  testS3CReauditBlockEntityFixes();
   std::cout << "block_entity_registry_tests passed\n";
   return 0;
 }

@@ -69,17 +69,27 @@ bool isDropExperienceBlock(const Block &block) {
          &block == &Blocks::DEEPSLATE_EMERALD_ORE;
 }
 
-// 对应 `EnchantmentHelper.processBlockExperience`：26.1 里唯一带
-// `EnchantmentEffectComponents.BLOCK_EXPERIENCE` 效果的附魔是 `silk_touch`
-// （`SetValue(0.0F)`，见 `Enchantments.java:675`），因此精确值等价于"含精准采集则归零"。
-// TODO: 通用的 `EnchantmentValueEffect` / `SetValue` 数据驱动语料尚未建模；当前只覆盖
-// silk_touch 这一条真实存在的效果分量，其余附魔不携带该分量，返回原值即原版行为。
+// 对应 `EnchantmentHelper.processBlockExperience`（`EnchantmentHelper.java:103-107`）：
+// 按工具 `minecraft:enchantments` 组件逐条运行 `minecraft:block_experience` 值效果，
+// 以 `float` 累加修改后按 Java `MutableFloat.intValue()` 截断为 `int`。
+// 26.1 原版 43 种附魔中唯一携带 `EnchantmentEffectComponents.BLOCK_EXPERIENCE`
+// 的是 `minecraft:silk_touch`（`SetValue(0.0F)`，见 `Enchantments.java:675`）。
+// TODO(S3A-R-P1-1): TuffMC 当前仅在 `enchantment.hpp` 中建表 43 种静态原版附魔，
+// 尚未实现数据驱动的 `Registries.ENCHANTMENT` 加载器与 `EnchantmentValueEffect`
+// (`minecraft:block_experience`) 数据包效果评估；数据包加载落地后应替换此处的原版分派。
 int processBlockExperience(const ItemStack &tool, int amount) {
-  if (amount <= 0)
-    return 0;
-  if (tool.enchantmentLevel("minecraft:silk_touch") > 0)
-    return 0;
-  return amount;
+  float modifiedAmount = static_cast<float>(amount);
+  if (tool.components &&
+      !tool.components->isComponentRemoved("minecraft:enchantments")) {
+    for (const auto &[id, level] : tool.components->enchantments) {
+      if (level <= 0)
+        continue;
+      const auto *spec = findEnchantmentSpec(id);
+      if (spec && spec->id == "minecraft:silk_touch")
+        modifiedAmount = 0.0f;
+    }
+  }
+  return static_cast<int>(modifiedAmount);
 }
 
 // 对应 `Block.tryDropExperience`。

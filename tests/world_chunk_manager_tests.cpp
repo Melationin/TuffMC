@@ -5,6 +5,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
+#include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
 
@@ -1619,6 +1620,149 @@ void testOfflineAndBlockEventGate() {
   require(world.blockEventCount() == 0,
           "rescheduled block event runs when readiness returns");
   world.observers().blockTickPositionReady = {};
+}
+
+void testRandomTicksRequireEntityTickingReadiness() {
+  // S3A-R-P0-1: random ticks and precipitation require entity-ticking readiness
+  // when chunk-manager observers are attached, while standalone Worlds without
+  // observers keep loaded-chunk ticking.
+  {
+    World standalone(-64, 320);
+    standalone.loadChunk(0, 0);
+    standalone.rawSetBlock({2, 64, 2}, Blocks::ICE.defaultState());
+    standalone.rules.randomTickSpeed = 10;
+    standalone.diagnostics().randomTickStats.reset();
+    standalone.tick();
+    require(standalone.diagnostics().randomTickStats.chunksVisited == 1,
+            "S3A-R-P0-1: standalone world without observers runs random ticks");
+  }
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    world.loadChunk(1, 0);
+    for (int x = 0; x < 32; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+    world.rawSetBlock({2, 64, 2}, Blocks::ICE.defaultState());
+    world.rawSetBlock({18, 64, 2}, Blocks::ICE.defaultState());
+    world.primeHeightmaps();
+    // Chunk (0,0): BlockTicking only (level 32); Chunk (1,0): EntityTicking (level 31).
+    world.observers().blockTickPositionReady = [](Pos p) {
+      const int cx = p.x >> 4;
+      return (cx == 0 || cx == 1) && (p.z >> 4) == 0;
+    };
+    world.observers().entityTickPositionReady = [](Pos p) {
+      return (p.x >> 4) == 1 && (p.z >> 4) == 0;
+    };
+    world.rules.randomTickSpeed = 20;
+    world.diagnostics().randomTickStats.reset();
+    world.tick();
+    require(world.diagnostics().randomTickStats.chunksVisited == 1,
+            "S3A-R-P0-1: only entity-ticking chunk visits random ticks");
+
+    world.observers().entityTickPositionReady = [](Pos) { return false; };
+    world.diagnostics().randomTickStats.reset();
+    world.tick();
+    require(world.diagnostics().randomTickStats.chunksVisited == 0,
+            "S3A-R-P0-1: block-ticking-only ring skips random ticks");
+  }
+}
+
+void testBlockEventsRunWithoutEntityDataOrNeighbors() {
+  // S3A-R-P0-2: World::runEvents uses blockEventPositionReady (simulationLevel <= 32),
+  // so piston block events in a loaded block-ticking chunk are not deferred waiting
+  // for entity data or surrounding FULL neighbors.
+  const ChunkTicketPos center{112, 0};
+  const ChunkTicketPos fullOnly{117, 0};
+  auto store = std::make_shared<FakeStore>();
+  store->setPayload(center, makeChunkNbt(center));
+  store->setPayload(fullOnly, makeChunkNbt(fullOnly));
+  auto unavailableEntities = [](const ChunkTicketPos &) {
+    return EntityChunkDataResult{EntityChunkDataResult::Status::Unavailable,
+                                 "simulated unavailable entity data"};
+  };
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, store, 5, 2, unavailableEntities);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z);
+            }),
+            "S3A-R-P0-2: center chunk installs without neighbors or entity data");
+    const ChunkTickReadiness readiness = manager.tickReadiness(center);
+    require(!readiness.entityDataReady && !readiness.blockTicking &&
+                readiness.simulationLevel <= ticket_levels::BlockTickingLevel,
+            "S3A-R-P0-2: chunk has simulationLevel<=32 while blockTicking is false");
+
+    const Pos pistonPos{center.x * 16 + 4, 64, center.z * 16 + 4};
+    world.rawSetBlock(pistonPos.relative(Direction::West),
+                      Blocks::REDSTONE_BLOCK.defaultState());
+    world.rawSetBlock(pistonPos,
+                      Blocks::PISTON.defaultState().with("facing", "east"));
+    world.rawSetBlock(pistonPos.relative(Direction::East), airState());
+    world.blockEvent(pistonPos, BlockRef(Blocks::PISTON), 0,
+                     static_cast<int>(Direction::East));
+    world.tick();
+    require(world.blockEventCount() == 0 &&
+                world.getBlock(pistonPos).getView("extended") == "true",
+            "S3A-R-P0-2: piston block event executes immediately in block-ticking chunk");
+
+    // A chunk with simulationLevel > 32 (FULL-only) must still defer block events.
+    manager.addPlayer(1, {113, 0});
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(fullOnly.x, fullOnly.z);
+            }),
+            "S3A-R-P0-2: FULL-only chunk at distance 4 installs");
+    const ChunkTickReadiness fullReadiness = manager.tickReadiness(fullOnly);
+    require(fullReadiness.simulationLevel > ticket_levels::BlockTickingLevel,
+            "S3A-R-P0-2: chunk at distance 4 with simDist=2 has simulationLevel > 32");
+    const Pos deferredPos{fullOnly.x * 16 + 4, 64, fullOnly.z * 16 + 4};
+    world.rawSetBlock(deferredPos.relative(Direction::West),
+                      Blocks::REDSTONE_BLOCK.defaultState());
+    world.rawSetBlock(deferredPos,
+                      Blocks::PISTON.defaultState().with("facing", "east"));
+    world.rawSetBlock(deferredPos.relative(Direction::East), airState());
+    world.blockEvent(deferredPos, BlockRef(Blocks::PISTON), 0,
+                     static_cast<int>(Direction::East));
+    world.tick();
+    require(world.blockEventCount() == 1 &&
+                world.getBlock(deferredPos).getView("extended") == "false",
+            "S3A-R-P0-2: block event in FULL-only chunk (simulationLevel>32) is deferred");
+
+    // Raising simulationDistance drops fullOnly to simulationLevel <= 32,
+    // allowing the deferred piston block event to execute immediately.
+    manager.setSimulationDistance(4);
+    world.tick();
+    require(world.blockEventCount() == 0 &&
+                world.getBlock(deferredPos).getView("extended") == "true",
+            "S3A-R-P0-2: deferred block event runs once simulationLevel <= 32");
+    require(manager.close().complete, "S3A-R-P0-2: shutdown completes");
+  }
+}
+
+void testDecayingWaterloggedLeavesKeepWater() {
+  // S3B-P1-20: decaying waterlogged leaves must remove via World::removeBlock
+  // so their water source stays behind instead of turning into air.
+  World world(-64, 320);
+  world.loadChunk(0, 0);
+  const Pos leafPos{4, 64, 4};
+  world.rawSetBlock(leafPos, Blocks::OAK_LEAVES.defaultState()
+                                 .with("distance", "7")
+                                 .with("persistent", "false")
+                                 .with("waterlogged", "true"));
+  world.rules.randomTickSpeed = 4096;
+  bool decayed = false;
+  for (int i = 0; i < 10; ++i) {
+    world.tick();
+    if (!world.getBlock(leafPos).is(Blocks::OAK_LEAVES)) {
+      decayed = true;
+      break;
+    }
+  }
+  require(decayed, "S3B-P1-20: waterlogged decaying leaves decayed");
+  const BlockState after = world.getBlock(leafPos);
+  require(after.is(Blocks::WATER) && after.getView("level") == "0",
+          "S3B-P1-20: decayed waterlogged leaves leave a water source block");
 }
 
 void testTimeoutAgesDirtyDuringInFlightSave() {
@@ -6099,6 +6243,9 @@ int main(int argc, char **argv) {
     testSaveDuringEditAndFailure();
     testReadMetadataReleaseBurstAndLongTravel();
     testOfflineAndBlockEventGate();
+    testRandomTicksRequireEntityTickingReadiness();
+    testBlockEventsRunWithoutEntityDataOrNeighbors();
+    testDecayingWaterloggedLeavesKeepWater();
     testTimeoutAgesDirtyDuringInFlightSave();
     testPerChunkTickSnapshotTake();
     testReadinessRadiiAndMissingNeighbor();

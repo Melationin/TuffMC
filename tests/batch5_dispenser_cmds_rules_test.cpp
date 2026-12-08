@@ -7,6 +7,7 @@
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
@@ -23,9 +24,11 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
@@ -1109,6 +1112,412 @@ void testNewCommandsAndExecute() {
   }
 }
 
+void testS3CReauditDispenserFixes() {
+  std::cout << "Running testS3CReauditDispenserFixes...\n";
+  World world;
+  for (int cx = 0; cx <= 2; ++cx)
+    for (int cz = 0; cz <= 2; ++cz)
+      world.loadChunk(cx, cz);
+  world.setDifficulty(Difficulty::Normal);
+
+  std::vector<LevelEventBroadcast> levelEvents;
+  std::vector<GameEventId> gameEvents;
+  std::vector<std::string> sounds;
+  world.observers().gameEventObserver =
+      [&](GameEventId id, Vec3, const GameEventContext &) {
+        gameEvents.push_back(id);
+      };
+  world.observers().soundObserver = [&](const SoundBroadcast &s) {
+    sounds.push_back(s.soundId);
+  };
+
+  auto hasGameEvent = [&](GameEventId id) {
+    return std::find(gameEvents.begin(), gameEvents.end(), id) !=
+           gameEvents.end();
+  };
+  auto hasSound = [&](std::string_view id) {
+    return std::find(sounds.begin(), sounds.end(), id) != sounds.end();
+  };
+  auto countNamedItems = [&](std::string_view itemId) {
+    int n = 0;
+    for (const auto &e : world.entities) {
+      if (!e || e->isRemoved())
+        continue;
+      if (auto *ie = dynamic_cast<const ItemEntity *>(e.get());
+          ie && ie->item.id() == itemId) {
+        n += ie->item.count;
+      }
+    }
+    return n;
+  };
+
+  // S3C-P0-15: Dispenser shears detaches live leashData_ (no duplicate lead
+  // on later snap) and shears leashes held BY a LeashFenceKnotEntity.
+  {
+    const Pos dispPos{2, 66, 2};
+    const Pos targetPos{3, 66, 2};
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    auto holder = std::make_shared<ServerPlayer>(
+        world, Vec3{4.5, 66.0, 2.5}, "LeashHolder");
+    auto pig = std::make_shared<Pig>();
+    pig->setPos({targetPos.x + 0.5, static_cast<double>(targetPos.y),
+                 targetPos.z + 0.5});
+    world.addEntity(holder);
+    world.addEntity(pig);
+    pig->setLeashedTo(*holder, true);
+    require(pig->hasLeash() && pig->isLeashed(), "Pig starts with live leash");
+
+    const int leadsBefore = countNamedItems("minecraft:lead");
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::SHEARS, 1), &levelEvents);
+    require(!pig->hasLeash() && !pig->isLeashed(),
+            "Shears clears live leashData_ and Mob flag");
+    require(countNamedItems("minecraft:lead") == leadsBefore + 1,
+            "Shears drops exactly one lead");
+    // Moving holder far away and ticking must NOT snap or drop a second lead.
+    holder->setPos({30.5, 66.0, 2.5});
+    pig->tickLeash(world);
+    require(countNamedItems("minecraft:lead") == leadsBefore + 1,
+            "Detached pig never drops a duplicate lead");
+    pig->discard();
+    holder->discard();
+
+    // Shearing a LeashFenceKnotEntity detaches mobs leashed to the knot.
+    world.setBlock(targetPos, Blocks::OAK_FENCE.defaultState(), 3);
+    auto knot = LeashFenceKnotEntity::createKnot(world, targetPos);
+    auto tiedPig = std::make_shared<Pig>();
+    tiedPig->setPos({targetPos.x + 2.5, static_cast<double>(targetPos.y),
+                     targetPos.z + 0.5});
+    world.addEntity(tiedPig);
+    tiedPig->setLeashedTo(*knot, true);
+    const int leadsBeforeKnot = countNamedItems("minecraft:lead");
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::SHEARS, 1), &levelEvents);
+    require(!tiedPig->hasLeash() && !tiedPig->isLeashed(),
+            "Shearing leash knot detaches leashed mob");
+    require(knot->isRemoved(), "Leash knot removed when last leash cut");
+    require(countNamedItems("minecraft:lead") == leadsBeforeKnot + 1,
+            "Shearing leash knot drops one lead");
+    tiedPig->discard();
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+  }
+
+  // S3C-P1-17: Horizontal and downward dispenser spawn eggs do not sweep into
+  // the block below (spawn at target.y when both target and below are air).
+  {
+    const Pos dispPos{6, 70, 2};
+    const Pos targetPos{7, 70, 2};
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    world.setBlock(targetPos.relative(Direction::Down), Blocks::AIR.defaultState(),
+                   3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::PIG_SPAWN_EGG, 1), &levelEvents);
+    const Entity *spawned = nullptr;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:pig" &&
+          std::abs(e->position.x - (targetPos.x + 0.5)) < 0.1) {
+        spawned = e.get();
+      }
+    }
+    require(spawned != nullptr, "Horizontal spawn egg spawned pig");
+    require(std::abs(spawned->position.y - static_cast<double>(targetPos.y)) <
+                1e-6,
+            "Horizontal spawn egg spawns at target.y, not target.y - 1");
+
+    const Pos downDisp{9, 71, 2};
+    const Pos downTarget{9, 70, 2};
+    world.setBlock(downTarget, Blocks::AIR.defaultState(), 3);
+    world.setBlock(downTarget.relative(Direction::Down),
+                   Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, downDisp, Direction::Down,
+                       itemStack(Items::PIG_SPAWN_EGG, 1), &levelEvents);
+    const Entity *downPig = nullptr;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:pig" &&
+          std::abs(e->position.x - (downTarget.x + 0.5)) < 0.1) {
+        downPig = e.get();
+      }
+    }
+    require(downPig != nullptr &&
+                std::abs(downPig->position.y -
+                         static_cast<double>(downTarget.y)) < 1e-6,
+            "Downward spawn egg spawns at target.y, not target.y - 1");
+  }
+
+  // S3C-P1-23: Ordinary Zombie with CanPickUpLoot=false declines dispenser armor;
+  // Zombie with CanPickUpLoot=true equips it.
+  {
+    const Pos dispPos{12, 66, 2};
+    const Pos targetPos{13, 66, 2};
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    auto zNoLoot = createEntityById(
+        world, "minecraft:zombie",
+        {targetPos.x + 0.5, static_cast<double>(targetPos.y),
+         targetPos.z + 0.5});
+    auto *mobNoLoot = dynamic_cast<Mob *>(zNoLoot.get());
+    require(mobNoLoot != nullptr, "Zombie created");
+    mobNoLoot->setCanPickUpLoot(false);
+    world.addEntity(zNoLoot);
+    const int helmetsBefore = countNamedItems("minecraft:iron_helmet");
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::IRON_HELMET, 1), &levelEvents);
+    require(mobNoLoot->getItemBySlot(EquipmentSlot::Head).empty(),
+            "Zombie with CanPickUpLoot=false is not equipped by dispenser");
+    require(!mobNoLoot->isPersistenceRequired(),
+            "Declining zombie does not become persistent");
+    require(countNamedItems("minecraft:iron_helmet") == helmetsBefore + 1,
+            "Declined helmet is ejected as an item");
+
+    mobNoLoot->setCanPickUpLoot(true);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::IRON_HELMET, 1), &levelEvents);
+    require(mobNoLoot->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET),
+            "Zombie with CanPickUpLoot=true is equipped by dispenser");
+    zNoLoot->discard();
+  }
+
+  // S3C-P1-36: dispenseShulkerBox applies block_state.facing and block_entity_data.
+  {
+    const Pos dispPos{16, 66, 2};
+    const Pos targetPos{17, 66, 2};
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    world.setBlock(targetPos.relative(Direction::Down),
+                   Blocks::STONE.defaultState(), 3);
+    ItemComponentData comp;
+    comp.blockState["facing"] = "south";
+    nbt::Tag beData = nbt::Tag::makeCompound();
+    beData.put("id", nbt::Tag::makeString("minecraft:shulker_box"));
+    beData.put("CustomName", nbt::Tag::makeString("FromBlockEntityData"));
+    comp.extraComponents["minecraft:block_entity_data"] = std::move(beData);
+    triggerDispenserAt(
+        world, dispPos, Direction::East,
+        withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(comp)),
+        &levelEvents);
+    require(world.getBlock(targetPos).is(Blocks::SHULKER_BOX) &&
+                world.getBlock(targetPos).getView("facing") == "south",
+            "Dispensed shulker box honors item block_state.facing");
+    auto *be = containerAt(world, targetPos);
+    require(be && be->extraNbt && be->extraNbt->get("CustomName") &&
+                be->extraNbt->get("CustomName")->asString() ==
+                    "FromBlockEntityData",
+            "Dispensed shulker box applies typed block_entity_data");
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+  }
+
+  // S3C-P1-40, S3C-P1-41, S3C-P1-42: Fluid buckets emit FluidPlace + empty sound
+  // (except Nether evaporation), powder snow requires air, empty bucket collects bubble column.
+  {
+    const Pos dispPos{20, 66, 2};
+    const Pos targetPos{21, 66, 2};
+
+    // Water bucket placement
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::WATER_BUCKET, 1), &levelEvents);
+    require(hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:item.bucket.empty"),
+            "Water bucket emits FluidPlace and bucket.empty");
+
+    // Waterlogging stairs
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos, Blocks::OAK_STAIRS.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::WATER_BUCKET, 1), &levelEvents);
+    require(hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:item.bucket.empty"),
+            "Waterlogging via water bucket emits FluidPlace and bucket.empty");
+
+    // Nether evaporation does NOT emit FluidPlace
+    gameEvents.clear();
+    sounds.clear();
+    world.waterEvaporates = true;
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::WATER_BUCKET, 1), &levelEvents);
+    require(!hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:block.fire.extinguish"),
+            "Nether water evaporation skips FluidPlace");
+    world.waterEvaporates = false;
+
+    // Lava bucket placement
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::LAVA_BUCKET, 1), &levelEvents);
+    require(hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:item.bucket.empty_lava"),
+            "Lava bucket emits FluidPlace and bucket.empty_lava");
+
+    // Mob bucket placement
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::COD_BUCKET, 1), &levelEvents);
+    require(hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:item.bucket.empty_fish"),
+            "Mob bucket emits FluidPlace and bucket.empty_fish");
+
+    // S3C-P1-41: Powder snow bucket rejects non-air replaceable vegetation
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos.relative(Direction::Down),
+                   Blocks::GRASS_BLOCK.defaultState(), 3);
+    world.setBlock(targetPos, Blocks::SHORT_GRASS.defaultState(), 3);
+    const int psBucketsBefore = countNamedItems("minecraft:powder_snow_bucket");
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::POWDER_SNOW_BUCKET, 1), &levelEvents);
+    require(world.getBlock(targetPos).is(Blocks::SHORT_GRASS),
+            "Powder snow bucket does not replace short_grass");
+    require(countNamedItems("minecraft:powder_snow_bucket") ==
+                psBucketsBefore + 1,
+            "Powder snow bucket falls back to item ejection on non-air");
+
+    // Powder snow bucket on air emits FluidPlace + empty_powder_snow
+    gameEvents.clear();
+    sounds.clear();
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::POWDER_SNOW_BUCKET, 1), &levelEvents);
+    require(world.getBlock(targetPos).is(Blocks::POWDER_SNOW) &&
+                hasGameEvent(GameEventId::FluidPlace) &&
+                hasSound("minecraft:item.bucket.empty_powder_snow"),
+            "Powder snow bucket on air places powder snow + FluidPlace + sound");
+
+    // S3C-P1-42: Empty bucket collects water from bubble column
+    world.setBlock(targetPos, Blocks::BUBBLE_COLUMN.defaultState(), 3);
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::BUCKET, 1), &levelEvents);
+    require(world.getBlock(targetPos).isAir(),
+            "Empty bucket clears bubble_column to air");
+    require(dispenserEntityAt(world, dispPos)->getItem(0).is(Items::WATER_BUCKET),
+            "Empty bucket returns water_bucket from bubble_column");
+  }
+
+  // S3C-P1-43: Dispensed minecart, boat, and armor stand preserve CustomName.
+  {
+    const Pos dispPos{24, 66, 2};
+    const Pos targetPos{25, 66, 2};
+
+    world.setBlock(targetPos.relative(Direction::Down),
+                   Blocks::STONE.defaultState(), 3);
+    world.setBlock(targetPos, Blocks::RAIL.defaultState(), 3);
+    triggerDispenserAt(
+        world, dispPos, Direction::East,
+        withItemCustomName(itemStack(Items::MINECART, 1), "ExpressCart"),
+        &levelEvents);
+    bool foundNamedCart = false;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:minecart" &&
+          e->customName() && *e->customName() == "ExpressCart") {
+        foundNamedCart = true;
+      }
+    }
+    require(foundNamedCart, "Dispensed minecart preserves CustomName");
+
+    world.setBlock(targetPos, Blocks::WATER.defaultState(), 3);
+    triggerDispenserAt(
+        world, dispPos, Direction::East,
+        withItemCustomName(itemStack(Items::OAK_BOAT, 1), "SS Tuff"),
+        &levelEvents);
+    bool foundNamedBoat = false;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:oak_boat" &&
+          e->customName() && *e->customName() == "SS Tuff") {
+        foundNamedBoat = true;
+      }
+    }
+    require(foundNamedBoat, "Dispensed boat preserves CustomName");
+
+    world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+    triggerDispenserAt(
+        world, dispPos, Direction::East,
+        withItemCustomName(itemStack(Items::ARMOR_STAND, 1), "Mannequin"),
+        &levelEvents);
+    bool foundNamedStand = false;
+    for (const auto &e : world.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:armor_stand" &&
+          e->customName() && *e->customName() == "Mannequin") {
+        foundNamedStand = true;
+      }
+    }
+    require(foundNamedStand, "Dispensed armor stand preserves CustomName");
+  }
+
+  // S3C-P1-44: Dispenser shears on beehive rolls minecraft:harvest/beehive loot table.
+  {
+    std::string err;
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    require(
+        lootReg->loadSingleJson(
+            "minecraft:harvest/beehive",
+            R"({"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]})",
+            err),
+        "Loaded custom harvest/beehive loot table");
+    world.setLootTables(lootReg);
+    const Pos dispPos{28, 66, 2};
+    const Pos targetPos{29, 66, 2};
+    world.setBlock(targetPos,
+                   Blocks::BEEHIVE.defaultState().with(PropertyKind::HoneyLevel,
+                                                       std::uint8_t{5}),
+                   3);
+    const int emeraldsBefore = countNamedItems("minecraft:emerald");
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::SHEARS, 1), &levelEvents);
+    require(countNamedItems("minecraft:emerald") == emeraldsBefore + 1,
+            "Dispenser beehive shearing rolls minecraft:harvest/beehive");
+  }
+
+  // S3C-P1-47: Dispenser honeycomb waxing does NOT emit GameEventId::BlockChange.
+  {
+    const Pos dispPos{30, 66, 6};
+    const Pos targetPos{31, 66, 6};
+    world.setBlock(targetPos, Blocks::COPPER_BLOCK.defaultState(), 3);
+    gameEvents.clear();
+    triggerDispenserAt(world, dispPos, Direction::East,
+                       itemStack(Items::HONEYCOMB, 1), &levelEvents);
+    require(world.getBlock(targetPos).is(Blocks::WAXED_COPPER_BLOCK),
+            "Honeycomb waxes copper");
+    require(!hasGameEvent(GameEventId::BlockChange),
+            "Dispenser waxing omits extra BlockChange game event");
+    require(hasLevelEvent(levelEvents, LevelEvents::PARTICLES_AND_SOUND_WAX_ON,
+                          targetPos, 0),
+            "Dispenser waxing keeps 3003 level event");
+  }
+
+  // S3C-P1-48: Dispenser flint and steel processes Unbreaking via world RNG.
+  {
+    const Pos dispPos{26, 66, 6};
+    const Pos targetPos{27, 66, 6};
+    world.setBlock(targetPos.relative(Direction::Down),
+                   Blocks::STONE.defaultState(), 3);
+    ItemComponentData unbComp;
+    unbComp.enchantments["minecraft:unbreaking"] = 3;
+    ItemStack steel = withItemComponents(itemStack(Items::FLINT_AND_STEEL, 1),
+                                         std::move(unbComp));
+    world.setBlock(dispPos,
+                   Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(world, dispPos);
+    disp->setItem(0, steel);
+    Random rng(42ULL);
+    constexpr int kIgnitions = 20;
+    for (int i = 0; i < kIgnitions; ++i) {
+      world.setBlock(targetPos, Blocks::AIR.defaultState(), 3);
+      dispenserTick(world, dispPos, world.getBlock(dispPos), rng);
+    }
+    const int finalDmg = stackDamage(disp->getItem(0));
+    require(finalDmg < kIgnitions,
+            "Unbreaking III flint and steel takes fewer durability hits");
+  }
+
+  world.observers().gameEventObserver = {};
+  world.observers().soundObserver = {};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1119,6 +1528,7 @@ int main(int argc, char **argv) {
   std::filesystem::create_directories(scratch);
 
   testDispenserBehaviors();
+  testS3CReauditDispenserFixes();
   testLockCode(scratch);
   testGameRulesAndLimits(scratch);
   testNewCommandsAndExecute();

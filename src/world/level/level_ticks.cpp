@@ -288,14 +288,22 @@ void World::tickFluidAt(Pos pos, const Fluid *expected) {
   insideFluidTick_ = false;
 }
 void World::runEvents() {
-  // ServerLevel.runBlockEvents: drain the insertion-ordered set, defer events
-  // for chunks that are not ticking, then re-add the deferred ones.
+  // ServerLevel.runBlockEvents (`ServerLevel.java:461-462,1242-1271`):
+  // drain the insertion-ordered set, defer events for chunks outside
+  // `shouldTickBlocksAt` (`inBlockTickingRange`), then re-add the deferred ones.
+  // When `blockEventPositionReady` is not installed, fall back to
+  // `blockTickPositionReady` (or allow all loaded chunks if neither is set).
   blockEventsToReschedule_.clear();
   while (!blockEventQueue_->empty()) {
     BlockEvent e;
     blockEventQueue_->removeFirst(e);
-    if (!isLoaded(e.pos) ||
-        (observers().blockTickPositionReady && !observers().blockTickPositionReady(e.pos))) {
+    const bool ready =
+        isLoaded(e.pos) &&
+        (observers().blockEventPositionReady
+             ? observers().blockEventPositionReady(e.pos)
+             : (!observers().blockTickPositionReady ||
+                observers().blockTickPositionReady(e.pos)));
+    if (!ready) {
       blockEventsToReschedule_.push_back(std::move(e));
       continue;
     }

@@ -525,6 +525,24 @@ void testDecoratedPotAndFireLavaInsideEffects() {
   }
 }
 
+void testRemovedEnchantmentsComponentDoesNotSuppressXp() {
+  // S3A-R-P1-1: processBlockExperience respects removed `minecraft:enchantments`
+  // component rather than blindly reading raw map entries.
+  World world = makeWorld();
+  const Pos pos{4, 64, 4};
+  ItemStack pick = itemStack("minecraft:diamond_pickaxe", 1);
+  auto comp = std::make_shared<ItemComponentData>();
+  comp->enchantments["minecraft:silk_touch"] = 1;
+  comp->markComponentRemoved("minecraft:enchantments");
+  pick.components = comp;
+  world.random.setSeed(0x12345);
+  Blocks::DIAMOND_ORE.spawnAfterBreak(world, pos,
+                                      Blocks::DIAMOND_ORE.defaultState(), pick,
+                                      true);
+  require(totalOrbExperience(world, pos) >= 3,
+          "S3A-R-P1-1: removed minecraft:enchantments does not suppress ore XP");
+}
+
 } // namespace
 
 int main() {
@@ -532,6 +550,7 @@ int main() {
     testGetDropsOverrideSlot();
     testOreExperienceRanges();
     testExperienceSuppression();
+    testRemovedEnchantmentsComponentDoesNotSuppressXp();
     testSpawnerExperience();
     testRedstoneOreAndSculkExperience();
     testSpawnAfterBreakCoverage();

@@ -853,7 +853,9 @@ void bindDecorAndFurnitureEntityBehaviours(Block &block,
                                            BlockEntityBehaviours &e) {
   if (block.isBed()) {
     e.updateEntityMovementAfterFallOn = [](World &, Entity &ent) {
-      if (ent.isShiftKeyDown() || ent.isDiscrete()) {
+      // Matches BedBlock.updateEntityMovementAfterFallOn + Entity.isSuppressingBounce
+      // (BedBlock.java:140-146, Entity.java:2633-2635).
+      if (ent.isShiftKeyDown()) {
         ent.deltaMovement.y = 0.0;
       } else if (ent.deltaMovement.y < 0.0) {
         const double factor =

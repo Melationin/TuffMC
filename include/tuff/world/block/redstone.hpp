@@ -106,6 +106,9 @@ void comparatorAffectRemoval(World &world, Pos pos, const BlockState &state,
                              bool movedByPiston);
 void comparatorNeighborChanged(World &world, Pos pos, const BlockState &state,
                                const BlockRef &source, bool movedByPiston);
+BlockState comparatorUpdateShape(World &world, Pos pos, const BlockState &state,
+                                 Direction direction, Pos neighborPos,
+                                 const BlockState &neighborState);
 void comparatorTick(World &world, Pos pos, const BlockState &state,
                    Random &random);
 

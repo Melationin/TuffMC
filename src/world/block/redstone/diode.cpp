@@ -150,12 +150,18 @@ bool diodeHandleDestroyIfCantSurvive(World &world, Pos pos,
   return true;
 }
 
+bool diodeCanSurviveOn(World &world, Pos neighborPos,
+                       const BlockState &neighborState) {
+  // Matches DiodeBlock.canSurviveOn (DiodeBlock.java:49-51).
+  return faceSturdy(world, neighborPos, neighborState, Direction::Up,
+                    SupportType::Rigid);
+}
+
 } // namespace
 
 bool diodeCanSurvive(World &world, Pos pos) {
   const Pos below = pos.relative(Direction::Down);
-  return faceSturdy(world, below, world.getBlock(below), Direction::Up,
-                    SupportType::Rigid);
+  return diodeCanSurviveOn(world, below, world.getBlock(below));
 }
 
 BlockState repeaterPlacementState(const World &world, Pos pos,
@@ -238,9 +244,8 @@ void repeaterNeighborChanged(World &world, Pos pos, const BlockState &state,
 BlockState repeaterUpdateShape(World &world, Pos pos, const BlockState &state,
                                Direction direction, Pos neighborPos,
                                const BlockState &neighbor) {
-  (void)neighborPos;
-  (void)neighbor;
-  if (direction == Direction::Down && !diodeCanSurvive(world, pos))
+  if (direction == Direction::Down &&
+      !diodeCanSurviveOn(world, neighborPos, neighbor))
     return airState();
   if (directionAxis(direction) != directionAxis(directionOf(state)))
     return state.with(PropertyKind::Locked,
@@ -291,6 +296,19 @@ void comparatorNeighborChanged(World &world, Pos pos, const BlockState &state,
       world.scheduleTick(pos, state.block(), 2, priority);
     }
   }
+}
+
+BlockState comparatorUpdateShape(World &world, Pos pos, const BlockState &state,
+                                 Direction direction, Pos neighborPos,
+                                 const BlockState &neighborState) {
+  (void)pos;
+  // Matches ComparatorBlock.updateShape (ComparatorBlock.java:50-64):
+  // when the neighbor below is updated and no longer supports the comparator,
+  // break immediately during shape updates before ordinary neighbor updates.
+  if (direction == Direction::Down &&
+      !diodeCanSurviveOn(world, neighborPos, neighborState))
+    return airState();
+  return state;
 }
 
 void comparatorTick(World &world, Pos pos, const BlockState &state,

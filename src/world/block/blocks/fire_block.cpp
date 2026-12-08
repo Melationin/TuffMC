@@ -2,6 +2,7 @@
 
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/portal.hpp"
 
 #include <algorithm>
@@ -282,7 +283,14 @@ void fireCheckBurnOut(World &world, Pos pos, int chance, int age) {
       world.removeBlock(pos, false);
     }
     if (oldState.is(Blocks::TNT) && world.rules.tntExplodes) {
-      world.spawnPrimedTnt({pos.x + 0.5, double(pos.y), pos.z + 0.5}, 80);
+      // Matches FireBlock.checkBurnOut -> TntBlock.prime (FireBlock.java:238-240,
+      // TntBlock.java:84-98): spawn primed TNT, play sound, and emit source-less
+      // PRIME_FUSE without overwriting any replacement fire block at `pos`.
+      const Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
+      world.spawnPrimedTnt(spawnPos, 80);
+      world.playSound("minecraft:entity.tnt.primed", SoundSource::Blocks,
+                      spawnPos, 1.0f, 1.0f);
+      world.gameEvent(GameEventId::PrimeFuse, pos);
     }
   }
 }

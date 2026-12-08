@@ -1,5 +1,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/block/rail.hpp"
+#include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include <iostream>
 #include <memory>
@@ -414,6 +416,34 @@ int main() {
       require(sw.findSupportingBlock(*testEntity, boxAt(6.5, 64.5, 6.5)) ==
                   std::optional<Pos>{Pos{6, 64, 6}},
               "findSupportingBlock finds moving piston at current progress");
+    }
+
+    // S3A-R-P1-2: Mud and Soul Sand have 14px collision height but full-cube
+    // block support shape, so rails and redstone dust survive on top of them.
+    {
+      for (const Block *block : {&Blocks::MUD, &Blocks::SOUL_SAND}) {
+        const BlockState state = block->defaultState();
+        const VoxelShape &col = collisionShape(state);
+        require(col.size() == 1 && col[0].y1 == 14.0,
+                "S3A-R-P1-2: mud/soul_sand retain 14px collision shape");
+        for (SupportType st :
+             {SupportType::Full, SupportType::Center, SupportType::Rigid}) {
+          require(faceSturdy(state, Direction::Up, st),
+                  "S3A-R-P1-2: mud/soul_sand static faceSturdy is true");
+          require(faceSturdy(w, {2, 63, 2}, state, Direction::Up, st),
+                  "S3A-R-P1-2: mud/soul_sand world faceSturdy is true");
+          require(faceSturdy(w, {2, 63, 2}, state, Direction::Up,
+                             CollisionContext::empty(), st),
+                  "S3A-R-P1-2: mud/soul_sand context faceSturdy is true");
+        }
+        w.rawSetBlock({2, 63, 2}, state);
+        require(railCanSurvive(w, {2, 64, 2}, Blocks::RAIL.defaultState()),
+                "S3A-R-P1-2: rail survives on mud/soul_sand");
+        require(redstoneWireCanSurvive(w, {2, 64, 2}),
+                "S3A-R-P1-2: redstone wire survives on mud/soul_sand");
+        require(diodeCanSurvive(w, {2, 64, 2}),
+                "S3A-R-P1-2: diode survives on mud/soul_sand");
+      }
     }
     std::cout << "shape tests passed\n";
     return 0;

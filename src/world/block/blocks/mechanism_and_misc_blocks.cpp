@@ -129,7 +129,13 @@ namespace {
 
 template <bool (*Fn)(World &, Pos, const BlockState &), bool ForceTrue = true>
 bool useWithoutItemWrap(World &world, Pos pos, const BlockState &state,
-                        const BlockUseContext &) {
+                        const BlockUseContext &ctx) {
+  // Matches RedStoneWireBlock / RepeaterBlock / ComparatorBlock useWithoutItem:
+  // Adventure players without `mayBuild` pass through without mutating state.
+  if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
+      player && !player->mayBuild) {
+    return false;
+  }
   const bool ok = Fn(world, pos, state);
   return ForceTrue ? true : ok;
 }
@@ -838,18 +844,28 @@ bool composterUseItemOn(World &world, Pos pos, const BlockState &state,
                         const BlockUseContext &ctx) {
   const int level =
       static_cast<int>(propertyValue(state, PropertyKind::Level, 0));
-  if (level < 7 && ctx.heldItem && !ctx.heldItem->empty() &&
+  // Matches ComposterBlock.useItemOn (ComposterBlock.java:254-266):
+  // level < 8 with a compostable item returns SUCCESS (preventing placement
+  // fall-through); only level < 7 mutates state and consumes 1 item.
+  if (level < 8 && ctx.heldItem && !ctx.heldItem->empty() &&
       isCompostableItem(ctx.heldItem->id())) {
-    const float chance = composterChance(ctx.heldItem->id());
-    if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
-      const int nextLevel = level + 1;
-      const BlockState newState = state.with(
-          PropertyKind::Level, static_cast<std::uint8_t>(nextLevel));
-      world.setBlock(pos, newState, 3);
-      world.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(ctx.sourceEntity, newState));
-      if (nextLevel == 7)
-        world.scheduleTick(pos, Blocks::COMPOSTER, 20);
+    if (level < 7) {
+      const float chance = composterChance(ctx.heldItem->id());
+      const bool increased =
+          (level == 0 && chance > 0.0f) || world.random.nextDouble() < chance;
+      if (increased) {
+        const int nextLevel = level + 1;
+        const BlockState newState = state.with(
+            PropertyKind::Level, static_cast<std::uint8_t>(nextLevel));
+        world.setBlock(pos, newState, 3);
+        world.gameEvent(GameEventId::BlockChange, pos,
+                        GameEventContext::of(ctx.sourceEntity, newState));
+        if (nextLevel == 7)
+          world.scheduleTick(pos, Blocks::COMPOSTER, 20);
+      }
+      world.levelEvent(1500, pos, increased ? 1 : 0);
+      if (ctx.consumeHeldItem)
+        *ctx.consumeHeldItem = true;
     }
     return true;
   }
@@ -1252,8 +1268,34 @@ bool playerHasMatchingItem(const BlockUseContext &ctx,
   return false;
 }
 
+bool cauldronReplaceActiveHand(const BlockUseContext &ctx, bool isOffHand,
+                               const ItemStack &replacement) {
+  const int activeSlot = isOffHand ? 40 : ctx.selectedHotbarSlot;
+  const bool validSlot =
+      (activeSlot >= 0 && activeSlot <= 8) || activeSlot == 40;
+  if (!validSlot || !ctx.heldItem)
+    return false;
+  if (ctx.setHotbarSlot && ctx.getHotbarSlot &&
+      ctx.getHotbarSlot(activeSlot) == *ctx.heldItem) {
+    ctx.setHotbarSlot(activeSlot, replacement);
+    if (ctx.consumeHeldItem)
+      *ctx.consumeHeldItem = false;
+    return true;
+  }
+  if (!ctx.setHotbarSlot) {
+    if (auto *player = dynamic_cast<ServerPlayer *>(ctx.sourceEntity);
+        player && player->getInventoryItem(activeSlot) == *ctx.heldItem) {
+      player->setInventoryItem(activeSlot, replacement);
+      if (ctx.consumeHeldItem)
+        *ctx.consumeHeldItem = false;
+      return true;
+    }
+  }
+  return false;
+}
+
 void cauldronCreateFilledResult(World &world, Pos pos, const BlockUseContext &ctx,
-                                const ItemStack &newItem,
+                                bool isOffHand, const ItemStack &newItem,
                                 bool limitCreativeStackSize) {
   if (limitCreativeStackSize && ctx.creative) {
     if (!playerHasMatchingItem(ctx, newItem) && ctx.giveItem)
@@ -1261,12 +1303,7 @@ void cauldronCreateFilledResult(World &world, Pos pos, const BlockUseContext &ct
     return;
   }
   if (!ctx.creative && (!ctx.heldItem || ctx.heldItem->count <= 1) &&
-      ctx.setHotbarSlot && ctx.getHotbarSlot && ctx.selectedHotbarSlot >= 0 &&
-      ctx.selectedHotbarSlot <= 8 && ctx.heldItem &&
-      ctx.getHotbarSlot(ctx.selectedHotbarSlot) == *ctx.heldItem) {
-    ctx.setHotbarSlot(ctx.selectedHotbarSlot, newItem);
-    if (ctx.consumeHeldItem)
-      *ctx.consumeHeldItem = false;
+      cauldronReplaceActiveHand(ctx, isOffHand, newItem)) {
     return;
   }
   if (!ctx.creative && ctx.consumeHeldItem)
@@ -1278,11 +1315,11 @@ void cauldronCreateFilledResult(World &world, Pos pos, const BlockUseContext &ct
 }
 
 bool cauldronFillFromBucket(World &world, Pos pos, const BlockUseContext &ctx,
-                            const BlockState &targetState,
+                            bool isOffHand, const BlockState &targetState,
                             std::string_view soundId, bool rejectUnderwater) {
   if (rejectUnderwater && isWaterAbove(world, pos))
     return true;
-  cauldronCreateFilledResult(world, pos, ctx,
+  cauldronCreateFilledResult(world, pos, ctx, isOffHand,
                              itemStack("minecraft:bucket", 1), true);
   world.setBlock(pos, targetState, 3);
   world.playSound(soundId, SoundSource::Blocks, pos, 1.0f, 1.0f);
@@ -1292,10 +1329,10 @@ bool cauldronFillFromBucket(World &world, Pos pos, const BlockUseContext &ctx,
 }
 
 bool cauldronEmptyIntoBucket(World &world, Pos pos, const BlockUseContext &ctx,
-                             std::string_view filledBucketId,
+                             bool isOffHand, std::string_view filledBucketId,
                              std::string_view soundId) {
-  cauldronCreateFilledResult(world, pos, ctx, itemStack(filledBucketId, 1),
-                             true);
+  cauldronCreateFilledResult(world, pos, ctx, isOffHand,
+                             itemStack(filledBucketId, 1), true);
   world.setBlock(pos, Blocks::CAULDRON.defaultState(), 3);
   world.playSound(soundId, SoundSource::Blocks, pos, 1.0f, 1.0f);
   world.gameEvent(GameEventId::FluidPickup, pos,
@@ -1314,40 +1351,40 @@ void cauldronLowerFillLevel(World &world, Pos pos, const BlockState &state) {
 }
 
 bool cauldronUseDefaultBucket(World &world, Pos pos, const BlockUseContext &ctx,
-                              std::string_view itemId) {
+                              bool isOffHand, std::string_view itemId) {
   if (itemId == "minecraft:water_bucket") {
     return cauldronFillFromBucket(
-        world, pos, ctx,
+        world, pos, ctx, isOffHand,
         Blocks::WATER_CAULDRON.defaultState().with("level", "3"),
         "minecraft:item.bucket.empty", false);
   }
   if (itemId == "minecraft:lava_bucket") {
-    return cauldronFillFromBucket(world, pos, ctx,
+    return cauldronFillFromBucket(world, pos, ctx, isOffHand,
                                   Blocks::LAVA_CAULDRON.defaultState(),
                                   "minecraft:item.bucket.empty_lava", true);
   }
   if (itemId == "minecraft:powder_snow_bucket") {
     return cauldronFillFromBucket(
-        world, pos, ctx,
+        world, pos, ctx, isOffHand,
         Blocks::POWDER_SNOW_CAULDRON.defaultState().with("level", "3"),
         "minecraft:item.bucket.empty_powder_snow", true);
   }
   return false;
 }
 
-bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
-                       const BlockUseContext &ctx) {
+bool cauldronUseItemOnImpl(World &world, Pos pos, const BlockState &state,
+                           const BlockUseContext &ctx, bool isOffHand) {
   if (!ctx.heldItem || ctx.heldItem->empty())
     return false;
   const ItemStack &held = *ctx.heldItem;
   const std::string_view itemId = held.id();
 
-  if (cauldronUseDefaultBucket(world, pos, ctx, itemId))
+  if (cauldronUseDefaultBucket(world, pos, ctx, isOffHand, itemId))
     return true;
 
   if (state.is(Blocks::CAULDRON)) {
     if (itemId == "minecraft:potion" && potionIsWaterOnly(held)) {
-      cauldronCreateFilledResult(world, pos, ctx,
+      cauldronCreateFilledResult(world, pos, ctx, isOffHand,
                                  itemStack("minecraft:glass_bottle", 1), true);
       world.setBlock(pos,
                      Blocks::WATER_CAULDRON.defaultState().with("level", "1"),
@@ -1363,7 +1400,8 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
 
   if (state.is(Blocks::LAVA_CAULDRON)) {
     if (itemId == "minecraft:bucket") {
-      return cauldronEmptyIntoBucket(world, pos, ctx, "minecraft:lava_bucket",
+      return cauldronEmptyIntoBucket(world, pos, ctx, isOffHand,
+                                     "minecraft:lava_bucket",
                                      "minecraft:item.bucket.fill_lava");
     }
     return false;
@@ -1372,7 +1410,7 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
   if (state.is(Blocks::POWDER_SNOW_CAULDRON)) {
     if (itemId == "minecraft:bucket" &&
         propertyValue(state, PropertyKind::Level, 1) == 3) {
-      return cauldronEmptyIntoBucket(world, pos, ctx,
+      return cauldronEmptyIntoBucket(world, pos, ctx, isOffHand,
                                      "minecraft:powder_snow_bucket",
                                      "minecraft:item.bucket.fill_powder_snow");
     }
@@ -1382,12 +1420,13 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
   if (state.is(Blocks::WATER_CAULDRON)) {
     const int level = static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
     if (itemId == "minecraft:bucket" && level == 3) {
-      return cauldronEmptyIntoBucket(world, pos, ctx, "minecraft:water_bucket",
+      return cauldronEmptyIntoBucket(world, pos, ctx, isOffHand,
+                                     "minecraft:water_bucket",
                                      "minecraft:item.bucket.fill");
     }
     if (itemId == "minecraft:glass_bottle") {
       cauldronCreateFilledResult(
-          world, pos, ctx,
+          world, pos, ctx, isOffHand,
           makePotionStack("minecraft:potion", "minecraft:water", 1), true);
       cauldronLowerFillLevel(world, pos, state);
       world.playSound("minecraft:item.bottle.fill", SoundSource::Blocks, pos,
@@ -1397,7 +1436,7 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
       return true;
     }
     if (itemId == "minecraft:potion" && potionIsWaterOnly(held) && level < 3) {
-      cauldronCreateFilledResult(world, pos, ctx,
+      cauldronCreateFilledResult(world, pos, ctx, isOffHand,
                                  itemStack("minecraft:glass_bottle", 1), true);
       world.setBlock(
           pos, state.with("level", detail::intDigitView(level + 1)), 3);
@@ -1414,13 +1453,7 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
       auto comp = std::make_shared<ItemComponentData>(*held.components);
       comp->dyedColor.reset();
       washed.components = comp->empty() ? nullptr : std::move(comp);
-      if (ctx.setHotbarSlot && ctx.getHotbarSlot && ctx.selectedHotbarSlot >= 0 &&
-          ctx.selectedHotbarSlot <= 8 &&
-          ctx.getHotbarSlot(ctx.selectedHotbarSlot) == held) {
-        ctx.setHotbarSlot(ctx.selectedHotbarSlot, std::move(washed));
-        if (ctx.consumeHeldItem)
-          *ctx.consumeHeldItem = false;
-      } else {
+      if (!cauldronReplaceActiveHand(ctx, isOffHand, washed)) {
         if (!ctx.creative && ctx.consumeHeldItem)
           *ctx.consumeHeldItem = true;
         if (!ctx.giveItem || !ctx.giveItem(washed))
@@ -1447,7 +1480,7 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
       if (layers.empty())
         comp->extraComponents.erase("minecraft:banner_patterns");
       cleaned.components = comp->empty() ? nullptr : std::move(comp);
-      cauldronCreateFilledResult(world, pos, ctx, cleaned, false);
+      cauldronCreateFilledResult(world, pos, ctx, isOffHand, cleaned, false);
       cauldronLowerFillLevel(world, pos, state);
       return true;
     }
@@ -1455,12 +1488,17 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
         itemHasTag(itemId, "minecraft:shulker_boxes").value_or(false)) {
       ItemStack cleaned = itemStack("minecraft:shulker_box", 1);
       cleaned.components = held.components;
-      cauldronCreateFilledResult(world, pos, ctx, cleaned, false);
+      cauldronCreateFilledResult(world, pos, ctx, isOffHand, cleaned, false);
       cauldronLowerFillLevel(world, pos, state);
       return true;
     }
   }
   return false;
+}
+
+bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
+                       const BlockUseContext &ctx) {
+  return cauldronUseItemOnImpl(world, pos, state, ctx, false);
 }
 
 bool dripCanDripThroughWorld(World &world, Pos pos, const BlockState &s) {
@@ -1678,6 +1716,63 @@ void icePlayerDestroy(World &world, Pos pos, const BlockState &,
     world.setBlock(pos, Blocks::WATER.defaultState(), 3);
 }
 
+bool collisionTopFaceIsFull(World &world, Pos pos, const BlockState &state) {
+  // Matches Block.isFaceFull(state.getCollisionShape(level, pos), Direction.UP)
+  // (SnowLayerBlock.java:84): tests the collision shape directly so leaves
+  // (empty support shape, full-cube collision shape) support snow layers.
+  const VoxelShape shape = collisionShape(world, pos, state);
+  if (shape.empty())
+    return false;
+  if (shape.size() == 1) {
+    const ShapeBox &b = shape.front();
+    return b.y0 < 16.0 && b.y1 >= 16.0 && b.x0 <= 0.0 && b.z0 <= 0.0 &&
+           b.x1 >= 16.0 && b.z1 >= 16.0;
+  }
+  struct FaceRect {
+    double a, b, c, d;
+  };
+  std::vector<FaceRect> rects;
+  rects.reserve(shape.size());
+  for (const ShapeBox &b : shape) {
+    if (b.y0 < 16.0 && b.y1 >= 16.0)
+      rects.push_back({b.x0, b.z0, b.x1, b.z1});
+  }
+  if (rects.empty())
+    return false;
+  if (rects.size() == 1) {
+    const FaceRect &r = rects.front();
+    return r.a <= 0.0 && r.b <= 0.0 && r.c >= 16.0 && r.d >= 16.0;
+  }
+  std::vector<double> xs{0.0, 16.0};
+  std::vector<double> zs{0.0, 16.0};
+  for (const FaceRect &r : rects) {
+    xs.push_back(std::clamp(r.a, 0.0, 16.0));
+    xs.push_back(std::clamp(r.c, 0.0, 16.0));
+    zs.push_back(std::clamp(r.b, 0.0, 16.0));
+    zs.push_back(std::clamp(r.d, 0.0, 16.0));
+  }
+  std::sort(xs.begin(), xs.end());
+  std::sort(zs.begin(), zs.end());
+  for (std::size_t i = 1; i < xs.size(); ++i) {
+    for (std::size_t j = 1; j < zs.size(); ++j) {
+      if (xs[i] == xs[i - 1] || zs[j] == zs[j - 1])
+        continue;
+      const double x = (xs[i] + xs[i - 1]) * 0.5;
+      const double z = (zs[j] + zs[j - 1]) * 0.5;
+      bool hit = false;
+      for (const FaceRect &r : rects) {
+        if (x >= r.a && x <= r.c && z >= r.b && z <= r.d) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit)
+        return false;
+    }
+  }
+  return true;
+}
+
 bool snowCanSurvive(World &world, Pos pos, const BlockState &) {
   const Pos belowPos = pos.relative(Direction::Down);
   const BlockState below = world.getBlock(belowPos);
@@ -1693,7 +1788,7 @@ bool snowCanSurvive(World &world, Pos pos, const BlockState &) {
       propertyValue(below, PropertyKind::Layers, 1) == 8) {
     return true;
   }
-  return faceSturdy(world, belowPos, below, Direction::Up, SupportType::Full);
+  return collisionTopFaceIsFull(world, belowPos, below);
 }
 
 BlockState snowUpdateShape(World &world, Pos pos, const BlockState &state,
@@ -1878,8 +1973,15 @@ BlockState smallDripleafUpdateShape(World &world, Pos pos,
 }
 
 void smallDripleafPlayerWillDestroy(World &world, Pos pos,
-                                    const BlockState &state, bool creative) {
-  if (!creative || state.getView("half") != "upper")
+                                    const BlockState &state, bool creative,
+                                    const ItemStack &tool) {
+  if (!creative) {
+    BlockLootOptions opts;
+    opts.tool = &tool;
+    world.dropBlockLoot(pos, state, opts);
+    return;
+  }
+  if (state.getView("half") != "upper")
     return;
   const Pos bottomPos = pos.relative(Direction::Down);
   const BlockState bottomState = world.getBlock(bottomPos);
@@ -2195,6 +2297,9 @@ void pushEntitiesUp(const BlockState &oldState, const BlockState &newState,
       const Vec3 prev = entity->position;
       entity->setPos(prev.x, prev.y + dy, prev.z);
       world.synchronizeEntityAfterMove(*entity, prev);
+      // TODO(S3B-P1-6): Dispatch a relative teleport packet for ServerPlayer
+      // (`ServerPlayer.teleportRelative`) once a player-teleport observer is
+      // wired in `tuff_core` (`Block.pushEntitiesUp` / `ServerPlayer.java:1666`).
     }
   }
 }
@@ -2247,6 +2352,10 @@ bool respawnAnchorUseItemOn(World &world, Pos pos, const BlockState &state,
 }
 
 bool respawnAnchorCanSetSpawn(const World &world) noexcept {
+  // TODO(S3B-P1-14): Sample position-dependent biome/timeline overrides of
+  // `EnvironmentAttributes.RESPAWN_ANCHOR_WORKS` at the anchor position once
+  // `EnvironmentAttributeSystem` is implemented, using the dimension boolean
+  // as the base layer (`RespawnAnchorBlock.java:100-119,173-175`).
   return world.dimension().respawnAnchorWorks;
 }
 
@@ -2607,6 +2716,7 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
          beh.onPlace = &comparatorOnPlace;
          beh.affectNeighborsAfterRemoval = &comparatorAffectRemoval;
          beh.neighborChanged = &comparatorNeighborChanged;
+         beh.updateShape = &comparatorUpdateShape;
          beh.tick = &comparatorTick;
        }},
       {&Blocks::LEVER,
@@ -3149,4 +3259,10 @@ void bindMechanismAndMiscInteractions(Block &block,
 }
 
 } // namespace detail
+
+bool cauldronUseItemOnHand(World &world, Pos pos, const BlockState &state,
+                           const BlockUseContext &ctx, bool isOffHand) {
+  return cauldronUseItemOnImpl(world, pos, state, ctx, isOffHand);
+}
+
 } // namespace tuff

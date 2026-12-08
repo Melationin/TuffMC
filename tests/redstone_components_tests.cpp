@@ -14,7 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -1155,6 +1158,97 @@ void testS3Batch3ParityFixes() {
   }
 }
 
+void testS3ReauditBatchR1Fixes() {
+  // S3A-R-P0-5: ComparatorBlock.updateShape breaks comparator when support
+  // below is lost during shape updates, while keeping state for rigid support
+  // or non-downward neighbor updates.
+  {
+    World w;
+    setupFloor(w);
+    const Pos compPos{4, 64, 4};
+    const Pos belowPos = compPos.relative(Direction::Down);
+    const BlockState compState =
+        Blocks::COMPARATOR.defaultState().with("facing", "north");
+
+    const BlockState onAir = comparatorUpdateShape(
+        w, compPos, compState, Direction::Down, belowPos, airState());
+    require(onAir.isAir(),
+            "S3A-R-P0-5: comparatorUpdateShape returns air when block below is air");
+
+    const BlockState onLeaves = comparatorUpdateShape(
+        w, compPos, compState, Direction::Down, belowPos,
+        Blocks::OAK_LEAVES.defaultState());
+    require(onLeaves.isAir(),
+            "S3A-R-P0-5: comparatorUpdateShape returns air when block below is leaves");
+
+    const BlockState onStone = comparatorUpdateShape(
+        w, compPos, compState, Direction::Down, belowPos,
+        Blocks::STONE.defaultState());
+    require(onStone == compState,
+            "S3A-R-P0-5: comparatorUpdateShape keeps state on rigid stone support");
+
+    const BlockState sideAir = comparatorUpdateShape(
+        w, compPos, compState, Direction::North,
+        compPos.relative(Direction::North), airState());
+    require(sideAir == compState,
+            "S3A-R-P0-5: comparatorUpdateShape ignores non-Down direction");
+  }
+
+  // S3A-R-P1-4: RailState honors datapack changes to `#minecraft:rails`.
+  {
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path packDir =
+        std::filesystem::temp_directory_path() /
+        ("tuff_s3a_r_p1_4_rails_" + std::to_string(stamp));
+    struct PackCleanup {
+      std::filesystem::path dir;
+      ~PackCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+      }
+    } cleanup{packDir};
+
+    const std::filesystem::path tagFile =
+        packDir / "data" / "minecraft" / "tags" / "block" / "rails.json";
+    std::filesystem::create_directories(tagFile.parent_path());
+    {
+      std::ofstream out(tagFile, std::ios::binary | std::ios::trunc);
+      out << R"({"replace": true, "values": ["minecraft:rail", "minecraft:detector_rail", "minecraft:activator_rail"]})";
+      require(out.good(), "S3A-R-P1-4: wrote custom rails tag datapack");
+    }
+
+    World w;
+    setupFloor(w);
+    const auto reload = w.reloadTags({packDir});
+    require(reload.applied, "S3A-R-P1-4: reloadTags applied custom rails tag");
+    require(!w.hasTag(Blocks::POWERED_RAIL, BlockTag::Rails),
+            "S3A-R-P1-4: powered_rail removed from #minecraft:rails");
+
+    // Place powered_rail to the east and normal rail to the south, then place
+    // a rail at the center: without powered_rail in #minecraft:rails, center
+    // stays north_south instead of curving south_east.
+    w.setBlock({5, 64, 4},
+               Blocks::POWERED_RAIL.defaultState().with("shape", "east_west"),
+               3);
+    w.setBlock({4, 64, 5},
+               Blocks::RAIL.defaultState().with("shape", "north_south"), 3);
+    w.setBlock({4, 64, 4},
+               Blocks::RAIL.defaultState().with("shape", "north_south"), 3);
+    require(w.getBlock({4, 64, 4}).getView("shape") == "north_south",
+            "S3A-R-P1-4: rail ignores adjacent powered_rail excluded from #minecraft:rails");
+
+    // Restoring vanilla tags re-enables curving toward powered_rail.
+    const auto reset = w.reloadTags({});
+    require(reset.applied, "S3A-R-P1-4: reset to vanilla tags");
+    w.setBlock({4, 64, 4}, airState(), 3);
+    w.setBlock({4, 64, 4},
+               Blocks::RAIL.defaultState().with("shape", "north_south"), 3);
+    require(w.getBlock({4, 64, 4}).getView("shape") == "south_east",
+            "S3A-R-P1-4: rail curves south_east when powered_rail is in #minecraft:rails");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1169,6 +1263,7 @@ int main() {
   testS3Batch1ParityFixes();
   testS3Batch2AParityFixes();
   testS3Batch3ParityFixes();
+  testS3ReauditBatchR1Fixes();
   std::cout << "redstone_components_tests passed\n";
   return 0;
 }

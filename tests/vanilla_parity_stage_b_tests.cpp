@@ -469,20 +469,27 @@ void testLocalDifficultyCalculation() {
 }
 
 // ---------------------------------------------------------------------------
-// 3.21 Managed world precipitation sampling uses BlockTicking (level <= 32)
+// 3.21 Managed world precipitation sampling requires EntityTicking (level <= 31)
+//      per ChunkMap.forEachBlockTickingChunk -> forEachEntityTickingChunk (S3A-R-P0-1)
 // ---------------------------------------------------------------------------
 void testManagedPrecipitationRequiresBlockTicking() {
   World world;
-  buildStoneFloor(world, 0, 1, 0, 0);
+  buildStoneFloor(world, 0, 2, 0, 0);
   setChunkBiome(world, 0, 0, "minecraft:snowy_plains");
   setChunkBiome(world, 1, 0, "minecraft:snowy_plains");
+  setChunkBiome(world, 2, 0, "minecraft:snowy_plains");
 
-  // Simulate managed ticket levels: chunk (0,0) = EntityTicking-false, BlockTicking-false (level 33);
-  // chunk (1,0) = BlockTicking (level 32, EntityTicking-false).
+  // Simulate managed ticket levels:
+  // chunk (0,0) = Full-only (level 33);
+  // chunk (1,0) = BlockTicking-only (level 32, EntityTicking-false);
+  // chunk (2,0) = EntityTicking (level 31).
   world.observers().blockTickPositionReady = [](Pos p) {
-    return (p.x >> 4) == 1 && (p.z >> 4) == 0;
+    const int cx = p.x >> 4;
+    return (cx == 1 || cx == 2) && (p.z >> 4) == 0;
   };
-  world.observers().entityTickPositionReady = [](Pos) { return false; };
+  world.observers().entityTickPositionReady = [](Pos p) {
+    return (p.x >> 4) == 2 && (p.z >> 4) == 0;
+  };
   world.setWeatherParameters(0, 6000, true, false);
   world.setRainLevel(1.0f);
   world.rules.randomTickSpeed = 200;
@@ -491,18 +498,23 @@ void testManagedPrecipitationRequiresBlockTicking() {
 
   int chunk0Snow = 0;
   int chunk1Snow = 0;
+  int chunk2Snow = 0;
   for (int z = 0; z < 16; ++z) {
     for (int x = 0; x < 16; ++x) {
       if (world.getBlock({x, 64, z}).is(Blocks::SNOW))
         ++chunk0Snow;
       if (world.getBlock({16 + x, 64, z}).is(Blocks::SNOW))
         ++chunk1Snow;
+      if (world.getBlock({32 + x, 64, z}).is(Blocks::SNOW))
+        ++chunk2Snow;
     }
   }
   require(chunk0Snow == 0,
           "Full-only (non-BlockTicking) chunk (0,0) must never sample precipitation");
-  require(chunk1Snow > 0,
-          "BlockTicking chunk (1,0) must sample precipitation even without EntityTicking");
+  require(chunk1Snow == 0,
+          "BlockTicking-only chunk (1,0) must not sample precipitation without EntityTicking");
+  require(chunk2Snow > 0,
+          "EntityTicking chunk (2,0) must sample precipitation");
 
   std::cout << "stage_b 3.21 managed precipitation gating passed\n";
 }

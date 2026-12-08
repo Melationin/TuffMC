@@ -259,8 +259,7 @@ void FallingBlockEntity::tick(World &world) {
         if (mayReplace && wouldSurvive) {
           BlockState finalState = blockState;
           if (finalState.getView("waterlogged", "") == "false" &&
-              entity_internal::isWaterFluidState(
-                  fluidStateOf(world.getBlock(pos)))) {
+              fluidStateOf(world.getBlock(pos)).is(Fluids::water())) {
             finalState = finalState.with("waterlogged", "true");
           }
           // Matches FallingBlockEntity.tick (FallingBlockEntity.java:197-220):

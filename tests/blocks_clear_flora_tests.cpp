@@ -1472,6 +1472,87 @@ void testS3Batch3FloraParity() {
   }
 }
 
+void testBatchR1Worker2FloraParity() {
+  // S3B-P0-11: Survival double-plant playerWillDestroy evaluates loot while
+  // both halves still exist in the world so shearing TALL_GRASS / LARGE_FERN
+  // from either half yields the 2-item harvest.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos base{4, 63, 4};
+    const Pos low{4, 64, 4};
+    const Pos high{4, 65, 4};
+    world.rawSetBlock(base, Blocks::GRASS_BLOCK.defaultState());
+    const ItemStack shears = itemStack("minecraft:shears", 1);
+
+    auto testShearBothHalves = [&](const Block &plant,
+                                   std::string_view expectedDrop) {
+      for (const bool breakUpper : {false, true}) {
+        world.rawSetBlock(low, plant.defaultState().with("half", "lower"));
+        world.rawSetBlock(high, plant.defaultState().with("half", "upper"));
+        clearItems(world);
+        const Pos target = breakUpper ? high : low;
+        plant.playerWillDestroy(world, target, world.getBlock(target), false,
+                                shears);
+        world.removeBlock(target);
+        require(world.getBlock(low).isAir() && world.getBlock(high).isAir(),
+                "S3B-P0-11: shearing double plant removes both halves");
+        require(countDroppedItems(world, expectedDrop) == 2,
+                "S3B-P0-11: shearing either half of tall_grass/large_fern yields 2 items");
+      }
+    };
+    testShearBothHalves(Blocks::TALL_GRASS, "minecraft:short_grass");
+    testShearBothHalves(Blocks::LARGE_FERN, "minecraft:fern");
+
+    // Lower sunflower survival break drops exactly 1 sunflower in playerWillDestroy.
+    world.rawSetBlock(low, Blocks::SUNFLOWER.defaultState().with("half", "lower"));
+    world.rawSetBlock(high, Blocks::SUNFLOWER.defaultState().with("half", "upper"));
+    clearItems(world);
+    Blocks::SUNFLOWER.playerWillDestroy(world, low, world.getBlock(low), false,
+                                        ItemStack{});
+    world.removeBlock(low);
+    require(world.getBlock(low).isAir() && world.getBlock(high).isAir() &&
+                countDroppedItems(world, "minecraft:sunflower") == 1,
+            "S3B-P0-11: survival breaking lower sunflower yields 1 sunflower");
+  }
+
+  // S3B-P1-22: Flowing lava invalidates adjacent cactus and blocks cactus
+  // flower growth.
+  {
+    World world;
+    setupLoadedArea(world);
+    const Pos sandPos{8, 63, 8};
+    const Pos cactusPos{8, 64, 8};
+    const Pos abovePos{8, 65, 8};
+    world.rawSetBlock(sandPos, Blocks::SAND.defaultState());
+    world.rawSetBlock(cactusPos, Blocks::CACTUS.defaultState().with("age", "8"));
+    require(Blocks::CACTUS.canSurvive(world, cactusPos,
+                                      world.getBlock(cactusPos)),
+            "S3B-P1-22: cactus survives on sand in clear air");
+
+    world.rawSetBlock(cactusPos.relative(Direction::East),
+                      Blocks::LAVA.defaultState().with("level", "1"));
+    require(!Blocks::CACTUS.canSurvive(world, cactusPos,
+                                       world.getBlock(cactusPos)),
+            "S3B-P1-22: flowing lava beside cactus invalidates survival");
+
+    // Clear lava beside cactus itself, place flowing lava beside abovePos so
+    // cactus survives but flower growth at abovePos must be blocked.
+    world.rawSetBlock(cactusPos.relative(Direction::East), airState());
+    world.rawSetBlock(abovePos.relative(Direction::East),
+                      Blocks::LAVA.defaultState().with("level", "2"));
+    world.rules.randomTickSpeed = 4096;
+    world.random.setSeed(77);
+    for (int t = 0; t < 40; ++t) {
+      world.rawSetBlock(cactusPos,
+                        Blocks::CACTUS.defaultState().with("age", "8"));
+      world.tick();
+      require(!world.getBlock(abovePos).is(Blocks::CACTUS_FLOWER),
+              "S3B-P1-22: flowing lava blocks cactus flower growth");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1485,6 +1566,7 @@ int main() {
   testVanillaParityUpdateOrders();
   testS3BP1FloraAndWorldParity();
   testS3Batch3FloraParity();
+  testBatchR1Worker2FloraParity();
   std::cout << "blocks_clear_flora tests passed\n";
   return 0;
 }

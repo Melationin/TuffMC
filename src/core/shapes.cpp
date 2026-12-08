@@ -573,12 +573,18 @@ bool faceSturdy(const BlockState &s, Direction d, SupportType type) {
   // 26.1 LeavesBlock.getBlockSupportShape returns Shapes.empty().
   if (s.block().isLeaves())
     return false;
+  // 26.1 MudBlock.getBlockSupportShape / SoulSandBlock.getBlockSupportShape
+  // return Shapes.block() even though their collision shape is 14px tall.
+  if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
+    return true;
   return sturdyShape(collisionShape(s), d, type);
 }
 bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
                 SupportType type) {
   if (s.block().isLeaves())
     return false;
+  if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
+    return true;
   if (!s.is(Blocks::MOVING_PISTON))
     return faceSturdy(s, d, type);
   return sturdyShape(collisionShape(w, p, s), d, type);
@@ -587,6 +593,8 @@ bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
                 const CollisionContext &context, SupportType type) {
   if (s.block().isLeaves())
     return false;
+  if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
+    return true;
   if (!s.is(Blocks::MOVING_PISTON) &&
       blockShapeBehaviours(s.block()).getCollisionShape == nullptr) {
     return faceSturdy(s, d, type);

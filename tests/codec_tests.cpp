@@ -1366,11 +1366,13 @@ void testBlockStateNbtCodec() {
   const auto airDecoded = codec::decodeNbt<BlockState>(airTag);
   assert(airDecoded.hasValue());
   assert(airDecoded.value().isAir());
-  // cave_air / void_air 等 air-like 状态同样规范化为 minecraft:air。
+  // cave_air / void_air 保留真实方块名（对齐 NbtUtils.writeBlockState，S3A-R-P0-3）。
   const nbt::Tag caveAirTag =
       codec::encodeNbt(BlockState("minecraft:cave_air"));
-  assert(caveAirTag.get("Name")->asStringView() == "minecraft:air");
-  assert(nbt_util::tagsEqual(caveAirTag, airTag));
+  assert(caveAirTag.get("Name")->asStringView() == "minecraft:cave_air");
+  const auto caveAirDecoded = codec::decodeNbt<BlockState>(caveAirTag);
+  assert(caveAirDecoded.hasValue());
+  assert(caveAirDecoded.value().is(Blocks::CAVE_AIR));
 
   // --- 缺省属性取 StateDefinition 默认值（与迁移前解码一致）---
   nbt::Tag partial = nbt_util::compoundTag();
@@ -1419,32 +1421,39 @@ void testBlockStateNbtCodec() {
   nbt_util::putTag(badPropsType, "Properties", nbt_util::strTag("east"));
   assert(codec::decodeNbt<BlockState>(badPropsType).code() ==
          codec::CodecErrorCode::InvalidType);
-  // 属性值不是 String。
+  // 属性值不是 String：宽松跳过该项并保留其他合法属性（对齐 NbtUtils.readBlockState，S3A-R-P0-4）。
   nbt::Tag badPropValue = nbt_util::compoundTag();
   nbt_util::putTag(badPropValue, "Name",
                    nbt_util::strTag("minecraft:oak_stairs"));
   nbt::Tag badPropValueProps = nbt_util::compoundTag();
   nbt_util::putTag(badPropValueProps, "facing", nbt_util::int32Tag(0));
+  nbt_util::putTag(badPropValueProps, "half", nbt_util::strTag("top"));
   nbt_util::putTag(badPropValue, "Properties", std::move(badPropValueProps));
-  assert(codec::decodeNbt<BlockState>(badPropValue).code() ==
-         codec::CodecErrorCode::InvalidType);
-  // 属性名不属于该方块的 StateDefinition。
+  const auto badPropValueDecoded = codec::decodeNbt<BlockState>(badPropValue);
+  assert(badPropValueDecoded.hasValue());
+  assert(badPropValueDecoded.value().get("facing") == "north");
+  assert(badPropValueDecoded.value().get("half") == "top");
+  // 属性名不属于该方块的 StateDefinition：宽松忽略未知属性。
   nbt::Tag unknownProp = nbt_util::compoundTag();
   nbt_util::putTag(unknownProp, "Name", nbt_util::strTag("minecraft:stone"));
   nbt::Tag unknownPropProps = nbt_util::compoundTag();
   nbt_util::putTag(unknownPropProps, "facing", nbt_util::strTag("east"));
   nbt_util::putTag(unknownProp, "Properties", std::move(unknownPropProps));
-  assert(codec::decodeNbt<BlockState>(unknownProp).code() ==
-         codec::CodecErrorCode::InvalidValue);
-  // 属性值不属于该方块的 StateDefinition。
+  const auto unknownPropDecoded = codec::decodeNbt<BlockState>(unknownProp);
+  assert(unknownPropDecoded.hasValue());
+  assert(unknownPropDecoded.value().is(Blocks::STONE));
+  // 属性值不属于该方块的 StateDefinition：宽松跳过非法枚举值并保留其他合法属性。
   nbt::Tag badPropEnum = nbt_util::compoundTag();
   nbt_util::putTag(badPropEnum, "Name",
                    nbt_util::strTag("minecraft:oak_stairs"));
   nbt::Tag badPropEnumProps = nbt_util::compoundTag();
   nbt_util::putTag(badPropEnumProps, "facing", nbt_util::strTag("up"));
+  nbt_util::putTag(badPropEnumProps, "waterlogged", nbt_util::strTag("true"));
   nbt_util::putTag(badPropEnum, "Properties", std::move(badPropEnumProps));
-  assert(codec::decodeNbt<BlockState>(badPropEnum).code() ==
-         codec::CodecErrorCode::InvalidValue);
+  const auto badPropEnumDecoded = codec::decodeNbt<BlockState>(badPropEnum);
+  assert(badPropEnumDecoded.hasValue());
+  assert(badPropEnumDecoded.value().get("facing") == "north");
+  assert(badPropEnumDecoded.value().get("waterlogged") == "true");
 
   // --- 二进制 NBT 写盘再解析后仍可解码 ---
   const nbt::RootTag root{std::string{"block_state"}, stairsTag};

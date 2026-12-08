@@ -1,3 +1,5 @@
+#include "tuff/core/codec.hpp"
+#include "tuff/world/block/block_nbt_codec.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -316,6 +318,55 @@ void testConcurrentDirectReadsWithPromotionAndEviction() {
   require(reads.load(std::memory_order_relaxed) > 0, "reader threads ran");
 }
 
+void testBlockStateCodecAirNamesAndLenientProperties() {
+  // S3A-R-P0-3: encode preserves registered air names (air, cave_air, void_air).
+  {
+    const nbt::Tag airTag = codec::encodeNbt(BlockState{});
+    require(airTag.get("Name") &&
+                airTag.get("Name")->asStringView() == "minecraft:air",
+            "default air encodes as minecraft:air");
+    const nbt::Tag caveTag = codec::encodeNbt(Blocks::CAVE_AIR.defaultState());
+    require(caveTag.get("Name") &&
+                caveTag.get("Name")->asStringView() == "minecraft:cave_air",
+            "cave_air encodes as minecraft:cave_air");
+    const auto caveDecoded = codec::decodeNbt<BlockState>(caveTag);
+    require(caveDecoded.hasValue() && caveDecoded.value().is(Blocks::CAVE_AIR),
+            "cave_air round-trips cleanly");
+
+    const nbt::Tag voidTag = codec::encodeNbt(Blocks::VOID_AIR.defaultState());
+    require(voidTag.get("Name") &&
+                voidTag.get("Name")->asStringView() == "minecraft:void_air",
+            "void_air encodes as minecraft:void_air");
+    const auto voidDecoded = codec::decodeNbt<BlockState>(voidTag);
+    require(voidDecoded.hasValue() && voidDecoded.value().is(Blocks::VOID_AIR),
+            "void_air round-trips cleanly");
+  }
+
+  // S3A-R-P0-4: decode applies valid properties one by one and skips unknown
+  // or invalid properties instead of resetting valid properties to defaults.
+  {
+    nbt::Tag repTag = nbt::Tag::makeCompound();
+    repTag.put("Name", nbt::Tag::makeString("minecraft:repeater"));
+    nbt::Tag props = nbt::Tag::makeCompound();
+    props.put("facing", nbt::Tag::makeString("east"));
+    props.put("delay", nbt::Tag::makeString("3"));
+    props.put("unknown_future_prop", nbt::Tag::makeString("yes"));
+    props.put("locked", nbt::Tag::makeString("not_a_bool"));
+    repTag.put("Properties", std::move(props));
+
+    const auto decoded = codec::decodeNbt<BlockState>(repTag);
+    require(decoded.hasValue(),
+            "S3A-R-P0-4: repeater with unknown/bad properties decodes cleanly");
+    require(decoded.value().is(Blocks::REPEATER), "decoded block is repeater");
+    require(decoded.value().getView("facing") == "east",
+            "S3A-R-P0-4: valid facing=east is preserved");
+    require(decoded.value().getView("delay") == "3",
+            "S3A-R-P0-4: valid delay=3 is preserved");
+    require(decoded.value().getView("locked") == "false",
+            "S3A-R-P0-4: invalid enum value falls back to default for that property only");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -324,5 +375,6 @@ int main() {
   testProtoPendingBlockEntitiesPromotion();
   testWorldCacheInvalidationAndOfflineUnload();
   testConcurrentDirectReadsWithPromotionAndEviction();
+  testBlockStateCodecAirNamesAndLenientProperties();
   return 0;
 }

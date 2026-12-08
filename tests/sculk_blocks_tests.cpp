@@ -6,6 +6,8 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/property.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
@@ -1112,6 +1114,114 @@ void testS3Batch3SculkParityFixes() {
   }
 }
 
+void testS3ReauditSculkFixes() {
+  // S3A-R-P1-6: updateCursorStep computes decayDelay from the source block the
+  // cursor left, not the destination block it moved onto.
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    const Pos origin{4, 64, 4};
+    const Pos dest{5, 64, 4};
+    world.rawSetBlock(origin, Blocks::STONE.defaultState());
+    world.rawSetBlock(dest, Blocks::SCULK.defaultState());
+
+    SculkSpreader spreader = SculkSpreader::createLevelSpreader();
+    SculkChargeCursor cursor(origin, 10);
+    cursor.decayDelay = 1;
+    cursor.updateDelay = 0;
+    spreader.addCursor(cursor);
+
+    Random rng(42);
+    spreader.updateCursors(world, origin, rng, /*spreadVeins=*/false);
+    assert(spreader.cursors.size() == 1);
+    assert(spreader.cursors[0].pos == dest);
+    assert(spreader.cursors[0].decayDelay == 0);
+  }
+
+  // S3A-R-P1-7: sculk veins can attach to leaves (full collision face even
+  // though LeavesBlock.getBlockSupportShape is empty).
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    const Pos leafPos{2, 64, 2};
+    const Pos veinPos{2, 65, 2};
+    world.rawSetBlock(leafPos, Blocks::OAK_LEAVES.defaultState());
+    assert(sculkVeinCanAttachTo(world, veinPos, Direction::Down));
+
+    const Pos slabPos{4, 64, 2};
+    const Pos aboveSlab{4, 65, 2};
+    world.rawSetBlock(slabPos,
+                      Blocks::OAK_SLAB.defaultState().with("type", "bottom"));
+    assert(!sculkVeinCanAttachTo(world, aboveSlab, Direction::Down));
+  }
+
+  // S3A-R-P1-8: sculk replacing mud lifts overlapping entities via pushEntitiesUp.
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    const Pos mudPos{6, 64, 6};
+    const Pos veinPos{6, 65, 6};
+    world.rawSetBlock(mudPos, Blocks::MUD.defaultState());
+    world.rawSetBlock(veinPos,
+                      Blocks::SCULK_VEIN.defaultState().with("down", "true"));
+
+    auto mob = std::make_shared<TestMob>();
+    mob->setPos(Vec3{6.5, 64.875, 6.5});
+    mob->oldPosition = mob->position;
+    world.addEntity(mob);
+
+    SculkSpreader spreader = SculkSpreader::createLevelSpreader();
+    SculkChargeCursor cursor(veinPos, 10);
+    cursor.updateDelay = 0;
+    spreader.addCursor(cursor);
+
+    Random rng(7);
+    spreader.updateCursors(world, veinPos, rng, /*spreadVeins=*/true);
+    assert(world.getBlock(mudPos).is(Blocks::SCULK));
+    assert(mob->position.y >= 65.0 - 1.0e-6);
+  }
+
+  // S3A-R-P1-9: a snowball discarded before its vibration arrives at a sculk
+  // sensor still attributes the sensor click to the player who threw it, so a
+  // nearby sculk shrieker activates.
+  {
+    World world;
+    load5x5Chunks(world, 0, 0);
+    for (int x = -4; x <= 12; ++x)
+      for (int z = -4; z <= 8; ++z)
+        world.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+
+    const Pos sensorPos{4, 64, 4};
+    const Pos shriekerPos{7, 64, 4};
+    world.setBlock(sensorPos, Blocks::SCULK_SENSOR.defaultState(), 3);
+    world.setBlock(shriekerPos,
+                   Blocks::SCULK_SHRIEKER.defaultState().with("can_summon",
+                                                              "true"),
+                   3);
+
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 4.5});
+    world.addEntity(player);
+
+    auto snowball = std::make_shared<Snowball>();
+    snowball->setPos(Vec3{0.5, 64.5, 4.5});
+    snowball->setOwner(player.get());
+    world.addEntity(snowball);
+
+    // Emit ProjectileLand 4 blocks from sensor, then immediately discard the
+    // snowball (matching Snowball.onHit) and let tickEntities remove it before
+    // the vibration finishes travelling to the sensor.
+    world.gameEvent(GameEventId::ProjectileLand, Vec3{0.5, 64.5, 4.5},
+                    GameEventContext::of(snowball.get()));
+    snowball->discard();
+    snowball.reset();
+
+    for (int t = 0; t < 20; ++t)
+      world.tick();
+
+    assert(world.getBlock(shriekerPos).getView("shrieking") == "true");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1125,5 +1235,6 @@ int main() {
   testMobHurtAndDieTriggersCatalystAndSpreader();
   testPhase3GameEventEmittersCoverage();
   testS3Batch3SculkParityFixes();
+  testS3ReauditSculkFixes();
   return 0;
 }

@@ -135,8 +135,15 @@ pitcherCropGetStateForPlacement(World &world, const Block &block,
 }
 
 void pitcherCropPlayerWillDestroy(World &world, Pos pos,
-                                  const BlockState &state, bool creative) {
-  if (!creative || state.getView("half", "lower") != "upper")
+                                  const BlockState &state, bool creative,
+                                  const ItemStack &tool) {
+  if (!creative) {
+    BlockLootOptions opts;
+    opts.tool = &tool;
+    world.dropBlockLoot(pos, state, opts);
+    return;
+  }
+  if (state.getView("half", "lower") != "upper")
     return;
   const Pos bottomPos = pos.relative(Direction::Down);
   const BlockState bottomState = world.getBlock(bottomPos);
@@ -246,6 +253,9 @@ void pushEntitiesUpFromReducedTop(World &world, Pos pos) {
       const Vec3 prev = entity->position;
       entity->setPos(prev.x, targetY, prev.z);
       world.synchronizeEntityAfterMove(*entity, prev);
+      // TODO(S3B-P1-6): Dispatch a relative teleport packet for ServerPlayer
+      // (`ServerPlayer.teleportRelative`) once a player-teleport observer is
+      // wired in `tuff_core` (`Block.pushEntitiesUp` / `FarmlandBlock.turnToDirt`).
     }
   }
 }

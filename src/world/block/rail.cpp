@@ -24,6 +24,11 @@ bool straightRail(const BlockState &s) {
 bool sameRailType(const BlockState &a, const BlockState &b) {
   return a.sameBlock(b);
 }
+// Matches BaseRailBlock.isRail (BaseRailBlock.java:37-39):
+// state.is(BlockTags.RAILS) && state.getBlock() instanceof BaseRailBlock.
+bool isRailInWorld(const World &world, const BlockState &state) {
+  return isRailBlock(state) && world.hasTag(state, BlockTag::Rails);
+}
 bool fullSupport(World &world, Pos pos) {
   if (!world.isLoaded(pos))
     return false;
@@ -107,15 +112,15 @@ public:
     if (!shape)
       shape = defaultShape;
     if (*shape == RailShape::NorthSouth) {
-      if (isRailBlock(world_.getBlock(north.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(north.relative(Direction::Up))))
         shape = RailShape::AscendingNorth;
-      if (isRailBlock(world_.getBlock(south.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(south.relative(Direction::Up))))
         shape = RailShape::AscendingSouth;
     }
     if (*shape == RailShape::EastWest) {
-      if (isRailBlock(world_.getBlock(east.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(east.relative(Direction::Up))))
         shape = RailShape::AscendingEast;
-      if (isRailBlock(world_.getBlock(west.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(west.relative(Direction::Up))))
         shape = RailShape::AscendingWest;
     }
     updateConnections(*shape);
@@ -136,21 +141,21 @@ public:
 
 private:
   bool hasRail(Pos pos) const {
-    return isRailBlock(world_.getBlock(pos)) ||
-           isRailBlock(world_.getBlock(pos.relative(Direction::Up))) ||
-           isRailBlock(world_.getBlock(pos.relative(Direction::Down)));
+    return isRailInWorld(world_, world_.getBlock(pos)) ||
+           isRailInWorld(world_, world_.getBlock(pos.relative(Direction::Up))) ||
+           isRailInWorld(world_, world_.getBlock(pos.relative(Direction::Down)));
   }
   std::optional<RailState> getRail(Pos pos) const {
     auto state = world_.getBlock(pos);
-    if (isRailBlock(state))
+    if (isRailInWorld(world_, state))
       return RailState(world_, pos, state);
     auto above = pos.relative(Direction::Up);
     state = world_.getBlock(above);
-    if (isRailBlock(state))
+    if (isRailInWorld(world_, state))
       return RailState(world_, above, state);
     auto below = pos.relative(Direction::Down);
     state = world_.getBlock(below);
-    if (isRailBlock(state))
+    if (isRailInWorld(world_, state))
       return RailState(world_, below, state);
     return std::nullopt;
   }
@@ -190,15 +195,15 @@ private:
         shape = RailShape::NorthEast;
     }
     if (shape == RailShape::NorthSouth) {
-      if (isRailBlock(world_.getBlock(north.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(north.relative(Direction::Up))))
         shape = RailShape::AscendingNorth;
-      if (isRailBlock(world_.getBlock(south.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(south.relative(Direction::Up))))
         shape = RailShape::AscendingSouth;
     }
     if (shape == RailShape::EastWest) {
-      if (isRailBlock(world_.getBlock(east.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(east.relative(Direction::Up))))
         shape = RailShape::AscendingEast;
-      if (isRailBlock(world_.getBlock(west.relative(Direction::Up))))
+      if (isRailInWorld(world_, world_.getBlock(west.relative(Direction::Up))))
         shape = RailShape::AscendingWest;
     }
     state_ = state_.with(PropertyKind::Shape, static_cast<std::uint8_t>(shape));

@@ -1079,6 +1079,7 @@ void testDispenserRegistryAndBehaviors() {
   auto *zombie = dynamic_cast<Zombie *>(zombieEntity.get());
   assert(zombie != nullptr);
   zombie->setNoAi(true);
+  zombie->setCanPickUpLoot(true);
   w.addEntity(zombieEntity);
   fireDispenser(itemStack(Items::IRON_HELMET, 1));
   assert(disp->getItem(0).empty());
@@ -1086,7 +1087,9 @@ void testDispenserRegistryAndBehaviors() {
          "minecraft:iron_helmet");
   assert(zombie->isPersistenceRequired());
 
-  // Already wearing helmet -> falls back to dropping item.
+  // Already wearing helmet -> falls back to dropping item (occupy MainHand so
+  // the canPickUpLoot zombie does not pick up the dropped helmet during tickN).
+  zombie->setItemSlot(EquipmentSlot::MainHand, itemStack(Items::STICK, 1));
   fireDispenser(itemStack(Items::IRON_HELMET, 1));
   assert(disp->getItem(0).empty());
   assert(countItemEntities(w, "minecraft:iron_helmet") == 1);
@@ -1157,6 +1160,7 @@ void testDispenserRegistryAndBehaviors() {
   auto *zombie2 = dynamic_cast<Zombie *>(zombie2Entity.get());
   assert(zombie2 != nullptr);
   zombie2->setNoAi(true);
+  zombie2->setCanPickUpLoot(true);
   w.addEntity(zombie2Entity);
   fireDispenser(itemStack(Items::CARVED_PUMPKIN, 1));
   assert(disp->getItem(0).empty());
@@ -2559,6 +2563,105 @@ void testS3CP2ContainerAndDispenserParityFixes() {
   }
 }
 
+void testS3CReauditContainerFixes() {
+  // 1. S3C-P1-6: Hopper below an unopened Crafter does NOT unpack its pending loot table.
+  {
+    World w;
+    setupPlatform(w);
+    std::string err;
+    auto lootReg = std::make_shared<LootTableRegistry>();
+    assert(lootReg->loadSingleJson(
+        "test:crafter_pending_loot",
+        R"({"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]})",
+        err));
+    w.setLootTables(lootReg);
+    const Pos crafterPos{6, 65, 6};
+    const Pos hopperPos{6, 64, 6};
+    w.setBlock(crafterPos, Blocks::CRAFTER.defaultState(), 3);
+    w.setBlock(hopperPos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    auto crafter = crafterEntityAt(w, crafterPos);
+    auto hopper = hopperEntityAt(w, hopperPos);
+    assert(crafter != nullptr && hopper != nullptr);
+    crafter->setLootTable("test:crafter_pending_loot", 42);
+    tickN(w, 10);
+    assert(crafter->lootTable.has_value() &&
+           *crafter->lootTable == "test:crafter_pending_loot");
+    assert(crafter->isEmpty());
+    assert(hopper->isEmpty());
+  }
+
+  // 2. S3C-P1-37: Shulker box cannot open when a collidable boat overlaps the lid sweep.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos shulkerPos{10, 64, 6};
+    w.setBlock(shulkerPos,
+               Blocks::SHULKER_BOX.defaultState().with("facing", "up"), 3);
+    assert(shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+    auto boat = createEntityById(w, "minecraft:oak_boat", {10.5, 65.1, 6.5});
+    assert(boat != nullptr);
+    w.addEntity(boat);
+    assert(!shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+    boat->discard();
+    assert(shulkerBoxCanOpen(w, shulkerPos, w.getBlock(shulkerPos)));
+  }
+
+  // 3. S3C-P1-38: Shulker lid opening skips entities with PushReaction.IGNORE
+  //    (such as AreaEffectCloud).
+  {
+    World w;
+    setupPlatform(w);
+    const Pos shulkerPos{14, 64, 6};
+    w.setBlock(shulkerPos,
+               Blocks::SHULKER_BOX.defaultState().with("facing", "up"), 3);
+    auto box = shulkerBoxEntityAt(w, shulkerPos);
+    assert(box != nullptr);
+    auto cloud =
+        createEntityById(w, "minecraft:area_effect_cloud", {14.5, 65.05, 6.5});
+    assert(cloud != nullptr);
+    w.addEntity(cloud);
+    const Vec3 beforePos = cloud->position;
+    containerUpdateOpenCount(w, *box, +1);
+    tickN(w, 12);
+    assert(box->animationStatus == ShulkerAnimationStatus::Opened);
+    assert(std::abs(cloud->position.x - beforePos.x) < 1e-9 &&
+           std::abs(cloud->position.y - beforePos.y) < 1e-9 &&
+           std::abs(cloud->position.z - beforePos.z) < 1e-9);
+  }
+
+  // 4. S3C-P1-39: Hopper with 5 partially filled non-bone-meal slots still
+  //    empties a level-8 composter above it and emits BLOCK_CHANGE when
+  //    bone-meal insertion fails.
+  {
+    World w;
+    setupPlatform(w);
+    std::vector<GameEventId> ge;
+    w.observers().gameEventObserver = [&](GameEventId id, Vec3,
+                                          const GameEventContext &) {
+      ge.push_back(id);
+    };
+    const Pos compPos{18, 65, 6};
+    const Pos hopPos{18, 64, 6};
+    // Facing north into solid stone so the hopper cannot eject.
+    w.setBlock({18, 64, 5}, Blocks::SMOOTH_STONE.defaultState(), 3);
+    w.setBlock(compPos, Blocks::COMPOSTER.defaultState().with("level", "8"), 3);
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "north"), 3);
+    auto hopper = hopperEntityAt(w, hopPos);
+    assert(hopper != nullptr);
+    for (int i = 0; i < 5; ++i)
+      hopper->setItem(i, itemStack(Items::COBBLESTONE, 1));
+    assert(!hopper->isInventoryFull());
+    ge.clear();
+    tickN(w, 2);
+    assert(w.getBlock(compPos).getView("level") == "0");
+    assert(std::find(ge.begin(), ge.end(), GameEventId::BlockChange) != ge.end());
+    for (int i = 0; i < 5; ++i) {
+      assert(hopper->getItem(i).is(Items::COBBLESTONE) &&
+             hopper->getItem(i).count == 1);
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2578,6 +2681,7 @@ int main() {
   testS3CP0ContainerAndDispenserParityFixes();
   testS3CP1ContainerAndDispenserParityFixes();
   testS3CP2ContainerAndDispenserParityFixes();
+  testS3CReauditContainerFixes();
   std::cout << "container block entities and Lithium sleeping ticker tests passed\n";
   return 0;
 }

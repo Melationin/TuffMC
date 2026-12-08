@@ -1,5 +1,6 @@
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/block/random_tick.hpp"
@@ -498,6 +499,54 @@ void testFireSpreadDistanceParity() {
           "S3B-P2-1: fireSpreadPlayerPositions accepts within integer radius");
 }
 
+void testFirePrimedTntSoundAndGameEvent() {
+  // S3B-P1-24: Fire burning out TNT spawns primed TNT, plays
+  // `minecraft:entity.tnt.primed`, and emits source-less `GameEventId::PrimeFuse`.
+  World w;
+  w.setSeed(2026);
+  w.loadChunk(0, 0);
+  for (int x = 2; x <= 10; ++x)
+    for (int z = 2; z <= 10; ++z)
+      w.rawSetBlock({x, 63, z}, Blocks::NETHERRACK.defaultState());
+  const Pos tntPos{6, 64, 6};
+  w.rawSetBlock(tntPos, Blocks::TNT.defaultState());
+  w.fireSpreadPlayerPositions.push_back({6.0, 64.0, 6.0});
+  w.setBlock({5, 64, 6}, Blocks::FIRE.defaultState(), 3);
+  w.setBlock({7, 64, 6}, Blocks::FIRE.defaultState(), 3);
+  w.setBlock({6, 64, 5}, Blocks::FIRE.defaultState(), 3);
+  w.setBlock({6, 64, 7}, Blocks::FIRE.defaultState(), 3);
+
+  bool sawSound = false;
+  bool sawPrimeFuse = false;
+  w.observers().soundObserver = [&](const SoundBroadcast &s) {
+    if (s.soundId == "minecraft:entity.tnt.primed")
+      sawSound = true;
+  };
+  w.observers().gameEventObserver = [&](GameEventId id, Vec3 pos,
+                                        const GameEventContext &ctx) {
+    if (id == GameEventId::PrimeFuse && ctx.sourceEntity == nullptr &&
+        static_cast<int>(pos.x) == tntPos.x &&
+        static_cast<int>(pos.y) == tntPos.y &&
+        static_cast<int>(pos.z) == tntPos.z) {
+      sawPrimeFuse = true;
+    }
+  };
+
+  bool sawPrimedTnt = false;
+  for (int t = 0; t < 600 && !sawPrimedTnt; ++t) {
+    w.tick();
+    for (const auto &e : w.entities) {
+      if (e && !e->isRemoved() && e->typeName() == "minecraft:tnt") {
+        sawPrimedTnt = true;
+        break;
+      }
+    }
+  }
+  require(sawPrimedTnt, "S3B-P1-24: fire burns out TNT into primed TNT");
+  require(sawSound, "S3B-P1-24: fire-primed TNT plays entity.tnt.primed sound");
+  require(sawPrimeFuse, "S3B-P1-24: fire-primed TNT emits source-less PrimeFuse");
+}
+
 } // namespace
 
 int main() {
@@ -507,6 +556,7 @@ int main() {
   testChorusFlowerRandomTick();
   testLeavesAndSnowDrops();
   testFireSpreadDistanceParity();
+  testFirePrimedTntSoundAndGameEvent();
   std::cout << "fire_and_growth_tests passed\n";
   return 0;
 }
